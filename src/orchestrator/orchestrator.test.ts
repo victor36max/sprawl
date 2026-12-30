@@ -2191,4 +2191,312 @@ describe('SwarmOrchestrator stateful lifecycle tests', () => {
     expect(res2.winnerProposal?.id).toBe(gateProposalId)
     expect(harness2.getActiveHandleIds()).toEqual([])
   })
+
+  it('stalls hung numeric leading workers, preserves --max-concurrent 1 on warm sendTurn() failure, and finalizes pre-verified winners on resume', async () => {
+    // 1. Numeric best-of-sprawl leading worker hangs in `running` without --max-time ->
+    //    watchdog sweep detects time_budget_exceeded and auto-expands (not permanently exempted!).
+    const root1 = makeTempDir('sprawl-num-hang-')
+    const det1 = await detectWorkspace(root1)
+    const wm1 = createWorkspaceManager({ runId: 'run-num-hang', detection: det1 })
+    await wm1.init()
+    const store1 = SprawlStore.open(join(wm1.directories.runDir, 'state.db'))
+    openStores.push(store1)
+
+    const stallReasons1: string[] = []
+    const harness1 = createScriptedDrivers({
+      scripts: (agentId) => {
+        if (agentId === 'a1') {
+          return {
+            async onStart(ctx) {
+              writeFileSync(join(ctx.options.workspacePath, 'score.txt'), '50\n', 'utf8')
+              await ctx.mcp('propose_solution', { summary: 'Leading 50 then hang' })
+              // Hang indefinitely mid-turn after scoring 50 (below target 90)
+              ctx.queue.push({ type: 'text', text: 'leading worker hung mid-turn' })
+            },
+          }
+        }
+        if (agentId === 'a1.1') {
+          return {
+            async onStart(ctx) {
+              writeFileSync(join(ctx.options.workspacePath, 'score.txt'), '95\n', 'utf8')
+              await ctx.mcp('propose_solution', { summary: 'Expanded child hit target 95' })
+              ctx.queue.push({ type: 'turn_complete' })
+            },
+          }
+        }
+        return {
+          async onStart(ctx) {
+            ctx.queue.push({ type: 'turn_complete' })
+          },
+        }
+      },
+    })
+
+    const orch1 = trackOrchestrator(
+      createSwarmOrchestrator({
+        store: store1,
+        workspaceManager: wm1,
+        drivers: harness1.drivers,
+        config: makeConfig({
+          branchFactor: 1,
+          maxDepth: 1,
+          maxAgents: 4,
+          maxConcurrent: 2,
+          verify: 'cat score.txt',
+          verifyMode: 'numeric',
+          direction: 'max',
+          targetScore: 90,
+        }),
+        prompt: 'Numeric leader hang recovery',
+        runId: 'run-num-hang',
+        watchdog: { intervalMs: 20, defaultIdleMs: 80 },
+        onEvent: (ev) => {
+          if (ev.type === 'watchdog_stall_detected') {
+            stallReasons1.push(`${ev.agentId}:${ev.reason}:${ev.action}`)
+          }
+        },
+      }),
+    )
+
+    const res1 = await orch1.start()
+    expect(res1.outcome).toBe('solved')
+    expect(res1.winnerAgent?.id).toBe('a1.1')
+    expect(res1.winnerProposal?.verifierScore).toBe(95)
+    expect(stallReasons1).toContain('a1:time_budget_exceeded:auto_expand')
+    expect(harness1.getActiveHandleIds()).toEqual([])
+
+    // 2. Dead warm-session sendTurn() recovery under --max-concurrent 1 preserves slot enforcement
+    const root2 = makeTempDir('sprawl-warm-fail-mc1-')
+    const det2 = await detectWorkspace(root2)
+    const wm2 = createWorkspaceManager({ runId: 'run-warm-fail-mc1', detection: det2 })
+    await wm2.init()
+    const store2 = SprawlStore.open(join(wm2.directories.runDir, 'state.db'))
+    openStores.push(store2)
+
+    let activeSessions = 0
+    let peakSessions = 0
+    let a1StartCount = 0
+    let a2SawConcurrentA1 = false
+    const liveIds2 = new Set<string>()
+
+    const makeWarmFailDriver = (kind: HarnessKind): CliDriver => ({
+      kind,
+      async checkAvailable() {
+        return { available: true }
+      },
+      async start(options): Promise<AgentSessionHandle> {
+        const queue = new AsyncEventQueue<AgentTurnEvent>()
+        liveIds2.add(options.agentId)
+        const mcp = (tool: string, args: Record<string, unknown>) =>
+          callMcpTool(options.mcpEndpointUrl, tool, args)
+
+        let inTurn = true
+        activeSessions += 1
+        if (activeSessions > peakSessions) {
+          peakSessions = activeSessions
+        }
+        const endTurn = () => {
+          if (inTurn) {
+            inTurn = false
+            activeSessions = Math.max(0, activeSessions - 1)
+          }
+        }
+
+        if (options.agentId === 'a1') {
+          a1StartCount += 1
+          const attempt = a1StartCount
+          if (attempt === 1) {
+            void Promise.resolve().then(() => {
+              endTurn()
+              queue.push({ type: 'turn_complete' })
+            })
+            return {
+              pid: undefined,
+              sessionId: 'sess-a1-warm',
+              async sendTurn() {
+                throw new Error('EPIPE warm session dead')
+              },
+              events: () => queue,
+              async stop() {
+                endTurn()
+                liveIds2.delete(options.agentId)
+                queue.close()
+              },
+            }
+          }
+          // Fresh restarted session after warm sendTurn() failed: hold slot for 60ms then solve
+          void (async () => {
+            await new Promise((r) => setTimeout(r, 60))
+            writeFileSync(join(options.workspacePath, 'mc1.ok'), 'ok\n', 'utf8')
+            await mcp('propose_solution', { summary: 'Solved after dead warm restart' })
+            endTurn()
+            queue.push({ type: 'turn_complete' })
+          })()
+        } else if (options.agentId === 'a2') {
+          // a2 runs once a1 sleeps, posts #findings to queue a high-priority wake for a1 while a3 is still queued
+          void (async () => {
+            await mcp('post_message', {
+              channel: 'findings',
+              body: 'Novel insight that wakes a1 warm session',
+            })
+            if (activeSessions > 1) {
+              a2SawConcurrentA1 = true
+            }
+            endTurn()
+            queue.push({ type: 'turn_complete' })
+          })()
+        } else {
+          // a3 stays queued behind a1's high-priority wake; if a1's dead warm session leaked the slot,
+          // a3 would immediately start concurrently with a1's restarted session and push peakSessions > 1!
+          void (async () => {
+            await new Promise((r) => setTimeout(r, 40))
+            if (activeSessions > 1) {
+              a2SawConcurrentA1 = true
+            }
+            endTurn()
+            queue.push({ type: 'turn_complete' })
+          })()
+        }
+
+        return {
+          pid: undefined,
+          sessionId: options.resumeSessionId ?? `sess-${options.agentId}`,
+          async sendTurn() {
+            inTurn = true
+            activeSessions += 1
+            if (activeSessions > peakSessions) {
+              peakSessions = activeSessions
+            }
+            await new Promise((r) => setTimeout(r, 20))
+            endTurn()
+            queue.push({ type: 'turn_complete' })
+          },
+          events: () => queue,
+          async stop() {
+            endTurn()
+            liveIds2.delete(options.agentId)
+            queue.close()
+          },
+        }
+      },
+    })
+
+    const orch2 = trackOrchestrator(
+      createSwarmOrchestrator({
+        store: store2,
+        workspaceManager: wm2,
+        drivers: new Map<HarnessKind, CliDriver>([
+          ['agy', makeWarmFailDriver('agy')],
+          ['pi', makeWarmFailDriver('pi')],
+        ]),
+        config: makeConfig({
+          branchFactor: 3,
+          maxDepth: 1,
+          maxAgents: 6,
+          maxConcurrent: 1,
+          verify: 'test -f mc1.ok',
+          verifyMode: 'pass-fail',
+        }),
+        prompt: 'Warm sendTurn failure slot enforcement under max-concurrent 1',
+        runId: 'run-warm-fail-mc1',
+        watchdog: { intervalMs: 50, defaultIdleMs: 30_000 },
+      }),
+    )
+
+    const res2 = await orch2.start()
+    expect(res2.outcome).toBe('solved')
+    expect(res2.winnerAgent?.id).toBe('a1')
+    expect(a1StartCount).toBe(2)
+    expect(a2SawConcurrentA1).toBe(false)
+    expect(peakSessions).toBe(1)
+    expect([...liveIds2]).toEqual([])
+
+    // 3. sprawl resume finalizes an already-verified passing pass-fail winner_proposal_id immediately
+    const root3 = makeTempDir('sprawl-resume-prewon-')
+    const exportDir3 = join(root3, 'prewon-export')
+    const det3 = await detectWorkspace(root3)
+    const wm3 = createWorkspaceManager({ runId: 'run-resume-prewon', detection: det3 })
+    await wm3.init()
+    const store3 = SprawlStore.open(join(wm3.directories.runDir, 'state.db'))
+    openStores.push(store3)
+
+    const { run: preRun, channels: preChannels } = store3.createRun({
+      id: 'run-resume-prewon',
+      prompt: 'Crash right after verifier committed winner_proposal_id',
+      mode: 'non-repo',
+      rootPath: root3,
+      branchFactor: 2,
+      maxDepth: 1,
+      maxAgents: 4,
+      maxConcurrent: 2,
+      verifyCmd: 'test -f answer.txt',
+      verifyMode: 'pass-fail',
+    })
+    const wsPre1 = await wm3.createRootWorkspace('a1')
+    const wsPre2 = await wm3.createRootWorkspace('a2')
+    writeFileSync(join(wsPre1.path, 'answer.txt'), 'verified-before-crash\n', 'utf8')
+    store3.createAgent({
+      id: 'a1',
+      runId: preRun.id,
+      depth: 0,
+      hypothesis: 'H1',
+      angle: 'A1',
+      profileName: 'agy-high',
+      harness: 'agy',
+      status: 'sleeping',
+      workspacePath: wsPre1.path,
+      scopedChannelId: preChannels.rootScoped.id,
+    })
+    store3.createAgent({
+      id: 'a2',
+      runId: preRun.id,
+      depth: 0,
+      hypothesis: 'H2',
+      angle: 'A2',
+      profileName: 'pi-default',
+      harness: 'pi',
+      status: 'running',
+      workspacePath: wsPre2.path,
+      scopedChannelId: preChannels.rootScoped.id,
+    })
+    const preProp = store3.createProposal({
+      runId: preRun.id,
+      agentId: 'a1',
+      summary: 'Already passed before crash',
+      artifacts: ['answer.txt'],
+    })
+    store3.recordProposalVerifierResult(preProp.id, { exitCode: 0, output: 'PASS' })
+    store3.setRunWinnerProposal(preRun.id, preProp.id)
+
+    const harness3 = createScriptedDrivers({
+      scripts: () => ({
+        async onStart(ctx) {
+          ctx.queue.push({ type: 'turn_complete' })
+        },
+      }),
+    })
+
+    const orch3 = trackOrchestrator(
+      createSwarmOrchestrator({
+        store: store3,
+        workspaceManager: wm3,
+        drivers: harness3.drivers,
+        config: makeConfig({ verify: 'test -f answer.txt', verifyMode: 'pass-fail' }),
+        runId: preRun.id,
+        resume: true,
+        outputDir: exportDir3,
+      }),
+    )
+
+    const res3 = await orch3.start()
+    expect(res3.outcome).toBe('solved')
+    expect(res3.run.status).toBe('completed')
+    expect(res3.winnerProposal?.id).toBe(preProp.id)
+    expect(res3.winnerAgent?.id).toBe('a1')
+    expect(store3.getAgent('a1')?.status).toBe('completed')
+    expect(store3.getAgent('a2')?.status).toBe('cancelled')
+    expect(harness3.getStartedOptions()).toHaveLength(0)
+    expect(readFileSync(join(exportDir3, 'answer.txt'), 'utf8')).toContain('verified-before-crash')
+    expect(harness3.getActiveHandleIds()).toEqual([])
+  })
 })

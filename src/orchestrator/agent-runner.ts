@@ -34,6 +34,8 @@ export interface LiveSessionEntry {
   readonly agentId: string
   readonly handle: AgentSessionHandle
   readonly profile: HarnessProfile
+  holdsSlot: boolean
+  waking: boolean
   stopRequested: boolean
   exited: boolean
   lastError: string | null
@@ -164,7 +166,15 @@ export class AgentRunner {
     entry.stopRequested = true
     await entry.handle.stop(signal).catch(() => {})
     await entry.done.catch(() => {})
-    this.semaphore.release(agentId)
+    this.releaseSessionSlot(entry)
+  }
+
+  private releaseSessionSlot(entry: LiveSessionEntry): void {
+    if (!entry.holdsSlot) {
+      return
+    }
+    entry.holdsSlot = false
+    this.semaphore.release(entry.agentId)
   }
 
   /**
@@ -195,6 +205,20 @@ export class AgentRunner {
   }
 
   private async wakeWarmSession(agent: AgentRecord, entry: LiveSessionEntry): Promise<boolean> {
+    if (entry.exited || entry.stopRequested) {
+      const freshRun = this.store.getRun(this.runId)
+      const freshAgent = this.store.getAgent(agent.id)
+      if (
+        freshRun === null ||
+        freshAgent === null ||
+        TERMINAL_AGENT_STATUSES.has(freshAgent.status) ||
+        !this.callbacks.isRunActive()
+      ) {
+        return false
+      }
+      return this.startFreshSession(freshRun, freshAgent, { resumed: true, isWake: true })
+    }
+
     const decision = this.router.drainWakeDigest(agent.id)
     if (decision.action === 'sleep') {
       // Nothing unread or pending after all; remain sleeping and let caller free slot.
@@ -216,18 +240,37 @@ export class AgentRunner {
 
     this.router.markTurnStarted(agent.id)
     this.watchdog.recordProgress(agent.id)
+    entry.waking = true
+    entry.holdsSlot = true
 
     try {
       await entry.handle.sendTurn(decision.message)
+      entry.waking = false
+      if (entry.exited && entry.holdsSlot) {
+        // Warm session exited concurrently before completing the turn; avoid stranding agent/slot.
+        const current = this.store.getAgent(agent.id)
+        if (current !== null && current.status === 'running') {
+          const slept = this.store.transitionAgentStatus(agent.id, 'sleeping')
+          this.emitStatusChange(slept, 'running')
+        }
+        this.router.markTurnEnded(agent.id)
+        this.releaseSessionSlot(entry)
+        this.callbacks.onSessionExited(agent.id)
+      }
       return true
     } catch {
-      // Warm session died while sleeping; preserve digest and restart cleanly with resumeSessionId.
+      // Warm session died while sleeping; reclaim slot ownership BEFORE awaiting entry.done
+      // so the exiting session's .finally cannot release the newly acquired wake slot.
+      entry.holdsSlot = false
+      entry.waking = false
       this.router.markTurnEnded(agent.id)
       this.router.requeueTurnMessage(agent.id, decision.message)
       entry.stopRequested = true
       await entry.handle.stop('SIGTERM').catch(() => {})
       await entry.done.catch(() => {})
-      this.liveSessions.delete(agent.id)
+      if (this.liveSessions.get(agent.id) === entry) {
+        this.liveSessions.delete(agent.id)
+      }
 
       const freshRun = this.store.getRun(this.runId)
       const freshAgent = this.store.getAgent(agent.id)
@@ -379,6 +422,8 @@ export class AgentRunner {
       agentId: agent.id,
       handle,
       profile,
+      holdsSlot: true,
+      waking: false,
       stopRequested: false,
       exited: false,
       lastError: null,
@@ -389,11 +434,16 @@ export class AgentRunner {
     void this.consumeSessionEvents(entry).finally(async () => {
       entry.exited = true
       await entry.handle.stop('SIGTERM').catch(() => {})
-      if (this.liveSessions.get(agent.id) === entry) {
+      const isCurrentEntry = this.liveSessions.get(agent.id) === entry
+      if (isCurrentEntry) {
         this.liveSessions.delete(agent.id)
       }
-      this.router.markTurnEnded(agent.id)
-      this.semaphore.release(agent.id)
+      if (!entry.waking) {
+        if (isCurrentEntry) {
+          this.router.markTurnEnded(agent.id)
+        }
+        this.releaseSessionSlot(entry)
+      }
       resolveDone()
       this.callbacks.onSessionExited(agent.id)
     })
@@ -536,7 +586,7 @@ export class AgentRunner {
                 this.emitStatusChange(latest, previousStatus)
               }
               this.router.markTurnEnded(agentId)
-              this.semaphore.release(agentId)
+              this.releaseSessionSlot(entry)
               if (latest?.status === 'sleeping') {
                 this.callbacks.onAgentSlept(latest)
               }
@@ -572,13 +622,13 @@ export class AgentRunner {
             if (currentAgent.status !== 'sleeping') {
               this.emitStatusChange(sleptAgent, currentAgent.status)
             }
-            this.semaphore.release(agentId)
+            this.releaseSessionSlot(entry)
             if (this.router.hasPendingWork(agentId)) {
               this.callbacks.onScheduleWake(agentId, 'unread_after_yield', 8)
             }
             this.callbacks.onAgentSlept(sleptAgent)
           } else {
-            this.semaphore.release(agentId)
+            this.releaseSessionSlot(entry)
             return
           }
           continue
@@ -597,14 +647,14 @@ export class AgentRunner {
       }
     }
 
-    if (entry.stopRequested || !this.callbacks.isRunActive()) {
+    if (entry.waking || entry.stopRequested || !this.callbacks.isRunActive()) {
       return
     }
 
     // Reconcile any final out-of-process sprawl-ctl writes before handling exit semantics.
     await this.callbacks.onReconcileStore().catch(() => {})
 
-    if (entry.stopRequested || !this.callbacks.isRunActive()) {
+    if (entry.waking || entry.stopRequested || !this.callbacks.isRunActive()) {
       return
     }
 
@@ -633,7 +683,7 @@ export class AgentRunner {
     if (currentAgent.status === 'running') {
       this.emitStatusChange(sleepingAgent, currentAgent.status)
     }
-    this.semaphore.release(agentId)
+    this.releaseSessionSlot(entry)
 
     // If unread messages or direct prompts arrived before/during exit, wake via fresh resumed session.
     if (this.router.hasPendingWork(agentId)) {

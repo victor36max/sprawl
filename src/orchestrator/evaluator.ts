@@ -192,6 +192,23 @@ export class ProposalEvaluator {
   }
 
   /**
+   * Finalizes an already-verified winning objective proposal on `sprawl resume`
+   * (passing `pass-fail` proposal, or `numeric` proposal already meeting `targetScore`).
+   */
+  async finalizeVerifiedObjectiveWinner(run: RunRecord, proposal: ProposalRecord): Promise<void> {
+    this.markEvaluated(proposal.id)
+    const stopReason =
+      run.verifyMode === 'numeric'
+        ? `Resumed with already-verified target-reaching proposal ${proposal.id} from agent ${proposal.agentId} (score: ${String(proposal.verifierScore)}, target: ${String(run.targetScore)})`
+        : `Resumed with already-verified passing proposal ${proposal.id} from agent ${proposal.agentId}`
+    await this.callbacks.onImmediateWinner({
+      proposalId: proposal.id,
+      outcome: 'solved',
+      stopReason,
+    })
+  }
+
+  /**
    * Auto-accepts a Critic-approved proposal without opening the interactive Human Gate
    * (used in `--headless` / `autoApproveHumanGate` mode, including on `sprawl resume`).
    */
@@ -284,6 +301,12 @@ export class ProposalEvaluator {
     proposalId: string,
     options: { readonly strategy?: RepoPromotionStrategy; readonly outputDir?: string } = {},
   ): Promise<void> {
+    if (this.resolvingHumanGate) {
+      throw new OrchestratorError(
+        'INVALID_STATE',
+        `Human Gate resolution is already in progress for proposal "${proposalId}"`,
+      )
+    }
     const gate = this.pendingHumanGate
     if (gate === null || gate.proposal.id !== proposalId) {
       throw new OrchestratorError(
@@ -292,37 +315,48 @@ export class ProposalEvaluator {
       )
     }
 
-    this.pendingHumanGate = null
-    this.queuedHumanGates.length = 0
-    this.store.transaction(() => {
-      this.store.recordProposalHumanDecision(proposalId, 'accepted')
-      this.store.setRunWinnerProposal(this.runId, proposalId)
-      this.store.appendEvent({
-        runId: this.runId,
-        agentId: gate.agent.id,
-        kind: 'human_gate_resolved',
-        payload: { proposalId, decision: 'accepted' },
+    this.resolvingHumanGate = true
+    try {
+      this.pendingHumanGate = null
+      this.queuedHumanGates.length = 0
+      this.store.transaction(() => {
+        this.store.recordProposalHumanDecision(proposalId, 'accepted')
+        this.store.setRunWinnerProposal(this.runId, proposalId)
+        this.store.appendEvent({
+          runId: this.runId,
+          agentId: gate.agent.id,
+          kind: 'human_gate_resolved',
+          payload: { proposalId, decision: 'accepted' },
+        })
       })
-    })
 
-    this.callbacks.emit({
-      type: 'human_gate_resolved',
-      runId: this.runId,
-      timestamp: nowIso(this.clock),
-      proposalId,
-      decision: 'accepted',
-    })
+      this.callbacks.emit({
+        type: 'human_gate_resolved',
+        runId: this.runId,
+        timestamp: nowIso(this.clock),
+        proposalId,
+        decision: 'accepted',
+      })
 
-    await this.callbacks.onImmediateWinner({
-      proposalId,
-      outcome: 'accepted',
-      stopReason: `Human accepted proposal ${proposalId} from agent ${gate.agent.id}`,
-      ...(options.strategy !== undefined ? { promotionStrategy: options.strategy } : {}),
-      ...(options.outputDir !== undefined ? { outputDir: options.outputDir } : {}),
-    })
+      await this.callbacks.onImmediateWinner({
+        proposalId,
+        outcome: 'accepted',
+        stopReason: `Human accepted proposal ${proposalId} from agent ${gate.agent.id}`,
+        ...(options.strategy !== undefined ? { promotionStrategy: options.strategy } : {}),
+        ...(options.outputDir !== undefined ? { outputDir: options.outputDir } : {}),
+      })
+    } finally {
+      this.resolvingHumanGate = false
+    }
   }
 
   async steerHumanGate(proposalId: string, feedback: string): Promise<void> {
+    if (this.resolvingHumanGate) {
+      throw new OrchestratorError(
+        'INVALID_STATE',
+        `Human Gate resolution is already in progress for proposal "${proposalId}"`,
+      )
+    }
     const gate = this.pendingHumanGate
     if (gate === null || gate.proposal.id !== proposalId) {
       throw new OrchestratorError(
@@ -339,90 +373,97 @@ export class ProposalEvaluator {
       )
     }
 
-    this.pendingHumanGate = null
+    this.resolvingHumanGate = true
+    try {
+      this.pendingHumanGate = null
 
-    const globalChannel = this.store.getChannelByName(this.runId, DEFAULT_CHANNEL_NAMES.global)
-    const scopedChannel =
-      gate.agent.scopedChannelId !== null ? this.store.getChannel(gate.agent.scopedChannelId) : null
+      const globalChannel = this.store.getChannelByName(this.runId, DEFAULT_CHANNEL_NAMES.global)
+      const scopedChannel =
+        gate.agent.scopedChannelId !== null
+          ? this.store.getChannel(gate.agent.scopedChannelId)
+          : null
 
-    let globalMessage: MessageRecord | null = null
-    let scopedMessage: MessageRecord | null = null
+      let globalMessage: MessageRecord | null = null
+      let scopedMessage: MessageRecord | null = null
 
-    this.store.transaction(() => {
-      this.store.recordProposalHumanDecision(proposalId, 'steered')
-      this.store.updateRunStatus(this.runId, 'running')
+      this.store.transaction(() => {
+        this.store.recordProposalHumanDecision(proposalId, 'steered')
+        this.store.updateRunStatus(this.runId, 'running')
 
-      if (globalChannel !== null) {
-        globalMessage = this.store.postChannelMessage({
+        if (globalChannel !== null) {
+          globalMessage = this.store.postChannelMessage({
+            runId: this.runId,
+            channelId: globalChannel.id,
+            senderAgentId: null,
+            senderLabel: 'human',
+            body: `[Human Gate Steer for ${gate.agent.id} / ${proposalId}] ${trimmed}`,
+            metadata: { kind: 'human_gate_steer', proposalId, targetAgentId: gate.agent.id },
+          })
+        }
+
+        if (scopedChannel !== null && scopedChannel.id !== globalChannel?.id) {
+          scopedMessage = this.store.postChannelMessage({
+            runId: this.runId,
+            channelId: scopedChannel.id,
+            senderAgentId: null,
+            senderLabel: 'human',
+            body: `[Human Gate Feedback on ${proposalId}] ${trimmed}`,
+            metadata: { kind: 'human_gate_steer', proposalId, targetAgentId: gate.agent.id },
+          })
+        }
+
+        this.store.appendEvent({
           runId: this.runId,
-          channelId: globalChannel.id,
-          senderAgentId: null,
-          senderLabel: 'human',
-          body: `[Human Gate Steer for ${gate.agent.id} / ${proposalId}] ${trimmed}`,
-          metadata: { kind: 'human_gate_steer', proposalId, targetAgentId: gate.agent.id },
+          agentId: gate.agent.id,
+          kind: 'human_gate_resolved',
+          payload: { proposalId, decision: 'steered', feedback: trimmed },
+        })
+      })
+
+      if (globalMessage !== null && globalChannel !== null) {
+        this.callbacks.emit({
+          type: 'message_posted',
+          runId: this.runId,
+          timestamp: nowIso(this.clock),
+          message: globalMessage,
+          channelKind: globalChannel.kind,
+          channelName: globalChannel.name,
+        })
+      }
+      if (scopedMessage !== null && scopedChannel !== null) {
+        this.callbacks.emit({
+          type: 'message_posted',
+          runId: this.runId,
+          timestamp: nowIso(this.clock),
+          message: scopedMessage,
+          channelKind: scopedChannel.kind,
+          channelName: scopedChannel.name,
         })
       }
 
-      if (scopedChannel !== null && scopedChannel.id !== globalChannel?.id) {
-        scopedMessage = this.store.postChannelMessage({
-          runId: this.runId,
-          channelId: scopedChannel.id,
-          senderAgentId: null,
-          senderLabel: 'human',
-          body: `[Human Gate Feedback on ${proposalId}] ${trimmed}`,
-          metadata: { kind: 'human_gate_steer', proposalId, targetAgentId: gate.agent.id },
-        })
+      this.callbacks.emit({
+        type: 'human_gate_resolved',
+        runId: this.runId,
+        timestamp: nowIso(this.clock),
+        proposalId,
+        decision: 'steered',
+        feedback: trimmed,
+      })
+
+      this.semaphore.resumeAdmissions()
+      this.watchdog.recordProgress(gate.agent.id)
+      this.router.enqueueDirectPrompt(
+        gate.agent.id,
+        `Human reviewer steered your proposal (${proposalId}) with the following feedback:\n\n${trimmed}\n\nAddress this feedback thoroughly and submit a revised \`propose_solution\`.`,
+        { reason: 'human_gate_steered', priority: 25 },
+      )
+      this.callbacks.onScheduleWake(gate.agent.id, 'human_gate_steered', 25)
+      const openedNext = await this.openNextQueuedHumanGate()
+      if (!openedNext) {
+        this.callbacks.onRequestQuiescenceCheck()
       }
-
-      this.store.appendEvent({
-        runId: this.runId,
-        agentId: gate.agent.id,
-        kind: 'human_gate_resolved',
-        payload: { proposalId, decision: 'steered', feedback: trimmed },
-      })
-    })
-
-    if (globalMessage !== null && globalChannel !== null) {
-      this.callbacks.emit({
-        type: 'message_posted',
-        runId: this.runId,
-        timestamp: nowIso(this.clock),
-        message: globalMessage,
-        channelKind: globalChannel.kind,
-        channelName: globalChannel.name,
-      })
-    }
-    if (scopedMessage !== null && scopedChannel !== null) {
-      this.callbacks.emit({
-        type: 'message_posted',
-        runId: this.runId,
-        timestamp: nowIso(this.clock),
-        message: scopedMessage,
-        channelKind: scopedChannel.kind,
-        channelName: scopedChannel.name,
-      })
-    }
-
-    this.callbacks.emit({
-      type: 'human_gate_resolved',
-      runId: this.runId,
-      timestamp: nowIso(this.clock),
-      proposalId,
-      decision: 'steered',
-      feedback: trimmed,
-    })
-
-    this.semaphore.resumeAdmissions()
-    this.watchdog.recordProgress(gate.agent.id)
-    this.router.enqueueDirectPrompt(
-      gate.agent.id,
-      `Human reviewer steered your proposal (${proposalId}) with the following feedback:\n\n${trimmed}\n\nAddress this feedback thoroughly and submit a revised \`propose_solution\`.`,
-      { reason: 'human_gate_steered', priority: 25 },
-    )
-    this.callbacks.onScheduleWake(gate.agent.id, 'human_gate_steered', 25)
-    const openedNext = await this.openNextQueuedHumanGate()
-    if (!openedNext) {
-      this.callbacks.onRequestQuiescenceCheck()
+    } finally {
+      this.resolvingHumanGate = false
     }
   }
 
@@ -488,41 +529,40 @@ export class ProposalEvaluator {
     }
     const targetAgentId = this.resolveHumanGateExpansionTarget(proposalId)
     this.resolvingHumanGate = true
-    let expanded: T
     try {
-      expanded = await performExpand(targetAgentId)
+      const expanded = await performExpand(targetAgentId)
+
+      if (this.pendingHumanGate?.proposal.id === proposalId) {
+        this.pendingHumanGate = null
+        this.store.transaction(() => {
+          this.store.recordProposalHumanDecision(proposalId, 'expanded')
+          this.store.updateRunStatus(this.runId, 'running')
+          this.store.appendEvent({
+            runId: this.runId,
+            agentId: targetAgentId,
+            kind: 'human_gate_resolved',
+            payload: { proposalId, decision: 'expanded', expandTargetAgentId: targetAgentId },
+          })
+        })
+
+        this.callbacks.emit({
+          type: 'human_gate_resolved',
+          runId: this.runId,
+          timestamp: nowIso(this.clock),
+          proposalId,
+          decision: 'expanded',
+        })
+      }
+
+      const openedNext = await this.openNextQueuedHumanGate()
+      if (!openedNext) {
+        this.semaphore.resumeAdmissions()
+        this.callbacks.onRequestQuiescenceCheck()
+      }
+      return expanded
     } finally {
       this.resolvingHumanGate = false
     }
-
-    if (this.pendingHumanGate?.proposal.id === proposalId) {
-      this.pendingHumanGate = null
-      this.store.transaction(() => {
-        this.store.recordProposalHumanDecision(proposalId, 'expanded')
-        this.store.updateRunStatus(this.runId, 'running')
-        this.store.appendEvent({
-          runId: this.runId,
-          agentId: targetAgentId,
-          kind: 'human_gate_resolved',
-          payload: { proposalId, decision: 'expanded', expandTargetAgentId: targetAgentId },
-        })
-      })
-
-      this.callbacks.emit({
-        type: 'human_gate_resolved',
-        runId: this.runId,
-        timestamp: nowIso(this.clock),
-        proposalId,
-        decision: 'expanded',
-      })
-    }
-
-    const openedNext = await this.openNextQueuedHumanGate()
-    if (!openedNext) {
-      this.semaphore.resumeAdmissions()
-      this.callbacks.onRequestQuiescenceCheck()
-    }
-    return expanded
   }
 
   private async evaluateProposal(proposal: ProposalRecord): Promise<void> {

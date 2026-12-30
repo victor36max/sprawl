@@ -352,4 +352,150 @@ describe('AgentRunner', () => {
     expect(failedReason).toContain('segfault in tool')
     await runner.stopAll('SIGTERM')
   })
+
+  it('preserves semaphore slot ownership under --max-concurrent 1 when warm sendTurn() fails and restarts fresh', async () => {
+    const root = makeTempDir('sprawl-runner-slot-race-')
+    const detection = await detectWorkspace(root)
+    const wm = createWorkspaceManager({ runId: 'runner-slot-race', detection })
+    await wm.init()
+
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    const { run, channels } = store.createRun({
+      id: 'runner-slot-race',
+      prompt: 'Slot ownership across warm wake failure',
+      mode: 'non-repo',
+      rootPath: root,
+      branchFactor: 2,
+      maxDepth: 1,
+      maxAgents: 4,
+      maxConcurrent: 1,
+    })
+    const ws1 = await wm.createRootWorkspace('a1')
+    const a1 = store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'H1',
+      angle: 'A1',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'queued',
+      workspacePath: ws1.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    let startCount = 0
+    let secondSessionQueue: AsyncEventQueue<AgentTurnEvent> | undefined
+    let resolveSlept!: () => void
+    let sleptPromise = new Promise<void>((r) => {
+      resolveSlept = r
+    })
+
+    const driver: CliDriver = {
+      kind: 'agy',
+      async checkAvailable() {
+        return { available: true }
+      },
+      async start(): Promise<AgentSessionHandle> {
+        startCount += 1
+        const q = new AsyncEventQueue<AgentTurnEvent>()
+        if (startCount === 1) {
+          q.push({ type: 'turn_complete' })
+          return {
+            pid: undefined,
+            sessionId: 'sess-slot-1',
+            async sendTurn() {
+              throw new Error('EPIPE dead warm session')
+            },
+            events: () => q,
+            async stop() {
+              q.close()
+            },
+          }
+        }
+        // Second (restarted) session stays actively in-turn until the test releases it
+        secondSessionQueue = q
+        return {
+          pid: undefined,
+          sessionId: 'sess-slot-1',
+          async sendTurn() {},
+          events: () => q,
+          async stop() {
+            q.close()
+          },
+        }
+      },
+    }
+
+    const sem = new ConcurrencySemaphore(1)
+    const router = new MessageRouter({ store, runId: run.id, onWakeAgent: () => {} })
+    const wd = new SwarmWatchdog({ store, runId: run.id, startedAtMs: 0 })
+
+    const runner = new AgentRunner({
+      runId: run.id,
+      store,
+      workspaceManager: wm,
+      drivers: new Map<HarnessKind, CliDriver>([['agy', driver]]),
+      config: { ...CONFIG, maxConcurrent: 1 },
+      semaphore: sem,
+      router,
+      watchdog: wd,
+      callbacks: {
+        emit: () => {},
+        getMcpEndpointUrl: () => '',
+        isRunActive: () => true,
+        onReconcileStore: async () => {},
+        onCheckRunCaps: async () => false,
+        onStallDetected: async () => {},
+        onAgentFailed: async () => {},
+        onAgentSlept: () => {
+          resolveSlept()
+        },
+        onSessionExited: () => {},
+        onScheduleWake: () => {},
+      },
+    })
+
+    // Turn 1: a1 completes turn 1 and sleeps (releasing the sole slot)
+    await sem.acquire(a1.id)
+    expect(await runner.startOrWakeAgent(a1.id, { resumed: false, isWake: false })).toBe(true)
+    await sleptPromise
+    expect(sem.activeCount).toBe(0)
+
+    // Warm wake acquires the sole slot while a2 is queued behind it
+    sleptPromise = new Promise<void>((r) => {
+      resolveSlept = r
+    })
+    router.enqueueDirectPrompt(a1.id, 'Wake with dead warm pipe')
+    await sem.acquire(a1.id)
+
+    let a2Acquired = false
+    const a2AcquirePromise = sem.acquire('a2').then(() => {
+      a2Acquired = true
+    })
+
+    // Warm sendTurn() fails -> awaits entry.done -> restarts fresh session;
+    // the exiting warm session's .finally MUST NOT release a1's freshly acquired wake slot!
+    const woke = await runner.startOrWakeAgent(a1.id, { resumed: true, isWake: true })
+    expect(woke).toBe(true)
+    expect(startCount).toBe(2)
+
+    // Flush microtasks/timers to verify a2 was NEVER admitted while a1's restarted session runs
+    await new Promise((r) => setTimeout(r, 25))
+    expect(sem.hasActive(a1.id)).toBe(true)
+    expect(sem.activeCount).toBe(1)
+    expect(a2Acquired).toBe(false)
+
+    // Completing a1's restarted turn finally releases the slot and admits a2
+    secondSessionQueue?.push({ type: 'turn_complete' })
+    await sleptPromise
+    await a2AcquirePromise
+    expect(a2Acquired).toBe(true)
+    expect(sem.hasActive('a2')).toBe(true)
+    sem.release('a2')
+
+    await runner.stopAll('SIGTERM')
+  })
 })

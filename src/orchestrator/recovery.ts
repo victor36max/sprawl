@@ -11,7 +11,7 @@ import {
   type OrchestratorEvent,
   type RootHypothesisSpec,
 } from '@/orchestrator/types'
-import type { SwarmWatchdog } from '@/orchestrator/watchdog'
+import { isObjectiveWinningProposal, type SwarmWatchdog } from '@/orchestrator/watchdog'
 import {
   DEFAULT_CHANNEL_NAMES,
   TERMINAL_AGENT_STATUSES,
@@ -273,6 +273,25 @@ export async function recoverResumedRunState(params: {
         await workspaceManager.createRootWorkspace(agent.id)
       } else {
         await workspaceManager.createChildWorkspace(agent.parentId, agent.id)
+      }
+    }
+  }
+
+  if (run.winnerProposalId !== null) {
+    const winnerProposal = store.getProposal(run.winnerProposalId)
+    if (winnerProposal !== null) {
+      if (run.verifyCmd !== null && isObjectiveWinningProposal(run, winnerProposal)) {
+        await evaluator.finalizeVerifiedObjectiveWinner(run, winnerProposal)
+        return
+      }
+      if (
+        run.verifyCmd === null &&
+        winnerProposal.criticVerdict === 'approved' &&
+        winnerProposal.humanDecision === 'accepted'
+      ) {
+        evaluator.markEvaluated(winnerProposal.id)
+        await evaluator.autoAcceptApprovedProposal(winnerProposal)
+        return
       }
     }
   }

@@ -364,4 +364,109 @@ describe('ProposalEvaluator', () => {
     await evaluator.acceptHumanGate(secondId)
     expect(winners).toEqual([secondId])
   })
+
+  it('rejects concurrent acceptHumanGate and steerHumanGate calls while expandHumanGate is in flight', async () => {
+    const root = makeTempDir('sprawl-eval-guard-')
+    const detection = await detectWorkspace(root)
+    const wm = createWorkspaceManager({ runId: 'eval-guard', detection })
+    await wm.init()
+
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    const { run, channels } = store.createRun({
+      id: 'eval-guard',
+      prompt: 'Concurrent human gate guard test',
+      mode: 'non-repo',
+      rootPath: root,
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 10,
+      maxConcurrent: 2,
+    })
+    const ws1 = await wm.createRootWorkspace('a1')
+    const a1 = store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'H1',
+      angle: 'A1',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'sleeping',
+      workspacePath: ws1.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    const sem = new ConcurrencySemaphore(2)
+    const router = new MessageRouter({ store, runId: run.id, onWakeAgent: () => {} })
+    const wd = new SwarmWatchdog({ store, runId: run.id, startedAtMs: 0 })
+    const winners: string[] = []
+    const criticJson = JSON.stringify({
+      verdict: 'approved',
+      critique: 'Approved',
+      issues: [],
+      strengths: ['Clean'],
+      confidence: 0.9,
+    })
+
+    const evaluator = new ProposalEvaluator({
+      runId: run.id,
+      store,
+      workspaceManager: wm,
+      drivers: new Map<HarnessKind, CliDriver>([
+        ['agy', makeCriticDriver('agy', criticJson)],
+        ['pi', makeCriticDriver('pi', criticJson)],
+      ]),
+      config: CONFIG,
+      semaphore: sem,
+      router,
+      watchdog: wd,
+      signal: new AbortController().signal,
+      autoApproveHumanGate: false,
+      callbacks: {
+        emit: () => {},
+        isRunActive: () => true,
+        onScheduleWake: () => {},
+        onRequestQuiescenceCheck: () => {},
+        onImmediateWinner: async (params) => {
+          winners.push(params.proposalId)
+        },
+      },
+    })
+
+    const p1 = store.createProposal({ runId: run.id, agentId: a1.id, summary: 'Draft 1' })
+    evaluator.triggerEvaluation(p1)
+    await evaluator.waitForAll()
+    expect(evaluator.getPendingHumanGate()?.proposal.id).toBe(p1.id)
+
+    let releaseExpand!: () => void
+    const expandGate = new Promise<void>((r) => {
+      releaseExpand = r
+    })
+    let expandStarted!: () => void
+    const expandStartedPromise = new Promise<void>((r) => {
+      expandStarted = r
+    })
+
+    const expandPromise = evaluator.expandHumanGate(p1.id, async (targetId) => {
+      expandStarted()
+      await expandGate
+      return targetId
+    })
+    await expandStartedPromise
+
+    // Both acceptHumanGate and steerHumanGate must reject while expandHumanGate is in progress
+    await expect(evaluator.acceptHumanGate(p1.id)).rejects.toThrow(OrchestratorError)
+    await expect(evaluator.steerHumanGate(p1.id, 'Concurrent steer')).rejects.toThrow(
+      OrchestratorError,
+    )
+    expect(winners).toEqual([])
+    expect(evaluator.getPendingHumanGate()?.proposal.id).toBe(p1.id)
+
+    releaseExpand()
+    expect(await expandPromise).toBe(a1.id)
+    expect(store.getProposal(p1.id)?.humanDecision).toBe('expanded')
+    expect(evaluator.getPendingHumanGate()).toBeNull()
+  })
 })

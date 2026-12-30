@@ -10,9 +10,31 @@ import {
 import {
   TERMINAL_AGENT_STATUSES,
   type AgentRecord,
+  type ProposalRecord,
   type RunRecord,
   type SprawlStore,
 } from '@/store/index'
+import { meetsTargetScore } from '@/verify/numeric-score'
+
+/**
+ * Returns `true` when `proposal` has already satisfied an objective run's terminal
+ * winning condition (`pass-fail` exit 0, or `numeric` score meeting/beating `targetScore`).
+ * Leading `numeric` best-of-sprawl proposals whose target has not been reached return `false`
+ * so the swarm continues competing and stall detection stays active.
+ */
+export function isObjectiveWinningProposal(run: RunRecord, proposal: ProposalRecord): boolean {
+  if (run.verifyCmd === null || proposal.verifierExitCode !== 0) {
+    return false
+  }
+  if (run.verifyMode === 'numeric') {
+    return (
+      proposal.verifierScore !== null &&
+      run.targetScore !== null &&
+      meetsTargetScore(proposal.verifierScore, run.targetScore, run.verifyDirection ?? 'max')
+    )
+  }
+  return true
+}
 
 export interface WatchdogStallDecision {
   readonly agent: AgentRecord
@@ -143,7 +165,7 @@ export class SwarmWatchdog {
     const budget = this.getTurnBudgetForDepth(agent.depth)
     if (tracker.turnsSinceProgress >= budget && !tracker.stallReported) {
       // Do not flag parent coordinators with active children or workers with open proposals
-      if (this.hasActiveChildren(agent.id) || this.hasOpenOrWinningProposal(run, agent.id)) {
+      if (this.hasActiveChildren(agent.id) || this.hasOpenProposal(run, agent.id)) {
         return null
       }
       tracker.stallReported = true
@@ -217,8 +239,8 @@ export class SwarmWatchdog {
       return null
     }
 
-    // Check if the agent has a pending/approved proposal (open proposal = not stalled).
-    if (this.hasOpenOrWinningProposal(run, agent.id)) {
+    // Check if the agent has an actively open or terminal-winning proposal.
+    if (this.hasOpenProposal(run, agent.id)) {
       return null
     }
 
@@ -290,7 +312,7 @@ export class SwarmWatchdog {
       if (this.hasActiveChildren(agent.id)) {
         continue
       }
-      if (this.hasOpenOrWinningProposal(run, agent.id)) {
+      if (this.hasOpenProposal(run, agent.id)) {
         continue
       }
 
@@ -322,24 +344,32 @@ export class SwarmWatchdog {
     return children.some((child) => !TERMINAL_AGENT_STATUSES.has(child.status))
   }
 
-  private hasOpenOrWinningProposal(run: RunRecord, agentId: string): boolean {
+  private hasOpenProposal(run: RunRecord, agentId: string): boolean {
     const proposals = this.store.listProposals(this.runId, { agentId })
     return proposals.some((proposal) => {
-      if (run.winnerProposalId === proposal.id) {
+      if (run.verifyCmd !== null) {
+        // Pending verifier evaluation (verifierExitCode === null) or terminal-winning
+        // objective proposal. Competing numeric best-of-sprawl leaders stay eligible for
+        // watchdog stall detection until targetScore is met or caps/exhaustion finalize.
+        return proposal.verifierExitCode === null || isObjectiveWinningProposal(run, proposal)
+      }
+      // Open-ended mode: pending Critic (only while unstarted or critic agent is still
+      // non-terminal) or approved proposal awaiting/accepted at the Human Gate.
+      if (proposal.criticVerdict === null) {
         return true
       }
-      if (run.verifyCmd !== null) {
-        // Pending verifier evaluation (verifierExitCode === null)
-        return proposal.verifierExitCode === null
+      if (proposal.criticVerdict === 'pending') {
+        if (proposal.criticAgentId === null) {
+          return true
+        }
+        const criticAgent = this.store.getAgent(proposal.criticAgentId)
+        return criticAgent !== null && !TERMINAL_AGENT_STATUSES.has(criticAgent.status)
       }
-      // Open-ended mode: pending critic or approved/pending human gate
       return (
-        proposal.criticVerdict === null ||
-        proposal.criticVerdict === 'pending' ||
-        (proposal.criticVerdict === 'approved' &&
-          (proposal.humanDecision === null ||
-            proposal.humanDecision === 'pending' ||
-            proposal.humanDecision === 'accepted'))
+        proposal.criticVerdict === 'approved' &&
+        (proposal.humanDecision === null ||
+          proposal.humanDecision === 'pending' ||
+          proposal.humanDecision === 'accepted')
       )
     })
   }
