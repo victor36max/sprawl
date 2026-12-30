@@ -1,6 +1,10 @@
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { stripTerminalSequences } from '@earendil-works/pi-tui'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { formatElapsedLabel, formatRelativeAge, TuiOrchestratorBridge } from '@/cli/tui-bridge'
+import { loadRunConfig, type ResolvedRunConfig } from '@/config/index'
 import type {
   HumanGateState,
   OrchestratorEvent,
@@ -572,5 +576,285 @@ describe('TuiOrchestratorBridge', () => {
     terminal.sendInput('x')
     expect(expandAgent).toHaveBeenCalledTimes(1)
     bridge.detach()
+  })
+
+  it('routes in-run c Settings overlay guardrail edits to orchestrator.updateGuardrails and saves defaults via Ctrl+S', () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'sprawl-bridge-cfg-'))
+    try {
+      const store = createStore()
+      const created = store.createRun({
+        id: 'run-live-cfg',
+        prompt: 'Tune live settings',
+        mode: 'non-repo',
+        rootPath: tempDir,
+        branchFactor: 3,
+        maxDepth: 2,
+        maxAgents: 10,
+        maxConcurrent: 4,
+      })
+
+      const updateGuardrails = vi.fn((patch: { maxConcurrent?: number; maxAgents?: number }) =>
+        store.updateRunConfig(created.run.id, {
+          ...(patch.maxConcurrent !== undefined ? { maxConcurrent: patch.maxConcurrent } : {}),
+          ...(patch.maxAgents !== undefined ? { maxAgents: patch.maxAgents } : {}),
+        }),
+      )
+
+      const terminal = new VirtualTerminal({ columns: 120, rows: 30 })
+      const bridge = new TuiOrchestratorBridge({
+        store,
+        orchestrator: {
+          onEvent: () => () => {},
+          getRunId: () => created.run.id,
+          getPendingHumanGate: () => null,
+          getSnapshot: () => ({
+            run: store.getRun(created.run.id)!,
+            agents: [],
+            activeSlots: 1,
+            maxConcurrent: store.getRun(created.run.id)!.maxConcurrent,
+            queuedCount: 0,
+            totalAgents: 1,
+            maxAgents: store.getRun(created.run.id)!.maxAgents,
+            maxDepthReached: 0,
+            maxDepth: 2,
+            totalTokensIn: 0,
+            totalTokensOut: 0,
+            totalCostUsd: 0,
+            elapsedMs: 5_000,
+            pendingHumanGate: null,
+            bestProposal: null,
+            mcpBaseUrl: null,
+          }),
+          steer: vi.fn(async () => {
+            throw new Error('unused')
+          }),
+          pruneBranch: vi.fn(async () => []),
+          expandAgent: vi.fn(async () => {
+            throw new Error('unused')
+          }),
+          acceptHumanGate: vi.fn(async () => {}),
+          steerHumanGate: vi.fn(async () => {}),
+          expandHumanGate: vi.fn(async () => {
+            throw new Error('unused')
+          }),
+          acceptCurrentBest: vi.fn(async () => {}),
+          updateGuardrails,
+          pause: vi.fn(async () => {}),
+          cancel: vi.fn(async () => {}),
+        },
+        initialRunId: created.run.id,
+        cwd: tempDir,
+        homeDir: tempDir,
+        terminal,
+        themeOptions: { color: 'none' },
+        writeOutput: () => {},
+        tickIntervalMs: 0,
+      })
+
+      bridge.start()
+      terminal.sendInput('c')
+      expect(bridge.app.isSettingsOverlayOpen()).toBe(true)
+
+      // Edit Max concurrent (item 0): Enter -> 8 -> Enter
+      terminal.sendInput('\r')
+      terminal.sendInput('\u0015')
+      terminal.sendInput('8')
+      terminal.sendInput('\r')
+      expect(updateGuardrails).toHaveBeenCalledWith({ maxConcurrent: 8 })
+      expect(bridge.app.getState().maxConcurrent).toBe(8)
+
+      // Save defaults via Ctrl+S
+      terminal.sendInput('\u0013')
+      expect(existsSync(join(tempDir, '.sprawl', 'config.json'))).toBe(true)
+      const loaded = loadRunConfig({
+        cwd: tempDir,
+        homeDir: tempDir,
+        detectAvailable: () => ['agy'],
+      })
+      expect(loaded.maxConcurrent).toBe(8)
+
+      // Esc closes overlay cleanly
+      terminal.sendInput('\u001b')
+      expect(bridge.app.isSettingsOverlayOpen()).toBe(false)
+      bridge.stop(false)
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true })
+    }
+  })
+
+  it('keeps cleared maxTime and maxCost cleared across settings reopen and Ctrl+S disk persistence', () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'sprawl-bridge-clear-'))
+    try {
+      mkdirSync(join(tempDir, '.sprawl'), { recursive: true })
+      writeFileSync(
+        join(tempDir, '.sprawl', 'config.json'),
+        JSON.stringify({
+          maxConcurrent: 4,
+          maxAgents: 10,
+          maxTime: '60m',
+          maxCost: 25,
+          verify: 'bun test',
+          defaultPool: ['agy'],
+        }),
+        'utf8',
+      )
+
+      const store = createStore()
+      const created = store.createRun({
+        id: 'run-clear-caps',
+        prompt: 'Clear runtime caps',
+        mode: 'non-repo',
+        rootPath: tempDir,
+        branchFactor: 2,
+        maxDepth: 2,
+        maxAgents: 10,
+        maxConcurrent: 4,
+        config: { maxTimeMs: 3_600_000, maxCost: 25 },
+      })
+
+      const config: ResolvedRunConfig = {
+        branchFactor: 2,
+        maxDepth: 2,
+        maxAgents: 10,
+        maxConcurrent: 4,
+        maxTimeMs: 3_600_000,
+        maxCost: 25,
+        verify: 'bun test',
+        verifyMode: 'pass-fail',
+        direction: 'max',
+        workspaceMode: 'sandbox',
+        sandbox: false,
+        headless: false,
+        profiles: { agy: { name: 'agy', harness: 'agy' } },
+        pool: {
+          source: 'config',
+          profiles: [{ name: 'agy', harness: 'agy' }],
+          allProfiles: { agy: { name: 'agy', harness: 'agy' } },
+        },
+        sources: {},
+      }
+
+      const updateGuardrails = vi.fn(
+        (patch: {
+          maxConcurrent?: number
+          maxAgents?: number
+          maxTimeMs?: number | null
+          maxCost?: number | null
+        }) => {
+          const current = store.getRun(created.run.id)!
+          const nextConfig: Record<string, unknown> = { ...current.config }
+          if (patch.maxTimeMs !== undefined) {
+            nextConfig['maxTimeMs'] = patch.maxTimeMs
+          }
+          if (patch.maxCost !== undefined) {
+            nextConfig['maxCost'] = patch.maxCost
+          }
+          return store.updateRunConfig(created.run.id, { config: nextConfig })
+        },
+      )
+
+      const terminal = new VirtualTerminal({ columns: 120, rows: 30 })
+      const bridge = new TuiOrchestratorBridge({
+        store,
+        orchestrator: {
+          onEvent: () => () => {},
+          getRunId: () => created.run.id,
+          getPendingHumanGate: () => null,
+          getSnapshot: () => ({
+            run: store.getRun(created.run.id)!,
+            agents: [],
+            activeSlots: 1,
+            maxConcurrent: 4,
+            queuedCount: 0,
+            totalAgents: 1,
+            maxAgents: 10,
+            maxDepthReached: 0,
+            maxDepth: 2,
+            totalTokensIn: 0,
+            totalTokensOut: 0,
+            totalCostUsd: 0,
+            elapsedMs: 1_000,
+            pendingHumanGate: null,
+            bestProposal: null,
+            mcpBaseUrl: null,
+          }),
+          steer: vi.fn(async () => {
+            throw new Error('unused')
+          }),
+          pruneBranch: vi.fn(async () => []),
+          expandAgent: vi.fn(async () => {
+            throw new Error('unused')
+          }),
+          acceptHumanGate: vi.fn(async () => {}),
+          steerHumanGate: vi.fn(async () => {}),
+          expandHumanGate: vi.fn(async () => {
+            throw new Error('unused')
+          }),
+          acceptCurrentBest: vi.fn(async () => {}),
+          updateGuardrails,
+          pause: vi.fn(async () => {}),
+          cancel: vi.fn(async () => {}),
+        },
+        initialRunId: created.run.id,
+        config,
+        cwd: tempDir,
+        homeDir: tempDir,
+        terminal,
+        themeOptions: { color: 'none' },
+        writeOutput: () => {},
+        tickIntervalMs: 0,
+      })
+
+      bridge.start()
+      expect(bridge.app.getState().settings?.maxTimeMs).toBe(3_600_000)
+      expect(bridge.app.getState().settings?.maxCost).toBe(25)
+
+      // Open Settings overlay, clear Max time (index 2) and Max cost (index 3) via "none"
+      terminal.sendInput('c')
+      terminal.sendInput('\u001b[B')
+      terminal.sendInput('\u001b[B')
+      terminal.sendInput('\r')
+      terminal.sendInput('\u0015')
+      for (const ch of 'none') {
+        terminal.sendInput(ch)
+      }
+      terminal.sendInput('\r')
+
+      terminal.sendInput('\u001b[B')
+      terminal.sendInput('\r')
+      terminal.sendInput('\u0015')
+      for (const ch of 'none') {
+        terminal.sendInput(ch)
+      }
+      terminal.sendInput('\r')
+
+      expect(bridge.app.getState().settings?.maxTimeMs).toBeUndefined()
+      expect(bridge.app.getState().settings?.maxCost).toBeUndefined()
+
+      // Save defaults via Ctrl+S -> clears persisted maxTime/maxCost on disk while preserving verify
+      terminal.sendInput('\u0013')
+      const persistedOnDisk = loadRunConfig({
+        cwd: tempDir,
+        homeDir: tempDir,
+        detectAvailable: () => ['agy'],
+      })
+      expect(persistedOnDisk.maxTimeMs).toBeUndefined()
+      expect(persistedOnDisk.maxCost).toBeUndefined()
+      expect(persistedOnDisk.verify).toBe('bun test')
+
+      // Close and reopen Settings overlay -> cleared caps must stay "none" (never revert to launch config)
+      terminal.sendInput('\u001b')
+      expect(bridge.app.isSettingsOverlayOpen()).toBe(false)
+      terminal.sendInput('c')
+      bridge.app.tui.renderNow()
+      const reopenedPlain = stripTerminalSequences(bridge.app.tui.getScreenLines().join('\n'))
+      expect(reopenedPlain).toContain('Max time')
+      expect(reopenedPlain).not.toContain('60m')
+      expect(reopenedPlain).not.toContain('$25')
+
+      bridge.stop(false)
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true })
+    }
   })
 })

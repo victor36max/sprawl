@@ -89,4 +89,39 @@ describe('ConcurrencySemaphore', () => {
     expect(sem.cancelAllQueued('winner_found')).toBe(1)
     await expect(p5).rejects.toThrow(SemaphoreCancelledError)
   })
+
+  it('dynamically adjusts maxConcurrent via setMaxConcurrent and drains queued waiters immediately', async () => {
+    const sem = new ConcurrencySemaphore(1)
+    await sem.acquire('a1')
+
+    const granted: string[] = []
+    const p2 = sem.acquire('a2').then(() => {
+      granted.push('a2')
+    })
+    const p3 = sem.acquire('a3').then(() => {
+      granted.push('a3')
+    })
+    expect(sem.queuedCount).toBe(2)
+
+    expect(() => sem.setMaxConcurrent(0)).toThrow(OrchestratorError)
+
+    // Raising maxConcurrent to 2 immediately grants a2 while a3 stays queued
+    sem.setMaxConcurrent(2)
+    await p2
+    expect(sem.maxConcurrent).toBe(2)
+    expect(granted).toEqual(['a2'])
+    expect(sem.activeCount).toBe(2)
+    expect(sem.queuedCount).toBe(1)
+
+    // Lowering maxConcurrent to 1 allows active slots to finish without admitting a3 yet
+    sem.setMaxConcurrent(1)
+    sem.release('a1')
+    expect(sem.activeCount).toBe(1)
+    expect(sem.queuedCount).toBe(1)
+
+    // Once active drops below 1, a3 acquires
+    sem.release('a2')
+    await p3
+    expect(granted).toEqual(['a2', 'a3'])
+  })
 })

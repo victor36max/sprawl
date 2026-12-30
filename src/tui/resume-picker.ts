@@ -1,0 +1,287 @@
+import {
+  type Component,
+  decodePrintableKey,
+  Key,
+  matchesKey,
+  type SelectItem,
+  SelectList,
+  type TuiMouseEvent,
+  type TuiMouseEventResult,
+  visibleWidth,
+  wrapTextWithAnsi,
+} from '@earendil-works/pi-tui'
+import { isResumableRunStatus, type RecentRunItem, resolveRunStatusHatch } from './launcher-types'
+import { createExposureSelectTheme } from './settings-submenus'
+import type { ExposureTheme } from './theme'
+import { PROSE_MAX_MEASURE } from './types'
+
+export interface ResumePickerCallbacks {
+  readonly onResume: (run: RecentRunItem) => void
+  readonly onInspect: (run: RecentRunItem) => void
+  readonly onStartNewRun: () => void
+  readonly onSelectionChange?: (run: RecentRunItem | undefined) => void
+}
+
+function singleLineExcerpt(text: string, maxLen = 64): string {
+  const clean = text.replace(/\s+/g, ' ').trim()
+  if (clean.length <= maxLen) {
+    return clean
+  }
+  return `${clean.slice(0, Math.max(1, maxLen - 1))}…`
+}
+
+export class ResumePickerPane implements Component {
+  readonly capturesViewportInput = true
+  private runs: readonly RecentRunItem[]
+  private readonly theme: ExposureTheme
+  private readonly callbacks: ResumePickerCallbacks
+  private selectList: SelectList | undefined
+  private selectedRun: RecentRunItem | undefined
+  private cachedWidth: number | undefined
+  private cachedLines: readonly string[] | undefined
+
+  constructor(
+    runs: readonly RecentRunItem[],
+    theme: ExposureTheme,
+    callbacks: ResumePickerCallbacks,
+  ) {
+    this.runs = runs
+    this.theme = theme
+    this.callbacks = callbacks
+    this.rebuildList()
+  }
+
+  setRuns(runs: readonly RecentRunItem[]): void {
+    this.runs = runs
+    this.rebuildList()
+    this.invalidate()
+  }
+
+  getSelectedRun(): RecentRunItem | undefined {
+    return this.selectedRun
+  }
+
+  private rebuildList(): void {
+    if (this.runs.length === 0) {
+      this.selectList = undefined
+      this.selectedRun = undefined
+      return
+    }
+
+    const items: SelectItem[] = this.runs.map((run) => {
+      const hatch = this.theme.hatch(
+        resolveRunStatusHatch(run.status),
+        run.status === 'paused_human',
+      )
+      const scorePart = run.bestScore !== null ? ` · ★${String(run.bestScore)}` : ''
+      const depthPart = `d${String(run.maxDepthReached)}/${String(run.maxDepth)}`
+      return {
+        value: run.id,
+        label: `${hatch} ${run.id}`,
+        description: `${depthPart}${scorePart} · ${run.ageLabel} · ${singleLineExcerpt(run.prompt, 56)}`,
+      }
+    })
+
+    const list = new SelectList(items, 10, createExposureSelectTheme(this.theme), {
+      minPrimaryColumnWidth: 20,
+      maxPrimaryColumnWidth: 30,
+    })
+
+    list.onSelectionChange = (item) => {
+      this.selectedRun = this.runs.find((run) => run.id === item.value)
+      this.callbacks.onSelectionChange?.(this.selectedRun)
+      this.invalidate()
+    }
+    list.onSelect = (item) => {
+      const matched = this.runs.find((run) => run.id === item.value)
+      if (!matched) {
+        return
+      }
+      if (isResumableRunStatus(matched.status)) {
+        this.callbacks.onResume(matched)
+      } else {
+        this.callbacks.onInspect(matched)
+      }
+    }
+
+    this.selectList = list
+    this.selectedRun = this.runs[0]
+  }
+
+  handleInput(data: string): void {
+    if (this.runs.length === 0 || !this.selectList) {
+      if (matchesKey(data, Key.enter) || (decodePrintableKey(data) ?? data) === 'n') {
+        this.callbacks.onStartNewRun()
+      }
+      return
+    }
+
+    const printable = decodePrintableKey(data) ?? data
+    if (printable === 'j') {
+      this.selectList.handleInput('\u001b[B')
+      this.syncSelectedFromList()
+      this.invalidate()
+      return
+    }
+    if (printable === 'k') {
+      this.selectList.handleInput('\u001b[A')
+      this.syncSelectedFromList()
+      this.invalidate()
+      return
+    }
+    if (printable === 'i') {
+      if (this.selectedRun) {
+        this.callbacks.onInspect(this.selectedRun)
+      }
+      return
+    }
+
+    this.selectList.handleInput(data)
+    this.syncSelectedFromList()
+    this.invalidate()
+  }
+
+  handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+    if (!this.selectList || event.y < 2) {
+      return undefined
+    }
+    const localEvent: TuiMouseEvent = {
+      ...event,
+      y: event.y - 2,
+    }
+    const res = this.selectList.handleMouse(localEvent)
+    if (res) {
+      this.syncSelectedFromList()
+      this.invalidate()
+    }
+    return res
+  }
+
+  private syncSelectedFromList(): void {
+    const item = this.selectList?.getSelectedItem()
+    if (item) {
+      const next = this.runs.find((run) => run.id === item.value)
+      if (next !== this.selectedRun) {
+        this.selectedRun = next
+        this.callbacks.onSelectionChange?.(this.selectedRun)
+      }
+    }
+  }
+
+  invalidate(): void {
+    this.cachedWidth = undefined
+    this.cachedLines = undefined
+    this.selectList?.invalidate()
+  }
+
+  render(width: number): readonly string[] {
+    const safeWidth = Math.max(1, Math.floor(width))
+    if (this.cachedLines !== undefined && this.cachedWidth === safeWidth) {
+      return this.cachedLines
+    }
+
+    const { theme } = this
+    const lines: string[] = []
+
+    const header = theme.alignLeftRight(
+      ` ${theme.style('RECENT RUNS · RESUME / INSPECT', 'Z8')}`,
+      theme.style(`${String(this.runs.length)} discovered `, 'Z8'),
+      safeWidth,
+      'Z3',
+    )
+    lines.push(header)
+    lines.push(theme.paintLine(theme.style('─'.repeat(safeWidth), 'Z5'), safeWidth, 'Z3'))
+
+    if (this.runs.length === 0 || !this.selectList) {
+      lines.push(theme.paintLine('', safeWidth, 'Z3'))
+      const emptyProseWidth = Math.max(1, Math.min(PROSE_MAX_MEASURE, safeWidth - 5))
+      const emptyLeadLines = wrapTextWithAnsi(
+        theme.style('No prior sprawl runs discovered in .sprawl/runs/ or ~/.sprawl/runs/.', 'Z9'),
+        emptyProseWidth,
+      )
+      emptyLeadLines.forEach((wrapped, idx) => {
+        const prefix = idx === 0 ? `  ${theme.hatch('queued')} ` : '     '
+        lines.push(theme.paintLine(`${prefix}${wrapped}`, safeWidth, 'Z3'))
+      })
+      const emptyHintLines = wrapTextWithAnsi(
+        theme.style('Press [1] or [Enter] to configure and launch your first swarm run.', 'Z8'),
+        emptyProseWidth,
+      )
+      for (const wrapped of emptyHintLines) {
+        lines.push(theme.paintLine(`     ${wrapped}`, safeWidth, 'Z3'))
+      }
+      lines.push(theme.paintLine('', safeWidth, 'Z3'))
+      lines.push(
+        theme.paintLine(
+          `  ${theme.hotkey('Enter', true)} ${theme.style('New Run Configurator', 'Z10', undefined, { bold: true })}`,
+          safeWidth,
+          'Z3',
+        ),
+      )
+
+      this.cachedWidth = safeWidth
+      this.cachedLines = lines
+      return lines
+    }
+
+    for (const row of this.selectList.render(safeWidth)) {
+      lines.push(theme.paintLine(row, safeWidth, 'Z3'))
+    }
+
+    const selected = this.selectedRun
+    if (selected) {
+      lines.push(theme.paintLine('', safeWidth, 'Z3'))
+      lines.push(theme.paintLine(theme.style('─'.repeat(safeWidth), 'Z5'), safeWidth, 'Z4'))
+
+      const hatch = theme.hatch(
+        resolveRunStatusHatch(selected.status),
+        selected.status === 'paused_human',
+      )
+      const resumable = isResumableRunStatus(selected.status)
+      const metaRight = theme.style(
+        `${selected.mode}/${selected.workspaceMode} · agents ${String(selected.totalAgents)}/${String(selected.maxAgents)} · depth ${String(selected.maxDepthReached)}/${String(selected.maxDepth)}`,
+        'Z8',
+      )
+      lines.push(
+        theme.alignLeftRight(
+          ` ${hatch} ${theme.style(selected.id, 'Z10', undefined, { bold: true })} ${theme.style(`[${selected.status}]`, 'Z8')}`,
+          `${metaRight} `,
+          safeWidth,
+          'Z4',
+        ),
+      )
+
+      const proseWidth = Math.max(1, Math.min(PROSE_MAX_MEASURE, safeWidth - 4))
+      for (const wrapped of wrapTextWithAnsi(theme.style(selected.prompt, 'Z9'), proseWidth)) {
+        lines.push(theme.paintLine(`  ${wrapped}`, safeWidth, 'Z4'))
+      }
+
+      const extraParts: string[] = [`Updated ${selected.ageLabel} ago`]
+      if (selected.bestScore !== null) {
+        extraParts.push(
+          `Best score ${String(selected.bestScore)} (${selected.verifyDirection ?? 'max'})`,
+        )
+      }
+      if (selected.reportPath !== null) {
+        extraParts.push(`Report ready`)
+      }
+      lines.push(theme.paintLine(`  ${theme.style(extraParts.join(' · '), 'Z8')}`, safeWidth, 'Z4'))
+
+      const actionLine = resumable
+        ? `  ${theme.hotkey('Enter', true)} ${theme.style('Resume Run', 'Z10', undefined, { bold: true })}   ${theme.hotkey('i', true)} ${theme.style('Inspect (read-only)', 'Z9')}`
+        : `  ${theme.hotkey('Enter/i', true)} ${theme.style('Inspect (read-only)', 'Z10', undefined, { bold: true })}`
+      lines.push(theme.paintLine(actionLine, safeWidth, 'Z4'))
+    }
+
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i]
+      if (line !== undefined && visibleWidth(line) > safeWidth) {
+        lines[i] = theme.paintLine(line, safeWidth, 'Z3')
+      }
+    }
+
+    this.cachedWidth = safeWidth
+    this.cachedLines = lines
+    return lines
+  }
+}

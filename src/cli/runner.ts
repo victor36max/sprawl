@@ -10,7 +10,7 @@ import {
 import { ensureCtlShim } from '@/cli/ctl-shim'
 import { HeadlessOrchestratorBridge, mapCliFormatToHeadlessFormat } from '@/cli/headless-bridge'
 import type { ParsedResumeCommand, ParsedRunCommand } from '@/cli/parser'
-import { TuiOrchestratorBridge } from '@/cli/tui-bridge'
+import { readPersistedOptionalCap, TuiOrchestratorBridge } from '@/cli/tui-bridge'
 import {
   ConfigError,
   validateVerificationConfig,
@@ -90,14 +90,6 @@ export function generateRunId(now: Date = new Date()): string {
   return `run-${datePart}-${timePart}-${randPart}`
 }
 
-function readPersistedNumber(
-  persisted: Readonly<Record<string, unknown>>,
-  key: string,
-): number | undefined {
-  const val = persisted[key]
-  return typeof val === 'number' && Number.isFinite(val) ? val : undefined
-}
-
 function readPersistedBoolean(
   persisted: Readonly<Record<string, unknown>>,
   key: string,
@@ -127,9 +119,9 @@ export function mergeResumedRunConfig(
     overrides.targetScore ??
     (verifyMode === 'numeric' ? (existingRun.targetScore ?? undefined) : undefined)
   const maxTimeMs =
-    overrides.maxTimeMs ?? readPersistedNumber(persisted, 'maxTimeMs') ?? loadedConfig.maxTimeMs
+    overrides.maxTimeMs ?? readPersistedOptionalCap(persisted, 'maxTimeMs', loadedConfig.maxTimeMs)
   const maxCost =
-    overrides.maxCost ?? readPersistedNumber(persisted, 'maxCost') ?? loadedConfig.maxCost
+    overrides.maxCost ?? readPersistedOptionalCap(persisted, 'maxCost', loadedConfig.maxCost)
   const sandbox =
     overrides.sandbox ?? readPersistedBoolean(persisted, 'sandbox') ?? loadedConfig.sandbox
   const headless =
@@ -153,8 +145,17 @@ export function mergeResumedRunConfig(
     ...(targetScore !== undefined ? { targetScore } : {}),
   })
 
+  const {
+    maxTimeMs: _loadedMaxTimeMs,
+    maxCost: _loadedMaxCost,
+    verify: _loadedVerify,
+    targetScore: _loadedTargetScore,
+    output: _loadedOutput,
+    ...restLoadedConfig
+  } = loadedConfig
+
   return {
-    ...loadedConfig,
+    ...restLoadedConfig,
     branchFactor: overrides.branchFactor ?? existingRun.branchFactor,
     maxDepth: overrides.maxDepth ?? existingRun.maxDepth,
     maxAgents: overrides.maxAgents ?? existingRun.maxAgents,
@@ -389,6 +390,9 @@ async function runOrchestratorWithUi(params: {
     store,
     orchestrator,
     initialRunId: runId,
+    config,
+    ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
+    ...(options.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
     ...(options.terminal !== undefined ? { terminal: options.terminal } : {}),
     ...(options.themeOptions !== undefined ? { themeOptions: options.themeOptions } : {}),
     writeOutput: (text) => {

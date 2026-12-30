@@ -12,6 +12,7 @@ import {
 import type { ResolvedRunConfig } from '@/config/loader'
 import { SprawlToolService } from '@/mcp/tool-service'
 import {
+  applyRuntimeGuardrails,
   buildOrchestratorSnapshot,
   cancelRemainingNonTerminalAgents,
   completeWinningAgent,
@@ -769,5 +770,99 @@ describe('orchestrator/controls', () => {
     now += 200
     const sweep = wd.sweep()
     expect(sweep.stalls.some((s) => s.agent.id === parent.id)).toBe(false)
+  })
+
+  it('applies runtime guardrail updates across semaphore, watchdog, and SQLite run config', async () => {
+    const store = SprawlStore.open(':memory:')
+    openStores.push(store)
+
+    const { run } = store.createRun({
+      id: 'ctrl-guardrails',
+      prompt: 'Tune guardrails live',
+      mode: 'non-repo',
+      rootPath: '/tmp/guardrails',
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 10,
+      maxConcurrent: 2,
+      config: { maxTimeMs: 60_000, maxCost: 5 },
+    })
+
+    const sem = new ConcurrencySemaphore(2)
+    let now = 1_000
+    const wd = new SwarmWatchdog({
+      store,
+      runId: run.id,
+      maxTimeMs: 60_000,
+      maxCostUsd: 5,
+      startedAtMs: 1_000,
+      nowMs: () => now,
+    })
+
+    await sem.acquire('a1')
+    await sem.acquire('a2')
+    let admittedA3 = false
+    const waitA3 = sem.acquire('a3').then(() => {
+      admittedA3 = true
+    })
+
+    const updated = applyRuntimeGuardrails({
+      runId: run.id,
+      store,
+      semaphore: sem,
+      watchdog: wd,
+      patch: {
+        maxConcurrent: 4,
+        maxAgents: 25,
+        maxTimeMs: 120_000,
+        maxCost: 15,
+      },
+    })
+
+    await waitA3
+    expect(admittedA3).toBe(true)
+    expect(sem.maxConcurrent).toBe(4)
+    expect(updated.maxConcurrent).toBe(4)
+    expect(updated.maxAgents).toBe(25)
+    expect(updated.config['maxTimeMs']).toBe(120_000)
+    expect(updated.config['maxCost']).toBe(15)
+    expect(wd.getMaxTimeMs()).toBe(120_000)
+    expect(wd.getMaxCostUsd()).toBe(15)
+
+    // Clearing optional caps via null removes them from watchdog and persists explicit null sentinels in SQLite config
+    const cleared = applyRuntimeGuardrails({
+      runId: run.id,
+      store,
+      semaphore: sem,
+      watchdog: wd,
+      patch: { maxTimeMs: null, maxCost: null },
+    })
+    expect(cleared.config['maxTimeMs']).toBeNull()
+    expect(cleared.config['maxCost']).toBeNull()
+    expect(wd.getMaxTimeMs()).toBeUndefined()
+    expect(wd.getMaxCostUsd()).toBeUndefined()
+
+    // Rejects invalid guardrail values
+    expect(() =>
+      applyRuntimeGuardrails({
+        runId: run.id,
+        store,
+        semaphore: sem,
+        watchdog: wd,
+        patch: { maxConcurrent: 0 },
+      }),
+    ).toThrow(OrchestratorError)
+    expect(() =>
+      applyRuntimeGuardrails({
+        runId: run.id,
+        store,
+        semaphore: sem,
+        watchdog: wd,
+        patch: { maxCost: -1 },
+      }),
+    ).toThrow(OrchestratorError)
+
+    now += 200_000
+    expect(wd.checkRunCaps()).toBeNull()
   })
 })

@@ -13,7 +13,9 @@ import type {
 import { AgentRunner } from '@/orchestrator/agent-runner'
 import {
   allocateChildAgentId,
+  applyRuntimeGuardrails,
   buildMcpHarnessPool,
+  type RuntimeGuardrailPatch,
   buildOrchestratorSnapshot,
   cancelRemainingNonTerminalAgents,
   completeWinningAgent,
@@ -35,14 +37,7 @@ import {
 } from '@/orchestrator/controls'
 import { ProposalEvaluator } from '@/orchestrator/evaluator'
 import { completeRunFinalization, flushSqliteWal } from '@/orchestrator/finalizer'
-import {
-  bootstrapRootCohort,
-  initializeNewRunRecord,
-  initializeResumedRunRecord,
-  markStoreEventHandled,
-  reconcileStoreEvents,
-  recoverResumedRunState,
-} from '@/orchestrator/recovery'
+import * as recovery from '@/orchestrator/recovery'
 import { MessageRouter } from '@/orchestrator/router'
 import { ConcurrencySemaphore, SemaphoreCancelledError } from '@/orchestrator/semaphore'
 import {
@@ -304,6 +299,16 @@ export class SwarmOrchestrator {
     })
   }
 
+  updateGuardrails(patch: RuntimeGuardrailPatch): RunRecord {
+    return applyRuntimeGuardrails({
+      runId: this.requireActiveRunId(),
+      store: this.store,
+      semaphore: this.semaphore,
+      watchdog: this.watchdog,
+      patch,
+    })
+  }
+
   async pause(reason = 'Paused by user'): Promise<void> {
     if (this.finished || this.runId === null) {
       return
@@ -345,7 +350,7 @@ export class SwarmOrchestrator {
     const isResume = this.options.resume === true
     let run: RunRecord
     if (isResume) {
-      const resumed = initializeResumedRunRecord({
+      const resumed = recovery.initializeResumedRunRecord({
         store: this.store,
         workspaceManager: this.workspaceManager,
         config: this.config,
@@ -354,7 +359,7 @@ export class SwarmOrchestrator {
       run = resumed.run
       this.lastProcessedEventId = resumed.lastProcessedEventId
     } else {
-      run = initializeNewRunRecord({
+      run = recovery.initializeNewRunRecord({
         store: this.store,
         workspaceManager: this.workspaceManager,
         config: this.config,
@@ -380,7 +385,7 @@ export class SwarmOrchestrator {
       this.bootstrapping = true
       try {
         if (isResume) {
-          await recoverResumedRunState({
+          await recovery.recoverResumedRunState({
             store: this.store,
             workspaceManager: this.workspaceManager,
             config: this.config,
@@ -399,7 +404,7 @@ export class SwarmOrchestrator {
               this.scheduleAgentWake(agentId, reason, priority),
           })
         } else {
-          await bootstrapRootCohort({
+          await recovery.bootstrapRootCohort({
             store: this.store,
             workspaceManager: this.workspaceManager,
             config: this.config,
@@ -866,7 +871,7 @@ export class SwarmOrchestrator {
     if (this.runId === null || !this.runActive || this.finished) {
       return
     }
-    this.lastProcessedEventId = await reconcileStoreEvents({
+    this.lastProcessedEventId = await recovery.reconcileStoreEvents({
       runId: this.runId,
       store: this.store,
       workspaceManager: this.workspaceManager,
@@ -1136,7 +1141,7 @@ export class SwarmOrchestrator {
     kind: string,
     matches: (payload: Readonly<Record<string, unknown>>) => boolean,
   ): void {
-    markStoreEventHandled({
+    recovery.markStoreEventHandled({
       store: this.store,
       runId: this.runId,
       lastProcessedEventId: this.lastProcessedEventId,

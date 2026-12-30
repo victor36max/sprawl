@@ -1,3 +1,6 @@
+import type { ConfigScope } from '@/config/index'
+import type { LiveGuardrailUpdate, LiveSettingsState } from './settings-overlay'
+
 export type RunMode = 'repo' | 'non-repo'
 
 export type RunStatus =
@@ -141,6 +144,8 @@ export interface ExposureState {
   readonly urgency?: UrgencyBannerView | null
   readonly pendingGate?: HumanGateProposalView | null
   readonly completion?: CompletionSummaryView | null
+  readonly settings?: LiveSettingsState
+  readonly readOnly?: boolean
 }
 
 export type SteerTarget =
@@ -155,6 +160,16 @@ export interface ExposureActions {
   readonly onSteerGate?: (proposalId: string, feedback: string) => void | Promise<void>
   readonly onExpandGate?: (proposalId: string) => void | Promise<void>
   readonly onAcceptBest?: () => void | Promise<void>
+  readonly onUpdateGuardrails?: (patch: LiveGuardrailUpdate) => void | Promise<void>
+  readonly onSaveDefaults?: (
+    scope: ConfigScope,
+    guardrails: {
+      readonly maxConcurrent: number
+      readonly maxAgents: number
+      readonly maxTimeMs?: number
+      readonly maxCost?: number
+    },
+  ) => string | void | Promise<string | void>
   readonly onPauseOrQuit?: (reason: 'user_quit' | 'sigint') => void | Promise<void>
 }
 
@@ -327,11 +342,14 @@ export function buildScoreSparkline(points: readonly ScorePointView[]): string {
 }
 
 export function canSteerRun(state: ExposureState): boolean {
+  if (state.readOnly === true) {
+    return false
+  }
   return state.status === 'running' || state.status === 'paused_human' || state.status === 'booting'
 }
 
 export function canPruneAgent(state: ExposureState, agent: AgentNodeView | undefined): boolean {
-  if (!agent) {
+  if (state.readOnly === true || !agent) {
     return false
   }
   if (state.status === 'completed' || state.status === 'failed' || state.status === 'cancelled') {
@@ -341,7 +359,7 @@ export function canPruneAgent(state: ExposureState, agent: AgentNodeView | undef
 }
 
 export function canExpandAgent(state: ExposureState, agent: AgentNodeView | undefined): boolean {
-  if (!agent) {
+  if (state.readOnly === true || !agent) {
     return false
   }
   if (state.status === 'completed' || state.status === 'failed' || state.status === 'cancelled') {
@@ -360,10 +378,16 @@ export function canExpandAgent(state: ExposureState, agent: AgentNodeView | unde
 }
 
 export function canOpenGate(state: ExposureState): boolean {
+  if (state.readOnly === true) {
+    return false
+  }
   return state.pendingGate !== undefined && state.pendingGate !== null
 }
 
 export function canAcceptBest(state: ExposureState): boolean {
+  if (state.readOnly === true) {
+    return false
+  }
   if (canOpenGate(state)) {
     return false
   }

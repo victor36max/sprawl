@@ -312,6 +312,7 @@ export class BottomActionRailComponent implements Component {
     const acceptBestEnabled = canAcceptBest(state)
     const acceptEnabled = gateEnabled || acceptBestEnabled
     const acceptLabel = gateEnabled ? 'Gate' : state.verifyMode === 'numeric' ? 'Best' : 'Gate'
+    const configEnabled = state.readOnly !== true
 
     const verb = (key: string, label: string, enabled: boolean): string =>
       `${theme.hotkey(key, enabled)} ${theme.style(label, enabled ? 'Z9' : 'Z7')}`
@@ -322,6 +323,7 @@ export class BottomActionRailComponent implements Component {
       verb('p', 'Prune', pruneEnabled),
       verb('x', 'Expand', expandEnabled),
       verb('a', acceptLabel, acceptEnabled),
+      verb('c', 'Config', configEnabled),
     ].join(sep)
 
     let left: string
@@ -332,17 +334,18 @@ export class BottomActionRailComponent implements Component {
         verb('p', 'Prune', pruneEnabled),
         verb('x', 'Exp', expandEnabled),
         verb('a', acceptLabel, acceptEnabled),
+        verb('c', 'Cfg', configEnabled),
       ].join(' ')
       const nav = theme.style('0-4', 'Z10', undefined, { bold: true })
       left = ` ${nav} ${narrowVerbs}`
-      right = `${theme.style('q', 'Z10', undefined, { bold: true })} ${theme.style('Pause', 'Z8')} `
+      right = `${theme.style('q', 'Z10', undefined, { bold: true })} ${theme.style(state.readOnly ? 'Back' : 'Pause', 'Z8')} `
     } else if (breakpoint === 'medium') {
       const nav = [
         `${theme.style('j/k', 'Z10', undefined, { bold: true })} ${theme.style('Sel', 'Z8')}`,
         `${theme.style('1-4', 'Z10', undefined, { bold: true })} ${theme.style('Tab', 'Z8')}`,
       ].join(sep)
       left = ` ${nav}${sep}${verbs}`
-      right = `${theme.style('q', 'Z10', undefined, { bold: true })} ${theme.style(`Pause (${state.runId})`, 'Z8')} `
+      right = `${theme.style('q', 'Z10', undefined, { bold: true })} ${theme.style(state.readOnly ? 'Back' : `Pause (${state.runId})`, 'Z8')} `
     } else {
       const nav = [
         `${theme.style('j/k', 'Z10', undefined, { bold: true })} ${theme.style('Select', 'Z8')}`,
@@ -350,7 +353,7 @@ export class BottomActionRailComponent implements Component {
         `${theme.style('^⇧F', 'Z10', undefined, { bold: true })} ${theme.style('Search', 'Z8')}`,
       ].join(sep)
       left = ` ${nav}${sep}${verbs}`
-      right = `${theme.style('q', 'Z10', undefined, { bold: true })} ${theme.style(`Pause (sprawl resume ${state.runId})`, 'Z8')} `
+      right = `${theme.style('q', 'Z10', undefined, { bold: true })} ${theme.style(state.readOnly ? 'Back to Launcher' : `Pause (sprawl resume ${state.runId})`, 'Z8')} `
     }
 
     const line = theme.alignLeftRight(left, right, safeWidth, 'Z2')

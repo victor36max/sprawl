@@ -1,0 +1,291 @@
+import { colorToRgb, stripTerminalSequences, visibleWidth } from '@earendil-works/pi-tui'
+import { describe, expect, it } from 'vitest'
+import { DEFAULT_RUN_CONFIG } from '@/config/index'
+import { ExposureLauncherTui } from './launcher-app'
+import { createLauncherDraft, type LauncherAction, type RecentRunItem } from './launcher-types'
+import { VirtualTerminal } from './virtual-terminal'
+
+function hasColorOrStyleSgr(line: string): boolean {
+  const esc = String.fromCharCode(27)
+  const parts = line.split(`${esc}[`)
+  for (let i = 1; i < parts.length; i += 1) {
+    const seq = parts[i] ?? ''
+    // Allow TuiAltScreen's segment reset (0m) and pi-tui Editor's reverse-video cursor (7m/27m).
+    if (!seq.startsWith('0m') && !seq.startsWith('7m') && !seq.startsWith('27m')) {
+      return true
+    }
+  }
+  return false
+}
+
+function makeDraft() {
+  return createLauncherDraft({
+    merged: {
+      branchFactor: DEFAULT_RUN_CONFIG.branchFactor,
+      maxDepth: DEFAULT_RUN_CONFIG.maxDepth,
+      maxAgents: DEFAULT_RUN_CONFIG.maxAgents,
+      maxConcurrent: DEFAULT_RUN_CONFIG.maxConcurrent,
+      verifyMode: 'pass-fail',
+      direction: 'max',
+      workspaceMode: 'auto',
+      sandbox: false,
+      headless: false,
+      profiles: {
+        agy: { name: 'agy', harness: 'agy' },
+        pi: { name: 'pi', harness: 'pi' },
+      },
+    },
+    detectedHarnesses: ['agy', 'pi'],
+    availableProfiles: {
+      agy: { name: 'agy', harness: 'agy' },
+      pi: { name: 'pi', harness: 'pi' },
+    },
+    activePoolNames: ['agy', 'pi'],
+    sources: {},
+    defaultScope: 'project',
+  })
+}
+
+const RECENT_RUNS: readonly RecentRunItem[] = [
+  {
+    id: 'run-20261230-alpha',
+    status: 'paused_human',
+    mode: 'repo',
+    workspaceMode: 'worktree',
+    prompt: 'Speed up JSON parser hot path',
+    totalAgents: 5,
+    maxAgents: 20,
+    maxDepthReached: 1,
+    maxDepth: 3,
+    bestScore: 42.5,
+    verifyDirection: 'max',
+    updatedAt: '2026-12-30T15:00:00.000Z',
+    ageLabel: '3m',
+    reportPath: null,
+  },
+]
+
+describe('ExposureLauncherTui', () => {
+  it('renders cleanly on VirtualTerminal across 60, 90, 140 cols and NO_COLOR without full-screen clear wipes', () => {
+    for (const color of ['truecolor', 'none'] as const) {
+      for (const width of [60, 90, 140]) {
+        const terminal = new VirtualTerminal({ columns: width, rows: 34 })
+        const launcher = new ExposureLauncherTui({
+          draft: makeDraft(),
+          recentRuns: RECENT_RUNS,
+          workspaceLabel: 'sprawl',
+          workspaceMode: 'repo',
+          terminal,
+          themeOptions: { color },
+          onSaveDefaults: () => '/tmp/.sprawl/config.json',
+        })
+
+        const newRunFrame = launcher.renderFrame(width, 34)
+        expect(newRunFrame).toHaveLength(34)
+        const plainNewRun = stripTerminalSequences(newRunFrame.join('\n'))
+        expect(plainNewRun).toContain('SPRAWL')
+        expect(plainNewRun).toContain('[1] New Run')
+        expect(plainNewRun).toContain('[2] Recent Runs (1)')
+
+        for (const line of newRunFrame) {
+          expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+          if (color === 'none') {
+            expect(hasColorOrStyleSgr(line)).toBe(false)
+          }
+        }
+
+        launcher.selectTab('recent-runs')
+        const recentFrame = launcher.renderFrame(width, 34)
+        const plainRecent = stripTerminalSequences(recentFrame.join('\n'))
+        expect(plainRecent).toContain('run-20261230-alpha')
+        expect(plainRecent).toContain('░░')
+        for (const line of recentFrame) {
+          expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+        }
+      }
+    }
+  })
+
+  it('launches a run via VirtualTerminal input without emitting \\x1b[2J wipes and stops cleanly', async () => {
+    const terminal = new VirtualTerminal({ columns: 140, rows: 34 })
+    const launcher = new ExposureLauncherTui({
+      draft: makeDraft(),
+      recentRuns: RECENT_RUNS,
+      workspaceLabel: 'sprawl',
+      workspaceMode: 'repo',
+      terminal,
+      themeOptions: { color: 'truecolor' },
+      onSaveDefaults: () => '/tmp/.sprawl/config.json',
+    })
+
+    const runPromise = launcher.run()
+    expect(terminal.isStarted).toBe(true)
+    terminal.clearWrites()
+
+    // Typing digits '1' and '2' inside prompt editor must insert text, NOT switch launcher tabs
+    for (const ch of 'Fix bug 12') {
+      terminal.sendInput(ch)
+    }
+    launcher.tui.renderNow()
+    expect(launcher.getActiveTab()).toBe('new-run')
+    expect(launcher.configurator.getDraft().prompt).toBe('Fix bug 12')
+    expect(terminal.getCombinedOutput()).not.toContain('\u001b[2J')
+
+    // Ctrl+R launches the run
+    terminal.sendInput('\u0012')
+    const action: LauncherAction = await runPromise
+    expect(action.kind).toBe('launch')
+    if (action.kind === 'launch') {
+      expect(action.prompt).toBe('Fix bug 12')
+      expect(action.overrides.pool).toEqual(['agy', 'pi'])
+    }
+    expect(terminal.isStarted).toBe(false)
+    expect(terminal.getCombinedOutput()).not.toContain('\u001b[2J')
+  })
+
+  it('switches to Recent Runs via Alt+2 and resolves resume/inspect/quit actions', async () => {
+    // 1. Resume action via Enter on paused run
+    const term1 = new VirtualTerminal({ columns: 90, rows: 30 })
+    const l1 = new ExposureLauncherTui({
+      draft: makeDraft(),
+      recentRuns: RECENT_RUNS,
+      workspaceLabel: 'sprawl',
+      workspaceMode: 'repo',
+      terminal: term1,
+      themeOptions: { color: 'none' },
+      onSaveDefaults: () => {},
+    })
+    const p1 = l1.run()
+    term1.sendInput('\u001b2') // Alt+2 -> Recent Runs
+    expect(l1.getActiveTab()).toBe('recent-runs')
+    term1.sendInput('\r') // Enter -> Resume
+    expect(await p1).toEqual({ kind: 'resume', runId: 'run-20261230-alpha' })
+
+    // 2. Inspect action via 'i'
+    const term2 = new VirtualTerminal({ columns: 90, rows: 30 })
+    const l2 = new ExposureLauncherTui({
+      draft: makeDraft(),
+      recentRuns: RECENT_RUNS,
+      workspaceLabel: 'sprawl',
+      workspaceMode: 'repo',
+      initialTab: 'recent-runs',
+      terminal: term2,
+      themeOptions: { color: 'none' },
+      onSaveDefaults: () => {},
+    })
+    const p2 = l2.run()
+    term2.sendInput('i')
+    expect(await p2).toEqual({ kind: 'inspect', runId: 'run-20261230-alpha' })
+
+    // 3. Ctrl+C quits cleanly
+    const term3 = new VirtualTerminal({ columns: 60, rows: 24 })
+    const l3 = new ExposureLauncherTui({
+      draft: makeDraft(),
+      recentRuns: [],
+      workspaceLabel: 'sprawl',
+      workspaceMode: 'non-repo',
+      terminal: term3,
+      themeOptions: { color: 'none' },
+      onSaveDefaults: () => {},
+    })
+    const p3 = l3.run()
+    term3.sendInput('\u0003')
+    expect(await p3).toEqual({ kind: 'quit' })
+  })
+
+  it('scrolls narrow/medium Configurator via ScrollView on Tab/PageDown and strips FILTRATION from disabled rail hotkeys', async () => {
+    // 1. Narrow 60x24 terminal: prompt starts visible; Tab to settings scrolls RUN CONFIGURATION into view
+    const term = new VirtualTerminal({ columns: 60, rows: 24 })
+    const launcher = new ExposureLauncherTui({
+      draft: makeDraft(),
+      recentRuns: [],
+      workspaceLabel: 'sprawl',
+      workspaceMode: 'repo',
+      terminal: term,
+      themeOptions: { color: 'truecolor' },
+      onSaveDefaults: () => '/tmp/.sprawl/config.json',
+    })
+
+    const { r, g, b } = colorToRgb(launcher.theme.colors.FILTRATION)
+    const filtrationRgb = `${String(r)};${String(g)};${String(b)}`
+
+    const runPromise = launcher.run()
+    const initialLines = launcher.tui.getScreenLines()
+    const initialRail = initialLines[initialLines.length - 1] ?? ''
+    // Empty prompt -> Launch hotkey (^R Run) in bottom rail must NOT be styled with FILTRATION
+    expect(initialRail).toContain('Run')
+    expect(initialRail.split('·')[0]).not.toContain(filtrationRgb)
+
+    // Switch to settings via Tab -> ScrollView scrolls down so SettingsList items are visible in 24-row viewport
+    term.sendInput('\t')
+    launcher.tui.renderNow()
+    expect(launcher.configurator.getFocusZone()).toBe('settings')
+    expect(launcher.configuratorScrollView.scrollTop).toBeGreaterThan(0)
+    const scrolledPlain = stripTerminalSequences(launcher.tui.getScreenLines().join('\n'))
+    expect(scrolledPlain).toContain('RUN CONFIGURATION')
+    expect(scrolledPlain).toContain('Branch factor (-n)')
+    expect(scrolledPlain).toContain('Workspace mode')
+
+    // Tab back to prompt scrolls back to top
+    term.sendInput('\t')
+    launcher.tui.renderNow()
+    expect(launcher.configurator.getFocusZone()).toBe('prompt')
+    expect(launcher.configuratorScrollView.scrollTop).toBe(0)
+
+    // Switch to empty Recent Runs tab -> disabled Enter (Resume) and i (Inspect) must NOT have FILTRATION
+    term.sendInput('\u001b2')
+    launcher.tui.renderNow()
+    const emptyRecentLines = launcher.tui.getScreenLines()
+    const emptyRecentRail = emptyRecentLines[emptyRecentLines.length - 1] ?? ''
+    expect(emptyRecentRail).not.toContain(filtrationRgb)
+
+    // Return to New Run, type prompt -> Launch hotkey gains FILTRATION and launch handoff exits alt-screen without dumping static frame
+    term.sendInput('\u001b1')
+    for (const ch of 'Solve task') {
+      term.sendInput(ch)
+    }
+    launcher.tui.renderNow()
+    const readyLines = launcher.tui.getScreenLines()
+    const readyRail = readyLines[readyLines.length - 1] ?? ''
+    expect(readyRail.split('·')[0]).toContain(filtrationRgb)
+
+    term.clearWrites()
+    term.sendInput('\u0012') // Ctrl+R Launch
+    const action = await runPromise
+    expect(action.kind).toBe('launch')
+    // TuiAltScreen.stop({ preserveScreen: true }) exits alt-screen cleanly without dumping the
+    // static launcher frame into main terminal scrollback on handoff to the live dashboard.
+    const exitOutput = stripTerminalSequences(term.getCombinedOutput())
+    expect(exitOutput).not.toContain('PROBLEM PROMPT')
+  })
+
+  it('ignores Kitty Ctrl+C key-release events while still quitting on Ctrl+C key-press', async () => {
+    const term = new VirtualTerminal({ columns: 90, rows: 30 })
+    const resolved: LauncherAction[] = []
+    const launcher = new ExposureLauncherTui({
+      draft: makeDraft(),
+      recentRuns: RECENT_RUNS,
+      workspaceLabel: 'sprawl',
+      workspaceMode: 'repo',
+      initialTab: 'recent-runs',
+      terminal: term,
+      themeOptions: { color: 'none' },
+      onSaveDefaults: () => {},
+      onAction: (action) => {
+        resolved.push(action)
+      },
+    })
+
+    const runPromise = launcher.run()
+    // Kitty keyboard protocol flag 2 key-release for Ctrl+C (e.g., lifting keys after exiting Inspect)
+    term.sendInput('\u001b[99;5:3u')
+    expect(resolved).toEqual([])
+    expect(term.isStarted).toBe(true)
+
+    // Subsequent real Kitty Ctrl+C key-press quits cleanly
+    term.sendInput('\u001b[99;5u')
+    expect(await runPromise).toEqual({ kind: 'quit' })
+    expect(resolved).toEqual([{ kind: 'quit' }])
+    expect(term.isStarted).toBe(false)
+  })
+})

@@ -27,6 +27,18 @@ export {
   type ResolvedHarnessPool,
 } from '@/config/pool'
 export {
+  loadLauncherConfigDraft,
+  profileToConfigInput,
+  resolveConfigFilePath,
+  saveSprawlConfig,
+  type ConfigScope,
+  type LauncherConfigDraft,
+  type LoadLauncherConfigDraftOptions,
+  type ResolveConfigPathOptions,
+  type SaveSprawlConfigOptions,
+  type SaveSprawlConfigResult,
+} from '@/config/writer'
+export {
   AUTO_DETECT_HARNESSES,
   ConfigError,
   ConfigFileSchema,
