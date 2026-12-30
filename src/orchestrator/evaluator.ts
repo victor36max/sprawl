@@ -185,8 +185,10 @@ export class ProposalEvaluator {
       ) {
         continue
       }
-      await this.openHumanGate(fresh, next.criticResult)
-      return this.pendingHumanGate !== null
+      const opened = await this.openHumanGate(fresh, next.criticResult)
+      if (opened) {
+        return true
+      }
     }
     return false
   }
@@ -228,18 +230,19 @@ export class ProposalEvaluator {
   /**
    * Opens the Human Gate for a Critic-approved proposal (also used on crash resume).
    * If a gate is already active, preserves this proposal in a FIFO queue so it is never lost.
+   * Returns `true` if this call opened a Human Gate, or `false` if queued/skipped.
    */
   async openHumanGate(
     proposal: ProposalRecord,
     criticResult: CriticEvaluationResult | null,
-  ): Promise<void> {
+  ): Promise<boolean> {
     if (this.pendingHumanGate !== null || this.openingHumanGate) {
       this.enqueuePendingHumanGate(proposal, criticResult)
-      return
+      return false
     }
     const agent = this.store.getAgent(proposal.agentId)
     if (agent === null) {
-      return
+      return false
     }
 
     this.openingHumanGate = true
@@ -257,7 +260,7 @@ export class ProposalEvaluator {
       }
 
       if (!this.callbacks.isRunActive()) {
-        return
+        return false
       }
 
       const keyFindings = collectChannelMessagesByName(
@@ -286,12 +289,17 @@ export class ProposalEvaluator {
         },
       })
 
+      // Clear opening guard before emitting so synchronous listeners resolving this gate
+      // can cleanly chain into any subsequent queued Human Gate.
+      this.openingHumanGate = false
+
       this.callbacks.emit({
         type: 'human_gate_opened',
         runId: this.runId,
         timestamp: gate.openedAt,
         gate,
       })
+      return true
     } finally {
       this.openingHumanGate = false
     }
@@ -450,7 +458,6 @@ export class ProposalEvaluator {
         feedback: trimmed,
       })
 
-      this.semaphore.resumeAdmissions()
       this.watchdog.recordProgress(gate.agent.id)
       this.router.enqueueDirectPrompt(
         gate.agent.id,
@@ -458,12 +465,14 @@ export class ProposalEvaluator {
         { reason: 'human_gate_steered', priority: 25 },
       )
       this.callbacks.onScheduleWake(gate.agent.id, 'human_gate_steered', 25)
-      const openedNext = await this.openNextQueuedHumanGate()
-      if (!openedNext) {
-        this.callbacks.onRequestQuiescenceCheck()
-      }
     } finally {
       this.resolvingHumanGate = false
+    }
+
+    const openedNext = await this.openNextQueuedHumanGate()
+    if (!openedNext) {
+      this.semaphore.resumeAdmissions()
+      this.callbacks.onRequestQuiescenceCheck()
     }
   }
 
@@ -529,8 +538,9 @@ export class ProposalEvaluator {
     }
     const targetAgentId = this.resolveHumanGateExpansionTarget(proposalId)
     this.resolvingHumanGate = true
+    let expanded: T
     try {
-      const expanded = await performExpand(targetAgentId)
+      expanded = await performExpand(targetAgentId)
 
       if (this.pendingHumanGate?.proposal.id === proposalId) {
         this.pendingHumanGate = null
@@ -553,16 +563,16 @@ export class ProposalEvaluator {
           decision: 'expanded',
         })
       }
-
-      const openedNext = await this.openNextQueuedHumanGate()
-      if (!openedNext) {
-        this.semaphore.resumeAdmissions()
-        this.callbacks.onRequestQuiescenceCheck()
-      }
-      return expanded
     } finally {
       this.resolvingHumanGate = false
     }
+
+    const openedNext = await this.openNextQueuedHumanGate()
+    if (!openedNext) {
+      this.semaphore.resumeAdmissions()
+      this.callbacks.onRequestQuiescenceCheck()
+    }
+    return expanded
   }
 
   private async evaluateProposal(proposal: ProposalRecord): Promise<void> {

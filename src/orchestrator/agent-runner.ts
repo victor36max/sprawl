@@ -247,43 +247,45 @@ export class AgentRunner {
       await entry.handle.sendTurn(decision.message)
       entry.waking = false
       if (entry.exited && entry.holdsSlot) {
-        // Warm session exited concurrently before completing the turn; avoid stranding agent/slot.
-        const current = this.store.getAgent(agent.id)
-        if (current !== null && current.status === 'running') {
-          const slept = this.store.transitionAgentStatus(agent.id, 'sleeping')
-          this.emitStatusChange(slept, 'running')
-        }
-        this.router.markTurnEnded(agent.id)
-        this.releaseSessionSlot(entry)
-        this.callbacks.onSessionExited(agent.id)
+        // Warm session exited concurrently while sendTurn() resolved; preserve the drained
+        // digest, wait for clean teardown, and restart via a fresh resumed session.
+        return this.recoverFromDeadWarmSession(agent.id, entry, decision.message)
       }
       return true
     } catch {
       // Warm session died while sleeping; reclaim slot ownership BEFORE awaiting entry.done
       // so the exiting session's .finally cannot release the newly acquired wake slot.
-      entry.holdsSlot = false
-      entry.waking = false
-      this.router.markTurnEnded(agent.id)
-      this.router.requeueTurnMessage(agent.id, decision.message)
-      entry.stopRequested = true
-      await entry.handle.stop('SIGTERM').catch(() => {})
-      await entry.done.catch(() => {})
-      if (this.liveSessions.get(agent.id) === entry) {
-        this.liveSessions.delete(agent.id)
-      }
-
-      const freshRun = this.store.getRun(this.runId)
-      const freshAgent = this.store.getAgent(agent.id)
-      if (
-        freshRun === null ||
-        freshAgent === null ||
-        TERMINAL_AGENT_STATUSES.has(freshAgent.status) ||
-        !this.callbacks.isRunActive()
-      ) {
-        return false
-      }
-      return this.startFreshSession(freshRun, freshAgent, { resumed: true, isWake: true })
+      return this.recoverFromDeadWarmSession(agent.id, entry, decision.message)
     }
+  }
+
+  private async recoverFromDeadWarmSession(
+    agentId: string,
+    entry: LiveSessionEntry,
+    message: string,
+  ): Promise<boolean> {
+    entry.holdsSlot = false
+    entry.waking = false
+    this.router.markTurnEnded(agentId)
+    this.router.requeueTurnMessage(agentId, message)
+    entry.stopRequested = true
+    await entry.handle.stop('SIGTERM').catch(() => {})
+    await entry.done.catch(() => {})
+    if (this.liveSessions.get(agentId) === entry) {
+      this.liveSessions.delete(agentId)
+    }
+
+    const freshRun = this.store.getRun(this.runId)
+    const freshAgent = this.store.getAgent(agentId)
+    if (
+      freshRun === null ||
+      freshAgent === null ||
+      TERMINAL_AGENT_STATUSES.has(freshAgent.status) ||
+      !this.callbacks.isRunActive()
+    ) {
+      return false
+    }
+    return this.startFreshSession(freshRun, freshAgent, { resumed: true, isWake: true })
   }
 
   private async startFreshSession(
@@ -577,16 +579,20 @@ export class AgentRunner {
               afterStall === null ||
               TERMINAL_AGENT_STATUSES.has(afterStall.status) ||
               afterStall.status === 'sleeping' ||
-              isExpanding
+              isExpanding ||
+              turnStall.action === 'wake_parent'
             ) {
               let latest = afterStall
+              let previousStatus: AgentRecord['status'] | null = null
               if (latest !== null && latest.status === 'running') {
-                const previousStatus = latest.status
+                previousStatus = latest.status
                 latest = this.store.transitionAgentStatus(agentId, 'sleeping')
-                this.emitStatusChange(latest, previousStatus)
               }
               this.router.markTurnEnded(agentId)
               this.releaseSessionSlot(entry)
+              if (latest !== null && previousStatus !== null) {
+                this.emitStatusChange(latest, previousStatus)
+              }
               if (latest?.status === 'sleeping') {
                 this.callbacks.onAgentSlept(latest)
               }
@@ -615,14 +621,15 @@ export class AgentRunner {
           // No unread messages (or agent called spawn_children): transition to sleeping and release slot.
           const currentAgent = this.store.getAgent(agentId)
           if (currentAgent !== null && !TERMINAL_AGENT_STATUSES.has(currentAgent.status)) {
+            const previousStatus = currentAgent.status
             const sleptAgent =
-              currentAgent.status === 'sleeping'
+              previousStatus === 'sleeping'
                 ? currentAgent
                 : this.store.transitionAgentStatus(agentId, 'sleeping')
-            if (currentAgent.status !== 'sleeping') {
-              this.emitStatusChange(sleptAgent, currentAgent.status)
-            }
             this.releaseSessionSlot(entry)
+            if (previousStatus !== 'sleeping') {
+              this.emitStatusChange(sleptAgent, previousStatus)
+            }
             if (this.router.hasPendingWork(agentId)) {
               this.callbacks.onScheduleWake(agentId, 'unread_after_yield', 8)
             }
@@ -647,6 +654,8 @@ export class AgentRunner {
       }
     }
 
+    entry.exited = true
+
     if (entry.waking || entry.stopRequested || !this.callbacks.isRunActive()) {
       return
     }
@@ -670,20 +679,26 @@ export class AgentRunner {
         entry.lastError !== null
           ? `CLI exited with code ${String(normalizedExitCode)}: ${entry.lastError}`
           : `CLI exited unexpectedly with code ${String(normalizedExitCode)}`
+      this.router.markTurnEnded(agentId)
+      this.releaseSessionSlot(entry)
       await this.failAgent(currentAgent, detail)
       return
     }
 
     // Clean exit (exitCode === 0):
-    // First release slot and ensure agent isn't stuck in `running`.
+    // First mark turn ended, transition running -> sleeping, and release slot before emitting
+    // status changes or scheduling wakes (so clean exits without a prior turn_complete aren't
+    // dropped by router.isInTurn(agentId) and synchronous listeners cannot violate maxConcurrent).
+    const previousStatus = currentAgent.status
     const sleepingAgent =
-      currentAgent.status === 'running'
+      previousStatus === 'running'
         ? this.store.transitionAgentStatus(agentId, 'sleeping')
         : currentAgent
-    if (currentAgent.status === 'running') {
-      this.emitStatusChange(sleepingAgent, currentAgent.status)
-    }
+    this.router.markTurnEnded(agentId)
     this.releaseSessionSlot(entry)
+    if (previousStatus === 'running') {
+      this.emitStatusChange(sleepingAgent, previousStatus)
+    }
 
     // If unread messages or direct prompts arrived before/during exit, wake via fresh resumed session.
     if (this.router.hasPendingWork(agentId)) {
