@@ -1,0 +1,179 @@
+import { describe, expect, it } from 'vitest'
+import { CliParseError, formatCommandHelp, parseCliArgs } from '@/cli/parser'
+
+describe('parseCliArgs', () => {
+  it('parses global help and version flags', () => {
+    expect(parseCliArgs([])).toEqual({ kind: 'help' })
+    expect(parseCliArgs(['-h'])).toEqual({ kind: 'help' })
+    expect(parseCliArgs(['--help'])).toEqual({ kind: 'help' })
+    expect(parseCliArgs(['-v'])).toEqual({ kind: 'version' })
+    expect(parseCliArgs(['--version'])).toEqual({ kind: 'version' })
+    expect(parseCliArgs(['run', '--help'])).toEqual({ kind: 'help', command: 'run' })
+    expect(parseCliArgs(['status', '-h'])).toEqual({ kind: 'help', command: 'status' })
+    expect(parseCliArgs(['inspect', '--help'])).toEqual({ kind: 'help', command: 'inspect' })
+  })
+
+  it('parses sprawl run with all documented options and flags', () => {
+    const parsed = parseCliArgs([
+      'run',
+      'Optimize SQL query latency',
+      '-n',
+      '4',
+      '--max-depth',
+      '2',
+      '--max-agents=15',
+      '--max-concurrent',
+      '5',
+      '--max-time',
+      '1h30m',
+      '--max-cost',
+      '42.5',
+      '--verify',
+      'bun run bench',
+      '--verify-mode',
+      'numeric',
+      '--target-score',
+      '-0.5',
+      '--direction',
+      'min',
+      '--pool',
+      'agy-high',
+      'pi-default',
+      '--sandbox',
+      '--headless',
+      '--output',
+      './results',
+      '--format',
+      'text',
+      '--json',
+    ])
+
+    expect(parsed).toEqual({
+      kind: 'run',
+      prompt: 'Optimize SQL query latency',
+      overrides: {
+        branchFactor: 4,
+        maxDepth: 2,
+        maxAgents: 15,
+        maxConcurrent: 5,
+        maxTimeMs: 5_400_000,
+        maxCost: 42.5,
+        verify: 'bun run bench',
+        verifyMode: 'numeric',
+        targetScore: -0.5,
+        direction: 'min',
+        pool: ['agy-high', 'pi-default'],
+        sandbox: true,
+        headless: true,
+        output: './results',
+      },
+      json: true,
+      format: 'text',
+    })
+  })
+
+  it('supports repeated, comma-separated, and pre-prompt --pool plus boolean negation and -- separator', () => {
+    const prePrompt = parseCliArgs([
+      'run',
+      '--pool',
+      'agy-high,pi-default',
+      '--pool=claude-opus',
+      '--no-sandbox',
+      '--no-headless',
+      '--',
+      '-weird prompt',
+    ])
+
+    expect(prePrompt).toEqual({
+      kind: 'run',
+      prompt: '-weird prompt',
+      overrides: {
+        pool: ['agy-high', 'pi-default', 'claude-opus'],
+        sandbox: false,
+        headless: false,
+      },
+      json: false,
+    })
+  })
+
+  it('parses sprawl resume, status, and inspect commands', () => {
+    expect(
+      parseCliArgs(['resume', 'run-123', '--max-concurrent', '8', '--headless', '--json']),
+    ).toEqual({
+      kind: 'resume',
+      runId: 'run-123',
+      overrides: {
+        maxConcurrent: 8,
+        headless: true,
+      },
+      json: true,
+    })
+
+    expect(parseCliArgs(['status'])).toEqual({
+      kind: 'status',
+      json: false,
+    })
+
+    expect(parseCliArgs(['status', 'run-123', '--json'])).toEqual({
+      kind: 'status',
+      runId: 'run-123',
+      json: true,
+    })
+
+    expect(
+      parseCliArgs(['inspect', 'run-123', '--agent', 'a1.2', '--channel=findings', '--json']),
+    ).toEqual({
+      kind: 'inspect',
+      runId: 'run-123',
+      agentId: 'a1.2',
+      channel: 'findings',
+      json: true,
+    })
+  })
+
+  it('rejects invalid flags, missing required arguments, invalid numbers, and invalid durations', () => {
+    const badInvocations: ReadonlyArray<{
+      readonly args: readonly string[]
+      readonly pattern: RegExp
+    }> = [
+      { args: ['bogus'], pattern: /Unknown command or option: bogus/ },
+      { args: ['run'], pattern: /Missing required <prompt>/ },
+      { args: ['run', '   '], pattern: /cannot be empty/ },
+      { args: ['run', 'a', 'b'], pattern: /Unexpected extra positional argument/ },
+      { args: ['run', 'x', '--unknown-flag'], pattern: /Unknown option "--unknown-flag"/ },
+      { args: ['run', 'x', '-n', '0'], pattern: /integer >= 1/ },
+      { args: ['run', 'x', '-n', '3.5'], pattern: /integer >= 1/ },
+      { args: ['run', 'x', '--max-depth', '-1'], pattern: /integer >= 0/ },
+      { args: ['run', 'x', '--max-cost', '-5'], pattern: /positive number > 0/ },
+      { args: ['run', 'x', '--max-time', '99w'], pattern: /Invalid duration "99w"/ },
+      { args: ['run', 'x', '--verify-mode', 'fuzzy'], pattern: /pass-fail \| numeric/ },
+      { args: ['run', 'x', '--direction', 'sideways'], pattern: /max \| min/ },
+      { args: ['run', 'x', '--pool', 'a,,b'], pattern: /profile names cannot be empty/ },
+      { args: ['run', 'x', '--pool'], pattern: /Missing required value for "--pool"/ },
+      { args: ['run', 'x', '--sandbox=true'], pattern: /does not accept a value/ },
+      { args: ['resume'], pattern: /Missing required <run-id>/ },
+      { args: ['status', 'r1', 'r2'], pattern: /Unexpected extra positional/ },
+      { args: ['status', '--headless'], pattern: /Unknown option "--headless"/ },
+      { args: ['inspect'], pattern: /Missing required <run-id>/ },
+      { args: ['inspect', 'r1', '--agent'], pattern: /Missing required value for "--agent"/ },
+    ]
+
+    for (const { args, pattern } of badInvocations) {
+      expect(() => parseCliArgs(args)).toThrow(CliParseError)
+      expect(() => parseCliArgs(args)).toThrow(pattern)
+    }
+  })
+
+  it('formats top-level and per-command help text with documented flags', () => {
+    const topHelp = formatCommandHelp('sprawl', '0.1.0')
+    expect(topHelp).toContain('--branch-factor')
+    expect(topHelp).toContain('--max-concurrent')
+    expect(topHelp).toContain('--verify-mode')
+    expect(topHelp).toContain('--pool')
+
+    expect(formatCommandHelp('sprawl', '0.1.0', 'run')).toContain('sprawl run "<problem prompt>"')
+    expect(formatCommandHelp('sprawl', '0.1.0', 'resume')).toContain('sprawl resume <run-id>')
+    expect(formatCommandHelp('sprawl', '0.1.0', 'status')).toContain('sprawl status [run-id]')
+    expect(formatCommandHelp('sprawl', '0.1.0', 'inspect')).toContain('--channel <name>')
+  })
+})

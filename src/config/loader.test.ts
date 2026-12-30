@@ -1,0 +1,192 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { describe, expect, it } from 'vitest'
+import { loadRunConfig, mergeConfigLayers, readConfigFile } from '@/config/loader'
+import { ConfigError } from '@/config/schema'
+
+function writeJson(dir: string, relPath: string, data: unknown): string {
+  const fullPath = join(dir, relPath)
+  mkdirSync(join(dir, '.sprawl'), { recursive: true })
+  writeFileSync(fullPath, JSON.stringify(data, null, 2))
+  return fullPath
+}
+
+describe('config loading and precedence', () => {
+  it('merges precedence: CLI flags > .sprawl/config.json > ~/.sprawl/config.json > built-in defaults', () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), 'sprawl-cfg-'))
+    const homeDir = join(tempRoot, 'home')
+    const projectDir = join(tempRoot, 'project')
+    mkdirSync(homeDir, { recursive: true })
+    mkdirSync(projectDir, { recursive: true })
+
+    try {
+      const userPath = writeJson(homeDir, '.sprawl/config.json', {
+        branchFactor: 4,
+        maxDepth: 5,
+        maxAgents: 30,
+        maxConcurrent: 8,
+        maxTime: '2h',
+        sandbox: true,
+        defaultPool: ['agy-user', 'pi-user'],
+        criticProfile: 'pi-user',
+        profiles: {
+          'agy-user': { harness: 'agy', effort: 'medium' },
+          'pi-user': { harness: 'pi', thinking: 'high' },
+        },
+      })
+
+      const projectPath = writeJson(projectDir, '.sprawl/config.json', {
+        branchFactor: 5,
+        maxDepth: 2,
+        maxTime: '45m',
+        verify: 'bun test',
+        verifyMode: 'numeric',
+        direction: 'min',
+        defaultPool: ['agy-proj', 'pi-user'],
+        profiles: {
+          'agy-proj': { harness: 'agy', effort: 'high' },
+        },
+      })
+
+      const resolved = loadRunConfig({
+        cwd: projectDir,
+        homeDir,
+        cli: {
+          branchFactor: 6,
+          sandbox: false,
+          targetScore: 10.5,
+        },
+      })
+
+      expect(resolved.branchFactor).toBe(6)
+      expect(resolved.maxDepth).toBe(2)
+      expect(resolved.maxAgents).toBe(30)
+      expect(resolved.maxConcurrent).toBe(8)
+      expect(resolved.maxTimeMs).toBe(45 * 60_000)
+      expect(resolved.sandbox).toBe(false)
+      expect(resolved.headless).toBe(false)
+      expect(resolved.verify).toBe('bun test')
+      expect(resolved.verifyMode).toBe('numeric')
+      expect(resolved.direction).toBe('min')
+      expect(resolved.targetScore).toBe(10.5)
+      expect(resolved.pool.source).toBe('config')
+      expect(resolved.pool.profiles.map((p) => p.name)).toEqual(['agy-proj', 'pi-user'])
+      expect(resolved.pool.criticProfile?.name).toBe('pi-user')
+      expect(resolved.sources).toEqual({
+        userConfigPath: userPath,
+        projectConfigPath: projectPath,
+      })
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true })
+    }
+  })
+
+  it('falls back to built-in defaults and PATH auto-detection when no config files exist', () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), 'sprawl-empty-'))
+    const homeDir = join(tempRoot, 'home')
+    const projectDir = join(tempRoot, 'project')
+    mkdirSync(homeDir, { recursive: true })
+    mkdirSync(projectDir, { recursive: true })
+
+    try {
+      const resolved = loadRunConfig({
+        cwd: projectDir,
+        homeDir,
+        detectAvailable: () => ['agy', 'pi'],
+      })
+
+      expect(resolved.branchFactor).toBe(3)
+      expect(resolved.maxDepth).toBe(3)
+      expect(resolved.maxAgents).toBe(20)
+      expect(resolved.maxConcurrent).toBe(6)
+      expect(resolved.verifyMode).toBe('pass-fail')
+      expect(resolved.direction).toBe('max')
+      expect(resolved.sandbox).toBe(false)
+      expect(resolved.headless).toBe(false)
+      expect(resolved.pool.source).toBe('auto-detect')
+      expect(resolved.pool.profiles.map((p) => p.name)).toEqual(['agy', 'pi'])
+      expect(resolved.sources).toEqual({})
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true })
+    }
+  })
+
+  it('rejects malformed JSON and invalid config files with file path context', () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), 'sprawl-bad-'))
+    try {
+      const badJsonPath = join(tempRoot, 'bad.json')
+      writeFileSync(badJsonPath, '{not valid json')
+      expect(() => readConfigFile(badJsonPath)).toThrow(/Invalid JSON in config file/)
+
+      const badSchemaPath = join(tempRoot, 'schema.json')
+      writeFileSync(badSchemaPath, JSON.stringify({ branchFactor: 0, extra: true }))
+      expect(() => readConfigFile(badSchemaPath)).toThrow(/Invalid configuration in/)
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true })
+    }
+  })
+
+  it('rejects --target-score without --verify or without numeric verify-mode', () => {
+    expect(() =>
+      mergeConfigLayers({
+        cli: { targetScore: 50 },
+      }),
+    ).toThrow(ConfigError)
+
+    expect(() =>
+      mergeConfigLayers({
+        cli: { verify: 'bun test', verifyMode: 'pass-fail', targetScore: 50 },
+      }),
+    ).toThrow(/--target-score requires --verify-mode numeric/)
+  })
+
+  it('deduplicates config path when cwd equals homeDir', () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), 'sprawl-same-'))
+    try {
+      const configPath = writeJson(tempRoot, '.sprawl/config.json', {
+        profiles: {
+          'agy-only': { harness: 'agy' },
+        },
+      })
+
+      const resolved = loadRunConfig({ cwd: tempRoot, homeDir: tempRoot })
+      expect(resolved.sources).toEqual({ userConfigPath: configPath })
+      expect(resolved.pool.profiles.map((p) => p.name)).toEqual(['agy-only'])
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true })
+    }
+  })
+
+  it('merges profiles across user and project configs, overriding same-named profiles while preserving others', () => {
+    const merged = mergeConfigLayers({
+      user: {
+        profiles: {
+          shared: { harness: 'agy', effort: 'low' },
+          'user-only': { harness: 'pi', thinking: 'medium' },
+        },
+      },
+      project: {
+        profiles: {
+          shared: { harness: 'agy', effort: 'high' },
+          'project-only': { harness: 'codex' },
+        },
+      },
+    })
+
+    expect(merged.profiles['shared']).toEqual({
+      name: 'shared',
+      harness: 'agy',
+      effort: 'high',
+    })
+    expect(merged.profiles['user-only']).toEqual({
+      name: 'user-only',
+      harness: 'pi',
+      thinking: 'medium',
+    })
+    expect(merged.profiles['project-only']).toEqual({
+      name: 'project-only',
+      harness: 'codex',
+    })
+  })
+})
