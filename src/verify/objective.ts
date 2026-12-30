@@ -678,6 +678,11 @@ async function finalizeNumericResult(params: {
   const txState = store.transaction(() => {
     const previousBest = store.getBestVerifiedProposal(runId, direction)
     const previousBestScore = previousBest?.verifierScore ?? null
+    const previousTargetReached =
+      targetScore !== null &&
+      previousBestScore !== null &&
+      meetsTargetScore(previousBestScore, targetScore, direction)
+    const shouldCancelOthers = targetScoreReached && !previousTargetReached
 
     const persisted = store.recordProposalVerifierResult(proposalId, {
       exitCode: 0,
@@ -768,7 +773,7 @@ async function finalizeNumericResult(params: {
         isNewBest,
         targetScore,
         targetScoreReached,
-        shouldCancelOthers: targetScoreReached,
+        shouldCancelOthers,
         durationMs: commandResult.durationMs,
         ...(metrics !== null ? { metrics } : {}),
       },
@@ -785,6 +790,7 @@ async function finalizeNumericResult(params: {
       persisted,
       previousBestScore,
       isNewBest,
+      shouldCancelOthers,
       bestProposal,
       leaderboard,
       globalAnnouncementMessageId,
@@ -807,7 +813,7 @@ async function finalizeNumericResult(params: {
     leaderboard: txState.leaderboard,
     targetScore,
     targetScoreReached,
-    shouldCancelOthers: targetScoreReached,
+    shouldCancelOthers: txState.shouldCancelOthers,
     wakeProposer: false,
     proposerFeedback: null,
     globalAnnouncementMessageId: txState.globalAnnouncementMessageId,

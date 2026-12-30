@@ -471,6 +471,146 @@ describe('objective verifier runner', () => {
     expect(r3.leaderboard.map((e) => e.score)).toEqual([49.9, 120.4, 140])
   })
 
+  it('triggers onInstantWin only once when concurrent numeric proposals both reach target-score', async () => {
+    const dir = makeTempDir('sprawl-verify-num-target-race-')
+    const ws1 = makeTempDir('sprawl-ws-num-race-1-')
+    const ws2 = makeTempDir('sprawl-ws-num-race-2-')
+    const ws3 = makeTempDir('sprawl-ws-num-race-3-')
+
+    const { store, run, channels } = createTestRun({
+      dir,
+      verifyCmd: `${JSON.stringify(process.execPath)} -e "setTimeout(() => console.log(process.env.SCORE), Number(process.env.DELAY_MS || 0))"`,
+      verifyMode: 'numeric',
+      verifyDirection: 'max',
+      targetScore: 60,
+    })
+
+    const w1 = store.createAgent({
+      id: 'w1',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Branch 1',
+      angle: 'Fast high score',
+      profileName: 'agy-high',
+      harness: 'agy',
+      workspacePath: ws1,
+      scopedChannelId: channels.rootScoped.id,
+    })
+    const w2 = store.createAgent({
+      id: 'w2',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Branch 2',
+      angle: 'Slower target-reaching score',
+      profileName: 'pi-default',
+      harness: 'pi',
+      workspacePath: ws2,
+      scopedChannelId: channels.rootScoped.id,
+    })
+    const w3 = store.createAgent({
+      id: 'w3',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Branch 3',
+      angle: 'Even higher late score',
+      profileName: 'agy-high',
+      harness: 'agy',
+      workspacePath: ws3,
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    const p1 = store.createProposal({ runId: run.id, agentId: w1.id, summary: 'Hits 65 first' })
+    const p2 = store.createProposal({ runId: run.id, agentId: w2.id, summary: 'Hits 62 second' })
+    const p3 = store.createProposal({ runId: run.id, agentId: w3.id, summary: 'Hits 68 later' })
+
+    const instantWins: string[] = []
+    const newBests: string[] = []
+
+    const [r1, r2] = await Promise.all([
+      runObjectiveVerifier({
+        store,
+        runId: run.id,
+        proposalId: p1.id,
+        env: { SCORE: '65', DELAY_MS: '10' },
+        onNewBest: (res) => {
+          newBests.push(res.proposal.id)
+        },
+        onInstantWin: (res) => {
+          instantWins.push(res.proposal.id)
+        },
+      }),
+      runObjectiveVerifier({
+        store,
+        runId: run.id,
+        proposalId: p2.id,
+        env: { SCORE: '62', DELAY_MS: '150' },
+        onNewBest: (res) => {
+          newBests.push(res.proposal.id)
+        },
+        onInstantWin: (res) => {
+          instantWins.push(res.proposal.id)
+        },
+      }),
+    ])
+
+    expect(r1.outcome).toBe('target_reached')
+    expect(r1.isNewBest).toBe(true)
+    expect(r1.targetScoreReached).toBe(true)
+    expect(r1.shouldCancelOthers).toBe(true)
+    expect(r1.bestProposal?.id).toBe(p1.id)
+
+    expect(r2.outcome).toBe('target_reached')
+    expect(r2.isNewBest).toBe(false)
+    expect(r2.targetScoreReached).toBe(true)
+    expect(r2.shouldCancelOthers).toBe(false)
+    expect(r2.bestProposal?.id).toBe(p1.id)
+    expect(instantWins).toEqual([p1.id])
+    expect(newBests).toEqual([p1.id])
+    expect(store.getRun(run.id)?.winnerProposalId).toBe(p1.id)
+
+    // Even if a strictly higher target-reaching proposal finishes later, winner updates to p3
+    // while instant cancellation does not fire a second time.
+    const r3 = await runObjectiveVerifier({
+      store,
+      runId: run.id,
+      proposalId: p3.id,
+      env: { SCORE: '68', DELAY_MS: '0' },
+      onNewBest: (res) => {
+        newBests.push(res.proposal.id)
+      },
+      onInstantWin: (res) => {
+        instantWins.push(res.proposal.id)
+      },
+    })
+
+    expect(r3.outcome).toBe('target_reached')
+    expect(r3.isNewBest).toBe(true)
+    expect(r3.targetScoreReached).toBe(true)
+    expect(r3.shouldCancelOthers).toBe(false)
+    expect(r3.bestProposal?.id).toBe(p3.id)
+    expect(store.getRun(run.id)?.winnerProposalId).toBe(p3.id)
+    expect(instantWins).toEqual([p1.id])
+    expect(newBests).toEqual([p1.id, p3.id])
+
+    const evalEvents = store.listEvents(run.id, { kind: 'proposal_evaluated' })
+    expect(evalEvents).toHaveLength(3)
+    expect(evalEvents[0]?.payload).toMatchObject({
+      proposalId: p1.id,
+      targetScoreReached: true,
+      shouldCancelOthers: true,
+    })
+    expect(evalEvents[1]?.payload).toMatchObject({
+      proposalId: p2.id,
+      targetScoreReached: true,
+      shouldCancelOthers: false,
+    })
+    expect(evalEvents[2]?.payload).toMatchObject({
+      proposalId: p3.id,
+      targetScoreReached: true,
+      shouldCancelOthers: false,
+    })
+  })
+
   it('handles malformed numeric output and non-zero numeric exits without corrupting the leaderboard, while preserving final score under large stdout', async () => {
     const dir = makeTempDir('sprawl-verify-malformed-')
     const ws = makeTempDir('sprawl-ws-malformed-')

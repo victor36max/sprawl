@@ -1,4 +1,5 @@
 import type { CliDriver, HarnessKind, HarnessProfile } from '@/adapters/driver'
+import { isBuiltinHarnessName } from '@/config/pool'
 import type { AgentRecord } from '@/store/index'
 import {
   CriticProfileError,
@@ -55,6 +56,10 @@ function resolveExplicitCriticProfile(
   const fromPool = pool.find((entry) => entry.name === criticProfile)
   if (fromPool !== undefined) {
     return fromPool
+  }
+
+  if (isBuiltinHarnessName(criticProfile)) {
+    return { name: criticProfile, harness: criticProfile }
   }
 
   throw new CriticProfileError(

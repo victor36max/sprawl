@@ -90,6 +90,7 @@ async function consumeCriticSession(params: {
   let lastTurnText = ''
   let parsedVerdict: ParsedCriticVerdict | null = null
   let lastError: string | null = null
+  let turnError: string | null = null
   let formatRetriesUsed = 0
 
   const iterator = session.events()[Symbol.asyncIterator]()
@@ -140,7 +141,12 @@ async function consumeCriticSession(params: {
       }
 
       if (event.type === 'error') {
-        lastError = event.text ?? 'Critic driver emitted an unknown error event'
+        const errorMessage =
+          event.text !== undefined && event.text.length > 0
+            ? event.text
+            : 'Critic driver emitted an unknown error event'
+        lastError = errorMessage
+        turnError = errorMessage
         continue
       }
 
@@ -154,10 +160,16 @@ async function consumeCriticSession(params: {
           break
         }
 
+        if (turnError !== null) {
+          lastError = turnError
+          break
+        }
+
         lastError = parsed.error
         if (formatRetriesUsed < maxFormatRetries && !timedOut && !aborted) {
           formatRetriesUsed += 1
           turnBuffer = ''
+          turnError = null
           try {
             await session.sendTurn(buildCriticFormatRepairPrompt(parsed.error))
             continue
@@ -176,7 +188,7 @@ async function consumeCriticSession(params: {
           if (parsed.ok) {
             parsedVerdict = parsed.value
           } else {
-            lastError = parsed.error
+            lastError = turnError ?? parsed.error
           }
         } else if (parsedVerdict === null && lastError === null) {
           lastError = `Critic process exited before producing a verdict (exit code ${String(event.exitCode ?? 'unknown')})`

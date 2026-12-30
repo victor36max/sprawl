@@ -150,9 +150,29 @@ describe('selectCriticProfile', () => {
       diversified: false,
       reason: 'explicit_critic_profile',
     })
+
+    const byBuiltinHarness = selectCriticProfile({
+      pool: [AGY_HIGH],
+      proposingAgent: { profileName: 'agy-high', harness: 'agy', model: 'gemini-3-pro' },
+      criticProfile: 'pi',
+      availableHarnesses: new Set<HarnessKind>(['agy', 'pi']),
+    })
+    expect(byBuiltinHarness).toEqual({
+      profile: { name: 'pi', harness: 'pi' },
+      diversified: true,
+      reason: 'explicit_critic_profile',
+    })
   })
 
   it('throws CriticProfileError on unknown criticProfile, empty pool, or missing drivers', () => {
+    expect(() =>
+      selectCriticProfile({
+        pool: [AGY_HIGH],
+        proposingAgent: { profileName: 'agy-high', harness: 'agy', model: null },
+        criticProfile: 'pi',
+        availableHarnesses: new Set<HarnessKind>(['agy']),
+      }),
+    ).toThrow(CriticProfileError)
     expect(() =>
       selectCriticProfile({
         pool: [AGY_HIGH],

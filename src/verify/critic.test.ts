@@ -1,4 +1,4 @@
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -649,5 +649,143 @@ process.stdin.on('data', (chunk) => {
     expect(result.proposal.criticVerdict).toBe('rejected')
     expect(result.proposal.criticFeedback).toContain('No unique constraint on delivery_id')
     expect(worker.id).toBe('w1')
+  })
+
+  it('preserves driver error when error is followed by turn_complete and exits without sending a format-repair turn', async () => {
+    const dir = makeTempDir('sprawl-critic-driver-turn-error-')
+    const { store, runDir, run, worker } = setupOpenEndedRun(dir)
+
+    // 1. Scripted driver emitting error -> turn_complete (matching AgyDriver / PiDriver contract)
+    const failingPi = createScriptedDriver('pi', ({ queue }) => {
+      queueMicrotask(() => {
+        queue.push({ type: 'error', text: 'Provider returned HTTP 429 rate_limit_exceeded' })
+        queue.push({ type: 'turn_complete' })
+      })
+    })
+    const p1 = store.createProposal({
+      runId: run.id,
+      agentId: worker.id,
+      summary: 'Proposal hitting provider turn error',
+    })
+
+    const scriptedRes = await runAdversarialCritic({
+      store,
+      runId: run.id,
+      proposalId: p1.id,
+      drivers: new Map([['pi', failingPi.driver]]),
+      pool: [PI_PROFILE],
+      maxFormatRetries: 2,
+    })
+
+    expect(scriptedRes.outcome).toBe('error')
+    expect(scriptedRes.verdict).toBe('pending')
+    expect(scriptedRes.error).toBe('Provider returned HTTP 429 rate_limit_exceeded')
+    expect(scriptedRes.proposal.criticFeedback).toBe(
+      'Provider returned HTTP 429 rate_limit_exceeded',
+    )
+    expect(scriptedRes.criticAgent.status).toBe('failed')
+    expect(scriptedRes.criticAgent.turnCount).toBe(1)
+    expect(failingPi.calls[0]?.sentTurns).toEqual([])
+
+    // 2. Format-repair turn 1 -> turn 2 emits error + turn_complete: preserves turn 2 error without sending a third turn
+    const repairThenErrorPi = createScriptedDriver('pi', ({ queue, onTurn }) => {
+      onTurn(() => {
+        queueMicrotask(() => {
+          queue.push({ type: 'error', text: 'Upstream backend disconnected on repair turn' })
+          queue.push({ type: 'turn_complete' })
+        })
+      })
+      queueMicrotask(() => {
+        queue.push({ type: 'text', text: 'Looks promising overall, needs minor tweaks.' })
+        queue.push({ type: 'turn_complete' })
+      })
+    })
+    const p2 = store.createProposal({
+      runId: run.id,
+      agentId: worker.id,
+      summary: 'Proposal failing on format-repair turn',
+    })
+
+    const repairFailRes = await runAdversarialCritic({
+      store,
+      runId: run.id,
+      proposalId: p2.id,
+      drivers: new Map([['pi', repairThenErrorPi.driver]]),
+      pool: [PI_PROFILE],
+      maxFormatRetries: 3,
+    })
+
+    expect(repairFailRes.outcome).toBe('error')
+    expect(repairFailRes.verdict).toBe('pending')
+    expect(repairFailRes.error).toBe('Upstream backend disconnected on repair turn')
+    expect(repairFailRes.criticAgent.status).toBe('failed')
+    expect(repairFailRes.criticAgent.turnCount).toBe(2)
+    expect(repairThenErrorPi.calls[0]?.sentTurns).toHaveLength(1)
+
+    // 3. End-to-end with real AgyDriver emitting status: 'ERROR' (emits error + turn_complete)
+    const turnsLogPath = path.join(dir, 'agy-error-turns.log')
+    const fakeAgyErrorPath = path.join(dir, 'fake-agy-error')
+    writeFileSync(
+      fakeAgyErrorPath,
+      `#!${process.execPath}
+const fs = require('node:fs')
+process.stdin.setEncoding('utf8')
+let buf = ''
+console.log(JSON.stringify({ event: 'init', conversation_id: 'agy-err-conv-1', init: { cwd: process.cwd() } }))
+process.stdin.on('data', (chunk) => {
+  buf += chunk
+  let idx
+  while ((idx = buf.indexOf('\\n')) !== -1) {
+    const line = buf.slice(0, idx).trim()
+    buf = buf.slice(idx + 1)
+    if (!line) continue
+    fs.appendFileSync(${JSON.stringify(turnsLogPath)}, line + '\\n', 'utf8')
+    console.log(JSON.stringify({
+      event: 'result',
+      result: {
+        conversation_id: 'agy-err-conv-1',
+        status: 'ERROR',
+        error: 'Upstream agy provider quota exhausted',
+        response: ''
+      }
+    }))
+  }
+})
+`,
+      'utf8',
+    )
+    chmodSync(fakeAgyErrorPath, 0o755)
+
+    const agyErrorDriver = createAgyDriver({ command: fakeAgyErrorPath })
+    const workspaceDir = makeTempDir('sprawl-critic-agy-err-ws-')
+    const p3 = store.createProposal({
+      runId: run.id,
+      agentId: worker.id,
+      summary: 'Proposal hitting real AgyDriver ERROR result',
+    })
+
+    const agyErrRes = await runAdversarialCritic({
+      store,
+      runId: run.id,
+      proposalId: p3.id,
+      drivers: new Map([['agy', agyErrorDriver]]),
+      pool: [AGY_PROFILE],
+      workspacePath: workspaceDir,
+      runDir: runDir.runDir,
+      maxFormatRetries: 2,
+      timeoutMs: 10_000,
+    })
+
+    expect(agyErrRes.outcome).toBe('error')
+    expect(agyErrRes.verdict).toBe('pending')
+    expect(agyErrRes.error).toBe('Upstream agy provider quota exhausted')
+    expect(agyErrRes.criticAgent.status).toBe('failed')
+    expect(agyErrRes.criticAgent.turnCount).toBe(1)
+    // Verify fake-agy received only the initial prompt and no format-repair turn.
+    const loggedTurns = readFileSync(turnsLogPath, 'utf8')
+      .trim()
+      .split('\n')
+      .filter((line) => line.length > 0)
+    expect(loggedTurns).toHaveLength(1)
   })
 })
