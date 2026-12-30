@@ -1,0 +1,238 @@
+import {
+  CURSOR_MARKER,
+  renderFakeCursor,
+  stripTerminalSequences,
+  visibleWidth,
+} from '@earendil-works/pi-tui'
+import { describe, expect, it } from 'vitest'
+import { BottomActionRailComponent, PruneConfirmBarComponent, SteerDockComponent } from './prompts'
+import { createExposureTheme } from './theme'
+import type { ExposureState, SteerTarget } from './types'
+
+function makeState(overrides: Partial<ExposureState> = {}): ExposureState {
+  return {
+    runId: '8f3a',
+    mode: 'repo',
+    status: 'running',
+    verifyMode: 'open-ended',
+    branchFactor: 3,
+    activeSlots: 3,
+    maxConcurrent: 6,
+    totalNodes: 6,
+    maxAgents: 20,
+    currentDepth: 1,
+    maxDepth: 3,
+    elapsedLabel: '12m 04s',
+    agents: [
+      {
+        id: 'a1',
+        parentId: null,
+        depth: 0,
+        hypothesis: 'Root hypothesis',
+        harness: 'agy',
+        status: 'running',
+        ageLabel: '12m',
+      },
+    ],
+    channelMessages: [],
+    findings: [],
+    deadEnds: [],
+    streamEntries: [],
+    ...overrides,
+  }
+}
+
+describe('Docked prompts and Bottom Action Rail', () => {
+  it('routes IME-safe focus, Tab target toggle, Enter submit, and Esc cancel in SteerDockComponent', () => {
+    const theme = createExposureTheme({ color: 'truecolor' })
+    const submitted: Array<{ target: SteerTarget; message: string }> = []
+    let cancelled = 0
+
+    const dock = new SteerDockComponent(theme, {
+      onSubmit: (target, message) => submitted.push({ target, message }),
+      onCancel: () => {
+        cancelled += 1
+      },
+    })
+
+    expect(dock.render(80)).toEqual([])
+    dock.openFor('a1.2', 'global')
+    dock.focused = true
+    expect(dock.focused).toBe(true)
+
+    const linesGlobal = dock.render(90)
+    expect(linesGlobal).toHaveLength(3)
+    expect(linesGlobal.join('\n')).toContain(CURSOR_MARKER)
+    expect(stripTerminalSequences(linesGlobal[0] ?? '')).toContain('STEER → #global')
+
+    // Tab toggles target to selected agent
+    dock.handleInput('\t')
+    expect(dock.getTarget()).toEqual({ scope: 'agent', agentId: 'a1.2' })
+    expect(stripTerminalSequences(dock.render(90)[0] ?? '')).toContain('STEER → a1.2')
+
+    // Type message and submit
+    for (const ch of 'focus on cache locality') {
+      dock.handleInput(ch)
+    }
+    dock.handleInput('\r')
+    expect(submitted).toEqual([
+      { target: { scope: 'agent', agentId: 'a1.2' }, message: 'focus on cache locality' },
+    ])
+    expect(dock.isOpen()).toBe(false)
+
+    // Reopen and cancel via Escape
+    dock.openFor('a1.2', 'global')
+    dock.handleInput('\u001b')
+    expect(cancelled).toBe(1)
+    expect(dock.isOpen()).toBe(false)
+  })
+
+  it('caches SteerDockComponent lines by (state, width) and invalidates on every state mutation', () => {
+    const theme = createExposureTheme({ color: 'truecolor' })
+    const dock = new SteerDockComponent(theme, {
+      onSubmit: () => {},
+      onCancel: () => {},
+    })
+
+    // Closed dock returns cached empty array reference
+    const closedA = dock.render(90)
+    expect(closedA).toEqual([])
+    expect(dock.render(90)).toBe(closedA)
+
+    // Open dock caches rendered lines for identical (state, width)
+    dock.openFor('a1.2', 'global')
+    const first = dock.render(90)
+    expect(dock.render(90)).toBe(first)
+
+    // Width change invalidates cache
+    const resized = dock.render(70)
+    expect(resized).not.toBe(first)
+    expect(dock.render(70)).toBe(resized)
+
+    // set focused invalidates cache
+    dock.focused = true
+    const focused = dock.render(70)
+    expect(focused).not.toBe(resized)
+    expect(dock.render(70)).toBe(focused)
+
+    // toggleTarget invalidates cache
+    dock.toggleTarget()
+    const toggled = dock.render(70)
+    expect(toggled).not.toBe(focused)
+    expect(stripTerminalSequences(toggled[0] ?? '')).toContain('STEER → a1.2')
+
+    // handleInput invalidates cache
+    dock.handleInput('x')
+    const typed = dock.render(70)
+    expect(typed).not.toBe(toggled)
+    expect(stripTerminalSequences(typed[1] ?? '')).toContain('x')
+
+    // Explicit invalidate() clears cache
+    dock.invalidate()
+    const afterInvalidate = dock.render(70)
+    expect(afterInvalidate).not.toBe(typed)
+
+    // openFor resets and invalidates cache
+    dock.openFor('a2', 'agent')
+    const reopened = dock.render(70)
+    expect(reopened).not.toBe(afterInvalidate)
+    expect(stripTerminalSequences(reopened[0] ?? '')).toContain('STEER → a2')
+
+    // close invalidates and returns empty
+    dock.close()
+    expect(dock.render(70)).toEqual([])
+  })
+
+  it('preserves CURSOR_MARKER and fake-cursor APC markers in NO_COLOR mode in SteerDockComponent', () => {
+    const theme = createExposureTheme({ color: 'none' })
+    const dock = new SteerDockComponent(theme, {
+      onSubmit: () => {},
+      onCancel: () => {},
+    })
+
+    dock.openFor('a1.2', 'global')
+    dock.focused = true
+
+    const lines = dock.render(80)
+    expect(lines).toHaveLength(3)
+    const inputRow = lines[1] ?? ''
+    expect(inputRow).toContain(CURSOR_MARKER)
+    expect(inputRow).toContain(renderFakeCursor('E'))
+    expect(inputRow).not.toContain('\u001b[')
+    for (const line of lines) {
+      expect(visibleWidth(line)).toBeLessThanOrEqual(80)
+    }
+  })
+
+  it('enforces visibleWidth(line) <= width for tiny widths across all prompt components', () => {
+    const theme = createExposureTheme({ color: 'truecolor' })
+    const state = makeState()
+    const dock = new SteerDockComponent(theme, { onSubmit: () => {}, onCancel: () => {} })
+    dock.openFor('a1', 'agent')
+    dock.focused = true
+
+    const pruneBar = new PruneConfirmBarComponent(theme, {
+      onConfirm: () => {},
+      onCancel: () => {},
+    })
+    pruneBar.openFor('a1', 3)
+
+    const rail = new BottomActionRailComponent(state, state.agents[0], theme)
+
+    for (const width of [1, 2, 4, 8, 20]) {
+      for (const component of [dock, pruneBar, rail]) {
+        for (const line of component.render(width)) {
+          expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+        }
+      }
+    }
+  })
+
+  it('confirms or cancels inline 1-row PruneConfirmBarComponent', () => {
+    const theme = createExposureTheme({ color: 'none' })
+    const pruned: Array<{ id: string; count: number }> = []
+    let cancelled = 0
+
+    const bar = new PruneConfirmBarComponent(theme, {
+      onConfirm: (id, count) => pruned.push({ id, count }),
+      onCancel: () => {
+        cancelled += 1
+      },
+    })
+
+    expect(bar.render(80)).toEqual([])
+    bar.openFor('a1', 3)
+    const rendered = bar.render(90)
+    expect(bar.render(90)).toBe(rendered)
+    expect(rendered).toHaveLength(1)
+    expect(rendered[0]).toContain('Prune a1 & 3 children?')
+    expect(visibleWidth(rendered[0] ?? '')).toBeLessThanOrEqual(90)
+
+    bar.handleInput('n')
+    expect(cancelled).toBe(1)
+    expect(bar.isOpen()).toBe(false)
+
+    bar.openFor('a1.2', 0)
+    expect(bar.render(90)[0]).toContain('Prune a1.2?')
+    bar.handleInput('y')
+    expect(pruned).toEqual([{ id: 'a1.2', count: 0 }])
+  })
+
+  it('dims inapplicable action verbs in BottomActionRailComponent and stays within width', () => {
+    const theme = createExposureTheme({ color: 'none' })
+    const cappedState = makeState({ totalNodes: 20, maxAgents: 20, pendingGate: null })
+    const rail = new BottomActionRailComponent(cappedState, cappedState.agents[0], theme)
+
+    for (const width of [140, 90, 60]) {
+      const lines = rail.render(width)
+      expect(lines).toHaveLength(1)
+      expect(visibleWidth(lines[0] ?? '')).toBeLessThanOrEqual(width)
+      const text = lines[0] ?? ''
+      // Enabled verbs use [key] in NO_COLOR; disabled verbs use (key)
+      expect(text).toContain('[s] Steer')
+      expect(text).toContain('[p] Prune')
+      expect(text).toContain(width < 80 ? '(x) Exp' : '(x) Expand')
+      expect(text).toContain('(a) Gate')
+    }
+  })
+})
