@@ -1,0 +1,88 @@
+import { describe, expect, it } from 'vitest'
+import {
+  LOGICAL_CHANNEL_NAMES,
+  MCP_TOOL_NAMES,
+  McpToolError,
+  postMessageInputSchema,
+  proposeSolutionInputSchema,
+  pruneBranchInputSchema,
+  readMessagesInputSchema,
+  spawnChildrenInputSchema,
+} from '@/mcp/types'
+
+describe('mcp types and input schemas', () => {
+  it('defines the 5 canonical MCP tool names and logical channel names', () => {
+    expect(MCP_TOOL_NAMES).toEqual([
+      'post_message',
+      'read_messages',
+      'spawn_children',
+      'prune_branch',
+      'propose_solution',
+    ])
+    expect(LOGICAL_CHANNEL_NAMES).toEqual(['scoped', 'children', 'findings', 'dead-ends', 'global'])
+  })
+
+  it('validates tool input schemas and rejects empty or invalid inputs', () => {
+    expect(
+      postMessageInputSchema.safeParse({
+        channel: 'findings',
+        body: 'Discovered lock-free queue optimization',
+        metadata: { speedup: 2.4 },
+      }).success,
+    ).toBe(true)
+    expect(postMessageInputSchema.safeParse({ channel: 'findings', body: '   ' }).success).toBe(
+      false,
+    )
+    expect(postMessageInputSchema.safeParse({ channel: 'invalid', body: 'hi' }).success).toBe(false)
+
+    expect(readMessagesInputSchema.safeParse({}).success).toBe(true)
+    expect(
+      readMessagesInputSchema.safeParse({ channel: 'scoped', unread_only: false, limit: 10 })
+        .success,
+    ).toBe(true)
+    expect(readMessagesInputSchema.safeParse({ limit: 0 }).success).toBe(false)
+
+    expect(
+      spawnChildrenInputSchema.safeParse({
+        children: [{ hypothesis: 'Use radix sort', angle: 'Cache locality', profile: 'agy-high' }],
+      }).success,
+    ).toBe(true)
+
+    expect(
+      pruneBranchInputSchema.safeParse({ child_agent_id: 'a1-c1', reason: 'OOM on fixture' })
+        .success,
+    ).toBe(true)
+    expect(pruneBranchInputSchema.safeParse({ child_agent_id: '', reason: 'x' }).success).toBe(
+      false,
+    )
+
+    expect(
+      proposeSolutionInputSchema.safeParse({
+        summary: 'Implemented SIMD parser',
+        artifacts: ['report.md'],
+      }).success,
+    ).toBe(true)
+    expect(proposeSolutionInputSchema.safeParse({ summary: '  ' }).success).toBe(false)
+  })
+
+  it('serializes McpToolError cleanly with optional details', () => {
+    const simple = new McpToolError('NOT_FOUND', 'Missing run')
+    expect(simple.name).toBe('McpToolError')
+    expect(simple.code).toBe('NOT_FOUND')
+    expect(simple.toJSON()).toEqual({ code: 'NOT_FOUND', message: 'Missing run' })
+
+    const cause = new Error('boom')
+    const detailed = new McpToolError(
+      'MAX_AGENTS_EXCEEDED',
+      'Budget reached',
+      { remainingBudget: 1 },
+      { cause },
+    )
+    expect(detailed.cause).toBe(cause)
+    expect(detailed.toJSON()).toEqual({
+      code: 'MAX_AGENTS_EXCEEDED',
+      message: 'Budget reached',
+      details: { remainingBudget: 1 },
+    })
+  })
+})

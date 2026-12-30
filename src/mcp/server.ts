@@ -1,0 +1,529 @@
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
+import type { Readable, Writable } from 'node:stream'
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
+import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
+import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
+import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js'
+import { SprawlToolService } from '@/mcp/tool-service'
+import {
+  McpToolError,
+  postMessageInputSchema,
+  proposeSolutionInputSchema,
+  pruneBranchInputSchema,
+  readMessagesInputSchema,
+  spawnChildrenInputSchema,
+  type ToolExecutionContext,
+} from '@/mcp/types'
+import packageJson from '../../package.json' with { type: 'json' }
+
+const MCP_SERVER_NAME = 'sprawl-mcp'
+const MCP_SERVER_VERSION = packageJson.version
+
+function successToolResult(payload: unknown): CallToolResult {
+  return {
+    content: [
+      {
+        type: 'text',
+        text: JSON.stringify(payload),
+      },
+    ],
+  }
+}
+
+function errorToolResult(error: unknown): CallToolResult {
+  const normalized =
+    error instanceof McpToolError
+      ? error
+      : new McpToolError('INTERNAL_ERROR', error instanceof Error ? error.message : String(error))
+
+  return {
+    isError: true,
+    content: [
+      {
+        type: 'text',
+        text: JSON.stringify({ error: normalized.toJSON() }),
+      },
+    ],
+  }
+}
+
+async function runToolSafely(fn: () => unknown): Promise<CallToolResult> {
+  try {
+    const result = await fn()
+    return successToolResult(result)
+  } catch (error) {
+    return errorToolResult(error)
+  }
+}
+
+/**
+ * Creates an `McpServer` instance scoped to a specific `(runId, agentId)` context
+ * exposing all 5 sprawl coordination tools backed by `SprawlToolService`.
+ */
+export function createAgentMcpServer(
+  service: SprawlToolService,
+  context: ToolExecutionContext,
+): McpServer {
+  const server = new McpServer(
+    {
+      name: MCP_SERVER_NAME,
+      version: MCP_SERVER_VERSION,
+    },
+    {
+      capabilities: {
+        tools: {},
+      },
+    },
+  )
+
+  server.registerTool(
+    'post_message',
+    {
+      description:
+        'Post a message to a sprawl message board channel ("scoped", "children", "findings", "dead-ends", or "global"). Marks the message read for the sender and notifies subscribed sleeping agents.',
+      inputSchema: postMessageInputSchema.shape,
+    },
+    async (args) =>
+      runToolSafely(() =>
+        service.postMessage(context, {
+          channel: args.channel,
+          body: args.body,
+          ...(args.metadata !== undefined ? { metadata: args.metadata } : {}),
+        }),
+      ),
+  )
+
+  server.registerTool(
+    'read_messages',
+    {
+      description:
+        'Read messages from subscribed sprawl channels ("scoped", "children", "findings", "dead-ends", "global"). Defaults to unread_only=true and advances read watermarks atomically.',
+      inputSchema: readMessagesInputSchema.shape,
+    },
+    async (args) =>
+      runToolSafely(() =>
+        service.readMessages(context, {
+          ...(args.channel !== undefined ? { channel: args.channel } : {}),
+          ...(args.unread_only !== undefined ? { unread_only: args.unread_only } : {}),
+          ...(args.limit !== undefined ? { limit: args.limit } : {}),
+        }),
+      ),
+  )
+
+  server.registerTool(
+    'spawn_children',
+    {
+      description:
+        'Recursively spawn N diverse specialist child agents under the calling agent. Enforces the Diversity Contract (exact branch_factor count, depth/agent caps, distinct non-duplicate hypotheses and angles) and transitions the parent to sleeping.',
+      inputSchema: spawnChildrenInputSchema.shape,
+    },
+    async (args) =>
+      runToolSafely(() => service.spawnChildren(context, { children: args.children })),
+  )
+
+  server.registerTool(
+    'prune_branch',
+    {
+      description:
+        'Prune a descendant branch (and its descendants) that reached a dead end. Only allowed for a parent targeting its own descendants. Posts a structured summary to #dead-ends.',
+      inputSchema: pruneBranchInputSchema.shape,
+    },
+    async (args) =>
+      runToolSafely(() =>
+        service.pruneBranch(context, {
+          child_agent_id: args.child_agent_id,
+          reason: args.reason,
+        }),
+      ),
+  )
+
+  server.registerTool(
+    'propose_solution',
+    {
+      description:
+        'Submit a candidate solution from the current agent workspace, recording a proposal and triggering verification or Adversarial Critic review.',
+      inputSchema: proposeSolutionInputSchema.shape,
+    },
+    async (args) =>
+      runToolSafely(() =>
+        service.proposeSolution(context, {
+          summary: args.summary,
+          ...(args.artifacts !== undefined ? { artifacts: args.artifacts } : {}),
+        }),
+      ),
+  )
+
+  return server
+}
+
+/**
+ * Connects a per-agent MCP server over stdio (for external harnesses using stdio MCP bridges).
+ */
+export async function connectStdioMcpServer(
+  service: SprawlToolService,
+  context: ToolExecutionContext,
+  options: { readonly stdin?: Readable; readonly stdout?: Writable } = {},
+): Promise<{
+  readonly server: McpServer
+  readonly transport: StdioServerTransport
+  close(): Promise<void>
+}> {
+  const server = createAgentMcpServer(service, context)
+  const transport = new StdioServerTransport(options.stdin, options.stdout)
+  await server.connect(transport)
+  return {
+    server,
+    transport,
+    async close(): Promise<void> {
+      await transport.close().catch(() => {})
+      await server.close().catch(() => {})
+    },
+  }
+}
+
+export interface LocalMcpServerOptions {
+  readonly service: SprawlToolService
+  /** Default run ID used for `/mcp/agents/:agentId` and requests without an explicit runId. */
+  readonly defaultRunId?: string
+  /** Bind hostname. Defaults to `127.0.0.1` (loopback only). */
+  readonly host?: string
+  /** Bind port. Defaults to `0` (ephemeral OS-assigned port). */
+  readonly port?: number
+}
+
+interface ParsedMcpRoute {
+  readonly kind: 'health' | 'mcp' | 'not_found'
+  readonly runId?: string
+  readonly agentId?: string
+}
+
+function getHeaderString(req: IncomingMessage, name: string): string | undefined {
+  const value = req.headers[name.toLowerCase()]
+  if (typeof value === 'string' && value.trim().length > 0) {
+    return value.trim()
+  }
+  if (Array.isArray(value) && value[0] && value[0].trim().length > 0) {
+    return value[0].trim()
+  }
+  return undefined
+}
+
+function decodeSegment(segment: string): string {
+  try {
+    return decodeURIComponent(segment)
+  } catch {
+    return segment
+  }
+}
+
+function parseRoute(req: IncomingMessage, defaultRunId: string | undefined): ParsedMcpRoute {
+  const parsedUrl = new URL(req.url ?? '/', 'http://127.0.0.1')
+  const pathname = parsedUrl.pathname.replace(/\/+$/, '') || '/'
+
+  if (pathname === '/health') {
+    return { kind: 'health' }
+  }
+
+  // Pattern 1: /mcp/runs/:runId/agents/:agentId
+  const runAgentMatch = /^\/mcp\/runs\/([^/]+)\/agents\/([^/]+)$/.exec(pathname)
+  if (runAgentMatch?.[1] && runAgentMatch[2]) {
+    return {
+      kind: 'mcp',
+      runId: decodeSegment(runAgentMatch[1]),
+      agentId: decodeSegment(runAgentMatch[2]),
+    }
+  }
+
+  // Pattern 2: /mcp/agents/:agentId
+  const agentMatch = /^\/mcp\/agents\/([^/]+)$/.exec(pathname)
+  if (agentMatch?.[1]) {
+    const queryRunId = parsedUrl.searchParams.get('runId') ?? undefined
+    const headerRunId = getHeaderString(req, 'x-sprawl-run-id')
+    const runId = queryRunId ?? headerRunId ?? defaultRunId
+    return {
+      kind: 'mcp',
+      ...(runId !== undefined ? { runId } : {}),
+      agentId: decodeSegment(agentMatch[1]),
+    }
+  }
+
+  // Pattern 3: /mcp (with query params or headers)
+  if (pathname === '/mcp') {
+    const runId =
+      parsedUrl.searchParams.get('runId') ?? getHeaderString(req, 'x-sprawl-run-id') ?? defaultRunId
+    const agentId =
+      parsedUrl.searchParams.get('agentId') ?? getHeaderString(req, 'x-sprawl-agent-id')
+    return {
+      kind: 'mcp',
+      ...(runId !== undefined ? { runId } : {}),
+      ...(agentId !== undefined ? { agentId } : {}),
+    }
+  }
+
+  return { kind: 'not_found' }
+}
+
+function writeJsonResponse(
+  res: ServerResponse,
+  statusCode: number,
+  body: unknown,
+  extraHeaders: Record<string, string> = {},
+): void {
+  if (res.headersSent) {
+    return
+  }
+  const serialized = JSON.stringify(body)
+  res.writeHead(statusCode, {
+    'content-type': 'application/json',
+    'content-length': Buffer.byteLength(serialized),
+    ...extraHeaders,
+  })
+  res.end(serialized)
+}
+
+interface ActiveRequestHandle {
+  readonly server: McpServer
+  readonly transport: StreamableHTTPServerTransport
+}
+
+/**
+ * Local loopback Streamable HTTP MCP server bound to `127.0.0.1:0` by default.
+ * Serves stateless per-request MCP sessions scoped cleanly to each agent's `(runId, agentId)`.
+ */
+export class LocalMcpServer implements AsyncDisposable {
+  private readonly service: SprawlToolService
+  private readonly defaultRunId: string | undefined
+  private readonly requestedHost: string
+  private readonly requestedPort: number
+  private readonly activeHandles = new Set<ActiveRequestHandle>()
+
+  private httpServer: Server | null = null
+  private boundHost: string | null = null
+  private boundPort: number | null = null
+  private closePromise: Promise<void> | null = null
+
+  constructor(options: LocalMcpServerOptions) {
+    this.service = options.service
+    this.defaultRunId = options.defaultRunId
+    this.requestedHost = options.host ?? '127.0.0.1'
+    this.requestedPort = options.port ?? 0
+  }
+
+  get isListening(): boolean {
+    return this.httpServer !== null && this.httpServer.listening
+  }
+
+  get host(): string {
+    if (this.boundHost === null) {
+      throw new Error('LocalMcpServer is not started yet')
+    }
+    return this.boundHost
+  }
+
+  get port(): number {
+    if (this.boundPort === null) {
+      throw new Error('LocalMcpServer is not started yet')
+    }
+    return this.boundPort
+  }
+
+  get baseUrl(): string {
+    return `http://${this.host}:${String(this.port)}`
+  }
+
+  getAgentEndpointUrl(agentId: string, runId?: string): string {
+    const resolvedRunId = runId ?? this.defaultRunId
+    if (resolvedRunId && resolvedRunId !== this.defaultRunId) {
+      return `${this.baseUrl}/mcp/runs/${encodeURIComponent(resolvedRunId)}/agents/${encodeURIComponent(agentId)}`
+    }
+    if (!this.defaultRunId && resolvedRunId) {
+      return `${this.baseUrl}/mcp/runs/${encodeURIComponent(resolvedRunId)}/agents/${encodeURIComponent(agentId)}`
+    }
+    return `${this.baseUrl}/mcp/agents/${encodeURIComponent(agentId)}`
+  }
+
+  async start(): Promise<this> {
+    if (this.httpServer !== null) {
+      return this
+    }
+
+    const server = createServer((req, res) => {
+      void this.handleHttpRequest(req, res)
+    })
+
+    await new Promise<void>((resolve, reject) => {
+      const onError = (error: Error) => {
+        server.off('listening', onListening)
+        reject(error)
+      }
+      const onListening = () => {
+        server.off('error', onError)
+        resolve()
+      }
+      server.once('error', onError)
+      server.once('listening', onListening)
+      server.listen(this.requestedPort, this.requestedHost)
+    })
+
+    const address = server.address()
+    if (!address || typeof address === 'string') {
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve())
+      })
+      throw new Error('Failed to determine bound address for LocalMcpServer')
+    }
+
+    this.httpServer = server
+    this.boundHost = address.address === '::' ? '127.0.0.1' : address.address
+    this.boundPort = address.port
+    this.closePromise = null
+    return this
+  }
+
+  private async handleHttpRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    try {
+      const route = parseRoute(req, this.defaultRunId)
+
+      if (route.kind === 'health') {
+        if (req.method !== 'GET') {
+          writeJsonResponse(res, 405, { error: 'Method not allowed' }, { allow: 'GET' })
+          return
+        }
+        writeJsonResponse(res, 200, {
+          status: 'ok',
+          ...(this.defaultRunId ? { runId: this.defaultRunId } : {}),
+        })
+        return
+      }
+
+      if (route.kind === 'not_found') {
+        writeJsonResponse(res, 404, {
+          jsonrpc: '2.0',
+          error: { code: -32004, message: 'Not found' },
+          id: null,
+        })
+        return
+      }
+
+      if (req.method === 'GET' || req.method === 'DELETE') {
+        writeJsonResponse(
+          res,
+          405,
+          {
+            jsonrpc: '2.0',
+            error: {
+              code: -32000,
+              message: 'Method not allowed on stateless Streamable HTTP MCP endpoint.',
+            },
+            id: null,
+          },
+          { allow: 'POST' },
+        )
+        return
+      }
+
+      if (req.method !== 'POST') {
+        writeJsonResponse(
+          res,
+          405,
+          {
+            jsonrpc: '2.0',
+            error: { code: -32000, message: 'Method not allowed.' },
+            id: null,
+          },
+          { allow: 'POST' },
+        )
+        return
+      }
+
+      if (!route.runId || !route.agentId) {
+        writeJsonResponse(res, 400, {
+          jsonrpc: '2.0',
+          error: {
+            code: -32602,
+            message:
+              'Missing runId or agentId. Connect via /mcp/agents/<agentId>, /mcp/runs/<runId>/agents/<agentId>, or pass runId & agentId query/header parameters.',
+          },
+          id: null,
+        })
+        return
+      }
+
+      const mcpServer = createAgentMcpServer(this.service, {
+        runId: route.runId,
+        agentId: route.agentId,
+      })
+      const transport = new StreamableHTTPServerTransport({
+        enableJsonResponse: true,
+      })
+
+      const handle: ActiveRequestHandle = { server: mcpServer, transport }
+      this.activeHandles.add(handle)
+
+      try {
+        await mcpServer.connect(transport)
+        await transport.handleRequest(req, res)
+      } finally {
+        this.activeHandles.delete(handle)
+        await transport.close().catch(() => {})
+        await mcpServer.close().catch(() => {})
+      }
+    } catch (error) {
+      writeJsonResponse(res, 500, {
+        jsonrpc: '2.0',
+        error: {
+          code: -32603,
+          message: error instanceof Error ? error.message : 'Internal server error',
+        },
+        id: null,
+      })
+    }
+  }
+
+  async close(): Promise<void> {
+    if (this.closePromise !== null) {
+      return this.closePromise
+    }
+
+    const server = this.httpServer
+    if (server === null) {
+      return
+    }
+
+    this.closePromise = (async () => {
+      const pendingCloses: Promise<void>[] = []
+      for (const handle of this.activeHandles) {
+        pendingCloses.push(handle.transport.close().catch(() => {}))
+        pendingCloses.push(handle.server.close().catch(() => {}))
+      }
+      this.activeHandles.clear()
+      await Promise.all(pendingCloses)
+
+      await new Promise<void>((resolve, reject) => {
+        server.close((error) => {
+          if (error) {
+            reject(error)
+            return
+          }
+          resolve()
+        })
+        server.closeAllConnections()
+      })
+
+      this.httpServer = null
+      this.boundHost = null
+      this.boundPort = null
+    })()
+
+    return this.closePromise
+  }
+
+  async [Symbol.asyncDispose](): Promise<void> {
+    await this.close()
+  }
+}
+
+export async function startLocalMcpServer(options: LocalMcpServerOptions): Promise<LocalMcpServer> {
+  const server = new LocalMcpServer(options)
+  return server.start()
+}

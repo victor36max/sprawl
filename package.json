@@ -4,7 +4,8 @@
   "private": true,
   "description": "Token-insensitive CLI metaharness orchestrating diverse external coding-agent CLIs over scoped and global message boards",
   "bin": {
-    "sprawl": "./dist/sprawl"
+    "sprawl": "./dist/sprawl",
+    "sprawl-ctl": "./dist/sprawl-ctl"
   },
   "type": "module",
   "scripts": {
@@ -15,8 +16,12 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:coverage": "vitest run --coverage",
-    "build:cli": "bun build src/cli.ts --compile --outfile dist/sprawl",
-    "smoke:cli": "bun run build:cli && ./dist/sprawl --version && ./dist/sprawl --help"
+    "build:cli": "bun build src/cli.ts --compile --outfile dist/sprawl && bun build src/ctl.ts --compile --outfile dist/sprawl-ctl",
+    "smoke:cli": "bun run build:cli && ./dist/sprawl --version && ./dist/sprawl --help && ./dist/sprawl-ctl --version && ./dist/sprawl-ctl --help"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@tsconfig/strictest": "^2.0.9",

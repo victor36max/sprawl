@@ -1,0 +1,228 @@
+import { z } from 'zod'
+import type {
+  AgentRecord,
+  ChannelKind,
+  ChannelRecord,
+  MessageRecord,
+  ProposalRecord,
+  RunRecord,
+} from '@/store/types'
+
+export const MCP_TOOL_NAMES = [
+  'post_message',
+  'read_messages',
+  'spawn_children',
+  'prune_branch',
+  'propose_solution',
+] as const
+
+export type McpToolName = (typeof MCP_TOOL_NAMES)[number]
+
+export const LOGICAL_CHANNEL_NAMES = [
+  'scoped',
+  'children',
+  'findings',
+  'dead-ends',
+  'global',
+] as const
+
+export type LogicalChannelName = (typeof LOGICAL_CHANNEL_NAMES)[number]
+
+export const POST_MESSAGE_CHANNEL_INPUT = z.enum([
+  'scoped',
+  'children',
+  'findings',
+  'dead-ends',
+  'dead_ends',
+  'global',
+  '#findings',
+  '#dead-ends',
+  '#global',
+])
+
+export const postMessageInputSchema = z.object({
+  channel: POST_MESSAGE_CHANNEL_INPUT,
+  body: z.string().trim().min(1, 'body must be non-empty'),
+  metadata: z.record(z.string(), z.unknown()).optional(),
+})
+
+export type PostMessageToolInput = z.infer<typeof postMessageInputSchema>
+
+export const readMessagesInputSchema = z.object({
+  channel: z.string().trim().min(1).optional(),
+  unread_only: z.boolean().optional(),
+  limit: z.number().int().positive().optional(),
+})
+
+export type ReadMessagesToolInput = z.infer<typeof readMessagesInputSchema>
+
+export const spawnChildSpecSchema = z.object({
+  hypothesis: z.string(),
+  angle: z.string(),
+  profile: z.string().trim().min(1).optional(),
+})
+
+export type SpawnChildSpec = z.infer<typeof spawnChildSpecSchema>
+
+export const spawnChildrenInputSchema = z.object({
+  children: z.array(spawnChildSpecSchema),
+})
+
+export type SpawnChildrenToolInput = z.infer<typeof spawnChildrenInputSchema>
+
+export const pruneBranchInputSchema = z.object({
+  child_agent_id: z.string().trim().min(1, 'child_agent_id must be non-empty'),
+  reason: z.string().trim().min(1, 'reason must be non-empty'),
+})
+
+export type PruneBranchToolInput = z.infer<typeof pruneBranchInputSchema>
+
+export const proposeSolutionInputSchema = z.object({
+  summary: z.string().trim().min(1, 'summary must be non-empty'),
+  artifacts: z.array(z.string().trim().min(1)).optional(),
+})
+
+export type ProposeSolutionToolInput = z.infer<typeof proposeSolutionInputSchema>
+
+export type McpToolErrorCode =
+  | 'INVALID_INPUT'
+  | 'NOT_FOUND'
+  | 'AGENT_NOT_ACTIVE'
+  | 'CHANNEL_ACCESS_DENIED'
+  | 'BRANCH_FACTOR_MISMATCH'
+  | 'MAX_DEPTH_EXCEEDED'
+  | 'MAX_AGENTS_EXCEEDED'
+  | 'DIVERSITY_VIOLATION'
+  | 'INVALID_PROFILE'
+  | 'OWNERSHIP_VIOLATION'
+  | 'INTERNAL_ERROR'
+
+export class McpToolError extends Error {
+  readonly code: McpToolErrorCode
+  readonly details: Readonly<Record<string, unknown>> | undefined
+
+  constructor(
+    code: McpToolErrorCode,
+    message: string,
+    details?: Readonly<Record<string, unknown>>,
+    options?: ErrorOptions,
+  ) {
+    super(message, options)
+    this.name = 'McpToolError'
+    this.code = code
+    this.details = details
+  }
+
+  toJSON(): {
+    readonly code: McpToolErrorCode
+    readonly message: string
+    readonly details?: Readonly<Record<string, unknown>>
+  } {
+    return {
+      code: this.code,
+      message: this.message,
+      ...(this.details !== undefined ? { details: this.details } : {}),
+    }
+  }
+}
+
+export interface HarnessPoolProfile {
+  readonly name: string
+  readonly harness: string
+  readonly model?: string | null
+}
+
+export interface ToolExecutionContext {
+  readonly runId: string
+  readonly agentId: string
+}
+
+export interface MessageWithChannel extends MessageRecord {
+  readonly channelName: string
+  readonly channelKind: ChannelKind
+}
+
+export interface PostMessageToolResult {
+  readonly message: MessageRecord
+  readonly channel: {
+    readonly id: string
+    readonly name: string
+    readonly kind: ChannelKind
+  }
+  readonly wakeCandidateAgentIds: readonly string[]
+}
+
+export interface ReadMessagesToolResult {
+  readonly messages: readonly MessageWithChannel[]
+  readonly watermarks: Readonly<Record<string, number>>
+  readonly unreadOnly: boolean
+}
+
+export interface SpawnChildrenToolResult {
+  readonly parent: AgentRecord
+  readonly scopedChannel: ChannelRecord
+  readonly children: readonly AgentRecord[]
+  readonly remainingAgentBudget: number
+}
+
+export interface PruneBranchToolResult {
+  readonly targetAgentId: string
+  readonly prunedAgents: readonly AgentRecord[]
+  readonly deadEndsMessage: MessageRecord
+  readonly reason: string
+}
+
+export interface ProposeSolutionToolResult {
+  readonly proposal: ProposalRecord
+}
+
+export interface MessagePostedEvent {
+  readonly runId: string
+  readonly agentId: string
+  readonly channel: ChannelRecord
+  readonly message: MessageRecord
+  readonly wakeCandidateAgentIds: readonly string[]
+}
+
+export interface ChildrenSpawnedEvent {
+  readonly runId: string
+  readonly parent: AgentRecord
+  readonly scopedChannel: ChannelRecord
+  readonly children: readonly AgentRecord[]
+}
+
+export interface BranchPrunedEvent {
+  readonly runId: string
+  readonly parentAgentId: string
+  readonly targetAgentId: string
+  readonly prunedAgents: readonly AgentRecord[]
+  readonly reason: string
+  readonly deadEndsMessage: MessageRecord
+}
+
+export interface SolutionProposedEvent {
+  readonly runId: string
+  readonly agentId: string
+  readonly proposal: ProposalRecord
+}
+
+export interface ChildWorkspaceRequest {
+  readonly run: RunRecord
+  readonly parent: AgentRecord
+  readonly childId: string
+  readonly index: number
+  readonly spec: SpawnChildSpec
+  readonly profile: HarnessPoolProfile
+}
+
+export interface SprawlToolCallbacks {
+  readonly onMessagePosted?: (event: MessagePostedEvent) => void | Promise<void>
+  readonly onChildrenSpawned?: (event: ChildrenSpawnedEvent) => void | Promise<void>
+  readonly onBranchPruned?: (event: BranchPrunedEvent) => void | Promise<void>
+  readonly onSolutionProposed?: (event: SolutionProposedEvent) => void | Promise<void>
+  readonly createChildWorkspace?: (request: ChildWorkspaceRequest) => string | Promise<string>
+  readonly terminateAgentSubtree?: (
+    agentIds: readonly string[],
+    reason: string,
+  ) => void | Promise<void>
+}
