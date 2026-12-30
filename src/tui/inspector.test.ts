@@ -1,0 +1,213 @@
+import { stripTerminalSequences, visibleWidth } from '@earendil-works/pi-tui'
+import { describe, expect, it } from 'vitest'
+import { InspectorPane } from './inspector'
+import { createExposureTheme } from './theme'
+import type { ExposureState, NarrowPane } from './types'
+
+function makeInspectorState(overrides: Partial<ExposureState> = {}): ExposureState {
+  return {
+    runId: '8f3a',
+    mode: 'repo',
+    status: 'running',
+    verifyMode: 'numeric',
+    branchFactor: 3,
+    activeSlots: 4,
+    maxConcurrent: 6,
+    totalNodes: 9,
+    maxAgents: 20,
+    currentDepth: 2,
+    maxDepth: 3,
+    stopDelta: '+33.6%',
+    elapsedLabel: '42m 18s',
+    agents: [
+      {
+        id: 'a1.2',
+        parentId: 'a1',
+        depth: 1,
+        hypothesis: 'Warp-aligned KV gather',
+        harness: 'agy',
+        status: 'running',
+        isLeading: true,
+        deltaLabel: '+33.6%',
+        ageLabel: '21m',
+        scopedChannelId: 'ch-a1',
+      },
+      {
+        id: 'a3',
+        parentId: null,
+        depth: 0,
+        hypothesis: 'Broken SIMD kernel',
+        harness: 'codex',
+        status: 'failed',
+        errorReason: 'SIGKILL (exit 137) while compiling kernel',
+        ageLabel: '5m',
+      },
+    ],
+    channelMessages: [
+      {
+        id: 1,
+        channelKind: 'scoped',
+        channelId: 'ch-a1',
+        agentId: 'a1.2',
+        senderLabel: 'a1.2',
+        harness: 'agy',
+        badge: 'SCOPED',
+        title: 'Synced warp stride alignment',
+        body: 'Aligned KV block-table gather to 128B warp boundaries to eliminate L2 bank conflicts across 32k context prompts without adding register pressure.',
+        createdAt: '2026-12-30T10:00:00.000Z',
+        ageLabel: '2m ago',
+      },
+    ],
+    findings: [
+      {
+        id: 2,
+        channelKind: 'findings',
+        agentId: 'a1.2',
+        senderLabel: 'a1.2',
+        harness: 'agy',
+        badge: 'RECORD #p4',
+        statusTag: 'CRITIC APPROVED · +33.6%',
+        highlighted: true,
+        title: 'Warp-aligned block-table gather eliminates L2 bank conflicts',
+        body: '128B warp-strided KV index lookup reduces prefill stall cycles by 31% on 32k context prompts and cleanly composes with FP8 dequantization across decode waves.',
+        createdAt: '2026-12-30T10:05:00.000Z',
+      },
+    ],
+    deadEnds: [
+      {
+        id: 3,
+        channelKind: 'dead_ends',
+        agentId: 'a1.3',
+        senderLabel: 'a1.3',
+        harness: 'claude',
+        badge: 'CONFLICT ╳╳',
+        statusTag: 'PRUNED BY a1 · 11m ago',
+        isConflict: true,
+        title: 'Static slab pool regressed p99 latency at 64 concurrent requests',
+        body: 'Refuted by Adversarial Critic; fixed slab allocator causes severe tail queueing.',
+        createdAt: '2026-12-30T10:02:00.000Z',
+      },
+    ],
+    streamEntries: [
+      {
+        id: 's1',
+        agentId: 'a1.2',
+        timestamp: '10:04:12',
+        kind: 'tool',
+        text: 'propose_solution --summary "Warp-aligned KV gather"',
+      },
+      {
+        id: 's2',
+        agentId: 'a3',
+        timestamp: '10:04:30',
+        kind: 'error',
+        text: 'fatal error: out of memory',
+      },
+    ],
+    scoreTrajectory: [
+      { label: 'w0', score: 11.2 },
+      { label: 'w1', score: 24.1 },
+      { label: 'w2', score: 33.6, deltaLabel: '+33.6%' },
+    ],
+    ...overrides,
+  }
+}
+
+describe('InspectorPane', () => {
+  it('renders all 4 tabs, score trajectory, 72ch prose measure, and click-to-switch tabs within width', () => {
+    const theme = createExposureTheme({ color: 'truecolor' })
+    const state = makeInspectorState()
+    const clicks: NarrowPane[] = []
+    const pane = new InspectorPane(
+      state,
+      state.agents[0],
+      'findings',
+      { channel: 2, findings: 5, deadEnds: 3, stream: 0 },
+      theme,
+      { onSelectPane: (tab) => clicks.push(tab) },
+      false,
+    )
+
+    for (const width of [90, 55]) {
+      const tabLines = pane.tabBar.render(width)
+      expect(tabLines).toHaveLength(2)
+      for (const line of tabLines) {
+        expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+      }
+
+      const views = [
+        pane.channelView.render(width),
+        pane.findingsView.render(width),
+        pane.deadEndsView.render(width),
+        pane.streamView.render(width),
+      ]
+      for (const lines of views) {
+        for (const line of lines) {
+          expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+        }
+      }
+    }
+
+    // Findings tab includes score trajectory sparkline and caps prose width at 72ch
+    const findingsPlain = pane.findingsView.render(120).map(stripTerminalSequences)
+    expect(findingsPlain.join('\n')).toContain('w0→w2')
+    expect(findingsPlain.join('\n')).toContain('RECORD #p4')
+    const proseLines = findingsPlain.filter((line) => line.includes('128B warp-strided'))
+    expect(proseLines.length).toBeGreaterThan(0)
+    for (const line of proseLines) {
+      expect(line.trim().length).toBeLessThanOrEqual(76)
+    }
+
+    // Click on tab 3 in tab bar
+    pane.tabBar.render(90)
+    const tabLine = stripTerminalSequences(pane.tabBar.render(90)[0] ?? '')
+    const col3 = tabLine.indexOf('[3]')
+    expect(col3).toBeGreaterThan(0)
+    expect(pane.tabBar.getTabAtColumn(col3 + 1)).toBe('dead-ends')
+
+    const clickResult = pane.container.children[0]?.handleMouse?.({
+      type: 'click',
+      button: 'left',
+      x: col3 + 1,
+      y: 0,
+      screenX: col3 + 1,
+      screenY: 2,
+      width: 90,
+      height: 2,
+      shift: false,
+      alt: false,
+      ctrl: false,
+      clickCount: 1,
+    })
+    expect(clickResult?.handled).toBe(true)
+    expect(clicks).toEqual(['dead-ends'])
+  })
+
+  it('renders instructional empty states when booting and driver error banner on failed agent', () => {
+    const theme = createExposureTheme({ color: 'none' })
+    const emptyState = makeInspectorState({
+      channelMessages: [],
+      findings: [],
+      deadEnds: [],
+      streamEntries: [],
+    })
+    const pane = new InspectorPane(
+      emptyState,
+      emptyState.agents[1],
+      'stream',
+      { channel: 0, findings: 0, deadEnds: 0, stream: 0 },
+      theme,
+      { onSelectPane: () => {} },
+      true,
+    )
+
+    const channelOut = pane.channelView.render(60).join(' ').replace(/\s+/g, ' ')
+    expect(channelOut).toContain('Press [s] to steer')
+    expect(pane.findingsView.render(60).join('\n')).toContain('No verified #findings yet')
+    expect(pane.deadEndsView.render(60).join('\n')).toContain('No #dead-ends recorded')
+    const streamOut = pane.streamView.render(60).join('\n')
+    expect(streamOut).toContain('╳╳ FAIL')
+    expect(streamOut).toContain('SIGKILL (exit 137)')
+    expect(pane.tabBar.render(60)[0]).toContain('[0] Tree')
+  })
+})

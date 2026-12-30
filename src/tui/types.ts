@@ -1,0 +1,425 @@
+export type RunMode = 'repo' | 'non-repo'
+
+export type RunStatus =
+  | 'booting'
+  | 'running'
+  | 'paused_human'
+  | 'completed'
+  | 'failed'
+  | 'cancelled'
+
+export type VerifyMode = 'pass-fail' | 'numeric' | 'open-ended'
+
+export type AgentStatus =
+  | 'queued'
+  | 'running'
+  | 'sleeping'
+  | 'pruned'
+  | 'completed'
+  | 'failed'
+  | 'cancelled'
+
+export type InspectorTab = 'channel' | 'findings' | 'dead-ends' | 'stream'
+
+export type NarrowPane = 'tree' | InspectorTab
+
+export type ViewportBreakpoint = 'wide' | 'medium' | 'narrow'
+
+export type HatchState = 'queued' | 'sleeping' | 'running' | 'leading' | 'conflict'
+
+export type PromotionMode = 'branch' | 'patch' | 'export'
+
+export interface AgentNodeView {
+  readonly id: string
+  readonly parentId: string | null
+  readonly depth: number
+  readonly hypothesis: string
+  readonly angle?: string
+  readonly harness: string
+  readonly profileName?: string
+  readonly status: AgentStatus
+  readonly isLeading?: boolean
+  readonly isStalled?: boolean
+  readonly stallSpawnCount?: number
+  readonly deltaLabel?: string
+  readonly score?: number
+  readonly ageLabel: string
+  readonly errorReason?: string
+  readonly scopedChannelId?: string
+}
+
+export interface ChannelMessageView {
+  readonly id: number
+  readonly channelKind: 'scoped' | 'findings' | 'dead_ends' | 'global'
+  readonly channelId?: string
+  readonly agentId?: string | null
+  readonly senderLabel: string
+  readonly harness?: string
+  readonly badge?: string
+  readonly statusTag?: string
+  readonly highlighted?: boolean
+  readonly isConflict?: boolean
+  readonly title?: string
+  readonly body: string
+  readonly createdAt: string
+  readonly ageLabel?: string
+}
+
+export interface StreamEntryView {
+  readonly id: string
+  readonly agentId: string
+  readonly timestamp: string
+  readonly kind: 'output' | 'tool' | 'error' | 'system'
+  readonly text: string
+}
+
+export interface ScorePointView {
+  readonly label: string
+  readonly score: number
+  readonly deltaLabel?: string
+  readonly agentId?: string
+}
+
+export interface RepoDiffStatsView {
+  readonly filesChanged: number
+  readonly insertions: number
+  readonly deletions: number
+  readonly files?: readonly string[]
+}
+
+export interface HumanGateProposalView {
+  readonly proposalId: string
+  readonly agentId: string
+  readonly harness: string
+  readonly summary: string
+  readonly deltaLabel?: string
+  readonly criticVerdict: 'pending' | 'approved' | 'rejected'
+  readonly criticNotes: string
+  readonly diffStats?: RepoDiffStatsView
+  readonly artifacts?: readonly string[]
+  readonly keyFindings?: readonly string[]
+}
+
+export interface UrgencyBannerView {
+  readonly kind: 'human_gate' | 'critical_stall'
+  readonly agentId: string
+  readonly summary: string
+  readonly actionsHint?: string
+}
+
+export interface CompletionSummaryView {
+  readonly outcome: 'completed' | 'paused' | 'failed' | 'cancelled'
+  readonly winnerAgentId?: string
+  readonly winnerSummary?: string
+  readonly promotionTarget?: string
+  readonly reportPath?: string
+  readonly resumeCommand: string
+  readonly message?: string
+}
+
+export interface ExposureState {
+  readonly runId: string
+  readonly mode: RunMode
+  readonly status: RunStatus
+  readonly verifyMode: VerifyMode
+  readonly branchFactor: number
+  readonly activeSlots: number
+  readonly maxConcurrent: number
+  readonly totalNodes: number
+  readonly maxAgents: number
+  readonly currentDepth: number
+  readonly maxDepth: number
+  readonly stopDelta?: string | undefined
+  readonly elapsedLabel: string
+  readonly capsReached?: boolean
+  readonly agents: readonly AgentNodeView[]
+  readonly channelMessages: readonly ChannelMessageView[]
+  readonly findings: readonly ChannelMessageView[]
+  readonly deadEnds: readonly ChannelMessageView[]
+  readonly streamEntries: readonly StreamEntryView[]
+  readonly scoreTrajectory?: readonly ScorePointView[]
+  readonly urgency?: UrgencyBannerView | null
+  readonly pendingGate?: HumanGateProposalView | null
+  readonly completion?: CompletionSummaryView | null
+}
+
+export type SteerTarget =
+  | { readonly scope: 'global' }
+  | { readonly scope: 'agent'; readonly agentId: string }
+
+export interface ExposureActions {
+  readonly onSteer?: (target: SteerTarget, message: string) => void | Promise<void>
+  readonly onPrune?: (agentId: string, descendantCount: number) => void | Promise<void>
+  readonly onExpand?: (agentId: string) => void | Promise<void>
+  readonly onAcceptGate?: (proposalId: string, promotionMode: PromotionMode) => void | Promise<void>
+  readonly onSteerGate?: (proposalId: string, feedback: string) => void | Promise<void>
+  readonly onExpandGate?: (proposalId: string) => void | Promise<void>
+  readonly onPauseOrQuit?: (reason: 'user_quit' | 'sigint') => void | Promise<void>
+}
+
+export interface FlattenedTreeRow {
+  readonly agent: AgentNodeView
+  readonly prefix: string
+  readonly hatchState: HatchState
+  readonly isDimmed: boolean
+  readonly isStruck: boolean
+  readonly descendantCount: number
+}
+
+export const WIDE_BREAKPOINT = 110
+export const MEDIUM_BREAKPOINT = 80
+export const PROSE_MAX_MEASURE = 72
+
+export function resolveViewportBreakpoint(width: number): ViewportBreakpoint {
+  if (width >= WIDE_BREAKPOINT) {
+    return 'wide'
+  }
+  if (width >= MEDIUM_BREAKPOINT) {
+    return 'medium'
+  }
+  return 'narrow'
+}
+
+export function resolveHatchState(agent: AgentNodeView): HatchState {
+  if (agent.isStalled) {
+    return 'conflict'
+  }
+  if (agent.status === 'pruned' || agent.status === 'failed' || agent.status === 'cancelled') {
+    return 'conflict'
+  }
+  if (agent.isLeading || agent.status === 'completed') {
+    return 'leading'
+  }
+  if (agent.status === 'running') {
+    return 'running'
+  }
+  if (agent.status === 'sleeping') {
+    return 'sleeping'
+  }
+  return 'queued'
+}
+
+export function isCapsReached(state: ExposureState): boolean {
+  if (state.capsReached === true) {
+    return true
+  }
+  return state.totalNodes >= state.maxAgents || state.currentDepth >= state.maxDepth
+}
+
+export function getDescendantCount(agents: readonly AgentNodeView[], agentId: string): number {
+  const childrenByParent = new Map<string, string[]>()
+  for (const agent of agents) {
+    if (agent.parentId !== null) {
+      const siblings = childrenByParent.get(agent.parentId)
+      if (siblings) {
+        siblings.push(agent.id)
+      } else {
+        childrenByParent.set(agent.parentId, [agent.id])
+      }
+    }
+  }
+
+  let count = 0
+  const stack = [...(childrenByParent.get(agentId) ?? [])]
+  const visited = new Set<string>()
+  while (stack.length > 0) {
+    const current = stack.pop()
+    if (current === undefined || visited.has(current)) {
+      continue
+    }
+    visited.add(current)
+    count += 1
+    const nested = childrenByParent.get(current)
+    if (nested) {
+      for (const childId of nested) {
+        stack.push(childId)
+      }
+    }
+  }
+  return count
+}
+
+export function buildTreeRows(agents: readonly AgentNodeView[]): FlattenedTreeRow[] {
+  const byId = new Map<string, AgentNodeView>()
+  const childrenByParent = new Map<string | null, AgentNodeView[]>()
+
+  for (const agent of agents) {
+    byId.set(agent.id, agent)
+  }
+
+  for (const agent of agents) {
+    const effectiveParent =
+      agent.parentId !== null && byId.has(agent.parentId) ? agent.parentId : null
+    const list = childrenByParent.get(effectiveParent)
+    if (list) {
+      list.push(agent)
+    } else {
+      childrenByParent.set(effectiveParent, [agent])
+    }
+  }
+
+  const rows: FlattenedTreeRow[] = []
+  const visited = new Set<string>()
+
+  const visit = (
+    nodes: readonly AgentNodeView[],
+    ancestorPrefix: string,
+    isRootLevel: boolean,
+  ): void => {
+    for (let index = 0; index < nodes.length; index++) {
+      const agent = nodes[index]
+      if (!agent || visited.has(agent.id)) {
+        continue
+      }
+      visited.add(agent.id)
+      const isLast = index === nodes.length - 1
+      const prefix = isRootLevel ? '' : `${ancestorPrefix}${isLast ? '╰─ ' : '├─ '}`
+      const hatchState = resolveHatchState(agent)
+      const isStruck = agent.status === 'pruned' || agent.status === 'cancelled'
+      const isDimmed = isStruck || agent.status === 'failed'
+
+      rows.push({
+        agent,
+        prefix,
+        hatchState,
+        isDimmed,
+        isStruck,
+        descendantCount: getDescendantCount(agents, agent.id),
+      })
+
+      const children = childrenByParent.get(agent.id)
+      if (children && children.length > 0) {
+        const nextPrefix = isRootLevel ? '  ' : `${ancestorPrefix}${isLast ? '   ' : '│  '}`
+        visit(children, nextPrefix, false)
+      }
+    }
+  }
+
+  const roots = childrenByParent.get(null) ?? []
+  visit(roots, '', true)
+  return rows
+}
+
+const SPARKLINE_BARS = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'] as const
+
+export function buildScoreSparkline(points: readonly ScorePointView[]): string {
+  if (points.length === 0) {
+    return ''
+  }
+  const scores = points.map((point) => point.score)
+  const minScore = Math.min(...scores)
+  const maxScore = Math.max(...scores)
+  const span = maxScore - minScore
+
+  const bars = points
+    .map((point) => {
+      if (span <= 0) {
+        return SPARKLINE_BARS[Math.floor(SPARKLINE_BARS.length / 2)] ?? '▄'
+      }
+      const ratio = (point.score - minScore) / span
+      const index = Math.min(
+        SPARKLINE_BARS.length - 1,
+        Math.max(0, Math.round(ratio * (SPARKLINE_BARS.length - 1))),
+      )
+      return SPARKLINE_BARS[index] ?? '▄'
+    })
+    .join('')
+
+  const first = points[0]
+  const last = points[points.length - 1]
+  if (!first || !last) {
+    return bars
+  }
+  const rangeLabel = first.label === last.label ? first.label : `${first.label}→${last.label}`
+  const tailDelta = last.deltaLabel ? ` ${last.deltaLabel}` : ''
+  return `${bars} ${rangeLabel}${tailDelta}`
+}
+
+export function canSteerRun(state: ExposureState): boolean {
+  return state.status === 'running' || state.status === 'paused_human' || state.status === 'booting'
+}
+
+export function canPruneAgent(state: ExposureState, agent: AgentNodeView | undefined): boolean {
+  if (!agent) {
+    return false
+  }
+  if (state.status === 'completed' || state.status === 'failed' || state.status === 'cancelled') {
+    return false
+  }
+  return agent.status === 'queued' || agent.status === 'running' || agent.status === 'sleeping'
+}
+
+export function canExpandAgent(state: ExposureState, agent: AgentNodeView | undefined): boolean {
+  if (!agent) {
+    return false
+  }
+  if (state.status === 'completed' || state.status === 'failed' || state.status === 'cancelled') {
+    return false
+  }
+  if (isCapsReached(state)) {
+    return false
+  }
+  if (agent.depth + 1 > state.maxDepth) {
+    return false
+  }
+  if (state.totalNodes + state.branchFactor > state.maxAgents) {
+    return false
+  }
+  return agent.status === 'running' || agent.status === 'sleeping' || agent.status === 'queued'
+}
+
+export function canOpenGate(state: ExposureState): boolean {
+  return state.pendingGate !== undefined && state.pendingGate !== null
+}
+
+export function formatCompletionBanner(state: ExposureState): string {
+  const completion = state.completion
+  const resumeCmd = completion?.resumeCommand ?? `sprawl resume ${state.runId}`
+  if (!completion) {
+    return `Run ${state.runId} paused. Resume with: ${resumeCmd}`
+  }
+
+  const lines: string[] = []
+  switch (completion.outcome) {
+    case 'completed': {
+      lines.push(
+        `SPRAWL COMPLETE · ${state.runId}${completion.winnerAgentId ? ` (winner: ${completion.winnerAgentId})` : ''}`,
+      )
+      if (completion.winnerSummary) {
+        lines.push(`Solution: ${completion.winnerSummary}`)
+      }
+      if (completion.promotionTarget) {
+        lines.push(`Promoted: ${completion.promotionTarget}`)
+      }
+      if (completion.reportPath) {
+        lines.push(`Report:   ${completion.reportPath}`)
+      }
+      break
+    }
+    case 'paused': {
+      lines.push(`SPRAWL PAUSED · ${state.runId}`)
+      if (completion.message) {
+        lines.push(completion.message)
+      }
+      lines.push(`Resume: ${resumeCmd}`)
+      break
+    }
+    case 'failed': {
+      lines.push(`SPRAWL FAILED · ${state.runId}`)
+      if (completion.message) {
+        lines.push(completion.message)
+      }
+      lines.push(`Resume: ${resumeCmd}`)
+      break
+    }
+    case 'cancelled': {
+      lines.push(`SPRAWL CANCELLED · ${state.runId}`)
+      if (completion.message) {
+        lines.push(completion.message)
+      }
+      lines.push(`Resume: ${resumeCmd}`)
+      break
+    }
+  }
+  return lines.join('\n')
+}

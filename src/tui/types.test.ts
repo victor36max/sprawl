@@ -1,0 +1,240 @@
+import { describe, expect, it } from 'vitest'
+import {
+  type AgentNodeView,
+  buildScoreSparkline,
+  buildTreeRows,
+  canExpandAgent,
+  canOpenGate,
+  canPruneAgent,
+  canSteerRun,
+  type ExposureState,
+  formatCompletionBanner,
+  getDescendantCount,
+  isCapsReached,
+  resolveHatchState,
+  resolveViewportBreakpoint,
+} from './types'
+
+function makeBaseState(overrides: Partial<ExposureState> = {}): ExposureState {
+  return {
+    runId: '8f3a',
+    mode: 'repo',
+    status: 'running',
+    verifyMode: 'numeric',
+    branchFactor: 3,
+    activeSlots: 4,
+    maxConcurrent: 6,
+    totalNodes: 9,
+    maxAgents: 20,
+    currentDepth: 2,
+    maxDepth: 3,
+    stopDelta: '+33.6%',
+    elapsedLabel: '42m 18s',
+    agents: [],
+    channelMessages: [],
+    findings: [],
+    deadEnds: [],
+    streamEntries: [],
+    ...overrides,
+  }
+}
+
+describe('types helpers', () => {
+  it('resolves wide, medium, and narrow breakpoints', () => {
+    expect(resolveViewportBreakpoint(140)).toBe('wide')
+    expect(resolveViewportBreakpoint(110)).toBe('wide')
+    expect(resolveViewportBreakpoint(109)).toBe('medium')
+    expect(resolveViewportBreakpoint(90)).toBe('medium')
+    expect(resolveViewportBreakpoint(80)).toBe('medium')
+    expect(resolveViewportBreakpoint(79)).toBe('narrow')
+    expect(resolveViewportBreakpoint(60)).toBe('narrow')
+  })
+
+  it('maps agent statuses and stall/leading flags to hatch states', () => {
+    const base: AgentNodeView = {
+      id: 'a1',
+      parentId: null,
+      depth: 0,
+      hypothesis: 'Prefetch',
+      harness: 'agy',
+      status: 'queued',
+      ageLabel: '1m',
+    }
+    expect(resolveHatchState(base)).toBe('queued')
+    expect(resolveHatchState({ ...base, status: 'sleeping' })).toBe('sleeping')
+    expect(resolveHatchState({ ...base, status: 'running' })).toBe('running')
+    expect(resolveHatchState({ ...base, status: 'running', isLeading: true })).toBe('leading')
+    expect(resolveHatchState({ ...base, status: 'completed' })).toBe('leading')
+    expect(resolveHatchState({ ...base, status: 'pruned' })).toBe('conflict')
+    expect(resolveHatchState({ ...base, status: 'failed' })).toBe('conflict')
+    expect(resolveHatchState({ ...base, status: 'cancelled' })).toBe('conflict')
+    expect(resolveHatchState({ ...base, status: 'running', isStalled: true })).toBe('conflict')
+  })
+
+  it('builds recursive lineage tree prefixes and descendant counts', () => {
+    const agents: AgentNodeView[] = [
+      {
+        id: 'a1',
+        parentId: null,
+        depth: 0,
+        hypothesis: 'Root 1',
+        harness: 'agy',
+        status: 'sleeping',
+        ageLabel: '42m',
+      },
+      {
+        id: 'a1.1',
+        parentId: 'a1',
+        depth: 1,
+        hypothesis: 'Child 1',
+        harness: 'pi',
+        status: 'running',
+        ageLabel: '18m',
+      },
+      {
+        id: 'a1.1.1',
+        parentId: 'a1.1',
+        depth: 2,
+        hypothesis: 'Grandchild',
+        harness: 'codex',
+        status: 'queued',
+        ageLabel: '1m',
+      },
+      {
+        id: 'a1.2',
+        parentId: 'a1',
+        depth: 1,
+        hypothesis: 'Child 2',
+        harness: 'claude',
+        status: 'pruned',
+        ageLabel: '9m',
+      },
+      {
+        id: 'a2',
+        parentId: null,
+        depth: 0,
+        hypothesis: 'Root 2',
+        harness: 'pi',
+        status: 'running',
+        ageLabel: '40m',
+      },
+    ]
+
+    const rows = buildTreeRows(agents)
+    expect(rows.map((r) => `${r.prefix}${r.agent.id}`)).toEqual([
+      'a1',
+      '  ├─ a1.1',
+      '  │  ╰─ a1.1.1',
+      '  ╰─ a1.2',
+      'a2',
+    ])
+    expect(getDescendantCount(agents, 'a1')).toBe(3)
+    expect(getDescendantCount(agents, 'a1.1')).toBe(1)
+    expect(getDescendantCount(agents, 'a2')).toBe(0)
+    expect(rows[3]?.isStruck).toBe(true)
+    expect(rows[3]?.isDimmed).toBe(true)
+  })
+
+  it('generates score sparkline trajectory strips', () => {
+    expect(buildScoreSparkline([])).toBe('')
+    expect(buildScoreSparkline([{ label: 'w0', score: 10, deltaLabel: '+5%' }])).toBe('▅ w0 +5%')
+    const spark = buildScoreSparkline([
+      { label: 'w0', score: 10 },
+      { label: 'w1', score: 18 },
+      { label: 'w2', score: 33.6, deltaLabel: '+33.6%' },
+    ])
+    expect(spark).toContain('w0→w2')
+    expect(spark).toContain('+33.6%')
+    expect(spark.startsWith('▁')).toBe(true)
+    expect(spark).toContain('█')
+  })
+
+  it('evaluates action eligibility and cap guards', () => {
+    const runningAgent: AgentNodeView = {
+      id: 'a1',
+      parentId: null,
+      depth: 1,
+      hypothesis: 'Test',
+      harness: 'agy',
+      status: 'running',
+      ageLabel: '5m',
+    }
+    const prunedAgent: AgentNodeView = { ...runningAgent, status: 'pruned' }
+    const openState = makeBaseState()
+    expect(isCapsReached(openState)).toBe(false)
+    expect(canSteerRun(openState)).toBe(true)
+    expect(canPruneAgent(openState, runningAgent)).toBe(true)
+    expect(canPruneAgent(openState, prunedAgent)).toBe(false)
+    expect(canExpandAgent(openState, runningAgent)).toBe(true)
+    expect(canOpenGate(openState)).toBe(false)
+
+    const cappedState = makeBaseState({ totalNodes: 20, maxAgents: 20 })
+    expect(isCapsReached(cappedState)).toBe(true)
+    expect(canExpandAgent(cappedState, runningAgent)).toBe(false)
+
+    const deepState = makeBaseState({ maxDepth: 1, currentDepth: 0 })
+    expect(canExpandAgent(deepState, runningAgent)).toBe(false)
+
+    const completedState = makeBaseState({ status: 'completed' })
+    expect(canSteerRun(completedState)).toBe(false)
+    expect(canPruneAgent(completedState, runningAgent)).toBe(false)
+    expect(canExpandAgent(completedState, runningAgent)).toBe(false)
+  })
+
+  it('formats completion banners for completed, paused, failed, and cancelled runs', () => {
+    expect(formatCompletionBanner(makeBaseState())).toContain('sprawl resume 8f3a')
+
+    const completed = formatCompletionBanner(
+      makeBaseState({
+        status: 'completed',
+        completion: {
+          outcome: 'completed',
+          winnerAgentId: 'a1.2',
+          winnerSummary: 'Warp-aligned KV gather',
+          promotionTarget: 'branch sprawl/8f3a',
+          reportPath: '.sprawl/runs/8f3a/result/SPRAWL_REPORT.md',
+          resumeCommand: 'sprawl resume 8f3a',
+        },
+      }),
+    )
+    expect(completed).toContain('SPRAWL COMPLETE · 8f3a (winner: a1.2)')
+    expect(completed).toContain('branch sprawl/8f3a')
+    expect(completed).toContain('SPRAWL_REPORT.md')
+
+    expect(
+      formatCompletionBanner(
+        makeBaseState({
+          completion: {
+            outcome: 'paused',
+            message: 'Saved SQLite state',
+            resumeCommand: 'sprawl resume 8f3a',
+          },
+        }),
+      ),
+    ).toContain('SPRAWL PAUSED')
+
+    expect(
+      formatCompletionBanner(
+        makeBaseState({
+          completion: {
+            outcome: 'failed',
+            message: 'All branches failed',
+            resumeCommand: 'sprawl resume 8f3a',
+          },
+        }),
+      ),
+    ).toContain('SPRAWL FAILED')
+
+    expect(
+      formatCompletionBanner(
+        makeBaseState({
+          completion: {
+            outcome: 'cancelled',
+            message: 'Interrupted',
+            resumeCommand: 'sprawl resume 8f3a',
+          },
+        }),
+      ),
+    ).toContain('SPRAWL CANCELLED')
+  })
+})

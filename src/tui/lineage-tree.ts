@@ -1,0 +1,269 @@
+import {
+  type Component,
+  MouseRegion,
+  ScrollView,
+  type TuiMouseEvent,
+  type TuiMouseEventResult,
+  truncateToWidth,
+  VStack,
+  visibleWidth,
+} from '@earendil-works/pi-tui'
+import type { ExposureTheme } from './theme'
+import { buildTreeRows, type ExposureState, type FlattenedTreeRow } from './types'
+
+export interface LineageTreeCallbacks {
+  readonly onSelectAgent: (agentId: string) => void
+}
+
+export class LineageTreeHeaderComponent implements Component {
+  private readonly theme: ExposureTheme
+  private cachedWidth: number | undefined
+  private cachedLines: readonly string[] | undefined
+
+  constructor(theme: ExposureTheme) {
+    this.theme = theme
+  }
+
+  invalidate(): void {
+    this.cachedWidth = undefined
+    this.cachedLines = undefined
+  }
+
+  render(width: number): readonly string[] {
+    const safeWidth = Math.max(1, Math.floor(width))
+    if (this.cachedLines !== undefined && this.cachedWidth === safeWidth) {
+      return this.cachedLines
+    }
+
+    const compact = safeWidth <= 36
+    const left = this.theme.style(compact ? 'LINEAGE' : 'LINEAGE · LOAD HATCH', 'Z8')
+    const right = this.theme.style(compact ? 'Δ · AGE' : 'DELTA · AGE', 'Z8')
+    const headerRow = this.theme.alignLeftRight(left, right, safeWidth, 'Z1')
+    const ruleRow = this.theme.paintLine(
+      this.theme.style('─'.repeat(safeWidth), 'Z5'),
+      safeWidth,
+      'Z1',
+    )
+
+    this.cachedWidth = safeWidth
+    this.cachedLines = [headerRow, ruleRow]
+    return this.cachedLines
+  }
+}
+
+export class LineageTreeRowsComponent implements Component {
+  private state: ExposureState
+  private selectedAgentId: string | undefined
+  private readonly theme: ExposureTheme
+  private rows: readonly FlattenedTreeRow[]
+  private cachedWidth: number | undefined
+  private cachedLines: readonly string[] | undefined
+
+  constructor(state: ExposureState, selectedAgentId: string | undefined, theme: ExposureTheme) {
+    this.state = state
+    this.selectedAgentId = selectedAgentId
+    this.theme = theme
+    this.rows = buildTreeRows(state.agents)
+  }
+
+  setState(state: ExposureState, selectedAgentId: string | undefined): void {
+    const sameState = this.state === state
+    const sameSelection = this.selectedAgentId === selectedAgentId
+    if (sameState && sameSelection) {
+      return
+    }
+    this.state = state
+    this.selectedAgentId = selectedAgentId
+    if (!sameState) {
+      this.rows = buildTreeRows(state.agents)
+    }
+    this.invalidate()
+  }
+
+  getRows(): readonly FlattenedTreeRow[] {
+    return this.rows
+  }
+
+  getAgentAtRow(rowIndex: number): string | undefined {
+    return this.rows[rowIndex]?.agent.id
+  }
+
+  invalidate(): void {
+    this.cachedWidth = undefined
+    this.cachedLines = undefined
+  }
+
+  private formatRightGutter(row: FlattenedTreeRow, compact: boolean): string {
+    const { agent } = row
+    const { theme } = this
+
+    if (agent.isStalled) {
+      const spawnText =
+        agent.stallSpawnCount !== undefined
+          ? compact
+            ? `STALL→N=${String(agent.stallSpawnCount)}`
+            : `STALL → SPAWNING N=${String(agent.stallSpawnCount)}`
+          : 'STALL'
+      return theme.style(spawnText, 'FILTRATION', undefined, { bold: true })
+    }
+
+    if (agent.status === 'failed') {
+      const label = compact ? 'FAIL' : `FAIL · ${agent.ageLabel}`
+      return theme.style(label, 'Z7', undefined, { bold: true })
+    }
+
+    const statusFallback =
+      agent.status === 'sleeping'
+        ? 'sleep'
+        : agent.status === 'queued'
+          ? 'queue'
+          : agent.status === 'pruned'
+            ? 'pruned'
+            : agent.status === 'cancelled'
+              ? 'cancel'
+              : agent.status === 'completed'
+                ? 'done'
+                : 'run'
+
+    const metric = agent.deltaLabel ?? statusFallback
+    const combined = `${metric} · ${agent.ageLabel}`
+
+    if (row.isStruck) {
+      return theme.style(combined, 'Z7', undefined, { strikethrough: true })
+    }
+    if (agent.isLeading) {
+      return theme.style(combined, 'Z10', undefined, { bold: true })
+    }
+    if (agent.status === 'sleeping' || agent.status === 'queued') {
+      return theme.style(combined, 'Z8')
+    }
+    return theme.style(combined, 'Z9')
+  }
+
+  private renderRow(row: FlattenedTreeRow, width: number): string {
+    const { agent, prefix, hatchState, isDimmed, isStruck } = row
+    const { theme } = this
+    const isSelected = agent.id === this.selectedAgentId
+    const compact = width <= 36
+    const rowBg = isSelected ? 'Z5' : 'Z1'
+
+    const marker = isSelected ? theme.style('▎', 'FILTRATION', undefined, { bold: true }) : ' '
+    const styledPrefix = prefix.length > 0 ? theme.style(prefix, 'Z6') : ''
+    const hatch = theme.hatch(
+      hatchState,
+      isSelected && (hatchState === 'leading' || agent.isStalled),
+    )
+    const rightGutter = this.formatRightGutter(row, compact)
+    const rightWidth = visibleWidth(rightGutter)
+
+    const fixedLeft = `${marker}${styledPrefix}${hatch} `
+    const fixedLeftWidth = visibleWidth(fixedLeft)
+    const availableForLabel = Math.max(4, width - fixedLeftWidth - rightWidth - 1)
+
+    const badge = compact ? '' : ` [${agent.harness}]`
+    const idAndHyp = `${agent.id} ${agent.hypothesis}${badge}`
+    const fittedText = truncateToWidth(idAndHyp, availableForLabel, '…', false)
+
+    const styledLabel = isStruck
+      ? theme.style(fittedText, 'Z7', undefined, { strikethrough: true })
+      : isDimmed
+        ? theme.style(fittedText, 'Z7')
+        : isSelected
+          ? theme.style(fittedText, 'Z10', undefined, { bold: true })
+          : agent.isLeading
+            ? theme.style(fittedText, 'Z10')
+            : theme.style(fittedText, 'Z9')
+
+    return theme.alignLeftRight(`${fixedLeft}${styledLabel}`, rightGutter, width, rowBg)
+  }
+
+  render(width: number): readonly string[] {
+    const safeWidth = Math.max(1, Math.floor(width))
+    if (this.cachedLines !== undefined && this.cachedWidth === safeWidth) {
+      return this.cachedLines
+    }
+
+    if (this.rows.length === 0) {
+      const emptyLine = this.theme.paintLine(
+        `${this.theme.hatch('queued')} ${this.theme.style('Booting root cohort…', 'Z8')}`,
+        safeWidth,
+        'Z1',
+      )
+      this.cachedWidth = safeWidth
+      this.cachedLines = [emptyLine]
+      return this.cachedLines
+    }
+
+    const lines = this.rows.map((row) => this.renderRow(row, safeWidth))
+    this.cachedWidth = safeWidth
+    this.cachedLines = lines
+    return lines
+  }
+}
+
+export class LineageTreePane {
+  readonly header: LineageTreeHeaderComponent
+  readonly list: LineageTreeRowsComponent
+  readonly scrollView: ScrollView
+  readonly container: VStack
+
+  constructor(
+    state: ExposureState,
+    selectedAgentId: string | undefined,
+    theme: ExposureTheme,
+    callbacks: LineageTreeCallbacks,
+  ) {
+    this.header = new LineageTreeHeaderComponent(theme)
+    this.list = new LineageTreeRowsComponent(state, selectedAgentId, theme)
+
+    const clickableList = new MouseRegion(
+      this.list,
+      (event: TuiMouseEvent): TuiMouseEventResult | undefined => {
+        if (event.type !== 'click' || event.button !== 'left') {
+          return undefined
+        }
+        const clickedId = this.list.getAgentAtRow(event.y)
+        if (!clickedId) {
+          return undefined
+        }
+        callbacks.onSelectAgent(clickedId)
+        return { handled: true, render: true }
+      },
+    )
+
+    this.scrollView = new ScrollView(clickableList, {
+      follow: 'none',
+      primary: false,
+      overscroll: 'chain',
+      scrollbar: 'auto',
+      scrollbarTrackStyle: (text: string) => theme.style(text, 'Z5'),
+      scrollbarThumbStyle: (text: string) => theme.style(text, 'Z7'),
+    })
+
+    this.container = new VStack([
+      { component: this.header, basis: 2, minSize: 2, maxSize: 2 },
+      { component: this.scrollView, basis: 0, grow: 1, minSize: 1 },
+    ])
+  }
+
+  setState(state: ExposureState, selectedAgentId: string | undefined): void {
+    this.list.setState(state, selectedAgentId)
+  }
+
+  scrollToAgent(agentId: string): void {
+    const rows = this.list.getRows()
+    const rowIndex = rows.findIndex((row) => row.agent.id === agentId)
+    if (rowIndex === -1) {
+      return
+    }
+    const viewportHeight = this.scrollView.viewportHeight
+    if (viewportHeight <= 0) {
+      return
+    }
+    if (rowIndex < this.scrollView.scrollTop) {
+      this.scrollView.scrollTo(rowIndex)
+    } else if (rowIndex >= this.scrollView.scrollTop + viewportHeight) {
+      this.scrollView.scrollTo(rowIndex - viewportHeight + 1)
+    }
+  }
+}
