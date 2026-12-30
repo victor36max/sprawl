@@ -21,6 +21,7 @@ export interface HeadlessEventBase {
 export interface RunStartedEvent extends HeadlessEventBase {
   readonly event: 'run_started'
   readonly mode: RunMode
+  readonly workspaceMode?: 'worktree' | 'shared' | 'sandbox'
   readonly prompt: string
   readonly branchFactor: number
   readonly maxDepth: number

@@ -42,6 +42,7 @@ const CONFIG: ResolvedRunConfig = {
   maxConcurrent: 2,
   verifyMode: 'pass-fail',
   direction: 'max',
+  workspaceMode: 'auto',
   sandbox: false,
   headless: false,
   profiles: {

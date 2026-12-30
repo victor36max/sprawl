@@ -4,6 +4,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   writeFileSync,
@@ -63,6 +64,7 @@ describe('CLI runner helpers', () => {
       id: 'run-prev',
       prompt: 'Tune parser',
       mode: 'repo',
+      workspaceMode: 'worktree',
       rootPath: '/tmp/repo',
       baseCommit: 'abc123',
       status: 'running',
@@ -87,6 +89,7 @@ describe('CLI runner helpers', () => {
       maxConcurrent: 6,
       verifyMode: 'pass-fail',
       direction: 'max',
+      workspaceMode: 'auto',
       sandbox: false,
       headless: false,
       profiles: {},
@@ -1165,5 +1168,219 @@ execFileSync('sprawl-ctl', ['propose-solution', '--summary', 'Reached score 65']
     expect(statusJson.run.maxAgents).toBe(8)
     expect(statusJson.run.maxDepth).toBe(3)
     expect(statusJson.run.targetScore).toBe(60)
+  }, 30_000)
+
+  it('executes end-to-end --workspace-mode shared on an unborn-HEAD repo, preserves in-place files, and supports resume', async () => {
+    const tempRoot = makeTempDir('sprawl-cli-shared-e2e-')
+    const repoDir = join(tempRoot, 'unborn-repo')
+    const homeDir = join(tempRoot, 'home')
+    const scriptDir = join(tempRoot, 'scripts')
+    const outputDir = join(tempRoot, 'shared-export')
+    mkdirSync(repoDir, { recursive: true })
+    mkdirSync(homeDir, { recursive: true })
+    mkdirSync(scriptDir, { recursive: true })
+
+    // Unborn-HEAD git repo with untracked .env and uncommitted WIP file
+    initGitRepo(repoDir)
+    writeFileSync(join(repoDir, '.env'), 'LOCAL_TOKEN=keep-intact\n', 'utf8')
+    writeFileSync(join(repoDir, 'wip.txt'), 'uncommitted work\n', 'utf8')
+
+    const workerScript = join(scriptDir, 'shared-worker.mjs')
+    const promptCapturePath = join(tempRoot, 'captured-prompt.txt')
+    writeExecutableScript(
+      workerScript,
+      `#!/usr/bin/env node
+import { writeFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { join } from 'node:path'
+
+const agentId = process.env.SPRAWL_AGENT_ID
+const sharedDir = process.env.SPRAWL_AGENT_SHARED_DIR
+const sysPrompt = process.env.SPRAWL_SYSTEM_PROMPT || ''
+writeFileSync(${JSON.stringify(promptCapturePath)}, JSON.stringify({
+  cwd: process.cwd(),
+  sharedDir,
+  rootSharedDir: process.env.SPRAWL_SHARED_DIR,
+  sysPrompt,
+}))
+
+const notePath = join(sharedDir, 'findings-report.md')
+writeFileSync(notePath, '# Findings\\nUnborn HEAD repo analyzed in shared mode.\\n', 'utf8')
+writeFileSync(join(process.cwd(), 'in-place-fix.txt'), 'written by ' + agentId + '\\n', 'utf8')
+
+execFileSync('sprawl-ctl', [
+  'propose-solution',
+  '--summary', 'Completed shared-mode analysis and in-place update',
+  '--artifacts', notePath,
+  '--json',
+], { stdio: 'inherit' })
+console.log('shared-mode worker finished')
+`,
+    )
+
+    writeProjectConfig(repoDir, {
+      defaultPool: ['shell-shared'],
+      profiles: {
+        'shell-shared': {
+          harness: 'shell',
+          command: 'node',
+          extraArgs: [workerScript],
+        },
+      },
+    })
+
+    // 1. Default auto mode on unborn-HEAD repo fails cleanly with --workspace-mode shared hint
+    const autoFail = await runCli(['run', 'Analyze unborn repo', '-n', '1', '--headless'], {
+      cwd: repoDir,
+      homeDir,
+    })
+    expect(autoFail.exitCode).toBe(1)
+    expect(autoFail.stderr).toContain('--workspace-mode shared')
+
+    // 2. Explicit --workspace-mode worktree outside git fails cleanly
+    const plainDir = join(tempRoot, 'plain-dir')
+    mkdirSync(plainDir, { recursive: true })
+    writeProjectConfig(plainDir, {
+      defaultPool: ['shell-shared'],
+      profiles: {
+        'shell-shared': {
+          harness: 'shell',
+          command: 'node',
+          extraArgs: [workerScript],
+        },
+      },
+    })
+    const worktreeOutsideFail = await runCli(
+      ['run', 'Require worktree', '-n', '1', '--workspace-mode', 'worktree', '--headless'],
+      { cwd: plainDir, homeDir },
+    )
+    expect(worktreeOutsideFail.exitCode).toBe(1)
+    expect(worktreeOutsideFail.stderr).toContain('requires a git repository')
+
+    // 3. Explicit --workspace-mode shared succeeds end-to-end on the unborn-HEAD repo
+    const runId = 'run-shared-unborn-e2e'
+    const sharedRes = await runCli(
+      [
+        'run',
+        'Analyze unborn repo in shared mode',
+        '-n',
+        '1',
+        '--workspace-mode',
+        'shared',
+        '--verify',
+        'node -e "process.exit(0)"',
+        '--output',
+        outputDir,
+        '--headless',
+      ],
+      {
+        cwd: repoDir,
+        homeDir,
+        runIdFactory: () => runId,
+        stopGraceMs: 250,
+      },
+    )
+
+    expect(sharedRes.exitCode).toBe(0)
+
+    // Verify captured agent environment and system prompt notice
+    const captured = z
+      .object({
+        cwd: z.string(),
+        sharedDir: z.string(),
+        rootSharedDir: z.string(),
+        sysPrompt: z.string(),
+      })
+      .parse(JSON.parse(readFileSync(promptCapturePath, 'utf8')))
+    expect(captured.sysPrompt).toContain('SHARED WORKING DIRECTORY NOTICE')
+    expect(captured.sysPrompt).toContain('$SPRAWL_AGENT_SHARED_DIR')
+    expect(captured.sharedDir).toContain(join('.sprawl', 'runs', runId, 'shared', 'a1'))
+
+    // Verify zero worktrees created and in-place files/.env/WIP are 100% preserved
+    const worktreesDir = join(repoDir, '.sprawl', 'runs', runId, 'worktrees')
+    expect(existsSync(worktreesDir) ? readdirSync(worktreesDir) : []).toEqual([])
+    const gitWorktreeLines = execFileSync('git', ['worktree', 'list', '--porcelain'], {
+      cwd: repoDir,
+      encoding: 'utf8',
+    })
+      .split('\n')
+      .filter((line) => line.startsWith('worktree '))
+    expect(gitWorktreeLines).toHaveLength(1)
+    expect(readFileSync(join(repoDir, '.env'), 'utf8')).toBe('LOCAL_TOKEN=keep-intact\n')
+    expect(readFileSync(join(repoDir, 'wip.txt'), 'utf8')).toBe('uncommitted work\n')
+    expect(readFileSync(join(repoDir, 'in-place-fix.txt'), 'utf8')).toBe('written by a1\n')
+
+    // Verify SPRAWL_REPORT.md + exported artifact written cleanly
+    const exportedReport = join(outputDir, 'SPRAWL_REPORT.md')
+    expect(existsSync(exportedReport)).toBe(true)
+    expect(readFileSync(exportedReport, 'utf8')).toContain('| Workspace Mode | `shared` |')
+    expect(readFileSync(join(outputDir, 'shared', 'a1', 'findings-report.md'), 'utf8')).toContain(
+      'Unborn HEAD repo analyzed in shared mode.',
+    )
+
+    // Verify persisted workspaceMode via sprawl status --json
+    const statusRes = await runCli(['status', runId, '--json'], { cwd: repoDir, homeDir })
+    expect(statusRes.exitCode).toBe(0)
+    const statusJson = z
+      .object({
+        run: z.object({
+          id: z.string(),
+          mode: z.string(),
+          workspaceMode: z.string(),
+          status: z.string(),
+        }),
+      })
+      .parse(JSON.parse(statusRes.stdout))
+    expect(statusJson.run.mode).toBe('repo')
+    expect(statusJson.run.workspaceMode).toBe('shared')
+    expect(statusJson.run.status).toBe('completed')
+
+    // 4. Rejects conflicting --workspace-mode on resume via mergeResumedRunConfig
+    expect(() =>
+      mergeResumedRunConfig(
+        {
+          id: 'run-shared-prev',
+          prompt: 'Shared prompt',
+          mode: 'repo',
+          workspaceMode: 'shared',
+          rootPath: repoDir,
+          baseCommit: null,
+          status: 'running',
+          branchFactor: 2,
+          maxDepth: 2,
+          maxAgents: 8,
+          maxConcurrent: 2,
+          verifyCmd: null,
+          verifyMode: null,
+          verifyDirection: null,
+          targetScore: null,
+          winnerProposalId: null,
+          config: {},
+          createdAt: '2026-12-30T10:00:00.000Z',
+          updatedAt: '2026-12-30T10:00:00.000Z',
+        },
+        {
+          branchFactor: 2,
+          maxDepth: 2,
+          maxAgents: 8,
+          maxConcurrent: 2,
+          verifyMode: 'pass-fail',
+          direction: 'max',
+          workspaceMode: 'auto',
+          sandbox: false,
+          headless: true,
+          profiles: {},
+          pool: {
+            source: 'config',
+            profiles: [{ name: 'shell-shared', harness: 'shell', command: 'echo' }],
+            allProfiles: {
+              'shell-shared': { name: 'shell-shared', harness: 'shell', command: 'echo' },
+            },
+          },
+          sources: {},
+        },
+        { workspaceMode: 'worktree' },
+      ),
+    ).toThrow(/Cannot change workspace mode when resuming/)
   }, 30_000)
 })

@@ -136,6 +136,17 @@ export function mergeResumedRunConfig(
     overrides.headless ?? readPersistedBoolean(persisted, 'headless') ?? loadedConfig.headless
   const output = overrides.output ?? readPersistedString(persisted, 'output') ?? loadedConfig.output
 
+  if (
+    overrides.workspaceMode !== undefined &&
+    overrides.workspaceMode !== 'auto' &&
+    overrides.workspaceMode !== existingRun.workspaceMode
+  ) {
+    throw new ConfigError(
+      'INVALID_OPTIONS',
+      `Cannot change workspace mode when resuming run "${existingRun.id}" (persisted: "${existingRun.workspaceMode}", requested: "${overrides.workspaceMode}").`,
+    )
+  }
+
   validateVerificationConfig({
     ...(verify !== undefined ? { verify } : {}),
     verifyMode,
@@ -154,6 +165,7 @@ export function mergeResumedRunConfig(
     verifyMode,
     ...(targetScore !== undefined ? { targetScore } : {}),
     direction,
+    workspaceMode: existingRun.workspaceMode,
     sandbox,
     headless,
     ...(output !== undefined ? { output } : {}),
@@ -196,9 +208,10 @@ function resolveTuiExitCode(
 }
 
 async function resolveDetectionForResume(existingRun: RunRecord): Promise<WorkspaceDetection> {
-  if (existingRun.mode === 'non-repo') {
+  if (existingRun.workspaceMode === 'sandbox') {
     return {
       mode: 'non-repo',
+      workspaceMode: 'sandbox',
       targetPath: existingRun.rootPath,
       rootPath: existingRun.rootPath,
       baseCommit: null,
@@ -209,8 +222,25 @@ async function resolveDetectionForResume(existingRun: RunRecord): Promise<Worksp
     }
   }
 
-  const detected = await detectWorkspace(existingRun.rootPath)
-  if (detected.mode !== 'repo') {
+  if (existingRun.workspaceMode === 'shared') {
+    const detected = await detectWorkspace(existingRun.rootPath, { workspaceMode: 'shared' })
+    if (detected.workspaceMode !== 'shared') {
+      throw new WorkspaceError(
+        'MODE_MISMATCH',
+        `Cannot resume shared-mode run "${existingRun.id}": failed to initialize shared workspace at ${existingRun.rootPath}.`,
+      )
+    }
+    if (existingRun.baseCommit !== null && existingRun.baseCommit !== detected.baseCommit) {
+      return {
+        ...detected,
+        baseCommit: existingRun.baseCommit,
+      }
+    }
+    return detected
+  }
+
+  const detected = await detectWorkspace(existingRun.rootPath, { workspaceMode: 'worktree' })
+  if (detected.workspaceMode !== 'worktree') {
     throw new WorkspaceError(
       'MODE_MISMATCH',
       `Cannot resume repo-mode run "${existingRun.id}": ${existingRun.rootPath} is no longer a git repository.`,
@@ -401,7 +431,7 @@ export async function executeRunCommand(
   const cwd = resolve(options.cwd ?? process.cwd())
   let detection: WorkspaceDetection
   try {
-    detection = await detectWorkspace(cwd)
+    detection = await detectWorkspace(cwd, { workspaceMode: config.workspaceMode })
   } catch (error) {
     return {
       exitCode: 1,

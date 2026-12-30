@@ -79,6 +79,7 @@ function makeConfig(overrides: Partial<ResolvedRunConfig> = {}): ResolvedRunConf
     maxConcurrent: 2,
     verifyMode: 'pass-fail',
     direction: 'max',
+    workspaceMode: 'auto',
     sandbox: false,
     headless: false,
     profiles,

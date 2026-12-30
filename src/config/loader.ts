@@ -13,6 +13,7 @@ import {
   type HarnessProfile,
   type VerifyDirection,
   type VerifyMode,
+  type WorkspaceModeOption,
 } from '@/config/schema'
 
 export const CONFIG_RELATIVE_PATH = join('.sprawl', 'config.json')
@@ -28,6 +29,7 @@ export interface CliConfigOverrides {
   readonly verifyMode?: VerifyMode
   readonly targetScore?: number
   readonly direction?: VerifyDirection
+  readonly workspaceMode?: WorkspaceModeOption
   readonly pool?: readonly string[]
   readonly sandbox?: boolean
   readonly headless?: boolean
@@ -50,6 +52,7 @@ export interface MergedRunConfig {
   readonly verifyMode: VerifyMode
   readonly targetScore?: number
   readonly direction: VerifyDirection
+  readonly workspaceMode: WorkspaceModeOption
   readonly sandbox: boolean
   readonly headless: boolean
   readonly output?: string
@@ -183,6 +186,11 @@ export function mergeConfigLayers(layers: {
   const targetScore = cli?.targetScore ?? project?.targetScore ?? user?.targetScore
   const direction =
     cli?.direction ?? project?.direction ?? user?.direction ?? DEFAULT_RUN_CONFIG.direction
+  const workspaceMode =
+    cli?.workspaceMode ??
+    project?.workspaceMode ??
+    user?.workspaceMode ??
+    DEFAULT_RUN_CONFIG.workspaceMode
   const sandbox = cli?.sandbox ?? project?.sandbox ?? user?.sandbox ?? DEFAULT_RUN_CONFIG.sandbox
   const headless =
     cli?.headless ?? project?.headless ?? user?.headless ?? DEFAULT_RUN_CONFIG.headless
@@ -222,6 +230,7 @@ export function mergeConfigLayers(layers: {
     verifyMode,
     ...(targetScore !== undefined ? { targetScore } : {}),
     direction,
+    workspaceMode,
     sandbox,
     headless,
     ...(output !== undefined ? { output } : {}),

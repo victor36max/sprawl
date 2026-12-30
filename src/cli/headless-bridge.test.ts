@@ -19,6 +19,7 @@ function makeRun(overrides: Partial<RunRecord> = {}): RunRecord {
     id: 'run-1',
     prompt: 'Optimize cache',
     mode: 'repo',
+    workspaceMode: 'worktree',
     rootPath: '/tmp/repo',
     baseCommit: 'abc123',
     status: 'running',
@@ -292,6 +293,15 @@ describe('HeadlessOrchestratorBridge', () => {
         exportedArtifacts: [],
       }),
     ).toBe('export /tmp/out')
+    expect(
+      formatPromotionTarget({
+        mode: 'shared',
+        outputDir: '/tmp/run/result',
+        reportPath: '/tmp/run/result/SPRAWL_REPORT.md',
+        resultReportPath: '/tmp/run/result/SPRAWL_REPORT.md',
+        exportedArtifacts: [],
+      }),
+    ).toBe('in-place (/tmp/run/result)')
 
     const chunks: string[] = []
     const bridge = new HeadlessOrchestratorBridge({

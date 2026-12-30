@@ -34,6 +34,9 @@ export function formatPromotionTarget(promotion: PromoteResult | null): string |
     }
     return `result ${promotion.patchPath}`
   }
+  if (promotion.mode === 'shared') {
+    return `in-place (${promotion.outputDir})`
+  }
   return `export ${promotion.outputDir}`
 }
 
@@ -151,6 +154,7 @@ export class HeadlessOrchestratorBridge {
           timestamp: event.timestamp,
           runId: event.runId,
           mode: event.run.mode,
+          workspaceMode: event.run.workspaceMode,
           prompt: event.run.prompt,
           branchFactor: event.run.branchFactor,
           maxDepth: event.run.maxDepth,

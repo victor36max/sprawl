@@ -773,4 +773,60 @@ describe('SprawlToolService stateful lifecycle', () => {
       store.close()
     }
   })
+
+  it('assigns run.rootPath as default child workspacePath when spawning children in shared mode', async () => {
+    const store = SprawlStore.open(':memory:')
+    try {
+      const { run, channels } = store.createRun({
+        id: 'run-shared-ctl',
+        prompt: 'Analyze shared repo',
+        mode: 'repo',
+        workspaceMode: 'shared',
+        rootPath: '/tmp/shared-repo',
+        branchFactor: 2,
+        maxDepth: 2,
+        maxAgents: 8,
+        maxConcurrent: 4,
+      })
+      const a1 = store.createAgent({
+        id: 'a1',
+        runId: run.id,
+        depth: 0,
+        hypothesis: 'Root analysis',
+        angle: 'Static inspection',
+        profileName: 'agy-high',
+        harness: 'agy',
+        status: 'running',
+        workspacePath: run.rootPath,
+        scopedChannelId: channels.rootScoped.id,
+      })
+
+      const service = new SprawlToolService({
+        store,
+        harnessPool: TEST_POOL,
+      })
+      const spawned = await service.spawnChildren(
+        { runId: run.id, agentId: a1.id },
+        {
+          children: [
+            {
+              hypothesis: 'Inspect database locking behavior under load',
+              angle: 'SQLite WAL contention analysis',
+            },
+            {
+              hypothesis: 'Audit network transport retry backoff semantics',
+              angle: 'HTTP stream timeout profiling',
+            },
+          ],
+        },
+      )
+
+      expect(spawned.children).toHaveLength(2)
+      expect(spawned.children.every((child) => child.workspacePath === '/tmp/shared-repo')).toBe(
+        true,
+      )
+    } finally {
+      store.close()
+    }
+  })
 })

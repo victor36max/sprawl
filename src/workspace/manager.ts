@@ -20,6 +20,7 @@ import {
   type CleanupRunWorkspacesOptions,
   type CleanupRunWorkspacesResult,
   type ParentSnapshotResult,
+  type ResolvedWorkspaceMode,
   type RunDirectories,
   type WorkspaceDetection,
   type WorkspaceDiffStats,
@@ -197,6 +198,10 @@ export class WorkspaceManager {
     return this.warningList
   }
 
+  get workspaceMode(): ResolvedWorkspaceMode {
+    return this.detection.workspaceMode
+  }
+
   /**
    * Serializes workspace metadata mutations (worktree add/remove/prune, sandbox creation,
    * and cleanup) so concurrent manager calls cannot race on git worktree locks or duplicate IDs.
@@ -224,9 +229,9 @@ export class WorkspaceManager {
       await mkdir(this.directories.sharedDir, { recursive: true })
       await mkdir(this.directories.logsDir, { recursive: true })
       await mkdir(this.directories.resultDir, { recursive: true })
-      if (this.detection.mode === 'repo') {
+      if (this.detection.workspaceMode === 'worktree') {
         await mkdir(this.directories.worktreesDir, { recursive: true })
-      } else {
+      } else if (this.detection.workspaceMode === 'sandbox') {
         await mkdir(this.directories.sandboxesDir, { recursive: true })
       }
       return this.directories
@@ -250,7 +255,10 @@ export class WorkspaceManager {
 
   getExpectedWorkspacePath(agentId: string): string {
     const safeId = assertSafeIdentifier(agentId, 'agentId')
-    return this.detection.mode === 'repo'
+    if (this.detection.workspaceMode === 'shared') {
+      return this.detection.rootPath
+    }
+    return this.detection.workspaceMode === 'worktree'
       ? join(this.directories.worktreesDir, safeId)
       : join(this.directories.sandboxesDir, safeId)
   }
@@ -270,6 +278,7 @@ export class WorkspaceManager {
     return {
       agentId: options.agentId,
       mode: this.detection.mode,
+      workspaceMode: this.detection.workspaceMode,
       path: options.workspacePath,
       sharedDir: this.directories.sharedDir,
       agentSharedDir: options.agentSharedDir,
@@ -297,6 +306,35 @@ export class WorkspaceManager {
     await this.init()
 
     const workspacePath = this.getExpectedWorkspacePath(safeAgentId)
+    const agentSharedDir = join(this.directories.sharedDir, safeAgentId)
+
+    if (this.detection.workspaceMode === 'shared') {
+      if (this.workspaces.has(safeAgentId)) {
+        throw new WorkspaceError(
+          'FILE_EXISTS',
+          `Workspace for agent "${safeAgentId}" is already registered in shared mode. Use reconnectAgentWorkspace() to resume.`,
+          { agentId: safeAgentId, workspacePath },
+        )
+      }
+      if (!(await pathExists(workspacePath))) {
+        throw new WorkspaceError(
+          'WORKSPACE_NOT_FOUND',
+          `Shared workspace root does not exist at ${workspacePath}.`,
+          { agentId: safeAgentId, workspacePath },
+        )
+      }
+      await mkdir(agentSharedDir, { recursive: true })
+      const record = this.buildAgentWorkspaceRecord({
+        agentId: safeAgentId,
+        workspacePath,
+        agentSharedDir,
+        baseCommit: this.detection.baseCommit,
+        parentSnapshotRef: null,
+      })
+      this.workspaces.set(safeAgentId, record)
+      return record
+    }
+
     if (await pathExists(workspacePath)) {
       throw new WorkspaceError(
         'FILE_EXISTS',
@@ -305,11 +343,10 @@ export class WorkspaceManager {
       )
     }
 
-    const agentSharedDir = join(this.directories.sharedDir, safeAgentId)
     await mkdir(agentSharedDir, { recursive: true })
     const signalOpt = signal !== undefined ? { signal } : {}
 
-    if (this.detection.mode === 'repo') {
+    if (this.detection.workspaceMode === 'worktree') {
       await runGit(['worktree', 'add', '--detach', workspacePath, this.detection.baseCommit], {
         cwd: this.detection.rootPath,
         timeoutMs: this.gitTimeoutMs,
@@ -371,11 +408,11 @@ export class WorkspaceManager {
     signal: AbortSignal | undefined,
   ): Promise<ParentSnapshotResult> {
     this.assertNotAborted(signal, `snapshotParent(${parentAgentId})`)
-    if (this.detection.mode !== 'repo') {
+    if (this.detection.workspaceMode !== 'worktree') {
       throw new WorkspaceError(
         'MODE_MISMATCH',
-        'snapshotParent() is only supported in repo mode.',
-        { mode: this.detection.mode, parentAgentId },
+        'snapshotParent() is only supported in worktree mode.',
+        { mode: this.detection.mode, workspaceMode: this.detection.workspaceMode, parentAgentId },
       )
     }
 
@@ -464,6 +501,42 @@ export class WorkspaceManager {
       )
     }
 
+    if (this.detection.workspaceMode === 'shared') {
+      for (const childId of safeChildIds) {
+        if (this.workspaces.has(childId)) {
+          throw new WorkspaceError(
+            'FILE_EXISTS',
+            `Child workspace for "${childId}" is already registered in shared mode.`,
+            { childAgentId: childId, childPath: this.detection.rootPath },
+          )
+        }
+      }
+
+      const created: AgentWorkspace[] = []
+      try {
+        for (const childId of safeChildIds) {
+          this.assertNotAborted(signal, `createChildWorkspaces(${parentAgentId})`)
+          const agentSharedDir = join(this.directories.sharedDir, childId)
+          await mkdir(agentSharedDir, { recursive: true })
+          const record = this.buildAgentWorkspaceRecord({
+            agentId: childId,
+            workspacePath: this.detection.rootPath,
+            agentSharedDir,
+            baseCommit: this.detection.baseCommit,
+            parentSnapshotRef: null,
+          })
+          this.workspaces.set(childId, record)
+          created.push(record)
+        }
+        return created
+      } catch (error) {
+        for (const partial of created) {
+          this.workspaces.delete(partial.agentId)
+        }
+        throw error
+      }
+    }
+
     for (const childId of safeChildIds) {
       const childPath = this.getExpectedWorkspacePath(childId)
       if (await pathExists(childPath)) {
@@ -479,7 +552,7 @@ export class WorkspaceManager {
     const created: AgentWorkspace[] = []
     let inProgressChildId: string | null = null
     try {
-      if (this.detection.mode === 'repo') {
+      if (this.detection.workspaceMode === 'worktree') {
         const snapshot = await this.snapshotParentUnlocked(safeParentId, signal)
         for (const childId of safeChildIds) {
           this.assertNotAborted(signal, `createChildWorkspaces(${parentAgentId})`)
@@ -571,13 +644,15 @@ export class WorkspaceManager {
     const signalOpt = signal !== undefined ? { signal } : {}
 
     let baseCommit: string | null = null
-    if (this.detection.mode === 'repo') {
+    if (this.detection.workspaceMode === 'worktree') {
       const head = await runGit(['rev-parse', 'HEAD'], {
         cwd: workspacePath,
         timeoutMs: this.gitTimeoutMs,
         ...signalOpt,
       })
       baseCommit = head.stdout.trim()
+    } else if (this.detection.workspaceMode === 'shared') {
+      baseCommit = this.detection.baseCommit
     } else {
       await linkSharedDirectory(workspacePath, this.directories.sharedDir)
     }
@@ -599,11 +674,11 @@ export class WorkspaceManager {
   ): Promise<WorkspaceDiffStats> {
     const signal = this.resolveSignal(options?.signal)
     this.assertNotAborted(signal, `inspectAgentDiff(${agentId})`)
-    if (this.detection.mode !== 'repo') {
+    if (this.detection.workspaceMode !== 'worktree') {
       throw new WorkspaceError(
         'MODE_MISMATCH',
-        'inspectAgentDiff() is only supported in repo mode.',
-        { mode: this.detection.mode, agentId },
+        'inspectAgentDiff() is only supported in worktree mode.',
+        { mode: this.detection.mode, workspaceMode: this.detection.workspaceMode, agentId },
       )
     }
 
@@ -673,12 +748,17 @@ export class WorkspaceManager {
   ): Promise<boolean> {
     this.assertNotAborted(signal, `removeAgentWorkspace(${agentId})`)
     const safeAgentId = assertSafeIdentifier(agentId, 'agentId')
+    if (this.detection.workspaceMode === 'shared') {
+      // Never delete or reset the user's shared working directory; only unregister agent tracking.
+      return this.workspaces.delete(safeAgentId)
+    }
+
     const workspacePath = this.getExpectedWorkspacePath(safeAgentId)
     const existedOnDisk = await pathExists(workspacePath)
     const existedInMap = this.workspaces.delete(safeAgentId)
     const signalOpt = signal !== undefined ? { signal } : {}
 
-    if (this.detection.mode === 'repo') {
+    if (this.detection.workspaceMode === 'worktree') {
       if (existedOnDisk) {
         await runGit(['worktree', 'remove', '--force', workspacePath], {
           cwd: this.detection.rootPath,
@@ -717,11 +797,33 @@ export class WorkspaceManager {
     this.assertNotAborted(signal, 'cleanupRunWorkspaces')
     const signalOpt = signal !== undefined ? { signal } : {}
     const preserveSet = new Set(options?.preserveAgentIds ?? [])
+    if (this.detection.workspaceMode === 'shared') {
+      // Never touch or delete the user's shared repo/project directory during cleanup.
+      const removedAgentIds: string[] = []
+      const preservedAgentIds: string[] = []
+      for (const agentId of [...this.workspaces.keys()].toSorted((a, b) => a.localeCompare(b))) {
+        if (preserveSet.has(agentId)) {
+          preservedAgentIds.push(agentId)
+          continue
+        }
+        if (this.workspaces.delete(agentId)) {
+          removedAgentIds.push(agentId)
+        }
+      }
+      return {
+        removedAgentIds,
+        preservedAgentIds,
+        removedRefs: [],
+      }
+    }
+
     const discoveredIds = new Set<string>(this.workspaces.keys())
     const strayDirPaths: string[] = []
 
     const containerDir =
-      this.detection.mode === 'repo' ? this.directories.worktreesDir : this.directories.sandboxesDir
+      this.detection.workspaceMode === 'worktree'
+        ? this.directories.worktreesDir
+        : this.directories.sandboxesDir
 
     if (await pathExists(containerDir)) {
       const entries = await readdir(containerDir, { withFileTypes: true })
@@ -756,7 +858,7 @@ export class WorkspaceManager {
 
     // Cleanly remove stray non-ID directories inside containerDir without aborting cleanup.
     for (const strayPath of strayDirPaths) {
-      if (this.detection.mode === 'repo') {
+      if (this.detection.workspaceMode === 'worktree') {
         await runGit(['worktree', 'remove', '--force', strayPath], {
           cwd: this.detection.rootPath,
           timeoutMs: this.gitTimeoutMs,
@@ -768,7 +870,7 @@ export class WorkspaceManager {
     }
 
     let removedRefs: string[] = []
-    if (this.detection.mode === 'repo') {
+    if (this.detection.workspaceMode === 'worktree') {
       await runGit(['worktree', 'prune'], {
         cwd: this.detection.rootPath,
         timeoutMs: this.gitTimeoutMs,

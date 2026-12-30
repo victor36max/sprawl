@@ -40,6 +40,7 @@ function makeConfig(): ResolvedRunConfig {
     maxConcurrent: 4,
     verifyMode: 'pass-fail',
     direction: 'max',
+    workspaceMode: 'auto',
     sandbox: false,
     headless: true,
     profiles: {

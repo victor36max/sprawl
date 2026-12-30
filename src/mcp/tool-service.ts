@@ -59,12 +59,15 @@ function defaultChildId(parent: AgentRecord, index: number): string {
 }
 
 function defaultChildWorkspacePath(store: SprawlStore, run: RunRecord, childId: string): string {
+  if (run.workspaceMode === 'shared') {
+    return run.rootPath
+  }
   if (store.runDir !== null) {
-    return run.mode === 'repo'
+    return run.workspaceMode === 'worktree'
       ? store.runDir.worktreePath(childId)
       : store.runDir.sandboxPath(childId)
   }
-  const bucket = run.mode === 'repo' ? 'worktrees' : 'sandboxes'
+  const bucket = run.workspaceMode === 'worktree' ? 'worktrees' : 'sandboxes'
   const safeChildId = assertSafePathSegment(childId, 'agentId')
   if (store.dbPath !== ':memory:') {
     return join(dirname(resolve(store.dbPath)), bucket, safeChildId)

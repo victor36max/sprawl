@@ -112,13 +112,17 @@ export function buildWorkerSystemPrompt(params: {
   readonly agent: AgentRecord
   readonly parent: AgentRecord | null
   readonly sharedDir: string
+  readonly agentSharedDir?: string
 }): string {
-  const { run, agent, parent, sharedDir } = params
+  const { run, agent, parent, sharedDir, agentSharedDir } = params
   const remainingDepth = Math.max(0, run.maxDepth - agent.depth)
+  const resolvedAgentSharedDir = agentSharedDir ?? `${sharedDir}/${agent.id}`
   const modeGuidance =
-    run.mode === 'repo'
-      ? `You are working inside an isolated git worktree at \`${agent.workspacePath}\` (base commit \`${run.baseCommit ?? 'HEAD'}\`). Do not touch any parent directory outside your worktree.`
-      : `You are working inside an isolated sandbox directory at \`${agent.workspacePath}\`. You can exchange durable files with other branches via the shared directory \`${sharedDir}\` (also linked at \`.sprawl-shared/\`).`
+    run.workspaceMode === 'shared'
+      ? `SHARED WORKING DIRECTORY NOTICE: You and all other agents in this run share the same working directory at \`${agent.workspacePath}\` (no isolated git worktrees). Coordinate any file edits over your scoped channel before modifying shared files, avoid destructive git commands (such as \`git reset --hard\`, \`git checkout --\`, \`git clean\`, or switching branches), and prefer writing investigation artifacts, reports, and scratch notes into your agent shared directory \`$SPRAWL_AGENT_SHARED_DIR\` (\`${resolvedAgentSharedDir}\`, inside \`$SPRAWL_SHARED_DIR\` = \`${sharedDir}\`).`
+      : run.workspaceMode === 'worktree'
+        ? `You are working inside an isolated git worktree at \`${agent.workspacePath}\` (base commit \`${run.baseCommit ?? 'HEAD'}\`). Do not touch any parent directory outside your worktree.`
+        : `You are working inside an isolated sandbox directory at \`${agent.workspacePath}\`. You can exchange durable files with other branches via the shared directory \`${sharedDir}\` (also linked at \`.sprawl-shared/\`).`
 
   const verifyGuidance =
     run.verifyCmd !== null
@@ -180,7 +184,9 @@ export function buildWorkerInitialPrompt(params: {
   if (parent !== null) {
     lines.push(
       `- **Parent Branch:** \`${parent.id}\` — ${parent.hypothesis} (${parent.angle})`,
-      '- Your workspace starts from a snapshot of your parent branch.',
+      run.workspaceMode === 'shared'
+        ? '- You share the same working directory as your parent and sibling agents; coordinate edits over your scoped channel and write investigation artifacts/notes into `$SPRAWL_AGENT_SHARED_DIR`.'
+        : '- Your workspace starts from a snapshot of your parent branch.',
     )
   }
 

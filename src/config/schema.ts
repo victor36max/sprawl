@@ -16,6 +16,9 @@ export type VerifyDirection = (typeof VERIFY_DIRECTIONS)[number]
 export const HEADLESS_FORMATS = ['json', 'text'] as const
 export type HeadlessFormat = (typeof HEADLESS_FORMATS)[number]
 
+export const WORKSPACE_MODES = ['auto', 'worktree', 'shared', 'sandbox'] as const
+export type WorkspaceModeOption = (typeof WORKSPACE_MODES)[number]
+
 export const DEFAULT_RUN_CONFIG = {
   branchFactor: 3,
   maxDepth: 3,
@@ -23,6 +26,7 @@ export const DEFAULT_RUN_CONFIG = {
   maxConcurrent: 6,
   verifyMode: 'pass-fail' as VerifyMode,
   direction: 'max' as VerifyDirection,
+  workspaceMode: 'auto' as WorkspaceModeOption,
   sandbox: false,
   headless: false,
 } as const
@@ -78,6 +82,7 @@ export const ConfigFileSchema = z
     verifyMode: z.enum(VERIFY_MODES).optional(),
     targetScore: z.number().finite('must be a finite number').optional(),
     direction: z.enum(VERIFY_DIRECTIONS).optional(),
+    workspaceMode: z.enum(WORKSPACE_MODES).optional(),
     sandbox: z.boolean().optional(),
     headless: z.boolean().optional(),
     output: nonEmptyTrimmedString.optional(),

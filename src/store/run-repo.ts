@@ -4,6 +4,7 @@ import { withTransaction } from '@/store/database'
 import { mapChannelRow, mapRunRow } from '@/store/row-mappers'
 import {
   DEFAULT_CHANNEL_NAMES,
+  RUN_WORKSPACE_MODES,
   StoreNotFoundError,
   StoreValidationError,
   nowIso,
@@ -14,6 +15,7 @@ import {
   type CreateRunResult,
   type RunRecord,
   type RunStatus,
+  type RunWorkspaceMode,
   type UpdateRunConfigInput,
 } from '@/store/types'
 
@@ -74,6 +76,12 @@ export function createRunWithDefaultChannels(
     throw new StoreValidationError('Run id must be non-empty')
   }
 
+  const workspaceMode: RunWorkspaceMode =
+    input.workspaceMode ?? (input.mode === 'repo' ? 'worktree' : 'sandbox')
+  if (!(RUN_WORKSPACE_MODES as readonly string[]).includes(workspaceMode)) {
+    throw new StoreValidationError(`Invalid workspaceMode: ${workspaceMode}`)
+  }
+
   return withTransaction(db, () => {
     const timestamp = nowIso(clock)
     const status: RunStatus = input.status ?? 'running'
@@ -81,15 +89,16 @@ export function createRunWithDefaultChannels(
 
     db.prepare(
       `INSERT INTO runs (
-        id, prompt, mode, root_path, base_commit, status,
+        id, prompt, mode, workspace_mode, root_path, base_commit, status,
         branch_factor, max_depth, max_agents, max_concurrent,
         verify_cmd, verify_mode, verify_direction, target_score,
         winner_proposal_id, config_json, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)`,
     ).run(
       runId,
       input.prompt,
       input.mode,
+      workspaceMode,
       input.rootPath,
       input.baseCommit ?? null,
       status,

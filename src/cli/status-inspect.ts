@@ -32,6 +32,7 @@ export interface RunStatusSummary {
   readonly id: string
   readonly status: RunRecord['status']
   readonly mode: RunRecord['mode']
+  readonly workspaceMode: RunRecord['workspaceMode']
   readonly prompt: string
   readonly rootPath: string
   readonly baseCommit: string | null
@@ -126,6 +127,7 @@ function summarizeRun(store: SprawlStore, runDir: RunDirectory, run: RunRecord):
     id: run.id,
     status: run.status,
     mode: run.mode,
+    workspaceMode: run.workspaceMode,
     prompt: run.prompt,
     rootPath: run.rootPath,
     baseCommit: run.baseCommit,
@@ -167,7 +169,7 @@ function formatRunSummaryText(
   const lines = [
     `Run:       ${summary.id}`,
     `Status:    ${summary.status}`,
-    `Mode:      ${summary.mode}`,
+    `Mode:      ${summary.mode} (${summary.workspaceMode})`,
     `Root:      ${summary.rootPath}`,
     `Run Dir:   ${summary.runDir}`,
     `Prompt:    ${truncatePrompt(summary.prompt, 100)}`,
