@@ -142,8 +142,8 @@ export class SwarmWatchdog {
 
     const budget = this.getTurnBudgetForDepth(agent.depth)
     if (tracker.turnsSinceProgress >= budget && !tracker.stallReported) {
-      // Do not flag parent coordinators that already have active children working
-      if (this.hasActiveChildren(agent.id)) {
+      // Do not flag parent coordinators with active children or workers with open proposals
+      if (this.hasActiveChildren(agent.id) || this.hasOpenOrWinningProposal(run, agent.id)) {
         return null
       }
       tracker.stallReported = true
@@ -218,27 +218,7 @@ export class SwarmWatchdog {
     }
 
     // Check if the agent has a pending/approved proposal (open proposal = not stalled).
-    const proposals = this.store.listProposals(this.runId, { agentId: agent.id })
-    const hasOpenOrWinningProposal = proposals.some((proposal) => {
-      if (run.winnerProposalId === proposal.id) {
-        return true
-      }
-      if (run.verifyCmd !== null) {
-        // Pending verifier evaluation (verifierExitCode === null)
-        return proposal.verifierExitCode === null
-      }
-      // Open-ended mode: pending critic or approved/pending human gate
-      return (
-        proposal.criticVerdict === null ||
-        proposal.criticVerdict === 'pending' ||
-        (proposal.criticVerdict === 'approved' &&
-          (proposal.humanDecision === null ||
-            proposal.humanDecision === 'pending' ||
-            proposal.humanDecision === 'accepted'))
-      )
-    })
-
-    if (hasOpenOrWinningProposal) {
+    if (this.hasOpenOrWinningProposal(run, agent.id)) {
       return null
     }
 
@@ -310,6 +290,9 @@ export class SwarmWatchdog {
       if (this.hasActiveChildren(agent.id)) {
         continue
       }
+      if (this.hasOpenOrWinningProposal(run, agent.id)) {
+        continue
+      }
 
       const tracker = this.getOrCreateTracker(agent.id)
       if (tracker.stallReported) {
@@ -337,6 +320,28 @@ export class SwarmWatchdog {
   private hasActiveChildren(agentId: string): boolean {
     const children = this.store.getAgentChildren(agentId)
     return children.some((child) => !TERMINAL_AGENT_STATUSES.has(child.status))
+  }
+
+  private hasOpenOrWinningProposal(run: RunRecord, agentId: string): boolean {
+    const proposals = this.store.listProposals(this.runId, { agentId })
+    return proposals.some((proposal) => {
+      if (run.winnerProposalId === proposal.id) {
+        return true
+      }
+      if (run.verifyCmd !== null) {
+        // Pending verifier evaluation (verifierExitCode === null)
+        return proposal.verifierExitCode === null
+      }
+      // Open-ended mode: pending critic or approved/pending human gate
+      return (
+        proposal.criticVerdict === null ||
+        proposal.criticVerdict === 'pending' ||
+        (proposal.criticVerdict === 'approved' &&
+          (proposal.humanDecision === null ||
+            proposal.humanDecision === 'pending' ||
+            proposal.humanDecision === 'accepted'))
+      )
+    })
   }
 
   private resolveStallAction(

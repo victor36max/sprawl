@@ -16,20 +16,22 @@ import {
   buildMcpHarnessPool,
   buildOrchestratorSnapshot,
   cancelRemainingNonTerminalAgents,
+  completeWinningAgent,
   evaluateSwarmQuiescence,
   expandBranch,
   markAgentBranchExhausted,
   notifyParentOfAgentFailure,
+  notifyParentOfChildStall,
   notifyParentOfSolutionProposal,
   pruneBranchManually,
   recordCapReached,
+  recordWatchdogStallDetected,
   resolveBestVerifiedProposal,
   steerRun,
   terminatePrunedAgentSubtree,
 } from '@/orchestrator/controls'
 import { ProposalEvaluator } from '@/orchestrator/evaluator'
 import { completeRunFinalization, flushSqliteWal } from '@/orchestrator/finalizer'
-import { formatParentStallAlert } from '@/orchestrator/prompts'
 import {
   bootstrapRootCohort,
   initializeNewRunRecord,
@@ -277,13 +279,9 @@ export class SwarmOrchestrator {
     customChildren?: readonly SpawnChildSpec[],
   ): Promise<SpawnChildrenToolResult> {
     this.requireActiveRunId()
-    const targetAgentId = this.evaluator.prepareHumanGateExpansion(proposalId)
-    const spawned = await this.expandAgent(targetAgentId, customChildren, 'human_gate')
-    const openedNext = await this.evaluator.openNextQueuedHumanGate()
-    if (!openedNext) {
-      this.requestQuiescenceCheck()
-    }
-    return spawned
+    return this.evaluator.expandHumanGate(proposalId, (targetAgentId) =>
+      this.expandAgent(targetAgentId, customChildren, 'human_gate'),
+    )
   }
 
   async acceptCurrentBest(
@@ -434,14 +432,8 @@ export class SwarmOrchestrator {
 
       return await this.completeAndTeardown(run.id)
     } catch (error) {
-      this.runActive = false
       this.runAbortController.abort(error instanceof Error ? error.message : String(error))
-      this.stopWatchdogTimer()
-      this.semaphore.cancelAllQueued('fatal_error')
-      await this.runner.stopAll('SIGTERM').catch(() => {})
-      await this.evaluator.waitForAll().catch(() => {})
-      await Promise.allSettled([...this.activeTasks, ...this.activeExpansions])
-      await this.mcpServer?.close().catch(() => {})
+      await this.teardownRuntime('fatal_error')
       flushSqliteWal(this.store)
       throw error
     }
@@ -765,38 +757,32 @@ export class SwarmOrchestrator {
       return
     }
 
-    this.store.appendEvent({
+    recordWatchdogStallDetected({
       runId,
-      agentId: decision.agent.id,
-      kind: 'watchdog_stall_detected',
-      payload: {
-        reason: decision.reason,
-        action: decision.action,
-        detail: decision.detail,
-        parentAgentId: decision.parentAgentId,
-      },
-    })
-
-    this.emit({
-      type: 'watchdog_stall_detected',
-      runId,
-      timestamp: nowIso(this.clock),
-      agentId: decision.agent.id,
-      reason: decision.reason,
-      action: decision.action,
+      store: this.store,
+      decision,
+      ...(this.clock !== undefined ? { clock: this.clock } : {}),
+      emit: (event) => this.emit(event),
     })
 
     if (decision.action === 'wake_parent' && decision.parentAgentId !== null) {
-      this.router.enqueueDirectPrompt(
-        decision.parentAgentId,
-        formatParentStallAlert({
-          child: decision.agent,
-          reason: decision.reason,
-          detail: decision.detail,
-        }),
-        { reason: 'child_stalled', priority: 15 },
-      )
-      this.scheduleAgentWake(decision.parentAgentId, 'child_stalled', 15)
+      await notifyParentOfChildStall({
+        runId,
+        store: this.store,
+        semaphore: this.semaphore,
+        router: this.router,
+        child: decision.agent,
+        parentAgentId: decision.parentAgentId,
+        reason: decision.reason,
+        detail: decision.detail,
+        ...(this.clock !== undefined ? { clock: this.clock } : {}),
+        emit: (event) => this.emit(event),
+        hasLiveSession: (id) => this.runner.hasLiveSession(id),
+        stopAgent: (id) => this.runner.stopAgent(id, 'SIGTERM'),
+        isRunActive: () => this.runActive && !this.finished,
+        scheduleWake: (agentId, reason, priority) =>
+          this.scheduleAgentWake(agentId, reason, priority),
+      })
       return
     }
 
@@ -1013,20 +999,13 @@ export class SwarmOrchestrator {
     const winningProposal = this.store.getProposal(params.proposalId)
     const winnerAgentId = winningProposal?.agentId ?? null
 
-    if (winnerAgentId !== null) {
-      const winner = this.store.getAgent(winnerAgentId)
-      if (winner !== null && !TERMINAL_AGENT_STATUSES.has(winner.status)) {
-        const previousStatus = winner.status
-        const completed = this.store.transitionAgentStatus(winner.id, 'completed')
-        this.emit({
-          type: 'agent_status_changed',
-          runId: this.runId,
-          timestamp: nowIso(this.clock),
-          agent: completed,
-          previousStatus,
-        })
-      }
-    }
+    completeWinningAgent({
+      runId: this.runId,
+      store: this.store,
+      winnerAgentId,
+      ...(this.clock !== undefined ? { clock: this.clock } : {}),
+      emit: (event) => this.emit(event),
+    })
 
     this.store.setRunWinnerProposal(this.runId, params.proposalId)
     this.haltRunExecution({
@@ -1091,16 +1070,19 @@ export class SwarmOrchestrator {
     this.resolveRunLoop?.()
   }
 
-  private async completeAndTeardown(runId: string): Promise<OrchestratorRunResult> {
+  private async teardownRuntime(reason: string): Promise<void> {
     this.finished = true
     this.runActive = false
     this.stopWatchdogTimer()
-    this.semaphore.cancelAllQueued('shutdown')
-
-    await this.runner.stopAll('SIGTERM')
-    await this.evaluator.waitForAll()
+    this.semaphore.cancelAllQueued(reason)
+    await this.runner.stopAll('SIGTERM').catch(() => {})
+    await this.evaluator.waitForAll().catch(() => {})
     await Promise.allSettled([...this.activeTasks, ...this.activeExpansions])
     await this.mcpServer?.close().catch(() => {})
+  }
+
+  private async completeAndTeardown(runId: string): Promise<OrchestratorRunResult> {
+    await this.teardownRuntime('shutdown')
 
     const outputDir = this.winningOutputDir ?? this.options.outputDir ?? this.config.output
     return completeRunFinalization({

@@ -8,8 +8,11 @@ import { SprawlToolService } from '@/mcp/tool-service'
 import {
   buildOrchestratorSnapshot,
   cancelRemainingNonTerminalAgents,
+  completeWinningAgent,
   evaluateSwarmQuiescence,
   expandBranch,
+  markAgentBranchExhausted,
+  notifyParentOfChildStall,
   pruneBranchManually,
   steerRun,
 } from '@/orchestrator/controls'
@@ -324,5 +327,138 @@ describe('orchestrator/controls', () => {
     expect(sem.activeCount).toBe(0)
     expect(store.getAgent(a1.id)?.status).toBe('sleeping')
     expect(spawned.children).toHaveLength(2)
+  })
+
+  it('completes queued agents cleanly via markAgentBranchExhausted/completeWinningAgent and stops hung children on time_budget_exceeded parent wake', async () => {
+    const root = makeTempDir('sprawl-ctrl-regressions-')
+    const detection = await detectWorkspace(root)
+    const wm = createWorkspaceManager({ runId: 'ctrl-reg', detection })
+    await wm.init()
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    const { run, channels } = store.createRun({
+      id: 'ctrl-reg',
+      prompt: 'Regression checks',
+      mode: 'non-repo',
+      rootPath: root,
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 6,
+      maxConcurrent: 1,
+    })
+    const ws1 = await wm.createRootWorkspace('a1')
+    const ws2 = await wm.createRootWorkspace('a2')
+    const wsChild = await wm.createChildWorkspace('a1', 'a1.1')
+
+    const a1 = store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Parent',
+      angle: 'P1',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'sleeping',
+      workspacePath: ws1.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+    const a2 = store.createAgent({
+      id: 'a2',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Queued winner',
+      angle: 'P2',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'queued',
+      workspacePath: ws2.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+    const a3 = store.createAgent({
+      id: 'a3',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Queued exhausted',
+      angle: 'P3',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'queued',
+      workspacePath: ws2.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+    const child = store.createAgent({
+      id: 'a1.1',
+      runId: run.id,
+      parentId: a1.id,
+      depth: 1,
+      hypothesis: 'Hung child',
+      angle: 'C1',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'running',
+      workspacePath: wsChild.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    const sem = new ConcurrencySemaphore(1)
+    const router = new MessageRouter({ store, runId: run.id, onWakeAgent: () => {} })
+    const events: OrchestratorEvent[] = []
+
+    // 1. queued -> completed succeeds cleanly in completeWinningAgent & markAgentBranchExhausted
+    completeWinningAgent({
+      runId: run.id,
+      store,
+      winnerAgentId: a2.id,
+      emit: (ev) => events.push(ev),
+    })
+    expect(store.getAgent(a2.id)?.status).toBe('completed')
+
+    await markAgentBranchExhausted({
+      runId: run.id,
+      store,
+      semaphore: sem,
+      router,
+      scheduledAgents: new Set([a3.id]),
+      pendingWakeAgents: new Set(),
+      agentId: a3.id,
+      emit: (ev) => events.push(ev),
+      hasLiveSession: () => false,
+      stopAgent: async () => {},
+      trackTask: () => {},
+      awaitStop: false,
+    })
+    expect(store.getAgent(a3.id)?.status).toBe('completed')
+
+    // 2. Hung child time_budget_exceeded -> wake_parent stops child, transitions running -> sleeping, frees slot, wakes parent
+    await sem.acquire(child.id)
+    expect(sem.activeCount).toBe(1)
+
+    const stopped: string[] = []
+    const woken: string[] = []
+    await notifyParentOfChildStall({
+      runId: run.id,
+      store,
+      semaphore: sem,
+      router,
+      child,
+      parentAgentId: a1.id,
+      reason: 'time_budget_exceeded',
+      detail: 'Child hung past idle budget',
+      emit: (ev) => events.push(ev),
+      hasLiveSession: (id) => id === child.id,
+      stopAgent: async (id) => {
+        stopped.push(id)
+        sem.release(id)
+      },
+      isRunActive: () => true,
+      scheduleWake: (id) => woken.push(id),
+    })
+
+    expect(stopped).toEqual([child.id])
+    expect(sem.activeCount).toBe(0)
+    expect(store.getAgent(child.id)?.status).toBe('sleeping')
+    expect(woken).toEqual([a1.id])
+    expect(router.hasPendingWork(a1.id)).toBe(true)
   })
 })

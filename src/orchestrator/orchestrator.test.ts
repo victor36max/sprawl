@@ -1857,4 +1857,338 @@ describe('SwarmOrchestrator stateful lifecycle tests', () => {
     expect(store2.getAgent(orphanCritic.id)?.status).toBe('cancelled')
     expect(harness2.getActiveHandleIds()).toEqual([])
   })
+
+  it('resolves queued winning proposers cleanly during live wake-during-verification and on crash resume (headless & interactive)', async () => {
+    // 1. Live wake-during-verification: a1 sleeps after proposing, a2 holds the sole semaphore slot
+    //    and posts to #findings -> a1 transitions sleeping -> queued while its verifier is still in-flight ->
+    //    verifier passes and transitions a1 queued -> completed without InvalidAgentTransitionError.
+    const root1 = makeTempDir('sprawl-queued-win-live-')
+    const det1 = await detectWorkspace(root1)
+    const wm1 = createWorkspaceManager({ runId: 'run-queued-win-live', detection: det1 })
+    await wm1.init()
+    const store1 = SprawlStore.open(join(wm1.directories.runDir, 'state.db'))
+    openStores.push(store1)
+
+    let a1SawQueuedBeforeWin = false
+    const harness1 = createScriptedDrivers({
+      scripts: (agentId) => {
+        if (agentId === 'a1') {
+          return {
+            async onStart(ctx) {
+              writeFileSync(join(ctx.options.workspacePath, 'win.ok'), 'ok\n', 'utf8')
+              await ctx.mcp('propose_solution', { summary: 'Passing solution under slow verify' })
+              ctx.queue.push({ type: 'turn_complete' })
+            },
+          }
+        }
+        return {
+          async onStart(ctx) {
+            // Post a #findings message while holding the sole concurrency slot so sleeping a1 becomes queued
+            await ctx.mcp('post_message', {
+              channel: 'findings',
+              body: 'Observed cache miss pattern while a1 verifier is in flight',
+            })
+            if (store1.getAgent('a1')?.status === 'queued') {
+              a1SawQueuedBeforeWin = true
+            }
+            // Hold the slot until a1's slow verifier resolves and cancels us
+            ctx.queue.push({ type: 'text', text: 'holding slot during verification' })
+          },
+        }
+      },
+    })
+
+    const orch1 = trackOrchestrator(
+      createSwarmOrchestrator({
+        store: store1,
+        workspaceManager: wm1,
+        drivers: harness1.drivers,
+        config: makeConfig({
+          branchFactor: 2,
+          maxDepth: 1,
+          maxAgents: 4,
+          maxConcurrent: 1,
+          verify: 'sleep 0.15 && test -f win.ok',
+          verifyMode: 'pass-fail',
+        }),
+        prompt: 'Queued proposer resolution during live verification',
+        runId: 'run-queued-win-live',
+        watchdog: { intervalMs: 25, defaultIdleMs: 30_000 },
+      }),
+    )
+
+    const liveResult = await orch1.start()
+    expect(a1SawQueuedBeforeWin).toBe(true)
+    expect(liveResult.outcome).toBe('solved')
+    expect(liveResult.winnerAgent?.id).toBe('a1')
+    expect(store1.getAgent('a1')?.status).toBe('completed')
+    expect(harness1.getActiveHandleIds()).toEqual([])
+
+    // 2. Crash resume where winning proposer was `running` at crash time (reset to `queued` on resume):
+    //    verify BOTH headless auto-accept and interactive acceptHumanGate succeed without InvalidAgentTransitionError.
+    for (const mode of ['headless', 'interactive'] as const) {
+      const root = makeTempDir(`sprawl-queued-win-${mode}-`)
+      const det = await detectWorkspace(root)
+      const runId = `run-queued-win-${mode}`
+      const wm = createWorkspaceManager({ runId, detection: det })
+      await wm.init()
+      const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+      openStores.push(store)
+
+      const { run, channels } = store.createRun({
+        id: runId,
+        prompt: `Resume with running proposer (${mode})`,
+        mode: 'non-repo',
+        rootPath: root,
+        branchFactor: 2,
+        maxDepth: 1,
+        maxAgents: 4,
+        maxConcurrent: 2,
+      })
+      const wsA1 = await wm.createRootWorkspace('a1')
+      writeFileSync(join(wsA1.path, 'solution.md'), '# Winner\n', 'utf8')
+      store.createAgent({
+        id: 'a1',
+        runId: run.id,
+        depth: 0,
+        hypothesis: 'Winning branch',
+        angle: 'Direct proof',
+        profileName: 'agy-high',
+        harness: 'agy',
+        status: 'running', // Orphaned running -> resetOrphanedRunningAgents turns this into `queued`
+        workspacePath: wsA1.path,
+        scopedChannelId: channels.rootScoped.id,
+      })
+      const critic = store.createAgent({
+        id: `critic-${mode}`,
+        runId: run.id,
+        depth: 0,
+        role: 'critic',
+        hypothesis: 'Audit',
+        angle: 'Refute',
+        profileName: 'pi-default',
+        harness: 'pi',
+        status: 'completed',
+        workspacePath: wsA1.path,
+      })
+      const prop = store.createProposal({
+        runId: run.id,
+        agentId: 'a1',
+        summary: 'Approved proposal from orphaned running agent',
+        artifacts: ['solution.md'],
+      })
+      store.recordProposalCriticVerdict(prop.id, { criticAgentId: critic.id, verdict: 'approved' })
+      store.recordProposalHumanDecision(prop.id, 'pending')
+      store.updateRunStatus(run.id, 'paused_human')
+
+      const harness = createScriptedDrivers({
+        scripts: () => ({
+          async onStart(ctx) {
+            ctx.queue.push({ type: 'turn_complete' })
+          },
+        }),
+      })
+
+      const openedGates: HumanGateState[] = []
+      const orch = trackOrchestrator(
+        createSwarmOrchestrator({
+          store,
+          workspaceManager: wm,
+          drivers: harness.drivers,
+          config: makeConfig({ headless: mode === 'headless' }),
+          runId: run.id,
+          resume: true,
+          autoApproveHumanGate: mode === 'headless',
+          onEvent: (ev) => {
+            if (ev.type === 'human_gate_opened') {
+              openedGates.push(ev.gate)
+            }
+          },
+        }),
+      )
+
+      const runPromise = orch.start()
+      if (mode === 'interactive') {
+        await waitForCondition(() => openedGates.length >= 1)
+        expect(store.getAgent('a1')?.status).toBe('queued')
+        await orch.acceptHumanGate(prop.id)
+      }
+      const resumedResult = await runPromise
+      expect(resumedResult.outcome).toBe('accepted')
+      expect(resumedResult.winnerProposal?.id).toBe(prop.id)
+      expect(store.getAgent('a1')?.status).toBe('completed')
+      expect(harness.getActiveHandleIds()).toEqual([])
+    }
+  })
+
+  it('stops hung child on time_budget_exceeded under --max-concurrent 1 so parent wakes without semaphore deadlock, and preserves Human Gate on failed expand', async () => {
+    // 1. --max-concurrent 1: parent a1 spawns children; child a1.1 hangs without turn_complete/exit.
+    //    Watchdog sweep fires time_budget_exceeded -> wake_parent -> stops a1.1, transitions running -> sleeping,
+    //    releases the sole semaphore slot, wakes parent a1, and parent prunes & solves without deadlocking.
+    const root1 = makeTempDir('sprawl-hung-child-mc1-')
+    const det1 = await detectWorkspace(root1)
+    const wm1 = createWorkspaceManager({ runId: 'run-hung-child-mc1', detection: det1 })
+    await wm1.init()
+    const store1 = SprawlStore.open(join(wm1.directories.runDir, 'state.db'))
+    openStores.push(store1)
+
+    let parentSawStallAlert = false
+    let childWasSleepingWhenParentWoke = false
+    const hungChildStoppedRefs: Array<{ stopped: boolean }> = []
+    const harness1 = createScriptedDrivers({
+      scripts: (agentId) => {
+        if (agentId === 'a1') {
+          return {
+            async onStart(ctx) {
+              await ctx.mcp('spawn_children', {
+                children: [
+                  { hypothesis: 'Infinite loop solver path', angle: 'Brute force search' },
+                  { hypothesis: 'Memoized dynamic programming path', angle: 'Tabular DP' },
+                ],
+              })
+              ctx.queue.push({ type: 'turn_complete' })
+            },
+            async onTurn(ctx, message) {
+              if (message.includes('a1.1') && message.includes('time_budget_exceeded')) {
+                parentSawStallAlert = true
+                childWasSleepingWhenParentWoke = store1.getAgent('a1.1')?.status === 'sleeping'
+                await ctx.mcp('prune_branch', {
+                  child_agent_id: 'a1.1',
+                  reason: 'Child hung past watchdog idle budget',
+                })
+                writeFileSync(join(ctx.options.workspacePath, 'unblocked.ok'), 'ok\n', 'utf8')
+                await ctx.mcp('propose_solution', {
+                  summary: 'Parent woke without deadlock and solved after hung child',
+                })
+              }
+              ctx.queue.push({ type: 'turn_complete' })
+            },
+          }
+        }
+        if (agentId === 'a1.1') {
+          return {
+            async onStart(ctx) {
+              // Hang indefinitely by never emitting turn_complete or exit
+              hungChildStoppedRefs.push(ctx.stoppedRef)
+              ctx.queue.push({ type: 'text', text: 'hanging forever...' })
+            },
+          }
+        }
+        return {
+          async onStart(ctx) {
+            ctx.queue.push({ type: 'turn_complete' })
+          },
+        }
+      },
+    })
+
+    const orch1 = trackOrchestrator(
+      createSwarmOrchestrator({
+        store: store1,
+        workspaceManager: wm1,
+        drivers: harness1.drivers,
+        config: makeConfig({
+          branchFactor: 1,
+          maxDepth: 2,
+          maxAgents: 6,
+          maxConcurrent: 1,
+          verify: 'test -f unblocked.ok',
+          verifyMode: 'pass-fail',
+        }),
+        prompt: 'Recover parent from hung child under max-concurrent 1',
+        runId: 'run-hung-child-mc1',
+        watchdog: { intervalMs: 20, defaultIdleMs: 80 },
+      }),
+    )
+
+    const deadlockFreeResult = await orch1.start()
+    expect(hungChildStoppedRefs[0]?.stopped).toBe(true)
+    expect(childWasSleepingWhenParentWoke).toBe(true)
+    expect(parentSawStallAlert).toBe(true)
+    expect(deadlockFreeResult.outcome).toBe('solved')
+    expect(deadlockFreeResult.winnerAgent?.id).toBe('a1')
+    expect(store1.getAgent('a1.1')?.status).toBe('pruned')
+    expect(harness1.getPeakConcurrency()).toBe(1)
+    expect(harness1.getActiveHandleIds()).toEqual([])
+
+    // 2. expandHumanGate preserves pendingHumanGate & paused_human when expandAgent fails (e.g. invalid customChildren)
+    const root2 = makeTempDir('sprawl-gate-expand-fail-')
+    const det2 = await detectWorkspace(root2)
+    const wm2 = createWorkspaceManager({ runId: 'run-gate-expand-fail', detection: det2 })
+    await wm2.init()
+    const store2 = SprawlStore.open(join(wm2.directories.runDir, 'state.db'))
+    openStores.push(store2)
+
+    const openedGates: HumanGateState[] = []
+    const harness2 = createScriptedDrivers({
+      scripts: (agentId) => {
+        if (agentId.startsWith('critic-')) {
+          return {
+            async onStart(ctx) {
+              ctx.queue.push({
+                type: 'text',
+                text: JSON.stringify({
+                  verdict: 'approved',
+                  critique: 'Approved for human review',
+                  issues: [],
+                  strengths: ['Clean'],
+                  confidence: 0.9,
+                }),
+              })
+              ctx.queue.push({ type: 'turn_complete' })
+              ctx.queue.close()
+            },
+          }
+        }
+        return {
+          async onStart(ctx) {
+            writeFileSync(join(ctx.options.workspacePath, 'proposal.md'), '# Draft\n', 'utf8')
+            await ctx.mcp('propose_solution', { summary: 'Draft for gate expand failure test' })
+            ctx.queue.push({ type: 'turn_complete' })
+          },
+        }
+      },
+    })
+
+    const orch2 = trackOrchestrator(
+      createSwarmOrchestrator({
+        store: store2,
+        workspaceManager: wm2,
+        drivers: harness2.drivers,
+        config: makeConfig({ branchFactor: 1, maxDepth: 2, maxAgents: 6, maxConcurrent: 2 }),
+        prompt: 'Preserve Human Gate when expandAgent throws',
+        runId: 'run-gate-expand-fail',
+        autoApproveHumanGate: false,
+        watchdog: { intervalMs: 50, defaultIdleMs: 30_000 },
+        onEvent: (ev) => {
+          if (ev.type === 'human_gate_opened') {
+            openedGates.push(ev.gate)
+          }
+        },
+      }),
+    )
+
+    const p2 = orch2.start()
+    await waitForCondition(() => openedGates.length >= 1)
+    const gateProposalId = openedGates[0]!.proposal.id
+
+    // Passing duplicate hypotheses violates Diversity Contract inside expandAgent -> must NOT lose the gate!
+    await expect(
+      orch2.expandHumanGate(gateProposalId, [
+        { hypothesis: 'Identical hypothesis text', angle: 'Same angle' },
+        { hypothesis: 'Identical hypothesis text', angle: 'Same angle' },
+      ]),
+    ).rejects.toThrow()
+
+    expect(orch2.getPendingHumanGate()?.proposal.id).toBe(gateProposalId)
+    expect(store2.getRun('run-gate-expand-fail')?.status).toBe('paused_human')
+    expect(store2.getProposal(gateProposalId)?.humanDecision).toBe('pending')
+
+    // Because the gate was preserved, accepting it afterward succeeds cleanly
+    await orch2.acceptHumanGate(gateProposalId)
+    const res2 = await p2
+    expect(res2.outcome).toBe('accepted')
+    expect(res2.winnerProposal?.id).toBe(gateProposalId)
+    expect(harness2.getActiveHandleIds()).toEqual([])
+  })
 })

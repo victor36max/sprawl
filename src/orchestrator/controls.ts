@@ -4,7 +4,7 @@ import type { ResolvedRunConfig } from '@/config/loader'
 import type { SprawlToolService } from '@/mcp/tool-service'
 import type { HarnessPoolProfile, SpawnChildSpec, SpawnChildrenToolResult } from '@/mcp/types'
 import { synthesizeDiverseChildren } from '@/orchestrator/finalizer'
-import { formatParentChildCompletionAlert } from '@/orchestrator/prompts'
+import { formatParentChildCompletionAlert, formatParentStallAlert } from '@/orchestrator/prompts'
 import type { MessageRouter } from '@/orchestrator/router'
 import type { ConcurrencySemaphore } from '@/orchestrator/semaphore'
 import {
@@ -14,9 +14,10 @@ import {
   type OrchestratorEvent,
   type OrchestratorSnapshot,
   type OrchestratorSteerTarget,
+  type StallReason,
   type SwarmOrchestratorOptions,
 } from '@/orchestrator/types'
-import type { SwarmWatchdog } from '@/orchestrator/watchdog'
+import type { SwarmWatchdog, WatchdogStallDecision } from '@/orchestrator/watchdog'
 import {
   DEFAULT_CHANNEL_NAMES,
   TERMINAL_AGENT_STATUSES,
@@ -61,7 +62,9 @@ export function markAgentBranchExhausted(params: {
   const agent = store.getAgent(agentId)
   if (agent !== null && !TERMINAL_AGENT_STATUSES.has(agent.status)) {
     const previousStatus = agent.status
-    const updated = store.transitionAgentStatus(agent.id, 'completed')
+    const updated = store.transitionAgentStatus(agent.id, 'completed', {
+      force: previousStatus === 'queued',
+    })
     params.emit({
       type: 'agent_status_changed',
       runId,
@@ -152,6 +155,126 @@ export function notifyParentOfAgentFailure(params: {
     )
     scheduleWake(parent.id, 'child_failed', 14)
   }
+}
+
+export async function notifyParentOfChildStall(params: {
+  readonly runId: string
+  readonly store: SprawlStore
+  readonly semaphore: ConcurrencySemaphore
+  readonly router: MessageRouter
+  readonly child: AgentRecord
+  readonly parentAgentId: string
+  readonly reason: StallReason
+  readonly detail: string
+  readonly clock?: Clock
+  readonly emit: (event: OrchestratorEvent) => void
+  readonly hasLiveSession: (agentId: string) => boolean
+  readonly stopAgent: (agentId: string) => Promise<void>
+  readonly isRunActive: () => boolean
+  readonly scheduleWake: (agentId: string, reason: string, priority: number) => void
+}): Promise<void> {
+  const {
+    runId,
+    store,
+    semaphore,
+    router,
+    child,
+    parentAgentId,
+    reason,
+    detail,
+    clock,
+    emit,
+    hasLiveSession,
+    stopAgent,
+    isRunActive,
+    scheduleWake,
+  } = params
+
+  router.enqueueDirectPrompt(parentAgentId, formatParentStallAlert({ child, reason, detail }), {
+    reason: 'child_stalled',
+    priority: 15,
+  })
+
+  // On time_budget_exceeded, a hung running child holds a live session and semaphore slot.
+  // Stop it and transition running -> sleeping before waking the parent so --max-concurrent
+  // saturation cannot deadlock the parent waiting for the hung child's slot.
+  if (reason === 'time_budget_exceeded') {
+    const freshChild = store.getAgent(child.id)
+    if (freshChild !== null && freshChild.status === 'running') {
+      const slept = store.transitionAgentStatus(freshChild.id, 'sleeping')
+      emit({
+        type: 'agent_status_changed',
+        runId,
+        timestamp: nowIso(clock),
+        agent: slept,
+        previousStatus: 'running',
+      })
+    }
+    if (hasLiveSession(child.id) || semaphore.hasActive(child.id)) {
+      await stopAgent(child.id)
+    }
+    if (!isRunActive()) {
+      return
+    }
+  }
+
+  scheduleWake(parentAgentId, 'child_stalled', 15)
+}
+
+export function recordWatchdogStallDetected(params: {
+  readonly runId: string
+  readonly store: SprawlStore
+  readonly decision: WatchdogStallDecision
+  readonly clock?: Clock
+  readonly emit: (event: OrchestratorEvent) => void
+}): void {
+  const { runId, store, decision, clock, emit } = params
+  store.appendEvent({
+    runId,
+    agentId: decision.agent.id,
+    kind: 'watchdog_stall_detected',
+    payload: {
+      reason: decision.reason,
+      action: decision.action,
+      detail: decision.detail,
+      parentAgentId: decision.parentAgentId,
+    },
+  })
+  emit({
+    type: 'watchdog_stall_detected',
+    runId,
+    timestamp: nowIso(clock),
+    agentId: decision.agent.id,
+    reason: decision.reason,
+    action: decision.action,
+  })
+}
+
+export function completeWinningAgent(params: {
+  readonly runId: string
+  readonly store: SprawlStore
+  readonly winnerAgentId: string | null
+  readonly clock?: Clock
+  readonly emit: (event: OrchestratorEvent) => void
+}): void {
+  if (params.winnerAgentId === null) {
+    return
+  }
+  const winner = params.store.getAgent(params.winnerAgentId)
+  if (winner === null || TERMINAL_AGENT_STATUSES.has(winner.status)) {
+    return
+  }
+  const previousStatus = winner.status
+  const completed = params.store.transitionAgentStatus(winner.id, 'completed', {
+    force: previousStatus === 'queued',
+  })
+  params.emit({
+    type: 'agent_status_changed',
+    runId: params.runId,
+    timestamp: nowIso(params.clock),
+    agent: completed,
+    previousStatus,
+  })
 }
 
 export function recordCapReached(params: {

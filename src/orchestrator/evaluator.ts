@@ -86,6 +86,7 @@ export class ProposalEvaluator {
   }> = []
   private pendingHumanGate: HumanGateState | null = null
   private openingHumanGate = false
+  private resolvingHumanGate = false
 
   constructor(options: ProposalEvaluatorOptions) {
     this.runId = options.runId
@@ -426,10 +427,10 @@ export class ProposalEvaluator {
   }
 
   /**
-   * Resolves the Human Gate with `expanded`, validating depth/agent caps BEFORE clearing
-   * the gate so cap exhaustion preserves the pending gate for `[a]ccept` or `[s]teer`.
+   * Validates that `proposalId` is the active pending Human Gate and resolves a valid
+   * non-terminal expansion target within depth/agent caps WITHOUT mutating gate state.
    */
-  prepareHumanGateExpansion(proposalId: string): string {
+  resolveHumanGateExpansionTarget(proposalId: string): string {
     const run = this.store.getRun(this.runId)
     const gate = this.pendingHumanGate
     if (run === null || gate === null || gate.proposal.id !== proposalId) {
@@ -467,28 +468,61 @@ export class ProposalEvaluator {
       )
     }
 
-    this.pendingHumanGate = null
-    this.store.transaction(() => {
-      this.store.recordProposalHumanDecision(proposalId, 'expanded')
-      this.store.updateRunStatus(this.runId, 'running')
-      this.store.appendEvent({
-        runId: this.runId,
-        agentId: targetAgent.id,
-        kind: 'human_gate_resolved',
-        payload: { proposalId, decision: 'expanded', expandTargetAgentId: targetAgent.id },
-      })
-    })
-
-    this.callbacks.emit({
-      type: 'human_gate_resolved',
-      runId: this.runId,
-      timestamp: nowIso(this.clock),
-      proposalId,
-      decision: 'expanded',
-    })
-
-    this.semaphore.resumeAdmissions()
     return targetAgent.id
+  }
+
+  /**
+   * Expands from the active Human Gate, committing `humanDecision = 'expanded'` and
+   * clearing the pending gate ONLY after `performExpand` succeeds so failures (such as
+   * Diversity Contract rejections or workspace errors) preserve the pending gate cleanly.
+   */
+  async expandHumanGate<T>(
+    proposalId: string,
+    performExpand: (targetAgentId: string) => Promise<T>,
+  ): Promise<T> {
+    if (this.resolvingHumanGate) {
+      throw new OrchestratorError(
+        'INVALID_STATE',
+        `Human Gate resolution is already in progress for proposal "${proposalId}"`,
+      )
+    }
+    const targetAgentId = this.resolveHumanGateExpansionTarget(proposalId)
+    this.resolvingHumanGate = true
+    let expanded: T
+    try {
+      expanded = await performExpand(targetAgentId)
+    } finally {
+      this.resolvingHumanGate = false
+    }
+
+    if (this.pendingHumanGate?.proposal.id === proposalId) {
+      this.pendingHumanGate = null
+      this.store.transaction(() => {
+        this.store.recordProposalHumanDecision(proposalId, 'expanded')
+        this.store.updateRunStatus(this.runId, 'running')
+        this.store.appendEvent({
+          runId: this.runId,
+          agentId: targetAgentId,
+          kind: 'human_gate_resolved',
+          payload: { proposalId, decision: 'expanded', expandTargetAgentId: targetAgentId },
+        })
+      })
+
+      this.callbacks.emit({
+        type: 'human_gate_resolved',
+        runId: this.runId,
+        timestamp: nowIso(this.clock),
+        proposalId,
+        decision: 'expanded',
+      })
+    }
+
+    const openedNext = await this.openNextQueuedHumanGate()
+    if (!openedNext) {
+      this.semaphore.resumeAdmissions()
+      this.callbacks.onRequestQuiescenceCheck()
+    }
+    return expanded
   }
 
   private async evaluateProposal(proposal: ProposalRecord): Promise<void> {

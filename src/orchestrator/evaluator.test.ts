@@ -186,12 +186,22 @@ describe('ProposalEvaluator', () => {
     expect(store.getProposal(p1.id)?.humanDecision).toBe('steered')
     expect(wakes).toContain(a1.id)
 
-    // Proposal 2 -> Critic approves -> Human Gate opens -> Expand
+    // Proposal 2 -> Critic approves -> Human Gate opens -> Failed expand preserves gate, then valid expand succeeds
     const p2 = store.createProposal({ runId: run.id, agentId: a1.id, summary: 'Draft v2' })
     evaluator.triggerEvaluation(p2)
     await evaluator.waitForAll()
 
-    const expandTarget = evaluator.prepareHumanGateExpansion(p2.id)
+    await expect(
+      evaluator.expandHumanGate(p2.id, async () => {
+        throw new Error('simulated diversity contract failure')
+      }),
+    ).rejects.toThrow('simulated diversity contract failure')
+    expect(evaluator.getPendingHumanGate()?.proposal.id).toBe(p2.id)
+    expect(store.getRun(run.id)?.status).toBe('paused_human')
+    expect(store.getProposal(p2.id)?.humanDecision).toBe('pending')
+    expect(sem.isPaused).toBe(true)
+
+    const expandTarget = await evaluator.expandHumanGate(p2.id, async (targetId) => targetId)
     expect(expandTarget).toBe(a1.id)
     expect(store.getProposal(p2.id)?.humanDecision).toBe('expanded')
     expect(sem.isPaused).toBe(false)
@@ -335,7 +345,9 @@ describe('ProposalEvaluator', () => {
     const secondId = firstId === p1.id ? p2.id : p1.id
 
     // Expanding at maxDepth=0 must throw CAP_EXHAUSTED WITHOUT clearing pendingHumanGate or pausing state
-    expect(() => evaluator.prepareHumanGateExpansion(firstId)).toThrow(OrchestratorError)
+    await expect(evaluator.expandHumanGate(firstId, async (targetId) => targetId)).rejects.toThrow(
+      OrchestratorError,
+    )
     expect(evaluator.getPendingHumanGate()?.proposal.id).toBe(firstId)
     expect(store.getRun(run.id)?.status).toBe('paused_human')
     expect(store.getProposal(firstId)?.humanDecision).toBe('pending')

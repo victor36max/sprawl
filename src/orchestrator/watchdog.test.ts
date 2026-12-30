@@ -191,4 +191,120 @@ describe('SwarmWatchdog', () => {
     expect(stall?.reason).toBe('clean_exit_unresolved')
     expect(stall?.action).toBe('auto_expand')
   })
+
+  it('skips workers with open or winning proposals during sweep() and turn-budget checks', () => {
+    const store = createTestStore()
+    const { run: objRun, channels: objChannels } = store.createRun({
+      id: 'run-wd-open-obj',
+      prompt: 'Objective test',
+      mode: 'non-repo',
+      rootPath: '/tmp/test',
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 10,
+      maxConcurrent: 2,
+      verifyCmd: 'echo ok',
+      verifyMode: 'pass-fail',
+    })
+
+    const objWorker = store.createAgent({
+      id: 'a1',
+      runId: objRun.id,
+      depth: 0,
+      hypothesis: 'H1',
+      angle: 'A1',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'sleeping',
+      workspacePath: '/tmp/a1',
+      scopedChannelId: objChannels.rootScoped.id,
+    })
+
+    let now = 1_000
+    const wdObj = new SwarmWatchdog({
+      store,
+      runId: objRun.id,
+      startedAtMs: now,
+      nowMs: () => now,
+      config: { defaultTurnBudget: 1, defaultIdleMs: 500 },
+    })
+    wdObj.registerAgent(objWorker.id)
+
+    // Open objective proposal (verifierExitCode === null) suppresses sweep and turn stall
+    const pObj = store.createProposal({
+      runId: objRun.id,
+      agentId: objWorker.id,
+      summary: 'Awaiting slow verifier',
+    })
+    now += 2_000
+    expect(wdObj.sweep().stalls).toEqual([])
+    expect(wdObj.recordTurnCompleted(objWorker.id)).toBeNull()
+
+    // Once verifier fails (exitCode = 1), sweep detects the stall normally
+    store.recordProposalVerifierResult(pObj.id, { exitCode: 1, output: 'failed' })
+    const afterFailSweep = wdObj.sweep()
+    expect(afterFailSweep.stalls).toHaveLength(1)
+    expect(afterFailSweep.stalls[0]?.agent.id).toBe(objWorker.id)
+    expect(afterFailSweep.stalls[0]?.reason).toBe('time_budget_exceeded')
+
+    // Open-ended mode: pending Critic or approved/pending Human Gate suppresses sweep()
+    const { run: openRun, channels: openChannels } = store.createRun({
+      id: 'run-wd-open-critic',
+      prompt: 'Open-ended test',
+      mode: 'non-repo',
+      rootPath: '/tmp/test',
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 10,
+      maxConcurrent: 2,
+    })
+    const openWorker = store.createAgent({
+      id: 'b1',
+      runId: openRun.id,
+      depth: 0,
+      hypothesis: 'H1',
+      angle: 'A1',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'sleeping',
+      workspacePath: '/tmp/b1',
+      scopedChannelId: openChannels.rootScoped.id,
+    })
+    const wdOpen = new SwarmWatchdog({
+      store,
+      runId: openRun.id,
+      startedAtMs: now,
+      nowMs: () => now,
+      config: { defaultIdleMs: 500 },
+    })
+    wdOpen.registerAgent(openWorker.id)
+
+    const pOpen = store.createProposal({
+      runId: openRun.id,
+      agentId: openWorker.id,
+      summary: 'Awaiting Critic audit',
+    })
+    now += 2_000
+    expect(wdOpen.sweep().stalls).toEqual([])
+
+    const openCritic = store.createAgent({
+      id: 'critic-open',
+      runId: openRun.id,
+      depth: 0,
+      role: 'critic',
+      hypothesis: 'Audit',
+      angle: 'Refute',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'completed',
+      workspacePath: '/tmp/b1',
+    })
+    store.recordProposalCriticVerdict(pOpen.id, {
+      criticAgentId: openCritic.id,
+      verdict: 'rejected',
+    })
+    const afterRejectSweep = wdOpen.sweep()
+    expect(afterRejectSweep.stalls).toHaveLength(1)
+    expect(afterRejectSweep.stalls[0]?.agent.id).toBe(openWorker.id)
+  })
 })
