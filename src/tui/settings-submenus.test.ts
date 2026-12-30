@@ -51,6 +51,21 @@ describe('settings-submenus', () => {
 
     const selectTheme = createExposureSelectTheme(colorTheme)
     expect(stripTerminalSequences(selectTheme.selectedText('run-1'))).toBe('run-1')
+    expect(stripTerminalSequences(selectTheme.selectedText('→ run-1'))).toBe('▎ run-1')
+    expect(selectTheme.selectedText('→ run-1')).toContain(filtrationRgb)
+
+    const noColorSelect = createExposureSelectTheme(noColorTheme)
+    expect(noColorSelect.selectedText('→ run-1')).toBe('> run-1')
+
+    // SettingsList hint normalizes pi-tui's misleading "escape/ctrl+c to cancel" copy
+    const customSettingsTheme = createExposureSettingsTheme(colorTheme, true, {
+      cancelHint: '[Esc] Close',
+    })
+    const normalizedHint = stripTerminalSequences(
+      customSettingsTheme.hint('  enter/space to change · escape/ctrl+c to cancel'),
+    )
+    expect(normalizedHint).toContain('[Enter/Space] Change · [Esc] Close')
+    expect(normalizedHint).not.toContain('ctrl+c')
 
     let active = false
     const dynamicEditorTheme = createExposureEditorTheme(colorTheme, () => active)
@@ -255,5 +270,129 @@ describe('settings-submenus', () => {
       expect(doneResults[0]?.effort).toBe('high')
       expect(doneResults[0]?.activePool.length).toBe(2)
     }
+  })
+
+  it('renders explicit [none] chip for empty-string presets and untruncated HarnessPoolSubmenu edit hints at 52 cols', () => {
+    for (const color of ['truecolor', 'none'] as const) {
+      const theme = createExposureTheme({ color })
+      const editor = new InlineValueEditorSubmenu({
+        title: 'Max time',
+        subtitle: 'Duration or empty for no limit.',
+        initialValue: '',
+        presets: ['', '15m', '30m'],
+        theme,
+        onConfirm: () => {},
+        onCancel: () => {},
+      })
+      editor.focused = true
+      const rendered = editor.render(52)
+      const plain = stripTerminalSequences(rendered.join('\n'))
+      expect(plain).toContain('none')
+      expect(plain).not.toContain('[]')
+      for (const line of rendered) {
+        expect(visibleWidth(line)).toBeLessThanOrEqual(52)
+      }
+
+      const pool = new HarnessPoolSubmenu({
+        profiles: { agy: { name: 'agy', harness: 'agy' } },
+        activePool: ['agy'],
+        detectedHarnesses: ['agy'],
+        theme,
+        onDone: () => {},
+      })
+      pool.focused = true
+      pool.handleInput('e')
+      const editLines = pool.render(52)
+      const editPlain = stripTerminalSequences(editLines.join('\n'))
+      expect(editPlain).toContain('[Esc] Back')
+      expect(editPlain).not.toContain('Can…')
+      for (const line of editLines) {
+        expect(visibleWidth(line)).toBeLessThanOrEqual(52)
+      }
+    }
+  })
+
+  it('switches HarnessPoolSubmenu footer hint cleanly at 60/61/69 vs 70/90/140 cols without clipping Done', () => {
+    for (const color of ['truecolor', 'none'] as const) {
+      const theme = createExposureTheme({ color })
+      const pool = new HarnessPoolSubmenu({
+        profiles: { agy: { name: 'agy', harness: 'agy' }, pi: { name: 'pi', harness: 'pi' } },
+        activePool: ['agy', 'pi'],
+        detectedHarnesses: ['agy', 'pi'],
+        theme,
+        onDone: () => {},
+      })
+      pool.focused = true
+
+      for (const narrowWidth of [60, 61, 69]) {
+        const lines = pool.render(narrowWidth)
+        const footer = stripTerminalSequences(lines[lines.length - 1] ?? '')
+        expect(footer).toContain('[Space] Toggle · [e] Edit · [Esc] Done')
+        expect(footer).not.toContain('…')
+        for (const line of lines) {
+          expect(visibleWidth(line)).toBeLessThanOrEqual(narrowWidth)
+          if (color === 'none') {
+            expect(line).not.toContain('\u001b[')
+          }
+        }
+      }
+
+      for (const wideWidth of [70, 90, 140]) {
+        const lines = pool.render(wideWidth)
+        const footer = stripTerminalSequences(lines[lines.length - 1] ?? '')
+        expect(footer).toContain(
+          '[Space/Enter] Toggle · [e] Edit model/effort/thinking · [Esc/d] Done',
+        )
+        expect(footer).not.toContain('…')
+        for (const line of lines) {
+          expect(visibleWidth(line)).toBeLessThanOrEqual(wideWidth)
+          if (color === 'none') {
+            expect(line).not.toContain('\u001b[')
+          }
+        }
+      }
+    }
+  })
+
+  it('distinguishes active vs inactive preset chips under NO_COLOR as presets cycle and custom values clear selection', () => {
+    const theme = createExposureTheme({ color: 'none' })
+    const editor = new InlineValueEditorSubmenu({
+      title: 'Max time (--max-time)',
+      subtitle: 'Optional duration or empty for no limit.',
+      initialValue: '',
+      presets: ['', '15m', '30m', '1h', '2h'],
+      theme,
+      onConfirm: () => {},
+      onCancel: () => {},
+    })
+    editor.focused = true
+
+    for (const width of [60, 90, 140]) {
+      const lines = editor.render(width)
+      const presetLine = lines.find((line) => line.includes('Presets:'))
+      expect(presetLine).toBeDefined()
+      expect(presetLine).toContain('Presets: [none] 15m 30m 1h 2h')
+      expect(presetLine).not.toContain('[15m]')
+      expect(presetLine).not.toContain('[30m]')
+      for (const line of lines) {
+        expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+        expect(line).not.toContain('\u001b[')
+      }
+    }
+
+    // Tab cycles selection from '' (none) -> '15m'
+    editor.handleInput('\t')
+    const afterTabLine = editor.render(90).find((line) => line.includes('Presets:'))
+    expect(afterTabLine).toContain('Presets: none [15m] 30m 1h 2h')
+    expect(afterTabLine).not.toContain('[none]')
+
+    // Custom non-preset value leaves all preset chips unbracketed
+    editor.handleInput('\u0015')
+    for (const ch of '45m') {
+      editor.handleInput(ch)
+    }
+    const customLine = editor.render(90).find((line) => line.includes('Presets:'))
+    expect(customLine).toContain('Presets: none 15m 30m 1h 2h')
+    expect(customLine).not.toContain('[')
   })
 })

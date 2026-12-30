@@ -184,4 +184,139 @@ describe('SettingsOverlayComponent', () => {
     overlay.handleInput('\u001b[32u')
     expect(overlay.getSaveScope()).toBe('user')
   })
+
+  it('syncs live state updates, uses truthful Esc Close hint, keeps Defaults scope untruncated, and protects submenu + statusNotice on short maxHeight', () => {
+    const theme = createExposureTheme({ color: 'truecolor' })
+    const overlay = new SettingsOverlayComponent(
+      createState(),
+      theme,
+      {
+        onSaveDefaults: () => '/Users/builder/very-long-workspace-directory/.sprawl/config.json',
+        onClose: () => {},
+      },
+      () => 14,
+    )
+    overlay.focused = true
+
+    const initialLines = overlay.render(54)
+    expect(initialLines.length).toBeLessThanOrEqual(14)
+    const initialPlain = stripTerminalSequences(initialLines.join('\n'))
+    expect(initialPlain).toContain('project (.sprawl)')
+    expect(initialPlain).not.toContain('ctrl+c to cancel')
+    for (const line of initialLines) {
+      expect(visibleWidth(line)).toBeLessThanOrEqual(54)
+    }
+
+    // Live state sync reflects updated guardrails immediately
+    overlay.setState({ ...createState(), maxConcurrent: 10, maxAgents: 40 })
+    const syncedPlain = stripTerminalSequences(overlay.render(54).join('\n'))
+    expect(syncedPlain).toContain('Max concurrent')
+    expect(syncedPlain).toContain('10')
+    expect(syncedPlain).toContain('40')
+
+    // Ctrl+S sticky status notice wraps and remains visible even at tight maxHeight = 14
+    overlay.handleInput('\u0013')
+    const savedLines = overlay.render(54)
+    expect(savedLines.length).toBeLessThanOrEqual(14)
+    const unwrappedBody = savedLines
+      .map((line) =>
+        stripTerminalSequences(line)
+          .replace(/^│\s?|\s?│$/g, '')
+          .trim(),
+      )
+      .join('')
+    expect(unwrappedBody).toContain('Saved defaults')
+    expect(unwrappedBody).toContain('.sprawl/config.json')
+
+    // Opening submenu under short maxHeight prioritizes submenu input/presets/hint
+    overlay.handleInput('\r')
+    const subLines = overlay.render(54)
+    expect(subLines.length).toBeLessThanOrEqual(14)
+    const subPlain = stripTerminalSequences(subLines.join('\n'))
+    expect(subPlain).toContain('Max concurrent slots')
+    expect(subPlain).toContain('[Enter] Apply')
+  })
+
+  it('caps statusNotice prose wrapping to PROSE_MAX_MEASURE (72 cols) at wide widths', () => {
+    const theme = createExposureTheme({ color: 'none' })
+    const longPath =
+      '/Users/builder/workspace/very-deeply-nested-project/organization/sprawl-runtime/.sprawl/config.json'
+    const overlay = new SettingsOverlayComponent(createState(), theme, {
+      onSaveDefaults: () => longPath,
+      onClose: () => {},
+    })
+    overlay.focused = true
+    overlay.handleInput('\u0013') // Ctrl+S -> statusNotice > 100 chars
+
+    const wideLines = overlay.render(120)
+    const noticeRows = wideLines
+      .map((line) => line.replace(/^│\s?|\s?│$/g, '').trimEnd())
+      .filter((content) => content.includes('Saved defaults') || content.includes('.sprawl/config'))
+    expect(noticeRows.length).toBeGreaterThanOrEqual(2)
+    for (const row of noticeRows) {
+      expect(visibleWidth(row)).toBeLessThanOrEqual(72)
+    }
+  })
+
+  it('drops FILTRATION from disabled ^S Save Defaults and updates footer hint while a submenu is active', () => {
+    for (const color of ['truecolor', 'none'] as const) {
+      const theme = createExposureTheme({ color })
+      const { r, g, b } = colorToRgb(theme.colors.FILTRATION)
+      const filtrationRgb = `${String(r)};${String(g)};${String(b)}`
+      let saveCalls = 0
+
+      const overlay = new SettingsOverlayComponent(createState(), theme, {
+        onSaveDefaults: () => {
+          saveCalls += 1
+          return '/tmp/.sprawl/config.json'
+        },
+        onClose: () => {},
+      })
+      overlay.focused = true
+
+      for (const width of [60, 90, 140]) {
+        const listLines = overlay.render(width)
+        const listFooter = listLines[listLines.length - 2] ?? ''
+        const listFooterPlain = stripTerminalSequences(listFooter)
+        expect(listFooterPlain).toContain('^S')
+        expect(listFooterPlain).toContain('Save Defaults')
+        expect(listFooterPlain).toContain('[Enter] Edit · [Esc] Close')
+        if (color === 'truecolor') {
+          expect(listFooter).toContain(filtrationRgb)
+        } else {
+          expect(listFooter).not.toContain('\u001b[')
+        }
+      }
+
+      // Open Max concurrent submenu -> Ctrl+S is disabled, footer must drop FILTRATION and advertise submenu keys
+      overlay.handleInput('\r')
+      overlay.handleInput('\u0013')
+      expect(saveCalls).toBe(0)
+
+      for (const width of [60, 90, 140]) {
+        const subLines = overlay.render(width)
+        const subFooter = subLines[subLines.length - 2] ?? ''
+        const subFooterPlain = stripTerminalSequences(subFooter)
+        expect(subFooterPlain).toContain('Save Defaults')
+        expect(subFooterPlain).toContain('[Enter] Apply · [Esc] Back')
+        expect(subFooterPlain).not.toContain('[Esc] Close')
+        expect(subFooter).not.toContain(filtrationRgb)
+        for (const line of subLines) {
+          expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+          if (color === 'none') {
+            expect(line).not.toContain('\u001b[')
+          }
+        }
+      }
+
+      // Close submenu via Esc -> footer restores FILTRATION on ^S and [Enter] Edit · [Esc] Close
+      overlay.handleInput('\u001b')
+      const restoredLines = overlay.render(90)
+      const restoredFooter = restoredLines[restoredLines.length - 2] ?? ''
+      expect(stripTerminalSequences(restoredFooter)).toContain('[Enter] Edit · [Esc] Close')
+      if (color === 'truecolor') {
+        expect(restoredFooter).toContain(filtrationRgb)
+      }
+    }
+  })
 })

@@ -5,6 +5,13 @@ import { ExposureLauncherTui } from './launcher-app'
 import { createLauncherDraft, type LauncherAction, type RecentRunItem } from './launcher-types'
 import { VirtualTerminal } from './virtual-terminal'
 
+function sendSgrClick(term: VirtualTerminal, x: number, y: number): void {
+  const col = String(x + 1)
+  const row = String(y + 1)
+  term.sendInput(`\u001b[<0;${col};${row}M`)
+  term.sendInput(`\u001b[<0;${col};${row}m`)
+}
+
 function hasColorOrStyleSgr(line: string): boolean {
   const esc = String.fromCharCode(27)
   const parts = line.split(`${esc}[`)
@@ -287,5 +294,229 @@ describe('ExposureLauncherTui', () => {
     expect(await runPromise).toEqual({ kind: 'quit' })
     expect(resolved).toEqual([{ kind: 'quit' }])
     expect(term.isStarted).toBe(false)
+  })
+
+  it('updates bottom rail truthfully when toggling focus zone, shows coherent empty-runs rail, and draws continuous tab underline', () => {
+    const term = new VirtualTerminal({ columns: 140, rows: 34 })
+    const launcher = new ExposureLauncherTui({
+      draft: makeDraft(),
+      recentRuns: [],
+      workspaceLabel: 'sprawl',
+      workspaceMode: 'repo',
+      terminal: term,
+      themeOptions: { color: 'truecolor' },
+      onSaveDefaults: () => '/tmp/.sprawl/config.json',
+    })
+
+    launcher.start()
+    const promptLines = launcher.tui.getScreenLines()
+    // Tab bar row 2 starts flush with ─ at col 0 (no blank notch)
+    expect(stripTerminalSequences(promptLines[2] ?? '').startsWith('─')).toBe(true)
+    const promptRail = stripTerminalSequences(promptLines[promptLines.length - 1] ?? '')
+    expect(promptRail).toContain('Enter/^R Launch Run')
+    expect(promptRail).toContain('Tab Config')
+
+    // Tab to settings -> bottom rail truthfully switches to ^R Launch Run and Tab Prompt
+    term.sendInput('\t')
+    launcher.tui.renderNow()
+    const settingsRail = stripTerminalSequences(
+      launcher.tui.getScreenLines()[promptLines.length - 1] ?? '',
+    )
+    expect(settingsRail).not.toContain('Enter/^R')
+    expect(settingsRail).toContain('^R Launch Run')
+    expect(settingsRail).toContain('Tab Prompt')
+
+    // Empty Recent Runs tab shows coherent Enter/1 New Run Configurator (never dimmed Enter Resume)
+    term.sendInput('\u001b2')
+    launcher.tui.renderNow()
+    const emptyRecentRail = stripTerminalSequences(
+      launcher.tui.getScreenLines()[promptLines.length - 1] ?? '',
+    )
+    expect(emptyRecentRail).toContain('Enter/1 New Run')
+    expect(emptyRecentRail).not.toContain('Resume')
+
+    launcher.stop()
+  })
+
+  it('keeps keyboard focus anchored on inputRouter across SGR mouse clicks on settings, tabs, prompt, and recent runs', async () => {
+    // 1. Click settings pane -> Alt+2, Alt+1, PageDown/PageUp, and clicking tab [2] -> Enter resumes instead of launching
+    const term1 = new VirtualTerminal({ columns: 140, rows: 34 })
+    const launcher1 = new ExposureLauncherTui({
+      draft: makeDraft(),
+      recentRuns: RECENT_RUNS,
+      workspaceLabel: 'sprawl',
+      workspaceMode: 'repo',
+      terminal: term1,
+      themeOptions: { color: 'truecolor' },
+      onSaveDefaults: () => '/tmp/.sprawl/config.json',
+    })
+    const run1 = launcher1.run()
+    launcher1.configurator.setPromptText('Ready prompt text')
+    launcher1.tui.renderNow()
+
+    // Click settings column (x=70, y=5 -> Branch factor row)
+    sendSgrClick(term1, 70, 5)
+    launcher1.tui.renderNow()
+    expect(launcher1.configurator.getFocusZone()).toBe('settings')
+    // Clicking settings row opened Branch factor submenu; clicking prompt column (x=10, y=5) must dismiss submenu cleanly
+    expect(launcher1.configurator.hasActiveSubmenu()).toBe(true)
+    sendSgrClick(term1, 10, 5)
+    launcher1.tui.renderNow()
+    expect(launcher1.configurator.getFocusZone()).toBe('prompt')
+    expect(launcher1.configurator.hasActiveSubmenu()).toBe(false)
+
+    // Tab still switches back to settings (no ghost-submenu trap)
+    term1.sendInput('\t')
+    launcher1.tui.renderNow()
+    expect(launcher1.configurator.getFocusZone()).toBe('settings')
+
+    // Click settings header/body (x=70, y=3) so settings receives a mouse press without opening a submenu
+    sendSgrClick(term1, 70, 3)
+    launcher1.tui.renderNow()
+    expect(launcher1.configurator.getFocusZone()).toBe('settings')
+
+    // Alt+2 and Alt+1 still work after clicking settings!
+    term1.sendInput('\u001b2')
+    launcher1.tui.renderNow()
+    expect(launcher1.getActiveTab()).toBe('recent-runs')
+    term1.sendInput('\u001b1')
+    launcher1.tui.renderNow()
+    expect(launcher1.getActiveTab()).toBe('new-run')
+
+    // Click settings again, then click the [2] Recent Runs tab (row 1, col ~18) and press Enter -> MUST resume, NOT launch!
+    sendSgrClick(term1, 70, 3)
+    launcher1.tui.renderNow()
+    sendSgrClick(term1, 18, 1)
+    launcher1.tui.renderNow()
+    expect(launcher1.getActiveTab()).toBe('recent-runs')
+    term1.sendInput('\r')
+    expect(await run1).toEqual({ kind: 'resume', runId: 'run-20261230-alpha' })
+
+    // 2. Click settings pane -> 'q' still quits cleanly; click Recent Runs row press -> '1' and 'q' still work
+    const term2 = new VirtualTerminal({ columns: 140, rows: 34 })
+    const launcher2 = new ExposureLauncherTui({
+      draft: makeDraft(),
+      recentRuns: RECENT_RUNS,
+      workspaceLabel: 'sprawl',
+      workspaceMode: 'repo',
+      terminal: term2,
+      themeOptions: { color: 'none' },
+      onSaveDefaults: () => {},
+    })
+    const run2 = launcher2.run()
+    sendSgrClick(term2, 70, 3) // click settings
+    launcher2.tui.renderNow()
+    term2.sendInput('2') // switch to recent runs via '2'
+    launcher2.tui.renderNow()
+    expect(launcher2.getActiveTab()).toBe('recent-runs')
+    // Press (without release/click activation) on run row 0 (screen y=5) must select without stealing focus
+    term2.sendInput('\u001b[<0;10;6M')
+    launcher2.tui.renderNow()
+    term2.sendInput('q')
+    expect(await run2).toEqual({ kind: 'quit' })
+  })
+
+  it('strips FILTRATION from bottom rail ^R/^S and switches Tab to Esc Back while a configurator submenu is open', () => {
+    const term = new VirtualTerminal({ columns: 140, rows: 34 })
+    const launcher = new ExposureLauncherTui({
+      draft: makeDraft(),
+      recentRuns: RECENT_RUNS,
+      workspaceLabel: 'sprawl',
+      workspaceMode: 'repo',
+      terminal: term,
+      themeOptions: { color: 'truecolor' },
+      onSaveDefaults: () => '/tmp/.sprawl/config.json',
+    })
+    const { r, g, b } = colorToRgb(launcher.theme.colors.FILTRATION)
+    const filtrationRgb = `${String(r)};${String(g)};${String(b)}`
+
+    launcher.start()
+    launcher.configurator.setPromptText('Optimize cache eviction')
+    term.sendInput('\t') // focus settings
+    launcher.tui.renderNow()
+
+    const railBefore = launcher.tui.getScreenLines()[33] ?? ''
+    expect(railBefore).toContain(filtrationRgb)
+    expect(stripTerminalSequences(railBefore)).toContain('Tab Prompt')
+
+    // Open inline submenu (Branch factor, index 0) -> bottom rail strips FILTRATION and shows Esc Back
+    term.sendInput('\r')
+    launcher.tui.renderNow()
+    expect(launcher.configurator.hasActiveSubmenu()).toBe(true)
+    const railInlineOpen = launcher.tui.getScreenLines()[33] ?? ''
+    expect(railInlineOpen).not.toContain(filtrationRgb)
+    const railInlinePlain = stripTerminalSequences(railInlineOpen)
+    expect(railInlinePlain).toContain('^R Launch Run')
+    expect(railInlinePlain).toContain('^S Save Defaults')
+    expect(railInlinePlain).toContain('Esc Back')
+    expect(railInlinePlain).not.toContain('Tab Prompt')
+
+    // Close inline submenu -> FILTRATION and Tab Prompt return
+    term.sendInput('\u001b')
+    launcher.tui.renderNow()
+    expect(launcher.configurator.hasActiveSubmenu()).toBe(false)
+    const railAfterInline = launcher.tui.getScreenLines()[33] ?? ''
+    expect(railAfterInline).toContain(filtrationRgb)
+    expect(stripTerminalSequences(railAfterInline)).toContain('Tab Prompt')
+
+    // Open Harness pool submenu (down x6 -> Enter) -> bottom rail strips FILTRATION again
+    for (let i = 0; i < 6; i += 1) {
+      term.sendInput('\u001b[B')
+    }
+    term.sendInput('\r')
+    launcher.tui.renderNow()
+    expect(launcher.configurator.hasActiveSubmenu()).toBe(true)
+    const railPoolOpen = launcher.tui.getScreenLines()[33] ?? ''
+    expect(railPoolOpen).not.toContain(filtrationRgb)
+    expect(stripTerminalSequences(railPoolOpen)).toContain('Esc Back')
+
+    // Close Harness pool submenu -> FILTRATION returns
+    term.sendInput('\u001b')
+    launcher.tui.renderNow()
+    expect(launcher.configurator.hasActiveSubmenu()).toBe(false)
+    expect(launcher.tui.getScreenLines()[33] ?? '').toContain(filtrationRgb)
+
+    launcher.stop()
+  })
+
+  it('fits Launcher bottom rail at 80 cols (Medium lower bound) in NO_COLOR and truecolor without clipping Alt+2 Recent Runs', () => {
+    for (const color of ['none', 'truecolor'] as const) {
+      const term = new VirtualTerminal({ columns: 80, rows: 30 })
+      const launcher = new ExposureLauncherTui({
+        draft: makeDraft(),
+        recentRuns: RECENT_RUNS,
+        workspaceLabel: 'sprawl',
+        workspaceMode: 'repo',
+        terminal: term,
+        themeOptions: { color },
+        onSaveDefaults: () => '/tmp/.sprawl/config.json',
+      })
+      launcher.configurator.setPromptText('Benchmark SQLite WAL throughput')
+
+      const frame80 = launcher.renderFrame(80, 30)
+      const rail80 = frame80[frame80.length - 1] ?? ''
+      const plain80 = stripTerminalSequences(rail80)
+      expect(visibleWidth(rail80)).toBeLessThanOrEqual(80)
+      expect(plain80).toContain('Enter/^R')
+      expect(plain80).toContain('^S')
+      expect(plain80).toContain('Tab Config')
+      expect(plain80).toContain('Alt+2 Recent Runs')
+      expect(plain80).toContain('^C Quit')
+      expect(plain80).not.toContain('…')
+      if (color === 'none') {
+        expect(hasColorOrStyleSgr(rail80)).toBe(false)
+      }
+
+      // At 90 cols, full Medium labels fit cleanly without clipping
+      const frame90 = launcher.renderFrame(90, 30)
+      const rail90 = frame90[frame90.length - 1] ?? ''
+      const plain90 = stripTerminalSequences(rail90)
+      expect(visibleWidth(rail90)).toBeLessThanOrEqual(90)
+      expect(plain90).toContain('Launch Run')
+      expect(plain90).toContain('Save Defaults')
+      expect(plain90).toContain('Alt+2 Recent Runs')
+      expect(plain90).toContain('^C Quit')
+      expect(plain90).not.toContain('…')
+    }
   })
 })

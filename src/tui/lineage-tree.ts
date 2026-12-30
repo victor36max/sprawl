@@ -36,8 +36,8 @@ export class LineageTreeHeaderComponent implements Component {
     }
 
     const compact = safeWidth <= 36
-    const left = this.theme.style(compact ? 'LINEAGE' : 'LINEAGE · LOAD HATCH', 'Z8')
-    const right = this.theme.style(compact ? 'Δ · AGE' : 'DELTA · AGE', 'Z8')
+    const left = this.theme.style(compact ? 'LINEAGE' : ' LINEAGE · LOAD HATCH', 'Z8')
+    const right = this.theme.style(compact ? 'Δ · AGE' : 'DELTA · AGE ', 'Z8')
     const headerRow = this.theme.alignLeftRight(left, right, safeWidth, 'Z1')
     const ruleRow = this.theme.paintLine(
       this.theme.style('─'.repeat(safeWidth), 'Z5'),
@@ -154,15 +154,20 @@ export class LineageTreeRowsComponent implements Component {
       isSelected && (hatchState === 'leading' || agent.isStalled),
     )
     const rightGutter = this.formatRightGutter(row, compact)
-    const rightWidth = visibleWidth(rightGutter)
+    const paddedRight = compact ? rightGutter : `${rightGutter} `
+    const rightWidth = visibleWidth(paddedRight)
 
     const fixedLeft = `${marker}${styledPrefix}${hatch} `
     const fixedLeftWidth = visibleWidth(fixedLeft)
     const availableForLabel = Math.max(4, width - fixedLeftWidth - rightWidth - 1)
 
     const badge = compact ? '' : ` [${agent.harness}]`
-    const idAndHyp = `${agent.id} ${agent.hypothesis}${badge}`
-    const fittedText = truncateToWidth(idAndHyp, availableForLabel, '…', false)
+    const badgeWidth = visibleWidth(badge)
+    const rawIdAndHyp = `${agent.id} ${agent.hypothesis}`
+    const fittedText =
+      badge.length > 0 && availableForLabel > badgeWidth + 4
+        ? `${truncateToWidth(rawIdAndHyp, availableForLabel - badgeWidth, '…', false)}${badge}`
+        : truncateToWidth(`${rawIdAndHyp}${badge}`, availableForLabel, '…', false)
 
     const styledLabel = isStruck
       ? theme.style(fittedText, 'Z7', undefined, { strikethrough: true })
@@ -174,7 +179,7 @@ export class LineageTreeRowsComponent implements Component {
             ? theme.style(fittedText, 'Z10')
             : theme.style(fittedText, 'Z9')
 
-    return theme.alignLeftRight(`${fixedLeft}${styledLabel}`, rightGutter, width, rowBg)
+    return theme.alignLeftRight(`${fixedLeft}${styledLabel}`, paddedRight, width, rowBg)
   }
 
   render(width: number): readonly string[] {

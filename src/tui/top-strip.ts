@@ -1,6 +1,14 @@
-import type { Component } from '@earendil-works/pi-tui'
+import { type Component, truncateToWidth, visibleWidth } from '@earendil-works/pi-tui'
 import type { ExposureTheme } from './theme'
-import { type ExposureState, isCapsReached, resolveViewportBreakpoint } from './types'
+import {
+  canExpandAgent,
+  canOpenGate,
+  canSteerRun,
+  type ExposureState,
+  isCapsReached,
+  isTerminalRunStatus,
+  resolveViewportBreakpoint,
+} from './types'
 
 export class TopZoneStripComponent implements Component {
   private state: ExposureState
@@ -38,17 +46,27 @@ export class TopZoneStripComponent implements Component {
     const gauge = theme.slotGauge(state.activeSlots, state.maxConcurrent)
     const slotRatio = `${String(state.activeSlots)}/${String(state.maxConcurrent)}`
     const capTag = capped ? ` ${theme.style('[CAP]', 'Z10', 'Z5', { bold: true })}` : ''
+    const inspectTag = state.readOnly
+      ? ` ${theme.style('[INSPECT]', 'Z10', 'Z5', { bold: true })}`
+      : ''
+    const compactBrand = ` ${theme.style('SPRAWL', 'Z10', undefined, { bold: true })}`
 
     let line: string
     if (breakpoint === 'narrow') {
-      const left = `${theme.style('SPRAWL', 'Z10', undefined, { bold: true })} ${theme.style(state.runId, 'Z9')}`
       const deltaPart = state.stopDelta
         ? `  ${theme.style(state.stopDelta, 'FILTRATION', undefined, { bold: true })}`
         : ''
-      const right = `${gauge} ${theme.style(slotRatio, 'Z10', undefined, { bold: true })}${capTag}${deltaPart}`
+      const right = `${gauge} ${theme.style(slotRatio, 'Z10', undefined, { bold: true })}${capTag}${deltaPart} `
+      const left = this.buildLeft(
+        `${compactBrand} `,
+        compactBrand,
+        (runId) => theme.style(runId, 'Z9'),
+        inspectTag,
+        right,
+        safeWidth,
+      )
       line = theme.alignLeftRight(left, right, safeWidth, 'Z2')
     } else if (breakpoint === 'medium') {
-      const left = `${theme.zoneSwatch()} ${theme.style('SPRAWL', 'Z10', undefined, { bold: true })} ${theme.style('·', 'Z6')} ${theme.style(state.runId, 'Z10')}`
       const parts = [
         `${theme.style('SLOTS', 'Z8')} ${gauge} ${theme.style(slotRatio, 'Z10', undefined, { bold: true })}`,
         `${theme.style('NODES', 'Z8')} ${theme.style(`${String(state.totalNodes)}/${String(state.maxAgents)}`, 'Z10', undefined, { bold: true })}`,
@@ -60,9 +78,17 @@ export class TopZoneStripComponent implements Component {
         parts.push(theme.style(`Δ ${state.stopDelta}`, 'FILTRATION', undefined, { bold: true }))
       }
       parts.push(theme.style(state.elapsedLabel, 'Z9'))
-      line = theme.alignLeftRight(left, parts.join('  '), safeWidth, 'Z2')
+      const right = `${parts.join('  ')} `
+      const left = this.buildLeft(
+        ` ${theme.zoneSwatch()} ${theme.style('SPRAWL', 'Z10', undefined, { bold: true })} ${theme.style('·', 'Z6')} `,
+        compactBrand,
+        (runId) => theme.style(runId, 'Z10'),
+        inspectTag,
+        right,
+        safeWidth,
+      )
+      line = theme.alignLeftRight(left, right, safeWidth, 'Z2')
     } else {
-      const left = `${theme.zoneSwatch()}  ${theme.style('SPRAWL', 'Z10', undefined, { bold: true })} ${theme.style('·', 'Z6')} ${theme.style(state.runId, 'Z10', undefined, { bold: true })}`
       const parts = [
         `${theme.style('SLOTS', 'Z8')} ${gauge} ${theme.style(slotRatio, 'Z10', undefined, { bold: true })}`,
         `${theme.style('NODES', 'Z8')} ${theme.style(`${String(state.totalNodes)}/${String(state.maxAgents)}`, 'Z10', undefined, { bold: true })}`,
@@ -77,12 +103,52 @@ export class TopZoneStripComponent implements Component {
         )
       }
       parts.push(theme.style(state.elapsedLabel, 'Z9'))
-      line = theme.alignLeftRight(left, parts.join('   '), safeWidth, 'Z2')
+      const right = `${parts.join('   ')} `
+      const left = this.buildLeft(
+        ` ${theme.zoneSwatch()}  ${theme.style('SPRAWL', 'Z10', undefined, { bold: true })} ${theme.style('·', 'Z6')} `,
+        compactBrand,
+        (runId) => theme.style(runId, 'Z10', undefined, { bold: true }),
+        inspectTag,
+        right,
+        safeWidth,
+      )
+      line = theme.alignLeftRight(left, right, safeWidth, 'Z2')
     }
 
     this.cachedWidth = safeWidth
     this.cachedLines = [line]
     return this.cachedLines
+  }
+
+  private buildLeft(
+    prefix: string,
+    compactBrand: string,
+    runIdStyle: (runId: string) => string,
+    inspectTag: string,
+    right: string,
+    safeWidth: number,
+  ): string {
+    if (inspectTag.length === 0) {
+      return `${prefix}${runIdStyle(this.state.runId)}`
+    }
+    const maxLeftWidth = Math.max(0, safeWidth - visibleWidth(right) - 1)
+    const inspectWidth = visibleWidth(inspectTag)
+    const runIdBudget = maxLeftWidth - visibleWidth(prefix) - inspectWidth
+    if (runIdBudget >= 1) {
+      const fittedRunId = truncateToWidth(this.state.runId, runIdBudget, '…', false)
+      return `${prefix}${runIdStyle(fittedRunId)}${inspectTag}`
+    }
+
+    const compactBrandWidth = visibleWidth(compactBrand)
+    const compactRunIdBudget = maxLeftWidth - compactBrandWidth - 1 - inspectWidth
+    if (compactRunIdBudget >= 1) {
+      const fittedRunId = truncateToWidth(this.state.runId, compactRunIdBudget, '…', false)
+      return `${compactBrand} ${runIdStyle(fittedRunId)}${inspectTag}`
+    }
+    if (maxLeftWidth >= compactBrandWidth + inspectWidth) {
+      return `${compactBrand}${inspectTag}`
+    }
+    return inspectTag.trimStart()
   }
 }
 
@@ -142,18 +208,60 @@ export class UrgencyBandComponent implements Component {
         ? `${gate.summary}${gate.deltaLabel ? ` (${gate.deltaLabel})` : ''}. Ready for decision.`
         : '')
 
-    const breakpoint = resolveViewportBreakpoint(safeWidth)
-    const defaultActions = isStallOnly
-      ? breakpoint === 'narrow'
-        ? '[s/x]'
-        : '[s] Steer · [x] Expand'
-      : breakpoint === 'narrow'
-        ? '[a/s/e]'
-        : '[a] Accept · [s] Steer · [e] Expand'
-    const actionsText = urgency?.actionsHint ?? defaultActions
+    const isTerminalStatus = isTerminalRunStatus(state.status)
+    const targetAgent = agentId ? state.agents.find((agent) => agent.id === agentId) : undefined
+    const canSteer = canSteerRun(state)
+    const canExpand = targetAgent
+      ? canExpandAgent(state, targetAgent)
+      : state.readOnly !== true &&
+        !isTerminalStatus &&
+        !isCapsReached(state) &&
+        state.totalNodes + state.branchFactor <= state.maxAgents
+    const stallHasNoLiveActions = isStallOnly && !canSteer && !canExpand
+    const gateHasNoLiveActions = !isStallOnly && (!canOpenGate(state) || isTerminalStatus)
+    const isPassiveBand = state.readOnly === true || stallHasNoLiveActions || gateHasNoLiveActions
 
-    const left = `${theme.filtrationPill(pillLabel)} ${theme.style(agentId, 'Z10', undefined, { bold: true })} ${theme.style(summary, 'Z9')}`
-    const right = theme.style(actionsText, 'FILTRATION', undefined, { bold: true })
+    const breakpoint = resolveViewportBreakpoint(safeWidth)
+    const passiveStatusHint = isTerminalStatus
+      ? breakpoint === 'narrow'
+        ? state.status.toUpperCase()
+        : `${state.status.toUpperCase()} · Inspect via [1-4]`
+      : breakpoint === 'narrow'
+        ? 'INSPECT'
+        : 'Inspect via [1-4]'
+    const defaultActions = state.readOnly
+      ? breakpoint === 'narrow'
+        ? 'READ-ONLY'
+        : 'READ-ONLY · Inspect via [1-4]'
+      : isStallOnly
+        ? stallHasNoLiveActions
+          ? passiveStatusHint
+          : canExpand
+            ? breakpoint === 'narrow'
+              ? '[s/x]'
+              : '[s] Steer · [x] Expand'
+            : breakpoint === 'narrow'
+              ? '[s]'
+              : '[s] Steer'
+        : gateHasNoLiveActions
+          ? passiveStatusHint
+          : breakpoint === 'narrow'
+            ? '[a/s/e]'
+            : '[a] Accept · [s] Steer · [e] Expand'
+    const actionsText =
+      isPassiveBand || (isStallOnly && (!canExpand || !canSteer))
+        ? defaultActions
+        : (urgency?.actionsHint ?? defaultActions)
+
+    const pill = isPassiveBand
+      ? theme.isNoColor
+        ? `[${pillLabel}]`
+        : theme.style(` ${pillLabel} `, 'Z10', 'Z5', { bold: true })
+      : theme.filtrationPill(pillLabel)
+    const left = ` ${pill} ${theme.style(agentId, 'Z10', undefined, { bold: true })} ${theme.style(summary, 'Z9')}`
+    const right = isPassiveBand
+      ? theme.style(`${actionsText} `, 'Z8')
+      : theme.style(`${actionsText} `, 'FILTRATION', undefined, { bold: true })
     const line = theme.alignLeftRight(left, right, safeWidth, 'GATE_BG')
 
     this.cachedWidth = safeWidth

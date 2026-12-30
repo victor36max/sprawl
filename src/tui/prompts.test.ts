@@ -325,4 +325,45 @@ describe('Docked prompts and Bottom Action Rail', () => {
     )
     expect(gateRail.render(120)[0] ?? '').toContain('[a] Gate')
   })
+
+  it('renders a clean read-only BottomActionRail without disabled mutation verbs and protects live verbs from long run IDs', () => {
+    for (const color of ['truecolor', 'none'] as const) {
+      const theme = createExposureTheme({ color })
+      const readOnlyRail = new BottomActionRailComponent(
+        makeState({ readOnly: true }),
+        makeState().agents[0],
+        theme,
+      )
+      for (const width of [60, 90, 140]) {
+        const line = readOnlyRail.render(width)[0] ?? ''
+        expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+        const plain = stripTerminalSequences(line)
+        expect(plain).toContain('READ-ONLY')
+        expect(plain).toContain('q/Esc Back')
+        expect(plain).not.toContain('Steer')
+        expect(plain).not.toContain('Prune')
+      }
+
+      const longIdState = makeState({ runId: 'run-20261230-very-long-identifier-99999' })
+      const liveRail = new BottomActionRailComponent(longIdState, longIdState.agents[0], theme)
+      for (const width of [60, 80, 90, 110, 140]) {
+        const line = liveRail.render(width)[0] ?? ''
+        expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+        const plain = stripTerminalSequences(line)
+        expect(plain).toContain('Steer')
+        expect(plain).toContain('Prune')
+        expect(plain).toContain(width < 80 ? 'Exp' : 'Expand')
+        expect(plain).toContain('Gate')
+        expect(plain).toContain(width < 80 ? 'Cfg' : 'Config')
+        expect(plain).toContain('q Pause')
+        if (color === 'none') {
+          expect(plain).toContain('[s] Steer')
+          expect(plain).toContain('[p] Prune')
+          expect(plain).toContain(width < 80 ? '[x] Exp' : '[x] Expand')
+          expect(plain).toContain('(a) Gate')
+          expect(plain).toContain(width < 80 ? '[c] Cfg' : '[c] Config')
+        }
+      }
+    }
+  })
 })

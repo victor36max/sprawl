@@ -341,6 +341,10 @@ export function buildScoreSparkline(points: readonly ScorePointView[]): string {
   return `${bars} ${rangeLabel}${tailDelta}`
 }
 
+export function isTerminalRunStatus(status: ExposureState['status']): boolean {
+  return status === 'completed' || status === 'failed' || status === 'cancelled'
+}
+
 export function canSteerRun(state: ExposureState): boolean {
   if (state.readOnly === true) {
     return false
@@ -352,7 +356,7 @@ export function canPruneAgent(state: ExposureState, agent: AgentNodeView | undef
   if (state.readOnly === true || !agent) {
     return false
   }
-  if (state.status === 'completed' || state.status === 'failed' || state.status === 'cancelled') {
+  if (isTerminalRunStatus(state.status)) {
     return false
   }
   return agent.status === 'queued' || agent.status === 'running' || agent.status === 'sleeping'
@@ -362,7 +366,7 @@ export function canExpandAgent(state: ExposureState, agent: AgentNodeView | unde
   if (state.readOnly === true || !agent) {
     return false
   }
-  if (state.status === 'completed' || state.status === 'failed' || state.status === 'cancelled') {
+  if (isTerminalRunStatus(state.status)) {
     return false
   }
   if (state.capsReached === true) {
@@ -381,6 +385,9 @@ export function canOpenGate(state: ExposureState): boolean {
   if (state.readOnly === true) {
     return false
   }
+  if (isTerminalRunStatus(state.status)) {
+    return false
+  }
   return state.pendingGate !== undefined && state.pendingGate !== null
 }
 
@@ -391,7 +398,7 @@ export function canAcceptBest(state: ExposureState): boolean {
   if (canOpenGate(state)) {
     return false
   }
-  if (state.status === 'completed' || state.status === 'failed' || state.status === 'cancelled') {
+  if (isTerminalRunStatus(state.status)) {
     return false
   }
   return state.verifyMode === 'numeric' && state.agents.some((agent) => agent.isLeading)

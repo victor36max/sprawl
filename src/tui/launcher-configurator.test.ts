@@ -229,4 +229,200 @@ describe('RunConfiguratorPane', () => {
     pane.handleInput('\u001b[32u')
     expect(pane.getDraft().sandbox).toBe(true)
   })
+
+  it('wraps shared workspace caution and long saved notice cleanly at 60/90/140 cols, updates Launch key label by focus zone, and routes mouse clicks', () => {
+    const terminal = new VirtualTerminal({ columns: 140, rows: 36 })
+    const tui = new TuiAltScreen(terminal, false, undefined, { mouse: false })
+    const theme = createExposureTheme({ color: 'truecolor' })
+    const pane = new RunConfiguratorPane(tui, { ...makeDraft(), workspaceMode: 'shared' }, theme, {
+      onLaunch: () => {},
+      onSaveDefaults: () => '/Users/builder/deeply-nested-repository/.sprawl/config.json',
+    })
+    pane.focused = true
+
+    // Empty prompt shows concise guidance copy; shared caution wraps completely without clipping "(no git worktrees)"
+    for (const width of [60, 90, 140]) {
+      const lines = pane.render(width)
+      const leftColumnPlain = lines
+        .map((line) => {
+          const stripped = stripTerminalSequences(line)
+          return width >= 110 ? (stripped.split('│')[0] ?? stripped) : stripped
+        })
+        .join(' ')
+        .replace(/\s+/g, ' ')
+      expect(leftColumnPlain).toContain(
+        'Describe the problem, constraints, and acceptance criteria.',
+      )
+      expect(leftColumnPlain).toContain(
+        'Shared workspace mode edits files directly in place (no git worktrees).',
+      )
+      const fullPlain = stripTerminalSequences(lines.join('\n'))
+      expect(fullPlain).not.toContain('ctrl+c to cancel')
+      for (const line of lines) {
+        expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+      }
+    }
+
+    // Type prompt -> guidance hides, Launch shows "Enter / ^R" when prompt focused and "^R" only when settings focused
+    pane.setPromptText('Fix lock contention')
+    const promptFocusedPlain = stripTerminalSequences(pane.render(140).join('\n'))
+    expect(promptFocusedPlain).not.toContain('Describe the problem, constraints')
+    expect(promptFocusedPlain).toContain('Enter / ^R')
+
+    pane.handleInput('\u0013') // Ctrl+S -> wrapped status notice shows full filename at 60 cols
+    const savedAt60 = pane
+      .render(60)
+      .map((line) => stripTerminalSequences(line).trim())
+      .join('')
+    expect(savedAt60).toContain('.sprawl/config.json')
+
+    // Mouse click in right settings column (wide 140) on row y=2 (index 0: Branch factor) switches focus without stealing TuiAltScreen focus
+    pane.render(140)
+    const clickSettings = pane.handleMouse({
+      type: 'press',
+      button: 'left',
+      x: 80,
+      y: 2,
+      screenX: 80,
+      screenY: 5,
+      width: 140,
+      height: 30,
+      shift: false,
+      alt: false,
+      ctrl: false,
+      clickCount: 1,
+    })
+    expect(clickSettings?.handled).toBe(true)
+    expect(clickSettings?.focus).toBeUndefined()
+    expect(pane.getFocusZone()).toBe('settings')
+    const settingsFocusedPlain = stripTerminalSequences(pane.render(140).join('\n'))
+    expect(settingsFocusedPlain).not.toContain('Enter / ^R')
+    expect(settingsFocusedPlain).toContain('^R')
+
+    // Opening a submenu (Branch factor) and clicking the prompt column dismisses the submenu cleanly (no ghost-submenu trap)
+    pane.handleInput('\r')
+    expect(pane.hasActiveSubmenu()).toBe(true)
+    const clickPrompt = pane.handleMouse({
+      type: 'press',
+      button: 'left',
+      x: 10,
+      y: 2,
+      screenX: 10,
+      screenY: 5,
+      width: 140,
+      height: 30,
+      shift: false,
+      alt: false,
+      ctrl: false,
+      clickCount: 1,
+    })
+    expect(clickPrompt?.handled).toBe(true)
+    expect(clickPrompt?.focus).toBeUndefined()
+    expect(pane.getFocusZone()).toBe('prompt')
+    expect(pane.hasActiveSubmenu()).toBe(false)
+
+    // Wide-mode click on prompt editor narrows event.width to leftWidth (60 at container width 140) and never steals focus
+    const clickPromptCursor = pane.handleMouse({
+      type: 'click',
+      button: 'left',
+      x: 5,
+      y: 2,
+      screenX: 5,
+      screenY: 5,
+      width: 140,
+      height: 30,
+      shift: false,
+      alt: false,
+      ctrl: false,
+      clickCount: 1,
+    })
+    expect(clickPromptCursor?.handled).toBe(true)
+    expect(clickPromptCursor?.focus).toBeUndefined()
+  })
+
+  it('disables Launch and Save Defaults, strips FILTRATION, and notifies onStateChanged while inline or harness-pool submenus are open', () => {
+    const terminal = new VirtualTerminal({ columns: 140, rows: 36 })
+    const tui = new TuiAltScreen(terminal, false, undefined, { mouse: false })
+    const theme = createExposureTheme({ color: 'truecolor' })
+    const { r, g, b } = colorToRgb(theme.colors.FILTRATION)
+    const filtrationRgb = `${String(r)};${String(g)};${String(b)}`
+
+    let stateChanges = 0
+    let launchCalls = 0
+    let saveCalls = 0
+    const pane = new RunConfiguratorPane(tui, makeDraft(), theme, {
+      onLaunch: () => {
+        launchCalls += 1
+      },
+      onSaveDefaults: () => {
+        saveCalls += 1
+        return '/tmp/.sprawl/config.json'
+      },
+      onStateChanged: () => {
+        stateChanges += 1
+      },
+    })
+    pane.focused = true
+    pane.setPromptText('Investigate deadlock')
+    pane.handleInput('\t') // focus settings
+    expect(pane.canLaunch()).toBe(true)
+    expect(pane.canSaveDefaults()).toBe(true)
+
+    const getPromptActionCell = (): string => {
+      const lines = pane.render(140)
+      const actionLine = lines.find((line) => stripTerminalSequences(line).includes('Launch Run'))
+      expect(actionLine).toBeDefined()
+      return (actionLine ?? '').split('│')[0] ?? ''
+    }
+
+    // Submenu closed: prompt-column action row uses FILTRATION on both Launch and Save
+    expect(getPromptActionCell()).toContain(filtrationRgb)
+    expect(stripTerminalSequences(pane.render(140).join('\n'))).toContain('[Tab] Switch pane')
+
+    // 1. Open inline submenu (Branch factor, index 0)
+    const changesBeforeInline = stateChanges
+    pane.handleInput('\r')
+    expect(pane.hasActiveSubmenu()).toBe(true)
+    expect(pane.canLaunch()).toBe(false)
+    expect(pane.canSaveDefaults()).toBe(false)
+    expect(stateChanges).toBeGreaterThan(changesBeforeInline)
+    expect(getPromptActionCell()).not.toContain(filtrationRgb)
+    expect(stripTerminalSequences(pane.render(140).join('\n'))).toContain('[Esc] Back')
+
+    // Ctrl+R and Ctrl+S must be inert while submenu is open
+    pane.handleInput('\u0012')
+    pane.handleInput('\u0013')
+    expect(launchCalls).toBe(0)
+    expect(saveCalls).toBe(0)
+
+    // Close inline submenu -> restores Launch/Save availability and notifies onStateChanged
+    const changesBeforeInlineClose = stateChanges
+    pane.handleInput('\u001b')
+    expect(pane.hasActiveSubmenu()).toBe(false)
+    expect(pane.canLaunch()).toBe(true)
+    expect(pane.canSaveDefaults()).toBe(true)
+    expect(stateChanges).toBeGreaterThan(changesBeforeInlineClose)
+    expect(getPromptActionCell()).toContain(filtrationRgb)
+
+    // 2. Open Harness pool submenu (index 6: down x6)
+    for (let i = 0; i < 6; i += 1) {
+      pane.handleInput('\u001b[B')
+    }
+    const changesBeforePool = stateChanges
+    pane.handleInput('\r')
+    expect(pane.hasActiveSubmenu()).toBe(true)
+    expect(pane.canLaunch()).toBe(false)
+    expect(pane.canSaveDefaults()).toBe(false)
+    expect(stateChanges).toBeGreaterThan(changesBeforePool)
+    expect(getPromptActionCell()).not.toContain(filtrationRgb)
+
+    // Close Harness pool submenu -> restores Launch/Save availability and notifies onStateChanged
+    const changesBeforePoolClose = stateChanges
+    pane.handleInput('\u001b')
+    expect(pane.hasActiveSubmenu()).toBe(false)
+    expect(pane.canLaunch()).toBe(true)
+    expect(pane.canSaveDefaults()).toBe(true)
+    expect(stateChanges).toBeGreaterThan(changesBeforePoolClose)
+    expect(getPromptActionCell()).toContain(filtrationRgb)
+  })
 })

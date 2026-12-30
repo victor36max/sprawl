@@ -1020,4 +1020,270 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
       app.stop(false)
     }
   })
+
+  it('supports Shift+Tab backward tab cycling in wide/medium mode, auto-closes stale docks on state transition, syncs open Settings overlay, and resizes cleanly', () => {
+    const terminal = new VirtualTerminal({ columns: 140, rows: 28 })
+    const initial = createRunningState({
+      settings: {
+        workspaceMode: 'worktree',
+        sandbox: false,
+        activePoolNames: ['agy', 'pi'],
+        defaultSaveScope: 'project',
+      },
+    })
+    const app = new ExposureRecordTui({
+      state: initial,
+      terminal,
+      themeOptions: { color: 'truecolor' },
+    })
+
+    app.start()
+    terminal.clearWrites()
+
+    // Tab forward (findings -> dead-ends) and Shift+Tab backward (dead-ends -> findings -> channel) in wide mode
+    expect(app.getActiveTab()).toBe('findings')
+    terminal.sendInput('\t')
+    expect(app.getActiveTab()).toBe('dead-ends')
+    terminal.sendInput('\u001b[Z')
+    expect(app.getActiveTab()).toBe('findings')
+    terminal.sendInput('\u001b[Z')
+    expect(app.getActiveTab()).toBe('channel')
+
+    // Open Prune confirm on a1.2, then transition a1.2 to pruned -> PruneConfirmBar auto-closes and restores nav focus
+    app.selectAgent('a1.2')
+    terminal.sendInput('p')
+    expect(app.isPruneConfirmOpen()).toBe(true)
+    app.updateState({
+      ...initial,
+      agents: initial.agents.map((agent) =>
+        agent.id === 'a1.2' ? { ...agent, status: 'pruned' } : agent,
+      ),
+    })
+    expect(app.isPruneConfirmOpen()).toBe(false)
+
+    // Open Settings overlay and update live guardrails (zero \x1b[2J on differential redraws)
+    terminal.sendInput('c')
+    expect(app.isSettingsOverlayOpen()).toBe(true)
+    app.updateState({ ...initial, maxConcurrent: 9, maxAgents: 30 })
+    app.tui.renderNow()
+    expect(terminal.getCombinedOutput()).not.toContain('\u001b[2J')
+
+    // Resize cleanly across 90 -> 60 -> 140 cols while overlay stays open
+    for (const cols of [90, 60, 140]) {
+      terminal.resize(cols, 28)
+      app.tui.renderNow()
+      const screen = app.tui.getScreenLines()
+      for (const line of screen) {
+        expect(visibleWidth(line)).toBeLessThanOrEqual(cols)
+      }
+      const plain = stripTerminalSequences(screen.join('\n'))
+      expect(plain).toContain('SETTINGS')
+      expect(plain).toContain('9')
+    }
+    terminal.clearWrites()
+    terminal.sendInput('\u001b')
+    expect(app.isSettingsOverlayOpen()).toBe(false)
+
+    // Open Steer dock, then complete the run -> SteerDock auto-closes cleanly without \x1b[2J
+    terminal.sendInput('s')
+    expect(app.isSteerOpen()).toBe(true)
+    app.updateState({ ...initial, status: 'completed' })
+    app.tui.renderNow()
+    expect(app.isSteerOpen()).toBe(false)
+    expect(terminal.getCombinedOutput()).not.toContain('\u001b[2J')
+    app.stop(false)
+  })
+
+  it('cleans up divider height, pendingGateSteerProposalId, and overlays across overlapping transitions and readOnly/terminal updates', () => {
+    const terminal = new VirtualTerminal({ columns: 120, rows: 28 })
+    const steered: Array<{ target: SteerTarget; message: string }> = []
+    const gateSteered: Array<{ id: string; feedback: string }> = []
+
+    const gateProposal = {
+      proposalId: 'p4',
+      agentId: 'a1.2',
+      harness: 'agy',
+      summary: 'Warp-aligned KV gather passed Critic',
+      deltaLabel: '+33.6%',
+      criticVerdict: 'approved' as const,
+      criticNotes: 'Verified clean.',
+      diffStats: { filesChanged: 2, insertions: 84, deletions: 12, files: ['src/kv.cu'] },
+    }
+    const baseSettings = {
+      workspaceMode: 'worktree' as const,
+      sandbox: false,
+      activePoolNames: ['agy', 'pi'],
+      defaultSaveScope: 'project' as const,
+    }
+    const gateState = createRunningState({
+      status: 'paused_human',
+      pendingGate: gateProposal,
+      settings: baseSettings,
+    })
+
+    const app = new ExposureRecordTui({
+      state: gateState,
+      terminal,
+      themeOptions: { color: 'none' },
+      actions: {
+        onSteer: (target, message) => {
+          steered.push({ target, message })
+        },
+        onSteerGate: (id, feedback) => {
+          gateSteered.push({ id, feedback })
+        },
+      },
+    })
+
+    const countDividerRows = (): number => {
+      app.tui.renderNow()
+      const screen = app.tui.getScreenLines().map(stripTerminalSequences)
+      // Workspace sits between TopZoneStrip + UrgencyBand (rows 0..1) and bottom rail (last row)
+      return screen.slice(2, -1).filter((line) => line.includes('│')).length
+    }
+
+    app.start()
+    const fullDividerRows = countDividerRows()
+    expect(fullDividerRows).toBe(25)
+
+    // 1. Open gate steer via s -> workspace shrinks by 3 rows for SteerDock
+    terminal.sendInput('s')
+    expect(app.isSteerOpen()).toBe(true)
+    const dockedDividerRows = countDividerRows()
+    expect(dockedDividerRows).toBe(fullDividerRows - 3)
+
+    // 2. Open Prune confirm while gate steer is open -> SteerDock closes, divider regains 3 rows, pendingGateSteerProposalId clears
+    app.openPruneConfirm()
+    expect(app.isSteerOpen()).toBe(false)
+    expect(app.isPruneConfirmOpen()).toBe(true)
+    expect(countDividerRows()).toBe(fullDividerRows)
+
+    // Cancel prune, then open normal non-gate steer -> submitting must route to onSteer (not stale onSteerGate)
+    terminal.sendInput('n')
+    expect(app.isPruneConfirmOpen()).toBe(false)
+    app.openSteer('global')
+    for (const ch of 'normal steer') {
+      terminal.sendInput(ch)
+    }
+    terminal.sendInput('\r')
+    expect(steered).toEqual([{ target: { scope: 'global' }, message: 'normal steer' }])
+    expect(gateSteered).toEqual([])
+
+    // 3. Reopen gate steer -> openGateOverlay closes SteerDock and invalidates divider height
+    terminal.sendInput('s')
+    expect(app.isSteerOpen()).toBe(true)
+    expect(countDividerRows()).toBe(fullDividerRows - 3)
+    app.openGateOverlay()
+    expect(app.isSteerOpen()).toBe(false)
+    expect(app.isGateOverlayOpen()).toBe(true)
+
+    // 4. openSettingsOverlay replaces gate overlay (no overlapping overlays)
+    app.openSettingsOverlay()
+    expect(app.isGateOverlayOpen()).toBe(false)
+    expect(app.isSettingsOverlayOpen()).toBe(true)
+
+    // 5. openGateOverlay replaces settings overlay (no overlapping overlays)
+    app.openGateOverlay()
+    expect(app.isSettingsOverlayOpen()).toBe(false)
+    expect(app.isGateOverlayOpen()).toBe(true)
+
+    // 6. readOnly transition closes open gate overlay even when pendingGate stays populated, restoring nav focus
+    terminal.clearWrites()
+    app.updateState({ ...gateState, readOnly: true })
+    app.tui.renderNow()
+    expect(app.isGateOverlayOpen()).toBe(false)
+    expect(countDividerRows()).toBe(fullDividerRows)
+    expect(terminal.getCombinedOutput()).not.toContain('\u001b[2J')
+
+    const beforeNav = app.getSelectedAgentId()
+    terminal.sendInput('k')
+    expect(app.getSelectedAgentId()).not.toBe(beforeNav)
+
+    // 7. Terminal run status also closes an open gate overlay even if pendingGate remains populated
+    app.updateState(gateState)
+    app.openGateOverlay()
+    expect(app.isGateOverlayOpen()).toBe(true)
+    app.updateState({ ...gateState, status: 'completed' })
+    expect(app.isGateOverlayOpen()).toBe(false)
+    app.stop(false)
+  })
+
+  it('closes stale gate steer dock and clears pendingGateSteerProposalId when pendingGate clears or changes while run remains steerable', () => {
+    const terminal = new VirtualTerminal({ columns: 120, rows: 28 })
+    const steered: Array<{ target: SteerTarget; message: string }> = []
+    const gateSteered: Array<{ id: string; feedback: string }> = []
+
+    const proposalP4 = {
+      proposalId: 'p4',
+      agentId: 'a1.2',
+      harness: 'agy',
+      summary: 'Candidate p4',
+      deltaLabel: '+33.6%',
+      criticVerdict: 'approved' as const,
+      criticNotes: 'Clean.',
+    }
+    const proposalP5 = {
+      proposalId: 'p5',
+      agentId: 'a1.2',
+      harness: 'pi',
+      summary: 'Candidate p5',
+      deltaLabel: '+41.2%',
+      criticVerdict: 'approved' as const,
+      criticNotes: 'Faster.',
+    }
+
+    const stateWithP4 = createRunningState({
+      status: 'running',
+      pendingGate: proposalP4,
+    })
+
+    const app = new ExposureRecordTui({
+      state: stateWithP4,
+      terminal,
+      themeOptions: { color: 'none' },
+      actions: {
+        onSteer: (target, message) => {
+          steered.push({ target, message })
+        },
+        onSteerGate: (id, feedback) => {
+          gateSteered.push({ id, feedback })
+        },
+      },
+    })
+
+    app.start()
+
+    // Case A: Gate steer opened for p4 -> pendingGate clears to null while run stays running (steerable)
+    terminal.sendInput('s')
+    expect(app.isSteerOpen()).toBe(true)
+    app.updateState({ ...stateWithP4, pendingGate: null })
+    expect(app.isSteerOpen()).toBe(false)
+
+    // Nav focus restored and opening a fresh steer routes to onSteer (never stale onSteerGate('p4', ...))
+    terminal.sendInput('s')
+    expect(app.isSteerOpen()).toBe(true)
+    for (const ch of 'fresh run steer') {
+      terminal.sendInput(ch)
+    }
+    terminal.sendInput('\r')
+    expect(steered).toEqual([{ target: { scope: 'global' }, message: 'fresh run steer' }])
+    expect(gateSteered).toEqual([])
+
+    // Case B: Gate steer opened for p4 -> pendingGate changes to p5 while run stays steerable
+    app.updateState(stateWithP4)
+    terminal.sendInput('s')
+    expect(app.isSteerOpen()).toBe(true)
+    app.updateState({ ...stateWithP4, pendingGate: proposalP5 })
+    expect(app.isSteerOpen()).toBe(false)
+
+    // Reopening steer via s now targets p5, never stale p4
+    terminal.sendInput('s')
+    expect(app.isSteerOpen()).toBe(true)
+    for (const ch of 'steer p5') {
+      terminal.sendInput(ch)
+    }
+    terminal.sendInput('\r')
+    expect(gateSteered).toEqual([{ id: 'p5', feedback: 'steer p5' }])
+    app.stop(false)
+  })
 })

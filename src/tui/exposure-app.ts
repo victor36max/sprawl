@@ -456,7 +456,7 @@ export class ExposureRecordTui {
       this.stopped = true
       this.closeGateOverlay()
       this.closeSettingsOverlay()
-      this.steerDock.close()
+      this.closeSteerDock()
       this.pruneConfirmBar.close()
       this.removeInputListener?.()
       this.removeInputListener = undefined
@@ -477,6 +477,15 @@ export class ExposureRecordTui {
     invokeCallback(this.actions.onPauseOrQuit?.(reason))
   }
 
+  private closeSteerDock(): void {
+    this.pendingGateSteerProposalId = undefined
+    if (!this.steerDock.isOpen()) {
+      return
+    }
+    this.steerDock.close()
+    this.divider.invalidate()
+  }
+
   updateState(nextState: ExposureState): void {
     this.state = nextState
 
@@ -493,8 +502,33 @@ export class ExposureRecordTui {
       this.markTabSeen(this.activeTab)
     }
 
-    if (!nextState.pendingGate && this.gateOverlayHandle) {
+    if (!canOpenGate(nextState) && this.gateOverlayHandle) {
       this.closeGateOverlay()
+    }
+    const staleGateSteer =
+      this.pendingGateSteerProposalId !== undefined &&
+      (!canOpenGate(nextState) ||
+        nextState.pendingGate?.proposalId !== this.pendingGateSteerProposalId)
+    if (this.steerDock.isOpen() && (!canSteerRun(nextState) || staleGateSteer)) {
+      this.closeSteerDock()
+      this.restoreNavFocus()
+    } else if (staleGateSteer) {
+      this.pendingGateSteerProposalId = undefined
+    }
+    const pendingPrune = this.pruneConfirmBar.getPending()
+    if (pendingPrune !== undefined) {
+      const pruneTarget = nextState.agents.find((agent) => agent.id === pendingPrune.agentId)
+      if (!canPruneAgent(nextState, pruneTarget)) {
+        this.pruneConfirmBar.close()
+        this.restoreNavFocus()
+      }
+    }
+    if (this.settingsOverlayComponent) {
+      if (nextState.readOnly === true) {
+        this.closeSettingsOverlay()
+      } else {
+        this.settingsOverlayComponent.setState(nextState)
+      }
     }
 
     this.syncComponents()
@@ -533,6 +567,8 @@ export class ExposureRecordTui {
     if (!canSteerRun(this.state)) {
       return
     }
+    this.closeGateOverlay()
+    this.closeSettingsOverlay()
     this.pruneConfirmBar.close()
     this.pendingGateSteerProposalId = gateProposalId
     this.steerDock.openFor(this.selectedAgentId, scope)
@@ -550,7 +586,9 @@ export class ExposureRecordTui {
     }
     const row = this.treePane.list.getRows().find((item) => item.agent.id === selected.id)
     const descendants = row?.descendantCount ?? 0
-    this.steerDock.close()
+    this.closeSteerDock()
+    this.closeGateOverlay()
+    this.closeSettingsOverlay()
     this.pruneConfirmBar.openFor(selected.id, descendants)
     this.tui.setFocus(this.pruneConfirmBar)
     if (this.started) {
@@ -568,7 +606,7 @@ export class ExposureRecordTui {
       return
     }
 
-    this.steerDock.close()
+    this.closeSteerDock()
     this.pruneConfirmBar.close()
     this.closeSettingsOverlay()
 
@@ -631,7 +669,7 @@ export class ExposureRecordTui {
       return
     }
 
-    this.steerDock.close()
+    this.closeSteerDock()
     this.pruneConfirmBar.close()
     this.closeGateOverlay()
 
@@ -768,6 +806,15 @@ export class ExposureRecordTui {
     }
   }
 
+  private cycleInspectorTab(direction: 1 | -1): void {
+    const tabs: readonly InspectorTab[] = ['channel', 'findings', 'dead-ends', 'stream']
+    const next = (tabs.indexOf(this.activeTab) + direction + tabs.length) % tabs.length
+    const tab = tabs[next]
+    if (tab) {
+      this.selectPane(tab)
+    }
+  }
+
   private handleNavigationInput(data: string): void {
     if (matchesKey(data, Key.down) || matchesKey(data, 'j')) {
       this.moveSelection(1)
@@ -781,18 +828,15 @@ export class ExposureRecordTui {
       if (this.terminal.columns < MEDIUM_BREAKPOINT) {
         this.cycleNarrowPane(1)
       } else {
-        const tabs: readonly InspectorTab[] = ['channel', 'findings', 'dead-ends', 'stream']
-        const next = (tabs.indexOf(this.activeTab) + 1) % tabs.length
-        const tab = tabs[next]
-        if (tab) {
-          this.selectPane(tab)
-        }
+        this.cycleInspectorTab(1)
       }
       return
     }
     if (matchesKey(data, Key.shift('tab'))) {
       if (this.terminal.columns < MEDIUM_BREAKPOINT) {
         this.cycleNarrowPane(-1)
+      } else {
+        this.cycleInspectorTab(-1)
       }
       return
     }

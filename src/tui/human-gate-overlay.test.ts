@@ -1,4 +1,4 @@
-import { stripTerminalSequences, visibleWidth } from '@earendil-works/pi-tui'
+import { colorToRgb, stripTerminalSequences, visibleWidth } from '@earendil-works/pi-tui'
 import { describe, expect, it } from 'vitest'
 import { HumanGateOverlayComponent } from './human-gate-overlay'
 import { createExposureTheme } from './theme'
@@ -123,12 +123,123 @@ describe('HumanGateOverlayComponent', () => {
         expect(actionLine54).toContain('[e] Expand')
       }
 
-      // Wider overlay (60 cols, innerWidth 56) shows full Accept & Promote even in NO_COLOR
-      const lines60 = overlay.render(60)
-      const actionLine60 = stripTerminalSequences(lines60[lines60.length - 2] ?? '')
-      expect(actionLine60).toContain('Accept & Promote')
-      expect(actionLine60).toContain('[Esc] Back')
+      // 90-col terminal (overlayWidth 72, innerWidth 68) keeps Accept & Promote AND [b] branch/patch visible in both truecolor and NO_COLOR
+      const lines72 = overlay.render(72)
+      for (const line of lines72) {
+        expect(visibleWidth(line)).toBeLessThanOrEqual(72)
+      }
+      const actionLine72 = stripTerminalSequences(lines72[lines72.length - 2] ?? '')
+      expect(actionLine72).toContain('Accept & Promote')
+      expect(actionLine72).toContain('Steer')
+      expect(actionLine72).toContain('Expand')
+      expect(actionLine72).toContain('branch')
+      expect(actionLine72).toContain('[Esc] Back')
+      if (color === 'none') {
+        expect(actionLine72).toContain('[b] branch')
+      }
+
+      // Mid-tight overlay (width 62, innerWidth 58) in NO_COLOR prefers compactActionsWithPromo over dropping [b]
+      const lines62 = overlay.render(62)
+      for (const line of lines62) {
+        expect(visibleWidth(line)).toBeLessThanOrEqual(62)
+      }
+      const actionLine62 = stripTerminalSequences(lines62[lines62.length - 2] ?? '')
+      expect(actionLine62).toContain('Accept')
+      expect(actionLine62).toContain('branch')
+      if (color === 'none') {
+        expect(actionLine62).toContain('[b] branch')
+      }
+
+      // Toggle b -> patch remains visible at 90-col overlay width in both truecolor and NO_COLOR
+      overlay.handleInput('b')
+      const toggled72 = stripTerminalSequences(overlay.render(72)[lines72.length - 2] ?? '')
+      expect(toggled72).toContain('patch')
+      if (color === 'none') {
+        expect(toggled72).toContain('[b] patch')
+      }
     }
+  })
+
+  it('preserves [b] branch/patch toggle on the footer divider at 60 cols (width 54) in NO_COLOR with 24-char run IDs in both non-scrolling and scrolling modes', () => {
+    const theme = createExposureTheme({ color: 'none' })
+    const fullRunId = 'run-20261230-171713-7325'
+
+    // 1. Non-scrolling overlay (no maxHeight cap) at 60-col terminal minWidth=54
+    const nonScrolling = new HumanGateOverlayComponent(
+      {
+        proposalId: 'p4',
+        agentId: 'a1.2',
+        harness: 'agy',
+        summary: 'Warp-aligned KV gather eliminates L2 bank conflicts.',
+        deltaLabel: '+33.6%',
+        criticVerdict: 'approved',
+        criticNotes: 'Verified clean.',
+        diffStats: { filesChanged: 2, insertions: 84, deletions: 12, files: ['src/kv.cu'] },
+      },
+      fullRunId,
+      'repo',
+      theme,
+      { onAccept: () => {}, onSteer: () => {}, onExpand: () => {}, onClose: () => {} },
+    )
+
+    const branchLines = nonScrolling.render(54)
+    for (const line of branchLines) {
+      expect(visibleWidth(line)).toBeLessThanOrEqual(54)
+    }
+    const branchFooterDivider = branchLines[branchLines.length - 3] ?? ''
+    const branchActionsRow = branchLines[branchLines.length - 2] ?? ''
+    expect(branchFooterDivider).toContain('[b] branch')
+    expect(branchActionsRow).toContain('[a] Accept')
+    expect(branchActionsRow).toContain('[s] Steer')
+    expect(branchActionsRow).toContain('[e] Expand')
+    expect(branchActionsRow).toContain('[Esc] Back')
+
+    // Toggle to patch mode -> footer divider updates to [b] patch even when body path truncates
+    nonScrolling.handleInput('b')
+    const patchLines = nonScrolling.render(54)
+    for (const line of patchLines) {
+      expect(visibleWidth(line)).toBeLessThanOrEqual(54)
+    }
+    expect(patchLines[patchLines.length - 3] ?? '').toContain('[b] patch')
+
+    // 2. Scrolling overlay at width 54 preserves both [b] toggle and j/k scroll range on divider
+    const scrolling = new HumanGateOverlayComponent(
+      {
+        proposalId: 'p4',
+        agentId: 'a1.2',
+        harness: 'agy',
+        summary: 'Warp-aligned KV gather eliminates L2 bank conflicts.',
+        deltaLabel: '+33.6%',
+        criticVerdict: 'approved',
+        criticNotes: 'Verified clean.',
+        diffStats: {
+          filesChanged: 6,
+          insertions: 210,
+          deletions: 34,
+          files: ['src/a.ts', 'src/b.ts', 'src/c.ts', 'src/d.ts', 'src/e.ts', 'src/f.ts'],
+        },
+        keyFindings: ['Finding 1', 'Finding 2', 'Finding 3'],
+      },
+      fullRunId,
+      'repo',
+      theme,
+      { onAccept: () => {}, onSteer: () => {}, onExpand: () => {}, onClose: () => {} },
+      () => 14,
+    )
+
+    const scrollBranch = scrolling.render(54)
+    expect(scrollBranch.length).toBeLessThanOrEqual(14)
+    for (const line of scrollBranch) {
+      expect(visibleWidth(line)).toBeLessThanOrEqual(54)
+    }
+    const scrollDividerBranch = scrollBranch[scrollBranch.length - 3] ?? ''
+    expect(scrollDividerBranch).toContain('[b] branch')
+    expect(scrollDividerBranch).toContain('j/k 1-')
+
+    scrolling.handleInput('b')
+    const scrollPatch = scrolling.render(54)
+    expect(scrollPatch[scrollPatch.length - 3] ?? '').toContain('[b] patch')
+    expect(scrollPatch[scrollPatch.length - 3] ?? '').toContain('j/k 1-')
   })
 
   it('caches lines and pins header/footer actions within maxHeight with body scrolling', () => {
@@ -179,13 +290,24 @@ describe('HumanGateOverlayComponent', () => {
     }
 
     const plainFirst = first.map(stripTerminalSequences)
-    expect(plainFirst[0]).toContain('╭')
+    // Sharp 0px Exposure Record Z4 sheet framed by Z5 hairlines (zero rounded corners or FILTRATION border)
+    expect(plainFirst[0]).toMatch(/^─+$/)
+    expect(plainFirst[plainFirst.length - 1]).toMatch(/^─+$/)
+    expect(plainFirst.join('\n')).not.toContain('╭')
+    expect(plainFirst.join('\n')).not.toContain('╰')
+    const { r, g, b } = colorToRgb(theme.colors.FILTRATION)
+    const filtrationRgb = `${String(r)};${String(g)};${String(b)}`
+    expect(first[0]).not.toContain(filtrationRgb)
+    expect(first[first.length - 1]).not.toContain(filtrationRgb)
+    expect(first[1]).toContain(filtrationRgb)
+
     expect(plainFirst.join('\n')).toContain('FILTER · GATE')
     expect(plainFirst[plainFirst.length - 2]).toContain('Accept & Promote')
     expect(plainFirst[plainFirst.length - 2]).toContain('Steer')
     expect(plainFirst[plainFirst.length - 2]).toContain('Expand')
     expect(plainFirst[plainFirst.length - 2]).toContain('[Esc] Back')
-    expect(plainFirst[plainFirst.length - 1]).toContain('╰')
+    // Sticky promotion mode remains visible even when body is scrolled above the fold
+    expect(plainFirst.slice(-3).join('\n')).toContain('branch')
 
     // Scrolling updates scrollOffset and invalidates cache
     overlay.handleInput('j')
@@ -196,6 +318,34 @@ describe('HumanGateOverlayComponent', () => {
     expect(stripTerminalSequences(scrolled[scrolled.length - 2] ?? '')).toContain(
       'Accept & Promote',
     )
+
+    // Mouse wheel scrolls body and Home/End jump cleanly
+    const wheelDown = overlay.handleMouse({
+      type: 'wheel',
+      button: 'none',
+      wheelDelta: 1,
+      x: 5,
+      y: 5,
+      screenX: 5,
+      screenY: 5,
+      width: 72,
+      height: maxHeight,
+      shift: false,
+      alt: false,
+      ctrl: false,
+      clickCount: 0,
+    })
+    expect(wheelDown?.handled).toBe(true)
+    expect(overlay.getScrollOffset()).toBeGreaterThan(1)
+    overlay.handleInput('g')
+    expect(overlay.getScrollOffset()).toBe(0)
+    overlay.handleInput('G')
+    expect(overlay.getScrollOffset()).toBeGreaterThan(0)
+
+    // Toggling b updates sticky footer promotion mode to patch
+    overlay.handleInput('b')
+    const toggledPlain = overlay.render(72).map(stripTerminalSequences)
+    expect(toggledPlain.slice(-3).join('\n')).toContain('patch')
 
     // Explicit invalidate() forces fresh render
     overlay.invalidate()

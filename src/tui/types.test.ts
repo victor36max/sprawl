@@ -211,6 +211,25 @@ describe('types helpers', () => {
     expect(canExpandAgent(completedState, runningAgent)).toBe(false)
     expect(canAcceptBest(completedState)).toBe(false)
 
+    // Terminal run statuses disable canOpenGate even if pendingGate is populated
+    for (const terminalStatus of ['completed', 'failed', 'cancelled'] as const) {
+      expect(
+        canOpenGate(
+          makeBaseState({
+            status: terminalStatus,
+            pendingGate: {
+              proposalId: 'p1',
+              agentId: 'a1',
+              harness: 'agy',
+              summary: 'Ready',
+              criticVerdict: 'approved',
+              criticNotes: 'Ok',
+            },
+          }),
+        ),
+      ).toBe(false)
+    }
+
     // canAcceptBest requires numeric mode, leading agent, non-terminal status, and no open gate
     const leadingAgent: AgentNodeView = { ...runningAgent, isLeading: true }
     expect(canAcceptBest(makeBaseState({ verifyMode: 'numeric', agents: [leadingAgent] }))).toBe(

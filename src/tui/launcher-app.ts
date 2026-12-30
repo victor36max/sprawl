@@ -45,6 +45,8 @@ export interface ExposureLauncherOptions {
 
 interface LauncherBottomRailState {
   readonly activeTab: LauncherTab
+  readonly focusZone: ConfiguratorFocusZone
+  readonly hasActiveSubmenu: boolean
   readonly canLaunch: boolean
   readonly canSave: boolean
   readonly canResume: boolean
@@ -87,16 +89,16 @@ class LauncherTopStripComponent implements Component {
 
     let line: string
     if (breakpoint === 'narrow') {
-      const left = `${theme.style('SPRAWL', 'Z10', undefined, { bold: true })} ${theme.style('LAUNCHER', 'Z8')}`
-      const right = `${theme.style(modeLabel, 'Z9')} ${theme.style(`CLIs:${String(this.detectedCount)}`, 'Z10', undefined, { bold: true })}`
+      const left = ` ${theme.style('SPRAWL', 'Z10', undefined, { bold: true })} ${theme.style('LAUNCHER', 'Z8')}`
+      const right = `${theme.style(modeLabel, 'Z9')} ${theme.style(`CLIs:${String(this.detectedCount)}`, 'Z10', undefined, { bold: true })} `
       line = theme.alignLeftRight(left, right, safeWidth, 'Z2')
     } else if (breakpoint === 'medium') {
-      const left = `${theme.zoneSwatch()} ${theme.style('SPRAWL', 'Z10', undefined, { bold: true })} ${theme.style('·', 'Z6')} ${theme.style('LAUNCHER', 'Z10')}`
-      const right = `${theme.style(modeLabel, 'Z8')}  ${theme.style(`CLIs ${String(this.detectedCount)}`, 'Z10', undefined, { bold: true })}  ${theme.style(this.workspaceLabel, 'Z9')}`
+      const left = ` ${theme.zoneSwatch()} ${theme.style('SPRAWL', 'Z10', undefined, { bold: true })} ${theme.style('·', 'Z6')} ${theme.style('LAUNCHER', 'Z10')}`
+      const right = `${theme.style(modeLabel, 'Z8')}  ${theme.style(`CLIs ${String(this.detectedCount)}`, 'Z10', undefined, { bold: true })}  ${theme.style(this.workspaceLabel, 'Z9')} `
       line = theme.alignLeftRight(left, right, safeWidth, 'Z2')
     } else {
-      const left = `${theme.zoneSwatch()}  ${theme.style('SPRAWL', 'Z10', undefined, { bold: true })} ${theme.style('·', 'Z6')} ${theme.style('EXPOSURE RECORD LAUNCHER', 'Z10', undefined, { bold: true })}`
-      const right = `${theme.style('MODE', 'Z8')} ${theme.style(modeLabel, 'Z10', undefined, { bold: true })}   ${theme.style('HARNESSES', 'Z8')} ${theme.style(String(this.detectedCount), 'Z10', undefined, { bold: true })}   ${theme.style(this.workspaceLabel, 'Z9')}`
+      const left = ` ${theme.zoneSwatch()}  ${theme.style('SPRAWL', 'Z10', undefined, { bold: true })} ${theme.style('·', 'Z6')} ${theme.style('EXPOSURE RECORD LAUNCHER', 'Z10', undefined, { bold: true })}`
+      const right = `${theme.style('MODE', 'Z8')} ${theme.style(modeLabel, 'Z10', undefined, { bold: true })}   ${theme.style('HARNESSES', 'Z8')} ${theme.style(String(this.detectedCount), 'Z10', undefined, { bold: true })}   ${theme.style(this.workspaceLabel, 'Z9')} `
       line = theme.alignLeftRight(left, right, safeWidth, 'Z2')
     }
 
@@ -159,7 +161,7 @@ class LauncherTabBarComponent implements Component {
     ]
 
     const labelParts: string[] = [' ']
-    const underlineParts: string[] = [' ']
+    const underlineParts: string[] = [theme.style('─', 'Z5')]
     this.tabRanges = []
     let cursor = 1
 
@@ -215,6 +217,8 @@ class LauncherBottomRailComponent implements Component {
   update(nextState: LauncherBottomRailState): void {
     if (
       this.railState.activeTab === nextState.activeTab &&
+      this.railState.focusZone === nextState.focusZone &&
+      this.railState.hasActiveSubmenu === nextState.hasActiveSubmenu &&
       this.railState.canLaunch === nextState.canLaunch &&
       this.railState.canSave === nextState.canSave &&
       this.railState.canResume === nextState.canResume &&
@@ -243,22 +247,40 @@ class LauncherBottomRailComponent implements Component {
     const action = (key: string, label: string, enabled: boolean, primary = false): string =>
       `${theme.hotkey(key, enabled)} ${theme.style(label, enabled ? (primary ? 'Z10' : 'Z9') : 'Z7', undefined, { bold: enabled && primary })}`
 
+    const right = `${theme.style('^C', 'Z10', undefined, { bold: true })} ${theme.style('Quit', 'Z8')} `
+
     let left: string
     if (railState.activeTab === 'new-run') {
-      const items =
-        breakpoint === 'narrow'
-          ? [
-              action('^R', 'Run', railState.canLaunch, true),
-              action('^S', 'Save', railState.canSave),
-              `${theme.style('Tab', 'Z10', undefined, { bold: true })} ${theme.style('Focus', 'Z8')}`,
-            ]
-          : [
-              action('Enter/^R', 'Launch Run', railState.canLaunch, true),
-              action('^S', 'Save Defaults', railState.canSave),
-              `${theme.style('Tab', 'Z10', undefined, { bold: true })} ${theme.style('Prompt/Config', 'Z8')}`,
-              `${theme.style('Alt+2', 'Z10', undefined, { bold: true })} ${theme.style('Recent Runs', 'Z8')}`,
-            ]
-      left = ` ${items.join(sep)}`
+      const launchKey = railState.focusZone === 'prompt' ? 'Enter/^R' : '^R'
+      const navItem = railState.hasActiveSubmenu
+        ? `${theme.style('Esc', 'Z10', undefined, { bold: true })} ${theme.style('Back', 'Z8')}`
+        : `${theme.style('Tab', 'Z10', undefined, { bold: true })} ${theme.style(railState.focusZone === 'prompt' ? 'Config' : 'Prompt', 'Z8')}`
+      if (breakpoint === 'narrow') {
+        const items = [
+          action('^R', 'Run', railState.canLaunch, true),
+          action('^S', 'Save', railState.canSave),
+          navItem,
+        ]
+        left = ` ${items.join(sep)}`
+      } else {
+        const recentRunsItem = `${theme.style('Alt+2', 'Z10', undefined, { bold: true })} ${theme.style('Recent Runs', 'Z8')}`
+        const fullLeft = ` ${[
+          action(launchKey, 'Launch Run', railState.canLaunch, true),
+          action('^S', 'Save Defaults', railState.canSave),
+          navItem,
+          recentRunsItem,
+        ].join(sep)}`
+        if (visibleWidth(fullLeft) + visibleWidth(right) + 1 <= safeWidth) {
+          left = fullLeft
+        } else {
+          left = ` ${[
+            action(launchKey, 'Launch', railState.canLaunch, true),
+            action('^S', 'Save', railState.canSave),
+            navItem,
+            recentRunsItem,
+          ].join(sep)}`
+        }
+      }
     } else if (railState.canResume) {
       const items =
         breakpoint === 'narrow'
@@ -291,19 +313,14 @@ class LauncherBottomRailComponent implements Component {
       const items =
         breakpoint === 'narrow'
           ? [
-              action('Enter', 'Resume', false),
-              action('i', 'Inspect', false),
-              `${theme.style('1', 'Z10', undefined, { bold: true })} ${theme.style('New', 'Z8')}`,
+              `${theme.style('Enter/1', 'Z10', undefined, { bold: true })} ${theme.style('New Run', 'Z8')}`,
             ]
           : [
-              action('Enter', 'Resume', false),
-              action('i', 'Inspect', false),
-              `${theme.style('1', 'Z10', undefined, { bold: true })} ${theme.style('New Run', 'Z8')}`,
+              `${theme.style('Enter/1', 'Z10', undefined, { bold: true })} ${theme.style('New Run Configurator', 'Z8')}`,
             ]
       left = ` ${items.join(sep)}`
     }
 
-    const right = `${theme.style('^C', 'Z10', undefined, { bold: true })} ${theme.style('Quit', 'Z8')} `
     const line = theme.alignLeftRight(left, right, safeWidth, 'Z2')
     this.cachedWidth = safeWidth
     this.cachedLines = [line]
@@ -493,6 +510,8 @@ export class ExposureLauncherTui {
     const selectedRun = this.resumePicker.getSelectedRun()
     return {
       activeTab: this.activeTab,
+      focusZone: this.configurator.getFocusZone(),
+      hasActiveSubmenu: this.configurator.hasActiveSubmenu(),
       canLaunch: this.configurator.canLaunch(),
       canSave: this.configurator.canSaveDefaults(),
       canResume: selectedRun !== undefined && isResumableRunStatus(selectedRun.status),
@@ -526,6 +545,9 @@ export class ExposureLauncherTui {
     this.activeTab = tab
     this.tabBar.update(tab, this.recentCount)
     this.syncBottomRail()
+    if (this.started) {
+      this.tui.setFocus(this.inputRouter)
+    }
     this.configurator.focused = this.inputRouter.focused && tab === 'new-run'
     if (this.started) {
       this.tui.requestRender()

@@ -198,4 +198,51 @@ describe('LineageTreePane', () => {
       }
     }
   })
+
+  it('preserves full [harness] badges without mid-badge truncation at 60 and 50 cols', () => {
+    const theme = createExposureTheme({ color: 'none' })
+    const longHypState: ExposureState = {
+      ...makeTreeState(),
+      agents: [
+        {
+          id: 'a1',
+          parentId: null,
+          depth: 0,
+          hypothesis: 'Root block-table prefetch pipeline',
+          harness: 'agy',
+          status: 'sleeping',
+          ageLabel: '42m',
+        },
+        {
+          id: 'a1.2',
+          parentId: 'a1',
+          depth: 1,
+          hypothesis: 'Warp-aligned KV gather index optimization with vectorized loads',
+          harness: 'agy',
+          status: 'running',
+          isLeading: true,
+          deltaLabel: '+33.6%',
+          ageLabel: '21m',
+        },
+        {
+          id: 'a1.3',
+          parentId: 'a1',
+          depth: 1,
+          hypothesis: 'Static slab allocator pool for fixed sequence length shards',
+          harness: 'claude',
+          status: 'pruned',
+          ageLabel: '09m',
+        },
+      ],
+    }
+    const pane = new LineageTreePane(longHypState, 'a1.2', theme, { onSelectAgent: () => {} })
+    for (const width of [60, 50]) {
+      const rows = pane.list.render(width)
+      expect(rows[1]).toContain('[agy]')
+      expect(rows[2]).toContain('[claude]')
+      for (const row of rows) {
+        expect(visibleWidth(row)).toBeLessThanOrEqual(width)
+      }
+    }
+  })
 })

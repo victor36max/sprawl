@@ -155,4 +155,100 @@ describe('ResumePickerPane', () => {
       'run-20261230-failed',
     ])
   })
+
+  it('truncates long prompts with ellipsis at 60/90 cols, preserves full run ID & status at 60 cols, uses Exposure focus marker, and handles blank prompts', () => {
+    const edgeRuns: readonly RecentRunItem[] = [
+      {
+        id: 'run-20261230-8f3a9c12',
+        status: 'paused_human',
+        mode: 'repo',
+        workspaceMode: 'worktree',
+        prompt:
+          'Optimize KV cache gather kernel to eliminate L2 bank conflicts across 32k prefill batches while keeping numerical accuracy within 1e-6',
+        totalAgents: 9,
+        maxAgents: 20,
+        maxDepthReached: 2,
+        maxDepth: 3,
+        bestScore: 142.8,
+        verifyDirection: 'max',
+        updatedAt: '2026-12-30T16:00:00.000Z',
+        ageLabel: '14m',
+        reportPath: '/tmp/SPRAWL_REPORT.md',
+      },
+      {
+        id: 'run-20261230-blank',
+        status: 'completed',
+        mode: 'non-repo',
+        workspaceMode: 'sandbox',
+        prompt: '   \n\t  ',
+        totalAgents: 2,
+        maxAgents: 6,
+        maxDepthReached: 0,
+        maxDepth: 2,
+        bestScore: null,
+        verifyDirection: null,
+        updatedAt: '2026-12-30T15:00:00.000Z',
+        ageLabel: '1h',
+        reportPath: null,
+      },
+    ]
+
+    for (const color of ['truecolor', 'none'] as const) {
+      const theme = createExposureTheme({ color })
+      const picker = new ResumePickerPane(edgeRuns, theme, {
+        onResume: () => {},
+        onInspect: () => {},
+        onStartNewRun: () => {},
+      })
+
+      for (const width of [60, 90, 140]) {
+        const lines = picker.render(width)
+        const plainLines = lines.map(stripTerminalSequences)
+        const firstRow = plainLines[2] ?? ''
+        // Cohesive Exposure focus bar (▎ in truecolor, > in NO_COLOR), never raw →
+        expect(firstRow).not.toContain('→ ')
+        expect(firstRow.startsWith(color === 'none' ? '> ' : '▎ ')).toBe(true)
+        // Long prompt in row 0 ends cleanly with ellipsis instead of abrupt mid-word cut
+        expect(firstRow.trimEnd().endsWith('…')).toBe(true)
+        // Detail panel preserves full run ID and [paused_human] status even at 60 cols
+        const detailText = plainLines.slice(5).join('\n')
+        expect(detailText).toContain('run-20261230-8f3a9c12 [paused_human]')
+        for (const line of lines) {
+          expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+        }
+      }
+
+      // Move to blank-prompt run -> graceful fallback
+      picker.handleInput('j')
+      const blankPlain = stripTerminalSequences(picker.render(90).join('\n'))
+      expect(blankPlain).toContain('(no prompt recorded)')
+    }
+  })
+
+  it('handles mouse press on run rows without stealing TuiAltScreen focus', () => {
+    const theme = createExposureTheme({ color: 'truecolor' })
+    const picker = new ResumePickerPane(SAMPLE_RUNS, theme, {
+      onResume: () => {},
+      onInspect: () => {},
+      onStartNewRun: () => {},
+    })
+    picker.render(90)
+    const pressRes = picker.handleMouse({
+      type: 'press',
+      button: 'left',
+      x: 10,
+      y: 3, // header (0), divider (1), row 0 (2), row 1 (3)
+      screenX: 10,
+      screenY: 6,
+      width: 90,
+      height: 24,
+      shift: false,
+      alt: false,
+      ctrl: false,
+      clickCount: 1,
+    })
+    expect(pressRes?.handled).toBe(true)
+    expect(pressRes?.focus).toBeUndefined()
+    expect(picker.getSelectedRun()?.id).toBe('run-20261230-done')
+  })
 })

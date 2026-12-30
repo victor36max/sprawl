@@ -1,8 +1,11 @@
 import {
   type Component,
+  decodePrintableKey,
   Key,
   Markdown,
   matchesKey,
+  type TuiMouseEvent,
+  type TuiMouseEventResult,
   visibleWidth,
   wrapTextWithAnsi,
 } from '@earendil-works/pi-tui'
@@ -103,6 +106,18 @@ export class HumanGateOverlayComponent implements Component {
       this.scrollBy(-Math.max(1, this.lastVisibleBodyCount - 1))
       return
     }
+    if (matchesKey(data, Key.home) || matchesKey(data, 'g')) {
+      this.scrollBy(-this.lastBodyCount)
+      return
+    }
+    if (
+      matchesKey(data, Key.end) ||
+      matchesKey(data, Key.shift('g')) ||
+      (decodePrintableKey(data) ?? data) === 'G'
+    ) {
+      this.scrollBy(this.lastBodyCount)
+      return
+    }
     if (matchesKey(data, 'a')) {
       this.callbacks.onAccept(this.proposal.proposalId, this.promotionMode)
       return
@@ -116,6 +131,15 @@ export class HumanGateOverlayComponent implements Component {
     }
   }
 
+  handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+    if (event.type === 'wheel' && event.wheelDelta) {
+      const before = this.scrollOffset
+      this.scrollBy(event.wheelDelta < 0 ? -3 : 3)
+      return { handled: true, render: this.scrollOffset !== before }
+    }
+    return undefined
+  }
+
   invalidate(): void {
     this.cachedWidth = undefined
     this.cachedMaxHeight = undefined
@@ -123,6 +147,44 @@ export class HumanGateOverlayComponent implements Component {
     this.cachedScrollOffset = undefined
     this.cachedLines = undefined
     this.summaryMarkdown.invalidate()
+  }
+
+  private buildActionsLine(
+    innerWidth: number,
+    canTogglePromo: boolean,
+    promoTag: string,
+  ): { readonly line: string; readonly includesPromo: boolean } {
+    const { theme } = this
+    const acceptFull = `${theme.hotkey('a', true)} ${theme.style('Accept & Promote', 'Z10', undefined, { bold: true })}`
+    const acceptCompact = `${theme.hotkey('a', true)} ${theme.style('Accept', 'Z10', undefined, { bold: true })}`
+    const steer = `${theme.hotkey('s', true)} ${theme.style('Steer', 'Z9')}`
+    const expand = `${theme.hotkey('e', true)} ${theme.style('Expand', 'Z9')}`
+    const back = theme.style('[Esc] Back', 'Z8')
+
+    const candidates: Array<{ readonly line: string; readonly includesPromo: boolean }> = []
+    if (canTogglePromo) {
+      const promoFull = `${theme.hotkey('b', true)} ${theme.style(`Mode:${promoTag}`, 'Z9')}`
+      const promoCompact = `${theme.hotkey('b', true)} ${theme.style(promoTag, 'Z9')}`
+      candidates.push(
+        { line: [acceptFull, steer, expand, promoFull, back].join('  '), includesPromo: true },
+        { line: [acceptFull, steer, expand, promoCompact, back].join('  '), includesPromo: true },
+        {
+          line: [acceptCompact, steer, expand, promoCompact, back].join('  '),
+          includesPromo: true,
+        },
+      )
+    }
+    candidates.push(
+      { line: [acceptFull, steer, expand, back].join('  '), includesPromo: false },
+      { line: [acceptCompact, steer, expand, back].join('  '), includesPromo: false },
+    )
+
+    for (const candidate of candidates) {
+      if (visibleWidth(candidate.line) <= innerWidth) {
+        return candidate
+      }
+    }
+    return candidates[candidates.length - 1] ?? { line: '', includesPromo: false }
   }
 
   render(width: number): readonly string[] {
@@ -145,20 +207,13 @@ export class HumanGateOverlayComponent implements Component {
     const proseWidth = Math.min(PROSE_MAX_MEASURE, innerWidth)
     const { theme, proposal } = this
 
-    const frameTop = theme.paintLine(
-      theme.style(`╭${'─'.repeat(Math.max(0, safeWidth - 2))}╮`, 'FILTRATION'),
-      safeWidth,
-      'Z4',
-    )
-    const frameBottom = theme.paintLine(
-      theme.style(`╰${'─'.repeat(Math.max(0, safeWidth - 2))}╯`, 'FILTRATION'),
-      safeWidth,
-      'Z4',
-    )
+    // Sharp 0px Exposure Record Z4 sheet framed by single Z5 hairline rules (zero FILTRATION on chrome).
+    const frameTop = theme.paintLine(theme.style('─'.repeat(safeWidth), 'Z5'), safeWidth, 'Z4')
+    const frameBottom = frameTop
     const frameRow = (content: string): string =>
       framed
         ? theme.paintLine(
-            `${theme.style('│', 'FILTRATION')} ${theme.paintLine(content, innerWidth, 'Z4')} ${theme.style('│', 'FILTRATION')}`,
+            `${theme.style('│', 'Z5')} ${theme.paintLine(content, innerWidth, 'Z4')} ${theme.style('│', 'Z5')}`,
             safeWidth,
             'Z4',
           )
@@ -237,21 +292,27 @@ export class HumanGateOverlayComponent implements Component {
       bodyLines.push(frameRow(''))
     }
 
-    const fullActionsLine = [
-      `${theme.hotkey('a', true)} ${theme.style('Accept & Promote', 'Z10', undefined, { bold: true })}`,
-      `${theme.hotkey('s', true)} ${theme.style('Steer', 'Z9')}`,
-      `${theme.hotkey('e', true)} ${theme.style('Expand', 'Z9')}`,
-      theme.style('[Esc] Back', 'Z8'),
-    ].join('  ')
-    const compactActionsLine = [
-      `${theme.hotkey('a', true)} ${theme.style('Accept', 'Z10', undefined, { bold: true })}`,
-      `${theme.hotkey('s', true)} ${theme.style('Steer', 'Z9')}`,
-      `${theme.hotkey('e', true)} ${theme.style('Expand', 'Z9')}`,
-      theme.style('[Esc] Back', 'Z8'),
-    ].join('  ')
-    const actionsLine =
-      visibleWidth(fullActionsLine) <= innerWidth ? fullActionsLine : compactActionsLine
+    const canTogglePromo = this.mode === 'repo' && proposal.diffStats !== undefined
+    const promoTag = this.promotionMode === 'branch' ? 'branch' : 'patch'
+    const { line: actionsLine, includesPromo } = this.buildActionsLine(
+      innerWidth,
+      canTogglePromo,
+      promoTag,
+    )
     const actionsRow = frameRow(actionsLine)
+    const promoHint =
+      canTogglePromo && !includesPromo
+        ? `${theme.hotkey('b', true)} ${theme.style(promoTag, 'Z9')}`
+        : ''
+    const buildFooterDivider = (rightHint: string): string => {
+      if (rightHint.length === 0) {
+        return dividerRow
+      }
+      const ruleLen = Math.max(1, innerWidth - visibleWidth(rightHint) - 2)
+      return frameRow(
+        theme.alignLeftRight(theme.style('─'.repeat(ruleLen), 'Z5'), rightHint, innerWidth, 'Z4'),
+      )
+    }
 
     const headerLines = framed ? [frameTop, headerRow, dividerRow] : [headerRow]
     const footerChromeCount = framed ? 3 : 1
@@ -272,18 +333,14 @@ export class HumanGateOverlayComponent implements Component {
         if (framed) {
           const rangeStart = bodyLines.length === 0 ? 0 : this.scrollOffset + 1
           const rangeEnd = Math.min(bodyLines.length, this.scrollOffset + availableBody)
-          const scrollHint = theme.style(
-            `j/k scroll ${String(rangeStart)}-${String(rangeEnd)}/${String(bodyLines.length)}`,
+          const scrollRange = theme.style(
+            `j/k ${String(rangeStart)}-${String(rangeEnd)}/${String(bodyLines.length)}`,
             'Z8',
           )
-          const scrollDivider = frameRow(
-            theme.alignLeftRight(
-              theme.style('─'.repeat(Math.max(1, innerWidth - 22)), 'Z5'),
-              scrollHint,
-              innerWidth,
-              'Z4',
-            ),
-          )
+          const scrollHint = promoHint
+            ? `${promoHint}${theme.style(' · ', 'Z8')}${scrollRange}`
+            : scrollRange
+          const scrollDivider = buildFooterDivider(scrollHint)
           lines = [...headerLines, ...visibleBody, scrollDivider, actionsRow, frameBottom]
         } else {
           lines = [...headerLines, ...visibleBody, actionsRow]
@@ -306,7 +363,7 @@ export class HumanGateOverlayComponent implements Component {
     } else {
       this.scrollOffset = 0
       lines = framed
-        ? [...headerLines, ...bodyLines, dividerRow, actionsRow, frameBottom]
+        ? [...headerLines, ...bodyLines, buildFooterDivider(promoHint), actionsRow, frameBottom]
         : [...headerLines, ...bodyLines, actionsRow]
     }
 

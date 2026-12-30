@@ -6,6 +6,7 @@ import {
   type SettingItem,
   SettingsList,
   visibleWidth,
+  wrapTextWithAnsi,
 } from '@earendil-works/pi-tui'
 import {
   formatDurationMs,
@@ -26,7 +27,7 @@ import {
   invokeSaveDefaultsCallback,
 } from './settings-submenus'
 import type { ExposureTheme } from './theme'
-import type { ExposureState } from './types'
+import { type ExposureState, PROSE_MAX_MEASURE } from './types'
 
 export interface LiveSettingsState {
   readonly workspaceMode: WorkspaceModeOption
@@ -121,6 +122,10 @@ export class SettingsOverlayComponent implements Component, Focusable {
         isFocused: this.isFocused,
         onSubmenuChange: (submenu) => {
           this.activeSubmenu = submenu
+          if (submenu !== undefined) {
+            this.statusNotice = undefined
+            this.statusNoticeIsError = false
+          }
         },
         done,
         onAfterChange: () => {
@@ -232,7 +237,8 @@ export class SettingsOverlayComponent implements Component, Focusable {
       {
         id: 'saveScope',
         label: 'Defaults scope',
-        description: 'Target file used when saving defaults via [Ctrl+S].',
+        description:
+          'Target file for [Ctrl+S] Save Defaults: project (.sprawl/config.json) or user (~/.sprawl/config.json).',
         currentValue: CONFIG_SCOPE_LABELS[this.saveScope],
         values: [CONFIG_SCOPE_LABELS.project, CONFIG_SCOPE_LABELS.user],
       },
@@ -241,7 +247,7 @@ export class SettingsOverlayComponent implements Component, Focusable {
     this.settingsList = new SettingsList(
       items,
       6,
-      createExposureSettingsTheme(theme, () => this.isFocused),
+      createExposureSettingsTheme(theme, () => this.isFocused, { cancelHint: '[Esc] Close' }),
       (id, newValue) => {
         if (id === 'saveScope') {
           this.saveScope = newValue === CONFIG_SCOPE_LABELS.user ? 'user' : 'project'
@@ -252,6 +258,30 @@ export class SettingsOverlayComponent implements Component, Focusable {
         this.callbacks.onClose()
       },
     )
+  }
+
+  setState(nextState: ExposureState): void {
+    if (this.state === nextState) {
+      return
+    }
+    this.state = nextState
+    this.maxConcurrent = nextState.maxConcurrent
+    this.maxAgents = nextState.maxAgents
+    this.settingsList.updateValue('maxConcurrent', String(this.maxConcurrent))
+    this.settingsList.updateValue('maxAgents', String(this.maxAgents))
+    if (nextState.settings) {
+      this.maxTimeMs = nextState.settings.maxTimeMs
+      this.maxCost = nextState.settings.maxCost
+      this.settingsList.updateValue(
+        'maxTime',
+        this.maxTimeMs !== undefined ? formatDurationMs(this.maxTimeMs) : 'none',
+      )
+      this.settingsList.updateValue(
+        'maxCost',
+        this.maxCost !== undefined ? `$${String(this.maxCost)}` : 'none',
+      )
+    }
+    this.invalidate()
   }
 
   get focused(): boolean {
@@ -372,8 +402,6 @@ export class SettingsOverlayComponent implements Component, Focusable {
     const headerRow = sheetRow(theme.alignLeftRight(headerLeft, headerRight, innerWidth, 'Z4'))
     const dividerRow = sheetRow(theme.style('─'.repeat(innerWidth), 'Z5'))
 
-    const bodyLines: string[] = []
-
     // Compact read-only run summary
     const poolSummary =
       live && live.activePoolNames.length > 0 ? live.activePoolNames.join(', ') : 'default'
@@ -381,41 +409,83 @@ export class SettingsOverlayComponent implements Component, Focusable {
       state.verifyMode === 'open-ended'
         ? 'open-ended (Critic + Gate)'
         : `${state.verifyMode}${live?.verifyCmd ? `: ${live.verifyCmd}` : ''}`
-    bodyLines.push(
+    const fullSummaryLines: string[] = [
       sheetRow(
         `${theme.style('CONFIG', 'Z8')} · ${theme.style(`-n ${String(state.branchFactor)} · depth ${String(state.maxDepth)} · sandbox ${live?.sandbox ? 'on' : 'off'}`, 'Z9')}`,
       ),
-    )
-    bodyLines.push(
       sheetRow(
         `${theme.style('POOL', 'Z8')}   · ${theme.style(poolSummary, 'Z9')}${live?.criticProfileName ? theme.style(` · critic=${live.criticProfileName}`, 'Z8') : ''}`,
       ),
-    )
-    bodyLines.push(sheetRow(`${theme.style('VERIFY', 'Z8')} · ${theme.style(verifySummary, 'Z9')}`))
-    bodyLines.push(sheetRow(theme.style('─'.repeat(innerWidth), 'Z5')))
+      sheetRow(`${theme.style('VERIFY', 'Z8')} · ${theme.style(verifySummary, 'Z9')}`),
+      sheetRow(theme.style('─'.repeat(innerWidth), 'Z5')),
+    ]
+    const compactSummaryLines: string[] = [
+      sheetRow(
+        `${theme.style('CONFIG', 'Z8')} · ${theme.style(`-n ${String(state.branchFactor)} · d${String(state.maxDepth)} · ${poolSummary}`, 'Z9')}`,
+      ),
+      sheetRow(theme.style('─'.repeat(innerWidth), 'Z5')),
+    ]
 
     // SettingsList or active submenu
-    for (const row of this.settingsList.render(innerWidth)) {
-      bodyLines.push(sheetRow(row))
-    }
+    const listLines = this.settingsList.render(innerWidth).map((row) => sheetRow(row))
 
-    if (this.statusNotice !== undefined) {
+    // Sticky status notice (hidden while editing a submenu so submenu input never gets squeezed)
+    const noticeLines: string[] = []
+    if (this.activeSubmenu === undefined && this.statusNotice !== undefined) {
       const noticeToken = this.statusNoticeIsError ? 'FILTRATION' : 'Z10'
-      bodyLines.push(
-        sheetRow(theme.style(this.statusNotice, noticeToken, undefined, { bold: true })),
-      )
+      const noticeWidth = Math.max(1, Math.min(PROSE_MAX_MEASURE, innerWidth))
+      for (const wrapped of wrapTextWithAnsi(
+        theme.style(this.statusNotice, noticeToken, undefined, { bold: true }),
+        noticeWidth,
+      )) {
+        noticeLines.push(sheetRow(wrapped))
+      }
     }
 
-    const canSaveDefaults = this.callbacks.onSaveDefaults !== undefined
+    const submenuActive = this.activeSubmenu !== undefined
+    const canSaveDefaults = this.callbacks.onSaveDefaults !== undefined && !submenuActive
+    const footerHint = submenuActive ? '[Enter] Apply · [Esc] Back' : '[Enter] Edit · [Esc] Close'
     const footerActions = [
       `${theme.hotkey('^S', canSaveDefaults)} ${theme.style('Save Defaults', canSaveDefaults ? 'Z10' : 'Z7', undefined, { bold: canSaveDefaults })}`,
-      theme.style('[Enter] Edit · [Esc] Close', 'Z8'),
+      theme.style(footerHint, 'Z8'),
     ].join('  ')
     const footerRow = sheetRow(footerActions)
 
+    const chromeLines = padded ? 6 : 2
+    const availableForContent =
+      maxHeight !== undefined
+        ? Math.max(0, maxHeight - chromeLines - noticeLines.length)
+        : undefined
+
+    let bodyLines: string[]
+    if (
+      availableForContent !== undefined &&
+      fullSummaryLines.length + listLines.length > availableForContent
+    ) {
+      if (this.activeSubmenu !== undefined) {
+        // Prioritize the active submenu input, error, and hint over passive summary lines
+        bodyLines = listLines.slice(0, availableForContent)
+      } else if (compactSummaryLines.length + listLines.length <= availableForContent) {
+        bodyLines = [...compactSummaryLines, ...listLines]
+      } else {
+        bodyLines = [...compactSummaryLines, ...listLines].slice(0, availableForContent)
+      }
+    } else {
+      bodyLines = [...fullSummaryLines, ...listLines]
+    }
+
     const allLines = padded
-      ? [hairlineRule, headerRow, dividerRow, ...bodyLines, dividerRow, footerRow, hairlineRule]
-      : [headerRow, ...bodyLines, footerRow]
+      ? [
+          hairlineRule,
+          headerRow,
+          dividerRow,
+          ...bodyLines,
+          ...noticeLines,
+          dividerRow,
+          footerRow,
+          hairlineRule,
+        ]
+      : [headerRow, ...bodyLines, ...noticeLines, footerRow]
 
     const lines =
       maxHeight !== undefined && allLines.length > maxHeight
@@ -423,7 +493,8 @@ export class SettingsOverlayComponent implements Component, Focusable {
           ? [
               hairlineRule,
               headerRow,
-              ...bodyLines.slice(0, Math.max(0, maxHeight - 4)),
+              ...bodyLines.slice(0, Math.max(0, maxHeight - 4 - noticeLines.length)),
+              ...noticeLines.slice(0, Math.max(0, maxHeight - 4)),
               footerRow,
               hairlineRule,
             ]

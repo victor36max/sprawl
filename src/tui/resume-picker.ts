@@ -5,6 +5,7 @@ import {
   matchesKey,
   type SelectItem,
   SelectList,
+  truncateToWidth,
   type TuiMouseEvent,
   type TuiMouseEventResult,
   visibleWidth,
@@ -13,7 +14,7 @@ import {
 import { isResumableRunStatus, type RecentRunItem, resolveRunStatusHatch } from './launcher-types'
 import { createExposureSelectTheme } from './settings-submenus'
 import type { ExposureTheme } from './theme'
-import { PROSE_MAX_MEASURE } from './types'
+import { PROSE_MAX_MEASURE, resolveViewportBreakpoint } from './types'
 
 export interface ResumePickerCallbacks {
   readonly onResume: (run: RecentRunItem) => void
@@ -22,12 +23,17 @@ export interface ResumePickerCallbacks {
   readonly onSelectionChange?: (run: RecentRunItem | undefined) => void
 }
 
-function singleLineExcerpt(text: string, maxLen = 64): string {
+function normalizePromptText(text: string): string {
   const clean = text.replace(/\s+/g, ' ').trim()
-  if (clean.length <= maxLen) {
-    return clean
+  return clean.length > 0 ? clean : '(no prompt recorded)'
+}
+
+function fitDescriptionToWidth(metaPrefix: string, prompt: string, maxDescWidth: number): string {
+  const full = `${metaPrefix} · ${normalizePromptText(prompt)}`
+  if (maxDescWidth <= 0) {
+    return full
   }
-  return `${clean.slice(0, Math.max(1, maxLen - 1))}…`
+  return truncateToWidth(full, maxDescWidth, '…', false)
 }
 
 export class ResumePickerPane implements Component {
@@ -37,6 +43,7 @@ export class ResumePickerPane implements Component {
   private readonly callbacks: ResumePickerCallbacks
   private selectList: SelectList | undefined
   private selectedRun: RecentRunItem | undefined
+  private listBuiltForWidth: number | undefined
   private cachedWidth: number | undefined
   private cachedLines: readonly string[] | undefined
 
@@ -48,12 +55,12 @@ export class ResumePickerPane implements Component {
     this.runs = runs
     this.theme = theme
     this.callbacks = callbacks
-    this.rebuildList()
+    this.rebuildList(140)
   }
 
   setRuns(runs: readonly RecentRunItem[]): void {
     this.runs = runs
-    this.rebuildList()
+    this.rebuildList(this.listBuiltForWidth ?? 140)
     this.invalidate()
   }
 
@@ -61,31 +68,52 @@ export class ResumePickerPane implements Component {
     return this.selectedRun
   }
 
-  private rebuildList(): void {
+  private rebuildList(targetWidth: number): void {
+    this.listBuiltForWidth = targetWidth
     if (this.runs.length === 0) {
       this.selectList = undefined
       this.selectedRun = undefined
       return
     }
 
-    const items: SelectItem[] = this.runs.map((run) => {
+    const prevSelectedId = this.selectedRun?.id
+    const minPrimary = targetWidth < 80 ? 18 : 20
+    const maxPrimary = targetWidth < 80 ? 24 : 30
+    const rawLabels = this.runs.map((run) => {
       const hatch = this.theme.hatch(
         resolveRunStatusHatch(run.status),
         run.status === 'paused_human',
       )
+      return `${hatch} ${run.id}`
+    })
+    const widestPrimary = rawLabels.reduce((max, lbl) => Math.max(max, visibleWidth(lbl) + 2), 0)
+    const primaryColumnWidth = Math.max(minPrimary, Math.min(maxPrimary, widestPrimary))
+    // Match pi-tui SelectList remainingWidth = width - prefixWidth(2) - primaryColumnWidth - 2
+    const descBudget = Math.max(12, targetWidth - 4 - primaryColumnWidth)
+
+    const items: SelectItem[] = this.runs.map((run, idx) => {
       const scorePart = run.bestScore !== null ? ` · ★${String(run.bestScore)}` : ''
       const depthPart = `d${String(run.maxDepthReached)}/${String(run.maxDepth)}`
+      const metaPrefix = `${depthPart}${scorePart} · ${run.ageLabel}`
       return {
         value: run.id,
-        label: `${hatch} ${run.id}`,
-        description: `${depthPart}${scorePart} · ${run.ageLabel} · ${singleLineExcerpt(run.prompt, 56)}`,
+        label: rawLabels[idx] ?? run.id,
+        description: fitDescriptionToWidth(metaPrefix, run.prompt, descBudget),
       }
     })
 
     const list = new SelectList(items, 10, createExposureSelectTheme(this.theme), {
-      minPrimaryColumnWidth: 20,
-      maxPrimaryColumnWidth: 30,
+      minPrimaryColumnWidth: minPrimary,
+      maxPrimaryColumnWidth: maxPrimary,
+      truncatePrimary: ({ text, maxWidth }) => truncateToWidth(text, maxWidth, '…', false),
     })
+
+    if (prevSelectedId !== undefined) {
+      const prevIdx = this.runs.findIndex((run) => run.id === prevSelectedId)
+      if (prevIdx >= 0) {
+        list.setSelectedIndex(prevIdx)
+      }
+    }
 
     list.onSelectionChange = (item) => {
       this.selectedRun = this.runs.find((run) => run.id === item.value)
@@ -105,7 +133,10 @@ export class ResumePickerPane implements Component {
     }
 
     this.selectList = list
-    this.selectedRun = this.runs[0]
+    const selectedItem = list.getSelectedItem()
+    this.selectedRun =
+      (selectedItem ? this.runs.find((run) => run.id === selectedItem.value) : undefined) ??
+      this.runs[0]
   }
 
   handleInput(data: string): void {
@@ -153,8 +184,10 @@ export class ResumePickerPane implements Component {
     if (res) {
       this.syncSelectedFromList()
       this.invalidate()
+      const { focus, ...rest } = res
+      return focus ? { ...rest, handled: true } : rest
     }
-    return res
+    return undefined
   }
 
   private syncSelectedFromList(): void {
@@ -224,6 +257,10 @@ export class ResumePickerPane implements Component {
       return lines
     }
 
+    if (this.runs.length > 0 && this.listBuiltForWidth !== safeWidth) {
+      this.rebuildList(safeWidth)
+    }
+
     for (const row of this.selectList.render(safeWidth)) {
       lines.push(theme.paintLine(row, safeWidth, 'Z3'))
     }
@@ -238,21 +275,23 @@ export class ResumePickerPane implements Component {
         selected.status === 'paused_human',
       )
       const resumable = isResumableRunStatus(selected.status)
-      const metaRight = theme.style(
-        `${selected.mode}/${selected.workspaceMode} · agents ${String(selected.totalAgents)}/${String(selected.maxAgents)} · depth ${String(selected.maxDepthReached)}/${String(selected.maxDepth)}`,
-        'Z8',
-      )
-      lines.push(
-        theme.alignLeftRight(
-          ` ${hatch} ${theme.style(selected.id, 'Z10', undefined, { bold: true })} ${theme.style(`[${selected.status}]`, 'Z8')}`,
-          `${metaRight} `,
-          safeWidth,
-          'Z4',
-        ),
-      )
+      const titleLeft = ` ${hatch} ${theme.style(selected.id, 'Z10', undefined, { bold: true })} ${theme.style(`[${selected.status}]`, 'Z8')}`
+      const metaText = `${selected.mode}/${selected.workspaceMode} · agents ${String(selected.totalAgents)}/${String(selected.maxAgents)} · depth ${String(selected.maxDepthReached)}/${String(selected.maxDepth)}`
+
+      if (resolveViewportBreakpoint(safeWidth) === 'narrow') {
+        lines.push(theme.paintLine(titleLeft, safeWidth, 'Z4'))
+        lines.push(theme.paintLine(`  ${theme.style(metaText, 'Z8')}`, safeWidth, 'Z4'))
+      } else {
+        lines.push(
+          theme.alignLeftRight(titleLeft, `${theme.style(metaText, 'Z8')} `, safeWidth, 'Z4'),
+        )
+      }
 
       const proseWidth = Math.max(1, Math.min(PROSE_MAX_MEASURE, safeWidth - 4))
-      for (const wrapped of wrapTextWithAnsi(theme.style(selected.prompt, 'Z9'), proseWidth)) {
+      for (const wrapped of wrapTextWithAnsi(
+        theme.style(normalizePromptText(selected.prompt), 'Z9'),
+        proseWidth,
+      )) {
         lines.push(theme.paintLine(`  ${wrapped}`, safeWidth, 'Z4'))
       }
 
