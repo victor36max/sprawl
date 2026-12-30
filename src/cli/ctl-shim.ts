@@ -28,7 +28,7 @@ export interface DetectCompiledBinaryOptions {
 }
 
 export interface CtlInvocation {
-  readonly kind: 'compiled-self' | 'bun-script' | 'sibling-binary'
+  readonly kind: 'compiled-self' | 'bundled-script' | 'bun-script' | 'sibling-binary'
   readonly command: string
   readonly args: readonly string[]
 }
@@ -93,6 +93,19 @@ export function isCompiledSprawlBinary(options: DetectCompiledBinaryOptions = {}
   return !JS_RUNTIME_BASENAMES.has(execName) && existsSync(execPath)
 }
 
+function resolveSiblingBundledCtlPath(importMetaUrl?: string): string | null {
+  try {
+    const modulePath = fileURLToPath(importMetaUrl ?? import.meta.url)
+    if (!modulePath.endsWith('.js') && !modulePath.endsWith('.mjs')) {
+      return null
+    }
+    const siblingCtl = resolve(dirname(modulePath), 'ctl.js')
+    return existsSync(siblingCtl) ? siblingCtl : null
+  } catch {
+    return null
+  }
+}
+
 function resolveDefaultCtlScriptPath(cwd: string): string | null {
   try {
     const moduleDir = dirname(fileURLToPath(import.meta.url))
@@ -118,6 +131,15 @@ export function resolveCtlInvocation(options: ResolveCtlInvocationOptions = {}):
       kind: 'compiled-self',
       command: execPath,
       args: ['ctl'],
+    }
+  }
+
+  const siblingBundledCtl = resolveSiblingBundledCtlPath(options.importMetaUrl)
+  if (siblingBundledCtl !== null) {
+    return {
+      kind: 'bundled-script',
+      command: execPath,
+      args: [siblingBundledCtl],
     }
   }
 
