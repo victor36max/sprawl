@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import {
   assertSpawnDiversity,
   assignProfilesForChildren,
@@ -8,6 +8,7 @@ import {
 } from '@/mcp/diversity'
 import {
   McpToolError,
+  normalizeMcpToolError,
   postMessageInputSchema,
   proposeSolutionInputSchema,
   pruneBranchInputSchema,
@@ -28,7 +29,7 @@ import {
   type SprawlToolCallbacks,
   type ToolExecutionContext,
 } from '@/mcp/types'
-import type { SprawlStore } from '@/store/index'
+import { assertSafePathSegment, type SprawlStore } from '@/store/index'
 import {
   DEFAULT_CHANNEL_NAMES,
   StoreError,
@@ -64,7 +65,11 @@ function defaultChildWorkspacePath(store: SprawlStore, run: RunRecord, childId: 
       : store.runDir.sandboxPath(childId)
   }
   const bucket = run.mode === 'repo' ? 'worktrees' : 'sandboxes'
-  return join(run.rootPath, '.sprawl', 'runs', run.id, bucket, childId)
+  const safeChildId = assertSafePathSegment(childId, 'agentId')
+  if (store.dbPath !== ':memory:') {
+    return join(dirname(resolve(store.dbPath)), bucket, safeChildId)
+  }
+  return join(run.rootPath, '.sprawl', 'runs', run.id, bucket, safeChildId)
 }
 
 function formatZodIssueMessage(
@@ -114,10 +119,7 @@ function normalizeStoreError(error: unknown): McpToolError {
       { cause: error },
     )
   }
-  if (error instanceof Error) {
-    return new McpToolError('INTERNAL_ERROR', error.message, undefined, { cause: error })
-  }
-  return new McpToolError('INTERNAL_ERROR', String(error))
+  return normalizeMcpToolError(error)
 }
 
 function formatSenderLabel(agent: AgentRecord): string {
@@ -130,7 +132,7 @@ function formatPruneSummary(
   prunedAgents: readonly AgentRecord[],
   reason: string,
 ): string {
-  const prunedIds = prunedAgents.map((agent) => agent.id).join(', ') || target.id
+  const prunedIds = prunedAgents.map((agent) => agent.id).join(', ')
   return [
     `[Pruned Branch] ${target.id} (pruned by ${parent.id})`,
     `Hypothesis: ${target.hypothesis}`,
@@ -479,23 +481,28 @@ export class SprawlToolService {
         initialExistingChildren.length,
       )
 
-      // Allocate child IDs and workspaces prior to DB write transaction
+      // Allocate child IDs and workspaces prior to DB write transaction, rolling back created workspaces on failure
       const plannedChildren: Array<{
         readonly id: string
         readonly spec: SpawnChildrenToolInput['children'][number]
         readonly profile: HarnessPoolProfile
         readonly workspacePath: string
       }> = []
+      const createdWorkspaces: Array<{ readonly childId: string; readonly workspacePath: string }> =
+        []
 
-      for (let i = 0; i < input.children.length; i += 1) {
-        const spec = input.children[i]
-        const profile = assignedProfiles[i]
-        if (!spec || !profile) {
-          continue
-        }
-        const childId = this.childIdFactory(parentSnapshot, initialExistingChildren.length + i)
-        const workspacePath = this.callbacks.createChildWorkspace
-          ? await this.callbacks.createChildWorkspace({
+      let committed: SpawnChildrenToolResult
+      try {
+        for (let i = 0; i < input.children.length; i += 1) {
+          const spec = input.children[i]
+          const profile = assignedProfiles[i]
+          if (!spec || !profile) {
+            continue
+          }
+          const childId = this.childIdFactory(parentSnapshot, initialExistingChildren.length + i)
+          let workspacePath: string
+          if (this.callbacks.createChildWorkspace) {
+            workspacePath = await this.callbacks.createChildWorkspace({
               run,
               parent: parentSnapshot,
               childId,
@@ -503,88 +510,112 @@ export class SprawlToolService {
               spec,
               profile,
             })
-          : defaultChildWorkspacePath(this.store, run, childId)
+            createdWorkspaces.push({ childId, workspacePath })
+          } else {
+            workspacePath = defaultChildWorkspacePath(this.store, run, childId)
+          }
 
-        plannedChildren.push({
-          id: childId,
-          spec,
-          profile,
-          workspacePath,
-        })
-      }
-
-      // Atomically re-verify caps/diversity, create cohort channel & children, and sleep parent
-      const committed = this.store.transaction(() => {
-        const freshParent = this.store.getAgent(parentSnapshot.id)
-        if (!freshParent) {
-          throw new McpToolError('NOT_FOUND', `Agent "${parentSnapshot.id}" not found`)
-        }
-        this.assertAgentNotTerminal(freshParent, 'spawn_children')
-        if (freshParent.status !== 'running' && freshParent.status !== 'sleeping') {
-          throw new McpToolError(
-            'AGENT_NOT_ACTIVE',
-            `Agent "${freshParent.id}" must be running or sleeping to spawn children (current status: "${freshParent.status}")`,
-          )
-        }
-
-        const totalAgentsNow = this.store.countAgents(run.id)
-        const existingChildrenNow = this.store.getAgentChildren(freshParent.id)
-
-        const remainingAgentBudget = assertSpawnDiversity({
-          run,
-          parent: freshParent,
-          totalAgentsInRun: totalAgentsNow,
-          existingChildren: existingChildrenNow,
-          children: input.children,
-          ...(this.diversityThresholds ? { thresholds: this.diversityThresholds } : {}),
-        })
-
-        const scopedChannel =
-          this.findOwnedChildrenChannel(run.id, freshParent.id) ??
-          this.store.createScopedChannelForParent(run.id, freshParent.id)
-
-        const createdChildren: AgentRecord[] = []
-        for (const planned of plannedChildren) {
-          const created = this.store.createAgent({
-            id: planned.id,
-            runId: run.id,
-            parentId: freshParent.id,
-            depth: freshParent.depth + 1,
-            role: 'worker',
-            hypothesis: planned.spec.hypothesis.trim(),
-            angle: planned.spec.angle.trim(),
-            profileName: planned.profile.name,
-            harness: planned.profile.harness,
-            model: planned.profile.model ?? null,
-            status: 'queued',
-            workspacePath: planned.workspacePath,
-            scopedChannelId: scopedChannel.id,
+          plannedChildren.push({
+            id: childId,
+            spec,
+            profile,
+            workspacePath,
           })
-          createdChildren.push(created)
         }
 
-        const sleepingParent = this.store.transitionAgentStatus(freshParent.id, 'sleeping')
+        // Atomically re-verify caps/diversity, create cohort channel & children, and sleep parent
+        committed = this.store.transaction(() => {
+          const freshParent = this.store.getAgent(parentSnapshot.id)
+          if (!freshParent) {
+            throw new McpToolError('NOT_FOUND', `Agent "${parentSnapshot.id}" not found`)
+          }
+          this.assertAgentNotTerminal(freshParent, 'spawn_children')
+          if (freshParent.status !== 'running' && freshParent.status !== 'sleeping') {
+            throw new McpToolError(
+              'AGENT_NOT_ACTIVE',
+              `Agent "${freshParent.id}" must be running or sleeping to spawn children (current status: "${freshParent.status}")`,
+            )
+          }
 
-        this.store.appendEvent({
-          runId: run.id,
-          agentId: freshParent.id,
-          kind: 'children_spawned',
-          payload: {
-            parentId: freshParent.id,
-            scopedChannelId: scopedChannel.id,
-            depth: freshParent.depth + 1,
-            childIds: createdChildren.map((child) => child.id),
+          const totalAgentsNow = this.store.countAgents(run.id)
+          const existingChildrenNow = this.store.getAgentChildren(freshParent.id)
+
+          const remainingAgentBudget = assertSpawnDiversity({
+            run,
+            parent: freshParent,
+            totalAgentsInRun: totalAgentsNow,
+            existingChildren: existingChildrenNow,
+            children: input.children,
+            ...(this.diversityThresholds ? { thresholds: this.diversityThresholds } : {}),
+          })
+
+          const scopedChannel =
+            this.findOwnedChildrenChannel(run.id, freshParent.id) ??
+            this.store.createScopedChannelForParent(run.id, freshParent.id)
+
+          const createdChildren: AgentRecord[] = []
+          for (const planned of plannedChildren) {
+            const created = this.store.createAgent({
+              id: planned.id,
+              runId: run.id,
+              parentId: freshParent.id,
+              depth: freshParent.depth + 1,
+              role: 'worker',
+              hypothesis: planned.spec.hypothesis.trim(),
+              angle: planned.spec.angle.trim(),
+              profileName: planned.profile.name,
+              harness: planned.profile.harness,
+              model: planned.profile.model ?? null,
+              status: 'queued',
+              workspacePath: planned.workspacePath,
+              scopedChannelId: scopedChannel.id,
+            })
+            createdChildren.push(created)
+          }
+
+          const sleepingParent = this.store.transitionAgentStatus(freshParent.id, 'sleeping')
+
+          this.store.appendEvent({
+            runId: run.id,
+            agentId: freshParent.id,
+            kind: 'children_spawned',
+            payload: {
+              parentId: freshParent.id,
+              scopedChannelId: scopedChannel.id,
+              depth: freshParent.depth + 1,
+              childIds: createdChildren.map((child) => child.id),
+              remainingAgentBudget,
+            },
+          })
+
+          return {
+            parent: sleepingParent,
+            scopedChannel,
+            children: createdChildren,
             remainingAgentBudget,
-          },
+          }
         })
-
-        return {
-          parent: sleepingParent,
-          scopedChannel,
-          children: createdChildren,
-          remainingAgentBudget,
+      } catch (error) {
+        if (this.callbacks.cleanupChildWorkspace && createdWorkspaces.length > 0) {
+          for (let i = createdWorkspaces.length - 1; i >= 0; i -= 1) {
+            const entry = createdWorkspaces[i]
+            if (!entry) {
+              continue
+            }
+            try {
+              await this.callbacks.cleanupChildWorkspace({
+                run,
+                parent: parentSnapshot,
+                childId: entry.childId,
+                workspacePath: entry.workspacePath,
+              })
+            } catch {
+              // Best-effort rollback: preserve original spawn error and continue cleaning remaining workspaces.
+            }
+          }
         }
-      })
+        throw error
+      }
 
       await this.callbacks.onChildrenSpawned?.({
         runId: run.id,
@@ -629,8 +660,27 @@ export class SprawlToolService {
         )
       }
 
-      const { prunedAgents, deadEndsMessage } = this.store.transaction(() => {
-        const pruned = this.store.pruneAgentSubtree(parent.id, target.id)
+      const outcome = this.store.transaction(() => {
+        const freshTarget = this.store.getAgent(target.id)
+        if (!freshTarget) {
+          throw new McpToolError('NOT_FOUND', `Target child agent "${target.id}" not found`)
+        }
+
+        const pruned = this.store.pruneAgentSubtree(parent.id, freshTarget.id)
+        if (pruned.length === 0) {
+          if (freshTarget.status === 'pruned') {
+            return {
+              alreadyPruned: true as const,
+              prunedAgents: [] as AgentRecord[],
+              deadEndsMessage: null,
+            }
+          }
+          throw new McpToolError(
+            'AGENT_NOT_ACTIVE',
+            `Cannot prune branch "${freshTarget.id}": target is already in terminal status "${freshTarget.status}" and has no active descendants.`,
+            { targetAgentId: freshTarget.id, status: freshTarget.status },
+          )
+        }
 
         const deadEndsChannel = this.store.getChannelByName(run.id, DEFAULT_CHANNEL_NAMES.deadEnds)
         if (!deadEndsChannel) {
@@ -640,7 +690,7 @@ export class SprawlToolService {
           )
         }
 
-        const summary = formatPruneSummary(parent, target, pruned, input.reason)
+        const summary = formatPruneSummary(parent, freshTarget, pruned, input.reason)
         const posted = this.store.postChannelMessage({
           runId: run.id,
           channelId: deadEndsChannel.id,
@@ -650,7 +700,7 @@ export class SprawlToolService {
           metadata: {
             type: 'branch_pruned',
             parentAgentId: parent.id,
-            targetAgentId: target.id,
+            targetAgentId: freshTarget.id,
             prunedAgentIds: pruned.map((agent) => agent.id),
             reason: input.reason,
           },
@@ -665,34 +715,47 @@ export class SprawlToolService {
           kind: 'branch_pruned',
           payload: {
             parentAgentId: parent.id,
-            targetAgentId: target.id,
+            targetAgentId: freshTarget.id,
             prunedAgentIds: pruned.map((agent) => agent.id),
             reason: input.reason,
             deadEndsMessageId: posted.id,
           },
         })
 
-        return { prunedAgents: pruned, deadEndsMessage: posted }
+        return {
+          alreadyPruned: false as const,
+          prunedAgents: pruned,
+          deadEndsMessage: posted,
+        }
       })
 
-      const prunedIds = prunedAgents.map((agent) => agent.id)
-      if (prunedIds.length > 0) {
-        await this.callbacks.terminateAgentSubtree?.(prunedIds, input.reason)
+      if (outcome.alreadyPruned) {
+        return {
+          targetAgentId: target.id,
+          prunedAgents: [],
+          deadEndsMessage: null,
+          alreadyPruned: true,
+          reason: input.reason,
+        }
       }
+
+      const prunedIds = outcome.prunedAgents.map((agent) => agent.id)
+      await this.callbacks.terminateAgentSubtree?.(prunedIds, input.reason)
 
       await this.callbacks.onBranchPruned?.({
         runId: run.id,
         parentAgentId: parent.id,
         targetAgentId: target.id,
-        prunedAgents,
+        prunedAgents: outcome.prunedAgents,
         reason: input.reason,
-        deadEndsMessage,
+        deadEndsMessage: outcome.deadEndsMessage,
       })
 
       return {
         targetAgentId: target.id,
-        prunedAgents,
-        deadEndsMessage,
+        prunedAgents: outcome.prunedAgents,
+        deadEndsMessage: outcome.deadEndsMessage,
+        alreadyPruned: false,
         reason: input.reason,
       }
     } catch (error) {

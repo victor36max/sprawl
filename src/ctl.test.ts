@@ -17,7 +17,7 @@ const readJsonSchema = z.object({
 })
 const spawnJsonSchema = z.object({
   ok: z.boolean(),
-  children: z.array(z.object({ id: z.string() })),
+  children: z.array(z.object({ id: z.string(), workspacePath: z.string() })),
   remainingAgentBudget: z.number(),
 })
 const proposeJsonSchema = z.object({
@@ -83,7 +83,7 @@ describe('sprawl-ctl CLI fallback', () => {
         scopedChannelId: channels.rootScoped.id,
       })
 
-      return { dbPath: runDir.stateDbPath, run, a1, a2 }
+      return { dbPath: runDir.stateDbPath, runDir, run, a1, a2 }
     } finally {
       store.close()
     }
@@ -154,7 +154,7 @@ describe('sprawl-ctl CLI fallback', () => {
   })
 
   it('executes all 5 subcommands end-to-end in --json and text modes with watermark, diversity, and ownership guarantees', async () => {
-    const { dbPath, run, a1, a2 } = setupDbFixture()
+    const { dbPath, runDir, run, a1, a2 } = setupDbFixture()
     const envA1 = {
       SPRAWL_RUN_ID: run.id,
       SPRAWL_AGENT_ID: a1.id,
@@ -243,6 +243,9 @@ describe('sprawl-ctl CLI fallback', () => {
     expect(spawnedJson.ok).toBe(true)
     expect(spawnedJson.children).toHaveLength(2)
     expect(spawnedJson.remainingAgentBudget).toBe(2)
+    for (const child of spawnedJson.children) {
+      expect(child.workspacePath).toBe(runDir.sandboxPath(child.id))
+    }
 
     const childId = spawnedJson.children[0]!.id
 
@@ -264,6 +267,14 @@ describe('sprawl-ctl CLI fallback', () => {
     expect(goodPrune.exitCode).toBe(0)
     expect(goodPrune.stdout).toContain(`Pruned ${childId}`)
     expect(goodPrune.stdout).toContain('#dead-ends')
+
+    // Repeat prune-branch is idempotent and does not log a second #dead-ends entry
+    const repeatPrune = await runCtl(
+      ['prune-branch', '--child', childId, '--reason', 'Retry prune'],
+      { env: envA1 },
+    )
+    expect(repeatPrune.exitCode).toBe(0)
+    expect(repeatPrune.stdout).toContain(`Branch ${childId} was already pruned`)
 
     // 5. propose-solution with multi-value --artifacts
     const propose = await runCtl(

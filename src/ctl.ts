@@ -3,6 +3,7 @@ import { fileURLToPath } from 'node:url'
 import { z } from 'zod'
 import {
   McpToolError,
+  normalizeMcpToolError,
   POST_MESSAGE_CHANNEL_INPUT,
   SprawlToolService,
   spawnChildrenInputSchema,
@@ -280,6 +281,9 @@ function formatSuccessOutput(output: CtlCommandOutput, asJson: boolean): string 
     }
     case 'prune-branch': {
       const { result } = output
+      if (result.alreadyPruned || result.deadEndsMessage === null) {
+        return `Branch ${result.targetAgentId} was already pruned (0 active agents affected).\n`
+      }
       return `Pruned ${result.targetAgentId} (${String(result.prunedAgents.length)} agent(s) marked pruned); logged summary #${String(result.deadEndsMessage.id)} to #dead-ends.\n`
     }
     case 'propose-solution': {
@@ -294,10 +298,7 @@ function formatSuccessOutput(output: CtlCommandOutput, asJson: boolean): string 
 }
 
 function formatErrorResult(error: unknown, asJson: boolean): CtlResult {
-  const normalized =
-    error instanceof McpToolError
-      ? error
-      : new McpToolError('INTERNAL_ERROR', error instanceof Error ? error.message : String(error))
+  const normalized = normalizeMcpToolError(error)
 
   if (asJson) {
     return {

@@ -44,6 +44,8 @@ export interface DiversityThresholds {
   readonly hypothesisJaccardMax: number
   /** Reject two proposed children when their angle Jaccard overlap >= threshold. */
   readonly angleJaccardMax: number
+  /** Reject a child when its own hypothesis and angle are identical or near-duplicates (Jaccard overlap >= threshold). */
+  readonly selfHypothesisAngleJaccardMax: number
   /** Reject a child that is near-identical to its parent when combined Jaccard overlap >= threshold. */
   readonly parentCloneJaccardMax: number
 }
@@ -52,15 +54,20 @@ export const DEFAULT_DIVERSITY_THRESHOLDS: DiversityThresholds = {
   combinedJaccardMax: 0.65,
   hypothesisJaccardMax: 0.7,
   angleJaccardMax: 0.75,
+  selfHypothesisAngleJaccardMax: 0.75,
   parentCloneJaccardMax: 0.85,
 }
 
 export interface DiversityOverlapViolation {
-  readonly kind: 'sibling_overlap' | 'existing_child_overlap' | 'parent_clone'
+  readonly kind:
+    | 'sibling_overlap'
+    | 'existing_child_overlap'
+    | 'parent_clone'
+    | 'self_hypothesis_angle_overlap'
   readonly childIndex: number
   readonly otherIndex?: number
   readonly otherAgentId?: string
-  readonly field: 'combined' | 'hypothesis' | 'angle'
+  readonly field: 'combined' | 'hypothesis' | 'angle' | 'hypothesis_vs_angle'
   readonly similarity: number
   readonly threshold: number
 }
@@ -285,6 +292,25 @@ export function validateSpawnDiversity(input: DiversityValidationInput): Diversi
       continue
     }
 
+    const normSelfHyp = normalizeTextForSimilarity(childA.hypothesis)
+    const normSelfAngle = normalizeTextForSimilarity(childA.angle)
+    const selfSim =
+      normSelfHyp === normSelfAngle
+        ? 1
+        : jaccardSimilarity(
+            tokenizeForDiversity(childA.hypothesis),
+            tokenizeForDiversity(childA.angle),
+          )
+    if (selfSim >= thresholds.selfHypothesisAngleJaccardMax) {
+      violations.push({
+        kind: 'self_hypothesis_angle_overlap',
+        childIndex: i,
+        field: 'hypothesis_vs_angle',
+        similarity: Number(selfSim.toFixed(3)),
+        threshold: thresholds.selfHypothesisAngleJaccardMax,
+      })
+    }
+
     for (let j = i + 1; j < children.length; j += 1) {
       const childB = children[j]
       if (!childB) {
@@ -343,6 +369,8 @@ export function validateSpawnDiversity(input: DiversityValidationInput): Diversi
         detailSummary = `Child #${String(first.childIndex + 1)} duplicates existing child "${first.otherAgentId}" on ${first.field} (Jaccard similarity ${String(first.similarity)} >= ${String(first.threshold)}).`
       } else if (first.kind === 'parent_clone') {
         detailSummary = `Child #${String(first.childIndex + 1)} duplicates parent "${parent.id}" (Jaccard similarity ${String(first.similarity)} >= ${String(first.threshold)}).`
+      } else if (first.kind === 'self_hypothesis_angle_overlap') {
+        detailSummary = `Child #${String(first.childIndex + 1)} has identical or near-duplicate hypothesis and angle (Jaccard similarity ${String(first.similarity)} >= ${String(first.threshold)}).`
       }
     }
 
@@ -467,32 +495,62 @@ export function assignProfilesForChildren(
       : startOffset % pool.length
 
   const rotatedPool: HarnessPoolProfile[] = []
+  const seenProfileNames = new Set<string>()
   for (let i = 0; i < pool.length; i += 1) {
     const candidate = pool[(baseRotation + i) % pool.length]
-    if (candidate) {
+    if (candidate && !seenProfileNames.has(candidate.name)) {
+      seenProfileNames.add(candidate.name)
       rotatedPool.push(candidate)
     }
   }
 
-  let autoCursor = 0
-  return children.map((child) => {
-    if (child.profile !== undefined) {
-      const explicit = byName.get(child.profile)
-      if (!explicit) {
-        throw new McpToolError(
-          'INVALID_PROFILE',
-          `Unknown profile "${child.profile}". Available profiles in pool: ${pool.map((p) => p.name).join(', ')}.`,
-          {
-            requestedProfile: child.profile,
-            availableProfiles: pool.map((p) => p.name),
-          },
-        )
-      }
-      return explicit
-    }
+  const usageCounts = new Map<string, number>()
+  for (const profile of rotatedPool) {
+    usageCounts.set(profile.name, 0)
+  }
 
-    const assigned = rotatedPool[autoCursor % rotatedPool.length] ?? fallbackProfile
-    autoCursor += 1
-    return assigned
-  })
+  // First pass: validate and assign explicit overrides, pre-counting their usage so auto-assigned siblings still diversify.
+  const assigned: Array<HarnessPoolProfile | undefined> = Array.from(
+    { length: children.length },
+    () => undefined,
+  )
+  for (let i = 0; i < children.length; i += 1) {
+    const child = children[i]
+    if (!child || child.profile === undefined) {
+      continue
+    }
+    const explicit = byName.get(child.profile)
+    if (!explicit) {
+      throw new McpToolError(
+        'INVALID_PROFILE',
+        `Unknown profile "${child.profile}". Available profiles in pool: ${pool.map((p) => p.name).join(', ')}.`,
+        {
+          requestedProfile: child.profile,
+          availableProfiles: pool.map((p) => p.name),
+        },
+      )
+    }
+    assigned[i] = explicit
+    usageCounts.set(explicit.name, (usageCounts.get(explicit.name) ?? 0) + 1)
+  }
+
+  // Second pass: assign each remaining child the least-used profile in rotated pool order.
+  for (let i = 0; i < children.length; i += 1) {
+    if (assigned[i] !== undefined) {
+      continue
+    }
+    let chosen: HarnessPoolProfile = rotatedPool[0] ?? fallbackProfile
+    let minCount = Number.POSITIVE_INFINITY
+    for (const candidate of rotatedPool) {
+      const count = usageCounts.get(candidate.name) ?? 0
+      if (count < minCount) {
+        minCount = count
+        chosen = candidate
+      }
+    }
+    assigned[i] = chosen
+    usageCounts.set(chosen.name, (usageCounts.get(chosen.name) ?? 0) + 1)
+  }
+
+  return assigned.map((profile) => profile ?? fallbackProfile)
 }

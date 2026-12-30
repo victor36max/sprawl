@@ -3,6 +3,7 @@ import {
   LOGICAL_CHANNEL_NAMES,
   MCP_TOOL_NAMES,
   McpToolError,
+  normalizeMcpToolError,
   postMessageInputSchema,
   proposeSolutionInputSchema,
   pruneBranchInputSchema,
@@ -84,5 +85,16 @@ describe('mcp types and input schemas', () => {
       message: 'Budget reached',
       details: { remainingBudget: 1 },
     })
+
+    expect(normalizeMcpToolError(detailed)).toBe(detailed)
+    const wrapped = normalizeMcpToolError(cause)
+    expect(wrapped).toBeInstanceOf(McpToolError)
+    expect(wrapped.code).toBe('INTERNAL_ERROR')
+    expect(wrapped.message).toBe('boom')
+    expect(wrapped.cause).toBe(cause)
+
+    const stringified = normalizeMcpToolError('raw-error')
+    expect(stringified.code).toBe('INTERNAL_ERROR')
+    expect(stringified.message).toBe('raw-error')
   })
 })

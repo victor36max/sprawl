@@ -6,7 +6,7 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js'
 import { SprawlToolService } from '@/mcp/tool-service'
 import {
-  McpToolError,
+  normalizeMcpToolError,
   postMessageInputSchema,
   proposeSolutionInputSchema,
   pruneBranchInputSchema,
@@ -31,10 +31,7 @@ function successToolResult(payload: unknown): CallToolResult {
 }
 
 function errorToolResult(error: unknown): CallToolResult {
-  const normalized =
-    error instanceof McpToolError
-      ? error
-      : new McpToolError('INTERNAL_ERROR', error instanceof Error ? error.message : String(error))
+  const normalized = normalizeMcpToolError(error)
 
   return {
     isError: true,
@@ -300,7 +297,9 @@ export class LocalMcpServer implements AsyncDisposable {
   private httpServer: Server | null = null
   private boundHost: string | null = null
   private boundPort: number | null = null
+  private startPromise: Promise<this> | null = null
   private closePromise: Promise<void> | null = null
+  private closing = false
 
   constructor(options: LocalMcpServerOptions) {
     this.service = options.service
@@ -328,7 +327,8 @@ export class LocalMcpServer implements AsyncDisposable {
   }
 
   get baseUrl(): string {
-    return `http://${this.host}:${String(this.port)}`
+    const formattedHost = this.host.includes(':') ? `[${this.host}]` : this.host
+    return `http://${formattedHost}:${String(this.port)}`
   }
 
   getAgentEndpointUrl(agentId: string, runId?: string): string {
@@ -346,38 +346,63 @@ export class LocalMcpServer implements AsyncDisposable {
     if (this.httpServer !== null) {
       return this
     }
-
-    const server = createServer((req, res) => {
-      void this.handleHttpRequest(req, res)
-    })
-
-    await new Promise<void>((resolve, reject) => {
-      const onError = (error: Error) => {
-        server.off('listening', onListening)
-        reject(error)
-      }
-      const onListening = () => {
-        server.off('error', onError)
-        resolve()
-      }
-      server.once('error', onError)
-      server.once('listening', onListening)
-      server.listen(this.requestedPort, this.requestedHost)
-    })
-
-    const address = server.address()
-    if (!address || typeof address === 'string') {
-      await new Promise<void>((resolve) => {
-        server.close(() => resolve())
-      })
-      throw new Error('Failed to determine bound address for LocalMcpServer')
+    if (this.startPromise !== null) {
+      return this.startPromise
     }
 
-    this.httpServer = server
-    this.boundHost = address.address === '::' ? '127.0.0.1' : address.address
-    this.boundPort = address.port
+    this.closing = false
     this.closePromise = null
-    return this
+
+    const pendingStart = (async () => {
+      const server = createServer((req, res) => {
+        void this.handleHttpRequest(req, res)
+      })
+
+      await new Promise<void>((resolve, reject) => {
+        const onError = (error: Error) => {
+          server.off('listening', onListening)
+          reject(error)
+        }
+        const onListening = () => {
+          server.off('error', onError)
+          resolve()
+        }
+        server.once('error', onError)
+        server.once('listening', onListening)
+        server.listen(this.requestedPort, this.requestedHost)
+      })
+
+      if (this.closing) {
+        await new Promise<void>((resolve) => {
+          server.close(() => resolve())
+          server.closeAllConnections()
+        })
+        return this
+      }
+
+      const address = server.address()
+      if (!address || typeof address === 'string') {
+        await new Promise<void>((resolve) => {
+          server.close(() => resolve())
+          server.closeAllConnections()
+        })
+        throw new Error('Failed to determine bound address for LocalMcpServer')
+      }
+
+      this.httpServer = server
+      this.boundHost = address.address === '::' ? '127.0.0.1' : address.address
+      this.boundPort = address.port
+      return this
+    })()
+
+    this.startPromise = pendingStart
+    try {
+      return await pendingStart
+    } finally {
+      if (this.startPromise === pendingStart) {
+        this.startPromise = null
+      }
+    }
   }
 
   private async handleHttpRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -481,16 +506,26 @@ export class LocalMcpServer implements AsyncDisposable {
   }
 
   async close(): Promise<void> {
+    this.closing = true
     if (this.closePromise !== null) {
       return this.closePromise
     }
 
-    const server = this.httpServer
-    if (server === null) {
+    const inFlightStart = this.startPromise
+    if (this.httpServer === null && inFlightStart === null) {
       return
     }
 
     this.closePromise = (async () => {
+      if (inFlightStart !== null) {
+        await inFlightStart.catch(() => {})
+      }
+
+      const server = this.httpServer
+      if (server === null) {
+        return
+      }
+
       const pendingCloses: Promise<void>[] = []
       for (const handle of this.activeHandles) {
         pendingCloses.push(handle.transport.close().catch(() => {}))

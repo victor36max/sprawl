@@ -419,4 +419,43 @@ describe('LocalMcpServer end-to-end over Streamable HTTP and stdio', () => {
 
     await stdioHandle.close()
   })
+
+  it('guards close() during an in-flight start(), deduplicates concurrent start(), and brackets IPv6 hosts in baseUrl', async () => {
+    const { store, run } = createDiskFixture()
+    const service = new SprawlToolService({ store })
+
+    // 1. close() called while start() is still in flight leaves no leaked listening socket
+    const racingServer = new LocalMcpServer({ service, defaultRunId: run.id })
+    cleanups.push(() => racingServer.close())
+    const startP = racingServer.start()
+    const closeP = racingServer.close()
+    await Promise.all([startP, closeP])
+    expect(racingServer.isListening).toBe(false)
+
+    // 2. Concurrent start() calls share the same bound listener cleanly
+    const sharedServer = new LocalMcpServer({ service, defaultRunId: run.id })
+    cleanups.push(() => sharedServer.close())
+    const [s1, s2] = await Promise.all([sharedServer.start(), sharedServer.start()])
+    expect(s1).toBe(sharedServer)
+    expect(s2).toBe(sharedServer)
+    expect(sharedServer.isListening).toBe(true)
+    await sharedServer.close()
+    expect(sharedServer.isListening).toBe(false)
+
+    // 3. IPv6 loopback host formats bracketed URL when IPv6 loopback is supported by the host
+    const ipv6Server = new LocalMcpServer({ service, defaultRunId: run.id, host: '::1' })
+    cleanups.push(() => ipv6Server.close())
+    try {
+      await ipv6Server.start()
+      expect(ipv6Server.baseUrl).toBe(`http://[::1]:${String(ipv6Server.port)}`)
+      const health = await fetch(`${ipv6Server.baseUrl}/health`)
+      expect(health.status).toBe(200)
+    } catch (error) {
+      const code =
+        typeof error === 'object' && error !== null && 'code' in error ? error.code : undefined
+      if (code !== 'EADDRNOTAVAIL' && code !== 'EAFNOSUPPORT') {
+        throw error
+      }
+    }
+  })
 })

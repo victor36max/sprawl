@@ -126,6 +126,16 @@ export class McpToolError extends Error {
   }
 }
 
+export function normalizeMcpToolError(error: unknown): McpToolError {
+  if (error instanceof McpToolError) {
+    return error
+  }
+  if (error instanceof Error) {
+    return new McpToolError('INTERNAL_ERROR', error.message, undefined, { cause: error })
+  }
+  return new McpToolError('INTERNAL_ERROR', String(error))
+}
+
 export interface HarnessPoolProfile {
   readonly name: string
   readonly harness: string
@@ -168,7 +178,8 @@ export interface SpawnChildrenToolResult {
 export interface PruneBranchToolResult {
   readonly targetAgentId: string
   readonly prunedAgents: readonly AgentRecord[]
-  readonly deadEndsMessage: MessageRecord
+  readonly deadEndsMessage: MessageRecord | null
+  readonly alreadyPruned: boolean
   readonly reason: string
 }
 
@@ -215,12 +226,20 @@ export interface ChildWorkspaceRequest {
   readonly profile: HarnessPoolProfile
 }
 
+export interface ChildWorkspaceCleanupRequest {
+  readonly run: RunRecord
+  readonly parent: AgentRecord
+  readonly childId: string
+  readonly workspacePath: string
+}
+
 export interface SprawlToolCallbacks {
   readonly onMessagePosted?: (event: MessagePostedEvent) => void | Promise<void>
   readonly onChildrenSpawned?: (event: ChildrenSpawnedEvent) => void | Promise<void>
   readonly onBranchPruned?: (event: BranchPrunedEvent) => void | Promise<void>
   readonly onSolutionProposed?: (event: SolutionProposedEvent) => void | Promise<void>
   readonly createChildWorkspace?: (request: ChildWorkspaceRequest) => string | Promise<string>
+  readonly cleanupChildWorkspace?: (request: ChildWorkspaceCleanupRequest) => void | Promise<void>
   readonly terminateAgentSubtree?: (
     agentIds: readonly string[],
     reason: string,

@@ -202,6 +202,48 @@ describe('diversity contract validator', () => {
     }
   })
 
+  it('rejects identical or near-duplicate hypothesis and angle within the same child', () => {
+    const identicalSelf = validateSpawnDiversity({
+      run: baseRun,
+      parent: baseParent,
+      totalAgentsInRun: 3,
+      children: [
+        { hypothesis: 'Use SIMD scanner', angle: 'Use SIMD scanner' },
+        diverseChildren[1]!,
+        diverseChildren[2]!,
+      ],
+    })
+    expect(identicalSelf.ok).toBe(false)
+    if (!identicalSelf.ok) {
+      expect(identicalSelf.code).toBe('DIVERSITY_VIOLATION')
+      expect(identicalSelf.violations?.[0]?.kind).toBe('self_hypothesis_angle_overlap')
+      expect(identicalSelf.violations?.[0]?.field).toBe('hypothesis_vs_angle')
+      expect(identicalSelf.message).toContain(
+        'Child #1 has identical or near-duplicate hypothesis and angle',
+      )
+    }
+
+    const nearDupSelf = validateSpawnDiversity({
+      run: baseRun,
+      parent: baseParent,
+      totalAgentsInRun: 3,
+      children: [
+        diverseChildren[0]!,
+        {
+          hypothesis: 'Using SIMD structural tape scanners',
+          angle: 'SIMD structural tape scanner',
+        },
+        diverseChildren[2]!,
+      ],
+    })
+    expect(nearDupSelf.ok).toBe(false)
+    if (!nearDupSelf.ok) {
+      expect(nearDupSelf.code).toBe('DIVERSITY_VIOLATION')
+      expect(nearDupSelf.violations?.[0]?.kind).toBe('self_hypothesis_angle_overlap')
+      expect(nearDupSelf.violations?.[0]?.childIndex).toBe(1)
+    }
+  })
+
   it('rejects overlap with existing children of the same parent or near-identical parent clone', () => {
     const dupExisting = validateSpawnDiversity({
       run: baseRun,
@@ -258,13 +300,32 @@ describe('diversity contract validator', () => {
     const assigned = assignProfilesForChildren(diverseChildren, pool, baseParent)
     expect(assigned.map((p) => p.name)).toEqual(['claude-sonnet', 'pi-default', 'agy-high'])
 
-    // Explicit valid profile override is honored
+    // Explicit valid profile override is honored and auto-assigned siblings still diversify across the pool
     const withOverride = assignProfilesForChildren(
       [{ ...diverseChildren[0]!, profile: 'pi-default' }, diverseChildren[1]!, diverseChildren[2]!],
       pool,
       baseParent,
     )
-    expect(withOverride[0]?.name).toBe('pi-default')
+    expect(withOverride.map((p) => p.name)).toEqual(['pi-default', 'claude-sonnet', 'agy-high'])
+
+    // Two-profile pool with mixed explicit + auto siblings diversifies regardless of explicit override position
+    const twoPool: HarnessPoolProfile[] = [
+      { name: 'agy-high', harness: 'agy', model: 'gemini-3-pro' },
+      { name: 'pi-default', harness: 'pi', model: null },
+    ]
+    const explicitFirst = assignProfilesForChildren(
+      [{ ...diverseChildren[0]!, profile: 'pi-default' }, diverseChildren[1]!],
+      twoPool,
+      baseParent,
+    )
+    expect(explicitFirst.map((p) => p.name)).toEqual(['pi-default', 'agy-high'])
+
+    const explicitSecond = assignProfilesForChildren(
+      [diverseChildren[0]!, { ...diverseChildren[1]!, profile: 'pi-default' }],
+      twoPool,
+      baseParent,
+    )
+    expect(explicitSecond.map((p) => p.name)).toEqual(['agy-high', 'pi-default'])
 
     // Unknown profile override throws actionable INVALID_PROFILE error
     expect(() =>
