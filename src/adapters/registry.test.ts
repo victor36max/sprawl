@@ -1,0 +1,141 @@
+import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import type { CliDriver } from '@/adapters/driver'
+import {
+  ALL_HARNESS_KINDS,
+  AUTO_DETECT_HARNESS_KINDS,
+  buildAutoDetectedProfiles,
+  createDefaultDrivers,
+  createDriverRegistry,
+  probeAvailableDrivers,
+} from '@/adapters/registry'
+
+const tempDirs: string[] = []
+
+async function makeTempDir(prefix: string): Promise<string> {
+  const dir = await mkdtemp(path.join(os.tmpdir(), prefix))
+  tempDirs.push(dir)
+  return dir
+}
+
+async function createFakeCli(dir: string, name: string, versionOutput: string): Promise<string> {
+  const filePath = path.join(dir, name)
+  await writeFile(
+    filePath,
+    `#!${process.execPath}\nconsole.log(${JSON.stringify(versionOutput)})\n`,
+    'utf8',
+  )
+  await chmod(filePath, 0o755)
+  return filePath
+}
+
+afterEach(async () => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()
+    if (dir !== undefined) {
+      await rm(dir, { recursive: true, force: true })
+    }
+  }
+})
+
+describe('driver registry factory & PATH auto-detection', () => {
+  it('registers all 5 v1 adapters and resolves HarnessProfile.harness', () => {
+    const registry = createDriverRegistry()
+
+    expect(registry.list().map((driver) => driver.kind)).toEqual([...ALL_HARNESS_KINDS])
+    for (const kind of ALL_HARNESS_KINDS) {
+      expect(registry.has(kind)).toBe(true)
+      expect(registry.get(kind).kind).toBe(kind)
+      expect(registry.resolve({ harness: kind }).kind).toBe(kind)
+    }
+
+    const emptyRegistry = createDriverRegistry({ drivers: [] })
+    expect(emptyRegistry.has('codex')).toBe(false)
+    expect(() => emptyRegistry.get('codex')).toThrow('No CLI driver registered for harness "codex"')
+  })
+
+  it('auto-detects installed CLIs on PATH without including unconfigured shell', async () => {
+    const binDir = await makeTempDir('sprawl-path-detect-')
+    await createFakeCli(binDir, 'claude', '2.1.0 (Claude Code)')
+    await createFakeCli(binDir, 'codex', 'codex-cli 0.45.0')
+
+    const registry = createDriverRegistry({
+      env: { PATH: binDir },
+    })
+
+    const allProbed = await registry.detectAvailable({ includeUnavailable: true })
+    expect(allProbed.map((entry) => entry.kind)).toEqual([...AUTO_DETECT_HARNESS_KINDS])
+    expect(allProbed).toEqual([
+      {
+        kind: 'agy',
+        result: { available: false, reason: 'Command "agy" not found on PATH' },
+      },
+      {
+        kind: 'pi',
+        result: { available: false, reason: 'Command "pi" not found on PATH' },
+      },
+      {
+        kind: 'claude',
+        result: { available: true, version: '2.1.0 (Claude Code)' },
+      },
+      {
+        kind: 'codex',
+        result: { available: true, version: 'codex-cli 0.45.0' },
+      },
+    ])
+
+    const availableOnly = await registry.detectAvailable()
+    expect(availableOnly.map((entry) => entry.kind)).toEqual(['claude', 'codex'])
+
+    const profiles = await registry.detectAvailableProfiles()
+    expect(profiles).toEqual([
+      { name: 'claude-default', harness: 'claude' },
+      { name: 'codex-default', harness: 'codex' },
+    ])
+  })
+
+  it('allows overriding registered drivers and building profiles from probed availability', async () => {
+    const registry = createDriverRegistry()
+    const customDriver: CliDriver = {
+      kind: 'shell',
+      async checkAvailable() {
+        return { available: true, version: 'custom-1.0' }
+      },
+      async start() {
+        throw new Error('not invoked in this test')
+      },
+    }
+
+    registry.register(customDriver)
+    expect(registry.resolve({ harness: 'shell' })).toBe(customDriver)
+
+    const shellProbed = await registry.detectAvailable({ kinds: ['shell'] })
+    expect(shellProbed).toEqual([
+      { kind: 'shell', result: { available: true, version: 'custom-1.0' } },
+    ])
+    expect(buildAutoDetectedProfiles(shellProbed)).toEqual([
+      { name: 'shell-default', harness: 'shell' },
+    ])
+  })
+
+  it('creates all 5 default drivers via createDefaultDrivers and probes concurrently', async () => {
+    const binDir = await makeTempDir('sprawl-default-drivers-')
+    const fakeAgy = await createFakeCli(binDir, 'agy', '1.6.6')
+    const fakeShell = await createFakeCli(binDir, 'my-shell', 'ok')
+
+    const drivers = createDefaultDrivers({
+      env: { PATH: binDir },
+      agy: { command: fakeAgy },
+      shell: { command: fakeShell },
+    })
+
+    expect([...drivers.keys()]).toEqual(['agy', 'pi', 'claude', 'codex', 'shell'])
+    const probed = await probeAvailableDrivers(drivers.values())
+    expect(probed.filter((entry) => entry.result.available).map((entry) => entry.kind)).toEqual([
+      'agy',
+      'shell',
+    ])
+  })
+})

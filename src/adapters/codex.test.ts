@@ -1,0 +1,545 @@
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import { buildCodexArgs, createCodexDriver, formatCodexPrompt } from '@/adapters/codex'
+import {
+  isRecord,
+  type AgentSessionHandle,
+  type AgentStartOptions,
+  type AgentTurnEvent,
+  type HarnessProfile,
+} from '@/adapters/driver'
+
+const tempDirs: string[] = []
+const activeHandles: AgentSessionHandle[] = []
+
+function trackHandle(handle: AgentSessionHandle): AgentSessionHandle {
+  activeHandles.push(handle)
+  return handle
+}
+
+async function makeTempDir(prefix: string): Promise<string> {
+  const dir = await mkdtemp(path.join(os.tmpdir(), prefix))
+  tempDirs.push(dir)
+  return dir
+}
+
+async function createFakeScript(dir: string, name: string, source: string): Promise<string> {
+  const filePath = path.join(dir, name)
+  await writeFile(filePath, source, 'utf8')
+  await chmod(filePath, 0o755)
+  return filePath
+}
+
+async function collectUntil(
+  iterator: AsyncIterator<AgentTurnEvent>,
+  predicate: (event: AgentTurnEvent) => boolean,
+): Promise<AgentTurnEvent[]> {
+  const collected: AgentTurnEvent[] = []
+  while (true) {
+    const next = await iterator.next()
+    if (next.done) {
+      break
+    }
+    collected.push(next.value)
+    if (predicate(next.value)) {
+      break
+    }
+  }
+  return collected
+}
+
+async function collectAll(iterable: AsyncIterable<AgentTurnEvent>): Promise<AgentTurnEvent[]> {
+  const events: AgentTurnEvent[] = []
+  for await (const event of iterable) {
+    events.push(event)
+  }
+  return events
+}
+
+function createBaseOptions(
+  workspacePath: string,
+  overrides: Partial<AgentStartOptions> = {},
+): AgentStartOptions {
+  return {
+    agentId: 'worker-codex',
+    runId: 'run-202',
+    workspacePath,
+    systemPrompt: 'Coordinate via sprawl-ctl or MCP.',
+    initialPrompt: 'Profile the hot loop.',
+    mcpEndpointUrl: 'http://127.0.0.1:4777/mcp',
+    env: {
+      SPRAWL_DB_PATH: '/tmp/sprawl/state.db',
+    },
+    sandbox: false,
+    ...overrides,
+  }
+}
+
+afterEach(async () => {
+  await Promise.allSettled(activeHandles.splice(0).map((handle) => handle.stop('SIGKILL')))
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()
+    if (dir !== undefined) {
+      await rm(dir, { recursive: true, force: true })
+    }
+  }
+})
+
+describe('codex argument & prompt builders', () => {
+  it('builds initial exec --json args with --full-auto, model, reasoning effort, and inline MCP config', () => {
+    const profile: HarnessProfile = {
+      name: 'codex-high',
+      harness: 'codex',
+      model: 'gpt-5.3-codex',
+      effort: 'high',
+      extraArgs: ['--color', 'never'],
+    }
+
+    const args = buildCodexArgs(
+      { mcpEndpointUrl: 'http://127.0.0.1:4777/mcp', sandbox: false },
+      profile,
+    )
+
+    expect(args).toEqual([
+      'exec',
+      '--json',
+      '--skip-git-repo-check',
+      '--full-auto',
+      '--model',
+      'gpt-5.3-codex',
+      '-c',
+      'model_reasoning_effort="high"',
+      '-c',
+      'mcp_servers.sprawl.url="http://127.0.0.1:4777/mcp"',
+      '--color',
+      'never',
+      '-',
+    ])
+  })
+
+  it('builds resume args with codex exec resume <session-id> --json and --sandbox workspace-write', () => {
+    const args = buildCodexArgs(
+      { mcpEndpointUrl: '', sandbox: true },
+      { name: 'codex-sandbox', harness: 'codex' },
+      '019e45eb-cb03-7123-bb36-3efc21390f32',
+    )
+
+    expect(args).toEqual([
+      'exec',
+      'resume',
+      '019e45eb-cb03-7123-bb36-3efc21390f32',
+      '--json',
+      '--skip-git-repo-check',
+      '--sandbox',
+      'workspace-write',
+      '-',
+    ])
+    expect(args).not.toContain('--full-auto')
+  })
+
+  it('prepends system prompt only for fresh turns', () => {
+    expect(formatCodexPrompt('System rules.', 'Task prompt.', true)).toBe(
+      'System rules.\n\nTask prompt.',
+    )
+    expect(formatCodexPrompt('System rules.', 'Follow-up.', false)).toBe('Follow-up.')
+    expect(formatCodexPrompt('   ', 'Task prompt.', true)).toBe('Task prompt.')
+  })
+})
+
+describe('CodexDriver integration with fake codex CLI', () => {
+  it('checks availability against executable and missing binaries', async () => {
+    const dir = await makeTempDir('sprawl-codex-avail-')
+    const fakeCodex = await createFakeScript(
+      dir,
+      'fake-codex.mjs',
+      `#!${process.execPath}\nif (process.argv.includes('--version')) { console.log('codex-cli 0.45.0'); process.exit(0); }\n`,
+    )
+
+    const okDriver = createCodexDriver({ command: fakeCodex })
+    expect(okDriver.kind).toBe('codex')
+    expect(await okDriver.checkAvailable()).toEqual({
+      available: true,
+      version: 'codex-cli 0.45.0',
+    })
+
+    const missing = await createCodexDriver({
+      command: path.join(dir, 'nope-codex'),
+    }).checkAvailable()
+    expect(missing.available).toBe(false)
+    expect(missing.reason).toContain('not found')
+  })
+
+  it('runs turn 1 via codex exec --json, captures thread_id, and continues turn 2 via codex exec resume', async () => {
+    const dir = await makeTempDir('sprawl-codex-multi-')
+    const ws = path.join(dir, 'ws')
+    const logPath = path.join(dir, 'invocations.jsonl')
+    await mkdir(ws, { recursive: true })
+
+    const fakeCodex = await createFakeScript(
+      dir,
+      'fake-codex.mjs',
+      `#!${process.execPath}
+import fs from 'node:fs'
+
+const args = process.argv.slice(2)
+const chunks = []
+process.stdin.on('data', (c) => chunks.push(c))
+process.stdin.on('end', () => {
+  const prompt = Buffer.concat(chunks).toString('utf8')
+  const record = {
+    args,
+    prompt,
+    cwd: process.cwd(),
+    env: {
+      SPRAWL_RUN_ID: process.env.SPRAWL_RUN_ID,
+      SPRAWL_AGENT_ID: process.env.SPRAWL_AGENT_ID,
+      SPRAWL_MCP_URL: process.env.SPRAWL_MCP_URL,
+      SPRAWL_DB_PATH: process.env.SPRAWL_DB_PATH,
+    },
+  }
+  fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify(record) + '\\n')
+
+  const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n')
+  const isResume = args[0] === 'exec' && args[1] === 'resume'
+
+  if (!isResume) {
+    send({ type: 'thread.started', thread_id: 'thread-codex-900' })
+    send({ type: 'turn.started' })
+    send({
+      type: 'item.started',
+      item: { id: 'cmd_1', type: 'command_execution', command: 'bun test' },
+    })
+    send({
+      type: 'item.completed',
+      item: {
+        id: 'cmd_1',
+        type: 'command_execution',
+        command: 'bun test',
+        exit_code: 0,
+        status: 'completed',
+        aggregated_output: 'all tests passed',
+      },
+    })
+    send({
+      type: 'item.completed',
+      item: {
+        id: 'mcp_1',
+        type: 'mcp_tool_call',
+        server: 'sprawl',
+        tool: 'post_message',
+        arguments: { channel: 'findings', body: 'baseline 42ms' },
+        status: 'completed',
+        result: { content: [{ type: 'text', text: 'posted' }] },
+      },
+    })
+    send({
+      type: 'item.completed',
+      item: { id: 'msg_1', type: 'agent_message', text: 'Profiled baseline at 42ms.' },
+    })
+    send({
+      type: 'turn.completed',
+      usage: { input_tokens: 3400, cached_input_tokens: 1000, output_tokens: 180 },
+    })
+  } else {
+    send({ type: 'thread.started', thread_id: args[2] })
+    send({ type: 'turn.started' })
+    send({
+      type: 'item.completed',
+      item: {
+        id: 'fc_1',
+        type: 'file_change',
+        status: 'completed',
+        changes: [{ path: 'src/hot.ts', kind: 'update' }],
+      },
+    })
+    send({
+      type: 'item.completed',
+      item: { id: 'msg_2', type: 'agent_message', text: 'Applied optimization for: ' + prompt },
+    })
+    send({
+      type: 'turn.completed',
+      usage: { input_tokens: 1500, output_tokens: 95, cost_usd: 0.012 },
+    })
+  }
+  process.exit(0)
+})
+`,
+    )
+
+    const driver = createCodexDriver({ command: fakeCodex })
+    const handle = trackHandle(
+      await driver.start(createBaseOptions(ws), {
+        name: 'codex-test',
+        harness: 'codex',
+        model: 'gpt-5.3-codex',
+      }),
+    )
+
+    const iterator = handle.events()[Symbol.asyncIterator]()
+    const turn1 = await collectUntil(iterator, (event) => event.type === 'turn_complete')
+
+    expect(handle.sessionId).toBe('thread-codex-900')
+    expect(turn1.map((e) => e.type)).toEqual([
+      'session',
+      'tool_call',
+      'tool_result',
+      'tool_call',
+      'tool_result',
+      'text',
+      'usage',
+      'turn_complete',
+    ])
+    expect(turn1[0]?.sessionId).toBe('thread-codex-900')
+    expect(turn1[1]).toMatchObject({
+      type: 'tool_call',
+      toolCallId: 'cmd_1',
+      toolName: 'command_execution',
+      toolArgs: { command: 'bun test' },
+    })
+    expect(turn1[2]).toMatchObject({
+      type: 'tool_result',
+      toolCallId: 'cmd_1',
+      toolName: 'command_execution',
+      toolOutput: 'all tests passed',
+      isError: false,
+    })
+    expect(turn1[3]).toMatchObject({
+      type: 'tool_call',
+      toolCallId: 'mcp_1',
+      toolName: 'sprawl/post_message',
+    })
+    expect(turn1[4]).toMatchObject({
+      type: 'tool_result',
+      toolCallId: 'mcp_1',
+      toolName: 'sprawl/post_message',
+      toolOutput: 'posted',
+      isError: false,
+    })
+    expect(turn1[5]?.text).toBe('Profiled baseline at 42ms.')
+    expect(turn1[6]).toMatchObject({ type: 'usage', tokensIn: 3400, tokensOut: 180 })
+    expect(turn1[7]).toMatchObject({ type: 'turn_complete', text: 'Profiled baseline at 42ms.' })
+
+    // Immediately call sendTurn right after turn_complete (must serialize with turn 1 exit).
+    await handle.sendTurn('Reduce allocations.')
+    const turn2 = await collectUntil(iterator, (event) => event.type === 'turn_complete')
+    expect(turn2.map((e) => e.type)).toEqual([
+      'tool_call',
+      'tool_result',
+      'text',
+      'usage',
+      'turn_complete',
+    ])
+    expect(turn2[2]?.text).toBe('Applied optimization for: Reduce allocations.')
+    expect(turn2[3]).toMatchObject({
+      type: 'usage',
+      tokensIn: 1500,
+      tokensOut: 95,
+      costUsd: 0.012,
+    })
+
+    await handle.stop()
+    const tail = await collectUntil(iterator, (event) => event.type === 'exit')
+    expect(tail).toEqual([{ type: 'exit', exitCode: 0 }])
+    await expect(handle.sendTurn('too late')).rejects.toThrow('no longer running')
+
+    const lines = (await readFile(logPath, 'utf8')).trim().split('\n')
+    expect(lines).toHaveLength(2)
+    const inv1: unknown = JSON.parse(lines[0] ?? '')
+    const inv2: unknown = JSON.parse(lines[1] ?? '')
+
+    expect(inv1).toMatchObject({
+      prompt: 'Coordinate via sprawl-ctl or MCP.\n\nProfile the hot loop.',
+      env: {
+        SPRAWL_RUN_ID: 'run-202',
+        SPRAWL_AGENT_ID: 'worker-codex',
+        SPRAWL_MCP_URL: 'http://127.0.0.1:4777/mcp',
+        SPRAWL_DB_PATH: '/tmp/sprawl/state.db',
+      },
+    })
+    expect(isRecord(inv1) && inv1['args']).toEqual(
+      expect.arrayContaining(['exec', '--json', '--full-auto', '--model', 'gpt-5.3-codex', '-']),
+    )
+
+    expect(inv2).toMatchObject({
+      prompt: 'Reduce allocations.',
+    })
+    expect(isRecord(inv2) && inv2['args']).toEqual(
+      expect.arrayContaining(['exec', 'resume', 'thread-codex-900', '--json', '--full-auto', '-']),
+    )
+  })
+
+  it('rejects follow-up turn when previous turn never emitted thread_id', async () => {
+    const dir = await makeTempDir('sprawl-codex-notid-')
+    const fakeCodex = await createFakeScript(
+      dir,
+      'fake-codex-notid.mjs',
+      `#!${process.execPath}
+process.stdin.resume()
+process.stdin.on('end', () => {
+  process.stdout.write(JSON.stringify({ type: 'item.completed', item: { id: 'm1', type: 'agent_message', text: 'done' } }) + '\\n')
+  process.exit(0)
+})
+`,
+    )
+
+    const driver = createCodexDriver({ command: fakeCodex })
+    const handle = trackHandle(
+      await driver.start(createBaseOptions(dir), { name: 'codex-notid', harness: 'codex' }),
+    )
+
+    const iterator = handle.events()[Symbol.asyncIterator]()
+    const turn1 = await collectUntil(iterator, (event) => event.type === 'turn_complete')
+    expect(turn1.map((e) => e.type)).toEqual(['text', 'turn_complete'])
+
+    await expect(handle.sendTurn('turn 2')).rejects.toThrow('no captured thread_id')
+    await handle.stop()
+  })
+
+  it('surfaces malformed JSON, turn.failed, failed commands, and non-zero exits', async () => {
+    const dir = await makeTempDir('sprawl-codex-err-')
+    const fakeCodex = await createFakeScript(
+      dir,
+      'fake-codex-err.mjs',
+      `#!${process.execPath}
+process.stdin.resume()
+process.stdin.on('end', () => {
+  process.stdout.write('{bad json\\n')
+  process.stdout.write(JSON.stringify({ type: 'error', message: 'reconnecting' }) + '\\n')
+  process.stdout.write(JSON.stringify({
+    type: 'item.completed',
+    item: { id: 'cmd_fail', type: 'command_execution', command: 'false', exit_code: 1, status: 'failed', aggregated_output: 'command failed' },
+  }) + '\\n')
+  process.stdout.write(JSON.stringify({
+    type: 'turn.failed',
+    error: { message: 'context window exceeded' },
+  }) + '\\n')
+  process.stderr.write('codex fatal stderr\\n')
+  process.exit(4)
+})
+`,
+    )
+
+    const driver = createCodexDriver({ command: fakeCodex })
+    const handle = trackHandle(
+      await driver.start(createBaseOptions(dir), { name: 'codex-err', harness: 'codex' }),
+    )
+
+    const events = await collectAll(handle.events())
+    expect(events.map((e) => e.type)).toEqual([
+      'error',
+      'error',
+      'tool_call',
+      'tool_result',
+      'error',
+      'turn_complete',
+      'error',
+      'exit',
+    ])
+    expect(events[1]?.text).toBe('reconnecting')
+    expect(events[3]).toMatchObject({
+      type: 'tool_result',
+      toolCallId: 'cmd_fail',
+      toolOutput: 'command failed',
+      isError: true,
+    })
+    expect(events[4]?.text).toBe('context window exceeded')
+    expect(events[6]).toMatchObject({
+      type: 'error',
+      text: 'codex fatal stderr',
+      exitCode: 4,
+    })
+    expect(events[7]).toEqual({ type: 'exit', exitCode: 4 })
+  })
+
+  it('kills stubborn process groups cleanly via stop() with zero orphan leaks', async () => {
+    const dir = await makeTempDir('sprawl-codex-stop-')
+    const pidFile = path.join(dir, 'gc.pid')
+    const fakeCodex = await createFakeScript(
+      dir,
+      'fake-codex-stubborn.mjs',
+      `#!${process.execPath}
+import { spawn } from 'node:child_process'
+import fs from 'node:fs'
+process.on('SIGTERM', () => {})
+const gc = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' })
+fs.writeFileSync(${JSON.stringify(pidFile)}, String(gc.pid))
+process.stdout.write(JSON.stringify({ type: 'thread.started', thread_id: 'thread-stubborn' }) + '\\n')
+setInterval(() => {}, 1000)
+`,
+    )
+
+    const driver = createCodexDriver({ command: fakeCodex })
+    const handle = trackHandle(
+      await driver.start(createBaseOptions(dir, { stopGraceMs: 120 }), {
+        name: 'codex-stubborn',
+        harness: 'codex',
+      }),
+    )
+
+    const iterator = handle.events()[Symbol.asyncIterator]()
+    const started = await collectUntil(iterator, (event) => event.type === 'session')
+    expect(started[0]?.sessionId).toBe('thread-stubborn')
+
+    const gcPid = Number.parseInt(await readFile(pidFile, 'utf8'), 10)
+    expect(Number.isFinite(gcPid)).toBe(true)
+
+    await handle.stop()
+    await new Promise((resolve) => setTimeout(resolve, 60))
+    expect(() => process.kill(gcPid, 0)).toThrow()
+  })
+
+  it('serializes back-to-back sendTurn calls without overlapping child processes', async () => {
+    const dir = await makeTempDir('sprawl-codex-serial-')
+    const orderLog = path.join(dir, 'order.log')
+    const fakeCodex = await createFakeScript(
+      dir,
+      'fake-codex-serial.mjs',
+      `#!${process.execPath}
+import fs from 'node:fs'
+const chunks = []
+process.stdin.on('data', (c) => chunks.push(c))
+process.stdin.on('end', () => {
+  const prompt = Buffer.concat(chunks).toString('utf8').trim()
+  fs.appendFileSync(${JSON.stringify(orderLog)}, 'start:' + prompt + '\\n')
+  setTimeout(() => {
+    process.stdout.write(JSON.stringify({ type: 'thread.started', thread_id: 'thread-serial-1' }) + '\\n')
+    process.stdout.write(JSON.stringify({ type: 'item.completed', item: { id: 'm', type: 'agent_message', text: prompt } }) + '\\n')
+    process.stdout.write(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 10, output_tokens: 5 } }) + '\\n')
+    fs.appendFileSync(${JSON.stringify(orderLog)}, 'end:' + prompt + '\\n')
+    process.exit(0)
+  }, 40)
+})
+`,
+    )
+
+    const driver = createCodexDriver({ command: fakeCodex })
+    const handle = trackHandle(
+      await driver.start(createBaseOptions(dir, { initialPrompt: 'T1', systemPrompt: '' }), {
+        name: 'codex-serial',
+        harness: 'codex',
+      }),
+    )
+
+    // Queue T2 and T3 back-to-back while T1 is still running.
+    const t2Promise = handle.sendTurn('T2')
+    const t3Promise = handle.sendTurn('T3')
+    await Promise.all([t2Promise, t3Promise])
+
+    const iterator = handle.events()[Symbol.asyncIterator]()
+    const turns: string[] = []
+    for (let i = 0; i < 3; i += 1) {
+      const batch = await collectUntil(iterator, (event) => event.type === 'turn_complete')
+      const complete = batch.find((e) => e.type === 'turn_complete')
+      if (complete?.text !== undefined) {
+        turns.push(complete.text)
+      }
+    }
+    expect(turns).toEqual(['T1', 'T2', 'T3'])
+
+    await handle.stop()
+    const orderLines = (await readFile(orderLog, 'utf8')).trim().split('\n')
+    expect(orderLines).toEqual(['start:T1', 'end:T1', 'start:T2', 'end:T2', 'start:T3', 'end:T3'])
+  })
+})
