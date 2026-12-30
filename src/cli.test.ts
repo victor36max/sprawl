@@ -1,5 +1,9 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { CLI_NAME, CLI_VERSION, formatHelp, main, runCli } from '@/cli'
+import type { ResolvedRunConfig } from '@/config'
 
 describe('sprawl CLI', () => {
   it('prints version for --version and -v', () => {
@@ -15,7 +19,7 @@ describe('sprawl CLI', () => {
     })
   })
 
-  it('prints help for --help, -h, and empty arguments', () => {
+  it('prints help for --help, -h, empty arguments, and subcommand --help', () => {
     const expected = {
       exitCode: 0,
       stdout: `${formatHelp()}\n`,
@@ -27,14 +31,156 @@ describe('sprawl CLI', () => {
     expect(runCli([])).toEqual(expected)
     expect(expected.stdout).toContain('Usage:')
     expect(expected.stdout).toContain('sprawl run')
+
+    const runHelp = runCli(['run', '--help'])
+    expect(runHelp.exitCode).toBe(0)
+    expect(runHelp.stdout).toContain('--verify-mode')
   })
 
-  it('returns exit code 1 and stderr guidance for unknown commands', () => {
+  it('returns exit code 1 and stderr guidance for unknown commands and invalid flags', () => {
     const result = runCli(['--unknown'])
     expect(result.exitCode).toBe(1)
     expect(result.stdout).toBe('')
     expect(result.stderr).toContain('Unknown command or option: --unknown')
     expect(result.stderr).toContain('sprawl --help')
+
+    const badDuration = runCli(['run', 'solve it', '--max-time', 'nope'])
+    expect(badDuration.exitCode).toBe(1)
+    expect(badDuration.stderr).toContain('Invalid duration "nope"')
+  })
+
+  it('loads and merges project/user config with CLI overrides before dispatching run and resume', () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), 'sprawl-cli-'))
+    const homeDir = join(tempRoot, 'home')
+    const projectDir = join(tempRoot, 'project')
+    mkdirSync(join(homeDir, '.sprawl'), { recursive: true })
+    mkdirSync(join(projectDir, '.sprawl'), { recursive: true })
+
+    try {
+      writeFileSync(
+        join(homeDir, '.sprawl', 'config.json'),
+        JSON.stringify({
+          maxAgents: 25,
+          profiles: {
+            'agy-high': { harness: 'agy', effort: 'high' },
+            'pi-default': { harness: 'pi', thinking: 'high' },
+          },
+          defaultPool: ['agy-high', 'pi-default'],
+        }),
+      )
+
+      let capturedConfig: ResolvedRunConfig | undefined
+      const runResult = runCli(
+        ['run', 'Improve compiler speed', '-n', '5', '--pool', 'pi-default', 'agy-high'],
+        {
+          cwd: projectDir,
+          homeDir,
+          handlers: {
+            run(command, config) {
+              capturedConfig = config
+              return {
+                exitCode: 0,
+                stdout: `ran:${command.prompt}:${String(config.branchFactor)}\n`,
+                stderr: '',
+              }
+            },
+          },
+        },
+      )
+
+      expect(runResult).toEqual({
+        exitCode: 0,
+        stdout: 'ran:Improve compiler speed:5\n',
+        stderr: '',
+      })
+      expect(capturedConfig?.maxAgents).toBe(25)
+      expect(capturedConfig?.pool.profiles.map((p) => p.name)).toEqual(['pi-default', 'agy-high'])
+
+      const unknownProfileResult = runCli(['run', 'Improve speed', '--pool', 'nonexistent'], {
+        cwd: projectDir,
+        homeDir,
+      })
+      expect(unknownProfileResult.exitCode).toBe(1)
+      expect(unknownProfileResult.stderr).toContain('Unknown harness profile "nonexistent"')
+
+      const noHarnessDir = join(tempRoot, 'empty-dir')
+      mkdirSync(noHarnessDir, { recursive: true })
+      const noHarnessResult = runCli(['run', 'Improve speed'], {
+        cwd: noHarnessDir,
+        homeDir: noHarnessDir,
+        detectAvailable: () => [],
+      })
+      expect(noHarnessResult.exitCode).toBe(1)
+      expect(noHarnessResult.stderr).toContain('No harness profiles configured')
+
+      const resumeResult = runCli(['resume', 'run-42', '--headless', '--target-score', '98.5'], {
+        cwd: projectDir,
+        homeDir,
+        handlers: {
+          resume(command, config) {
+            return {
+              exitCode: 0,
+              stdout: `resumed:${command.runId}:${String(config.headless)}:${String(config.targetScore)}\n`,
+              stderr: '',
+            }
+          },
+        },
+      })
+      expect(resumeResult).toEqual({
+        exitCode: 0,
+        stdout: 'resumed:run-42:true:98.5\n',
+        stderr: '',
+      })
+
+      const runTargetWithoutVerify = runCli(['run', 'Improve speed', '--target-score', '98.5'], {
+        cwd: projectDir,
+        homeDir,
+      })
+      expect(runTargetWithoutVerify.exitCode).toBe(1)
+      expect(runTargetWithoutVerify.stderr).toContain('--target-score requires --verify')
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true })
+    }
+  })
+
+  it('dispatches status and inspect handlers and surfaces unwired defaults cleanly', () => {
+    const statusResult = runCli(['status', 'run-9', '--json'], {
+      handlers: {
+        status(command) {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify(command),
+            stderr: '',
+          }
+        },
+      },
+    })
+    expect(statusResult.exitCode).toBe(0)
+    expect(JSON.parse(statusResult.stdout)).toEqual({
+      kind: 'status',
+      runId: 'run-9',
+      json: true,
+    })
+
+    const inspectResult = runCli(['inspect', 'run-9', '--agent', 'a1', '--channel', 'findings'], {
+      handlers: {
+        inspect(command) {
+          return {
+            exitCode: 0,
+            stdout: `${command.runId}:${command.agentId ?? ''}:${command.channel ?? ''}`,
+            stderr: '',
+          }
+        },
+      },
+    })
+    expect(inspectResult).toEqual({
+      exitCode: 0,
+      stdout: 'run-9:a1:findings',
+      stderr: '',
+    })
+
+    expect(runCli(['status']).exitCode).toBe(1)
+    expect(runCli(['inspect', 'run-9']).exitCode).toBe(1)
   })
 
   it('writes output to provided streams in main()', () => {

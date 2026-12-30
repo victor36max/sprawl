@@ -18,6 +18,9 @@
     "build:cli": "bun build src/cli.ts --compile --outfile dist/sprawl",
     "smoke:cli": "bun run build:cli && ./dist/sprawl --version && ./dist/sprawl --help"
   },
+  "dependencies": {
+    "zod": "^4.6.7"
+  },
   "devDependencies": {
     "@tsconfig/strictest": "^2.0.9",
     "@types/node": "^26.6.11",
