@@ -26,6 +26,7 @@ import {
   getChannelsByRun,
   getMessageReadWatermark,
   getSubscribedChannelsForAgent,
+  listChannelMessages,
   postMessage,
   readMessages,
 } from '@/store/channel-message-repo'
@@ -55,6 +56,7 @@ import {
   getRun,
   listRuns,
   setRunWinnerProposal,
+  updateRunConfig,
   updateRunStatus,
 } from '@/store/run-repo'
 import type {
@@ -89,6 +91,7 @@ import type {
   RunStatus,
   SchemaMigrationRecord,
   TransitionAgentStatusOptions,
+  UpdateRunConfigInput,
   VerifyDirection,
 } from '@/store/types'
 
@@ -169,6 +172,10 @@ export class SprawlStore implements Disposable {
 
   updateRunStatus(runId: string, status: RunStatus): RunRecord {
     return updateRunStatus(this.db, runId, status, this.clock)
+  }
+
+  updateRunConfig(runId: string, input: UpdateRunConfigInput): RunRecord {
+    return updateRunConfig(this.db, runId, input, this.clock)
   }
 
   setRunWinnerProposal(runId: string, proposalId: string | null): RunRecord {
@@ -288,6 +295,10 @@ export class SprawlStore implements Disposable {
 
   readMessages(options: ReadMessagesOptions): ReadMessagesResult {
     return readMessages(this.db, options)
+  }
+
+  listChannelMessages(runId: string, channelId: string): MessageRecord[] {
+    return listChannelMessages(this.db, runId, channelId)
   }
 
   createProposal(input: CreateProposalInput): ProposalRecord {

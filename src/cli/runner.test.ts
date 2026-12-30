@@ -109,6 +109,13 @@ describe('CLI runner helpers', () => {
     expect(merged.sandbox).toBe(true)
     expect(merged.headless).toBe(true)
     expect(merged.output).toBe('./out')
+
+    // Switching verifyMode from numeric to pass-fail clears stale persisted targetScore
+    const switchedToPassFail = mergeResumedRunConfig(existingRun, baseConfig, {
+      verifyMode: 'pass-fail',
+    })
+    expect(switchedToPassFail.verifyMode).toBe('pass-fail')
+    expect(switchedToPassFail.targetScore).toBeUndefined()
   })
 })
 
@@ -886,5 +893,277 @@ await new Promise((resolve) => setTimeout(resolve, 15_000))
     expect(
       sigintEvents.some((e) => e['event'] === 'run_failed' && e['reason'] === 'interrupted'),
     ).toBe(true)
+  }, 30_000)
+
+  it('promotes current best with exit code 0 and deferred completion banner on numeric-mode q and Ctrl-C', async () => {
+    const tempRoot = makeTempDir('sprawl-e2e-num-quit-')
+    const homeDir = join(tempRoot, 'home')
+    const scriptsDir = join(tempRoot, 'scripts')
+    mkdirSync(homeDir, { recursive: true })
+    mkdirSync(scriptsDir, { recursive: true })
+
+    const workerScript = join(scriptsDir, 'numeric-best-wait.mjs')
+    writeExecutableScript(
+      workerScript,
+      `#!${process.execPath}
+import { execFileSync } from 'node:child_process'
+import { writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+
+const workspace = process.env.SPRAWL_WORKSPACE_PATH || process.cwd()
+writeFileSync(join(workspace, 'algorithm.js'), 'export const score = 74\\n', 'utf8')
+execFileSync(
+  'sprawl-ctl',
+  ['propose-solution', '--summary', 'Improved score to 74'],
+  { env: process.env },
+)
+// Keep running so user can interrupt with q or Ctrl-C
+await new Promise((resolve) => setTimeout(resolve, 15_000))
+`,
+    )
+
+    for (const { label, key, runId } of [
+      { label: 'user_quit', key: 'q', runId: 'run-num-q' },
+      { label: 'sigint', key: '\u0003', runId: 'run-num-ctrlc' },
+    ]) {
+      const repoDir = join(tempRoot, `repo-${label}`)
+      mkdirSync(repoDir, { recursive: true })
+      initGitRepo(repoDir)
+      writeFileSync(join(repoDir, 'algorithm.js'), 'export const score = 40\n', 'utf8')
+      writeFileSync(
+        join(repoDir, 'score.js'),
+        `import { score } from './algorithm.js'\nconsole.log(JSON.stringify({ score }))\n`,
+        'utf8',
+      )
+      writeFileSync(join(repoDir, 'package.json'), '{"type":"module"}\n', 'utf8')
+      writeFileSync(join(repoDir, '.gitignore'), '.sprawl/\n', 'utf8')
+      execFileSync('git', ['add', '.'], { cwd: repoDir })
+      execFileSync('git', ['commit', '-m', 'baseline'], { cwd: repoDir })
+
+      writeProjectConfig(repoDir, {
+        defaultPool: ['worker-num'],
+        profiles: { 'worker-num': { harness: 'shell', command: workerScript } },
+      })
+
+      const terminal = new VirtualTerminal({ columns: 120, rows: 28 })
+      let sentKey = false
+
+      const res = await runCli(
+        [
+          'run',
+          'Optimize algorithm.js to >= 95',
+          '-n',
+          '1',
+          '--max-depth',
+          '1',
+          '--verify',
+          `"${process.execPath}" score.js`,
+          '--verify-mode',
+          'numeric',
+          '--direction',
+          'max',
+          '--target-score',
+          '95',
+        ],
+        {
+          cwd: repoDir,
+          homeDir,
+          terminal,
+          themeOptions: { color: 'none' },
+          runIdFactory: () => runId,
+          stopGraceMs: 250,
+          onOrchestratorCreated: (orchestrator) => {
+            orchestrator.onEvent((event) => {
+              if (!sentKey && event.type === 'score_improved') {
+                sentKey = true
+                setTimeout(() => {
+                  terminal.sendInput(key)
+                }, 25)
+              }
+            })
+          },
+        },
+      )
+
+      expect(res.exitCode).toBe(0)
+      expect(res.stderr).toBe('')
+      expect(res.stdout).toContain(`SPRAWL COMPLETE · ${runId} (winner: a1)`)
+      expect(res.stdout).toContain(`Promoted: branch sprawl/${runId}`)
+      expect(res.stdout).not.toContain(`Run ${runId} paused. Resume with:`)
+
+      const promotedCode = execFileSync('git', ['show', `sprawl/${runId}:algorithm.js`], {
+        cwd: repoDir,
+        encoding: 'utf8',
+      })
+      expect(promotedCode).toContain('score = 74')
+      expect(
+        existsSync(join(repoDir, '.sprawl', 'runs', runId, 'result', 'SPRAWL_REPORT.md')),
+      ).toBe(true)
+    }
+  }, 30_000)
+
+  it('persists sprawl resume CLI overrides to SQLite runs so resumed limits and targetScore take effect at runtime', async () => {
+    const tempRoot = makeTempDir('sprawl-e2e-resume-overrides-')
+    const homeDir = join(tempRoot, 'home')
+    const workDir = join(tempRoot, 'work')
+    const scriptsDir = join(tempRoot, 'scripts')
+    mkdirSync(homeDir, { recursive: true })
+    mkdirSync(workDir, { recursive: true })
+    mkdirSync(scriptsDir, { recursive: true })
+
+    writeFileSync(join(workDir, 'score.txt'), '40\n', 'utf8')
+    const resumeFlag = join(tempRoot, 'resume-go.flag')
+
+    const workerScript = join(scriptsDir, 'resumable-numeric.mjs')
+    writeExecutableScript(
+      workerScript,
+      `#!${process.execPath}
+import { execFileSync } from 'node:child_process'
+import { existsSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+
+const workspace = process.env.SPRAWL_WORKSPACE_PATH || process.cwd()
+
+if (!existsSync(${JSON.stringify(resumeFlag)})) {
+  await new Promise((resolve) => setTimeout(resolve, 15_000))
+  process.exit(0)
+}
+
+writeFileSync(join(workspace, 'score.txt'), '65\\n', 'utf8')
+execFileSync('sprawl-ctl', ['propose-solution', '--summary', 'Reached score 65'], {
+  env: process.env,
+})
+`,
+    )
+
+    writeProjectConfig(workDir, {
+      defaultPool: ['worker-num'],
+      profiles: { 'worker-num': { harness: 'shell', command: workerScript } },
+    })
+
+    const runId = 'run-resume-overrides'
+    const terminal = new VirtualTerminal({ columns: 100, rows: 24 })
+    let sentQuit = false
+
+    // Start numeric run with high target-score (95) and tight limits, then pause before any candidate is verified
+    const first = await runCli(
+      [
+        'run',
+        'Numeric resume override test',
+        '-n',
+        '1',
+        '--max-depth',
+        '1',
+        '--max-agents',
+        '2',
+        '--max-concurrent',
+        '1',
+        '--verify',
+        `"${process.execPath}" -e "const fs=require('node:fs'); console.log(JSON.stringify({score:Number(fs.readFileSync('score.txt','utf8').trim())}))"`,
+        '--verify-mode',
+        'numeric',
+        '--direction',
+        'max',
+        '--target-score',
+        '95',
+      ],
+      {
+        cwd: workDir,
+        homeDir,
+        terminal,
+        themeOptions: { color: 'none' },
+        runIdFactory: () => runId,
+        stopGraceMs: 250,
+        onOrchestratorCreated: (orchestrator) => {
+          orchestrator.onEvent((event) => {
+            if (
+              !sentQuit &&
+              event.type === 'agent_status_changed' &&
+              event.agent.status === 'running'
+            ) {
+              sentQuit = true
+              setTimeout(() => {
+                terminal.sendInput('q')
+              }, 20)
+            }
+          })
+        },
+      },
+    )
+
+    expect(first.exitCode).toBe(0)
+    expect(first.stdout).toContain(`SPRAWL PAUSED · ${runId}`)
+
+    // Resume with lowered --target-score 60 and expanded limits; verify runtime snapshot & SQLite reflect overrides
+    writeFileSync(resumeFlag, '1\n', 'utf8')
+    let snapshotMaxConcurrent = 0
+    let snapshotMaxAgents = 0
+    let snapshotMaxDepth = 0
+
+    const resumed = await runCli(
+      [
+        'resume',
+        runId,
+        '--target-score',
+        '60',
+        '--max-concurrent',
+        '3',
+        '--max-agents',
+        '8',
+        '--max-depth',
+        '3',
+        '--headless',
+      ],
+      {
+        cwd: workDir,
+        homeDir,
+        stopGraceMs: 250,
+        onOrchestratorCreated: (orchestrator) => {
+          orchestrator.onEvent((event) => {
+            if (event.type === 'run_started') {
+              const snap = orchestrator.getSnapshot()
+              snapshotMaxConcurrent = snap.maxConcurrent
+              snapshotMaxAgents = snap.maxAgents
+              snapshotMaxDepth = snap.maxDepth
+            }
+          })
+        },
+      },
+    )
+
+    expect(resumed.exitCode).toBe(0)
+    expect(snapshotMaxConcurrent).toBe(3)
+    expect(snapshotMaxAgents).toBe(8)
+    expect(snapshotMaxDepth).toBe(3)
+
+    const ndjson = resumed.stdout
+      .trim()
+      .split('\n')
+      .map((line) => z.record(z.string(), z.unknown()).parse(JSON.parse(line)))
+    const finalEvent = ndjson[ndjson.length - 1]!
+    // Score 65 immediately satisfies the overridden target_score=60 as 'solved'
+    expect(finalEvent['event']).toBe('run_completed')
+    expect(finalEvent['outcome']).toBe('solved')
+    expect(finalEvent['score']).toBe(65)
+
+    // Persisted SQLite state via `sprawl status --json` reflects the updated limits and targetScore
+    const statusRes = await runCli(['status', runId, '--json'], { cwd: workDir, homeDir })
+    expect(statusRes.exitCode).toBe(0)
+    const statusJson = z
+      .object({
+        run: z.object({
+          status: z.string(),
+          maxConcurrent: z.number(),
+          maxAgents: z.number(),
+          maxDepth: z.number(),
+          targetScore: z.number().nullable(),
+        }),
+      })
+      .parse(JSON.parse(statusRes.stdout))
+    expect(statusJson.run.status).toBe('completed')
+    expect(statusJson.run.maxConcurrent).toBe(3)
+    expect(statusJson.run.maxAgents).toBe(8)
+    expect(statusJson.run.maxDepth).toBe(3)
+    expect(statusJson.run.targetScore).toBe(60)
   }, 30_000)
 })

@@ -348,6 +348,7 @@ export class SwarmOrchestrator {
       const resumed = initializeResumedRunRecord({
         store: this.store,
         workspaceManager: this.workspaceManager,
+        config: this.config,
         runId: this.options.runId,
       })
       run = resumed.run

@@ -8,6 +8,7 @@ import {
   getChannelsByRun,
   getMessageReadWatermark,
   getSubscribedChannelsForAgent,
+  listChannelMessages,
   postMessage,
   readMessages,
 } from '@/store/channel-message-repo'
@@ -239,6 +240,13 @@ describe('channel and message repository: subscriptions and atomic watermarks', 
       // Watermarks are strictly monotonic and never regress
       const wm = advanceMessageReadWatermark(db, parent.id, channels.findings.id, 0)
       expect(wm.lastReadMessageId).toBe(m2.id)
+
+      // listChannelMessages returns full ordered history with parsed metadata and run scoping
+      const allFindings = listChannelMessages(db, run.id, channels.findings.id)
+      expect(allFindings.map((m) => m.id)).toEqual([m1.id, m2.id])
+      expect(allFindings[0]?.metadata).toEqual({ latencyMs: 42 })
+      expect(listChannelMessages(db, 'other-run', channels.findings.id)).toEqual([])
+      expect(listChannelMessages(db, run.id, channels.deadEnds.id)).toEqual([])
     } finally {
       db.close()
     }

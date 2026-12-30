@@ -83,6 +83,7 @@ export function initializeNewRunRecord(params: {
 export function initializeResumedRunRecord(params: {
   readonly store: SprawlStore
   readonly workspaceManager: WorkspaceManager
+  readonly config?: ResolvedRunConfig
   readonly runId: string | undefined
 }): { readonly run: RunRecord; readonly lastProcessedEventId: number } {
   const targetRunId = params.runId ?? params.workspaceManager.runId
@@ -99,6 +100,26 @@ export function initializeResumedRunRecord(params: {
       `Cannot resume run "${existing.id}": run is already in terminal status "${existing.status}"`,
       { runId: existing.id, status: existing.status },
     )
+  }
+
+  if (params.config !== undefined) {
+    params.store.updateRunConfig(existing.id, {
+      branchFactor: params.config.branchFactor,
+      maxDepth: params.config.maxDepth,
+      maxAgents: params.config.maxAgents,
+      maxConcurrent: params.config.maxConcurrent,
+      verifyCmd: params.config.verify ?? null,
+      verifyMode: params.config.verify !== undefined ? params.config.verifyMode : null,
+      verifyDirection:
+        params.config.verify !== undefined && params.config.verifyMode === 'numeric'
+          ? params.config.direction
+          : null,
+      targetScore:
+        params.config.verify !== undefined && params.config.verifyMode === 'numeric'
+          ? (params.config.targetScore ?? null)
+          : null,
+      config: { ...params.config },
+    })
   }
 
   const existingEvents = params.store.listEvents(existing.id)

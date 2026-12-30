@@ -24,6 +24,7 @@ import { TopZoneStripComponent, UrgencyBandComponent, VerticalDividerComponent }
 import {
   type AgentNodeView,
   buildTreeRows,
+  canAcceptBest,
   canExpandAgent,
   canOpenGate,
   canPruneAgent,
@@ -49,6 +50,7 @@ export interface ExposureRecordTuiOptions {
   readonly initialNarrowPane?: NarrowPane
   readonly logDirectory?: string
   readonly writeOutput?: (text: string) => void
+  readonly deferShutdownSummary?: boolean
 }
 
 const NARROW_PANE_ORDER: readonly NarrowPane[] = [
@@ -93,6 +95,7 @@ export class ExposureRecordTui {
   private state: ExposureState
   private readonly actions: ExposureActions
   private readonly writeOutput: (text: string) => void
+  private readonly deferShutdownSummary: boolean
 
   private selectedAgentId: string | undefined
   private activeTab: InspectorTab
@@ -125,6 +128,7 @@ export class ExposureRecordTui {
   private removeInputListener: (() => void) | undefined
   private started = false
   private stopped = false
+  private summaryPrinted = false
 
   constructor(options: ExposureRecordTuiOptions) {
     this.state = options.state
@@ -132,6 +136,7 @@ export class ExposureRecordTui {
     this.terminal = options.terminal ?? new ProcessTerminal()
     this.theme = createExposureTheme(options.themeOptions)
     this.writeOutput = options.writeOutput ?? ((text: string) => this.terminal.write(text))
+    this.deferShutdownSummary = options.deferShutdownSummary ?? false
 
     this.activeTab = options.initialTab ?? 'findings'
     this.narrowPane = options.initialNarrowPane ?? 'tree'
@@ -423,6 +428,7 @@ export class ExposureRecordTui {
     }
     this.started = true
     this.stopped = false
+    this.summaryPrinted = false
     this.removeInputListener = this.tui.addInputListener((data) => {
       if (matchesKey(data, Key.ctrl('c'))) {
         this.shutdown('sigint')
@@ -438,27 +444,27 @@ export class ExposureRecordTui {
 
   stop(printSummary = true): string {
     const summary = formatCompletionBanner(this.state)
-    if (this.stopped) {
-      return summary
+    if (!this.stopped) {
+      this.stopped = true
+      this.closeGateOverlay()
+      this.steerDock.close()
+      this.pruneConfirmBar.close()
+      this.removeInputListener?.()
+      this.removeInputListener = undefined
+      if (this.started) {
+        this.tui.stop({ preserveScreen: true })
+        this.started = false
+      }
     }
-    this.stopped = true
-    this.closeGateOverlay()
-    this.steerDock.close()
-    this.pruneConfirmBar.close()
-    this.removeInputListener?.()
-    this.removeInputListener = undefined
-    if (this.started) {
-      this.tui.stop({ preserveScreen: true })
-      this.started = false
-    }
-    if (printSummary) {
+    if (printSummary && !this.summaryPrinted) {
+      this.summaryPrinted = true
       this.writeOutput(`${summary}\n`)
     }
     return summary
   }
 
   private shutdown(reason: 'user_quit' | 'sigint'): void {
-    this.stop(true)
+    this.stop(!this.deferShutdownSummary)
     invokeCallback(this.actions.onPauseOrQuit?.(reason))
   }
 
@@ -761,10 +767,7 @@ export class ExposureRecordTui {
       case 'a':
         if (canOpenGate(this.state)) {
           this.openGateOverlay()
-        } else if (
-          this.state.verifyMode === 'numeric' &&
-          this.state.agents.some((agent) => agent.isLeading)
-        ) {
+        } else if (canAcceptBest(this.state)) {
           invokeCallback(this.actions.onAcceptBest?.())
         }
         return

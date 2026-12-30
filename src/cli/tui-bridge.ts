@@ -1,5 +1,4 @@
 import type { Terminal } from '@earendil-works/pi-tui'
-import { isRecord } from '@/adapters/driver'
 import {
   formatPromotionTarget,
   formatScoreDelta,
@@ -106,42 +105,6 @@ function formatClockTime(isoTimestamp: string): string {
 
 function mapPromotionModeToStrategy(mode: PromotionMode): RepoPromotionStrategy {
   return mode === 'patch' ? 'patch' : 'branch'
-}
-
-function readChannelMessagesRaw(
-  store: SprawlStore,
-  runId: string,
-  channelId: string,
-): MessageRecord[] {
-  const rows = store.db
-    .prepare('SELECT * FROM messages WHERE run_id = ? AND channel_id = ? ORDER BY id ASC')
-    .all(runId, channelId)
-
-  const messages: MessageRecord[] = []
-  for (const row of rows) {
-    let metadata: Readonly<Record<string, unknown>> | null = null
-    if (typeof row['metadata_json'] === 'string' && row['metadata_json'].length > 0) {
-      try {
-        const parsed: unknown = JSON.parse(row['metadata_json'])
-        if (isRecord(parsed)) {
-          metadata = parsed
-        }
-      } catch {
-        metadata = null
-      }
-    }
-    messages.push({
-      id: Number(row['id']),
-      runId: String(row['run_id']),
-      channelId: String(row['channel_id']),
-      senderAgentId: row['sender_agent_id'] === null ? null : String(row['sender_agent_id']),
-      senderLabel: String(row['sender_label']),
-      body: String(row['body']),
-      metadata,
-      createdAt: String(row['created_at']),
-    })
-  }
-  return messages
 }
 
 function buildScoreTrajectoryFromStore(
@@ -251,6 +214,7 @@ export class TuiOrchestratorBridge {
     const initialState = this.buildState()
     this.app = new ExposureRecordTui({
       state: initialState,
+      deferShutdownSummary: true,
       ...(options.terminal !== undefined ? { terminal: options.terminal } : {}),
       ...(options.themeOptions !== undefined ? { themeOptions: options.themeOptions } : {}),
       ...(options.writeOutput !== undefined ? { writeOutput: options.writeOutput } : {}),
@@ -318,7 +282,16 @@ export class TuiOrchestratorBridge {
           this.quitReason = reason
           try {
             if (reason === 'user_quit') {
-              await this.orchestrator.pause('Paused by user from Exposure Record TUI')
+              const run = this.store.isOpen ? this.store.getRun(this.runId) : null
+              const hasVerifiedNumericBest =
+                run !== null &&
+                run.verifyMode === 'numeric' &&
+                this.store.getBestVerifiedProposal(run.id, run.verifyDirection ?? 'max') !== null
+              if (hasVerifiedNumericBest) {
+                await this.orchestrator.cancel('Stopped by user from Exposure Record TUI')
+              } else {
+                await this.orchestrator.pause('Paused by user from Exposure Record TUI')
+              }
             } else {
               await this.orchestrator.cancel('Interrupted by SIGINT')
             }
@@ -430,7 +403,9 @@ export class TuiOrchestratorBridge {
       }
 
       case 'cap_reached':
-        this.capsReached = true
+        if (event.cap !== 'max_depth') {
+          this.capsReached = true
+        }
         break
 
       default:
@@ -633,7 +608,7 @@ export class TuiOrchestratorBridge {
     }
 
     for (const channel of channels) {
-      const rawMessages = readChannelMessagesRaw(this.store, run.id, channel.id)
+      const rawMessages = this.store.listChannelMessages(run.id, channel.id)
       if (channel.kind === 'findings' || channel.name === DEFAULT_CHANNEL_NAMES.findings) {
         rawMessages.forEach((msg, idx) => findings.push(mapMessage(channel, msg, idx)))
       } else if (channel.kind === 'dead_ends' || channel.name === DEFAULT_CHANNEL_NAMES.deadEnds) {
@@ -686,8 +661,7 @@ export class TuiOrchestratorBridge {
       maxDepth: run.maxDepth,
       ...(stopDelta !== undefined ? { stopDelta } : {}),
       elapsedLabel: formatElapsedLabel(elapsedMs),
-      capsReached:
-        this.capsReached || totalWorkers >= run.maxAgents || currentDepth >= run.maxDepth,
+      capsReached: this.capsReached || totalWorkers + run.branchFactor > run.maxAgents,
       agents: agentViews,
       channelMessages,
       findings,

@@ -410,3 +410,14 @@ export function readMessages(db: DatabaseSync, options: ReadMessagesOptions): Re
 
   return advanceWatermark ? withTransaction(db, execute, 'IMMEDIATE') : execute()
 }
+
+export function listChannelMessages(
+  db: DatabaseSync,
+  runId: string,
+  channelId: string,
+): MessageRecord[] {
+  return db
+    .prepare('SELECT * FROM messages WHERE run_id = ? AND channel_id = ? ORDER BY id ASC')
+    .all(runId, channelId)
+    .map((row) => mapMessageRow(row))
+}

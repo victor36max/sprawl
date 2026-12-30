@@ -1,5 +1,4 @@
 import { existsSync, readFileSync } from 'node:fs'
-import { isRecord } from '@/adapters/driver'
 import type { ParsedInspectCommand, ParsedStatusCommand } from '@/cli/parser'
 import {
   DEFAULT_CHANNEL_NAMES,
@@ -56,42 +55,6 @@ export interface RunStatusSummary {
   readonly reportPath: string | null
   readonly createdAt: string
   readonly updatedAt: string
-}
-
-function readAllChannelMessages(
-  store: SprawlStore,
-  runId: string,
-  channelId: string,
-): MessageRecord[] {
-  const rows = store.db
-    .prepare('SELECT * FROM messages WHERE run_id = ? AND channel_id = ? ORDER BY id ASC')
-    .all(runId, channelId)
-
-  const messages: MessageRecord[] = []
-  for (const row of rows) {
-    let metadata: Readonly<Record<string, unknown>> | null = null
-    if (typeof row['metadata_json'] === 'string' && row['metadata_json'].length > 0) {
-      try {
-        const parsed: unknown = JSON.parse(row['metadata_json'])
-        if (isRecord(parsed)) {
-          metadata = parsed
-        }
-      } catch {
-        metadata = null
-      }
-    }
-    messages.push({
-      id: Number(row['id']),
-      runId: String(row['run_id']),
-      channelId: String(row['channel_id']),
-      senderAgentId: row['sender_agent_id'] === null ? null : String(row['sender_agent_id']),
-      senderLabel: String(row['sender_label']),
-      body: String(row['body']),
-      metadata,
-      createdAt: String(row['created_at']),
-    })
-  }
-  return messages
 }
 
 export function discoverRunDirectories(options: StatusInspectOptions = {}): RunDirectory[] {
@@ -515,7 +478,7 @@ export function handleInspectCommand(
 
       const channelMessages = targetChannels.map((channel) => ({
         channel,
-        messages: readAllChannelMessages(store, run.id, channel.id),
+        messages: store.listChannelMessages(run.id, channel.id),
       }))
       const children = store.getAgentChildren(agent.id)
       const proposals = store.listProposals(run.id, { agentId: agent.id })
@@ -575,7 +538,7 @@ export function handleInspectCommand(
           stderr: `Channel "${command.channel}" not found in run "${run.id}". Available channels: ${channels.map((ch) => ch.name).join(', ')}\n`,
         }
       }
-      const messages = readAllChannelMessages(store, run.id, channel.id)
+      const messages = store.listChannelMessages(run.id, channel.id)
 
       if (command.json) {
         return {
@@ -601,7 +564,7 @@ export function handleInspectCommand(
     const winnerProposal =
       run.winnerProposalId !== null ? store.getProposal(run.winnerProposalId) : null
     const channelsWithMessages = channels.map((channel) => {
-      const messages = readAllChannelMessages(store, run.id, channel.id)
+      const messages = store.listChannelMessages(run.id, channel.id)
       return {
         channel,
         messageCount: messages.length,

@@ -363,6 +363,16 @@ export function canOpenGate(state: ExposureState): boolean {
   return state.pendingGate !== undefined && state.pendingGate !== null
 }
 
+export function canAcceptBest(state: ExposureState): boolean {
+  if (canOpenGate(state)) {
+    return false
+  }
+  if (state.status === 'completed' || state.status === 'failed' || state.status === 'cancelled') {
+    return false
+  }
+  return state.verifyMode === 'numeric' && state.agents.some((agent) => agent.isLeading)
+}
+
 export function formatCompletionBanner(state: ExposureState): string {
   const completion = state.completion
   const resumeCmd = completion?.resumeCommand ?? `sprawl resume ${state.runId}`

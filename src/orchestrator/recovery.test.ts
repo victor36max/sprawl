@@ -975,4 +975,70 @@ describe('orchestrator/recovery', () => {
     now += 200
     expect(wd.sweep().stalls.some((s) => s.agent.id === parent.id)).toBe(false)
   })
+
+  it('persists resumed ResolvedRunConfig overrides to the SQLite runs table', async () => {
+    const root = makeTempDir('sprawl-rec-override-')
+    const detection = await detectWorkspace(root)
+    const wm = createWorkspaceManager({ runId: 'rec-override', detection })
+    await wm.init()
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    const original = initializeNewRunRecord({
+      store,
+      workspaceManager: wm,
+      config: {
+        ...CONFIG,
+        branchFactor: 2,
+        maxDepth: 1,
+        maxAgents: 4,
+        maxConcurrent: 1,
+        verify: 'node score.js',
+        verifyMode: 'numeric',
+        direction: 'max',
+        targetScore: 95,
+      },
+      prompt: 'Resume override persistence test',
+      runId: 'rec-override',
+    })
+    expect(original.maxConcurrent).toBe(1)
+    expect(original.targetScore).toBe(95)
+
+    const overriddenConfig: ResolvedRunConfig = {
+      ...CONFIG,
+      branchFactor: 3,
+      maxDepth: 4,
+      maxAgents: 18,
+      maxConcurrent: 5,
+      verify: 'node score-v2.js',
+      verifyMode: 'numeric',
+      direction: 'min',
+      targetScore: 12,
+      maxTimeMs: 60_000,
+    }
+
+    const { run: resumed } = initializeResumedRunRecord({
+      store,
+      workspaceManager: wm,
+      config: overriddenConfig,
+      runId: 'rec-override',
+    })
+
+    expect(resumed.branchFactor).toBe(3)
+    expect(resumed.maxDepth).toBe(4)
+    expect(resumed.maxAgents).toBe(18)
+    expect(resumed.maxConcurrent).toBe(5)
+    expect(resumed.verifyCmd).toBe('node score-v2.js')
+    expect(resumed.verifyMode).toBe('numeric')
+    expect(resumed.verifyDirection).toBe('min')
+    expect(resumed.targetScore).toBe(12)
+    expect(resumed.config['maxTimeMs']).toBe(60_000)
+
+    const persisted = store.getRun('rec-override')
+    expect(persisted?.maxConcurrent).toBe(5)
+    expect(persisted?.maxAgents).toBe(18)
+    expect(persisted?.maxDepth).toBe(4)
+    expect(persisted?.branchFactor).toBe(3)
+    expect(persisted?.targetScore).toBe(12)
+  })
 })

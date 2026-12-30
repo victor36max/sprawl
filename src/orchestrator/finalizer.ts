@@ -1,5 +1,5 @@
 import { join } from 'node:path'
-import { isRecord, type AgentTurnEvent, type CliDriver, type HarnessKind } from '@/adapters/driver'
+import type { AgentTurnEvent, CliDriver, HarnessKind } from '@/adapters/driver'
 import type { ResolvedRunConfig } from '@/config/loader'
 import { validateSpawnDiversity } from '@/mcp/diversity'
 import type { SpawnChildSpec } from '@/mcp/types'
@@ -63,34 +63,7 @@ function readAllChannelMessages(
   if (channel === null) {
     return []
   }
-  const rows = store.db
-    .prepare('SELECT * FROM messages WHERE run_id = ? AND channel_id = ? ORDER BY id ASC')
-    .all(runId, channel.id)
-
-  const messages: MessageRecord[] = []
-  for (const row of rows) {
-    const metadataRaw = row['metadata_json']
-    let metadata: Readonly<Record<string, unknown>> | null = null
-    if (typeof metadataRaw === 'string' && metadataRaw.length > 0) {
-      try {
-        const parsedMetadata: unknown = JSON.parse(metadataRaw)
-        metadata = isRecord(parsedMetadata) ? parsedMetadata : null
-      } catch {
-        metadata = null
-      }
-    }
-    messages.push({
-      id: Number(row['id']),
-      runId: String(row['run_id']),
-      channelId: String(row['channel_id']),
-      senderAgentId: row['sender_agent_id'] === null ? null : String(row['sender_agent_id']),
-      senderLabel: String(row['sender_label']),
-      body: String(row['body']),
-      metadata,
-      createdAt: String(row['created_at']),
-    })
-  }
-  return messages
+  return store.listChannelMessages(runId, channel.id)
 }
 
 export function collectChannelMessagesByName(

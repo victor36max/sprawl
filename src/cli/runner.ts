@@ -123,7 +123,9 @@ export function mergeResumedRunConfig(
   const verify = overrides.verify ?? existingRun.verifyCmd ?? undefined
   const verifyMode = overrides.verifyMode ?? existingRun.verifyMode ?? loadedConfig.verifyMode
   const direction = overrides.direction ?? existingRun.verifyDirection ?? loadedConfig.direction
-  const targetScore = overrides.targetScore ?? existingRun.targetScore ?? undefined
+  const targetScore =
+    overrides.targetScore ??
+    (verifyMode === 'numeric' ? (existingRun.targetScore ?? undefined) : undefined)
   const maxTimeMs =
     overrides.maxTimeMs ?? readPersistedNumber(persisted, 'maxTimeMs') ?? loadedConfig.maxTimeMs
   const maxCost =
@@ -179,9 +181,6 @@ function resolveTuiExitCode(
   result: OrchestratorRunResult,
   quitReason: 'user_quit' | 'sigint' | null,
 ): number {
-  if (quitReason === 'sigint') {
-    return 130
-  }
   if (
     result.outcome === 'solved' ||
     result.outcome === 'accepted' ||
@@ -189,6 +188,9 @@ function resolveTuiExitCode(
     result.outcome === 'paused'
   ) {
     return 0
+  }
+  if (quitReason === 'sigint') {
+    return 130
   }
   return 1
 }

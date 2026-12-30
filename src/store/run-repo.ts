@@ -14,6 +14,7 @@ import {
   type CreateRunResult,
   type RunRecord,
   type RunStatus,
+  type UpdateRunConfigInput,
 } from '@/store/types'
 
 function assertPositiveInt(value: number, label: string): void {
@@ -223,6 +224,70 @@ export function setRunWinnerProposal(
     const updatedAt = nowIso(clock)
     db.prepare('UPDATE runs SET winner_proposal_id = ?, updated_at = ? WHERE id = ?').run(
       proposalId,
+      updatedAt,
+      runId,
+    )
+
+    const updated = getRun(db, runId)
+    if (!updated) {
+      throw new StoreNotFoundError(`Run "${runId}" not found after update`)
+    }
+    return updated
+  })
+}
+
+export function updateRunConfig(
+  db: DatabaseSync,
+  runId: string,
+  input: UpdateRunConfigInput,
+  clock?: Clock,
+): RunRecord {
+  return withTransaction(db, () => {
+    const existing = getRun(db, runId)
+    if (!existing) {
+      throw new StoreNotFoundError(`Run "${runId}" not found`)
+    }
+
+    const branchFactor = input.branchFactor ?? existing.branchFactor
+    const maxDepth = input.maxDepth ?? existing.maxDepth
+    const maxAgents = input.maxAgents ?? existing.maxAgents
+    const maxConcurrent = input.maxConcurrent ?? existing.maxConcurrent
+    assertPositiveInt(branchFactor, 'branchFactor')
+    assertNonNegativeInt(maxDepth, 'maxDepth')
+    assertPositiveInt(maxAgents, 'maxAgents')
+    assertPositiveInt(maxConcurrent, 'maxConcurrent')
+
+    const verifyCmd = input.verifyCmd !== undefined ? input.verifyCmd : existing.verifyCmd
+    const verifyMode = input.verifyMode !== undefined ? input.verifyMode : existing.verifyMode
+    const verifyDirection =
+      input.verifyDirection !== undefined ? input.verifyDirection : existing.verifyDirection
+    const targetScore = input.targetScore !== undefined ? input.targetScore : existing.targetScore
+    const configJson = JSON.stringify(input.config !== undefined ? input.config : existing.config)
+    const updatedAt = nowIso(clock)
+
+    db.prepare(
+      `UPDATE runs
+       SET branch_factor = ?,
+           max_depth = ?,
+           max_agents = ?,
+           max_concurrent = ?,
+           verify_cmd = ?,
+           verify_mode = ?,
+           verify_direction = ?,
+           target_score = ?,
+           config_json = ?,
+           updated_at = ?
+       WHERE id = ?`,
+    ).run(
+      branchFactor,
+      maxDepth,
+      maxAgents,
+      maxConcurrent,
+      verifyCmd,
+      verifyMode,
+      verifyDirection,
+      targetScore,
+      configJson,
       updatedAt,
       runId,
     )
