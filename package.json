@@ -1,0 +1,32 @@
+{
+  "name": "sprawl",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Token-insensitive CLI metaharness orchestrating diverse external coding-agent CLIs over scoped and global message boards",
+  "bin": {
+    "sprawl": "./dist/sprawl"
+  },
+  "type": "module",
+  "scripts": {
+    "format": "oxfmt --write .",
+    "format:check": "oxfmt --check .",
+    "lint": "oxlint --type-aware --deny-warnings .",
+    "test:lint": "node tools/test-lint.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:coverage": "vitest run --coverage",
+    "build:cli": "bun build src/cli.ts --compile --outfile dist/sprawl",
+    "smoke:cli": "bun run build:cli && ./dist/sprawl --version && ./dist/sprawl --help"
+  },
+  "devDependencies": {
+    "@tsconfig/strictest": "^2.0.9",
+    "@types/node": "^26.6.11",
+    "@vitest/coverage-v8": "5.1.2",
+    "oxfmt": "^0.80.0",
+    "oxlint": "^1.95.0",
+    "oxlint-tsgolint": "^7.0.2009",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
+  },
+  "packageManager": "bun@1.4.5"
+}

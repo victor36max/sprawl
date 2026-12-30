@@ -8,7 +8,7 @@ web
 
 ## Stack
 
-TypeScript on Bun (`bun 1.4.5`, `nodejs 26.13.1`), `@earendil-works/pi-tui` (terminal TUI with `TuiAltScreen`, CSI 2026 differential rendering, `VStack`/`HStack`/`ScrollView`, `showOverlay`, OKLCH/OKHSL/truecolor + 256-color + `NO_COLOR`), `node:sqlite` (WAL mode), MCP SDK. *(Note: `## Platform` uses `web` schema sentinel; actual delivery surface is an ANSI terminal TUI built on `@earendil-works/pi-tui` across 60–160+ columns.)*
+TypeScript on Bun (`bun 1.4.5`, `nodejs 26.13.1`), `@earendil-works/pi-tui` (terminal TUI with `TuiAltScreen`, CSI 2026 differential rendering, `VStack`/`HStack`/`ScrollView`, `showOverlay`, OKLCH/OKHSL/truecolor + 256-color + `NO_COLOR`), `node:sqlite` (WAL mode), MCP SDK. _(Note: `## Platform` uses `web` schema sentinel; actual delivery surface is an ANSI terminal TUI built on `@earendil-works/pi-tui` across 60–160+ columns.)_
 
 ## Users
 
