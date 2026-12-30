@@ -594,9 +594,14 @@ export class SwarmOrchestrator {
         return
       }
 
-      const startedTurn = await this.runner.startOrWakeAgent(agentId, { resumed, isWake })
-      if (!startedTurn) {
+      let startedTurn = false
+      try {
+        startedTurn = await this.runner.startOrWakeAgent(agentId, { resumed, isWake })
+      } catch (error) {
         this.semaphore.release(agentId)
+        throw error
+      }
+      if (!startedTurn) {
         this.requestQuiescenceCheck()
       }
     })()
@@ -625,7 +630,7 @@ export class SwarmOrchestrator {
       return
     }
     const agent = this.store.getAgent(agentId)
-    if (agent === null || TERMINAL_AGENT_STATUSES.has(agent.status)) {
+    if (agent === null || agent.status === 'running' || TERMINAL_AGENT_STATUSES.has(agent.status)) {
       return
     }
     if (

@@ -314,13 +314,13 @@ export async function recoverResumedRunState(params: {
       for (const proposal of pendingApprovedProposals) {
         evaluator.markEvaluated(proposal.id)
       }
-      await evaluator.openHumanGate(firstApproved, null)
       for (let i = 1; i < pendingApprovedProposals.length; i += 1) {
         const queuedProposal = pendingApprovedProposals[i]
         if (queuedProposal !== undefined) {
           evaluator.enqueuePendingHumanGate(queuedProposal, null)
         }
       }
+      await evaluator.openHumanGate(firstApproved, null)
     }
   } else if (run.status === 'paused_human') {
     store.updateRunStatus(run.id, 'running')

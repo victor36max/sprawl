@@ -2517,4 +2517,168 @@ describe('SwarmOrchestrator stateful lifecycle tests', () => {
     expect(readFileSync(join(exportDir3, 'answer.txt'), 'utf8')).toContain('verified-before-crash')
     expect(harness3.getActiveHandleIds()).toEqual([])
   })
+
+  it('prevents mid-turn sendTurn after clean-exit restart when old stop() overlaps slow driver.start() and mid-turn steer()', async () => {
+    const root = makeTempDir('sprawl-orch-clean-race-')
+    const detection = await detectWorkspace(root)
+    const wm = createWorkspaceManager({ runId: 'orch-clean-race', detection })
+    await wm.init()
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    let a1StartCount = 0
+    let a1Queue1: AsyncEventQueue<AgentTurnEvent> | undefined
+    let a1Queue2: AsyncEventQueue<AgentTurnEvent> | undefined
+    const a1Session2SendTurns: string[] = []
+    let a1Session2ActiveTurn = false
+    let midTurnSendTurnObserved = false
+
+    let a1Started1!: () => void
+    const a1Started1Promise = new Promise<void>((r) => {
+      a1Started1 = r
+    })
+    let stop1Entered!: () => void
+    const stop1EnteredPromise = new Promise<void>((r) => {
+      stop1Entered = r
+    })
+    let releaseStop1!: () => void
+    const stop1Gate = new Promise<void>((r) => {
+      releaseStop1 = r
+    })
+    let start2Entered!: () => void
+    const start2EnteredPromise = new Promise<void>((r) => {
+      start2Entered = r
+    })
+    let releaseStart2!: () => void
+    const start2Gate = new Promise<void>((r) => {
+      releaseStart2 = r
+    })
+    let a1Session2Delivered!: () => void
+    const a1Session2DeliveredPromise = new Promise<void>((r) => {
+      a1Session2Delivered = r
+    })
+
+    const makeDriver = (kind: HarnessKind): CliDriver => ({
+      kind,
+      async checkAvailable() {
+        return { available: true }
+      },
+      async start(opts): Promise<AgentSessionHandle> {
+        const q = new AsyncEventQueue<AgentTurnEvent>()
+        if (opts.agentId !== 'a1') {
+          q.push({ type: 'turn_complete' })
+          return {
+            pid: undefined,
+            sessionId: `sess-${opts.agentId}`,
+            async sendTurn() {
+              q.push({ type: 'turn_complete' })
+            },
+            events: () => q,
+            async stop() {
+              q.close()
+            },
+          }
+        }
+
+        a1StartCount += 1
+        if (a1StartCount === 1) {
+          a1Queue1 = q
+          a1Started1()
+          return {
+            pid: undefined,
+            sessionId: 'sess-a1-race',
+            async sendTurn() {},
+            events: () => q,
+            async stop() {
+              q.close()
+              stop1Entered()
+              await stop1Gate
+            },
+          }
+        }
+
+        a1Queue2 = q
+        start2Entered()
+        await start2Gate
+        a1Session2ActiveTurn = true
+        return {
+          pid: undefined,
+          sessionId: opts.resumeSessionId ?? 'sess-a1-race',
+          async sendTurn(message: string) {
+            if (a1Session2ActiveTurn) {
+              midTurnSendTurnObserved = true
+            }
+            a1Session2SendTurns.push(message)
+            a1Session2Delivered()
+            q.push({ type: 'turn_complete' })
+          },
+          events: () => q,
+          async stop() {
+            q.close()
+          },
+        }
+      },
+    })
+
+    const orch = trackOrchestrator(
+      createSwarmOrchestrator({
+        store,
+        workspaceManager: wm,
+        drivers: new Map<HarnessKind, CliDriver>([
+          ['agy', makeDriver('agy')],
+          ['pi', makeDriver('pi')],
+        ]),
+        config: makeConfig({ branchFactor: 2, maxConcurrent: 2 }),
+        prompt: 'End-to-end clean-exit restart race protection',
+        runId: 'orch-clean-race',
+        watchdog: { intervalMs: 60_000 },
+      }),
+    )
+
+    const runPromise = orch.start()
+    await a1Started1Promise
+
+    // Post unread finding so a1 immediately reschedules a fresh session on clean exit
+    const findingsCh = store.getChannelByName('orch-clean-race', '#findings')!
+    store.postChannelMessage({
+      runId: 'orch-clean-race',
+      channelId: findingsCh.id,
+      senderAgentId: null,
+      senderLabel: 'peer',
+      body: 'Unread finding before clean exit',
+    })
+    a1Queue1?.push({ type: 'exit', exitCode: 0 })
+    a1Queue1?.close()
+
+    await Promise.all([stop1EnteredPromise, start2EnteredPromise])
+
+    // Release session 1 stop() while session 2 is still awaiting driver.start(), and give
+    // session 1's .finally time to complete before session 2 finishes starting.
+    releaseStop1()
+    await new Promise((r) => setTimeout(r, 25))
+
+    // Finish starting session 2, then steer a1 mid-turn via orchestrator.steer()
+    releaseStart2()
+    await new Promise((r) => setTimeout(r, 25))
+
+    await orch.steer({ scope: 'agent', agentId: 'a1' }, 'Mid-turn steering directive')
+    await new Promise((r) => setTimeout(r, 25))
+
+    // Must NOT have invoked sendTurn mid-turn!
+    expect(midTurnSendTurnObserved).toBe(false)
+    expect(a1Session2SendTurns).toEqual([])
+
+    // Completing session 2's turn delivers the queued steering at the turn boundary
+    a1Session2ActiveTurn = false
+    a1Queue2?.push({ type: 'turn_complete' })
+    await a1Session2DeliveredPromise
+
+    expect(midTurnSendTurnObserved).toBe(false)
+    expect(a1Session2SendTurns).toHaveLength(1)
+    expect(a1Session2SendTurns[0]).toContain('Mid-turn steering directive')
+
+    await orch.cancel('Race verified')
+    const result = await runPromise
+    expect(result.outcome).toBe('cancelled')
+  })
 })

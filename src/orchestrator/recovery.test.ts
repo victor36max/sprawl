@@ -22,11 +22,17 @@ import { createWorkspaceManager } from '@/workspace/manager'
 
 const tempDirs: string[] = []
 const openStores: SprawlStore[] = []
+const activeEvaluators: ProposalEvaluator[] = []
 
 function makeTempDir(prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), prefix))
   tempDirs.push(dir)
   return dir
+}
+
+function trackEvaluator(evaluator: ProposalEvaluator): ProposalEvaluator {
+  activeEvaluators.push(evaluator)
+  return evaluator
 }
 
 const CONFIG: ResolvedRunConfig = {
@@ -56,7 +62,13 @@ const CONFIG: ResolvedRunConfig = {
   sources: {},
 }
 
-afterEach(() => {
+afterEach(async () => {
+  while (activeEvaluators.length > 0) {
+    const evaluator = activeEvaluators.pop()
+    if (evaluator !== undefined) {
+      await evaluator.waitForAll()
+    }
+  }
   while (openStores.length > 0) {
     openStores.pop()?.close()
   }
@@ -149,25 +161,27 @@ describe('orchestrator/recovery', () => {
       onWakeAgent: (req) => woken.push(req.agentId),
     })
     const wd = new SwarmWatchdog({ store, runId: run.id, startedAtMs: 0 })
-    const evaluator = new ProposalEvaluator({
-      runId: run.id,
-      store,
-      workspaceManager: wm2,
-      drivers: new Map<HarnessKind, CliDriver>(),
-      config: CONFIG,
-      semaphore: sem,
-      router,
-      watchdog: wd,
-      signal: new AbortController().signal,
-      autoApproveHumanGate: false,
-      callbacks: {
-        emit: () => {},
-        isRunActive: () => true,
-        onScheduleWake: (id) => woken.push(id),
-        onRequestQuiescenceCheck: () => {},
-        onImmediateWinner: async () => {},
-      },
-    })
+    const evaluator = trackEvaluator(
+      new ProposalEvaluator({
+        runId: run.id,
+        store,
+        workspaceManager: wm2,
+        drivers: new Map<HarnessKind, CliDriver>(),
+        config: CONFIG,
+        semaphore: sem,
+        router,
+        watchdog: wd,
+        signal: new AbortController().signal,
+        autoApproveHumanGate: false,
+        callbacks: {
+          emit: () => {},
+          isRunActive: () => true,
+          onScheduleWake: (id) => woken.push(id),
+          onRequestQuiescenceCheck: () => {},
+          onImmediateWinner: async () => {},
+        },
+      }),
+    )
 
     const resumedLaunches: string[] = []
     await recoverResumedRunState({
@@ -329,27 +343,29 @@ describe('orchestrator/recovery', () => {
     const sem = new ConcurrencySemaphore(2)
     const router = new MessageRouter({ store, runId: headlessRun.id, onWakeAgent: () => {} })
     const wd = new SwarmWatchdog({ store, runId: headlessRun.id, startedAtMs: 0 })
-    const evaluator = new ProposalEvaluator({
-      runId: headlessRun.id,
-      store,
-      workspaceManager: wm2,
-      drivers: new Map<HarnessKind, CliDriver>(),
-      config: CONFIG,
-      semaphore: sem,
-      router,
-      watchdog: wd,
-      signal: new AbortController().signal,
-      autoApproveHumanGate: true,
-      callbacks: {
-        emit: () => {},
-        isRunActive: () => true,
-        onScheduleWake: () => {},
-        onRequestQuiescenceCheck: () => {},
-        onImmediateWinner: async (params) => {
-          winners.push(params.proposalId)
+    const evaluator = trackEvaluator(
+      new ProposalEvaluator({
+        runId: headlessRun.id,
+        store,
+        workspaceManager: wm2,
+        drivers: new Map<HarnessKind, CliDriver>(),
+        config: CONFIG,
+        semaphore: sem,
+        router,
+        watchdog: wd,
+        signal: new AbortController().signal,
+        autoApproveHumanGate: true,
+        callbacks: {
+          emit: () => {},
+          isRunActive: () => true,
+          onScheduleWake: () => {},
+          onRequestQuiescenceCheck: () => {},
+          onImmediateWinner: async (params) => {
+            winners.push(params.proposalId)
+          },
         },
-      },
-    })
+      }),
+    )
 
     await recoverResumedRunState({
       store,
@@ -448,6 +464,7 @@ describe('orchestrator/recovery', () => {
       scheduleLaunch: (id) => launched.push(id),
       terminatePruned: async () => {},
     })
+    await evaluator.waitForAll()
 
     // Workspace creation failure did NOT launch badChild and marked it failed
     expect(launched).not.toContain(badChild.id)
@@ -506,27 +523,29 @@ describe('orchestrator/recovery', () => {
     const pfSem = new ConcurrencySemaphore(2)
     const pfRouter = new MessageRouter({ store: store1, runId: pfRun.id, onWakeAgent: () => {} })
     const pfWd = new SwarmWatchdog({ store: store1, runId: pfRun.id, startedAtMs: 0 })
-    const pfEval = new ProposalEvaluator({
-      runId: pfRun.id,
-      store: store1,
-      workspaceManager: wm1,
-      drivers: new Map<HarnessKind, CliDriver>(),
-      config: CONFIG,
-      semaphore: pfSem,
-      router: pfRouter,
-      watchdog: pfWd,
-      signal: new AbortController().signal,
-      autoApproveHumanGate: false,
-      callbacks: {
-        emit: () => {},
-        isRunActive: () => true,
-        onScheduleWake: () => {},
-        onRequestQuiescenceCheck: () => {},
-        onImmediateWinner: async (params) => {
-          pfWinners.push({ proposalId: params.proposalId, outcome: params.outcome })
+    const pfEval = trackEvaluator(
+      new ProposalEvaluator({
+        runId: pfRun.id,
+        store: store1,
+        workspaceManager: wm1,
+        drivers: new Map<HarnessKind, CliDriver>(),
+        config: CONFIG,
+        semaphore: pfSem,
+        router: pfRouter,
+        watchdog: pfWd,
+        signal: new AbortController().signal,
+        autoApproveHumanGate: false,
+        callbacks: {
+          emit: () => {},
+          isRunActive: () => true,
+          onScheduleWake: () => {},
+          onRequestQuiescenceCheck: () => {},
+          onImmediateWinner: async (params) => {
+            pfWinners.push({ proposalId: params.proposalId, outcome: params.outcome })
+          },
         },
-      },
-    })
+      }),
+    )
 
     const { run: resumedPf } = initializeResumedRunRecord({
       store: store1,
@@ -594,27 +613,29 @@ describe('orchestrator/recovery', () => {
     const numSem = new ConcurrencySemaphore(2)
     const numRouter = new MessageRouter({ store: store2, runId: numRun.id, onWakeAgent: () => {} })
     const numWd = new SwarmWatchdog({ store: store2, runId: numRun.id, startedAtMs: 0 })
-    const numEval = new ProposalEvaluator({
-      runId: numRun.id,
-      store: store2,
-      workspaceManager: wm2,
-      drivers: new Map<HarnessKind, CliDriver>(),
-      config: CONFIG,
-      semaphore: numSem,
-      router: numRouter,
-      watchdog: numWd,
-      signal: new AbortController().signal,
-      autoApproveHumanGate: false,
-      callbacks: {
-        emit: () => {},
-        isRunActive: () => true,
-        onScheduleWake: () => {},
-        onRequestQuiescenceCheck: () => {},
-        onImmediateWinner: async (params) => {
-          numWinners.push(params.proposalId)
+    const numEval = trackEvaluator(
+      new ProposalEvaluator({
+        runId: numRun.id,
+        store: store2,
+        workspaceManager: wm2,
+        drivers: new Map<HarnessKind, CliDriver>(),
+        config: CONFIG,
+        semaphore: numSem,
+        router: numRouter,
+        watchdog: numWd,
+        signal: new AbortController().signal,
+        autoApproveHumanGate: false,
+        callbacks: {
+          emit: () => {},
+          isRunActive: () => true,
+          onScheduleWake: () => {},
+          onRequestQuiescenceCheck: () => {},
+          onImmediateWinner: async (params) => {
+            numWinners.push(params.proposalId)
+          },
         },
-      },
-    })
+      }),
+    )
 
     const { run: resumedBelow } = initializeResumedRunRecord({
       store: store2,
@@ -659,5 +680,134 @@ describe('orchestrator/recovery', () => {
     })
     expect(numWinners).toEqual([metTarget.id])
     expect(numLaunches2).toEqual([])
+  })
+
+  it('enqueues remaining approved proposals before opening the first Human Gate on resume so synchronous resolution never orphans them', async () => {
+    const root = makeTempDir('sprawl-rec-multi-gate-')
+    const detection = await detectWorkspace(root)
+    const wm = createWorkspaceManager({ runId: 'rec-multi-gate', detection })
+    await wm.init()
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    const { run, channels } = store.createRun({
+      id: 'rec-multi-gate',
+      prompt: 'Multi-gate resume ordering test',
+      mode: 'non-repo',
+      rootPath: root,
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 6,
+      maxConcurrent: 2,
+    })
+
+    const ws1 = await wm.createRootWorkspace('a1')
+    const ws2 = await wm.createRootWorkspace('a2')
+    store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'H1',
+      angle: 'A1',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'sleeping',
+      workspacePath: ws1.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+    store.createAgent({
+      id: 'a2',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'H2',
+      angle: 'A2',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'sleeping',
+      workspacePath: ws2.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+    const critic = store.createAgent({
+      id: 'critic-1',
+      runId: run.id,
+      depth: 0,
+      role: 'critic',
+      hypothesis: 'Audit',
+      angle: 'Refute',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'completed',
+      workspacePath: ws1.path,
+    })
+
+    const p1 = store.createProposal({ runId: run.id, agentId: 'a1', summary: 'Approved 1' })
+    const p2 = store.createProposal({ runId: run.id, agentId: 'a2', summary: 'Approved 2' })
+    for (const proposal of [p1, p2]) {
+      store.recordProposalCriticVerdict(proposal.id, {
+        criticAgentId: critic.id,
+        verdict: 'approved',
+      })
+      store.recordProposalHumanDecision(proposal.id, 'pending')
+    }
+    store.updateRunStatus(run.id, 'paused_human')
+
+    const sem = new ConcurrencySemaphore(2)
+    const router = new MessageRouter({ store, runId: run.id, onWakeAgent: () => {} })
+    const wd = new SwarmWatchdog({ store, runId: run.id, startedAtMs: 0 })
+    const openedProposalIds: string[] = []
+    let steerP1Promise: Promise<void> | undefined
+
+    const evaluator = trackEvaluator(
+      new ProposalEvaluator({
+        runId: run.id,
+        store,
+        workspaceManager: wm,
+        drivers: new Map<HarnessKind, CliDriver>(),
+        config: CONFIG,
+        semaphore: sem,
+        router,
+        watchdog: wd,
+        signal: new AbortController().signal,
+        autoApproveHumanGate: false,
+        callbacks: {
+          emit: (ev) => {
+            if (ev.type === 'human_gate_opened') {
+              openedProposalIds.push(ev.gate.proposal.id)
+              if (ev.gate.proposal.id === p1.id) {
+                steerP1Promise = evaluator.steerHumanGate(p1.id, 'Refine first proposal')
+              }
+            }
+          },
+          isRunActive: () => true,
+          onScheduleWake: () => {},
+          onRequestQuiescenceCheck: () => {},
+          onImmediateWinner: async () => {},
+        },
+      }),
+    )
+
+    const { run: resumedRun } = initializeResumedRunRecord({
+      store,
+      workspaceManager: wm,
+      runId: run.id,
+    })
+    await recoverResumedRunState({
+      store,
+      workspaceManager: wm,
+      config: CONFIG,
+      run: resumedRun,
+      router,
+      evaluator,
+      autoApproveHumanGate: false,
+      emit: () => {},
+      scheduleLaunch: () => {},
+      scheduleWake: () => {},
+    })
+    await steerP1Promise
+
+    expect(openedProposalIds).toEqual([p1.id, p2.id])
+    expect(evaluator.getPendingHumanGate()?.proposal.id).toBe(p2.id)
+    expect(store.getProposal(p1.id)?.humanDecision).toBe('steered')
+    expect(sem.isPaused).toBe(true)
   })
 })

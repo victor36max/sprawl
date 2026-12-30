@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -17,6 +17,7 @@ import { OrchestratorError, type OrchestratorEvent } from '@/orchestrator/types'
 import { SwarmWatchdog } from '@/orchestrator/watchdog'
 import { SprawlStore } from '@/store/index'
 import { detectWorkspace } from '@/workspace/detect'
+import { runGit } from '@/workspace/git'
 import { createWorkspaceManager } from '@/workspace/manager'
 
 const tempDirs: string[] = []
@@ -157,30 +158,32 @@ describe('ProposalEvaluator', () => {
       confidence: 0.9,
     })
 
-    const evaluator = new ProposalEvaluator({
-      runId: run.id,
-      store,
-      workspaceManager: wm,
-      drivers: new Map<HarnessKind, CliDriver>([
-        ['agy', makeCriticDriver('agy', criticJson)],
-        ['pi', makeCriticDriver('pi', criticJson)],
-      ]),
-      config: CONFIG,
-      semaphore: sem,
-      router,
-      watchdog: wd,
-      signal: new AbortController().signal,
-      autoApproveHumanGate: false,
-      callbacks: {
-        emit: (ev) => events.push(ev),
-        isRunActive: () => true,
-        onScheduleWake: (id) => wakes.push(id),
-        onRequestQuiescenceCheck: () => {},
-        onImmediateWinner: async (params) => {
-          winners.push(params.proposalId)
+    const evaluator = trackEvaluator(
+      new ProposalEvaluator({
+        runId: run.id,
+        store,
+        workspaceManager: wm,
+        drivers: new Map<HarnessKind, CliDriver>([
+          ['agy', makeCriticDriver('agy', criticJson)],
+          ['pi', makeCriticDriver('pi', criticJson)],
+        ]),
+        config: CONFIG,
+        semaphore: sem,
+        router,
+        watchdog: wd,
+        signal: new AbortController().signal,
+        autoApproveHumanGate: false,
+        callbacks: {
+          emit: (ev) => events.push(ev),
+          isRunActive: () => true,
+          onScheduleWake: (id) => wakes.push(id),
+          onRequestQuiescenceCheck: () => {},
+          onImmediateWinner: async (params) => {
+            winners.push(params.proposalId)
+          },
         },
-      },
-    })
+      }),
+    )
 
     // Proposal 1 -> Critic approves -> Human Gate opens -> Steer
     const p1 = store.createProposal({ runId: run.id, agentId: a1.id, summary: 'Draft v1' })
@@ -313,34 +316,36 @@ describe('ProposalEvaluator', () => {
     const openedProposalIds: string[] = []
     const winners: string[] = []
 
-    const evaluator = new ProposalEvaluator({
-      runId: run.id,
-      store,
-      workspaceManager: wm,
-      drivers: new Map<HarnessKind, CliDriver>([
-        ['agy', spyingDriver('agy')],
-        ['pi', spyingDriver('pi')],
-      ]),
-      config: { ...CONFIG, maxDepth: 0, maxAgents: 2 },
-      semaphore: sem,
-      router,
-      watchdog: wd,
-      signal: new AbortController().signal,
-      autoApproveHumanGate: false,
-      callbacks: {
-        emit: (ev) => {
-          if (ev.type === 'human_gate_opened') {
-            openedProposalIds.push(ev.gate.proposal.id)
-          }
+    const evaluator = trackEvaluator(
+      new ProposalEvaluator({
+        runId: run.id,
+        store,
+        workspaceManager: wm,
+        drivers: new Map<HarnessKind, CliDriver>([
+          ['agy', spyingDriver('agy')],
+          ['pi', spyingDriver('pi')],
+        ]),
+        config: { ...CONFIG, maxDepth: 0, maxAgents: 2 },
+        semaphore: sem,
+        router,
+        watchdog: wd,
+        signal: new AbortController().signal,
+        autoApproveHumanGate: false,
+        callbacks: {
+          emit: (ev) => {
+            if (ev.type === 'human_gate_opened') {
+              openedProposalIds.push(ev.gate.proposal.id)
+            }
+          },
+          isRunActive: () => true,
+          onScheduleWake: () => {},
+          onRequestQuiescenceCheck: () => {},
+          onImmediateWinner: async (params) => {
+            winners.push(params.proposalId)
+          },
         },
-        isRunActive: () => true,
-        onScheduleWake: () => {},
-        onRequestQuiescenceCheck: () => {},
-        onImmediateWinner: async (params) => {
-          winners.push(params.proposalId)
-        },
-      },
-    })
+      }),
+    )
 
     const p1 = store.createProposal({ runId: run.id, agentId: a1.id, summary: 'Proposal 1' })
     const p2 = store.createProposal({ runId: run.id, agentId: a2.id, summary: 'Proposal 2' })
@@ -422,30 +427,32 @@ describe('ProposalEvaluator', () => {
       confidence: 0.9,
     })
 
-    const evaluator = new ProposalEvaluator({
-      runId: run.id,
-      store,
-      workspaceManager: wm,
-      drivers: new Map<HarnessKind, CliDriver>([
-        ['agy', makeCriticDriver('agy', criticJson)],
-        ['pi', makeCriticDriver('pi', criticJson)],
-      ]),
-      config: CONFIG,
-      semaphore: sem,
-      router,
-      watchdog: wd,
-      signal: new AbortController().signal,
-      autoApproveHumanGate: false,
-      callbacks: {
-        emit: () => {},
-        isRunActive: () => true,
-        onScheduleWake: () => {},
-        onRequestQuiescenceCheck: () => {},
-        onImmediateWinner: async (params) => {
-          winners.push(params.proposalId)
+    const evaluator = trackEvaluator(
+      new ProposalEvaluator({
+        runId: run.id,
+        store,
+        workspaceManager: wm,
+        drivers: new Map<HarnessKind, CliDriver>([
+          ['agy', makeCriticDriver('agy', criticJson)],
+          ['pi', makeCriticDriver('pi', criticJson)],
+        ]),
+        config: CONFIG,
+        semaphore: sem,
+        router,
+        watchdog: wd,
+        signal: new AbortController().signal,
+        autoApproveHumanGate: false,
+        callbacks: {
+          emit: () => {},
+          isRunActive: () => true,
+          onScheduleWake: () => {},
+          onRequestQuiescenceCheck: () => {},
+          onImmediateWinner: async (params) => {
+            winners.push(params.proposalId)
+          },
         },
-      },
-    })
+      }),
+    )
 
     const p1 = store.createProposal({ runId: run.id, agentId: a1.id, summary: 'Draft 1' })
     evaluator.triggerEvaluation(p1)
@@ -651,5 +658,217 @@ describe('ProposalEvaluator', () => {
     expect(sem.isPaused).toBe(false)
     expect(queuedWorkerAdmitted).toBe(true)
     sem.release('queued-worker')
+  })
+
+  it('preserves openingHumanGate guard in repo mode when a synchronous listener chains into a queued Human Gate', async () => {
+    const repoDir = makeTempDir('sprawl-eval-repo-guard-')
+    writeFileSync(join(repoDir, 'app.ts'), 'export const v = 1\n', 'utf8')
+    writeFileSync(join(repoDir, '.gitignore'), '.sprawl/\n', 'utf8')
+    await runGit(['init', '-b', 'main'], { cwd: repoDir })
+    await runGit(['add', '-A'], { cwd: repoDir })
+    await runGit(['commit', '-m', 'init'], {
+      cwd: repoDir,
+      env: {
+        GIT_AUTHOR_NAME: 'sprawl-test',
+        GIT_AUTHOR_EMAIL: 'test@sprawl.local',
+        GIT_COMMITTER_NAME: 'sprawl-test',
+        GIT_COMMITTER_EMAIL: 'test@sprawl.local',
+      },
+    })
+
+    const detection = await detectWorkspace(repoDir)
+    expect(detection.mode).toBe('repo')
+    const wm = createWorkspaceManager({ runId: 'eval-repo-guard', detection })
+    await wm.init()
+
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    const { run, channels } = store.createRun({
+      id: 'eval-repo-guard',
+      prompt: 'Repo-mode queued Human Gate opening guard regression test',
+      mode: 'repo',
+      rootPath: repoDir,
+      baseCommit: detection.baseCommit,
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 10,
+      maxConcurrent: 2,
+    })
+
+    const ws1 = await wm.createRootWorkspace('a1')
+    const ws2 = await wm.createRootWorkspace('a2')
+    const ws3 = await wm.createRootWorkspace('a3')
+    const a1 = store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'H1',
+      angle: 'A1',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'sleeping',
+      workspacePath: ws1.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+    const a2 = store.createAgent({
+      id: 'a2',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'H2',
+      angle: 'A2',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'sleeping',
+      workspacePath: ws2.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+    const a3 = store.createAgent({
+      id: 'a3',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'H3',
+      angle: 'A3',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'sleeping',
+      workspacePath: ws3.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    const critic = store.createAgent({
+      id: 'critic-repo',
+      runId: run.id,
+      depth: 0,
+      role: 'critic',
+      hypothesis: 'Audit',
+      angle: 'Refute',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'completed',
+      workspacePath: ws1.path,
+    })
+
+    const p1 = store.createProposal({ runId: run.id, agentId: a1.id, summary: 'Repo draft 1' })
+    const p2 = store.createProposal({ runId: run.id, agentId: a2.id, summary: 'Repo draft 2' })
+    const p3 = store.createProposal({ runId: run.id, agentId: a3.id, summary: 'Repo draft 3' })
+    for (const proposal of [p1, p2, p3]) {
+      store.recordProposalCriticVerdict(proposal.id, {
+        criticAgentId: critic.id,
+        verdict: 'approved',
+      })
+      store.recordProposalHumanDecision(proposal.id, 'pending')
+    }
+
+    const approvedP1 = store.getProposal(p1.id)!
+    const approvedP2 = store.getProposal(p2.id)!
+    const approvedP3 = store.getProposal(p3.id)!
+
+    // Gate inspectAgentDiff for a1 and a2 so we can deterministically interleave concurrent opens.
+    let releaseA1Diff!: () => void
+    const a1DiffGate = new Promise<void>((r) => {
+      releaseA1Diff = r
+    })
+    let a1DiffStarted!: () => void
+    const a1DiffStartedPromise = new Promise<void>((r) => {
+      a1DiffStarted = r
+    })
+
+    let releaseA2Diff!: () => void
+    const a2DiffGate = new Promise<void>((r) => {
+      releaseA2Diff = r
+    })
+    let a2DiffStarted!: () => void
+    const a2DiffStartedPromise = new Promise<void>((r) => {
+      a2DiffStarted = r
+    })
+
+    const inspectCalls: string[] = []
+    const originalInspect = wm.inspectAgentDiff.bind(wm)
+    wm.inspectAgentDiff = async (agentId: string) => {
+      inspectCalls.push(agentId)
+      if (agentId === a1.id) {
+        a1DiffStarted()
+        await a1DiffGate
+      } else if (agentId === a2.id) {
+        a2DiffStarted()
+        await a2DiffGate
+      }
+      return originalInspect(agentId)
+    }
+
+    const sem = new ConcurrencySemaphore(2)
+    const router = new MessageRouter({ store, runId: run.id, onWakeAgent: () => {} })
+    const wd = new SwarmWatchdog({ store, runId: run.id, startedAtMs: 0 })
+    const openedProposalIds: string[] = []
+    const winners: string[] = []
+    let steerP1Promise: Promise<void> | undefined
+
+    const evaluator = trackEvaluator(
+      new ProposalEvaluator({
+        runId: run.id,
+        store,
+        workspaceManager: wm,
+        drivers: new Map<HarnessKind, CliDriver>(),
+        config: CONFIG,
+        semaphore: sem,
+        router,
+        watchdog: wd,
+        signal: new AbortController().signal,
+        autoApproveHumanGate: false,
+        callbacks: {
+          emit: (ev) => {
+            if (ev.type === 'human_gate_opened') {
+              openedProposalIds.push(ev.gate.proposal.id)
+              if (ev.gate.proposal.id === approvedP1.id) {
+                // Synchronously steer p1 from human_gate_opened listener -> chains into queued p2,
+                // which sets openingHumanGate = true and suspends at inspectAgentDiff(a2).
+                steerP1Promise = evaluator.steerHumanGate(approvedP1.id, 'Refine repo draft 1')
+              }
+            }
+          },
+          isRunActive: () => true,
+          onScheduleWake: () => {},
+          onRequestQuiescenceCheck: () => {},
+          onImmediateWinner: async (params) => {
+            winners.push(params.proposalId)
+          },
+        },
+      }),
+    )
+
+    // Start opening p1 -> suspends inside inspectAgentDiff(a1)
+    const openP1Promise = evaluator.openHumanGate(approvedP1, null)
+    await a1DiffStartedPromise
+
+    // p2 arrives while p1 is mid-open -> queued behind p1
+    expect(await evaluator.openHumanGate(approvedP2, null)).toBe(false)
+
+    // Release a1 diff -> p1 finishes try/finally, emits human_gate_opened, listener chains into p2,
+    // and openP1Promise returns while p2 is suspended inside inspectAgentDiff(a2).
+    releaseA1Diff()
+    expect(await openP1Promise).toBe(true)
+    await a2DiffStartedPromise
+
+    // Concurrent p3 arrives AFTER p1 returned while p2 is still awaiting inspectAgentDiff(a2).
+    // openingHumanGate MUST still be true for p2, so p3 queues instead of overwriting pendingHumanGate!
+    expect(await evaluator.openHumanGate(approvedP3, null)).toBe(false)
+    expect(evaluator.getPendingHumanGate()).toBeNull()
+    expect(inspectCalls).toEqual([a1.id, a2.id])
+
+    // Release a2 diff -> p2 opens cleanly without being clobbered by p3
+    releaseA2Diff()
+    await steerP1Promise
+    expect(evaluator.getPendingHumanGate()?.proposal.id).toBe(approvedP2.id)
+    expect(openedProposalIds).toEqual([approvedP1.id, approvedP2.id])
+
+    // Steering p2 opens queued p3 next, and accepting p3 resolves cleanly
+    await evaluator.steerHumanGate(approvedP2.id, 'Refine repo draft 2')
+    expect(evaluator.getPendingHumanGate()?.proposal.id).toBe(approvedP3.id)
+    expect(openedProposalIds).toEqual([approvedP1.id, approvedP2.id, approvedP3.id])
+    expect(inspectCalls).toEqual([a1.id, a2.id, a3.id])
+
+    await evaluator.acceptHumanGate(approvedP3.id)
+    expect(winners).toEqual([approvedP3.id])
   })
 })

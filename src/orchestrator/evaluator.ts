@@ -246,6 +246,7 @@ export class ProposalEvaluator {
     }
 
     this.openingHumanGate = true
+    let gate: HumanGateState
     try {
       this.semaphore.pauseAdmissions()
       this.store.updateRunStatus(this.runId, 'paused_human')
@@ -269,7 +270,7 @@ export class ProposalEvaluator {
         DEFAULT_CHANNEL_NAMES.findings,
       )
 
-      const gate: HumanGateState = {
+      gate = {
         proposal,
         agent,
         criticResult,
@@ -288,21 +289,19 @@ export class ProposalEvaluator {
           criticVerdict: proposal.criticVerdict,
         },
       })
-
-      // Clear opening guard before emitting so synchronous listeners resolving this gate
-      // can cleanly chain into any subsequent queued Human Gate.
-      this.openingHumanGate = false
-
-      this.callbacks.emit({
-        type: 'human_gate_opened',
-        runId: this.runId,
-        timestamp: gate.openedAt,
-        gate,
-      })
-      return true
     } finally {
       this.openingHumanGate = false
     }
+
+    // Emit after try/finally so synchronous listeners chaining into a queued openHumanGate()
+    // cannot have the queued gate's openingHumanGate guard reset by this call's finally block.
+    this.callbacks.emit({
+      type: 'human_gate_opened',
+      runId: this.runId,
+      timestamp: gate.openedAt,
+      gate,
+    })
+    return true
   }
 
   async acceptHumanGate(

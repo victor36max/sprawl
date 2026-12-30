@@ -92,6 +92,7 @@ export class AgentRunner {
   private readonly clock: Clock | undefined
 
   private readonly liveSessions = new Map<string, LiveSessionEntry>()
+  private readonly trackedSessions = new Set<LiveSessionEntry>()
   private readonly logWrites = new Map<string, Promise<void>>()
 
   constructor(options: AgentRunnerOptions) {
@@ -124,13 +125,14 @@ export class AgentRunner {
   }
 
   /**
-   * Executes or wakes `agentId` while the caller holds its semaphore slot.
+   * Executes or wakes `agentId`, taking ownership of the caller's acquired semaphore slot.
    *
    * - If a warm live session exists, delivers the unread digest via `handle.sendTurn()`.
    * - Otherwise, starts/resumes the driver via `driver.start()` and launches the event consumer.
-   * - Returns `true` if a turn is now actively running (caller must NOT release the slot;
-   *   the session event consumer will release it on sleep/exit/failure).
-   * - Returns `false` if no turn was started (caller should release the slot).
+   * - Returns `true` if a turn is now actively running (the session event consumer will release
+   *   the slot on sleep/exit/failure).
+   * - Returns `false` if no turn was started; releases the acquired slot before emitting any
+   *   status change so synchronous listeners cannot have a newly acquired slot clobbered.
    */
   async startOrWakeAgent(
     agentId: string,
@@ -139,9 +141,11 @@ export class AgentRunner {
     const run = this.store.getRun(this.runId)
     const agent = this.store.getAgent(agentId)
     if (run === null || agent === null || TERMINAL_AGENT_STATUSES.has(agent.status)) {
+      this.semaphore.release(agentId)
       return false
     }
     if (!this.callbacks.isRunActive()) {
+      this.semaphore.release(agentId)
       return false
     }
 
@@ -183,7 +187,7 @@ export class AgentRunner {
    * top-level teardown still awaits `stopAll()` to guarantee zero leaked processes.
    */
   signalStopAll(signal: NodeJS.Signals = 'SIGTERM'): void {
-    for (const entry of this.liveSessions.values()) {
+    for (const entry of this.trackedSessions) {
       entry.stopRequested = true
       void entry.handle.stop(signal).catch(() => {})
     }
@@ -193,7 +197,7 @@ export class AgentRunner {
    * Stops all live agent sessions cleanly and waits for every consumer loop and JSONL log flush.
    */
   async stopAll(signal: NodeJS.Signals = 'SIGTERM'): Promise<void> {
-    const entries = [...this.liveSessions.values()]
+    const entries = [...this.trackedSessions]
     for (const entry of entries) {
       entry.stopRequested = true
     }
@@ -201,6 +205,7 @@ export class AgentRunner {
     await Promise.allSettled(entries.map((entry) => entry.done))
     await Promise.allSettled(this.logWrites.values())
     this.liveSessions.clear()
+    this.trackedSessions.clear()
     this.logWrites.clear()
   }
 
@@ -214,6 +219,7 @@ export class AgentRunner {
         TERMINAL_AGENT_STATUSES.has(freshAgent.status) ||
         !this.callbacks.isRunActive()
       ) {
+        this.semaphore.release(agent.id)
         return false
       }
       return this.startFreshSession(freshRun, freshAgent, { resumed: true, isWake: true })
@@ -221,12 +227,18 @@ export class AgentRunner {
 
     const decision = this.router.drainWakeDigest(agent.id)
     if (decision.action === 'sleep') {
-      // Nothing unread or pending after all; remain sleeping and let caller free slot.
+      // Nothing unread or pending after all; release slot BEFORE emitting status change so
+      // synchronous listeners waking this agent preserve --max-concurrent and slot ownership.
+      let updated: AgentRecord | null = null
+      let previousStatus: AgentRecord['status'] | null = null
       if (agent.status !== 'sleeping' && !TERMINAL_AGENT_STATUSES.has(agent.status)) {
-        const previousStatus = agent.status
-        const updated = this.store.transitionAgentStatus(agent.id, 'sleeping', {
+        previousStatus = agent.status
+        updated = this.store.transitionAgentStatus(agent.id, 'sleeping', {
           force: previousStatus === 'queued',
         })
+      }
+      this.semaphore.release(agent.id)
+      if (updated !== null && previousStatus !== null) {
         this.emitStatusChange(updated, previousStatus)
       }
       return false
@@ -283,6 +295,7 @@ export class AgentRunner {
       TERMINAL_AGENT_STATUSES.has(freshAgent.status) ||
       !this.callbacks.isRunActive()
     ) {
+      this.semaphore.release(agentId)
       return false
     }
     return this.startFreshSession(freshRun, freshAgent, { resumed: true, isWake: true })
@@ -297,6 +310,7 @@ export class AgentRunner {
     const driver = this.drivers.get(profile.harness)
     if (driver === undefined) {
       const message = `No CLI driver registered for harness "${profile.harness}" (agent ${agent.id})`
+      this.semaphore.release(agent.id)
       await this.failAgent(agent, message)
       return false
     }
@@ -329,11 +343,16 @@ export class AgentRunner {
       if (digest.action === 'send_turn') {
         initialPrompt = digest.message
       } else {
+        let updated: AgentRecord | null = null
+        let previousStatus: AgentRecord['status'] | null = null
         if (agent.status !== 'sleeping' && !TERMINAL_AGENT_STATUSES.has(agent.status)) {
-          const previousStatus = agent.status
-          const updated = this.store.transitionAgentStatus(agent.id, 'sleeping', {
+          previousStatus = agent.status
+          updated = this.store.transitionAgentStatus(agent.id, 'sleeping', {
             force: previousStatus === 'queued',
           })
+        }
+        this.semaphore.release(agent.id)
+        if (updated !== null && previousStatus !== null) {
           this.emitStatusChange(updated, previousStatus)
         }
         return false
@@ -394,6 +413,7 @@ export class AgentRunner {
       handle = await driver.start(startOptions, profile)
     } catch (error) {
       this.router.markTurnEnded(agent.id)
+      this.semaphore.release(agent.id)
       const detail = `Failed to start driver "${profile.harness}" for agent "${agent.id}": ${formatErrorMessage(error)}`
       await this.failAgent(runningAgent, detail)
       return false
@@ -407,6 +427,7 @@ export class AgentRunner {
       !this.callbacks.isRunActive()
     ) {
       this.router.markTurnEnded(agent.id)
+      this.semaphore.release(agent.id)
       await handle.stop('SIGTERM').catch(() => {})
       return false
     }
@@ -432,6 +453,7 @@ export class AgentRunner {
       done,
     }
     this.liveSessions.set(agent.id, entry)
+    this.trackedSessions.add(entry)
 
     void this.consumeSessionEvents(entry).finally(async () => {
       entry.exited = true
@@ -446,6 +468,7 @@ export class AgentRunner {
         }
         this.releaseSessionSlot(entry)
       }
+      this.trackedSessions.delete(entry)
       resolveDone()
       this.callbacks.onSessionExited(agent.id)
     })
@@ -679,6 +702,9 @@ export class AgentRunner {
         entry.lastError !== null
           ? `CLI exited with code ${String(normalizedExitCode)}: ${entry.lastError}`
           : `CLI exited unexpectedly with code ${String(normalizedExitCode)}`
+      if (this.liveSessions.get(agentId) === entry) {
+        this.liveSessions.delete(agentId)
+      }
       this.router.markTurnEnded(agentId)
       this.releaseSessionSlot(entry)
       await this.failAgent(currentAgent, detail)
@@ -686,14 +712,18 @@ export class AgentRunner {
     }
 
     // Clean exit (exitCode === 0):
-    // First mark turn ended, transition running -> sleeping, and release slot before emitting
-    // status changes or scheduling wakes (so clean exits without a prior turn_complete aren't
-    // dropped by router.isInTurn(agentId) and synchronous listeners cannot violate maxConcurrent).
+    // First detach live session entry, mark turn ended, transition running -> sleeping, and release
+    // slot before emitting status changes or scheduling wakes (so clean exits without a prior
+    // turn_complete aren't dropped by router.isInTurn(agentId), synchronous listeners cannot
+    // violate maxConcurrent, and .finally cannot clobber a restarted session's inTurn flag).
     const previousStatus = currentAgent.status
     const sleepingAgent =
       previousStatus === 'running'
         ? this.store.transitionAgentStatus(agentId, 'sleeping')
         : currentAgent
+    if (this.liveSessions.get(agentId) === entry) {
+      this.liveSessions.delete(agentId)
+    }
     this.router.markTurnEnded(agentId)
     this.releaseSessionSlot(entry)
     if (previousStatus === 'running') {
