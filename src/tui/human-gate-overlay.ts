@@ -82,7 +82,7 @@ export class HumanGateOverlayComponent implements Component {
       this.callbacks.onClose()
       return
     }
-    if (matchesKey(data, 'b') && this.mode === 'repo') {
+    if (matchesKey(data, 'b') && this.mode === 'repo' && this.proposal.diffStats !== undefined) {
       this.promotionMode = this.promotionMode === 'branch' ? 'patch' : 'branch'
       this.invalidate()
       return

@@ -17,6 +17,7 @@ const SAMPLE_RUN: RunRecord = {
   id: 'run-1',
   prompt: 'Optimize the query planner to cut p99 latency in half',
   mode: 'repo',
+  workspaceMode: 'worktree',
   rootPath: '/tmp/repo',
   baseCommit: 'abc1234',
   status: 'running',
@@ -81,6 +82,39 @@ describe('orchestrator/prompts', () => {
     expect(sys).toContain('isolated git worktree')
     expect(sys).toContain('numeric verifier')
     expect(sys).toContain('spawn_children')
+
+    const sharedRun: RunRecord = {
+      ...SAMPLE_RUN,
+      workspaceMode: 'shared',
+    }
+    const sharedAgent: AgentRecord = {
+      ...SAMPLE_AGENT,
+      workspacePath: '/tmp/repo',
+    }
+    const sharedSys = buildWorkerSystemPrompt({
+      run: sharedRun,
+      agent: sharedAgent,
+      parent: null,
+      sharedDir: '/tmp/repo/.sprawl/runs/run-1/shared',
+      agentSharedDir: '/tmp/repo/.sprawl/runs/run-1/shared/a1',
+    })
+    expect(sharedSys).toContain('SHARED WORKING DIRECTORY NOTICE')
+    expect(sharedSys).toContain('coordinate any file edits over your scoped channel'.slice(1))
+    expect(sharedSys).toContain('avoid destructive git commands')
+    expect(sharedSys).toContain('$SPRAWL_AGENT_SHARED_DIR')
+    expect(sharedSys).toContain('/tmp/repo/.sprawl/runs/run-1/shared/a1')
+
+    const sharedChildInit = buildWorkerInitialPrompt({
+      run: sharedRun,
+      agent: { ...sharedAgent, id: 'a1.1', parentId: 'a1', depth: 1 },
+      parent: sharedAgent,
+      findings: [],
+      deadEnds: [],
+      resumed: false,
+    })
+    expect(sharedChildInit).toContain('share the same working directory')
+    expect(sharedChildInit).toContain('$SPRAWL_AGENT_SHARED_DIR')
+    expect(sharedChildInit).not.toContain('snapshot of your parent branch')
 
     const msg: MessageRecord = {
       id: 1,

@@ -179,6 +179,7 @@ export function buildSprawlReportInput(params: {
     runId: run.id,
     prompt: run.prompt,
     mode: run.mode,
+    workspaceMode: run.workspaceMode,
     rootPath: run.rootPath,
     status: run.status,
     baseCommit: run.baseCommit,
@@ -233,17 +234,23 @@ export async function finalizeRunResult(params: {
     }
 
     const promotion =
-      detection.mode === 'repo'
+      detection.workspaceMode === 'worktree'
         ? await promoteResult({
             ...baseOptions,
             detection,
             strategy: params.promotionStrategy,
           })
-        : await promoteResult({
-            ...baseOptions,
-            detection,
-            artifacts: params.winnerProposal.artifacts,
-          })
+        : detection.workspaceMode === 'shared'
+          ? await promoteResult({
+              ...baseOptions,
+              detection,
+              artifacts: params.winnerProposal.artifacts,
+            })
+          : await promoteResult({
+              ...baseOptions,
+              detection,
+              artifacts: params.winnerProposal.artifacts,
+            })
 
     return {
       promotion,

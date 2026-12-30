@@ -21,6 +21,8 @@ import {
   type PromoteResult,
   type RepoPromoteOptions,
   type RepoPromoteResult,
+  type SharedPromoteOptions,
+  type SharedPromoteResult,
   type SprawlReportInput,
 } from '@/workspace/types'
 
@@ -174,25 +176,22 @@ async function resolveDeclaredArtifact(options: {
 
   if (isAbsolute(trimmed)) {
     const canonicalAbs = await canonicalizePath(trimmed)
-    if (isPathWithin(options.winnerWorkspaceReal, canonicalAbs)) {
-      candidates.push({
-        candidatePath: canonicalAbs,
-        sourceKind: 'sandbox',
-        viaSharedSymlink: false,
-      })
-    } else if (
-      options.sharedDirReal !== null &&
-      isPathWithin(options.sharedDirReal, canonicalAbs)
-    ) {
+    if (options.sharedDirReal !== null && isPathWithin(options.sharedDirReal, canonicalAbs)) {
       candidates.push({
         candidatePath: canonicalAbs,
         sourceKind: 'shared',
         viaSharedSymlink: false,
       })
+    } else if (isPathWithin(options.winnerWorkspaceReal, canonicalAbs)) {
+      candidates.push({
+        candidatePath: canonicalAbs,
+        sourceKind: 'sandbox',
+        viaSharedSymlink: false,
+      })
     } else {
       throw new WorkspaceError(
         'PATH_TRAVERSAL',
-        `Declared artifact "${trimmed}" escapes the winning sandbox and shared artifacts directory.`,
+        `Declared artifact "${trimmed}" escapes the winning workspace and shared artifacts directory.`,
         { declaredPath: trimmed },
       )
     }
@@ -241,18 +240,20 @@ async function resolveDeclaredArtifact(options: {
     let allowedRoot: string
 
     if (
+      options.sharedDirReal !== null &&
+      isPathWithin(options.sharedDirReal, realSource) &&
+      (candidate.sourceKind === 'shared' ||
+        candidate.viaSharedSymlink ||
+        isPathWithin(options.winnerWorkspaceReal, realSource))
+    ) {
+      resolvedKind = 'shared'
+      allowedRoot = options.sharedDirReal
+    } else if (
       candidate.sourceKind === 'sandbox' &&
       isPathWithin(options.winnerWorkspaceReal, realSource)
     ) {
       resolvedKind = 'sandbox'
       allowedRoot = options.winnerWorkspaceReal
-    } else if (
-      options.sharedDirReal !== null &&
-      isPathWithin(options.sharedDirReal, realSource) &&
-      (candidate.sourceKind === 'shared' || candidate.viaSharedSymlink)
-    ) {
-      resolvedKind = 'shared'
-      allowedRoot = options.sharedDirReal
     } else {
       throw new WorkspaceError(
         'PATH_TRAVERSAL',
@@ -634,17 +635,219 @@ export async function promoteNonRepoResult(
   }
 }
 
+export async function promoteSharedResult(
+  options: SharedPromoteOptions,
+): Promise<SharedPromoteResult> {
+  assertNotAborted(options.signal, `promoteSharedResult(${options.runId})`)
+  assertSafeIdentifier(options.runId, 'runId')
+  const safeWinnerId = assertSafeIdentifier(options.winnerAgentId, 'winnerAgentId')
+  const dirs = resolveRunDirectories(options.runDir)
+
+  if (!(await pathExists(options.winnerWorkspacePath))) {
+    throw new WorkspaceError(
+      'WORKSPACE_NOT_FOUND',
+      `Winning agent workspace for "${safeWinnerId}" does not exist at ${options.winnerWorkspacePath}.`,
+      { winnerAgentId: safeWinnerId, winnerWorkspacePath: options.winnerWorkspacePath },
+    )
+  }
+
+  const winnerWorkspaceReal = await realpath(options.winnerWorkspacePath)
+  const sharedDirReal = (await pathExists(dirs.sharedDir)) ? await realpath(dirs.sharedDir) : null
+
+  const plans: ResolvedArtifactPlan[] = []
+  for (const declaredPath of options.artifacts) {
+    plans.push(
+      await resolveDeclaredArtifact({
+        declaredPath,
+        winnerWorkspaceReal,
+        sharedDirReal,
+      }),
+    )
+  }
+
+  const resolvedOutputOption = options.outputDir !== undefined ? resolve(options.outputDir) : null
+  const hasExplicitOutput = resolvedOutputOption !== null && resolvedOutputOption !== dirs.resultDir
+  const outputDir = hasExplicitOutput ? resolvedOutputOption : dirs.resultDir
+  const resultReportPath = join(dirs.resultDir, REPORT_FILENAME)
+  const reportDestination = hasExplicitOutput ? join(outputDir, REPORT_FILENAME) : resultReportPath
+
+  if (hasExplicitOutput) {
+    const plannedFiles = new Set<string>([reportDestination])
+    const plannedDirs = new Set<string>()
+    const collidingPaths = new Set<string>()
+
+    for (const plan of plans) {
+      for (const dirRel of plan.directories) {
+        const destDir = resolve(outputDir, dirRel)
+        if (!isPathWithin(outputDir, destDir)) {
+          throw new WorkspaceError(
+            'PATH_TRAVERSAL',
+            `Export destination "${destDir}" escapes target output directory "${outputDir}".`,
+            { outputDir, destDir },
+          )
+        }
+        plannedDirs.add(destDir)
+        addAncestorsWithin(outputDir, destDir, plannedDirs)
+      }
+
+      for (const file of plan.files) {
+        const destFile = resolve(outputDir, file.relativeFile)
+        if (!isPathWithin(outputDir, destFile)) {
+          throw new WorkspaceError(
+            'PATH_TRAVERSAL',
+            `Export destination "${destFile}" escapes target output directory "${outputDir}".`,
+            { outputDir, destFile },
+          )
+        }
+        if (plannedFiles.has(destFile)) {
+          throw new WorkspaceError(
+            'FILE_EXISTS',
+            `Multiple exported files map to the same destination path: ${destFile}`,
+            { destinationPath: destFile },
+          )
+        }
+        plannedFiles.add(destFile)
+        addAncestorsWithin(outputDir, destFile, plannedDirs)
+      }
+    }
+
+    for (const destFile of plannedFiles) {
+      if (plannedDirs.has(destFile)) {
+        throw new WorkspaceError(
+          'FILE_EXISTS',
+          `Conflicting export paths: ${destFile} is planned as both a file and a directory.`,
+          { destinationPath: destFile },
+        )
+      }
+    }
+
+    const outputDirConflict = await findExternalDirectoryConflict(outputDir)
+    if (outputDirConflict !== null) {
+      collidingPaths.add(outputDirConflict)
+    }
+
+    for (const destDir of plannedDirs) {
+      const conflict = await findInternalDirectoryConflict(outputDir, destDir)
+      if (conflict !== null) {
+        collidingPaths.add(conflict)
+      }
+    }
+
+    for (const destFile of plannedFiles) {
+      if (await pathExists(destFile)) {
+        collidingPaths.add(destFile)
+      }
+    }
+
+    if (collidingPaths.size > 0) {
+      const sortedCollisions = [...collidingPaths].toSorted((a, b) => a.localeCompare(b))
+      throw new WorkspaceError(
+        'FILE_EXISTS',
+        `Refusing to overwrite ${String(sortedCollisions.length)} existing path(s) in ${outputDir}: ${sortedCollisions.join(', ')}`,
+        { outputDir, collidingPaths: sortedCollisions },
+      )
+    }
+  } else {
+    const plannedResultFiles = new Set<string>()
+    for (const plan of plans) {
+      for (const file of plan.files) {
+        const resultCopy = resolve(dirs.resultDir, 'artifacts', file.relativeFile)
+        if (!isPathWithin(dirs.resultDir, resultCopy)) {
+          throw new WorkspaceError(
+            'PATH_TRAVERSAL',
+            `Export destination "${resultCopy}" escapes result directory "${dirs.resultDir}".`,
+            { resultDir: dirs.resultDir, destFile: resultCopy },
+          )
+        }
+        if (plannedResultFiles.has(resultCopy)) {
+          throw new WorkspaceError(
+            'FILE_EXISTS',
+            `Multiple exported files map to the same destination path: ${resultCopy}`,
+            { destinationPath: resultCopy },
+          )
+        }
+        plannedResultFiles.add(resultCopy)
+      }
+    }
+  }
+
+  assertNotAborted(options.signal, `promoteSharedResult(${options.runId})`)
+  await mkdir(dirs.resultDir, { recursive: true })
+  if (hasExplicitOutput) {
+    await mkdir(outputDir, { recursive: true })
+  }
+
+  const exportedArtifacts: ExportedArtifact[] = []
+  for (const plan of plans) {
+    for (const dirRel of plan.directories) {
+      await mkdir(join(dirs.resultDir, 'artifacts', dirRel), { recursive: true })
+      if (hasExplicitOutput) {
+        await mkdir(join(outputDir, dirRel), { recursive: true })
+      }
+    }
+    for (const file of plan.files) {
+      const resultCopy = join(dirs.resultDir, 'artifacts', file.relativeFile)
+      await mkdir(dirname(resultCopy), { recursive: true })
+      await copyFile(file.sourceFile, resultCopy)
+      if (hasExplicitOutput) {
+        const destFile = join(outputDir, file.relativeFile)
+        await mkdir(dirname(destFile), { recursive: true })
+        await copyFile(file.sourceFile, destFile)
+      }
+    }
+    exportedArtifacts.push({
+      declaredPath: plan.declaredPath,
+      sourcePath: plan.sourcePath,
+      destinationPath: hasExplicitOutput
+        ? join(outputDir, plan.relativeDestPath)
+        : join(dirs.resultDir, 'artifacts', plan.relativeDestPath),
+    })
+  }
+
+  const promotionTarget = hasExplicitOutput
+    ? `in-place workspace (\`${options.detection.rootPath}\`); report & artifacts exported to \`${outputDir}\``
+    : `in-place workspace (\`${options.detection.rootPath}\`); report written to \`${resultReportPath}\``
+
+  const reportInput = enrichReportWithPromotion(
+    options.reportInput,
+    promotionTarget,
+    exportedArtifacts.map((artifact) => artifact.destinationPath),
+  )
+
+  await writeSprawlReport(resultReportPath, reportInput)
+  if (hasExplicitOutput) {
+    await writeSprawlReport(reportDestination, reportInput)
+  }
+
+  return {
+    mode: 'shared',
+    outputDir,
+    reportPath: reportDestination,
+    resultReportPath,
+    exportedArtifacts,
+  }
+}
+
 function isRepoPromoteOptions(
-  options: RepoPromoteOptions | NonRepoPromoteOptions,
+  options: RepoPromoteOptions | SharedPromoteOptions | NonRepoPromoteOptions,
 ): options is RepoPromoteOptions {
-  return options.detection.mode === 'repo'
+  return options.detection.workspaceMode === 'worktree'
+}
+
+function isSharedPromoteOptions(
+  options: RepoPromoteOptions | SharedPromoteOptions | NonRepoPromoteOptions,
+): options is SharedPromoteOptions {
+  return options.detection.workspaceMode === 'shared'
 }
 
 export async function promoteResult(
-  options: RepoPromoteOptions | NonRepoPromoteOptions,
+  options: RepoPromoteOptions | SharedPromoteOptions | NonRepoPromoteOptions,
 ): Promise<PromoteResult> {
   if (isRepoPromoteOptions(options)) {
     return promoteRepoResult(options)
+  }
+  if (isSharedPromoteOptions(options)) {
+    return promoteSharedResult(options)
   }
   return promoteNonRepoResult(options)
 }

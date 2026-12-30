@@ -36,6 +36,7 @@ export {
   HarnessProfileInputSchema,
   VERIFY_DIRECTIONS,
   VERIFY_MODES,
+  WORKSPACE_MODES,
   formatZodError,
   normalizeHarnessProfile,
   parseConfigObject,
@@ -48,4 +49,5 @@ export {
   type HeadlessFormat,
   type VerifyDirection,
   type VerifyMode,
+  type WorkspaceModeOption,
 } from '@/config/schema'

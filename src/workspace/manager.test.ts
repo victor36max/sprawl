@@ -549,4 +549,146 @@ describe('WorkspaceManager — non-repo mode stateful lifecycle', () => {
     expect(cleanup.removedAgentIds).toEqual(['r1'])
     await expect(lstat(strayDir)).rejects.toThrow()
   })
+
+  it('provisions shared workspaces in-place without worktrees, preserves dirty/untracked files, and never deletes repo on cleanup', async () => {
+    const { repoDir, baseCommit } = await createTempGitRepo()
+    // Seed untracked deps, build cache, .env, and dirty WIP
+    await mkdir(join(repoDir, 'node_modules', 'dep-a'), { recursive: true })
+    await writeFile(join(repoDir, 'node_modules', 'dep-a', 'index.js'), 'module.exports = 42\n')
+    await writeFile(join(repoDir, '.env'), 'API_KEY=keep-me\n', 'utf8')
+    await writeFile(
+      join(repoDir, 'app.ts'),
+      'export const version = 99 // uncommitted WIP\n',
+      'utf8',
+    )
+
+    const detection = await detectWorkspace(repoDir, { workspaceMode: 'shared' })
+    expect(detection.mode).toBe('repo')
+    expect(detection.workspaceMode).toBe('shared')
+    expect(detection.baseCommit).toBe(baseCommit)
+
+    const manager = createWorkspaceManager({
+      runId: 'run-shared-01',
+      detection,
+      runDir: join(repoDir, '.sprawl', 'runs', 'run-shared-01'),
+    })
+    expect(manager.workspaceMode).toBe('shared')
+
+    await manager.init()
+    // Shared mode creates neither worktrees/ nor sandboxes/
+    await expect(lstat(manager.directories.worktreesDir)).rejects.toThrow()
+    await expect(lstat(manager.directories.sandboxesDir)).rejects.toThrow()
+    await expect(lstat(manager.directories.sharedDir)).resolves.toBeDefined()
+
+    const a1 = await manager.createRootWorkspace('a1')
+    const a2 = await manager.createRootWorkspace('a2')
+
+    expect(a1.workspaceMode).toBe('shared')
+    expect(a1.path).toBe(detection.rootPath)
+    expect(a2.path).toBe(detection.rootPath)
+    expect(a1.parentSnapshotRef).toBeNull()
+    expect(a1.env['SPRAWL_WORKSPACE_PATH']).toBe(detection.rootPath)
+    expect(a1.env['SPRAWL_SHARED_DIR']).toBe(manager.directories.sharedDir)
+    expect(a1.env['SPRAWL_AGENT_SHARED_DIR']).toBe(join(manager.directories.sharedDir, 'a1'))
+    expect(a2.env['SPRAWL_AGENT_SHARED_DIR']).toBe(join(manager.directories.sharedDir, 'a2'))
+    await expect(lstat(a1.agentSharedDir)).resolves.toBeDefined()
+    await expect(lstat(a2.agentSharedDir)).resolves.toBeDefined()
+    // Never pollute user's repo root with .sprawl-shared symlink
+    await expect(lstat(join(repoDir, SHARED_SYMLINK_NAME))).rejects.toThrow()
+
+    // Duplicate registration rejects cleanly
+    await expect(manager.createRootWorkspace('a1')).rejects.toMatchObject({ code: 'FILE_EXISTS' })
+
+    // Child spawning in shared mode skips snapshots/worktrees and creates per-child shared dirs
+    const children = await manager.createChildWorkspaces('a1', ['a1.1', 'a1.2'])
+    expect(children).toHaveLength(2)
+    expect(children[0]?.path).toBe(detection.rootPath)
+    expect(children[1]?.path).toBe(detection.rootPath)
+    expect(children[0]?.parentSnapshotRef).toBeNull()
+    await expect(lstat(join(manager.directories.sharedDir, 'a1.1'))).resolves.toBeDefined()
+    await expect(lstat(join(manager.directories.sharedDir, 'a1.2'))).resolves.toBeDefined()
+
+    // Zero extra git worktrees and zero refs/sprawl/* refs created
+    const worktrees = await runGit(['worktree', 'list', '--porcelain'], { cwd: repoDir })
+    const worktreeLines = worktrees.stdout
+      .split('\n')
+      .filter((line) => line.startsWith('worktree '))
+    expect(worktreeLines).toHaveLength(1)
+
+    const sprawlRefs = await runGit(['for-each-ref', 'refs/sprawl/'], { cwd: repoDir })
+    expect(sprawlRefs.stdout.trim()).toBe('')
+
+    // Worktree-only operations reject cleanly with MODE_MISMATCH
+    await expect(manager.snapshotParent('a1')).rejects.toMatchObject({ code: 'MODE_MISMATCH' })
+    await expect(manager.inspectAgentDiff('a1')).rejects.toMatchObject({ code: 'MODE_MISMATCH' })
+
+    // Write research note into agent shared dir & reconnect in a fresh manager (resume)
+    await writeFile(join(a1.agentSharedDir, 'notes.md'), 'shared note\n', 'utf8')
+    const resumed = createWorkspaceManager({
+      runId: 'run-shared-01',
+      detection,
+      runDir: join(repoDir, '.sprawl', 'runs', 'run-shared-01'),
+    })
+    const reconnected = await resumed.reconnectAgentWorkspace('a1')
+    expect(reconnected.path).toBe(detection.rootPath)
+    expect(reconnected.workspaceMode).toBe('shared')
+    expect(await readFile(join(reconnected.agentSharedDir, 'notes.md'), 'utf8')).toBe(
+      'shared note\n',
+    )
+
+    // Remove and full cleanup must NEVER delete or reset user's shared repo directory or files
+    expect(await manager.removeAgentWorkspace('a2')).toBe(true)
+    expect(await manager.removeAgentWorkspace('a2')).toBe(false)
+    const cleanup = await manager.cleanupRunWorkspaces({
+      preserveAgentIds: ['a1.1'],
+      removeInternalRefs: true,
+    })
+    expect(cleanup.preservedAgentIds).toEqual(['a1.1'])
+    expect(cleanup.removedAgentIds).toEqual(['a1', 'a1.2'])
+    expect(cleanup.removedRefs).toEqual([])
+
+    // Verify 100% of user files, untracked deps, .env, and WIP are untouched
+    expect(await readFile(join(repoDir, 'app.ts'), 'utf8')).toBe(
+      'export const version = 99 // uncommitted WIP\n',
+    )
+    expect(await readFile(join(repoDir, '.env'), 'utf8')).toBe('API_KEY=keep-me\n')
+    expect(await readFile(join(repoDir, 'node_modules', 'dep-a', 'index.js'), 'utf8')).toBe(
+      'module.exports = 42\n',
+    )
+    expect(await readFile(join(a1.agentSharedDir, 'notes.md'), 'utf8')).toBe('shared note\n')
+  })
+
+  it('supports shared mode on unborn-HEAD repos and forced sandbox mode inside git repos', async () => {
+    const unbornRepo = await makeTempDir('sprawl-mgr-unborn-shared-')
+    await writeFile(join(unbornRepo, 'draft.txt'), 'unborn draft\n', 'utf8')
+    await runGit(['init', '-b', 'main'], { cwd: unbornRepo })
+
+    const sharedDetection = await detectWorkspace(unbornRepo, { workspaceMode: 'shared' })
+    const sharedMgr = createWorkspaceManager({
+      runId: 'run-unborn-shared',
+      detection: sharedDetection,
+      runDir: join(unbornRepo, '.sprawl', 'runs', 'run-unborn-shared'),
+    })
+    const ws = await sharedMgr.createRootWorkspace('a1')
+    expect(ws.path).toBe(sharedDetection.rootPath)
+    expect(ws.baseCommit).toBeNull()
+    await sharedMgr.cleanupRunWorkspaces()
+    expect(await readFile(join(unbornRepo, 'draft.txt'), 'utf8')).toBe('unborn draft\n')
+
+    // Forced sandbox mode inside a git repo isolates sandboxes without copying .git
+    const { repoDir } = await createTempGitRepo()
+    const sandboxDetection = await detectWorkspace(repoDir, { workspaceMode: 'sandbox' })
+    expect(sandboxDetection.mode).toBe('non-repo')
+    expect(sandboxDetection.workspaceMode).toBe('sandbox')
+    const sandboxMgr = createWorkspaceManager({
+      runId: 'run-forced-sandbox',
+      detection: sandboxDetection,
+      runDir: join(repoDir, '.sprawl', 'runs', 'run-forced-sandbox'),
+    })
+    const sandboxWs = await sandboxMgr.createRootWorkspace('a1')
+    expect(sandboxWs.path).toBe(join(sandboxMgr.directories.sandboxesDir, 'a1'))
+    expect(await readFile(join(sandboxWs.path, 'app.ts'), 'utf8')).toContain('version = 1')
+    await expect(lstat(join(sandboxWs.path, '.git'))).rejects.toThrow()
+    await sandboxMgr.cleanupRunWorkspaces()
+  })
 })

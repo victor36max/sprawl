@@ -4,11 +4,13 @@ import {
   HEADLESS_FORMATS,
   VERIFY_DIRECTIONS,
   VERIFY_MODES,
+  WORKSPACE_MODES,
   parseDurationMs,
   type CliConfigOverrides,
   type HeadlessFormat,
   type VerifyDirection,
   type VerifyMode,
+  type WorkspaceModeOption,
 } from '@/config'
 
 export const CLI_COMMANDS = ['run', 'resume', 'status', 'inspect', 'ctl'] as const
@@ -107,6 +109,7 @@ const RUN_STRING_VALUE_FLAGS = new Set([
   '--verify',
   '--verify-mode',
   '--direction',
+  '--workspace-mode',
   '--output',
   '--format',
 ])
@@ -122,6 +125,7 @@ const RUN_OPTION_LINES: readonly string[] = [
   `  --verify-mode <mode>         pass-fail | numeric (default: ${DEFAULT_RUN_CONFIG.verifyMode})`,
   '  --target-score <num>         Stop numeric optimization early when score is met',
   `  --direction <max|min>        Numeric optimization direction (default: ${DEFAULT_RUN_CONFIG.direction})`,
+  `  --workspace-mode <mode>      auto | worktree | shared | sandbox (default: ${DEFAULT_RUN_CONFIG.workspaceMode})`,
   '  --pool <profiles...>         Ordered CLI profile names to distribute across cohorts',
   '  --sandbox, --no-sandbox      Restrict shell/network permissions on child CLIs',
   '  --headless, --no-headless    Structured non-interactive output instead of TUI',
@@ -328,6 +332,7 @@ function parseRunOrResume(
   let verifyMode: VerifyMode | undefined
   let targetScore: number | undefined
   let direction: VerifyDirection | undefined
+  let workspaceMode: WorkspaceModeOption | undefined
   let pool: string[] | undefined
   let sandbox: boolean | undefined
   let headless: boolean | undefined
@@ -439,6 +444,13 @@ function parseRunOrResume(
       case '--direction': {
         const read = readRequiredValue(args, i, flag, inlineValue, command)
         direction = parseEnumValue(read.value, flag, VERIFY_DIRECTIONS, command)
+        i = read.nextIndex
+        break
+      }
+
+      case '--workspace-mode': {
+        const read = readRequiredValue(args, i, flag, inlineValue, command)
+        workspaceMode = parseEnumValue(read.value, flag, WORKSPACE_MODES, command)
         i = read.nextIndex
         break
       }
@@ -559,6 +571,7 @@ function parseRunOrResume(
     ...(verifyMode !== undefined ? { verifyMode } : {}),
     ...(targetScore !== undefined ? { targetScore } : {}),
     ...(direction !== undefined ? { direction } : {}),
+    ...(workspaceMode !== undefined ? { workspaceMode } : {}),
     ...(pool !== undefined ? { pool } : {}),
     ...(sandbox !== undefined ? { sandbox } : {}),
     ...(headless !== undefined ? { headless } : {}),

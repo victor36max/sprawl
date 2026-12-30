@@ -58,6 +58,7 @@ export function initializeNewRunRecord(params: {
     id: runId,
     prompt,
     mode: detection.mode,
+    workspaceMode: detection.workspaceMode,
     rootPath: detection.rootPath,
     baseCommit: detection.baseCommit,
     status: 'running',

@@ -32,6 +32,7 @@ describe('config loading and precedence', () => {
         maxAgents: 30,
         maxConcurrent: 8,
         maxTime: '2h',
+        workspaceMode: 'sandbox',
         sandbox: true,
         defaultPool: ['agy-user', 'pi-user'],
         criticProfile: 'pi-user',
@@ -48,6 +49,7 @@ describe('config loading and precedence', () => {
         verify: 'bun test',
         verifyMode: 'numeric',
         direction: 'min',
+        workspaceMode: 'shared',
         defaultPool: ['agy-proj', 'pi-user'],
         profiles: {
           'agy-proj': { harness: 'agy', effort: 'high' },
@@ -74,6 +76,7 @@ describe('config loading and precedence', () => {
       expect(resolved.verify).toBe('bun test')
       expect(resolved.verifyMode).toBe('numeric')
       expect(resolved.direction).toBe('min')
+      expect(resolved.workspaceMode).toBe('shared')
       expect(resolved.targetScore).toBe(10.5)
       expect(resolved.pool.source).toBe('config')
       expect(resolved.pool.profiles.map((p) => p.name)).toEqual(['agy-proj', 'pi-user'])
@@ -82,6 +85,14 @@ describe('config loading and precedence', () => {
         userConfigPath: userPath,
         projectConfigPath: projectPath,
       })
+      const cliOverride = loadRunConfig({
+        cwd: projectDir,
+        homeDir,
+        cli: {
+          workspaceMode: 'worktree',
+        },
+      })
+      expect(cliOverride.workspaceMode).toBe('worktree')
     } finally {
       rmSync(tempRoot, { recursive: true, force: true })
     }
@@ -107,6 +118,7 @@ describe('config loading and precedence', () => {
       expect(resolved.maxConcurrent).toBe(6)
       expect(resolved.verifyMode).toBe('pass-fail')
       expect(resolved.direction).toBe('max')
+      expect(resolved.workspaceMode).toBe('auto')
       expect(resolved.sandbox).toBe(false)
       expect(resolved.headless).toBe(false)
       expect(resolved.pool.source).toBe('auto-detect')

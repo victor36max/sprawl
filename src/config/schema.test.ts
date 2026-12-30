@@ -37,6 +37,7 @@ describe('config schema validation', () => {
         verifyMode: 'numeric',
         targetScore: 99.5,
         direction: 'min',
+        workspaceMode: 'shared',
         sandbox: true,
         headless: true,
         output: './out',
@@ -46,6 +47,7 @@ describe('config schema validation', () => {
 
     expect(parsed.defaultPool).toEqual(['agy-high', 'pi-default'])
     expect(parsed.profiles?.['pi-default']?.thinking).toBe('high')
+    expect(parsed.workspaceMode).toBe('shared')
     expect(DEFAULT_RUN_CONFIG).toEqual({
       branchFactor: 3,
       maxDepth: 3,
@@ -53,9 +55,22 @@ describe('config schema validation', () => {
       maxConcurrent: 6,
       verifyMode: 'pass-fail',
       direction: 'max',
+      workspaceMode: 'auto',
       sandbox: false,
       headless: false,
     })
+  })
+
+  it('validates workspaceMode values strictly', () => {
+    for (const mode of ['auto', 'worktree', 'shared', 'sandbox'] as const) {
+      expect(parseConfigObject({ workspaceMode: mode }, '.sprawl/config.json').workspaceMode).toBe(
+        mode,
+      )
+    }
+
+    expect(() => parseConfigObject({ workspaceMode: 'invalid' }, '.sprawl/config.json')).toThrow(
+      ConfigError,
+    )
   })
 
   it('rejects unknown top-level and profile keys strictly', () => {

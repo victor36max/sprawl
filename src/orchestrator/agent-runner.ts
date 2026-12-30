@@ -448,15 +448,18 @@ export class AgentRunner {
       }
     }
 
+    const workspace = this.workspaceManager.getAgentWorkspace(agent.id)
+    const agentSharedDir =
+      workspace?.agentSharedDir ?? join(this.workspaceManager.directories.sharedDir, agent.id)
     const systemPrompt = buildWorkerSystemPrompt({
       run,
       agent,
       parent,
       sharedDir: this.workspaceManager.directories.sharedDir,
+      agentSharedDir,
     })
 
-    const workspace = this.workspaceManager.getAgentWorkspace(agent.id)
-    const env = this.buildChildEnv(agent, workspace?.env)
+    const env = this.buildChildEnv(agent, workspace?.env, agentSharedDir)
     const mcpEndpointUrl = this.callbacks.getMcpEndpointUrl(agent.id)
 
     const startOptions: AgentStartOptions = {
@@ -906,8 +909,12 @@ export class AgentRunner {
   private buildChildEnv(
     agent: AgentRecord,
     workspaceEnv: Readonly<Record<string, string>> | undefined,
+    agentSharedDir: string,
   ): Record<string, string> {
     const env: Record<string, string> = {
+      SPRAWL_WORKSPACE_PATH: agent.workspacePath,
+      SPRAWL_SHARED_DIR: this.workspaceManager.directories.sharedDir,
+      SPRAWL_AGENT_SHARED_DIR: agentSharedDir,
       ...workspaceEnv,
       ...this.extraEnv,
       SPRAWL_RUN_ID: this.runId,

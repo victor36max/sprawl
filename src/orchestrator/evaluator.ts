@@ -252,7 +252,7 @@ export class ProposalEvaluator {
       this.store.updateRunStatus(this.runId, 'paused_human')
 
       let diffStats: WorkspaceDiffStats | null = null
-      if (this.workspaceManager.detection.mode === 'repo') {
+      if (this.workspaceManager.detection.workspaceMode === 'worktree') {
         try {
           diffStats = await this.workspaceManager.inspectAgentDiff(agent.id)
         } catch {

@@ -36,6 +36,8 @@ describe('parseCliArgs', () => {
       '-0.5',
       '--direction',
       'min',
+      '--workspace-mode',
+      'shared',
       '--pool',
       'agy-high',
       'pi-default',
@@ -62,6 +64,7 @@ describe('parseCliArgs', () => {
         verifyMode: 'numeric',
         targetScore: -0.5,
         direction: 'min',
+        workspaceMode: 'shared',
         pool: ['agy-high', 'pi-default'],
         sandbox: true,
         headless: true,
@@ -121,6 +124,25 @@ describe('parseCliArgs', () => {
       overrides: {
         pool: ['agy-high', 'pi-default'],
         sandbox: true,
+      },
+      json: false,
+    })
+
+    expect(
+      parseCliArgs([
+        'run',
+        '--pool',
+        'agy-high',
+        'pi-default',
+        '--workspace-mode=sandbox',
+        'Fix bug',
+      ]),
+    ).toEqual({
+      kind: 'run',
+      prompt: 'Fix bug',
+      overrides: {
+        pool: ['agy-high', 'pi-default'],
+        workspaceMode: 'sandbox',
       },
       json: false,
     })
@@ -248,6 +270,11 @@ describe('parseCliArgs', () => {
       { args: ['run', 'x', '--max-time', '99w'], pattern: /Invalid duration "99w"/ },
       { args: ['run', 'x', '--verify-mode', 'fuzzy'], pattern: /pass-fail \| numeric/ },
       { args: ['run', 'x', '--direction', 'sideways'], pattern: /max \| min/ },
+      {
+        args: ['run', 'x', '--workspace-mode', 'invalid'],
+        pattern: /auto \| worktree \| shared \| sandbox/,
+      },
+      { args: ['run', 'x', '--workspace-mode'], pattern: /Missing required value/ },
       { args: ['run', 'x', '--pool', 'a,,b'], pattern: /profile names cannot be empty/ },
       { args: ['run', 'x', '--pool'], pattern: /Missing required value for "--pool"/ },
       { args: ['run', 'x', '--sandbox=true'], pattern: /does not accept a value/ },
@@ -269,6 +296,7 @@ describe('parseCliArgs', () => {
     expect(topHelp).toContain('--branch-factor')
     expect(topHelp).toContain('--max-concurrent')
     expect(topHelp).toContain('--verify-mode')
+    expect(topHelp).toContain('--workspace-mode <mode>')
     expect(topHelp).toContain('--pool')
     expect(topHelp).toContain('--no-sandbox')
     expect(topHelp).toContain('--no-headless')

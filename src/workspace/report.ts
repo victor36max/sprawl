@@ -240,6 +240,9 @@ export function renderSprawlReport(input: SprawlReportInput): string {
     `| Run ID | \`${input.runId}\` |`,
     `| Status | \`${input.status}\` |`,
     `| Mode | \`${input.mode}\` |`,
+    ...(input.workspaceMode !== undefined
+      ? [`| Workspace Mode | \`${input.workspaceMode}\` |`]
+      : []),
     `| Root Path | \`${input.rootPath}\` |`,
   ]
 

@@ -63,6 +63,7 @@ describe('workspace types and helpers', () => {
 
     const repoDetection: RepoWorkspaceDetection = {
       mode: 'repo',
+      workspaceMode: 'worktree',
       targetPath: '/tmp/repo',
       rootPath: '/tmp/repo',
       baseCommit: 'abc123',
@@ -77,6 +78,7 @@ describe('workspace types and helpers', () => {
 
     const nonRepoDetection: NonRepoWorkspaceDetection = {
       mode: 'non-repo',
+      workspaceMode: 'sandbox',
       targetPath: '/tmp/research',
       rootPath: '/tmp/research',
       baseCommit: null,

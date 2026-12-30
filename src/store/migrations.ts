@@ -130,12 +130,29 @@ CREATE INDEX idx_events_run_id ON events(run_id, id);
 CREATE INDEX idx_events_agent_id ON events(agent_id, id);
 `
 
+const ADD_RUN_WORKSPACE_MODE_SQL = `
+ALTER TABLE runs
+  ADD COLUMN workspace_mode TEXT
+  CHECK (workspace_mode IN ('worktree', 'shared', 'sandbox'));
+
+UPDATE runs
+  SET workspace_mode = CASE WHEN mode = 'repo' THEN 'worktree' ELSE 'sandbox' END
+  WHERE workspace_mode IS NULL;
+`
+
 export const MIGRATIONS: readonly Migration[] = [
   {
     version: 1,
     name: 'initial_schema',
     up(db) {
       db.exec(INITIAL_SCHEMA_SQL)
+    },
+  },
+  {
+    version: 2,
+    name: 'add_run_workspace_mode',
+    up(db) {
+      db.exec(ADD_RUN_WORKSPACE_MODE_SQL)
     },
   },
 ]

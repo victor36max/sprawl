@@ -7,6 +7,7 @@ import {
   HUMAN_DECISIONS,
   RUN_MODES,
   RUN_STATUSES,
+  RUN_WORKSPACE_MODES,
   StoreError,
   VERIFY_DIRECTIONS,
   VERIFY_MODES,
@@ -117,10 +118,16 @@ function parseStringArray(raw: string, column: string): string[] {
 }
 
 export function mapRunRow(row: SqlRow): RunRecord {
+  const mode = readEnum(row, 'mode', RUN_MODES)
+  const workspaceMode =
+    readNullableEnum(row, 'workspace_mode', RUN_WORKSPACE_MODES) ??
+    (mode === 'repo' ? 'worktree' : 'sandbox')
+
   return {
     id: readString(row, 'id'),
     prompt: readString(row, 'prompt'),
-    mode: readEnum(row, 'mode', RUN_MODES),
+    mode,
+    workspaceMode,
     rootPath: readString(row, 'root_path'),
     baseCommit: readNullableString(row, 'base_commit'),
     status: readEnum(row, 'status', RUN_STATUSES),

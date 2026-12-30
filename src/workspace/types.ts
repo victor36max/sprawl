@@ -3,6 +3,12 @@ import { join, resolve } from 'node:path'
 
 export type WorkspaceMode = 'repo' | 'non-repo'
 
+export const RESOLVED_WORKSPACE_MODES = ['worktree', 'shared', 'sandbox'] as const
+export type ResolvedWorkspaceMode = (typeof RESOLVED_WORKSPACE_MODES)[number]
+
+export const REQUESTED_WORKSPACE_MODES = ['auto', 'worktree', 'shared', 'sandbox'] as const
+export type RequestedWorkspaceMode = (typeof REQUESTED_WORKSPACE_MODES)[number]
+
 export type WorkspaceErrorCode =
   | 'INVALID_ID'
   | 'INVALID_ARTIFACT_PATH'
@@ -31,6 +37,7 @@ export class WorkspaceError extends Error {
 
 export interface RepoWorkspaceDetection {
   readonly mode: 'repo'
+  readonly workspaceMode: 'worktree'
   readonly targetPath: string
   readonly rootPath: string
   readonly baseCommit: string
@@ -40,8 +47,21 @@ export interface RepoWorkspaceDetection {
   readonly warnings: readonly string[]
 }
 
+export interface SharedWorkspaceDetection {
+  readonly mode: 'repo' | 'non-repo'
+  readonly workspaceMode: 'shared'
+  readonly targetPath: string
+  readonly rootPath: string
+  readonly baseCommit: string | null
+  readonly currentBranch: string | null
+  readonly hasUncommittedChanges: boolean
+  readonly dirtyFiles: readonly string[]
+  readonly warnings: readonly string[]
+}
+
 export interface NonRepoWorkspaceDetection {
   readonly mode: 'non-repo'
+  readonly workspaceMode: 'sandbox'
   readonly targetPath: string
   readonly rootPath: string
   readonly baseCommit: null
@@ -51,7 +71,10 @@ export interface NonRepoWorkspaceDetection {
   readonly warnings: readonly string[]
 }
 
-export type WorkspaceDetection = RepoWorkspaceDetection | NonRepoWorkspaceDetection
+export type WorkspaceDetection =
+  | RepoWorkspaceDetection
+  | SharedWorkspaceDetection
+  | NonRepoWorkspaceDetection
 
 export interface RunDirectories {
   readonly runDir: string
@@ -65,6 +88,7 @@ export interface RunDirectories {
 export interface AgentWorkspace {
   readonly agentId: string
   readonly mode: WorkspaceMode
+  readonly workspaceMode: ResolvedWorkspaceMode
   readonly path: string
   readonly sharedDir: string
   readonly agentSharedDir: string
@@ -171,6 +195,7 @@ export interface SprawlReportInput {
   readonly runId: string
   readonly prompt: string
   readonly mode: WorkspaceMode
+  readonly workspaceMode?: ResolvedWorkspaceMode
   readonly rootPath: string
   readonly status: string
   readonly baseCommit?: string | null
@@ -238,7 +263,20 @@ export interface NonRepoPromoteResult {
   readonly exportedArtifacts: readonly ExportedArtifact[]
 }
 
-export type PromoteResult = RepoPromoteResult | NonRepoPromoteResult
+export interface SharedPromoteOptions extends BasePromoteOptions {
+  readonly detection: SharedWorkspaceDetection
+  readonly artifacts: readonly string[]
+}
+
+export interface SharedPromoteResult {
+  readonly mode: 'shared'
+  readonly outputDir: string
+  readonly reportPath: string
+  readonly resultReportPath: string
+  readonly exportedArtifacts: readonly ExportedArtifact[]
+}
+
+export type PromoteResult = RepoPromoteResult | SharedPromoteResult | NonRepoPromoteResult
 
 const SAFE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
 

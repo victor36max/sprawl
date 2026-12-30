@@ -1,6 +1,9 @@
 export const RUN_MODES = ['repo', 'non-repo'] as const
 export type RunMode = (typeof RUN_MODES)[number]
 
+export const RUN_WORKSPACE_MODES = ['worktree', 'shared', 'sandbox'] as const
+export type RunWorkspaceMode = (typeof RUN_WORKSPACE_MODES)[number]
+
 export const RUN_STATUSES = ['running', 'paused_human', 'completed', 'failed', 'cancelled'] as const
 export type RunStatus = (typeof RUN_STATUSES)[number]
 
@@ -138,6 +141,7 @@ export interface RunRecord {
   readonly id: string
   readonly prompt: string
   readonly mode: RunMode
+  readonly workspaceMode: RunWorkspaceMode
   readonly rootPath: string
   readonly baseCommit: string | null
   readonly status: RunStatus
@@ -242,6 +246,7 @@ export interface CreateRunInput {
   readonly id?: string
   readonly prompt: string
   readonly mode: RunMode
+  readonly workspaceMode?: RunWorkspaceMode
   readonly rootPath: string
   readonly baseCommit?: string | null
   readonly status?: RunStatus

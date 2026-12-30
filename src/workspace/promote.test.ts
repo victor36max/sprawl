@@ -9,6 +9,7 @@ import {
   promoteNonRepoResult,
   promoteRepoResult,
   promoteResult,
+  promoteSharedResult,
   REPORT_FILENAME,
   WINNER_PATCH_FILENAME,
 } from '@/workspace/promote'
@@ -944,5 +945,153 @@ describe('mode-aware result promotion — non-repo mode', () => {
     await expect(lstat(abortedNonRepoOut)).rejects.toThrow()
 
     await repoManager.cleanupRunWorkspaces({ removeInternalRefs: true })
+  })
+
+  it('promotes shared-mode runs cleanly without git worktree/branch/patch operations, leaving in-place edits intact', async () => {
+    const { repoDir, baseCommit } = await createTempGitRepo()
+    const detection = await detectWorkspace(repoDir, { workspaceMode: 'shared' })
+    const runDir = join(repoDir, '.sprawl', 'runs', 'run-shared-promo')
+    const manager = createWorkspaceManager({
+      runId: 'run-shared-promo',
+      detection,
+      runDir,
+    })
+
+    const winner = await manager.createRootWorkspace('a1')
+    // Agent modifies repo file in-place AND writes an investigation artifact into $SPRAWL_AGENT_SHARED_DIR
+    await writeFile(
+      join(repoDir, 'math.ts'),
+      'export function add(a: number, b: number) {\n  return a + b + 0 // optimized in-place\n}\n',
+      'utf8',
+    )
+    const sharedNotePath = join(winner.agentSharedDir, 'analysis.md')
+    await writeFile(sharedNotePath, '# Shared Analysis\nRoot cause identified.\n', 'utf8')
+    await writeFile(join(repoDir, 'summary.txt'), 'In-place summary\n', 'utf8')
+
+    const reportInput: SprawlReportInput = {
+      ...makeReportInput({
+        runId: 'run-shared-promo',
+        mode: 'repo',
+        rootPath: detection.rootPath,
+        baseCommit,
+        winnerAgentId: 'a1',
+      }),
+      workspaceMode: 'shared',
+    }
+
+    // 1. Without --output: writes SPRAWL_REPORT.md + artifacts into <run-dir>/result/ only
+    const defaultPromoted = await promoteResult({
+      runId: 'run-shared-promo',
+      detection,
+      runDir,
+      winnerAgentId: 'a1',
+      winnerWorkspacePath: winner.path,
+      artifacts: [sharedNotePath, 'summary.txt'],
+      reportInput,
+    })
+
+    expect(defaultPromoted.mode).toBe('shared')
+    if (defaultPromoted.mode !== 'shared') {
+      throw new Error('Expected shared promotion result')
+    }
+    expect(defaultPromoted.outputDir).toBe(manager.directories.resultDir)
+    expect(defaultPromoted.reportPath).toBe(join(manager.directories.resultDir, REPORT_FILENAME))
+    expect(defaultPromoted.exportedArtifacts).toHaveLength(2)
+
+    const reportContent = await readFile(defaultPromoted.reportPath, 'utf8')
+    expect(reportContent).toContain('| Workspace Mode | `shared` |')
+    expect(reportContent).toContain('in-place workspace')
+    // Artifact from $SPRAWL_AGENT_SHARED_DIR is normalized under shared/a1/analysis.md (not .sprawl/runs/...)
+    expect(
+      await readFile(
+        join(manager.directories.resultDir, 'artifacts', 'shared', 'a1', 'analysis.md'),
+        'utf8',
+      ),
+    ).toContain('Root cause identified')
+    expect(
+      await readFile(join(manager.directories.resultDir, 'artifacts', 'summary.txt'), 'utf8'),
+    ).toBe('In-place summary\n')
+
+    // Zero sprawl/* git branches and zero winner.patch created
+    const branchCheck = await runGit(['for-each-ref', 'refs/heads/sprawl/'], { cwd: repoDir })
+    expect(branchCheck.stdout.trim()).toBe('')
+    await expect(
+      lstat(join(manager.directories.resultDir, WINNER_PATCH_FILENAME)),
+    ).rejects.toThrow()
+    // No sprawl-output-* directory created inside repo root
+    await expect(lstat(join(repoDir, 'sprawl-output-run-shared-promo'))).rejects.toThrow()
+
+    // In-place repo edits remain 100% intact
+    expect(await readFile(join(repoDir, 'math.ts'), 'utf8')).toContain('optimized in-place')
+
+    // 2. With explicit --output: exports SPRAWL_REPORT.md + artifacts and rejects collisions atomically
+    const exportDir = await makeTempDir('sprawl-shared-export-')
+    const explicitOut = join(exportDir, 'bundle')
+    const exported = await promoteSharedResult({
+      runId: 'run-shared-promo',
+      detection,
+      runDir,
+      winnerAgentId: 'a1',
+      winnerWorkspacePath: winner.path,
+      artifacts: [sharedNotePath, 'summary.txt'],
+      outputDir: explicitOut,
+      reportInput,
+    })
+
+    expect(exported.outputDir).toBe(explicitOut)
+    expect(exported.reportPath).toBe(join(explicitOut, REPORT_FILENAME))
+    expect(await readFile(exported.reportPath, 'utf8')).toContain('run-shared-promo')
+    expect(await readFile(join(explicitOut, 'shared', 'a1', 'analysis.md'), 'utf8')).toContain(
+      'Root cause identified',
+    )
+    expect(await readFile(join(explicitOut, 'summary.txt'), 'utf8')).toBe('In-place summary\n')
+
+    // Re-running into the same --output refuses to overwrite existing files
+    await expect(
+      promoteSharedResult({
+        runId: 'run-shared-promo',
+        detection,
+        runDir,
+        winnerAgentId: 'a1',
+        winnerWorkspacePath: winner.path,
+        artifacts: ['summary.txt'],
+        outputDir: explicitOut,
+        reportInput,
+      }),
+    ).rejects.toMatchObject({ code: 'FILE_EXISTS' })
+
+    // 3. Unborn-HEAD repo in shared mode with zero declared artifacts succeeds cleanly
+    const unbornRepo = await makeTempDir('sprawl-shared-unborn-promo-')
+    await writeFile(join(unbornRepo, 'wip.ts'), 'export const wip = true\n', 'utf8')
+    await runGit(['init', '-b', 'main'], { cwd: unbornRepo })
+    const unbornDetection = await detectWorkspace(unbornRepo, { workspaceMode: 'shared' })
+    const unbornRunDir = join(unbornRepo, '.sprawl', 'runs', 'run-unborn-promo')
+    const unbornMgr = createWorkspaceManager({
+      runId: 'run-unborn-promo',
+      detection: unbornDetection,
+      runDir: unbornRunDir,
+    })
+    const unbornWinner = await unbornMgr.createRootWorkspace('a1')
+    const unbornPromoted = await promoteResult({
+      runId: 'run-unborn-promo',
+      detection: unbornDetection,
+      runDir: unbornRunDir,
+      winnerAgentId: 'a1',
+      winnerWorkspacePath: unbornWinner.path,
+      artifacts: [],
+      reportInput: {
+        ...makeReportInput({
+          runId: 'run-unborn-promo',
+          mode: 'repo',
+          rootPath: unbornDetection.rootPath,
+          baseCommit: null,
+          winnerAgentId: 'a1',
+        }),
+        workspaceMode: 'shared',
+      },
+    })
+    expect(unbornPromoted.mode).toBe('shared')
+    expect(await readFile(unbornPromoted.reportPath, 'utf8')).toContain('run-unborn-promo')
+    expect(await readFile(join(unbornRepo, 'wip.ts'), 'utf8')).toBe('export const wip = true\n')
   })
 })
