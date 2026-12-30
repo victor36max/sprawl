@@ -1,0 +1,831 @@
+import { stripTerminalSequences, visibleWidth } from '@earendil-works/pi-tui'
+import { describe, expect, it } from 'vitest'
+import { ExposureRecordTui } from './exposure-app'
+import type { ExposureState, PromotionMode, SteerTarget } from './types'
+import { VirtualTerminal } from './virtual-terminal'
+
+function hasColorOrStyleSgr(line: string): boolean {
+  const esc = String.fromCharCode(27)
+  const parts = line.split(`${esc}[`)
+  for (let i = 1; i < parts.length; i++) {
+    const seq = parts[i] ?? ''
+    if (!seq.startsWith('0m')) {
+      return true
+    }
+  }
+  return false
+}
+
+function createRunningState(overrides: Partial<ExposureState> = {}): ExposureState {
+  return {
+    runId: '8f3a',
+    mode: 'repo',
+    status: 'running',
+    verifyMode: 'numeric',
+    branchFactor: 3,
+    activeSlots: 4,
+    maxConcurrent: 6,
+    totalNodes: 9,
+    maxAgents: 20,
+    currentDepth: 2,
+    maxDepth: 3,
+    stopDelta: '+33.6%',
+    elapsedLabel: '42m 18s',
+    agents: [
+      {
+        id: 'a1',
+        parentId: null,
+        depth: 0,
+        hypothesis: 'Block-table prefetch',
+        harness: 'agy',
+        status: 'sleeping',
+        ageLabel: '42m',
+      },
+      {
+        id: 'a1.1',
+        parentId: 'a1',
+        depth: 1,
+        hypothesis: 'Async DMA ring',
+        harness: 'pi',
+        status: 'running',
+        deltaLabel: '+19.4%',
+        ageLabel: '18m',
+        scopedChannelId: 'ch-a1',
+      },
+      {
+        id: 'a1.2',
+        parentId: 'a1',
+        depth: 1,
+        hypothesis: 'Warp-aligned index',
+        harness: 'agy',
+        status: 'running',
+        isLeading: true,
+        deltaLabel: '+33.6%',
+        ageLabel: '21m',
+        scopedChannelId: 'ch-a1',
+      },
+      {
+        id: 'a1.3',
+        parentId: 'a1',
+        depth: 1,
+        hypothesis: 'Static slab pool',
+        harness: 'claude',
+        status: 'pruned',
+        ageLabel: '09m',
+        scopedChannelId: 'ch-a1',
+      },
+      {
+        id: 'a2',
+        parentId: null,
+        depth: 0,
+        hypothesis: 'Quantized FP8 KV path',
+        harness: 'pi',
+        status: 'running',
+        deltaLabel: '+24.1%',
+        ageLabel: '41m',
+      },
+      {
+        id: 'a3',
+        parentId: null,
+        depth: 0,
+        hypothesis: 'Split-K layout',
+        harness: 'codex',
+        status: 'queued',
+        ageLabel: '02m',
+      },
+    ],
+    channelMessages: [
+      {
+        id: 1,
+        channelKind: 'scoped',
+        channelId: 'ch-a1',
+        agentId: 'a1.2',
+        senderLabel: 'a1.2',
+        harness: 'agy',
+        badge: 'SCOPED',
+        title: 'Shared block-table stride result',
+        body: 'Warp-aligned gather cut L2 stall cycles by 31%.',
+        createdAt: '2026-12-30T10:00:00.000Z',
+        ageLabel: '4m ago',
+      },
+    ],
+    findings: [
+      {
+        id: 2,
+        channelKind: 'findings',
+        agentId: 'a1.2',
+        senderLabel: 'a1.2',
+        harness: 'agy',
+        badge: 'RECORD #p4',
+        statusTag: 'CRITIC APPROVED · +33.6%',
+        highlighted: true,
+        title: 'Warp-aligned block-table gather eliminates L2 bank conflicts',
+        body: '128B warp-strided KV index lookup reduces prefill stall cycles 31% on 32k context prompts.',
+        createdAt: '2026-12-30T10:05:00.000Z',
+      },
+    ],
+    deadEnds: [
+      {
+        id: 3,
+        channelKind: 'dead_ends',
+        agentId: 'a1.3',
+        senderLabel: 'a1.3',
+        harness: 'claude',
+        badge: 'CONFLICT ╳╳',
+        statusTag: 'PRUNED BY a1 · 11m ago',
+        isConflict: true,
+        title: 'Static slab pool regressed p99 latency',
+        body: 'Refuted by Adversarial Critic at 64 concurrent requests.',
+        createdAt: '2026-12-30T10:02:00.000Z',
+      },
+    ],
+    streamEntries: [
+      {
+        id: 'st1',
+        agentId: 'a1.2',
+        timestamp: '10:04:01',
+        kind: 'output',
+        text: 'bench: 32k prefill 1.41ms',
+      },
+      { id: 'st2', agentId: 'a1.2', timestamp: '10:04:05', kind: 'tool', text: 'propose_solution' },
+    ],
+    scoreTrajectory: [
+      { label: 'w0', score: 11.2 },
+      { label: 'w1', score: 24.1 },
+      { label: 'w2', score: 33.6, deltaLabel: '+33.6%' },
+    ],
+    ...overrides,
+  }
+}
+
+describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
+  it('renders cleanly across 60, 90, and 140 columns and NO_COLOR with zero width overflow', () => {
+    const state = createRunningState({
+      status: 'paused_human',
+      pendingGate: {
+        proposalId: 'p4',
+        agentId: 'a1.2',
+        harness: 'agy',
+        summary: 'Warp-aligned KV gather passed Critic',
+        deltaLabel: '+33.6%',
+        criticVerdict: 'approved',
+        criticNotes: 'Verified clean.',
+        diffStats: { filesChanged: 2, insertions: 84, deletions: 12 },
+      },
+    })
+
+    for (const color of ['truecolor', '256color', 'none'] as const) {
+      for (const width of [60, 90, 100, 140]) {
+        const terminal = new VirtualTerminal({ columns: width, rows: 28 })
+        const app = new ExposureRecordTui({
+          state,
+          terminal,
+          themeOptions: { color },
+        })
+        app.start()
+        const screen = app.tui.getScreenLines()
+        expect(screen.length).toBeGreaterThan(0)
+        for (const line of screen) {
+          expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+          if (color === 'none') {
+            expect(line).not.toContain('\u001b[38;')
+            expect(line).not.toContain('\u001b[48;')
+          }
+        }
+
+        const doc = app.render(width)
+        expect(doc.length).toBeGreaterThan(0)
+        for (const line of doc) {
+          expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+          if (color === 'none') {
+            expect(hasColorOrStyleSgr(line)).toBe(false)
+          }
+        }
+
+        const frame = app.renderFrame(width, 28)
+        expect(frame).toHaveLength(28)
+        for (const line of frame) {
+          expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+          if (color === 'none') {
+            expect(hasColorOrStyleSgr(line)).toBe(false)
+          }
+        }
+
+        const plain = frame.map(stripTerminalSequences).join('\n')
+        expect(plain).toContain('SPRAWL')
+        expect(plain).toContain('8f3a')
+        expect(plain).toContain('FILTER · GATE')
+        if (width >= 80) {
+          // Split layout shows both tree and inspector simultaneously
+          expect(plain).toContain('a1.2')
+          expect(plain).toContain('RECORD #p4')
+          if (width < 110) {
+            expect(plain).toContain('[1] Chan')
+            expect(plain).toContain('[2] Find')
+            expect(plain).toContain('[3] Dead')
+            expect(plain).toContain('[4] Log')
+          } else {
+            expect(plain).toContain('[1] Channel')
+            expect(plain).toContain('[2] #findings')
+            expect(plain).toContain('[3] #dead-ends')
+            expect(plain).toContain('[4] Stream')
+          }
+        } else {
+          // Narrow layout defaults to [0] Tree pane with 0-4 pane switcher
+          expect(plain).toContain('[0] Tree')
+          expect(plain).toContain('a1.2')
+        }
+
+        app.stop(false)
+      }
+    }
+  })
+
+  it('allocates ~36% left pane (38-56 cols) and Wide tab labels at 110, 120, and 140 cols', () => {
+    const state = createRunningState()
+    for (const { width, expectedLeft } of [
+      { width: 110, expectedLeft: 40 },
+      { width: 120, expectedLeft: 43 },
+      { width: 140, expectedLeft: 50 },
+    ]) {
+      const terminal = new VirtualTerminal({ columns: width, rows: 28 })
+      const app = new ExposureRecordTui({
+        state,
+        terminal,
+        themeOptions: { color: 'none' },
+      })
+      const frame = app.renderFrame(width, 28)
+      const tabRow = stripTerminalSequences(frame[1] ?? '')
+      const dividerCol = tabRow.indexOf('│')
+      expect(dividerCol).toBe(expectedLeft)
+      expect(dividerCol).toBeGreaterThanOrEqual(38)
+      expect(dividerCol).toBeLessThanOrEqual(56)
+      expect(dividerCol / width).toBeGreaterThanOrEqual(0.34)
+      expect(dividerCol / width).toBeLessThanOrEqual(0.38)
+
+      // Wide tab labels remain visible on the right pane without degrading to Medium compact labels
+      expect(tabRow).toContain('[1] Channel')
+      expect(tabRow).toContain('[2] #findings')
+      expect(tabRow).toContain('[3] #dead-ends')
+      expect(tabRow).toContain('[4] Stream')
+      for (const line of frame) {
+        expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+      }
+    }
+  })
+
+  it('keeps #findings TRAJECTORY strip pinned while scrolling #findings in ExposureRecordTui', () => {
+    const manyFindings = Array.from({ length: 12 }, (_, index) => ({
+      id: 200 + index,
+      channelKind: 'findings' as const,
+      agentId: 'a1.2',
+      senderLabel: 'a1.2',
+      harness: 'agy',
+      badge: `FINDING #f${String(index + 1)}`,
+      title: `Optimization milestone ${String(index + 1)}`,
+      body: `Measured gain for milestone ${String(index + 1)} across 32k context prompts.`,
+      createdAt: '2026-12-30T10:05:00.000Z',
+    }))
+    const terminal = new VirtualTerminal({ columns: 120, rows: 20 })
+    const app = new ExposureRecordTui({
+      state: createRunningState({ findings: manyFindings }),
+      terminal,
+      themeOptions: { color: 'none' },
+      initialTab: 'findings',
+    })
+    app.start()
+    const before = app.tui.getScreenLines().join('\n')
+    expect(before).toContain('TRAJECTORY')
+    expect(before).toContain('w0→w2')
+    expect(before).toContain('FINDING #f1')
+
+    app.getActiveInspectorScrollView().scrollTo(24)
+    app.tui.renderNow()
+    const after = app.tui.getScreenLines().join('\n')
+    expect(after).toContain('TRAJECTORY')
+    expect(after).toContain('w0→w2')
+    expect(after).not.toContain('FINDING #f1')
+    app.stop(false)
+  })
+
+  it('uses CSI 2026 synchronized output and emits zero full-screen \\x1b[2J wipes on differential redraws', () => {
+    const terminal = new VirtualTerminal({ columns: 140, rows: 30 })
+    const app = new ExposureRecordTui({
+      state: createRunningState(),
+      terminal,
+      themeOptions: { color: 'truecolor' },
+    })
+
+    app.start()
+    const initialOutput = terminal.getCombinedOutput()
+    expect(initialOutput).toContain('\u001b[?2026h')
+    expect(initialOutput).toContain('\u001b[?2026l')
+
+    // Clear initial alt-screen entry writes; subsequent redraws must NOT emit \x1b[2J
+    terminal.clearWrites()
+    app.selectAgent('a2')
+    app.tui.renderNow()
+    app.selectPane('dead-ends')
+    app.tui.renderNow()
+
+    const diffOutput = terminal.getCombinedOutput()
+    expect(diffOutput).toContain('\u001b[?2026h')
+    expect(diffOutput).toContain('\u001b[?2026l')
+    expect(diffOutput).not.toContain('\u001b[2J')
+
+    app.stop(false)
+  })
+
+  it('covers all 7 required material states deterministically', () => {
+    const terminal = new VirtualTerminal({ columns: 140, rows: 30 })
+    const printed: string[] = []
+    const app = new ExposureRecordTui({
+      state: createRunningState({
+        status: 'booting',
+        activeSlots: 0,
+        totalNodes: 3,
+        currentDepth: 0,
+        stopDelta: undefined,
+        agents: [
+          {
+            id: 'a1',
+            parentId: null,
+            depth: 0,
+            hypothesis: 'Hypothesis 1',
+            harness: 'agy',
+            status: 'queued',
+            ageLabel: '0m',
+          },
+          {
+            id: 'a2',
+            parentId: null,
+            depth: 0,
+            hypothesis: 'Hypothesis 2',
+            harness: 'pi',
+            status: 'queued',
+            ageLabel: '0m',
+          },
+          {
+            id: 'a3',
+            parentId: null,
+            depth: 0,
+            hypothesis: 'Hypothesis 3',
+            harness: 'claude',
+            status: 'queued',
+            ageLabel: '0m',
+          },
+        ],
+        channelMessages: [],
+        findings: [],
+        deadEnds: [],
+        streamEntries: [],
+        scoreTrajectory: [],
+      }),
+      terminal,
+      themeOptions: { color: 'none' },
+      writeOutput: (text) => printed.push(text),
+    })
+
+    // 1. Booting / Empty
+    let plain = app.renderFrame(140, 28).join('\n')
+    expect(plain).toContain('··')
+    expect(plain).toContain('No verified #findings yet')
+
+    // 2. Running / Streaming + unread counters clear on tab view + manual scroll indicator
+    const longStream = Array.from({ length: 40 }, (_, i) => ({
+      id: `l-${String(i)}`,
+      agentId: 'a1.2',
+      timestamp: `10:00:${String(i).padStart(2, '0')}`,
+      kind: 'output' as const,
+      text: `step ${String(i)} running kernel benchmark`,
+    }))
+    app.updateState(createRunningState({ streamEntries: longStream }))
+    expect(app.getUnreadCounts().stream).toBe(40)
+    app.selectAgent('a1.2')
+    app.selectPane('stream')
+    expect(app.getUnreadCounts().stream).toBe(0)
+
+    app.start()
+    app.tui.renderNow()
+    const scrollView = app.getActiveInspectorScrollView()
+    expect(scrollView.isFollowingEnd).toBe(true)
+    scrollView.scrollTo(0)
+    expect(scrollView.isFollowingEnd).toBe(false)
+    app.tui.renderNow()
+    expect(app.tui.getScreenLines().join('\n')).toContain('Jump to live end')
+
+    // 3. Numeric Optimization (STOP Δ + score trajectory)
+    app.selectPane('findings')
+    plain = app.renderFrame(140, 28).join('\n')
+    expect(plain).toContain('STOP Δ +33.6%')
+    expect(plain).toContain('w0→w2')
+
+    // 4. Stall / Watchdog Expansion
+    app.updateState(
+      createRunningState({
+        agents: [
+          {
+            id: 'a1',
+            parentId: null,
+            depth: 0,
+            hypothesis: 'Stalled root',
+            harness: 'agy',
+            status: 'sleeping',
+            isStalled: true,
+            stallSpawnCount: 3,
+            ageLabel: '25m',
+          },
+          {
+            id: 'a1.1',
+            parentId: 'a1',
+            depth: 1,
+            hypothesis: 'Child A',
+            harness: 'pi',
+            status: 'queued',
+            ageLabel: '0m',
+          },
+          {
+            id: 'a1.2',
+            parentId: 'a1',
+            depth: 1,
+            hypothesis: 'Child B',
+            harness: 'claude',
+            status: 'queued',
+            ageLabel: '0m',
+          },
+          {
+            id: 'a1.3',
+            parentId: 'a1',
+            depth: 1,
+            hypothesis: 'Child C',
+            harness: 'codex',
+            status: 'queued',
+            ageLabel: '0m',
+          },
+        ],
+      }),
+    )
+    plain = app.renderFrame(140, 28).join('\n')
+    expect(plain).toContain('░░')
+    expect(plain).toContain('╳╳ STALL → SPAWNING N=3')
+    expect(plain).toContain('··')
+
+    // 5. Caps Reached ([CAP] + disabled x hotkey)
+    app.updateState(createRunningState({ totalNodes: 20, maxAgents: 20 }))
+    plain = app.renderFrame(140, 28).join('\n')
+    expect(plain).toContain('[CAP]')
+    expect(plain).toContain('(x) Expand')
+
+    // 6. Driver Crash / Error (╳╳ FAIL + exit reason in Stream tab while responsive)
+    app.updateState(
+      createRunningState({
+        agents: [
+          {
+            id: 'a3',
+            parentId: null,
+            depth: 0,
+            hypothesis: 'Crashed worker',
+            harness: 'codex',
+            status: 'failed',
+            errorReason: 'exit code 137 (OOMKilled)',
+            ageLabel: '7m',
+          },
+        ],
+      }),
+    )
+    app.selectAgent('a3')
+    app.selectPane('stream')
+    plain = app.renderFrame(140, 28).join('\n')
+    expect(plain).toContain('╳╳')
+    expect(plain).toContain('FAIL')
+    expect(plain).toContain('exit code 137 (OOMKilled)')
+
+    // 7. Completed / Graceful Shutdown with preserveScreen + summary in scrollback
+    app.updateState(
+      createRunningState({
+        status: 'completed',
+        completion: {
+          outcome: 'completed',
+          winnerAgentId: 'a1.2',
+          promotionTarget: 'branch sprawl/8f3a',
+          reportPath: '.sprawl/runs/8f3a/result/SPRAWL_REPORT.md',
+          resumeCommand: 'sprawl resume 8f3a',
+        },
+      }),
+    )
+    terminal.clearWrites()
+    app.stop(true)
+    // Exit alt screen without full document wipe (preserveScreen: true)
+    expect(terminal.getCombinedOutput()).toContain('\u001b[?1049l')
+    expect(printed.join('')).toContain('SPRAWL COMPLETE · 8f3a')
+    expect(printed.join('')).toContain('branch sprawl/8f3a')
+  })
+
+  it('routes keyboard focus across nav, Steer dock, inline Prune confirm, Human Gate overlay, Narrow 0-4 flip, and Ctrl-C', () => {
+    const terminal = new VirtualTerminal({ columns: 140, rows: 30 })
+    const steered: Array<{ target: SteerTarget; message: string }> = []
+    const gateSteered: Array<{ id: string; feedback: string }> = []
+    const pruned: Array<{ id: string; count: number }> = []
+    const expanded: string[] = []
+    const gateAccepted: Array<{ id: string; mode: PromotionMode }> = []
+    const gateExpanded: string[] = []
+    const quits: string[] = []
+
+    const runningState = createRunningState()
+    const pausedGateState = createRunningState({
+      status: 'paused_human',
+      pendingGate: {
+        proposalId: 'p4',
+        agentId: 'a1.2',
+        harness: 'agy',
+        summary: 'Warp-aligned KV gather passed Critic',
+        deltaLabel: '+33.6%',
+        criticVerdict: 'approved',
+        criticNotes: 'Verified clean.',
+        diffStats: {
+          filesChanged: 6,
+          insertions: 284,
+          deletions: 32,
+          files: ['src/a.ts', 'src/b.ts', 'src/c.ts', 'src/d.ts', 'src/e.ts', 'src/f.ts'],
+        },
+        keyFindings: ['Finding 1', 'Finding 2', 'Finding 3', 'Finding 4'],
+      },
+    })
+
+    const app = new ExposureRecordTui({
+      state: runningState,
+      terminal,
+      themeOptions: { color: 'truecolor' },
+      actions: {
+        onSteer: (target, message) => {
+          steered.push({ target, message })
+        },
+        onSteerGate: (id, feedback) => {
+          gateSteered.push({ id, feedback })
+        },
+        onPrune: (id, count) => {
+          pruned.push({ id, count })
+        },
+        onExpand: (id) => {
+          expanded.push(id)
+        },
+        onAcceptGate: (id, mode) => {
+          gateAccepted.push({ id, mode })
+        },
+        onExpandGate: (id) => {
+          gateExpanded.push(id)
+        },
+        onPauseOrQuit: (reason) => {
+          quits.push(reason)
+        },
+      },
+    })
+
+    app.start()
+
+    // Initial selection is leading agent a1.2; k moves up to a1.1, j moves back down
+    expect(app.getSelectedAgentId()).toBe('a1.2')
+    terminal.sendInput('k')
+    expect(app.getSelectedAgentId()).toBe('a1.1')
+    terminal.sendInput('j')
+    expect(app.getSelectedAgentId()).toBe('a1.2')
+
+    // Tab switching 1-4
+    terminal.sendInput('1')
+    expect(app.getActiveTab()).toBe('channel')
+    terminal.sendInput('3')
+    expect(app.getActiveTab()).toBe('dead-ends')
+    terminal.sendInput('2')
+    expect(app.getActiveTab()).toBe('findings')
+
+    // Expand selected agent via x
+    terminal.sendInput('x')
+    expect(expanded).toEqual(['a1.2'])
+
+    // Docked Steer Input while running: s -> Tab -> type -> Enter routes to onSteer
+    terminal.sendInput('s')
+    expect(app.isSteerOpen()).toBe(true)
+    terminal.sendInput('\t')
+    for (const ch of 'check 64k ctx') {
+      terminal.sendInput(ch)
+    }
+    terminal.sendInput('\r')
+    expect(app.isSteerOpen()).toBe(false)
+    expect(steered).toEqual([
+      { target: { scope: 'agent', agentId: 'a1.2' }, message: 'check 64k ctx' },
+    ])
+
+    // Inline Prune confirm on parent a1 (3 children): select a1 -> p -> y
+    app.selectAgent('a1')
+    terminal.sendInput('p')
+    expect(app.isPruneConfirmOpen()).toBe(true)
+    terminal.sendInput('y')
+    expect(app.isPruneConfirmOpen()).toBe(false)
+    expect(pruned).toEqual([{ id: 'a1', count: 3 }])
+
+    // Transition into paused_human with pendingGate
+    app.updateState(pausedGateState)
+
+    // Urgency Band direct s hotkey routes to onSteerGate(pendingGate.proposalId)
+    terminal.sendInput('s')
+    expect(app.isSteerOpen()).toBe(true)
+    for (const ch of 'verify memory ceiling') {
+      terminal.sendInput(ch)
+    }
+    terminal.sendInput('\r')
+    expect(gateSteered).toEqual([{ id: 'p4', feedback: 'verify memory ceiling' }])
+
+    // Human Gate overlay on short 20-row terminal still keeps [a]/[s]/[e]/[Esc] visible
+    terminal.resize(100, 20)
+    terminal.sendInput('a')
+    expect(app.isGateOverlayOpen()).toBe(true)
+    app.tui.renderNow()
+    const overlayScreen = app.tui.getScreenLines().map(stripTerminalSequences).join('\n')
+    expect(overlayScreen).toContain('Accept & Promote')
+    expect(overlayScreen).toContain('[Esc] Back')
+
+    // Overlay s transitions to gate steer -> Enter calls onSteerGate
+    terminal.sendInput('s')
+    expect(app.isGateOverlayOpen()).toBe(false)
+    expect(app.isSteerOpen()).toBe(true)
+    for (const ch of 'add fp8 guard') {
+      terminal.sendInput(ch)
+    }
+    terminal.sendInput('\r')
+    expect(gateSteered).toEqual([
+      { id: 'p4', feedback: 'verify memory ceiling' },
+      { id: 'p4', feedback: 'add fp8 guard' },
+    ])
+
+    // Reopen gate -> toggle b -> accept a
+    terminal.sendInput('a')
+    terminal.sendInput('b')
+    terminal.sendInput('a')
+    expect(gateAccepted).toEqual([{ id: 'p4', mode: 'patch' }])
+
+    // Direct e expand gate
+    terminal.sendInput('e')
+    expect(gateExpanded).toEqual(['p4'])
+
+    // Narrow 60-col viewport flips single-pane via 0-4 and Tab
+    terminal.resize(60, 26)
+    expect(app.getNarrowPane()).toBe('findings')
+    terminal.sendInput('0')
+    expect(app.getNarrowPane()).toBe('tree')
+    terminal.sendInput('\t')
+    expect(app.getNarrowPane()).toBe('channel')
+    terminal.sendInput('\u001b[Z') // Shift+Tab
+    expect(app.getNarrowPane()).toBe('tree')
+
+    // Ctrl-C performs graceful shutdown with sigint reason
+    terminal.sendInput('\u0003')
+    expect(quits).toEqual(['sigint'])
+  })
+
+  it('ignores x expand when caps are reached and handles q graceful pause', () => {
+    const terminal = new VirtualTerminal({ columns: 90, rows: 24 })
+    const expanded: string[] = []
+    const quits: string[] = []
+
+    const app = new ExposureRecordTui({
+      state: createRunningState({ totalNodes: 20, maxAgents: 20 }),
+      terminal,
+      themeOptions: { color: '256color' },
+      actions: {
+        onExpand: (id) => {
+          expanded.push(id)
+        },
+        onPauseOrQuit: (reason) => {
+          quits.push(reason)
+        },
+      },
+    })
+
+    app.start()
+    terminal.sendInput('x')
+    expect(expanded).toEqual([])
+    terminal.sendInput('q')
+    expect(quits).toEqual(['user_quit'])
+  })
+
+  it('supports built-in Ctrl+Shift+F search on primary ScrollView without firing nav hotkeys while searching', () => {
+    const terminal = new VirtualTerminal({ columns: 140, rows: 28 })
+    const quits: string[] = []
+    const app = new ExposureRecordTui({
+      state: createRunningState(),
+      terminal,
+      themeOptions: { color: 'truecolor' },
+      actions: {
+        onPauseOrQuit: (reason) => {
+          quits.push(reason)
+        },
+      },
+    })
+
+    app.start()
+    // Kitty CSI-u sequence for Ctrl+Shift+F (102;6u)
+    terminal.sendInput('\u001b[102;6u')
+    // Typing 'q' or 's' inside search must NOT quit or open Steer dock
+    terminal.sendInput('q')
+    terminal.sendInput('s')
+    expect(quits).toEqual([])
+    expect(app.isSteerOpen()).toBe(false)
+
+    // Escape closes search; subsequent 'q' quits cleanly
+    terminal.sendInput('\u001b')
+    terminal.sendInput('q')
+    expect(quits).toEqual(['user_quit'])
+  })
+
+  it('aligns Urgency Band hints and s/a/e hotkeys on pendingGate and keeps Narrow NO_COLOR gate actions untruncated', () => {
+    const steered: Array<{ target: SteerTarget; message: string }> = []
+    const gateSteered: Array<{ id: string; feedback: string }> = []
+    const expanded: string[] = []
+    const gateExpanded: string[] = []
+
+    const terminal = new VirtualTerminal({ columns: 120, rows: 24 })
+    const app = new ExposureRecordTui({
+      state: createRunningState({
+        status: 'running',
+        pendingGate: null,
+        urgency: {
+          kind: 'critical_stall',
+          agentId: 'a1',
+          summary: 'Root branch stalled for 15m.',
+        },
+      }),
+      terminal,
+      themeOptions: { color: 'none' },
+      actions: {
+        onSteer: (target, message) => {
+          steered.push({ target, message })
+        },
+        onSteerGate: (id, feedback) => {
+          gateSteered.push({ id, feedback })
+        },
+        onExpand: (id) => {
+          expanded.push(id)
+        },
+        onExpandGate: (id) => {
+          gateExpanded.push(id)
+        },
+      },
+    })
+
+    app.start()
+    const stallScreen = app.tui.getScreenLines().join('\n')
+    expect(stallScreen).toContain('FILTER · STALL')
+    expect(stallScreen).toContain('[s] Steer · [x] Expand')
+
+    // Without pendingGate: a/e are no-ops, x expands selected branch, s steers normally
+    terminal.sendInput('a')
+    expect(app.isGateOverlayOpen()).toBe(false)
+    terminal.sendInput('e')
+    expect(gateExpanded).toEqual([])
+    terminal.sendInput('x')
+    expect(expanded).toEqual(['a1.2'])
+    terminal.sendInput('s')
+    for (const ch of 'unblock stall') {
+      terminal.sendInput(ch)
+    }
+    terminal.sendInput('\r')
+    expect(steered).toEqual([{ target: { scope: 'global' }, message: 'unblock stall' }])
+
+    // With pendingGate even while status === 'running': s, a, and e all route consistently to gate
+    app.updateState(
+      createRunningState({
+        status: 'running',
+        pendingGate: {
+          proposalId: 'p9',
+          agentId: 'a1.2',
+          harness: 'agy',
+          summary: 'Candidate ready for review',
+          deltaLabel: '+33.6%',
+          criticVerdict: 'approved',
+          criticNotes: 'Clean pass.',
+        },
+      }),
+    )
+    terminal.sendInput('s')
+    for (const ch of 'tighten bounds') {
+      terminal.sendInput(ch)
+    }
+    terminal.sendInput('\r')
+    expect(gateSteered).toEqual([{ id: 'p9', feedback: 'tighten bounds' }])
+
+    terminal.sendInput('e')
+    expect(gateExpanded).toEqual(['p9'])
+
+    // Open gate overlay on Narrow 60-col NO_COLOR viewport (overlay minWidth: 54)
+    terminal.resize(60, 22)
+    terminal.sendInput('a')
+    expect(app.isGateOverlayOpen()).toBe(true)
+    app.tui.renderNow()
+    const narrowOverlayScreen = app.tui.getScreenLines().join('\n')
+    expect(narrowOverlayScreen).toContain('[a] Accept')
+    expect(narrowOverlayScreen).toContain('[s] Steer')
+    expect(narrowOverlayScreen).toContain('[e] Expand')
+    expect(narrowOverlayScreen).toContain('[Esc] Back')
+    app.stop(false)
+  })
+})
