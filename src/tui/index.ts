@@ -18,6 +18,7 @@ export {
   type ScoreImprovedEvent,
   type SignalTarget,
 } from './headless'
+export { type HumanGateOverlayCallbacks, HumanGateOverlayComponent } from './human-gate-overlay'
 export {
   ChannelInspectorView,
   DeadEndsInspectorView,
@@ -26,6 +27,7 @@ export {
   type InspectorPaneCallbacks,
   InspectorTabBarComponent,
   type InspectorUnreadCounts,
+  ScoreTrajectoryStripComponent,
   StreamInspectorView,
 } from './inspector'
 export {
@@ -36,8 +38,6 @@ export {
 } from './lineage-tree'
 export {
   BottomActionRailComponent,
-  type HumanGateOverlayCallbacks,
-  HumanGateOverlayComponent,
   type PruneConfirmCallbacks,
   PruneConfirmBarComponent,
   type PruneConfirmState,
@@ -71,7 +71,6 @@ export {
   type ExposureState,
   type FlattenedTreeRow,
   formatCompletionBanner,
-  getDescendantCount,
   type HatchState,
   type HumanGateProposalView,
   type InspectorTab,

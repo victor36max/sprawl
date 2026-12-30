@@ -12,6 +12,7 @@ describe('src/tui barrel exports', () => {
     expect(typeof tui.UrgencyBandComponent).toBe('function')
     expect(typeof tui.LineageTreePane).toBe('function')
     expect(typeof tui.InspectorPane).toBe('function')
+    expect(typeof tui.ScoreTrajectoryStripComponent).toBe('function')
     expect(typeof tui.SteerDockComponent).toBe('function')
     expect(typeof tui.PruneConfirmBarComponent).toBe('function')
     expect(typeof tui.BottomActionRailComponent).toBe('function')

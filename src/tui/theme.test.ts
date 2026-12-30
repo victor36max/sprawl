@@ -64,7 +64,6 @@ describe('Exposure Record theme', () => {
       theme.hatch('leading', true),
       theme.hatch('conflict'),
       theme.alignLeftRight('LEFT', 'RIGHT', 30, 'Z2'),
-      theme.bgFill('Z4')('hello'),
     ]
 
     for (const sample of samples) {

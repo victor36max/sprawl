@@ -7,7 +7,6 @@ import {
   type MarkdownTheme,
   parseColor,
   rgbColor,
-  styleText,
   styleTextWithAnsi,
   type TerminalColorMode,
   type TextAttributes,
@@ -157,7 +156,6 @@ export interface ExposureTheme {
   readonly isNoColor: boolean
   readonly colors: Readonly<Record<ZoneToken, Color>>
   style(text: string, fgToken?: ZoneToken, bgToken?: ZoneToken, attrs?: TextAttributes): string
-  bgFill(bgToken: ZoneToken): (text: string) => string
   paintLine(content: string, width: number, bgToken?: ZoneToken): string
   alignLeftRight(left: string, right: string, width: number, bgToken?: ZoneToken): string
   hatch(state: HatchState, accentFiltration?: boolean): string
@@ -227,14 +225,6 @@ export function createExposureTheme(options: ExposureThemeOptions = {}): Exposur
     const fgAnsi = fgToken ? cached[fgToken].fg : undefined
     const bgAnsi = bgToken ? cached[bgToken].bg : undefined
     return styleTextWithAnsi(text, fgAnsi, bgAnsi, attrs)
-  }
-
-  const bgFill = (bgToken: ZoneToken): ((text: string) => string) => {
-    if (isNoColor) {
-      return (text: string) => text
-    }
-    const bgColor = cached[bgToken].color
-    return (text: string) => styleText(text, { bg: bgColor }, mode)
   }
 
   const paintLine = (content: string, width: number, bgToken?: ZoneToken): string => {
@@ -378,7 +368,6 @@ export function createExposureTheme(options: ExposureThemeOptions = {}): Exposur
     isNoColor,
     colors: Object.freeze(colors),
     style,
-    bgFill,
     paintLine,
     alignLeftRight,
     hatch,

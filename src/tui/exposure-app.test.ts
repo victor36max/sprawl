@@ -224,6 +224,11 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
             expect(plain).toContain('[2] Find')
             expect(plain).toContain('[3] Dead')
             expect(plain).toContain('[4] Log')
+          } else {
+            expect(plain).toContain('[1] Channel')
+            expect(plain).toContain('[2] #findings')
+            expect(plain).toContain('[3] #dead-ends')
+            expect(plain).toContain('[4] Stream')
           }
         } else {
           // Narrow layout defaults to [0] Tree pane with 0-4 pane switcher
@@ -234,6 +239,73 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
         app.stop(false)
       }
     }
+  })
+
+  it('allocates ~36% left pane (38-56 cols) and Wide tab labels at 110, 120, and 140 cols', () => {
+    const state = createRunningState()
+    for (const { width, expectedLeft } of [
+      { width: 110, expectedLeft: 40 },
+      { width: 120, expectedLeft: 43 },
+      { width: 140, expectedLeft: 50 },
+    ]) {
+      const terminal = new VirtualTerminal({ columns: width, rows: 28 })
+      const app = new ExposureRecordTui({
+        state,
+        terminal,
+        themeOptions: { color: 'none' },
+      })
+      const frame = app.renderFrame(width, 28)
+      const tabRow = stripTerminalSequences(frame[1] ?? '')
+      const dividerCol = tabRow.indexOf('│')
+      expect(dividerCol).toBe(expectedLeft)
+      expect(dividerCol).toBeGreaterThanOrEqual(38)
+      expect(dividerCol).toBeLessThanOrEqual(56)
+      expect(dividerCol / width).toBeGreaterThanOrEqual(0.34)
+      expect(dividerCol / width).toBeLessThanOrEqual(0.38)
+
+      // Wide tab labels remain visible on the right pane without degrading to Medium compact labels
+      expect(tabRow).toContain('[1] Channel')
+      expect(tabRow).toContain('[2] #findings')
+      expect(tabRow).toContain('[3] #dead-ends')
+      expect(tabRow).toContain('[4] Stream')
+      for (const line of frame) {
+        expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+      }
+    }
+  })
+
+  it('keeps #findings TRAJECTORY strip pinned while scrolling #findings in ExposureRecordTui', () => {
+    const manyFindings = Array.from({ length: 12 }, (_, index) => ({
+      id: 200 + index,
+      channelKind: 'findings' as const,
+      agentId: 'a1.2',
+      senderLabel: 'a1.2',
+      harness: 'agy',
+      badge: `FINDING #f${String(index + 1)}`,
+      title: `Optimization milestone ${String(index + 1)}`,
+      body: `Measured gain for milestone ${String(index + 1)} across 32k context prompts.`,
+      createdAt: '2026-12-30T10:05:00.000Z',
+    }))
+    const terminal = new VirtualTerminal({ columns: 120, rows: 20 })
+    const app = new ExposureRecordTui({
+      state: createRunningState({ findings: manyFindings }),
+      terminal,
+      themeOptions: { color: 'none' },
+      initialTab: 'findings',
+    })
+    app.start()
+    const before = app.tui.getScreenLines().join('\n')
+    expect(before).toContain('TRAJECTORY')
+    expect(before).toContain('w0→w2')
+    expect(before).toContain('FINDING #f1')
+
+    app.getActiveInspectorScrollView().scrollTo(24)
+    app.tui.renderNow()
+    const after = app.tui.getScreenLines().join('\n')
+    expect(after).toContain('TRAJECTORY')
+    expect(after).toContain('w0→w2')
+    expect(after).not.toContain('FINDING #f1')
+    app.stop(false)
   })
 
   it('uses CSI 2026 synchronized output and emits zero full-screen \\x1b[2J wipes on differential redraws', () => {
@@ -663,5 +735,97 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
     terminal.sendInput('\u001b')
     terminal.sendInput('q')
     expect(quits).toEqual(['user_quit'])
+  })
+
+  it('aligns Urgency Band hints and s/a/e hotkeys on pendingGate and keeps Narrow NO_COLOR gate actions untruncated', () => {
+    const steered: Array<{ target: SteerTarget; message: string }> = []
+    const gateSteered: Array<{ id: string; feedback: string }> = []
+    const expanded: string[] = []
+    const gateExpanded: string[] = []
+
+    const terminal = new VirtualTerminal({ columns: 120, rows: 24 })
+    const app = new ExposureRecordTui({
+      state: createRunningState({
+        status: 'running',
+        pendingGate: null,
+        urgency: {
+          kind: 'critical_stall',
+          agentId: 'a1',
+          summary: 'Root branch stalled for 15m.',
+        },
+      }),
+      terminal,
+      themeOptions: { color: 'none' },
+      actions: {
+        onSteer: (target, message) => {
+          steered.push({ target, message })
+        },
+        onSteerGate: (id, feedback) => {
+          gateSteered.push({ id, feedback })
+        },
+        onExpand: (id) => {
+          expanded.push(id)
+        },
+        onExpandGate: (id) => {
+          gateExpanded.push(id)
+        },
+      },
+    })
+
+    app.start()
+    const stallScreen = app.tui.getScreenLines().join('\n')
+    expect(stallScreen).toContain('FILTER · STALL')
+    expect(stallScreen).toContain('[s] Steer · [x] Expand')
+
+    // Without pendingGate: a/e are no-ops, x expands selected branch, s steers normally
+    terminal.sendInput('a')
+    expect(app.isGateOverlayOpen()).toBe(false)
+    terminal.sendInput('e')
+    expect(gateExpanded).toEqual([])
+    terminal.sendInput('x')
+    expect(expanded).toEqual(['a1.2'])
+    terminal.sendInput('s')
+    for (const ch of 'unblock stall') {
+      terminal.sendInput(ch)
+    }
+    terminal.sendInput('\r')
+    expect(steered).toEqual([{ target: { scope: 'global' }, message: 'unblock stall' }])
+
+    // With pendingGate even while status === 'running': s, a, and e all route consistently to gate
+    app.updateState(
+      createRunningState({
+        status: 'running',
+        pendingGate: {
+          proposalId: 'p9',
+          agentId: 'a1.2',
+          harness: 'agy',
+          summary: 'Candidate ready for review',
+          deltaLabel: '+33.6%',
+          criticVerdict: 'approved',
+          criticNotes: 'Clean pass.',
+        },
+      }),
+    )
+    terminal.sendInput('s')
+    for (const ch of 'tighten bounds') {
+      terminal.sendInput(ch)
+    }
+    terminal.sendInput('\r')
+    expect(gateSteered).toEqual([{ id: 'p9', feedback: 'tighten bounds' }])
+
+    terminal.sendInput('e')
+    expect(gateExpanded).toEqual(['p9'])
+
+    // Open gate overlay on Narrow 60-col NO_COLOR viewport (overlay minWidth: 54)
+    terminal.resize(60, 22)
+    terminal.sendInput('a')
+    expect(app.isGateOverlayOpen()).toBe(true)
+    app.tui.renderNow()
+    const narrowOverlayScreen = app.tui.getScreenLines().join('\n')
+    expect(narrowOverlayScreen).toContain('[a] Accept')
+    expect(narrowOverlayScreen).toContain('[s] Steer')
+    expect(narrowOverlayScreen).toContain('[e] Expand')
+    expect(narrowOverlayScreen).toContain('[Esc] Back')
+    app.stop(false)
   })
 })

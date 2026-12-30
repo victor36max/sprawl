@@ -10,6 +10,7 @@ import {
   TuiAltScreen,
   VStack,
 } from '@earendil-works/pi-tui'
+import { HumanGateOverlayComponent } from './human-gate-overlay'
 import {
   createClickableTabBar,
   InspectorPane,
@@ -17,12 +18,7 @@ import {
   type InspectorUnreadCounts,
 } from './inspector'
 import { LineageTreePane } from './lineage-tree'
-import {
-  BottomActionRailComponent,
-  HumanGateOverlayComponent,
-  PruneConfirmBarComponent,
-  SteerDockComponent,
-} from './prompts'
+import { BottomActionRailComponent, PruneConfirmBarComponent, SteerDockComponent } from './prompts'
 import { createExposureTheme, type ExposureTheme, type ExposureThemeOptions } from './theme'
 import { TopZoneStripComponent, UrgencyBandComponent, VerticalDividerComponent } from './top-strip'
 import {
@@ -192,7 +188,7 @@ export class ExposureRecordTui {
           this.selectPane(pane)
         },
       },
-      false,
+      'wide',
     )
 
     this.narrowInspector = new InspectorPane(
@@ -206,10 +202,10 @@ export class ExposureRecordTui {
           this.selectPane(pane)
         },
       },
-      true,
+      'narrow',
     )
 
-    this.narrowTreeTabBar = new InspectorTabBarComponent('tree', unread, this.theme, true)
+    this.narrowTreeTabBar = new InspectorTabBarComponent('tree', unread, this.theme, 'narrow')
     const clickableNarrowTreeTabBar = createClickableTabBar(this.narrowTreeTabBar, (pane) => {
       this.selectPane(pane)
     })
@@ -255,22 +251,30 @@ export class ExposureRecordTui {
       this.handleNavigationInput(data)
     })
 
+    // Wide split targets ~36% left pane (38–56 cols) across >=110 cols.
+    // Bases (38 + 1 + 68 = 107) start at ~35.8%, and grow weights (29 / 71) account for
+    // pi-tui allocateStackSizes' sequential remainder distribution so left stays ~36% until maxSize: 56.
     const wideWorkspace = new HStack([
       {
         component: this.treePane.container,
-        basis: 0,
-        grow: 36,
+        basis: 38,
+        grow: 29,
         minSize: 38,
         maxSize: 56,
       },
       { component: this.divider, basis: 1, minSize: 1, maxSize: 1 },
-      { component: this.splitInspector.container, basis: 0, grow: 64, minSize: 1 },
+      { component: this.splitInspector.container, basis: 68, grow: 71, minSize: 1 },
     ])
 
     const mediumWorkspace = new HStack([
       { component: this.treePane.container, basis: 34, minSize: 34, maxSize: 34 },
       { component: this.divider, basis: 1, minSize: 1, maxSize: 1 },
-      { component: this.splitInspector.container, basis: 0, grow: 1, minSize: 1 },
+      {
+        component: this.splitInspector.mediumContainer ?? this.splitInspector.container,
+        basis: 0,
+        grow: 1,
+        minSize: 1,
+      },
     ])
 
     const narrowTreeView = new VStack([
@@ -735,7 +739,7 @@ export class ExposureRecordTui {
         this.selectPane('stream')
         return
       case 's': {
-        const gate = this.state.status === 'paused_human' ? this.state.pendingGate : undefined
+        const gate = canOpenGate(this.state) ? this.state.pendingGate : undefined
         if (gate) {
           this.selectAgent(gate.agentId)
           this.openSteer('agent', gate.proposalId)
@@ -758,7 +762,7 @@ export class ExposureRecordTui {
         this.openGateOverlay()
         return
       case 'e': {
-        const gate = this.state.pendingGate
+        const gate = canOpenGate(this.state) ? this.state.pendingGate : undefined
         if (gate) {
           invokeCallback(this.actions.onExpandGate?.(gate.proposalId))
         }

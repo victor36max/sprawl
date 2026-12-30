@@ -18,6 +18,8 @@ import {
   type InspectorTab,
   type NarrowPane,
   PROSE_MAX_MEASURE,
+  type ScorePointView,
+  type ViewportBreakpoint,
 } from './types'
 
 export interface InspectorUnreadCounts {
@@ -45,7 +47,7 @@ interface TabSpan {
 export class InspectorTabBarComponent implements Component {
   private activePane: NarrowPane
   private unread: InspectorUnreadCounts
-  private readonly isNarrowBar: boolean
+  private readonly mode: ViewportBreakpoint
   private readonly theme: ExposureTheme
   private spans: TabSpan[] = []
   private cachedWidth: number | undefined
@@ -55,12 +57,12 @@ export class InspectorTabBarComponent implements Component {
     activePane: NarrowPane,
     unread: InspectorUnreadCounts,
     theme: ExposureTheme,
-    isNarrowBar = false,
+    mode: ViewportBreakpoint = 'wide',
   ) {
     this.activePane = activePane
     this.unread = unread
     this.theme = theme
-    this.isNarrowBar = isNarrowBar
+    this.mode = mode
   }
 
   update(activePane: NarrowPane, unread: InspectorUnreadCounts): void {
@@ -127,7 +129,7 @@ export class InspectorTabBarComponent implements Component {
         count: this.unread.stream,
       },
     ]
-    if (this.isNarrowBar) {
+    if (this.mode === 'narrow') {
       return [
         {
           id: 'tree',
@@ -149,30 +151,45 @@ export class InspectorTabBarComponent implements Component {
     }
 
     const specs = this.buildSpecs()
-    let wideTotalWidth = 1
-    let compactTotalWidth = 1
-    for (let index = 0; index < specs.length; index++) {
-      const spec = specs[index]
-      if (!spec) {
-        continue
-      }
-      if (index > 0) {
-        wideTotalWidth += 3
-        compactTotalWidth += 2
-      }
+    const isNarrow = this.mode === 'narrow'
+    let wideContentWidth = 0
+    let compactContentWidth = 0
+    for (const spec of specs) {
       const wideCount = spec.count !== undefined && spec.count > 0 ? ` (${String(spec.count)})` : ''
       const compactCount =
         spec.count !== undefined && spec.count > 0 ? `·${String(spec.count)}` : ''
-      wideTotalWidth += visibleWidth(`[${spec.key}] ${spec.wideLabel}${wideCount}`)
-      compactTotalWidth += visibleWidth(
-        `[${spec.key}] ${this.isNarrowBar ? spec.narrowLabel : spec.mediumLabel}${compactCount}`,
+      wideContentWidth += visibleWidth(`[${spec.key}] ${spec.wideLabel}${wideCount}`)
+      compactContentWidth += visibleWidth(
+        `[${spec.key}] ${isNarrow ? spec.narrowLabel : spec.mediumLabel}${compactCount}`,
       )
     }
 
-    // Medium breakpoint (80–109 cols) allocates 45–74 cols to the right inspector, so < 75 uses
-    // compact tab labels; also fall back to compact whenever wide labels exceed safeWidth.
-    const compact = this.isNarrowBar || safeWidth < 75 || wideTotalWidth > safeWidth
-    const gap = this.isNarrowBar ? 1 : compact ? (compactTotalWidth > safeWidth ? 1 : 2) : 3
+    const gapSlots = Math.max(0, specs.length - 1)
+    const compactWidthWithGap2 = 1 + compactContentWidth + gapSlots * 2
+
+    let compact: boolean
+    let gap: number
+    if (this.mode === 'wide') {
+      if (1 + wideContentWidth + gapSlots * 3 <= safeWidth) {
+        compact = false
+        gap = 3
+      } else if (1 + wideContentWidth + gapSlots * 2 <= safeWidth) {
+        compact = false
+        gap = 2
+      } else if (1 + wideContentWidth + gapSlots <= safeWidth) {
+        compact = false
+        gap = 1
+      } else {
+        compact = true
+        gap = compactWidthWithGap2 <= safeWidth ? 2 : 1
+      }
+    } else if (this.mode === 'medium') {
+      compact = true
+      gap = compactWidthWithGap2 <= safeWidth ? 2 : 1
+    } else {
+      compact = true
+      gap = 1
+    }
     const { theme } = this
 
     const spans: TabSpan[] = []
@@ -197,11 +214,7 @@ export class InspectorTabBarComponent implements Component {
             ? `·${String(spec.count)}`
             : ` (${String(spec.count)})`
           : ''
-      const baseName = this.isNarrowBar
-        ? spec.narrowLabel
-        : compact
-          ? spec.mediumLabel
-          : spec.wideLabel
+      const baseName = isNarrow ? spec.narrowLabel : compact ? spec.mediumLabel : spec.wideLabel
       const rawText = `[${spec.key}] ${baseName}${countSuffix}`
       const textWidth = visibleWidth(rawText)
 
@@ -418,6 +431,54 @@ export class ChannelInspectorView implements Component {
   }
 }
 
+const EMPTY_TRAJECTORY_LINES: readonly string[] = Object.freeze([])
+
+export class ScoreTrajectoryStripComponent implements Component {
+  private points: readonly ScorePointView[] | undefined
+  private readonly theme: ExposureTheme
+  private cachedWidth: number | undefined
+  private cachedLines: readonly string[] | undefined
+
+  constructor(points: readonly ScorePointView[] | undefined, theme: ExposureTheme) {
+    this.points = points
+    this.theme = theme
+  }
+
+  setPoints(points: readonly ScorePointView[] | undefined): void {
+    if (this.points === points) {
+      return
+    }
+    this.points = points
+    this.invalidate()
+  }
+
+  isActive(): boolean {
+    return this.points !== undefined && this.points.length > 0
+  }
+
+  invalidate(): void {
+    this.cachedWidth = undefined
+    this.cachedLines = undefined
+  }
+
+  render(width: number): readonly string[] {
+    if (!this.points || this.points.length === 0) {
+      return EMPTY_TRAJECTORY_LINES
+    }
+    const safeWidth = Math.max(1, Math.floor(width))
+    if (this.cachedLines !== undefined && this.cachedWidth === safeWidth) {
+      return this.cachedLines
+    }
+    const sparkline = buildScoreSparkline(this.points)
+    const label = this.theme.style('TRAJECTORY', 'Z8')
+    const curve = this.theme.style(sparkline, 'FILTRATION', undefined, { bold: true })
+    const line = this.theme.alignLeftRight(` ${label}`, `${curve} `, safeWidth, 'Z2')
+    this.cachedWidth = safeWidth
+    this.cachedLines = [line]
+    return this.cachedLines
+  }
+}
+
 export class FindingsInspectorView implements Component {
   private state: ExposureState
   private readonly theme: ExposureTheme
@@ -456,14 +517,6 @@ export class FindingsInspectorView implements Component {
         ? `${theme.style('GLYPHS:', 'Z8')} ${theme.hatch('queued')} queued · ${theme.hatch('sleeping')} sleep · ${theme.hatch('running')} run · ${theme.hatch('leading')} lead · ${theme.hatch('conflict')} conflict`
         : `${theme.hatch('queued')} q · ${theme.hatch('sleeping')} slp · ${theme.hatch('running')} run · ${theme.hatch('leading')} lead · ${theme.hatch('conflict')} fail`
     lines.push(theme.paintLine(` ${legend}`, safeWidth, 'Z2'))
-
-    if (state.scoreTrajectory && state.scoreTrajectory.length > 0) {
-      const sparkline = buildScoreSparkline(state.scoreTrajectory)
-      const label = theme.style('TRAJECTORY', 'Z8')
-      const curve = theme.style(sparkline, 'FILTRATION', undefined, { bold: true })
-      lines.push(theme.alignLeftRight(` ${label}`, `${curve} `, safeWidth, 'Z2'))
-    }
-
     lines.push(theme.paintLine('', safeWidth, 'Z3'))
 
     if (state.findings.length === 0) {
@@ -675,6 +728,8 @@ export function createClickableTabBar(
 
 export class InspectorPane {
   readonly tabBar: InspectorTabBarComponent
+  readonly mediumTabBar: InspectorTabBarComponent | undefined
+  readonly trajectoryStrip: ScoreTrajectoryStripComponent
   readonly channelView: ChannelInspectorView
   readonly findingsView: FindingsInspectorView
   readonly deadEndsView: DeadEndsInspectorView
@@ -682,10 +737,12 @@ export class InspectorPane {
 
   readonly channelScroll: ScrollView
   readonly findingsScroll: ScrollView
+  readonly findingsContainer: VStack
   readonly deadEndsScroll: ScrollView
   readonly streamScroll: ScrollView
 
   readonly container: VStack
+  readonly mediumContainer: VStack | undefined
   private activeTab: InspectorTab
 
   constructor(
@@ -695,13 +752,13 @@ export class InspectorPane {
     unread: InspectorUnreadCounts,
     theme: ExposureTheme,
     callbacks: InspectorPaneCallbacks,
-    isNarrowBar = false,
+    mode: ViewportBreakpoint = 'wide',
   ) {
     this.activeTab = activeTab
-    this.tabBar = new InspectorTabBarComponent(activeTab, unread, theme, isNarrowBar)
-
+    this.tabBar = new InspectorTabBarComponent(activeTab, unread, theme, mode)
     const clickableTabs = createClickableTabBar(this.tabBar, callbacks.onSelectPane)
 
+    this.trajectoryStrip = new ScoreTrajectoryStripComponent(state.scoreTrajectory, theme)
     this.channelView = new ChannelInspectorView(state, selectedAgent, theme)
     this.findingsView = new FindingsInspectorView(state, theme)
     this.deadEndsView = new DeadEndsInspectorView(state, theme)
@@ -726,6 +783,21 @@ export class InspectorPane {
       scrollbarTrackStyle,
       scrollbarThumbStyle,
     })
+    this.findingsContainer = new VStack([
+      {
+        component: this.trajectoryStrip,
+        basis: 1,
+        minSize: 1,
+        maxSize: 1,
+        visible: () => this.trajectoryStrip.isActive(),
+      },
+      {
+        component: this.findingsScroll,
+        basis: 0,
+        grow: 1,
+        minSize: 1,
+      },
+    ])
     this.deadEndsScroll = new ScrollView(this.deadEndsView, {
       follow: 'none',
       primary: true,
@@ -743,37 +815,46 @@ export class InspectorPane {
       scrollbarThumbStyle,
     })
 
-    this.container = new VStack([
-      { component: clickableTabs, basis: 2, minSize: 2, maxSize: 2 },
-      {
-        component: this.channelScroll,
-        basis: 0,
-        grow: 1,
-        minSize: 1,
-        visible: () => this.activeTab === 'channel',
-      },
-      {
-        component: this.findingsScroll,
-        basis: 0,
-        grow: 1,
-        minSize: 1,
-        visible: () => this.activeTab === 'findings',
-      },
-      {
-        component: this.deadEndsScroll,
-        basis: 0,
-        grow: 1,
-        minSize: 1,
-        visible: () => this.activeTab === 'dead-ends',
-      },
-      {
-        component: this.streamScroll,
-        basis: 0,
-        grow: 1,
-        minSize: 1,
-        visible: () => this.activeTab === 'stream',
-      },
-    ])
+    const buildPaneContainer = (tabHeader: MouseRegion): VStack =>
+      new VStack([
+        { component: tabHeader, basis: 2, minSize: 2, maxSize: 2 },
+        {
+          component: this.channelScroll,
+          basis: 0,
+          grow: 1,
+          minSize: 1,
+          visible: () => this.activeTab === 'channel',
+        },
+        {
+          component: this.findingsContainer,
+          basis: 0,
+          grow: 1,
+          minSize: 1,
+          visible: () => this.activeTab === 'findings',
+        },
+        {
+          component: this.deadEndsScroll,
+          basis: 0,
+          grow: 1,
+          minSize: 1,
+          visible: () => this.activeTab === 'dead-ends',
+        },
+        {
+          component: this.streamScroll,
+          basis: 0,
+          grow: 1,
+          minSize: 1,
+          visible: () => this.activeTab === 'stream',
+        },
+      ])
+
+    this.container = buildPaneContainer(clickableTabs)
+
+    if (mode === 'wide') {
+      this.mediumTabBar = new InspectorTabBarComponent(activeTab, unread, theme, 'medium')
+      const clickableMediumTabs = createClickableTabBar(this.mediumTabBar, callbacks.onSelectPane)
+      this.mediumContainer = buildPaneContainer(clickableMediumTabs)
+    }
   }
 
   getActiveScrollView(): ScrollView {
@@ -798,6 +879,8 @@ export class InspectorPane {
   ): void {
     this.activeTab = activeTab
     this.tabBar.update(activeTab, unread)
+    this.mediumTabBar?.update(activeTab, unread)
+    this.trajectoryStrip.setPoints(state.scoreTrajectory)
     this.channelView.setState(state, selectedAgent)
     this.findingsView.setState(state)
     this.deadEndsView.setState(state)

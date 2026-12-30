@@ -206,39 +206,6 @@ export function isCapsReached(state: ExposureState): boolean {
   return state.totalNodes >= state.maxAgents || state.currentDepth >= state.maxDepth
 }
 
-export function getDescendantCount(agents: readonly AgentNodeView[], agentId: string): number {
-  const childrenByParent = new Map<string, string[]>()
-  for (const agent of agents) {
-    if (agent.parentId !== null) {
-      const siblings = childrenByParent.get(agent.parentId)
-      if (siblings) {
-        siblings.push(agent.id)
-      } else {
-        childrenByParent.set(agent.parentId, [agent.id])
-      }
-    }
-  }
-
-  let count = 0
-  const stack = [...(childrenByParent.get(agentId) ?? [])]
-  const visited = new Set<string>()
-  while (stack.length > 0) {
-    const current = stack.pop()
-    if (current === undefined || visited.has(current)) {
-      continue
-    }
-    visited.add(current)
-    count += 1
-    const nested = childrenByParent.get(current)
-    if (nested) {
-      for (const childId of nested) {
-        stack.push(childId)
-      }
-    }
-  }
-  return count
-}
-
 export function buildTreeRows(agents: readonly AgentNodeView[]): FlattenedTreeRow[] {
   const byId = new Map<string, AgentNodeView>()
   const childrenByParent = new Map<string | null, AgentNodeView[]>()

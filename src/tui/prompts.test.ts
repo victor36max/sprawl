@@ -5,14 +5,9 @@ import {
   visibleWidth,
 } from '@earendil-works/pi-tui'
 import { describe, expect, it } from 'vitest'
-import {
-  BottomActionRailComponent,
-  HumanGateOverlayComponent,
-  PruneConfirmBarComponent,
-  SteerDockComponent,
-} from './prompts'
+import { BottomActionRailComponent, PruneConfirmBarComponent, SteerDockComponent } from './prompts'
 import { createExposureTheme } from './theme'
-import type { ExposureState, PromotionMode, SteerTarget } from './types'
+import type { ExposureState, SteerTarget } from './types'
 
 function makeState(overrides: Partial<ExposureState> = {}): ExposureState {
   return {
@@ -47,7 +42,7 @@ function makeState(overrides: Partial<ExposureState> = {}): ExposureState {
   }
 }
 
-describe('Docked prompts, Bottom Action Rail, and Human Gate Overlay', () => {
+describe('Docked prompts and Bottom Action Rail', () => {
   it('routes IME-safe focus, Tab target toggle, Enter submit, and Esc cancel in SteerDockComponent', () => {
     const theme = createExposureTheme({ color: 'truecolor' })
     const submitted: Array<{ target: SteerTarget; message: string }> = []
@@ -92,6 +87,62 @@ describe('Docked prompts, Bottom Action Rail, and Human Gate Overlay', () => {
     expect(dock.isOpen()).toBe(false)
   })
 
+  it('caches SteerDockComponent lines by (state, width) and invalidates on every state mutation', () => {
+    const theme = createExposureTheme({ color: 'truecolor' })
+    const dock = new SteerDockComponent(theme, {
+      onSubmit: () => {},
+      onCancel: () => {},
+    })
+
+    // Closed dock returns cached empty array reference
+    const closedA = dock.render(90)
+    expect(closedA).toEqual([])
+    expect(dock.render(90)).toBe(closedA)
+
+    // Open dock caches rendered lines for identical (state, width)
+    dock.openFor('a1.2', 'global')
+    const first = dock.render(90)
+    expect(dock.render(90)).toBe(first)
+
+    // Width change invalidates cache
+    const resized = dock.render(70)
+    expect(resized).not.toBe(first)
+    expect(dock.render(70)).toBe(resized)
+
+    // set focused invalidates cache
+    dock.focused = true
+    const focused = dock.render(70)
+    expect(focused).not.toBe(resized)
+    expect(dock.render(70)).toBe(focused)
+
+    // toggleTarget invalidates cache
+    dock.toggleTarget()
+    const toggled = dock.render(70)
+    expect(toggled).not.toBe(focused)
+    expect(stripTerminalSequences(toggled[0] ?? '')).toContain('STEER → a1.2')
+
+    // handleInput invalidates cache
+    dock.handleInput('x')
+    const typed = dock.render(70)
+    expect(typed).not.toBe(toggled)
+    expect(stripTerminalSequences(typed[1] ?? '')).toContain('x')
+
+    // Explicit invalidate() clears cache
+    dock.invalidate()
+    const afterInvalidate = dock.render(70)
+    expect(afterInvalidate).not.toBe(typed)
+
+    // openFor resets and invalidates cache
+    dock.openFor('a2', 'agent')
+    const reopened = dock.render(70)
+    expect(reopened).not.toBe(afterInvalidate)
+    expect(stripTerminalSequences(reopened[0] ?? '')).toContain('STEER → a2')
+
+    // close invalidates and returns empty
+    dock.close()
+    expect(dock.render(70)).toEqual([])
+  })
+
   it('preserves CURSOR_MARKER and fake-cursor APC markers in NO_COLOR mode in SteerDockComponent', () => {
     const theme = createExposureTheme({ color: 'none' })
     const dock = new SteerDockComponent(theme, {
@@ -128,25 +179,8 @@ describe('Docked prompts, Bottom Action Rail, and Human Gate Overlay', () => {
 
     const rail = new BottomActionRailComponent(state, state.agents[0], theme)
 
-    const overlay = new HumanGateOverlayComponent(
-      {
-        proposalId: 'p4',
-        agentId: 'a1.2',
-        harness: 'agy',
-        summary: 'Warp-aligned KV gather eliminates L2 bank conflicts.',
-        criticVerdict: 'approved',
-        criticNotes: 'Verified clean.',
-        diffStats: { filesChanged: 2, insertions: 10, deletions: 4, files: ['src/kv.cu'] },
-      },
-      '8f3a',
-      'repo',
-      theme,
-      { onAccept: () => {}, onSteer: () => {}, onExpand: () => {}, onClose: () => {} },
-      () => 10,
-    )
-
     for (const width of [1, 2, 4, 8, 20]) {
-      for (const component of [dock, pruneBar, rail, overlay]) {
+      for (const component of [dock, pruneBar, rail]) {
         for (const line of component.render(width)) {
           expect(visibleWidth(line)).toBeLessThanOrEqual(width)
         }
@@ -200,163 +234,5 @@ describe('Docked prompts, Bottom Action Rail, and Human Gate Overlay', () => {
       expect(text).toContain(width < 80 ? '(x) Exp' : '(x) Expand')
       expect(text).toContain('(a) Gate')
     }
-  })
-
-  it('renders HumanGateOverlayComponent for repo and non-repo modes and dispatches a/s/e/b/Esc', () => {
-    const theme = createExposureTheme({ color: 'truecolor' })
-    const accepted: Array<{ id: string; mode: PromotionMode }> = []
-    const steered: string[] = []
-    const expanded: string[] = []
-    let closed = 0
-
-    const repoOverlay = new HumanGateOverlayComponent(
-      {
-        proposalId: 'p4',
-        agentId: 'a1.2',
-        harness: 'agy',
-        summary: 'Warp-aligned KV gather eliminates L2 bank conflicts.',
-        deltaLabel: '+33.6%',
-        criticVerdict: 'approved',
-        criticNotes: 'Zero regressions observed across 32k prompts.',
-        diffStats: { filesChanged: 3, insertions: 142, deletions: 28, files: ['src/kv.cu'] },
-        keyFindings: ['128B warp stride eliminates bank conflicts'],
-      },
-      '8f3a',
-      'repo',
-      theme,
-      {
-        onAccept: (id, mode) => accepted.push({ id, mode }),
-        onSteer: (id) => steered.push(id),
-        onExpand: (id) => expanded.push(id),
-        onClose: () => {
-          closed += 1
-        },
-      },
-    )
-
-    const lines = repoOverlay.render(76)
-    for (const line of lines) {
-      expect(visibleWidth(line)).toBeLessThanOrEqual(76)
-    }
-    const plain = lines.map(stripTerminalSequences).join('\n')
-    expect(plain).toContain('FILTER · GATE')
-    expect(plain).toContain('CRITIC APPROVED')
-    expect(plain).toContain('3 files +142/-28')
-    expect(plain).toContain('Branch (sprawl/8f3a)')
-
-    // Toggle promotion mode to patch and accept
-    repoOverlay.handleInput('b')
-    expect(repoOverlay.getPromotionMode()).toBe('patch')
-    repoOverlay.handleInput('a')
-    repoOverlay.handleInput('s')
-    repoOverlay.handleInput('e')
-    repoOverlay.handleInput('\u001b')
-
-    expect(accepted).toEqual([{ id: 'p4', mode: 'patch' }])
-    expect(steered).toEqual(['p4'])
-    expect(expanded).toEqual(['p4'])
-    expect(closed).toBe(1)
-
-    // Non-repo mode renders artifacts list
-    const nonRepoOverlay = new HumanGateOverlayComponent(
-      {
-        proposalId: 'p5',
-        agentId: 'a2',
-        harness: 'pi',
-        summary: 'Architecture comparison report',
-        criticVerdict: 'approved',
-        criticNotes: 'Well-cited synthesis.',
-        artifacts: ['shared/report.md', 'shared/matrix.csv'],
-      },
-      '9c1b',
-      'non-repo',
-      createExposureTheme({ color: 'none' }),
-      {
-        onAccept: () => {},
-        onSteer: () => {},
-        onExpand: () => {},
-        onClose: () => {},
-      },
-    )
-    const nonRepoText = nonRepoOverlay.render(64).join('\n')
-    expect(nonRepoText).toContain('ARTIFACTS')
-    expect(nonRepoText).toContain('shared/report.md')
-  })
-
-  it('caches HumanGateOverlayComponent lines and pins header/footer actions within maxHeight with body scrolling', () => {
-    const theme = createExposureTheme({ color: 'truecolor' })
-    let maxHeight = 16
-    const overlay = new HumanGateOverlayComponent(
-      {
-        proposalId: 'p4',
-        agentId: 'a1.2',
-        harness: 'agy',
-        summary:
-          'Warp-aligned block-table gather eliminates L2 bank conflicts across 32k context prompts.',
-        deltaLabel: '+33.6%',
-        criticVerdict: 'approved',
-        criticNotes: 'Zero regressions across decode and prefill benchmarks.',
-        diffStats: {
-          filesChanged: 6,
-          insertions: 310,
-          deletions: 44,
-          files: [
-            'src/kernels/kv_gather.cu',
-            'src/kernels/kv_index.cu',
-            'src/kernels/fp8_dequant.cu',
-            'src/runtime/scheduler.ts',
-            'src/runtime/cache_table.ts',
-            'src/runtime/cache_table.test.ts',
-          ],
-        },
-        keyFindings: [
-          '128B warp stride eliminates bank conflicts',
-          'Fused FP8 dequantization hides memory latency',
-          'Zero register spill at 64 concurrent requests',
-          'Passes deterministic parity check against reference',
-        ],
-      },
-      '8f3a',
-      'repo',
-      theme,
-      { onAccept: () => {}, onSteer: () => {}, onExpand: () => {}, onClose: () => {} },
-      () => maxHeight,
-    )
-
-    const first = overlay.render(72)
-    expect(overlay.render(72)).toBe(first)
-    expect(first.length).toBeLessThanOrEqual(maxHeight)
-    for (const line of first) {
-      expect(visibleWidth(line)).toBeLessThanOrEqual(72)
-    }
-
-    const plainFirst = first.map(stripTerminalSequences)
-    expect(plainFirst[0]).toContain('╭')
-    expect(plainFirst.join('\n')).toContain('FILTER · GATE')
-    expect(plainFirst[plainFirst.length - 2]).toContain('Accept & Promote')
-    expect(plainFirst[plainFirst.length - 2]).toContain('Steer')
-    expect(plainFirst[plainFirst.length - 2]).toContain('Expand')
-    expect(plainFirst[plainFirst.length - 2]).toContain('[Esc] Back')
-    expect(plainFirst[plainFirst.length - 1]).toContain('╰')
-
-    // Scrolling updates scrollOffset and invalidates cache
-    overlay.handleInput('j')
-    expect(overlay.getScrollOffset()).toBe(1)
-    const scrolled = overlay.render(72)
-    expect(scrolled).not.toBe(first)
-    expect(scrolled.length).toBeLessThanOrEqual(maxHeight)
-    expect(stripTerminalSequences(scrolled[scrolled.length - 2] ?? '')).toContain(
-      'Accept & Promote',
-    )
-
-    // Explicit invalidate() forces fresh render
-    overlay.invalidate()
-    expect(overlay.render(72)).not.toBe(scrolled)
-
-    // Very short maxHeight still preserves actions row
-    maxHeight = 2
-    const tiny = overlay.render(72).map(stripTerminalSequences)
-    expect(tiny).toHaveLength(2)
-    expect(tiny.join('\n')).toContain('Accept & Promote')
   })
 })

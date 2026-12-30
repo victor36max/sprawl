@@ -98,6 +98,28 @@ describe('TopZoneStripComponent & UrgencyBandComponent', () => {
       expect(plain).toContain('FILTER · GATE')
       expect(plain).toContain('a1.2')
     }
+
+    // Critical stall without pendingGate uses stall-appropriate default hints
+    band.setState(
+      makeState({
+        status: 'running',
+        pendingGate: null,
+        urgency: {
+          kind: 'critical_stall',
+          agentId: 'a1',
+          summary: 'No breakthroughs for 15m; watchdog ready to expand.',
+        },
+      }),
+    )
+    const stallWide = stripTerminalSequences(band.render(140)[0] ?? '')
+    expect(stallWide).toContain('FILTER · STALL')
+    expect(stallWide).toContain('[s] Steer · [x] Expand')
+    expect(stallWide).not.toContain('[a] Accept')
+
+    const stallNarrow = stripTerminalSequences(band.render(60)[0] ?? '')
+    expect(stallNarrow).toContain('FILTER · STALL')
+    expect(stallNarrow).toContain('[s/x]')
+    expect(visibleWidth(stallNarrow)).toBeLessThanOrEqual(60)
   })
 
   it('renders VerticalDividerComponent at requested height', () => {

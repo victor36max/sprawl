@@ -1,8 +1,9 @@
-import { stripTerminalSequences, visibleWidth } from '@earendil-works/pi-tui'
+import { stripTerminalSequences, TuiAltScreen, visibleWidth } from '@earendil-works/pi-tui'
 import { describe, expect, it } from 'vitest'
 import { InspectorPane } from './inspector'
 import { createExposureTheme } from './theme'
 import type { ExposureState, NarrowPane } from './types'
+import { VirtualTerminal } from './virtual-terminal'
 
 function makeInspectorState(overrides: Partial<ExposureState> = {}): ExposureState {
   return {
@@ -125,7 +126,7 @@ describe('InspectorPane', () => {
       { channel: 2, findings: 5, deadEnds: 3, stream: 0 },
       theme,
       { onSelectPane: (tab) => clicks.push(tab) },
-      false,
+      'wide',
     )
 
     for (const width of [90, 55]) {
@@ -136,6 +137,7 @@ describe('InspectorPane', () => {
       }
 
       const views = [
+        pane.trajectoryStrip.render(width),
         pane.channelView.render(width),
         pane.findingsView.render(width),
         pane.deadEndsView.render(width),
@@ -148,9 +150,15 @@ describe('InspectorPane', () => {
       }
     }
 
-    // Findings tab includes score trajectory sparkline and caps prose width at 72ch
+    // Score trajectory strip is pinned and cached separately from scrollable findings body
+    const trajectoryFirst = pane.trajectoryStrip.render(120)
+    expect(pane.trajectoryStrip.render(120)).toBe(trajectoryFirst)
+    expect(stripTerminalSequences(trajectoryFirst[0] ?? '')).toContain('TRAJECTORY')
+    expect(stripTerminalSequences(trajectoryFirst[0] ?? '')).toContain('w0→w2')
+
+    // Findings body caps prose width at 72ch and omits duplicate TRAJECTORY row
     const findingsPlain = pane.findingsView.render(120).map(stripTerminalSequences)
-    expect(findingsPlain.join('\n')).toContain('w0→w2')
+    expect(findingsPlain.join('\n')).not.toContain('TRAJECTORY')
     expect(findingsPlain.join('\n')).toContain('RECORD #p4')
     const proseLines = findingsPlain.filter((line) => line.includes('128B warp-strided'))
     expect(proseLines.length).toBeGreaterThan(0)
@@ -183,6 +191,51 @@ describe('InspectorPane', () => {
     expect(clicks).toEqual(['dead-ends'])
   })
 
+  it('pins the #findings TRAJECTORY strip above findingsScroll while scrolling #findings', () => {
+    const theme = createExposureTheme({ color: 'none' })
+    const manyFindings = Array.from({ length: 12 }, (_, index) => ({
+      id: 100 + index,
+      channelKind: 'findings' as const,
+      agentId: 'a1.2',
+      senderLabel: 'a1.2',
+      harness: 'agy',
+      badge: `FINDING #f${String(index + 1)}`,
+      title: `Breakthrough number ${String(index + 1)}`,
+      body: `Detailed explanation for finding #f${String(index + 1)} verifying scroll retention.`,
+      createdAt: '2026-12-30T10:05:00.000Z',
+    }))
+    const state = makeInspectorState({ findings: manyFindings })
+    const pane = new InspectorPane(
+      state,
+      state.agents[0],
+      'findings',
+      { channel: 0, findings: 0, deadEnds: 0, stream: 0 },
+      theme,
+      { onSelectPane: () => {} },
+      'wide',
+    )
+
+    const terminal = new VirtualTerminal({ columns: 80, rows: 14 })
+    const tui = new TuiAltScreen(terminal, false, undefined, { mouse: false })
+    tui.setLayoutRoot(pane.container)
+    tui.start()
+    tui.renderNow()
+
+    const initialLines = tui.getScreenLines().map(stripTerminalSequences)
+    expect(initialLines[2]).toContain('TRAJECTORY')
+    expect(initialLines[2]).toContain('w0→w2')
+    expect(initialLines.join('\n')).toContain('FINDING #f1')
+
+    // Scroll #findings down so FINDING #f1 leaves the viewport; TRAJECTORY stays pinned on row 2
+    pane.findingsScroll.scrollTo(20)
+    tui.renderNow()
+    const scrolledLines = tui.getScreenLines().map(stripTerminalSequences)
+    expect(scrolledLines[2]).toContain('TRAJECTORY')
+    expect(scrolledLines[2]).toContain('w0→w2')
+    expect(scrolledLines.join('\n')).not.toContain('FINDING #f1')
+    tui.stop({ preserveScreen: true })
+  })
+
   it('renders instructional empty states when booting and driver error banner on failed agent', () => {
     const theme = createExposureTheme({ color: 'none' })
     const emptyState = makeInspectorState({
@@ -198,7 +251,7 @@ describe('InspectorPane', () => {
       { channel: 0, findings: 0, deadEnds: 0, stream: 0 },
       theme,
       { onSelectPane: () => {} },
-      true,
+      'narrow',
     )
 
     const channelOut = pane.channelView.render(60).join(' ').replace(/\s+/g, ' ')
@@ -211,22 +264,24 @@ describe('InspectorPane', () => {
     expect(pane.tabBar.render(60)[0]).toContain('[0] Tree')
   })
 
-  it('uses compact tab labels across the full Medium breakpoint (80-109 cols) without truncating [4] Log', () => {
+  it('uses compact tab labels on Medium (80-109 cols) and Wide tab labels whenever they fit on Wide (>=110 cols)', () => {
     const theme = createExposureTheme({ color: 'none' })
     const state = makeInspectorState()
-    const pane = new InspectorPane(
+    const unread = { channel: 2, findings: 5, deadEnds: 3, stream: 4 }
+
+    const mediumPane = new InspectorPane(
       state,
       state.agents[0],
       'findings',
-      { channel: 2, findings: 5, deadEnds: 3, stream: 4 },
+      unread,
       theme,
       { onSelectPane: () => {} },
-      false,
+      'medium',
     )
 
     // Medium terminal widths 80, 95, 100, 109 give right-pane widths 45, 60, 65, 74
     for (const rightPaneWidth of [45, 60, 65, 74]) {
-      const tabLines = pane.tabBar.render(rightPaneWidth)
+      const tabLines = mediumPane.tabBar.render(rightPaneWidth)
       const tabRow = tabLines[0] ?? ''
       expect(visibleWidth(tabRow)).toBeLessThanOrEqual(rightPaneWidth)
       expect(tabRow).toContain('[1] Chan·2')
@@ -236,8 +291,32 @@ describe('InspectorPane', () => {
 
       const col4 = tabRow.indexOf('[4]')
       expect(col4).toBeGreaterThan(0)
-      expect(pane.tabBar.getTabAtColumn(col4 + 1)).toBe('stream')
+      expect(mediumPane.tabBar.getTabAtColumn(col4 + 1)).toBe('stream')
     }
+
+    // Wide terminal widths 110 (right=69) and 120 (right=76) keep Wide tab labels
+    const widePane = new InspectorPane(
+      state,
+      state.agents[0],
+      'findings',
+      unread,
+      theme,
+      { onSelectPane: () => {} },
+      'wide',
+    )
+    for (const rightPaneWidth of [69, 76, 89]) {
+      const tabRow = widePane.tabBar.render(rightPaneWidth)[0] ?? ''
+      expect(visibleWidth(tabRow)).toBeLessThanOrEqual(rightPaneWidth)
+      expect(tabRow).toContain('[1] Channel (2)')
+      expect(tabRow).toContain('[2] #findings (5)')
+      expect(tabRow).toContain('[3] #dead-ends (3)')
+      expect(tabRow).toContain('[4] Stream (4)')
+    }
+
+    // Falls back to compact only when Wide labels genuinely exceed available width
+    const fallbackRow = widePane.tabBar.render(50)[0] ?? ''
+    expect(visibleWidth(fallbackRow)).toBeLessThanOrEqual(50)
+    expect(fallbackRow).toContain('[1] Chan·2')
   })
 
   it('never exceeds width on tiny widths across all inspector views', () => {
@@ -258,11 +337,12 @@ describe('InspectorPane', () => {
         { channel: 1, findings: 2, deadEnds: 3, stream: 4 },
         theme,
         { onSelectPane: () => {} },
-        false,
+        'wide',
       )
       for (const width of [1, 4, 8, 11]) {
         for (const view of [
           pane.tabBar,
+          pane.trajectoryStrip,
           pane.channelView,
           pane.findingsView,
           pane.deadEndsView,

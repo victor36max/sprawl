@@ -132,9 +132,9 @@ export class UrgencyBandComponent implements Component {
     const { theme, state } = this
     const urgency = state.urgency
     const gate = state.pendingGate
+    const isStallOnly = urgency?.kind === 'critical_stall' && !gate
 
-    const pillLabel =
-      urgency?.kind === 'critical_stall' && !gate ? 'FILTER · STALL' : 'FILTER · GATE'
+    const pillLabel = isStallOnly ? 'FILTER · STALL' : 'FILTER · GATE'
     const agentId = urgency?.agentId ?? gate?.agentId ?? ''
     const summary =
       urgency?.summary ??
@@ -143,8 +143,13 @@ export class UrgencyBandComponent implements Component {
         : '')
 
     const breakpoint = resolveViewportBreakpoint(safeWidth)
-    const defaultActions =
-      breakpoint === 'narrow' ? '[a/s/e]' : '[a] Accept · [s] Steer · [e] Expand'
+    const defaultActions = isStallOnly
+      ? breakpoint === 'narrow'
+        ? '[s/x]'
+        : '[s] Steer · [x] Expand'
+      : breakpoint === 'narrow'
+        ? '[a/s/e]'
+        : '[a] Accept · [s] Steer · [e] Expand'
     const actionsText = urgency?.actionsHint ?? defaultActions
 
     const left = `${theme.filtrationPill(pillLabel)} ${theme.style(agentId, 'Z10', undefined, { bold: true })} ${theme.style(summary, 'Z9')}`

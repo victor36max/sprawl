@@ -9,7 +9,6 @@ import {
   canSteerRun,
   type ExposureState,
   formatCompletionBanner,
-  getDescendantCount,
   isCapsReached,
   resolveHatchState,
   resolveViewportBreakpoint,
@@ -129,9 +128,9 @@ describe('types helpers', () => {
       '  ╰─ a1.2',
       'a2',
     ])
-    expect(getDescendantCount(agents, 'a1')).toBe(3)
-    expect(getDescendantCount(agents, 'a1.1')).toBe(1)
-    expect(getDescendantCount(agents, 'a2')).toBe(0)
+    expect(rows[0]?.descendantCount).toBe(3)
+    expect(rows[1]?.descendantCount).toBe(1)
+    expect(rows[4]?.descendantCount).toBe(0)
     expect(rows[3]?.isStruck).toBe(true)
     expect(rows[3]?.isDimmed).toBe(true)
   })

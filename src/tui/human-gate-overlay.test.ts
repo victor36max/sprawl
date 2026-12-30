@@ -1,0 +1,236 @@
+import { stripTerminalSequences, visibleWidth } from '@earendil-works/pi-tui'
+import { describe, expect, it } from 'vitest'
+import { HumanGateOverlayComponent } from './human-gate-overlay'
+import { createExposureTheme } from './theme'
+import type { PromotionMode } from './types'
+
+describe('HumanGateOverlayComponent', () => {
+  it('renders repo and non-repo modes and dispatches a/s/e/b/Esc', () => {
+    const theme = createExposureTheme({ color: 'truecolor' })
+    const accepted: Array<{ id: string; mode: PromotionMode }> = []
+    const steered: string[] = []
+    const expanded: string[] = []
+    let closed = 0
+
+    const repoOverlay = new HumanGateOverlayComponent(
+      {
+        proposalId: 'p4',
+        agentId: 'a1.2',
+        harness: 'agy',
+        summary: 'Warp-aligned KV gather eliminates L2 bank conflicts.',
+        deltaLabel: '+33.6%',
+        criticVerdict: 'approved',
+        criticNotes: 'Zero regressions observed across 32k prompts.',
+        diffStats: { filesChanged: 3, insertions: 142, deletions: 28, files: ['src/kv.cu'] },
+        keyFindings: ['128B warp stride eliminates bank conflicts'],
+      },
+      '8f3a',
+      'repo',
+      theme,
+      {
+        onAccept: (id, mode) => accepted.push({ id, mode }),
+        onSteer: (id) => steered.push(id),
+        onExpand: (id) => expanded.push(id),
+        onClose: () => {
+          closed += 1
+        },
+      },
+    )
+
+    const lines = repoOverlay.render(76)
+    for (const line of lines) {
+      expect(visibleWidth(line)).toBeLessThanOrEqual(76)
+    }
+    const plain = lines.map(stripTerminalSequences).join('\n')
+    expect(plain).toContain('FILTER · GATE')
+    expect(plain).toContain('CRITIC APPROVED')
+    expect(plain).toContain('3 files +142/-28')
+    expect(plain).toContain('Branch (sprawl/8f3a)')
+
+    // Toggle promotion mode to patch and accept
+    repoOverlay.handleInput('b')
+    expect(repoOverlay.getPromotionMode()).toBe('patch')
+    repoOverlay.handleInput('a')
+    repoOverlay.handleInput('s')
+    repoOverlay.handleInput('e')
+    repoOverlay.handleInput('\u001b')
+
+    expect(accepted).toEqual([{ id: 'p4', mode: 'patch' }])
+    expect(steered).toEqual(['p4'])
+    expect(expanded).toEqual(['p4'])
+    expect(closed).toBe(1)
+
+    // Non-repo mode renders artifacts list
+    const nonRepoOverlay = new HumanGateOverlayComponent(
+      {
+        proposalId: 'p5',
+        agentId: 'a2',
+        harness: 'pi',
+        summary: 'Architecture comparison report',
+        criticVerdict: 'approved',
+        criticNotes: 'Well-cited synthesis.',
+        artifacts: ['shared/report.md', 'shared/matrix.csv'],
+      },
+      '9c1b',
+      'non-repo',
+      createExposureTheme({ color: 'none' }),
+      {
+        onAccept: () => {},
+        onSteer: () => {},
+        onExpand: () => {},
+        onClose: () => {},
+      },
+    )
+    const nonRepoText = nonRepoOverlay.render(64).join('\n')
+    expect(nonRepoText).toContain('ARTIFACTS')
+    expect(nonRepoText).toContain('shared/report.md')
+  })
+
+  it('keeps [a], [s], [e], and [Esc] Back untruncated at minWidth 54 in both color and NO_COLOR', () => {
+    for (const color of ['none', 'truecolor'] as const) {
+      const theme = createExposureTheme({ color })
+      const overlay = new HumanGateOverlayComponent(
+        {
+          proposalId: 'p4',
+          agentId: 'a1.2',
+          harness: 'agy',
+          summary: 'Warp-aligned KV gather eliminates L2 bank conflicts.',
+          deltaLabel: '+33.6%',
+          criticVerdict: 'approved',
+          criticNotes: 'Verified clean.',
+          diffStats: { filesChanged: 2, insertions: 84, deletions: 12, files: ['src/kv.cu'] },
+        },
+        '8f3a',
+        'repo',
+        theme,
+        { onAccept: () => {}, onSteer: () => {}, onExpand: () => {}, onClose: () => {} },
+      )
+
+      const lines54 = overlay.render(54)
+      for (const line of lines54) {
+        expect(visibleWidth(line)).toBeLessThanOrEqual(54)
+      }
+      const actionLine54 = stripTerminalSequences(lines54[lines54.length - 2] ?? '')
+      expect(actionLine54).toContain('Accept')
+      expect(actionLine54).toContain('Steer')
+      expect(actionLine54).toContain('Expand')
+      expect(actionLine54).toContain('[Esc] Back')
+      expect(actionLine54).not.toContain('…')
+
+      if (color === 'none') {
+        expect(actionLine54).toContain('[a] Accept')
+        expect(actionLine54).toContain('[s] Steer')
+        expect(actionLine54).toContain('[e] Expand')
+      }
+
+      // Wider overlay (60 cols, innerWidth 56) shows full Accept & Promote even in NO_COLOR
+      const lines60 = overlay.render(60)
+      const actionLine60 = stripTerminalSequences(lines60[lines60.length - 2] ?? '')
+      expect(actionLine60).toContain('Accept & Promote')
+      expect(actionLine60).toContain('[Esc] Back')
+    }
+  })
+
+  it('caches lines and pins header/footer actions within maxHeight with body scrolling', () => {
+    const theme = createExposureTheme({ color: 'truecolor' })
+    let maxHeight = 16
+    const overlay = new HumanGateOverlayComponent(
+      {
+        proposalId: 'p4',
+        agentId: 'a1.2',
+        harness: 'agy',
+        summary:
+          'Warp-aligned block-table gather eliminates L2 bank conflicts across 32k context prompts.',
+        deltaLabel: '+33.6%',
+        criticVerdict: 'approved',
+        criticNotes: 'Zero regressions across decode and prefill benchmarks.',
+        diffStats: {
+          filesChanged: 6,
+          insertions: 310,
+          deletions: 44,
+          files: [
+            'src/kernels/kv_gather.cu',
+            'src/kernels/kv_index.cu',
+            'src/kernels/fp8_dequant.cu',
+            'src/runtime/scheduler.ts',
+            'src/runtime/cache_table.ts',
+            'src/runtime/cache_table.test.ts',
+          ],
+        },
+        keyFindings: [
+          '128B warp stride eliminates bank conflicts',
+          'Fused FP8 dequantization hides memory latency',
+          'Zero register spill at 64 concurrent requests',
+          'Passes deterministic parity check against reference',
+        ],
+      },
+      '8f3a',
+      'repo',
+      theme,
+      { onAccept: () => {}, onSteer: () => {}, onExpand: () => {}, onClose: () => {} },
+      () => maxHeight,
+    )
+
+    const first = overlay.render(72)
+    expect(overlay.render(72)).toBe(first)
+    expect(first.length).toBeLessThanOrEqual(maxHeight)
+    for (const line of first) {
+      expect(visibleWidth(line)).toBeLessThanOrEqual(72)
+    }
+
+    const plainFirst = first.map(stripTerminalSequences)
+    expect(plainFirst[0]).toContain('╭')
+    expect(plainFirst.join('\n')).toContain('FILTER · GATE')
+    expect(plainFirst[plainFirst.length - 2]).toContain('Accept & Promote')
+    expect(plainFirst[plainFirst.length - 2]).toContain('Steer')
+    expect(plainFirst[plainFirst.length - 2]).toContain('Expand')
+    expect(plainFirst[plainFirst.length - 2]).toContain('[Esc] Back')
+    expect(plainFirst[plainFirst.length - 1]).toContain('╰')
+
+    // Scrolling updates scrollOffset and invalidates cache
+    overlay.handleInput('j')
+    expect(overlay.getScrollOffset()).toBe(1)
+    const scrolled = overlay.render(72)
+    expect(scrolled).not.toBe(first)
+    expect(scrolled.length).toBeLessThanOrEqual(maxHeight)
+    expect(stripTerminalSequences(scrolled[scrolled.length - 2] ?? '')).toContain(
+      'Accept & Promote',
+    )
+
+    // Explicit invalidate() forces fresh render
+    overlay.invalidate()
+    expect(overlay.render(72)).not.toBe(scrolled)
+
+    // Very short maxHeight still preserves actions row
+    maxHeight = 2
+    const tiny = overlay.render(72).map(stripTerminalSequences)
+    expect(tiny).toHaveLength(2)
+    expect(tiny.join('\n')).toContain('Accept & Promote')
+  })
+
+  it('enforces visibleWidth(line) <= width on tiny widths', () => {
+    const theme = createExposureTheme({ color: 'truecolor' })
+    const overlay = new HumanGateOverlayComponent(
+      {
+        proposalId: 'p4',
+        agentId: 'a1.2',
+        harness: 'agy',
+        summary: 'Warp-aligned KV gather eliminates L2 bank conflicts.',
+        criticVerdict: 'approved',
+        criticNotes: 'Verified clean.',
+        diffStats: { filesChanged: 2, insertions: 10, deletions: 4, files: ['src/kv.cu'] },
+      },
+      '8f3a',
+      'repo',
+      theme,
+      { onAccept: () => {}, onSteer: () => {}, onExpand: () => {}, onClose: () => {} },
+      () => 10,
+    )
+
+    for (const width of [1, 2, 4, 8, 20]) {
+      for (const line of overlay.render(width)) {
+        expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+      }
+    }
+  })
+})
