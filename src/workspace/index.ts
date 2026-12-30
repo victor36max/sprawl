@@ -10,9 +10,11 @@ export {
   parsePorcelainStatus,
   runGit,
   terminateChildProcessGroup,
+  withTempGitIndex,
   type GitCommandOptions,
   type GitCommandResult,
   type SnapshotCommitResult,
+  type TempGitIndexOptions,
 } from '@/workspace/git'
 export {
   createWorkspaceManager,
@@ -21,6 +23,7 @@ export {
   SHARED_SYMLINK_NAME,
   WorkspaceManager,
 } from '@/workspace/manager'
+export { canonicalizePath, isPathWithin, pathExists } from '@/workspace/paths'
 export {
   promoteNonRepoResult,
   promoteRepoResult,
@@ -38,6 +41,7 @@ export {
   assertSafeIdentifier,
   buildDefaultPromotionBranch,
   buildInternalSnapshotRef,
+  isSafeIdentifier,
   resolveDefaultRunDir,
   resolveRunDirectories,
   WorkspaceError,

@@ -4,6 +4,7 @@ import {
   assertSafeIdentifier,
   buildDefaultPromotionBranch,
   buildInternalSnapshotRef,
+  isSafeIdentifier,
   resolveDefaultRunDir,
   resolveRunDirectories,
   WorkspaceError,
@@ -13,6 +14,8 @@ import {
 
 describe('workspace types and helpers', () => {
   it('validates safe identifiers and rejects traversal or invalid git ref segments', () => {
+    expect(isSafeIdentifier('run-01_a.2')).toBe(true)
+    expect(isSafeIdentifier('.tmp')).toBe(false)
     expect(assertSafeIdentifier('run-01_a.2', 'runId')).toBe('run-01_a.2')
     expect(assertSafeIdentifier('a1.1', 'agentId')).toBe('a1.1')
 

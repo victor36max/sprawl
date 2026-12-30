@@ -1,16 +1,18 @@
-import { randomUUID } from 'node:crypto'
-import { copyFile, lstat, mkdir, readdir, realpath, rm, stat, symlink } from 'node:fs/promises'
-import { dirname, join, relative, resolve, sep } from 'node:path'
+import { copyFile, mkdir, readdir, realpath, rm, stat, symlink } from 'node:fs/promises'
+import { dirname, join, relative, resolve } from 'node:path'
 import {
   captureWorktreeSnapshot,
   DEFAULT_GIT_TIMEOUT_MS,
   deleteRefsByPrefix,
   parseNumstatOutput,
   runGit,
+  withTempGitIndex,
 } from '@/workspace/git'
+import { isPathWithin, pathExists } from '@/workspace/paths'
 import {
   assertSafeIdentifier,
   buildInternalSnapshotRef,
+  isSafeIdentifier,
   resolveDefaultRunDir,
   resolveRunDirectories,
   WorkspaceError,
@@ -42,20 +44,6 @@ interface SeedCollection {
   readonly exceededReason: string | null
 }
 
-function isPathInside(parentPath: string, candidatePath: string): boolean {
-  const rel = relative(parentPath, candidatePath)
-  return rel === '' || (!rel.startsWith('..') && !rel.startsWith(sep))
-}
-
-async function pathExists(targetPath: string): Promise<boolean> {
-  try {
-    await lstat(targetPath)
-    return true
-  } catch {
-    return false
-  }
-}
-
 async function collectSeedFiles(options: {
   readonly sourceRoot: string
   readonly excludedAbsolutePaths: readonly string[]
@@ -75,7 +63,7 @@ async function collectSeedFiles(options: {
       }
 
       const fullPath = join(currentDir, entry.name)
-      if (options.excludedAbsolutePaths.some((excluded) => isPathInside(excluded, fullPath))) {
+      if (options.excludedAbsolutePaths.some((excluded) => isPathWithin(excluded, fullPath))) {
         continue
       }
 
@@ -162,7 +150,8 @@ export class WorkspaceManager {
   private readonly gitTimeoutMs: number
   private readonly workspaces = new Map<string, AgentWorkspace>()
   private readonly warningList: string[]
-  private initialized = false
+  private initPromise: Promise<RunDirectories> | null = null
+  private mutationQueue: Promise<void> = Promise.resolve()
 
   constructor(options: WorkspaceManagerOptions) {
     this.runId = assertSafeIdentifier(options.runId, 'runId')
@@ -170,7 +159,12 @@ export class WorkspaceManager {
     const resolvedRunDir =
       options.runDir !== undefined
         ? resolve(options.runDir)
-        : resolveDefaultRunDir(options.detection, this.runId)
+        : resolveDefaultRunDir(options.detection, this.runId, {
+            ...(options.preferHomeForNonRepo !== undefined
+              ? { preferHomeForNonRepo: options.preferHomeForNonRepo }
+              : {}),
+            ...(options.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
+          })
     this.directories = resolveRunDirectories(resolvedRunDir)
     this.maxSeedBytes = options.maxSeedBytes ?? DEFAULT_MAX_SEED_BYTES
     this.maxSeedFiles = options.maxSeedFiles ?? DEFAULT_MAX_SEED_FILES
@@ -183,21 +177,47 @@ export class WorkspaceManager {
     return this.warningList
   }
 
+  /**
+   * Serializes workspace metadata mutations (worktree add/remove/prune, sandbox creation,
+   * and cleanup) so concurrent manager calls cannot race on git worktree locks or duplicate IDs.
+   */
+  private async runSerialized<T>(operation: () => Promise<T>): Promise<T> {
+    const previous = this.mutationQueue
+    let release!: () => void
+    this.mutationQueue = new Promise<void>((resolveRelease) => {
+      release = resolveRelease
+    })
+    await previous
+    try {
+      return await operation()
+    } finally {
+      release()
+    }
+  }
+
   async init(): Promise<RunDirectories> {
-    if (this.initialized) {
+    if (this.initPromise !== null) {
+      return this.initPromise
+    }
+    const pending = (async (): Promise<RunDirectories> => {
+      await mkdir(this.directories.runDir, { recursive: true })
+      await mkdir(this.directories.sharedDir, { recursive: true })
+      await mkdir(this.directories.logsDir, { recursive: true })
+      await mkdir(this.directories.resultDir, { recursive: true })
+      if (this.detection.mode === 'repo') {
+        await mkdir(this.directories.worktreesDir, { recursive: true })
+      } else {
+        await mkdir(this.directories.sandboxesDir, { recursive: true })
+      }
       return this.directories
+    })()
+    this.initPromise = pending
+    try {
+      return await pending
+    } catch (error) {
+      this.initPromise = null
+      throw error
     }
-    await mkdir(this.directories.runDir, { recursive: true })
-    await mkdir(this.directories.sharedDir, { recursive: true })
-    await mkdir(this.directories.logsDir, { recursive: true })
-    await mkdir(this.directories.resultDir, { recursive: true })
-    if (this.detection.mode === 'repo') {
-      await mkdir(this.directories.worktreesDir, { recursive: true })
-    } else {
-      await mkdir(this.directories.sandboxesDir, { recursive: true })
-    }
-    this.initialized = true
-    return this.directories
   }
 
   getAgentWorkspace(agentId: string): AgentWorkspace | undefined {
@@ -241,6 +261,10 @@ export class WorkspaceManager {
   }
 
   async createRootWorkspace(agentId: string): Promise<AgentWorkspace> {
+    return this.runSerialized(() => this.createRootWorkspaceUnlocked(agentId))
+  }
+
+  private async createRootWorkspaceUnlocked(agentId: string): Promise<AgentWorkspace> {
     const safeAgentId = assertSafeIdentifier(agentId, 'agentId')
     await this.init()
 
@@ -305,6 +329,10 @@ export class WorkspaceManager {
   }
 
   async snapshotParent(parentAgentId: string): Promise<ParentSnapshotResult> {
+    return this.runSerialized(() => this.snapshotParentUnlocked(parentAgentId))
+  }
+
+  private async snapshotParentUnlocked(parentAgentId: string): Promise<ParentSnapshotResult> {
     if (this.detection.mode !== 'repo') {
       throw new WorkspaceError(
         'MODE_MISMATCH',
@@ -355,6 +383,15 @@ export class WorkspaceManager {
     parentAgentId: string,
     childAgentIds: readonly string[],
   ): Promise<readonly AgentWorkspace[]> {
+    return this.runSerialized(() =>
+      this.createChildWorkspacesUnlocked(parentAgentId, childAgentIds),
+    )
+  }
+
+  private async createChildWorkspacesUnlocked(
+    parentAgentId: string,
+    childAgentIds: readonly string[],
+  ): Promise<readonly AgentWorkspace[]> {
     const safeParentId = assertSafeIdentifier(parentAgentId, 'parentAgentId')
     const safeChildIds = childAgentIds.map((id) => assertSafeIdentifier(id, 'childAgentId'))
     const uniqueIds = new Set(safeChildIds)
@@ -392,14 +429,15 @@ export class WorkspaceManager {
     }
 
     const created: AgentWorkspace[] = []
+    let inProgressChildId: string | null = null
     try {
       if (this.detection.mode === 'repo') {
-        const snapshot = await this.snapshotParent(safeParentId)
+        const snapshot = await this.snapshotParentUnlocked(safeParentId)
         for (const childId of safeChildIds) {
+          inProgressChildId = childId
           const childPath = this.getExpectedWorkspacePath(childId)
           const agentSharedDir = join(this.directories.sharedDir, childId)
           await mkdir(agentSharedDir, { recursive: true })
-          // Run worktree add sequentially to avoid git worktree metadata lock contention.
           await runGit(['worktree', 'add', '--detach', childPath, snapshot.commit], {
             cwd: this.detection.rootPath,
             timeoutMs: this.gitTimeoutMs,
@@ -414,11 +452,13 @@ export class WorkspaceManager {
           })
           this.workspaces.set(childId, record)
           created.push(record)
+          inProgressChildId = null
         }
         return created
       }
 
       for (const childId of safeChildIds) {
+        inProgressChildId = childId
         const childPath = this.getExpectedWorkspacePath(childId)
         const agentSharedDir = join(this.directories.sharedDir, childId)
         await mkdir(childPath, { recursive: true })
@@ -435,17 +475,25 @@ export class WorkspaceManager {
         })
         this.workspaces.set(childId, record)
         created.push(record)
+        inProgressChildId = null
       }
       return created
     } catch (error) {
+      if (inProgressChildId !== null) {
+        await this.removeAgentWorkspaceUnlocked(inProgressChildId)
+      }
       for (const partial of created) {
-        await this.removeAgentWorkspace(partial.agentId)
+        await this.removeAgentWorkspaceUnlocked(partial.agentId)
       }
       throw error
     }
   }
 
   async reconnectAgentWorkspace(agentId: string): Promise<AgentWorkspace> {
+    return this.runSerialized(() => this.reconnectAgentWorkspaceUnlocked(agentId))
+  }
+
+  private async reconnectAgentWorkspaceUnlocked(agentId: string): Promise<AgentWorkspace> {
     const safeAgentId = assertSafeIdentifier(agentId, 'agentId')
     await this.init()
 
@@ -502,38 +550,39 @@ export class WorkspaceManager {
       )
     }
 
+    const baseCommit = this.detection.baseCommit
     const headResult = await runGit(['rev-parse', 'HEAD'], {
       cwd: worktreePath,
       timeoutMs: this.gitTimeoutMs,
     })
     const headCommit = headResult.stdout.trim()
-    const tempIndexPath = join(this.directories.runDir, `.tmp-diff-index-${randomUUID()}`)
-    const tempIndexEnv = { GIT_INDEX_FILE: tempIndexPath }
 
-    try {
-      await runGit(['read-tree', headCommit], {
-        cwd: worktreePath,
-        env: tempIndexEnv,
+    return withTempGitIndex(
+      {
+        worktreePath,
+        baseTreeish: headCommit,
+        tempDir: this.directories.runDir,
         timeoutMs: this.gitTimeoutMs,
-      })
-      await runGit(['add', '-A'], {
-        cwd: worktreePath,
-        env: tempIndexEnv,
-        timeoutMs: this.gitTimeoutMs,
-      })
-      const numstat = await runGit(['diff', '--cached', '--numstat', this.detection.baseCommit], {
-        cwd: worktreePath,
-        env: tempIndexEnv,
-        timeoutMs: this.gitTimeoutMs,
-      })
-
-      return parseNumstatOutput(numstat.stdout, this.detection.baseCommit, headCommit)
-    } finally {
-      await rm(tempIndexPath, { force: true })
-    }
+      },
+      async (tempIndexEnv) => {
+        const numstat = await runGit(
+          ['diff', '--no-ext-diff', '--no-textconv', '--cached', '--numstat', baseCommit],
+          {
+            cwd: worktreePath,
+            env: tempIndexEnv,
+            timeoutMs: this.gitTimeoutMs,
+          },
+        )
+        return parseNumstatOutput(numstat.stdout, baseCommit, headCommit)
+      },
+    )
   }
 
   async removeAgentWorkspace(agentId: string): Promise<boolean> {
+    return this.runSerialized(() => this.removeAgentWorkspaceUnlocked(agentId))
+  }
+
+  private async removeAgentWorkspaceUnlocked(agentId: string): Promise<boolean> {
     const safeAgentId = assertSafeIdentifier(agentId, 'agentId')
     const workspacePath = this.getExpectedWorkspacePath(safeAgentId)
     const existedOnDisk = await pathExists(workspacePath)
@@ -565,8 +614,15 @@ export class WorkspaceManager {
   async cleanupRunWorkspaces(
     options?: CleanupRunWorkspacesOptions,
   ): Promise<CleanupRunWorkspacesResult> {
+    return this.runSerialized(() => this.cleanupRunWorkspacesUnlocked(options))
+  }
+
+  private async cleanupRunWorkspacesUnlocked(
+    options?: CleanupRunWorkspacesOptions,
+  ): Promise<CleanupRunWorkspacesResult> {
     const preserveSet = new Set(options?.preserveAgentIds ?? [])
     const discoveredIds = new Set<string>(this.workspaces.keys())
+    const strayDirPaths: string[] = []
 
     const containerDir =
       this.detection.mode === 'repo' ? this.directories.worktreesDir : this.directories.sandboxesDir
@@ -574,8 +630,16 @@ export class WorkspaceManager {
     if (await pathExists(containerDir)) {
       const entries = await readdir(containerDir, { withFileTypes: true })
       for (const entry of entries) {
-        if (entry.isDirectory()) {
+        if (!entry.isDirectory()) {
+          continue
+        }
+        if (isSafeIdentifier(entry.name)) {
           discoveredIds.add(entry.name)
+        } else if (!preserveSet.has(entry.name)) {
+          const strayPath = join(containerDir, entry.name)
+          if (isPathWithin(containerDir, strayPath) && strayPath !== containerDir) {
+            strayDirPaths.push(strayPath)
+          }
         }
       }
     }
@@ -588,10 +652,22 @@ export class WorkspaceManager {
         preservedAgentIds.push(agentId)
         continue
       }
-      const removed = await this.removeAgentWorkspace(agentId)
+      const removed = await this.removeAgentWorkspaceUnlocked(agentId)
       if (removed) {
         removedAgentIds.push(agentId)
       }
+    }
+
+    // Cleanly remove stray non-ID directories inside containerDir without aborting cleanup.
+    for (const strayPath of strayDirPaths) {
+      if (this.detection.mode === 'repo') {
+        await runGit(['worktree', 'remove', '--force', strayPath], {
+          cwd: this.detection.rootPath,
+          timeoutMs: this.gitTimeoutMs,
+          allowFailure: true,
+        })
+      }
+      await rm(strayPath, { recursive: true, force: true })
     }
 
     let removedRefs: string[] = []

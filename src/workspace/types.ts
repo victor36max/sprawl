@@ -5,6 +5,8 @@ export type WorkspaceMode = 'repo' | 'non-repo'
 
 export type WorkspaceErrorCode =
   | 'INVALID_ID'
+  | 'INVALID_ARTIFACT_PATH'
+  | 'ABORTED'
   | 'GIT_ERROR'
   | 'UNBORN_HEAD'
   | 'BRANCH_EXISTS'
@@ -93,6 +95,8 @@ export interface WorkspaceManagerOptions {
   readonly runId: string
   readonly detection: WorkspaceDetection
   readonly runDir?: string
+  readonly preferHomeForNonRepo?: boolean
+  readonly homeDir?: string
   readonly maxSeedBytes?: number
   readonly maxSeedFiles?: number
   readonly seedInitialInputs?: boolean
@@ -235,13 +239,17 @@ export type PromoteResult = RepoPromoteResult | NonRepoPromoteResult
 
 const SAFE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
 
+export function isSafeIdentifier(value: string): boolean {
+  return (
+    SAFE_ID_RE.test(value) &&
+    !value.includes('..') &&
+    !value.endsWith('.') &&
+    !value.endsWith('.lock')
+  )
+}
+
 export function assertSafeIdentifier(value: string, label: string): string {
-  if (
-    !SAFE_ID_RE.test(value) ||
-    value.includes('..') ||
-    value.endsWith('.') ||
-    value.endsWith('.lock')
-  ) {
+  if (!isSafeIdentifier(value)) {
     throw new WorkspaceError(
       'INVALID_ID',
       `Invalid ${label} "${value}": must start with an alphanumeric character, use only [A-Za-z0-9._-], and avoid "..", trailing ".", or ".lock".`,

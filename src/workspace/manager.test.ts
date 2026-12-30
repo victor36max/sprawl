@@ -232,6 +232,129 @@ describe('WorkspaceManager — repo mode stateful lifecycle', () => {
 
     await manager.cleanupRunWorkspaces({ removeInternalRefs: true })
   })
+
+  it('serializes concurrent repo worktree mutations without lock contention or duplicate ID races', async () => {
+    const { repoDir } = await createTempGitRepo()
+    const detection = await detectWorkspace(repoDir)
+    const manager = createWorkspaceManager({
+      runId: 'run-repo-concurrent',
+      detection,
+      runDir: join(repoDir, '.sprawl', 'runs', 'run-repo-concurrent'),
+    })
+
+    // 1. Parallel root workspace creations against the same git worktree metadata.
+    const roots = await Promise.all([
+      manager.createRootWorkspace('a1'),
+      manager.createRootWorkspace('a2'),
+      manager.createRootWorkspace('a3'),
+      manager.createRootWorkspace('a4'),
+    ])
+    expect(roots.map((r) => r.agentId)).toEqual(['a1', 'a2', 'a3', 'a4'])
+
+    // 2. Concurrent duplicate creation race: exactly one succeeds, one rejects with FILE_EXISTS.
+    const duplicateRace = await Promise.allSettled([
+      manager.createRootWorkspace('dup-race'),
+      manager.createRootWorkspace('dup-race'),
+    ])
+    const fulfilled = duplicateRace.filter((r) => r.status === 'fulfilled')
+    const rejected = duplicateRace.filter((r) => r.status === 'rejected')
+    expect(fulfilled.length).toBe(1)
+    expect(rejected.length).toBe(1)
+    expect(rejected[0]?.reason).toMatchObject({ code: 'FILE_EXISTS' })
+
+    // Mutate parents before parallel child spawning + sibling removal + new root creation.
+    await writeFile(join(roots[0].path, 'app.ts'), 'export const version = 10\n', 'utf8')
+    await writeFile(join(roots[1].path, 'app.ts'), 'export const version = 20\n', 'utf8')
+
+    const [a1Children, a2Children, removedA3, a5] = await Promise.all([
+      manager.createChildWorkspaces('a1', ['a1.1', 'a1.2']),
+      manager.createChildWorkspaces('a2', ['a2.1', 'a2.2']),
+      manager.removeAgentWorkspace('a3'),
+      manager.createRootWorkspace('a5'),
+    ])
+
+    expect(a1Children.length).toBe(2)
+    expect(a2Children.length).toBe(2)
+    expect(removedA3).toBe(true)
+    expect(a5.agentId).toBe('a5')
+    expect(await readFile(join(a1Children[0]!.path, 'app.ts'), 'utf8')).toBe(
+      'export const version = 10\n',
+    )
+    expect(await readFile(join(a2Children[1]!.path, 'app.ts'), 'utf8')).toBe(
+      'export const version = 20\n',
+    )
+    await expect(lstat(roots[2].path)).rejects.toThrow()
+
+    await manager.cleanupRunWorkspaces({ removeInternalRefs: true })
+  })
+
+  it('rolls back partially created child worktrees on mid-batch failure', async () => {
+    const { repoDir } = await createTempGitRepo()
+    const detection = await detectWorkspace(repoDir)
+    const manager = createWorkspaceManager({
+      runId: 'run-repo-rollback',
+      detection,
+      runDir: join(repoDir, '.sprawl', 'runs', 'run-repo-rollback'),
+    })
+
+    await manager.createRootWorkspace('root1')
+    // Inject a file collision at shared/c2 so c1 succeeds and c2 fails mid-batch.
+    await writeFile(join(manager.directories.sharedDir, 'c2'), 'blocking file\n', 'utf8')
+
+    await expect(manager.createChildWorkspaces('root1', ['c1', 'c2'])).rejects.toThrow()
+
+    // c1 must be fully rolled back from disk, git worktree list, and manager registry.
+    expect(manager.getAgentWorkspace('c1')).toBeUndefined()
+    expect(manager.getAgentWorkspace('c2')).toBeUndefined()
+    await expect(lstat(manager.getExpectedWorkspacePath('c1'))).rejects.toThrow()
+    await expect(lstat(manager.getExpectedWorkspacePath('c2'))).rejects.toThrow()
+
+    const worktreeList = (await runGit(['worktree', 'list', '--porcelain'], { cwd: repoDir }))
+      .stdout
+    expect(worktreeList).not.toContain('/c1')
+    expect(worktreeList).not.toContain('/c2')
+
+    await manager.cleanupRunWorkspaces({ removeInternalRefs: true })
+  })
+
+  it('handles stray non-ID directories in cleanupRunWorkspaces without aborting valid worktree and ref cleanup', async () => {
+    const { repoDir } = await createTempGitRepo()
+    const detection = await detectWorkspace(repoDir)
+    const manager = createWorkspaceManager({
+      runId: 'run-repo-stray',
+      detection,
+      runDir: join(repoDir, '.sprawl', 'runs', 'run-repo-stray'),
+    })
+
+    await manager.createRootWorkspace('a1')
+    await manager.createRootWorkspace('keep')
+    await manager.createChildWorkspace('a1', 'a1.1')
+
+    // Create stray non-ID subdirectories inside worktreesDir (e.g. .tmp, bad..dir).
+    const dotTmpDir = join(manager.directories.worktreesDir, '.tmp')
+    const badDotsDir = join(manager.directories.worktreesDir, 'bad..dir')
+    await mkdir(dotTmpDir, { recursive: true })
+    await mkdir(badDotsDir, { recursive: true })
+    await writeFile(join(dotTmpDir, 'leftover.txt'), 'stray\n', 'utf8')
+
+    const cleanup = await manager.cleanupRunWorkspaces({
+      preserveAgentIds: ['keep'],
+      removeInternalRefs: true,
+    })
+
+    expect(cleanup.preservedAgentIds).toEqual(['keep'])
+    expect(cleanup.removedAgentIds.toSorted()).toEqual(['a1', 'a1.1'])
+    expect(cleanup.removedRefs).toEqual(['refs/sprawl/run-repo-stray/a1'])
+    await expect(lstat(dotTmpDir)).rejects.toThrow()
+    await expect(lstat(badDotsDir)).rejects.toThrow()
+
+    const remainingRefs = (
+      await runGit(['for-each-ref', 'refs/sprawl/run-repo-stray'], { cwd: repoDir })
+    ).stdout.trim()
+    expect(remainingRefs).toBe('')
+
+    await manager.cleanupRunWorkspaces()
+  })
 })
 
 describe('WorkspaceManager — non-repo mode stateful lifecycle', () => {
@@ -333,5 +456,38 @@ describe('WorkspaceManager — non-repo mode stateful lifecycle', () => {
     expect(countLimited.warnings.some((w) => w.includes('maxSeedFiles'))).toBe(true)
     expect(countLimited.warnings.length).toBeGreaterThan(0)
     await expect(countLimited.createRootWorkspace('bad/id')).rejects.toBeInstanceOf(WorkspaceError)
+  })
+
+  it('supports preferHomeForNonRepo, mid-batch child rollback, and stray dir cleanup in non-repo mode', async () => {
+    const projectDir = await makeTempDir('sprawl-mgr-nonrepo-extras-')
+    const fakeHomeDir = await makeTempDir('sprawl-fake-home-')
+    await writeFile(join(projectDir, 'notes.md'), 'initial\n', 'utf8')
+
+    const detection = await detectWorkspace(projectDir)
+    const manager = createWorkspaceManager({
+      runId: 'run-home-01',
+      detection,
+      preferHomeForNonRepo: true,
+      homeDir: fakeHomeDir,
+    })
+
+    expect(manager.directories.runDir).toBe(join(fakeHomeDir, '.sprawl', 'runs', 'run-home-01'))
+
+    await manager.createRootWorkspace('r1')
+    // Inject a file collision at shared/c2 so c1 succeeds and c2 fails mid-batch.
+    await writeFile(join(manager.directories.sharedDir, 'c2'), 'blocking file\n', 'utf8')
+
+    await expect(manager.createChildWorkspaces('r1', ['c1', 'c2'])).rejects.toThrow()
+    expect(manager.getAgentWorkspace('c1')).toBeUndefined()
+    expect(manager.getAgentWorkspace('c2')).toBeUndefined()
+    await expect(lstat(manager.getExpectedWorkspacePath('c1'))).rejects.toThrow()
+    await expect(lstat(manager.getExpectedWorkspacePath('c2'))).rejects.toThrow()
+
+    // Stray non-ID directory inside sandboxesDir must not abort cleanup.
+    const strayDir = join(manager.directories.sandboxesDir, '.tmp')
+    await mkdir(strayDir, { recursive: true })
+    const cleanup = await manager.cleanupRunWorkspaces()
+    expect(cleanup.removedAgentIds).toEqual(['r1'])
+    await expect(lstat(strayDir)).rejects.toThrow()
   })
 })

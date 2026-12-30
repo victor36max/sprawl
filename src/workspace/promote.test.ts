@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { detectWorkspace } from '@/workspace/detect'
 import { runGit } from '@/workspace/git'
-import { createWorkspaceManager } from '@/workspace/manager'
+import { createWorkspaceManager, SHARED_SYMLINK_NAME } from '@/workspace/manager'
 import {
   promoteNonRepoResult,
   promoteRepoResult,
@@ -343,6 +343,28 @@ describe('mode-aware result promotion — repo mode', () => {
     expect(noDiff.patchApplied).toBe(false)
     expect(noDiff.diffStats.hasChanges).toBe(false)
 
+    // 5. Export report fails pre-flight if outputDir itself is an existing regular file.
+    const blockingFile = join(await makeTempDir('sprawl-repo-out-file-'), 'not-a-dir')
+    await writeFile(blockingFile, 'existing file\n', 'utf8')
+    await expect(
+      promoteRepoResult({
+        runId: 'run-patch-2',
+        detection,
+        runDir: join(repoDir, '.sprawl', 'runs', 'run-patch-2'),
+        winnerAgentId: 'a2',
+        winnerWorkspacePath: cleanWinner.path,
+        strategy: 'result-only',
+        outputDir: blockingFile,
+        reportInput: makeReportInput({
+          runId: 'run-patch-2',
+          mode: 'repo',
+          rootPath: detection.rootPath,
+          baseCommit,
+          winnerAgentId: 'a2',
+        }),
+      }),
+    ).rejects.toMatchObject({ code: 'FILE_EXISTS' })
+
     await manager.cleanupRunWorkspaces({ removeInternalRefs: true })
   })
 })
@@ -432,6 +454,195 @@ describe('mode-aware result promotion — non-repo mode', () => {
     expect(await readFile(join(customOutDir, 'proposal.md'), 'utf8')).toBe('EXISTING USER FILE\n')
     await expect(lstat(join(customOutDir, 'charts'))).rejects.toThrow()
     await expect(lstat(join(customOutDir, REPORT_FILENAME))).rejects.toThrow()
+  })
+
+  it('resolves .sprawl-shared symlinks, symlinked absolute paths, double-dot filenames, and empty directories', async () => {
+    const projectDir = await makeTempDir('sprawl-promote-edge-')
+    const detection = await detectWorkspace(projectDir)
+    if (detection.mode !== 'non-repo') {
+      throw new Error('Expected non-repo mode')
+    }
+
+    const runDir = join(projectDir, '.sprawl', 'runs', 'run-nr-edge')
+    const manager = createWorkspaceManager({ runId: 'run-nr-edge', detection, runDir })
+    const winner = await manager.createRootWorkspace('w1')
+
+    await writeFile(join(winner.path, '..notes.md'), 'leading double-dot filename\n', 'utf8')
+    await writeFile(join(winner.path, 'abs-file.txt'), 'absolute via symlinked root\n', 'utf8')
+    await mkdir(join(winner.path, 'empty-dir'), { recursive: true })
+    await mkdir(join(winner.path, 'nested-empty', 'leaf-empty'), { recursive: true })
+    await writeFile(join(winner.agentSharedDir, 'via-symlink.json'), '{"via":"symlink"}\n', 'utf8')
+    await writeFile(join(winner.agentSharedDir, 'via-abs.json'), '{"via":"abs"}\n', 'utf8')
+
+    // Create an external symlink alias pointing to runDir (simulating macOS /var -> /private/var).
+    const aliasParent = await makeTempDir('sprawl-alias-root-')
+    const aliasedRunDir = join(aliasParent, 'run-alias')
+    await symlink(runDir, aliasedRunDir, 'dir')
+
+    const aliasedWorkspaceFile = join(aliasedRunDir, 'sandboxes', 'w1', 'abs-file.txt')
+    const aliasedSharedFile = join(aliasedRunDir, 'shared', 'w1', 'via-abs.json')
+    const aliasedMissingFile = join(aliasedRunDir, 'sandboxes', 'w1', 'does-not-exist.txt')
+
+    const reportInput = makeReportInput({
+      runId: 'run-nr-edge',
+      mode: 'non-repo',
+      rootPath: detection.rootPath,
+      winnerAgentId: 'w1',
+    })
+
+    // Missing file under a symlinked workspace root must raise ARTIFACT_NOT_FOUND, not PATH_TRAVERSAL.
+    await expect(
+      promoteNonRepoResult({
+        runId: 'run-nr-edge',
+        detection,
+        runDir,
+        winnerAgentId: 'w1',
+        winnerWorkspacePath: winner.path,
+        artifacts: [aliasedMissingFile],
+        reportInput,
+      }),
+    ).rejects.toMatchObject({ code: 'ARTIFACT_NOT_FOUND' })
+
+    const outDir = await makeTempDir('sprawl-promote-edge-out-')
+    const promoted = await promoteNonRepoResult({
+      runId: 'run-nr-edge',
+      detection,
+      runDir,
+      winnerAgentId: 'w1',
+      winnerWorkspacePath: winner.path,
+      artifacts: [
+        '..notes.md',
+        `${SHARED_SYMLINK_NAME}/w1/via-symlink.json`,
+        aliasedWorkspaceFile,
+        aliasedSharedFile,
+        'empty-dir',
+        'nested-empty',
+      ],
+      outputDir: outDir,
+      reportInput,
+    })
+
+    expect(promoted.exportedArtifacts.length).toBe(6)
+    expect(await readFile(join(outDir, '..notes.md'), 'utf8')).toBe('leading double-dot filename\n')
+    expect(await readFile(join(outDir, 'shared', 'w1', 'via-symlink.json'), 'utf8')).toBe(
+      '{"via":"symlink"}\n',
+    )
+    expect(await readFile(join(outDir, 'abs-file.txt'), 'utf8')).toBe(
+      'absolute via symlinked root\n',
+    )
+    expect(await readFile(join(outDir, 'shared', 'w1', 'via-abs.json'), 'utf8')).toBe(
+      '{"via":"abs"}\n',
+    )
+    expect((await lstat(join(outDir, 'empty-dir'))).isDirectory()).toBe(true)
+    expect((await lstat(join(outDir, 'nested-empty', 'leaf-empty'))).isDirectory()).toBe(true)
+    expect((await lstat(join(runDir, 'result', 'artifacts', 'empty-dir'))).isDirectory()).toBe(true)
+  })
+
+  it('atomically rejects file-vs-directory ancestor collisions and root-directory artifact declarations', async () => {
+    const projectDir = await makeTempDir('sprawl-promote-atomic-')
+    const detection = await detectWorkspace(projectDir)
+    if (detection.mode !== 'non-repo') {
+      throw new Error('Expected non-repo mode')
+    }
+
+    const runDir = join(projectDir, '.sprawl', 'runs', 'run-nr-atomic')
+    const manager = createWorkspaceManager({ runId: 'run-nr-atomic', detection, runDir })
+    const winner = await manager.createRootWorkspace('w1')
+
+    await writeFile(join(winner.path, 'first.md'), 'should not be written on collision\n', 'utf8')
+    await mkdir(join(winner.path, 'charts', 'v1'), { recursive: true })
+    await writeFile(join(winner.path, 'charts', 'v1', 'latency.csv'), 'p50\n1\n', 'utf8')
+    await mkdir(join(winner.path, 'empty-dir'), { recursive: true })
+
+    const reportInput = makeReportInput({
+      runId: 'run-nr-atomic',
+      mode: 'non-repo',
+      rootPath: detection.rootPath,
+      winnerAgentId: 'w1',
+    })
+
+    // 1. Existing regular file at ancestor path `outputDir/charts` blocks `charts/v1/latency.csv`.
+    const ancestorConflictOut = await makeTempDir('sprawl-ancestor-conflict-')
+    await writeFile(join(ancestorConflictOut, 'charts'), 'existing regular file\n', 'utf8')
+
+    await expect(
+      promoteNonRepoResult({
+        runId: 'run-nr-atomic',
+        detection,
+        runDir,
+        winnerAgentId: 'w1',
+        winnerWorkspacePath: winner.path,
+        artifacts: ['first.md', 'charts'],
+        outputDir: ancestorConflictOut,
+        reportInput,
+      }),
+    ).rejects.toMatchObject({ code: 'FILE_EXISTS' })
+
+    // Verify zero partial writes occurred before pre-flight rejection.
+    expect(await readFile(join(ancestorConflictOut, 'charts'), 'utf8')).toBe(
+      'existing regular file\n',
+    )
+    await expect(lstat(join(ancestorConflictOut, 'first.md'))).rejects.toThrow()
+    await expect(lstat(join(ancestorConflictOut, REPORT_FILENAME))).rejects.toThrow()
+
+    // 2. Existing regular file at empty directory artifact destination blocks atomically.
+    const emptyDirConflictOut = await makeTempDir('sprawl-emptydir-conflict-')
+    await writeFile(join(emptyDirConflictOut, 'empty-dir'), 'file not dir\n', 'utf8')
+
+    await expect(
+      promoteNonRepoResult({
+        runId: 'run-nr-atomic',
+        detection,
+        runDir,
+        winnerAgentId: 'w1',
+        winnerWorkspacePath: winner.path,
+        artifacts: ['first.md', 'empty-dir'],
+        outputDir: emptyDirConflictOut,
+        reportInput,
+      }),
+    ).rejects.toMatchObject({ code: 'FILE_EXISTS' })
+    await expect(lstat(join(emptyDirConflictOut, 'first.md'))).rejects.toThrow()
+
+    // 3. Existing regular file at outputDir itself blocks atomically.
+    const fileAsOutDir = join(await makeTempDir('sprawl-out-is-file-'), 'out-file')
+    await writeFile(fileAsOutDir, 'cannot export into file\n', 'utf8')
+    await expect(
+      promoteNonRepoResult({
+        runId: 'run-nr-atomic',
+        detection,
+        runDir,
+        winnerAgentId: 'w1',
+        winnerWorkspacePath: winner.path,
+        artifacts: ['first.md'],
+        outputDir: fileAsOutDir,
+        reportInput,
+      }),
+    ).rejects.toMatchObject({ code: 'FILE_EXISTS' })
+
+    // 4. Declaring workspace root ('.') or shared root ('.sprawl-shared') rejects with INVALID_ARTIFACT_PATH.
+    await expect(
+      promoteNonRepoResult({
+        runId: 'run-nr-atomic',
+        detection,
+        runDir,
+        winnerAgentId: 'w1',
+        winnerWorkspacePath: winner.path,
+        artifacts: ['.'],
+        reportInput,
+      }),
+    ).rejects.toMatchObject({ code: 'INVALID_ARTIFACT_PATH' })
+
+    await expect(
+      promoteNonRepoResult({
+        runId: 'run-nr-atomic',
+        detection,
+        runDir,
+        winnerAgentId: 'w1',
+        winnerWorkspacePath: winner.path,
+        artifacts: [SHARED_SYMLINK_NAME],
+        reportInput,
+      }),
+    ).rejects.toMatchObject({ code: 'INVALID_ARTIFACT_PATH' })
   })
 
   it('blocks path traversal, escaping symlinks, and missing artifacts during non-repo export', async () => {

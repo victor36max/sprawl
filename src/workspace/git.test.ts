@@ -195,13 +195,16 @@ describe('workspace git helpers', () => {
 
     expect(child.pid).toBeDefined()
     await terminateChildProcessGroup(child, 100)
+
+    // terminateChildProcessGroup must wait for 'close' so the child is already reaped on resolve.
+    expect(child.exitCode !== null || child.signalCode !== null).toBe(true)
+
     // Calling again on an already-exited child is a no-op.
     await terminateChildProcessGroup(child, 50)
 
-    // Verify process is no longer alive.
+    // Verify process is immediately no longer alive without needing an extra sleep.
     const pid = child.pid
     if (pid !== undefined) {
-      await new Promise((resolveDelay) => setTimeout(resolveDelay, 50))
       let stillAlive = false
       try {
         process.kill(pid, 0)
@@ -216,6 +219,115 @@ describe('workspace git helpers', () => {
     await expect(
       runGit(['status'], { cwd: join(tmpdir(), 'sprawl-definitely-missing-dir-xyz') }),
     ).rejects.toBeInstanceOf(WorkspaceError)
+  })
+
+  it('aborts in-flight git commands via AbortSignal and tears down the entire process group', async () => {
+    const { repoDir } = await createTempGitRepo()
+
+    // Pre-aborted signal rejects immediately without launching git.
+    const preAborted = new AbortController()
+    preAborted.abort(new Error('cancelled before start'))
+    await expect(
+      runGit(['status'], { cwd: repoDir, signal: preAborted.signal }),
+    ).rejects.toMatchObject({
+      name: 'WorkspaceError',
+      code: 'ABORTED',
+    })
+
+    // Mid-flight abort kills git AND its spawned subprocess via process-group teardown.
+    const pidFile = join(repoDir, 'child.pid')
+    const script = `require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setInterval(() => {}, 1000);`
+    const controller = new AbortController()
+
+    const running = runGit(['-c', `alias.hang=!"${process.execPath}" -e '${script}'`, 'hang'], {
+      cwd: repoDir,
+      signal: controller.signal,
+      timeoutMs: 10_000,
+    })
+
+    // Wait until the grandchild process writes its PID file.
+    let grandchildPid: number | null = null
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      try {
+        const text = (await readFile(pidFile, 'utf8')).trim()
+        if (text.length > 0) {
+          grandchildPid = Number.parseInt(text, 10)
+          break
+        }
+      } catch {
+        // Not written yet.
+      }
+      await new Promise((resolveDelay) => setTimeout(resolveDelay, 25))
+    }
+    expect(grandchildPid).not.toBeNull()
+
+    controller.abort(new Error('user Ctrl-C'))
+    await expect(running).rejects.toMatchObject({
+      name: 'WorkspaceError',
+      code: 'ABORTED',
+    })
+
+    // Grandchild process in the child process group must already be dead.
+    if (grandchildPid !== null) {
+      let alive = false
+      try {
+        process.kill(grandchildPid, 0)
+        alive = true
+      } catch {
+        alive = false
+      }
+      expect(alive).toBe(false)
+    }
+  })
+
+  it('remains resilient to user git config overrides (commit.gpgsign, diff.noprefix, diff.mnemonicPrefix, diff.external)', async () => {
+    const { repoDir, baseCommit } = await createTempGitRepo()
+
+    // Simulate hostile user ~/.gitconfig settings in repo-local git config.
+    await runGit(['config', 'commit.gpgsign', 'true'], { cwd: repoDir })
+    await runGit(['config', 'gpg.program', '/nonexistent/gpg-binary-for-test'], { cwd: repoDir })
+    await runGit(['config', 'diff.noprefix', 'true'], { cwd: repoDir })
+    await runGit(['config', 'diff.mnemonicPrefix', 'true'], { cwd: repoDir })
+    await runGit(['config', 'diff.external', '/nonexistent/ext-diff-for-test'], { cwd: repoDir })
+
+    await writeFile(join(repoDir, 'README.md'), '# updated under hostile gitconfig\n', 'utf8')
+    await writeFile(join(repoDir, 'added.txt'), 'new file content\n', 'utf8')
+
+    const snapshot = await captureWorktreeSnapshot({
+      worktreePath: repoDir,
+      repoRoot: repoDir,
+      message: 'snapshot under gpgsign=true',
+    })
+    expect(snapshot.wasDirty).toBe(true)
+    expect(snapshot.commit).not.toBe(baseCommit)
+
+    const stats = await computeCommitDiffStats({
+      repoRoot: repoDir,
+      baseCommit,
+      targetCommit: snapshot.commit,
+    })
+    expect(stats.filesChanged).toBe(2)
+
+    const patch = await createSquashPatch({
+      repoRoot: repoDir,
+      baseCommit,
+      targetCommit: snapshot.commit,
+    })
+    expect(patch).toContain('--- a/README.md')
+    expect(patch).toContain('+++ b/README.md')
+    expect(patch).toContain('+++ b/added.txt')
+
+    // Reset repo to clean baseCommit and confirm git apply accepts the patch cleanly!
+    await runGit(['checkout', '--', 'README.md'], { cwd: repoDir })
+    await unlink(join(repoDir, 'added.txt'))
+    const patchFile = join(repoDir, 'test.patch')
+    await writeFile(patchFile, patch, 'utf8')
+    await runGit(['apply', '--check', patchFile], { cwd: repoDir })
+    await runGit(['apply', patchFile], { cwd: repoDir })
+    expect(await readFile(join(repoDir, 'README.md'), 'utf8')).toBe(
+      '# updated under hostile gitconfig\n',
+    )
+    expect(await readFile(join(repoDir, 'added.txt'), 'utf8')).toBe('new file content\n')
   })
 
   it('does not leave temporary files behind after snapshot', async () => {

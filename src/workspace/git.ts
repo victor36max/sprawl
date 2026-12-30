@@ -7,6 +7,7 @@ import { WorkspaceError, type WorkspaceDiffStats } from '@/workspace/types'
 
 export const DEFAULT_GIT_TIMEOUT_MS = 30_000
 const PROCESS_KILL_GRACE_MS = 3_000
+const PROCESS_KILL_REAP_FALLBACK_MS = 1_000
 
 const GIT_ENV_KEYS_TO_STRIP = [
   'GIT_DIR',
@@ -31,6 +32,7 @@ export interface GitCommandOptions {
   readonly env?: Readonly<Record<string, string | undefined>>
   readonly timeoutMs?: number
   readonly allowFailure?: boolean
+  readonly signal?: AbortSignal
 }
 
 export interface GitCommandResult {
@@ -83,6 +85,7 @@ function killProcessGroup(child: ChildProcess, signal: NodeJS.Signals): void {
 export async function terminateChildProcessGroup(
   child: ChildProcess,
   graceMs = PROCESS_KILL_GRACE_MS,
+  reapFallbackMs = PROCESS_KILL_REAP_FALLBACK_MS,
 ): Promise<void> {
   if (child.exitCode !== null || child.signalCode !== null) {
     return
@@ -90,16 +93,33 @@ export async function terminateChildProcessGroup(
 
   await new Promise<void>((resolveExit) => {
     let settled = false
+    let reapTimer: ReturnType<typeof setTimeout> | undefined
+
     const finish = (): void => {
       if (settled) {
         return
       }
       settled = true
       clearTimeout(escalateTimer)
+      if (reapTimer !== undefined) {
+        clearTimeout(reapTimer)
+      }
+      child.off('close', finish)
+      child.off('exit', onExit)
+      child.off('error', finish)
       resolveExit()
     }
 
+    const onExit = (): void => {
+      // Wait briefly for 'close' so stdio streams flush and the child is fully reaped.
+      if (reapTimer === undefined) {
+        reapTimer = setTimeout(finish, Math.min(reapFallbackMs, 250))
+        reapTimer.unref()
+      }
+    }
+
     child.once('close', finish)
+    child.once('exit', onExit)
     child.once('error', finish)
 
     killProcessGroup(child, 'SIGTERM')
@@ -108,7 +128,11 @@ export async function terminateChildProcessGroup(
       if (child.exitCode === null && child.signalCode === null) {
         killProcessGroup(child, 'SIGKILL')
       }
-      finish()
+      // Wait for 'close' to confirm the child is reaped, with a short safety fallback.
+      if (reapTimer === undefined) {
+        reapTimer = setTimeout(finish, reapFallbackMs)
+        reapTimer.unref()
+      }
     }, graceMs)
     escalateTimer.unref()
   })
@@ -118,6 +142,15 @@ export async function runGit(
   args: readonly string[],
   options: GitCommandOptions,
 ): Promise<GitCommandResult> {
+  if (options.signal?.aborted) {
+    throw new WorkspaceError('ABORTED', `git ${args.join(' ')} aborted before launch`, {
+      args,
+      cwd: options.cwd,
+      aborted: true,
+      reason: options.signal.reason,
+    })
+  }
+
   const timeoutMs = options.timeoutMs ?? DEFAULT_GIT_TIMEOUT_MS
   const env = buildSanitizedGitEnv(options.env)
 
@@ -132,6 +165,7 @@ export async function runGit(
     const stdoutChunks: Buffer[] = []
     const stderrChunks: Buffer[] = []
     let timedOut = false
+    let aborted = false
     let settled = false
 
     const finalize = (fn: () => void): void => {
@@ -140,8 +174,31 @@ export async function runGit(
       }
       settled = true
       clearTimeout(timer)
+      options.signal?.removeEventListener('abort', onAbort)
       fn()
     }
+
+    const onAbort = (): void => {
+      if (aborted || timedOut || settled) {
+        return
+      }
+      aborted = true
+      clearTimeout(timer)
+      void terminateChildProcessGroup(child).then(() => {
+        finalize(() => {
+          rejectPromise(
+            new WorkspaceError('ABORTED', `git ${args.join(' ')} aborted`, {
+              args,
+              cwd: options.cwd,
+              aborted: true,
+              reason: options.signal?.reason,
+            }),
+          )
+        })
+      })
+    }
+
+    options.signal?.addEventListener('abort', onAbort, { once: true })
 
     child.stdout.on('data', (chunk: Buffer) => {
       stdoutChunks.push(chunk)
@@ -151,6 +208,9 @@ export async function runGit(
     })
 
     const timer = setTimeout(() => {
+      if (aborted || settled) {
+        return
+      }
       timedOut = true
       void terminateChildProcessGroup(child).then(() => {
         finalize(() => {
@@ -167,6 +227,9 @@ export async function runGit(
     timer.unref()
 
     child.once('error', (error: NodeJS.ErrnoException) => {
+      if (timedOut || aborted) {
+        return
+      }
       finalize(() => {
         rejectPromise(
           new WorkspaceError(
@@ -179,7 +242,7 @@ export async function runGit(
     })
 
     child.once('close', (code) => {
-      if (timedOut) {
+      if (timedOut || aborted) {
         return
       }
       const exitCode = code ?? 1
@@ -202,6 +265,47 @@ export async function runGit(
   })
 }
 
+export interface TempGitIndexOptions {
+  readonly worktreePath: string
+  readonly baseTreeish: string
+  readonly tempDir?: string
+  readonly timeoutMs?: number
+  readonly signal?: AbortSignal
+}
+
+/**
+ * Stages the full working-tree state of `worktreePath` (tracked edits, deletions,
+ * and non-ignored untracked files) into an ephemeral `GIT_INDEX_FILE`, executes
+ * `callback` with that environment override, and removes the temporary index file.
+ */
+export async function withTempGitIndex<T>(
+  options: TempGitIndexOptions,
+  callback: (tempIndexEnv: Readonly<Record<string, string>>) => Promise<T>,
+): Promise<T> {
+  const timeoutMs = options.timeoutMs ?? DEFAULT_GIT_TIMEOUT_MS
+  const signalOpt = options.signal !== undefined ? { signal: options.signal } : {}
+  const tempIndexPath = join(options.tempDir ?? tmpdir(), `sprawl-git-index-${randomUUID()}`)
+  const tempIndexEnv: Readonly<Record<string, string>> = { GIT_INDEX_FILE: tempIndexPath }
+
+  try {
+    await runGit(['read-tree', options.baseTreeish], {
+      cwd: options.worktreePath,
+      env: tempIndexEnv,
+      timeoutMs,
+      ...signalOpt,
+    })
+    await runGit(['add', '-A'], {
+      cwd: options.worktreePath,
+      env: tempIndexEnv,
+      timeoutMs,
+      ...signalOpt,
+    })
+    return await callback(tempIndexEnv)
+  } finally {
+    await rm(tempIndexPath, { force: true })
+  }
+}
+
 export interface SnapshotCommitResult {
   readonly commit: string
   readonly headCommit: string
@@ -219,23 +323,28 @@ export async function captureWorktreeSnapshot(options: {
   readonly message: string
   readonly refName?: string
   readonly timeoutMs?: number
+  readonly signal?: AbortSignal
 }): Promise<SnapshotCommitResult> {
   const timeoutMs = options.timeoutMs ?? DEFAULT_GIT_TIMEOUT_MS
+  const signalOpt = options.signal !== undefined ? { signal: options.signal } : {}
   const headResult = await runGit(['rev-parse', 'HEAD'], {
     cwd: options.worktreePath,
     timeoutMs,
+    ...signalOpt,
   })
   const headCommit = headResult.stdout.trim()
 
   const headTreeResult = await runGit(['rev-parse', `${headCommit}^{tree}`], {
     cwd: options.worktreePath,
     timeoutMs,
+    ...signalOpt,
   })
   const headTree = headTreeResult.stdout.trim()
 
   const statusResult = await runGit(['status', '--porcelain', '--untracked-files=normal'], {
     cwd: options.worktreePath,
     timeoutMs,
+    ...signalOpt,
   })
   const statusLines = parsePorcelainStatus(statusResult.stdout)
 
@@ -243,47 +352,54 @@ export async function captureWorktreeSnapshot(options: {
   let wasDirty = false
 
   if (statusLines.length > 0) {
-    const tempIndexPath = join(tmpdir(), `sprawl-git-index-${randomUUID()}`)
-    const tempIndexEnv = { GIT_INDEX_FILE: tempIndexPath }
-    try {
-      await runGit(['read-tree', headCommit], {
-        cwd: options.worktreePath,
-        env: tempIndexEnv,
+    await withTempGitIndex(
+      {
+        worktreePath: options.worktreePath,
+        baseTreeish: headCommit,
         timeoutMs,
-      })
-      await runGit(['add', '-A'], {
-        cwd: options.worktreePath,
-        env: tempIndexEnv,
-        timeoutMs,
-      })
-      const treeResult = await runGit(['write-tree'], {
-        cwd: options.worktreePath,
-        env: tempIndexEnv,
-        timeoutMs,
-      })
-      const snapshotTree = treeResult.stdout.trim()
+        ...signalOpt,
+      },
+      async (tempIndexEnv) => {
+        const treeResult = await runGit(['write-tree'], {
+          cwd: options.worktreePath,
+          env: tempIndexEnv,
+          timeoutMs,
+          ...signalOpt,
+        })
+        const snapshotTree = treeResult.stdout.trim()
 
-      if (snapshotTree !== headTree) {
-        const commitResult = await runGit(
-          ['commit-tree', snapshotTree, '-p', headCommit, '-m', options.message],
-          {
-            cwd: options.worktreePath,
-            env: SPRAWL_COMMIT_IDENTITY_ENV,
-            timeoutMs,
-          },
-        )
-        snapshotCommit = commitResult.stdout.trim()
-        wasDirty = true
-      }
-    } finally {
-      await rm(tempIndexPath, { force: true })
-    }
+        if (snapshotTree !== headTree) {
+          const commitResult = await runGit(
+            [
+              '-c',
+              'commit.gpgsign=false',
+              'commit-tree',
+              '--no-gpg-sign',
+              snapshotTree,
+              '-p',
+              headCommit,
+              '-m',
+              options.message,
+            ],
+            {
+              cwd: options.worktreePath,
+              env: SPRAWL_COMMIT_IDENTITY_ENV,
+              timeoutMs,
+              ...signalOpt,
+            },
+          )
+          snapshotCommit = commitResult.stdout.trim()
+          wasDirty = true
+        }
+      },
+    )
   }
 
   if (options.refName !== undefined) {
     await runGit(['update-ref', options.refName, snapshotCommit], {
       cwd: options.repoRoot,
       timeoutMs,
+      ...signalOpt,
     })
   }
 
@@ -364,12 +480,25 @@ export async function computeCommitDiffStats(options: {
   readonly baseCommit: string
   readonly targetCommit: string
   readonly timeoutMs?: number
+  readonly signal?: AbortSignal
 }): Promise<WorkspaceDiffStats> {
   const timeoutMs = options.timeoutMs ?? DEFAULT_GIT_TIMEOUT_MS
-  const numstat = await runGit(['diff', '--numstat', options.baseCommit, options.targetCommit], {
-    cwd: options.repoRoot,
-    timeoutMs,
-  })
+  const signalOpt = options.signal !== undefined ? { signal: options.signal } : {}
+  const numstat = await runGit(
+    [
+      'diff',
+      '--no-ext-diff',
+      '--no-textconv',
+      '--numstat',
+      options.baseCommit,
+      options.targetCommit,
+    ],
+    {
+      cwd: options.repoRoot,
+      timeoutMs,
+      ...signalOpt,
+    },
+  )
   return parseNumstatOutput(numstat.stdout, options.baseCommit, options.targetCommit)
 }
 
@@ -378,11 +507,30 @@ export async function createSquashPatch(options: {
   readonly baseCommit: string
   readonly targetCommit: string
   readonly timeoutMs?: number
+  readonly signal?: AbortSignal
 }): Promise<string> {
-  const result = await runGit(['diff', '--binary', options.baseCommit, options.targetCommit], {
-    cwd: options.repoRoot,
-    timeoutMs: options.timeoutMs ?? DEFAULT_GIT_TIMEOUT_MS,
-  })
+  const signalOpt = options.signal !== undefined ? { signal: options.signal } : {}
+  const result = await runGit(
+    [
+      '-c',
+      'diff.noprefix=false',
+      '-c',
+      'diff.mnemonicPrefix=false',
+      'diff',
+      '--no-ext-diff',
+      '--no-textconv',
+      '--src-prefix=a/',
+      '--dst-prefix=b/',
+      '--binary',
+      options.baseCommit,
+      options.targetCommit,
+    ],
+    {
+      cwd: options.repoRoot,
+      timeoutMs: options.timeoutMs ?? DEFAULT_GIT_TIMEOUT_MS,
+      ...signalOpt,
+    },
+  )
   return result.stdout
 }
 
@@ -390,11 +538,14 @@ export async function deleteRefsByPrefix(options: {
   readonly repoRoot: string
   readonly refPrefix: string
   readonly timeoutMs?: number
+  readonly signal?: AbortSignal
 }): Promise<string[]> {
   const timeoutMs = options.timeoutMs ?? DEFAULT_GIT_TIMEOUT_MS
+  const signalOpt = options.signal !== undefined ? { signal: options.signal } : {}
   const listResult = await runGit(['for-each-ref', '--format=%(refname)', options.refPrefix], {
     cwd: options.repoRoot,
     timeoutMs,
+    ...signalOpt,
   })
   const refs = listResult.stdout
     .split(/\r?\n/)
@@ -405,6 +556,7 @@ export async function deleteRefsByPrefix(options: {
     await runGit(['update-ref', '-d', ref], {
       cwd: options.repoRoot,
       timeoutMs,
+      ...signalOpt,
     })
   }
   return refs

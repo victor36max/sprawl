@@ -1,5 +1,5 @@
 import { copyFile, lstat, mkdir, readdir, realpath, stat, writeFile } from 'node:fs/promises'
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import {
   captureWorktreeSnapshot,
   computeCommitDiffStats,
@@ -7,6 +7,8 @@ import {
   DEFAULT_GIT_TIMEOUT_MS,
   runGit,
 } from '@/workspace/git'
+import { SHARED_SYMLINK_NAME } from '@/workspace/manager'
+import { canonicalizePath, isPathWithin, pathExists } from '@/workspace/paths'
 import { writeSprawlReport } from '@/workspace/report'
 import {
   assertSafeIdentifier,
@@ -30,20 +32,38 @@ interface ResolvedArtifactPlan {
   readonly sourcePath: string
   readonly relativeDestPath: string
   readonly isDirectory: boolean
+  readonly directories: readonly string[]
   readonly files: readonly { readonly sourceFile: string; readonly relativeFile: string }[]
 }
 
-function isPathWithin(rootDir: string, candidatePath: string): boolean {
-  const rel = relative(rootDir, candidatePath)
-  return rel === '' || (!rel.startsWith('..') && !rel.startsWith(sep) && !isAbsolute(rel))
+async function findNonDirectoryConflict(targetDir: string): Promise<string | null> {
+  let current = resolve(targetDir)
+  for (;;) {
+    if (await pathExists(current)) {
+      const entryStat = await lstat(current)
+      if (!entryStat.isDirectory()) {
+        return current
+      }
+      return null
+    }
+    const parent = dirname(current)
+    if (parent === current) {
+      return null
+    }
+    current = parent
+  }
 }
 
-async function pathExists(targetPath: string): Promise<boolean> {
-  try {
-    await lstat(targetPath)
-    return true
-  } catch {
-    return false
+function addAncestorsWithin(rootDir: string, targetPath: string, collector: Set<string>): void {
+  const normalizedRoot = resolve(rootDir)
+  let current = dirname(resolve(targetPath))
+  while (current !== normalizedRoot && isPathWithin(normalizedRoot, current)) {
+    collector.add(current)
+    const parent = dirname(current)
+    if (parent === current) {
+      break
+    }
+    current = parent
   }
 }
 
@@ -52,16 +72,19 @@ async function expandArtifactFiles(
   baseRelativeDest: string,
 ): Promise<{
   readonly isDirectory: boolean
+  readonly directories: string[]
   readonly files: { sourceFile: string; relativeFile: string }[]
 }> {
   const entryStat = await stat(sourcePath)
   if (!entryStat.isDirectory()) {
     return {
       isDirectory: false,
+      directories: [],
       files: [{ sourceFile: sourcePath, relativeFile: baseRelativeDest }],
     }
   }
 
+  const directories: string[] = [baseRelativeDest]
   const collected: { sourceFile: string; relativeFile: string }[] = []
 
   async function walk(currentDir: string, currentRel: string): Promise<void> {
@@ -74,6 +97,7 @@ async function expandArtifactFiles(
       const nextSrc = join(currentDir, entry.name)
       const nextRel = join(currentRel, entry.name)
       if (entry.isDirectory()) {
+        directories.push(nextRel)
         await walk(nextSrc, nextRel)
       } else if (entry.isFile()) {
         collected.push({ sourceFile: nextSrc, relativeFile: nextRel })
@@ -82,7 +106,7 @@ async function expandArtifactFiles(
   }
 
   await walk(sourcePath, baseRelativeDest)
-  return { isDirectory: true, files: collected }
+  return { isDirectory: true, directories, files: collected }
 }
 
 async function resolveDeclaredArtifact(options: {
@@ -95,14 +119,30 @@ async function resolveDeclaredArtifact(options: {
     throw new WorkspaceError('ARTIFACT_NOT_FOUND', 'Declared artifact path cannot be empty.')
   }
 
-  const candidates: { candidatePath: string; sourceKind: 'sandbox' | 'shared' }[] = []
+  const sharedSymlinkPath = join(options.winnerWorkspaceReal, SHARED_SYMLINK_NAME)
+  const candidates: {
+    readonly candidatePath: string
+    readonly sourceKind: 'sandbox' | 'shared'
+    readonly viaSharedSymlink: boolean
+  }[] = []
 
   if (isAbsolute(trimmed)) {
-    const resolvedAbs = resolve(trimmed)
-    if (isPathWithin(options.winnerWorkspaceReal, resolvedAbs)) {
-      candidates.push({ candidatePath: resolvedAbs, sourceKind: 'sandbox' })
-    } else if (options.sharedDirReal !== null && isPathWithin(options.sharedDirReal, resolvedAbs)) {
-      candidates.push({ candidatePath: resolvedAbs, sourceKind: 'shared' })
+    const canonicalAbs = await canonicalizePath(trimmed)
+    if (isPathWithin(options.winnerWorkspaceReal, canonicalAbs)) {
+      candidates.push({
+        candidatePath: canonicalAbs,
+        sourceKind: 'sandbox',
+        viaSharedSymlink: false,
+      })
+    } else if (
+      options.sharedDirReal !== null &&
+      isPathWithin(options.sharedDirReal, canonicalAbs)
+    ) {
+      candidates.push({
+        candidatePath: canonicalAbs,
+        sourceKind: 'shared',
+        viaSharedSymlink: false,
+      })
     } else {
       throw new WorkspaceError(
         'PATH_TRAVERSAL',
@@ -119,13 +159,22 @@ async function resolveDeclaredArtifact(options: {
         { declaredPath: trimmed },
       )
     }
-    candidates.push({ candidatePath: inSandbox, sourceKind: 'sandbox' })
+    const viaSharedSymlink = isPathWithin(sharedSymlinkPath, inSandbox)
+    candidates.push({
+      candidatePath: inSandbox,
+      sourceKind: 'sandbox',
+      viaSharedSymlink,
+    })
 
     if (options.sharedDirReal !== null) {
       const normalizedSharedPrefix = trimmed.replace(/^shared[/\\]/, '')
       const inShared = resolve(options.sharedDirReal, normalizedSharedPrefix)
       if (isPathWithin(options.sharedDirReal, inShared)) {
-        candidates.push({ candidatePath: inShared, sourceKind: 'shared' })
+        candidates.push({
+          candidatePath: inShared,
+          sourceKind: 'shared',
+          viaSharedSymlink: false,
+        })
       }
     }
   }
@@ -134,10 +183,39 @@ async function resolveDeclaredArtifact(options: {
     if (!(await pathExists(candidate.candidatePath))) {
       continue
     }
-    const realSource = await realpath(candidate.candidatePath)
-    const allowedRoot =
-      candidate.sourceKind === 'sandbox' ? options.winnerWorkspaceReal : options.sharedDirReal
-    if (allowedRoot === null || !isPathWithin(allowedRoot, realSource)) {
+
+    let realSource: string
+    try {
+      realSource = await realpath(candidate.candidatePath)
+    } catch {
+      continue
+    }
+
+    let resolvedKind: 'sandbox' | 'shared'
+    let allowedRoot: string
+
+    if (candidate.sourceKind === 'sandbox') {
+      if (isPathWithin(options.winnerWorkspaceReal, realSource)) {
+        resolvedKind = 'sandbox'
+        allowedRoot = options.winnerWorkspaceReal
+      } else if (
+        candidate.viaSharedSymlink &&
+        options.sharedDirReal !== null &&
+        isPathWithin(options.sharedDirReal, realSource)
+      ) {
+        resolvedKind = 'shared'
+        allowedRoot = options.sharedDirReal
+      } else {
+        throw new WorkspaceError(
+          'PATH_TRAVERSAL',
+          `Declared artifact "${trimmed}" follows a symlink outside the allowed workspace boundary.`,
+          { declaredPath: trimmed, resolvedPath: realSource },
+        )
+      }
+    } else if (options.sharedDirReal !== null && isPathWithin(options.sharedDirReal, realSource)) {
+      resolvedKind = 'shared'
+      allowedRoot = options.sharedDirReal
+    } else {
       throw new WorkspaceError(
         'PATH_TRAVERSAL',
         `Declared artifact "${trimmed}" follows a symlink outside the allowed workspace boundary.`,
@@ -148,14 +226,13 @@ async function resolveDeclaredArtifact(options: {
     const relFromRoot = relative(allowedRoot, realSource)
     if (relFromRoot.length === 0) {
       throw new WorkspaceError(
-        'INVALID_ID',
+        'INVALID_ARTIFACT_PATH',
         `Declared artifact "${trimmed}" must reference a file or subdirectory, not the workspace root itself.`,
         { declaredPath: trimmed },
       )
     }
 
-    const relativeDestPath =
-      candidate.sourceKind === 'shared' ? join('shared', relFromRoot) : relFromRoot
+    const relativeDestPath = resolvedKind === 'shared' ? join('shared', relFromRoot) : relFromRoot
     const expanded = await expandArtifactFiles(realSource, relativeDestPath)
 
     return {
@@ -163,6 +240,7 @@ async function resolveDeclaredArtifact(options: {
       sourcePath: realSource,
       relativeDestPath,
       isDirectory: expanded.isDirectory,
+      directories: expanded.directories,
       files: expanded.files,
     }
   }
@@ -208,6 +286,17 @@ export async function promoteRepoResult(options: RepoPromoteOptions): Promise<Re
 
   const exportedReportPath =
     options.outputDir !== undefined ? join(resolve(options.outputDir), REPORT_FILENAME) : null
+  if (options.outputDir !== undefined) {
+    const resolvedOutputDir = resolve(options.outputDir)
+    const outputDirConflict = await findNonDirectoryConflict(resolvedOutputDir)
+    if (outputDirConflict !== null) {
+      throw new WorkspaceError(
+        'FILE_EXISTS',
+        `Cannot export report into ${resolvedOutputDir}: ${outputDirConflict} already exists as a non-directory.`,
+        { outputDir: resolvedOutputDir, conflictingPath: outputDirConflict },
+      )
+    }
+  }
   if (exportedReportPath !== null && (await pathExists(exportedReportPath))) {
     throw new WorkspaceError(
       'FILE_EXISTS',
@@ -373,16 +462,27 @@ export async function promoteNonRepoResult(
   }
 
   // Atomic pre-flight collision check: never overwrite any existing file in outputDir,
-  // and reject duplicate destination paths across artifacts / SPRAWL_REPORT.md.
+  // validate intermediate ancestor directories against file-vs-dir collisions, and reject
+  // duplicate or conflicting destination paths across artifacts / SPRAWL_REPORT.md.
   const reportDestination = join(outputDir, REPORT_FILENAME)
-  const plannedDestinations = new Set<string>([reportDestination])
-  const collidingPaths: string[] = []
-
-  if (await pathExists(reportDestination)) {
-    collidingPaths.push(reportDestination)
-  }
+  const plannedFiles = new Set<string>([reportDestination])
+  const plannedDirs = new Set<string>()
+  const collidingPaths = new Set<string>()
 
   for (const plan of plans) {
+    for (const dirRel of plan.directories) {
+      const destDir = resolve(outputDir, dirRel)
+      if (!isPathWithin(outputDir, destDir)) {
+        throw new WorkspaceError(
+          'PATH_TRAVERSAL',
+          `Export destination "${destDir}" escapes target output directory "${outputDir}".`,
+          { outputDir, destDir },
+        )
+      }
+      plannedDirs.add(destDir)
+      addAncestorsWithin(outputDir, destDir, plannedDirs)
+    }
+
     for (const file of plan.files) {
       const destFile = resolve(outputDir, file.relativeFile)
       if (!isPathWithin(outputDir, destFile)) {
@@ -392,25 +492,52 @@ export async function promoteNonRepoResult(
           { outputDir, destFile },
         )
       }
-      if (plannedDestinations.has(destFile)) {
+      if (plannedFiles.has(destFile)) {
         throw new WorkspaceError(
           'FILE_EXISTS',
           `Multiple exported files map to the same destination path: ${destFile}`,
           { destinationPath: destFile },
         )
       }
-      plannedDestinations.add(destFile)
-      if (await pathExists(destFile)) {
-        collidingPaths.push(destFile)
-      }
+      plannedFiles.add(destFile)
+      addAncestorsWithin(outputDir, destFile, plannedDirs)
     }
   }
 
-  if (collidingPaths.length > 0) {
+  for (const destFile of plannedFiles) {
+    if (plannedDirs.has(destFile)) {
+      throw new WorkspaceError(
+        'FILE_EXISTS',
+        `Conflicting export paths: ${destFile} is planned as both a file and a directory.`,
+        { destinationPath: destFile },
+      )
+    }
+  }
+
+  const outputDirConflict = await findNonDirectoryConflict(outputDir)
+  if (outputDirConflict !== null) {
+    collidingPaths.add(outputDirConflict)
+  }
+
+  for (const destDir of plannedDirs) {
+    const conflict = await findNonDirectoryConflict(destDir)
+    if (conflict !== null) {
+      collidingPaths.add(conflict)
+    }
+  }
+
+  for (const destFile of plannedFiles) {
+    if (await pathExists(destFile)) {
+      collidingPaths.add(destFile)
+    }
+  }
+
+  if (collidingPaths.size > 0) {
+    const sortedCollisions = [...collidingPaths].toSorted((a, b) => a.localeCompare(b))
     throw new WorkspaceError(
       'FILE_EXISTS',
-      `Refusing to overwrite ${String(collidingPaths.length)} existing file(s) in ${outputDir}: ${collidingPaths.join(', ')}`,
-      { outputDir, collidingPaths },
+      `Refusing to overwrite ${String(sortedCollisions.length)} existing path(s) in ${outputDir}: ${sortedCollisions.join(', ')}`,
+      { outputDir, collidingPaths: sortedCollisions },
     )
   }
 
@@ -419,6 +546,10 @@ export async function promoteNonRepoResult(
 
   const exportedArtifacts: ExportedArtifact[] = []
   for (const plan of plans) {
+    for (const dirRel of plan.directories) {
+      await mkdir(join(outputDir, dirRel), { recursive: true })
+      await mkdir(join(dirs.resultDir, 'artifacts', dirRel), { recursive: true })
+    }
     for (const file of plan.files) {
       const destFile = join(outputDir, file.relativeFile)
       const resultCopy = join(dirs.resultDir, 'artifacts', file.relativeFile)
