@@ -175,7 +175,7 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
     })
 
     for (const color of ['truecolor', '256color', 'none'] as const) {
-      for (const width of [60, 90, 140]) {
+      for (const width of [60, 90, 100, 140]) {
         const terminal = new VirtualTerminal({ columns: width, rows: 28 })
         const app = new ExposureRecordTui({
           state,
@@ -219,6 +219,12 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
           // Split layout shows both tree and inspector simultaneously
           expect(plain).toContain('a1.2')
           expect(plain).toContain('RECORD #p4')
+          if (width < 110) {
+            expect(plain).toContain('[1] Chan')
+            expect(plain).toContain('[2] Find')
+            expect(plain).toContain('[3] Dead')
+            expect(plain).toContain('[4] Log')
+          }
         } else {
           // Narrow layout defaults to [0] Tree pane with 0-4 pane switcher
           expect(plain).toContain('[0] Tree')
@@ -388,8 +394,8 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
       }),
     )
     plain = app.renderFrame(140, 28).join('\n')
-    expect(plain).toContain('╳╳')
-    expect(plain).toContain('STALL → SPAWNING N=3')
+    expect(plain).toContain('░░')
+    expect(plain).toContain('╳╳ STALL → SPAWNING N=3')
     expect(plain).toContain('··')
 
     // 5. Caps Reached ([CAP] + disabled x hotkey)
@@ -453,7 +459,8 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
     const gateExpanded: string[] = []
     const quits: string[] = []
 
-    const state = createRunningState({
+    const runningState = createRunningState()
+    const pausedGateState = createRunningState({
       status: 'paused_human',
       pendingGate: {
         proposalId: 'p4',
@@ -463,12 +470,18 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
         deltaLabel: '+33.6%',
         criticVerdict: 'approved',
         criticNotes: 'Verified clean.',
-        diffStats: { filesChanged: 2, insertions: 84, deletions: 12 },
+        diffStats: {
+          filesChanged: 6,
+          insertions: 284,
+          deletions: 32,
+          files: ['src/a.ts', 'src/b.ts', 'src/c.ts', 'src/d.ts', 'src/e.ts', 'src/f.ts'],
+        },
+        keyFindings: ['Finding 1', 'Finding 2', 'Finding 3', 'Finding 4'],
       },
     })
 
     const app = new ExposureRecordTui({
-      state,
+      state: runningState,
       terminal,
       themeOptions: { color: 'truecolor' },
       actions: {
@@ -517,7 +530,7 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
     terminal.sendInput('x')
     expect(expanded).toEqual(['a1.2'])
 
-    // Docked Steer Input: s -> Tab -> type -> Enter
+    // Docked Steer Input while running: s -> Tab -> type -> Enter routes to onSteer
     terminal.sendInput('s')
     expect(app.isSteerOpen()).toBe(true)
     terminal.sendInput('\t')
@@ -538,9 +551,28 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
     expect(app.isPruneConfirmOpen()).toBe(false)
     expect(pruned).toEqual([{ id: 'a1', count: 3 }])
 
-    // Human Gate overlay: a -> s transitions to gate steer -> Enter calls onSteerGate
+    // Transition into paused_human with pendingGate
+    app.updateState(pausedGateState)
+
+    // Urgency Band direct s hotkey routes to onSteerGate(pendingGate.proposalId)
+    terminal.sendInput('s')
+    expect(app.isSteerOpen()).toBe(true)
+    for (const ch of 'verify memory ceiling') {
+      terminal.sendInput(ch)
+    }
+    terminal.sendInput('\r')
+    expect(gateSteered).toEqual([{ id: 'p4', feedback: 'verify memory ceiling' }])
+
+    // Human Gate overlay on short 20-row terminal still keeps [a]/[s]/[e]/[Esc] visible
+    terminal.resize(100, 20)
     terminal.sendInput('a')
     expect(app.isGateOverlayOpen()).toBe(true)
+    app.tui.renderNow()
+    const overlayScreen = app.tui.getScreenLines().map(stripTerminalSequences).join('\n')
+    expect(overlayScreen).toContain('Accept & Promote')
+    expect(overlayScreen).toContain('[Esc] Back')
+
+    // Overlay s transitions to gate steer -> Enter calls onSteerGate
     terminal.sendInput('s')
     expect(app.isGateOverlayOpen()).toBe(false)
     expect(app.isSteerOpen()).toBe(true)
@@ -548,7 +580,10 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
       terminal.sendInput(ch)
     }
     terminal.sendInput('\r')
-    expect(gateSteered).toEqual([{ id: 'p4', feedback: 'add fp8 guard' }])
+    expect(gateSteered).toEqual([
+      { id: 'p4', feedback: 'verify memory ceiling' },
+      { id: 'p4', feedback: 'add fp8 guard' },
+    ])
 
     // Reopen gate -> toggle b -> accept a
     terminal.sendInput('a')

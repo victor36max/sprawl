@@ -210,4 +210,69 @@ describe('InspectorPane', () => {
     expect(streamOut).toContain('SIGKILL (exit 137)')
     expect(pane.tabBar.render(60)[0]).toContain('[0] Tree')
   })
+
+  it('uses compact tab labels across the full Medium breakpoint (80-109 cols) without truncating [4] Log', () => {
+    const theme = createExposureTheme({ color: 'none' })
+    const state = makeInspectorState()
+    const pane = new InspectorPane(
+      state,
+      state.agents[0],
+      'findings',
+      { channel: 2, findings: 5, deadEnds: 3, stream: 4 },
+      theme,
+      { onSelectPane: () => {} },
+      false,
+    )
+
+    // Medium terminal widths 80, 95, 100, 109 give right-pane widths 45, 60, 65, 74
+    for (const rightPaneWidth of [45, 60, 65, 74]) {
+      const tabLines = pane.tabBar.render(rightPaneWidth)
+      const tabRow = tabLines[0] ?? ''
+      expect(visibleWidth(tabRow)).toBeLessThanOrEqual(rightPaneWidth)
+      expect(tabRow).toContain('[1] Chan·2')
+      expect(tabRow).toContain('[2] Find·5')
+      expect(tabRow).toContain('[3] Dead·3')
+      expect(tabRow).toContain('[4] Log·4')
+
+      const col4 = tabRow.indexOf('[4]')
+      expect(col4).toBeGreaterThan(0)
+      expect(pane.tabBar.getTabAtColumn(col4 + 1)).toBe('stream')
+    }
+  })
+
+  it('never exceeds width on tiny widths across all inspector views', () => {
+    const theme = createExposureTheme({ color: 'truecolor' })
+    const populatedState = makeInspectorState()
+    const emptyState = makeInspectorState({
+      channelMessages: [],
+      findings: [],
+      deadEnds: [],
+      streamEntries: [],
+    })
+
+    for (const state of [populatedState, emptyState]) {
+      const pane = new InspectorPane(
+        state,
+        state.agents[0],
+        'channel',
+        { channel: 1, findings: 2, deadEnds: 3, stream: 4 },
+        theme,
+        { onSelectPane: () => {} },
+        false,
+      )
+      for (const width of [1, 4, 8, 11]) {
+        for (const view of [
+          pane.tabBar,
+          pane.channelView,
+          pane.findingsView,
+          pane.deadEndsView,
+          pane.streamView,
+        ]) {
+          for (const line of view.render(width)) {
+            expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+          }
+        }
+      }
+    }
+  })
 })

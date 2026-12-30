@@ -9,7 +9,6 @@ import {
   rgbColor,
   styleText,
   styleTextWithAnsi,
-  stripTerminalSequences,
   type TerminalColorMode,
   type TextAttributes,
   truncateToWidth,
@@ -102,6 +101,57 @@ function cacheRgbColor(raw: string): Color {
   return rgbColor(r, g, b)
 }
 
+function ansiSequenceLength(str: string, pos: number): number {
+  if (pos >= str.length || str.charCodeAt(pos) !== 0x1b) {
+    return 0
+  }
+  const next = str.charCodeAt(pos + 1)
+  if (next === 0x5b) {
+    for (let j = pos + 2; j < str.length; j++) {
+      const c = str.charCodeAt(j)
+      if (c >= 0x40 && c <= 0x7e) {
+        return j + 1 - pos
+      }
+    }
+    return 0
+  }
+  if (next === 0x5d || next === 0x5f) {
+    for (let j = pos + 2; j < str.length; j++) {
+      const c = str.charCodeAt(j)
+      if (c === 0x07) {
+        return j + 1 - pos
+      }
+      if (c === 0x1b && str.charCodeAt(j + 1) === 0x5c) {
+        return j + 2 - pos
+      }
+    }
+    return 0
+  }
+  return 0
+}
+
+function stripNonApcSequences(str: string): string {
+  if (!str.includes('\u001b')) {
+    return str
+  }
+  let result = ''
+  let i = 0
+  while (i < str.length) {
+    const length = ansiSequenceLength(str, i)
+    if (length > 0) {
+      // Preserve APC sequences (ESC _) such as pi-tui CURSOR_MARKER and fake-cursor markers.
+      if (str.charCodeAt(i + 1) === 0x5f) {
+        result += str.slice(i, i + length)
+      }
+      i += length
+      continue
+    }
+    result += str[i] ?? ''
+    i += 1
+  }
+  return result
+}
+
 export interface ExposureTheme {
   readonly mode: ExposureColorMode
   readonly isNoColor: boolean
@@ -191,7 +241,7 @@ export function createExposureTheme(options: ExposureThemeOptions = {}): Exposur
     const safeWidth = Math.max(1, Math.floor(width))
     const fitted = truncateToWidth(content, safeWidth, '…', true)
     if (isNoColor) {
-      return stripTerminalSequences(fitted)
+      return stripNonApcSequences(fitted)
     }
     if (!bgToken) {
       return fitted

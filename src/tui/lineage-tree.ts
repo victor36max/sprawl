@@ -101,9 +101,9 @@ export class LineageTreeRowsComponent implements Component {
       const spawnText =
         agent.stallSpawnCount !== undefined
           ? compact
-            ? `STALL→N=${String(agent.stallSpawnCount)}`
-            : `STALL → SPAWNING N=${String(agent.stallSpawnCount)}`
-          : 'STALL'
+            ? `╳╳ STALL→N=${String(agent.stallSpawnCount)}`
+            : `╳╳ STALL → SPAWNING N=${String(agent.stallSpawnCount)}`
+          : '╳╳ STALL'
       return theme.style(spawnText, 'FILTRATION', undefined, { bold: true })
     }
 

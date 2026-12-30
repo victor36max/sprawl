@@ -1,4 +1,10 @@
-import { colorToRgb, stripTerminalSequences, visibleWidth } from '@earendil-works/pi-tui'
+import {
+  colorToRgb,
+  CURSOR_MARKER,
+  renderFakeCursor,
+  stripTerminalSequences,
+  visibleWidth,
+} from '@earendil-works/pi-tui'
 import { describe, expect, it } from 'vitest'
 import {
   createExposureTheme,
@@ -75,6 +81,15 @@ describe('Exposure Record theme', () => {
       leading: '▓▓',
       conflict: '╳╳',
     })
+
+    // paintLine in NO_COLOR strips SGR/OSC sequences while preserving APC cursor markers
+    const withMarkers = `\u001b[38;2;224;60;145m▸ \u001b[0m${CURSOR_MARKER}${renderFakeCursor('a')}bc\u001b]8;;https://example.com\u0007`
+    const painted = theme.paintLine(withMarkers, 12, 'Z4')
+    expect(painted).not.toContain('\u001b[')
+    expect(painted).not.toContain('\u001b]')
+    expect(painted).toContain(CURSOR_MARKER)
+    expect(painted).toContain(renderFakeCursor('a'))
+    expect(visibleWidth(painted)).toBeLessThanOrEqual(12)
   })
 
   it('keeps painted and aligned lines strictly within width', () => {

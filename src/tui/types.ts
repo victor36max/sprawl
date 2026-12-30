@@ -181,11 +181,11 @@ export function resolveViewportBreakpoint(width: number): ViewportBreakpoint {
 }
 
 export function resolveHatchState(agent: AgentNodeView): HatchState {
-  if (agent.isStalled) {
-    return 'conflict'
-  }
   if (agent.status === 'pruned' || agent.status === 'failed' || agent.status === 'cancelled') {
     return 'conflict'
+  }
+  if (agent.isStalled) {
+    return agent.status === 'sleeping' ? 'sleeping' : 'conflict'
   }
   if (agent.isLeading || agent.status === 'completed') {
     return 'leading'
@@ -258,6 +258,29 @@ export function buildTreeRows(agents: readonly AgentNodeView[]): FlattenedTreeRo
     }
   }
 
+  const descendantCountMemo = new Map<string, number>()
+  const countDescendants = (agentId: string, active: Set<string>): number => {
+    const cached = descendantCountMemo.get(agentId)
+    if (cached !== undefined) {
+      return cached
+    }
+    const children = childrenByParent.get(agentId)
+    if (!children || children.length === 0) {
+      descendantCountMemo.set(agentId, 0)
+      return 0
+    }
+    active.add(agentId)
+    let total = 0
+    for (const child of children) {
+      if (!active.has(child.id)) {
+        total += 1 + countDescendants(child.id, active)
+      }
+    }
+    active.delete(agentId)
+    descendantCountMemo.set(agentId, total)
+    return total
+  }
+
   const rows: FlattenedTreeRow[] = []
   const visited = new Set<string>()
 
@@ -284,7 +307,7 @@ export function buildTreeRows(agents: readonly AgentNodeView[]): FlattenedTreeRo
         hatchState,
         isDimmed,
         isStruck,
-        descendantCount: getDescendantCount(agents, agent.id),
+        descendantCount: countDescendants(agent.id, new Set<string>()),
       })
 
       const children = childrenByParent.get(agent.id)
@@ -356,7 +379,7 @@ export function canExpandAgent(state: ExposureState, agent: AgentNodeView | unde
   if (state.status === 'completed' || state.status === 'failed' || state.status === 'cancelled') {
     return false
   }
-  if (isCapsReached(state)) {
+  if (state.capsReached === true) {
     return false
   }
   if (agent.depth + 1 > state.maxDepth) {

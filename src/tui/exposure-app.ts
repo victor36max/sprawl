@@ -4,16 +4,18 @@ import {
   HStack,
   Key,
   matchesKey,
-  MouseRegion,
   type OverlayHandle,
   ProcessTerminal,
   type Terminal,
   TuiAltScreen,
-  type TuiMouseEvent,
-  type TuiMouseEventResult,
   VStack,
 } from '@earendil-works/pi-tui'
-import { InspectorPane, InspectorTabBarComponent, type InspectorUnreadCounts } from './inspector'
+import {
+  createClickableTabBar,
+  InspectorPane,
+  InspectorTabBarComponent,
+  type InspectorUnreadCounts,
+} from './inspector'
 import { LineageTreePane } from './lineage-tree'
 import {
   BottomActionRailComponent,
@@ -123,6 +125,7 @@ export class ExposureRecordTui {
 
   private gateOverlayHandle: OverlayHandle | undefined
   private gateOverlayComponent: HumanGateOverlayComponent | undefined
+  private overrideViewportHeight: number | undefined
   private removeInputListener: (() => void) | undefined
   private started = false
   private stopped = false
@@ -165,9 +168,12 @@ export class ExposureRecordTui {
 
     this.topStrip = new TopZoneStripComponent(this.state, this.theme)
     this.urgencyBand = new UrgencyBandComponent(this.state, this.theme)
-    this.divider = new VerticalDividerComponent(this.theme, () =>
-      Math.max(5, this.terminal.rows - (this.urgencyBand.isActive() ? 3 : 2)),
-    )
+    this.divider = new VerticalDividerComponent(this.theme, () => {
+      const totalRows = this.overrideViewportHeight ?? this.terminal.rows
+      const chromeRows =
+        2 + (this.urgencyBand.isActive() ? 1 : 0) + (this.steerDock.isOpen() ? 3 : 0)
+      return Math.max(5, totalRows - chromeRows)
+    })
 
     this.treePane = new LineageTreePane(this.state, this.selectedAgentId, this.theme, {
       onSelectAgent: (agentId) => {
@@ -204,25 +210,15 @@ export class ExposureRecordTui {
     )
 
     this.narrowTreeTabBar = new InspectorTabBarComponent('tree', unread, this.theme, true)
-    const clickableNarrowTreeTabBar = new MouseRegion(
-      this.narrowTreeTabBar,
-      (event: TuiMouseEvent): TuiMouseEventResult | undefined => {
-        if (event.type !== 'click' || event.button !== 'left' || event.y !== 0) {
-          return undefined
-        }
-        const clicked = this.narrowTreeTabBar.getTabAtColumn(event.x)
-        if (!clicked) {
-          return undefined
-        }
-        this.selectPane(clicked)
-        return { handled: true, render: true }
-      },
-    )
+    const clickableNarrowTreeTabBar = createClickableTabBar(this.narrowTreeTabBar, (pane) => {
+      this.selectPane(pane)
+    })
 
     this.steerDock = new SteerDockComponent(this.theme, {
       onSubmit: (target: SteerTarget, message: string) => {
         const gateProposalId = this.pendingGateSteerProposalId
         this.pendingGateSteerProposalId = undefined
+        this.divider.invalidate()
         this.restoreNavFocus()
         if (gateProposalId) {
           invokeCallback(this.actions.onSteerGate?.(gateProposalId, message))
@@ -233,6 +229,7 @@ export class ExposureRecordTui {
       },
       onCancel: () => {
         this.pendingGateSteerProposalId = undefined
+        this.divider.invalidate()
         this.restoreNavFocus()
         this.tui.requestRender()
       },
@@ -520,6 +517,7 @@ export class ExposureRecordTui {
     this.pruneConfirmBar.close()
     this.pendingGateSteerProposalId = gateProposalId
     this.steerDock.openFor(this.selectedAgentId, scope)
+    this.divider.invalidate()
     this.tui.setFocus(this.steerDock)
     if (this.started) {
       this.tui.requestRender()
@@ -580,6 +578,7 @@ export class ExposureRecordTui {
           this.tui.requestRender()
         },
       },
+      () => Math.max(1, Math.floor((this.terminal.rows * 80) / 100)),
     )
 
     this.gateOverlayHandle = this.tui.showOverlay(this.gateOverlayComponent, {
@@ -616,12 +615,19 @@ export class ExposureRecordTui {
     }
     const tempTerminal = new VirtualTerminal({ columns: safeWidth, rows: safeHeight })
     const tempTui = new TuiAltScreen(tempTerminal, false, undefined, { mouse: false })
-    tempTui.setLayoutRoot(this.layoutRoot)
-    tempTui.start()
-    tempTui.renderNow()
-    const lines = tempTui.getScreenLines()
-    tempTui.stop({ preserveScreen: true })
-    return lines
+    this.overrideViewportHeight = safeHeight
+    this.divider.invalidate()
+    try {
+      tempTui.setLayoutRoot(this.layoutRoot)
+      tempTui.start()
+      tempTui.renderNow()
+      const lines = tempTui.getScreenLines()
+      tempTui.stop({ preserveScreen: true })
+      return lines
+    } finally {
+      this.overrideViewportHeight = undefined
+      this.divider.invalidate()
+    }
   }
 
   private restoreNavFocus(): void {
@@ -728,9 +734,16 @@ export class ExposureRecordTui {
       case '4':
         this.selectPane('stream')
         return
-      case 's':
-        this.openSteer('global')
+      case 's': {
+        const gate = this.state.status === 'paused_human' ? this.state.pendingGate : undefined
+        if (gate) {
+          this.selectAgent(gate.agentId)
+          this.openSteer('agent', gate.proposalId)
+        } else {
+          this.openSteer('global')
+        }
         return
+      }
       case 'p':
         this.openPruneConfirm()
         return

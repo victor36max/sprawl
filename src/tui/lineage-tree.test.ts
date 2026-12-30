@@ -152,4 +152,50 @@ describe('LineageTreePane', () => {
     expect(lines[0]).toContain('··')
     expect(lines[0]).toContain('Booting')
   })
+
+  it('keeps sleeping hatch ░░ on stalled parent while surfacing ╳╳ STALL → SPAWNING N=3 in gutter with queued ·· children', () => {
+    const theme = createExposureTheme({ color: 'none' })
+    const stallState: ExposureState = {
+      ...makeTreeState(),
+      agents: [
+        {
+          id: 'a1',
+          parentId: null,
+          depth: 0,
+          hypothesis: 'Stalled root',
+          harness: 'agy',
+          status: 'sleeping',
+          isStalled: true,
+          stallSpawnCount: 3,
+          ageLabel: '25m',
+        },
+        {
+          id: 'a1.1',
+          parentId: 'a1',
+          depth: 1,
+          hypothesis: 'Child 1',
+          harness: 'pi',
+          status: 'queued',
+          ageLabel: '0m',
+        },
+      ],
+    }
+    const pane = new LineageTreePane(stallState, 'a1', theme, { onSelectAgent: () => {} })
+
+    const wideRows = pane.list.render(54)
+    expect(wideRows[0]).toContain('░░')
+    expect(wideRows[0]).toContain('╳╳ STALL → SPAWNING N=3')
+    expect(wideRows[1]).toContain('··')
+
+    const compactRows = pane.list.render(34)
+    expect(compactRows[0]).toContain('░░')
+    expect(compactRows[0]).toContain('╳╳ STALL→N=3')
+    expect(visibleWidth(compactRows[0] ?? '')).toBeLessThanOrEqual(34)
+
+    for (const width of [1, 5, 8]) {
+      for (const line of [...pane.header.render(width), ...pane.list.render(width)]) {
+        expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+      }
+    }
+  })
 })

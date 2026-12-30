@@ -1,5 +1,4 @@
 import {
-  Box,
   type Component,
   Markdown,
   MouseRegion,
@@ -149,9 +148,31 @@ export class InspectorTabBarComponent implements Component {
       return this.cachedLines
     }
 
-    const compact = this.isNarrowBar || safeWidth < 60
-    const gap = this.isNarrowBar ? 1 : compact ? 2 : 3
     const specs = this.buildSpecs()
+    let wideTotalWidth = 1
+    let compactTotalWidth = 1
+    for (let index = 0; index < specs.length; index++) {
+      const spec = specs[index]
+      if (!spec) {
+        continue
+      }
+      if (index > 0) {
+        wideTotalWidth += 3
+        compactTotalWidth += 2
+      }
+      const wideCount = spec.count !== undefined && spec.count > 0 ? ` (${String(spec.count)})` : ''
+      const compactCount =
+        spec.count !== undefined && spec.count > 0 ? `·${String(spec.count)}` : ''
+      wideTotalWidth += visibleWidth(`[${spec.key}] ${spec.wideLabel}${wideCount}`)
+      compactTotalWidth += visibleWidth(
+        `[${spec.key}] ${this.isNarrowBar ? spec.narrowLabel : spec.mediumLabel}${compactCount}`,
+      )
+    }
+
+    // Medium breakpoint (80–109 cols) allocates 45–74 cols to the right inspector, so < 75 uses
+    // compact tab labels; also fall back to compact whenever wide labels exceed safeWidth.
+    const compact = this.isNarrowBar || safeWidth < 75 || wideTotalWidth > safeWidth
+    const gap = this.isNarrowBar ? 1 : compact ? (compactTotalWidth > safeWidth ? 1 : 2) : 3
     const { theme } = this
 
     const spans: TabSpan[] = []
@@ -229,15 +250,17 @@ function renderSheetLines(
   width: number,
   theme: ExposureTheme,
 ): string[] {
-  const safeWidth = Math.max(12, Math.floor(width))
+  const safeWidth = Math.max(1, Math.floor(width))
   const isHighlighted = message.highlighted === true
   const surfaceBg = isHighlighted ? 'FILTRATION_SHEET_BG' : 'Z4'
   const borderGlyph = isHighlighted
     ? theme.style('▎', 'FILTRATION', undefined, { bold: true })
     : theme.style('│', 'Z6')
 
-  // Clear-zone prose rule: 1-col border + 1-col pad left + 1-col pad right, body capped at 72ch
-  const innerWidth = Math.max(8, safeWidth - 4)
+  // Clear-zone prose rule: 1-col outer margin + 1-col border + 1-col inner pad, body capped at 72ch
+  const framed = safeWidth >= 5
+  const sheetWidth = framed ? safeWidth - 2 : safeWidth
+  const innerWidth = framed ? Math.max(1, sheetWidth - 2) : safeWidth
   const proseWidth = Math.min(PROSE_MAX_MEASURE, innerWidth)
 
   const badgeText = message.badge ?? (message.isConflict ? 'CONFLICT ╳╳' : 'NOTE')
@@ -271,23 +294,21 @@ function renderSheetLines(
     contentLines.push(theme.paintLine(bodyLine, innerWidth, surfaceBg))
   }
 
-  // Wrap inside a pi-tui Box on cleared reading field (Z3) with 1-cell border margin
-  const sheetLines: string[] = []
-  const topPad = theme.paintLine(`${borderGlyph} `, safeWidth - 2, surfaceBg)
-  const framedRows = contentLines.map((row) =>
-    theme.paintLine(`${borderGlyph} ${row}`, safeWidth - 2, surfaceBg),
-  )
+  if (!framed) {
+    return [...contentLines, theme.paintLine('', safeWidth, 'Z3')]
+  }
 
-  const box = new Box(1, 0, theme.bgFill('Z3'))
-  const sheetBlock: Component = {
-    render: () => [topPad, ...framedRows, topPad],
-    invalidate: () => {},
-  }
-  box.addChild(sheetBlock)
-  for (const line of box.render(safeWidth)) {
-    sheetLines.push(theme.paintLine(line, safeWidth, 'Z3'))
-  }
-  sheetLines.push(theme.paintLine('', safeWidth, 'Z3'))
+  // Frame sheet on cleared reading field (Z3) with 1-cell horizontal margins
+  const topPad = theme.paintLine(`${borderGlyph} `, sheetWidth, surfaceBg)
+  const framedRows = contentLines.map((row) =>
+    theme.paintLine(`${borderGlyph} ${row}`, sheetWidth, surfaceBg),
+  )
+  const sheetLines: string[] = [
+    theme.paintLine(` ${topPad}`, safeWidth, 'Z3'),
+    ...framedRows.map((row) => theme.paintLine(` ${row}`, safeWidth, 'Z3')),
+    theme.paintLine(` ${topPad}`, safeWidth, 'Z3'),
+    theme.paintLine('', safeWidth, 'Z3'),
+  ]
   return sheetLines
 }
 
@@ -297,15 +318,20 @@ function renderEmptySheet(
   width: number,
   theme: ExposureTheme,
 ): string[] {
-  const safeWidth = Math.max(12, Math.floor(width))
-  const innerWidth = Math.max(8, safeWidth - 4)
+  const safeWidth = Math.max(1, Math.floor(width))
+  const indent = safeWidth >= 5 ? '  ' : ''
+  const innerWidth = Math.max(1, safeWidth - indent.length * 2)
   const proseWidth = Math.min(PROSE_MAX_MEASURE, innerWidth)
   const lines: string[] = [
     theme.paintLine('', safeWidth, 'Z3'),
-    theme.paintLine(`  ${theme.style(heading, 'Z10', undefined, { bold: true })}`, safeWidth, 'Z3'),
+    theme.paintLine(
+      `${indent}${theme.style(heading, 'Z10', undefined, { bold: true })}`,
+      safeWidth,
+      'Z3',
+    ),
   ]
   for (const wrapped of wrapTextWithAnsi(theme.style(guidance, 'Z8'), proseWidth)) {
-    lines.push(theme.paintLine(`  ${wrapped}`, safeWidth, 'Z3'))
+    lines.push(theme.paintLine(`${indent}${wrapped}`, safeWidth, 'Z3'))
   }
   lines.push(theme.paintLine('', safeWidth, 'Z3'))
   return lines
@@ -599,7 +625,8 @@ export class StreamInspectorView implements Component {
         ),
       )
     } else {
-      const textWidth = Math.max(8, safeWidth - 2)
+      const textWidth = Math.max(1, safeWidth - (safeWidth >= 3 ? 2 : 0))
+      const padLeft = safeWidth >= 3 ? ' ' : ''
       for (const entry of filtered) {
         const tag =
           entry.kind === 'error'
@@ -613,7 +640,7 @@ export class StreamInspectorView implements Component {
         const body =
           entry.kind === 'error' ? theme.style(entry.text, 'Z10') : theme.style(entry.text, 'Z9')
         for (const wrapped of wrapTextWithAnsi(`${prefix}${body}`, textWidth)) {
-          lines.push(theme.paintLine(` ${wrapped}`, safeWidth, 'Z3'))
+          lines.push(theme.paintLine(`${padLeft}${wrapped}`, safeWidth, 'Z3'))
         }
       }
       lines.push(theme.paintLine('', safeWidth, 'Z3'))
@@ -627,6 +654,23 @@ export class StreamInspectorView implements Component {
 
 export interface InspectorPaneCallbacks {
   readonly onSelectPane: (pane: NarrowPane) => void
+}
+
+export function createClickableTabBar(
+  tabBar: InspectorTabBarComponent,
+  onSelectPane: (pane: NarrowPane) => void,
+): MouseRegion {
+  return new MouseRegion(tabBar, (event: TuiMouseEvent): TuiMouseEventResult | undefined => {
+    if (event.type !== 'click' || event.button !== 'left' || event.y !== 0) {
+      return undefined
+    }
+    const clicked = tabBar.getTabAtColumn(event.x)
+    if (!clicked) {
+      return undefined
+    }
+    onSelectPane(clicked)
+    return { handled: true, render: true }
+  })
 }
 
 export class InspectorPane {
@@ -656,20 +700,7 @@ export class InspectorPane {
     this.activeTab = activeTab
     this.tabBar = new InspectorTabBarComponent(activeTab, unread, theme, isNarrowBar)
 
-    const clickableTabs = new MouseRegion(
-      this.tabBar,
-      (event: TuiMouseEvent): TuiMouseEventResult | undefined => {
-        if (event.type !== 'click' || event.button !== 'left' || event.y !== 0) {
-          return undefined
-        }
-        const clicked = this.tabBar.getTabAtColumn(event.x)
-        if (!clicked) {
-          return undefined
-        }
-        callbacks.onSelectPane(clicked)
-        return { handled: true, render: true }
-      },
-    )
+    const clickableTabs = createClickableTabBar(this.tabBar, callbacks.onSelectPane)
 
     this.channelView = new ChannelInspectorView(state, selectedAgent, theme)
     this.findingsView = new FindingsInspectorView(state, theme)

@@ -69,6 +69,7 @@ describe('types helpers', () => {
     expect(resolveHatchState({ ...base, status: 'failed' })).toBe('conflict')
     expect(resolveHatchState({ ...base, status: 'cancelled' })).toBe('conflict')
     expect(resolveHatchState({ ...base, status: 'running', isStalled: true })).toBe('conflict')
+    expect(resolveHatchState({ ...base, status: 'sleeping', isStalled: true })).toBe('sleeping')
   })
 
   it('builds recursive lineage tree prefixes and descendant counts', () => {
@@ -174,6 +175,35 @@ describe('types helpers', () => {
 
     const deepState = makeBaseState({ maxDepth: 1, currentDepth: 0 })
     expect(canExpandAgent(deepState, runningAgent)).toBe(false)
+
+    // Another branch reaching maxDepth must NOT disable x Expand on shallower branches
+    const mixedDepthState = makeBaseState({
+      currentDepth: 3,
+      maxDepth: 3,
+      totalNodes: 10,
+      maxAgents: 20,
+      branchFactor: 3,
+    })
+    expect(isCapsReached(mixedDepthState)).toBe(true)
+    expect(canExpandAgent(mixedDepthState, { ...runningAgent, depth: 0 })).toBe(true)
+    expect(canExpandAgent(mixedDepthState, { ...runningAgent, depth: 1 })).toBe(true)
+    expect(canExpandAgent(mixedDepthState, { ...runningAgent, depth: 3 })).toBe(false)
+
+    // Explicit global capsReached=true disables expansion on all branches
+    expect(
+      canExpandAgent(makeBaseState({ capsReached: true, currentDepth: 1, maxDepth: 3 }), {
+        ...runningAgent,
+        depth: 0,
+      }),
+    ).toBe(false)
+
+    // Exceeding maxAgents with branchFactor disables expansion
+    expect(
+      canExpandAgent(makeBaseState({ totalNodes: 18, maxAgents: 20, branchFactor: 3 }), {
+        ...runningAgent,
+        depth: 0,
+      }),
+    ).toBe(false)
 
     const completedState = makeBaseState({ status: 'completed' })
     expect(canSteerRun(completedState)).toBe(false)
