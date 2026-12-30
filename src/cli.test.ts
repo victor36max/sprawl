@@ -113,14 +113,14 @@ describe('sprawl CLI', () => {
       expect(noHarnessResult.exitCode).toBe(1)
       expect(noHarnessResult.stderr).toContain('No harness profiles configured')
 
-      const resumeResult = runCli(['resume', 'run-42', '--headless'], {
+      const resumeResult = runCli(['resume', 'run-42', '--headless', '--target-score', '98.5'], {
         cwd: projectDir,
         homeDir,
         handlers: {
           resume(command, config) {
             return {
               exitCode: 0,
-              stdout: `resumed:${command.runId}:${String(config.headless)}\n`,
+              stdout: `resumed:${command.runId}:${String(config.headless)}:${String(config.targetScore)}\n`,
               stderr: '',
             }
           },
@@ -128,9 +128,16 @@ describe('sprawl CLI', () => {
       })
       expect(resumeResult).toEqual({
         exitCode: 0,
-        stdout: 'resumed:run-42:true\n',
+        stdout: 'resumed:run-42:true:98.5\n',
         stderr: '',
       })
+
+      const runTargetWithoutVerify = runCli(['run', 'Improve speed', '--target-score', '98.5'], {
+        cwd: projectDir,
+        homeDir,
+      })
+      expect(runTargetWithoutVerify.exitCode).toBe(1)
+      expect(runTargetWithoutVerify.stderr).toContain('--target-score requires --verify')
     } finally {
       rmSync(tempRoot, { recursive: true, force: true })
     }

@@ -4,6 +4,7 @@ export {
   loadRunConfig,
   mergeConfigLayers,
   readConfigFile,
+  validateVerificationConfig,
   type CliConfigOverrides,
   type ConfigSources,
   type LoadRunConfigOptions,

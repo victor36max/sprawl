@@ -69,6 +69,27 @@ export interface LoadRunConfigOptions {
   readonly homeDir?: string
   readonly cli?: CliConfigOverrides
   readonly detectAvailable?: () => readonly AutoDetectHarnessKind[]
+  readonly deferVerifyValidation?: boolean
+}
+
+export function validateVerificationConfig(config: {
+  readonly verify?: string
+  readonly verifyMode: VerifyMode
+  readonly targetScore?: number
+}): void {
+  if (config.targetScore !== undefined && config.verify === undefined) {
+    throw new ConfigError(
+      'INVALID_OPTIONS',
+      '--target-score requires --verify <cmd> with --verify-mode numeric.',
+    )
+  }
+
+  if (config.targetScore !== undefined && config.verifyMode !== 'numeric') {
+    throw new ConfigError(
+      'INVALID_OPTIONS',
+      `--target-score requires --verify-mode numeric (got "${config.verifyMode}").`,
+    )
+  }
 }
 
 function isNodeError(error: unknown): error is NodeJS.ErrnoException {
@@ -131,8 +152,9 @@ export function mergeConfigLayers(layers: {
   readonly user?: ConfigFile
   readonly project?: ConfigFile
   readonly cli?: CliConfigOverrides
+  readonly deferVerifyValidation?: boolean
 }): MergedRunConfig {
-  const { user, project, cli } = layers
+  const { user, project, cli, deferVerifyValidation = false } = layers
 
   const branchFactor =
     cli?.branchFactor ??
@@ -170,18 +192,23 @@ export function mergeConfigLayers(layers: {
   const criticProfile = project?.criticProfile ?? user?.criticProfile
   const profiles = mergeProfileMaps(user, project)
 
-  if (targetScore !== undefined && verify === undefined) {
-    throw new ConfigError(
-      'INVALID_OPTIONS',
-      '--target-score requires --verify <cmd> with --verify-mode numeric.',
-    )
-  }
-
-  if (targetScore !== undefined && verifyMode !== 'numeric') {
-    throw new ConfigError(
-      'INVALID_OPTIONS',
-      `--target-score requires --verify-mode numeric (got "${verifyMode}").`,
-    )
+  if (deferVerifyValidation) {
+    if (
+      cli?.targetScore !== undefined &&
+      cli.verifyMode !== undefined &&
+      cli.verifyMode !== 'numeric'
+    ) {
+      throw new ConfigError(
+        'INVALID_OPTIONS',
+        `--target-score requires --verify-mode numeric (got "${cli.verifyMode}").`,
+      )
+    }
+  } else {
+    validateVerificationConfig({
+      ...(verify !== undefined ? { verify } : {}),
+      verifyMode,
+      ...(targetScore !== undefined ? { targetScore } : {}),
+    })
   }
 
   return {
@@ -220,6 +247,9 @@ export function loadRunConfig(options: LoadRunConfigOptions = {}): ResolvedRunCo
     ...(userConfig !== undefined ? { user: userConfig } : {}),
     ...(projectConfig !== undefined ? { project: projectConfig } : {}),
     ...(options.cli !== undefined ? { cli: options.cli } : {}),
+    ...(options.deferVerifyValidation !== undefined
+      ? { deferVerifyValidation: options.deferVerifyValidation }
+      : {}),
   })
 
   const pool = resolveHarnessPool({

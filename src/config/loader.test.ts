@@ -2,7 +2,12 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { loadRunConfig, mergeConfigLayers, readConfigFile } from '@/config/loader'
+import {
+  loadRunConfig,
+  mergeConfigLayers,
+  readConfigFile,
+  validateVerificationConfig,
+} from '@/config/loader'
 import { ConfigError } from '@/config/schema'
 
 function writeJson(dir: string, relPath: string, data: unknown): string {
@@ -127,7 +132,7 @@ describe('config loading and precedence', () => {
     }
   })
 
-  it('rejects --target-score without --verify or without numeric verify-mode', () => {
+  it('rejects --target-score without --verify or without numeric verify-mode unless deferred for resume', () => {
     expect(() =>
       mergeConfigLayers({
         cli: { targetScore: 50 },
@@ -139,6 +144,27 @@ describe('config loading and precedence', () => {
         cli: { verify: 'bun test', verifyMode: 'pass-fail', targetScore: 50 },
       }),
     ).toThrow(/--target-score requires --verify-mode numeric/)
+
+    const deferred = mergeConfigLayers({
+      cli: { targetScore: 50 },
+      deferVerifyValidation: true,
+    })
+    expect(deferred.targetScore).toBe(50)
+    expect(deferred.verify).toBeUndefined()
+
+    expect(() =>
+      mergeConfigLayers({
+        cli: { targetScore: 50, verifyMode: 'pass-fail' },
+        deferVerifyValidation: true,
+      }),
+    ).toThrow(/--target-score requires --verify-mode numeric/)
+
+    expect(() =>
+      validateVerificationConfig({ verify: 'bun bench', verifyMode: 'numeric', targetScore: 50 }),
+    ).not.toThrow()
+    expect(() => validateVerificationConfig({ verifyMode: 'numeric', targetScore: 50 })).toThrow(
+      /--target-score requires --verify/,
+    )
   })
 
   it('deduplicates config path when cwd equals homeDir', () => {

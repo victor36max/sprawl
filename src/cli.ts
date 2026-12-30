@@ -14,7 +14,7 @@ import {
 import {
   ConfigError,
   loadRunConfig,
-  type AutoDetectHarnessKind,
+  type LoadRunConfigOptions,
   type ResolvedRunConfig,
 } from '@/config'
 
@@ -39,10 +39,7 @@ export interface CliCommandHandlers {
   readonly inspect?: (command: ParsedInspectCommand) => CliResult
 }
 
-export interface RunCliOptions {
-  readonly cwd?: string
-  readonly homeDir?: string
-  readonly detectAvailable?: () => readonly AutoDetectHarnessKind[]
+export interface RunCliOptions extends Omit<LoadRunConfigOptions, 'cli' | 'deferVerifyValidation'> {
   readonly handlers?: CliCommandHandlers
 }
 
@@ -56,6 +53,37 @@ function defaultNotWiredResult(commandName: CliCommandName): CliResult {
     stdout: '',
     stderr: `${CLI_NAME} ${commandName}: command arguments and configuration validated, but runtime execution is not yet wired.\n`,
   }
+}
+
+function dispatchWithRunConfig<TCommand extends ParsedRunCommand | ParsedResumeCommand>(
+  command: TCommand,
+  options: RunCliOptions,
+  handler: ((command: TCommand, config: ResolvedRunConfig) => CliResult) | undefined,
+  deferVerifyValidation: boolean,
+): CliResult {
+  let resolvedConfig: ResolvedRunConfig
+  try {
+    resolvedConfig = loadRunConfig({
+      ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
+      ...(options.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
+      ...(options.detectAvailable !== undefined
+        ? { detectAvailable: options.detectAvailable }
+        : {}),
+      ...(deferVerifyValidation ? { deferVerifyValidation: true } : {}),
+      cli: command.overrides,
+    })
+  } catch (error) {
+    if (error instanceof ConfigError) {
+      return {
+        exitCode: 1,
+        stdout: '',
+        stderr: `${error.message}\n`,
+      }
+    }
+    throw error
+  }
+
+  return handler ? handler(command, resolvedConfig) : defaultNotWiredResult(command.kind)
 }
 
 export function runCli(argv: readonly string[], options: RunCliOptions = {}): CliResult {
@@ -88,57 +116,11 @@ export function runCli(argv: readonly string[], options: RunCliOptions = {}): Cl
         stderr: '',
       }
 
-    case 'run': {
-      let resolvedConfig: ResolvedRunConfig
-      try {
-        resolvedConfig = loadRunConfig({
-          ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
-          ...(options.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
-          ...(options.detectAvailable !== undefined
-            ? { detectAvailable: options.detectAvailable }
-            : {}),
-          cli: parsed.overrides,
-        })
-      } catch (error) {
-        if (error instanceof ConfigError) {
-          return {
-            exitCode: 1,
-            stdout: '',
-            stderr: `${error.message}\n`,
-          }
-        }
-        throw error
-      }
-      return options.handlers?.run
-        ? options.handlers.run(parsed, resolvedConfig)
-        : defaultNotWiredResult('run')
-    }
+    case 'run':
+      return dispatchWithRunConfig(parsed, options, options.handlers?.run, false)
 
-    case 'resume': {
-      let resolvedConfig: ResolvedRunConfig
-      try {
-        resolvedConfig = loadRunConfig({
-          ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
-          ...(options.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
-          ...(options.detectAvailable !== undefined
-            ? { detectAvailable: options.detectAvailable }
-            : {}),
-          cli: parsed.overrides,
-        })
-      } catch (error) {
-        if (error instanceof ConfigError) {
-          return {
-            exitCode: 1,
-            stdout: '',
-            stderr: `${error.message}\n`,
-          }
-        }
-        throw error
-      }
-      return options.handlers?.resume
-        ? options.handlers.resume(parsed, resolvedConfig)
-        : defaultNotWiredResult('resume')
-    }
+    case 'resume':
+      return dispatchWithRunConfig(parsed, options, options.handlers?.resume, true)
 
     case 'status':
       return options.handlers?.status

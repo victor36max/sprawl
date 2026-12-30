@@ -76,6 +76,94 @@ export class CliParseError extends Error {
 const STRICT_INTEGER_RE = /^[+-]?\d+$/
 const NEGATIVE_NUMBER_RE = /^-(?:\d+(?:\.\d+)?|\.\d+)$/
 
+const RUN_ZERO_ARG_FLAGS = new Set([
+  '-h',
+  '--help',
+  '--sandbox',
+  '--no-sandbox',
+  '--headless',
+  '--no-headless',
+  '--json',
+])
+
+const RUN_NUMERIC_VALUE_FLAGS = new Set([
+  '-n',
+  '--branch-factor',
+  '--max-depth',
+  '--max-agents',
+  '--max-concurrent',
+  '--max-time',
+  '--max-cost',
+  '--target-score',
+])
+
+const RUN_STRING_VALUE_FLAGS = new Set([
+  '--verify',
+  '--verify-mode',
+  '--direction',
+  '--output',
+  '--format',
+])
+
+const RUN_OPTION_LINES: readonly string[] = [
+  `  -n, --branch-factor <N>      Cohort size per expansion (default: ${String(DEFAULT_RUN_CONFIG.branchFactor)})`,
+  `  --max-depth <D>              Maximum tree depth, root is 0 (default: ${String(DEFAULT_RUN_CONFIG.maxDepth)})`,
+  `  --max-agents <M>             Hard cap on total spawned agents (default: ${String(DEFAULT_RUN_CONFIG.maxAgents)})`,
+  `  --max-concurrent <C>         Max concurrent active agent processes (default: ${String(DEFAULT_RUN_CONFIG.maxConcurrent)})`,
+  '  --max-time <duration>        Optional wall-clock timeout (e.g. 90s, 60m, 4h)',
+  '  --max-cost <usd>             Optional spend cap in USD',
+  '  --verify <cmd>               Optional verifier command run in candidate workspace',
+  `  --verify-mode <mode>         pass-fail | numeric (default: ${DEFAULT_RUN_CONFIG.verifyMode})`,
+  '  --target-score <num>         Stop numeric optimization early when score is met',
+  `  --direction <max|min>        Numeric optimization direction (default: ${DEFAULT_RUN_CONFIG.direction})`,
+  '  --pool <profiles...>         Ordered CLI profile names to distribute across cohorts',
+  '  --sandbox, --no-sandbox      Restrict shell/network permissions on child CLIs',
+  '  --headless, --no-headless    Structured non-interactive output instead of TUI',
+  '  --output <dir>               Target directory for artifact export and SPRAWL_REPORT.md',
+  '  --format <json|text>         Headless output format (default: json)',
+  '  --json                       Emit structured JSON output',
+]
+
+function hasPositionalAfter(args: readonly string[], startIndex: number): boolean {
+  for (let j = startIndex; j < args.length; j += 1) {
+    const token = args[j]
+    if (token === undefined) {
+      continue
+    }
+    if (token === '--') {
+      return j + 1 < args.length
+    }
+    if (!isOptionLike(token)) {
+      return true
+    }
+
+    const { flag, inlineValue } = splitOptionToken(token)
+    if (inlineValue !== undefined || RUN_ZERO_ARG_FLAGS.has(flag)) {
+      continue
+    }
+
+    if (RUN_NUMERIC_VALUE_FLAGS.has(flag)) {
+      const next = args[j + 1]
+      if (next !== undefined && (!isOptionLike(next) || NEGATIVE_NUMBER_RE.test(next))) {
+        j += 1
+      }
+      continue
+    }
+
+    if (RUN_STRING_VALUE_FLAGS.has(flag) || flag === '--pool') {
+      const next = args[j + 1]
+      if (next !== undefined && !isOptionLike(next)) {
+        j += 1
+      }
+      continue
+    }
+
+    return false
+  }
+
+  return false
+}
+
 function isCliCommand(value: string): value is CliCommandName {
   return (CLI_COMMANDS as readonly string[]).includes(value)
 }
@@ -358,15 +446,24 @@ function parseRunOrResume(
           collected.push(...splitPoolTokens(first.value, command))
           i = first.nextIndex
 
-          // After the required positional argument is captured, accept variadic `--pool a b c`.
-          if (positionals.length > 0) {
-            while (i + 1 < args.length) {
-              const lookahead = args[i + 1]
-              if (lookahead === undefined || isOptionLike(lookahead)) {
-                break
-              }
-              collected.push(...splitPoolTokens(lookahead, command))
-              i += 1
+          let runEnd = i + 1
+          while (runEnd < args.length) {
+            const lookahead = args[runEnd]
+            if (lookahead === undefined || isOptionLike(lookahead)) {
+              break
+            }
+            runEnd += 1
+          }
+
+          const consumeAllRun =
+            positionals.length > 0 || args[runEnd] === '--' || hasPositionalAfter(args, runEnd)
+          const lastPoolIndex = consumeAllRun ? runEnd - 1 : Math.max(i, runEnd - 2)
+
+          while (i < lastPoolIndex) {
+            i += 1
+            const nextProfile = args[i]
+            if (nextProfile !== undefined) {
+              collected.push(...splitPoolTokens(nextProfile, command))
             }
           }
         }
@@ -667,22 +764,7 @@ export function formatCommandHelp(
       usageLine,
       '',
       'Options:',
-      `  -n, --branch-factor <N>      Cohort size per expansion (default: ${String(DEFAULT_RUN_CONFIG.branchFactor)})`,
-      `  --max-depth <D>              Maximum tree depth, root is 0 (default: ${String(DEFAULT_RUN_CONFIG.maxDepth)})`,
-      `  --max-agents <M>             Hard cap on total spawned agents (default: ${String(DEFAULT_RUN_CONFIG.maxAgents)})`,
-      `  --max-concurrent <C>         Max concurrent active agent processes (default: ${String(DEFAULT_RUN_CONFIG.maxConcurrent)})`,
-      '  --max-time <duration>        Optional wall-clock timeout (e.g. 90s, 60m, 4h)',
-      '  --max-cost <usd>             Optional spend cap in USD',
-      '  --verify <cmd>               Optional verifier command run in candidate workspace',
-      `  --verify-mode <mode>         pass-fail | numeric (default: ${DEFAULT_RUN_CONFIG.verifyMode})`,
-      '  --target-score <num>         Stop numeric optimization early when score is met',
-      `  --direction <max|min>        Numeric optimization direction (default: ${DEFAULT_RUN_CONFIG.direction})`,
-      '  --pool <profiles...>         Ordered CLI profile names to distribute across cohorts',
-      '  --sandbox, --no-sandbox      Restrict shell/network permissions on child CLIs',
-      '  --headless, --no-headless    Structured non-interactive output instead of TUI',
-      '  --output <dir>               Target directory for artifact export and SPRAWL_REPORT.md',
-      '  --format <json|text>         Headless output format (default: json)',
-      '  --json                       Emit structured JSON output',
+      ...RUN_OPTION_LINES,
       '  -h, --help                   Show help for this command',
     ].join('\n')
   }
@@ -725,21 +807,7 @@ export function formatCommandHelp(
     `  ${cliName} inspect <run-id> [--agent <id>] [--channel <name>] [--json]`,
     '',
     'Run Options:',
-    `  -n, --branch-factor <N>      Cohort size per expansion (default: ${String(DEFAULT_RUN_CONFIG.branchFactor)})`,
-    `  --max-depth <D>              Maximum tree depth (default: ${String(DEFAULT_RUN_CONFIG.maxDepth)})`,
-    `  --max-agents <M>             Hard cap on total agents (default: ${String(DEFAULT_RUN_CONFIG.maxAgents)})`,
-    `  --max-concurrent <C>         Max concurrent processes (default: ${String(DEFAULT_RUN_CONFIG.maxConcurrent)})`,
-    '  --max-time <duration>        Optional timeout (e.g. 90s, 60m, 4h)',
-    '  --max-cost <usd>             Optional spend cap in USD',
-    '  --verify <cmd>               Optional verifier command',
-    `  --verify-mode <mode>         pass-fail | numeric (default: ${DEFAULT_RUN_CONFIG.verifyMode})`,
-    '  --target-score <num>         Early-stop numeric target score',
-    `  --direction <max|min>        Optimization direction (default: ${DEFAULT_RUN_CONFIG.direction})`,
-    '  --pool <profiles...>         Ordered harness profile names',
-    '  --sandbox                    Restrict child CLI permissions',
-    '  --headless                   Structured non-interactive output',
-    '  --output <dir>               Export directory for artifacts and report',
-    '  --json                       Emit structured JSON output',
+    ...RUN_OPTION_LINES,
     '',
     'Global Options:',
     '  -h, --help                   Show this help message',

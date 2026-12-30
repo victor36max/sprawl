@@ -72,7 +72,7 @@ describe('parseCliArgs', () => {
     })
   })
 
-  it('supports repeated, comma-separated, and pre-prompt --pool plus boolean negation and -- separator', () => {
+  it('supports repeated, comma-separated, and pre-prompt variadic --pool plus boolean negation and -- separator', () => {
     const prePrompt = parseCliArgs([
       'run',
       '--pool',
@@ -94,6 +94,83 @@ describe('parseCliArgs', () => {
       },
       json: false,
     })
+
+    expect(parseCliArgs(['run', '--pool', 'agy-high', 'Fix bug'])).toEqual({
+      kind: 'run',
+      prompt: 'Fix bug',
+      overrides: {
+        pool: ['agy-high'],
+      },
+      json: false,
+    })
+
+    expect(parseCliArgs(['run', '--pool', 'agy-high', 'pi-default', '--', 'Fix bug'])).toEqual({
+      kind: 'run',
+      prompt: 'Fix bug',
+      overrides: {
+        pool: ['agy-high', 'pi-default'],
+      },
+      json: false,
+    })
+
+    expect(
+      parseCliArgs(['run', '--pool', 'agy-high', 'pi-default', '--sandbox', 'Fix bug']),
+    ).toEqual({
+      kind: 'run',
+      prompt: 'Fix bug',
+      overrides: {
+        pool: ['agy-high', 'pi-default'],
+        sandbox: true,
+      },
+      json: false,
+    })
+
+    expect(
+      parseCliArgs(['run', '--pool', 'agy-high', 'pi-default', '--max-depth', '2', 'Fix bug']),
+    ).toEqual({
+      kind: 'run',
+      prompt: 'Fix bug',
+      overrides: {
+        pool: ['agy-high', 'pi-default'],
+        maxDepth: 2,
+      },
+      json: false,
+    })
+
+    expect(parseCliArgs(['run', '--pool', 'agy-high', 'Fix bug', '--sandbox'])).toEqual({
+      kind: 'run',
+      prompt: 'Fix bug',
+      overrides: {
+        pool: ['agy-high'],
+        sandbox: true,
+      },
+      json: false,
+    })
+
+    expect(parseCliArgs(['run', '--pool', 'agy-high', 'pi-default', 'Fix bug'])).toEqual({
+      kind: 'run',
+      prompt: 'Fix bug',
+      overrides: {
+        pool: ['agy-high', 'pi-default'],
+      },
+      json: false,
+    })
+
+    expect(
+      parseCliArgs(['resume', '--pool', 'agy-high', 'pi-default', '--headless', 'run-42']),
+    ).toEqual({
+      kind: 'resume',
+      runId: 'run-42',
+      overrides: {
+        pool: ['agy-high', 'pi-default'],
+        headless: true,
+      },
+      json: false,
+    })
+
+    expect(() => parseCliArgs(['run', '--pool', 'agy-high', 'pi-default', '--'])).toThrow(
+      /Missing required <prompt>/,
+    )
   })
 
   it('parses sprawl resume, status, and inspect commands', () => {
@@ -170,6 +247,9 @@ describe('parseCliArgs', () => {
     expect(topHelp).toContain('--max-concurrent')
     expect(topHelp).toContain('--verify-mode')
     expect(topHelp).toContain('--pool')
+    expect(topHelp).toContain('--no-sandbox')
+    expect(topHelp).toContain('--no-headless')
+    expect(topHelp).toContain('--format <json|text>')
 
     expect(formatCommandHelp('sprawl', '0.1.0', 'run')).toContain('sprawl run "<problem prompt>"')
     expect(formatCommandHelp('sprawl', '0.1.0', 'resume')).toContain('sprawl resume <run-id>')

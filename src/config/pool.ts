@@ -72,7 +72,7 @@ export function isBuiltinHarnessName(name: string): name is AutoDetectHarnessKin
 export function detectAvailableHarnesses(
   options: DetectHarnessesOptions = {},
 ): readonly AutoDetectHarnessKind[] {
-  const pathValue = options.env?.['PATH'] ?? process.env['PATH'] ?? ''
+  const pathValue = (options.env !== undefined ? options.env['PATH'] : process.env['PATH']) ?? ''
   const pathEntries =
     options.pathEntries ?? pathValue.split(delimiter).filter((entry) => entry.length > 0)
   const isExecutable = options.isExecutable ?? defaultIsExecutable
@@ -201,18 +201,25 @@ export function allocateCohortProfiles(
     () => undefined,
   )
 
+  const activePoolProfiles = new Map<string, HarnessProfile>()
+  for (const profile of pool.profiles) {
+    if (!activePoolProfiles.has(profile.name)) {
+      activePoolProfiles.set(profile.name, profile)
+    }
+  }
+
   for (let i = 0; i < requests.length; i += 1) {
     const requestedName = requests[i]?.requestedProfile
     if (requestedName === undefined) {
       continue
     }
 
-    const explicitProfile = pool.allProfiles[requestedName]
+    const explicitProfile = activePoolProfiles.get(requestedName)
     if (explicitProfile === undefined) {
-      const available = Object.keys(pool.allProfiles).join(', ')
+      const available = [...activePoolProfiles.keys()].join(', ')
       throw new ConfigError(
         'UNKNOWN_PROFILE',
-        `Unknown requested profile "${requestedName}". Available profiles: ${available}.`,
+        `Unknown requested profile "${requestedName}" in active pool. Active pool profiles: ${available}.`,
       )
     }
 

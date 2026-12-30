@@ -46,6 +46,15 @@ describe('detectAvailableHarnesses', () => {
       }),
     ).toEqual([])
   })
+
+  it('does not fall back to process.env.PATH when explicit env omits PATH', () => {
+    expect(
+      detectAvailableHarnesses({
+        env: {},
+        isExecutable: () => true,
+      }),
+    ).toEqual([])
+  })
 })
 
 describe('resolveHarnessPool', () => {
@@ -171,14 +180,20 @@ describe('allocateCohortProfiles and distributor', () => {
     ])
   })
 
-  it('rejects unknown explicit profile override with actionable error', () => {
+  it('rejects unknown and configured-but-unpooled explicit profile overrides with active pool names', () => {
     const pool = resolveHarnessPool({
       profiles: SAMPLE_PROFILES,
-      configDefaultPool: ['agy-high', 'pi-default'],
+      cliPool: ['agy-high', 'pi-default'],
+      criticProfile: 'claude-opus',
     })
 
     expect(() => allocateCohortProfiles(pool, [{ requestedProfile: 'unknown' }])).toThrow(
-      /Unknown requested profile "unknown"/,
+      /Unknown requested profile "unknown" in active pool\. Active pool profiles: agy-high, pi-default\./,
+    )
+
+    // Configured profile and dedicated criticProfile outside the active pool must be rejected
+    expect(() => allocateCohortProfiles(pool, [{ requestedProfile: 'claude-opus' }])).toThrow(
+      /Unknown requested profile "claude-opus" in active pool\. Active pool profiles: agy-high, pi-default\./,
     )
   })
 
