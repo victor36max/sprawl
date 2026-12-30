@@ -1,0 +1,159 @@
+import { realpath, stat } from 'node:fs/promises'
+import { resolve } from 'node:path'
+import { DEFAULT_GIT_TIMEOUT_MS, parsePorcelainStatus, runGit } from '@/workspace/git'
+import {
+  WorkspaceError,
+  type NonRepoWorkspaceDetection,
+  type RepoWorkspaceDetection,
+  type WorkspaceDetection,
+} from '@/workspace/types'
+
+export interface DetectWorkspaceOptions {
+  readonly gitTimeoutMs?: number
+  readonly signal?: AbortSignal
+}
+
+const MAX_DIRTY_PREVIEW = 5
+
+function formatUncommittedWarning(dirtyFiles: readonly string[], baseCommit: string): string {
+  const shortCommit = baseCommit.slice(0, 12)
+  const preview = dirtyFiles.slice(0, MAX_DIRTY_PREVIEW).join(', ')
+  const remainder =
+    dirtyFiles.length > MAX_DIRTY_PREVIEW
+      ? ` (+${String(dirtyFiles.length - MAX_DIRTY_PREVIEW)} more)`
+      : ''
+  return (
+    `Detected ${String(dirtyFiles.length)} uncommitted change(s) in working tree (${preview}${remainder}). ` +
+    `Agent worktrees will branch cleanly from HEAD (${shortCommit}); your working tree will not be mutated during the run.`
+  )
+}
+
+export async function detectWorkspace(
+  targetDir: string,
+  options?: DetectWorkspaceOptions,
+): Promise<WorkspaceDetection> {
+  const timeoutMs = options?.gitTimeoutMs ?? DEFAULT_GIT_TIMEOUT_MS
+  const signalOpt = options?.signal !== undefined ? { signal: options.signal } : {}
+  if (options?.signal?.aborted) {
+    throw new WorkspaceError('ABORTED', `detectWorkspace(${targetDir}) aborted before start`, {
+      targetPath: targetDir,
+      aborted: true,
+      reason: options.signal.reason,
+    })
+  }
+  const resolvedTarget = resolve(targetDir)
+
+  let targetStat
+  try {
+    targetStat = await stat(resolvedTarget)
+  } catch (error) {
+    throw new WorkspaceError(
+      'WORKSPACE_NOT_FOUND',
+      `Target directory does not exist: ${resolvedTarget}`,
+      { targetPath: resolvedTarget, cause: error instanceof Error ? error.message : String(error) },
+    )
+  }
+
+  if (!targetStat.isDirectory()) {
+    throw new WorkspaceError(
+      'WORKSPACE_NOT_FOUND',
+      `Target path is not a directory: ${resolvedTarget}`,
+      { targetPath: resolvedTarget },
+    )
+  }
+
+  const canonicalTarget = await realpath(resolvedTarget)
+
+  let topLevelResult
+  try {
+    topLevelResult = await runGit(['rev-parse', '--show-toplevel'], {
+      cwd: canonicalTarget,
+      timeoutMs,
+      allowFailure: true,
+      ...signalOpt,
+    })
+  } catch (error) {
+    if (
+      error instanceof WorkspaceError &&
+      error.code === 'GIT_ERROR' &&
+      error.details?.['errno'] === 'ENOENT'
+    ) {
+      const nonRepo: NonRepoWorkspaceDetection = {
+        mode: 'non-repo',
+        targetPath: canonicalTarget,
+        rootPath: canonicalTarget,
+        baseCommit: null,
+        currentBranch: null,
+        hasUncommittedChanges: false,
+        dirtyFiles: [],
+        warnings: ['git executable not found on PATH; running in non-repo sandbox mode.'],
+      }
+      return nonRepo
+    }
+    throw error
+  }
+
+  if (topLevelResult.exitCode !== 0 || topLevelResult.stdout.trim().length === 0) {
+    const nonRepo: NonRepoWorkspaceDetection = {
+      mode: 'non-repo',
+      targetPath: canonicalTarget,
+      rootPath: canonicalTarget,
+      baseCommit: null,
+      currentBranch: null,
+      hasUncommittedChanges: false,
+      dirtyFiles: [],
+      warnings: [],
+    }
+    return nonRepo
+  }
+
+  const repoRoot = await realpath(topLevelResult.stdout.trim())
+
+  const headResult = await runGit(['rev-parse', '--verify', 'HEAD'], {
+    cwd: repoRoot,
+    timeoutMs,
+    allowFailure: true,
+    ...signalOpt,
+  })
+  if (headResult.exitCode !== 0 || headResult.stdout.trim().length === 0) {
+    throw new WorkspaceError(
+      'UNBORN_HEAD',
+      `Git repository at ${repoRoot} has no commits yet (unborn HEAD). Create an initial commit before running sprawl in repo mode.`,
+      { rootPath: repoRoot, stderr: headResult.stderr.trim() },
+    )
+  }
+
+  const baseCommit = headResult.stdout.trim()
+
+  const branchResult = await runGit(['symbolic-ref', '--short', 'HEAD'], {
+    cwd: repoRoot,
+    timeoutMs,
+    allowFailure: true,
+    ...signalOpt,
+  })
+  const currentBranch =
+    branchResult.exitCode === 0 && branchResult.stdout.trim().length > 0
+      ? branchResult.stdout.trim()
+      : null
+
+  const statusResult = await runGit(['status', '--porcelain', '--untracked-files=normal'], {
+    cwd: repoRoot,
+    timeoutMs,
+    ...signalOpt,
+  })
+  const dirtyFiles = parsePorcelainStatus(statusResult.stdout)
+  const hasUncommittedChanges = dirtyFiles.length > 0
+  const warnings = hasUncommittedChanges ? [formatUncommittedWarning(dirtyFiles, baseCommit)] : []
+
+  const repoDetection: RepoWorkspaceDetection = {
+    mode: 'repo',
+    targetPath: canonicalTarget,
+    rootPath: repoRoot,
+    baseCommit,
+    currentBranch,
+    hasUncommittedChanges,
+    dirtyFiles,
+    warnings,
+  }
+  return repoDetection
+}
