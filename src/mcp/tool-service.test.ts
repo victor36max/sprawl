@@ -1,0 +1,776 @@
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { SprawlToolService } from '@/mcp/tool-service'
+import { McpToolError, type HarnessPoolProfile } from '@/mcp/types'
+import { createRunDirectory, SprawlStore } from '@/store/index'
+
+const TEST_POOL: readonly HarnessPoolProfile[] = [
+  { name: 'agy-high', harness: 'agy', model: 'gemini-3-pro' },
+  { name: 'pi-default', harness: 'pi', model: null },
+  { name: 'claude-code', harness: 'claude', model: 'claude-sonnet-4' },
+]
+
+function createFixture(
+  options: { branchFactor?: number; maxDepth?: number; maxAgents?: number } = {},
+) {
+  let ms = 0
+  const clock = () => new Date(Date.UTC(2026, 11, 30, 18, 0, 0, (ms += 10)))
+  const store = SprawlStore.open(':memory:', { clock })
+  const { run, channels } = store.createRun({
+    id: 'run-svc',
+    prompt: 'Crack hard systems optimization problem',
+    mode: 'repo',
+    rootPath: '/repo',
+    baseCommit: 'abc1234',
+    branchFactor: options.branchFactor ?? 2,
+    maxDepth: options.maxDepth ?? 2,
+    maxAgents: options.maxAgents ?? 8,
+    maxConcurrent: 4,
+    config: {
+      defaultPool: ['agy-high', 'pi-default', 'claude-code'],
+      profiles: {
+        'agy-high': { harness: 'agy', model: 'gemini-3-pro' },
+        'pi-default': { harness: 'pi' },
+        'claude-code': { harness: 'claude', model: 'claude-sonnet-4' },
+      },
+    },
+  })
+
+  const a1 = store.createAgent({
+    id: 'a1',
+    runId: run.id,
+    depth: 0,
+    hypothesis: 'Root hypothesis alpha',
+    angle: 'Lock-free ring buffer',
+    profileName: 'agy-high',
+    harness: 'agy',
+    model: 'gemini-3-pro',
+    status: 'running',
+    workspacePath: '/repo/.sprawl/runs/run-svc/worktrees/a1',
+    scopedChannelId: channels.rootScoped.id,
+  })
+
+  const a2 = store.createAgent({
+    id: 'a2',
+    runId: run.id,
+    depth: 0,
+    hypothesis: 'Root hypothesis beta',
+    angle: 'Batch vectorized I/O',
+    profileName: 'pi-default',
+    harness: 'pi',
+    status: 'sleeping',
+    workspacePath: '/repo/.sprawl/runs/run-svc/worktrees/a2',
+    scopedChannelId: channels.rootScoped.id,
+  })
+
+  return { store, run, channels, a1, a2 }
+}
+
+describe('SprawlToolService stateful lifecycle', () => {
+  const tempDirs: string[] = []
+
+  afterEach(() => {
+    while (tempDirs.length > 0) {
+      const dir = tempDirs.pop()
+      if (dir) {
+        rmSync(dir, { recursive: true, force: true })
+      }
+    }
+  })
+  it('posts messages, advances sender watermark, isolates unread watermarks, and triggers wake callbacks', async () => {
+    const { store, run, a1, a2 } = createFixture()
+    const onMessagePosted = vi.fn()
+    const service = new SprawlToolService({
+      store,
+      callbacks: { onMessagePosted },
+    })
+
+    try {
+      // a1 posts to scoped (#root) -> sleeping sibling a2 is a wake candidate
+      const scopedPost = await service.postMessage(
+        { runId: run.id, agentId: a1.id },
+        { channel: 'scoped', body: 'Found bottleneck in serializer', metadata: { step: 1 } },
+      )
+      expect(scopedPost.channel.kind).toBe('scoped')
+      expect(scopedPost.wakeCandidateAgentIds).toEqual([a2.id])
+      expect(onMessagePosted).toHaveBeenCalledTimes(1)
+
+      // a1 posts to #dead-ends -> should not trigger automatic wakes
+      const deadEndPost = await service.postMessage(
+        { runId: run.id, agentId: a1.id },
+        { channel: 'dead-ends', body: 'Bloom filter gave too many false positives' },
+      )
+      expect(deadEndPost.channel.kind).toBe('dead_ends')
+      expect(deadEndPost.wakeCandidateAgentIds).toEqual([])
+
+      // a1 reading unread sees nothing (its own messages are already read)
+      const a1Unread = service.readMessages({ runId: run.id, agentId: a1.id })
+      expect(a1Unread.messages).toHaveLength(0)
+
+      // a2 reading unread sees both messages once, then watermark prevents redelivery
+      const a2First = service.readMessages({ runId: run.id, agentId: a2.id })
+      expect(a2First.messages.map((m) => m.body)).toEqual([
+        'Found bottleneck in serializer',
+        'Bloom filter gave too many false positives',
+      ])
+      expect(a2First.messages.map((m) => m.channelName)).toEqual(['#root', '#dead-ends'])
+
+      const a2Second = service.readMessages({ runId: run.id, agentId: a2.id })
+      expect(a2Second.messages).toHaveLength(0)
+
+      // Reading with unread_only: false returns full history
+      const a2History = service.readMessages(
+        { runId: run.id, agentId: a2.id },
+        { channel: 'scoped', unread_only: false },
+      )
+      expect(a2History.messages).toHaveLength(1)
+
+      // Events table recorded both message_posted events
+      const events = store.listEvents(run.id, { kind: 'message_posted' })
+      expect(events).toHaveLength(2)
+    } finally {
+      store.close()
+    }
+  })
+
+  it('spawns diverse children, isolates cohort channels, enforces subscription boundaries, and prunes descendants only', async () => {
+    const { store, run, a1, a2 } = createFixture({ branchFactor: 2, maxDepth: 2, maxAgents: 6 })
+    const onChildrenSpawned = vi.fn()
+    const onBranchPruned = vi.fn()
+    const terminateAgentSubtree = vi.fn()
+    const createChildWorkspace = vi.fn(
+      ({ childId }: { childId: string }) => `/custom/worktrees/${childId}`,
+    )
+
+    let seq = 0
+    const service = new SprawlToolService({
+      store,
+      harnessPool: TEST_POOL,
+      childIdFactory: (parent) => `${parent.id}-c${String((seq += 1))}`,
+      callbacks: {
+        onChildrenSpawned,
+        onBranchPruned,
+        terminateAgentSubtree,
+        createChildWorkspace,
+      },
+    })
+
+    try {
+      // Spawn 2 diverse children under a1
+      const spawned = await service.spawnChildren(
+        { runId: run.id, agentId: a1.id },
+        {
+          children: [
+            {
+              hypothesis: 'Eliminate allocator contention using thread-local slab pools',
+              angle: 'Per-worker memory arenas without mutex locks',
+            },
+            {
+              hypothesis: 'Switch wire encoding to columnar binary framing',
+              angle: 'Packed struct layout with varint length prefixes',
+            },
+          ],
+        },
+      )
+
+      expect(spawned.parent.status).toBe('sleeping')
+      expect(spawned.children).toHaveLength(2)
+      expect(spawned.remainingAgentBudget).toBe(2)
+      expect(spawned.children.map((c) => c.profileName)).toEqual(['pi-default', 'claude-code'])
+      expect(spawned.children.map((c) => c.workspacePath)).toEqual([
+        '/custom/worktrees/a1-c1',
+        '/custom/worktrees/a1-c2',
+      ])
+      expect(onChildrenSpawned).toHaveBeenCalledTimes(1)
+
+      const child1 = spawned.children[0]!
+      const child2 = spawned.children[1]!
+
+      // Parent a1 can message its children via logical channel "children"
+      await service.postMessage(
+        { runId: run.id, agentId: a1.id },
+        { channel: 'children', body: 'Focus benchmarks on 64KB payloads' },
+      )
+
+      // Child1 receives parent's message in its scoped channel
+      const c1Read = service.readMessages({ runId: run.id, agentId: child1.id })
+      expect(c1Read.messages).toHaveLength(1)
+      expect(c1Read.messages[0]?.body).toBe('Focus benchmarks on 64KB payloads')
+
+      // Unrelated sibling a2 MUST NOT be able to read a1's private children channel by ID or name
+      expect(() =>
+        service.readMessages(
+          { runId: run.id, agentId: a2.id },
+          { channel: spawned.scopedChannel.id },
+        ),
+      ).toThrow(McpToolError)
+      try {
+        service.readMessages(
+          { runId: run.id, agentId: a2.id },
+          { channel: spawned.scopedChannel.name },
+        )
+        expect.unreachable('Expected CHANNEL_ACCESS_DENIED')
+      } catch (error) {
+        expect(error).toBeInstanceOf(McpToolError)
+        if (error instanceof McpToolError) {
+          expect(error.code).toBe('CHANNEL_ACCESS_DENIED')
+        }
+      }
+
+      // Transition child1 to running and spawn 2 grandchildren (reaches maxAgents = 6)
+      store.transitionAgentStatus(child1.id, 'running')
+      const grandSpawn = await service.spawnChildren(
+        { runId: run.id, agentId: child1.id },
+        {
+          children: [
+            {
+              hypothesis: 'Benchmark jemalloc decay intervals under steady traffic',
+              angle: 'Kernel madvise dirty page tuning',
+            },
+            {
+              hypothesis: 'Implement fixed-size ring slab for 4KB message frames',
+              angle: 'Static preallocated contiguous backing buffer',
+            },
+          ],
+        },
+      )
+      expect(grandSpawn.remainingAgentBudget).toBe(0)
+      expect(grandSpawn.children[0]?.depth).toBe(2)
+
+      // Ownership enforcement: a2 cannot prune a1's child, child2 cannot prune child1, a1 cannot prune itself
+      await expect(
+        service.pruneBranch(
+          { runId: run.id, agentId: a2.id },
+          { child_agent_id: child1.id, reason: 'Unauthorized prune attempt' },
+        ),
+      ).rejects.toMatchObject({ code: 'OWNERSHIP_VIOLATION' })
+
+      await expect(
+        service.pruneBranch(
+          { runId: run.id, agentId: child2.id },
+          { child_agent_id: child1.id, reason: 'Sibling prune attempt' },
+        ),
+      ).rejects.toMatchObject({ code: 'OWNERSHIP_VIOLATION' })
+
+      await expect(
+        service.pruneBranch(
+          { runId: run.id, agentId: a1.id },
+          { child_agent_id: a1.id, reason: 'Self prune attempt' },
+        ),
+      ).rejects.toMatchObject({ code: 'OWNERSHIP_VIOLATION' })
+
+      // Authorized prune by a1 prunes child1 AND its 2 grandchildren, posts to #dead-ends, calls teardown
+      const pruned = await service.pruneBranch(
+        { runId: run.id, agentId: a1.id },
+        { child_agent_id: child1.id, reason: 'Slab allocator regressed tail latency by 18%' },
+      )
+      expect(pruned.prunedAgents.map((a) => a.id)).toEqual([
+        child1.id,
+        grandSpawn.children[0]!.id,
+        grandSpawn.children[1]!.id,
+      ])
+      expect(pruned.alreadyPruned).toBe(false)
+      expect(pruned.deadEndsMessage?.body).toContain('Slab allocator regressed tail latency by 18%')
+      expect(terminateAgentSubtree).toHaveBeenCalledWith(
+        [child1.id, grandSpawn.children[0]!.id, grandSpawn.children[1]!.id],
+        'Slab allocator regressed tail latency by 18%',
+      )
+      expect(onBranchPruned).toHaveBeenCalledTimes(1)
+
+      // Pruned child can no longer post messages or propose solutions
+      await expect(
+        service.postMessage(
+          { runId: run.id, agentId: child1.id },
+          { channel: 'findings', body: 'Late message' },
+        ),
+      ).rejects.toMatchObject({ code: 'AGENT_NOT_ACTIVE' })
+
+      await expect(
+        service.proposeSolution(
+          { runId: run.id, agentId: child1.id },
+          { summary: 'Late proposal' },
+        ),
+      ).rejects.toMatchObject({ code: 'AGENT_NOT_ACTIVE' })
+    } finally {
+      store.close()
+    }
+  })
+
+  it('records proposals and notifies orchestrator callbacks', async () => {
+    const { store, run, a1 } = createFixture()
+    const onSolutionProposed = vi.fn()
+    const service = new SprawlToolService({
+      store,
+      callbacks: { onSolutionProposed },
+    })
+
+    try {
+      const result = await service.proposeSolution(
+        { runId: run.id, agentId: a1.id },
+        {
+          summary: 'Cut p99 latency from 42ms to 11ms with zero-copy ring buffer',
+          artifacts: ['bench/results.json', 'docs/notes.md'],
+        },
+      )
+
+      expect(result.proposal.agentId).toBe(a1.id)
+      expect(result.proposal.artifacts).toEqual(['bench/results.json', 'docs/notes.md'])
+      expect(store.getProposal(result.proposal.id)?.summary).toContain('42ms to 11ms')
+      expect(onSolutionProposed).toHaveBeenCalledTimes(1)
+
+      const events = store.listEvents(run.id, { kind: 'solution_proposed' })
+      expect(events).toHaveLength(1)
+      expect(events[0]?.payload['proposalId']).toBe(result.proposal.id)
+    } finally {
+      store.close()
+    }
+  })
+
+  it('derives default child workspace paths from dirname(store.dbPath) when store.runDir is null', async () => {
+    const tempBase = mkdtempSync(join(tmpdir(), 'sprawl-ws-path-'))
+    tempDirs.push(tempBase)
+    const externalProjectRoot = join(tempBase, 'unrelated-project-dir')
+    const customRunsBase = join(tempBase, 'custom-runs-base')
+
+    for (const mode of ['non-repo', 'repo'] as const) {
+      const runId = `run-path-${mode}`
+      const runDir = createRunDirectory(runId, { baseDir: customRunsBase })
+      const setupStore = SprawlStore.openForRunDir(runDir)
+      try {
+        const { run, channels } = setupStore.createRun({
+          id: runId,
+          prompt: `Verify default child path in ${mode} mode`,
+          mode,
+          rootPath: externalProjectRoot,
+          ...(mode === 'repo' ? { baseCommit: 'abc1234' } : {}),
+          branchFactor: 2,
+          maxDepth: 2,
+          maxAgents: 4,
+          maxConcurrent: 2,
+        })
+        setupStore.createAgent({
+          id: 'a1',
+          runId: run.id,
+          depth: 0,
+          hypothesis: 'Root hypothesis',
+          angle: 'Baseline architecture',
+          profileName: 'pi-default',
+          harness: 'pi',
+          status: 'running',
+          workspacePath: mode === 'repo' ? runDir.worktreePath('a1') : runDir.sandboxPath('a1'),
+          scopedChannelId: channels.rootScoped.id,
+        })
+      } finally {
+        setupStore.close()
+      }
+
+      // Open via SprawlStore.open(stateDbPath) like sprawl-ctl (store.runDir === null)
+      const directStore = SprawlStore.open(runDir.stateDbPath)
+      try {
+        expect(directStore.runDir).toBeNull()
+        const service = new SprawlToolService({ store: directStore })
+        const spawned = await service.spawnChildren(
+          { runId, agentId: 'a1' },
+          {
+            children: [
+              {
+                hypothesis: 'Build vectorized column scanner for parquet pages',
+                angle: 'SIMD dictionary decoding',
+              },
+              {
+                hypothesis: 'Implement adaptive prefetch queue for disk blocks',
+                angle: 'Async io_uring ring submission',
+              },
+            ],
+          },
+        )
+
+        for (const child of spawned.children) {
+          const expected =
+            mode === 'repo' ? runDir.worktreePath(child.id) : runDir.sandboxPath(child.id)
+          expect(child.workspacePath).toBe(expected)
+          expect(child.workspacePath).not.toContain(externalProjectRoot)
+        }
+      } finally {
+        directStore.close()
+      }
+    }
+  })
+
+  it('handles prune_branch idempotently on already-pruned targets and rejects completed/failed descendants', async () => {
+    const { store, run, a1 } = createFixture({ branchFactor: 2, maxDepth: 2, maxAgents: 6 })
+    const terminateAgentSubtree = vi.fn()
+    const onBranchPruned = vi.fn()
+    let seq = 0
+    const service = new SprawlToolService({
+      store,
+      harnessPool: TEST_POOL,
+      childIdFactory: (parent) => `${parent.id}-c${String((seq += 1))}`,
+      callbacks: { terminateAgentSubtree, onBranchPruned },
+    })
+
+    try {
+      const spawned = await service.spawnChildren(
+        { runId: run.id, agentId: a1.id },
+        {
+          children: [
+            {
+              hypothesis: 'Evaluate lock-free skip list for ordered index',
+              angle: 'Compare-and-swap tower pointers',
+            },
+            {
+              hypothesis: 'Evaluate adaptive radix tree for string keys',
+              angle: 'SIMD node256 prefix compression',
+            },
+          ],
+        },
+      )
+
+      const child1 = spawned.children[0]!
+      const child2 = spawned.children[1]!
+
+      // First prune succeeds and logs once
+      const firstPrune = await service.pruneBranch(
+        { runId: run.id, agentId: a1.id },
+        { child_agent_id: child1.id, reason: 'Memory footprint exceeded target' },
+      )
+      expect(firstPrune.alreadyPruned).toBe(false)
+      expect(firstPrune.prunedAgents.map((a) => a.id)).toEqual([child1.id])
+      expect(firstPrune.deadEndsMessage).not.toBeNull()
+      expect(terminateAgentSubtree).toHaveBeenCalledTimes(1)
+      expect(onBranchPruned).toHaveBeenCalledTimes(1)
+
+      // Repeat prune on already-pruned child is idempotent: no duplicate #dead-ends post, event, or callbacks
+      const repeatPrune = await service.pruneBranch(
+        { runId: run.id, agentId: a1.id },
+        { child_agent_id: child1.id, reason: 'Retry prune after timeout' },
+      )
+      expect(repeatPrune).toEqual({
+        targetAgentId: child1.id,
+        prunedAgents: [],
+        deadEndsMessage: null,
+        alreadyPruned: true,
+        reason: 'Retry prune after timeout',
+      })
+      expect(terminateAgentSubtree).toHaveBeenCalledTimes(1)
+      expect(onBranchPruned).toHaveBeenCalledTimes(1)
+
+      const deadEndsChannel = store.getChannelByName(run.id, '#dead-ends')!
+      const deadEndsBeforeCompleted = store.readMessages({
+        agentId: a1.id,
+        channelId: deadEndsChannel.id,
+        unreadOnly: false,
+      }).messages
+      expect(deadEndsBeforeCompleted).toHaveLength(1)
+      expect(store.listEvents(run.id, { kind: 'branch_pruned' })).toHaveLength(1)
+
+      // Transition child2 to running -> completed; pruning a completed branch rejects with AGENT_NOT_ACTIVE
+      store.transitionAgentStatus(child2.id, 'running')
+      store.transitionAgentStatus(child2.id, 'completed')
+
+      await expect(
+        service.pruneBranch(
+          { runId: run.id, agentId: a1.id },
+          { child_agent_id: child2.id, reason: 'Too late to prune' },
+        ),
+      ).rejects.toMatchObject({
+        code: 'AGENT_NOT_ACTIVE',
+        details: { targetAgentId: child2.id, status: 'completed' },
+      })
+
+      // Verify zero side effects from rejected prune
+      const deadEndsAfter = store.readMessages({
+        agentId: a1.id,
+        channelId: deadEndsChannel.id,
+        unreadOnly: false,
+      }).messages
+      expect(deadEndsAfter).toHaveLength(1)
+      expect(store.listEvents(run.id, { kind: 'branch_pruned' })).toHaveLength(1)
+      expect(terminateAgentSubtree).toHaveBeenCalledTimes(1)
+      expect(onBranchPruned).toHaveBeenCalledTimes(1)
+    } finally {
+      store.close()
+    }
+  })
+
+  it('enforces max_agents atomically on concurrent spawn_children races and rolls back loser workspaces', async () => {
+    const { store, run, a1, a2 } = createFixture({ branchFactor: 2, maxDepth: 2, maxAgents: 4 })
+    store.transitionAgentStatus(a2.id, 'running')
+
+    let waitingAtBarrier = 0
+    let releaseBarrier!: () => void
+    const barrier = new Promise<void>((resolve) => {
+      releaseBarrier = resolve
+    })
+
+    const cleanedWorkspaces: string[] = []
+    const onChildrenSpawned = vi.fn()
+
+    let seq = 0
+    const service = new SprawlToolService({
+      store,
+      harnessPool: TEST_POOL,
+      childIdFactory: (parent) => `${parent.id}-race-${String((seq += 1))}`,
+      callbacks: {
+        async createChildWorkspace({ childId, index }) {
+          if (index === 0) {
+            waitingAtBarrier += 1
+            if (waitingAtBarrier === 2) {
+              releaseBarrier()
+            }
+            await barrier
+          }
+          return `/race-ws/${childId}`
+        },
+        cleanupChildWorkspace({ workspacePath }) {
+          cleanedWorkspaces.push(workspacePath)
+        },
+        onChildrenSpawned,
+      },
+    })
+
+    try {
+      const [res1, res2] = await Promise.allSettled([
+        service.spawnChildren(
+          { runId: run.id, agentId: a1.id },
+          {
+            children: [
+              {
+                hypothesis: 'Apply roaring bitmap compression to inverted index postings',
+                angle: 'Bitwise SIMD intersection loops',
+              },
+              {
+                hypothesis: 'Partition query shards by tenant hash prefix',
+                angle: 'Consistent ring routing table',
+              },
+            ],
+          },
+        ),
+        service.spawnChildren(
+          { runId: run.id, agentId: a2.id },
+          {
+            children: [
+              {
+                hypothesis: 'Introduce write-ahead log group commit batching',
+                angle: 'Fsync coalescing ring buffer',
+              },
+              {
+                hypothesis: 'Move bloom filter checks into shared read cache',
+                angle: 'Cache-line aligned block filters',
+              },
+            ],
+          },
+        ),
+      ])
+
+      const fulfilled = [res1, res2].filter((r) => r.status === 'fulfilled')
+      const rejected = [res1, res2].filter((r) => r.status === 'rejected')
+
+      expect(fulfilled).toHaveLength(1)
+      expect(rejected).toHaveLength(1)
+      expect(rejected[0]?.reason).toBeInstanceOf(McpToolError)
+      expect(rejected[0]?.reason).toMatchObject({
+        code: 'MAX_AGENTS_EXCEEDED',
+        details: { remainingBudget: 0 },
+      })
+
+      // Total agents strictly respected max_agents=4; loser's 2 pre-allocated workspaces rolled back
+      expect(store.countAgents(run.id)).toBe(4)
+      expect(cleanedWorkspaces).toHaveLength(2)
+      expect(onChildrenSpawned).toHaveBeenCalledTimes(1)
+
+      const a1Fresh = store.getAgent(a1.id)!
+      const a2Fresh = store.getAgent(a2.id)!
+      expect([a1Fresh.status, a2Fresh.status].toSorted()).toEqual(['running', 'sleeping'])
+    } finally {
+      store.close()
+    }
+  })
+
+  it('rolls back already-created workspaces and commits zero rows on mid-loop createChildWorkspace failure', async () => {
+    const { store, run, a1 } = createFixture({ branchFactor: 3, maxDepth: 2, maxAgents: 8 })
+    const cleaned: Array<{ childId: string; workspacePath: string }> = []
+    const onChildrenSpawned = vi.fn()
+    let seq = 0
+
+    const service = new SprawlToolService({
+      store,
+      harnessPool: TEST_POOL,
+      childIdFactory: (parent) => `${parent.id}-fail-${String((seq += 1))}`,
+      callbacks: {
+        createChildWorkspace({ childId, index }) {
+          if (index === 2) {
+            throw new Error('git worktree add failed: disk full')
+          }
+          return `/tmp-ws/${childId}`
+        },
+        cleanupChildWorkspace({ childId, workspacePath }) {
+          cleaned.push({ childId, workspacePath })
+          if (cleaned.length === 1) {
+            throw new Error('transient unlink warning')
+          }
+        },
+        onChildrenSpawned,
+      },
+    })
+
+    try {
+      await expect(
+        service.spawnChildren(
+          { runId: run.id, agentId: a1.id },
+          {
+            children: [
+              {
+                hypothesis: 'Build zero-allocation HTTP header scanner',
+                angle: 'Flat byte slice cursor state machine',
+              },
+              {
+                hypothesis: 'Add connection-level HPACK dynamic table pooling',
+                angle: 'Bounded LRU header atom interner',
+              },
+              {
+                hypothesis: 'Offload TLS record encryption onto worker pool',
+                angle: 'Vectored scatter-gather crypto buffers',
+              },
+            ],
+          },
+        ),
+      ).rejects.toMatchObject({
+        code: 'INTERNAL_ERROR',
+        message: 'git worktree add failed: disk full',
+      })
+
+      // Both previously created workspaces (index 1, then index 0) were cleaned in reverse order despite cleanup warning
+      expect(cleaned).toEqual([
+        { childId: 'a1-fail-2', workspacePath: '/tmp-ws/a1-fail-2' },
+        { childId: 'a1-fail-1', workspacePath: '/tmp-ws/a1-fail-1' },
+      ])
+      expect(store.getAgentChildren(a1.id)).toHaveLength(0)
+      expect(store.getAgent(a1.id)?.status).toBe('running')
+      expect(store.listEvents(run.id, { kind: 'children_spawned' })).toHaveLength(0)
+      expect(onChildrenSpawned).not.toHaveBeenCalled()
+    } finally {
+      store.close()
+    }
+  })
+
+  it('validates terminal agent status inside BEGIN IMMEDIATE for postMessage, pruneBranch, and proposeSolution', async () => {
+    const { store, run, a1 } = createFixture({ branchFactor: 2, maxDepth: 2, maxAgents: 6 })
+    const onMessagePosted = vi.fn()
+    const onBranchPruned = vi.fn()
+    const onSolutionProposed = vi.fn()
+    const terminateAgentSubtree = vi.fn()
+    let seq = 0
+
+    const service = new SprawlToolService({
+      store,
+      harnessPool: TEST_POOL,
+      childIdFactory: (parent) => `${parent.id}-tx-${String((seq += 1))}`,
+      callbacks: {
+        onMessagePosted,
+        onBranchPruned,
+        onSolutionProposed,
+        terminateAgentSubtree,
+      },
+    })
+
+    try {
+      const spawned = await service.spawnChildren(
+        { runId: run.id, agentId: a1.id },
+        {
+          children: [
+            {
+              hypothesis: 'Evaluate ring-buffered lock-free queue',
+              angle: 'Single-producer single-consumer cache line padding',
+            },
+            {
+              hypothesis: 'Evaluate epoll edge-triggered batch poller',
+              angle: 'Amortized syscall event draining',
+            },
+          ],
+        },
+      )
+      const child1 = spawned.children[0]!
+      const child2 = spawned.children[1]!
+      store.transitionAgentStatus(child1.id, 'running')
+      store.transitionAgentStatus(child2.id, 'running')
+
+      // Simulate a concurrent cross-process WAL writer cancelling/pruning the calling agent
+      // right as each operation enters `store.transaction(...)` (after any pre-transaction code would have run).
+      const originalTransaction = store.transaction.bind(store)
+      let cancelOnNextTransactionAgentId: string | null = null
+      vi.spyOn(store, 'transaction').mockImplementation((fn, mode) => {
+        if (cancelOnNextTransactionAgentId !== null) {
+          const targetId = cancelOnNextTransactionAgentId
+          cancelOnNextTransactionAgentId = null
+          store.transitionAgentStatus(targetId, 'cancelled')
+        }
+        return originalTransaction(fn, mode)
+      })
+
+      // 1. postMessage sees cancelled status inside transaction and commits zero messages/events
+      cancelOnNextTransactionAgentId = child1.id
+      await expect(
+        service.postMessage(
+          { runId: run.id, agentId: child1.id },
+          { channel: 'findings', body: 'Should be rejected after concurrent cancel' },
+        ),
+      ).rejects.toMatchObject({
+        code: 'AGENT_NOT_ACTIVE',
+        details: { agentId: child1.id, status: 'cancelled' },
+      })
+      expect(store.listEvents(run.id, { kind: 'message_posted' })).toHaveLength(0)
+      expect(onMessagePosted).not.toHaveBeenCalled()
+
+      // 2. proposeSolution sees cancelled status inside transaction and commits zero proposals/events
+      cancelOnNextTransactionAgentId = child2.id
+      await expect(
+        service.proposeSolution(
+          { runId: run.id, agentId: child2.id },
+          { summary: 'Late proposal racing with cancel' },
+        ),
+      ).rejects.toMatchObject({
+        code: 'AGENT_NOT_ACTIVE',
+        details: { agentId: child2.id, status: 'cancelled' },
+      })
+      expect(store.listProposals(run.id)).toHaveLength(0)
+      expect(store.listEvents(run.id, { kind: 'solution_proposed' })).toHaveLength(0)
+      expect(onSolutionProposed).not.toHaveBeenCalled()
+
+      // 3. pruneBranch sees parent cancelled inside transaction and leaves descendants untouched
+      const grandchild = store.createAgent({
+        id: 'a1-tx-grand',
+        runId: run.id,
+        parentId: a1.id,
+        depth: 1,
+        hypothesis: 'Active sibling descendant',
+        angle: 'Unrelated branch still running',
+        profileName: 'pi-default',
+        harness: 'pi',
+        status: 'running',
+        workspacePath: '/repo/.sprawl/runs/run-svc/worktrees/a1-tx-grand',
+        scopedChannelId: spawned.scopedChannel.id,
+      })
+
+      cancelOnNextTransactionAgentId = a1.id
+      await expect(
+        service.pruneBranch(
+          { runId: run.id, agentId: a1.id },
+          { child_agent_id: grandchild.id, reason: 'Parent cancelled mid-flight' },
+        ),
+      ).rejects.toMatchObject({
+        code: 'AGENT_NOT_ACTIVE',
+        details: { agentId: a1.id, status: 'cancelled' },
+      })
+      expect(store.getAgent(grandchild.id)?.status).toBe('running')
+      expect(store.listEvents(run.id, { kind: 'branch_pruned' })).toHaveLength(0)
+      expect(terminateAgentSubtree).not.toHaveBeenCalled()
+      expect(onBranchPruned).not.toHaveBeenCalled()
+    } finally {
+      vi.restoreAllMocks()
+      store.close()
+    }
+  })
+})

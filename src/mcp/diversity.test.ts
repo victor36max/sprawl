@@ -1,0 +1,466 @@
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import { z } from 'zod'
+import { loadRunConfig } from '@/config/loader'
+import {
+  assertSpawnDiversity,
+  assignProfilesForChildren,
+  extractPoolFromRunConfig,
+  jaccardSimilarity,
+  normalizeTextForSimilarity,
+  tokenizeForDiversity,
+  validateSpawnDiversity,
+} from '@/mcp/diversity'
+import { McpToolError, type HarnessPoolProfile } from '@/mcp/types'
+
+const baseRun = {
+  branchFactor: 3,
+  maxDepth: 2,
+  maxAgents: 10,
+}
+
+const baseParent = {
+  id: 'a1',
+  depth: 0,
+  hypothesis: 'Optimize JSON parser latency across large payloads',
+  angle: 'Profiling hot loop allocation overhead',
+  profileName: 'agy-high',
+  harness: 'agy',
+  model: 'gemini-3-pro',
+}
+
+const diverseChildren = [
+  {
+    hypothesis: 'Replace recursive descent with SIMD structural tape scanner',
+    angle: 'AVX2 bitmask structural indexing',
+  },
+  {
+    hypothesis: 'Eliminate intermediate string allocations via arena buffer slices',
+    angle: 'Zero-copy byte offset views and bump allocator',
+  },
+  {
+    hypothesis: 'Precompile schema-specific specialized deserializers ahead of time',
+    angle: 'Static codegen skipping dynamic key hash lookups',
+  },
+]
+
+describe('diversity contract validator', () => {
+  const tempDirs: string[] = []
+
+  afterEach(() => {
+    while (tempDirs.length > 0) {
+      const dir = tempDirs.pop()
+      if (dir) {
+        rmSync(dir, { recursive: true, force: true })
+      }
+    }
+  })
+  it('normalizes text, stems/filters stopwords, and computes Jaccard similarity accurately', () => {
+    expect(normalizeTextForSimilarity('  Café — Lock-Free!! Queues  ')).toBe(
+      'cafe lock free queues',
+    )
+    expect(tokenizeForDiversity('the and with')).toEqual(new Set(['the', 'and', 'with']))
+    expect(tokenizeForDiversity('')).toEqual(new Set())
+
+    const a = tokenizeForDiversity('Using lock-free queues for batching')
+    const b = tokenizeForDiversity('Lock-free queue batch')
+    expect(jaccardSimilarity(a, b)).toBe(1)
+    expect(jaccardSimilarity(new Set(), new Set())).toBe(1)
+    expect(jaccardSimilarity(a, new Set())).toBe(0)
+  })
+
+  it('accepts genuinely diverse children within branch factor, depth, and agent caps', () => {
+    const result = validateSpawnDiversity({
+      run: baseRun,
+      parent: baseParent,
+      totalAgentsInRun: 3,
+      children: diverseChildren,
+    })
+
+    expect(result).toEqual({
+      ok: true,
+      remainingBudgetAfterSpawn: 4,
+    })
+    expect(
+      assertSpawnDiversity({
+        run: baseRun,
+        parent: baseParent,
+        totalAgentsInRun: 3,
+        children: diverseChildren,
+      }),
+    ).toBe(4)
+  })
+
+  it('enforces exact children.length === branch_factor', () => {
+    const tooFew = validateSpawnDiversity({
+      run: baseRun,
+      parent: baseParent,
+      totalAgentsInRun: 3,
+      children: diverseChildren.slice(0, 2),
+    })
+    expect(tooFew.ok).toBe(false)
+    if (!tooFew.ok) {
+      expect(tooFew.code).toBe('BRANCH_FACTOR_MISMATCH')
+      expect(tooFew.message).toContain('exactly 3 children')
+    }
+  })
+
+  it('enforces parent.depth + 1 <= max_depth', () => {
+    const result = validateSpawnDiversity({
+      run: baseRun,
+      parent: { ...baseParent, depth: 2 },
+      totalAgentsInRun: 3,
+      children: diverseChildren,
+    })
+    expect(result.ok).toBe(false)
+    if (!result.ok) {
+      expect(result.code).toBe('MAX_DEPTH_EXCEEDED')
+      expect(result.message).toContain('max_depth (2)')
+    }
+  })
+
+  it('enforces total_agents + N <= max_agents and returns remaining budget', () => {
+    const result = validateSpawnDiversity({
+      run: { ...baseRun, maxAgents: 5 },
+      parent: baseParent,
+      totalAgentsInRun: 3,
+      children: diverseChildren,
+    })
+    expect(result.ok).toBe(false)
+    if (!result.ok) {
+      expect(result.code).toBe('MAX_AGENTS_EXCEEDED')
+      expect(result.remainingBudget).toBe(2)
+      expect(result.message).toContain('Remaining agent budget: 2')
+    }
+
+    expect(() =>
+      assertSpawnDiversity({
+        run: { ...baseRun, maxAgents: 5 },
+        parent: baseParent,
+        totalAgentsInRun: 3,
+        children: diverseChildren,
+      }),
+    ).toThrow(McpToolError)
+  })
+
+  it('rejects empty or punctuation-only hypothesis or angle fields', () => {
+    const emptyHyp = validateSpawnDiversity({
+      run: baseRun,
+      parent: baseParent,
+      totalAgentsInRun: 3,
+      children: [{ hypothesis: '   ', angle: 'Valid angle' }, ...diverseChildren.slice(1)],
+    })
+    expect(emptyHyp.ok).toBe(false)
+    if (!emptyHyp.ok) {
+      expect(emptyHyp.code).toBe('DIVERSITY_VIOLATION')
+      expect(emptyHyp.message).toContain('Child #1')
+    }
+
+    const punctAngle = validateSpawnDiversity({
+      run: baseRun,
+      parent: baseParent,
+      totalAgentsInRun: 3,
+      children: [
+        diverseChildren[0]!,
+        { hypothesis: 'Valid hyp', angle: '---!!!' },
+        diverseChildren[2]!,
+      ],
+    })
+    expect(punctAngle.ok).toBe(false)
+    if (!punctAngle.ok) {
+      expect(punctAngle.code).toBe('DIVERSITY_VIOLATION')
+      expect(punctAngle.message).toContain('Child #2')
+    }
+  })
+
+  it('rejects near-duplicate sibling hypotheses, angles, and combined phrasing', () => {
+    const dupHyp = validateSpawnDiversity({
+      run: baseRun,
+      parent: baseParent,
+      totalAgentsInRun: 3,
+      children: [
+        {
+          hypothesis: 'Use SIMD structural tape scanner for JSON parsing',
+          angle: 'AVX2 vector masks',
+        },
+        {
+          hypothesis: 'Using SIMD structural tape scanners for JSON parsing',
+          angle: 'NEON ARM vectorization',
+        },
+        diverseChildren[2]!,
+      ],
+    })
+    expect(dupHyp.ok).toBe(false)
+    if (!dupHyp.ok) {
+      expect(dupHyp.code).toBe('DIVERSITY_VIOLATION')
+      expect(dupHyp.violations?.[0]?.kind).toBe('sibling_overlap')
+      expect(dupHyp.violations?.[0]?.field).toBe('hypothesis')
+      expect(dupHyp.message).toContain('Children #1 and #2')
+    }
+
+    const dupAngle = validateSpawnDiversity({
+      run: baseRun,
+      parent: baseParent,
+      totalAgentsInRun: 3,
+      children: [
+        { hypothesis: 'Try custom B-tree index', angle: 'Memory-mapped disk pages' },
+        { hypothesis: 'Switch to LSM compaction', angle: 'Memory-mapped disk page' },
+        diverseChildren[2]!,
+      ],
+    })
+    expect(dupAngle.ok).toBe(false)
+    if (!dupAngle.ok) {
+      expect(dupAngle.code).toBe('DIVERSITY_VIOLATION')
+      expect(dupAngle.violations?.[0]?.field).toBe('angle')
+    }
+  })
+
+  it('rejects identical or near-duplicate hypothesis and angle within the same child', () => {
+    const identicalSelf = validateSpawnDiversity({
+      run: baseRun,
+      parent: baseParent,
+      totalAgentsInRun: 3,
+      children: [
+        { hypothesis: 'Use SIMD scanner', angle: 'Use SIMD scanner' },
+        diverseChildren[1]!,
+        diverseChildren[2]!,
+      ],
+    })
+    expect(identicalSelf.ok).toBe(false)
+    if (!identicalSelf.ok) {
+      expect(identicalSelf.code).toBe('DIVERSITY_VIOLATION')
+      expect(identicalSelf.violations?.[0]?.kind).toBe('self_hypothesis_angle_overlap')
+      expect(identicalSelf.violations?.[0]?.field).toBe('hypothesis_vs_angle')
+      expect(identicalSelf.message).toContain(
+        'Child #1 has identical or near-duplicate hypothesis and angle',
+      )
+    }
+
+    const nearDupSelf = validateSpawnDiversity({
+      run: baseRun,
+      parent: baseParent,
+      totalAgentsInRun: 3,
+      children: [
+        diverseChildren[0]!,
+        {
+          hypothesis: 'Using SIMD structural tape scanners',
+          angle: 'SIMD structural tape scanner',
+        },
+        diverseChildren[2]!,
+      ],
+    })
+    expect(nearDupSelf.ok).toBe(false)
+    if (!nearDupSelf.ok) {
+      expect(nearDupSelf.code).toBe('DIVERSITY_VIOLATION')
+      expect(nearDupSelf.violations?.[0]?.kind).toBe('self_hypothesis_angle_overlap')
+      expect(nearDupSelf.violations?.[0]?.childIndex).toBe(1)
+    }
+  })
+
+  it('rejects overlap with existing children of the same parent or near-identical parent clone', () => {
+    const dupExisting = validateSpawnDiversity({
+      run: baseRun,
+      parent: baseParent,
+      totalAgentsInRun: 3,
+      existingChildren: [
+        {
+          id: 'a1-c1',
+          hypothesis: 'Replace recursive descent with SIMD structural tape scanner',
+          angle: 'AVX2 bitmask indexing',
+        },
+      ],
+      children: diverseChildren,
+    })
+    expect(dupExisting.ok).toBe(false)
+    if (!dupExisting.ok) {
+      expect(dupExisting.violations?.[0]?.kind).toBe('existing_child_overlap')
+      expect(dupExisting.violations?.[0]?.otherAgentId).toBe('a1-c1')
+    }
+
+    const parentClone = validateSpawnDiversity({
+      run: baseRun,
+      parent: baseParent,
+      totalAgentsInRun: 3,
+      children: [
+        {
+          hypothesis: 'Optimize JSON parser latency across large payloads',
+          angle: 'Profiling hot loop allocation overhead',
+        },
+        diverseChildren[1]!,
+        diverseChildren[2]!,
+      ],
+    })
+    expect(parentClone.ok).toBe(false)
+    if (!parentClone.ok) {
+      expect(parentClone.violations?.[0]?.kind).toBe('parent_clone')
+      expect(parentClone.message).toContain('duplicates parent "a1"')
+    }
+  })
+
+  it('extracts harness pool from run.config and diversifies child profile assignments', () => {
+    const pool = extractPoolFromRunConfig({
+      defaultPool: ['pi-default', 'agy-high', 'claude-sonnet'],
+      profiles: {
+        'agy-high': { harness: 'agy', model: 'gemini-3-pro' },
+        'pi-default': { harness: 'pi' },
+        'claude-sonnet': { harness: 'claude', model: 'claude-sonnet-4' },
+        broken: { harness: '' },
+      },
+    })
+    expect(pool.map((p) => p.name)).toEqual(['pi-default', 'agy-high', 'claude-sonnet'])
+
+    // Parent uses agy-high (index 1); rotation starts at index 2 (claude-sonnet) -> pi-default -> agy-high
+    const assigned = assignProfilesForChildren(diverseChildren, pool, baseParent)
+    expect(assigned.map((p) => p.name)).toEqual(['claude-sonnet', 'pi-default', 'agy-high'])
+
+    // Explicit valid profile override is honored and auto-assigned siblings still diversify across the pool
+    const withOverride = assignProfilesForChildren(
+      [{ ...diverseChildren[0]!, profile: 'pi-default' }, diverseChildren[1]!, diverseChildren[2]!],
+      pool,
+      baseParent,
+    )
+    expect(withOverride.map((p) => p.name)).toEqual(['pi-default', 'claude-sonnet', 'agy-high'])
+
+    // Two-profile pool with mixed explicit + auto siblings diversifies regardless of explicit override position
+    const twoPool: HarnessPoolProfile[] = [
+      { name: 'agy-high', harness: 'agy', model: 'gemini-3-pro' },
+      { name: 'pi-default', harness: 'pi', model: null },
+    ]
+    const explicitFirst = assignProfilesForChildren(
+      [{ ...diverseChildren[0]!, profile: 'pi-default' }, diverseChildren[1]!],
+      twoPool,
+      baseParent,
+    )
+    expect(explicitFirst.map((p) => p.name)).toEqual(['pi-default', 'agy-high'])
+
+    const explicitSecond = assignProfilesForChildren(
+      [diverseChildren[0]!, { ...diverseChildren[1]!, profile: 'pi-default' }],
+      twoPool,
+      baseParent,
+    )
+    expect(explicitSecond.map((p) => p.name)).toEqual(['agy-high', 'pi-default'])
+
+    // Unknown profile override throws actionable INVALID_PROFILE error
+    expect(() =>
+      assignProfilesForChildren(
+        [
+          { ...diverseChildren[0]!, profile: 'nonexistent' },
+          diverseChildren[1]!,
+          diverseChildren[2]!,
+        ],
+        pool,
+        baseParent,
+      ),
+    ).toThrow(McpToolError)
+
+    // Empty pool falls back to parent profile and rejects unknown explicit override
+    const emptyPool: HarnessPoolProfile[] = []
+    expect(
+      assignProfilesForChildren(diverseChildren, emptyPool, baseParent).map((p) => p.name),
+    ).toEqual(['agy-high', 'agy-high', 'agy-high'])
+    expect(() =>
+      assignProfilesForChildren(
+        [{ ...diverseChildren[0]!, profile: 'other' }],
+        emptyPool,
+        baseParent,
+      ),
+    ).toThrow(McpToolError)
+  })
+
+  it('extracts harness pool from ResolvedRunConfig (auto-detected, --pool, configDefaultPool) and MergedRunConfig shapes', () => {
+    const tempBase = mkdtempSync(join(tmpdir(), 'sprawl-div-cfg-'))
+    tempDirs.push(tempBase)
+    const emptyHome = join(tempBase, 'home')
+    const emptyCwd = join(tempBase, 'empty-project')
+    mkdirSync(emptyHome, { recursive: true })
+    mkdirSync(emptyCwd, { recursive: true })
+
+    const jsonObjectSchema = z.record(z.string(), z.unknown())
+
+    // 1. Auto-detected ResolvedRunConfig (profiles map is empty, pool.profiles has detected harnesses)
+    const autoDetected = loadRunConfig({
+      cwd: emptyCwd,
+      homeDir: emptyHome,
+      detectAvailable: () => ['agy', 'pi', 'claude'],
+    })
+    const autoSerialized = jsonObjectSchema.parse(JSON.parse(JSON.stringify(autoDetected)))
+    expect(extractPoolFromRunConfig(autoSerialized)).toEqual([
+      { name: 'agy', harness: 'agy', model: null },
+      { name: 'pi', harness: 'pi', model: null },
+      { name: 'claude', harness: 'claude', model: null },
+    ])
+
+    // 2. ResolvedRunConfig with project config + CLI --pool override mixing custom profile and built-in harness
+    const projectDir = join(tempBase, 'configured-project')
+    mkdirSync(join(projectDir, '.sprawl'), { recursive: true })
+    writeFileSync(
+      join(projectDir, '.sprawl', 'config.json'),
+      JSON.stringify({
+        defaultPool: ['pi-fast', 'agy-pro'],
+        profiles: {
+          'agy-pro': { harness: 'agy', model: 'gemini-3-pro' },
+          'pi-fast': { harness: 'pi', model: 'sonnet-4' },
+        },
+      }),
+      'utf8',
+    )
+
+    const cliOverride = loadRunConfig({
+      cwd: projectDir,
+      homeDir: emptyHome,
+      cli: { pool: ['claude', 'agy-pro'] },
+    })
+    const cliSerialized = jsonObjectSchema.parse(JSON.parse(JSON.stringify(cliOverride)))
+    expect(extractPoolFromRunConfig(cliSerialized)).toEqual([
+      { name: 'claude', harness: 'claude', model: null },
+      { name: 'agy-pro', harness: 'agy', model: 'gemini-3-pro' },
+    ])
+
+    // 3. ResolvedRunConfig using project defaultPool (configDefaultPool)
+    const configDefault = loadRunConfig({
+      cwd: projectDir,
+      homeDir: emptyHome,
+    })
+    const configSerialized = jsonObjectSchema.parse(JSON.parse(JSON.stringify(configDefault)))
+    expect(extractPoolFromRunConfig(configSerialized)).toEqual([
+      { name: 'pi-fast', harness: 'pi', model: 'sonnet-4' },
+      { name: 'agy-pro', harness: 'agy', model: 'gemini-3-pro' },
+    ])
+
+    // 4. MergedRunConfig shape without resolved `pool` object (`cliPool` takes precedence over `configDefaultPool`)
+    expect(
+      extractPoolFromRunConfig({
+        cliPool: ['codex', 'agy-pro'],
+        configDefaultPool: ['pi-fast'],
+        profiles: {
+          'agy-pro': { name: 'agy-pro', harness: 'agy', model: 'gemini-3-pro' },
+          'pi-fast': { name: 'pi-fast', harness: 'pi', model: 'sonnet-4' },
+        },
+      }),
+    ).toEqual([
+      { name: 'codex', harness: 'codex', model: null },
+      { name: 'agy-pro', harness: 'agy', model: 'gemini-3-pro' },
+    ])
+
+    // 5. MergedRunConfig with only `configDefaultPool` + `profiles`
+    expect(
+      extractPoolFromRunConfig({
+        configDefaultPool: ['pi-fast', 'agy'],
+        profiles: {
+          'pi-fast': { name: 'pi-fast', harness: 'pi' },
+        },
+      }),
+    ).toEqual([
+      { name: 'pi-fast', harness: 'pi', model: null },
+      { name: 'agy', harness: 'agy', model: null },
+    ])
+
+    // 6. Empty or malformed config returns []
+    expect(extractPoolFromRunConfig({})).toEqual([])
+    expect(
+      extractPoolFromRunConfig({ pool: { profiles: [{ name: '', harness: 'agy' }] } }),
+    ).toEqual([])
+  })
+})

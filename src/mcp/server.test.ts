@@ -1,0 +1,590 @@
+import { mkdtempSync, rmSync } from 'node:fs'
+import { Server } from 'node:http'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { PassThrough } from 'node:stream'
+import { Client } from '@modelcontextprotocol/sdk/client/index.js'
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
+import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { z } from 'zod'
+import { LocalMcpServer, connectStdioMcpServer, startLocalMcpServer } from '@/mcp/server'
+import { SprawlToolService } from '@/mcp/tool-service'
+import { createRunDirectory, SprawlStore } from '@/store/index'
+
+const textBlockSchema = z.object({ type: z.literal('text'), text: z.string() })
+const jsonRecordSchema = z.record(z.string(), z.unknown())
+const errorPayloadSchema = z.object({
+  error: z.object({
+    code: z.string(),
+    message: z.string(),
+    details: z.record(z.string(), z.unknown()).optional(),
+  }),
+})
+const messagesPayloadSchema = z.object({
+  messages: z.array(z.object({ body: z.string() })),
+})
+const spawnPayloadSchema = z.object({
+  children: z.array(z.object({ id: z.string() })),
+  remainingAgentBudget: z.number(),
+})
+const proposalPayloadSchema = z.object({
+  proposal: z.object({ agentId: z.string() }),
+})
+
+interface ParsedToolPayload {
+  readonly isError: boolean
+  readonly data: Record<string, unknown>
+}
+
+const callToolEnvelopeSchema = z.object({
+  isError: z.boolean().optional(),
+  content: z.array(z.unknown()).optional(),
+})
+
+function parseCallToolResult(result: unknown): ParsedToolPayload {
+  const envelope = callToolEnvelopeSchema.parse(result)
+  const blocks = envelope.content ?? []
+  let text: string | undefined
+  for (const block of blocks) {
+    const parsed = textBlockSchema.safeParse(block)
+    if (parsed.success) {
+      text = parsed.data.text
+      break
+    }
+  }
+  const data = text ? jsonRecordSchema.parse(JSON.parse(text)) : {}
+  return {
+    isError: Boolean(envelope.isError),
+    data,
+  }
+}
+
+async function connectHttpClient(endpointUrl: string): Promise<{
+  readonly client: Client
+  readonly transport: StreamableHTTPClientTransport
+  close(): Promise<void>
+}> {
+  const client = new Client({ name: 'test-mcp-client', version: '1.0.0' })
+  const transport = new StreamableHTTPClientTransport(new URL(endpointUrl))
+  await client.connect(transport)
+  return {
+    client,
+    transport,
+    async close(): Promise<void> {
+      await client.close().catch(() => {})
+      await transport.close().catch(() => {})
+    },
+  }
+}
+
+describe('LocalMcpServer end-to-end over Streamable HTTP and stdio', () => {
+  const tempDirs: string[] = []
+  const cleanups: Array<() => Promise<void> | void> = []
+
+  afterEach(async () => {
+    while (cleanups.length > 0) {
+      const fn = cleanups.pop()
+      await fn?.()
+    }
+    while (tempDirs.length > 0) {
+      const dir = tempDirs.pop()
+      if (dir) {
+        rmSync(dir, { recursive: true, force: true })
+      }
+    }
+  })
+
+  function createDiskFixture() {
+    const tempBase = mkdtempSync(join(tmpdir(), 'sprawl-mcp-test-'))
+    tempDirs.push(tempBase)
+    const runDir = createRunDirectory('run-http-1', { baseDir: tempBase })
+    const store = SprawlStore.openForRunDir(runDir)
+    cleanups.push(() => store.close())
+
+    const { run, channels } = store.createRun({
+      id: 'run-http-1',
+      prompt: 'Optimize distributed cache eviction',
+      mode: 'repo',
+      rootPath: tempBase,
+      baseCommit: 'deadbeef',
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 4,
+      maxConcurrent: 4,
+      config: {
+        defaultPool: ['agy-high', 'pi-default'],
+        profiles: {
+          'agy-high': { harness: 'agy', model: 'gemini-3-pro' },
+          'pi-default': { harness: 'pi' },
+        },
+      },
+    })
+
+    const a1 = store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'S3-FIFO eviction queue reduces lock contention',
+      angle: 'Two-queue ghost table',
+      profileName: 'agy-high',
+      harness: 'agy',
+      model: 'gemini-3-pro',
+      status: 'running',
+      workspacePath: runDir.worktreePath('a1'),
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    const a2 = store.createAgent({
+      id: 'a2',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Segmented LRU with epoch sampling',
+      angle: 'Probabilistic promotion window',
+      profileName: 'pi-default',
+      harness: 'pi',
+      status: 'sleeping',
+      workspacePath: runDir.worktreePath('a2'),
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    return { store, run, channels, a1, a2 }
+  }
+
+  it('exposes all 5 tools via real MCP Client over 127.0.0.1:0, enforces diversity/ownership/watermarks, and closes cleanly', async () => {
+    const { store, run, a1, a2 } = createDiskFixture()
+    const onMessagePosted = vi.fn()
+    const onChildrenSpawned = vi.fn()
+    const onBranchPruned = vi.fn()
+    const onSolutionProposed = vi.fn()
+
+    const service = new SprawlToolService({
+      store,
+      callbacks: {
+        onMessagePosted,
+        onChildrenSpawned,
+        onBranchPruned,
+        onSolutionProposed,
+      },
+    })
+
+    const server = await startLocalMcpServer({
+      service,
+      defaultRunId: run.id,
+    })
+    cleanups.push(() => server.close())
+
+    expect(server.isListening).toBe(true)
+    expect(server.host).toBe('127.0.0.1')
+    expect(server.port).toBeGreaterThan(0)
+
+    const a1Conn = await connectHttpClient(server.getAgentEndpointUrl(a1.id))
+    cleanups.push(() => a1Conn.close())
+    const a2Conn = await connectHttpClient(server.getAgentEndpointUrl(a2.id, run.id))
+    cleanups.push(() => a2Conn.close())
+
+    // 1. Verify all 5 tools are listed
+    const listed = await a1Conn.client.listTools()
+    expect(listed.tools.map((tool) => tool.name).toSorted()).toEqual([
+      'post_message',
+      'propose_solution',
+      'prune_branch',
+      'read_messages',
+      'spawn_children',
+    ])
+
+    // 2. post_message & read_messages unread watermark isolation
+    const postRes = parseCallToolResult(
+      await a1Conn.client.callTool({
+        name: 'post_message',
+        arguments: {
+          channel: 'findings',
+          body: 'Ghost queue hit rate improved +14.2%',
+          metadata: { deltaPct: 14.2 },
+        },
+      }),
+    )
+    expect(postRes.isError).toBe(false)
+    expect(postRes.data['wakeCandidateAgentIds']).toEqual([a2.id])
+    expect(onMessagePosted).toHaveBeenCalledTimes(1)
+
+    const a1Read = parseCallToolResult(
+      await a1Conn.client.callTool({ name: 'read_messages', arguments: {} }),
+    )
+    expect(a1Read.isError).toBe(false)
+    expect(a1Read.data['messages']).toEqual([])
+
+    const a2Read1 = parseCallToolResult(
+      await a2Conn.client.callTool({ name: 'read_messages', arguments: {} }),
+    )
+    expect(a2Read1.isError).toBe(false)
+    expect(messagesPayloadSchema.parse(a2Read1.data).messages.map((m) => m.body)).toEqual([
+      'Ghost queue hit rate improved +14.2%',
+    ])
+
+    const a2Read2 = parseCallToolResult(
+      await a2Conn.client.callTool({ name: 'read_messages', arguments: {} }),
+    )
+    expect(a2Read2.data['messages']).toEqual([])
+
+    // 3. spawn_children rejects near-duplicate children with actionable error
+    const dupSpawnRes = parseCallToolResult(
+      await a1Conn.client.callTool({
+        name: 'spawn_children',
+        arguments: {
+          children: [
+            {
+              hypothesis: 'Tune ghost queue capacity ratio for hot keys',
+              angle: 'Dynamic ring sizing',
+            },
+            {
+              hypothesis: 'Tuning ghost queue capacity ratios for hot keys',
+              angle: 'Adaptive ring sizing',
+            },
+          ],
+        },
+      }),
+    )
+    expect(dupSpawnRes.isError).toBe(true)
+    expect(errorPayloadSchema.parse(dupSpawnRes.data).error.code).toBe('DIVERSITY_VIOLATION')
+
+    // 4. spawn_children accepts genuinely diverse children and transitions parent to sleeping
+    const okSpawnRes = parseCallToolResult(
+      await a1Conn.client.callTool({
+        name: 'spawn_children',
+        arguments: {
+          children: [
+            {
+              hypothesis: 'Partition cache buckets by NUMA node affinity',
+              angle: 'Per-socket shard routing table',
+            },
+            {
+              hypothesis: 'Compress cold value payloads using Zstandard dictionaries',
+              angle: 'Trained dictionary slab storage',
+            },
+          ],
+        },
+      }),
+    )
+    expect(okSpawnRes.isError).toBe(false)
+    const spawned = spawnPayloadSchema.parse(okSpawnRes.data)
+    const spawnedChildren = spawned.children
+    expect(spawnedChildren).toHaveLength(2)
+    expect(spawned.remainingAgentBudget).toBe(0)
+    expect(onChildrenSpawned).toHaveBeenCalledTimes(1)
+
+    // 5. Over-cap spawn returns MAX_AGENTS_EXCEEDED with remainingBudget = 0
+    const capRes = parseCallToolResult(
+      await a2Conn.client.callTool({
+        name: 'spawn_children',
+        arguments: {
+          children: [
+            { hypothesis: 'Add bloom filter admission gate', angle: 'TinyLFU sketch' },
+            { hypothesis: 'Use direct-mapped flash spillover', angle: 'NVMe ring log' },
+          ],
+        },
+      }),
+    )
+    expect(capRes.isError).toBe(true)
+    expect(errorPayloadSchema.parse(capRes.data).error).toMatchObject({
+      code: 'MAX_AGENTS_EXCEEDED',
+      details: { remainingBudget: 0 },
+    })
+
+    // 6. prune_branch rejects non-descendant prune by a2, allows descendant prune by a1
+    const targetChildId = spawnedChildren[0]!.id
+    const badPruneRes = parseCallToolResult(
+      await a2Conn.client.callTool({
+        name: 'prune_branch',
+        arguments: { child_agent_id: targetChildId, reason: 'Not my child' },
+      }),
+    )
+    expect(badPruneRes.isError).toBe(true)
+    expect(errorPayloadSchema.parse(badPruneRes.data).error.code).toBe('OWNERSHIP_VIOLATION')
+
+    const goodPruneRes = parseCallToolResult(
+      await a1Conn.client.callTool({
+        name: 'prune_branch',
+        arguments: { child_agent_id: targetChildId, reason: 'NUMA partitioning added 9% overhead' },
+      }),
+    )
+    expect(goodPruneRes.isError).toBe(false)
+    expect(onBranchPruned).toHaveBeenCalledTimes(1)
+
+    // 7. propose_solution records proposal
+    const proposeRes = parseCallToolResult(
+      await a2Conn.client.callTool({
+        name: 'propose_solution',
+        arguments: {
+          summary: 'Epoch-sampled SLRU cuts p99 latency by 28%',
+          artifacts: ['bench/slru.csv'],
+        },
+      }),
+    )
+    expect(proposeRes.isError).toBe(false)
+    expect(proposalPayloadSchema.parse(proposeRes.data).proposal.agentId).toBe(a2.id)
+    expect(onSolutionProposed).toHaveBeenCalledTimes(1)
+
+    // 8. Clean close releases port and is idempotent
+    const healthUrl = `${server.baseUrl}/health`
+    const healthBefore = await fetch(healthUrl)
+    expect(healthBefore.status).toBe(200)
+
+    await a1Conn.close()
+    await a2Conn.close()
+    await server.close()
+    await server.close() // idempotent
+    expect(server.isListening).toBe(false)
+    await expect(fetch(healthUrl)).rejects.toThrow()
+  })
+
+  it('handles HTTP protocol edge cases (404, 405, 400, query/header routing) cleanly', async () => {
+    const { store, run, a1 } = createDiskFixture()
+    const service = new SprawlToolService({ store })
+    const server = new LocalMcpServer({ service })
+    await server.start()
+    cleanups.push(() => server.close())
+
+    const notFound = await fetch(`${server.baseUrl}/unknown`)
+    expect(notFound.status).toBe(404)
+
+    const methodNotAllowedHealth = await fetch(`${server.baseUrl}/health`, { method: 'POST' })
+    expect(methodNotAllowedHealth.status).toBe(405)
+
+    const getMcp = await fetch(`${server.baseUrl}/mcp/runs/${run.id}/agents/${a1.id}`, {
+      method: 'GET',
+      headers: { accept: 'text/event-stream' },
+    })
+    expect(getMcp.status).toBe(405)
+    expect(getMcp.headers.get('allow')).toBe('POST')
+
+    const missingContext = await fetch(`${server.baseUrl}/mcp`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+    })
+    expect(missingContext.status).toBe(400)
+
+    // Query-string / header-based endpoint also works with real MCP client
+    const queryConn = await connectHttpClient(
+      `${server.baseUrl}/mcp?runId=${encodeURIComponent(run.id)}&agentId=${encodeURIComponent(a1.id)}`,
+    )
+    cleanups.push(() => queryConn.close())
+    const tools = await queryConn.client.listTools()
+    expect(tools.tools).toHaveLength(5)
+  })
+
+  it('supports per-agent stdio MCP transport via connectStdioMcpServer', async () => {
+    const { store, run, a1 } = createDiskFixture()
+    const service = new SprawlToolService({ store })
+    const stdin = new PassThrough()
+    const stdout = new PassThrough()
+
+    const stdioHandle = await connectStdioMcpServer(
+      service,
+      { runId: run.id, agentId: a1.id },
+      { stdin, stdout },
+    )
+    cleanups.push(() => stdioHandle.close())
+
+    const responseLine = new Promise<string>((resolve, reject) => {
+      let buffer = ''
+      const timer = setTimeout(() => {
+        reject(new Error('Timed out waiting for stdio MCP initialize response'))
+      }, 3000)
+      stdout.on('data', (chunk: Buffer) => {
+        buffer += chunk.toString('utf8')
+        if (buffer.includes('\n')) {
+          clearTimeout(timer)
+          resolve(buffer)
+        }
+      })
+    })
+
+    stdin.write(
+      `${JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2025-11-25',
+          capabilities: {},
+          clientInfo: { name: 'stdio-test', version: '1.0.0' },
+        },
+      })}\n`,
+    )
+
+    expect(await responseLine).toContain('"sprawl-mcp"')
+
+    await stdioHandle.close()
+  })
+
+  it('guards close() during an in-flight start(), deduplicates concurrent start(), and brackets IPv6 hosts in baseUrl', async () => {
+    const { store, run } = createDiskFixture()
+    const service = new SprawlToolService({ store })
+
+    // 1. close() called while start() is still in flight leaves no leaked listening socket
+    const racingServer = new LocalMcpServer({ service, defaultRunId: run.id })
+    cleanups.push(() => racingServer.close())
+    const startP = racingServer.start()
+    const closeP = racingServer.close()
+    await Promise.all([startP, closeP])
+    expect(racingServer.isListening).toBe(false)
+
+    // 2. Concurrent start() calls share the same bound listener cleanly
+    const sharedServer = new LocalMcpServer({ service, defaultRunId: run.id })
+    cleanups.push(() => sharedServer.close())
+    const [s1, s2] = await Promise.all([sharedServer.start(), sharedServer.start()])
+    expect(s1).toBe(sharedServer)
+    expect(s2).toBe(sharedServer)
+    expect(sharedServer.isListening).toBe(true)
+    await sharedServer.close()
+    expect(sharedServer.isListening).toBe(false)
+
+    // 3. IPv6 loopback host formats bracketed URL when IPv6 loopback is supported by the host
+    const ipv6Server = new LocalMcpServer({ service, defaultRunId: run.id, host: '::1' })
+    cleanups.push(() => ipv6Server.close())
+    try {
+      await ipv6Server.start()
+      expect(ipv6Server.baseUrl).toBe(`http://[::1]:${String(ipv6Server.port)}`)
+      const health = await fetch(`${ipv6Server.baseUrl}/health`)
+      expect(health.status).toBe(200)
+    } catch (error) {
+      const code =
+        typeof error === 'object' && error !== null && 'code' in error ? error.code : undefined
+      if (code !== 'EADDRNOTAVAIL' && code !== 'EAFNOSUPPORT') {
+        throw error
+      }
+    }
+  })
+
+  it('rejects requests with 503 during close(), queues restart start() until close() completes, and recovers from close() errors', async () => {
+    const { store, run, a1 } = createDiskFixture()
+
+    let toolReached!: () => void
+    const toolReachedPromise = new Promise<void>((resolve) => {
+      toolReached = resolve
+    })
+    let releaseTool!: () => void
+    const releaseToolPromise = new Promise<void>((resolve) => {
+      releaseTool = resolve
+    })
+
+    const service = new SprawlToolService({
+      store,
+      callbacks: {
+        async onMessagePosted() {
+          toolReached()
+          await releaseToolPromise
+        },
+      },
+    })
+
+    const server = new LocalMcpServer({ service, defaultRunId: run.id })
+    cleanups.push(async () => {
+      vi.restoreAllMocks()
+      releaseTool()
+      await server.close().catch(() => {})
+    })
+
+    await server.start()
+    const firstPort = server.port
+    expect(server.getAgentEndpointUrl(a1.id)).toBe(`${server.baseUrl}/mcp/agents/${a1.id}`)
+    expect(server.getAgentEndpointUrl(a1.id, 'other-run')).toBe(
+      `${server.baseUrl}/mcp/runs/other-run/agents/${a1.id}`,
+    )
+
+    // Hold an active MCP tool request in flight so close() enters handle teardown
+    const conn = await connectHttpClient(server.getAgentEndpointUrl(a1.id))
+    cleanups.push(() => conn.close())
+    const inFlightCall = conn.client
+      .callTool({
+        name: 'post_message',
+        arguments: { channel: 'findings', body: 'In-flight request during shutdown' },
+      })
+      .catch(() => null)
+
+    await toolReachedPromise
+
+    // Pause StreamableHTTPServerTransport.close so we can deterministically race fetch() & start() against closing=true
+    let closeEntered!: () => void
+    const closeEnteredPromise = new Promise<void>((resolve) => {
+      closeEntered = resolve
+    })
+    let releaseTransportClose!: () => void
+    const releaseTransportClosePromise = new Promise<void>((resolve) => {
+      releaseTransportClose = resolve
+    })
+
+    const transportCloseSpy = vi
+      .spyOn(StreamableHTTPServerTransport.prototype, 'close')
+      .mockImplementation(async function (this: StreamableHTTPServerTransport) {
+        transportCloseSpy.mockRestore()
+        closeEntered()
+        await releaseTransportClosePromise
+        return this.close()
+      })
+
+    const closePromise = server.close()
+    await closeEnteredPromise
+    expect(server.isListening).toBe(false)
+
+    // 1. Incoming HTTP request while closing receives 503 immediately instead of spawning a new McpServer handle
+    const duringShutdown = await fetch(server.getAgentEndpointUrl(a1.id), {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 99, method: 'tools/list', params: {} }),
+    })
+    expect(duringShutdown.status).toBe(503)
+    expect(await duringShutdown.json()).toMatchObject({
+      jsonrpc: '2.0',
+      error: { message: 'Server is shutting down.' },
+    })
+
+    // 2. start() called while close() is in progress waits for teardown and restarts cleanly
+    const restartPromise = server.start()
+
+    releaseTransportClose()
+    releaseTool()
+    await closePromise
+    await inFlightCall
+    transportCloseSpy.mockRestore()
+
+    const restarted = await restartPromise
+    expect(restarted).toBe(server)
+    expect(server.isListening).toBe(true)
+    expect(server.port).toBeGreaterThan(0)
+    expect(firstPort).toBeGreaterThan(0)
+
+    const healthAfterRestart = await fetch(`${server.baseUrl}/health`)
+    expect(healthAfterRestart.status).toBe(200)
+
+    // 3. A server.close() error still clears internal state in `finally` so the instance is not wedged
+    const closeErrSpy = vi.spyOn(Server.prototype, 'close').mockImplementation(function (
+      this: Server,
+      callback?: (err?: Error) => void,
+    ): Server {
+      closeErrSpy.mockRestore()
+      return this.close(() => {
+        callback?.(new Error('simulated close failure'))
+      })
+    })
+
+    await expect(server.close()).rejects.toThrow('simulated close failure')
+    closeErrSpy.mockRestore()
+    expect(server.isListening).toBe(false)
+
+    // Subsequent close() is a clean no-op and start() can recover cleanly
+    await server.close()
+    await server.start()
+    expect(server.isListening).toBe(true)
+    const healthAfterRecovery = await fetch(`${server.baseUrl}/health`)
+    expect(healthAfterRecovery.status).toBe(200)
+  })
+})
