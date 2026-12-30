@@ -1,0 +1,125 @@
+import { describe, expect, it } from 'vitest'
+import {
+  ConfigError,
+  DEFAULT_RUN_CONFIG,
+  normalizeHarnessProfile,
+  parseConfigObject,
+} from '@/config/schema'
+
+describe('config schema validation', () => {
+  it('accepts the documented harness pool config shape including effort and thinking', () => {
+    const parsed = parseConfigObject(
+      {
+        defaultPool: ['agy-high', 'pi-default'],
+        criticProfile: 'pi-default',
+        profiles: {
+          'agy-high': {
+            harness: 'agy',
+            effort: 'high',
+          },
+          'pi-default': {
+            harness: 'pi',
+            thinking: 'high',
+          },
+          'custom-shell': {
+            harness: 'shell',
+            command: './scripts/agent.sh',
+            extraArgs: ['--fast'],
+          },
+        },
+        branchFactor: 4,
+        maxDepth: 2,
+        maxAgents: 12,
+        maxConcurrent: 4,
+        maxTime: '60m',
+        maxCost: 25.5,
+        verify: 'bun test',
+        verifyMode: 'numeric',
+        targetScore: 99.5,
+        direction: 'min',
+        sandbox: true,
+        headless: true,
+        output: './out',
+      },
+      '.sprawl/config.json',
+    )
+
+    expect(parsed.defaultPool).toEqual(['agy-high', 'pi-default'])
+    expect(parsed.profiles?.['pi-default']?.thinking).toBe('high')
+    expect(DEFAULT_RUN_CONFIG).toEqual({
+      branchFactor: 3,
+      maxDepth: 3,
+      maxAgents: 20,
+      maxConcurrent: 6,
+      verifyMode: 'pass-fail',
+      direction: 'max',
+      sandbox: false,
+      headless: false,
+    })
+  })
+
+  it('rejects unknown top-level and profile keys strictly', () => {
+    expect(() => parseConfigObject({ unknownKey: true }, '.sprawl/config.json')).toThrow(
+      ConfigError,
+    )
+
+    expect(() =>
+      parseConfigObject(
+        {
+          profiles: {
+            bad: {
+              harness: 'agy',
+              unexpectedField: 123,
+            },
+          },
+        },
+        '.sprawl/config.json',
+      ),
+    ).toThrow(/Invalid configuration in \.sprawl\/config\.json/)
+  })
+
+  it('rejects shell profiles without a command, invalid durations, and blank profile names', () => {
+    expect(() =>
+      parseConfigObject(
+        {
+          profiles: {
+            'broken-shell': { harness: 'shell' },
+          },
+        },
+        'test.json',
+      ),
+    ).toThrow(/shell harness profiles must specify a non-empty "command"/)
+
+    expect(() => parseConfigObject({ maxTime: 'not-a-duration' }, 'test.json')).toThrow(
+      /Invalid duration "not-a-duration"/,
+    )
+
+    expect(() =>
+      parseConfigObject(
+        {
+          profiles: {
+            '   ': { harness: 'agy' },
+          },
+        },
+        'test.json',
+      ),
+    ).toThrow(/profile name must be a non-empty string/)
+  })
+
+  it('normalizes harness profiles omitting undefined optional properties', () => {
+    const profile = normalizeHarnessProfile('agy-high', {
+      harness: 'agy',
+      effort: 'high',
+      extraArgs: ['--foo'],
+    })
+
+    expect(profile).toEqual({
+      name: 'agy-high',
+      harness: 'agy',
+      effort: 'high',
+      extraArgs: ['--foo'],
+    })
+    expect('model' in profile).toBe(false)
+    expect('thinking' in profile).toBe(false)
+  })
+})

@@ -1,0 +1,163 @@
+import { z } from 'zod'
+import { DurationParseError, parseDurationMs } from '@/config/duration'
+
+export const HARNESS_KINDS = ['agy', 'pi', 'claude', 'codex', 'shell'] as const
+export type HarnessKind = (typeof HARNESS_KINDS)[number]
+
+export const AUTO_DETECT_HARNESSES = ['agy', 'pi', 'claude', 'codex'] as const
+export type AutoDetectHarnessKind = (typeof AUTO_DETECT_HARNESSES)[number]
+
+export const VERIFY_MODES = ['pass-fail', 'numeric'] as const
+export type VerifyMode = (typeof VERIFY_MODES)[number]
+
+export const VERIFY_DIRECTIONS = ['max', 'min'] as const
+export type VerifyDirection = (typeof VERIFY_DIRECTIONS)[number]
+
+export const HEADLESS_FORMATS = ['json', 'text'] as const
+export type HeadlessFormat = (typeof HEADLESS_FORMATS)[number]
+
+export const DEFAULT_RUN_CONFIG = {
+  branchFactor: 3,
+  maxDepth: 3,
+  maxAgents: 20,
+  maxConcurrent: 6,
+  verifyMode: 'pass-fail' as VerifyMode,
+  direction: 'max' as VerifyDirection,
+  sandbox: false,
+  headless: false,
+} as const
+
+export interface HarnessProfile {
+  readonly name: string
+  readonly harness: HarnessKind
+  readonly command?: string
+  readonly model?: string
+  readonly effort?: string
+  readonly thinking?: string
+  readonly extraArgs?: readonly string[]
+}
+
+const nonEmptyTrimmedString = z.string().trim().min(1, 'must be a non-empty string')
+
+export const HarnessProfileInputSchema = z
+  .strictObject({
+    harness: z.enum(HARNESS_KINDS),
+    command: nonEmptyTrimmedString.optional(),
+    model: nonEmptyTrimmedString.optional(),
+    effort: nonEmptyTrimmedString.optional(),
+    thinking: nonEmptyTrimmedString.optional(),
+    extraArgs: z.array(z.string()).optional(),
+  })
+  .superRefine((value, ctx) => {
+    if (value.harness === 'shell' && value.command === undefined) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['command'],
+        message: 'shell harness profiles must specify a non-empty "command"',
+      })
+    }
+  })
+
+export type HarnessProfileInput = z.infer<typeof HarnessProfileInputSchema>
+
+export const ConfigFileSchema = z
+  .strictObject({
+    defaultPool: z
+      .array(nonEmptyTrimmedString)
+      .min(1, 'must contain at least one profile name')
+      .optional(),
+    criticProfile: nonEmptyTrimmedString.optional(),
+    profiles: z.record(z.string(), HarnessProfileInputSchema).optional(),
+    branchFactor: z.number().int().min(1, 'must be an integer >= 1').optional(),
+    maxDepth: z.number().int().min(0, 'must be an integer >= 0').optional(),
+    maxAgents: z.number().int().min(1, 'must be an integer >= 1').optional(),
+    maxConcurrent: z.number().int().min(1, 'must be an integer >= 1').optional(),
+    maxTime: nonEmptyTrimmedString.optional(),
+    maxCost: z.number().finite().positive('must be a positive number').optional(),
+    verify: nonEmptyTrimmedString.optional(),
+    verifyMode: z.enum(VERIFY_MODES).optional(),
+    targetScore: z.number().finite('must be a finite number').optional(),
+    direction: z.enum(VERIFY_DIRECTIONS).optional(),
+    sandbox: z.boolean().optional(),
+    headless: z.boolean().optional(),
+    output: nonEmptyTrimmedString.optional(),
+  })
+  .superRefine((value, ctx) => {
+    if (value.maxTime !== undefined) {
+      try {
+        parseDurationMs(value.maxTime)
+      } catch (error) {
+        const message =
+          error instanceof DurationParseError ? error.message : 'invalid duration string'
+        ctx.addIssue({
+          code: 'custom',
+          path: ['maxTime'],
+          message,
+        })
+      }
+    }
+
+    if (value.profiles !== undefined) {
+      for (const key of Object.keys(value.profiles)) {
+        if (key.trim().length === 0) {
+          ctx.addIssue({
+            code: 'custom',
+            path: ['profiles', key],
+            message: 'profile name must be a non-empty string',
+          })
+        }
+      }
+    }
+  })
+
+export type ConfigFile = z.infer<typeof ConfigFileSchema>
+
+export type ConfigErrorCode =
+  | 'INVALID_JSON'
+  | 'INVALID_CONFIG'
+  | 'UNKNOWN_PROFILE'
+  | 'NO_HARNESS_AVAILABLE'
+  | 'INVALID_OPTIONS'
+  | 'READ_ERROR'
+
+export class ConfigError extends Error {
+  readonly code: ConfigErrorCode
+  readonly sourcePath?: string
+
+  constructor(code: ConfigErrorCode, message: string, sourcePath?: string) {
+    super(message)
+    this.name = 'ConfigError'
+    this.code = code
+    if (sourcePath !== undefined) {
+      this.sourcePath = sourcePath
+    }
+  }
+}
+
+export function normalizeHarnessProfile(name: string, input: HarnessProfileInput): HarnessProfile {
+  return {
+    name,
+    harness: input.harness,
+    ...(input.command !== undefined ? { command: input.command } : {}),
+    ...(input.model !== undefined ? { model: input.model } : {}),
+    ...(input.effort !== undefined ? { effort: input.effort } : {}),
+    ...(input.thinking !== undefined ? { thinking: input.thinking } : {}),
+    ...(input.extraArgs !== undefined ? { extraArgs: [...input.extraArgs] } : {}),
+  }
+}
+
+export function formatZodError(error: z.ZodError, sourceLabel: string): string {
+  const details = error.issues.map((issue) => {
+    const path = issue.path.length > 0 ? issue.path.join('.') : '<root>'
+    return `  - ${path}: ${issue.message}`
+  })
+  return `Invalid configuration in ${sourceLabel}:\n${details.join('\n')}`
+}
+
+export function parseConfigObject(raw: unknown, sourceLabel: string): ConfigFile {
+  const result = ConfigFileSchema.safeParse(raw)
+  if (!result.success) {
+    throw new ConfigError('INVALID_CONFIG', formatZodError(result.error, sourceLabel), sourceLabel)
+  }
+  return result.data
+}

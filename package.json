@@ -19,7 +19,8 @@
     "smoke:cli": "bun run build:cli && ./dist/sprawl --version && ./dist/sprawl --help"
   },
   "dependencies": {
-    "@earendil-works/pi-tui": "^1.12.0"
+    "@earendil-works/pi-tui": "^1.12.0",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@tsconfig/strictest": "^2.0.9",
