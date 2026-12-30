@@ -11,8 +11,9 @@ import {
   visibleWidth,
   wrapTextWithAnsi,
 } from '@earendil-works/pi-tui'
-import { AUTO_DETECT_HARNESSES, type HarnessProfile } from '@/config/index'
+import { AUTO_DETECT_HARNESSES, type ConfigScope, type HarnessProfile } from '@/config/index'
 import type { ExposureTheme, ZoneToken } from './theme'
+import { PROSE_MAX_MEASURE } from './types'
 
 export function createExposureSettingsTheme(theme: ExposureTheme): SettingsListTheme {
   return {
@@ -182,9 +183,10 @@ export class InlineValueEditorSubmenu implements Component, Focusable {
     lines.push(theme.paintLine(titleLine, safeWidth, bg))
 
     if (this.options.subtitle) {
+      const subtitleWidth = Math.max(1, Math.min(PROSE_MAX_MEASURE, safeWidth - 2))
       for (const wrapped of wrapTextWithAnsi(
         theme.style(this.options.subtitle, 'Z8'),
-        Math.max(1, safeWidth - 2),
+        subtitleWidth,
       )) {
         lines.push(theme.paintLine(`  ${wrapped}`, safeWidth, bg))
       }
@@ -236,6 +238,79 @@ export class InlineValueEditorSubmenu implements Component, Focusable {
     this.cachedWidth = safeWidth
     this.cachedLines = lines
     return lines
+  }
+}
+
+export interface ManagedInlineSubmenuOptions extends Omit<
+  InlineValueEditorOptions,
+  'onConfirm' | 'onCancel'
+> {
+  readonly isFocused: boolean
+  readonly onSubmenuChange: (submenu: InlineValueEditorSubmenu | undefined) => void
+  readonly onApply: (raw: string) => string | undefined
+  readonly done: (selectedValue?: string) => void
+  readonly onAfterChange?: () => void
+}
+
+export function createManagedInlineValueSubmenu(
+  options: ManagedInlineSubmenuOptions,
+): InlineValueEditorSubmenu {
+  const editor = new InlineValueEditorSubmenu({
+    title: options.title,
+    ...(options.subtitle !== undefined ? { subtitle: options.subtitle } : {}),
+    initialValue: options.initialValue,
+    ...(options.placeholder !== undefined ? { placeholder: options.placeholder } : {}),
+    ...(options.presets !== undefined ? { presets: options.presets } : {}),
+    ...(options.bgToken !== undefined ? { bgToken: options.bgToken } : {}),
+    theme: options.theme,
+    ...(options.validate !== undefined ? { validate: options.validate } : {}),
+    onConfirm: (raw) => {
+      options.onSubmenuChange(undefined)
+      const nextLabel = options.onApply(raw)
+      options.done(nextLabel)
+      options.onAfterChange?.()
+    },
+    onCancel: () => {
+      options.onSubmenuChange(undefined)
+      options.done()
+      options.onAfterChange?.()
+    },
+  })
+  editor.focused = options.isFocused
+  options.onSubmenuChange(editor)
+  return editor
+}
+
+export function invokeSaveDefaultsCallback(
+  invoke: () => string | void | Promise<string | void>,
+  scope: ConfigScope,
+  handlers: {
+    readonly onSuccess: (notice: string) => void
+    readonly onError: (message: string) => void
+  },
+): boolean {
+  const formatSuccess = (savedPath: string | void): string =>
+    typeof savedPath === 'string' && savedPath.length > 0
+      ? `Saved defaults → ${savedPath}`
+      : `Saved defaults (${scope}).`
+
+  try {
+    const result = invoke()
+    if (result instanceof Promise) {
+      void result
+        .then((savedPath) => {
+          handlers.onSuccess(formatSuccess(savedPath))
+        })
+        .catch((error: unknown) => {
+          handlers.onError(error instanceof Error ? error.message : String(error))
+        })
+    } else {
+      handlers.onSuccess(formatSuccess(result))
+    }
+    return true
+  } catch (error) {
+    handlers.onError(error instanceof Error ? error.message : String(error))
+    return false
   }
 }
 

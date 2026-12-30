@@ -4,6 +4,10 @@ import {
   buildConfigFileFromDraft,
   createLauncherDraft,
   isResumableRunStatus,
+  parseNonNegativeIntInput,
+  parseOptionalCostInput,
+  parseOptionalDurationInput,
+  parsePositiveIntInput,
   resolveRunStatusHatch,
   validateLauncherDraft,
 } from './launcher-types'
@@ -50,7 +54,8 @@ describe('launcher-types', () => {
 
     expect(isResumableRunStatus('running')).toBe(true)
     expect(isResumableRunStatus('paused_human')).toBe(true)
-    expect(isResumableRunStatus('failed')).toBe(true)
+    expect(isResumableRunStatus('booting')).toBe(true)
+    expect(isResumableRunStatus('failed')).toBe(false)
     expect(isResumableRunStatus('completed')).toBe(false)
     expect(isResumableRunStatus('cancelled')).toBe(false)
   })
@@ -135,5 +140,42 @@ describe('launcher-types', () => {
     })
     expect(cfg.profiles).toBeUndefined()
     expect(cfg.defaultPool).toEqual(['agy'])
+
+    // Switching verifyMode to 'none' ignores leftover targetScoreRaw and omits verify/targetScore
+    const noneMode = validateLauncherDraft(
+      {
+        ...draft,
+        prompt: 'Open-ended architecture review',
+        verifyMode: 'none',
+        verifyCmd: 'bun run bench',
+        targetScoreRaw: '95',
+      },
+      { requirePrompt: true },
+    )
+    expect(noneMode.ok).toBe(true)
+    if (noneMode.ok) {
+      expect(noneMode.overrides.verify).toBeUndefined()
+      expect(noneMode.overrides.targetScore).toBeUndefined()
+      expect(noneMode.configFile.verify).toBeUndefined()
+      expect(noneMode.configFile.targetScore).toBeUndefined()
+    }
+
+    // Shared input parsers validate ints, durations, and USD costs
+    expect(parsePositiveIntInput('4')).toBe(4)
+    expect(parsePositiveIntInput('0')).toBeUndefined()
+    expect(parseNonNegativeIntInput('0')).toBe(0)
+    expect(parseNonNegativeIntInput('-1')).toBeUndefined()
+    expect(parseOptionalDurationInput('none', { allowNoneKeyword: true })).toEqual({
+      ok: true,
+      ms: null,
+    })
+    expect(parseOptionalDurationInput('15m')).toEqual({ ok: true, ms: 900_000 })
+    expect(parseOptionalDurationInput('bad').ok).toBe(false)
+    expect(parseOptionalCostInput('none', { allowNoneKeyword: true })).toEqual({
+      ok: true,
+      cost: null,
+    })
+    expect(parseOptionalCostInput('$12.5')).toEqual({ ok: true, cost: 12.5 })
+    expect(parseOptionalCostInput('-2').ok).toBe(false)
   })
 })

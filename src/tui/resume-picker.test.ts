@@ -118,9 +118,20 @@ describe('ResumePickerPane', () => {
       picker.handleInput('\r')
       picker.handleInput('i')
 
-      // Move down to completed run -> Enter opens read-only Inspect
+      // Move down to completed run -> Enter opens read-only Inspect and no Force Resume is offered
       picker.handleInput('j')
       expect(picker.getSelectedRun()?.id).toBe('run-20261230-done')
+      const completedPlain = stripTerminalSequences(picker.render(90).join('\n'))
+      expect(completedPlain).not.toContain('Force Resume')
+      picker.handleInput('r') // must be ignored on terminal run
+      picker.handleInput('\r')
+
+      // Move down to failed run -> terminal status also defaults to read-only Inspect (never crashes recovery)
+      picker.handleInput('j')
+      expect(picker.getSelectedRun()?.id).toBe('run-20261230-failed')
+      const failedPlain = stripTerminalSequences(picker.render(90).join('\n'))
+      expect(failedPlain).not.toContain('Force Resume')
+      picker.handleInput('r')
       picker.handleInput('\r')
     }
 
@@ -128,8 +139,10 @@ describe('ResumePickerPane', () => {
     expect(inspected).toEqual([
       'run-20261230-paused',
       'run-20261230-done',
+      'run-20261230-failed',
       'run-20261230-paused',
       'run-20261230-done',
+      'run-20261230-failed',
     ])
   })
 })

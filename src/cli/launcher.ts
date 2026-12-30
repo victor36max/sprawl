@@ -1,7 +1,6 @@
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync } from 'node:fs'
 import { basename, resolve } from 'node:path'
 import { ProcessTerminal } from '@earendil-works/pi-tui'
-import { formatScoreDelta, resolveRunVerifyMode } from '@/cli/headless-bridge'
 import {
   executeResumeCommand,
   executeRunCommand,
@@ -9,48 +8,36 @@ import {
   type ExecuteCliRunResult,
 } from '@/cli/runner'
 import { discoverRunDirectories } from '@/cli/status-inspect'
-import { formatElapsedLabel, formatRelativeAge } from '@/cli/tui-bridge'
+import { buildReadOnlyInspectState, formatRelativeAge } from '@/cli/tui-projection'
 import {
   ConfigError,
+  DEFAULT_RUN_CONFIG,
   loadLauncherConfigDraft,
   loadRunConfig,
   resolveHarnessPool,
   saveSprawlConfig,
+  validateVerificationConfig,
   type AutoDetectHarnessKind,
-  type HarnessProfile,
+  type LauncherConfigDraft,
   type ResolvedRunConfig,
 } from '@/config/index'
-import {
-  DEFAULT_CHANNEL_NAMES,
-  locateRunDirectory,
-  SprawlStore,
-  type AgentRecord,
-  type ChannelRecord,
-  type MessageRecord,
-  type ProposalRecord,
-  type RunDirectory,
-  type RunRecord,
-} from '@/store/index'
+import { locateRunDirectory, SprawlStore } from '@/store/index'
 import {
   createLauncherDraft,
   ExposureLauncherTui,
   ExposureRecordTui,
-  type AgentNodeView,
-  type ChannelMessageView,
-  type ExposureState,
   type LauncherAction,
   type LauncherTab,
   type RecentRunItem,
-  type ScorePointView,
-  type StreamEntryView,
 } from '@/tui/index'
 import { detectWorkspace, REPORT_FILENAME } from '@/workspace/index'
+
+export { buildReadOnlyInspectState }
 
 export interface ExecuteLauncherOptions extends ExecuteCliRunOptions {
   readonly detectAvailable?: () => readonly AutoDetectHarnessKind[]
   readonly nowMs?: () => number
   readonly initialTab?: LauncherTab
-  readonly exitAfterInspect?: boolean
   readonly onLauncherCreated?: (launcher: ExposureLauncherTui) => void
   readonly onInspectTuiCreated?: (tui: ExposureRecordTui) => void
 }
@@ -121,235 +108,6 @@ export function listRecentRuns(
   return items
 }
 
-function isJsonObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
-
-function readAgentStreamEntries(
-  runDir: RunDirectory,
-  agents: readonly AgentRecord[],
-): StreamEntryView[] {
-  const entries: StreamEntryView[] = []
-  let seq = 0
-  for (const agent of agents) {
-    const logPath = runDir.agentLogPath(agent.id)
-    if (!existsSync(logPath)) {
-      continue
-    }
-    try {
-      const raw = readFileSync(logPath, 'utf8')
-      const lines = raw
-        .split('\n')
-        .map((line) => line.trim())
-        .filter((line) => line.length > 0)
-        .slice(-40)
-      for (const line of lines) {
-        seq += 1
-        let text = line
-        let kind: StreamEntryView['kind'] = 'output'
-        let timestamp = '00:00:00'
-        try {
-          const parsed: unknown = JSON.parse(line)
-          if (isJsonObject(parsed)) {
-            if (typeof parsed['text'] === 'string') {
-              text = parsed['text']
-            } else if (typeof parsed['message'] === 'string') {
-              text = parsed['message']
-            }
-            if (parsed['kind'] === 'error') {
-              kind = 'error'
-            } else if (parsed['kind'] === 'tool_call' || parsed['kind'] === 'tool_result') {
-              kind = 'tool'
-            }
-            if (typeof parsed['timestamp'] === 'string') {
-              const match = /T(\d{2}:\d{2}:\d{2})/.exec(parsed['timestamp'])
-              if (match?.[1]) {
-                timestamp = match[1]
-              }
-            }
-          }
-        } catch {
-          // Keep raw line text.
-        }
-        entries.push({
-          id: `log-${String(seq)}`,
-          agentId: agent.id,
-          timestamp,
-          kind,
-          text,
-        })
-      }
-    } catch {
-      // Ignore unreadable agent log files during inspection.
-    }
-  }
-  return entries
-}
-
-function buildScoreTrajectory(
-  run: RunRecord,
-  proposals: readonly ProposalRecord[],
-): ScorePointView[] {
-  if (run.verifyMode !== 'numeric') {
-    return []
-  }
-  const direction = run.verifyDirection ?? 'max'
-  const verified = proposals
-    .filter((proposal) => proposal.verifierExitCode === 0 && proposal.verifierScore !== null)
-    .toSorted((a, b) => a.createdAt.localeCompare(b.createdAt))
-
-  const points: ScorePointView[] = []
-  let bestScore: number | null = null
-  let index = 0
-  for (const proposal of verified) {
-    const score = proposal.verifierScore
-    if (score === null) {
-      continue
-    }
-    const improved =
-      bestScore === null || (direction === 'min' ? score < bestScore : score > bestScore)
-    if (!improved) {
-      continue
-    }
-    const deltaLabel =
-      bestScore === null ? String(score) : formatScoreDelta(score, bestScore, direction)
-    bestScore = score
-    points.push({
-      label: `w${String(index)}`,
-      score,
-      deltaLabel,
-      agentId: proposal.agentId,
-    })
-    index += 1
-  }
-  return points
-}
-
-export function buildReadOnlyInspectState(
-  store: SprawlStore,
-  runDir: RunDirectory,
-  run: RunRecord,
-  nowMs: number = Date.now(),
-): ExposureState {
-  const workers = store.listAgents(run.id, { role: 'worker' })
-  const proposals = store.listProposals(run.id)
-  const channels = store.getChannelsByRun(run.id)
-  const workerById = new Map<string, AgentRecord>(workers.map((agent) => [agent.id, agent]))
-  const direction = run.verifyDirection ?? 'max'
-  const scoreTrajectory = buildScoreTrajectory(run, proposals)
-
-  const winnerProposal =
-    run.winnerProposalId !== null ? store.getProposal(run.winnerProposalId) : null
-  const leadingAgentId =
-    winnerProposal?.agentId ?? scoreTrajectory[scoreTrajectory.length - 1]?.agentId ?? null
-
-  const bestScoreByAgent = new Map<string, number>()
-  for (const proposal of proposals) {
-    if (proposal.verifierExitCode !== 0 || proposal.verifierScore === null) {
-      continue
-    }
-    const existing = bestScoreByAgent.get(proposal.agentId)
-    if (
-      existing === undefined ||
-      (direction === 'min' ? proposal.verifierScore < existing : proposal.verifierScore > existing)
-    ) {
-      bestScoreByAgent.set(proposal.agentId, proposal.verifierScore)
-    }
-  }
-
-  let currentDepth = 0
-  const agents: AgentNodeView[] = workers.map((agent) => {
-    if (agent.depth > currentDepth) {
-      currentDepth = agent.depth
-    }
-    const score = bestScoreByAgent.get(agent.id)
-    return {
-      id: agent.id,
-      parentId: agent.parentId,
-      depth: agent.depth,
-      hypothesis: agent.hypothesis,
-      angle: agent.angle,
-      harness: agent.harness,
-      profileName: agent.profileName,
-      status: agent.status,
-      isLeading: leadingAgentId === agent.id,
-      ...(score !== undefined ? { score, deltaLabel: String(score) } : {}),
-      ageLabel: formatRelativeAge(agent.lastActivityAt, nowMs),
-      ...(agent.scopedChannelId !== null ? { scopedChannelId: agent.scopedChannelId } : {}),
-    }
-  })
-
-  const channelMessages: ChannelMessageView[] = []
-  const findings: ChannelMessageView[] = []
-  const deadEnds: ChannelMessageView[] = []
-
-  const mapMessage = (
-    channel: ChannelRecord,
-    msg: MessageRecord,
-    idx: number,
-  ): ChannelMessageView => {
-    const sender = msg.senderAgentId !== null ? workerById.get(msg.senderAgentId) : undefined
-    const isFinding = channel.kind === 'findings'
-    const isDeadEnd = channel.kind === 'dead_ends'
-    return {
-      id: msg.id,
-      channelKind: channel.kind,
-      channelId: channel.id,
-      agentId: msg.senderAgentId,
-      senderLabel: msg.senderLabel,
-      ...(sender !== undefined ? { harness: sender.harness } : {}),
-      badge: isFinding
-        ? `FINDING #f${String(idx + 1)}`
-        : isDeadEnd
-          ? 'CONFLICT ╳╳'
-          : channel.name.toUpperCase(),
-      highlighted: isFinding && leadingAgentId !== null && msg.senderAgentId === leadingAgentId,
-      isConflict: isDeadEnd,
-      body: msg.body,
-      createdAt: msg.createdAt,
-      ageLabel: `${formatRelativeAge(msg.createdAt, nowMs)} ago`,
-    }
-  }
-
-  for (const channel of channels) {
-    const rawMessages = store.listChannelMessages(run.id, channel.id)
-    if (channel.kind === 'findings' || channel.name === DEFAULT_CHANNEL_NAMES.findings) {
-      rawMessages.forEach((msg, idx) => findings.push(mapMessage(channel, msg, idx)))
-    } else if (channel.kind === 'dead_ends' || channel.name === DEFAULT_CHANNEL_NAMES.deadEnds) {
-      rawMessages.forEach((msg, idx) => deadEnds.push(mapMessage(channel, msg, idx)))
-    } else {
-      rawMessages.forEach((msg, idx) => channelMessages.push(mapMessage(channel, msg, idx)))
-    }
-  }
-  channelMessages.sort((a, b) => a.id - b.id)
-
-  const elapsedMs = Math.max(0, Date.parse(run.updatedAt) - Date.parse(run.createdAt))
-  const latestPoint = scoreTrajectory[scoreTrajectory.length - 1]
-
-  return {
-    runId: run.id,
-    mode: run.mode,
-    status: run.status,
-    verifyMode: resolveRunVerifyMode(run),
-    branchFactor: run.branchFactor,
-    activeSlots: 0,
-    maxConcurrent: run.maxConcurrent,
-    totalNodes: workers.length,
-    maxAgents: run.maxAgents,
-    currentDepth,
-    maxDepth: run.maxDepth,
-    ...(latestPoint?.deltaLabel !== undefined ? { stopDelta: latestPoint.deltaLabel } : {}),
-    elapsedLabel: formatElapsedLabel(Number.isNaN(elapsedMs) ? 0 : elapsedMs),
-    agents,
-    channelMessages,
-    findings,
-    deadEnds,
-    streamEntries: readAgentStreamEntries(runDir, workers),
-    ...(scoreTrajectory.length > 0 ? { scoreTrajectory } : {}),
-    readOnly: true,
-  }
-}
-
 export async function openInspectRunTui(
   runId: string,
   options: ExecuteLauncherOptions = {},
@@ -397,26 +155,52 @@ export async function openInspectRunTui(
   }
 }
 
-function applyDraftProfilesToResolvedConfig(
-  baseConfig: ResolvedRunConfig,
-  draftProfiles: Readonly<Record<string, HarnessProfile>>,
-  activePoolNames: readonly string[],
-  criticProfileName?: string,
+export function buildResolvedConfigFromLaunchAction(
+  action: Extract<LauncherAction, { readonly kind: 'launch' }>,
+  configDraft: LauncherConfigDraft,
+  detectAvailable?: () => readonly AutoDetectHarnessKind[],
 ): ResolvedRunConfig {
-  const mergedProfiles: Record<string, HarnessProfile> = {
-    ...baseConfig.profiles,
-    ...draftProfiles,
-  }
-  const pool = resolveHarnessPool({
-    profiles: mergedProfiles,
-    cliPool: activePoolNames,
-    ...(criticProfileName !== undefined ? { criticProfile: criticProfileName } : {}),
+  const verify = action.overrides.verify
+  const verifyMode = action.overrides.verifyMode ?? DEFAULT_RUN_CONFIG.verifyMode
+  const direction = action.overrides.direction ?? DEFAULT_RUN_CONFIG.direction
+  const targetScore =
+    verify !== undefined && verifyMode === 'numeric' ? action.overrides.targetScore : undefined
+
+  validateVerificationConfig({
+    ...(verify !== undefined ? { verify } : {}),
+    verifyMode,
+    ...(targetScore !== undefined ? { targetScore } : {}),
   })
+
+  const activePool = action.overrides.pool ?? []
+  const profiles = { ...action.profiles }
+  const pool = resolveHarnessPool({
+    profiles,
+    cliPool: activePool,
+    ...(action.criticProfile !== undefined ? { criticProfile: action.criticProfile } : {}),
+    ...(detectAvailable !== undefined ? { detectAvailable } : {}),
+  })
+
   return {
-    ...baseConfig,
-    profiles: mergedProfiles,
+    branchFactor: action.overrides.branchFactor ?? DEFAULT_RUN_CONFIG.branchFactor,
+    maxDepth: action.overrides.maxDepth ?? DEFAULT_RUN_CONFIG.maxDepth,
+    maxAgents: action.overrides.maxAgents ?? DEFAULT_RUN_CONFIG.maxAgents,
+    maxConcurrent: action.overrides.maxConcurrent ?? DEFAULT_RUN_CONFIG.maxConcurrent,
+    ...(action.overrides.maxTimeMs !== undefined ? { maxTimeMs: action.overrides.maxTimeMs } : {}),
+    ...(action.overrides.maxCost !== undefined ? { maxCost: action.overrides.maxCost } : {}),
+    ...(verify !== undefined ? { verify } : {}),
+    verifyMode,
+    ...(targetScore !== undefined ? { targetScore } : {}),
+    direction,
+    workspaceMode: action.overrides.workspaceMode ?? DEFAULT_RUN_CONFIG.workspaceMode,
+    sandbox: action.overrides.sandbox ?? DEFAULT_RUN_CONFIG.sandbox,
+    headless: false,
+    ...(configDraft.merged.output !== undefined ? { output: configDraft.merged.output } : {}),
+    profiles,
+    cliPool: [...activePool],
+    ...(action.criticProfile !== undefined ? { criticProfile: action.criticProfile } : {}),
     pool,
-    ...(criticProfileName !== undefined ? { criticProfile: criticProfileName } : {}),
+    sources: configDraft.sources,
   }
 }
 
@@ -489,9 +273,6 @@ export async function executeLauncherCommand(
         cwd,
         terminal,
       })
-      if (options.exitAfterInspect === true) {
-        return { exitCode: 0, stdout: '', stderr: '' }
-      }
       activeTab = 'recent-runs'
       continue
     }
@@ -499,20 +280,7 @@ export async function executeLauncherCommand(
     if (action.kind === 'launch') {
       let resolved: ResolvedRunConfig
       try {
-        const base = loadRunConfig({
-          cwd,
-          ...(homeDir !== undefined ? { homeDir } : {}),
-          ...(options.detectAvailable !== undefined
-            ? { detectAvailable: options.detectAvailable }
-            : {}),
-          cli: action.overrides,
-        })
-        resolved = applyDraftProfilesToResolvedConfig(
-          base,
-          action.profiles,
-          action.overrides.pool ?? base.pool.profiles.map((p) => p.name),
-          action.criticProfile,
-        )
+        resolved = buildResolvedConfigFromLaunchAction(action, configDraft, options.detectAvailable)
       } catch (error) {
         if (error instanceof ConfigError) {
           return {

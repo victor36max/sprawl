@@ -19,6 +19,7 @@ export interface ResumePickerCallbacks {
   readonly onResume: (run: RecentRunItem) => void
   readonly onInspect: (run: RecentRunItem) => void
   readonly onStartNewRun: () => void
+  readonly onSelectionChange?: (run: RecentRunItem | undefined) => void
 }
 
 function singleLineExcerpt(text: string, maxLen = 64): string {
@@ -88,6 +89,7 @@ export class ResumePickerPane implements Component {
 
     list.onSelectionChange = (item) => {
       this.selectedRun = this.runs.find((run) => run.id === item.value)
+      this.callbacks.onSelectionChange?.(this.selectedRun)
       this.invalidate()
     }
     list.onSelect = (item) => {
@@ -133,12 +135,6 @@ export class ResumePickerPane implements Component {
       }
       return
     }
-    if (printable === 'r') {
-      if (this.selectedRun) {
-        this.callbacks.onResume(this.selectedRun)
-      }
-      return
-    }
 
     this.selectList.handleInput(data)
     this.syncSelectedFromList()
@@ -164,7 +160,11 @@ export class ResumePickerPane implements Component {
   private syncSelectedFromList(): void {
     const item = this.selectList?.getSelectedItem()
     if (item) {
-      this.selectedRun = this.runs.find((run) => run.id === item.value)
+      const next = this.runs.find((run) => run.id === item.value)
+      if (next !== this.selectedRun) {
+        this.selectedRun = next
+        this.callbacks.onSelectionChange?.(this.selectedRun)
+      }
     }
   }
 
@@ -267,7 +267,7 @@ export class ResumePickerPane implements Component {
 
       const actionLine = resumable
         ? `  ${theme.hotkey('Enter', true)} ${theme.style('Resume Run', 'Z10', undefined, { bold: true })}   ${theme.hotkey('i', true)} ${theme.style('Inspect (read-only)', 'Z9')}`
-        : `  ${theme.hotkey('Enter/i', true)} ${theme.style('Inspect (read-only)', 'Z10', undefined, { bold: true })}   ${theme.style('[r] Force Resume', 'Z8')}`
+        : `  ${theme.hotkey('Enter/i', true)} ${theme.style('Inspect (read-only)', 'Z10', undefined, { bold: true })}`
       lines.push(theme.paintLine(actionLine, safeWidth, 'Z4'))
     }
 

@@ -102,10 +102,81 @@ export function resolveRunStatusHatch(status: RunStatus): HatchState {
   }
 }
 
+export const CONFIG_SCOPE_LABELS: Readonly<Record<ConfigScope, string>> = {
+  project: 'project (.sprawl/config.json)',
+  user: 'user (~/.sprawl/config.json)',
+}
+
+export function parsePositiveIntInput(raw: string): number | undefined {
+  const trimmed = raw.trim()
+  if (!/^[1-9]\d*$/.test(trimmed)) {
+    return undefined
+  }
+  const value = Number(trimmed)
+  return Number.isSafeInteger(value) && value >= 1 ? value : undefined
+}
+
+export function parseNonNegativeIntInput(raw: string): number | undefined {
+  const trimmed = raw.trim()
+  if (!/^\d+$/.test(trimmed)) {
+    return undefined
+  }
+  const value = Number(trimmed)
+  return Number.isSafeInteger(value) && value >= 0 ? value : undefined
+}
+
+export function parseOptionalDurationInput(
+  raw: string,
+  options: { readonly allowNoneKeyword?: boolean } = {},
+): {
+  readonly ok: boolean
+  readonly ms?: number | null
+  readonly error?: string
+} {
+  const trimmed = raw.trim()
+  const allowNone = options.allowNoneKeyword ?? false
+  if (trimmed.length === 0 || (allowNone && trimmed.toLowerCase() === 'none')) {
+    return { ok: true, ms: null }
+  }
+  try {
+    return { ok: true, ms: parseDurationMs(trimmed) }
+  } catch {
+    return {
+      ok: false,
+      error: allowNone
+        ? 'Use duration like 30m, 2h, 90s, or "none"'
+        : 'Invalid duration (use e.g. 30m, 2h, 90s)',
+    }
+  }
+}
+
+export function parseOptionalCostInput(
+  raw: string,
+  options: { readonly allowNoneKeyword?: boolean } = {},
+): {
+  readonly ok: boolean
+  readonly cost?: number | null
+  readonly error?: string
+} {
+  const cleaned = raw.trim().replace(/^\$/, '').trim()
+  const allowNone = options.allowNoneKeyword ?? false
+  if (cleaned.length === 0 || (allowNone && cleaned.toLowerCase() === 'none')) {
+    return { ok: true, cost: null }
+  }
+  const value = Number(cleaned)
+  if (!Number.isFinite(value) || value <= 0) {
+    return {
+      ok: false,
+      error: allowNone
+        ? 'Enter a positive USD amount (e.g. 25) or "none"'
+        : 'Must be a positive USD number',
+    }
+  }
+  return { ok: true, cost: value }
+}
+
 export function isResumableRunStatus(status: RunStatus): boolean {
-  return (
-    status === 'running' || status === 'paused_human' || status === 'failed' || status === 'booting'
-  )
+  return status === 'running' || status === 'paused_human' || status === 'booting'
 }
 
 export function createLauncherDraft(source: LauncherConfigDraft): LauncherDraftConfig {
@@ -230,7 +301,7 @@ export function validateLauncherDraft(
 
   let targetScore: number | undefined
   const targetScoreRaw = draft.targetScoreRaw.trim()
-  if (targetScoreRaw.length > 0) {
+  if (draft.verifyMode !== 'none' && targetScoreRaw.length > 0) {
     const parsed = Number(targetScoreRaw)
     if (!Number.isFinite(parsed)) {
       errors.push(`Invalid target score "${targetScoreRaw}": expected a finite number.`)
@@ -242,24 +313,19 @@ export function validateLauncherDraft(
   }
 
   let maxTimeMs: number | undefined
-  const maxTimeRaw = draft.maxTimeRaw.trim()
-  if (maxTimeRaw.length > 0) {
-    try {
-      maxTimeMs = parseDurationMs(maxTimeRaw)
-    } catch {
-      errors.push(`Invalid max time "${maxTimeRaw}": expected e.g. 30m, 2h, 90s.`)
-    }
+  const parsedTime = parseOptionalDurationInput(draft.maxTimeRaw)
+  if (!parsedTime.ok) {
+    errors.push(`Invalid max time "${draft.maxTimeRaw.trim()}": expected e.g. 30m, 2h, 90s.`)
+  } else if (parsedTime.ms !== null && parsedTime.ms !== undefined) {
+    maxTimeMs = parsedTime.ms
   }
 
   let maxCost: number | undefined
-  const maxCostRaw = draft.maxCostRaw.trim().replace(/^\$/, '')
-  if (maxCostRaw.length > 0) {
-    const parsed = Number(maxCostRaw)
-    if (!Number.isFinite(parsed) || parsed <= 0) {
-      errors.push(`Invalid max cost "${draft.maxCostRaw}": expected a positive USD number.`)
-    } else {
-      maxCost = parsed
-    }
+  const parsedCost = parseOptionalCostInput(draft.maxCostRaw)
+  if (!parsedCost.ok) {
+    errors.push(`Invalid max cost "${draft.maxCostRaw}": expected a positive USD number.`)
+  } else if (parsedCost.cost !== null && parsedCost.cost !== undefined) {
+    maxCost = parsedCost.cost
   }
 
   if (errors.length > 0) {

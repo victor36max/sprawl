@@ -582,4 +582,66 @@ describe('SwarmWatchdog', () => {
     expect(parentStallSweep.stalls[0]?.agent.id).toBe(parent.id)
     expect(parentStallSweep.stalls[0]?.reason).toBe('time_budget_exceeded')
   })
+
+  it('supports runtime updateCaps() transitions for raising, lowering, and clearing time/cost caps', () => {
+    const store = createTestStore()
+    const { run, channels } = store.createRun({
+      id: 'run-wd-caps-update',
+      prompt: 'Dynamic cap transitions',
+      mode: 'non-repo',
+      rootPath: '/tmp/test',
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 8,
+      maxConcurrent: 2,
+    })
+
+    const worker = store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'H1',
+      angle: 'A1',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'running',
+      workspacePath: '/tmp/a1',
+      scopedChannelId: channels.rootScoped.id,
+    })
+    store.recordAgentUsage(worker.id, { costUsd: 4.0 })
+
+    let now = 10_000
+    const wd = new SwarmWatchdog({
+      store,
+      runId: run.id,
+      startedAtMs: 0,
+      nowMs: () => now,
+      maxTimeMs: 10_000,
+      maxCostUsd: 3.0,
+    })
+
+    // Both caps initially breached -> max_time checked first
+    expect(wd.checkRunCaps()?.cap).toBe('max_time')
+
+    // Raise maxTimeMs above elapsed -> max_cost now triggers
+    wd.updateCaps({ maxTimeMs: 30_000 })
+    expect(wd.getMaxTimeMs()).toBe(30_000)
+    expect(wd.checkRunCaps()?.cap).toBe('max_cost')
+
+    // Raise maxCostUsd above spend -> no cap violation
+    wd.updateCaps({ maxCostUsd: 10.0 })
+    expect(wd.getMaxCostUsd()).toBe(10.0)
+    expect(wd.checkRunCaps()).toBeNull()
+
+    // Lower maxCostUsd below current spend -> triggers immediately
+    wd.updateCaps({ maxCostUsd: 3.5 })
+    expect(wd.checkRunCaps()?.cap).toBe('max_cost')
+
+    // Clear both caps via null -> no violation even after long elapsed time
+    wd.updateCaps({ maxTimeMs: null, maxCostUsd: null })
+    expect(wd.getMaxTimeMs()).toBeUndefined()
+    expect(wd.getMaxCostUsd()).toBeUndefined()
+    now += 1_000_000
+    expect(wd.checkRunCaps()).toBeNull()
+  })
 })

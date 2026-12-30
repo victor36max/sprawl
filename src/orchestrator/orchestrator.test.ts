@@ -3259,4 +3259,114 @@ describe('SwarmOrchestrator stateful lifecycle tests', () => {
     const result = await runPromise
     expect(result.outcome).toBe('cancelled')
   })
+
+  it('applies live SwarmOrchestrator.updateGuardrails() to drain queued workers, persist cleared caps, and tear down cleanly', async () => {
+    const workDir = makeTempDir('sprawl-orch-guardrails-')
+    const detection = await detectWorkspace(workDir, { workspaceMode: 'auto' })
+    const wm = createWorkspaceManager({ runId: 'orch-live-guardrails', detection })
+    const store = SprawlStore.open(':memory:')
+    openStores.push(store)
+
+    let releaseA1!: () => void
+    const a1Hold = new Promise<void>((resolve) => {
+      releaseA1 = resolve
+    })
+    let a1Started!: () => void
+    const a1StartedPromise = new Promise<void>((resolve) => {
+      a1Started = resolve
+    })
+    let a2Started!: () => void
+    const a2StartedPromise = new Promise<void>((resolve) => {
+      a2Started = resolve
+    })
+
+    const activeHandles = new Set<string>()
+    const scripted = createScriptedDrivers({
+      activeHandles,
+      scripts: (agentId) => ({
+        onStart: async (ctx) => {
+          if (agentId === 'a1') {
+            a1Started()
+            await a1Hold
+            ctx.queue.push({ type: 'turn_complete', sessionId: 'sess-a1' })
+            return
+          }
+          if (agentId === 'a2') {
+            a2Started()
+            await ctx.mcp('propose_solution', { summary: 'Solved after guardrail bump' })
+            ctx.queue.push({ type: 'turn_complete', sessionId: 'sess-a2' })
+            return
+          }
+          ctx.queue.push({ type: 'turn_complete', sessionId: `sess-${agentId}` })
+        },
+      }),
+    })
+
+    const passScript = join(workDir, 'pass.js')
+    writeFileSync(passScript, 'process.exit(0)\n', 'utf8')
+
+    const orch = trackOrchestrator(
+      createSwarmOrchestrator({
+        store,
+        workspaceManager: wm,
+        drivers: scripted.drivers,
+        config: makeConfig({
+          branchFactor: 2,
+          maxDepth: 2,
+          maxAgents: 2,
+          maxConcurrent: 1,
+          maxTimeMs: 60_000,
+          maxCost: 10,
+          verify: `"${process.execPath}" "${passScript}"`,
+          verifyMode: 'pass-fail',
+        }),
+        prompt: 'Live guardrail mutation lifecycle test',
+        runId: 'orch-live-guardrails',
+        watchdog: { intervalMs: 50 },
+      }),
+    )
+
+    const runPromise = orch.start()
+    await a1StartedPromise
+
+    // With maxConcurrent = 1 and a1 holding the slot, a2 is queued in the semaphore
+    expect(scripted.getPeakConcurrency()).toBe(1)
+    expect(orch.getSnapshot().activeSlots).toBe(1)
+    expect(orch.getSnapshot().queuedCount).toBe(1)
+
+    // Dynamically raise maxConcurrent (1 -> 2) & maxAgents (2 -> 6) and clear maxTimeMs/maxCost
+    const updatedRun = orch.updateGuardrails({
+      maxConcurrent: 2,
+      maxAgents: 6,
+      maxTimeMs: null,
+      maxCost: null,
+    })
+
+    expect(updatedRun.maxConcurrent).toBe(2)
+    expect(updatedRun.maxAgents).toBe(6)
+    expect(updatedRun.config['maxTimeMs']).toBeUndefined()
+    expect(updatedRun.config['maxCost']).toBeUndefined()
+
+    // Queued a2 is immediately drained while a1 is still holding its turn -> concurrent execution!
+    await a2StartedPromise
+    expect(scripted.getPeakConcurrency()).toBe(2)
+
+    releaseA1()
+    const result = await runPromise
+    expect(result.outcome).toBe('solved')
+    expect(result.winnerAgent?.id).toBe('a2')
+
+    const events = store.listEvents(updatedRun.id)
+    const guardrailEvent = events.find((event) => event.kind === 'guardrails_updated')
+    expect(guardrailEvent).toBeDefined()
+    expect(guardrailEvent?.payload).toMatchObject({
+      maxConcurrent: 2,
+      maxAgents: 6,
+      maxTimeMs: null,
+      maxCost: null,
+    })
+
+    // Zero leaked agent handles after teardown
+    expect(scripted.getActiveHandleIds()).toEqual([])
+  })
 })

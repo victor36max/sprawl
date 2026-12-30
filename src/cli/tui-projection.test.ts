@@ -1,0 +1,182 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import {
+  buildReadOnlyInspectState,
+  buildScoreTrajectoryFromStore,
+  collectBestScoreByAgent,
+  formatElapsedLabel,
+  formatRelativeAge,
+  projectStoreChannels,
+  readAgentStreamEntries,
+} from '@/cli/tui-projection'
+import { resolveRunDirectory, SprawlStore } from '@/store/index'
+
+const tempDirs: string[] = []
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix))
+  tempDirs.push(dir)
+  return dir
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()
+    if (dir !== undefined) {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }
+})
+
+describe('cli/tui-projection', () => {
+  it('formats elapsed labels and relative ages cleanly', () => {
+    expect(formatElapsedLabel(0)).toBe('0m 00s')
+    expect(formatElapsedLabel(95_000)).toBe('1m 35s')
+    expect(formatElapsedLabel(3_720_000)).toBe('1h 02m')
+
+    const now = Date.parse('2026-12-30T12:00:00.000Z')
+    expect(formatRelativeAge('invalid-date', now)).toBe('0s')
+    expect(formatRelativeAge('2026-12-30T11:59:15.000Z', now)).toBe('45s')
+    expect(formatRelativeAge('2026-12-30T11:45:00.000Z', now)).toBe('15m')
+    expect(formatRelativeAge('2026-12-30T09:00:00.000Z', now)).toBe('3h')
+  })
+
+  it('projects numeric score trajectory, channel messages, and read-only inspect state from store and JSONL logs', () => {
+    const root = makeTempDir('sprawl-proj-')
+    const runDir = resolveRunDirectory('run-proj-1', { cwd: root, homeDir: root })
+    const store = SprawlStore.openForRunDir(runDir, {
+      clock: () => new Date('2026-12-30T11:00:00.000Z'),
+    })
+
+    try {
+      const { run, channels } = store.createRun({
+        id: 'run-proj-1',
+        prompt: 'Optimize cache hit rate',
+        mode: 'non-repo',
+        workspaceMode: 'sandbox',
+        rootPath: root,
+        branchFactor: 2,
+        maxDepth: 2,
+        maxAgents: 8,
+        maxConcurrent: 2,
+        verifyCmd: 'echo 1',
+        verifyMode: 'numeric',
+        verifyDirection: 'max',
+      })
+
+      const a1 = store.createAgent({
+        id: 'a1',
+        runId: run.id,
+        depth: 0,
+        hypothesis: 'LRU cache',
+        angle: 'Baseline',
+        profileName: 'agy',
+        harness: 'agy',
+        status: 'completed',
+        workspacePath: root,
+        scopedChannelId: channels.rootScoped.id,
+      })
+
+      const p1 = store.createProposal({
+        id: 'p1',
+        runId: run.id,
+        agentId: a1.id,
+        summary: 'First pass',
+      })
+      store.recordProposalVerifierResult(p1.id, { exitCode: 0, output: '50', score: 50 })
+
+      const p2 = store.createProposal({
+        id: 'p2',
+        runId: run.id,
+        agentId: a1.id,
+        summary: 'Second pass',
+      })
+      store.recordProposalVerifierResult(p2.id, { exitCode: 0, output: '75', score: 75 })
+
+      store.postChannelMessage({
+        runId: run.id,
+        channelId: channels.findings.id,
+        senderAgentId: a1.id,
+        senderLabel: a1.id,
+        body: 'Segmented cache improved hit ratio by 50%',
+      })
+      store.postChannelMessage({
+        runId: run.id,
+        channelId: channels.deadEnds.id,
+        senderAgentId: a1.id,
+        senderLabel: a1.id,
+        body: 'Lock-free ring regressed tail latency',
+      })
+      store.postChannelMessage({
+        runId: run.id,
+        channelId: channels.global.id,
+        senderAgentId: null,
+        senderLabel: 'user',
+        body: 'Focus on memory footprint',
+      })
+
+      writeFileSync(
+        runDir.agentLogPath(a1.id),
+        [
+          JSON.stringify({
+            timestamp: '2026-12-30T11:01:02.000Z',
+            kind: 'tool_call',
+            text: 'read_file cache.ts',
+          }),
+          JSON.stringify({
+            timestamp: '2026-12-30T11:01:05.000Z',
+            kind: 'error',
+            message: 'minor retry',
+          }),
+          'plain text log line',
+        ].join('\n'),
+        'utf8',
+      )
+
+      const proposals = store.listProposals(run.id)
+      const trajectory = buildScoreTrajectoryFromStore(run, proposals)
+      expect(trajectory).toHaveLength(2)
+      expect(trajectory[0]?.score).toBe(50)
+      expect(trajectory[1]?.score).toBe(75)
+
+      const bestScores = collectBestScoreByAgent(proposals, 'max')
+      expect(bestScores.get('a1')).toBe(75)
+
+      const projected = projectStoreChannels({
+        store,
+        runId: run.id,
+        channels: store.getChannelsByRun(run.id),
+        workerById: new Map([[a1.id, a1]]),
+        leadingAgentId: a1.id,
+        nowMs: Date.parse('2026-12-30T11:05:00.000Z'),
+      })
+      expect(projected.findings).toHaveLength(1)
+      expect(projected.findings[0]?.highlighted).toBe(true)
+      expect(projected.deadEnds).toHaveLength(1)
+      expect(projected.deadEnds[0]?.isConflict).toBe(true)
+      expect(projected.channelMessages).toHaveLength(1)
+      expect(projected.channelMessages[0]?.badge).toBe('GLOBAL')
+
+      const logs = readAgentStreamEntries(runDir, [a1])
+      expect(logs.map((entry) => entry.kind)).toEqual(['tool', 'error', 'output'])
+      expect(logs[0]?.timestamp).toBe('11:01:02')
+
+      const state = buildReadOnlyInspectState(
+        store,
+        runDir,
+        store.getRun(run.id)!,
+        Date.parse('2026-12-30T11:05:00.000Z'),
+      )
+      expect(state.readOnly).toBe(true)
+      expect(state.verifyMode).toBe('numeric')
+      expect(state.agents[0]?.isLeading).toBe(true)
+      expect(state.scoreTrajectory).toHaveLength(2)
+      expect(state.findings).toHaveLength(1)
+      expect(state.streamEntries).toHaveLength(3)
+    } finally {
+      store.close()
+    }
+  })
+})

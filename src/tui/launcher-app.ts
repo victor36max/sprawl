@@ -6,18 +6,20 @@ import {
   matchesKey,
   MouseRegion,
   ProcessTerminal,
+  ScrollView,
   type Terminal,
   TuiAltScreen,
   VStack,
   visibleWidth,
 } from '@earendil-works/pi-tui'
 import type { ConfigFile, ConfigScope } from '@/config/index'
-import { RunConfiguratorPane } from './launcher-configurator'
-import type {
-  LauncherAction,
-  LauncherDraftConfig,
-  LauncherTab,
-  RecentRunItem,
+import { type ConfiguratorFocusZone, RunConfiguratorPane } from './launcher-configurator'
+import {
+  isResumableRunStatus,
+  type LauncherAction,
+  type LauncherDraftConfig,
+  type LauncherTab,
+  type RecentRunItem,
 } from './launcher-types'
 import { ResumePickerPane } from './resume-picker'
 import { createExposureTheme, type ExposureTheme, type ExposureThemeOptions } from './theme'
@@ -38,6 +40,14 @@ export interface ExposureLauncherOptions {
     scope: ConfigScope,
   ) => string | void | Promise<string | void>
   readonly onAction?: (action: LauncherAction) => void
+}
+
+interface LauncherBottomRailState {
+  readonly activeTab: LauncherTab
+  readonly canLaunch: boolean
+  readonly canSave: boolean
+  readonly canResume: boolean
+  readonly canInspect: boolean
 }
 
 class LauncherTopStripComponent implements Component {
@@ -191,21 +201,27 @@ class LauncherTabBarComponent implements Component {
 }
 
 class LauncherBottomRailComponent implements Component {
-  private activeTab: LauncherTab
+  private railState: LauncherBottomRailState
   private readonly theme: ExposureTheme
   private cachedWidth: number | undefined
   private cachedLines: readonly string[] | undefined
 
-  constructor(activeTab: LauncherTab, theme: ExposureTheme) {
-    this.activeTab = activeTab
+  constructor(initialState: LauncherBottomRailState, theme: ExposureTheme) {
+    this.railState = initialState
     this.theme = theme
   }
 
-  setActiveTab(tab: LauncherTab): void {
-    if (this.activeTab === tab) {
+  update(nextState: LauncherBottomRailState): void {
+    if (
+      this.railState.activeTab === nextState.activeTab &&
+      this.railState.canLaunch === nextState.canLaunch &&
+      this.railState.canSave === nextState.canSave &&
+      this.railState.canResume === nextState.canResume &&
+      this.railState.canInspect === nextState.canInspect
+    ) {
       return
     }
-    this.activeTab = tab
+    this.railState = nextState
     this.invalidate()
   }
 
@@ -219,38 +235,68 @@ class LauncherBottomRailComponent implements Component {
     if (this.cachedLines !== undefined && this.cachedWidth === safeWidth) {
       return this.cachedLines
     }
-    const { theme } = this
+    const { theme, railState } = this
     const breakpoint = resolveViewportBreakpoint(safeWidth)
     const sep = theme.style(' · ', 'Z6')
 
+    const action = (key: string, label: string, enabled: boolean, primary = false): string =>
+      `${theme.hotkey(key, enabled)} ${theme.style(label, enabled ? (primary ? 'Z10' : 'Z9') : 'Z7', undefined, { bold: enabled && primary })}`
+
     let left: string
-    if (this.activeTab === 'new-run') {
+    if (railState.activeTab === 'new-run') {
       const items =
         breakpoint === 'narrow'
           ? [
-              `${theme.hotkey('^R', true)} ${theme.style('Run', 'Z9')}`,
-              `${theme.hotkey('^S', true)} ${theme.style('Save', 'Z9')}`,
+              action('^R', 'Run', railState.canLaunch, true),
+              action('^S', 'Save', railState.canSave),
               `${theme.style('Tab', 'Z10', undefined, { bold: true })} ${theme.style('Focus', 'Z8')}`,
             ]
           : [
-              `${theme.hotkey('Enter/^R', true)} ${theme.style('Launch Run', 'Z10', undefined, { bold: true })}`,
-              `${theme.hotkey('^S', true)} ${theme.style('Save Defaults', 'Z9')}`,
+              action('Enter/^R', 'Launch Run', railState.canLaunch, true),
+              action('^S', 'Save Defaults', railState.canSave),
               `${theme.style('Tab', 'Z10', undefined, { bold: true })} ${theme.style('Prompt/Config', 'Z8')}`,
               `${theme.style('Alt+2', 'Z10', undefined, { bold: true })} ${theme.style('Recent Runs', 'Z8')}`,
+            ]
+      left = ` ${items.join(sep)}`
+    } else if (railState.canResume) {
+      const items =
+        breakpoint === 'narrow'
+          ? [
+              action('Enter', 'Resume', true, true),
+              action('i', 'Inspect', railState.canInspect),
+              `${theme.style('1', 'Z10', undefined, { bold: true })} ${theme.style('New', 'Z8')}`,
+            ]
+          : [
+              `${theme.style('j/k', 'Z10', undefined, { bold: true })} ${theme.style('Select', 'Z8')}`,
+              action('Enter', 'Resume', true, true),
+              action('i', 'Inspect', railState.canInspect),
+              `${theme.style('1', 'Z10', undefined, { bold: true })} ${theme.style('New Run', 'Z8')}`,
+            ]
+      left = ` ${items.join(sep)}`
+    } else if (railState.canInspect) {
+      const items =
+        breakpoint === 'narrow'
+          ? [
+              action('Enter/i', 'Inspect', true, true),
+              `${theme.style('1', 'Z10', undefined, { bold: true })} ${theme.style('New', 'Z8')}`,
+            ]
+          : [
+              `${theme.style('j/k', 'Z10', undefined, { bold: true })} ${theme.style('Select', 'Z8')}`,
+              action('Enter/i', 'Inspect', true, true),
+              `${theme.style('1', 'Z10', undefined, { bold: true })} ${theme.style('New Run', 'Z8')}`,
             ]
       left = ` ${items.join(sep)}`
     } else {
       const items =
         breakpoint === 'narrow'
           ? [
-              `${theme.hotkey('Enter', true)} ${theme.style('Resume', 'Z9')}`,
-              `${theme.hotkey('i', true)} ${theme.style('Inspect', 'Z9')}`,
+              action('Enter', 'Resume', false),
+              action('i', 'Inspect', false),
               `${theme.style('1', 'Z10', undefined, { bold: true })} ${theme.style('New', 'Z8')}`,
             ]
           : [
-              `${theme.style('j/k', 'Z10', undefined, { bold: true })} ${theme.style('Select', 'Z8')}`,
-              `${theme.hotkey('Enter', true)} ${theme.style('Resume', 'Z10', undefined, { bold: true })}`,
-              `${theme.hotkey('i', true)} ${theme.style('Inspect', 'Z9')}`,
+              action('Enter', 'Resume', false),
+              action('i', 'Inspect', false),
               `${theme.style('1', 'Z10', undefined, { bold: true })} ${theme.style('New Run', 'Z8')}`,
             ]
       left = ` ${items.join(sep)}`
@@ -303,7 +349,9 @@ export class ExposureLauncherTui {
   readonly tui: TuiAltScreen
   readonly theme: ExposureTheme
   readonly configurator: RunConfiguratorPane
+  readonly configuratorScrollView: ScrollView
   readonly resumePicker: ResumePickerPane
+  readonly resumePickerScrollView: ScrollView
 
   private activeTab: LauncherTab
   private readonly recentCount: number
@@ -354,11 +402,24 @@ export class ExposureLauncherTui {
         this.complete({ kind: 'launch', ...payload })
       },
       onSaveDefaults: (configFile, scope) => options.onSaveDefaults(configFile, scope),
+      onFocusZoneChanged: (zone) => {
+        this.syncConfiguratorScroll(zone)
+      },
       onStateChanged: () => {
+        this.syncBottomRail()
         if (this.started) {
           this.tui.requestRender()
         }
       },
+    })
+
+    this.configuratorScrollView = new ScrollView(this.configurator, {
+      follow: 'none',
+      primary: true,
+      overscroll: 'contain',
+      scrollbar: 'auto',
+      scrollbarTrackStyle: (text: string) => this.theme.style(text, 'Z5'),
+      scrollbarThumbStyle: (text: string) => this.theme.style(text, 'Z7'),
     })
 
     this.resumePicker = new ResumePickerPane(options.recentRuns, this.theme, {
@@ -371,9 +432,24 @@ export class ExposureLauncherTui {
       onStartNewRun: () => {
         this.selectTab('new-run')
       },
+      onSelectionChange: () => {
+        this.syncBottomRail()
+        if (this.started) {
+          this.tui.requestRender()
+        }
+      },
     })
 
-    this.bottomRail = new LauncherBottomRailComponent(this.activeTab, this.theme)
+    this.resumePickerScrollView = new ScrollView(this.resumePicker, {
+      follow: 'none',
+      primary: false,
+      overscroll: 'contain',
+      scrollbar: 'auto',
+      scrollbarTrackStyle: (text: string) => this.theme.style(text, 'Z5'),
+      scrollbarThumbStyle: (text: string) => this.theme.style(text, 'Z7'),
+    })
+
+    this.bottomRail = new LauncherBottomRailComponent(this.computeBottomRailState(), this.theme)
     this.inputRouter = new LauncherInputRouter(
       (focused) => {
         this.configurator.focused = focused && this.activeTab === 'new-run'
@@ -385,14 +461,14 @@ export class ExposureLauncherTui {
 
     const bodyStack = new VStack([
       {
-        component: this.configurator,
+        component: this.configuratorScrollView,
         basis: 0,
         grow: 1,
         minSize: 5,
         visible: () => this.activeTab === 'new-run',
       },
       {
-        component: this.resumePicker,
+        component: this.resumePickerScrollView,
         basis: 0,
         grow: 1,
         minSize: 5,
@@ -412,6 +488,32 @@ export class ExposureLauncherTui {
     this.tui.setFocus(this.inputRouter)
   }
 
+  private computeBottomRailState(): LauncherBottomRailState {
+    const selectedRun = this.resumePicker.getSelectedRun()
+    return {
+      activeTab: this.activeTab,
+      canLaunch: this.configurator.canLaunch(),
+      canSave: this.configurator.canSaveDefaults(),
+      canResume: selectedRun !== undefined && isResumableRunStatus(selectedRun.status),
+      canInspect: selectedRun !== undefined,
+    }
+  }
+
+  private syncBottomRail(): void {
+    this.bottomRail.update(this.computeBottomRailState())
+  }
+
+  private syncConfiguratorScroll(zone: ConfiguratorFocusZone): void {
+    if (zone === 'prompt') {
+      this.configuratorScrollView.scrollToStart()
+      return
+    }
+    const startRow = this.configurator.getStackedSettingsStartRow()
+    if (startRow > 0) {
+      this.configuratorScrollView.scrollTo(startRow)
+    }
+  }
+
   getActiveTab(): LauncherTab {
     return this.activeTab
   }
@@ -422,7 +524,7 @@ export class ExposureLauncherTui {
     }
     this.activeTab = tab
     this.tabBar.update(tab, this.recentCount)
-    this.bottomRail.setActiveTab(tab)
+    this.syncBottomRail()
     this.configurator.focused = this.inputRouter.focused && tab === 'new-run'
     if (this.started) {
       this.tui.requestRender()
@@ -455,6 +557,9 @@ export class ExposureLauncherTui {
     this.started = false
     this.removeInputListener?.()
     this.removeInputListener = undefined
+    // Per @earendil-works/pi-tui TuiAltScreen.afterTerminalStop, preserveScreen: true leaves the
+    // main screen clean (exits alt-screen without dumping the static launcher document into
+    // scrollback — designed for handing off to another TUI or exiting cleanly).
     this.tui.stop({ preserveScreen: true })
   }
 
@@ -504,6 +609,25 @@ export class ExposureLauncherTui {
     if (matchesKey(data, Key.alt('2'))) {
       this.selectTab('recent-runs')
       return
+    }
+
+    if (this.activeTab === 'new-run' && !this.configurator.hasActiveSubmenu()) {
+      if (matchesKey(data, Key.pageDown)) {
+        const step = Math.max(1, this.configuratorScrollView.viewportHeight - 2)
+        this.configuratorScrollView.scrollBy(step)
+        if (this.started) {
+          this.tui.requestRender()
+        }
+        return
+      }
+      if (matchesKey(data, Key.pageUp)) {
+        const step = Math.max(1, this.configuratorScrollView.viewportHeight - 2)
+        this.configuratorScrollView.scrollBy(-step)
+        if (this.started) {
+          this.tui.requestRender()
+        }
+        return
+      }
     }
 
     const inTextEntry = this.activeTab === 'new-run' && this.configurator.isTextInputActive()

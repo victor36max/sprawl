@@ -1,4 +1,4 @@
-import { stripTerminalSequences, visibleWidth } from '@earendil-works/pi-tui'
+import { colorToRgb, stripTerminalSequences, visibleWidth } from '@earendil-works/pi-tui'
 import { describe, expect, it } from 'vitest'
 import { DEFAULT_RUN_CONFIG } from '@/config/index'
 import { ExposureLauncherTui } from './launcher-app'
@@ -191,5 +191,71 @@ describe('ExposureLauncherTui', () => {
     const p3 = l3.run()
     term3.sendInput('\u0003')
     expect(await p3).toEqual({ kind: 'quit' })
+  })
+
+  it('scrolls narrow/medium Configurator via ScrollView on Tab/PageDown and strips FILTRATION from disabled rail hotkeys', async () => {
+    // 1. Narrow 60x24 terminal: prompt starts visible; Tab to settings scrolls RUN CONFIGURATION into view
+    const term = new VirtualTerminal({ columns: 60, rows: 24 })
+    const launcher = new ExposureLauncherTui({
+      draft: makeDraft(),
+      recentRuns: [],
+      workspaceLabel: 'sprawl',
+      workspaceMode: 'repo',
+      terminal: term,
+      themeOptions: { color: 'truecolor' },
+      onSaveDefaults: () => '/tmp/.sprawl/config.json',
+    })
+
+    const { r, g, b } = colorToRgb(launcher.theme.colors.FILTRATION)
+    const filtrationRgb = `${String(r)};${String(g)};${String(b)}`
+
+    const runPromise = launcher.run()
+    const initialLines = launcher.tui.getScreenLines()
+    const initialRail = initialLines[initialLines.length - 1] ?? ''
+    // Empty prompt -> Launch hotkey (^R Run) in bottom rail must NOT be styled with FILTRATION
+    expect(initialRail).toContain('Run')
+    expect(initialRail.split('·')[0]).not.toContain(filtrationRgb)
+
+    // Switch to settings via Tab -> ScrollView scrolls down so SettingsList items are visible in 24-row viewport
+    term.sendInput('\t')
+    launcher.tui.renderNow()
+    expect(launcher.configurator.getFocusZone()).toBe('settings')
+    expect(launcher.configuratorScrollView.scrollTop).toBeGreaterThan(0)
+    const scrolledPlain = stripTerminalSequences(launcher.tui.getScreenLines().join('\n'))
+    expect(scrolledPlain).toContain('RUN CONFIGURATION')
+    expect(scrolledPlain).toContain('Branch factor (-n)')
+    expect(scrolledPlain).toContain('Workspace mode')
+
+    // Tab back to prompt scrolls back to top
+    term.sendInput('\t')
+    launcher.tui.renderNow()
+    expect(launcher.configurator.getFocusZone()).toBe('prompt')
+    expect(launcher.configuratorScrollView.scrollTop).toBe(0)
+
+    // Switch to empty Recent Runs tab -> disabled Enter (Resume) and i (Inspect) must NOT have FILTRATION
+    term.sendInput('\u001b2')
+    launcher.tui.renderNow()
+    const emptyRecentLines = launcher.tui.getScreenLines()
+    const emptyRecentRail = emptyRecentLines[emptyRecentLines.length - 1] ?? ''
+    expect(emptyRecentRail).not.toContain(filtrationRgb)
+
+    // Return to New Run, type prompt -> Launch hotkey gains FILTRATION and launch handoff exits alt-screen without dumping static frame
+    term.sendInput('\u001b1')
+    for (const ch of 'Solve task') {
+      term.sendInput(ch)
+    }
+    launcher.tui.renderNow()
+    const readyLines = launcher.tui.getScreenLines()
+    const readyRail = readyLines[readyLines.length - 1] ?? ''
+    expect(readyRail.split('·')[0]).toContain(filtrationRgb)
+
+    term.clearWrites()
+    term.sendInput('\u0012') // Ctrl+R Launch
+    const action = await runPromise
+    expect(action.kind).toBe('launch')
+    // TuiAltScreen.stop({ preserveScreen: true }) exits alt-screen cleanly without dumping the
+    // static launcher frame into main terminal scrollback on handoff to the live dashboard.
+    const exitOutput = stripTerminalSequences(term.getCombinedOutput())
+    expect(exitOutput).not.toContain('PROBLEM PROMPT')
   })
 })

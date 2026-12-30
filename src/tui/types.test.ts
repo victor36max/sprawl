@@ -246,6 +246,29 @@ describe('types helpers', () => {
         }),
       ),
     ).toBe(false)
+
+    // Read-only inspect mode disables all mutating actions even for non-terminal runs
+    for (const status of ['running', 'paused_human', 'booting'] as const) {
+      const readOnlyState = makeBaseState({
+        status,
+        readOnly: true,
+        verifyMode: 'numeric',
+        agents: [leadingAgent],
+        pendingGate: {
+          proposalId: 'p1',
+          agentId: 'a1',
+          harness: 'agy',
+          summary: 'Ready',
+          criticVerdict: 'approved',
+          criticNotes: 'Ok',
+        },
+      })
+      expect(canSteerRun(readOnlyState)).toBe(false)
+      expect(canPruneAgent(readOnlyState, leadingAgent)).toBe(false)
+      expect(canExpandAgent(readOnlyState, leadingAgent)).toBe(false)
+      expect(canOpenGate(readOnlyState)).toBe(false)
+      expect(canAcceptBest(readOnlyState)).toBe(false)
+    }
   })
 
   it('formats completion banners for completed, paused, failed, and cancelled runs', () => {

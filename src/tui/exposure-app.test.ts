@@ -1,4 +1,4 @@
-import { stripTerminalSequences, visibleWidth } from '@earendil-works/pi-tui'
+import { colorToRgb, stripTerminalSequences, visibleWidth } from '@earendil-works/pi-tui'
 import { describe, expect, it } from 'vitest'
 import { ExposureRecordTui } from './exposure-app'
 import type { ExposureState, PromotionMode, SteerTarget } from './types'
@@ -896,5 +896,66 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
     terminal.sendInput('j')
     expect(app.getSelectedAgentId()).not.toBe(initialSelected)
     app.stop(false)
+  })
+
+  it('disables s/p/x/a/c hotkeys and FILTRATION accent in read-only inspect mode even for running runs', () => {
+    const terminal = new VirtualTerminal({ columns: 140, rows: 30 })
+    const invoked: string[] = []
+    const app = new ExposureRecordTui({
+      state: createRunningState({
+        status: 'running',
+        readOnly: true,
+        pendingGate: {
+          proposalId: 'prop-ro',
+          agentId: 'a1.2',
+          harness: 'pi',
+          summary: 'Proposal',
+          criticVerdict: 'approved',
+          criticNotes: 'Approved',
+        },
+      }),
+      terminal,
+      themeOptions: { color: 'truecolor' },
+      actions: {
+        onSteer: () => {
+          invoked.push('steer')
+        },
+        onPrune: () => {
+          invoked.push('prune')
+        },
+        onExpand: () => {
+          invoked.push('expand')
+        },
+        onAcceptBest: () => {
+          invoked.push('acceptBest')
+        },
+        onPauseOrQuit: () => {
+          invoked.push('quit')
+        },
+      },
+    })
+
+    app.start()
+    app.tui.renderNow()
+    const { r, g, b } = colorToRgb(app.theme.colors.FILTRATION)
+    const filtrationRgb = `${String(r)};${String(g)};${String(b)}`
+    const lines = app.tui.getScreenLines()
+    const bottomRail = lines[lines.length - 1] ?? ''
+    // Bottom rail must NOT highlight s/p/x/a/c in FILTRATION in read-only mode
+    expect(bottomRail).not.toContain(filtrationRgb)
+
+    // Pressing mutating hotkeys must be ignored
+    for (const key of ['s', 'p', 'x', 'a', 'e', 'c']) {
+      terminal.sendInput(key)
+    }
+    expect(app.isSteerOpen()).toBe(false)
+    expect(app.isPruneConfirmOpen()).toBe(false)
+    expect(app.isGateOverlayOpen()).toBe(false)
+    expect(app.isSettingsOverlayOpen()).toBe(false)
+    expect(invoked).toEqual([])
+
+    // Esc exits read-only inspect cleanly
+    terminal.sendInput('\u001b')
+    expect(invoked).toEqual(['quit'])
   })
 })

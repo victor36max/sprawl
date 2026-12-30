@@ -5,6 +5,13 @@ import {
   resolveRunVerifyMode,
 } from '@/cli/headless-bridge'
 import {
+  buildScoreTrajectoryFromStore,
+  collectBestScoreByAgent,
+  formatElapsedLabel,
+  formatRelativeAge,
+  projectStoreChannels,
+} from '@/cli/tui-projection'
+import {
   formatDurationMs,
   saveSprawlConfig,
   type ConfigFile,
@@ -16,19 +23,10 @@ import type {
   OrchestratorRunResult,
   SwarmOrchestrator,
 } from '@/orchestrator/index'
-import {
-  DEFAULT_CHANNEL_NAMES,
-  type AgentRecord,
-  type ChannelRecord,
-  type MessageRecord,
-  type ProposalRecord,
-  type RunRecord,
-  type SprawlStore,
-} from '@/store/index'
+import type { AgentRecord, SprawlStore } from '@/store/index'
 import {
   ExposureRecordTui,
   type AgentNodeView,
-  type ChannelMessageView,
   type CompletionSummaryView,
   type ExposureState,
   type ExposureThemeOptions,
@@ -40,6 +38,8 @@ import {
   type UrgencyBannerView,
 } from '@/tui/index'
 import type { RepoPromotionStrategy } from '@/workspace/index'
+
+export { formatElapsedLabel, formatRelativeAge }
 
 const MAX_STREAM_ENTRIES = 500
 const DEFAULT_TICK_INTERVAL_MS = 1_000
@@ -81,34 +81,6 @@ interface StalledAgentInfo {
   readonly spawnCount: number
 }
 
-export function formatElapsedLabel(elapsedMs: number): string {
-  const totalSeconds = Math.max(0, Math.floor(elapsedMs / 1_000))
-  const hours = Math.floor(totalSeconds / 3_600)
-  const minutes = Math.floor((totalSeconds % 3_600) / 60)
-  const seconds = totalSeconds % 60
-  if (hours > 0) {
-    return `${String(hours)}h ${String(minutes).padStart(2, '0')}m`
-  }
-  return `${String(minutes)}m ${String(seconds).padStart(2, '0')}s`
-}
-
-export function formatRelativeAge(isoTimestamp: string, nowMs: number): string {
-  const parsed = Date.parse(isoTimestamp)
-  if (Number.isNaN(parsed)) {
-    return '0s'
-  }
-  const diffSec = Math.max(0, Math.floor((nowMs - parsed) / 1_000))
-  if (diffSec < 60) {
-    return `${String(diffSec)}s`
-  }
-  const diffMin = Math.floor(diffSec / 60)
-  if (diffMin < 60) {
-    return `${String(diffMin)}m`
-  }
-  const diffHours = Math.floor(diffMin / 60)
-  return `${String(diffHours)}h`
-}
-
 function formatClockTime(isoTimestamp: string): string {
   const match = /T(\d{2}:\d{2}:\d{2})/.exec(isoTimestamp)
   return match?.[1] ?? isoTimestamp.slice(0, 8)
@@ -116,45 +88,6 @@ function formatClockTime(isoTimestamp: string): string {
 
 function mapPromotionModeToStrategy(mode: PromotionMode): RepoPromotionStrategy {
   return mode === 'patch' ? 'patch' : 'branch'
-}
-
-function buildScoreTrajectoryFromStore(
-  run: RunRecord,
-  proposals: readonly ProposalRecord[],
-): ScorePointView[] {
-  if (run.verifyMode !== 'numeric') {
-    return []
-  }
-  const direction = run.verifyDirection ?? 'max'
-  const verified = proposals
-    .filter((proposal) => proposal.verifierExitCode === 0 && proposal.verifierScore !== null)
-    .toSorted((a, b) => a.createdAt.localeCompare(b.createdAt))
-
-  const points: ScorePointView[] = []
-  let bestScore: number | null = null
-  let index = 0
-  for (const proposal of verified) {
-    const score = proposal.verifierScore
-    if (score === null) {
-      continue
-    }
-    const improved =
-      bestScore === null || (direction === 'min' ? score < bestScore : score > bestScore)
-    if (!improved) {
-      continue
-    }
-    const deltaLabel =
-      bestScore === null ? String(score) : formatScoreDelta(score, bestScore, direction)
-    bestScore = score
-    points.push({
-      label: `w${String(index)}`,
-      score,
-      deltaLabel,
-      agentId: proposal.agentId,
-    })
-    index += 1
-  }
-  return points
 }
 
 function mapHumanGateView(
@@ -211,6 +144,8 @@ export class TuiOrchestratorBridge {
   private scoreTrajectory: ScorePointView[] = []
   private completion: CompletionSummaryView | null = null
   private capsReached = false
+  private guardrailMaxTimeOverride: number | null | undefined = undefined
+  private guardrailMaxCostOverride: number | null | undefined = undefined
   private streamSeq = 0
   private quitReason: 'user_quit' | 'sigint' | null = null
   private detachOrchestrator: (() => void) | null = null
@@ -298,6 +233,12 @@ export class TuiOrchestratorBridge {
         onUpdateGuardrails: (patch) => {
           try {
             const updated = this.orchestrator.updateGuardrails?.(patch)
+            if (patch.maxTimeMs !== undefined) {
+              this.guardrailMaxTimeOverride = patch.maxTimeMs
+            }
+            if (patch.maxCost !== undefined) {
+              this.guardrailMaxCostOverride = patch.maxCost
+            }
             if (updated !== undefined && patch.maxAgents !== undefined) {
               const workerCount = this.store.countAgents(updated.id, { role: 'worker' })
               if (workerCount + updated.branchFactor <= updated.maxAgents) {
@@ -326,11 +267,19 @@ export class TuiOrchestratorBridge {
                 }
               : {}),
           }
+          const clearKeys: Array<keyof ConfigFile> = []
+          if (guardrails.maxTimeMs === undefined) {
+            clearKeys.push('maxTime')
+          }
+          if (guardrails.maxCost === undefined) {
+            clearKeys.push('maxCost')
+          }
           const saved = saveSprawlConfig(configFile, {
             scope,
             ...(this.cwd !== undefined ? { cwd: this.cwd } : {}),
             ...(this.homeDir !== undefined ? { homeDir: this.homeDir } : {}),
             mergeExisting: true,
+            clearKeys,
           })
           return saved.path
         },
@@ -557,22 +506,8 @@ export class TuiOrchestratorBridge {
     const channels = this.store.getChannelsByRun(run.id)
     const workerById = new Map<string, AgentRecord>(workers.map((agent) => [agent.id, agent]))
 
-    const bestScoreByAgent = new Map<string, number>()
     const direction = run.verifyDirection ?? 'max'
-    for (const proposal of proposals) {
-      if (proposal.verifierExitCode !== 0 || proposal.verifierScore === null) {
-        continue
-      }
-      const existing = bestScoreByAgent.get(proposal.agentId)
-      if (
-        existing === undefined ||
-        (direction === 'min'
-          ? proposal.verifierScore < existing
-          : proposal.verifierScore > existing)
-      ) {
-        bestScoreByAgent.set(proposal.agentId, proposal.verifierScore)
-      }
-    }
+    const bestScoreByAgent = collectBestScoreByAgent(proposals, direction)
 
     const winnerProposal =
       run.winnerProposalId !== null ? this.store.getProposal(run.winnerProposalId) : null
@@ -628,53 +563,14 @@ export class TuiOrchestratorBridge {
       }
     })
 
-    const channelMessages: ChannelMessageView[] = []
-    const findings: ChannelMessageView[] = []
-    const deadEnds: ChannelMessageView[] = []
-
-    const mapMessage = (
-      channel: ChannelRecord,
-      msg: MessageRecord,
-      index: number,
-    ): ChannelMessageView => {
-      const sender = msg.senderAgentId !== null ? workerById.get(msg.senderAgentId) : undefined
-      const isFinding = channel.kind === 'findings'
-      const isDeadEnd = channel.kind === 'dead_ends'
-      const badge = isFinding
-        ? `FINDING #f${String(index + 1)}`
-        : isDeadEnd
-          ? 'CONFLICT ╳╳'
-          : channel.kind === 'global'
-            ? 'GLOBAL'
-            : channel.name.toUpperCase()
-      return {
-        id: msg.id,
-        channelKind: channel.kind,
-        channelId: channel.id,
-        agentId: msg.senderAgentId,
-        senderLabel: msg.senderLabel,
-        ...(sender !== undefined ? { harness: sender.harness } : {}),
-        badge,
-        highlighted: isFinding && leadingAgentId !== null && msg.senderAgentId === leadingAgentId,
-        isConflict: isDeadEnd,
-        body: msg.body,
-        createdAt: msg.createdAt,
-        ageLabel: `${formatRelativeAge(msg.createdAt, now)} ago`,
-      }
-    }
-
-    for (const channel of channels) {
-      const rawMessages = this.store.listChannelMessages(run.id, channel.id)
-      if (channel.kind === 'findings' || channel.name === DEFAULT_CHANNEL_NAMES.findings) {
-        rawMessages.forEach((msg, idx) => findings.push(mapMessage(channel, msg, idx)))
-      } else if (channel.kind === 'dead_ends' || channel.name === DEFAULT_CHANNEL_NAMES.deadEnds) {
-        rawMessages.forEach((msg, idx) => deadEnds.push(mapMessage(channel, msg, idx)))
-      } else {
-        rawMessages.forEach((msg, idx) => channelMessages.push(mapMessage(channel, msg, idx)))
-      }
-    }
-
-    channelMessages.sort((a, b) => a.id - b.id)
+    const { channelMessages, findings, deadEnds } = projectStoreChannels({
+      store: this.store,
+      runId: run.id,
+      channels,
+      workerById,
+      leadingAgentId,
+      nowMs: now,
+    })
 
     const pendingGate = mapHumanGateView(pendingGateState, stopDelta)
     let urgency: UrgencyBannerView | null = null
@@ -703,14 +599,23 @@ export class TuiOrchestratorBridge {
     const totalWorkers = workers.length
     const status = totalWorkers === 0 && run.status === 'running' ? 'booting' : run.status
 
+    const hasPersistedConfig = Object.keys(run.config).length > 0
     const persistedMaxTime =
-      typeof run.config['maxTimeMs'] === 'number' && Number.isFinite(run.config['maxTimeMs'])
-        ? run.config['maxTimeMs']
-        : this.config?.maxTimeMs
+      this.guardrailMaxTimeOverride !== undefined
+        ? (this.guardrailMaxTimeOverride ?? undefined)
+        : typeof run.config['maxTimeMs'] === 'number' && Number.isFinite(run.config['maxTimeMs'])
+          ? run.config['maxTimeMs']
+          : hasPersistedConfig
+            ? undefined
+            : this.config?.maxTimeMs
     const persistedMaxCost =
-      typeof run.config['maxCost'] === 'number' && Number.isFinite(run.config['maxCost'])
-        ? run.config['maxCost']
-        : this.config?.maxCost
+      this.guardrailMaxCostOverride !== undefined
+        ? (this.guardrailMaxCostOverride ?? undefined)
+        : typeof run.config['maxCost'] === 'number' && Number.isFinite(run.config['maxCost'])
+          ? run.config['maxCost']
+          : hasPersistedConfig
+            ? undefined
+            : this.config?.maxCost
     const persistedSandbox =
       typeof run.config['sandbox'] === 'boolean'
         ? run.config['sandbox']

@@ -10,28 +10,34 @@ import {
   visibleWidth,
   wrapTextWithAnsi,
 } from '@earendil-works/pi-tui'
-import {
-  parseDurationMs,
-  type CliConfigOverrides,
-  type ConfigFile,
-  type ConfigScope,
-  type HarnessProfile,
-  type VerifyDirection,
-  type WorkspaceModeOption,
+import type {
+  CliConfigOverrides,
+  ConfigFile,
+  ConfigScope,
+  HarnessProfile,
+  VerifyDirection,
+  WorkspaceModeOption,
 } from '@/config/index'
 import {
+  CONFIG_SCOPE_LABELS,
   type LauncherDraftConfig,
   type LauncherVerifyMode,
+  parseNonNegativeIntInput,
+  parseOptionalCostInput,
+  parseOptionalDurationInput,
+  parsePositiveIntInput,
   validateLauncherDraft,
 } from './launcher-types'
 import {
   createExposureEditorTheme,
   createExposureSettingsTheme,
+  createManagedInlineValueSubmenu,
   HarnessPoolSubmenu,
-  InlineValueEditorSubmenu,
+  type InlineValueEditorSubmenu,
+  invokeSaveDefaultsCallback,
 } from './settings-submenus'
 import type { ExposureTheme, ZoneToken } from './theme'
-import { resolveViewportBreakpoint } from './types'
+import { PROSE_MAX_MEASURE, resolveViewportBreakpoint } from './types'
 
 export type ConfiguratorFocusZone = 'prompt' | 'settings'
 
@@ -48,27 +54,7 @@ export interface RunConfiguratorCallbacks {
     scope: ConfigScope,
   ) => string | void | Promise<string | void>
   readonly onStateChanged?: () => void
-}
-
-const SCOPE_LABELS: Readonly<Record<ConfigScope, string>> = {
-  project: 'project (.sprawl/config.json)',
-  user: 'user (~/.sprawl/config.json)',
-}
-
-function parsePositiveInt(raw: string): number | undefined {
-  if (!/^[1-9]\d*$/.test(raw)) {
-    return undefined
-  }
-  const value = Number(raw)
-  return Number.isSafeInteger(value) && value >= 1 ? value : undefined
-}
-
-function parseNonNegativeInt(raw: string): number | undefined {
-  if (!/^\d+$/.test(raw)) {
-    return undefined
-  }
-  const value = Number(raw)
-  return Number.isSafeInteger(value) && value >= 0 ? value : undefined
+  readonly onFocusZoneChanged?: (zone: ConfiguratorFocusZone) => void
 }
 
 function isWorkspaceModeOption(value: string): value is WorkspaceModeOption {
@@ -106,6 +92,7 @@ export class RunConfiguratorPane implements Component, Focusable {
   private isFocused = false
   private errorMessages: readonly string[] = []
   private statusNotice: string | undefined
+  private lastStackedSettingsStartRow = 0
 
   private cachedWidth: number | undefined
   private cachedLines: readonly string[] | undefined
@@ -168,11 +155,28 @@ export class RunConfiguratorPane implements Component, Focusable {
     this.focusZone = zone
     this.syncChildFocus()
     this.invalidate()
+    this.callbacks.onFocusZoneChanged?.(zone)
     this.callbacks.onStateChanged?.()
   }
 
   isTextInputActive(): boolean {
     return this.focusZone === 'prompt' || this.activeSubmenu !== undefined
+  }
+
+  hasActiveSubmenu(): boolean {
+    return this.activeSubmenu !== undefined
+  }
+
+  canLaunch(): boolean {
+    return this.draft.prompt.trim().length > 0 && this.draft.activePool.length > 0
+  }
+
+  canSaveDefaults(): boolean {
+    return this.draft.activePool.length > 0
+  }
+
+  getStackedSettingsStartRow(): number {
+    return this.lastStackedSettingsStartRow
   }
 
   getDraft(): LauncherDraftConfig {
@@ -191,6 +195,7 @@ export class RunConfiguratorPane implements Component, Focusable {
     this.draft = { ...this.draft, prompt: text }
     this.promptEditor.setText(text)
     this.invalidate()
+    this.callbacks.onStateChanged?.()
   }
 
   private syncChildFocus(): void {
@@ -207,6 +212,34 @@ export class RunConfiguratorPane implements Component, Focusable {
     return ['auto', ...names]
   }
 
+  private openInlineEditor(
+    done: (selectedValue?: string) => void,
+    config: {
+      readonly title: string
+      readonly subtitle: string
+      readonly initialValue: string
+      readonly placeholder?: string
+      readonly presets?: readonly string[]
+      readonly validate?: (raw: string) => string | undefined
+      readonly onApply: (raw: string) => string | undefined
+    },
+  ): InlineValueEditorSubmenu {
+    return createManagedInlineValueSubmenu({
+      ...config,
+      theme: this.theme,
+      bgToken: 'Z4',
+      isFocused: this.isFocused && this.focusZone === 'settings',
+      onSubmenuChange: (submenu) => {
+        this.activeSubmenu = submenu
+      },
+      done,
+      onAfterChange: () => {
+        this.invalidate()
+        this.callbacks.onStateChanged?.()
+      },
+    })
+  }
+
   private rebuildSettingsList(preserveId?: string): void {
     const items: SettingItem[] = [
       {
@@ -215,38 +248,23 @@ export class RunConfiguratorPane implements Component, Focusable {
         description:
           'Cohort size spawned per expansion level (presets 2–5 or custom integer >= 1).',
         currentValue: String(this.draft.branchFactor),
-        submenu: (currentValue, done) => {
-          const editor = new InlineValueEditorSubmenu({
+        submenu: (currentValue, done) =>
+          this.openInlineEditor(done, {
             title: 'Branch factor (-n)',
             subtitle: 'Select a preset (2, 3, 4, 5) or type any positive integer.',
             initialValue: currentValue,
             presets: ['2', '3', '4', '5'],
-            theme: this.theme,
-            bgToken: 'Z4',
             validate: (raw) =>
-              parsePositiveInt(raw) !== undefined ? undefined : 'Must be an integer >= 1',
-            onConfirm: (raw) => {
-              this.activeSubmenu = undefined
-              const next = parsePositiveInt(raw)
-              if (next !== undefined) {
-                this.draft = { ...this.draft, branchFactor: next }
-                done(String(next))
-                this.invalidate()
-                this.callbacks.onStateChanged?.()
-                return
+              parsePositiveIntInput(raw) !== undefined ? undefined : 'Must be an integer >= 1',
+            onApply: (raw) => {
+              const next = parsePositiveIntInput(raw)
+              if (next === undefined) {
+                return undefined
               }
-              done()
+              this.draft = { ...this.draft, branchFactor: next }
+              return String(next)
             },
-            onCancel: () => {
-              this.activeSubmenu = undefined
-              done()
-              this.invalidate()
-            },
-          })
-          editor.focused = this.isFocused && this.focusZone === 'settings'
-          this.activeSubmenu = editor
-          return editor
-        },
+          }),
       },
       {
         id: 'maxDepth',
@@ -260,76 +278,46 @@ export class RunConfiguratorPane implements Component, Focusable {
         label: 'Max agents',
         description: 'Hard cap on total spawned agents across the run (6–50 or custom).',
         currentValue: String(this.draft.maxAgents),
-        submenu: (currentValue, done) => {
-          const editor = new InlineValueEditorSubmenu({
+        submenu: (currentValue, done) =>
+          this.openInlineEditor(done, {
             title: 'Max agents (--max-agents)',
             subtitle: 'Total worker budget for this run (presets 6–50 or custom integer >= 1).',
             initialValue: currentValue,
             presets: ['6', '12', '20', '30', '50'],
-            theme: this.theme,
-            bgToken: 'Z4',
             validate: (raw) =>
-              parsePositiveInt(raw) !== undefined ? undefined : 'Must be an integer >= 1',
-            onConfirm: (raw) => {
-              this.activeSubmenu = undefined
-              const next = parsePositiveInt(raw)
-              if (next !== undefined) {
-                this.draft = { ...this.draft, maxAgents: next }
-                done(String(next))
-                this.invalidate()
-                this.callbacks.onStateChanged?.()
-                return
+              parsePositiveIntInput(raw) !== undefined ? undefined : 'Must be an integer >= 1',
+            onApply: (raw) => {
+              const next = parsePositiveIntInput(raw)
+              if (next === undefined) {
+                return undefined
               }
-              done()
+              this.draft = { ...this.draft, maxAgents: next }
+              return String(next)
             },
-            onCancel: () => {
-              this.activeSubmenu = undefined
-              done()
-              this.invalidate()
-            },
-          })
-          editor.focused = this.isFocused && this.focusZone === 'settings'
-          this.activeSubmenu = editor
-          return editor
-        },
+          }),
       },
       {
         id: 'maxConcurrent',
         label: 'Max concurrent',
         description: 'Maximum simultaneous active agent processes (2–12 or custom).',
         currentValue: String(this.draft.maxConcurrent),
-        submenu: (currentValue, done) => {
-          const editor = new InlineValueEditorSubmenu({
+        submenu: (currentValue, done) =>
+          this.openInlineEditor(done, {
             title: 'Max concurrent (--max-concurrent)',
             subtitle: 'Active worker semaphore slots (presets 2–12 or custom integer >= 1).',
             initialValue: currentValue,
             presets: ['2', '4', '6', '8', '12'],
-            theme: this.theme,
-            bgToken: 'Z4',
             validate: (raw) =>
-              parsePositiveInt(raw) !== undefined ? undefined : 'Must be an integer >= 1',
-            onConfirm: (raw) => {
-              this.activeSubmenu = undefined
-              const next = parsePositiveInt(raw)
-              if (next !== undefined) {
-                this.draft = { ...this.draft, maxConcurrent: next }
-                done(String(next))
-                this.invalidate()
-                this.callbacks.onStateChanged?.()
-                return
+              parsePositiveIntInput(raw) !== undefined ? undefined : 'Must be an integer >= 1',
+            onApply: (raw) => {
+              const next = parsePositiveIntInput(raw)
+              if (next === undefined) {
+                return undefined
               }
-              done()
+              this.draft = { ...this.draft, maxConcurrent: next }
+              return String(next)
             },
-            onCancel: () => {
-              this.activeSubmenu = undefined
-              done()
-              this.invalidate()
-            },
-          })
-          editor.focused = this.isFocused && this.focusZone === 'settings'
-          this.activeSubmenu = editor
-          return editor
-        },
+          }),
       },
       {
         id: 'sandbox',
@@ -401,17 +389,14 @@ export class RunConfiguratorPane implements Component, Focusable {
         description: 'Shell command executed inside candidate workspace on propose_solution.',
         currentValue:
           this.draft.verifyCmd.trim().length > 0 ? this.draft.verifyCmd.trim() : '(none)',
-        submenu: (_currentValue, done) => {
-          const editor = new InlineValueEditorSubmenu({
+        submenu: (_currentValue, done) =>
+          this.openInlineEditor(done, {
             title: 'Verifier command (--verify)',
             subtitle:
               'Command run in candidate workspace (leave empty for open-ended Critic mode).',
             initialValue: this.draft.verifyCmd,
             placeholder: 'e.g. bun test or ./bench.sh',
-            theme: this.theme,
-            bgToken: 'Z4',
-            onConfirm: (raw) => {
-              this.activeSubmenu = undefined
+            onApply: (raw) => {
               const nextMode: LauncherVerifyMode =
                 raw.length === 0
                   ? 'none'
@@ -423,21 +408,10 @@ export class RunConfiguratorPane implements Component, Focusable {
                 verifyCmd: raw,
                 verifyMode: nextMode,
               }
-              done(raw.length > 0 ? raw : '(none)')
               this.settingsList.updateValue('verifyMode', nextMode)
-              this.invalidate()
-              this.callbacks.onStateChanged?.()
+              return raw.length > 0 ? raw : '(none)'
             },
-            onCancel: () => {
-              this.activeSubmenu = undefined
-              done()
-              this.invalidate()
-            },
-          })
-          editor.focused = this.isFocused && this.focusZone === 'settings'
-          this.activeSubmenu = editor
-          return editor
-        },
+          }),
       },
       {
         id: 'direction',
@@ -452,37 +426,23 @@ export class RunConfiguratorPane implements Component, Focusable {
         description: 'Optional numeric score threshold to trigger instant winner cancellation.',
         currentValue:
           this.draft.targetScoreRaw.trim().length > 0 ? this.draft.targetScoreRaw.trim() : '(none)',
-        submenu: (_currentValue, done) => {
-          const editor = new InlineValueEditorSubmenu({
+        submenu: (_currentValue, done) =>
+          this.openInlineEditor(done, {
             title: 'Target score (--target-score)',
             subtitle: 'Optional finite number (requires numeric verify mode + verify command).',
             initialValue: this.draft.targetScoreRaw,
             placeholder: 'e.g. 95.5 or empty',
-            theme: this.theme,
-            bgToken: 'Z4',
             validate: (raw) => {
               if (raw.length === 0) {
                 return undefined
               }
               return Number.isFinite(Number(raw)) ? undefined : 'Must be a finite number'
             },
-            onConfirm: (raw) => {
-              this.activeSubmenu = undefined
+            onApply: (raw) => {
               this.draft = { ...this.draft, targetScoreRaw: raw }
-              done(raw.length > 0 ? raw : '(none)')
-              this.invalidate()
-              this.callbacks.onStateChanged?.()
+              return raw.length > 0 ? raw : '(none)'
             },
-            onCancel: () => {
-              this.activeSubmenu = undefined
-              done()
-              this.invalidate()
-            },
-          })
-          editor.focused = this.isFocused && this.focusZone === 'settings'
-          this.activeSubmenu = editor
-          return editor
-        },
+          }),
       },
       {
         id: 'maxTime',
@@ -490,43 +450,19 @@ export class RunConfiguratorPane implements Component, Focusable {
         description: 'Optional wall-clock duration cap (e.g. 30m, 2h, 90s).',
         currentValue:
           this.draft.maxTimeRaw.trim().length > 0 ? this.draft.maxTimeRaw.trim() : '(none)',
-        submenu: (_currentValue, done) => {
-          const editor = new InlineValueEditorSubmenu({
+        submenu: (_currentValue, done) =>
+          this.openInlineEditor(done, {
             title: 'Max time (--max-time)',
             subtitle: 'Optional duration such as 30m, 1h30m, or empty for no limit.',
             initialValue: this.draft.maxTimeRaw,
             placeholder: 'e.g. 60m',
             presets: ['', '15m', '30m', '1h', '2h'],
-            theme: this.theme,
-            bgToken: 'Z4',
-            validate: (raw) => {
-              if (raw.length === 0) {
-                return undefined
-              }
-              try {
-                parseDurationMs(raw)
-                return undefined
-              } catch {
-                return 'Invalid duration (use e.g. 30m, 2h, 90s)'
-              }
-            },
-            onConfirm: (raw) => {
-              this.activeSubmenu = undefined
+            validate: (raw) => parseOptionalDurationInput(raw).error,
+            onApply: (raw) => {
               this.draft = { ...this.draft, maxTimeRaw: raw }
-              done(raw.length > 0 ? raw : '(none)')
-              this.invalidate()
-              this.callbacks.onStateChanged?.()
+              return raw.length > 0 ? raw : '(none)'
             },
-            onCancel: () => {
-              this.activeSubmenu = undefined
-              done()
-              this.invalidate()
-            },
-          })
-          editor.focused = this.isFocused && this.focusZone === 'settings'
-          this.activeSubmenu = editor
-          return editor
-        },
+          }),
       },
       {
         id: 'maxCost',
@@ -536,50 +472,27 @@ export class RunConfiguratorPane implements Component, Focusable {
           this.draft.maxCostRaw.trim().length > 0
             ? `$${this.draft.maxCostRaw.trim().replace(/^\$/, '')}`
             : '(none)',
-        submenu: (_currentValue, done) => {
-          const editor = new InlineValueEditorSubmenu({
+        submenu: (_currentValue, done) =>
+          this.openInlineEditor(done, {
             title: 'Max cost USD (--max-cost)',
             subtitle: 'Optional positive dollar cap (e.g. 25) or empty for no limit.',
             initialValue: this.draft.maxCostRaw.replace(/^\$/, ''),
             placeholder: 'e.g. 25',
             presets: ['', '5', '10', '25', '50'],
-            theme: this.theme,
-            bgToken: 'Z4',
-            validate: (raw) => {
-              const cleaned = raw.replace(/^\$/, '').trim()
-              if (cleaned.length === 0) {
-                return undefined
-              }
-              const value = Number(cleaned)
-              return Number.isFinite(value) && value > 0
-                ? undefined
-                : 'Must be a positive USD number'
-            },
-            onConfirm: (raw) => {
-              this.activeSubmenu = undefined
+            validate: (raw) => parseOptionalCostInput(raw).error,
+            onApply: (raw) => {
               const cleaned = raw.replace(/^\$/, '').trim()
               this.draft = { ...this.draft, maxCostRaw: cleaned }
-              done(cleaned.length > 0 ? `$${cleaned}` : '(none)')
-              this.invalidate()
-              this.callbacks.onStateChanged?.()
+              return cleaned.length > 0 ? `$${cleaned}` : '(none)'
             },
-            onCancel: () => {
-              this.activeSubmenu = undefined
-              done()
-              this.invalidate()
-            },
-          })
-          editor.focused = this.isFocused && this.focusZone === 'settings'
-          this.activeSubmenu = editor
-          return editor
-        },
+          }),
       },
       {
         id: 'saveScope',
         label: 'Defaults scope',
         description: 'Destination config file written when pressing [Ctrl+S] Save Defaults.',
-        currentValue: SCOPE_LABELS[this.draft.saveScope],
-        values: [SCOPE_LABELS.project, SCOPE_LABELS.user],
+        currentValue: CONFIG_SCOPE_LABELS[this.draft.saveScope],
+        values: [CONFIG_SCOPE_LABELS.project, CONFIG_SCOPE_LABELS.user],
       },
     ]
 
@@ -605,7 +518,7 @@ export class RunConfiguratorPane implements Component, Focusable {
 
     switch (id) {
       case 'maxDepth': {
-        const parsed = parseNonNegativeInt(newValue)
+        const parsed = parseNonNegativeIntInput(newValue)
         if (parsed !== undefined) {
           this.draft = { ...this.draft, maxDepth: parsed }
         }
@@ -639,7 +552,7 @@ export class RunConfiguratorPane implements Component, Focusable {
       case 'saveScope':
         this.draft = {
           ...this.draft,
-          saveScope: newValue === SCOPE_LABELS.user ? 'user' : 'project',
+          saveScope: newValue === CONFIG_SCOPE_LABELS.user ? 'user' : 'project',
         }
         break
       default:
@@ -681,41 +594,22 @@ export class RunConfiguratorPane implements Component, Focusable {
       return false
     }
     this.errorMessages = []
-    try {
-      const result = this.callbacks.onSaveDefaults(validated.configFile, this.draft.saveScope)
-      if (result instanceof Promise) {
-        void result
-          .then((savedPath) => {
-            this.statusNotice = savedPath
-              ? `Saved defaults → ${savedPath}`
-              : `Saved defaults (${this.draft.saveScope}).`
-            this.invalidate()
-            this.callbacks.onStateChanged?.()
-          })
-          .catch((error: unknown) => {
-            this.errorMessages = [
-              `Failed to save defaults: ${error instanceof Error ? error.message : String(error)}`,
-            ]
-            this.invalidate()
-            this.callbacks.onStateChanged?.()
-          })
-      } else {
-        this.statusNotice =
-          typeof result === 'string' && result.length > 0
-            ? `Saved defaults → ${result}`
-            : `Saved defaults (${this.draft.saveScope}).`
-        this.invalidate()
-        this.callbacks.onStateChanged?.()
-      }
-      return true
-    } catch (error) {
-      this.errorMessages = [
-        `Failed to save defaults: ${error instanceof Error ? error.message : String(error)}`,
-      ]
-      this.invalidate()
-      this.callbacks.onStateChanged?.()
-      return false
-    }
+    return invokeSaveDefaultsCallback(
+      () => this.callbacks.onSaveDefaults(validated.configFile, this.draft.saveScope),
+      this.draft.saveScope,
+      {
+        onSuccess: (notice) => {
+          this.statusNotice = notice
+          this.invalidate()
+          this.callbacks.onStateChanged?.()
+        },
+        onError: (message) => {
+          this.errorMessages = [`Failed to save defaults: ${message}`]
+          this.invalidate()
+          this.callbacks.onStateChanged?.()
+        },
+      },
+    )
   }
 
   handleInput(data: string): void {
@@ -783,10 +677,11 @@ export class RunConfiguratorPane implements Component, Focusable {
 
     if (this.errorMessages.length > 0) {
       lines.push(theme.paintLine('', safeWidth, bg))
+      const proseWidth = Math.max(1, Math.min(PROSE_MAX_MEASURE, safeWidth - 2))
       for (const err of this.errorMessages.slice(0, 3)) {
         for (const wrapped of wrapTextWithAnsi(
           theme.style(`╳╳ ${err}`, 'FILTRATION', undefined, { bold: true }),
-          Math.max(1, safeWidth - 2),
+          proseWidth,
         )) {
           lines.push(theme.paintLine(` ${wrapped}`, safeWidth, 'GATE_BG'))
         }
@@ -803,11 +698,12 @@ export class RunConfiguratorPane implements Component, Focusable {
     }
 
     lines.push(theme.paintLine('', safeWidth, bg))
-    const canLaunch = this.draft.prompt.trim().length > 0 && this.draft.activePool.length > 0
+    const canLaunch = this.canLaunch()
+    const canSave = this.canSaveDefaults()
     const launchAction = canLaunch
       ? `${theme.filtrationPill('Enter / ^R')} ${theme.style('Launch Run', 'Z10', undefined, { bold: true })}`
       : `${theme.hotkey('^R', false)} ${theme.style('Launch Run', 'Z7')}`
-    const saveAction = `${theme.hotkey('^S', true)} ${theme.style('Save Defaults', 'Z9')}`
+    const saveAction = `${theme.hotkey('^S', canSave)} ${theme.style('Save Defaults', canSave ? 'Z9' : 'Z7')}`
     lines.push(theme.paintLine(` ${launchAction}   ${saveAction}`, safeWidth, bg))
 
     return lines
@@ -846,6 +742,7 @@ export class RunConfiguratorPane implements Component, Focusable {
     const lines: string[] = []
 
     if (breakpoint === 'wide') {
+      this.lastStackedSettingsStartRow = 0
       const leftWidth = Math.max(40, Math.min(60, Math.floor(safeWidth * 0.44)))
       const rightWidth = Math.max(1, safeWidth - leftWidth - 1)
       const leftLines = this.renderPromptColumn(leftWidth)
@@ -865,6 +762,7 @@ export class RunConfiguratorPane implements Component, Focusable {
       const settingsLines = this.renderSettingsColumn(safeWidth)
       lines.push(...promptLines)
       lines.push(theme.paintLine(theme.style('─'.repeat(safeWidth), 'Z5'), safeWidth, 'Z2'))
+      this.lastStackedSettingsStartRow = lines.length
       lines.push(...settingsLines)
     }
 

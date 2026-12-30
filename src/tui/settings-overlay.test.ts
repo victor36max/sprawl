@@ -1,4 +1,9 @@
-import { CURSOR_MARKER, stripTerminalSequences, visibleWidth } from '@earendil-works/pi-tui'
+import {
+  colorToRgb,
+  CURSOR_MARKER,
+  stripTerminalSequences,
+  visibleWidth,
+} from '@earendil-works/pi-tui'
 import { describe, expect, it } from 'vitest'
 import { type LiveGuardrailUpdate, SettingsOverlayComponent } from './settings-overlay'
 import { createExposureTheme } from './theme'
@@ -56,6 +61,19 @@ describe('SettingsOverlayComponent', () => {
         expect(plain).toContain('Max agents')
         expect(plain).toContain('Max time')
         expect(plain).toContain('Max cost (USD)')
+        // Sharp 0px Exposure Record Z4 sheet with Z5 hairlines (no rounded corners or FILTRATION borders)
+        expect(plain).not.toContain('╭')
+        expect(plain).not.toContain('╮')
+        expect(plain).not.toContain('╰')
+        expect(plain).not.toContain('╯')
+        if (color === 'truecolor') {
+          const { r, g, b } = colorToRgb(theme.colors.FILTRATION)
+          const filtrationRgb = `${String(r)};${String(g)};${String(b)}`
+          expect(lines[0]).not.toContain(filtrationRgb)
+          expect(lines[lines.length - 1]).not.toContain(filtrationRgb)
+          // Header SETTINGS pill DOES use FILTRATION
+          expect(lines[1]).toContain(filtrationRgb)
+        }
         for (const line of lines) {
           expect(visibleWidth(line)).toBeLessThanOrEqual(width)
           if (color === 'none') {

@@ -130,6 +130,33 @@ describe('saveSprawlConfig & loadLauncherConfigDraft', () => {
       expect(merged.config.branchFactor).toBe(3)
       expect(merged.config.maxConcurrent).toBe(8)
       expect(Object.keys(merged.config.profiles ?? {})).toEqual(['agy-base', 'pi-fast'])
+
+      // clearKeys removes explicitly cleared optional fields when mergeExisting is true
+      saveSprawlConfig(
+        {
+          maxTime: '30m',
+          maxCost: 25,
+          verify: 'bun test',
+        },
+        { scope: 'user', cwd: projectDir, homeDir, mergeExisting: true },
+      )
+      const cleared = saveSprawlConfig(
+        {
+          maxConcurrent: 6,
+          maxAgents: 20,
+        },
+        {
+          scope: 'user',
+          cwd: projectDir,
+          homeDir,
+          mergeExisting: true,
+          clearKeys: ['maxTime', 'maxCost'],
+        },
+      )
+      expect(cleared.config.maxTime).toBeUndefined()
+      expect(cleared.config.maxCost).toBeUndefined()
+      expect(cleared.config.verify).toBe('bun test')
+      expect(cleared.config.maxConcurrent).toBe(6)
     } finally {
       rmSync(root, { recursive: true, force: true })
     }

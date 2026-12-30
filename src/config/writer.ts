@@ -30,6 +30,8 @@ export interface ResolveConfigPathOptions {
 export interface SaveSprawlConfigOptions extends ResolveConfigPathOptions {
   /** Merge incoming fields over existing file at the target scope instead of replacing it. */
   readonly mergeExisting?: boolean
+  /** Keys to explicitly remove from the existing file when `mergeExisting` is true. */
+  readonly clearKeys?: readonly (keyof ConfigFile)[]
 }
 
 export interface SaveSprawlConfigResult {
@@ -65,7 +67,7 @@ export function resolveConfigFilePath(options: ResolveConfigPathOptions = {}): s
   return join(cwd, CONFIG_RELATIVE_PATH)
 }
 
-function stripUndefinedEntries(input: ConfigFile): Record<string, unknown> {
+function stripUndefinedEntries(input: Readonly<Record<string, unknown>>): Record<string, unknown> {
   const clean: Record<string, unknown> = {}
   for (const [key, value] of Object.entries(input)) {
     if (value !== undefined) {
@@ -108,11 +110,17 @@ export function saveSprawlConfig(
               ...config.profiles,
             }
           : undefined
-      candidate = stripUndefinedEntries({
+      const mergedCandidate: Record<string, unknown> = {
         ...existing,
         ...config,
         ...(mergedProfiles !== undefined ? { profiles: mergedProfiles } : {}),
-      })
+      }
+      if (options.clearKeys !== undefined) {
+        for (const key of options.clearKeys) {
+          delete mergedCandidate[key]
+        }
+      }
+      candidate = stripUndefinedEntries(mergedCandidate)
     }
   }
 

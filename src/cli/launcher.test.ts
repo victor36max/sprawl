@@ -10,11 +10,15 @@ import {
   type CliDriver,
   type HarnessKind,
 } from '@/adapters/driver'
-import { executeLauncherCommand, listRecentRuns } from '@/cli/launcher'
-import { loadRunConfig } from '@/config/index'
+import {
+  buildResolvedConfigFromLaunchAction,
+  executeLauncherCommand,
+  listRecentRuns,
+} from '@/cli/launcher'
+import { loadLauncherConfigDraft, loadRunConfig } from '@/config/index'
 import { runCtl } from '@/ctl'
 import { resolveRunDirectory, SprawlStore } from '@/store/index'
-import { VirtualTerminal } from '@/tui/index'
+import { createLauncherDraft, validateLauncherDraft, VirtualTerminal } from '@/tui/index'
 
 const tempDirs: string[] = []
 
@@ -352,5 +356,90 @@ describe('cli/launcher', () => {
     expect(resumeRes.exitCode).toBe(0)
     expect(resumeRes.runId).toBe('run-paused-resume')
     expect(resumeRes.orchestratorResult?.outcome).toBe('solved')
+  })
+
+  it('respects cleared verify, targetScore, maxTime, maxCost, and criticProfile from Launcher even when persisted in config.json', () => {
+    const root = makeTempDir('sprawl-launcher-clear-')
+    const projectDir = join(root, 'project')
+    const homeDir = join(root, 'home')
+    mkdirSync(join(projectDir, '.sprawl'), { recursive: true })
+    mkdirSync(homeDir, { recursive: true })
+
+    // Persist optional fields in project config (including targetScore + criticProfile)
+    writeFileSync(
+      join(projectDir, '.sprawl', 'config.json'),
+      JSON.stringify({
+        branchFactor: 2,
+        maxDepth: 2,
+        maxAgents: 10,
+        maxConcurrent: 4,
+        verify: './bench.sh',
+        verifyMode: 'numeric',
+        direction: 'max',
+        targetScore: 95,
+        maxTime: '30m',
+        maxCost: 12,
+        defaultPool: ['agy', 'pi'],
+        criticProfile: 'pi',
+      }),
+      'utf8',
+    )
+
+    const configDraft = loadLauncherConfigDraft({
+      cwd: projectDir,
+      homeDir,
+      detectAvailable: () => ['agy', 'pi'],
+    })
+    const initialDraft = createLauncherDraft(configDraft)
+    expect(initialDraft.verifyMode).toBe('numeric')
+    expect(initialDraft.targetScoreRaw).toBe('95')
+    expect(initialDraft.maxTimeRaw).toBe('30m')
+    expect(initialDraft.maxCostRaw).toBe('12')
+    expect(initialDraft.criticProfile).toBe('pi')
+
+    // User switches verifyMode to 'none' (leaving stale targetScoreRaw or clearing fields) and clears maxTime/maxCost/criticProfile
+    const { criticProfile: _clearedCritic, ...restDraft } = initialDraft
+    const validated = validateLauncherDraft(
+      {
+        ...restDraft,
+        prompt: 'Open-ended design without verifier or caps',
+        verifyMode: 'none',
+        verifyCmd: '',
+        maxTimeRaw: '',
+        maxCostRaw: '',
+        profiles: {
+          ...initialDraft.profiles,
+          agy: { name: 'agy', harness: 'agy', effort: 'high' },
+        },
+      },
+      { requirePrompt: true },
+    )
+    expect(validated.ok).toBe(true)
+    if (!validated.ok) {
+      return
+    }
+
+    const resolved = buildResolvedConfigFromLaunchAction(
+      {
+        kind: 'launch',
+        prompt: validated.prompt,
+        overrides: validated.overrides,
+        configFile: validated.configFile,
+        profiles: validated.profiles,
+        ...(validated.criticProfile !== undefined
+          ? { criticProfile: validated.criticProfile }
+          : {}),
+      },
+      configDraft,
+      () => ['agy', 'pi'],
+    )
+
+    expect(resolved.verify).toBeUndefined()
+    expect(resolved.targetScore).toBeUndefined()
+    expect(resolved.maxTimeMs).toBeUndefined()
+    expect(resolved.maxCost).toBeUndefined()
+    expect(resolved.criticProfile).toBeUndefined()
+    expect(resolved.profiles['agy']?.effort).toBe('high')
+    expect(resolved.pool.profiles.find((p) => p.name === 'agy')?.effort).toBe('high')
   })
 })

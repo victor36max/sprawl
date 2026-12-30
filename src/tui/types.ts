@@ -342,11 +342,14 @@ export function buildScoreSparkline(points: readonly ScorePointView[]): string {
 }
 
 export function canSteerRun(state: ExposureState): boolean {
+  if (state.readOnly === true) {
+    return false
+  }
   return state.status === 'running' || state.status === 'paused_human' || state.status === 'booting'
 }
 
 export function canPruneAgent(state: ExposureState, agent: AgentNodeView | undefined): boolean {
-  if (!agent) {
+  if (state.readOnly === true || !agent) {
     return false
   }
   if (state.status === 'completed' || state.status === 'failed' || state.status === 'cancelled') {
@@ -356,7 +359,7 @@ export function canPruneAgent(state: ExposureState, agent: AgentNodeView | undef
 }
 
 export function canExpandAgent(state: ExposureState, agent: AgentNodeView | undefined): boolean {
-  if (!agent) {
+  if (state.readOnly === true || !agent) {
     return false
   }
   if (state.status === 'completed' || state.status === 'failed' || state.status === 'cancelled') {
@@ -375,10 +378,16 @@ export function canExpandAgent(state: ExposureState, agent: AgentNodeView | unde
 }
 
 export function canOpenGate(state: ExposureState): boolean {
+  if (state.readOnly === true) {
+    return false
+  }
   return state.pendingGate !== undefined && state.pendingGate !== null
 }
 
 export function canAcceptBest(state: ExposureState): boolean {
+  if (state.readOnly === true) {
+    return false
+  }
   if (canOpenGate(state)) {
     return false
   }
