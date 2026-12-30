@@ -222,6 +222,13 @@ describe('parseCliArgs', () => {
       channel: 'findings',
       json: true,
     })
+
+    expect(
+      parseCliArgs(['ctl', 'post-message', '--channel', 'findings', '--body', 'hello', '--json']),
+    ).toEqual({
+      kind: 'ctl',
+      args: ['post-message', '--channel', 'findings', '--body', 'hello', '--json'],
+    })
   })
 
   it('rejects invalid flags, missing required arguments, invalid numbers, and invalid durations', () => {

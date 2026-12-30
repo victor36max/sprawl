@@ -759,7 +759,14 @@ export class ExposureRecordTui {
         return
       }
       case 'a':
-        this.openGateOverlay()
+        if (canOpenGate(this.state)) {
+          this.openGateOverlay()
+        } else if (
+          this.state.verifyMode === 'numeric' &&
+          this.state.agents.some((agent) => agent.isLeading)
+        ) {
+          invokeCallback(this.actions.onAcceptBest?.())
+        }
         return
       case 'e': {
         const gate = canOpenGate(this.state) ? this.state.pendingGate : undefined

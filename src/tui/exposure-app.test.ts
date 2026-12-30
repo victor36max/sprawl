@@ -828,4 +828,24 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
     expect(narrowOverlayScreen).toContain('[Esc] Back')
     app.stop(false)
   })
+
+  it('invokes onAcceptBest when pressing a in numeric mode with a leading agent and no pending gate', () => {
+    const terminal = new VirtualTerminal({ columns: 120, rows: 28 })
+    let acceptBestCount = 0
+    const app = new ExposureRecordTui({
+      state: createRunningState({ verifyMode: 'numeric', pendingGate: null }),
+      terminal,
+      themeOptions: { color: 'none' },
+      actions: {
+        onAcceptBest: () => {
+          acceptBestCount += 1
+        },
+      },
+    })
+    app.start()
+    terminal.sendInput('a')
+    expect(app.isGateOverlayOpen()).toBe(false)
+    expect(acceptBestCount).toBe(1)
+    app.stop(false)
+  })
 })

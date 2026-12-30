@@ -154,6 +154,7 @@ export interface ExposureActions {
   readonly onAcceptGate?: (proposalId: string, promotionMode: PromotionMode) => void | Promise<void>
   readonly onSteerGate?: (proposalId: string, feedback: string) => void | Promise<void>
   readonly onExpandGate?: (proposalId: string) => void | Promise<void>
+  readonly onAcceptBest?: () => void | Promise<void>
   readonly onPauseOrQuit?: (reason: 'user_quit' | 'sigint') => void | Promise<void>
 }
 

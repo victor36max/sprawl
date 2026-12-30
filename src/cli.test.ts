@@ -6,50 +6,55 @@ import { CLI_NAME, CLI_VERSION, formatHelp, main, runCli } from '@/cli'
 import type { ResolvedRunConfig } from '@/config'
 
 describe('sprawl CLI', () => {
-  it('prints version for --version and -v', () => {
-    expect(runCli(['--version'])).toEqual({
+  it('prints version for --version and -v', async () => {
+    expect(await runCli(['--version'])).toEqual({
       exitCode: 0,
       stdout: `${CLI_NAME} ${CLI_VERSION}\n`,
       stderr: '',
     })
-    expect(runCli(['-v'])).toEqual({
+    expect(await runCli(['-v'])).toEqual({
       exitCode: 0,
       stdout: `${CLI_NAME} ${CLI_VERSION}\n`,
       stderr: '',
     })
   })
 
-  it('prints help for --help, -h, empty arguments, and subcommand --help', () => {
+  it('prints help for --help, -h, empty arguments, and subcommand --help', async () => {
     const expected = {
       exitCode: 0,
       stdout: `${formatHelp()}\n`,
       stderr: '',
     }
 
-    expect(runCli(['--help'])).toEqual(expected)
-    expect(runCli(['-h'])).toEqual(expected)
-    expect(runCli([])).toEqual(expected)
+    expect(await runCli(['--help'])).toEqual(expected)
+    expect(await runCli(['-h'])).toEqual(expected)
+    expect(await runCli([])).toEqual(expected)
     expect(expected.stdout).toContain('Usage:')
     expect(expected.stdout).toContain('sprawl run')
+    expect(expected.stdout).toContain('sprawl ctl')
 
-    const runHelp = runCli(['run', '--help'])
+    const runHelp = await runCli(['run', '--help'])
     expect(runHelp.exitCode).toBe(0)
     expect(runHelp.stdout).toContain('--verify-mode')
+
+    const ctlVersion = await runCli(['ctl', '--version'])
+    expect(ctlVersion.exitCode).toBe(0)
+    expect(ctlVersion.stdout).toContain('sprawl-ctl')
   })
 
-  it('returns exit code 1 and stderr guidance for unknown commands and invalid flags', () => {
-    const result = runCli(['--unknown'])
+  it('returns exit code 1 and stderr guidance for unknown commands and invalid flags', async () => {
+    const result = await runCli(['--unknown'])
     expect(result.exitCode).toBe(1)
     expect(result.stdout).toBe('')
     expect(result.stderr).toContain('Unknown command or option: --unknown')
     expect(result.stderr).toContain('sprawl --help')
 
-    const badDuration = runCli(['run', 'solve it', '--max-time', 'nope'])
+    const badDuration = await runCli(['run', 'solve it', '--max-time', 'nope'])
     expect(badDuration.exitCode).toBe(1)
     expect(badDuration.stderr).toContain('Invalid duration "nope"')
   })
 
-  it('loads and merges project/user config with CLI overrides before dispatching run and resume', () => {
+  it('loads and merges project/user config with CLI overrides before dispatching run and resume', async () => {
     const tempRoot = mkdtempSync(join(tmpdir(), 'sprawl-cli-'))
     const homeDir = join(tempRoot, 'home')
     const projectDir = join(tempRoot, 'project')
@@ -70,7 +75,7 @@ describe('sprawl CLI', () => {
       )
 
       let capturedConfig: ResolvedRunConfig | undefined
-      const runResult = runCli(
+      const runResult = await runCli(
         ['run', 'Improve compiler speed', '-n', '5', '--pool', 'pi-default', 'agy-high'],
         {
           cwd: projectDir,
@@ -96,7 +101,7 @@ describe('sprawl CLI', () => {
       expect(capturedConfig?.maxAgents).toBe(25)
       expect(capturedConfig?.pool.profiles.map((p) => p.name)).toEqual(['pi-default', 'agy-high'])
 
-      const unknownProfileResult = runCli(['run', 'Improve speed', '--pool', 'nonexistent'], {
+      const unknownProfileResult = await runCli(['run', 'Improve speed', '--pool', 'nonexistent'], {
         cwd: projectDir,
         homeDir,
       })
@@ -105,7 +110,7 @@ describe('sprawl CLI', () => {
 
       const noHarnessDir = join(tempRoot, 'empty-dir')
       mkdirSync(noHarnessDir, { recursive: true })
-      const noHarnessResult = runCli(['run', 'Improve speed'], {
+      const noHarnessResult = await runCli(['run', 'Improve speed'], {
         cwd: noHarnessDir,
         homeDir: noHarnessDir,
         detectAvailable: () => [],
@@ -113,29 +118,35 @@ describe('sprawl CLI', () => {
       expect(noHarnessResult.exitCode).toBe(1)
       expect(noHarnessResult.stderr).toContain('No harness profiles configured')
 
-      const resumeResult = runCli(['resume', 'run-42', '--headless', '--target-score', '98.5'], {
-        cwd: projectDir,
-        homeDir,
-        handlers: {
-          resume(command, config) {
-            return {
-              exitCode: 0,
-              stdout: `resumed:${command.runId}:${String(config.headless)}:${String(config.targetScore)}\n`,
-              stderr: '',
-            }
+      const resumeResult = await runCli(
+        ['resume', 'run-42', '--headless', '--target-score', '98.5'],
+        {
+          cwd: projectDir,
+          homeDir,
+          handlers: {
+            resume(command, config) {
+              return {
+                exitCode: 0,
+                stdout: `resumed:${command.runId}:${String(config.headless)}:${String(config.targetScore)}\n`,
+                stderr: '',
+              }
+            },
           },
         },
-      })
+      )
       expect(resumeResult).toEqual({
         exitCode: 0,
         stdout: 'resumed:run-42:true:98.5\n',
         stderr: '',
       })
 
-      const runTargetWithoutVerify = runCli(['run', 'Improve speed', '--target-score', '98.5'], {
-        cwd: projectDir,
-        homeDir,
-      })
+      const runTargetWithoutVerify = await runCli(
+        ['run', 'Improve speed', '--target-score', '98.5'],
+        {
+          cwd: projectDir,
+          homeDir,
+        },
+      )
       expect(runTargetWithoutVerify.exitCode).toBe(1)
       expect(runTargetWithoutVerify.stderr).toContain('--target-score requires --verify')
     } finally {
@@ -143,47 +154,65 @@ describe('sprawl CLI', () => {
     }
   })
 
-  it('dispatches status and inspect handlers and surfaces unwired defaults cleanly', () => {
-    const statusResult = runCli(['status', 'run-9', '--json'], {
-      handlers: {
-        status(command) {
-          return {
-            exitCode: 0,
-            stdout: JSON.stringify(command),
-            stderr: '',
-          }
-        },
-      },
-    })
-    expect(statusResult.exitCode).toBe(0)
-    expect(JSON.parse(statusResult.stdout)).toEqual({
-      kind: 'status',
-      runId: 'run-9',
-      json: true,
-    })
+  it('wires status and inspect to SQLite store by default and supports custom handlers', async () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), 'sprawl-cli-status-'))
+    const homeDir = join(tempRoot, 'home')
+    const projectDir = join(tempRoot, 'project')
+    mkdirSync(homeDir, { recursive: true })
+    mkdirSync(projectDir, { recursive: true })
 
-    const inspectResult = runCli(['inspect', 'run-9', '--agent', 'a1', '--channel', 'findings'], {
-      handlers: {
-        inspect(command) {
-          return {
-            exitCode: 0,
-            stdout: `${command.runId}:${command.agentId ?? ''}:${command.channel ?? ''}`,
-            stderr: '',
-          }
+    try {
+      const statusResult = await runCli(['status', 'run-9', '--json'], {
+        handlers: {
+          status(command) {
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify(command),
+              stderr: '',
+            }
+          },
         },
-      },
-    })
-    expect(inspectResult).toEqual({
-      exitCode: 0,
-      stdout: 'run-9:a1:findings',
-      stderr: '',
-    })
+      })
+      expect(statusResult.exitCode).toBe(0)
+      expect(JSON.parse(statusResult.stdout)).toEqual({
+        kind: 'status',
+        runId: 'run-9',
+        json: true,
+      })
 
-    expect(runCli(['status']).exitCode).toBe(1)
-    expect(runCli(['inspect', 'run-9']).exitCode).toBe(1)
+      const inspectResult = await runCli(
+        ['inspect', 'run-9', '--agent', 'a1', '--channel', 'findings'],
+        {
+          handlers: {
+            inspect(command) {
+              return {
+                exitCode: 0,
+                stdout: `${command.runId}:${command.agentId ?? ''}:${command.channel ?? ''}`,
+                stderr: '',
+              }
+            },
+          },
+        },
+      )
+      expect(inspectResult).toEqual({
+        exitCode: 0,
+        stdout: 'run-9:a1:findings',
+        stderr: '',
+      })
+
+      const defaultStatus = await runCli(['status', '--json'], { cwd: projectDir, homeDir })
+      expect(defaultStatus.exitCode).toBe(0)
+      expect(JSON.parse(defaultStatus.stdout)).toEqual({ runs: [] })
+
+      const missingInspect = await runCli(['inspect', 'run-missing'], { cwd: projectDir, homeDir })
+      expect(missingInspect.exitCode).toBe(1)
+      expect(missingInspect.stderr).toContain('not found')
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true })
+    }
   })
 
-  it('writes output to provided streams in main()', () => {
+  it('writes output to provided streams in main()', async () => {
     let stdout = ''
     let stderr = ''
     const io = {
@@ -201,13 +230,13 @@ describe('sprawl CLI', () => {
       },
     }
 
-    expect(main(['--version'], io)).toBe(0)
+    expect(await main(['--version'], io)).toBe(0)
     expect(stdout).toBe(`${CLI_NAME} ${CLI_VERSION}\n`)
     expect(stderr).toBe('')
 
     stdout = ''
     stderr = ''
-    expect(main(['bogus'], io)).toBe(1)
+    expect(await main(['bogus'], io)).toBe(1)
     expect(stdout).toBe('')
     expect(stderr).toContain('Unknown command or option: bogus')
   })
