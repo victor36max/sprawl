@@ -1,0 +1,342 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-30T13:45:00.000Z",
+  "title": "Design System: sprawl",
+  "seededFrom": "operate-b-exposure-record-zone-sheets",
+  "extensions": {
+    "colorMeta": {
+      "zone-0": {
+        "role": "neutral",
+        "displayName": "Zone 0 — Base Ground",
+        "canonical": "#101113",
+        "tonalRamp": [
+          "#101113",
+          "#1b1d21",
+          "#2a2d33",
+          "#4d535d",
+          "#676d76",
+          "#838a94",
+          "#c7ccd4",
+          "#f0f2f5"
+        ]
+      },
+      "zone-1": {
+        "role": "neutral",
+        "displayName": "Zone 1 — Rail Ground",
+        "canonical": "#141619",
+        "tonalRamp": [
+          "#101113",
+          "#141619",
+          "#22252b",
+          "#3d424b",
+          "#676d76",
+          "#838a94",
+          "#c7ccd4",
+          "#f0f2f5"
+        ]
+      },
+      "zone-2": {
+        "role": "neutral",
+        "displayName": "Zone 2 — Chrome Strip",
+        "canonical": "#181a1d",
+        "tonalRamp": [
+          "#101113",
+          "#181a1d",
+          "#2a2d33",
+          "#4d535d",
+          "#676d76",
+          "#838a94",
+          "#c7ccd4",
+          "#f0f2f5"
+        ]
+      },
+      "zone-3": {
+        "role": "neutral",
+        "displayName": "Zone 3 — Cleared Reading Field",
+        "canonical": "#1b1d21",
+        "tonalRamp": [
+          "#101113",
+          "#1b1d21",
+          "#2a2d33",
+          "#4d535d",
+          "#676d76",
+          "#838a94",
+          "#c7ccd4",
+          "#f0f2f5"
+        ]
+      },
+      "zone-4": {
+        "role": "neutral",
+        "displayName": "Zone 4 — Sheet Surface",
+        "canonical": "#22252b",
+        "tonalRamp": [
+          "#101113",
+          "#22252b",
+          "#343841",
+          "#4d535d",
+          "#676d76",
+          "#838a94",
+          "#c7ccd4",
+          "#f0f2f5"
+        ]
+      },
+      "zone-5": {
+        "role": "neutral",
+        "displayName": "Zone 5 — Hairline & Selection",
+        "canonical": "#2a2d33",
+        "tonalRamp": [
+          "#101113",
+          "#22252b",
+          "#2a2d33",
+          "#4d535d",
+          "#676d76",
+          "#838a94",
+          "#c7ccd4",
+          "#f0f2f5"
+        ]
+      },
+      "zone-6": {
+        "role": "neutral",
+        "displayName": "Zone 6 — Inactive Stem",
+        "canonical": "#4d535d",
+        "tonalRamp": [
+          "#101113",
+          "#22252b",
+          "#363b43",
+          "#4d535d",
+          "#676d76",
+          "#838a94",
+          "#c7ccd4",
+          "#f0f2f5"
+        ]
+      },
+      "zone-7": {
+        "role": "neutral",
+        "displayName": "Zone 7 — Retired & Disabled",
+        "canonical": "#676d76",
+        "tonalRamp": [
+          "#101113",
+          "#22252b",
+          "#363b43",
+          "#4d535d",
+          "#676d76",
+          "#838a94",
+          "#c7ccd4",
+          "#f0f2f5"
+        ]
+      },
+      "zone-8": {
+        "role": "neutral",
+        "displayName": "Zone 8 — Tracked Legend",
+        "canonical": "#838a94",
+        "tonalRamp": [
+          "#101113",
+          "#22252b",
+          "#363b43",
+          "#4d535d",
+          "#676d76",
+          "#838a94",
+          "#c7ccd4",
+          "#f0f2f5"
+        ]
+      },
+      "zone-9": {
+        "role": "neutral",
+        "displayName": "Zone 9 — Body Ink",
+        "canonical": "#c7ccd4",
+        "tonalRamp": [
+          "#101113",
+          "#22252b",
+          "#363b43",
+          "#4d535d",
+          "#676d76",
+          "#838a94",
+          "#c7ccd4",
+          "#f0f2f5"
+        ]
+      },
+      "zone-10": {
+        "role": "neutral",
+        "displayName": "Zone 10 — Primary Ink",
+        "canonical": "#f0f2f5",
+        "tonalRamp": [
+          "#101113",
+          "#22252b",
+          "#363b43",
+          "#4d535d",
+          "#676d76",
+          "#838a94",
+          "#c7ccd4",
+          "#f0f2f5"
+        ]
+      },
+      "filtration": {
+        "role": "primary",
+        "displayName": "Dichroic Filtration",
+        "canonical": "oklch(62% 0.21 350)",
+        "tonalRamp": [
+          "#2d0b1c",
+          "#521434",
+          "#7e1f50",
+          "#b02b6f",
+          "#e03c91",
+          "#ec6eae",
+          "#f5a3cc",
+          "#fce0ee"
+        ]
+      },
+      "gate-bg": {
+        "role": "primary",
+        "displayName": "Gate Urgency Ground",
+        "canonical": "#22161d",
+        "tonalRamp": [
+          "#140c11",
+          "#22161d",
+          "#37212e",
+          "#523044",
+          "#744560",
+          "#9e6686",
+          "#cca3ba",
+          "#f2e1eb"
+        ]
+      },
+      "filtration-sheet-bg": {
+        "role": "primary",
+        "displayName": "Filtration Sheet Ground",
+        "canonical": "#252229",
+        "tonalRamp": [
+          "#141217",
+          "#252229",
+          "#393440",
+          "#524b5c",
+          "#736a80",
+          "#9a90a8",
+          "#c5bdd1",
+          "#ede9f2"
+        ]
+      }
+    },
+    "typographyMeta": {
+      "heading": {
+        "displayName": "Heading",
+        "purpose": "Brand title, finding titles, active tabs, and overlay headers."
+      },
+      "legend": {
+        "displayName": "Legend",
+        "purpose": "Tracked uppercase section headers and metric labels."
+      },
+      "body": {
+        "displayName": "Body",
+        "purpose": "Cleared-zone Markdown prose capped at 72 columns."
+      },
+      "tabular": {
+        "displayName": "Tabular",
+        "purpose": "Right-aligned deltas, ratios, and elapsed ages."
+      }
+    },
+    "shadows": [],
+    "motion": [
+      {
+        "name": "differential-step",
+        "value": "CSI 2026 synchronized differential row update (0ms easing)",
+        "purpose": "Atomic flicker-free cell repaints driven strictly by live state events."
+      }
+    ],
+    "breakpoints": [
+      { "name": "narrow", "value": "60 cols (< 80)" },
+      { "name": "medium", "value": "80 cols (80–109)" },
+      { "name": "wide", "value": "110 cols (>= 110)" }
+    ]
+  },
+  "components": [
+    {
+      "name": "Top Zone Strip",
+      "kind": "nav",
+      "refersTo": "top-zone-strip",
+      "description": "Single-row top telemetry header with 7-step zone swatch, run ID, slot hatch gauge, caps, STOP Δ, and elapsed age.",
+      "html": "<div class=\"ds-top-strip\"><div class=\"ds-top-left\"><span class=\"ds-swatch\"></span><strong class=\"ds-brand\">SPRAWL · 8f3a</strong></div><div class=\"ds-top-right\"><span>SLOTS <b>▓▓▓▓░░ 4/6</b></span><span>NODES <b>9/20</b></span><span>DEPTH <b>2/3</b></span><span class=\"ds-filt\">STOP Δ +33.6%</span><span>42m 18s</span></div></div>",
+      "css": ".ds-top-strip { display: flex; justify-content: space-between; align-items: center; background: #181a1d; color: #f0f2f5; padding: 8px 14px; font-family: ui-monospace, monospace; font-size: 13px; border-bottom: 1px solid #2a2d33; } .ds-top-left { display: flex; align-items: center; gap: 10px; } .ds-swatch { display: inline-block; width: 56px; height: 10px; background: linear-gradient(90deg, #101113 0%, #181a1d 16%, #22252b 33%, #4d535d 50%, #838a94 66%, #c7ccd4 83%, #f0f2f5 100%); } .ds-top-right { display: flex; gap: 16px; color: #838a94; font-variant-numeric: tabular-nums; } .ds-top-right b { color: #f0f2f5; } .ds-filt { color: oklch(62% 0.21 350); font-weight: 700; }"
+    },
+    {
+      "name": "Urgency Band & Filtration Pill",
+      "kind": "chip",
+      "refersTo": "urgency-band",
+      "description": "Conditional single-row urgency banner shown only when a Human Gate or critical stall requires intervention.",
+      "html": "<div class=\"ds-urgency\"><div><span class=\"ds-pill\">FILTER · GATE</span> <b>a1.2</b> warp-aligned KV gather passed Critic (+33.6%).</div><div class=\"ds-urgency-keys\">[a] Accept · [s] Steer · [e] Expand</div></div>",
+      "css": ".ds-urgency { display: flex; justify-content: space-between; align-items: center; background: #22161d; color: #f0f2f5; padding: 7px 14px; font-family: ui-monospace, monospace; font-size: 13px; border-bottom: 1px solid oklch(62% 0.21 350); } .ds-pill { background: oklch(62% 0.21 350); color: #101113; font-weight: 700; padding: 1px 7px; margin-right: 8px; } .ds-urgency-keys { color: oklch(62% 0.21 350); font-weight: 700; }"
+    },
+    {
+      "name": "Lineage Tree Rows",
+      "kind": "custom",
+      "refersTo": "lineage-row-selected",
+      "description": "Recursive search tree rows pairing 2-cell non-color hatch glyphs with right-aligned score/age gutters.",
+      "html": "<div class=\"ds-tree\"><div class=\"ds-row\"><span><span class=\"ds-hatch-sleep\">░░</span> a1 Block-table prefetch [agy]</span><span class=\"ds-meta\">sleep · 42m</span></div><div class=\"ds-row ds-row-sel\"><span>├─ <span class=\"ds-hatch-hi\">▓▓</span> a1.2 Warp-aligned index [agy]</span><span class=\"ds-delta\">+33.6% · 21m</span></div><div class=\"ds-row ds-row-dead\"><span>╰─ ╳╳ a1.3 Static slab pool [claude]</span><span class=\"ds-meta\">pruned · 09m</span></div></div>",
+      "css": ".ds-tree { background: #141619; color: #c7ccd4; font-family: ui-monospace, monospace; font-size: 13px; padding: 8px 0; } .ds-row { display: flex; justify-content: space-between; padding: 5px 12px; border-left: 3px solid transparent; } .ds-row:hover { background: #1b1d21; } .ds-row-sel { background: #2a2d33; color: #f0f2f5; border-left-color: oklch(62% 0.21 350); } .ds-row-dead { color: #676d76; text-decoration: line-through; } .ds-hatch-sleep { color: #4d535d; } .ds-hatch-hi { color: oklch(62% 0.21 350); font-weight: 700; } .ds-meta { color: #838a94; } .ds-delta { color: #f0f2f5; font-weight: 700; }"
+    },
+    {
+      "name": "Finding & Proposal Sheet",
+      "kind": "card",
+      "refersTo": "finding-sheet",
+      "description": "Cleared-zone prose card for #findings, #dead-ends, and Critic-approved proposals capped at 72ch.",
+      "html": "<div class=\"ds-sheet ds-sheet-hi\"><div class=\"ds-sheet-meta\"><span>RECORD #p4 · a1.2 (agy)</span><span class=\"ds-sheet-tag\">CRITIC APPROVED · +33.6%</span></div><div class=\"ds-sheet-title\">Warp-aligned block-table gather eliminates L2 bank conflicts</div><p class=\"ds-sheet-body\">128B warp-strided KV index lookup reduces prefill stall cycles 31% on 32k prompts.</p></div>",
+      "css": ".ds-sheet { background: #22252b; color: #c7ccd4; border-left: 3px solid #4d535d; padding: 12px 16px; font-family: ui-monospace, monospace; } .ds-sheet-hi { background: #252229; border-left-color: oklch(62% 0.21 350); } .ds-sheet-meta { display: flex; justify-content: space-between; font-size: 12px; color: #838a94; margin-bottom: 6px; } .ds-sheet-tag { color: oklch(62% 0.21 350); font-weight: 700; } .ds-sheet-title { color: #f0f2f5; font-weight: 700; font-size: 14px; margin-bottom: 6px; } .ds-sheet-body { margin: 0; max-width: 72ch; font-size: 13px; line-height: 1.5; }"
+    },
+    {
+      "name": "Docked Steer Input",
+      "kind": "input",
+      "refersTo": "steer-dock",
+      "description": "Inline 3-row steering prompt docked above the action rail so operators steer without leaving the workspace.",
+      "html": "<div class=\"ds-steer\"><div class=\"ds-steer-hdr\"><span>STEER → <b>#global</b></span><span class=\"ds-steer-hint\">Tab target · Enter send · Esc cancel</span></div><input class=\"ds-steer-input\" type=\"text\" value=\"▸ Focus on power-of-two stride alignment for a2.2\" aria-label=\"Steer input\" /></div>",
+      "css": ".ds-steer { background: #181a1d; color: #f0f2f5; border-top: 1px solid oklch(62% 0.21 350); padding: 8px 14px; font-family: ui-monospace, monospace; } .ds-steer-hdr { display: flex; justify-content: space-between; font-size: 12px; color: #838a94; margin-bottom: 6px; } .ds-steer-hdr b { color: oklch(62% 0.21 350); } .ds-steer-input { width: 100%; background: #101113; color: #f0f2f5; border: 1px solid #2a2d33; padding: 6px 8px; font-family: inherit; font-size: 13px; } .ds-steer-input:focus-visible { outline: 1px solid oklch(62% 0.21 350); border-color: oklch(62% 0.21 350); }"
+    },
+    {
+      "name": "Action Rail Hotkeys",
+      "kind": "button",
+      "refersTo": "filtration-pill",
+      "description": "Keyboard verb chips in the bottom action rail: live verbs carry filtration magenta while disabled verbs recede to Zone 7.",
+      "html": "<div class=\"ds-rail\"><button class=\"ds-hk ds-hk-on\" type=\"button\"><b>s</b> Steer</button><button class=\"ds-hk ds-hk-on\" type=\"button\"><b>p</b> Prune</button><button class=\"ds-hk ds-hk-off\" type=\"button\" disabled><b>x</b> Expand</button><button class=\"ds-hk ds-hk-on\" type=\"button\"><b>a</b> Gate</button></div>",
+      "css": ".ds-rail { display: flex; gap: 14px; background: #181a1d; padding: 8px 14px; font-family: ui-monospace, monospace; } .ds-hk { background: transparent; border: none; color: #838a94; font-family: inherit; font-size: 12px; cursor: pointer; padding: 2px 4px; } .ds-hk-on b { color: oklch(62% 0.21 350); font-weight: 700; } .ds-hk-on:hover, .ds-hk-on:focus-visible { background: #2a2d33; color: #f0f2f5; outline: none; } .ds-hk-on:active { background: #22161d; } .ds-hk-off { color: #676d76; opacity: 0.65; cursor: not-allowed; } .ds-hk-off b { color: #676d76; font-weight: 400; }"
+    }
+  ],
+  "narrative": {
+    "northStar": "Exposure Record",
+    "overview": "sprawl renders its live multi-agent swarm dashboard and interactive TUI launcher as a calibrated darkroom exposure record: a quiet, eleven-step neutral tonal field where prose sits strictly on cleared neutral zones, branch load and conflicts read through non-color density hatching, and a single dichroic filtration magenta marks only live focus, score breakthroughs, and active human decisions.\n\nDesigned for Operate mode across 30–120+ minute terminal sessions, the system explicitly refuses rainbow ANSI box-drawing cages, raw scrolling stdout firehoses, full-screen \\x1b[2J redraws, decorative spinners, and modal dialogs for routine steering or pruning. Every new screen (including the bare-sprawl TUI Launcher, Run Configurator, Resume Picker, and live Settings overlay) inherits the exact tokens and components implemented in src/tui/theme.ts and sibling modules.",
+    "keyCharacteristics": [
+      "Calibrated 11-step neutral zone ramp (Z0–Z10) with zero hue drift across backgrounds, hairlines, and ink.",
+      "One dichroic filtration accent (oklch(62% 0.21 350)) strictly bound to live focus, enabled actions, and urgent Human Gates.",
+      "Non-color 2-cell density and cross-hatch geometry (··, ░░, ▒▒, ▓▓, ╳╳) guaranteeing 100% legibility under NO_COLOR.",
+      "Adaptive terminal cell layouts across wide (>= 110 cols), medium (80–109 cols), and narrow (60–79 cols) panes via @earendil-works/pi-tui TuiAltScreen."
+    ],
+    "rules": [
+      {
+        "name": "The Filtration-Only Accent Rule",
+        "body": "Never apply FILTRATION to passive chrome, static borders, or disabled controls; when an action becomes unavailable (for example, x Expand at max_depth or max_agents), strip FILTRATION immediately and render it in dim Z7.",
+        "section": "colors"
+      },
+      {
+        "name": "The Clear-Zone Prose Rule",
+        "body": "All readable prose in #findings, #dead-ends, channel threads, and overlays sits strictly on cleared neutral grounds (Z3 or Z4); density hatching (··, ░░, ▒▒, ▓▓, ╳╳) halts at the 2-cell left gutter, top slot gauge, and compact conflict badges—never behind text.",
+        "section": "colors"
+      },
+      {
+        "name": "The Non-Color Hatch Rule",
+        "body": "Every agent and concurrency state is encoded by 2-cell geometric density in HATCH_GLYPHS (src/tui/theme.ts) so zero information is lost under NO_COLOR: ·· queued, ░░ sleeping coordinator, ▒▒ running worker, ▓▓ leading/verified contender, and ╳╳ conflict/refuted/pruned.",
+        "section": "shapes"
+      }
+    ],
+    "dos": [
+      "Do pre-cache all EXPOSURE_RAW_TOKENS via createExposureTheme and degrade cleanly across truecolor, 256-color, and NO_COLOR.",
+      "Do pair every color cue with a HATCH_GLYPHS symbol or explicit text tag ([CAP], [a], ╳╳) so NO_COLOR stays 100% operable.",
+      "Do cap prose at PROSE_MAX_MEASURE (72 columns) on cleared Z3/Z4 surfaces and align numeric metrics cleanly via theme.alignLeftRight.",
+      "Do test every TUI component deterministically with render(width) and VirtualTerminal across 60, 90, and 140 columns plus NO_COLOR.",
+      "Do prefer inline docked controls (SteerDockComponent, 1-row prune confirm) over overlays; reserve tui.showOverlay strictly for full-context review (HumanGateOverlayComponent) and explicit settings inspection (c)."
+    ],
+    "donts": [
+      "Don't emit full-screen \\x1b[2J wipes or frame every pane in heavy box-drawing borders (┌─┐│└─┘).",
+      "Don't apply FILTRATION (oklch(62% 0.21 350)) to decorative chrome, inactive tabs, or disabled hotkeys.",
+      "Don't place density hatching (░, ▒, ▓, ╳) behind readable prose or stream text.",
+      "Don't introduce rainbow ANSI status colors outside Z0–Z10 + FILTRATION / GATE_BG / FILTRATION_SHEET_BG.",
+      "Don't dump raw streaming agent stdout onto the default landing view; keep execution streams on-demand in Tab 4."
+    ]
+  }
+}

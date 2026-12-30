@@ -1,0 +1,200 @@
+---
+name: sprawl
+description: Exposure Record terminal UI design system for recursive multi-agent swarms on @earendil-works/pi-tui
+world: 'operate-b-exposure-record-zone-sheets'
+colors:
+  zone-0: '#101113'
+  zone-1: '#141619'
+  zone-2: '#181a1d'
+  zone-3: '#1b1d21'
+  zone-4: '#22252b'
+  zone-5: '#2a2d33'
+  zone-6: '#4d535d'
+  zone-7: '#676d76'
+  zone-8: '#838a94'
+  zone-9: '#c7ccd4'
+  zone-10: '#f0f2f5'
+  filtration: 'oklch(62% 0.21 350)'
+  gate-bg: '#22161d'
+  filtration-sheet-bg: '#252229'
+typography:
+  heading:
+    fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace'
+    fontSize: '14px'
+    fontWeight: 700
+    lineHeight: 1.4
+    letterSpacing: '0.04em'
+  legend:
+    fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace'
+    fontSize: '12px'
+    fontWeight: 600
+    lineHeight: 1.3
+    letterSpacing: '0.1em'
+  body:
+    fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace'
+    fontSize: '14px'
+    fontWeight: 400
+    lineHeight: 1.5
+    letterSpacing: '0em'
+  tabular:
+    fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace'
+    fontSize: '13px'
+    fontWeight: 500
+    lineHeight: 1.4
+    fontFeature: "'tnum' 1"
+rounded:
+  none: '0px'
+spacing:
+  cell-x: '1ch'
+  gutter-hatch: '2ch'
+  pane-pad: '1ch'
+  prose-measure: '72ch'
+components:
+  top-zone-strip:
+    backgroundColor: '{colors.zone-2}'
+    textColor: '{colors.zone-10}'
+    typography: '{typography.tabular}'
+    height: '1 row'
+  urgency-band:
+    backgroundColor: '{colors.gate-bg}'
+    textColor: '{colors.zone-10}'
+    typography: '{typography.body}'
+    height: '1 row'
+  filtration-pill:
+    backgroundColor: '{colors.filtration}'
+    textColor: '{colors.zone-0}'
+    typography: '{typography.legend}'
+    padding: '0 1ch'
+  lineage-row-selected:
+    backgroundColor: '{colors.zone-5}'
+    textColor: '{colors.zone-10}'
+    typography: '{typography.body}'
+    height: '1 row'
+  finding-sheet:
+    backgroundColor: '{colors.zone-4}'
+    textColor: '{colors.zone-9}'
+    typography: '{typography.body}'
+    padding: '1 row 2ch'
+  finding-sheet-highlighted:
+    backgroundColor: '{colors.filtration-sheet-bg}'
+    textColor: '{colors.zone-10}'
+    typography: '{typography.body}'
+    padding: '1 row 2ch'
+  steer-dock:
+    backgroundColor: '{colors.zone-2}'
+    textColor: '{colors.zone-10}'
+    typography: '{typography.body}'
+    height: '3 rows'
+  human-gate-overlay:
+    backgroundColor: '{colors.zone-4}'
+    textColor: '{colors.zone-9}'
+    typography: '{typography.body}'
+    width: '80%'
+---
+
+# Design System: sprawl
+
+## Overview
+
+**Creative North Star: "Exposure Record"**
+
+`sprawl` renders its live multi-agent swarm dashboard and interactive TUI launcher as a calibrated darkroom exposure record: a quiet, eleven-step neutral tonal field where prose sits strictly on cleared neutral zones, branch load and conflicts read through non-color density hatching, and a single dichroic filtration magenta marks only live focus, score breakthroughs, and active human decisions.
+
+Designed for Operate mode across 30–120+ minute terminal sessions, the system explicitly refuses rainbow ANSI box-drawing cages, raw scrolling stdout firehoses, full-screen `\x1b[2J` redraws, decorative spinners, and modal dialogs for routine steering or pruning. Every new screen (including the bare-`sprawl` TUI Launcher, Run Configurator, Resume Picker, and live Settings overlay) inherits the exact tokens and components implemented in `src/tui/theme.ts` and sibling modules.
+
+**Key Characteristics:**
+
+- Calibrated 11-step neutral zone ramp (`Z0`–`Z10`) with zero hue drift across backgrounds, hairlines, and ink.
+- One dichroic filtration accent (`oklch(62% 0.21 350)`) strictly bound to live focus, enabled actions, and urgent Human Gates.
+- Non-color 2-cell density and cross-hatch geometry (`··`, `░░`, `▒▒`, `▓▓`, `╳╳`) guaranteeing 100% legibility under `NO_COLOR`.
+- Adaptive terminal cell layouts across wide (`>= 110` cols), medium (`80–109` cols), and narrow (`60–79` cols) panes via `@earendil-works/pi-tui` `TuiAltScreen`.
+
+## Colors
+
+An eleven-step neutral darkroom ramp carries all structural hierarchy and prose, while one dichroic magenta filtration accent carries live interactivity and urgency—pre-cached from OKLCH/hex to RGB once at startup in `src/tui/theme.ts` (`EXPOSURE_RAW_TOKENS`) with automatic 256-color and `NO_COLOR` fallback.
+
+### Primary
+
+- **Dichroic Filtration** (`oklch(62% 0.21 350)`, approx. `#e03c91`): Single interactive and urgency accent. Used exclusively for the selected tree left-edge marker (`▎`), active tab underline, `FILTER · GATE` inverted pill, `STOP Δ` score jump, and currently enabled hotkey verbs (`s`, `p`, `x`, `a`, `c`).
+- **Gate Urgency Ground** (`#22161d`): Subtle magenta-tinted dark ground for the conditional top Human Gate / critical stall urgency band (`GATE_BG`).
+- **Filtration Sheet Ground** (`#252229`): Subtle tinted sheet fill for highlighted Critic-approved proposals and leading findings (`FILTRATION_SHEET_BG`).
+
+### Neutral
+
+- **Zone 0 — Base Ground** (`#101113`): Deepest viewport canvas and dark foreground ink inside inverted filtration pills (`Z0`).
+- **Zone 1 — Rail Ground** (`#141619`): Left lineage tree rail and inspector tab bar surface (`Z1`).
+- **Zone 2 — Chrome Strip** (`#181a1d`): Top zone strip, docked steer bar, and bottom action rail surface (`Z2`).
+- **Zone 3 — Cleared Reading Field** (`#1b1d21`): Primary right-hand reading pane background where findings, channel threads, and stream output sit (`Z3`).
+- **Zone 4 — Sheet Surface** (`#22252b`): Elevated finding, dead-end, and Human Gate overlay sheet background (`Z4`).
+- **Zone 5 — Hairline & Selection** (`#2a2d33`): Vertical pane divider (`│`), horizontal separators (`─`), `[CAP]` pill fill, and selected row highlight (`Z5`).
+- **Zone 6 — Inactive Stem** (`#4d535d`): Tree connectors (`├─`, `╰─`), inactive sheet left borders, sleeping hatch glyphs, and open concurrency slot cells (`Z6`).
+- **Zone 7 — Retired & Disabled** (`#676d76`): Pruned/failed/conflict rows (paired with strikethrough), disabled hotkeys, and input placeholders (`Z7`).
+- **Zone 8 — Tracked Legend** (`#838a94`): Uppercase column headers (`SLOTS`, `NODES`, `DEPTH`, `LINEAGE · LOAD HATCH`), inactive tab labels, and timestamps (`Z8`).
+- **Zone 9 — Body Ink** (`#c7ccd4`): Cleared-zone prose, running hatch glyphs, and secondary tabular values (`Z9`).
+- **Zone 10 — Primary Ink** (`#f0f2f5`): Active headings, active tab labels, leading score values, and filled concurrency gauge cells (`Z10`).
+
+### Named Rules
+
+**The Filtration-Only Accent Rule.** Never apply `FILTRATION` to passive chrome, static borders, or disabled controls; when an action becomes unavailable (for example, `x` Expand at `max_depth` or `max_agents`), strip `FILTRATION` immediately and render it in dim `Z7`.
+
+**The Clear-Zone Prose Rule.** All readable prose in `#findings`, `#dead-ends`, channel threads, and overlays sits strictly on cleared neutral grounds (`Z3` or `Z4`); density hatching (`··`, `░░`, `▒▒`, `▓▓`, `╳╳`) halts at the 2-cell left gutter, top slot gauge, and compact conflict badges—never behind text.
+
+## Typography
+
+**Terminal Monospace Voice:** Fixed-cell terminal monospace (`ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace`) where hierarchy comes from weight (bold vs normal), luminance stepping (`Z10` / `Z9` / `Z8` / `Z7`), tracked uppercase legends, strikethrough on pruned items, and strict right-aligned tabular columns rather than font-size scaling.
+
+### Hierarchy
+
+- **Heading** (bold, `Z10`, single-row): Brand title (`SPRAWL`), finding titles, active tab labels, and overlay headers.
+- **Legend** (uppercase, `Z8`, spaced separators `·`): Pane headers (`LINEAGE · LOAD HATCH`, `DELTA · AGE`) and top metric labels (`SLOTS`, `NODES`, `DEPTH`).
+- **Body** (regular, `Z9`, capped at `PROSE_MAX_MEASURE = 72` columns): Markdown prose inside findings, dead ends, Critic notes, and channel messages.
+- **Tabular** (right-aligned via `theme.alignLeftRight`, `Z9`/`Z10`): Score deltas (`+33.6%`), slot/node/depth ratios (`4/6`, `9/20`, `2/3`), and elapsed ages (`42m 18s`).
+
+## Layout
+
+Built on `@earendil-works/pi-tui` `TuiAltScreen` with `setLayoutRoot(new VStack([...]))` and independent `ScrollView` regions—no global terminal scrollback mutation.
+
+- **Vertical stack:** Top Zone Strip (`1` row) → Conditional Urgency Band (`0` rows when idle, `1` row when Human Gate or critical stall fires) → Adaptive Primary Workspace (`grow: 1`, `minSize: 5`) → Conditional Docked Steer Input (`0` or `3` rows) → Bottom Action Rail / Inline Prune Confirm (`1` row).
+- **Responsive breakpoints** (`src/tui/types.ts`):
+  - **Wide (`>= 110` cols, `WIDE_BREAKPOINT`):** `HStack` mission control — left Lineage Tree (`~36%`, `38–56` cols) + 1-col `Z5` hairline divider (`│`) + right Tabbed Inspector (`grow: 1`, prose capped at `72` cols).
+  - **Medium (`80–109` cols, `MEDIUM_BREAKPOINT`):** Compact split — `34`-col left tree (`compact = width <= 36`) + right inspector with condensed tab labels (`[1] Chan·2`).
+  - **Narrow (`< 80` cols, tested at `60` cols):** Single-pane view flipping via `Tab` / `0–4` (`[0] Tree` default ↔ `[1] Chan` ↔ `[2] Find` ↔ `[3] Dead` ↔ `[4] Log`) with Top Zone Strip and Conditional Urgency Band always pinned.
+
+## Elevation & Depth
+
+**Flat tonal cell layering — zero drop shadows.** Depth in an ANSI terminal is established strictly by stepping neutral zone fills (`Z0` base → `Z1` tree rail → `Z2` status/action chrome → `Z3` cleared reading field → `Z4` finding/overlay sheets) separated by 1-cell `Z5` hairline dividers (`─`, `│`). Overlays (`tui.showOverlay`) sit on `Z4` framed by a single hairline rule and `FILTRATION` header pill without fake ASCII drop shadows.
+
+## Shapes
+
+Sharp terminal-cell geometry (`0px` radius). Every structure uses clean 1-cell Unicode hairlines (`─`, `│`, `├─`, `╰─`, `▎`) rather than double-line or rounded decorative boxes.
+
+**The Non-Color Hatch Rule.** Every agent and concurrency state is encoded by 2-cell geometric density in `HATCH_GLYPHS` (`src/tui/theme.ts`) so zero information is lost under `NO_COLOR`: `··` queued, `░░` sleeping coordinator, `▒▒` running worker, `▓▓` leading/verified contender, and `╳╳` conflict/refuted/pruned.
+
+## Components
+
+- **Top Zone Strip (`TopZoneStripComponent`):** Calibrated mission header on `Z2` carrying the 7-cell `ZONE_SWATCH_TOKENS` ramp (`·░▒▓█▓▒` in `NO_COLOR`), `SPRAWL · <run-id>`, `SLOTS` hatch gauge (`▓▓▓▓░░ 4/6`), `NODES`, `DEPTH`, optional `[CAP]` tag on `Z5`, `STOP Δ` in `FILTRATION`, and right-aligned elapsed time. Adapts across wide, medium, and narrow widths.
+- **Urgency Band (`UrgencyBandComponent`):** Zero-height when idle; renders a single-row `#22161d` (`GATE_BG`) band with inverted `FILTER · GATE` (`FILTRATION` bg, `Z0` bold text) or stall pill, one-line summary, and right-aligned `[a] Accept · [s] Steer · [e] Expand` hint when active.
+- **Lineage Tree (`LineageTreePane`):** Left `ScrollView` on `Z1` with uppercase `Z8` header (`LINEAGE · LOAD HATCH` / `DELTA · AGE`) and clickable `MouseRegion` rows. Selected row sits on `Z5` with a left `▎` `FILTRATION` bar; pruned/failed rows render `╳╳` with dim `Z7` strikethrough; right gutter aligns score delta and age.
+- **Tabbed Inspector (`InspectorPane`):** Right `VStack` pairing `InspectorTabBarComponent` (`[1] Channel`, `[2] #findings`, `[3] #dead-ends`, `[4] Stream` with unread counts and `FILTRATION` active underline) over a `primary: true` `ScrollView` on `Z3` with `scrollToEndIndicator` and built-in `Ctrl+Shift+F` search. Includes `ScoreTrajectoryStripComponent` (`▁▂▃▄▅▇█` sparkline) in `#findings` and `Z4` / `FILTRATION_SHEET_BG` finding/conflict sheets with left accent bars (`Z6` or `FILTRATION`) and 72-col prose wrapping.
+- **Docked Steer Input (`SteerDockComponent`):** Inline 3-row `Focusable` `Input` docked on `Z2` above the action rail (never a modal). Displays `STEER → #global` or `STEER → <agent-id>` (`Tab` toggles target, `Enter` sends, `Esc` cancels) while keeping tree and `#findings` visible.
+- **Action Rail & Inline Prune Confirm (`src/tui/prompts.ts`):** Single-row `Z2` footer with neutral nav hints (`j/k`, `1-4`, `^⇧F`), `FILTRATION` live verbs (`s`, `p`, `x`, `a`, `c`) that drop to dim `Z7` when disabled, and inline 1-row prune confirmation (`Prune <id> & <n> children? [y] Yes [n/Esc] Cancel`).
+- **Human Gate Overlay (`HumanGateOverlayComponent`):** Centered `tui.showOverlay` (`width: "80%"`, `minWidth: 54`, `maxHeight: "80%"`) on `Z4` showing proposal `Markdown` summary, Critic verdict/notes, git diff stats or artifact list, `b` promotion-mode toggle (`branch` vs `patch` in repo mode), `j`/`k`/PageUp/PageDown scrolling, and explicit `[a] Accept`, `[s] Steer`, `[e] Expand`, `[Esc] Close` controls.
+- **TUI Launcher & Settings (`ENG-14` extension):** Bare-`sprawl` Home/Launcher, Run Configurator (`Editor` + `SettingsList`), Resume Picker (`SelectList`), and in-run `c` Settings overlay must reuse `createExposureTheme`, `Z0`–`Z10` fills, `HATCH_GLYPHS` for prior-run statuses, `FILTRATION` strictly on active focus/primary Launch & Save triggers, and `60`/`90`/`140`-col + `NO_COLOR` tests.
+
+## Do's and Don'ts
+
+### Do:
+
+- **Do** pre-cache all `EXPOSURE_RAW_TOKENS` via `createExposureTheme` and degrade cleanly across truecolor, 256-color, and `NO_COLOR`.
+- **Do** pair every color cue with a `HATCH_GLYPHS` symbol or explicit text tag (`[CAP]`, `[a]`, `╳╳`) so `NO_COLOR` stays 100% operable.
+- **Do** cap prose at `PROSE_MAX_MEASURE` (`72` columns) on cleared `Z3`/`Z4` surfaces and align numeric metrics cleanly via `theme.alignLeftRight`.
+- **Do** test every TUI component deterministically with `render(width)` and `VirtualTerminal` across `60`, `90`, and `140` columns plus `NO_COLOR`.
+- **Do** prefer inline docked controls (`SteerDockComponent`, 1-row prune confirm) over overlays; reserve `tui.showOverlay` strictly for full-context review (`HumanGateOverlayComponent`) and explicit settings inspection (`c`).
+
+### Don't:
+
+- **Don't** emit full-screen `\x1b[2J` wipes or frame every pane in heavy box-drawing borders (`┌─┐│└─┘`).
+- **Don't** apply `FILTRATION` (`oklch(62% 0.21 350)`) to decorative chrome, inactive tabs, or disabled hotkeys.
+- **Don't** place density hatching (`░`, `▒`, `▓`, `╳`) behind readable prose or stream text.
+- **Don't** introduce rainbow ANSI status colors outside `Z0`–`Z10` + `FILTRATION` / `GATE_BG` / `FILTRATION_SHEET_BG`.
+- **Don't** dump raw streaming agent stdout onto the default landing view; keep execution streams on-demand in Tab 4.
