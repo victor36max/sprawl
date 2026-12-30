@@ -194,4 +194,214 @@ describe('TopZoneStripComponent & UrgencyBandComponent', () => {
       expect(plain).not.toContain('[s/x]')
     }
   })
+
+  it('omits disabled [x] Expand when totalNodes + branchFactor > maxAgents, at maxDepth, or on terminal runs', () => {
+    const truecolorTheme = createExposureTheme({ color: 'truecolor' })
+    const noColorTheme = createExposureTheme({ color: 'none' })
+    const { r, g, b } = colorToRgb(truecolorTheme.colors.FILTRATION)
+    const filtrationRgb = `${String(r)};${String(g)};${String(b)}`
+
+    // 1. Branch-factor budget exceeded (18/20 with -n 3): isCapsReached is false, canExpandAgent is false
+    const branchBudgetState = makeState({
+      totalNodes: 18,
+      maxAgents: 20,
+      branchFactor: 3,
+      currentDepth: 2,
+      maxDepth: 3,
+      agents: [
+        {
+          id: 'a1.2',
+          parentId: 'a1',
+          depth: 1,
+          hypothesis: 'KV gather alignment',
+          harness: 'agy',
+          status: 'running',
+          isStalled: true,
+          ageLabel: '15m',
+        },
+      ],
+      pendingGate: null,
+      urgency: {
+        kind: 'critical_stall',
+        agentId: 'a1.2',
+        summary: 'No breakthroughs for 15m; budget allows only 2 more nodes.',
+        actionsHint: '[s] Steer · [x] Expand',
+      },
+    })
+
+    for (const theme of [truecolorTheme, noColorTheme]) {
+      const band = new UrgencyBandComponent(branchBudgetState, theme)
+      for (const width of [60, 90, 140]) {
+        const line = band.render(width)[0] ?? ''
+        expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+        const plain = stripTerminalSequences(line)
+        expect(plain).toContain('FILTER · STALL')
+        expect(plain).toContain(width < 80 ? '[s]' : '[s] Steer')
+        expect(plain).not.toContain('Expand')
+        expect(plain).not.toContain('[x]')
+        expect(plain).not.toContain('[s/x]')
+      }
+    }
+
+    // Also applies when matching agent is absent from state.agents
+    const branchBudgetNoAgentBand = new UrgencyBandComponent(
+      makeState({
+        totalNodes: 18,
+        maxAgents: 20,
+        branchFactor: 3,
+        agents: [],
+        pendingGate: null,
+        urgency: {
+          kind: 'critical_stall',
+          agentId: 'a1.2',
+          summary: 'No breakthroughs for 15m.',
+        },
+      }),
+      truecolorTheme,
+    )
+    expect(stripTerminalSequences(branchBudgetNoAgentBand.render(140)[0] ?? '')).not.toContain(
+      'Expand',
+    )
+
+    // 2. Stalled agent itself is at maxDepth (depth 3 of maxDepth 3) even while currentDepth < maxDepth
+    const atMaxDepthBand = new UrgencyBandComponent(
+      makeState({
+        totalNodes: 9,
+        maxAgents: 20,
+        branchFactor: 3,
+        currentDepth: 2,
+        maxDepth: 3,
+        agents: [
+          {
+            id: 'a1.2.1',
+            parentId: 'a1.2',
+            depth: 3,
+            hypothesis: 'Deep leaf stalled',
+            harness: 'agy',
+            status: 'running',
+            isStalled: true,
+            ageLabel: '12m',
+          },
+        ],
+        pendingGate: null,
+        urgency: {
+          kind: 'critical_stall',
+          agentId: 'a1.2.1',
+          summary: 'Leaf stalled at maximum recursion depth.',
+        },
+      }),
+      truecolorTheme,
+    )
+    for (const width of [60, 90, 140]) {
+      const plain = stripTerminalSequences(atMaxDepthBand.render(width)[0] ?? '')
+      expect(plain).toContain(width < 80 ? '[s]' : '[s] Steer')
+      expect(plain).not.toContain('Expand')
+      expect(plain).not.toContain('[x]')
+    }
+
+    // 3. Stalled agent at shallow depth CAN expand even if another branch reached maxDepth
+    const shallowAgentBand = new UrgencyBandComponent(
+      makeState({
+        totalNodes: 9,
+        maxAgents: 20,
+        branchFactor: 3,
+        currentDepth: 3,
+        maxDepth: 3,
+        agents: [
+          {
+            id: 'a1',
+            parentId: null,
+            depth: 1,
+            hypothesis: 'Shallow branch stalled',
+            harness: 'agy',
+            status: 'running',
+            isStalled: true,
+            ageLabel: '10m',
+          },
+        ],
+        pendingGate: null,
+        urgency: {
+          kind: 'critical_stall',
+          agentId: 'a1',
+          summary: 'Root branch stalled; depth budget remains.',
+        },
+      }),
+      truecolorTheme,
+    )
+    expect(stripTerminalSequences(shallowAgentBand.render(140)[0] ?? '')).toContain(
+      '[s] Steer · [x] Expand',
+    )
+
+    // 4. Terminal run statuses omit both [s] and [x] and strip FILTRATION completely
+    for (const terminalStatus of ['completed', 'failed', 'cancelled'] as const) {
+      const terminalBand = new UrgencyBandComponent(
+        makeState({
+          status: terminalStatus,
+          agents: [
+            {
+              id: 'a1',
+              parentId: null,
+              depth: 1,
+              hypothesis: 'Finished run',
+              harness: 'agy',
+              status: 'running',
+              isStalled: true,
+              ageLabel: '20m',
+            },
+          ],
+          pendingGate: null,
+          urgency: {
+            kind: 'critical_stall',
+            agentId: 'a1',
+            summary: 'Run ended while stalled.',
+          },
+        }),
+        truecolorTheme,
+      )
+      for (const width of [60, 90, 140]) {
+        const line = terminalBand.render(width)[0] ?? ''
+        expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+        expect(line).not.toContain(filtrationRgb)
+        const plain = stripTerminalSequences(line)
+        expect(plain).toContain(terminalStatus.toUpperCase())
+        expect(plain).not.toContain('[s]')
+        expect(plain).not.toContain('[x]')
+        expect(plain).not.toContain('Expand')
+      }
+    }
+  })
+
+  it('keeps [INSPECT] fully visible with real 24-char run IDs across 60, 80, 90, and 140 cols in truecolor and NO_COLOR', () => {
+    const fullRunId = 'run-20261230-171713-7325'
+    for (const color of ['truecolor', 'none'] as const) {
+      const theme = createExposureTheme({ color })
+      for (const totalNodes of [18, 20]) {
+        const strip = new TopZoneStripComponent(
+          makeState({
+            runId: fullRunId,
+            readOnly: true,
+            totalNodes,
+            maxAgents: 20,
+            stopDelta: '+33.6%',
+            elapsedLabel: '42m 18s',
+          }),
+          theme,
+        )
+
+        for (const width of [60, 80, 90, 140]) {
+          const line = strip.render(width)[0] ?? ''
+          expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+          const plain = stripTerminalSequences(line)
+          expect(plain).toContain('SPRAWL')
+          expect(plain).toContain('[INSPECT]')
+          if (width === 140) {
+            expect(plain).toContain(fullRunId)
+          }
+          if (totalNodes === 20) {
+            expect(plain).toContain('[CAP]')
+          }
+        }
+      }
+    }
+  })
 })

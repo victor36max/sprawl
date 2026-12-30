@@ -253,7 +253,7 @@
       "name": "Top Zone Strip",
       "kind": "nav",
       "refersTo": "top-zone-strip",
-      "description": "Single-row top telemetry header with 7-step zone swatch, run ID, optional [INSPECT] read-only and [CAP] badges on Z5, slot hatch gauge, STOP Δ, and elapsed age.",
+      "description": "Single-row top telemetry header with 7-step zone swatch, run ID (truncated before appending [INSPECT] so the badge stays visible at 60/90/140 cols), optional [INSPECT] read-only and [CAP] badges on Z5, slot hatch gauge, STOP Δ, and elapsed age.",
       "html": "<div class=\"ds-top-strip\"><div class=\"ds-top-left\"><span class=\"ds-swatch\"></span><strong class=\"ds-brand\">SPRAWL · 8f3a</strong></div><div class=\"ds-top-right\"><span>SLOTS <b>▓▓▓▓░░ 4/6</b></span><span>NODES <b>9/20</b></span><span>DEPTH <b>2/3</b></span><span class=\"ds-filt\">STOP Δ +33.6%</span><span>42m 18s</span></div></div>",
       "css": ".ds-top-strip { display: flex; justify-content: space-between; align-items: center; background: #181a1d; color: #f0f2f5; padding: 8px 14px; font-family: ui-monospace, monospace; font-size: 13px; border-bottom: 1px solid #2a2d33; } .ds-top-left { display: flex; align-items: center; gap: 10px; } .ds-swatch { display: inline-block; width: 56px; height: 10px; background: linear-gradient(90deg, #101113 0%, #181a1d 16%, #22252b 33%, #4d535d 50%, #838a94 66%, #c7ccd4 83%, #f0f2f5 100%); } .ds-top-right { display: flex; gap: 16px; color: #838a94; font-variant-numeric: tabular-nums; } .ds-top-right b { color: #f0f2f5; } .ds-filt { color: oklch(62% 0.21 350); font-weight: 700; }"
     },
@@ -261,7 +261,7 @@
       "name": "Urgency Band & Filtration Pill",
       "kind": "chip",
       "refersTo": "urgency-band",
-      "description": "Conditional single-row urgency banner shown only when a Human Gate or critical stall requires intervention; strips FILTRATION from disabled [x] at caps and from both pill and hint in read-only inspect mode.",
+      "description": "Conditional single-row urgency banner shown only when a Human Gate or critical stall requires intervention; omits disabled [x] whenever expansion is unavailable (caps, branchFactor budget, maxDepth, or terminal status) and strips FILTRATION from both pill and hint in read-only inspect mode or terminal stall states.",
       "html": "<div class=\"ds-urgency\"><div><span class=\"ds-pill\">FILTER · GATE</span> <b>a1.2</b> warp-aligned KV gather passed Critic (+33.6%).</div><div class=\"ds-urgency-keys\">[a] Accept · [s] Steer · [e] Expand</div></div>",
       "css": ".ds-urgency { display: flex; justify-content: space-between; align-items: center; background: #22161d; color: #f0f2f5; padding: 7px 14px; font-family: ui-monospace, monospace; font-size: 13px; border-bottom: 1px solid oklch(62% 0.21 350); } .ds-pill { background: oklch(62% 0.21 350); color: #101113; font-weight: 700; padding: 1px 7px; margin-right: 8px; } .ds-urgency-keys { color: oklch(62% 0.21 350); font-weight: 700; }"
     },
