@@ -1,0 +1,352 @@
+import { accessSync, constants, statSync } from 'node:fs'
+import { delimiter, join } from 'node:path'
+import {
+  AUTO_DETECT_HARNESSES,
+  ConfigError,
+  type AutoDetectHarnessKind,
+  type HarnessProfile,
+} from '@/config/schema'
+
+const BUILTIN_HARNESS_PROFILES: Readonly<Record<AutoDetectHarnessKind, HarnessProfile>> = {
+  agy: { name: 'agy', harness: 'agy' },
+  pi: { name: 'pi', harness: 'pi' },
+  claude: { name: 'claude', harness: 'claude' },
+  codex: { name: 'codex', harness: 'codex' },
+}
+
+export type PoolResolutionSource = 'cli' | 'config' | 'profiles' | 'auto-detect'
+
+export interface ResolvedHarnessPool {
+  readonly source: PoolResolutionSource
+  readonly profiles: readonly HarnessProfile[]
+  readonly allProfiles: Readonly<Record<string, HarnessProfile>>
+  readonly criticProfile?: HarnessProfile
+}
+
+export interface DetectHarnessesOptions {
+  readonly env?: NodeJS.ProcessEnv
+  readonly pathEntries?: readonly string[]
+  readonly isExecutable?: (filePath: string) => boolean
+}
+
+export interface ResolveHarnessPoolOptions {
+  readonly profiles: Readonly<Record<string, HarnessProfile>>
+  readonly cliPool?: readonly string[]
+  readonly configDefaultPool?: readonly string[]
+  readonly criticProfile?: string
+  readonly detectAvailable?: () => readonly AutoDetectHarnessKind[]
+}
+
+export interface CohortProfileRequest {
+  readonly requestedProfile?: string
+}
+
+export interface CohortAllocationResult {
+  readonly profiles: readonly HarnessProfile[]
+  readonly nextIndex: number
+}
+
+export interface HarnessPoolDistributor {
+  readonly pool: ResolvedHarnessPool
+  allocate(requests: readonly CohortProfileRequest[]): readonly HarnessProfile[]
+  allocateCount(count: number): readonly HarnessProfile[]
+}
+
+function defaultIsExecutable(filePath: string): boolean {
+  try {
+    const stats = statSync(filePath)
+    if (!stats.isFile()) {
+      return false
+    }
+    accessSync(filePath, constants.X_OK)
+    return true
+  } catch {
+    return false
+  }
+}
+
+export function isBuiltinHarnessName(name: string): name is AutoDetectHarnessKind {
+  return (AUTO_DETECT_HARNESSES as readonly string[]).includes(name)
+}
+
+export function detectAvailableHarnesses(
+  options: DetectHarnessesOptions = {},
+): readonly AutoDetectHarnessKind[] {
+  const pathValue = (options.env !== undefined ? options.env['PATH'] : process.env['PATH']) ?? ''
+  const pathEntries =
+    options.pathEntries ?? pathValue.split(delimiter).filter((entry) => entry.length > 0)
+  const isExecutable = options.isExecutable ?? defaultIsExecutable
+
+  const detected: AutoDetectHarnessKind[] = []
+  for (const harness of AUTO_DETECT_HARNESSES) {
+    const found = pathEntries.some((dir) => isExecutable(join(dir, harness)))
+    if (found) {
+      detected.push(harness)
+    }
+  }
+
+  return detected
+}
+
+function formatAvailableProfilesHint(
+  configuredProfiles: Readonly<Record<string, HarnessProfile>>,
+): string {
+  const configuredNames = Object.keys(configuredProfiles)
+  const builtins = AUTO_DETECT_HARNESSES.join(', ')
+  if (configuredNames.length === 0) {
+    return `No custom profiles are configured; built-in harness names are: ${builtins}.`
+  }
+  return `Configured profiles: ${configuredNames.join(', ')} (built-in harness fallbacks: ${builtins}).`
+}
+
+function lookupProfile(
+  name: string,
+  configuredProfiles: Readonly<Record<string, HarnessProfile>>,
+): HarnessProfile | undefined {
+  if (Object.hasOwn(configuredProfiles, name)) {
+    const configured = configuredProfiles[name]
+    if (configured !== undefined) {
+      return configured
+    }
+  }
+  if (isBuiltinHarnessName(name)) {
+    return BUILTIN_HARNESS_PROFILES[name]
+  }
+  return undefined
+}
+
+export function resolveHarnessPool(options: ResolveHarnessPoolOptions): ResolvedHarnessPool {
+  const configuredProfiles = options.profiles
+  const detectAvailable = options.detectAvailable ?? (() => detectAvailableHarnesses())
+
+  let source: PoolResolutionSource
+  let requestedNames: readonly string[]
+
+  if (options.cliPool !== undefined) {
+    source = 'cli'
+    requestedNames = options.cliPool
+  } else if (options.configDefaultPool !== undefined) {
+    source = 'config'
+    requestedNames = options.configDefaultPool
+  } else if (Object.keys(configuredProfiles).length > 0) {
+    source = 'profiles'
+    requestedNames = Object.keys(configuredProfiles)
+  } else {
+    source = 'auto-detect'
+    const detected = detectAvailable()
+    if (detected.length === 0) {
+      throw new ConfigError(
+        'NO_HARNESS_AVAILABLE',
+        `No harness profiles configured and none of [${AUTO_DETECT_HARNESSES.join(', ')}] were found on PATH. Install a supported CLI or configure profiles in .sprawl/config.json or ~/.sprawl/config.json.`,
+      )
+    }
+    requestedNames = detected
+  }
+
+  if (requestedNames.length === 0) {
+    throw new ConfigError(
+      'INVALID_OPTIONS',
+      'Harness pool cannot be empty. Provide at least one profile name.',
+    )
+  }
+
+  const allProfiles: Record<string, HarnessProfile> = { ...configuredProfiles }
+  const resolvedPool: HarnessProfile[] = []
+
+  for (const name of requestedNames) {
+    const profile = lookupProfile(name, configuredProfiles)
+    if (profile === undefined) {
+      throw new ConfigError(
+        'UNKNOWN_PROFILE',
+        `Unknown harness profile "${name}" in ${source === 'cli' ? '--pool' : 'defaultPool'}. ${formatAvailableProfilesHint(configuredProfiles)}`,
+      )
+    }
+    resolvedPool.push(profile)
+    allProfiles[profile.name] = profile
+  }
+
+  let resolvedCritic: HarnessProfile | undefined
+  if (options.criticProfile !== undefined) {
+    const critic = lookupProfile(options.criticProfile, configuredProfiles)
+    if (critic === undefined) {
+      throw new ConfigError(
+        'UNKNOWN_PROFILE',
+        `Unknown criticProfile "${options.criticProfile}". ${formatAvailableProfilesHint(configuredProfiles)}`,
+      )
+    }
+    resolvedCritic = critic
+    allProfiles[critic.name] = critic
+  }
+
+  return {
+    source,
+    profiles: resolvedPool,
+    allProfiles,
+    ...(resolvedCritic !== undefined ? { criticProfile: resolvedCritic } : {}),
+  }
+}
+
+export function allocateCohortProfiles(
+  pool: ResolvedHarnessPool,
+  requests: readonly CohortProfileRequest[],
+  startIndex = 0,
+): CohortAllocationResult {
+  const poolSize = pool.profiles.length
+  if (poolSize === 0) {
+    throw new ConfigError('INVALID_OPTIONS', 'Cannot allocate from an empty harness pool.')
+  }
+
+  const normalizedStart = ((startIndex % poolSize) + poolSize) % poolSize
+  const slotUsage = Array.from({ length: poolSize }, () => 0)
+  const assignments: Array<HarnessProfile | undefined> = Array.from(
+    { length: requests.length },
+    () => undefined,
+  )
+
+  const activePoolProfiles = new Map<string, HarnessProfile>()
+  for (const profile of pool.profiles) {
+    if (!activePoolProfiles.has(profile.name)) {
+      activePoolProfiles.set(profile.name, profile)
+    }
+  }
+
+  for (let i = 0; i < requests.length; i += 1) {
+    const requestedName = requests[i]?.requestedProfile
+    if (requestedName === undefined) {
+      continue
+    }
+
+    const explicitProfile = activePoolProfiles.get(requestedName)
+    if (explicitProfile === undefined) {
+      const available = [...activePoolProfiles.keys()].join(', ')
+      throw new ConfigError(
+        'UNKNOWN_PROFILE',
+        `Unknown requested profile "${requestedName}" in active pool. Active pool profiles: ${available}.`,
+      )
+    }
+
+    assignments[i] = explicitProfile
+
+    let matchingSlotIndex = -1
+    let matchingSlotUsage = Number.POSITIVE_INFINITY
+    for (let slot = 0; slot < poolSize; slot += 1) {
+      const candidate = pool.profiles[slot]
+      const usage = slotUsage[slot] ?? 0
+      if (candidate?.name === explicitProfile.name && usage < matchingSlotUsage) {
+        matchingSlotIndex = slot
+        matchingSlotUsage = usage
+      }
+    }
+    if (matchingSlotIndex >= 0) {
+      slotUsage[matchingSlotIndex] = (slotUsage[matchingSlotIndex] ?? 0) + 1
+    }
+  }
+
+  let cursor = normalizedStart
+  for (let i = 0; i < requests.length; i += 1) {
+    if (assignments[i] !== undefined) {
+      continue
+    }
+
+    let minUsage = Number.POSITIVE_INFINITY
+    for (let slot = 0; slot < poolSize; slot += 1) {
+      const usage = slotUsage[slot] ?? 0
+      if (usage < minUsage) {
+        minUsage = usage
+      }
+    }
+
+    let chosenSlot = cursor
+    for (let offset = 0; offset < poolSize; offset += 1) {
+      const slot = (cursor + offset) % poolSize
+      if ((slotUsage[slot] ?? 0) === minUsage) {
+        chosenSlot = slot
+        break
+      }
+    }
+
+    const chosenProfile = pool.profiles[chosenSlot]
+    if (chosenProfile === undefined) {
+      throw new ConfigError('INVALID_OPTIONS', 'Internal pool indexing error.')
+    }
+
+    assignments[i] = chosenProfile
+    slotUsage[chosenSlot] = (slotUsage[chosenSlot] ?? 0) + 1
+    cursor = (chosenSlot + 1) % poolSize
+  }
+
+  const finalProfiles = assignments.map((profile) => {
+    if (profile === undefined) {
+      throw new ConfigError('INVALID_OPTIONS', 'Unassigned cohort slot.')
+    }
+    return profile
+  })
+
+  return {
+    profiles: finalProfiles,
+    nextIndex: cursor,
+  }
+}
+
+export function createPoolDistributor(
+  pool: ResolvedHarnessPool,
+  initialIndex = 0,
+): HarnessPoolDistributor {
+  let cursor = initialIndex
+
+  return {
+    pool,
+    allocate(requests: readonly CohortProfileRequest[]): readonly HarnessProfile[] {
+      const result = allocateCohortProfiles(pool, requests, cursor)
+      cursor = result.nextIndex
+      return result.profiles
+    },
+    allocateCount(count: number): readonly HarnessProfile[] {
+      if (!Number.isInteger(count) || count < 0) {
+        throw new ConfigError('INVALID_OPTIONS', `Allocation count must be a non-negative integer.`)
+      }
+      const requests: CohortProfileRequest[] = Array.from({ length: count }, () => ({}))
+      return this.allocate(requests)
+    },
+  }
+}
+
+export function selectCriticProfile(
+  pool: ResolvedHarnessPool,
+  proposerProfileName: string,
+): HarnessProfile {
+  if (pool.criticProfile !== undefined) {
+    return pool.criticProfile
+  }
+
+  const proposerProfile = Object.hasOwn(pool.allProfiles, proposerProfileName)
+    ? pool.allProfiles[proposerProfileName]
+    : undefined
+  if (proposerProfile !== undefined) {
+    const differentHarness = pool.profiles.find(
+      (candidate) => candidate.harness !== proposerProfile.harness,
+    )
+    if (differentHarness !== undefined) {
+      return differentHarness
+    }
+
+    const differentModel =
+      pool.profiles.find(
+        (candidate) => candidate.model !== undefined && candidate.model !== proposerProfile.model,
+      ) ?? pool.profiles.find((candidate) => candidate.model !== proposerProfile.model)
+    if (differentModel !== undefined) {
+      return differentModel
+    }
+  }
+
+  const differentName = pool.profiles.find((candidate) => candidate.name !== proposerProfileName)
+  if (differentName !== undefined) {
+    return differentName
+  }
+
+  const fallback = pool.profiles[0]
+  if (fallback === undefined) {
+    throw new ConfigError('INVALID_OPTIONS', 'Cannot select critic from an empty harness pool.')
+  }
+  return fallback
+}
