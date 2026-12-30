@@ -1,10 +1,11 @@
-import type { Writable } from 'node:stream'
 import {
   AsyncEventQueue,
   buildAgentEnv,
   formatErrorMessage,
   isRecord,
   NdjsonLineSplitter,
+  readFiniteNumber,
+  writeTextAndCloseStdin,
   type AgentSessionHandle,
   type AgentStartOptions,
   type AgentTurnEvent,
@@ -13,6 +14,7 @@ import {
   type HarnessProfile,
 } from '@/adapters/driver'
 import {
+  isProcessGroupAlive,
   resolveExecutableOnPath,
   spawnManagedProcess,
   type ManagedProcess,
@@ -42,10 +44,6 @@ export interface ExpandedShellArgs {
 
 const TEMPLATE_PATTERN =
   /\{\{(prompt|systemPrompt|workspace|agentId|runId|sessionId|model|turn)\}\}/g
-
-function readFiniteNumber(value: unknown): number | undefined {
-  return typeof value === 'number' && Number.isFinite(value) ? value : undefined
-}
 
 export function expandShellArgs(
   templateArgs: readonly string[],
@@ -82,42 +80,6 @@ export function buildShellEnv(
     env['SPRAWL_MODEL'] = profile.model
   }
   return env
-}
-
-async function writeTextAndCloseStdin(stream: Writable, text: string): Promise<void> {
-  if (stream.destroyed || stream.writableEnded || stream.writableFinished) {
-    throw new Error('Cannot write turn: shell stdin is closed')
-  }
-
-  await new Promise<void>((resolve, reject) => {
-    let settled = false
-
-    const finish = (err?: Error): void => {
-      if (settled) {
-        return
-      }
-      settled = true
-      stream.off('error', onError)
-      if (err !== undefined) {
-        reject(err)
-      } else {
-        resolve()
-      }
-    }
-
-    const onError = (err: Error): void => {
-      finish(err)
-    }
-
-    stream.once('error', onError)
-    try {
-      stream.end(text, 'utf8', () => {
-        finish()
-      })
-    } catch (error) {
-      finish(error instanceof Error ? error : new Error(String(error)))
-    }
-  })
 }
 
 interface ShellSessionState {
@@ -356,9 +318,12 @@ export class ShellDriver implements CliDriver {
         stderrChunks.push(chunk.toString('utf8'))
       })
 
-      activeTurnDone = managed.exited.then((info) => {
+      activeTurnDone = managed.exited.then(async (info) => {
         for (const line of splitter.flush()) {
           processLine(line)
+        }
+        if (managed.pid !== undefined && isProcessGroupAlive(managed.pid)) {
+          await managed.stop('SIGTERM')
         }
         if (activeManaged === managed) {
           activeManaged = undefined
@@ -406,7 +371,7 @@ export class ShellDriver implements CliDriver {
         managed.child.stdin.end()
       } else {
         try {
-          await writeTextAndCloseStdin(managed.child.stdin, prompt)
+          await writeTextAndCloseStdin(managed.child.stdin, prompt, 'shell')
         } catch (error) {
           const exitInfo = await Promise.race([
             managed.exited,

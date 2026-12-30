@@ -405,6 +405,50 @@ setInterval(() => {}, 1000)
     expect(() => process.kill(gcPid, 0)).toThrow()
   })
 
+  it('reaps surviving grandchildren from an exit-0 turn before emitting turn_complete', async () => {
+    const dir = await makeTempDir('sprawl-shell-turn-gc-')
+    const pidFile = path.join(dir, 'turn-gc.pid')
+    const fakeShell = await createFakeScript(
+      dir,
+      'turn-gc-shell.mjs',
+      `#!${process.execPath}
+import { spawn } from 'node:child_process'
+import fs from 'node:fs'
+process.stdin.resume()
+process.stdin.on('end', () => {
+  const gc = spawn(
+    process.execPath,
+    ['-e', 'process.on("SIGTERM", () => {}); setInterval(() => {}, 1000)'],
+    { stdio: 'ignore' },
+  )
+  fs.writeFileSync(${JSON.stringify(pidFile)}, String(gc.pid))
+  console.log('shell turn finished')
+  process.exit(0)
+})
+`,
+    )
+
+    const driver = createShellDriver()
+    const handle = trackHandle(
+      await driver.start(createBaseOptions(dir, { stopGraceMs: 120 }), {
+        name: 'turn-gc-shell',
+        harness: 'shell',
+        command: fakeShell,
+      }),
+    )
+
+    const iterator = handle.events()[Symbol.asyncIterator]()
+    const turn1 = await collectUntil(iterator, (event) => event.type === 'turn_complete')
+    expect(turn1.find((e) => e.type === 'turn_complete')?.text).toBe('shell turn finished')
+
+    // Even before handle.stop() is called, the grandchild spawned during the exit-0 turn must already be reaped.
+    const gcPid = Number.parseInt(await readFile(pidFile, 'utf8'), 10)
+    expect(Number.isFinite(gcPid)).toBe(true)
+    expect(() => process.kill(gcPid, 0)).toThrow()
+
+    await handle.stop()
+  })
+
   it('serializes back-to-back sendTurn calls without overlapping shell processes', async () => {
     const dir = await makeTempDir('sprawl-shell-serial-')
     const orderLog = path.join(dir, 'order.log')

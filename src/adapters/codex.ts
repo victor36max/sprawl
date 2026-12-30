@@ -1,10 +1,11 @@
-import type { Writable } from 'node:stream'
 import {
   AsyncEventQueue,
   buildAgentEnv,
   formatErrorMessage,
   isRecord,
   NdjsonLineSplitter,
+  readFiniteNumber,
+  writeTextAndCloseStdin,
   type AgentSessionHandle,
   type AgentStartOptions,
   type AgentTurnEvent,
@@ -12,16 +13,17 @@ import {
   type CliDriver,
   type HarnessProfile,
 } from '@/adapters/driver'
-import { probeCliAvailability, spawnManagedProcess, type ManagedProcess } from '@/adapters/process'
+import {
+  isProcessGroupAlive,
+  probeCliAvailability,
+  spawnManagedProcess,
+  type ManagedProcess,
+} from '@/adapters/process'
 
 export interface CodexDriverOptions {
   readonly command?: string
   readonly probeTimeoutMs?: number
   readonly env?: Record<string, string>
-}
-
-function readFiniteNumber(value: unknown): number | undefined {
-  return typeof value === 'number' && Number.isFinite(value) ? value : undefined
 }
 
 export function formatCodexPrompt(
@@ -41,16 +43,21 @@ export function buildCodexArgs(
   profile: HarnessProfile,
   resumeSessionId?: string,
 ): string[] {
-  const args: string[] =
-    resumeSessionId !== undefined && resumeSessionId.length > 0
-      ? ['exec', 'resume', resumeSessionId, '--json', '--skip-git-repo-check']
-      : ['exec', '--json', '--skip-git-repo-check']
+  const args: string[] = ['exec']
 
+  // `--sandbox` and `--full-auto` are `exec`-level options (not `global = true` in clap),
+  // so they must appear before the `resume <session-id>` subcommand.
   if (options.sandbox) {
     args.push('--sandbox', 'workspace-write')
   } else {
     args.push('--full-auto')
   }
+
+  if (resumeSessionId !== undefined && resumeSessionId.length > 0) {
+    args.push('resume', resumeSessionId)
+  }
+
+  args.push('--json', '--skip-git-repo-check')
 
   if (profile.model !== undefined && profile.model.length > 0) {
     args.push('--model', profile.model)
@@ -73,42 +80,6 @@ export function buildCodexArgs(
   args.push('-')
 
   return args
-}
-
-async function writeTextAndCloseStdin(stream: Writable, text: string): Promise<void> {
-  if (stream.destroyed || stream.writableEnded || stream.writableFinished) {
-    throw new Error('Cannot write turn: codex stdin is closed')
-  }
-
-  await new Promise<void>((resolve, reject) => {
-    let settled = false
-
-    const finish = (err?: Error): void => {
-      if (settled) {
-        return
-      }
-      settled = true
-      stream.off('error', onError)
-      if (err !== undefined) {
-        reject(err)
-      } else {
-        resolve()
-      }
-    }
-
-    const onError = (err: Error): void => {
-      finish(err)
-    }
-
-    stream.once('error', onError)
-    try {
-      stream.end(text, 'utf8', () => {
-        finish()
-      })
-    } catch (error) {
-      finish(error instanceof Error ? error : new Error(String(error)))
-    }
-  })
 }
 
 function extractCodexText(item: Record<string, unknown>): string {
@@ -193,14 +164,14 @@ function extractCodexErrorMessage(record: Record<string, unknown>, fallback: str
 interface CodexTurnParserState {
   announcedItemIds: Set<string>
   lastAgentText: string | undefined
-  turnCompletedEmitted: boolean
+  pendingTurnComplete: AgentTurnEvent | undefined
 }
 
 function createTurnParserState(): CodexTurnParserState {
   return {
     announcedItemIds: new Set<string>(),
     lastAgentText: undefined,
-    turnCompletedEmitted: false,
+    pendingTurnComplete: undefined,
   }
 }
 
@@ -230,6 +201,61 @@ function captureSessionId(
   }
 }
 
+interface CodexToolCallSpec {
+  readonly toolName: string
+  readonly toolArgs?: unknown
+}
+
+function resolveCodexToolCallSpec(item: Record<string, unknown>): CodexToolCallSpec | undefined {
+  const itemType = item['type']
+  if (itemType === 'command_execution') {
+    return {
+      toolName: 'command_execution',
+      ...(item['command'] !== undefined ? { toolArgs: { command: item['command'] } } : {}),
+    }
+  }
+  if (itemType === 'mcp_tool_call') {
+    return {
+      toolName: resolveMcpToolName(item),
+      ...(item['arguments'] !== undefined ? { toolArgs: item['arguments'] } : {}),
+    }
+  }
+  if (itemType === 'file_change') {
+    return {
+      toolName: 'file_change',
+      ...(item['changes'] !== undefined ? { toolArgs: item['changes'] } : {}),
+    }
+  }
+  return undefined
+}
+
+function announceCodexToolCall(
+  item: Record<string, unknown>,
+  itemId: string | undefined,
+  record: Record<string, unknown>,
+  turnState: CodexTurnParserState,
+  emit: (event: AgentTurnEvent) => void,
+): CodexToolCallSpec | undefined {
+  const spec = resolveCodexToolCallSpec(item)
+  if (spec === undefined) {
+    return undefined
+  }
+  if (itemId !== undefined && turnState.announcedItemIds.has(itemId)) {
+    return spec
+  }
+  if (itemId !== undefined) {
+    turnState.announcedItemIds.add(itemId)
+  }
+  emit({
+    type: 'tool_call',
+    ...(itemId !== undefined ? { toolCallId: itemId } : {}),
+    toolName: spec.toolName,
+    ...(spec.toolArgs !== undefined ? { toolArgs: spec.toolArgs } : {}),
+    raw: record,
+  })
+  return spec
+}
+
 function handleCodexRecord(
   record: Record<string, unknown>,
   sessionState: CodexSessionState,
@@ -254,46 +280,7 @@ function handleCodexRecord(
       return
     }
     const itemId = typeof item['id'] === 'string' ? item['id'] : undefined
-    const itemType = item['type']
-
-    if (itemId !== undefined && turnState.announcedItemIds.has(itemId)) {
-      return
-    }
-
-    if (itemType === 'command_execution') {
-      if (itemId !== undefined) {
-        turnState.announcedItemIds.add(itemId)
-      }
-      emit({
-        type: 'tool_call',
-        ...(itemId !== undefined ? { toolCallId: itemId } : {}),
-        toolName: 'command_execution',
-        ...(item['command'] !== undefined ? { toolArgs: { command: item['command'] } } : {}),
-        raw: record,
-      })
-    } else if (itemType === 'mcp_tool_call') {
-      if (itemId !== undefined) {
-        turnState.announcedItemIds.add(itemId)
-      }
-      emit({
-        type: 'tool_call',
-        ...(itemId !== undefined ? { toolCallId: itemId } : {}),
-        toolName: resolveMcpToolName(item),
-        ...(item['arguments'] !== undefined ? { toolArgs: item['arguments'] } : {}),
-        raw: record,
-      })
-    } else if (itemType === 'file_change') {
-      if (itemId !== undefined) {
-        turnState.announcedItemIds.add(itemId)
-      }
-      emit({
-        type: 'tool_call',
-        ...(itemId !== undefined ? { toolCallId: itemId } : {}),
-        toolName: 'file_change',
-        ...(item['changes'] !== undefined ? { toolArgs: item['changes'] } : {}),
-        raw: record,
-      })
-    }
+    announceCodexToolCall(item, itemId, record, turnState, emit)
     return
   }
 
@@ -318,83 +305,28 @@ function handleCodexRecord(
       return
     }
 
-    if (itemType === 'command_execution') {
-      if (itemId === undefined || !turnState.announcedItemIds.has(itemId)) {
-        if (itemId !== undefined) {
-          turnState.announcedItemIds.add(itemId)
-        }
-        emit({
-          type: 'tool_call',
-          ...(itemId !== undefined ? { toolCallId: itemId } : {}),
-          toolName: 'command_execution',
-          ...(item['command'] !== undefined ? { toolArgs: { command: item['command'] } } : {}),
-          raw: record,
-        })
+    const toolSpec = announceCodexToolCall(item, itemId, record, turnState, emit)
+    if (toolSpec !== undefined) {
+      let isError = false
+      let toolOutput: string | undefined
+      if (itemType === 'command_execution') {
+        const exitCode = readFiniteNumber(item['exit_code'])
+        isError = item['status'] === 'failed' || (exitCode !== undefined && exitCode !== 0)
+        toolOutput = stringifyOutput(item['aggregated_output'] ?? item['output'])
+      } else if (itemType === 'mcp_tool_call') {
+        isError =
+          item['status'] === 'failed' || (item['error'] !== undefined && item['error'] !== null)
+        toolOutput = stringifyOutput(isError ? (item['error'] ?? item['result']) : item['result'])
+      } else {
+        isError = item['status'] === 'failed'
+        toolOutput = stringifyOutput(item['changes'])
       }
-      const exitCode = readFiniteNumber(item['exit_code'])
-      const isError = item['status'] === 'failed' || (exitCode !== undefined && exitCode !== 0)
-      const toolOutput = stringifyOutput(item['aggregated_output'] ?? item['output'])
       emit({
         type: 'tool_result',
         ...(itemId !== undefined ? { toolCallId: itemId } : {}),
-        toolName: 'command_execution',
+        toolName: toolSpec.toolName,
         ...(toolOutput !== undefined ? { toolOutput } : {}),
         isError,
-        raw: record,
-      })
-      return
-    }
-
-    if (itemType === 'mcp_tool_call') {
-      const toolName = resolveMcpToolName(item)
-      if (itemId === undefined || !turnState.announcedItemIds.has(itemId)) {
-        if (itemId !== undefined) {
-          turnState.announcedItemIds.add(itemId)
-        }
-        emit({
-          type: 'tool_call',
-          ...(itemId !== undefined ? { toolCallId: itemId } : {}),
-          toolName,
-          ...(item['arguments'] !== undefined ? { toolArgs: item['arguments'] } : {}),
-          raw: record,
-        })
-      }
-      const hasError =
-        item['status'] === 'failed' || (item['error'] !== undefined && item['error'] !== null)
-      const toolOutput = stringifyOutput(
-        hasError ? (item['error'] ?? item['result']) : item['result'],
-      )
-      emit({
-        type: 'tool_result',
-        ...(itemId !== undefined ? { toolCallId: itemId } : {}),
-        toolName,
-        ...(toolOutput !== undefined ? { toolOutput } : {}),
-        isError: hasError,
-        raw: record,
-      })
-      return
-    }
-
-    if (itemType === 'file_change') {
-      if (itemId === undefined || !turnState.announcedItemIds.has(itemId)) {
-        if (itemId !== undefined) {
-          turnState.announcedItemIds.add(itemId)
-        }
-        emit({
-          type: 'tool_call',
-          ...(itemId !== undefined ? { toolCallId: itemId } : {}),
-          toolName: 'file_change',
-          ...(item['changes'] !== undefined ? { toolArgs: item['changes'] } : {}),
-          raw: record,
-        })
-      }
-      const toolOutput = stringifyOutput(item['changes'])
-      emit({
-        type: 'tool_result',
-        ...(itemId !== undefined ? { toolCallId: itemId } : {}),
-        toolName: 'file_change',
-        ...(toolOutput !== undefined ? { toolOutput } : {}),
-        isError: item['status'] === 'failed',
         raw: record,
       })
       return
@@ -426,12 +358,11 @@ function handleCodexRecord(
       })
     }
 
-    turnState.turnCompletedEmitted = true
-    emit({
+    turnState.pendingTurnComplete = {
       type: 'turn_complete',
       ...(turnState.lastAgentText !== undefined ? { text: turnState.lastAgentText } : {}),
       raw: record,
-    })
+    }
     return
   }
 
@@ -441,11 +372,10 @@ function handleCodexRecord(
       text: extractCodexErrorMessage(record, 'codex turn failed'),
       raw: record,
     })
-    turnState.turnCompletedEmitted = true
-    emit({
+    turnState.pendingTurnComplete = {
       type: 'turn_complete',
       raw: record,
-    })
+    }
     return
   }
 
@@ -556,11 +486,11 @@ export class CodexDriver implements CliDriver {
           return
         }
         handleCodexRecord(parsed, sessionState, turnState, (event) => {
-          if (event.type === 'turn_complete') {
-            activeTurnCompleted = true
-          }
           queue.push(event)
         })
+        if (turnState.pendingTurnComplete !== undefined) {
+          activeTurnCompleted = true
+        }
       }
 
       managed.child.stdin.on('error', () => {
@@ -575,9 +505,12 @@ export class CodexDriver implements CliDriver {
         stderrChunks.push(chunk.toString('utf8'))
       })
 
-      activeTurnDone = managed.exited.then((info) => {
+      activeTurnDone = managed.exited.then(async (info) => {
         for (const line of splitter.flush()) {
           processLine(line)
+        }
+        if (managed.pid !== undefined && isProcessGroupAlive(managed.pid)) {
+          await managed.stop('SIGTERM')
         }
         if (activeManaged === managed) {
           activeManaged = undefined
@@ -598,6 +531,9 @@ export class CodexDriver implements CliDriver {
         }
 
         if (info.exitCode !== 0 || info.signal !== null) {
+          if (turnState.pendingTurnComplete !== undefined) {
+            queue.push(turnState.pendingTurnComplete)
+          }
           const stderrText = stderrChunks.join('').trim()
           const detail =
             stderrText.length > 0
@@ -615,16 +551,16 @@ export class CodexDriver implements CliDriver {
         }
 
         completedTurns += 1
-        if (!turnState.turnCompletedEmitted) {
-          queue.push({
+        queue.push(
+          turnState.pendingTurnComplete ?? {
             type: 'turn_complete',
             ...(turnState.lastAgentText !== undefined ? { text: turnState.lastAgentText } : {}),
-          })
-        }
+          },
+        )
       })
 
       try {
-        await writeTextAndCloseStdin(managed.child.stdin, promptPayload)
+        await writeTextAndCloseStdin(managed.child.stdin, promptPayload, 'codex')
       } catch (error) {
         const exitInfo = await Promise.race([managed.exited, Promise.resolve<undefined>(undefined)])
         if (exitInfo?.spawnError === undefined && !stoppedByCaller) {

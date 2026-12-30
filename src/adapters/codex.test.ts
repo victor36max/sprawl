@@ -104,9 +104,9 @@ describe('codex argument & prompt builders', () => {
 
     expect(args).toEqual([
       'exec',
+      '--full-auto',
       '--json',
       '--skip-git-repo-check',
-      '--full-auto',
       '--model',
       'gpt-5.3-codex',
       '-c',
@@ -119,24 +119,42 @@ describe('codex argument & prompt builders', () => {
     ])
   })
 
-  it('builds resume args with codex exec resume <session-id> --json and --sandbox workspace-write', () => {
-    const args = buildCodexArgs(
+  it('places exec-level --sandbox / --full-auto flags before resume <session-id> --json', () => {
+    const sandboxArgs = buildCodexArgs(
       { mcpEndpointUrl: '', sandbox: true },
       { name: 'codex-sandbox', harness: 'codex' },
       '019e45eb-cb03-7123-bb36-3efc21390f32',
     )
 
-    expect(args).toEqual([
+    expect(sandboxArgs).toEqual([
       'exec',
+      '--sandbox',
+      'workspace-write',
       'resume',
       '019e45eb-cb03-7123-bb36-3efc21390f32',
       '--json',
       '--skip-git-repo-check',
-      '--sandbox',
-      'workspace-write',
       '-',
     ])
-    expect(args).not.toContain('--full-auto')
+    expect(sandboxArgs).not.toContain('--full-auto')
+    expect(sandboxArgs.indexOf('--sandbox')).toBeLessThan(sandboxArgs.indexOf('resume'))
+
+    const fullAutoArgs = buildCodexArgs(
+      { mcpEndpointUrl: '', sandbox: false },
+      { name: 'codex-auto', harness: 'codex' },
+      '019e45eb-cb03-7123-bb36-3efc21390f32',
+    )
+
+    expect(fullAutoArgs).toEqual([
+      'exec',
+      '--full-auto',
+      'resume',
+      '019e45eb-cb03-7123-bb36-3efc21390f32',
+      '--json',
+      '--skip-git-repo-check',
+      '-',
+    ])
+    expect(fullAutoArgs.indexOf('--full-auto')).toBeLessThan(fullAutoArgs.indexOf('resume'))
   })
 
   it('prepends system prompt only for fresh turns', () => {
@@ -202,7 +220,16 @@ process.stdin.on('end', () => {
   fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify(record) + '\\n')
 
   const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n')
-  const isResume = args[0] === 'exec' && args[1] === 'resume'
+  const resumeIdx = args.indexOf('resume')
+  const isResume = args[0] === 'exec' && resumeIdx > 0
+  if (isResume) {
+    const afterResume = args.slice(resumeIdx + 1)
+    if (afterResume.includes('--sandbox') || afterResume.includes('--full-auto')) {
+      process.stderr.write("error: unexpected argument after 'resume' subcommand\\n")
+      process.exit(2)
+    }
+  }
+  const resumeId = isResume ? args[resumeIdx + 1] : null
 
   if (!isResume) {
     send({ type: 'thread.started', thread_id: 'thread-codex-900' })
@@ -243,7 +270,7 @@ process.stdin.on('end', () => {
       usage: { input_tokens: 3400, cached_input_tokens: 1000, output_tokens: 180 },
     })
   } else {
-    send({ type: 'thread.started', thread_id: args[2] })
+    send({ type: 'thread.started', thread_id: resumeId })
     send({ type: 'turn.started' })
     send({
       type: 'item.completed',
@@ -358,16 +385,64 @@ process.stdin.on('end', () => {
         SPRAWL_DB_PATH: '/tmp/sprawl/state.db',
       },
     })
-    expect(isRecord(inv1) && inv1['args']).toEqual(
-      expect.arrayContaining(['exec', '--json', '--full-auto', '--model', 'gpt-5.3-codex', '-']),
-    )
+    expect(isRecord(inv1) && inv1['args']).toEqual([
+      'exec',
+      '--full-auto',
+      '--json',
+      '--skip-git-repo-check',
+      '--model',
+      'gpt-5.3-codex',
+      '-c',
+      'mcp_servers.sprawl.url="http://127.0.0.1:4777/mcp"',
+      '-',
+    ])
 
     expect(inv2).toMatchObject({
       prompt: 'Reduce allocations.',
     })
-    expect(isRecord(inv2) && inv2['args']).toEqual(
-      expect.arrayContaining(['exec', 'resume', 'thread-codex-900', '--json', '--full-auto', '-']),
+    expect(isRecord(inv2) && inv2['args']).toEqual([
+      'exec',
+      '--full-auto',
+      'resume',
+      'thread-codex-900',
+      '--json',
+      '--skip-git-repo-check',
+      '--model',
+      'gpt-5.3-codex',
+      '-c',
+      'mcp_servers.sprawl.url="http://127.0.0.1:4777/mcp"',
+      '-',
+    ])
+
+    // Verify sandbox: true also places --sandbox workspace-write before resume <id>.
+    const sandboxHandle = trackHandle(
+      await driver.start(createBaseOptions(ws, { sandbox: true, mcpEndpointUrl: '' }), {
+        name: 'codex-sandbox-test',
+        harness: 'codex',
+      }),
     )
+    const sandboxIter = sandboxHandle.events()[Symbol.asyncIterator]()
+    await collectUntil(sandboxIter, (event) => event.type === 'turn_complete')
+    await sandboxHandle.sendTurn('Sandboxed follow-up.')
+    const sandboxTurn2 = await collectUntil(sandboxIter, (event) => event.type === 'turn_complete')
+    expect(sandboxTurn2.find((e) => e.type === 'text')?.text).toBe(
+      'Applied optimization for: Sandboxed follow-up.',
+    )
+    await sandboxHandle.stop()
+
+    const allLines = (await readFile(logPath, 'utf8')).trim().split('\n')
+    expect(allLines).toHaveLength(4)
+    const inv4: unknown = JSON.parse(allLines[3] ?? '')
+    expect(isRecord(inv4) && inv4['args']).toEqual([
+      'exec',
+      '--sandbox',
+      'workspace-write',
+      'resume',
+      'thread-codex-900',
+      '--json',
+      '--skip-git-repo-check',
+      '-',
+    ])
   })
 
   it('rejects follow-up turn when previous turn never emitted thread_id', async () => {
@@ -488,6 +563,51 @@ setInterval(() => {}, 1000)
     await handle.stop()
     await new Promise((resolve) => setTimeout(resolve, 60))
     expect(() => process.kill(gcPid, 0)).toThrow()
+  })
+
+  it('reaps surviving grandchildren from an exit-0 turn before emitting turn_complete', async () => {
+    const dir = await makeTempDir('sprawl-codex-turn-gc-')
+    const pidFile = path.join(dir, 'turn-gc.pid')
+    const fakeCodex = await createFakeScript(
+      dir,
+      'fake-codex-turn-gc.mjs',
+      `#!${process.execPath}
+import { spawn } from 'node:child_process'
+import fs from 'node:fs'
+process.stdin.resume()
+process.stdin.on('end', () => {
+  const gc = spawn(
+    process.execPath,
+    ['-e', 'process.on("SIGTERM", () => {}); setInterval(() => {}, 1000)'],
+    { stdio: 'ignore' },
+  )
+  fs.writeFileSync(${JSON.stringify(pidFile)}, String(gc.pid))
+  process.stdout.write(JSON.stringify({ type: 'thread.started', thread_id: 'thread-gc-1' }) + '\\n')
+  process.stdout.write(JSON.stringify({ type: 'item.completed', item: { id: 'm1', type: 'agent_message', text: 'done with bg child' } }) + '\\n')
+  process.stdout.write(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 10, output_tokens: 5 } }) + '\\n')
+  process.exit(0)
+})
+`,
+    )
+
+    const driver = createCodexDriver({ command: fakeCodex })
+    const handle = trackHandle(
+      await driver.start(createBaseOptions(dir, { stopGraceMs: 120 }), {
+        name: 'codex-turn-gc',
+        harness: 'codex',
+      }),
+    )
+
+    const iterator = handle.events()[Symbol.asyncIterator]()
+    const turn1 = await collectUntil(iterator, (event) => event.type === 'turn_complete')
+    expect(turn1.find((e) => e.type === 'turn_complete')?.text).toBe('done with bg child')
+
+    // Even before handle.stop() is called, the grandchild spawned during the exit-0 turn must already be reaped.
+    const gcPid = Number.parseInt(await readFile(pidFile, 'utf8'), 10)
+    expect(Number.isFinite(gcPid)).toBe(true)
+    expect(() => process.kill(gcPid, 0)).toThrow()
+
+    await handle.stop()
   })
 
   it('serializes back-to-back sendTurn calls without overlapping child processes', async () => {

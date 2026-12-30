@@ -4,6 +4,7 @@ import {
   buildAgentEnv,
   formatErrorMessage,
   isRecord,
+  readFiniteNumber,
   writeJsonLine,
   type AgentSessionHandle,
   type AgentStartOptions,
@@ -17,6 +18,7 @@ import {
   attachNdjsonProcessSession,
   probeCliAvailability,
   spawnManagedProcess,
+  type ManagedProcess,
 } from '@/adapters/process'
 
 export interface ClaudeDriverOptions {
@@ -28,11 +30,8 @@ export interface ClaudeDriverOptions {
 export interface ClaudeEphemeralPaths {
   readonly ephemeralDir: string
   readonly mcpConfigPath?: string
+  readonly settingsPath?: string
   readonly ownedByDriver: boolean
-}
-
-function readFiniteNumber(value: unknown): number | undefined {
-  return typeof value === 'number' && Number.isFinite(value) ? value : undefined
 }
 
 export async function prepareClaudeEphemeralConfig(
@@ -54,9 +53,26 @@ export async function prepareClaudeEphemeralConfig(
     await writeFile(mcpConfigPath, `${JSON.stringify(mcpPayload, null, 2)}\n`, 'utf8')
   }
 
+  let settingsPath: string | undefined
+  if (options.sandbox) {
+    settingsPath = path.join(ephemeralDir, 'settings.json')
+    const settingsPayload = {
+      sandbox: {
+        enabled: true,
+        autoAllowBashIfSandboxed: true,
+      },
+      permissions: {
+        defaultMode: 'acceptEdits',
+        allow: ['Read', 'Edit', 'Write', 'MultiEdit', 'Glob', 'Grep', 'mcp__sprawl__*'],
+      },
+    }
+    await writeFile(settingsPath, `${JSON.stringify(settingsPayload, null, 2)}\n`, 'utf8')
+  }
+
   return {
     ephemeralDir,
     ...(mcpConfigPath !== undefined ? { mcpConfigPath } : {}),
+    ...(settingsPath !== undefined ? { settingsPath } : {}),
     ownedByDriver,
   }
 }
@@ -64,7 +80,7 @@ export async function prepareClaudeEphemeralConfig(
 export function buildClaudeArgs(
   options: AgentStartOptions,
   profile: HarnessProfile,
-  paths: Pick<ClaudeEphemeralPaths, 'mcpConfigPath'>,
+  paths: Pick<ClaudeEphemeralPaths, 'mcpConfigPath' | 'settingsPath'>,
 ): string[] {
   const args: string[] = [
     '-p',
@@ -93,7 +109,10 @@ export function buildClaudeArgs(
   }
 
   if (options.sandbox) {
-    args.push('--permission-mode', 'dontAsk')
+    if (paths.settingsPath !== undefined) {
+      args.push('--settings', paths.settingsPath)
+    }
+    args.push('--permission-mode', 'acceptEdits')
   } else {
     args.push('--dangerously-skip-permissions')
   }
@@ -441,13 +460,21 @@ export class ClaudeDriver implements CliDriver {
     const args = buildClaudeArgs(options, profile, paths)
     const env = buildAgentEnv(options)
 
-    const managed = spawnManagedProcess({
-      command,
-      args,
-      cwd: options.workspacePath,
-      env,
-      ...(options.stopGraceMs !== undefined ? { stopGraceMs: options.stopGraceMs } : {}),
-    })
+    let managed: ManagedProcess
+    try {
+      managed = spawnManagedProcess({
+        command,
+        args,
+        cwd: options.workspacePath,
+        env,
+        ...(options.stopGraceMs !== undefined ? { stopGraceMs: options.stopGraceMs } : {}),
+      })
+    } catch (error) {
+      if (paths.ownedByDriver) {
+        await rm(paths.ephemeralDir, { recursive: true, force: true }).catch(() => {})
+      }
+      throw error
+    }
 
     const parserState = createInitialClaudeParserState()
     const session = attachNdjsonProcessSession({

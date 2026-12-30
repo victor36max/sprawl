@@ -129,7 +129,7 @@ describe('claude argument & ephemeral config builders', () => {
     ])
   })
 
-  it('replaces --dangerously-skip-permissions with --permission-mode dontAsk when sandbox is true', () => {
+  it('passes ephemeral --settings and --permission-mode acceptEdits when sandbox is true', () => {
     const args = buildClaudeArgs(
       createBaseOptions('/tmp/ws', {
         sandbox: true,
@@ -139,26 +139,40 @@ describe('claude argument & ephemeral config builders', () => {
         name: 'claude-sandbox',
         harness: 'claude',
       },
-      {},
+      {
+        settingsPath: '/tmp/eph/settings.json',
+      },
     )
 
-    expect(args).toContain('--permission-mode')
-    expect(args).toContain('dontAsk')
+    expect(args).toEqual([
+      '-p',
+      '--input-format',
+      'stream-json',
+      '--output-format',
+      'stream-json',
+      '--verbose',
+      '--settings',
+      '/tmp/eph/settings.json',
+      '--permission-mode',
+      'acceptEdits',
+    ])
     expect(args).not.toContain('--dangerously-skip-permissions')
+    expect(args).not.toContain('dontAsk')
     expect(args).not.toContain('--mcp-config')
     expect(args).not.toContain('--append-system-prompt')
   })
 
-  it('writes ephemeral MCP config outside ~/.claude and workspacePath', async () => {
+  it('writes ephemeral MCP config outside ~/.claude and workspacePath without settings when sandbox is false', async () => {
     const root = await makeTempDir('sprawl-claude-cfg-')
     const workspace = path.join(root, 'workspace')
     const runDir = path.join(root, 'run')
-    const options = createBaseOptions(workspace, { runDir })
+    const options = createBaseOptions(workspace, { runDir, sandbox: false })
 
     const paths = await prepareClaudeEphemeralConfig(options)
     expect(paths.ownedByDriver).toBe(true)
     expect(paths.ephemeralDir.startsWith(path.join(runDir, 'ephemeral'))).toBe(true)
     expect(paths.mcpConfigPath).toBe(path.join(paths.ephemeralDir, 'mcp-config.json'))
+    expect(paths.settingsPath).toBeUndefined()
 
     const mcpConfig: unknown = JSON.parse(await readFile(paths.mcpConfigPath ?? '', 'utf8'))
     expect(mcpConfig).toEqual({
@@ -171,6 +185,32 @@ describe('claude argument & ephemeral config builders', () => {
     })
 
     await expect(access(path.join(workspace, '.mcp.json'))).rejects.toThrow()
+    await expect(access(path.join(workspace, '.claude'))).rejects.toThrow()
+  })
+
+  it('writes ephemeral sandbox settings.json inside ephemeralDir when sandbox is true', async () => {
+    const root = await makeTempDir('sprawl-claude-sandbox-cfg-')
+    const workspace = path.join(root, 'workspace')
+    const runDir = path.join(root, 'run')
+    const options = createBaseOptions(workspace, { runDir, sandbox: true })
+
+    const paths = await prepareClaudeEphemeralConfig(options)
+    expect(paths.ownedByDriver).toBe(true)
+    expect(paths.settingsPath).toBe(path.join(paths.ephemeralDir, 'settings.json'))
+
+    const settings: unknown = JSON.parse(await readFile(paths.settingsPath ?? '', 'utf8'))
+    expect(settings).toEqual({
+      sandbox: {
+        enabled: true,
+        autoAllowBashIfSandboxed: true,
+      },
+      permissions: {
+        defaultMode: 'acceptEdits',
+        allow: ['Read', 'Edit', 'Write', 'MultiEdit', 'Glob', 'Grep', 'mcp__sprawl__*'],
+      },
+    })
+
+    await expect(access(path.join(workspace, '.claude'))).rejects.toThrow()
   })
 
   it('formats user turn payload using stream-json user message schema', () => {
@@ -544,5 +584,101 @@ setInterval(() => {}, 1000)
     await handle.stop()
     await new Promise((resolve) => setTimeout(resolve, 60))
     expect(() => process.kill(gcPid, 0)).toThrow()
+  })
+
+  it('passes ephemeral --settings with sandbox enabled in sandbox mode and cleans it up on stop()', async () => {
+    const dir = await makeTempDir('sprawl-claude-sandbox-run-')
+    const ws = path.join(dir, 'ws')
+    const capturePath = path.join(dir, 'sandbox-capture.json')
+    await mkdir(ws, { recursive: true })
+
+    const fakeClaude = await createFakeScript(
+      dir,
+      'fake-claude-sandbox.mjs',
+      `#!${process.execPath}
+import fs from 'node:fs'
+import path from 'node:path'
+
+const args = process.argv.slice(2)
+const settingsIdx = args.indexOf('--settings')
+const settingsPath = settingsIdx !== -1 ? args[settingsIdx + 1] : null
+const mcpIdx = args.indexOf('--mcp-config')
+const mcpConfigPath = mcpIdx !== -1 ? args[mcpIdx + 1] : null
+
+const capture = {
+  args,
+  settingsPath,
+  ephemeralDir: settingsPath ? path.dirname(settingsPath) : null,
+  settings: settingsPath ? JSON.parse(fs.readFileSync(settingsPath, 'utf8')) : null,
+  mcpConfig: mcpConfigPath ? JSON.parse(fs.readFileSync(mcpConfigPath, 'utf8')) : null,
+}
+fs.writeFileSync(${JSON.stringify(capturePath)}, JSON.stringify(capture, null, 2))
+
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n')
+send({ type: 'system', subtype: 'init', session_id: 'claude-sandbox-sess' })
+process.stdin.setEncoding('utf8')
+process.stdin.on('data', (chunk) => {
+  if (chunk.includes('\\n')) {
+    send({
+      type: 'result',
+      subtype: 'success',
+      is_error: false,
+      session_id: 'claude-sandbox-sess',
+      result: 'Sandboxed turn ok',
+    })
+  }
+})
+process.stdin.on('end', () => process.exit(0))
+`,
+    )
+
+    const driver = createClaudeDriver({ command: fakeClaude })
+    const handle = trackHandle(
+      await driver.start(createBaseOptions(ws, { sandbox: true }), {
+        name: 'claude-sandbox-live',
+        harness: 'claude',
+      }),
+    )
+
+    const iterator = handle.events()[Symbol.asyncIterator]()
+    const turnEvents = await collectUntil(iterator, (event) => event.type === 'turn_complete')
+    expect(turnEvents.find((e) => e.type === 'turn_complete')?.text).toBe('Sandboxed turn ok')
+
+    await handle.stop()
+
+    const captured: unknown = JSON.parse(await readFile(capturePath, 'utf8'))
+    expect(captured).toMatchObject({
+      settings: {
+        sandbox: {
+          enabled: true,
+          autoAllowBashIfSandboxed: true,
+        },
+        permissions: {
+          defaultMode: 'acceptEdits',
+          allow: ['Read', 'Edit', 'Write', 'MultiEdit', 'Glob', 'Grep', 'mcp__sprawl__*'],
+        },
+      },
+      mcpConfig: {
+        mcpServers: {
+          sprawl: { type: 'http', url: 'http://127.0.0.1:4666/mcp' },
+        },
+      },
+    })
+    expect(isRecord(captured)).toBe(true)
+    if (isRecord(captured)) {
+      const args = captured['args']
+      expect(args).toEqual(
+        expect.arrayContaining(['--settings', '--permission-mode', 'acceptEdits']),
+      )
+      expect(args).not.toContain('--dangerously-skip-permissions')
+      expect(args).not.toContain('dontAsk')
+
+      if (typeof captured['settingsPath'] === 'string') {
+        await expect(access(captured['settingsPath'])).rejects.toThrow()
+      }
+      if (typeof captured['ephemeralDir'] === 'string') {
+        await expect(access(captured['ephemeralDir'])).rejects.toThrow()
+      }
+    }
   })
 })

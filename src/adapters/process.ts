@@ -566,6 +566,10 @@ export function attachNdjsonProcessSession(
       processLine(line)
     }
 
+    if (managed.pid !== undefined && isProcessGroupAlive(managed.pid)) {
+      await managed.stop('SIGTERM')
+    }
+
     if (info.spawnError !== undefined) {
       emit({
         type: 'error',

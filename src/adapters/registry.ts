@@ -114,7 +114,7 @@ export function buildAutoDetectedProfiles(
   return probed
     .filter((entry) => entry.result.available)
     .map((entry) => ({
-      name: `${entry.kind}-default`,
+      name: entry.kind,
       harness: entry.kind,
     }))
 }

@@ -4,6 +4,7 @@ import {
   buildAgentEnv,
   formatErrorMessage,
   isRecord,
+  readFiniteNumber,
   writeJsonLine,
   type AgentSessionHandle,
   type AgentStartOptions,
@@ -31,10 +32,6 @@ export interface AgyEphemeralPaths {
   readonly mcpConfigPath?: string
   readonly systemRulePath?: string
   readonly ownedByDriver: boolean
-}
-
-function readFiniteNumber(value: unknown): number | undefined {
-  return typeof value === 'number' && Number.isFinite(value) ? value : undefined
 }
 
 export async function prepareAgyEphemeralConfig(

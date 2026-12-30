@@ -7,7 +7,9 @@ import {
   getErrorCode,
   isRecord,
   NdjsonLineSplitter,
+  readFiniteNumber,
   writeJsonLine,
+  writeTextAndCloseStdin,
   type AgentStartOptions,
 } from '@/adapters/driver'
 
@@ -67,6 +69,11 @@ describe('isRecord', () => {
     expect(formatErrorMessage('plain')).toBe('plain')
     expect(getErrorCode({ code: 'ESRCH' })).toBe('ESRCH')
     expect(getErrorCode('no-code')).toBeUndefined()
+    expect(readFiniteNumber(42)).toBe(42)
+    expect(readFiniteNumber(0)).toBe(0)
+    expect(readFiniteNumber(Number.NaN)).toBeUndefined()
+    expect(readFiniteNumber(Number.POSITIVE_INFINITY)).toBeUndefined()
+    expect(readFiniteNumber('42')).toBeUndefined()
   })
 })
 
@@ -185,5 +192,36 @@ describe('writeJsonLine', () => {
     }, 10)
 
     await expect(writePromise).rejects.toThrow('stdin closed')
+  })
+})
+
+describe('writeTextAndCloseStdin', () => {
+  it('writes UTF-8 text and closes the writable stream', async () => {
+    const chunks: string[] = []
+    const sink = new Writable({
+      write(chunk: Buffer, _encoding, callback) {
+        chunks.push(chunk.toString('utf8'))
+        callback()
+      },
+    })
+
+    await writeTextAndCloseStdin(sink, 'hello world', 'codex')
+    expect(chunks.join('')).toBe('hello world')
+    expect(sink.writableEnded).toBe(true)
+  })
+
+  it('rejects when stream is already closed or emits a write error', async () => {
+    const closed = new PassThrough()
+    closed.end()
+    await expect(writeTextAndCloseStdin(closed, 'nope', 'codex')).rejects.toThrow(
+      'codex stdin is closed',
+    )
+
+    const failing = new Writable({
+      write(_chunk, _encoding, callback) {
+        callback(new Error('epipe failure'))
+      },
+    })
+    await expect(writeTextAndCloseStdin(failing, 'nope', 'shell')).rejects.toThrow('epipe failure')
   })
 })

@@ -2,7 +2,11 @@ import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import type { CliDriver } from '@/adapters/driver'
+import { buildAgyArgs } from '@/adapters/agy'
+import { buildClaudeArgs } from '@/adapters/claude'
+import { buildCodexArgs } from '@/adapters/codex'
+import type { AgentStartOptions, CliDriver } from '@/adapters/driver'
+import { buildPiArgs } from '@/adapters/pi'
 import {
   ALL_HARNESS_KINDS,
   AUTO_DETECT_HARNESS_KINDS,
@@ -11,6 +15,12 @@ import {
   createDriverRegistry,
   probeAvailableDrivers,
 } from '@/adapters/registry'
+import { buildShellEnv } from '@/adapters/shell'
+import { resolveHarnessPool } from '@/config/pool'
+import {
+  normalizeHarnessProfile,
+  type HarnessProfile as ConfigHarnessProfile,
+} from '@/config/schema'
 
 const tempDirs: string[] = []
 
@@ -91,9 +101,16 @@ describe('driver registry factory & PATH auto-detection', () => {
 
     const profiles = await registry.detectAvailableProfiles()
     expect(profiles).toEqual([
-      { name: 'claude-default', harness: 'claude' },
-      { name: 'codex-default', harness: 'codex' },
+      { name: 'claude', harness: 'claude' },
+      { name: 'codex', harness: 'codex' },
     ])
+
+    // Auto-detected profile names must align with src/config/pool.ts built-in names.
+    const resolvedPool = resolveHarnessPool({
+      profiles: {},
+      detectAvailable: () => ['claude', 'codex'],
+    })
+    expect(profiles).toEqual(resolvedPool.profiles)
   })
 
   it('allows overriding registered drivers and building profiles from probed availability', async () => {
@@ -115,9 +132,45 @@ describe('driver registry factory & PATH auto-detection', () => {
     expect(shellProbed).toEqual([
       { kind: 'shell', result: { available: true, version: 'custom-1.0' } },
     ])
-    expect(buildAutoDetectedProfiles(shellProbed)).toEqual([
-      { name: 'shell-default', harness: 'shell' },
-    ])
+    expect(buildAutoDetectedProfiles(shellProbed)).toEqual([{ name: 'shell', harness: 'shell' }])
+  })
+
+  it('accepts readonly HarnessProfile instances from src/config/schema.ts under strict TypeScript', () => {
+    const configProfile: ConfigHarnessProfile = normalizeHarnessProfile('codex-strict', {
+      harness: 'codex',
+      model: 'gpt-5.3-codex',
+      effort: 'high',
+      extraArgs: ['--color', 'never'],
+    })
+
+    const baseOptions: AgentStartOptions = {
+      agentId: 'agent-1',
+      runId: 'run-1',
+      workspacePath: '/tmp/ws',
+      systemPrompt: 'sys',
+      initialPrompt: 'hi',
+      mcpEndpointUrl: 'http://127.0.0.1:4555/mcp',
+      env: {},
+      sandbox: false,
+    }
+
+    const registry = createDriverRegistry()
+    expect(registry.resolve(configProfile).kind).toBe('codex')
+    expect(buildCodexArgs(baseOptions, configProfile)).toContain('--color')
+    expect(buildClaudeArgs(baseOptions, configProfile, {})).toContain('--color')
+    expect(
+      buildAgyArgs(baseOptions, configProfile, {
+        ephemeralDir: '/tmp/eph',
+        settingsPath: '/tmp/eph/settings.json',
+      }),
+    ).toContain('--color')
+    expect(
+      buildPiArgs(baseOptions, configProfile, {
+        sessionDir: '/tmp/sess',
+        sessionId: 'sess-1',
+      }),
+    ).toContain('--color')
+    expect(buildShellEnv(baseOptions, configProfile, 1)['SPRAWL_MODEL']).toBe('gpt-5.3-codex')
   })
 
   it('creates all 5 default drivers via createDefaultDrivers and probes concurrently', async () => {

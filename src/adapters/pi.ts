@@ -4,6 +4,7 @@ import {
   buildAgentEnv,
   formatErrorMessage,
   isRecord,
+  readFiniteNumber,
   writeJsonLine,
   type AgentSessionHandle,
   type AgentStartOptions,
@@ -34,10 +35,6 @@ export interface PiSessionPaths {
 }
 
 const DIALOG_UI_METHODS = new Set(['select', 'confirm', 'input', 'editor'])
-
-function readFiniteNumber(value: unknown): number | undefined {
-  return typeof value === 'number' && Number.isFinite(value) ? value : undefined
-}
 
 /**
  * Pi session IDs must accept only `[A-Za-z0-9._-]` and start/end with `[A-Za-z0-9]`.
