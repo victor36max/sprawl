@@ -236,4 +236,25 @@ describe('SettingsOverlayComponent', () => {
     expect(subPlain).toContain('Max concurrent slots')
     expect(subPlain).toContain('[Enter] Apply')
   })
+
+  it('caps statusNotice prose wrapping to PROSE_MAX_MEASURE (72 cols) at wide widths', () => {
+    const theme = createExposureTheme({ color: 'none' })
+    const longPath =
+      '/Users/builder/workspace/very-deeply-nested-project/organization/sprawl-runtime/.sprawl/config.json'
+    const overlay = new SettingsOverlayComponent(createState(), theme, {
+      onSaveDefaults: () => longPath,
+      onClose: () => {},
+    })
+    overlay.focused = true
+    overlay.handleInput('\u0013') // Ctrl+S -> statusNotice > 100 chars
+
+    const wideLines = overlay.render(120)
+    const noticeRows = wideLines
+      .map((line) => line.replace(/^│\s?|\s?│$/g, '').trimEnd())
+      .filter((content) => content.includes('Saved defaults') || content.includes('.sprawl/config'))
+    expect(noticeRows.length).toBeGreaterThanOrEqual(2)
+    for (const row of noticeRows) {
+      expect(visibleWidth(row)).toBeLessThanOrEqual(72)
+    }
+  })
 })

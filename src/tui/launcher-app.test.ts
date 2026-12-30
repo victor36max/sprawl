@@ -5,6 +5,13 @@ import { ExposureLauncherTui } from './launcher-app'
 import { createLauncherDraft, type LauncherAction, type RecentRunItem } from './launcher-types'
 import { VirtualTerminal } from './virtual-terminal'
 
+function sendSgrClick(term: VirtualTerminal, x: number, y: number): void {
+  const col = String(x + 1)
+  const row = String(y + 1)
+  term.sendInput(`\u001b[<0;${col};${row}M`)
+  term.sendInput(`\u001b[<0;${col};${row}m`)
+}
+
 function hasColorOrStyleSgr(line: string): boolean {
   const esc = String.fromCharCode(27)
   const parts = line.split(`${esc}[`)
@@ -329,5 +336,83 @@ describe('ExposureLauncherTui', () => {
     expect(emptyRecentRail).not.toContain('Resume')
 
     launcher.stop()
+  })
+
+  it('keeps keyboard focus anchored on inputRouter across SGR mouse clicks on settings, tabs, prompt, and recent runs', async () => {
+    // 1. Click settings pane -> Alt+2, Alt+1, PageDown/PageUp, and clicking tab [2] -> Enter resumes instead of launching
+    const term1 = new VirtualTerminal({ columns: 140, rows: 34 })
+    const launcher1 = new ExposureLauncherTui({
+      draft: makeDraft(),
+      recentRuns: RECENT_RUNS,
+      workspaceLabel: 'sprawl',
+      workspaceMode: 'repo',
+      terminal: term1,
+      themeOptions: { color: 'truecolor' },
+      onSaveDefaults: () => '/tmp/.sprawl/config.json',
+    })
+    const run1 = launcher1.run()
+    launcher1.configurator.setPromptText('Ready prompt text')
+    launcher1.tui.renderNow()
+
+    // Click settings column (x=70, y=5 -> Branch factor row)
+    sendSgrClick(term1, 70, 5)
+    launcher1.tui.renderNow()
+    expect(launcher1.configurator.getFocusZone()).toBe('settings')
+    // Clicking settings row opened Branch factor submenu; clicking prompt column (x=10, y=5) must dismiss submenu cleanly
+    expect(launcher1.configurator.hasActiveSubmenu()).toBe(true)
+    sendSgrClick(term1, 10, 5)
+    launcher1.tui.renderNow()
+    expect(launcher1.configurator.getFocusZone()).toBe('prompt')
+    expect(launcher1.configurator.hasActiveSubmenu()).toBe(false)
+
+    // Tab still switches back to settings (no ghost-submenu trap)
+    term1.sendInput('\t')
+    launcher1.tui.renderNow()
+    expect(launcher1.configurator.getFocusZone()).toBe('settings')
+
+    // Click settings header/body (x=70, y=3) so settings receives a mouse press without opening a submenu
+    sendSgrClick(term1, 70, 3)
+    launcher1.tui.renderNow()
+    expect(launcher1.configurator.getFocusZone()).toBe('settings')
+
+    // Alt+2 and Alt+1 still work after clicking settings!
+    term1.sendInput('\u001b2')
+    launcher1.tui.renderNow()
+    expect(launcher1.getActiveTab()).toBe('recent-runs')
+    term1.sendInput('\u001b1')
+    launcher1.tui.renderNow()
+    expect(launcher1.getActiveTab()).toBe('new-run')
+
+    // Click settings again, then click the [2] Recent Runs tab (row 1, col ~18) and press Enter -> MUST resume, NOT launch!
+    sendSgrClick(term1, 70, 3)
+    launcher1.tui.renderNow()
+    sendSgrClick(term1, 18, 1)
+    launcher1.tui.renderNow()
+    expect(launcher1.getActiveTab()).toBe('recent-runs')
+    term1.sendInput('\r')
+    expect(await run1).toEqual({ kind: 'resume', runId: 'run-20261230-alpha' })
+
+    // 2. Click settings pane -> 'q' still quits cleanly; click Recent Runs row press -> '1' and 'q' still work
+    const term2 = new VirtualTerminal({ columns: 140, rows: 34 })
+    const launcher2 = new ExposureLauncherTui({
+      draft: makeDraft(),
+      recentRuns: RECENT_RUNS,
+      workspaceLabel: 'sprawl',
+      workspaceMode: 'repo',
+      terminal: term2,
+      themeOptions: { color: 'none' },
+      onSaveDefaults: () => {},
+    })
+    const run2 = launcher2.run()
+    sendSgrClick(term2, 70, 3) // click settings
+    launcher2.tui.renderNow()
+    term2.sendInput('2') // switch to recent runs via '2'
+    launcher2.tui.renderNow()
+    expect(launcher2.getActiveTab()).toBe('recent-runs')
+    // Press (without release/click activation) on run row 0 (screen y=5) must select without stealing focus
+    term2.sendInput('\u001b[<0;10;6M')
+    launcher2.tui.renderNow()
+    term2.sendInput('q')
+    expect(await run2).toEqual({ kind: 'quit' })
   })
 })

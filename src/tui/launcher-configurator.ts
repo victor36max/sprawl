@@ -81,6 +81,14 @@ function formatPoolValue(activePool: readonly string[]): string {
   return `${activePool.slice(0, 2).join(', ')} +${String(activePool.length - 2)}`
 }
 
+function stripMouseFocus(result: TuiMouseEventResult | undefined): TuiMouseEventResult | undefined {
+  if (!result) {
+    return undefined
+  }
+  const { focus, ...rest } = result
+  return focus ? { ...rest, handled: true } : rest
+}
+
 export class RunConfiguratorPane implements Component, Focusable {
   readonly capturesViewportInput = true
   private readonly theme: ExposureTheme
@@ -157,6 +165,9 @@ export class RunConfiguratorPane implements Component, Focusable {
   }
 
   setFocusZone(zone: ConfiguratorFocusZone): void {
+    if (zone === 'prompt' && this.activeSubmenu !== undefined) {
+      this.dismissActiveSubmenu()
+    }
     if (this.focusZone === zone) {
       return
     }
@@ -165,6 +176,14 @@ export class RunConfiguratorPane implements Component, Focusable {
     this.invalidate()
     this.callbacks.onFocusZoneChanged?.(zone)
     this.callbacks.onStateChanged?.()
+  }
+
+  private dismissActiveSubmenu(): void {
+    let guard = 0
+    while (this.activeSubmenu !== undefined && guard < 3) {
+      this.activeSubmenu.handleInput?.('\u001b')
+      guard += 1
+    }
   }
 
   isTextInputActive(): boolean {
@@ -651,77 +670,88 @@ export class RunConfiguratorPane implements Component, Focusable {
     this.invalidate()
   }
 
+  private dispatchPromptMouse(
+    event: TuiMouseEvent,
+    localX: number,
+    localY: number,
+    columnWidth: number,
+  ): TuiMouseEventResult | undefined {
+    if (event.type === 'press' && event.button === 'left') {
+      this.setFocusZone('prompt')
+    }
+    if (localY >= 1) {
+      const res = this.promptEditor.handleMouse?.({
+        ...event,
+        x: localX,
+        y: localY - 1,
+        width: columnWidth,
+      })
+      if (res) {
+        this.invalidate()
+        return stripMouseFocus(res)
+      }
+    }
+    return event.type === 'press' && event.button === 'left'
+      ? { handled: true, render: true }
+      : undefined
+  }
+
+  private dispatchSettingsMouse(
+    event: TuiMouseEvent,
+    localX: number,
+    localY: number,
+    columnWidth: number,
+  ): TuiMouseEventResult | undefined {
+    if (event.type === 'press' && event.button === 'left') {
+      this.setFocusZone('settings')
+    }
+    if (localY >= 2) {
+      const res = this.settingsList.handleMouse?.({
+        ...event,
+        x: localX,
+        y: localY - 2,
+        width: columnWidth,
+      })
+      if (res) {
+        this.invalidate()
+        return stripMouseFocus(res)
+      }
+    }
+    return event.type === 'press' && event.button === 'left'
+      ? { handled: true, render: true }
+      : undefined
+  }
+
   handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
-    const isWide = resolveViewportBreakpoint(this.lastRenderedWidth || event.width) === 'wide'
+    const containerWidth = this.lastRenderedWidth || event.width
+    const isWide = resolveViewportBreakpoint(containerWidth) === 'wide'
     if (isWide && this.lastWideLeftWidth > 0) {
       if (event.x < this.lastWideLeftWidth) {
-        if (event.type === 'press' && event.button === 'left') {
-          this.setFocusZone('prompt')
-        }
-        if (event.y >= 1) {
-          const res = this.promptEditor.handleMouse?.({ ...event, y: event.y - 1 })
-          if (res) {
-            this.invalidate()
-            return res
-          }
-        }
-        return event.type === 'press' && event.button === 'left'
-          ? { handled: true, focus: true, render: true }
-          : undefined
+        return this.dispatchPromptMouse(event, event.x, event.y, this.lastWideLeftWidth)
       }
       if (event.x > this.lastWideLeftWidth) {
-        if (event.type === 'press' && event.button === 'left') {
-          this.setFocusZone('settings')
-        }
-        if (event.y >= 2) {
-          const res = this.settingsList.handleMouse?.({
-            ...event,
-            x: event.x - this.lastWideLeftWidth - 1,
-            y: event.y - 2,
-          })
-          if (res) {
-            this.invalidate()
-            return res
-          }
-        }
-        return event.type === 'press' && event.button === 'left'
-          ? { handled: true, focus: true, render: true }
-          : undefined
+        const rightWidth = Math.max(1, containerWidth - this.lastWideLeftWidth - 1)
+        return this.dispatchSettingsMouse(
+          event,
+          event.x - this.lastWideLeftWidth - 1,
+          event.y,
+          rightWidth,
+        )
       }
       return undefined
     }
 
     // Stacked (medium / narrow) layout
     if (this.lastStackedSettingsStartRow > 0 && event.y >= this.lastStackedSettingsStartRow) {
-      if (event.type === 'press' && event.button === 'left') {
-        this.setFocusZone('settings')
-      }
-      const settingsLocalY = event.y - this.lastStackedSettingsStartRow - 2
-      if (settingsLocalY >= 0) {
-        const res = this.settingsList.handleMouse?.({ ...event, y: settingsLocalY })
-        if (res) {
-          this.invalidate()
-          return res
-        }
-      }
-      return event.type === 'press' && event.button === 'left'
-        ? { handled: true, focus: true, render: true }
-        : undefined
+      return this.dispatchSettingsMouse(
+        event,
+        event.x,
+        event.y - this.lastStackedSettingsStartRow,
+        containerWidth,
+      )
     }
 
-    if (event.type === 'press' && event.button === 'left') {
-      this.setFocusZone('prompt')
-    }
-    if (event.y >= 1) {
-      const res = this.promptEditor.handleMouse?.({ ...event, y: event.y - 1 })
-      if (res) {
-        this.invalidate()
-        return res
-      }
-    }
-    return event.type === 'press' && event.button === 'left'
-      ? { handled: true, focus: true, render: true }
-      : undefined
+    return this.dispatchPromptMouse(event, event.x, event.y, containerWidth)
   }
 
   invalidate(): void {

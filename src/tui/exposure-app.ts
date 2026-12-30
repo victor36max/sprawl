@@ -789,6 +789,15 @@ export class ExposureRecordTui {
     }
   }
 
+  private cycleInspectorTab(direction: 1 | -1): void {
+    const tabs: readonly InspectorTab[] = ['channel', 'findings', 'dead-ends', 'stream']
+    const next = (tabs.indexOf(this.activeTab) + direction + tabs.length) % tabs.length
+    const tab = tabs[next]
+    if (tab) {
+      this.selectPane(tab)
+    }
+  }
+
   private handleNavigationInput(data: string): void {
     if (matchesKey(data, Key.down) || matchesKey(data, 'j')) {
       this.moveSelection(1)
@@ -802,12 +811,7 @@ export class ExposureRecordTui {
       if (this.terminal.columns < MEDIUM_BREAKPOINT) {
         this.cycleNarrowPane(1)
       } else {
-        const tabs: readonly InspectorTab[] = ['channel', 'findings', 'dead-ends', 'stream']
-        const next = (tabs.indexOf(this.activeTab) + 1) % tabs.length
-        const tab = tabs[next]
-        if (tab) {
-          this.selectPane(tab)
-        }
+        this.cycleInspectorTab(1)
       }
       return
     }
@@ -815,12 +819,7 @@ export class ExposureRecordTui {
       if (this.terminal.columns < MEDIUM_BREAKPOINT) {
         this.cycleNarrowPane(-1)
       } else {
-        const tabs: readonly InspectorTab[] = ['channel', 'findings', 'dead-ends', 'stream']
-        const prev = (tabs.indexOf(this.activeTab) - 1 + tabs.length) % tabs.length
-        const tab = tabs[prev]
-        if (tab) {
-          this.selectPane(tab)
-        }
+        this.cycleInspectorTab(-1)
       }
       return
     }

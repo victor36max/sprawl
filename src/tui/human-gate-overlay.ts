@@ -149,6 +149,37 @@ export class HumanGateOverlayComponent implements Component {
     this.summaryMarkdown.invalidate()
   }
 
+  private buildActionsLine(innerWidth: number, canTogglePromo: boolean, promoTag: string): string {
+    const { theme } = this
+    const acceptFull = `${theme.hotkey('a', true)} ${theme.style('Accept & Promote', 'Z10', undefined, { bold: true })}`
+    const acceptCompact = `${theme.hotkey('a', true)} ${theme.style('Accept', 'Z10', undefined, { bold: true })}`
+    const steer = `${theme.hotkey('s', true)} ${theme.style('Steer', 'Z9')}`
+    const expand = `${theme.hotkey('e', true)} ${theme.style('Expand', 'Z9')}`
+    const back = theme.style('[Esc] Back', 'Z8')
+
+    const candidates: string[] = []
+    if (canTogglePromo) {
+      const promoFull = `${theme.hotkey('b', true)} ${theme.style(`Mode:${promoTag}`, 'Z9')}`
+      const promoCompact = `${theme.hotkey('b', true)} ${theme.style(promoTag, 'Z9')}`
+      candidates.push(
+        [acceptFull, steer, expand, promoFull, back].join('  '),
+        [acceptFull, steer, expand, promoCompact, back].join('  '),
+        [acceptCompact, steer, expand, promoCompact, back].join('  '),
+      )
+    }
+    candidates.push(
+      [acceptFull, steer, expand, back].join('  '),
+      [acceptCompact, steer, expand, back].join('  '),
+    )
+
+    for (const candidate of candidates) {
+      if (visibleWidth(candidate) <= innerWidth) {
+        return candidate
+      }
+    }
+    return candidates[candidates.length - 1] ?? ''
+  }
+
   render(width: number): readonly string[] {
     const safeWidth = Math.max(1, Math.floor(width))
     const rawMaxHeight = this.getMaxHeight?.()
@@ -256,45 +287,7 @@ export class HumanGateOverlayComponent implements Component {
 
     const canTogglePromo = this.mode === 'repo' && proposal.diffStats !== undefined
     const promoTag = this.promotionMode === 'branch' ? 'branch' : 'patch'
-    const promoFooterPart = canTogglePromo
-      ? `${theme.hotkey('b', true)} ${theme.style(`Mode:${promoTag}`, 'Z9')}`
-      : ''
-
-    const fullActionsParts = [
-      `${theme.hotkey('a', true)} ${theme.style('Accept & Promote', 'Z10', undefined, { bold: true })}`,
-      `${theme.hotkey('s', true)} ${theme.style('Steer', 'Z9')}`,
-      `${theme.hotkey('e', true)} ${theme.style('Expand', 'Z9')}`,
-      ...(promoFooterPart.length > 0 ? [promoFooterPart] : []),
-      theme.style('[Esc] Back', 'Z8'),
-    ]
-    const fullActionsWithPromo = fullActionsParts.join('  ')
-    const fullActionsLine = [
-      `${theme.hotkey('a', true)} ${theme.style('Accept & Promote', 'Z10', undefined, { bold: true })}`,
-      `${theme.hotkey('s', true)} ${theme.style('Steer', 'Z9')}`,
-      `${theme.hotkey('e', true)} ${theme.style('Expand', 'Z9')}`,
-      theme.style('[Esc] Back', 'Z8'),
-    ].join('  ')
-    const compactActionsWithPromo = [
-      `${theme.hotkey('a', true)} ${theme.style('Accept', 'Z10', undefined, { bold: true })}`,
-      `${theme.hotkey('s', true)} ${theme.style('Steer', 'Z9')}`,
-      `${theme.hotkey('e', true)} ${theme.style('Expand', 'Z9')}`,
-      ...(canTogglePromo ? [`${theme.hotkey('b', true)} ${theme.style(promoTag, 'Z9')}`] : []),
-      theme.style('[Esc] Back', 'Z8'),
-    ].join('  ')
-    const compactActionsLine = [
-      `${theme.hotkey('a', true)} ${theme.style('Accept', 'Z10', undefined, { bold: true })}`,
-      `${theme.hotkey('s', true)} ${theme.style('Steer', 'Z9')}`,
-      `${theme.hotkey('e', true)} ${theme.style('Expand', 'Z9')}`,
-      theme.style('[Esc] Back', 'Z8'),
-    ].join('  ')
-    const actionsLine =
-      visibleWidth(fullActionsWithPromo) <= innerWidth
-        ? fullActionsWithPromo
-        : visibleWidth(fullActionsLine) <= innerWidth
-          ? fullActionsLine
-          : visibleWidth(compactActionsWithPromo) <= innerWidth
-            ? compactActionsWithPromo
-            : compactActionsLine
+    const actionsLine = this.buildActionsLine(innerWidth, canTogglePromo, promoTag)
     const actionsRow = frameRow(actionsLine)
 
     const headerLines = framed ? [frameTop, headerRow, dividerRow] : [headerRow]

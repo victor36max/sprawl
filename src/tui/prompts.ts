@@ -1,4 +1,11 @@
-import { type Component, type Focusable, Input, Key, matchesKey } from '@earendil-works/pi-tui'
+import {
+  type Component,
+  type Focusable,
+  Input,
+  Key,
+  matchesKey,
+  visibleWidth,
+} from '@earendil-works/pi-tui'
 import type { ExposureTheme } from './theme'
 import {
   type AgentNodeView,
@@ -337,15 +344,20 @@ export class BottomActionRailComponent implements Component {
     const verb = (key: string, label: string, enabled: boolean): string =>
       `${theme.hotkey(key, enabled)} ${theme.style(label, enabled ? 'Z9' : 'Z7')}`
 
-    const verbs = [
+    const verbList = [
       verb('s', 'Steer', steerEnabled),
       verb('p', 'Prune', pruneEnabled),
       verb('x', 'Expand', expandEnabled),
       verb('a', acceptLabel, acceptEnabled),
       verb('c', 'Config', configEnabled),
-    ].join(sep)
+    ]
+    const verbs = verbList.join(sep)
 
     const shortRunId = state.runId.length > 14 ? `${state.runId.slice(0, 13)}…` : state.runId
+    const shortPauseRight = `${theme.style('q', 'Z10', undefined, { bold: true })} ${theme.style('Pause', 'Z8')} `
+    const idPauseRight = `${theme.style('q', 'Z10', undefined, { bold: true })} ${theme.style(`Pause (${shortRunId})`, 'Z8')} `
+    const resumePauseRight = `${theme.style('q', 'Z10', undefined, { bold: true })} ${theme.style(`Pause (sprawl resume ${shortRunId})`, 'Z8')} `
+
     if (breakpoint === 'narrow') {
       const narrowVerbs = [
         verb('s', 'Steer', steerEnabled),
@@ -356,14 +368,24 @@ export class BottomActionRailComponent implements Component {
       ].join(' ')
       const nav = theme.style('0-4', 'Z10', undefined, { bold: true })
       left = ` ${nav} ${narrowVerbs}`
-      right = `${theme.style('q', 'Z10', undefined, { bold: true })} ${theme.style('Pause', 'Z8')} `
+      right = shortPauseRight
     } else if (breakpoint === 'medium') {
       const nav = [
         `${theme.style('j/k', 'Z10', undefined, { bold: true })} ${theme.style('Sel', 'Z8')}`,
         `${theme.style('1-4', 'Z10', undefined, { bold: true })} ${theme.style('Tab', 'Z8')}`,
       ].join(sep)
-      left = ` ${nav}${sep}${verbs}`
-      right = `${theme.style('q', 'Z10', undefined, { bold: true })} ${theme.style(`Pause (${shortRunId})`, 'Z8')} `
+      const fullMediumLeft = ` ${nav}${sep}${verbs}`
+      if (visibleWidth(fullMediumLeft) + 1 + visibleWidth(idPauseRight) <= safeWidth) {
+        left = fullMediumLeft
+        right = idPauseRight
+      } else if (visibleWidth(fullMediumLeft) + 1 + visibleWidth(shortPauseRight) <= safeWidth) {
+        left = fullMediumLeft
+        right = shortPauseRight
+      } else {
+        const compactNav = `${theme.style('j/k', 'Z10', undefined, { bold: true })}${theme.style('·', 'Z6')}${theme.style('1-4', 'Z10', undefined, { bold: true })}`
+        left = ` ${compactNav}  ${verbList.join('  ')}`
+        right = shortPauseRight
+      }
     } else {
       const nav = [
         `${theme.style('j/k', 'Z10', undefined, { bold: true })} ${theme.style('Select', 'Z8')}`,
@@ -371,9 +393,13 @@ export class BottomActionRailComponent implements Component {
         `${theme.style('^⇧F', 'Z10', undefined, { bold: true })} ${theme.style('Search', 'Z8')}`,
       ].join(sep)
       left = ` ${nav}${sep}${verbs}`
-      const pauseLabel =
-        safeWidth >= 126 ? `Pause (sprawl resume ${shortRunId})` : `Pause (${shortRunId})`
-      right = `${theme.style('q', 'Z10', undefined, { bold: true })} ${theme.style(pauseLabel, 'Z8')} `
+      if (visibleWidth(left) + 1 + visibleWidth(resumePauseRight) <= safeWidth) {
+        right = resumePauseRight
+      } else if (visibleWidth(left) + 1 + visibleWidth(idPauseRight) <= safeWidth) {
+        right = idPauseRight
+      } else {
+        right = shortPauseRight
+      }
     }
 
     const line = theme.alignLeftRight(left, right, safeWidth, 'Z2')

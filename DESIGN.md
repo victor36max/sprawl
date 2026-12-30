@@ -81,7 +81,7 @@ components:
     typography: '{typography.body}'
     padding: '1 row 2ch'
   steer-dock:
-    backgroundColor: '{colors.zone-2}'
+    backgroundColor: '{colors.zone-4}'
     textColor: '{colors.zone-10}'
     typography: '{typography.body}'
     height: '3 rows'
@@ -123,9 +123,9 @@ An eleven-step neutral darkroom ramp carries all structural hierarchy and prose,
 
 - **Zone 0 — Base Ground** (`#101113`): Deepest viewport canvas and dark foreground ink inside inverted filtration pills (`Z0`).
 - **Zone 1 — Rail Ground** (`#141619`): Left lineage tree rail and inspector tab bar surface (`Z1`).
-- **Zone 2 — Chrome Strip** (`#181a1d`): Top zone strip, docked steer bar, and bottom action rail surface (`Z2`).
+- **Zone 2 — Chrome Strip** (`#181a1d`): Top zone strip, bottom action rail, and docked steer bottom hairline ground (`Z2`).
 - **Zone 3 — Cleared Reading Field** (`#1b1d21`): Primary right-hand reading pane background where findings, channel threads, and stream output sit (`Z3`).
-- **Zone 4 — Sheet Surface** (`#22252b`): Elevated finding, dead-end, and Human Gate overlay sheet background (`Z4`).
+- **Zone 4 — Sheet Surface** (`#22252b`): Elevated finding, dead-end, docked steer input rows, and Human Gate / Settings overlay sheet background (`Z4`).
 - **Zone 5 — Hairline & Selection** (`#2a2d33`): Vertical pane divider (`│`), horizontal separators (`─`), `[CAP]` pill fill, and selected row highlight (`Z5`).
 - **Zone 6 — Inactive Stem** (`#4d535d`): Tree connectors (`├─`, `╰─`), inactive sheet left borders, sleeping hatch glyphs, and open concurrency slot cells (`Z6`).
 - **Zone 7 — Retired & Disabled** (`#676d76`): Pruned/failed/conflict rows (paired with strikethrough), disabled hotkeys, and input placeholders (`Z7`).
@@ -172,13 +172,13 @@ Sharp terminal-cell geometry (`0px` radius). Every structure uses clean 1-cell U
 
 ## Components
 
-- **Top Zone Strip (`TopZoneStripComponent`):** Calibrated mission header on `Z2` carrying the 7-cell `ZONE_SWATCH_TOKENS` ramp (`·░▒▓█▓▒` in `NO_COLOR`), `SPRAWL · <run-id>`, `SLOTS` hatch gauge (`▓▓▓▓░░ 4/6`), `NODES`, `DEPTH`, optional `[CAP]` tag on `Z5`, `STOP Δ` in `FILTRATION`, and right-aligned elapsed time. Adapts across wide, medium, and narrow widths.
-- **Urgency Band (`UrgencyBandComponent`):** Zero-height when idle; renders a single-row `#22161d` (`GATE_BG`) band with inverted `FILTER · GATE` (`FILTRATION` bg, `Z0` bold text) or stall pill, one-line summary, and right-aligned `[a] Accept · [s] Steer · [e] Expand` hint when active.
+- **Top Zone Strip (`TopZoneStripComponent`):** Calibrated mission header on `Z2` carrying the 7-cell `ZONE_SWATCH_TOKENS` ramp (`·░▒▓█▓▒` in `NO_COLOR`), `SPRAWL · <run-id>`, optional `[INSPECT]` badge on `Z5` in read-only inspect mode, `SLOTS` hatch gauge (`▓▓▓▓░░ 4/6`), `NODES`, `DEPTH`, optional `[CAP]` tag on `Z5`, `STOP Δ` in `FILTRATION`, and right-aligned elapsed time. Adapts across wide, medium, and narrow widths.
+- **Urgency Band (`UrgencyBandComponent`):** Zero-height when idle; renders a single-row `#22161d` (`GATE_BG`) band with inverted `FILTER · GATE` (`FILTRATION` bg, `Z0` bold text) or `FILTER · STALL` pill, one-line summary, and right-aligned `[a] Accept · [s] Steer · [e] Expand` (or `[s] Steer · [x] Expand` for stalls, omitting `[x]` when `[CAP]` is reached so disabled actions never carry `FILTRATION`). In read-only inspect mode (`state.readOnly`), `FILTRATION` is stripped from both the left badge (neutral `Z5`) and right-side `READ-ONLY · Inspect via [1-4]` hint.
 - **Lineage Tree (`LineageTreePane`):** Left `ScrollView` on `Z1` with uppercase `Z8` header (`LINEAGE · LOAD HATCH` / `DELTA · AGE`) and clickable `MouseRegion` rows. Selected row sits on `Z5` with a left `▎` `FILTRATION` bar; pruned/failed rows render `╳╳` with dim `Z7` strikethrough; right gutter aligns score delta and age.
 - **Tabbed Inspector (`InspectorPane`):** Right `VStack` pairing `InspectorTabBarComponent` (`[1] Channel`, `[2] #findings`, `[3] #dead-ends`, `[4] Stream` with unread counts and `FILTRATION` active underline) over a `primary: true` `ScrollView` on `Z3` with `scrollToEndIndicator` and built-in `Ctrl+Shift+F` search. Includes `ScoreTrajectoryStripComponent` (`▁▂▃▄▅▇█` sparkline) in `#findings` and `Z4` / `FILTRATION_SHEET_BG` finding/conflict sheets with left accent bars (`Z6` or `FILTRATION`) and 72-col prose wrapping.
-- **Docked Steer Input (`SteerDockComponent`):** Inline 3-row `Focusable` `Input` docked on `Z2` above the action rail (never a modal). Displays `STEER → #global` or `STEER → <agent-id>` (`Tab` toggles target, `Enter` sends, `Esc` cancels) while keeping tree and `#findings` visible.
-- **Action Rail & Inline Prune Confirm (`src/tui/prompts.ts`):** Single-row `Z2` footer with neutral nav hints (`j/k`, `1-4`, `^⇧F`), `FILTRATION` live verbs (`s`, `p`, `x`, `a`, `c`) that drop to dim `Z7` when disabled, and inline 1-row prune confirmation (`Prune <id> & <n> children? [y] Yes [n/Esc] Cancel`).
-- **Human Gate Overlay (`HumanGateOverlayComponent`):** Centered `tui.showOverlay` (`width: "80%"`, `minWidth: 54`, `maxHeight: "80%"`) on `Z4` showing proposal `Markdown` summary, Critic verdict/notes, git diff stats or artifact list, `b` promotion-mode toggle (`branch` vs `patch` in repo mode), `j`/`k`/PageUp/PageDown scrolling, and explicit `[a] Accept`, `[s] Steer`, `[e] Expand`, `[Esc] Close` controls.
+- **Docked Steer Input (`SteerDockComponent`):** Inline 3-row `Focusable` `Input` docked above the action rail (never a modal): header and input rows sit on elevated `Z4` with a left `▎` `FILTRATION` bar, closed by a `Z5` hairline rule on `Z2`. Displays `STEER → #global` or `STEER → <agent-id>` (`Tab` toggles target, `Enter` sends, `Esc` cancels) while keeping tree and `#findings` visible.
+- **Action Rail & Inline Prune Confirm (`src/tui/prompts.ts`):** Single-row `Z2` footer with neutral nav hints (`j/k`, `1-4`, `^⇧F`), `FILTRATION` live verbs (`s`, `p`, `x`, `a`, `c`) that drop to dim `Z7` when disabled and stay untruncated across `60`/`90`/`140` cols + `NO_COLOR`, and inline 1-row prune confirmation (`Prune <id> & <n> children? [y] Yes [n/Esc] Cancel`). In read-only inspect mode, mutation verbs are replaced by neutral pane navigation, `READ-ONLY` badge, and `q/Esc Back`.
+- **Human Gate Overlay (`HumanGateOverlayComponent`):** Centered `tui.showOverlay` (`width: "80%"`, `minWidth: 54`, `maxHeight: "80%"`) on sharp `0px` `Z4` framed by `Z5` hairlines (zero rounded corners or `FILTRATION` border), showing proposal `Markdown` summary, Critic verdict/notes, git diff stats or artifact list, sticky footer keeping `[b]` promotion-mode toggle (`branch` vs `patch` in repo mode) visible at `90` cols even in `NO_COLOR` (plus scroll-divider fallback when narrow), `j`/`k`/`PageUp`/`PageDown`/`g`/`G`/`Home`/`End` and mouse-wheel scrolling, and explicit `[a] Accept`, `[s] Steer`, `[e] Expand`, `[Esc] Back` controls.
 - **TUI Launcher & Settings (`ENG-14` extension):** Bare-`sprawl` Home/Launcher, Run Configurator (`Editor` + `SettingsList`), Resume Picker (`SelectList`), and in-run `c` Settings overlay must reuse `createExposureTheme`, `Z0`–`Z10` fills, `HATCH_GLYPHS` for prior-run statuses, `FILTRATION` strictly on active focus/primary Launch & Save triggers, and `60`/`90`/`140`-col + `NO_COLOR` tests.
 
 ## Do's and Don'ts

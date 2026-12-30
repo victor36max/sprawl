@@ -145,21 +145,34 @@ export class UrgencyBandComponent implements Component {
         ? `${gate.summary}${gate.deltaLabel ? ` (${gate.deltaLabel})` : ''}. Ready for decision.`
         : '')
 
+    const capped = isCapsReached(state)
     const breakpoint = resolveViewportBreakpoint(safeWidth)
     const defaultActions = state.readOnly
       ? breakpoint === 'narrow'
         ? 'READ-ONLY'
         : 'READ-ONLY · Inspect via [1-4]'
       : isStallOnly
-        ? breakpoint === 'narrow'
-          ? '[s/x]'
-          : '[s] Steer · [x] Expand'
+        ? capped
+          ? breakpoint === 'narrow'
+            ? '[s]'
+            : '[s] Steer'
+          : breakpoint === 'narrow'
+            ? '[s/x]'
+            : '[s] Steer · [x] Expand'
         : breakpoint === 'narrow'
           ? '[a/s/e]'
           : '[a] Accept · [s] Steer · [e] Expand'
-    const actionsText = state.readOnly ? defaultActions : (urgency?.actionsHint ?? defaultActions)
+    const actionsText =
+      state.readOnly || (isStallOnly && capped)
+        ? defaultActions
+        : (urgency?.actionsHint ?? defaultActions)
 
-    const left = ` ${theme.filtrationPill(pillLabel)} ${theme.style(agentId, 'Z10', undefined, { bold: true })} ${theme.style(summary, 'Z9')}`
+    const pill = state.readOnly
+      ? theme.isNoColor
+        ? `[${pillLabel}]`
+        : theme.style(` ${pillLabel} `, 'Z10', 'Z5', { bold: true })
+      : theme.filtrationPill(pillLabel)
+    const left = ` ${pill} ${theme.style(agentId, 'Z10', undefined, { bold: true })} ${theme.style(summary, 'Z9')}`
     const right = state.readOnly
       ? theme.style(`${actionsText} `, 'Z8')
       : theme.style(`${actionsText} `, 'FILTRATION', undefined, { bold: true })

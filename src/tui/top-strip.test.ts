@@ -160,12 +160,38 @@ describe('TopZoneStripComponent & UrgencyBandComponent', () => {
       const bandLine = band.render(width)[0] ?? ''
       expect(visibleWidth(bandLine)).toBeLessThanOrEqual(width)
       const bandPlain = stripTerminalSequences(bandLine)
+      expect(bandPlain).toContain('FILTER · GATE')
       expect(bandPlain).toContain('READ-ONLY')
       expect(bandPlain).not.toContain('[a] Accept')
       expect(bandPlain).not.toContain('[a/s/e]')
-      // Only the FILTER · GATE pill carries FILTRATION; right-side READ-ONLY hint does not
-      const rightPart = bandLine.slice(bandLine.indexOf('READ-ONLY'))
-      expect(rightPart).not.toContain(filtrationRgb)
+      // Read-only urgency band must not paint FILTRATION anywhere (neither left pill nor right hint)
+      expect(bandLine).not.toContain(filtrationRgb)
+    }
+  })
+
+  it('omits disabled [x] Expand from UrgencyBand critical_stall when caps are reached', () => {
+    const theme = createExposureTheme({ color: 'truecolor' })
+    const cappedStallState = makeState({
+      totalNodes: 20,
+      maxAgents: 20,
+      pendingGate: null,
+      urgency: {
+        kind: 'critical_stall',
+        agentId: 'a1',
+        summary: 'Branch stalled at agent budget cap.',
+      },
+    })
+    const band = new UrgencyBandComponent(cappedStallState, theme)
+
+    for (const width of [60, 90, 140]) {
+      const line = band.render(width)[0] ?? ''
+      expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+      const plain = stripTerminalSequences(line)
+      expect(plain).toContain('FILTER · STALL')
+      expect(plain).toContain(width < 80 ? '[s]' : '[s] Steer')
+      expect(plain).not.toContain('Expand')
+      expect(plain).not.toContain('[x]')
+      expect(plain).not.toContain('[s/x]')
     }
   })
 })

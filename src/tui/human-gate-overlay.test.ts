@@ -123,11 +123,40 @@ describe('HumanGateOverlayComponent', () => {
         expect(actionLine54).toContain('[e] Expand')
       }
 
-      // Wider overlay (60 cols, innerWidth 56) shows full Accept & Promote even in NO_COLOR
-      const lines60 = overlay.render(60)
-      const actionLine60 = stripTerminalSequences(lines60[lines60.length - 2] ?? '')
-      expect(actionLine60).toContain('Accept & Promote')
-      expect(actionLine60).toContain('[Esc] Back')
+      // 90-col terminal (overlayWidth 72, innerWidth 68) keeps Accept & Promote AND [b] branch/patch visible in both truecolor and NO_COLOR
+      const lines72 = overlay.render(72)
+      for (const line of lines72) {
+        expect(visibleWidth(line)).toBeLessThanOrEqual(72)
+      }
+      const actionLine72 = stripTerminalSequences(lines72[lines72.length - 2] ?? '')
+      expect(actionLine72).toContain('Accept & Promote')
+      expect(actionLine72).toContain('Steer')
+      expect(actionLine72).toContain('Expand')
+      expect(actionLine72).toContain('branch')
+      expect(actionLine72).toContain('[Esc] Back')
+      if (color === 'none') {
+        expect(actionLine72).toContain('[b] branch')
+      }
+
+      // Mid-tight overlay (width 62, innerWidth 58) in NO_COLOR prefers compactActionsWithPromo over dropping [b]
+      const lines62 = overlay.render(62)
+      for (const line of lines62) {
+        expect(visibleWidth(line)).toBeLessThanOrEqual(62)
+      }
+      const actionLine62 = stripTerminalSequences(lines62[lines62.length - 2] ?? '')
+      expect(actionLine62).toContain('Accept')
+      expect(actionLine62).toContain('branch')
+      if (color === 'none') {
+        expect(actionLine62).toContain('[b] branch')
+      }
+
+      // Toggle b -> patch remains visible at 90-col overlay width in both truecolor and NO_COLOR
+      overlay.handleInput('b')
+      const toggled72 = stripTerminalSequences(overlay.render(72)[lines72.length - 2] ?? '')
+      expect(toggled72).toContain('patch')
+      if (color === 'none') {
+        expect(toggled72).toContain('[b] patch')
+      }
     }
   })
 

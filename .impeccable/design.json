@@ -253,7 +253,7 @@
       "name": "Top Zone Strip",
       "kind": "nav",
       "refersTo": "top-zone-strip",
-      "description": "Single-row top telemetry header with 7-step zone swatch, run ID, slot hatch gauge, caps, STOP Δ, and elapsed age.",
+      "description": "Single-row top telemetry header with 7-step zone swatch, run ID, optional [INSPECT] read-only and [CAP] badges on Z5, slot hatch gauge, STOP Δ, and elapsed age.",
       "html": "<div class=\"ds-top-strip\"><div class=\"ds-top-left\"><span class=\"ds-swatch\"></span><strong class=\"ds-brand\">SPRAWL · 8f3a</strong></div><div class=\"ds-top-right\"><span>SLOTS <b>▓▓▓▓░░ 4/6</b></span><span>NODES <b>9/20</b></span><span>DEPTH <b>2/3</b></span><span class=\"ds-filt\">STOP Δ +33.6%</span><span>42m 18s</span></div></div>",
       "css": ".ds-top-strip { display: flex; justify-content: space-between; align-items: center; background: #181a1d; color: #f0f2f5; padding: 8px 14px; font-family: ui-monospace, monospace; font-size: 13px; border-bottom: 1px solid #2a2d33; } .ds-top-left { display: flex; align-items: center; gap: 10px; } .ds-swatch { display: inline-block; width: 56px; height: 10px; background: linear-gradient(90deg, #101113 0%, #181a1d 16%, #22252b 33%, #4d535d 50%, #838a94 66%, #c7ccd4 83%, #f0f2f5 100%); } .ds-top-right { display: flex; gap: 16px; color: #838a94; font-variant-numeric: tabular-nums; } .ds-top-right b { color: #f0f2f5; } .ds-filt { color: oklch(62% 0.21 350); font-weight: 700; }"
     },
@@ -261,7 +261,7 @@
       "name": "Urgency Band & Filtration Pill",
       "kind": "chip",
       "refersTo": "urgency-band",
-      "description": "Conditional single-row urgency banner shown only when a Human Gate or critical stall requires intervention.",
+      "description": "Conditional single-row urgency banner shown only when a Human Gate or critical stall requires intervention; strips FILTRATION from disabled [x] at caps and from both pill and hint in read-only inspect mode.",
       "html": "<div class=\"ds-urgency\"><div><span class=\"ds-pill\">FILTER · GATE</span> <b>a1.2</b> warp-aligned KV gather passed Critic (+33.6%).</div><div class=\"ds-urgency-keys\">[a] Accept · [s] Steer · [e] Expand</div></div>",
       "css": ".ds-urgency { display: flex; justify-content: space-between; align-items: center; background: #22161d; color: #f0f2f5; padding: 7px 14px; font-family: ui-monospace, monospace; font-size: 13px; border-bottom: 1px solid oklch(62% 0.21 350); } .ds-pill { background: oklch(62% 0.21 350); color: #101113; font-weight: 700; padding: 1px 7px; margin-right: 8px; } .ds-urgency-keys { color: oklch(62% 0.21 350); font-weight: 700; }"
     },
@@ -285,15 +285,23 @@
       "name": "Docked Steer Input",
       "kind": "input",
       "refersTo": "steer-dock",
-      "description": "Inline 3-row steering prompt docked above the action rail so operators steer without leaving the workspace.",
-      "html": "<div class=\"ds-steer\"><div class=\"ds-steer-hdr\"><span>STEER → <b>#global</b></span><span class=\"ds-steer-hint\">Tab target · Enter send · Esc cancel</span></div><input class=\"ds-steer-input\" type=\"text\" value=\"▸ Focus on power-of-two stride alignment for a2.2\" aria-label=\"Steer input\" /></div>",
-      "css": ".ds-steer { background: #181a1d; color: #f0f2f5; border-top: 1px solid oklch(62% 0.21 350); padding: 8px 14px; font-family: ui-monospace, monospace; } .ds-steer-hdr { display: flex; justify-content: space-between; font-size: 12px; color: #838a94; margin-bottom: 6px; } .ds-steer-hdr b { color: oklch(62% 0.21 350); } .ds-steer-input { width: 100%; background: #101113; color: #f0f2f5; border: 1px solid #2a2d33; padding: 6px 8px; font-family: inherit; font-size: 13px; } .ds-steer-input:focus-visible { outline: 1px solid oklch(62% 0.21 350); border-color: oklch(62% 0.21 350); }"
+      "description": "Inline 3-row steering prompt docked above the action rail on elevated Z4 rows with a left FILTRATION bar and bottom Z5/Z2 hairline so operators steer without leaving the workspace.",
+      "html": "<div class=\"ds-steer\"><div class=\"ds-steer-hdr\"><span>STEER → <b>#global</b></span><span class=\"ds-steer-hint\">[Tab] Target · [Enter] Post · [Esc] Close</span></div><input class=\"ds-steer-input\" type=\"text\" value=\"▸ Focus on power-of-two stride alignment for a2.2\" aria-label=\"Steer input\" /></div>",
+      "css": ".ds-steer { background: #22252b; color: #f0f2f5; border-left: 3px solid oklch(62% 0.21 350); border-bottom: 1px solid #2a2d33; padding: 8px 14px; font-family: ui-monospace, monospace; } .ds-steer-hdr { display: flex; justify-content: space-between; font-size: 12px; color: #838a94; margin-bottom: 6px; } .ds-steer-hdr b { color: oklch(62% 0.21 350); } .ds-steer-input { width: 100%; background: #22252b; color: #f0f2f5; border: 1px solid #2a2d33; padding: 6px 8px; font-family: inherit; font-size: 13px; } .ds-steer-input:focus-visible { outline: 1px solid oklch(62% 0.21 350); border-color: oklch(62% 0.21 350); }"
+    },
+    {
+      "name": "Human Gate Overlay",
+      "kind": "card",
+      "refersTo": "human-gate-overlay",
+      "description": "Centered 0px Z4 review sheet framed by Z5 hairlines with Markdown summary, Critic verdict, sticky footer keeping [b] branch/patch promotion toggle visible at 90 cols + NO_COLOR, and j/k/PageUp/PageDown/g/G/wheel scrolling.",
+      "html": "<div class=\"ds-gate\"><div class=\"ds-gate-hdr\"><span><span class=\"ds-pill\">FILTER · GATE</span> <b>a1.2 [agy]</b></span><span class=\"ds-filt\">p4 · +33.6%</span></div><div class=\"ds-gate-body\">Warp-aligned KV gather eliminates L2 bank conflicts.</div><div class=\"ds-gate-actions\"><span><b class=\"ds-filt\">a</b> Accept &amp; Promote</span><span><b class=\"ds-filt\">s</b> Steer</span><span><b class=\"ds-filt\">e</b> Expand</span><span><b class=\"ds-filt\">b</b> Mode:branch</span><span>[Esc] Back</span></div></div>",
+      "css": ".ds-gate { background: #22252b; color: #c7ccd4; border: 1px solid #2a2d33; padding: 10px 14px; font-family: ui-monospace, monospace; font-size: 13px; } .ds-gate-hdr, .ds-gate-actions { display: flex; justify-content: space-between; gap: 12px; } .ds-gate-body { padding: 10px 0; border-top: 1px solid #2a2d33; border-bottom: 1px solid #2a2d33; margin: 8px 0; max-width: 72ch; }"
     },
     {
       "name": "Action Rail Hotkeys",
       "kind": "button",
       "refersTo": "filtration-pill",
-      "description": "Keyboard verb chips in the bottom action rail: live verbs carry filtration magenta while disabled verbs recede to Zone 7.",
+      "description": "Keyboard verb chips in the bottom action rail (s, p, x, a, c): live verbs carry filtration magenta while disabled verbs recede to Zone 7; read-only inspect mode replaces mutation verbs with neutral navigation and q/Esc Back.",
       "html": "<div class=\"ds-rail\"><button class=\"ds-hk ds-hk-on\" type=\"button\"><b>s</b> Steer</button><button class=\"ds-hk ds-hk-on\" type=\"button\"><b>p</b> Prune</button><button class=\"ds-hk ds-hk-off\" type=\"button\" disabled><b>x</b> Expand</button><button class=\"ds-hk ds-hk-on\" type=\"button\"><b>a</b> Gate</button></div>",
       "css": ".ds-rail { display: flex; gap: 14px; background: #181a1d; padding: 8px 14px; font-family: ui-monospace, monospace; } .ds-hk { background: transparent; border: none; color: #838a94; font-family: inherit; font-size: 12px; cursor: pointer; padding: 2px 4px; } .ds-hk-on b { color: oklch(62% 0.21 350); font-weight: 700; } .ds-hk-on:hover, .ds-hk-on:focus-visible { background: #2a2d33; color: #f0f2f5; outline: none; } .ds-hk-on:active { background: #22161d; } .ds-hk-off { color: #676d76; opacity: 0.65; cursor: not-allowed; } .ds-hk-off b { color: #676d76; font-weight: 400; }"
     }

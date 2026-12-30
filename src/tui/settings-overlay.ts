@@ -27,7 +27,7 @@ import {
   invokeSaveDefaultsCallback,
 } from './settings-submenus'
 import type { ExposureTheme } from './theme'
-import type { ExposureState } from './types'
+import { type ExposureState, PROSE_MAX_MEASURE } from './types'
 
 export interface LiveSettingsState {
   readonly workspaceMode: WorkspaceModeOption
@@ -433,9 +433,10 @@ export class SettingsOverlayComponent implements Component, Focusable {
     const noticeLines: string[] = []
     if (this.activeSubmenu === undefined && this.statusNotice !== undefined) {
       const noticeToken = this.statusNoticeIsError ? 'FILTRATION' : 'Z10'
+      const noticeWidth = Math.max(1, Math.min(PROSE_MAX_MEASURE, innerWidth))
       for (const wrapped of wrapTextWithAnsi(
         theme.style(this.statusNotice, noticeToken, undefined, { bold: true }),
-        innerWidth,
+        noticeWidth,
       )) {
         noticeLines.push(sheetRow(wrapped))
       }

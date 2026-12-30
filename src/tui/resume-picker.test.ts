@@ -224,4 +224,31 @@ describe('ResumePickerPane', () => {
       expect(blankPlain).toContain('(no prompt recorded)')
     }
   })
+
+  it('handles mouse press on run rows without stealing TuiAltScreen focus', () => {
+    const theme = createExposureTheme({ color: 'truecolor' })
+    const picker = new ResumePickerPane(SAMPLE_RUNS, theme, {
+      onResume: () => {},
+      onInspect: () => {},
+      onStartNewRun: () => {},
+    })
+    picker.render(90)
+    const pressRes = picker.handleMouse({
+      type: 'press',
+      button: 'left',
+      x: 10,
+      y: 3, // header (0), divider (1), row 0 (2), row 1 (3)
+      screenX: 10,
+      screenY: 6,
+      width: 90,
+      height: 24,
+      shift: false,
+      alt: false,
+      ctrl: false,
+      clickCount: 1,
+    })
+    expect(pressRes?.handled).toBe(true)
+    expect(pressRes?.focus).toBeUndefined()
+    expect(picker.getSelectedRun()?.id).toBe('run-20261230-done')
+  })
 })

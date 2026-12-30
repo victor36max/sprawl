@@ -184,8 +184,10 @@ export class ResumePickerPane implements Component {
     if (res) {
       this.syncSelectedFromList()
       this.invalidate()
+      const { focus, ...rest } = res
+      return focus ? { ...rest, handled: true } : rest
     }
-    return res
+    return undefined
   }
 
   private syncSelectedFromList(): void {

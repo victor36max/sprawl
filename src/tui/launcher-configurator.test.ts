@@ -276,15 +276,15 @@ describe('RunConfiguratorPane', () => {
       .join('')
     expect(savedAt60).toContain('.sprawl/config.json')
 
-    // Mouse click in right settings column (wide 140) switches focus to settings and drops "Enter / " from Launch pill
+    // Mouse click in right settings column (wide 140) on row y=2 (index 0: Branch factor) switches focus without stealing TuiAltScreen focus
     pane.render(140)
     const clickSettings = pane.handleMouse({
       type: 'press',
       button: 'left',
       x: 80,
-      y: 3,
+      y: 2,
       screenX: 80,
-      screenY: 6,
+      screenY: 5,
       width: 140,
       height: 30,
       shift: false,
@@ -293,9 +293,50 @@ describe('RunConfiguratorPane', () => {
       clickCount: 1,
     })
     expect(clickSettings?.handled).toBe(true)
+    expect(clickSettings?.focus).toBeUndefined()
     expect(pane.getFocusZone()).toBe('settings')
     const settingsFocusedPlain = stripTerminalSequences(pane.render(140).join('\n'))
     expect(settingsFocusedPlain).not.toContain('Enter / ^R')
     expect(settingsFocusedPlain).toContain('^R')
+
+    // Opening a submenu (Branch factor) and clicking the prompt column dismisses the submenu cleanly (no ghost-submenu trap)
+    pane.handleInput('\r')
+    expect(pane.hasActiveSubmenu()).toBe(true)
+    const clickPrompt = pane.handleMouse({
+      type: 'press',
+      button: 'left',
+      x: 10,
+      y: 2,
+      screenX: 10,
+      screenY: 5,
+      width: 140,
+      height: 30,
+      shift: false,
+      alt: false,
+      ctrl: false,
+      clickCount: 1,
+    })
+    expect(clickPrompt?.handled).toBe(true)
+    expect(clickPrompt?.focus).toBeUndefined()
+    expect(pane.getFocusZone()).toBe('prompt')
+    expect(pane.hasActiveSubmenu()).toBe(false)
+
+    // Wide-mode click on prompt editor narrows event.width to leftWidth (60 at container width 140) and never steals focus
+    const clickPromptCursor = pane.handleMouse({
+      type: 'click',
+      button: 'left',
+      x: 5,
+      y: 2,
+      screenX: 5,
+      screenY: 5,
+      width: 140,
+      height: 30,
+      shift: false,
+      alt: false,
+      ctrl: false,
+      clickCount: 1,
+    })
+    expect(clickPromptCursor?.handled).toBe(true)
+    expect(clickPromptCursor?.focus).toBeUndefined()
   })
 })

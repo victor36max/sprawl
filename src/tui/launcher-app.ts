@@ -526,6 +526,9 @@ export class ExposureLauncherTui {
     this.activeTab = tab
     this.tabBar.update(tab, this.recentCount)
     this.syncBottomRail()
+    if (this.started) {
+      this.tui.setFocus(this.inputRouter)
+    }
     this.configurator.focused = this.inputRouter.focused && tab === 'new-run'
     if (this.started) {
       this.tui.requestRender()
