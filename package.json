@@ -1,13 +1,41 @@
 {
   "name": "sprawl",
   "version": "0.1.0",
-  "private": true,
   "description": "Token-insensitive CLI metaharness orchestrating diverse external coding-agent CLIs over scoped and global message boards",
-  "bin": {
-    "sprawl": "./dist/sprawl",
-    "sprawl-ctl": "./dist/sprawl-ctl"
+  "keywords": [
+    "agents",
+    "ai",
+    "cli",
+    "coding-agent",
+    "mcp",
+    "multi-agent",
+    "orchestrator",
+    "sprawl",
+    "swarm"
+  ],
+  "homepage": "https://github.com/victor36max/sprawl#readme",
+  "bugs": {
+    "url": "https://github.com/victor36max/sprawl/issues"
   },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/victor36max/sprawl.git"
+  },
+  "bin": {
+    "sprawl": "dist/cli.js",
+    "sprawl-ctl": "dist/ctl.js"
+  },
+  "files": [
+    "dist/cli.js",
+    "dist/ctl.js",
+    "README.md",
+    "LICENSE"
+  ],
   "type": "module",
+  "publishConfig": {
+    "access": "public"
+  },
   "scripts": {
     "format": "oxfmt --write .",
     "format:check": "oxfmt --check .",
@@ -16,8 +44,11 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:coverage": "vitest run --coverage",
-    "build:cli": "bun build src/cli.ts --compile --outfile dist/sprawl && bun build src/ctl.ts --compile --outfile dist/sprawl-ctl",
-    "smoke:cli": "bun run build:cli && node tools/smoke-cli.mjs"
+    "build:cli": "bun run tools/build-cli-binary.ts --outfile dist/sprawl && bun run tools/build-cli-binary.ts --entry src/ctl.ts --outfile dist/sprawl-ctl",
+    "build:npm": "bun run tools/build-cli-package.ts",
+    "smoke:cli": "bun run build:cli && node tools/smoke-cli.mjs",
+    "smoke:npm": "bun run tools/smoke-npm-package.ts",
+    "prepublishOnly": "bun run build:npm"
   },
   "dependencies": {
     "@earendil-works/pi-tui": "^1.12.0",
@@ -33,6 +64,9 @@
     "oxlint-tsgolint": "^7.0.2009",
     "typescript": "^7.0.2",
     "vitest": "^5.1.2"
+  },
+  "engines": {
+    "node": ">=22.19.0"
   },
   "packageManager": "bun@1.4.5"
 }
