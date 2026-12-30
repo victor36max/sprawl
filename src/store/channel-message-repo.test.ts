@@ -1,0 +1,285 @@
+import { describe, expect, it } from 'vitest'
+import { createAgent } from '@/store/agent-repo'
+import {
+  advanceMessageReadWatermark,
+  countUnreadMessages,
+  createScopedChannelForParent,
+  getChannelByName,
+  getChannelsByRun,
+  getMessageReadWatermark,
+  getSubscribedChannelsForAgent,
+  postMessage,
+  readMessages,
+} from '@/store/channel-message-repo'
+import { openDatabase } from '@/store/database'
+import { createRunWithDefaultChannels } from '@/store/run-repo'
+import { DEFAULT_CHANNEL_NAMES, StoreNotFoundError, StoreValidationError } from '@/store/types'
+
+function setupRunWithCohort() {
+  const db = openDatabase(':memory:')
+  let ms = 0
+  const clock = () => new Date(Date.UTC(2026, 11, 30, 15, 0, 0, (ms += 10)))
+
+  const { run, channels } = createRunWithDefaultChannels(
+    db,
+    {
+      id: 'run-msg',
+      prompt: 'Message board test',
+      mode: 'non-repo',
+      rootPath: '/work',
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 10,
+      maxConcurrent: 4,
+    },
+    clock,
+  )
+
+  const parent = createAgent(
+    db,
+    {
+      id: 'a1',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'H1',
+      angle: 'A1',
+      profileName: 'agy-high',
+      harness: 'agy',
+      workspacePath: '/sb/a1',
+      scopedChannelId: channels.rootScoped.id,
+    },
+    clock,
+  )
+
+  const sibling = createAgent(
+    db,
+    {
+      id: 'a2',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'H2',
+      angle: 'A2',
+      profileName: 'pi-default',
+      harness: 'pi',
+      workspacePath: '/sb/a2',
+      scopedChannelId: channels.rootScoped.id,
+    },
+    clock,
+  )
+
+  const childChannel = createScopedChannelForParent(db, run.id, parent.id, undefined, clock)
+  const child = createAgent(
+    db,
+    {
+      id: 'a1.1',
+      runId: run.id,
+      parentId: parent.id,
+      depth: 1,
+      hypothesis: 'H1.1',
+      angle: 'A1.1',
+      profileName: 'pi-default',
+      harness: 'pi',
+      workspacePath: '/sb/a1.1',
+      scopedChannelId: childChannel.id,
+    },
+    clock,
+  )
+
+  return { db, clock, run, channels, parent, sibling, child, childChannel }
+}
+
+describe('channel and message repository: subscriptions and atomic watermarks', () => {
+  it('routes scoped + parent-children + global channels cleanly without leaking unrelated cohorts', () => {
+    const { db, run, channels, parent, sibling, child, childChannel } = setupRunWithCohort()
+    try {
+      expect(getChannelByName(db, run.id, DEFAULT_CHANNEL_NAMES.findings)?.id).toBe(
+        channels.findings.id,
+      )
+      expect(getChannelsByRun(db, run.id, 'scoped')).toHaveLength(2)
+
+      // Parent subscribes to rootScoped + its own childChannel + 3 globals = 5
+      expect(
+        getSubscribedChannelsForAgent(db, parent.id)
+          .map((c) => c.id)
+          .toSorted(),
+      ).toEqual(
+        [
+          channels.findings.id,
+          channels.deadEnds.id,
+          channels.global.id,
+          channels.rootScoped.id,
+          childChannel.id,
+        ].toSorted(),
+      )
+
+      // Sibling does NOT subscribe to parent's childChannel = 4
+      expect(
+        getSubscribedChannelsForAgent(db, sibling.id)
+          .map((c) => c.id)
+          .toSorted(),
+      ).toEqual(
+        [
+          channels.findings.id,
+          channels.deadEnds.id,
+          channels.global.id,
+          channels.rootScoped.id,
+        ].toSorted(),
+      )
+
+      // Child subscribes to childChannel + 3 globals (NOT rootScoped) = 4
+      expect(
+        getSubscribedChannelsForAgent(db, child.id)
+          .map((c) => c.id)
+          .toSorted(),
+      ).toEqual(
+        [
+          channels.findings.id,
+          channels.deadEnds.id,
+          channels.global.id,
+          childChannel.id,
+        ].toSorted(),
+      )
+    } finally {
+      db.close()
+    }
+  })
+
+  it('delivers unread messages atomically without double-delivery or skipping earlier unread posts', () => {
+    const { db, clock, run, channels, parent, sibling, child, childChannel } = setupRunWithCohort()
+    try {
+      // Parent posts m1 on #findings (parent is caught up -> watermark advances immediately to m1)
+      const m1 = postMessage(
+        db,
+        {
+          runId: run.id,
+          channelId: channels.findings.id,
+          senderAgentId: parent.id,
+          senderLabel: 'a1',
+          body: 'Found bottleneck in parser',
+          metadata: { latencyMs: 42 },
+        },
+        clock,
+      )
+      expect(m1.metadata).toEqual({ latencyMs: 42 })
+      expect(getMessageReadWatermark(db, parent.id, channels.findings.id)).toBe(m1.id)
+      expect(countUnreadMessages(db, parent.id)).toBe(0)
+      expect(countUnreadMessages(db, sibling.id)).toBe(1)
+
+      // Sibling posts m2 on #findings BEFORE reading m1:
+      // sibling's watermark must NOT jump past m1, or sibling would miss m1!
+      const m2 = postMessage(
+        db,
+        {
+          runId: run.id,
+          channelId: channels.findings.id,
+          senderAgentId: sibling.id,
+          senderLabel: 'a2',
+          body: 'Testing arena allocator',
+        },
+        clock,
+      )
+      expect(getMessageReadWatermark(db, sibling.id, channels.findings.id)).toBe(0)
+      expect(countUnreadMessages(db, sibling.id)).toBe(1)
+
+      // Human posts m3 on #global (senderAgentId = null)
+      const m3 = postMessage(
+        db,
+        {
+          runId: run.id,
+          channelId: channels.global.id,
+          senderLabel: 'human',
+          body: 'Prioritize memory footprint',
+        },
+        clock,
+      )
+
+      // Child posts m4 in childChannel (only visible to parent, not sibling)
+      const m4 = postMessage(
+        db,
+        {
+          runId: run.id,
+          channelId: childChannel.id,
+          senderAgentId: child.id,
+          senderLabel: 'a1.1',
+          body: 'Need clarification on target benchmark',
+        },
+        clock,
+      )
+
+      // Sibling reads unread messages with limit=1 pagination across channels
+      const page1 = readMessages(db, { agentId: sibling.id, unreadOnly: true, limit: 1 })
+      expect(page1.messages.map((m) => m.id)).toEqual([m1.id])
+      expect(page1.watermarks[channels.findings.id]).toBe(m1.id)
+      expect(page1.watermarks[channels.global.id]).toBe(0)
+
+      // Next unread read returns m3 (skipping sibling's own m2) and advances findings watermark past m2
+      const page2 = readMessages(db, { agentId: sibling.id, unreadOnly: true, limit: 5 })
+      expect(page2.messages.map((m) => m.id)).toEqual([m3.id])
+      expect(page2.watermarks[channels.findings.id]).toBe(m2.id)
+      expect(page2.watermarks[channels.global.id]).toBe(m3.id)
+
+      // Subsequent unread read returns empty (zero double-delivery)
+      const page3 = readMessages(db, { agentId: sibling.id, unreadOnly: true })
+      expect(page3.messages).toEqual([])
+      expect(countUnreadMessages(db, sibling.id)).toBe(0)
+
+      // Full history read (unreadOnly: false) returns m1 + m2 on #findings without losing watermarks
+      const history = readMessages(db, {
+        agentId: sibling.id,
+        channelId: channels.findings.id,
+        unreadOnly: false,
+      })
+      expect(history.messages.map((m) => m.id)).toEqual([m1.id, m2.id])
+
+      // Parent receives m2 (#findings), m3 (#global), and m4 (childChannel), not its own m1
+      const parentRead = readMessages(db, { agentId: parent.id })
+      expect(parentRead.messages.map((m) => m.id)).toEqual([m2.id, m3.id, m4.id])
+      expect(readMessages(db, { agentId: parent.id }).messages).toEqual([])
+
+      // Watermarks are strictly monotonic and never regress
+      const wm = advanceMessageReadWatermark(db, parent.id, channels.findings.id, 0)
+      expect(wm.lastReadMessageId).toBe(m2.id)
+    } finally {
+      db.close()
+    }
+  })
+
+  it('validates message/channel inputs and cross-run isolation', () => {
+    const { db, run, channels, parent } = setupRunWithCohort()
+    try {
+      expect(() =>
+        postMessage(db, {
+          runId: run.id,
+          channelId: channels.findings.id,
+          senderLabel: ' ',
+          body: 'hi',
+        }),
+      ).toThrow(StoreValidationError)
+
+      expect(() =>
+        postMessage(db, {
+          runId: run.id,
+          channelId: channels.findings.id,
+          senderLabel: 'a1',
+          body: '',
+        }),
+      ).toThrow(StoreValidationError)
+
+      expect(() =>
+        postMessage(db, {
+          runId: run.id,
+          channelId: 'missing-channel',
+          senderLabel: 'a1',
+          body: 'hi',
+        }),
+      ).toThrow(StoreNotFoundError)
+
+      expect(() => readMessages(db, { agentId: parent.id, limit: 0 })).toThrow(StoreValidationError)
+      expect(() => advanceMessageReadWatermark(db, parent.id, channels.findings.id, -5)).toThrow(
+        StoreValidationError,
+      )
+    } finally {
+      db.close()
+    }
+  })
+})

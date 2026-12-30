@@ -1,0 +1,341 @@
+import type { DatabaseSync } from 'node:sqlite'
+import {
+  countAgentsByRun,
+  createAgent,
+  getAgent,
+  getAgentAncestors,
+  getAgentChildren,
+  getAgentDescendants,
+  isAgentDescendant,
+  listAgentsByRun,
+  pruneAgentSubtree,
+  recordAgentUsage,
+  resetOrphanedRunningAgents,
+  touchAgentActivity,
+  transitionAgentStatus,
+  updateAgentScopedChannel,
+  updateAgentSession,
+} from '@/store/agent-repo'
+import {
+  advanceMessageReadWatermark,
+  countUnreadMessages,
+  createChannel,
+  createScopedChannelForParent,
+  getChannel,
+  getChannelByName,
+  getChannelsByRun,
+  getMessageReadWatermark,
+  getSubscribedChannelsForAgent,
+  postMessage,
+  readMessages,
+} from '@/store/channel-message-repo'
+import {
+  getDatabasePragmas,
+  openDatabase,
+  withTransaction,
+  type DatabasePragmaState,
+  type OpenDatabaseOptions,
+  type TransactionMode,
+} from '@/store/database'
+import { getAppliedMigrations, getCurrentSchemaVersion } from '@/store/migrations'
+import {
+  appendEvent,
+  createProposal,
+  getBestVerifiedProposal,
+  getProposal,
+  listEvents,
+  listProposalsByRun,
+  recordProposalCriticVerdict,
+  recordProposalHumanDecision,
+  recordProposalVerifierResult,
+} from '@/store/proposal-event-repo'
+import type { RunDirectory } from '@/store/run-dir'
+import {
+  createRunWithDefaultChannels,
+  getRun,
+  listRuns,
+  setRunWinnerProposal,
+  updateRunStatus,
+} from '@/store/run-repo'
+import type {
+  AgentRecord,
+  AgentStatus,
+  AgentUsageDelta,
+  AppendEventInput,
+  ChannelKind,
+  ChannelRecord,
+  Clock,
+  CreateAgentInput,
+  CreateChannelInput,
+  CreateProposalInput,
+  CreateRunInput,
+  CreateRunResult,
+  EventRecord,
+  HumanDecision,
+  ListAgentsFilter,
+  ListEventsOptions,
+  ListProposalsFilter,
+  MessageReadRecord,
+  MessageRecord,
+  PostMessageInput,
+  ProposalRecord,
+  ReadMessagesOptions,
+  ReadMessagesResult,
+  RecordCriticVerdictInput,
+  RecordVerifierResultInput,
+  ResetOrphanedAgentsOptions,
+  ResetOrphanedAgentsResult,
+  RunRecord,
+  RunStatus,
+  SchemaMigrationRecord,
+  TransitionAgentStatusOptions,
+  VerifyDirection,
+} from '@/store/types'
+
+export class SprawlStore implements Disposable {
+  readonly db: DatabaseSync
+  readonly dbPath: string
+  readonly runDir: RunDirectory | null
+  private readonly clock: Clock | undefined
+
+  constructor(
+    db: DatabaseSync,
+    dbPath: string,
+    options: { readonly runDir?: RunDirectory; readonly clock?: Clock } = {},
+  ) {
+    this.db = db
+    this.dbPath = dbPath
+    this.runDir = options.runDir ?? null
+    this.clock = options.clock
+  }
+
+  static open(dbPath: string, options: OpenDatabaseOptions = {}): SprawlStore {
+    const db = openDatabase(dbPath, options)
+    return new SprawlStore(db, dbPath, options.clock ? { clock: options.clock } : {})
+  }
+
+  static openForRunDir(runDir: RunDirectory, options: OpenDatabaseOptions = {}): SprawlStore {
+    if (!options.readOnly) {
+      runDir.ensure()
+    }
+    const db = openDatabase(runDir.stateDbPath, options)
+    return new SprawlStore(db, runDir.stateDbPath, {
+      runDir,
+      ...(options.clock ? { clock: options.clock } : {}),
+    })
+  }
+
+  get isOpen(): boolean {
+    return this.db.isOpen
+  }
+
+  close(): void {
+    if (this.db.isOpen) {
+      this.db.close()
+    }
+  }
+
+  [Symbol.dispose](): void {
+    this.close()
+  }
+
+  getPragmas(): DatabasePragmaState {
+    return getDatabasePragmas(this.db)
+  }
+
+  getAppliedMigrations(): SchemaMigrationRecord[] {
+    return getAppliedMigrations(this.db)
+  }
+
+  getSchemaVersion(): number {
+    return getCurrentSchemaVersion(this.db)
+  }
+
+  transaction<T>(fn: () => T, mode: TransactionMode = 'IMMEDIATE'): T {
+    return withTransaction(this.db, fn, mode)
+  }
+
+  createRun(input: CreateRunInput): CreateRunResult {
+    return createRunWithDefaultChannels(this.db, input, this.clock)
+  }
+
+  getRun(runId: string): RunRecord | null {
+    return getRun(this.db, runId)
+  }
+
+  listRuns(options?: { readonly status?: RunStatus }): RunRecord[] {
+    return listRuns(this.db, options)
+  }
+
+  updateRunStatus(runId: string, status: RunStatus): RunRecord {
+    return updateRunStatus(this.db, runId, status, this.clock)
+  }
+
+  setRunWinnerProposal(runId: string, proposalId: string | null): RunRecord {
+    return setRunWinnerProposal(this.db, runId, proposalId, this.clock)
+  }
+
+  createAgent(input: CreateAgentInput): AgentRecord {
+    return createAgent(this.db, input, this.clock)
+  }
+
+  getAgent(agentId: string): AgentRecord | null {
+    return getAgent(this.db, agentId)
+  }
+
+  listAgents(runId: string, filter?: ListAgentsFilter): AgentRecord[] {
+    return listAgentsByRun(this.db, runId, filter)
+  }
+
+  countAgents(runId: string, filter?: ListAgentsFilter): number {
+    return countAgentsByRun(this.db, runId, filter)
+  }
+
+  transitionAgentStatus(
+    agentId: string,
+    nextStatus: AgentStatus,
+    options?: TransitionAgentStatusOptions,
+  ): AgentRecord {
+    return transitionAgentStatus(this.db, agentId, nextStatus, options, this.clock)
+  }
+
+  updateAgentSession(agentId: string, cliSessionId: string | null): AgentRecord {
+    return updateAgentSession(this.db, agentId, cliSessionId, this.clock)
+  }
+
+  updateAgentScopedChannel(agentId: string, scopedChannelId: string | null): AgentRecord {
+    return updateAgentScopedChannel(this.db, agentId, scopedChannelId, this.clock)
+  }
+
+  recordAgentUsage(agentId: string, delta: AgentUsageDelta): AgentRecord {
+    return recordAgentUsage(this.db, agentId, delta, this.clock)
+  }
+
+  touchAgentActivity(agentId: string): AgentRecord {
+    return touchAgentActivity(this.db, agentId, this.clock)
+  }
+
+  getAgentChildren(parentId: string): AgentRecord[] {
+    return getAgentChildren(this.db, parentId)
+  }
+
+  getAgentAncestors(agentId: string): AgentRecord[] {
+    return getAgentAncestors(this.db, agentId)
+  }
+
+  getAgentDescendants(agentId: string): AgentRecord[] {
+    return getAgentDescendants(this.db, agentId)
+  }
+
+  isAgentDescendant(ancestorId: string, candidateDescendantId: string): boolean {
+    return isAgentDescendant(this.db, ancestorId, candidateDescendantId)
+  }
+
+  pruneAgentSubtree(parentId: string, targetChildId: string): AgentRecord[] {
+    return pruneAgentSubtree(this.db, parentId, targetChildId, this.clock)
+  }
+
+  resetOrphanedRunningAgents(
+    runId: string,
+    options?: ResetOrphanedAgentsOptions,
+  ): ResetOrphanedAgentsResult {
+    return resetOrphanedRunningAgents(this.db, runId, options, this.clock)
+  }
+
+  createChannel(input: CreateChannelInput): ChannelRecord {
+    return createChannel(this.db, input, this.clock)
+  }
+
+  createScopedChannelForParent(runId: string, parentAgentId: string, name?: string): ChannelRecord {
+    return createScopedChannelForParent(this.db, runId, parentAgentId, name, this.clock)
+  }
+
+  getChannel(channelId: string): ChannelRecord | null {
+    return getChannel(this.db, channelId)
+  }
+
+  getChannelByName(runId: string, name: string): ChannelRecord | null {
+    return getChannelByName(this.db, runId, name)
+  }
+
+  getChannelsByRun(runId: string, kind?: ChannelKind): ChannelRecord[] {
+    return getChannelsByRun(this.db, runId, kind)
+  }
+
+  getSubscribedChannelsForAgent(agentId: string): ChannelRecord[] {
+    return getSubscribedChannelsForAgent(this.db, agentId)
+  }
+
+  getMessageReadWatermark(agentId: string, channelId: string): number {
+    return getMessageReadWatermark(this.db, agentId, channelId)
+  }
+
+  advanceMessageReadWatermark(
+    agentId: string,
+    channelId: string,
+    lastReadMessageId: number,
+  ): MessageReadRecord {
+    return advanceMessageReadWatermark(this.db, agentId, channelId, lastReadMessageId)
+  }
+
+  postChannelMessage(input: PostMessageInput): MessageRecord {
+    return postMessage(this.db, input, this.clock)
+  }
+
+  countUnreadMessages(agentId: string, channelId?: string): number {
+    return countUnreadMessages(this.db, agentId, channelId)
+  }
+
+  readMessages(options: ReadMessagesOptions): ReadMessagesResult {
+    return readMessages(this.db, options)
+  }
+
+  createProposal(input: CreateProposalInput): ProposalRecord {
+    return createProposal(this.db, input, this.clock)
+  }
+
+  getProposal(proposalId: string): ProposalRecord | null {
+    return getProposal(this.db, proposalId)
+  }
+
+  listProposals(runId: string, filter?: ListProposalsFilter): ProposalRecord[] {
+    return listProposalsByRun(this.db, runId, filter)
+  }
+
+  recordProposalVerifierResult(
+    proposalId: string,
+    input: RecordVerifierResultInput,
+  ): ProposalRecord {
+    return recordProposalVerifierResult(this.db, proposalId, input, this.clock)
+  }
+
+  recordProposalCriticVerdict(proposalId: string, input: RecordCriticVerdictInput): ProposalRecord {
+    return recordProposalCriticVerdict(this.db, proposalId, input, this.clock)
+  }
+
+  recordProposalHumanDecision(proposalId: string, decision: HumanDecision): ProposalRecord {
+    return recordProposalHumanDecision(this.db, proposalId, decision, this.clock)
+  }
+
+  getBestVerifiedProposal(runId: string, direction: VerifyDirection): ProposalRecord | null {
+    return getBestVerifiedProposal(this.db, runId, direction)
+  }
+
+  appendEvent(input: AppendEventInput): EventRecord {
+    return appendEvent(this.db, input, this.clock)
+  }
+
+  listEvents(runId: string, options?: ListEventsOptions): EventRecord[] {
+    return listEvents(this.db, runId, options)
+  }
+}
+
+export * from '@/store/agent-repo'
+export * from '@/store/channel-message-repo'
+export * from '@/store/database'
+export * from '@/store/migrations'
+export * from '@/store/proposal-event-repo'
+export * from '@/store/row-mappers'
+export * from '@/store/run-dir'
+export * from '@/store/run-repo'
+export * from '@/store/types'
