@@ -22,7 +22,7 @@ import {
   type LoadRunConfigOptions,
   type ResolvedRunConfig,
 } from '@/config'
-import { runCtl } from '@/ctl'
+import { runCtl } from '@/cli/ctl-core'
 
 export const CLI_NAME = 'sprawl'
 export const CLI_VERSION = packageJson.version

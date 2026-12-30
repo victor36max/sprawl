@@ -42,7 +42,7 @@ jobs:
           if-no-files-found: error
 
   smoke-binary:
-    name: Compiled binary smoke test
+    name: Compiled binary & npm tarball smoke test
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -59,6 +59,7 @@ jobs:
           key: bun-v1-ubuntu24-${{ runner.arch }}-${{ hashFiles('.tool-versions', 'bun.lock') }}
       - run: bun install --frozen-lockfile
       - run: bun run smoke:cli
+      - run: bun run smoke:npm
 
   # Always-reporting single gate check for branch protection.
   ci:

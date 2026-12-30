@@ -83,6 +83,28 @@ describe('ctl-shim', () => {
       args: ['ctl'],
     })
 
+    const bundledDist = join(dir, 'dist')
+    mkdirSync(bundledDist, { recursive: true })
+    const bundledCli = join(bundledDist, 'cli.js')
+    const bundledCtl = join(bundledDist, 'ctl.js')
+    writeFileSync(bundledCli, '#!/usr/bin/env node\n', 'utf8')
+    writeFileSync(bundledCtl, '#!/usr/bin/env node\n', 'utf8')
+
+    expect(
+      resolveCtlInvocation({
+        execPath: '/usr/local/bin/node',
+        argv1: bundledCli,
+        importMetaUrl: `file://${bundledCli}`,
+        cwd: dir,
+        ctlScriptPath: join(dir, 'missing-ctl.ts'),
+        env: { PATH: '' },
+      }),
+    ).toEqual({
+      kind: 'bundled-script',
+      command: '/usr/local/bin/node',
+      args: [bundledCtl],
+    })
+
     const fakeBinDir = join(dir, 'fake-bin')
     mkdirSync(fakeBinDir, { recursive: true })
     const fakeCtl = join(fakeBinDir, 'sprawl-ctl')
