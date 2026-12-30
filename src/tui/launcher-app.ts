@@ -2,6 +2,7 @@ import {
   type Component,
   decodePrintableKey,
   type Focusable,
+  isKeyRelease,
   Key,
   matchesKey,
   MouseRegion,
@@ -537,7 +538,7 @@ export class ExposureLauncherTui {
     }
     this.started = true
     this.removeInputListener = this.tui.addInputListener((data) => {
-      if (matchesKey(data, Key.ctrl('c'))) {
+      if (!isKeyRelease(data) && matchesKey(data, Key.ctrl('c'))) {
         this.complete({ kind: 'quit' })
         return { consume: true }
       }

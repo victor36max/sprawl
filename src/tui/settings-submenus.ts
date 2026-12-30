@@ -361,6 +361,7 @@ export class HarnessPoolSubmenu implements Component, Focusable {
   private orderedNames: string[]
   private selectedIndex = 0
   private notice: string | undefined
+  private noticeIsError = false
 
   private editingProfileName: string | undefined
   private editingFieldIndex = 0
@@ -453,6 +454,7 @@ export class HarnessPoolSubmenu implements Component, Focusable {
     this.editingProfileName = name
     this.editingFieldIndex = 0
     this.notice = undefined
+    this.noticeIsError = false
     this.editInputs.model.setValue(profile.model ?? '')
     this.editInputs.effort.setValue(profile.effort ?? '')
     this.editInputs.thinking.setValue(profile.thinking ?? '')
@@ -484,6 +486,7 @@ export class HarnessPoolSubmenu implements Component, Focusable {
       ...(existing.extraArgs !== undefined ? { extraArgs: existing.extraArgs } : {}),
     }
     this.notice = `Updated profile "${existing.name}".`
+    this.noticeIsError = false
     this.editingProfileName = undefined
     this.syncInputFocus()
     this.invalidate()
@@ -498,14 +501,17 @@ export class HarnessPoolSubmenu implements Component, Focusable {
     if (idx !== -1) {
       if (this.activePool.length <= 1) {
         this.notice = 'At least one harness profile must remain active.'
+        this.noticeIsError = true
         this.invalidate()
         return
       }
       this.activePool.splice(idx, 1)
       this.notice = undefined
+      this.noticeIsError = false
     } else {
       this.activePool.push(name)
       this.notice = undefined
+      this.noticeIsError = false
     }
     this.invalidate()
   }
@@ -696,10 +702,11 @@ export class HarnessPoolSubmenu implements Component, Focusable {
     }
 
     if (this.notice !== undefined) {
+      const noticeToken = this.noticeIsError ? 'FILTRATION' : 'Z10'
       lines.push(theme.paintLine('', safeWidth, bg))
       lines.push(
         theme.paintLine(
-          `  ${theme.style(this.notice, 'FILTRATION', undefined, { bold: true })}`,
+          `  ${theme.style(this.notice, noticeToken, undefined, { bold: true })}`,
           safeWidth,
           bg,
         ),

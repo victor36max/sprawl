@@ -696,7 +696,7 @@ export class RunConfiguratorPane implements Component, Focusable {
       lines.push(theme.paintLine('', safeWidth, bg))
       lines.push(
         theme.paintLine(
-          ` ${theme.style(this.statusNotice, 'FILTRATION', undefined, { bold: true })}`,
+          ` ${theme.style(this.statusNotice, 'Z10', undefined, { bold: true })}`,
           safeWidth,
           'Z4',
         ),

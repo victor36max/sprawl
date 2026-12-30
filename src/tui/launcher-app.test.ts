@@ -258,4 +258,34 @@ describe('ExposureLauncherTui', () => {
     const exitOutput = stripTerminalSequences(term.getCombinedOutput())
     expect(exitOutput).not.toContain('PROBLEM PROMPT')
   })
+
+  it('ignores Kitty Ctrl+C key-release events while still quitting on Ctrl+C key-press', async () => {
+    const term = new VirtualTerminal({ columns: 90, rows: 30 })
+    const resolved: LauncherAction[] = []
+    const launcher = new ExposureLauncherTui({
+      draft: makeDraft(),
+      recentRuns: RECENT_RUNS,
+      workspaceLabel: 'sprawl',
+      workspaceMode: 'repo',
+      initialTab: 'recent-runs',
+      terminal: term,
+      themeOptions: { color: 'none' },
+      onSaveDefaults: () => {},
+      onAction: (action) => {
+        resolved.push(action)
+      },
+    })
+
+    const runPromise = launcher.run()
+    // Kitty keyboard protocol flag 2 key-release for Ctrl+C (e.g., lifting keys after exiting Inspect)
+    term.sendInput('\u001b[99;5:3u')
+    expect(resolved).toEqual([])
+    expect(term.isStarted).toBe(true)
+
+    // Subsequent real Kitty Ctrl+C key-press quits cleanly
+    term.sendInput('\u001b[99;5u')
+    expect(await runPromise).toEqual({ kind: 'quit' })
+    expect(resolved).toEqual([{ kind: 'quit' }])
+    expect(term.isStarted).toBe(false)
+  })
 })

@@ -958,4 +958,66 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
     terminal.sendInput('\u001b')
     expect(invoked).toEqual(['quit'])
   })
+
+  it('ignores Kitty Ctrl+C key-release events while still shutting down on Ctrl+C key-press', () => {
+    const terminal = new VirtualTerminal({ columns: 90, rows: 30 })
+    const reasons: string[] = []
+    const app = new ExposureRecordTui({
+      state: createRunningState(),
+      terminal,
+      themeOptions: { color: 'none' },
+      actions: {
+        onPauseOrQuit: (reason) => {
+          reasons.push(reason)
+        },
+      },
+    })
+
+    app.start()
+    // Kitty keyboard protocol flag 2 key-release for Ctrl+C must NOT trigger sigint shutdown
+    terminal.sendInput('\u001b[99;5:3u')
+    expect(reasons).toEqual([])
+    expect(terminal.isStarted).toBe(true)
+
+    // Subsequent real Kitty Ctrl+C key-press triggers sigint shutdown cleanly
+    terminal.sendInput('\u001b[99;5u')
+    expect(reasons).toEqual(['sigint'])
+    expect(terminal.isStarted).toBe(false)
+  })
+
+  it('renders and closes the in-run c Settings overlay cleanly across 60, 90, and 140 columns in NO_COLOR', () => {
+    for (const columns of [60, 90, 140] as const) {
+      const terminal = new VirtualTerminal({ columns, rows: 28 })
+      const app = new ExposureRecordTui({
+        state: createRunningState({
+          settings: {
+            workspaceMode: 'worktree',
+            sandbox: false,
+            activePoolNames: ['agy', 'pi'],
+            criticProfileName: 'pi',
+            defaultSaveScope: 'project',
+          },
+        }),
+        terminal,
+        themeOptions: { color: 'none' },
+      })
+
+      app.start()
+      terminal.sendInput('c')
+      expect(app.isSettingsOverlayOpen()).toBe(true)
+      app.tui.renderNow()
+      const screenLines = app.tui.getScreenLines()
+      for (const line of screenLines) {
+        expect(visibleWidth(line)).toBeLessThanOrEqual(columns)
+        expect(hasColorOrStyleSgr(line)).toBe(false)
+      }
+      const plain = stripTerminalSequences(screenLines.join('\n'))
+      expect(plain).toContain('SETTINGS')
+      expect(plain).toContain('Max concurrent')
+
+      terminal.sendInput('\u001b')
+      expect(app.isSettingsOverlayOpen()).toBe(false)
+      app.stop(false)
+    }
+  })
 })

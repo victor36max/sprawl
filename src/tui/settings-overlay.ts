@@ -77,6 +77,7 @@ export class SettingsOverlayComponent implements Component, Focusable {
   private saveScope: ConfigScope
   private activeSubmenu: InlineValueEditorSubmenu | undefined
   private statusNotice: string | undefined
+  private statusNoticeIsError = false
   private isFocused = false
 
   private cachedWidth: number | undefined
@@ -278,10 +279,12 @@ export class SettingsOverlayComponent implements Component, Focusable {
 
   private applyPatch(patch: LiveGuardrailUpdate): void {
     this.statusNotice = 'Updated live run guardrails.'
+    this.statusNoticeIsError = false
     const res = this.callbacks.onUpdateGuardrails?.(patch)
     if (res && typeof res.catch === 'function') {
       void res.catch((error: unknown) => {
         this.statusNotice = `Update failed: ${error instanceof Error ? error.message : String(error)}`
+        this.statusNoticeIsError = true
         this.invalidate()
       })
     }
@@ -291,6 +294,7 @@ export class SettingsOverlayComponent implements Component, Focusable {
     const saveDefaults = this.callbacks.onSaveDefaults
     if (!saveDefaults) {
       this.statusNotice = 'Saving defaults is unavailable in read-only mode.'
+      this.statusNoticeIsError = true
       this.invalidate()
       return
     }
@@ -303,10 +307,12 @@ export class SettingsOverlayComponent implements Component, Focusable {
     invokeSaveDefaultsCallback(() => saveDefaults(this.saveScope, payload), this.saveScope, {
       onSuccess: (notice) => {
         this.statusNotice = notice
+        this.statusNoticeIsError = false
         this.invalidate()
       },
       onError: (message) => {
         this.statusNotice = `Save failed: ${message}`
+        this.statusNoticeIsError = true
         this.invalidate()
       },
     })
@@ -394,8 +400,9 @@ export class SettingsOverlayComponent implements Component, Focusable {
     }
 
     if (this.statusNotice !== undefined) {
+      const noticeToken = this.statusNoticeIsError ? 'FILTRATION' : 'Z10'
       bodyLines.push(
-        sheetRow(theme.style(this.statusNotice, 'FILTRATION', undefined, { bold: true })),
+        sheetRow(theme.style(this.statusNotice, noticeToken, undefined, { bold: true })),
       )
     }
 

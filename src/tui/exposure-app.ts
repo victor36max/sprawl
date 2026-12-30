@@ -2,6 +2,7 @@ import {
   type Component,
   decodePrintableKey,
   HStack,
+  isKeyRelease,
   Key,
   matchesKey,
   type OverlayHandle,
@@ -437,7 +438,7 @@ export class ExposureRecordTui {
     this.stopped = false
     this.summaryPrinted = false
     this.removeInputListener = this.tui.addInputListener((data) => {
-      if (matchesKey(data, Key.ctrl('c'))) {
+      if (!isKeyRelease(data) && matchesKey(data, Key.ctrl('c'))) {
         this.shutdown('sigint')
         return { consume: true }
       }
