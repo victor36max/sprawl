@@ -8,6 +8,7 @@ import { WorkspaceError, type WorkspaceDiffStats } from '@/workspace/types'
 export const DEFAULT_GIT_TIMEOUT_MS = 30_000
 const PROCESS_KILL_GRACE_MS = 3_000
 const PROCESS_KILL_REAP_FALLBACK_MS = 1_000
+const PROCESS_GROUP_POLL_MS = 25
 
 const GIT_ENV_KEYS_TO_STRIP = [
   'GIT_DIR',
@@ -82,18 +83,38 @@ function killProcessGroup(child: ChildProcess, signal: NodeJS.Signals): void {
   }
 }
 
+function isProcessGroupAlive(pid: number): boolean {
+  if (process.platform === 'win32') {
+    return false
+  }
+  try {
+    process.kill(-pid, 0)
+    return true
+  } catch (error) {
+    return typeof error === 'object' && error !== null && 'code' in error && error.code === 'EPERM'
+  }
+}
+
 export async function terminateChildProcessGroup(
   child: ChildProcess,
   graceMs = PROCESS_KILL_GRACE_MS,
   reapFallbackMs = PROCESS_KILL_REAP_FALLBACK_MS,
 ): Promise<void> {
-  if (child.exitCode !== null || child.signalCode !== null) {
+  const pid = child.pid
+  const isPosix = process.platform !== 'win32' && pid !== undefined
+  const groupAliveNow = (): boolean => isPosix && isProcessGroupAlive(pid)
+
+  const initiallyExited = child.exitCode !== null || child.signalCode !== null
+  if (initiallyExited && !groupAliveNow()) {
     return
   }
 
   await new Promise<void>((resolveExit) => {
     let settled = false
+    let leaderExited = initiallyExited
+    let leaderClosed = initiallyExited
     let reapTimer: ReturnType<typeof setTimeout> | undefined
+    let groupPollInterval: ReturnType<typeof setInterval> | undefined
 
     const finish = (): void => {
       if (settled) {
@@ -104,35 +125,82 @@ export async function terminateChildProcessGroup(
       if (reapTimer !== undefined) {
         clearTimeout(reapTimer)
       }
-      child.off('close', finish)
+      if (groupPollInterval !== undefined) {
+        clearInterval(groupPollInterval)
+      }
+      child.off('close', onClose)
       child.off('exit', onExit)
-      child.off('error', finish)
+      child.off('error', onError)
       resolveExit()
     }
 
-    const onExit = (): void => {
-      // Wait briefly for 'close' so stdio streams flush and the child is fully reaped.
+    const scheduleReapFallback = (delayMs: number): void => {
       if (reapTimer === undefined) {
-        reapTimer = setTimeout(finish, Math.min(reapFallbackMs, 250))
+        reapTimer = setTimeout(finish, delayMs)
         reapTimer.unref()
       }
     }
 
-    child.once('close', finish)
+    const maybeFinishOrWait = (): void => {
+      if (settled) {
+        return
+      }
+      if (!groupAliveNow()) {
+        if (leaderClosed) {
+          finish()
+          return
+        }
+        if (leaderExited) {
+          // Leader exited and no descendants remain; wait briefly for stdio 'close'.
+          scheduleReapFallback(Math.min(reapFallbackMs, 250))
+        }
+        return
+      }
+      // Descendants in -pid are still alive (e.g. leader exited while grandchild traps SIGTERM).
+      // Keep escalateTimer running and poll so we resolve promptly once descendants exit.
+      if (leaderExited && groupPollInterval === undefined) {
+        groupPollInterval = setInterval(() => {
+          maybeFinishOrWait()
+        }, PROCESS_GROUP_POLL_MS)
+        groupPollInterval.unref()
+      }
+    }
+
+    const onClose = (): void => {
+      leaderExited = true
+      leaderClosed = true
+      maybeFinishOrWait()
+    }
+
+    const onExit = (): void => {
+      leaderExited = true
+      maybeFinishOrWait()
+    }
+
+    const onError = (): void => {
+      leaderExited = true
+      leaderClosed = true
+      maybeFinishOrWait()
+    }
+
+    child.once('close', onClose)
     child.once('exit', onExit)
-    child.once('error', finish)
+    child.once('error', onError)
 
     killProcessGroup(child, 'SIGTERM')
 
+    if (initiallyExited) {
+      maybeFinishOrWait()
+    }
+
     const escalateTimer = setTimeout(() => {
-      if (child.exitCode === null && child.signalCode === null) {
+      const leaderStillRunning = child.exitCode === null && child.signalCode === null
+      if (leaderStillRunning || groupAliveNow()) {
         killProcessGroup(child, 'SIGKILL')
       }
-      // Wait for 'close' to confirm the child is reaped, with a short safety fallback.
-      if (reapTimer === undefined) {
-        reapTimer = setTimeout(finish, reapFallbackMs)
-        reapTimer.unref()
-      }
+      // Confirm group teardown / reaping with a short safety fallback.
+      maybeFinishOrWait()
+      scheduleReapFallback(reapFallbackMs)
     }, graceMs)
     escalateTimer.unref()
   })
@@ -486,7 +554,10 @@ export async function computeCommitDiffStats(options: {
   const signalOpt = options.signal !== undefined ? { signal: options.signal } : {}
   const numstat = await runGit(
     [
+      '-c',
+      'color.ui=false',
       'diff',
+      '--no-color',
       '--no-ext-diff',
       '--no-textconv',
       '--numstat',
@@ -513,10 +584,13 @@ export async function createSquashPatch(options: {
   const result = await runGit(
     [
       '-c',
+      'color.ui=false',
+      '-c',
       'diff.noprefix=false',
       '-c',
       'diff.mnemonicPrefix=false',
       'diff',
+      '--no-color',
       '--no-ext-diff',
       '--no-textconv',
       '--src-prefix=a/',

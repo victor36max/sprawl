@@ -726,4 +726,223 @@ describe('mode-aware result promotion — non-repo mode', () => {
       }),
     ).rejects.toMatchObject({ code: 'WORKSPACE_NOT_FOUND' })
   })
+
+  it('allows symlinked outputDir and symlinked parent ancestors while still rejecting broken symlinks and internal output symlinks', async () => {
+    const projectDir = await makeTempDir('sprawl-promote-symlink-out-')
+    const detection = await detectWorkspace(projectDir)
+    if (detection.mode !== 'non-repo') {
+      throw new Error('Expected non-repo mode')
+    }
+    const runDir = join(projectDir, '.sprawl', 'runs', 'run-sym-01')
+    const manager = createWorkspaceManager({ runId: 'run-sym-01', detection, runDir })
+    const winner = await manager.createRootWorkspace('w1')
+
+    await writeFile(join(winner.path, 'result.md'), '# Exported via symlink\n', 'utf8')
+    await mkdir(join(winner.path, 'nested'), { recursive: true })
+    await writeFile(join(winner.path, 'nested', 'data.csv'), 'k,v\n1,2\n', 'utf8')
+
+    const reportInput = makeReportInput({
+      runId: 'run-sym-01',
+      mode: 'non-repo',
+      rootPath: detection.rootPath,
+      winnerAgentId: 'w1',
+    })
+
+    const linkHost = await makeTempDir('sprawl-symlink-host-')
+    const realTargetA = await makeTempDir('sprawl-symlink-target-a-')
+    const realTargetB = await makeTempDir('sprawl-symlink-target-b-')
+
+    // 1. Direct symlinked outputDir (e.g. --output /path/to/symlink-dir).
+    const symlinkedOutDir = join(linkHost, 'out-link')
+    await symlink(realTargetA, symlinkedOutDir, 'dir')
+
+    const resA = await promoteNonRepoResult({
+      runId: 'run-sym-01',
+      detection,
+      runDir,
+      winnerAgentId: 'w1',
+      winnerWorkspacePath: winner.path,
+      artifacts: ['result.md', 'nested'],
+      outputDir: symlinkedOutDir,
+      reportInput,
+    })
+    expect(resA.outputDir).toBe(symlinkedOutDir)
+    expect(await readFile(join(realTargetA, 'result.md'), 'utf8')).toBe('# Exported via symlink\n')
+    expect(await readFile(join(realTargetA, 'nested', 'data.csv'), 'utf8')).toBe('k,v\n1,2\n')
+    expect(await readFile(join(realTargetA, REPORT_FILENAME), 'utf8')).toContain('run-sym-01')
+
+    // Re-exporting into the same symlinked outputDir still refuses to overwrite existing files.
+    await expect(
+      promoteNonRepoResult({
+        runId: 'run-sym-01',
+        detection,
+        runDir,
+        winnerAgentId: 'w1',
+        winnerWorkspacePath: winner.path,
+        artifacts: ['result.md'],
+        outputDir: symlinkedOutDir,
+        reportInput,
+      }),
+    ).rejects.toMatchObject({ code: 'FILE_EXISTS' })
+
+    // 2. New nested outputDir beneath a symlinked parent ancestor (mirrors macOS /tmp/my-run).
+    const symlinkedParent = join(linkHost, 'tmp-like-link')
+    await symlink(realTargetB, symlinkedParent, 'dir')
+    const nestedUnderSymlink = join(symlinkedParent, 'sub', 'my-run')
+
+    const resB = await promoteNonRepoResult({
+      runId: 'run-sym-01',
+      detection,
+      runDir,
+      winnerAgentId: 'w1',
+      winnerWorkspacePath: winner.path,
+      artifacts: ['result.md'],
+      outputDir: nestedUnderSymlink,
+      reportInput,
+    })
+    expect(resB.outputDir).toBe(nestedUnderSymlink)
+    expect(await readFile(join(realTargetB, 'sub', 'my-run', 'result.md'), 'utf8')).toBe(
+      '# Exported via symlink\n',
+    )
+
+    // 3. Broken/dangling symlink or symlink to a regular file must still be rejected as FILE_EXISTS.
+    const danglingLink = join(linkHost, 'dangling-link')
+    await symlink(join(linkHost, 'nonexistent-target'), danglingLink, 'dir')
+    await expect(
+      promoteNonRepoResult({
+        runId: 'run-sym-01',
+        detection,
+        runDir,
+        winnerAgentId: 'w1',
+        winnerWorkspacePath: winner.path,
+        artifacts: ['result.md'],
+        outputDir: join(danglingLink, 'out'),
+        reportInput,
+      }),
+    ).rejects.toMatchObject({ code: 'FILE_EXISTS' })
+
+    const plainFile = join(linkHost, 'plain.txt')
+    await writeFile(plainFile, 'not a dir\n', 'utf8')
+    const linkToFile = join(linkHost, 'link-to-file')
+    await symlink(plainFile, linkToFile)
+    await expect(
+      promoteNonRepoResult({
+        runId: 'run-sym-01',
+        detection,
+        runDir,
+        winnerAgentId: 'w1',
+        winnerWorkspacePath: winner.path,
+        artifacts: ['result.md'],
+        outputDir: linkToFile,
+        reportInput,
+      }),
+    ).rejects.toMatchObject({ code: 'FILE_EXISTS' })
+
+    // 4. Symlink-to-directory planted INSIDE outputDir is strictly rejected by lstat() (atomic refusal).
+    const outWithInternalSymlink = await makeTempDir('sprawl-internal-symlink-out-')
+    const outsideDir = await makeTempDir('sprawl-outside-target-')
+    await symlink(outsideDir, join(outWithInternalSymlink, 'nested'), 'dir')
+
+    await expect(
+      promoteNonRepoResult({
+        runId: 'run-sym-01',
+        detection,
+        runDir,
+        winnerAgentId: 'w1',
+        winnerWorkspacePath: winner.path,
+        artifacts: ['result.md', 'nested'],
+        outputDir: outWithInternalSymlink,
+        reportInput,
+      }),
+    ).rejects.toMatchObject({ code: 'FILE_EXISTS' })
+    await expect(lstat(join(outWithInternalSymlink, 'result.md'))).rejects.toThrow()
+    await expect(lstat(join(outsideDir, 'data.csv'))).rejects.toThrow()
+
+    // 5. Repo promotion also supports symlinked outputDir and symlinked parent ancestors for report export.
+    const { repoDir, baseCommit } = await createTempGitRepo()
+    const repoDetection = await detectWorkspace(repoDir)
+    if (repoDetection.mode !== 'repo') {
+      throw new Error('Expected repo mode')
+    }
+    const repoRunDir = join(repoDir, '.sprawl', 'runs', 'run-sym-repo')
+    const repoManager = createWorkspaceManager({
+      runId: 'run-sym-repo',
+      detection: repoDetection,
+      runDir: repoRunDir,
+    })
+    const repoWinner = await repoManager.createRootWorkspace('a1')
+    const repoReportExportDir = join(symlinkedParent, 'repo-report', 'out')
+
+    const repoPromoted = await promoteRepoResult({
+      runId: 'run-sym-repo',
+      detection: repoDetection,
+      runDir: repoRunDir,
+      winnerAgentId: 'a1',
+      winnerWorkspacePath: repoWinner.path,
+      strategy: 'result-only',
+      outputDir: repoReportExportDir,
+      reportInput: makeReportInput({
+        runId: 'run-sym-repo',
+        mode: 'repo',
+        rootPath: repoDetection.rootPath,
+        baseCommit,
+        winnerAgentId: 'a1',
+      }),
+    })
+    expect(repoPromoted.exportedReportPath).toBe(join(repoReportExportDir, REPORT_FILENAME))
+    expect(
+      await readFile(join(realTargetB, 'repo-report', 'out', REPORT_FILENAME), 'utf8'),
+    ).toContain('run-sym-repo')
+
+    // 6. AbortSignal cancels both repo and non-repo promotion cleanly without side effects.
+    const aborted = new AbortController()
+    aborted.abort(new Error('Ctrl-C during promotion'))
+
+    await expect(
+      promoteRepoResult({
+        runId: 'run-sym-repo',
+        detection: repoDetection,
+        runDir: repoRunDir,
+        winnerAgentId: 'a1',
+        winnerWorkspacePath: repoWinner.path,
+        strategy: 'branch',
+        branchName: 'sprawl/should-not-exist',
+        signal: aborted.signal,
+        reportInput: makeReportInput({
+          runId: 'run-sym-repo',
+          mode: 'repo',
+          rootPath: repoDetection.rootPath,
+          baseCommit,
+          winnerAgentId: 'a1',
+        }),
+      }),
+    ).rejects.toMatchObject({ code: 'ABORTED' })
+
+    const branchCheck = await runGit(
+      ['show-ref', '--verify', 'refs/heads/sprawl/should-not-exist'],
+      {
+        cwd: repoDir,
+        allowFailure: true,
+      },
+    )
+    expect(branchCheck.exitCode).not.toBe(0)
+
+    const abortedNonRepoOut = join(linkHost, 'aborted-nonrepo-out')
+    await expect(
+      promoteNonRepoResult({
+        runId: 'run-sym-01',
+        detection,
+        runDir,
+        winnerAgentId: 'w1',
+        winnerWorkspacePath: winner.path,
+        artifacts: ['result.md'],
+        outputDir: abortedNonRepoOut,
+        signal: aborted.signal,
+        reportInput,
+      }),
+    ).rejects.toMatchObject({ code: 'ABORTED' })
+    await expect(lstat(abortedNonRepoOut)).rejects.toThrow()
+
+    await repoManager.cleanupRunWorkspaces({ removeInternalRefs: true })
+  })
 })

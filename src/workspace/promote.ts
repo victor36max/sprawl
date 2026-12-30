@@ -36,15 +36,35 @@ interface ResolvedArtifactPlan {
   readonly files: readonly { readonly sourceFile: string; readonly relativeFile: string }[]
 }
 
-async function findNonDirectoryConflict(targetDir: string): Promise<string | null> {
-  let current = resolve(targetDir)
+function assertNotAborted(signal: AbortSignal | undefined, operation: string): void {
+  if (signal?.aborted) {
+    throw new WorkspaceError('ABORTED', `${operation} aborted`, {
+      operation,
+      aborted: true,
+      reason: signal.reason,
+    })
+  }
+}
+
+/**
+ * Checks `outputDir` and its external ancestors for non-directory conflicts using `stat()`.
+ * Follows symlinks to valid directories (e.g. macOS `/tmp` -> `/private/tmp` or a symlinked
+ * `--output` target) while still rejecting regular files, symlinks to files, and broken symlinks.
+ */
+async function findExternalDirectoryConflict(outputDir: string): Promise<string | null> {
+  let current = resolve(outputDir)
   for (;;) {
     if (await pathExists(current)) {
-      const entryStat = await lstat(current)
-      if (!entryStat.isDirectory()) {
+      try {
+        const targetStat = await stat(current)
+        if (!targetStat.isDirectory()) {
+          return current
+        }
+        return null
+      } catch {
+        // Entry exists via lstat() but stat() failed (e.g. broken/dangling symlink or symlink loop).
         return current
       }
-      return null
     }
     const parent = dirname(current)
     if (parent === current) {
@@ -52,6 +72,32 @@ async function findNonDirectoryConflict(targetDir: string): Promise<string | nul
     }
     current = parent
   }
+}
+
+/**
+ * Strictly checks directories nested inside `outputDir` using `lstat()` so symlinks
+ * planted inside `outputDir` are never followed and regular files are rejected.
+ */
+async function findInternalDirectoryConflict(
+  outputDir: string,
+  targetDir: string,
+): Promise<string | null> {
+  const normalizedRoot = resolve(outputDir)
+  let current = resolve(targetDir)
+  while (current !== normalizedRoot && isPathWithin(normalizedRoot, current)) {
+    if (await pathExists(current)) {
+      const entryStat = await lstat(current)
+      if (!entryStat.isDirectory()) {
+        return current
+      }
+    }
+    const parent = dirname(current)
+    if (parent === current) {
+      break
+    }
+    current = parent
+  }
+  return null
 }
 
 function addAncestorsWithin(rootDir: string, targetPath: string, collector: Set<string>): void {
@@ -194,25 +240,17 @@ async function resolveDeclaredArtifact(options: {
     let resolvedKind: 'sandbox' | 'shared'
     let allowedRoot: string
 
-    if (candidate.sourceKind === 'sandbox') {
-      if (isPathWithin(options.winnerWorkspaceReal, realSource)) {
-        resolvedKind = 'sandbox'
-        allowedRoot = options.winnerWorkspaceReal
-      } else if (
-        candidate.viaSharedSymlink &&
-        options.sharedDirReal !== null &&
-        isPathWithin(options.sharedDirReal, realSource)
-      ) {
-        resolvedKind = 'shared'
-        allowedRoot = options.sharedDirReal
-      } else {
-        throw new WorkspaceError(
-          'PATH_TRAVERSAL',
-          `Declared artifact "${trimmed}" follows a symlink outside the allowed workspace boundary.`,
-          { declaredPath: trimmed, resolvedPath: realSource },
-        )
-      }
-    } else if (options.sharedDirReal !== null && isPathWithin(options.sharedDirReal, realSource)) {
+    if (
+      candidate.sourceKind === 'sandbox' &&
+      isPathWithin(options.winnerWorkspaceReal, realSource)
+    ) {
+      resolvedKind = 'sandbox'
+      allowedRoot = options.winnerWorkspaceReal
+    } else if (
+      options.sharedDirReal !== null &&
+      isPathWithin(options.sharedDirReal, realSource) &&
+      (candidate.sourceKind === 'shared' || candidate.viaSharedSymlink)
+    ) {
       resolvedKind = 'shared'
       allowedRoot = options.sharedDirReal
     } else {
@@ -271,9 +309,11 @@ function enrichReportWithPromotion(
 }
 
 export async function promoteRepoResult(options: RepoPromoteOptions): Promise<RepoPromoteResult> {
+  assertNotAborted(options.signal, `promoteRepoResult(${options.runId})`)
   const safeRunId = assertSafeIdentifier(options.runId, 'runId')
   const safeWinnerId = assertSafeIdentifier(options.winnerAgentId, 'winnerAgentId')
   const timeoutMs = options.gitTimeoutMs ?? DEFAULT_GIT_TIMEOUT_MS
+  const signalOpt = options.signal !== undefined ? { signal: options.signal } : {}
   const dirs = resolveRunDirectories(options.runDir)
 
   if (!(await pathExists(options.winnerWorkspacePath))) {
@@ -288,7 +328,7 @@ export async function promoteRepoResult(options: RepoPromoteOptions): Promise<Re
     options.outputDir !== undefined ? join(resolve(options.outputDir), REPORT_FILENAME) : null
   if (options.outputDir !== undefined) {
     const resolvedOutputDir = resolve(options.outputDir)
-    const outputDirConflict = await findNonDirectoryConflict(resolvedOutputDir)
+    const outputDirConflict = await findExternalDirectoryConflict(resolvedOutputDir)
     if (outputDirConflict !== null) {
       throw new WorkspaceError(
         'FILE_EXISTS',
@@ -312,6 +352,7 @@ export async function promoteRepoResult(options: RepoPromoteOptions): Promise<Re
       cwd: options.detection.rootPath,
       timeoutMs,
       allowFailure: true,
+      ...signalOpt,
     })
     if (refFormatCheck.exitCode !== 0) {
       throw new WorkspaceError(
@@ -327,6 +368,7 @@ export async function promoteRepoResult(options: RepoPromoteOptions): Promise<Re
         cwd: options.detection.rootPath,
         timeoutMs,
         allowFailure: true,
+        ...signalOpt,
       },
     )
     if (existingBranch.exitCode === 0 && !options.forceBranch) {
@@ -346,6 +388,7 @@ export async function promoteRepoResult(options: RepoPromoteOptions): Promise<Re
     repoRoot: options.detection.rootPath,
     message: `sprawl(${safeRunId}): winning solution from ${safeWinnerId}`,
     timeoutMs,
+    ...signalOpt,
   })
   const winningCommit = snapshot.commit
 
@@ -354,6 +397,7 @@ export async function promoteRepoResult(options: RepoPromoteOptions): Promise<Re
     baseCommit: options.detection.baseCommit,
     targetCommit: winningCommit,
     timeoutMs,
+    ...signalOpt,
   })
 
   const patchContent = await createSquashPatch({
@@ -361,6 +405,7 @@ export async function promoteRepoResult(options: RepoPromoteOptions): Promise<Re
     baseCommit: options.detection.baseCommit,
     targetCommit: winningCommit,
     timeoutMs,
+    ...signalOpt,
   })
 
   const patchPath = join(dirs.resultDir, WINNER_PATCH_FILENAME)
@@ -376,6 +421,7 @@ export async function promoteRepoResult(options: RepoPromoteOptions): Promise<Re
     await runGit(branchArgs, {
       cwd: options.detection.rootPath,
       timeoutMs,
+      ...signalOpt,
     })
     promotionTarget = `branch \`${resolvedBranchName}\` (${winningCommit.slice(0, 12)})`
   } else if (options.strategy === 'patch') {
@@ -384,6 +430,7 @@ export async function promoteRepoResult(options: RepoPromoteOptions): Promise<Re
         cwd: options.detection.rootPath,
         timeoutMs,
         allowFailure: true,
+        ...signalOpt,
       })
       if (checkResult.exitCode !== 0) {
         throw new WorkspaceError(
@@ -395,6 +442,7 @@ export async function promoteRepoResult(options: RepoPromoteOptions): Promise<Re
       await runGit(['apply', patchPath], {
         cwd: options.detection.rootPath,
         timeoutMs,
+        ...signalOpt,
       })
       patchApplied = true
     }
@@ -430,6 +478,7 @@ export async function promoteRepoResult(options: RepoPromoteOptions): Promise<Re
 export async function promoteNonRepoResult(
   options: NonRepoPromoteOptions,
 ): Promise<NonRepoPromoteResult> {
+  assertNotAborted(options.signal, `promoteNonRepoResult(${options.runId})`)
   const safeRunId = assertSafeIdentifier(options.runId, 'runId')
   const safeWinnerId = assertSafeIdentifier(options.winnerAgentId, 'winnerAgentId')
   const dirs = resolveRunDirectories(options.runDir)
@@ -514,13 +563,13 @@ export async function promoteNonRepoResult(
     }
   }
 
-  const outputDirConflict = await findNonDirectoryConflict(outputDir)
+  const outputDirConflict = await findExternalDirectoryConflict(outputDir)
   if (outputDirConflict !== null) {
     collidingPaths.add(outputDirConflict)
   }
 
   for (const destDir of plannedDirs) {
-    const conflict = await findNonDirectoryConflict(destDir)
+    const conflict = await findInternalDirectoryConflict(outputDir, destDir)
     if (conflict !== null) {
       collidingPaths.add(conflict)
     }
@@ -541,6 +590,7 @@ export async function promoteNonRepoResult(
     )
   }
 
+  assertNotAborted(options.signal, `promoteNonRepoResult(${options.runId})`)
   await mkdir(dirs.resultDir, { recursive: true })
   await mkdir(outputDir, { recursive: true })
 

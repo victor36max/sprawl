@@ -91,6 +91,10 @@ export interface WorkspaceDiffStats {
   readonly changedFiles: readonly string[]
 }
 
+export interface WorkspaceOperationOptions {
+  readonly signal?: AbortSignal
+}
+
 export interface WorkspaceManagerOptions {
   readonly runId: string
   readonly detection: WorkspaceDetection
@@ -101,9 +105,10 @@ export interface WorkspaceManagerOptions {
   readonly maxSeedFiles?: number
   readonly seedInitialInputs?: boolean
   readonly gitTimeoutMs?: number
+  readonly signal?: AbortSignal
 }
 
-export interface CleanupRunWorkspacesOptions {
+export interface CleanupRunWorkspacesOptions extends WorkspaceOperationOptions {
   readonly preserveAgentIds?: ReadonlySet<string> | readonly string[]
   readonly removeInternalRefs?: boolean
 }
@@ -183,17 +188,21 @@ export interface SprawlReportInput {
   readonly agents: readonly ReportAgentNode[]
 }
 
-export interface RepoPromoteOptions {
+export interface BasePromoteOptions {
   readonly runId: string
-  readonly detection: RepoWorkspaceDetection
   readonly runDir: string
   readonly winnerAgentId: string
   readonly winnerWorkspacePath: string
+  readonly outputDir?: string
+  readonly reportInput: SprawlReportInput
+  readonly signal?: AbortSignal
+}
+
+export interface RepoPromoteOptions extends BasePromoteOptions {
+  readonly detection: RepoWorkspaceDetection
   readonly strategy: RepoPromotionStrategy
   readonly branchName?: string
   readonly forceBranch?: boolean
-  readonly outputDir?: string
-  readonly reportInput: SprawlReportInput
   readonly gitTimeoutMs?: number
 }
 
@@ -210,15 +219,9 @@ export interface RepoPromoteResult {
   readonly diffStats: WorkspaceDiffStats
 }
 
-export interface NonRepoPromoteOptions {
-  readonly runId: string
+export interface NonRepoPromoteOptions extends BasePromoteOptions {
   readonly detection: NonRepoWorkspaceDetection
-  readonly runDir: string
-  readonly winnerAgentId: string
-  readonly winnerWorkspacePath: string
   readonly artifacts: readonly string[]
-  readonly outputDir?: string
-  readonly reportInput: SprawlReportInput
 }
 
 export interface ExportedArtifact {

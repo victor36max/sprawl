@@ -355,6 +355,65 @@ describe('WorkspaceManager — repo mode stateful lifecycle', () => {
 
     await manager.cleanupRunWorkspaces()
   })
+
+  it('threads AbortSignal through WorkspaceManager options and methods and handles color.diff=always in inspectAgentDiff', async () => {
+    const { repoDir } = await createTempGitRepo()
+    await runGit(['config', 'color.diff', 'always'], { cwd: repoDir })
+    await runGit(['config', 'color.ui', 'always'], { cwd: repoDir })
+
+    const detection = await detectWorkspace(repoDir)
+    const runDir = join(repoDir, '.sprawl', 'runs', 'run-repo-signal')
+
+    const runController = new AbortController()
+    const manager = createWorkspaceManager({
+      runId: 'run-repo-signal',
+      detection,
+      runDir,
+      signal: runController.signal,
+    })
+
+    const a1 = await manager.createRootWorkspace('a1')
+    await writeFile(join(a1.path, 'app.ts'), 'export const version = 42\n', 'utf8')
+
+    // inspectAgentDiff parses numstat cleanly even under color.diff=always / color.ui=always.
+    const stats = await manager.inspectAgentDiff('a1')
+    expect(stats.filesChanged).toBe(1)
+    expect(stats.changedFiles).toEqual(['app.ts'])
+
+    // Per-call AbortSignal cancels an individual operation without aborting the manager.
+    const callController = new AbortController()
+    callController.abort(new Error('per-call cancel'))
+    await expect(
+      manager.inspectAgentDiff('a1', { signal: callController.signal }),
+    ).rejects.toMatchObject({
+      name: 'WorkspaceError',
+      code: 'ABORTED',
+    })
+    await expect(
+      manager.cleanupRunWorkspaces({ signal: callController.signal }),
+    ).rejects.toMatchObject({
+      name: 'WorkspaceError',
+      code: 'ABORTED',
+    })
+
+    // Aborting the manager's run-level signal rejects subsequent operations cleanly.
+    runController.abort(new Error('Ctrl-C'))
+    await expect(manager.createRootWorkspace('a2')).rejects.toMatchObject({ code: 'ABORTED' })
+    await expect(manager.snapshotParent('a1')).rejects.toMatchObject({ code: 'ABORTED' })
+    await expect(manager.createChildWorkspaces('a1', ['a1.1'])).rejects.toMatchObject({
+      code: 'ABORTED',
+    })
+    await expect(manager.reconnectAgentWorkspace('a1')).rejects.toMatchObject({ code: 'ABORTED' })
+    await expect(manager.removeAgentWorkspace('a1')).rejects.toMatchObject({ code: 'ABORTED' })
+
+    // A fresh manager without an aborted signal cleans up the worktree cleanly.
+    const cleanupManager = createWorkspaceManager({
+      runId: 'run-repo-signal',
+      detection,
+      runDir,
+    })
+    await cleanupManager.cleanupRunWorkspaces({ removeInternalRefs: true })
+  })
 })
 
 describe('WorkspaceManager — non-repo mode stateful lifecycle', () => {

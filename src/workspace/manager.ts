@@ -24,6 +24,7 @@ import {
   type WorkspaceDetection,
   type WorkspaceDiffStats,
   type WorkspaceManagerOptions,
+  type WorkspaceOperationOptions,
 } from '@/workspace/types'
 
 export const DEFAULT_MAX_SEED_BYTES = 10 * 1024 * 1024 // 10 MiB
@@ -148,6 +149,7 @@ export class WorkspaceManager {
   private readonly maxSeedFiles: number
   private readonly seedInitialInputs: boolean
   private readonly gitTimeoutMs: number
+  private readonly signal: AbortSignal | undefined
   private readonly workspaces = new Map<string, AgentWorkspace>()
   private readonly warningList: string[]
   private initPromise: Promise<RunDirectories> | null = null
@@ -170,7 +172,25 @@ export class WorkspaceManager {
     this.maxSeedFiles = options.maxSeedFiles ?? DEFAULT_MAX_SEED_FILES
     this.seedInitialInputs = options.seedInitialInputs ?? true
     this.gitTimeoutMs = options.gitTimeoutMs ?? DEFAULT_GIT_TIMEOUT_MS
+    this.signal = options.signal
     this.warningList = [...options.detection.warnings]
+  }
+
+  private resolveSignal(callSignal?: AbortSignal): AbortSignal | undefined {
+    if (this.signal !== undefined && callSignal !== undefined) {
+      return AbortSignal.any([this.signal, callSignal])
+    }
+    return callSignal ?? this.signal
+  }
+
+  private assertNotAborted(signal: AbortSignal | undefined, operation: string): void {
+    if (signal?.aborted) {
+      throw new WorkspaceError('ABORTED', `${operation} aborted`, {
+        operation,
+        aborted: true,
+        reason: signal.reason,
+      })
+    }
   }
 
   get warnings(): readonly string[] {
@@ -260,11 +280,19 @@ export class WorkspaceManager {
     }
   }
 
-  async createRootWorkspace(agentId: string): Promise<AgentWorkspace> {
-    return this.runSerialized(() => this.createRootWorkspaceUnlocked(agentId))
+  async createRootWorkspace(
+    agentId: string,
+    options?: WorkspaceOperationOptions,
+  ): Promise<AgentWorkspace> {
+    const signal = this.resolveSignal(options?.signal)
+    return this.runSerialized(() => this.createRootWorkspaceUnlocked(agentId, signal))
   }
 
-  private async createRootWorkspaceUnlocked(agentId: string): Promise<AgentWorkspace> {
+  private async createRootWorkspaceUnlocked(
+    agentId: string,
+    signal: AbortSignal | undefined,
+  ): Promise<AgentWorkspace> {
+    this.assertNotAborted(signal, `createRootWorkspace(${agentId})`)
     const safeAgentId = assertSafeIdentifier(agentId, 'agentId')
     await this.init()
 
@@ -279,11 +307,13 @@ export class WorkspaceManager {
 
     const agentSharedDir = join(this.directories.sharedDir, safeAgentId)
     await mkdir(agentSharedDir, { recursive: true })
+    const signalOpt = signal !== undefined ? { signal } : {}
 
     if (this.detection.mode === 'repo') {
       await runGit(['worktree', 'add', '--detach', workspacePath, this.detection.baseCommit], {
         cwd: this.detection.rootPath,
         timeoutMs: this.gitTimeoutMs,
+        ...signalOpt,
       })
 
       const record = this.buildAgentWorkspaceRecord({
@@ -328,11 +358,19 @@ export class WorkspaceManager {
     return record
   }
 
-  async snapshotParent(parentAgentId: string): Promise<ParentSnapshotResult> {
-    return this.runSerialized(() => this.snapshotParentUnlocked(parentAgentId))
+  async snapshotParent(
+    parentAgentId: string,
+    options?: WorkspaceOperationOptions,
+  ): Promise<ParentSnapshotResult> {
+    const signal = this.resolveSignal(options?.signal)
+    return this.runSerialized(() => this.snapshotParentUnlocked(parentAgentId, signal))
   }
 
-  private async snapshotParentUnlocked(parentAgentId: string): Promise<ParentSnapshotResult> {
+  private async snapshotParentUnlocked(
+    parentAgentId: string,
+    signal: AbortSignal | undefined,
+  ): Promise<ParentSnapshotResult> {
+    this.assertNotAborted(signal, `snapshotParent(${parentAgentId})`)
     if (this.detection.mode !== 'repo') {
       throw new WorkspaceError(
         'MODE_MISMATCH',
@@ -358,6 +396,7 @@ export class WorkspaceManager {
       message: `sprawl snapshot ${this.runId}/${safeParentId}`,
       refName,
       timeoutMs: this.gitTimeoutMs,
+      ...(signal !== undefined ? { signal } : {}),
     })
 
     return {
@@ -368,8 +407,12 @@ export class WorkspaceManager {
     }
   }
 
-  async createChildWorkspace(parentAgentId: string, childAgentId: string): Promise<AgentWorkspace> {
-    const [child] = await this.createChildWorkspaces(parentAgentId, [childAgentId])
+  async createChildWorkspace(
+    parentAgentId: string,
+    childAgentId: string,
+    options?: WorkspaceOperationOptions,
+  ): Promise<AgentWorkspace> {
+    const [child] = await this.createChildWorkspaces(parentAgentId, [childAgentId], options)
     if (child === undefined) {
       throw new WorkspaceError(
         'WORKSPACE_NOT_FOUND',
@@ -382,16 +425,20 @@ export class WorkspaceManager {
   async createChildWorkspaces(
     parentAgentId: string,
     childAgentIds: readonly string[],
+    options?: WorkspaceOperationOptions,
   ): Promise<readonly AgentWorkspace[]> {
+    const signal = this.resolveSignal(options?.signal)
     return this.runSerialized(() =>
-      this.createChildWorkspacesUnlocked(parentAgentId, childAgentIds),
+      this.createChildWorkspacesUnlocked(parentAgentId, childAgentIds, signal),
     )
   }
 
   private async createChildWorkspacesUnlocked(
     parentAgentId: string,
     childAgentIds: readonly string[],
+    signal: AbortSignal | undefined,
   ): Promise<readonly AgentWorkspace[]> {
+    this.assertNotAborted(signal, `createChildWorkspaces(${parentAgentId})`)
     const safeParentId = assertSafeIdentifier(parentAgentId, 'parentAgentId')
     const safeChildIds = childAgentIds.map((id) => assertSafeIdentifier(id, 'childAgentId'))
     const uniqueIds = new Set(safeChildIds)
@@ -428,12 +475,14 @@ export class WorkspaceManager {
       }
     }
 
+    const signalOpt = signal !== undefined ? { signal } : {}
     const created: AgentWorkspace[] = []
     let inProgressChildId: string | null = null
     try {
       if (this.detection.mode === 'repo') {
-        const snapshot = await this.snapshotParentUnlocked(safeParentId)
+        const snapshot = await this.snapshotParentUnlocked(safeParentId, signal)
         for (const childId of safeChildIds) {
+          this.assertNotAborted(signal, `createChildWorkspaces(${parentAgentId})`)
           inProgressChildId = childId
           const childPath = this.getExpectedWorkspacePath(childId)
           const agentSharedDir = join(this.directories.sharedDir, childId)
@@ -441,6 +490,7 @@ export class WorkspaceManager {
           await runGit(['worktree', 'add', '--detach', childPath, snapshot.commit], {
             cwd: this.detection.rootPath,
             timeoutMs: this.gitTimeoutMs,
+            ...signalOpt,
           })
 
           const record = this.buildAgentWorkspaceRecord({
@@ -458,6 +508,7 @@ export class WorkspaceManager {
       }
 
       for (const childId of safeChildIds) {
+        this.assertNotAborted(signal, `createChildWorkspaces(${parentAgentId})`)
         inProgressChildId = childId
         const childPath = this.getExpectedWorkspacePath(childId)
         const agentSharedDir = join(this.directories.sharedDir, childId)
@@ -479,21 +530,30 @@ export class WorkspaceManager {
       }
       return created
     } catch (error) {
+      // Never pass an already-aborted signal into rollback cleanup so partial worktrees are always removed.
       if (inProgressChildId !== null) {
-        await this.removeAgentWorkspaceUnlocked(inProgressChildId)
+        await this.removeAgentWorkspaceUnlocked(inProgressChildId, undefined)
       }
       for (const partial of created) {
-        await this.removeAgentWorkspaceUnlocked(partial.agentId)
+        await this.removeAgentWorkspaceUnlocked(partial.agentId, undefined)
       }
       throw error
     }
   }
 
-  async reconnectAgentWorkspace(agentId: string): Promise<AgentWorkspace> {
-    return this.runSerialized(() => this.reconnectAgentWorkspaceUnlocked(agentId))
+  async reconnectAgentWorkspace(
+    agentId: string,
+    options?: WorkspaceOperationOptions,
+  ): Promise<AgentWorkspace> {
+    const signal = this.resolveSignal(options?.signal)
+    return this.runSerialized(() => this.reconnectAgentWorkspaceUnlocked(agentId, signal))
   }
 
-  private async reconnectAgentWorkspaceUnlocked(agentId: string): Promise<AgentWorkspace> {
+  private async reconnectAgentWorkspaceUnlocked(
+    agentId: string,
+    signal: AbortSignal | undefined,
+  ): Promise<AgentWorkspace> {
+    this.assertNotAborted(signal, `reconnectAgentWorkspace(${agentId})`)
     const safeAgentId = assertSafeIdentifier(agentId, 'agentId')
     await this.init()
 
@@ -508,12 +568,14 @@ export class WorkspaceManager {
 
     const agentSharedDir = join(this.directories.sharedDir, safeAgentId)
     await mkdir(agentSharedDir, { recursive: true })
+    const signalOpt = signal !== undefined ? { signal } : {}
 
     let baseCommit: string | null = null
     if (this.detection.mode === 'repo') {
       const head = await runGit(['rev-parse', 'HEAD'], {
         cwd: workspacePath,
         timeoutMs: this.gitTimeoutMs,
+        ...signalOpt,
       })
       baseCommit = head.stdout.trim()
     } else {
@@ -531,7 +593,12 @@ export class WorkspaceManager {
     return record
   }
 
-  async inspectAgentDiff(agentId: string): Promise<WorkspaceDiffStats> {
+  async inspectAgentDiff(
+    agentId: string,
+    options?: WorkspaceOperationOptions,
+  ): Promise<WorkspaceDiffStats> {
+    const signal = this.resolveSignal(options?.signal)
+    this.assertNotAborted(signal, `inspectAgentDiff(${agentId})`)
     if (this.detection.mode !== 'repo') {
       throw new WorkspaceError(
         'MODE_MISMATCH',
@@ -550,10 +617,12 @@ export class WorkspaceManager {
       )
     }
 
+    const signalOpt = signal !== undefined ? { signal } : {}
     const baseCommit = this.detection.baseCommit
     const headResult = await runGit(['rev-parse', 'HEAD'], {
       cwd: worktreePath,
       timeoutMs: this.gitTimeoutMs,
+      ...signalOpt,
     })
     const headCommit = headResult.stdout.trim()
 
@@ -563,14 +632,26 @@ export class WorkspaceManager {
         baseTreeish: headCommit,
         tempDir: this.directories.runDir,
         timeoutMs: this.gitTimeoutMs,
+        ...signalOpt,
       },
       async (tempIndexEnv) => {
         const numstat = await runGit(
-          ['diff', '--no-ext-diff', '--no-textconv', '--cached', '--numstat', baseCommit],
+          [
+            '-c',
+            'color.ui=false',
+            'diff',
+            '--no-color',
+            '--no-ext-diff',
+            '--no-textconv',
+            '--cached',
+            '--numstat',
+            baseCommit,
+          ],
           {
             cwd: worktreePath,
             env: tempIndexEnv,
             timeoutMs: this.gitTimeoutMs,
+            ...signalOpt,
           },
         )
         return parseNumstatOutput(numstat.stdout, baseCommit, headCommit)
@@ -578,15 +659,24 @@ export class WorkspaceManager {
     )
   }
 
-  async removeAgentWorkspace(agentId: string): Promise<boolean> {
-    return this.runSerialized(() => this.removeAgentWorkspaceUnlocked(agentId))
+  async removeAgentWorkspace(
+    agentId: string,
+    options?: WorkspaceOperationOptions,
+  ): Promise<boolean> {
+    const signal = this.resolveSignal(options?.signal)
+    return this.runSerialized(() => this.removeAgentWorkspaceUnlocked(agentId, signal))
   }
 
-  private async removeAgentWorkspaceUnlocked(agentId: string): Promise<boolean> {
+  private async removeAgentWorkspaceUnlocked(
+    agentId: string,
+    signal: AbortSignal | undefined,
+  ): Promise<boolean> {
+    this.assertNotAborted(signal, `removeAgentWorkspace(${agentId})`)
     const safeAgentId = assertSafeIdentifier(agentId, 'agentId')
     const workspacePath = this.getExpectedWorkspacePath(safeAgentId)
     const existedOnDisk = await pathExists(workspacePath)
     const existedInMap = this.workspaces.delete(safeAgentId)
+    const signalOpt = signal !== undefined ? { signal } : {}
 
     if (this.detection.mode === 'repo') {
       if (existedOnDisk) {
@@ -594,6 +684,7 @@ export class WorkspaceManager {
           cwd: this.detection.rootPath,
           timeoutMs: this.gitTimeoutMs,
           allowFailure: true,
+          ...signalOpt,
         })
         await rm(workspacePath, { recursive: true, force: true })
       }
@@ -601,6 +692,7 @@ export class WorkspaceManager {
         cwd: this.detection.rootPath,
         timeoutMs: this.gitTimeoutMs,
         allowFailure: true,
+        ...signalOpt,
       })
       return existedOnDisk || existedInMap
     }
@@ -614,12 +706,16 @@ export class WorkspaceManager {
   async cleanupRunWorkspaces(
     options?: CleanupRunWorkspacesOptions,
   ): Promise<CleanupRunWorkspacesResult> {
-    return this.runSerialized(() => this.cleanupRunWorkspacesUnlocked(options))
+    const signal = this.resolveSignal(options?.signal)
+    return this.runSerialized(() => this.cleanupRunWorkspacesUnlocked(options, signal))
   }
 
   private async cleanupRunWorkspacesUnlocked(
-    options?: CleanupRunWorkspacesOptions,
+    options: CleanupRunWorkspacesOptions | undefined,
+    signal: AbortSignal | undefined,
   ): Promise<CleanupRunWorkspacesResult> {
+    this.assertNotAborted(signal, 'cleanupRunWorkspaces')
+    const signalOpt = signal !== undefined ? { signal } : {}
     const preserveSet = new Set(options?.preserveAgentIds ?? [])
     const discoveredIds = new Set<string>(this.workspaces.keys())
     const strayDirPaths: string[] = []
@@ -652,7 +748,7 @@ export class WorkspaceManager {
         preservedAgentIds.push(agentId)
         continue
       }
-      const removed = await this.removeAgentWorkspaceUnlocked(agentId)
+      const removed = await this.removeAgentWorkspaceUnlocked(agentId, signal)
       if (removed) {
         removedAgentIds.push(agentId)
       }
@@ -665,6 +761,7 @@ export class WorkspaceManager {
           cwd: this.detection.rootPath,
           timeoutMs: this.gitTimeoutMs,
           allowFailure: true,
+          ...signalOpt,
         })
       }
       await rm(strayPath, { recursive: true, force: true })
@@ -676,12 +773,14 @@ export class WorkspaceManager {
         cwd: this.detection.rootPath,
         timeoutMs: this.gitTimeoutMs,
         allowFailure: true,
+        ...signalOpt,
       })
       if (options?.removeInternalRefs) {
         removedRefs = await deleteRefsByPrefix({
           repoRoot: this.detection.rootPath,
           refPrefix: `refs/sprawl/${this.runId}`,
           timeoutMs: this.gitTimeoutMs,
+          ...signalOpt,
         })
       }
     }

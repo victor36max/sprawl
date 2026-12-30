@@ -46,6 +46,7 @@ export {
   resolveRunDirectories,
   WorkspaceError,
   type AgentWorkspace,
+  type BasePromoteOptions,
   type CleanupRunWorkspacesOptions,
   type CleanupRunWorkspacesResult,
   type ExportedArtifact,
@@ -69,4 +70,5 @@ export {
   type WorkspaceErrorCode,
   type WorkspaceManagerOptions,
   type WorkspaceMode,
+  type WorkspaceOperationOptions,
 } from '@/workspace/types'

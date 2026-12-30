@@ -221,6 +221,81 @@ describe('workspace git helpers', () => {
     ).rejects.toBeInstanceOf(WorkspaceError)
   })
 
+  it('escalates to SIGKILL for process-group descendants that trap SIGTERM even after the leader exits', async () => {
+    if (process.platform === 'win32') {
+      return
+    }
+
+    const workDir = await mkdtemp(join(tmpdir(), 'sprawl-pg-descendant-'))
+    tempDirs.push(workDir)
+    const grandchildPidFile = join(workDir, 'grandchild.pid')
+
+    // Leader spawns a grandchild (sharing leader's process group and piped stdio) that ignores
+    // SIGTERM, while the leader itself exits immediately on SIGTERM.
+    const grandchildCode = [
+      'process.on("SIGTERM", () => {});',
+      `require("node:fs").writeFileSync(${JSON.stringify(grandchildPidFile)}, String(process.pid));`,
+      'setInterval(() => {}, 1000);',
+    ].join(' ')
+    const leaderCode = [
+      'const { spawn } = require("node:child_process");',
+      `const gc = spawn(process.execPath, ["-e", ${JSON.stringify(grandchildCode)}], { stdio: "inherit" });`,
+      'process.on("SIGTERM", () => process.exit(0));',
+      'setInterval(() => {}, 1000);',
+    ].join(' ')
+
+    const leader = spawn(process.execPath, ['-e', leaderCode], {
+      detached: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+
+    let grandchildPid: number | null = null
+    try {
+      for (let attempt = 0; attempt < 100; attempt += 1) {
+        try {
+          const text = (await readFile(grandchildPidFile, 'utf8')).trim()
+          if (text.length > 0) {
+            grandchildPid = Number.parseInt(text, 10)
+            break
+          }
+        } catch {
+          // Not written yet.
+        }
+        await new Promise((resolveDelay) => setTimeout(resolveDelay, 25))
+      }
+      expect(grandchildPid).not.toBeNull()
+
+      // Must wait past graceMs (150ms) and send SIGKILL to -leader.pid even though leader exited on SIGTERM.
+      await terminateChildProcessGroup(leader, 150, 1_000)
+
+      if (grandchildPid !== null) {
+        let stillAlive = false
+        try {
+          process.kill(grandchildPid, 0)
+          stillAlive = true
+        } catch {
+          stillAlive = false
+        }
+        expect(stillAlive).toBe(false)
+      }
+    } finally {
+      if (leader.pid !== undefined) {
+        try {
+          process.kill(-leader.pid, 'SIGKILL')
+        } catch {
+          // Already terminated.
+        }
+      }
+      if (grandchildPid !== null) {
+        try {
+          process.kill(grandchildPid, 'SIGKILL')
+        } catch {
+          // Already terminated.
+        }
+      }
+    }
+  })
+
   it('aborts in-flight git commands via AbortSignal and tears down the entire process group', async () => {
     const { repoDir } = await createTempGitRepo()
 
@@ -245,42 +320,47 @@ describe('workspace git helpers', () => {
       timeoutMs: 10_000,
     })
 
-    // Wait until the grandchild process writes its PID file.
     let grandchildPid: number | null = null
-    for (let attempt = 0; attempt < 100; attempt += 1) {
-      try {
-        const text = (await readFile(pidFile, 'utf8')).trim()
-        if (text.length > 0) {
-          grandchildPid = Number.parseInt(text, 10)
-          break
+    try {
+      // Wait until the grandchild process writes its PID file.
+      for (let attempt = 0; attempt < 100; attempt += 1) {
+        try {
+          const text = (await readFile(pidFile, 'utf8')).trim()
+          if (text.length > 0) {
+            grandchildPid = Number.parseInt(text, 10)
+            break
+          }
+        } catch {
+          // Not written yet.
         }
-      } catch {
-        // Not written yet.
+        await new Promise((resolveDelay) => setTimeout(resolveDelay, 25))
       }
-      await new Promise((resolveDelay) => setTimeout(resolveDelay, 25))
-    }
-    expect(grandchildPid).not.toBeNull()
+      expect(grandchildPid).not.toBeNull()
 
-    controller.abort(new Error('user Ctrl-C'))
-    await expect(running).rejects.toMatchObject({
-      name: 'WorkspaceError',
-      code: 'ABORTED',
-    })
+      controller.abort(new Error('user Ctrl-C'))
+      await expect(running).rejects.toMatchObject({
+        name: 'WorkspaceError',
+        code: 'ABORTED',
+      })
 
-    // Grandchild process in the child process group must already be dead.
-    if (grandchildPid !== null) {
-      let alive = false
-      try {
-        process.kill(grandchildPid, 0)
-        alive = true
-      } catch {
-        alive = false
+      // Grandchild process in the child process group must already be dead.
+      if (grandchildPid !== null) {
+        let alive = false
+        try {
+          process.kill(grandchildPid, 0)
+          alive = true
+        } catch {
+          alive = false
+        }
+        expect(alive).toBe(false)
       }
-      expect(alive).toBe(false)
+    } finally {
+      controller.abort()
+      await running.catch(() => {})
     }
   })
 
-  it('remains resilient to user git config overrides (commit.gpgsign, diff.noprefix, diff.mnemonicPrefix, diff.external)', async () => {
+  it('remains resilient to user git config overrides (commit.gpgsign, diff.noprefix, diff.mnemonicPrefix, diff.external, color.diff/color.ui)', async () => {
     const { repoDir, baseCommit } = await createTempGitRepo()
 
     // Simulate hostile user ~/.gitconfig settings in repo-local git config.
@@ -289,6 +369,8 @@ describe('workspace git helpers', () => {
     await runGit(['config', 'diff.noprefix', 'true'], { cwd: repoDir })
     await runGit(['config', 'diff.mnemonicPrefix', 'true'], { cwd: repoDir })
     await runGit(['config', 'diff.external', '/nonexistent/ext-diff-for-test'], { cwd: repoDir })
+    await runGit(['config', 'color.diff', 'always'], { cwd: repoDir })
+    await runGit(['config', 'color.ui', 'always'], { cwd: repoDir })
 
     await writeFile(join(repoDir, 'README.md'), '# updated under hostile gitconfig\n', 'utf8')
     await writeFile(join(repoDir, 'added.txt'), 'new file content\n', 'utf8')
@@ -313,6 +395,7 @@ describe('workspace git helpers', () => {
       baseCommit,
       targetCommit: snapshot.commit,
     })
+    expect(patch).not.toContain('\u001b[')
     expect(patch).toContain('--- a/README.md')
     expect(patch).toContain('+++ b/README.md')
     expect(patch).toContain('+++ b/added.txt')

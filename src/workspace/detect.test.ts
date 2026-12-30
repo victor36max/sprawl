@@ -132,4 +132,15 @@ describe('detectWorkspace', () => {
     })
     await expect(detectWorkspace(filePath)).rejects.toBeInstanceOf(WorkspaceError)
   })
+
+  it('honors AbortSignal cancellation during workspace detection', async () => {
+    const dir = await makeTempDir('sprawl-detect-abort-')
+    const controller = new AbortController()
+    controller.abort(new Error('cancelled'))
+
+    await expect(detectWorkspace(dir, { signal: controller.signal })).rejects.toMatchObject({
+      name: 'WorkspaceError',
+      code: 'ABORTED',
+    })
+  })
 })

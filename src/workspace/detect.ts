@@ -10,6 +10,7 @@ import {
 
 export interface DetectWorkspaceOptions {
   readonly gitTimeoutMs?: number
+  readonly signal?: AbortSignal
 }
 
 const MAX_DIRTY_PREVIEW = 5
@@ -32,6 +33,14 @@ export async function detectWorkspace(
   options?: DetectWorkspaceOptions,
 ): Promise<WorkspaceDetection> {
   const timeoutMs = options?.gitTimeoutMs ?? DEFAULT_GIT_TIMEOUT_MS
+  const signalOpt = options?.signal !== undefined ? { signal: options.signal } : {}
+  if (options?.signal?.aborted) {
+    throw new WorkspaceError('ABORTED', `detectWorkspace(${targetDir}) aborted before start`, {
+      targetPath: targetDir,
+      aborted: true,
+      reason: options.signal.reason,
+    })
+  }
   const resolvedTarget = resolve(targetDir)
 
   let targetStat
@@ -61,6 +70,7 @@ export async function detectWorkspace(
       cwd: canonicalTarget,
       timeoutMs,
       allowFailure: true,
+      ...signalOpt,
     })
   } catch (error) {
     if (
@@ -103,6 +113,7 @@ export async function detectWorkspace(
     cwd: repoRoot,
     timeoutMs,
     allowFailure: true,
+    ...signalOpt,
   })
   if (headResult.exitCode !== 0 || headResult.stdout.trim().length === 0) {
     throw new WorkspaceError(
@@ -118,6 +129,7 @@ export async function detectWorkspace(
     cwd: repoRoot,
     timeoutMs,
     allowFailure: true,
+    ...signalOpt,
   })
   const currentBranch =
     branchResult.exitCode === 0 && branchResult.stdout.trim().length > 0
@@ -127,6 +139,7 @@ export async function detectWorkspace(
   const statusResult = await runGit(['status', '--porcelain', '--untracked-files=normal'], {
     cwd: repoRoot,
     timeoutMs,
+    ...signalOpt,
   })
   const dirtyFiles = parsePorcelainStatus(statusResult.stdout)
   const hasUncommittedChanges = dirtyFiles.length > 0
