@@ -1,7 +1,10 @@
 import { formatErrorMessage } from '@/adapters/driver'
 import type { ResolvedRunConfig } from '@/config/loader'
 import { createPoolDistributor } from '@/config/pool'
-import { notifyParentOfSolutionProposal } from '@/orchestrator/controls'
+import {
+  notifyParentOfSolutionProposal,
+  recordMessageWatchdogProgress,
+} from '@/orchestrator/controls'
 import type { ProposalEvaluator } from '@/orchestrator/evaluator'
 import { collectChannelMessagesByName } from '@/orchestrator/finalizer'
 import { buildRootCohortSpecs } from '@/orchestrator/prompts'
@@ -574,6 +577,9 @@ export async function reconcileStoreEvents(params: ReconcileStoreEventsParams): 
 
       if (prunedIds.length > 0) {
         await terminatePruned(prunedIds, reason)
+        if (parentAgentId !== null) {
+          watchdog.refreshParentWaitClock(parentAgentId)
+        }
         emit?.({
           type: 'branch_pruned',
           runId,
@@ -620,9 +626,7 @@ export async function reconcileStoreEvents(params: ReconcileStoreEventsParams): 
               channelKind: channel.kind,
               channelName: channel.name,
             })
-            if (channel.kind === 'findings' && event.agentId !== null) {
-              watchdog.recordFindingPosted(event.agentId, msg.body)
-            }
+            recordMessageWatchdogProgress(store, watchdog, channel, event.agentId, msg.body)
             router.routeMessagePosted({
               channel,
               message: msg,

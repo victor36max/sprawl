@@ -2952,4 +2952,303 @@ describe('SwarmOrchestrator stateful lifecycle tests', () => {
     const result2 = await runPromise2
     expect(result2.outcome).toBe('cancelled')
   })
+
+  it('aborts watchdog auto_expand cleanly on pause() without spawning fallback children or exhausting the paused branch, and resumes cleanly', async () => {
+    const root = makeTempDir('sprawl-orch-pause-expand-')
+    const detection = await detectWorkspace(root)
+    const wm = createWorkspaceManager({ runId: 'orch-pause-expand', detection })
+    await wm.init()
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    let synthStartedResolve!: () => void
+    const synthStartedPromise = new Promise<void>((r) => {
+      synthStartedResolve = r
+    })
+    let synthStopped = false
+
+    const makeDriver = (kind: HarnessKind): CliDriver => ({
+      kind,
+      async checkAvailable() {
+        return { available: true }
+      },
+      async start(opts): Promise<AgentSessionHandle> {
+        const q = new AsyncEventQueue<AgentTurnEvent>()
+        if (opts.agentId.endsWith('-synth')) {
+          synthStartedResolve()
+          return {
+            pid: undefined,
+            sessionId: `sess-${opts.agentId}`,
+            async sendTurn() {},
+            events: () => q,
+            async stop() {
+              synthStopped = true
+              q.close()
+            },
+          }
+        }
+        if (opts.agentId === 'a1') {
+          // Clean exit without resolution triggers watchdog clean_exit_unresolved -> auto_expand
+          setTimeout(() => {
+            q.push({ type: 'turn_complete' })
+            q.push({ type: 'exit', exitCode: 0 })
+            q.close()
+          }, 10)
+        } else {
+          // a2 stays busy until pause()
+        }
+        return {
+          pid: undefined,
+          sessionId: `sess-${opts.agentId}`,
+          async sendTurn() {},
+          events: () => q,
+          async stop() {
+            q.close()
+          },
+        }
+      },
+    })
+
+    const orch = trackOrchestrator(
+      createSwarmOrchestrator({
+        store,
+        workspaceManager: wm,
+        drivers: new Map<HarnessKind, CliDriver>([
+          ['agy', makeDriver('agy')],
+          ['pi', makeDriver('pi')],
+        ]),
+        config: makeConfig({ branchFactor: 2, maxDepth: 2, maxAgents: 10, maxConcurrent: 2 }),
+        prompt: 'Pause during watchdog auto-expansion',
+        runId: 'orch-pause-expand',
+        watchdog: { intervalMs: 60_000, synthesizerTimeoutMs: 30_000 },
+      }),
+    )
+
+    const runPromise = orch.start()
+    await synthStartedPromise
+
+    await orch.pause('Paused during watchdog synthesis')
+    const pausedResult = await runPromise
+
+    expect(pausedResult.outcome).toBe('paused')
+    expect(synthStopped).toBe(true)
+    // Critical invariants: zero fallback children spawned AND paused parent is NOT marked completed!
+    expect(store.getAgentChildren('a1')).toEqual([])
+    expect(store.getAgent('a1')?.status).toBe('sleeping')
+    expect(store.getRun('orch-pause-expand')?.status).toBe('running')
+
+    // Resuming the paused run can cleanly recover a1 (e.g. via steering or re-expansion)
+    let resumedA1Solved!: () => void
+    const resumedA1SolvedPromise = new Promise<void>((r) => {
+      resumedA1Solved = r
+    })
+    const resumeDriver = (kind: HarnessKind): CliDriver => ({
+      kind,
+      async checkAvailable() {
+        return { available: true }
+      },
+      async start(opts): Promise<AgentSessionHandle> {
+        const q = new AsyncEventQueue<AgentTurnEvent>()
+        if (opts.agentId.startsWith('a1.')) {
+          void callMcpTool(opts.mcpEndpointUrl, 'propose_solution', {
+            summary: `Solved on resumed expansion by ${opts.agentId}`,
+            artifacts: [],
+          }).then(() => {
+            q.push({ type: 'turn_complete' })
+            resumedA1Solved()
+          })
+        } else if (opts.agentId === 'a2') {
+          q.push({ type: 'turn_complete' })
+        } else {
+          // Synthesizer on resume returns valid diverse children immediately
+          q.push({
+            type: 'text',
+            text: JSON.stringify([
+              {
+                hypothesis: 'Resumed child alpha isolating root cause',
+                angle: 'Minimal reproduction',
+              },
+              {
+                hypothesis: 'Resumed child beta refactoring core module',
+                angle: 'Structural redesign',
+              },
+            ]),
+          })
+          q.push({ type: 'turn_complete' })
+          q.close()
+        }
+        return {
+          pid: undefined,
+          sessionId: `sess-resumed-${opts.agentId}`,
+          async sendTurn() {
+            q.push({ type: 'turn_complete' })
+          },
+          events: () => q,
+          async stop() {
+            q.close()
+          },
+        }
+      },
+    })
+
+    const resumedOrch = trackOrchestrator(
+      createSwarmOrchestrator({
+        store,
+        workspaceManager: wm,
+        drivers: new Map<HarnessKind, CliDriver>([
+          ['agy', resumeDriver('agy')],
+          ['pi', resumeDriver('pi')],
+        ]),
+        config: makeConfig({
+          branchFactor: 2,
+          maxDepth: 2,
+          maxAgents: 10,
+          maxConcurrent: 2,
+          verify: 'exit 0',
+          verifyMode: 'pass-fail',
+        }),
+        runId: 'orch-pause-expand',
+        resume: true,
+        watchdog: { intervalMs: 60_000 },
+      }),
+    )
+    // Update verify_cmd to pass-fail so resumed child's proposal immediately resolves run
+    store.db
+      .prepare('UPDATE runs SET verify_cmd = ?, verify_mode = ? WHERE id = ?')
+      .run('exit 0', 'pass-fail', 'orch-pause-expand')
+
+    const resumedResult = await resumedOrch.start()
+    await resumedA1SolvedPromise
+    expect(resumedResult.outcome).toBe('solved')
+    expect(store.getAgentChildren('a1')).toHaveLength(2)
+  })
+
+  it('re-arms watchdog stall detection on a child after parent steers it via its children scoped channel', async () => {
+    const root = makeTempDir('sprawl-orch-parent-steer-stall-')
+    const detection = await detectWorkspace(root)
+    const wm = createWorkspaceManager({ runId: 'orch-parent-steer-stall', detection })
+    await wm.init()
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    const a11Stalls: string[] = []
+    let secondStallObserved!: () => void
+    const secondStallPromise = new Promise<void>((r) => {
+      secondStallObserved = r
+    })
+    let parentSteered = false
+
+    const makeDriver = (kind: HarnessKind): CliDriver => ({
+      kind,
+      async checkAvailable() {
+        return { available: true }
+      },
+      async start(opts): Promise<AgentSessionHandle> {
+        const q = new AsyncEventQueue<AgentTurnEvent>()
+        if (opts.agentId === 'a1') {
+          void callMcpTool(opts.mcpEndpointUrl, 'spawn_children', {
+            children: [
+              {
+                hypothesis: 'Child 1 exploratory track for steering test',
+                angle: 'Track 1',
+              },
+              {
+                hypothesis: 'Child 2 independent verification track',
+                angle: 'Track 2',
+              },
+            ],
+          }).then(() => {
+            q.push({ type: 'turn_complete' })
+          })
+          return {
+            pid: undefined,
+            sessionId: 'sess-a1-parent',
+            async sendTurn() {
+              if (!parentSteered) {
+                parentSteered = true
+                await callMcpTool(opts.mcpEndpointUrl, 'post_message', {
+                  channel: 'children',
+                  body: 'Steer guidance: switch strategy and re-check assumptions',
+                })
+              }
+              q.push({ type: 'turn_complete' })
+            },
+            events: () => q,
+            async stop() {
+              q.close()
+            },
+          }
+        }
+        if (opts.agentId === 'a1.1') {
+          // Turn 1 completes without progress -> hits depth-1 turn budget (1) -> wake_parent (stall #1)
+          setTimeout(() => {
+            q.push({ type: 'turn_complete' })
+          }, 10)
+          return {
+            pid: undefined,
+            sessionId: 'sess-a1-1',
+            async sendTurn() {
+              // Post-steer turn also completes without progress -> MUST hit depth-1 turn budget again (stall #2)!
+              setTimeout(() => {
+                q.push({ type: 'turn_complete' })
+              }, 10)
+            },
+            events: () => q,
+            async stop() {
+              q.close()
+            },
+          }
+        }
+        // Other agents hold quietly
+        return {
+          pid: undefined,
+          sessionId: `sess-${opts.agentId}`,
+          async sendTurn() {
+            q.push({ type: 'turn_complete' })
+          },
+          events: () => q,
+          async stop() {
+            q.close()
+          },
+        }
+      },
+    })
+
+    const orch = trackOrchestrator(
+      createSwarmOrchestrator({
+        store,
+        workspaceManager: wm,
+        drivers: new Map<HarnessKind, CliDriver>([
+          ['agy', makeDriver('agy')],
+          ['pi', makeDriver('pi')],
+        ]),
+        config: makeConfig({ branchFactor: 2, maxDepth: 2, maxAgents: 8, maxConcurrent: 4 }),
+        prompt: 'Parent steering re-arms child watchdog stall detection',
+        runId: 'orch-parent-steer-stall',
+        watchdog: { intervalMs: 60_000, turnBudgetByDepth: { 1: 1 } },
+      }),
+    )
+
+    orch.onEvent((ev) => {
+      if (ev.type === 'watchdog_stall_detected' && ev.agentId === 'a1.1') {
+        a11Stalls.push(`${ev.reason}:${ev.action}`)
+        if (a11Stalls.length >= 2) {
+          secondStallObserved()
+        }
+      }
+    })
+
+    const runPromise = orch.start()
+    await secondStallPromise
+
+    expect(parentSteered).toBe(true)
+    expect(a11Stalls).toEqual([
+      'turn_budget_exceeded:wake_parent',
+      'turn_budget_exceeded:wake_parent',
+    ])
+
+    await orch.cancel('Parent steering re-arm verified')
+    const result = await runPromise
+    expect(result.outcome).toBe('cancelled')
+  })
 })

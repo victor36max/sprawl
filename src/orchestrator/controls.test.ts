@@ -2,7 +2,13 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import type { CliDriver, HarnessKind } from '@/adapters/driver'
+import {
+  AsyncEventQueue,
+  type AgentSessionHandle,
+  type AgentTurnEvent,
+  type CliDriver,
+  type HarnessKind,
+} from '@/adapters/driver'
 import type { ResolvedRunConfig } from '@/config/loader'
 import { SprawlToolService } from '@/mcp/tool-service'
 import {
@@ -12,8 +18,10 @@ import {
   evaluateSwarmQuiescence,
   expandBranch,
   markAgentBranchExhausted,
+  notifyParentOfAgentFailure,
   notifyParentOfChildStall,
   pruneBranchManually,
+  recordMessageWatchdogProgress,
   steerRun,
 } from '@/orchestrator/controls'
 import { MessageRouter } from '@/orchestrator/router'
@@ -538,5 +546,227 @@ describe('orchestrator/controls', () => {
     expect(sem.activeCount).toBe(0)
     expect(store.getAgent(a1.id)?.status).toBe('sleeping')
     expect(spawned.children).toHaveLength(2)
+  })
+
+  it('aborts expandBranch without spawning fallback children when AbortSignal fires during synthesis', async () => {
+    const root = makeTempDir('sprawl-ctrl-expand-abort-')
+    const detection = await detectWorkspace(root)
+    const wm = createWorkspaceManager({ runId: 'ctrl-expand-abort', detection })
+    await wm.init()
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    const { run, channels } = store.createRun({
+      id: 'ctrl-expand-abort',
+      prompt: 'Abort expandBranch during synthesis',
+      mode: 'non-repo',
+      rootPath: root,
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 6,
+      maxConcurrent: 2,
+    })
+    const ws1 = await wm.createRootWorkspace('a1')
+    const a1 = store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Paused parent',
+      angle: 'Baseline',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'sleeping',
+      workspacePath: ws1.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    let synthEntered!: () => void
+    const synthEnteredPromise = new Promise<void>((r) => {
+      synthEntered = r
+    })
+    const synthDriver: CliDriver = {
+      kind: 'agy',
+      async checkAvailable() {
+        return { available: true }
+      },
+      async start(): Promise<AgentSessionHandle> {
+        synthEntered()
+        const q = new AsyncEventQueue<AgentTurnEvent>()
+        return {
+          pid: undefined,
+          sessionId: 'synth-abort',
+          async sendTurn() {},
+          events: () => q,
+          async stop() {
+            q.close()
+          },
+        }
+      },
+    }
+
+    const controller = new AbortController()
+    const toolService = new SprawlToolService({
+      store,
+      harnessPool: [
+        { name: 'agy', harness: 'agy', model: null },
+        { name: 'pi', harness: 'pi', model: null },
+      ],
+      callbacks: {
+        createChildWorkspace: async (req) => {
+          const childWs = await wm.createChildWorkspace(req.parent.id, req.childId)
+          return childWs.path
+        },
+      },
+    })
+
+    const expandPromise = expandBranch({
+      runId: run.id,
+      store,
+      workspaceManager: wm,
+      drivers: new Map<HarnessKind, CliDriver>([['agy', synthDriver]]),
+      config: BASE_CONFIG,
+      semaphore: new ConcurrencySemaphore(2),
+      scheduledAgents: new Set<string>(),
+      toolService,
+      agentId: a1.id,
+      source: 'watchdog',
+      signal: controller.signal,
+      emit: () => {},
+      emitCapReached: () => {},
+    })
+
+    await synthEnteredPromise
+    controller.abort('paused by user')
+
+    await expect(expandPromise).rejects.toThrow(OrchestratorError)
+    expect(store.getAgentChildren(a1.id)).toEqual([])
+    expect(store.getAgent(a1.id)?.status).toBe('sleeping')
+  })
+
+  it('resets stalled child progress on parent children-channel steering and refreshes parent wait clock on manual prune & child failure', async () => {
+    const root = makeTempDir('sprawl-ctrl-wd-parent-')
+    const detection = await detectWorkspace(root)
+    const wm = createWorkspaceManager({ runId: 'ctrl-wd-parent', detection })
+    await wm.init()
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    const { run, channels } = store.createRun({
+      id: 'ctrl-wd-parent',
+      prompt: 'Watchdog steering and parent wait clock coverage',
+      mode: 'non-repo',
+      rootPath: root,
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 6,
+      maxConcurrent: 2,
+    })
+    const wsParent = await wm.createRootWorkspace('a1')
+    const wsChild1 = await wm.createChildWorkspace('a1', 'a1.1')
+    const wsChild2 = await wm.createChildWorkspace('a1', 'a1.2')
+
+    const parent = store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Parent',
+      angle: 'Coord',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'sleeping',
+      workspacePath: wsParent.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+    const scopedChannel = store.createChannel({
+      runId: run.id,
+      name: '#scoped:a1',
+      kind: 'scoped',
+      ownerAgentId: parent.id,
+    })
+    const child1 = store.createAgent({
+      id: 'a1.1',
+      runId: run.id,
+      parentId: parent.id,
+      depth: 1,
+      hypothesis: 'Child 1',
+      angle: 'C1',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'running',
+      workspacePath: wsChild1.path,
+      scopedChannelId: scopedChannel.id,
+    })
+    const child2 = store.createAgent({
+      id: 'a1.2',
+      runId: run.id,
+      parentId: parent.id,
+      depth: 1,
+      hypothesis: 'Child 2',
+      angle: 'C2',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'running',
+      workspacePath: wsChild2.path,
+      scopedChannelId: scopedChannel.id,
+    })
+
+    let now = 1_000
+    const wd = new SwarmWatchdog({
+      store,
+      runId: run.id,
+      startedAtMs: now,
+      nowMs: () => now,
+      config: { turnBudgetByDepth: { 1: 1 }, defaultIdleMs: 1_000 },
+    })
+    wd.registerAgent(parent.id)
+    wd.registerAgent(child1.id)
+    wd.registerAgent(child2.id)
+
+    // 1. child1 stalls once (stallReported becomes true)
+    const firstStall = wd.recordTurnCompleted(child1.id)
+    expect(firstStall?.action).toBe('wake_parent')
+    expect(wd.recordTurnCompleted(child1.id)).toBeNull()
+
+    // Parent steers children via its scoped channel -> clears child1 stallReported
+    recordMessageWatchdogProgress(
+      store,
+      wd,
+      scopedChannel,
+      parent.id,
+      'Try partitioning by shard key',
+    )
+    const secondStall = wd.recordTurnCompleted(child1.id)
+    expect(secondStall?.action).toBe('wake_parent')
+
+    // 2. Advance past idle budget while children exist, then prune child1 and fail child2
+    now += 2_000
+    const router = new MessageRouter({ store, runId: run.id, onWakeAgent: () => {} })
+    await pruneBranchManually({
+      runId: run.id,
+      store,
+      router,
+      watchdog: wd,
+      agentId: child1.id,
+      reason: 'dead end',
+      emit: () => {},
+      terminateAndCleanup: async () => {},
+      requestQuiescenceCheck: () => {},
+    })
+
+    now += 2_000
+    const failedChild2 = store.transitionAgentStatus(child2.id, 'failed')
+    notifyParentOfAgentFailure({
+      store,
+      router,
+      watchdog: wd,
+      agent: failedChild2,
+      detail: 'child crashed with code 1',
+      scheduleWake: () => {},
+    })
+
+    // Parent's wait clock was refreshed on child2's crash, so immediate sweep must NOT stall parent
+    now += 200
+    const sweep = wd.sweep()
+    expect(sweep.stalls.some((s) => s.agent.id === parent.id)).toBe(false)
   })
 })

@@ -1,5 +1,5 @@
 import { join } from 'node:path'
-import { isRecord, type CliDriver, type HarnessKind } from '@/adapters/driver'
+import { isRecord, type AgentTurnEvent, type CliDriver, type HarnessKind } from '@/adapters/driver'
 import type { ResolvedRunConfig } from '@/config/loader'
 import { validateSpawnDiversity } from '@/mcp/diversity'
 import type { SpawnChildSpec } from '@/mcp/types'
@@ -353,8 +353,9 @@ async function runDriverSynthesizerTurn(params: {
   params.signal?.addEventListener('abort', onAbort, { once: true })
 
   let collected = ''
-  const iterator = session.events()[Symbol.asyncIterator]()
+  let iterator: AsyncIterator<AgentTurnEvent> | undefined
   try {
+    iterator = session.events()[Symbol.asyncIterator]()
     for (;;) {
       if (timedOut || cancelled) {
         break
@@ -378,11 +379,13 @@ async function runDriverSynthesizerTurn(params: {
         break
       }
     }
+  } catch {
+    return null
   } finally {
     clearTimeout(timer)
     params.signal?.removeEventListener('abort', onAbort)
     await session.stop('SIGTERM').catch(() => {})
-    if (typeof iterator.return === 'function') {
+    if (iterator !== undefined && typeof iterator.return === 'function') {
       await iterator.return().catch(() => {})
     }
   }
@@ -406,6 +409,10 @@ export async function synthesizeDiverseChildren(params: {
   readonly timeoutMs?: number
   readonly signal?: AbortSignal
 }): Promise<readonly SpawnChildSpec[]> {
+  if (params.signal?.aborted) {
+    throw new OrchestratorError('INVALID_STATE', 'Child synthesis aborted')
+  }
+
   const existingChildren = params.store.getAgentChildren(params.parent.id)
   const totalAgentsInRun = params.store.countAgents(params.run.id)
   const findings = readAllChannelMessages(
@@ -437,10 +444,18 @@ export async function synthesizeDiverseChildren(params: {
         findings,
         deadEnds,
       })
+      if (params.signal?.aborted) {
+        throw new OrchestratorError('INVALID_STATE', 'Child synthesis aborted')
+      }
       if (validate(custom)) {
         return custom
       }
-    } catch {
+    } catch (error) {
+      if (params.signal?.aborted) {
+        throw error instanceof OrchestratorError
+          ? error
+          : new OrchestratorError('INVALID_STATE', 'Child synthesis aborted')
+      }
       // Fall through to deterministic diverse fallback
     }
   } else {
@@ -464,6 +479,9 @@ export async function synthesizeDiverseChildren(params: {
         timeoutMs: params.timeoutMs ?? DEFAULT_SYNTHESIZER_TIMEOUT_MS,
         ...(params.signal !== undefined ? { signal: params.signal } : {}),
       })
+      if (params.signal?.aborted) {
+        throw new OrchestratorError('INVALID_STATE', 'Child synthesis aborted')
+      }
       if (raw !== null) {
         const parsed = parseSynthesizerChildren(raw)
         if (parsed !== null && validate(parsed)) {
@@ -471,6 +489,10 @@ export async function synthesizeDiverseChildren(params: {
         }
       }
     }
+  }
+
+  if (params.signal?.aborted) {
+    throw new OrchestratorError('INVALID_STATE', 'Child synthesis aborted')
   }
 
   return buildFallbackDiverseChildren({

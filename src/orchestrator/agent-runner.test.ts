@@ -2043,4 +2043,296 @@ describe('AgentRunner', () => {
     expect(sem.hasActive(a1.id)).toBe(false)
     expect(sem.activeCount).toBe(0)
   })
+
+  it('does not respawn a warm session via recoverFromDeadWarmSession when stopAgent/expandBranch stops it during sendTurn()', async () => {
+    const root = makeTempDir('sprawl-runner-warm-stop-race-')
+    const detection = await detectWorkspace(root)
+    const wm = createWorkspaceManager({ runId: 'runner-warm-stop-race', detection })
+    await wm.init()
+
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    const { run, channels } = store.createRun({
+      id: 'runner-warm-stop-race',
+      prompt: 'Stop warm session mid-sendTurn during expandBranch',
+      mode: 'non-repo',
+      rootPath: root,
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 6,
+      maxConcurrent: 1,
+    })
+    const ws1 = await wm.createRootWorkspace('a1')
+    const a1 = store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Warm agent',
+      angle: 'A1',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'queued',
+      workspacePath: ws1.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    let startCount = 0
+    let sleptResolve!: () => void
+    const sleptPromise = new Promise<void>((r) => {
+      sleptResolve = r
+    })
+    let sendTurnEntered!: () => void
+    const sendTurnEnteredPromise = new Promise<void>((r) => {
+      sendTurnEntered = r
+    })
+    let rejectSendTurn!: (error: Error) => void
+    const sendTurnGate = new Promise<void>((_resolve, reject) => {
+      rejectSendTurn = reject
+    })
+
+    const driver: CliDriver = {
+      kind: 'agy',
+      async checkAvailable() {
+        return { available: true }
+      },
+      async start(): Promise<AgentSessionHandle> {
+        startCount += 1
+        const q = new AsyncEventQueue<AgentTurnEvent>()
+        q.push({ type: 'turn_complete' })
+        return {
+          pid: undefined,
+          sessionId: `sess-warm-${String(startCount)}`,
+          async sendTurn() {
+            sendTurnEntered()
+            await sendTurnGate
+          },
+          events: () => q,
+          async stop() {
+            q.close()
+          },
+        }
+      },
+    }
+
+    const sem = new ConcurrencySemaphore(1)
+    const router = new MessageRouter({ store, runId: run.id, onWakeAgent: () => {} })
+    const wd = new SwarmWatchdog({ store, runId: run.id, startedAtMs: 0 })
+    let expanding = false
+
+    const runner = trackRunner(
+      new AgentRunner({
+        runId: run.id,
+        store,
+        workspaceManager: wm,
+        drivers: new Map<HarnessKind, CliDriver>([['agy', driver]]),
+        config: { ...CONFIG, maxConcurrent: 1 },
+        semaphore: sem,
+        router,
+        watchdog: wd,
+        callbacks: {
+          emit: () => {},
+          getMcpEndpointUrl: () => '',
+          isRunActive: () => true,
+          isAgentExpanding: (id) => expanding && id === a1.id,
+          onReconcileStore: async () => {},
+          onCheckRunCaps: async () => false,
+          onStallDetected: async () => {},
+          onAgentFailed: async () => {},
+          onAgentSlept: () => sleptResolve(),
+          onSessionExited: () => {},
+          onScheduleWake: () => {},
+        },
+      }),
+    )
+
+    // Launch and sleep cleanly with warm live session intact
+    await sem.acquire(a1.id)
+    expect(await runner.startOrWakeAgent(a1.id, { resumed: false, isWake: false })).toBe(true)
+    await sleptPromise
+    expect(runner.hasLiveSession(a1.id)).toBe(true)
+
+    // Wake warm session; sendTurn() suspends on sendTurnGate
+    router.enqueueDirectPrompt(a1.id, 'Wake message before expandBranch')
+    store.transitionAgentStatus(a1.id, 'queued')
+    await sem.acquire(a1.id)
+    const wakePromise = runner.startOrWakeAgent(a1.id, { resumed: true, isWake: true })
+    await sendTurnEnteredPromise
+
+    // Concurrently expandBranch marks agent expanding, stops live session, frees slot, and sleeps parent
+    expanding = true
+    await runner.stopAgent(a1.id, 'SIGTERM')
+    store.transitionAgentStatus(a1.id, 'sleeping')
+    expect(sem.activeCount).toBe(0)
+
+    // Now sendTurn() rejects into recoverFromDeadWarmSession(): MUST NOT respawn!
+    rejectSendTurn(new Error('stdin closed on SIGTERM'))
+    expect(await wakePromise).toBe(false)
+
+    expect(startCount).toBe(1)
+    expect(store.getAgent(a1.id)?.status).toBe('sleeping')
+    expect(runner.hasLiveSession(a1.id)).toBe(false)
+    expect(router.isInTurn(a1.id)).toBe(false)
+    expect(sem.hasActive(a1.id)).toBe(false)
+    expect(sem.activeCount).toBe(0)
+  })
+
+  it('recovers from turn-boundary sendTurn() failure via sleeping -> fresh --resume wake instead of failing the agent', async () => {
+    const root = makeTempDir('sprawl-runner-tb-send-fail-')
+    const detection = await detectWorkspace(root)
+    const wm = createWorkspaceManager({ runId: 'runner-tb-send-fail', detection })
+    await wm.init()
+
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    const { run, channels } = store.createRun({
+      id: 'runner-tb-send-fail',
+      prompt: 'Turn-boundary sendTurn throw recovers via --resume',
+      mode: 'non-repo',
+      rootPath: root,
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 6,
+      maxConcurrent: 2,
+    })
+    const ws1 = await wm.createRootWorkspace('a1')
+    const a1 = store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Resumable worker',
+      angle: 'A1',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'queued',
+      workspacePath: ws1.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    let startCount = 0
+    let session1Queue: AsyncEventQueue<AgentTurnEvent> | undefined
+    let session2Queue: AsyncEventQueue<AgentTurnEvent> | undefined
+    let session1Stopped = false
+    let session2ResumeId: string | undefined
+    let session2InitialPrompt = ''
+
+    let wakeScheduledResolve!: () => void
+    const wakeScheduledPromise = new Promise<void>((r) => {
+      wakeScheduledResolve = r
+    })
+    let session2SleptResolve!: () => void
+    const session2SleptPromise = new Promise<void>((r) => {
+      session2SleptResolve = r
+    })
+
+    const driver: CliDriver = {
+      kind: 'agy',
+      async checkAvailable() {
+        return { available: true }
+      },
+      async start(opts): Promise<AgentSessionHandle> {
+        startCount += 1
+        const q = new AsyncEventQueue<AgentTurnEvent>()
+        if (startCount === 1) {
+          session1Queue = q
+          return {
+            pid: undefined,
+            sessionId: 'sess-tb-resume-42',
+            async sendTurn() {
+              throw new Error('EPIPE: session stdin closed right at turn_complete')
+            },
+            events: () => q,
+            async stop() {
+              session1Stopped = true
+              q.close()
+            },
+          }
+        }
+        session2Queue = q
+        session2ResumeId = opts.resumeSessionId
+        session2InitialPrompt = opts.initialPrompt
+        return {
+          pid: undefined,
+          sessionId: opts.resumeSessionId ?? 'sess-tb-resume-42',
+          async sendTurn() {},
+          events: () => q,
+          async stop() {
+            q.close()
+          },
+        }
+      },
+    }
+
+    const sem = new ConcurrencySemaphore(2)
+    const router = new MessageRouter({ store, runId: run.id, onWakeAgent: () => {} })
+    const wd = new SwarmWatchdog({ store, runId: run.id, startedAtMs: 0 })
+    const failedAgents: string[] = []
+    const scheduledWakes: Array<{ agentId: string; reason: string }> = []
+
+    const runner = trackRunner(
+      new AgentRunner({
+        runId: run.id,
+        store,
+        workspaceManager: wm,
+        drivers: new Map<HarnessKind, CliDriver>([['agy', driver]]),
+        config: CONFIG,
+        semaphore: sem,
+        router,
+        watchdog: wd,
+        callbacks: {
+          emit: () => {},
+          getMcpEndpointUrl: () => '',
+          isRunActive: () => true,
+          onReconcileStore: async () => {},
+          onCheckRunCaps: async () => false,
+          onStallDetected: async () => {},
+          onAgentFailed: async (agent) => {
+            failedAgents.push(agent.id)
+          },
+          onAgentSlept: () => {
+            if (startCount >= 2) {
+              session2SleptResolve()
+            }
+          },
+          onSessionExited: () => {},
+          onScheduleWake: (agentId, reason) => {
+            scheduledWakes.push({ agentId, reason })
+            wakeScheduledResolve()
+          },
+        },
+      }),
+    )
+
+    await sem.acquire(a1.id)
+    expect(await runner.startOrWakeAgent(a1.id, { resumed: false, isWake: false })).toBe(true)
+
+    // Queue a turn-boundary steering message while a1 is mid-turn, then finish turn 1.
+    router.enqueueDirectPrompt(a1.id, 'Critical steering digest at turn boundary')
+    session1Queue?.push({ type: 'turn_complete' })
+
+    await wakeScheduledPromise
+
+    // Agent MUST NOT be failed; it must stop session 1, transition to sleeping, free slot, and schedule wake
+    expect(failedAgents).toEqual([])
+    expect(session1Stopped).toBe(true)
+    expect(store.getAgent(a1.id)?.status).toBe('sleeping')
+    expect(sem.hasActive(a1.id)).toBe(false)
+    expect(router.isInTurn(a1.id)).toBe(false)
+    expect(router.hasPendingWork(a1.id)).toBe(true)
+    expect(scheduledWakes).toHaveLength(1)
+
+    // Execute the scheduled wake -> fresh --resume session delivers the requeued digest
+    store.transitionAgentStatus(a1.id, 'queued')
+    await sem.acquire(a1.id)
+    expect(await runner.startOrWakeAgent(a1.id, { resumed: true, isWake: true })).toBe(true)
+    expect(startCount).toBe(2)
+    expect(session2ResumeId).toBe('sess-tb-resume-42')
+    expect(session2InitialPrompt).toContain('Critical steering digest at turn boundary')
+
+    session2Queue?.push({ type: 'turn_complete' })
+    await session2SleptPromise
+    expect(store.getAgent(a1.id)?.status).toBe('sleeping')
+    expect(failedAgents).toEqual([])
+  })
 })

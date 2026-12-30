@@ -270,12 +270,17 @@ export class AgentRunner {
       const freshRun = this.store.getRun(this.runId)
       const freshAgent = this.store.getAgent(agent.id)
       if (
+        entry.stopRequested ||
         freshRun === null ||
         freshAgent === null ||
         TERMINAL_AGENT_STATUSES.has(freshAgent.status) ||
-        !this.callbacks.isRunActive()
+        !this.callbacks.isRunActive() ||
+        this.callbacks.isAgentExpanding?.(agent.id) === true ||
+        !this.semaphore.hasActive(agent.id)
       ) {
-        this.semaphore.release(agent.id)
+        if (this.semaphore.hasActive(agent.id)) {
+          this.semaphore.release(agent.id)
+        }
         return false
       }
       return this.startFreshSession(freshRun, freshAgent, { resumed: true, isWake: true })
@@ -313,15 +318,15 @@ export class AgentRunner {
     try {
       await entry.handle.sendTurn(decision.message)
       entry.waking = false
-      if (entry.exited && entry.holdsSlot) {
-        // Warm session exited concurrently while sendTurn() resolved; preserve the drained
-        // digest, wait for clean teardown, and restart via a fresh resumed session.
+      if (entry.stopRequested || (entry.exited && entry.holdsSlot)) {
+        // Warm session was stopped or exited concurrently while sendTurn() resolved;
+        // clean up and only restart if still running, not stopped, and not expanding.
         return this.recoverFromDeadWarmSession(agent.id, entry, decision.message)
       }
       return true
     } catch {
-      // Warm session died while sleeping; reclaim slot ownership BEFORE awaiting entry.done
-      // so the exiting session's .finally cannot release the newly acquired wake slot.
+      // Warm session died or was stopped while waking; reclaim/release slot safely
+      // and only restart via a fresh resumed session when the agent was not stopped/expanding.
       return this.recoverFromDeadWarmSession(agent.id, entry, decision.message)
     }
   }
@@ -331,10 +336,20 @@ export class AgentRunner {
     entry: LiveSessionEntry,
     message: string,
   ): Promise<boolean> {
-    entry.holdsSlot = false
+    const wasStopRequested = entry.stopRequested
+    let ownsSlot = entry.holdsSlot
     entry.waking = false
     this.router.markTurnEnded(agentId)
-    this.router.requeueTurnMessage(agentId, message)
+    if (wasStopRequested) {
+      this.releaseSessionSlot(entry)
+      ownsSlot = false
+    } else {
+      entry.holdsSlot = false
+    }
+    const agentBeforeStop = this.store.getAgent(agentId)
+    if (agentBeforeStop !== null && !TERMINAL_AGENT_STATUSES.has(agentBeforeStop.status)) {
+      this.router.requeueTurnMessage(agentId, message)
+    }
     entry.stopRequested = true
     await entry.handle.stop('SIGTERM').catch(() => {})
     await entry.done.catch(() => {})
@@ -345,12 +360,17 @@ export class AgentRunner {
     const freshRun = this.store.getRun(this.runId)
     const freshAgent = this.store.getAgent(agentId)
     if (
+      wasStopRequested ||
       freshRun === null ||
       freshAgent === null ||
-      TERMINAL_AGENT_STATUSES.has(freshAgent.status) ||
-      !this.callbacks.isRunActive()
+      freshAgent.status !== 'running' ||
+      !this.callbacks.isRunActive() ||
+      this.callbacks.isAgentExpanding?.(agentId) === true ||
+      !this.semaphore.hasActive(agentId)
     ) {
-      this.semaphore.release(agentId)
+      if (ownsSlot && this.semaphore.hasActive(agentId)) {
+        this.semaphore.release(agentId)
+      }
       return false
     }
     return this.startFreshSession(freshRun, freshAgent, { resumed: true, isWake: true })
@@ -565,6 +585,7 @@ export class AgentRunner {
   private async consumeSessionEvents(entry: LiveSessionEntry): Promise<void> {
     const { agentId, handle } = entry
     let sawExitEvent = false
+    let turnBoundarySendFailed = false
     let exitCode: number | undefined
 
     try {
@@ -718,11 +739,15 @@ export class AgentRunner {
             try {
               await handle.sendTurn(decision.message)
               continue
-            } catch (sendError) {
-              // Handle closed right at turn boundary; preserve digest and let exit handler re-queue.
+            } catch {
+              // Handle closed right at turn boundary; preserve digest and let the clean-exit
+              // path transition running -> sleeping, release the slot, and wake via --resume.
+              turnBoundarySendFailed = true
               this.router.markTurnEnded(agentId)
-              this.router.requeueTurnMessage(agentId, decision.message)
-              entry.lastError = formatErrorMessage(sendError)
+              const fresh = this.store.getAgent(agentId)
+              if (fresh !== null && !TERMINAL_AGENT_STATUSES.has(fresh.status)) {
+                this.router.requeueTurnMessage(agentId, decision.message)
+              }
               break
             }
           }
@@ -765,6 +790,10 @@ export class AgentRunner {
 
     entry.exited = true
 
+    if (turnBoundarySendFailed) {
+      await handle.stop('SIGTERM').catch(() => {})
+    }
+
     if (entry.waking || entry.stopRequested || !this.callbacks.isRunActive()) {
       return
     }
@@ -786,7 +815,8 @@ export class AgentRunner {
       return
     }
 
-    const normalizedExitCode = exitCode ?? (sawExitEvent ? 0 : entry.lastError !== null ? 1 : 0)
+    const normalizedExitCode =
+      exitCode ?? (sawExitEvent || turnBoundarySendFailed ? 0 : entry.lastError !== null ? 1 : 0)
 
     if (normalizedExitCode !== 0) {
       const detail =

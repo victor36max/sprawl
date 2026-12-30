@@ -12,6 +12,7 @@ import {
   type CapKind,
   type HumanGateState,
   type OrchestratorEvent,
+  type OrchestratorOutcome,
   type OrchestratorSnapshot,
   type OrchestratorSteerTarget,
   type StallReason,
@@ -135,19 +136,76 @@ export function notifyParentOfSolutionProposal(
   }
 }
 
+export function recordMessageWatchdogProgress(
+  store: SprawlStore,
+  watchdog: SwarmWatchdog,
+  channel: ChannelRecord,
+  senderAgentId: string | null,
+  body: string,
+): void {
+  if (senderAgentId === null) {
+    return
+  }
+  if (channel.kind === 'findings') {
+    watchdog.recordFindingPosted(senderAgentId, body)
+    return
+  }
+  if (channel.kind === 'scoped' && channel.ownerAgentId === senderAgentId) {
+    for (const child of store.getAgentChildren(senderAgentId)) {
+      if (!TERMINAL_AGENT_STATUSES.has(child.status) && child.scopedChannelId === channel.id) {
+        watchdog.recordProgress(child.id)
+      }
+    }
+  }
+}
+
+export type CapOrExhaustionDecision =
+  | {
+      readonly kind: 'best_of_sprawl'
+      readonly proposalId: string
+      readonly stopReason: string
+    }
+  | {
+      readonly kind: 'halt'
+      readonly outcome: OrchestratorOutcome
+    }
+
+export function resolveCapOrExhaustionOutcome(
+  store: SprawlStore,
+  run: RunRecord,
+  reason: string,
+): CapOrExhaustionDecision {
+  if (run.verifyMode === 'numeric') {
+    const best = resolveBestVerifiedProposal(store, run)
+    if (best !== null) {
+      return {
+        kind: 'best_of_sprawl',
+        proposalId: best.id,
+        stopReason: `${reason} — promoting best-of-sprawl proposal ${best.id} (score: ${String(best.verifierScore ?? 'n/a')})`,
+      }
+    }
+  }
+  const totalAgents = store.countAgents(run.id, { role: 'worker' })
+  const outcome: OrchestratorOutcome =
+    totalAgents >= run.maxAgents || reason.includes('--max-') ? 'caps_exhausted' : 'unsolved'
+  return { kind: 'halt', outcome }
+}
+
 export function notifyParentOfAgentFailure(params: {
   readonly store: SprawlStore
   readonly router: MessageRouter
+  readonly watchdog?: SwarmWatchdog
   readonly agent: AgentRecord
   readonly detail: string
   readonly scheduleWake: (agentId: string, reason: string, priority: number) => void
 }): void {
-  const { store, router, agent, detail, scheduleWake } = params
+  const { store, router, watchdog, agent, detail, scheduleWake } = params
   if (agent.parentId === null) {
     return
   }
   const parent = store.getAgent(agent.parentId)
   if (parent !== null && !TERMINAL_AGENT_STATUSES.has(parent.status)) {
+    watchdog?.refreshParentWaitClock(parent.id)
     router.enqueueDirectPrompt(
       parent.id,
       formatParentChildCompletionAlert({ child: agent, status: 'failed', detail }),
@@ -349,6 +407,27 @@ export async function terminatePrunedAgentSubtree(params: {
   }
 }
 
+export function resolveCurrentBestProposalForAccept(
+  store: SprawlStore,
+  runId: string,
+): { readonly proposal: ProposalRecord; readonly stopReason: string } {
+  const run = store.getRun(runId)
+  if (run === null) {
+    throw new OrchestratorError('RUN_NOT_FOUND', `Run "${runId}" not found`)
+  }
+  const best = resolveBestVerifiedProposal(store, run)
+  if (best === null) {
+    throw new OrchestratorError(
+      'PROPOSAL_NOT_FOUND',
+      'No verified best proposal is available to accept yet',
+    )
+  }
+  return {
+    proposal: best,
+    stopReason: `Accepted current best proposal ${best.id} (score: ${String(best.verifierScore ?? 'n/a')})`,
+  }
+}
+
 export function buildOrchestratorSnapshot(params: {
   readonly runId: string
   readonly store: SprawlStore
@@ -498,6 +577,7 @@ export async function pruneBranchManually(params: {
   readonly runId: string
   readonly store: SprawlStore
   readonly router: MessageRouter
+  readonly watchdog?: SwarmWatchdog
   readonly agentId: string
   readonly reason: string
   readonly clock?: Clock
@@ -510,6 +590,7 @@ export async function pruneBranchManually(params: {
     runId,
     store,
     router,
+    watchdog,
     agentId,
     reason,
     clock,
@@ -616,6 +697,7 @@ export async function pruneBranchManually(params: {
   if (target.parentId !== null) {
     const parent = store.getAgent(target.parentId)
     if (parent !== null && !TERMINAL_AGENT_STATUSES.has(parent.status)) {
+      watchdog?.refreshParentWaitClock(parent.id)
       router.enqueueDirectPrompt(
         parent.id,
         formatParentChildCompletionAlert({
@@ -676,6 +758,10 @@ export async function expandBranch(params: {
     onBeforeSpawn,
     onAfterSpawn,
   } = params
+
+  if (signal.aborted) {
+    throw new OrchestratorError('INVALID_STATE', `Branch expansion aborted for "${agentId}"`)
+  }
 
   const run = store.getRun(runId)
   const agent = store.getAgent(agentId)
@@ -746,6 +832,9 @@ export async function expandBranch(params: {
     scheduledAgents.delete(agent.id)
     pendingWakeAgents?.delete(agent.id)
     await stopRunningAgent?.(agent.id, 'expanded_while_running')
+    if (signal.aborted) {
+      throw new OrchestratorError('INVALID_STATE', `Branch expansion aborted for "${agentId}"`)
+    }
     const afterStop = store.getAgent(agent.id)
     if (afterStop === null || TERMINAL_AGENT_STATUSES.has(afterStop.status)) {
       throw new OrchestratorError(
@@ -775,6 +864,10 @@ export async function expandBranch(params: {
     }
   }
 
+  if (signal.aborted) {
+    throw new OrchestratorError('INVALID_STATE', `Branch expansion aborted for "${agentId}"`)
+  }
+
   const parentForSynth = store.getAgent(agent.id) ?? agent
   const childrenSpecs =
     customChildren ??
@@ -793,6 +886,17 @@ export async function expandBranch(params: {
         : {}),
       signal,
     }))
+
+  if (signal.aborted) {
+    throw new OrchestratorError('INVALID_STATE', `Branch expansion aborted for "${agentId}"`)
+  }
+  const latestParent = store.getAgent(agent.id)
+  if (latestParent === null || TERMINAL_AGENT_STATUSES.has(latestParent.status)) {
+    throw new OrchestratorError(
+      'INVALID_STATE',
+      `Cannot expand agent "${agentId}": status changed to "${latestParent?.status ?? 'missing'}"`,
+    )
+  }
 
   onBeforeSpawn?.(agent.id, source)
   try {

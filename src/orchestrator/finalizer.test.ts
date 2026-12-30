@@ -18,6 +18,7 @@ import {
   flushSqliteWal,
   synthesizeDiverseChildren,
 } from '@/orchestrator/finalizer'
+import { OrchestratorError } from '@/orchestrator/types'
 import { SprawlStore } from '@/store/index'
 import { detectWorkspace } from '@/workspace/detect'
 import { createWorkspaceManager } from '@/workspace/manager'
@@ -334,7 +335,7 @@ describe('orchestrator/finalizer', () => {
     expect(wm.getAgentWorkspace('a1')).toBeUndefined()
   })
 
-  it('immediately stops synthesizer session and falls back when AbortSignal fires during driver.start()', async () => {
+  it('immediately stops synthesizer session and aborts without falling back when AbortSignal fires during driver.start()', async () => {
     const store = SprawlStore.open(':memory:')
     openStores.push(store)
 
@@ -415,20 +416,80 @@ describe('orchestrator/finalizer', () => {
     controller.abort('run cancelled while synthesizer starting')
     releaseStart()
 
-    const children = await synthPromise
+    await expect(synthPromise).rejects.toThrow(OrchestratorError)
     const elapsedMs = Date.now() - startedAt
 
     expect(elapsedMs).toBeLessThan(5_000)
     expect(stopSignals).toEqual(['SIGTERM'])
     expect(eventsIterated).toBe(false)
-    expect(children).toHaveLength(2)
+  })
+
+  it('cleans up synthesizer session if session.events() throws synchronously and falls back cleanly', async () => {
+    const store = SprawlStore.open(':memory:')
+    openStores.push(store)
+
+    const { run, channels } = store.createRun({
+      id: 'synth-events-throw',
+      prompt: 'Synchronous events() failure cleanup',
+      mode: 'non-repo',
+      rootPath: '/tmp/synth-throw',
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 10,
+      maxConcurrent: 2,
+    })
+    const parent = store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Initial approach',
+      angle: 'Baseline',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'sleeping',
+      workspacePath: '/tmp/synth-throw/a1',
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    const stopSignals: Array<NodeJS.Signals | undefined> = []
+    const throwingDriver: CliDriver = {
+      kind: 'agy',
+      async checkAvailable() {
+        return { available: true }
+      },
+      async start(): Promise<AgentSessionHandle> {
+        return {
+          pid: undefined,
+          sessionId: 'synth-throw',
+          async sendTurn() {},
+          events() {
+            throw new Error('broken event stream')
+          },
+          async stop(sig) {
+            stopSignals.push(sig)
+          },
+        }
+      },
+    }
+
+    const fallbackChildren = await synthesizeDiverseChildren({
+      store,
+      run,
+      parent,
+      drivers: new Map<HarnessKind, CliDriver>([['agy', throwingDriver]]),
+      config: makeConfig(),
+      runDir: '/tmp/synth-throw',
+      timeoutMs: 30_000,
+    })
+    expect(stopSignals).toEqual(['SIGTERM'])
+    expect(fallbackChildren).toHaveLength(2)
     expect(
       validateSpawnDiversity({
         run,
         parent,
         totalAgentsInRun: 1,
         existingChildren: [],
-        children,
+        children: fallbackChildren,
       }).ok,
     ).toBe(true)
   })

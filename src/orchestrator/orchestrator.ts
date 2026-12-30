@@ -25,8 +25,11 @@ import {
   notifyParentOfSolutionProposal,
   pruneBranchManually,
   recordCapReached,
+  recordMessageWatchdogProgress,
   recordWatchdogStallDetected,
   resolveBestVerifiedProposal,
+  resolveCapOrExhaustionOutcome,
+  resolveCurrentBestProposalForAccept,
   steerRun,
   terminatePrunedAgentSubtree,
 } from '@/orchestrator/controls'
@@ -200,6 +203,7 @@ export class SwarmOrchestrator {
       runId: this.requireActiveRunId(),
       store: this.store,
       router: this.router,
+      watchdog: this.watchdog,
       agentId,
       reason,
       ...(this.clock !== undefined ? { clock: this.clock } : {}),
@@ -287,23 +291,14 @@ export class SwarmOrchestrator {
   async acceptCurrentBest(
     options: { readonly strategy?: RepoPromotionStrategy; readonly outputDir?: string } = {},
   ): Promise<void> {
-    const runId = this.requireActiveRunId()
-    const run = this.store.getRun(runId)
-    if (run === null) {
-      throw new OrchestratorError('RUN_NOT_FOUND', `Run "${runId}" not found`)
-    }
-    const best = resolveBestVerifiedProposal(this.store, run)
-    if (best === null) {
-      throw new OrchestratorError(
-        'PROPOSAL_NOT_FOUND',
-        'No verified best proposal is available to accept yet',
-      )
-    }
-
+    const { proposal, stopReason } = resolveCurrentBestProposalForAccept(
+      this.store,
+      this.requireActiveRunId(),
+    )
     await this.triggerImmediateResolution({
-      proposalId: best.id,
+      proposalId: proposal.id,
       outcome: 'accepted',
-      stopReason: `Accepted current best proposal ${best.id} (score: ${String(best.verifierScore ?? 'n/a')})`,
+      stopReason,
       ...(options.strategy !== undefined ? { promotionStrategy: options.strategy } : {}),
       ...(options.outputDir !== undefined ? { outputDir: options.outputDir } : {}),
     })
@@ -680,9 +675,13 @@ export class SwarmOrchestrator {
       channelName: event.channel.name,
     })
 
-    if (event.channel.kind === 'findings') {
-      this.watchdog.recordFindingPosted(event.agentId, event.message.body)
-    }
+    recordMessageWatchdogProgress(
+      this.store,
+      this.watchdog,
+      event.channel,
+      event.agentId,
+      event.message.body,
+    )
 
     this.router.routeMessagePosted({
       channel: event.channel,
@@ -811,6 +810,9 @@ export class SwarmOrchestrator {
           this.watchdog.recordAutoExpansion(decision.agent.id)
           await this.expandAgent(decision.agent.id, undefined, 'watchdog')
         } catch {
+          if (!this.runActive || this.finished || this.runAbortController.signal.aborted) {
+            return
+          }
           await this.markBranchExhausted(decision.agent.id, true)
         }
       })().finally(() => {
@@ -849,6 +851,7 @@ export class SwarmOrchestrator {
     notifyParentOfAgentFailure({
       store: this.store,
       router: this.router,
+      watchdog: this.watchdog,
       agent,
       detail,
       scheduleWake: (agentId, reason, priority) =>
@@ -1039,24 +1042,16 @@ export class SwarmOrchestrator {
     if (run === null) {
       return
     }
-
-    if (run.verifyMode === 'numeric') {
-      const best = resolveBestVerifiedProposal(this.store, run)
-      if (best !== null) {
-        await this.triggerImmediateResolution({
-          proposalId: best.id,
-          outcome: 'best_of_sprawl',
-          stopReason: `${reason} — promoting best-of-sprawl proposal ${best.id} (score: ${String(best.verifierScore ?? 'n/a')})`,
-        })
-        return
-      }
+    const decision = resolveCapOrExhaustionOutcome(this.store, run, reason)
+    if (decision.kind === 'best_of_sprawl') {
+      await this.triggerImmediateResolution({
+        proposalId: decision.proposalId,
+        outcome: 'best_of_sprawl',
+        stopReason: decision.stopReason,
+      })
+      return
     }
-
-    const totalAgents = this.store.countAgents(run.id, { role: 'worker' })
-    const outcome: OrchestratorOutcome =
-      totalAgents >= run.maxAgents || reason.includes('--max-') ? 'caps_exhausted' : 'unsolved'
-
-    this.haltRunExecution({ outcome, stopReason: reason, runStatus: 'failed' })
+    this.haltRunExecution({ outcome: decision.outcome, stopReason: reason, runStatus: 'failed' })
   }
 
   private haltRunExecution(params: {

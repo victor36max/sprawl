@@ -820,4 +820,159 @@ describe('orchestrator/recovery', () => {
     expect(store.getProposal(p1.id)?.humanDecision).toBe('steered')
     expect(sem.isPaused).toBe(true)
   })
+
+  it('reconciles out-of-process parent children-channel steering and branch_pruned events into watchdog progress/wait clocks', async () => {
+    const root = makeTempDir('sprawl-rec-wd-sync-')
+    const detection = await detectWorkspace(root)
+    const wm = createWorkspaceManager({ runId: 'rec-wd-sync', detection })
+    await wm.init()
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    const { run, channels } = store.createRun({
+      id: 'rec-wd-sync',
+      prompt: 'Reconcile parent steering and prune watchdog clocks',
+      mode: 'non-repo',
+      rootPath: root,
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 6,
+      maxConcurrent: 2,
+    })
+    const wsParent = await wm.createRootWorkspace('a1')
+    const wsChild = await wm.createChildWorkspace('a1', 'a1.1')
+
+    const parent = store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Parent',
+      angle: 'P',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'sleeping',
+      workspacePath: wsParent.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+    const scopedChannel = store.createChannel({
+      runId: run.id,
+      name: '#scoped:a1',
+      kind: 'scoped',
+      ownerAgentId: parent.id,
+    })
+    const child = store.createAgent({
+      id: 'a1.1',
+      runId: run.id,
+      parentId: parent.id,
+      depth: 1,
+      hypothesis: 'Child',
+      angle: 'C',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'running',
+      workspacePath: wsChild.path,
+      scopedChannelId: scopedChannel.id,
+    })
+
+    let now = 1_000
+    const sem = new ConcurrencySemaphore(2)
+    const router = new MessageRouter({ store, runId: run.id, onWakeAgent: () => {} })
+    const wd = new SwarmWatchdog({
+      store,
+      runId: run.id,
+      startedAtMs: now,
+      nowMs: () => now,
+      config: { turnBudgetByDepth: { 1: 1 }, defaultIdleMs: 1_000 },
+    })
+    const evaluator = trackEvaluator(
+      new ProposalEvaluator({
+        runId: run.id,
+        store,
+        workspaceManager: wm,
+        drivers: new Map<HarnessKind, CliDriver>(),
+        config: CONFIG,
+        semaphore: sem,
+        router,
+        watchdog: wd,
+        signal: new AbortController().signal,
+        autoApproveHumanGate: true,
+        callbacks: {
+          emit: () => {},
+          isRunActive: () => true,
+          onScheduleWake: () => {},
+          onRequestQuiescenceCheck: () => {},
+          onImmediateWinner: async () => {},
+        },
+      }),
+    )
+
+    wd.registerAgent(parent.id)
+    wd.registerAgent(child.id)
+    expect(wd.recordTurnCompleted(child.id)?.action).toBe('wake_parent')
+    expect(wd.recordTurnCompleted(child.id)).toBeNull()
+
+    // Out-of-process sprawl-ctl post_message from parent to its children channel
+    const steerMsg = store.postChannelMessage({
+      runId: run.id,
+      channelId: scopedChannel.id,
+      senderAgentId: parent.id,
+      senderLabel: 'a1 (agy)',
+      body: 'Pivot to binary search over commit history',
+    })
+    store.appendEvent({
+      runId: run.id,
+      agentId: parent.id,
+      kind: 'message_posted',
+      payload: { channelId: scopedChannel.id, messageId: steerMsg.id },
+    })
+
+    const handled = new Set<number>()
+    let lastId = await reconcileStoreEvents({
+      runId: run.id,
+      store,
+      workspaceManager: wm,
+      router,
+      watchdog: wd,
+      evaluator,
+      handledEventIds: handled,
+      lastProcessedEventId: 0,
+      scheduleLaunch: () => {},
+      terminatePruned: async () => {},
+    })
+
+    // Reconciled parent steering must have cleared child.stallReported
+    expect(wd.recordTurnCompleted(child.id)?.action).toBe('wake_parent')
+
+    // Out-of-process sprawl-ctl prune_branch refreshes waiting parent clock
+    now += 2_000
+    store.transitionAgentStatus(child.id, 'pruned')
+    store.appendEvent({
+      runId: run.id,
+      agentId: parent.id,
+      kind: 'branch_pruned',
+      payload: {
+        parentAgentId: parent.id,
+        targetAgentId: child.id,
+        prunedAgentIds: [child.id],
+        reason: 'pruned via sprawl-ctl',
+      },
+    })
+
+    lastId = await reconcileStoreEvents({
+      runId: run.id,
+      store,
+      workspaceManager: wm,
+      router,
+      watchdog: wd,
+      evaluator,
+      handledEventIds: handled,
+      lastProcessedEventId: lastId,
+      scheduleLaunch: () => {},
+      terminatePruned: async () => {},
+    })
+    expect(lastId).toBeGreaterThan(0)
+
+    now += 200
+    expect(wd.sweep().stalls.some((s) => s.agent.id === parent.id)).toBe(false)
+  })
 })
