@@ -1,4 +1,4 @@
-import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { access, chmod, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -7,7 +7,9 @@ import {
   isProcessGroupAlive,
   probeCliAvailability,
   resolveExecutableOnPath,
+  setupEphemeralDir,
   spawnManagedProcess,
+  spawnManagedProcessWithCleanup,
   type ManagedProcess,
   type SpawnManagedOptions,
 } from '@/adapters/process'
@@ -336,5 +338,68 @@ describe('resolveExecutableOnPath & probeCliAvailability', () => {
     const slowResult = await probeCliAvailability(slow, { timeoutMs: 120 })
     expect(slowResult.available).toBe(false)
     expect(slowResult.reason).toContain('timed out')
+  })
+})
+
+describe('setupEphemeralDir & spawnManagedProcessWithCleanup', () => {
+  it('cleans up driver-owned ephemeralDir when setup fails and preserves caller-owned dirs', async () => {
+    const runDir = await makeTempDir('sprawl-setup-eph-')
+    let createdDir = ''
+
+    await expect(
+      setupEphemeralDir({ agentId: 'worker-1', runDir }, 'test', async ({ ephemeralDir }) => {
+        createdDir = ephemeralDir
+        await writeFile(path.join(ephemeralDir, 'partial.json'), '{}', 'utf8')
+        throw new Error('disk full')
+      }),
+    ).rejects.toThrow('disk full')
+
+    expect(createdDir.length).toBeGreaterThan(0)
+    await expect(access(createdDir)).rejects.toThrow()
+
+    const callerDir = path.join(runDir, 'caller-owned')
+    await expect(
+      setupEphemeralDir(
+        { agentId: 'worker-1', ephemeralDir: callerDir },
+        'test',
+        async ({ ephemeralDir }) => {
+          await writeFile(path.join(ephemeralDir, 'keep.txt'), 'ok', 'utf8')
+          throw new Error('write failed')
+        },
+      ),
+    ).rejects.toThrow('write failed')
+
+    await expect(access(path.join(callerDir, 'keep.txt'))).resolves.toBeUndefined()
+  })
+
+  it('cleans up driver-owned ephemeralDir when spawn throws synchronously and preserves caller-owned dirs', async () => {
+    const driverDir = await mkdtemp(path.join(os.tmpdir(), 'sprawl-sync-spawn-'))
+    const callerDir = await makeTempDir('sprawl-sync-spawn-caller-')
+
+    await expect(
+      spawnManagedProcessWithCleanup(
+        {
+          command: 'bad\0command',
+          args: [],
+          cwd: process.cwd(),
+          env: {},
+        },
+        { ephemeralDir: driverDir, ownedByDriver: true },
+      ),
+    ).rejects.toThrow()
+    await expect(access(driverDir)).rejects.toThrow()
+
+    await expect(
+      spawnManagedProcessWithCleanup(
+        {
+          command: 'bad\0command',
+          args: [],
+          cwd: process.cwd(),
+          env: {},
+        },
+        { ephemeralDir: callerDir, ownedByDriver: false },
+      ),
+    ).rejects.toThrow()
+    await expect(access(callerDir)).resolves.toBeUndefined()
   })
 })

@@ -14,11 +14,10 @@ import {
   type HarnessProfile,
 } from '@/adapters/driver'
 import {
-  allocateEphemeralDir,
   attachNdjsonProcessSession,
   probeCliAvailability,
-  spawnManagedProcess,
-  type ManagedProcess,
+  setupEphemeralDir,
+  spawnManagedProcessWithCleanup,
 } from '@/adapters/process'
 
 export interface AgyDriverOptions {
@@ -38,56 +37,56 @@ export interface AgyEphemeralPaths {
 export async function prepareAgyEphemeralConfig(
   options: AgentStartOptions,
 ): Promise<AgyEphemeralPaths> {
-  const { ephemeralDir, ownedByDriver } = await allocateEphemeralDir(options, 'agy')
-
-  const settingsPath = path.join(ephemeralDir, 'settings.json')
-  const settingsPayload: Record<string, unknown> = {
-    artifactReviewPolicy: 'always-proceed',
-    disableSlashCommands: true,
-    trustedWorkspaces: [options.workspacePath, ephemeralDir],
-  }
-  if (options.sandbox) {
-    settingsPayload['enableTerminalSandbox'] = true
-    settingsPayload['toolPermission'] = 'proceed-in-sandbox'
-    if (options.mcpEndpointUrl.length > 0) {
-      settingsPayload['permissions'] = {
-        allow: ['mcp(sprawl/*)'],
+  return setupEphemeralDir(options, 'agy', async ({ ephemeralDir, ownedByDriver }) => {
+    const settingsPath = path.join(ephemeralDir, 'settings.json')
+    const settingsPayload: Record<string, unknown> = {
+      artifactReviewPolicy: 'always-proceed',
+      disableSlashCommands: true,
+      trustedWorkspaces: [options.workspacePath, ephemeralDir],
+    }
+    if (options.sandbox) {
+      settingsPayload['enableTerminalSandbox'] = true
+      settingsPayload['toolPermission'] = 'proceed-in-sandbox'
+      if (options.mcpEndpointUrl.length > 0) {
+        settingsPayload['permissions'] = {
+          allow: ['mcp(sprawl/*)'],
+        }
       }
     }
-  }
-  await writeFile(settingsPath, `${JSON.stringify(settingsPayload, null, 2)}\n`, 'utf8')
+    await writeFile(settingsPath, `${JSON.stringify(settingsPayload, null, 2)}\n`, 'utf8')
 
-  let mcpConfigPath: string | undefined
-  if (options.mcpEndpointUrl.length > 0) {
-    const agentsDir = path.join(ephemeralDir, '.agents')
-    await mkdir(agentsDir, { recursive: true })
-    mcpConfigPath = path.join(agentsDir, 'mcp_config.json')
-    const mcpPayload = {
-      mcpServers: {
-        sprawl: {
-          serverUrl: options.mcpEndpointUrl,
+    let mcpConfigPath: string | undefined
+    if (options.mcpEndpointUrl.length > 0) {
+      const agentsDir = path.join(ephemeralDir, '.agents')
+      await mkdir(agentsDir, { recursive: true })
+      mcpConfigPath = path.join(agentsDir, 'mcp_config.json')
+      const mcpPayload = {
+        mcpServers: {
+          sprawl: {
+            serverUrl: options.mcpEndpointUrl,
+          },
         },
-      },
+      }
+      await writeFile(mcpConfigPath, `${JSON.stringify(mcpPayload, null, 2)}\n`, 'utf8')
     }
-    await writeFile(mcpConfigPath, `${JSON.stringify(mcpPayload, null, 2)}\n`, 'utf8')
-  }
 
-  let systemRulePath: string | undefined
-  if (options.systemPrompt.trim().length > 0) {
-    const rulesDir = path.join(ephemeralDir, '.agents', 'rules')
-    await mkdir(rulesDir, { recursive: true })
-    systemRulePath = path.join(rulesDir, 'sprawl-system.md')
-    const ruleContent = `---\ntrigger: always_on\n---\n${options.systemPrompt.trim()}\n`
-    await writeFile(systemRulePath, ruleContent, 'utf8')
-  }
+    let systemRulePath: string | undefined
+    if (options.systemPrompt.trim().length > 0) {
+      const rulesDir = path.join(ephemeralDir, '.agents', 'rules')
+      await mkdir(rulesDir, { recursive: true })
+      systemRulePath = path.join(rulesDir, 'sprawl-system.md')
+      const ruleContent = `---\ntrigger: always_on\n---\n${options.systemPrompt.trim()}\n`
+      await writeFile(systemRulePath, ruleContent, 'utf8')
+    }
 
-  return {
-    ephemeralDir,
-    settingsPath,
-    ...(mcpConfigPath !== undefined ? { mcpConfigPath } : {}),
-    ...(systemRulePath !== undefined ? { systemRulePath } : {}),
-    ownedByDriver,
-  }
+    return {
+      ephemeralDir,
+      settingsPath,
+      ...(mcpConfigPath !== undefined ? { mcpConfigPath } : {}),
+      ...(systemRulePath !== undefined ? { systemRulePath } : {}),
+      ownedByDriver,
+    }
+  })
 }
 
 export function buildAgyArgs(
@@ -369,21 +368,16 @@ export class AgyDriver implements CliDriver {
     const args = buildAgyArgs(options, profile, paths)
     const env = buildAgentEnv(options)
 
-    let managed: ManagedProcess
-    try {
-      managed = spawnManagedProcess({
+    const managed = await spawnManagedProcessWithCleanup(
+      {
         command,
         args,
         cwd: options.workspacePath,
         env,
         ...(options.stopGraceMs !== undefined ? { stopGraceMs: options.stopGraceMs } : {}),
-      })
-    } catch (error) {
-      if (paths.ownedByDriver) {
-        await rm(paths.ephemeralDir, { recursive: true, force: true }).catch(() => {})
-      }
-      throw error
-    }
+      },
+      paths,
+    )
 
     const parserState = createInitialAgyParserState()
     const session = attachNdjsonProcessSession({

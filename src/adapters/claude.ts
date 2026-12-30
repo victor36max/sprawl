@@ -14,11 +14,10 @@ import {
   type HarnessProfile,
 } from '@/adapters/driver'
 import {
-  allocateEphemeralDir,
   attachNdjsonProcessSession,
   probeCliAvailability,
-  spawnManagedProcess,
-  type ManagedProcess,
+  setupEphemeralDir,
+  spawnManagedProcessWithCleanup,
 } from '@/adapters/process'
 
 export interface ClaudeDriverOptions {
@@ -38,52 +37,52 @@ export interface ClaudeEphemeralPaths {
 export async function prepareClaudeEphemeralConfig(
   options: AgentStartOptions,
 ): Promise<ClaudeEphemeralPaths> {
-  const { ephemeralDir, ownedByDriver } = await allocateEphemeralDir(options, 'claude')
-
-  let mcpConfigPath: string | undefined
-  if (options.mcpEndpointUrl.length > 0) {
-    mcpConfigPath = path.join(ephemeralDir, 'mcp-config.json')
-    const mcpPayload = {
-      mcpServers: {
-        sprawl: {
-          type: 'http',
-          url: options.mcpEndpointUrl,
+  return setupEphemeralDir(options, 'claude', async ({ ephemeralDir, ownedByDriver }) => {
+    let mcpConfigPath: string | undefined
+    if (options.mcpEndpointUrl.length > 0) {
+      mcpConfigPath = path.join(ephemeralDir, 'mcp-config.json')
+      const mcpPayload = {
+        mcpServers: {
+          sprawl: {
+            type: 'http',
+            url: options.mcpEndpointUrl,
+          },
         },
-      },
+      }
+      await writeFile(mcpConfigPath, `${JSON.stringify(mcpPayload, null, 2)}\n`, 'utf8')
     }
-    await writeFile(mcpConfigPath, `${JSON.stringify(mcpPayload, null, 2)}\n`, 'utf8')
-  }
 
-  let systemPromptPath: string | undefined
-  if (options.systemPrompt.trim().length > 0) {
-    systemPromptPath = path.join(ephemeralDir, 'system-prompt.md')
-    await writeFile(systemPromptPath, `${options.systemPrompt.trim()}\n`, 'utf8')
-  }
-
-  let settingsPath: string | undefined
-  if (options.sandbox) {
-    settingsPath = path.join(ephemeralDir, 'settings.json')
-    const settingsPayload = {
-      sandbox: {
-        enabled: true,
-        autoAllowBashIfSandboxed: true,
-        allowUnsandboxedCommands: false,
-      },
-      permissions: {
-        defaultMode: 'acceptEdits',
-        allow: ['Read', 'Edit', 'Write', 'Glob', 'Grep', 'mcp__sprawl__*'],
-      },
+    let systemPromptPath: string | undefined
+    if (options.systemPrompt.trim().length > 0) {
+      systemPromptPath = path.join(ephemeralDir, 'system-prompt.md')
+      await writeFile(systemPromptPath, `${options.systemPrompt.trim()}\n`, 'utf8')
     }
-    await writeFile(settingsPath, `${JSON.stringify(settingsPayload, null, 2)}\n`, 'utf8')
-  }
 
-  return {
-    ephemeralDir,
-    ...(mcpConfigPath !== undefined ? { mcpConfigPath } : {}),
-    ...(settingsPath !== undefined ? { settingsPath } : {}),
-    ...(systemPromptPath !== undefined ? { systemPromptPath } : {}),
-    ownedByDriver,
-  }
+    let settingsPath: string | undefined
+    if (options.sandbox) {
+      settingsPath = path.join(ephemeralDir, 'settings.json')
+      const settingsPayload = {
+        sandbox: {
+          enabled: true,
+          autoAllowBashIfSandboxed: true,
+          allowUnsandboxedCommands: false,
+        },
+        permissions: {
+          defaultMode: 'acceptEdits',
+          allow: ['Read', 'Edit', 'Write', 'Glob', 'Grep', 'mcp__sprawl__*'],
+        },
+      }
+      await writeFile(settingsPath, `${JSON.stringify(settingsPayload, null, 2)}\n`, 'utf8')
+    }
+
+    return {
+      ephemeralDir,
+      ...(mcpConfigPath !== undefined ? { mcpConfigPath } : {}),
+      ...(settingsPath !== undefined ? { settingsPath } : {}),
+      ...(systemPromptPath !== undefined ? { systemPromptPath } : {}),
+      ownedByDriver,
+    }
+  })
 }
 
 export function buildClaudeArgs(
@@ -107,11 +106,6 @@ export function buildClaudeArgs(
 
   if (paths.systemPromptPath !== undefined) {
     args.push('--append-system-prompt-file', paths.systemPromptPath)
-  } else {
-    const systemPrompt = options.systemPrompt.trim()
-    if (systemPrompt.length > 0) {
-      args.push('--append-system-prompt', systemPrompt)
-    }
   }
 
   if (options.resumeSessionId !== undefined && options.resumeSessionId.length > 0) {
@@ -266,7 +260,8 @@ function handleClaudeRecord(
         text: `claude MCP server error: ${JSON.stringify(mcpErrors)}`,
         raw: record,
       })
-    } else if (record['subtype'] === 'init' && Array.isArray(record['mcp_servers'])) {
+    }
+    if (record['subtype'] === 'init' && Array.isArray(record['mcp_servers'])) {
       const failedServers = record['mcp_servers'].filter(
         (entry): entry is Record<string, unknown> =>
           isRecord(entry) && entry['status'] === 'failed',
@@ -278,7 +273,8 @@ function handleClaudeRecord(
           raw: record,
         })
       }
-    } else if (record['subtype'] === 'error') {
+    }
+    if (record['subtype'] === 'error') {
       const msg =
         typeof record['message'] === 'string' && record['message'].length > 0
           ? record['message']
@@ -513,21 +509,16 @@ export class ClaudeDriver implements CliDriver {
     const args = buildClaudeArgs(options, profile, paths)
     const env = buildAgentEnv(options)
 
-    let managed: ManagedProcess
-    try {
-      managed = spawnManagedProcess({
+    const managed = await spawnManagedProcessWithCleanup(
+      {
         command,
         args,
         cwd: options.workspacePath,
         env,
         ...(options.stopGraceMs !== undefined ? { stopGraceMs: options.stopGraceMs } : {}),
-      })
-    } catch (error) {
-      if (paths.ownedByDriver) {
-        await rm(paths.ephemeralDir, { recursive: true, force: true }).catch(() => {})
-      }
-      throw error
-    }
+      },
+      paths,
+    )
 
     const parserState = createInitialClaudeParserState()
     const session = attachNdjsonProcessSession({

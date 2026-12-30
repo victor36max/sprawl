@@ -14,11 +14,10 @@ import {
   type HarnessProfile,
 } from '@/adapters/driver'
 import {
-  allocateEphemeralDir,
   attachNdjsonProcessSession,
   probeCliAvailability,
-  spawnManagedProcess,
-  type ManagedProcess,
+  setupEphemeralDir,
+  spawnManagedProcessWithCleanup,
 } from '@/adapters/process'
 
 export interface PiDriverOptions {
@@ -56,54 +55,54 @@ export function sanitizePiSessionId(raw: string): string {
  * and cleaned up automatically when the session exits.
  */
 export async function preparePiSessionPaths(options: AgentStartOptions): Promise<PiSessionPaths> {
-  const { ephemeralDir, ownedByDriver } = await allocateEphemeralDir(options, 'pi')
+  return setupEphemeralDir(options, 'pi', async ({ ephemeralDir, ownedByDriver }) => {
+    const safeAgentSegment = sanitizePiSessionId(options.agentId)
+    const sessionId =
+      options.resumeSessionId !== undefined && options.resumeSessionId.length > 0
+        ? sanitizePiSessionId(options.resumeSessionId)
+        : safeAgentSegment
 
-  const safeAgentSegment = sanitizePiSessionId(options.agentId)
-  const sessionId =
-    options.resumeSessionId !== undefined && options.resumeSessionId.length > 0
-      ? sanitizePiSessionId(options.resumeSessionId)
-      : safeAgentSegment
+    let sessionDir: string
+    if (options.sessionDir !== undefined && options.sessionDir.length > 0) {
+      sessionDir = options.sessionDir
+    } else if (options.runDir !== undefined && options.runDir.length > 0) {
+      sessionDir = path.join(options.runDir, 'pi-sessions', safeAgentSegment)
+    } else {
+      sessionDir = path.join(ephemeralDir, 'pi-sessions', safeAgentSegment)
+    }
+    await mkdir(sessionDir, { recursive: true })
 
-  let sessionDir: string
-  if (options.sessionDir !== undefined && options.sessionDir.length > 0) {
-    sessionDir = options.sessionDir
-  } else if (options.runDir !== undefined && options.runDir.length > 0) {
-    sessionDir = path.join(options.runDir, 'pi-sessions', safeAgentSegment)
-  } else {
-    sessionDir = path.join(ephemeralDir, 'pi-sessions', safeAgentSegment)
-  }
-  await mkdir(sessionDir, { recursive: true })
+    let systemPromptPath: string | undefined
+    if (options.systemPrompt.trim().length > 0) {
+      systemPromptPath = path.join(ephemeralDir, 'system-prompt.md')
+      await writeFile(systemPromptPath, `${options.systemPrompt.trim()}\n`, 'utf8')
+    }
 
-  let systemPromptPath: string | undefined
-  if (options.systemPrompt.trim().length > 0) {
-    systemPromptPath = path.join(ephemeralDir, 'system-prompt.md')
-    await writeFile(systemPromptPath, `${options.systemPrompt.trim()}\n`, 'utf8')
-  }
+    let mcpExtensionPath: string | undefined
+    if (options.mcpEndpointUrl.length > 0) {
+      mcpExtensionPath = path.join(ephemeralDir, 'sprawl-mcp-extension.mjs')
+      const extensionSource = [
+        'export default function (pi) {',
+        `  pi.registerMcpServer('sprawl', {`,
+        `    url: ${JSON.stringify(options.mcpEndpointUrl)},`,
+        `    exposure: 'direct',`,
+        `    description: 'sprawl multi-agent coordination board and lifecycle tools',`,
+        '  })',
+        '}',
+        '',
+      ].join('\n')
+      await writeFile(mcpExtensionPath, extensionSource, 'utf8')
+    }
 
-  let mcpExtensionPath: string | undefined
-  if (options.mcpEndpointUrl.length > 0) {
-    mcpExtensionPath = path.join(ephemeralDir, 'sprawl-mcp-extension.mjs')
-    const extensionSource = [
-      'export default function (pi) {',
-      `  pi.registerMcpServer('sprawl', {`,
-      `    url: ${JSON.stringify(options.mcpEndpointUrl)},`,
-      `    exposure: 'direct',`,
-      `    description: 'sprawl multi-agent coordination board and lifecycle tools',`,
-      '  })',
-      '}',
-      '',
-    ].join('\n')
-    await writeFile(mcpExtensionPath, extensionSource, 'utf8')
-  }
-
-  return {
-    ephemeralDir,
-    sessionDir,
-    sessionId,
-    ...(systemPromptPath !== undefined ? { systemPromptPath } : {}),
-    ...(mcpExtensionPath !== undefined ? { mcpExtensionPath } : {}),
-    ownedByDriver,
-  }
+    return {
+      ephemeralDir,
+      sessionDir,
+      sessionId,
+      ...(systemPromptPath !== undefined ? { systemPromptPath } : {}),
+      ...(mcpExtensionPath !== undefined ? { mcpExtensionPath } : {}),
+      ownedByDriver,
+    }
+  })
 }
 
 export function buildPiArgs(
@@ -485,21 +484,16 @@ export class PiDriver implements CliDriver {
     const args = buildPiArgs(options, profile, paths)
     const env = buildAgentEnv(options)
 
-    let managed: ManagedProcess
-    try {
-      managed = spawnManagedProcess({
+    const managed = await spawnManagedProcessWithCleanup(
+      {
         command,
         args,
         cwd: options.workspacePath,
         env,
         ...(options.stopGraceMs !== undefined ? { stopGraceMs: options.stopGraceMs } : {}),
-      })
-    } catch (error) {
-      if (paths.ownedByDriver) {
-        await rm(paths.ephemeralDir, { recursive: true, force: true }).catch(() => {})
-      }
-      throw error
-    }
+      },
+      paths,
+    )
 
     const parserState = createInitialPiParserState()
     let turnCounter = 0

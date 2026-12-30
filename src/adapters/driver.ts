@@ -86,8 +86,9 @@ export function buildAgentEnv(
 
   merged['SPRAWL_RUN_ID'] = options.runId
   merged['SPRAWL_AGENT_ID'] = options.agentId
+  const explicitDbPath = options.env['SPRAWL_DB_PATH']
   if (
-    (merged['SPRAWL_DB_PATH'] === undefined || merged['SPRAWL_DB_PATH'].length === 0) &&
+    (explicitDbPath === undefined || explicitDbPath.length === 0) &&
     options.runDir !== undefined &&
     options.runDir.length > 0
   ) {

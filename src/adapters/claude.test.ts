@@ -522,13 +522,11 @@ process.stdout.write(JSON.stringify({
   type: 'system',
   subtype: 'init',
   session_id: 'claude-err-1',
-  mcp_servers: [{ name: 'sprawl', status: 'failed' }],
-}) + '\\n')
-process.stdout.write(JSON.stringify({
-  type: 'system',
-  subtype: 'init',
-  session_id: 'claude-err-1',
-  mcp_server_errors: [{ name: 'sprawl', type: 'invalid_config', message: 'connection refused' }],
+  mcp_servers: [
+    { name: 'healthy', status: 'connected' },
+    { name: 'sprawl', status: 'failed' },
+  ],
+  mcp_server_errors: [{ name: 'bad-cfg', type: 'invalid_config', message: 'connection refused' }],
 }) + '\\n')
 process.stdout.write(JSON.stringify({
   type: 'assistant',
@@ -584,8 +582,9 @@ process.exit(12)
       'error',
       'exit',
     ])
-    expect(events[2]?.text).toContain('failed')
-    expect(events[3]?.text).toContain('connection refused')
+    expect(events[2]?.text).toContain('connection refused')
+    expect(events[3]?.text).toContain('failed')
+    expect(events[3]?.text).toContain('sprawl')
     expect(events[4]?.text).toBe('rate_limit')
     expect(events[6]).toMatchObject({
       type: 'tool_result',

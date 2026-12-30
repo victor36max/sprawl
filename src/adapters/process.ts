@@ -1,6 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { constants as fsConstants } from 'node:fs'
-import { access, mkdir, mkdtemp, stat } from 'node:fs/promises'
+import { access, mkdir, mkdtemp, rm, stat } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import {
@@ -482,6 +482,36 @@ export async function allocateEphemeralDir(
   }
   const ephemeralDir = await mkdtemp(path.join(os.tmpdir(), `sprawl-${prefix}-`))
   return { ephemeralDir, ownedByDriver: true }
+}
+
+export async function setupEphemeralDir<T>(
+  options: Pick<AgentStartOptions, 'agentId' | 'runDir' | 'ephemeralDir'>,
+  prefix: string,
+  populate: (allocated: AllocatedEphemeralDir) => Promise<T>,
+): Promise<T> {
+  const allocated = await allocateEphemeralDir(options, prefix)
+  try {
+    return await populate(allocated)
+  } catch (error) {
+    if (allocated.ownedByDriver) {
+      await rm(allocated.ephemeralDir, { recursive: true, force: true }).catch(() => {})
+    }
+    throw error
+  }
+}
+
+export async function spawnManagedProcessWithCleanup(
+  options: SpawnManagedOptions,
+  ephemeral: Pick<AllocatedEphemeralDir, 'ephemeralDir' | 'ownedByDriver'>,
+): Promise<ManagedProcess> {
+  try {
+    return spawnManagedProcess(options)
+  } catch (error) {
+    if (ephemeral.ownedByDriver) {
+      await rm(ephemeral.ephemeralDir, { recursive: true, force: true }).catch(() => {})
+    }
+    throw error
+  }
 }
 
 export interface NdjsonProcessSessionOptions {

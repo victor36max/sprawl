@@ -82,6 +82,36 @@ describe('buildAgentEnv', () => {
     expect(explicit['SPRAWL_DB_PATH']).toBe('/custom/state.db')
     expect(explicit['PATH']).toBe('/usr/local/bin:/usr/bin')
   })
+
+  it('prefers runDir over ambient baseEnv.SPRAWL_DB_PATH while preserving explicit options.env override', () => {
+    const derivedOverAmbient = buildAgentEnv(
+      createStartOptions({
+        env: {},
+        runDir: '/tmp/sprawl/runs/run-99',
+      }),
+      { SPRAWL_DB_PATH: '/stale/state.db' },
+    )
+    expect(derivedOverAmbient['SPRAWL_DB_PATH']).toBe(
+      path.join('/tmp/sprawl/runs/run-99', 'state.db'),
+    )
+
+    const explicitOverAmbient = buildAgentEnv(
+      createStartOptions({
+        env: { SPRAWL_DB_PATH: '/explicit/state.db' },
+        runDir: '/tmp/sprawl/runs/run-99',
+      }),
+      { SPRAWL_DB_PATH: '/stale/state.db' },
+    )
+    expect(explicitOverAmbient['SPRAWL_DB_PATH']).toBe('/explicit/state.db')
+
+    const ambientWithoutRunDir = buildAgentEnv(
+      createStartOptions({
+        env: {},
+      }),
+      { SPRAWL_DB_PATH: '/inherited/state.db' },
+    )
+    expect(ambientWithoutRunDir['SPRAWL_DB_PATH']).toBe('/inherited/state.db')
+  })
 })
 
 describe('isRecord', () => {
