@@ -229,4 +229,73 @@ describe('RunConfiguratorPane', () => {
     pane.handleInput('\u001b[32u')
     expect(pane.getDraft().sandbox).toBe(true)
   })
+
+  it('wraps shared workspace caution and long saved notice cleanly at 60/90/140 cols, updates Launch key label by focus zone, and routes mouse clicks', () => {
+    const terminal = new VirtualTerminal({ columns: 140, rows: 36 })
+    const tui = new TuiAltScreen(terminal, false, undefined, { mouse: false })
+    const theme = createExposureTheme({ color: 'truecolor' })
+    const pane = new RunConfiguratorPane(tui, { ...makeDraft(), workspaceMode: 'shared' }, theme, {
+      onLaunch: () => {},
+      onSaveDefaults: () => '/Users/builder/deeply-nested-repository/.sprawl/config.json',
+    })
+    pane.focused = true
+
+    // Empty prompt shows concise guidance copy; shared caution wraps completely without clipping "(no git worktrees)"
+    for (const width of [60, 90, 140]) {
+      const lines = pane.render(width)
+      const leftColumnPlain = lines
+        .map((line) => {
+          const stripped = stripTerminalSequences(line)
+          return width >= 110 ? (stripped.split('│')[0] ?? stripped) : stripped
+        })
+        .join(' ')
+        .replace(/\s+/g, ' ')
+      expect(leftColumnPlain).toContain(
+        'Describe the problem, constraints, and acceptance criteria.',
+      )
+      expect(leftColumnPlain).toContain(
+        'Shared workspace mode edits files directly in place (no git worktrees).',
+      )
+      const fullPlain = stripTerminalSequences(lines.join('\n'))
+      expect(fullPlain).not.toContain('ctrl+c to cancel')
+      for (const line of lines) {
+        expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+      }
+    }
+
+    // Type prompt -> guidance hides, Launch shows "Enter / ^R" when prompt focused and "^R" only when settings focused
+    pane.setPromptText('Fix lock contention')
+    const promptFocusedPlain = stripTerminalSequences(pane.render(140).join('\n'))
+    expect(promptFocusedPlain).not.toContain('Describe the problem, constraints')
+    expect(promptFocusedPlain).toContain('Enter / ^R')
+
+    pane.handleInput('\u0013') // Ctrl+S -> wrapped status notice shows full filename at 60 cols
+    const savedAt60 = pane
+      .render(60)
+      .map((line) => stripTerminalSequences(line).trim())
+      .join('')
+    expect(savedAt60).toContain('.sprawl/config.json')
+
+    // Mouse click in right settings column (wide 140) switches focus to settings and drops "Enter / " from Launch pill
+    pane.render(140)
+    const clickSettings = pane.handleMouse({
+      type: 'press',
+      button: 'left',
+      x: 80,
+      y: 3,
+      screenX: 80,
+      screenY: 6,
+      width: 140,
+      height: 30,
+      shift: false,
+      alt: false,
+      ctrl: false,
+      clickCount: 1,
+    })
+    expect(clickSettings?.handled).toBe(true)
+    expect(pane.getFocusZone()).toBe('settings')
+    const settingsFocusedPlain = stripTerminalSequences(pane.render(140).join('\n'))
+    expect(settingsFocusedPlain).not.toContain('Enter / ^R')
+    expect(settingsFocusedPlain).toContain('^R')
+  })
 })

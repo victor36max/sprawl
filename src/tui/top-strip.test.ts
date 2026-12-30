@@ -1,4 +1,4 @@
-import { stripTerminalSequences, visibleWidth } from '@earendil-works/pi-tui'
+import { colorToRgb, stripTerminalSequences, visibleWidth } from '@earendil-works/pi-tui'
 import { describe, expect, it } from 'vitest'
 import { createExposureTheme } from './theme'
 import { TopZoneStripComponent, UrgencyBandComponent, VerticalDividerComponent } from './top-strip'
@@ -129,5 +129,43 @@ describe('TopZoneStripComponent & UrgencyBandComponent', () => {
     expect(lines).toHaveLength(12)
     expect(lines.every((line) => line === '│')).toBe(true)
     expect(divider.render(1)).toBe(lines)
+  })
+
+  it('shows [INSPECT] badge and strips interactive gate hotkeys from UrgencyBand in readOnly mode', () => {
+    const theme = createExposureTheme({ color: 'truecolor' })
+    const { r, g, b } = colorToRgb(theme.colors.FILTRATION)
+    const filtrationRgb = `${String(r)};${String(g)};${String(b)}`
+
+    const readOnlyState = makeState({
+      readOnly: true,
+      status: 'paused_human',
+      pendingGate: {
+        proposalId: 'p4',
+        agentId: 'a1.2',
+        harness: 'agy',
+        summary: 'Warp-aligned KV gather passed Critic',
+        deltaLabel: '+33.6%',
+        criticVerdict: 'approved',
+        criticNotes: 'Clean.',
+      },
+    })
+
+    const strip = new TopZoneStripComponent(readOnlyState, theme)
+    const band = new UrgencyBandComponent(readOnlyState, theme)
+    for (const width of [60, 90, 140]) {
+      const stripLine = strip.render(width)[0] ?? ''
+      expect(visibleWidth(stripLine)).toBeLessThanOrEqual(width)
+      expect(stripTerminalSequences(stripLine)).toContain('[INSPECT]')
+
+      const bandLine = band.render(width)[0] ?? ''
+      expect(visibleWidth(bandLine)).toBeLessThanOrEqual(width)
+      const bandPlain = stripTerminalSequences(bandLine)
+      expect(bandPlain).toContain('READ-ONLY')
+      expect(bandPlain).not.toContain('[a] Accept')
+      expect(bandPlain).not.toContain('[a/s/e]')
+      // Only the FILTER · GATE pill carries FILTRATION; right-side READ-ONLY hint does not
+      const rightPart = bandLine.slice(bandLine.indexOf('READ-ONLY'))
+      expect(rightPart).not.toContain(filtrationRgb)
+    }
   })
 })

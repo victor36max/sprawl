@@ -7,6 +7,8 @@ import {
   type SettingItem,
   SettingsList,
   type TUI,
+  type TuiMouseEvent,
+  type TuiMouseEventResult,
   visibleWidth,
   wrapTextWithAnsi,
 } from '@earendil-works/pi-tui'
@@ -93,6 +95,8 @@ export class RunConfiguratorPane implements Component, Focusable {
   private errorMessages: readonly string[] = []
   private statusNotice: string | undefined
   private lastStackedSettingsStartRow = 0
+  private lastWideLeftWidth = 0
+  private lastRenderedWidth = 0
 
   private cachedWidth: number | undefined
   private cachedLines: readonly string[] | undefined
@@ -492,7 +496,8 @@ export class RunConfiguratorPane implements Component, Focusable {
       {
         id: 'saveScope',
         label: 'Defaults scope',
-        description: 'Destination config file written when pressing [Ctrl+S] Save Defaults.',
+        description:
+          'Destination file for [Ctrl+S] Save Defaults: project (.sprawl/config.json) or user (~/.sprawl/config.json).',
         currentValue: CONFIG_SCOPE_LABELS[this.draft.saveScope],
         values: [CONFIG_SCOPE_LABELS.project, CONFIG_SCOPE_LABELS.user],
       },
@@ -504,6 +509,7 @@ export class RunConfiguratorPane implements Component, Focusable {
       createExposureSettingsTheme(
         this.theme,
         () => this.isFocused && this.focusZone === 'settings',
+        { cancelHint: '[Esc] Prompt' },
       ),
       (id, newValue) => {
         this.handleSettingChange(id, newValue)
@@ -645,6 +651,79 @@ export class RunConfiguratorPane implements Component, Focusable {
     this.invalidate()
   }
 
+  handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+    const isWide = resolveViewportBreakpoint(this.lastRenderedWidth || event.width) === 'wide'
+    if (isWide && this.lastWideLeftWidth > 0) {
+      if (event.x < this.lastWideLeftWidth) {
+        if (event.type === 'press' && event.button === 'left') {
+          this.setFocusZone('prompt')
+        }
+        if (event.y >= 1) {
+          const res = this.promptEditor.handleMouse?.({ ...event, y: event.y - 1 })
+          if (res) {
+            this.invalidate()
+            return res
+          }
+        }
+        return event.type === 'press' && event.button === 'left'
+          ? { handled: true, focus: true, render: true }
+          : undefined
+      }
+      if (event.x > this.lastWideLeftWidth) {
+        if (event.type === 'press' && event.button === 'left') {
+          this.setFocusZone('settings')
+        }
+        if (event.y >= 2) {
+          const res = this.settingsList.handleMouse?.({
+            ...event,
+            x: event.x - this.lastWideLeftWidth - 1,
+            y: event.y - 2,
+          })
+          if (res) {
+            this.invalidate()
+            return res
+          }
+        }
+        return event.type === 'press' && event.button === 'left'
+          ? { handled: true, focus: true, render: true }
+          : undefined
+      }
+      return undefined
+    }
+
+    // Stacked (medium / narrow) layout
+    if (this.lastStackedSettingsStartRow > 0 && event.y >= this.lastStackedSettingsStartRow) {
+      if (event.type === 'press' && event.button === 'left') {
+        this.setFocusZone('settings')
+      }
+      const settingsLocalY = event.y - this.lastStackedSettingsStartRow - 2
+      if (settingsLocalY >= 0) {
+        const res = this.settingsList.handleMouse?.({ ...event, y: settingsLocalY })
+        if (res) {
+          this.invalidate()
+          return res
+        }
+      }
+      return event.type === 'press' && event.button === 'left'
+        ? { handled: true, focus: true, render: true }
+        : undefined
+    }
+
+    if (event.type === 'press' && event.button === 'left') {
+      this.setFocusZone('prompt')
+    }
+    if (event.y >= 1) {
+      const res = this.promptEditor.handleMouse?.({ ...event, y: event.y - 1 })
+      if (res) {
+        this.invalidate()
+        return res
+      }
+    }
+    return event.type === 'press' && event.button === 'left'
+      ? { handled: true, focus: true, render: true }
+      : undefined
+  }
+
   invalidate(): void {
     this.cachedWidth = undefined
     this.cachedLines = undefined
@@ -663,22 +742,35 @@ export class RunConfiguratorPane implements Component, Focusable {
       ? theme.style('▎', 'FILTRATION', undefined, { bold: true })
       : theme.style(' ', 'Z6')
     const heading = `${headingMarker} ${theme.style('PROBLEM PROMPT', isPromptActive ? 'Z10' : 'Z8', undefined, { bold: isPromptActive })}`
-    const hint = safeWidth >= 42 ? theme.style('Enter Launch · ⇧Enter Newline', 'Z7') : ''
+    const hint =
+      safeWidth >= 50
+        ? theme.style('Enter Launch · ⇧Enter Newline ', 'Z7')
+        : safeWidth >= 34
+          ? theme.style('^R Launch ', 'Z7')
+          : ''
     lines.push(theme.alignLeftRight(heading, hint, safeWidth, bg))
 
     for (const editorLine of this.promptEditor.render(safeWidth)) {
       lines.push(theme.paintLine(editorLine, safeWidth, bg))
     }
 
+    if (this.draft.prompt.trim().length === 0) {
+      const guideWidth = Math.max(1, Math.min(PROSE_MAX_MEASURE, safeWidth - 2))
+      for (const wrapped of wrapTextWithAnsi(
+        theme.style('Describe the problem, constraints, and acceptance criteria.', 'Z7'),
+        guideWidth,
+      )) {
+        lines.push(theme.paintLine(` ${wrapped}`, safeWidth, bg))
+      }
+    }
+
     if (this.draft.workspaceMode === 'shared') {
       lines.push(theme.paintLine('', safeWidth, bg))
-      lines.push(
-        theme.paintLine(
-          `${theme.filtrationPill('CAUTION')} ${theme.style('Shared workspace mode edits files directly in place (no git worktrees).', 'Z10')}`,
-          safeWidth,
-          'GATE_BG',
-        ),
-      )
+      const cautionWidth = Math.max(1, Math.min(PROSE_MAX_MEASURE, safeWidth - 2))
+      const cautionText = `${theme.filtrationPill('CAUTION')} ${theme.style('Shared workspace mode edits files directly in place (no git worktrees).', 'Z10')}`
+      for (const wrapped of wrapTextWithAnsi(cautionText, cautionWidth)) {
+        lines.push(theme.paintLine(` ${wrapped}`, safeWidth, 'GATE_BG'))
+      }
     }
 
     if (this.errorMessages.length > 0) {
@@ -694,20 +786,21 @@ export class RunConfiguratorPane implements Component, Focusable {
       }
     } else if (this.statusNotice !== undefined) {
       lines.push(theme.paintLine('', safeWidth, bg))
-      lines.push(
-        theme.paintLine(
-          ` ${theme.style(this.statusNotice, 'Z10', undefined, { bold: true })}`,
-          safeWidth,
-          'Z4',
-        ),
-      )
+      const noticeWidth = Math.max(1, Math.min(PROSE_MAX_MEASURE, safeWidth - 2))
+      for (const wrapped of wrapTextWithAnsi(
+        theme.style(this.statusNotice, 'Z10', undefined, { bold: true }),
+        noticeWidth,
+      )) {
+        lines.push(theme.paintLine(` ${wrapped}`, safeWidth, 'Z4'))
+      }
     }
 
     lines.push(theme.paintLine('', safeWidth, bg))
     const canLaunch = this.canLaunch()
     const canSave = this.canSaveDefaults()
+    const launchKeyLabel = this.focusZone === 'prompt' ? 'Enter / ^R' : '^R'
     const launchAction = canLaunch
-      ? `${theme.filtrationPill('Enter / ^R')} ${theme.style('Launch Run', 'Z10', undefined, { bold: true })}`
+      ? `${theme.filtrationPill(launchKeyLabel)} ${theme.style('Launch Run', 'Z10', undefined, { bold: true })}`
       : `${theme.hotkey('^R', false)} ${theme.style('Launch Run', 'Z7')}`
     const saveAction = `${theme.hotkey('^S', canSave)} ${theme.style('Save Defaults', canSave ? 'Z9' : 'Z7')}`
     lines.push(theme.paintLine(` ${launchAction}   ${saveAction}`, safeWidth, bg))
@@ -726,7 +819,7 @@ export class RunConfiguratorPane implements Component, Focusable {
       ? theme.style('▎', 'FILTRATION', undefined, { bold: true })
       : theme.style(' ', 'Z6')
     const headerLeft = `${headingMarker} ${theme.style('RUN CONFIGURATION', isSettingsActive ? 'Z10' : 'Z8', undefined, { bold: isSettingsActive })}`
-    const headerRight = safeWidth >= 42 ? theme.style('[Tab] Switch pane', 'Z7') : ''
+    const headerRight = safeWidth >= 42 ? theme.style('[Tab] Switch pane ', 'Z7') : ''
     lines.push(theme.alignLeftRight(headerLeft, headerRight, safeWidth, bg))
     lines.push(theme.paintLine(theme.style('─'.repeat(safeWidth), 'Z5'), safeWidth, bg))
 
@@ -743,6 +836,7 @@ export class RunConfiguratorPane implements Component, Focusable {
       return this.cachedLines
     }
 
+    this.lastRenderedWidth = safeWidth
     const breakpoint = resolveViewportBreakpoint(safeWidth)
     const { theme } = this
     const lines: string[] = []
@@ -750,6 +844,7 @@ export class RunConfiguratorPane implements Component, Focusable {
     if (breakpoint === 'wide') {
       this.lastStackedSettingsStartRow = 0
       const leftWidth = Math.max(40, Math.min(60, Math.floor(safeWidth * 0.44)))
+      this.lastWideLeftWidth = leftWidth
       const rightWidth = Math.max(1, safeWidth - leftWidth - 1)
       const leftLines = this.renderPromptColumn(leftWidth)
       const rightLines = this.renderSettingsColumn(rightWidth)

@@ -103,8 +103,8 @@ export function resolveRunStatusHatch(status: RunStatus): HatchState {
 }
 
 export const CONFIG_SCOPE_LABELS: Readonly<Record<ConfigScope, string>> = {
-  project: 'project (.sprawl/config.json)',
-  user: 'user (~/.sprawl/config.json)',
+  project: 'project (.sprawl)',
+  user: 'user (~/.sprawl)',
 }
 
 export function parsePositiveIntInput(raw: string): number | undefined {

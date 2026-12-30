@@ -1,4 +1,4 @@
-import { stripTerminalSequences, visibleWidth } from '@earendil-works/pi-tui'
+import { colorToRgb, stripTerminalSequences, visibleWidth } from '@earendil-works/pi-tui'
 import { describe, expect, it } from 'vitest'
 import { HumanGateOverlayComponent } from './human-gate-overlay'
 import { createExposureTheme } from './theme'
@@ -179,13 +179,24 @@ describe('HumanGateOverlayComponent', () => {
     }
 
     const plainFirst = first.map(stripTerminalSequences)
-    expect(plainFirst[0]).toContain('╭')
+    // Sharp 0px Exposure Record Z4 sheet framed by Z5 hairlines (zero rounded corners or FILTRATION border)
+    expect(plainFirst[0]).toMatch(/^─+$/)
+    expect(plainFirst[plainFirst.length - 1]).toMatch(/^─+$/)
+    expect(plainFirst.join('\n')).not.toContain('╭')
+    expect(plainFirst.join('\n')).not.toContain('╰')
+    const { r, g, b } = colorToRgb(theme.colors.FILTRATION)
+    const filtrationRgb = `${String(r)};${String(g)};${String(b)}`
+    expect(first[0]).not.toContain(filtrationRgb)
+    expect(first[first.length - 1]).not.toContain(filtrationRgb)
+    expect(first[1]).toContain(filtrationRgb)
+
     expect(plainFirst.join('\n')).toContain('FILTER · GATE')
     expect(plainFirst[plainFirst.length - 2]).toContain('Accept & Promote')
     expect(plainFirst[plainFirst.length - 2]).toContain('Steer')
     expect(plainFirst[plainFirst.length - 2]).toContain('Expand')
     expect(plainFirst[plainFirst.length - 2]).toContain('[Esc] Back')
-    expect(plainFirst[plainFirst.length - 1]).toContain('╰')
+    // Sticky promotion mode remains visible even when body is scrolled above the fold
+    expect(plainFirst.slice(-3).join('\n')).toContain('branch')
 
     // Scrolling updates scrollOffset and invalidates cache
     overlay.handleInput('j')
@@ -196,6 +207,34 @@ describe('HumanGateOverlayComponent', () => {
     expect(stripTerminalSequences(scrolled[scrolled.length - 2] ?? '')).toContain(
       'Accept & Promote',
     )
+
+    // Mouse wheel scrolls body and Home/End jump cleanly
+    const wheelDown = overlay.handleMouse({
+      type: 'wheel',
+      button: 'none',
+      wheelDelta: 1,
+      x: 5,
+      y: 5,
+      screenX: 5,
+      screenY: 5,
+      width: 72,
+      height: maxHeight,
+      shift: false,
+      alt: false,
+      ctrl: false,
+      clickCount: 0,
+    })
+    expect(wheelDown?.handled).toBe(true)
+    expect(overlay.getScrollOffset()).toBeGreaterThan(1)
+    overlay.handleInput('g')
+    expect(overlay.getScrollOffset()).toBe(0)
+    overlay.handleInput('G')
+    expect(overlay.getScrollOffset()).toBeGreaterThan(0)
+
+    // Toggling b updates sticky footer promotion mode to patch
+    overlay.handleInput('b')
+    const toggledPlain = overlay.render(72).map(stripTerminalSequences)
+    expect(toggledPlain.slice(-3).join('\n')).toContain('patch')
 
     // Explicit invalidate() forces fresh render
     overlay.invalidate()

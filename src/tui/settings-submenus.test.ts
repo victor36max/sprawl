@@ -51,6 +51,21 @@ describe('settings-submenus', () => {
 
     const selectTheme = createExposureSelectTheme(colorTheme)
     expect(stripTerminalSequences(selectTheme.selectedText('run-1'))).toBe('run-1')
+    expect(stripTerminalSequences(selectTheme.selectedText('→ run-1'))).toBe('▎ run-1')
+    expect(selectTheme.selectedText('→ run-1')).toContain(filtrationRgb)
+
+    const noColorSelect = createExposureSelectTheme(noColorTheme)
+    expect(noColorSelect.selectedText('→ run-1')).toBe('> run-1')
+
+    // SettingsList hint normalizes pi-tui's misleading "escape/ctrl+c to cancel" copy
+    const customSettingsTheme = createExposureSettingsTheme(colorTheme, true, {
+      cancelHint: '[Esc] Close',
+    })
+    const normalizedHint = stripTerminalSequences(
+      customSettingsTheme.hint('  enter/space to change · escape/ctrl+c to cancel'),
+    )
+    expect(normalizedHint).toContain('[Enter/Space] Change · [Esc] Close')
+    expect(normalizedHint).not.toContain('ctrl+c')
 
     let active = false
     const dynamicEditorTheme = createExposureEditorTheme(colorTheme, () => active)
@@ -254,6 +269,46 @@ describe('settings-submenus', () => {
       expect(doneResults[0]?.model).toBe('gemini-3-pro')
       expect(doneResults[0]?.effort).toBe('high')
       expect(doneResults[0]?.activePool.length).toBe(2)
+    }
+  })
+
+  it('renders explicit [none] chip for empty-string presets and untruncated HarnessPoolSubmenu edit hints at 52 cols', () => {
+    for (const color of ['truecolor', 'none'] as const) {
+      const theme = createExposureTheme({ color })
+      const editor = new InlineValueEditorSubmenu({
+        title: 'Max time',
+        subtitle: 'Duration or empty for no limit.',
+        initialValue: '',
+        presets: ['', '15m', '30m'],
+        theme,
+        onConfirm: () => {},
+        onCancel: () => {},
+      })
+      editor.focused = true
+      const rendered = editor.render(52)
+      const plain = stripTerminalSequences(rendered.join('\n'))
+      expect(plain).toContain('none')
+      expect(plain).not.toContain('[]')
+      for (const line of rendered) {
+        expect(visibleWidth(line)).toBeLessThanOrEqual(52)
+      }
+
+      const pool = new HarnessPoolSubmenu({
+        profiles: { agy: { name: 'agy', harness: 'agy' } },
+        activePool: ['agy'],
+        detectedHarnesses: ['agy'],
+        theme,
+        onDone: () => {},
+      })
+      pool.focused = true
+      pool.handleInput('e')
+      const editLines = pool.render(52)
+      const editPlain = stripTerminalSequences(editLines.join('\n'))
+      expect(editPlain).toContain('[Esc] Back')
+      expect(editPlain).not.toContain('Can…')
+      for (const line of editLines) {
+        expect(visibleWidth(line)).toBeLessThanOrEqual(52)
+      }
     }
   })
 })

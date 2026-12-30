@@ -1020,4 +1020,77 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
       app.stop(false)
     }
   })
+
+  it('supports Shift+Tab backward tab cycling in wide/medium mode, auto-closes stale docks on state transition, syncs open Settings overlay, and resizes cleanly', () => {
+    const terminal = new VirtualTerminal({ columns: 140, rows: 28 })
+    const initial = createRunningState({
+      settings: {
+        workspaceMode: 'worktree',
+        sandbox: false,
+        activePoolNames: ['agy', 'pi'],
+        defaultSaveScope: 'project',
+      },
+    })
+    const app = new ExposureRecordTui({
+      state: initial,
+      terminal,
+      themeOptions: { color: 'truecolor' },
+    })
+
+    app.start()
+    terminal.clearWrites()
+
+    // Tab forward (findings -> dead-ends) and Shift+Tab backward (dead-ends -> findings -> channel) in wide mode
+    expect(app.getActiveTab()).toBe('findings')
+    terminal.sendInput('\t')
+    expect(app.getActiveTab()).toBe('dead-ends')
+    terminal.sendInput('\u001b[Z')
+    expect(app.getActiveTab()).toBe('findings')
+    terminal.sendInput('\u001b[Z')
+    expect(app.getActiveTab()).toBe('channel')
+
+    // Open Prune confirm on a1.2, then transition a1.2 to pruned -> PruneConfirmBar auto-closes and restores nav focus
+    app.selectAgent('a1.2')
+    terminal.sendInput('p')
+    expect(app.isPruneConfirmOpen()).toBe(true)
+    app.updateState({
+      ...initial,
+      agents: initial.agents.map((agent) =>
+        agent.id === 'a1.2' ? { ...agent, status: 'pruned' } : agent,
+      ),
+    })
+    expect(app.isPruneConfirmOpen()).toBe(false)
+
+    // Open Settings overlay and update live guardrails (zero \x1b[2J on differential redraws)
+    terminal.sendInput('c')
+    expect(app.isSettingsOverlayOpen()).toBe(true)
+    app.updateState({ ...initial, maxConcurrent: 9, maxAgents: 30 })
+    app.tui.renderNow()
+    expect(terminal.getCombinedOutput()).not.toContain('\u001b[2J')
+
+    // Resize cleanly across 90 -> 60 -> 140 cols while overlay stays open
+    for (const cols of [90, 60, 140]) {
+      terminal.resize(cols, 28)
+      app.tui.renderNow()
+      const screen = app.tui.getScreenLines()
+      for (const line of screen) {
+        expect(visibleWidth(line)).toBeLessThanOrEqual(cols)
+      }
+      const plain = stripTerminalSequences(screen.join('\n'))
+      expect(plain).toContain('SETTINGS')
+      expect(plain).toContain('9')
+    }
+    terminal.clearWrites()
+    terminal.sendInput('\u001b')
+    expect(app.isSettingsOverlayOpen()).toBe(false)
+
+    // Open Steer dock, then complete the run -> SteerDock auto-closes cleanly without \x1b[2J
+    terminal.sendInput('s')
+    expect(app.isSteerOpen()).toBe(true)
+    app.updateState({ ...initial, status: 'completed' })
+    app.tui.renderNow()
+    expect(app.isSteerOpen()).toBe(false)
+    expect(terminal.getCombinedOutput()).not.toContain('\u001b[2J')
+    app.stop(false)
+  })
 })

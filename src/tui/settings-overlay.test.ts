@@ -184,4 +184,56 @@ describe('SettingsOverlayComponent', () => {
     overlay.handleInput('\u001b[32u')
     expect(overlay.getSaveScope()).toBe('user')
   })
+
+  it('syncs live state updates, uses truthful Esc Close hint, keeps Defaults scope untruncated, and protects submenu + statusNotice on short maxHeight', () => {
+    const theme = createExposureTheme({ color: 'truecolor' })
+    const overlay = new SettingsOverlayComponent(
+      createState(),
+      theme,
+      {
+        onSaveDefaults: () => '/Users/builder/very-long-workspace-directory/.sprawl/config.json',
+        onClose: () => {},
+      },
+      () => 14,
+    )
+    overlay.focused = true
+
+    const initialLines = overlay.render(54)
+    expect(initialLines.length).toBeLessThanOrEqual(14)
+    const initialPlain = stripTerminalSequences(initialLines.join('\n'))
+    expect(initialPlain).toContain('project (.sprawl)')
+    expect(initialPlain).not.toContain('ctrl+c to cancel')
+    for (const line of initialLines) {
+      expect(visibleWidth(line)).toBeLessThanOrEqual(54)
+    }
+
+    // Live state sync reflects updated guardrails immediately
+    overlay.setState({ ...createState(), maxConcurrent: 10, maxAgents: 40 })
+    const syncedPlain = stripTerminalSequences(overlay.render(54).join('\n'))
+    expect(syncedPlain).toContain('Max concurrent')
+    expect(syncedPlain).toContain('10')
+    expect(syncedPlain).toContain('40')
+
+    // Ctrl+S sticky status notice wraps and remains visible even at tight maxHeight = 14
+    overlay.handleInput('\u0013')
+    const savedLines = overlay.render(54)
+    expect(savedLines.length).toBeLessThanOrEqual(14)
+    const unwrappedBody = savedLines
+      .map((line) =>
+        stripTerminalSequences(line)
+          .replace(/^│\s?|\s?│$/g, '')
+          .trim(),
+      )
+      .join('')
+    expect(unwrappedBody).toContain('Saved defaults')
+    expect(unwrappedBody).toContain('.sprawl/config.json')
+
+    // Opening submenu under short maxHeight prioritizes submenu input/presets/hint
+    overlay.handleInput('\r')
+    const subLines = overlay.render(54)
+    expect(subLines.length).toBeLessThanOrEqual(14)
+    const subPlain = stripTerminalSequences(subLines.join('\n'))
+    expect(subPlain).toContain('Max concurrent slots')
+    expect(subPlain).toContain('[Enter] Apply')
+  })
 })

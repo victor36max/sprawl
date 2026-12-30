@@ -15,11 +15,17 @@ import { AUTO_DETECT_HARNESSES, type ConfigScope, type HarnessProfile } from '@/
 import type { ExposureTheme, ZoneToken } from './theme'
 import { PROSE_MAX_MEASURE } from './types'
 
+export interface ExposureSettingsThemeOptions {
+  readonly cancelHint?: string
+}
+
 export function createExposureSettingsTheme(
   theme: ExposureTheme,
   activeFocus: boolean | (() => boolean) = true,
+  options: ExposureSettingsThemeOptions = {},
 ): SettingsListTheme {
   const isActive = typeof activeFocus === 'function' ? activeFocus : () => activeFocus
+  const cancelHint = options.cancelHint ?? '[Esc] Back'
   return {
     get cursor(): string {
       if (theme.isNoColor) {
@@ -40,7 +46,14 @@ export function createExposureSettingsTheme(
           : theme.style(text, 'Z9')
         : theme.style(text, 'Z8'),
     description: (text: string) => theme.style(text, 'Z8'),
-    hint: (text: string) => theme.style(text, 'Z7'),
+    hint: (text: string) => {
+      // pi-tui SettingsList hardcodes "escape/ctrl+c to cancel", which is misleading because
+      // Ctrl+C exits the launcher or pauses the active swarm run. Rewrite to truthful keys.
+      const normalized = text.includes('to cancel')
+        ? `  [Enter/Space] Change · ${cancelHint}`
+        : text
+      return theme.style(normalized, 'Z7')
+    },
   }
 }
 
@@ -48,8 +61,16 @@ export function createExposureSelectTheme(theme: ExposureTheme): SelectListTheme
   return {
     selectedPrefix: (text: string) =>
       theme.isNoColor ? text : theme.style(text, 'FILTRATION', undefined, { bold: true }),
-    selectedText: (text: string) =>
-      theme.isNoColor ? text : theme.style(text, 'Z10', 'Z5', { bold: true }),
+    selectedText: (text: string) => {
+      if (text.startsWith('→ ')) {
+        const rest = text.slice(2)
+        if (theme.isNoColor) {
+          return `> ${rest}`
+        }
+        return `${theme.style('▎ ', 'FILTRATION', 'Z5', { bold: true })}${theme.style(rest, 'Z10', 'Z5', { bold: true })}`
+      }
+      return theme.isNoColor ? text : theme.style(text, 'Z10', 'Z5', { bold: true })
+    },
     description: (text: string) => theme.style(text, 'Z8'),
     scrollInfo: (text: string) => theme.style(text, 'Z8'),
     noMatch: (text: string) => theme.style(text, 'Z7'),
@@ -214,15 +235,16 @@ export class InlineValueEditorSubmenu implements Component, Focusable {
     if (this.options.presets && this.options.presets.length > 0) {
       const current = this.input.getValue().trim()
       const chips = this.options.presets
-        .map((preset) =>
-          preset === current
+        .map((preset) => {
+          const displayLabel = preset.length === 0 ? 'none' : preset
+          return preset === current
             ? theme.isNoColor
-              ? `[${preset}]`
+              ? `[${displayLabel}]`
               : this.isFocused
-                ? theme.style(` ${preset} `, 'Z0', 'FILTRATION', { bold: true })
-                : theme.style(` ${preset} `, 'Z10', 'Z5', { bold: true })
-            : theme.style(`[${preset}]`, 'Z8'),
-        )
+                ? theme.style(` ${displayLabel} `, 'Z0', 'FILTRATION', { bold: true })
+                : theme.style(` ${displayLabel} `, 'Z10', 'Z5', { bold: true })
+            : theme.style(`[${displayLabel}]`, 'Z8')
+        })
         .join(' ')
       lines.push(theme.paintLine(`  ${theme.style('Presets:', 'Z8')} ${chips}`, safeWidth, bg))
     }
@@ -629,13 +651,11 @@ export class HarnessPoolSubmenu implements Component, Focusable {
       }
 
       lines.push(theme.paintLine('', safeWidth, bg))
-      lines.push(
-        theme.paintLine(
-          `  ${theme.style('[Tab/↑↓] Field · [Enter] Save profile · [Esc] Cancel', 'Z7')}`,
-          safeWidth,
-          bg,
-        ),
-      )
+      const editHint =
+        safeWidth >= 58
+          ? '[Tab/↑↓] Field · [Enter] Save profile · [Esc] Cancel'
+          : '[Tab] Field · [Enter] Save · [Esc] Back'
+      lines.push(theme.paintLine(`  ${theme.style(editHint, 'Z7')}`, safeWidth, bg))
 
       this.cachedWidth = safeWidth
       this.cachedLines = lines
@@ -645,7 +665,7 @@ export class HarnessPoolSubmenu implements Component, Focusable {
     lines.push(
       theme.alignLeftRight(
         `  ${theme.style('HARNESS POOL & PROFILES', 'Z10', undefined, { bold: true })}`,
-        theme.style(`${String(this.activePool.length)} active`, 'Z8'),
+        theme.style(`${String(this.activePool.length)} active `, 'Z8'),
         safeWidth,
         bg,
       ),

@@ -288,4 +288,46 @@ describe('ExposureLauncherTui', () => {
     expect(resolved).toEqual([{ kind: 'quit' }])
     expect(term.isStarted).toBe(false)
   })
+
+  it('updates bottom rail truthfully when toggling focus zone, shows coherent empty-runs rail, and draws continuous tab underline', () => {
+    const term = new VirtualTerminal({ columns: 140, rows: 34 })
+    const launcher = new ExposureLauncherTui({
+      draft: makeDraft(),
+      recentRuns: [],
+      workspaceLabel: 'sprawl',
+      workspaceMode: 'repo',
+      terminal: term,
+      themeOptions: { color: 'truecolor' },
+      onSaveDefaults: () => '/tmp/.sprawl/config.json',
+    })
+
+    launcher.start()
+    const promptLines = launcher.tui.getScreenLines()
+    // Tab bar row 2 starts flush with ─ at col 0 (no blank notch)
+    expect(stripTerminalSequences(promptLines[2] ?? '').startsWith('─')).toBe(true)
+    const promptRail = stripTerminalSequences(promptLines[promptLines.length - 1] ?? '')
+    expect(promptRail).toContain('Enter/^R Launch Run')
+    expect(promptRail).toContain('Tab Config')
+
+    // Tab to settings -> bottom rail truthfully switches to ^R Launch Run and Tab Prompt
+    term.sendInput('\t')
+    launcher.tui.renderNow()
+    const settingsRail = stripTerminalSequences(
+      launcher.tui.getScreenLines()[promptLines.length - 1] ?? '',
+    )
+    expect(settingsRail).not.toContain('Enter/^R')
+    expect(settingsRail).toContain('^R Launch Run')
+    expect(settingsRail).toContain('Tab Prompt')
+
+    // Empty Recent Runs tab shows coherent Enter/1 New Run Configurator (never dimmed Enter Resume)
+    term.sendInput('\u001b2')
+    launcher.tui.renderNow()
+    const emptyRecentRail = stripTerminalSequences(
+      launcher.tui.getScreenLines()[promptLines.length - 1] ?? '',
+    )
+    expect(emptyRecentRail).toContain('Enter/1 New Run')
+    expect(emptyRecentRail).not.toContain('Resume')
+
+    launcher.stop()
+  })
 })

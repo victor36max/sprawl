@@ -496,6 +496,27 @@ export class ExposureRecordTui {
     if (!nextState.pendingGate && this.gateOverlayHandle) {
       this.closeGateOverlay()
     }
+    if (this.steerDock.isOpen() && !canSteerRun(nextState)) {
+      this.pendingGateSteerProposalId = undefined
+      this.steerDock.close()
+      this.divider.invalidate()
+      this.restoreNavFocus()
+    }
+    const pendingPrune = this.pruneConfirmBar.getPending()
+    if (pendingPrune !== undefined) {
+      const pruneTarget = nextState.agents.find((agent) => agent.id === pendingPrune.agentId)
+      if (!canPruneAgent(nextState, pruneTarget)) {
+        this.pruneConfirmBar.close()
+        this.restoreNavFocus()
+      }
+    }
+    if (this.settingsOverlayComponent) {
+      if (nextState.readOnly === true) {
+        this.closeSettingsOverlay()
+      } else {
+        this.settingsOverlayComponent.setState(nextState)
+      }
+    }
 
     this.syncComponents()
     if (this.started) {
@@ -793,6 +814,13 @@ export class ExposureRecordTui {
     if (matchesKey(data, Key.shift('tab'))) {
       if (this.terminal.columns < MEDIUM_BREAKPOINT) {
         this.cycleNarrowPane(-1)
+      } else {
+        const tabs: readonly InspectorTab[] = ['channel', 'findings', 'dead-ends', 'stream']
+        const prev = (tabs.indexOf(this.activeTab) - 1 + tabs.length) % tabs.length
+        const tab = tabs[prev]
+        if (tab) {
+          this.selectPane(tab)
+        }
       }
       return
     }
