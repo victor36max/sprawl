@@ -1,4 +1,5 @@
 import {
+  colorToRgb,
   CURSOR_MARKER,
   stripTerminalSequences,
   TuiAltScreen,
@@ -159,5 +160,34 @@ describe('RunConfiguratorPane', () => {
         branchFactor: 4,
       },
     ])
+  })
+
+  it('applies FILTRATION to Editor border only when pane is focused on prompt zone', () => {
+    const terminal = new VirtualTerminal({ columns: 90, rows: 36 })
+    const tui = new TuiAltScreen(terminal, false, undefined, { mouse: false })
+    const theme = createExposureTheme({ color: 'truecolor' })
+    const { r, g, b } = colorToRgb(theme.colors.FILTRATION)
+    const filtrationRgb = `${String(r)};${String(g)};${String(b)}`
+
+    const pane = new RunConfiguratorPane(tui, makeDraft(), theme, {
+      onLaunch: () => {},
+      onSaveDefaults: () => '/tmp/.sprawl/config.json',
+    })
+
+    // Unfocused: Editor top border (line 1 in stacked 90-col layout) must not use FILTRATION
+    const unfocusedLines = pane.render(90)
+    expect(stripTerminalSequences(unfocusedLines[1] ?? '')).toMatch(/^─+$/)
+    expect(unfocusedLines[1]).not.toContain(filtrationRgb)
+
+    // Focused on prompt zone: Editor top border uses FILTRATION
+    pane.focused = true
+    const promptFocusedLines = pane.render(90)
+    expect(promptFocusedLines[1]).toContain(filtrationRgb)
+
+    // Tab moves focus to settings zone: Editor border drops FILTRATION back to Z5
+    pane.handleInput('\t')
+    expect(pane.getFocusZone()).toBe('settings')
+    const settingsFocusedLines = pane.render(90)
+    expect(settingsFocusedLines[1]).not.toContain(filtrationRgb)
   })
 })

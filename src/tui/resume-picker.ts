@@ -194,20 +194,22 @@ export class ResumePickerPane implements Component {
 
     if (this.runs.length === 0 || !this.selectList) {
       lines.push(theme.paintLine('', safeWidth, 'Z3'))
-      lines.push(
-        theme.paintLine(
-          `  ${theme.hatch('queued')} ${theme.style('No prior sprawl runs discovered in .sprawl/runs/ or ~/.sprawl/runs/.', 'Z9')}`,
-          safeWidth,
-          'Z3',
-        ),
+      const emptyProseWidth = Math.max(1, Math.min(PROSE_MAX_MEASURE, safeWidth - 5))
+      const emptyLeadLines = wrapTextWithAnsi(
+        theme.style('No prior sprawl runs discovered in .sprawl/runs/ or ~/.sprawl/runs/.', 'Z9'),
+        emptyProseWidth,
       )
-      lines.push(
-        theme.paintLine(
-          `     ${theme.style('Press [1] or [Enter] to configure and launch your first swarm run.', 'Z8')}`,
-          safeWidth,
-          'Z3',
-        ),
+      emptyLeadLines.forEach((wrapped, idx) => {
+        const prefix = idx === 0 ? `  ${theme.hatch('queued')} ` : '     '
+        lines.push(theme.paintLine(`${prefix}${wrapped}`, safeWidth, 'Z3'))
+      })
+      const emptyHintLines = wrapTextWithAnsi(
+        theme.style('Press [1] or [Enter] to configure and launch your first swarm run.', 'Z8'),
+        emptyProseWidth,
       )
+      for (const wrapped of emptyHintLines) {
+        lines.push(theme.paintLine(`     ${wrapped}`, safeWidth, 'Z3'))
+      }
       lines.push(theme.paintLine('', safeWidth, 'Z3'))
       lines.push(
         theme.paintLine(

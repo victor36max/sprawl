@@ -119,7 +119,19 @@ export function initializeResumedRunRecord(params: {
         params.config.verify !== undefined && params.config.verifyMode === 'numeric'
           ? (params.config.targetScore ?? null)
           : null,
-      config: { ...params.config },
+      config: {
+        ...params.config,
+        ...(params.config.maxTimeMs === undefined &&
+        Object.hasOwn(existing.config, 'maxTimeMs') &&
+        existing.config['maxTimeMs'] === null
+          ? { maxTimeMs: null }
+          : {}),
+        ...(params.config.maxCost === undefined &&
+        Object.hasOwn(existing.config, 'maxCost') &&
+        existing.config['maxCost'] === null
+          ? { maxCost: null }
+          : {}),
+      },
     })
   }
 

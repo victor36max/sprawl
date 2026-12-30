@@ -1101,18 +1101,10 @@ export function applyRuntimeGuardrails(params: {
 
   const nextConfig: Record<string, unknown> = { ...existing.config }
   if (patch.maxTimeMs !== undefined) {
-    if (patch.maxTimeMs === null) {
-      delete nextConfig['maxTimeMs']
-    } else {
-      nextConfig['maxTimeMs'] = patch.maxTimeMs
-    }
+    nextConfig['maxTimeMs'] = patch.maxTimeMs
   }
   if (patch.maxCost !== undefined) {
-    if (patch.maxCost === null) {
-      delete nextConfig['maxCost']
-    } else {
-      nextConfig['maxCost'] = patch.maxCost
-    }
+    nextConfig['maxCost'] = patch.maxCost
   }
 
   const updated = store.updateRunConfig(runId, {

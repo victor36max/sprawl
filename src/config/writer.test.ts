@@ -157,6 +157,39 @@ describe('saveSprawlConfig & loadLauncherConfigDraft', () => {
       expect(cleared.config.maxCost).toBeUndefined()
       expect(cleared.config.verify).toBe('bun test')
       expect(cleared.config.maxConcurrent).toBe(6)
+
+      // replaceProfiles: true replaces profiles wholesale while preserving unrelated keys like output/headless
+      saveSprawlConfig(
+        {
+          output: './exported',
+          headless: true,
+          profiles: {
+            'agy-base': { harness: 'agy', model: 'old-model' },
+            'pi-fast': { harness: 'pi', thinking: 'high' },
+          },
+        },
+        { scope: 'user', cwd: projectDir, homeDir, mergeExisting: true },
+      )
+      const replaced = saveSprawlConfig(
+        {
+          branchFactor: 4,
+          profiles: {
+            'pi-fast': { harness: 'pi', thinking: 'high' },
+          },
+        },
+        {
+          scope: 'user',
+          cwd: projectDir,
+          homeDir,
+          mergeExisting: true,
+          replaceProfiles: true,
+          clearKeys: ['verify'],
+        },
+      )
+      expect(replaced.config.output).toBe('./exported')
+      expect(replaced.config.headless).toBe(true)
+      expect(replaced.config.verify).toBeUndefined()
+      expect(Object.keys(replaced.config.profiles ?? {})).toEqual(['pi-fast'])
     } finally {
       rmSync(root, { recursive: true, force: true })
     }

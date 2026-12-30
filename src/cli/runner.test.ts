@@ -19,7 +19,7 @@ import { generateRunId, mergeResumedRunConfig } from '@/cli/runner'
 import type { TuiOrchestratorBridge } from '@/cli/tui-bridge'
 import type { ResolvedRunConfig } from '@/config/index'
 import type { OrchestratorEvent, SwarmOrchestrator } from '@/orchestrator/index'
-import type { RunRecord } from '@/store/index'
+import { resolveRunDirectory, SprawlStore, type RunRecord } from '@/store/index'
 import { VirtualTerminal } from '@/tui/index'
 
 const tempDirs: string[] = []
@@ -119,6 +119,28 @@ describe('CLI runner helpers', () => {
     })
     expect(switchedToPassFail.verifyMode).toBe('pass-fail')
     expect(switchedToPassFail.targetScore).toBeUndefined()
+
+    // Explicit null sentinels in persisted run.config keep cleared maxTimeMs/maxCost cleared instead of falling back to disk config
+    const clearedCapsRun: RunRecord = {
+      ...existingRun,
+      config: { sandbox: true, maxTimeMs: null, maxCost: null },
+    }
+    const baseConfigWithCaps: ResolvedRunConfig = {
+      ...baseConfig,
+      maxTimeMs: 3_600_000,
+      maxCost: 25,
+    }
+    const resumedCleared = mergeResumedRunConfig(clearedCapsRun, baseConfigWithCaps, {})
+    expect(resumedCleared.maxTimeMs).toBeUndefined()
+    expect(resumedCleared.maxCost).toBeUndefined()
+
+    // Explicit CLI overrides still supersede persisted null sentinels
+    const resumedOverridden = mergeResumedRunConfig(clearedCapsRun, baseConfigWithCaps, {
+      maxTimeMs: 900_000,
+      maxCost: 10,
+    })
+    expect(resumedOverridden.maxTimeMs).toBe(900_000)
+    expect(resumedOverridden.maxCost).toBe(10)
   })
 })
 
@@ -756,6 +778,153 @@ console.log(JSON.stringify({ verdict: 'approved', feedback: 'Approved after resu
     expect(resumedResult.stdout).toContain('RUN_COMPLETED')
     expect(existsSync(join(outputDir, 'answer.txt'))).toBe(true)
     expect(existsSync(join(outputDir, 'SPRAWL_REPORT.md'))).toBe(true)
+  }, 30_000)
+
+  it('keeps maxTime and maxCost cleared across pause and sprawl resume even when caps remain in .sprawl/config.json', async () => {
+    const tempRoot = makeTempDir('sprawl-e2e-clear-caps-resume-')
+    const homeDir = join(tempRoot, 'home')
+    const workDir = join(tempRoot, 'work')
+    const scriptsDir = join(tempRoot, 'scripts')
+    mkdirSync(homeDir, { recursive: true })
+    mkdirSync(workDir, { recursive: true })
+    mkdirSync(scriptsDir, { recursive: true })
+
+    const markerFile = join(tempRoot, 'resume-ready.flag')
+    const agentScript = join(scriptsDir, 'fake-cap-resumable.mjs')
+    writeExecutableScript(
+      agentScript,
+      `#!${process.execPath}
+import { execFileSync } from 'node:child_process'
+import { existsSync } from 'node:fs'
+
+const agentId = process.env.SPRAWL_AGENT_ID || ''
+
+if (!existsSync(${JSON.stringify(markerFile)})) {
+  await new Promise((resolve) => setTimeout(resolve, 15_000))
+  process.exit(0)
+}
+
+if (agentId === 'a1') {
+  execFileSync('sprawl-ctl', ['propose-solution', '--summary', 'Solved after cap clear + resume'], {
+    env: process.env,
+  })
+}
+`,
+    )
+
+    const passScript = join(workDir, 'pass.js')
+    writeFileSync(passScript, 'process.exit(0)\n', 'utf8')
+
+    // Persist maxTime & maxCost on disk in .sprawl/config.json
+    writeProjectConfig(workDir, {
+      maxTime: '60m',
+      maxCost: 25,
+      verify: `"${process.execPath}" "${passScript}"`,
+      verifyMode: 'pass-fail',
+      defaultPool: ['worker-a'],
+      profiles: {
+        'worker-a': { harness: 'shell', command: agentScript },
+      },
+    })
+
+    const runId = 'run-clear-caps-resume'
+    const terminal = new VirtualTerminal({ columns: 120, rows: 30 })
+    let sentClearAndPause = false
+
+    const firstResult = await runCli(
+      ['run', 'Clear caps in-run and resume', '-n', '1', '--max-depth', '1'],
+      {
+        cwd: workDir,
+        homeDir,
+        terminal,
+        themeOptions: { color: 'none' },
+        runIdFactory: () => runId,
+        stopGraceMs: 250,
+        onOrchestratorCreated: (orchestrator) => {
+          orchestrator.onEvent((event) => {
+            if (
+              !sentClearAndPause &&
+              event.type === 'agent_status_changed' &&
+              event.agent.status === 'running'
+            ) {
+              sentClearAndPause = true
+              setTimeout(() => {
+                // Open in-run 'c' Settings overlay, clear Max time (index 2) & Max cost (index 3) via "none"
+                terminal.sendInput('c')
+                terminal.sendInput('\u001b[B')
+                terminal.sendInput('\u001b[B')
+                terminal.sendInput('\r')
+                terminal.sendInput('\u0015')
+                for (const ch of 'none') {
+                  terminal.sendInput(ch)
+                }
+                terminal.sendInput('\r')
+
+                terminal.sendInput('\u001b[B')
+                terminal.sendInput('\r')
+                terminal.sendInput('\u0015')
+                for (const ch of 'none') {
+                  terminal.sendInput(ch)
+                }
+                terminal.sendInput('\r')
+
+                // Close overlay (without Ctrl+S so disk config.json still keeps maxTime: 60m & maxCost: 25) and pause run
+                terminal.sendInput('\u001b')
+                terminal.sendInput('q')
+              }, 20)
+            }
+          })
+        },
+      },
+    )
+
+    expect(firstResult.exitCode).toBe(0)
+    expect(firstResult.stdout).toContain(`sprawl resume ${runId}`)
+
+    // Resume via TUI and verify live settings state & persisted run.config keep maxTimeMs/maxCost cleared (not resurrected from disk!)
+    const resumeTerminal = new VirtualTerminal({ columns: 120, rows: 30 })
+    let resumedBridge: TuiOrchestratorBridge | undefined
+    let observedResumedSettings: { maxTimeMs?: number; maxCost?: number } | undefined
+
+    writeFileSync(markerFile, 'go\n', 'utf8')
+    const resumedResult = await runCli(['resume', runId], {
+      cwd: workDir,
+      homeDir,
+      terminal: resumeTerminal,
+      themeOptions: { color: 'none' },
+      stopGraceMs: 250,
+      onTuiCreated: (bridge) => {
+        resumedBridge = bridge
+      },
+      onOrchestratorCreated: (orchestrator) => {
+        orchestrator.onEvent((event) => {
+          if (event.type === 'run_started' && resumedBridge !== undefined) {
+            const settings = resumedBridge.app.getState().settings
+            observedResumedSettings = {
+              ...(settings?.maxTimeMs !== undefined ? { maxTimeMs: settings.maxTimeMs } : {}),
+              ...(settings?.maxCost !== undefined ? { maxCost: settings.maxCost } : {}),
+            }
+          }
+        })
+      },
+    })
+
+    expect(resumedResult.exitCode).toBe(0)
+    expect(resumedResult.stdout).toContain(`SPRAWL COMPLETE · ${runId}`)
+    expect(observedResumedSettings).toEqual({})
+
+    const persistedStore = SprawlStore.openForRunDir(
+      resolveRunDirectory(runId, { cwd: workDir, homeDir }),
+      { readOnly: true },
+    )
+    try {
+      const persistedRun = persistedStore.getRun(runId)
+      expect(persistedRun?.status).toBe('completed')
+      expect(persistedRun?.config['maxTimeMs']).toBeNull()
+      expect(persistedRun?.config['maxCost']).toBeNull()
+    } finally {
+      persistedStore.close()
+    }
   }, 30_000)
 
   it('supports repo patch promotion, headless SIGINT (exit 130), and clean error reporting for unborn repos and missing resume runs', async () => {

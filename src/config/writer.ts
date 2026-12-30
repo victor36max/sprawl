@@ -32,6 +32,8 @@ export interface SaveSprawlConfigOptions extends ResolveConfigPathOptions {
   readonly mergeExisting?: boolean
   /** Keys to explicitly remove from the existing file when `mergeExisting` is true. */
   readonly clearKeys?: readonly (keyof ConfigFile)[]
+  /** When `mergeExisting` is true, replace `profiles` wholesale instead of shallow-merging keys. */
+  readonly replaceProfiles?: boolean
 }
 
 export interface SaveSprawlConfigResult {
@@ -104,12 +106,14 @@ export function saveSprawlConfig(
     const existing = readConfigFile(targetPath)
     if (existing !== undefined) {
       const mergedProfiles =
-        existing.profiles !== undefined || config.profiles !== undefined
-          ? {
-              ...existing.profiles,
-              ...config.profiles,
-            }
-          : undefined
+        options.replaceProfiles === true
+          ? config.profiles
+          : existing.profiles !== undefined || config.profiles !== undefined
+            ? {
+                ...existing.profiles,
+                ...config.profiles,
+              }
+            : undefined
       const mergedCandidate: Record<string, unknown> = {
         ...existing,
         ...config,

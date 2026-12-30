@@ -71,8 +71,15 @@ describe('ResumePickerPane', () => {
       for (const width of [60, 90, 140]) {
         const lines = picker.render(width)
         const plain = stripTerminalSequences(lines.join('\n'))
-        expect(plain).toContain('No prior sprawl runs discovered')
+        const normalized = plain.replace(/\s+/g, ' ')
+        expect(normalized).toContain(
+          'No prior sprawl runs discovered in .sprawl/runs/ or ~/.sprawl/runs/.',
+        )
+        expect(normalized).toContain(
+          'Press [1] or [Enter] to configure and launch your first swarm run.',
+        )
         expect(plain).toContain('New Run Configurator')
+        expect(plain).not.toContain('…')
         for (const line of lines) {
           expect(visibleWidth(line)).toBeLessThanOrEqual(width)
           if (color === 'none') {

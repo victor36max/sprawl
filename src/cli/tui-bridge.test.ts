@@ -743,14 +743,10 @@ describe('TuiOrchestratorBridge', () => {
         }) => {
           const current = store.getRun(created.run.id)!
           const nextConfig: Record<string, unknown> = { ...current.config }
-          if (patch.maxTimeMs === null) {
-            delete nextConfig['maxTimeMs']
-          } else if (patch.maxTimeMs !== undefined) {
+          if (patch.maxTimeMs !== undefined) {
             nextConfig['maxTimeMs'] = patch.maxTimeMs
           }
-          if (patch.maxCost === null) {
-            delete nextConfig['maxCost']
-          } else if (patch.maxCost !== undefined) {
+          if (patch.maxCost !== undefined) {
             nextConfig['maxCost'] = patch.maxCost
           }
           return store.updateRunConfig(created.run.id, { config: nextConfig })

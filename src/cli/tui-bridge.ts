@@ -603,19 +603,23 @@ export class TuiOrchestratorBridge {
     const persistedMaxTime =
       this.guardrailMaxTimeOverride !== undefined
         ? (this.guardrailMaxTimeOverride ?? undefined)
-        : typeof run.config['maxTimeMs'] === 'number' && Number.isFinite(run.config['maxTimeMs'])
-          ? run.config['maxTimeMs']
-          : hasPersistedConfig
-            ? undefined
-            : this.config?.maxTimeMs
+        : Object.hasOwn(run.config, 'maxTimeMs') && run.config['maxTimeMs'] === null
+          ? undefined
+          : typeof run.config['maxTimeMs'] === 'number' && Number.isFinite(run.config['maxTimeMs'])
+            ? run.config['maxTimeMs']
+            : hasPersistedConfig
+              ? undefined
+              : this.config?.maxTimeMs
     const persistedMaxCost =
       this.guardrailMaxCostOverride !== undefined
         ? (this.guardrailMaxCostOverride ?? undefined)
-        : typeof run.config['maxCost'] === 'number' && Number.isFinite(run.config['maxCost'])
-          ? run.config['maxCost']
-          : hasPersistedConfig
-            ? undefined
-            : this.config?.maxCost
+        : Object.hasOwn(run.config, 'maxCost') && run.config['maxCost'] === null
+          ? undefined
+          : typeof run.config['maxCost'] === 'number' && Number.isFinite(run.config['maxCost'])
+            ? run.config['maxCost']
+            : hasPersistedConfig
+              ? undefined
+              : this.config?.maxCost
     const persistedSandbox =
       typeof run.config['sandbox'] === 'boolean'
         ? run.config['sandbox']

@@ -829,7 +829,7 @@ describe('orchestrator/controls', () => {
     expect(wd.getMaxTimeMs()).toBe(120_000)
     expect(wd.getMaxCostUsd()).toBe(15)
 
-    // Clearing optional caps via null removes them from watchdog and SQLite config
+    // Clearing optional caps via null removes them from watchdog and persists explicit null sentinels in SQLite config
     const cleared = applyRuntimeGuardrails({
       runId: run.id,
       store,
@@ -837,8 +837,8 @@ describe('orchestrator/controls', () => {
       watchdog: wd,
       patch: { maxTimeMs: null, maxCost: null },
     })
-    expect(cleared.config['maxTimeMs']).toBeUndefined()
-    expect(cleared.config['maxCost']).toBeUndefined()
+    expect(cleared.config['maxTimeMs']).toBeNull()
+    expect(cleared.config['maxCost']).toBeNull()
     expect(wd.getMaxTimeMs()).toBeUndefined()
     expect(wd.getMaxCostUsd()).toBeUndefined()
 

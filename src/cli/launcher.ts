@@ -18,6 +18,7 @@ import {
   saveSprawlConfig,
   validateVerificationConfig,
   type AutoDetectHarnessKind,
+  type ConfigFile,
   type LauncherConfigDraft,
   type ResolvedRunConfig,
 } from '@/config/index'
@@ -31,6 +32,18 @@ import {
   type RecentRunItem,
 } from '@/tui/index'
 import { detectWorkspace, REPORT_FILENAME } from '@/workspace/index'
+
+const LAUNCHER_OPTIONAL_CONFIG_KEYS: readonly (keyof ConfigFile)[] = [
+  'verify',
+  'verifyMode',
+  'direction',
+  'targetScore',
+  'maxTime',
+  'maxCost',
+  'criticProfile',
+  'profiles',
+  'defaultPool',
+]
 
 export { buildReadOnlyInspectState }
 
@@ -247,10 +260,16 @@ export async function executeLauncherCommand(
       terminal,
       ...(options.themeOptions !== undefined ? { themeOptions: options.themeOptions } : {}),
       onSaveDefaults: (configFile, scope) => {
+        const clearKeys = LAUNCHER_OPTIONAL_CONFIG_KEYS.filter(
+          (key) => configFile[key] === undefined,
+        )
         const saved = saveSprawlConfig(configFile, {
           scope,
           cwd,
           ...(homeDir !== undefined ? { homeDir } : {}),
+          mergeExisting: true,
+          clearKeys,
+          replaceProfiles: true,
         })
         return saved.path
       },

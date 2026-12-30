@@ -107,9 +107,13 @@ export class RunConfiguratorPane implements Component, Focusable {
     this.theme = theme
     this.callbacks = callbacks
 
-    this.promptEditor = new Editor(tui, createExposureEditorTheme(theme, true), {
-      paddingX: 1,
-    })
+    this.promptEditor = new Editor(
+      tui,
+      createExposureEditorTheme(theme, () => this.isFocused && this.focusZone === 'prompt'),
+      {
+        paddingX: 1,
+      },
+    )
     if (initialDraft.prompt.length > 0) {
       this.promptEditor.setText(initialDraft.prompt)
     }
@@ -200,8 +204,6 @@ export class RunConfiguratorPane implements Component, Focusable {
 
   private syncChildFocus(): void {
     this.promptEditor.focused = this.isFocused && this.focusZone === 'prompt'
-    this.promptEditor.borderColor = (str: string) =>
-      this.theme.style(str, this.isFocused && this.focusZone === 'prompt' ? 'FILTRATION' : 'Z5')
     if (this.activeSubmenu) {
       this.activeSubmenu.focused = this.isFocused && this.focusZone === 'settings'
     }
@@ -650,7 +652,7 @@ export class RunConfiguratorPane implements Component, Focusable {
     const safeWidth = Math.max(1, width)
     const { theme } = this
     const bg: ZoneToken = 'Z3'
-    const isPromptActive = this.focusZone === 'prompt'
+    const isPromptActive = this.isFocused && this.focusZone === 'prompt'
     const lines: string[] = []
 
     const headingMarker = isPromptActive
@@ -713,7 +715,7 @@ export class RunConfiguratorPane implements Component, Focusable {
     const safeWidth = Math.max(1, width)
     const { theme } = this
     const bg: ZoneToken = 'Z4'
-    const isSettingsActive = this.focusZone === 'settings'
+    const isSettingsActive = this.isFocused && this.focusZone === 'settings'
     const lines: string[] = []
 
     const headingMarker = isSettingsActive

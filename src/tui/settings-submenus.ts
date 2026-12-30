@@ -41,9 +41,13 @@ export function createExposureSelectTheme(theme: ExposureTheme): SelectListTheme
   }
 }
 
-export function createExposureEditorTheme(theme: ExposureTheme, activeBorder = false): EditorTheme {
+export function createExposureEditorTheme(
+  theme: ExposureTheme,
+  activeBorder: boolean | (() => boolean) = false,
+): EditorTheme {
+  const isActive = typeof activeBorder === 'function' ? activeBorder : () => activeBorder
   return {
-    borderColor: (str: string) => theme.style(str, activeBorder ? 'FILTRATION' : 'Z5'),
+    borderColor: (str: string) => theme.style(str, isActive() ? 'FILTRATION' : 'Z5'),
     selectList: createExposureSelectTheme(theme),
   }
 }
@@ -179,7 +183,7 @@ export class InlineValueEditorSubmenu implements Component, Focusable {
     const bg = this.bgToken
     const lines: string[] = []
 
-    const titleLine = `${theme.style('▎', 'FILTRATION', undefined, { bold: true })} ${theme.style(this.options.title, 'Z10', undefined, { bold: true })}`
+    const titleLine = `  ${theme.style(this.options.title, 'Z10', undefined, { bold: true })}`
     lines.push(theme.paintLine(titleLine, safeWidth, bg))
 
     if (this.options.subtitle) {
@@ -199,7 +203,9 @@ export class InlineValueEditorSubmenu implements Component, Focusable {
           preset === current
             ? theme.isNoColor
               ? `[${preset}]`
-              : theme.style(` ${preset} `, 'Z0', 'FILTRATION', { bold: true })
+              : this.isFocused
+                ? theme.style(` ${preset} `, 'Z0', 'FILTRATION', { bold: true })
+                : theme.style(` ${preset} `, 'Z10', 'Z5', { bold: true })
             : theme.style(`[${preset}]`, 'Z8'),
         )
         .join(' ')
@@ -210,13 +216,10 @@ export class InlineValueEditorSubmenu implements Component, Focusable {
 
     const inputWidth = Math.max(1, safeWidth - 2)
     const renderedInput = this.input.render(inputWidth)[0] ?? ''
-    lines.push(
-      theme.paintLine(
-        `${theme.style('▎', 'FILTRATION', undefined, { bold: true })} ${renderedInput}`,
-        safeWidth,
-        bg,
-      ),
-    )
+    const inputMarker = this.isFocused
+      ? theme.style('▎', 'FILTRATION', undefined, { bold: true })
+      : theme.style('▎', 'Z6')
+    lines.push(theme.paintLine(`${inputMarker} ${renderedInput}`, safeWidth, bg))
 
     if (this.errorMessage !== undefined) {
       lines.push(
@@ -541,7 +544,7 @@ export class HarnessPoolSubmenu implements Component, Focusable {
       this.invalidate()
       return
     }
-    if (data === ' ' || matchesKey(data, Key.enter)) {
+    if (matchesKey(data, Key.space) || matchesKey(data, Key.enter)) {
       this.toggleSelected()
       return
     }
@@ -580,7 +583,7 @@ export class HarnessPoolSubmenu implements Component, Focusable {
 
     if (this.editingProfileName !== undefined) {
       const profile = this.profiles[this.editingProfileName]
-      const header = `${theme.style('▎', 'FILTRATION', undefined, { bold: true })} ${theme.style(`EDIT PROFILE · ${this.editingProfileName}`, 'Z10', undefined, { bold: true })} ${theme.style(`[${profile?.harness ?? ''}]`, 'Z8')}`
+      const header = `  ${theme.style(`EDIT PROFILE · ${this.editingProfileName}`, 'Z10', undefined, { bold: true })} ${theme.style(`[${profile?.harness ?? ''}]`, 'Z8')}`
       lines.push(theme.paintLine(header, safeWidth, bg))
       lines.push(theme.paintLine('', safeWidth, bg))
 
@@ -591,9 +594,12 @@ export class HarnessPoolSubmenu implements Component, Focusable {
           continue
         }
         const active = i === this.editingFieldIndex
-        const marker = active
-          ? theme.style('▎', 'FILTRATION', undefined, { bold: true })
-          : theme.style(' ', 'Z6')
+        const marker =
+          active && this.isFocused
+            ? theme.style('▎', 'FILTRATION', undefined, { bold: true })
+            : active
+              ? theme.style('▎', 'Z6')
+              : theme.style(' ', 'Z6')
         const label = theme.style(field.padEnd(9), active ? 'Z10' : 'Z8', undefined, {
           bold: active,
         })
@@ -617,10 +623,8 @@ export class HarnessPoolSubmenu implements Component, Focusable {
 
     lines.push(
       theme.alignLeftRight(
-        `${theme.style('▎', 'FILTRATION', undefined, { bold: true })} ${theme.style('HARNESS POOL & PROFILES', 'Z10', undefined, { bold: true })}`,
-        theme.style(`${String(this.activePool.length)} active`, 'FILTRATION', undefined, {
-          bold: true,
-        }),
+        `  ${theme.style('HARNESS POOL & PROFILES', 'Z10', undefined, { bold: true })}`,
+        theme.style(`${String(this.activePool.length)} active`, 'Z8'),
         safeWidth,
         bg,
       ),
@@ -643,10 +647,12 @@ export class HarnessPoolSubmenu implements Component, Focusable {
       const cursor = selected
         ? theme.isNoColor
           ? '> '
-          : theme.style('▎ ', 'FILTRATION', undefined, { bold: true })
+          : theme.style('▎ ', this.isFocused ? 'FILTRATION' : 'Z6', undefined, {
+              bold: this.isFocused,
+            })
         : '  '
       const check = active
-        ? theme.style('[x]', 'FILTRATION', undefined, { bold: true })
+        ? theme.style('[x]', selected ? 'Z10' : 'Z9', undefined, { bold: selected })
         : theme.style('[ ]', 'Z7')
       const nameText = theme.style(name, selected ? 'Z10' : active ? 'Z9' : 'Z7', undefined, {
         bold: selected,

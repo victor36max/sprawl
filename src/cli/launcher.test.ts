@@ -1,8 +1,9 @@
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { stripTerminalSequences } from '@earendil-works/pi-tui'
 import { afterEach, describe, expect, it } from 'vitest'
+import { z } from 'zod'
 import {
   AsyncEventQueue,
   type AgentSessionHandle,
@@ -441,5 +442,118 @@ describe('cli/launcher', () => {
     expect(resolved.criticProfile).toBeUndefined()
     expect(resolved.profiles['agy']?.effort).toBe('high')
     expect(resolved.pool.profiles.find((p) => p.name === 'agy')?.effort).toBe('high')
+  })
+
+  it('preserves non-launcher keys (output, headless) while deleting cleared optional launcher keys on Ctrl+S Save Defaults', async () => {
+    const root = makeTempDir('sprawl-launcher-save-merge-')
+    const projectDir = join(root, 'project')
+    const homeDir = join(root, 'home')
+    mkdirSync(join(projectDir, '.sprawl'), { recursive: true })
+    mkdirSync(homeDir, { recursive: true })
+
+    const configPath = join(projectDir, '.sprawl', 'config.json')
+    writeFileSync(
+      configPath,
+      JSON.stringify(
+        {
+          branchFactor: 3,
+          maxDepth: 2,
+          maxAgents: 12,
+          maxConcurrent: 4,
+          verify: './bench.sh',
+          verifyMode: 'numeric',
+          direction: 'min',
+          targetScore: 42,
+          maxTime: '30m',
+          maxCost: 15,
+          criticProfile: 'pi',
+          defaultPool: ['agy', 'pi'],
+          profiles: {
+            agy: { harness: 'agy', model: 'legacy-model' },
+          },
+          output: './custom-out',
+          headless: true,
+        },
+        null,
+        2,
+      ),
+      'utf8',
+    )
+
+    const terminal = new VirtualTerminal({ columns: 140, rows: 34 })
+    const res = await executeLauncherCommand({
+      cwd: projectDir,
+      homeDir,
+      terminal,
+      themeOptions: { color: 'none' },
+      detectAvailable: () => ['agy', 'pi'],
+      onLauncherCreated: () => {
+        queueMicrotask(() => {
+          // Tab to settings pane
+          terminal.sendInput('\t')
+          // Index 6: Harness pool -> open, edit agy (index 0), clear model, save, exit
+          for (let i = 0; i < 6; i += 1) {
+            terminal.sendInput('\u001b[B')
+          }
+          terminal.sendInput('\r')
+          terminal.sendInput('e')
+          terminal.sendInput('\u0015') // clear model
+          terminal.sendInput('\r') // save profile
+          terminal.sendInput('\u001b') // exit harness pool submenu
+          // Index 7: Critic profile -> cycle pi -> claude -> codex -> auto
+          terminal.sendInput('\u001b[B')
+          terminal.sendInput(' ')
+          terminal.sendInput(' ')
+          terminal.sendInput(' ')
+          // Index 8: Verify mode -> numeric -> none
+          terminal.sendInput('\u001b[B')
+          terminal.sendInput(' ')
+          // Index 12: Max time (down x4: verifyCmd, direction, targetScore, maxTime) -> clear
+          for (let i = 0; i < 4; i += 1) {
+            terminal.sendInput('\u001b[B')
+          }
+          terminal.sendInput('\r')
+          terminal.sendInput('\u0015')
+          terminal.sendInput('\r')
+          // Index 13: Max cost -> clear
+          terminal.sendInput('\u001b[B')
+          terminal.sendInput('\r')
+          terminal.sendInput('\u0015')
+          terminal.sendInput('\r')
+          // Save Defaults (Ctrl+S), then Quit (Ctrl+C)
+          terminal.sendInput('\u0013')
+          terminal.sendInput('\u0003')
+        })
+      },
+    })
+
+    expect(res.exitCode).toBe(0)
+    const rawSaved = z
+      .record(z.string(), z.unknown())
+      .parse(JSON.parse(readFileSync(configPath, 'utf8')))
+    expect(rawSaved['output']).toBe('./custom-out')
+    expect(rawSaved['headless']).toBe(true)
+    expect(rawSaved['verify']).toBeUndefined()
+    expect(rawSaved['verifyMode']).toBeUndefined()
+    expect(rawSaved['direction']).toBeUndefined()
+    expect(rawSaved['targetScore']).toBeUndefined()
+    expect(rawSaved['maxTime']).toBeUndefined()
+    expect(rawSaved['maxCost']).toBeUndefined()
+    expect(rawSaved['criticProfile']).toBeUndefined()
+    expect(rawSaved['profiles']).toBeUndefined()
+
+    const reloaded = loadRunConfig({
+      cwd: projectDir,
+      homeDir,
+      detectAvailable: () => ['agy', 'pi'],
+    })
+    expect(reloaded.output).toBe('./custom-out')
+    expect(reloaded.headless).toBe(true)
+    expect(reloaded.verify).toBeUndefined()
+    expect(reloaded.targetScore).toBeUndefined()
+    expect(reloaded.maxTimeMs).toBeUndefined()
+    expect(reloaded.maxCost).toBeUndefined()
+    expect(reloaded.criticProfile).toBeUndefined()
+    expect(reloaded.profiles['agy']).toBeUndefined()
   })
 })

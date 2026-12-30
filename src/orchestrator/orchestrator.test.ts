@@ -3344,8 +3344,8 @@ describe('SwarmOrchestrator stateful lifecycle tests', () => {
 
     expect(updatedRun.maxConcurrent).toBe(2)
     expect(updatedRun.maxAgents).toBe(6)
-    expect(updatedRun.config['maxTimeMs']).toBeUndefined()
-    expect(updatedRun.config['maxCost']).toBeUndefined()
+    expect(updatedRun.config['maxTimeMs']).toBeNull()
+    expect(updatedRun.config['maxCost']).toBeNull()
 
     // Queued a2 is immediately drained while a1 is still holding its turn -> concurrent execution!
     await a2StartedPromise
