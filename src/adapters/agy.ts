@@ -4,6 +4,7 @@ import {
   buildAgentEnv,
   formatErrorMessage,
   isRecord,
+  readFiniteNumber,
   writeJsonLine,
   type AgentSessionHandle,
   type AgentStartOptions,
@@ -22,6 +23,7 @@ import {
 export interface AgyDriverOptions {
   readonly command?: string
   readonly probeTimeoutMs?: number
+  readonly env?: Record<string, string>
 }
 
 export interface AgyEphemeralPaths {
@@ -30,10 +32,6 @@ export interface AgyEphemeralPaths {
   readonly mcpConfigPath?: string
   readonly systemRulePath?: string
   readonly ownedByDriver: boolean
-}
-
-function readFiniteNumber(value: unknown): number | undefined {
-  return typeof value === 'number' && Number.isFinite(value) ? value : undefined
 }
 
 export async function prepareAgyEphemeralConfig(
@@ -340,17 +338,19 @@ export class AgyDriver implements CliDriver {
   readonly kind = 'agy' as const
   private readonly defaultCommand: string
   private readonly probeTimeoutMs: number | undefined
+  private readonly probeEnv: Record<string, string> | undefined
 
   constructor(options: AgyDriverOptions = {}) {
     this.defaultCommand = options.command ?? 'agy'
     this.probeTimeoutMs = options.probeTimeoutMs
+    this.probeEnv = options.env
   }
 
   async checkAvailable(): Promise<CliAvailabilityResult> {
-    return probeCliAvailability(
-      this.defaultCommand,
-      this.probeTimeoutMs !== undefined ? { timeoutMs: this.probeTimeoutMs } : undefined,
-    )
+    return probeCliAvailability(this.defaultCommand, {
+      ...(this.probeTimeoutMs !== undefined ? { timeoutMs: this.probeTimeoutMs } : {}),
+      ...(this.probeEnv !== undefined ? { env: this.probeEnv } : {}),
+    })
   }
 
   async start(options: AgentStartOptions, profile: HarnessProfile): Promise<AgentSessionHandle> {

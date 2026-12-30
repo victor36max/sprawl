@@ -1,0 +1,684 @@
+import { access, chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import {
+  buildClaudeArgs,
+  buildClaudeUserMessage,
+  createClaudeDriver,
+  prepareClaudeEphemeralConfig,
+} from '@/adapters/claude'
+import {
+  isRecord,
+  type AgentSessionHandle,
+  type AgentStartOptions,
+  type AgentTurnEvent,
+  type HarnessProfile,
+} from '@/adapters/driver'
+
+const tempDirs: string[] = []
+const activeHandles: AgentSessionHandle[] = []
+
+function trackHandle(handle: AgentSessionHandle): AgentSessionHandle {
+  activeHandles.push(handle)
+  return handle
+}
+
+async function makeTempDir(prefix: string): Promise<string> {
+  const dir = await mkdtemp(path.join(os.tmpdir(), prefix))
+  tempDirs.push(dir)
+  return dir
+}
+
+async function createFakeScript(dir: string, name: string, source: string): Promise<string> {
+  const filePath = path.join(dir, name)
+  await writeFile(filePath, source, 'utf8')
+  await chmod(filePath, 0o755)
+  return filePath
+}
+
+async function collectUntil(
+  iterator: AsyncIterator<AgentTurnEvent>,
+  predicate: (event: AgentTurnEvent) => boolean,
+): Promise<AgentTurnEvent[]> {
+  const collected: AgentTurnEvent[] = []
+  while (true) {
+    const next = await iterator.next()
+    if (next.done) {
+      break
+    }
+    collected.push(next.value)
+    if (predicate(next.value)) {
+      break
+    }
+  }
+  return collected
+}
+
+async function collectAll(iterable: AsyncIterable<AgentTurnEvent>): Promise<AgentTurnEvent[]> {
+  const events: AgentTurnEvent[] = []
+  for await (const event of iterable) {
+    events.push(event)
+  }
+  return events
+}
+
+function createBaseOptions(
+  workspacePath: string,
+  overrides: Partial<AgentStartOptions> = {},
+): AgentStartOptions {
+  return {
+    agentId: 'worker-claude',
+    runId: 'run-101',
+    workspacePath,
+    systemPrompt: 'Coordinate via sprawl MCP tools.',
+    initialPrompt: 'Inspect the parser.',
+    mcpEndpointUrl: 'http://127.0.0.1:4666/mcp',
+    env: {
+      SPRAWL_DB_PATH: '/tmp/sprawl/state.db',
+    },
+    sandbox: false,
+    ...overrides,
+  }
+}
+
+afterEach(async () => {
+  await Promise.allSettled(activeHandles.splice(0).map((handle) => handle.stop('SIGKILL')))
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()
+    if (dir !== undefined) {
+      await rm(dir, { recursive: true, force: true })
+    }
+  }
+})
+
+describe('claude argument & ephemeral config builders', () => {
+  it('builds stream-json flags with --dangerously-skip-permissions in autonomous mode', () => {
+    const options = createBaseOptions('/tmp/ws', {
+      sandbox: false,
+      resumeSessionId: 'sess-prev-42',
+    })
+    const profile: HarnessProfile = {
+      name: 'claude-sonnet',
+      harness: 'claude',
+      model: 'claude-sonnet-4-6',
+      extraArgs: ['--include-partial-messages'],
+    }
+
+    const args = buildClaudeArgs(options, profile, {
+      mcpConfigPath: '/tmp/eph/mcp-config.json',
+    })
+
+    expect(args).toEqual([
+      '-p',
+      '--input-format',
+      'stream-json',
+      '--output-format',
+      'stream-json',
+      '--verbose',
+      '--mcp-config',
+      '/tmp/eph/mcp-config.json',
+      '--append-system-prompt',
+      'Coordinate via sprawl MCP tools.',
+      '--resume',
+      'sess-prev-42',
+      '--model',
+      'claude-sonnet-4-6',
+      '--dangerously-skip-permissions',
+      '--include-partial-messages',
+    ])
+  })
+
+  it('passes ephemeral --settings and --permission-mode acceptEdits when sandbox is true', () => {
+    const args = buildClaudeArgs(
+      createBaseOptions('/tmp/ws', {
+        sandbox: true,
+        systemPrompt: '   ',
+      }),
+      {
+        name: 'claude-sandbox',
+        harness: 'claude',
+      },
+      {
+        settingsPath: '/tmp/eph/settings.json',
+      },
+    )
+
+    expect(args).toEqual([
+      '-p',
+      '--input-format',
+      'stream-json',
+      '--output-format',
+      'stream-json',
+      '--verbose',
+      '--settings',
+      '/tmp/eph/settings.json',
+      '--permission-mode',
+      'acceptEdits',
+    ])
+    expect(args).not.toContain('--dangerously-skip-permissions')
+    expect(args).not.toContain('dontAsk')
+    expect(args).not.toContain('--mcp-config')
+    expect(args).not.toContain('--append-system-prompt')
+  })
+
+  it('writes ephemeral MCP config outside ~/.claude and workspacePath without settings when sandbox is false', async () => {
+    const root = await makeTempDir('sprawl-claude-cfg-')
+    const workspace = path.join(root, 'workspace')
+    const runDir = path.join(root, 'run')
+    const options = createBaseOptions(workspace, { runDir, sandbox: false })
+
+    const paths = await prepareClaudeEphemeralConfig(options)
+    expect(paths.ownedByDriver).toBe(true)
+    expect(paths.ephemeralDir.startsWith(path.join(runDir, 'ephemeral'))).toBe(true)
+    expect(paths.mcpConfigPath).toBe(path.join(paths.ephemeralDir, 'mcp-config.json'))
+    expect(paths.settingsPath).toBeUndefined()
+
+    const mcpConfig: unknown = JSON.parse(await readFile(paths.mcpConfigPath ?? '', 'utf8'))
+    expect(mcpConfig).toEqual({
+      mcpServers: {
+        sprawl: {
+          type: 'http',
+          url: 'http://127.0.0.1:4666/mcp',
+        },
+      },
+    })
+
+    await expect(access(path.join(workspace, '.mcp.json'))).rejects.toThrow()
+    await expect(access(path.join(workspace, '.claude'))).rejects.toThrow()
+  })
+
+  it('writes ephemeral sandbox settings.json inside ephemeralDir when sandbox is true', async () => {
+    const root = await makeTempDir('sprawl-claude-sandbox-cfg-')
+    const workspace = path.join(root, 'workspace')
+    const runDir = path.join(root, 'run')
+    const options = createBaseOptions(workspace, { runDir, sandbox: true })
+
+    const paths = await prepareClaudeEphemeralConfig(options)
+    expect(paths.ownedByDriver).toBe(true)
+    expect(paths.settingsPath).toBe(path.join(paths.ephemeralDir, 'settings.json'))
+
+    const settings: unknown = JSON.parse(await readFile(paths.settingsPath ?? '', 'utf8'))
+    expect(settings).toEqual({
+      sandbox: {
+        enabled: true,
+        autoAllowBashIfSandboxed: true,
+      },
+      permissions: {
+        defaultMode: 'acceptEdits',
+        allow: ['Read', 'Edit', 'Write', 'MultiEdit', 'Glob', 'Grep', 'mcp__sprawl__*'],
+      },
+    })
+
+    await expect(access(path.join(workspace, '.claude'))).rejects.toThrow()
+  })
+
+  it('formats user turn payload using stream-json user message schema', () => {
+    expect(buildClaudeUserMessage('hello claude')).toEqual({
+      type: 'user',
+      message: { role: 'user', content: 'hello claude' },
+    })
+  })
+})
+
+describe('ClaudeDriver integration with fake claude CLI', () => {
+  it('checks availability against executable and missing binaries', async () => {
+    const dir = await makeTempDir('sprawl-claude-avail-')
+    const fakeClaude = await createFakeScript(
+      dir,
+      'fake-claude.mjs',
+      `#!${process.execPath}\nif (process.argv.includes('--version')) { console.log('2.1.0 (Claude Code)'); process.exit(0); }\n`,
+    )
+
+    const okDriver = createClaudeDriver({ command: fakeClaude })
+    expect(okDriver.kind).toBe('claude')
+    expect(await okDriver.checkAvailable()).toEqual({
+      available: true,
+      version: '2.1.0 (Claude Code)',
+    })
+
+    const missing = await createClaudeDriver({
+      command: path.join(dir, 'nope-claude'),
+    }).checkAvailable()
+    expect(missing.available).toBe(false)
+    expect(missing.reason).toContain('not found')
+  })
+
+  it('runs multi-turn stream-json sessions, parses tools/deltas/usage/cost, and cleans up ephemeral files', async () => {
+    const dir = await makeTempDir('sprawl-claude-multi-')
+    const ws = path.join(dir, 'ws')
+    const capturePath = path.join(dir, 'capture.json')
+    await mkdir(ws, { recursive: true })
+
+    const fakeClaude = await createFakeScript(
+      dir,
+      'fake-claude.mjs',
+      `#!${process.execPath}
+import fs from 'node:fs'
+import path from 'node:path'
+
+const args = process.argv.slice(2)
+const mcpIdx = args.indexOf('--mcp-config')
+const mcpConfigPath = mcpIdx !== -1 ? args[mcpIdx + 1] : null
+
+const capture = {
+  args,
+  cwd: process.cwd(),
+  env: {
+    SPRAWL_RUN_ID: process.env.SPRAWL_RUN_ID,
+    SPRAWL_AGENT_ID: process.env.SPRAWL_AGENT_ID,
+    SPRAWL_MCP_URL: process.env.SPRAWL_MCP_URL,
+    SPRAWL_DB_PATH: process.env.SPRAWL_DB_PATH,
+  },
+  mcpConfig: mcpConfigPath ? JSON.parse(fs.readFileSync(mcpConfigPath, 'utf8')) : null,
+  ephemeralDir: mcpConfigPath ? path.dirname(mcpConfigPath) : null,
+  received: [],
+}
+const save = () => fs.writeFileSync(${JSON.stringify(capturePath)}, JSON.stringify(capture, null, 2))
+save()
+
+const sessionId = 'claude-sess-555'
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n')
+
+send({
+  type: 'system',
+  subtype: 'init',
+  session_id: sessionId,
+  cwd: process.cwd(),
+  tools: ['Read', 'Bash'],
+})
+
+let buf = ''
+let turn = 0
+process.stdin.setEncoding('utf8')
+process.stdin.on('data', (chunk) => {
+  buf += chunk
+  let idx
+  while ((idx = buf.indexOf('\\n')) !== -1) {
+    const line = buf.slice(0, idx).replace(/\\r$/, '')
+    buf = buf.slice(idx + 1)
+    if (!line) continue
+    const msg = JSON.parse(line)
+    capture.received.push(msg)
+    save()
+    turn += 1
+
+    if (turn === 1) {
+      send({
+        type: 'assistant',
+        session_id: sessionId,
+        message: {
+          role: 'assistant',
+          content: [
+            { type: 'tool_use', id: 'toolu_1', name: 'Bash', input: { command: 'ls' } },
+          ],
+        },
+      })
+      send({
+        type: 'user',
+        session_id: sessionId,
+        message: {
+          role: 'user',
+          content: [
+            {
+              type: 'tool_result',
+              tool_use_id: 'toolu_1',
+              content: [{ type: 'text', text: 'README.md' }],
+              is_error: false,
+            },
+          ],
+        },
+      })
+      send({
+        type: 'stream_event',
+        session_id: sessionId,
+        event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'Found ' } },
+      })
+      send({
+        type: 'stream_event',
+        session_id: sessionId,
+        event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'README.md' } },
+      })
+      // Final assistant message must not duplicate already-streamed text deltas.
+      send({
+        type: 'assistant',
+        session_id: sessionId,
+        message: {
+          role: 'assistant',
+          content: [{ type: 'text', text: 'Found README.md' }],
+        },
+      })
+      send({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        session_id: sessionId,
+        result: 'Found README.md',
+        usage: { input_tokens: 1200, output_tokens: 45 },
+        total_cost_usd: 0.0085,
+      })
+    } else if (turn === 2) {
+      // Turn without stream_event deltas emits text from result fallback.
+      send({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        session_id: sessionId,
+        result: 'Turn 2 reply: ' + msg.message.content,
+        total_input_tokens: 800,
+        total_output_tokens: 30,
+        cost_usd: 0.004,
+      })
+    }
+  }
+})
+process.stdin.on('end', () => process.exit(0))
+`,
+    )
+
+    const driver = createClaudeDriver({ command: fakeClaude })
+    const handle = trackHandle(
+      await driver.start(createBaseOptions(ws), {
+        name: 'claude-test',
+        harness: 'claude',
+        model: 'claude-opus-4-6',
+      }),
+    )
+
+    const iterator = handle.events()[Symbol.asyncIterator]()
+    const turn1Events = await collectUntil(iterator, (event) => event.type === 'turn_complete')
+
+    expect(handle.pid).toBeTypeOf('number')
+    expect(handle.sessionId).toBe('claude-sess-555')
+    expect(turn1Events.map((e) => e.type)).toEqual([
+      'session',
+      'tool_call',
+      'tool_result',
+      'text',
+      'text',
+      'usage',
+      'turn_complete',
+    ])
+    expect(turn1Events[1]).toMatchObject({
+      type: 'tool_call',
+      toolCallId: 'toolu_1',
+      toolName: 'Bash',
+      toolArgs: { command: 'ls' },
+    })
+    expect(turn1Events[2]).toMatchObject({
+      type: 'tool_result',
+      toolCallId: 'toolu_1',
+      toolName: 'Bash',
+      toolOutput: 'README.md',
+      isError: false,
+    })
+    expect(turn1Events[3]?.text).toBe('Found ')
+    expect(turn1Events[4]?.text).toBe('README.md')
+    expect(turn1Events[5]).toMatchObject({
+      type: 'usage',
+      tokensIn: 1200,
+      tokensOut: 45,
+      costUsd: 0.0085,
+    })
+    expect(turn1Events[6]).toMatchObject({
+      type: 'turn_complete',
+      text: 'Found README.md',
+    })
+
+    await handle.sendTurn('Now check tests.')
+    const turn2Events = await collectUntil(iterator, (event) => event.type === 'turn_complete')
+    expect(turn2Events.map((e) => e.type)).toEqual(['text', 'usage', 'turn_complete'])
+    expect(turn2Events[0]?.text).toBe('Turn 2 reply: Now check tests.')
+    expect(turn2Events[1]).toMatchObject({
+      type: 'usage',
+      tokensIn: 800,
+      tokensOut: 30,
+      costUsd: 0.004,
+    })
+
+    await handle.stop()
+    const exitEvents = await collectUntil(iterator, (event) => event.type === 'exit')
+    expect(exitEvents).toEqual([{ type: 'exit', exitCode: 0 }])
+    await expect(handle.sendTurn('after stop')).rejects.toThrow('no longer running')
+
+    const captured: unknown = JSON.parse(await readFile(capturePath, 'utf8'))
+    expect(captured).toMatchObject({
+      env: {
+        SPRAWL_RUN_ID: 'run-101',
+        SPRAWL_AGENT_ID: 'worker-claude',
+        SPRAWL_MCP_URL: 'http://127.0.0.1:4666/mcp',
+        SPRAWL_DB_PATH: '/tmp/sprawl/state.db',
+      },
+      mcpConfig: {
+        mcpServers: {
+          sprawl: { type: 'http', url: 'http://127.0.0.1:4666/mcp' },
+        },
+      },
+      received: [
+        { type: 'user', message: { role: 'user', content: 'Inspect the parser.' } },
+        { type: 'user', message: { role: 'user', content: 'Now check tests.' } },
+      ],
+    })
+    expect(isRecord(captured)).toBe(true)
+    if (isRecord(captured) && typeof captured['ephemeralDir'] === 'string') {
+      await expect(access(captured['ephemeralDir'])).rejects.toThrow()
+    }
+  })
+
+  it('surfaces MCP errors, error results, malformed JSON, and non-zero crash exits', async () => {
+    const dir = await makeTempDir('sprawl-claude-err-')
+    const fakeClaude = await createFakeScript(
+      dir,
+      'fake-claude-err.mjs',
+      `#!${process.execPath}
+process.stdout.write('not-json\\n')
+process.stdout.write(JSON.stringify({
+  type: 'system',
+  subtype: 'init',
+  session_id: 'claude-err-1',
+  mcp_server_errors: [{ name: 'sprawl', error: 'connection refused' }],
+}) + '\\n')
+process.stdout.write(JSON.stringify({
+  type: 'assistant',
+  session_id: 'claude-err-1',
+  error: 'rate_limit',
+  message: {
+    role: 'assistant',
+    content: [
+      { type: 'tool_use', id: 'tu-2', name: 'Read', input: { path: '/etc/shadow' } },
+      { type: 'tool_use', id: 'tu-2', name: 'Read', input: { path: '/etc/shadow' } },
+    ],
+  },
+}) + '\\n')
+process.stdout.write(JSON.stringify({
+  type: 'user',
+  session_id: 'claude-err-1',
+  message: {
+    role: 'user',
+    content: [{ type: 'tool_result', tool_use_id: 'tu-2', content: 'permission denied', is_error: true }],
+  },
+}) + '\\n')
+process.stdout.write(JSON.stringify({
+  type: 'result',
+  subtype: 'error_max_turns',
+  is_error: true,
+  session_id: 'claude-err-1',
+  errors: ['Exceeded max turns'],
+}) + '\\n')
+process.stderr.write('claude fatal error\\n')
+process.exit(12)
+`,
+    )
+
+    const driver = createClaudeDriver({ command: fakeClaude })
+    const handle = trackHandle(
+      await driver.start(createBaseOptions(dir, { initialPrompt: '' }), {
+        name: 'claude-err',
+        harness: 'claude',
+      }),
+    )
+
+    const events = await collectAll(handle.events())
+    expect(events.map((e) => e.type)).toEqual([
+      'error',
+      'session',
+      'error',
+      'error',
+      'tool_call',
+      'tool_result',
+      'error',
+      'turn_complete',
+      'error',
+      'exit',
+    ])
+    expect(events[2]?.text).toContain('connection refused')
+    expect(events[3]?.text).toBe('rate_limit')
+    expect(events[5]).toMatchObject({
+      type: 'tool_result',
+      toolCallId: 'tu-2',
+      toolName: 'Read',
+      toolOutput: 'permission denied',
+      isError: true,
+    })
+    expect(events[6]?.text).toBe('Exceeded max turns')
+    expect(events[8]).toMatchObject({
+      type: 'error',
+      text: 'claude fatal error',
+      exitCode: 12,
+    })
+    expect(events[9]).toEqual({ type: 'exit', exitCode: 12 })
+  })
+
+  it('kills stubborn process groups cleanly via stop() with zero orphan leaks', async () => {
+    const dir = await makeTempDir('sprawl-claude-stop-')
+    const pidFile = path.join(dir, 'gc.pid')
+    const fakeClaude = await createFakeScript(
+      dir,
+      'fake-claude-stubborn.mjs',
+      `#!${process.execPath}
+import { spawn } from 'node:child_process'
+import fs from 'node:fs'
+process.on('SIGTERM', () => {})
+const gc = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' })
+fs.writeFileSync(${JSON.stringify(pidFile)}, String(gc.pid))
+process.stdout.write(JSON.stringify({ type: 'system', subtype: 'init', session_id: 'claude-stubborn' }) + '\\n')
+setInterval(() => {}, 1000)
+`,
+    )
+
+    const driver = createClaudeDriver({ command: fakeClaude })
+    const handle = trackHandle(
+      await driver.start(createBaseOptions(dir, { initialPrompt: '', stopGraceMs: 120 }), {
+        name: 'claude-stubborn',
+        harness: 'claude',
+      }),
+    )
+
+    const iterator = handle.events()[Symbol.asyncIterator]()
+    const initEvents = await collectUntil(iterator, (event) => event.type === 'session')
+    expect(initEvents[0]?.sessionId).toBe('claude-stubborn')
+
+    const gcPid = Number.parseInt(await readFile(pidFile, 'utf8'), 10)
+    expect(Number.isFinite(gcPid)).toBe(true)
+
+    await handle.stop()
+    await new Promise((resolve) => setTimeout(resolve, 60))
+    expect(() => process.kill(gcPid, 0)).toThrow()
+  })
+
+  it('passes ephemeral --settings with sandbox enabled in sandbox mode and cleans it up on stop()', async () => {
+    const dir = await makeTempDir('sprawl-claude-sandbox-run-')
+    const ws = path.join(dir, 'ws')
+    const capturePath = path.join(dir, 'sandbox-capture.json')
+    await mkdir(ws, { recursive: true })
+
+    const fakeClaude = await createFakeScript(
+      dir,
+      'fake-claude-sandbox.mjs',
+      `#!${process.execPath}
+import fs from 'node:fs'
+import path from 'node:path'
+
+const args = process.argv.slice(2)
+const settingsIdx = args.indexOf('--settings')
+const settingsPath = settingsIdx !== -1 ? args[settingsIdx + 1] : null
+const mcpIdx = args.indexOf('--mcp-config')
+const mcpConfigPath = mcpIdx !== -1 ? args[mcpIdx + 1] : null
+
+const capture = {
+  args,
+  settingsPath,
+  ephemeralDir: settingsPath ? path.dirname(settingsPath) : null,
+  settings: settingsPath ? JSON.parse(fs.readFileSync(settingsPath, 'utf8')) : null,
+  mcpConfig: mcpConfigPath ? JSON.parse(fs.readFileSync(mcpConfigPath, 'utf8')) : null,
+}
+fs.writeFileSync(${JSON.stringify(capturePath)}, JSON.stringify(capture, null, 2))
+
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n')
+send({ type: 'system', subtype: 'init', session_id: 'claude-sandbox-sess' })
+process.stdin.setEncoding('utf8')
+process.stdin.on('data', (chunk) => {
+  if (chunk.includes('\\n')) {
+    send({
+      type: 'result',
+      subtype: 'success',
+      is_error: false,
+      session_id: 'claude-sandbox-sess',
+      result: 'Sandboxed turn ok',
+    })
+  }
+})
+process.stdin.on('end', () => process.exit(0))
+`,
+    )
+
+    const driver = createClaudeDriver({ command: fakeClaude })
+    const handle = trackHandle(
+      await driver.start(createBaseOptions(ws, { sandbox: true }), {
+        name: 'claude-sandbox-live',
+        harness: 'claude',
+      }),
+    )
+
+    const iterator = handle.events()[Symbol.asyncIterator]()
+    const turnEvents = await collectUntil(iterator, (event) => event.type === 'turn_complete')
+    expect(turnEvents.find((e) => e.type === 'turn_complete')?.text).toBe('Sandboxed turn ok')
+
+    await handle.stop()
+
+    const captured: unknown = JSON.parse(await readFile(capturePath, 'utf8'))
+    expect(captured).toMatchObject({
+      settings: {
+        sandbox: {
+          enabled: true,
+          autoAllowBashIfSandboxed: true,
+        },
+        permissions: {
+          defaultMode: 'acceptEdits',
+          allow: ['Read', 'Edit', 'Write', 'MultiEdit', 'Glob', 'Grep', 'mcp__sprawl__*'],
+        },
+      },
+      mcpConfig: {
+        mcpServers: {
+          sprawl: { type: 'http', url: 'http://127.0.0.1:4666/mcp' },
+        },
+      },
+    })
+    expect(isRecord(captured)).toBe(true)
+    if (isRecord(captured)) {
+      const args = captured['args']
+      expect(args).toEqual(
+        expect.arrayContaining(['--settings', '--permission-mode', 'acceptEdits']),
+      )
+      expect(args).not.toContain('--dangerously-skip-permissions')
+      expect(args).not.toContain('dontAsk')
+
+      if (typeof captured['settingsPath'] === 'string') {
+        await expect(access(captured['settingsPath'])).rejects.toThrow()
+      }
+      if (typeof captured['ephemeralDir'] === 'string') {
+        await expect(access(captured['ephemeralDir'])).rejects.toThrow()
+      }
+    }
+  })
+})

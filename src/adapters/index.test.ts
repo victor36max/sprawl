@@ -2,7 +2,7 @@ import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { createDefaultDrivers, probeAvailableDrivers } from '@/adapters/index'
+import { createDefaultDrivers, createDriverRegistry, probeAvailableDrivers } from '@/adapters/index'
 
 const tempDirs: string[] = []
 
@@ -15,8 +15,8 @@ afterEach(async () => {
   }
 })
 
-describe('adapters registry helpers', () => {
-  it('registers default agy and pi drivers and probes their availability concurrently', async () => {
+describe('adapters index barrel exports', () => {
+  it('registers all 5 default drivers and probes availability concurrently', async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), 'sprawl-idx-test-'))
     tempDirs.push(dir)
 
@@ -25,11 +25,14 @@ describe('adapters registry helpers', () => {
     await chmod(fakeAgy, 0o755)
 
     const drivers = createDefaultDrivers({
+      env: { PATH: dir },
       agy: { command: fakeAgy },
       pi: { command: path.join(dir, 'missing-pi') },
+      claude: { command: path.join(dir, 'missing-claude') },
+      codex: { command: path.join(dir, 'missing-codex') },
     })
 
-    expect([...drivers.keys()]).toEqual(['agy', 'pi'])
+    expect([...drivers.keys()]).toEqual(['agy', 'pi', 'claude', 'codex', 'shell'])
 
     const probed = await probeAvailableDrivers(drivers.values())
     expect(probed).toEqual([
@@ -44,6 +47,33 @@ describe('adapters registry helpers', () => {
           reason: `Command "${path.join(dir, 'missing-pi')}" not found on PATH`,
         },
       },
+      {
+        kind: 'claude',
+        result: {
+          available: false,
+          reason: `Command "${path.join(dir, 'missing-claude')}" not found on PATH`,
+        },
+      },
+      {
+        kind: 'codex',
+        result: {
+          available: false,
+          reason: `Command "${path.join(dir, 'missing-codex')}" not found on PATH`,
+        },
+      },
+      {
+        kind: 'shell',
+        result: {
+          available: false,
+          reason: 'Shell driver requires an explicit command in HarnessProfile.command',
+        },
+      },
     ])
+
+    const registry = createDriverRegistry({ env: { PATH: dir }, agy: { command: fakeAgy } })
+    expect(registry.resolve({ harness: 'agy' }).kind).toBe('agy')
+    expect(registry.resolve({ harness: 'claude' }).kind).toBe('claude')
+    expect(registry.resolve({ harness: 'codex' }).kind).toBe('codex')
+    expect(registry.resolve({ harness: 'shell' }).kind).toBe('shell')
   })
 })

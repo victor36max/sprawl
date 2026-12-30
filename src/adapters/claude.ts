@@ -1,0 +1,538 @@
+import { rm, writeFile } from 'node:fs/promises'
+import path from 'node:path'
+import {
+  buildAgentEnv,
+  formatErrorMessage,
+  isRecord,
+  readFiniteNumber,
+  writeJsonLine,
+  type AgentSessionHandle,
+  type AgentStartOptions,
+  type AgentTurnEvent,
+  type CliAvailabilityResult,
+  type CliDriver,
+  type HarnessProfile,
+} from '@/adapters/driver'
+import {
+  allocateEphemeralDir,
+  attachNdjsonProcessSession,
+  probeCliAvailability,
+  spawnManagedProcess,
+  type ManagedProcess,
+} from '@/adapters/process'
+
+export interface ClaudeDriverOptions {
+  readonly command?: string
+  readonly probeTimeoutMs?: number
+  readonly env?: Record<string, string>
+}
+
+export interface ClaudeEphemeralPaths {
+  readonly ephemeralDir: string
+  readonly mcpConfigPath?: string
+  readonly settingsPath?: string
+  readonly ownedByDriver: boolean
+}
+
+export async function prepareClaudeEphemeralConfig(
+  options: AgentStartOptions,
+): Promise<ClaudeEphemeralPaths> {
+  const { ephemeralDir, ownedByDriver } = await allocateEphemeralDir(options, 'claude')
+
+  let mcpConfigPath: string | undefined
+  if (options.mcpEndpointUrl.length > 0) {
+    mcpConfigPath = path.join(ephemeralDir, 'mcp-config.json')
+    const mcpPayload = {
+      mcpServers: {
+        sprawl: {
+          type: 'http',
+          url: options.mcpEndpointUrl,
+        },
+      },
+    }
+    await writeFile(mcpConfigPath, `${JSON.stringify(mcpPayload, null, 2)}\n`, 'utf8')
+  }
+
+  let settingsPath: string | undefined
+  if (options.sandbox) {
+    settingsPath = path.join(ephemeralDir, 'settings.json')
+    const settingsPayload = {
+      sandbox: {
+        enabled: true,
+        autoAllowBashIfSandboxed: true,
+      },
+      permissions: {
+        defaultMode: 'acceptEdits',
+        allow: ['Read', 'Edit', 'Write', 'MultiEdit', 'Glob', 'Grep', 'mcp__sprawl__*'],
+      },
+    }
+    await writeFile(settingsPath, `${JSON.stringify(settingsPayload, null, 2)}\n`, 'utf8')
+  }
+
+  return {
+    ephemeralDir,
+    ...(mcpConfigPath !== undefined ? { mcpConfigPath } : {}),
+    ...(settingsPath !== undefined ? { settingsPath } : {}),
+    ownedByDriver,
+  }
+}
+
+export function buildClaudeArgs(
+  options: AgentStartOptions,
+  profile: HarnessProfile,
+  paths: Pick<ClaudeEphemeralPaths, 'mcpConfigPath' | 'settingsPath'>,
+): string[] {
+  const args: string[] = [
+    '-p',
+    '--input-format',
+    'stream-json',
+    '--output-format',
+    'stream-json',
+    '--verbose',
+  ]
+
+  if (paths.mcpConfigPath !== undefined) {
+    args.push('--mcp-config', paths.mcpConfigPath)
+  }
+
+  const systemPrompt = options.systemPrompt.trim()
+  if (systemPrompt.length > 0) {
+    args.push('--append-system-prompt', systemPrompt)
+  }
+
+  if (options.resumeSessionId !== undefined && options.resumeSessionId.length > 0) {
+    args.push('--resume', options.resumeSessionId)
+  }
+
+  if (profile.model !== undefined && profile.model.length > 0) {
+    args.push('--model', profile.model)
+  }
+
+  if (options.sandbox) {
+    if (paths.settingsPath !== undefined) {
+      args.push('--settings', paths.settingsPath)
+    }
+    args.push('--permission-mode', 'acceptEdits')
+  } else {
+    args.push('--dangerously-skip-permissions')
+  }
+
+  if (profile.extraArgs !== undefined && profile.extraArgs.length > 0) {
+    args.push(...profile.extraArgs)
+  }
+
+  return args
+}
+
+export function buildClaudeUserMessage(content: string): {
+  type: 'user'
+  message: { role: 'user'; content: string }
+} {
+  return {
+    type: 'user',
+    message: {
+      role: 'user',
+      content,
+    },
+  }
+}
+
+function extractTextFromClaudeContent(content: unknown): string {
+  if (typeof content === 'string') {
+    return content
+  }
+  if (!Array.isArray(content)) {
+    return ''
+  }
+  const parts: string[] = []
+  for (const item of content) {
+    if (isRecord(item) && item['type'] === 'text' && typeof item['text'] === 'string') {
+      parts.push(item['text'])
+    }
+  }
+  return parts.join('')
+}
+
+function extractToolResultText(content: unknown): string | undefined {
+  if (typeof content === 'string') {
+    return content
+  }
+  if (Array.isArray(content)) {
+    const text = extractTextFromClaudeContent(content)
+    if (text.length > 0) {
+      return text
+    }
+    return content.length > 0 ? JSON.stringify(content) : undefined
+  }
+  if (isRecord(content)) {
+    return JSON.stringify(content)
+  }
+  return undefined
+}
+
+interface ClaudeParserState {
+  sessionId: string | undefined
+  emittedTextThisTurn: boolean
+  streamedTextInAssistantMsg: boolean
+  lastAssistantText: string
+  announcedToolCallIds: Set<string>
+  toolNamesById: Map<string, string>
+}
+
+function createInitialClaudeParserState(): ClaudeParserState {
+  return {
+    sessionId: undefined,
+    emittedTextThisTurn: false,
+    streamedTextInAssistantMsg: false,
+    lastAssistantText: '',
+    announcedToolCallIds: new Set<string>(),
+    toolNamesById: new Map<string, string>(),
+  }
+}
+
+function captureSessionId(
+  state: ClaudeParserState,
+  candidate: unknown,
+  raw: unknown,
+  emit: (event: AgentTurnEvent) => void,
+): void {
+  if (typeof candidate === 'string' && candidate.length > 0 && candidate !== state.sessionId) {
+    state.sessionId = candidate
+    emit({
+      type: 'session',
+      sessionId: candidate,
+      raw,
+    })
+  }
+}
+
+function formatClaudeResultError(record: Record<string, unknown>): string {
+  if (typeof record['result'] === 'string' && record['result'].length > 0) {
+    return record['result']
+  }
+  const errors = record['errors']
+  if (Array.isArray(errors)) {
+    const messages = errors.filter(
+      (item): item is string => typeof item === 'string' && item.length > 0,
+    )
+    if (messages.length > 0) {
+      return messages.join('; ')
+    }
+  }
+  const subtype = typeof record['subtype'] === 'string' ? record['subtype'] : 'error'
+  return `claude turn failed (${subtype})`
+}
+
+function handleClaudeRecord(
+  record: Record<string, unknown>,
+  state: ClaudeParserState,
+  emit: (event: AgentTurnEvent) => void,
+): void {
+  captureSessionId(state, record['session_id'], record, emit)
+  const recordType = record['type']
+
+  if (recordType === 'system') {
+    const mcpErrors = record['mcp_server_errors']
+    if (Array.isArray(mcpErrors) && mcpErrors.length > 0) {
+      emit({
+        type: 'error',
+        text: `claude MCP server error: ${JSON.stringify(mcpErrors)}`,
+        raw: record,
+      })
+    } else if (record['subtype'] === 'error') {
+      const msg =
+        typeof record['message'] === 'string' && record['message'].length > 0
+          ? record['message']
+          : 'claude system error'
+      emit({
+        type: 'error',
+        text: msg,
+        raw: record,
+      })
+    }
+    return
+  }
+
+  if (recordType === 'stream_event') {
+    const innerEvent = record['event']
+    if (!isRecord(innerEvent) || innerEvent['type'] !== 'content_block_delta') {
+      return
+    }
+    const delta = innerEvent['delta']
+    if (
+      isRecord(delta) &&
+      delta['type'] === 'text_delta' &&
+      typeof delta['text'] === 'string' &&
+      delta['text'].length > 0
+    ) {
+      state.emittedTextThisTurn = true
+      state.streamedTextInAssistantMsg = true
+      state.lastAssistantText += delta['text']
+      emit({
+        type: 'text',
+        text: delta['text'],
+        raw: record,
+      })
+    }
+    return
+  }
+
+  if (recordType === 'assistant') {
+    if (typeof record['error'] === 'string' && record['error'].length > 0) {
+      emit({
+        type: 'error',
+        text: record['error'],
+        raw: record,
+      })
+    }
+
+    const message = record['message']
+    if (!isRecord(message)) {
+      state.streamedTextInAssistantMsg = false
+      return
+    }
+
+    const content = message['content']
+    if (typeof content === 'string' && content.length > 0) {
+      if (!state.streamedTextInAssistantMsg) {
+        state.emittedTextThisTurn = true
+        state.lastAssistantText = content
+        emit({
+          type: 'text',
+          text: content,
+          raw: record,
+        })
+      }
+    } else if (Array.isArray(content)) {
+      const messageTextParts: string[] = []
+      for (const block of content) {
+        if (!isRecord(block)) {
+          continue
+        }
+        if (
+          block['type'] === 'text' &&
+          typeof block['text'] === 'string' &&
+          block['text'].length > 0
+        ) {
+          messageTextParts.push(block['text'])
+          if (!state.streamedTextInAssistantMsg) {
+            state.emittedTextThisTurn = true
+            emit({
+              type: 'text',
+              text: block['text'],
+              raw: record,
+            })
+          }
+        } else if (block['type'] === 'tool_use') {
+          const toolCallId = typeof block['id'] === 'string' ? block['id'] : undefined
+          const toolName = typeof block['name'] === 'string' ? block['name'] : undefined
+          if (toolCallId !== undefined && toolName !== undefined) {
+            state.toolNamesById.set(toolCallId, toolName)
+          }
+          if (toolCallId !== undefined && state.announcedToolCallIds.has(toolCallId)) {
+            continue
+          }
+          if (toolCallId !== undefined) {
+            state.announcedToolCallIds.add(toolCallId)
+          }
+          emit({
+            type: 'tool_call',
+            ...(toolCallId !== undefined ? { toolCallId } : {}),
+            ...(toolName !== undefined ? { toolName } : {}),
+            ...(block['input'] !== undefined ? { toolArgs: block['input'] } : {}),
+            raw: record,
+          })
+        }
+      }
+      if (!state.streamedTextInAssistantMsg && messageTextParts.length > 0) {
+        state.lastAssistantText = messageTextParts.join('')
+      }
+    }
+
+    state.streamedTextInAssistantMsg = false
+    return
+  }
+
+  if (recordType === 'user') {
+    const message = record['message']
+    if (!isRecord(message) || !Array.isArray(message['content'])) {
+      return
+    }
+    for (const block of message['content']) {
+      if (!isRecord(block) || block['type'] !== 'tool_result') {
+        continue
+      }
+      const toolCallId = typeof block['tool_use_id'] === 'string' ? block['tool_use_id'] : undefined
+      const toolName = toolCallId !== undefined ? state.toolNamesById.get(toolCallId) : undefined
+      const toolOutput = extractToolResultText(block['content'])
+      emit({
+        type: 'tool_result',
+        ...(toolCallId !== undefined ? { toolCallId } : {}),
+        ...(toolName !== undefined ? { toolName } : {}),
+        ...(toolOutput !== undefined ? { toolOutput } : {}),
+        isError: block['is_error'] === true,
+        raw: record,
+      })
+    }
+    return
+  }
+
+  if (recordType === 'result') {
+    const subtype = typeof record['subtype'] === 'string' ? record['subtype'] : ''
+    const isError = record['is_error'] === true || subtype.startsWith('error')
+    const resultText = typeof record['result'] === 'string' ? record['result'] : undefined
+
+    if (isError) {
+      emit({
+        type: 'error',
+        text: formatClaudeResultError(record),
+        raw: record,
+      })
+    } else if (!state.emittedTextThisTurn && resultText !== undefined && resultText.length > 0) {
+      emit({
+        type: 'text',
+        text: resultText,
+        raw: record,
+      })
+    }
+
+    const usage = isRecord(record['usage']) ? record['usage'] : undefined
+    const tokensIn =
+      readFiniteNumber(usage?.['input_tokens']) ?? readFiniteNumber(record['total_input_tokens'])
+    const tokensOut =
+      readFiniteNumber(usage?.['output_tokens']) ?? readFiniteNumber(record['total_output_tokens'])
+    const costUsd =
+      readFiniteNumber(record['total_cost_usd']) ?? readFiniteNumber(record['cost_usd'])
+
+    if (tokensIn !== undefined || tokensOut !== undefined || costUsd !== undefined) {
+      emit({
+        type: 'usage',
+        ...(tokensIn !== undefined ? { tokensIn } : {}),
+        ...(tokensOut !== undefined ? { tokensOut } : {}),
+        ...(costUsd !== undefined ? { costUsd } : {}),
+        raw: record,
+      })
+    }
+
+    const finalText =
+      resultText !== undefined && resultText.length > 0
+        ? resultText
+        : state.lastAssistantText.length > 0
+          ? state.lastAssistantText
+          : undefined
+
+    emit({
+      type: 'turn_complete',
+      ...(finalText !== undefined ? { text: finalText } : {}),
+      raw: record,
+    })
+
+    state.emittedTextThisTurn = false
+    state.streamedTextInAssistantMsg = false
+    state.lastAssistantText = ''
+    state.announcedToolCallIds.clear()
+    state.toolNamesById.clear()
+  }
+}
+
+export class ClaudeDriver implements CliDriver {
+  readonly kind = 'claude' as const
+  private readonly defaultCommand: string
+  private readonly probeTimeoutMs: number | undefined
+  private readonly probeEnv: Record<string, string> | undefined
+
+  constructor(options: ClaudeDriverOptions = {}) {
+    this.defaultCommand = options.command ?? 'claude'
+    this.probeTimeoutMs = options.probeTimeoutMs
+    this.probeEnv = options.env
+  }
+
+  async checkAvailable(): Promise<CliAvailabilityResult> {
+    return probeCliAvailability(this.defaultCommand, {
+      ...(this.probeTimeoutMs !== undefined ? { timeoutMs: this.probeTimeoutMs } : {}),
+      ...(this.probeEnv !== undefined ? { env: this.probeEnv } : {}),
+    })
+  }
+
+  async start(options: AgentStartOptions, profile: HarnessProfile): Promise<AgentSessionHandle> {
+    const command = profile.command ?? this.defaultCommand
+    const paths = await prepareClaudeEphemeralConfig(options)
+    const args = buildClaudeArgs(options, profile, paths)
+    const env = buildAgentEnv(options)
+
+    let managed: ManagedProcess
+    try {
+      managed = spawnManagedProcess({
+        command,
+        args,
+        cwd: options.workspacePath,
+        env,
+        ...(options.stopGraceMs !== undefined ? { stopGraceMs: options.stopGraceMs } : {}),
+      })
+    } catch (error) {
+      if (paths.ownedByDriver) {
+        await rm(paths.ephemeralDir, { recursive: true, force: true }).catch(() => {})
+      }
+      throw error
+    }
+
+    const parserState = createInitialClaudeParserState()
+    const session = attachNdjsonProcessSession({
+      driverName: 'claude',
+      protocolLabel: 'claude stream-json',
+      managed,
+      onRecord: (record, emit) => {
+        handleClaudeRecord(record, parserState, emit)
+      },
+      ...(paths.ownedByDriver
+        ? {
+            onCleanup: async () => {
+              await rm(paths.ephemeralDir, { recursive: true, force: true })
+            },
+          }
+        : {}),
+    })
+
+    const sendTurn = async (message: string): Promise<void> => {
+      if (session.isStoppedByCaller || !managed.isRunning) {
+        throw new Error('Cannot send turn: claude session is no longer running')
+      }
+      await writeJsonLine(managed.child.stdin, buildClaudeUserMessage(message))
+    }
+
+    if (options.initialPrompt.length > 0) {
+      try {
+        await sendTurn(options.initialPrompt)
+      } catch (error) {
+        const exitInfo = await Promise.race([managed.exited, Promise.resolve<undefined>(undefined)])
+        if (exitInfo?.spawnError === undefined) {
+          session.emit({
+            type: 'error',
+            text: `Failed to send initial prompt to claude: ${formatErrorMessage(error)}`,
+            raw: error,
+          })
+        }
+      }
+    }
+
+    return {
+      get pid(): number | undefined {
+        return managed.pid
+      },
+      get sessionId(): string | undefined {
+        return parserState.sessionId
+      },
+      sendTurn,
+      events(): AsyncIterable<AgentTurnEvent> {
+        return session.queue
+      },
+      async stop(signal?: NodeJS.Signals): Promise<void> {
+        await session.stop(signal)
+      },
+    }
+  }
+}
+
+export function createClaudeDriver(options?: ClaudeDriverOptions): ClaudeDriver {
+  return new ClaudeDriver(options)
+}

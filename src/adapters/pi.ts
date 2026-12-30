@@ -4,6 +4,7 @@ import {
   buildAgentEnv,
   formatErrorMessage,
   isRecord,
+  readFiniteNumber,
   writeJsonLine,
   type AgentSessionHandle,
   type AgentStartOptions,
@@ -22,6 +23,7 @@ import {
 export interface PiDriverOptions {
   readonly command?: string
   readonly probeTimeoutMs?: number
+  readonly env?: Record<string, string>
 }
 
 export interface PiSessionPaths {
@@ -33,10 +35,6 @@ export interface PiSessionPaths {
 }
 
 const DIALOG_UI_METHODS = new Set(['select', 'confirm', 'input', 'editor'])
-
-function readFiniteNumber(value: unknown): number | undefined {
-  return typeof value === 'number' && Number.isFinite(value) ? value : undefined
-}
 
 /**
  * Pi session IDs must accept only `[A-Za-z0-9._-]` and start/end with `[A-Za-z0-9]`.
@@ -411,17 +409,19 @@ export class PiDriver implements CliDriver {
   readonly kind = 'pi' as const
   private readonly defaultCommand: string
   private readonly probeTimeoutMs: number | undefined
+  private readonly probeEnv: Record<string, string> | undefined
 
   constructor(options: PiDriverOptions = {}) {
     this.defaultCommand = options.command ?? 'pi'
     this.probeTimeoutMs = options.probeTimeoutMs
+    this.probeEnv = options.env
   }
 
   async checkAvailable(): Promise<CliAvailabilityResult> {
-    return probeCliAvailability(
-      this.defaultCommand,
-      this.probeTimeoutMs !== undefined ? { timeoutMs: this.probeTimeoutMs } : undefined,
-    )
+    return probeCliAvailability(this.defaultCommand, {
+      ...(this.probeTimeoutMs !== undefined ? { timeoutMs: this.probeTimeoutMs } : {}),
+      ...(this.probeEnv !== undefined ? { env: this.probeEnv } : {}),
+    })
   }
 
   async start(options: AgentStartOptions, profile: HarnessProfile): Promise<AgentSessionHandle> {

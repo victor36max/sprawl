@@ -1,17 +1,8 @@
 import type { Writable } from 'node:stream'
 import { StringDecoder } from 'node:string_decoder'
+import type { HarnessKind, HarnessProfile } from '@/config/schema'
 
-export type HarnessKind = 'agy' | 'pi' | 'claude' | 'codex' | 'shell'
-
-export interface HarnessProfile {
-  name: string
-  harness: HarnessKind
-  command?: string
-  model?: string
-  effort?: string
-  thinking?: string
-  extraArgs?: string[]
-}
+export type { HarnessKind, HarnessProfile }
 
 export interface AgentStartOptions {
   agentId: string
@@ -102,6 +93,10 @@ export function buildAgentEnv(
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+export function readFiniteNumber(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined
 }
 
 export function formatErrorMessage(error: unknown): string {
@@ -303,5 +298,66 @@ export async function writeJsonLine(stream: Writable, payload: unknown): Promise
       }
     }
     tryResolve()
+  })
+}
+
+export async function writeTextAndCloseStdin(
+  stream: Writable,
+  text: string,
+  driverLabel = 'process',
+): Promise<void> {
+  if (stream.destroyed || stream.writableEnded || stream.writableFinished) {
+    throw new Error(`Cannot write turn: ${driverLabel} stdin is closed`)
+  }
+
+  await new Promise<void>((resolve, reject) => {
+    let settled = false
+
+    const finish = (err?: Error, keepErrorListener = false): void => {
+      if (settled) {
+        return
+      }
+      settled = true
+      stream.off('finish', onFinish)
+      stream.off('close', onClose)
+      if (!keepErrorListener) {
+        stream.off('error', onError)
+      }
+      if (err !== undefined) {
+        reject(err)
+      } else {
+        resolve()
+      }
+    }
+
+    const onError = (err: Error): void => {
+      finish(err)
+    }
+
+    const onFinish = (): void => {
+      finish()
+    }
+
+    const onClose = (): void => {
+      finish(new Error(`Cannot write turn: ${driverLabel} stdin closed`))
+    }
+
+    stream.once('error', onError)
+    stream.once('finish', onFinish)
+    stream.once('close', onClose)
+
+    try {
+      if (text.length > 0) {
+        stream.write(text, 'utf8', (err) => {
+          if (err) {
+            // Keep once('error') attached so Node's matching 'error' event does not become uncaught.
+            finish(err, true)
+          }
+        })
+      }
+      stream.end()
+    } catch (error) {
+      finish(error instanceof Error ? error : new Error(String(error)))
+    }
   })
 }

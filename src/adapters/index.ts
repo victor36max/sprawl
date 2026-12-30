@@ -1,7 +1,3 @@
-import { createAgyDriver, type AgyDriverOptions } from '@/adapters/agy'
-import type { CliAvailabilityResult, CliDriver, HarnessKind } from '@/adapters/driver'
-import { createPiDriver, type PiDriverOptions } from '@/adapters/pi'
-
 export {
   AsyncEventQueue,
   buildAgentEnv,
@@ -9,7 +5,9 @@ export {
   getErrorCode,
   isRecord,
   NdjsonLineSplitter,
+  readFiniteNumber,
   writeJsonLine,
+  writeTextAndCloseStdin,
   type AgentSessionHandle,
   type AgentStartOptions,
   type AgentTurnEvent,
@@ -61,33 +59,44 @@ export {
   type PiSessionPaths,
 } from '@/adapters/pi'
 
-export interface DefaultDriversOptions {
-  readonly agy?: AgyDriverOptions
-  readonly pi?: PiDriverOptions
-}
+export {
+  buildClaudeArgs,
+  buildClaudeUserMessage,
+  ClaudeDriver,
+  createClaudeDriver,
+  prepareClaudeEphemeralConfig,
+  type ClaudeDriverOptions,
+  type ClaudeEphemeralPaths,
+} from '@/adapters/claude'
 
-export function createDefaultDrivers(
-  options: DefaultDriversOptions = {},
-): Map<HarnessKind, CliDriver> {
-  const drivers = new Map<HarnessKind, CliDriver>()
-  drivers.set('agy', createAgyDriver(options.agy))
-  drivers.set('pi', createPiDriver(options.pi))
-  return drivers
-}
+export {
+  buildCodexArgs,
+  CodexDriver,
+  createCodexDriver,
+  formatCodexPrompt,
+  type CodexDriverOptions,
+} from '@/adapters/codex'
 
-export interface ProbedDriverAvailability {
-  readonly kind: HarnessKind
-  readonly result: CliAvailabilityResult
-}
+export {
+  buildShellEnv,
+  createShellDriver,
+  expandShellArgs,
+  ShellDriver,
+  type ExpandedShellArgs,
+  type ShellDriverOptions,
+  type ShellTemplateVariables,
+} from '@/adapters/shell'
 
-export async function probeAvailableDrivers(
-  drivers: Iterable<CliDriver>,
-): Promise<ProbedDriverAvailability[]> {
-  const list = [...drivers]
-  return Promise.all(
-    list.map(async (driver) => ({
-      kind: driver.kind,
-      result: await driver.checkAvailable(),
-    })),
-  )
-}
+export {
+  ALL_HARNESS_KINDS,
+  AUTO_DETECT_HARNESS_KINDS,
+  buildAutoDetectedProfiles,
+  createDefaultDrivers,
+  createDriverRegistry,
+  probeAvailableDrivers,
+  type DefaultDriversOptions,
+  type DetectAvailableOptions,
+  type DriverRegistry,
+  type DriverRegistryOptions,
+  type ProbedDriverAvailability,
+} from '@/adapters/registry'
