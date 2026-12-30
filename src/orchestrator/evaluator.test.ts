@@ -1,0 +1,209 @@
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import {
+  AsyncEventQueue,
+  type AgentSessionHandle,
+  type AgentTurnEvent,
+  type CliDriver,
+  type HarnessKind,
+} from '@/adapters/driver'
+import type { ResolvedRunConfig } from '@/config/loader'
+import { ProposalEvaluator } from '@/orchestrator/evaluator'
+import { MessageRouter } from '@/orchestrator/router'
+import { ConcurrencySemaphore } from '@/orchestrator/semaphore'
+import { OrchestratorError, type OrchestratorEvent } from '@/orchestrator/types'
+import { SwarmWatchdog } from '@/orchestrator/watchdog'
+import { SprawlStore } from '@/store/index'
+import { detectWorkspace } from '@/workspace/detect'
+import { createWorkspaceManager } from '@/workspace/manager'
+
+const tempDirs: string[] = []
+const openStores: SprawlStore[] = []
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix))
+  tempDirs.push(dir)
+  return dir
+}
+
+const CONFIG: ResolvedRunConfig = {
+  branchFactor: 2,
+  maxDepth: 2,
+  maxAgents: 10,
+  maxConcurrent: 2,
+  verifyMode: 'pass-fail',
+  direction: 'max',
+  sandbox: false,
+  headless: false,
+  profiles: {
+    agy: { name: 'agy', harness: 'agy' },
+    pi: { name: 'pi', harness: 'pi' },
+  },
+  pool: {
+    source: 'config',
+    profiles: [
+      { name: 'agy', harness: 'agy' },
+      { name: 'pi', harness: 'pi' },
+    ],
+    allProfiles: {
+      agy: { name: 'agy', harness: 'agy' },
+      pi: { name: 'pi', harness: 'pi' },
+    },
+  },
+  sources: {},
+}
+
+function makeCriticDriver(kind: HarnessKind, verdictJson: string): CliDriver {
+  return {
+    kind,
+    async checkAvailable() {
+      return { available: true }
+    },
+    async start(): Promise<AgentSessionHandle> {
+      const q = new AsyncEventQueue<AgentTurnEvent>()
+      q.push({ type: 'text', text: verdictJson })
+      q.push({ type: 'turn_complete' })
+      q.close()
+      return {
+        pid: undefined,
+        sessionId: undefined,
+        async sendTurn() {},
+        events: () => q,
+        async stop() {
+          q.close()
+        },
+      }
+    },
+  }
+}
+
+afterEach(() => {
+  while (openStores.length > 0) {
+    openStores.pop()?.close()
+  }
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()
+    if (dir !== undefined) {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }
+})
+
+describe('ProposalEvaluator', () => {
+  it('opens Human Gate on Critic approval and handles steer, expand, and accept transitions', async () => {
+    const root = makeTempDir('sprawl-eval-')
+    const detection = await detectWorkspace(root)
+    const wm = createWorkspaceManager({ runId: 'eval-1', detection })
+    await wm.init()
+
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    const { run, channels } = store.createRun({
+      id: 'eval-1',
+      prompt: 'Design resilient scheduler',
+      mode: 'non-repo',
+      rootPath: root,
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 10,
+      maxConcurrent: 2,
+    })
+
+    const ws = await wm.createRootWorkspace('a1')
+    const a1 = store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Lock-free queue',
+      angle: 'Concurrency',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'sleeping',
+      workspacePath: ws.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    const sem = new ConcurrencySemaphore(2)
+    const wakes: string[] = []
+    const router = new MessageRouter({
+      store,
+      runId: run.id,
+      onWakeAgent: (req) => wakes.push(req.agentId),
+    })
+    const wd = new SwarmWatchdog({ store, runId: run.id, startedAtMs: 0 })
+    const events: OrchestratorEvent[] = []
+    const winners: string[] = []
+
+    const criticJson = JSON.stringify({
+      verdict: 'approved',
+      critique: 'Solid design with verified invariants',
+      issues: [],
+      strengths: ['Clear isolation'],
+      confidence: 0.9,
+    })
+
+    const evaluator = new ProposalEvaluator({
+      runId: run.id,
+      store,
+      workspaceManager: wm,
+      drivers: new Map<HarnessKind, CliDriver>([
+        ['agy', makeCriticDriver('agy', criticJson)],
+        ['pi', makeCriticDriver('pi', criticJson)],
+      ]),
+      config: CONFIG,
+      semaphore: sem,
+      router,
+      watchdog: wd,
+      signal: new AbortController().signal,
+      autoApproveHumanGate: false,
+      callbacks: {
+        emit: (ev) => events.push(ev),
+        getMcpEndpointUrl: () => '',
+        isRunActive: () => true,
+        onScheduleWake: (id) => wakes.push(id),
+        onRequestQuiescenceCheck: () => {},
+        onImmediateWinner: async (params) => {
+          winners.push(params.proposalId)
+        },
+      },
+    })
+
+    // Proposal 1 -> Critic approves -> Human Gate opens -> Steer
+    const p1 = store.createProposal({ runId: run.id, agentId: a1.id, summary: 'Draft v1' })
+    evaluator.triggerEvaluation(p1)
+    await evaluator.waitForAll()
+
+    expect(sem.isPaused).toBe(true)
+    expect(store.getRun(run.id)?.status).toBe('paused_human')
+    expect(evaluator.getPendingHumanGate()?.proposal.id).toBe(p1.id)
+
+    await expect(evaluator.acceptHumanGate('wrong-id')).rejects.toThrow(OrchestratorError)
+    await evaluator.steerHumanGate(p1.id, 'Add backpressure bounds')
+    expect(sem.isPaused).toBe(false)
+    expect(store.getRun(run.id)?.status).toBe('running')
+    expect(store.getProposal(p1.id)?.humanDecision).toBe('steered')
+    expect(wakes).toContain(a1.id)
+
+    // Proposal 2 -> Critic approves -> Human Gate opens -> Expand
+    const p2 = store.createProposal({ runId: run.id, agentId: a1.id, summary: 'Draft v2' })
+    evaluator.triggerEvaluation(p2)
+    await evaluator.waitForAll()
+
+    const expandTarget = evaluator.prepareHumanGateExpansion(p2.id)
+    expect(expandTarget).toBe(a1.id)
+    expect(store.getProposal(p2.id)?.humanDecision).toBe('expanded')
+    expect(sem.isPaused).toBe(false)
+
+    // Proposal 3 -> Critic approves -> Human Gate opens -> Accept
+    const p3 = store.createProposal({ runId: run.id, agentId: a1.id, summary: 'Draft v3' })
+    evaluator.triggerEvaluation(p3)
+    await evaluator.waitForAll()
+
+    await evaluator.acceptHumanGate(p3.id)
+    expect(store.getProposal(p3.id)?.humanDecision).toBe('accepted')
+    expect(winners).toEqual([p3.id])
+  })
+})

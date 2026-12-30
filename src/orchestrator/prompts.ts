@@ -1,0 +1,474 @@
+import { isRecord } from '@/adapters/driver'
+import type { HarnessProfile } from '@/config/schema'
+import { validateSpawnDiversity } from '@/mcp/diversity'
+import type { SpawnChildSpec } from '@/mcp/types'
+import type { AgentRecord, ChannelRecord, MessageRecord, RunRecord } from '@/store/types'
+import type { RootHypothesisSpec, StallReason } from '@/orchestrator/types'
+
+interface DiverseLensTemplate {
+  readonly hypothesis: string
+  readonly angle: string
+}
+
+const ROOT_LENS_TEMPLATES: readonly DiverseLensTemplate[] = [
+  {
+    hypothesis: 'Direct root-cause diagnosis and targeted minimal implementation',
+    angle: 'First-principles debugging and surgical minimal diff',
+  },
+  {
+    hypothesis: 'Structural redesign using cleaner abstractions and invariants',
+    angle: 'Architectural refactoring for correctness and maintainability',
+  },
+  {
+    hypothesis: 'Algorithmic efficiency and data-flow bottleneck elimination',
+    angle: 'Profiling-driven performance and complexity optimization',
+  },
+  {
+    hypothesis: 'Edge-case hardening and adversarial verification first',
+    angle: 'Failure-mode analysis, boundary conditions, and invariant testing',
+  },
+  {
+    hypothesis: 'Alternative decomposition decoupling state and side effects',
+    angle: 'Functional isolation and deterministic state-machine modeling',
+  },
+  {
+    hypothesis: 'Incremental prototyping with fast empirical validation loops',
+    angle: 'Experimental benchmark-first exploration and rapid falsification',
+  },
+]
+
+const SUBPROBLEM_LENS_TEMPLATES: readonly DiverseLensTemplate[] = [
+  {
+    hypothesis: 'Isolate core failure mechanism through minimal reproducible harness',
+    angle: 'Empirical fault localization and controlled ablation experiments',
+  },
+  {
+    hypothesis: 'Replace fragile heuristics with formal mathematical or protocol invariants',
+    angle: 'Formal specification and deterministic boundary enforcement',
+  },
+  {
+    hypothesis: 'Invert data representation to eliminate coordination or throughput overhead',
+    angle: 'Memory layout, indexing, and representation restructuring',
+  },
+  {
+    hypothesis:
+      'Synthesize partial breakthroughs across sibling findings while pruning regressions',
+    angle: 'Cross-branch integration and regression elimination',
+  },
+  {
+    hypothesis: 'Explore unorthodox external interface or pipeline decomposition',
+    angle: 'Alternative system boundary and contrarian design exploration',
+  },
+  {
+    hypothesis: 'Stress-test concurrency, recovery, and adversarial input surfaces',
+    angle: 'Chaos engineering, race-condition auditing, and defensive guards',
+  },
+]
+
+function shortPromptSummary(prompt: string, maxChars = 120): string {
+  const collapsed = prompt.replace(/\s+/g, ' ').trim()
+  if (collapsed.length <= maxChars) {
+    return collapsed
+  }
+  return `${collapsed.slice(0, maxChars - 3)}...`
+}
+
+/**
+ * Generates `branchFactor` distinct initial root hypotheses/angles distributed across the harness pool.
+ */
+export function buildRootCohortSpecs(
+  prompt: string,
+  branchFactor: number,
+  pool: readonly HarnessProfile[],
+  customSpecs?: readonly RootHypothesisSpec[],
+): readonly RootHypothesisSpec[] {
+  if (customSpecs !== undefined && customSpecs.length > 0) {
+    return customSpecs
+  }
+
+  const specs: RootHypothesisSpec[] = []
+  for (let i = 0; i < branchFactor; i += 1) {
+    const template = ROOT_LENS_TEMPLATES[i % ROOT_LENS_TEMPLATES.length]
+    const profile = pool.length > 0 ? pool[i % pool.length] : undefined
+    const cycleSuffix = i >= ROOT_LENS_TEMPLATES.length ? ` (variant ${String(i + 1)})` : ''
+    const hypothesis = template
+      ? `${template.hypothesis}${cycleSuffix}`
+      : `Independent exploration track ${String(i + 1)} for ${shortPromptSummary(prompt, 60)}`
+    const angle = template
+      ? `${template.angle}${cycleSuffix}`
+      : `Distinct methodology track ${String(i + 1)}`
+
+    specs.push({
+      hypothesis,
+      angle,
+      ...(profile !== undefined ? { profile: profile.name } : {}),
+    })
+  }
+  return specs
+}
+
+export function buildWorkerSystemPrompt(params: {
+  readonly run: RunRecord
+  readonly agent: AgentRecord
+  readonly parent: AgentRecord | null
+  readonly sharedDir: string
+}): string {
+  const { run, agent, parent, sharedDir } = params
+  const remainingDepth = Math.max(0, run.maxDepth - agent.depth)
+  const modeGuidance =
+    run.mode === 'repo'
+      ? `You are working inside an isolated git worktree at \`${agent.workspacePath}\` (base commit \`${run.baseCommit ?? 'HEAD'}\`). Do not touch any parent directory outside your worktree.`
+      : `You are working inside an isolated sandbox directory at \`${agent.workspacePath}\`. You can exchange durable files with other branches via the shared directory \`${sharedDir}\` (also linked at \`.sprawl-shared/\`).`
+
+  const verifyGuidance =
+    run.verifyCmd !== null
+      ? run.verifyMode === 'numeric'
+        ? `An objective numeric verifier (\`${run.verifyCmd}\`, direction: \`${run.verifyDirection ?? 'max'}\`${run.targetScore !== null ? `, target score: ${String(run.targetScore)}` : ''}) evaluates every \`propose_solution\`. Aim to beat the current best score.`
+        : `An objective pass/fail verifier (\`${run.verifyCmd}\`) evaluates every \`propose_solution\`. Passing (exit code 0) solves the run immediately.`
+      : `Open-ended mode: every \`propose_solution\` is audited by an independent Adversarial Critic before advancing to human review. Back up claims with concrete evidence, tests, or artifacts.`
+
+  const parentSection =
+    parent !== null
+      ? `You were spawned by parent agent \`${parent.id}\` (depth ${String(parent.depth)}) to investigate a specialized sub-angle.`
+      : `You are a root cohort worker (depth 0).`
+
+  return [
+    `You are agent \`${agent.id}\` (profile: \`${agent.profileName}\`, depth ${String(agent.depth)}/${String(run.maxDepth)}) inside a recursive **sprawl** swarm (run \`${run.id}\`).`,
+    '',
+    '## Assignment',
+    `- **Hypothesis:** ${agent.hypothesis}`,
+    `- **Angle:** ${agent.angle}`,
+    `- **Lineage:** ${parentSection}`,
+    '',
+    '## Environment & Isolation',
+    modeGuidance,
+    verifyGuidance,
+    '',
+    '## Coordination Tools (MCP & `sprawl-ctl` CLI fallback)',
+    'Use your sprawl MCP tools (or equivalent `sprawl-ctl` commands in shell) to coordinate:',
+    '- `post_message({ channel, body })` — Share breakthroughs to `"findings"`, disproved paths to `"dead-ends"`, cohort updates to `"scoped"`, or guidance to spawned children via `"children"`.',
+    '- `read_messages({ channel?, unread_only?, limit? })` — Pull unread peer messages across subscribed channels.',
+    `- \`spawn_children({ children })\` — If stuck or a problem splits cleanly, spawn exactly ${String(run.branchFactor)} children with genuinely distinct \`hypothesis\` and \`angle\` fields (remaining depth budget: ${String(remainingDepth)}). Spawning transitions you to sleeping coordinator mode until children report back.`,
+    '- `prune_branch({ child_agent_id, reason })` — As a parent coordinator, prune dead-end child subtrees and log why to `#dead-ends`.',
+    '- `propose_solution({ summary, artifacts? })` — Submit a verified or evidence-backed solution from your workspace.',
+    '',
+    'Stay concrete, share verified discoveries to `#findings`, log failed approaches to `#dead-ends` so siblings do not repeat them, and never fabricate verification results.',
+  ].join('\n')
+}
+
+export function buildWorkerInitialPrompt(params: {
+  readonly run: RunRecord
+  readonly agent: AgentRecord
+  readonly parent: AgentRecord | null
+  readonly findings: readonly MessageRecord[]
+  readonly deadEnds: readonly MessageRecord[]
+  readonly resumed: boolean
+}): string {
+  const { run, agent, parent, findings, deadEnds, resumed } = params
+  const lines: string[] = [
+    resumed
+      ? `# Resumed Task (Run ${run.id} · Agent ${agent.id})`
+      : `# Problem Statement (Run ${run.id} · Agent ${agent.id})`,
+    '',
+    run.prompt.trim(),
+    '',
+    '## Your Track',
+    `- **Hypothesis:** ${agent.hypothesis}`,
+    `- **Angle:** ${agent.angle}`,
+  ]
+
+  if (parent !== null) {
+    lines.push(
+      `- **Parent Branch:** \`${parent.id}\` — ${parent.hypothesis} (${parent.angle})`,
+      '- Your workspace starts from a snapshot of your parent branch.',
+    )
+  }
+
+  if (findings.length > 0) {
+    lines.push('', '## Recent `#findings`')
+    for (const msg of findings.slice(-8)) {
+      lines.push(`- [${msg.senderLabel}] ${msg.body.trim()}`)
+    }
+  }
+
+  if (deadEnds.length > 0) {
+    lines.push('', '## Known `#dead-ends` (Avoid Repeating)')
+    for (const msg of deadEnds.slice(-8)) {
+      lines.push(`- [${msg.senderLabel}] ${msg.body.trim()}`)
+    }
+  }
+
+  lines.push(
+    '',
+    resumed
+      ? 'This run was resumed after an interruption. Inspect your current workspace state, check unread messages, and continue making progress toward a solution.'
+      : 'Begin investigating your assigned hypothesis and angle. Post significant discoveries to `#findings`, dead ends to `#dead-ends`, spawn diverse children if blocked, or call `propose_solution` when ready.',
+  )
+
+  return lines.join('\n')
+}
+
+export function formatUnreadMessagesDigest(params: {
+  readonly agent: AgentRecord
+  readonly messages: readonly MessageRecord[]
+  readonly channelsById: ReadonlyMap<string, ChannelRecord>
+  readonly directPrompts?: readonly string[]
+}): string {
+  const { agent, messages, channelsById, directPrompts = [] } = params
+  const sections: string[] = [`# Swarm Update for \`${agent.id}\``]
+
+  if (directPrompts.length > 0) {
+    sections.push('', '## Orchestrator Notifications')
+    for (const prompt of directPrompts) {
+      sections.push('', prompt.trim())
+    }
+  }
+
+  if (messages.length > 0) {
+    sections.push('', `## Unread Board Messages (${String(messages.length)})`)
+    for (const message of messages) {
+      const channel = channelsById.get(message.channelId)
+      const channelName = channel?.name ?? message.channelId
+      sections.push(
+        `- **[${channelName}] ${message.senderLabel}** (#${String(message.id)}): ${message.body.trim()}`,
+      )
+    }
+  }
+
+  sections.push(
+    '',
+    'Review these updates and take your next action (iterate, steer/prune children, share `#findings`/`#dead-ends`, `spawn_children`, or `propose_solution`).',
+  )
+
+  return sections.join('\n')
+}
+
+export function formatParentStallAlert(params: {
+  readonly child: AgentRecord
+  readonly reason: StallReason
+  readonly detail: string
+}): string {
+  return [
+    `Child branch \`${params.child.id}\` has stalled (${params.reason}).`,
+    `- Hypothesis: ${params.child.hypothesis}`,
+    `- Angle: ${params.child.angle}`,
+    `- Detail: ${params.detail}`,
+    'As parent coordinator, decide whether to steer the child via `post_message({ channel: "children", ... })`, call `prune_branch` to cut losses and record `#dead-ends`, synthesize child findings into `propose_solution`, or spawn a fresh exploration cohort if budget allows.',
+  ].join('\n')
+}
+
+export function formatParentChildCompletionAlert(params: {
+  readonly child: AgentRecord
+  readonly status: AgentRecord['status']
+  readonly detail: string
+}): string {
+  return [
+    `Child branch \`${params.child.id}\` transitioned to \`${params.status}\`.`,
+    `- Hypothesis: ${params.child.hypothesis}`,
+    `- Detail: ${params.detail}`,
+    'Review any `#findings` or proposals from your children and decide whether to steer remaining siblings, synthesize into `propose_solution`, prune dead ends, or expand further.',
+  ].join('\n')
+}
+
+export function buildSynthesizerPrompt(params: {
+  readonly run: RunRecord
+  readonly parent: AgentRecord
+  readonly existingChildren: readonly AgentRecord[]
+  readonly findings: readonly MessageRecord[]
+  readonly deadEnds: readonly MessageRecord[]
+}): string {
+  const { run, parent, existingChildren, findings, deadEnds } = params
+  const lines: string[] = [
+    `Generate exactly ${String(run.branchFactor)} genuinely distinct child exploration specs for agent \`${parent.id}\` (depth ${String(parent.depth)} -> ${String(parent.depth + 1)}).`,
+    '',
+    `Problem: ${run.prompt.trim()}`,
+    `Parent Hypothesis: ${parent.hypothesis}`,
+    `Parent Angle: ${parent.angle}`,
+  ]
+
+  if (existingChildren.length > 0) {
+    lines.push('', 'Existing children (must NOT overlap with these):')
+    for (const child of existingChildren) {
+      lines.push(`- ${child.id}: ${child.hypothesis} | ${child.angle}`)
+    }
+  }
+
+  if (findings.length > 0) {
+    lines.push('', 'Current #findings:')
+    for (const msg of findings.slice(-6)) {
+      lines.push(`- [${msg.senderLabel}] ${msg.body.trim()}`)
+    }
+  }
+
+  if (deadEnds.length > 0) {
+    lines.push('', 'Known #dead-ends:')
+    for (const msg of deadEnds.slice(-6)) {
+      lines.push(`- [${msg.senderLabel}] ${msg.body.trim()}`)
+    }
+  }
+
+  lines.push(
+    '',
+    `Respond with ONLY a JSON array of ${String(run.branchFactor)} objects: [{"hypothesis": "...", "angle": "..."}].`,
+    'Every child must have a distinct hypothesis and a distinct angle (low token overlap with siblings, parent, and existing children).',
+  )
+
+  return lines.join('\n')
+}
+
+/**
+ * Attempts to parse a synthesizer response into `SpawnChildSpec[]`.
+ */
+export function parseSynthesizerChildren(rawText: string): readonly SpawnChildSpec[] | null {
+  const trimmed = rawText.trim()
+  if (trimmed.length === 0) {
+    return null
+  }
+
+  const candidates: string[] = [trimmed]
+  const fencedMatch = /```(?:json)?\s*([\s\S]*?)```/i.exec(trimmed)
+  if (fencedMatch?.[1]) {
+    candidates.unshift(fencedMatch[1].trim())
+  }
+  const arrayStart = trimmed.indexOf('[')
+  const arrayEnd = trimmed.lastIndexOf(']')
+  if (arrayStart !== -1 && arrayEnd > arrayStart) {
+    candidates.push(trimmed.slice(arrayStart, arrayEnd + 1))
+  }
+
+  for (const candidate of candidates) {
+    try {
+      const parsed: unknown = JSON.parse(candidate)
+      const list: unknown[] | null = Array.isArray(parsed)
+        ? parsed
+        : isRecord(parsed) && Array.isArray(parsed['children'])
+          ? parsed['children']
+          : null
+
+      if (list === null || list.length === 0) {
+        continue
+      }
+
+      const specs: SpawnChildSpec[] = []
+      let valid = true
+      for (const item of list) {
+        if (!isRecord(item)) {
+          valid = false
+          break
+        }
+        const hypothesis = typeof item['hypothesis'] === 'string' ? item['hypothesis'].trim() : ''
+        const angle = typeof item['angle'] === 'string' ? item['angle'].trim() : ''
+        const profile =
+          typeof item['profile'] === 'string' && item['profile'].trim().length > 0
+            ? item['profile'].trim()
+            : undefined
+        if (hypothesis.length === 0 || angle.length === 0) {
+          valid = false
+          break
+        }
+        specs.push({
+          hypothesis,
+          angle,
+          ...(profile !== undefined ? { profile } : {}),
+        })
+      }
+
+      if (valid && specs.length > 0) {
+        return specs
+      }
+    } catch {
+      // Try next candidate substring
+    }
+  }
+
+  return null
+}
+
+const FALLBACK_DOMAINS = [
+  'mercury',
+  'basalt',
+  'quartz',
+  'cobalt',
+  'amber',
+  'obsidian',
+  'titanium',
+  'granite',
+  'zircon',
+  'nickel',
+  'copper',
+  'silver',
+] as const
+
+const FALLBACK_METHODS = [
+  'differential telemetry tracing',
+  'algebraic invariant rewriting',
+  'contrarian interface decomposition',
+  'adversarial fuzz verification',
+  'cache-coherent layout redesign',
+  'deterministic replay bisection',
+  'symbolic constraint elimination',
+  'incremental shadow validation',
+  'lock-free pipeline staging',
+  'zero-copy serialization framing',
+  'strict schema boundary hardening',
+  'causal dependency inversion',
+] as const
+
+/**
+ * Produces deterministic `N` diverse children guaranteed to satisfy `validateSpawnDiversity`
+ * even if a synthesizer turn fails or returns near-duplicate specs.
+ */
+export function buildFallbackDiverseChildren(params: {
+  readonly run: Pick<RunRecord, 'branchFactor' | 'maxDepth' | 'maxAgents'>
+  readonly parent: Pick<AgentRecord, 'id' | 'depth' | 'hypothesis' | 'angle'>
+  readonly totalAgentsInRun: number
+  readonly existingChildren: readonly Pick<AgentRecord, 'id' | 'hypothesis' | 'angle'>[]
+  readonly attemptOffset?: number
+}): readonly SpawnChildSpec[] {
+  const { run, parent, totalAgentsInRun, existingChildren } = params
+  const baseOffset = (params.attemptOffset ?? 0) + existingChildren.length
+
+  for (let pass = 0; pass < 6; pass += 1) {
+    const specs: SpawnChildSpec[] = []
+    for (let i = 0; i < run.branchFactor; i += 1) {
+      const idx = baseOffset + pass * run.branchFactor + i
+      const template = SUBPROBLEM_LENS_TEMPLATES[idx % SUBPROBLEM_LENS_TEMPLATES.length]
+      const domainTag = FALLBACK_DOMAINS[idx % FALLBACK_DOMAINS.length] ?? `track${String(idx)}`
+      const methodTag =
+        FALLBACK_METHODS[(idx * 5 + pass) % FALLBACK_METHODS.length] ?? `method${String(idx)}`
+
+      const hypothesis =
+        pass === 0 && template !== undefined
+          ? `${template.hypothesis} [${domainTag} branch ${String(idx + 1)}]`
+          : `Investigate ${domainTag} sub-hypothesis ${String(idx + 1)} under depth ${String(parent.depth + 1)}`
+      const angle =
+        pass === 0 && template !== undefined
+          ? `${template.angle} via ${methodTag}`
+          : `Execute ${methodTag} perspective ${String(idx + 1)}`
+
+      specs.push({ hypothesis, angle })
+    }
+
+    const validation = validateSpawnDiversity({
+      run,
+      parent,
+      totalAgentsInRun,
+      existingChildren,
+      children: specs,
+    })
+    if (validation.ok) {
+      return specs
+    }
+  }
+
+  // Final guaranteed-unique fallback with distinct disjoint vocabularies per slot
+  return Array.from({ length: run.branchFactor }, (_, i) => {
+    const seq = baseOffset + i + 1
+    const domainTag = FALLBACK_DOMAINS[(seq * 3) % FALLBACK_DOMAINS.length] ?? `d${String(seq)}`
+    const methodTag = FALLBACK_METHODS[(seq * 7) % FALLBACK_METHODS.length] ?? `m${String(seq)}`
+    return {
+      hypothesis: `Hypothesis ${domainTag} track${String(seq)} depth${String(parent.depth + 1)}`,
+      angle: `Strategy ${methodTag} lens${String(seq)}`,
+    }
+  })
+}

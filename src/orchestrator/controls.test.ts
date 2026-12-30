@@ -1,0 +1,251 @@
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import type { CliDriver, HarnessKind } from '@/adapters/driver'
+import type { ResolvedRunConfig } from '@/config/loader'
+import { SprawlToolService } from '@/mcp/tool-service'
+import {
+  buildOrchestratorSnapshot,
+  cancelRemainingNonTerminalAgents,
+  evaluateSwarmQuiescence,
+  expandBranch,
+  pruneBranchManually,
+  steerRun,
+} from '@/orchestrator/controls'
+import { MessageRouter } from '@/orchestrator/router'
+import { ConcurrencySemaphore } from '@/orchestrator/semaphore'
+import { OrchestratorError, type OrchestratorEvent } from '@/orchestrator/types'
+import { SwarmWatchdog } from '@/orchestrator/watchdog'
+import { SprawlStore } from '@/store/index'
+import { detectWorkspace } from '@/workspace/detect'
+import { createWorkspaceManager } from '@/workspace/manager'
+
+const tempDirs: string[] = []
+const openStores: SprawlStore[] = []
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix))
+  tempDirs.push(dir)
+  return dir
+}
+
+const BASE_CONFIG: ResolvedRunConfig = {
+  branchFactor: 2,
+  maxDepth: 2,
+  maxAgents: 6,
+  maxConcurrent: 2,
+  verifyMode: 'pass-fail',
+  direction: 'max',
+  sandbox: false,
+  headless: true,
+  profiles: {
+    agy: { name: 'agy', harness: 'agy' },
+    pi: { name: 'pi', harness: 'pi' },
+  },
+  pool: {
+    source: 'config',
+    profiles: [
+      { name: 'agy', harness: 'agy' },
+      { name: 'pi', harness: 'pi' },
+    ],
+    allProfiles: {
+      agy: { name: 'agy', harness: 'agy' },
+      pi: { name: 'pi', harness: 'pi' },
+    },
+  },
+  sources: {},
+}
+
+afterEach(() => {
+  while (openStores.length > 0) {
+    openStores.pop()?.close()
+  }
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()
+    if (dir !== undefined) {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }
+})
+
+describe('orchestrator/controls', () => {
+  it('supports snapshot, global/agent steering, manual expand with cap checks, manual prune, and cancellation', async () => {
+    const root = makeTempDir('sprawl-ctrl-')
+    const detection = await detectWorkspace(root)
+    const wm = createWorkspaceManager({ runId: 'ctrl-1', detection })
+    await wm.init()
+
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    const { run, channels } = store.createRun({
+      id: 'ctrl-1',
+      prompt: 'Solve puzzle',
+      mode: 'non-repo',
+      rootPath: root,
+      branchFactor: 2,
+      maxDepth: 1,
+      maxAgents: 4,
+      maxConcurrent: 2,
+    })
+    const ws1 = await wm.createRootWorkspace('a1')
+    const a1 = store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Root track alpha',
+      angle: 'Analytical modeling',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'sleeping',
+      workspacePath: ws1.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    const woken: string[] = []
+    const events: OrchestratorEvent[] = []
+    const sem = new ConcurrencySemaphore(2)
+    const router = new MessageRouter({
+      store,
+      runId: run.id,
+      onWakeAgent: (req) => woken.push(req.agentId),
+    })
+    const wd = new SwarmWatchdog({ store, runId: run.id, startedAtMs: 0, nowMs: () => 500 })
+
+    // Steering global & agent wakes sleeping agent
+    steerRun({
+      runId: run.id,
+      store,
+      router,
+      watchdog: wd,
+      target: { scope: 'global' },
+      message: 'Focus on memory usage',
+      emit: (ev) => events.push(ev),
+      scheduleWake: (id) => woken.push(id),
+    })
+    expect(woken).toContain('a1')
+
+    expect(() =>
+      steerRun({
+        runId: run.id,
+        store,
+        router,
+        watchdog: wd,
+        target: { scope: 'global' },
+        message: '   ',
+        emit: () => {},
+        scheduleWake: () => {},
+      }),
+    ).toThrow(OrchestratorError)
+
+    // Snapshot reflects counts
+    const snap = buildOrchestratorSnapshot({
+      runId: run.id,
+      store,
+      semaphore: sem,
+      startedAtMs: 100,
+      nowMs: () => 600,
+      pendingHumanGate: null,
+      mcpBaseUrl: 'http://127.0.0.1:1234',
+    })
+    expect(snap.totalAgents).toBe(1)
+    expect(snap.elapsedMs).toBe(500)
+
+    // Manual expand spawns 2 diverse children
+    const toolService = new SprawlToolService({
+      store,
+      harnessPool: [
+        { name: 'agy', harness: 'agy', model: null },
+        { name: 'pi', harness: 'pi', model: null },
+      ],
+      callbacks: {
+        createChildWorkspace: async (req) => {
+          const childWs = await wm.createChildWorkspace(req.parent.id, req.childId)
+          return childWs.path
+        },
+      },
+    })
+
+    const spawned = await expandBranch({
+      runId: run.id,
+      store,
+      workspaceManager: wm,
+      drivers: new Map<HarnessKind, CliDriver>(),
+      config: BASE_CONFIG,
+      semaphore: sem,
+      scheduledAgents: new Set<string>(),
+      toolService,
+      agentId: a1.id,
+      source: 'manual',
+      signal: new AbortController().signal,
+      emit: (ev) => events.push(ev),
+      emitCapReached: () => {},
+    })
+    expect(spawned.children).toHaveLength(2)
+
+    // Expanding a depth-1 child violates maxDepth=1
+    await expect(
+      expandBranch({
+        runId: run.id,
+        store,
+        workspaceManager: wm,
+        drivers: new Map<HarnessKind, CliDriver>(),
+        config: BASE_CONFIG,
+        semaphore: sem,
+        scheduledAgents: new Set<string>(),
+        toolService,
+        agentId: spawned.children[0]!.id,
+        source: 'manual',
+        signal: new AbortController().signal,
+        emit: () => {},
+        emitCapReached: () => {},
+      }),
+    ).rejects.toThrow(OrchestratorError)
+
+    // Manual prune prunes child, logs to #dead-ends, and notifies parent
+    const terminated: string[] = []
+    const pruned = await pruneBranchManually({
+      runId: run.id,
+      store,
+      router,
+      agentId: spawned.children[0]!.id,
+      reason: 'dead end in manual check',
+      emit: (ev) => events.push(ev),
+      terminateAndCleanup: async (ids) => {
+        terminated.push(...ids)
+      },
+      requestQuiescenceCheck: () => {},
+    })
+    expect(pruned).toHaveLength(1)
+    expect(terminated).toEqual([spawned.children[0]!.id])
+    expect(store.getAgent(spawned.children[0]!.id)?.status).toBe('pruned')
+
+    // Quiescence wakes parent when all children finish
+    store.transitionAgentStatus(spawned.children[1]!.id, 'running')
+    store.transitionAgentStatus(spawned.children[1]!.id, 'completed')
+    const wakesFromQuiescence: string[] = []
+    await evaluateSwarmQuiescence({
+      runId: run.id,
+      store,
+      router,
+      watchdog: wd,
+      notifiedAllChildrenDoneParents: new Set<string>(),
+      scheduleLaunch: () => {},
+      scheduleWake: (id) => wakesFromQuiescence.push(id),
+      handleWatchdogStall: async () => {},
+      markBranchExhausted: () => {},
+      requestQuiescenceCheck: () => {},
+      finalizeOnExhaustion: async () => {},
+    })
+    expect(wakesFromQuiescence).toContain(a1.id)
+
+    // Cancel remaining non-terminal agents
+    cancelRemainingNonTerminalAgents({
+      runId: run.id,
+      store,
+      emit: (ev) => events.push(ev),
+    })
+    expect(store.getAgent(a1.id)?.status).toBe('cancelled')
+  })
+})
