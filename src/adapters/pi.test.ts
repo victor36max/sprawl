@@ -99,7 +99,7 @@ describe('pi helpers & argument builder', () => {
     expect(sanitizePiSessionId('---')).toBe('sprawl-session')
   })
 
-  it('builds verified --mode rpc args for default autonomous and sandbox modes', () => {
+  it('builds verified --mode rpc args for default autonomous, ephemeral MCP, and sandbox modes', () => {
     const defaultArgs = buildPiArgs(
       createBaseOptions('/tmp/ws', { sandbox: false }),
       {
@@ -113,6 +113,7 @@ describe('pi helpers & argument builder', () => {
         sessionDir: '/tmp/run/pi-sessions/agent-1',
         sessionId: 'agent-1',
         systemPromptPath: '/tmp/eph/system-prompt.md',
+        mcpExtensionPath: '/tmp/eph/sprawl-mcp-extension.mjs',
       },
     )
 
@@ -125,6 +126,10 @@ describe('pi helpers & argument builder', () => {
       'agent-1',
       '--append-system-prompt',
       '/tmp/eph/system-prompt.md',
+      '--extension',
+      'builtin:mcp',
+      '--extension',
+      '/tmp/eph/sprawl-mcp-extension.mjs',
       '--model',
       'openai-codex/gpt-6.2-astra',
       '--thinking',
@@ -132,6 +137,21 @@ describe('pi helpers & argument builder', () => {
       '--approve',
       '--no-extensions',
     ])
+
+    const noMcpArgs = buildPiArgs(
+      createBaseOptions('/tmp/ws', { sandbox: false }),
+      {
+        name: 'pi-nomcp',
+        harness: 'pi',
+        extraArgs: ['--no-mcp'],
+      },
+      {
+        sessionDir: '/tmp/run/pi-sessions/agent-1',
+        sessionId: 'agent-1',
+        mcpExtensionPath: '/tmp/eph/sprawl-mcp-extension.mjs',
+      },
+    )
+    expect(noMcpArgs).not.toContain('--extension')
 
     const sandboxArgs = buildPiArgs(
       createBaseOptions('/tmp/ws', { sandbox: true }),
@@ -143,8 +163,12 @@ describe('pi helpers & argument builder', () => {
       {
         sessionDir: '/tmp/run/pi-sessions/agent-1',
         sessionId: 'agent-1',
+        mcpExtensionPath: '/tmp/eph/sprawl-mcp-extension.mjs',
       },
     )
+    expect(sandboxArgs).toContain('--extension')
+    expect(sandboxArgs).toContain('/tmp/eph/sprawl-mcp-extension.mjs')
+    expect(sandboxArgs).not.toContain('builtin:mcp')
     expect(sandboxArgs).toContain('--thinking')
     expect(sandboxArgs).toContain('medium')
     expect(sandboxArgs).toContain('--no-approve')
@@ -152,7 +176,7 @@ describe('pi helpers & argument builder', () => {
     expect(sandboxArgs).not.toContain('--sandbox')
   })
 
-  it('isolates sessionDir inside runDir and never mutates ~/.pi', async () => {
+  it('isolates sessionDir and ephemeral MCP extension inside runDir without mutating ~/.pi', async () => {
     const root = await makeTempDir('sprawl-pi-paths-')
     const ws = path.join(root, 'ws')
     const runDir = path.join(root, 'run')
@@ -166,6 +190,12 @@ describe('pi helpers & argument builder', () => {
     expect(await readFile(paths.systemPromptPath ?? '', 'utf8')).toContain(
       'Use sprawl-ctl to share findings.',
     )
+    expect(paths.mcpExtensionPath).toBe(path.join(paths.ephemeralDir, 'sprawl-mcp-extension.mjs'))
+    const extSource = await readFile(paths.mcpExtensionPath ?? '', 'utf8')
+    expect(extSource).toContain("pi.registerMcpServer('sprawl'")
+    expect(extSource).toContain('http://127.0.0.1:4888/mcp')
+    expect(extSource).toContain("exposure: 'direct'")
+    await expect(access(path.join(ws, '.pi'))).rejects.toThrow()
   })
 })
 
@@ -419,7 +449,7 @@ process.stdin.on('end', () => process.exit(0))
     }
   })
 
-  it('reports RPC command errors, provider stopReason errors, extension errors, malformed JSON, and crash exits', async () => {
+  it('reports RPC command errors, retry/compaction failures, provider stopReason errors, extension errors, malformed JSON, and crash exits', async () => {
     const dir = await makeTempDir('sprawl-pi-err-')
     const fakePi = await createFakeScript(
       dir,
@@ -428,6 +458,8 @@ process.stdin.on('end', () => process.exit(0))
 process.stdout.write('{broken json\\n')
 process.stdout.write(JSON.stringify({ id: 'p1', type: 'response', command: 'prompt', success: false, error: 'Model not found' }) + '\\n')
 process.stdout.write(JSON.stringify({ type: 'extension_error', extensionPath: '/ext.ts', event: 'tool_call', error: 'ext boom' }) + '\\n')
+process.stdout.write(JSON.stringify({ type: 'auto_retry_end', success: false, attempt: 3, finalError: '529 overloaded after retries' }) + '\\n')
+process.stdout.write(JSON.stringify({ type: 'compaction_end', reason: 'overflow', aborted: false, willRetry: false, errorMessage: 'compaction failed' }) + '\\n')
 process.stdout.write(JSON.stringify({
   type: 'message_end',
   message: {
@@ -457,6 +489,8 @@ process.exit(9)
       'error',
       'error',
       'error',
+      'error',
+      'error',
       'text',
       'error',
       'usage',
@@ -466,10 +500,12 @@ process.exit(9)
     ])
     expect(events[1]).toMatchObject({ type: 'error', text: 'Model not found' })
     expect(events[2]).toMatchObject({ type: 'error', text: 'ext boom' })
-    expect(events[3]).toMatchObject({ type: 'text', text: 'partial fallback' })
-    expect(events[4]).toMatchObject({ type: 'error', text: '403 upstream blocked' })
-    expect(events[7]).toMatchObject({ type: 'error', text: 'unhandled pi crash', exitCode: 9 })
-    expect(events[8]).toEqual({ type: 'exit', exitCode: 9 })
+    expect(events[3]).toMatchObject({ type: 'error', text: '529 overloaded after retries' })
+    expect(events[4]).toMatchObject({ type: 'error', text: 'compaction failed' })
+    expect(events[5]).toMatchObject({ type: 'text', text: 'partial fallback' })
+    expect(events[6]).toMatchObject({ type: 'error', text: '403 upstream blocked' })
+    expect(events[9]).toMatchObject({ type: 'error', text: 'unhandled pi crash', exitCode: 9 })
+    expect(events[10]).toEqual({ type: 'exit', exitCode: 9 })
   })
 
   it('tears down stubborn process groups cleanly via stop() with zero orphan leaks', async () => {

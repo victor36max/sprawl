@@ -45,12 +45,13 @@ export function buildCodexArgs(
 ): string[] {
   const args: string[] = ['exec']
 
-  // `--sandbox` and `--full-auto` are `exec`-level options (not `global = true` in clap),
-  // so they must appear before the `resume <session-id>` subcommand.
+  // `--sandbox` is an `exec`-level option (not `global = true` in clap), so it must appear
+  // before the `resume <session-id>` subcommand. `--dangerously-bypass-approvals-and-sandbox`
+  // replaces the removed `--full-auto` flag for autonomous non-sandboxed execution.
   if (options.sandbox) {
-    args.push('--sandbox', 'workspace-write')
+    args.push('--sandbox', 'workspace-write', '-c', 'approval_policy="never"')
   } else {
-    args.push('--full-auto')
+    args.push('--dangerously-bypass-approvals-and-sandbox')
   }
 
   if (resumeSessionId !== undefined && resumeSessionId.length > 0) {
@@ -65,7 +66,7 @@ export function buildCodexArgs(
 
   const effort = profile.effort ?? profile.thinking
   if (effort !== undefined && effort.length > 0) {
-    args.push('-c', `model_reasoning_effort=${JSON.stringify(effort)}`)
+    args.push('--effort', effort)
   }
 
   if (options.mcpEndpointUrl.length > 0) {
@@ -311,7 +312,10 @@ function handleCodexRecord(
       let toolOutput: string | undefined
       if (itemType === 'command_execution') {
         const exitCode = readFiniteNumber(item['exit_code'])
-        isError = item['status'] === 'failed' || (exitCode !== undefined && exitCode !== 0)
+        isError =
+          item['status'] === 'failed' ||
+          item['status'] === 'declined' ||
+          (exitCode !== undefined && exitCode !== 0)
         toolOutput = stringifyOutput(item['aggregated_output'] ?? item['output'])
       } else if (itemType === 'mcp_tool_call') {
         isError =

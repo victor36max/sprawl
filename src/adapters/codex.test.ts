@@ -88,7 +88,7 @@ afterEach(async () => {
 })
 
 describe('codex argument & prompt builders', () => {
-  it('builds initial exec --json args with --full-auto, model, reasoning effort, and inline MCP config', () => {
+  it('builds initial exec --json args with --dangerously-bypass-approvals-and-sandbox, model, --effort, and inline MCP config', () => {
     const profile: HarnessProfile = {
       name: 'codex-high',
       harness: 'codex',
@@ -102,15 +102,16 @@ describe('codex argument & prompt builders', () => {
       profile,
     )
 
+    expect(args).not.toContain('--full-auto')
     expect(args).toEqual([
       'exec',
-      '--full-auto',
+      '--dangerously-bypass-approvals-and-sandbox',
       '--json',
       '--skip-git-repo-check',
       '--model',
       'gpt-5.3-codex',
-      '-c',
-      'model_reasoning_effort="high"',
+      '--effort',
+      'high',
       '-c',
       'mcp_servers.sprawl.url="http://127.0.0.1:4777/mcp"',
       '--color',
@@ -119,7 +120,7 @@ describe('codex argument & prompt builders', () => {
     ])
   })
 
-  it('places exec-level --sandbox / --full-auto flags before resume <session-id> --json', () => {
+  it('places exec-level --sandbox and approval_policy override before resume <session-id> --json', () => {
     const sandboxArgs = buildCodexArgs(
       { mcpEndpointUrl: '', sandbox: true },
       { name: 'codex-sandbox', harness: 'codex' },
@@ -130,6 +131,8 @@ describe('codex argument & prompt builders', () => {
       'exec',
       '--sandbox',
       'workspace-write',
+      '-c',
+      'approval_policy="never"',
       'resume',
       '019e45eb-cb03-7123-bb36-3efc21390f32',
       '--json',
@@ -137,24 +140,25 @@ describe('codex argument & prompt builders', () => {
       '-',
     ])
     expect(sandboxArgs).not.toContain('--full-auto')
+    expect(sandboxArgs).not.toContain('--dangerously-bypass-approvals-and-sandbox')
     expect(sandboxArgs.indexOf('--sandbox')).toBeLessThan(sandboxArgs.indexOf('resume'))
 
-    const fullAutoArgs = buildCodexArgs(
+    const autonomousArgs = buildCodexArgs(
       { mcpEndpointUrl: '', sandbox: false },
       { name: 'codex-auto', harness: 'codex' },
       '019e45eb-cb03-7123-bb36-3efc21390f32',
     )
 
-    expect(fullAutoArgs).toEqual([
+    expect(autonomousArgs).toEqual([
       'exec',
-      '--full-auto',
+      '--dangerously-bypass-approvals-and-sandbox',
       'resume',
       '019e45eb-cb03-7123-bb36-3efc21390f32',
       '--json',
       '--skip-git-repo-check',
       '-',
     ])
-    expect(fullAutoArgs.indexOf('--full-auto')).toBeLessThan(fullAutoArgs.indexOf('resume'))
+    expect(autonomousArgs).not.toContain('--full-auto')
   })
 
   it('prepends system prompt only for fresh turns', () => {
@@ -220,12 +224,16 @@ process.stdin.on('end', () => {
   fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify(record) + '\\n')
 
   const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n')
+  if (args.includes('--full-auto')) {
+    process.stderr.write("error: unexpected argument '--full-auto' found\\n")
+    process.exit(2)
+  }
   const resumeIdx = args.indexOf('resume')
   const isResume = args[0] === 'exec' && resumeIdx > 0
   if (isResume) {
     const afterResume = args.slice(resumeIdx + 1)
-    if (afterResume.includes('--sandbox') || afterResume.includes('--full-auto')) {
-      process.stderr.write("error: unexpected argument after 'resume' subcommand\\n")
+    if (afterResume.includes('--sandbox')) {
+      process.stderr.write("error: unexpected argument '--sandbox' after 'resume' subcommand\\n")
       process.exit(2)
     }
   }
@@ -267,7 +275,13 @@ process.stdin.on('end', () => {
     })
     send({
       type: 'turn.completed',
-      usage: { input_tokens: 3400, cached_input_tokens: 1000, output_tokens: 180 },
+      usage: {
+        input_tokens: 3400,
+        cached_input_tokens: 1000,
+        cache_write_input_tokens: 0,
+        output_tokens: 180,
+        reasoning_output_tokens: 40,
+      },
     })
   } else {
     send({ type: 'thread.started', thread_id: resumeId })
@@ -387,7 +401,7 @@ process.stdin.on('end', () => {
     })
     expect(isRecord(inv1) && inv1['args']).toEqual([
       'exec',
-      '--full-auto',
+      '--dangerously-bypass-approvals-and-sandbox',
       '--json',
       '--skip-git-repo-check',
       '--model',
@@ -402,7 +416,7 @@ process.stdin.on('end', () => {
     })
     expect(isRecord(inv2) && inv2['args']).toEqual([
       'exec',
-      '--full-auto',
+      '--dangerously-bypass-approvals-and-sandbox',
       'resume',
       'thread-codex-900',
       '--json',
@@ -437,6 +451,8 @@ process.stdin.on('end', () => {
       'exec',
       '--sandbox',
       'workspace-write',
+      '-c',
+      'approval_policy="never"',
       'resume',
       'thread-codex-900',
       '--json',
@@ -487,6 +503,10 @@ process.stdin.on('end', () => {
     item: { id: 'cmd_fail', type: 'command_execution', command: 'false', exit_code: 1, status: 'failed', aggregated_output: 'command failed' },
   }) + '\\n')
   process.stdout.write(JSON.stringify({
+    type: 'item.completed',
+    item: { id: 'cmd_declined', type: 'command_execution', command: 'rm -rf /', exit_code: null, status: 'declined', aggregated_output: 'declined by policy' },
+  }) + '\\n')
+  process.stdout.write(JSON.stringify({
     type: 'turn.failed',
     error: { message: 'context window exceeded' },
   }) + '\\n')
@@ -507,6 +527,8 @@ process.stdin.on('end', () => {
       'error',
       'tool_call',
       'tool_result',
+      'tool_call',
+      'tool_result',
       'error',
       'turn_complete',
       'error',
@@ -519,13 +541,19 @@ process.stdin.on('end', () => {
       toolOutput: 'command failed',
       isError: true,
     })
-    expect(events[4]?.text).toBe('context window exceeded')
-    expect(events[6]).toMatchObject({
+    expect(events[5]).toMatchObject({
+      type: 'tool_result',
+      toolCallId: 'cmd_declined',
+      toolOutput: 'declined by policy',
+      isError: true,
+    })
+    expect(events[6]?.text).toBe('context window exceeded')
+    expect(events[8]).toMatchObject({
       type: 'error',
       text: 'codex fatal stderr',
       exitCode: 4,
     })
-    expect(events[7]).toEqual({ type: 'exit', exitCode: 4 })
+    expect(events[9]).toEqual({ type: 'exit', exitCode: 4 })
   })
 
   it('kills stubborn process groups cleanly via stop() with zero orphan leaks', async () => {

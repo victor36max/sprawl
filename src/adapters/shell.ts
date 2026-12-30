@@ -79,6 +79,10 @@ export function buildShellEnv(
   if (profile.model !== undefined && profile.model.length > 0) {
     env['SPRAWL_MODEL'] = profile.model
   }
+  const effort = profile.effort ?? profile.thinking
+  if (effort !== undefined && effort.length > 0) {
+    env['SPRAWL_EFFORT'] = effort
+  }
   return env
 }
 

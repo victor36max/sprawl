@@ -93,7 +93,7 @@ afterEach(async () => {
 })
 
 describe('claude argument & ephemeral config builders', () => {
-  it('builds stream-json flags with --dangerously-skip-permissions in autonomous mode', () => {
+  it('builds stream-json flags with --strict-mcp-config, --effort, --append-system-prompt-file, and --dangerously-skip-permissions', () => {
     const options = createBaseOptions('/tmp/ws', {
       sandbox: false,
       resumeSessionId: 'sess-prev-42',
@@ -102,11 +102,13 @@ describe('claude argument & ephemeral config builders', () => {
       name: 'claude-sonnet',
       harness: 'claude',
       model: 'claude-sonnet-4-6',
+      effort: 'high',
       extraArgs: ['--include-partial-messages'],
     }
 
     const args = buildClaudeArgs(options, profile, {
       mcpConfigPath: '/tmp/eph/mcp-config.json',
+      systemPromptPath: '/tmp/eph/system-prompt.md',
     })
 
     expect(args).toEqual([
@@ -116,14 +118,18 @@ describe('claude argument & ephemeral config builders', () => {
       '--output-format',
       'stream-json',
       '--verbose',
+      '--disable-slash-commands',
       '--mcp-config',
       '/tmp/eph/mcp-config.json',
-      '--append-system-prompt',
-      'Coordinate via sprawl MCP tools.',
+      '--strict-mcp-config',
+      '--append-system-prompt-file',
+      '/tmp/eph/system-prompt.md',
       '--resume',
       'sess-prev-42',
       '--model',
       'claude-sonnet-4-6',
+      '--effort',
+      'high',
       '--dangerously-skip-permissions',
       '--include-partial-messages',
     ])
@@ -151,6 +157,7 @@ describe('claude argument & ephemeral config builders', () => {
       '--output-format',
       'stream-json',
       '--verbose',
+      '--disable-slash-commands',
       '--settings',
       '/tmp/eph/settings.json',
       '--permission-mode',
@@ -159,10 +166,12 @@ describe('claude argument & ephemeral config builders', () => {
     expect(args).not.toContain('--dangerously-skip-permissions')
     expect(args).not.toContain('dontAsk')
     expect(args).not.toContain('--mcp-config')
+    expect(args).not.toContain('--strict-mcp-config')
     expect(args).not.toContain('--append-system-prompt')
+    expect(args).not.toContain('--append-system-prompt-file')
   })
 
-  it('writes ephemeral MCP config outside ~/.claude and workspacePath without settings when sandbox is false', async () => {
+  it('writes ephemeral MCP config and system prompt file outside ~/.claude and workspacePath without settings when sandbox is false', async () => {
     const root = await makeTempDir('sprawl-claude-cfg-')
     const workspace = path.join(root, 'workspace')
     const runDir = path.join(root, 'run')
@@ -172,6 +181,7 @@ describe('claude argument & ephemeral config builders', () => {
     expect(paths.ownedByDriver).toBe(true)
     expect(paths.ephemeralDir.startsWith(path.join(runDir, 'ephemeral'))).toBe(true)
     expect(paths.mcpConfigPath).toBe(path.join(paths.ephemeralDir, 'mcp-config.json'))
+    expect(paths.systemPromptPath).toBe(path.join(paths.ephemeralDir, 'system-prompt.md'))
     expect(paths.settingsPath).toBeUndefined()
 
     const mcpConfig: unknown = JSON.parse(await readFile(paths.mcpConfigPath ?? '', 'utf8'))
@@ -183,12 +193,15 @@ describe('claude argument & ephemeral config builders', () => {
         },
       },
     })
+    expect(await readFile(paths.systemPromptPath ?? '', 'utf8')).toContain(
+      'Coordinate via sprawl MCP tools.',
+    )
 
     await expect(access(path.join(workspace, '.mcp.json'))).rejects.toThrow()
     await expect(access(path.join(workspace, '.claude'))).rejects.toThrow()
   })
 
-  it('writes ephemeral sandbox settings.json inside ephemeralDir when sandbox is true', async () => {
+  it('writes ephemeral sandbox settings.json with allowUnsandboxedCommands:false inside ephemeralDir when sandbox is true', async () => {
     const root = await makeTempDir('sprawl-claude-sandbox-cfg-')
     const workspace = path.join(root, 'workspace')
     const runDir = path.join(root, 'run')
@@ -203,20 +216,22 @@ describe('claude argument & ephemeral config builders', () => {
       sandbox: {
         enabled: true,
         autoAllowBashIfSandboxed: true,
+        allowUnsandboxedCommands: false,
       },
       permissions: {
         defaultMode: 'acceptEdits',
-        allow: ['Read', 'Edit', 'Write', 'MultiEdit', 'Glob', 'Grep', 'mcp__sprawl__*'],
+        allow: ['Read', 'Edit', 'Write', 'Glob', 'Grep', 'mcp__sprawl__*'],
       },
     })
 
     await expect(access(path.join(workspace, '.claude'))).rejects.toThrow()
   })
 
-  it('formats user turn payload using stream-json user message schema', () => {
+  it('formats user turn payload using official SDKUserMessage stream-json envelope', () => {
     expect(buildClaudeUserMessage('hello claude')).toEqual({
       type: 'user',
       message: { role: 'user', content: 'hello claude' },
+      parent_tool_use_id: null,
     })
   })
 })
@@ -358,16 +373,31 @@ process.stdin.on('data', (chunk) => {
         total_cost_usd: 0.0085,
       })
     } else if (turn === 2) {
-      // Turn without stream_event deltas emits text from result fallback.
+      // Streaming-input sessions report per-turn usage and cumulative total_cost_usd (0.0085 -> 0.0125).
       send({
         type: 'result',
         subtype: 'success',
         is_error: false,
         session_id: sessionId,
         result: 'Turn 2 reply: ' + msg.message.content,
-        total_input_tokens: 800,
-        total_output_tokens: 30,
-        cost_usd: 0.004,
+        usage: { input_tokens: 800, output_tokens: 30 },
+        total_cost_usd: 0.0125,
+      })
+    } else if (turn === 3) {
+      // Simulate conversation_reset (/clear) resetting cumulative total_cost_usd back to a fresh counter.
+      send({
+        type: 'system',
+        subtype: 'conversation_reset',
+        session_id: sessionId,
+      })
+      send({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        session_id: sessionId,
+        result: 'Post-reset reply',
+        usage: { input_tokens: 300, output_tokens: 15 },
+        total_cost_usd: 0.002,
       })
     }
   }
@@ -429,12 +459,15 @@ process.stdin.on('end', () => process.exit(0))
     const turn2Events = await collectUntil(iterator, (event) => event.type === 'turn_complete')
     expect(turn2Events.map((e) => e.type)).toEqual(['text', 'usage', 'turn_complete'])
     expect(turn2Events[0]?.text).toBe('Turn 2 reply: Now check tests.')
-    expect(turn2Events[1]).toMatchObject({
-      type: 'usage',
-      tokensIn: 800,
-      tokensOut: 30,
-      costUsd: 0.004,
-    })
+    expect(turn2Events[1]?.type).toBe('usage')
+    expect(turn2Events[1]?.tokensIn).toBe(800)
+    expect(turn2Events[1]?.tokensOut).toBe(30)
+    // Cumulative total_cost_usd delta: 0.0125 - 0.0085 = 0.004
+    expect(turn2Events[1]?.costUsd).toBeCloseTo(0.004, 8)
+
+    await handle.sendTurn('Fresh after reset.')
+    const turn3Events = await collectUntil(iterator, (event) => event.type === 'turn_complete')
+    expect(turn3Events[1]?.costUsd).toBeCloseTo(0.002, 8)
 
     await handle.stop()
     const exitEvents = await collectUntil(iterator, (event) => event.type === 'exit')
@@ -455,8 +488,21 @@ process.stdin.on('end', () => process.exit(0))
         },
       },
       received: [
-        { type: 'user', message: { role: 'user', content: 'Inspect the parser.' } },
-        { type: 'user', message: { role: 'user', content: 'Now check tests.' } },
+        {
+          type: 'user',
+          message: { role: 'user', content: 'Inspect the parser.' },
+          parent_tool_use_id: null,
+        },
+        {
+          type: 'user',
+          message: { role: 'user', content: 'Now check tests.' },
+          parent_tool_use_id: null,
+        },
+        {
+          type: 'user',
+          message: { role: 'user', content: 'Fresh after reset.' },
+          parent_tool_use_id: null,
+        },
       ],
     })
     expect(isRecord(captured)).toBe(true)
@@ -476,7 +522,11 @@ process.stdout.write(JSON.stringify({
   type: 'system',
   subtype: 'init',
   session_id: 'claude-err-1',
-  mcp_server_errors: [{ name: 'sprawl', error: 'connection refused' }],
+  mcp_servers: [
+    { name: 'healthy', status: 'connected' },
+    { name: 'sprawl', status: 'failed' },
+  ],
+  mcp_server_errors: [{ name: 'bad-cfg', type: 'invalid_config', message: 'connection refused' }],
 }) + '\\n')
 process.stdout.write(JSON.stringify({
   type: 'assistant',
@@ -524,6 +574,7 @@ process.exit(12)
       'session',
       'error',
       'error',
+      'error',
       'tool_call',
       'tool_result',
       'error',
@@ -532,21 +583,23 @@ process.exit(12)
       'exit',
     ])
     expect(events[2]?.text).toContain('connection refused')
-    expect(events[3]?.text).toBe('rate_limit')
-    expect(events[5]).toMatchObject({
+    expect(events[3]?.text).toContain('failed')
+    expect(events[3]?.text).toContain('sprawl')
+    expect(events[4]?.text).toBe('rate_limit')
+    expect(events[6]).toMatchObject({
       type: 'tool_result',
       toolCallId: 'tu-2',
       toolName: 'Read',
       toolOutput: 'permission denied',
       isError: true,
     })
-    expect(events[6]?.text).toBe('Exceeded max turns')
-    expect(events[8]).toMatchObject({
+    expect(events[7]?.text).toBe('Exceeded max turns')
+    expect(events[9]).toMatchObject({
       type: 'error',
       text: 'claude fatal error',
       exitCode: 12,
     })
-    expect(events[9]).toEqual({ type: 'exit', exitCode: 12 })
+    expect(events[10]).toEqual({ type: 'exit', exitCode: 12 })
   })
 
   it('kills stubborn process groups cleanly via stop() with zero orphan leaks', async () => {
@@ -652,10 +705,11 @@ process.stdin.on('end', () => process.exit(0))
         sandbox: {
           enabled: true,
           autoAllowBashIfSandboxed: true,
+          allowUnsandboxedCommands: false,
         },
         permissions: {
           defaultMode: 'acceptEdits',
-          allow: ['Read', 'Edit', 'Write', 'MultiEdit', 'Glob', 'Grep', 'mcp__sprawl__*'],
+          allow: ['Read', 'Edit', 'Write', 'Glob', 'Grep', 'mcp__sprawl__*'],
         },
       },
       mcpConfig: {
