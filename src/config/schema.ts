@@ -124,6 +124,7 @@ export type ConfigErrorCode =
   | 'NO_HARNESS_AVAILABLE'
   | 'INVALID_OPTIONS'
   | 'READ_ERROR'
+  | 'WRITE_ERROR'
 
 export class ConfigError extends Error {
   readonly code: ConfigErrorCode

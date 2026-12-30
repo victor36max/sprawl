@@ -1,9 +1,11 @@
 import { realpathSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import packageJson from '../package.json' with { type: 'json' }
+import { executeLauncherCommand, type ExecuteLauncherOptions } from '@/cli/launcher'
 import {
   CliParseError,
   formatCommandHelp,
+  isBareCliInvocation,
   parseCliArgs,
   type CliCommandName,
   type ParsedCtlCommand,
@@ -12,7 +14,7 @@ import {
   type ParsedRunCommand,
   type ParsedStatusCommand,
 } from '@/cli/parser'
-import { executeResumeCommand, executeRunCommand, type ExecuteCliRunOptions } from '@/cli/runner'
+import { executeResumeCommand, executeRunCommand } from '@/cli/runner'
 import { handleInspectCommand, handleStatusCommand } from '@/cli/status-inspect'
 import {
   ConfigError,
@@ -37,6 +39,7 @@ export interface CliIo {
 }
 
 export interface CliCommandHandlers {
+  readonly launcher?: () => CliResult | Promise<CliResult>
   readonly run?: (
     command: ParsedRunCommand,
     config: ResolvedRunConfig,
@@ -51,7 +54,7 @@ export interface CliCommandHandlers {
 }
 
 export interface RunCliOptions
-  extends Omit<LoadRunConfigOptions, 'cli' | 'deferVerifyValidation'>, ExecuteCliRunOptions {
+  extends Omit<LoadRunConfigOptions, 'cli' | 'deferVerifyValidation'>, ExecuteLauncherOptions {
   readonly handlers?: CliCommandHandlers
 }
 
@@ -112,12 +115,21 @@ export async function runCli(
   }
 
   switch (parsed.kind) {
-    case 'help':
+    case 'help': {
+      const isInteractive =
+        options.isInteractiveTty ??
+        (options.terminal !== undefined ? true : process.stdin.isTTY && process.stdout.isTTY)
+      if (isBareCliInvocation(argv) && isInteractive) {
+        return options.handlers?.launcher
+          ? options.handlers.launcher()
+          : executeLauncherCommand(options)
+      }
       return {
         exitCode: 0,
         stdout: `${formatHelp(parsed.command)}\n`,
         stderr: '',
       }
+    }
 
     case 'version':
       return {
@@ -177,8 +189,16 @@ export async function main(
 ): Promise<number> {
   const stdout = io.stdout ?? process.stdout
   const stderr = io.stderr ?? process.stderr
+  const inferredInteractiveTty =
+    options.isInteractiveTty ??
+    (options.terminal !== undefined
+      ? true
+      : io.stdout !== undefined
+        ? false
+        : process.stdin.isTTY && process.stdout.isTTY)
   const result = await runCli(argv, {
     ...options,
+    isInteractiveTty: inferredInteractiveTty,
     io: { stdout, stderr },
   })
 

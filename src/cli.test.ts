@@ -28,10 +28,28 @@ describe('sprawl CLI', () => {
 
     expect(await runCli(['--help'])).toEqual(expected)
     expect(await runCli(['-h'])).toEqual(expected)
-    expect(await runCli([])).toEqual(expected)
+    expect(await runCli([], { isInteractiveTty: false })).toEqual(expected)
+    expect(await runCli(['--headless'], { isInteractiveTty: true })).toEqual(expected)
     expect(expected.stdout).toContain('Usage:')
     expect(expected.stdout).toContain('sprawl run')
     expect(expected.stdout).toContain('sprawl ctl')
+
+    // Bare sprawl in interactive TTY launches the TUI Launcher instead of printing help
+    let launcherCalled = 0
+    const ttyResult = await runCli([], {
+      isInteractiveTty: true,
+      handlers: {
+        launcher() {
+          launcherCalled += 1
+          return { exitCode: 0, stdout: 'launcher-opened\n', stderr: '' }
+        },
+      },
+    })
+    expect(launcherCalled).toBe(1)
+    expect(ttyResult).toEqual({ exitCode: 0, stdout: 'launcher-opened\n', stderr: '' })
+
+    // Explicit --help still prints help even in interactive TTY
+    expect(await runCli(['--help'], { isInteractiveTty: true })).toEqual(expected)
 
     const runHelp = await runCli(['run', '--help'])
     expect(runHelp.exitCode).toBe(0)

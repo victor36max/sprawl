@@ -1,0 +1,303 @@
+import {
+  AUTO_DETECT_HARNESSES,
+  DEFAULT_RUN_CONFIG,
+  formatDurationMs,
+  parseDurationMs,
+  profileToConfigInput,
+  type AutoDetectHarnessKind,
+  type CliConfigOverrides,
+  type ConfigFile,
+  type ConfigScope,
+  type HarnessProfile,
+  type HarnessProfileInput,
+  type LauncherConfigDraft,
+  type VerifyDirection,
+  type WorkspaceModeOption,
+} from '@/config/index'
+import type { HatchState, RunMode, RunStatus } from './types'
+
+export type LauncherTab = 'new-run' | 'recent-runs'
+
+export type LauncherVerifyMode = 'none' | 'pass-fail' | 'numeric'
+
+export interface LauncherDraftConfig {
+  readonly prompt: string
+  readonly branchFactor: number
+  readonly maxDepth: number
+  readonly maxAgents: number
+  readonly maxConcurrent: number
+  readonly sandbox: boolean
+  readonly workspaceMode: WorkspaceModeOption
+  readonly profiles: Readonly<Record<string, HarnessProfile>>
+  readonly activePool: readonly string[]
+  readonly detectedHarnesses: readonly AutoDetectHarnessKind[]
+  readonly criticProfile?: string
+  readonly verifyMode: LauncherVerifyMode
+  readonly verifyCmd: string
+  readonly direction: VerifyDirection
+  readonly targetScoreRaw: string
+  readonly maxTimeRaw: string
+  readonly maxCostRaw: string
+  readonly saveScope: ConfigScope
+}
+
+export interface RecentRunItem {
+  readonly id: string
+  readonly status: RunStatus
+  readonly mode: RunMode
+  readonly workspaceMode: 'worktree' | 'shared' | 'sandbox'
+  readonly prompt: string
+  readonly totalAgents: number
+  readonly maxAgents: number
+  readonly maxDepthReached: number
+  readonly maxDepth: number
+  readonly bestScore: number | null
+  readonly verifyDirection: VerifyDirection | null
+  readonly updatedAt: string
+  readonly ageLabel: string
+  readonly reportPath: string | null
+}
+
+export type LauncherAction =
+  | {
+      readonly kind: 'launch'
+      readonly prompt: string
+      readonly overrides: CliConfigOverrides
+      readonly configFile: ConfigFile
+      readonly profiles: Readonly<Record<string, HarnessProfile>>
+      readonly criticProfile?: string
+    }
+  | { readonly kind: 'resume'; readonly runId: string }
+  | { readonly kind: 'inspect'; readonly runId: string }
+  | { readonly kind: 'quit' }
+
+export type ValidateLauncherDraftResult =
+  | {
+      readonly ok: true
+      readonly prompt: string
+      readonly overrides: CliConfigOverrides
+      readonly configFile: ConfigFile
+      readonly profiles: Readonly<Record<string, HarnessProfile>>
+      readonly criticProfile?: string
+    }
+  | {
+      readonly ok: false
+      readonly errors: readonly string[]
+    }
+
+export function resolveRunStatusHatch(status: RunStatus): HatchState {
+  switch (status) {
+    case 'paused_human':
+      return 'sleeping'
+    case 'running':
+      return 'running'
+    case 'booting':
+      return 'queued'
+    case 'completed':
+      return 'leading'
+    case 'failed':
+    case 'cancelled':
+    default:
+      return 'conflict'
+  }
+}
+
+export function isResumableRunStatus(status: RunStatus): boolean {
+  return (
+    status === 'running' || status === 'paused_human' || status === 'failed' || status === 'booting'
+  )
+}
+
+export function createLauncherDraft(source: LauncherConfigDraft): LauncherDraftConfig {
+  const { merged } = source
+  const verifyMode: LauncherVerifyMode = merged.verify !== undefined ? merged.verifyMode : 'none'
+
+  return {
+    prompt: '',
+    branchFactor: merged.branchFactor,
+    maxDepth: merged.maxDepth,
+    maxAgents: merged.maxAgents,
+    maxConcurrent: merged.maxConcurrent,
+    sandbox: merged.sandbox,
+    workspaceMode: merged.workspaceMode,
+    profiles: { ...source.availableProfiles },
+    activePool: [...source.activePoolNames],
+    detectedHarnesses: [...source.detectedHarnesses],
+    ...(source.criticProfileName !== undefined ? { criticProfile: source.criticProfileName } : {}),
+    verifyMode,
+    verifyCmd: merged.verify ?? '',
+    direction: merged.direction,
+    targetScoreRaw: merged.targetScore !== undefined ? String(merged.targetScore) : '',
+    maxTimeRaw: merged.maxTimeMs !== undefined ? formatDurationMs(merged.maxTimeMs) : '',
+    maxCostRaw: merged.maxCost !== undefined ? String(merged.maxCost) : '',
+    saveScope: source.defaultScope,
+  }
+}
+
+function isPlainBuiltinProfile(name: string, profile: HarnessProfile): boolean {
+  return (
+    (AUTO_DETECT_HARNESSES as readonly string[]).includes(name) &&
+    profile.harness === name &&
+    profile.command === undefined &&
+    profile.model === undefined &&
+    profile.effort === undefined &&
+    profile.thinking === undefined &&
+    profile.extraArgs === undefined
+  )
+}
+
+export function buildConfigFileFromDraft(draft: LauncherDraftConfig): ConfigFile {
+  const profilesRecord: Record<string, HarnessProfileInput> = {}
+  for (const [name, profile] of Object.entries(draft.profiles)) {
+    if (!isPlainBuiltinProfile(name, profile)) {
+      profilesRecord[name] = profileToConfigInput(profile)
+    }
+  }
+
+  const verifyCmd = draft.verifyCmd.trim()
+  const maxTimeRaw = draft.maxTimeRaw.trim()
+  const maxCostRaw = draft.maxCostRaw.trim().replace(/^\$/, '')
+  const targetScoreRaw = draft.targetScoreRaw.trim()
+
+  const parsedMaxCost = maxCostRaw.length > 0 ? Number(maxCostRaw) : undefined
+  const parsedTargetScore = targetScoreRaw.length > 0 ? Number(targetScoreRaw) : undefined
+
+  const config: ConfigFile = {
+    branchFactor: draft.branchFactor,
+    maxDepth: draft.maxDepth,
+    maxAgents: draft.maxAgents,
+    maxConcurrent: draft.maxConcurrent,
+    workspaceMode: draft.workspaceMode,
+    sandbox: draft.sandbox,
+    ...(draft.activePool.length > 0 ? { defaultPool: [...draft.activePool] } : {}),
+    ...(draft.criticProfile !== undefined && draft.criticProfile.length > 0
+      ? { criticProfile: draft.criticProfile }
+      : {}),
+    ...(Object.keys(profilesRecord).length > 0 ? { profiles: profilesRecord } : {}),
+    ...(maxTimeRaw.length > 0 ? { maxTime: maxTimeRaw } : {}),
+    ...(parsedMaxCost !== undefined && Number.isFinite(parsedMaxCost) && parsedMaxCost > 0
+      ? { maxCost: parsedMaxCost }
+      : {}),
+    ...(draft.verifyMode !== 'none' && verifyCmd.length > 0
+      ? {
+          verify: verifyCmd,
+          verifyMode: draft.verifyMode,
+          ...(draft.verifyMode === 'numeric' ? { direction: draft.direction } : {}),
+          ...(draft.verifyMode === 'numeric' &&
+          parsedTargetScore !== undefined &&
+          Number.isFinite(parsedTargetScore)
+            ? { targetScore: parsedTargetScore }
+            : {}),
+        }
+      : {}),
+  }
+
+  return config
+}
+
+export function validateLauncherDraft(
+  draft: LauncherDraftConfig,
+  options: { readonly requirePrompt: boolean },
+): ValidateLauncherDraftResult {
+  const errors: string[] = []
+  const prompt = draft.prompt.trim()
+
+  if (options.requirePrompt && prompt.length === 0) {
+    errors.push('Problem prompt is required before launching a run.')
+  }
+  if (!Number.isInteger(draft.branchFactor) || draft.branchFactor < 1) {
+    errors.push('Branch factor (-n) must be an integer >= 1.')
+  }
+  if (!Number.isInteger(draft.maxDepth) || draft.maxDepth < 0) {
+    errors.push('Max depth must be an integer >= 0.')
+  }
+  if (!Number.isInteger(draft.maxAgents) || draft.maxAgents < 1) {
+    errors.push('Max agents must be an integer >= 1.')
+  }
+  if (!Number.isInteger(draft.maxConcurrent) || draft.maxConcurrent < 1) {
+    errors.push('Max concurrent must be an integer >= 1.')
+  }
+  if (draft.activePool.length === 0) {
+    errors.push(
+      'Select at least one harness profile (install agy/pi/claude/codex or configure a profile).',
+    )
+  }
+
+  const verifyCmd = draft.verifyCmd.trim()
+  if (draft.verifyMode !== 'none' && verifyCmd.length === 0) {
+    errors.push(`Verify mode "${draft.verifyMode}" requires a non-empty verifier command.`)
+  }
+
+  let targetScore: number | undefined
+  const targetScoreRaw = draft.targetScoreRaw.trim()
+  if (targetScoreRaw.length > 0) {
+    const parsed = Number(targetScoreRaw)
+    if (!Number.isFinite(parsed)) {
+      errors.push(`Invalid target score "${targetScoreRaw}": expected a finite number.`)
+    } else if (draft.verifyMode !== 'numeric' || verifyCmd.length === 0) {
+      errors.push('Target score requires verify mode "numeric" with a verifier command.')
+    } else {
+      targetScore = parsed
+    }
+  }
+
+  let maxTimeMs: number | undefined
+  const maxTimeRaw = draft.maxTimeRaw.trim()
+  if (maxTimeRaw.length > 0) {
+    try {
+      maxTimeMs = parseDurationMs(maxTimeRaw)
+    } catch {
+      errors.push(`Invalid max time "${maxTimeRaw}": expected e.g. 30m, 2h, 90s.`)
+    }
+  }
+
+  let maxCost: number | undefined
+  const maxCostRaw = draft.maxCostRaw.trim().replace(/^\$/, '')
+  if (maxCostRaw.length > 0) {
+    const parsed = Number(maxCostRaw)
+    if (!Number.isFinite(parsed) || parsed <= 0) {
+      errors.push(`Invalid max cost "${draft.maxCostRaw}": expected a positive USD number.`)
+    } else {
+      maxCost = parsed
+    }
+  }
+
+  if (errors.length > 0) {
+    return { ok: false, errors }
+  }
+
+  const overrides: CliConfigOverrides = {
+    branchFactor: draft.branchFactor,
+    maxDepth: draft.maxDepth,
+    maxAgents: draft.maxAgents,
+    maxConcurrent: draft.maxConcurrent,
+    sandbox: draft.sandbox,
+    workspaceMode: draft.workspaceMode,
+    pool: [...draft.activePool],
+    headless: false,
+    ...(maxTimeMs !== undefined ? { maxTimeMs } : {}),
+    ...(maxCost !== undefined ? { maxCost } : {}),
+    ...(draft.verifyMode !== 'none'
+      ? {
+          verify: verifyCmd,
+          verifyMode: draft.verifyMode,
+          direction: draft.direction,
+          ...(targetScore !== undefined ? { targetScore } : {}),
+        }
+      : {
+          verifyMode: DEFAULT_RUN_CONFIG.verifyMode,
+          direction: DEFAULT_RUN_CONFIG.direction,
+        }),
+  }
+
+  const configFile = buildConfigFileFromDraft(draft)
+
+  return {
+    ok: true,
+    prompt,
+    overrides,
+    configFile,
+    profiles: { ...draft.profiles },
+    ...(draft.criticProfile !== undefined ? { criticProfile: draft.criticProfile } : {}),
+  }
+}

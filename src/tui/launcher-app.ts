@@ -1,0 +1,536 @@
+import {
+  type Component,
+  decodePrintableKey,
+  type Focusable,
+  Key,
+  matchesKey,
+  MouseRegion,
+  ProcessTerminal,
+  type Terminal,
+  TuiAltScreen,
+  VStack,
+  visibleWidth,
+} from '@earendil-works/pi-tui'
+import type { ConfigFile, ConfigScope } from '@/config/index'
+import { RunConfiguratorPane } from './launcher-configurator'
+import type {
+  LauncherAction,
+  LauncherDraftConfig,
+  LauncherTab,
+  RecentRunItem,
+} from './launcher-types'
+import { ResumePickerPane } from './resume-picker'
+import { createExposureTheme, type ExposureTheme, type ExposureThemeOptions } from './theme'
+import { resolveViewportBreakpoint, type RunMode } from './types'
+import { VirtualTerminal } from './virtual-terminal'
+
+export interface ExposureLauncherOptions {
+  readonly draft: LauncherDraftConfig
+  readonly recentRuns: readonly RecentRunItem[]
+  readonly workspaceLabel: string
+  readonly workspaceMode: RunMode
+  readonly initialTab?: LauncherTab
+  readonly terminal?: Terminal
+  readonly themeOptions?: ExposureThemeOptions
+  readonly logDirectory?: string
+  readonly onSaveDefaults: (
+    configFile: ConfigFile,
+    scope: ConfigScope,
+  ) => string | void | Promise<string | void>
+  readonly onAction?: (action: LauncherAction) => void
+}
+
+class LauncherTopStripComponent implements Component {
+  private readonly theme: ExposureTheme
+  private readonly workspaceLabel: string
+  private readonly workspaceMode: RunMode
+  private readonly detectedCount: number
+  private cachedWidth: number | undefined
+  private cachedLines: readonly string[] | undefined
+
+  constructor(
+    theme: ExposureTheme,
+    workspaceLabel: string,
+    workspaceMode: RunMode,
+    detectedCount: number,
+  ) {
+    this.theme = theme
+    this.workspaceLabel = workspaceLabel
+    this.workspaceMode = workspaceMode
+    this.detectedCount = detectedCount
+  }
+
+  invalidate(): void {
+    this.cachedWidth = undefined
+    this.cachedLines = undefined
+  }
+
+  render(width: number): readonly string[] {
+    const safeWidth = Math.max(1, Math.floor(width))
+    if (this.cachedLines !== undefined && this.cachedWidth === safeWidth) {
+      return this.cachedLines
+    }
+    const { theme } = this
+    const breakpoint = resolveViewportBreakpoint(safeWidth)
+    const modeLabel = this.workspaceMode === 'repo' ? 'REPO' : 'NON-REPO'
+
+    let line: string
+    if (breakpoint === 'narrow') {
+      const left = `${theme.style('SPRAWL', 'Z10', undefined, { bold: true })} ${theme.style('LAUNCHER', 'Z8')}`
+      const right = `${theme.style(modeLabel, 'Z9')} ${theme.style(`CLIs:${String(this.detectedCount)}`, 'Z10', undefined, { bold: true })}`
+      line = theme.alignLeftRight(left, right, safeWidth, 'Z2')
+    } else if (breakpoint === 'medium') {
+      const left = `${theme.zoneSwatch()} ${theme.style('SPRAWL', 'Z10', undefined, { bold: true })} ${theme.style('·', 'Z6')} ${theme.style('LAUNCHER', 'Z10')}`
+      const right = `${theme.style(modeLabel, 'Z8')}  ${theme.style(`CLIs ${String(this.detectedCount)}`, 'Z10', undefined, { bold: true })}  ${theme.style(this.workspaceLabel, 'Z9')}`
+      line = theme.alignLeftRight(left, right, safeWidth, 'Z2')
+    } else {
+      const left = `${theme.zoneSwatch()}  ${theme.style('SPRAWL', 'Z10', undefined, { bold: true })} ${theme.style('·', 'Z6')} ${theme.style('EXPOSURE RECORD LAUNCHER', 'Z10', undefined, { bold: true })}`
+      const right = `${theme.style('MODE', 'Z8')} ${theme.style(modeLabel, 'Z10', undefined, { bold: true })}   ${theme.style('HARNESSES', 'Z8')} ${theme.style(String(this.detectedCount), 'Z10', undefined, { bold: true })}   ${theme.style(this.workspaceLabel, 'Z9')}`
+      line = theme.alignLeftRight(left, right, safeWidth, 'Z2')
+    }
+
+    this.cachedWidth = safeWidth
+    this.cachedLines = [line]
+    return this.cachedLines
+  }
+}
+
+class LauncherTabBarComponent implements Component {
+  private activeTab: LauncherTab
+  private recentCount: number
+  private readonly theme: ExposureTheme
+  private tabRanges: Array<{
+    readonly tab: LauncherTab
+    readonly start: number
+    readonly end: number
+  }> = []
+  private cachedWidth: number | undefined
+  private cachedLines: readonly string[] | undefined
+
+  constructor(activeTab: LauncherTab, recentCount: number, theme: ExposureTheme) {
+    this.activeTab = activeTab
+    this.recentCount = recentCount
+    this.theme = theme
+  }
+
+  update(activeTab: LauncherTab, recentCount: number): void {
+    if (this.activeTab === activeTab && this.recentCount === recentCount) {
+      return
+    }
+    this.activeTab = activeTab
+    this.recentCount = recentCount
+    this.invalidate()
+  }
+
+  tabAtColumn(col: number): LauncherTab | undefined {
+    for (const range of this.tabRanges) {
+      if (col >= range.start && col < range.end) {
+        return range.tab
+      }
+    }
+    return undefined
+  }
+
+  invalidate(): void {
+    this.cachedWidth = undefined
+    this.cachedLines = undefined
+  }
+
+  render(width: number): readonly string[] {
+    const safeWidth = Math.max(1, Math.floor(width))
+    if (this.cachedLines !== undefined && this.cachedWidth === safeWidth) {
+      return this.cachedLines
+    }
+    const { theme } = this
+    const tabs: Array<{ readonly tab: LauncherTab; readonly label: string }> = [
+      { tab: 'new-run', label: '[1] New Run' },
+      { tab: 'recent-runs', label: `[2] Recent Runs (${String(this.recentCount)})` },
+    ]
+
+    const labelParts: string[] = [' ']
+    const underlineParts: string[] = [' ']
+    this.tabRanges = []
+    let cursor = 1
+
+    for (const entry of tabs) {
+      const active = entry.tab === this.activeTab
+      const cellWidth = visibleWidth(entry.label)
+      this.tabRanges.push({ tab: entry.tab, start: cursor, end: cursor + cellWidth })
+      labelParts.push(
+        active
+          ? theme.style(entry.label, 'Z10', undefined, { bold: true })
+          : theme.style(entry.label, 'Z8'),
+      )
+      underlineParts.push(
+        active
+          ? theme.style('━'.repeat(cellWidth), 'FILTRATION', undefined, { bold: true })
+          : theme.style('─'.repeat(cellWidth), 'Z5'),
+      )
+      labelParts.push('   ')
+      underlineParts.push(theme.style('───', 'Z5'))
+      cursor += cellWidth + 3
+    }
+
+    const row1 = theme.alignLeftRight(
+      labelParts.join(''),
+      safeWidth >= 70 ? theme.style('[Alt+1/2] Switch View ', 'Z7') : '',
+      safeWidth,
+      'Z1',
+    )
+    const remainingRule = Math.max(0, safeWidth - cursor)
+    const row2 = theme.paintLine(
+      `${underlineParts.join('')}${theme.style('─'.repeat(remainingRule), 'Z5')}`,
+      safeWidth,
+      'Z1',
+    )
+
+    this.cachedWidth = safeWidth
+    this.cachedLines = [row1, row2]
+    return this.cachedLines
+  }
+}
+
+class LauncherBottomRailComponent implements Component {
+  private activeTab: LauncherTab
+  private readonly theme: ExposureTheme
+  private cachedWidth: number | undefined
+  private cachedLines: readonly string[] | undefined
+
+  constructor(activeTab: LauncherTab, theme: ExposureTheme) {
+    this.activeTab = activeTab
+    this.theme = theme
+  }
+
+  setActiveTab(tab: LauncherTab): void {
+    if (this.activeTab === tab) {
+      return
+    }
+    this.activeTab = tab
+    this.invalidate()
+  }
+
+  invalidate(): void {
+    this.cachedWidth = undefined
+    this.cachedLines = undefined
+  }
+
+  render(width: number): readonly string[] {
+    const safeWidth = Math.max(1, Math.floor(width))
+    if (this.cachedLines !== undefined && this.cachedWidth === safeWidth) {
+      return this.cachedLines
+    }
+    const { theme } = this
+    const breakpoint = resolveViewportBreakpoint(safeWidth)
+    const sep = theme.style(' · ', 'Z6')
+
+    let left: string
+    if (this.activeTab === 'new-run') {
+      const items =
+        breakpoint === 'narrow'
+          ? [
+              `${theme.hotkey('^R', true)} ${theme.style('Run', 'Z9')}`,
+              `${theme.hotkey('^S', true)} ${theme.style('Save', 'Z9')}`,
+              `${theme.style('Tab', 'Z10', undefined, { bold: true })} ${theme.style('Focus', 'Z8')}`,
+            ]
+          : [
+              `${theme.hotkey('Enter/^R', true)} ${theme.style('Launch Run', 'Z10', undefined, { bold: true })}`,
+              `${theme.hotkey('^S', true)} ${theme.style('Save Defaults', 'Z9')}`,
+              `${theme.style('Tab', 'Z10', undefined, { bold: true })} ${theme.style('Prompt/Config', 'Z8')}`,
+              `${theme.style('Alt+2', 'Z10', undefined, { bold: true })} ${theme.style('Recent Runs', 'Z8')}`,
+            ]
+      left = ` ${items.join(sep)}`
+    } else {
+      const items =
+        breakpoint === 'narrow'
+          ? [
+              `${theme.hotkey('Enter', true)} ${theme.style('Resume', 'Z9')}`,
+              `${theme.hotkey('i', true)} ${theme.style('Inspect', 'Z9')}`,
+              `${theme.style('1', 'Z10', undefined, { bold: true })} ${theme.style('New', 'Z8')}`,
+            ]
+          : [
+              `${theme.style('j/k', 'Z10', undefined, { bold: true })} ${theme.style('Select', 'Z8')}`,
+              `${theme.hotkey('Enter', true)} ${theme.style('Resume', 'Z10', undefined, { bold: true })}`,
+              `${theme.hotkey('i', true)} ${theme.style('Inspect', 'Z9')}`,
+              `${theme.style('1', 'Z10', undefined, { bold: true })} ${theme.style('New Run', 'Z8')}`,
+            ]
+      left = ` ${items.join(sep)}`
+    }
+
+    const right = `${theme.style('^C', 'Z10', undefined, { bold: true })} ${theme.style('Quit', 'Z8')} `
+    const line = theme.alignLeftRight(left, right, safeWidth, 'Z2')
+    this.cachedWidth = safeWidth
+    this.cachedLines = [line]
+    return this.cachedLines
+  }
+}
+
+class LauncherInputRouter implements Component, Focusable {
+  readonly capturesViewportInput = true
+  private isFocused = false
+  private readonly onFocusChange: (focused: boolean) => void
+  private readonly onKey: (data: string) => void
+
+  constructor(onFocusChange: (focused: boolean) => void, onKey: (data: string) => void) {
+    this.onFocusChange = onFocusChange
+    this.onKey = onKey
+  }
+
+  get focused(): boolean {
+    return this.isFocused
+  }
+
+  set focused(value: boolean) {
+    if (this.isFocused === value) {
+      return
+    }
+    this.isFocused = value
+    this.onFocusChange(value)
+  }
+
+  handleInput(data: string): void {
+    this.onKey(data)
+  }
+
+  invalidate(): void {}
+
+  render(_width: number): readonly string[] {
+    return []
+  }
+}
+
+export class ExposureLauncherTui {
+  readonly terminal: Terminal
+  readonly tui: TuiAltScreen
+  readonly theme: ExposureTheme
+  readonly configurator: RunConfiguratorPane
+  readonly resumePicker: ResumePickerPane
+
+  private activeTab: LauncherTab
+  private readonly recentCount: number
+  private readonly topStrip: LauncherTopStripComponent
+  private readonly tabBar: LauncherTabBarComponent
+  private readonly bottomRail: LauncherBottomRailComponent
+  private readonly inputRouter: LauncherInputRouter
+  private readonly layoutRoot: VStack
+  private readonly onAction: ((action: LauncherAction) => void) | undefined
+
+  private removeInputListener: (() => void) | undefined
+  private started = false
+  private resolvedAction: LauncherAction | undefined
+  private pendingResolve: ((action: LauncherAction) => void) | undefined
+
+  constructor(options: ExposureLauncherOptions) {
+    this.terminal = options.terminal ?? new ProcessTerminal()
+    this.theme = createExposureTheme(options.themeOptions)
+    this.activeTab = options.initialTab ?? 'new-run'
+    this.recentCount = options.recentRuns.length
+    this.onAction = options.onAction
+
+    this.tui = new TuiAltScreen(this.terminal, false, options.logDirectory, {
+      mouse: true,
+    })
+
+    this.topStrip = new LauncherTopStripComponent(
+      this.theme,
+      options.workspaceLabel,
+      options.workspaceMode,
+      options.draft.detectedHarnesses.length,
+    )
+    this.tabBar = new LauncherTabBarComponent(this.activeTab, options.recentRuns.length, this.theme)
+    const clickableTabBar = new MouseRegion(this.tabBar, (event) => {
+      if (event.button !== 'left' || event.type !== 'click') {
+        return undefined
+      }
+      const tab = this.tabBar.tabAtColumn(event.x)
+      if (tab) {
+        this.selectTab(tab)
+        return { handled: true, render: true }
+      }
+      return undefined
+    })
+
+    this.configurator = new RunConfiguratorPane(this.tui, options.draft, this.theme, {
+      onLaunch: (payload) => {
+        this.complete({ kind: 'launch', ...payload })
+      },
+      onSaveDefaults: (configFile, scope) => options.onSaveDefaults(configFile, scope),
+      onStateChanged: () => {
+        if (this.started) {
+          this.tui.requestRender()
+        }
+      },
+    })
+
+    this.resumePicker = new ResumePickerPane(options.recentRuns, this.theme, {
+      onResume: (run) => {
+        this.complete({ kind: 'resume', runId: run.id })
+      },
+      onInspect: (run) => {
+        this.complete({ kind: 'inspect', runId: run.id })
+      },
+      onStartNewRun: () => {
+        this.selectTab('new-run')
+      },
+    })
+
+    this.bottomRail = new LauncherBottomRailComponent(this.activeTab, this.theme)
+    this.inputRouter = new LauncherInputRouter(
+      (focused) => {
+        this.configurator.focused = focused && this.activeTab === 'new-run'
+      },
+      (data) => {
+        this.handleInput(data)
+      },
+    )
+
+    const bodyStack = new VStack([
+      {
+        component: this.configurator,
+        basis: 0,
+        grow: 1,
+        minSize: 5,
+        visible: () => this.activeTab === 'new-run',
+      },
+      {
+        component: this.resumePicker,
+        basis: 0,
+        grow: 1,
+        minSize: 5,
+        visible: () => this.activeTab === 'recent-runs',
+      },
+    ])
+
+    this.layoutRoot = new VStack([
+      { component: this.topStrip, basis: 1, minSize: 1, maxSize: 1 },
+      { component: clickableTabBar, basis: 2, minSize: 2, maxSize: 2 },
+      { component: bodyStack, basis: 0, grow: 1, minSize: 5 },
+      { component: this.bottomRail, basis: 1, minSize: 1, maxSize: 1 },
+    ])
+
+    this.tui.addChild(this.inputRouter)
+    this.tui.setLayoutRoot(this.layoutRoot)
+    this.tui.setFocus(this.inputRouter)
+  }
+
+  getActiveTab(): LauncherTab {
+    return this.activeTab
+  }
+
+  selectTab(tab: LauncherTab): void {
+    if (this.activeTab === tab) {
+      return
+    }
+    this.activeTab = tab
+    this.tabBar.update(tab, this.recentCount)
+    this.bottomRail.setActiveTab(tab)
+    this.configurator.focused = this.inputRouter.focused && tab === 'new-run'
+    if (this.started) {
+      this.tui.requestRender()
+    }
+  }
+
+  start(): void {
+    if (this.started) {
+      return
+    }
+    this.started = true
+    this.removeInputListener = this.tui.addInputListener((data) => {
+      if (matchesKey(data, Key.ctrl('c'))) {
+        this.complete({ kind: 'quit' })
+        return { consume: true }
+      }
+      return undefined
+    })
+    this.terminal.setTitle('sprawl · launcher')
+    this.tui.start()
+    this.tui.setFocus(this.inputRouter)
+    this.configurator.focused = this.activeTab === 'new-run'
+    this.tui.renderNow()
+  }
+
+  stop(): void {
+    if (!this.started) {
+      return
+    }
+    this.started = false
+    this.removeInputListener?.()
+    this.removeInputListener = undefined
+    this.tui.stop({ preserveScreen: true })
+  }
+
+  run(): Promise<LauncherAction> {
+    if (this.resolvedAction !== undefined) {
+      return Promise.resolve(this.resolvedAction)
+    }
+    return new Promise<LauncherAction>((resolve) => {
+      this.pendingResolve = resolve
+      this.start()
+    })
+  }
+
+  renderFrame(width: number, height = 34): readonly string[] {
+    const safeWidth = Math.max(1, Math.floor(width))
+    const safeHeight = Math.max(1, Math.floor(height))
+    if (this.started && this.terminal.columns === safeWidth && this.terminal.rows === safeHeight) {
+      this.tui.renderNow()
+      return this.tui.getScreenLines()
+    }
+    const tempTerminal = new VirtualTerminal({ columns: safeWidth, rows: safeHeight })
+    const tempTui = new TuiAltScreen(tempTerminal, false, undefined, { mouse: false })
+    tempTui.setLayoutRoot(this.layoutRoot)
+    tempTui.start()
+    tempTui.renderNow()
+    const lines = tempTui.getScreenLines()
+    tempTui.stop({ preserveScreen: true })
+    return lines
+  }
+
+  private complete(action: LauncherAction): void {
+    if (this.resolvedAction !== undefined) {
+      return
+    }
+    this.resolvedAction = action
+    this.stop()
+    this.onAction?.(action)
+    this.pendingResolve?.(action)
+    this.pendingResolve = undefined
+  }
+
+  private handleInput(data: string): void {
+    if (matchesKey(data, Key.alt('1'))) {
+      this.selectTab('new-run')
+      return
+    }
+    if (matchesKey(data, Key.alt('2'))) {
+      this.selectTab('recent-runs')
+      return
+    }
+
+    const inTextEntry = this.activeTab === 'new-run' && this.configurator.isTextInputActive()
+    if (!inTextEntry) {
+      const printable = decodePrintableKey(data) ?? data
+      if (printable === '1') {
+        this.selectTab('new-run')
+        return
+      }
+      if (printable === '2') {
+        this.selectTab('recent-runs')
+        return
+      }
+      if (printable === 'q') {
+        this.complete({ kind: 'quit' })
+        return
+      }
+    }
+
+    if (this.activeTab === 'new-run') {
+      this.configurator.handleInput(data)
+    } else {
+      this.resumePicker.handleInput(data)
+    }
+
+    if (this.started) {
+      this.tui.requestRender()
+    }
+  }
+}

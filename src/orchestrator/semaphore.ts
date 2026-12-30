@@ -36,7 +36,7 @@ export interface AcquireSlotOptions {
  * - `release(key)` is idempotent so sleep/prune/exit paths never double-free slots.
  */
 export class ConcurrencySemaphore {
-  readonly maxConcurrent: number
+  private currentMaxConcurrent: number
 
   private readonly active = new Set<string>()
   private readonly waiters: WaiterEntry[] = []
@@ -50,7 +50,22 @@ export class ConcurrencySemaphore {
         `maxConcurrent must be an integer >= 1, received: ${String(maxConcurrent)}`,
       )
     }
-    this.maxConcurrent = maxConcurrent
+    this.currentMaxConcurrent = maxConcurrent
+  }
+
+  get maxConcurrent(): number {
+    return this.currentMaxConcurrent
+  }
+
+  setMaxConcurrent(nextMaxConcurrent: number): void {
+    if (!Number.isInteger(nextMaxConcurrent) || nextMaxConcurrent < 1) {
+      throw new OrchestratorError(
+        'INVALID_CONFIG',
+        `maxConcurrent must be an integer >= 1, received: ${String(nextMaxConcurrent)}`,
+      )
+    }
+    this.currentMaxConcurrent = nextMaxConcurrent
+    this.drain()
   }
 
   get activeCount(): number {

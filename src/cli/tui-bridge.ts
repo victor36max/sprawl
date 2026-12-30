@@ -4,6 +4,12 @@ import {
   formatScoreDelta,
   resolveRunVerifyMode,
 } from '@/cli/headless-bridge'
+import {
+  formatDurationMs,
+  saveSprawlConfig,
+  type ConfigFile,
+  type ResolvedRunConfig,
+} from '@/config/index'
 import type {
   HumanGateState,
   OrchestratorEvent,
@@ -27,6 +33,7 @@ import {
   type ExposureState,
   type ExposureThemeOptions,
   type HumanGateProposalView,
+  type LiveSettingsState,
   type PromotionMode,
   type ScorePointView,
   type StreamEntryView,
@@ -54,8 +61,12 @@ export interface TuiBridgeOptions {
     | 'acceptCurrentBest'
     | 'pause'
     | 'cancel'
-  >
+  > &
+    Partial<Pick<SwarmOrchestrator, 'updateGuardrails'>>
   readonly initialRunId: string
+  readonly config?: ResolvedRunConfig
+  readonly cwd?: string
+  readonly homeDir?: string
   readonly terminal?: Terminal
   readonly themeOptions?: ExposureThemeOptions
   readonly writeOutput?: (text: string) => void
@@ -185,6 +196,9 @@ export class TuiOrchestratorBridge {
   readonly app: ExposureRecordTui
   private readonly store: SprawlStore
   private readonly orchestrator: TuiBridgeOptions['orchestrator']
+  private readonly config: ResolvedRunConfig | undefined
+  private readonly cwd: string | undefined
+  private readonly homeDir: string | undefined
   private readonly nowMs: () => number
   private readonly tickIntervalMs: number
   private readonly onActionError: ((action: string, error: unknown) => void) | undefined
@@ -205,6 +219,9 @@ export class TuiOrchestratorBridge {
   constructor(options: TuiBridgeOptions) {
     this.store = options.store
     this.orchestrator = options.orchestrator
+    this.config = options.config
+    this.cwd = options.cwd
+    this.homeDir = options.homeDir
     this.runId = options.initialRunId
     this.nowMs = options.nowMs ?? (() => Date.now())
     this.tickIntervalMs = options.tickIntervalMs ?? DEFAULT_TICK_INTERVAL_MS
@@ -277,6 +294,45 @@ export class TuiOrchestratorBridge {
           } catch (error) {
             this.reportActionError('acceptBest', error)
           }
+        },
+        onUpdateGuardrails: (patch) => {
+          try {
+            const updated = this.orchestrator.updateGuardrails?.(patch)
+            if (updated !== undefined && patch.maxAgents !== undefined) {
+              const workerCount = this.store.countAgents(updated.id, { role: 'worker' })
+              if (workerCount + updated.branchFactor <= updated.maxAgents) {
+                this.capsReached = false
+              }
+            }
+            this.sync()
+          } catch (error) {
+            this.reportActionError('updateGuardrails', error)
+          }
+        },
+        onSaveDefaults: (scope, guardrails) => {
+          const configFile: ConfigFile = {
+            maxConcurrent: guardrails.maxConcurrent,
+            maxAgents: guardrails.maxAgents,
+            ...(guardrails.maxTimeMs !== undefined
+              ? { maxTime: formatDurationMs(guardrails.maxTimeMs) }
+              : {}),
+            ...(guardrails.maxCost !== undefined ? { maxCost: guardrails.maxCost } : {}),
+            ...(this.config !== undefined
+              ? {
+                  branchFactor: this.config.branchFactor,
+                  maxDepth: this.config.maxDepth,
+                  workspaceMode: this.config.workspaceMode,
+                  sandbox: this.config.sandbox,
+                }
+              : {}),
+          }
+          const saved = saveSprawlConfig(configFile, {
+            scope,
+            ...(this.cwd !== undefined ? { cwd: this.cwd } : {}),
+            ...(this.homeDir !== undefined ? { homeDir: this.homeDir } : {}),
+            mergeExisting: true,
+          })
+          return saved.path
         },
         onPauseOrQuit: async (reason) => {
           this.quitReason = reason
@@ -647,6 +703,41 @@ export class TuiOrchestratorBridge {
     const totalWorkers = workers.length
     const status = totalWorkers === 0 && run.status === 'running' ? 'booting' : run.status
 
+    const persistedMaxTime =
+      typeof run.config['maxTimeMs'] === 'number' && Number.isFinite(run.config['maxTimeMs'])
+        ? run.config['maxTimeMs']
+        : this.config?.maxTimeMs
+    const persistedMaxCost =
+      typeof run.config['maxCost'] === 'number' && Number.isFinite(run.config['maxCost'])
+        ? run.config['maxCost']
+        : this.config?.maxCost
+    const persistedSandbox =
+      typeof run.config['sandbox'] === 'boolean'
+        ? run.config['sandbox']
+        : (this.config?.sandbox ?? false)
+    const activePoolNames =
+      this.config !== undefined
+        ? this.config.pool.profiles.map((profile) => profile.name)
+        : Array.isArray(run.config['pool'])
+          ? (run.config['pool'] as unknown[]).filter(
+              (entry): entry is string => typeof entry === 'string',
+            )
+          : []
+    const criticProfileName = this.config?.pool.criticProfile?.name
+
+    const settings: LiveSettingsState = {
+      workspaceMode: run.workspaceMode,
+      sandbox: persistedSandbox,
+      ...(run.verifyCmd !== null ? { verifyCmd: run.verifyCmd } : {}),
+      ...(run.verifyDirection !== null ? { verifyDirection: run.verifyDirection } : {}),
+      ...(run.targetScore !== null ? { targetScore: run.targetScore } : {}),
+      ...(persistedMaxTime !== undefined ? { maxTimeMs: persistedMaxTime } : {}),
+      ...(persistedMaxCost !== undefined ? { maxCost: persistedMaxCost } : {}),
+      activePoolNames,
+      ...(criticProfileName !== undefined ? { criticProfileName } : {}),
+      defaultSaveScope: 'project',
+    }
+
     return {
       runId: run.id,
       mode: run.mode,
@@ -671,6 +762,7 @@ export class TuiOrchestratorBridge {
       urgency,
       pendingGate,
       completion: this.completion,
+      settings,
     }
   }
 

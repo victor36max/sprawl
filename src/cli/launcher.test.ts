@@ -1,0 +1,356 @@
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { stripTerminalSequences } from '@earendil-works/pi-tui'
+import { afterEach, describe, expect, it } from 'vitest'
+import {
+  AsyncEventQueue,
+  type AgentSessionHandle,
+  type AgentTurnEvent,
+  type CliDriver,
+  type HarnessKind,
+} from '@/adapters/driver'
+import { executeLauncherCommand, listRecentRuns } from '@/cli/launcher'
+import { loadRunConfig } from '@/config/index'
+import { runCtl } from '@/ctl'
+import { resolveRunDirectory, SprawlStore } from '@/store/index'
+import { VirtualTerminal } from '@/tui/index'
+
+const tempDirs: string[] = []
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix))
+  tempDirs.push(dir)
+  return dir
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()
+    if (dir !== undefined) {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }
+})
+
+function createCompletingDriver(): CliDriver {
+  return {
+    kind: 'agy',
+    async checkAvailable() {
+      return { available: true }
+    },
+    async start(options) {
+      const queue = new AsyncEventQueue<AgentTurnEvent>()
+      const sessionId = options.resumeSessionId ?? `sess-${options.agentId}`
+
+      const runTurn = async (): Promise<void> => {
+        if (options.runDir) {
+          await runCtl(['propose-solution', '--summary', 'Verified launcher solution'], {
+            env: {
+              SPRAWL_DB_PATH: join(options.runDir, 'state.db'),
+              SPRAWL_RUN_ID: options.runId,
+              SPRAWL_AGENT_ID: options.agentId,
+            },
+          })
+        }
+        queue.push({ type: 'text', text: 'Completed launcher task' })
+        queue.push({ type: 'turn_complete', sessionId })
+      }
+
+      const handle: AgentSessionHandle = {
+        pid: undefined,
+        get sessionId() {
+          return sessionId
+        },
+        events: () => queue,
+        sendTurn: async () => {
+          await runTurn()
+        },
+        stop: async () => {
+          queue.close()
+        },
+      }
+      queueMicrotask(() => {
+        void runTurn()
+      })
+      return handle
+    },
+  }
+}
+
+describe('cli/launcher', () => {
+  it('discovers recent runs across project and home directories sorted by updatedAt', () => {
+    const root = makeTempDir('sprawl-recent-')
+    const projectDir = join(root, 'project')
+    const homeDir = join(root, 'home')
+    mkdirSync(projectDir, { recursive: true })
+    mkdirSync(homeDir, { recursive: true })
+
+    const runDir1 = resolveRunDirectory('run-20261230-older', { cwd: projectDir, homeDir })
+    const store1 = SprawlStore.openForRunDir(runDir1, {
+      clock: () => new Date('2026-12-30T10:00:00.000Z'),
+    })
+    store1.createRun({
+      id: 'run-20261230-older',
+      prompt: 'Older numeric run',
+      mode: 'non-repo',
+      workspaceMode: 'sandbox',
+      rootPath: projectDir,
+      branchFactor: 2,
+      maxDepth: 3,
+      maxAgents: 10,
+      maxConcurrent: 2,
+      verifyCmd: 'echo 1',
+      verifyMode: 'numeric',
+      verifyDirection: 'max',
+    })
+    store1.createAgent({
+      id: 'a1',
+      runId: 'run-20261230-older',
+      depth: 1,
+      hypothesis: 'H1',
+      angle: 'A1',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'completed',
+      workspacePath: projectDir,
+    })
+    const prop = store1.createProposal({
+      id: 'p1',
+      runId: 'run-20261230-older',
+      agentId: 'a1',
+      summary: 'Done',
+    })
+    store1.recordProposalVerifierResult(prop.id, { exitCode: 0, output: '88.5', score: 88.5 })
+    store1.updateRunStatus('run-20261230-older', 'completed')
+    store1.close()
+
+    const runDir2 = resolveRunDirectory('run-20261230-newer', {
+      cwd: projectDir,
+      homeDir,
+      scope: 'home',
+    })
+    const store2 = SprawlStore.openForRunDir(runDir2, {
+      clock: () => new Date('2026-12-30T11:55:00.000Z'),
+    })
+    store2.createRun({
+      id: 'run-20261230-newer',
+      prompt: 'Newer paused run',
+      mode: 'non-repo',
+      workspaceMode: 'sandbox',
+      rootPath: projectDir,
+      branchFactor: 3,
+      maxDepth: 2,
+      maxAgents: 15,
+      maxConcurrent: 4,
+    })
+    store2.updateRunStatus('run-20261230-newer', 'paused_human')
+    store2.close()
+
+    const runs = listRecentRuns({
+      cwd: projectDir,
+      homeDir,
+      nowMs: () => Date.parse('2026-12-30T12:00:00.000Z'),
+    })
+
+    expect(runs).toHaveLength(2)
+    expect(runs[0]?.id).toBe('run-20261230-newer')
+    expect(runs[0]?.status).toBe('paused_human')
+    expect(runs[0]?.ageLabel).toBe('5m')
+
+    expect(runs[1]?.id).toBe('run-20261230-older')
+    expect(runs[1]?.status).toBe('completed')
+    expect(runs[1]?.bestScore).toBe(88.5)
+    expect(runs[1]?.maxDepthReached).toBe(1)
+    expect(runs[1]?.ageLabel).toBe('2h')
+  })
+
+  it('saves defaults via Ctrl+S, inspects a completed run read-only, and launches a run in-place on VirtualTerminal', async () => {
+    const root = makeTempDir('sprawl-launcher-e2e-')
+    const projectDir = join(root, 'project')
+    const homeDir = join(root, 'home')
+    mkdirSync(projectDir, { recursive: true })
+    mkdirSync(homeDir, { recursive: true })
+
+    // Create a completed run with findings and agent logs to test read-only Inspect
+    const runDir = resolveRunDirectory('run-inspect-1', { cwd: projectDir, homeDir })
+    const store = SprawlStore.openForRunDir(runDir)
+    const created = store.createRun({
+      id: 'run-inspect-1',
+      prompt: 'Inspectable completed run',
+      mode: 'non-repo',
+      workspaceMode: 'sandbox',
+      rootPath: projectDir,
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 8,
+      maxConcurrent: 2,
+    })
+    store.createAgent({
+      id: 'a1',
+      runId: 'run-inspect-1',
+      depth: 0,
+      hypothesis: 'Completed branch',
+      angle: 'Analysis',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'completed',
+      workspacePath: projectDir,
+      scopedChannelId: created.channels.rootScoped.id,
+    })
+    store.postChannelMessage({
+      runId: 'run-inspect-1',
+      channelId: created.channels.findings.id,
+      senderAgentId: 'a1',
+      senderLabel: 'a1',
+      body: 'Found optimal cache layout',
+    })
+    writeFileSync(
+      runDir.agentLogPath('a1'),
+      `${JSON.stringify({ timestamp: '2026-12-30T11:00:00.000Z', kind: 'text', text: 'Log output line' })}\n`,
+      'utf8',
+    )
+    store.updateRunStatus('run-inspect-1', 'completed')
+    store.close()
+
+    // 1. Test Save Defaults (Ctrl+S) -> Switch to Recent Runs -> Inspect -> return -> Quit
+    const term1 = new VirtualTerminal({ columns: 140, rows: 34 })
+    let launcherCount = 0
+    let inspectedScreen = ''
+
+    const res1 = await executeLauncherCommand({
+      cwd: projectDir,
+      homeDir,
+      terminal: term1,
+      themeOptions: { color: 'none' },
+      detectAvailable: () => ['agy', 'pi'],
+      onLauncherCreated: () => {
+        launcherCount += 1
+        if (launcherCount === 1) {
+          queueMicrotask(() => {
+            // Save defaults via Ctrl+S
+            term1.sendInput('\u0013')
+            // Switch to Recent Runs via Alt+2 and press 'i' to inspect
+            term1.sendInput('\u001b2')
+            term1.sendInput('i')
+          })
+        } else {
+          queueMicrotask(() => {
+            // Returned to launcher after inspect -> quit via Ctrl+C
+            term1.sendInput('\u0003')
+          })
+        }
+      },
+      onInspectTuiCreated: (app) => {
+        queueMicrotask(() => {
+          app.tui.renderNow()
+          inspectedScreen = stripTerminalSequences(app.tui.getScreenLines().join('\n'))
+          term1.sendInput('q')
+        })
+      },
+    })
+
+    expect(res1.exitCode).toBe(0)
+    expect(launcherCount).toBe(2)
+    expect(inspectedScreen).toContain('run-inspect-1')
+    expect(inspectedScreen).toContain('Found optimal cache layout')
+    expect(existsSync(join(projectDir, '.sprawl', 'config.json'))).toBe(true)
+
+    const reloaded = loadRunConfig({
+      cwd: projectDir,
+      homeDir,
+      detectAvailable: () => [],
+    })
+    expect(reloaded.pool.profiles.map((p) => p.name)).toEqual(['agy', 'pi'])
+
+    // 2. Test Launching a Run from Launcher via Ctrl+R -> transitions in-place into ExposureRecordTui
+    const term2 = new VirtualTerminal({ columns: 140, rows: 34 })
+    const driver = createCompletingDriver()
+    const drivers = new Map<HarnessKind, CliDriver>([
+      ['agy', driver],
+      ['pi', driver],
+    ])
+    const passScript = join(projectDir, 'pass.js')
+    writeFileSync(passScript, 'process.exit(0)\n', 'utf8')
+
+    // Pre-configure pass-fail verifier in project config so launched run finishes deterministically
+    writeFileSync(
+      join(projectDir, '.sprawl', 'config.json'),
+      JSON.stringify({
+        branchFactor: 1,
+        maxDepth: 1,
+        maxAgents: 4,
+        maxConcurrent: 2,
+        verify: `"${process.execPath}" "${passScript}"`,
+        verifyMode: 'pass-fail',
+        defaultPool: ['agy'],
+      }),
+      'utf8',
+    )
+
+    const launchRes = await executeLauncherCommand({
+      cwd: projectDir,
+      homeDir,
+      terminal: term2,
+      themeOptions: { color: 'none' },
+      detectAvailable: () => ['agy'],
+      drivers,
+      watchdog: { intervalMs: 25 },
+      runIdFactory: () => 'run-from-launcher',
+      onLauncherCreated: () => {
+        queueMicrotask(() => {
+          term2.clearWrites()
+          for (const ch of 'Launch from TUI') {
+            term2.sendInput(ch)
+          }
+          term2.sendInput('\u0012') // Ctrl+R
+        })
+      },
+    })
+
+    expect(launchRes.exitCode).toBe(0)
+    expect(launchRes.runId).toBe('run-from-launcher')
+    expect(launchRes.orchestratorResult?.outcome).toBe('solved')
+
+    // 3. Test Resuming a paused run from Recent Runs via Enter
+    const pausedRunDir = resolveRunDirectory('run-paused-resume', { cwd: projectDir, homeDir })
+    const pausedStore = SprawlStore.openForRunDir(pausedRunDir)
+    pausedStore.createRun({
+      id: 'run-paused-resume',
+      prompt: 'Resume me from launcher',
+      mode: 'non-repo',
+      workspaceMode: 'sandbox',
+      rootPath: projectDir,
+      branchFactor: 1,
+      maxDepth: 1,
+      maxAgents: 4,
+      maxConcurrent: 2,
+      verifyCmd: `"${process.execPath}" "${passScript}"`,
+      verifyMode: 'pass-fail',
+    })
+    pausedStore.updateRunStatus('run-paused-resume', 'paused_human')
+    pausedStore.close()
+
+    const term3 = new VirtualTerminal({ columns: 140, rows: 34 })
+    const resumeRes = await executeLauncherCommand({
+      cwd: projectDir,
+      homeDir,
+      terminal: term3,
+      initialTab: 'recent-runs',
+      themeOptions: { color: 'none' },
+      detectAvailable: () => ['agy'],
+      drivers,
+      watchdog: { intervalMs: 25 },
+      onLauncherCreated: () => {
+        queueMicrotask(() => {
+          // Select first run (newest = run-paused-resume) and press Enter to resume
+          term3.sendInput('\r')
+        })
+      },
+    })
+
+    expect(resumeRes.exitCode).toBe(0)
+    expect(resumeRes.runId).toBe('run-paused-resume')
+    expect(resumeRes.orchestratorResult?.outcome).toBe('solved')
+  })
+})

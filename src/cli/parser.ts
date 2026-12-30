@@ -733,10 +733,19 @@ function parseInspect(args: readonly string[]): ParsedHelpCommand | ParsedInspec
   }
 }
 
+export function isBareCliInvocation(argv: readonly string[]): boolean {
+  return argv.length === 0
+}
+
 export function parseCliArgs(argv: readonly string[]): ParsedCliCommand {
   const firstArg = argv[0]
 
-  if (firstArg === undefined || firstArg === '--help' || firstArg === '-h') {
+  if (
+    firstArg === undefined ||
+    firstArg === '--help' ||
+    firstArg === '-h' ||
+    (argv.length === 1 && firstArg === '--headless')
+  ) {
     return { kind: 'help' }
   }
 
@@ -834,6 +843,7 @@ export function formatCommandHelp(
     header,
     '',
     'Usage:',
+    `  ${cliName}                                      Open interactive TUI Launcher (TTY)`,
     `  ${cliName} run "<problem prompt>" [options]`,
     `  ${cliName} resume <run-id> [options]`,
     `  ${cliName} status [run-id] [--json]`,

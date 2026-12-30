@@ -848,4 +848,53 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
     expect(acceptBestCount).toBe(1)
     app.stop(false)
   })
+
+  it('opens in-run Settings overlay via c, edits runtime guardrail, and closes cleanly on Esc without breaking navigation focus', () => {
+    const terminal = new VirtualTerminal({ columns: 120, rows: 30 })
+    const guardrailUpdates: Array<{ maxConcurrent?: number; maxAgents?: number }> = []
+    const app = new ExposureRecordTui({
+      state: createRunningState({
+        settings: {
+          workspaceMode: 'worktree',
+          sandbox: false,
+          activePoolNames: ['agy', 'pi'],
+          criticProfileName: 'pi',
+          defaultSaveScope: 'project',
+        },
+      }),
+      terminal,
+      themeOptions: { color: 'none' },
+      actions: {
+        onUpdateGuardrails: (patch) => {
+          guardrailUpdates.push({
+            ...(patch.maxConcurrent !== undefined ? { maxConcurrent: patch.maxConcurrent } : {}),
+            ...(patch.maxAgents !== undefined ? { maxAgents: patch.maxAgents } : {}),
+          })
+        },
+      },
+    })
+    app.start()
+
+    const initialSelected = app.getSelectedAgentId()
+    terminal.sendInput('c')
+    expect(app.isSettingsOverlayOpen()).toBe(true)
+    app.tui.renderNow()
+    const overlayScreen = app.tui.getScreenLines().join('\n')
+    expect(overlayScreen).toContain('SETTINGS')
+    expect(overlayScreen).toContain('Max concurrent')
+
+    // Edit Max concurrent (item 0): Enter -> replace with 9 -> Enter
+    terminal.sendInput('\r')
+    terminal.sendInput('\u0015')
+    terminal.sendInput('9')
+    terminal.sendInput('\r')
+    expect(guardrailUpdates).toEqual([{ maxConcurrent: 9 }])
+
+    // Close overlay on Esc -> navigation focus is restored and j moves tree selection
+    terminal.sendInput('\u001b')
+    expect(app.isSettingsOverlayOpen()).toBe(false)
+    terminal.sendInput('j')
+    expect(app.getSelectedAgentId()).not.toBe(initialSelected)
+    app.stop(false)
+  })
 })

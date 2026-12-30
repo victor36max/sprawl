@@ -389,6 +389,9 @@ async function runOrchestratorWithUi(params: {
     store,
     orchestrator,
     initialRunId: runId,
+    config,
+    ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
+    ...(options.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
     ...(options.terminal !== undefined ? { terminal: options.terminal } : {}),
     ...(options.themeOptions !== undefined ? { themeOptions: options.themeOptions } : {}),
     writeOutput: (text) => {

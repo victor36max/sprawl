@@ -1,9 +1,13 @@
 import { describe, expect, it } from 'vitest'
-import { CliParseError, formatCommandHelp, parseCliArgs } from '@/cli/parser'
+import { CliParseError, formatCommandHelp, isBareCliInvocation, parseCliArgs } from '@/cli/parser'
 
 describe('parseCliArgs', () => {
-  it('parses global help and version flags', () => {
+  it('parses global help, bare invocation detection, --headless, and version flags', () => {
+    expect(isBareCliInvocation([])).toBe(true)
+    expect(isBareCliInvocation(['--help'])).toBe(false)
+    expect(isBareCliInvocation(['--headless'])).toBe(false)
     expect(parseCliArgs([])).toEqual({ kind: 'help' })
+    expect(parseCliArgs(['--headless'])).toEqual({ kind: 'help' })
     expect(parseCliArgs(['-h'])).toEqual({ kind: 'help' })
     expect(parseCliArgs(['--help'])).toEqual({ kind: 'help' })
     expect(parseCliArgs(['-v'])).toEqual({ kind: 'version' })

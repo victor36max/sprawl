@@ -84,8 +84,8 @@ export class SwarmWatchdog {
   private readonly defaultIdleMs: number
   private readonly idleMsByDepth: Readonly<Record<number, number>>
   private readonly maxAutoExpansionsPerAgent: number
-  private readonly maxTimeMs: number | undefined
-  private readonly maxCostUsd: number | undefined
+  private maxTimeMs: number | undefined
+  private maxCostUsd: number | undefined
   private readonly startedAtMs: number
   private readonly nowMs: () => number
 
@@ -107,6 +107,26 @@ export class SwarmWatchdog {
     this.maxCostUsd = options.maxCostUsd
     this.startedAtMs = options.startedAtMs
     this.nowMs = options.nowMs ?? (() => Date.now())
+  }
+
+  getMaxTimeMs(): number | undefined {
+    return this.maxTimeMs
+  }
+
+  getMaxCostUsd(): number | undefined {
+    return this.maxCostUsd
+  }
+
+  updateCaps(caps: {
+    readonly maxTimeMs?: number | null
+    readonly maxCostUsd?: number | null
+  }): void {
+    if (caps.maxTimeMs !== undefined) {
+      this.maxTimeMs = caps.maxTimeMs === null ? undefined : caps.maxTimeMs
+    }
+    if (caps.maxCostUsd !== undefined) {
+      this.maxCostUsd = caps.maxCostUsd === null ? undefined : caps.maxCostUsd
+    }
   }
 
   getTurnBudgetForDepth(depth: number): number {

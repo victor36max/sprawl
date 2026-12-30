@@ -1,4 +1,40 @@
 export { ExposureRecordTui, type ExposureRecordTuiOptions } from './exposure-app'
+export { ExposureLauncherTui, type ExposureLauncherOptions } from './launcher-app'
+export {
+  type ConfiguratorFocusZone,
+  type RunConfiguratorCallbacks,
+  RunConfiguratorPane,
+} from './launcher-configurator'
+export {
+  buildConfigFileFromDraft,
+  createLauncherDraft,
+  isResumableRunStatus,
+  type LauncherAction,
+  type LauncherDraftConfig,
+  type LauncherTab,
+  type LauncherVerifyMode,
+  type RecentRunItem,
+  resolveRunStatusHatch,
+  validateLauncherDraft,
+  type ValidateLauncherDraftResult,
+} from './launcher-types'
+export { type ResumePickerCallbacks, ResumePickerPane } from './resume-picker'
+export {
+  type LiveGuardrailUpdate,
+  type LiveSettingsState,
+  type SettingsOverlayCallbacks,
+  SettingsOverlayComponent,
+} from './settings-overlay'
+export {
+  createExposureEditorTheme,
+  createExposureSelectTheme,
+  createExposureSettingsTheme,
+  HarnessPoolSubmenu,
+  type HarnessPoolSubmenuOptions,
+  type HarnessPoolSubmenuResult,
+  InlineValueEditorSubmenu,
+  type InlineValueEditorOptions,
+} from './settings-submenus'
 export {
   type AgentSpawnedEvent,
   formatHeadlessEvent,

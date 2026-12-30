@@ -1,0 +1,131 @@
+import { CURSOR_MARKER, stripTerminalSequences, visibleWidth } from '@earendil-works/pi-tui'
+import { describe, expect, it } from 'vitest'
+import { type LiveGuardrailUpdate, SettingsOverlayComponent } from './settings-overlay'
+import { createExposureTheme } from './theme'
+import type { ExposureState } from './types'
+
+function createState(): ExposureState {
+  return {
+    runId: 'run-live-1',
+    mode: 'repo',
+    status: 'running',
+    verifyMode: 'numeric',
+    branchFactor: 3,
+    activeSlots: 2,
+    maxConcurrent: 6,
+    totalNodes: 5,
+    maxAgents: 20,
+    currentDepth: 1,
+    maxDepth: 3,
+    elapsedLabel: '04m 12s',
+    agents: [],
+    channelMessages: [],
+    findings: [],
+    deadEnds: [],
+    streamEntries: [],
+    settings: {
+      workspaceMode: 'worktree',
+      sandbox: true,
+      verifyCmd: 'bun run bench',
+      verifyDirection: 'max',
+      targetScore: 99,
+      maxTimeMs: 3_600_000,
+      maxCost: 25,
+      activePoolNames: ['agy', 'pi'],
+      criticProfileName: 'pi',
+      defaultSaveScope: 'project',
+    },
+  }
+}
+
+describe('SettingsOverlayComponent', () => {
+  it('renders active config and runtime guardrails cleanly at 60, 90, 140 cols and NO_COLOR', () => {
+    for (const color of ['truecolor', 'none'] as const) {
+      const theme = createExposureTheme({ color })
+      const overlay = new SettingsOverlayComponent(createState(), theme, {
+        onClose: () => {},
+      })
+
+      for (const width of [60, 90, 140]) {
+        const lines = overlay.render(width)
+        expect(lines.length).toBeGreaterThan(5)
+        const plain = stripTerminalSequences(lines.join('\n'))
+        expect(plain).toContain('SETTINGS')
+        expect(plain).toContain('run-live-1')
+        expect(plain).toContain('Max concurrent')
+        expect(plain).toContain('Max agents')
+        expect(plain).toContain('Max time')
+        expect(plain).toContain('Max cost (USD)')
+        for (const line of lines) {
+          expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+          if (color === 'none') {
+            expect(line).not.toContain('\u001b[')
+          }
+        }
+      }
+    }
+  })
+
+  it('edits live guardrails via submenus, saves defaults via Ctrl+S, and closes cleanly on Esc', () => {
+    const theme = createExposureTheme({ color: 'truecolor' })
+    const updates: LiveGuardrailUpdate[] = []
+    const saves: Array<{ scope: string; maxConcurrent: number; maxAgents: number }> = []
+    let closed = 0
+
+    const overlay = new SettingsOverlayComponent(createState(), theme, {
+      onUpdateGuardrails: (patch) => {
+        updates.push(patch)
+      },
+      onSaveDefaults: (scope, guardrails) => {
+        saves.push({
+          scope,
+          maxConcurrent: guardrails.maxConcurrent,
+          maxAgents: guardrails.maxAgents,
+        })
+        return `/tmp/project/.sprawl/config.json`
+      },
+      onClose: () => {
+        closed += 1
+      },
+    })
+    overlay.focused = true
+
+    // Open Max concurrent submenu (index 0) via Enter
+    overlay.handleInput('\r')
+    const subLines = overlay.render(80)
+    expect(subLines.join('\n')).toContain(CURSOR_MARKER)
+    expect(stripTerminalSequences(subLines.join('\n'))).toContain('Max concurrent slots')
+
+    // Change 6 -> 8 and confirm
+    overlay.handleInput('\u0015')
+    overlay.handleInput('8')
+    overlay.handleInput('\r')
+    expect(updates).toEqual([{ maxConcurrent: 8 }])
+
+    // Move down to Max time (index 2: down, down), open submenu, clear with "none"
+    overlay.handleInput('\u001b[B')
+    overlay.handleInput('\u001b[B')
+    overlay.handleInput('\r')
+    overlay.handleInput('\u0015')
+    for (const ch of 'none') {
+      overlay.handleInput(ch)
+    }
+    overlay.handleInput('\r')
+    expect(updates[1]).toEqual({ maxTimeMs: null })
+
+    // Move down to Defaults scope (index 4: down, down) and toggle to user
+    overlay.handleInput('\u001b[B')
+    overlay.handleInput('\u001b[B')
+    overlay.handleInput(' ')
+    expect(overlay.getSaveScope()).toBe('user')
+
+    // Ctrl+S saves defaults
+    overlay.handleInput('\u0013')
+    expect(saves).toEqual([{ scope: 'user', maxConcurrent: 8, maxAgents: 20 }])
+    expect(overlay.getStatusNotice()).toContain('Saved defaults')
+
+    // Esc closes overlay
+    overlay.handleInput('\u001b')
+    expect(closed).toBe(1)
+  })
+})

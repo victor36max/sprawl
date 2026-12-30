@@ -11,6 +11,7 @@ import {
   VStack,
 } from '@earendil-works/pi-tui'
 import { HumanGateOverlayComponent } from './human-gate-overlay'
+import { SettingsOverlayComponent } from './settings-overlay'
 import {
   createClickableTabBar,
   InspectorPane,
@@ -124,6 +125,8 @@ export class ExposureRecordTui {
 
   private gateOverlayHandle: OverlayHandle | undefined
   private gateOverlayComponent: HumanGateOverlayComponent | undefined
+  private settingsOverlayHandle: OverlayHandle | undefined
+  private settingsOverlayComponent: SettingsOverlayComponent | undefined
   private overrideViewportHeight: number | undefined
   private removeInputListener: (() => void) | undefined
   private started = false
@@ -416,6 +419,10 @@ export class ExposureRecordTui {
     return this.gateOverlayHandle !== undefined && this.tui.hasOverlay()
   }
 
+  isSettingsOverlayOpen(): boolean {
+    return this.settingsOverlayHandle !== undefined && this.tui.hasOverlay()
+  }
+
   getActiveInspectorScrollView() {
     return this.terminal.columns < MEDIUM_BREAKPOINT
       ? this.narrowInspector.getActiveScrollView()
@@ -447,6 +454,7 @@ export class ExposureRecordTui {
     if (!this.stopped) {
       this.stopped = true
       this.closeGateOverlay()
+      this.closeSettingsOverlay()
       this.steerDock.close()
       this.pruneConfirmBar.close()
       this.removeInputListener?.()
@@ -561,6 +569,7 @@ export class ExposureRecordTui {
 
     this.steerDock.close()
     this.pruneConfirmBar.close()
+    this.closeSettingsOverlay()
 
     this.gateOverlayComponent = new HumanGateOverlayComponent(
       gate,
@@ -609,6 +618,66 @@ export class ExposureRecordTui {
     this.gateOverlayHandle.hide()
     this.gateOverlayHandle = undefined
     this.gateOverlayComponent = undefined
+    this.restoreNavFocus()
+  }
+
+  openSettingsOverlay(): void {
+    if (this.state.readOnly === true) {
+      return
+    }
+    if (this.settingsOverlayHandle) {
+      this.settingsOverlayHandle.focus()
+      return
+    }
+
+    this.steerDock.close()
+    this.pruneConfirmBar.close()
+    this.closeGateOverlay()
+
+    this.settingsOverlayComponent = new SettingsOverlayComponent(
+      this.state,
+      this.theme,
+      {
+        ...(this.actions.onUpdateGuardrails !== undefined
+          ? {
+              onUpdateGuardrails: (patch) => {
+                invokeCallback(this.actions.onUpdateGuardrails?.(patch))
+                this.tui.requestRender()
+              },
+            }
+          : {}),
+        ...(this.actions.onSaveDefaults !== undefined
+          ? {
+              onSaveDefaults: (scope, guardrails) =>
+                this.actions.onSaveDefaults?.(scope, guardrails),
+            }
+          : {}),
+        onClose: () => {
+          this.closeSettingsOverlay()
+          this.tui.requestRender()
+        },
+      },
+      () => Math.max(1, Math.floor((this.terminal.rows * 80) / 100)),
+    )
+
+    this.settingsOverlayHandle = this.tui.showOverlay(this.settingsOverlayComponent, {
+      width: '74%',
+      minWidth: 50,
+      maxHeight: '80%',
+      anchor: 'center',
+    })
+    if (this.started) {
+      this.tui.requestRender()
+    }
+  }
+
+  closeSettingsOverlay(): void {
+    if (!this.settingsOverlayHandle) {
+      return
+    }
+    this.settingsOverlayHandle.hide()
+    this.settingsOverlayHandle = undefined
+    this.settingsOverlayComponent = undefined
     this.restoreNavFocus()
   }
 
@@ -778,9 +847,15 @@ export class ExposureRecordTui {
         }
         return
       }
+      case 'c':
+        this.openSettingsOverlay()
+        return
       case 'q':
         this.shutdown('user_quit')
         return
+    }
+    if (this.state.readOnly === true && matchesKey(data, Key.escape)) {
+      this.shutdown('user_quit')
     }
   }
 }

@@ -1,0 +1,163 @@
+import {
+  CURSOR_MARKER,
+  stripTerminalSequences,
+  TuiAltScreen,
+  visibleWidth,
+} from '@earendil-works/pi-tui'
+import { describe, expect, it } from 'vitest'
+import { DEFAULT_RUN_CONFIG, type ConfigFile, type ConfigScope } from '@/config/index'
+import { RunConfiguratorPane } from './launcher-configurator'
+import { createLauncherDraft } from './launcher-types'
+import { createExposureTheme } from './theme'
+import { VirtualTerminal } from './virtual-terminal'
+
+function makeDraft() {
+  return createLauncherDraft({
+    merged: {
+      branchFactor: DEFAULT_RUN_CONFIG.branchFactor,
+      maxDepth: DEFAULT_RUN_CONFIG.maxDepth,
+      maxAgents: DEFAULT_RUN_CONFIG.maxAgents,
+      maxConcurrent: DEFAULT_RUN_CONFIG.maxConcurrent,
+      verifyMode: 'pass-fail',
+      direction: 'max',
+      workspaceMode: 'auto',
+      sandbox: false,
+      headless: false,
+      profiles: {
+        agy: { name: 'agy', harness: 'agy' },
+        pi: { name: 'pi', harness: 'pi' },
+      },
+    },
+    detectedHarnesses: ['agy', 'pi'],
+    availableProfiles: {
+      agy: { name: 'agy', harness: 'agy' },
+      pi: { name: 'pi', harness: 'pi' },
+    },
+    activePoolNames: ['agy', 'pi'],
+    sources: {},
+    defaultScope: 'project',
+  })
+}
+
+describe('RunConfiguratorPane', () => {
+  it('renders cleanly across 60, 90, 140 cols and NO_COLOR with IME CURSOR_MARKER in Editor', () => {
+    for (const color of ['truecolor', 'none'] as const) {
+      const terminal = new VirtualTerminal({ columns: 140, rows: 36 })
+      const tui = new TuiAltScreen(terminal, false, undefined, { mouse: false })
+      const theme = createExposureTheme({ color })
+      const pane = new RunConfiguratorPane(tui, makeDraft(), theme, {
+        onLaunch: () => {},
+        onSaveDefaults: () => '/tmp/.sprawl/config.json',
+      })
+      pane.focused = true
+
+      for (const width of [60, 90, 140]) {
+        const lines = pane.render(width)
+        const joined = lines.join('\n')
+        expect(joined).toContain(CURSOR_MARKER)
+        const plain = stripTerminalSequences(joined)
+        expect(plain).toContain('PROBLEM PROMPT')
+        expect(plain).toContain('RUN CONFIGURATION')
+        expect(plain).toContain('Branch factor (-n)')
+        expect(plain).toContain('Workspace mode')
+        for (const line of lines) {
+          expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+          if (color === 'none') {
+            expect(line).not.toContain('\u001b[')
+          }
+        }
+      }
+    }
+  })
+
+  it('supports editing prompt, cycling settings, surfacing shared-mode caution, validating verifier errors, saving defaults, and launching', () => {
+    const terminal = new VirtualTerminal({ columns: 140, rows: 36 })
+    const tui = new TuiAltScreen(terminal, false, undefined, { mouse: false })
+    const theme = createExposureTheme({ color: 'truecolor' })
+    const launched: Array<{ prompt: string; workspaceMode?: string; branchFactor?: number }> = []
+    const saved: Array<{ scope: ConfigScope; config: ConfigFile }> = []
+
+    const pane = new RunConfiguratorPane(tui, makeDraft(), theme, {
+      onLaunch: (payload) => {
+        launched.push({
+          prompt: payload.prompt,
+          ...(payload.overrides.workspaceMode !== undefined
+            ? { workspaceMode: payload.overrides.workspaceMode }
+            : {}),
+          ...(payload.overrides.branchFactor !== undefined
+            ? { branchFactor: payload.overrides.branchFactor }
+            : {}),
+        })
+      },
+      onSaveDefaults: (config, scope) => {
+        saved.push({ scope, config })
+        return `/tmp/project/.sprawl/config.json`
+      },
+    })
+    pane.focused = true
+
+    // Attempt launch with empty prompt -> inline validation error
+    pane.handleInput('\u0012') // Ctrl+R
+    expect(launched).toHaveLength(0)
+    expect(pane.getErrors()[0]).toContain('Problem prompt is required')
+
+    // Type a problem prompt into Editor
+    for (const ch of 'Optimize bloom filter lookup') {
+      pane.handleInput(ch)
+    }
+    expect(pane.getDraft().prompt).toBe('Optimize bloom filter lookup')
+
+    // Switch focus to SettingsList via Tab
+    pane.handleInput('\t')
+    expect(pane.getFocusZone()).toBe('settings')
+
+    // Edit Branch factor (-n) submenu (index 0): Enter -> type 4 -> Enter
+    pane.handleInput('\r')
+    pane.handleInput('\u0015')
+    pane.handleInput('4')
+    pane.handleInput('\r')
+    expect(pane.getDraft().branchFactor).toBe(4)
+
+    // Move down to Workspace mode (index 5: down x5) and cycle auto -> worktree -> shared
+    for (let i = 0; i < 5; i += 1) {
+      pane.handleInput('\u001b[B')
+    }
+    pane.handleInput(' ') // worktree
+    pane.handleInput(' ') // shared
+    expect(pane.getDraft().workspaceMode).toBe('shared')
+    const sharedRendered = stripTerminalSequences(pane.render(140).join('\n'))
+    expect(sharedRendered).toContain('CAUTION')
+    expect(sharedRendered).toContain('Shared workspace mode')
+
+    // Move down to Verify mode (index 8: down x3), switch to pass-fail without command -> launch fails validation
+    for (let i = 0; i < 3; i += 1) {
+      pane.handleInput('\u001b[B')
+    }
+    pane.handleInput(' ') // pass-fail
+    pane.handleInput('\u0012') // Ctrl+R
+    expect(launched).toHaveLength(0)
+    expect(pane.getErrors()[0]).toContain('requires a non-empty verifier command')
+
+    // Switch verify mode back to none (numeric -> none)
+    pane.handleInput(' ') // numeric
+    pane.handleInput(' ') // none
+
+    // Ctrl+S saves defaults
+    pane.handleInput('\u0013')
+    expect(saved).toHaveLength(1)
+    expect(saved[0]?.scope).toBe('project')
+    expect(saved[0]?.config.branchFactor).toBe(4)
+    expect(saved[0]?.config.workspaceMode).toBe('shared')
+    expect(pane.getStatusNotice()).toContain('Saved defaults')
+
+    // Ctrl+R launches run cleanly
+    pane.handleInput('\u0012')
+    expect(launched).toEqual([
+      {
+        prompt: 'Optimize bloom filter lookup',
+        workspaceMode: 'shared',
+        branchFactor: 4,
+      },
+    ])
+  })
+})
