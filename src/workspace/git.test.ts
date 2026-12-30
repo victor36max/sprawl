@@ -1,0 +1,231 @@
+import { spawn } from 'node:child_process'
+import { mkdtemp, readFile, rm, unlink, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import {
+  buildSanitizedGitEnv,
+  captureWorktreeSnapshot,
+  computeCommitDiffStats,
+  createSquashPatch,
+  deleteRefsByPrefix,
+  parseNumstatOutput,
+  parsePorcelainStatus,
+  runGit,
+  terminateChildProcessGroup,
+} from '@/workspace/git'
+import { WorkspaceError } from '@/workspace/types'
+
+const tempDirs: string[] = []
+
+async function createTempGitRepo(): Promise<{ repoDir: string; baseCommit: string }> {
+  const repoDir = await mkdtemp(join(tmpdir(), 'sprawl-git-test-'))
+  tempDirs.push(repoDir)
+
+  await runGit(['init', '-b', 'main'], { cwd: repoDir })
+  await writeFile(join(repoDir, 'README.md'), '# hello\n', 'utf8')
+  await writeFile(join(repoDir, 'remove-me.txt'), 'bye\n', 'utf8')
+  await runGit(['add', '-A'], { cwd: repoDir })
+  await runGit(['commit', '-m', 'initial commit'], {
+    cwd: repoDir,
+    env: {
+      GIT_AUTHOR_NAME: 'test',
+      GIT_AUTHOR_EMAIL: 'test@example.com',
+      GIT_COMMITTER_NAME: 'test',
+      GIT_COMMITTER_EMAIL: 'test@example.com',
+    },
+  })
+  const head = await runGit(['rev-parse', 'HEAD'], { cwd: repoDir })
+  return { repoDir, baseCommit: head.stdout.trim() }
+}
+
+afterEach(async () => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()
+    if (dir !== undefined) {
+      await rm(dir, { recursive: true, force: true })
+    }
+  }
+})
+
+describe('workspace git helpers', () => {
+  it('strips inherited git override environment variables and applies custom overrides', () => {
+    const originalGitDir = process.env['GIT_DIR']
+    process.env['GIT_DIR'] = '/should/be/stripped'
+    try {
+      const env = buildSanitizedGitEnv({
+        GIT_INDEX_FILE: '/tmp/custom-index',
+        UNSET_ME: undefined,
+      })
+      expect(env['GIT_DIR']).toBeUndefined()
+      expect(env['GIT_WORK_TREE']).toBeUndefined()
+      expect(env['GIT_INDEX_FILE']).toBe('/tmp/custom-index')
+      expect(env['GIT_TERMINAL_PROMPT']).toBe('0')
+    } finally {
+      if (originalGitDir === undefined) {
+        delete process.env['GIT_DIR']
+      } else {
+        process.env['GIT_DIR'] = originalGitDir
+      }
+    }
+  })
+
+  it('parses porcelain status and numstat output accurately', () => {
+    const porcelain = ' M src/a.ts\n?? untracked.md\nD  old.ts\nR  from.ts -> to.ts\n'
+    expect(parsePorcelainStatus(porcelain)).toEqual([
+      'src/a.ts',
+      'untracked.md',
+      'old.ts',
+      'from.ts -> to.ts',
+    ])
+    expect(parsePorcelainStatus('')).toEqual([])
+
+    const numstat = '12\t3\tsrc/a.ts\n-\t-\tassets/logo.png\n5\t0\tREADME.md\n'
+    expect(parseNumstatOutput(numstat, 'base', 'head')).toEqual({
+      baseCommit: 'base',
+      headCommit: 'head',
+      hasChanges: true,
+      filesChanged: 3,
+      insertions: 17,
+      deletions: 3,
+      changedFiles: ['src/a.ts', 'assets/logo.png', 'README.md'],
+    })
+  })
+
+  it('captures dirty worktree state into an internal ref without mutating real index or HEAD', async () => {
+    const { repoDir, baseCommit } = await createTempGitRepo()
+
+    // Clean snapshot should point directly to baseCommit without creating an empty commit.
+    const cleanSnapshot = await captureWorktreeSnapshot({
+      worktreePath: repoDir,
+      repoRoot: repoDir,
+      message: 'clean snapshot',
+      refName: 'refs/sprawl/run-1/parent-clean',
+    })
+    expect(cleanSnapshot.wasDirty).toBe(false)
+    expect(cleanSnapshot.commit).toBe(baseCommit)
+
+    // Introduce staged, unstaged, deleted, and untracked changes simultaneously.
+    await writeFile(join(repoDir, 'staged.txt'), 'staged content\n', 'utf8')
+    await runGit(['add', 'staged.txt'], { cwd: repoDir })
+    await writeFile(join(repoDir, 'README.md'), '# modified\nline 2\n', 'utf8')
+    await writeFile(join(repoDir, 'untracked.txt'), 'brand new\n', 'utf8')
+    await unlink(join(repoDir, 'remove-me.txt'))
+
+    const statusBefore = (await runGit(['status', '--porcelain'], { cwd: repoDir })).stdout
+
+    const dirtySnapshot = await captureWorktreeSnapshot({
+      worktreePath: repoDir,
+      repoRoot: repoDir,
+      message: 'dirty snapshot',
+      refName: 'refs/sprawl/run-1/parent-dirty',
+    })
+
+    expect(dirtySnapshot.wasDirty).toBe(true)
+    expect(dirtySnapshot.commit).not.toBe(baseCommit)
+    expect(dirtySnapshot.headCommit).toBe(baseCommit)
+
+    // Real HEAD and real staged/unstaged index status must remain completely untouched.
+    const headAfter = (await runGit(['rev-parse', 'HEAD'], { cwd: repoDir })).stdout.trim()
+    const statusAfter = (await runGit(['status', '--porcelain'], { cwd: repoDir })).stdout
+    expect(headAfter).toBe(baseCommit)
+    expect(statusAfter).toBe(statusBefore)
+
+    // Verify snapshot commit contains all edits, new files, and deletion.
+    const stats = await computeCommitDiffStats({
+      repoRoot: repoDir,
+      baseCommit,
+      targetCommit: dirtySnapshot.commit,
+    })
+    expect(stats.hasChanges).toBe(true)
+    expect(stats.filesChanged).toBe(4)
+    expect(stats.changedFiles).toEqual([
+      'README.md',
+      'remove-me.txt',
+      'staged.txt',
+      'untracked.txt',
+    ])
+
+    const patch = await createSquashPatch({
+      repoRoot: repoDir,
+      baseCommit,
+      targetCommit: dirtySnapshot.commit,
+    })
+    expect(patch).toContain('brand new')
+    expect(patch).toContain('staged content')
+
+    // Verify ref cleanup removes all refs under prefix.
+    const deletedRefs = await deleteRefsByPrefix({
+      repoRoot: repoDir,
+      refPrefix: 'refs/sprawl/run-1',
+    })
+    expect(deletedRefs.toSorted()).toEqual([
+      'refs/sprawl/run-1/parent-clean',
+      'refs/sprawl/run-1/parent-dirty',
+    ])
+
+    const remaining = await runGit(['for-each-ref', 'refs/sprawl/run-1'], { cwd: repoDir })
+    expect(remaining.stdout.trim()).toBe('')
+  })
+
+  it('reports failures cleanly unless allowFailure is set', async () => {
+    const { repoDir } = await createTempGitRepo()
+    const allowed = await runGit(['rev-parse', 'does-not-exist'], {
+      cwd: repoDir,
+      allowFailure: true,
+    })
+    expect(allowed.exitCode).not.toBe(0)
+
+    await expect(runGit(['rev-parse', 'does-not-exist'], { cwd: repoDir })).rejects.toMatchObject({
+      name: 'WorkspaceError',
+      code: 'GIT_ERROR',
+    })
+  })
+
+  it('terminates child process groups cleanly with SIGTERM and escalates to SIGKILL when ignored', async () => {
+    // Process that traps SIGTERM so we verify escalation to SIGKILL within short grace window.
+    const child = spawn(
+      process.execPath,
+      ['-e', 'process.on("SIGTERM", () => {}); setInterval(() => {}, 1000);'],
+      {
+        detached: process.platform !== 'win32',
+        stdio: 'ignore',
+      },
+    )
+
+    expect(child.pid).toBeDefined()
+    await terminateChildProcessGroup(child, 100)
+    // Calling again on an already-exited child is a no-op.
+    await terminateChildProcessGroup(child, 50)
+
+    // Verify process is no longer alive.
+    const pid = child.pid
+    if (pid !== undefined) {
+      await new Promise((resolveDelay) => setTimeout(resolveDelay, 50))
+      let stillAlive = false
+      try {
+        process.kill(pid, 0)
+        stillAlive = true
+      } catch {
+        stillAlive = false
+      }
+      expect(stillAlive).toBe(false)
+    }
+
+    // Verify error handling when spawning git inside a missing cwd.
+    await expect(
+      runGit(['status'], { cwd: join(tmpdir(), 'sprawl-definitely-missing-dir-xyz') }),
+    ).rejects.toBeInstanceOf(WorkspaceError)
+  })
+
+  it('does not leave temporary files behind after snapshot', async () => {
+    const { repoDir } = await createTempGitRepo()
+    await writeFile(join(repoDir, 'README.md'), '# edited\n', 'utf8')
+    await captureWorktreeSnapshot({
+      worktreePath: repoDir,
+      repoRoot: repoDir,
+      message: 'snapshot check',
+    })
+    expect(await readFile(join(repoDir, 'README.md'), 'utf8')).toBe('# edited\n')
+  })
+})

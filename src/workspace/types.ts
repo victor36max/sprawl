@@ -1,0 +1,287 @@
+import { homedir } from 'node:os'
+import { join, resolve } from 'node:path'
+
+export type WorkspaceMode = 'repo' | 'non-repo'
+
+export type WorkspaceErrorCode =
+  | 'INVALID_ID'
+  | 'GIT_ERROR'
+  | 'UNBORN_HEAD'
+  | 'BRANCH_EXISTS'
+  | 'PATCH_CONFLICT'
+  | 'FILE_EXISTS'
+  | 'PATH_TRAVERSAL'
+  | 'ARTIFACT_NOT_FOUND'
+  | 'MODE_MISMATCH'
+  | 'WORKSPACE_NOT_FOUND'
+
+export class WorkspaceError extends Error {
+  readonly code: WorkspaceErrorCode
+  readonly details: Record<string, unknown> | undefined
+
+  constructor(code: WorkspaceErrorCode, message: string, details?: Record<string, unknown>) {
+    super(message)
+    this.name = 'WorkspaceError'
+    this.code = code
+    this.details = details
+  }
+}
+
+export interface RepoWorkspaceDetection {
+  readonly mode: 'repo'
+  readonly targetPath: string
+  readonly rootPath: string
+  readonly baseCommit: string
+  readonly currentBranch: string | null
+  readonly hasUncommittedChanges: boolean
+  readonly dirtyFiles: readonly string[]
+  readonly warnings: readonly string[]
+}
+
+export interface NonRepoWorkspaceDetection {
+  readonly mode: 'non-repo'
+  readonly targetPath: string
+  readonly rootPath: string
+  readonly baseCommit: null
+  readonly currentBranch: null
+  readonly hasUncommittedChanges: false
+  readonly dirtyFiles: readonly string[]
+  readonly warnings: readonly string[]
+}
+
+export type WorkspaceDetection = RepoWorkspaceDetection | NonRepoWorkspaceDetection
+
+export interface RunDirectories {
+  readonly runDir: string
+  readonly worktreesDir: string
+  readonly sandboxesDir: string
+  readonly sharedDir: string
+  readonly logsDir: string
+  readonly resultDir: string
+}
+
+export interface AgentWorkspace {
+  readonly agentId: string
+  readonly mode: WorkspaceMode
+  readonly path: string
+  readonly sharedDir: string
+  readonly agentSharedDir: string
+  readonly baseCommit: string | null
+  readonly parentSnapshotRef: string | null
+  readonly env: Readonly<Record<string, string>>
+  readonly createdAt: string
+}
+
+export interface ParentSnapshotResult {
+  readonly parentAgentId: string
+  readonly commit: string
+  readonly refName: string
+  readonly wasDirty: boolean
+}
+
+export interface WorkspaceDiffStats {
+  readonly baseCommit: string
+  readonly headCommit: string
+  readonly hasChanges: boolean
+  readonly filesChanged: number
+  readonly insertions: number
+  readonly deletions: number
+  readonly changedFiles: readonly string[]
+}
+
+export interface WorkspaceManagerOptions {
+  readonly runId: string
+  readonly detection: WorkspaceDetection
+  readonly runDir?: string
+  readonly maxSeedBytes?: number
+  readonly maxSeedFiles?: number
+  readonly seedInitialInputs?: boolean
+  readonly gitTimeoutMs?: number
+}
+
+export interface CleanupRunWorkspacesOptions {
+  readonly preserveAgentIds?: ReadonlySet<string> | readonly string[]
+  readonly removeInternalRefs?: boolean
+}
+
+export interface CleanupRunWorkspacesResult {
+  readonly removedAgentIds: readonly string[]
+  readonly preservedAgentIds: readonly string[]
+  readonly removedRefs: readonly string[]
+}
+
+export type RepoPromotionStrategy = 'branch' | 'patch' | 'result-only'
+
+export interface ReportFinding {
+  readonly senderLabel: string
+  readonly agentId?: string | null
+  readonly body: string
+  readonly createdAt?: string
+}
+
+export interface ReportDeadEnd {
+  readonly senderLabel: string
+  readonly agentId?: string | null
+  readonly body: string
+  readonly createdAt?: string
+}
+
+export interface ReportAgentNode {
+  readonly id: string
+  readonly parentId: string | null
+  readonly depth: number
+  readonly status: string
+  readonly profileName: string
+  readonly harness: string
+  readonly model?: string | null
+  readonly hypothesis: string
+  readonly score?: number | null
+}
+
+export interface ReportWinner {
+  readonly agentId: string
+  readonly profileName: string
+  readonly harness: string
+  readonly model?: string | null
+  readonly hypothesis: string
+  readonly angle?: string | null
+  readonly summary: string
+  readonly verifierMode?: 'pass-fail' | 'numeric' | null
+  readonly verifierDirection?: 'max' | 'min' | null
+  readonly verifierExitCode?: number | null
+  readonly verifierScore?: number | null
+  readonly verifierOutput?: string | null
+  readonly criticVerdict?: 'pending' | 'approved' | 'rejected' | null
+  readonly criticFeedback?: string | null
+  readonly humanDecision?: 'pending' | 'accepted' | 'steered' | 'expanded' | 'rejected' | null
+  readonly promotionTarget?: string | null
+  readonly artifacts?: readonly string[]
+}
+
+export interface SprawlReportInput {
+  readonly runId: string
+  readonly prompt: string
+  readonly mode: WorkspaceMode
+  readonly rootPath: string
+  readonly status: string
+  readonly baseCommit?: string | null
+  readonly startedAt: string
+  readonly completedAt: string
+  readonly durationMs?: number
+  readonly totalAgents: number
+  readonly maxDepthReached: number
+  readonly totalTokensIn: number
+  readonly totalTokensOut: number
+  readonly totalCostUsd: number
+  readonly winner?: ReportWinner | null
+  readonly findings: readonly ReportFinding[]
+  readonly deadEnds: readonly ReportDeadEnd[]
+  readonly agents: readonly ReportAgentNode[]
+}
+
+export interface RepoPromoteOptions {
+  readonly runId: string
+  readonly detection: RepoWorkspaceDetection
+  readonly runDir: string
+  readonly winnerAgentId: string
+  readonly winnerWorkspacePath: string
+  readonly strategy: RepoPromotionStrategy
+  readonly branchName?: string
+  readonly forceBranch?: boolean
+  readonly outputDir?: string
+  readonly reportInput: SprawlReportInput
+  readonly gitTimeoutMs?: number
+}
+
+export interface RepoPromoteResult {
+  readonly mode: 'repo'
+  readonly strategy: RepoPromotionStrategy
+  readonly baseCommit: string
+  readonly winningCommit: string
+  readonly branchName: string | null
+  readonly patchApplied: boolean
+  readonly patchPath: string
+  readonly reportPath: string
+  readonly exportedReportPath: string | null
+  readonly diffStats: WorkspaceDiffStats
+}
+
+export interface NonRepoPromoteOptions {
+  readonly runId: string
+  readonly detection: NonRepoWorkspaceDetection
+  readonly runDir: string
+  readonly winnerAgentId: string
+  readonly winnerWorkspacePath: string
+  readonly artifacts: readonly string[]
+  readonly outputDir?: string
+  readonly reportInput: SprawlReportInput
+}
+
+export interface ExportedArtifact {
+  readonly declaredPath: string
+  readonly sourcePath: string
+  readonly destinationPath: string
+}
+
+export interface NonRepoPromoteResult {
+  readonly mode: 'non-repo'
+  readonly outputDir: string
+  readonly reportPath: string
+  readonly resultReportPath: string
+  readonly exportedArtifacts: readonly ExportedArtifact[]
+}
+
+export type PromoteResult = RepoPromoteResult | NonRepoPromoteResult
+
+const SAFE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
+
+export function assertSafeIdentifier(value: string, label: string): string {
+  if (
+    !SAFE_ID_RE.test(value) ||
+    value.includes('..') ||
+    value.endsWith('.') ||
+    value.endsWith('.lock')
+  ) {
+    throw new WorkspaceError(
+      'INVALID_ID',
+      `Invalid ${label} "${value}": must start with an alphanumeric character, use only [A-Za-z0-9._-], and avoid "..", trailing ".", or ".lock".`,
+      { label, value },
+    )
+  }
+  return value
+}
+
+export function buildInternalSnapshotRef(runId: string, parentAgentId: string): string {
+  const safeRunId = assertSafeIdentifier(runId, 'runId')
+  const safeParentId = assertSafeIdentifier(parentAgentId, 'parentAgentId')
+  return `refs/sprawl/${safeRunId}/${safeParentId}`
+}
+
+export function buildDefaultPromotionBranch(runId: string): string {
+  const safeRunId = assertSafeIdentifier(runId, 'runId')
+  return `sprawl/${safeRunId}`
+}
+
+export function resolveRunDirectories(runDir: string): RunDirectories {
+  const resolved = resolve(runDir)
+  return {
+    runDir: resolved,
+    worktreesDir: join(resolved, 'worktrees'),
+    sandboxesDir: join(resolved, 'sandboxes'),
+    sharedDir: join(resolved, 'shared'),
+    logsDir: join(resolved, 'logs'),
+    resultDir: join(resolved, 'result'),
+  }
+}
+
+export function resolveDefaultRunDir(
+  detection: WorkspaceDetection,
+  runId: string,
+  options?: { readonly preferHomeForNonRepo?: boolean; readonly homeDir?: string },
+): string {
+  const safeRunId = assertSafeIdentifier(runId, 'runId')
+  if (detection.mode === 'non-repo' && options?.preferHomeForNonRepo) {
+    return join(options.homeDir ?? homedir(), '.sprawl', 'runs', safeRunId)
+  }
+  return join(detection.rootPath, '.sprawl', 'runs', safeRunId)
+}
