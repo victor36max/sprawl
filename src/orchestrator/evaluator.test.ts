@@ -161,7 +161,6 @@ describe('ProposalEvaluator', () => {
       autoApproveHumanGate: false,
       callbacks: {
         emit: (ev) => events.push(ev),
-        getMcpEndpointUrl: () => '',
         isRunActive: () => true,
         onScheduleWake: (id) => wakes.push(id),
         onRequestQuiescenceCheck: () => {},
@@ -205,5 +204,152 @@ describe('ProposalEvaluator', () => {
     await evaluator.acceptHumanGate(p3.id)
     expect(store.getProposal(p3.id)?.humanDecision).toBe('accepted')
     expect(winners).toEqual([p3.id])
+  })
+
+  it('isolates Critic MCP endpoint, preserves Human Gate on CAP_EXHAUSTED expand, and queues concurrent approvals', async () => {
+    const root = makeTempDir('sprawl-eval-races-')
+    const detection = await detectWorkspace(root)
+    const wm = createWorkspaceManager({ runId: 'eval-races', detection })
+    await wm.init()
+
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    // maxDepth = 0 so Human Gate expand must fail with CAP_EXHAUSTED before clearing the gate
+    const { run, channels } = store.createRun({
+      id: 'eval-races',
+      prompt: 'Open-ended design',
+      mode: 'non-repo',
+      rootPath: root,
+      branchFactor: 2,
+      maxDepth: 0,
+      maxAgents: 2,
+      maxConcurrent: 2,
+    })
+
+    const ws1 = await wm.createRootWorkspace('a1')
+    const ws2 = await wm.createRootWorkspace('a2')
+    const a1 = store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'H1',
+      angle: 'A1',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'sleeping',
+      workspacePath: ws1.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+    const a2 = store.createAgent({
+      id: 'a2',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'H2',
+      angle: 'A2',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'sleeping',
+      workspacePath: ws2.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    const criticMcpUrls: string[] = []
+    const criticJson = JSON.stringify({
+      verdict: 'approved',
+      critique: 'Looks good',
+      issues: [],
+      strengths: ['Thorough'],
+      confidence: 0.9,
+    })
+    const spyingDriver = (kind: HarnessKind): CliDriver => ({
+      kind,
+      async checkAvailable() {
+        return { available: true }
+      },
+      async start(opts): Promise<AgentSessionHandle> {
+        criticMcpUrls.push(opts.mcpEndpointUrl)
+        const q = new AsyncEventQueue<AgentTurnEvent>()
+        q.push({ type: 'text', text: criticJson })
+        q.push({ type: 'turn_complete' })
+        q.close()
+        return {
+          pid: undefined,
+          sessionId: undefined,
+          async sendTurn() {},
+          events: () => q,
+          async stop() {
+            q.close()
+          },
+        }
+      },
+    })
+
+    const sem = new ConcurrencySemaphore(2)
+    const router = new MessageRouter({ store, runId: run.id, onWakeAgent: () => {} })
+    const wd = new SwarmWatchdog({ store, runId: run.id, startedAtMs: 0 })
+    const openedProposalIds: string[] = []
+    const winners: string[] = []
+
+    const evaluator = new ProposalEvaluator({
+      runId: run.id,
+      store,
+      workspaceManager: wm,
+      drivers: new Map<HarnessKind, CliDriver>([
+        ['agy', spyingDriver('agy')],
+        ['pi', spyingDriver('pi')],
+      ]),
+      config: { ...CONFIG, maxDepth: 0, maxAgents: 2 },
+      semaphore: sem,
+      router,
+      watchdog: wd,
+      signal: new AbortController().signal,
+      autoApproveHumanGate: false,
+      callbacks: {
+        emit: (ev) => {
+          if (ev.type === 'human_gate_opened') {
+            openedProposalIds.push(ev.gate.proposal.id)
+          }
+        },
+        isRunActive: () => true,
+        onScheduleWake: () => {},
+        onRequestQuiescenceCheck: () => {},
+        onImmediateWinner: async (params) => {
+          winners.push(params.proposalId)
+        },
+      },
+    })
+
+    const p1 = store.createProposal({ runId: run.id, agentId: a1.id, summary: 'Proposal 1' })
+    const p2 = store.createProposal({ runId: run.id, agentId: a2.id, summary: 'Proposal 2' })
+
+    // Trigger both concurrently -> Critic must receive empty mcpEndpointUrl for both
+    evaluator.triggerEvaluation(p1)
+    evaluator.triggerEvaluation(p2)
+    await evaluator.waitForAll()
+
+    expect(criticMcpUrls).toEqual(['', ''])
+    const firstGate = evaluator.getPendingHumanGate()
+    expect(firstGate).not.toBeNull()
+    const firstId = firstGate!.proposal.id
+    const secondId = firstId === p1.id ? p2.id : p1.id
+
+    // Expanding at maxDepth=0 must throw CAP_EXHAUSTED WITHOUT clearing pendingHumanGate or pausing state
+    expect(() => evaluator.prepareHumanGateExpansion(firstId)).toThrow(OrchestratorError)
+    expect(evaluator.getPendingHumanGate()?.proposal.id).toBe(firstId)
+    expect(store.getRun(run.id)?.status).toBe('paused_human')
+    expect(store.getProposal(firstId)?.humanDecision).toBe('pending')
+    expect(sem.isPaused).toBe(true)
+
+    // Steering first gate must immediately open the queued second Critic-approved proposal
+    await evaluator.steerHumanGate(firstId, 'Needs more detail')
+    expect(evaluator.getPendingHumanGate()?.proposal.id).toBe(secondId)
+    expect(openedProposalIds).toEqual([firstId, secondId])
+    expect(store.getRun(run.id)?.status).toBe('paused_human')
+    expect(sem.isPaused).toBe(true)
+
+    // Accepting the second gate resolves cleanly
+    await evaluator.acceptHumanGate(secondId)
+    expect(winners).toEqual([secondId])
   })
 })

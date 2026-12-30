@@ -21,12 +21,12 @@ import {
 } from '@/store/index'
 import { runAdversarialCritic } from '@/verify/critic'
 import { runObjectiveVerifier } from '@/verify/objective'
+import type { CriticEvaluationResult } from '@/verify/types'
 import type { WorkspaceManager } from '@/workspace/manager'
 import type { RepoPromotionStrategy, WorkspaceDiffStats } from '@/workspace/types'
 
 export interface ProposalEvaluatorCallbacks {
   readonly emit: (event: OrchestratorEvent) => void
-  readonly getMcpEndpointUrl: (agentId: string) => string
   readonly isRunActive: () => boolean
   readonly onScheduleWake: (agentId: string, reason: string, priority: number) => void
   readonly onRequestQuiescenceCheck: () => void
@@ -80,7 +80,12 @@ export class ProposalEvaluator {
 
   private readonly evaluatedProposalIds = new Set<string>()
   private readonly activeEvaluations = new Set<Promise<void>>()
+  private readonly queuedHumanGates: Array<{
+    readonly proposal: ProposalRecord
+    readonly criticResult: CriticEvaluationResult | null
+  }> = []
   private pendingHumanGate: HumanGateState | null = null
+  private openingHumanGate = false
 
   constructor(options: ProposalEvaluatorOptions) {
     this.runId = options.runId
@@ -141,13 +146,77 @@ export class ProposalEvaluator {
   }
 
   /**
+   * Queues a Critic-approved proposal if another Human Gate is already open so concurrent
+   * approvals are preserved and presented once the active gate resolves via steer/expand.
+   */
+  enqueuePendingHumanGate(
+    proposal: ProposalRecord,
+    criticResult: CriticEvaluationResult | null,
+  ): void {
+    if (this.pendingHumanGate?.proposal.id === proposal.id) {
+      return
+    }
+    if (this.queuedHumanGates.some((entry) => entry.proposal.id === proposal.id)) {
+      return
+    }
+    this.queuedHumanGates.push({ proposal, criticResult })
+  }
+
+  /**
+   * Opens the next queued Critic-approved proposal (if any) once no Human Gate is active.
+   */
+  async openNextQueuedHumanGate(): Promise<boolean> {
+    while (
+      this.pendingHumanGate === null &&
+      !this.openingHumanGate &&
+      this.queuedHumanGates.length > 0 &&
+      this.callbacks.isRunActive()
+    ) {
+      const next = this.queuedHumanGates.shift()
+      if (next === undefined) {
+        return false
+      }
+      const fresh = this.store.getProposal(next.proposal.id)
+      if (
+        fresh === null ||
+        fresh.criticVerdict !== 'approved' ||
+        (fresh.humanDecision !== null && fresh.humanDecision !== 'pending')
+      ) {
+        continue
+      }
+      await this.openHumanGate(fresh, next.criticResult)
+      return this.pendingHumanGate !== null
+    }
+    return false
+  }
+
+  /**
+   * Auto-accepts a Critic-approved proposal without opening the interactive Human Gate
+   * (used in `--headless` / `autoApproveHumanGate` mode, including on `sprawl resume`).
+   */
+  async autoAcceptApprovedProposal(proposal: ProposalRecord): Promise<void> {
+    this.queuedHumanGates.length = 0
+    this.store.transaction(() => {
+      this.store.recordProposalHumanDecision(proposal.id, 'accepted')
+      this.store.setRunWinnerProposal(this.runId, proposal.id)
+    })
+    await this.callbacks.onImmediateWinner({
+      proposalId: proposal.id,
+      outcome: 'accepted',
+      stopReason: `Adversarial Critic approved proposal ${proposal.id} (headless auto-accept)`,
+    })
+  }
+
+  /**
    * Opens the Human Gate for a Critic-approved proposal (also used on crash resume).
+   * If a gate is already active, preserves this proposal in a FIFO queue so it is never lost.
    */
   async openHumanGate(
     proposal: ProposalRecord,
-    criticResult: Awaited<ReturnType<typeof runAdversarialCritic>> | null,
+    criticResult: CriticEvaluationResult | null,
   ): Promise<void> {
-    if (this.pendingHumanGate !== null) {
+    if (this.pendingHumanGate !== null || this.openingHumanGate) {
+      this.enqueuePendingHumanGate(proposal, criticResult)
       return
     }
     const agent = this.store.getAgent(proposal.agentId)
@@ -155,50 +224,59 @@ export class ProposalEvaluator {
       return
     }
 
-    this.semaphore.pauseAdmissions()
-    this.store.updateRunStatus(this.runId, 'paused_human')
+    this.openingHumanGate = true
+    try {
+      this.semaphore.pauseAdmissions()
+      this.store.updateRunStatus(this.runId, 'paused_human')
 
-    let diffStats: WorkspaceDiffStats | null = null
-    if (this.workspaceManager.detection.mode === 'repo') {
-      try {
-        diffStats = await this.workspaceManager.inspectAgentDiff(agent.id)
-      } catch {
-        diffStats = null
+      let diffStats: WorkspaceDiffStats | null = null
+      if (this.workspaceManager.detection.mode === 'repo') {
+        try {
+          diffStats = await this.workspaceManager.inspectAgentDiff(agent.id)
+        } catch {
+          diffStats = null
+        }
       }
+
+      if (!this.callbacks.isRunActive()) {
+        return
+      }
+
+      const keyFindings = collectChannelMessagesByName(
+        this.store,
+        this.runId,
+        DEFAULT_CHANNEL_NAMES.findings,
+      )
+
+      const gate: HumanGateState = {
+        proposal,
+        agent,
+        criticResult,
+        diffStats,
+        keyFindings,
+        openedAt: nowIso(this.clock),
+      }
+      this.pendingHumanGate = gate
+
+      this.store.appendEvent({
+        runId: this.runId,
+        agentId: agent.id,
+        kind: 'human_gate_opened',
+        payload: {
+          proposalId: proposal.id,
+          criticVerdict: proposal.criticVerdict,
+        },
+      })
+
+      this.callbacks.emit({
+        type: 'human_gate_opened',
+        runId: this.runId,
+        timestamp: gate.openedAt,
+        gate,
+      })
+    } finally {
+      this.openingHumanGate = false
     }
-
-    const keyFindings = collectChannelMessagesByName(
-      this.store,
-      this.runId,
-      DEFAULT_CHANNEL_NAMES.findings,
-    )
-
-    const gate: HumanGateState = {
-      proposal,
-      agent,
-      criticResult,
-      diffStats,
-      keyFindings,
-      openedAt: nowIso(this.clock),
-    }
-    this.pendingHumanGate = gate
-
-    this.store.appendEvent({
-      runId: this.runId,
-      agentId: agent.id,
-      kind: 'human_gate_opened',
-      payload: {
-        proposalId: proposal.id,
-        criticVerdict: proposal.criticVerdict,
-      },
-    })
-
-    this.callbacks.emit({
-      type: 'human_gate_opened',
-      runId: this.runId,
-      timestamp: gate.openedAt,
-      gate,
-    })
   }
 
   async acceptHumanGate(
@@ -214,6 +292,7 @@ export class ProposalEvaluator {
     }
 
     this.pendingHumanGate = null
+    this.queuedHumanGates.length = 0
     this.store.transaction(() => {
       this.store.recordProposalHumanDecision(proposalId, 'accepted')
       this.store.setRunWinnerProposal(this.runId, proposalId)
@@ -340,12 +419,15 @@ export class ProposalEvaluator {
       { reason: 'human_gate_steered', priority: 25 },
     )
     this.callbacks.onScheduleWake(gate.agent.id, 'human_gate_steered', 25)
-    this.callbacks.onRequestQuiescenceCheck()
+    const openedNext = await this.openNextQueuedHumanGate()
+    if (!openedNext) {
+      this.callbacks.onRequestQuiescenceCheck()
+    }
   }
 
   /**
-   * Resolves the Human Gate with `expanded`, resuming admissions and returning the
-   * target agent ID that should be expanded into `N` diverse children.
+   * Resolves the Human Gate with `expanded`, validating depth/agent caps BEFORE clearing
+   * the gate so cap exhaustion preserves the pending gate for `[a]ccept` or `[s]teer`.
    */
   prepareHumanGateExpansion(proposalId: string): string {
     const run = this.store.getRun(this.runId)
@@ -363,6 +445,26 @@ export class ProposalEvaluator {
       if (parent !== null && !TERMINAL_AGENT_STATUSES.has(parent.status)) {
         targetAgent = parent
       }
+    }
+
+    if (TERMINAL_AGENT_STATUSES.has(targetAgent.status)) {
+      throw new OrchestratorError(
+        'INVALID_STATE',
+        `Cannot expand agent "${targetAgent.id}" in terminal status "${targetAgent.status}"`,
+      )
+    }
+    if (targetAgent.depth + 1 > run.maxDepth) {
+      throw new OrchestratorError(
+        'CAP_EXHAUSTED',
+        `Cannot expand "${targetAgent.id}": exceeds max_depth (${String(run.maxDepth)})`,
+      )
+    }
+    const totalAgents = this.store.countAgents(this.runId)
+    if (totalAgents + run.branchFactor > run.maxAgents) {
+      throw new OrchestratorError(
+        'CAP_EXHAUSTED',
+        `Cannot expand "${targetAgent.id}": exceeds max_agents (${String(run.maxAgents)})`,
+      )
     }
 
     this.pendingHumanGate = null
@@ -497,7 +599,7 @@ export class ProposalEvaluator {
       profilesByName: this.config.pool.allProfiles,
       runDir: this.workspaceManager.directories.runDir,
       sharedDir: this.workspaceManager.directories.sharedDir,
-      mcpEndpointUrl: this.callbacks.getMcpEndpointUrl(proposal.agentId),
+      mcpEndpointUrl: '',
       ...(this.env !== undefined ? { env: this.env } : {}),
       sandbox: this.config.sandbox,
       ...(this.criticTimeoutMs !== undefined ? { timeoutMs: this.criticTimeoutMs } : {}),
@@ -519,15 +621,7 @@ export class ProposalEvaluator {
 
     if (result.advanceToHumanGate) {
       if (this.autoApproveHumanGate) {
-        this.store.transaction(() => {
-          this.store.recordProposalHumanDecision(proposal.id, 'accepted')
-          this.store.setRunWinnerProposal(run.id, proposal.id)
-        })
-        await this.callbacks.onImmediateWinner({
-          proposalId: proposal.id,
-          outcome: 'accepted',
-          stopReason: `Adversarial Critic approved proposal ${proposal.id} (headless auto-accept)`,
-        })
+        await this.autoAcceptApprovedProposal(result.proposal)
       } else {
         await this.openHumanGate(result.proposal, result)
       }

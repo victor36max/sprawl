@@ -37,6 +37,23 @@ interface AgentRouterState {
 }
 
 /**
+ * Counts unread messages across all wake-eligible subscribed channels for `agentId`,
+ * explicitly excluding `#dead-ends` (which must never wake sleeping agents or suppress
+ * clean-exit stall detection).
+ */
+export function countWakeEligibleUnreadMessages(store: SprawlStore, agentId: string): number {
+  const subscribed = store.getSubscribedChannelsForAgent(agentId)
+  let total = 0
+  for (const channel of subscribed) {
+    if (channel.kind === 'dead_ends') {
+      continue
+    }
+    total += store.countUnreadMessages(agentId, channel.id)
+  }
+  return total
+}
+
+/**
  * Coordinates turn-boundary push + MCP pull message delivery and sleeping-agent wakeups.
  *
  * Invariants:
@@ -238,8 +255,8 @@ export class MessageRouter {
   }
 
   /**
-   * Checks whether `agentId` currently has any unread messages or queued direct prompts
-   * without advancing SQLite read watermarks.
+   * Checks whether `agentId` currently has any wake-eligible unread messages or queued direct
+   * prompts without advancing SQLite read watermarks (`#dead-ends` never wakes sleeping agents).
    */
   hasPendingWork(agentId: string): boolean {
     if (this.hasPendingDirectPrompts(agentId)) {
@@ -249,11 +266,18 @@ export class MessageRouter {
     if (agent === null || TERMINAL_AGENT_STATUSES.has(agent.status)) {
       return false
     }
-    return this.store.countUnreadMessages(agentId) > 0
+    return countWakeEligibleUnreadMessages(this.store, agentId) > 0
   }
 
   private buildNextTurnPayload(agent: AgentRecord): TurnBoundaryDecision {
     const state = this.getOrCreateState(agent.id)
+    if (
+      state.pendingDirectPrompts.length === 0 &&
+      countWakeEligibleUnreadMessages(this.store, agent.id) === 0
+    ) {
+      return { action: 'sleep' }
+    }
+
     const directPrompts = state.pendingDirectPrompts.splice(0, state.pendingDirectPrompts.length)
 
     const subscribedChannels = this.store.getSubscribedChannelsForAgent(agent.id)

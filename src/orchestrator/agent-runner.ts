@@ -44,6 +44,7 @@ export interface AgentRunnerCallbacks {
   readonly emit: (event: OrchestratorEvent) => void
   readonly getMcpEndpointUrl: (agentId: string) => string
   readonly isRunActive: () => boolean
+  readonly isAgentExpanding?: (agentId: string) => boolean
   readonly onReconcileStore: () => Promise<void>
   readonly onCheckRunCaps: () => Promise<boolean>
   readonly onStallDetected: (decision: WatchdogStallDecision) => Promise<void>
@@ -199,7 +200,9 @@ export class AgentRunner {
       // Nothing unread or pending after all; remain sleeping and let caller free slot.
       if (agent.status !== 'sleeping' && !TERMINAL_AGENT_STATUSES.has(agent.status)) {
         const previousStatus = agent.status
-        const updated = this.store.transitionAgentStatus(agent.id, 'sleeping')
+        const updated = this.store.transitionAgentStatus(agent.id, 'sleeping', {
+          force: previousStatus === 'queued',
+        })
         this.emitStatusChange(updated, previousStatus)
       }
       return false
@@ -283,7 +286,9 @@ export class AgentRunner {
       } else {
         if (agent.status !== 'sleeping' && !TERMINAL_AGENT_STATUSES.has(agent.status)) {
           const previousStatus = agent.status
-          const updated = this.store.transitionAgentStatus(agent.id, 'sleeping')
+          const updated = this.store.transitionAgentStatus(agent.id, 'sleeping', {
+            force: previousStatus === 'queued',
+          })
           this.emitStatusChange(updated, previousStatus)
         }
         return false
@@ -517,17 +522,25 @@ export class AgentRunner {
           if (turnStall !== null) {
             await this.callbacks.onStallDetected(turnStall)
             const afterStall = this.store.getAgent(agentId)
+            const isExpanding = this.callbacks.isAgentExpanding?.(agentId) === true
             if (
               afterStall === null ||
               TERMINAL_AGENT_STATUSES.has(afterStall.status) ||
-              afterStall.status === 'sleeping'
+              afterStall.status === 'sleeping' ||
+              isExpanding
             ) {
+              let latest = afterStall
+              if (latest !== null && latest.status === 'running') {
+                const previousStatus = latest.status
+                latest = this.store.transitionAgentStatus(agentId, 'sleeping')
+                this.emitStatusChange(latest, previousStatus)
+              }
               this.router.markTurnEnded(agentId)
               this.semaphore.release(agentId)
-              if (afterStall?.status === 'sleeping') {
-                this.callbacks.onAgentSlept(afterStall)
+              if (latest?.status === 'sleeping') {
+                this.callbacks.onAgentSlept(latest)
               }
-              if (afterStall === null || TERMINAL_AGENT_STATUSES.has(afterStall.status)) {
+              if (latest === null || TERMINAL_AGENT_STATUSES.has(latest.status)) {
                 return
               }
               continue

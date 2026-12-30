@@ -193,4 +193,88 @@ describe('MessageRouter', () => {
       expect(drained.message).toContain('Need clarification on cache key')
     }
   })
+
+  it('excludes #dead-ends from hasPendingWork and onTurnComplete while still delivering them passively on next real wake', () => {
+    const store = createTestStore()
+    const { run, channels } = store.createRun({
+      id: 'run-router-dead-ends',
+      prompt: 'test',
+      mode: 'non-repo',
+      rootPath: '/tmp/test',
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 10,
+      maxConcurrent: 2,
+    })
+
+    const a1 = store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'H1',
+      angle: 'A1',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'running',
+      workspacePath: '/tmp/a1',
+      scopedChannelId: channels.rootScoped.id,
+    })
+    const a2 = store.createAgent({
+      id: 'a2',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'H2',
+      angle: 'A2',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'sleeping',
+      workspacePath: '/tmp/a2',
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    const wakes: WakeRequest[] = []
+    const router = new MessageRouter({
+      store,
+      runId: run.id,
+      onWakeAgent: (req) => wakes.push(req),
+    })
+
+    router.markTurnStarted(a1.id)
+    store.postChannelMessage({
+      runId: run.id,
+      channelId: channels.deadEnds.id,
+      senderAgentId: a2.id,
+      senderLabel: 'a2 (pi)',
+      body: 'Dead end: brute force OOMs',
+    })
+
+    // Unread #dead-ends alone must NOT count as pending wake work or trigger an extra turn
+    expect(router.hasPendingWork(a1.id)).toBe(false)
+    expect(router.onTurnComplete(a1.id)).toEqual({ action: 'sleep' })
+    expect(wakes).toHaveLength(0)
+
+    // Once a real wake-eligible message arrives, the passive #dead-ends message is included too
+    store.transitionAgentStatus(a1.id, 'sleeping')
+    const finding = store.postChannelMessage({
+      runId: run.id,
+      channelId: channels.findings.id,
+      senderAgentId: a2.id,
+      senderLabel: 'a2 (pi)',
+      body: 'Breakthrough: use streaming index',
+    })
+    router.routeMessagePosted({
+      channel: channels.findings,
+      message: finding,
+      senderAgentId: a2.id,
+    })
+    expect(wakes).toHaveLength(1)
+    expect(router.hasPendingWork(a1.id)).toBe(true)
+
+    const digest = router.drainWakeDigest(a1.id)
+    expect(digest.action).toBe('send_turn')
+    if (digest.action === 'send_turn') {
+      expect(digest.message).toContain('Breakthrough: use streaming index')
+      expect(digest.message).toContain('Dead end: brute force OOMs')
+    }
+  })
 })

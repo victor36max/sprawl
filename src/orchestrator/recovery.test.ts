@@ -162,7 +162,6 @@ describe('orchestrator/recovery', () => {
       autoApproveHumanGate: false,
       callbacks: {
         emit: () => {},
-        getMcpEndpointUrl: () => '',
         isRunActive: () => true,
         onScheduleWake: (id) => woken.push(id),
         onRequestQuiescenceCheck: () => {},
@@ -243,5 +242,219 @@ describe('orchestrator/recovery', () => {
     expect(nextEventId).toBeGreaterThan(lastProcessedEventId)
     expect(reconciledLaunches).toEqual(['a1.1'])
     expect(woken).toContain('a2')
+  })
+
+  it('rejects resuming terminal runs, marks orphaned critic rows terminal, auto-accepts approved proposals on headless resume, and handles sprawl-ctl reconciliation parity + errors', async () => {
+    const root = makeTempDir('sprawl-rec-edge-')
+    const detection = await detectWorkspace(root)
+    const wm = createWorkspaceManager({ runId: 'rec-term', detection })
+    await wm.init()
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    const { run: termRun } = store.createRun({
+      id: 'rec-term',
+      prompt: 'Already finished',
+      mode: 'non-repo',
+      rootPath: root,
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 6,
+      maxConcurrent: 2,
+      status: 'completed',
+    })
+    expect(() =>
+      initializeResumedRunRecord({ store, workspaceManager: wm, runId: termRun.id }),
+    ).toThrow(OrchestratorError)
+
+    // Headless resume with orphaned running critic + Critic-approved pending proposal
+    const wm2 = createWorkspaceManager({ runId: 'rec-headless', detection })
+    await wm2.init()
+    const { run: headlessRun, channels } = store.createRun({
+      id: 'rec-headless',
+      prompt: 'Resume headless approved proposal',
+      mode: 'non-repo',
+      rootPath: root,
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 6,
+      maxConcurrent: 2,
+    })
+    const ws1 = await wm2.createRootWorkspace('a1')
+    store.createAgent({
+      id: 'a1',
+      runId: headlessRun.id,
+      depth: 0,
+      hypothesis: 'H1',
+      angle: 'A1',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'sleeping',
+      workspacePath: ws1.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+    const orphanedCritic = store.createAgent({
+      id: 'critic-orphan',
+      runId: headlessRun.id,
+      depth: 0,
+      role: 'critic',
+      hypothesis: 'Audit',
+      angle: 'Refute',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'running',
+      workspacePath: ws1.path,
+    })
+    const approved = store.createProposal({
+      runId: headlessRun.id,
+      agentId: 'a1',
+      summary: 'Approved before crash',
+    })
+    store.recordProposalCriticVerdict(approved.id, {
+      criticAgentId: orphanedCritic.id,
+      verdict: 'approved',
+    })
+    store.recordProposalHumanDecision(approved.id, 'pending')
+    store.updateRunStatus(headlessRun.id, 'paused_human')
+
+    const { run: resumedHeadless, lastProcessedEventId } = initializeResumedRunRecord({
+      store,
+      workspaceManager: wm2,
+      runId: headlessRun.id,
+    })
+    // Orphaned running critic is marked terminal ('cancelled'), never left stranded as 'queued'
+    expect(store.getAgent(orphanedCritic.id)?.status).toBe('cancelled')
+
+    const winners: string[] = []
+    const sem = new ConcurrencySemaphore(2)
+    const router = new MessageRouter({ store, runId: headlessRun.id, onWakeAgent: () => {} })
+    const wd = new SwarmWatchdog({ store, runId: headlessRun.id, startedAtMs: 0 })
+    const evaluator = new ProposalEvaluator({
+      runId: headlessRun.id,
+      store,
+      workspaceManager: wm2,
+      drivers: new Map<HarnessKind, CliDriver>(),
+      config: CONFIG,
+      semaphore: sem,
+      router,
+      watchdog: wd,
+      signal: new AbortController().signal,
+      autoApproveHumanGate: true,
+      callbacks: {
+        emit: () => {},
+        isRunActive: () => true,
+        onScheduleWake: () => {},
+        onRequestQuiescenceCheck: () => {},
+        onImmediateWinner: async (params) => {
+          winners.push(params.proposalId)
+        },
+      },
+    })
+
+    await recoverResumedRunState({
+      store,
+      workspaceManager: wm2,
+      config: CONFIG,
+      run: resumedHeadless,
+      router,
+      evaluator,
+      autoApproveHumanGate: true,
+      emit: () => {},
+      scheduleLaunch: () => {},
+      scheduleWake: () => {},
+    })
+
+    // Headless resume auto-accepted the approved proposal without opening interactive Human Gate
+    expect(winners).toEqual([approved.id])
+    expect(evaluator.getPendingHumanGate()).toBeNull()
+    expect(store.getProposal(approved.id)?.humanDecision).toBe('accepted')
+
+    // Out-of-process sprawl-ctl children_spawned with missing parent workspace fails child instead of launching
+    const badParent = store.createAgent({
+      id: 'missing-parent',
+      runId: headlessRun.id,
+      depth: 0,
+      hypothesis: 'Missing WS',
+      angle: 'Edge',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'sleeping',
+      workspacePath: join(wm2.directories.sandboxesDir, 'missing-parent'),
+      scopedChannelId: channels.rootScoped.id,
+    })
+    const badChild = store.createAgent({
+      id: 'missing-parent.1',
+      runId: headlessRun.id,
+      parentId: badParent.id,
+      depth: 1,
+      hypothesis: 'Orphan child',
+      angle: 'Edge',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'queued',
+      workspacePath: join(wm2.directories.sandboxesDir, 'missing-parent.1'),
+      scopedChannelId: channels.rootScoped.id,
+    })
+    store.appendEvent({
+      runId: headlessRun.id,
+      agentId: badParent.id,
+      kind: 'children_spawned',
+      payload: { parentId: badParent.id, childIds: [badChild.id] },
+    })
+
+    // Out-of-process solution_proposed emits proposal_created and notifies sleeping parent
+    const childCh = store.createScopedChannelForParent(headlessRun.id, 'a1')
+    const goodChild = store.createAgent({
+      id: 'a1.1',
+      runId: headlessRun.id,
+      parentId: 'a1',
+      depth: 1,
+      hypothesis: 'Good child',
+      angle: 'CLI fallback',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'running',
+      workspacePath: ws1.path,
+      scopedChannelId: childCh.id,
+    })
+    const extProposal = store.createProposal({
+      runId: headlessRun.id,
+      agentId: goodChild.id,
+      summary: 'CLI fallback proposal',
+    })
+    store.appendEvent({
+      runId: headlessRun.id,
+      agentId: goodChild.id,
+      kind: 'solution_proposed',
+      payload: { proposalId: extProposal.id },
+    })
+
+    const launched: string[] = []
+    const failedAgents: string[] = []
+    const emittedTypes: string[] = []
+    await reconcileStoreEvents({
+      runId: headlessRun.id,
+      store,
+      workspaceManager: wm2,
+      router,
+      watchdog: wd,
+      evaluator,
+      handledEventIds: new Set<number>(),
+      lastProcessedEventId,
+      emit: (ev) => emittedTypes.push(ev.type),
+      onAgentFailed: async (agent) => {
+        failedAgents.push(agent.id)
+      },
+      scheduleLaunch: (id) => launched.push(id),
+      terminatePruned: async () => {},
+    })
+
+    // Workspace creation failure did NOT launch badChild and marked it failed
+    expect(launched).not.toContain(badChild.id)
+    expect(failedAgents).toContain(badChild.id)
+    expect(store.getAgent(badChild.id)?.status).toBe('failed')
+    // Out-of-process solution_proposed emitted proposal_created and queued parent notification
+    expect(emittedTypes).toContain('proposal_created')
+    expect(router.hasPendingDirectPrompts('a1')).toBe(true)
   })
 })

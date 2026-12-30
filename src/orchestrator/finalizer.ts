@@ -526,14 +526,12 @@ export async function completeRunFinalization(params: {
     promotion = finalized.promotion
     reportPath = finalized.reportPath
 
-    if (outcome !== 'cancelled') {
-      await workspaceManager
-        .cleanupRunWorkspaces({
-          ...(winnerAgent !== null ? { preserveAgentIds: [winnerAgent.id] } : {}),
-          removeInternalRefs: true,
-        })
-        .catch(() => {})
-    }
+    await workspaceManager
+      .cleanupRunWorkspaces({
+        ...(winnerAgent !== null ? { preserveAgentIds: [winnerAgent.id] } : {}),
+        removeInternalRefs: true,
+      })
+      .catch(() => {})
   }
 
   store.appendEvent({

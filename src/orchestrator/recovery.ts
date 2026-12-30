@@ -1,5 +1,7 @@
+import { formatErrorMessage } from '@/adapters/driver'
 import type { ResolvedRunConfig } from '@/config/loader'
 import { createPoolDistributor } from '@/config/pool'
+import { notifyParentOfSolutionProposal } from '@/orchestrator/controls'
 import type { ProposalEvaluator } from '@/orchestrator/evaluator'
 import { collectChannelMessagesByName } from '@/orchestrator/finalizer'
 import { buildRootCohortSpecs } from '@/orchestrator/prompts'
@@ -14,6 +16,7 @@ import {
   DEFAULT_CHANNEL_NAMES,
   TERMINAL_AGENT_STATUSES,
   nowIso,
+  type AgentRecord,
   type Clock,
   type ProposalRecord,
   type RunRecord,
@@ -21,6 +24,12 @@ import {
 } from '@/store/index'
 import type { WorkspaceManager } from '@/workspace/manager'
 import { WorkspaceError } from '@/workspace/types'
+
+const TERMINAL_RUN_STATUSES: ReadonlySet<RunRecord['status']> = new Set([
+  'completed',
+  'failed',
+  'cancelled',
+])
 
 function isWorkspaceNotFound(error: unknown): boolean {
   return error instanceof WorkspaceError && error.code === 'WORKSPACE_NOT_FOUND'
@@ -81,11 +90,27 @@ export function initializeResumedRunRecord(params: {
       `Cannot resume run "${targetRunId}": not found in SQLite store`,
     )
   }
+  if (TERMINAL_RUN_STATUSES.has(existing.status)) {
+    throw new OrchestratorError(
+      'INVALID_STATE',
+      `Cannot resume run "${existing.id}": run is already in terminal status "${existing.status}"`,
+      { runId: existing.id, status: existing.status },
+    )
+  }
 
   const existingEvents = params.store.listEvents(existing.id)
   let lastProcessedEventId = existingEvents[existingEvents.length - 1]?.id ?? 0
 
   params.store.resetOrphanedRunningAgents(existing.id, { recordEvent: true })
+
+  // Orphaned critic rows are never rescheduled as workers; mark any non-terminal critic
+  // terminal so fresh Critic evaluations can re-run pending proposals cleanly.
+  const criticAgents = params.store.listAgents(existing.id, { role: 'critic' })
+  for (const critic of criticAgents) {
+    if (!TERMINAL_AGENT_STATUSES.has(critic.status)) {
+      params.store.transitionAgentStatus(critic.id, 'cancelled')
+    }
+  }
 
   const afterResetEvents = params.store.listEvents(existing.id, {
     afterId: lastProcessedEventId,
@@ -253,18 +278,31 @@ export async function recoverResumedRunState(params: {
   }
 
   const allProposals = store.listProposals(run.id)
-  const pendingGateProposal = allProposals.find(
+  const pendingApprovedProposals = allProposals.filter(
     (proposal) =>
       proposal.criticVerdict === 'approved' &&
       (proposal.humanDecision === null || proposal.humanDecision === 'pending'),
   )
 
-  if (
-    pendingGateProposal !== undefined &&
-    (run.status === 'paused_human' || !autoApproveHumanGate)
-  ) {
-    evaluator.markEvaluated(pendingGateProposal.id)
-    await evaluator.openHumanGate(pendingGateProposal, null)
+  if (pendingApprovedProposals.length > 0) {
+    const firstApproved = pendingApprovedProposals[0]
+    if (firstApproved !== undefined) {
+      if (autoApproveHumanGate) {
+        evaluator.markEvaluated(firstApproved.id)
+        await evaluator.autoAcceptApprovedProposal(firstApproved)
+        return
+      }
+      for (const proposal of pendingApprovedProposals) {
+        evaluator.markEvaluated(proposal.id)
+      }
+      await evaluator.openHumanGate(firstApproved, null)
+      for (let i = 1; i < pendingApprovedProposals.length; i += 1) {
+        const queuedProposal = pendingApprovedProposals[i]
+        if (queuedProposal !== undefined) {
+          evaluator.enqueuePendingHumanGate(queuedProposal, null)
+        }
+      }
+    }
   } else if (run.status === 'paused_human') {
     store.updateRunStatus(run.id, 'running')
   }
@@ -290,6 +328,30 @@ export async function recoverResumedRunState(params: {
   }
 }
 
+export function markStoreEventHandled(params: {
+  readonly store: SprawlStore
+  readonly runId: string | null
+  readonly lastProcessedEventId: number
+  readonly handledEventIds: Set<number>
+  readonly kind: string
+  readonly matches: (payload: Readonly<Record<string, unknown>>) => boolean
+}): void {
+  if (params.runId === null) {
+    return
+  }
+  const events = params.store.listEvents(params.runId, {
+    afterId: params.lastProcessedEventId,
+    kind: params.kind,
+  })
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const ev = events[i]
+    if (ev !== undefined && !params.handledEventIds.has(ev.id) && params.matches(ev.payload)) {
+      params.handledEventIds.add(ev.id)
+      return
+    }
+  }
+}
+
 export interface ReconcileStoreEventsParams {
   readonly runId: string
   readonly store: SprawlStore
@@ -299,8 +361,44 @@ export interface ReconcileStoreEventsParams {
   readonly evaluator: ProposalEvaluator
   readonly handledEventIds: Set<number>
   readonly lastProcessedEventId: number
+  readonly clock?: Clock
+  readonly emit?: (event: OrchestratorEvent) => void
+  readonly onParentSpawnedChildren?: (parentId: string) => void
+  readonly onAgentFailed?: (agent: AgentRecord, detail: string) => Promise<void>
+  readonly onRequestQuiescenceCheck?: () => void
   readonly scheduleLaunch: (agentId: string, resumed: boolean) => void
   readonly terminatePruned: (agentIds: readonly string[], reason: string) => Promise<void>
+}
+
+async function failReconciledChild(params: {
+  readonly runId: string
+  readonly store: SprawlStore
+  readonly child: AgentRecord
+  readonly detail: string
+  readonly clock?: Clock
+  readonly emit?: (event: OrchestratorEvent) => void
+  readonly onAgentFailed?: (agent: AgentRecord, detail: string) => Promise<void>
+}): Promise<void> {
+  const fresh = params.store.getAgent(params.child.id)
+  if (fresh === null || TERMINAL_AGENT_STATUSES.has(fresh.status)) {
+    return
+  }
+  const previousStatus = fresh.status
+  const failed = params.store.transitionAgentStatus(fresh.id, 'failed')
+  params.store.appendEvent({
+    runId: params.runId,
+    agentId: fresh.id,
+    kind: 'agent_failed',
+    payload: { reason: params.detail, previousStatus },
+  })
+  params.emit?.({
+    type: 'agent_status_changed',
+    runId: params.runId,
+    timestamp: nowIso(params.clock),
+    agent: failed,
+    previousStatus,
+  })
+  await params.onAgentFailed?.(failed, params.detail)
 }
 
 /**
@@ -317,6 +415,11 @@ export async function reconcileStoreEvents(params: ReconcileStoreEventsParams): 
     watchdog,
     evaluator,
     handledEventIds,
+    clock,
+    emit,
+    onParentSpawnedChildren,
+    onAgentFailed,
+    onRequestQuiescenceCheck,
     scheduleLaunch,
     terminatePruned,
   } = params
@@ -334,23 +437,103 @@ export async function reconcileStoreEvents(params: ReconcileStoreEventsParams): 
     handledEventIds.add(event.id)
 
     if (event.kind === 'children_spawned') {
+      const parentId =
+        typeof event.payload['parentId'] === 'string' ? event.payload['parentId'] : event.agentId
+      const scopedChannelId =
+        typeof event.payload['scopedChannelId'] === 'string'
+          ? event.payload['scopedChannelId']
+          : null
       const childIds = Array.isArray(event.payload['childIds'])
         ? (event.payload['childIds'] as unknown[]).filter(
             (id): id is string => typeof id === 'string',
           )
         : []
+
+      if (parentId !== null) {
+        router.markSpawnedChildrenInTurn(parentId)
+        watchdog.recordProgress(parentId)
+        onParentSpawnedChildren?.(parentId)
+      }
+
+      const queuedChildren: AgentRecord[] = []
       for (const childId of childIds) {
         const child = store.getAgent(childId)
-        if (child === null || child.status !== 'queued') {
+        if (child !== null && child.status === 'queued') {
+          queuedChildren.push(child)
+        }
+      }
+
+      const readyChildren: AgentRecord[] = []
+      const missingByParent = new Map<string, AgentRecord[]>()
+
+      for (const child of queuedChildren) {
+        if (workspaceManager.getAgentWorkspace(child.id) !== undefined) {
+          readyChildren.push(child)
           continue
         }
-        if (workspaceManager.getAgentWorkspace(child.id) === undefined && child.parentId !== null) {
-          try {
-            await workspaceManager.reconnectAgentWorkspace(child.id)
-          } catch {
-            await workspaceManager.createChildWorkspace(child.parentId, child.id).catch(() => {})
+        try {
+          await workspaceManager.reconnectAgentWorkspace(child.id)
+          readyChildren.push(child)
+        } catch (error) {
+          if (isWorkspaceNotFound(error) && child.parentId !== null) {
+            const list = missingByParent.get(child.parentId) ?? []
+            list.push(child)
+            missingByParent.set(child.parentId, list)
+          } else {
+            await failReconciledChild({
+              runId,
+              store,
+              child,
+              detail: `Failed to reconnect workspace for spawned child "${child.id}": ${formatErrorMessage(error)}`,
+              ...(clock !== undefined ? { clock } : {}),
+              ...(emit !== undefined ? { emit } : {}),
+              ...(onAgentFailed !== undefined ? { onAgentFailed } : {}),
+            })
           }
         }
+      }
+
+      for (const [groupParentId, groupChildren] of missingByParent) {
+        try {
+          await workspaceManager.createChildWorkspaces(
+            groupParentId,
+            groupChildren.map((child) => child.id),
+          )
+          readyChildren.push(...groupChildren)
+        } catch (error) {
+          const detail = `Failed to create child workspaces from parent "${groupParentId}": ${formatErrorMessage(error)}`
+          for (const child of groupChildren) {
+            await failReconciledChild({
+              runId,
+              store,
+              child,
+              detail,
+              ...(clock !== undefined ? { clock } : {}),
+              ...(emit !== undefined ? { emit } : {}),
+              ...(onAgentFailed !== undefined ? { onAgentFailed } : {}),
+            })
+          }
+        }
+      }
+
+      if (readyChildren.length > 0 && parentId !== null) {
+        emit?.({
+          type: 'children_spawned',
+          runId,
+          timestamp: nowIso(clock),
+          parentId,
+          scopedChannelId: scopedChannelId ?? readyChildren[0]?.scopedChannelId ?? '',
+          children: readyChildren,
+          source: 'agent',
+        })
+      }
+      for (const child of readyChildren) {
+        emit?.({
+          type: 'agent_spawned',
+          runId,
+          timestamp: nowIso(clock),
+          agent: child,
+        })
         scheduleLaunch(child.id, false)
       }
     } else if (event.kind === 'branch_pruned') {
@@ -361,8 +544,27 @@ export async function reconcileStoreEvents(params: ReconcileStoreEventsParams): 
         : []
       const reason =
         typeof event.payload['reason'] === 'string' ? event.payload['reason'] : 'pruned'
+      const parentAgentId =
+        typeof event.payload['parentAgentId'] === 'string'
+          ? event.payload['parentAgentId']
+          : event.agentId
+      const targetAgentId =
+        typeof event.payload['targetAgentId'] === 'string'
+          ? event.payload['targetAgentId']
+          : (prunedIds[0] ?? '')
+
       if (prunedIds.length > 0) {
         await terminatePruned(prunedIds, reason)
+        emit?.({
+          type: 'branch_pruned',
+          runId,
+          timestamp: nowIso(clock),
+          parentAgentId,
+          targetAgentId,
+          prunedAgentIds: prunedIds,
+          reason,
+        })
+        onRequestQuiescenceCheck?.()
       }
     } else if (event.kind === 'solution_proposed') {
       const proposalId =
@@ -370,6 +572,13 @@ export async function reconcileStoreEvents(params: ReconcileStoreEventsParams): 
       if (proposalId !== null && !evaluator.hasEvaluated(proposalId)) {
         const proposal: ProposalRecord | null = store.getProposal(proposalId)
         if (proposal !== null) {
+          emit?.({
+            type: 'proposal_created',
+            runId,
+            timestamp: nowIso(clock),
+            proposal,
+          })
+          notifyParentOfSolutionProposal(store, router, proposal)
           evaluator.triggerEvaluation(proposal)
         }
       }
@@ -384,6 +593,14 @@ export async function reconcileStoreEvents(params: ReconcileStoreEventsParams): 
           const messages = collectChannelMessagesByName(store, runId, channel.name)
           const msg = messages.find((m) => m.id === messageId)
           if (msg !== undefined) {
+            emit?.({
+              type: 'message_posted',
+              runId,
+              timestamp: nowIso(clock),
+              message: msg,
+              channelKind: channel.kind,
+              channelName: channel.name,
+            })
             if (channel.kind === 'findings' && event.agentId !== null) {
               watchdog.recordFindingPosted(event.agentId, msg.body)
             }

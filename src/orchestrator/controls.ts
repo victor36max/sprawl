@@ -1,7 +1,8 @@
+import { randomUUID } from 'node:crypto'
 import type { CliDriver, HarnessKind } from '@/adapters/driver'
 import type { ResolvedRunConfig } from '@/config/loader'
 import type { SprawlToolService } from '@/mcp/tool-service'
-import type { SpawnChildSpec, SpawnChildrenToolResult } from '@/mcp/types'
+import type { HarnessPoolProfile, SpawnChildSpec, SpawnChildrenToolResult } from '@/mcp/types'
 import { synthesizeDiverseChildren } from '@/orchestrator/finalizer'
 import { formatParentChildCompletionAlert } from '@/orchestrator/prompts'
 import type { MessageRouter } from '@/orchestrator/router'
@@ -24,9 +25,206 @@ import {
   type ChannelRecord,
   type Clock,
   type MessageRecord,
+  type ProposalRecord,
+  type RunRecord,
   type SprawlStore,
 } from '@/store/index'
 import type { WorkspaceManager } from '@/workspace/manager'
+
+export function buildMcpHarnessPool(config: ResolvedRunConfig): readonly HarnessPoolProfile[] {
+  return config.pool.profiles.map((profile) => ({
+    name: profile.name,
+    harness: profile.harness,
+    model: profile.model ?? null,
+  }))
+}
+
+export function markAgentBranchExhausted(params: {
+  readonly runId: string | null
+  readonly store: SprawlStore
+  readonly semaphore: ConcurrencySemaphore
+  readonly router: MessageRouter
+  readonly scheduledAgents: Set<string>
+  readonly pendingWakeAgents: Set<string>
+  readonly agentId: string
+  readonly clock?: Clock
+  readonly emit: (event: OrchestratorEvent) => void
+  readonly hasLiveSession: (agentId: string) => boolean
+  readonly stopAgent: (agentId: string) => Promise<void>
+  readonly trackTask: (task: Promise<void>) => void
+  readonly awaitStop: boolean
+}): Promise<void> {
+  const { runId, store, semaphore, router, scheduledAgents, pendingWakeAgents, agentId } = params
+  if (runId === null) {
+    return Promise.resolve()
+  }
+  const agent = store.getAgent(agentId)
+  if (agent !== null && !TERMINAL_AGENT_STATUSES.has(agent.status)) {
+    const previousStatus = agent.status
+    const updated = store.transitionAgentStatus(agent.id, 'completed')
+    params.emit({
+      type: 'agent_status_changed',
+      runId,
+      timestamp: nowIso(params.clock),
+      agent: updated,
+      previousStatus,
+    })
+  }
+
+  semaphore.cancelQueued(agentId, 'branch_exhausted')
+  scheduledAgents.delete(agentId)
+  pendingWakeAgents.delete(agentId)
+  router.clearAgent(agentId)
+
+  if (params.hasLiveSession(agentId) || semaphore.hasActive(agentId)) {
+    const stopTask = params.stopAgent(agentId)
+    params.trackTask(stopTask)
+    if (params.awaitStop) {
+      return stopTask
+    }
+  }
+  return Promise.resolve()
+}
+
+export function resolveBestVerifiedProposal(
+  store: SprawlStore,
+  run: RunRecord,
+): ProposalRecord | null {
+  return run.winnerProposalId !== null
+    ? store.getProposal(run.winnerProposalId)
+    : store.getBestVerifiedProposal(run.id, run.verifyDirection ?? 'max')
+}
+
+export function allocateChildAgentId(
+  store: SprawlStore,
+  parent: AgentRecord,
+  index: number,
+): string {
+  let seq = index + 1
+  for (;;) {
+    const candidate = `${parent.id}.${String(seq)}`
+    if (candidate.length <= 100 && store.getAgent(candidate) === null) {
+      return candidate
+    }
+    if (candidate.length > 100) {
+      return `a-${randomUUID().replace(/-/g, '').slice(0, 10)}`
+    }
+    seq += 1
+  }
+}
+
+export function notifyParentOfSolutionProposal(
+  store: SprawlStore,
+  router: MessageRouter,
+  proposal: ProposalRecord,
+): void {
+  const proposer = store.getAgent(proposal.agentId)
+  if (proposer === null || proposer.parentId === null) {
+    return
+  }
+  const parent = store.getAgent(proposer.parentId)
+  if (parent !== null && parent.status === 'sleeping') {
+    router.enqueueDirectPrompt(
+      parent.id,
+      `Child branch \`${proposer.id}\` called \`propose_solution\` (${proposal.id}): ${proposal.summary}`,
+      { reason: 'child_proposed_solution', priority: 12 },
+    )
+  }
+}
+
+export function notifyParentOfAgentFailure(params: {
+  readonly store: SprawlStore
+  readonly router: MessageRouter
+  readonly agent: AgentRecord
+  readonly detail: string
+  readonly scheduleWake: (agentId: string, reason: string, priority: number) => void
+}): void {
+  const { store, router, agent, detail, scheduleWake } = params
+  if (agent.parentId === null) {
+    return
+  }
+  const parent = store.getAgent(agent.parentId)
+  if (parent !== null && !TERMINAL_AGENT_STATUSES.has(parent.status)) {
+    router.enqueueDirectPrompt(
+      parent.id,
+      formatParentChildCompletionAlert({ child: agent, status: 'failed', detail }),
+      { reason: 'child_failed', priority: 14 },
+    )
+    scheduleWake(parent.id, 'child_failed', 14)
+  }
+}
+
+export function recordCapReached(params: {
+  readonly runId: string | null
+  readonly store: SprawlStore
+  readonly cap: CapKind
+  readonly detail: string
+  readonly clock?: Clock
+  readonly emit: (event: OrchestratorEvent) => void
+}): void {
+  if (params.runId === null) {
+    return
+  }
+  params.store.appendEvent({
+    runId: params.runId,
+    agentId: null,
+    kind: 'cap_reached',
+    payload: { cap: params.cap, detail: params.detail },
+  })
+  params.emit({
+    type: 'cap_reached',
+    runId: params.runId,
+    timestamp: nowIso(params.clock),
+    cap: params.cap,
+    detail: params.detail,
+  })
+}
+
+export async function terminatePrunedAgentSubtree(params: {
+  readonly runId: string | null
+  readonly store: SprawlStore
+  readonly workspaceManager: WorkspaceManager
+  readonly semaphore: ConcurrencySemaphore
+  readonly router: MessageRouter
+  readonly scheduledAgents: Set<string>
+  readonly pendingWakeAgents: Set<string>
+  readonly winningProposalId: string | null
+  readonly agentIds: readonly string[]
+  readonly reason: string
+  readonly stopAgent: (agentId: string) => Promise<void>
+}): Promise<void> {
+  const {
+    runId,
+    store,
+    workspaceManager,
+    semaphore,
+    router,
+    scheduledAgents,
+    pendingWakeAgents,
+    winningProposalId,
+    agentIds,
+    reason,
+    stopAgent,
+  } = params
+  for (const id of agentIds) {
+    semaphore.cancelQueued(id, reason)
+    scheduledAgents.delete(id)
+    pendingWakeAgents.delete(id)
+    router.clearAgent(id)
+  }
+  await Promise.allSettled(agentIds.map((id) => stopAgent(id)))
+  const resolvedWinnerProposalId =
+    winningProposalId ?? (runId !== null ? store.getRun(runId)?.winnerProposalId : null)
+  const winnerAgentId =
+    resolvedWinnerProposalId !== null && resolvedWinnerProposalId !== undefined
+      ? store.getProposal(resolvedWinnerProposalId)?.agentId
+      : null
+  for (const id of agentIds) {
+    if (id !== winnerAgentId) {
+      await workspaceManager.removeAgentWorkspace(id).catch(() => {})
+    }
+  }
+}
 
 export function buildOrchestratorSnapshot(params: {
   readonly runId: string
@@ -59,11 +257,9 @@ export function buildOrchestratorSnapshot(params: {
   }
 
   const bestProposal =
-    run.winnerProposalId !== null
-      ? store.getProposal(run.winnerProposalId)
-      : run.verifyMode === 'numeric'
-        ? store.getBestVerifiedProposal(runId, run.verifyDirection ?? 'max')
-        : null
+    run.winnerProposalId !== null || run.verifyMode === 'numeric'
+      ? resolveBestVerifiedProposal(store, run)
+      : null
 
   return {
     run,
@@ -183,6 +379,7 @@ export async function pruneBranchManually(params: {
   readonly reason: string
   readonly clock?: Clock
   readonly emit: (event: OrchestratorEvent) => void
+  readonly onEventAppended?: (eventId: number) => void
   readonly terminateAndCleanup: (agentIds: readonly string[], reason: string) => Promise<void>
   readonly requestQuiescenceCheck: () => void
 }): Promise<readonly AgentRecord[]> {
@@ -194,6 +391,7 @@ export async function pruneBranchManually(params: {
     reason,
     clock,
     emit,
+    onEventAppended,
     terminateAndCleanup,
     requestQuiescenceCheck,
   } = params
@@ -212,6 +410,7 @@ export async function pruneBranchManually(params: {
   const prunedRecords: AgentRecord[] = []
   const deadEndsChannel = store.getChannelByName(runId, DEFAULT_CHANNEL_NAMES.deadEnds)
   let deadEndsMessage: MessageRecord | null = null
+  let appendedEventId: number | null = null
 
   store.transaction(() => {
     for (const agent of toPrune) {
@@ -248,7 +447,7 @@ export async function pruneBranchManually(params: {
       })
     }
 
-    store.appendEvent({
+    const appendedEvent = store.appendEvent({
       runId,
       agentId: target.id,
       kind: 'branch_pruned',
@@ -260,7 +459,12 @@ export async function pruneBranchManually(params: {
         manual: true,
       },
     })
+    appendedEventId = appendedEvent.id
   })
+
+  if (appendedEventId !== null) {
+    onEventAppended?.(appendedEventId)
+  }
 
   const prunedIds = prunedRecords.map((a) => a.id)
   await terminateAndCleanup(prunedIds, reason)
@@ -313,6 +517,7 @@ export async function expandBranch(params: {
   readonly config: ResolvedRunConfig
   readonly semaphore: ConcurrencySemaphore
   readonly scheduledAgents: Set<string>
+  readonly pendingWakeAgents?: Set<string>
   readonly toolService: SprawlToolService
   readonly agentId: string
   readonly customChildren?: readonly SpawnChildSpec[]
@@ -323,6 +528,9 @@ export async function expandBranch(params: {
   readonly clock?: Clock
   readonly emit: (event: OrchestratorEvent) => void
   readonly emitCapReached: (cap: CapKind, detail: string) => void
+  readonly stopRunningAgent?: (agentId: string, reason: string) => Promise<void>
+  readonly onBeforeSpawn?: (agentId: string, source: 'manual' | 'watchdog' | 'human_gate') => void
+  readonly onAfterSpawn?: (agentId: string) => void
 }): Promise<SpawnChildrenToolResult> {
   const {
     runId,
@@ -332,6 +540,7 @@ export async function expandBranch(params: {
     config,
     semaphore,
     scheduledAgents,
+    pendingWakeAgents,
     toolService,
     agentId,
     customChildren,
@@ -340,6 +549,9 @@ export async function expandBranch(params: {
     clock,
     emit,
     emitCapReached,
+    stopRunningAgent,
+    onBeforeSpawn,
+    onAfterSpawn,
   } = params
 
   const run = store.getRun(runId)
@@ -382,9 +594,9 @@ export async function expandBranch(params: {
   if (agent.status === 'queued') {
     semaphore.cancelQueued(agent.id, 'expanded_before_start')
     scheduledAgents.delete(agent.id)
+    pendingWakeAgents?.delete(agent.id)
     const previousStatus = agent.status
-    const running = store.transitionAgentStatus(agent.id, 'running')
-    const slept = store.transitionAgentStatus(running.id, 'sleeping')
+    const slept = store.transitionAgentStatus(agent.id, 'sleeping', { force: true })
     emit({
       type: 'agent_status_changed',
       runId,
@@ -392,14 +604,40 @@ export async function expandBranch(params: {
       agent: slept,
       previousStatus,
     })
+  } else if (agent.status === 'running') {
+    semaphore.cancelQueued(agent.id, 'expanded_while_running')
+    scheduledAgents.delete(agent.id)
+    pendingWakeAgents?.delete(agent.id)
+    await stopRunningAgent?.(agent.id, 'expanded_while_running')
+    const afterStop = store.getAgent(agent.id)
+    if (afterStop === null || TERMINAL_AGENT_STATUSES.has(afterStop.status)) {
+      throw new OrchestratorError(
+        'INVALID_STATE',
+        `Cannot expand agent "${agentId}" after stopping: status is "${afterStop?.status ?? 'missing'}"`,
+      )
+    }
+    if (afterStop.status === 'running') {
+      const slept = store.transitionAgentStatus(agent.id, 'sleeping')
+      emit({
+        type: 'agent_status_changed',
+        runId,
+        timestamp: nowIso(clock),
+        agent: slept,
+        previousStatus: 'running',
+      })
+    }
+  } else {
+    semaphore.cancelQueued(agent.id, 'expanded_before_wake')
+    pendingWakeAgents?.delete(agent.id)
   }
 
+  const parentForSynth = store.getAgent(agent.id) ?? agent
   const childrenSpecs =
     customChildren ??
     (await synthesizeDiverseChildren({
       store,
       run,
-      parent: agent,
+      parent: parentForSynth,
       drivers,
       config,
       runDir: workspaceManager.directories.runDir,
@@ -412,24 +650,15 @@ export async function expandBranch(params: {
       signal,
     }))
 
-  const result = await toolService.spawnChildren(
-    { runId, agentId: agent.id },
-    { children: [...childrenSpecs] },
-  )
-
-  if (source !== 'manual') {
-    emit({
-      type: 'children_spawned',
-      runId,
-      timestamp: nowIso(clock),
-      parentId: result.parent.id,
-      scopedChannelId: result.scopedChannel.id,
-      children: result.children,
-      source,
-    })
+  onBeforeSpawn?.(agent.id, source)
+  try {
+    return await toolService.spawnChildren(
+      { runId, agentId: agent.id },
+      { children: [...childrenSpecs] },
+    )
+  } finally {
+    onAfterSpawn?.(agent.id)
   }
-
-  return result
 }
 
 export function cancelRemainingNonTerminalAgents(params: {

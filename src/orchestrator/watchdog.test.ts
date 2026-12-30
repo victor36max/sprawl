@@ -149,4 +149,46 @@ describe('SwarmWatchdog', () => {
     const timeCap = wd.checkRunCaps()
     expect(timeCap?.cap).toBe('max_time')
   })
+
+  it('does not let unread #dead-ends messages suppress clean-exit stall detection', () => {
+    const store = createTestStore()
+    const { run, channels } = store.createRun({
+      id: 'run-wd-dead-ends',
+      prompt: 'test',
+      mode: 'non-repo',
+      rootPath: '/tmp/test',
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 10,
+      maxConcurrent: 2,
+    })
+
+    const a1 = store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'H1',
+      angle: 'A1',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'sleeping',
+      workspacePath: '/tmp/a1',
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    // Post an unread #dead-ends message from orchestrator (e.g. from pruning another branch)
+    store.postChannelMessage({
+      runId: run.id,
+      channelId: channels.deadEnds.id,
+      senderAgentId: null,
+      senderLabel: 'orchestrator',
+      body: '[Pruned Branch] a2',
+    })
+
+    const wd = new SwarmWatchdog({ store, runId: run.id, startedAtMs: 0 })
+    const stall = wd.evaluateCleanExit(a1.id)
+    expect(stall).not.toBeNull()
+    expect(stall?.reason).toBe('clean_exit_unresolved')
+    expect(stall?.action).toBe('auto_expand')
+  })
 })

@@ -284,4 +284,53 @@ describe('orchestrator/finalizer', () => {
       }).ok,
     ).toBe(true)
   })
+
+  it('cleans up agent workspaces when finalizing a cancelled run', async () => {
+    const root = makeTempDir('sprawl-fin-cancel-')
+    const detection = await detectWorkspace(root)
+    const wm = createWorkspaceManager({ runId: 'fin-cancel', detection })
+    await wm.init()
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    const { run, channels } = store.createRun({
+      id: 'fin-cancel',
+      prompt: 'Cancel cleanup test',
+      mode: 'non-repo',
+      rootPath: root,
+      branchFactor: 2,
+      maxDepth: 1,
+      maxAgents: 4,
+      maxConcurrent: 2,
+    })
+    const ws = await wm.createRootWorkspace('a1')
+    store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'H1',
+      angle: 'A1',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'cancelled',
+      workspacePath: ws.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+    store.updateRunStatus(run.id, 'cancelled')
+
+    const result = await completeRunFinalization({
+      runId: run.id,
+      store,
+      workspaceManager: wm,
+      outcome: 'cancelled',
+      stopReason: 'User cancelled',
+      winningProposalId: null,
+      promotionStrategy: 'branch',
+      startedAtMs: 0,
+      nowMs: () => 500,
+      emit: () => {},
+    })
+    expect(result.outcome).toBe('cancelled')
+    expect(wm.getAgentWorkspace('a1')).toBeUndefined()
+  })
 })

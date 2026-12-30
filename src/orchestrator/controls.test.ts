@@ -248,4 +248,81 @@ describe('orchestrator/controls', () => {
     })
     expect(store.getAgent(a1.id)?.status).toBe('cancelled')
   })
+
+  it('stops a running agent and releases its semaphore slot when expandBranch is called on a running branch', async () => {
+    const root = makeTempDir('sprawl-ctrl-run-exp-')
+    const detection = await detectWorkspace(root)
+    const wm = createWorkspaceManager({ runId: 'ctrl-run-exp', detection })
+    await wm.init()
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    const { run, channels } = store.createRun({
+      id: 'ctrl-run-exp',
+      prompt: 'Expand running branch',
+      mode: 'non-repo',
+      rootPath: root,
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 6,
+      maxConcurrent: 1,
+    })
+    const ws1 = await wm.createRootWorkspace('a1')
+    const a1 = store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Running root',
+      angle: 'Baseline',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'running',
+      workspacePath: ws1.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    const sem = new ConcurrencySemaphore(1)
+    await sem.acquire(a1.id)
+    expect(sem.activeCount).toBe(1)
+
+    const stoppedIds: string[] = []
+    const toolService = new SprawlToolService({
+      store,
+      harnessPool: [
+        { name: 'agy', harness: 'agy', model: null },
+        { name: 'pi', harness: 'pi', model: null },
+      ],
+      callbacks: {
+        createChildWorkspace: async (req) => {
+          const childWs = await wm.createChildWorkspace(req.parent.id, req.childId)
+          return childWs.path
+        },
+      },
+    })
+
+    const spawned = await expandBranch({
+      runId: run.id,
+      store,
+      workspaceManager: wm,
+      drivers: new Map<HarnessKind, CliDriver>(),
+      config: BASE_CONFIG,
+      semaphore: sem,
+      scheduledAgents: new Set<string>(),
+      toolService,
+      agentId: a1.id,
+      source: 'watchdog',
+      signal: new AbortController().signal,
+      emit: () => {},
+      emitCapReached: () => {},
+      stopRunningAgent: async (id) => {
+        stoppedIds.push(id)
+        sem.release(id)
+      },
+    })
+
+    expect(stoppedIds).toEqual([a1.id])
+    expect(sem.activeCount).toBe(0)
+    expect(store.getAgent(a1.id)?.status).toBe('sleeping')
+    expect(spawned.children).toHaveLength(2)
+  })
 })

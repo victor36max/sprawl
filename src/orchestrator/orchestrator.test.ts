@@ -17,8 +17,10 @@ import {
 import type { ResolvedRunConfig } from '@/config/loader'
 import {
   createSwarmOrchestrator,
+  OrchestratorError,
   type HumanGateState,
   type OrchestratorEvent,
+  type SwarmOrchestrator,
 } from '@/orchestrator/index'
 import { SprawlStore } from '@/store/index'
 import { detectWorkspace } from '@/workspace/detect'
@@ -26,7 +28,22 @@ import { createWorkspaceManager } from '@/workspace/manager'
 
 const tempDirs: string[] = []
 const openStores: SprawlStore[] = []
-const activeOrchestrators: Array<{ cancel(reason?: string): Promise<void> }> = []
+const activeOrchestrators: Array<{
+  readonly orch: SwarmOrchestrator
+  promise?: Promise<unknown>
+}> = []
+
+function trackOrchestrator(orch: SwarmOrchestrator): SwarmOrchestrator {
+  const entry: { readonly orch: SwarmOrchestrator; promise?: Promise<unknown> } = { orch }
+  const origStart = orch.start.bind(orch)
+  orch.start = () => {
+    const p = origStart()
+    entry.promise = p
+    return p
+  }
+  activeOrchestrators.push(entry)
+  return orch
+}
 
 function makeTempDir(prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), prefix))
@@ -232,10 +249,13 @@ function waitForCondition(check: () => boolean, timeoutMs = 10_000): Promise<voi
 
 afterEach(async () => {
   while (activeOrchestrators.length > 0) {
-    await activeOrchestrators
-      .pop()
-      ?.cancel('test cleanup')
-      .catch(() => {})
+    const entry = activeOrchestrators.pop()
+    if (entry !== undefined) {
+      await entry.orch.cancel('test cleanup').catch(() => {})
+      if (entry.promise !== undefined) {
+        await entry.promise.catch(() => {})
+      }
+    }
   }
   while (openStores.length > 0) {
     openStores.pop()?.close()
@@ -350,17 +370,19 @@ describe('SwarmOrchestrator stateful lifecycle tests', () => {
       },
     })
 
-    const orchestrator = createSwarmOrchestrator({
-      store,
-      workspaceManager: wm,
-      drivers: harness.drivers,
-      config,
-      prompt: 'Fix the distributed pipeline',
-      runId: 'run-repo-sprawl',
-      promotionStrategy: 'branch',
-      watchdog: { intervalMs: 50, defaultIdleMs: 30_000 },
-      onEvent: (ev) => events.push(ev),
-    })
+    const orchestrator = trackOrchestrator(
+      createSwarmOrchestrator({
+        store,
+        workspaceManager: wm,
+        drivers: harness.drivers,
+        config,
+        prompt: 'Fix the distributed pipeline',
+        runId: 'run-repo-sprawl',
+        promotionStrategy: 'branch',
+        watchdog: { intervalMs: 50, defaultIdleMs: 30_000 },
+        onEvent: (ev) => events.push(ev),
+      }),
+    )
 
     const result = await orchestrator.start()
 
@@ -489,15 +511,17 @@ describe('SwarmOrchestrator stateful lifecycle tests', () => {
       },
     })
 
-    const orchestrator = createSwarmOrchestrator({
-      store,
-      workspaceManager: wm,
-      drivers: harness.drivers,
-      config,
-      prompt: 'Rewrite parser',
-      runId: 'run-turn-prune',
-      watchdog: { intervalMs: 50, defaultIdleMs: 30_000 },
-    })
+    const orchestrator = trackOrchestrator(
+      createSwarmOrchestrator({
+        store,
+        workspaceManager: wm,
+        drivers: harness.drivers,
+        config,
+        prompt: 'Rewrite parser',
+        runId: 'run-turn-prune',
+        watchdog: { intervalMs: 50, defaultIdleMs: 30_000 },
+      }),
+    )
 
     const result = await orchestrator.start()
 
@@ -558,16 +582,18 @@ describe('SwarmOrchestrator stateful lifecycle tests', () => {
       },
     })
 
-    const orchestrator = createSwarmOrchestrator({
-      store,
-      workspaceManager: wm,
-      drivers: harness.drivers,
-      config,
-      prompt: 'Solve stalled root task',
-      runId: 'run-wd-expand',
-      watchdog: { intervalMs: 25, defaultIdleMs: 5_000 },
-      onEvent: (ev) => events.push(ev),
-    })
+    const orchestrator = trackOrchestrator(
+      createSwarmOrchestrator({
+        store,
+        workspaceManager: wm,
+        drivers: harness.drivers,
+        config,
+        prompt: 'Solve stalled root task',
+        runId: 'run-wd-expand',
+        watchdog: { intervalMs: 25, defaultIdleMs: 5_000 },
+        onEvent: (ev) => events.push(ev),
+      }),
+    )
 
     const result = await orchestrator.start()
 
@@ -644,20 +670,22 @@ describe('SwarmOrchestrator stateful lifecycle tests', () => {
       },
     })
 
-    const orchestrator = createSwarmOrchestrator({
-      store,
-      workspaceManager: wm,
-      drivers: harness.drivers,
-      config,
-      prompt: 'Maximize throughput score',
-      runId: 'run-numeric',
-      watchdog: { intervalMs: 50, defaultIdleMs: 30_000 },
-      onEvent: (ev) => {
-        if (ev.type === 'score_improved') {
-          scoresObserved.push(ev.score)
-        }
-      },
-    })
+    const orchestrator = trackOrchestrator(
+      createSwarmOrchestrator({
+        store,
+        workspaceManager: wm,
+        drivers: harness.drivers,
+        config,
+        prompt: 'Maximize throughput score',
+        runId: 'run-numeric',
+        watchdog: { intervalMs: 50, defaultIdleMs: 30_000 },
+        onEvent: (ev) => {
+          if (ev.type === 'score_improved') {
+            scoresObserved.push(ev.score)
+          }
+        },
+      }),
+    )
 
     const result = await orchestrator.start()
 
@@ -777,22 +805,24 @@ describe('SwarmOrchestrator stateful lifecycle tests', () => {
       },
     })
 
-    const orchestrator = createSwarmOrchestrator({
-      store,
-      workspaceManager: wm,
-      drivers: harness.drivers,
-      config,
-      prompt: 'Write architecture strategy brief',
-      runId: 'run-critic-gate',
-      outputDir: exportDir,
-      autoApproveHumanGate: false,
-      watchdog: { intervalMs: 50, defaultIdleMs: 30_000 },
-      onEvent: (ev) => {
-        if (ev.type === 'human_gate_opened') {
-          openedGates.push(ev.gate)
-        }
-      },
-    })
+    const orchestrator = trackOrchestrator(
+      createSwarmOrchestrator({
+        store,
+        workspaceManager: wm,
+        drivers: harness.drivers,
+        config,
+        prompt: 'Write architecture strategy brief',
+        runId: 'run-critic-gate',
+        outputDir: exportDir,
+        autoApproveHumanGate: false,
+        watchdog: { intervalMs: 50, defaultIdleMs: 30_000 },
+        onEvent: (ev) => {
+          if (ev.type === 'human_gate_opened') {
+            openedGates.push(ev.gate)
+          }
+        },
+      }),
+    )
 
     const runPromise = orchestrator.start()
 
@@ -856,15 +886,17 @@ describe('SwarmOrchestrator stateful lifecycle tests', () => {
       }),
     })
 
-    const orch1 = createSwarmOrchestrator({
-      store: store1,
-      workspaceManager: wm1,
-      drivers: harness1.drivers,
-      config,
-      prompt: 'Two-step recovery test',
-      runId: 'run-crash-resume',
-      watchdog: { intervalMs: 50, defaultIdleMs: 30_000 },
-    })
+    const orch1 = trackOrchestrator(
+      createSwarmOrchestrator({
+        store: store1,
+        workspaceManager: wm1,
+        drivers: harness1.drivers,
+        config,
+        prompt: 'Two-step recovery test',
+        runId: 'run-crash-resume',
+        watchdog: { intervalMs: 50, defaultIdleMs: 30_000 },
+      }),
+    )
 
     const p1 = orch1.start()
     await waitForCondition(
@@ -909,16 +941,18 @@ describe('SwarmOrchestrator stateful lifecycle tests', () => {
       },
     })
 
-    const orch2 = createSwarmOrchestrator({
-      store: store2,
-      workspaceManager: wm2,
-      drivers: harness2.drivers,
-      config,
-      runId: 'run-crash-resume',
-      resume: true,
-      promotionStrategy: 'branch',
-      watchdog: { intervalMs: 50, defaultIdleMs: 30_000 },
-    })
+    const orch2 = trackOrchestrator(
+      createSwarmOrchestrator({
+        store: store2,
+        workspaceManager: wm2,
+        drivers: harness2.drivers,
+        config,
+        runId: 'run-crash-resume',
+        resume: true,
+        promotionStrategy: 'branch',
+        watchdog: { intervalMs: 50, defaultIdleMs: 30_000 },
+      }),
+    )
 
     const resumedResult = await orch2.start()
 
@@ -983,16 +1017,17 @@ describe('SwarmOrchestrator stateful lifecycle tests', () => {
       },
     })
 
-    const orch1 = createSwarmOrchestrator({
-      store: store1,
-      workspaceManager: wm1,
-      drivers: harness1.drivers,
-      config: makeConfig({ headless: true, branchFactor: 2, maxDepth: 1, maxAgents: 4 }),
-      prompt: 'Headless research run',
-      runId: 'run-headless',
-      outputDir: exportDir1,
-    })
-    activeOrchestrators.push(orch1)
+    const orch1 = trackOrchestrator(
+      createSwarmOrchestrator({
+        store: store1,
+        workspaceManager: wm1,
+        drivers: harness1.drivers,
+        config: makeConfig({ headless: true, branchFactor: 2, maxDepth: 1, maxAgents: 4 }),
+        prompt: 'Headless research run',
+        runId: 'run-headless',
+        outputDir: exportDir1,
+      }),
+    )
     const res1 = await orch1.start()
     expect(res1.outcome).toBe('accepted')
     expect(readFileSync(join(exportDir1, 'summary.md'), 'utf8')).toContain('Headless Win')
@@ -1029,29 +1064,30 @@ describe('SwarmOrchestrator stateful lifecycle tests', () => {
       },
     })
 
-    const orch2 = createSwarmOrchestrator({
-      store: store2,
-      workspaceManager: wm2,
-      drivers: harness2.drivers,
-      config: makeConfig({
-        branchFactor: 2,
-        maxDepth: 1,
-        maxAgents: 4,
-        maxCost: 5.0,
-        verify: 'cat s.txt',
-        verifyMode: 'numeric',
-        direction: 'max',
+    const orch2 = trackOrchestrator(
+      createSwarmOrchestrator({
+        store: store2,
+        workspaceManager: wm2,
+        drivers: harness2.drivers,
+        config: makeConfig({
+          branchFactor: 2,
+          maxDepth: 1,
+          maxAgents: 4,
+          maxCost: 5.0,
+          verify: 'cat s.txt',
+          verifyMode: 'numeric',
+          direction: 'max',
+        }),
+        prompt: 'Optimize under cost cap',
+        runId: 'run-cost-cap',
+        watchdog: { intervalMs: 25, defaultIdleMs: 10_000 },
+        onEvent: (ev) => {
+          if (ev.type === 'cap_reached') {
+            capEvents.push(ev.cap)
+          }
+        },
       }),
-      prompt: 'Optimize under cost cap',
-      runId: 'run-cost-cap',
-      watchdog: { intervalMs: 25, defaultIdleMs: 10_000 },
-      onEvent: (ev) => {
-        if (ev.type === 'cap_reached') {
-          capEvents.push(ev.cap)
-        }
-      },
-    })
-    activeOrchestrators.push(orch2)
+    )
     const res2 = await orch2.start()
     expect(capEvents).toContain('max_cost')
     expect(res2.outcome).toBe('best_of_sprawl')
@@ -1095,23 +1131,24 @@ describe('SwarmOrchestrator stateful lifecycle tests', () => {
       },
     })
 
-    const orch3 = createSwarmOrchestrator({
-      store: store3,
-      workspaceManager: wm3,
-      drivers: harness3.drivers,
-      config: makeConfig({
-        branchFactor: 2,
-        maxDepth: 2,
-        maxAgents: 8,
-        verify: 'cat m.txt',
-        verifyMode: 'numeric',
-        direction: 'max',
+    const orch3 = trackOrchestrator(
+      createSwarmOrchestrator({
+        store: store3,
+        workspaceManager: wm3,
+        drivers: harness3.drivers,
+        config: makeConfig({
+          branchFactor: 2,
+          maxDepth: 2,
+          maxAgents: 8,
+          verify: 'cat m.txt',
+          verifyMode: 'numeric',
+          direction: 'max',
+        }),
+        prompt: 'Manual operations test',
+        runId: 'run-manual-ops',
+        watchdog: { intervalMs: 50, defaultIdleMs: 30_000 },
       }),
-      prompt: 'Manual operations test',
-      runId: 'run-manual-ops',
-      watchdog: { intervalMs: 50, defaultIdleMs: 30_000 },
-    })
-    activeOrchestrators.push(orch3)
+    )
 
     const p3 = orch3.start()
     await waitForCondition(() => a1Scored && orch3.getSnapshot().bestProposal !== null)
@@ -1130,5 +1167,694 @@ describe('SwarmOrchestrator stateful lifecycle tests', () => {
     expect(res3.winnerProposal?.verifierScore).toBe(55)
     expect(store3.getAgent('a2')?.status).toBe('cancelled')
     expect(harness3.getActiveHandleIds()).toEqual([])
+  })
+
+  it('stops hung running agents on watchdog time_budget_exceeded (auto_expand & mark_exhausted) and prevents concurrent sendTurn during turn_budget_exceeded auto_expand', async () => {
+    // 1. Hung running agent on saturated --max-concurrent 1 -> time_budget_exceeded -> auto_expand
+    const root1 = makeTempDir('sprawl-hung-expand-')
+    const det1 = await detectWorkspace(root1)
+    const wm1 = createWorkspaceManager({ runId: 'run-hung-expand', detection: det1 })
+    await wm1.init()
+    const store1 = SprawlStore.open(join(wm1.directories.runDir, 'state.db'))
+    openStores.push(store1)
+
+    let a1StoppedRef: { stopped: boolean } | undefined
+    let a1StoppedBeforeChildStarted = false
+    const spawnEvents1: Array<{ readonly parentId: string; readonly source: string }> = []
+    const harness1 = createScriptedDrivers({
+      scripts: (agentId) => {
+        if (agentId === 'a1') {
+          return {
+            async onStart(ctx) {
+              // Hang indefinitely mid-turn (never emits turn_complete)
+              a1StoppedRef = ctx.stoppedRef
+              ctx.queue.push({ type: 'text', text: 'hung mid-turn' })
+            },
+          }
+        }
+        if (agentId === 'a1.1') {
+          return {
+            async onStart(ctx) {
+              a1StoppedBeforeChildStarted = a1StoppedRef?.stopped === true
+              writeFileSync(join(ctx.options.workspacePath, 'ok.txt'), 'ok\n', 'utf8')
+              await ctx.mcp('propose_solution', { summary: 'Expanded child recovered from hang' })
+              ctx.queue.push({ type: 'turn_complete' })
+            },
+          }
+        }
+        return {
+          async onStart(ctx) {
+            ctx.queue.push({ type: 'turn_complete' })
+          },
+        }
+      },
+    })
+
+    const orch1 = trackOrchestrator(
+      createSwarmOrchestrator({
+        store: store1,
+        workspaceManager: wm1,
+        drivers: harness1.drivers,
+        config: makeConfig({
+          branchFactor: 2,
+          maxDepth: 1,
+          maxAgents: 6,
+          maxConcurrent: 1,
+          verify: 'test -f ok.txt',
+          verifyMode: 'pass-fail',
+        }),
+        prompt: 'Recover from hung agent',
+        runId: 'run-hung-expand',
+        watchdog: { intervalMs: 15, defaultIdleMs: 50 },
+        onEvent: (ev) => {
+          if (ev.type === 'children_spawned') {
+            spawnEvents1.push({ parentId: ev.parentId, source: ev.source })
+          }
+        },
+      }),
+    )
+
+    const res1 = await orch1.start()
+    expect(res1.outcome).toBe('solved')
+    expect(res1.winnerAgent?.id).toBe('a1.1')
+    expect(a1StoppedBeforeChildStarted).toBe(true)
+    expect(a1StoppedRef?.stopped).toBe(true)
+    // Exactly one children_spawned event for a1 with source: 'watchdog' (no duplicate 'agent' event)
+    expect(spawnEvents1.filter((e) => e.parentId === 'a1')).toEqual([
+      { parentId: 'a1', source: 'watchdog' },
+    ])
+    expect(harness1.getActiveHandleIds()).toEqual([])
+
+    // 2. Hung running agents when caps are exhausted (maxDepth: 0) -> mark_exhausted stops handles & finishes cleanly
+    const root2 = makeTempDir('sprawl-hung-exhaust-')
+    const det2 = await detectWorkspace(root2)
+    const wm2 = createWorkspaceManager({ runId: 'run-hung-exhaust', detection: det2 })
+    await wm2.init()
+    const store2 = SprawlStore.open(join(wm2.directories.runDir, 'state.db'))
+    openStores.push(store2)
+
+    const harness2 = createScriptedDrivers({
+      scripts: () => ({
+        async onStart(ctx) {
+          ctx.queue.push({ type: 'text', text: 'hung forever' })
+        },
+      }),
+    })
+
+    const orch2 = trackOrchestrator(
+      createSwarmOrchestrator({
+        store: store2,
+        workspaceManager: wm2,
+        drivers: harness2.drivers,
+        config: makeConfig({
+          branchFactor: 2,
+          maxDepth: 0,
+          maxAgents: 2,
+          maxConcurrent: 2,
+          verify: 'test -f impossible.txt',
+          verifyMode: 'pass-fail',
+        }),
+        prompt: 'Exhaust hung branches',
+        runId: 'run-hung-exhaust',
+        watchdog: { intervalMs: 15, defaultIdleMs: 40 },
+      }),
+    )
+
+    const res2 = await orch2.start()
+    expect(['unsolved', 'caps_exhausted']).toContain(res2.outcome)
+    expect(store2.getAgent('a1')?.status).toBe('completed')
+    expect(store2.getAgent('a2')?.status).toBe('completed')
+    expect(harness2.getActiveHandleIds()).toEqual([])
+
+    // 3. turn_budget_exceeded -> auto_expand must NOT call sendTurn concurrently while expansion is in flight
+    const root3 = makeTempDir('sprawl-turn-expand-')
+    const det3 = await detectWorkspace(root3)
+    const wm3 = createWorkspaceManager({ runId: 'run-turn-expand', detection: det3 })
+    await wm3.init()
+    const store3 = SprawlStore.open(join(wm3.directories.runDir, 'state.db'))
+    openStores.push(store3)
+
+    let a1TurnCallsDuringExpand = 0
+    let expandingA1 = false
+    const harness3 = createScriptedDrivers({
+      scripts: (agentId) => {
+        if (agentId === 'a1') {
+          return {
+            async onStart(ctx) {
+              // Ensure an unread #findings exists when turn 1 completes so turn-boundary would
+              // try to call sendTurn if turn_budget_exceeded auto_expand didn't block it
+              const ch = store3.getChannelByName('run-turn-expand', '#findings')!
+              store3.postChannelMessage({
+                runId: 'run-turn-expand',
+                channelId: ch.id,
+                senderAgentId: null,
+                senderLabel: 'peer',
+                body: 'Unread message while hitting turn budget',
+              })
+              ctx.queue.push({ type: 'turn_complete' })
+            },
+            async onTurn(ctx) {
+              if (expandingA1) {
+                a1TurnCallsDuringExpand += 1
+              }
+              ctx.queue.push({ type: 'turn_complete' })
+            },
+          }
+        }
+        if (agentId === 'a1.1') {
+          return {
+            async onStart(ctx) {
+              writeFileSync(join(ctx.options.workspacePath, 'done.txt'), 'ok\n', 'utf8')
+              await ctx.mcp('propose_solution', { summary: 'Child won after turn-budget expand' })
+              ctx.queue.push({ type: 'turn_complete' })
+            },
+          }
+        }
+        return {
+          async onStart(ctx) {
+            ctx.queue.push({ type: 'turn_complete' })
+          },
+        }
+      },
+    })
+
+    const orch3 = trackOrchestrator(
+      createSwarmOrchestrator({
+        store: store3,
+        workspaceManager: wm3,
+        drivers: harness3.drivers,
+        config: makeConfig({
+          branchFactor: 2,
+          maxDepth: 1,
+          maxAgents: 6,
+          maxConcurrent: 2,
+          verify: 'test -f done.txt',
+          verifyMode: 'pass-fail',
+        }),
+        prompt: 'Turn budget expansion race test',
+        runId: 'run-turn-expand',
+        watchdog: { intervalMs: 50, defaultTurnBudget: 1, defaultIdleMs: 30_000 },
+        synthesizeChildren: async () => {
+          expandingA1 = true
+          await new Promise((r) => setTimeout(r, 60))
+          expandingA1 = false
+          return [
+            { hypothesis: 'Branch alpha via cache partitioning', angle: 'Sharded cache' },
+            { hypothesis: 'Branch beta via streaming merge', angle: 'Streaming pipeline' },
+          ]
+        },
+      }),
+    )
+
+    const res3 = await orch3.start()
+    expect(res3.outcome).toBe('solved')
+    expect(res3.winnerAgent?.id).toBe('a1.1')
+    expect(a1TurnCallsDuringExpand).toBe(0)
+    expect(harness3.getActiveHandleIds()).toEqual([])
+  })
+
+  it('isolates Critic MCP endpoint, preserves Human Gate on CAP_EXHAUSTED expand, queues concurrent approvals, and emits single source on manual expand', async () => {
+    const root = makeTempDir('sprawl-gate-races-')
+    const det = await detectWorkspace(root)
+    const wm = createWorkspaceManager({ runId: 'run-gate-races', detection: det })
+    await wm.init()
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    const criticMcpUrls: string[] = []
+    const openedGates: HumanGateState[] = []
+
+    const harness = createScriptedDrivers({
+      scripts: (agentId, opts) => {
+        if (opts.env['SPRAWL_AGENT_ROLE'] === 'critic' || agentId.startsWith('critic-')) {
+          criticMcpUrls.push(opts.mcpEndpointUrl)
+          return {
+            async onStart(ctx) {
+              ctx.queue.push({
+                type: 'text',
+                text: JSON.stringify({
+                  verdict: 'approved',
+                  critique: 'Approved cleanly',
+                  issues: [],
+                  strengths: ['Verified'],
+                  confidence: 0.9,
+                }),
+              })
+              ctx.queue.push({ type: 'turn_complete' })
+              ctx.queue.close()
+            },
+          }
+        }
+        return {
+          async onStart(ctx) {
+            writeFileSync(
+              join(ctx.options.workspacePath, `${agentId}.md`),
+              `# ${agentId}\n`,
+              'utf8',
+            )
+            await ctx.mcp('propose_solution', {
+              summary: `Proposal from ${agentId}`,
+              artifacts: [`${agentId}.md`],
+            })
+            ctx.queue.push({ type: 'turn_complete' })
+          },
+        }
+      },
+    })
+
+    const orch = trackOrchestrator(
+      createSwarmOrchestrator({
+        store,
+        workspaceManager: wm,
+        drivers: harness.drivers,
+        config: makeConfig({ branchFactor: 2, maxDepth: 0, maxAgents: 2, maxConcurrent: 2 }),
+        prompt: 'Concurrent proposals with cap exhaustion on expand',
+        runId: 'run-gate-races',
+        autoApproveHumanGate: false,
+        watchdog: { intervalMs: 50, defaultIdleMs: 30_000 },
+        onEvent: (ev) => {
+          if (ev.type === 'human_gate_opened') {
+            openedGates.push(ev.gate)
+          }
+        },
+      }),
+    )
+
+    const runPromise = orch.start()
+    await waitForCondition(() => openedGates.length >= 1 && criticMcpUrls.length >= 2)
+
+    // Critic must NEVER receive any worker MCP endpoint
+    expect(criticMcpUrls).toEqual(['', ''])
+
+    const firstProposalId = openedGates[0]!.proposal.id
+    // Expanding when maxDepth=0 must throw CAP_EXHAUSTED and preserve the pending gate
+    await expect(orch.expandHumanGate(firstProposalId)).rejects.toThrow(OrchestratorError)
+    expect(orch.getPendingHumanGate()?.proposal.id).toBe(firstProposalId)
+    expect(store.getRun('run-gate-races')?.status).toBe('paused_human')
+
+    // Steering first gate must present the queued second Critic-approved proposal
+    await orch.steerHumanGate(firstProposalId, 'Revise first proposal')
+    await waitForCondition(() => openedGates.length >= 2)
+    const secondProposalId = openedGates[1]!.proposal.id
+    expect(secondProposalId).not.toBe(firstProposalId)
+
+    await orch.acceptHumanGate(secondProposalId)
+    const result = await runPromise
+    expect(result.outcome).toBe('accepted')
+    expect(result.winnerProposal?.id).toBe(secondProposalId)
+    expect(harness.getActiveHandleIds()).toEqual([])
+
+    // Manual expand emits exactly one children_spawned event with source: 'manual'
+    const root2 = makeTempDir('sprawl-manual-expand-')
+    const det2 = await detectWorkspace(root2)
+    const wm2 = createWorkspaceManager({ runId: 'run-manual-expand', detection: det2 })
+    await wm2.init()
+    const store2 = SprawlStore.open(join(wm2.directories.runDir, 'state.db'))
+    openStores.push(store2)
+
+    const manualSpawnSources: string[] = []
+    let a1Ready = false
+    const harness2 = createScriptedDrivers({
+      scripts: (agentId) => {
+        if (agentId === 'a1') {
+          return {
+            async onStart(ctx) {
+              a1Ready = true
+              ctx.queue.push({ type: 'text', text: 'a1 running' })
+            },
+          }
+        }
+        if (agentId === 'a1.1') {
+          return {
+            async onStart(ctx) {
+              writeFileSync(join(ctx.options.workspacePath, 'ok.txt'), 'ok\n', 'utf8')
+              await ctx.mcp('propose_solution', { summary: 'Manual expand child won' })
+              ctx.queue.push({ type: 'turn_complete' })
+            },
+          }
+        }
+        return {
+          async onStart(ctx) {
+            ctx.queue.push({ type: 'turn_complete' })
+          },
+        }
+      },
+    })
+
+    const orch2 = trackOrchestrator(
+      createSwarmOrchestrator({
+        store: store2,
+        workspaceManager: wm2,
+        drivers: harness2.drivers,
+        config: makeConfig({
+          branchFactor: 2,
+          maxDepth: 1,
+          maxAgents: 6,
+          maxConcurrent: 2,
+          verify: 'test -f ok.txt',
+          verifyMode: 'pass-fail',
+        }),
+        prompt: 'Manual expand source verification',
+        runId: 'run-manual-expand',
+        watchdog: { intervalMs: 50, defaultIdleMs: 30_000 },
+        onEvent: (ev) => {
+          if (ev.type === 'children_spawned') {
+            manualSpawnSources.push(ev.source)
+          }
+        },
+      }),
+    )
+
+    const p2 = orch2.start()
+    await waitForCondition(() => a1Ready)
+    await orch2.expandAgent('a1', undefined, 'manual')
+    const res2 = await p2
+    expect(res2.outcome).toBe('solved')
+    expect(manualSpawnSources).toEqual(['manual'])
+    expect(harness2.getActiveHandleIds()).toEqual([])
+  })
+
+  it('cleans up git worktrees on cancel() and supports promoteBestOnCancel in numeric mode', async () => {
+    // 1. Repo-mode cancel() removes all worktrees cleanly
+    const repoRoot = initTempGitRepo()
+    const det = await detectWorkspace(repoRoot)
+    const wm = createWorkspaceManager({ runId: 'run-cancel-repo', detection: det })
+    await wm.init()
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    let startedCount = 0
+    const harness = createScriptedDrivers({
+      scripts: () => ({
+        async onStart(ctx) {
+          startedCount += 1
+          ctx.queue.push({ type: 'text', text: 'working...' })
+        },
+      }),
+    })
+
+    const orch = trackOrchestrator(
+      createSwarmOrchestrator({
+        store,
+        workspaceManager: wm,
+        drivers: harness.drivers,
+        config: makeConfig({
+          branchFactor: 2,
+          maxDepth: 1,
+          maxAgents: 4,
+          maxConcurrent: 2,
+          verify: 'test -f never.txt',
+        }),
+        prompt: 'Cancel and clean up worktrees',
+        runId: 'run-cancel-repo',
+        watchdog: { intervalMs: 50, defaultIdleMs: 30_000 },
+      }),
+    )
+
+    const runPromise = orch.start()
+    await waitForCondition(() => startedCount >= 2)
+    expect(existsSync(join(wm.directories.worktreesDir, 'a1'))).toBe(true)
+    expect(existsSync(join(wm.directories.worktreesDir, 'a2'))).toBe(true)
+
+    await orch.cancel('User pressed Ctrl-C')
+    const cancelledResult = await runPromise
+    expect(cancelledResult.outcome).toBe('cancelled')
+    expect(cancelledResult.run.status).toBe('cancelled')
+    expect(existsSync(join(wm.directories.worktreesDir, 'a1'))).toBe(false)
+    expect(existsSync(join(wm.directories.worktreesDir, 'a2'))).toBe(false)
+    const worktreeList = execFileSync('git', ['worktree', 'list', '--porcelain'], {
+      cwd: repoRoot,
+      encoding: 'utf8',
+    })
+    expect(worktreeList).not.toContain('run-cancel-repo')
+    expect(harness.getActiveHandleIds()).toEqual([])
+
+    // 2. Numeric-mode cancel() with promoteBestOnCancel promotes current best proposal
+    const root2 = makeTempDir('sprawl-cancel-best-')
+    const det2 = await detectWorkspace(root2)
+    const wm2 = createWorkspaceManager({ runId: 'run-cancel-best', detection: det2 })
+    await wm2.init()
+    const store2 = SprawlStore.open(join(wm2.directories.runDir, 'state.db'))
+    openStores.push(store2)
+
+    const harness2 = createScriptedDrivers({
+      scripts: (agentId) => {
+        if (agentId === 'a1') {
+          return {
+            async onStart(ctx) {
+              writeFileSync(join(ctx.options.workspacePath, 'n.txt'), '81.5\n', 'utf8')
+              await ctx.mcp('propose_solution', { summary: 'Score 81.5', artifacts: ['n.txt'] })
+              ctx.queue.push({ type: 'turn_complete' })
+            },
+          }
+        }
+        return {
+          async onStart(ctx) {
+            ctx.queue.push({ type: 'text', text: 'a2 still searching' })
+          },
+        }
+      },
+    })
+
+    const orch2 = trackOrchestrator(
+      createSwarmOrchestrator({
+        store: store2,
+        workspaceManager: wm2,
+        drivers: harness2.drivers,
+        config: makeConfig({
+          branchFactor: 2,
+          maxDepth: 1,
+          maxAgents: 4,
+          maxConcurrent: 2,
+          verify: 'cat n.txt',
+          verifyMode: 'numeric',
+          direction: 'max',
+        }),
+        prompt: 'Promote best on cancel',
+        runId: 'run-cancel-best',
+        promoteBestOnCancel: true,
+        watchdog: { intervalMs: 50, defaultIdleMs: 30_000 },
+      }),
+    )
+
+    const p2 = orch2.start()
+    await waitForCondition(
+      () => orch2.getRunId() !== null && orch2.getSnapshot().bestProposal?.verifierScore === 81.5,
+    )
+    await orch2.cancel('Stopping early with best result')
+    const bestResult = await p2
+    expect(bestResult.outcome).toBe('best_of_sprawl')
+    expect(bestResult.winnerProposal?.verifierScore).toBe(81.5)
+    expect(harness2.getActiveHandleIds()).toEqual([])
+  })
+
+  it('wakes sleeping parent via sleeping->queued->running on child crash, ignores #dead-ends wakes, deduplicates MCP events, and rejects terminal / handles headless resume', async () => {
+    // 1. Child failure wakes parent through sleeping -> queued -> running + dedupes MCP events
+    const root = makeTempDir('sprawl-child-fail-')
+    const det = await detectWorkspace(root)
+    const wm = createWorkspaceManager({ runId: 'run-child-fail', detection: det })
+    await wm.init()
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    let parentSawChildFailure = false
+    let a2TurnCount = 0
+    const a1Transitions: string[] = []
+    const mcpMessageEventIds: number[] = []
+
+    const harness = createScriptedDrivers({
+      scripts: (agentId) => {
+        if (agentId === 'a1') {
+          return {
+            async onStart(ctx) {
+              await ctx.mcp('spawn_children', {
+                children: [
+                  { hypothesis: 'Crash-prone native extension path', angle: 'FFI bindings' },
+                  { hypothesis: 'Pure TypeScript parser path', angle: 'Portable runtime' },
+                ],
+              })
+              ctx.queue.push({ type: 'turn_complete' })
+            },
+            async onTurn(ctx, msg) {
+              if (msg.includes('a1.1') && msg.includes('failed')) {
+                parentSawChildFailure = true
+                // Allow a watchdog reconciliation tick to run and verify MCP message isn't double-emitted
+                await ctx.mcp('post_message', {
+                  channel: 'dead-ends',
+                  body: 'FFI child crashed; avoid native path',
+                })
+                await new Promise((r) => setTimeout(r, 40))
+                writeFileSync(join(ctx.options.workspacePath, 'recovered.ok'), 'ok\n', 'utf8')
+                await ctx.mcp('propose_solution', { summary: 'Parent recovered after child crash' })
+              }
+              ctx.queue.push({ type: 'turn_complete' })
+            },
+          }
+        }
+        if (agentId === 'a1.1') {
+          return {
+            async onStart(ctx) {
+              ctx.queue.push({ type: 'error', text: 'fatal segfault in child' })
+              ctx.queue.push({ type: 'exit', exitCode: 1 })
+              ctx.queue.close()
+            },
+          }
+        }
+        if (agentId === 'a2') {
+          return {
+            async onStart(ctx) {
+              a2TurnCount += 1
+              ctx.queue.push({ type: 'turn_complete' })
+            },
+            async onTurn(ctx) {
+              a2TurnCount += 1
+              ctx.queue.push({ type: 'turn_complete' })
+            },
+          }
+        }
+        return {
+          async onStart(ctx) {
+            ctx.queue.push({ type: 'turn_complete' })
+          },
+        }
+      },
+    })
+
+    const orch = trackOrchestrator(
+      createSwarmOrchestrator({
+        store,
+        workspaceManager: wm,
+        drivers: harness.drivers,
+        config: makeConfig({
+          branchFactor: 2,
+          maxDepth: 2,
+          maxAgents: 8,
+          maxConcurrent: 2,
+          verify: 'test -f recovered.ok',
+          verifyMode: 'pass-fail',
+        }),
+        prompt: 'Recover parent from child crash',
+        runId: 'run-child-fail',
+        watchdog: { intervalMs: 15, defaultIdleMs: 30_000 },
+        onEvent: (ev) => {
+          if (ev.type === 'agent_status_changed' && ev.agent.id === 'a1') {
+            a1Transitions.push(`${ev.previousStatus}->${ev.agent.status}`)
+          }
+          if (ev.type === 'message_posted' && ev.channelKind === 'dead_ends') {
+            mcpMessageEventIds.push(ev.message.id)
+          }
+        },
+      }),
+    )
+
+    const result = await orch.start()
+    expect(result.outcome).toBe('solved')
+    expect(result.winnerAgent?.id).toBe('a1')
+    expect(parentSawChildFailure).toBe(true)
+    expect(store.getAgent('a1.1')?.status).toBe('failed')
+    // Parent wake followed sleeping -> queued -> running state machine contract
+    expect(a1Transitions).toContain('sleeping->queued')
+    expect(a1Transitions).toContain('queued->running')
+    // Sleeping a2 was NOT woken by the #dead-ends message
+    expect(a2TurnCount).toBe(1)
+    // In-process MCP #dead-ends message was emitted strictly once (not double-handled on reconciliation)
+    expect(mcpMessageEventIds).toHaveLength(1)
+    expect(harness.getActiveHandleIds()).toEqual([])
+
+    // 2. Resuming an already-completed terminal run rejects immediately with INVALID_STATE
+    const orchResumeTerminal = trackOrchestrator(
+      createSwarmOrchestrator({
+        store,
+        workspaceManager: wm,
+        drivers: harness.drivers,
+        config: makeConfig(),
+        runId: 'run-child-fail',
+        resume: true,
+      }),
+    )
+    await expect(orchResumeTerminal.start()).rejects.toThrow(OrchestratorError)
+
+    // 3. Headless resume auto-accepts an already Critic-approved pending proposal & marks orphaned critic terminal
+    const root2 = makeTempDir('sprawl-headless-resume-')
+    const det2 = await detectWorkspace(root2)
+    const wm2 = createWorkspaceManager({ runId: 'run-headless-resume', detection: det2 })
+    await wm2.init()
+    const store2 = SprawlStore.open(join(wm2.directories.runDir, 'state.db'))
+    openStores.push(store2)
+
+    const { run: hrRun, channels } = store2.createRun({
+      id: 'run-headless-resume',
+      prompt: 'Resume paused_human in headless mode',
+      mode: 'non-repo',
+      rootPath: root2,
+      branchFactor: 2,
+      maxDepth: 1,
+      maxAgents: 4,
+      maxConcurrent: 2,
+    })
+    const wsA1 = await wm2.createRootWorkspace('a1')
+    writeFileSync(join(wsA1.path, 'brief.md'), '# Approved\n', 'utf8')
+    store2.createAgent({
+      id: 'a1',
+      runId: hrRun.id,
+      depth: 0,
+      hypothesis: 'H1',
+      angle: 'A1',
+      profileName: 'agy-high',
+      harness: 'agy',
+      status: 'sleeping',
+      workspacePath: wsA1.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+    const orphanCritic = store2.createAgent({
+      id: 'critic-crashed',
+      runId: hrRun.id,
+      depth: 0,
+      role: 'critic',
+      hypothesis: 'Audit',
+      angle: 'Refute',
+      profileName: 'pi-default',
+      harness: 'pi',
+      status: 'running',
+      workspacePath: wsA1.path,
+    })
+    const prop = store2.createProposal({
+      runId: hrRun.id,
+      agentId: 'a1',
+      summary: 'Already Critic-approved brief',
+      artifacts: ['brief.md'],
+    })
+    store2.recordProposalCriticVerdict(prop.id, {
+      criticAgentId: orphanCritic.id,
+      verdict: 'approved',
+    })
+    store2.recordProposalHumanDecision(prop.id, 'pending')
+    store2.updateRunStatus(hrRun.id, 'paused_human')
+
+    const harness2 = createScriptedDrivers({
+      scripts: () => ({
+        async onStart(ctx) {
+          ctx.queue.push({ type: 'turn_complete' })
+        },
+      }),
+    })
+
+    const orchHeadlessResume = trackOrchestrator(
+      createSwarmOrchestrator({
+        store: store2,
+        workspaceManager: wm2,
+        drivers: harness2.drivers,
+        config: makeConfig({ headless: true }),
+        runId: hrRun.id,
+        resume: true,
+        autoApproveHumanGate: true,
+      }),
+    )
+
+    const resumedHeadlessResult = await orchHeadlessResume.start()
+    expect(resumedHeadlessResult.outcome).toBe('accepted')
+    expect(resumedHeadlessResult.winnerProposal?.id).toBe(prop.id)
+    expect(store2.getAgent(orphanCritic.id)?.status).toBe('cancelled')
+    expect(harness2.getActiveHandleIds()).toEqual([])
   })
 })

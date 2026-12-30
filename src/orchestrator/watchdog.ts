@@ -1,4 +1,5 @@
 import { normalizeTextForSimilarity } from '@/mcp/diversity'
+import { countWakeEligibleUnreadMessages } from '@/orchestrator/router'
 import {
   DEFAULT_STALL_IDLE_MS,
   DEFAULT_STALL_TURN_BUDGET,
@@ -210,8 +211,9 @@ export class SwarmWatchdog {
       return null
     }
 
-    // If the agent has unread messages waiting, it can still be woken instead of stalled.
-    if (this.store.countUnreadMessages(agent.id) > 0) {
+    // If the agent has wake-eligible unread messages waiting (excluding #dead-ends),
+    // it can still be woken instead of stalled.
+    if (countWakeEligibleUnreadMessages(this.store, agent.id) > 0) {
       return null
     }
 
