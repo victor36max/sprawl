@@ -734,6 +734,9 @@ export class SwarmOrchestrator {
       (payload) =>
         payload['targetAgentId'] === event.targetAgentId && payload['reason'] === event.reason,
     )
+    if (event.parentAgentId !== null) {
+      this.watchdog.refreshParentWaitClock(event.parentAgentId)
+    }
     this.emit({
       type: 'branch_pruned',
       runId: event.runId,
@@ -777,6 +780,7 @@ export class SwarmOrchestrator {
     })
 
     if (decision.action === 'wake_parent' && decision.parentAgentId !== null) {
+      this.watchdog.refreshParentWaitClock(decision.parentAgentId)
       await notifyParentOfChildStall({
         runId,
         store: this.store,

@@ -193,6 +193,16 @@ export class SwarmWatchdog {
   }
 
   /**
+   * Advances `lastProgressMs` for a parent coordinator waiting on active children (without
+   * resetting `turnsSinceProgress` or `stallReported`) so child runtime does not immediately
+   * trigger `time_budget_exceeded` the moment the last child finishes or is pruned.
+   */
+  refreshParentWaitClock(agentId: string): void {
+    const tracker = this.getOrCreateTracker(agentId)
+    tracker.lastProgressMs = this.nowMs()
+  }
+
+  /**
    * Records concrete progress (score improvement, novel finding, child spawn, or human steering).
    */
   recordProgress(agentId: string): void {
@@ -308,6 +318,7 @@ export class SwarmWatchdog {
         continue
       }
       if (this.hasActiveChildren(agent.id)) {
+        this.refreshParentWaitClock(agent.id)
         continue
       }
       if (this.hasOpenProposal(run, agent.id)) {

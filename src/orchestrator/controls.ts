@@ -894,6 +894,7 @@ export async function evaluateSwarmQuiescence(params: {
       children.every((child) => TERMINAL_AGENT_STATUSES.has(child.status))
     ) {
       notifiedAllChildrenDoneParents.add(agent.id)
+      watchdog.refreshParentWaitClock(agent.id)
       const summary = children.map((c) => `${c.id}:${c.status}`).join(', ')
       router.enqueueDirectPrompt(
         agent.id,

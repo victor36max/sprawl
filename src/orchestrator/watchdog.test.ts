@@ -513,4 +513,73 @@ describe('SwarmWatchdog', () => {
     expect(wd.sweep().stalls).toEqual([])
     expect(wd.recordTurnCompleted(worker.id)).toBeNull()
   })
+
+  it('does not charge child execution time against a waiting parent idle budget once the last child finishes', () => {
+    const store = createTestStore()
+    const { run, channels } = store.createRun({
+      id: 'run-wd-parent-wait',
+      prompt: 'Parent wait clock test',
+      mode: 'non-repo',
+      rootPath: '/tmp/test',
+      branchFactor: 1,
+      maxDepth: 2,
+      maxAgents: 6,
+      maxConcurrent: 1,
+    })
+
+    const parent = store.createAgent({
+      id: 'p1',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Parent',
+      angle: 'Coord',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'sleeping',
+      workspacePath: '/tmp/p1',
+      scopedChannelId: channels.rootScoped.id,
+    })
+    const child = store.createAgent({
+      id: 'p1.1',
+      runId: run.id,
+      parentId: parent.id,
+      depth: 1,
+      hypothesis: 'Child',
+      angle: 'Work',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'running',
+      workspacePath: '/tmp/p1.1',
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    let now = 1_000
+    const wd = new SwarmWatchdog({
+      store,
+      runId: run.id,
+      startedAtMs: now,
+      nowMs: () => now,
+      config: { defaultIdleMs: 1_000 },
+    })
+
+    wd.registerAgent(parent.id)
+    wd.registerAgent(child.id)
+
+    // Child runs past parent's defaultIdleMs (1,200ms); sweep refreshes parent's wait clock
+    now += 1_200
+    const childStallSweep = wd.sweep()
+    expect(childStallSweep.stalls.map((s) => s.agent.id)).toEqual([child.id])
+
+    // Parent prunes child immediately after waking -> parent must NOT stall 100ms later
+    store.transitionAgentStatus(child.id, 'pruned')
+    now += 100
+    expect(wd.sweep().stalls).toEqual([])
+
+    // If parent then sits idle for a full defaultIdleMs after child finishes, it DOES stall
+    now += 1_000
+    const parentStallSweep = wd.sweep()
+    expect(parentStallSweep.stalls).toHaveLength(1)
+    expect(parentStallSweep.stalls[0]?.agent.id).toBe(parent.id)
+    expect(parentStallSweep.stalls[0]?.reason).toBe('time_budget_exceeded')
+  })
 })
