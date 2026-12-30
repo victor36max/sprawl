@@ -4,6 +4,7 @@ import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   isRecord,
+  type AgentSessionHandle,
   type AgentStartOptions,
   type AgentTurnEvent,
   type HarnessProfile,
@@ -16,6 +17,12 @@ import {
 } from '@/adapters/pi'
 
 const tempDirs: string[] = []
+const activeHandles: AgentSessionHandle[] = []
+
+function trackHandle(handle: AgentSessionHandle): AgentSessionHandle {
+  activeHandles.push(handle)
+  return handle
+}
 
 async function makeTempDir(prefix: string): Promise<string> {
   const dir = await mkdtemp(path.join(os.tmpdir(), prefix))
@@ -76,6 +83,7 @@ function createBaseOptions(
 }
 
 afterEach(async () => {
+  await Promise.allSettled(activeHandles.splice(0).map((handle) => handle.stop('SIGKILL')))
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()
     if (dir !== undefined) {
@@ -327,7 +335,7 @@ process.stdin.on('end', () => process.exit(0))
       model: 'openai-codex/gpt-6.2-astra',
       thinking: 'high',
     }
-    const handle = await driver.start(createBaseOptions(ws, { runDir }), profile)
+    const handle = trackHandle(await driver.start(createBaseOptions(ws, { runDir }), profile))
 
     const iterator = handle.events()[Symbol.asyncIterator]()
     const turn1Events = await collectUntil(iterator, (event) => event.type === 'turn_complete')
@@ -437,10 +445,12 @@ process.exit(9)
     )
 
     const driver = createPiDriver({ command: fakePi })
-    const handle = await driver.start(createBaseOptions(dir, { initialPrompt: '' }), {
-      name: 'pi-err',
-      harness: 'pi',
-    })
+    const handle = trackHandle(
+      await driver.start(createBaseOptions(dir, { initialPrompt: '' }), {
+        name: 'pi-err',
+        harness: 'pi',
+      }),
+    )
 
     const events = await collectAll(handle.events())
     expect(events.map((e) => e.type)).toEqual([
@@ -480,9 +490,11 @@ setInterval(() => {}, 1000)
     )
 
     const driver = createPiDriver({ command: fakePi })
-    const handle = await driver.start(
-      createBaseOptions(dir, { initialPrompt: '', stopGraceMs: 120 }),
-      { name: 'pi-stubborn', harness: 'pi' },
+    const handle = trackHandle(
+      await driver.start(createBaseOptions(dir, { initialPrompt: '', stopGraceMs: 120 }), {
+        name: 'pi-stubborn',
+        harness: 'pi',
+      }),
     )
 
     const iterator = handle.events()[Symbol.asyncIterator]()
@@ -493,5 +505,180 @@ setInterval(() => {}, 1000)
     await handle.stop()
     await new Promise((resolve) => setTimeout(resolve, 60))
     expect(() => process.kill(gcPid, 0)).toThrow()
+  })
+
+  it('sends streamingBehavior:"followUp" while a prompt is in-flight before agent_start and resets after agent_settled', async () => {
+    const dir = await makeTempDir('sprawl-pi-followup-')
+    const ws = path.join(dir, 'ws')
+    const capturePath = path.join(dir, 'commands.json')
+    await mkdir(ws, { recursive: true })
+
+    const fakePi = await createFakeScript(
+      dir,
+      'fake-pi-followup.mjs',
+      `#!${process.execPath}
+import fs from 'node:fs'
+
+const commands = []
+const save = () => fs.writeFileSync(${JSON.stringify(capturePath)}, JSON.stringify(commands, null, 2))
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n')
+
+let buf = ''
+let promptCount = 0
+process.stdin.setEncoding('utf8')
+process.stdin.on('data', (chunk) => {
+  buf += chunk
+  let idx
+  while ((idx = buf.indexOf('\\n')) !== -1) {
+    const line = buf.slice(0, idx).replace(/\\r$/, '')
+    buf = buf.slice(idx + 1)
+    if (!line) continue
+    const cmd = JSON.parse(line)
+    commands.push(cmd)
+    save()
+
+    if (cmd.type === 'get_state') {
+      send({
+        id: cmd.id,
+        type: 'response',
+        command: 'get_state',
+        success: true,
+        data: { sessionId: 'pi-followup-1', isStreaming: false },
+      })
+    } else if (cmd.type === 'prompt') {
+      promptCount += 1
+      if (promptCount === 1) {
+        // Respond disposition: "started" WITHOUT emitting agent_start yet.
+        send({
+          id: cmd.id,
+          type: 'response',
+          command: 'prompt',
+          success: true,
+          data: { disposition: 'started' },
+        })
+      } else if (promptCount === 2) {
+        send({
+          id: cmd.id,
+          type: 'response',
+          command: 'prompt',
+          success: true,
+          data: { disposition: 'queued' },
+        })
+        // Now settle both turn 1 and its follow-up.
+        send({ type: 'agent_start' })
+        send({
+          type: 'message_end',
+          message: { role: 'assistant', content: [{ type: 'text', text: 'merged reply' }], stopReason: 'stop' },
+        })
+        send({ type: 'agent_settled', aborted: false })
+      } else if (promptCount === 3) {
+        send({
+          id: cmd.id,
+          type: 'response',
+          command: 'prompt',
+          success: true,
+          data: { disposition: 'started' },
+        })
+        send({
+          type: 'message_end',
+          message: { role: 'assistant', content: [{ type: 'text', text: 'fresh turn' }], stopReason: 'stop' },
+        })
+        send({ type: 'agent_settled', aborted: false })
+      }
+    }
+  }
+})
+process.stdin.on('end', () => process.exit(0))
+`,
+    )
+
+    const driver = createPiDriver({ command: fakePi })
+    const handle = trackHandle(
+      await driver.start(createBaseOptions(ws, { initialPrompt: 'Turn 1' }), {
+        name: 'pi-followup',
+        harness: 'pi',
+      }),
+    )
+
+    // Immediately send Turn 2 before agent_start arrives (must include streamingBehavior: 'followUp').
+    await handle.sendTurn('Urgent peer discovery')
+
+    const iterator = handle.events()[Symbol.asyncIterator]()
+    const firstBatch = await collectUntil(iterator, (event) => event.type === 'turn_complete')
+    expect(firstBatch.some((e) => e.type === 'text' && e.text === 'merged reply')).toBe(true)
+
+    // After agent_settled, Turn 3 must NOT set streamingBehavior.
+    await handle.sendTurn('Turn 3 after settle')
+    const secondBatch = await collectUntil(iterator, (event) => event.type === 'turn_complete')
+    expect(secondBatch.some((e) => e.type === 'text' && e.text === 'fresh turn')).toBe(true)
+
+    await handle.stop()
+
+    const recorded: unknown = JSON.parse(await readFile(capturePath, 'utf8'))
+    expect(Array.isArray(recorded)).toBe(true)
+    if (Array.isArray(recorded)) {
+      const prompts = recorded.filter((c) => isRecord(c) && c['type'] === 'prompt')
+      expect(prompts).toHaveLength(3)
+      expect(prompts[0]).toMatchObject({ message: 'Turn 1' })
+      expect(isRecord(prompts[0]) ? prompts[0]['streamingBehavior'] : undefined).toBeUndefined()
+      expect(prompts[1]).toMatchObject({
+        message: 'Urgent peer discovery',
+        streamingBehavior: 'followUp',
+      })
+      expect(prompts[2]).toMatchObject({ message: 'Turn 3 after settle' })
+      expect(isRecord(prompts[2]) ? prompts[2]['streamingBehavior'] : undefined).toBeUndefined()
+    }
+  })
+
+  it('deduplicates assistant error events emitted in both message_update and message_end', async () => {
+    const dir = await makeTempDir('sprawl-pi-dedup-err-')
+    const fakePi = await createFakeScript(
+      dir,
+      'fake-pi-dedup-err.mjs',
+      `#!${process.execPath}
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n')
+send({ type: 'agent_start' })
+send({ type: 'message_start', message: { role: 'assistant', content: [], stopReason: 'pending' } })
+send({
+  type: 'message_update',
+  assistantMessageEvent: { type: 'error', error: { errorMessage: '429 rate limited' } },
+})
+send({
+  type: 'message_end',
+  message: {
+    role: 'assistant',
+    content: [],
+    stopReason: 'error',
+    errorMessage: '429 rate limited',
+  },
+})
+// Second message has no message_update error, so message_end stopReason: aborted MUST still emit.
+send({ type: 'message_start', message: { role: 'assistant', content: [], stopReason: 'pending' } })
+send({
+  type: 'message_end',
+  message: {
+    role: 'assistant',
+    content: [],
+    stopReason: 'aborted',
+  },
+})
+send({ type: 'agent_settled', aborted: true })
+process.exit(0)
+`,
+    )
+
+    const driver = createPiDriver({ command: fakePi })
+    const handle = trackHandle(
+      await driver.start(createBaseOptions(dir, { initialPrompt: '' }), {
+        name: 'pi-dedup',
+        harness: 'pi',
+      }),
+    )
+
+    const events = await collectAll(handle.events())
+    const errors = events.filter((e) => e.type === 'error')
+    expect(errors).toHaveLength(2)
+    expect(errors[0]?.text).toBe('429 rate limited')
+    expect(errors[1]?.text).toBe('pi assistant message ended with stopReason "aborted"')
   })
 })

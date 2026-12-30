@@ -1,11 +1,24 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { constants as fsConstants } from 'node:fs'
-import { access, stat } from 'node:fs/promises'
+import { access, mkdir, mkdtemp, stat } from 'node:fs/promises'
+import os from 'node:os'
 import path from 'node:path'
-import { getErrorCode, type CliAvailabilityResult } from '@/adapters/driver'
+import {
+  AsyncEventQueue,
+  formatErrorMessage,
+  getErrorCode,
+  isRecord,
+  NdjsonLineSplitter,
+  type AgentStartOptions,
+  type AgentTurnEvent,
+  type CliAvailabilityResult,
+} from '@/adapters/driver'
 
 export const DEFAULT_STOP_GRACE_MS = 3_000
 export const DEFAULT_PROBE_TIMEOUT_MS = 5_000
+
+const GROUP_POLL_INTERVAL_MS = 15
+const SIGKILL_REAP_TIMEOUT_MS = 500
 
 export interface SpawnManagedOptions {
   command: string
@@ -34,6 +47,18 @@ export interface ManagedProcess {
   stop(signal?: NodeJS.Signals, options?: StopProcessOptions): Promise<ProcessExitInfo>
 }
 
+export function isProcessGroupAlive(pid: number): boolean {
+  if (process.platform === 'win32') {
+    return false
+  }
+  try {
+    process.kill(-pid, 0)
+    return true
+  } catch (error) {
+    return getErrorCode(error) === 'EPERM'
+  }
+}
+
 export function signalProcessGroup(
   child: Pick<ChildProcessWithoutNullStreams, 'pid' | 'kill'>,
   signal: NodeJS.Signals,
@@ -47,11 +72,8 @@ export function signalProcessGroup(
     try {
       process.kill(-pid, signal)
       return
-    } catch (error) {
-      const code = getErrorCode(error)
-      if (code === 'ESRCH') {
-        // Process group may already be gone; fall through to direct child kill just in case.
-      }
+    } catch {
+      // Process group may already be gone; fall through to direct child kill just in case.
     }
   }
 
@@ -59,6 +81,16 @@ export function signalProcessGroup(
     child.kill(signal)
   } catch {
     // Process already exited.
+  }
+}
+
+async function waitForGroupReap(pid: number): Promise<void> {
+  const deadline = Date.now() + SIGKILL_REAP_TIMEOUT_MS
+  while (isProcessGroupAlive(pid) && Date.now() < deadline) {
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, GROUP_POLL_INTERVAL_MS)
+      timer.unref()
+    })
   }
 }
 
@@ -76,6 +108,33 @@ export function spawnManagedProcess(options: SpawnManagedOptions): ManagedProces
   let exitResult: ProcessExitInfo | undefined
   let stopPromise: Promise<ProcessExitInfo> | undefined
   let spawnErr: Error | undefined
+  let forceKillRequested = false
+  const forceKillWakeups = new Set<() => void>()
+
+  const wakeForceKillWaiters = (): void => {
+    for (const wake of forceKillWakeups) {
+      wake()
+    }
+    forceKillWakeups.clear()
+  }
+
+  const waitMsOrForceKill = (ms: number): Promise<void> => {
+    if (ms <= 0 || forceKillRequested) {
+      return Promise.resolve()
+    }
+    return new Promise<void>((resolve) => {
+      const onDone = (): void => {
+        clearTimeout(timer)
+        forceKillWakeups.delete(onDone)
+        resolve()
+      }
+      const timer = setTimeout(onDone, ms)
+      timer.unref()
+      forceKillWakeups.add(onDone)
+    })
+  }
+
+  const isForceKillRequested = (): boolean => forceKillRequested
 
   const exited = new Promise<ProcessExitInfo>((resolve) => {
     let settled = false
@@ -103,74 +162,148 @@ export function spawnManagedProcess(options: SpawnManagedOptions): ManagedProces
     })
   })
 
+  const waitForExitOrTimeout = async (ms: number): Promise<void> => {
+    if (!running || ms <= 0 || forceKillRequested) {
+      return
+    }
+    let onDone: (() => void) | undefined
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const timeoutPromise = new Promise<void>((resolve) => {
+      onDone = (): void => {
+        if (timer !== undefined) {
+          clearTimeout(timer)
+          timer = undefined
+        }
+        if (onDone !== undefined) {
+          forceKillWakeups.delete(onDone)
+        }
+        resolve()
+      }
+      timer = setTimeout(onDone, ms)
+      timer.unref()
+      forceKillWakeups.add(onDone)
+    })
+    try {
+      await Promise.race([exited, timeoutPromise])
+    } finally {
+      if (timer !== undefined) {
+        clearTimeout(timer)
+      }
+      if (onDone !== undefined) {
+        forceKillWakeups.delete(onDone)
+      }
+    }
+  }
+
+  const drainProcessGroup = async (
+    pid: number,
+    graceMs: number,
+    alreadySignaled: boolean,
+    initialSignal: NodeJS.Signals,
+    deadline: number,
+  ): Promise<void> => {
+    if (!isProcessGroupAlive(pid)) {
+      return
+    }
+
+    if (forceKillRequested || initialSignal === 'SIGKILL') {
+      signalProcessGroup(child, 'SIGKILL')
+      await waitForGroupReap(pid)
+      return
+    }
+
+    let groupDeadline = deadline
+    if (!alreadySignaled) {
+      signalProcessGroup(child, initialSignal)
+      groupDeadline = Date.now() + graceMs
+    }
+
+    while (isProcessGroupAlive(pid) && !isForceKillRequested()) {
+      const remaining = groupDeadline - Date.now()
+      if (remaining <= 0) {
+        break
+      }
+      await waitMsOrForceKill(Math.min(GROUP_POLL_INTERVAL_MS, remaining))
+    }
+
+    if (isProcessGroupAlive(pid)) {
+      signalProcessGroup(child, 'SIGKILL')
+      await waitForGroupReap(pid)
+    }
+  }
+
   const stop = (
     signal: NodeJS.Signals = 'SIGTERM',
     stopOptions: StopProcessOptions = {},
   ): Promise<ProcessExitInfo> => {
-    if (exitResult !== undefined) {
-      return Promise.resolve(exitResult)
+    if (signal === 'SIGKILL') {
+      forceKillRequested = true
+      signalProcessGroup(child, 'SIGKILL')
+      wakeForceKillWaiters()
     }
+
     if (stopPromise !== undefined) {
       return stopPromise
+    }
+
+    const initialPid = child.pid
+    if (
+      exitResult !== undefined &&
+      (initialPid === undefined || !isProcessGroupAlive(initialPid))
+    ) {
+      return Promise.resolve(exitResult)
     }
 
     stopPromise = (async (): Promise<ProcessExitInfo> => {
       const graceMs = Math.max(0, stopOptions.graceMs ?? defaultGraceMs)
 
-      if (stopOptions.closeStdinFirst && !child.stdin.destroyed && !child.stdin.writableEnded) {
+      if (
+        stopOptions.closeStdinFirst &&
+        running &&
+        !child.stdin.destroyed &&
+        !child.stdin.writableEnded
+      ) {
         try {
           child.stdin.end()
         } catch {
           // Ignore stdin close errors during teardown.
         }
-        if (signal !== 'SIGKILL' && running && graceMs > 0) {
+        if (!forceKillRequested && signal !== 'SIGKILL' && running && graceMs > 0) {
           const eofWaitMs = Math.min(250, Math.max(25, Math.floor(graceMs / 4)))
-          let eofTimer: ReturnType<typeof setTimeout> | undefined
-          await Promise.race([
-            exited,
-            new Promise<void>((resolve) => {
-              eofTimer = setTimeout(resolve, eofWaitMs)
-              eofTimer.unref()
-            }),
-          ])
-          if (eofTimer !== undefined) {
-            clearTimeout(eofTimer)
-          }
-          if (!running) {
-            return exited
-          }
+          await waitForExitOrTimeout(eofWaitMs)
         }
       }
 
-      if (child.pid === undefined) {
+      const pid = child.pid
+      if (pid === undefined) {
         return exited
+      }
+
+      if (!running) {
+        const info = await exited
+        await drainProcessGroup(pid, graceMs, false, signal, Date.now() + graceMs)
+        return info
+      }
+
+      if (forceKillRequested || signal === 'SIGKILL') {
+        signalProcessGroup(child, 'SIGKILL')
+        const info = await exited
+        await waitForGroupReap(pid)
+        return info
       }
 
       signalProcessGroup(child, signal)
+      const deadline = Date.now() + graceMs
 
-      if (signal === 'SIGKILL') {
-        return exited
+      await waitForExitOrTimeout(graceMs)
+
+      if (running) {
+        signalProcessGroup(child, 'SIGKILL')
       }
 
-      let timer: ReturnType<typeof setTimeout> | undefined
-      const escalated = new Promise<void>((resolve) => {
-        timer = setTimeout(() => {
-          if (running) {
-            signalProcessGroup(child, 'SIGKILL')
-          }
-          resolve()
-        }, graceMs)
-        timer.unref()
-      })
-
-      try {
-        await Promise.race([exited, escalated])
-        return await exited
-      } finally {
-        if (timer !== undefined) {
-          clearTimeout(timer)
-        }
-      }
+      const info = await exited
+      await drainProcessGroup(pid, graceMs, true, signal, deadline)
+      return info
     })()
 
     return stopPromise
@@ -319,4 +452,159 @@ export async function probeCliAvailability(
   return versionLine !== undefined && versionLine.length > 0
     ? { available: true, version: versionLine }
     : { available: true }
+}
+
+export interface AllocatedEphemeralDir {
+  readonly ephemeralDir: string
+  readonly ownedByDriver: boolean
+}
+
+export function sanitizePathSegment(value: string, fallback = 'agent'): string {
+  const cleaned = value.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '')
+  return cleaned.length > 0 ? cleaned : fallback
+}
+
+export async function allocateEphemeralDir(
+  options: Pick<AgentStartOptions, 'agentId' | 'runDir' | 'ephemeralDir'>,
+  prefix: string,
+): Promise<AllocatedEphemeralDir> {
+  if (options.ephemeralDir !== undefined && options.ephemeralDir.length > 0) {
+    await mkdir(options.ephemeralDir, { recursive: true })
+    return { ephemeralDir: options.ephemeralDir, ownedByDriver: false }
+  }
+  if (options.runDir !== undefined && options.runDir.length > 0) {
+    const parentDir = path.join(options.runDir, 'ephemeral')
+    await mkdir(parentDir, { recursive: true })
+    const ephemeralDir = await mkdtemp(
+      path.join(parentDir, `${prefix}-${sanitizePathSegment(options.agentId)}-`),
+    )
+    return { ephemeralDir, ownedByDriver: true }
+  }
+  const ephemeralDir = await mkdtemp(path.join(os.tmpdir(), `sprawl-${prefix}-`))
+  return { ephemeralDir, ownedByDriver: true }
+}
+
+export interface NdjsonProcessSessionOptions {
+  readonly driverName: string
+  readonly protocolLabel: string
+  readonly managed: ManagedProcess
+  readonly onRecord: (
+    record: Record<string, unknown>,
+    emit: (event: AgentTurnEvent) => void,
+  ) => void
+  readonly onCleanup?: () => Promise<void>
+}
+
+export interface NdjsonProcessSession {
+  readonly queue: AsyncEventQueue<AgentTurnEvent>
+  readonly isStoppedByCaller: boolean
+  emit(event: AgentTurnEvent): void
+  stop(signal?: NodeJS.Signals): Promise<void>
+}
+
+export function attachNdjsonProcessSession(
+  options: NdjsonProcessSessionOptions,
+): NdjsonProcessSession {
+  const { driverName, protocolLabel, managed, onRecord, onCleanup } = options
+  const queue = new AsyncEventQueue<AgentTurnEvent>()
+  const splitter = new NdjsonLineSplitter()
+  const stderrChunks: string[] = []
+  let stoppedByCaller = false
+  let cleanupDone = false
+
+  const emit = (event: AgentTurnEvent): void => {
+    queue.push(event)
+  }
+
+  const runCleanup = async (): Promise<void> => {
+    if (cleanupDone || onCleanup === undefined) {
+      return
+    }
+    cleanupDone = true
+    await onCleanup().catch(() => {})
+  }
+
+  const processLine = (line: string): void => {
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(line)
+    } catch (error) {
+      emit({
+        type: 'error',
+        text: `Failed to parse ${protocolLabel} output: ${formatErrorMessage(error)}`,
+        raw: line,
+      })
+      return
+    }
+    if (!isRecord(parsed)) {
+      emit({
+        type: 'error',
+        text: `Unexpected non-object JSON record from ${protocolLabel} output`,
+        raw: parsed,
+      })
+      return
+    }
+    onRecord(parsed, emit)
+  }
+
+  managed.child.stdin.on('error', () => {
+    // Stdin write errors are surfaced through writeJsonLine or process exit.
+  })
+
+  managed.child.stdout.on('data', (chunk: Buffer) => {
+    for (const line of splitter.push(chunk)) {
+      processLine(line)
+    }
+  })
+
+  managed.child.stderr.on('data', (chunk: Buffer) => {
+    stderrChunks.push(chunk.toString('utf8'))
+  })
+
+  const exitHandled = managed.exited.then(async (info) => {
+    for (const line of splitter.flush()) {
+      processLine(line)
+    }
+
+    if (info.spawnError !== undefined) {
+      emit({
+        type: 'error',
+        text: `Failed to spawn ${driverName} process: ${info.spawnError.message}`,
+        raw: info.spawnError,
+      })
+    } else if (!stoppedByCaller && (info.exitCode !== 0 || info.signal !== null)) {
+      const stderrText = stderrChunks.join('').trim()
+      const detail =
+        stderrText.length > 0
+          ? stderrText
+          : info.signal !== null
+            ? `${driverName} process terminated by signal ${info.signal}`
+            : `${driverName} process exited with code ${String(info.exitCode)}`
+      emit({
+        type: 'error',
+        text: detail,
+        ...(info.exitCode !== null ? { exitCode: info.exitCode } : {}),
+      })
+    }
+
+    emit({
+      type: 'exit',
+      ...(info.exitCode !== null ? { exitCode: info.exitCode } : {}),
+    })
+    queue.close()
+    await runCleanup()
+  })
+
+  return {
+    queue,
+    get isStoppedByCaller(): boolean {
+      return stoppedByCaller
+    },
+    emit,
+    async stop(signal?: NodeJS.Signals): Promise<void> {
+      stoppedByCaller = true
+      await managed.stop(signal ?? 'SIGTERM', { closeStdinFirst: true })
+      await exitHandled
+    },
+  }
 }

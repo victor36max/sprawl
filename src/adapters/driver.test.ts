@@ -156,4 +156,34 @@ describe('writeJsonLine', () => {
 
     await expect(writeJsonLine(failing, { ok: true })).rejects.toThrow('broken pipe')
   })
+
+  it('rejects on async write errors even when stream.write() returns true', async () => {
+    const asyncFailing = new Writable({
+      highWaterMark: 16_384,
+      write(_chunk, _encoding, callback) {
+        setTimeout(() => {
+          const err = Object.assign(new Error('write EPIPE'), { code: 'EPIPE' })
+          callback(err)
+        }, 10)
+      },
+    })
+
+    await expect(writeJsonLine(asyncFailing, { ok: true })).rejects.toThrow('write EPIPE')
+  })
+
+  it('rejects promptly if stream closes during backpressure without drain or error', async () => {
+    const stalled = new Writable({
+      highWaterMark: 4,
+      write(_chunk, _encoding, _callback) {
+        // Intentionally leave write pending so stream stays backpressured.
+      },
+    })
+
+    const writePromise = writeJsonLine(stalled, { payload: 'exceeds-high-water-mark' })
+    setTimeout(() => {
+      stalled.destroy()
+    }, 10)
+
+    await expect(writePromise).rejects.toThrow('stdin closed')
+  })
 })

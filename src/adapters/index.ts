@@ -21,13 +21,20 @@ export {
 } from '@/adapters/driver'
 
 export {
+  allocateEphemeralDir,
+  attachNdjsonProcessSession,
   DEFAULT_PROBE_TIMEOUT_MS,
   DEFAULT_STOP_GRACE_MS,
+  isProcessGroupAlive,
   probeCliAvailability,
   resolveExecutableOnPath,
+  sanitizePathSegment,
   signalProcessGroup,
   spawnManagedProcess,
+  type AllocatedEphemeralDir,
   type ManagedProcess,
+  type NdjsonProcessSession,
+  type NdjsonProcessSessionOptions,
   type ProbeCliOptions,
   type ProcessExitInfo,
   type SpawnManagedOptions,

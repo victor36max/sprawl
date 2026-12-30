@@ -223,7 +223,7 @@ export class AsyncEventQueue<T> implements AsyncIterable<T> {
 }
 
 export async function writeJsonLine(stream: Writable, payload: unknown): Promise<void> {
-  if (stream.destroyed || stream.writableEnded) {
+  if (stream.destroyed || stream.writableEnded || stream.writableFinished) {
     throw new Error('Cannot write turn: process stdin is closed')
   }
 
@@ -231,33 +231,77 @@ export async function writeJsonLine(stream: Writable, payload: unknown): Promise
 
   await new Promise<void>((resolve, reject) => {
     let settled = false
-    const onError = (err: Error): void => {
-      if (settled) return
-      settled = true
+    let writeReturned = false
+    let writeDone = false
+    let needsDrain = false
+    let drained = false
+
+    const cleanup = (keepErrorListener = false): void => {
       stream.off('drain', onDrain)
-      reject(err)
+      stream.off('close', onClose)
+      if (!keepErrorListener) {
+        stream.off('error', onError)
+      }
     }
-    const onDrain = (): void => {
-      if (settled) return
+
+    const tryResolve = (): void => {
+      if (settled || !writeReturned || !writeDone || (needsDrain && !drained)) {
+        return
+      }
       settled = true
-      stream.off('error', onError)
+      cleanup()
       resolve()
     }
 
-    stream.once('error', onError)
-    const ok = stream.write(line, 'utf8', (err) => {
-      if (err) {
-        // Keep the once('error') listener attached so the stream's matching 'error'
-        // event does not become an uncaught exception.
-        onError(err)
+    const fail = (err: Error, keepErrorListener = false): void => {
+      if (settled) {
+        return
       }
-    })
-    if (ok && !settled) {
       settled = true
-      stream.off('error', onError)
-      resolve()
-    } else if (!ok && !settled) {
-      stream.once('drain', onDrain)
+      cleanup(keepErrorListener)
+      reject(err)
     }
+
+    const onError = (err: Error): void => {
+      fail(err)
+    }
+
+    const onDrain = (): void => {
+      drained = true
+      tryResolve()
+    }
+
+    const onClose = (): void => {
+      fail(new Error('Cannot write turn: process stdin closed'))
+    }
+
+    stream.once('error', onError)
+    stream.once('close', onClose)
+
+    let ok: boolean
+    try {
+      ok = stream.write(line, 'utf8', (err) => {
+        if (err) {
+          // Keep the once('error') listener attached so the stream's matching 'error'
+          // event does not become an uncaught exception.
+          fail(err, true)
+          return
+        }
+        writeDone = true
+        tryResolve()
+      })
+    } catch (error) {
+      fail(error instanceof Error ? error : new Error(String(error)))
+      return
+    }
+
+    writeReturned = true
+    if (!ok) {
+      needsDrain = true
+      if (!settled) {
+        stream.once('drain', onDrain)
+      }
+    }
+    tryResolve()
   })
 }

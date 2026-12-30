@@ -1,4 +1,4 @@
-import { access, chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { access, chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -10,12 +10,19 @@ import {
 } from '@/adapters/agy'
 import {
   isRecord,
+  type AgentSessionHandle,
   type AgentStartOptions,
   type AgentTurnEvent,
   type HarnessProfile,
 } from '@/adapters/driver'
 
 const tempDirs: string[] = []
+const activeHandles: AgentSessionHandle[] = []
+
+function trackHandle(handle: AgentSessionHandle): AgentSessionHandle {
+  activeHandles.push(handle)
+  return handle
+}
 
 async function makeTempDir(prefix: string): Promise<string> {
   const dir = await mkdtemp(path.join(os.tmpdir(), prefix))
@@ -76,6 +83,7 @@ function createBaseOptions(
 }
 
 afterEach(async () => {
+  await Promise.allSettled(activeHandles.splice(0).map((handle) => handle.stop('SIGKILL')))
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()
     if (dir !== undefined) {
@@ -267,6 +275,18 @@ process.stdin.on('data', (chunk) => {
           tool_info: { name: 'run_command', parameters: { CommandLine: 'echo hi' } },
         },
       })
+      // Repeated ACTIVE update for the same step_index must not emit a duplicate tool_call.
+      send({
+        event: 'step_update',
+        step_update: {
+          conversation_id: convId,
+          step_index: 1,
+          state: 'ACTIVE',
+          step_type: 'tool',
+          tool_name: 'run_command',
+          tool_info: { name: 'run_command', parameters: { CommandLine: 'echo hi' } },
+        },
+      })
       send({
         event: 'step_update',
         step_update: {
@@ -330,16 +350,17 @@ process.stdin.on('end', () => {
 `,
     )
 
-    await writeFile(path.join(dir, 'placeholder'), '', 'utf8')
-    await import('node:fs/promises').then(({ mkdir }) => mkdir(ws, { recursive: true }))
+    await mkdir(ws, { recursive: true })
 
     const driver = createAgyDriver({ command: fakeAgy })
-    const handle = await driver.start(createBaseOptions(ws, { sandbox: true }), {
-      name: 'agy-test',
-      harness: 'agy',
-      model: 'gemini-4-carbon-low',
-      effort: 'low',
-    })
+    const handle = trackHandle(
+      await driver.start(createBaseOptions(ws, { sandbox: true }), {
+        name: 'agy-test',
+        harness: 'agy',
+        model: 'gemini-4-carbon-low',
+        effort: 'low',
+      }),
+    )
 
     const iterator = handle.events()[Symbol.asyncIterator]()
     const turn1Events = await collectUntil(iterator, (event) => event.type === 'turn_complete')
@@ -458,10 +479,12 @@ process.exit(17)
     )
 
     const driver = createAgyDriver({ command: fakeAgy })
-    const handle = await driver.start(createBaseOptions(dir, { initialPrompt: '' }), {
-      name: 'agy-err',
-      harness: 'agy',
-    })
+    const handle = trackHandle(
+      await driver.start(createBaseOptions(dir, { initialPrompt: '' }), {
+        name: 'agy-err',
+        harness: 'agy',
+      }),
+    )
 
     const events = await collectAll(handle.events())
     const types = events.map((e) => e.type)
@@ -511,9 +534,11 @@ setInterval(() => {}, 1000)
     )
 
     const driver = createAgyDriver({ command: fakeAgy })
-    const handle = await driver.start(
-      createBaseOptions(dir, { initialPrompt: '', stopGraceMs: 120 }),
-      { name: 'agy-stubborn', harness: 'agy' },
+    const handle = trackHandle(
+      await driver.start(createBaseOptions(dir, { initialPrompt: '', stopGraceMs: 120 }), {
+        name: 'agy-stubborn',
+        harness: 'agy',
+      }),
     )
 
     const iterator = handle.events()[Symbol.asyncIterator]()

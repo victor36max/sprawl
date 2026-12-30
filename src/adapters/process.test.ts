@@ -4,12 +4,43 @@ import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { getErrorCode } from '@/adapters/driver'
 import {
+  isProcessGroupAlive,
   probeCliAvailability,
   resolveExecutableOnPath,
   spawnManagedProcess,
+  type ManagedProcess,
+  type SpawnManagedOptions,
 } from '@/adapters/process'
 
 const tempDirs: string[] = []
+const activeProcesses: ManagedProcess[] = []
+
+function spawnTrackedProcess(options: SpawnManagedOptions): ManagedProcess {
+  const managed = spawnManagedProcess(options)
+  activeProcesses.push(managed)
+  return managed
+}
+
+async function readFirstLinePid(managed: ManagedProcess): Promise<number> {
+  return new Promise<number>((resolve, reject) => {
+    let buf = ''
+    managed.child.stdout.on('data', (chunk: Buffer) => {
+      buf += chunk.toString('utf8')
+      const idx = buf.indexOf('\n')
+      if (idx !== -1) {
+        const parsed = Number.parseInt(buf.slice(0, idx).trim(), 10)
+        if (Number.isFinite(parsed)) {
+          resolve(parsed)
+        } else {
+          reject(new Error(`Unexpected grandchild PID output: ${buf}`))
+        }
+      }
+    })
+    void managed.exited.then((info) => {
+      reject(new Error(`Exited early before reporting grandchild PID: ${JSON.stringify(info)}`))
+    })
+  })
+}
 
 async function makeTempDir(prefix: string): Promise<string> {
   const dir = await mkdtemp(path.join(os.tmpdir(), prefix))
@@ -34,6 +65,9 @@ function isPidAlive(pid: number): boolean {
 }
 
 afterEach(async () => {
+  await Promise.allSettled(
+    activeProcesses.splice(0).map((proc) => proc.stop('SIGKILL', { graceMs: 0 })),
+  )
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()
     if (dir !== undefined) {
@@ -44,7 +78,7 @@ afterEach(async () => {
 
 describe('spawnManagedProcess', () => {
   it('captures normal exit codes and transitions isRunning to false', async () => {
-    const managed = spawnManagedProcess({
+    const managed = spawnTrackedProcess({
       command: process.execPath,
       args: ['-e', 'process.stdout.write("hello"); process.exit(0)'],
       cwd: process.cwd(),
@@ -65,7 +99,7 @@ describe('spawnManagedProcess', () => {
   })
 
   it('surfaces spawnError when binary does not exist', async () => {
-    const managed = spawnManagedProcess({
+    const managed = spawnTrackedProcess({
       command: '/nonexistent/sprawl-does-not-exist-binary',
       args: [],
       cwd: process.cwd(),
@@ -95,7 +129,7 @@ setInterval(() => {}, 1000)
 `,
     )
 
-    const managed = spawnManagedProcess({
+    const managed = spawnTrackedProcess({
       command: script,
       args: [],
       cwd: dir,
@@ -103,24 +137,7 @@ setInterval(() => {}, 1000)
       stopGraceMs: 120,
     })
 
-    const grandchildPid = await new Promise<number>((resolve, reject) => {
-      let buf = ''
-      managed.child.stdout.on('data', (chunk: Buffer) => {
-        buf += chunk.toString('utf8')
-        const idx = buf.indexOf('\n')
-        if (idx !== -1) {
-          const parsed = Number.parseInt(buf.slice(0, idx).trim(), 10)
-          if (Number.isFinite(parsed)) {
-            resolve(parsed)
-          } else {
-            reject(new Error(`Unexpected grandchild PID output: ${buf}`))
-          }
-        }
-      })
-      void managed.exited.then((info) => {
-        reject(new Error(`Exited early before reporting grandchild PID: ${JSON.stringify(info)}`))
-      })
-    })
+    const grandchildPid = await readFirstLinePid(managed)
 
     expect(managed.pid).toBeTypeOf('number')
     expect(isPidAlive(grandchildPid)).toBe(true)
@@ -135,12 +152,132 @@ setInterval(() => {}, 1000)
     expect(info1.signal).toBe('SIGKILL')
     expect(managed.isRunning).toBe(false)
 
-    // Give the OS kernel a brief tick to reap the killed grandchild.
-    await new Promise((resolve) => setTimeout(resolve, 60))
     expect(isPidAlive(grandchildPid)).toBe(false)
     if (managed.pid !== undefined) {
       expect(isPidAlive(managed.pid)).toBe(false)
+      expect(isProcessGroupAlive(managed.pid)).toBe(false)
     }
+  })
+
+  it('kills stubborn grandchildren even when the direct child exits cleanly on stdin EOF', async () => {
+    const dir = await makeTempDir('sprawl-proc-eof-gc-')
+    const script = await createExecutable(
+      dir,
+      'eof-exit-with-stubborn-gc.mjs',
+      `#!${process.execPath}
+import { spawn } from 'node:child_process'
+const grandchild = spawn(
+  process.execPath,
+  ['-e', 'process.on("SIGTERM", () => {}); setInterval(() => {}, 1000)'],
+  { stdio: 'ignore' },
+)
+process.stdout.write(String(grandchild.pid) + '\\n')
+process.stdin.resume()
+process.stdin.on('end', () => {
+  // Direct child exits cleanly on EOF, leaving grandchild alive in the same process group.
+  process.exit(0)
+})
+`,
+    )
+
+    const managed = spawnTrackedProcess({
+      command: script,
+      args: [],
+      cwd: dir,
+      env: { PATH: process.env['PATH'] ?? '' },
+      stopGraceMs: 120,
+    })
+
+    const grandchildPid = await readFirstLinePid(managed)
+    expect(isPidAlive(grandchildPid)).toBe(true)
+
+    const info = await managed.stop('SIGTERM', { closeStdinFirst: true, graceMs: 120 })
+    expect(info.exitCode).toBe(0)
+    expect(managed.isRunning).toBe(false)
+    expect(isPidAlive(grandchildPid)).toBe(false)
+    if (managed.pid !== undefined) {
+      expect(isProcessGroupAlive(managed.pid)).toBe(false)
+    }
+  })
+
+  it('escalates to SIGKILL for stubborn grandchildren even when the direct child obeys SIGTERM', async () => {
+    const dir = await makeTempDir('sprawl-proc-term-gc-')
+    const script = await createExecutable(
+      dir,
+      'term-exit-with-stubborn-gc.mjs',
+      `#!${process.execPath}
+import { spawn } from 'node:child_process'
+const grandchild = spawn(
+  process.execPath,
+  ['-e', 'process.on("SIGTERM", () => {}); setInterval(() => {}, 1000)'],
+  { stdio: 'ignore' },
+)
+process.stdout.write(String(grandchild.pid) + '\\n')
+setInterval(() => {}, 1000)
+`,
+    )
+
+    const managed = spawnTrackedProcess({
+      command: script,
+      args: [],
+      cwd: dir,
+      env: { PATH: process.env['PATH'] ?? '' },
+      stopGraceMs: 120,
+    })
+
+    const grandchildPid = await readFirstLinePid(managed)
+    expect(isPidAlive(grandchildPid)).toBe(true)
+
+    const info = await managed.stop('SIGTERM', { graceMs: 120 })
+    expect(info.signal).toBe('SIGTERM')
+    expect(managed.isRunning).toBe(false)
+    expect(isPidAlive(grandchildPid)).toBe(false)
+    if (managed.pid !== undefined) {
+      expect(isProcessGroupAlive(managed.pid)).toBe(false)
+    }
+  })
+
+  it('immediately escalates when stop("SIGKILL") is called during an active SIGTERM grace window', async () => {
+    const dir = await makeTempDir('sprawl-proc-escalate-')
+    const script = await createExecutable(
+      dir,
+      'ignore-term.mjs',
+      `#!${process.execPath}
+import { spawn } from 'node:child_process'
+process.on('SIGTERM', () => {})
+const grandchild = spawn(
+  process.execPath,
+  ['-e', 'process.on("SIGTERM", () => {}); setInterval(() => {}, 1000)'],
+  { stdio: 'ignore' },
+)
+process.stdout.write(String(grandchild.pid) + '\\n')
+setInterval(() => {}, 1000)
+`,
+    )
+
+    const managed = spawnTrackedProcess({
+      command: script,
+      args: [],
+      cwd: dir,
+      env: { PATH: process.env['PATH'] ?? '' },
+      stopGraceMs: 10_000,
+    })
+
+    const grandchildPid = await readFirstLinePid(managed)
+    expect(isPidAlive(grandchildPid)).toBe(true)
+
+    const startedAt = Date.now()
+    const gracefulPromise = managed.stop('SIGTERM', { graceMs: 10_000 })
+    await new Promise((resolve) => setTimeout(resolve, 40))
+    const forcedPromise = managed.stop('SIGKILL')
+
+    const [gracefulInfo, forcedInfo] = await Promise.all([gracefulPromise, forcedPromise])
+    const elapsedMs = Date.now() - startedAt
+
+    expect(gracefulInfo).toEqual(forcedInfo)
+    expect(forcedInfo.signal).toBe('SIGKILL')
+    expect(elapsedMs).toBeLessThan(2_000)
+    expect(isPidAlive(grandchildPid)).toBe(false)
   })
 })
 

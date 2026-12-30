@@ -1,12 +1,9 @@
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
-import os from 'node:os'
+import { mkdir, rm, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import {
-  AsyncEventQueue,
   buildAgentEnv,
   formatErrorMessage,
   isRecord,
-  NdjsonLineSplitter,
   writeJsonLine,
   type AgentSessionHandle,
   type AgentStartOptions,
@@ -15,7 +12,12 @@ import {
   type CliDriver,
   type HarnessProfile,
 } from '@/adapters/driver'
-import { probeCliAvailability, spawnManagedProcess } from '@/adapters/process'
+import {
+  allocateEphemeralDir,
+  attachNdjsonProcessSession,
+  probeCliAvailability,
+  spawnManagedProcess,
+} from '@/adapters/process'
 
 export interface AgyDriverOptions {
   readonly command?: string
@@ -34,32 +36,10 @@ function readFiniteNumber(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) ? value : undefined
 }
 
-function sanitizePathSegment(value: string): string {
-  const cleaned = value.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '')
-  return cleaned.length > 0 ? cleaned : 'agent'
-}
-
 export async function prepareAgyEphemeralConfig(
   options: AgentStartOptions,
 ): Promise<AgyEphemeralPaths> {
-  let ephemeralDir: string
-  let ownedByDriver: boolean
-
-  if (options.ephemeralDir !== undefined && options.ephemeralDir.length > 0) {
-    ephemeralDir = options.ephemeralDir
-    ownedByDriver = false
-    await mkdir(ephemeralDir, { recursive: true })
-  } else if (options.runDir !== undefined && options.runDir.length > 0) {
-    const parentDir = path.join(options.runDir, 'ephemeral')
-    await mkdir(parentDir, { recursive: true })
-    ephemeralDir = await mkdtemp(
-      path.join(parentDir, `agy-${sanitizePathSegment(options.agentId)}-`),
-    )
-    ownedByDriver = true
-  } else {
-    ephemeralDir = await mkdtemp(path.join(os.tmpdir(), 'sprawl-agy-'))
-    ownedByDriver = true
-  }
+  const { ephemeralDir, ownedByDriver } = await allocateEphemeralDir(options, 'agy')
 
   const settingsPath = path.join(ephemeralDir, 'settings.json')
   const settingsPayload = {
@@ -235,7 +215,7 @@ function handleAgyRecord(
       const toolArgs = toolInfo?.['parameters']
 
       const alreadyAnnounced = stepIndex !== undefined && state.announcedToolSteps.has(stepIndex)
-      if (stepState === 'ACTIVE' || (stepState === 'DONE' && !alreadyAnnounced)) {
+      if ((stepState === 'ACTIVE' || stepState === 'DONE') && !alreadyAnnounced) {
         if (stepIndex !== undefined) {
           state.announcedToolSteps.add(stepIndex)
         }
@@ -387,94 +367,25 @@ export class AgyDriver implements CliDriver {
       ...(options.stopGraceMs !== undefined ? { stopGraceMs: options.stopGraceMs } : {}),
     })
 
-    const queue = new AsyncEventQueue<AgentTurnEvent>()
-    const splitter = new NdjsonLineSplitter()
     const parserState = createInitialAgyParserState()
-    const stderrChunks: string[] = []
-    let stoppedByCaller = false
-    let cleanupDone = false
-
-    const cleanupEphemeral = async (): Promise<void> => {
-      if (cleanupDone || !paths.ownedByDriver) {
-        return
-      }
-      cleanupDone = true
-      await rm(paths.ephemeralDir, { recursive: true, force: true }).catch(() => {})
-    }
-
-    const processLine = (line: string): void => {
-      let parsed: unknown
-      try {
-        parsed = JSON.parse(line)
-      } catch (error) {
-        queue.push({
-          type: 'error',
-          text: `Failed to parse agy stream-json output: ${formatErrorMessage(error)}`,
-          raw: line,
-        })
-        return
-      }
-      if (!isRecord(parsed)) {
-        queue.push({
-          type: 'error',
-          text: 'Unexpected non-object JSON record from agy stream-json output',
-          raw: parsed,
-        })
-        return
-      }
-      handleAgyRecord(parsed, parserState, (event) => queue.push(event))
-    }
-
-    managed.child.stdin.on('error', () => {
-      // Stdin write errors are surfaced through writeJsonLine or process exit.
-    })
-
-    managed.child.stdout.on('data', (chunk: Buffer) => {
-      for (const line of splitter.push(chunk)) {
-        processLine(line)
-      }
-    })
-
-    managed.child.stderr.on('data', (chunk: Buffer) => {
-      stderrChunks.push(chunk.toString('utf8'))
-    })
-
-    const exitHandled = managed.exited.then(async (info) => {
-      for (const line of splitter.flush()) {
-        processLine(line)
-      }
-
-      if (info.spawnError !== undefined) {
-        queue.push({
-          type: 'error',
-          text: `Failed to spawn agy process: ${info.spawnError.message}`,
-          raw: info.spawnError,
-        })
-      } else if (!stoppedByCaller && (info.exitCode !== 0 || info.signal !== null)) {
-        const stderrText = stderrChunks.join('').trim()
-        const detail =
-          stderrText.length > 0
-            ? stderrText
-            : info.signal !== null
-              ? `agy process terminated by signal ${info.signal}`
-              : `agy process exited with code ${String(info.exitCode)}`
-        queue.push({
-          type: 'error',
-          text: detail,
-          ...(info.exitCode !== null ? { exitCode: info.exitCode } : {}),
-        })
-      }
-
-      queue.push({
-        type: 'exit',
-        ...(info.exitCode !== null ? { exitCode: info.exitCode } : {}),
-      })
-      queue.close()
-      await cleanupEphemeral()
+    const session = attachNdjsonProcessSession({
+      driverName: 'agy',
+      protocolLabel: 'agy stream-json',
+      managed,
+      onRecord: (record, emit) => {
+        handleAgyRecord(record, parserState, emit)
+      },
+      ...(paths.ownedByDriver
+        ? {
+            onCleanup: async () => {
+              await rm(paths.ephemeralDir, { recursive: true, force: true })
+            },
+          }
+        : {}),
     })
 
     const sendTurn = async (message: string): Promise<void> => {
-      if (stoppedByCaller || !managed.isRunning) {
+      if (session.isStoppedByCaller || !managed.isRunning) {
         throw new Error('Cannot send turn: agy session is no longer running')
       }
       await writeJsonLine(managed.child.stdin, buildAgyUserMessage(message))
@@ -484,10 +395,10 @@ export class AgyDriver implements CliDriver {
       try {
         await sendTurn(options.initialPrompt)
       } catch (error) {
-        // If spawn failed immediately (e.g., ENOENT), exitHandled will emit error + exit.
+        // If spawn failed immediately (e.g., ENOENT), exit handling will emit error + exit.
         const exitInfo = await Promise.race([managed.exited, Promise.resolve<undefined>(undefined)])
         if (exitInfo?.spawnError === undefined) {
-          queue.push({
+          session.emit({
             type: 'error',
             text: `Failed to send initial prompt to agy: ${formatErrorMessage(error)}`,
             raw: error,
@@ -505,12 +416,10 @@ export class AgyDriver implements CliDriver {
       },
       sendTurn,
       events(): AsyncIterable<AgentTurnEvent> {
-        return queue
+        return session.queue
       },
       async stop(signal?: NodeJS.Signals): Promise<void> {
-        stoppedByCaller = true
-        await managed.stop(signal ?? 'SIGTERM', { closeStdinFirst: true })
-        await exitHandled
+        await session.stop(signal)
       },
     }
   }

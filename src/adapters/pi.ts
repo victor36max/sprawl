@@ -1,12 +1,9 @@
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
-import os from 'node:os'
+import { mkdir, rm, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import {
-  AsyncEventQueue,
   buildAgentEnv,
   formatErrorMessage,
   isRecord,
-  NdjsonLineSplitter,
   writeJsonLine,
   type AgentSessionHandle,
   type AgentStartOptions,
@@ -15,7 +12,12 @@ import {
   type CliDriver,
   type HarnessProfile,
 } from '@/adapters/driver'
-import { probeCliAvailability, spawnManagedProcess } from '@/adapters/process'
+import {
+  allocateEphemeralDir,
+  attachNdjsonProcessSession,
+  probeCliAvailability,
+  spawnManagedProcess,
+} from '@/adapters/process'
 
 export interface PiDriverOptions {
   readonly command?: string
@@ -45,25 +47,16 @@ export function sanitizePiSessionId(raw: string): string {
   return trimmed.length > 0 ? trimmed : 'sprawl-session'
 }
 
+/**
+ * Prepare isolated Pi session paths.
+ *
+ * When `options.sessionDir` or `options.runDir` is provided, `sessionDir` lives
+ * outside `ephemeralDir` so Pi session history survives process exit for `sprawl resume`.
+ * When neither is provided, `sessionDir` is placed inside the driver-owned `ephemeralDir`
+ * and cleaned up automatically when the session exits.
+ */
 export async function preparePiSessionPaths(options: AgentStartOptions): Promise<PiSessionPaths> {
-  let ephemeralDir: string
-  let ownedByDriver: boolean
-
-  if (options.ephemeralDir !== undefined && options.ephemeralDir.length > 0) {
-    ephemeralDir = options.ephemeralDir
-    ownedByDriver = false
-    await mkdir(ephemeralDir, { recursive: true })
-  } else if (options.runDir !== undefined && options.runDir.length > 0) {
-    const parentDir = path.join(options.runDir, 'ephemeral')
-    await mkdir(parentDir, { recursive: true })
-    ephemeralDir = await mkdtemp(
-      path.join(parentDir, `pi-${sanitizePiSessionId(options.agentId)}-`),
-    )
-    ownedByDriver = true
-  } else {
-    ephemeralDir = await mkdtemp(path.join(os.tmpdir(), 'sprawl-pi-'))
-    ownedByDriver = true
-  }
+  const { ephemeralDir, ownedByDriver } = await allocateEphemeralDir(options, 'pi')
 
   const safeAgentSegment = sanitizePiSessionId(options.agentId)
   const sessionId =
@@ -169,7 +162,9 @@ interface PiParserState {
   sessionId: string | undefined
   isStreaming: boolean
   streamedTextInMessage: boolean
+  emittedErrorInMessage: boolean
   lastAssistantText: string | undefined
+  pendingPromptIds: Set<string>
 }
 
 function createInitialPiParserState(): PiParserState {
@@ -177,7 +172,9 @@ function createInitialPiParserState(): PiParserState {
     sessionId: undefined,
     isStreaming: false,
     streamedTextInMessage: false,
+    emittedErrorInMessage: false,
     lastAssistantText: undefined,
+    pendingPromptIds: new Set<string>(),
   }
 }
 
@@ -196,6 +193,11 @@ function handlePiRecord(
 
   if (type === 'response') {
     const command = typeof record['command'] === 'string' ? record['command'] : 'unknown'
+    const responseId = typeof record['id'] === 'string' ? record['id'] : undefined
+    if (command === 'prompt' && responseId !== undefined) {
+      state.pendingPromptIds.delete(responseId)
+    }
+
     if (record['success'] === false) {
       const errorMessage =
         typeof record['error'] === 'string' && record['error'].length > 0
@@ -221,16 +223,23 @@ function handlePiRecord(
         })
       }
       if (typeof data['isStreaming'] === 'boolean') {
-        state.isStreaming = data['isStreaming']
+        if (data['isStreaming'] || state.pendingPromptIds.size === 0) {
+          state.isStreaming = data['isStreaming']
+        }
       }
       return
     }
 
-    if (command === 'prompt' && data?.['disposition'] === 'handled') {
-      emit({
-        type: 'turn_complete',
-        raw: record,
-      })
+    if (command === 'prompt') {
+      const disposition = data?.['disposition']
+      if (disposition === 'handled') {
+        emit({
+          type: 'turn_complete',
+          raw: record,
+        })
+      } else if (disposition === 'started' || disposition === undefined) {
+        state.isStreaming = true
+      }
     }
     return
   }
@@ -244,6 +253,7 @@ function handlePiRecord(
     const message = isRecord(record['message']) ? record['message'] : undefined
     if (message?.['role'] === 'assistant') {
       state.streamedTextInMessage = false
+      state.emittedErrorInMessage = false
     }
     return
   }
@@ -272,6 +282,7 @@ function handlePiRecord(
           : isRecord(errField) && typeof errField['errorMessage'] === 'string'
             ? errField['errorMessage']
             : 'pi assistant stream error'
+      state.emittedErrorInMessage = true
       emit({
         type: 'error',
         text: errorText,
@@ -329,7 +340,7 @@ function handlePiRecord(
     }
 
     const stopReason = message['stopReason']
-    if (stopReason === 'error' || stopReason === 'aborted') {
+    if ((stopReason === 'error' || stopReason === 'aborted') && !state.emittedErrorInMessage) {
       const errMsg = message['errorMessage']
       emit({
         type: 'error',
@@ -340,6 +351,8 @@ function handlePiRecord(
         raw: record,
       })
     }
+    state.streamedTextInMessage = false
+    state.emittedErrorInMessage = false
 
     const usage = message['usage']
     if (isRecord(usage)) {
@@ -425,24 +438,13 @@ export class PiDriver implements CliDriver {
       ...(options.stopGraceMs !== undefined ? { stopGraceMs: options.stopGraceMs } : {}),
     })
 
-    const queue = new AsyncEventQueue<AgentTurnEvent>()
-    const splitter = new NdjsonLineSplitter()
     const parserState = createInitialPiParserState()
-    const stderrChunks: string[] = []
     let turnCounter = 0
-    let stoppedByCaller = false
-    let cleanupDone = false
 
-    const cleanupEphemeral = async (): Promise<void> => {
-      if (cleanupDone || !paths.ownedByDriver) {
-        return
-      }
-      cleanupDone = true
-      await rm(paths.ephemeralDir, { recursive: true, force: true }).catch(() => {})
-    }
+    let sessionRef: ReturnType<typeof attachNdjsonProcessSession> | undefined
 
     const cancelUiDialog = (requestId: string): void => {
-      if (stoppedByCaller || !managed.isRunning) {
+      if (sessionRef?.isStoppedByCaller || !managed.isRunning) {
         return
       }
       void writeJsonLine(managed.child.stdin, {
@@ -454,92 +456,46 @@ export class PiDriver implements CliDriver {
       })
     }
 
-    const processLine = (line: string): void => {
-      let parsed: unknown
-      try {
-        parsed = JSON.parse(line)
-      } catch (error) {
-        queue.push({
-          type: 'error',
-          text: `Failed to parse pi rpc output: ${formatErrorMessage(error)}`,
-          raw: line,
+    const session = attachNdjsonProcessSession({
+      driverName: 'pi',
+      protocolLabel: 'pi rpc',
+      managed,
+      onRecord: (record, emit) => {
+        handlePiRecord(record, parserState, {
+          emit,
+          cancelUiDialog,
         })
-        return
-      }
-      if (!isRecord(parsed)) {
-        queue.push({
-          type: 'error',
-          text: 'Unexpected non-object JSON record from pi rpc output',
-          raw: parsed,
-        })
-        return
-      }
-      handlePiRecord(parsed, parserState, {
-        emit: (event) => queue.push(event),
-        cancelUiDialog,
-      })
-    }
-
-    managed.child.stdin.on('error', () => {
-      // Stdin write errors are surfaced through writeJsonLine or process exit.
+      },
+      ...(paths.ownedByDriver
+        ? {
+            onCleanup: async () => {
+              await rm(paths.ephemeralDir, { recursive: true, force: true })
+            },
+          }
+        : {}),
     })
-
-    managed.child.stdout.on('data', (chunk: Buffer) => {
-      for (const line of splitter.push(chunk)) {
-        processLine(line)
-      }
-    })
-
-    managed.child.stderr.on('data', (chunk: Buffer) => {
-      stderrChunks.push(chunk.toString('utf8'))
-    })
-
-    const exitHandled = managed.exited.then(async (info) => {
-      for (const line of splitter.flush()) {
-        processLine(line)
-      }
-
-      if (info.spawnError !== undefined) {
-        queue.push({
-          type: 'error',
-          text: `Failed to spawn pi process: ${info.spawnError.message}`,
-          raw: info.spawnError,
-        })
-      } else if (!stoppedByCaller && (info.exitCode !== 0 || info.signal !== null)) {
-        const stderrText = stderrChunks.join('').trim()
-        const detail =
-          stderrText.length > 0
-            ? stderrText
-            : info.signal !== null
-              ? `pi process terminated by signal ${info.signal}`
-              : `pi process exited with code ${String(info.exitCode)}`
-        queue.push({
-          type: 'error',
-          text: detail,
-          ...(info.exitCode !== null ? { exitCode: info.exitCode } : {}),
-        })
-      }
-
-      queue.push({
-        type: 'exit',
-        ...(info.exitCode !== null ? { exitCode: info.exitCode } : {}),
-      })
-      queue.close()
-      await cleanupEphemeral()
-    })
+    sessionRef = session
 
     const sendTurn = async (message: string): Promise<void> => {
-      if (stoppedByCaller || !managed.isRunning) {
+      if (session.isStoppedByCaller || !managed.isRunning) {
         throw new Error('Cannot send turn: pi session is no longer running')
       }
       turnCounter += 1
+      const requestId = `sprawl-turn-${turnCounter}`
+      const inFlight = parserState.isStreaming || parserState.pendingPromptIds.size > 0
       const payload = {
-        id: `sprawl-turn-${turnCounter}`,
+        id: requestId,
         type: 'prompt',
         message,
-        ...(parserState.isStreaming ? { streamingBehavior: 'followUp' as const } : {}),
+        ...(inFlight ? { streamingBehavior: 'followUp' as const } : {}),
       }
-      await writeJsonLine(managed.child.stdin, payload)
+      parserState.pendingPromptIds.add(requestId)
+      try {
+        await writeJsonLine(managed.child.stdin, payload)
+      } catch (error) {
+        parserState.pendingPromptIds.delete(requestId)
+        throw error
+      }
     }
 
     try {
@@ -553,7 +509,7 @@ export class PiDriver implements CliDriver {
     } catch (error) {
       const exitInfo = await Promise.race([managed.exited, Promise.resolve<undefined>(undefined)])
       if (exitInfo?.spawnError === undefined) {
-        queue.push({
+        session.emit({
           type: 'error',
           text: `Failed to initialize pi rpc session: ${formatErrorMessage(error)}`,
           raw: error,
@@ -570,12 +526,10 @@ export class PiDriver implements CliDriver {
       },
       sendTurn,
       events(): AsyncIterable<AgentTurnEvent> {
-        return queue
+        return session.queue
       },
       async stop(signal?: NodeJS.Signals): Promise<void> {
-        stoppedByCaller = true
-        await managed.stop(signal ?? 'SIGTERM', { closeStdinFirst: true })
-        await exitHandled
+        await session.stop(signal)
       },
     }
   }
