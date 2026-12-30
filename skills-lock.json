@@ -1,0 +1,26 @@
+{
+  "skills": {
+    "supersonic": {
+      "commit": "eba9e8336a4e3b7fb8af5696bb1f051697f25e1c",
+      "computedHash": "eb17f330a292ebbbe3d2dd6a18e8b41be1415c3ea221ed7ee66708dcc0bddfde",
+      "skillPath": "skills/supersonic/SKILL.md",
+      "source": "supersonic-hq/supersonic-agent-skills",
+      "sourceType": "github"
+    },
+    "supersonic-init": {
+      "commit": "eba9e8336a4e3b7fb8af5696bb1f051697f25e1c",
+      "computedHash": "3b89d535b8952316d782100f7e92411e888a17dab2fd495b1cafcfeddffd54eb",
+      "skillPath": "skills/supersonic-init/SKILL.md",
+      "source": "supersonic-hq/supersonic-agent-skills",
+      "sourceType": "github"
+    },
+    "supersonic-worker": {
+      "commit": "eba9e8336a4e3b7fb8af5696bb1f051697f25e1c",
+      "computedHash": "af3194a0f45a92162485850670671d13fce81a3346df55db7d7f2a44ec562d3d",
+      "skillPath": "skills/supersonic-worker/SKILL.md",
+      "source": "supersonic-hq/supersonic-agent-skills",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}
