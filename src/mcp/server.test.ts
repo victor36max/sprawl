@@ -1,9 +1,11 @@
 import { mkdtempSync, rmSync } from 'node:fs'
+import { Server } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
+import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { z } from 'zod'
 import { LocalMcpServer, connectStdioMcpServer, startLocalMcpServer } from '@/mcp/server'
@@ -457,5 +459,132 @@ describe('LocalMcpServer end-to-end over Streamable HTTP and stdio', () => {
         throw error
       }
     }
+  })
+
+  it('rejects requests with 503 during close(), queues restart start() until close() completes, and recovers from close() errors', async () => {
+    const { store, run, a1 } = createDiskFixture()
+
+    let toolReached!: () => void
+    const toolReachedPromise = new Promise<void>((resolve) => {
+      toolReached = resolve
+    })
+    let releaseTool!: () => void
+    const releaseToolPromise = new Promise<void>((resolve) => {
+      releaseTool = resolve
+    })
+
+    const service = new SprawlToolService({
+      store,
+      callbacks: {
+        async onMessagePosted() {
+          toolReached()
+          await releaseToolPromise
+        },
+      },
+    })
+
+    const server = new LocalMcpServer({ service, defaultRunId: run.id })
+    cleanups.push(async () => {
+      vi.restoreAllMocks()
+      releaseTool()
+      await server.close().catch(() => {})
+    })
+
+    await server.start()
+    const firstPort = server.port
+    expect(server.getAgentEndpointUrl(a1.id)).toBe(`${server.baseUrl}/mcp/agents/${a1.id}`)
+    expect(server.getAgentEndpointUrl(a1.id, 'other-run')).toBe(
+      `${server.baseUrl}/mcp/runs/other-run/agents/${a1.id}`,
+    )
+
+    // Hold an active MCP tool request in flight so close() enters handle teardown
+    const conn = await connectHttpClient(server.getAgentEndpointUrl(a1.id))
+    cleanups.push(() => conn.close())
+    const inFlightCall = conn.client
+      .callTool({
+        name: 'post_message',
+        arguments: { channel: 'findings', body: 'In-flight request during shutdown' },
+      })
+      .catch(() => null)
+
+    await toolReachedPromise
+
+    // Pause StreamableHTTPServerTransport.close so we can deterministically race fetch() & start() against closing=true
+    let closeEntered!: () => void
+    const closeEnteredPromise = new Promise<void>((resolve) => {
+      closeEntered = resolve
+    })
+    let releaseTransportClose!: () => void
+    const releaseTransportClosePromise = new Promise<void>((resolve) => {
+      releaseTransportClose = resolve
+    })
+
+    const transportCloseSpy = vi
+      .spyOn(StreamableHTTPServerTransport.prototype, 'close')
+      .mockImplementation(async function (this: StreamableHTTPServerTransport) {
+        transportCloseSpy.mockRestore()
+        closeEntered()
+        await releaseTransportClosePromise
+        return this.close()
+      })
+
+    const closePromise = server.close()
+    await closeEnteredPromise
+    expect(server.isListening).toBe(false)
+
+    // 1. Incoming HTTP request while closing receives 503 immediately instead of spawning a new McpServer handle
+    const duringShutdown = await fetch(server.getAgentEndpointUrl(a1.id), {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 99, method: 'tools/list', params: {} }),
+    })
+    expect(duringShutdown.status).toBe(503)
+    expect(await duringShutdown.json()).toMatchObject({
+      jsonrpc: '2.0',
+      error: { message: 'Server is shutting down.' },
+    })
+
+    // 2. start() called while close() is in progress waits for teardown and restarts cleanly
+    const restartPromise = server.start()
+
+    releaseTransportClose()
+    releaseTool()
+    await closePromise
+    await inFlightCall
+    transportCloseSpy.mockRestore()
+
+    const restarted = await restartPromise
+    expect(restarted).toBe(server)
+    expect(server.isListening).toBe(true)
+    expect(server.port).toBeGreaterThan(0)
+    expect(firstPort).toBeGreaterThan(0)
+
+    const healthAfterRestart = await fetch(`${server.baseUrl}/health`)
+    expect(healthAfterRestart.status).toBe(200)
+
+    // 3. A server.close() error still clears internal state in `finally` so the instance is not wedged
+    const closeErrSpy = vi.spyOn(Server.prototype, 'close').mockImplementation(function (
+      this: Server,
+      callback?: (err?: Error) => void,
+    ): Server {
+      closeErrSpy.mockRestore()
+      return this.close(() => {
+        callback?.(new Error('simulated close failure'))
+      })
+    })
+
+    await expect(server.close()).rejects.toThrow('simulated close failure')
+    closeErrSpy.mockRestore()
+    expect(server.isListening).toBe(false)
+
+    // Subsequent close() is a clean no-op and start() can recover cleanly
+    await server.close()
+    await server.start()
+    expect(server.isListening).toBe(true)
+    const healthAfterRecovery = await fetch(`${server.baseUrl}/health`)
+    expect(healthAfterRecovery.status).toBe(200)
   })
 })

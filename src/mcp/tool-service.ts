@@ -339,41 +339,48 @@ export class SprawlToolService {
   ): Promise<PostMessageToolResult> {
     try {
       const input = parseOrThrow(postMessageInputSchema, rawInput)
-      const { run, agent } = this.resolveRunAndAgent(context)
-      this.assertAgentNotTerminal(agent, 'post_message')
 
-      const channel = this.resolveChannelForAgent(agent, input.channel, 'post')
+      const { run, agent, channel, message, wakeCandidateAgentIds } = this.store.transaction(() => {
+        const resolved = this.resolveRunAndAgent(context)
+        this.assertAgentNotTerminal(resolved.agent, 'post_message')
 
-      const { message, wakeCandidateAgentIds } = this.store.transaction(() => {
+        const targetChannel = this.resolveChannelForAgent(resolved.agent, input.channel, 'post')
+
         const created = this.store.postChannelMessage({
-          runId: run.id,
-          channelId: channel.id,
-          senderAgentId: agent.id,
-          senderLabel: formatSenderLabel(agent),
+          runId: resolved.run.id,
+          channelId: targetChannel.id,
+          senderAgentId: resolved.agent.id,
+          senderLabel: formatSenderLabel(resolved.agent),
           body: input.body,
           metadata: input.metadata ?? null,
           markReadForSender: true,
         })
 
-        this.store.touchAgentActivity(agent.id)
+        this.store.touchAgentActivity(resolved.agent.id)
 
-        const wakeIds = this.findWakeCandidates(run.id, agent.id, channel)
+        const wakeIds = this.findWakeCandidates(resolved.run.id, resolved.agent.id, targetChannel)
 
         this.store.appendEvent({
-          runId: run.id,
-          agentId: agent.id,
+          runId: resolved.run.id,
+          agentId: resolved.agent.id,
           kind: 'message_posted',
           payload: {
             messageId: created.id,
-            channelId: channel.id,
-            channelName: channel.name,
-            channelKind: channel.kind,
+            channelId: targetChannel.id,
+            channelName: targetChannel.name,
+            channelKind: targetChannel.kind,
             logicalChannel: input.channel,
             wakeCandidateAgentIds: wakeIds,
           },
         })
 
-        return { message: created, wakeCandidateAgentIds: wakeIds }
+        return {
+          run: resolved.run,
+          agent: resolved.agent,
+          channel: targetChannel,
+          message: created,
+          wakeCandidateAgentIds: wakeIds,
+        }
       })
 
       await this.callbacks.onMessagePosted?.({
@@ -636,40 +643,39 @@ export class SprawlToolService {
   ): Promise<PruneBranchToolResult> {
     try {
       const input = parseOrThrow(pruneBranchInputSchema, rawInput)
-      const { run, agent: parent } = this.resolveRunAndAgent(context)
-      this.assertAgentNotTerminal(parent, 'prune_branch')
-
-      const target = this.store.getAgent(input.child_agent_id)
-      if (!target) {
-        throw new McpToolError(
-          'NOT_FOUND',
-          `Target child agent "${input.child_agent_id}" not found`,
-        )
-      }
-      if (target.runId !== run.id) {
-        throw new McpToolError(
-          'OWNERSHIP_VIOLATION',
-          `Agent "${target.id}" belongs to run "${target.runId}", not "${run.id}"`,
-        )
-      }
-      if (!this.store.isAgentDescendant(parent.id, target.id)) {
-        throw new McpToolError(
-          'OWNERSHIP_VIOLATION',
-          `Agent "${parent.id}" cannot prune "${target.id}": a parent may only prune its own descendants.`,
-          { callerAgentId: parent.id, targetAgentId: target.id },
-        )
-      }
 
       const outcome = this.store.transaction(() => {
-        const freshTarget = this.store.getAgent(target.id)
-        if (!freshTarget) {
-          throw new McpToolError('NOT_FOUND', `Target child agent "${target.id}" not found`)
+        const { run, agent: parent } = this.resolveRunAndAgent(context)
+        this.assertAgentNotTerminal(parent, 'prune_branch')
+
+        const target = this.store.getAgent(input.child_agent_id)
+        if (!target) {
+          throw new McpToolError(
+            'NOT_FOUND',
+            `Target child agent "${input.child_agent_id}" not found`,
+          )
+        }
+        if (target.runId !== run.id) {
+          throw new McpToolError(
+            'OWNERSHIP_VIOLATION',
+            `Agent "${target.id}" belongs to run "${target.runId}", not "${run.id}"`,
+          )
+        }
+        if (!this.store.isAgentDescendant(parent.id, target.id)) {
+          throw new McpToolError(
+            'OWNERSHIP_VIOLATION',
+            `Agent "${parent.id}" cannot prune "${target.id}": a parent may only prune its own descendants.`,
+            { callerAgentId: parent.id, targetAgentId: target.id },
+          )
         }
 
-        const pruned = this.store.pruneAgentSubtree(parent.id, freshTarget.id)
+        const pruned = this.store.pruneAgentSubtree(parent.id, target.id)
         if (pruned.length === 0) {
-          if (freshTarget.status === 'pruned') {
+          if (target.status === 'pruned') {
             return {
+              runId: run.id,
+              parentId: parent.id,
+              targetId: target.id,
               alreadyPruned: true as const,
               prunedAgents: [] as AgentRecord[],
               deadEndsMessage: null,
@@ -677,8 +683,8 @@ export class SprawlToolService {
           }
           throw new McpToolError(
             'AGENT_NOT_ACTIVE',
-            `Cannot prune branch "${freshTarget.id}": target is already in terminal status "${freshTarget.status}" and has no active descendants.`,
-            { targetAgentId: freshTarget.id, status: freshTarget.status },
+            `Cannot prune branch "${target.id}": target is already in terminal status "${target.status}" and has no active descendants.`,
+            { targetAgentId: target.id, status: target.status },
           )
         }
 
@@ -690,7 +696,7 @@ export class SprawlToolService {
           )
         }
 
-        const summary = formatPruneSummary(parent, freshTarget, pruned, input.reason)
+        const summary = formatPruneSummary(parent, target, pruned, input.reason)
         const posted = this.store.postChannelMessage({
           runId: run.id,
           channelId: deadEndsChannel.id,
@@ -700,7 +706,7 @@ export class SprawlToolService {
           metadata: {
             type: 'branch_pruned',
             parentAgentId: parent.id,
-            targetAgentId: freshTarget.id,
+            targetAgentId: target.id,
             prunedAgentIds: pruned.map((agent) => agent.id),
             reason: input.reason,
           },
@@ -715,7 +721,7 @@ export class SprawlToolService {
           kind: 'branch_pruned',
           payload: {
             parentAgentId: parent.id,
-            targetAgentId: freshTarget.id,
+            targetAgentId: target.id,
             prunedAgentIds: pruned.map((agent) => agent.id),
             reason: input.reason,
             deadEndsMessageId: posted.id,
@@ -723,6 +729,9 @@ export class SprawlToolService {
         })
 
         return {
+          runId: run.id,
+          parentId: parent.id,
+          targetId: target.id,
           alreadyPruned: false as const,
           prunedAgents: pruned,
           deadEndsMessage: posted,
@@ -731,7 +740,7 @@ export class SprawlToolService {
 
       if (outcome.alreadyPruned) {
         return {
-          targetAgentId: target.id,
+          targetAgentId: outcome.targetId,
           prunedAgents: [],
           deadEndsMessage: null,
           alreadyPruned: true,
@@ -743,16 +752,16 @@ export class SprawlToolService {
       await this.callbacks.terminateAgentSubtree?.(prunedIds, input.reason)
 
       await this.callbacks.onBranchPruned?.({
-        runId: run.id,
-        parentAgentId: parent.id,
-        targetAgentId: target.id,
+        runId: outcome.runId,
+        parentAgentId: outcome.parentId,
+        targetAgentId: outcome.targetId,
         prunedAgents: outcome.prunedAgents,
         reason: input.reason,
         deadEndsMessage: outcome.deadEndsMessage,
       })
 
       return {
-        targetAgentId: target.id,
+        targetAgentId: outcome.targetId,
         prunedAgents: outcome.prunedAgents,
         deadEndsMessage: outcome.deadEndsMessage,
         alreadyPruned: false,
@@ -769,34 +778,34 @@ export class SprawlToolService {
   ): Promise<ProposeSolutionToolResult> {
     try {
       const input = parseOrThrow(proposeSolutionInputSchema, rawInput)
-      const { run, agent } = this.resolveRunAndAgent(context)
-      this.assertAgentNotTerminal(agent, 'propose_solution')
-
       const artifacts = input.artifacts ?? []
 
-      const proposal = this.store.transaction(() => {
+      const { run, agent, proposal } = this.store.transaction(() => {
+        const resolved = this.resolveRunAndAgent(context)
+        this.assertAgentNotTerminal(resolved.agent, 'propose_solution')
+
         const created = this.store.createProposal({
-          runId: run.id,
-          agentId: agent.id,
+          runId: resolved.run.id,
+          agentId: resolved.agent.id,
           summary: input.summary,
           artifacts,
         })
 
-        this.store.touchAgentActivity(agent.id)
+        this.store.touchAgentActivity(resolved.agent.id)
 
         this.store.appendEvent({
-          runId: run.id,
-          agentId: agent.id,
+          runId: resolved.run.id,
+          agentId: resolved.agent.id,
           kind: 'solution_proposed',
           payload: {
             proposalId: created.id,
-            agentId: agent.id,
+            agentId: resolved.agent.id,
             summary: created.summary,
             artifacts: created.artifacts,
           },
         })
 
-        return created
+        return { run: resolved.run, agent: resolved.agent, proposal: created }
       })
 
       await this.callbacks.onSolutionProposed?.({

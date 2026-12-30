@@ -1,4 +1,9 @@
-import { describe, expect, it } from 'vitest'
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import { z } from 'zod'
+import { loadRunConfig } from '@/config/loader'
 import {
   assertSpawnDiversity,
   assignProfilesForChildren,
@@ -42,6 +47,16 @@ const diverseChildren = [
 ]
 
 describe('diversity contract validator', () => {
+  const tempDirs: string[] = []
+
+  afterEach(() => {
+    while (tempDirs.length > 0) {
+      const dir = tempDirs.pop()
+      if (dir) {
+        rmSync(dir, { recursive: true, force: true })
+      }
+    }
+  })
   it('normalizes text, stems/filters stopwords, and computes Jaccard similarity accurately', () => {
     expect(normalizeTextForSimilarity('  Café — Lock-Free!! Queues  ')).toBe(
       'cafe lock free queues',
@@ -352,5 +367,100 @@ describe('diversity contract validator', () => {
         baseParent,
       ),
     ).toThrow(McpToolError)
+  })
+
+  it('extracts harness pool from ResolvedRunConfig (auto-detected, --pool, configDefaultPool) and MergedRunConfig shapes', () => {
+    const tempBase = mkdtempSync(join(tmpdir(), 'sprawl-div-cfg-'))
+    tempDirs.push(tempBase)
+    const emptyHome = join(tempBase, 'home')
+    const emptyCwd = join(tempBase, 'empty-project')
+    mkdirSync(emptyHome, { recursive: true })
+    mkdirSync(emptyCwd, { recursive: true })
+
+    const jsonObjectSchema = z.record(z.string(), z.unknown())
+
+    // 1. Auto-detected ResolvedRunConfig (profiles map is empty, pool.profiles has detected harnesses)
+    const autoDetected = loadRunConfig({
+      cwd: emptyCwd,
+      homeDir: emptyHome,
+      detectAvailable: () => ['agy', 'pi', 'claude'],
+    })
+    const autoSerialized = jsonObjectSchema.parse(JSON.parse(JSON.stringify(autoDetected)))
+    expect(extractPoolFromRunConfig(autoSerialized)).toEqual([
+      { name: 'agy', harness: 'agy', model: null },
+      { name: 'pi', harness: 'pi', model: null },
+      { name: 'claude', harness: 'claude', model: null },
+    ])
+
+    // 2. ResolvedRunConfig with project config + CLI --pool override mixing custom profile and built-in harness
+    const projectDir = join(tempBase, 'configured-project')
+    mkdirSync(join(projectDir, '.sprawl'), { recursive: true })
+    writeFileSync(
+      join(projectDir, '.sprawl', 'config.json'),
+      JSON.stringify({
+        defaultPool: ['pi-fast', 'agy-pro'],
+        profiles: {
+          'agy-pro': { harness: 'agy', model: 'gemini-3-pro' },
+          'pi-fast': { harness: 'pi', model: 'sonnet-4' },
+        },
+      }),
+      'utf8',
+    )
+
+    const cliOverride = loadRunConfig({
+      cwd: projectDir,
+      homeDir: emptyHome,
+      cli: { pool: ['claude', 'agy-pro'] },
+    })
+    const cliSerialized = jsonObjectSchema.parse(JSON.parse(JSON.stringify(cliOverride)))
+    expect(extractPoolFromRunConfig(cliSerialized)).toEqual([
+      { name: 'claude', harness: 'claude', model: null },
+      { name: 'agy-pro', harness: 'agy', model: 'gemini-3-pro' },
+    ])
+
+    // 3. ResolvedRunConfig using project defaultPool (configDefaultPool)
+    const configDefault = loadRunConfig({
+      cwd: projectDir,
+      homeDir: emptyHome,
+    })
+    const configSerialized = jsonObjectSchema.parse(JSON.parse(JSON.stringify(configDefault)))
+    expect(extractPoolFromRunConfig(configSerialized)).toEqual([
+      { name: 'pi-fast', harness: 'pi', model: 'sonnet-4' },
+      { name: 'agy-pro', harness: 'agy', model: 'gemini-3-pro' },
+    ])
+
+    // 4. MergedRunConfig shape without resolved `pool` object (`cliPool` takes precedence over `configDefaultPool`)
+    expect(
+      extractPoolFromRunConfig({
+        cliPool: ['codex', 'agy-pro'],
+        configDefaultPool: ['pi-fast'],
+        profiles: {
+          'agy-pro': { name: 'agy-pro', harness: 'agy', model: 'gemini-3-pro' },
+          'pi-fast': { name: 'pi-fast', harness: 'pi', model: 'sonnet-4' },
+        },
+      }),
+    ).toEqual([
+      { name: 'codex', harness: 'codex', model: null },
+      { name: 'agy-pro', harness: 'agy', model: 'gemini-3-pro' },
+    ])
+
+    // 5. MergedRunConfig with only `configDefaultPool` + `profiles`
+    expect(
+      extractPoolFromRunConfig({
+        configDefaultPool: ['pi-fast', 'agy'],
+        profiles: {
+          'pi-fast': { name: 'pi-fast', harness: 'pi' },
+        },
+      }),
+    ).toEqual([
+      { name: 'pi-fast', harness: 'pi', model: null },
+      { name: 'agy', harness: 'agy', model: null },
+    ])
+
+    // 6. Empty or malformed config returns []
+    expect(extractPoolFromRunConfig({})).toEqual([])
+    expect(
+      extractPoolFromRunConfig({ pool: { profiles: [{ name: '', harness: 'agy' }] } }),
+    ).toEqual([])
   })
 })

@@ -1,10 +1,9 @@
 import { existsSync, realpathSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
-import { z } from 'zod'
 import {
   McpToolError,
   normalizeMcpToolError,
-  POST_MESSAGE_CHANNEL_INPUT,
+  postMessageInputSchema,
   SprawlToolService,
   spawnChildrenInputSchema,
   type PostMessageToolResult,
@@ -235,7 +234,16 @@ type CtlCommandOutput =
   | { readonly kind: 'prune-branch'; readonly result: PruneBranchToolResult }
   | { readonly kind: 'propose-solution'; readonly result: ProposeSolutionToolResult }
 
-const metadataRecordSchema = z.record(z.string(), z.unknown())
+function formatZodIssues(
+  issues: readonly { path: readonly PropertyKey[]; message: string }[],
+): string {
+  return issues
+    .map((issue) => {
+      const path = issue.path.map(String).join('.')
+      return path.length > 0 ? `${path}: ${issue.message}` : issue.message
+    })
+    .join('; ')
+}
 
 function parseJsonArg(raw: string, label: string): unknown {
   try {
@@ -416,31 +424,23 @@ export async function runCtl(
         if (!rawChannel) {
           throw new McpToolError('INVALID_INPUT', 'post-message requires --channel <name>')
         }
-        const parsedChannel = POST_MESSAGE_CHANNEL_INPUT.safeParse(rawChannel)
-        if (!parsedChannel.success) {
-          throw new McpToolError(
-            'INVALID_INPUT',
-            `Invalid --channel "${rawChannel}". Valid channels: scoped, children, findings, dead-ends, global.`,
-          )
-        }
         if (body === undefined) {
           throw new McpToolError('INVALID_INPUT', 'post-message requires --body "<text>"')
         }
         const rawMetadata = flags.singles.get('metadata')
-        let metadata: Record<string, unknown> | undefined
-        if (rawMetadata !== undefined) {
-          const parsedMeta = metadataRecordSchema.safeParse(parseJsonArg(rawMetadata, '--metadata'))
-          if (!parsedMeta.success) {
-            throw new McpToolError('INVALID_INPUT', '--metadata must be a JSON object')
-          }
-          metadata = parsedMeta.data
+        const parsedMeta =
+          rawMetadata !== undefined ? parseJsonArg(rawMetadata, '--metadata') : undefined
+
+        const validated = postMessageInputSchema.safeParse({
+          channel: rawChannel,
+          body,
+          ...(parsedMeta !== undefined ? { metadata: parsedMeta } : {}),
+        })
+        if (!validated.success) {
+          throw new McpToolError('INVALID_INPUT', formatZodIssues(validated.error.issues))
         }
 
-        const result = await service.postMessage(resolved.context, {
-          channel: parsedChannel.data,
-          body,
-          ...(metadata !== undefined ? { metadata } : {}),
-        })
+        const result = await service.postMessage(resolved.context, validated.data)
         output = { kind: 'post-message', result }
         break
       }
@@ -482,18 +482,9 @@ export async function runCtl(
           )
         }
         const parsedRaw = parseJsonArg(rawChildren, '--children')
-        if (!Array.isArray(parsedRaw)) {
-          throw new McpToolError(
-            'INVALID_INPUT',
-            '--children must be a JSON array of { hypothesis, angle, profile? } objects',
-          )
-        }
         const validated = spawnChildrenInputSchema.safeParse({ children: parsedRaw })
         if (!validated.success) {
-          throw new McpToolError(
-            'INVALID_INPUT',
-            '--children entries must be objects with string hypothesis, string angle, and optional profile',
-          )
+          throw new McpToolError('INVALID_INPUT', formatZodIssues(validated.error.issues))
         }
         const result = await service.spawnChildren(resolved.context, validated.data)
         output = { kind: 'spawn-children', result }

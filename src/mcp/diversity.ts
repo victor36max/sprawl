@@ -1,3 +1,4 @@
+import { isBuiltinHarnessName } from '@/config/pool'
 import {
   McpToolError,
   type HarnessPoolProfile,
@@ -404,46 +405,88 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
+function parsePoolProfileEntry(value: unknown, fallbackName?: string): HarnessPoolProfile | null {
+  if (!isPlainRecord(value)) {
+    return null
+  }
+  const rawName =
+    typeof value['name'] === 'string' && value['name'].trim().length > 0
+      ? value['name'].trim()
+      : fallbackName?.trim()
+  const rawHarness = value['harness']
+  if (!rawName || typeof rawHarness !== 'string' || rawHarness.trim().length === 0) {
+    return null
+  }
+  const model = typeof value['model'] === 'string' ? value['model'] : null
+  return { name: rawName, harness: rawHarness.trim(), model }
+}
+
+function collectProfileMap(rawProfiles: unknown, target: Map<string, HarnessPoolProfile>): void {
+  if (!isPlainRecord(rawProfiles)) {
+    return
+  }
+  for (const [name, value] of Object.entries(rawProfiles)) {
+    const parsed = parsePoolProfileEntry(value, name)
+    if (parsed) {
+      target.set(name, parsed)
+    }
+  }
+}
+
+function resolvePoolByNames(
+  rawNames: unknown,
+  profileMap: ReadonlyMap<string, HarnessPoolProfile>,
+): HarnessPoolProfile[] | null {
+  if (!Array.isArray(rawNames)) {
+    return null
+  }
+  const ordered: HarnessPoolProfile[] = []
+  for (const entry of rawNames) {
+    if (typeof entry !== 'string') {
+      continue
+    }
+    const trimmed = entry.trim()
+    const found = profileMap.get(trimmed)
+    if (found) {
+      ordered.push(found)
+    } else if (isBuiltinHarnessName(trimmed)) {
+      ordered.push({ name: trimmed, harness: trimmed, model: null })
+    }
+  }
+  return ordered.length > 0 ? ordered : null
+}
+
 /**
  * Extracts a harness pool from `run.config` when explicit pool profiles are not supplied.
+ * Supports `ResolvedRunConfig` (`config.pool.profiles`), `MergedRunConfig` (`cliPool`,
+ * `configDefaultPool`), and legacy raw config objects (`defaultPool` + `profiles`).
  */
 export function extractPoolFromRunConfig(
   config: Readonly<Record<string, unknown>>,
 ): HarnessPoolProfile[] {
-  const rawProfiles = config['profiles']
-  if (!isPlainRecord(rawProfiles)) {
-    return []
+  const rawPool = config['pool']
+  if (isPlainRecord(rawPool) && Array.isArray(rawPool['profiles'])) {
+    const resolved: HarnessPoolProfile[] = []
+    for (const entry of rawPool['profiles']) {
+      const parsed = parsePoolProfileEntry(entry)
+      if (parsed) {
+        resolved.push(parsed)
+      }
+    }
+    if (resolved.length > 0) {
+      return resolved
+    }
   }
 
   const profileMap = new Map<string, HarnessPoolProfile>()
-  for (const [name, value] of Object.entries(rawProfiles)) {
-    if (!isPlainRecord(value)) {
-      continue
-    }
-    const harness = value['harness']
-    if (typeof harness !== 'string' || harness.trim().length === 0) {
-      continue
-    }
-    const model = typeof value['model'] === 'string' ? value['model'] : null
-    profileMap.set(name, { name, harness: harness.trim(), model })
+  if (isPlainRecord(rawPool)) {
+    collectProfileMap(rawPool['allProfiles'], profileMap)
   }
+  collectProfileMap(config['profiles'], profileMap)
 
-  if (profileMap.size === 0) {
-    return []
-  }
-
-  const rawDefaultPool = config['defaultPool']
-  if (Array.isArray(rawDefaultPool)) {
-    const ordered: HarnessPoolProfile[] = []
-    for (const entry of rawDefaultPool) {
-      if (typeof entry === 'string') {
-        const found = profileMap.get(entry)
-        if (found) {
-          ordered.push(found)
-        }
-      }
-    }
-    if (ordered.length > 0) {
+  for (const key of ['cliPool', 'configDefaultPool', 'defaultPool'] as const) {
+    const ordered = resolvePoolByNames(config[key], profileMap)
+    if (ordered !== null) {
       return ordered
     }
   }

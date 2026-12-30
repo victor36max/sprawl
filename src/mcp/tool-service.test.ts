@@ -655,4 +655,122 @@ describe('SprawlToolService stateful lifecycle', () => {
       store.close()
     }
   })
+
+  it('validates terminal agent status inside BEGIN IMMEDIATE for postMessage, pruneBranch, and proposeSolution', async () => {
+    const { store, run, a1 } = createFixture({ branchFactor: 2, maxDepth: 2, maxAgents: 6 })
+    const onMessagePosted = vi.fn()
+    const onBranchPruned = vi.fn()
+    const onSolutionProposed = vi.fn()
+    const terminateAgentSubtree = vi.fn()
+    let seq = 0
+
+    const service = new SprawlToolService({
+      store,
+      harnessPool: TEST_POOL,
+      childIdFactory: (parent) => `${parent.id}-tx-${String((seq += 1))}`,
+      callbacks: {
+        onMessagePosted,
+        onBranchPruned,
+        onSolutionProposed,
+        terminateAgentSubtree,
+      },
+    })
+
+    try {
+      const spawned = await service.spawnChildren(
+        { runId: run.id, agentId: a1.id },
+        {
+          children: [
+            {
+              hypothesis: 'Evaluate ring-buffered lock-free queue',
+              angle: 'Single-producer single-consumer cache line padding',
+            },
+            {
+              hypothesis: 'Evaluate epoll edge-triggered batch poller',
+              angle: 'Amortized syscall event draining',
+            },
+          ],
+        },
+      )
+      const child1 = spawned.children[0]!
+      const child2 = spawned.children[1]!
+      store.transitionAgentStatus(child1.id, 'running')
+      store.transitionAgentStatus(child2.id, 'running')
+
+      // Simulate a concurrent cross-process WAL writer cancelling/pruning the calling agent
+      // right as each operation enters `store.transaction(...)` (after any pre-transaction code would have run).
+      const originalTransaction = store.transaction.bind(store)
+      let cancelOnNextTransactionAgentId: string | null = null
+      vi.spyOn(store, 'transaction').mockImplementation((fn, mode) => {
+        if (cancelOnNextTransactionAgentId !== null) {
+          const targetId = cancelOnNextTransactionAgentId
+          cancelOnNextTransactionAgentId = null
+          store.transitionAgentStatus(targetId, 'cancelled')
+        }
+        return originalTransaction(fn, mode)
+      })
+
+      // 1. postMessage sees cancelled status inside transaction and commits zero messages/events
+      cancelOnNextTransactionAgentId = child1.id
+      await expect(
+        service.postMessage(
+          { runId: run.id, agentId: child1.id },
+          { channel: 'findings', body: 'Should be rejected after concurrent cancel' },
+        ),
+      ).rejects.toMatchObject({
+        code: 'AGENT_NOT_ACTIVE',
+        details: { agentId: child1.id, status: 'cancelled' },
+      })
+      expect(store.listEvents(run.id, { kind: 'message_posted' })).toHaveLength(0)
+      expect(onMessagePosted).not.toHaveBeenCalled()
+
+      // 2. proposeSolution sees cancelled status inside transaction and commits zero proposals/events
+      cancelOnNextTransactionAgentId = child2.id
+      await expect(
+        service.proposeSolution(
+          { runId: run.id, agentId: child2.id },
+          { summary: 'Late proposal racing with cancel' },
+        ),
+      ).rejects.toMatchObject({
+        code: 'AGENT_NOT_ACTIVE',
+        details: { agentId: child2.id, status: 'cancelled' },
+      })
+      expect(store.listProposals(run.id)).toHaveLength(0)
+      expect(store.listEvents(run.id, { kind: 'solution_proposed' })).toHaveLength(0)
+      expect(onSolutionProposed).not.toHaveBeenCalled()
+
+      // 3. pruneBranch sees parent cancelled inside transaction and leaves descendants untouched
+      const grandchild = store.createAgent({
+        id: 'a1-tx-grand',
+        runId: run.id,
+        parentId: a1.id,
+        depth: 1,
+        hypothesis: 'Active sibling descendant',
+        angle: 'Unrelated branch still running',
+        profileName: 'pi-default',
+        harness: 'pi',
+        status: 'running',
+        workspacePath: '/repo/.sprawl/runs/run-svc/worktrees/a1-tx-grand',
+        scopedChannelId: spawned.scopedChannel.id,
+      })
+
+      cancelOnNextTransactionAgentId = a1.id
+      await expect(
+        service.pruneBranch(
+          { runId: run.id, agentId: a1.id },
+          { child_agent_id: grandchild.id, reason: 'Parent cancelled mid-flight' },
+        ),
+      ).rejects.toMatchObject({
+        code: 'AGENT_NOT_ACTIVE',
+        details: { agentId: a1.id, status: 'cancelled' },
+      })
+      expect(store.getAgent(grandchild.id)?.status).toBe('running')
+      expect(store.listEvents(run.id, { kind: 'branch_pruned' })).toHaveLength(0)
+      expect(terminateAgentSubtree).not.toHaveBeenCalled()
+      expect(onBranchPruned).not.toHaveBeenCalled()
+    } finally {
+      vi.restoreAllMocks()
+      store.close()
+    }
+  })
 })

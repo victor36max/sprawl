@@ -28,6 +28,11 @@ export const LOGICAL_CHANNEL_NAMES = [
 
 export type LogicalChannelName = (typeof LOGICAL_CHANNEL_NAMES)[number]
 
+/**
+ * Logical channel targets accepted by `post_message` across both MCP and `sprawl-ctl`.
+ * Intentionally includes `global` / `#global` for 1:1 parity with `sprawl-ctl post-message`
+ * (Architecture & Contracts §2) via the shared `SprawlToolService`.
+ */
 export const POST_MESSAGE_CHANNEL_INPUT = z.enum([
   'scoped',
   'children',

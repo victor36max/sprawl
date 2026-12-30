@@ -309,7 +309,7 @@ export class LocalMcpServer implements AsyncDisposable {
   }
 
   get isListening(): boolean {
-    return this.httpServer !== null && this.httpServer.listening
+    return !this.closing && this.httpServer !== null && this.httpServer.listening
   }
 
   get host(): string {
@@ -336,14 +336,14 @@ export class LocalMcpServer implements AsyncDisposable {
     if (resolvedRunId && resolvedRunId !== this.defaultRunId) {
       return `${this.baseUrl}/mcp/runs/${encodeURIComponent(resolvedRunId)}/agents/${encodeURIComponent(agentId)}`
     }
-    if (!this.defaultRunId && resolvedRunId) {
-      return `${this.baseUrl}/mcp/runs/${encodeURIComponent(resolvedRunId)}/agents/${encodeURIComponent(agentId)}`
-    }
     return `${this.baseUrl}/mcp/agents/${encodeURIComponent(agentId)}`
   }
 
   async start(): Promise<this> {
-    if (this.httpServer !== null) {
+    while (this.closePromise !== null) {
+      await this.closePromise.catch(() => {})
+    }
+    if (this.httpServer !== null && !this.closing) {
       return this
     }
     if (this.startPromise !== null) {
@@ -351,7 +351,6 @@ export class LocalMcpServer implements AsyncDisposable {
     }
 
     this.closing = false
-    this.closePromise = null
 
     const pendingStart = (async () => {
       const server = createServer((req, res) => {
@@ -407,6 +406,18 @@ export class LocalMcpServer implements AsyncDisposable {
 
   private async handleHttpRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
     try {
+      if (this.closing) {
+        writeJsonResponse(res, 503, {
+          jsonrpc: '2.0',
+          error: {
+            code: -32000,
+            message: 'Server is shutting down.',
+          },
+          id: null,
+        })
+        return
+      }
+
       const route = parseRoute(req, this.defaultRunId)
 
       if (route.kind === 'health') {
@@ -506,51 +517,58 @@ export class LocalMcpServer implements AsyncDisposable {
   }
 
   async close(): Promise<void> {
-    this.closing = true
     if (this.closePromise !== null) {
       return this.closePromise
     }
 
     const inFlightStart = this.startPromise
     if (this.httpServer === null && inFlightStart === null) {
+      this.closing = false
       return
     }
 
-    this.closePromise = (async () => {
-      if (inFlightStart !== null) {
-        await inFlightStart.catch(() => {})
-      }
+    this.closing = true
 
-      const server = this.httpServer
-      if (server === null) {
-        return
-      }
+    const pendingClose = (async () => {
+      try {
+        if (inFlightStart !== null) {
+          await inFlightStart.catch(() => {})
+        }
 
-      const pendingCloses: Promise<void>[] = []
-      for (const handle of this.activeHandles) {
-        pendingCloses.push(handle.transport.close().catch(() => {}))
-        pendingCloses.push(handle.server.close().catch(() => {}))
-      }
-      this.activeHandles.clear()
-      await Promise.all(pendingCloses)
+        const server = this.httpServer
+        if (server === null) {
+          return
+        }
 
-      await new Promise<void>((resolve, reject) => {
-        server.close((error) => {
-          if (error) {
-            reject(error)
-            return
-          }
-          resolve()
+        const pendingCloses: Promise<void>[] = []
+        for (const handle of this.activeHandles) {
+          pendingCloses.push(handle.transport.close().catch(() => {}))
+          pendingCloses.push(handle.server.close().catch(() => {}))
+        }
+        this.activeHandles.clear()
+        await Promise.all(pendingCloses)
+
+        await new Promise<void>((resolve, reject) => {
+          server.close((error) => {
+            if (error) {
+              reject(error)
+              return
+            }
+            resolve()
+          })
+          server.closeAllConnections()
         })
-        server.closeAllConnections()
-      })
-
-      this.httpServer = null
-      this.boundHost = null
-      this.boundPort = null
+      } finally {
+        this.httpServer = null
+        this.boundHost = null
+        this.boundPort = null
+        this.closing = false
+        this.closePromise = null
+      }
     })()
 
-    return this.closePromise
+    this.closePromise = pendingClose
+    return pendingClose
   }
 
   async [Symbol.asyncDispose](): Promise<void> {

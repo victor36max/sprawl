@@ -7,6 +7,7 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { afterEach, describe, expect, it } from 'vitest'
 import { z } from 'zod'
 import { runCtl } from '@/ctl'
+import { loadRunConfig } from '@/config/loader'
 import { SprawlToolService, startLocalMcpServer } from '@/mcp/index'
 import { createRunDirectory, SprawlStore } from '@/store/index'
 
@@ -19,7 +20,14 @@ const ctlReadSchema = z.object({
 
 const ctlSpawnSchema = z.object({
   ok: z.boolean(),
-  children: z.array(z.object({ id: z.string(), workspacePath: z.string() })),
+  children: z.array(
+    z.object({
+      id: z.string(),
+      workspacePath: z.string(),
+      profileName: z.string(),
+      harness: z.string(),
+    }),
+  ),
   remainingAgentBudget: z.number(),
 })
 
@@ -44,21 +52,28 @@ const mcpReadSchema = z.object({
   messages: z.array(z.object({ body: z.string(), senderAgentId: z.string() })),
 })
 
-function terminateProcessGroup(child: ChildProcess): void {
+async function terminateProcessGroup(child: ChildProcess): Promise<void> {
   const pid = child.pid
   if (pid === undefined || child.exitCode !== null || child.signalCode !== null) {
     return
   }
+
+  const exited = new Promise<void>((resolveExit) => {
+    child.once('close', () => resolveExit())
+    child.once('exit', () => resolveExit())
+  })
+
   try {
     process.kill(-pid, 'SIGTERM')
   } catch {
     try {
       child.kill('SIGTERM')
     } catch {
-      // Already exited
+      return
     }
   }
-  setTimeout(() => {
+
+  const killTimer = setTimeout(() => {
     if (child.exitCode === null && child.signalCode === null) {
       try {
         process.kill(-pid, 'SIGKILL')
@@ -70,7 +85,14 @@ function terminateProcessGroup(child: ChildProcess): void {
         }
       }
     }
-  }, 500).unref()
+  }, 500)
+  killTimer.unref()
+
+  try {
+    await exited
+  } finally {
+    clearTimeout(killTimer)
+  }
 }
 
 async function execCtlSubprocess(
@@ -101,7 +123,7 @@ async function execCtlSubprocess(
     })
 
     const timeout = setTimeout(() => {
-      terminateProcessGroup(child)
+      void terminateProcessGroup(child)
       rejectPromise(new Error(`sprawl-ctl subprocess timed out for args: ${args.join(' ')}`))
     }, 15_000)
 
@@ -129,9 +151,7 @@ describe('MCP server and sprawl-ctl interop against shared WAL state.db', () => 
   const activeChildren = new Set<ChildProcess>()
 
   afterEach(async () => {
-    for (const child of activeChildren) {
-      terminateProcessGroup(child)
-    }
+    await Promise.all([...activeChildren].map((child) => terminateProcessGroup(child)))
     activeChildren.clear()
     while (cleanups.length > 0) {
       const fn = cleanups.pop()
@@ -278,6 +298,12 @@ describe('MCP server and sprawl-ctl interop against shared WAL state.db', () => 
     const store = SprawlStore.openForRunDir(runDir)
     cleanups.push(() => store.close())
 
+    const resolvedRunConfig = loadRunConfig({
+      cwd: tempBase,
+      homeDir: tempBase,
+      detectAvailable: () => ['agy', 'pi', 'claude'],
+    })
+
     const { run, channels } = store.createRun({
       id: 'run-subproc-1',
       prompt: 'Cross-process WAL coordination via real sprawl-ctl subprocess',
@@ -287,6 +313,9 @@ describe('MCP server and sprawl-ctl interop against shared WAL state.db', () => 
       maxDepth: 2,
       maxAgents: 6,
       maxConcurrent: 4,
+      config: z
+        .record(z.string(), z.unknown())
+        .parse(JSON.parse(JSON.stringify(resolvedRunConfig))),
     })
 
     const mcpAgent = store.createAgent({
@@ -394,7 +423,8 @@ describe('MCP server and sprawl-ctl interop against shared WAL state.db', () => 
       'DIVERSITY_VIOLATION',
     )
 
-    // 5. Subprocess spawn-children succeeds and places child workspaces inside dirname(state.db)/sandboxes/
+    // 5. Subprocess spawn-children succeeds, preserves ResolvedRunConfig pool diversity (including explicit profile override),
+    // and places child workspaces inside dirname(state.db)/sandboxes/
     const goodSubSpawn = await execCtlSubprocess(
       [
         'spawn-children',
@@ -403,6 +433,7 @@ describe('MCP server and sprawl-ctl interop against shared WAL state.db', () => 
           {
             hypothesis: 'Use delta-encoded timestamps for index compaction',
             angle: 'Bit-packed monotonic frame headers',
+            profile: 'claude',
           },
           {
             hypothesis: 'Introduce asynchronous background merge queue',
@@ -417,6 +448,7 @@ describe('MCP server and sprawl-ctl interop against shared WAL state.db', () => 
     expect(goodSubSpawn.exitCode).toBe(0)
     const spawned = ctlSpawnSchema.parse(JSON.parse(goodSubSpawn.stdout))
     expect(spawned.children).toHaveLength(2)
+    expect(spawned.children.map((c) => c.profileName)).toEqual(['claude', 'agy'])
     for (const child of spawned.children) {
       expect(child.workspacePath).toBe(runDir.sandboxPath(child.id))
       expect(child.workspacePath).not.toContain(projectRoot)
