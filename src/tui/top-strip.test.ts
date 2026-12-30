@@ -472,4 +472,22 @@ describe('TopZoneStripComponent & UrgencyBandComponent', () => {
       }
     }
   })
+
+  it('preserves [INSPECT] instead of overflowing back to the widest prefix at ultra-narrow widths', () => {
+    const theme = createExposureTheme({ color: 'none' })
+    const strip = new TopZoneStripComponent(
+      makeState({
+        runId: 'run-20261230-171713-7325',
+        readOnly: true,
+        totalNodes: 20,
+        maxAgents: 20,
+        stopDelta: '+33.6%',
+        elapsedLabel: '42m 18s',
+      }),
+      theme,
+    )
+    const line = strip.render(38)[0] ?? ''
+    expect(visibleWidth(line)).toBeLessThanOrEqual(38)
+    expect(line).toContain('[INSPECT]')
+  })
 })

@@ -257,4 +257,66 @@ describe('SettingsOverlayComponent', () => {
       expect(visibleWidth(row)).toBeLessThanOrEqual(72)
     }
   })
+
+  it('drops FILTRATION from disabled ^S Save Defaults and updates footer hint while a submenu is active', () => {
+    for (const color of ['truecolor', 'none'] as const) {
+      const theme = createExposureTheme({ color })
+      const { r, g, b } = colorToRgb(theme.colors.FILTRATION)
+      const filtrationRgb = `${String(r)};${String(g)};${String(b)}`
+      let saveCalls = 0
+
+      const overlay = new SettingsOverlayComponent(createState(), theme, {
+        onSaveDefaults: () => {
+          saveCalls += 1
+          return '/tmp/.sprawl/config.json'
+        },
+        onClose: () => {},
+      })
+      overlay.focused = true
+
+      for (const width of [60, 90, 140]) {
+        const listLines = overlay.render(width)
+        const listFooter = listLines[listLines.length - 2] ?? ''
+        const listFooterPlain = stripTerminalSequences(listFooter)
+        expect(listFooterPlain).toContain('^S')
+        expect(listFooterPlain).toContain('Save Defaults')
+        expect(listFooterPlain).toContain('[Enter] Edit · [Esc] Close')
+        if (color === 'truecolor') {
+          expect(listFooter).toContain(filtrationRgb)
+        } else {
+          expect(listFooter).not.toContain('\u001b[')
+        }
+      }
+
+      // Open Max concurrent submenu -> Ctrl+S is disabled, footer must drop FILTRATION and advertise submenu keys
+      overlay.handleInput('\r')
+      overlay.handleInput('\u0013')
+      expect(saveCalls).toBe(0)
+
+      for (const width of [60, 90, 140]) {
+        const subLines = overlay.render(width)
+        const subFooter = subLines[subLines.length - 2] ?? ''
+        const subFooterPlain = stripTerminalSequences(subFooter)
+        expect(subFooterPlain).toContain('Save Defaults')
+        expect(subFooterPlain).toContain('[Enter] Apply · [Esc] Back')
+        expect(subFooterPlain).not.toContain('[Esc] Close')
+        expect(subFooter).not.toContain(filtrationRgb)
+        for (const line of subLines) {
+          expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+          if (color === 'none') {
+            expect(line).not.toContain('\u001b[')
+          }
+        }
+      }
+
+      // Close submenu via Esc -> footer restores FILTRATION on ^S and [Enter] Edit · [Esc] Close
+      overlay.handleInput('\u001b')
+      const restoredLines = overlay.render(90)
+      const restoredFooter = restoredLines[restoredLines.length - 2] ?? ''
+      expect(stripTerminalSequences(restoredFooter)).toContain('[Enter] Edit · [Esc] Close')
+      if (color === 'truecolor') {
+        expect(restoredFooter).toContain(filtrationRgb)
+      }
+    }
+  })
 })

@@ -442,10 +442,12 @@ export class SettingsOverlayComponent implements Component, Focusable {
       }
     }
 
-    const canSaveDefaults = this.callbacks.onSaveDefaults !== undefined
+    const submenuActive = this.activeSubmenu !== undefined
+    const canSaveDefaults = this.callbacks.onSaveDefaults !== undefined && !submenuActive
+    const footerHint = submenuActive ? '[Enter] Apply · [Esc] Back' : '[Enter] Edit · [Esc] Close'
     const footerActions = [
       `${theme.hotkey('^S', canSaveDefaults)} ${theme.style('Save Defaults', canSaveDefaults ? 'Z10' : 'Z7', undefined, { bold: canSaveDefaults })}`,
-      theme.style('[Enter] Edit · [Esc] Close', 'Z8'),
+      theme.style(footerHint, 'Z8'),
     ].join('  ')
     const footerRow = sheetRow(footerActions)
 

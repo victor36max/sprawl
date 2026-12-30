@@ -1207,4 +1207,83 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
     expect(app.isGateOverlayOpen()).toBe(false)
     app.stop(false)
   })
+
+  it('closes stale gate steer dock and clears pendingGateSteerProposalId when pendingGate clears or changes while run remains steerable', () => {
+    const terminal = new VirtualTerminal({ columns: 120, rows: 28 })
+    const steered: Array<{ target: SteerTarget; message: string }> = []
+    const gateSteered: Array<{ id: string; feedback: string }> = []
+
+    const proposalP4 = {
+      proposalId: 'p4',
+      agentId: 'a1.2',
+      harness: 'agy',
+      summary: 'Candidate p4',
+      deltaLabel: '+33.6%',
+      criticVerdict: 'approved' as const,
+      criticNotes: 'Clean.',
+    }
+    const proposalP5 = {
+      proposalId: 'p5',
+      agentId: 'a1.2',
+      harness: 'pi',
+      summary: 'Candidate p5',
+      deltaLabel: '+41.2%',
+      criticVerdict: 'approved' as const,
+      criticNotes: 'Faster.',
+    }
+
+    const stateWithP4 = createRunningState({
+      status: 'running',
+      pendingGate: proposalP4,
+    })
+
+    const app = new ExposureRecordTui({
+      state: stateWithP4,
+      terminal,
+      themeOptions: { color: 'none' },
+      actions: {
+        onSteer: (target, message) => {
+          steered.push({ target, message })
+        },
+        onSteerGate: (id, feedback) => {
+          gateSteered.push({ id, feedback })
+        },
+      },
+    })
+
+    app.start()
+
+    // Case A: Gate steer opened for p4 -> pendingGate clears to null while run stays running (steerable)
+    terminal.sendInput('s')
+    expect(app.isSteerOpen()).toBe(true)
+    app.updateState({ ...stateWithP4, pendingGate: null })
+    expect(app.isSteerOpen()).toBe(false)
+
+    // Nav focus restored and opening a fresh steer routes to onSteer (never stale onSteerGate('p4', ...))
+    terminal.sendInput('s')
+    expect(app.isSteerOpen()).toBe(true)
+    for (const ch of 'fresh run steer') {
+      terminal.sendInput(ch)
+    }
+    terminal.sendInput('\r')
+    expect(steered).toEqual([{ target: { scope: 'global' }, message: 'fresh run steer' }])
+    expect(gateSteered).toEqual([])
+
+    // Case B: Gate steer opened for p4 -> pendingGate changes to p5 while run stays steerable
+    app.updateState(stateWithP4)
+    terminal.sendInput('s')
+    expect(app.isSteerOpen()).toBe(true)
+    app.updateState({ ...stateWithP4, pendingGate: proposalP5 })
+    expect(app.isSteerOpen()).toBe(false)
+
+    // Reopening steer via s now targets p5, never stale p4
+    terminal.sendInput('s')
+    expect(app.isSteerOpen()).toBe(true)
+    for (const ch of 'steer p5') {
+      terminal.sendInput(ch)
+    }
+    terminal.sendInput('\r')
+    expect(gateSteered).toEqual([{ id: 'p5', feedback: 'steer p5' }])
+    app.stop(false)
+  })
 })

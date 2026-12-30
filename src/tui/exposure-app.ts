@@ -505,9 +505,15 @@ export class ExposureRecordTui {
     if (!canOpenGate(nextState) && this.gateOverlayHandle) {
       this.closeGateOverlay()
     }
-    if (this.steerDock.isOpen() && !canSteerRun(nextState)) {
+    const staleGateSteer =
+      this.pendingGateSteerProposalId !== undefined &&
+      (!canOpenGate(nextState) ||
+        nextState.pendingGate?.proposalId !== this.pendingGateSteerProposalId)
+    if (this.steerDock.isOpen() && (!canSteerRun(nextState) || staleGateSteer)) {
       this.closeSteerDock()
       this.restoreNavFocus()
+    } else if (staleGateSteer) {
+      this.pendingGateSteerProposalId = undefined
     }
     const pendingPrune = this.pruneConfirmBar.getPending()
     if (pendingPrune !== undefined) {

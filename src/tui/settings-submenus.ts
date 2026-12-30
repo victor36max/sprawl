@@ -651,10 +651,9 @@ export class HarnessPoolSubmenu implements Component, Focusable {
       }
 
       lines.push(theme.paintLine('', safeWidth, bg))
-      const editHint =
-        safeWidth >= 58
-          ? '[Tab/↑↓] Field · [Enter] Save profile · [Esc] Cancel'
-          : '[Tab] Field · [Enter] Save · [Esc] Back'
+      const longEditHint = '[Tab/↑↓] Field · [Enter] Save profile · [Esc] Cancel'
+      const shortEditHint = '[Tab] Field · [Enter] Save · [Esc] Back'
+      const editHint = visibleWidth(longEditHint) + 2 <= safeWidth ? longEditHint : shortEditHint
       lines.push(theme.paintLine(`  ${theme.style(editHint, 'Z7')}`, safeWidth, bg))
 
       this.cachedWidth = safeWidth
@@ -734,10 +733,9 @@ export class HarnessPoolSubmenu implements Component, Focusable {
     }
 
     lines.push(theme.paintLine('', safeWidth, bg))
-    const hint =
-      safeWidth >= 56
-        ? '[Space/Enter] Toggle · [e] Edit model/effort/thinking · [Esc/d] Done'
-        : '[Space] Toggle · [e] Edit · [Esc] Done'
+    const longHint = '[Space/Enter] Toggle · [e] Edit model/effort/thinking · [Esc/d] Done'
+    const shortHint = '[Space] Toggle · [e] Edit · [Esc] Done'
+    const hint = visibleWidth(longHint) + 2 <= safeWidth ? longHint : shortHint
     lines.push(theme.paintLine(`  ${theme.style(hint, 'Z7')}`, safeWidth, bg))
 
     for (let i = 0; i < lines.length; i += 1) {

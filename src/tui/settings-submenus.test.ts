@@ -311,4 +311,46 @@ describe('settings-submenus', () => {
       }
     }
   })
+
+  it('switches HarnessPoolSubmenu footer hint cleanly at 60/61/69 vs 70/90/140 cols without clipping Done', () => {
+    for (const color of ['truecolor', 'none'] as const) {
+      const theme = createExposureTheme({ color })
+      const pool = new HarnessPoolSubmenu({
+        profiles: { agy: { name: 'agy', harness: 'agy' }, pi: { name: 'pi', harness: 'pi' } },
+        activePool: ['agy', 'pi'],
+        detectedHarnesses: ['agy', 'pi'],
+        theme,
+        onDone: () => {},
+      })
+      pool.focused = true
+
+      for (const narrowWidth of [60, 61, 69]) {
+        const lines = pool.render(narrowWidth)
+        const footer = stripTerminalSequences(lines[lines.length - 1] ?? '')
+        expect(footer).toContain('[Space] Toggle · [e] Edit · [Esc] Done')
+        expect(footer).not.toContain('…')
+        for (const line of lines) {
+          expect(visibleWidth(line)).toBeLessThanOrEqual(narrowWidth)
+          if (color === 'none') {
+            expect(line).not.toContain('\u001b[')
+          }
+        }
+      }
+
+      for (const wideWidth of [70, 90, 140]) {
+        const lines = pool.render(wideWidth)
+        const footer = stripTerminalSequences(lines[lines.length - 1] ?? '')
+        expect(footer).toContain(
+          '[Space/Enter] Toggle · [e] Edit model/effort/thinking · [Esc/d] Done',
+        )
+        expect(footer).not.toContain('…')
+        for (const line of lines) {
+          expect(visibleWidth(line)).toBeLessThanOrEqual(wideWidth)
+          if (color === 'none') {
+            expect(line).not.toContain('\u001b[')
+          }
+        }
+      }
+    }
+  })
 })

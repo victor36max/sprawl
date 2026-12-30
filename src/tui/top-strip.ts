@@ -6,6 +6,7 @@ import {
   canSteerRun,
   type ExposureState,
   isCapsReached,
+  isTerminalRunStatus,
   resolveViewportBreakpoint,
 } from './types'
 
@@ -147,7 +148,7 @@ export class TopZoneStripComponent implements Component {
     if (maxLeftWidth >= compactBrandWidth + inspectWidth) {
       return `${compactBrand}${inspectTag}`
     }
-    return `${prefix}${runIdStyle(this.state.runId)}${inspectTag}`
+    return inspectTag.trimStart()
   }
 }
 
@@ -207,8 +208,7 @@ export class UrgencyBandComponent implements Component {
         ? `${gate.summary}${gate.deltaLabel ? ` (${gate.deltaLabel})` : ''}. Ready for decision.`
         : '')
 
-    const isTerminalStatus =
-      state.status === 'completed' || state.status === 'failed' || state.status === 'cancelled'
+    const isTerminalStatus = isTerminalRunStatus(state.status)
     const targetAgent = agentId ? state.agents.find((agent) => agent.id === agentId) : undefined
     const canSteer = canSteerRun(state)
     const canExpand = targetAgent
