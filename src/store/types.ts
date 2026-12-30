@@ -261,6 +261,18 @@ export interface CreateRunResult {
   readonly channels: DefaultRunChannels
 }
 
+export interface UpdateRunConfigInput {
+  readonly branchFactor?: number
+  readonly maxDepth?: number
+  readonly maxAgents?: number
+  readonly maxConcurrent?: number
+  readonly verifyCmd?: string | null
+  readonly verifyMode?: VerifyMode | null
+  readonly verifyDirection?: VerifyDirection | null
+  readonly targetScore?: number | null
+  readonly config?: Readonly<Record<string, unknown>>
+}
+
 export interface CreateAgentInput {
   readonly id?: string
   readonly runId: string

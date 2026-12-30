@@ -8,6 +8,7 @@ import {
   getRun,
   listRuns,
   setRunWinnerProposal,
+  updateRunConfig,
   updateRunStatus,
 } from '@/store/run-repo'
 import {
@@ -186,6 +187,43 @@ describe('run repository', () => {
 
       const cleared = setRunWinnerProposal(db, runA.id, null, clock)
       expect(cleared.winnerProposalId).toBeNull()
+
+      const reconfigured = updateRunConfig(
+        db,
+        runA.id,
+        {
+          branchFactor: 4,
+          maxDepth: 5,
+          maxAgents: 30,
+          maxConcurrent: 8,
+          verifyCmd: 'bun run bench',
+          verifyMode: 'numeric',
+          verifyDirection: 'min',
+          targetScore: 10.5,
+          config: { headless: true, targetScore: 10.5 },
+        },
+        clock,
+      )
+      expect(reconfigured.branchFactor).toBe(4)
+      expect(reconfigured.maxDepth).toBe(5)
+      expect(reconfigured.maxAgents).toBe(30)
+      expect(reconfigured.maxConcurrent).toBe(8)
+      expect(reconfigured.verifyCmd).toBe('bun run bench')
+      expect(reconfigured.verifyMode).toBe('numeric')
+      expect(reconfigured.verifyDirection).toBe('min')
+      expect(reconfigured.targetScore).toBe(10.5)
+      expect(reconfigured.config).toEqual({ headless: true, targetScore: 10.5 })
+      expect(reconfigured.updatedAt > cleared.updatedAt).toBe(true)
+
+      // Partial update preserves unspecified fields
+      const partial = updateRunConfig(db, runA.id, { targetScore: 7.5 }, clock)
+      expect(partial.targetScore).toBe(7.5)
+      expect(partial.maxAgents).toBe(30)
+      expect(partial.verifyCmd).toBe('bun run bench')
+
+      expect(() => updateRunConfig(db, runA.id, { branchFactor: 0 })).toThrow(StoreValidationError)
+      expect(() => updateRunConfig(db, runA.id, { maxDepth: -1 })).toThrow(StoreValidationError)
+      expect(() => updateRunConfig(db, 'missing-run', { maxAgents: 5 })).toThrow(StoreNotFoundError)
     } finally {
       db.close()
     }

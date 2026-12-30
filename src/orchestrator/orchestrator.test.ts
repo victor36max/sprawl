@@ -1048,6 +1048,10 @@ describe('SwarmOrchestrator stateful lifecycle tests', () => {
     openStores.push(store2)
 
     const capEvents: string[] = []
+    let resolveA1Scored: (() => void) | undefined
+    const a1ScoredPromise = new Promise<void>((resolve) => {
+      resolveA1Scored = resolve
+    })
     const harness2 = createScriptedDrivers({
       scripts: (agentId) => {
         if (agentId === 'a1') {
@@ -1061,8 +1065,8 @@ describe('SwarmOrchestrator stateful lifecycle tests', () => {
         }
         return {
           async onStart(ctx) {
-            // Wait slightly so a1 finishes scoring before triggering cost cap
-            await new Promise((r) => setTimeout(r, 40))
+            // Wait deterministically until a1 finishes scoring before triggering cost cap
+            await a1ScoredPromise
             ctx.queue.push({ type: 'usage', tokensIn: 1000, tokensOut: 500, costUsd: 10.0 })
             ctx.queue.push({ type: 'turn_complete' })
           },
@@ -1088,6 +1092,9 @@ describe('SwarmOrchestrator stateful lifecycle tests', () => {
         runId: 'run-cost-cap',
         watchdog: { intervalMs: 25, defaultIdleMs: 10_000 },
         onEvent: (ev) => {
+          if (ev.type === 'score_improved') {
+            resolveA1Scored?.()
+          }
           if (ev.type === 'cap_reached') {
             capEvents.push(ev.cap)
           }

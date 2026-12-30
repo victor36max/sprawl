@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { existsSync, realpathSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import {
@@ -323,6 +324,20 @@ function formatErrorResult(error: unknown, asJson: boolean): CtlResult {
   }
 }
 
+function allocateHierarchicalChildId(store: SprawlStore, parentId: string, index: number): string {
+  let seq = index + 1
+  for (;;) {
+    const candidate = `${parentId}.${String(seq)}`
+    if (candidate.length <= 100 && store.getAgent(candidate) === null) {
+      return candidate
+    }
+    if (candidate.length > 100) {
+      return `a-${randomUUID().replace(/-/g, '').slice(0, 10)}`
+    }
+    seq += 1
+  }
+}
+
 export async function runCtl(
   argv: readonly string[],
   options: RunCtlOptions = {},
@@ -410,8 +425,10 @@ export async function runCtl(
   let store: SprawlStore | null = null
   try {
     store = SprawlStore.open(resolved.dbPath)
+    const activeStore = store
     const service = new SprawlToolService({
-      store,
+      store: activeStore,
+      childIdFactory: (parent, index) => allocateHierarchicalChildId(activeStore, parent.id, index),
       ...(options.callbacks ? { callbacks: options.callbacks } : {}),
     })
 

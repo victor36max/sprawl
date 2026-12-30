@@ -6,17 +6,21 @@ import {
   formatCommandHelp,
   parseCliArgs,
   type CliCommandName,
+  type ParsedCtlCommand,
   type ParsedInspectCommand,
   type ParsedResumeCommand,
   type ParsedRunCommand,
   type ParsedStatusCommand,
 } from '@/cli/parser'
+import { executeResumeCommand, executeRunCommand, type ExecuteCliRunOptions } from '@/cli/runner'
+import { handleInspectCommand, handleStatusCommand } from '@/cli/status-inspect'
 import {
   ConfigError,
   loadRunConfig,
   type LoadRunConfigOptions,
   type ResolvedRunConfig,
 } from '@/config'
+import { runCtl } from '@/ctl'
 
 export const CLI_NAME = 'sprawl'
 export const CLI_VERSION = packageJson.version
@@ -33,13 +37,21 @@ export interface CliIo {
 }
 
 export interface CliCommandHandlers {
-  readonly run?: (command: ParsedRunCommand, config: ResolvedRunConfig) => CliResult
-  readonly resume?: (command: ParsedResumeCommand, config: ResolvedRunConfig) => CliResult
-  readonly status?: (command: ParsedStatusCommand) => CliResult
-  readonly inspect?: (command: ParsedInspectCommand) => CliResult
+  readonly run?: (
+    command: ParsedRunCommand,
+    config: ResolvedRunConfig,
+  ) => CliResult | Promise<CliResult>
+  readonly resume?: (
+    command: ParsedResumeCommand,
+    config: ResolvedRunConfig,
+  ) => CliResult | Promise<CliResult>
+  readonly status?: (command: ParsedStatusCommand) => CliResult | Promise<CliResult>
+  readonly inspect?: (command: ParsedInspectCommand) => CliResult | Promise<CliResult>
+  readonly ctl?: (command: ParsedCtlCommand) => CliResult | Promise<CliResult>
 }
 
-export interface RunCliOptions extends Omit<LoadRunConfigOptions, 'cli' | 'deferVerifyValidation'> {
+export interface RunCliOptions
+  extends Omit<LoadRunConfigOptions, 'cli' | 'deferVerifyValidation'>, ExecuteCliRunOptions {
   readonly handlers?: CliCommandHandlers
 }
 
@@ -47,20 +59,15 @@ export function formatHelp(command?: CliCommandName): string {
   return formatCommandHelp(CLI_NAME, CLI_VERSION, command)
 }
 
-function defaultNotWiredResult(commandName: CliCommandName): CliResult {
-  return {
-    exitCode: 1,
-    stdout: '',
-    stderr: `${CLI_NAME} ${commandName}: command arguments and configuration validated, but runtime execution is not yet wired.\n`,
-  }
-}
-
-function dispatchWithRunConfig<TCommand extends ParsedRunCommand | ParsedResumeCommand>(
+async function dispatchWithRunConfig<TCommand extends ParsedRunCommand | ParsedResumeCommand>(
   command: TCommand,
   options: RunCliOptions,
-  handler: ((command: TCommand, config: ResolvedRunConfig) => CliResult) | undefined,
+  handler:
+    | ((command: TCommand, config: ResolvedRunConfig) => CliResult | Promise<CliResult>)
+    | undefined,
+  defaultExecutor: (command: TCommand, config: ResolvedRunConfig) => Promise<CliResult>,
   deferVerifyValidation: boolean,
-): CliResult {
+): Promise<CliResult> {
   let resolvedConfig: ResolvedRunConfig
   try {
     resolvedConfig = loadRunConfig({
@@ -83,10 +90,13 @@ function dispatchWithRunConfig<TCommand extends ParsedRunCommand | ParsedResumeC
     throw error
   }
 
-  return handler ? handler(command, resolvedConfig) : defaultNotWiredResult(command.kind)
+  return handler ? handler(command, resolvedConfig) : defaultExecutor(command, resolvedConfig)
 }
 
-export function runCli(argv: readonly string[], options: RunCliOptions = {}): CliResult {
+export async function runCli(
+  argv: readonly string[],
+  options: RunCliOptions = {},
+): Promise<CliResult> {
   let parsed
   try {
     parsed = parseCliArgs(argv)
@@ -116,34 +126,61 @@ export function runCli(argv: readonly string[], options: RunCliOptions = {}): Cl
         stderr: '',
       }
 
+    case 'ctl':
+      if (options.handlers?.ctl !== undefined) {
+        return options.handlers.ctl(parsed)
+      }
+      return runCtl(parsed.args, options.env !== undefined ? { env: options.env } : {})
+
     case 'run':
-      return dispatchWithRunConfig(parsed, options, options.handlers?.run, false)
+      return dispatchWithRunConfig(
+        parsed,
+        options,
+        options.handlers?.run,
+        (cmd, cfg) => executeRunCommand(cmd, cfg, options),
+        false,
+      )
 
     case 'resume':
-      return dispatchWithRunConfig(parsed, options, options.handlers?.resume, true)
+      return dispatchWithRunConfig(
+        parsed,
+        options,
+        options.handlers?.resume,
+        (cmd, cfg) => executeResumeCommand(cmd, cfg, options),
+        true,
+      )
 
     case 'status':
       return options.handlers?.status
         ? options.handlers.status(parsed)
-        : defaultNotWiredResult('status')
+        : handleStatusCommand(parsed, {
+            ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
+            ...(options.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
+          })
 
     default: {
       const inspectCommand: ParsedInspectCommand = parsed
       return options.handlers?.inspect
         ? options.handlers.inspect(inspectCommand)
-        : defaultNotWiredResult('inspect')
+        : handleInspectCommand(inspectCommand, {
+            ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
+            ...(options.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
+          })
     }
   }
 }
 
-export function main(
+export async function main(
   argv: readonly string[] = process.argv.slice(2),
   io: CliIo = {},
   options: RunCliOptions = {},
-): number {
+): Promise<number> {
   const stdout = io.stdout ?? process.stdout
   const stderr = io.stderr ?? process.stderr
-  const result = runCli(argv, options)
+  const result = await runCli(argv, {
+    ...options,
+    io: { stdout, stderr },
+  })
 
   if (result.stdout.length > 0) {
     stdout.write(result.stdout)
@@ -171,5 +208,14 @@ function isMainModule(): boolean {
 }
 
 if (isMainModule()) {
-  process.exitCode = main()
+  main()
+    .then((code) => {
+      process.exitCode = code
+    })
+    .catch((error: unknown) => {
+      process.stderr.write(
+        `Fatal error: ${error instanceof Error ? error.message : String(error)}\n`,
+      )
+      process.exitCode = 1
+    })
 }

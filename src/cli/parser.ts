@@ -11,7 +11,7 @@ import {
   type VerifyMode,
 } from '@/config'
 
-export const CLI_COMMANDS = ['run', 'resume', 'status', 'inspect'] as const
+export const CLI_COMMANDS = ['run', 'resume', 'status', 'inspect', 'ctl'] as const
 export type CliCommandName = (typeof CLI_COMMANDS)[number]
 
 export interface ParsedHelpCommand {
@@ -53,6 +53,11 @@ export interface ParsedInspectCommand {
   readonly json: boolean
 }
 
+export interface ParsedCtlCommand {
+  readonly kind: 'ctl'
+  readonly args: readonly string[]
+}
+
 export type ParsedCliCommand =
   | ParsedHelpCommand
   | ParsedVersionCommand
@@ -60,6 +65,7 @@ export type ParsedCliCommand =
   | ParsedResumeCommand
   | ParsedStatusCommand
   | ParsedInspectCommand
+  | ParsedCtlCommand
 
 export class CliParseError extends Error {
   readonly command?: CliCommandName
@@ -741,6 +747,9 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliCommand {
   if (firstArg === 'status') {
     return parseStatus(rest)
   }
+  if (firstArg === 'ctl') {
+    return { kind: 'ctl', args: rest }
+  }
   return parseInspect(rest)
 }
 
@@ -797,6 +806,17 @@ export function formatCommandHelp(
     ].join('\n')
   }
 
+  if (command === 'ctl') {
+    return [
+      header,
+      '',
+      'Usage:',
+      `  ${cliName} ctl <post-message|read-messages|spawn-children|prune-branch|propose-solution> [options]`,
+      '',
+      'Run "sprawl ctl --help" for full coordination CLI fallback usage.',
+    ].join('\n')
+  }
+
   return [
     header,
     '',
@@ -805,6 +825,7 @@ export function formatCommandHelp(
     `  ${cliName} resume <run-id> [options]`,
     `  ${cliName} status [run-id] [--json]`,
     `  ${cliName} inspect <run-id> [--agent <id>] [--channel <name>] [--json]`,
+    `  ${cliName} ctl <subcommand> [options]`,
     '',
     'Run Options:',
     ...RUN_OPTION_LINES,

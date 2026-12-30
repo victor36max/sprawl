@@ -624,6 +624,7 @@ describe('ProposalEvaluator', () => {
     expect(sem.isPaused).toBe(true)
 
     evaluator.triggerEvaluation(p2)
+    await evaluator.waitForAll()
     evaluator.triggerEvaluation(p3)
     await evaluator.waitForAll()
 

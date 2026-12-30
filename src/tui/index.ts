@@ -61,6 +61,7 @@ export {
   type AgentStatus,
   buildScoreSparkline,
   buildTreeRows,
+  canAcceptBest,
   canExpandAgent,
   canOpenGate,
   canPruneAgent,

@@ -2,6 +2,7 @@ import { type Component, type Focusable, Input, Key, matchesKey } from '@earendi
 import type { ExposureTheme } from './theme'
 import {
   type AgentNodeView,
+  canAcceptBest,
   canExpandAgent,
   canOpenGate,
   canPruneAgent,
@@ -308,6 +309,9 @@ export class BottomActionRailComponent implements Component {
     const pruneEnabled = canPruneAgent(state, selectedAgent)
     const expandEnabled = canExpandAgent(state, selectedAgent)
     const gateEnabled = canOpenGate(state)
+    const acceptBestEnabled = canAcceptBest(state)
+    const acceptEnabled = gateEnabled || acceptBestEnabled
+    const acceptLabel = gateEnabled ? 'Gate' : state.verifyMode === 'numeric' ? 'Best' : 'Gate'
 
     const verb = (key: string, label: string, enabled: boolean): string =>
       `${theme.hotkey(key, enabled)} ${theme.style(label, enabled ? 'Z9' : 'Z7')}`
@@ -317,7 +321,7 @@ export class BottomActionRailComponent implements Component {
       verb('s', 'Steer', steerEnabled),
       verb('p', 'Prune', pruneEnabled),
       verb('x', 'Expand', expandEnabled),
-      verb('a', 'Gate', gateEnabled),
+      verb('a', acceptLabel, acceptEnabled),
     ].join(sep)
 
     let left: string
@@ -327,7 +331,7 @@ export class BottomActionRailComponent implements Component {
         verb('s', 'Steer', steerEnabled),
         verb('p', 'Prune', pruneEnabled),
         verb('x', 'Exp', expandEnabled),
-        verb('a', 'Gate', gateEnabled),
+        verb('a', acceptLabel, acceptEnabled),
       ].join(' ')
       const nav = theme.style('0-4', 'Z10', undefined, { bold: true })
       left = ` ${nav} ${narrowVerbs}`

@@ -3,6 +3,7 @@ import {
   type AgentNodeView,
   buildScoreSparkline,
   buildTreeRows,
+  canAcceptBest,
   canExpandAgent,
   canOpenGate,
   canPruneAgent,
@@ -208,6 +209,43 @@ describe('types helpers', () => {
     expect(canSteerRun(completedState)).toBe(false)
     expect(canPruneAgent(completedState, runningAgent)).toBe(false)
     expect(canExpandAgent(completedState, runningAgent)).toBe(false)
+    expect(canAcceptBest(completedState)).toBe(false)
+
+    // canAcceptBest requires numeric mode, leading agent, non-terminal status, and no open gate
+    const leadingAgent: AgentNodeView = { ...runningAgent, isLeading: true }
+    expect(canAcceptBest(makeBaseState({ verifyMode: 'numeric', agents: [leadingAgent] }))).toBe(
+      true,
+    )
+    expect(canAcceptBest(makeBaseState({ verifyMode: 'numeric', agents: [runningAgent] }))).toBe(
+      false,
+    )
+    expect(canAcceptBest(makeBaseState({ verifyMode: 'open-ended', agents: [leadingAgent] }))).toBe(
+      false,
+    )
+    expect(canAcceptBest(makeBaseState({ verifyMode: 'pass-fail', agents: [leadingAgent] }))).toBe(
+      false,
+    )
+    expect(
+      canAcceptBest(
+        makeBaseState({ verifyMode: 'numeric', status: 'completed', agents: [leadingAgent] }),
+      ),
+    ).toBe(false)
+    expect(
+      canAcceptBest(
+        makeBaseState({
+          verifyMode: 'numeric',
+          agents: [leadingAgent],
+          pendingGate: {
+            proposalId: 'p1',
+            agentId: 'a1',
+            harness: 'agy',
+            summary: 'Ready',
+            criticVerdict: 'approved',
+            criticNotes: 'Ok',
+          },
+        }),
+      ),
+    ).toBe(false)
   })
 
   it('formats completion banners for completed, paused, failed, and cancelled runs', () => {

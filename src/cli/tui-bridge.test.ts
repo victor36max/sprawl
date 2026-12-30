@@ -1,0 +1,576 @@
+import { stripTerminalSequences } from '@earendil-works/pi-tui'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { formatElapsedLabel, formatRelativeAge, TuiOrchestratorBridge } from '@/cli/tui-bridge'
+import type {
+  HumanGateState,
+  OrchestratorEvent,
+  OrchestratorEventListener,
+  OrchestratorSnapshot,
+} from '@/orchestrator/index'
+import { SprawlStore } from '@/store/index'
+import { VirtualTerminal } from '@/tui/index'
+
+const openStores: SprawlStore[] = []
+
+function createStore(): SprawlStore {
+  const store = SprawlStore.open(':memory:')
+  openStores.push(store)
+  return store
+}
+
+afterEach(() => {
+  while (openStores.length > 0) {
+    openStores.pop()?.close()
+  }
+})
+
+describe('TuiOrchestratorBridge', () => {
+  it('formats elapsed and relative age labels cleanly', () => {
+    expect(formatElapsedLabel(5_200)).toBe('0m 05s')
+    expect(formatElapsedLabel(3_900_000)).toBe('1h 05m')
+    const now = Date.parse('2026-12-30T12:00:00.000Z')
+    expect(formatRelativeAge('2026-12-30T11:59:30.000Z', now)).toBe('30s')
+    expect(formatRelativeAge('2026-12-30T11:50:00.000Z', now)).toBe('10m')
+    expect(formatRelativeAge('2026-12-30T10:00:00.000Z', now)).toBe('2h')
+  })
+
+  it('projects store state + live events to ExposureRecordTui and routes all TUI actions to orchestrator', async () => {
+    const store = createStore()
+    const created = store.createRun({
+      id: 'run-tui',
+      prompt: 'Research distributed consensus',
+      mode: 'non-repo',
+      rootPath: '/tmp/research',
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 10,
+      maxConcurrent: 3,
+    })
+    const a1 = store.createAgent({
+      id: 'a1',
+      runId: 'run-tui',
+      depth: 0,
+      hypothesis: 'Raft lease optimization',
+      angle: 'quorum reads',
+      profileName: 'agy-high',
+      harness: 'agy',
+      status: 'running',
+      workspacePath: '/tmp/research/a1',
+      scopedChannelId: created.channels.rootScoped.id,
+    })
+    store.postChannelMessage({
+      runId: 'run-tui',
+      channelId: created.channels.findings.id,
+      senderAgentId: 'a1',
+      senderLabel: 'a1',
+      body: 'Lease reads cut p99 latency by 45%',
+    })
+    store.postChannelMessage({
+      runId: 'run-tui',
+      channelId: created.channels.deadEnds.id,
+      senderAgentId: 'a1',
+      senderLabel: 'a1',
+      body: 'Optimistic broadcast regressed under packet loss',
+    })
+    const proposal = store.createProposal({
+      id: 'prop-1',
+      runId: 'run-tui',
+      agentId: 'a1',
+      summary: 'Final consensus report',
+      artifacts: ['report.md'],
+    })
+    const approvedProposal = store.recordProposalCriticVerdict(proposal.id, {
+      criticAgentId: 'a1',
+      verdict: 'approved',
+      feedback: 'Thorough and well-evidenced',
+    })
+
+    let pendingGate: HumanGateState | null = null
+    const listeners = new Set<OrchestratorEventListener>()
+    const steer = vi.fn(async () =>
+      store.postChannelMessage({
+        runId: 'run-tui',
+        channelId: created.channels.global.id,
+        senderAgentId: null,
+        senderLabel: 'human',
+        body: 'Focus on tail latency',
+      }),
+    )
+    const pruneBranch = vi.fn(async () => [a1])
+    const expandAgent = vi.fn(async () => ({
+      parent: a1,
+      scopedChannel: created.channels.rootScoped,
+      children: [],
+      remainingAgentBudget: 7,
+    }))
+    const acceptHumanGate = vi.fn(async () => {})
+    const steerHumanGate = vi.fn(async () => {})
+    const expandHumanGate = vi.fn(async () => ({
+      parent: a1,
+      scopedChannel: created.channels.rootScoped,
+      children: [],
+      remainingAgentBudget: 7,
+    }))
+    const acceptCurrentBest = vi.fn(async () => {})
+    const pause = vi.fn(async () => {})
+    const cancel = vi.fn(async () => {})
+
+    const orchestrator = {
+      onEvent(listener: OrchestratorEventListener) {
+        listeners.add(listener)
+        return () => listeners.delete(listener)
+      },
+      getRunId: () => 'run-tui',
+      getPendingHumanGate: () => pendingGate,
+      getSnapshot(): OrchestratorSnapshot {
+        return {
+          run: store.getRun('run-tui')!,
+          agents: store.listAgents('run-tui'),
+          activeSlots: 1,
+          maxConcurrent: 3,
+          queuedCount: 0,
+          totalAgents: 1,
+          maxAgents: 10,
+          maxDepthReached: 0,
+          maxDepth: 2,
+          totalTokensIn: 0,
+          totalTokensOut: 0,
+          totalCostUsd: 0,
+          elapsedMs: 12_000,
+          pendingHumanGate: pendingGate,
+          bestProposal: null,
+          mcpBaseUrl: 'http://127.0.0.1:4321',
+        }
+      },
+      steer,
+      pruneBranch,
+      expandAgent,
+      acceptHumanGate,
+      steerHumanGate,
+      expandHumanGate,
+      acceptCurrentBest,
+      pause,
+      cancel,
+    }
+
+    const emit = (event: OrchestratorEvent) => {
+      for (const listener of listeners) {
+        listener(event)
+      }
+    }
+
+    const terminal = new VirtualTerminal({ columns: 120, rows: 30 })
+    const printed: string[] = []
+    const bridge = new TuiOrchestratorBridge({
+      store,
+      orchestrator,
+      initialRunId: 'run-tui',
+      terminal,
+      themeOptions: { color: 'none' },
+      writeOutput: (text) => printed.push(text),
+      nowMs: () => Date.parse('2026-12-30T12:00:12.000Z'),
+      tickIntervalMs: 0,
+    })
+
+    bridge.start()
+
+    emit({
+      type: 'agent_output',
+      runId: 'run-tui',
+      timestamp: '2026-12-30T12:00:05.000Z',
+      agentId: 'a1',
+      kind: 'text',
+      text: 'Evaluating quorum read latency',
+    })
+
+    // Trigger steer dock via 's', type guidance, press Enter
+    terminal.sendInput('s')
+    for (const ch of 'Focus on tail latency') {
+      terminal.sendInput(ch)
+    }
+    terminal.sendInput('\r')
+    expect(steer).toHaveBeenCalledWith({ scope: 'global' }, 'Focus on tail latency')
+
+    // Trigger expand via 'x'
+    terminal.sendInput('x')
+    expect(expandAgent).toHaveBeenCalledWith('a1')
+
+    // Open Human Gate and accept via overlay ('a' -> 'a')
+    pendingGate = {
+      proposal: approvedProposal,
+      agent: a1,
+      criticResult: null,
+      diffStats: null,
+      keyFindings: [],
+      openedAt: '2026-12-30T12:00:10.000Z',
+    }
+    store.updateRunStatus('run-tui', 'paused_human')
+    emit({
+      type: 'human_gate_opened',
+      runId: 'run-tui',
+      timestamp: '2026-12-30T12:00:10.000Z',
+      gate: pendingGate,
+    })
+
+    const frameText = bridge.app.renderFrame(120, 30).map(stripTerminalSequences).join('\n')
+    expect(frameText).toContain('FILTER · GATE')
+    expect(frameText).toContain('Final consensus report')
+
+    terminal.sendInput('a')
+    expect(bridge.app.isGateOverlayOpen()).toBe(true)
+    terminal.sendInput('a')
+    expect(acceptHumanGate).toHaveBeenCalledWith('prop-1', { strategy: 'branch' })
+
+    const banner = bridge.finish(
+      {
+        run: store.getRun('run-tui')!,
+        outcome: 'accepted',
+        winnerProposal: approvedProposal,
+        winnerAgent: a1,
+        promotion: {
+          mode: 'non-repo',
+          outputDir: '/tmp/out',
+          reportPath: '/tmp/out/SPRAWL_REPORT.md',
+          resultReportPath: '/tmp/run/result/SPRAWL_REPORT.md',
+          exportedArtifacts: [],
+        },
+        reportPath: '/tmp/out/SPRAWL_REPORT.md',
+        stopReason: 'Human accepted',
+        durationMs: 12_000,
+      },
+      true,
+    )
+
+    expect(banner).toContain('SPRAWL COMPLETE · run-tui')
+    expect(banner).toContain('export /tmp/out')
+    expect(printed.join('')).toContain('SPRAWL COMPLETE')
+  })
+
+  it('routes q to pause and Ctrl-C to cancel cleanly', () => {
+    const store = createStore()
+    store.createRun({
+      id: 'run-quit',
+      prompt: 'Test pause',
+      mode: 'non-repo',
+      rootPath: '/tmp/q',
+      branchFactor: 2,
+      maxDepth: 1,
+      maxAgents: 4,
+      maxConcurrent: 2,
+    })
+
+    const pause = vi.fn(async () => {})
+    const cancel = vi.fn(async () => {})
+    const terminal = new VirtualTerminal({ columns: 100, rows: 24 })
+    const bridge = new TuiOrchestratorBridge({
+      store,
+      orchestrator: {
+        onEvent: () => () => {},
+        getRunId: () => 'run-quit',
+        getPendingHumanGate: () => null,
+        getSnapshot: () => {
+          throw new Error('not started')
+        },
+        steer: vi.fn(async () => {
+          throw new Error('unused')
+        }),
+        pruneBranch: vi.fn(async () => []),
+        expandAgent: vi.fn(async () => {
+          throw new Error('unused')
+        }),
+        acceptHumanGate: vi.fn(async () => {}),
+        steerHumanGate: vi.fn(async () => {}),
+        expandHumanGate: vi.fn(async () => {
+          throw new Error('unused')
+        }),
+        acceptCurrentBest: vi.fn(async () => {}),
+        pause,
+        cancel,
+      },
+      initialRunId: 'run-quit',
+      terminal,
+      themeOptions: { color: 'none' },
+      writeOutput: () => {},
+      tickIntervalMs: 0,
+    })
+
+    bridge.start()
+    terminal.sendInput('q')
+    expect(bridge.getQuitReason()).toBe('user_quit')
+    expect(pause).toHaveBeenCalledTimes(1)
+    expect(cancel).not.toHaveBeenCalled()
+    bridge.detach()
+  })
+
+  it('routes numeric-mode q with a verified candidate to cancel (best-of-sprawl promotion) and defers scrollback banner until finish()', () => {
+    const store = createStore()
+    const created = store.createRun({
+      id: 'run-num-quit',
+      prompt: 'Optimize throughput',
+      mode: 'repo',
+      rootPath: '/tmp/num',
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 6,
+      maxConcurrent: 2,
+      verifyCmd: 'node score.js',
+      verifyMode: 'numeric',
+      verifyDirection: 'max',
+      targetScore: 100,
+    })
+    const a1 = store.createAgent({
+      id: 'a1',
+      runId: 'run-num-quit',
+      depth: 0,
+      hypothesis: 'Vectorized loop',
+      angle: 'simd',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'running',
+      workspacePath: '/tmp/num/a1',
+      scopedChannelId: created.channels.rootScoped.id,
+    })
+    const bestProp = store.createProposal({
+      id: 'prop-best',
+      runId: 'run-num-quit',
+      agentId: 'a1',
+      summary: 'Score 72 candidate',
+    })
+    const verifiedBest = store.recordProposalVerifierResult(bestProp.id, {
+      exitCode: 0,
+      score: 72,
+      output: '{"score":72}',
+    })
+
+    const pause = vi.fn(async () => {})
+    const cancel = vi.fn(async () => {})
+    const terminal = new VirtualTerminal({ columns: 120, rows: 24 })
+    const printed: string[] = []
+    const bridge = new TuiOrchestratorBridge({
+      store,
+      orchestrator: {
+        onEvent: () => () => {},
+        getRunId: () => 'run-num-quit',
+        getPendingHumanGate: () => null,
+        getSnapshot: () => {
+          throw new Error('not started')
+        },
+        steer: vi.fn(async () => {
+          throw new Error('unused')
+        }),
+        pruneBranch: vi.fn(async () => []),
+        expandAgent: vi.fn(async () => {
+          throw new Error('unused')
+        }),
+        acceptHumanGate: vi.fn(async () => {}),
+        steerHumanGate: vi.fn(async () => {}),
+        expandHumanGate: vi.fn(async () => {
+          throw new Error('unused')
+        }),
+        acceptCurrentBest: vi.fn(async () => {}),
+        pause,
+        cancel,
+      },
+      initialRunId: 'run-num-quit',
+      terminal,
+      themeOptions: { color: 'none' },
+      writeOutput: (text) => printed.push(text),
+      tickIntervalMs: 0,
+    })
+
+    bridge.start()
+    terminal.sendInput('q')
+
+    // Alt-screen exited cleanly, but no stale premature pause banner was written yet
+    expect(bridge.getQuitReason()).toBe('user_quit')
+    expect(cancel).toHaveBeenCalledTimes(1)
+    expect(pause).not.toHaveBeenCalled()
+    expect(printed).toEqual([])
+    expect(terminal.getCombinedOutput()).toContain('\u001b[?1049l')
+
+    // Once orchestrator resolves with best_of_sprawl, finish() prints the real completion banner once
+    const banner = bridge.finish(
+      {
+        run: store.getRun('run-num-quit')!,
+        outcome: 'best_of_sprawl',
+        winnerProposal: verifiedBest,
+        winnerAgent: a1,
+        promotion: {
+          mode: 'repo',
+          strategy: 'branch',
+          baseCommit: 'abc123',
+          winningCommit: 'def456',
+          branchName: 'sprawl/run-num-quit',
+          patchApplied: false,
+          patchPath: '/tmp/num/result/winner.patch',
+          reportPath: '/tmp/num/result/SPRAWL_REPORT.md',
+          exportedReportPath: null,
+          diffStats: {
+            baseCommit: 'abc123',
+            headCommit: 'def456',
+            hasChanges: true,
+            filesChanged: 1,
+            insertions: 4,
+            deletions: 1,
+            changedFiles: ['algorithm.js'],
+          },
+        },
+        reportPath: '/tmp/num/result/SPRAWL_REPORT.md',
+        stopReason: 'Stopped by user — promoting best proposal',
+        durationMs: 4_000,
+      },
+      true,
+    )
+    expect(banner).toContain('SPRAWL COMPLETE · run-num-quit (winner: a1)')
+    expect(banner).toContain('Promoted: branch sprawl/run-num-quit')
+    expect(printed).toHaveLength(1)
+    expect(printed[0]).toContain('SPRAWL COMPLETE · run-num-quit')
+    expect(printed[0]).not.toContain('paused. Resume with')
+  })
+
+  it('scopes capsReached to run-wide caps so shallow siblings remain expandable when another branch reaches maxDepth', () => {
+    const store = createStore()
+    const created = store.createRun({
+      id: 'run-depth-cap',
+      prompt: 'Mixed depth expansion test',
+      mode: 'non-repo',
+      rootPath: '/tmp/depth',
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 10,
+      maxConcurrent: 4,
+    })
+    store.createAgent({
+      id: 'a1',
+      runId: 'run-depth-cap',
+      depth: 0,
+      hypothesis: 'Branch 1 root',
+      angle: 'angle-1',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'sleeping',
+      workspacePath: '/tmp/depth/a1',
+      scopedChannelId: created.channels.rootScoped.id,
+    })
+    store.createAgent({
+      id: 'a1.1',
+      runId: 'run-depth-cap',
+      parentId: 'a1',
+      depth: 1,
+      hypothesis: 'Branch 1 child',
+      angle: 'angle-1.1',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'sleeping',
+      workspacePath: '/tmp/depth/a1.1',
+      scopedChannelId: created.channels.rootScoped.id,
+    })
+    store.createAgent({
+      id: 'a1.1.1',
+      runId: 'run-depth-cap',
+      parentId: 'a1.1',
+      depth: 2,
+      hypothesis: 'Branch 1 leaf at maxDepth',
+      angle: 'angle-1.1.1',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'running',
+      workspacePath: '/tmp/depth/a1.1.1',
+      scopedChannelId: created.channels.rootScoped.id,
+    })
+    const shallowSibling = store.createAgent({
+      id: 'a2',
+      runId: 'run-depth-cap',
+      depth: 0,
+      hypothesis: 'Shallow sibling root',
+      angle: 'angle-2',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'running',
+      workspacePath: '/tmp/depth/a2',
+      scopedChannelId: created.channels.rootScoped.id,
+    })
+
+    const listeners = new Set<OrchestratorEventListener>()
+    const expandAgent = vi.fn(async () => ({
+      parent: shallowSibling,
+      scopedChannel: created.channels.rootScoped,
+      children: [],
+      remainingAgentBudget: 4,
+    }))
+    const terminal = new VirtualTerminal({ columns: 120, rows: 28 })
+    const bridge = new TuiOrchestratorBridge({
+      store,
+      orchestrator: {
+        onEvent(listener) {
+          listeners.add(listener)
+          return () => listeners.delete(listener)
+        },
+        getRunId: () => 'run-depth-cap',
+        getPendingHumanGate: () => null,
+        getSnapshot: () => {
+          throw new Error('not started')
+        },
+        steer: vi.fn(async () => {
+          throw new Error('unused')
+        }),
+        pruneBranch: vi.fn(async () => []),
+        expandAgent,
+        acceptHumanGate: vi.fn(async () => {}),
+        steerHumanGate: vi.fn(async () => {}),
+        expandHumanGate: vi.fn(async () => {
+          throw new Error('unused')
+        }),
+        acceptCurrentBest: vi.fn(async () => {}),
+        pause: vi.fn(async () => {}),
+        cancel: vi.fn(async () => {}),
+      },
+      initialRunId: 'run-depth-cap',
+      terminal,
+      themeOptions: { color: 'none' },
+      writeOutput: () => {},
+      tickIntervalMs: 0,
+    })
+
+    bridge.start()
+
+    // Branch-local max_depth cap event must NOT set global capsReached
+    for (const listener of listeners) {
+      listener({
+        type: 'cap_reached',
+        runId: 'run-depth-cap',
+        timestamp: '2026-12-30T12:00:05.000Z',
+        cap: 'max_depth',
+        detail: 'Agent a1.1.1 reached max depth 2',
+      })
+    }
+
+    expect(bridge.app.getState().capsReached).toBe(false)
+
+    // Deep leaf at maxDepth cannot expand via x
+    bridge.app.selectAgent('a1.1.1')
+    terminal.sendInput('x')
+    expect(expandAgent).not.toHaveBeenCalled()
+
+    // Shallow sibling at depth 0 CAN still expand via x
+    bridge.app.selectAgent('a2')
+    terminal.sendInput('x')
+    expect(expandAgent).toHaveBeenCalledTimes(1)
+    expect(expandAgent).toHaveBeenCalledWith('a2')
+
+    // Run-wide cap (max_agents) sets global capsReached and disables x everywhere
+    for (const listener of listeners) {
+      listener({
+        type: 'cap_reached',
+        runId: 'run-depth-cap',
+        timestamp: '2026-12-30T12:00:06.000Z',
+        cap: 'max_agents',
+        detail: 'Reached max agents budget',
+      })
+    }
+    expect(bridge.app.getState().capsReached).toBe(true)
+    terminal.sendInput('x')
+    expect(expandAgent).toHaveBeenCalledTimes(1)
+    bridge.detach()
+  })
+})
