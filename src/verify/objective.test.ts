@@ -168,8 +168,100 @@ describe('objective verifier runner', () => {
       proposalId: p2.id,
       mode: 'pass-fail',
       outcome: 'passed',
+      claimedWinner: true,
+      winnerProposalId: p2.id,
       shouldCancelOthers: true,
     })
+  })
+
+  it('prevents a second concurrent passing pass-fail proposal from overwriting the existing winner', async () => {
+    const dir = makeTempDir('sprawl-verify-pf-race-')
+    const ws1 = makeTempDir('sprawl-ws-pf-race-1-')
+    const ws2 = makeTempDir('sprawl-ws-pf-race-2-')
+    const fixedTime = '2026-12-30T15:00:00.000Z'
+    const store = SprawlStore.open(path.join(dir, 'state.db'), {
+      clock: () => new Date(fixedTime),
+    })
+    openStores.push(store)
+
+    const { run, channels } = store.createRun({
+      id: 'run-pf-race',
+      prompt: 'Race two passing branches',
+      mode: 'repo',
+      rootPath: dir,
+      branchFactor: 2,
+      maxDepth: 1,
+      maxAgents: 4,
+      maxConcurrent: 2,
+      verifyCmd: `${JSON.stringify(process.execPath)} -e "setTimeout(() => console.log('PASS'), Number(process.env.DELAY_MS || 0))"`,
+      verifyMode: 'pass-fail',
+    })
+
+    const w1 = store.createAgent({
+      id: 'w1',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Branch 1',
+      angle: 'Fast path',
+      profileName: 'agy-high',
+      harness: 'agy',
+      workspacePath: ws1,
+      scopedChannelId: channels.rootScoped.id,
+    })
+    const w2 = store.createAgent({
+      id: 'w2',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Branch 2',
+      angle: 'Slightly slower path',
+      profileName: 'pi-default',
+      harness: 'pi',
+      workspacePath: ws2,
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    const p1 = store.createProposal({ runId: run.id, agentId: w1.id, summary: 'First pass' })
+    const p2 = store.createProposal({ runId: run.id, agentId: w2.id, summary: 'Second pass' })
+
+    const instantWins: string[] = []
+    const [r1, r2] = await Promise.all([
+      runObjectiveVerifier({
+        store,
+        runId: run.id,
+        proposalId: p1.id,
+        env: { DELAY_MS: '10' },
+        onInstantWin: (res) => {
+          instantWins.push(res.proposal.id)
+        },
+      }),
+      runObjectiveVerifier({
+        store,
+        runId: run.id,
+        proposalId: p2.id,
+        env: { DELAY_MS: '150' },
+        onInstantWin: (res) => {
+          instantWins.push(res.proposal.id)
+        },
+      }),
+    ])
+
+    expect(r1.outcome).toBe('passed')
+    expect(r1.passed).toBe(true)
+    expect(r1.isNewBest).toBe(true)
+    expect(r1.shouldCancelOthers).toBe(true)
+    expect(r1.bestProposal?.id).toBe(p1.id)
+
+    expect(r2.outcome).toBe('passed')
+    expect(r2.passed).toBe(true)
+    expect(r2.isNewBest).toBe(false)
+    expect(r2.shouldCancelOthers).toBe(false)
+    expect(r2.bestProposal?.id).toBe(p1.id)
+    expect(r2.proposal.verifierExitCode).toBe(0)
+
+    expect(store.getRun(run.id)?.winnerProposalId).toBe(p1.id)
+    expect(instantWins).toEqual([p1.id])
+    expect(r1.proposal.updatedAt).toBe(fixedTime)
+    expect(store.listEvents(run.id, { kind: 'proposal_evaluated' })[0]?.createdAt).toBe(fixedTime)
   })
 
   it('tracks numeric max best-of-sprawl leaderboard, broadcasts #global on new best, and triggers instant cancellation on target-score hit', async () => {

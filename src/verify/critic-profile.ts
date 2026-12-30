@@ -23,15 +23,10 @@ function isDiversifiedFrom(
   if (candidate.harness !== proposingAgent.harness) {
     return true
   }
-  if (candidate.name !== proposingAgent.profileName) {
+  if ((candidate.model ?? null) !== proposingAgent.model) {
     return true
   }
-  const candidateModel = candidate.model ?? null
-  return (
-    candidateModel !== null &&
-    proposingAgent.model !== null &&
-    candidateModel !== proposingAgent.model
-  )
+  return candidate.name !== proposingAgent.profileName
 }
 
 function pickByAttempt<T>(items: readonly T[], attemptIndex: number): T {
@@ -73,8 +68,9 @@ function resolveExplicitCriticProfile(
  * Priority:
  * 1. Explicit `criticProfile` override when configured.
  * 2. A pool profile using a different harness than the proposing agent.
- * 3. A pool profile using a different profile name or model than the proposing agent.
- * 4. Fallback to the available pool when only one profile exists.
+ * 3. A pool profile using a different model than the proposing agent (explicit different model preferred).
+ * 4. A pool profile using a different profile name than the proposing agent.
+ * 5. Fallback to the available pool when only one profile exists.
  */
 export function selectCriticProfile(options: SelectCriticProfileOptions): CriticProfileSelection {
   const attemptIndex = options.attemptIndex ?? 0
@@ -121,14 +117,35 @@ export function selectCriticProfile(options: SelectCriticProfileOptions): Critic
     }
   }
 
-  const differentProfileOrModel = eligible.filter((profile) =>
-    isDiversifiedFrom(profile, options.proposingAgent),
+  const proposerModel = options.proposingAgent.model
+  const explicitDifferentModel = eligible.filter(
+    (profile) => profile.model !== undefined && profile.model !== proposerModel,
   )
-  if (differentProfileOrModel.length > 0) {
+  if (explicitDifferentModel.length > 0) {
     return {
-      profile: pickByAttempt(differentProfileOrModel, attemptIndex),
+      profile: pickByAttempt(explicitDifferentModel, attemptIndex),
       diversified: true,
-      reason: 'different_profile_or_model',
+      reason: 'different_model',
+    }
+  }
+
+  const anyDifferentModel = eligible.filter((profile) => (profile.model ?? null) !== proposerModel)
+  if (anyDifferentModel.length > 0) {
+    return {
+      profile: pickByAttempt(anyDifferentModel, attemptIndex),
+      diversified: true,
+      reason: 'different_model',
+    }
+  }
+
+  const differentProfile = eligible.filter(
+    (profile) => profile.name !== options.proposingAgent.profileName,
+  )
+  if (differentProfile.length > 0) {
+    return {
+      profile: pickByAttempt(differentProfile, attemptIndex),
+      diversified: true,
+      reason: 'different_profile',
     }
   }
 

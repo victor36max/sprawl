@@ -433,6 +433,129 @@ describe('Adversarial Critic runner', () => {
     ).rejects.toThrow(VerifyConfigError)
   })
 
+  it('immediately stops and cancels when aborted mid-startup while driver.start() is in-flight', async () => {
+    const dir = makeTempDir('sprawl-critic-abort-race-')
+    const { store, run, worker } = setupOpenEndedRun(dir)
+
+    const controller = new AbortController()
+    let stopCount = 0
+    let resolveStart: ((handle: AgentSessionHandle) => void) | undefined
+    let startCalled!: () => void
+    const startEntered = new Promise<void>((resolve) => {
+      startCalled = resolve
+    })
+
+    const slowStartDriver: CliDriver = {
+      kind: 'pi',
+      async checkAvailable() {
+        return { available: true }
+      },
+      async start(): Promise<AgentSessionHandle> {
+        startCalled()
+        return new Promise<AgentSessionHandle>((resolve) => {
+          resolveStart = resolve
+        })
+      },
+    }
+
+    const proposal = store.createProposal({
+      runId: run.id,
+      agentId: worker.id,
+      summary: 'Mid-startup abort candidate',
+    })
+
+    const criticPromise = runAdversarialCritic({
+      store,
+      runId: run.id,
+      proposalId: proposal.id,
+      drivers: new Map([['pi', slowStartDriver]]),
+      pool: [PI_PROFILE],
+      timeoutMs: 10_000,
+      signal: controller.signal,
+    })
+
+    await startEntered
+    // Abort BEFORE driver.start() resolves, then resolve with a hanging session handle.
+    controller.abort()
+    const queue = new AsyncEventQueue<AgentTurnEvent>()
+    resolveStart?.({
+      pid: undefined,
+      sessionId: 'late-session',
+      async sendTurn() {},
+      events: () => queue,
+      async stop() {
+        stopCount += 1
+        queue.close()
+      },
+    })
+
+    const result = await criticPromise
+    expect(result.outcome).toBe('cancelled')
+    expect(result.verdict).toBe('pending')
+    expect(result.criticAgent.status).toBe('cancelled')
+    expect(stopCount).toBe(1)
+  })
+
+  it('supports turn_complete event.text fallback and honors injected store clock', async () => {
+    const dir = makeTempDir('sprawl-critic-fallback-clock-')
+    const fixedTime = '2026-12-30T12:34:56.789Z'
+    const runDir = createRunDirectory('run-clock', { baseDir: dir })
+    const store = SprawlStore.openForRunDir(runDir, {
+      clock: () => new Date(fixedTime),
+    })
+    openStores.push(store)
+
+    const { run, channels } = store.createRun({
+      id: 'run-clock',
+      prompt: 'Verify clock and fallback text',
+      mode: 'non-repo',
+      rootPath: dir,
+      branchFactor: 2,
+      maxDepth: 1,
+      maxAgents: 4,
+      maxConcurrent: 2,
+    })
+    const worker = store.createAgent({
+      id: 'w-clock',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'H',
+      angle: 'A',
+      profileName: AGY_PROFILE.name,
+      harness: AGY_PROFILE.harness,
+      workspacePath: runDir.sandboxPath('w-clock'),
+      scopedChannelId: channels.rootScoped.id,
+    })
+    const proposal = store.createProposal({
+      runId: run.id,
+      agentId: worker.id,
+      summary: 'Clocked proposal',
+    })
+
+    const piStub = createScriptedDriver('pi', ({ queue }) => {
+      queueMicrotask(() => {
+        queue.push({
+          type: 'turn_complete',
+          text: '{"verdict":"approved","critique":"Approved via turn_complete text fallback.","issues":[]}',
+        })
+      })
+    })
+
+    const result = await runAdversarialCritic({
+      store,
+      runId: run.id,
+      proposalId: proposal.id,
+      drivers: new Map([['pi', piStub.driver]]),
+      pool: [AGY_PROFILE, PI_PROFILE],
+    })
+
+    expect(result.outcome).toBe('approved')
+    expect(result.criticAgent.updatedAt).toBe(fixedTime)
+    expect(result.proposal.updatedAt).toBe(fixedTime)
+    const events = store.listEvents(run.id, { kind: 'proposal_evaluated' })
+    expect(events[0]?.createdAt).toBe(fixedTime)
+  })
+
   it('integrates end-to-end with real AgyDriver against a deterministic fake agy CLI script without mutating global config', async () => {
     const dir = makeTempDir('sprawl-critic-agy-e2e-')
     const { store, runDir, run, worker } = setupOpenEndedRun(dir)

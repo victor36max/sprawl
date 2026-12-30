@@ -1,13 +1,6 @@
 import { spawnManagedProcess } from '@/adapters/process'
 import {
   DEFAULT_CHANNEL_NAMES,
-  getBestVerifiedProposal,
-  getChannelByName,
-  listProposalsByRun,
-  postMessage,
-  recordProposalVerifierResult,
-  setRunWinnerProposal,
-  appendEvent,
   type ProposalRecord,
   type VerifyDirection,
   type VerifyMode,
@@ -442,16 +435,25 @@ async function finalizePassFailResult(params: {
         ? 'aborted'
         : 'failed'
 
-  const updatedProposal = store.transaction(() => {
-    const persisted = recordProposalVerifierResult(store.db, proposalId, {
+  const txState = store.transaction(() => {
+    const persisted = store.recordProposalVerifierResult(proposalId, {
       exitCode: persistedExitCode,
       score: null,
       output: commandResult.truncatedOutput,
     })
-    if (passed) {
-      setRunWinnerProposal(store.db, runId, proposalId)
+    const currentRun = store.getRun(runId)
+    const existingWinnerId = currentRun?.winnerProposalId ?? null
+    const claimedWinner = passed && existingWinnerId === null
+    if (claimedWinner) {
+      store.setRunWinnerProposal(runId, proposalId)
     }
-    appendEvent(store.db, {
+    const bestProposal = claimedWinner
+      ? persisted
+      : existingWinnerId !== null
+        ? store.getProposal(existingWinnerId)
+        : null
+
+    store.appendEvent({
       runId,
       agentId,
       kind: 'proposal_evaluated',
@@ -461,11 +463,13 @@ async function finalizePassFailResult(params: {
         outcome,
         exitCode: persistedExitCode,
         passed,
-        shouldCancelOthers: passed,
+        claimedWinner,
+        winnerProposalId: claimedWinner ? proposalId : existingWinnerId,
+        shouldCancelOthers: claimedWinner,
         durationMs: commandResult.durationMs,
       },
     })
-    return persisted
+    return { persisted, claimedWinner, bestProposal }
   })
 
   const wakeProposer = !passed && !commandResult.aborted
@@ -477,25 +481,25 @@ async function finalizePassFailResult(params: {
     mode: 'pass-fail',
     outcome,
     passed,
-    proposal: updatedProposal,
+    proposal: txState.persisted,
     commandResult,
     score: null,
     metrics: null,
     parseError: null,
     direction: null,
-    isNewBest: passed,
+    isNewBest: txState.claimedWinner,
     previousBestScore: null,
-    bestProposal: passed ? updatedProposal : null,
+    bestProposal: txState.bestProposal,
     leaderboard: [],
     targetScore: null,
     targetScoreReached: false,
-    shouldCancelOthers: passed,
+    shouldCancelOthers: txState.claimedWinner,
     wakeProposer,
     proposerFeedback,
     globalAnnouncementMessageId: null,
   }
 
-  if (passed && options.onInstantWin !== undefined) {
+  if (txState.claimedWinner && options.onInstantWin !== undefined) {
     await options.onInstantWin(result)
   } else if (!passed && !commandResult.aborted && options.onFailure !== undefined) {
     await options.onFailure(result)
@@ -532,19 +536,19 @@ async function finalizeNumericResult(params: {
         : 'failed'
 
     const txState = store.transaction(() => {
-      const persisted = recordProposalVerifierResult(store.db, proposalId, {
+      const persisted = store.recordProposalVerifierResult(proposalId, {
         exitCode: persistedExitCode,
         score: null,
         output: commandResult.truncatedOutput,
       })
       const currentRun = store.getRun(runId)
-      const bestProposal = getBestVerifiedProposal(store.db, runId, direction)
+      const bestProposal = store.getBestVerifiedProposal(runId, direction)
       const leaderboard = buildNumericLeaderboard(
-        listProposalsByRun(store.db, runId),
+        store.listProposals(runId),
         direction,
         currentRun?.winnerProposalId ?? bestProposal?.id ?? null,
       )
-      appendEvent(store.db, {
+      store.appendEvent({
         runId,
         agentId,
         kind: 'proposal_evaluated',
@@ -602,19 +606,19 @@ async function finalizeNumericResult(params: {
     )
 
     const txState = store.transaction(() => {
-      const persisted = recordProposalVerifierResult(store.db, proposalId, {
+      const persisted = store.recordProposalVerifierResult(proposalId, {
         exitCode: 0,
         score: null,
         output: annotatedOutput,
       })
       const currentRun = store.getRun(runId)
-      const bestProposal = getBestVerifiedProposal(store.db, runId, direction)
+      const bestProposal = store.getBestVerifiedProposal(runId, direction)
       const leaderboard = buildNumericLeaderboard(
-        listProposalsByRun(store.db, runId),
+        store.listProposals(runId),
         direction,
         currentRun?.winnerProposalId ?? bestProposal?.id ?? null,
       )
-      appendEvent(store.db, {
+      store.appendEvent({
         runId,
         agentId,
         kind: 'proposal_evaluated',
@@ -672,10 +676,10 @@ async function finalizeNumericResult(params: {
   const outcome: ObjectiveVerifyOutcome = targetScoreReached ? 'target_reached' : 'scored'
 
   const txState = store.transaction(() => {
-    const previousBest = getBestVerifiedProposal(store.db, runId, direction)
+    const previousBest = store.getBestVerifiedProposal(runId, direction)
     const previousBestScore = previousBest?.verifierScore ?? null
 
-    const persisted = recordProposalVerifierResult(store.db, proposalId, {
+    const persisted = store.recordProposalVerifierResult(proposalId, {
       exitCode: 0,
       score,
       output: commandResult.truncatedOutput,
@@ -688,23 +692,23 @@ async function finalizeNumericResult(params: {
 
     let winnerProposalId: string
     if (isNewBest) {
-      setRunWinnerProposal(store.db, runId, proposalId)
+      store.setRunWinnerProposal(runId, proposalId)
       winnerProposalId = proposalId
     } else {
       const currentRun = store.getRun(runId)
       if (currentRun?.winnerProposalId) {
         winnerProposalId = currentRun.winnerProposalId
       } else {
-        setRunWinnerProposal(store.db, runId, previousBest.id)
+        store.setRunWinnerProposal(runId, previousBest.id)
         winnerProposalId = previousBest.id
       }
     }
 
     let globalAnnouncementMessageId: number | null = null
     if (isNewBest) {
-      const globalChannel = getChannelByName(store.db, runId, DEFAULT_CHANNEL_NAMES.global)
+      const globalChannel = store.getChannelByName(runId, DEFAULT_CHANNEL_NAMES.global)
       if (globalChannel !== null) {
-        const message = postMessage(store.db, {
+        const message = store.postChannelMessage({
           runId,
           channelId: globalChannel.id,
           senderAgentId: null,
@@ -733,7 +737,7 @@ async function finalizeNumericResult(params: {
         globalAnnouncementMessageId = message.id
       }
 
-      appendEvent(store.db, {
+      store.appendEvent({
         runId,
         agentId,
         kind: 'score_improved',
@@ -749,7 +753,7 @@ async function finalizeNumericResult(params: {
       })
     }
 
-    appendEvent(store.db, {
+    store.appendEvent({
       runId,
       agentId,
       kind: 'proposal_evaluated',
@@ -770,9 +774,9 @@ async function finalizeNumericResult(params: {
       },
     })
 
-    const bestProposal = getBestVerifiedProposal(store.db, runId, direction)
+    const bestProposal = store.getBestVerifiedProposal(runId, direction)
     const leaderboard: LeaderboardEntry[] = buildNumericLeaderboard(
-      listProposalsByRun(store.db, runId),
+      store.listProposals(runId),
       direction,
       winnerProposalId,
     )

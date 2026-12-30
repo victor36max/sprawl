@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from 'node:fs'
+import { mkdtempSync, rmSync, symlinkSync, writeFileSync, mkdirSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -42,6 +42,7 @@ describe('critic prompt, workspace evidence, and verdict parser', () => {
     })
     execFileSync('git', ['config', 'user.name', 'Sprawl Test'], { cwd: repoDir, stdio: 'ignore' })
 
+    writeFileSync(path.join(repoDir, '.gitignore'), 'ignored.log\n', 'utf8')
     writeFileSync(path.join(repoDir, 'app.ts'), 'export const value = 1\n', 'utf8')
     execFileSync('git', ['add', '.'], { cwd: repoDir, stdio: 'ignore' })
     execFileSync('git', ['commit', '-m', 'init'], { cwd: repoDir, stdio: 'ignore' })
@@ -52,6 +53,8 @@ describe('critic prompt, workspace evidence, and verdict parser', () => {
 
     writeFileSync(path.join(repoDir, 'app.ts'), 'export const value = 42\n', 'utf8')
     writeFileSync(path.join(repoDir, 'notes.md'), '# Findings\nVerified edge cases.\n', 'utf8')
+    writeFileSync(path.join(repoDir, 'new-module.ts'), 'export const created = true\n', 'utf8')
+    writeFileSync(path.join(repoDir, 'ignored.log'), 'should be excluded by gitignore\n', 'utf8')
     writeFileSync(path.join(repoDir, 'binary.bin'), Buffer.from([0x00, 0x01, 0x02]))
     mkdirSync(path.join(repoDir, 'subdir'))
 
@@ -62,8 +65,14 @@ describe('critic prompt, workspace evidence, and verdict parser', () => {
       artifacts: ['notes.md', 'binary.bin', 'subdir', 'missing.txt', '../escape.txt'],
     })
 
-    expect(evidence.statusSummary).toContain('app.ts')
+    // Line 1 of `git status --short` must preserve its leading space for unstaged edits.
+    expect(evidence.statusSummary?.split('\n')[0]).toBe(' M app.ts')
     expect(evidence.diff).toContain('+export const value = 42')
+    expect(evidence.untrackedFiles?.map((entry) => entry.path)).toContain('new-module.ts')
+    expect(evidence.untrackedFiles?.map((entry) => entry.path)).not.toContain('ignored.log')
+    const untrackedModule = evidence.untrackedFiles?.find((entry) => entry.path === 'new-module.ts')
+    expect(untrackedModule?.exists).toBe(true)
+    expect(untrackedModule?.preview).toContain('export const created = true')
     expect(evidence.artifacts).toHaveLength(5)
     expect(evidence.artifacts[0]).toMatchObject({
       path: 'notes.md',
@@ -90,6 +99,94 @@ describe('critic prompt, workspace evidence, and verdict parser', () => {
       exists: false,
       note: 'Skipped: path lies outside the isolated workspace and shared directory',
     })
+  })
+
+  it('blocks symlink escapes outside workspace/shared roots while permitting symlinks inside allowed roots and handles unborn repos', async () => {
+    const repoDir = makeTempDir('sprawl-critic-unborn-')
+    const sharedDir = makeTempDir('sprawl-critic-shared-')
+    const outsideDir = makeTempDir('sprawl-critic-outside-')
+
+    execFileSync('git', ['init', '-b', 'main'], { cwd: repoDir, stdio: 'ignore' })
+    writeFileSync(path.join(outsideDir, 'secret.txt'), 'TOP_SECRET_CREDENTIAL\n', 'utf8')
+    writeFileSync(path.join(sharedDir, 'shared-note.md'), 'Shared evidence OK\n', 'utf8')
+    writeFileSync(path.join(repoDir, 'fresh.ts'), 'export const unborn = 1\n', 'utf8')
+
+    symlinkSync(path.join(outsideDir, 'secret.txt'), path.join(repoDir, 'escape-link.txt'))
+    symlinkSync(path.join(sharedDir, 'shared-note.md'), path.join(repoDir, 'shared-link.md'))
+
+    const evidence = await collectWorkspaceEvidence({
+      mode: 'repo',
+      workspacePath: repoDir,
+      sharedDir,
+      artifacts: ['escape-link.txt', 'shared-link.md'],
+    })
+
+    expect(evidence.statusSummary).toContain('?? fresh.ts')
+    expect(evidence.artifacts[0]).toMatchObject({
+      path: 'escape-link.txt',
+      exists: false,
+      preview: null,
+      note: 'Skipped: path resolves outside the isolated workspace and shared directory',
+    })
+    expect(evidence.artifacts[1]).toMatchObject({
+      path: 'shared-link.md',
+      exists: true,
+    })
+    expect(evidence.artifacts[1]?.preview).toContain('Shared evidence OK')
+
+    // Untracked symlink escaping the repo must also be blocked (never leaking secret content).
+    const untrackedEscape = evidence.untrackedFiles?.find(
+      (entry) => entry.path === 'escape-link.txt',
+    )
+    expect(untrackedEscape).toMatchObject({
+      exists: false,
+      preview: null,
+    })
+    const untrackedFresh = evidence.untrackedFiles?.find((entry) => entry.path === 'fresh.ts')
+    expect(untrackedFresh?.preview).toContain('export const unborn = 1')
+
+    // Prompt renders untracked workspace files when there is no tracked diff yet.
+    const store = SprawlStore.open(path.join(makeTempDir('sprawl-critic-unborn-db-'), 'state.db'))
+    try {
+      const { run } = store.createRun({
+        id: 'run-unborn',
+        prompt: 'Create fresh module',
+        mode: 'repo',
+        rootPath: repoDir,
+        branchFactor: 2,
+        maxDepth: 1,
+        maxAgents: 4,
+        maxConcurrent: 2,
+      })
+      const worker = store.createAgent({
+        id: 'w1',
+        runId: run.id,
+        depth: 0,
+        hypothesis: 'H1',
+        angle: 'A1',
+        profileName: 'agy-high',
+        harness: 'agy',
+        workspacePath: repoDir,
+      })
+      const proposal = store.createProposal({
+        runId: run.id,
+        agentId: worker.id,
+        summary: 'Added fresh.ts',
+      })
+      const prompt = buildCriticUserPrompt({
+        run,
+        proposal,
+        proposingAgent: worker,
+        evidence,
+        deadEnds: [],
+      })
+      expect(prompt).toContain('## Untracked Workspace Files')
+      expect(prompt).toContain('export const unborn = 1')
+      expect(prompt).not.toContain('TOP_SECRET_CREDENTIAL')
+      expect(prompt).not.toContain('No git diff or declared artifact files were provided')
+    } finally {
+      store.close()
+    }
   })
 
   it('collects #dead-ends without mutating worker read watermarks and renders full critic prompt', () => {
@@ -212,6 +309,22 @@ describe('critic prompt, workspace evidence, and verdict parser', () => {
         verdict: 'rejected',
         critique: 'Missing retry backoff',
         issues: ['Missing retry backoff'],
+        strengths: [],
+        confidence: null,
+      },
+    })
+
+    // Unmatched double quotes in prose preceding raw JSON must not break extraction.
+    const withOddProseQuotes = parseCriticVerdict(
+      'Found syntax error: missing closing " on line 14 (e.g. echo "unterminated).\n' +
+        '{"verdict":"rejected","critique":"Parser crashes on unmatched \\" quote","issues":["Handle unterminated string literal"]}',
+    )
+    expect(withOddProseQuotes).toEqual({
+      ok: true,
+      value: {
+        verdict: 'rejected',
+        critique: 'Parser crashes on unmatched " quote',
+        issues: ['Handle unterminated string literal'],
         strengths: [],
         confidence: null,
       },

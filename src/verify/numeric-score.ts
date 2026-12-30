@@ -1,11 +1,8 @@
+import { isRecord } from '@/adapters/driver'
 import type { ProposalRecord, VerifyDirection } from '@/store/index'
 import type { LeaderboardEntry, NumericScoreParseResult, ParsedNumericScore } from '@/verify/types'
 
 const PLAIN_FINITE_NUMBER_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/
-
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
 
 export function extractLastNonEmptyLine(stdout: string): string | null {
   const lines = stdout.split(/\r?\n/)
@@ -66,7 +63,7 @@ export function parseNumericVerifierOutput(stdout: string): NumericScoreParseRes
       }
     }
 
-    if (!isPlainRecord(parsedJson)) {
+    if (!isRecord(parsedJson)) {
       return {
         ok: false,
         error:
@@ -85,7 +82,7 @@ export function parseNumericVerifierOutput(stdout: string): NumericScoreParseRes
     }
 
     const rawMetrics = parsedJson['metrics']
-    if (rawMetrics !== undefined && rawMetrics !== null && !isPlainRecord(rawMetrics)) {
+    if (rawMetrics !== undefined && rawMetrics !== null && !isRecord(rawMetrics)) {
       return {
         ok: false,
         error: 'Numeric verifier JSON "metrics" field must be an object when provided',

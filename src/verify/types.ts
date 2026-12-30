@@ -133,7 +133,8 @@ export interface RunObjectiveVerifierOptions {
 export type CriticProfileSelectionReason =
   | 'explicit_critic_profile'
   | 'different_harness'
-  | 'different_profile_or_model'
+  | 'different_model'
+  | 'different_profile'
   | 'fallback_same_profile'
 
 export interface CriticProfileSelection {
@@ -176,6 +177,7 @@ export interface WorkspaceEvidence {
   readonly diff: string | null
   readonly statusSummary: string | null
   readonly artifacts: readonly WorkspaceArtifactEvidence[]
+  readonly untrackedFiles?: readonly WorkspaceArtifactEvidence[]
 }
 
 export interface CriticEvaluationResult {

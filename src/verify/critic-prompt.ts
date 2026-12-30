@@ -1,5 +1,6 @@
-import { readFile, stat } from 'node:fs/promises'
+import { open, realpath, stat } from 'node:fs/promises'
 import path from 'node:path'
+import { isRecord } from '@/adapters/driver'
 import { spawnManagedProcess } from '@/adapters/process'
 import {
   DEFAULT_CHANNEL_NAMES,
@@ -20,11 +21,10 @@ import {
 } from '@/verify/types'
 
 const GIT_CAPTURE_TIMEOUT_MS = 10_000
+const MAX_GIT_CAPTURE_BYTES = 262_144
 const MAX_ARTIFACT_READ_BYTES = 65_536
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
+const DEFAULT_MAX_UNTRACKED_FILES = 20
+const DEFAULT_MAX_UNTRACKED_TOTAL_CHARS = 16_000
 
 function isPathInsideRoot(candidatePath: string, rootDir: string): boolean {
   const resolvedRoot = path.resolve(rootDir)
@@ -33,10 +33,30 @@ function isPathInsideRoot(candidatePath: string, rootDir: string): boolean {
   return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))
 }
 
+async function resolveRealRoot(rootDir: string): Promise<string | null> {
+  try {
+    return await realpath(rootDir)
+  } catch {
+    return null
+  }
+}
+
+interface RunGitReadonlyOptions {
+  readonly signal?: AbortSignal
+  readonly maxBytes?: number
+  readonly trimEnd?: boolean
+}
+
 async function runGitReadonly(
   workspacePath: string,
   args: readonly string[],
+  options: RunGitReadonlyOptions = {},
 ): Promise<string | null> {
+  if (options.signal?.aborted) {
+    return null
+  }
+
+  const maxBytes = options.maxBytes ?? MAX_GIT_CAPTURE_BYTES
   const managed = spawnManagedProcess({
     command: 'git',
     args,
@@ -50,25 +70,153 @@ async function runGitReadonly(
   })
 
   const stdoutChunks: Buffer[] = []
-  managed.child.stdout.on('data', (chunk: Buffer) => stdoutChunks.push(chunk))
+  let capturedBytes = 0
+  managed.child.stdout.on('data', (chunk: Buffer) => {
+    if (capturedBytes >= maxBytes) {
+      return
+    }
+    const remaining = maxBytes - capturedBytes
+    if (chunk.length <= remaining) {
+      stdoutChunks.push(chunk)
+      capturedBytes += chunk.length
+    } else {
+      stdoutChunks.push(chunk.subarray(0, remaining))
+      capturedBytes = maxBytes
+    }
+  })
+  // Drain stderr continuously so large git warnings/errors cannot stall the child pipe.
+  managed.child.stderr.resume()
   managed.child.stdin.end()
 
   let timedOut = false
+  let aborted = false
   const timer = setTimeout(() => {
     timedOut = true
     void managed.stop('SIGTERM', { graceMs: 500 })
   }, GIT_CAPTURE_TIMEOUT_MS)
   timer.unref()
 
+  const onAbort = (): void => {
+    aborted = true
+    void managed.stop('SIGTERM', { graceMs: 500 })
+  }
+  options.signal?.addEventListener('abort', onAbort, { once: true })
+
   try {
     const info = await managed.exited
-    if (timedOut || info.spawnError !== undefined || info.exitCode !== 0) {
+    if (timedOut || aborted || info.spawnError !== undefined || info.exitCode !== 0) {
       return null
     }
-    return Buffer.concat(stdoutChunks).toString('utf8').trim()
+    const decoded = Buffer.concat(stdoutChunks).toString('utf8')
+    return options.trimEnd === false ? decoded : decoded.trimEnd()
   } finally {
     clearTimeout(timer)
+    options.signal?.removeEventListener('abort', onAbort)
     await managed.stop('SIGTERM', { graceMs: 500 })
+  }
+}
+
+async function readContainedFileEvidence(params: {
+  readonly displayPath: string
+  readonly resolvedPath: string
+  readonly lexicalAllowedRoots: readonly string[]
+  readonly realAllowedRoots: readonly string[]
+  readonly maxChars: number
+  readonly missingNote: string
+}): Promise<WorkspaceArtifactEvidence> {
+  const {
+    displayPath,
+    resolvedPath,
+    lexicalAllowedRoots,
+    realAllowedRoots,
+    maxChars,
+    missingNote,
+  } = params
+
+  const insideLexical = lexicalAllowedRoots.some((root) => isPathInsideRoot(resolvedPath, root))
+  if (!insideLexical) {
+    return {
+      path: displayPath,
+      exists: false,
+      preview: null,
+      note: 'Skipped: path lies outside the isolated workspace and shared directory',
+    }
+  }
+
+  let realCandidate: string
+  try {
+    realCandidate = await realpath(resolvedPath)
+  } catch {
+    return {
+      path: displayPath,
+      exists: false,
+      preview: null,
+      note: missingNote,
+    }
+  }
+
+  const insideReal = realAllowedRoots.some((root) => isPathInsideRoot(realCandidate, root))
+  if (!insideReal) {
+    return {
+      path: displayPath,
+      exists: false,
+      preview: null,
+      note: 'Skipped: path resolves outside the isolated workspace and shared directory',
+    }
+  }
+
+  try {
+    const info = await stat(realCandidate)
+    if (!info.isFile()) {
+      return {
+        path: displayPath,
+        exists: true,
+        preview: null,
+        note: info.isDirectory() ? 'Directory artifact' : 'Non-regular file artifact',
+      }
+    }
+
+    const bytesToRead = Math.min(info.size, MAX_ARTIFACT_READ_BYTES)
+    const buffer = Buffer.alloc(bytesToRead)
+    let bytesRead = 0
+    if (bytesToRead > 0) {
+      const handle = await open(realCandidate, 'r')
+      try {
+        const result = await handle.read(buffer, 0, bytesToRead, 0)
+        bytesRead = result.bytesRead
+      } finally {
+        await handle.close()
+      }
+    }
+
+    const slice = bytesRead < buffer.length ? buffer.subarray(0, bytesRead) : buffer
+    if (slice.includes(0)) {
+      return {
+        path: displayPath,
+        exists: true,
+        preview: null,
+        note: `Binary file (${String(info.size)} bytes)`,
+      }
+    }
+
+    const text = slice.toString('utf8')
+    return {
+      path: displayPath,
+      exists: true,
+      preview: truncateText(text, maxChars),
+      ...(info.size > MAX_ARTIFACT_READ_BYTES
+        ? {
+            note: `Previewed first ${String(MAX_ARTIFACT_READ_BYTES)} of ${String(info.size)} bytes`,
+          }
+        : {}),
+    }
+  } catch {
+    return {
+      path: displayPath,
+      exists: false,
+      preview: null,
+      note: missingNote,
+    }
   }
 }
 
@@ -81,16 +229,47 @@ export interface CollectWorkspaceEvidenceOptions {
   readonly diffOverride?: string | null
   readonly maxDiffChars?: number
   readonly maxArtifactChars?: number
+  readonly maxUntrackedFiles?: number
+  readonly maxUntrackedTotalChars?: number
+  readonly signal?: AbortSignal
 }
 
 export async function collectWorkspaceEvidence(
   options: CollectWorkspaceEvidenceOptions,
 ): Promise<WorkspaceEvidence> {
+  if (options.signal?.aborted) {
+    return { diff: null, statusSummary: null, artifacts: [], untrackedFiles: [] }
+  }
+
   const maxDiffChars = options.maxDiffChars ?? DEFAULT_CRITIC_DIFF_MAX_CHARS
   const maxArtifactChars = options.maxArtifactChars ?? DEFAULT_CRITIC_ARTIFACT_MAX_CHARS
+  const maxUntrackedFiles = options.maxUntrackedFiles ?? DEFAULT_MAX_UNTRACKED_FILES
+  const maxUntrackedTotalChars = options.maxUntrackedTotalChars ?? DEFAULT_MAX_UNTRACKED_TOTAL_CHARS
+
+  const lexicalAllowedRoots = [options.workspacePath]
+  if (options.sharedDir !== undefined && options.sharedDir.length > 0) {
+    lexicalAllowedRoots.push(options.sharedDir)
+  }
+
+  const workspaceRealRoot = await resolveRealRoot(options.workspacePath)
+  const sharedRealRoot =
+    options.sharedDir !== undefined && options.sharedDir.length > 0
+      ? await resolveRealRoot(options.sharedDir)
+      : null
+  const realAllowedRoots: string[] = []
+  if (workspaceRealRoot !== null) {
+    realAllowedRoots.push(workspaceRealRoot)
+  }
+  if (sharedRealRoot !== null) {
+    realAllowedRoots.push(sharedRealRoot)
+  }
 
   let diff: string | null = null
   let statusSummary: string | null = null
+  const untrackedFiles: WorkspaceArtifactEvidence[] = []
+
+  const gitOptions: RunGitReadonlyOptions =
+    options.signal !== undefined ? { signal: options.signal } : {}
 
   if (options.diffOverride !== undefined) {
     diff =
@@ -98,91 +277,115 @@ export async function collectWorkspaceEvidence(
         ? truncateText(options.diffOverride, maxDiffChars)
         : null
   } else if (options.mode === 'repo') {
-    const status = await runGitReadonly(options.workspacePath, ['status', '--short'])
-    statusSummary = status !== null && status.length > 0 ? truncateText(status, 4_000) : null
+    const status = await runGitReadonly(options.workspacePath, ['status', '--short'], gitOptions)
+    statusSummary = status !== null && status.trim().length > 0 ? truncateText(status, 4_000) : null
 
-    const diffArgs =
-      options.baseCommit !== undefined &&
-      options.baseCommit !== null &&
-      options.baseCommit.length > 0
-        ? ['diff', '--stat', '--patch', options.baseCommit]
-        : ['diff', '--stat', '--patch', 'HEAD']
-    const rawDiff = await runGitReadonly(options.workspacePath, diffArgs)
-    if (rawDiff !== null && rawDiff.length > 0) {
-      diff = truncateText(rawDiff, maxDiffChars)
+    if (!options.signal?.aborted) {
+      let rawDiff: string | null
+      if (
+        options.baseCommit !== undefined &&
+        options.baseCommit !== null &&
+        options.baseCommit.length > 0
+      ) {
+        rawDiff = await runGitReadonly(
+          options.workspacePath,
+          ['diff', '--stat', '--patch', options.baseCommit],
+          gitOptions,
+        )
+      } else {
+        rawDiff = await runGitReadonly(
+          options.workspacePath,
+          ['diff', '--stat', '--patch', 'HEAD'],
+          gitOptions,
+        )
+        if (rawDiff === null && !options.signal?.aborted) {
+          // Handle unborn repositories (no HEAD commit yet) by inspecting staged changes.
+          rawDiff = await runGitReadonly(
+            options.workspacePath,
+            ['diff', '--stat', '--patch', '--cached'],
+            gitOptions,
+          )
+        }
+      }
+      if (rawDiff !== null && rawDiff.trim().length > 0) {
+        diff = truncateText(rawDiff, maxDiffChars)
+      }
     }
-  }
 
-  const allowedRoots = [options.workspacePath]
-  if (options.sharedDir !== undefined && options.sharedDir.length > 0) {
-    allowedRoots.push(options.sharedDir)
+    if (!options.signal?.aborted) {
+      const rawUntracked = await runGitReadonly(
+        options.workspacePath,
+        ['ls-files', '--others', '--exclude-standard', '-z'],
+        { ...gitOptions, trimEnd: false },
+      )
+      if (rawUntracked !== null && rawUntracked.length > 0) {
+        const paths = rawUntracked.split('\0').filter((entry) => entry.length > 0)
+        const capped = paths.slice(0, Math.max(0, maxUntrackedFiles))
+        let remainingChars = Math.max(0, maxUntrackedTotalChars)
+        const repoRealRoots = workspaceRealRoot !== null ? [workspaceRealRoot] : []
+
+        for (const relPath of capped) {
+          if (options.signal?.aborted) {
+            break
+          }
+          const resolvedPath = path.resolve(options.workspacePath, relPath)
+          if (remainingChars <= 0) {
+            untrackedFiles.push({
+              path: relPath,
+              exists: true,
+              preview: null,
+              note: 'Untracked file omitted from preview (evidence budget reached)',
+            })
+            continue
+          }
+          const entry = await readContainedFileEvidence({
+            displayPath: relPath,
+            resolvedPath,
+            lexicalAllowedRoots: [options.workspacePath],
+            realAllowedRoots: repoRealRoots,
+            maxChars: Math.min(maxArtifactChars, remainingChars),
+            missingNote: 'Untracked file is no longer present in workspace',
+          })
+          if (entry.preview !== null) {
+            remainingChars = Math.max(0, remainingChars - entry.preview.length)
+          }
+          untrackedFiles.push(entry)
+        }
+
+        const omittedCount = paths.length - capped.length
+        if (omittedCount > 0) {
+          untrackedFiles.push({
+            path: `(${String(omittedCount)} additional untracked file${omittedCount === 1 ? '' : 's'})`,
+            exists: true,
+            preview: null,
+            note: 'Untracked file list truncated',
+          })
+        }
+      }
+    }
   }
 
   const artifacts: WorkspaceArtifactEvidence[] = []
   for (const declared of options.artifacts) {
-    const resolved = path.isAbsolute(declared)
+    if (options.signal?.aborted) {
+      break
+    }
+    const resolvedPath = path.isAbsolute(declared)
       ? path.resolve(declared)
       : path.resolve(options.workspacePath, declared)
-
-    const insideAllowed = allowedRoots.some((root) => isPathInsideRoot(resolved, root))
-    if (!insideAllowed) {
-      artifacts.push({
-        path: declared,
-        exists: false,
-        preview: null,
-        note: 'Skipped: path lies outside the isolated workspace and shared directory',
-      })
-      continue
-    }
-
-    try {
-      const info = await stat(resolved)
-      if (!info.isFile()) {
-        artifacts.push({
-          path: declared,
-          exists: true,
-          preview: null,
-          note: info.isDirectory() ? 'Directory artifact' : 'Non-regular file artifact',
-        })
-        continue
-      }
-
-      const raw = await readFile(resolved)
-      const slice =
-        raw.length > MAX_ARTIFACT_READ_BYTES ? raw.subarray(0, MAX_ARTIFACT_READ_BYTES) : raw
-      const isBinary = slice.includes(0)
-      if (isBinary) {
-        artifacts.push({
-          path: declared,
-          exists: true,
-          preview: null,
-          note: `Binary file (${String(info.size)} bytes)`,
-        })
-        continue
-      }
-
-      const text = slice.toString('utf8')
-      artifacts.push({
-        path: declared,
-        exists: true,
-        preview: truncateText(text, maxArtifactChars),
-        ...(raw.length > MAX_ARTIFACT_READ_BYTES
-          ? {
-              note: `Previewed first ${String(MAX_ARTIFACT_READ_BYTES)} of ${String(info.size)} bytes`,
-            }
-          : {}),
-      })
-    } catch {
-      artifacts.push({
-        path: declared,
-        exists: false,
-        preview: null,
-        note: 'Declared artifact file does not exist in workspace',
-      })
-    }
+    artifacts.push(
+      await readContainedFileEvidence({
+        displayPath: declared,
+        resolvedPath,
+        lexicalAllowedRoots,
+        realAllowedRoots,
+        maxChars: maxArtifactChars,
+        missingNote: 'Declared artifact file does not exist in workspace',
+      }),
+    )
   }
 
-  return { diff, statusSummary, artifacts }
+  return { diff, statusSummary, artifacts, untrackedFiles }
 }
 
 export function collectDeadEndMessages(
@@ -197,7 +400,7 @@ export function collectDeadEndMessages(
 
   const rows = store.db
     .prepare(
-      `SELECT sender_label, body, created_at
+      `SELECT sender_label, body
        FROM messages
        WHERE run_id = ? AND channel_id = ?
        ORDER BY id DESC
@@ -247,6 +450,17 @@ export interface CriticPromptContext {
   readonly deadEnds: readonly string[]
 }
 
+function formatEvidenceEntry(prefix: string, entry: WorkspaceArtifactEvidence): string {
+  const header = `### ${prefix}: ${entry.path}${entry.note ? ` (${entry.note})` : ''}`
+  if (!entry.exists) {
+    return `${header}\n_Missing from workspace._`
+  }
+  if (entry.preview === null) {
+    return header
+  }
+  return `${header}\n\`\`\`text\n${entry.preview}\n\`\`\``
+}
+
 export function buildCriticUserPrompt(context: CriticPromptContext): string {
   const sections: string[] = []
 
@@ -275,18 +489,26 @@ export function buildCriticUserPrompt(context: CriticPromptContext): string {
   }
 
   if (context.evidence.artifacts.length > 0) {
-    const artifactBlocks = context.evidence.artifacts.map((artifact) => {
-      const header = `### Artifact: ${artifact.path}${artifact.note ? ` (${artifact.note})` : ''}`
-      if (!artifact.exists) {
-        return `${header}\n_Missing from workspace._`
-      }
-      if (artifact.preview === null) {
-        return header
-      }
-      return `${header}\n\`\`\`text\n${artifact.preview}\n\`\`\``
-    })
+    const artifactBlocks = context.evidence.artifacts.map((artifact) =>
+      formatEvidenceEntry('Artifact', artifact),
+    )
     sections.push('## Declared Artifacts\n' + artifactBlocks.join('\n\n'))
-  } else if (context.evidence.diff === null) {
+  }
+
+  const declaredArtifactPaths = new Set(context.evidence.artifacts.map((artifact) => artifact.path))
+  const extraUntracked = (context.evidence.untrackedFiles ?? []).filter(
+    (entry) => !declaredArtifactPaths.has(entry.path),
+  )
+  if (extraUntracked.length > 0) {
+    const untrackedBlocks = extraUntracked.map((entry) => formatEvidenceEntry('Untracked', entry))
+    sections.push('## Untracked Workspace Files\n' + untrackedBlocks.join('\n\n'))
+  }
+
+  if (
+    context.evidence.diff === null &&
+    context.evidence.artifacts.length === 0 &&
+    (context.evidence.untrackedFiles ?? []).length === 0
+  ) {
     sections.push(
       '## Workspace Evidence\nNo git diff or declared artifact files were provided. Inspect the workspace directly if tools are available, or challenge unverified claims.',
     )
@@ -398,6 +620,16 @@ function extractBalancedJsonObjects(text: string): string[] {
 
   for (let i = 0; i < text.length; i += 1) {
     const ch = text[i]
+    if (depth === 0) {
+      if (ch === '{') {
+        start = i
+        depth = 1
+        inString = false
+        escaped = false
+      }
+      continue
+    }
+
     if (inString) {
       if (escaped) {
         escaped = false
@@ -414,22 +646,41 @@ function extractBalancedJsonObjects(text: string): string[] {
       continue
     }
     if (ch === '{') {
-      if (depth === 0) {
-        start = i
-      }
       depth += 1
     } else if (ch === '}') {
-      if (depth > 0) {
-        depth -= 1
-        if (depth === 0 && start !== -1) {
-          results.push(text.slice(start, i + 1))
-          start = -1
-        }
+      depth -= 1
+      if (depth === 0 && start !== -1) {
+        results.push(text.slice(start, i + 1))
+        start = -1
       }
     }
   }
 
   return results
+}
+
+function tryParseVerdictCandidates(
+  candidates: readonly string[],
+  previousError: string | null,
+): { readonly parsed: CriticVerdictParseResult | null; readonly lastError: string | null } {
+  let lastError = previousError
+  for (let i = candidates.length - 1; i >= 0; i -= 1) {
+    const candidate = candidates[i]
+    if (candidate === undefined) {
+      continue
+    }
+    try {
+      const parsed: unknown = JSON.parse(candidate)
+      const validated = validateVerdictCandidate(parsed)
+      if (validated.ok) {
+        return { parsed: validated, lastError }
+      }
+      lastError = validated.error
+    } catch (error) {
+      lastError = error instanceof Error ? error.message : String(error)
+    }
+  }
+  return { parsed: null, lastError }
 }
 
 export function parseCriticVerdict(rawText: string): CriticVerdictParseResult {
@@ -440,14 +691,9 @@ export function parseCriticVerdict(rawText: string): CriticVerdictParseResult {
 
   // 1. Try direct JSON response first.
   if (trimmed.startsWith('{')) {
-    try {
-      const parsed: unknown = JSON.parse(trimmed)
-      const validated = validateVerdictCandidate(parsed)
-      if (validated.ok) {
-        return validated
-      }
-    } catch {
-      // Fall through to fenced and balanced extraction.
+    const direct = tryParseVerdictCandidates([trimmed], null)
+    if (direct.parsed !== null) {
+      return direct.parsed
     }
   }
 
@@ -463,48 +709,23 @@ export function parseCriticVerdict(rawText: string): CriticVerdictParseResult {
     match = fenceRegex.exec(trimmed)
   }
 
-  let lastError: string | null = null
-  for (let i = fencedBlocks.length - 1; i >= 0; i -= 1) {
-    const block = fencedBlocks[i]
-    if (block === undefined) {
-      continue
-    }
-    try {
-      const parsed: unknown = JSON.parse(block)
-      const validated = validateVerdictCandidate(parsed)
-      if (validated.ok) {
-        return validated
-      }
-      lastError = validated.error
-    } catch (error) {
-      lastError = error instanceof Error ? error.message : String(error)
-    }
+  const fromFences = tryParseVerdictCandidates(fencedBlocks, null)
+  if (fromFences.parsed !== null) {
+    return fromFences.parsed
   }
 
   // 3. Scan balanced JSON objects in the response from last to first.
   const objects = extractBalancedJsonObjects(trimmed)
-  for (let i = objects.length - 1; i >= 0; i -= 1) {
-    const candidate = objects[i]
-    if (candidate === undefined) {
-      continue
-    }
-    try {
-      const parsed: unknown = JSON.parse(candidate)
-      const validated = validateVerdictCandidate(parsed)
-      if (validated.ok) {
-        return validated
-      }
-      lastError = validated.error
-    } catch (error) {
-      lastError = error instanceof Error ? error.message : String(error)
-    }
+  const fromBalanced = tryParseVerdictCandidates(objects, fromFences.lastError)
+  if (fromBalanced.parsed !== null) {
+    return fromBalanced.parsed
   }
 
   return {
     ok: false,
     error:
-      lastError !== null
-        ? `Critic response did not contain a valid verdict JSON object: ${lastError}`
+      fromBalanced.lastError !== null
+        ? `Critic response did not contain a valid verdict JSON object: ${fromBalanced.lastError}`
         : 'Critic response did not contain a valid verdict JSON object',
   }
 }

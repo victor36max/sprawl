@@ -10,6 +10,18 @@ const AGY_HIGH: HarnessProfile = {
   effort: 'high',
 }
 
+const AGY_ALIAS: HarnessProfile = {
+  name: 'agy-alias',
+  harness: 'agy',
+  model: 'gemini-3-pro',
+  effort: 'low',
+}
+
+const AGY_DEFAULT_MODEL: HarnessProfile = {
+  name: 'agy-default',
+  harness: 'agy',
+}
+
 const AGY_ALT: HarnessProfile = {
   name: 'agy-alt',
   harness: 'agy',
@@ -53,17 +65,44 @@ describe('selectCriticProfile', () => {
     expect(nextAttempt.diversified).toBe(true)
   })
 
-  it('diversifies by profile/model when only one harness kind is available', () => {
+  it('prioritizes different model over same-model profile aliases within a single harness', () => {
     const selection = selectCriticProfile({
-      pool: [AGY_HIGH, AGY_ALT],
+      pool: [AGY_HIGH, AGY_ALIAS, AGY_ALT],
       proposingAgent: { profileName: 'agy-high', harness: 'agy', model: 'gemini-3-pro' },
       availableHarnesses: new Set<HarnessKind>(['agy']),
+      attemptIndex: 0,
     })
 
     expect(selection).toEqual({
       profile: AGY_ALT,
       diversified: true,
-      reason: 'different_profile_or_model',
+      reason: 'different_model',
+    })
+
+    // Falls back to harness-default (unset model) over a same-model alias when no explicit alt model exists.
+    const defaultModelSelection = selectCriticProfile({
+      pool: [AGY_HIGH, AGY_ALIAS, AGY_DEFAULT_MODEL],
+      proposingAgent: { profileName: 'agy-high', harness: 'agy', model: 'gemini-3-pro' },
+      availableHarnesses: new Set<HarnessKind>(['agy']),
+      attemptIndex: 0,
+    })
+    expect(defaultModelSelection).toEqual({
+      profile: AGY_DEFAULT_MODEL,
+      diversified: true,
+      reason: 'different_model',
+    })
+
+    // Uses different profile name only when all profiles share both harness and model.
+    const sameModelAliasSelection = selectCriticProfile({
+      pool: [AGY_HIGH, AGY_ALIAS],
+      proposingAgent: { profileName: 'agy-high', harness: 'agy', model: 'gemini-3-pro' },
+      availableHarnesses: new Set<HarnessKind>(['agy']),
+      attemptIndex: 0,
+    })
+    expect(sameModelAliasSelection).toEqual({
+      profile: AGY_ALIAS,
+      diversified: true,
+      reason: 'different_profile',
     })
   })
 

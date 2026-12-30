@@ -5,12 +5,6 @@ import {
   type AgentStartOptions,
   type AgentTurnEvent,
 } from '@/adapters/driver'
-import {
-  appendEvent,
-  recordProposalCriticVerdict,
-  recordProposalHumanDecision,
-  transitionAgentStatus,
-} from '@/store/index'
 import { selectCriticProfile } from '@/verify/critic-profile'
 import {
   buildCriticFormatRepairPrompt,
@@ -28,6 +22,7 @@ import {
   DEFAULT_CRITIC_TIMEOUT_MS,
   VerifyConfigError,
   type CriticEvaluationResult,
+  type CriticProfileSelection,
   type CriticVerdictOutcome,
   type ParsedCriticVerdict,
   type RunAdversarialCriticOptions,
@@ -50,6 +45,17 @@ async function consumeCriticSession(params: {
   readonly signal?: AbortSignal
 }): Promise<SessionConsumptionOutcome> {
   const { session, criticAgentId, store, timeoutMs, maxFormatRetries, signal } = params
+
+  if (signal?.aborted) {
+    await session.stop('SIGTERM').catch(() => {})
+    return {
+      parsedVerdict: null,
+      rawResponse: '',
+      timedOut: false,
+      aborted: true,
+      error: 'Critic evaluation was cancelled',
+    }
+  }
 
   let timedOut = false
   let aborted = false
@@ -140,8 +146,9 @@ async function consumeCriticSession(params: {
 
       if (event.type === 'turn_complete') {
         store.recordAgentUsage(criticAgentId, { turns: 1 })
-        lastTurnText = turnBuffer.trim().length > 0 ? turnBuffer : lastTurnText
-        const parsed = parseCriticVerdict(turnBuffer)
+        const turnText = turnBuffer.trim().length > 0 ? turnBuffer : (event.text ?? '')
+        lastTurnText = turnText.trim().length > 0 ? turnText : lastTurnText
+        const parsed = parseCriticVerdict(turnText)
         if (parsed.ok) {
           parsedVerdict = parsed.value
           break
@@ -227,6 +234,71 @@ async function consumeCriticSession(params: {
   }
 }
 
+function persistCriticFailure(params: {
+  readonly store: RunAdversarialCriticOptions['store']
+  readonly runId: string
+  readonly proposalId: string
+  readonly proposingAgentId: string
+  readonly criticAgentId: string
+  readonly selection: CriticProfileSelection
+  readonly outcome: Exclude<CriticVerdictOutcome, 'approved' | 'rejected'>
+  readonly terminalAgentStatus: 'cancelled' | 'failed'
+  readonly persistedFeedback: string
+  readonly resultFeedback: string | null
+  readonly errorDetail: string
+  readonly rawResponse: string
+  readonly durationMs: number
+  readonly includeErrorInEvent?: boolean
+}): CriticEvaluationResult {
+  const persisted = params.store.transaction(() => {
+    const updatedCritic = params.store.transitionAgentStatus(
+      params.criticAgentId,
+      params.terminalAgentStatus,
+    )
+    const updatedProposal = params.store.recordProposalCriticVerdict(params.proposalId, {
+      criticAgentId: params.criticAgentId,
+      verdict: 'pending',
+      feedback: params.persistedFeedback,
+    })
+    params.store.appendEvent({
+      runId: params.runId,
+      agentId: params.criticAgentId,
+      kind: 'proposal_evaluated',
+      payload: {
+        proposalId: params.proposalId,
+        proposingAgentId: params.proposingAgentId,
+        mode: 'critic',
+        outcome: params.outcome,
+        criticAgentId: params.criticAgentId,
+        profileName: params.selection.profile.name,
+        harness: params.selection.profile.harness,
+        diversified: params.selection.diversified,
+        ...(params.includeErrorInEvent ? { error: params.errorDetail } : {}),
+        durationMs: params.durationMs,
+      },
+    })
+    return { updatedCritic, updatedProposal }
+  })
+
+  return {
+    outcome: params.outcome,
+    verdict: 'pending',
+    proposal: persisted.updatedProposal,
+    criticAgent: persisted.updatedCritic,
+    selectedProfile: params.selection.profile,
+    diversified: params.selection.diversified,
+    selectionReason: params.selection.reason,
+    parsedVerdict: null,
+    feedback: params.resultFeedback,
+    rawResponse: params.rawResponse,
+    advanceToHumanGate: false,
+    wakeProposer: false,
+    proposerFeedback: null,
+    error: params.errorDetail,
+    durationMs: params.durationMs,
+  }
+}
+
 export async function runAdversarialCritic(
   options: RunAdversarialCriticOptions,
 ): Promise<CriticEvaluationResult> {
@@ -297,53 +369,26 @@ export async function runAdversarialCritic(
   })
 
   if (options.signal?.aborted) {
-    const cancelledState = store.transaction(() => {
-      const updatedCritic = transitionAgentStatus(store.db, createdCritic.id, 'cancelled')
-      const updatedProposal = recordProposalCriticVerdict(store.db, proposal.id, {
-        criticAgentId: createdCritic.id,
-        verdict: 'pending',
-        feedback: 'Critic evaluation cancelled before start',
-      })
-      appendEvent(store.db, {
-        runId,
-        agentId: createdCritic.id,
-        kind: 'proposal_evaluated',
-        payload: {
-          proposalId: proposal.id,
-          proposingAgentId: proposingAgent.id,
-          mode: 'critic',
-          outcome: 'cancelled',
-          criticAgentId: createdCritic.id,
-          profileName: selection.profile.name,
-          diversified: selection.diversified,
-          durationMs: Date.now() - startedAt,
-        },
-      })
-      return { updatedCritic, updatedProposal }
-    })
-
-    return {
+    return persistCriticFailure({
+      store,
+      runId,
+      proposalId: proposal.id,
+      proposingAgentId: proposingAgent.id,
+      criticAgentId: createdCritic.id,
+      selection,
       outcome: 'cancelled',
-      verdict: 'pending',
-      proposal: cancelledState.updatedProposal,
-      criticAgent: cancelledState.updatedCritic,
-      selectedProfile: selection.profile,
-      diversified: selection.diversified,
-      selectionReason: selection.reason,
-      parsedVerdict: null,
-      feedback: null,
+      terminalAgentStatus: 'cancelled',
+      persistedFeedback: 'Critic evaluation cancelled before start',
+      resultFeedback: null,
+      errorDetail: 'Critic evaluation was cancelled',
       rawResponse: '',
-      advanceToHumanGate: false,
-      wakeProposer: false,
-      proposerFeedback: null,
-      error: 'Critic evaluation was cancelled',
       durationMs: Date.now() - startedAt,
-    }
+    })
   }
 
   store.transaction(() => {
-    transitionAgentStatus(store.db, createdCritic.id, 'running')
-    recordProposalCriticVerdict(store.db, proposal.id, {
+    store.transitionAgentStatus(createdCritic.id, 'running')
+    store.recordProposalCriticVerdict(proposal.id, {
       criticAgentId: createdCritic.id,
       verdict: 'pending',
     })
@@ -356,7 +401,26 @@ export async function runAdversarialCritic(
     ...(sharedDir !== undefined ? { sharedDir } : {}),
     artifacts: proposal.artifacts,
     ...(options.diff !== undefined ? { diffOverride: options.diff } : {}),
+    ...(options.signal !== undefined ? { signal: options.signal } : {}),
   })
+
+  if (options.signal?.aborted) {
+    return persistCriticFailure({
+      store,
+      runId,
+      proposalId: proposal.id,
+      proposingAgentId: proposingAgent.id,
+      criticAgentId: createdCritic.id,
+      selection,
+      outcome: 'cancelled',
+      terminalAgentStatus: 'cancelled',
+      persistedFeedback: 'Critic evaluation cancelled before driver start',
+      resultFeedback: null,
+      errorDetail: 'Critic evaluation was cancelled',
+      rawResponse: '',
+      durationMs: Date.now() - startedAt,
+    })
+  }
 
   const deadEnds =
     options.deadEnds !== undefined ? options.deadEnds : collectDeadEndMessages(store, runId)
@@ -392,50 +456,40 @@ export async function runAdversarialCritic(
   try {
     session = await driver.start(startOptions, selection.profile)
   } catch (error) {
-    const message = `Failed to start Adversarial Critic driver "${selection.profile.harness}": ${formatErrorMessage(error)}`
-    const failedState = store.transaction(() => {
-      const updatedCritic = transitionAgentStatus(store.db, createdCritic.id, 'failed')
-      const updatedProposal = recordProposalCriticVerdict(store.db, proposal.id, {
-        criticAgentId: createdCritic.id,
-        verdict: 'pending',
-        feedback: message,
-      })
-      appendEvent(store.db, {
+    if (options.signal?.aborted) {
+      return persistCriticFailure({
+        store,
         runId,
-        agentId: createdCritic.id,
-        kind: 'proposal_evaluated',
-        payload: {
-          proposalId: proposal.id,
-          proposingAgentId: proposingAgent.id,
-          mode: 'critic',
-          outcome: 'error',
-          criticAgentId: createdCritic.id,
-          profileName: selection.profile.name,
-          diversified: selection.diversified,
-          error: message,
-          durationMs: Date.now() - startedAt,
-        },
+        proposalId: proposal.id,
+        proposingAgentId: proposingAgent.id,
+        criticAgentId: createdCritic.id,
+        selection,
+        outcome: 'cancelled',
+        terminalAgentStatus: 'cancelled',
+        persistedFeedback: 'Critic evaluation cancelled during driver start',
+        resultFeedback: null,
+        errorDetail: 'Critic evaluation was cancelled',
+        rawResponse: '',
+        durationMs: Date.now() - startedAt,
       })
-      return { updatedCritic, updatedProposal }
-    })
-
-    return {
-      outcome: 'error',
-      verdict: 'pending',
-      proposal: failedState.updatedProposal,
-      criticAgent: failedState.updatedCritic,
-      selectedProfile: selection.profile,
-      diversified: selection.diversified,
-      selectionReason: selection.reason,
-      parsedVerdict: null,
-      feedback: message,
-      rawResponse: '',
-      advanceToHumanGate: false,
-      wakeProposer: false,
-      proposerFeedback: null,
-      error: message,
-      durationMs: Date.now() - startedAt,
     }
+    const message = `Failed to start Adversarial Critic driver "${selection.profile.harness}": ${formatErrorMessage(error)}`
+    return persistCriticFailure({
+      store,
+      runId,
+      proposalId: proposal.id,
+      proposingAgentId: proposingAgent.id,
+      criticAgentId: createdCritic.id,
+      selection,
+      outcome: 'error',
+      terminalAgentStatus: 'failed',
+      persistedFeedback: message,
+      resultFeedback: message,
+      errorDetail: message,
+      rawResponse: '',
+      durationMs: Date.now() - startedAt,
+      includeErrorInEvent: true,
+    })
   }
 
   const consumption = await consumeCriticSession({
@@ -455,16 +509,16 @@ export async function runAdversarialCritic(
     const approved = parsedVerdict.verdict === 'approved'
 
     const persisted = store.transaction(() => {
-      const updatedCritic = transitionAgentStatus(store.db, createdCritic.id, 'completed')
-      let updatedProposal = recordProposalCriticVerdict(store.db, proposal.id, {
+      const updatedCritic = store.transitionAgentStatus(createdCritic.id, 'completed')
+      let updatedProposal = store.recordProposalCriticVerdict(proposal.id, {
         criticAgentId: createdCritic.id,
         verdict: parsedVerdict.verdict,
         feedback,
       })
       if (approved) {
-        updatedProposal = recordProposalHumanDecision(store.db, proposal.id, 'pending')
+        updatedProposal = store.recordProposalHumanDecision(proposal.id, 'pending')
       }
-      appendEvent(store.db, {
+      store.appendEvent({
         runId,
         agentId: createdCritic.id,
         kind: 'proposal_evaluated',
@@ -524,7 +578,7 @@ export async function runAdversarialCritic(
     return result
   }
 
-  const outcome: CriticVerdictOutcome = consumption.aborted
+  const outcome: Exclude<CriticVerdictOutcome, 'approved' | 'rejected'> = consumption.aborted
     ? 'cancelled'
     : consumption.timedOut
       ? 'timed_out'
@@ -532,48 +586,20 @@ export async function runAdversarialCritic(
   const terminalAgentStatus = consumption.aborted ? 'cancelled' : 'failed'
   const errorDetail = consumption.error ?? 'Adversarial Critic evaluation failed'
 
-  const persisted = store.transaction(() => {
-    const updatedCritic = transitionAgentStatus(store.db, createdCritic.id, terminalAgentStatus)
-    const updatedProposal = recordProposalCriticVerdict(store.db, proposal.id, {
-      criticAgentId: createdCritic.id,
-      verdict: 'pending',
-      feedback: errorDetail,
-    })
-    appendEvent(store.db, {
-      runId,
-      agentId: createdCritic.id,
-      kind: 'proposal_evaluated',
-      payload: {
-        proposalId: proposal.id,
-        proposingAgentId: proposingAgent.id,
-        mode: 'critic',
-        outcome,
-        criticAgentId: createdCritic.id,
-        profileName: selection.profile.name,
-        harness: selection.profile.harness,
-        diversified: selection.diversified,
-        error: errorDetail,
-        durationMs,
-      },
-    })
-    return { updatedCritic, updatedProposal }
-  })
-
-  return {
+  return persistCriticFailure({
+    store,
+    runId,
+    proposalId: proposal.id,
+    proposingAgentId: proposingAgent.id,
+    criticAgentId: createdCritic.id,
+    selection,
     outcome,
-    verdict: 'pending',
-    proposal: persisted.updatedProposal,
-    criticAgent: persisted.updatedCritic,
-    selectedProfile: selection.profile,
-    diversified: selection.diversified,
-    selectionReason: selection.reason,
-    parsedVerdict: null,
-    feedback: errorDetail,
+    terminalAgentStatus,
+    persistedFeedback: errorDetail,
+    resultFeedback: errorDetail,
+    errorDetail,
     rawResponse: consumption.rawResponse,
-    advanceToHumanGate: false,
-    wakeProposer: false,
-    proposerFeedback: null,
-    error: errorDetail,
     durationMs,
-  }
+    includeErrorInEvent: true,
+  })
 }
