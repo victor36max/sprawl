@@ -186,6 +186,8 @@ function createScriptedDrivers(params: {
         bumpActive()
         try {
           await script.onStart(ctx)
+        } catch {
+          // Expected when MCP server closes mid-call during run teardown / instant-win cancellation.
         } finally {
           dropActive()
         }
@@ -202,9 +204,13 @@ function createScriptedDrivers(params: {
           receivedTurns.push(message)
           const turnIdx = receivedTurns.length
           bumpActive()
-          void Promise.resolve(script.onTurn?.(ctx, message, turnIdx)).finally(() => {
-            dropActive()
-          })
+          void Promise.resolve(script.onTurn?.(ctx, message, turnIdx))
+            .catch(() => {
+              // Expected when MCP server closes mid-call during run teardown.
+            })
+            .finally(() => {
+              dropActive()
+            })
         },
         events: () => queue,
         async stop() {
@@ -2326,35 +2332,47 @@ describe('SwarmOrchestrator stateful lifecycle tests', () => {
           }
           // Fresh restarted session after warm sendTurn() failed: hold slot for 60ms then solve
           void (async () => {
-            await new Promise((r) => setTimeout(r, 60))
-            writeFileSync(join(options.workspacePath, 'mc1.ok'), 'ok\n', 'utf8')
-            await mcp('propose_solution', { summary: 'Solved after dead warm restart' })
-            endTurn()
-            queue.push({ type: 'turn_complete' })
+            try {
+              await new Promise((r) => setTimeout(r, 60))
+              writeFileSync(join(options.workspacePath, 'mc1.ok'), 'ok\n', 'utf8')
+              await mcp('propose_solution', { summary: 'Solved after dead warm restart' })
+              endTurn()
+              queue.push({ type: 'turn_complete' })
+            } catch {
+              endTurn()
+            }
           })()
         } else if (options.agentId === 'a2') {
           // a2 runs once a1 sleeps, posts #findings to queue a high-priority wake for a1 while a3 is still queued
           void (async () => {
-            await mcp('post_message', {
-              channel: 'findings',
-              body: 'Novel insight that wakes a1 warm session',
-            })
-            if (activeSessions > 1) {
-              a2SawConcurrentA1 = true
+            try {
+              await mcp('post_message', {
+                channel: 'findings',
+                body: 'Novel insight that wakes a1 warm session',
+              })
+              if (activeSessions > 1) {
+                a2SawConcurrentA1 = true
+              }
+              endTurn()
+              queue.push({ type: 'turn_complete' })
+            } catch {
+              endTurn()
             }
-            endTurn()
-            queue.push({ type: 'turn_complete' })
           })()
         } else {
           // a3 stays queued behind a1's high-priority wake; if a1's dead warm session leaked the slot,
           // a3 would immediately start concurrently with a1's restarted session and push peakSessions > 1!
           void (async () => {
-            await new Promise((r) => setTimeout(r, 40))
-            if (activeSessions > 1) {
-              a2SawConcurrentA1 = true
+            try {
+              await new Promise((r) => setTimeout(r, 40))
+              if (activeSessions > 1) {
+                a2SawConcurrentA1 = true
+              }
+              endTurn()
+              queue.push({ type: 'turn_complete' })
+            } catch {
+              endTurn()
             }
-            endTurn()
-            queue.push({ type: 'turn_complete' })
           })()
         }
 
