@@ -1,0 +1,230 @@
+import { describe, expect, it } from 'vitest'
+import { createAgent } from '@/store/agent-repo'
+import { openDatabase } from '@/store/database'
+import {
+  appendEvent,
+  createProposal,
+  getBestVerifiedProposal,
+  getProposal,
+  listEvents,
+  listProposalsByRun,
+  recordProposalCriticVerdict,
+  recordProposalHumanDecision,
+  recordProposalVerifierResult,
+} from '@/store/proposal-event-repo'
+import { createRunWithDefaultChannels } from '@/store/run-repo'
+import { StoreNotFoundError, StoreValidationError } from '@/store/types'
+
+function setupStoreFixture() {
+  const db = openDatabase(':memory:')
+  let ms = 0
+  const clock = () => new Date(Date.UTC(2026, 11, 30, 16, 0, 0, (ms += 10)))
+
+  const { run } = createRunWithDefaultChannels(
+    db,
+    {
+      id: 'run-prop',
+      prompt: 'Minimize benchmark latency',
+      mode: 'repo',
+      rootPath: '/repo',
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 10,
+      maxConcurrent: 4,
+      verifyCmd: 'bun run bench',
+      verifyMode: 'numeric',
+      verifyDirection: 'min',
+    },
+    clock,
+  )
+
+  const worker = createAgent(
+    db,
+    {
+      id: 'w1',
+      runId: run.id,
+      depth: 0,
+      role: 'worker',
+      hypothesis: 'H1',
+      angle: 'A1',
+      profileName: 'agy-high',
+      harness: 'agy',
+      workspacePath: '/wt/w1',
+    },
+    clock,
+  )
+
+  const critic = createAgent(
+    db,
+    {
+      id: 'c1',
+      runId: run.id,
+      depth: 0,
+      role: 'critic',
+      hypothesis: 'Verify proposal',
+      angle: 'Adversarial review',
+      profileName: 'pi-default',
+      harness: 'pi',
+      workspacePath: '/wt/c1',
+    },
+    clock,
+  )
+
+  return { db, clock, run, worker, critic }
+}
+
+describe('proposal and event repository', () => {
+  it('tracks proposal verification, best-of-sprawl scoring, critic verdicts, and human decisions', () => {
+    const { db, clock, run, worker, critic } = setupStoreFixture()
+    try {
+      const p1 = createProposal(
+        db,
+        {
+          id: 'p1',
+          runId: run.id,
+          agentId: worker.id,
+          summary: 'Baseline optimization',
+          artifacts: ['patch1.diff'],
+        },
+        clock,
+      )
+      const p2 = createProposal(
+        db,
+        {
+          id: 'p2',
+          runId: run.id,
+          agentId: worker.id,
+          summary: 'Failed build candidate',
+          artifacts: [],
+        },
+        clock,
+      )
+      const p3 = createProposal(
+        db,
+        {
+          id: 'p3',
+          runId: run.id,
+          agentId: worker.id,
+          summary: 'Zero-copy parser',
+          artifacts: ['patch3.diff', 'bench.json'],
+        },
+        clock,
+      )
+
+      expect(getProposal(db, 'p1')).toEqual(p1)
+      expect(getBestVerifiedProposal(db, run.id, 'min')).toBeNull()
+
+      recordProposalVerifierResult(db, p1.id, { exitCode: 0, score: 45.2, output: '45.2\n' }, clock)
+      // Non-zero exit code must never win even with a numerically "better" score
+      recordProposalVerifierResult(
+        db,
+        p2.id,
+        { exitCode: 1, score: 1.0, output: 'failed test' },
+        clock,
+      )
+      recordProposalVerifierResult(
+        db,
+        p3.id,
+        { exitCode: 0, score: 18.7, output: '{"score": 18.7}' },
+        clock,
+      )
+
+      expect(getBestVerifiedProposal(db, run.id, 'min')?.id).toBe('p3')
+      expect(getBestVerifiedProposal(db, run.id, 'max')?.id).toBe('p1')
+
+      const reviewed = recordProposalCriticVerdict(
+        db,
+        p3.id,
+        {
+          criticAgentId: critic.id,
+          verdict: 'approved',
+          feedback: 'Edge cases verified',
+        },
+        clock,
+      )
+      expect(reviewed.criticAgentId).toBe(critic.id)
+      expect(reviewed.criticVerdict).toBe('approved')
+      expect(reviewed.criticFeedback).toBe('Edge cases verified')
+
+      const accepted = recordProposalHumanDecision(db, p3.id, 'accepted', clock)
+      expect(accepted.humanDecision).toBe('accepted')
+
+      expect(listProposalsByRun(db, run.id)).toHaveLength(3)
+      expect(
+        listProposalsByRun(db, run.id, {
+          agentId: worker.id,
+          criticVerdict: 'approved',
+          humanDecision: 'accepted',
+        }).map((p) => p.id),
+      ).toEqual(['p3'])
+
+      expect(() => recordProposalVerifierResult(db, 'missing', { exitCode: 0 }, clock)).toThrow(
+        StoreNotFoundError,
+      )
+      expect(() =>
+        recordProposalVerifierResult(
+          db,
+          p1.id,
+          { exitCode: 0, score: Number.POSITIVE_INFINITY },
+          clock,
+        ),
+      ).toThrow(StoreValidationError)
+      expect(() =>
+        recordProposalCriticVerdict(
+          db,
+          p1.id,
+          { criticAgentId: 'missing', verdict: 'rejected' },
+          clock,
+        ),
+      ).toThrow(StoreNotFoundError)
+      expect(() => recordProposalHumanDecision(db, 'missing', 'rejected', clock)).toThrow(
+        StoreNotFoundError,
+      )
+    } finally {
+      db.close()
+    }
+  })
+
+  it('appends and filters run/agent events with cursor pagination', () => {
+    const { db, clock, run, worker } = setupStoreFixture()
+    try {
+      const e1 = appendEvent(
+        db,
+        { runId: run.id, kind: 'run_started', payload: { mode: 'repo' } },
+        clock,
+      )
+      const e2 = appendEvent(
+        db,
+        {
+          runId: run.id,
+          agentId: worker.id,
+          kind: 'agent_spawned',
+          payload: { depth: 0 },
+        },
+        clock,
+      )
+      const e3 = appendEvent(
+        db,
+        {
+          runId: run.id,
+          agentId: worker.id,
+          kind: 'score_improved',
+          payload: { score: 18.7 },
+        },
+        clock,
+      )
+
+      expect(listEvents(db, run.id).map((e) => e.id)).toEqual([e1.id, e2.id, e3.id])
+      expect(listEvents(db, run.id, { afterId: e1.id, limit: 1 }).map((e) => e.id)).toEqual([e2.id])
+      expect(listEvents(db, run.id, { agentId: worker.id, kind: 'score_improved' })).toEqual([e3])
+
+      expect(() => appendEvent(db, { runId: run.id, kind: '   ' })).toThrow(StoreValidationError)
+      expect(() => appendEvent(db, { runId: run.id, agentId: 'missing', kind: 'x' })).toThrow(
+        StoreNotFoundError,
+      )
+      expect(() => listEvents(db, run.id, { limit: -1 })).toThrow(StoreValidationError)
+    } finally {
+      db.close()
+    }
+  })
+})
