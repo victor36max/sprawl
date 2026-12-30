@@ -4,6 +4,7 @@ import {
   Input,
   Key,
   matchesKey,
+  truncateToWidth,
   visibleWidth,
 } from '@earendil-works/pi-tui'
 import type { ExposureTheme } from './theme'
@@ -353,7 +354,7 @@ export class BottomActionRailComponent implements Component {
     ]
     const verbs = verbList.join(sep)
 
-    const shortRunId = state.runId.length > 14 ? `${state.runId.slice(0, 13)}…` : state.runId
+    const shortRunId = truncateToWidth(state.runId, 14, '…', false)
     const shortPauseRight = `${theme.style('q', 'Z10', undefined, { bold: true })} ${theme.style('Pause', 'Z8')} `
     const idPauseRight = `${theme.style('q', 'Z10', undefined, { bold: true })} ${theme.style(`Pause (${shortRunId})`, 'Z8')} `
     const resumePauseRight = `${theme.style('q', 'Z10', undefined, { bold: true })} ${theme.style(`Pause (sprawl resume ${shortRunId})`, 'Z8')} `

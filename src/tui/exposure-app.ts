@@ -456,7 +456,7 @@ export class ExposureRecordTui {
       this.stopped = true
       this.closeGateOverlay()
       this.closeSettingsOverlay()
-      this.steerDock.close()
+      this.closeSteerDock()
       this.pruneConfirmBar.close()
       this.removeInputListener?.()
       this.removeInputListener = undefined
@@ -477,6 +477,15 @@ export class ExposureRecordTui {
     invokeCallback(this.actions.onPauseOrQuit?.(reason))
   }
 
+  private closeSteerDock(): void {
+    this.pendingGateSteerProposalId = undefined
+    if (!this.steerDock.isOpen()) {
+      return
+    }
+    this.steerDock.close()
+    this.divider.invalidate()
+  }
+
   updateState(nextState: ExposureState): void {
     this.state = nextState
 
@@ -493,13 +502,11 @@ export class ExposureRecordTui {
       this.markTabSeen(this.activeTab)
     }
 
-    if (!nextState.pendingGate && this.gateOverlayHandle) {
+    if (!canOpenGate(nextState) && this.gateOverlayHandle) {
       this.closeGateOverlay()
     }
     if (this.steerDock.isOpen() && !canSteerRun(nextState)) {
-      this.pendingGateSteerProposalId = undefined
-      this.steerDock.close()
-      this.divider.invalidate()
+      this.closeSteerDock()
       this.restoreNavFocus()
     }
     const pendingPrune = this.pruneConfirmBar.getPending()
@@ -554,6 +561,8 @@ export class ExposureRecordTui {
     if (!canSteerRun(this.state)) {
       return
     }
+    this.closeGateOverlay()
+    this.closeSettingsOverlay()
     this.pruneConfirmBar.close()
     this.pendingGateSteerProposalId = gateProposalId
     this.steerDock.openFor(this.selectedAgentId, scope)
@@ -571,7 +580,9 @@ export class ExposureRecordTui {
     }
     const row = this.treePane.list.getRows().find((item) => item.agent.id === selected.id)
     const descendants = row?.descendantCount ?? 0
-    this.steerDock.close()
+    this.closeSteerDock()
+    this.closeGateOverlay()
+    this.closeSettingsOverlay()
     this.pruneConfirmBar.openFor(selected.id, descendants)
     this.tui.setFocus(this.pruneConfirmBar)
     if (this.started) {
@@ -589,7 +600,7 @@ export class ExposureRecordTui {
       return
     }
 
-    this.steerDock.close()
+    this.closeSteerDock()
     this.pruneConfirmBar.close()
     this.closeSettingsOverlay()
 
@@ -652,7 +663,7 @@ export class ExposureRecordTui {
       return
     }
 
-    this.steerDock.close()
+    this.closeSteerDock()
     this.pruneConfirmBar.close()
     this.closeGateOverlay()
 

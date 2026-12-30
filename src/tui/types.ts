@@ -381,6 +381,9 @@ export function canOpenGate(state: ExposureState): boolean {
   if (state.readOnly === true) {
     return false
   }
+  if (state.status === 'completed' || state.status === 'failed' || state.status === 'cancelled') {
+    return false
+  }
   return state.pendingGate !== undefined && state.pendingGate !== null
 }
 

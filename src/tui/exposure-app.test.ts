@@ -1093,4 +1093,118 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
     expect(terminal.getCombinedOutput()).not.toContain('\u001b[2J')
     app.stop(false)
   })
+
+  it('cleans up divider height, pendingGateSteerProposalId, and overlays across overlapping transitions and readOnly/terminal updates', () => {
+    const terminal = new VirtualTerminal({ columns: 120, rows: 28 })
+    const steered: Array<{ target: SteerTarget; message: string }> = []
+    const gateSteered: Array<{ id: string; feedback: string }> = []
+
+    const gateProposal = {
+      proposalId: 'p4',
+      agentId: 'a1.2',
+      harness: 'agy',
+      summary: 'Warp-aligned KV gather passed Critic',
+      deltaLabel: '+33.6%',
+      criticVerdict: 'approved' as const,
+      criticNotes: 'Verified clean.',
+      diffStats: { filesChanged: 2, insertions: 84, deletions: 12, files: ['src/kv.cu'] },
+    }
+    const baseSettings = {
+      workspaceMode: 'worktree' as const,
+      sandbox: false,
+      activePoolNames: ['agy', 'pi'],
+      defaultSaveScope: 'project' as const,
+    }
+    const gateState = createRunningState({
+      status: 'paused_human',
+      pendingGate: gateProposal,
+      settings: baseSettings,
+    })
+
+    const app = new ExposureRecordTui({
+      state: gateState,
+      terminal,
+      themeOptions: { color: 'none' },
+      actions: {
+        onSteer: (target, message) => {
+          steered.push({ target, message })
+        },
+        onSteerGate: (id, feedback) => {
+          gateSteered.push({ id, feedback })
+        },
+      },
+    })
+
+    const countDividerRows = (): number => {
+      app.tui.renderNow()
+      const screen = app.tui.getScreenLines().map(stripTerminalSequences)
+      // Workspace sits between TopZoneStrip + UrgencyBand (rows 0..1) and bottom rail (last row)
+      return screen.slice(2, -1).filter((line) => line.includes('│')).length
+    }
+
+    app.start()
+    const fullDividerRows = countDividerRows()
+    expect(fullDividerRows).toBe(25)
+
+    // 1. Open gate steer via s -> workspace shrinks by 3 rows for SteerDock
+    terminal.sendInput('s')
+    expect(app.isSteerOpen()).toBe(true)
+    const dockedDividerRows = countDividerRows()
+    expect(dockedDividerRows).toBe(fullDividerRows - 3)
+
+    // 2. Open Prune confirm while gate steer is open -> SteerDock closes, divider regains 3 rows, pendingGateSteerProposalId clears
+    app.openPruneConfirm()
+    expect(app.isSteerOpen()).toBe(false)
+    expect(app.isPruneConfirmOpen()).toBe(true)
+    expect(countDividerRows()).toBe(fullDividerRows)
+
+    // Cancel prune, then open normal non-gate steer -> submitting must route to onSteer (not stale onSteerGate)
+    terminal.sendInput('n')
+    expect(app.isPruneConfirmOpen()).toBe(false)
+    app.openSteer('global')
+    for (const ch of 'normal steer') {
+      terminal.sendInput(ch)
+    }
+    terminal.sendInput('\r')
+    expect(steered).toEqual([{ target: { scope: 'global' }, message: 'normal steer' }])
+    expect(gateSteered).toEqual([])
+
+    // 3. Reopen gate steer -> openGateOverlay closes SteerDock and invalidates divider height
+    terminal.sendInput('s')
+    expect(app.isSteerOpen()).toBe(true)
+    expect(countDividerRows()).toBe(fullDividerRows - 3)
+    app.openGateOverlay()
+    expect(app.isSteerOpen()).toBe(false)
+    expect(app.isGateOverlayOpen()).toBe(true)
+
+    // 4. openSettingsOverlay replaces gate overlay (no overlapping overlays)
+    app.openSettingsOverlay()
+    expect(app.isGateOverlayOpen()).toBe(false)
+    expect(app.isSettingsOverlayOpen()).toBe(true)
+
+    // 5. openGateOverlay replaces settings overlay (no overlapping overlays)
+    app.openGateOverlay()
+    expect(app.isSettingsOverlayOpen()).toBe(false)
+    expect(app.isGateOverlayOpen()).toBe(true)
+
+    // 6. readOnly transition closes open gate overlay even when pendingGate stays populated, restoring nav focus
+    terminal.clearWrites()
+    app.updateState({ ...gateState, readOnly: true })
+    app.tui.renderNow()
+    expect(app.isGateOverlayOpen()).toBe(false)
+    expect(countDividerRows()).toBe(fullDividerRows)
+    expect(terminal.getCombinedOutput()).not.toContain('\u001b[2J')
+
+    const beforeNav = app.getSelectedAgentId()
+    terminal.sendInput('k')
+    expect(app.getSelectedAgentId()).not.toBe(beforeNav)
+
+    // 7. Terminal run status also closes an open gate overlay even if pendingGate remains populated
+    app.updateState(gateState)
+    app.openGateOverlay()
+    expect(app.isGateOverlayOpen()).toBe(true)
+    app.updateState({ ...gateState, status: 'completed' })
+    expect(app.isGateOverlayOpen()).toBe(false)
+    app.stop(false)
+  })
 })

@@ -149,7 +149,11 @@ export class HumanGateOverlayComponent implements Component {
     this.summaryMarkdown.invalidate()
   }
 
-  private buildActionsLine(innerWidth: number, canTogglePromo: boolean, promoTag: string): string {
+  private buildActionsLine(
+    innerWidth: number,
+    canTogglePromo: boolean,
+    promoTag: string,
+  ): { readonly line: string; readonly includesPromo: boolean } {
     const { theme } = this
     const acceptFull = `${theme.hotkey('a', true)} ${theme.style('Accept & Promote', 'Z10', undefined, { bold: true })}`
     const acceptCompact = `${theme.hotkey('a', true)} ${theme.style('Accept', 'Z10', undefined, { bold: true })}`
@@ -157,27 +161,30 @@ export class HumanGateOverlayComponent implements Component {
     const expand = `${theme.hotkey('e', true)} ${theme.style('Expand', 'Z9')}`
     const back = theme.style('[Esc] Back', 'Z8')
 
-    const candidates: string[] = []
+    const candidates: Array<{ readonly line: string; readonly includesPromo: boolean }> = []
     if (canTogglePromo) {
       const promoFull = `${theme.hotkey('b', true)} ${theme.style(`Mode:${promoTag}`, 'Z9')}`
       const promoCompact = `${theme.hotkey('b', true)} ${theme.style(promoTag, 'Z9')}`
       candidates.push(
-        [acceptFull, steer, expand, promoFull, back].join('  '),
-        [acceptFull, steer, expand, promoCompact, back].join('  '),
-        [acceptCompact, steer, expand, promoCompact, back].join('  '),
+        { line: [acceptFull, steer, expand, promoFull, back].join('  '), includesPromo: true },
+        { line: [acceptFull, steer, expand, promoCompact, back].join('  '), includesPromo: true },
+        {
+          line: [acceptCompact, steer, expand, promoCompact, back].join('  '),
+          includesPromo: true,
+        },
       )
     }
     candidates.push(
-      [acceptFull, steer, expand, back].join('  '),
-      [acceptCompact, steer, expand, back].join('  '),
+      { line: [acceptFull, steer, expand, back].join('  '), includesPromo: false },
+      { line: [acceptCompact, steer, expand, back].join('  '), includesPromo: false },
     )
 
     for (const candidate of candidates) {
-      if (visibleWidth(candidate) <= innerWidth) {
+      if (visibleWidth(candidate.line) <= innerWidth) {
         return candidate
       }
     }
-    return candidates[candidates.length - 1] ?? ''
+    return candidates[candidates.length - 1] ?? { line: '', includesPromo: false }
   }
 
   render(width: number): readonly string[] {
@@ -287,8 +294,25 @@ export class HumanGateOverlayComponent implements Component {
 
     const canTogglePromo = this.mode === 'repo' && proposal.diffStats !== undefined
     const promoTag = this.promotionMode === 'branch' ? 'branch' : 'patch'
-    const actionsLine = this.buildActionsLine(innerWidth, canTogglePromo, promoTag)
+    const { line: actionsLine, includesPromo } = this.buildActionsLine(
+      innerWidth,
+      canTogglePromo,
+      promoTag,
+    )
     const actionsRow = frameRow(actionsLine)
+    const promoHint =
+      canTogglePromo && !includesPromo
+        ? `${theme.hotkey('b', true)} ${theme.style(promoTag, 'Z9')}`
+        : ''
+    const buildFooterDivider = (rightHint: string): string => {
+      if (rightHint.length === 0) {
+        return dividerRow
+      }
+      const ruleLen = Math.max(1, innerWidth - visibleWidth(rightHint) - 2)
+      return frameRow(
+        theme.alignLeftRight(theme.style('─'.repeat(ruleLen), 'Z5'), rightHint, innerWidth, 'Z4'),
+      )
+    }
 
     const headerLines = framed ? [frameTop, headerRow, dividerRow] : [headerRow]
     const footerChromeCount = framed ? 3 : 1
@@ -309,21 +333,14 @@ export class HumanGateOverlayComponent implements Component {
         if (framed) {
           const rangeStart = bodyLines.length === 0 ? 0 : this.scrollOffset + 1
           const rangeEnd = Math.min(bodyLines.length, this.scrollOffset + availableBody)
-          const promoPrefix =
-            canTogglePromo && !actionsLine.includes(promoTag) ? `[b] ${promoTag} · ` : ''
-          const scrollHint = theme.style(
-            `${promoPrefix}j/k ${String(rangeStart)}-${String(rangeEnd)}/${String(bodyLines.length)}`,
+          const scrollRange = theme.style(
+            `j/k ${String(rangeStart)}-${String(rangeEnd)}/${String(bodyLines.length)}`,
             'Z8',
           )
-          const ruleLen = Math.max(1, innerWidth - visibleWidth(scrollHint) - 2)
-          const scrollDivider = frameRow(
-            theme.alignLeftRight(
-              theme.style('─'.repeat(ruleLen), 'Z5'),
-              scrollHint,
-              innerWidth,
-              'Z4',
-            ),
-          )
+          const scrollHint = promoHint
+            ? `${promoHint}${theme.style(' · ', 'Z8')}${scrollRange}`
+            : scrollRange
+          const scrollDivider = buildFooterDivider(scrollHint)
           lines = [...headerLines, ...visibleBody, scrollDivider, actionsRow, frameBottom]
         } else {
           lines = [...headerLines, ...visibleBody, actionsRow]
@@ -346,7 +363,7 @@ export class HumanGateOverlayComponent implements Component {
     } else {
       this.scrollOffset = 0
       lines = framed
-        ? [...headerLines, ...bodyLines, dividerRow, actionsRow, frameBottom]
+        ? [...headerLines, ...bodyLines, buildFooterDivider(promoHint), actionsRow, frameBottom]
         : [...headerLines, ...bodyLines, actionsRow]
     }
 

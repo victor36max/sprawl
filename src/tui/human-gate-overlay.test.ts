@@ -160,6 +160,88 @@ describe('HumanGateOverlayComponent', () => {
     }
   })
 
+  it('preserves [b] branch/patch toggle on the footer divider at 60 cols (width 54) in NO_COLOR with 24-char run IDs in both non-scrolling and scrolling modes', () => {
+    const theme = createExposureTheme({ color: 'none' })
+    const fullRunId = 'run-20261230-171713-7325'
+
+    // 1. Non-scrolling overlay (no maxHeight cap) at 60-col terminal minWidth=54
+    const nonScrolling = new HumanGateOverlayComponent(
+      {
+        proposalId: 'p4',
+        agentId: 'a1.2',
+        harness: 'agy',
+        summary: 'Warp-aligned KV gather eliminates L2 bank conflicts.',
+        deltaLabel: '+33.6%',
+        criticVerdict: 'approved',
+        criticNotes: 'Verified clean.',
+        diffStats: { filesChanged: 2, insertions: 84, deletions: 12, files: ['src/kv.cu'] },
+      },
+      fullRunId,
+      'repo',
+      theme,
+      { onAccept: () => {}, onSteer: () => {}, onExpand: () => {}, onClose: () => {} },
+    )
+
+    const branchLines = nonScrolling.render(54)
+    for (const line of branchLines) {
+      expect(visibleWidth(line)).toBeLessThanOrEqual(54)
+    }
+    const branchFooterDivider = branchLines[branchLines.length - 3] ?? ''
+    const branchActionsRow = branchLines[branchLines.length - 2] ?? ''
+    expect(branchFooterDivider).toContain('[b] branch')
+    expect(branchActionsRow).toContain('[a] Accept')
+    expect(branchActionsRow).toContain('[s] Steer')
+    expect(branchActionsRow).toContain('[e] Expand')
+    expect(branchActionsRow).toContain('[Esc] Back')
+
+    // Toggle to patch mode -> footer divider updates to [b] patch even when body path truncates
+    nonScrolling.handleInput('b')
+    const patchLines = nonScrolling.render(54)
+    for (const line of patchLines) {
+      expect(visibleWidth(line)).toBeLessThanOrEqual(54)
+    }
+    expect(patchLines[patchLines.length - 3] ?? '').toContain('[b] patch')
+
+    // 2. Scrolling overlay at width 54 preserves both [b] toggle and j/k scroll range on divider
+    const scrolling = new HumanGateOverlayComponent(
+      {
+        proposalId: 'p4',
+        agentId: 'a1.2',
+        harness: 'agy',
+        summary: 'Warp-aligned KV gather eliminates L2 bank conflicts.',
+        deltaLabel: '+33.6%',
+        criticVerdict: 'approved',
+        criticNotes: 'Verified clean.',
+        diffStats: {
+          filesChanged: 6,
+          insertions: 210,
+          deletions: 34,
+          files: ['src/a.ts', 'src/b.ts', 'src/c.ts', 'src/d.ts', 'src/e.ts', 'src/f.ts'],
+        },
+        keyFindings: ['Finding 1', 'Finding 2', 'Finding 3'],
+      },
+      fullRunId,
+      'repo',
+      theme,
+      { onAccept: () => {}, onSteer: () => {}, onExpand: () => {}, onClose: () => {} },
+      () => 14,
+    )
+
+    const scrollBranch = scrolling.render(54)
+    expect(scrollBranch.length).toBeLessThanOrEqual(14)
+    for (const line of scrollBranch) {
+      expect(visibleWidth(line)).toBeLessThanOrEqual(54)
+    }
+    const scrollDividerBranch = scrollBranch[scrollBranch.length - 3] ?? ''
+    expect(scrollDividerBranch).toContain('[b] branch')
+    expect(scrollDividerBranch).toContain('j/k 1-')
+
+    scrolling.handleInput('b')
+    const scrollPatch = scrolling.render(54)
+    expect(scrollPatch[scrollPatch.length - 3] ?? '').toContain('[b] patch')
+    expect(scrollPatch[scrollPatch.length - 3] ?? '').toContain('j/k 1-')
+  })
+
   it('caches lines and pins header/footer actions within maxHeight with body scrolling', () => {
     const theme = createExposureTheme({ color: 'truecolor' })
     let maxHeight = 16

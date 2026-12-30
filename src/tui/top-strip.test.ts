@@ -371,6 +371,74 @@ describe('TopZoneStripComponent & UrgencyBandComponent', () => {
     }
   })
 
+  it('strips FILTRATION and gate hotkeys from UrgencyBand gate banners when !canOpenGate or on terminal statuses', () => {
+    const truecolorTheme = createExposureTheme({ color: 'truecolor' })
+    const noColorTheme = createExposureTheme({ color: 'none' })
+    const { r, g, b } = colorToRgb(truecolorTheme.colors.FILTRATION)
+    const filtrationRgb = `${String(r)};${String(g)};${String(b)}`
+
+    // 1. Stale human_gate urgency banner while pendingGate is null (!canOpenGate)
+    const noGateState = makeState({
+      status: 'running',
+      pendingGate: null,
+      urgency: {
+        kind: 'human_gate',
+        agentId: 'a1.2',
+        summary: 'Gate proposal resolved.',
+        actionsHint: '[a] Accept · [s] Steer · [e] Expand',
+      },
+    })
+    for (const theme of [truecolorTheme, noColorTheme]) {
+      const band = new UrgencyBandComponent(noGateState, theme)
+      for (const width of [60, 90, 140]) {
+        const line = band.render(width)[0] ?? ''
+        expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+        expect(line).not.toContain(filtrationRgb)
+        const plain = stripTerminalSequences(line)
+        expect(plain).toContain('FILTER · GATE')
+        expect(plain).not.toContain('[a]')
+        expect(plain).not.toContain('[a/s/e]')
+        expect(plain).not.toContain('Accept')
+      }
+    }
+
+    // 2. Terminal run statuses (completed/failed/cancelled) strip FILTRATION even when pendingGate is present
+    for (const terminalStatus of ['completed', 'failed', 'cancelled'] as const) {
+      const terminalGateState = makeState({
+        status: terminalStatus,
+        pendingGate: {
+          proposalId: 'p4',
+          agentId: 'a1.2',
+          harness: 'agy',
+          summary: 'Warp-aligned KV gather',
+          deltaLabel: '+33.6%',
+          criticVerdict: 'approved',
+          criticNotes: 'Clean.',
+        },
+        urgency: {
+          kind: 'human_gate',
+          agentId: 'a1.2',
+          summary: 'Gate archived on terminal run.',
+          actionsHint: '[a] Accept · [s] Steer · [e] Expand',
+        },
+      })
+      for (const theme of [truecolorTheme, noColorTheme]) {
+        const band = new UrgencyBandComponent(terminalGateState, theme)
+        for (const width of [60, 90, 140]) {
+          const line = band.render(width)[0] ?? ''
+          expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+          expect(line).not.toContain(filtrationRgb)
+          const plain = stripTerminalSequences(line)
+          expect(plain).toContain('FILTER · GATE')
+          expect(plain).toContain(terminalStatus.toUpperCase())
+          expect(plain).not.toContain('[a]')
+          expect(plain).not.toContain('[a/s/e]')
+          expect(plain).not.toContain('Accept')
+        }
+      }
+    }
+  })
+
   it('keeps [INSPECT] fully visible with real 24-char run IDs across 60, 80, 90, and 140 cols in truecolor and NO_COLOR', () => {
     const fullRunId = 'run-20261230-171713-7325'
     for (const color of ['truecolor', 'none'] as const) {

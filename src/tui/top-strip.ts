@@ -2,6 +2,7 @@ import { type Component, truncateToWidth, visibleWidth } from '@earendil-works/p
 import type { ExposureTheme } from './theme'
 import {
   canExpandAgent,
+  canOpenGate,
   canSteerRun,
   type ExposureState,
   isCapsReached,
@@ -217,18 +218,24 @@ export class UrgencyBandComponent implements Component {
         !isCapsReached(state) &&
         state.totalNodes + state.branchFactor <= state.maxAgents
     const stallHasNoLiveActions = isStallOnly && !canSteer && !canExpand
-    const isPassiveBand = state.readOnly === true || stallHasNoLiveActions
+    const gateHasNoLiveActions = !isStallOnly && (!canOpenGate(state) || isTerminalStatus)
+    const isPassiveBand = state.readOnly === true || stallHasNoLiveActions || gateHasNoLiveActions
 
     const breakpoint = resolveViewportBreakpoint(safeWidth)
+    const passiveStatusHint = isTerminalStatus
+      ? breakpoint === 'narrow'
+        ? state.status.toUpperCase()
+        : `${state.status.toUpperCase()} · Inspect via [1-4]`
+      : breakpoint === 'narrow'
+        ? 'INSPECT'
+        : 'Inspect via [1-4]'
     const defaultActions = state.readOnly
       ? breakpoint === 'narrow'
         ? 'READ-ONLY'
         : 'READ-ONLY · Inspect via [1-4]'
       : isStallOnly
-        ? !canSteer && !canExpand
-          ? breakpoint === 'narrow'
-            ? state.status.toUpperCase()
-            : `${state.status.toUpperCase()} · Inspect via [1-4]`
+        ? stallHasNoLiveActions
+          ? passiveStatusHint
           : canExpand
             ? breakpoint === 'narrow'
               ? '[s/x]'
@@ -236,11 +243,13 @@ export class UrgencyBandComponent implements Component {
             : breakpoint === 'narrow'
               ? '[s]'
               : '[s] Steer'
-        : breakpoint === 'narrow'
-          ? '[a/s/e]'
-          : '[a] Accept · [s] Steer · [e] Expand'
+        : gateHasNoLiveActions
+          ? passiveStatusHint
+          : breakpoint === 'narrow'
+            ? '[a/s/e]'
+            : '[a] Accept · [s] Steer · [e] Expand'
     const actionsText =
-      state.readOnly || (isStallOnly && (!canExpand || !canSteer))
+      isPassiveBand || (isStallOnly && (!canExpand || !canSteer))
         ? defaultActions
         : (urgency?.actionsHint ?? defaultActions)
 
