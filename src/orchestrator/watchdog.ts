@@ -1,0 +1,432 @@
+import { normalizeTextForSimilarity } from '@/mcp/diversity'
+import { countWakeEligibleUnreadMessages } from '@/orchestrator/router'
+import {
+  DEFAULT_STALL_IDLE_MS,
+  DEFAULT_STALL_TURN_BUDGET,
+  type CapKind,
+  type StallReason,
+  type WatchdogConfig,
+} from '@/orchestrator/types'
+import {
+  TERMINAL_AGENT_STATUSES,
+  type AgentRecord,
+  type ProposalRecord,
+  type RunRecord,
+  type SprawlStore,
+} from '@/store/index'
+import { meetsTargetScore } from '@/verify/numeric-score'
+
+/**
+ * Returns `true` when `proposal` has already satisfied an objective run's terminal
+ * winning condition (`pass-fail` exit 0, or `numeric` score meeting/beating `targetScore`).
+ * Leading `numeric` best-of-sprawl proposals whose target has not been reached return `false`
+ * so the swarm continues competing and stall detection stays active.
+ */
+export function isObjectiveWinningProposal(run: RunRecord, proposal: ProposalRecord): boolean {
+  if (run.verifyCmd === null || proposal.verifierExitCode !== 0) {
+    return false
+  }
+  if (run.verifyMode === 'numeric') {
+    return (
+      proposal.verifierScore !== null &&
+      run.targetScore !== null &&
+      meetsTargetScore(proposal.verifierScore, run.targetScore, run.verifyDirection ?? 'max')
+    )
+  }
+  return true
+}
+
+export interface WatchdogStallDecision {
+  readonly agent: AgentRecord
+  readonly reason: StallReason
+  readonly detail: string
+  readonly action: 'wake_parent' | 'auto_expand' | 'mark_exhausted'
+  readonly parentAgentId: string | null
+}
+
+export interface WatchdogCapViolation {
+  readonly cap: CapKind
+  readonly detail: string
+}
+
+export interface WatchdogSweepResult {
+  readonly capViolation: WatchdogCapViolation | null
+  readonly stalls: readonly WatchdogStallDecision[]
+}
+
+interface AgentProgressTracker {
+  turnsSinceProgress: number
+  lastProgressMs: number
+  stallReported: boolean
+  autoExpansionCount: number
+}
+
+export interface SwarmWatchdogOptions {
+  readonly store: SprawlStore
+  readonly runId: string
+  readonly config?: WatchdogConfig
+  readonly maxTimeMs?: number
+  readonly maxCostUsd?: number
+  readonly startedAtMs: number
+  readonly nowMs?: () => number
+}
+
+/**
+ * Tracks per-agent progress (novel `#findings`, score improvements, turns, wall-clock)
+ * and evaluates stall conditions + run-level caps (`--max-time`, `--max-cost`,
+ * `--max-depth`, `--max-agents`).
+ */
+export class SwarmWatchdog {
+  private readonly store: SprawlStore
+  private readonly runId: string
+  private readonly defaultTurnBudget: number
+  private readonly turnBudgetByDepth: Readonly<Record<number, number>>
+  private readonly defaultIdleMs: number
+  private readonly idleMsByDepth: Readonly<Record<number, number>>
+  private readonly maxAutoExpansionsPerAgent: number
+  private readonly maxTimeMs: number | undefined
+  private readonly maxCostUsd: number | undefined
+  private readonly startedAtMs: number
+  private readonly nowMs: () => number
+
+  private readonly trackers = new Map<string, AgentProgressTracker>()
+  private readonly seenFindingFingerprints = new Set<string>()
+
+  constructor(options: SwarmWatchdogOptions) {
+    this.store = options.store
+    this.runId = options.runId
+    this.defaultTurnBudget = Math.max(
+      1,
+      options.config?.defaultTurnBudget ?? DEFAULT_STALL_TURN_BUDGET,
+    )
+    this.turnBudgetByDepth = options.config?.turnBudgetByDepth ?? {}
+    this.defaultIdleMs = Math.max(1, options.config?.defaultIdleMs ?? DEFAULT_STALL_IDLE_MS)
+    this.idleMsByDepth = options.config?.idleMsByDepth ?? {}
+    this.maxAutoExpansionsPerAgent = Math.max(0, options.config?.maxAutoExpansionsPerAgent ?? 1)
+    this.maxTimeMs = options.maxTimeMs
+    this.maxCostUsd = options.maxCostUsd
+    this.startedAtMs = options.startedAtMs
+    this.nowMs = options.nowMs ?? (() => Date.now())
+  }
+
+  getTurnBudgetForDepth(depth: number): number {
+    const override = this.turnBudgetByDepth[depth]
+    if (override !== undefined && Number.isFinite(override) && override >= 1) {
+      return Math.floor(override)
+    }
+    return this.defaultTurnBudget
+  }
+
+  getIdleBudgetForDepth(depth: number): number {
+    const override = this.idleMsByDepth[depth]
+    if (override !== undefined && Number.isFinite(override) && override >= 1) {
+      return override
+    }
+    return this.defaultIdleMs
+  }
+
+  private getOrCreateTracker(agentId: string): AgentProgressTracker {
+    let tracker = this.trackers.get(agentId)
+    if (tracker === undefined) {
+      tracker = {
+        turnsSinceProgress: 0,
+        lastProgressMs: this.nowMs(),
+        stallReported: false,
+        autoExpansionCount: 0,
+      }
+      this.trackers.set(agentId, tracker)
+    }
+    return tracker
+  }
+
+  registerAgent(agentId: string): void {
+    this.getOrCreateTracker(agentId)
+  }
+
+  /**
+   * Records a completed turn for `agentId`. Returns a stall decision immediately if
+   * the per-depth turn budget has been exceeded without progress.
+   */
+  recordTurnCompleted(agentId: string): WatchdogStallDecision | null {
+    const tracker = this.getOrCreateTracker(agentId)
+    tracker.turnsSinceProgress += 1
+
+    const run = this.store.getRun(this.runId)
+    const agent = this.store.getAgent(agentId)
+    if (run === null || agent === null || agent.role !== 'worker') {
+      return null
+    }
+    if (TERMINAL_AGENT_STATUSES.has(agent.status)) {
+      return null
+    }
+
+    const budget = this.getTurnBudgetForDepth(agent.depth)
+    if (tracker.turnsSinceProgress >= budget && !tracker.stallReported) {
+      // Do not flag parent coordinators with active children or workers with open proposals
+      if (this.hasActiveChildren(agent.id) || this.hasOpenProposal(run, agent.id)) {
+        return null
+      }
+      tracker.stallReported = true
+      return this.resolveStallAction(
+        run,
+        agent,
+        'turn_budget_exceeded',
+        `Completed ${String(tracker.turnsSinceProgress)} turns at depth ${String(agent.depth)} (budget ${String(budget)}) without score improvement or novel #findings.`,
+      )
+    }
+
+    return null
+  }
+
+  /**
+   * Records a `#findings` message; resets progress counters only if the finding is novel
+   * (non-duplicate normalized text) so repeated boilerplate does not defeat the watchdog.
+   */
+  recordFindingPosted(agentId: string, body: string): boolean {
+    const fingerprint = normalizeTextForSimilarity(body)
+    if (fingerprint.length === 0 || this.seenFindingFingerprints.has(fingerprint)) {
+      return false
+    }
+    this.seenFindingFingerprints.add(fingerprint)
+    this.recordProgress(agentId)
+    return true
+  }
+
+  /**
+   * Advances `lastProgressMs` for a parent coordinator waiting on active children (without
+   * resetting `turnsSinceProgress` or `stallReported`) so child runtime does not immediately
+   * trigger `time_budget_exceeded` the moment the last child finishes or is pruned.
+   */
+  refreshParentWaitClock(agentId: string): void {
+    const tracker = this.getOrCreateTracker(agentId)
+    tracker.lastProgressMs = this.nowMs()
+  }
+
+  /**
+   * Records concrete progress (score improvement, novel finding, child spawn, or human steering).
+   */
+  recordProgress(agentId: string): void {
+    const tracker = this.getOrCreateTracker(agentId)
+    tracker.turnsSinceProgress = 0
+    tracker.lastProgressMs = this.nowMs()
+    tracker.stallReported = false
+  }
+
+  recordAutoExpansion(agentId: string): void {
+    const tracker = this.getOrCreateTracker(agentId)
+    tracker.autoExpansionCount += 1
+    tracker.turnsSinceProgress = 0
+    tracker.lastProgressMs = this.nowMs()
+    // Keep stallReported = true until children are actually created (recordProgress resets it),
+    // preventing a duplicate stall/exhaustion decision while async synthesis is in flight.
+    tracker.stallReported = true
+  }
+
+  /**
+   * Evaluates whether a worker that exited cleanly (exit code 0) with no open proposal,
+   * no active children, and no unread messages should be treated as stalled.
+   */
+  evaluateCleanExit(agentId: string): WatchdogStallDecision | null {
+    const run = this.store.getRun(this.runId)
+    const agent = this.store.getAgent(agentId)
+    if (run === null || agent === null || agent.role !== 'worker') {
+      return null
+    }
+    if (TERMINAL_AGENT_STATUSES.has(agent.status)) {
+      return null
+    }
+
+    // If the agent spawned children, it is now a sleeping coordinator, not stalled.
+    if (this.hasActiveChildren(agent.id)) {
+      return null
+    }
+
+    // If the agent has wake-eligible unread messages waiting (excluding #dead-ends),
+    // it can still be woken instead of stalled.
+    if (countWakeEligibleUnreadMessages(this.store, agent.id) > 0) {
+      return null
+    }
+
+    // Check if the agent has an actively open or terminal-winning proposal.
+    if (this.hasOpenProposal(run, agent.id)) {
+      return null
+    }
+
+    const tracker = this.getOrCreateTracker(agent.id)
+    if (tracker.stallReported) {
+      return null
+    }
+    tracker.stallReported = true
+
+    return this.resolveStallAction(
+      run,
+      agent,
+      'clean_exit_unresolved',
+      `Worker "${agent.id}" exited cleanly without an open proposal, spawned children, or unread messages.`,
+    )
+  }
+
+  /**
+   * Checks run-level wall-clock (`--max-time`) and spend (`--max-cost`) caps.
+   */
+  checkRunCaps(): WatchdogCapViolation | null {
+    const now = this.nowMs()
+    if (this.maxTimeMs !== undefined && now - this.startedAtMs >= this.maxTimeMs) {
+      return {
+        cap: 'max_time',
+        detail: `Elapsed run time (${String(now - this.startedAtMs)}ms) reached --max-time cap (${String(this.maxTimeMs)}ms).`,
+      }
+    }
+
+    if (this.maxCostUsd !== undefined) {
+      const agents = this.store.listAgents(this.runId)
+      let totalCost = 0
+      for (const agent of agents) {
+        totalCost += agent.costUsd
+      }
+      if (totalCost >= this.maxCostUsd) {
+        return {
+          cap: 'max_cost',
+          detail: `Aggregate run cost ($${totalCost.toFixed(4)}) reached --max-cost cap ($${this.maxCostUsd.toFixed(4)}).`,
+        }
+      }
+    }
+
+    return null
+  }
+
+  /**
+   * Performs a periodic watchdog sweep across all active/sleeping workers.
+   */
+  sweep(): WatchdogSweepResult {
+    const capViolation = this.checkRunCaps()
+    if (capViolation !== null) {
+      return { capViolation, stalls: [] }
+    }
+
+    const run = this.store.getRun(this.runId)
+    if (run === null || run.status !== 'running') {
+      return { capViolation: null, stalls: [] }
+    }
+
+    const now = this.nowMs()
+    const workers = this.store.listAgents(this.runId, { role: 'worker' })
+    const stalls: WatchdogStallDecision[] = []
+
+    for (const agent of workers) {
+      if (agent.status !== 'running' && agent.status !== 'sleeping') {
+        continue
+      }
+      if (this.hasActiveChildren(agent.id)) {
+        this.refreshParentWaitClock(agent.id)
+        continue
+      }
+      if (this.hasOpenProposal(run, agent.id)) {
+        continue
+      }
+
+      const tracker = this.getOrCreateTracker(agent.id)
+      if (tracker.stallReported) {
+        continue
+      }
+
+      const idleBudget = this.getIdleBudgetForDepth(agent.depth)
+      const idleForMs = now - tracker.lastProgressMs
+      if (idleForMs >= idleBudget) {
+        tracker.stallReported = true
+        stalls.push(
+          this.resolveStallAction(
+            run,
+            agent,
+            'time_budget_exceeded',
+            `Worker "${agent.id}" exceeded depth-${String(agent.depth)} idle budget (${String(idleForMs)}ms >= ${String(idleBudget)}ms) without score improvement or novel #findings.`,
+          ),
+        )
+      }
+    }
+
+    return { capViolation: null, stalls }
+  }
+
+  private hasActiveChildren(agentId: string): boolean {
+    const children = this.store.getAgentChildren(agentId)
+    return children.some((child) => !TERMINAL_AGENT_STATUSES.has(child.status))
+  }
+
+  private hasOpenProposal(run: RunRecord, agentId: string): boolean {
+    const proposals = this.store.listProposals(this.runId, { agentId })
+    return proposals.some((proposal) => {
+      if (run.verifyCmd !== null) {
+        // Pending verifier evaluation (verifierExitCode === null) or terminal-winning
+        // objective proposal. Competing numeric best-of-sprawl leaders stay eligible for
+        // watchdog stall detection until targetScore is met or caps/exhaustion finalize.
+        return proposal.verifierExitCode === null || isObjectiveWinningProposal(run, proposal)
+      }
+      // Open-ended mode: pending Critic (only while unstarted or critic agent is still
+      // non-terminal) or approved proposal awaiting/accepted at the Human Gate.
+      if (proposal.criticVerdict === null) {
+        return true
+      }
+      if (proposal.criticVerdict === 'pending') {
+        if (proposal.criticAgentId === null) {
+          return true
+        }
+        const criticAgent = this.store.getAgent(proposal.criticAgentId)
+        return criticAgent !== null && !TERMINAL_AGENT_STATUSES.has(criticAgent.status)
+      }
+      return (
+        proposal.criticVerdict === 'approved' &&
+        (proposal.humanDecision === null ||
+          proposal.humanDecision === 'pending' ||
+          proposal.humanDecision === 'accepted')
+      )
+    })
+  }
+
+  private resolveStallAction(
+    run: RunRecord,
+    agent: AgentRecord,
+    reason: StallReason,
+    detail: string,
+  ): WatchdogStallDecision {
+    // 1. If the stalled agent has a live parent, wake the parent first to steer/prune/synthesize.
+    if (agent.parentId !== null) {
+      const parent = this.store.getAgent(agent.parentId)
+      if (parent !== null && !TERMINAL_AGENT_STATUSES.has(parent.status)) {
+        return {
+          agent,
+          reason,
+          detail,
+          action: 'wake_parent',
+          parentAgentId: parent.id,
+        }
+      }
+    }
+
+    // 2. Otherwise (root agent or unparented cohort), auto-expand if caps & per-agent limit allow.
+    const tracker = this.getOrCreateTracker(agent.id)
+    const totalAgents = this.store.countAgents(run.id)
+    const withinDepthCap = agent.depth + 1 <= run.maxDepth
+    const withinAgentCap = totalAgents + run.branchFactor <= run.maxAgents
+    const withinExpansionLimit = tracker.autoExpansionCount < this.maxAutoExpansionsPerAgent
+
+    if (withinDepthCap && withinAgentCap && withinExpansionLimit) {
+      return {
+        agent,
+        reason,
+        detail,
+        action: 'auto_expand',
+        parentAgentId: null,
+      }
+    }
+
+    // 3. Caps exhausted: mark the branch exhausted.
+    return {
+      agent,
+      reason,
+      detail,
+      action: 'mark_exhausted',
+      parentAgentId: null,
+    }
+  }
+}

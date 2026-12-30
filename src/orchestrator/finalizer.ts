@@ -1,0 +1,601 @@
+import { join } from 'node:path'
+import { isRecord, type AgentTurnEvent, type CliDriver, type HarnessKind } from '@/adapters/driver'
+import type { ResolvedRunConfig } from '@/config/loader'
+import { validateSpawnDiversity } from '@/mcp/diversity'
+import type { SpawnChildSpec } from '@/mcp/types'
+import {
+  buildFallbackDiverseChildren,
+  buildSynthesizerPrompt,
+  parseSynthesizerChildren,
+} from '@/orchestrator/prompts'
+import {
+  DEFAULT_SYNTHESIZER_TIMEOUT_MS,
+  OrchestratorError,
+  resolveProfileForAgent,
+  type OrchestratorEvent,
+  type OrchestratorOutcome,
+  type OrchestratorRunResult,
+  type SwarmOrchestratorOptions,
+} from '@/orchestrator/types'
+import {
+  DEFAULT_CHANNEL_NAMES,
+  nowIso,
+  type AgentRecord,
+  type Clock,
+  type MessageRecord,
+  type ProposalRecord,
+  type RunRecord,
+  type SprawlStore,
+} from '@/store/index'
+import type { WorkspaceManager } from '@/workspace/manager'
+import { promoteResult, REPORT_FILENAME } from '@/workspace/promote'
+import { writeSprawlReport } from '@/workspace/report'
+import type {
+  PromoteResult,
+  ReportAgentNode,
+  ReportDeadEnd,
+  ReportFinding,
+  ReportWinner,
+  RepoPromotionStrategy,
+  SprawlReportInput,
+} from '@/workspace/types'
+
+/**
+ * Best-effort SQLite WAL checkpoint flush prior to clean orchestrator shutdown.
+ */
+export function flushSqliteWal(store: SprawlStore): void {
+  if (!store.isOpen || store.dbPath === ':memory:') {
+    return
+  }
+  try {
+    store.db.exec('PRAGMA wal_checkpoint(TRUNCATE);')
+  } catch {
+    // Ignore read-only or busy checkpoint failures during teardown.
+  }
+}
+
+function readAllChannelMessages(
+  store: SprawlStore,
+  runId: string,
+  channelName: string,
+): readonly MessageRecord[] {
+  const channel = store.getChannelByName(runId, channelName)
+  if (channel === null) {
+    return []
+  }
+  const rows = store.db
+    .prepare('SELECT * FROM messages WHERE run_id = ? AND channel_id = ? ORDER BY id ASC')
+    .all(runId, channel.id)
+
+  const messages: MessageRecord[] = []
+  for (const row of rows) {
+    const metadataRaw = row['metadata_json']
+    let metadata: Readonly<Record<string, unknown>> | null = null
+    if (typeof metadataRaw === 'string' && metadataRaw.length > 0) {
+      try {
+        const parsedMetadata: unknown = JSON.parse(metadataRaw)
+        metadata = isRecord(parsedMetadata) ? parsedMetadata : null
+      } catch {
+        metadata = null
+      }
+    }
+    messages.push({
+      id: Number(row['id']),
+      runId: String(row['run_id']),
+      channelId: String(row['channel_id']),
+      senderAgentId: row['sender_agent_id'] === null ? null : String(row['sender_agent_id']),
+      senderLabel: String(row['sender_label']),
+      body: String(row['body']),
+      metadata,
+      createdAt: String(row['created_at']),
+    })
+  }
+  return messages
+}
+
+export function collectChannelMessagesByName(
+  store: SprawlStore,
+  runId: string,
+  channelName: string,
+): readonly MessageRecord[] {
+  return readAllChannelMessages(store, runId, channelName)
+}
+
+/**
+ * Builds the `SprawlReportInput` contract from persisted SQLite state.
+ */
+export function buildSprawlReportInput(params: {
+  readonly store: SprawlStore
+  readonly run: RunRecord
+  readonly winnerProposal: ProposalRecord | null
+  readonly winnerAgent: AgentRecord | null
+  readonly completedAt: string
+  readonly durationMs: number
+}): SprawlReportInput {
+  const { store, run, winnerProposal, winnerAgent, completedAt, durationMs } = params
+  const allAgents = store.listAgents(run.id)
+  const workerAgents = allAgents.filter((agent) => agent.role === 'worker')
+  const proposals = store.listProposals(run.id)
+
+  const bestScoreByAgent = new Map<string, number>()
+  const direction = run.verifyDirection ?? 'max'
+  for (const proposal of proposals) {
+    if (proposal.verifierScore === null) {
+      continue
+    }
+    const existing = bestScoreByAgent.get(proposal.agentId)
+    if (
+      existing === undefined ||
+      (direction === 'min' ? proposal.verifierScore < existing : proposal.verifierScore > existing)
+    ) {
+      bestScoreByAgent.set(proposal.agentId, proposal.verifierScore)
+    }
+  }
+
+  let maxDepthReached = 0
+  let totalTokensIn = 0
+  let totalTokensOut = 0
+  let totalCostUsd = 0
+
+  for (const agent of allAgents) {
+    if (agent.role === 'worker' && agent.depth > maxDepthReached) {
+      maxDepthReached = agent.depth
+    }
+    totalTokensIn += agent.tokensIn
+    totalTokensOut += agent.tokensOut
+    totalCostUsd += agent.costUsd
+  }
+
+  const findings: ReportFinding[] = readAllChannelMessages(
+    store,
+    run.id,
+    DEFAULT_CHANNEL_NAMES.findings,
+  ).map((msg) => ({
+    senderLabel: msg.senderLabel,
+    agentId: msg.senderAgentId,
+    body: msg.body,
+    createdAt: msg.createdAt,
+  }))
+
+  const deadEnds: ReportDeadEnd[] = readAllChannelMessages(
+    store,
+    run.id,
+    DEFAULT_CHANNEL_NAMES.deadEnds,
+  ).map((msg) => ({
+    senderLabel: msg.senderLabel,
+    agentId: msg.senderAgentId,
+    body: msg.body,
+    createdAt: msg.createdAt,
+  }))
+
+  const reportAgents: ReportAgentNode[] = workerAgents.map((agent) => ({
+    id: agent.id,
+    parentId: agent.parentId,
+    depth: agent.depth,
+    status: agent.status,
+    profileName: agent.profileName,
+    harness: agent.harness,
+    model: agent.model,
+    hypothesis: agent.hypothesis,
+    score: bestScoreByAgent.get(agent.id) ?? null,
+  }))
+
+  const winner: ReportWinner | null =
+    winnerProposal !== null && winnerAgent !== null
+      ? {
+          agentId: winnerAgent.id,
+          profileName: winnerAgent.profileName,
+          harness: winnerAgent.harness,
+          model: winnerAgent.model,
+          hypothesis: winnerAgent.hypothesis,
+          angle: winnerAgent.angle,
+          summary: winnerProposal.summary,
+          verifierMode: run.verifyMode,
+          verifierDirection: run.verifyDirection,
+          verifierExitCode: winnerProposal.verifierExitCode,
+          verifierScore: winnerProposal.verifierScore,
+          verifierOutput: winnerProposal.verifierOutput,
+          criticVerdict: winnerProposal.criticVerdict,
+          criticFeedback: winnerProposal.criticFeedback,
+          humanDecision: winnerProposal.humanDecision,
+          artifacts: winnerProposal.artifacts,
+        }
+      : null
+
+  return {
+    runId: run.id,
+    prompt: run.prompt,
+    mode: run.mode,
+    rootPath: run.rootPath,
+    status: run.status,
+    baseCommit: run.baseCommit,
+    startedAt: run.createdAt,
+    completedAt,
+    durationMs,
+    totalAgents: workerAgents.length,
+    maxDepthReached,
+    totalTokensIn,
+    totalTokensOut,
+    totalCostUsd,
+    winner,
+    findings,
+    deadEnds,
+    agents: reportAgents,
+  }
+}
+
+/**
+ * Promotes the winning solution (mode-aware repo/non-repo) or writes a standalone
+ * `SPRAWL_REPORT.md` to `<run-dir>/result/SPRAWL_REPORT.md` when no winner exists.
+ */
+export async function finalizeRunResult(params: {
+  readonly store: SprawlStore
+  readonly workspaceManager: WorkspaceManager
+  readonly run: RunRecord
+  readonly winnerProposal: ProposalRecord | null
+  readonly winnerAgent: AgentRecord | null
+  readonly completedAt: string
+  readonly durationMs: number
+  readonly promotionStrategy: RepoPromotionStrategy
+  readonly outputDir?: string
+}): Promise<{ readonly promotion: PromoteResult | null; readonly reportPath: string }> {
+  const reportInput = buildSprawlReportInput({
+    store: params.store,
+    run: params.run,
+    winnerProposal: params.winnerProposal,
+    winnerAgent: params.winnerAgent,
+    completedAt: params.completedAt,
+    durationMs: params.durationMs,
+  })
+
+  if (params.winnerProposal !== null && params.winnerAgent !== null) {
+    const detection = params.workspaceManager.detection
+    const baseOptions = {
+      runId: params.run.id,
+      runDir: params.workspaceManager.directories.runDir,
+      winnerAgentId: params.winnerAgent.id,
+      winnerWorkspacePath: params.winnerAgent.workspacePath,
+      reportInput,
+      ...(params.outputDir !== undefined ? { outputDir: params.outputDir } : {}),
+    }
+
+    const promotion =
+      detection.mode === 'repo'
+        ? await promoteResult({
+            ...baseOptions,
+            detection,
+            strategy: params.promotionStrategy,
+          })
+        : await promoteResult({
+            ...baseOptions,
+            detection,
+            artifacts: params.winnerProposal.artifacts,
+          })
+
+    return {
+      promotion,
+      reportPath: promotion.reportPath,
+    }
+  }
+
+  const reportPath = join(params.workspaceManager.directories.resultDir, REPORT_FILENAME)
+  await writeSprawlReport(reportPath, reportInput)
+  return {
+    promotion: null,
+    reportPath,
+  }
+}
+
+async function runDriverSynthesizerTurn(params: {
+  readonly driver: CliDriver
+  readonly run: RunRecord
+  readonly parent: AgentRecord
+  readonly config: ResolvedRunConfig
+  readonly promptText: string
+  readonly runDir: string
+  readonly timeoutMs: number
+  readonly signal?: AbortSignal
+}): Promise<string | null> {
+  const profile = resolveProfileForAgent(params.parent, params.config)
+  if (params.signal?.aborted) {
+    return null
+  }
+
+  let session
+  try {
+    session = await params.driver.start(
+      {
+        agentId: `${params.parent.id}-synth`,
+        runId: params.run.id,
+        workspacePath: params.parent.workspacePath,
+        systemPrompt:
+          'You synthesize genuinely diverse specialist sub-hypotheses for a sprawl swarm. Reply with valid JSON only.',
+        initialPrompt: params.promptText,
+        mcpEndpointUrl: '',
+        env: {
+          SPRAWL_RUN_ID: params.run.id,
+          SPRAWL_AGENT_ROLE: 'synthesizer',
+        },
+        sandbox: params.config.sandbox,
+        runDir: params.runDir,
+        stopGraceMs: 1_000,
+      },
+      profile,
+    )
+  } catch {
+    return null
+  }
+
+  if (params.signal?.aborted) {
+    await session.stop('SIGTERM').catch(() => {})
+    return null
+  }
+
+  let timedOut = false
+  let cancelled = false
+  let wakeCancel: (() => void) | undefined
+  const cancelPromise = new Promise<'cancel'>((resolve) => {
+    wakeCancel = () => resolve('cancel')
+  })
+
+  const timer = setTimeout(() => {
+    timedOut = true
+    void session.stop('SIGTERM').catch(() => {})
+    wakeCancel?.()
+  }, params.timeoutMs)
+  timer.unref()
+
+  const onAbort = (): void => {
+    cancelled = true
+    void session.stop('SIGTERM').catch(() => {})
+    wakeCancel?.()
+  }
+  params.signal?.addEventListener('abort', onAbort, { once: true })
+
+  let collected = ''
+  let iterator: AsyncIterator<AgentTurnEvent> | undefined
+  try {
+    iterator = session.events()[Symbol.asyncIterator]()
+    for (;;) {
+      if (timedOut || cancelled) {
+        break
+      }
+      const step = await Promise.race([
+        iterator.next().then((res) => ({ kind: 'event' as const, res })),
+        cancelPromise.then(() => ({ kind: 'cancel' as const })),
+      ])
+      if (step.kind === 'cancel' || step.res.done) {
+        break
+      }
+      const event = step.res.value
+      if (event.type === 'text' && event.text !== undefined) {
+        collected += event.text
+      } else if (event.type === 'turn_complete') {
+        if (collected.trim().length === 0 && event.text !== undefined) {
+          collected = event.text
+        }
+        break
+      } else if (event.type === 'exit') {
+        break
+      }
+    }
+  } catch {
+    return null
+  } finally {
+    clearTimeout(timer)
+    params.signal?.removeEventListener('abort', onAbort)
+    await session.stop('SIGTERM').catch(() => {})
+    if (iterator !== undefined && typeof iterator.return === 'function') {
+      await iterator.return().catch(() => {})
+    }
+  }
+
+  return collected.trim().length > 0 ? collected : null
+}
+
+/**
+ * Generates `run.branchFactor` diverse children guaranteed to satisfy the Diversity Contract.
+ * Uses a custom synthesizer hook if supplied, else attempts a brief driver synthesizer turn,
+ * and falls back cleanly to deterministic diverse specs if synthesis fails or violates diversity.
+ */
+export async function synthesizeDiverseChildren(params: {
+  readonly store: SprawlStore
+  readonly run: RunRecord
+  readonly parent: AgentRecord
+  readonly drivers: ReadonlyMap<HarnessKind, CliDriver>
+  readonly config: ResolvedRunConfig
+  readonly runDir: string
+  readonly customSynthesizer?: SwarmOrchestratorOptions['synthesizeChildren']
+  readonly timeoutMs?: number
+  readonly signal?: AbortSignal
+}): Promise<readonly SpawnChildSpec[]> {
+  if (params.signal?.aborted) {
+    throw new OrchestratorError('INVALID_STATE', 'Child synthesis aborted')
+  }
+
+  const existingChildren = params.store.getAgentChildren(params.parent.id)
+  const totalAgentsInRun = params.store.countAgents(params.run.id)
+  const findings = readAllChannelMessages(
+    params.store,
+    params.run.id,
+    DEFAULT_CHANNEL_NAMES.findings,
+  )
+  const deadEnds = readAllChannelMessages(
+    params.store,
+    params.run.id,
+    DEFAULT_CHANNEL_NAMES.deadEnds,
+  )
+
+  const validate = (candidate: readonly SpawnChildSpec[]): boolean =>
+    validateSpawnDiversity({
+      run: params.run,
+      parent: params.parent,
+      totalAgentsInRun,
+      existingChildren,
+      children: candidate,
+    }).ok
+
+  if (params.customSynthesizer !== undefined) {
+    try {
+      const custom = await params.customSynthesizer({
+        run: params.run,
+        parent: params.parent,
+        existingChildren,
+        findings,
+        deadEnds,
+      })
+      if (params.signal?.aborted) {
+        throw new OrchestratorError('INVALID_STATE', 'Child synthesis aborted')
+      }
+      if (validate(custom)) {
+        return custom
+      }
+    } catch (error) {
+      if (params.signal?.aborted) {
+        throw error instanceof OrchestratorError
+          ? error
+          : new OrchestratorError('INVALID_STATE', 'Child synthesis aborted')
+      }
+      // Fall through to deterministic diverse fallback
+    }
+  } else {
+    const profile = resolveProfileForAgent(params.parent, params.config)
+    const driver = params.drivers.get(profile.harness)
+    if (driver !== undefined) {
+      const promptText = buildSynthesizerPrompt({
+        run: params.run,
+        parent: params.parent,
+        existingChildren,
+        findings,
+        deadEnds,
+      })
+      const raw = await runDriverSynthesizerTurn({
+        driver,
+        run: params.run,
+        parent: params.parent,
+        config: params.config,
+        promptText,
+        runDir: params.runDir,
+        timeoutMs: params.timeoutMs ?? DEFAULT_SYNTHESIZER_TIMEOUT_MS,
+        ...(params.signal !== undefined ? { signal: params.signal } : {}),
+      })
+      if (params.signal?.aborted) {
+        throw new OrchestratorError('INVALID_STATE', 'Child synthesis aborted')
+      }
+      if (raw !== null) {
+        const parsed = parseSynthesizerChildren(raw)
+        if (parsed !== null && validate(parsed)) {
+          return parsed
+        }
+      }
+    }
+  }
+
+  if (params.signal?.aborted) {
+    throw new OrchestratorError('INVALID_STATE', 'Child synthesis aborted')
+  }
+
+  return buildFallbackDiverseChildren({
+    run: params.run,
+    parent: params.parent,
+    totalAgentsInRun,
+    existingChildren,
+  })
+}
+
+export async function completeRunFinalization(params: {
+  readonly runId: string
+  readonly store: SprawlStore
+  readonly workspaceManager: WorkspaceManager
+  readonly outcome: OrchestratorOutcome
+  readonly stopReason: string
+  readonly winningProposalId: string | null
+  readonly promotionStrategy: RepoPromotionStrategy
+  readonly outputDir?: string
+  readonly startedAtMs: number
+  readonly nowMs: () => number
+  readonly clock?: Clock
+  readonly emit: (event: OrchestratorEvent) => void
+}): Promise<OrchestratorRunResult> {
+  const { runId, store, workspaceManager, outcome, stopReason } = params
+  const run = store.getRun(runId)
+  if (run === null) {
+    throw new OrchestratorError('RUN_NOT_FOUND', `Run "${runId}" missing during finalization`)
+  }
+
+  const winnerProposalId = params.winningProposalId ?? run.winnerProposalId
+  const winnerProposal =
+    outcome === 'solved' || outcome === 'accepted' || outcome === 'best_of_sprawl'
+      ? winnerProposalId !== null
+        ? store.getProposal(winnerProposalId)
+        : null
+      : null
+  const winnerAgent = winnerProposal !== null ? store.getAgent(winnerProposal.agentId) : null
+
+  const completedAt = nowIso(params.clock)
+  const durationMs = Math.max(0, params.nowMs() - params.startedAtMs)
+
+  let promotion: PromoteResult | null = null
+  let reportPath: string | null = null
+
+  if (outcome !== 'paused') {
+    const finalized = await finalizeRunResult({
+      store,
+      workspaceManager,
+      run,
+      winnerProposal,
+      winnerAgent,
+      completedAt,
+      durationMs,
+      promotionStrategy: params.promotionStrategy,
+      ...(params.outputDir !== undefined ? { outputDir: params.outputDir } : {}),
+    })
+    promotion = finalized.promotion
+    reportPath = finalized.reportPath
+
+    await workspaceManager
+      .cleanupRunWorkspaces({
+        ...(winnerAgent !== null ? { preserveAgentIds: [winnerAgent.id] } : {}),
+        removeInternalRefs: true,
+      })
+      .catch(() => {})
+  }
+
+  store.appendEvent({
+    runId,
+    agentId: winnerAgent?.id ?? null,
+    kind: 'run_finished',
+    payload: {
+      outcome,
+      stopReason,
+      winnerProposalId: winnerProposal?.id ?? null,
+      reportPath,
+      durationMs,
+    },
+  })
+
+  flushSqliteWal(store)
+
+  const finalRun = store.getRun(runId) ?? run
+  params.emit({
+    type: 'run_finished',
+    runId,
+    timestamp: completedAt,
+    outcome,
+    run: finalRun,
+    winnerProposalId: winnerProposal?.id ?? null,
+    reportPath,
+    stopReason,
+  })
+
+  return {
+    run: finalRun,
+    outcome,
+    winnerProposal,
+    winnerAgent,
+    promotion,
+    reportPath,
+    stopReason,
+    durationMs,
+  }
+}
