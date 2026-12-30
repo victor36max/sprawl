@@ -339,4 +339,90 @@ describe('RunConfiguratorPane', () => {
     expect(clickPromptCursor?.handled).toBe(true)
     expect(clickPromptCursor?.focus).toBeUndefined()
   })
+
+  it('disables Launch and Save Defaults, strips FILTRATION, and notifies onStateChanged while inline or harness-pool submenus are open', () => {
+    const terminal = new VirtualTerminal({ columns: 140, rows: 36 })
+    const tui = new TuiAltScreen(terminal, false, undefined, { mouse: false })
+    const theme = createExposureTheme({ color: 'truecolor' })
+    const { r, g, b } = colorToRgb(theme.colors.FILTRATION)
+    const filtrationRgb = `${String(r)};${String(g)};${String(b)}`
+
+    let stateChanges = 0
+    let launchCalls = 0
+    let saveCalls = 0
+    const pane = new RunConfiguratorPane(tui, makeDraft(), theme, {
+      onLaunch: () => {
+        launchCalls += 1
+      },
+      onSaveDefaults: () => {
+        saveCalls += 1
+        return '/tmp/.sprawl/config.json'
+      },
+      onStateChanged: () => {
+        stateChanges += 1
+      },
+    })
+    pane.focused = true
+    pane.setPromptText('Investigate deadlock')
+    pane.handleInput('\t') // focus settings
+    expect(pane.canLaunch()).toBe(true)
+    expect(pane.canSaveDefaults()).toBe(true)
+
+    const getPromptActionCell = (): string => {
+      const lines = pane.render(140)
+      const actionLine = lines.find((line) => stripTerminalSequences(line).includes('Launch Run'))
+      expect(actionLine).toBeDefined()
+      return (actionLine ?? '').split('│')[0] ?? ''
+    }
+
+    // Submenu closed: prompt-column action row uses FILTRATION on both Launch and Save
+    expect(getPromptActionCell()).toContain(filtrationRgb)
+    expect(stripTerminalSequences(pane.render(140).join('\n'))).toContain('[Tab] Switch pane')
+
+    // 1. Open inline submenu (Branch factor, index 0)
+    const changesBeforeInline = stateChanges
+    pane.handleInput('\r')
+    expect(pane.hasActiveSubmenu()).toBe(true)
+    expect(pane.canLaunch()).toBe(false)
+    expect(pane.canSaveDefaults()).toBe(false)
+    expect(stateChanges).toBeGreaterThan(changesBeforeInline)
+    expect(getPromptActionCell()).not.toContain(filtrationRgb)
+    expect(stripTerminalSequences(pane.render(140).join('\n'))).toContain('[Esc] Back')
+
+    // Ctrl+R and Ctrl+S must be inert while submenu is open
+    pane.handleInput('\u0012')
+    pane.handleInput('\u0013')
+    expect(launchCalls).toBe(0)
+    expect(saveCalls).toBe(0)
+
+    // Close inline submenu -> restores Launch/Save availability and notifies onStateChanged
+    const changesBeforeInlineClose = stateChanges
+    pane.handleInput('\u001b')
+    expect(pane.hasActiveSubmenu()).toBe(false)
+    expect(pane.canLaunch()).toBe(true)
+    expect(pane.canSaveDefaults()).toBe(true)
+    expect(stateChanges).toBeGreaterThan(changesBeforeInlineClose)
+    expect(getPromptActionCell()).toContain(filtrationRgb)
+
+    // 2. Open Harness pool submenu (index 6: down x6)
+    for (let i = 0; i < 6; i += 1) {
+      pane.handleInput('\u001b[B')
+    }
+    const changesBeforePool = stateChanges
+    pane.handleInput('\r')
+    expect(pane.hasActiveSubmenu()).toBe(true)
+    expect(pane.canLaunch()).toBe(false)
+    expect(pane.canSaveDefaults()).toBe(false)
+    expect(stateChanges).toBeGreaterThan(changesBeforePool)
+    expect(getPromptActionCell()).not.toContain(filtrationRgb)
+
+    // Close Harness pool submenu -> restores Launch/Save availability and notifies onStateChanged
+    const changesBeforePoolClose = stateChanges
+    pane.handleInput('\u001b')
+    expect(pane.hasActiveSubmenu()).toBe(false)
+    expect(pane.canLaunch()).toBe(true)
+    expect(pane.canSaveDefaults()).toBe(true)
+    expect(stateChanges).toBeGreaterThan(changesBeforePoolClose)
+    expect(getPromptActionCell()).toContain(filtrationRgb)
+  })
 })

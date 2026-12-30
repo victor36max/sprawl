@@ -46,6 +46,7 @@ export interface ExposureLauncherOptions {
 interface LauncherBottomRailState {
   readonly activeTab: LauncherTab
   readonly focusZone: ConfiguratorFocusZone
+  readonly hasActiveSubmenu: boolean
   readonly canLaunch: boolean
   readonly canSave: boolean
   readonly canResume: boolean
@@ -217,6 +218,7 @@ class LauncherBottomRailComponent implements Component {
     if (
       this.railState.activeTab === nextState.activeTab &&
       this.railState.focusZone === nextState.focusZone &&
+      this.railState.hasActiveSubmenu === nextState.hasActiveSubmenu &&
       this.railState.canLaunch === nextState.canLaunch &&
       this.railState.canSave === nextState.canSave &&
       this.railState.canResume === nextState.canResume &&
@@ -245,23 +247,40 @@ class LauncherBottomRailComponent implements Component {
     const action = (key: string, label: string, enabled: boolean, primary = false): string =>
       `${theme.hotkey(key, enabled)} ${theme.style(label, enabled ? (primary ? 'Z10' : 'Z9') : 'Z7', undefined, { bold: enabled && primary })}`
 
+    const right = `${theme.style('^C', 'Z10', undefined, { bold: true })} ${theme.style('Quit', 'Z8')} `
+
     let left: string
     if (railState.activeTab === 'new-run') {
       const launchKey = railState.focusZone === 'prompt' ? 'Enter/^R' : '^R'
-      const items =
-        breakpoint === 'narrow'
-          ? [
-              action('^R', 'Run', railState.canLaunch, true),
-              action('^S', 'Save', railState.canSave),
-              `${theme.style('Tab', 'Z10', undefined, { bold: true })} ${theme.style(railState.focusZone === 'prompt' ? 'Config' : 'Prompt', 'Z8')}`,
-            ]
-          : [
-              action(launchKey, 'Launch Run', railState.canLaunch, true),
-              action('^S', 'Save Defaults', railState.canSave),
-              `${theme.style('Tab', 'Z10', undefined, { bold: true })} ${theme.style(railState.focusZone === 'prompt' ? 'Config' : 'Prompt', 'Z8')}`,
-              `${theme.style('Alt+2', 'Z10', undefined, { bold: true })} ${theme.style('Recent Runs', 'Z8')}`,
-            ]
-      left = ` ${items.join(sep)}`
+      const navItem = railState.hasActiveSubmenu
+        ? `${theme.style('Esc', 'Z10', undefined, { bold: true })} ${theme.style('Back', 'Z8')}`
+        : `${theme.style('Tab', 'Z10', undefined, { bold: true })} ${theme.style(railState.focusZone === 'prompt' ? 'Config' : 'Prompt', 'Z8')}`
+      if (breakpoint === 'narrow') {
+        const items = [
+          action('^R', 'Run', railState.canLaunch, true),
+          action('^S', 'Save', railState.canSave),
+          navItem,
+        ]
+        left = ` ${items.join(sep)}`
+      } else {
+        const recentRunsItem = `${theme.style('Alt+2', 'Z10', undefined, { bold: true })} ${theme.style('Recent Runs', 'Z8')}`
+        const fullLeft = ` ${[
+          action(launchKey, 'Launch Run', railState.canLaunch, true),
+          action('^S', 'Save Defaults', railState.canSave),
+          navItem,
+          recentRunsItem,
+        ].join(sep)}`
+        if (visibleWidth(fullLeft) + visibleWidth(right) + 1 <= safeWidth) {
+          left = fullLeft
+        } else {
+          left = ` ${[
+            action(launchKey, 'Launch', railState.canLaunch, true),
+            action('^S', 'Save', railState.canSave),
+            navItem,
+            recentRunsItem,
+          ].join(sep)}`
+        }
+      }
     } else if (railState.canResume) {
       const items =
         breakpoint === 'narrow'
@@ -302,7 +321,6 @@ class LauncherBottomRailComponent implements Component {
       left = ` ${items.join(sep)}`
     }
 
-    const right = `${theme.style('^C', 'Z10', undefined, { bold: true })} ${theme.style('Quit', 'Z8')} `
     const line = theme.alignLeftRight(left, right, safeWidth, 'Z2')
     this.cachedWidth = safeWidth
     this.cachedLines = [line]
@@ -493,6 +511,7 @@ export class ExposureLauncherTui {
     return {
       activeTab: this.activeTab,
       focusZone: this.configurator.getFocusZone(),
+      hasActiveSubmenu: this.configurator.hasActiveSubmenu(),
       canLaunch: this.configurator.canLaunch(),
       canSave: this.configurator.canSaveDefaults(),
       canResume: selectedRun !== undefined && isResumableRunStatus(selectedRun.status),

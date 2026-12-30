@@ -353,4 +353,46 @@ describe('settings-submenus', () => {
       }
     }
   })
+
+  it('distinguishes active vs inactive preset chips under NO_COLOR as presets cycle and custom values clear selection', () => {
+    const theme = createExposureTheme({ color: 'none' })
+    const editor = new InlineValueEditorSubmenu({
+      title: 'Max time (--max-time)',
+      subtitle: 'Optional duration or empty for no limit.',
+      initialValue: '',
+      presets: ['', '15m', '30m', '1h', '2h'],
+      theme,
+      onConfirm: () => {},
+      onCancel: () => {},
+    })
+    editor.focused = true
+
+    for (const width of [60, 90, 140]) {
+      const lines = editor.render(width)
+      const presetLine = lines.find((line) => line.includes('Presets:'))
+      expect(presetLine).toBeDefined()
+      expect(presetLine).toContain('Presets: [none] 15m 30m 1h 2h')
+      expect(presetLine).not.toContain('[15m]')
+      expect(presetLine).not.toContain('[30m]')
+      for (const line of lines) {
+        expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+        expect(line).not.toContain('\u001b[')
+      }
+    }
+
+    // Tab cycles selection from '' (none) -> '15m'
+    editor.handleInput('\t')
+    const afterTabLine = editor.render(90).find((line) => line.includes('Presets:'))
+    expect(afterTabLine).toContain('Presets: none [15m] 30m 1h 2h')
+    expect(afterTabLine).not.toContain('[none]')
+
+    // Custom non-preset value leaves all preset chips unbracketed
+    editor.handleInput('\u0015')
+    for (const ch of '45m') {
+      editor.handleInput(ch)
+    }
+    const customLine = editor.render(90).find((line) => line.includes('Presets:'))
+    expect(customLine).toContain('Presets: none 15m 30m 1h 2h')
+    expect(customLine).not.toContain('[')
+  })
 })

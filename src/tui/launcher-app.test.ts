@@ -415,4 +415,108 @@ describe('ExposureLauncherTui', () => {
     term2.sendInput('q')
     expect(await run2).toEqual({ kind: 'quit' })
   })
+
+  it('strips FILTRATION from bottom rail ^R/^S and switches Tab to Esc Back while a configurator submenu is open', () => {
+    const term = new VirtualTerminal({ columns: 140, rows: 34 })
+    const launcher = new ExposureLauncherTui({
+      draft: makeDraft(),
+      recentRuns: RECENT_RUNS,
+      workspaceLabel: 'sprawl',
+      workspaceMode: 'repo',
+      terminal: term,
+      themeOptions: { color: 'truecolor' },
+      onSaveDefaults: () => '/tmp/.sprawl/config.json',
+    })
+    const { r, g, b } = colorToRgb(launcher.theme.colors.FILTRATION)
+    const filtrationRgb = `${String(r)};${String(g)};${String(b)}`
+
+    launcher.start()
+    launcher.configurator.setPromptText('Optimize cache eviction')
+    term.sendInput('\t') // focus settings
+    launcher.tui.renderNow()
+
+    const railBefore = launcher.tui.getScreenLines()[33] ?? ''
+    expect(railBefore).toContain(filtrationRgb)
+    expect(stripTerminalSequences(railBefore)).toContain('Tab Prompt')
+
+    // Open inline submenu (Branch factor, index 0) -> bottom rail strips FILTRATION and shows Esc Back
+    term.sendInput('\r')
+    launcher.tui.renderNow()
+    expect(launcher.configurator.hasActiveSubmenu()).toBe(true)
+    const railInlineOpen = launcher.tui.getScreenLines()[33] ?? ''
+    expect(railInlineOpen).not.toContain(filtrationRgb)
+    const railInlinePlain = stripTerminalSequences(railInlineOpen)
+    expect(railInlinePlain).toContain('^R Launch Run')
+    expect(railInlinePlain).toContain('^S Save Defaults')
+    expect(railInlinePlain).toContain('Esc Back')
+    expect(railInlinePlain).not.toContain('Tab Prompt')
+
+    // Close inline submenu -> FILTRATION and Tab Prompt return
+    term.sendInput('\u001b')
+    launcher.tui.renderNow()
+    expect(launcher.configurator.hasActiveSubmenu()).toBe(false)
+    const railAfterInline = launcher.tui.getScreenLines()[33] ?? ''
+    expect(railAfterInline).toContain(filtrationRgb)
+    expect(stripTerminalSequences(railAfterInline)).toContain('Tab Prompt')
+
+    // Open Harness pool submenu (down x6 -> Enter) -> bottom rail strips FILTRATION again
+    for (let i = 0; i < 6; i += 1) {
+      term.sendInput('\u001b[B')
+    }
+    term.sendInput('\r')
+    launcher.tui.renderNow()
+    expect(launcher.configurator.hasActiveSubmenu()).toBe(true)
+    const railPoolOpen = launcher.tui.getScreenLines()[33] ?? ''
+    expect(railPoolOpen).not.toContain(filtrationRgb)
+    expect(stripTerminalSequences(railPoolOpen)).toContain('Esc Back')
+
+    // Close Harness pool submenu -> FILTRATION returns
+    term.sendInput('\u001b')
+    launcher.tui.renderNow()
+    expect(launcher.configurator.hasActiveSubmenu()).toBe(false)
+    expect(launcher.tui.getScreenLines()[33] ?? '').toContain(filtrationRgb)
+
+    launcher.stop()
+  })
+
+  it('fits Launcher bottom rail at 80 cols (Medium lower bound) in NO_COLOR and truecolor without clipping Alt+2 Recent Runs', () => {
+    for (const color of ['none', 'truecolor'] as const) {
+      const term = new VirtualTerminal({ columns: 80, rows: 30 })
+      const launcher = new ExposureLauncherTui({
+        draft: makeDraft(),
+        recentRuns: RECENT_RUNS,
+        workspaceLabel: 'sprawl',
+        workspaceMode: 'repo',
+        terminal: term,
+        themeOptions: { color },
+        onSaveDefaults: () => '/tmp/.sprawl/config.json',
+      })
+      launcher.configurator.setPromptText('Benchmark SQLite WAL throughput')
+
+      const frame80 = launcher.renderFrame(80, 30)
+      const rail80 = frame80[frame80.length - 1] ?? ''
+      const plain80 = stripTerminalSequences(rail80)
+      expect(visibleWidth(rail80)).toBeLessThanOrEqual(80)
+      expect(plain80).toContain('Enter/^R')
+      expect(plain80).toContain('^S')
+      expect(plain80).toContain('Tab Config')
+      expect(plain80).toContain('Alt+2 Recent Runs')
+      expect(plain80).toContain('^C Quit')
+      expect(plain80).not.toContain('…')
+      if (color === 'none') {
+        expect(hasColorOrStyleSgr(rail80)).toBe(false)
+      }
+
+      // At 90 cols, full Medium labels fit cleanly without clipping
+      const frame90 = launcher.renderFrame(90, 30)
+      const rail90 = frame90[frame90.length - 1] ?? ''
+      const plain90 = stripTerminalSequences(rail90)
+      expect(visibleWidth(rail90)).toBeLessThanOrEqual(90)
+      expect(plain90).toContain('Launch Run')
+      expect(plain90).toContain('Save Defaults')
+      expect(plain90).toContain('Alt+2 Recent Runs')
+      expect(plain90).toContain('^C Quit')
+      expect(plain90).not.toContain('…')
+    }
+  })
 })

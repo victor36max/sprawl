@@ -237,13 +237,15 @@ export class InlineValueEditorSubmenu implements Component, Focusable {
       const chips = this.options.presets
         .map((preset) => {
           const displayLabel = preset.length === 0 ? 'none' : preset
-          return preset === current
-            ? theme.isNoColor
-              ? `[${displayLabel}]`
-              : this.isFocused
-                ? theme.style(` ${displayLabel} `, 'Z0', 'FILTRATION', { bold: true })
-                : theme.style(` ${displayLabel} `, 'Z10', 'Z5', { bold: true })
-            : theme.style(`[${displayLabel}]`, 'Z8')
+          if (preset === current) {
+            if (theme.isNoColor) {
+              return `[${displayLabel}]`
+            }
+            return this.isFocused
+              ? theme.style(` ${displayLabel} `, 'Z0', 'FILTRATION', { bold: true })
+              : theme.style(` ${displayLabel} `, 'Z10', 'Z5', { bold: true })
+          }
+          return theme.isNoColor ? displayLabel : theme.style(`[${displayLabel}]`, 'Z8')
         })
         .join(' ')
       lines.push(theme.paintLine(`  ${theme.style('Presets:', 'Z8')} ${chips}`, safeWidth, bg))

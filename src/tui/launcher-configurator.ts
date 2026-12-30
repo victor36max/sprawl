@@ -195,11 +195,15 @@ export class RunConfiguratorPane implements Component, Focusable {
   }
 
   canLaunch(): boolean {
-    return this.draft.prompt.trim().length > 0 && this.draft.activePool.length > 0
+    return (
+      !this.hasActiveSubmenu() &&
+      this.draft.prompt.trim().length > 0 &&
+      this.draft.activePool.length > 0
+    )
   }
 
   canSaveDefaults(): boolean {
-    return this.draft.activePool.length > 0
+    return !this.hasActiveSubmenu() && this.draft.activePool.length > 0
   }
 
   getStackedSettingsStartRow(): number {
@@ -255,7 +259,12 @@ export class RunConfiguratorPane implements Component, Focusable {
       bgToken: 'Z4',
       isFocused: this.isFocused && this.focusZone === 'settings',
       onSubmenuChange: (submenu) => {
+        if (this.activeSubmenu === submenu) {
+          return
+        }
         this.activeSubmenu = submenu
+        this.invalidate()
+        this.callbacks.onStateChanged?.()
       },
       done,
       onAfterChange: () => {
@@ -389,6 +398,8 @@ export class RunConfiguratorPane implements Component, Focusable {
           })
           poolMenu.focused = this.isFocused && this.focusZone === 'settings'
           this.activeSubmenu = poolMenu
+          this.invalidate()
+          this.callbacks.onStateChanged?.()
           return poolMenu
         },
       },
@@ -849,7 +860,10 @@ export class RunConfiguratorPane implements Component, Focusable {
       ? theme.style('▎', 'FILTRATION', undefined, { bold: true })
       : theme.style(' ', 'Z6')
     const headerLeft = `${headingMarker} ${theme.style('RUN CONFIGURATION', isSettingsActive ? 'Z10' : 'Z8', undefined, { bold: isSettingsActive })}`
-    const headerRight = safeWidth >= 42 ? theme.style('[Tab] Switch pane ', 'Z7') : ''
+    const headerRight =
+      safeWidth >= 42
+        ? theme.style(this.activeSubmenu !== undefined ? '[Esc] Back ' : '[Tab] Switch pane ', 'Z7')
+        : ''
     lines.push(theme.alignLeftRight(headerLeft, headerRight, safeWidth, bg))
     lines.push(theme.paintLine(theme.style('─'.repeat(safeWidth), 'Z5'), safeWidth, bg))
 
