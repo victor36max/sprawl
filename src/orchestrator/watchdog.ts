@@ -140,9 +140,7 @@ export class SwarmWatchdog {
   }
 
   registerAgent(agentId: string): void {
-    const tracker = this.getOrCreateTracker(agentId)
-    tracker.lastProgressMs = this.nowMs()
-    tracker.stallReported = false
+    this.getOrCreateTracker(agentId)
   }
 
   /**
@@ -195,7 +193,7 @@ export class SwarmWatchdog {
   }
 
   /**
-   * Records concrete progress (score improvement, child spawn, human steering, or wake).
+   * Records concrete progress (score improvement, novel finding, child spawn, or human steering).
    */
   recordProgress(agentId: string): void {
     const tracker = this.getOrCreateTracker(agentId)

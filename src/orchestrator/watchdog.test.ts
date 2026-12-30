@@ -459,4 +459,58 @@ describe('SwarmWatchdog', () => {
     expect(afterCriticFailSweep.stalls[0]?.agent.id).toBe(openWorker.id)
     expect(afterCriticFailSweep.stalls[0]?.reason).toBe('time_budget_exceeded')
   })
+
+  it('preserves existing progress budgets when registerAgent() is called again on subsequent wakes', () => {
+    const store = createTestStore()
+    const { run, channels } = store.createRun({
+      id: 'run-wd-register-idempotent',
+      prompt: 'Preserve watchdog progress across wakes',
+      mode: 'non-repo',
+      rootPath: '/tmp/test',
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 10,
+      maxConcurrent: 2,
+    })
+
+    const worker = store.createAgent({
+      id: 'w1',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'H1',
+      angle: 'A1',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'running',
+      workspacePath: '/tmp/w1',
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    let now = 1_000
+    const wd = new SwarmWatchdog({
+      store,
+      runId: run.id,
+      startedAtMs: now,
+      nowMs: () => now,
+      config: { defaultTurnBudget: 2, defaultIdleMs: 1_000 },
+    })
+
+    wd.registerAgent(worker.id)
+    expect(wd.recordTurnCompleted(worker.id)).toBeNull() // turn 1 of 2
+
+    // Subsequent wake re-registering an existing agent MUST NOT reset lastProgressMs or turnsSinceProgress
+    now += 600
+    wd.registerAgent(worker.id)
+    now += 500 // total 1,100ms since initial start (>= defaultIdleMs 1,000ms)
+    const idleSweep = wd.sweep()
+    expect(idleSweep.stalls).toHaveLength(1)
+    expect(idleSweep.stalls[0]?.agent.id).toBe(worker.id)
+    expect(idleSweep.stalls[0]?.reason).toBe('time_budget_exceeded')
+
+    // Re-registering again MUST NOT clear stallReported or trigger duplicate stall notifications
+    now += 500
+    wd.registerAgent(worker.id)
+    expect(wd.sweep().stalls).toEqual([])
+    expect(wd.recordTurnCompleted(worker.id)).toBeNull()
+  })
 })

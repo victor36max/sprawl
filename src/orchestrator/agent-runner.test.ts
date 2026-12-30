@@ -1507,4 +1507,540 @@ describe('AgentRunner', () => {
     expect(a1Reacquired).toBe(true)
     sem.release(a1.id)
   })
+
+  it('prevents stale session exit across await onReconcileStore() from clobbering a restarted session or failing after restart', async () => {
+    const root = makeTempDir('sprawl-runner-reconcile-race-')
+    const detection = await detectWorkspace(root)
+    const wm = createWorkspaceManager({ runId: 'runner-reconcile-race', detection })
+    await wm.init()
+
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    const { run, channels } = store.createRun({
+      id: 'runner-reconcile-race',
+      prompt: 'Stale exit across onReconcileStore vs fresh wake',
+      mode: 'non-repo',
+      rootPath: root,
+      branchFactor: 2,
+      maxDepth: 1,
+      maxAgents: 4,
+      maxConcurrent: 2,
+    })
+    const ws1 = await wm.createRootWorkspace('a1')
+    const ws2 = await wm.createRootWorkspace('a2')
+    const a1 = store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'H1',
+      angle: 'A1',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'queued',
+      workspacePath: ws1.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+    const a2 = store.createAgent({
+      id: 'a2',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'H2',
+      angle: 'A2',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'queued',
+      workspacePath: ws2.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    let a1StartCount = 0
+    let a2StartCount = 0
+    let a1Queue1: AsyncEventQueue<AgentTurnEvent> | undefined
+    let a1Queue2: AsyncEventQueue<AgentTurnEvent> | undefined
+    let a2Queue1: AsyncEventQueue<AgentTurnEvent> | undefined
+
+    let gateReconcile = false
+    let reconcileEntered!: () => void
+    let reconcileEnteredPromise = new Promise<void>((r) => {
+      reconcileEntered = r
+    })
+    let releaseReconcile!: () => void
+    let reconcileGate = new Promise<void>((r) => {
+      releaseReconcile = r
+    })
+
+    let resolveA1Slept!: () => void
+    let a1SleptPromise = new Promise<void>((r) => {
+      resolveA1Slept = r
+    })
+    let resolveA2Slept!: () => void
+    const a2SleptPromise = new Promise<void>((r) => {
+      resolveA2Slept = r
+    })
+
+    const driver: CliDriver = {
+      kind: 'agy',
+      async checkAvailable() {
+        return { available: true }
+      },
+      async start(opts): Promise<AgentSessionHandle> {
+        const q = new AsyncEventQueue<AgentTurnEvent>()
+        if (opts.agentId === a1.id) {
+          a1StartCount += 1
+          if (a1StartCount === 1) {
+            a1Queue1 = q
+            q.push({ type: 'turn_complete' })
+          } else {
+            a1Queue2 = q
+          }
+        } else {
+          a2StartCount += 1
+          a2Queue1 = q
+          q.push({ type: 'turn_complete' })
+        }
+        return {
+          pid: undefined,
+          sessionId: `sess-${opts.agentId}-${String(opts.agentId === a1.id ? a1StartCount : a2StartCount)}`,
+          async sendTurn() {},
+          events: () => q,
+          async stop() {
+            q.close()
+          },
+        }
+      },
+    }
+
+    const sem = new ConcurrencySemaphore(2)
+    const router = new MessageRouter({ store, runId: run.id, onWakeAgent: () => {} })
+    const wd = new SwarmWatchdog({ store, runId: run.id, startedAtMs: 0 })
+    const duplicateWakes: string[] = []
+    const stalls: string[] = []
+
+    const runner = trackRunner(
+      new AgentRunner({
+        runId: run.id,
+        store,
+        workspaceManager: wm,
+        drivers: new Map<HarnessKind, CliDriver>([['agy', driver]]),
+        config: CONFIG,
+        semaphore: sem,
+        router,
+        watchdog: wd,
+        callbacks: {
+          emit: () => {},
+          getMcpEndpointUrl: () => '',
+          isRunActive: () => true,
+          onReconcileStore: async () => {
+            if (gateReconcile) {
+              gateReconcile = false
+              reconcileEntered()
+              await reconcileGate
+            }
+          },
+          onCheckRunCaps: async () => false,
+          onStallDetected: async (d) => {
+            stalls.push(`${d.agent.id}:${d.reason}`)
+          },
+          onAgentFailed: async () => {},
+          onAgentSlept: (agent) => {
+            if (agent.id === a1.id) {
+              resolveA1Slept()
+            } else if (agent.id === a2.id) {
+              resolveA2Slept()
+            }
+          },
+          onSessionExited: () => {},
+          onScheduleWake: (agentId, reason) => {
+            duplicateWakes.push(`${agentId}:${reason}`)
+          },
+        },
+      }),
+    )
+
+    // --- Part A: Clean exit of warm sleeping session while a wake arrives mid-reconcile ---
+    await sem.acquire(a1.id)
+    expect(await runner.startOrWakeAgent(a1.id, { resumed: false, isWake: false })).toBe(true)
+    await a1SleptPromise
+    expect(store.getAgent(a1.id)?.status).toBe('sleeping')
+
+    // Arm reconcile gate and exit warm session 1 cleanly
+    gateReconcile = true
+    a1Queue1?.push({ type: 'exit', exitCode: 0 })
+    a1Queue1?.close()
+    await reconcileEnteredPromise
+
+    // Wake a1 while entry1 is suspended inside onReconcileStore()
+    store.transitionAgentStatus(a1.id, 'queued')
+    router.enqueueDirectPrompt(a1.id, 'Wake message while old session exits')
+    await sem.acquire(a1.id)
+    const wakePromise = runner.startOrWakeAgent(a1.id, { resumed: true, isWake: true })
+
+    // Give microtasks a chance to run: entry2 MUST wait for entry1.done before starting
+    await new Promise((r) => setTimeout(r, 20))
+    expect(a1StartCount).toBe(1)
+
+    // Release reconcile -> entry1 finishes cleanly without clobbering, then entry2 starts
+    releaseReconcile()
+    expect(await wakePromise).toBe(true)
+    expect(a1StartCount).toBe(2)
+    expect(store.getAgent(a1.id)?.status).toBe('running')
+    expect(router.isInTurn(a1.id)).toBe(true)
+    expect(sem.hasActive(a1.id)).toBe(true)
+    expect(duplicateWakes).toEqual([])
+    expect(stalls).toEqual([])
+
+    // Finish entry2's turn cleanly
+    a1SleptPromise = new Promise<void>((r) => {
+      resolveA1Slept = r
+    })
+    a1Queue2?.push({ type: 'turn_complete' })
+    await a1SleptPromise
+    expect(store.getAgent(a1.id)?.status).toBe('sleeping')
+    expect(sem.hasActive(a1.id)).toBe(false)
+
+    // --- Part B: Crash exit across onReconcileStore() marks agent failed and aborts pending wake ---
+    await sem.acquire(a2.id)
+    expect(await runner.startOrWakeAgent(a2.id, { resumed: false, isWake: false })).toBe(true)
+    await a2SleptPromise
+
+    reconcileEnteredPromise = new Promise<void>((r) => {
+      reconcileEntered = r
+    })
+    reconcileGate = new Promise<void>((r) => {
+      releaseReconcile = r
+    })
+    gateReconcile = true
+    a2Queue1?.push({ type: 'exit', exitCode: 137 })
+    a2Queue1?.close()
+    await reconcileEnteredPromise
+
+    store.transitionAgentStatus(a2.id, 'queued')
+    router.enqueueDirectPrompt(a2.id, 'Wake racing crash exit')
+    await sem.acquire(a2.id)
+    const crashWakePromise = runner.startOrWakeAgent(a2.id, { resumed: true, isWake: true })
+
+    releaseReconcile()
+    expect(await crashWakePromise).toBe(false)
+    expect(a2StartCount).toBe(1)
+    expect(store.getAgent(a2.id)?.status).toBe('failed')
+    expect(sem.hasActive(a2.id)).toBe(false)
+  })
+
+  it('does not reset watchdog turn or time progress budgets on warm or fresh wakes without genuine progress', async () => {
+    const root = makeTempDir('sprawl-runner-wd-budget-')
+    const detection = await detectWorkspace(root)
+    const wm = createWorkspaceManager({ runId: 'runner-wd-budget', detection })
+    await wm.init()
+
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    const { run, channels } = store.createRun({
+      id: 'runner-wd-budget',
+      prompt: 'Watchdog progress budget across repeated wakes',
+      mode: 'non-repo',
+      rootPath: root,
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 6,
+      maxConcurrent: 2,
+    })
+    const ws1 = await wm.createRootWorkspace('a1')
+    const ws2 = await wm.createRootWorkspace('a2')
+    const a1 = store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Warm looping worker',
+      angle: 'A1',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'queued',
+      workspacePath: ws1.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+    const a2 = store.createAgent({
+      id: 'a2',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Fresh restarting worker',
+      angle: 'A2',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'queued',
+      workspacePath: ws2.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    let now = 1_000
+    let a1Queue: AsyncEventQueue<AgentTurnEvent> | undefined
+    let a2StartCount = 0
+    let a2Queue1: AsyncEventQueue<AgentTurnEvent> | undefined
+    let a2Queue2: AsyncEventQueue<AgentTurnEvent> | undefined
+
+    let resolveA1Slept!: () => void
+    let a1SleptPromise = new Promise<void>((r) => {
+      resolveA1Slept = r
+    })
+    let resolveA2Slept!: () => void
+    const a2SleptPromise = new Promise<void>((r) => {
+      resolveA2Slept = r
+    })
+    let resolveA2Exited!: () => void
+    const a2ExitedPromise = new Promise<void>((r) => {
+      resolveA2Exited = r
+    })
+
+    const driver: CliDriver = {
+      kind: 'agy',
+      async checkAvailable() {
+        return { available: true }
+      },
+      async start(opts): Promise<AgentSessionHandle> {
+        const q = new AsyncEventQueue<AgentTurnEvent>()
+        if (opts.agentId === a1.id) {
+          a1Queue = q
+          q.push({ type: 'turn_complete' })
+          return {
+            pid: undefined,
+            sessionId: 'sess-warm-wd',
+            async sendTurn() {
+              q.push({ type: 'turn_complete' })
+            },
+            events: () => q,
+            async stop() {
+              q.close()
+            },
+          }
+        }
+        a2StartCount += 1
+        if (a2StartCount === 1) {
+          a2Queue1 = q
+          q.push({ type: 'turn_complete' })
+        } else {
+          a2Queue2 = q
+        }
+        return {
+          pid: undefined,
+          sessionId: 'sess-cold-wd',
+          async sendTurn() {},
+          events: () => q,
+          async stop() {
+            q.close()
+          },
+        }
+      },
+    }
+
+    const sem = new ConcurrencySemaphore(2)
+    const router = new MessageRouter({ store, runId: run.id, onWakeAgent: () => {} })
+    const wd = new SwarmWatchdog({
+      store,
+      runId: run.id,
+      startedAtMs: now,
+      nowMs: () => now,
+      config: { turnBudgetByDepth: { 0: 2 }, defaultIdleMs: 1_000 },
+    })
+    const detectedStalls: Array<{ agentId: string; reason: string }> = []
+
+    const runner = trackRunner(
+      new AgentRunner({
+        runId: run.id,
+        store,
+        workspaceManager: wm,
+        drivers: new Map<HarnessKind, CliDriver>([['agy', driver]]),
+        config: CONFIG,
+        semaphore: sem,
+        router,
+        watchdog: wd,
+        callbacks: {
+          emit: () => {},
+          getMcpEndpointUrl: () => '',
+          isRunActive: () => true,
+          onReconcileStore: async () => {},
+          onCheckRunCaps: async () => false,
+          onStallDetected: async (d) => {
+            detectedStalls.push({ agentId: d.agent.id, reason: d.reason })
+          },
+          onAgentFailed: async () => {},
+          onAgentSlept: (agent) => {
+            if (agent.id === a1.id) {
+              resolveA1Slept()
+            } else if (agent.id === a2.id) {
+              resolveA2Slept()
+            }
+          },
+          onSessionExited: (agentId) => {
+            if (agentId === a2.id && a2StartCount === 1) {
+              resolveA2Exited()
+            }
+          },
+          onScheduleWake: () => {},
+        },
+      }),
+    )
+
+    // 1. Warm wake by verifier failure / scoped chatter MUST NOT reset turnsSinceProgress
+    await sem.acquire(a1.id)
+    expect(await runner.startOrWakeAgent(a1.id, { resumed: false, isWake: false })).toBe(true)
+    await a1SleptPromise
+    expect(detectedStalls).toEqual([])
+
+    a1SleptPromise = new Promise<void>((r) => {
+      resolveA1Slept = r
+    })
+    router.enqueueDirectPrompt(a1.id, 'Verifier failed with exit code 1 (retry)')
+    store.transitionAgentStatus(a1.id, 'queued')
+    await sem.acquire(a1.id)
+    expect(await runner.startOrWakeAgent(a1.id, { resumed: true, isWake: true })).toBe(true)
+    await a1SleptPromise
+
+    expect(detectedStalls).toContainEqual({
+      agentId: a1.id,
+      reason: 'turn_budget_exceeded',
+    })
+    expect(a1Queue).toBeDefined()
+
+    // 2. Cold/fresh wake MUST NOT reset lastProgressMs so idle budget still triggers
+    await sem.acquire(a2.id)
+    expect(await runner.startOrWakeAgent(a2.id, { resumed: false, isWake: false })).toBe(true)
+    await a2SleptPromise
+
+    // Queue sibling #scoped chatter before warm handle closes cleanly so clean-exit does not
+    // pre-emptively mark stallReported; then wake a2 into a fresh session after advancing clock.
+    now += 600
+    router.enqueueDirectPrompt(a2.id, 'Sibling chatter on #scoped')
+    a2Queue1?.push({ type: 'exit', exitCode: 0 })
+    a2Queue1?.close()
+    await a2ExitedPromise
+
+    store.transitionAgentStatus(a2.id, 'queued')
+    await sem.acquire(a2.id)
+    expect(await runner.startOrWakeAgent(a2.id, { resumed: true, isWake: true })).toBe(true)
+
+    now += 500 // 1,100ms elapsed since initial launch without progress (>= 1,000ms idle budget)
+    const sweep = wd.sweep()
+    expect(
+      sweep.stalls.some((s) => s.agent.id === a2.id && s.reason === 'time_budget_exceeded'),
+    ).toBe(true)
+    a2Queue2?.push({ type: 'turn_complete' })
+  })
+
+  it('stops handle, ends turn, and frees slot when stopAgent/expand races in-flight driver.start()', async () => {
+    const root = makeTempDir('sprawl-runner-expand-start-')
+    const detection = await detectWorkspace(root)
+    const wm = createWorkspaceManager({ runId: 'runner-expand-start', detection })
+    await wm.init()
+
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    const { run, channels } = store.createRun({
+      id: 'runner-expand-start',
+      prompt: 'Expand racing in-flight driver.start',
+      mode: 'non-repo',
+      rootPath: root,
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 6,
+      maxConcurrent: 1,
+    })
+    const ws1 = await wm.createRootWorkspace('a1')
+    const a1 = store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'H1',
+      angle: 'A1',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'queued',
+      workspacePath: ws1.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    let startEntered!: () => void
+    const startEnteredPromise = new Promise<void>((r) => {
+      startEntered = r
+    })
+    let releaseStart!: () => void
+    const startGate = new Promise<void>((r) => {
+      releaseStart = r
+    })
+    const stoppedSignals: Array<NodeJS.Signals | undefined> = []
+
+    const driver: CliDriver = {
+      kind: 'agy',
+      async checkAvailable() {
+        return { available: true }
+      },
+      async start(): Promise<AgentSessionHandle> {
+        startEntered()
+        await startGate
+        const q = new AsyncEventQueue<AgentTurnEvent>()
+        return {
+          pid: undefined,
+          sessionId: 'sess-aborted-expand',
+          async sendTurn() {},
+          events: () => q,
+          async stop(sig) {
+            stoppedSignals.push(sig)
+            q.close()
+          },
+        }
+      },
+    }
+
+    const sem = new ConcurrencySemaphore(1)
+    const router = new MessageRouter({ store, runId: run.id, onWakeAgent: () => {} })
+    const wd = new SwarmWatchdog({ store, runId: run.id, startedAtMs: 0 })
+    let expanding = false
+
+    const runner = trackRunner(
+      new AgentRunner({
+        runId: run.id,
+        store,
+        workspaceManager: wm,
+        drivers: new Map<HarnessKind, CliDriver>([['agy', driver]]),
+        config: { ...CONFIG, maxConcurrent: 1 },
+        semaphore: sem,
+        router,
+        watchdog: wd,
+        callbacks: {
+          emit: () => {},
+          getMcpEndpointUrl: () => '',
+          isRunActive: () => true,
+          isAgentExpanding: (id) => expanding && id === a1.id,
+          onReconcileStore: async () => {},
+          onCheckRunCaps: async () => false,
+          onStallDetected: async () => {},
+          onAgentFailed: async () => {},
+          onAgentSlept: () => {},
+          onSessionExited: () => {},
+          onScheduleWake: () => {},
+        },
+      }),
+    )
+
+    await sem.acquire(a1.id)
+    const startPromise = runner.startOrWakeAgent(a1.id, { resumed: false, isWake: false })
+    await startEnteredPromise
+
+    // Simulate expandBranch marking agent expanding and calling stopAgent while driver.start() is pending
+    expanding = true
+    const stopPromise = runner.stopAgent(a1.id, 'SIGTERM')
+
+    // Release driver.start(): runner must immediately stop handle, release slot, and return false
+    releaseStart()
+    const started = await startPromise
+    await stopPromise
+
+    expect(started).toBe(false)
+    expect(stoppedSignals).toEqual(['SIGTERM'])
+    expect(runner.hasLiveSession(a1.id)).toBe(false)
+    expect(router.isInTurn(a1.id)).toBe(false)
+    expect(sem.hasActive(a1.id)).toBe(false)
+    expect(sem.activeCount).toBe(0)
+  })
 })

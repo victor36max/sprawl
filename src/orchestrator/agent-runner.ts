@@ -76,6 +76,11 @@ export interface AgentRunnerOptions {
  * Manages live `AgentSessionHandle` lifecycles, normalized JSONL log persistence,
  * turn-boundary push delivery via `sendTurn()`, warm wakeups, and clean teardown.
  */
+interface StartingSessionEntry {
+  stopRequested: boolean
+  readonly done: Promise<void>
+}
+
 export class AgentRunner {
   private readonly runId: string
   private readonly store: SprawlStore
@@ -92,6 +97,8 @@ export class AgentRunner {
   private readonly clock: Clock | undefined
 
   private readonly liveSessions = new Map<string, LiveSessionEntry>()
+  private readonly startingSessions = new Map<string, StartingSessionEntry>()
+  private readonly pendingStarts = new Set<string>()
   private readonly trackedSessions = new Set<LiveSessionEntry>()
   private readonly logWrites = new Map<string, Promise<void>>()
 
@@ -138,14 +145,40 @@ export class AgentRunner {
     agentId: string,
     options: { readonly resumed: boolean; readonly isWake: boolean },
   ): Promise<boolean> {
+    this.pendingStarts.add(agentId)
+    try {
+      for (;;) {
+        const existing = this.liveSessions.get(agentId)
+        if (existing === undefined || (!existing.exited && !existing.stopRequested)) {
+          break
+        }
+        await existing.done.catch(() => {})
+      }
+    } finally {
+      this.pendingStarts.delete(agentId)
+    }
+
     const run = this.store.getRun(this.runId)
     const agent = this.store.getAgent(agentId)
-    if (run === null || agent === null || TERMINAL_AGENT_STATUSES.has(agent.status)) {
-      this.semaphore.release(agentId)
+    if (
+      run === null ||
+      agent === null ||
+      TERMINAL_AGENT_STATUSES.has(agent.status) ||
+      !this.callbacks.isRunActive() ||
+      this.callbacks.isAgentExpanding?.(agentId) === true
+    ) {
+      if (this.semaphore.hasActive(agentId)) {
+        this.semaphore.release(agentId)
+      }
       return false
     }
-    if (!this.callbacks.isRunActive()) {
-      this.semaphore.release(agentId)
+
+    // If an exiting session released this agent's slot while we awaited existing.done,
+    // re-acquire non-blockingly so we never violate --max-concurrent.
+    if (!this.semaphore.hasActive(agentId) && !this.semaphore.tryAcquire(agentId)) {
+      if (this.router.hasPendingWork(agentId)) {
+        this.callbacks.onScheduleWake(agentId, 'slot_reacquire_after_exit', 8)
+      }
       return false
     }
 
@@ -162,6 +195,11 @@ export class AgentRunner {
    * and waits for its consumer loop and log flushes to finish.
    */
   async stopAgent(agentId: string, signal: NodeJS.Signals = 'SIGTERM'): Promise<void> {
+    const starting = this.startingSessions.get(agentId)
+    if (starting !== undefined) {
+      starting.stopRequested = true
+      await starting.done.catch(() => {})
+    }
     const entry = this.liveSessions.get(agentId)
     if (entry === undefined) {
       this.semaphore.release(agentId)
@@ -187,6 +225,9 @@ export class AgentRunner {
    * top-level teardown still awaits `stopAll()` to guarantee zero leaked processes.
    */
   signalStopAll(signal: NodeJS.Signals = 'SIGTERM'): void {
+    for (const starting of this.startingSessions.values()) {
+      starting.stopRequested = true
+    }
     for (const entry of this.trackedSessions) {
       entry.stopRequested = true
       void entry.handle.stop(signal).catch(() => {})
@@ -197,13 +238,28 @@ export class AgentRunner {
    * Stops all live agent sessions cleanly and waits for every consumer loop and JSONL log flush.
    */
   async stopAll(signal: NodeJS.Signals = 'SIGTERM'): Promise<void> {
+    for (const starting of this.startingSessions.values()) {
+      starting.stopRequested = true
+    }
     const entries = [...this.trackedSessions]
     for (const entry of entries) {
       entry.stopRequested = true
     }
     await Promise.allSettled(entries.map((entry) => entry.handle.stop(signal)))
-    await Promise.allSettled(entries.map((entry) => entry.done))
+    await Promise.allSettled([
+      ...entries.map((entry) => entry.done),
+      ...[...this.startingSessions.values()].map((starting) => starting.done),
+    ])
+    const remaining = [...this.trackedSessions]
+    if (remaining.length > 0) {
+      for (const entry of remaining) {
+        entry.stopRequested = true
+      }
+      await Promise.allSettled(remaining.map((entry) => entry.handle.stop(signal)))
+      await Promise.allSettled(remaining.map((entry) => entry.done))
+    }
     await Promise.allSettled(this.logWrites.values())
+    this.startingSessions.clear()
     this.liveSessions.clear()
     this.trackedSessions.clear()
     this.logWrites.clear()
@@ -251,7 +307,6 @@ export class AgentRunner {
     }
 
     this.router.markTurnStarted(agent.id)
-    this.watchdog.recordProgress(agent.id)
     entry.waking = true
     entry.holdsSlot = true
 
@@ -408,52 +463,83 @@ export class AgentRunner {
     this.router.markTurnStarted(agent.id)
     this.watchdog.registerAgent(agent.id)
 
-    let handle: AgentSessionHandle
-    try {
-      handle = await driver.start(startOptions, profile)
-    } catch (error) {
-      this.router.markTurnEnded(agent.id)
-      this.semaphore.release(agent.id)
-      const detail = `Failed to start driver "${profile.harness}" for agent "${agent.id}": ${formatErrorMessage(error)}`
-      await this.failAgent(runningAgent, detail)
-      return false
-    }
-
-    // If the run ended or agent was pruned while driver.start() was awaiting, stop immediately.
-    const postStartAgent = this.store.getAgent(agent.id)
-    if (
-      postStartAgent === null ||
-      TERMINAL_AGENT_STATUSES.has(postStartAgent.status) ||
-      !this.callbacks.isRunActive()
-    ) {
-      this.router.markTurnEnded(agent.id)
-      this.semaphore.release(agent.id)
-      await handle.stop('SIGTERM').catch(() => {})
-      return false
-    }
-
-    if (handle.sessionId !== undefined && handle.sessionId.length > 0) {
-      this.store.updateAgentSession(agent.id, handle.sessionId)
-    }
-
-    let resolveDone!: () => void
-    const done = new Promise<void>((resolve) => {
-      resolveDone = resolve
+    let resolveStartDone!: () => void
+    const startDone = new Promise<void>((resolve) => {
+      resolveStartDone = resolve
     })
-
-    const entry: LiveSessionEntry = {
-      agentId: agent.id,
-      handle,
-      profile,
-      holdsSlot: true,
-      waking: false,
+    const startingState: StartingSessionEntry = {
       stopRequested: false,
-      exited: false,
-      lastError: null,
-      done,
+      done: startDone,
     }
-    this.liveSessions.set(agent.id, entry)
-    this.trackedSessions.add(entry)
+    this.startingSessions.set(agent.id, startingState)
+
+    let entry: LiveSessionEntry
+    let resolveDone!: () => void
+    try {
+      let handle: AgentSessionHandle
+      try {
+        handle = await driver.start(startOptions, profile)
+      } catch (error) {
+        this.router.markTurnEnded(agent.id)
+        if (this.semaphore.hasActive(agent.id)) {
+          this.semaphore.release(agent.id)
+        }
+        if (
+          !startingState.stopRequested &&
+          this.callbacks.isRunActive() &&
+          this.callbacks.isAgentExpanding?.(agent.id) !== true
+        ) {
+          const detail = `Failed to start driver "${profile.harness}" for agent "${agent.id}": ${formatErrorMessage(error)}`
+          await this.failAgent(runningAgent, detail)
+        }
+        return false
+      }
+
+      // If the run ended, agent was pruned/stopped/slept, or branch expansion started
+      // while driver.start() was awaiting, stop immediately and preserve slot invariants.
+      const postStartAgent = this.store.getAgent(agent.id)
+      if (
+        startingState.stopRequested ||
+        postStartAgent === null ||
+        postStartAgent.status !== 'running' ||
+        !this.callbacks.isRunActive() ||
+        this.callbacks.isAgentExpanding?.(agent.id) === true
+      ) {
+        await handle.stop('SIGTERM').catch(() => {})
+        this.router.markTurnEnded(agent.id)
+        if (this.semaphore.hasActive(agent.id)) {
+          this.semaphore.release(agent.id)
+        }
+        return false
+      }
+
+      if (handle.sessionId !== undefined && handle.sessionId.length > 0) {
+        this.store.updateAgentSession(agent.id, handle.sessionId)
+      }
+
+      const done = new Promise<void>((resolve) => {
+        resolveDone = resolve
+      })
+
+      entry = {
+        agentId: agent.id,
+        handle,
+        profile,
+        holdsSlot: true,
+        waking: false,
+        stopRequested: false,
+        exited: false,
+        lastError: null,
+        done,
+      }
+      this.liveSessions.set(agent.id, entry)
+      this.trackedSessions.add(entry)
+    } finally {
+      if (this.startingSessions.get(agent.id) === startingState) {
+        this.startingSessions.delete(agent.id)
+      }
+      resolveStartDone()
+    }
 
     void this.consumeSessionEvents(entry).finally(async () => {
       entry.exited = true
@@ -686,7 +772,12 @@ export class AgentRunner {
     // Reconcile any final out-of-process sprawl-ctl writes before handling exit semantics.
     await this.callbacks.onReconcileStore().catch(() => {})
 
-    if (entry.waking || entry.stopRequested || !this.callbacks.isRunActive()) {
+    if (
+      entry.waking ||
+      entry.stopRequested ||
+      !this.callbacks.isRunActive() ||
+      this.liveSessions.get(agentId) !== entry
+    ) {
       return
     }
 
@@ -728,6 +819,12 @@ export class AgentRunner {
     this.releaseSessionSlot(entry)
     if (previousStatus === 'running') {
       this.emitStatusChange(sleepingAgent, previousStatus)
+    }
+
+    // If a fresh start/wake is already waiting on this exiting session's teardown, skip
+    // scheduling a duplicate wake or evaluating clean-exit stall semantics.
+    if (this.pendingStarts.has(agentId)) {
+      return
     }
 
     // If unread messages or direct prompts arrived before/during exit, wake via fresh resumed session.

@@ -333,4 +333,103 @@ describe('orchestrator/finalizer', () => {
     expect(result.outcome).toBe('cancelled')
     expect(wm.getAgentWorkspace('a1')).toBeUndefined()
   })
+
+  it('immediately stops synthesizer session and falls back when AbortSignal fires during driver.start()', async () => {
+    const store = SprawlStore.open(':memory:')
+    openStores.push(store)
+
+    const { run, channels } = store.createRun({
+      id: 'synth-abort-race',
+      prompt: 'Abort synthesizer during start',
+      mode: 'non-repo',
+      rootPath: '/tmp/synth-abort',
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 10,
+      maxConcurrent: 2,
+    })
+    const parent = store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Initial approach',
+      angle: 'Baseline',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'sleeping',
+      workspacePath: '/tmp/synth-abort/a1',
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    let startEntered!: () => void
+    const startEnteredPromise = new Promise<void>((r) => {
+      startEntered = r
+    })
+    let releaseStart!: () => void
+    const startGate = new Promise<void>((r) => {
+      releaseStart = r
+    })
+
+    const stopSignals: Array<NodeJS.Signals | undefined> = []
+    let eventsIterated = false
+    const hangingDriver: CliDriver = {
+      kind: 'agy',
+      async checkAvailable() {
+        return { available: true }
+      },
+      async start(): Promise<AgentSessionHandle> {
+        startEntered()
+        await startGate
+        // Queue never closes on its own; without post-start abort check this would hang until timeoutMs
+        const q = new AsyncEventQueue<AgentTurnEvent>()
+        return {
+          pid: undefined,
+          sessionId: 'synth-sess-aborted',
+          async sendTurn() {},
+          events: () => {
+            eventsIterated = true
+            return q
+          },
+          async stop(sig) {
+            stopSignals.push(sig)
+            q.close()
+          },
+        }
+      },
+    }
+
+    const controller = new AbortController()
+    const startedAt = Date.now()
+    const synthPromise = synthesizeDiverseChildren({
+      store,
+      run,
+      parent,
+      drivers: new Map<HarnessKind, CliDriver>([['agy', hangingDriver]]),
+      config: makeConfig(),
+      runDir: '/tmp/synth-abort',
+      timeoutMs: 30_000,
+      signal: controller.signal,
+    })
+
+    await startEnteredPromise
+    controller.abort('run cancelled while synthesizer starting')
+    releaseStart()
+
+    const children = await synthPromise
+    const elapsedMs = Date.now() - startedAt
+
+    expect(elapsedMs).toBeLessThan(5_000)
+    expect(stopSignals).toEqual(['SIGTERM'])
+    expect(eventsIterated).toBe(false)
+    expect(children).toHaveLength(2)
+    expect(
+      validateSpawnDiversity({
+        run,
+        parent,
+        totalAgentsInRun: 1,
+        existingChildren: [],
+        children,
+      }).ok,
+    ).toBe(true)
+  })
 })

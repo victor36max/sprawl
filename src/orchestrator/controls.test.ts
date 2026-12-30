@@ -461,4 +461,82 @@ describe('orchestrator/controls', () => {
     expect(woken).toEqual([a1.id])
     expect(router.hasPendingWork(a1.id)).toBe(true)
   })
+
+  it('releases active semaphore slot when expandBranch is called on a queued agent whose slot was just granted', async () => {
+    const root = makeTempDir('sprawl-ctrl-queued-slot-')
+    const detection = await detectWorkspace(root)
+    const wm = createWorkspaceManager({ runId: 'ctrl-queued-slot', detection })
+    await wm.init()
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    const { run, channels } = store.createRun({
+      id: 'ctrl-queued-slot',
+      prompt: 'Expand queued branch with granted slot',
+      mode: 'non-repo',
+      rootPath: root,
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 6,
+      maxConcurrent: 1,
+    })
+    const ws1 = await wm.createRootWorkspace('a1')
+    const a1 = store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Queued root with freshly acquired slot',
+      angle: 'Baseline',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'queued',
+      workspacePath: ws1.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    const sem = new ConcurrencySemaphore(1)
+    await sem.acquire(a1.id)
+    expect(sem.hasActive(a1.id)).toBe(true)
+
+    const stoppedIds: string[] = []
+    const toolService = new SprawlToolService({
+      store,
+      harnessPool: [
+        { name: 'agy', harness: 'agy', model: null },
+        { name: 'pi', harness: 'pi', model: null },
+      ],
+      callbacks: {
+        createChildWorkspace: async (req) => {
+          const childWs = await wm.createChildWorkspace(req.parent.id, req.childId)
+          return childWs.path
+        },
+      },
+    })
+
+    const spawned = await expandBranch({
+      runId: run.id,
+      store,
+      workspaceManager: wm,
+      drivers: new Map<HarnessKind, CliDriver>(),
+      config: BASE_CONFIG,
+      semaphore: sem,
+      scheduledAgents: new Set<string>([a1.id]),
+      toolService,
+      agentId: a1.id,
+      source: 'manual',
+      signal: new AbortController().signal,
+      emit: () => {},
+      emitCapReached: () => {},
+      stopRunningAgent: async (id) => {
+        stoppedIds.push(id)
+        sem.release(id)
+      },
+    })
+
+    expect(stoppedIds).toEqual([a1.id])
+    expect(sem.hasActive(a1.id)).toBe(false)
+    expect(sem.activeCount).toBe(0)
+    expect(store.getAgent(a1.id)?.status).toBe('sleeping')
+    expect(spawned.children).toHaveLength(2)
+  })
 })

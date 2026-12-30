@@ -740,8 +740,18 @@ describe('orchestrator/recovery', () => {
       workspacePath: ws1.path,
     })
 
-    const p1 = store.createProposal({ runId: run.id, agentId: 'a1', summary: 'Approved 1' })
-    const p2 = store.createProposal({ runId: run.id, agentId: 'a2', summary: 'Approved 2' })
+    const p1 = store.createProposal({
+      id: 'prop-1',
+      runId: run.id,
+      agentId: 'a1',
+      summary: 'Approved 1',
+    })
+    const p2 = store.createProposal({
+      id: 'prop-2',
+      runId: run.id,
+      agentId: 'a2',
+      summary: 'Approved 2',
+    })
     for (const proposal of [p1, p2]) {
       store.recordProposalCriticVerdict(proposal.id, {
         criticAgentId: critic.id,

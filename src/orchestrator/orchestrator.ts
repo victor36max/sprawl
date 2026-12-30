@@ -583,13 +583,13 @@ export class SwarmOrchestrator {
         trackingSet.delete(agentId)
       }
 
-      if (!this.runActive || this.finished) {
+      if (!this.runActive || this.finished || this.expandingAgentIds.has(agentId)) {
         this.semaphore.release(agentId)
         return
       }
 
       const fresh = this.store.getAgent(agentId)
-      if (fresh === null || TERMINAL_AGENT_STATUSES.has(fresh.status)) {
+      if (fresh === null || fresh.status !== 'queued') {
         this.semaphore.release(agentId)
         return
       }
@@ -613,7 +613,12 @@ export class SwarmOrchestrator {
     agentId: string,
     options: { readonly resumed: boolean; readonly priority: number },
   ): void {
-    if (!this.runActive || this.finished || this.scheduledAgents.has(agentId)) {
+    if (
+      !this.runActive ||
+      this.finished ||
+      this.scheduledAgents.has(agentId) ||
+      this.expandingAgentIds.has(agentId)
+    ) {
       return
     }
     this.enqueueAgentSlot({
@@ -637,6 +642,7 @@ export class SwarmOrchestrator {
       this.scheduledAgents.has(agentId) ||
       this.pendingWakeAgents.has(agentId) ||
       this.expandingAgentIds.has(agentId) ||
+      this.semaphore.hasActive(agentId) ||
       this.router.isInTurn(agentId)
     ) {
       return

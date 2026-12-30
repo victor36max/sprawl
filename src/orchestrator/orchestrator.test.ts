@@ -2681,4 +2681,275 @@ describe('SwarmOrchestrator stateful lifecycle tests', () => {
     const result = await runPromise
     expect(result.outcome).toBe('cancelled')
   })
+
+  it('closes expandAgent() races against in-flight driver.start() and freshly granted queued slots while preserving --max-concurrent 1', async () => {
+    const root = makeTempDir('sprawl-orch-expand-race-')
+    const detection = await detectWorkspace(root)
+    const wm = createWorkspaceManager({ runId: 'orch-expand-race', detection })
+    await wm.init()
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    let a1StartEntered!: () => void
+    const a1StartEnteredPromise = new Promise<void>((r) => {
+      a1StartEntered = r
+    })
+    let releaseA1Start!: () => void
+    const a1StartGate = new Promise<void>((r) => {
+      releaseA1Start = r
+    })
+
+    let activeDrivers = 0
+    let maxObservedConcurrency = 0
+    let a1StopCount = 0
+    let a2StartCount = 0
+    let a1ChildStarted = 0
+    let a2ChildStarted = 0
+    let a1ChildrenStartedResolve!: () => void
+    const a1ChildrenStartedPromise = new Promise<void>((r) => {
+      a1ChildrenStartedResolve = r
+    })
+    let a2ChildrenStartedResolve!: () => void
+
+    const makeDriver = (kind: HarnessKind): CliDriver => ({
+      kind,
+      async checkAvailable() {
+        return { available: true }
+      },
+      async start(opts): Promise<AgentSessionHandle> {
+        if (opts.agentId === 'a1') {
+          a1StartEntered()
+          await a1StartGate
+          const q = new AsyncEventQueue<AgentTurnEvent>()
+          return {
+            pid: undefined,
+            sessionId: 'sess-a1-aborted',
+            async sendTurn() {},
+            events: () => q,
+            async stop() {
+              a1StopCount += 1
+              q.close()
+            },
+          }
+        }
+        if (opts.agentId === 'a2') {
+          a2StartCount += 1
+        }
+        activeDrivers += 1
+        maxObservedConcurrency = Math.max(maxObservedConcurrency, activeDrivers)
+        const q = new AsyncEventQueue<AgentTurnEvent>()
+        let released = false
+        const releaseActive = (): void => {
+          if (!released) {
+            released = true
+            activeDrivers -= 1
+          }
+        }
+        setTimeout(() => {
+          releaseActive()
+          q.push({ type: 'turn_complete' })
+          if (opts.agentId.startsWith('a1.')) {
+            a1ChildStarted += 1
+            if (a1ChildStarted >= 2) {
+              a1ChildrenStartedResolve()
+            }
+          } else if (opts.agentId.startsWith('a2.')) {
+            a2ChildStarted += 1
+            if (a2ChildStarted >= 2) {
+              a2ChildrenStartedResolve()
+            }
+          }
+        }, 15)
+        return {
+          pid: undefined,
+          sessionId: `sess-${opts.agentId}`,
+          async sendTurn() {
+            q.push({ type: 'turn_complete' })
+          },
+          events: () => q,
+          async stop() {
+            releaseActive()
+            q.close()
+          },
+        }
+      },
+    })
+
+    let triggeredQueuedA2Expand = false
+    let expandA2Promise: Promise<unknown> | undefined
+
+    const orch = trackOrchestrator(
+      createSwarmOrchestrator({
+        store,
+        workspaceManager: wm,
+        drivers: new Map<HarnessKind, CliDriver>([
+          ['agy', makeDriver('agy')],
+          ['pi', makeDriver('pi')],
+        ]),
+        config: makeConfig({ branchFactor: 2, maxDepth: 2, maxAgents: 10, maxConcurrent: 1 }),
+        prompt: 'Expand racing driver.start and queued slot grant',
+        runId: 'orch-expand-race',
+        watchdog: { intervalMs: 60_000 },
+        synthesizeChildren: async ({ parent }) => [
+          {
+            hypothesis: `Distinct sub-branch alpha for ${parent.id}`,
+            angle: `Analytical decomposition of ${parent.id}`,
+          },
+          {
+            hypothesis: `Distinct sub-branch beta for ${parent.id}`,
+            angle: `Empirical stress testing of ${parent.id}`,
+          },
+        ],
+      }),
+    )
+
+    // Race 2 hook: after a1's expansion stops a1 and frees its slot, a1's children are queued
+    // behind a2? No — a2 was ALREADY queued at bootstrap before a1 expanded!
+    // Wait: during expandAgent('a1'), when a1's aborted driver.start() stops and releases its slot,
+    // semaphore.release('a1') IMMEDIATELY grants the slot to queued a2, and right after stopAgent
+    // returns, expandBranch emits a1 -> sleeping. To test the exact 1-microtask window between
+    // semaphore.release() granting a2's slot and enqueueAgentSlot('a2') resuming, trigger
+    // expandAgent('a2') synchronously on a1.1's sleeping transition while a2 is queued behind a1.1,
+    // OR synchronously inside a1's stop() right after a1's slot isn't freed yet.
+    // Here we test BOTH:
+    //  - Race 1: expandAgent('a1') racing in-flight driver.start('a1')
+    //  - Race 2: a1's handle.stop() finishes and releases slot -> semaphore immediately grants slot
+    //    to queued a2 -> expandAgent('a2') is invoked synchronously when a2 is queued with an active
+    //    slot (via a2's first status listener on a1's sleeping event in a second dedicated run below).
+    const runPromise = orch.start()
+    await a1StartEnteredPromise
+
+    // Race 1: expand a1 WHILE a1 is awaiting driver.start()
+    const expandA1Promise = orch.expandAgent('a1')
+    releaseA1Start()
+
+    const expandedA1 = await expandA1Promise
+    expect(expandedA1.children).toHaveLength(2)
+    expect(a1StopCount).toBeGreaterThanOrEqual(1)
+    expect(store.getAgent('a1')?.status).toBe('sleeping')
+
+    await a1ChildrenStartedPromise
+    expect(maxObservedConcurrency).toBe(1)
+
+    await orch.cancel('Expand driver.start race verified')
+    const result = await runPromise
+    expect(result.outcome).toBe('cancelled')
+
+    // Race 2: expandAgent('a2') racing enqueueAgentSlot('a2') right after semaphore.acquire('a2')
+    // grants the slot while a2 is still in 'queued' status (triggered synchronously inside
+    // a1's agent_status_changed -> sleeping callback, which runs right after release('a1') grants
+    // the slot to a2 and BEFORE enqueueAgentSlot('a2')'s microtask resumes).
+    const root2 = makeTempDir('sprawl-orch-expand-queued-race-')
+    const detection2 = await detectWorkspace(root2)
+    const wm2 = createWorkspaceManager({ runId: 'orch-expand-queued-race', detection: detection2 })
+    await wm2.init()
+    const store2 = SprawlStore.open(join(wm2.directories.runDir, 'state.db'))
+    openStores.push(store2)
+
+    let activeDrivers2 = 0
+    let maxConcurrency2 = 0
+    a2StartCount = 0
+    a2ChildStarted = 0
+    const a2ChildrenPromise2 = new Promise<void>((r) => {
+      a2ChildrenStartedResolve = r
+    })
+
+    const makeDriver2 = (kind: HarnessKind): CliDriver => ({
+      kind,
+      async checkAvailable() {
+        return { available: true }
+      },
+      async start(opts): Promise<AgentSessionHandle> {
+        if (opts.agentId === 'a2') {
+          a2StartCount += 1
+        }
+        activeDrivers2 += 1
+        maxConcurrency2 = Math.max(maxConcurrency2, activeDrivers2)
+        const q = new AsyncEventQueue<AgentTurnEvent>()
+        let released = false
+        const releaseActive = (): void => {
+          if (!released) {
+            released = true
+            activeDrivers2 -= 1
+          }
+        }
+        setTimeout(() => {
+          releaseActive()
+          q.push({ type: 'turn_complete' })
+          if (opts.agentId.startsWith('a2.')) {
+            a2ChildStarted += 1
+            if (a2ChildStarted >= 2) {
+              a2ChildrenStartedResolve()
+            }
+          }
+        }, 15)
+        return {
+          pid: undefined,
+          sessionId: `sess2-${opts.agentId}`,
+          async sendTurn() {
+            q.push({ type: 'turn_complete' })
+          },
+          events: () => q,
+          async stop() {
+            releaseActive()
+            q.close()
+          },
+        }
+      },
+    })
+
+    const orch2 = trackOrchestrator(
+      createSwarmOrchestrator({
+        store: store2,
+        workspaceManager: wm2,
+        drivers: new Map<HarnessKind, CliDriver>([
+          ['agy', makeDriver2('agy')],
+          ['pi', makeDriver2('pi')],
+        ]),
+        config: makeConfig({ branchFactor: 2, maxDepth: 2, maxAgents: 10, maxConcurrent: 1 }),
+        prompt: 'Expand racing freshly granted queued slot',
+        runId: 'orch-expand-queued-race',
+        watchdog: { intervalMs: 60_000 },
+        synthesizeChildren: async ({ parent }) => [
+          {
+            hypothesis: `Distinct sub-branch alpha for ${parent.id}`,
+            angle: `Analytical decomposition of ${parent.id}`,
+          },
+          {
+            hypothesis: `Distinct sub-branch beta for ${parent.id}`,
+            angle: `Empirical stress testing of ${parent.id}`,
+          },
+        ],
+      }),
+    )
+
+    let a2StatusAtExpand: string | undefined
+    orch2.onEvent((ev) => {
+      if (
+        !triggeredQueuedA2Expand &&
+        ev.type === 'agent_status_changed' &&
+        ev.agent.id === 'a1' &&
+        ev.agent.status === 'sleeping'
+      ) {
+        triggeredQueuedA2Expand = true
+        // Right here: release('a1') has JUST granted the sole slot to 'a2', while 'a2' is still
+        // 'queued' and enqueueAgentSlot('a2') has not resumed its microtask yet!
+        a2StatusAtExpand = store2.getAgent('a2')?.status
+        expandA2Promise = orch2.expandAgent('a2')
+      }
+    })
+
+    const runPromise2 = orch2.start()
+    await a2ChildrenPromise2
+    await expandA2Promise
+
+    expect(a2StatusAtExpand).toBe('queued')
+    expect(a2StartCount).toBe(0)
+    expect(store2.getAgent('a2')?.status).toBe('sleeping')
+    expect(maxConcurrency2).toBe(1)
+
+    await orch2.cancel('Queued slot expand race verified')
+    const result2 = await runPromise2
+    expect(result2.outcome).toBe('cancelled')
+  })
 })

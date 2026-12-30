@@ -464,6 +464,19 @@ export class ProposalEvaluator {
         { reason: 'human_gate_steered', priority: 25 },
       )
       this.callbacks.onScheduleWake(gate.agent.id, 'human_gate_steered', 25)
+
+      if (globalMessage !== null && globalChannel !== null) {
+        for (const worker of this.store.listAgents(this.runId, { role: 'worker' })) {
+          if (worker.id !== gate.agent.id && !TERMINAL_AGENT_STATUSES.has(worker.status)) {
+            this.watchdog.recordProgress(worker.id)
+          }
+        }
+        this.router.routeMessagePosted({
+          channel: globalChannel,
+          message: globalMessage,
+          senderAgentId: null,
+        })
+      }
     } finally {
       this.resolvingHumanGate = false
     }

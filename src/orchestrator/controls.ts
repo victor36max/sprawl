@@ -727,6 +727,20 @@ export async function expandBranch(params: {
       agent: slept,
       previousStatus,
     })
+    if (semaphore.hasActive(agent.id)) {
+      if (stopRunningAgent !== undefined) {
+        await stopRunningAgent(agent.id, 'expanded_before_start')
+      } else {
+        semaphore.release(agent.id)
+      }
+      const afterStop = store.getAgent(agent.id)
+      if (afterStop === null || TERMINAL_AGENT_STATUSES.has(afterStop.status)) {
+        throw new OrchestratorError(
+          'INVALID_STATE',
+          `Cannot expand agent "${agentId}" after stopping: status is "${afterStop?.status ?? 'missing'}"`,
+        )
+      }
+    }
   } else if (agent.status === 'running') {
     semaphore.cancelQueued(agent.id, 'expanded_while_running')
     scheduledAgents.delete(agent.id)
@@ -752,6 +766,13 @@ export async function expandBranch(params: {
   } else {
     semaphore.cancelQueued(agent.id, 'expanded_before_wake')
     pendingWakeAgents?.delete(agent.id)
+    if (semaphore.hasActive(agent.id)) {
+      if (stopRunningAgent !== undefined) {
+        await stopRunningAgent(agent.id, 'expanded_before_wake')
+      } else {
+        semaphore.release(agent.id)
+      }
+    }
   }
 
   const parentForSynth = store.getAgent(agent.id) ?? agent

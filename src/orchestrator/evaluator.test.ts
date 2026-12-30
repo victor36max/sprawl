@@ -871,4 +871,132 @@ describe('ProposalEvaluator', () => {
     await evaluator.acceptHumanGate(approvedP3.id)
     expect(winners).toEqual([approvedP3.id])
   })
+
+  it('routes #global steering messages and updates watchdog progress for other sleeping branches on steerHumanGate()', async () => {
+    const root = makeTempDir('sprawl-eval-global-steer-')
+    const detection = await detectWorkspace(root)
+    const wm = createWorkspaceManager({ runId: 'eval-global-steer', detection })
+    await wm.init()
+
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    const { run, channels } = store.createRun({
+      id: 'eval-global-steer',
+      prompt: 'Design distributed cache',
+      mode: 'non-repo',
+      rootPath: root,
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 10,
+      maxConcurrent: 2,
+    })
+
+    const ws1 = await wm.createRootWorkspace('a1')
+    const ws2 = await wm.createRootWorkspace('a2')
+    const a1 = store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'H1',
+      angle: 'A1',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'sleeping',
+      workspacePath: ws1.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+    const a2 = store.createAgent({
+      id: 'a2',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'H2',
+      angle: 'A2',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'sleeping',
+      workspacePath: ws2.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    let now = 1_000
+    const sem = new ConcurrencySemaphore(2)
+    const wakeRequests: Array<{ agentId: string; reason: string; priority: number }> = []
+    const router = new MessageRouter({
+      store,
+      runId: run.id,
+      onWakeAgent: (req) => wakeRequests.push(req),
+    })
+    const wd = new SwarmWatchdog({
+      store,
+      runId: run.id,
+      startedAtMs: now,
+      nowMs: () => now,
+      config: { defaultIdleMs: 1_000 },
+    })
+    wd.registerAgent(a1.id)
+    wd.registerAgent(a2.id)
+
+    const criticJson = JSON.stringify({
+      verdict: 'approved',
+      critique: 'Approved',
+      issues: [],
+      strengths: ['Thorough'],
+      confidence: 0.9,
+    })
+
+    const evaluator = trackEvaluator(
+      new ProposalEvaluator({
+        runId: run.id,
+        store,
+        workspaceManager: wm,
+        drivers: new Map<HarnessKind, CliDriver>([
+          ['agy', makeCriticDriver('agy', criticJson)],
+          ['pi', makeCriticDriver('pi', criticJson)],
+        ]),
+        config: CONFIG,
+        semaphore: sem,
+        router,
+        watchdog: wd,
+        signal: new AbortController().signal,
+        autoApproveHumanGate: false,
+        callbacks: {
+          emit: () => {},
+          isRunActive: () => true,
+          onScheduleWake: (agentId, reason, priority) =>
+            wakeRequests.push({ agentId, reason, priority }),
+          onRequestQuiescenceCheck: () => {},
+          onImmediateWinner: async () => {},
+        },
+      }),
+    )
+
+    const p1 = store.createProposal({ runId: run.id, agentId: a1.id, summary: 'Draft cache v1' })
+    evaluator.triggerEvaluation(p1)
+    await evaluator.waitForAll()
+    expect(evaluator.getPendingHumanGate()?.proposal.id).toBe(p1.id)
+
+    // Advance near idle budget before human steering arrives
+    now += 800
+    await evaluator.steerHumanGate(p1.id, 'Enforce strict bounded eviction across all designs')
+
+    // Both gate proposer (a1) AND other sleeping branch (a2) must be woken
+    expect(wakeRequests.some((r) => r.agentId === a1.id && r.reason === 'human_gate_steered')).toBe(
+      true,
+    )
+    expect(wakeRequests.some((r) => r.agentId === a2.id && r.reason === 'message:#global')).toBe(
+      true,
+    )
+
+    // a2 receives the #global steering message in its wake digest
+    const a2Digest = router.drainWakeDigest(a2.id)
+    expect(a2Digest.action).toBe('send_turn')
+    if (a2Digest.action === 'send_turn') {
+      expect(a2Digest.message).toContain('Enforce strict bounded eviction across all designs')
+    }
+
+    // Watchdog progress was reset for a2 as well (so +500ms after steer does NOT stall a2)
+    now += 500
+    expect(wd.sweep().stalls).toEqual([])
+  })
 })

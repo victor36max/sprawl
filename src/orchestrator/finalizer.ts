@@ -326,6 +326,11 @@ async function runDriverSynthesizerTurn(params: {
     return null
   }
 
+  if (params.signal?.aborted) {
+    await session.stop('SIGTERM').catch(() => {})
+    return null
+  }
+
   let timedOut = false
   let cancelled = false
   let wakeCancel: (() => void) | undefined
