@@ -1,0 +1,80 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  typescript:
+    name: TypeScript (format, lint, typecheck, coverage)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26.13.1
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - name: Cache Bun packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: bun-v1-ubuntu24-${{ runner.arch }}-${{ hashFiles('.tool-versions', 'bun.lock') }}
+      - run: bun install --frozen-lockfile
+      - run: bun run format:check
+      - run: bun run lint
+      - run: bun run test:lint
+      - run: bun run typecheck
+      - run: bun run test:coverage
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ts-coverage
+          path: coverage/
+          if-no-files-found: error
+
+  smoke-binary:
+    name: Compiled binary smoke test
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26.13.1
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - name: Cache Bun packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: bun-v1-ubuntu24-${{ runner.arch }}-${{ hashFiles('.tool-versions', 'bun.lock') }}
+      - run: bun install --frozen-lockfile
+      - run: bun run smoke:cli
+
+  # Always-reporting single gate check for branch protection.
+  ci:
+    name: CI Gate
+    needs: [typescript, smoke-binary]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require all CI checks to succeed
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          echo "Job results:"
+          jq -r 'to_entries[] | "  \(.key): \(.value.result)"' <<< "$NEEDS_JSON"
+          jq -e '
+            . as $r
+            | ["typescript", "smoke-binary"]
+            | all(.[]; $r[.].result == "success")
+          ' <<< "$NEEDS_JSON" >/dev/null
