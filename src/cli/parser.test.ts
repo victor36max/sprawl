@@ -171,6 +171,22 @@ describe('parseCliArgs', () => {
     expect(() => parseCliArgs(['run', '--pool', 'agy-high', 'pi-default', '--'])).toThrow(
       /Missing required <prompt>/,
     )
+
+    expect(() =>
+      parseCliArgs(['run', '--pool', 'agy-high', 'pi-default', '--headless', '--']),
+    ).toThrow(/Missing required <prompt>/)
+
+    expect(
+      parseCliArgs(['run', '--pool', 'agy-high', 'pi-default', '--headless', '--', '-prompt']),
+    ).toEqual({
+      kind: 'run',
+      prompt: '-prompt',
+      overrides: {
+        pool: ['agy-high', 'pi-default'],
+        headless: true,
+      },
+      json: false,
+    })
   })
 
   it('parses sprawl resume, status, and inspect commands', () => {

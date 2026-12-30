@@ -17,6 +17,18 @@ const SAMPLE_PROFILES: Readonly<Record<string, HarnessProfile>> = {
   'claude-opus': { name: 'claude-opus', harness: 'claude', model: 'opus' },
 }
 
+function expectUnknownProfileError(fn: () => unknown): void {
+  try {
+    fn()
+    expect.unreachable('Expected ConfigError with code UNKNOWN_PROFILE')
+  } catch (error) {
+    expect(error).toBeInstanceOf(ConfigError)
+    if (error instanceof ConfigError) {
+      expect(error.code).toBe('UNKNOWN_PROFILE')
+    }
+  }
+}
+
 describe('detectAvailableHarnesses', () => {
   it('auto-detects executable harness binaries from PATH in deterministic order', () => {
     const dir = mkdtempSync(join(tmpdir(), 'sprawl-path-'))
@@ -136,6 +148,30 @@ describe('resolveHarnessPool', () => {
       }),
     ).toThrow(/No harness profiles configured/)
   })
+
+  it('rejects Object.prototype property names in --pool, defaultPool, and criticProfile', () => {
+    for (const protoName of ['toString', 'constructor', 'valueOf']) {
+      expectUnknownProfileError(() =>
+        resolveHarnessPool({
+          profiles: SAMPLE_PROFILES,
+          cliPool: [protoName],
+        }),
+      )
+      expectUnknownProfileError(() =>
+        resolveHarnessPool({
+          profiles: SAMPLE_PROFILES,
+          configDefaultPool: [protoName],
+        }),
+      )
+      expectUnknownProfileError(() =>
+        resolveHarnessPool({
+          profiles: SAMPLE_PROFILES,
+          configDefaultPool: ['agy-high'],
+          criticProfile: protoName,
+        }),
+      )
+    }
+  })
 })
 
 describe('allocateCohortProfiles and distributor', () => {
@@ -229,5 +265,51 @@ describe('allocateCohortProfiles and distributor', () => {
       configDefaultPool: ['agy-high'],
     })
     expect(selectCriticProfile(singleProfile, 'agy-high').name).toBe('agy-high')
+
+    // Prototype property names as proposerProfileName must not match Object.prototype methods
+    expect(selectCriticProfile(withoutCritic, 'toString').name).toBe('agy-high')
+    expect(selectCriticProfile(withoutCritic, 'constructor').name).toBe('agy-high')
+    expect(selectCriticProfile(withoutCritic, 'valueOf').name).toBe('agy-high')
+  })
+
+  it('prefers a different model before falling back to any different name when all active profiles share a harness', () => {
+    const sameHarnessProfiles: Readonly<Record<string, HarnessProfile>> = {
+      'claude-opus-low': {
+        name: 'claude-opus-low',
+        harness: 'claude',
+        model: 'opus',
+        effort: 'low',
+      },
+      'claude-opus-high': {
+        name: 'claude-opus-high',
+        harness: 'claude',
+        model: 'opus',
+        effort: 'high',
+      },
+      'claude-default': { name: 'claude-default', harness: 'claude', effort: 'high' },
+      'claude-sonnet': { name: 'claude-sonnet', harness: 'claude', model: 'sonnet' },
+    }
+
+    const withDifferentExplicitModel = resolveHarnessPool({
+      profiles: sameHarnessProfiles,
+      cliPool: ['claude-opus-low', 'claude-opus-high', 'claude-default', 'claude-sonnet'],
+    })
+    expect(selectCriticProfile(withDifferentExplicitModel, 'claude-opus-low').name).toBe(
+      'claude-sonnet',
+    )
+
+    const withDefaultAndSameModel = resolveHarnessPool({
+      profiles: sameHarnessProfiles,
+      cliPool: ['claude-opus-low', 'claude-opus-high', 'claude-default'],
+    })
+    expect(selectCriticProfile(withDefaultAndSameModel, 'claude-opus-low').name).toBe(
+      'claude-default',
+    )
+
+    const withOnlySameModel = resolveHarnessPool({
+      profiles: sameHarnessProfiles,
+      cliPool: ['claude-opus-low', 'claude-opus-high'],
+    })
+    expect(selectCriticProfile(withOnlySameModel, 'claude-opus-low').name).toBe('claude-opus-high')
   })
 })

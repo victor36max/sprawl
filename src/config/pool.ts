@@ -103,9 +103,11 @@ function lookupProfile(
   name: string,
   configuredProfiles: Readonly<Record<string, HarnessProfile>>,
 ): HarnessProfile | undefined {
-  const configured = configuredProfiles[name]
-  if (configured !== undefined) {
-    return configured
+  if (Object.hasOwn(configuredProfiles, name)) {
+    const configured = configuredProfiles[name]
+    if (configured !== undefined) {
+      return configured
+    }
   }
   if (isBuiltinHarnessName(name)) {
     return BUILTIN_HARNESS_PROFILES[name]
@@ -317,13 +319,23 @@ export function selectCriticProfile(
     return pool.criticProfile
   }
 
-  const proposerProfile = pool.allProfiles[proposerProfileName]
+  const proposerProfile = Object.hasOwn(pool.allProfiles, proposerProfileName)
+    ? pool.allProfiles[proposerProfileName]
+    : undefined
   if (proposerProfile !== undefined) {
     const differentHarness = pool.profiles.find(
       (candidate) => candidate.harness !== proposerProfile.harness,
     )
     if (differentHarness !== undefined) {
       return differentHarness
+    }
+
+    const differentModel =
+      pool.profiles.find(
+        (candidate) => candidate.model !== undefined && candidate.model !== proposerProfile.model,
+      ) ?? pool.profiles.find((candidate) => candidate.model !== proposerProfile.model)
+    if (differentModel !== undefined) {
+      return differentModel
     }
   }
 

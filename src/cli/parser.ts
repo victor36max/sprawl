@@ -131,7 +131,7 @@ function hasPositionalAfter(args: readonly string[], startIndex: number): boolea
       continue
     }
     if (token === '--') {
-      return j + 1 < args.length
+      return true
     }
     if (!isOptionLike(token)) {
       return true
