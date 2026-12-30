@@ -10,7 +10,7 @@ import {
 import { ensureCtlShim } from '@/cli/ctl-shim'
 import { HeadlessOrchestratorBridge, mapCliFormatToHeadlessFormat } from '@/cli/headless-bridge'
 import type { ParsedResumeCommand, ParsedRunCommand } from '@/cli/parser'
-import { TuiOrchestratorBridge } from '@/cli/tui-bridge'
+import { readPersistedOptionalCap, TuiOrchestratorBridge } from '@/cli/tui-bridge'
 import {
   ConfigError,
   validateVerificationConfig,
@@ -88,25 +88,6 @@ export function generateRunId(now: Date = new Date()): string {
   const timePart = `${padTwo(now.getUTCHours())}${padTwo(now.getUTCMinutes())}${padTwo(now.getUTCSeconds())}`
   const randPart = randomBytes(2).toString('hex')
   return `run-${datePart}-${timePart}-${randPart}`
-}
-
-function readPersistedNumber(
-  persisted: Readonly<Record<string, unknown>>,
-  key: string,
-): number | undefined {
-  const val = persisted[key]
-  return typeof val === 'number' && Number.isFinite(val) ? val : undefined
-}
-
-function readPersistedOptionalCap(
-  persisted: Readonly<Record<string, unknown>>,
-  key: string,
-  fallback: number | undefined,
-): number | undefined {
-  if (Object.hasOwn(persisted, key) && persisted[key] === null) {
-    return undefined
-  }
-  return readPersistedNumber(persisted, key) ?? fallback
 }
 
 function readPersistedBoolean(

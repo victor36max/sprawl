@@ -110,7 +110,7 @@ export class ResumePickerPane implements Component {
 
   handleInput(data: string): void {
     if (this.runs.length === 0 || !this.selectList) {
-      if (matchesKey(data, Key.enter) || decodePrintableKey(data) === 'n') {
+      if (matchesKey(data, Key.enter) || (decodePrintableKey(data) ?? data) === 'n') {
         this.callbacks.onStartNewRun()
       }
       return

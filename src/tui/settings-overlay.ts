@@ -240,7 +240,7 @@ export class SettingsOverlayComponent implements Component, Focusable {
     this.settingsList = new SettingsList(
       items,
       6,
-      createExposureSettingsTheme(theme),
+      createExposureSettingsTheme(theme, () => this.isFocused),
       (id, newValue) => {
         if (id === 'saveScope') {
           this.saveScope = newValue === CONFIG_SCOPE_LABELS.user ? 'user' : 'project'
@@ -317,7 +317,8 @@ export class SettingsOverlayComponent implements Component, Focusable {
       this.triggerSaveDefaults()
       return
     }
-    this.settingsList.handleInput(data)
+    const listInput = this.activeSubmenu === undefined && matchesKey(data, Key.space) ? ' ' : data
+    this.settingsList.handleInput(listInput)
     this.invalidate()
   }
 

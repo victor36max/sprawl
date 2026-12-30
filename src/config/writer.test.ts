@@ -190,6 +190,30 @@ describe('saveSprawlConfig & loadLauncherConfigDraft', () => {
       expect(replaced.config.headless).toBe(true)
       expect(replaced.config.verify).toBeUndefined()
       expect(Object.keys(replaced.config.profiles ?? {})).toEqual(['pi-fast'])
+
+      // replaceProfiles: true with config.profiles === undefined deletes existing.profiles even without clearKeys
+      const clearedProfiles = saveSprawlConfig(
+        {
+          branchFactor: 5,
+        },
+        {
+          scope: 'user',
+          cwd: projectDir,
+          homeDir,
+          mergeExisting: true,
+          replaceProfiles: true,
+        },
+      )
+      expect(clearedProfiles.config.branchFactor).toBe(5)
+      expect(clearedProfiles.config.output).toBe('./exported')
+      expect(clearedProfiles.config.headless).toBe(true)
+      expect(clearedProfiles.config.profiles).toBeUndefined()
+      const reloadedAfterClear = loadLauncherConfigDraft({
+        cwd: projectDir,
+        homeDir,
+        detectAvailable: () => [],
+      })
+      expect(Object.keys(reloadedAfterClear.merged.profiles)).toEqual([])
     } finally {
       rmSync(root, { recursive: true, force: true })
     }

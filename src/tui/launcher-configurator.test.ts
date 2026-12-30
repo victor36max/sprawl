@@ -162,7 +162,7 @@ describe('RunConfiguratorPane', () => {
     ])
   })
 
-  it('applies FILTRATION to Editor border only when pane is focused on prompt zone', () => {
+  it('applies FILTRATION to Editor border and SettingsList cursor/value only for the active focus zone', () => {
     const terminal = new VirtualTerminal({ columns: 90, rows: 36 })
     const tui = new TuiAltScreen(terminal, false, undefined, { mouse: false })
     const theme = createExposureTheme({ color: 'truecolor' })
@@ -174,20 +174,59 @@ describe('RunConfiguratorPane', () => {
       onSaveDefaults: () => '/tmp/.sprawl/config.json',
     })
 
-    // Unfocused: Editor top border (line 1 in stacked 90-col layout) must not use FILTRATION
+    // Unfocused: neither Editor top border nor SettingsList rows may paint FILTRATION
     const unfocusedLines = pane.render(90)
     expect(stripTerminalSequences(unfocusedLines[1] ?? '')).toMatch(/^─+$/)
     expect(unfocusedLines[1]).not.toContain(filtrationRgb)
+    const unfocusedSettingsLines = unfocusedLines.slice(pane.getStackedSettingsStartRow())
+    for (const line of unfocusedSettingsLines) {
+      expect(line).not.toContain(filtrationRgb)
+    }
 
-    // Focused on prompt zone: Editor top border uses FILTRATION
+    // Focused on prompt zone: Editor top border uses FILTRATION, unfocused SettingsList rows stay neutral
     pane.focused = true
     const promptFocusedLines = pane.render(90)
     expect(promptFocusedLines[1]).toContain(filtrationRgb)
+    const promptZoneSettingsLines = promptFocusedLines.slice(pane.getStackedSettingsStartRow())
+    for (const line of promptZoneSettingsLines) {
+      expect(line).not.toContain(filtrationRgb)
+    }
 
-    // Tab moves focus to settings zone: Editor border drops FILTRATION back to Z5
+    // Tab moves focus to settings zone: Editor border drops FILTRATION; selected SettingsList row gains FILTRATION
     pane.handleInput('\t')
     expect(pane.getFocusZone()).toBe('settings')
     const settingsFocusedLines = pane.render(90)
     expect(settingsFocusedLines[1]).not.toContain(filtrationRgb)
+    const selectedSettingsRow = settingsFocusedLines
+      .slice(pane.getStackedSettingsStartRow())
+      .find((line) => stripTerminalSequences(line).includes('Branch factor (-n)'))
+    expect(selectedSettingsRow).toBeDefined()
+    expect(selectedSettingsRow).toContain(filtrationRgb)
+  })
+
+  it('handles Kitty keyboard protocol Space (\\x1b[32u) on SettingsList value rows and submenus', () => {
+    const terminal = new VirtualTerminal({ columns: 140, rows: 36 })
+    const tui = new TuiAltScreen(terminal, false, undefined, { mouse: false })
+    const theme = createExposureTheme({ color: 'truecolor' })
+    const pane = new RunConfiguratorPane(tui, makeDraft(), theme, {
+      onLaunch: () => {},
+      onSaveDefaults: () => '/tmp/.sprawl/config.json',
+    })
+    pane.focused = true
+    pane.handleInput('\t') // focus settings
+
+    // Index 0 (Branch factor) has a submenu: Kitty Space opens it
+    pane.handleInput('\u001b[32u')
+    expect(pane.hasActiveSubmenu()).toBe(true)
+    pane.handleInput('\u001b') // close submenu
+    expect(pane.hasActiveSubmenu()).toBe(false)
+
+    // Move down to Sandbox (index 4: down x4) and cycle off -> on via Kitty Space
+    for (let i = 0; i < 4; i += 1) {
+      pane.handleInput('\u001b[B')
+    }
+    expect(pane.getDraft().sandbox).toBe(false)
+    pane.handleInput('\u001b[32u')
+    expect(pane.getDraft().sandbox).toBe(true)
   })
 })

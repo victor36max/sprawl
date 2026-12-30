@@ -501,7 +501,10 @@ export class RunConfiguratorPane implements Component, Focusable {
     this.settingsList = new SettingsList(
       items,
       10,
-      createExposureSettingsTheme(this.theme),
+      createExposureSettingsTheme(
+        this.theme,
+        () => this.isFocused && this.focusZone === 'settings',
+      ),
       (id, newValue) => {
         this.handleSettingChange(id, newValue)
       },
@@ -637,7 +640,8 @@ export class RunConfiguratorPane implements Component, Focusable {
       return
     }
 
-    this.settingsList.handleInput(data)
+    const listInput = this.activeSubmenu === undefined && matchesKey(data, Key.space) ? ' ' : data
+    this.settingsList.handleInput(listInput)
     this.invalidate()
   }
 

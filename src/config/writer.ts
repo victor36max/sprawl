@@ -119,6 +119,9 @@ export function saveSprawlConfig(
         ...config,
         ...(mergedProfiles !== undefined ? { profiles: mergedProfiles } : {}),
       }
+      if (options.replaceProfiles === true && config.profiles === undefined) {
+        delete mergedCandidate['profiles']
+      }
       if (options.clearKeys !== undefined) {
         for (const key of options.clearKeys) {
           delete mergedCandidate[key]

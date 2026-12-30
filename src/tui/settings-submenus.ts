@@ -15,14 +15,29 @@ import { AUTO_DETECT_HARNESSES, type ConfigScope, type HarnessProfile } from '@/
 import type { ExposureTheme, ZoneToken } from './theme'
 import { PROSE_MAX_MEASURE } from './types'
 
-export function createExposureSettingsTheme(theme: ExposureTheme): SettingsListTheme {
+export function createExposureSettingsTheme(
+  theme: ExposureTheme,
+  activeFocus: boolean | (() => boolean) = true,
+): SettingsListTheme {
+  const isActive = typeof activeFocus === 'function' ? activeFocus : () => activeFocus
   return {
-    cursor: theme.isNoColor ? '> ' : theme.style('▎ ', 'FILTRATION', undefined, { bold: true }),
+    get cursor(): string {
+      if (theme.isNoColor) {
+        return '> '
+      }
+      return isActive()
+        ? theme.style('▎ ', 'FILTRATION', undefined, { bold: true })
+        : theme.style('▎ ', 'Z6')
+    },
     label: (text: string, selected: boolean) =>
-      selected ? theme.style(text, 'Z10', undefined, { bold: true }) : theme.style(text, 'Z9'),
+      selected
+        ? theme.style(text, isActive() ? 'Z10' : 'Z9', undefined, { bold: isActive() })
+        : theme.style(text, 'Z9'),
     value: (text: string, selected: boolean) =>
       selected
-        ? theme.style(text, 'FILTRATION', undefined, { bold: true })
+        ? isActive()
+          ? theme.style(text, 'FILTRATION', undefined, { bold: true })
+          : theme.style(text, 'Z9')
         : theme.style(text, 'Z8'),
     description: (text: string) => theme.style(text, 'Z8'),
     hint: (text: string) => theme.style(text, 'Z7'),

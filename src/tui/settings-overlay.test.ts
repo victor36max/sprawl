@@ -146,4 +146,42 @@ describe('SettingsOverlayComponent', () => {
     overlay.handleInput('\u001b')
     expect(closed).toBe(1)
   })
+
+  it('gates SettingsList FILTRATION on focus and supports Kitty Space (\\x1b[32u)', () => {
+    const theme = createExposureTheme({ color: 'truecolor' })
+    const { r, g, b } = colorToRgb(theme.colors.FILTRATION)
+    const filtrationRgb = `${String(r)};${String(g)};${String(b)}`
+
+    const overlay = new SettingsOverlayComponent(createState(), theme, {
+      onClose: () => {},
+    })
+
+    // Unfocused: selected SettingsList row (Max concurrent) must not paint FILTRATION
+    const unfocusedRow = overlay
+      .render(90)
+      .find((line) => stripTerminalSequences(line).includes('Max concurrent'))
+    expect(unfocusedRow).toBeDefined()
+    expect(unfocusedRow).not.toContain(filtrationRgb)
+
+    // Focused: selected SettingsList row paints FILTRATION
+    overlay.focused = true
+    const focusedRow = overlay
+      .render(90)
+      .find((line) => stripTerminalSequences(line).includes('Max concurrent'))
+    expect(focusedRow).toBeDefined()
+    expect(focusedRow).toContain(filtrationRgb)
+
+    // Kitty Space opens submenu on index 0 (Max concurrent), Esc returns to list
+    overlay.handleInput('\u001b[32u')
+    expect(stripTerminalSequences(overlay.render(80).join('\n'))).toContain('Max concurrent slots')
+    overlay.handleInput('\u001b')
+
+    // Move down to Defaults scope (index 4: down x4) and toggle project -> user via Kitty Space
+    for (let i = 0; i < 4; i += 1) {
+      overlay.handleInput('\u001b[B')
+    }
+    expect(overlay.getSaveScope()).toBe('project')
+    overlay.handleInput('\u001b[32u')
+    expect(overlay.getSaveScope()).toBe('user')
+  })
 })

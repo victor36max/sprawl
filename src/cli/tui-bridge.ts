@@ -41,6 +41,18 @@ import type { RepoPromotionStrategy } from '@/workspace/index'
 
 export { formatElapsedLabel, formatRelativeAge }
 
+export function readPersistedOptionalCap(
+  persisted: Readonly<Record<string, unknown>>,
+  key: string,
+  fallback: number | undefined,
+): number | undefined {
+  if (Object.hasOwn(persisted, key) && persisted[key] === null) {
+    return undefined
+  }
+  const value = persisted[key]
+  return typeof value === 'number' && Number.isFinite(value) ? value : fallback
+}
+
 const MAX_STREAM_ENTRIES = 500
 const DEFAULT_TICK_INTERVAL_MS = 1_000
 
@@ -603,23 +615,19 @@ export class TuiOrchestratorBridge {
     const persistedMaxTime =
       this.guardrailMaxTimeOverride !== undefined
         ? (this.guardrailMaxTimeOverride ?? undefined)
-        : Object.hasOwn(run.config, 'maxTimeMs') && run.config['maxTimeMs'] === null
-          ? undefined
-          : typeof run.config['maxTimeMs'] === 'number' && Number.isFinite(run.config['maxTimeMs'])
-            ? run.config['maxTimeMs']
-            : hasPersistedConfig
-              ? undefined
-              : this.config?.maxTimeMs
+        : readPersistedOptionalCap(
+            run.config,
+            'maxTimeMs',
+            hasPersistedConfig ? undefined : this.config?.maxTimeMs,
+          )
     const persistedMaxCost =
       this.guardrailMaxCostOverride !== undefined
         ? (this.guardrailMaxCostOverride ?? undefined)
-        : Object.hasOwn(run.config, 'maxCost') && run.config['maxCost'] === null
-          ? undefined
-          : typeof run.config['maxCost'] === 'number' && Number.isFinite(run.config['maxCost'])
-            ? run.config['maxCost']
-            : hasPersistedConfig
-              ? undefined
-              : this.config?.maxCost
+        : readPersistedOptionalCap(
+            run.config,
+            'maxCost',
+            hasPersistedConfig ? undefined : this.config?.maxCost,
+          )
     const persistedSandbox =
       typeof run.config['sandbox'] === 'boolean'
         ? run.config['sandbox']

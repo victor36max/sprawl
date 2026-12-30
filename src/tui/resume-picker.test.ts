@@ -89,8 +89,11 @@ describe('ResumePickerPane', () => {
       }
 
       picker.handleInput('\r')
+      picker.handleInput('n') // legacy VT 'n'
+      picker.handleInput('\u001b[110u') // Kitty keyboard protocol 'n'
+      picker.handleInput('x') // unrelated key ignored
     }
-    expect(startedNew).toBe(2)
+    expect(startedNew).toBe(6)
   })
 
   it('renders status hatches (░░/▓▓/╳╳), scores, depth, age, and dispatches Resume vs Inspect', () => {

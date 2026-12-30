@@ -33,6 +33,18 @@ describe('settings-submenus', () => {
     expect(stripTerminalSequences(settingsTheme.cursor)).toBe('▎ ')
     expect(stripTerminalSequences(settingsTheme.label('Max depth', true))).toBe('Max depth')
     expect(stripTerminalSequences(settingsTheme.value('3', false))).toBe('3')
+    expect(settingsTheme.cursor).toContain(filtrationRgb)
+    expect(settingsTheme.value('3', true)).toContain(filtrationRgb)
+
+    let settingsActive = false
+    const dynamicSettingsTheme = createExposureSettingsTheme(colorTheme, () => settingsActive)
+    expect(stripTerminalSequences(dynamicSettingsTheme.cursor)).toBe('▎ ')
+    expect(dynamicSettingsTheme.cursor).not.toContain(filtrationRgb)
+    expect(dynamicSettingsTheme.value('3', true)).not.toContain(filtrationRgb)
+
+    settingsActive = true
+    expect(dynamicSettingsTheme.cursor).toContain(filtrationRgb)
+    expect(dynamicSettingsTheme.value('3', true)).toContain(filtrationRgb)
 
     const noColorSettings = createExposureSettingsTheme(noColorTheme)
     expect(noColorSettings.cursor).toBe('> ')
