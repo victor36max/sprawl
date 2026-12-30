@@ -13,7 +13,6 @@ import {
   type AgentSessionHandle,
   type AgentStartOptions,
   type AgentTurnEvent,
-  type HarnessProfile,
 } from '@/adapters/driver'
 
 const tempDirs: string[] = []
@@ -93,27 +92,30 @@ afterEach(async () => {
 })
 
 describe('agy argument & ephemeral config builders', () => {
-  it('builds verified stream-json flags without --print and maps sandbox/resume/model/effort', () => {
-    const options = createBaseOptions('/tmp/ws', {
-      sandbox: true,
-      resumeSessionId: 'conv-prev-99',
-    })
-    const profile: HarnessProfile = {
-      name: 'agy-high',
-      harness: 'agy',
-      model: 'gemini-4-neon-high',
-      effort: 'high',
-      extraArgs: ['--no-server'],
-    }
+  it('builds verified stream-json flags without --print for autonomous and strict sandbox modes', () => {
+    const autonomousArgs = buildAgyArgs(
+      createBaseOptions('/tmp/ws', {
+        sandbox: false,
+        resumeSessionId: 'conv-prev-99',
+      }),
+      {
+        name: 'agy-high',
+        harness: 'agy',
+        model: 'gemini-4-neon-high',
+        effort: 'high',
+        extraArgs: ['--no-server'],
+      },
+      {
+        ephemeralDir: '/tmp/eph',
+        settingsPath: '/tmp/eph/settings.json',
+      },
+    )
 
-    const args = buildAgyArgs(options, profile, {
-      ephemeralDir: '/tmp/eph',
-      settingsPath: '/tmp/eph/settings.json',
-    })
-
-    expect(args).not.toContain('--print')
-    expect(args).not.toContain('-p')
-    expect(args).toEqual([
+    expect(autonomousArgs).not.toContain('--print')
+    expect(autonomousArgs).not.toContain('-p')
+    expect(autonomousArgs).not.toContain('--sandbox')
+    expect(autonomousArgs).not.toContain('--mode')
+    expect(autonomousArgs).toEqual([
       '--input-format',
       'stream-json',
       '--output-format',
@@ -122,11 +124,8 @@ describe('agy argument & ephemeral config builders', () => {
       '/tmp/eph/settings.json',
       '--add-dir',
       '/tmp/eph',
-      '--dangerously-skip-permissions',
-      '--mode',
-      'auto',
       '--disable-slash-commands',
-      '--sandbox',
+      '--dangerously-skip-permissions',
       '--conversation',
       'conv-prev-99',
       '--model',
@@ -135,13 +134,52 @@ describe('agy argument & ephemeral config builders', () => {
       'high',
       '--no-server',
     ])
+
+    const sandboxArgs = buildAgyArgs(
+      createBaseOptions('/tmp/ws', {
+        sandbox: true,
+        resumeSessionId: 'conv-prev-99',
+      }),
+      {
+        name: 'agy-sandbox',
+        harness: 'agy',
+        model: 'gemini-4-neon-high',
+        thinking: 'medium',
+      },
+      {
+        ephemeralDir: '/tmp/eph',
+        settingsPath: '/tmp/eph/settings.json',
+      },
+    )
+
+    expect(sandboxArgs).not.toContain('--dangerously-skip-permissions')
+    expect(sandboxArgs).toEqual([
+      '--input-format',
+      'stream-json',
+      '--output-format',
+      'stream-json',
+      '--settings',
+      '/tmp/eph/settings.json',
+      '--add-dir',
+      '/tmp/eph',
+      '--disable-slash-commands',
+      '--mode',
+      'accept-edits',
+      '--sandbox',
+      '--conversation',
+      'conv-prev-99',
+      '--model',
+      'gemini-4-neon-high',
+      '--effort',
+      'medium',
+    ])
   })
 
   it('writes ephemeral settings, MCP config, and system rule outside ~/.gemini and workspacePath', async () => {
     const root = await makeTempDir('sprawl-agy-cfg-')
     const workspace = path.join(root, 'workspace')
     const runDir = path.join(root, 'run')
-    const options = createBaseOptions(workspace, { runDir })
+    const options = createBaseOptions(workspace, { runDir, sandbox: false })
 
     const paths = await prepareAgyEphemeralConfig(options)
     expect(paths.ownedByDriver).toBe(true)
@@ -154,6 +192,22 @@ describe('agy argument & ephemeral config builders', () => {
       trustedWorkspaces: [workspace, paths.ephemeralDir],
     })
     expect(isRecord(settings) && settings['mcpServers']).toBeUndefined()
+
+    // Sandbox mode enables terminal sandbox + proceed-in-sandbox + sprawl MCP allow rule.
+    const sandboxPaths = await prepareAgyEphemeralConfig(
+      createBaseOptions(workspace, { runDir, sandbox: true }),
+    )
+    const sandboxSettings: unknown = JSON.parse(await readFile(sandboxPaths.settingsPath, 'utf8'))
+    expect(sandboxSettings).toEqual({
+      artifactReviewPolicy: 'always-proceed',
+      disableSlashCommands: true,
+      enableTerminalSandbox: true,
+      toolPermission: 'proceed-in-sandbox',
+      permissions: {
+        allow: ['mcp(sprawl/*)'],
+      },
+      trustedWorkspaces: [workspace, sandboxPaths.ephemeralDir],
+    })
 
     expect(paths.mcpConfigPath).toBe(path.join(paths.ephemeralDir, '.agents', 'mcp_config.json'))
     const mcpCfg: unknown = JSON.parse(await readFile(paths.mcpConfigPath ?? '', 'utf8'))
@@ -218,6 +272,10 @@ import fs from 'node:fs'
 import path from 'node:path'
 
 const args = process.argv.slice(2)
+if (args.includes('--sandbox') && args.includes('--dangerously-skip-permissions')) {
+  process.stderr.write('invalid: --dangerously-skip-permissions must not be combined with --sandbox\\n')
+  process.exit(2)
+}
 const settingsIdx = args.indexOf('--settings')
 const addDirIdx = args.indexOf('--add-dir')
 const settingsPath = settingsIdx !== -1 ? args[settingsIdx + 1] : null
@@ -246,7 +304,11 @@ const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n')
 send({
   event: 'init',
   conversation_id: convId,
-  init: { cwd: process.cwd(), tools: ['read_file', 'run_command'], permission_mode: 'always-proceed' },
+  init: {
+    cwd: process.cwd(),
+    tools: ['read_file', 'run_command'],
+    permission_mode: args.includes('--sandbox') ? 'proceed-in-sandbox' : 'always-proceed',
+  },
 })
 
 let buf = ''

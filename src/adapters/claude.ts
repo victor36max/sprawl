@@ -31,6 +31,7 @@ export interface ClaudeEphemeralPaths {
   readonly ephemeralDir: string
   readonly mcpConfigPath?: string
   readonly settingsPath?: string
+  readonly systemPromptPath?: string
   readonly ownedByDriver: boolean
 }
 
@@ -53,6 +54,12 @@ export async function prepareClaudeEphemeralConfig(
     await writeFile(mcpConfigPath, `${JSON.stringify(mcpPayload, null, 2)}\n`, 'utf8')
   }
 
+  let systemPromptPath: string | undefined
+  if (options.systemPrompt.trim().length > 0) {
+    systemPromptPath = path.join(ephemeralDir, 'system-prompt.md')
+    await writeFile(systemPromptPath, `${options.systemPrompt.trim()}\n`, 'utf8')
+  }
+
   let settingsPath: string | undefined
   if (options.sandbox) {
     settingsPath = path.join(ephemeralDir, 'settings.json')
@@ -60,10 +67,11 @@ export async function prepareClaudeEphemeralConfig(
       sandbox: {
         enabled: true,
         autoAllowBashIfSandboxed: true,
+        allowUnsandboxedCommands: false,
       },
       permissions: {
         defaultMode: 'acceptEdits',
-        allow: ['Read', 'Edit', 'Write', 'MultiEdit', 'Glob', 'Grep', 'mcp__sprawl__*'],
+        allow: ['Read', 'Edit', 'Write', 'Glob', 'Grep', 'mcp__sprawl__*'],
       },
     }
     await writeFile(settingsPath, `${JSON.stringify(settingsPayload, null, 2)}\n`, 'utf8')
@@ -73,6 +81,7 @@ export async function prepareClaudeEphemeralConfig(
     ephemeralDir,
     ...(mcpConfigPath !== undefined ? { mcpConfigPath } : {}),
     ...(settingsPath !== undefined ? { settingsPath } : {}),
+    ...(systemPromptPath !== undefined ? { systemPromptPath } : {}),
     ownedByDriver,
   }
 }
@@ -80,7 +89,7 @@ export async function prepareClaudeEphemeralConfig(
 export function buildClaudeArgs(
   options: AgentStartOptions,
   profile: HarnessProfile,
-  paths: Pick<ClaudeEphemeralPaths, 'mcpConfigPath' | 'settingsPath'>,
+  paths: Pick<ClaudeEphemeralPaths, 'mcpConfigPath' | 'settingsPath' | 'systemPromptPath'>,
 ): string[] {
   const args: string[] = [
     '-p',
@@ -89,15 +98,20 @@ export function buildClaudeArgs(
     '--output-format',
     'stream-json',
     '--verbose',
+    '--disable-slash-commands',
   ]
 
   if (paths.mcpConfigPath !== undefined) {
-    args.push('--mcp-config', paths.mcpConfigPath)
+    args.push('--mcp-config', paths.mcpConfigPath, '--strict-mcp-config')
   }
 
-  const systemPrompt = options.systemPrompt.trim()
-  if (systemPrompt.length > 0) {
-    args.push('--append-system-prompt', systemPrompt)
+  if (paths.systemPromptPath !== undefined) {
+    args.push('--append-system-prompt-file', paths.systemPromptPath)
+  } else {
+    const systemPrompt = options.systemPrompt.trim()
+    if (systemPrompt.length > 0) {
+      args.push('--append-system-prompt', systemPrompt)
+    }
   }
 
   if (options.resumeSessionId !== undefined && options.resumeSessionId.length > 0) {
@@ -106,6 +120,11 @@ export function buildClaudeArgs(
 
   if (profile.model !== undefined && profile.model.length > 0) {
     args.push('--model', profile.model)
+  }
+
+  const effort = profile.effort ?? profile.thinking
+  if (effort !== undefined && effort.length > 0) {
+    args.push('--effort', effort)
   }
 
   if (options.sandbox) {
@@ -127,6 +146,7 @@ export function buildClaudeArgs(
 export function buildClaudeUserMessage(content: string): {
   type: 'user'
   message: { role: 'user'; content: string }
+  parent_tool_use_id: null
 } {
   return {
     type: 'user',
@@ -134,6 +154,7 @@ export function buildClaudeUserMessage(content: string): {
       role: 'user',
       content,
     },
+    parent_tool_use_id: null,
   }
 }
 
@@ -172,6 +193,7 @@ function extractToolResultText(content: unknown): string | undefined {
 
 interface ClaudeParserState {
   sessionId: string | undefined
+  prevCumulativeCostUsd: number
   emittedTextThisTurn: boolean
   streamedTextInAssistantMsg: boolean
   lastAssistantText: string
@@ -182,6 +204,7 @@ interface ClaudeParserState {
 function createInitialClaudeParserState(): ClaudeParserState {
   return {
     sessionId: undefined,
+    prevCumulativeCostUsd: 0,
     emittedTextThisTurn: false,
     streamedTextInAssistantMsg: false,
     lastAssistantText: '',
@@ -232,6 +255,10 @@ function handleClaudeRecord(
   const recordType = record['type']
 
   if (recordType === 'system') {
+    if (record['subtype'] === 'conversation_reset') {
+      state.prevCumulativeCostUsd = 0
+      return
+    }
     const mcpErrors = record['mcp_server_errors']
     if (Array.isArray(mcpErrors) && mcpErrors.length > 0) {
       emit({
@@ -239,6 +266,18 @@ function handleClaudeRecord(
         text: `claude MCP server error: ${JSON.stringify(mcpErrors)}`,
         raw: record,
       })
+    } else if (record['subtype'] === 'init' && Array.isArray(record['mcp_servers'])) {
+      const failedServers = record['mcp_servers'].filter(
+        (entry): entry is Record<string, unknown> =>
+          isRecord(entry) && entry['status'] === 'failed',
+      )
+      if (failedServers.length > 0) {
+        emit({
+          type: 'error',
+          text: `claude MCP server failed to connect: ${JSON.stringify(failedServers)}`,
+          raw: record,
+        })
+      }
     } else if (record['subtype'] === 'error') {
       const msg =
         typeof record['message'] === 'string' && record['message'].length > 0
@@ -401,8 +440,22 @@ function handleClaudeRecord(
       readFiniteNumber(usage?.['input_tokens']) ?? readFiniteNumber(record['total_input_tokens'])
     const tokensOut =
       readFiniteNumber(usage?.['output_tokens']) ?? readFiniteNumber(record['total_output_tokens'])
-    const costUsd =
-      readFiniteNumber(record['total_cost_usd']) ?? readFiniteNumber(record['cost_usd'])
+    const cumulativeTotalCostUsd = readFiniteNumber(record['total_cost_usd'])
+    const fallbackCostUsd = readFiniteNumber(record['cost_usd'])
+
+    let costUsd: number | undefined
+    if (cumulativeTotalCostUsd !== undefined) {
+      // Per Claude Agent SDK streaming-input docs, `total_cost_usd` is cumulative across turns.
+      if (cumulativeTotalCostUsd < state.prevCumulativeCostUsd) {
+        costUsd = cumulativeTotalCostUsd
+        state.prevCumulativeCostUsd = cumulativeTotalCostUsd
+      } else {
+        costUsd = Math.max(0, cumulativeTotalCostUsd - state.prevCumulativeCostUsd)
+        state.prevCumulativeCostUsd = cumulativeTotalCostUsd
+      }
+    } else if (fallbackCostUsd !== undefined) {
+      costUsd = fallbackCostUsd
+    }
 
     if (tokensIn !== undefined || tokensOut !== undefined || costUsd !== undefined) {
       emit({

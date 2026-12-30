@@ -1,3 +1,4 @@
+import path from 'node:path'
 import { PassThrough, Writable } from 'node:stream'
 import { describe, expect, it } from 'vitest'
 import {
@@ -51,8 +52,35 @@ describe('buildAgentEnv', () => {
   it('omits SPRAWL_MCP_URL when mcpEndpointUrl is empty unless provided in env', () => {
     const env = buildAgentEnv(createStartOptions({ mcpEndpointUrl: '', env: {} }), {})
     expect(env['SPRAWL_MCP_URL']).toBeUndefined()
+    expect(env['SPRAWL_DB_PATH']).toBeUndefined()
     expect(env['SPRAWL_RUN_ID']).toBe('run-42')
     expect(env['SPRAWL_AGENT_ID']).toBe('agent-1')
+  })
+
+  it('auto-derives SPRAWL_DB_PATH from runDir and prepends ctlBinDir onto PATH without duplicates', () => {
+    const env = buildAgentEnv(
+      createStartOptions({
+        env: {},
+        runDir: '/tmp/sprawl/runs/run-42',
+        ctlBinDir: '/opt/sprawl/bin',
+      }),
+      { PATH: '/usr/local/bin:/usr/bin' },
+    )
+
+    expect(env['SPRAWL_DB_PATH']).toBe(path.join('/tmp/sprawl/runs/run-42', 'state.db'))
+    expect(env['PATH']).toBe(`/opt/sprawl/bin${path.delimiter}/usr/local/bin:/usr/bin`)
+
+    // Does not override explicit SPRAWL_DB_PATH or duplicate an existing ctlBinDir entry.
+    const explicit = buildAgentEnv(
+      createStartOptions({
+        env: { SPRAWL_DB_PATH: '/custom/state.db' },
+        runDir: '/tmp/sprawl/runs/run-42',
+        ctlBinDir: '/usr/local/bin',
+      }),
+      { PATH: '/usr/local/bin:/usr/bin' },
+    )
+    expect(explicit['SPRAWL_DB_PATH']).toBe('/custom/state.db')
+    expect(explicit['PATH']).toBe('/usr/local/bin:/usr/bin')
   })
 })
 

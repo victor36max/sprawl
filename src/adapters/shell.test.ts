@@ -3,12 +3,15 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
+  isRecord,
   type AgentSessionHandle,
   type AgentStartOptions,
   type AgentTurnEvent,
   type HarnessProfile,
 } from '@/adapters/driver'
 import { buildShellEnv, createShellDriver, expandShellArgs } from '@/adapters/shell'
+import { runCtl } from '@/ctl'
+import { createRunDirectory, SprawlStore } from '@/store/index'
 
 const tempDirs: string[] = []
 const activeHandles: AgentSessionHandle[] = []
@@ -140,15 +143,15 @@ describe('shell template expansion & env helpers', () => {
 
   it('builds sprawl-ctl and shell metadata environment variables', () => {
     const env = buildShellEnv(
-      createBaseOptions('/tmp/ws', { sandbox: true }),
-      { name: 'custom', harness: 'shell', model: 'local-llm' },
+      createBaseOptions('/tmp/ws', { sandbox: true, ctlBinDir: '/opt/sprawl/bin' }),
+      { name: 'custom', harness: 'shell', model: 'local-llm', effort: 'high' },
       2,
       'shell-sess-9',
       { PATH: '/usr/bin' },
     )
 
     expect(env).toMatchObject({
-      PATH: '/usr/bin',
+      PATH: `/opt/sprawl/bin${path.delimiter}/usr/bin`,
       SPRAWL_RUN_ID: 'run-303',
       SPRAWL_AGENT_ID: 'worker-shell',
       SPRAWL_DB_PATH: '/tmp/sprawl/state.db',
@@ -159,6 +162,7 @@ describe('shell template expansion & env helpers', () => {
       SPRAWL_TURN_INDEX: '2',
       SPRAWL_SESSION_ID: 'shell-sess-9',
       SPRAWL_MODEL: 'local-llm',
+      SPRAWL_EFFORT: 'high',
     })
   })
 })
@@ -496,5 +500,118 @@ process.stdin.on('end', () => {
     await handle.stop()
     const orderLines = (await readFile(orderLog, 'utf8')).trim().split('\n')
     expect(orderLines).toEqual(['start:S1', 'end:S1', 'start:S2', 'end:S2', 'start:S3', 'end:S3'])
+  })
+
+  it('auto-injects SPRAWL_DB_PATH and ctlBinDir on PATH for end-to-end sprawl-ctl compatibility', async () => {
+    const dir = await makeTempDir('sprawl-shell-ctl-')
+    const binDir = path.join(dir, 'bin')
+    const ws = path.join(dir, 'ws')
+    await mkdir(binDir, { recursive: true })
+    await mkdir(ws, { recursive: true })
+
+    const runDirObj = createRunDirectory('run-ctl-e2e', { baseDir: dir })
+    const dbPath = runDirObj.stateDbPath
+    const store = SprawlStore.openForRunDir(runDirObj)
+    const { run, channels } = store.createRun({
+      id: 'run-ctl-e2e',
+      prompt: 'Verify shell sprawl-ctl env injection',
+      mode: 'non-repo',
+      rootPath: ws,
+      branchFactor: 2,
+      maxDepth: 1,
+      maxAgents: 4,
+      maxConcurrent: 2,
+    })
+    const agent = store.createAgent({
+      id: 'agent-ctl-e2e',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Shell integration test',
+      angle: 'Verify sprawl-ctl PATH and SPRAWL_DB_PATH',
+      profileName: 'custom-shell',
+      harness: 'shell',
+      status: 'running',
+      workspacePath: ws,
+      scopedChannelId: channels.rootScoped.id,
+    })
+    store.close()
+
+    // Create a sprawl-ctl shim in binDir to verify PATH resolution + env var delivery.
+    const ctlOutputPath = path.join(dir, 'ctl-env.json')
+    await createFakeScript(
+      binDir,
+      'sprawl-ctl',
+      `#!${process.execPath}
+import fs from 'node:fs'
+fs.writeFileSync(${JSON.stringify(ctlOutputPath)}, JSON.stringify({
+  argv: process.argv.slice(2),
+  SPRAWL_RUN_ID: process.env.SPRAWL_RUN_ID,
+  SPRAWL_AGENT_ID: process.env.SPRAWL_AGENT_ID,
+  SPRAWL_DB_PATH: process.env.SPRAWL_DB_PATH,
+  SPRAWL_MCP_URL: process.env.SPRAWL_MCP_URL,
+}))
+console.log(JSON.stringify({ ok: true }))
+`,
+    )
+
+    const shellAgent = await createFakeScript(
+      dir,
+      'ctl-caller.sh',
+      `#!/bin/sh
+sprawl-ctl post-message --channel findings --body "hello from shell" --json
+`,
+    )
+
+    const driver = createShellDriver()
+    const handle = trackHandle(
+      await driver.start(
+        createBaseOptions(ws, {
+          runId: run.id,
+          agentId: agent.id,
+          runDir: runDirObj.runDir,
+          ctlBinDir: binDir,
+          env: {},
+        }),
+        {
+          name: 'custom-shell',
+          harness: 'shell',
+          command: shellAgent,
+        },
+      ),
+    )
+
+    const iterator = handle.events()[Symbol.asyncIterator]()
+    await collectUntil(iterator, (event) => event.type === 'turn_complete')
+    await handle.stop()
+
+    const capturedEnv: unknown = JSON.parse(await readFile(ctlOutputPath, 'utf8'))
+    expect(capturedEnv).toEqual({
+      argv: ['post-message', '--channel', 'findings', '--body', 'hello from shell', '--json'],
+      SPRAWL_RUN_ID: run.id,
+      SPRAWL_AGENT_ID: agent.id,
+      SPRAWL_DB_PATH: dbPath,
+      SPRAWL_MCP_URL: 'http://127.0.0.1:4999/mcp',
+    })
+    expect(isRecord(capturedEnv)).toBe(true)
+    if (!isRecord(capturedEnv)) {
+      throw new Error('Expected captured sprawl-ctl env to be an object')
+    }
+
+    // Also run the real runCtl() with that exact injected environment against SQLite WAL.
+    const ctlEnv = {
+      SPRAWL_RUN_ID: String(capturedEnv['SPRAWL_RUN_ID']),
+      SPRAWL_AGENT_ID: String(capturedEnv['SPRAWL_AGENT_ID']),
+      SPRAWL_DB_PATH: String(capturedEnv['SPRAWL_DB_PATH']),
+    }
+    const ctlResult = await runCtl(
+      ['post-message', '--channel', 'findings', '--body', 'verified via real sprawl-ctl', '--json'],
+      { env: ctlEnv },
+    )
+    expect(ctlResult.exitCode).toBe(0)
+    const readResult = await runCtl(['read-messages', '--channel', 'findings', '--all', '--json'], {
+      env: ctlEnv,
+    })
+    expect(readResult.exitCode).toBe(0)
+    expect(readResult.stdout).toContain('verified via real sprawl-ctl')
   })
 })

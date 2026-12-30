@@ -18,6 +18,7 @@ import {
   attachNdjsonProcessSession,
   probeCliAvailability,
   spawnManagedProcess,
+  type ManagedProcess,
 } from '@/adapters/process'
 
 export interface AgyDriverOptions {
@@ -40,10 +41,19 @@ export async function prepareAgyEphemeralConfig(
   const { ephemeralDir, ownedByDriver } = await allocateEphemeralDir(options, 'agy')
 
   const settingsPath = path.join(ephemeralDir, 'settings.json')
-  const settingsPayload = {
+  const settingsPayload: Record<string, unknown> = {
     artifactReviewPolicy: 'always-proceed',
     disableSlashCommands: true,
     trustedWorkspaces: [options.workspacePath, ephemeralDir],
+  }
+  if (options.sandbox) {
+    settingsPayload['enableTerminalSandbox'] = true
+    settingsPayload['toolPermission'] = 'proceed-in-sandbox'
+    if (options.mcpEndpointUrl.length > 0) {
+      settingsPayload['permissions'] = {
+        allow: ['mcp(sprawl/*)'],
+      }
+    }
   }
   await writeFile(settingsPath, `${JSON.stringify(settingsPayload, null, 2)}\n`, 'utf8')
 
@@ -94,14 +104,13 @@ export function buildAgyArgs(
     paths.settingsPath,
     '--add-dir',
     paths.ephemeralDir,
-    '--dangerously-skip-permissions',
-    '--mode',
-    'auto',
     '--disable-slash-commands',
   ]
 
   if (options.sandbox) {
-    args.push('--sandbox')
+    args.push('--mode', 'accept-edits', '--sandbox')
+  } else {
+    args.push('--dangerously-skip-permissions')
   }
   if (options.resumeSessionId !== undefined && options.resumeSessionId.length > 0) {
     args.push('--conversation', options.resumeSessionId)
@@ -109,8 +118,9 @@ export function buildAgyArgs(
   if (profile.model !== undefined && profile.model.length > 0) {
     args.push('--model', profile.model)
   }
-  if (profile.effort !== undefined && profile.effort.length > 0) {
-    args.push('--effort', profile.effort)
+  const effort = profile.effort ?? profile.thinking
+  if (effort !== undefined && effort.length > 0) {
+    args.push('--effort', effort)
   }
   if (profile.extraArgs !== undefined && profile.extraArgs.length > 0) {
     args.push(...profile.extraArgs)
@@ -359,13 +369,21 @@ export class AgyDriver implements CliDriver {
     const args = buildAgyArgs(options, profile, paths)
     const env = buildAgentEnv(options)
 
-    const managed = spawnManagedProcess({
-      command,
-      args,
-      cwd: options.workspacePath,
-      env,
-      ...(options.stopGraceMs !== undefined ? { stopGraceMs: options.stopGraceMs } : {}),
-    })
+    let managed: ManagedProcess
+    try {
+      managed = spawnManagedProcess({
+        command,
+        args,
+        cwd: options.workspacePath,
+        env,
+        ...(options.stopGraceMs !== undefined ? { stopGraceMs: options.stopGraceMs } : {}),
+      })
+    } catch (error) {
+      if (paths.ownedByDriver) {
+        await rm(paths.ephemeralDir, { recursive: true, force: true }).catch(() => {})
+      }
+      throw error
+    }
 
     const parserState = createInitialAgyParserState()
     const session = attachNdjsonProcessSession({

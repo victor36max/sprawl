@@ -1,3 +1,4 @@
+import path from 'node:path'
 import type { Writable } from 'node:stream'
 import { StringDecoder } from 'node:string_decoder'
 import type { HarnessKind, HarnessProfile } from '@/config/schema'
@@ -17,6 +18,7 @@ export interface AgentStartOptions {
   runDir?: string
   ephemeralDir?: string
   sessionDir?: string
+  ctlBinDir?: string
   stopGraceMs?: number
 }
 
@@ -84,8 +86,25 @@ export function buildAgentEnv(
 
   merged['SPRAWL_RUN_ID'] = options.runId
   merged['SPRAWL_AGENT_ID'] = options.agentId
+  if (
+    (merged['SPRAWL_DB_PATH'] === undefined || merged['SPRAWL_DB_PATH'].length === 0) &&
+    options.runDir !== undefined &&
+    options.runDir.length > 0
+  ) {
+    merged['SPRAWL_DB_PATH'] = path.join(options.runDir, 'state.db')
+  }
   if (options.mcpEndpointUrl.length > 0) {
     merged['SPRAWL_MCP_URL'] = options.mcpEndpointUrl
+  }
+  if (options.ctlBinDir !== undefined && options.ctlBinDir.length > 0) {
+    const existingPath = merged['PATH'] ?? ''
+    const segments = existingPath.split(path.delimiter).filter((entry) => entry.length > 0)
+    if (!segments.includes(options.ctlBinDir)) {
+      merged['PATH'] =
+        segments.length > 0
+          ? `${options.ctlBinDir}${path.delimiter}${existingPath}`
+          : options.ctlBinDir
+    }
   }
 
   return merged

@@ -18,6 +18,7 @@ import {
   attachNdjsonProcessSession,
   probeCliAvailability,
   spawnManagedProcess,
+  type ManagedProcess,
 } from '@/adapters/process'
 
 export interface PiDriverOptions {
@@ -31,6 +32,7 @@ export interface PiSessionPaths {
   readonly sessionDir: string
   readonly sessionId: string
   readonly systemPromptPath?: string
+  readonly mcpExtensionPath?: string
   readonly ownedByDriver: boolean
 }
 
@@ -78,11 +80,28 @@ export async function preparePiSessionPaths(options: AgentStartOptions): Promise
     await writeFile(systemPromptPath, `${options.systemPrompt.trim()}\n`, 'utf8')
   }
 
+  let mcpExtensionPath: string | undefined
+  if (options.mcpEndpointUrl.length > 0) {
+    mcpExtensionPath = path.join(ephemeralDir, 'sprawl-mcp-extension.mjs')
+    const extensionSource = [
+      'export default function (pi) {',
+      `  pi.registerMcpServer('sprawl', {`,
+      `    url: ${JSON.stringify(options.mcpEndpointUrl)},`,
+      `    exposure: 'direct',`,
+      `    description: 'sprawl multi-agent coordination board and lifecycle tools',`,
+      '  })',
+      '}',
+      '',
+    ].join('\n')
+    await writeFile(mcpExtensionPath, extensionSource, 'utf8')
+  }
+
   return {
     ephemeralDir,
     sessionDir,
     sessionId,
     ...(systemPromptPath !== undefined ? { systemPromptPath } : {}),
+    ...(mcpExtensionPath !== undefined ? { mcpExtensionPath } : {}),
     ownedByDriver,
   }
 }
@@ -90,8 +109,12 @@ export async function preparePiSessionPaths(options: AgentStartOptions): Promise
 export function buildPiArgs(
   options: AgentStartOptions,
   profile: HarnessProfile,
-  paths: Pick<PiSessionPaths, 'sessionDir' | 'sessionId' | 'systemPromptPath'>,
+  paths: Pick<PiSessionPaths, 'sessionDir' | 'sessionId' | 'systemPromptPath' | 'mcpExtensionPath'>,
 ): string[] {
+  const extraArgs = profile.extraArgs ?? []
+  const disablesMcp = extraArgs.includes('--no-mcp')
+  const disablesExtensions = extraArgs.includes('--no-extensions') || extraArgs.includes('-ne')
+
   const args: string[] = [
     '--mode',
     'rpc',
@@ -103,6 +126,12 @@ export function buildPiArgs(
 
   if (paths.systemPromptPath !== undefined) {
     args.push('--append-system-prompt', paths.systemPromptPath)
+  }
+  if (paths.mcpExtensionPath !== undefined && !disablesMcp) {
+    if (disablesExtensions) {
+      args.push('--extension', 'builtin:mcp')
+    }
+    args.push('--extension', paths.mcpExtensionPath)
   }
   if (profile.model !== undefined && profile.model.length > 0) {
     args.push('--model', profile.model)
@@ -119,8 +148,8 @@ export function buildPiArgs(
     args.push('--approve')
   }
 
-  if (profile.extraArgs !== undefined && profile.extraArgs.length > 0) {
-    args.push(...profile.extraArgs)
+  if (extraArgs.length > 0) {
+    args.push(...extraArgs)
   }
 
   return args
@@ -383,6 +412,32 @@ function handlePiRecord(
     return
   }
 
+  if (type === 'auto_retry_end') {
+    if (record['success'] === false) {
+      const finalError =
+        typeof record['finalError'] === 'string' && record['finalError'].length > 0
+          ? record['finalError']
+          : 'pi auto-retry exhausted'
+      emit({
+        type: 'error',
+        text: finalError,
+        raw: record,
+      })
+    }
+    return
+  }
+
+  if (type === 'compaction_end') {
+    if (typeof record['errorMessage'] === 'string' && record['errorMessage'].length > 0) {
+      emit({
+        type: 'error',
+        text: record['errorMessage'],
+        raw: record,
+      })
+    }
+    return
+  }
+
   if (type === 'extension_error') {
     const errorMessage =
       typeof record['error'] === 'string' && record['error'].length > 0
@@ -430,13 +485,21 @@ export class PiDriver implements CliDriver {
     const args = buildPiArgs(options, profile, paths)
     const env = buildAgentEnv(options)
 
-    const managed = spawnManagedProcess({
-      command,
-      args,
-      cwd: options.workspacePath,
-      env,
-      ...(options.stopGraceMs !== undefined ? { stopGraceMs: options.stopGraceMs } : {}),
-    })
+    let managed: ManagedProcess
+    try {
+      managed = spawnManagedProcess({
+        command,
+        args,
+        cwd: options.workspacePath,
+        env,
+        ...(options.stopGraceMs !== undefined ? { stopGraceMs: options.stopGraceMs } : {}),
+      })
+    } catch (error) {
+      if (paths.ownedByDriver) {
+        await rm(paths.ephemeralDir, { recursive: true, force: true }).catch(() => {})
+      }
+      throw error
+    }
 
     const parserState = createInitialPiParserState()
     let turnCounter = 0
