@@ -1,8 +1,7 @@
 import {
   type Component,
+  decodePrintableKey,
   type Focusable,
-  Key,
-  matchesKey,
   type SettingItem,
   SettingsList,
   visibleWidth,
@@ -25,6 +24,7 @@ import {
   createExposureSettingsTheme,
   createManagedInlineValueSubmenu,
   type InlineValueEditorSubmenu,
+  invokePersistCallback,
   invokeSaveDefaultsCallback,
   normalizeSettingsListInput,
 } from './settings-submenus'
@@ -56,6 +56,7 @@ export interface SettingsOverlayCallbacks {
   readonly initialTheme?: ThemeMode
   readonly onUpdateGuardrails?: (patch: LiveGuardrailUpdate) => void | Promise<void>
   readonly onThemeChange?: (theme: ThemeMode) => void
+  readonly onPersistTheme?: (theme: ThemeMode) => string | void | Promise<string | void>
   readonly onSaveDefaults?: (
     scope: ConfigScope,
     guardrails: {
@@ -250,7 +251,7 @@ export class SettingsOverlayComponent implements Component, Focusable {
         id: 'saveScope',
         label: 'Defaults scope',
         description:
-          'Target file for [Ctrl+S] Save Defaults: project (.sprawl/config.json) or user (~/.sprawl/config.json).',
+          'Target file for [s] Save Defaults: project (.sprawl/config.json) or user (~/.sprawl/config.json). Theme always saves globally.',
         currentValue: CONFIG_SCOPE_LABELS[this.saveScope],
         values: [CONFIG_SCOPE_LABELS.project, CONFIG_SCOPE_LABELS.user],
       },
@@ -258,7 +259,7 @@ export class SettingsOverlayComponent implements Component, Focusable {
         id: 'theme',
         label: 'Theme',
         description:
-          'Terminal palette appearance: auto (detect terminal light/dark), dark, or light.',
+          'Terminal palette appearance (auto-saved globally to ~/.sprawl/config.json): auto, dark, or light.',
         currentValue: this.themeMode,
         values: ['auto', 'dark', 'light'],
       },
@@ -276,11 +277,28 @@ export class SettingsOverlayComponent implements Component, Focusable {
         } else if (id === 'theme' && isThemeMode(newValue)) {
           this.themeMode = newValue
           this.callbacks.onThemeChange?.(newValue)
-          this.statusNotice =
+          const baseLabel =
             newValue === 'auto'
-              ? `Theme set to auto (${this.theme.appearance}).`
-              : `Theme set to ${newValue}.`
-          this.statusNoticeIsError = false
+              ? `Theme set to auto (${this.theme.appearance})`
+              : `Theme set to ${newValue}`
+          const persistTheme = this.callbacks.onPersistTheme
+          if (persistTheme !== undefined) {
+            invokePersistCallback(() => persistTheme(newValue), {
+              onSuccess: () => {
+                this.statusNotice = `${baseLabel} · saved → ~/.sprawl/config.json`
+                this.statusNoticeIsError = false
+                this.invalidate()
+              },
+              onError: (message) => {
+                this.statusNotice = `${baseLabel} · save failed: ${message}`
+                this.statusNoticeIsError = true
+                this.invalidate()
+              },
+            })
+          } else {
+            this.statusNotice = `${baseLabel}.`
+            this.statusNoticeIsError = false
+          }
           this.invalidate()
         }
       },
@@ -367,7 +385,6 @@ export class SettingsOverlayComponent implements Component, Focusable {
       maxAgents: this.maxAgents,
       ...(this.maxTimeMs !== undefined ? { maxTimeMs: this.maxTimeMs } : {}),
       ...(this.maxCost !== undefined ? { maxCost: this.maxCost } : {}),
-      theme: this.themeMode,
     }
     invokeSaveDefaultsCallback(() => saveDefaults(this.saveScope, payload), this.saveScope, {
       onSuccess: (notice) => {
@@ -384,7 +401,7 @@ export class SettingsOverlayComponent implements Component, Focusable {
   }
 
   handleInput(data: string): void {
-    if (!this.activeSubmenu && matchesKey(data, Key.ctrl('s'))) {
+    if (!this.activeSubmenu && (decodePrintableKey(data) ?? data) === 's') {
       this.triggerSaveDefaults()
       return
     }
@@ -479,7 +496,7 @@ export class SettingsOverlayComponent implements Component, Focusable {
 
     const submenuActive = this.activeSubmenu !== undefined
     const canSaveDefaults = this.callbacks.onSaveDefaults !== undefined && !submenuActive
-    const saveAction = `${theme.hotkey('^S', canSaveDefaults)} ${theme.style('Save Defaults', canSaveDefaults ? 'Z10' : 'Z7', undefined, { bold: canSaveDefaults })}`
+    const saveAction = `${theme.hotkey('s', canSaveDefaults)} ${theme.style('Save Defaults', canSaveDefaults ? 'Z10' : 'Z7', undefined, { bold: canSaveDefaults })}`
     const fullFooterHint = submenuActive
       ? '[Enter] Apply · [Esc] Back'
       : '[j/k/↑↓] Move · [Enter] Edit · [Esc] Close'

@@ -894,6 +894,11 @@ export class ExposureRecordTui {
         onThemeChange: (mode) => {
           this.setThemePreference(mode)
         },
+        ...(this.actions.onPersistTheme !== undefined
+          ? {
+              onPersistTheme: (mode) => this.actions.onPersistTheme?.(mode),
+            }
+          : {}),
         ...(this.actions.onUpdateGuardrails !== undefined
           ? {
               onUpdateGuardrails: (patch) => {

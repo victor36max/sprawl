@@ -361,6 +361,33 @@ export function createManagedInlineValueSubmenu(
   return editor
 }
 
+export function invokePersistCallback(
+  invoke: () => string | void | Promise<string | void>,
+  handlers: {
+    readonly onSuccess: (savedPath: string | void) => void
+    readonly onError: (message: string) => void
+  },
+): boolean {
+  try {
+    const result = invoke()
+    if (result instanceof Promise) {
+      void result
+        .then((savedPath) => {
+          handlers.onSuccess(savedPath)
+        })
+        .catch((error: unknown) => {
+          handlers.onError(error instanceof Error ? error.message : String(error))
+        })
+    } else {
+      handlers.onSuccess(result)
+    }
+    return true
+  } catch (error) {
+    handlers.onError(error instanceof Error ? error.message : String(error))
+    return false
+  }
+}
+
 export function invokeSaveDefaultsCallback(
   invoke: () => string | void | Promise<string | void>,
   scope: ConfigScope,
@@ -374,22 +401,10 @@ export function invokeSaveDefaultsCallback(
       ? `Saved defaults → ${savedPath}`
       : `Saved defaults (${scope}).`
 
-  try {
-    const result = invoke()
-    if (result instanceof Promise) {
-      void result
-        .then((savedPath) => {
-          handlers.onSuccess(formatSuccess(savedPath))
-        })
-        .catch((error: unknown) => {
-          handlers.onError(error instanceof Error ? error.message : String(error))
-        })
-    } else {
-      handlers.onSuccess(formatSuccess(result))
-    }
-    return true
-  } catch (error) {
-    handlers.onError(error instanceof Error ? error.message : String(error))
-    return false
-  }
+  return invokePersistCallback(invoke, {
+    onSuccess: (savedPath) => {
+      handlers.onSuccess(formatSuccess(savedPath))
+    },
+    onError: handlers.onError,
+  })
 }

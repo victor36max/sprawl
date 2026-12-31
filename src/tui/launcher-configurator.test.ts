@@ -147,30 +147,35 @@ describe('RunConfiguratorPane', () => {
     expect(sharedRendered).toContain('CAUTION')
     expect(sharedRendered).toContain('Shared workspace mode')
 
-    // Move down to Verify mode (index 8: down x3), switch to pass-fail without command -> launch fails validation
+    // Move down to Verify mode (index 9: down x3), switch to pass-fail without command -> auto-save blocked & launch fails validation
+    const savesBeforeInvalid = saved.length
     for (let i = 0; i < 3; i += 1) {
       pane.handleInput('\u001b[B')
     }
-    pane.handleInput(' ') // pass-fail
+    pane.handleInput(' ') // pass-fail (invalid without verifyCmd -> must NOT overwrite disk)
+    expect(saved).toHaveLength(savesBeforeInvalid)
+    expect(pane.getStatusNotice()).toContain('Not saved:')
     pane.handleInput('\u0012') // Ctrl+R
     expect(launched).toHaveLength(0)
     expect(pane.getErrors()[0]).toContain('requires a non-empty verifier command')
 
-    // Switch verify mode back to none (numeric -> none)
-    pane.handleInput(' ') // numeric
-    pane.handleInput(' ') // none
+    // Switch verify mode back to none (numeric -> none) -> immediately auto-saves valid run config (no Ctrl+S needed)
+    pane.handleInput(' ') // numeric (still invalid without verifyCmd)
+    expect(saved).toHaveLength(savesBeforeInvalid)
+    pane.handleInput(' ') // none (now valid -> auto-saves)
+    expect(saved).toHaveLength(savesBeforeInvalid + 1)
+    const latestSaved = saved[saved.length - 1]
+    expect(latestSaved?.scope).toBe('project')
+    expect(latestSaved?.config.branchFactor).toBe(4)
+    expect(latestSaved?.config.leadFraming).toBe(false)
+    expect(latestSaved?.config.workspaceMode).toBe('shared')
+    expect(latestSaved?.config.theme).toBeUndefined()
+    expect(pane.getStatusNotice()).toBe('Saved · .sprawl/config.json')
 
-    // Ctrl+S saves defaults
-    pane.handleInput('\u0013')
-    expect(saved).toHaveLength(1)
-    expect(saved[0]?.scope).toBe('project')
-    expect(saved[0]?.config.branchFactor).toBe(4)
-    expect(saved[0]?.config.leadFraming).toBe(false)
-    expect(saved[0]?.config.workspaceMode).toBe('shared')
-    expect(pane.getStatusNotice()).toContain('Saved defaults')
-
-    // Ctrl+R launches run cleanly
+    // Ctrl+R launches run cleanly (and ensures latest valid config is persisted before launch)
+    const savesBeforeLaunch = saved.length
     pane.handleInput('\u0012')
+    expect(saved.length).toBeGreaterThanOrEqual(savesBeforeLaunch + 1)
     expect(launched).toEqual([
       {
         prompt: 'Optimize bloom filter lookup',
@@ -287,13 +292,19 @@ describe('RunConfiguratorPane', () => {
     const promptFocusedPlain = stripTerminalSequences(pane.render(140).join('\n'))
     expect(promptFocusedPlain).not.toContain('Describe the problem, constraints')
     expect(promptFocusedPlain).toContain('Enter / ^R')
+    expect(promptFocusedPlain).not.toContain('^S Save Defaults')
+    expect(promptFocusedPlain).toContain(
+      'Theme → ~/.sprawl/config.json · Run config → .sprawl/config.json',
+    )
 
-    pane.handleInput('\u0013') // Ctrl+S -> wrapped status notice shows full filename at 60 cols
+    // Triggering a setting change auto-saves and shows subtle Saved notice cleanly at 60 cols
+    pane.attemptSaveDefaults()
     const savedAt60 = pane
       .render(60)
       .map((line) => stripTerminalSequences(line).trim())
       .join('')
-    expect(savedAt60).toContain('.sprawl/config.json')
+    expect(savedAt60).toContain('Saved · .sprawl/config.json')
+    expect(savedAt60).toContain('Theme → ~/.sprawl · Run → .sprawl')
 
     // Mouse click in right settings column (wide 140) on row y=2 (index 0: Branch factor) switches focus without stealing TuiAltScreen focus
     pane.render(140)
@@ -530,7 +541,7 @@ describe('RunConfiguratorPane', () => {
       pane.handleInput('\u001b')
       expect(pane.hasActiveSubmenu()).toBe(false)
 
-      // Draft now holds both agy profiles and activePool includes agy-opus
+      // Draft now holds both agy profiles and activePool includes agy-opus, and already auto-saved on submenu close!
       expect(pane.getDraft().profiles['agy-opus']).toEqual({
         name: 'agy-opus',
         harness: 'agy',
@@ -539,8 +550,6 @@ describe('RunConfiguratorPane', () => {
       })
       expect(pane.getDraft().activePool).toEqual(['agy', 'pi', 'agy-opus'])
 
-      // Ctrl+S saves both agy profiles to ConfigFile
-      pane.handleInput('\u0013')
       expect(saved).toHaveLength(1)
       expect(saved[0]?.config.defaultPool).toEqual(['agy', 'pi', 'agy-opus'])
       expect(saved[0]?.config.profiles?.['agy']).toEqual({
@@ -624,5 +633,74 @@ describe('RunConfiguratorPane', () => {
     pane.handleInput('j')
     pane.handleInput(' ')
     expect(pane.getDraft().leadFraming).toBe(true)
+  })
+
+  it('auto-persists theme globally without calling onSaveDefaults, respects Defaults scope user switch, and surfaces I/O save errors cleanly', () => {
+    const terminal = new VirtualTerminal({ columns: 140, rows: 36 })
+    const tui = new TuiAltScreen(terminal, false, undefined, { mouse: false })
+    const theme = createExposureTheme({ color: 'truecolor' })
+    const runSaves: Array<{ scope: ConfigScope; config: ConfigFile }> = []
+    const themeSaves: string[] = []
+    let failRunSave = false
+    let failThemeSave = false
+
+    const pane = new RunConfiguratorPane(tui, makeDraft(), theme, {
+      onLaunch: () => {},
+      onSaveDefaults: (config, scope) => {
+        if (failRunSave) {
+          throw new Error('disk full')
+        }
+        runSaves.push({ scope, config })
+        return scope === 'user' ? '/home/user/.sprawl/config.json' : '/project/.sprawl/config.json'
+      },
+      onPersistTheme: (nextTheme) => {
+        if (failThemeSave) {
+          throw new Error('EACCES permission denied')
+        }
+        themeSaves.push(nextTheme)
+        return '/home/user/.sprawl/config.json'
+      },
+    })
+    pane.focused = true
+    pane.handleInput('\t') // focus settings
+
+    // Opening and closing Harness pool submenu without changes must NOT trigger an unnecessary write
+    for (let i = 0; i < 7; i += 1) {
+      pane.handleInput('\u001b[B')
+    }
+    pane.handleInput('\r')
+    pane.handleInput('\u001b')
+    expect(runSaves).toHaveLength(0)
+
+    // Move down to Defaults scope (index 15: down x8) and toggle to user -> auto-saves run config to user scope
+    for (let i = 0; i < 8; i += 1) {
+      pane.handleInput('\u001b[B')
+    }
+    pane.handleInput(' ')
+    expect(pane.getDraft().saveScope).toBe('user')
+    expect(runSaves).toHaveLength(1)
+    expect(runSaves[0]?.scope).toBe('user')
+    expect(runSaves[0]?.config.theme).toBeUndefined()
+    expect(pane.getStatusNotice()).toBe('Saved · ~/.sprawl/config.json')
+    expect(stripTerminalSequences(pane.render(140).join('\n'))).toContain(
+      'Theme & Run config → ~/.sprawl/config.json',
+    )
+
+    // Move down to Theme (index 16) and toggle auto -> dark -> calls ONLY onPersistTheme (never onSaveDefaults)
+    pane.handleInput('\u001b[B')
+    pane.handleInput(' ')
+    expect(themeSaves).toEqual(['dark'])
+    expect(runSaves).toHaveLength(1)
+    expect(pane.getStatusNotice()).toBe('Saved · Theme → ~/.sprawl/config.json')
+
+    // I/O errors surface inline via getErrors() without throwing
+    failThemeSave = true
+    pane.handleInput(' ') // dark -> light
+    expect(pane.getErrors()[0]).toContain('Failed to save theme: EACCES permission denied')
+
+    failRunSave = true
+    pane.handleInput('\u001b[A') // back to Defaults scope
+    pane.handleInput(' ') // user -> project
+    expect(pane.getErrors()[0]).toContain('Failed to save config: disk full')
   })
 })

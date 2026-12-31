@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process'
 import { EventEmitter } from 'node:events'
-import { mkdtemp, readFile, rm, unlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, unlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -443,6 +443,34 @@ describe('workspace git helpers', () => {
       message: 'snapshot check',
     })
     expect(await readFile(join(repoDir, 'README.md'), 'utf8')).toBe('# edited\n')
+  })
+
+  it('excludes .sprawl/config.json from worktree snapshots and commit diffs even without .gitignore', async () => {
+    const { repoDir, baseCommit } = await createTempGitRepo()
+    await mkdir(join(repoDir, '.sprawl'), { recursive: true })
+    await writeFile(join(repoDir, '.sprawl', 'config.json'), '{"branchFactor":4}\n', 'utf8')
+
+    const onlySprawlSnapshot = await captureWorktreeSnapshot({
+      worktreePath: repoDir,
+      repoRoot: repoDir,
+      message: 'only sprawl config',
+    })
+    expect(onlySprawlSnapshot.wasDirty).toBe(false)
+    expect(onlySprawlSnapshot.commit).toBe(baseCommit)
+
+    await writeFile(join(repoDir, 'README.md'), '# real edit\n', 'utf8')
+    const realSnapshot = await captureWorktreeSnapshot({
+      worktreePath: repoDir,
+      repoRoot: repoDir,
+      message: 'real edit with sprawl config present',
+    })
+    expect(realSnapshot.wasDirty).toBe(true)
+    const stats = await computeCommitDiffStats({
+      repoRoot: repoDir,
+      baseCommit,
+      targetCommit: realSnapshot.commit,
+    })
+    expect(stats.changedFiles).toEqual(['README.md'])
   })
 
   it('awaits taskkill process-tree teardown on win32 before resolving, including escalation to SIGKILL', async () => {

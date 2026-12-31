@@ -21,6 +21,7 @@ import {
   type WorkspaceArtifactEvidence,
   type WorkspaceEvidence,
 } from '@/verify/types'
+import { SPRAWL_EXCLUDE_PATHSPEC } from '@/workspace/git'
 
 const GIT_CAPTURE_TIMEOUT_MS = 10_000
 const MAX_GIT_CAPTURE_BYTES = 262_144
@@ -279,7 +280,11 @@ export async function collectWorkspaceEvidence(
         ? truncateText(options.diffOverride, maxDiffChars)
         : null
   } else if (options.mode === 'repo') {
-    const status = await runGitReadonly(options.workspacePath, ['status', '--short'], gitOptions)
+    const status = await runGitReadonly(
+      options.workspacePath,
+      ['status', '--short', '--', '.', SPRAWL_EXCLUDE_PATHSPEC],
+      gitOptions,
+    )
     statusSummary = status !== null && status.trim().length > 0 ? truncateText(status, 4_000) : null
 
     if (!options.signal?.aborted) {
@@ -291,20 +296,20 @@ export async function collectWorkspaceEvidence(
       ) {
         rawDiff = await runGitReadonly(
           options.workspacePath,
-          ['diff', '--stat', '--patch', options.baseCommit],
+          ['diff', '--stat', '--patch', options.baseCommit, '--', '.', SPRAWL_EXCLUDE_PATHSPEC],
           gitOptions,
         )
       } else {
         rawDiff = await runGitReadonly(
           options.workspacePath,
-          ['diff', '--stat', '--patch', 'HEAD'],
+          ['diff', '--stat', '--patch', 'HEAD', '--', '.', SPRAWL_EXCLUDE_PATHSPEC],
           gitOptions,
         )
         if (rawDiff === null && !options.signal?.aborted) {
           // Handle unborn repositories (no HEAD commit yet) by inspecting staged changes.
           rawDiff = await runGitReadonly(
             options.workspacePath,
-            ['diff', '--stat', '--patch', '--cached'],
+            ['diff', '--stat', '--patch', '--cached', '--', '.', SPRAWL_EXCLUDE_PATHSPEC],
             gitOptions,
           )
         }
@@ -317,7 +322,7 @@ export async function collectWorkspaceEvidence(
     if (!options.signal?.aborted) {
       const rawUntracked = await runGitReadonly(
         options.workspacePath,
-        ['ls-files', '--others', '--exclude-standard', '-z'],
+        ['ls-files', '--others', '--exclude-standard', '-z', '--', '.', SPRAWL_EXCLUDE_PATHSPEC],
         { ...gitOptions, trimEnd: false },
       )
       if (rawUntracked !== null && rawUntracked.length > 0) {

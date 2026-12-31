@@ -9,7 +9,7 @@ import {
   type TuiBridgeOptions,
   TuiOrchestratorBridge,
 } from '@/cli/tui-bridge'
-import { loadRunConfig, type ResolvedRunConfig } from '@/config/index'
+import { loadRunConfig, readConfigFile, type ResolvedRunConfig } from '@/config/index'
 import type {
   HumanGateState,
   OrchestratorEvent,
@@ -584,7 +584,7 @@ describe('TuiOrchestratorBridge', () => {
     bridge.detach()
   })
 
-  it('routes in-run c Settings overlay guardrail edits to orchestrator.updateGuardrails and saves defaults via Ctrl+S', () => {
+  it('routes in-run c Settings overlay guardrail edits to orchestrator.updateGuardrails and saves defaults via [s]', () => {
     const tempDir = mkdtempSync(join(tmpdir(), 'sprawl-bridge-cfg-'))
     try {
       const store = createStore()
@@ -669,8 +669,8 @@ describe('TuiOrchestratorBridge', () => {
       expect(updateGuardrails).toHaveBeenCalledWith({ maxConcurrent: 8 })
       expect(bridge.app.getState().maxConcurrent).toBe(8)
 
-      // Save defaults via Ctrl+S
-      terminal.sendInput('\u0013')
+      // Save defaults via [s]
+      terminal.sendInput('s')
       expect(existsSync(join(tempDir, '.sprawl', 'config.json'))).toBe(true)
       const loaded = loadRunConfig({
         cwd: tempDir,
@@ -688,7 +688,7 @@ describe('TuiOrchestratorBridge', () => {
     }
   })
 
-  it('keeps cleared maxTime and maxCost cleared across settings reopen and Ctrl+S disk persistence', () => {
+  it('keeps cleared maxTime and maxCost cleared across settings reopen and [s] disk persistence', () => {
     const tempDir = mkdtempSync(join(tmpdir(), 'sprawl-bridge-clear-'))
     try {
       mkdirSync(join(tempDir, '.sprawl'), { recursive: true })
@@ -839,8 +839,8 @@ describe('TuiOrchestratorBridge', () => {
       expect(bridge.app.getState().settings?.maxTimeMs).toBeUndefined()
       expect(bridge.app.getState().settings?.maxCost).toBeUndefined()
 
-      // Save defaults via Ctrl+S -> clears persisted maxTime/maxCost on disk while preserving verify
-      terminal.sendInput('\u0013')
+      // Save defaults via [s] -> clears persisted maxTime/maxCost on disk while preserving verify
+      terminal.sendInput('s')
       const persistedOnDisk = loadRunConfig({
         cwd: tempDir,
         homeDir: tempDir,
@@ -1264,15 +1264,28 @@ describe('TuiOrchestratorBridge', () => {
     wideBridge.stop(false)
   })
 
-  it('wires config.theme into ExposureRecordTui and saves live toggled theme via Ctrl+S defaults', () => {
-    const tempDir = mkdtempSync(join(tmpdir(), 'sprawl-tui-bridge-theme-'))
+  it('wires config.theme into ExposureRecordTui, auto-persists live theme globally while clearing stale project theme, and keeps project guardrail saves free of theme', () => {
+    const rootDir = mkdtempSync(join(tmpdir(), 'sprawl-tui-bridge-theme-'))
+    const projectDir = join(rootDir, 'project')
+    const otherProjectDir = join(rootDir, 'other-project')
+    const homeDir = join(rootDir, 'home')
+    mkdirSync(join(projectDir, '.sprawl'), { recursive: true })
+    mkdirSync(otherProjectDir, { recursive: true })
+    mkdirSync(homeDir, { recursive: true })
     try {
+      // Seed a stale theme key in project .sprawl/config.json to verify it is cleared on live Theme toggle
+      writeFileSync(
+        join(projectDir, '.sprawl', 'config.json'),
+        JSON.stringify({ branchFactor: 3, theme: 'light', defaultPool: ['agy'] }, null, 2),
+        'utf8',
+      )
+
       const store = createStore()
       const created = store.createRun({
         id: 'run-theme-save',
         prompt: 'Test live theme persistence',
         mode: 'non-repo',
-        rootPath: tempDir,
+        rootPath: projectDir,
         branchFactor: 2,
         maxDepth: 2,
         maxAgents: 10,
@@ -1286,7 +1299,7 @@ describe('TuiOrchestratorBridge', () => {
         angle: 'root',
         harness: 'agy',
         profileName: 'agy',
-        workspacePath: tempDir,
+        workspacePath: projectDir,
         status: 'running',
         scopedChannelId: created.channels.rootScoped.id,
       })
@@ -1363,8 +1376,8 @@ describe('TuiOrchestratorBridge', () => {
         orchestrator,
         initialRunId: 'run-theme-save',
         config,
-        cwd: tempDir,
-        homeDir: tempDir,
+        cwd: projectDir,
+        homeDir,
         terminal: term,
         themeOptions: { color: 'truecolor', disableTerminalColorQuery: true },
         writeOutput: () => {},
@@ -1375,7 +1388,7 @@ describe('TuiOrchestratorBridge', () => {
       expect(bridge.app.getThemePreference()).toBe('light')
       expect(bridge.app.getThemeAppearance()).toBe('light')
 
-      // Open Settings overlay -> down x5 to Theme -> Space cycles light -> auto -> dark -> Ctrl+S saves
+      // Open Settings overlay -> down x5 to Theme -> Space cycles light -> auto -> dark (auto-persists globally immediately!)
       term.sendInput('c')
       for (let i = 0; i < 5; i += 1) {
         term.sendInput('\u001b[B')
@@ -1385,16 +1398,35 @@ describe('TuiOrchestratorBridge', () => {
       expect(bridge.app.getThemePreference()).toBe('dark')
       expect(bridge.app.getThemeAppearance()).toBe('dark')
 
-      term.sendInput('\u0013') // Ctrl+S Save Defaults
-      const reloaded = loadRunConfig({
-        cwd: tempDir,
-        homeDir: tempDir,
+      // Theme persisted globally to ~/.sprawl/config.json and stale project theme was cleared
+      const globalRaw = readConfigFile(join(homeDir, '.sprawl', 'config.json'))
+      expect(globalRaw?.theme).toBe('dark')
+      const projectRawAfterTheme = readConfigFile(join(projectDir, '.sprawl', 'config.json'))
+      expect(projectRawAfterTheme?.theme).toBeUndefined()
+      expect(projectRawAfterTheme?.branchFactor).toBe(3)
+
+      // Saving project guardrails via [s] does NOT re-introduce theme into project .sprawl/config.json
+      term.sendInput('s')
+      const projectRawAfterSave = readConfigFile(join(projectDir, '.sprawl', 'config.json'))
+      expect(projectRawAfterSave?.theme).toBeUndefined()
+      expect(projectRawAfterSave?.maxConcurrent).toBe(4)
+
+      // Reloading in BOTH the same project and a completely different directory gets theme: 'dark'
+      const reloadedSame = loadRunConfig({
+        cwd: projectDir,
+        homeDir,
         detectAvailable: () => ['agy'],
       })
-      expect(reloaded.theme).toBe('dark')
+      const reloadedOther = loadRunConfig({
+        cwd: otherProjectDir,
+        homeDir,
+        detectAvailable: () => ['agy'],
+      })
+      expect(reloadedSame.theme).toBe('dark')
+      expect(reloadedOther.theme).toBe('dark')
       bridge.stop(false)
     } finally {
-      rmSync(tempDir, { recursive: true, force: true })
+      rmSync(rootDir, { recursive: true, force: true })
     }
   })
 

@@ -18,7 +18,8 @@ import {
 } from '@/cli/tui-projection'
 import {
   formatDurationMs,
-  saveSprawlConfig,
+  saveGlobalTheme,
+  saveScopedRunConfig,
   type ConfigFile,
   type ResolvedRunConfig,
 } from '@/config/index'
@@ -321,6 +322,13 @@ export class TuiOrchestratorBridge {
             this.reportActionError('updateGuardrails', error)
           }
         },
+        onPersistTheme: (theme) => {
+          const saved = saveGlobalTheme(theme, {
+            ...(this.cwd !== undefined ? { cwd: this.cwd } : {}),
+            ...(this.homeDir !== undefined ? { homeDir: this.homeDir } : {}),
+          })
+          return saved.path
+        },
         onSaveDefaults: (scope, guardrails) => {
           const configFile: ConfigFile = {
             maxConcurrent: guardrails.maxConcurrent,
@@ -329,9 +337,6 @@ export class TuiOrchestratorBridge {
               ? { maxTime: formatDurationMs(guardrails.maxTimeMs) }
               : {}),
             ...(guardrails.maxCost !== undefined ? { maxCost: guardrails.maxCost } : {}),
-            ...(guardrails.theme !== undefined
-              ? { theme: guardrails.theme }
-              : { theme: this.app.getThemePreference() }),
             ...(this.config !== undefined
               ? {
                   branchFactor: this.config.branchFactor,
@@ -349,7 +354,7 @@ export class TuiOrchestratorBridge {
           if (guardrails.maxCost === undefined) {
             clearKeys.push('maxCost')
           }
-          const saved = saveSprawlConfig(configFile, {
+          const saved = saveScopedRunConfig(configFile, {
             scope,
             ...(this.cwd !== undefined ? { cwd: this.cwd } : {}),
             ...(this.homeDir !== undefined ? { homeDir: this.homeDir } : {}),

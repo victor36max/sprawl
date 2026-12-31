@@ -1,13 +1,24 @@
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
+import { execFileSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { loadRunConfig } from '@/config/loader'
+import { loadRunConfig, readConfigFile } from '@/config/loader'
 import { ConfigError, type ConfigFile } from '@/config/schema'
 import {
   loadLauncherConfigDraft,
   profileToConfigInput,
   resolveConfigFilePath,
+  saveGlobalTheme,
+  saveScopedRunConfig,
   saveSprawlConfig,
 } from '@/config/writer'
 
@@ -290,6 +301,127 @@ describe('saveSprawlConfig & loadLauncherConfigDraft', () => {
       })
       expect(erroredDraft.configError).toContain('Invalid JSON')
       expect(erroredDraft.activePoolNames).toEqual(['claude'])
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('persists theme globally via saveGlobalTheme, clears stale project theme only when project file exists, and keeps run config free of theme', () => {
+    const root = mkdtempSync(join(tmpdir(), 'sprawl-writer-split-'))
+    const homeDir = join(root, 'home')
+    const projectA = join(root, 'project-a')
+    const projectB = join(root, 'project-b')
+    mkdirSync(homeDir, { recursive: true })
+    mkdirSync(projectA, { recursive: true })
+    mkdirSync(projectB, { recursive: true })
+
+    try {
+      // 1. When project-a has no .sprawl/config.json, saveGlobalTheme writes ONLY ~/.sprawl/config.json
+      const firstTheme = saveGlobalTheme('light', { cwd: projectA, homeDir })
+      expect(firstTheme.path).toBe(join(homeDir, '.sprawl', 'config.json'))
+      expect(firstTheme.clearedProjectTheme).toBe(false)
+      expect(existsSync(join(projectA, '.sprawl', 'config.json'))).toBe(false)
+      expect(readConfigFile(join(homeDir, '.sprawl', 'config.json'))?.theme).toBe('light')
+
+      // 2. Different directory inherits global theme automatically
+      const loadedB = loadRunConfig({ cwd: projectB, homeDir, detectAvailable: () => ['agy'] })
+      expect(loadedB.theme).toBe('light')
+
+      // 3. Stale theme in project-a/.sprawl/config.json is cleared on theme change while preserving run config
+      saveSprawlConfig(
+        { branchFactor: 4, theme: 'dark', defaultPool: ['agy'] },
+        { scope: 'project', cwd: projectA, homeDir },
+      )
+      const secondTheme = saveGlobalTheme('light', { cwd: projectA, homeDir })
+      expect(secondTheme.clearedProjectTheme).toBe(true)
+      const rawProject = readConfigFile(join(projectA, '.sprawl', 'config.json'))
+      expect(rawProject?.theme).toBeUndefined()
+      expect(rawProject?.branchFactor).toBe(4)
+      expect(rawProject?.defaultPool).toEqual(['agy'])
+      const loadedA = loadRunConfig({ cwd: projectA, homeDir, detectAvailable: () => ['agy'] })
+      expect(loadedA.theme).toBe('light')
+      expect(loadedA.branchFactor).toBe(4)
+
+      // 4. saveScopedRunConfig strips theme so project config is never polluted and user theme is preserved
+      saveScopedRunConfig(
+        { branchFactor: 5, theme: 'dark', defaultPool: ['agy'] },
+        { scope: 'project', cwd: projectA, homeDir, mergeExisting: true },
+      )
+      expect(readConfigFile(join(projectA, '.sprawl', 'config.json'))?.theme).toBeUndefined()
+      expect(readConfigFile(join(projectA, '.sprawl', 'config.json'))?.branchFactor).toBe(5)
+
+      saveScopedRunConfig(
+        { branchFactor: 2, theme: 'dark', defaultPool: ['agy'] },
+        { scope: 'user', cwd: projectA, homeDir, mergeExisting: true },
+      )
+      const userAfterRunSave = readConfigFile(join(homeDir, '.sprawl', 'config.json'))
+      expect(userAfterRunSave?.theme).toBe('light')
+      expect(userAfterRunSave?.branchFactor).toBe(2)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('creates .sprawl/.gitignore inside git repos without root .gitignore so git status stays clean, and surfaces atomic WRITE_ERROR cleanly', () => {
+    const root = mkdtempSync(join(tmpdir(), 'sprawl-writer-git-'))
+    const homeDir = join(root, 'home')
+    const repoDir = join(root, 'repo')
+    const blockedDir = join(root, 'blocked')
+    mkdirSync(homeDir, { recursive: true })
+    mkdirSync(repoDir, { recursive: true })
+    mkdirSync(blockedDir, { recursive: true })
+
+    try {
+      execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: repoDir })
+      execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir })
+      execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repoDir })
+      writeFileSync(join(repoDir, 'index.ts'), 'export const ok = true\n', 'utf8')
+      execFileSync('git', ['add', 'index.ts'], { cwd: repoDir })
+      execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: repoDir })
+
+      saveScopedRunConfig(
+        { branchFactor: 4, defaultPool: ['agy'] },
+        { scope: 'project', cwd: repoDir, homeDir },
+      )
+
+      expect(existsSync(join(repoDir, '.sprawl', 'config.json'))).toBe(true)
+      expect(readFileSync(join(repoDir, '.sprawl', '.gitignore'), 'utf8')).toBe('*\n')
+      const status = execFileSync('git', ['status', '--porcelain', '--untracked-files=normal'], {
+        cwd: repoDir,
+        encoding: 'utf8',
+      })
+      expect(status).toBe('')
+
+      // Atomic write error when .sprawl is blocked by a regular file throws ConfigError('WRITE_ERROR')
+      writeFileSync(join(blockedDir, '.sprawl'), 'not a directory\n', 'utf8')
+      let caughtRunError: unknown
+      try {
+        saveScopedRunConfig({ branchFactor: 3 }, { scope: 'project', cwd: blockedDir, homeDir })
+      } catch (error) {
+        caughtRunError = error
+      }
+      expect(caughtRunError).toBeInstanceOf(ConfigError)
+      if (caughtRunError instanceof ConfigError) {
+        expect(caughtRunError.code).toBe('WRITE_ERROR')
+      }
+
+      // Atomic rename failure when target config.json is a directory cleans up temp file and throws WRITE_ERROR
+      const dirCollision = join(root, 'dir-collision')
+      mkdirSync(join(dirCollision, '.sprawl', 'config.json'), { recursive: true })
+      let caughtThemeError: unknown
+      try {
+        saveSprawlConfig(
+          { theme: 'dark' },
+          { scope: 'user', cwd: dirCollision, homeDir: dirCollision },
+        )
+      } catch (error) {
+        caughtThemeError = error
+      }
+      expect(caughtThemeError).toBeInstanceOf(ConfigError)
+      if (caughtThemeError instanceof ConfigError) {
+        expect(caughtThemeError.code).toBe('WRITE_ERROR')
+      }
+      expect(readdirSync(join(dirCollision, '.sprawl'))).toEqual(['config.json'])
     } finally {
       rmSync(root, { recursive: true, force: true })
     }

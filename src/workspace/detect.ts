@@ -1,6 +1,11 @@
 import { realpath, stat } from 'node:fs/promises'
 import { resolve } from 'node:path'
-import { DEFAULT_GIT_TIMEOUT_MS, parsePorcelainStatus, runGit } from '@/workspace/git'
+import {
+  DEFAULT_GIT_TIMEOUT_MS,
+  isSprawlInternalPath,
+  parsePorcelainStatus,
+  runGit,
+} from '@/workspace/git'
 import {
   WorkspaceError,
   type NonRepoWorkspaceDetection,
@@ -200,7 +205,10 @@ export async function detectWorkspace(
       allowFailure: true,
       ...signalOpt,
     })
-    const dirtyFiles = statusResult.exitCode === 0 ? parsePorcelainStatus(statusResult.stdout) : []
+    const dirtyFiles =
+      statusResult.exitCode === 0
+        ? parsePorcelainStatus(statusResult.stdout).filter((file) => !isSprawlInternalPath(file))
+        : []
     const hasUncommittedChanges = dirtyFiles.length > 0
 
     const sharedRepo: SharedWorkspaceDetection = {
@@ -243,7 +251,9 @@ export async function detectWorkspace(
     timeoutMs,
     ...signalOpt,
   })
-  const dirtyFiles = parsePorcelainStatus(statusResult.stdout)
+  const dirtyFiles = parsePorcelainStatus(statusResult.stdout).filter(
+    (file) => !isSprawlInternalPath(file),
+  )
   const hasUncommittedChanges = dirtyFiles.length > 0
   const warnings = hasUncommittedChanges ? [formatUncommittedWarning(dirtyFiles, baseCommit)] : []
 

@@ -13,7 +13,7 @@ import {
   VStack,
   visibleWidth,
 } from '@earendil-works/pi-tui'
-import type { ConfigFile, ConfigScope } from '@/config/index'
+import type { ConfigFile, ConfigScope, ThemeMode } from '@/config/index'
 import type { DiscoverModelsFn } from './harness-pool-submenu'
 import { type ConfiguratorFocusZone, RunConfiguratorPane } from './launcher-configurator'
 import {
@@ -50,6 +50,7 @@ export interface ExposureLauncherOptions {
     configFile: ConfigFile,
     scope: ConfigScope,
   ) => string | void | Promise<string | void>
+  readonly onPersistTheme?: (theme: ThemeMode) => string | void | Promise<string | void>
   readonly discoverModels?: DiscoverModelsFn
   readonly onAction?: (action: LauncherAction) => void
 }
@@ -59,7 +60,6 @@ interface LauncherBottomRailState {
   readonly focusZone: ConfiguratorFocusZone
   readonly hasActiveSubmenu: boolean
   readonly canLaunch: boolean
-  readonly canSave: boolean
   readonly canResume: boolean
   readonly canFollowUp: boolean
   readonly followUpInputOpen: boolean
@@ -234,7 +234,6 @@ class LauncherBottomRailComponent implements Component {
       this.railState.focusZone === nextState.focusZone &&
       this.railState.hasActiveSubmenu === nextState.hasActiveSubmenu &&
       this.railState.canLaunch === nextState.canLaunch &&
-      this.railState.canSave === nextState.canSave &&
       this.railState.canResume === nextState.canResume &&
       this.railState.canFollowUp === nextState.canFollowUp &&
       this.railState.followUpInputOpen === nextState.followUpInputOpen &&
@@ -272,17 +271,12 @@ class LauncherBottomRailComponent implements Component {
         ? `${theme.style('Esc', 'Z10', undefined, { bold: true })} ${theme.style('Back', 'Z8')}`
         : `${theme.style('Tab', 'Z10', undefined, { bold: true })} ${theme.style(railState.focusZone === 'prompt' ? 'Config' : 'Prompt', 'Z8')}`
       if (breakpoint === 'narrow') {
-        const items = [
-          action('^R', 'Run', railState.canLaunch, true),
-          action('^S', 'Save', railState.canSave),
-          navItem,
-        ]
+        const items = [action('^R', 'Run', railState.canLaunch, true), navItem]
         left = ` ${items.join(sep)}`
       } else {
         const recentRunsItem = `${theme.style('Alt+2', 'Z10', undefined, { bold: true })} ${theme.style('Recent Runs', 'Z8')}`
         const fullLeft = ` ${[
           action(launchKey, 'Launch Run', railState.canLaunch, true),
-          action('^S', 'Save Defaults', railState.canSave),
           navItem,
           recentRunsItem,
         ].join(sep)}`
@@ -291,7 +285,6 @@ class LauncherBottomRailComponent implements Component {
         } else {
           left = ` ${[
             action(launchKey, 'Launch', railState.canLaunch, true),
-            action('^S', 'Save', railState.canSave),
             navItem,
             recentRunsItem,
           ].join(sep)}`
@@ -478,6 +471,7 @@ export class ExposureLauncherTui {
       onThemeChange: (mode) => {
         this.setThemePreference(mode)
       },
+      ...(options.onPersistTheme !== undefined ? { onPersistTheme: options.onPersistTheme } : {}),
       signal: this.discoveryAbortController.signal,
       ...(options.discoverModels !== undefined ? { discoverModels: options.discoverModels } : {}),
       onFocusZoneChanged: (zone) => {
@@ -607,7 +601,6 @@ export class ExposureLauncherTui {
       focusZone: this.configurator.getFocusZone(),
       hasActiveSubmenu: this.configurator.hasActiveSubmenu(),
       canLaunch: this.configurator.canLaunch(),
-      canSave: this.configurator.canSaveDefaults(),
       canResume: selectedRun !== undefined && isResumableRunStatus(selectedRun.status),
       canFollowUp: selectedRun !== undefined && isFollowUpEligibleRunStatus(selectedRun.status),
       followUpInputOpen: this.resumePicker.isFollowUpInputOpen(),

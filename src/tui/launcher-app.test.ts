@@ -430,7 +430,7 @@ describe('ExposureLauncherTui', () => {
     expect(await run2).toEqual({ kind: 'quit' })
   })
 
-  it('strips FILTRATION from bottom rail ^R/^S and switches Tab to Esc Back while a configurator submenu is open', () => {
+  it('strips FILTRATION from bottom rail ^R and switches Tab to Esc Back while a configurator submenu is open (with no stale ^S hint)', () => {
     const term = new VirtualTerminal({ columns: 140, rows: 34 })
     const launcher = new ExposureLauncherTui({
       draft: makeDraft(),
@@ -452,6 +452,7 @@ describe('ExposureLauncherTui', () => {
     const railBefore = launcher.tui.getScreenLines()[33] ?? ''
     expect(railBefore).toContain(filtrationRgb)
     expect(stripTerminalSequences(railBefore)).toContain('Tab Prompt')
+    expect(stripTerminalSequences(railBefore)).not.toContain('^S')
 
     // Open inline submenu (Branch factor, index 0) -> bottom rail strips FILTRATION and shows Esc Back
     term.sendInput('\r')
@@ -461,7 +462,7 @@ describe('ExposureLauncherTui', () => {
     expect(railInlineOpen).not.toContain(filtrationRgb)
     const railInlinePlain = stripTerminalSequences(railInlineOpen)
     expect(railInlinePlain).toContain('^R Launch Run')
-    expect(railInlinePlain).toContain('^S Save Defaults')
+    expect(railInlinePlain).not.toContain('^S Save Defaults')
     expect(railInlinePlain).toContain('Esc Back')
     expect(railInlinePlain).not.toContain('Tab Prompt')
 
@@ -512,7 +513,8 @@ describe('ExposureLauncherTui', () => {
       const plain80 = stripTerminalSequences(rail80)
       expect(visibleWidth(rail80)).toBeLessThanOrEqual(80)
       expect(plain80).toContain('Enter/^R')
-      expect(plain80).toContain('^S')
+      expect(plain80).toContain('Launch Run')
+      expect(plain80).not.toContain('^S')
       expect(plain80).toContain('Tab Config')
       expect(plain80).toContain('Alt+2 Recent Runs')
       expect(plain80).toContain('^C Quit')
@@ -527,7 +529,7 @@ describe('ExposureLauncherTui', () => {
       const plain90 = stripTerminalSequences(rail90)
       expect(visibleWidth(rail90)).toBeLessThanOrEqual(90)
       expect(plain90).toContain('Launch Run')
-      expect(plain90).toContain('Save Defaults')
+      expect(plain90).not.toContain('Save Defaults')
       expect(plain90).toContain('Alt+2 Recent Runs')
       expect(plain90).toContain('^C Quit')
       expect(plain90).not.toContain('…')
@@ -777,6 +779,7 @@ describe('ExposureLauncherTui', () => {
     // 2. Live OSC 11 reply and Configurator Theme toggle update both New Run and Recent Runs tabs cleanly
     const savedConfigs: Array<{ theme?: string }> = []
     const term = new VirtualTerminal({ columns: 140, rows: 34 })
+    const persistedThemes: string[] = []
     const launcher = new ExposureLauncherTui({
       draft: makeDraft(),
       recentRuns: RECENT_RUNS,
@@ -792,6 +795,10 @@ describe('ExposureLauncherTui', () => {
       onSaveDefaults: (configFile) => {
         savedConfigs.push(configFile.theme !== undefined ? { theme: configFile.theme } : {})
         return '/tmp/.sprawl/config.json'
+      },
+      onPersistTheme: (nextTheme) => {
+        persistedThemes.push(nextTheme)
+        return '/home/user/.sprawl/config.json'
       },
     })
 
@@ -826,9 +833,9 @@ describe('ExposureLauncherTui', () => {
     expect(launcher.getThemeAppearance()).toBe('light')
     expect(launcher.tui.getScreenLines()[0]).toContain(lightZ2Rgb)
 
-    // Ctrl+S persists theme: 'light' to config
-    term.sendInput('\u0013')
-    expect(savedConfigs).toEqual([{ theme: 'light' }])
+    // Theme changes auto-persist globally via onPersistTheme without writing to project run config
+    expect(persistedThemes).toEqual(['dark', 'light'])
+    expect(savedConfigs).toEqual([])
 
     // Switching to Recent Runs tab also renders in light appearance (rebuilding SelectList hatch ANSI)
     term.sendInput('\u001b2')

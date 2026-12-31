@@ -191,6 +191,7 @@ export interface ExposureActions {
   readonly onExpandGate?: (proposalId: string) => void | Promise<void>
   readonly onAcceptBest?: () => void | Promise<void>
   readonly onUpdateGuardrails?: (patch: LiveGuardrailUpdate) => void | Promise<void>
+  readonly onPersistTheme?: (theme: ThemeMode) => string | void | Promise<string | void>
   readonly onSaveDefaults?: (
     scope: ConfigScope,
     guardrails: {

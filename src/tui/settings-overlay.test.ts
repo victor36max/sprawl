@@ -84,7 +84,7 @@ describe('SettingsOverlayComponent', () => {
     }
   })
 
-  it('edits live guardrails via submenus, saves defaults via Ctrl+S, and closes cleanly on Esc', () => {
+  it('edits live guardrails via submenus, saves defaults via [s], and closes cleanly on Esc', () => {
     const theme = createExposureTheme({ color: 'truecolor' })
     const updates: LiveGuardrailUpdate[] = []
     const saves: Array<{ scope: string; maxConcurrent: number; maxAgents: number }> = []
@@ -137,8 +137,8 @@ describe('SettingsOverlayComponent', () => {
     overlay.handleInput(' ')
     expect(overlay.getSaveScope()).toBe('user')
 
-    // Ctrl+S saves defaults
-    overlay.handleInput('\u0013')
+    // [s] saves defaults (non-Ctrl+S, avoiding XON/XOFF terminal freeze traps)
+    overlay.handleInput('s')
     expect(saves).toEqual([{ scope: 'user', maxConcurrent: 8, maxAgents: 20 }])
     expect(overlay.getStatusNotice()).toContain('Saved defaults')
 
@@ -214,8 +214,8 @@ describe('SettingsOverlayComponent', () => {
     expect(syncedPlain).toContain('10')
     expect(syncedPlain).toContain('40')
 
-    // Ctrl+S sticky status notice wraps and remains visible even at tight maxHeight = 14
-    overlay.handleInput('\u0013')
+    // [s] Save Defaults sticky status notice wraps and remains visible even at tight maxHeight = 14
+    overlay.handleInput('s')
     const savedLines = overlay.render(54)
     expect(savedLines.length).toBeLessThanOrEqual(14)
     const unwrappedBody = savedLines
@@ -246,7 +246,7 @@ describe('SettingsOverlayComponent', () => {
       onClose: () => {},
     })
     overlay.focused = true
-    overlay.handleInput('\u0013') // Ctrl+S -> statusNotice > 100 chars
+    overlay.handleInput('s') // [s] Save Defaults -> statusNotice > 100 chars
 
     const wideLines = overlay.render(120)
     const noticeRows = wideLines
@@ -258,7 +258,7 @@ describe('SettingsOverlayComponent', () => {
     }
   })
 
-  it('drops FILTRATION from disabled ^S Save Defaults and updates footer hint while a submenu is active', () => {
+  it('drops FILTRATION from disabled [s] Save Defaults and updates footer hint while a submenu is active', () => {
     for (const color of ['truecolor', 'none'] as const) {
       const theme = createExposureTheme({ color })
       const { r, g, b } = colorToRgb(theme.colors.FILTRATION)
@@ -278,8 +278,9 @@ describe('SettingsOverlayComponent', () => {
         const listLines = overlay.render(width)
         const listFooter = listLines[listLines.length - 2] ?? ''
         const listFooterPlain = stripTerminalSequences(listFooter)
-        expect(listFooterPlain).toContain('^S')
+        expect(listFooterPlain).toContain(color === 'none' ? '[s]' : 's Save Defaults')
         expect(listFooterPlain).toContain('Save Defaults')
+        expect(listFooterPlain).not.toContain('^S')
         expect(listFooterPlain).toContain('[Enter] Edit · [Esc] Close')
         if (color === 'truecolor') {
           expect(listFooter).toContain(filtrationRgb)
@@ -288,9 +289,9 @@ describe('SettingsOverlayComponent', () => {
         }
       }
 
-      // Open Max concurrent submenu -> Ctrl+S is disabled, footer must drop FILTRATION and advertise submenu keys
+      // Open Max concurrent submenu -> 's' types into input rather than saving, footer drops FILTRATION
       overlay.handleInput('\r')
-      overlay.handleInput('\u0013')
+      overlay.handleInput('s')
       expect(saveCalls).toBe(0)
 
       for (const width of [60, 90, 140]) {
@@ -320,10 +321,12 @@ describe('SettingsOverlayComponent', () => {
     }
   })
 
-  it('exposes Theme setting (auto/dark/light), fires onThemeChange immediately, and includes theme in Ctrl+S save', () => {
+  it('exposes Theme setting (auto/dark/light), auto-persists globally via onPersistTheme, surfaces write errors, and omits theme from [s] Save Defaults', () => {
     const theme = createExposureTheme({ color: 'truecolor', appearance: 'dark' })
     const themeChanges: string[] = []
+    const persistedThemes: string[] = []
     const savedThemes: Array<string | undefined> = []
+    let failThemePersist = false
 
     const overlay = new SettingsOverlayComponent(createState(), theme, {
       initialTheme: 'auto',
@@ -332,6 +335,13 @@ describe('SettingsOverlayComponent', () => {
         if (next === 'light' || next === 'dark') {
           theme.setAppearance(next)
         }
+      },
+      onPersistTheme: (next) => {
+        if (failThemePersist) {
+          throw new Error('read-only fs')
+        }
+        persistedThemes.push(next)
+        return '/home/user/.sprawl/config.json'
       },
       onSaveDefaults: (_scope, guardrails) => {
         savedThemes.push(guardrails.theme)
@@ -352,14 +362,21 @@ describe('SettingsOverlayComponent', () => {
     }
     overlay.handleInput(' ') // dark
     expect(overlay.getThemeMode()).toBe('dark')
+    expect(overlay.getStatusNotice()).toBe('Theme set to dark · saved → ~/.sprawl/config.json')
     overlay.handleInput(' ') // light
     expect(overlay.getThemeMode()).toBe('light')
     expect(theme.appearance).toBe('light')
     expect(themeChanges).toEqual(['dark', 'light'])
+    expect(persistedThemes).toEqual(['dark', 'light'])
 
-    // Ctrl+S includes theme: 'light' in saved defaults
-    overlay.handleInput('\u0013')
-    expect(savedThemes).toEqual(['light'])
+    // [s] Save Defaults saves guardrails without polluting project defaults with theme
+    overlay.handleInput('s')
+    expect(savedThemes).toEqual([undefined])
+
+    // Write failure on theme persist surfaces cleanly in statusNotice without crashing
+    failThemePersist = true
+    overlay.handleInput(' ') // light -> auto
+    expect(overlay.getStatusNotice()).toContain('save failed: read-only fs')
   })
 
   it('supports j/k navigation in Settings list, preserves j/k typing in submenus, and reports resolved appearance for auto theme', () => {
