@@ -335,6 +335,10 @@ describe('cli/tui-projection', () => {
         expect(entries[i]?.kind).toBe('output')
         expect(entries[i]?.text).toBe(proseLines[i])
       }
+
+      const state = buildReadOnlyInspectState(store, runDir, run)
+      expect(state.agents[0]?.scopedChannelId).toBe(channels.rootScoped.id)
+      expect(state.agents[0]?.scopedChannelName).toBe('#root')
     } finally {
       store.close()
     }

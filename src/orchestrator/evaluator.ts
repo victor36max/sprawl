@@ -679,6 +679,7 @@ export class ProposalEvaluator {
     }
 
     if (result.wakeProposer && result.proposerFeedback !== null) {
+      this.watchdog.recordActivity(proposal.agentId)
       this.router.enqueueDirectPrompt(proposal.agentId, result.proposerFeedback, {
         reason: 'verifier_failed',
         priority: 18,
@@ -740,6 +741,7 @@ export class ProposalEvaluator {
     }
 
     if (result.wakeProposer && result.proposerFeedback !== null) {
+      this.watchdog.recordActivity(proposal.agentId)
       this.router.enqueueDirectPrompt(proposal.agentId, result.proposerFeedback, {
         reason: 'critic_rejected',
         priority: 18,
@@ -749,6 +751,7 @@ export class ProposalEvaluator {
     }
 
     if (result.outcome === 'error' || result.outcome === 'timed_out') {
+      this.watchdog.recordActivity(proposal.agentId)
       const cleanReason = summarizeErrorMessage(result.error ?? result.outcome)
       this.router.enqueueDirectPrompt(
         proposal.agentId,

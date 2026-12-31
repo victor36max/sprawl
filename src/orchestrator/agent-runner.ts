@@ -677,6 +677,7 @@ export class AgentRunner {
 
             if (event.text.trim().length > 0) {
               turnProducedOutput = true
+              this.watchdog.recordActivity(agentId)
               if (turnTokensOut === 0 && !turnUsedTools && turnPrefixText.length < 160) {
                 turnPrefixText += event.text
               }
@@ -696,6 +697,7 @@ export class AgentRunner {
         if (event.type === 'tool_call') {
           turnProducedOutput = true
           turnUsedTools = true
+          this.watchdog.recordActivity(agentId)
           this.callbacks.emit({
             type: 'agent_output',
             runId: this.runId,
@@ -714,6 +716,7 @@ export class AgentRunner {
         if (event.type === 'tool_result') {
           turnProducedOutput = true
           turnUsedTools = true
+          this.watchdog.recordActivity(agentId)
           this.callbacks.emit({
             type: 'agent_output',
             runId: this.runId,

@@ -758,6 +758,7 @@ export class SwarmOrchestrator {
       'solution_proposed',
       (payload) => payload['proposalId'] === event.proposal.id,
     )
+    this.watchdog.recordProposalSubmitted(event.proposal.agentId)
     this.emit({
       type: 'proposal_created',
       runId: event.runId,

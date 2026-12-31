@@ -3644,4 +3644,187 @@ describe('AgentRunner', () => {
     expect(sem.hasActive(a2.id)).toBe(false)
     expect(failedAgents).toEqual([])
   })
+
+  it('records watchdog activity heartbeats on streaming text/tool_call/tool_result without false stalls while preserving silent-hang detection and HTML 0-token fast-fail', async () => {
+    const root = makeTempDir('sprawl-runner-activity-hb-')
+    const detection = await detectWorkspace(root)
+    const wm = createWorkspaceManager({ runId: 'runner-activity-hb', detection })
+    await wm.init()
+
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    const { run, channels } = store.createRun({
+      id: 'runner-activity-hb',
+      prompt: 'Long streaming turn without false stall',
+      mode: 'non-repo',
+      rootPath: root,
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 8,
+      maxConcurrent: 3,
+    })
+
+    const ws1 = await wm.createRootWorkspace('a1')
+    const ws2 = await wm.createRootWorkspace('a2')
+    const ws3 = await wm.createRootWorkspace('a3')
+
+    const a1 = store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Active streaming worker',
+      angle: 'Deep research',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'queued',
+      workspacePath: ws1.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+    const a2 = store.createAgent({
+      id: 'a2',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Silent hung worker',
+      angle: 'No events',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'queued',
+      workspacePath: ws2.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+    const a3 = store.createAgent({
+      id: 'a3',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Broken HTML 502 provider',
+      angle: 'Fast fail',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'queued',
+      workspacePath: ws3.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    const queues = new Map<string, AsyncEventQueue<AgentTurnEvent>>()
+    let a3FailedResolve!: () => void
+    const a3FailedPromise = new Promise<void>((resolve) => {
+      a3FailedResolve = resolve
+    })
+    let resolveNextA1Output: (() => void) | null = null
+    const driver: CliDriver = {
+      kind: 'agy',
+      async checkAvailable() {
+        return { available: true }
+      },
+      async start(opts): Promise<AgentSessionHandle> {
+        const q = new AsyncEventQueue<AgentTurnEvent>()
+        queues.set(opts.agentId, q)
+        return {
+          pid: undefined,
+          sessionId: `sess-${opts.agentId}`,
+          async sendTurn() {},
+          events: () => q,
+          async stop() {
+            q.close()
+          },
+        }
+      },
+    }
+
+    let now = 1_000
+    const sem = new ConcurrencySemaphore(3)
+    const router = new MessageRouter({ store, runId: run.id, onWakeAgent: () => {} })
+    const wd = new SwarmWatchdog({
+      store,
+      runId: run.id,
+      startedAtMs: now,
+      nowMs: () => now,
+      config: { defaultTurnBudget: 4, defaultIdleMs: 180_000 },
+    })
+    const failedReasons = new Map<string, string>()
+
+    const runner = trackRunner(
+      new AgentRunner({
+        runId: run.id,
+        store,
+        workspaceManager: wm,
+        drivers: new Map<HarnessKind, CliDriver>([['agy', driver]]),
+        config: CONFIG,
+        semaphore: sem,
+        router,
+        watchdog: wd,
+        callbacks: {
+          emit: (ev) => {
+            if (ev.type === 'agent_output' && ev.agentId === a1.id) {
+              const notify = resolveNextA1Output
+              resolveNextA1Output = null
+              notify?.()
+            }
+          },
+          getMcpEndpointUrl: () => '',
+          isRunActive: () => true,
+          onReconcileStore: async () => {},
+          onCheckRunCaps: async () => false,
+          onStallDetected: async () => {},
+          onAgentFailed: async (agent, detail) => {
+            failedReasons.set(agent.id, detail)
+            if (agent.id === a3.id) {
+              a3FailedResolve()
+            }
+          },
+          onAgentSlept: () => {},
+          onSessionExited: () => {},
+          onScheduleWake: () => {},
+        },
+      }),
+    )
+
+    for (const agent of [a1, a2, a3]) {
+      await sem.acquire(agent.id)
+      expect(await runner.startOrWakeAgent(agent.id, { resumed: false, isWake: false })).toBe(true)
+    }
+
+    // Stream text -> tool_call -> tool_result -> text on a1 across 240s (> 180s idle budget)
+    const a1Q = queues.get(a1.id)!
+    const eventsToStream: AgentTurnEvent[] = [
+      { type: 'text', text: 'Investigating primary sources...' },
+      { type: 'tool_call', toolName: 'read_file', text: 'read_file' },
+      { type: 'tool_result', toolName: 'read_file', toolOutput: 'file contents' },
+      { type: 'text', text: 'Synthesizing final analysis...' },
+    ]
+    let a2StalledReason: string | null = null
+    for (let i = 0; i < eventsToStream.length; i += 1) {
+      now += 60_000
+      const processed = new Promise<void>((resolve) => {
+        resolveNextA1Output = resolve
+      })
+      a1Q.push(eventsToStream[i]!)
+      await processed
+      const sweep = wd.sweep()
+      expect(sweep.stalls.some((s) => s.agent.id === a1.id)).toBe(false)
+      const a2Stall = sweep.stalls.find((s) => s.agent.id === a2.id)
+      if (a2Stall !== undefined) {
+        a2StalledReason = a2Stall.reason
+      }
+    }
+
+    // Meanwhile a2 emitted zero events across 180s -> flagged as time_budget_exceeded!
+    expect(a2StalledReason).toBe('time_budget_exceeded')
+
+    // Now verify a3's HTML 502 error payload still fast-fails cleanly without breaking ENG-17
+    const a3Q = queues.get(a3.id)!
+    a3Q.push({
+      type: 'text',
+      text: '<!DOCTYPE html><html><head><title>502 Bad Gateway</title></head><body>Unable to load site</body></html>',
+    })
+    a3Q.push({ type: 'turn_complete' })
+    await a3FailedPromise
+    expect(store.getAgent(a3.id)?.status).toBe('failed')
+    expect(failedReasons.get(a3.id)).toContain('502 Bad Gateway')
+
+    // Confirm a1 was never stalled across the full 240s active turn
+    expect(store.getAgent(a1.id)?.status).toBe('running')
+    await runner.stopAll('SIGTERM')
+  })
 })

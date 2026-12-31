@@ -330,6 +330,7 @@ function renderEmptySheet(
   guidance: string,
   width: number,
   theme: ExposureTheme,
+  summaryLine?: string,
 ): string[] {
   const safeWidth = Math.max(1, Math.floor(width))
   const indent = safeWidth >= 5 ? '  ' : ''
@@ -343,11 +344,29 @@ function renderEmptySheet(
       'Z3',
     ),
   ]
+  if (summaryLine !== undefined && summaryLine.length > 0) {
+    for (const wrapped of wrapTextWithAnsi(theme.style(summaryLine, 'Z9'), proseWidth)) {
+      lines.push(theme.paintLine(`${indent}${wrapped}`, safeWidth, 'Z3'))
+    }
+  }
   for (const wrapped of wrapTextWithAnsi(theme.style(guidance, 'Z8'), proseWidth)) {
     lines.push(theme.paintLine(`${indent}${wrapped}`, safeWidth, 'Z3'))
   }
   lines.push(theme.paintLine('', safeWidth, 'Z3'))
   return lines
+}
+
+function resolveScopedChannelLabel(selectedAgent: AgentNodeView | undefined): string {
+  if (!selectedAgent) {
+    return '#global'
+  }
+  if (selectedAgent.scopedChannelName && selectedAgent.scopedChannelName.trim().length > 0) {
+    return selectedAgent.scopedChannelName.trim()
+  }
+  if (selectedAgent.parentId !== null) {
+    return `#cohort-${selectedAgent.parentId}`
+  }
+  return '#root'
 }
 
 export class ChannelInspectorView implements Component {
@@ -411,14 +430,34 @@ export class ChannelInspectorView implements Component {
     })
 
     if (filtered.length === 0) {
-      lines.push(
-        ...renderEmptySheet(
-          'Awaiting cohort dialogue',
-          'No scoped channel or #global messages yet. Press [s] to steer #global or the selected branch.',
-          safeWidth,
-          theme,
-        ),
-      )
+      const channelLabel = resolveScopedChannelLabel(selectedAgent)
+      const crossTabParts: string[] = []
+      if (state.findings.length > 0) {
+        crossTabParts.push(`${String(state.findings.length)} in [2] #findings`)
+      }
+      if (state.deadEnds.length > 0) {
+        crossTabParts.push(`${String(state.deadEnds.length)} in [3] #dead-ends`)
+      }
+
+      if (crossTabParts.length > 0) {
+        const summaryLine = selectedAgent
+          ? `No scoped messages in ${channelLabel} yet — ${crossTabParts.join(', ')}.`
+          : `No #global messages yet — ${crossTabParts.join(', ')}.`
+        const tabHint =
+          state.findings.length > 0 && state.deadEnds.length > 0
+            ? 'Press [2] or [3] to inspect active boards, or [s] to steer #global or the selected branch.'
+            : state.findings.length > 0
+              ? 'Press [2] to inspect #findings, or [s] to steer #global or the selected branch.'
+              : 'Press [3] to inspect #dead-ends, or [s] to steer #global or the selected branch.'
+        lines.push(
+          ...renderEmptySheet('Awaiting cohort dialogue', tabHint, safeWidth, theme, summaryLine),
+        )
+      } else {
+        const emptyGuidance = selectedAgent
+          ? `No scoped messages in ${channelLabel} or #global yet. Press [s] to steer #global or the selected branch.`
+          : 'No scoped channel or #global messages yet. Press [s] to steer #global or the selected branch.'
+        lines.push(...renderEmptySheet('Awaiting cohort dialogue', emptyGuidance, safeWidth, theme))
+      }
     } else {
       for (const message of filtered) {
         lines.push(...renderSheetLines(message, safeWidth, theme))

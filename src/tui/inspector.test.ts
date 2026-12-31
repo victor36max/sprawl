@@ -355,4 +355,135 @@ describe('InspectorPane', () => {
       }
     }
   })
+
+  it('shows live cross-tab counts in empty [1] Channel view across 60/90/140 cols and NO_COLOR, and keeps clean copy when all tabs are empty', () => {
+    const sevenFindings = Array.from({ length: 7 }, (_, i) => ({
+      id: 10 + i,
+      channelKind: 'findings' as const,
+      agentId: 'a1',
+      senderLabel: 'a1',
+      body: `Finding ${String(i + 1)}`,
+      createdAt: '2026-12-30T10:00:00.000Z',
+    }))
+    const twoDeadEnds = Array.from({ length: 2 }, (_, i) => ({
+      id: 30 + i,
+      channelKind: 'dead_ends' as const,
+      agentId: 'a2',
+      senderLabel: 'a2',
+      body: `Dead end ${String(i + 1)}`,
+      createdAt: '2026-12-30T10:01:00.000Z',
+    }))
+    const rootAgent = {
+      id: 'a1',
+      parentId: null,
+      depth: 0,
+      hypothesis: 'Root empirical synthesis',
+      harness: 'agy',
+      status: 'running' as const,
+      ageLabel: '2m',
+      scopedChannelId: 'ch-root',
+      scopedChannelName: '#root',
+    }
+    const childAgent = {
+      id: 'a1.1',
+      parentId: 'a1',
+      depth: 1,
+      hypothesis: 'Child cohort branch',
+      harness: 'pi',
+      status: 'running' as const,
+      ageLabel: '1m',
+      scopedChannelId: 'ch-cohort-a1',
+      scopedChannelName: '#cohort-a1',
+    }
+
+    for (const color of ['truecolor', 'none'] as const) {
+      const theme = createExposureTheme({ color })
+
+      // 1. Both #findings (7) and #dead-ends (2) populated while [1] Channel is empty
+      const populatedOtherTabs = makeInspectorState({
+        agents: [rootAgent, childAgent],
+        channelMessages: [],
+        findings: sevenFindings,
+        deadEnds: twoDeadEnds,
+      })
+      const paneBoth = new InspectorPane(
+        populatedOtherTabs,
+        rootAgent,
+        'channel',
+        { channel: 0, findings: 7, deadEnds: 2, stream: 0 },
+        theme,
+        { onSelectPane: () => {} },
+        'wide',
+      )
+      for (const width of [60, 90, 140]) {
+        const rendered = paneBoth.channelView.render(width)
+        for (const line of rendered) {
+          expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+        }
+        const plain = rendered.map(stripTerminalSequences).join(' ').replace(/\s+/g, ' ')
+        expect(plain).toContain('Awaiting cohort dialogue')
+        expect(plain).toContain(
+          'No scoped messages in #root yet — 7 in [2] #findings, 2 in [3] #dead-ends.',
+        )
+        expect(plain).toContain('Press [2] or [3] to inspect active boards')
+        expect(plain).toContain('Press [s] to steer'.slice(6))
+        if (color === 'none') {
+          expect(rendered.join('\n')).not.toContain('\x1b[')
+        }
+      }
+
+      // 2. Child agent with only #findings populated shows #cohort-a1 and single cross-tab count
+      const findingsOnlyState = makeInspectorState({
+        agents: [rootAgent, childAgent],
+        channelMessages: [],
+        findings: sevenFindings.slice(0, 3),
+        deadEnds: [],
+      })
+      paneBoth.channelView.setState(findingsOnlyState, childAgent)
+      const childPlain = paneBoth.channelView
+        .render(90)
+        .map(stripTerminalSequences)
+        .join(' ')
+        .replace(/\s+/g, ' ')
+      expect(childPlain).toContain('No scoped messages in #cohort-a1 yet — 3 in [2] #findings.')
+      expect(childPlain).not.toContain('[3] #dead-ends')
+
+      // 3. Only #dead-ends populated shows single #dead-ends count
+      const deadEndsOnlyState = makeInspectorState({
+        agents: [rootAgent, childAgent],
+        channelMessages: [],
+        findings: [],
+        deadEnds: twoDeadEnds,
+      })
+      paneBoth.channelView.setState(deadEndsOnlyState, rootAgent)
+      const deadPlain = paneBoth.channelView
+        .render(90)
+        .map(stripTerminalSequences)
+        .join(' ')
+        .replace(/\s+/g, ' ')
+      expect(deadPlain).toContain('No scoped messages in #root yet — 2 in [3] #dead-ends.')
+      expect(deadPlain).not.toContain('[2] #findings')
+
+      // 4. All tabs empty keeps clean instructional copy with zero cross-tab clutter
+      const allEmptyState = makeInspectorState({
+        agents: [rootAgent, childAgent],
+        channelMessages: [],
+        findings: [],
+        deadEnds: [],
+      })
+      paneBoth.channelView.setState(allEmptyState, rootAgent)
+      for (const width of [60, 90, 140]) {
+        const rendered = paneBoth.channelView.render(width)
+        for (const line of rendered) {
+          expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+        }
+        const plain = rendered.map(stripTerminalSequences).join(' ').replace(/\s+/g, ' ')
+        expect(plain).toContain('Awaiting cohort dialogue')
+        expect(plain).toContain('No scoped messages in #root or #global yet.')
+        expect(plain).toContain('Press [s] to steer')
+        expect(plain).not.toContain('[2] #findings')
+        expect(plain).not.toContain('[3] #dead-ends')
+      }
+    }
+  })
 })

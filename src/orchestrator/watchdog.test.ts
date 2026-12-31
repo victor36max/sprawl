@@ -644,4 +644,195 @@ describe('SwarmWatchdog', () => {
     now += 1_000_000
     expect(wd.checkRunCaps()).toBeNull()
   })
+
+  it('does not falsely stall actively working running workers past 180s while still catching silent hangs, sleeping idle workers, and turn-budget exhaustion', () => {
+    const store = createTestStore()
+    const { run, channels } = store.createRun({
+      id: 'run-wd-activity-heartbeats',
+      prompt: 'Deep research and coding task',
+      mode: 'non-repo',
+      rootPath: '/tmp/test',
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 10,
+      maxConcurrent: 4,
+    })
+
+    const activeWorker = store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Active deep turn',
+      angle: 'Empirical analysis',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'running',
+      workspacePath: '/tmp/a1',
+      scopedChannelId: channels.rootScoped.id,
+    })
+    const hungWorker = store.createAgent({
+      id: 'a2',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Hung worker',
+      angle: 'Silent hang',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'running',
+      workspacePath: '/tmp/a2',
+      scopedChannelId: channels.rootScoped.id,
+    })
+    const sleepingWorker = store.createAgent({
+      id: 'a3',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Post-turn sleeping worker',
+      angle: 'Idle between turns',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'running',
+      workspacePath: '/tmp/a3',
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    let now = 1_000
+    const wd = new SwarmWatchdog({
+      store,
+      runId: run.id,
+      startedAtMs: now,
+      nowMs: () => now,
+      config: { defaultTurnBudget: 2, defaultIdleMs: 180_000 },
+    })
+    wd.registerAgent(activeWorker.id)
+    wd.registerAgent(hungWorker.id)
+    wd.registerAgent(sleepingWorker.id)
+
+    // Simulate a 4-minute active turn (240s > 180s) with periodic heartbeats on a1 and a3,
+    // while a2 emits zero events at all.
+    for (let step = 0; step < 4; step += 1) {
+      now += 60_000
+      wd.recordActivity(activeWorker.id)
+      if (step < 2) {
+        wd.recordActivity(sleepingWorker.id)
+      } else if (step === 2) {
+        // a3 finishes turn without progress/proposal/children and transitions to sleeping
+        store.transitionAgentStatus(sleepingWorker.id, 'sleeping')
+      }
+      const sweep = wd.sweep()
+      expect(sweep.stalls.some((s) => s.agent.id === activeWorker.id)).toBe(false)
+      if (step === 2) {
+        // At 180s elapsed: a2 (zero activity for 180s) and a3 (sleeping past 180s without progress) stall!
+        const stalledIds = sweep.stalls.map((s) => s.agent.id).toSorted()
+        expect(stalledIds).toEqual([hungWorker.id, sleepingWorker.id])
+        expect(sweep.stalls.every((s) => s.reason === 'time_budget_exceeded')).toBe(true)
+      }
+    }
+
+    // Activity heartbeats MUST NOT defeat the multi-turn progress budget across completed turns
+    expect(wd.recordTurnCompleted(activeWorker.id)).toBeNull() // turn 1 of 2
+    wd.recordActivity(activeWorker.id)
+    const turnStall = wd.recordTurnCompleted(activeWorker.id) // turn 2 of 2 -> stalled
+    expect(turnStall).not.toBeNull()
+    expect(turnStall?.reason).toBe('turn_budget_exceeded')
+    expect(turnStall?.action).toBe('auto_expand')
+  })
+
+  it('resets progress and activity timers on recordProposalSubmitted and does not stall while awaiting Critic or Human Gate', () => {
+    const store = createTestStore()
+    const { run, channels } = store.createRun({
+      id: 'run-wd-proposal-timer',
+      prompt: 'Open-ended proposal workflow',
+      mode: 'non-repo',
+      rootPath: '/tmp/test',
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 10,
+      maxConcurrent: 2,
+    })
+
+    const worker = store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'H1',
+      angle: 'A1',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'running',
+      workspacePath: '/tmp/a1',
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    let now = 1_000
+    const wd = new SwarmWatchdog({
+      store,
+      runId: run.id,
+      startedAtMs: now,
+      nowMs: () => now,
+      config: { defaultTurnBudget: 2, defaultIdleMs: 180_000 },
+    })
+    wd.registerAgent(worker.id)
+
+    // Worker works actively for 175s, then submits propose_solution
+    now += 175_000
+    wd.recordProposalSubmitted(worker.id)
+    const proposal = store.createProposal({
+      runId: run.id,
+      agentId: worker.id,
+      summary: 'Evidence-backed synthesis',
+    })
+    store.transitionAgentStatus(worker.id, 'sleeping')
+
+    // Critic starts and runs for 200s (> 180s) -> worker must NOT stall
+    const critic = store.createAgent({
+      id: 'critic-1',
+      runId: run.id,
+      depth: 0,
+      role: 'critic',
+      hypothesis: 'Audit',
+      angle: 'Refute',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'running',
+      workspacePath: '/tmp/a1',
+    })
+    store.recordProposalCriticVerdict(proposal.id, {
+      criticAgentId: critic.id,
+      verdict: 'pending',
+    })
+    now += 200_000
+    expect(wd.sweep().stalls).toEqual([])
+
+    // Critic approves and Human Gate waits another 300s -> worker must NOT stall
+    store.transitionAgentStatus(critic.id, 'completed')
+    store.recordProposalCriticVerdict(proposal.id, {
+      criticAgentId: critic.id,
+      verdict: 'approved',
+    })
+    now += 300_000
+    expect(wd.sweep().stalls).toEqual([])
+
+    // Second proposal submitted at current `now`, rejected 10s later -> does NOT stall immediately
+    // because recordProposalSubmitted reset the idle progress timer
+    const proposal2 = store.createProposal({
+      runId: run.id,
+      agentId: worker.id,
+      summary: 'Second proposal',
+    })
+    wd.recordProposalSubmitted(worker.id)
+    store.recordProposalHumanDecision(proposal.id, 'steered')
+    now += 10_000
+    store.recordProposalCriticVerdict(proposal2.id, {
+      criticAgentId: critic.id,
+      verdict: 'rejected',
+    })
+    expect(wd.sweep().stalls).toEqual([])
+
+    // After a full fresh 180s sleeping without further progress, stall IS detected
+    now += 180_000
+    const postRejectSweep = wd.sweep()
+    expect(postRejectSweep.stalls).toHaveLength(1)
+    expect(postRejectSweep.stalls[0]?.agent.id).toBe(worker.id)
+    expect(postRejectSweep.stalls[0]?.reason).toBe('time_budget_exceeded')
+  })
 })

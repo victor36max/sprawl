@@ -57,6 +57,7 @@ export interface WatchdogSweepResult {
 interface AgentProgressTracker {
   turnsSinceProgress: number
   lastProgressMs: number
+  lastActivityMs: number
   stallReported: boolean
   autoExpansionCount: number
 }
@@ -148,9 +149,11 @@ export class SwarmWatchdog {
   private getOrCreateTracker(agentId: string): AgentProgressTracker {
     let tracker = this.trackers.get(agentId)
     if (tracker === undefined) {
+      const now = this.nowMs()
       tracker = {
         turnsSinceProgress: 0,
-        lastProgressMs: this.nowMs(),
+        lastProgressMs: now,
+        lastActivityMs: now,
         stallReported: false,
         autoExpansionCount: 0,
       }
@@ -213,30 +216,61 @@ export class SwarmWatchdog {
   }
 
   /**
-   * Advances `lastProgressMs` for a parent coordinator waiting on active children (without
-   * resetting `turnsSinceProgress` or `stallReported`) so child runtime does not immediately
-   * trigger `time_budget_exceeded` the moment the last child finishes or is pruned.
+   * Records a live activity heartbeat for a running worker (e.g., streaming `text`,
+   * `tool_call`, `tool_result`, or `post_message`). Prevents false-positive mid-turn
+   * idle stalls while preserving `turnsSinceProgress` and `lastProgressMs` for
+   * multi-turn budget and sleeping-worker stall detection.
+   */
+  recordActivity(agentId: string): void {
+    const tracker = this.getOrCreateTracker(agentId)
+    tracker.lastActivityMs = this.nowMs()
+  }
+
+  /**
+   * Resets progress and activity timers when a worker submits `propose_solution`
+   * (without resetting `turnsSinceProgress`, so repeated failing proposals still respect
+   * the multi-turn budget once no longer awaiting evaluation).
+   */
+  recordProposalSubmitted(agentId: string): void {
+    const now = this.nowMs()
+    const tracker = this.getOrCreateTracker(agentId)
+    tracker.lastProgressMs = now
+    tracker.lastActivityMs = now
+    tracker.stallReported = false
+  }
+
+  /**
+   * Advances `lastProgressMs` and `lastActivityMs` for a parent coordinator waiting on
+   * active children (without resetting `turnsSinceProgress` or `stallReported`) so child
+   * runtime does not immediately trigger `time_budget_exceeded` the moment the last child
+   * finishes or is pruned.
    */
   refreshParentWaitClock(agentId: string): void {
+    const now = this.nowMs()
     const tracker = this.getOrCreateTracker(agentId)
-    tracker.lastProgressMs = this.nowMs()
+    tracker.lastProgressMs = now
+    tracker.lastActivityMs = now
   }
 
   /**
    * Records concrete progress (score improvement, novel finding, child spawn, or human steering).
    */
   recordProgress(agentId: string): void {
+    const now = this.nowMs()
     const tracker = this.getOrCreateTracker(agentId)
     tracker.turnsSinceProgress = 0
-    tracker.lastProgressMs = this.nowMs()
+    tracker.lastProgressMs = now
+    tracker.lastActivityMs = now
     tracker.stallReported = false
   }
 
   recordAutoExpansion(agentId: string): void {
+    const now = this.nowMs()
     const tracker = this.getOrCreateTracker(agentId)
     tracker.autoExpansionCount += 1
     tracker.turnsSinceProgress = 0
-    tracker.lastProgressMs = this.nowMs()
+    tracker.lastProgressMs = now
+    tracker.lastActivityMs = now
     // Keep stallReported = true until children are actually created (recordProgress resets it),
     // preventing a duplicate stall/exhaustion decision while async synthesis is in flight.
     tracker.stallReported = true
@@ -351,6 +385,24 @@ export class SwarmWatchdog {
       }
 
       const idleBudget = this.getIdleBudgetForDepth(agent.depth)
+      if (agent.status === 'running') {
+        // Actively working (streaming text, calling tools, posting messages, or proposing)
+        // workers are never falsely stalled mid-turn; only flag genuinely silent/hung workers.
+        const silentForMs = now - tracker.lastActivityMs
+        if (silentForMs >= idleBudget) {
+          tracker.stallReported = true
+          stalls.push(
+            this.resolveStallAction(
+              run,
+              agent,
+              'time_budget_exceeded',
+              `Worker "${agent.id}" emitted no activity for ${String(silentForMs)}ms (>= depth-${String(agent.depth)} inactivity budget ${String(idleBudget)}ms).`,
+            ),
+          )
+        }
+        continue
+      }
+
       const idleForMs = now - tracker.lastProgressMs
       if (idleForMs >= idleBudget) {
         tracker.stallReported = true
@@ -359,7 +411,7 @@ export class SwarmWatchdog {
             run,
             agent,
             'time_budget_exceeded',
-            `Worker "${agent.id}" exceeded depth-${String(agent.depth)} idle budget (${String(idleForMs)}ms >= ${String(idleBudget)}ms) without score improvement or novel #findings.`,
+            `Worker "${agent.id}" sat sleeping for ${String(idleForMs)}ms (>= depth-${String(agent.depth)} idle budget ${String(idleBudget)}ms) without score improvement, novel #findings, or an open proposal.`,
           ),
         )
       }

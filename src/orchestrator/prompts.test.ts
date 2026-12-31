@@ -83,6 +83,10 @@ describe('orchestrator/prompts', () => {
     expect(sys).toContain('isolated git worktree')
     expect(sys).toContain('numeric verifier')
     expect(sys).toContain('spawn_children')
+    expect(sys).toContain('"scoped"` (`#root` / `#cohort-*`)')
+    expect(sys).toContain('division of work')
+    expect(sys).toContain('Reserve for verified breakthroughs')
+    expect(sys).toContain('Reserve for disproved approaches')
 
     const sharedRun: RunRecord = {
       ...SAMPLE_RUN,
