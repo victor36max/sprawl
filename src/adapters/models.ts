@@ -7,7 +7,12 @@ import {
   THINKING_LEVELS_BY_HARNESS,
   type HarnessKind,
 } from '@/config/schema'
-import { resolveExecutableOnPath, spawnManagedProcess } from '@/adapters/process'
+import {
+  isProcessGroupAlive,
+  resolveExecutableOnPath,
+  spawnManagedProcess,
+  type ProcessExitInfo,
+} from '@/adapters/process'
 
 export {
   applyProfileThinkingLevel,
@@ -37,6 +42,7 @@ export interface ListAvailableModelsOptions {
   readonly forceRefresh?: boolean
   readonly useCache?: boolean
   readonly includeCuratedPresets?: boolean
+  readonly signal?: AbortSignal
 }
 
 export const CURATED_MODELS_BY_HARNESS: Readonly<Record<HarnessKind, readonly DiscoveredModel[]>> =
@@ -257,10 +263,15 @@ async function runModelDiscoveryCommand(
     readonly timeoutMs: number
     readonly env: Record<string, string>
     readonly cwd: string
+    readonly signal?: AbortSignal
   },
 ): Promise<string | undefined> {
+  if (options.signal?.aborted) {
+    return undefined
+  }
+
   const resolved = await resolveExecutableOnPath(command, options.env['PATH'])
-  if (resolved === undefined) {
+  if (resolved === undefined || options.signal?.aborted) {
     return undefined
   }
 
@@ -281,22 +292,53 @@ async function runModelDiscoveryCommand(
   managed.child.stdin.end()
 
   let timedOut = false
-  let timer: ReturnType<typeof setTimeout> | undefined
-  const timeoutPromise = new Promise<void>((resolve) => {
-    timer = setTimeout(() => {
-      timedOut = true
-      void managed.stop('SIGTERM', { graceMs: 500 }).finally(resolve)
-    }, options.timeoutMs)
-    timer.unref()
-  })
+  let aborted = false
+  let stopPromise: Promise<ProcessExitInfo> | undefined
 
-  const exitInfo = await Promise.race([managed.exited, timeoutPromise.then(() => managed.exited)])
-
-  if (timer !== undefined) {
-    clearTimeout(timer)
+  const triggerStop = (): Promise<ProcessExitInfo> => {
+    if (stopPromise === undefined) {
+      stopPromise = managed.stop('SIGTERM', { graceMs: 500 })
+    }
+    return stopPromise
   }
 
-  if (timedOut || exitInfo.spawnError !== undefined || exitInfo.exitCode !== 0) {
+  const onAbort = (): void => {
+    aborted = true
+    void triggerStop()
+  }
+
+  if (options.signal !== undefined) {
+    if (options.signal.aborted) {
+      onAbort()
+    } else {
+      options.signal.addEventListener('abort', onAbort, { once: true })
+    }
+  }
+
+  const timer = setTimeout(() => {
+    timedOut = true
+    void triggerStop()
+  }, options.timeoutMs)
+  timer.unref()
+
+  let exitInfo: ProcessExitInfo
+  try {
+    exitInfo = await managed.exited
+  } finally {
+    clearTimeout(timer)
+    options.signal?.removeEventListener('abort', onAbort)
+  }
+
+  if (timedOut || aborted || stopPromise !== undefined || options.signal?.aborted) {
+    await triggerStop()
+    return undefined
+  }
+
+  if (managed.pid !== undefined && isProcessGroupAlive(managed.pid)) {
+    await triggerStop()
+  }
+
+  if (exitInfo.spawnError !== undefined || exitInfo.exitCode !== 0) {
     return undefined
   }
 
@@ -308,14 +350,23 @@ async function discoverLiveModels(
   command: string,
   options: ListAvailableModelsOptions,
 ): Promise<readonly DiscoveredModel[]> {
+  if (options.signal?.aborted) {
+    return []
+  }
+
   const timeoutMs = options.timeoutMs ?? DEFAULT_MODEL_DISCOVERY_TIMEOUT_MS
   const env = buildDiscoveryEnv(options.env)
   const cwd = options.cwd ?? process.cwd()
   const args = harness === 'agy' ? ['models'] : ['--list-models']
 
   try {
-    const stdout = await runModelDiscoveryCommand(command, args, { timeoutMs, env, cwd })
-    if (stdout === undefined) {
+    const stdout = await runModelDiscoveryCommand(command, args, {
+      timeoutMs,
+      env,
+      cwd,
+      ...(options.signal !== undefined ? { signal: options.signal } : {}),
+    })
+    if (stdout === undefined || options.signal?.aborted) {
       return []
     }
     return harness === 'agy' ? parseAgyModelsOutput(stdout) : parsePiListModelsOutput(stdout)
@@ -329,12 +380,16 @@ async function discoverLiveModels(
  * - `agy`: runs `agy models`
  * - `pi`: runs `pi --list-models`
  * - `claude` / `codex` / `shell`: returns curated presets (or empty list for `shell`) without blocking
- * Never throws; degrades gracefully to `[]` on timeout, missing binary, or command error.
+ * Never throws; degrades gracefully to `[]` on timeout, abort, missing binary, or command error.
  */
 export async function listAvailableModels(
   harness: HarnessKind,
   options: ListAvailableModelsOptions = {},
 ): Promise<readonly DiscoveredModel[]> {
+  if (options.signal?.aborted) {
+    return []
+  }
+
   if (harness !== 'agy' && harness !== 'pi') {
     if (options.includeCuratedPresets === false) {
       return []
@@ -344,6 +399,7 @@ export async function listAvailableModels(
 
   const command = options.command ?? harness
   const useCache = options.useCache !== false && options.env === undefined
+  const shareInflight = useCache && options.signal === undefined
   const cacheKey = `${harness}:${command}`
 
   if (useCache && !options.forceRefresh) {
@@ -351,27 +407,29 @@ export async function listAvailableModels(
     if (cached !== undefined) {
       return [...cached]
     }
-    const inflight = inflightDiscovery.get(cacheKey)
-    if (inflight !== undefined) {
-      const resolved = await inflight
-      return [...resolved]
+    if (shareInflight) {
+      const inflight = inflightDiscovery.get(cacheKey)
+      if (inflight !== undefined) {
+        const resolved = await inflight
+        return [...resolved]
+      }
     }
   }
 
   const task = discoverLiveModels(harness, command, options)
 
-  if (useCache) {
+  if (shareInflight) {
     inflightDiscovery.set(cacheKey, task)
   }
 
   try {
     const models = await task
-    if (useCache && models.length > 0) {
+    if (useCache && !options.signal?.aborted && models.length > 0) {
       discoveryCache.set(cacheKey, models)
     }
     return [...models]
   } finally {
-    if (useCache && inflightDiscovery.get(cacheKey) === task) {
+    if (shareInflight && inflightDiscovery.get(cacheKey) === task) {
       inflightDiscovery.delete(cacheKey)
     }
   }

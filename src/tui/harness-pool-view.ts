@@ -306,12 +306,14 @@ export function renderSingleInputView(params: {
   return lines
 }
 
+export type AddProfileField = 'name' | 'harness' | 'command'
+
 export interface RenderAddProfileParams {
   readonly theme: ExposureTheme
   readonly bg: ZoneToken
   readonly safeWidth: number
   readonly isFocused: boolean
-  readonly addFieldIndex: number
+  readonly activeField: AddProfileField
   readonly harness: HarnessKind
   readonly nameInput: Input
   readonly commandInput: Input
@@ -324,7 +326,7 @@ export function renderAddProfileView(params: RenderAddProfileParams): string[] {
     bg,
     safeWidth,
     isFocused,
-    addFieldIndex,
+    activeField,
     harness,
     nameInput,
     commandInput,
@@ -343,7 +345,7 @@ export function renderAddProfileView(params: RenderAddProfileParams): string[] {
 
   const inputWidth = Math.max(1, safeWidth - 13)
 
-  const nameActive = addFieldIndex === 0
+  const nameActive = activeField === 'name'
   const nameLabel = theme.style('Name'.padEnd(9), nameActive ? 'Z10' : 'Z8', undefined, {
     bold: nameActive,
   })
@@ -355,7 +357,7 @@ export function renderAddProfileView(params: RenderAddProfileParams): string[] {
     ),
   )
 
-  const harnessActive = addFieldIndex === 1
+  const harnessActive = activeField === 'harness'
   const harnessLabel = theme.style('Harness'.padEnd(9), harnessActive ? 'Z10' : 'Z8', undefined, {
     bold: harnessActive,
   })
@@ -369,7 +371,7 @@ export function renderAddProfileView(params: RenderAddProfileParams): string[] {
   )
 
   if (harness === 'shell') {
-    const cmdActive = addFieldIndex === 2
+    const cmdActive = activeField === 'command'
     const cmdLabel = theme.style('Command'.padEnd(9), cmdActive ? 'Z10' : 'Z8', undefined, {
       bold: cmdActive,
     })
@@ -383,9 +385,10 @@ export function renderAddProfileView(params: RenderAddProfileParams): string[] {
   }
 
   if (errorMessage !== undefined) {
+    const errorToken: ZoneToken = isFocused ? 'FILTRATION' : 'Z9'
     lines.push(
       theme.paintLine(
-        `  ${theme.style(`╳╳ ${errorMessage.trim()}`, 'FILTRATION', undefined, { bold: true })}`,
+        `  ${theme.style(`╳╳ ${errorMessage.trim()}`, errorToken, undefined, { bold: true })}`,
         safeWidth,
         bg,
       ),
@@ -488,11 +491,12 @@ export function renderProfileListView(params: RenderProfileListParams): string[]
   }
 
   if (notice !== undefined) {
-    const noticeToken = noticeIsError ? 'FILTRATION' : 'Z10'
+    const noticeToken: ZoneToken = noticeIsError ? (isFocused ? 'FILTRATION' : 'Z9') : 'Z10'
+    const displayNotice = noticeIsError && !notice.startsWith('╳╳ ') ? `╳╳ ${notice}` : notice
     lines.push(theme.paintLine('', safeWidth, bg))
     const noticeWidth = Math.max(1, Math.min(PROSE_MAX_MEASURE, safeWidth - 2))
     for (const wrapped of wrapTextWithAnsi(
-      theme.style(notice, noticeToken, undefined, { bold: true }),
+      theme.style(displayNotice, noticeToken, undefined, { bold: true }),
       noticeWidth,
     )) {
       lines.push(theme.paintLine(`  ${wrapped}`, safeWidth, bg))

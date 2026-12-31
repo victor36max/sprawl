@@ -19,6 +19,7 @@ import {
   spawnManagedProcess,
   type ManagedProcess,
 } from '@/adapters/process'
+import { getProfileThinkingLevel } from '@/config/schema'
 
 export interface ShellDriverOptions {
   readonly command?: string
@@ -79,8 +80,8 @@ export function buildShellEnv(
   if (profile.model !== undefined && profile.model.length > 0) {
     env['SPRAWL_MODEL'] = profile.model
   }
-  const effort = profile.effort ?? profile.thinking
-  if (effort !== undefined && effort.length > 0) {
+  const effort = getProfileThinkingLevel(profile)
+  if (effort !== undefined) {
     env['SPRAWL_EFFORT'] = effort
   }
   return env

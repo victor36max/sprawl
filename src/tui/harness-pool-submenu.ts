@@ -21,6 +21,7 @@ import {
   getProfileThinkingLevel,
   getThinkingLevelsForHarness,
   HARNESS_KINDS,
+  isBuiltinHarnessName,
   type HarnessKind,
   type HarnessProfile,
 } from '@/config/index'
@@ -33,6 +34,7 @@ import {
   renderModelPickerView,
   renderProfileListView,
   renderSingleInputView,
+  type AddProfileField,
 } from './harness-pool-view'
 import { createExposureSelectTheme } from './settings-submenus'
 import type { ExposureTheme, ZoneToken } from './theme'
@@ -59,6 +61,7 @@ export interface HarnessPoolSubmenuOptions {
   readonly theme: ExposureTheme
   readonly bgToken?: ZoneToken
   readonly discoverModels?: DiscoverModelsFn
+  readonly signal?: AbortSignal
   readonly onAsyncUpdate?: () => void
   readonly onDone: (result: HarnessPoolSubmenuResult) => void
 }
@@ -67,10 +70,8 @@ type SubmenuMode = 'list' | 'edit' | 'model-picker' | 'custom-model' | 'custom-t
 
 type ProfileConfigField = 'model' | 'thinking'
 const PROFILE_CONFIG_FIELDS: readonly ProfileConfigField[] = ['model', 'thinking']
-
-function isBuiltinProfileName(name: string): boolean {
-  return (AUTO_DETECT_HARNESSES as readonly string[]).includes(name)
-}
+const ADD_PROFILE_FIELDS_DEFAULT: readonly AddProfileField[] = ['name', 'harness']
+const ADD_PROFILE_FIELDS_SHELL: readonly AddProfileField[] = ['name', 'harness', 'command']
 
 function nextUniqueProfileName(base: string, existing: Readonly<Record<string, unknown>>): string {
   const root = base.replace(/-\d+$/, '')
@@ -105,6 +106,10 @@ export class HarnessPoolSubmenu implements Component, Focusable {
 
   private readonly discoveredByKey = new Map<string, readonly DiscoveredModel[]>()
   private readonly loadingKeys = new Set<string>()
+  private readonly parentSignal: AbortSignal | undefined
+  private readonly discoveryAbortController = new AbortController()
+  private readonly onParentAbort: () => void
+  private disposed = false
 
   private readonly modelFilterInput: Input
   private modelSelectList: SelectList | undefined
@@ -126,6 +131,18 @@ export class HarnessPoolSubmenu implements Component, Focusable {
     this.bgToken = options.bgToken ?? 'Z4'
     this.detectedSet = new Set(options.detectedHarnesses)
     this.discoverModels = options.discoverModels ?? listAvailableModels
+    this.parentSignal = options.signal
+    this.onParentAbort = () => {
+      this.dispose()
+    }
+    if (this.parentSignal !== undefined) {
+      if (this.parentSignal.aborted) {
+        this.disposed = true
+        this.discoveryAbortController.abort()
+      } else {
+        this.parentSignal.addEventListener('abort', this.onParentAbort, { once: true })
+      }
+    }
     this.onAsyncUpdate = options.onAsyncUpdate
     this.onDone = options.onDone
 
@@ -185,8 +202,20 @@ export class HarnessPoolSubmenu implements Component, Focusable {
     return this.notice
   }
 
+  dispose(): void {
+    if (this.disposed) {
+      return
+    }
+    this.disposed = true
+    if (this.parentSignal !== undefined) {
+      this.parentSignal.removeEventListener('abort', this.onParentAbort)
+    }
+    this.discoveryAbortController.abort()
+    this.loadingKeys.clear()
+  }
+
   private buildOrderedNames(): string[] {
-    const customNames = Object.keys(this.profiles).filter((name) => !isBuiltinProfileName(name))
+    const customNames = Object.keys(this.profiles).filter((name) => !isBuiltinHarnessName(name))
     const detectedBuiltins = AUTO_DETECT_HARNESSES.filter((h) => this.detectedSet.has(h))
     const undetectedBuiltins = AUTO_DETECT_HARNESSES.filter((h) => !this.detectedSet.has(h))
     return [...customNames, ...detectedBuiltins, ...undetectedBuiltins]
@@ -197,15 +226,23 @@ export class HarnessPoolSubmenu implements Component, Focusable {
   }
 
   private ensureModelsDiscovered(profile: HarnessProfile): void {
+    if (this.disposed || this.discoveryAbortController.signal.aborted) {
+      return
+    }
     const key = this.discoveryKey(profile)
     if (this.discoveredByKey.has(key) || this.loadingKeys.has(key)) {
       return
     }
     this.loadingKeys.add(key)
-    const opts: ListAvailableModelsOptions =
-      profile.command !== undefined ? { command: profile.command } : {}
+    const opts: ListAvailableModelsOptions = {
+      ...(profile.command !== undefined ? { command: profile.command } : {}),
+      signal: this.discoveryAbortController.signal,
+    }
     void this.discoverModels(profile.harness, opts)
       .then((models) => {
+        if (this.disposed || this.discoveryAbortController.signal.aborted) {
+          return
+        }
         this.loadingKeys.delete(key)
         this.discoveredByKey.set(key, models)
         if (this.mode === 'model-picker' && this.editingProfileName !== undefined) {
@@ -218,6 +255,9 @@ export class HarnessPoolSubmenu implements Component, Focusable {
         this.onAsyncUpdate?.()
       })
       .catch(() => {
+        if (this.disposed || this.discoveryAbortController.signal.aborted) {
+          return
+        }
         this.loadingKeys.delete(key)
         this.discoveredByKey.set(key, [])
         this.invalidate()
@@ -226,11 +266,13 @@ export class HarnessPoolSubmenu implements Component, Focusable {
   }
 
   private syncInputFocus(): void {
+    const activeAddField = this.getActiveAddField()
     this.modelFilterInput.focused = this.isFocused && this.mode === 'model-picker'
     this.customModelInput.focused = this.isFocused && this.mode === 'custom-model'
     this.customThinkingInput.focused = this.isFocused && this.mode === 'custom-thinking'
-    this.addNameInput.focused = this.isFocused && this.mode === 'add' && this.addFieldIndex === 0
-    this.addCommandInput.focused = this.isFocused && this.mode === 'add' && this.addFieldIndex === 2
+    this.addNameInput.focused = this.isFocused && this.mode === 'add' && activeAddField === 'name'
+    this.addCommandInput.focused =
+      this.isFocused && this.mode === 'add' && activeAddField === 'command'
   }
 
   private getEditingProfile(): HarnessProfile | undefined {
@@ -437,8 +479,13 @@ export class HarnessPoolSubmenu implements Component, Focusable {
     return HARNESS_KINDS[this.addHarnessIndex] ?? 'agy'
   }
 
-  private getAddFieldCount(): number {
-    return this.getAddHarness() === 'shell' ? 3 : 2
+  private getAddFields(): readonly AddProfileField[] {
+    return this.getAddHarness() === 'shell' ? ADD_PROFILE_FIELDS_SHELL : ADD_PROFILE_FIELDS_DEFAULT
+  }
+
+  private getActiveAddField(): AddProfileField {
+    const fields = this.getAddFields()
+    return fields[this.addFieldIndex] ?? 'name'
   }
 
   private commitAddProfile(): void {
@@ -514,7 +561,7 @@ export class HarnessPoolSubmenu implements Component, Focusable {
     if (!name) {
       return
     }
-    if (isBuiltinProfileName(name)) {
+    if (isBuiltinHarnessName(name)) {
       this.notice = `Built-in profile "${name}" cannot be deleted (press Space to toggle off).`
       this.noticeIsError = true
       this.invalidate()
@@ -698,23 +745,25 @@ export class HarnessPoolSubmenu implements Component, Focusable {
       return
     }
 
-    const fieldCount = this.getAddFieldCount()
+    const fields = this.getAddFields()
     if (matchesKey(data, Key.tab) || matchesKey(data, Key.down)) {
-      this.addFieldIndex = (this.addFieldIndex + 1) % fieldCount
+      this.addFieldIndex = (this.addFieldIndex + 1) % fields.length
       this.syncInputFocus()
       this.invalidate()
       return
     }
     if (matchesKey(data, Key.shift('tab')) || matchesKey(data, Key.up)) {
-      this.addFieldIndex = (this.addFieldIndex - 1 + fieldCount) % fieldCount
+      this.addFieldIndex = (this.addFieldIndex - 1 + fields.length) % fields.length
       this.syncInputFocus()
       this.invalidate()
       return
     }
 
-    if (this.addFieldIndex === 1) {
+    const activeField = this.getActiveAddField()
+    if (activeField === 'harness') {
       if (matchesKey(data, Key.right) || matchesKey(data, Key.space)) {
         this.addHarnessIndex = (this.addHarnessIndex + 1) % HARNESS_KINDS.length
+        this.addFieldIndex = Math.min(this.addFieldIndex, this.getAddFields().length - 1)
         this.addError = undefined
         this.invalidate()
         return
@@ -722,6 +771,7 @@ export class HarnessPoolSubmenu implements Component, Focusable {
       if (matchesKey(data, Key.left)) {
         this.addHarnessIndex =
           (this.addHarnessIndex - 1 + HARNESS_KINDS.length) % HARNESS_KINDS.length
+        this.addFieldIndex = Math.min(this.addFieldIndex, this.getAddFields().length - 1)
         this.addError = undefined
         this.invalidate()
         return
@@ -738,9 +788,9 @@ export class HarnessPoolSubmenu implements Component, Focusable {
     }
 
     this.addError = undefined
-    if (this.addFieldIndex === 0) {
+    if (activeField === 'name') {
       this.addNameInput.handleInput(data)
-    } else if (this.addFieldIndex === 2) {
+    } else if (activeField === 'command') {
       this.addCommandInput.handleInput(data)
     }
     this.invalidate()
@@ -768,6 +818,7 @@ export class HarnessPoolSubmenu implements Component, Focusable {
     }
 
     if (matchesKey(data, Key.escape)) {
+      this.dispose()
       this.onDone({
         profiles: { ...this.profiles },
         activePool: [...this.activePool],
@@ -891,7 +942,7 @@ export class HarnessPoolSubmenu implements Component, Focusable {
           bg: this.bgToken,
           safeWidth,
           isFocused: this.isFocused,
-          addFieldIndex: this.addFieldIndex,
+          activeField: this.getActiveAddField(),
           harness: this.getAddHarness(),
           nameInput: this.addNameInput,
           commandInput: this.addCommandInput,

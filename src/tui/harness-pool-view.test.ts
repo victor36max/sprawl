@@ -1,4 +1,4 @@
-import { Input, stripTerminalSequences, visibleWidth } from '@earendil-works/pi-tui'
+import { colorToRgb, Input, stripTerminalSequences, visibleWidth } from '@earendil-works/pi-tui'
 import { describe, expect, it } from 'vitest'
 import {
   formatDiscoveredModelDescription,
@@ -8,6 +8,7 @@ import {
   renderAddProfileView,
   renderEditProfileView,
   renderOptionChips,
+  renderProfileListView,
   renderSingleInputView,
 } from './harness-pool-view'
 import { createExposureTheme } from './theme'
@@ -89,7 +90,7 @@ describe('harness-pool-view', () => {
           bg: 'Z4',
           safeWidth: width,
           isFocused: true,
-          addFieldIndex: 2,
+          activeField: 'command',
           harness: 'shell',
           nameInput,
           commandInput: cmdInput,
@@ -117,6 +118,117 @@ describe('harness-pool-view', () => {
           }
         }
       }
+    }
+  })
+
+  it('prefixes list error notices with ╳╳ for NO_COLOR and gates FILTRATION on isFocused in list and add views', () => {
+    const colorTheme = createExposureTheme({ color: 'truecolor' })
+    const noColorTheme = createExposureTheme({ color: 'none' })
+    const { r, g, b } = colorToRgb(colorTheme.colors.FILTRATION)
+    const filtrationRgb = `${String(r)};${String(g)};${String(b)}`
+
+    const profiles = { agy: { name: 'agy', harness: 'agy' as const } }
+    const detectedSet = new Set(['agy'])
+
+    // 1. NO_COLOR distinguishes error notice with ╳╳ prefix vs info notice without prefix
+    const noColorError = renderProfileListView({
+      theme: noColorTheme,
+      bg: 'Z4',
+      safeWidth: 80,
+      isFocused: true,
+      orderedNames: ['agy'],
+      profiles,
+      activePool: ['agy'],
+      detectedSet,
+      selectedIndex: 0,
+      notice: 'At least one harness profile must remain active.',
+      noticeIsError: true,
+    })
+    const noColorInfo = renderProfileListView({
+      theme: noColorTheme,
+      bg: 'Z4',
+      safeWidth: 80,
+      isFocused: true,
+      orderedNames: ['agy'],
+      profiles,
+      activePool: ['agy'],
+      detectedSet,
+      selectedIndex: 0,
+      notice: 'Updated profile "agy".',
+      noticeIsError: false,
+    })
+    expect(noColorError.join('\n')).toContain('╳╳ At least one harness profile must remain active.')
+    expect(noColorInfo.join('\n')).toContain('Updated profile "agy".')
+    expect(noColorInfo.join('\n')).not.toContain('╳╳')
+    for (const line of [...noColorError, ...noColorInfo]) {
+      expect(line).not.toContain('\u001b[')
+    }
+
+    // 2. Unfocused list & add views never emit FILTRATION on error text; focused views do
+    const focusedListErr = renderProfileListView({
+      theme: colorTheme,
+      bg: 'Z4',
+      safeWidth: 80,
+      isFocused: true,
+      orderedNames: ['agy'],
+      profiles,
+      activePool: ['agy'],
+      detectedSet,
+      selectedIndex: 0,
+      notice: 'Built-in profile cannot be deleted.',
+      noticeIsError: true,
+    })
+    const unfocusedListErr = renderProfileListView({
+      theme: colorTheme,
+      bg: 'Z4',
+      safeWidth: 80,
+      isFocused: false,
+      orderedNames: ['agy'],
+      profiles,
+      activePool: ['agy'],
+      detectedSet,
+      selectedIndex: 0,
+      notice: 'Built-in profile cannot be deleted.',
+      noticeIsError: true,
+    })
+    const focusedErrRow = focusedListErr.find((line) =>
+      stripTerminalSequences(line).includes('╳╳ Built-in profile'),
+    )
+    expect(focusedErrRow).toContain(filtrationRgb)
+    for (const line of unfocusedListErr) {
+      expect(line).not.toContain(filtrationRgb)
+    }
+
+    const nameInput = new Input({ prompt: '▸ ' })
+    const cmdInput = new Input({ prompt: '▸ ' })
+    const focusedAddErr = renderAddProfileView({
+      theme: colorTheme,
+      bg: 'Z4',
+      safeWidth: 80,
+      isFocused: true,
+      activeField: 'name',
+      harness: 'agy',
+      nameInput,
+      commandInput: cmdInput,
+      errorMessage: 'Profile name cannot be empty.',
+    })
+    const unfocusedAddErr = renderAddProfileView({
+      theme: colorTheme,
+      bg: 'Z4',
+      safeWidth: 80,
+      isFocused: false,
+      activeField: 'name',
+      harness: 'agy',
+      nameInput,
+      commandInput: cmdInput,
+      errorMessage: 'Profile name cannot be empty.',
+    })
+    const focusedAddErrRow = focusedAddErr.find((line) =>
+      stripTerminalSequences(line).includes('╳╳ Profile name cannot be empty.'),
+    )
+    expect(focusedAddErrRow).toContain(filtrationRgb)
+    for (const line of unfocusedAddErr) {
+      expect(line).not.toContain(filtrationRgb)
     }
   })
 })

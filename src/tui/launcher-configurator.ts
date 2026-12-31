@@ -60,6 +60,7 @@ export interface RunConfiguratorCallbacks {
     scope: ConfigScope,
   ) => string | void | Promise<string | void>
   readonly discoverModels?: DiscoverModelsFn
+  readonly signal?: AbortSignal
   readonly onStateChanged?: () => void
   readonly onFocusZoneChanged?: (zone: ConfiguratorFocusZone) => void
 }
@@ -74,13 +75,6 @@ function isLauncherVerifyMode(value: string): value is LauncherVerifyMode {
 
 function isVerifyDirection(value: string): value is VerifyDirection {
   return value === 'max' || value === 'min'
-}
-
-function formatPoolValue(
-  activePool: readonly string[],
-  profiles: Readonly<Record<string, HarnessProfile>>,
-): string {
-  return formatPoolInlineSummary(activePool, profiles)
 }
 
 function stripMouseFocus(result: TuiMouseEventResult | undefined): TuiMouseEventResult | undefined {
@@ -100,7 +94,11 @@ export class RunConfiguratorPane implements Component, Focusable {
 
   private draft: LauncherDraftConfig
   private focusZone: ConfiguratorFocusZone = 'prompt'
-  private activeSubmenu: (Component & Focusable) | undefined
+  private activeSubmenu: (Component & Focusable & { dispose?: () => void }) | undefined
+  private readonly parentSignal: AbortSignal | undefined
+  private readonly discoveryAbortController = new AbortController()
+  private readonly onParentAbort: () => void
+  private disposed = false
   private isFocused = false
   private errorMessages: readonly string[] = []
   private statusNotice: string | undefined
@@ -120,6 +118,18 @@ export class RunConfiguratorPane implements Component, Focusable {
     this.draft = initialDraft
     this.theme = theme
     this.callbacks = callbacks
+    this.parentSignal = callbacks.signal
+    this.onParentAbort = () => {
+      this.dispose()
+    }
+    if (this.parentSignal !== undefined) {
+      if (this.parentSignal.aborted) {
+        this.disposed = true
+        this.discoveryAbortController.abort()
+      } else {
+        this.parentSignal.addEventListener('abort', this.onParentAbort, { once: true })
+      }
+    }
 
     this.promptEditor = new Editor(
       tui,
@@ -181,11 +191,24 @@ export class RunConfiguratorPane implements Component, Focusable {
   }
 
   private dismissActiveSubmenu(): void {
+    this.activeSubmenu?.dispose?.()
     let guard = 0
     while (this.activeSubmenu !== undefined && guard < 6) {
       this.activeSubmenu.handleInput?.('\u001b')
       guard += 1
     }
+  }
+
+  dispose(): void {
+    if (this.disposed) {
+      return
+    }
+    this.disposed = true
+    if (this.parentSignal !== undefined) {
+      this.parentSignal.removeEventListener('abort', this.onParentAbort)
+    }
+    this.activeSubmenu?.dispose?.()
+    this.discoveryAbortController.abort()
   }
 
   isTextInputActive(): boolean {
@@ -385,7 +408,7 @@ export class RunConfiguratorPane implements Component, Focusable {
         label: 'Harness pool',
         description:
           'Toggle CLI profiles, pick discovered models, set thinking level, or add/clone/delete profiles.',
-        currentValue: formatPoolValue(this.draft.activePool, this.draft.profiles),
+        currentValue: formatPoolInlineSummary(this.draft.activePool, this.draft.profiles),
         submenu: (_currentValue, done) => {
           const poolMenu = new HarnessPoolSubmenu({
             profiles: this.draft.profiles,
@@ -393,6 +416,7 @@ export class RunConfiguratorPane implements Component, Focusable {
             detectedHarnesses: this.draft.detectedHarnesses,
             theme: this.theme,
             bgToken: 'Z4',
+            signal: this.discoveryAbortController.signal,
             ...(this.callbacks.discoverModels !== undefined
               ? { discoverModels: this.callbacks.discoverModels }
               : {}),
@@ -414,7 +438,7 @@ export class RunConfiguratorPane implements Component, Focusable {
                   ? { criticProfile: this.draft.criticProfile }
                   : {}),
               }
-              done(formatPoolValue(result.activePool, result.profiles))
+              done(formatPoolInlineSummary(result.activePool, result.profiles))
               this.rebuildSettingsList('harnessPool')
               this.invalidate()
               this.callbacks.onStateChanged?.()

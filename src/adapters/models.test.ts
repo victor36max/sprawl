@@ -1,7 +1,8 @@
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { isProcessGroupAlive } from '@/adapters/process'
 import {
   applyProfileThinkingLevel,
   clearModelDiscoveryCache,
@@ -14,6 +15,15 @@ import {
   parseAgyModelsOutput,
   parsePiListModelsOutput,
 } from '@/adapters/models'
+
+function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch {
+    return false
+  }
+}
 
 function createExecutableStub(dir: string, name: string, script: string): string {
   const filePath = join(dir, name)
@@ -252,6 +262,91 @@ describe('adapters/models', () => {
     })
     expect(timedOut).toEqual([])
     expect(Date.now() - start).toBeLessThan(5_000)
+  }, 15_000)
+
+  it('aborts hanging discovery cleanly, drains grandchild process groups, and skips cache writes', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'sprawl-models-abort-'))
+    tempDirs.push(tempDir)
+    const pidFile = join(tempDir, 'pids.txt')
+    const modeFlag = join(tempDir, 'succeed.flag')
+
+    const stubPath = createExecutableStub(
+      tempDir,
+      'abortable-agy',
+      [
+        `#!${process.execPath}`,
+        "import { spawn } from 'node:child_process'",
+        "import { existsSync, writeFileSync } from 'node:fs'",
+        `if (existsSync(${JSON.stringify(modeFlag)})) {`,
+        '  process.stdout.write("claude-opus-5-5-high\\tClaude Opus 5.5 (High)\\n")',
+        '  process.exit(0)',
+        '}',
+        `const grandchild = spawn(process.execPath, ['-e', "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000)"], { stdio: 'ignore' })`,
+        `writeFileSync(${JSON.stringify(pidFile)}, String(process.pid) + '\\n' + String(grandchild.pid) + '\\n', 'utf8')`,
+        'setInterval(() => {}, 1000)',
+        '',
+      ].join('\n'),
+    )
+
+    const waitForPidFile = async (): Promise<{ parentPid: number; grandchildPid: number }> => {
+      const deadline = Date.now() + 5_000
+      while (Date.now() < deadline) {
+        if (existsSync(pidFile)) {
+          const lines = readFileSync(pidFile, 'utf8').trim().split('\n')
+          const parentPid = Number(lines[0])
+          const grandchildPid = Number(lines[1])
+          if (Number.isInteger(parentPid) && Number.isInteger(grandchildPid)) {
+            return { parentPid, grandchildPid }
+          }
+        }
+        await new Promise<void>((resolve) => setTimeout(resolve, 15))
+      }
+      throw new Error('Timed out waiting for discovery stub PID file')
+    }
+
+    // 1. Abort mid-flight -> drains parent + stubborn SIGTERM-ignoring grandchild and skips cache
+    const controller = new AbortController()
+    const abortRun = listAvailableModels('agy', {
+      command: stubPath,
+      timeoutMs: 10_000,
+      signal: controller.signal,
+    })
+
+    const { parentPid, grandchildPid } = await waitForPidFile()
+    expect(isProcessGroupAlive(parentPid)).toBe(true)
+    expect(isPidAlive(grandchildPid)).toBe(true)
+
+    controller.abort()
+    const abortedResult = await abortRun
+    expect(abortedResult).toEqual([])
+    expect(isProcessGroupAlive(parentPid)).toBe(false)
+    expect(isPidAlive(grandchildPid)).toBe(false)
+
+    // 2. Timeout also drains grandchild process group cleanly before resolving
+    rmSync(pidFile, { force: true })
+    const timedOutRun = listAvailableModels('agy', {
+      command: stubPath,
+      timeoutMs: 250,
+    })
+    const timedOutPids = await waitForPidFile()
+    expect(await timedOutRun).toEqual([])
+    expect(isProcessGroupAlive(timedOutPids.parentPid)).toBe(false)
+    expect(isPidAlive(timedOutPids.grandchildPid)).toBe(false)
+
+    // 3. Neither abort nor timeout polluted the cache -> subsequent call succeeds without forceRefresh
+    writeFileSync(modeFlag, 'ok\n', 'utf8')
+    const recovered = await listAvailableModels('agy', {
+      command: stubPath,
+      timeoutMs: 8_000,
+    })
+    expect(recovered).toEqual([{ id: 'claude-opus-5-5-high', label: 'Claude Opus 5.5 (High)' }])
+
+    // 4. Pre-aborted signal returns [] immediately without reading cache or spawning
+    const alreadyAborted = new AbortController()
+    alreadyAborted.abort()
+    expect(
+      await listAvailableModels('agy', { command: stubPath, signal: alreadyAborted.signal }),
+    ).toEqual([])
   }, 15_000)
 
   it('returns curated presets for claude and codex and empty list for shell or when presets disabled', async () => {

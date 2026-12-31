@@ -368,4 +368,94 @@ describe('harness-pool-submenu', () => {
       }
     }
   })
+
+  it('supports interactive shell [c] custom effort entry and clearing', () => {
+    const theme = createExposureTheme({ color: 'none' })
+    const submenu = new HarnessPoolSubmenu({
+      profiles: {
+        'custom-sh': { name: 'custom-sh', harness: 'shell', command: './scripts/agent.sh' },
+        agy: { name: 'agy', harness: 'agy' },
+      },
+      activePool: ['custom-sh'],
+      detectedHarnesses: ['agy'],
+      theme,
+      discoverModels: async () => [],
+      onDone: () => {},
+    })
+    submenu.focused = true
+
+    // Custom profiles are ordered first -> 'custom-sh' is at index 0
+    submenu.handleInput('e')
+    expect(submenu.getMode()).toBe('edit')
+    // Move to Thinking field and press 'c' to enter custom SPRAWL_EFFORT
+    submenu.handleInput('\t')
+    submenu.handleInput('c')
+    expect(submenu.getMode()).toBe('custom-thinking')
+    const customView = stripTerminalSequences(submenu.render(90).join('\n'))
+    expect(customView).toContain('CUSTOM EFFORT · custom-sh')
+    expect(customView).toContain('SPRAWL_EFFORT')
+
+    for (const ch of 'budget-4096') {
+      submenu.handleInput(ch)
+    }
+    submenu.handleInput('\r')
+    expect(submenu.getMode()).toBe('edit')
+    expect(submenu.getProfiles()['custom-sh']?.effort).toBe('budget-4096')
+
+    // Esc from custom-thinking keeps current value unchanged
+    submenu.handleInput('c')
+    expect(submenu.getMode()).toBe('custom-thinking')
+    submenu.handleInput('x')
+    submenu.handleInput('\u001b')
+    expect(submenu.getMode()).toBe('edit')
+    expect(submenu.getProfiles()['custom-sh']?.effort).toBe('budget-4096')
+
+    // Clearing custom-thinking value resets effort to undefined (default)
+    submenu.handleInput('c')
+    submenu.handleInput('\u0015')
+    submenu.handleInput('\r')
+    expect(submenu.getMode()).toBe('edit')
+    expect(submenu.getProfiles()['custom-sh']?.effort).toBeUndefined()
+  })
+
+  it('aborts in-flight model discovery on submenu dismissal and ignores stale async completions', async () => {
+    const theme = createExposureTheme({ color: 'truecolor' })
+    let capturedSignal: AbortSignal | undefined
+    let resolveDiscovery: ((models: readonly DiscoveredModel[]) => void) | undefined
+    let asyncUpdates = 0
+
+    const submenu = new HarnessPoolSubmenu({
+      profiles: { agy: { name: 'agy', harness: 'agy' } },
+      activePool: ['agy'],
+      detectedHarnesses: ['agy'],
+      theme,
+      discoverModels: (_harness, opts) => {
+        capturedSignal = opts?.signal
+        return new Promise<readonly DiscoveredModel[]>((resolve) => {
+          resolveDiscovery = resolve
+        })
+      },
+      onAsyncUpdate: () => {
+        asyncUpdates += 1
+      },
+      onDone: () => {},
+    })
+    submenu.focused = true
+
+    // Enter edit mode triggers discovery with an active AbortSignal
+    submenu.handleInput('e')
+    expect(capturedSignal).toBeDefined()
+    expect(capturedSignal?.aborted).toBe(false)
+
+    // Exit edit -> list, then Esc dismisses submenu -> aborts signal immediately
+    submenu.handleInput('\u001b')
+    expect(capturedSignal?.aborted).toBe(false)
+    submenu.handleInput('\u001b')
+    expect(capturedSignal?.aborted).toBe(true)
+
+    // Late resolution after dismissal must not trigger onAsyncUpdate
+    resolveDiscovery?.(STUB_AGY_MODELS)
+    await flushMicrotasks()
+    expect(asyncUpdates).toBe(0)
+  })
 })

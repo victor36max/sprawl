@@ -93,6 +93,21 @@ afterEach(async () => {
 })
 
 describe('claude argument & ephemeral config builders', () => {
+  it('omits --effort when profile effort or thinking is literal "default"', () => {
+    const args = buildClaudeArgs(
+      createBaseOptions('/tmp/ws'),
+      {
+        name: 'claude-default',
+        harness: 'claude',
+        effort: 'default',
+        thinking: 'default',
+      },
+      {},
+    )
+    expect(args).not.toContain('--effort')
+    expect(args).not.toContain('default')
+  })
+
   it('builds stream-json flags with --strict-mcp-config, --effort, --append-system-prompt-file, and --dangerously-skip-permissions', () => {
     const options = createBaseOptions('/tmp/ws', {
       sandbox: false,

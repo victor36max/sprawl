@@ -199,13 +199,20 @@ export class ConfigError extends Error {
 }
 
 export function normalizeHarnessProfile(name: string, input: HarnessProfileInput): HarnessProfile {
+  const effort = input.effort?.trim()
+  const thinking = input.thinking?.trim()
+  const normalizedEffort =
+    effort !== undefined && effort.length > 0 && effort !== 'default' ? effort : undefined
+  const normalizedThinking =
+    thinking !== undefined && thinking.length > 0 && thinking !== 'default' ? thinking : undefined
+
   return {
     name,
     harness: input.harness,
     ...(input.command !== undefined ? { command: input.command } : {}),
     ...(input.model !== undefined ? { model: input.model } : {}),
-    ...(input.effort !== undefined ? { effort: input.effort } : {}),
-    ...(input.thinking !== undefined ? { thinking: input.thinking } : {}),
+    ...(normalizedEffort !== undefined ? { effort: normalizedEffort } : {}),
+    ...(normalizedThinking !== undefined ? { thinking: normalizedThinking } : {}),
     ...(input.extraArgs !== undefined ? { extraArgs: [...input.extraArgs] } : {}),
   }
 }

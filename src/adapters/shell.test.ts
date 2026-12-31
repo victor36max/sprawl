@@ -90,6 +90,23 @@ afterEach(async () => {
 })
 
 describe('shell template expansion & env helpers', () => {
+  it('omits SPRAWL_EFFORT when profile effort or thinking is literal "default"', () => {
+    const env = buildShellEnv(
+      createBaseOptions('/tmp/ws'),
+      {
+        name: 'shell-default',
+        harness: 'shell',
+        command: './agent.sh',
+        effort: 'default',
+        thinking: 'default',
+      },
+      1,
+      undefined,
+      {},
+    )
+    expect(env['SPRAWL_EFFORT']).toBeUndefined()
+  })
+
   it('interpolates template placeholders in a single pass without double-expanding user prompt values', () => {
     const expanded = expandShellArgs(
       [
