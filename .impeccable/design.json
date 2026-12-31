@@ -1,6 +1,6 @@
 {
   "schemaVersion": 2,
-  "generatedAt": "2026-12-31T11:55:00.000Z",
+  "generatedAt": "2026-12-31T17:36:35.000Z",
   "title": "Design System: sprawl",
   "seededFrom": "operate-b-exposure-record-zone-sheets",
   "extensions": {
@@ -303,19 +303,19 @@
     "typographyMeta": {
       "heading": {
         "displayName": "Heading",
-        "purpose": "Brand title, finding titles, active tabs, and overlay headers."
+        "purpose": "Brand title (SPRAWL), finding titles, active tab labels, and overlay headers."
       },
       "legend": {
         "displayName": "Legend",
-        "purpose": "Tracked uppercase section headers and metric labels."
+        "purpose": "Tracked uppercase pane headers (LINEAGE · LOAD HATCH, STATUS · AGE) and top metric labels (SLOTS, NODES, DEPTH)."
       },
       "body": {
         "displayName": "Body",
-        "purpose": "Cleared-zone Markdown prose capped at 72 columns."
+        "purpose": "Cleared-zone Markdown prose inside findings, dead ends, delivered answers, and channel messages capped at 72 columns."
       },
       "tabular": {
         "displayName": "Tabular",
-        "purpose": "Right-aligned deltas, ratios, and elapsed ages."
+        "purpose": "Right-aligned slot/node/depth ratios, agent statuses, and elapsed ages."
       }
     },
     "shadows": [],
@@ -324,6 +324,11 @@
         "name": "differential-step",
         "value": "CSI 2026 synchronized differential row update (0ms easing)",
         "purpose": "Atomic flicker-free cell repaints driven strictly by live state events."
+      },
+      {
+        "name": "exposure-cadence",
+        "value": "400ms 4-frame density shutter (░▒ → ▒▓ → ▓▒ → ▒░); reduced-motion fallback static ▒▒",
+        "purpose": "Calm live running-worker indicator in the 2-cell Lineage gutter (src/tui/exposure-cadence.ts), paired with live elapsed phase footers in Stream and Channel; starts only while running workers exist and clears immediately when settled, paused, terminal, or read-only."
       }
     ],
     "breakpoints": [
@@ -337,119 +342,124 @@
       "name": "Top Zone Strip",
       "kind": "nav",
       "refersTo": "top-zone-strip",
-      "description": "Single-row top telemetry header with 7-step zone swatch, run ID (truncated before appending [INSPECT] so the badge stays visible at 60/90/140 cols), optional [INSPECT] read-only and [CAP] badges on Z5, slot hatch gauge, STOP Δ, and elapsed age.",
-      "html": "<div class=\"ds-top-strip\"><div class=\"ds-top-left\"><span class=\"ds-swatch\"></span><strong class=\"ds-brand\">SPRAWL · 8f3a</strong></div><div class=\"ds-top-right\"><span>SLOTS <b>▓▓▓▓░░ 4/6</b></span><span>NODES <b>9/20</b></span><span>DEPTH <b>2/3</b></span><span class=\"ds-filt\">STOP Δ +33.6%</span><span>42m 18s</span></div></div>",
-      "css": ".ds-top-strip { display: flex; justify-content: space-between; align-items: center; background: #181a1d; color: #f0f2f5; padding: 8px 14px; font-family: ui-monospace, monospace; font-size: 13px; border-bottom: 1px solid #2a2d33; } .ds-top-left { display: flex; align-items: center; gap: 10px; } .ds-swatch { display: inline-block; width: 56px; height: 10px; background: linear-gradient(90deg, #101113 0%, #181a1d 16%, #22252b 33%, #4d535d 50%, #838a94 66%, #c7ccd4 83%, #f0f2f5 100%); } .ds-top-right { display: flex; gap: 16px; color: #838a94; font-variant-numeric: tabular-nums; } .ds-top-right b { color: #f0f2f5; } .ds-filt { color: oklch(62% 0.21 350); font-weight: 700; }"
+      "description": "Single-row Z2 mission header carrying the 7-cell ZONE_SWATCH_TOKENS ramp, SPRAWL · <run-id> (truncating run ID before appending [INSPECT] so the badge stays visible at 60/90/140 cols), optional [CAP] tag on Z5, SLOTS hatch gauge, NODES, DEPTH, and right-aligned elapsed age.",
+      "html": "<div class=\"ds-top-strip\"><div class=\"ds-top-left\"><span class=\"ds-swatch\"></span><strong class=\"ds-brand\">SPRAWL · 8f3a</strong></div><div class=\"ds-top-right\"><span>SLOTS <b>▓▓▓▓░░ 4/6</b></span><span>NODES <b>9/20</b></span><span>DEPTH <b>2/3</b></span><span>42m 18s</span></div></div>",
+      "css": ".ds-top-strip { display: flex; justify-content: space-between; align-items: center; background: #181a1d; color: #f0f2f5; padding: 8px 14px; font-family: ui-monospace, monospace; font-size: 13px; border-bottom: 1px solid #2a2d33; } .ds-top-left { display: flex; align-items: center; gap: 10px; } .ds-swatch { display: inline-block; width: 56px; height: 10px; background: linear-gradient(90deg, #101113 0%, #181a1d 16%, #22252b 33%, #4d535d 50%, #838a94 66%, #c7ccd4 83%, #f0f2f5 100%); } .ds-top-right { display: flex; gap: 16px; color: #838a94; font-variant-numeric: tabular-nums; } .ds-top-right b { color: #f0f2f5; }"
     },
     {
       "name": "Urgency Band & Filtration Pill",
       "kind": "chip",
       "refersTo": "urgency-band",
-      "description": "Conditional single-row urgency banner shown only when a Human Gate or critical stall requires intervention; omits disabled [x] whenever expansion is unavailable (caps, branchFactor budget, maxDepth, or terminal status) and strips FILTRATION from both pill and hint in read-only inspect mode, terminal statuses, or passive gate/stall states without live actions.",
-      "html": "<div class=\"ds-urgency\"><div><span class=\"ds-pill\">FILTER · GATE</span> <b>a1.2</b> warp-aligned KV gather passed Critic (+33.6%).</div><div class=\"ds-urgency-keys\">[a] Accept · [s] Steer · [e] Expand</div></div>",
+      "description": "Zero-height when idle; renders a single-row GATE_BG band with inverted FILTER · STALL pill, one-line stall summary, and right-aligned [s] Steer · [x] Expand (omitting [x] whenever canExpandAgent is false and stripping FILTRATION in read-only inspect mode or terminal/passive states).",
+      "html": "<div class=\"ds-urgency\"><div><span class=\"ds-pill\">FILTER · STALL</span> <b>a1.2</b> stalled for 12m with no new findings.</div><div class=\"ds-urgency-keys\">[s] Steer · [x] Expand</div></div>",
       "css": ".ds-urgency { display: flex; justify-content: space-between; align-items: center; background: #22161d; color: #f0f2f5; padding: 7px 14px; font-family: ui-monospace, monospace; font-size: 13px; border-bottom: 1px solid oklch(62% 0.21 350); } .ds-pill { background: oklch(62% 0.21 350); color: #101113; font-weight: 700; padding: 1px 7px; margin-right: 8px; } .ds-urgency-keys { color: oklch(62% 0.21 350); font-weight: 700; }"
     },
     {
       "name": "Lineage Tree Rows",
       "kind": "custom",
       "refersTo": "lineage-row-selected",
-      "description": "Recursive search tree rows pairing 2-cell non-color hatch glyphs with right-aligned score/age gutters.",
-      "html": "<div class=\"ds-tree\"><div class=\"ds-row\"><span><span class=\"ds-hatch-sleep\">░░</span> a1 Block-table prefetch [agy]</span><span class=\"ds-meta\">sleep · 42m</span></div><div class=\"ds-row ds-row-sel\"><span>├─ <span class=\"ds-hatch-hi\">▓▓</span> a1.2 Warp-aligned index [agy]</span><span class=\"ds-delta\">+33.6% · 21m</span></div><div class=\"ds-row ds-row-dead\"><span>╰─ ╳╳ a1.3 Static slab pool [claude]</span><span class=\"ds-meta\">pruned · 09m</span></div></div>",
-      "css": ".ds-tree { background: #141619; color: #c7ccd4; font-family: ui-monospace, monospace; font-size: 13px; padding: 8px 0; } .ds-row { display: flex; justify-content: space-between; padding: 5px 12px; border-left: 3px solid transparent; } .ds-row:hover { background: #1b1d21; } .ds-row-sel { background: #2a2d33; color: #f0f2f5; border-left-color: oklch(62% 0.21 350); } .ds-row-dead { color: #676d76; text-decoration: line-through; } .ds-hatch-sleep { color: #4d535d; } .ds-hatch-hi { color: oklch(62% 0.21 350); font-weight: 700; } .ds-meta { color: #838a94; } .ds-delta { color: #f0f2f5; font-weight: 700; }"
+      "description": "Left Z1 recursive lineage rows pairing 2-cell non-color hatch glyphs (including 400ms Exposure Cadence ░▒/▒▓/▓▒/▒░ pulse for active running workers, static ▒▒ under reduced motion, ░░ sleeping, ▓▓ completed/leading, ╳╳ pruned with Z7 strikethrough) with right-aligned status and age.",
+      "html": "<div class=\"ds-tree\"><div class=\"ds-row\"><span><span class=\"ds-hatch-sleep\">░░</span> a0 Lead coordinator [agy]</span><span class=\"ds-meta\">sleep · 42m</span></div><div class=\"ds-row ds-row-sel\"><span>├─ <span class=\"ds-hatch-run\">░▒</span> a0.1 Warp-aligned index [pi]</span><span class=\"ds-status\">running · 21m</span></div><div class=\"ds-row ds-row-dead\"><span>╰─ ╳╳ a0.2 Static slab pool [claude]</span><span class=\"ds-meta\">pruned · 09m</span></div></div>",
+      "css": ".ds-tree { background: #141619; color: #c7ccd4; font-family: ui-monospace, monospace; font-size: 13px; padding: 8px 0; } .ds-row { display: flex; justify-content: space-between; padding: 5px 12px; border-left: 3px solid transparent; } .ds-row:hover { background: #1b1d21; } .ds-row-sel { background: #2a2d33; color: #f0f2f5; border-left-color: oklch(62% 0.21 350); } .ds-row-dead { color: #676d76; text-decoration: line-through; } .ds-hatch-sleep { color: #4d535d; } .ds-hatch-run { color: #c7ccd4; font-weight: 700; } .ds-meta { color: #838a94; } .ds-status { color: #f0f2f5; font-weight: 700; }"
     },
     {
-      "name": "Finding & Proposal Sheet",
+      "name": "Finding & Dead-End Sheet",
       "kind": "card",
       "refersTo": "finding-sheet",
-      "description": "Cleared-zone prose card for #findings, #dead-ends, and Critic-approved proposals capped at 72ch.",
-      "html": "<div class=\"ds-sheet ds-sheet-hi\"><div class=\"ds-sheet-meta\"><span>RECORD #p4 · a1.2 (agy)</span><span class=\"ds-sheet-tag\">CRITIC APPROVED · +33.6%</span></div><div class=\"ds-sheet-title\">Warp-aligned block-table gather eliminates L2 bank conflicts</div><p class=\"ds-sheet-body\">128B warp-strided KV index lookup reduces prefill stall cycles 31% on 32k prompts.</p></div>",
+      "description": "Cleared-zone prose card on Z4 or FILTRATION_SHEET_BG for #findings, #dead-ends, and delivered solution sheets capped at 72ch.",
+      "html": "<div class=\"ds-sheet ds-sheet-hi\"><div class=\"ds-sheet-meta\"><span>#findings · a0.1 (pi)</span><span class=\"ds-sheet-tag\">LEADING FINDING</span></div><div class=\"ds-sheet-title\">Warp-aligned block-table gather eliminates L2 bank conflicts</div><p class=\"ds-sheet-body\">128B warp-strided KV index lookup reduces prefill stall cycles 31% on 32k prompts.</p></div>",
       "css": ".ds-sheet { background: #22252b; color: #c7ccd4; border-left: 3px solid #4d535d; padding: 12px 16px; font-family: ui-monospace, monospace; } .ds-sheet-hi { background: #252229; border-left-color: oklch(62% 0.21 350); } .ds-sheet-meta { display: flex; justify-content: space-between; font-size: 12px; color: #838a94; margin-bottom: 6px; } .ds-sheet-tag { color: oklch(62% 0.21 350); font-weight: 700; } .ds-sheet-title { color: #f0f2f5; font-weight: 700; font-size: 14px; margin-bottom: 6px; } .ds-sheet-body { margin: 0; max-width: 72ch; font-size: 13px; line-height: 1.5; }"
     },
     {
       "name": "Docked Steer & Follow-Up Input",
       "kind": "input",
       "refersTo": "steer-dock",
-      "description": "Inline 3-row steering (s) or follow-up (f -> a0) prompt docked above the action rail on elevated Z4 rows with explicit Z10 input ink, a left FILTRATION bar, and a bottom Z5/Z2 hairline.",
-      "html": "<div class=\"ds-steer\"><div class=\"ds-steer-hdr\"><span>STEER → <b>#global</b></span><span class=\"ds-steer-hint\">[Tab] Target · [Enter] Post · [Esc] Close</span></div><input class=\"ds-steer-input\" type=\"text\" value=\"▸ Focus on power-of-two stride alignment for a2.2\" aria-label=\"Steer input\" /></div>",
-      "css": ".ds-steer { background: #22252b; color: #f0f2f5; border-left: 3px solid oklch(62% 0.21 350); border-bottom: 1px solid #2a2d33; padding: 8px 14px; font-family: ui-monospace, monospace; } .ds-steer-hdr { display: flex; justify-content: space-between; font-size: 12px; color: #838a94; margin-bottom: 6px; } .ds-steer-hdr b { color: oklch(62% 0.21 350); } .ds-steer-input { width: 100%; background: #22252b; color: #f0f2f5; border: 1px solid #2a2d33; padding: 6px 8px; font-family: inherit; font-size: 13px; } .ds-steer-input:focus-visible { outline: 1px solid oklch(62% 0.21 350); border-color: oklch(62% 0.21 350); }"
-    },
-    {
-      "name": "Human Gate Overlay",
-      "kind": "card",
-      "refersTo": "human-gate-overlay",
-      "description": "Centered 0px Z4 review sheet framed by Z5 hairlines showing ROOT SYNTHESIS vs SUB-BRANCH scope (adapting cleanly at 54 cols so agent ID & harness stay visible), Markdown summary, Critic verdict, stop-agent consequence warning, sticky footer keeping [b] branch/patch toggle visible across 60/90/140 cols + NO_COLOR, and j/k/PageUp/PageDown/g/G/wheel scrolling.",
-      "html": "<div class=\"ds-gate\"><div class=\"ds-gate-hdr\"><span><span class=\"ds-pill\">FILTER · GATE</span> <b>ROOT SYNTHESIS · a0 [agy]</b></span><span class=\"ds-filt\">p4 · +33.6%</span></div><div class=\"ds-gate-body\">Warp-aligned KV gather eliminates L2 bank conflicts.</div><div class=\"ds-gate-actions\"><span><b class=\"ds-filt\">a</b> Accept &amp; Finish</span><span><b class=\"ds-filt\">s</b> Revise</span><span><b class=\"ds-filt\">e</b> Expand</span><span><b class=\"ds-filt\">b</b> Mode:branch</span><span>[Esc] Dismiss</span></div></div>",
-      "css": ".ds-gate { background: #22252b; color: #c7ccd4; border: 1px solid #2a2d33; padding: 10px 14px; font-family: ui-monospace, monospace; font-size: 13px; } .ds-gate-hdr, .ds-gate-actions { display: flex; justify-content: space-between; gap: 12px; } .ds-gate-body { padding: 10px 0; border-top: 1px solid #2a2d33; border-bottom: 1px solid #2a2d33; margin: 8px 0; max-width: 72ch; }"
+      "description": "Inline 3-row steering (s -> #global or <agent-id>, Tab toggles target) or post-run follow-up (f -> a0) prompt docked above the action rail on elevated Z4 rows with explicit Z10 input ink, a left FILTRATION bar, and a bottom Z5/Z2 hairline.",
+      "html": "<div class=\"ds-steer\"><div class=\"ds-steer-hdr\"><span>STEER → <b>#global</b></span><span class=\"ds-steer-hint\">[Tab] Target · [Enter] Post · [Esc] Close</span></div><input class=\"ds-steer-input\" type=\"text\" value=\"▸ Focus on power-of-two stride alignment for a0.1\" aria-label=\"Steer input\" /></div>",
+      "css": ".ds-steer { background: #22252b; color: #f0f2f5; border-left: 3px solid oklch(62% 0.21 350); border-bottom: 1px solid #2a2d33; padding: 8px 14px; font-family: ui-monospace, monospace; } .ds-steer-hdr { display: flex; justify-content: space-between; font-size: 12px; color: #838a94; margin-bottom: 6px; } .ds-steer-hdr b { color: oklch(62% 0.21 350); } .ds-steer-input { width: 100%; background: #22252b; color: #f0f2f5; border: 1px solid #2a2d33; padding: 6px 8px; font-family: inherit; font-size: 13px; } .ds-steer-input:hover { border-color: #4d535d; } .ds-steer-input:focus-visible { outline: 1px solid oklch(62% 0.21 350); border-color: oklch(62% 0.21 350); }"
     },
     {
       "name": "Harness-Style Stream View",
       "kind": "card",
       "refersTo": "finding-sheet",
-      "description": "Tab [4] Stream with pinned StreamHeaderStripComponent ([v] Compact/Verbose toggle), coalesced 72ch Markdown prose on Z3, paired Z4 tool cards (▸ running, ✓ done, ✕ error on GATE_BG) with Z8 [v] expand hints, and system turn dividers.",
-      "html": "<div class=\"ds-stream\"><div class=\"ds-stream-hdr\"><span>STREAM · <b>a0.1</b> [claude] · RUNNING</span><span><b class=\"ds-filt\">v</b> Compact</span></div><div class=\"ds-tool\"><span><b>✓ Bash</b> bun test</span><span>5 lines · 116 B</span></div></div>",
-      "css": ".ds-stream { background: #1b1d21; color: #c7ccd4; font-family: ui-monospace, monospace; font-size: 13px; } .ds-stream-hdr { display: flex; justify-content: space-between; background: #181a1d; padding: 6px 12px; color: #838a94; } .ds-tool { display: flex; justify-content: space-between; background: #22252b; border-left: 3px solid #4d535d; padding: 8px 12px; margin: 8px 12px; }"
+      "description": "Tab [4] Stream with pinned StreamHeaderStripComponent ([v] Compact/Verbose toggle), coalesced 72ch Markdown prose on Z3, paired Z4 tool cards (▸ running, ✓ done, ✕ error on GATE_BG) with Z8 [v] expand hints, system turn dividers, and a pinned Z2 StreamActivityFooterComponent displaying live Thinking/Running tool phase and elapsed seconds.",
+      "html": "<div class=\"ds-stream\"><div class=\"ds-stream-hdr\"><span>STREAM · <b>a0.1</b> [pi] · RUNNING</span><span><b class=\"ds-filt\">v</b> Compact</span></div><div class=\"ds-tool\"><span><b>✓ Bash</b> bun test</span><span>5 lines · 116 B</span></div><div class=\"ds-stream-act\"><span>▓ Running Bash (bun test) · 11s</span><span>[v] Verbose</span></div></div>",
+      "css": ".ds-stream { background: #1b1d21; color: #c7ccd4; font-family: ui-monospace, monospace; font-size: 13px; } .ds-stream-hdr, .ds-stream-act { display: flex; justify-content: space-between; background: #181a1d; padding: 6px 12px; color: #838a94; } .ds-stream-hdr b { color: #f0f2f5; } .ds-filt { color: oklch(62% 0.21 350); font-weight: 700; } .ds-tool { display: flex; justify-content: space-between; background: #22252b; border-left: 3px solid #4d535d; padding: 8px 12px; margin: 8px 12px; } .ds-stream-act { border-top: 1px solid #2a2d33; color: #c7ccd4; }"
     },
     {
       "name": "Dedicated Result View",
       "kind": "card",
       "refersTo": "finding-sheet-highlighted",
-      "description": "Tab [5] Result (r) auto-focused on terminal runs, presenting the final Markdown answer sheet, Verification & Critic summary, Promotion/Diff/Report/Artifacts metadata, Key #findings digest, and pinned viewport-aware footer ([f] Follow up, [n] Launcher, [1-4]/[0-4], [q] Exit).",
-      "html": "<div class=\"ds-result\"><div class=\"ds-result-hdr\"><span><b>RESULT · COMPLETE</b> · a0 [agy]</span><span class=\"ds-filt\">+33.6% · 42m 18s</span></div><div class=\"ds-result-foot\"><span><b class=\"ds-filt\">f</b> Follow up a0 · <b class=\"ds-filt\">n</b> Launcher · [1-4] Tabs · [q] Exit</span></div></div>",
-      "css": ".ds-result { background: #1b1d21; color: #c7ccd4; font-family: ui-monospace, monospace; font-size: 13px; } .ds-result-hdr, .ds-result-foot { display: flex; justify-content: space-between; background: #181a1d; padding: 6px 12px; }"
+      "description": "Tab [5] Result (r) auto-opened on terminal/inspected runs, presenting a0's full Markdown answer sheet (FILTRATION_SHEET_BG on live completed runs, neutral Z4 on failed/read-only), Promotion/Diff/Report/Artifacts metadata, Key #findings digest, and pinned viewport-aware ResultFooterStripComponent.",
+      "html": "<div class=\"ds-result\"><div class=\"ds-result-hdr\"><span><b>RESULT · COMPLETE</b> · a0 [agy]</span><span>42m 18s</span></div><div class=\"ds-result-body\">Promoted branch <b>sprawl/8f3a</b> with full SPRAWL_REPORT.md and verified test suite.</div><div class=\"ds-result-foot\"><span><b class=\"ds-filt\">f</b> Follow up a0 · <b class=\"ds-filt\">n</b> Launcher · [1-4] Tabs · [q] Exit</span></div></div>",
+      "css": ".ds-result { background: #1b1d21; color: #c7ccd4; font-family: ui-monospace, monospace; font-size: 13px; } .ds-result-hdr, .ds-result-foot { display: flex; justify-content: space-between; background: #181a1d; padding: 6px 12px; color: #838a94; } .ds-result-hdr b { color: #f0f2f5; } .ds-result-body { background: #252229; border-left: 3px solid oklch(62% 0.21 350); color: #f0f2f5; margin: 8px 12px; padding: 10px 14px; max-width: 72ch; } .ds-filt { color: oklch(62% 0.21 350); font-weight: 700; }"
     },
     {
       "name": "Action Rail Hotkeys",
       "kind": "button",
       "refersTo": "filtration-pill",
-      "description": "Keyboard verb chips in the bottom action rail (s, p, x, a, c, n during live runs; f, n, c on terminal runs): live verbs carry filtration magenta while disabled verbs recede to Zone 7; read-only inspect mode replaces mutation verbs with neutral navigation and q/Esc Back.",
-      "html": "<div class=\"ds-rail\"><button class=\"ds-hk ds-hk-on\" type=\"button\"><b>s</b> Steer</button><button class=\"ds-hk ds-hk-on\" type=\"button\"><b>p</b> Prune</button><button class=\"ds-hk ds-hk-off\" type=\"button\" disabled><b>x</b> Expand</button><button class=\"ds-hk ds-hk-on\" type=\"button\"><b>a</b> Gate</button><button class=\"ds-hk ds-hk-on\" type=\"button\"><b>n</b> Launcher</button></div>",
+      "description": "Single-row Z2 footer pairing neutral nav hints (j/k, 1-4/1-5, ^⇧F) with FILTRATION live verbs (s, p, x, c, n during live runs; f, n, c, q on terminal runs) that drop to dim Z7 when disabled, plus READ-ONLY and q/Esc Back in read-only inspect mode.",
+      "html": "<div class=\"ds-rail\"><button class=\"ds-hk ds-hk-on\" type=\"button\"><b>s</b> Steer</button><button class=\"ds-hk ds-hk-on\" type=\"button\"><b>p</b> Prune</button><button class=\"ds-hk ds-hk-off\" type=\"button\" disabled><b>x</b> Expand</button><button class=\"ds-hk ds-hk-on\" type=\"button\"><b>c</b> Config</button><button class=\"ds-hk ds-hk-on\" type=\"button\"><b>n</b> Launcher</button></div>",
       "css": ".ds-rail { display: flex; gap: 14px; background: #181a1d; padding: 8px 14px; font-family: ui-monospace, monospace; } .ds-hk { background: transparent; border: none; color: #838a94; font-family: inherit; font-size: 12px; cursor: pointer; padding: 2px 4px; } .ds-hk-on b { color: oklch(62% 0.21 350); font-weight: 700; } .ds-hk-on:hover, .ds-hk-on:focus-visible { background: #2a2d33; color: #f0f2f5; outline: none; } .ds-hk-on:active { background: #22161d; } .ds-hk-off { color: #676d76; opacity: 0.65; cursor: not-allowed; } .ds-hk-off b { color: #676d76; font-weight: 400; }"
+    },
+    {
+      "name": "TUI Launcher & Settings Overlay",
+      "kind": "nav",
+      "refersTo": "finding-sheet",
+      "description": "Bare-sprawl Launcher pairing [1] New Run (Editor + 11-item SettingsList + HarnessPoolSubmenu + Z8 scope footer) with [2] Recent Runs (SelectList with Z5 highlight and [f] follow-up), plus the in-run c Settings overlay on Z4 with live guardrails, instant Theme switching (auto/dark/light), and non-Ctrl+S [s] Save Defaults.",
+      "html": "<div class=\"ds-launch\"><div class=\"ds-launch-tabs\"><span class=\"ds-tab ds-tab-on\">[1] New Run</span><span class=\"ds-tab\">[2] Recent Runs</span><span class=\"ds-meta\">Alt+1/2</span></div><div class=\"ds-setting\"><span>Theme</span><span class=\"ds-val\">auto (dark)</span></div><div class=\"ds-setting\"><span>Harness pool</span><span class=\"ds-val\">agy, pi, claude</span></div><div class=\"ds-launch-foot\"><span>Scope: project · Saved</span><span><b class=\"ds-filt\">s</b> Save Defaults</span></div></div>",
+      "css": ".ds-launch { background: #22252b; color: #c7ccd4; border: 1px solid #2a2d33; font-family: ui-monospace, monospace; font-size: 13px; } .ds-launch-tabs, .ds-launch-foot { display: flex; justify-content: space-between; align-items: center; background: #181a1d; padding: 6px 12px; color: #838a94; } .ds-tab { padding-bottom: 2px; border-bottom: 2px solid transparent; } .ds-tab-on { color: #f0f2f5; font-weight: 700; border-bottom-color: oklch(62% 0.21 350); } .ds-setting { display: flex; justify-content: space-between; padding: 6px 12px; border-top: 1px solid #2a2d33; } .ds-setting:hover { background: #2a2d33; color: #f0f2f5; } .ds-val { color: #f0f2f5; } .ds-meta { color: #838a94; } .ds-filt { color: oklch(62% 0.21 350); font-weight: 700; }"
     }
   ],
   "narrative": {
     "northStar": "Exposure Record",
-    "overview": "sprawl renders its live multi-agent swarm dashboard and interactive TUI launcher as a calibrated darkroom exposure record: a quiet, eleven-step neutral tonal field where prose sits strictly on cleared neutral zones, branch load and conflicts read through non-color density hatching, and a single dichroic filtration magenta marks only live focus, score breakthroughs, and active human decisions.\n\nDesigned for Operate mode across 30–120+ minute terminal sessions, the system explicitly refuses rainbow ANSI box-drawing cages, raw scrolling stdout firehoses, full-screen \\x1b[2J redraws, decorative spinners, and modal dialogs for routine steering or pruning. Every new screen (including the bare-sprawl TUI Launcher, Run Configurator, Resume Picker, and live Settings overlay) inherits the exact tokens and components implemented in src/tui/theme.ts and sibling modules.",
+    "overview": "`sprawl` renders its live multi-agent swarm dashboard and interactive TUI launcher as a calibrated darkroom exposure record: a quiet, eleven-step neutral tonal field where prose sits strictly on cleared neutral zones, branch load and conflicts read through non-color density hatching, and a single dichroic filtration magenta marks only live focus, active actions, and stall alerts.\n\nDesigned for Operate mode across 30–120+ minute terminal sessions, the system explicitly refuses rainbow ANSI box-drawing cages, raw scrolling stdout firehoses, full-screen `\\x1b[2J` redraws, decorative spinners, and modal dialogs for routine steering or pruning. Every new screen (including the bare-`sprawl` TUI Launcher, Run Configurator, Resume Picker, and live Settings overlay) inherits the exact tokens and components implemented in `src/tui/theme.ts` and sibling modules.",
     "keyCharacteristics": [
-      "Calibrated 11-step neutral zone ramp (Z0–Z10) in both darkroom (EXPOSURE_DARK_RAW_TOKENS) and archival-paper light (EXPOSURE_LIGHT_RAW_TOKENS) appearances with zero hue drift across backgrounds, hairlines, and ink.",
-      "One dichroic filtration accent (oklch(62% 0.21 350) dark; oklch(48% 0.20 350) light) strictly bound to live focus, enabled actions, and urgent Human Gates.",
-      "Automatic terminal theme detection (--theme auto) via OSC 10/11 luminance query, onLateReply, DEC mode 2031 live scheme reports, and COLORFGBG fallback, with live Theme toggling in Launcher and Settings.",
-      "Non-color 2-cell density and cross-hatch geometry (··, ░░, ▒▒, ▓▓, ╳╳) guaranteeing 100% legibility under NO_COLOR.",
-      "Adaptive terminal cell layouts across wide (>= 110 cols), medium (80–109 cols), and narrow (60–79 cols) panes via @earendil-works/pi-tui TuiAltScreen."
+      "Calibrated 11-step neutral zone ramp (`Z0`–`Z10`) in both darkroom (`EXPOSURE_DARK_RAW_TOKENS`) and archival-paper light (`EXPOSURE_LIGHT_RAW_TOKENS`) appearances with zero hue drift across backgrounds, hairlines, and ink.",
+      "One dichroic filtration accent (`oklch(62% 0.21 350)` on dark, `oklch(48% 0.20 350)` on light) strictly bound to live focus, enabled actions, and critical stall alerts.",
+      "Automatic terminal background detection (`--theme auto`, default) via `@earendil-works/pi-tui` OSC 10/11 luminance query (`onLateReply` supported), DEC mode 2031 live scheme updates, and `COLORFGBG` fallback, with instant in-TUI `Theme` switching (`auto` / `dark` / `light`).",
+      "Non-color 2-cell density and cross-hatch geometry (`··`, `░░`, `▒▒`, `▓▓`, `╳╳`) guaranteeing 100% legibility under `NO_COLOR`.",
+      "Adaptive terminal cell layouts across wide (`>= 110` cols), medium (`80–109` cols), and narrow (`60–79` cols) panes via `@earendil-works/pi-tui` `TuiAltScreen`."
     ],
     "rules": [
       {
         "name": "The Filtration-Only Accent Rule",
-        "body": "Never apply FILTRATION to passive chrome, static borders, or disabled controls; when an action becomes unavailable (for example, x Expand at max_depth or max_agents), strip FILTRATION immediately and render it in dim Z7.",
+        "body": "Never apply `FILTRATION` to passive chrome, static borders, or disabled controls; when an action becomes unavailable (for example, `x` Expand at `max_depth` or `max_agents`), strip `FILTRATION` immediately and render it in dim `Z7`.",
         "section": "colors"
       },
       {
         "name": "The Clear-Zone Prose Rule",
-        "body": "All readable prose in #findings, #dead-ends, channel threads, stream Markdown, final results, and overlays sits strictly on cleared neutral grounds (Z3 or Z4); density hatching (··, ░░, ▒▒, ▓▓, ╳╳) halts at the 2-cell left gutter, top slot gauge, and compact conflict badges—never behind text.",
+        "body": "All readable prose in `#findings`, `#dead-ends`, channel threads, stream Markdown, final results, and overlays sits strictly on cleared neutral grounds (`Z3` or `Z4`); density hatching (`··`, `░░`, `▒▒`, `▓▓`, `╳╳`) halts at the 2-cell left gutter, top slot gauge, and compact conflict badges—never behind text.",
         "section": "colors"
       },
       {
         "name": "The Explicit Ink & Full-Bleed Ground Rule",
-        "body": "Interactive text surfaces (Editor, Input, SelectList) enforce explicit Z10/Z9 foreground ink via theme.paintLine(..., bgToken, fgToken), and short scrollable panes fill their viewport height with calibrated Z1/Z3/Z4 grounds so dark/light theme switching never leaks terminal-default voids or illegible text.",
+        "body": "Every interactive text surface (`Editor`, `Input`, `SelectList`) passes an explicit foreground token (`Z10` or `Z9`) through `theme.paintLine(..., bgToken, fgToken)` (restoring foreground/background across SGR resets) so text remains high-contrast when the active TUI theme (`dark` or `light`) differs from the terminal emulator's default foreground/background. Scrollable panes fill short viewports to full height with their calibrated zone ground (`Z1`/`Z3`/`Z4`) so no unstyled terminal voids appear at the bottom of the screen.",
         "section": "colors"
       },
       {
         "name": "The Non-Color Hatch Rule",
-        "body": "Every agent and concurrency state is encoded by 2-cell geometric density in HATCH_GLYPHS (src/tui/theme.ts) so zero information is lost under NO_COLOR: ·· queued, ░░ sleeping coordinator, ▒▒ running worker, ▓▓ leading/verified contender, and ╳╳ conflict/refuted/pruned.",
+        "body": "Every agent and concurrency state is encoded by 2-cell geometric density in `HATCH_GLYPHS` (`src/tui/theme.ts`) so zero information is lost under `NO_COLOR`: `··` queued, `░░` sleeping coordinator, `▒▒` running worker, `▓▓` leading/verified contender, and `╳╳` conflict/refuted/pruned.",
+        "section": "shapes"
+      },
+      {
+        "name": "The Exposure Cadence Rule",
+        "body": "Implemented in `src/tui/exposure-cadence.ts`: purposeful motion replaces decorative spinners: while at least one non-stalled worker is `running` in an active (non-read-only, non-terminal) run, its 2-cell Lineage density gutter cycles on a calm ~400ms shutter cadence (`░▒` → `▒▓` → `▓▒` → `▒░`), freezing cleanly on `sleeping` (`░░`), `completed` (`▓▓`), `failed`/`pruned` (`╳╳`), or `queued` (`··`). Under reduced motion (`SPRAWL_REDUCED_MOTION=1` or `REDUCED_MOTION=1`) or static virtual-terminal snapshots, running workers fall back to static `▒▒` with no interval timer. The cadence timer is started strictly while running workers exist and cleared immediately when all agents settle, pause, terminate, or exit so idle CPU stays ~0%.",
         "section": "shapes"
       }
     ],
     "dos": [
-      "Do pre-cache both dark (EXPOSURE_DARK_RAW_TOKENS) and light (EXPOSURE_LIGHT_RAW_TOKENS) tokens via createExposureTheme and degrade cleanly across truecolor, 256-color, and NO_COLOR.",
-      "Do pair every color cue with a HATCH_GLYPHS symbol or explicit text tag ([CAP], [a], ╳╳) so NO_COLOR stays 100% operable.",
-      "Do cap prose at PROSE_MAX_MEASURE (72 columns) on cleared Z3/Z4 surfaces and align numeric metrics cleanly via theme.alignLeftRight.",
-      "Do test every TUI component deterministically with render(width) and VirtualTerminal across 60, 90, and 140 columns plus NO_COLOR.",
-      "Do prefer inline docked controls (SteerDockComponent, 1-row prune confirm) over overlays; reserve tui.showOverlay strictly for full-context review (HumanGateOverlayComponent) and explicit settings inspection (c)."
+      "Do pre-cache both dark (`EXPOSURE_DARK_RAW_TOKENS`) and light (`EXPOSURE_LIGHT_RAW_TOKENS`) tokens via `createExposureTheme` and degrade cleanly across truecolor, 256-color, and `NO_COLOR`.",
+      "Do pair every color cue with a `HATCH_GLYPHS` symbol or explicit text tag (`[CAP]`, `╳╳`) so `NO_COLOR` stays 100% operable.",
+      "Do cap prose at `PROSE_MAX_MEASURE` (`72` columns) on cleared `Z3`/`Z4` surfaces and align numeric metrics cleanly via `theme.alignLeftRight`.",
+      "Do test every TUI component deterministically with `render(width)` and `VirtualTerminal` across `60`, `90`, and `140` columns plus `NO_COLOR`.",
+      "Do prefer inline docked controls (`SteerDockComponent`, 1-row prune confirm) over overlays; reserve `tui.showOverlay` strictly for explicit settings inspection (`c`)."
     ],
     "donts": [
-      "Don't emit full-screen \\x1b[2J wipes or frame every pane in heavy box-drawing borders (┌─┐│└─┘).",
-      "Don't apply FILTRATION (oklch(62% 0.21 350)) to decorative chrome, inactive tabs, or disabled hotkeys.",
-      "Don't place density hatching (░, ▒, ▓, ╳) behind readable prose or stream text.",
-      "Don't introduce rainbow ANSI status colors outside Z0–Z10 + FILTRATION / GATE_BG / FILTRATION_SHEET_BG.",
+      "Don't emit full-screen `\\x1b[2J` wipes or frame every pane in heavy box-drawing borders (`┌─┐│└─┘`).",
+      "Don't apply `FILTRATION` (`oklch(62% 0.21 350)`) to decorative chrome, inactive tabs, or disabled hotkeys.",
+      "Don't place density hatching (`░`, `▒`, `▓`, `╳`) behind readable prose or stream text.",
+      "Don't introduce rainbow ANSI status colors outside `Z0`–`Z10` + `FILTRATION` / `GATE_BG` / `FILTRATION_SHEET_BG`.",
       "Don't dump raw streaming agent stdout onto the default landing view; keep execution streams on-demand in Tab 4."
     ]
   }
