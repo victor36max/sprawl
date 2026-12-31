@@ -1788,4 +1788,197 @@ describe('TuiOrchestratorBridge', () => {
 
     bridge.stop(false)
   })
+
+  it('tracks live thinking/tool phases across events, renders Stream/Channel live strips on steer & follow-up, and clears activity on settle/post-completion', () => {
+    const store = createStore()
+    const created = store.createRun({
+      id: 'run-live-cadence',
+      prompt: 'Verify live cadence bridge lifecycle',
+      mode: 'non-repo',
+      rootPath: '/tmp/live-cadence',
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 6,
+      maxConcurrent: 2,
+    })
+    let now = Date.parse('2026-12-31T10:00:00.000Z')
+    const a0 = store.createAgent({
+      id: 'a0',
+      runId: created.run.id,
+      depth: 0,
+      hypothesis: 'Lead agent',
+      angle: 'Coord',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'running',
+      workspacePath: '/tmp/live-cadence/a0',
+      scopedChannelId: created.channels.rootScoped.id,
+    })
+
+    const listeners = new Set<(event: OrchestratorEvent) => void>()
+    const emit = (event: OrchestratorEvent) => {
+      for (const listener of listeners) {
+        listener(event)
+      }
+    }
+
+    const terminal = new VirtualTerminal({ columns: 120, rows: 24 })
+    const bridge = new TuiOrchestratorBridge({
+      store,
+      orchestrator: {
+        onEvent: (listener) => {
+          listeners.add(listener)
+          return () => listeners.delete(listener)
+        },
+        getRunId: () => created.run.id,
+        getSnapshot: () => ({
+          run: store.getRun(created.run.id)!,
+          agents: store.listAgents(created.run.id),
+          activeSlots: store.listAgents(created.run.id).filter((a) => a.status === 'running')
+            .length,
+          maxConcurrent: 2,
+          queuedCount: 0,
+          totalAgents: 1,
+          maxAgents: 6,
+          maxDepthReached: 0,
+          maxDepth: 2,
+          totalTokensIn: 0,
+          totalTokensOut: 0,
+          totalCostUsd: 0,
+          elapsedMs: 18_000,
+          mcpBaseUrl: null,
+        }),
+        steer: vi.fn(async () => {
+          const msg = store.postChannelMessage({
+            runId: created.run.id,
+            channelId: created.channels.global.id,
+            senderAgentId: null,
+            senderLabel: 'human',
+            body: 'Check timeout recovery too',
+          })
+          return msg
+        }),
+        pruneBranch: vi.fn(async () => []),
+        expandAgent: vi.fn(async () => ({
+          parent: a0,
+          scopedChannel: created.channels.rootScoped,
+          children: [],
+          remainingAgentBudget: 5,
+        })),
+        pause: vi.fn(async () => {}),
+        cancel: vi.fn(async () => {}),
+      },
+      initialRunId: created.run.id,
+      terminal,
+      themeOptions: { color: 'none', env: { SPRAWL_REDUCED_MOTION: '1' } },
+      writeOutput: () => {},
+      nowMs: () => now,
+      tickIntervalMs: 0,
+    })
+
+    bridge.start()
+
+    // 1. Agent enters running -> Thinking phase with elapsed seconds
+    emit({
+      type: 'agent_status_changed',
+      runId: created.run.id,
+      timestamp: new Date(now).toISOString(),
+      agent: a0,
+      previousStatus: 'queued',
+    })
+    now += 14_000
+    bridge.sync()
+    bridge.app.selectPane('stream')
+    bridge.app.tui.renderNow()
+    expect(bridge.app.tui.getScreenLines().map(stripTerminalSequences).join('\n')).toContain(
+      '▒ Thinking… · 14s',
+    )
+
+    // 2. tool_call -> Stream footer switches to Running <toolName> (<target>)
+    emit({
+      type: 'agent_output',
+      runId: created.run.id,
+      timestamp: new Date(now).toISOString(),
+      agentId: 'a0',
+      kind: 'tool_call',
+      toolCallId: 'call-1',
+      toolName: 'bash',
+      toolArgs: { command: 'bun run test' },
+      text: 'bash bun run test',
+    })
+    now += 11_000
+    bridge.sync()
+    bridge.app.tui.renderNow()
+    expect(bridge.app.tui.getScreenLines().map(stripTerminalSequences).join('\n')).toContain(
+      '▓ Running bash (bun run test) · 11s',
+    )
+
+    // 3. tool_result -> Stream returns to Thinking (0s), Channel keeps cumulative working elapsed (25s)
+    emit({
+      type: 'agent_output',
+      runId: created.run.id,
+      timestamp: new Date(now).toISOString(),
+      agentId: 'a0',
+      kind: 'tool_result',
+      toolCallId: 'call-1',
+      toolName: 'bash',
+      toolOutput: 'ok',
+      text: 'ok',
+    })
+    bridge.app.tui.renderNow()
+    expect(bridge.app.tui.getScreenLines().map(stripTerminalSequences).join('\n')).toContain(
+      '▒ Thinking… · 0s',
+    )
+
+    // 4. Channel view shows live working status row right after steering/follow-up messages
+    store.postChannelMessage({
+      runId: created.run.id,
+      channelId: created.channels.rootScoped.id,
+      senderAgentId: null,
+      senderLabel: 'human',
+      body: 'Follow up with extra tests',
+      metadata: { kind: 'human_follow_up' },
+    })
+    bridge.sync()
+    bridge.app.selectPane('channel')
+    bridge.app.tui.renderNow()
+    const channelPlain = bridge.app.tui.getScreenLines().map(stripTerminalSequences).join('\n')
+    expect(channelPlain).toContain('Follow up with extra tests')
+    expect(channelPlain).toContain('▒ a0 [pi] working · 25s · [4] Stream to watch live')
+
+    // 5. Completing run clears live activity and hides strips
+    const completedA0 = store.transitionAgentStatus('a0', 'completed')
+    store.updateRunStatus(created.run.id, 'completed')
+    emit({
+      type: 'agent_status_changed',
+      runId: created.run.id,
+      timestamp: new Date(now).toISOString(),
+      agent: completedA0,
+      previousStatus: 'running',
+    })
+    const proposal = store.createProposal({
+      id: 'prop-live-1',
+      runId: created.run.id,
+      agentId: 'a0',
+      summary: 'All verified.',
+    })
+    bridge.enterPostCompletion({
+      run: store.getRun(created.run.id)!,
+      outcome: 'solved',
+      winnerProposal: proposal,
+      winnerAgent: completedA0,
+      promotion: null,
+      reportPath: null,
+      stopReason: 'Solved',
+      durationMs: 25_000,
+    })
+    expect(bridge.app.getState().agents[0]?.liveActivity).toBeUndefined()
+    bridge.app.selectPane('channel')
+    bridge.app.tui.renderNow()
+    expect(bridge.app.tui.getScreenLines().map(stripTerminalSequences).join('\n')).not.toContain(
+      'working ·',
+    )
+
+    bridge.stop(false)
+  })
 })

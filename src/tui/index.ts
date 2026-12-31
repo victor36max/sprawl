@@ -1,4 +1,23 @@
 export { ExposureRecordTui, type ExposureRecordTuiOptions } from './exposure-app'
+export {
+  AgentLiveActivityTracker,
+  EXPOSURE_CADENCE_FRAMES,
+  EXPOSURE_CADENCE_INTERVAL_MS,
+  ExposureCadenceScheduler,
+  type ExposureCadenceSchedulerOptions,
+  findChannelWorkingAgent,
+  formatLiveElapsedSeconds,
+  getExposureCadenceGlyph,
+  hasRunningWorkers,
+  isLiveActiveRunState,
+  isReducedMotionRequested,
+  parseIsoTimestampMs,
+  parseRelativeAgeToMs,
+  renderChannelWorkingStatusLine,
+  renderStreamActivityFooterLine,
+  type ResolvedAgentLiveActivity,
+  resolveAgentLiveActivity,
+} from './exposure-cadence'
 export { ExposureLauncherTui, type ExposureLauncherOptions } from './launcher-app'
 export {
   type ConfiguratorFocusZone,
@@ -63,6 +82,7 @@ export {
 export { ResultFooterStripComponent, ResultInspectorView } from './result-view'
 export {
   buildStreamBlocks,
+  StreamActivityFooterComponent,
   StreamHeaderStripComponent,
   StreamInspectorView,
   type StreamInspectorViewOptions,
@@ -127,6 +147,7 @@ export {
 } from './theme-detect'
 export { TopZoneStripComponent, UrgencyBandComponent, VerticalDividerComponent } from './top-strip'
 export {
+  type AgentLiveActivityView,
   type AgentNodeView,
   type AgentStatus,
   buildTreeRows,

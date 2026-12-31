@@ -1,5 +1,5 @@
 import { colorToRgb, stripTerminalSequences, visibleWidth } from '@earendil-works/pi-tui'
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ExposureRecordTui } from './exposure-app'
 import { createExposureTheme } from './theme'
 import type { ExposureState, SteerTarget } from './types'
@@ -1806,6 +1806,225 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
       }
     }
     narrowApp.stop(false)
+  })
+
+  describe('Exposure Cadence live timer lifecycle & reduced-motion fallback', () => {
+    afterEach(() => {
+      vi.useRealTimers()
+    })
+
+    it('runs the ~400ms Exposure Cadence timer only while workers are running, pulses Lineage gutter & Stream/Channel timers without \\x1b[2J wipes, and stops cleanly on idle', () => {
+      vi.useFakeTimers()
+      const baseNow = 10_000_000
+      vi.setSystemTime(baseNow)
+
+      const makeLiveState = (
+        status: 'running' | 'sleeping' | 'completed',
+        runStatus: 'running' | 'completed' = 'running',
+      ): ExposureState =>
+        createRunningState({
+          status: runStatus,
+          agents: [
+            {
+              id: 'a0',
+              parentId: null,
+              depth: 0,
+              hypothesis: 'Lead synthesis',
+              harness: 'pi',
+              status,
+              ageLabel: '14s',
+              scopedChannelId: 'ch-root',
+              scopedChannelName: '#root',
+              ...(status === 'running'
+                ? {
+                    liveActivity: {
+                      phase: 'thinking' as const,
+                      phaseStartedAtMs: baseNow - 14_000,
+                      runningSinceMs: baseNow - 18_000,
+                    },
+                  }
+                : {}),
+            },
+          ],
+          channelMessages: [
+            {
+              id: 90,
+              channelKind: 'scoped',
+              channelId: 'ch-root',
+              agentId: null,
+              senderLabel: 'human',
+              badge: 'FOLLOW-UP',
+              body: 'Verify edge case handling.',
+              createdAt: '2026-12-30T10:05:00.000Z',
+            },
+          ],
+          streamEntries: [
+            {
+              id: 'st-live-1',
+              agentId: 'a0',
+              timestamp: '10:05:01',
+              kind: 'output',
+              eventKind: 'assistant_text',
+              text: 'Inspecting edge cases…',
+            },
+          ],
+        })
+
+      const terminal = new VirtualTerminal({ columns: 120, rows: 24 })
+      const app = new ExposureRecordTui({
+        state: makeLiveState('running'),
+        terminal,
+        themeOptions: { color: 'truecolor', appearance: 'dark', env: {} },
+        initialTab: 'stream',
+        nowMs: () => Date.now(),
+      })
+
+      // Before start(): no timer running, static fallback frame
+      expect(app.isCadenceTimerActive()).toBe(false)
+      expect(app.getCadenceFrame()).toBeUndefined()
+
+      app.start()
+      expect(app.isCadenceTimerActive()).toBe(true)
+      expect(app.getCadenceFrame()).toBe(0)
+
+      const firstScreen = app.tui.getScreenLines().map(stripTerminalSequences).join('\n')
+      expect(firstScreen).toContain('░▒')
+      expect(firstScreen).toContain('▒ Thinking… · 14s')
+
+      // Advance 400ms * 3: cycles ▒▓ -> ▓▒ -> ▒░ and advances elapsed seconds via differential render only
+      terminal.clearWrites()
+      vi.advanceTimersByTime(400)
+      app.tui.renderNow()
+      expect(app.getCadenceFrame()).toBe(1)
+      expect(app.tui.getScreenLines().map(stripTerminalSequences).join('\n')).toContain('▒▓')
+
+      vi.advanceTimersByTime(400)
+      app.tui.renderNow()
+      expect(app.getCadenceFrame()).toBe(2)
+      expect(app.tui.getScreenLines().map(stripTerminalSequences).join('\n')).toContain('▓▒')
+
+      vi.advanceTimersByTime(400)
+      app.tui.renderNow()
+      expect(app.getCadenceFrame()).toBe(3)
+      const screenAfter1200 = app.tui.getScreenLines().map(stripTerminalSequences).join('\n')
+      expect(screenAfter1200).toContain('▒░')
+      expect(screenAfter1200).toContain('▒ Thinking… · 15s')
+
+      // Zero full-screen \x1b[2J wipes during cadence differential updates
+      expect(terminal.getCombinedOutput()).not.toContain('\u001b[2J')
+
+      // Switch to [1] Channel -> immediately displays quiet live inline working row
+      app.selectPane('channel')
+      app.tui.renderNow()
+      const channelScreen = app.tui.getScreenLines().map(stripTerminalSequences).join('\n')
+      expect(channelScreen).toContain('Verify edge case handling.')
+      expect(channelScreen).toContain('▒ a0 [pi] working · 19s · [4] Stream to watch live')
+
+      // Transition all agents to sleeping -> cadence timer stops immediately (0 idle CPU)
+      app.updateState(makeLiveState('sleeping'))
+      app.tui.renderNow()
+      expect(app.isCadenceTimerActive()).toBe(false)
+      expect(app.getCadenceFrame()).toBeUndefined()
+      const sleepingScreen = app.tui.getScreenLines().map(stripTerminalSequences).join('\n')
+      expect(sleepingScreen).toContain('░░')
+      expect(sleepingScreen).not.toContain('working ·')
+
+      terminal.clearWrites()
+      vi.advanceTimersByTime(4_000)
+      expect(terminal.getCombinedOutput()).toBe('')
+
+      // Restarting work resumes the cadence timer cleanly, and stop() clears it
+      app.updateState(makeLiveState('running'))
+      expect(app.isCadenceTimerActive()).toBe(true)
+      app.stop(false)
+      expect(app.isCadenceTimerActive()).toBe(false)
+      expect(app.getCadenceFrame()).toBeUndefined()
+    })
+
+    it('honors SPRAWL_REDUCED_MOTION=1 and REDUCED_MOTION=1 with static ▒▒ gutter and zero cadence timer while keeping live Stream/Channel strips across 60/90/140 and NO_COLOR', () => {
+      vi.useFakeTimers()
+      const now = 20_000_000
+      vi.setSystemTime(now)
+
+      const state = createRunningState({
+        agents: [
+          {
+            id: 'a0',
+            parentId: null,
+            depth: 0,
+            hypothesis: 'Reduced motion worker',
+            harness: 'pi',
+            status: 'running',
+            ageLabel: '18s',
+            liveActivity: {
+              phase: 'tool',
+              toolName: 'read_file',
+              toolTarget: 'src/tui/exposure-app.ts',
+              phaseStartedAtMs: now - 11_000,
+              runningSinceMs: now - 18_000,
+            },
+          },
+        ],
+      })
+
+      for (const env of [{ SPRAWL_REDUCED_MOTION: '1' }, { REDUCED_MOTION: '1' }]) {
+        for (const { width, color, appearance } of [
+          { width: 60, color: 'none' as const, appearance: 'dark' as const },
+          { width: 90, color: 'truecolor' as const, appearance: 'light' as const },
+          { width: 140, color: 'truecolor' as const, appearance: 'dark' as const },
+        ]) {
+          const terminal = new VirtualTerminal({ columns: width, rows: 24 })
+          const app = new ExposureRecordTui({
+            state,
+            terminal,
+            themeOptions: { color, appearance, env },
+            initialTab: 'stream',
+            initialNarrowPane: 'tree',
+            nowMs: () => now,
+          })
+          app.start()
+          expect(app.isReducedMotion()).toBe(true)
+          expect(app.isCadenceTimerActive()).toBe(false)
+          expect(app.getCadenceFrame()).toBeUndefined()
+
+          // Static ▒▒ gutter never animates across elapsed fake timer ticks
+          vi.advanceTimersByTime(1_600)
+          app.tui.renderNow()
+          const initialPlain = app.tui.getScreenLines().map(stripTerminalSequences).join('\n')
+          expect(initialPlain).toContain('▒▒')
+
+          // Stream tab still shows live tool activity footer without exceeding width
+          app.selectPane('stream')
+          app.tui.renderNow()
+          const streamLines = app.tui.getScreenLines()
+          for (const line of streamLines) {
+            expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+            if (color === 'none') {
+              expect(hasColorOrStyleSgr(line)).toBe(false)
+            }
+          }
+          const streamPlain = streamLines.map(stripTerminalSequences).join('\n')
+          expect(streamPlain).toContain('▓ Running read_file (')
+          expect(streamPlain).toContain('· 11s')
+
+          // Channel tab still shows quiet live working status row
+          app.selectPane('channel')
+          app.tui.renderNow()
+          const channelLines = app.tui.getScreenLines()
+          for (const line of channelLines) {
+            expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+            if (color === 'none') {
+              expect(hasColorOrStyleSgr(line)).toBe(false)
+            }
+          }
+          expect(channelLines.map(stripTerminalSequences).join('\n')).toContain(
+            '▒ a0 [pi] working · 18s',
+          )
+
+          app.stop(false)
+        }
+      }
+    })
   })
 })
 

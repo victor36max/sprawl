@@ -20,7 +20,9 @@ import type {
 } from '@/orchestrator/index'
 import { TERMINAL_AGENT_STATUSES, type AgentRecord, type SprawlStore } from '@/store/index'
 import {
+  AgentLiveActivityTracker,
   ExposureRecordTui,
+  parseIsoTimestampMs,
   type AgentNodeView,
   type CompletionSummaryView,
   type ExposureAppearance,
@@ -111,6 +113,7 @@ export class TuiOrchestratorBridge {
   private readonly streamEntries: StreamEntryView[] = []
   private readonly stalledAgents = new Map<string, StalledAgentInfo>()
   private readonly agentErrors = new Map<string, string>()
+  private readonly activityTracker = new AgentLiveActivityTracker()
   private completion: CompletionSummaryView | null = null
   private capsReached = false
   private guardrailMaxTimeOverride: number | null | undefined = undefined
@@ -151,6 +154,7 @@ export class TuiOrchestratorBridge {
     this.app = new ExposureRecordTui({
       state: initialState,
       deferShutdownSummary: true,
+      nowMs: this.nowMs,
       ...(options.terminal !== undefined ? { terminal: options.terminal } : {}),
       ...(effectiveThemeOptions !== undefined ? { themeOptions: effectiveThemeOptions } : {}),
       ...(options.initialDetectedAppearance !== undefined
@@ -354,6 +358,8 @@ export class TuiOrchestratorBridge {
   }
 
   enterPostCompletion(result: OrchestratorRunResult): void {
+    this.stopTickTimer()
+    this.activityTracker.clear()
     this.stalledAgents.clear()
     this.completion = this.buildCompletionSummary(result)
     this.postCompletionActive = true
@@ -383,7 +389,30 @@ export class TuiOrchestratorBridge {
     this.completion = null
     this.capsReached = false
     this.stalledAgents.clear()
+    this.activityTracker.clear()
+    if (this.detachOrchestrator !== null) {
+      this.startTickTimer()
+    }
     this.sync()
+  }
+
+  private startTickTimer(): void {
+    if (this.tickIntervalMs <= 0 || this.tickTimer !== null) {
+      return
+    }
+    this.tickTimer = setInterval(() => {
+      if (this.store.isOpen) {
+        this.sync()
+      }
+    }, this.tickIntervalMs)
+    this.tickTimer.unref()
+  }
+
+  private stopTickTimer(): void {
+    if (this.tickTimer !== null) {
+      clearInterval(this.tickTimer)
+      this.tickTimer = null
+    }
   }
 
   start(): () => void {
@@ -392,15 +421,7 @@ export class TuiOrchestratorBridge {
       this.handleEvent(event)
     })
     this.app.start()
-
-    if (this.tickIntervalMs > 0) {
-      this.tickTimer = setInterval(() => {
-        if (this.store.isOpen) {
-          this.sync()
-        }
-      }, this.tickIntervalMs)
-      this.tickTimer.unref()
-    }
+    this.startTickTimer()
 
     return () => {
       this.detach()
@@ -408,25 +429,33 @@ export class TuiOrchestratorBridge {
   }
 
   detach(): void {
-    if (this.tickTimer !== null) {
-      clearInterval(this.tickTimer)
-      this.tickTimer = null
-    }
+    this.stopTickTimer()
     this.detachOrchestrator?.()
     this.detachOrchestrator = null
   }
 
   handleEvent(event: OrchestratorEvent): void {
     this.runId = event.runId
+    const eventTimestampMs = parseIsoTimestampMs(event.timestamp, this.nowMs())
 
     switch (event.type) {
       case 'run_started':
         break
 
+      case 'agent_spawned':
+        this.activityTracker.onAgentStatus(event.agent.id, event.agent.status, eventTimestampMs)
+        break
+
       case 'agent_output': {
         const timestamp = formatClockTime(event.timestamp)
         if (event.kind === 'text') {
-          this.pushAssistantTextChunk(event.agentId, timestamp, event.text, event.turnNumber)
+          this.pushAssistantTextChunk(
+            event.agentId,
+            timestamp,
+            eventTimestampMs,
+            event.text,
+            event.turnNumber,
+          )
           break
         }
         if (event.kind === 'tool_call') {
@@ -438,9 +467,21 @@ export class TuiOrchestratorBridge {
             fallbackText: event.text,
             preferFallbackText: true,
           })
+          this.activityTracker.onToolCall({
+            agentId: event.agentId,
+            ...(normalizedCall.toolCallId !== undefined
+              ? { toolCallId: normalizedCall.toolCallId }
+              : {}),
+            ...(normalizedCall.toolName !== undefined ? { toolName: normalizedCall.toolName } : {}),
+            ...(normalizedCall.toolSummary !== undefined
+              ? { toolTarget: normalizedCall.toolSummary }
+              : {}),
+            timestampMs: eventTimestampMs,
+          })
           this.pushStreamEntry({
             agentId: event.agentId,
             timestamp,
+            timestampMs: eventTimestampMs,
             kind: 'tool',
             eventKind: 'tool_call',
             ...normalizedCall,
@@ -460,9 +501,20 @@ export class TuiOrchestratorBridge {
               : {}),
             ...(event.isError !== undefined ? { isError: event.isError } : {}),
           })
+          this.activityTracker.onToolResult({
+            agentId: event.agentId,
+            ...(normalizedResult.toolCallId !== undefined
+              ? { toolCallId: normalizedResult.toolCallId }
+              : {}),
+            ...(normalizedResult.toolName !== undefined
+              ? { toolName: normalizedResult.toolName }
+              : {}),
+            timestampMs: eventTimestampMs,
+          })
           this.pushStreamEntry({
             agentId: event.agentId,
             timestamp,
+            timestampMs: eventTimestampMs,
             kind: 'tool',
             eventKind: 'tool_result',
             ...normalizedResult,
@@ -475,6 +527,7 @@ export class TuiOrchestratorBridge {
           this.pushStreamEntry({
             agentId: event.agentId,
             timestamp,
+            timestampMs: eventTimestampMs,
             kind: 'error',
             eventKind: 'error',
             text: displayText,
@@ -486,6 +539,7 @@ export class TuiOrchestratorBridge {
         this.pushStreamEntry({
           agentId: event.agentId,
           timestamp,
+          timestampMs: eventTimestampMs,
           kind: 'system',
           eventKind: 'system',
           text: event.text,
@@ -495,9 +549,11 @@ export class TuiOrchestratorBridge {
       }
 
       case 'agent_turn_completed':
+        this.activityTracker.onTurnCompleted(event.agentId, eventTimestampMs)
         this.pushStreamEntry({
           agentId: event.agentId,
           timestamp: formatClockTime(event.timestamp),
+          timestampMs: eventTimestampMs,
           kind: 'system',
           eventKind: 'system',
           text: `Turn ${String(event.turnCount)} completed`,
@@ -506,18 +562,21 @@ export class TuiOrchestratorBridge {
         break
 
       case 'agent_status_changed':
+        this.activityTracker.onAgentStatus(event.agent.id, event.agent.status, eventTimestampMs)
         if (event.agent.status === 'running' || TERMINAL_AGENT_STATUSES.has(event.agent.status)) {
           this.stalledAgents.delete(event.agent.id)
         }
         break
 
       case 'branch_pruned':
+        this.activityTracker.clearAgents(event.prunedAgentIds)
         for (const id of event.prunedAgentIds) {
           this.stalledAgents.delete(id)
         }
         break
 
       case 'branch_completed': {
+        this.activityTracker.clearAgents(event.completedAgentIds)
         for (const id of event.completedAgentIds) {
           this.stalledAgents.delete(id)
         }
@@ -677,6 +736,8 @@ export class TuiOrchestratorBridge {
       }
     }
 
+    this.activityTracker.reconcileWorkers(workers, now)
+
     let currentDepth = 0
     const agentViews: AgentNodeView[] = workers.map((agent) => {
       if (agent.depth > currentDepth) {
@@ -688,6 +749,8 @@ export class TuiOrchestratorBridge {
       const errorReason = this.agentErrors.get(agent.id)
       const scopedChannelName =
         agent.scopedChannelId !== null ? channelNameById.get(agent.scopedChannelId) : undefined
+      const liveActivity =
+        agent.status === 'running' ? this.activityTracker.getView(agent.id) : undefined
 
       return {
         id: agent.id,
@@ -707,6 +770,7 @@ export class TuiOrchestratorBridge {
         ...(errorReason !== undefined ? { errorReason } : {}),
         ...(agent.scopedChannelId !== null ? { scopedChannelId: agent.scopedChannelId } : {}),
         ...(scopedChannelName !== undefined ? { scopedChannelName } : {}),
+        ...(liveActivity !== undefined ? { liveActivity } : {}),
       }
     })
 
@@ -804,6 +868,7 @@ export class TuiOrchestratorBridge {
   private pushAssistantTextChunk(
     agentId: string,
     timestamp: string,
+    timestampMs: number,
     text: string,
     turnNumber?: number,
   ): void {
@@ -830,6 +895,7 @@ export class TuiOrchestratorBridge {
     this.pushStreamEntry({
       agentId,
       timestamp,
+      timestampMs,
       kind: 'output',
       eventKind: 'assistant_text',
       text,

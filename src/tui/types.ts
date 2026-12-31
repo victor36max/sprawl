@@ -28,6 +28,14 @@ export type ViewportBreakpoint = 'wide' | 'medium' | 'narrow'
 
 export type HatchState = 'queued' | 'sleeping' | 'running' | 'leading' | 'conflict'
 
+export interface AgentLiveActivityView {
+  readonly phase: 'thinking' | 'tool'
+  readonly toolName?: string
+  readonly toolTarget?: string
+  readonly phaseStartedAtMs?: number
+  readonly runningSinceMs?: number
+}
+
 export interface AgentNodeView {
   readonly id: string
   readonly parentId: string | null
@@ -44,6 +52,7 @@ export interface AgentNodeView {
   readonly errorReason?: string
   readonly scopedChannelId?: string
   readonly scopedChannelName?: string
+  readonly liveActivity?: AgentLiveActivityView
 }
 
 export interface ChannelMessageView {
@@ -69,6 +78,7 @@ export interface StreamEntryView {
   readonly id: string
   readonly agentId: string
   readonly timestamp: string
+  readonly timestampMs?: number
   readonly kind: 'output' | 'tool' | 'error' | 'system'
   readonly text: string
   readonly eventKind?: StreamEventKind

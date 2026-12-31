@@ -9,8 +9,18 @@ import {
   visibleWidth,
   wrapTextWithAnsi,
 } from '@earendil-works/pi-tui'
+import {
+  findChannelWorkingAgent,
+  formatLiveElapsedSeconds,
+  renderChannelWorkingStatusLine,
+  resolveAgentLiveActivity,
+} from './exposure-cadence'
 import { ResultFooterStripComponent, ResultInspectorView } from './result-view'
-import { StreamHeaderStripComponent, StreamInspectorView } from './stream-view'
+import {
+  StreamActivityFooterComponent,
+  StreamHeaderStripComponent,
+  StreamInspectorView,
+} from './stream-view'
 import { type ExposureTheme, padLinesToMinRows } from './theme'
 import {
   type AgentNodeView,
@@ -454,6 +464,7 @@ export class ChannelHeaderStripComponent implements Component {
 export interface ChannelInspectorViewOptions {
   readonly includeHeader?: boolean
   readonly getMinRows?: () => number
+  readonly nowMs?: () => number
 }
 
 export class ChannelInspectorView implements Component {
@@ -462,8 +473,10 @@ export class ChannelInspectorView implements Component {
   private readonly theme: ExposureTheme
   private readonly includeHeader: boolean
   private readonly getMinRows: (() => number) | undefined
+  private readonly nowMs: () => number
   private cachedWidth: number | undefined
   private cachedMinRows: number | undefined
+  private cachedWorkingKey: string | undefined
   private cachedLines: readonly string[] | undefined
 
   constructor(
@@ -477,6 +490,7 @@ export class ChannelInspectorView implements Component {
     this.theme = theme
     this.includeHeader = options.includeHeader ?? true
     this.getMinRows = options.getMinRows
+    this.nowMs = options.nowMs ?? (() => Date.now())
   }
 
   setState(state: ExposureState, selectedAgent: AgentNodeView | undefined): void {
@@ -488,19 +502,49 @@ export class ChannelInspectorView implements Component {
     this.invalidate()
   }
 
+  private computeWorkingKey(now: number): string | undefined {
+    const workingAgent = findChannelWorkingAgent(this.state, this.selectedAgent)
+    if (workingAgent === undefined) {
+      return undefined
+    }
+    const activity = resolveAgentLiveActivity(workingAgent, this.state.streamEntries, now)
+    return `${workingAgent.id}:${workingAgent.harness}:${formatLiveElapsedSeconds(activity.workingElapsedMs)}`
+  }
+
+  refreshClock(): boolean {
+    const nextKey = this.computeWorkingKey(this.nowMs())
+    if (nextKey === this.cachedWorkingKey) {
+      return false
+    }
+    this.invalidate()
+    return true
+  }
+
   invalidate(): void {
     this.cachedWidth = undefined
     this.cachedMinRows = undefined
+    this.cachedWorkingKey = undefined
     this.cachedLines = undefined
   }
 
   render(width: number): readonly string[] {
     const safeWidth = Math.max(1, Math.floor(width))
     const minRows = Math.max(0, Math.floor(this.getMinRows?.() ?? 0))
+    const now = this.nowMs()
+    const workingAgent = findChannelWorkingAgent(this.state, this.selectedAgent)
+    const workingActivity =
+      workingAgent !== undefined
+        ? resolveAgentLiveActivity(workingAgent, this.state.streamEntries, now)
+        : undefined
+    const workingKey =
+      workingAgent !== undefined && workingActivity !== undefined
+        ? `${workingAgent.id}:${workingAgent.harness}:${formatLiveElapsedSeconds(workingActivity.workingElapsedMs)}`
+        : undefined
     if (
       this.cachedLines !== undefined &&
       this.cachedWidth === safeWidth &&
-      this.cachedMinRows === minRows
+      this.cachedMinRows === minRows &&
+      this.cachedWorkingKey === workingKey
     ) {
       return this.cachedLines
     }
@@ -562,10 +606,23 @@ export class ChannelInspectorView implements Component {
       }
     }
 
+    if (workingAgent !== undefined && workingActivity !== undefined) {
+      lines.push(
+        renderChannelWorkingStatusLine({
+          agent: workingAgent,
+          activity: workingActivity,
+          width: safeWidth,
+          theme,
+        }),
+      )
+      lines.push(theme.paintLine('', safeWidth, 'Z3'))
+    }
+
     padLinesToMinRows(lines, minRows, safeWidth, theme, 'Z3')
 
     this.cachedWidth = safeWidth
     this.cachedMinRows = minRows
+    this.cachedWorkingKey = workingKey
     this.cachedLines = lines
     return lines
   }
@@ -713,6 +770,7 @@ export class DeadEndsInspectorView implements Component {
 export interface InspectorPaneCallbacks {
   readonly onSelectPane: (pane: NarrowPane) => void
   readonly getMinBodyRows?: () => number
+  readonly nowMs?: () => number
 }
 
 export function createClickableTabBar(
@@ -737,6 +795,7 @@ export class InspectorPane {
   readonly mediumTabBar: InspectorTabBarComponent | undefined
   readonly channelHeader: ChannelHeaderStripComponent
   readonly streamHeader: StreamHeaderStripComponent
+  readonly streamActivityFooter: StreamActivityFooterComponent
   readonly channelView: ChannelInspectorView
   readonly findingsView: FindingsInspectorView
   readonly deadEndsView: DeadEndsInspectorView
@@ -772,18 +831,29 @@ export class InspectorPane {
     const clickableTabs = createClickableTabBar(this.tabBar, callbacks.onSelectPane)
     const getBodyRows = callbacks.getMinBodyRows
     const getSubRows = getBodyRows ? () => Math.max(0, getBodyRows() - 1) : undefined
+    const nowMs = callbacks.nowMs ?? (() => Date.now())
 
     this.channelHeader = new ChannelHeaderStripComponent(selectedAgent, theme)
     this.streamHeader = new StreamHeaderStripComponent(state, selectedAgent, theme)
+    this.streamActivityFooter = new StreamActivityFooterComponent(
+      state,
+      selectedAgent,
+      theme,
+      nowMs,
+    )
+    const getStreamSubRows = getBodyRows
+      ? () => Math.max(0, getBodyRows() - (this.streamActivityFooter.isVisible() ? 2 : 1))
+      : undefined
     this.channelView = new ChannelInspectorView(state, selectedAgent, theme, {
       includeHeader: false,
+      nowMs,
       ...(getSubRows !== undefined ? { getMinRows: getSubRows } : {}),
     })
     this.findingsView = new FindingsInspectorView(state, theme, getBodyRows)
     this.deadEndsView = new DeadEndsInspectorView(state, theme, getBodyRows)
     this.streamView = new StreamInspectorView(state, selectedAgent, theme, {
       includeHeader: false,
-      ...(getSubRows !== undefined ? { getMinRows: getSubRows } : {}),
+      ...(getStreamSubRows !== undefined ? { getMinRows: getStreamSubRows } : {}),
     })
     this.resultView = new ResultInspectorView(state, theme, getSubRows)
     this.resultFooter = new ResultFooterStripComponent(state, theme, mode)
@@ -830,6 +900,13 @@ export class InspectorPane {
     this.streamContainer = new VStack([
       { component: this.streamHeader, basis: 1, minSize: 1, maxSize: 1 },
       { component: this.streamScroll, basis: 0, grow: 1, minSize: 1 },
+      {
+        component: this.streamActivityFooter,
+        basis: 1,
+        minSize: 1,
+        maxSize: 1,
+        visible: () => this.streamActivityFooter.isVisible(),
+      },
     ])
     this.resultScroll = new ScrollView(this.resultView, {
       follow: 'none',
@@ -935,7 +1012,14 @@ export class InspectorPane {
     this.findingsView.invalidate()
     this.deadEndsView.invalidate()
     this.streamView.invalidate()
+    this.streamActivityFooter.invalidate()
     this.resultView.invalidate()
+  }
+
+  refreshLiveActivity(): boolean {
+    const streamChanged = this.streamActivityFooter.refreshClock()
+    const channelChanged = this.channelView.refreshClock()
+    return streamChanged || channelChanged
   }
 
   update(
@@ -946,14 +1030,19 @@ export class InspectorPane {
   ): void {
     this.activeTab = activeTab
     const showResultTab = hasResultTab(state)
+    const prevFooterVisible = this.streamActivityFooter.isVisible()
     this.tabBar.update(activeTab, unread, showResultTab)
     this.mediumTabBar?.update(activeTab, unread, showResultTab)
     this.channelHeader.setAgent(selectedAgent)
     this.streamHeader.setState(state, selectedAgent)
+    this.streamActivityFooter.setState(state, selectedAgent)
     this.channelView.setState(state, selectedAgent)
     this.findingsView.setState(state)
     this.deadEndsView.setState(state)
     this.streamView.setState(state, selectedAgent)
+    if (prevFooterVisible !== this.streamActivityFooter.isVisible()) {
+      this.streamView.invalidate()
+    }
     this.resultView.setState(state)
     this.resultFooter.setState(state)
   }

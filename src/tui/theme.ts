@@ -216,7 +216,7 @@ export interface ExposureTheme {
   style(text: string, fgToken?: ZoneToken, bgToken?: ZoneToken, attrs?: TextAttributes): string
   paintLine(content: string, width: number, bgToken?: ZoneToken, fgToken?: ZoneToken): string
   alignLeftRight(left: string, right: string, width: number, bgToken?: ZoneToken): string
-  hatch(state: HatchState, accentFiltration?: boolean): string
+  hatch(state: HatchState, accentFiltration?: boolean, glyphOverride?: string): string
   zoneSwatch(): string
   slotGauge(activeSlots: number, maxConcurrent: number): string
   filtrationPill(label: string): string
@@ -389,8 +389,8 @@ export function createExposureTheme(options: ExposureThemeOptions = {}): Exposur
     return paintLine(`${fittedLeft}${' '.repeat(gap)}${right}`, safeWidth, bgToken)
   }
 
-  const hatch = (state: HatchState, accentFiltration = false): string => {
-    const glyph = HATCH_GLYPHS[state]
+  const hatch = (state: HatchState, accentFiltration = false, glyphOverride?: string): string => {
+    const glyph = glyphOverride ?? HATCH_GLYPHS[state]
     if (isNoColor) {
       return glyph
     }
