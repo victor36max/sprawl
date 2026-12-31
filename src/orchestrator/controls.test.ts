@@ -21,6 +21,7 @@ import {
   markAgentBranchExhausted,
   notifyParentOfAgentFailure,
   notifyParentOfChildStall,
+  notifyParentOfSolutionProposal,
   pruneBranchManually,
   recordMessageWatchdogProgress,
   steerRun,
@@ -1006,5 +1007,85 @@ describe('orchestrator/controls', () => {
     expect(result.children.map((c) => c.profileName)).toEqual(['agy', 'agy'])
     expect(result.children[0]?.hypothesis).toContain('High-bandwidth memory')
     expect(store.getAgent(parent.id)?.status).toBe('sleeping')
+  })
+
+  it('suppresses duplicate parent solution notifications under open-ended leadFraming even when run.config omits leadFraming, and preserves notifications otherwise', async () => {
+    const store = SprawlStore.open(':memory:')
+    openStores.push(store)
+
+    const { run, channels } = store.createRun({
+      id: 'ctrl-lead-notify',
+      prompt: 'Open-ended lead-framing notification parity',
+      mode: 'non-repo',
+      rootPath: '/tmp/lead-notify',
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 8,
+      maxConcurrent: 2,
+      // Explicitly omit leadFraming in run.config to verify active a0 parity with evaluator
+      config: {},
+    })
+
+    const a0 = store.createAgent({
+      id: 'a0',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Frame and synthesize',
+      angle: 'Lead coordinator',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'sleeping',
+      workspacePath: '/tmp/lead-notify/a0',
+      scopedChannelId: channels.rootScoped.id,
+    })
+    const a1 = store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      parentId: a0.id,
+      depth: 1,
+      hypothesis: 'Track 1',
+      angle: 'Specialist 1',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'sleeping',
+      workspacePath: '/tmp/lead-notify/a1',
+      scopedChannelId: channels.rootScoped.id,
+    })
+    const a1Sub = store.createAgent({
+      id: 'a1.1',
+      runId: run.id,
+      parentId: a1.id,
+      depth: 2,
+      hypothesis: 'Sub-track 1.1',
+      angle: 'Deep specialist',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'running',
+      workspacePath: '/tmp/lead-notify/a1.1',
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    const router = new MessageRouter({ store, runId: run.id, onWakeAgent: () => {} })
+
+    // 1. Direct child a1 proposes while active a0 exists (run.config omits leadFraming) -> suppressed
+    const p1 = store.createProposal({ runId: run.id, agentId: a1.id, summary: 'Slice 1' })
+    notifyParentOfSolutionProposal(store, router, p1, true)
+    notifyParentOfSolutionProposal(store, router, p1)
+    expect(router.hasPendingDirectPrompts(a0.id)).toBe(false)
+
+    // 2. Depth-2 grandchild a1.1 proposes while active a0 exists -> suppressed (evaluator routes to #findings + a0)
+    const p2 = store.createProposal({ runId: run.id, agentId: a1Sub.id, summary: 'Deep slice' })
+    notifyParentOfSolutionProposal(store, router, p2, true)
+    expect(router.hasPendingDirectPrompts(a1.id)).toBe(false)
+
+    // 3. When configLeadFraming is explicitly false (and run.config does not enable it), normal notification runs
+    notifyParentOfSolutionProposal(store, router, p1, false)
+    expect(router.hasPendingDirectPrompts(a0.id)).toBe(true)
+    router.drainWakeDigest(a0.id)
+
+    // 4. When a0 fails (terminal), depth-2 grandchild notifies its sleeping parent a1 normally
+    store.transitionAgentStatus(a0.id, 'failed')
+    notifyParentOfSolutionProposal(store, router, p2, true)
+    expect(router.hasPendingDirectPrompts(a1.id)).toBe(true)
   })
 })

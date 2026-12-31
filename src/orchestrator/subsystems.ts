@@ -255,7 +255,7 @@ export function createOrchestratorSubsystems(
           timestamp: nowIso(clock),
           proposal: event.proposal,
         })
-        notifyParentOfSolutionProposal(store, router, event.proposal)
+        notifyParentOfSolutionProposal(store, router, event.proposal, config.leadFraming)
         evaluator.triggerEvaluation(event.proposal)
       },
     },

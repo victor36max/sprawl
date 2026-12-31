@@ -1,4 +1,4 @@
-import { stripTerminalSequences, visibleWidth } from '@earendil-works/pi-tui'
+import { colorToRgb, stripTerminalSequences, visibleWidth } from '@earendil-works/pi-tui'
 import { describe, expect, it } from 'vitest'
 import { ResultFooterStripComponent, ResultInspectorView } from './result-view'
 import { createExposureTheme } from './theme'
@@ -177,7 +177,48 @@ describe('ResultInspectorView & ResultFooterStripComponent', () => {
     expect(darkPlain).toContain('RESULT · FAILED')
     expect(darkPlain).toContain('Exhausted agent cap')
     expect(darkPlain).toContain('42.5 (max)')
+    expect(darkPlain).toContain('SCORE RECORDED')
+    expect(darkPlain).not.toContain('VERIFIED')
     expect(darkPlain).toContain('sprawl resume run-failed')
+
+    // DESIGN.md Filtration-Only Accent Rule: failed outcomes must emit zero FILTRATION accent
+    const darkFiltration = colorToRgb(theme.colors.FILTRATION)
+    const darkFiltrationRgb = `${String(darkFiltration.r)};${String(darkFiltration.g)};${String(darkFiltration.b)}`
+    expect(darkLines.join('\n')).not.toContain(darkFiltrationRgb)
+
+    // Live failed state (readOnly: false) also strips FILTRATION from score/header/chrome
+    const liveFailedView = new ResultInspectorView(
+      makeCompletedState({
+        status: 'failed',
+        readOnly: false,
+        stopDelta: '+12.0%',
+        completion: {
+          outcome: 'failed',
+          verifierScore: 42.5,
+          verifierDirection: 'max',
+          resumeCommand: 'sprawl resume run-failed-live',
+          message: 'Exhausted agent cap before reaching target score',
+        },
+      }),
+      theme,
+    )
+    const liveFailedLines = liveFailedView.render(90)
+    expect(liveFailedLines.join('\n')).not.toContain(darkFiltrationRgb)
+    expect(liveFailedLines.map(stripTerminalSequences).join('\n')).not.toContain('VERIFIED')
+
+    // Read-only inspect of a completed run strips FILTRATION from banner, stopDelta, winnerProposalId, and sheets
+    const readOnlyCompletedState = makeCompletedState({ readOnly: true })
+    const roCompletedView = new ResultInspectorView(readOnlyCompletedState, theme)
+    const roCompletedFooter = new ResultFooterStripComponent(readOnlyCompletedState, theme)
+    expect(roCompletedView.render(90).join('\n')).not.toContain(darkFiltrationRgb)
+    expect(roCompletedFooter.render(90).join('\n')).not.toContain(darkFiltrationRgb)
+
+    // Live completed run keeps passive RESULT · COMPLETE banner neutral while accentuating breakthrough delta/sheet
+    const liveCompletedView = new ResultInspectorView(
+      makeCompletedState({ stopDelta: undefined }),
+      theme,
+    )
+    expect(liveCompletedView.render(90)[0]).not.toContain(darkFiltrationRgb)
 
     theme.setAppearance('light')
     view.invalidate()
@@ -185,6 +226,9 @@ describe('ResultInspectorView & ResultFooterStripComponent', () => {
     const lightLines = view.render(90)
     expect(lightLines).not.toBe(darkLines)
     expect(lightLines.join('\n')).not.toBe(darkLines.join('\n'))
+    const lightFiltration = colorToRgb(theme.colors.FILTRATION)
+    const lightFiltrationRgb = `${String(lightFiltration.r)};${String(lightFiltration.g)};${String(lightFiltration.b)}`
+    expect(lightLines.join('\n')).not.toContain(lightFiltrationRgb)
 
     const roFooter = stripTerminalSequences(footer.render(90)[0] ?? '')
     expect(roFooter).toContain('READ-ONLY')

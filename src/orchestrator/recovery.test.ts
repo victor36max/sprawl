@@ -2,7 +2,13 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import type { CliDriver, HarnessKind } from '@/adapters/driver'
+import {
+  AsyncEventQueue,
+  type AgentSessionHandle,
+  type AgentTurnEvent,
+  type CliDriver,
+  type HarnessKind,
+} from '@/adapters/driver'
 import type { ResolvedRunConfig } from '@/config/loader'
 import { ProposalEvaluator } from '@/orchestrator/evaluator'
 import { ProfileHealthTracker } from '@/orchestrator/profile-health'
@@ -34,6 +40,40 @@ function makeTempDir(prefix: string): string {
 function trackEvaluator(evaluator: ProposalEvaluator): ProposalEvaluator {
   activeEvaluators.push(evaluator)
   return evaluator
+}
+
+function makeCountingCriticDriver(kind: HarnessKind, onCall: () => void): CliDriver {
+  return {
+    kind,
+    async checkAvailable() {
+      return { available: true }
+    },
+    async start(): Promise<AgentSessionHandle> {
+      onCall()
+      const q = new AsyncEventQueue<AgentTurnEvent>()
+      q.push({
+        type: 'text',
+        text: JSON.stringify({
+          verdict: 'approved',
+          critique: 'Approved by critic',
+          issues: [],
+          strengths: ['Complete'],
+          confidence: 0.95,
+        }),
+      })
+      q.push({ type: 'turn_complete' })
+      q.close()
+      return {
+        pid: undefined,
+        sessionId: undefined,
+        async sendTurn() {},
+        events: () => q,
+        async stop() {
+          q.close()
+        },
+      }
+    },
+  }
 }
 
 const CONFIG: ResolvedRunConfig = {
@@ -1729,5 +1769,219 @@ describe('orchestrator/recovery', () => {
     expect(wd.isUnexpandedLeadCoordinator(store2.getAgent('a0')!)).toBe(false)
     expect(store2.getAgentChildren('a0').map((c) => c.id)).toEqual(['a1', 'a2'])
     expect(store2.getAgentChildren('a0').every((c) => c.scopedChannelId === rootChan.id)).toBe(true)
+  })
+
+  it('skips re-evaluating child_proposal_routed_to_lead and lead_synthesis_deferred proposals across SQLite WAL crash and resume without spurious Human Gates', async () => {
+    const root = makeTempDir('sprawl-rec-lead-wal-idempotency-')
+    const detection = await detectWorkspace(root)
+    const wm1 = createWorkspaceManager({ runId: 'rec-lead-idem', detection })
+    await wm1.init()
+    const dbPath = join(wm1.directories.runDir, 'state.db')
+
+    const leadConfig: ResolvedRunConfig = {
+      ...CONFIG,
+      branchFactor: 2,
+      leadFraming: true,
+      maxDepth: 2,
+      maxAgents: 8,
+      maxConcurrent: 3,
+    }
+
+    let phase1CriticCalls = 0
+
+    // Phase 1: Live lead-framing run routes a1 child proposal to a0 and defers early a0 synthesis -> crash
+    const store1 = SprawlStore.open(dbPath)
+    const run1 = initializeNewRunRecord({
+      store: store1,
+      workspaceManager: wm1,
+      config: leadConfig,
+      prompt: 'Synthesize multi-track findings across WAL crash and resume',
+      runId: 'rec-lead-idem',
+    })
+    await bootstrapRootCohort({
+      store: store1,
+      workspaceManager: wm1,
+      config: leadConfig,
+      run: run1,
+      emit: () => {},
+      scheduleLaunch: () => {},
+    })
+    store1.transitionAgentStatus('a0', 'running')
+    store1.transitionAgentStatus('a0', 'sleeping')
+    const rootChan = store1.getChannelByName(run1.id, '#root')!
+    const findingsChan = store1.getChannelByName(run1.id, '#findings')!
+    store1.setChannelOwner(rootChan.id, 'a0')
+
+    const [ws1, ws2] = await wm1.createChildWorkspaces('a0', ['a1', 'a2'])
+    store1.createAgent({
+      id: 'a1',
+      runId: run1.id,
+      parentId: 'a0',
+      depth: 1,
+      role: 'worker',
+      hypothesis: 'Track 1 empirical metrics',
+      angle: 'Empirical',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'running',
+      workspacePath: ws1!.path,
+      scopedChannelId: rootChan.id,
+    })
+    store1.createAgent({
+      id: 'a2',
+      runId: run1.id,
+      parentId: 'a0',
+      depth: 1,
+      role: 'worker',
+      hypothesis: 'Track 2 failure modes',
+      angle: 'Adversarial',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'running',
+      workspacePath: ws2!.path,
+      scopedChannelId: rootChan.id,
+    })
+
+    const sem1 = new ConcurrencySemaphore(3)
+    const router1 = new MessageRouter({ store: store1, runId: run1.id, onWakeAgent: () => {} })
+    const wd1 = new SwarmWatchdog({ store: store1, runId: run1.id, startedAtMs: 0 })
+    const eval1 = new ProposalEvaluator({
+      runId: run1.id,
+      store: store1,
+      workspaceManager: wm1,
+      drivers: new Map<HarnessKind, CliDriver>([
+        ['agy', makeCountingCriticDriver('agy', () => (phase1CriticCalls += 1))],
+        ['pi', makeCountingCriticDriver('pi', () => (phase1CriticCalls += 1))],
+      ]),
+      config: leadConfig,
+      semaphore: sem1,
+      router: router1,
+      watchdog: wd1,
+      signal: new AbortController().signal,
+      autoApproveHumanGate: false,
+      callbacks: {
+        emit: () => {},
+        isRunActive: () => true,
+        onScheduleWake: () => {},
+        onRequestQuiescenceCheck: () => {},
+        onImmediateWinner: async () => {},
+      },
+    })
+
+    const childProp = store1.createProposal({
+      id: 'prop-child-routed',
+      runId: run1.id,
+      agentId: 'a1',
+      summary: 'Sub-slice 1 empirical findings',
+    })
+    eval1.triggerEvaluation(childProp)
+    await eval1.waitForAll()
+
+    const deferredLeadProp = store1.createProposal({
+      id: 'prop-lead-deferred',
+      runId: run1.id,
+      agentId: 'a0',
+      summary: 'Premature synthesis before track 2 reported.',
+    })
+    eval1.triggerEvaluation(deferredLeadProp)
+    await eval1.waitForAll()
+
+    expect(phase1CriticCalls).toBe(0)
+    expect(eval1.getPendingHumanGate()).toBeNull()
+    expect(store1.listEvents(run1.id, { kind: 'child_proposal_routed_to_lead' })).toHaveLength(1)
+    expect(store1.listEvents(run1.id, { kind: 'lead_synthesis_deferred' })).toHaveLength(1)
+    expect(store1.listChannelMessages(run1.id, findingsChan.id)).toHaveLength(1)
+    // Both proposals remain criticVerdict === null in SQLite when process crashes
+    expect(store1.getProposal(childProp.id)?.criticVerdict).toBeNull()
+    expect(store1.getProposal(deferredLeadProp.id)?.criticVerdict).toBeNull()
+    store1.close()
+
+    // Phase 2: Reopen WAL database in fresh process and run full resume recovery
+    const wm2 = createWorkspaceManager({ runId: 'rec-lead-idem', detection })
+    await wm2.init()
+    const store2 = SprawlStore.open(dbPath)
+    openStores.push(store2)
+
+    const { run: resumedRun } = initializeResumedRunRecord({
+      store: store2,
+      workspaceManager: wm2,
+      config: leadConfig,
+      runId: 'rec-lead-idem',
+    })
+
+    let phase2CriticCalls = 0
+    const sem2 = new ConcurrencySemaphore(3)
+    const router2 = new MessageRouter({
+      store: store2,
+      runId: resumedRun.id,
+      onWakeAgent: () => {},
+    })
+    const wd2 = new SwarmWatchdog({ store: store2, runId: resumedRun.id, startedAtMs: 0 })
+    const eval2 = trackEvaluator(
+      new ProposalEvaluator({
+        runId: resumedRun.id,
+        store: store2,
+        workspaceManager: wm2,
+        drivers: new Map<HarnessKind, CliDriver>([
+          ['agy', makeCountingCriticDriver('agy', () => (phase2CriticCalls += 1))],
+          ['pi', makeCountingCriticDriver('pi', () => (phase2CriticCalls += 1))],
+        ]),
+        config: leadConfig,
+        semaphore: sem2,
+        router: router2,
+        watchdog: wd2,
+        signal: new AbortController().signal,
+        autoApproveHumanGate: false,
+        callbacks: {
+          emit: () => {},
+          isRunActive: () => true,
+          onScheduleWake: () => {},
+          onRequestQuiescenceCheck: () => {},
+          onImmediateWinner: async () => {},
+        },
+      }),
+    )
+
+    await recoverResumedRunState({
+      store: store2,
+      workspaceManager: wm2,
+      config: leadConfig,
+      run: resumedRun,
+      router: router2,
+      evaluator: eval2,
+      autoApproveHumanGate: false,
+      emit: () => {},
+      scheduleLaunch: () => {},
+      scheduleWake: () => {},
+    })
+    await eval2.waitForAll()
+
+    // Persisted routed/deferred proposals are marked evaluated and NOT re-evaluated or gated on resume
+    expect(eval2.hasEvaluated(childProp.id)).toBe(true)
+    expect(eval2.hasEvaluated(deferredLeadProp.id)).toBe(true)
+    expect(phase2CriticCalls).toBe(0)
+    expect(eval2.getPendingHumanGate()).toBeNull()
+    expect(store2.getRun(resumedRun.id)?.status).toBe('running')
+    expect(
+      store2.listEvents(resumedRun.id, { kind: 'child_proposal_routed_to_lead' }),
+    ).toHaveLength(1)
+    expect(store2.listEvents(resumedRun.id, { kind: 'lead_synthesis_deferred' })).toHaveLength(1)
+    expect(store2.listChannelMessages(resumedRun.id, findingsChan.id)).toHaveLength(1)
+
+    // Subsequent valid final synthesis from a0 after a2 settles DOES evaluate and open the Human Gate cleanly
+    store2.transitionAgentStatus('a2', 'running')
+    store2.transitionAgentStatus('a2', 'completed')
+    const finalLeadProp = store2.createProposal({
+      id: 'prop-lead-final-after-resume',
+      runId: resumedRun.id,
+      agentId: 'a0',
+      summary: 'Final complete synthesis integrating tracks a1 and a2 after resume.',
+    })
+    eval2.triggerEvaluation(finalLeadProp)
+    await eval2.waitForAll()
+
+    expect(phase2CriticCalls).toBe(1)
+    expect(eval2.getPendingHumanGate()?.proposal.id).toBe(finalLeadProp.id)
+    expect(eval2.getPendingHumanGate()?.agent.id).toBe('a0')
   })
 })

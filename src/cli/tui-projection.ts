@@ -21,7 +21,7 @@ import {
   type ScorePointView,
   type StreamEntryView,
 } from '@/tui/index'
-import { REPORT_FILENAME } from '@/workspace/index'
+import { REPORT_FILENAME, WINNER_PATCH_FILENAME } from '@/workspace/index'
 
 export function formatElapsedLabel(elapsedMs: number): string {
   const totalSeconds = Math.max(0, Math.floor(elapsedMs / 1_000))
@@ -306,7 +306,7 @@ function buildInspectCompletionSummary(params: {
   const reportPath =
     persistedReportPath ?? (existsSync(candidateReportPath) ? candidateReportPath : undefined)
 
-  const patchPath = runDir.resultFilePath('solution.patch')
+  const patchPath = runDir.resultFilePath(WINNER_PATCH_FILENAME)
   const inferredPromotionTarget =
     persistedPromotionTarget ??
     (existsSync(patchPath)

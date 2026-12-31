@@ -487,13 +487,13 @@ export class BottomActionRailComponent implements Component {
         verb('a', acceptLabel, acceptEnabled),
         verb('c', 'Cfg', configEnabled),
       ].join(' ')
-      const nav = theme.style('0-4', 'Z10', undefined, { bold: true })
+      const nav = theme.style(narrowPaneRange, 'Z10', undefined, { bold: true })
       left = ` ${nav} ${narrowVerbs}`
       right = shortPauseRight
     } else if (breakpoint === 'medium') {
       const nav = [
         `${theme.style('j/k', 'Z10', undefined, { bold: true })} ${theme.style('Sel', 'Z8')}`,
-        `${theme.style('1-4', 'Z10', undefined, { bold: true })} ${theme.style('Tab', 'Z8')}`,
+        `${theme.style(tabRange, 'Z10', undefined, { bold: true })} ${theme.style('Tab', 'Z8')}`,
       ].join(sep)
       const fullMediumLeft = ` ${nav}${sep}${verbs}`
       if (visibleWidth(fullMediumLeft) + 1 + visibleWidth(idPauseRight) <= safeWidth) {
@@ -503,14 +503,14 @@ export class BottomActionRailComponent implements Component {
         left = fullMediumLeft
         right = shortPauseRight
       } else {
-        const compactNav = `${theme.style('j/k', 'Z10', undefined, { bold: true })}${theme.style('·', 'Z6')}${theme.style('1-4', 'Z10', undefined, { bold: true })}`
+        const compactNav = `${theme.style('j/k', 'Z10', undefined, { bold: true })}${theme.style('·', 'Z6')}${theme.style(tabRange, 'Z10', undefined, { bold: true })}`
         left = ` ${compactNav}  ${verbList.join('  ')}`
         right = shortPauseRight
       }
     } else {
       const nav = [
         `${theme.style('j/k', 'Z10', undefined, { bold: true })} ${theme.style('Select', 'Z8')}`,
-        `${theme.style('1-4', 'Z10', undefined, { bold: true })} ${theme.style('Tab', 'Z8')}`,
+        `${theme.style(tabRange, 'Z10', undefined, { bold: true })} ${theme.style('Tab', 'Z8')}`,
         `${theme.style('^⇧F', 'Z10', undefined, { bold: true })} ${theme.style('Search', 'Z8')}`,
       ].join(sep)
       left = ` ${nav}${sep}${verbs}`

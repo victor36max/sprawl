@@ -5,6 +5,7 @@ import type { SpawnChildSpec } from '@/mcp/types'
 import {
   isLeadCoordinatorAgent,
   LEAD_COORDINATOR_AGENT_ID,
+  TERMINAL_AGENT_STATUSES,
   type AgentRecord,
   type ChannelRecord,
   type MessageRecord,
@@ -251,6 +252,28 @@ export const LEAD_COORDINATOR_HYPOTHESIS =
 export const LEAD_COORDINATOR_ANGLE =
   'Root framing coordinator: inspect workspace, post framing to #root, and spawn tailored tracks'
 
+export function isOpenEndedLeadFramingActive(
+  run: Pick<RunRecord, 'id' | 'verifyCmd' | 'config'>,
+  leadAgent: Pick<AgentRecord, 'id' | 'runId' | 'parentId' | 'depth' | 'role' | 'status'> | null,
+  configLeadFraming?: boolean,
+): boolean {
+  if (run.verifyCmd !== null) {
+    return false
+  }
+  if (run.config['leadFraming'] === false) {
+    return false
+  }
+  if (configLeadFraming === false && run.config['leadFraming'] !== true) {
+    return false
+  }
+  return (
+    leadAgent !== null &&
+    leadAgent.runId === run.id &&
+    isLeadCoordinatorAgent(leadAgent) &&
+    !TERMINAL_AGENT_STATUSES.has(leadAgent.status)
+  )
+}
+
 function isChildUnderLeadCoordinator(
   run: Pick<RunRecord, 'config'>,
   agent: Pick<AgentRecord, 'id' | 'parentId' | 'depth'>,
@@ -290,6 +313,13 @@ export function buildWorkerSystemPrompt(params: {
       : `Open-ended mode: every \`propose_solution\` is audited by an independent Adversarial Critic before advancing to human review. Back up claims with concrete evidence, tests, or artifacts.`
 
   if (isLeadCoordinatorAgent(agent)) {
+    const openEndedSynthesisLines =
+      run.verifyCmd === null
+        ? [
+            '- **Final Synthesis Ownership:** You own final synthesis and calling `propose_solution` for the complete run answer. Specialist children deliver their verified findings to `#findings` for you to integrate rather than ending the run on a narrow sub-slice.',
+            '- **Synthesis Readiness:** Only submit your final synthesized `propose_solution` once all active child tracks have reported their findings or settled (`completed` / `failed` / `pruned`), or explicitly note any still-running child tracks and why their pending work is not required.',
+          ]
+        : []
     return [
       `You are root framing coordinator \`${agent.id}\` (profile: \`${agent.profileName}\`, depth 0/${String(run.maxDepth)}) inside a recursive **sprawl** swarm (run \`${run.id}\`).`,
       '',
@@ -298,8 +328,7 @@ export function buildWorkerSystemPrompt(params: {
       '- **Dynamic Fan-Out:** You choose how many children genuinely fit the problem decomposition (`1` up to `min(maxBranch, remainingBudget)`). Never invent filler branches.',
       '- **Do Not Solve Solo:** Do not spend multiple turns trying to solve a hard problem alone—fan out specialist workers quickly unless the problem is genuinely trivial and immediately solvable via `propose_solution`.',
       '- **Phase 2 (Sleep & Coordinate):** Calling `spawn_children` transitions you immediately to `sleeping` while your workers collaborate peer-to-peer on `#root`, `#findings`, and `#dead-ends`. You wake automatically on `#findings`, child questions/stalls, or child deliverables to steer (`post_message` to `"children"`/`"scoped"`), prune dead-end root branches (`prune_branch`), or synthesize the strongest combined proposal (`propose_solution`).',
-      '- **Final Synthesis Ownership:** You own final synthesis and calling `propose_solution` for the complete run answer. Specialist children deliver their verified findings to `#findings` for you to integrate rather than ending the run on a narrow sub-slice.',
-      '- **Synthesis Readiness:** Only submit your final synthesized `propose_solution` once all active child tracks have reported their findings or settled (`completed` / `failed` / `pruned`), or explicitly note any still-running child tracks and why their pending work is not required.',
+      ...openEndedSynthesisLines,
       '',
       '## Environment & Isolation',
       modeGuidance,

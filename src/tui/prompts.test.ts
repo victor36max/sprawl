@@ -433,6 +433,24 @@ describe('Docked prompts and Bottom Action Rail', () => {
           expect(line).toContain(filtrationF)
         }
       }
+
+      // Live/fallthrough branch also advertises 0-5 / 1-5 when hasResultTab(state) is true
+      const runningWithCompletion = makeState({
+        status: 'running',
+        completion: {
+          outcome: 'completed',
+          winnerSummary: 'Previous accepted result',
+          resumeCommand: 'sprawl resume 8f3a',
+        },
+      })
+      const liveResultRail = new BottomActionRailComponent(
+        runningWithCompletion,
+        runningWithCompletion.agents[0],
+        theme,
+      )
+      expect(stripTerminalSequences(liveResultRail.render(60)[0] ?? '')).toContain('0-5')
+      expect(stripTerminalSequences(liveResultRail.render(90)[0] ?? '')).toContain('1-5')
+      expect(stripTerminalSequences(liveResultRail.render(140)[0] ?? '')).toContain('1-5')
     }
   })
 })

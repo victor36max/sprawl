@@ -1586,6 +1586,30 @@ describe('ProposalEvaluator', () => {
       expect(deferredDigest.message).toContain('`a2` (running)')
     }
 
+    // 2b. Unrelated domain prose mentioning "in-progress" must NOT bypass synthesis deferral
+    const unrelatedInProgressProp = store.createProposal({
+      id: 'prop-lead-unrelated-in-progress',
+      runId: run.id,
+      agentId: a0.id,
+      summary:
+        'Graceful shutdown drains in-progress HTTP requests before closing listeners and waits for active connections.',
+    })
+    evaluator.triggerEvaluation(unrelatedInProgressProp)
+    await evaluator.waitForAll()
+
+    expect(evaluator.getPendingHumanGate()).toBeNull()
+    expect(criticInvocations).toBe(0)
+    expect(
+      store
+        .listEvents(run.id, { kind: 'lead_synthesis_deferred' })
+        .some((ev) => ev.payload['proposalId'] === unrelatedInProgressProp.id),
+    ).toBe(true)
+    const deferredUnrelatedDigest = router.drainWakeDigest('a0')
+    expect(deferredUnrelatedDigest.action).toBe('send_turn')
+    if (deferredUnrelatedDigest.action === 'send_turn') {
+      expect(deferredUnrelatedDigest.message).toContain('deferred')
+    }
+
     // 3. a0 explicitly notes still-running track a2 -> passes through to Critic & opens Human Gate for a0
     const notedLeadProp = store.createProposal({
       id: 'prop-lead-noted',

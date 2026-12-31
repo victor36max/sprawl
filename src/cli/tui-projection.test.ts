@@ -12,6 +12,7 @@ import {
   readAgentStreamEntries,
 } from '@/cli/tui-projection'
 import { resolveRunDirectory, SprawlStore } from '@/store/index'
+import { WINNER_PATCH_FILENAME } from '@/workspace/index'
 
 const tempDirs: string[] = []
 
@@ -451,6 +452,72 @@ describe('cli/tui-projection', () => {
           files: ['src/a.ts', 'src/b.ts'],
         },
       })
+    } finally {
+      store.close()
+    }
+  })
+
+  it('infers winner.patch promotion target on read-only inspect when run_finished omits promotionTarget', () => {
+    const root = makeTempDir('sprawl-proj-patch-fallback-')
+    const runDir = resolveRunDirectory('run-proj-patch', { cwd: root, homeDir: root })
+    const store = SprawlStore.openForRunDir(runDir, {
+      clock: () => new Date('2026-12-31T05:00:00.000Z'),
+    })
+
+    try {
+      const { run, channels } = store.createRun({
+        id: 'run-proj-patch',
+        prompt: 'Promote via squash patch without persisted promotionTarget',
+        mode: 'repo',
+        workspaceMode: 'worktree',
+        rootPath: root,
+        branchFactor: 2,
+        maxDepth: 2,
+        maxAgents: 6,
+        maxConcurrent: 2,
+      })
+
+      const a0 = store.createAgent({
+        id: 'a0',
+        runId: run.id,
+        depth: 0,
+        hypothesis: 'Root synthesis lead',
+        angle: 'Synthesis',
+        profileName: 'claude-lead',
+        harness: 'claude',
+        status: 'completed',
+        workspacePath: root,
+        scopedChannelId: channels.rootScoped.id,
+      })
+
+      const winner = store.createProposal({
+        id: 'prop-patch-win',
+        runId: run.id,
+        agentId: a0.id,
+        summary: 'Final patch solution.',
+      })
+      store.setRunWinnerProposal(run.id, winner.id)
+      store.updateRunStatus(run.id, 'completed')
+      store.appendEvent({
+        runId: run.id,
+        agentId: a0.id,
+        kind: 'run_finished',
+        payload: {
+          outcome: 'accepted',
+          stopReason: 'Human accepted proposal prop-patch-win',
+          winnerProposalId: winner.id,
+        },
+      })
+
+      // Without winner.patch on disk, worktree repo runs fall back to branch sprawl/<run-id>
+      const branchState = buildReadOnlyInspectState(store, runDir, store.getRun(run.id)!)
+      expect(branchState.completion?.promotionTarget).toBe('branch sprawl/run-proj-patch')
+
+      // Once winner.patch exists in result/, inspect infers the patch path instead of branch
+      const expectedPatchPath = runDir.resultFilePath(WINNER_PATCH_FILENAME)
+      writeFileSync(expectedPatchPath, 'diff --git a/a.ts b/a.ts\n', 'utf8')
+      const patchState = buildReadOnlyInspectState(store, runDir, store.getRun(run.id)!)
+      expect(patchState.completion?.promotionTarget).toBe(`patch ${expectedPatchPath}`)
     } finally {
       store.close()
     }

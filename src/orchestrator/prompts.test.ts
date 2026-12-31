@@ -367,6 +367,9 @@ describe('orchestrator/prompts', () => {
     expect(sysPrompt).toContain('Frame & Fan-Out Root Coordinator')
     expect(sysPrompt).toContain('1 to 3')
     expect(sysPrompt).toContain('prune_branch')
+    // Objective verifier runs (verifyCmd !== null) must not claim open-ended Final Synthesis Ownership
+    expect(sysPrompt).not.toContain('Final Synthesis Ownership')
+    expect(sysPrompt).not.toContain('Synthesis Readiness')
 
     const initPrompt = buildWorkerInitialPrompt({
       run: SAMPLE_RUN,

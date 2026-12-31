@@ -9,6 +9,7 @@ import {
   visibleWidth,
   wrapTextWithAnsi,
 } from '@earendil-works/pi-tui'
+import { WINNER_PATCH_FILENAME } from '@/workspace/index'
 import type { ExposureTheme } from './theme'
 import {
   type HumanGateProposalView,
@@ -372,7 +373,7 @@ export class HumanGateOverlayComponent implements Component {
       const modeDesc =
         this.promotionMode === 'branch'
           ? `Branch (sprawl/${this.runId})`
-          : `Squash patch (.sprawl/runs/${this.runId}/result/solution.patch)`
+          : `Squash patch (.sprawl/runs/${this.runId}/result/${WINNER_PATCH_FILENAME})`
       bodyLines.push(
         frameRow(
           `${theme.style('PROMOTION', 'Z8')} · ${theme.style(modeDesc, 'Z10', undefined, { bold: true })}  ${theme.style('[b] Toggle', 'Z8')}`,

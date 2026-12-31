@@ -50,6 +50,9 @@ describe('HumanGateOverlayComponent', () => {
     // Toggle promotion mode to patch and accept
     repoOverlay.handleInput('b')
     expect(repoOverlay.getPromotionMode()).toBe('patch')
+    expect(repoOverlay.render(96).map(stripTerminalSequences).join('\n')).toContain(
+      'Squash patch (.sprawl/runs/8f3a/result/winner.patch)',
+    )
     repoOverlay.handleInput('a')
     repoOverlay.handleInput('s')
     repoOverlay.handleInput('e')

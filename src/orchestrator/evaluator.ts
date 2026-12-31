@@ -5,6 +5,7 @@ import { collectChannelMessagesByName } from '@/orchestrator/finalizer'
 import {
   formatChildDeliverableForLeadPrompt,
   formatLeadSynthesisDeferredPrompt,
+  isOpenEndedLeadFramingActive,
   type ChildTrackStatusSummary,
 } from '@/orchestrator/prompts'
 import type { ProfileHealthTracker } from '@/orchestrator/profile-health'
@@ -700,27 +701,9 @@ export class ProposalEvaluator {
     }
   }
 
-  private isLeadFramingActiveForRun(run: RunRecord): boolean {
-    if (run.verifyCmd !== null) {
-      return false
-    }
-    if (run.config['leadFraming'] === false) {
-      return false
-    }
-    return this.config.leadFraming || run.config['leadFraming'] === true
-  }
-
   private resolveActiveLeadCoordinator(run: RunRecord): AgentRecord | null {
-    if (!this.isLeadFramingActiveForRun(run)) {
-      return null
-    }
     const lead = this.store.getAgent(LEAD_COORDINATOR_AGENT_ID)
-    if (
-      lead === null ||
-      lead.runId !== run.id ||
-      !isLeadCoordinatorAgent(lead) ||
-      TERMINAL_AGENT_STATUSES.has(lead.status)
-    ) {
+    if (!isOpenEndedLeadFramingActive(run, lead, this.config.leadFraming)) {
       return null
     }
     return lead
@@ -789,7 +772,7 @@ export class ProposalEvaluator {
   ): boolean {
     const normalized = summary.toLowerCase()
     const explicitRunningPhrase =
-      /\b(?:still[\s-]+(?:running|active|in[\s-]+progress)|in[\s-]+progress|pending\s+track|remaining\s+track|active\s+track|early\s+synthesis|without\s+waiting|unreported\s+track|not\s+yet\s+reported)\b/i
+      /\b(?:(?:child(?:ren)?|tracks?|branch(?:es)?|agents?|specialists?)\s+(?:are\s+|is\s+)?(?:still[\s-]+(?:running|active|in[\s-]+progress)|in[\s-]+progress|pending|unreported|not\s+yet\s+reported)|(?:still[\s-]+(?:running|active|in[\s-]+progress)|in[\s-]+progress|pending|remaining|active|unreported)\s+(?:child(?:ren)?\s+)?(?:tracks?|branch(?:es)?|agents?|specialists?)|early\s+synthesis|without\s+waiting\s+for\s+(?:the\s+)?(?:remaining|active|pending|other|child(?:ren)?|tracks?|branch(?:es)?|agents?))\b/i
     if (explicitRunningPhrase.test(normalized)) {
       return true
     }
