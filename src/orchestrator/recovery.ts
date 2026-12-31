@@ -127,6 +127,9 @@ export function initializeResumedRunRecord(params: {
           : null,
       config: {
         ...params.config,
+        ...(Object.hasOwn(existing.config, 'activeFollowUp')
+          ? { activeFollowUp: existing.config['activeFollowUp'] }
+          : {}),
         ...(params.config.maxTimeMs === undefined &&
         Object.hasOwn(existing.config, 'maxTimeMs') &&
         existing.config['maxTimeMs'] === null
@@ -644,7 +647,7 @@ export function applyBranchCompletedEffects(params: ApplyBranchCompletedEffectsP
     summary,
   })
   if (parentAgentId !== null) {
-    watchdog.refreshParentWaitClock(parentAgentId)
+    watchdog.recordCoordinatorProgress(parentAgentId)
     if (parentAgentId !== callerAgentId) {
       const parent = store.getAgent(parentAgentId)
       if (parent !== null) {
@@ -853,7 +856,7 @@ export async function reconcileStoreEvents(params: ReconcileStoreEventsParams): 
       if (prunedIds.length > 0) {
         await terminatePruned(prunedIds, reason)
         if (parentAgentId !== null) {
-          watchdog.refreshParentWaitClock(parentAgentId)
+          watchdog.recordCoordinatorProgress(parentAgentId)
         }
         emit?.({
           type: 'branch_pruned',

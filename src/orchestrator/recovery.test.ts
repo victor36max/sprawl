@@ -5,12 +5,17 @@ import { afterEach, describe, expect, it } from 'vitest'
 import {
   AsyncEventQueue,
   type AgentSessionHandle,
+  type AgentStartOptions,
   type AgentTurnEvent,
   type CliDriver,
   type HarnessKind,
 } from '@/adapters/driver'
 import type { ResolvedRunConfig } from '@/config/loader'
 import { ProposalEvaluator } from '@/orchestrator/evaluator'
+import {
+  activateFollowUpLeadAndDeliver,
+  initializeFollowUpRunRecord,
+} from '@/orchestrator/follow-up'
 import { ProfileHealthTracker } from '@/orchestrator/profile-health'
 import {
   bootstrapRootCohort,
@@ -41,6 +46,46 @@ function makeTempDir(prefix: string): string {
 function trackEvaluator(evaluator: ProposalEvaluator): ProposalEvaluator {
   activeEvaluators.push(evaluator)
   return evaluator
+}
+
+function makeCapturingCriticDriver(
+  kind: HarnessKind,
+  captured: Array<{ readonly systemPrompt: string; readonly initialPrompt: string }>,
+): CliDriver {
+  return {
+    kind,
+    async checkAvailable() {
+      return { available: true }
+    },
+    async start(options: AgentStartOptions): Promise<AgentSessionHandle> {
+      captured.push({
+        systemPrompt: options.systemPrompt,
+        initialPrompt: options.initialPrompt,
+      })
+      const q = new AsyncEventQueue<AgentTurnEvent>()
+      q.push({
+        type: 'text',
+        text: JSON.stringify({
+          verdict: 'approved',
+          critique: 'Accurate follow-up explanation verified against run state.',
+          issues: [],
+          strengths: ['Directly answers the active follow-up request'],
+          confidence: 0.96,
+        }),
+      })
+      q.push({ type: 'turn_complete' })
+      q.close()
+      return {
+        pid: undefined,
+        sessionId: undefined,
+        async sendTurn() {},
+        events: () => q,
+        async stop() {
+          q.close()
+        },
+      }
+    },
+  }
 }
 
 function makeCountingCriticDriver(kind: HarnessKind, onCall: () => void): CliDriver {
@@ -2332,5 +2377,379 @@ describe('orchestrator/recovery', () => {
     coalescer.reset()
     expect(passCount).toBe(4)
     expect(coalescer.isInFlight).toBe(false)
+  })
+
+  it('preserves activeFollowUp across WAL crash resume into Adversarial Critic evaluation and dedupes proposal notices', async () => {
+    const root = makeTempDir('sprawl-rec-followup-wal-')
+    const detection = await detectWorkspace(root)
+
+    // --- Scenario 1: Crash after follow-up proposal submission & Critic start, then WAL resume ---
+    const wm1 = createWorkspaceManager({ runId: 'rec-followup-wal-1', detection })
+    await wm1.init()
+    const dbPath1 = join(wm1.directories.runDir, 'state.db')
+    const store1 = SprawlStore.open(dbPath1)
+    openStores.push(store1)
+
+    const { run: run1, channels: ch1 } = store1.createRun({
+      id: 'rec-followup-wal-1',
+      prompt: 'Redesign all 22 3D models with watertight meshes',
+      mode: 'non-repo',
+      rootPath: root,
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 8,
+      maxConcurrent: 2,
+      status: 'failed',
+      config: { ...CONFIG, leadFraming: true },
+    })
+    const wsLead1 = await wm1.createRootWorkspace('a0')
+    store1.createAgent({
+      id: 'a0',
+      runId: run1.id,
+      depth: 0,
+      hypothesis: 'Root lead',
+      angle: 'Coord',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'failed',
+      workspacePath: wsLead1.path,
+      scopedChannelId: ch1.rootScoped.id,
+    })
+
+    const init1 = initializeFollowUpRunRecord({
+      store: store1,
+      workspaceManager: wm1,
+      config: { ...CONFIG, leadFraming: true },
+      runId: run1.id,
+      message: 'why fail?',
+    })
+
+    const router1 = new MessageRouter({ store: store1, runId: run1.id, onWakeAgent: () => {} })
+    const wd1 = new SwarmWatchdog({ store: store1, runId: run1.id, startedAtMs: 0 })
+    const eval1 = trackEvaluator(
+      new ProposalEvaluator({
+        runId: run1.id,
+        store: store1,
+        workspaceManager: wm1,
+        drivers: new Map<HarnessKind, CliDriver>(),
+        config: { ...CONFIG, leadFraming: true },
+        semaphore: new ConcurrencySemaphore(2),
+        router: router1,
+        watchdog: wd1,
+        signal: new AbortController().signal,
+        autoApproveHumanGate: true,
+        callbacks: {
+          emit: () => {},
+          isRunActive: () => true,
+          onScheduleWake: () => {},
+          onRequestQuiescenceCheck: () => {},
+          onImmediateWinner: async () => {},
+        },
+      }),
+    )
+
+    await activateFollowUpLeadAndDeliver({
+      store: store1,
+      workspaceManager: wm1,
+      config: { ...CONFIG, leadFraming: true },
+      initialized: init1,
+      router: router1,
+      watchdog: wd1,
+      evaluator: eval1,
+      notifiedAllChildrenDoneParents: new Set<string>(),
+      emit: () => {},
+      scheduleFollowUpLaunch: () => {},
+    })
+
+    // Simulate a0 submitting a follow-up answer proposal, posting proposal_submitted notice,
+    // and spawning a Critic that crashes mid-evaluation before writing a verdict.
+    store1.transitionAgentStatus('a0', 'sleeping', { force: true })
+    const followUpProp = store1.createProposal({
+      id: 'prop-followup-why',
+      runId: run1.id,
+      agentId: 'a0',
+      summary: 'The prior run failed because a0 hit depth-0 turn_budget_exceeded after Cohort 2.',
+    })
+    store1.postChannelMessage({
+      runId: run1.id,
+      channelId: ch1.rootScoped.id,
+      senderAgentId: null,
+      senderLabel: 'a0 (agy)',
+      body: 'Submitted proposal prop-followup-why for Adversarial Critic review.',
+      metadata: {
+        kind: 'proposal_submitted',
+        nonWake: true,
+        proposalId: followUpProp.id,
+        agentId: 'a0',
+      },
+    })
+    const orphanedCritic = store1.createAgent({
+      id: 'critic-orphaned',
+      runId: run1.id,
+      depth: 0,
+      role: 'critic',
+      hypothesis: 'Audit follow-up',
+      angle: 'Refute',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'running',
+      workspacePath: wsLead1.path,
+    })
+    store1.recordProposalCriticVerdict(followUpProp.id, {
+      criticAgentId: orphanedCritic.id,
+      verdict: 'pending',
+    })
+
+    // Close WAL store to simulate full process crash before `sprawl resume`
+    store1.close()
+
+    const wm1Resumed = createWorkspaceManager({ runId: 'rec-followup-wal-1', detection })
+    await wm1Resumed.init()
+    const store1Resumed = SprawlStore.open(dbPath1)
+    openStores.push(store1Resumed)
+
+    const freshConfig: ResolvedRunConfig = { ...CONFIG, leadFraming: true, headless: true }
+    const { run: resumedRun1 } = initializeResumedRunRecord({
+      store: store1Resumed,
+      workspaceManager: wm1Resumed,
+      config: freshConfig,
+      runId: run1.id,
+    })
+
+    // initializeResumedRunRecord preserved activeFollowUp in run.config and cancelled orphaned critic
+    expect(resumedRun1.config['activeFollowUp']).toMatchObject({
+      message: 'why fail?',
+      previousStatus: 'failed',
+      previousWinnerProposalId: null,
+    })
+    expect(store1Resumed.getAgent(orphanedCritic.id)?.status).toBe('cancelled')
+
+    const capturedCritic1: Array<{
+      readonly systemPrompt: string
+      readonly initialPrompt: string
+    }> = []
+    const winners1: string[] = []
+    const router1Resumed = new MessageRouter({
+      store: store1Resumed,
+      runId: run1.id,
+      onWakeAgent: () => {},
+    })
+    const wd1Resumed = new SwarmWatchdog({ store: store1Resumed, runId: run1.id, startedAtMs: 0 })
+    // Deliberately do NOT call setActiveFollowUp() — resume must hydrate from WAL store/run.config
+    const eval1Resumed = trackEvaluator(
+      new ProposalEvaluator({
+        runId: run1.id,
+        store: store1Resumed,
+        workspaceManager: wm1Resumed,
+        drivers: new Map<HarnessKind, CliDriver>([
+          ['agy', makeCapturingCriticDriver('agy', capturedCritic1)],
+          ['pi', makeCapturingCriticDriver('pi', capturedCritic1)],
+        ]),
+        config: freshConfig,
+        semaphore: new ConcurrencySemaphore(2),
+        router: router1Resumed,
+        watchdog: wd1Resumed,
+        signal: new AbortController().signal,
+        autoApproveHumanGate: true,
+        callbacks: {
+          emit: () => {},
+          isRunActive: () => true,
+          onScheduleWake: () => {},
+          onRequestQuiescenceCheck: () => {},
+          onImmediateWinner: async (params) => {
+            winners1.push(params.proposalId)
+          },
+        },
+      }),
+    )
+
+    await recoverResumedRunState({
+      store: store1Resumed,
+      workspaceManager: wm1Resumed,
+      config: freshConfig,
+      run: resumedRun1,
+      router: router1Resumed,
+      evaluator: eval1Resumed,
+      autoApproveHumanGate: true,
+      emit: () => {},
+      scheduleLaunch: () => {},
+      scheduleWake: () => {},
+    })
+    await eval1Resumed.waitForAll()
+
+    expect(capturedCritic1).toHaveLength(1)
+    expect(capturedCritic1[0]?.systemPrompt).toContain('user follow-up turn')
+    expect(capturedCritic1[0]?.initialPrompt).toContain(
+      '## Active Follow-Up Request (Primary Objective)',
+    )
+    expect(capturedCritic1[0]?.initialPrompt).toContain('why fail?')
+    expect(capturedCritic1[0]?.initialPrompt).toContain(
+      '## Background Context: Original Run Prompt',
+    )
+    expect(capturedCritic1[0]?.initialPrompt).toContain('Redesign all 22 3D models')
+    expect(capturedCritic1[0]?.initialPrompt).toContain('Prior Run Status: failed')
+    expect(winners1).toEqual([followUpProp.id])
+
+    // Proposal submission notice must be deduped across restart (1, not 2) while critic_approved is posted once
+    const rootMsgs1 = store1Resumed.listChannelMessages(run1.id, ch1.rootScoped.id)
+    const submittedNotices = rootMsgs1.filter(
+      (msg) =>
+        msg.metadata?.['kind'] === 'proposal_submitted' &&
+        msg.metadata?.['proposalId'] === followUpProp.id,
+    )
+    const approvedNotices = rootMsgs1.filter(
+      (msg) =>
+        msg.metadata?.['kind'] === 'critic_approved' &&
+        msg.metadata?.['proposalId'] === followUpProp.id,
+    )
+    expect(submittedNotices).toHaveLength(1)
+    expect(approvedNotices).toHaveLength(1)
+    expect(approvedNotices[0]?.metadata?.['nonWake']).toBe(true)
+
+    // --- Scenario 2: Crash window between Wave 2 initializeFollowUpRunRecord and activateFollowUpLeadAndDeliver ---
+    const wm2 = createWorkspaceManager({ runId: 'rec-followup-wal-2', detection })
+    await wm2.init()
+    const dbPath2 = join(wm2.directories.runDir, 'state.db')
+    const store2 = SprawlStore.open(dbPath2)
+    openStores.push(store2)
+
+    const { run: run2, channels: ch2 } = store2.createRun({
+      id: 'rec-followup-wal-2',
+      prompt: 'Build entire widget catalog',
+      mode: 'non-repo',
+      rootPath: root,
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 8,
+      maxConcurrent: 2,
+      status: 'failed',
+      config: { ...CONFIG, leadFraming: true },
+    })
+    const wsLead2 = await wm2.createRootWorkspace('a0')
+    store2.createAgent({
+      id: 'a0',
+      runId: run2.id,
+      depth: 0,
+      hypothesis: 'Root lead',
+      angle: 'Coord',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'failed',
+      workspacePath: wsLead2.path,
+      scopedChannelId: ch2.rootScoped.id,
+    })
+    const wave1Winner = store2.createProposal({
+      id: 'prop-wave1-winner',
+      runId: run2.id,
+      agentId: 'a0',
+      summary: 'Wave 1 completed widgets 1-10.',
+    })
+    const wave1Critic = store2.createAgent({
+      id: 'critic-w1',
+      runId: run2.id,
+      depth: 0,
+      role: 'critic',
+      hypothesis: 'Audit wave 1',
+      angle: 'Refute',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'completed',
+      workspacePath: wsLead2.path,
+    })
+    store2.recordProposalCriticVerdict(wave1Winner.id, {
+      criticAgentId: wave1Critic.id,
+      verdict: 'approved',
+    })
+    store2.recordProposalHumanDecision(wave1Winner.id, 'accepted')
+    store2.appendEvent({
+      runId: run2.id,
+      agentId: 'a0',
+      kind: 'follow_up_started',
+      payload: {
+        message: 'polish widget 1',
+        previousStatus: 'completed',
+        previousWinnerProposalId: wave1Winner.id,
+        previousWinnerSummary: wave1Winner.summary,
+      },
+    })
+
+    // Wave 2 initializes (writes run.config.activeFollowUp with afterEventId) and crashes BEFORE
+    // activateFollowUpLeadAndDeliver appends Wave 2's follow_up_started event.
+    initializeFollowUpRunRecord({
+      store: store2,
+      workspaceManager: wm2,
+      config: { ...CONFIG, leadFraming: true },
+      runId: run2.id,
+      message: 'why did wave 2 fail?',
+    })
+    const wave2Prop = store2.createProposal({
+      id: 'prop-wave2-answer',
+      runId: run2.id,
+      agentId: 'a0',
+      summary: 'Wave 2 failed due to missing fixture.',
+    })
+    store2.close()
+
+    const wm2Resumed = createWorkspaceManager({ runId: 'rec-followup-wal-2', detection })
+    await wm2Resumed.init()
+    const store2Resumed = SprawlStore.open(dbPath2)
+    openStores.push(store2Resumed)
+
+    const { run: resumedRun2 } = initializeResumedRunRecord({
+      store: store2Resumed,
+      workspaceManager: wm2Resumed,
+      config: freshConfig,
+      runId: run2.id,
+    })
+
+    const capturedCritic2: Array<{
+      readonly systemPrompt: string
+      readonly initialPrompt: string
+    }> = []
+    const eval2Resumed = trackEvaluator(
+      new ProposalEvaluator({
+        runId: run2.id,
+        store: store2Resumed,
+        workspaceManager: wm2Resumed,
+        drivers: new Map<HarnessKind, CliDriver>([
+          ['agy', makeCapturingCriticDriver('agy', capturedCritic2)],
+          ['pi', makeCapturingCriticDriver('pi', capturedCritic2)],
+        ]),
+        config: freshConfig,
+        semaphore: new ConcurrencySemaphore(2),
+        router: new MessageRouter({ store: store2Resumed, runId: run2.id, onWakeAgent: () => {} }),
+        watchdog: new SwarmWatchdog({ store: store2Resumed, runId: run2.id, startedAtMs: 0 }),
+        signal: new AbortController().signal,
+        autoApproveHumanGate: true,
+        callbacks: {
+          emit: () => {},
+          isRunActive: () => true,
+          onScheduleWake: () => {},
+          onRequestQuiescenceCheck: () => {},
+          onImmediateWinner: async () => {},
+        },
+      }),
+    )
+    await recoverResumedRunState({
+      store: store2Resumed,
+      workspaceManager: wm2Resumed,
+      config: freshConfig,
+      run: resumedRun2,
+      router: new MessageRouter({ store: store2Resumed, runId: run2.id, onWakeAgent: () => {} }),
+      evaluator: eval2Resumed,
+      autoApproveHumanGate: true,
+      emit: () => {},
+      scheduleLaunch: () => {},
+      scheduleWake: () => {},
+    })
+    await eval2Resumed.waitForAll()
+
+    expect(capturedCritic2).toHaveLength(1)
+    expect(capturedCritic2[0]?.initialPrompt).toContain('why did wave 2 fail?')
+    expect(capturedCritic2[0]?.initialPrompt).toContain('Prior Run Status: failed')
+    expect(capturedCritic2[0]?.initialPrompt).not.toContain('polish widget 1')
+    expect(capturedCritic2[0]?.initialPrompt).not.toContain(wave1Winner.id)
+    expect(capturedCritic2[0]?.initialPrompt).not.toContain('Wave 1 completed widgets 1-10.')
+    expect(store2Resumed.getProposal(wave2Prop.id)?.criticVerdict).toBe('approved')
   })
 })

@@ -9,9 +9,11 @@ import {
   type AgentRecord,
   type ChannelRecord,
   type MessageRecord,
+  type ProposalRecord,
   type RunRecord,
 } from '@/store/types'
 import type { RootHypothesisSpec, StallReason } from '@/orchestrator/types'
+import { truncateText, type CriticEvaluationResult } from '@/verify/types'
 
 interface DiverseLensTemplate {
   readonly hypothesis: string
@@ -647,6 +649,7 @@ export function formatFollowUpTurnPrompt(params: {
   readonly message: string
   readonly maxBranch: number
   readonly remainingBudget: number
+  readonly previousStatus?: RunRecord['status']
   readonly previousWinnerSummary?: string | null
   readonly findings?: readonly MessageRecord[]
   readonly deadEnds?: readonly MessageRecord[]
@@ -657,6 +660,7 @@ export function formatFollowUpTurnPrompt(params: {
     message,
     maxBranch,
     remainingBudget,
+    previousStatus,
     previousWinnerSummary,
     findings = [],
     deadEnds = [],
@@ -669,6 +673,10 @@ export function formatFollowUpTurnPrompt(params: {
     '## Follow-Up Prompt',
     message.trim(),
   ]
+
+  if (previousStatus !== undefined) {
+    lines.push('', `## Prior Run Status`, `- Previous status: \`${previousStatus}\``)
+  }
 
   if (isFreshSynthesisLead) {
     lines.push(
@@ -694,11 +702,52 @@ export function formatFollowUpTurnPrompt(params: {
   lines.push(
     '',
     '## How to Handle This Follow-Up',
-    '1. If the accumulated `#findings`, prior solution, and workspace context are sufficient to answer or revise directly, formulate your updated response/changes and submit it via `propose_solution({ summary, artifacts? })`.',
-    `2. If deeper investigation or parallel exploration is warranted, call \`spawn_children\` with **1 to ${String(effectiveMax)}** genuinely distinct, targeted specialist branches (remaining agent budget: ${String(remainingBudget)}), then synthesize their results and call \`propose_solution\`.`,
-    '3. Post any new verified breakthroughs to `#findings` and disproved paths to `#dead-ends` as usual.',
+    '1. **Direct questions, explanations, status checks, or summaries (e.g., `"why fail?"`, `"summarize X"`):** Post a clear, direct response to `"scoped"` (`#root`, or `#global` if no scoped channel exists) via `post_message` **AND** submit your complete answer via `propose_solution({ summary, artifacts? })` so the user immediately sees the response in `[1] Channel` as well as in the Result view / Human Gate. Answer the follow-up directly without re-solving unrelated parts of the original prompt.',
+    '2. **Direct revisions or focused fixes:** If the accumulated `#findings`, prior solution, and workspace context are sufficient to answer or revise directly, formulate your updated response/changes and submit it via `propose_solution({ summary, artifacts? })`.',
+    `3. **Deeper investigation or parallel exploration:** If warranted, call \`spawn_children\` with **1 to ${String(effectiveMax)}** genuinely distinct, targeted specialist branches (remaining agent budget: ${String(remainingBudget)}), then synthesize their results and call \`propose_solution\`.`,
+    '4. Post any new verified breakthroughs to `#findings` and disproved paths to `#dead-ends` as usual.',
   )
 
+  return lines.join('\n')
+}
+
+export function formatProposalSubmittedNotice(proposal: ProposalRecord): string {
+  const preview = truncateText(proposal.summary.trim(), 400)
+  const lines = [`Submitted proposal \`${proposal.id}\` for Adversarial Critic review.`]
+  if (preview.length > 0) {
+    lines.push('', preview)
+  }
+  if (proposal.artifacts.length > 0) {
+    lines.push('', `Artifacts: ${proposal.artifacts.join(', ')}`)
+  }
+  return lines.join('\n')
+}
+
+export function formatCriticRejectedNotice(
+  proposal: ProposalRecord,
+  result: CriticEvaluationResult,
+): string {
+  const criticLabel = `${result.selectedProfile.name}/${result.selectedProfile.harness}`
+  const parsed = result.parsedVerdict
+  const critiqueText = truncateText(
+    (parsed?.critique ?? result.feedback ?? 'Revisions requested.').trim(),
+    360,
+  )
+  const lines = [
+    `Adversarial Critic (\`${criticLabel}\`) requested revisions on \`${proposal.id}\` (sent back to \`${proposal.agentId}\`):`,
+    '',
+    critiqueText,
+  ]
+  const issues = parsed?.issues ?? []
+  if (issues.length > 0) {
+    lines.push('', 'Key issues:')
+    for (const issue of issues.slice(0, 3)) {
+      lines.push(`- ${truncateText(issue.trim(), 200)}`)
+    }
+    if (issues.length > 3) {
+      lines.push(`- (+${String(issues.length - 3)} more sent to \`${proposal.agentId}\`)`)
+    }
+  }
   return lines.join('\n')
 }
 

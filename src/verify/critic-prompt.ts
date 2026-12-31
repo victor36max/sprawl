@@ -4,6 +4,7 @@ import { isRecord } from '@/adapters/driver'
 import { spawnManagedProcess } from '@/adapters/process'
 import {
   DEFAULT_CHANNEL_NAMES,
+  RUN_STATUSES,
   type AgentRecord,
   type ProposalRecord,
   type RunRecord,
@@ -14,6 +15,7 @@ import {
   DEFAULT_CRITIC_DEAD_ENDS_LIMIT,
   DEFAULT_CRITIC_DIFF_MAX_CHARS,
   truncateText,
+  type CriticFollowUpContext,
   type CriticVerdictParseResult,
   type ParsedCriticVerdict,
   type WorkspaceArtifactEvidence,
@@ -418,13 +420,132 @@ export function collectDeadEndMessages(
     .filter((entry) => entry.trim().length > 0)
 }
 
-export function buildCriticSystemPrompt(): string {
+function parseRunStatus(value: unknown): RunRecord['status'] | null {
+  return RUN_STATUSES.find((status) => status === value) ?? null
+}
+
+function readOptionalNonEmptyString(value: unknown): string | null {
+  if (typeof value !== 'string') {
+    return null
+  }
+  const trimmed = value.trim()
+  return trimmed.length > 0 ? trimmed : null
+}
+
+function readOptionalNonNegativeInt(value: unknown): number | null {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : null
+}
+
+/**
+ * Resolves the active follow-up prompt context for a run from the latest `follow_up_started`
+ * event or persisted `run.config.activeFollowUp`, returning `null` for non-follow-up runs.
+ * Never mixes metadata fields across distinct follow-up waves, and prefers persisted
+ * `run.config.activeFollowUp` when `afterEventId` proves it was written after the latest
+ * recorded `follow_up_started` event (crash window before follow-up activation).
+ */
+export function resolveActiveFollowUpContext(
+  store: SprawlStore,
+  run: RunRecord,
+): CriticFollowUpContext | null {
+  const persistedRaw = isRecord(run.config['activeFollowUp']) ? run.config['activeFollowUp'] : null
+  const persistedMessage =
+    persistedRaw !== null ? readOptionalNonEmptyString(persistedRaw['message']) : null
+  const persistedStatus =
+    persistedRaw !== null ? parseRunStatus(persistedRaw['previousStatus']) : null
+  const persistedWinnerId =
+    persistedRaw !== null
+      ? readOptionalNonEmptyString(persistedRaw['previousWinnerProposalId'])
+      : null
+  const persistedWinnerSummary =
+    persistedRaw !== null ? readOptionalNonEmptyString(persistedRaw['previousWinnerSummary']) : null
+  const persistedAfterEventId =
+    persistedRaw !== null ? readOptionalNonNegativeInt(persistedRaw['afterEventId']) : null
+
+  const buildPersistedContext = (): CriticFollowUpContext | null => {
+    if (persistedMessage === null) {
+      return null
+    }
+    const resolvedSummary =
+      persistedWinnerSummary ??
+      (persistedWinnerId !== null ? (store.getProposal(persistedWinnerId)?.summary ?? null) : null)
+    return {
+      message: persistedMessage,
+      previousStatus: persistedStatus,
+      previousWinnerProposalId: persistedWinnerId,
+      previousWinnerSummary: resolvedSummary,
+    }
+  }
+
+  const followUpEvents = store.listEvents(run.id, { kind: 'follow_up_started' })
+  const latestEvent = followUpEvents[followUpEvents.length - 1]
+
+  if (
+    persistedMessage !== null &&
+    persistedAfterEventId !== null &&
+    (latestEvent === undefined || latestEvent.id <= persistedAfterEventId)
+  ) {
+    return buildPersistedContext()
+  }
+
+  if (latestEvent !== undefined) {
+    const eventMessage = readOptionalNonEmptyString(latestEvent.payload['message'])
+    if (eventMessage !== null) {
+      const sameWave = persistedMessage !== null && eventMessage === persistedMessage
+      const eventStatus = Object.hasOwn(latestEvent.payload, 'previousStatus')
+        ? parseRunStatus(latestEvent.payload['previousStatus'])
+        : sameWave
+          ? persistedStatus
+          : null
+      const eventWinnerId = Object.hasOwn(latestEvent.payload, 'previousWinnerProposalId')
+        ? readOptionalNonEmptyString(latestEvent.payload['previousWinnerProposalId'])
+        : sameWave
+          ? persistedWinnerId
+          : null
+      const rawEventSummary = Object.hasOwn(latestEvent.payload, 'previousWinnerSummary')
+        ? readOptionalNonEmptyString(latestEvent.payload['previousWinnerSummary'])
+        : sameWave && eventWinnerId === persistedWinnerId
+          ? persistedWinnerSummary
+          : null
+      const eventWinnerSummary =
+        rawEventSummary ??
+        (eventWinnerId !== null ? (store.getProposal(eventWinnerId)?.summary ?? null) : null)
+
+      return {
+        message: eventMessage,
+        previousStatus: eventStatus,
+        previousWinnerProposalId: eventWinnerId,
+        previousWinnerSummary: eventWinnerSummary,
+      }
+    }
+  }
+
+  return buildPersistedContext()
+}
+
+export interface BuildCriticSystemPromptOptions {
+  readonly isFollowUp?: boolean
+}
+
+export function buildCriticSystemPrompt(options: BuildCriticSystemPromptOptions = {}): string {
+  const objectiveRules =
+    options.isFollowUp === true
+      ? [
+          'This run is currently in a **user follow-up turn**.',
+          'Evaluate the candidate proposal primarily against the **Active Follow-Up Request**, treating the Original Run Prompt and Prior Run Context strictly as background context.',
+          'DO NOT reject an accurate, well-grounded answer to a diagnostic question, failure explanation, status check, summary, or scope-narrowed follow-up (e.g., "why fail?", "summarize X", "just fix Y") merely because it did not re-solve or complete the entire original run prompt.',
+          'Approve when the proposal accurately and completely satisfies the Active Follow-Up Request without material gaps or fabricated claims.',
+          'Reject whenever the proposal fails to answer or execute the Active Follow-Up Request accurately, contradicts run/workspace evidence, or introduces concrete defects into requested follow-up changes.',
+        ]
+      : [
+          'Approve ONLY if the evidence clearly demonstrates that the solution genuinely addresses the problem statement without material gaps.',
+          'Reject whenever you find concrete defects, missing evidence, or unresolved edge cases, and provide actionable critique so the proposing branch can fix the flaws.',
+        ]
+
   return [
     'You are an independent Adversarial Critic evaluating a candidate solution in a sprawl run.',
     'You have NO prior conversation history with the proposing agent and must judge strictly on evidence.',
     'Your job is to actively stress-test the proposal: look for logical flaws, unverified claims, missing edge cases, regressions, incomplete deliverables, or repeated dead ends.',
-    'Approve ONLY if the evidence clearly demonstrates that the solution genuinely addresses the problem statement without material gaps.',
-    'Reject whenever you find concrete defects, missing evidence, or unresolved edge cases, and provide actionable critique so the proposing branch can fix the flaws.',
+    ...objectiveRules,
     '',
     'Respond with a single JSON object (inside a ```json code block or raw JSON) matching this exact schema:',
     '{',
@@ -448,6 +569,7 @@ export interface CriticPromptContext {
   readonly proposingAgent: AgentRecord
   readonly evidence: WorkspaceEvidence
   readonly deadEnds: readonly string[]
+  readonly followUp?: CriticFollowUpContext | null
 }
 
 function formatEvidenceEntry(prefix: string, entry: WorkspaceArtifactEvidence): string {
@@ -463,8 +585,52 @@ function formatEvidenceEntry(prefix: string, entry: WorkspaceArtifactEvidence): 
 
 export function buildCriticUserPrompt(context: CriticPromptContext): string {
   const sections: string[] = []
+  const activeFollowUp =
+    context.followUp !== undefined &&
+    context.followUp !== null &&
+    context.followUp.message.trim().length > 0
+      ? context.followUp
+      : null
 
-  sections.push('## Problem Statement\n' + context.run.prompt)
+  if (activeFollowUp !== null) {
+    sections.push(
+      [
+        '## Active Follow-Up Request (Primary Objective)',
+        activeFollowUp.message.trim(),
+        '',
+        '### Follow-Up Evaluation Scope',
+        '- Evaluate the candidate proposal primarily against the **Active Follow-Up Request** above.',
+        '- Treat the Original Run Prompt and Prior Run Context below strictly as background context.',
+        '- **Do NOT reject** an accurate, grounded answer to a status check, failure explanation, summary, or narrowed follow-up (e.g., `"why fail?"`, `"summarize X"`, `"just fix Y"`) merely because it did not re-solve the entire original run prompt.',
+        '- Reject only if the proposal fails to accurately satisfy the Active Follow-Up Request, fabricates evidence, contradicts run/workspace facts, or introduces concrete defects in requested follow-up changes.',
+      ].join('\n'),
+    )
+
+    const priorLines: string[] = ['## Background Context: Original Run Prompt', context.run.prompt]
+    const hasPriorStatus =
+      activeFollowUp.previousStatus !== undefined && activeFollowUp.previousStatus !== null
+    const hasPriorWinnerId =
+      activeFollowUp.previousWinnerProposalId !== undefined &&
+      activeFollowUp.previousWinnerProposalId !== null
+    const priorWinnerSummary = activeFollowUp.previousWinnerSummary?.trim() ?? ''
+    const hasPriorWinnerSummary = priorWinnerSummary.length > 0
+
+    if (hasPriorStatus || hasPriorWinnerId || hasPriorWinnerSummary) {
+      priorLines.push('', '### Prior Run Context')
+      if (hasPriorStatus) {
+        priorLines.push(`- Prior Run Status: ${activeFollowUp.previousStatus}`)
+      }
+      if (hasPriorWinnerId) {
+        priorLines.push(`- Prior Winner Proposal ID: ${activeFollowUp.previousWinnerProposalId}`)
+      }
+      if (hasPriorWinnerSummary) {
+        priorLines.push('', '#### Prior Winning Proposal Summary', priorWinnerSummary)
+      }
+    }
+    sections.push(priorLines.join('\n'))
+  } else {
+    sections.push('## Problem Statement\n' + context.run.prompt)
+  }
 
   sections.push(
     [
@@ -510,7 +676,9 @@ export function buildCriticUserPrompt(context: CriticPromptContext): string {
     (context.evidence.untrackedFiles ?? []).length === 0
   ) {
     sections.push(
-      '## Workspace Evidence\nNo git diff or declared artifact files were provided. Inspect the workspace directly if tools are available, or challenge unverified claims.',
+      activeFollowUp !== null
+        ? '## Workspace Evidence\nNo git diff or declared artifact files were provided. For direct Q&A, diagnostic, status, or explanation follow-ups this is expected when no file edits were requested; verify factual claims against the run record or workspace if tools are available, and challenge unverified claims.'
+        : '## Workspace Evidence\nNo git diff or declared artifact files were provided. Inspect the workspace directly if tools are available, or challenge unverified claims.',
     )
   }
 

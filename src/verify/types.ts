@@ -3,6 +3,7 @@ import type {
   AgentRecord,
   CriticVerdict,
   ProposalRecord,
+  RunRecord,
   SprawlStore,
   VerifyDirection,
   VerifyMode,
@@ -208,6 +209,13 @@ export interface CriticEvaluationResult {
   readonly failoverAttempts?: readonly CriticFailoverAttempt[]
 }
 
+export interface CriticFollowUpContext {
+  readonly message: string
+  readonly previousStatus?: RunRecord['status'] | null
+  readonly previousWinnerProposalId?: string | null
+  readonly previousWinnerSummary?: string | null
+}
+
 export interface RunAdversarialCriticOptions {
   readonly store: SprawlStore
   readonly runId: string
@@ -226,6 +234,7 @@ export interface RunAdversarialCriticOptions {
   readonly sandbox?: boolean
   readonly diff?: string | null
   readonly deadEnds?: readonly string[]
+  readonly followUp?: CriticFollowUpContext | null
   readonly timeoutMs?: number
   readonly stopGraceMs?: number
   readonly maxFormatRetries?: number
