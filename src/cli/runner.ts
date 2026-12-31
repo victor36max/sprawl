@@ -10,7 +10,11 @@ import {
 import { ensureCtlShim } from '@/cli/ctl-shim'
 import { HeadlessOrchestratorBridge, mapCliFormatToHeadlessFormat } from '@/cli/headless-bridge'
 import type { ParsedFollowUpCommand, ParsedResumeCommand, ParsedRunCommand } from '@/cli/parser'
-import { readPersistedOptionalCap, TuiOrchestratorBridge } from '@/cli/tui-bridge'
+import {
+  readPersistedOptionalCap,
+  TuiOrchestratorBridge,
+  type TuiNavigationAction,
+} from '@/cli/tui-bridge'
 import {
   ConfigError,
   validateVerificationConfig,
@@ -33,7 +37,12 @@ import {
   StoreValidationError,
   type RunRecord,
 } from '@/store/index'
-import type { ExposureAppearance, ExposureThemeOptions, SignalTarget } from '@/tui/index'
+import type {
+  ExposureAppearance,
+  ExposureThemeMode,
+  ExposureThemeOptions,
+  SignalTarget,
+} from '@/tui/index'
 import {
   createWorkspaceManager,
   detectWorkspace,
@@ -53,6 +62,7 @@ export interface ExecuteCliRunOptions {
   readonly io?: CliRuntimeIo
   readonly isInteractiveTty?: boolean
   readonly terminal?: Terminal
+  readonly canReturnToLauncher?: boolean
   readonly themeOptions?: ExposureThemeOptions
   readonly initialDetectedAppearance?: ExposureAppearance
   readonly signalTarget?: SignalTarget
@@ -78,6 +88,9 @@ export interface ExecuteCliRunResult {
   readonly stderr: string
   readonly runId?: string
   readonly orchestratorResult?: OrchestratorRunResult
+  readonly navigationAction?: TuiNavigationAction
+  readonly themePreference?: ExposureThemeMode
+  readonly detectedThemeAppearance?: ExposureAppearance
 }
 
 function padTwo(value: number): string {
@@ -427,6 +440,7 @@ async function runOrchestratorWithUi(params: {
     ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
     ...(options.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
     ...(options.terminal !== undefined ? { terminal: options.terminal } : {}),
+    ...(options.canReturnToLauncher === true ? { canReturnToLauncher: true } : {}),
     themeOptions: tuiThemeOptions,
     ...(options.initialDetectedAppearance !== undefined
       ? { initialDetectedAppearance: options.initialDetectedAppearance }
@@ -439,6 +453,15 @@ async function runOrchestratorWithUi(params: {
   options.onTuiCreated?.(tuiBridge)
   tuiBridge.start()
 
+  const buildTuiReturnMeta = (navigationAction: TuiNavigationAction) => {
+    const detectedThemeAppearance = tuiBridge.app.getDetectedThemeAppearance()
+    return {
+      navigationAction,
+      themePreference: tuiBridge.app.getThemePreference(),
+      ...(detectedThemeAppearance !== undefined ? { detectedThemeAppearance } : {}),
+    }
+  }
+
   try {
     let result =
       followUp !== undefined
@@ -449,6 +472,18 @@ async function runOrchestratorWithUi(params: {
         : await orchestrator.start()
 
     for (;;) {
+      if (tuiBridge.getNavigationAction() === 'launcher') {
+        tuiBridge.finish(result, false)
+        return {
+          exitCode: resolveTuiExitCode(result, null),
+          stdout: bufferedStdout,
+          stderr: bufferedStderr,
+          runId: result.run.id,
+          orchestratorResult: result,
+          ...buildTuiReturnMeta('launcher'),
+        }
+      }
+
       if (tuiBridge.getQuitReason() !== null || result.outcome === 'paused') {
         tuiBridge.finish(result, true)
         return {
@@ -457,19 +492,32 @@ async function runOrchestratorWithUi(params: {
           stderr: bufferedStderr,
           runId: result.run.id,
           orchestratorResult: result,
+          ...buildTuiReturnMeta('quit'),
         }
       }
 
       tuiBridge.enterPostCompletion(result)
       const nextAction = await tuiBridge.waitForPostCompletionAction()
-      if (nextAction.kind === 'quit') {
-        tuiBridge.finish(result, true)
+      if (nextAction.kind === 'launcher') {
+        tuiBridge.finish(result, false)
         return {
           exitCode: resolveTuiExitCode(result, null),
           stdout: bufferedStdout,
           stderr: bufferedStderr,
           runId: result.run.id,
           orchestratorResult: result,
+          ...buildTuiReturnMeta('launcher'),
+        }
+      }
+      if (nextAction.kind === 'quit') {
+        tuiBridge.finish(result, true)
+        return {
+          exitCode: resolveTuiExitCode(result, nextAction.reason),
+          stdout: bufferedStdout,
+          stderr: bufferedStderr,
+          runId: result.run.id,
+          orchestratorResult: result,
+          ...buildTuiReturnMeta('quit'),
         }
       }
 

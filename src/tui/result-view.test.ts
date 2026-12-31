@@ -244,4 +244,49 @@ describe('ResultInspectorView & ResultFooterStripComponent', () => {
       }
     }
   })
+
+  it('renders [n] Launcher alongside [f] Follow up and [q] Exit in ResultFooterStripComponent across 60/90/140 cols in dark, light, and NO_COLOR', () => {
+    const state = makeCompletedState({ canReturnToLauncher: true })
+    for (const [color, appearance] of [
+      ['truecolor', 'dark'],
+      ['truecolor', 'light'],
+      ['none', 'dark'],
+    ] as const) {
+      const theme = createExposureTheme({ color, appearance })
+      const footer = new ResultFooterStripComponent(state, theme)
+      const hotkeyN = theme.hotkey('n', true)
+      for (const width of [60, 90, 140]) {
+        const lines = footer.render(width)
+        expect(lines).toHaveLength(1)
+        const line = lines[0] ?? ''
+        expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+        const plain = stripTerminalSequences(line)
+        expect(plain.toLowerCase()).toMatch(/follow[- ]up/)
+        expect(plain).toContain('Launcher')
+        expect(plain).toContain('[q] Exit')
+        if (color === 'none') {
+          expect(plain).toContain('[n] Launcher')
+          expect(line).not.toContain('\u001b[')
+        } else {
+          expect(line).toContain(hotkeyN)
+        }
+      }
+
+      // Non-follow-up non-readOnly state with completion still shows [n] Launcher
+      const pausedFooter = new ResultFooterStripComponent(
+        makeCompletedState({ status: 'paused_human', canReturnToLauncher: true }),
+        theme,
+      )
+      expect(stripTerminalSequences(pausedFooter.render(90)[0] ?? '')).toContain('Launcher')
+
+      // Read-only inspect hides [n] Launcher even if canReturnToLauncher is set
+      const roFooter = new ResultFooterStripComponent(
+        makeCompletedState({ readOnly: true, canReturnToLauncher: true }),
+        theme,
+      )
+      const roPlain = stripTerminalSequences(roFooter.render(90)[0] ?? '')
+      expect(roPlain).toContain('[q/Esc] Back')
+      expect(roPlain).not.toContain('Launcher')
+    }
+  })
 })
