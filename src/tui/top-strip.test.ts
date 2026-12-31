@@ -524,4 +524,35 @@ describe('TopZoneStripComponent & UrgencyBandComponent', () => {
     expect(visibleWidth(line)).toBeLessThanOrEqual(38)
     expect(line).toContain('[INSPECT]')
   })
+
+  it('suppresses critical_stall UrgencyBand when the referenced agent is already completed or pruned', () => {
+    const theme = createExposureTheme({ color: 'truecolor' })
+    for (const status of ['completed', 'pruned'] as const) {
+      const band = new UrgencyBandComponent(
+        makeState({
+          status: 'running',
+          pendingGate: null,
+          agents: [
+            {
+              id: 'a1',
+              parentId: 'a0',
+              depth: 1,
+              hypothesis: 'Finished specialist track',
+              harness: 'pi',
+              status,
+              ageLabel: '03m',
+            },
+          ],
+          urgency: {
+            kind: 'critical_stall',
+            agentId: 'a1',
+            summary: 'Stale stall banner',
+          },
+        }),
+        theme,
+      )
+      expect(band.isActive()).toBe(false)
+      expect(band.render(120)).toEqual([])
+    }
+  })
 })

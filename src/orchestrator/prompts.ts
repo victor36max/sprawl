@@ -318,6 +318,7 @@ export function buildWorkerSystemPrompt(params: {
         ? [
             '- **Final Synthesis Ownership:** You own final synthesis and calling `propose_solution` for the complete run answer. Specialist children deliver their verified findings to `#findings` for you to integrate rather than ending the run on a narrow sub-slice.',
             '- **Synthesis Readiness:** Only submit your final synthesized `propose_solution` once all active child tracks have reported their findings or settled (`completed` / `failed` / `pruned`), or explicitly note any still-running child tracks and why their pending work is not required.',
+            '- **Clean Track Retirement:** Once a child specialist track has delivered its verified findings and you no longer need it active, call `complete_branch({ child_agent_id, summary? })` to cleanly mark it `completed` and free its concurrency slot while keeping its findings and workspace intact (reserve `prune_branch` for dead-ends or failing branches).',
           ]
         : []
     return [
@@ -339,6 +340,7 @@ export function buildWorkerSystemPrompt(params: {
       '- `read_messages({ channel?, unread_only?, limit? })` — Pull unread peer/child messages across subscribed channels.',
       `- \`spawn_children({ children })\` — Spawn between 1 and ${String(run.branchFactor)} bespoke child tracks with genuinely distinct \`hypothesis\` and \`angle\` fields (remaining depth budget: ${String(remainingDepth)}).`,
       '- `prune_branch({ child_agent_id, reason })` — Prune any failing or redundant root branch and log why to `#dead-ends`.',
+      '- `complete_branch({ child_agent_id, summary? })` — Cleanly mark a finished child track `completed` (distinct from dead-end `prune_branch`), freeing its slot while preserving its findings and workspace for synthesis.',
       '- `propose_solution({ summary, artifacts? })` — Submit a synthesized or trivial verified solution.',
     ].join('\n')
   }
@@ -358,9 +360,16 @@ export function buildWorkerSystemPrompt(params: {
       ? `- \`propose_solution({ summary, artifacts? })\` — **Reserved for root lead \`${LEAD_COORDINATOR_AGENT_ID}\`'s final synthesis.** Deliver your specialist results to \`"findings"\` (\`#findings\`) and notify \`${LEAD_COORDINATOR_AGENT_ID}\` instead of ending the run on a narrow sub-slice. If you call \`propose_solution\` while \`${LEAD_COORDINATOR_AGENT_ID}\` is active, it is routed to \`#findings\` as a branch deliverable to wake \`${LEAD_COORDINATOR_AGENT_ID}\` rather than opening a run-ending Human Gate.`
       : '- `propose_solution({ summary, artifacts? })` — Submit a verified or evidence-backed solution from your workspace.'
 
+  const completeBranchLine =
+    underLeadCoordinator && run.verifyCmd === null
+      ? `- \`complete_branch({ child_agent_id?, summary? })\` — Once you have posted your verified specialist findings to \`#findings\` and finished your assigned track, call \`complete_branch({ summary })\` (omitting \`child_agent_id\`) to cleanly mark your track \`completed\` and free your concurrency slot while preserving your findings and workspace for \`${LEAD_COORDINATOR_AGENT_ID}\` synthesis. You may also pass \`child_agent_id\` to mark a finished descendant track complete.`
+      : agent.depth >= 1
+        ? '- `complete_branch({ child_agent_id?, summary? })` — Cleanly mark your own finished sub-track (omitting `child_agent_id`) or a finished descendant track `completed`, freeing concurrency slots while keeping findings and workspaces intact.'
+        : '- `complete_branch({ child_agent_id, summary? })` — As a parent coordinator, cleanly mark a finished descendant track `completed` (distinct from dead-end `prune_branch`) while keeping its findings and workspace intact.'
+
   const closingDirective =
     underLeadCoordinator && run.verifyCmd === null
-      ? `Stay concrete: use \`"scoped"\` (\`#root\` / \`#cohort-*\`) for quick sibling/parent coordination, questions, and division of work; deliver your verified specialist findings and evidence to \`#findings\` so \`${LEAD_COORDINATOR_AGENT_ID}\` can synthesize the final \`propose_solution\`; log disproved approaches to \`#dead-ends\`; and never fabricate verification results.`
+      ? `Stay concrete: use \`"scoped"\` (\`#root\` / \`#cohort-*\`) for quick sibling/parent coordination, questions, and division of work; deliver your verified specialist findings and evidence to \`#findings\` so \`${LEAD_COORDINATOR_AGENT_ID}\` can synthesize the final \`propose_solution\`; call \`complete_branch({ summary })\` once your track is done so it cleanly retires instead of idling; log disproved approaches to \`#dead-ends\`; and never fabricate verification results.`
       : 'Stay concrete: use `"scoped"` (`#root` / `#cohort-*`) for quick sibling/parent coordination, questions, and division of work; reserve `#findings` for verified breakthroughs and `#dead-ends` for disproved approaches; and never fabricate verification results.'
 
   return [
@@ -385,6 +394,7 @@ export function buildWorkerSystemPrompt(params: {
     '- `read_messages({ channel?, unread_only?, limit? })` — Pull unread peer messages across subscribed channels.',
     `- \`spawn_children({ children })\` — If stuck or a problem splits cleanly, spawn between 1 and ${String(run.branchFactor)} children (up to remaining agent budget) with genuinely distinct \`hypothesis\` and \`angle\` fields (remaining depth budget: ${String(remainingDepth)}). Choose only as many branches as genuinely fit the decomposition. Spawning transitions you to sleeping coordinator mode until children report back.`,
     '- `prune_branch({ child_agent_id, reason })` — As a parent coordinator, prune dead-end child subtrees and log why to `#dead-ends`.',
+    completeBranchLine,
     proposeSolutionLine,
     '',
     closingDirective,
@@ -479,7 +489,7 @@ export function buildWorkerInitialPrompt(params: {
         ? `This run was resumed after an interruption. Inspect your current workspace state, check unread messages, and deliver verified specialist findings to \`#findings\` so root lead \`${LEAD_COORDINATOR_AGENT_ID}\` can synthesize the final answer.`
         : 'This run was resumed after an interruption. Inspect your current workspace state, check unread messages, and continue making progress toward a solution.'
       : underLeadCoordinator && run.verifyCmd === null
-        ? `Begin investigating your assigned specialist track. Use \`"scoped"\` (\`#root\` / \`#cohort-*\`) for quick sibling/parent coordination, deliver your verified findings and evidence to \`#findings\` (which notifies \`${LEAD_COORDINATOR_AGENT_ID}\`), log disproved paths to \`#dead-ends\`, and spawn children only if your slice splits cleanly. Root lead \`${LEAD_COORDINATOR_AGENT_ID}\` owns final synthesis and calling \`propose_solution\`.`
+        ? `Begin investigating your assigned specialist track. Use \`"scoped"\` (\`#root\` / \`#cohort-*\`) for quick sibling/parent coordination, deliver your verified findings and evidence to \`#findings\` (which notifies \`${LEAD_COORDINATOR_AGENT_ID}\`), call \`complete_branch({ summary })\` once your track is finished so your slot is freed cleanly while preserving your findings and workspace, log disproved paths to \`#dead-ends\`, and spawn children only if your slice splits cleanly. Root lead \`${LEAD_COORDINATOR_AGENT_ID}\` owns final synthesis and calling \`propose_solution\`.`
         : 'Begin investigating your assigned hypothesis and angle. Use `"scoped"` (`#root` / `#cohort-*`) for quick sibling/parent coordination, questions, and division of work; reserve `#findings` for verified breakthroughs and `#dead-ends` for disproved approaches; spawn diverse children if blocked; or call `propose_solution` when ready.',
   )
 

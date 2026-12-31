@@ -380,13 +380,27 @@ export function summarizeToolCallTarget(
   }
 
   if (normalized === 'prune_branch') {
-    const target = readFirstString(toolArgs, ['agent_id', 'agentId', 'target'])
+    const target = readFirstString(toolArgs, ['child_agent_id', 'agent_id', 'agentId', 'target'])
     const reason = readFirstString(toolArgs, ['reason'])
     if (target !== undefined && reason !== undefined) {
       return truncateInline(`${target} — ${reason}`, MAX_TOOL_TARGET_CHARS)
     }
     if (target !== undefined) {
       return truncateInline(target, MAX_TOOL_TARGET_CHARS)
+    }
+  }
+
+  if (normalized === 'complete_branch') {
+    const target = readFirstString(toolArgs, ['child_agent_id', 'agent_id', 'agentId', 'target'])
+    const summary = readFirstString(toolArgs, ['summary'])
+    if (target !== undefined && summary !== undefined) {
+      return truncateInline(`${target} — ${summary}`, MAX_TOOL_TARGET_CHARS)
+    }
+    if (target !== undefined) {
+      return truncateInline(target, MAX_TOOL_TARGET_CHARS)
+    }
+    if (summary !== undefined) {
+      return truncateInline(summary, MAX_TOOL_TARGET_CHARS)
     }
   }
 

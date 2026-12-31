@@ -172,10 +172,26 @@ export class UrgencyBandComponent implements Component {
   }
 
   isActive(): boolean {
-    return (
-      (this.state.urgency !== undefined && this.state.urgency !== null) ||
-      (this.state.pendingGate !== undefined && this.state.pendingGate !== null)
-    )
+    if (this.state.pendingGate !== undefined && this.state.pendingGate !== null) {
+      return true
+    }
+    const urgency = this.state.urgency
+    if (urgency === undefined || urgency === null) {
+      return false
+    }
+    if (urgency.kind === 'critical_stall') {
+      const target = this.state.agents.find((agent) => agent.id === urgency.agentId)
+      if (
+        target !== undefined &&
+        (target.status === 'completed' ||
+          target.status === 'pruned' ||
+          target.status === 'cancelled' ||
+          target.status === 'failed')
+      ) {
+        return false
+      }
+    }
+    return true
   }
 
   invalidate(): void {

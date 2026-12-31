@@ -492,6 +492,41 @@ export function pruneAgentSubtree(
   })
 }
 
+export function completeAgentSubtree(
+  db: DatabaseSync,
+  targetAgentId: string,
+  clock?: Clock,
+): AgentRecord[] {
+  return withTransaction(db, () => {
+    const target = getAgent(db, targetAgentId)
+    if (!target) {
+      throw new StoreNotFoundError(`Target agent "${targetAgentId}" not found`)
+    }
+
+    const subtree = [target, ...getAgentDescendants(db, targetAgentId)]
+    const toComplete = subtree.filter((agent) => !TERMINAL_AGENT_STATUSES.has(agent.status))
+    if (toComplete.length === 0) {
+      return []
+    }
+
+    const timestamp = nowIso(clock)
+    const updateStmt = db.prepare(
+      "UPDATE agents SET status = 'completed', last_activity_at = ?, updated_at = ? WHERE id = ?",
+    )
+    for (const agent of toComplete) {
+      updateStmt.run(timestamp, timestamp, agent.id)
+    }
+
+    return toComplete.map((agent) => {
+      const updated = getAgent(db, agent.id)
+      if (!updated) {
+        throw new StoreNotFoundError(`Agent "${agent.id}" not found after complete`)
+      }
+      return updated
+    })
+  })
+}
+
 export function resetOrphanedRunningAgents(
   db: DatabaseSync,
   runId: string,

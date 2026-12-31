@@ -9,7 +9,9 @@ import {
   type WatchdogConfig,
 } from '@/orchestrator/types'
 import {
+  DEFAULT_CHANNEL_NAMES,
   isLeadCoordinatorAgent,
+  LEAD_COORDINATOR_AGENT_ID,
   TERMINAL_AGENT_STATUSES,
   type AgentRecord,
   type ProposalRecord,
@@ -69,6 +71,12 @@ interface AgentProgressTracker {
   lastActivityMs: number
   stallReported: boolean
   autoExpansionCount: number
+  deliveredOutput: boolean
+}
+
+interface DeliveryState {
+  readonly deliveredAgentIds: ReadonlySet<string>
+  readonly routedProposalIds: ReadonlySet<string>
 }
 
 export interface SwarmWatchdogOptions {
@@ -214,6 +222,7 @@ export class SwarmWatchdog {
         lastActivityMs: now,
         stallReported: false,
         autoExpansionCount: 0,
+        deliveredOutput: false,
       }
       this.trackers.set(agentId, tracker)
     }
@@ -287,6 +296,8 @@ export class SwarmWatchdog {
       return false
     }
     this.seenFindingFingerprints.add(fingerprint)
+    const tracker = this.getOrCreateTracker(agentId)
+    tracker.deliveredOutput = true
     this.recordProgress(agentId)
     return true
   }
@@ -388,7 +399,16 @@ export class SwarmWatchdog {
     }
 
     // Check if the agent has an actively open or terminal-winning proposal.
-    if (this.hasOpenProposal(run, agent.id)) {
+    const deliveryState = this.collectDeliveryState()
+    if (this.hasOpenProposal(run, agent.id, deliveryState.routedProposalIds)) {
+      return null
+    }
+
+    // A depth >= 1 specialist child that already delivered substantive output (#findings or
+    // routed child deliverable) and is sleeping while its parent or root lead is actively
+    // synthesizing/evaluating is not stalled on clean exit.
+    if (this.isDeliveredChildAwaitingActiveCoordinator(run, agent, deliveryState, true)) {
+      this.refreshWaitClock(agent.id)
       return null
     }
 
@@ -457,6 +477,7 @@ export class SwarmWatchdog {
 
     const now = this.nowMs()
     const workers = this.store.listAgents(this.runId, { role: 'worker' })
+    const deliveryState = this.collectDeliveryState()
     const stalls: WatchdogStallDecision[] = []
 
     for (const agent of workers) {
@@ -467,7 +488,11 @@ export class SwarmWatchdog {
         this.refreshParentWaitClock(agent.id)
         continue
       }
-      if (this.hasOpenProposal(run, agent.id)) {
+      if (this.hasOpenProposal(run, agent.id, deliveryState.routedProposalIds)) {
+        this.refreshWaitClock(agent.id)
+        continue
+      }
+      if (this.isDeliveredChildAwaitingActiveCoordinator(run, agent, deliveryState, false)) {
         this.refreshWaitClock(agent.id)
         continue
       }
@@ -538,15 +563,128 @@ export class SwarmWatchdog {
     return framingTurns > 0 && attemptsUsed < this.leadFramingTurnBudget
   }
 
+  private collectDeliveryState(): DeliveryState {
+    const deliveredAgentIds = new Set<string>()
+    const routedProposalIds = new Set<string>()
+
+    for (const [agentId, tracker] of this.trackers) {
+      if (tracker.deliveredOutput) {
+        deliveredAgentIds.add(agentId)
+      }
+    }
+
+    const findingsChannel = this.store.getChannelByName(this.runId, DEFAULT_CHANNEL_NAMES.findings)
+    if (findingsChannel !== null) {
+      for (const message of this.store.listChannelMessages(this.runId, findingsChannel.id)) {
+        if (message.senderAgentId !== null) {
+          deliveredAgentIds.add(message.senderAgentId)
+        }
+        const metaAgentId = message.metadata?.['agentId']
+        if (typeof metaAgentId === 'string') {
+          deliveredAgentIds.add(metaAgentId)
+        }
+      }
+    }
+
+    for (const event of this.store.listEvents(this.runId, {
+      kind: 'child_proposal_routed_to_lead',
+    })) {
+      if (event.agentId !== null) {
+        deliveredAgentIds.add(event.agentId)
+      }
+      const payloadAgentId = event.payload['agentId']
+      if (typeof payloadAgentId === 'string') {
+        deliveredAgentIds.add(payloadAgentId)
+      }
+      const payloadProposalId = event.payload['proposalId']
+      if (typeof payloadProposalId === 'string') {
+        routedProposalIds.add(payloadProposalId)
+      }
+    }
+
+    return { deliveredAgentIds, routedProposalIds }
+  }
+
+  private isCoordinatorActive(
+    run: RunRecord,
+    coordinator: AgentRecord,
+    routedProposalIds: ReadonlySet<string>,
+    allowUnreadWake: boolean,
+  ): boolean {
+    if (TERMINAL_AGENT_STATUSES.has(coordinator.status)) {
+      return false
+    }
+    if (coordinator.status === 'running' || coordinator.status === 'queued') {
+      return true
+    }
+    if (this.hasOpenProposal(run, coordinator.id, routedProposalIds)) {
+      return true
+    }
+    if (allowUnreadWake && countWakeEligibleUnreadMessages(this.store, coordinator.id) > 0) {
+      return true
+    }
+    return false
+  }
+
+  private isDeliveredChildAwaitingActiveCoordinator(
+    run: RunRecord,
+    agent: AgentRecord,
+    deliveryState: DeliveryState,
+    allowUnreadWake: boolean,
+  ): boolean {
+    if (agent.depth < 1 || agent.status !== 'sleeping') {
+      return false
+    }
+    if (!deliveryState.deliveredAgentIds.has(agent.id)) {
+      return false
+    }
+
+    if (agent.parentId !== null) {
+      const parent = this.store.getAgent(agent.parentId)
+      if (
+        parent !== null &&
+        this.isCoordinatorActive(run, parent, deliveryState.routedProposalIds, allowUnreadWake)
+      ) {
+        return true
+      }
+    }
+
+    if (run.config['leadFraming'] !== false) {
+      const lead = this.store.getAgent(LEAD_COORDINATOR_AGENT_ID)
+      if (
+        lead !== null &&
+        lead.id !== agent.id &&
+        lead.id !== agent.parentId &&
+        lead.runId === run.id &&
+        isLeadCoordinatorAgent(lead) &&
+        this.isCoordinatorActive(run, lead, deliveryState.routedProposalIds, allowUnreadWake)
+      ) {
+        return true
+      }
+    }
+
+    return false
+  }
+
   private hasActiveChildren(agentId: string): boolean {
     const children = this.store.getAgentChildren(agentId)
     return children.some((child) => !TERMINAL_AGENT_STATUSES.has(child.status))
   }
 
-  private hasOpenProposal(run: RunRecord, agentId: string): boolean {
+  private hasOpenProposal(
+    run: RunRecord,
+    agentId: string,
+    routedProposalIds?: ReadonlySet<string>,
+  ): boolean {
     const proposals = this.store.listProposals(this.runId, { agentId })
+    const resolvedRoutedIds =
+      routedProposalIds ??
+      (run.verifyCmd === null ? this.collectDeliveryState().routedProposalIds : undefined)
     return proposals.some((proposal) => {
       if (this.ignoredProposalIds.has(proposal.id)) {
+        return false
+      }
+      if (resolvedRoutedIds?.has(proposal.id)) {
         return false
       }
       if (run.verifyCmd !== null) {

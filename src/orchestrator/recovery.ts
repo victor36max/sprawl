@@ -574,7 +574,10 @@ export interface ReconcileStoreEventsParams {
   readonly onAgentFailed?: (agent: AgentRecord, detail: string) => Promise<void>
   readonly onRequestQuiescenceCheck?: () => void
   readonly scheduleLaunch: (agentId: string, resumed: boolean) => void
+  readonly scheduleWake?: (agentId: string, reason: string, priority: number) => void
+  readonly notifiedAllChildrenDoneParents?: Set<string>
   readonly terminatePruned: (agentIds: readonly string[], reason: string) => Promise<void>
+  readonly stopCompleted?: (agentIds: readonly string[], reason: string) => Promise<void>
 }
 
 async function failReconciledChild(params: {
@@ -628,7 +631,10 @@ export async function reconcileStoreEvents(params: ReconcileStoreEventsParams): 
     onAgentFailed,
     onRequestQuiescenceCheck,
     scheduleLaunch,
+    scheduleWake,
+    notifiedAllChildrenDoneParents,
     terminatePruned,
+    stopCompleted,
   } = params
 
   let lastId = params.lastProcessedEventId
@@ -774,6 +780,103 @@ export async function reconcileStoreEvents(params: ReconcileStoreEventsParams): 
           prunedAgentIds: prunedIds,
           reason,
         })
+        onRequestQuiescenceCheck?.()
+      }
+    } else if (event.kind === 'branch_completed') {
+      const completedIds = Array.isArray(event.payload['completedAgentIds'])
+        ? (event.payload['completedAgentIds'] as unknown[]).filter(
+            (id): id is string => typeof id === 'string',
+          )
+        : []
+      const summary = typeof event.payload['summary'] === 'string' ? event.payload['summary'] : null
+      const callerAgentId =
+        typeof event.payload['callerAgentId'] === 'string'
+          ? event.payload['callerAgentId']
+          : (event.agentId ?? '')
+      const parentAgentId =
+        typeof event.payload['parentAgentId'] === 'string' ? event.payload['parentAgentId'] : null
+      const targetAgentId =
+        typeof event.payload['targetAgentId'] === 'string'
+          ? event.payload['targetAgentId']
+          : (completedIds[0] ?? '')
+      const rawPrevStatuses = event.payload['previousStatuses']
+      const prevStatusById = new Map<string, unknown>(
+        typeof rawPrevStatuses === 'object' &&
+          rawPrevStatuses !== null &&
+          !Array.isArray(rawPrevStatuses)
+          ? Object.entries(rawPrevStatuses)
+          : [],
+      )
+
+      if (completedIds.length > 0) {
+        // Stop idle/sleeping completed processes while letting a currently in-turn self-caller
+        // finish its active turn boundary cleanly (agent-runner releases its slot on turn_complete).
+        const idsToStop = completedIds.filter(
+          (id) => !(id === callerAgentId && router.isInTurn(id)),
+        )
+        if (idsToStop.length > 0) {
+          await stopCompleted?.(idsToStop, summary ?? `Branch ${targetAgentId} completed`)
+        }
+        const timestamp = nowIso(clock)
+        for (const id of completedIds) {
+          const completedAgent = store.getAgent(id)
+          if (completedAgent !== null) {
+            const rawPrev = prevStatusById.get(id)
+            const previousStatus: AgentRecord['status'] =
+              rawPrev === 'queued' ||
+              rawPrev === 'running' ||
+              rawPrev === 'sleeping' ||
+              rawPrev === 'pruned' ||
+              rawPrev === 'completed' ||
+              rawPrev === 'failed' ||
+              rawPrev === 'cancelled'
+                ? rawPrev
+                : 'sleeping'
+            emit?.({
+              type: 'agent_status_changed',
+              runId,
+              timestamp,
+              agent: completedAgent,
+              previousStatus,
+            })
+          }
+        }
+        emit?.({
+          type: 'branch_completed',
+          runId,
+          timestamp,
+          callerAgentId,
+          parentAgentId,
+          targetAgentId,
+          completedAgentIds: completedIds,
+          summary,
+        })
+        if (parentAgentId !== null) {
+          watchdog.refreshParentWaitClock(parentAgentId)
+          if (parentAgentId !== callerAgentId) {
+            const parent = store.getAgent(parentAgentId)
+            if (
+              parent !== null &&
+              parent.status === 'sleeping' &&
+              !(notifiedAllChildrenDoneParents?.has(parent.id) ?? false)
+            ) {
+              const children = store.getAgentChildren(parent.id)
+              if (
+                children.length > 0 &&
+                children.every((child) => TERMINAL_AGENT_STATUSES.has(child.status))
+              ) {
+                notifiedAllChildrenDoneParents?.add(parent.id)
+                const childSummary = children.map((c) => `${c.id}:${c.status}`).join(', ')
+                router.enqueueDirectPrompt(
+                  parent.id,
+                  `All child branches under \`${parent.id}\` have finished (${childSummary}). Synthesize findings to call \`propose_solution\`, spawn a new cohort if budget permits, or conclude.`,
+                  { reason: 'all_children_completed', priority: 12 },
+                )
+                scheduleWake?.(parent.id, 'all_children_completed', 12)
+              }
+            }
+          }
+        }
         onRequestQuiescenceCheck?.()
       }
     } else if (event.kind === 'solution_proposed') {

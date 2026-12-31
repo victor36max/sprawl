@@ -230,10 +230,13 @@ export function resolveHatchState(agent: AgentNodeView): HatchState {
   if (agent.status === 'pruned' || agent.status === 'failed' || agent.status === 'cancelled') {
     return 'conflict'
   }
+  if (agent.status === 'completed') {
+    return 'leading'
+  }
   if (agent.isStalled) {
     return agent.status === 'sleeping' ? 'sleeping' : 'conflict'
   }
-  if (agent.isLeading || agent.status === 'completed') {
+  if (agent.isLeading) {
     return 'leading'
   }
   if (agent.status === 'running') {

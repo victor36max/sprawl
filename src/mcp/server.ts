@@ -6,6 +6,7 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js'
 import { SprawlToolService } from '@/mcp/tool-service'
 import {
+  completeBranchInputSchema,
   normalizeMcpToolError,
   postMessageInputSchema,
   proposeSolutionInputSchema,
@@ -55,7 +56,7 @@ async function runToolSafely(fn: () => unknown): Promise<CallToolResult> {
 
 /**
  * Creates an `McpServer` instance scoped to a specific `(runId, agentId)` context
- * exposing all 5 sprawl coordination tools backed by `SprawlToolService`.
+ * exposing all 6 sprawl coordination tools backed by `SprawlToolService`.
  */
 export function createAgentMcpServer(
   service: SprawlToolService,
@@ -130,6 +131,22 @@ export function createAgentMcpServer(
         service.pruneBranch(context, {
           child_agent_id: args.child_agent_id,
           reason: args.reason,
+        }),
+      ),
+  )
+
+  server.registerTool(
+    'complete_branch',
+    {
+      description:
+        'Cleanly mark a finished specialist branch (and any non-terminal descendants) completed — distinct from prune_branch dead-ends. A depth >= 1 child may omit child_agent_id to mark itself complete after posting verified #findings; a parent may pass child_agent_id to mark a finished descendant track complete. Stops idle processes to free concurrency slots while preserving findings and workspaces intact.',
+      inputSchema: completeBranchInputSchema.shape,
+    },
+    async (args) =>
+      runToolSafely(() =>
+        service.completeBranch(context, {
+          ...(args.child_agent_id !== undefined ? { child_agent_id: args.child_agent_id } : {}),
+          ...(args.summary !== undefined ? { summary: args.summary } : {}),
         }),
       ),
   )

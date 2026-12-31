@@ -619,10 +619,35 @@ export class TuiOrchestratorBridge {
         break
 
       case 'agent_status_changed':
-        if (event.agent.status === 'running' || event.agent.status === 'completed') {
+        if (event.agent.status === 'running' || TERMINAL_AGENT_STATUSES.has(event.agent.status)) {
           this.stalledAgents.delete(event.agent.id)
         }
         break
+
+      case 'branch_pruned':
+        for (const id of event.prunedAgentIds) {
+          this.stalledAgents.delete(id)
+        }
+        break
+
+      case 'branch_completed': {
+        for (const id of event.completedAgentIds) {
+          this.stalledAgents.delete(id)
+        }
+        const completedLabel = event.completedAgentIds.join(', ')
+        const summarySuffix =
+          event.summary !== null && event.summary.trim().length > 0
+            ? ` — ${event.summary.trim()}`
+            : ''
+        this.pushStreamEntry({
+          agentId: event.targetAgentId,
+          timestamp: formatClockTime(event.timestamp),
+          kind: 'system',
+          eventKind: 'system',
+          text: `Completed track (${completedLabel})${summarySuffix}`,
+        })
+        break
+      }
 
       case 'children_spawned': {
         this.stalledAgents.delete(event.parentId)
@@ -657,6 +682,11 @@ export class TuiOrchestratorBridge {
         break
 
       case 'watchdog_stall_detected': {
+        const stalledAgent = this.store.isOpen ? this.store.getAgent(event.agentId) : null
+        if (stalledAgent !== null && TERMINAL_AGENT_STATUSES.has(stalledAgent.status)) {
+          this.stalledAgents.delete(event.agentId)
+          break
+        }
         const stalledRun = this.store.getRun(event.runId)
         const remainingBudget =
           stalledRun !== null
@@ -793,12 +823,21 @@ export class TuiOrchestratorBridge {
           : (latestPoint.deltaLabel ?? String(latestPoint.score))
         : undefined
 
+    for (const stalledId of this.stalledAgents.keys()) {
+      const worker = workerById.get(stalledId)
+      if (worker !== undefined && TERMINAL_AGENT_STATUSES.has(worker.status)) {
+        this.stalledAgents.delete(stalledId)
+      }
+    }
+
     let currentDepth = 0
     const agentViews: AgentNodeView[] = workers.map((agent) => {
       if (agent.depth > currentDepth) {
         currentDepth = agent.depth
       }
-      const stallInfo = this.stalledAgents.get(agent.id)
+      const stallInfo = TERMINAL_AGENT_STATUSES.has(agent.status)
+        ? undefined
+        : this.stalledAgents.get(agent.id)
       const score = bestScoreByAgent.get(agent.id)
       const deltaLabel =
         score !== undefined

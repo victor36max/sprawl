@@ -151,7 +151,7 @@ describe('LocalMcpServer end-to-end over Streamable HTTP and stdio', () => {
     return { store, run, channels, a1, a2 }
   }
 
-  it('exposes all 5 tools via real MCP Client over 127.0.0.1:0, enforces diversity/ownership/watermarks, and closes cleanly', async () => {
+  it('exposes all 6 tools via real MCP Client over 127.0.0.1:0, enforces diversity/ownership/watermarks, and closes cleanly', async () => {
     const { store, run, a1, a2 } = createDiskFixture()
     const onMessagePosted = vi.fn()
     const onChildrenSpawned = vi.fn()
@@ -183,9 +183,10 @@ describe('LocalMcpServer end-to-end over Streamable HTTP and stdio', () => {
     const a2Conn = await connectHttpClient(server.getAgentEndpointUrl(a2.id, run.id))
     cleanups.push(() => a2Conn.close())
 
-    // 1. Verify all 5 tools are listed
+    // 1. Verify all 6 tools are listed
     const listed = await a1Conn.client.listTools()
     expect(listed.tools.map((tool) => tool.name).toSorted()).toEqual([
+      'complete_branch',
       'post_message',
       'propose_solution',
       'prune_branch',
@@ -311,6 +312,21 @@ describe('LocalMcpServer end-to-end over Streamable HTTP and stdio', () => {
     expect(goodPruneRes.isError).toBe(false)
     expect(onBranchPruned).toHaveBeenCalledTimes(1)
 
+    // 6b. complete_branch allows parent to mark surviving child completed without #dead-ends
+    const survivingChildId = spawnedChildren[1]!.id
+    const completeRes = parseCallToolResult(
+      await a1Conn.client.callTool({
+        name: 'complete_branch',
+        arguments: {
+          child_agent_id: survivingChildId,
+          summary: 'Dictionary slab benchmarks delivered to #findings',
+        },
+      }),
+    )
+    expect(completeRes.isError).toBe(false)
+    expect(completeRes.data['alreadyCompleted']).toBe(false)
+    expect(store.getAgent(survivingChildId)?.status).toBe('completed')
+
     // 7. propose_solution records proposal
     const proposeRes = parseCallToolResult(
       await a2Conn.client.callTool({
@@ -374,7 +390,7 @@ describe('LocalMcpServer end-to-end over Streamable HTTP and stdio', () => {
     )
     cleanups.push(() => queryConn.close())
     const tools = await queryConn.client.listTools()
-    expect(tools.tools).toHaveLength(5)
+    expect(tools.tools).toHaveLength(6)
   })
 
   it('supports per-agent stdio MCP transport via connectStdioMcpServer', async () => {

@@ -93,11 +93,21 @@ export class LineageTreeRowsComponent implements Component {
     this.cachedLines = undefined
   }
 
+  private isEffectivelyStalled(agent: FlattenedTreeRow['agent']): boolean {
+    return (
+      agent.isStalled === true &&
+      agent.status !== 'completed' &&
+      agent.status !== 'pruned' &&
+      agent.status !== 'failed' &&
+      agent.status !== 'cancelled'
+    )
+  }
+
   private formatRightGutter(row: FlattenedTreeRow, compact: boolean): string {
     const { agent } = row
     const { theme } = this
 
-    if (agent.isStalled) {
+    if (this.isEffectivelyStalled(agent)) {
       const spawnText =
         agent.stallSpawnCount !== undefined
           ? compact
@@ -151,7 +161,7 @@ export class LineageTreeRowsComponent implements Component {
     const styledPrefix = prefix.length > 0 ? theme.style(prefix, 'Z6') : ''
     const hatch = theme.hatch(
       hatchState,
-      isSelected && (hatchState === 'leading' || agent.isStalled),
+      isSelected && (hatchState === 'leading' || this.isEffectivelyStalled(agent)),
     )
     const rightGutter = this.formatRightGutter(row, compact)
     const paddedRight = compact ? rightGutter : `${rightGutter} `

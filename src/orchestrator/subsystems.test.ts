@@ -125,6 +125,8 @@ describe('orchestrator/subsystems', () => {
       notifiedAllChildrenDoneParents: new Set(['a0']),
       scheduleAgentLaunch: (agentId) => launched.push(agentId),
       terminateAndCleanupPrunedAgents: async () => {},
+      stopCompletedAgents: async () => {},
+      clearCompletedSelfAgent: () => {},
       reconcileOutOfProcessEvents: async () => {},
       checkAndHandleRunCaps: async () => false,
       handleWatchdogStall: async () => {},

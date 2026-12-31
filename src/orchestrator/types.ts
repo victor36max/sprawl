@@ -163,6 +163,14 @@ export type OrchestratorEvent =
       readonly reason: string
     })
   | (OrchestratorEventBase & {
+      readonly type: 'branch_completed'
+      readonly callerAgentId: string
+      readonly parentAgentId: string | null
+      readonly targetAgentId: string
+      readonly completedAgentIds: readonly string[]
+      readonly summary: string | null
+    })
+  | (OrchestratorEventBase & {
       readonly type: 'proposal_created'
       readonly proposal: ProposalRecord
     })

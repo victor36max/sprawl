@@ -5,6 +5,7 @@ import {
   postMessageInputSchema,
   SprawlToolService,
   spawnChildrenInputSchema,
+  type CompleteBranchToolResult,
   type PostMessageToolResult,
   type ProposeSolutionToolResult,
   type PruneBranchToolResult,
@@ -72,6 +73,7 @@ export function formatCtlHelp(): string {
     '  sprawl-ctl read-messages [--channel <name>] [--unread-only | --all] [--limit <N>] [--json]',
     "  sprawl-ctl spawn-children --children '<json-array>' [--json]  (choose 1..maxBranch distinct children)",
     '  sprawl-ctl prune-branch --child <agent-id> --reason "<text>" [--json]',
+    '  sprawl-ctl complete-branch [--child <agent-id>] [--summary "<text>"] [--json]',
     '  sprawl-ctl propose-solution --summary "<text>" [--artifacts <paths...>] [--json]',
     '',
     'Environment:',
@@ -233,6 +235,7 @@ type CtlCommandOutput =
   | { readonly kind: 'read-messages'; readonly result: ReadMessagesToolResult }
   | { readonly kind: 'spawn-children'; readonly result: SpawnChildrenToolResult }
   | { readonly kind: 'prune-branch'; readonly result: PruneBranchToolResult }
+  | { readonly kind: 'complete-branch'; readonly result: CompleteBranchToolResult }
   | { readonly kind: 'propose-solution'; readonly result: ProposeSolutionToolResult }
 
 function formatZodIssues(
@@ -294,6 +297,13 @@ function formatSuccessOutput(output: CtlCommandOutput, asJson: boolean): string 
         return `Branch ${result.targetAgentId} was already pruned (0 active agents affected).\n`
       }
       return `Pruned ${result.targetAgentId} (${String(result.prunedAgents.length)} agent(s) marked pruned); logged summary #${String(result.deadEndsMessage.id)} to #dead-ends.\n`
+    }
+    case 'complete-branch': {
+      const { result } = output
+      if (result.alreadyCompleted) {
+        return `Branch ${result.targetAgentId} was already completed (0 active agents affected).\n`
+      }
+      return `Completed ${result.targetAgentId} (${String(result.completedAgents.length)} agent(s) marked completed; findings and workspace preserved).\n`
     }
     case 'propose-solution': {
       const { result } = output
@@ -378,6 +388,7 @@ export async function runCtl(
     'read-messages',
     'spawn-children',
     'prune-branch',
+    'complete-branch',
     'propose-solution',
   ])
 
@@ -510,6 +521,17 @@ export async function runCtl(
           reason,
         })
         output = { kind: 'prune-branch', result }
+        break
+      }
+
+      case 'complete-branch': {
+        const childAgentId = flags.singles.get('child') ?? flags.singles.get('child-agent-id')
+        const summary = flags.singles.get('summary')
+        const result = await service.completeBranch(resolved.context, {
+          ...(childAgentId !== undefined ? { child_agent_id: childAgentId } : {}),
+          ...(summary !== undefined ? { summary } : {}),
+        })
+        output = { kind: 'complete-branch', result }
         break
       }
 

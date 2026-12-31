@@ -4276,4 +4276,272 @@ describe('SwarmOrchestrator stateful lifecycle tests', () => {
     expect(result.winnerProposal?.summary).toContain('Final Lead Synthesis')
     expect(harness.getActiveHandleIds()).toEqual([])
   })
+
+  it('reproduces the 5-child leadFraming fidgetry lifecycle with zero false watchdog stalls across >180s synthesis, Critic iteration, and complete_branch (MCP + sprawl-ctl)', async () => {
+    const root = makeTempDir('sprawl-fidgetry-e2e-')
+    const detection = await detectWorkspace(root)
+    const wm = createWorkspaceManager({ runId: 'orch-fidgetry-e2e', detection })
+    await wm.init()
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    const { runCtl } = await import('@/cli/ctl-core')
+
+    let nowMs = 100_000
+    const watchdogStallEvents: Array<{ readonly agentId: string; readonly reason: string }> = []
+    const completedBranchEvents: string[] = []
+    let a0Spawned = false
+    let a0SynthesisStarted = false
+    let a0ProposalCount = 0
+    let criticCalls = 0
+    let a4WorkspacePath = ''
+    let a5WorkspacePath = ''
+    let a3WorkspacePath = ''
+    let a3ArtifactReadableDuringSynthesis = false
+    let a4ArtifactReadableDuringSynthesis = false
+    let a5ArtifactReadableDuringSynthesis = false
+
+    const harness = createScriptedDrivers({
+      scripts: (agentId) => {
+        if (agentId.startsWith('critic-')) {
+          criticCalls += 1
+          const verdictCall = criticCalls
+          return {
+            async onStart(ctx) {
+              // Simulate a slow Critic audit exceeding the 180s child idle budget
+              nowMs += 200_000
+              await new Promise((resolve) => setTimeout(resolve, 45))
+              if (verdictCall === 1) {
+                ctx.queue.push({
+                  type: 'text',
+                  text: JSON.stringify({
+                    verdict: 'rejected',
+                    critique: 'Add quantitative tolerance table from all five tracks.',
+                    issues: ['Missing quantitative tolerance table'],
+                  }),
+                })
+              } else {
+                ctx.queue.push({
+                  type: 'text',
+                  text: JSON.stringify({
+                    verdict: 'approved',
+                    critique: 'All five tracks synthesized with verified tolerances.',
+                    issues: [],
+                  }),
+                })
+              }
+              ctx.queue.push({ type: 'turn_complete' })
+              ctx.queue.push({ type: 'exit', exitCode: 0 })
+            },
+          }
+        }
+
+        if (agentId === 'a0') {
+          const runSynthesisAndPropose = async (ctx: FakeAgentContext) => {
+            const findingsChannel = store.getChannelByName(ctx.options.runId, '#findings')
+            const deliveredSenders = new Set(
+              (findingsChannel !== null
+                ? store.listChannelMessages(ctx.options.runId, findingsChannel.id)
+                : []
+              )
+                .map((m) => m.senderAgentId)
+                .filter((id): id is string => id !== null && id !== 'a0'),
+            )
+            if (deliveredSenders.size < 5) {
+              // Wait until all 5 children have delivered
+              ctx.queue.push({ type: 'turn_complete' })
+              return
+            }
+            if (!a0SynthesisStarted) {
+              a0SynthesisStarted = true
+              // Simulate a0 actively working for 240s (> 180s depth-1 idle budget) with heartbeats
+              for (let step = 0; step < 4; step += 1) {
+                nowMs += 60_000
+                ctx.queue.push({
+                  type: 'text',
+                  text: `Synthesizing track findings step ${String(step + 1)}/4...`,
+                })
+                await new Promise((resolve) => setTimeout(resolve, 30))
+              }
+              // Parent a0 cleanly retires sleeping child a3 via MCP complete_branch
+              await ctx.mcp('complete_branch', {
+                child_agent_id: 'a3',
+                summary: 'Track a3 findings integrated into synthesis',
+              })
+              // Workspaces for completed tracks (a3, a4, a5) must remain intact during a0 synthesis
+              a3ArtifactReadableDuringSynthesis = existsSync(
+                join(a3WorkspacePath, 'a3-artifact.txt'),
+              )
+              a4ArtifactReadableDuringSynthesis = existsSync(
+                join(a4WorkspacePath, 'a4-artifact.txt'),
+              )
+              a5ArtifactReadableDuringSynthesis = existsSync(
+                join(a5WorkspacePath, 'a5-artifact.txt'),
+              )
+              a0ProposalCount += 1
+              await ctx.mcp('propose_solution', {
+                summary: 'Draft synthesis v1 from a1..a5 findings',
+              })
+              ctx.queue.push({ type: 'turn_complete' })
+              return
+            }
+            if (a0ProposalCount === 1) {
+              // Second synthesis pass after Critic rejection, again exceeding 180s while children sleep
+              nowMs += 200_000
+              ctx.queue.push({
+                type: 'text',
+                text: 'Revising synthesis with quantitative tolerance table...',
+              })
+              await new Promise((resolve) => setTimeout(resolve, 35))
+              a0ProposalCount += 1
+              await ctx.mcp('propose_solution', {
+                summary: 'Final synthesis v2 integrating all five verified specialist tracks',
+              })
+            }
+            ctx.queue.push({ type: 'turn_complete' })
+          }
+
+          return {
+            async onStart(ctx) {
+              if (!a0Spawned) {
+                a0Spawned = true
+                await ctx.mcp('post_message', {
+                  channel: 'scoped',
+                  body: 'Splitting geometry investigation into 5 specialist tracks.',
+                })
+                await ctx.mcp('spawn_children', {
+                  children: [
+                    {
+                      hypothesis: 'Audit spring detent clearance tolerances in CAD mesh',
+                      angle: 'Mechanical interference geometry analysis',
+                    },
+                    {
+                      hypothesis: 'Evaluate PETG anisotropic layer adhesion under shear load',
+                      angle: 'Polymer material fatigue modeling',
+                    },
+                    {
+                      hypothesis: 'Measure acoustic click resonance across cavity wall thicknesses',
+                      angle: 'Vibro-acoustic frequency profiling',
+                    },
+                    {
+                      hypothesis: 'Optimize print-in-place overhang bridging without supports',
+                      angle: 'Additive manufacturing toolpath constraints',
+                    },
+                    {
+                      hypothesis: 'Benchmark ergonomic thumb actuation force distribution curve',
+                      angle: 'Human-factors tactile force calibration',
+                    },
+                  ],
+                })
+                ctx.queue.push({ type: 'turn_complete' })
+                return
+              }
+              await runSynthesisAndPropose(ctx)
+            },
+            async onTurn(ctx) {
+              await runSynthesisAndPropose(ctx)
+            },
+          }
+        }
+
+        // Five specialist children:
+        // - a1, a2: post #findings and settle to sleeping (stay exempt while a0 runs & Critic iterates)
+        // - a3: posts #findings and settles to sleeping, later retired by a0 via complete_branch
+        // - a4: posts #findings and self-completes via MCP complete_branch
+        // - a5: posts #findings and self-completes via out-of-process sprawl-ctl complete-branch
+        return {
+          async onStart(ctx) {
+            writeFileSync(
+              join(ctx.options.workspacePath, `${agentId}-artifact.txt`),
+              `artifact from ${agentId}\n`,
+              'utf8',
+            )
+            if (agentId === 'a3') {
+              a3WorkspacePath = ctx.options.workspacePath
+            } else if (agentId === 'a4') {
+              a4WorkspacePath = ctx.options.workspacePath
+            } else if (agentId === 'a5') {
+              a5WorkspacePath = ctx.options.workspacePath
+            }
+            await ctx.mcp('post_message', {
+              channel: 'findings',
+              body: `Verified specialist result from ${agentId}: tolerance 0.15mm confirmed.`,
+            })
+
+            if (agentId === 'a4') {
+              await ctx.mcp('complete_branch', {
+                summary: 'Overhang bridging study complete',
+              })
+            } else if (agentId === 'a5') {
+              const ctlRes = await runCtl(
+                ['complete-branch', '--summary', 'Ergonomic force calibration complete', '--json'],
+                {
+                  env: {
+                    SPRAWL_RUN_ID: ctx.options.runId,
+                    SPRAWL_AGENT_ID: agentId,
+                    SPRAWL_DB_PATH: store.dbPath,
+                  },
+                },
+              )
+              expect(ctlRes.exitCode).toBe(0)
+            }
+            ctx.queue.push({ type: 'turn_complete' })
+          },
+          onTurn(ctx) {
+            // Acknowledge sibling #findings updates and settle back into sleeping while a0 synthesizes
+            ctx.queue.push({ type: 'turn_complete' })
+          },
+        }
+      },
+    })
+
+    const orch = trackOrchestrator(
+      createSwarmOrchestrator({
+        store,
+        workspaceManager: wm,
+        drivers: harness.drivers,
+        config: makeConfig({
+          branchFactor: 5,
+          leadFraming: true,
+          maxDepth: 2,
+          maxAgents: 10,
+          maxConcurrent: 6,
+          headless: true,
+        }),
+        prompt: 'Design an optimized 3D-printable fidget slider mechanism',
+        runId: 'orch-fidgetry-e2e',
+        nowMs: () => nowMs,
+        watchdog: { intervalMs: 15, defaultIdleMs: 180_000 },
+      }),
+    )
+
+    orch.onEvent((event) => {
+      if (event.type === 'watchdog_stall_detected') {
+        watchdogStallEvents.push({ agentId: event.agentId, reason: event.reason })
+      } else if (event.type === 'branch_completed') {
+        completedBranchEvents.push(event.targetAgentId)
+      }
+    })
+
+    const result = await orch.start()
+
+    expect(result.outcome).toBe('accepted')
+    expect(result.winnerAgent?.id).toBe('a0')
+    expect(criticCalls).toBe(2)
+    expect(watchdogStallEvents).toEqual([])
+    expect(completedBranchEvents.toSorted()).toEqual(['a3', 'a4', 'a5'])
+
+    // Completed tracks preserved their completed status, workspaces (during synthesis), and #findings (zero #dead-ends)
+    expect(store.getAgent('a3')?.status).toBe('completed')
+    expect(store.getAgent('a4')?.status).toBe('completed')
+    expect(store.getAgent('a5')?.status).toBe('completed')
+    expect(a3ArtifactReadableDuringSynthesis).toBe(true)
+    expect(a4ArtifactReadableDuringSynthesis).toBe(true)
+    expect(a5ArtifactReadableDuringSynthesis).toBe(true)
+    const deadEndsChannel = store.getChannelByName(result.run.id, '#dead-ends')
+    expect(
+      deadEndsChannel !== null ? store.listChannelMessages(result.run.id, deadEndsChannel.id) : [],
+    ).toEqual([])
+    expect(harness.getActiveHandleIds()).toEqual([])
+  }, 15_000)
 })

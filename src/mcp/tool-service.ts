@@ -7,6 +7,7 @@ import {
   type DiversityThresholds,
 } from '@/mcp/diversity'
 import {
+  completeBranchInputSchema,
   McpToolError,
   normalizeMcpToolError,
   postMessageInputSchema,
@@ -14,6 +15,8 @@ import {
   pruneBranchInputSchema,
   readMessagesInputSchema,
   spawnChildrenInputSchema,
+  type CompleteBranchToolInput,
+  type CompleteBranchToolResult,
   type HarnessPoolProfile,
   type MessageWithChannel,
   type PostMessageToolInput,
@@ -786,6 +789,154 @@ export class SprawlToolService {
         deadEndsMessage: outcome.deadEndsMessage,
         alreadyPruned: false,
         reason: input.reason,
+      }
+    } catch (error) {
+      throw normalizeStoreError(error)
+    }
+  }
+
+  async completeBranch(
+    context: ToolExecutionContext,
+    rawInput: CompleteBranchToolInput = {},
+  ): Promise<CompleteBranchToolResult> {
+    try {
+      const input = parseOrThrow(completeBranchInputSchema, rawInput)
+      const summary = input.summary ?? null
+
+      const outcome = this.store.transaction(() => {
+        const { run, agent: caller } = this.resolveRunAndAgent(context)
+        this.assertAgentNotTerminal(caller, 'complete_branch')
+
+        const targetId = input.child_agent_id ?? caller.id
+        const isSelf = targetId === caller.id
+
+        let target: AgentRecord
+        if (isSelf) {
+          if (caller.depth < 1) {
+            throw new McpToolError(
+              'INVALID_INPUT',
+              `Root agent "${caller.id}" at depth 0 cannot self-complete via complete_branch; call propose_solution to submit the run answer or pass child_agent_id to mark a finished child track complete.`,
+              { callerAgentId: caller.id, depth: caller.depth },
+            )
+          }
+          target = caller
+        } else {
+          const loaded = this.store.getAgent(targetId)
+          if (!loaded) {
+            throw new McpToolError('NOT_FOUND', `Target child agent "${targetId}" not found`)
+          }
+          if (loaded.runId !== run.id) {
+            throw new McpToolError(
+              'OWNERSHIP_VIOLATION',
+              `Agent "${loaded.id}" belongs to run "${loaded.runId}", not "${run.id}"`,
+            )
+          }
+          if (!this.store.isAgentDescendant(caller.id, loaded.id)) {
+            throw new McpToolError(
+              'OWNERSHIP_VIOLATION',
+              `Agent "${caller.id}" cannot complete "${loaded.id}": an agent may only complete itself (at depth >= 1) or its own descendants.`,
+              { callerAgentId: caller.id, targetAgentId: loaded.id },
+            )
+          }
+          target = loaded
+        }
+
+        const subtreeBefore = [target, ...this.store.getAgentDescendants(target.id)]
+        const previousStatuses: Record<string, AgentRecord['status']> = {}
+        for (const member of subtreeBefore) {
+          if (!TERMINAL_AGENT_STATUSES.has(member.status)) {
+            previousStatuses[member.id] = member.status
+          }
+        }
+
+        const completed = this.store.completeAgentSubtree(target.id)
+        if (completed.length === 0) {
+          if (target.status === 'completed') {
+            return {
+              runId: run.id,
+              callerId: caller.id,
+              parentId: target.parentId,
+              targetId: target.id,
+              isSelf,
+              alreadyCompleted: true as const,
+              completedAgents: [] as AgentRecord[],
+              previousStatuses: {} as Readonly<Record<string, AgentRecord['status']>>,
+            }
+          }
+          throw new McpToolError(
+            'AGENT_NOT_ACTIVE',
+            `Cannot complete branch "${target.id}": target is already in terminal status "${target.status}" and has no active descendants.`,
+            { targetAgentId: target.id, status: target.status },
+          )
+        }
+
+        if (!isSelf) {
+          this.store.touchAgentActivity(caller.id)
+        }
+
+        this.store.appendEvent({
+          runId: run.id,
+          agentId: caller.id,
+          kind: 'branch_completed',
+          payload: {
+            callerAgentId: caller.id,
+            parentAgentId: target.parentId,
+            targetAgentId: target.id,
+            completedAgentIds: completed.map((agent) => agent.id),
+            previousStatuses,
+            summary,
+          },
+        })
+
+        return {
+          runId: run.id,
+          callerId: caller.id,
+          parentId: target.parentId,
+          targetId: target.id,
+          isSelf,
+          alreadyCompleted: false as const,
+          completedAgents: completed,
+          previousStatuses,
+        }
+      })
+
+      if (outcome.alreadyCompleted) {
+        return {
+          targetAgentId: outcome.targetId,
+          completedAgents: [],
+          alreadyCompleted: true,
+          summary,
+        }
+      }
+
+      // Stop non-self completed agents immediately to release concurrency slots while keeping
+      // workspaces and #findings intact. If a running child completed itself mid-MCP call, let
+      // the HTTP response return cleanly so agent-runner releases its slot at turn_complete/exit.
+      const stopIds = outcome.completedAgents
+        .map((agent) => agent.id)
+        .filter((id) => !(outcome.isSelf && id === outcome.callerId))
+      if (stopIds.length > 0) {
+        await this.callbacks.stopCompletedAgentSubtree?.(
+          stopIds,
+          summary ?? `Branch ${outcome.targetId} completed`,
+        )
+      }
+
+      await this.callbacks.onBranchCompleted?.({
+        runId: outcome.runId,
+        callerAgentId: outcome.callerId,
+        parentAgentId: outcome.parentId,
+        targetAgentId: outcome.targetId,
+        completedAgents: outcome.completedAgents,
+        previousStatuses: outcome.previousStatuses,
+        summary,
+      })
+
+      return {
+        targetAgentId: outcome.targetId,
+        completedAgents: outcome.completedAgents,
+        alreadyCompleted: false,
+        summary,
       }
     } catch (error) {
       throw normalizeStoreError(error)

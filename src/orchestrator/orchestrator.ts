@@ -556,6 +556,8 @@ export class SwarmOrchestrator {
       scheduleAgentLaunch: (agentId, options) => this.scheduleAgentLaunch(agentId, options),
       terminateAndCleanupPrunedAgents: (agentIds, reason) =>
         this.terminateAndCleanupPrunedAgents(agentIds, reason),
+      stopCompletedAgents: (agentIds, reason) => this.stopCompletedAgents(agentIds, reason),
+      clearCompletedSelfAgent: (agentId, reason) => this.clearCompletedSelfAgent(agentId, reason),
       reconcileOutOfProcessEvents: () => this.reconcileOutOfProcessEvents(),
       checkAndHandleRunCaps: () => this.checkAndHandleRunCaps(),
       handleWatchdogStall: (decision) => this.handleWatchdogStall(decision),
@@ -798,7 +800,11 @@ export class SwarmOrchestrator {
       onRequestQuiescenceCheck: () => this.requestQuiescenceCheck(),
       scheduleLaunch: (agentId, resumed) =>
         this.scheduleAgentLaunch(agentId, { resumed, priority: 0 }),
+      scheduleWake: (agentId, reason, priority) =>
+        this.scheduleAgentWake(agentId, reason, priority),
+      notifiedAllChildrenDoneParents: this.notifiedAllChildrenDoneParents,
       terminatePruned: (agentIds, reason) => this.terminateAndCleanupPrunedAgents(agentIds, reason),
+      stopCompleted: (agentIds, reason) => this.stopCompletedAgents(agentIds, reason),
     })
   }
 
@@ -1049,6 +1055,24 @@ export class SwarmOrchestrator {
       reason,
       stopAgent: (id) => this.runner.stopAgent(id, 'SIGTERM'),
     })
+  }
+
+  private clearCompletedSelfAgent(agentId: string, reason: string): void {
+    this.semaphore.cancelQueued(agentId, reason)
+    this.scheduledAgents.delete(agentId)
+    this.pendingWakeAgents.delete(agentId)
+    this.router.clearAgent(agentId)
+  }
+
+  private async stopCompletedAgents(agentIds: readonly string[], reason: string): Promise<void> {
+    for (const id of agentIds) {
+      this.semaphore.cancelQueued(id, reason)
+      this.scheduledAgents.delete(id)
+      this.pendingWakeAgents.delete(id)
+      this.router.clearAgent(id)
+    }
+    // Intentionally preserve workspaces and #findings for synthesis (unlike prune_branch).
+    await Promise.allSettled(agentIds.map((id) => this.runner.stopAgent(id, 'SIGTERM')))
   }
 
   private markStoreEventHandled(

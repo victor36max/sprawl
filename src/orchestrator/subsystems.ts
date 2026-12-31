@@ -3,6 +3,7 @@ import type { ResolvedRunConfig } from '@/config/loader'
 import { LocalMcpServer } from '@/mcp/server'
 import { SprawlToolService } from '@/mcp/tool-service'
 import type {
+  BranchCompletedEvent,
   BranchPrunedEvent,
   ChildrenSpawnedEvent,
   MessagePostedEvent,
@@ -23,6 +24,7 @@ import type { OrchestratorEvent, SwarmOrchestratorOptions } from '@/orchestrator
 import { SwarmWatchdog, type WatchdogStallDecision } from '@/orchestrator/watchdog'
 import {
   nowIso,
+  TERMINAL_AGENT_STATUSES,
   type AgentRecord,
   type Clock,
   type RunRecord,
@@ -79,6 +81,8 @@ export interface CreateOrchestratorSubsystemsParams {
     agentIds: readonly string[],
     reason: string,
   ) => Promise<void>
+  readonly stopCompletedAgents: (agentIds: readonly string[], reason: string) => Promise<void>
+  readonly clearCompletedSelfAgent: (agentId: string, reason: string) => void
   readonly reconcileOutOfProcessEvents: () => Promise<void>
   readonly checkAndHandleRunCaps: () => Promise<boolean>
   readonly handleWatchdogStall: (decision: WatchdogStallDecision) => Promise<void>
@@ -164,6 +168,13 @@ export function createOrchestratorSubsystems(
         })
         await params.terminateAndCleanupPrunedAgents(agentIds, reason)
       },
+      stopCompletedAgentSubtree: async (agentIds, reason) => {
+        params.markStoreEventHandled('branch_completed', (payload) => {
+          const completed = payload['completedAgentIds']
+          return Array.isArray(completed) && agentIds.every((id) => completed.includes(id))
+        })
+        await params.stopCompletedAgents(agentIds, reason)
+      },
       onMessagePosted: (event: MessagePostedEvent) => {
         params.markStoreEventHandled(
           'message_posted',
@@ -241,6 +252,67 @@ export function createOrchestratorSubsystems(
           prunedAgentIds: event.prunedAgents.map((agent) => agent.id),
           reason: event.reason,
         })
+        params.requestQuiescenceCheck()
+      },
+      onBranchCompleted: (event: BranchCompletedEvent) => {
+        params.markStoreEventHandled(
+          'branch_completed',
+          (payload) =>
+            payload['targetAgentId'] === event.targetAgentId &&
+            payload['callerAgentId'] === event.callerAgentId,
+        )
+        if (event.callerAgentId === event.targetAgentId) {
+          params.clearCompletedSelfAgent(
+            event.callerAgentId,
+            event.summary ?? `Branch ${event.targetAgentId} completed`,
+          )
+        }
+        const timestamp = nowIso(clock)
+        for (const completedAgent of event.completedAgents) {
+          params.emit({
+            type: 'agent_status_changed',
+            runId: event.runId,
+            timestamp,
+            agent: completedAgent,
+            previousStatus: event.previousStatuses[completedAgent.id] ?? 'sleeping',
+          })
+        }
+        params.emit({
+          type: 'branch_completed',
+          runId: event.runId,
+          timestamp,
+          callerAgentId: event.callerAgentId,
+          parentAgentId: event.parentAgentId,
+          targetAgentId: event.targetAgentId,
+          completedAgentIds: event.completedAgents.map((agent) => agent.id),
+          summary: event.summary,
+        })
+        if (event.parentAgentId !== null) {
+          watchdog.refreshParentWaitClock(event.parentAgentId)
+          if (event.parentAgentId !== event.callerAgentId) {
+            const parent = store.getAgent(event.parentAgentId)
+            if (
+              parent !== null &&
+              parent.status === 'sleeping' &&
+              !params.notifiedAllChildrenDoneParents.has(parent.id)
+            ) {
+              const children = store.getAgentChildren(parent.id)
+              if (
+                children.length > 0 &&
+                children.every((child) => TERMINAL_AGENT_STATUSES.has(child.status))
+              ) {
+                params.notifiedAllChildrenDoneParents.add(parent.id)
+                const childSummary = children.map((c) => `${c.id}:${c.status}`).join(', ')
+                router.enqueueDirectPrompt(
+                  parent.id,
+                  `All child branches under \`${parent.id}\` have finished (${childSummary}). Synthesize findings to call \`propose_solution\`, spawn a new cohort if budget permits, or conclude.`,
+                  { reason: 'all_children_completed', priority: 12 },
+                )
+                params.scheduleAgentWake(parent.id, 'all_children_completed', 12)
+              }
+            }
+          }
+        }
         params.requestQuiescenceCheck()
       },
       onSolutionProposed: (event: SolutionProposedEvent) => {
