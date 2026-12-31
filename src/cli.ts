@@ -126,10 +126,20 @@ export async function runCli(
       const isInteractive =
         options.isInteractiveTty ??
         (options.terminal !== undefined ? true : process.stdin.isTTY && process.stdout.isTTY)
-      if (isBareCliInvocation(argv) && isInteractive) {
+      if ((isBareCliInvocation(argv) || parsed.launcherTheme !== undefined) && isInteractive) {
+        const launcherOptions: RunCliOptions =
+          parsed.launcherTheme !== undefined
+            ? {
+                ...options,
+                themeOptions: {
+                  ...options.themeOptions,
+                  mode: parsed.launcherTheme,
+                },
+              }
+            : options
         return options.handlers?.launcher
           ? options.handlers.launcher()
-          : executeLauncherCommand(options)
+          : executeLauncherCommand(launcherOptions)
       }
       return {
         exitCode: 0,

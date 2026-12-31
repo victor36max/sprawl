@@ -1,4 +1,4 @@
-import type { ConfigScope } from '@/config/index'
+import type { ConfigScope, ThemeMode } from '@/config/index'
 import type { LiveGuardrailUpdate, LiveSettingsState } from './settings-overlay'
 
 export type RunMode = 'repo' | 'non-repo'
@@ -172,6 +172,7 @@ export interface ExposureActions {
       readonly maxAgents: number
       readonly maxTimeMs?: number
       readonly maxCost?: number
+      readonly theme?: ThemeMode
     },
   ) => string | void | Promise<string | void>
   readonly onPauseOrQuit?: (reason: 'user_quit' | 'sigint') => void | Promise<void>

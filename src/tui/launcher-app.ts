@@ -25,7 +25,14 @@ import {
   type RecentRunItem,
 } from './launcher-types'
 import { ResumePickerPane } from './resume-picker'
-import { createExposureTheme, type ExposureTheme, type ExposureThemeOptions } from './theme'
+import {
+  createExposureTheme,
+  type ExposureAppearance,
+  type ExposureTheme,
+  type ExposureThemeMode,
+  type ExposureThemeOptions,
+} from './theme'
+import { resolveInitialAppearanceForAutoMode, TerminalThemeController } from './theme-detect'
 import { resolveViewportBreakpoint, type RunMode } from './types'
 import { VirtualTerminal } from './virtual-terminal'
 
@@ -37,6 +44,7 @@ export interface ExposureLauncherOptions {
   readonly initialTab?: LauncherTab
   readonly terminal?: Terminal
   readonly themeOptions?: ExposureThemeOptions
+  readonly initialDetectedAppearance?: ExposureAppearance
   readonly logDirectory?: string
   readonly onSaveDefaults: (
     configFile: ConfigFile,
@@ -406,6 +414,7 @@ export class ExposureLauncherTui {
   private readonly bottomRail: LauncherBottomRailComponent
   private readonly inputRouter: LauncherInputRouter
   private readonly layoutRoot: VStack
+  private readonly themeController: TerminalThemeController
   private readonly onAction: ((action: LauncherAction) => void) | undefined
   private readonly discoveryAbortController = new AbortController()
 
@@ -417,7 +426,21 @@ export class ExposureLauncherTui {
 
   constructor(options: ExposureLauncherOptions) {
     this.terminal = options.terminal ?? new ProcessTerminal()
-    this.theme = createExposureTheme(options.themeOptions)
+    const effectiveThemeOptions: ExposureThemeOptions =
+      options.themeOptions?.appearance !== undefined || options.themeOptions?.mode !== undefined
+        ? options.themeOptions
+        : {
+            ...options.themeOptions,
+            mode: options.draft.theme,
+          }
+    const initialAppearance = resolveInitialAppearanceForAutoMode(
+      effectiveThemeOptions,
+      options.initialDetectedAppearance,
+    )
+    this.theme = createExposureTheme({
+      ...effectiveThemeOptions,
+      appearance: initialAppearance,
+    })
     this.activeTab = options.initialTab ?? 'new-run'
     this.recentCount = options.recentRuns.length
     this.onAction = options.onAction
@@ -450,6 +473,9 @@ export class ExposureLauncherTui {
         this.complete({ kind: 'launch', ...payload })
       },
       onSaveDefaults: (configFile, scope) => options.onSaveDefaults(configFile, scope),
+      onThemeChange: (mode) => {
+        this.setThemePreference(mode)
+      },
       signal: this.discoveryAbortController.signal,
       ...(options.discoverModels !== undefined ? { discoverModels: options.discoverModels } : {}),
       onFocusZoneChanged: (zone) => {
@@ -556,6 +582,18 @@ export class ExposureLauncherTui {
     this.tui.addChild(this.inputRouter)
     this.tui.setLayoutRoot(this.layoutRoot)
     this.tui.setFocus(this.inputRouter)
+
+    this.themeController = new TerminalThemeController({
+      tui: this.tui,
+      theme: this.theme,
+      themeOptions: effectiveThemeOptions,
+      ...(options.initialDetectedAppearance !== undefined
+        ? { initialDetectedAppearance: options.initialDetectedAppearance }
+        : {}),
+      onAppearanceChange: () => {
+        this.handleThemeAppearanceChanged()
+      },
+    })
   }
 
   private computeBottomRailState(): LauncherBottomRailState {
@@ -607,6 +645,31 @@ export class ExposureLauncherTui {
     return this.activeTab
   }
 
+  getThemePreference(): ExposureThemeMode {
+    return this.themeController.getPreference()
+  }
+
+  getThemeAppearance(): ExposureAppearance {
+    return this.themeController.getAppearance()
+  }
+
+  getDetectedThemeAppearance(): ExposureAppearance | undefined {
+    return this.themeController.getDetectedAppearance()
+  }
+
+  setThemePreference(mode: ExposureThemeMode): ExposureAppearance {
+    return this.themeController.setPreference(mode)
+  }
+
+  private handleThemeAppearanceChanged(): void {
+    this.tui.invalidate()
+    this.configurator.invalidate()
+    this.resumePicker.invalidate()
+    if (this.started) {
+      this.tui.requestRender()
+    }
+  }
+
   selectTab(tab: LauncherTab): void {
     if (this.activeTab === tab) {
       return
@@ -641,6 +704,7 @@ export class ExposureLauncherTui {
     })
     this.terminal.setTitle('sprawl · launcher')
     this.tui.start()
+    this.themeController.start()
     this.tui.setFocus(this.inputRouter)
     this.configurator.focused = this.activeTab === 'new-run'
     this.resumePicker.focused = this.activeTab === 'recent-runs'
@@ -654,6 +718,7 @@ export class ExposureLauncherTui {
   stop(): void {
     this.discoveryAbortController.abort()
     this.configurator.dispose()
+    this.themeController.stop()
     if (!this.started) {
       return
     }

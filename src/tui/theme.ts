@@ -14,8 +14,13 @@ import {
   visibleWidth,
 } from '@earendil-works/pi-tui'
 import type { HatchState } from './types'
+import { parseColorFgBgAppearance } from './theme-detect'
 
 export type ExposureColorMode = TerminalColorMode | 'none'
+
+export type ExposureAppearance = 'dark' | 'light'
+
+export type ExposureThemeMode = 'auto' | ExposureAppearance
 
 export type ZoneToken =
   | 'Z0'
@@ -33,7 +38,7 @@ export type ZoneToken =
   | 'GATE_BG'
   | 'FILTRATION_SHEET_BG'
 
-export const EXPOSURE_RAW_TOKENS: Readonly<Record<ZoneToken, string>> = Object.freeze({
+export const EXPOSURE_DARK_RAW_TOKENS: Readonly<Record<ZoneToken, string>> = Object.freeze({
   Z0: '#101113',
   Z1: '#141619',
   Z2: '#181a1d',
@@ -49,6 +54,38 @@ export const EXPOSURE_RAW_TOKENS: Readonly<Record<ZoneToken, string>> = Object.f
   GATE_BG: '#22161d',
   FILTRATION_SHEET_BG: '#252229',
 })
+
+/** Backwards-compatible alias for the calibrated dark Exposure Record token map. */
+export const EXPOSURE_RAW_TOKENS: Readonly<Record<ZoneToken, string>> = EXPOSURE_DARK_RAW_TOKENS
+
+/**
+ * Calibrated light archival-paper Exposure Record token map:
+ * 11-step pure-neutral inverted ramp (Z0 bright archival paper → Z10 deep ink) with zero hue drift,
+ * paired with a deeper dichroic filtration magenta (>= 4.5:1 text contrast across paper surfaces
+ * and >= 7:1 inverted FILTER · GATE pill contrast against Z0).
+ */
+export const EXPOSURE_LIGHT_RAW_TOKENS: Readonly<Record<ZoneToken, string>> = Object.freeze({
+  Z0: '#fafafa',
+  Z1: '#f3f3f3',
+  Z2: '#ececec',
+  Z3: '#e6e6e6',
+  Z4: '#e0e0e0',
+  Z5: '#d0d0d0',
+  Z6: '#9b9b9b',
+  Z7: '#737373',
+  Z8: '#525252',
+  Z9: '#2c2c2c',
+  Z10: '#141414',
+  FILTRATION: 'oklch(48% 0.20 350)',
+  GATE_BG: '#f3e3eb',
+  FILTRATION_SHEET_BG: '#eee9f0',
+})
+
+export function getExposureRawTokens(
+  appearance: ExposureAppearance,
+): Readonly<Record<ZoneToken, string>> {
+  return appearance === 'light' ? EXPOSURE_LIGHT_RAW_TOKENS : EXPOSURE_DARK_RAW_TOKENS
+}
 
 export const ZONE_SWATCH_TOKENS: readonly ZoneToken[] = Object.freeze([
   'Z0',
@@ -70,13 +107,31 @@ export const HATCH_GLYPHS: Readonly<Record<HatchState, string>> = Object.freeze(
 
 export interface ExposureThemeOptions {
   readonly color?: ExposureColorMode
+  readonly appearance?: ExposureAppearance
+  readonly mode?: ExposureThemeMode
   readonly env?: Readonly<Record<string, string | undefined>>
+  readonly terminalColorQueryTimeoutMs?: number
+  readonly disableTerminalColorQuery?: boolean
 }
 
 interface CachedTokenAnsi {
   readonly color: Color
   readonly fg: string | undefined
   readonly bg: string | undefined
+}
+
+export function resolveExposureAppearance(options: ExposureThemeOptions = {}): ExposureAppearance {
+  if (options.appearance !== undefined) {
+    return options.appearance
+  }
+  if (options.mode === 'dark' || options.mode === 'light') {
+    return options.mode
+  }
+  if (options.mode === 'auto') {
+    const env = options.env ?? process.env
+    return parseColorFgBgAppearance(env['COLORFGBG']) ?? 'dark'
+  }
+  return 'dark'
 }
 
 export function resolveExposureColorMode(options: ExposureThemeOptions = {}): ExposureColorMode {
@@ -153,8 +208,10 @@ function stripNonApcSequences(str: string): string {
 
 export interface ExposureTheme {
   readonly mode: ExposureColorMode
+  readonly appearance: ExposureAppearance
   readonly isNoColor: boolean
   readonly colors: Readonly<Record<ZoneToken, Color>>
+  setAppearance(appearance: ExposureAppearance): boolean
   style(text: string, fgToken?: ZoneToken, bgToken?: ZoneToken, attrs?: TextAttributes): string
   paintLine(content: string, width: number, bgToken?: ZoneToken): string
   alignLeftRight(left: string, right: string, width: number, bgToken?: ZoneToken): string
@@ -166,12 +223,18 @@ export interface ExposureTheme {
   markdownTheme(bgToken?: ZoneToken): MarkdownTheme
 }
 
-export function createExposureTheme(options: ExposureThemeOptions = {}): ExposureTheme {
-  const mode = resolveExposureColorMode(options)
-  const isNoColor = mode === 'none'
+interface CachedPalette {
+  readonly ansi: Readonly<Record<ZoneToken, CachedTokenAnsi>>
+  readonly colors: Readonly<Record<ZoneToken, Color>>
+}
 
+function buildPalette(
+  rawTokens: Readonly<Record<ZoneToken, string>>,
+  mode: ExposureColorMode,
+): CachedPalette {
+  const isNoColor = mode === 'none'
   const buildTokenCache = (token: ZoneToken): CachedTokenAnsi => {
-    const rgb = cacheRgbColor(EXPOSURE_RAW_TOKENS[token])
+    const rgb = cacheRgbColor(rawTokens[token])
     return {
       color: rgb,
       fg: isNoColor ? undefined : foregroundAnsi(rgb, mode),
@@ -179,7 +242,7 @@ export function createExposureTheme(options: ExposureThemeOptions = {}): Exposur
     }
   }
 
-  const cached: Record<ZoneToken, CachedTokenAnsi> = {
+  const ansi: Record<ZoneToken, CachedTokenAnsi> = {
     Z0: buildTokenCache('Z0'),
     Z1: buildTokenCache('Z1'),
     Z2: buildTokenCache('Z2'),
@@ -197,20 +260,47 @@ export function createExposureTheme(options: ExposureThemeOptions = {}): Exposur
   }
 
   const colors: Record<ZoneToken, Color> = {
-    Z0: cached.Z0.color,
-    Z1: cached.Z1.color,
-    Z2: cached.Z2.color,
-    Z3: cached.Z3.color,
-    Z4: cached.Z4.color,
-    Z5: cached.Z5.color,
-    Z6: cached.Z6.color,
-    Z7: cached.Z7.color,
-    Z8: cached.Z8.color,
-    Z9: cached.Z9.color,
-    Z10: cached.Z10.color,
-    FILTRATION: cached.FILTRATION.color,
-    GATE_BG: cached.GATE_BG.color,
-    FILTRATION_SHEET_BG: cached.FILTRATION_SHEET_BG.color,
+    Z0: ansi.Z0.color,
+    Z1: ansi.Z1.color,
+    Z2: ansi.Z2.color,
+    Z3: ansi.Z3.color,
+    Z4: ansi.Z4.color,
+    Z5: ansi.Z5.color,
+    Z6: ansi.Z6.color,
+    Z7: ansi.Z7.color,
+    Z8: ansi.Z8.color,
+    Z9: ansi.Z9.color,
+    Z10: ansi.Z10.color,
+    FILTRATION: ansi.FILTRATION.color,
+    GATE_BG: ansi.GATE_BG.color,
+    FILTRATION_SHEET_BG: ansi.FILTRATION_SHEET_BG.color,
+  }
+
+  return {
+    ansi: Object.freeze(ansi),
+    colors: Object.freeze(colors),
+  }
+}
+
+export function createExposureTheme(options: ExposureThemeOptions = {}): ExposureTheme {
+  const mode = resolveExposureColorMode(options)
+  const isNoColor = mode === 'none'
+
+  const palettes: Record<ExposureAppearance, CachedPalette> = {
+    dark: buildPalette(EXPOSURE_DARK_RAW_TOKENS, mode),
+    light: buildPalette(EXPOSURE_LIGHT_RAW_TOKENS, mode),
+  }
+
+  let currentAppearance: ExposureAppearance = resolveExposureAppearance(options)
+  let activePalette: CachedPalette = palettes[currentAppearance]
+
+  const setAppearance = (next: ExposureAppearance): boolean => {
+    if (currentAppearance === next) {
+      return false
+    }
+    currentAppearance = next
+    activePalette = palettes[next]
+    return true
   }
 
   const style = (
@@ -222,8 +312,8 @@ export function createExposureTheme(options: ExposureThemeOptions = {}): Exposur
     if (isNoColor || text.length === 0) {
       return text
     }
-    const fgAnsi = fgToken ? cached[fgToken].fg : undefined
-    const bgAnsi = bgToken ? cached[bgToken].bg : undefined
+    const fgAnsi = fgToken ? activePalette.ansi[fgToken].fg : undefined
+    const bgAnsi = bgToken ? activePalette.ansi[bgToken].bg : undefined
     return styleTextWithAnsi(text, fgAnsi, bgAnsi, attrs)
   }
 
@@ -236,7 +326,7 @@ export function createExposureTheme(options: ExposureThemeOptions = {}): Exposur
     if (!bgToken) {
       return fitted
     }
-    const bgAnsi = cached[bgToken].bg
+    const bgAnsi = activePalette.ansi[bgToken].bg
     if (!bgAnsi) {
       return fitted
     }
@@ -365,8 +455,14 @@ export function createExposureTheme(options: ExposureThemeOptions = {}): Exposur
 
   return {
     mode,
+    get appearance(): ExposureAppearance {
+      return currentAppearance
+    },
     isNoColor,
-    colors: Object.freeze(colors),
+    get colors(): Readonly<Record<ZoneToken, Color>> {
+      return activePalette.colors
+    },
+    setAppearance,
     style,
     paintLine,
     alignLeftRight,

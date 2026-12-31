@@ -90,15 +90,34 @@ export {
 } from './prompts'
 export {
   createExposureTheme,
+  EXPOSURE_DARK_RAW_TOKENS,
+  EXPOSURE_LIGHT_RAW_TOKENS,
   EXPOSURE_RAW_TOKENS,
+  type ExposureAppearance,
   type ExposureColorMode,
   type ExposureTheme,
+  type ExposureThemeMode,
   type ExposureThemeOptions,
+  getExposureRawTokens,
   HATCH_GLYPHS,
+  resolveExposureAppearance,
   resolveExposureColorMode,
   ZONE_SWATCH_TOKENS,
   type ZoneToken,
 } from './theme'
+export {
+  computeRelativeLuminance,
+  DEFAULT_TERMINAL_COLOR_QUERY_TIMEOUT_MS,
+  detectAppearanceFromTerminalColors,
+  LIGHT_LUMINANCE_THRESHOLD,
+  parseColorFgBgAppearance,
+  parseTerminalColorSchemeAppearance,
+  resolveInitialAppearanceForAutoMode,
+  resolveInitialThemePreference,
+  type TerminalColorQueryHost,
+  TerminalThemeController,
+  type TerminalThemeControllerOptions,
+} from './theme-detect'
 export { TopZoneStripComponent, UrgencyBandComponent, VerticalDividerComponent } from './top-strip'
 export {
   type AgentNodeView,

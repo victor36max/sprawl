@@ -533,4 +533,67 @@ describe('parseCliArgs', () => {
       expect(() => parseCliArgs(args)).toThrow(pattern)
     }
   })
+
+  it('parses --theme <auto|dark|light> on launcher, run, resume, follow-up, and rejects invalid themes', () => {
+    expect(parseCliArgs(['--theme', 'light'])).toEqual({ kind: 'help', launcherTheme: 'light' })
+    expect(parseCliArgs(['--theme=dark'])).toEqual({ kind: 'help', launcherTheme: 'dark' })
+    expect(parseCliArgs(['--theme', 'auto'])).toEqual({ kind: 'help', launcherTheme: 'auto' })
+
+    expect(parseCliArgs(['run', 'Solve bug', '--theme', 'light'])).toEqual({
+      kind: 'run',
+      prompt: 'Solve bug',
+      overrides: { theme: 'light' },
+      json: false,
+    })
+
+    expect(parseCliArgs(['--theme', 'light', 'run', 'Solve bug'])).toEqual({
+      kind: 'run',
+      prompt: 'Solve bug',
+      overrides: { theme: 'light' },
+      json: false,
+    })
+
+    // Subcommand --theme overrides leading top-level --theme
+    expect(parseCliArgs(['--theme', 'light', 'run', '--theme=dark', 'Solve bug'])).toEqual({
+      kind: 'run',
+      prompt: 'Solve bug',
+      overrides: { theme: 'dark' },
+      json: false,
+    })
+
+    expect(parseCliArgs(['run', '--pool', 'agy', 'pi', '--theme', 'light', 'Solve bug'])).toEqual({
+      kind: 'run',
+      prompt: 'Solve bug',
+      overrides: { pool: ['agy', 'pi'], theme: 'light' },
+      json: false,
+    })
+
+    expect(parseCliArgs(['resume', 'run-42', '--theme=light'])).toEqual({
+      kind: 'resume',
+      runId: 'run-42',
+      overrides: { theme: 'light' },
+      json: false,
+    })
+
+    expect(parseCliArgs(['follow-up', 'run-42', 'Dig deeper', '--theme', 'dark'])).toEqual({
+      kind: 'follow-up',
+      runId: 'run-42',
+      prompt: 'Dig deeper',
+      overrides: { theme: 'dark' },
+      json: false,
+    })
+
+    expect(formatCommandHelp('sprawl', '0.6.0')).toContain('--theme <auto|dark|light>')
+    expect(formatCommandHelp('sprawl', '0.6.0', 'run')).toContain('--theme <auto|dark|light>')
+
+    for (const bad of [
+      ['--theme'],
+      ['--theme', 'sepia'],
+      ['--theme=neon'],
+      ['run', 'prompt', '--theme'],
+      ['run', 'prompt', '--theme', 'solarized'],
+    ]) {
+      expect(() => parseCliArgs(bad)).toThrow(CliParseError)
+    }
+  })
 })

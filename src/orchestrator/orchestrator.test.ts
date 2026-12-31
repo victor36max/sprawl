@@ -81,6 +81,7 @@ function makeConfig(overrides: Partial<ResolvedRunConfig> = {}): ResolvedRunConf
     verifyMode: 'pass-fail',
     direction: 'max',
     workspaceMode: 'auto',
+    theme: 'auto',
     sandbox: false,
     headless: false,
     profiles,

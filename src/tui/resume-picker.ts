@@ -21,7 +21,7 @@ import {
 } from './launcher-types'
 import { FOLLOW_UP_INPUT_PLACEHOLDER, renderPromptDockLines } from './prompts'
 import { createExposureSelectTheme } from './settings-submenus'
-import type { ExposureTheme } from './theme'
+import type { ExposureAppearance, ExposureTheme } from './theme'
 import { PROSE_MAX_MEASURE, resolveViewportBreakpoint } from './types'
 
 export interface ResumePickerCallbacks {
@@ -57,6 +57,7 @@ export class ResumePickerPane implements Component, Focusable {
   private followUpRun: RecentRunItem | undefined
   private isFocused = false
   private listBuiltForWidth: number | undefined
+  private listBuiltForAppearance: ExposureAppearance | undefined
   private cachedWidth: number | undefined
   private cachedLines: readonly string[] | undefined
 
@@ -142,6 +143,7 @@ export class ResumePickerPane implements Component, Focusable {
 
   private rebuildList(targetWidth: number): void {
     this.listBuiltForWidth = targetWidth
+    this.listBuiltForAppearance = this.theme.appearance
     if (this.runs.length === 0) {
       this.selectList = undefined
       this.selectedRun = undefined
@@ -347,7 +349,11 @@ export class ResumePickerPane implements Component, Focusable {
       return lines
     }
 
-    if (this.runs.length > 0 && this.listBuiltForWidth !== safeWidth) {
+    if (
+      this.runs.length > 0 &&
+      (this.listBuiltForWidth !== safeWidth ||
+        this.listBuiltForAppearance !== this.theme.appearance)
+    ) {
       this.rebuildList(safeWidth)
     }
 

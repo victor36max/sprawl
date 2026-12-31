@@ -52,6 +52,7 @@ const BASE_CONFIG: ResolvedRunConfig = {
   verifyMode: 'pass-fail',
   direction: 'max',
   workspaceMode: 'auto',
+  theme: 'auto',
   sandbox: false,
   headless: true,
   profiles: {

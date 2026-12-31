@@ -21,7 +21,14 @@ import {
 } from './inspector'
 import { LineageTreePane } from './lineage-tree'
 import { BottomActionRailComponent, PruneConfirmBarComponent, SteerDockComponent } from './prompts'
-import { createExposureTheme, type ExposureTheme, type ExposureThemeOptions } from './theme'
+import {
+  createExposureTheme,
+  type ExposureAppearance,
+  type ExposureTheme,
+  type ExposureThemeMode,
+  type ExposureThemeOptions,
+} from './theme'
+import { resolveInitialAppearanceForAutoMode, TerminalThemeController } from './theme-detect'
 import { TopZoneStripComponent, UrgencyBandComponent, VerticalDividerComponent } from './top-strip'
 import {
   type AgentNodeView,
@@ -49,6 +56,7 @@ export interface ExposureRecordTuiOptions {
   readonly actions?: ExposureActions
   readonly terminal?: Terminal
   readonly themeOptions?: ExposureThemeOptions
+  readonly initialDetectedAppearance?: ExposureAppearance
   readonly initialTab?: InspectorTab
   readonly initialNarrowPane?: NarrowPane
   readonly logDirectory?: string
@@ -124,6 +132,7 @@ export class ExposureRecordTui {
   private readonly bottomRail: BottomActionRailComponent
   private readonly navTarget: NavigationFocusTarget
   private readonly layoutRoot: VStack
+  private readonly themeController: TerminalThemeController
 
   private gateOverlayHandle: OverlayHandle | undefined
   private gateOverlayComponent: HumanGateOverlayComponent | undefined
@@ -139,7 +148,14 @@ export class ExposureRecordTui {
     this.state = options.state
     this.actions = options.actions ?? {}
     this.terminal = options.terminal ?? new ProcessTerminal()
-    this.theme = createExposureTheme(options.themeOptions)
+    const initialAppearance = resolveInitialAppearanceForAutoMode(
+      options.themeOptions,
+      options.initialDetectedAppearance,
+    )
+    this.theme = createExposureTheme({
+      ...options.themeOptions,
+      appearance: initialAppearance,
+    })
     this.writeOutput = options.writeOutput ?? ((text: string) => this.terminal.write(text))
     this.deferShutdownSummary = options.deferShutdownSummary ?? false
 
@@ -374,6 +390,18 @@ export class ExposureRecordTui {
     this.tui.addChild(this.navTarget)
     this.tui.setLayoutRoot(this.layoutRoot)
     this.tui.setFocus(this.navTarget)
+
+    this.themeController = new TerminalThemeController({
+      tui: this.tui,
+      theme: this.theme,
+      ...(options.themeOptions !== undefined ? { themeOptions: options.themeOptions } : {}),
+      ...(options.initialDetectedAppearance !== undefined
+        ? { initialDetectedAppearance: options.initialDetectedAppearance }
+        : {}),
+      onAppearanceChange: () => {
+        this.handleThemeAppearanceChanged()
+      },
+    })
   }
 
   private resolveInitialSelection(state: ExposureState): string | undefined {
@@ -386,6 +414,29 @@ export class ExposureRecordTui {
 
   getState(): ExposureState {
     return this.state
+  }
+
+  getThemePreference(): ExposureThemeMode {
+    return this.themeController.getPreference()
+  }
+
+  getThemeAppearance(): ExposureAppearance {
+    return this.themeController.getAppearance()
+  }
+
+  getDetectedThemeAppearance(): ExposureAppearance | undefined {
+    return this.themeController.getDetectedAppearance()
+  }
+
+  setThemePreference(mode: ExposureThemeMode): ExposureAppearance {
+    return this.themeController.setPreference(mode)
+  }
+
+  private handleThemeAppearanceChanged(): void {
+    this.tui.invalidate()
+    if (this.started) {
+      this.tui.requestRender()
+    }
   }
 
   getSelectedAgentId(): string | undefined {
@@ -466,6 +517,7 @@ export class ExposureRecordTui {
     })
     this.terminal.setTitle(`sprawl · ${this.state.runId}`)
     this.tui.start()
+    this.themeController.start()
     this.tui.setFocus(this.navTarget)
     this.tui.renderNow()
   }
@@ -474,6 +526,7 @@ export class ExposureRecordTui {
     const summary = formatCompletionBanner(this.state)
     if (!this.stopped) {
       this.stopped = true
+      this.themeController.stop()
       this.closeGateOverlay()
       this.closeSettingsOverlay()
       this.closeSteerDock()
@@ -717,6 +770,10 @@ export class ExposureRecordTui {
       this.state,
       this.theme,
       {
+        initialTheme: this.getThemePreference(),
+        onThemeChange: (mode) => {
+          this.setThemePreference(mode)
+        },
         ...(this.actions.onUpdateGuardrails !== undefined
           ? {
               onUpdateGuardrails: (patch) => {

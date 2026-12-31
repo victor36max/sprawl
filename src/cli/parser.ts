@@ -2,12 +2,14 @@ import {
   DEFAULT_RUN_CONFIG,
   DurationParseError,
   HEADLESS_FORMATS,
+  THEME_MODES,
   VERIFY_DIRECTIONS,
   VERIFY_MODES,
   WORKSPACE_MODES,
   parseDurationMs,
   type CliConfigOverrides,
   type HeadlessFormat,
+  type ThemeMode,
   type VerifyDirection,
   type VerifyMode,
   type WorkspaceModeOption,
@@ -19,6 +21,7 @@ export type CliCommandName = (typeof CLI_COMMANDS)[number]
 export interface ParsedHelpCommand {
   readonly kind: 'help'
   readonly command?: CliCommandName
+  readonly launcherTheme?: ThemeMode
 }
 
 export interface ParsedVersionCommand {
@@ -127,6 +130,7 @@ const RUN_STRING_VALUE_FLAGS = new Set([
   '--verify-mode',
   '--direction',
   '--workspace-mode',
+  '--theme',
   '--model',
   '--thinking',
   '--effort',
@@ -148,6 +152,7 @@ const RUN_OPTION_LINES: readonly string[] = [
   '  --target-score <num>         Stop numeric optimization early when score is met',
   `  --direction <max|min>        Numeric optimization direction (default: ${DEFAULT_RUN_CONFIG.direction})`,
   `  --workspace-mode <mode>      auto | worktree | shared | sandbox (default: ${DEFAULT_RUN_CONFIG.workspaceMode})`,
+  `  --theme <auto|dark|light>    Terminal TUI theme appearance (default: ${DEFAULT_RUN_CONFIG.theme})`,
   '  --pool <profiles...>         Ordered CLI profile names to distribute across cohorts',
   '  --model <profile>=<model>    Override model for a harness profile (repeatable)',
   '  --thinking, --effort <profile>=<level>  Override thinking/effort level for a profile (repeatable)',
@@ -398,6 +403,7 @@ function parseRunOrResume(
   let targetScore: number | undefined
   let direction: VerifyDirection | undefined
   let workspaceMode: WorkspaceModeOption | undefined
+  let theme: ThemeMode | undefined
   let pool: string[] | undefined
   let modelOverrides: Record<string, string> | undefined
   let thinkingOverrides: Record<string, string> | undefined
@@ -561,6 +567,13 @@ function parseRunOrResume(
         break
       }
 
+      case '--theme': {
+        const read = readRequiredValue(args, i, flag, inlineValue, command)
+        theme = parseEnumValue(read.value, flag, THEME_MODES, command)
+        i = read.nextIndex
+        break
+      }
+
       case '--pool': {
         const collected = pool ?? []
         if (inlineValue !== undefined) {
@@ -711,6 +724,7 @@ function parseRunOrResume(
       ...(targetScore !== undefined ? { targetScore } : {}),
       ...(direction !== undefined ? { direction } : {}),
       ...(workspaceMode !== undefined ? { workspaceMode } : {}),
+      ...(theme !== undefined ? { theme } : {}),
       ...(pool !== undefined ? { pool } : {}),
       ...(modelOverrides !== undefined ? { modelOverrides } : {}),
       ...(thinkingOverrides !== undefined ? { thinkingOverrides } : {}),
@@ -774,6 +788,7 @@ function parseRunOrResume(
     ...(targetScore !== undefined ? { targetScore } : {}),
     ...(direction !== undefined ? { direction } : {}),
     ...(workspaceMode !== undefined ? { workspaceMode } : {}),
+    ...(theme !== undefined ? { theme } : {}),
     ...(pool !== undefined ? { pool } : {}),
     ...(modelOverrides !== undefined ? { modelOverrides } : {}),
     ...(thinkingOverrides !== undefined ? { thinkingOverrides } : {}),
@@ -959,6 +974,43 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliCommand {
     return { kind: 'version' }
   }
 
+  const { flag: firstFlag, inlineValue: firstInlineValue } = splitOptionToken(firstArg)
+  if (firstFlag === '--theme') {
+    let rawTheme: string
+    let nextIndex = 1
+    if (firstInlineValue !== undefined) {
+      rawTheme = firstInlineValue
+    } else {
+      const nextToken = argv[1]
+      if (nextToken === undefined || isOptionLike(nextToken)) {
+        throw new CliParseError('Missing required value for "--theme".')
+      }
+      rawTheme = nextToken
+      nextIndex = 2
+    }
+    const matchedTheme = THEME_MODES.find((item) => item === rawTheme.trim())
+    if (matchedTheme === undefined) {
+      throw new CliParseError(
+        `Invalid value "${rawTheme}" for --theme: expected one of ${THEME_MODES.join(' | ')}.`,
+      )
+    }
+    const rest = argv.slice(nextIndex)
+    if (rest.length === 0) {
+      return { kind: 'help', launcherTheme: matchedTheme }
+    }
+    const inner = parseCliArgs(rest)
+    if (inner.kind === 'run' || inner.kind === 'resume' || inner.kind === 'follow-up') {
+      return {
+        ...inner,
+        overrides: {
+          theme: matchedTheme,
+          ...inner.overrides,
+        },
+      }
+    }
+    return inner
+  }
+
   if (!isCliCommand(firstArg)) {
     throw new CliParseError(
       `Unknown command or option: ${firstArg}\nRun "sprawl --help" for usage.`,
@@ -1065,7 +1117,7 @@ export function formatCommandHelp(
     header,
     '',
     'Usage:',
-    `  ${cliName}                                      Open interactive TUI Launcher (TTY)`,
+    `  ${cliName} [--theme <auto|dark|light>]          Open interactive TUI Launcher (TTY)`,
     `  ${cliName} run "<problem prompt>" [options]`,
     `  ${cliName} resume <run-id> [--follow-up "<prompt>"] [options]`,
     `  ${cliName} follow-up <run-id> "<follow-up prompt>" [--headless] [--add-agents <N>]`,
