@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
@@ -9,6 +9,7 @@ import {
   validateVerificationConfig,
 } from '@/config/loader'
 import { ConfigError } from '@/config/schema'
+import { saveSprawlConfig } from '@/config/writer'
 
 function writeJson(dir: string, relPath: string, data: unknown): string {
   const fullPath = join(dir, relPath)
@@ -231,5 +232,152 @@ describe('config loading and precedence', () => {
       name: 'project-only',
       harness: 'codex',
     })
+  })
+
+  it('applies CLI --model and --thinking/--effort overrides with precedence over config files without mutating disk', () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), 'sprawl-overrides-'))
+    const homeDir = join(tempRoot, 'home')
+    const projectDir = join(tempRoot, 'project')
+    mkdirSync(homeDir, { recursive: true })
+    mkdirSync(projectDir, { recursive: true })
+
+    try {
+      const projectPath = writeJson(projectDir, '.sprawl/config.json', {
+        defaultPool: ['agy-opus', 'pi'],
+        profiles: {
+          'agy-opus': { harness: 'agy', model: 'old-model', thinking: 'low' },
+          pi: { harness: 'pi', effort: 'low' },
+          'custom-sh': { harness: 'shell', command: './run.sh' },
+        },
+      })
+      const diskBefore = readFileSync(projectPath, 'utf8')
+
+      const resolved = loadRunConfig({
+        cwd: projectDir,
+        homeDir,
+        cli: {
+          modelOverrides: {
+            'agy-opus': 'claude-opus-5-5-high',
+            pi: 'openai-codex/gpt-6.3-astra',
+          },
+          thinkingOverrides: {
+            'agy-opus': 'xhigh',
+            pi: 'high',
+            'custom-sh': 'custom-budget',
+          },
+        },
+      })
+
+      expect(resolved.profiles['agy-opus']).toEqual({
+        name: 'agy-opus',
+        harness: 'agy',
+        model: 'claude-opus-5-5-high',
+        effort: 'xhigh',
+      })
+      expect(resolved.profiles['pi']).toEqual({
+        name: 'pi',
+        harness: 'pi',
+        model: 'openai-codex/gpt-6.3-astra',
+        thinking: 'high',
+      })
+      expect(resolved.profiles['custom-sh']).toEqual({
+        name: 'custom-sh',
+        harness: 'shell',
+        command: './run.sh',
+        effort: 'custom-budget',
+      })
+      expect(resolved.pool.profiles.map((p) => ({ name: p.name, model: p.model }))).toEqual([
+        { name: 'agy-opus', model: 'claude-opus-5-5-high' },
+        { name: 'pi', model: 'openai-codex/gpt-6.3-astra' },
+      ])
+
+      // Clearing thinking back to default removes both effort and thinking
+      const cleared = loadRunConfig({
+        cwd: projectDir,
+        homeDir,
+        cli: { thinkingOverrides: { 'agy-opus': 'default' } },
+      })
+      expect(cleared.profiles['agy-opus']?.effort).toBeUndefined()
+      expect(cleared.profiles['agy-opus']?.thinking).toBeUndefined()
+
+      // Config file on disk must remain untouched
+      expect(readFileSync(projectPath, 'utf8')).toBe(diskBefore)
+
+      // Unknown profile or invalid thinking level throws actionable ConfigError
+      expect(() =>
+        loadRunConfig({
+          cwd: projectDir,
+          homeDir,
+          cli: { modelOverrides: { nonexistent: 'foo' } },
+        }),
+      ).toThrow(/Unknown harness profile "nonexistent"/)
+
+      expect(() =>
+        loadRunConfig({
+          cwd: projectDir,
+          homeDir,
+          cli: { thinkingOverrides: { 'agy-opus': 'minimal' } },
+        }),
+      ).toThrow(/Invalid thinking\/effort level "minimal" for profile "agy-opus"/)
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true })
+    }
+  })
+
+  it('preserves auto-detected pool when applying CLI --model/--thinking to a built-in harness without config files', () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), 'sprawl-autodetect-override-'))
+    const homeDir = join(tempRoot, 'home')
+    const projectDir = join(tempRoot, 'project')
+    mkdirSync(homeDir, { recursive: true })
+    mkdirSync(projectDir, { recursive: true })
+
+    try {
+      const resolved = loadRunConfig({
+        cwd: projectDir,
+        homeDir,
+        detectAvailable: () => ['agy', 'pi'],
+        cli: {
+          modelOverrides: { agy: 'claude-opus-5-5-high' },
+          thinkingOverrides: { agy: 'high', pi: 'xhigh' },
+        },
+      })
+
+      expect(resolved.pool.source).toBe('auto-detect')
+      expect(resolved.pool.profiles).toEqual([
+        { name: 'agy', harness: 'agy', model: 'claude-opus-5-5-high', effort: 'high' },
+        { name: 'pi', harness: 'pi', thinking: 'xhigh' },
+      ])
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true })
+    }
+  })
+
+  it('round-trips multiple profiles for the same harness through saveSprawlConfig and loadRunConfig', () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), 'sprawl-multiprofile-'))
+    const homeDir = join(tempRoot, 'home')
+    const projectDir = join(tempRoot, 'project')
+    mkdirSync(homeDir, { recursive: true })
+    mkdirSync(projectDir, { recursive: true })
+
+    try {
+      saveSprawlConfig(
+        {
+          defaultPool: ['agy-opus', 'agy-neon'],
+          profiles: {
+            'agy-opus': { harness: 'agy', model: 'claude-opus-5-5-high', effort: 'high' },
+            'agy-neon': { harness: 'agy', model: 'gemini-4-neon-high', effort: 'xhigh' },
+          },
+        },
+        { scope: 'project', cwd: projectDir, homeDir },
+      )
+
+      const loaded = loadRunConfig({ cwd: projectDir, homeDir })
+      expect(loaded.pool.profiles).toEqual([
+        { name: 'agy-opus', harness: 'agy', model: 'claude-opus-5-5-high', effort: 'high' },
+        { name: 'agy-neon', harness: 'agy', model: 'gemini-4-neon-high', effort: 'xhigh' },
+      ])
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true })
+    }
   })
 })

@@ -505,18 +505,22 @@ describe('cli/launcher', () => {
       terminal,
       themeOptions: { color: 'none' },
       detectAvailable: () => ['agy', 'pi'],
+      discoverModels: async () => [],
       onLauncherCreated: () => {
         queueMicrotask(() => {
           // Tab to settings pane
           terminal.sendInput('\t')
-          // Index 7: Harness pool -> open, edit agy (index 0), clear model, save, exit
+          // Index 7: Harness pool -> open, edit agy (index 0), pick (CLI default) to clear model, exit
           for (let i = 0; i < 7; i += 1) {
             terminal.sendInput('\u001b[B')
           }
           terminal.sendInput('\r')
           terminal.sendInput('e')
-          terminal.sendInput('\u0015') // clear model
-          terminal.sendInput('\r') // save profile
+          terminal.sendInput('\r') // open model picker (cursor starts on current 'legacy-model' at index 2)
+          terminal.sendInput('\u001b[A') // (custom model…)
+          terminal.sendInput('\u001b[A') // (CLI default)
+          terminal.sendInput('\r') // select (CLI default) -> clears model
+          terminal.sendInput('\u001b') // back to harness pool list
           terminal.sendInput('\u001b') // exit harness pool submenu
           // Index 7: Critic profile -> cycle pi -> claude -> codex -> auto
           terminal.sendInput('\u001b[B')
@@ -652,5 +656,75 @@ describe('cli/launcher', () => {
     expect(result.exitCode).toBe(0)
     expect(result.runId).toBe('run-completed-followup')
     expect(result.orchestratorResult?.outcome).toBe('solved')
+  })
+
+  it('adds a second agy profile via VirtualTerminal, picks a discovered model, sets thinking level, and persists via Ctrl+S', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'sprawl-launcher-multi-'))
+    tempDirs.push(root)
+    const projectDir = join(root, 'project')
+    const homeDir = join(root, 'home')
+    mkdirSync(projectDir, { recursive: true })
+    mkdirSync(homeDir, { recursive: true })
+
+    const term = new VirtualTerminal({ columns: 140, rows: 34 })
+    const result = await executeLauncherCommand({
+      cwd: projectDir,
+      homeDir,
+      terminal: term,
+      themeOptions: { color: 'none' },
+      detectAvailable: () => ['agy', 'pi'],
+      discoverModels: async (harness) =>
+        harness === 'agy'
+          ? [
+              { id: 'gemini-4-neon-high', label: 'Gemini Neon (High)' },
+              { id: 'claude-opus-5-5-high', label: 'Claude Opus 5.5 (High)' },
+            ]
+          : [],
+      onLauncherCreated: () => {
+        setTimeout(() => {
+          // Tab to settings -> move to Harness pool (down x7) -> Enter
+          term.sendInput('\t')
+          for (let i = 0; i < 7; i += 1) {
+            term.sendInput('\u001b[B')
+          }
+          term.sendInput('\r')
+          // Add second agy profile: 'a' -> 'agy-opus' -> Enter
+          term.sendInput('a')
+          for (const ch of 'agy-opus') {
+            term.sendInput(ch)
+          }
+          term.sendInput('\r')
+          // Open profile configurator -> wait for async discovery -> pick model -> cycle thinking
+          term.sendInput('e')
+          setTimeout(() => {
+            term.sendInput('\r') // Model Picker
+            for (const ch of 'opus') {
+              term.sendInput(ch)
+            }
+            term.sendInput('\r') // select claude-opus-5-5-high
+            term.sendInput('\t') // Thinking row
+            term.sendInput('\u001b[D') // Left wraps from default -> max
+            term.sendInput('\u001b') // back to pool list
+            term.sendInput('\u001b') // close HarnessPoolSubmenu
+            term.sendInput('\u0013') // Ctrl+S Save Defaults
+            term.sendInput('\u0003') // Ctrl+C Quit
+          }, 25)
+        }, 10)
+      },
+    })
+
+    expect(result.exitCode).toBe(0)
+    const reloaded = loadRunConfig({
+      cwd: projectDir,
+      homeDir,
+      detectAvailable: () => ['agy', 'pi'],
+    })
+    expect(reloaded.pool.profiles.map((p) => p.name)).toEqual(['agy', 'pi', 'agy-opus'])
+    expect(reloaded.profiles['agy-opus']).toEqual({
+      name: 'agy-opus',
+      harness: 'agy',
+      model: 'claude-opus-5-5-high',
+      effort: 'max',
+    })
   })
 })

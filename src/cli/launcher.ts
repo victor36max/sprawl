@@ -28,6 +28,7 @@ import {
   createLauncherDraft,
   ExposureLauncherTui,
   ExposureRecordTui,
+  type DiscoverModelsFn,
   type LauncherAction,
   type LauncherTab,
   type RecentRunItem,
@@ -50,6 +51,7 @@ export { buildReadOnlyInspectState }
 
 export interface ExecuteLauncherOptions extends ExecuteCliRunOptions {
   readonly detectAvailable?: () => readonly AutoDetectHarnessKind[]
+  readonly discoverModels?: DiscoverModelsFn
   readonly nowMs?: () => number
   readonly initialTab?: LauncherTab
   readonly onLauncherCreated?: (launcher: ExposureLauncherTui) => void
@@ -261,6 +263,7 @@ export async function executeLauncherCommand(
       initialTab: activeTab,
       terminal,
       ...(options.themeOptions !== undefined ? { themeOptions: options.themeOptions } : {}),
+      ...(options.discoverModels !== undefined ? { discoverModels: options.discoverModels } : {}),
       onSaveDefaults: (configFile, scope) => {
         const clearKeys = LAUNCHER_OPTIONAL_CONFIG_KEYS.filter(
           (key) => configFile[key] === undefined,

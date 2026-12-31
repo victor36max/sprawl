@@ -189,6 +189,55 @@ describe('sprawl CLI', () => {
       )
       expect(runTargetWithoutVerify.exitCode).toBe(1)
       expect(runTargetWithoutVerify.stderr).toContain('--target-score requires --verify')
+
+      // Repeatable --model / --thinking / --effort flags override resolved profiles
+      let overrideConfig: ResolvedRunConfig | undefined
+      const overrideResult = await runCli(
+        [
+          'run',
+          'Optimize parser',
+          '--model',
+          'agy-high=claude-opus-5-5-high',
+          '--model',
+          'pi-default=openai-codex/gpt-6.3-astra',
+          '--thinking',
+          'agy-high=xhigh',
+          '--effort',
+          'pi-default=medium',
+        ],
+        {
+          cwd: projectDir,
+          homeDir,
+          handlers: {
+            run(_cmd, cfg) {
+              overrideConfig = cfg
+              return { exitCode: 0, stdout: 'ok\n', stderr: '' }
+            },
+          },
+        },
+      )
+      expect(overrideResult.exitCode).toBe(0)
+      expect(overrideConfig?.pool.profiles).toEqual([
+        {
+          name: 'agy-high',
+          harness: 'agy',
+          model: 'claude-opus-5-5-high',
+          effort: 'xhigh',
+        },
+        {
+          name: 'pi-default',
+          harness: 'pi',
+          model: 'openai-codex/gpt-6.3-astra',
+          thinking: 'medium',
+        },
+      ])
+
+      const badThinking = await runCli(['run', 'Optimize parser', '--thinking', 'agy-high=bogus'], {
+        cwd: projectDir,
+        homeDir,
+      })
+      expect(badThinking.exitCode).toBe(1)
+      expect(badThinking.stderr).toContain('Invalid thinking/effort level "bogus"')
     } finally {
       rmSync(tempRoot, { recursive: true, force: true })
     }

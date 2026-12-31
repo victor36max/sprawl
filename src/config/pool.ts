@@ -31,6 +31,7 @@ export interface DetectHarnessesOptions {
 
 export interface ResolveHarnessPoolOptions {
   readonly profiles: Readonly<Record<string, HarnessProfile>>
+  readonly configuredProfileNames?: readonly string[]
   readonly cliPool?: readonly string[]
   readonly configDefaultPool?: readonly string[]
   readonly criticProfile?: string
@@ -122,15 +123,17 @@ export function resolveHarnessPool(options: ResolveHarnessPoolOptions): Resolved
   let source: PoolResolutionSource
   let requestedNames: readonly string[]
 
+  const configuredProfileNames = options.configuredProfileNames ?? Object.keys(configuredProfiles)
+
   if (options.cliPool !== undefined) {
     source = 'cli'
     requestedNames = options.cliPool
   } else if (options.configDefaultPool !== undefined) {
     source = 'config'
     requestedNames = options.configDefaultPool
-  } else if (Object.keys(configuredProfiles).length > 0) {
+  } else if (configuredProfileNames.length > 0) {
     source = 'profiles'
-    requestedNames = Object.keys(configuredProfiles)
+    requestedNames = configuredProfileNames
   } else {
     source = 'auto-detect'
     const detected = detectAvailable()

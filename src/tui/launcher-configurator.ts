@@ -31,10 +31,14 @@ import {
   validateLauncherDraft,
 } from './launcher-types'
 import {
+  formatPoolInlineSummary,
+  HarnessPoolSubmenu,
+  type DiscoverModelsFn,
+} from './harness-pool-submenu'
+import {
   createExposureEditorTheme,
   createExposureSettingsTheme,
   createManagedInlineValueSubmenu,
-  HarnessPoolSubmenu,
   type InlineValueEditorSubmenu,
   invokeSaveDefaultsCallback,
 } from './settings-submenus'
@@ -55,6 +59,7 @@ export interface RunConfiguratorCallbacks {
     configFile: ConfigFile,
     scope: ConfigScope,
   ) => string | void | Promise<string | void>
+  readonly discoverModels?: DiscoverModelsFn
   readonly onStateChanged?: () => void
   readonly onFocusZoneChanged?: (zone: ConfiguratorFocusZone) => void
 }
@@ -71,14 +76,11 @@ function isVerifyDirection(value: string): value is VerifyDirection {
   return value === 'max' || value === 'min'
 }
 
-function formatPoolValue(activePool: readonly string[]): string {
-  if (activePool.length === 0) {
-    return '(none detected)'
-  }
-  if (activePool.length <= 3) {
-    return activePool.join(', ')
-  }
-  return `${activePool.slice(0, 2).join(', ')} +${String(activePool.length - 2)}`
+function formatPoolValue(
+  activePool: readonly string[],
+  profiles: Readonly<Record<string, HarnessProfile>>,
+): string {
+  return formatPoolInlineSummary(activePool, profiles)
 }
 
 function stripMouseFocus(result: TuiMouseEventResult | undefined): TuiMouseEventResult | undefined {
@@ -180,7 +182,7 @@ export class RunConfiguratorPane implements Component, Focusable {
 
   private dismissActiveSubmenu(): void {
     let guard = 0
-    while (this.activeSubmenu !== undefined && guard < 3) {
+    while (this.activeSubmenu !== undefined && guard < 6) {
       this.activeSubmenu.handleInput?.('\u001b')
       guard += 1
     }
@@ -382,8 +384,8 @@ export class RunConfiguratorPane implements Component, Focusable {
         id: 'harnessPool',
         label: 'Harness pool',
         description:
-          'Toggle detected/configured CLI profiles (agy, pi, claude, codex) and edit model/effort/thinking.',
-        currentValue: formatPoolValue(this.draft.activePool),
+          'Toggle CLI profiles, pick discovered models, set thinking level, or add/clone/delete profiles.',
+        currentValue: formatPoolValue(this.draft.activePool, this.draft.profiles),
         submenu: (_currentValue, done) => {
           const poolMenu = new HarnessPoolSubmenu({
             profiles: this.draft.profiles,
@@ -391,14 +393,28 @@ export class RunConfiguratorPane implements Component, Focusable {
             detectedHarnesses: this.draft.detectedHarnesses,
             theme: this.theme,
             bgToken: 'Z4',
+            ...(this.callbacks.discoverModels !== undefined
+              ? { discoverModels: this.callbacks.discoverModels }
+              : {}),
+            onAsyncUpdate: () => {
+              this.invalidate()
+              this.callbacks.onStateChanged?.()
+            },
             onDone: (result) => {
               this.activeSubmenu = undefined
+              const nextCriticValid =
+                this.draft.criticProfile !== undefined &&
+                Object.hasOwn(result.profiles, this.draft.criticProfile)
+              const { criticProfile: _prevCritic, ...draftWithoutCritic } = this.draft
               this.draft = {
-                ...this.draft,
+                ...draftWithoutCritic,
                 profiles: result.profiles,
                 activePool: result.activePool,
+                ...(nextCriticValid && this.draft.criticProfile !== undefined
+                  ? { criticProfile: this.draft.criticProfile }
+                  : {}),
               }
-              done(formatPoolValue(result.activePool))
+              done(formatPoolValue(result.activePool, result.profiles))
               this.rebuildSettingsList('harnessPool')
               this.invalidate()
               this.callbacks.onStateChanged?.()
