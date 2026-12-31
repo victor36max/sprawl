@@ -3041,4 +3041,285 @@ describe('AgentRunner', () => {
     expect(failedDetail).toContain('Provider fatal error (0 tokens)')
     expect(failedDetail).toContain('401 Unauthorized')
   })
+
+  it('never resets an unhealthy profile to healthy or clears consecutive error state when preamble text precedes a turn error', async () => {
+    const root = makeTempDir('sprawl-runner-preamble-err-')
+    const detection = await detectWorkspace(root)
+    const wm = createWorkspaceManager({ runId: 'runner-preamble-err', detection })
+    await wm.init()
+
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    const { run, channels } = store.createRun({
+      id: 'runner-preamble-err',
+      prompt: 'Preamble text before non-fatal error must not recover profile health',
+      mode: 'non-repo',
+      rootPath: root,
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 6,
+      maxConcurrent: 2,
+    })
+    const ws1 = await wm.createRootWorkspace('a1')
+    const a1 = store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'H1',
+      angle: 'A1',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'queued',
+      workspacePath: ws1.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    const queue = new AsyncEventQueue<AgentTurnEvent>()
+    let turnNum = 0
+    const piDriver: CliDriver = {
+      kind: 'pi',
+      async checkAvailable() {
+        return { available: true }
+      },
+      async start(): Promise<AgentSessionHandle> {
+        // Turn 1: 0-token transient error (consecutive = 1)
+        queueMicrotask(() => {
+          turnNum += 1
+          queue.push({ type: 'error', text: 'HTTP 503 upstream overloaded' })
+          queue.push({ type: 'turn_complete' })
+        })
+        return {
+          pid: undefined,
+          sessionId: 'sess-preamble-err',
+          async sendTurn() {
+            turnNum += 1
+            if (turnNum === 2) {
+              // Turn 2: brief preamble text followed by non-fatal error -> must NOT mark healthy
+              // and must NOT reset consecutiveZeroTokenErrors
+              queue.push({ type: 'text', text: 'partial fallback' })
+              queue.push({ type: 'error', text: 'HTTP 503 upstream overloaded' })
+              queue.push({ type: 'turn_complete' })
+            } else {
+              // Turn 3: 2nd 0-token error -> fast-fails because Turn 2 did NOT clear the counter
+              queue.push({ type: 'error', text: 'HTTP 503 upstream overloaded' })
+              queue.push({ type: 'turn_complete' })
+            }
+          },
+          events: () => queue,
+          async stop() {
+            queue.close()
+          },
+        }
+      },
+    }
+
+    const sem = new ConcurrencySemaphore(2)
+    const router = new MessageRouter({ store, runId: run.id, onWakeAgent: () => {} })
+    const wd = new SwarmWatchdog({ store, runId: run.id, startedAtMs: 0 })
+    const profileHealth = new ProfileHealthTracker({ store, runId: run.id })
+    profileHealth.recordProviderFailure('pi', { fatal: true, reason: 'Prior 403 block' })
+
+    let resolveSlept!: () => void
+    let sleptPromise = new Promise<void>((r) => {
+      resolveSlept = r
+    })
+    let failedDetail = ''
+    let resolveFailed!: () => void
+    const failedPromise = new Promise<void>((r) => {
+      resolveFailed = r
+    })
+
+    const runner = trackRunner(
+      new AgentRunner({
+        runId: run.id,
+        store,
+        workspaceManager: wm,
+        drivers: new Map<HarnessKind, CliDriver>([['pi', piDriver]]),
+        config: {
+          ...CONFIG,
+          profiles: { pi: { name: 'pi', harness: 'pi' } },
+          pool: {
+            source: 'config',
+            profiles: [{ name: 'pi', harness: 'pi' }],
+            allProfiles: { pi: { name: 'pi', harness: 'pi' } },
+          },
+        },
+        semaphore: sem,
+        router,
+        watchdog: wd,
+        profileHealth,
+        callbacks: {
+          emit: () => {},
+          getMcpEndpointUrl: () => '',
+          isRunActive: () => true,
+          onReconcileStore: async () => {},
+          onCheckRunCaps: async () => false,
+          onStallDetected: async () => {},
+          onAgentFailed: async (_agent, detail) => {
+            failedDetail = detail
+            resolveFailed()
+          },
+          onAgentSlept: () => {
+            resolveSlept()
+          },
+          onSessionExited: () => {},
+          onScheduleWake: () => {},
+        },
+      }),
+    )
+
+    // Turn 1: transient 0-token error -> sleeps
+    await sem.acquire(a1.id)
+    await runner.startOrWakeAgent(a1.id, { resumed: false, isWake: false })
+    await sleptPromise
+    expect(store.getAgent(a1.id)?.status).toBe('sleeping')
+    expect(profileHealth.isUnhealthy('pi')).toBe(true)
+
+    // Turn 2: preamble text + error -> must stay unhealthy with zero 'healthy' SQLite events
+    sleptPromise = new Promise<void>((r) => {
+      resolveSlept = r
+    })
+    router.enqueueDirectPrompt(a1.id, 'Retry after transient error')
+    await sem.acquire(a1.id)
+    await runner.startOrWakeAgent(a1.id, { resumed: true, isWake: true })
+    await sleptPromise
+    expect(store.getAgent(a1.id)?.status).toBe('sleeping')
+    expect(profileHealth.isUnhealthy('pi')).toBe(true)
+    const healthEventsAfterTurn2 = store
+      .listEvents(run.id)
+      .filter((ev) => ev.kind === 'profile_health')
+    expect(healthEventsAfterTurn2.some((ev) => ev.payload['status'] === 'healthy')).toBe(false)
+
+    // Turn 3: another 0-token error hits consecutive limit (2) because Turn 2 did not reset it
+    router.enqueueDirectPrompt(a1.id, 'Retry once more')
+    await sem.acquire(a1.id)
+    await runner.startOrWakeAgent(a1.id, { resumed: true, isWake: true })
+    await failedPromise
+    expect(store.getAgent(a1.id)?.status).toBe('failed')
+    expect(failedDetail).toContain('Consecutive zero-token provider errors (2)')
+    expect(profileHealth.isUnhealthy('pi')).toBe(true)
+  })
+
+  it('fast-fails fatal 0-token provider errors without tool calls even when brief preamble text precedes the error', async () => {
+    const root = makeTempDir('sprawl-runner-preamble-fatal-')
+    const detection = await detectWorkspace(root)
+    const wm = createWorkspaceManager({ runId: 'runner-preamble-fatal', detection })
+    await wm.init()
+
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    const { run, channels } = store.createRun({
+      id: 'runner-preamble-fatal',
+      prompt: 'Preamble text before fatal 0-token provider error',
+      mode: 'non-repo',
+      rootPath: root,
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 6,
+      maxConcurrent: 2,
+    })
+    const ws1 = await wm.createRootWorkspace('a1')
+    const a1 = store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'H1',
+      angle: 'A1',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'queued',
+      workspacePath: ws1.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    const piDriver: CliDriver = {
+      kind: 'pi',
+      async checkAvailable() {
+        return { available: true }
+      },
+      async start(): Promise<AgentSessionHandle> {
+        const q = new AsyncEventQueue<AgentTurnEvent>()
+        queueMicrotask(() => {
+          q.push({ type: 'text', text: 'partial fallback' })
+          q.push({ type: 'error', text: 'HTTP 403 Forbidden: upstream blocked' })
+          q.push({ type: 'turn_complete' })
+        })
+        return {
+          pid: undefined,
+          sessionId: 'sess-preamble-fatal',
+          async sendTurn() {},
+          events: () => q,
+          async stop() {
+            q.close()
+          },
+        }
+      },
+    }
+
+    const sem = new ConcurrencySemaphore(2)
+    const router = new MessageRouter({ store, runId: run.id, onWakeAgent: () => {} })
+    const wd = new SwarmWatchdog({ store, runId: run.id, startedAtMs: 0 })
+    const profileHealth = new ProfileHealthTracker({ store, runId: run.id })
+
+    let sleptCalled = false
+    let failedDetail = ''
+    let resolveFailed!: () => void
+    const failedPromise = new Promise<void>((r) => {
+      resolveFailed = r
+    })
+
+    const runner = trackRunner(
+      new AgentRunner({
+        runId: run.id,
+        store,
+        workspaceManager: wm,
+        drivers: new Map<HarnessKind, CliDriver>([['pi', piDriver]]),
+        config: {
+          ...CONFIG,
+          profiles: { pi: { name: 'pi', harness: 'pi' } },
+          pool: {
+            source: 'config',
+            profiles: [{ name: 'pi', harness: 'pi' }],
+            allProfiles: { pi: { name: 'pi', harness: 'pi' } },
+          },
+        },
+        semaphore: sem,
+        router,
+        watchdog: wd,
+        profileHealth,
+        callbacks: {
+          emit: () => {},
+          getMcpEndpointUrl: () => '',
+          isRunActive: () => true,
+          onReconcileStore: async () => {},
+          onCheckRunCaps: async () => false,
+          onStallDetected: async () => {},
+          onAgentFailed: async (_agent, detail) => {
+            failedDetail = detail
+            resolveFailed()
+          },
+          onAgentSlept: () => {
+            sleptCalled = true
+          },
+          onSessionExited: () => {},
+          onScheduleWake: () => {},
+        },
+      }),
+    )
+
+    await sem.acquire(a1.id)
+    expect(await runner.startOrWakeAgent(a1.id, { resumed: false, isWake: false })).toBe(true)
+    await failedPromise
+
+    expect(store.getAgent(a1.id)?.status).toBe('failed')
+    expect(sleptCalled).toBe(false)
+    expect(sem.hasActive(a1.id)).toBe(false)
+    expect(profileHealth.isUnhealthy('pi')).toBe(true)
+    expect(failedDetail).toContain('Provider fatal error (0 tokens)')
+    expect(failedDetail).toContain('403 Forbidden')
+    const healthEvents = store.listEvents(run.id).filter((ev) => ev.kind === 'profile_health')
+    expect(healthEvents.some((ev) => ev.payload['status'] === 'healthy')).toBe(false)
+  })
 })

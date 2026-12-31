@@ -1,5 +1,5 @@
 import { existsSync, readFileSync } from 'node:fs'
-import { summarizeErrorMessage } from '@/adapters/error-summary'
+import { isHtmlErrorPayload, summarizeErrorMessage } from '@/adapters/error-summary'
 import { formatScoreDelta, resolveRunVerifyMode } from '@/cli/headless-bridge'
 import {
   DEFAULT_CHANNEL_NAMES,
@@ -224,6 +224,10 @@ export function readAgentStreamEntries(
           }
         } catch {
           // Keep raw line text.
+        }
+        if (kind === 'output' && isHtmlErrorPayload(text) && !text.includes('```')) {
+          kind = 'error'
+          text = summarizeErrorMessage(text)
         }
         entries.push({
           id: `log-${String(seq)}`,

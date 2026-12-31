@@ -766,7 +766,16 @@ export class AgentRunner {
         }
 
         if (event.type === 'turn_complete') {
-          const hadZeroTokenError = turnHadError && turnTokensOut === 0 && !turnProducedOutput
+          const hadErrorForTurn = turnHadError
+          const hadFatalZeroTokenProviderError =
+            turnHadError &&
+            turnTokensOut === 0 &&
+            !turnUsedTools &&
+            turnRawError !== null &&
+            isFatalProviderError(turnRawError)
+          const hadZeroTokenError =
+            (turnHadError && turnTokensOut === 0 && !turnProducedOutput) ||
+            hadFatalZeroTokenProviderError
           const rawErrForTurn = turnRawError
           const sanitizedErrForTurn = turnSanitizedError
           turnHadError = false
@@ -804,7 +813,7 @@ export class AgentRunner {
             if (fastFailed) {
               return
             }
-          } else {
+          } else if (!hadErrorForTurn) {
             this.consecutiveZeroTokenErrors.delete(agentId)
             this.profileHealth?.recordSuccess(entry.profile.name)
           }
@@ -953,7 +962,16 @@ export class AgentRunner {
 
     // Handle exit(0) after a zero-token provider error / HTML error payload without turn_complete
     // through the same fast-fail and profile-health tracking path.
-    if (turnHadError && turnTokensOut === 0 && !turnProducedOutput) {
+    const hadFatalZeroTokenProviderError =
+      turnHadError &&
+      turnTokensOut === 0 &&
+      !turnUsedTools &&
+      turnRawError !== null &&
+      isFatalProviderError(turnRawError)
+    if (
+      (turnHadError && turnTokensOut === 0 && !turnProducedOutput) ||
+      hadFatalZeroTokenProviderError
+    ) {
       const fastFailed = await this.handleZeroTokenProviderError({
         entry,
         rawError: turnRawError,
