@@ -4,6 +4,7 @@ import type { ResolvedRunConfig } from '@/config/loader'
 import type { SprawlToolService } from '@/mcp/tool-service'
 import type { HarnessPoolProfile, SpawnChildSpec, SpawnChildrenToolResult } from '@/mcp/types'
 import { synthesizeDiverseChildren } from '@/orchestrator/finalizer'
+import type { ProfileHealthTracker } from '@/orchestrator/profile-health'
 import { formatParentChildCompletionAlert, formatParentStallAlert } from '@/orchestrator/prompts'
 import type { MessageRouter } from '@/orchestrator/router'
 import type { ConcurrencySemaphore } from '@/orchestrator/semaphore'
@@ -729,6 +730,7 @@ export async function expandBranch(params: {
   readonly source: 'manual' | 'watchdog' | 'human_gate'
   readonly customSynthesizer?: SwarmOrchestratorOptions['synthesizeChildren']
   readonly synthesizerTimeoutMs?: number
+  readonly profileHealth?: ProfileHealthTracker
   readonly signal: AbortSignal
   readonly clock?: Clock
   readonly emit: (event: OrchestratorEvent) => void
@@ -878,6 +880,7 @@ export async function expandBranch(params: {
       drivers,
       config,
       runDir: workspaceManager.directories.runDir,
+      ...(params.profileHealth !== undefined ? { profileHealth: params.profileHealth } : {}),
       ...(params.customSynthesizer !== undefined
         ? { customSynthesizer: params.customSynthesizer }
         : {}),

@@ -150,6 +150,15 @@ export interface SelectCriticProfileOptions {
   readonly profilesByName?: Readonly<Record<string, HarnessProfile>>
   readonly availableHarnesses?: ReadonlySet<HarnessKind> | ReadonlyMap<HarnessKind, CliDriver>
   readonly attemptIndex?: number
+  readonly deprioritizedProfiles?: ReadonlySet<string>
+}
+
+export interface CriticFailoverAttempt {
+  readonly failedCriticAgentId: string
+  readonly failedProfile: HarnessProfile
+  readonly nextProfile: HarnessProfile
+  readonly reason: string
+  readonly durationMs: number
 }
 
 export interface ParsedCriticVerdict {
@@ -196,6 +205,7 @@ export interface CriticEvaluationResult {
   readonly proposerFeedback: string | null
   readonly error: string | null
   readonly durationMs: number
+  readonly failoverAttempts?: readonly CriticFailoverAttempt[]
 }
 
 export interface RunAdversarialCriticOptions {
@@ -206,6 +216,7 @@ export interface RunAdversarialCriticOptions {
   readonly pool: readonly HarnessProfile[]
   readonly criticProfile?: string | HarnessProfile
   readonly profilesByName?: Readonly<Record<string, HarnessProfile>>
+  readonly deprioritizedProfiles?: ReadonlySet<string>
   readonly workspacePath?: string
   readonly sharedDir?: string
   readonly runDir?: string
@@ -220,6 +231,8 @@ export interface RunAdversarialCriticOptions {
   readonly maxFormatRetries?: number
   readonly attemptIndex?: number
   readonly signal?: AbortSignal
+  readonly onProfileFailure?: (profile: HarnessProfile, reason: string) => void
+  readonly onProfileSuccess?: (profile: HarnessProfile) => void
   readonly onApproved?: (result: CriticEvaluationResult) => Promise<void> | void
   readonly onRejected?: (result: CriticEvaluationResult) => Promise<void> | void
 }

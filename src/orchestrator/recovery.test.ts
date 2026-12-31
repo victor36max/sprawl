@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import type { CliDriver, HarnessKind } from '@/adapters/driver'
 import type { ResolvedRunConfig } from '@/config/loader'
 import { ProposalEvaluator } from '@/orchestrator/evaluator'
+import { ProfileHealthTracker } from '@/orchestrator/profile-health'
 import {
   bootstrapRootCohort,
   initializeNewRunRecord,
@@ -1041,5 +1042,176 @@ describe('orchestrator/recovery', () => {
     expect(persisted?.maxDepth).toBe(4)
     expect(persisted?.branchFactor).toBe(3)
     expect(persisted?.targetScore).toBe(12)
+  })
+
+  it('rehydrates unhealthy profile state from persisted SQLite events on sprawl resume before evaluating pending proposals', async () => {
+    const root = makeTempDir('sprawl-rec-profile-health-')
+    const detection = await detectWorkspace(root)
+    const wm = createWorkspaceManager({ runId: 'rec-profile-health', detection })
+    await wm.init()
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    const { run, channels } = store.createRun({
+      id: 'rec-profile-health',
+      prompt: 'Resume with unhealthy pi profile',
+      mode: 'non-repo',
+      rootPath: root,
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 6,
+      maxConcurrent: 2,
+    })
+    const ws1 = await wm.createRootWorkspace('a1')
+    const a1 = store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'H1',
+      angle: 'A1',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'sleeping',
+      workspacePath: ws1.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+    // Record a prior fatal failure on pi before crash/restart
+    const preCrashHealth = ProfileHealthTracker.fromStore(store, run.id)
+    preCrashHealth.recordProviderFailure('pi', {
+      fatal: true,
+      reason: 'HTTP 403 Unable to load site',
+    })
+
+    // Pending open-ended proposal awaiting Critic on resume
+    store.createProposal({
+      id: 'prop-resume-1',
+      runId: run.id,
+      agentId: a1.id,
+      summary: 'Ready proposal',
+    })
+
+    let piCalled = 0
+    let agyCalled = 0
+    const piDriver: CliDriver = {
+      kind: 'pi',
+      async checkAvailable() {
+        return { available: true }
+      },
+      async start() {
+        piCalled += 1
+        throw new Error('pi should be deprioritized after resume')
+      },
+    }
+    const agyDriver: CliDriver = {
+      kind: 'agy',
+      async checkAvailable() {
+        return { available: true }
+      },
+      async start() {
+        agyCalled += 1
+        return {
+          pid: undefined,
+          sessionId: 'critic-agy-resumed',
+          async sendTurn() {},
+          async *events() {
+            yield {
+              type: 'text' as const,
+              text: JSON.stringify({
+                verdict: 'approved',
+                summary: 'Looks solid',
+                confidence: 0.9,
+                issues: [],
+              }),
+            }
+            yield { type: 'turn_complete' as const }
+          },
+          async stop() {},
+        }
+      },
+    }
+
+    const resumedHealth = new ProfileHealthTracker()
+    const sem = new ConcurrencySemaphore(2)
+    const router = new MessageRouter({ store, runId: run.id, onWakeAgent: () => {} })
+    const wd = new SwarmWatchdog({ store, runId: run.id, startedAtMs: 0 })
+    const poolConfig: ResolvedRunConfig = {
+      ...CONFIG,
+      profiles: {
+        agy: { name: 'agy', harness: 'agy' },
+        pi: { name: 'pi', harness: 'pi' },
+      },
+      pool: {
+        source: 'config',
+        profiles: [
+          { name: 'agy', harness: 'agy' },
+          { name: 'pi', harness: 'pi' },
+        ],
+        allProfiles: {
+          agy: { name: 'agy', harness: 'agy' },
+          pi: { name: 'pi', harness: 'pi' },
+        },
+      },
+    }
+
+    let resolveEvaluated!: () => void
+    const evaluatedPromise = new Promise<void>((r) => {
+      resolveEvaluated = r
+    })
+
+    const evaluator = trackEvaluator(
+      new ProposalEvaluator({
+        runId: run.id,
+        store,
+        workspaceManager: wm,
+        drivers: new Map<HarnessKind, CliDriver>([
+          ['agy', agyDriver],
+          ['pi', piDriver],
+        ]),
+        config: poolConfig,
+        semaphore: sem,
+        router,
+        watchdog: wd,
+        profileHealth: resumedHealth,
+        signal: new AbortController().signal,
+        autoApproveHumanGate: true,
+        callbacks: {
+          emit: (ev) => {
+            if (ev.type === 'proposal_evaluated') {
+              resolveEvaluated()
+            }
+          },
+          isRunActive: () => true,
+          onScheduleWake: () => {},
+          onRequestQuiescenceCheck: () => {},
+          onImmediateWinner: async () => {},
+        },
+      }),
+    )
+
+    const { run: resumedRun } = initializeResumedRunRecord({
+      store,
+      workspaceManager: wm,
+      runId: run.id,
+    })
+
+    await recoverResumedRunState({
+      store,
+      workspaceManager: wm,
+      config: poolConfig,
+      run: resumedRun,
+      router,
+      evaluator,
+      profileHealth: resumedHealth,
+      autoApproveHumanGate: true,
+      emit: () => {},
+      scheduleLaunch: () => {},
+      scheduleWake: () => {},
+    })
+    await evaluatedPromise
+
+    // Rehydrated health skipped unhealthy pi and selected healthy agy immediately on resume
+    expect(resumedHealth.isUnhealthy('pi')).toBe(true)
+    expect(piCalled).toBe(0)
+    expect(agyCalled).toBe(1)
   })
 })

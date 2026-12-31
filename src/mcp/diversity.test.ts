@@ -463,4 +463,47 @@ describe('diversity contract validator', () => {
       extractPoolFromRunConfig({ pool: { profiles: [{ name: '', harness: 'agy' }] } }),
     ).toEqual([])
   })
+
+  it('deprioritizes unhealthy profiles during automatic child assignment while honoring explicit overrides and all-unhealthy fallback', () => {
+    const pool: HarnessPoolProfile[] = [
+      { name: 'agy-high', harness: 'agy', model: 'gemini-3-pro' },
+      { name: 'pi-default', harness: 'pi', model: null },
+      { name: 'codex-fast', harness: 'codex', model: 'o3' },
+    ]
+
+    // When pi-default is unhealthy, automatic assignments diversify across healthy profiles only
+    const assignedHealthy = assignProfilesForChildren(
+      diverseChildren,
+      pool,
+      baseParent,
+      0,
+      new Set(['pi-default']),
+    )
+    expect(assignedHealthy.map((p) => p.name)).not.toContain('pi-default')
+    expect(assignedHealthy.map((p) => p.name)).toEqual(['codex-fast', 'agy-high', 'codex-fast'])
+
+    // Explicit override still succeeds against the full pool
+    const withExplicitUnhealthy = assignProfilesForChildren(
+      [{ ...diverseChildren[0]!, profile: 'pi-default' }, diverseChildren[1]!, diverseChildren[2]!],
+      pool,
+      baseParent,
+      0,
+      new Set(['pi-default']),
+    )
+    expect(withExplicitUnhealthy.map((p) => p.name)).toEqual([
+      'pi-default',
+      'codex-fast',
+      'agy-high',
+    ])
+
+    // If every profile in the pool is marked unhealthy, falls back to the full pool
+    const allUnhealthy = assignProfilesForChildren(
+      diverseChildren,
+      pool,
+      baseParent,
+      0,
+      new Set(['agy-high', 'pi-default', 'codex-fast']),
+    )
+    expect(allUnhealthy).toHaveLength(3)
+  })
 })

@@ -11,6 +11,7 @@ import {
 } from '@/adapters/driver'
 import type { ResolvedRunConfig } from '@/config/loader'
 import { ProposalEvaluator } from '@/orchestrator/evaluator'
+import { ProfileHealthTracker } from '@/orchestrator/profile-health'
 import { MessageRouter } from '@/orchestrator/router'
 import { ConcurrencySemaphore } from '@/orchestrator/semaphore'
 import { OrchestratorError, type OrchestratorEvent } from '@/orchestrator/types'
@@ -1000,5 +1001,158 @@ describe('ProposalEvaluator', () => {
     // Watchdog progress was reset for a2 as well (so +500ms after steer does NOT stall a2)
     now += 500
     expect(wd.sweep().stalls).toEqual([])
+  })
+
+  it('fails over Critic from HTML WAF provider error to healthy profile, reaches Human Gate, and sanitizes wake prompts when all profiles fail', async () => {
+    const root = makeTempDir('sprawl-eval-failover-')
+    const detection = await detectWorkspace(root)
+    const wm = createWorkspaceManager({ runId: 'eval-failover', detection })
+    await wm.init()
+
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    const { run, channels } = store.createRun({
+      id: 'eval-failover',
+      prompt: 'Evaluate market expansion strategy',
+      mode: 'non-repo',
+      rootPath: root,
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 10,
+      maxConcurrent: 2,
+    })
+    const ws1 = await wm.createRootWorkspace('a1')
+    const a1 = store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Empirical market sizing',
+      angle: 'Primary-source data',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'sleeping',
+      workspacePath: ws1.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    const bloatedHtml = `403 Forbidden: <!DOCTYPE html><html><head><title>Unable to load site</title><style>${'body{color:red;}'.repeat(1500)}</style></head><body><svg><rect/></svg><h1>Unable to load site</h1><p>Region blocked</p><footer>Ray ID: deadbeefcafebabe</footer></body></html>`
+    const piFailingDriver: CliDriver = {
+      kind: 'pi',
+      async checkAvailable() {
+        return { available: true }
+      },
+      async start(): Promise<AgentSessionHandle> {
+        const q = new AsyncEventQueue<AgentTurnEvent>()
+        q.push({ type: 'error', text: bloatedHtml })
+        q.push({ type: 'usage', tokensIn: 0, tokensOut: 0, costUsd: 0 })
+        q.push({ type: 'turn_complete' })
+        q.close()
+        return {
+          pid: undefined,
+          sessionId: undefined,
+          async sendTurn() {},
+          events: () => q,
+          async stop() {
+            q.close()
+          },
+        }
+      },
+    }
+
+    const approvedJson = JSON.stringify({
+      verdict: 'approved',
+      critique: 'Passed after failover to healthy fresh-context agy profile.',
+      issues: [],
+      strengths: ['Well-evidenced'],
+      confidence: 0.91,
+    })
+
+    const sem = new ConcurrencySemaphore(2)
+    const router = new MessageRouter({ store, runId: run.id, onWakeAgent: () => {} })
+    const wd = new SwarmWatchdog({ store, runId: run.id, startedAtMs: 0 })
+    const profileHealth = new ProfileHealthTracker()
+
+    const evaluator = trackEvaluator(
+      new ProposalEvaluator({
+        runId: run.id,
+        store,
+        workspaceManager: wm,
+        drivers: new Map<HarnessKind, CliDriver>([
+          ['pi', piFailingDriver],
+          ['agy', makeCriticDriver('agy', approvedJson)],
+        ]),
+        config: CONFIG,
+        semaphore: sem,
+        router,
+        watchdog: wd,
+        profileHealth,
+        signal: new AbortController().signal,
+        autoApproveHumanGate: false,
+        callbacks: {
+          emit: () => {},
+          isRunActive: () => true,
+          onScheduleWake: () => {},
+          onRequestQuiescenceCheck: () => {},
+          onImmediateWinner: async () => {},
+        },
+      }),
+    )
+
+    const p1 = store.createProposal({ runId: run.id, agentId: a1.id, summary: 'Strategy memo v1' })
+    evaluator.triggerEvaluation(p1)
+    await evaluator.waitForAll()
+
+    // Critic failed over pi -> fresh-context agy and opened Human Gate!
+    expect(evaluator.getPendingHumanGate()?.proposal.id).toBe(p1.id)
+    expect(store.getRun(run.id)?.status).toBe('paused_human')
+    expect(profileHealth.isUnhealthy('pi')).toBe(true)
+    expect(profileHealth.isUnhealthy('agy')).toBe(false)
+    expect(store.listEvents(run.id, { kind: 'critic_failover' })).toHaveLength(1)
+
+    // Now test all-fail sanitization: when every profile returns bloated HTML, wake prompt stays clean
+    const allFailEvaluator = trackEvaluator(
+      new ProposalEvaluator({
+        runId: run.id,
+        store,
+        workspaceManager: wm,
+        drivers: new Map<HarnessKind, CliDriver>([['pi', piFailingDriver]]),
+        config: {
+          ...CONFIG,
+          pool: {
+            source: 'config',
+            profiles: [{ name: 'pi', harness: 'pi' }],
+            allProfiles: { pi: { name: 'pi', harness: 'pi' } },
+          },
+        },
+        semaphore: sem,
+        router,
+        watchdog: wd,
+        profileHealth: new ProfileHealthTracker(),
+        signal: new AbortController().signal,
+        autoApproveHumanGate: false,
+        callbacks: {
+          emit: () => {},
+          isRunActive: () => true,
+          onScheduleWake: () => {},
+          onRequestQuiescenceCheck: () => {},
+          onImmediateWinner: async () => {},
+        },
+      }),
+    )
+
+    const p2 = store.createProposal({ runId: run.id, agentId: a1.id, summary: 'Strategy memo v2' })
+    allFailEvaluator.triggerEvaluation(p2)
+    await allFailEvaluator.waitForAll()
+
+    const wakeDigest = router.drainWakeDigest(a1.id)
+    expect(wakeDigest.action).toBe('send_turn')
+    if (wakeDigest.action === 'send_turn') {
+      expect(wakeDigest.message).toContain('Unable to load site')
+      expect(wakeDigest.message).toContain('Ray ID: deadbeefcafebabe')
+      expect(wakeDigest.message).not.toContain('<style>')
+      expect(wakeDigest.message).not.toContain('<svg>')
+      expect(wakeDigest.message).not.toContain('<!DOCTYPE')
+    }
   })
 })

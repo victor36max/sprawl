@@ -14,6 +14,7 @@ import {
   type SprawlToolCallbacks,
   type ToolExecutionContext,
 } from '@/mcp/index'
+import { readUnhealthyProfilesFromStore } from '@/orchestrator/profile-health'
 import { SprawlStore } from '@/store/index'
 import packageJson from '../../package.json' with { type: 'json' }
 
@@ -427,6 +428,8 @@ export async function runCtl(
     const activeStore = store
     const service = new SprawlToolService({
       store: activeStore,
+      getUnhealthyProfiles: () =>
+        readUnhealthyProfilesFromStore(activeStore, resolved.context.runId),
       childIdFactory: (parent, index) => allocateHierarchicalChildId(activeStore, parent.id, index),
       ...(options.callbacks ? { callbacks: options.callbacks } : {}),
     })

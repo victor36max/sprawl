@@ -788,4 +788,275 @@ process.stdin.on('data', (chunk) => {
       .filter((line) => line.length > 0)
     expect(loggedTurns).toHaveLength(1)
   })
+
+  it('automatically fails over from HTML WAF/provider errors to healthy pool profiles (including fresh-context proposing profile) and logs sanitized critic_failover events', async () => {
+    const dir = makeTempDir('sprawl-critic-failover-')
+    const { store, run, worker } = setupOpenEndedRun(dir)
+
+    const bloatedWafHtml = [
+      '403 Forbidden: <!DOCTYPE html><html><head><title>Unable to load site</title>',
+      `<style>${'.cf{display:block;color:#111;}\n'.repeat(600)}</style></head>`,
+      '<body><svg><path d="M0 0 L10 10"/></svg><h1>Unable to load site</h1>',
+      '<p>Access restricted in your region.</p><span>Ray ID: aabbccddeeff0011</span></body></html>',
+    ].join('\n')
+    expect(bloatedWafHtml.length).toBeGreaterThan(15_000)
+
+    const piBlocked = createScriptedDriver('pi', ({ queue }) => {
+      queueMicrotask(() => {
+        queue.push({ type: 'error', text: bloatedWafHtml })
+        queue.push({ type: 'usage', tokensIn: 0, tokensOut: 0, costUsd: 0 })
+        queue.push({ type: 'turn_complete' })
+      })
+    })
+
+    const codexStartFail: CliDriver = {
+      kind: 'codex',
+      async checkAvailable() {
+        return { available: true }
+      },
+      async start() {
+        throw new Error('HTTP 401 Unauthorized: invalid_api_key')
+      },
+    }
+
+    const agyHealthy = createScriptedDriver('agy', ({ queue }) => {
+      queueMicrotask(() => {
+        queue.push({ type: 'session', sessionId: 'agy-fresh-critic-1' })
+        queue.push({ type: 'usage', tokensIn: 800, tokensOut: 140, costUsd: 0.02 })
+        queue.push({
+          type: 'text',
+          text: JSON.stringify({
+            verdict: 'approved',
+            critique: 'Verified independently in fresh context after provider failover.',
+            issues: [],
+            strengths: ['Complete evidence'],
+            confidence: 0.92,
+          }),
+        })
+        queue.push({ type: 'turn_complete' })
+      })
+    })
+
+    const CODEX_PROFILE: HarnessProfile = { name: 'codex-default', harness: 'codex', model: 'o3' }
+    const drivers = new Map<HarnessKind, CliDriver>([
+      ['pi', piBlocked.driver],
+      ['codex', codexStartFail],
+      ['agy', agyHealthy.driver],
+    ])
+
+    const failedProfiles: string[] = []
+    const succeededProfiles: string[] = []
+    const proposal = store.createProposal({
+      runId: run.id,
+      agentId: worker.id,
+      summary: 'Complete proposal requiring critic failover',
+    })
+
+    const result = await runAdversarialCritic({
+      store,
+      runId: run.id,
+      proposalId: proposal.id,
+      drivers,
+      pool: [AGY_PROFILE, PI_PROFILE, CODEX_PROFILE],
+      onProfileFailure: (profile) => failedProfiles.push(profile.name),
+      onProfileSuccess: (profile) => succeededProfiles.push(profile.name),
+    })
+
+    expect(result.outcome).toBe('approved')
+    expect(result.advanceToHumanGate).toBe(true)
+    expect(result.selectedProfile).toEqual(AGY_PROFILE)
+    expect(result.selectionReason).toBe('fallback_same_profile')
+    expect(result.proposal.criticVerdict).toBe('approved')
+    expect(result.proposal.humanDecision).toBe('pending')
+    expect(result.failoverAttempts).toHaveLength(2)
+    expect(result.failoverAttempts?.[0]?.failedProfile.name).toBe('pi-default')
+    expect(result.failoverAttempts?.[0]?.nextProfile.name).toBe('codex-default')
+    expect(result.failoverAttempts?.[0]?.reason).toContain('Unable to load site')
+    expect(result.failoverAttempts?.[0]?.reason).toContain('Ray ID: aabbccddeeff0011')
+    expect(result.failoverAttempts?.[0]?.reason).not.toContain('<svg>')
+    expect(result.failoverAttempts?.[0]?.reason).not.toContain('<style>')
+    expect(result.failoverAttempts?.[1]?.failedProfile.name).toBe('codex-default')
+    expect(result.failoverAttempts?.[1]?.nextProfile.name).toBe('agy-high')
+
+    // Proposing agent's harness fallback MUST run in a completely fresh context (no resumeSessionId)
+    expect(agyHealthy.calls).toHaveLength(1)
+    expect(agyHealthy.calls[0]?.options.resumeSessionId).toBeUndefined()
+    expect(failedProfiles).toEqual(['pi-default', 'codex-default'])
+    expect(succeededProfiles).toEqual(['agy-high'])
+
+    // Verify clean critic_failover events logged in SQLite store
+    const failoverEvents = store.listEvents(run.id, { kind: 'critic_failover' })
+    expect(failoverEvents).toHaveLength(2)
+    expect(failoverEvents[0]?.payload).toMatchObject({
+      proposalId: proposal.id,
+      failedProfileName: 'pi-default',
+      nextProfileName: 'codex-default',
+      attempt: 1,
+      totalCandidates: 3,
+    })
+    expect(String(failoverEvents[0]?.payload['reason'])).not.toContain('<style>')
+    expect(String(failoverEvents[0]?.payload['reason'])).toContain('Unable to load site')
+  })
+
+  it('does not trigger failover on valid non-HTML format errors and sanitizes HTML errors when all profiles fail', async () => {
+    const dir = makeTempDir('sprawl-critic-no-failover-format-')
+    const { store, run, worker } = setupOpenEndedRun(dir)
+
+    const piBadJson = createScriptedDriver('pi', ({ queue }) => {
+      queueMicrotask(() => {
+        queue.push({ type: 'usage', tokensIn: 300, tokensOut: 45, costUsd: 0.01 })
+        queue.push({ type: 'text', text: 'Looks solid overall without json formatting.' })
+        queue.push({ type: 'turn_complete' })
+      })
+    })
+    const agyUnused = createScriptedDriver('agy', () => {
+      throw new Error('agy must not be called on non-infrastructure format error')
+    })
+
+    const p1 = store.createProposal({
+      runId: run.id,
+      agentId: worker.id,
+      summary: 'Format error proposal',
+    })
+    const formatRes = await runAdversarialCritic({
+      store,
+      runId: run.id,
+      proposalId: p1.id,
+      drivers: new Map<HarnessKind, CliDriver>([
+        ['pi', piBadJson.driver],
+        ['agy', agyUnused.driver],
+      ]),
+      pool: [AGY_PROFILE, PI_PROFILE],
+      maxFormatRetries: 0,
+    })
+    expect(formatRes.outcome).toBe('error')
+    expect(agyUnused.calls).toHaveLength(0)
+
+    // When all candidates fail with bloated HTML, final persisted error is sanitized
+    const htmlErr = `503 <!DOCTYPE html><html><head><title>Service Unavailable</title><style>${'a{b:c}'.repeat(2000)}</style></head><body><svg/><h1>Service Unavailable</h1></body></html>`
+    const piHtml = createScriptedDriver('pi', ({ queue }) => {
+      queueMicrotask(() => {
+        queue.push({ type: 'error', text: htmlErr })
+        queue.push({ type: 'turn_complete' })
+      })
+    })
+    const p2 = store.createProposal({
+      runId: run.id,
+      agentId: worker.id,
+      summary: 'All candidates HTML error',
+    })
+    const allFailRes = await runAdversarialCritic({
+      store,
+      runId: run.id,
+      proposalId: p2.id,
+      drivers: new Map<HarnessKind, CliDriver>([['pi', piHtml.driver]]),
+      pool: [PI_PROFILE],
+    })
+    expect(allFailRes.outcome).toBe('error')
+    expect(allFailRes.error).toContain('Service Unavailable')
+    expect(allFailRes.error).not.toContain('<style>')
+    expect(allFailRes.error).not.toContain('<svg')
+    expect(allFailRes.proposal.criticFeedback).not.toContain('<style>')
+  })
+
+  it('does not poison a healthy profile or fail over on one-shot exit(0) non-JSON prose, while failing over on non-HTML 0-token fatal provider errors in text', async () => {
+    const dir = makeTempDir('sprawl-critic-oneshot-and-text-fatal-')
+    const { store, run, worker } = setupOpenEndedRun(dir)
+
+    // 1. One-shot Critic emits multi-token non-JSON prose + exit(0) without turn_complete -> format error only (no failover, no onProfileFailure)
+    const piOneShotProse = createScriptedDriver('pi', ({ queue }) => {
+      queueMicrotask(() => {
+        queue.push({ type: 'usage', tokensIn: 400, tokensOut: 60, costUsd: 0.01 })
+        queue.push({
+          type: 'text',
+          text: 'The proposal looks well-structured, though I forgot to emit JSON.',
+        })
+        queue.push({ type: 'exit', exitCode: 0 })
+        queue.close()
+      })
+    })
+    const agyMustNotRun = createScriptedDriver('agy', () => {
+      throw new Error('agy must not be called on one-shot exit(0) non-JSON prose')
+    })
+
+    const failedProfiles1: string[] = []
+    const p1 = store.createProposal({
+      runId: run.id,
+      agentId: worker.id,
+      summary: 'One-shot exit(0) prose format error proposal',
+    })
+    const oneShotRes = await runAdversarialCritic({
+      store,
+      runId: run.id,
+      proposalId: p1.id,
+      drivers: new Map<HarnessKind, CliDriver>([
+        ['pi', piOneShotProse.driver],
+        ['agy', agyMustNotRun.driver],
+      ]),
+      pool: [AGY_PROFILE, PI_PROFILE],
+      onProfileFailure: (profile) => failedProfiles1.push(profile.name),
+    })
+
+    expect(oneShotRes.outcome).toBe('error')
+    expect(agyMustNotRun.calls).toHaveLength(0)
+    expect(failedProfiles1).toEqual([])
+    expect(store.listEvents(run.id, { kind: 'critic_failover' })).toHaveLength(0)
+
+    // 2. Non-HTML 0-token fatal provider error emitted via text + turn_complete (no error event) triggers immediate failover without wasting format retries
+    const piTextFatal = createScriptedDriver('pi', ({ queue }) => {
+      queueMicrotask(() => {
+        queue.push({ type: 'usage', tokensIn: 0, tokensOut: 0, costUsd: 0 })
+        queue.push({ type: 'text', text: 'HTTP 403 Forbidden: unsupported region' })
+        queue.push({ type: 'turn_complete' })
+      })
+    })
+    const agyHealthy = createScriptedDriver('agy', ({ queue }) => {
+      queueMicrotask(() => {
+        queue.push({ type: 'usage', tokensIn: 500, tokensOut: 90, costUsd: 0.01 })
+        queue.push({
+          type: 'text',
+          text: JSON.stringify({
+            verdict: 'approved',
+            critique: 'Approved after failover from non-HTML 0-token text provider error.',
+            issues: [],
+            strengths: ['Sound reasoning'],
+            confidence: 0.9,
+          }),
+        })
+        queue.push({ type: 'turn_complete' })
+      })
+    })
+
+    const failedProfiles2: string[] = []
+    const succeededProfiles2: string[] = []
+    const p2 = store.createProposal({
+      runId: run.id,
+      agentId: worker.id,
+      summary: 'Non-HTML 0-token text fatal error proposal',
+    })
+    const textFatalRes = await runAdversarialCritic({
+      store,
+      runId: run.id,
+      proposalId: p2.id,
+      drivers: new Map<HarnessKind, CliDriver>([
+        ['pi', piTextFatal.driver],
+        ['agy', agyHealthy.driver],
+      ]),
+      pool: [AGY_PROFILE, PI_PROFILE],
+      maxFormatRetries: 2,
+      onProfileFailure: (profile) => failedProfiles2.push(profile.name),
+      onProfileSuccess: (profile) => succeededProfiles2.push(profile.name),
+    })
+
+    expect(textFatalRes.outcome).toBe('approved')
+    expect(textFatalRes.advanceToHumanGate).toBe(true)
+    expect(textFatalRes.selectedProfile).toEqual(AGY_PROFILE)
+    expect(piTextFatal.calls[0]?.sentTurns).toEqual([])
+    expect(failedProfiles2).toEqual(['pi-default'])
+    expect(succeededProfiles2).toEqual(['agy-high'])
+    expect(textFatalRes.failoverAttempts).toHaveLength(1)
+    expect(textFatalRes.failoverAttempts?.[0]?.reason).toContain(
+      'HTTP 403 Forbidden: unsupported region',
+    )
+  })
 })

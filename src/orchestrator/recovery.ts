@@ -7,6 +7,7 @@ import {
 } from '@/orchestrator/controls'
 import type { ProposalEvaluator } from '@/orchestrator/evaluator'
 import { collectChannelMessagesByName } from '@/orchestrator/finalizer'
+import type { ProfileHealthTracker } from '@/orchestrator/profile-health'
 import { buildRootCohortSpecs } from '@/orchestrator/prompts'
 import type { MessageRouter } from '@/orchestrator/router'
 import {
@@ -163,6 +164,34 @@ export function initializeResumedRunRecord(params: {
   }
 }
 
+export function initializeRunForStart(params: {
+  readonly store: SprawlStore
+  readonly workspaceManager: WorkspaceManager
+  readonly config: ResolvedRunConfig
+  readonly resume: boolean
+  readonly prompt: string | undefined
+  readonly runId: string | undefined
+}): { readonly run: RunRecord; readonly lastProcessedEventId: number } {
+  if (params.resume) {
+    return initializeResumedRunRecord({
+      store: params.store,
+      workspaceManager: params.workspaceManager,
+      config: params.config,
+      runId: params.runId,
+    })
+  }
+  return {
+    run: initializeNewRunRecord({
+      store: params.store,
+      workspaceManager: params.workspaceManager,
+      config: params.config,
+      prompt: params.prompt,
+      runId: params.runId,
+    }),
+    lastProcessedEventId: 0,
+  }
+}
+
 /**
  * Creates the initial `N` diverse root worker agents, provisions their isolated root
  * workspaces, persists them in SQLite, and schedules them for launch.
@@ -184,6 +213,10 @@ export async function bootstrapRootCohort(params: {
     run.branchFactor,
     config.pool.profiles,
     params.rootHypotheses,
+    {
+      mode: run.mode,
+      verifyCmd: run.verifyCmd,
+    },
   )
 
   const distributor = createPoolDistributor(config.pool)
@@ -259,6 +292,7 @@ export async function recoverResumedRunState(params: {
   readonly run: RunRecord
   readonly router: MessageRouter
   readonly evaluator: ProposalEvaluator
+  readonly profileHealth?: ProfileHealthTracker
   readonly autoApproveHumanGate: boolean
   readonly rootHypotheses?: readonly RootHypothesisSpec[]
   readonly clock?: Clock
@@ -273,12 +307,15 @@ export async function recoverResumedRunState(params: {
     run,
     router,
     evaluator,
+    profileHealth,
     autoApproveHumanGate,
     clock,
     emit,
     scheduleLaunch,
     scheduleWake,
   } = params
+
+  profileHealth?.rehydrateFromStore(store, run.id)
 
   const existingWorkers = store.listAgents(run.id, { role: 'worker' })
 

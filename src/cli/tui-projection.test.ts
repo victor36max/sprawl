@@ -179,4 +179,164 @@ describe('cli/tui-projection', () => {
       store.close()
     }
   })
+
+  it('sanitizes HTML error payloads in text and raw agent log lines while preserving fenced HTML and tool outputs', () => {
+    const root = makeTempDir('sprawl-proj-html-')
+    const runDir = resolveRunDirectory('run-proj-html', { cwd: root, homeDir: root })
+    const store = SprawlStore.openForRunDir(runDir, {
+      clock: () => new Date('2026-12-30T11:00:00.000Z'),
+    })
+
+    try {
+      const { run, channels } = store.createRun({
+        id: 'run-proj-html',
+        prompt: 'Inspect sanitized HTML stream entries',
+        mode: 'non-repo',
+        workspaceMode: 'sandbox',
+        rootPath: root,
+        branchFactor: 2,
+        maxDepth: 1,
+        maxAgents: 4,
+        maxConcurrent: 2,
+      })
+
+      const a1 = store.createAgent({
+        id: 'a1',
+        runId: run.id,
+        depth: 0,
+        hypothesis: 'H1',
+        angle: 'A1',
+        profileName: 'pi',
+        harness: 'pi',
+        status: 'failed',
+        workspacePath: root,
+        scopedChannelId: channels.rootScoped.id,
+      })
+
+      const htmlWafPayload = [
+        '<!DOCTYPE html><html><head><title>Unable to load site</title>',
+        '<style>body { display: none; }</style></head>',
+        '<body><svg viewBox="0 0 24 24"><path d="M0 0 L24 24"/></svg>',
+        '<h1>Unable to load site</h1>',
+        '<p>Access blocked by Cloudflare WAF. Ray ID: abcdef1234567890</p></body></html>',
+      ].join(' ')
+      const fencedHtmlSnippet =
+        'HTML example:\n```html\n<!DOCTYPE html><html><body>Hello</body></html>\n```'
+      const toolHtmlOutput = '<!DOCTYPE html><html><body>Fetched page content</body></html>'
+      const rawHtmlLine =
+        '<!DOCTYPE html><html><head><title>502 Bad Gateway</title><style>.x{color:red}</style></head><body><h1>502 Bad Gateway</h1></body></html>'
+
+      writeFileSync(
+        runDir.agentLogPath(a1.id),
+        [
+          JSON.stringify({
+            timestamp: '2026-12-30T11:02:01.000Z',
+            type: 'text',
+            text: htmlWafPayload,
+          }),
+          JSON.stringify({
+            timestamp: '2026-12-30T11:02:02.000Z',
+            type: 'text',
+            text: fencedHtmlSnippet,
+          }),
+          JSON.stringify({
+            timestamp: '2026-12-30T11:02:03.000Z',
+            type: 'tool_result',
+            text: toolHtmlOutput,
+          }),
+          rawHtmlLine,
+        ].join('\n'),
+        'utf8',
+      )
+
+      const entries = readAgentStreamEntries(runDir, [a1])
+      expect(entries).toHaveLength(4)
+
+      expect(entries[0]?.kind).toBe('error')
+      expect(entries[0]?.timestamp).toBe('11:02:01')
+      expect(entries[0]?.text).toContain('Unable to load site')
+      expect(entries[0]?.text).toContain('Ray ID: abcdef1234567890')
+      expect(entries[0]?.text).not.toContain('<style>')
+      expect(entries[0]?.text).not.toContain('<svg>')
+      expect(entries[0]?.text).not.toContain('<!DOCTYPE')
+
+      expect(entries[1]?.kind).toBe('output')
+      expect(entries[1]?.text).toContain('```html')
+      expect(entries[1]?.text).toContain('<body>Hello</body>')
+
+      expect(entries[2]?.kind).toBe('tool')
+      expect(entries[2]?.text).toBe(toolHtmlOutput)
+
+      expect(entries[3]?.kind).toBe('error')
+      expect(entries[3]?.text).toContain('502 Bad Gateway')
+      expect(entries[3]?.text).not.toContain('<style>')
+      expect(entries[3]?.text).not.toContain('<!DOCTYPE')
+    } finally {
+      store.close()
+    }
+  })
+
+  it('preserves normal prose log lines mentioning HTML/SVG tags as output without corrupting them to errors', () => {
+    const root = makeTempDir('sprawl-proj-prose-tags-')
+    const runDir = resolveRunDirectory('run-proj-prose-tags', { cwd: root, homeDir: root })
+    const store = SprawlStore.openForRunDir(runDir, {
+      clock: () => new Date('2026-12-30T11:00:00.000Z'),
+    })
+
+    try {
+      const { run, channels } = store.createRun({
+        id: 'run-proj-prose-tags',
+        prompt: 'Inspect prose mentioning HTML tags',
+        mode: 'non-repo',
+        workspaceMode: 'sandbox',
+        rootPath: root,
+        branchFactor: 2,
+        maxDepth: 1,
+        maxAgents: 4,
+        maxConcurrent: 2,
+      })
+
+      const a1 = store.createAgent({
+        id: 'a1',
+        runId: run.id,
+        depth: 0,
+        hypothesis: 'H1',
+        angle: 'A1',
+        profileName: 'agy',
+        harness: 'agy',
+        status: 'completed',
+        workspacePath: root,
+        scopedChannelId: channels.rootScoped.id,
+      })
+
+      const proseLines = [
+        'I will fix the <svg> icon alignment in the sidebar.',
+        'Check the <head> and <title> tags, and move inline <style> and <script> blocks out of <body>.',
+        'Make sure <html> has lang="en" and insert the analytics tag before </body>.',
+      ]
+
+      writeFileSync(
+        runDir.agentLogPath(a1.id),
+        proseLines
+          .map((text, idx) =>
+            JSON.stringify({
+              timestamp: `2026-12-30T11:03:0${String(idx + 1)}.000Z`,
+              type: 'text',
+              text,
+            }),
+          )
+          .join('\n'),
+        'utf8',
+      )
+
+      const entries = readAgentStreamEntries(runDir, [a1])
+      expect(entries).toHaveLength(3)
+      for (let i = 0; i < proseLines.length; i += 1) {
+        expect(entries[i]?.kind).toBe('output')
+        expect(entries[i]?.text).toBe(proseLines[i])
+      }
+    } finally {
+      store.close()
+    }
+  })
 })

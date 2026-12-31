@@ -37,6 +37,7 @@ import {
 } from '@/orchestrator/controls'
 import { ProposalEvaluator } from '@/orchestrator/evaluator'
 import { completeRunFinalization, flushSqliteWal } from '@/orchestrator/finalizer'
+import { ProfileHealthTracker } from '@/orchestrator/profile-health'
 import * as recovery from '@/orchestrator/recovery'
 import { MessageRouter } from '@/orchestrator/router'
 import { ConcurrencySemaphore, SemaphoreCancelledError } from '@/orchestrator/semaphore'
@@ -92,6 +93,7 @@ export class SwarmOrchestrator {
   private semaphore!: ConcurrencySemaphore
   private router!: MessageRouter
   private watchdog!: SwarmWatchdog
+  private profileHealth!: ProfileHealthTracker
   private evaluator!: ProposalEvaluator
   private runner!: AgentRunner
   private toolService!: SprawlToolService
@@ -239,6 +241,7 @@ export class SwarmOrchestrator {
       ...(this.options.watchdog?.synthesizerTimeoutMs !== undefined
         ? { synthesizerTimeoutMs: this.options.watchdog.synthesizerTimeoutMs }
         : {}),
+      profileHealth: this.profileHealth,
       signal: this.runAbortController.signal,
       ...(this.clock !== undefined ? { clock: this.clock } : {}),
       emit: (event) => this.emit(event),
@@ -348,25 +351,16 @@ export class SwarmOrchestrator {
     await this.workspaceManager.init()
 
     const isResume = this.options.resume === true
-    let run: RunRecord
-    if (isResume) {
-      const resumed = recovery.initializeResumedRunRecord({
-        store: this.store,
-        workspaceManager: this.workspaceManager,
-        config: this.config,
-        runId: this.options.runId,
-      })
-      run = resumed.run
-      this.lastProcessedEventId = resumed.lastProcessedEventId
-    } else {
-      run = recovery.initializeNewRunRecord({
-        store: this.store,
-        workspaceManager: this.workspaceManager,
-        config: this.config,
-        prompt: this.options.prompt,
-        runId: this.options.runId,
-      })
-    }
+    const initialized = recovery.initializeRunForStart({
+      store: this.store,
+      workspaceManager: this.workspaceManager,
+      config: this.config,
+      resume: isResume,
+      prompt: this.options.prompt,
+      runId: this.options.runId,
+    })
+    const { run } = initialized
+    this.lastProcessedEventId = initialized.lastProcessedEventId
     this.runId = run.id
     this.runActive = true
 
@@ -459,6 +453,8 @@ export class SwarmOrchestrator {
       nowMs: this.nowMs,
     })
 
+    this.profileHealth = ProfileHealthTracker.fromStore(this.store, run.id)
+
     this.evaluator = new ProposalEvaluator({
       runId: run.id,
       store: this.store,
@@ -468,6 +464,7 @@ export class SwarmOrchestrator {
       semaphore: this.semaphore,
       router: this.router,
       watchdog: this.watchdog,
+      profileHealth: this.profileHealth,
       signal: this.runAbortController.signal,
       autoApproveHumanGate: this.options.autoApproveHumanGate ?? this.config.headless,
       ...(this.options.verifierTimeoutMs !== undefined
@@ -491,6 +488,7 @@ export class SwarmOrchestrator {
     this.toolService = new SprawlToolService({
       store: this.store,
       harnessPool: buildMcpHarnessPool(this.config),
+      getUnhealthyProfiles: () => this.profileHealth.getUnhealthyProfiles(),
       childIdFactory: (parent, index) => allocateChildAgentId(this.store, parent, index),
       callbacks: {
         createChildWorkspace: async (request) => {
@@ -538,6 +536,7 @@ export class SwarmOrchestrator {
       semaphore: this.semaphore,
       router: this.router,
       watchdog: this.watchdog,
+      profileHealth: this.profileHealth,
       ...(this.options.ctlBinDir !== undefined ? { ctlBinDir: this.options.ctlBinDir } : {}),
       ...(this.options.env !== undefined ? { extraEnv: this.options.env } : {}),
       ...(this.options.stopGraceMs !== undefined ? { stopGraceMs: this.options.stopGraceMs } : {}),

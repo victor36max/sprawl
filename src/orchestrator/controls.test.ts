@@ -25,6 +25,7 @@ import {
   recordMessageWatchdogProgress,
   steerRun,
 } from '@/orchestrator/controls'
+import { ProfileHealthTracker } from '@/orchestrator/profile-health'
 import { MessageRouter } from '@/orchestrator/router'
 import { ConcurrencySemaphore } from '@/orchestrator/semaphore'
 import { OrchestratorError, type OrchestratorEvent } from '@/orchestrator/types'
@@ -864,5 +865,144 @@ describe('orchestrator/controls', () => {
 
     now += 200_000
     expect(wd.checkRunCaps()).toBeNull()
+  })
+
+  it('swaps synthesizer away from an unhealthy parent profile during expandBranch and assigns healthy profiles to spawned children', async () => {
+    const root = makeTempDir('sprawl-ctrl-expand-health-')
+    const detection = await detectWorkspace(root)
+    const wm = createWorkspaceManager({ runId: 'ctrl-expand-health', detection })
+    await wm.init()
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    const { run, channels } = store.createRun({
+      id: 'ctrl-expand-health',
+      prompt: 'Forecast global compute supply bottlenecks through 2028',
+      mode: 'non-repo',
+      rootPath: root,
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 6,
+      maxConcurrent: 2,
+    })
+    const wsParent = await wm.createRootWorkspace('a1')
+    const parent = store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Baseline foundry capacity survey',
+      angle: 'Empirical wafer output tracking',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'running',
+      workspacePath: wsParent.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    const profileHealth = ProfileHealthTracker.fromStore(store, run.id)
+    profileHealth.recordProviderFailure('pi', {
+      fatal: true,
+      reason: 'HTTP 403 Unable to load site',
+    })
+
+    let piSynthCalls = 0
+    let agySynthCalls = 0
+    const piDriver: CliDriver = {
+      kind: 'pi',
+      async checkAvailable() {
+        return { available: true }
+      },
+      async start() {
+        piSynthCalls += 1
+        throw new Error('unhealthy pi driver must not be called for synthesis')
+      },
+    }
+    const agyDriver: CliDriver = {
+      kind: 'agy',
+      async checkAvailable() {
+        return { available: true }
+      },
+      async start(): Promise<AgentSessionHandle> {
+        agySynthCalls += 1
+        const q = new AsyncEventQueue<AgentTurnEvent>()
+        q.push({
+          type: 'text',
+          text: JSON.stringify([
+            {
+              hypothesis: 'High-bandwidth memory packaging limits cluster scaling',
+              angle: 'CoWoS substrate bottleneck analysis',
+            },
+            {
+              hypothesis: 'Utility grid transformer lead times cap datacenter power',
+              angle: 'Regional energy infrastructure audit',
+            },
+          ]),
+        })
+        q.push({ type: 'turn_complete' })
+        q.close()
+        return {
+          pid: undefined,
+          sessionId: 'agy-expand-synth',
+          async sendTurn() {},
+          events: () => q,
+          async stop() {
+            q.close()
+          },
+        }
+      },
+    }
+
+    const sem = new ConcurrencySemaphore(2)
+    await sem.acquire(parent.id)
+
+    const toolService = new SprawlToolService({
+      store,
+      harnessPool: [
+        { name: 'pi', harness: 'pi' },
+        { name: 'agy', harness: 'agy' },
+      ],
+      getUnhealthyProfiles: () => profileHealth.getUnhealthyProfiles(),
+      callbacks: {
+        createChildWorkspace: async (req) => {
+          const ws = await wm.createChildWorkspace(req.parent.id, req.childId)
+          return ws.path
+        },
+      },
+    })
+
+    let stoppedParent = false
+    const result = await expandBranch({
+      runId: run.id,
+      store,
+      workspaceManager: wm,
+      drivers: new Map<HarnessKind, CliDriver>([
+        ['pi', piDriver],
+        ['agy', agyDriver],
+      ]),
+      config: BASE_CONFIG,
+      semaphore: sem,
+      scheduledAgents: new Set<string>(),
+      toolService,
+      agentId: parent.id,
+      source: 'watchdog',
+      profileHealth,
+      signal: new AbortController().signal,
+      emit: () => {},
+      emitCapReached: () => {},
+      stopRunningAgent: async (id) => {
+        if (id === parent.id) {
+          stoppedParent = true
+          sem.release(parent.id)
+        }
+      },
+    })
+
+    expect(stoppedParent).toBe(true)
+    expect(piSynthCalls).toBe(0)
+    expect(agySynthCalls).toBe(1)
+    expect(result.children).toHaveLength(2)
+    expect(result.children.map((c) => c.profileName)).toEqual(['agy', 'agy'])
+    expect(result.children[0]?.hypothesis).toContain('High-bandwidth memory')
+    expect(store.getAgent(parent.id)?.status).toBe('sleeping')
   })
 })

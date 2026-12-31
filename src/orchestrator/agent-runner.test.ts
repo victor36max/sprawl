@@ -12,6 +12,7 @@ import {
 } from '@/adapters/driver'
 import type { ResolvedRunConfig } from '@/config/loader'
 import { AgentRunner } from '@/orchestrator/agent-runner'
+import { ProfileHealthTracker } from '@/orchestrator/profile-health'
 import { MessageRouter } from '@/orchestrator/router'
 import { ConcurrencySemaphore } from '@/orchestrator/semaphore'
 import type { OrchestratorEvent } from '@/orchestrator/types'
@@ -2334,6 +2335,1313 @@ describe('AgentRunner', () => {
     session2Queue?.push({ type: 'turn_complete' })
     await session2SleptPromise
     expect(store.getAgent(a1.id)?.status).toBe('sleeping')
+    expect(failedAgents).toEqual([])
+  })
+
+  it('fast-fails immediately on turn-1 fatal HTML WAF error (0 tokens), sanitizes events/outputs, frees slot, and marks profile unhealthy', async () => {
+    const root = makeTempDir('sprawl-runner-waf-fastfail-')
+    const detection = await detectWorkspace(root)
+    const wm = createWorkspaceManager({ runId: 'runner-waf-fastfail', detection })
+    await wm.init()
+
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    const { run, channels } = store.createRun({
+      id: 'runner-waf-fastfail',
+      prompt: 'Research market landscape',
+      mode: 'non-repo',
+      rootPath: root,
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 6,
+      maxConcurrent: 1,
+    })
+    const ws1 = await wm.createRootWorkspace('a1')
+    const a1 = store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'H1',
+      angle: 'A1',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'queued',
+      workspacePath: ws1.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    const wafHtml = `403 Forbidden: <!DOCTYPE html><html><head><title>Unable to load site</title><style>${'.waf{display:none;}'.repeat(1200)}</style></head><body><svg><path d="M0 0"/></svg><h1>Unable to load site</h1><p>Region blocked</p><span>Cloudflare Ray ID: 1234567890abcdef</span></body></html>`
+    let stopCalled = 0
+    const piDriver: CliDriver = {
+      kind: 'pi',
+      async checkAvailable() {
+        return { available: true }
+      },
+      async start(): Promise<AgentSessionHandle> {
+        const q = new AsyncEventQueue<AgentTurnEvent>()
+        queueMicrotask(() => {
+          q.push({ type: 'error', text: wafHtml })
+          q.push({ type: 'usage', tokensIn: 0, tokensOut: 0, costUsd: 0 })
+          q.push({ type: 'turn_complete' })
+        })
+        return {
+          pid: undefined,
+          sessionId: 'pi-waf-1',
+          async sendTurn() {},
+          events: () => q,
+          async stop() {
+            stopCalled += 1
+            q.close()
+          },
+        }
+      },
+    }
+
+    const sem = new ConcurrencySemaphore(1)
+    const router = new MessageRouter({ store, runId: run.id, onWakeAgent: () => {} })
+    const wd = new SwarmWatchdog({ store, runId: run.id, startedAtMs: 0 })
+    const profileHealth = new ProfileHealthTracker()
+    const errorOutputs: string[] = []
+    let failedDetail = ''
+    let sleptCalled = false
+    let resolveFailed!: () => void
+    const failedPromise = new Promise<void>((r) => {
+      resolveFailed = r
+    })
+
+    const runner = trackRunner(
+      new AgentRunner({
+        runId: run.id,
+        store,
+        workspaceManager: wm,
+        drivers: new Map<HarnessKind, CliDriver>([['pi', piDriver]]),
+        config: {
+          ...CONFIG,
+          maxConcurrent: 1,
+          profiles: { pi: { name: 'pi', harness: 'pi' } },
+          pool: {
+            source: 'config',
+            profiles: [{ name: 'pi', harness: 'pi' }],
+            allProfiles: { pi: { name: 'pi', harness: 'pi' } },
+          },
+        },
+        semaphore: sem,
+        router,
+        watchdog: wd,
+        profileHealth,
+        callbacks: {
+          emit: (ev) => {
+            if (ev.type === 'agent_output' && ev.kind === 'error') {
+              errorOutputs.push(ev.text)
+            }
+          },
+          getMcpEndpointUrl: () => '',
+          isRunActive: () => true,
+          onReconcileStore: async () => {},
+          onCheckRunCaps: async () => false,
+          onStallDetected: async () => {},
+          onAgentFailed: async (_agent, detail) => {
+            failedDetail = detail
+            resolveFailed()
+          },
+          onAgentSlept: () => {
+            sleptCalled = true
+          },
+          onSessionExited: () => {},
+          onScheduleWake: () => {},
+        },
+      }),
+    )
+
+    await sem.acquire(a1.id)
+    expect(await runner.startOrWakeAgent(a1.id, { resumed: false, isWake: false })).toBe(true)
+    await failedPromise
+
+    expect(store.getAgent(a1.id)?.status).toBe('failed')
+    expect(sleptCalled).toBe(false)
+    expect(sem.hasActive(a1.id)).toBe(false)
+    expect(sem.activeCount).toBe(0)
+    expect(stopCalled).toBeGreaterThanOrEqual(1)
+    expect(profileHealth.isUnhealthy('pi')).toBe(true)
+
+    // Both live agent_output error and persisted agent_failed event are sanitized (no raw HTML/SVG/CSS)
+    expect(errorOutputs[0]).toContain('Unable to load site')
+    expect(errorOutputs[0]).toContain('Ray ID: 1234567890abcdef')
+    expect(errorOutputs[0]).not.toContain('<style>')
+    expect(errorOutputs[0]).not.toContain('<svg>')
+    expect(failedDetail).toContain('Unable to load site')
+    expect(failedDetail).not.toContain('<style>')
+    expect(failedDetail).not.toContain('<!DOCTYPE')
+
+    const failedEvents = store.listEvents(run.id, { kind: 'agent_failed' })
+    expect(failedEvents).toHaveLength(1)
+    expect(String(failedEvents[0]?.payload['reason'])).not.toContain('<style>')
+    expect(String(failedEvents[0]?.payload['reason'])).toContain('Unable to load site')
+  })
+
+  it('fast-fails after 2 consecutive non-fatal zero-token provider error turns and resets counter on a successful turn', async () => {
+    const root = makeTempDir('sprawl-runner-consecutive-zero-')
+    const detection = await detectWorkspace(root)
+    const wm = createWorkspaceManager({ runId: 'runner-consecutive-zero', detection })
+    await wm.init()
+
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    const { run, channels } = store.createRun({
+      id: 'runner-consecutive-zero',
+      prompt: 'Consecutive 0-token error test',
+      mode: 'non-repo',
+      rootPath: root,
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 6,
+      maxConcurrent: 2,
+    })
+    const ws1 = await wm.createRootWorkspace('a1')
+    const a1 = store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'H1',
+      angle: 'A1',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'queued',
+      workspacePath: ws1.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    const queue = new AsyncEventQueue<AgentTurnEvent>()
+    let turnNum = 0
+    const driver: CliDriver = {
+      kind: 'agy',
+      async checkAvailable() {
+        return { available: true }
+      },
+      async start(): Promise<AgentSessionHandle> {
+        // Turn 1: transient 0-token 429 error -> should NOT fail yet
+        queueMicrotask(() => {
+          turnNum += 1
+          queue.push({ type: 'error', text: 'HTTP 429 rate_limit_exceeded' })
+          queue.push({ type: 'turn_complete' })
+        })
+        return {
+          pid: undefined,
+          sessionId: 'sess-consec-1',
+          async sendTurn() {
+            turnNum += 1
+            if (turnNum === 2) {
+              // Turn 2: healthy turn with output tokens -> resets consecutive counter
+              queue.push({ type: 'text', text: 'Recovered and making progress' })
+              queue.push({ type: 'usage', tokensIn: 50, tokensOut: 20, costUsd: 0.01 })
+              queue.push({ type: 'turn_complete' })
+            } else {
+              // Turns 3 & 4: two consecutive 0-token transient errors -> fast-fail on turn 4
+              queue.push({ type: 'error', text: 'HTTP 503 upstream overloaded' })
+              queue.push({ type: 'turn_complete' })
+            }
+          },
+          events: () => queue,
+          async stop() {
+            queue.close()
+          },
+        }
+      },
+    }
+
+    const sem = new ConcurrencySemaphore(2)
+    const router = new MessageRouter({ store, runId: run.id, onWakeAgent: () => {} })
+    const wd = new SwarmWatchdog({ store, runId: run.id, startedAtMs: 0 })
+    const profileHealth = new ProfileHealthTracker()
+
+    let resolveSlept!: () => void
+    let sleptPromise = new Promise<void>((r) => {
+      resolveSlept = r
+    })
+    let failedDetail = ''
+    let resolveFailed!: () => void
+    const failedPromise = new Promise<void>((r) => {
+      resolveFailed = r
+    })
+
+    const runner = trackRunner(
+      new AgentRunner({
+        runId: run.id,
+        store,
+        workspaceManager: wm,
+        drivers: new Map<HarnessKind, CliDriver>([['agy', driver]]),
+        config: CONFIG,
+        semaphore: sem,
+        router,
+        watchdog: wd,
+        profileHealth,
+        callbacks: {
+          emit: () => {},
+          getMcpEndpointUrl: () => '',
+          isRunActive: () => true,
+          onReconcileStore: async () => {},
+          onCheckRunCaps: async () => false,
+          onStallDetected: async () => {},
+          onAgentFailed: async (_agent, detail) => {
+            failedDetail = detail
+            resolveFailed()
+          },
+          onAgentSlept: () => {
+            resolveSlept()
+          },
+          onSessionExited: () => {},
+          onScheduleWake: () => {},
+        },
+      }),
+    )
+
+    // Turn 1: single transient 0-token error -> sleeps instead of failing
+    await sem.acquire(a1.id)
+    await runner.startOrWakeAgent(a1.id, { resumed: false, isWake: false })
+    await sleptPromise
+    expect(store.getAgent(a1.id)?.status).toBe('sleeping')
+    expect(profileHealth.isUnhealthy('agy')).toBe(false)
+
+    // Turn 2: healthy turn resets consecutive counter
+    sleptPromise = new Promise<void>((r) => {
+      resolveSlept = r
+    })
+    router.enqueueDirectPrompt(a1.id, 'Continue work')
+    await sem.acquire(a1.id)
+    await runner.startOrWakeAgent(a1.id, { resumed: true, isWake: true })
+    await sleptPromise
+    expect(store.getAgent(a1.id)?.status).toBe('sleeping')
+
+    // Turn 3: 1st consecutive 0-token error -> sleeps (counter = 1)
+    sleptPromise = new Promise<void>((r) => {
+      resolveSlept = r
+    })
+    router.enqueueDirectPrompt(a1.id, 'Try again')
+    await sem.acquire(a1.id)
+    await runner.startOrWakeAgent(a1.id, { resumed: true, isWake: true })
+    await sleptPromise
+    expect(store.getAgent(a1.id)?.status).toBe('sleeping')
+
+    // Turn 4: 2nd consecutive 0-token error -> fast-fails immediately!
+    router.enqueueDirectPrompt(a1.id, 'Try once more')
+    await sem.acquire(a1.id)
+    await runner.startOrWakeAgent(a1.id, { resumed: true, isWake: true })
+    await failedPromise
+    expect(store.getAgent(a1.id)?.status).toBe('failed')
+    expect(failedDetail).toContain('Consecutive zero-token provider errors (2)')
+    expect(failedDetail).toContain('HTTP 503 upstream overloaded')
+    expect(sem.hasActive(a1.id)).toBe(false)
+    expect(profileHealth.isUnhealthy('agy')).toBe(true)
+  })
+
+  it('awaits handle.stop(SIGTERM) before releasing semaphore slot on fast-fail so maxConcurrent is never exceeded', async () => {
+    const root = makeTempDir('sprawl-runner-fastfail-slot-')
+    const detection = await detectWorkspace(root)
+    const wm = createWorkspaceManager({ runId: 'runner-fastfail-slot', detection })
+    await wm.init()
+
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    const { run, channels } = store.createRun({
+      id: 'runner-fastfail-slot',
+      prompt: 'Slot teardown ordering test',
+      mode: 'non-repo',
+      rootPath: root,
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 6,
+      maxConcurrent: 1,
+    })
+    const ws1 = await wm.createRootWorkspace('a1')
+    const a1 = store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'H1',
+      angle: 'A1',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'queued',
+      workspacePath: ws1.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    let resolveStopEntered!: () => void
+    const stopEntered = new Promise<void>((r) => {
+      resolveStopEntered = r
+    })
+    let releaseStop!: () => void
+    const stopGate = new Promise<void>((r) => {
+      releaseStop = r
+    })
+
+    const piDriver: CliDriver = {
+      kind: 'pi',
+      async checkAvailable() {
+        return { available: true }
+      },
+      async start(): Promise<AgentSessionHandle> {
+        const q = new AsyncEventQueue<AgentTurnEvent>()
+        queueMicrotask(() => {
+          q.push({ type: 'error', text: 'HTTP 403 Forbidden: Cloudflare WAF blocked' })
+          q.push({ type: 'turn_complete' })
+        })
+        return {
+          pid: undefined,
+          sessionId: 'sess-slot-order',
+          async sendTurn() {},
+          events: () => q,
+          async stop() {
+            resolveStopEntered()
+            await stopGate
+            q.close()
+          },
+        }
+      },
+    }
+
+    const sem = new ConcurrencySemaphore(1)
+    const router = new MessageRouter({ store, runId: run.id, onWakeAgent: () => {} })
+    const wd = new SwarmWatchdog({ store, runId: run.id, startedAtMs: 0 })
+    const profileHealth = new ProfileHealthTracker()
+
+    let resolveFailed!: () => void
+    const failedPromise = new Promise<void>((r) => {
+      resolveFailed = r
+    })
+
+    const runner = trackRunner(
+      new AgentRunner({
+        runId: run.id,
+        store,
+        workspaceManager: wm,
+        drivers: new Map<HarnessKind, CliDriver>([['pi', piDriver]]),
+        config: {
+          ...CONFIG,
+          maxConcurrent: 1,
+          profiles: { pi: { name: 'pi', harness: 'pi' } },
+          pool: {
+            source: 'config',
+            profiles: [{ name: 'pi', harness: 'pi' }],
+            allProfiles: { pi: { name: 'pi', harness: 'pi' } },
+          },
+        },
+        semaphore: sem,
+        router,
+        watchdog: wd,
+        profileHealth,
+        callbacks: {
+          emit: () => {},
+          getMcpEndpointUrl: () => '',
+          isRunActive: () => true,
+          onReconcileStore: async () => {},
+          onCheckRunCaps: async () => false,
+          onStallDetected: async () => {},
+          onAgentFailed: async () => {
+            resolveFailed()
+          },
+          onAgentSlept: () => {},
+          onSessionExited: () => {},
+          onScheduleWake: () => {},
+        },
+      }),
+    )
+
+    await sem.acquire(a1.id)
+    expect(await runner.startOrWakeAgent(a1.id, { resumed: false, isWake: false })).toBe(true)
+
+    // Wait until fast-fail enters handle.stop('SIGTERM')
+    await stopEntered
+
+    // Queue a second worker on the semaphore while a1's handle.stop() is still in-flight
+    let a2Acquired = false
+    const a2AcquirePromise = sem.acquire('a2').then(() => {
+      a2Acquired = true
+    })
+
+    // Flush microtasks — slot MUST remain held by a1 until handle.stop resolves
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(a2Acquired).toBe(false)
+    expect(sem.activeCount).toBe(1)
+    expect(sem.hasActive(a1.id)).toBe(true)
+    expect(sem.hasActive('a2')).toBe(false)
+
+    // Complete teardown -> slot is now released and a2 acquires it
+    releaseStop()
+    await Promise.all([a2AcquirePromise, failedPromise])
+    expect(a2Acquired).toBe(true)
+    expect(sem.hasActive(a1.id)).toBe(false)
+    expect(sem.hasActive('a2')).toBe(true)
+    expect(sem.activeCount).toBe(1)
+    expect(store.getAgent(a1.id)?.status).toBe('failed')
+    sem.release('a2')
+  })
+
+  it('sanitizes HTML WAF payloads emitted as text events and fast-fails instead of marking profile healthy', async () => {
+    const root = makeTempDir('sprawl-runner-html-text-')
+    const detection = await detectWorkspace(root)
+    const wm = createWorkspaceManager({ runId: 'runner-html-text', detection })
+    await wm.init()
+
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    const { run, channels } = store.createRun({
+      id: 'runner-html-text',
+      prompt: 'HTML in text event test',
+      mode: 'non-repo',
+      rootPath: root,
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 6,
+      maxConcurrent: 2,
+    })
+    const ws1 = await wm.createRootWorkspace('a1')
+    const a1 = store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'H1',
+      angle: 'A1',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'queued',
+      workspacePath: ws1.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    const htmlChunk1 = [
+      '<!DOCTYPE html><html><head><title>Unable to load site</title>',
+      '<style>body { color: red; }</style></head>',
+      '<body><svg><path d="M0 0 L10 10"/></svg><h1>Unable to load site</h1>',
+    ].join('\n')
+    const htmlChunk2 = '<p>Access restricted by WAF. Ray ID: fedcba0987654321</p></body></html>'
+
+    const piDriver: CliDriver = {
+      kind: 'pi',
+      async checkAvailable() {
+        return { available: true }
+      },
+      async start(): Promise<AgentSessionHandle> {
+        const q = new AsyncEventQueue<AgentTurnEvent>()
+        queueMicrotask(() => {
+          q.push({ type: 'text', text: htmlChunk1 })
+          q.push({ type: 'text', text: htmlChunk2 })
+          q.push({ type: 'usage', tokensIn: 0, tokensOut: 0, costUsd: 0 })
+          q.push({ type: 'turn_complete' })
+        })
+        return {
+          pid: undefined,
+          sessionId: 'sess-html-text',
+          async sendTurn() {},
+          events: () => q,
+          async stop() {
+            q.close()
+          },
+        }
+      },
+    }
+
+    const sem = new ConcurrencySemaphore(2)
+    const router = new MessageRouter({ store, runId: run.id, onWakeAgent: () => {} })
+    const wd = new SwarmWatchdog({ store, runId: run.id, startedAtMs: 0 })
+    const profileHealth = new ProfileHealthTracker()
+
+    const emittedOutputs: Array<{ kind: string; text: string }> = []
+    let failedDetail = ''
+    let resolveFailed!: () => void
+    const failedPromise = new Promise<void>((r) => {
+      resolveFailed = r
+    })
+
+    const runner = trackRunner(
+      new AgentRunner({
+        runId: run.id,
+        store,
+        workspaceManager: wm,
+        drivers: new Map<HarnessKind, CliDriver>([['pi', piDriver]]),
+        config: {
+          ...CONFIG,
+          profiles: { pi: { name: 'pi', harness: 'pi' } },
+          pool: {
+            source: 'config',
+            profiles: [{ name: 'pi', harness: 'pi' }],
+            allProfiles: { pi: { name: 'pi', harness: 'pi' } },
+          },
+        },
+        semaphore: sem,
+        router,
+        watchdog: wd,
+        profileHealth,
+        callbacks: {
+          emit: (ev) => {
+            if (ev.type === 'agent_output') {
+              emittedOutputs.push({ kind: ev.kind, text: ev.text })
+            }
+          },
+          getMcpEndpointUrl: () => '',
+          isRunActive: () => true,
+          onReconcileStore: async () => {},
+          onCheckRunCaps: async () => false,
+          onStallDetected: async () => {},
+          onAgentFailed: async (_agent, detail) => {
+            failedDetail = detail
+            resolveFailed()
+          },
+          onAgentSlept: () => {},
+          onSessionExited: () => {},
+          onScheduleWake: () => {},
+        },
+      }),
+    )
+
+    await sem.acquire(a1.id)
+    expect(await runner.startOrWakeAgent(a1.id, { resumed: false, isWake: false })).toBe(true)
+    await failedPromise
+
+    expect(store.getAgent(a1.id)?.status).toBe('failed')
+    expect(profileHealth.isUnhealthy('pi')).toBe(true)
+    expect(sem.hasActive(a1.id)).toBe(false)
+
+    // Raw HTML/SVG/CSS must never leak to TUI agent_output text or error streams
+    expect(emittedOutputs.filter((o) => o.kind === 'text')).toHaveLength(0)
+    expect(
+      emittedOutputs.some((o) => o.kind === 'error' && o.text.includes('Unable to load site')),
+    ).toBe(true)
+    for (const out of emittedOutputs) {
+      expect(out.text).not.toContain('<style>')
+      expect(out.text).not.toContain('<svg>')
+      expect(out.text).not.toContain('<!DOCTYPE')
+    }
+    expect(failedDetail).toContain('Unable to load site')
+    expect(failedDetail).toContain('Ray ID: fedcba0987654321')
+    expect(failedDetail).not.toContain('<style>')
+  })
+
+  it('fast-fails and records profile failure on 0-token error followed by exit(0) without turn_complete', async () => {
+    const root = makeTempDir('sprawl-runner-err-exit0-')
+    const detection = await detectWorkspace(root)
+    const wm = createWorkspaceManager({ runId: 'runner-err-exit0', detection })
+    await wm.init()
+
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    const { run, channels } = store.createRun({
+      id: 'runner-err-exit0',
+      prompt: 'Error + exit(0) without turn_complete test',
+      mode: 'non-repo',
+      rootPath: root,
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 6,
+      maxConcurrent: 2,
+    })
+    const ws1 = await wm.createRootWorkspace('a1')
+    const a1 = store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'H1',
+      angle: 'A1',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'queued',
+      workspacePath: ws1.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    const piDriver: CliDriver = {
+      kind: 'pi',
+      async checkAvailable() {
+        return { available: true }
+      },
+      async start(): Promise<AgentSessionHandle> {
+        const q = new AsyncEventQueue<AgentTurnEvent>()
+        queueMicrotask(() => {
+          q.push({ type: 'error', text: 'HTTP 401 Unauthorized: invalid_api_key' })
+          q.push({ type: 'exit', exitCode: 0 })
+          q.close()
+        })
+        return {
+          pid: undefined,
+          sessionId: 'sess-err-exit0',
+          async sendTurn() {},
+          events: () => q,
+          async stop() {
+            q.close()
+          },
+        }
+      },
+    }
+
+    const sem = new ConcurrencySemaphore(2)
+    const router = new MessageRouter({ store, runId: run.id, onWakeAgent: () => {} })
+    const wd = new SwarmWatchdog({ store, runId: run.id, startedAtMs: 0 })
+    const profileHealth = new ProfileHealthTracker()
+
+    let sleptCalled = false
+    let failedDetail = ''
+    let resolveFailed!: () => void
+    const failedPromise = new Promise<void>((r) => {
+      resolveFailed = r
+    })
+
+    const runner = trackRunner(
+      new AgentRunner({
+        runId: run.id,
+        store,
+        workspaceManager: wm,
+        drivers: new Map<HarnessKind, CliDriver>([['pi', piDriver]]),
+        config: {
+          ...CONFIG,
+          profiles: { pi: { name: 'pi', harness: 'pi' } },
+          pool: {
+            source: 'config',
+            profiles: [{ name: 'pi', harness: 'pi' }],
+            allProfiles: { pi: { name: 'pi', harness: 'pi' } },
+          },
+        },
+        semaphore: sem,
+        router,
+        watchdog: wd,
+        profileHealth,
+        callbacks: {
+          emit: () => {},
+          getMcpEndpointUrl: () => '',
+          isRunActive: () => true,
+          onReconcileStore: async () => {},
+          onCheckRunCaps: async () => false,
+          onStallDetected: async () => {},
+          onAgentFailed: async (_agent, detail) => {
+            failedDetail = detail
+            resolveFailed()
+          },
+          onAgentSlept: () => {
+            sleptCalled = true
+          },
+          onSessionExited: () => {},
+          onScheduleWake: () => {},
+        },
+      }),
+    )
+
+    await sem.acquire(a1.id)
+    expect(await runner.startOrWakeAgent(a1.id, { resumed: false, isWake: false })).toBe(true)
+    await failedPromise
+
+    expect(store.getAgent(a1.id)?.status).toBe('failed')
+    expect(sleptCalled).toBe(false)
+    expect(sem.hasActive(a1.id)).toBe(false)
+    expect(profileHealth.isUnhealthy('pi')).toBe(true)
+    expect(failedDetail).toContain('Provider fatal error (0 tokens)')
+    expect(failedDetail).toContain('401 Unauthorized')
+  })
+
+  it('never resets an unhealthy profile to healthy or clears consecutive error state when preamble text precedes a turn error', async () => {
+    const root = makeTempDir('sprawl-runner-preamble-err-')
+    const detection = await detectWorkspace(root)
+    const wm = createWorkspaceManager({ runId: 'runner-preamble-err', detection })
+    await wm.init()
+
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    const { run, channels } = store.createRun({
+      id: 'runner-preamble-err',
+      prompt: 'Preamble text before non-fatal error must not recover profile health',
+      mode: 'non-repo',
+      rootPath: root,
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 6,
+      maxConcurrent: 2,
+    })
+    const ws1 = await wm.createRootWorkspace('a1')
+    const a1 = store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'H1',
+      angle: 'A1',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'queued',
+      workspacePath: ws1.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    const queue = new AsyncEventQueue<AgentTurnEvent>()
+    let turnNum = 0
+    const piDriver: CliDriver = {
+      kind: 'pi',
+      async checkAvailable() {
+        return { available: true }
+      },
+      async start(): Promise<AgentSessionHandle> {
+        // Turn 1: 0-token transient error (consecutive = 1)
+        queueMicrotask(() => {
+          turnNum += 1
+          queue.push({ type: 'error', text: 'HTTP 503 upstream overloaded' })
+          queue.push({ type: 'turn_complete' })
+        })
+        return {
+          pid: undefined,
+          sessionId: 'sess-preamble-err',
+          async sendTurn() {
+            turnNum += 1
+            if (turnNum === 2) {
+              // Turn 2: brief preamble text followed by non-fatal error -> must NOT mark healthy
+              // and must NOT reset consecutiveZeroTokenErrors
+              queue.push({ type: 'text', text: 'partial fallback' })
+              queue.push({ type: 'error', text: 'HTTP 503 upstream overloaded' })
+              queue.push({ type: 'turn_complete' })
+            } else {
+              // Turn 3: 2nd 0-token error -> fast-fails because Turn 2 did NOT clear the counter
+              queue.push({ type: 'error', text: 'HTTP 503 upstream overloaded' })
+              queue.push({ type: 'turn_complete' })
+            }
+          },
+          events: () => queue,
+          async stop() {
+            queue.close()
+          },
+        }
+      },
+    }
+
+    const sem = new ConcurrencySemaphore(2)
+    const router = new MessageRouter({ store, runId: run.id, onWakeAgent: () => {} })
+    const wd = new SwarmWatchdog({ store, runId: run.id, startedAtMs: 0 })
+    const profileHealth = new ProfileHealthTracker({ store, runId: run.id })
+    profileHealth.recordProviderFailure('pi', { fatal: true, reason: 'Prior 403 block' })
+
+    let resolveSlept!: () => void
+    let sleptPromise = new Promise<void>((r) => {
+      resolveSlept = r
+    })
+    let failedDetail = ''
+    let resolveFailed!: () => void
+    const failedPromise = new Promise<void>((r) => {
+      resolveFailed = r
+    })
+
+    const runner = trackRunner(
+      new AgentRunner({
+        runId: run.id,
+        store,
+        workspaceManager: wm,
+        drivers: new Map<HarnessKind, CliDriver>([['pi', piDriver]]),
+        config: {
+          ...CONFIG,
+          profiles: { pi: { name: 'pi', harness: 'pi' } },
+          pool: {
+            source: 'config',
+            profiles: [{ name: 'pi', harness: 'pi' }],
+            allProfiles: { pi: { name: 'pi', harness: 'pi' } },
+          },
+        },
+        semaphore: sem,
+        router,
+        watchdog: wd,
+        profileHealth,
+        callbacks: {
+          emit: () => {},
+          getMcpEndpointUrl: () => '',
+          isRunActive: () => true,
+          onReconcileStore: async () => {},
+          onCheckRunCaps: async () => false,
+          onStallDetected: async () => {},
+          onAgentFailed: async (_agent, detail) => {
+            failedDetail = detail
+            resolveFailed()
+          },
+          onAgentSlept: () => {
+            resolveSlept()
+          },
+          onSessionExited: () => {},
+          onScheduleWake: () => {},
+        },
+      }),
+    )
+
+    // Turn 1: transient 0-token error -> sleeps
+    await sem.acquire(a1.id)
+    await runner.startOrWakeAgent(a1.id, { resumed: false, isWake: false })
+    await sleptPromise
+    expect(store.getAgent(a1.id)?.status).toBe('sleeping')
+    expect(profileHealth.isUnhealthy('pi')).toBe(true)
+
+    // Turn 2: preamble text + error -> must stay unhealthy with zero 'healthy' SQLite events
+    sleptPromise = new Promise<void>((r) => {
+      resolveSlept = r
+    })
+    router.enqueueDirectPrompt(a1.id, 'Retry after transient error')
+    await sem.acquire(a1.id)
+    await runner.startOrWakeAgent(a1.id, { resumed: true, isWake: true })
+    await sleptPromise
+    expect(store.getAgent(a1.id)?.status).toBe('sleeping')
+    expect(profileHealth.isUnhealthy('pi')).toBe(true)
+    const healthEventsAfterTurn2 = store
+      .listEvents(run.id)
+      .filter((ev) => ev.kind === 'profile_health')
+    expect(healthEventsAfterTurn2.some((ev) => ev.payload['status'] === 'healthy')).toBe(false)
+
+    // Turn 3: another 0-token error hits consecutive limit (2) because Turn 2 did not reset it
+    router.enqueueDirectPrompt(a1.id, 'Retry once more')
+    await sem.acquire(a1.id)
+    await runner.startOrWakeAgent(a1.id, { resumed: true, isWake: true })
+    await failedPromise
+    expect(store.getAgent(a1.id)?.status).toBe('failed')
+    expect(failedDetail).toContain('Consecutive zero-token provider errors (2)')
+    expect(profileHealth.isUnhealthy('pi')).toBe(true)
+  })
+
+  it('fast-fails fatal 0-token provider errors without tool calls even when brief preamble text precedes the error', async () => {
+    const root = makeTempDir('sprawl-runner-preamble-fatal-')
+    const detection = await detectWorkspace(root)
+    const wm = createWorkspaceManager({ runId: 'runner-preamble-fatal', detection })
+    await wm.init()
+
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    const { run, channels } = store.createRun({
+      id: 'runner-preamble-fatal',
+      prompt: 'Preamble text before fatal 0-token provider error',
+      mode: 'non-repo',
+      rootPath: root,
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 6,
+      maxConcurrent: 2,
+    })
+    const ws1 = await wm.createRootWorkspace('a1')
+    const a1 = store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'H1',
+      angle: 'A1',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'queued',
+      workspacePath: ws1.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    const piDriver: CliDriver = {
+      kind: 'pi',
+      async checkAvailable() {
+        return { available: true }
+      },
+      async start(): Promise<AgentSessionHandle> {
+        const q = new AsyncEventQueue<AgentTurnEvent>()
+        queueMicrotask(() => {
+          q.push({ type: 'text', text: 'partial fallback' })
+          q.push({ type: 'error', text: 'HTTP 403 Forbidden: upstream blocked' })
+          q.push({ type: 'turn_complete' })
+        })
+        return {
+          pid: undefined,
+          sessionId: 'sess-preamble-fatal',
+          async sendTurn() {},
+          events: () => q,
+          async stop() {
+            q.close()
+          },
+        }
+      },
+    }
+
+    const sem = new ConcurrencySemaphore(2)
+    const router = new MessageRouter({ store, runId: run.id, onWakeAgent: () => {} })
+    const wd = new SwarmWatchdog({ store, runId: run.id, startedAtMs: 0 })
+    const profileHealth = new ProfileHealthTracker({ store, runId: run.id })
+
+    let sleptCalled = false
+    let failedDetail = ''
+    let resolveFailed!: () => void
+    const failedPromise = new Promise<void>((r) => {
+      resolveFailed = r
+    })
+
+    const runner = trackRunner(
+      new AgentRunner({
+        runId: run.id,
+        store,
+        workspaceManager: wm,
+        drivers: new Map<HarnessKind, CliDriver>([['pi', piDriver]]),
+        config: {
+          ...CONFIG,
+          profiles: { pi: { name: 'pi', harness: 'pi' } },
+          pool: {
+            source: 'config',
+            profiles: [{ name: 'pi', harness: 'pi' }],
+            allProfiles: { pi: { name: 'pi', harness: 'pi' } },
+          },
+        },
+        semaphore: sem,
+        router,
+        watchdog: wd,
+        profileHealth,
+        callbacks: {
+          emit: () => {},
+          getMcpEndpointUrl: () => '',
+          isRunActive: () => true,
+          onReconcileStore: async () => {},
+          onCheckRunCaps: async () => false,
+          onStallDetected: async () => {},
+          onAgentFailed: async (_agent, detail) => {
+            failedDetail = detail
+            resolveFailed()
+          },
+          onAgentSlept: () => {
+            sleptCalled = true
+          },
+          onSessionExited: () => {},
+          onScheduleWake: () => {},
+        },
+      }),
+    )
+
+    await sem.acquire(a1.id)
+    expect(await runner.startOrWakeAgent(a1.id, { resumed: false, isWake: false })).toBe(true)
+    await failedPromise
+
+    expect(store.getAgent(a1.id)?.status).toBe('failed')
+    expect(sleptCalled).toBe(false)
+    expect(sem.hasActive(a1.id)).toBe(false)
+    expect(profileHealth.isUnhealthy('pi')).toBe(true)
+    expect(failedDetail).toContain('Provider fatal error (0 tokens)')
+    expect(failedDetail).toContain('403 Forbidden')
+    const healthEvents = store.listEvents(run.id).filter((ev) => ev.kind === 'profile_health')
+    expect(healthEvents.some((ev) => ev.payload['status'] === 'healthy')).toBe(false)
+  })
+
+  it('does not misclassify normal worker prose mentioning HTML/SVG tags as an HTML error payload', async () => {
+    const root = makeTempDir('sprawl-runner-prose-html-tags-')
+    const detection = await detectWorkspace(root)
+    const wm = createWorkspaceManager({ runId: 'runner-prose-html-tags', detection })
+    await wm.init()
+
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    const { run, channels } = store.createRun({
+      id: 'runner-prose-html-tags',
+      prompt: 'Prose mentioning HTML/SVG tags must stay normal text output',
+      mode: 'non-repo',
+      rootPath: root,
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 6,
+      maxConcurrent: 2,
+    })
+    const ws1 = await wm.createRootWorkspace('a1')
+    const a1 = store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'H1',
+      angle: 'A1',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'queued',
+      workspacePath: ws1.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    const proseChunks = [
+      'I will fix the <svg> icon alignment first. ',
+      'Next I will check the <head> and <title> tags, move <style> and <script> out of <body>, ',
+      'and verify <html> has lang="en" before </body>.',
+    ]
+
+    const agyDriver: CliDriver = {
+      kind: 'agy',
+      async checkAvailable() {
+        return { available: true }
+      },
+      async start(): Promise<AgentSessionHandle> {
+        const q = new AsyncEventQueue<AgentTurnEvent>()
+        queueMicrotask(() => {
+          for (const chunk of proseChunks) {
+            q.push({ type: 'text', text: chunk })
+          }
+          // Intentionally omit usage tokensOut (stays 0) to prove prose still never fast-fails
+          q.push({ type: 'turn_complete' })
+        })
+        return {
+          pid: undefined,
+          sessionId: 'sess-prose-html-tags',
+          async sendTurn() {},
+          events: () => q,
+          async stop() {
+            q.close()
+          },
+        }
+      },
+    }
+
+    const sem = new ConcurrencySemaphore(2)
+    const router = new MessageRouter({ store, runId: run.id, onWakeAgent: () => {} })
+    const wd = new SwarmWatchdog({ store, runId: run.id, startedAtMs: 0 })
+    const profileHealth = new ProfileHealthTracker({ store, runId: run.id })
+
+    const emittedOutputs: Array<{ kind: string; text: string }> = []
+    let failedCalled = false
+    let resolveSlept!: () => void
+    const sleptPromise = new Promise<void>((r) => {
+      resolveSlept = r
+    })
+
+    const runner = trackRunner(
+      new AgentRunner({
+        runId: run.id,
+        store,
+        workspaceManager: wm,
+        drivers: new Map<HarnessKind, CliDriver>([['agy', agyDriver]]),
+        config: CONFIG,
+        semaphore: sem,
+        router,
+        watchdog: wd,
+        profileHealth,
+        callbacks: {
+          emit: (ev) => {
+            if (ev.type === 'agent_output') {
+              emittedOutputs.push({ kind: ev.kind, text: ev.text })
+            }
+          },
+          getMcpEndpointUrl: () => '',
+          isRunActive: () => true,
+          onReconcileStore: async () => {},
+          onCheckRunCaps: async () => false,
+          onStallDetected: async () => {},
+          onAgentFailed: async () => {
+            failedCalled = true
+          },
+          onAgentSlept: () => {
+            resolveSlept()
+          },
+          onSessionExited: () => {},
+          onScheduleWake: () => {},
+        },
+      }),
+    )
+
+    await sem.acquire(a1.id)
+    expect(await runner.startOrWakeAgent(a1.id, { resumed: false, isWake: false })).toBe(true)
+    await sleptPromise
+
+    expect(failedCalled).toBe(false)
+    expect(store.getAgent(a1.id)?.status).toBe('sleeping')
+    expect(profileHealth.isUnhealthy('agy')).toBe(false)
+    expect(emittedOutputs.filter((o) => o.kind === 'error')).toHaveLength(0)
+    expect(emittedOutputs.filter((o) => o.kind === 'text').map((o) => o.text)).toEqual(proseChunks)
+  })
+
+  it('preserves paused queued agent status when pause() runs during fast-fail or non-zero-exit handle.stop() teardown', async () => {
+    const root = makeTempDir('sprawl-runner-pause-teardown-')
+    const detection = await detectWorkspace(root)
+    const wm = createWorkspaceManager({ runId: 'runner-pause-teardown', detection })
+    await wm.init()
+
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    const { run, channels } = store.createRun({
+      id: 'runner-pause-teardown',
+      prompt: 'Pause during fast-fail and non-zero exit teardown race',
+      mode: 'non-repo',
+      rootPath: root,
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 6,
+      maxConcurrent: 2,
+    })
+    const ws1 = await wm.createRootWorkspace('a1')
+    const ws2 = await wm.createRootWorkspace('a2')
+    const a1 = store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'H1',
+      angle: 'A1',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'queued',
+      workspacePath: ws1.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+    const a2 = store.createAgent({
+      id: 'a2',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'H2',
+      angle: 'A2',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'queued',
+      workspacePath: ws2.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    let stop1Entered!: () => void
+    const stop1EnteredPromise = new Promise<void>((r) => {
+      stop1Entered = r
+    })
+    let releaseStop1!: () => void
+    const stop1Gate = new Promise<void>((r) => {
+      releaseStop1 = r
+    })
+
+    let stop2Entered!: () => void
+    const stop2EnteredPromise = new Promise<void>((r) => {
+      stop2Entered = r
+    })
+    let releaseStop2!: () => void
+    const stop2Gate = new Promise<void>((r) => {
+      releaseStop2 = r
+    })
+
+    let exited1!: () => void
+    const exited1Promise = new Promise<void>((r) => {
+      exited1 = r
+    })
+    let exited2!: () => void
+    const exited2Promise = new Promise<void>((r) => {
+      exited2 = r
+    })
+
+    const piDriver: CliDriver = {
+      kind: 'pi',
+      async checkAvailable() {
+        return { available: true }
+      },
+      async start(opts): Promise<AgentSessionHandle> {
+        const q = new AsyncEventQueue<AgentTurnEvent>()
+        if (opts.agentId === a1.id) {
+          queueMicrotask(() => {
+            q.push({ type: 'error', text: 'HTTP 403 Forbidden: Cloudflare WAF blocked' })
+            q.push({ type: 'turn_complete' })
+          })
+          return {
+            pid: undefined,
+            sessionId: 'sess-pause-fastfail',
+            async sendTurn() {},
+            events: () => q,
+            async stop() {
+              stop1Entered()
+              await stop1Gate
+              q.close()
+            },
+          }
+        }
+        queueMicrotask(() => {
+          q.push({ type: 'error', text: 'Unexpected crash before pause' })
+          q.push({ type: 'exit', exitCode: 1 })
+          q.close()
+        })
+        return {
+          pid: undefined,
+          sessionId: 'sess-pause-nonzero',
+          async sendTurn() {},
+          events: () => q,
+          async stop() {
+            stop2Entered()
+            await stop2Gate
+            q.close()
+          },
+        }
+      },
+    }
+
+    let runActive = true
+    const failedAgents: string[] = []
+    const sem = new ConcurrencySemaphore(2)
+    const router = new MessageRouter({ store, runId: run.id, onWakeAgent: () => {} })
+    const wd = new SwarmWatchdog({ store, runId: run.id, startedAtMs: 0 })
+    const profileHealth = new ProfileHealthTracker({ store, runId: run.id })
+
+    const runner = trackRunner(
+      new AgentRunner({
+        runId: run.id,
+        store,
+        workspaceManager: wm,
+        drivers: new Map<HarnessKind, CliDriver>([['pi', piDriver]]),
+        config: {
+          ...CONFIG,
+          profiles: { pi: { name: 'pi', harness: 'pi' } },
+          pool: {
+            source: 'config',
+            profiles: [{ name: 'pi', harness: 'pi' }],
+            allProfiles: { pi: { name: 'pi', harness: 'pi' } },
+          },
+        },
+        semaphore: sem,
+        router,
+        watchdog: wd,
+        profileHealth,
+        callbacks: {
+          emit: () => {},
+          getMcpEndpointUrl: () => '',
+          isRunActive: () => runActive,
+          onReconcileStore: async () => {},
+          onCheckRunCaps: async () => false,
+          onStallDetected: async () => {},
+          onAgentFailed: async (agent) => {
+            failedAgents.push(agent.id)
+          },
+          onAgentSlept: () => {},
+          onSessionExited: (agentId) => {
+            if (agentId === a1.id) {
+              exited1()
+            } else if (agentId === a2.id) {
+              exited2()
+            }
+          },
+          onScheduleWake: () => {},
+        },
+      }),
+    )
+
+    // 1. Fast-fail teardown race with pause()
+    await sem.acquire(a1.id)
+    expect(await runner.startOrWakeAgent(a1.id, { resumed: false, isWake: false })).toBe(true)
+    await stop1EnteredPromise
+
+    // Simulate Orchestrator.pause(): runActive = false & reset running -> queued
+    runActive = false
+    store.resetOrphanedRunningAgents(run.id, { recordEvent: true })
+    expect(store.getAgent(a1.id)?.status).toBe('queued')
+
+    releaseStop1()
+    await exited1Promise
+
+    expect(store.getAgent(a1.id)?.status).toBe('queued')
+    expect(sem.hasActive(a1.id)).toBe(false)
+    expect(failedAgents).toEqual([])
+
+    // 2. Non-zero exit teardown race with pause()
+    runActive = true
+    await sem.acquire(a2.id)
+    expect(await runner.startOrWakeAgent(a2.id, { resumed: false, isWake: false })).toBe(true)
+    await stop2EnteredPromise
+
+    runActive = false
+    store.resetOrphanedRunningAgents(run.id, { recordEvent: true })
+    expect(store.getAgent(a2.id)?.status).toBe('queued')
+
+    releaseStop2()
+    await exited2Promise
+
+    expect(store.getAgent(a2.id)?.status).toBe('queued')
+    expect(sem.hasActive(a2.id)).toBe(false)
     expect(failedAgents).toEqual([])
   })
 })

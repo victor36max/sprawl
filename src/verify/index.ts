@@ -25,6 +25,7 @@ export {
   VerifyConfigError,
   VerifyError,
   type CriticEvaluationResult,
+  type CriticFailoverAttempt,
   type CriticProfileSelection,
   type CriticProfileSelectionReason,
   type CriticVerdictOutcome,
@@ -57,7 +58,7 @@ export {
   type ExecuteVerifierCommandOptions,
 } from '@/verify/objective'
 
-export { selectCriticProfile } from '@/verify/critic-profile'
+export { selectCriticProfile, selectCriticProfileCandidates } from '@/verify/critic-profile'
 
 export {
   buildCriticFormatRepairPrompt,
