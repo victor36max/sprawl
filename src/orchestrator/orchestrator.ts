@@ -790,7 +790,8 @@ export class SwarmOrchestrator {
     }
 
     let inFlight!: Promise<void>
-    inFlight = (async () => {
+    inFlight = Promise.resolve().then(async () => {
+      let reconciledCleanly = false
       try {
         do {
           this.reconcilePending = false
@@ -822,15 +823,16 @@ export class SwarmOrchestrator {
             this.lastProcessedEventId = nextLastId
           }
         } while (this.reconcilePending && this.runActive && !this.finished)
+        reconciledCleanly = true
       } finally {
         if (this.reconcileInFlight === inFlight) {
           this.reconcileInFlight = null
         }
-        if (this.runActive && !this.finished) {
+        if (reconciledCleanly && this.runActive && !this.finished) {
           this.requestQuiescenceCheck()
         }
       }
-    })()
+    })
 
     this.reconcileInFlight = inFlight
     return inFlight
@@ -877,7 +879,10 @@ export class SwarmOrchestrator {
       return
     }
     try {
-      await this.reconcileOutOfProcessEvents().catch(() => {})
+      let reconciledCleanly = true
+      await this.reconcileOutOfProcessEvents().catch(() => {
+        reconciledCleanly = false
+      })
       if (!this.runActive || this.finished || !this.store.isOpen) {
         return
       }
@@ -890,7 +895,9 @@ export class SwarmOrchestrator {
       for (const stall of sweep.stalls) {
         await this.handleWatchdogStall(stall)
       }
-      this.requestQuiescenceCheck()
+      if (reconciledCleanly) {
+        this.requestQuiescenceCheck()
+      }
     } catch {
       if (!this.store.isOpen) {
         this.stopWatchdogTimer()
@@ -905,7 +912,9 @@ export class SwarmOrchestrator {
     this.quiescenceQueued = true
     queueMicrotask(() => {
       this.quiescenceQueued = false
-      void this.checkQuiescence()
+      void this.checkQuiescence().catch(() => {
+        // Transient store errors during quiescence checks back off to the watchdog timer.
+      })
     })
   }
 

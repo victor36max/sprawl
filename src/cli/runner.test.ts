@@ -204,16 +204,15 @@ if (agentId === 'a1') {
     console.log(JSON.stringify({ type: 'text', text: 'Posted #findings and submitted score 65.' }))
   }
 } else if (agentId === 'a2') {
+  const hasBreakthrough = (text) =>
+    text.includes('Vectorized prefetch') && text.includes('New best score: 65')
+  let expanded = false
+
   if (!existsSync(join(workspace, '.a2-expanded'))) {
-    let readyToExpand =
-      prompt.includes('Vectorized prefetch') && prompt.includes('New best score: 65')
+    let readyToExpand = hasBreakthrough(prompt)
     const deadline = Date.now() + 15_000
     while (!readyToExpand && Date.now() < deadline) {
-      const allMessagesRaw = ctl(['read-messages', '--all', '--json'])
-      if (
-        allMessagesRaw.includes('Vectorized prefetch') &&
-        allMessagesRaw.includes('New best score: 65')
-      ) {
+      if (hasBreakthrough(ctl(['read-messages', '--all', '--json']))) {
         readyToExpand = true
         break
       }
@@ -236,11 +235,12 @@ if (agentId === 'a1') {
           },
         ]),
       ])
+      expanded = true
       console.log(JSON.stringify({ type: 'text', text: 'Expanded into specialist children after reading #findings.' }))
-    } else {
-      console.log(JSON.stringify({ type: 'text', text: 'Waiting for #findings breakthrough.' }))
     }
-  } else {
+  }
+
+  if (!expanded) {
     console.log(JSON.stringify({ type: 'text', text: 'Waiting for #findings breakthrough.' }))
   }
 } else if (agentId === 'a2.1') {

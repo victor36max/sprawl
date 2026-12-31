@@ -829,7 +829,7 @@ export class AgentRunner {
           })
 
           // Reconcile any out-of-process sprawl-ctl SQLite writes made during the turn.
-          await this.callbacks.onReconcileStore()
+          await this.callbacks.onReconcileStore().catch(() => {})
 
           const capHit = await this.callbacks.onCheckRunCaps()
           if (capHit || entry.stopRequested || !this.callbacks.isRunActive()) {
