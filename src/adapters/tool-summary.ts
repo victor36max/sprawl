@@ -10,11 +10,28 @@ export const VERBOSE_TOOL_PREVIEW_LINES = 20
 export interface ToolOutputSummary {
   readonly summary: string
   readonly statsLabel: string
-  readonly previewLines: readonly string[]
   readonly lineCount: number
   readonly byteLength: number
   readonly isJsonBlob: boolean
   readonly boundedOutput?: string
+}
+
+export interface NormalizedToolCallPayload {
+  readonly text: string
+  readonly toolCallId?: string
+  readonly toolName?: string
+  readonly toolArgs?: unknown
+  readonly toolSummary?: string
+}
+
+export interface NormalizedToolResultPayload {
+  readonly text: string
+  readonly toolCallId?: string
+  readonly toolName?: string
+  readonly toolSummary: string
+  readonly toolOutput?: string
+  readonly toolOutputIsJson: boolean
+  readonly isError: boolean
 }
 
 function collapseWhitespace(text: string): string {
@@ -509,7 +526,6 @@ export function summarizeToolOutput(
     return {
       summary: isError ? 'Tool failed with no output' : 'done',
       statsLabel,
-      previewLines: [],
       lineCount: 0,
       byteLength: 0,
       isJsonBlob: false,
@@ -537,7 +553,6 @@ export function summarizeToolOutput(
     return {
       summary: sanitized,
       statsLabel: `ERROR · ${statsLabel}`,
-      previewLines: [sanitized],
       lineCount,
       byteLength,
       isJsonBlob: false,
@@ -547,17 +562,6 @@ export function summarizeToolOutput(
 
   const trimmed = normalized.trim()
   const isJsonBlob = looksLikeJsonBlob(trimmed)
-  const nonEmptyLines = rawLines
-    .map((line) => line.trimEnd())
-    .filter((line) => line.trim().length > 0)
-
-  const previewLines: string[] = []
-  if (!isJsonBlob) {
-    for (const line of nonEmptyLines.slice(0, COMPACT_TOOL_PREVIEW_LINES)) {
-      previewLines.push(truncateInline(line, 160))
-    }
-  }
-
   const boundedOutput =
     normalized.length <= MAX_STORED_TOOL_OUTPUT_CHARS
       ? normalized
@@ -566,11 +570,80 @@ export function summarizeToolOutput(
   return {
     summary: statsLabel,
     statsLabel,
-    previewLines,
     lineCount,
     byteLength,
     isJsonBlob,
     boundedOutput,
+  }
+}
+
+export function normalizeToolCallStreamPayload(params: {
+  readonly toolCallId?: string
+  readonly toolName?: string
+  readonly toolArgs?: unknown
+  readonly toolSummary?: string
+  readonly fallbackText?: string
+  readonly preferFallbackText?: boolean
+}): NormalizedToolCallPayload {
+  const sanitizedArgs = sanitizeToolArgsForStream(params.toolArgs)
+  const toolSummary = params.toolSummary ?? summarizeToolCallTarget(params.toolName, sanitizedArgs)
+  const text =
+    params.preferFallbackText === true &&
+    params.fallbackText !== undefined &&
+    params.fallbackText.length > 0
+      ? params.fallbackText
+      : formatToolCallSummary(params.toolName, sanitizedArgs, params.fallbackText)
+  return {
+    text,
+    ...(params.toolCallId !== undefined ? { toolCallId: params.toolCallId } : {}),
+    ...(params.toolName !== undefined ? { toolName: params.toolName } : {}),
+    ...(sanitizedArgs !== undefined ? { toolArgs: sanitizedArgs } : {}),
+    ...(toolSummary !== undefined ? { toolSummary } : {}),
+  }
+}
+
+export function normalizeToolResultStreamPayload(params: {
+  readonly toolCallId?: string
+  readonly toolName?: string
+  readonly toolOutput?: string
+  readonly text?: string
+  readonly toolSummary?: string
+  readonly toolOutputIsJson?: boolean
+  readonly isError?: boolean
+}): NormalizedToolResultPayload {
+  const isError = params.isError === true
+  if (params.toolSummary !== undefined && params.toolOutputIsJson !== undefined) {
+    return {
+      text: params.text !== undefined && params.text.length > 0 ? params.text : params.toolSummary,
+      ...(params.toolCallId !== undefined ? { toolCallId: params.toolCallId } : {}),
+      ...(params.toolName !== undefined ? { toolName: params.toolName } : {}),
+      toolSummary: params.toolSummary,
+      ...(params.toolOutput !== undefined ? { toolOutput: params.toolOutput } : {}),
+      toolOutputIsJson: params.toolOutputIsJson,
+      isError,
+    }
+  }
+
+  const explicitToolOutput = params.toolOutput
+  const explicitText =
+    params.text !== undefined && params.text !== params.toolSummary ? params.text : undefined
+  const rawOutput = explicitToolOutput ?? explicitText
+  const summarized = summarizeToolOutput(rawOutput, isError)
+  const displayText =
+    explicitToolOutput === undefined &&
+    explicitText !== undefined &&
+    !isError &&
+    explicitText.length <= 240
+      ? explicitText
+      : summarized.summary
+  return {
+    text: displayText,
+    ...(params.toolCallId !== undefined ? { toolCallId: params.toolCallId } : {}),
+    ...(params.toolName !== undefined ? { toolName: params.toolName } : {}),
+    toolSummary: params.toolSummary ?? summarized.statsLabel,
+    ...(summarized.boundedOutput !== undefined ? { toolOutput: summarized.boundedOutput } : {}),
+    toolOutputIsJson: params.toolOutputIsJson ?? summarized.isJsonBlob,
+    isError,
   }
 }
 

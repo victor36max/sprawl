@@ -16,10 +16,8 @@ import {
   summarizeErrorMessage,
 } from '@/adapters/error-summary'
 import {
-  formatToolCallSummary,
-  sanitizeToolArgsForStream,
-  summarizeToolCallTarget,
-  summarizeToolOutput,
+  normalizeToolCallStreamPayload,
+  normalizeToolResultStreamPayload,
 } from '@/adapters/tool-summary'
 import type { ResolvedRunConfig } from '@/config/loader'
 import type { ProfileHealthTracker } from '@/orchestrator/profile-health'
@@ -710,19 +708,19 @@ export class AgentRunner {
           turnProducedOutput = true
           turnUsedTools = true
           this.watchdog.recordActivity(agentId)
-          const sanitizedArgs = sanitizeToolArgsForStream(event.toolArgs)
-          const toolSummary = summarizeToolCallTarget(event.toolName, sanitizedArgs)
+          const normalizedCall = normalizeToolCallStreamPayload({
+            ...(event.toolCallId !== undefined ? { toolCallId: event.toolCallId } : {}),
+            ...(event.toolName !== undefined ? { toolName: event.toolName } : {}),
+            ...(event.toolArgs !== undefined ? { toolArgs: event.toolArgs } : {}),
+            ...(event.text !== undefined ? { fallbackText: event.text } : {}),
+          })
           this.callbacks.emit({
             type: 'agent_output',
             runId: this.runId,
             timestamp: nowIso(this.clock),
             agentId,
             kind: 'tool_call',
-            text: formatToolCallSummary(event.toolName, sanitizedArgs, event.text),
-            ...(event.toolCallId !== undefined ? { toolCallId: event.toolCallId } : {}),
-            ...(event.toolName !== undefined ? { toolName: event.toolName } : {}),
-            ...(sanitizedArgs !== undefined ? { toolArgs: sanitizedArgs } : {}),
-            ...(toolSummary !== undefined ? { toolSummary } : {}),
+            ...normalizedCall,
             turnNumber: currentTurnNumber,
           })
           continue
@@ -732,23 +730,20 @@ export class AgentRunner {
           turnProducedOutput = true
           turnUsedTools = true
           this.watchdog.recordActivity(agentId)
-          const isError = event.isError === true
-          const rawOutput = event.toolOutput ?? event.text
-          const summarized = summarizeToolOutput(rawOutput, isError)
+          const normalizedResult = normalizeToolResultStreamPayload({
+            ...(event.toolCallId !== undefined ? { toolCallId: event.toolCallId } : {}),
+            ...(event.toolName !== undefined ? { toolName: event.toolName } : {}),
+            ...(event.toolOutput !== undefined ? { toolOutput: event.toolOutput } : {}),
+            ...(event.text !== undefined ? { text: event.text } : {}),
+            ...(event.isError !== undefined ? { isError: event.isError } : {}),
+          })
           this.callbacks.emit({
             type: 'agent_output',
             runId: this.runId,
             timestamp: nowIso(this.clock),
             agentId,
             kind: 'tool_result',
-            text: summarized.summary,
-            ...(event.toolCallId !== undefined ? { toolCallId: event.toolCallId } : {}),
-            ...(event.toolName !== undefined ? { toolName: event.toolName } : {}),
-            toolSummary: summarized.statsLabel,
-            ...(summarized.boundedOutput !== undefined
-              ? { toolOutput: summarized.boundedOutput }
-              : {}),
-            isError,
+            ...normalizedResult,
             turnNumber: currentTurnNumber,
           })
           continue

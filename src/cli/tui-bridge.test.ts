@@ -1643,4 +1643,132 @@ describe('TuiOrchestratorBridge', () => {
 
     bridge.stop(false)
   })
+
+  it('preserves >4 KB JSON tool output metadata and original size trailer without double-truncating on the live path', async () => {
+    const store = createStore()
+    const created = store.createRun({
+      id: 'run-live-big-json',
+      prompt: 'Live >4 KB JSON tool output test',
+      mode: 'non-repo',
+      rootPath: '/tmp/live-big-json',
+      branchFactor: 2,
+      maxDepth: 1,
+      maxAgents: 4,
+      maxConcurrent: 2,
+    })
+    const a1 = store.createAgent({
+      id: 'a1',
+      runId: created.run.id,
+      depth: 0,
+      hypothesis: 'Inspect large JSON output',
+      angle: 'json',
+      profileName: 'claude',
+      harness: 'claude',
+      status: 'running',
+      workspacePath: '/tmp/live-big-json/a1',
+      scopedChannelId: created.channels.rootScoped.id,
+    })
+
+    const listeners = new Set<(event: OrchestratorEvent) => void>()
+    const terminal = new VirtualTerminal({ columns: 120, rows: 30 })
+    const bridge = new TuiOrchestratorBridge({
+      store,
+      orchestrator: {
+        onEvent: (listener) => {
+          listeners.add(listener)
+          return () => listeners.delete(listener)
+        },
+        getRunId: () => created.run.id,
+        getPendingHumanGate: () => null,
+        getSnapshot: () => {
+          throw new Error('not started')
+        },
+        steer: vi.fn(async () => {
+          throw new Error('unused')
+        }),
+        pruneBranch: vi.fn(async () => []),
+        expandAgent: vi.fn(async () => ({
+          parent: a1,
+          scopedChannel: created.channels.rootScoped,
+          children: [],
+          remainingAgentBudget: 4,
+        })),
+        acceptHumanGate: vi.fn(async () => {}),
+        steerHumanGate: vi.fn(async () => {}),
+        expandHumanGate: vi.fn(async () => ({
+          parent: a1,
+          scopedChannel: created.channels.rootScoped,
+          children: [],
+          remainingAgentBudget: 4,
+        })),
+        acceptCurrentBest: vi.fn(async () => {}),
+        pause: vi.fn(async () => {}),
+        cancel: vi.fn(async () => {}),
+      },
+      initialRunId: created.run.id,
+      terminal,
+      themeOptions: { color: 'none' },
+      writeOutput: () => {},
+      tickIntervalMs: 0,
+    })
+
+    const emit = (event: OrchestratorEvent) => {
+      for (const listener of listeners) {
+        listener(event)
+      }
+    }
+
+    bridge.start()
+    bridge.app.selectAgent('a1')
+    bridge.app.selectPane('stream')
+
+    const { normalizeToolResultStreamPayload } = await import('@/adapters/tool-summary')
+    const largeJson = JSON.stringify({
+      rows: Array.from({ length: 240 }, (_, i) => ({
+        id: i,
+        marker: `live-json-secret-${String(i)}`,
+      })),
+    })
+    const runnerNormalized = normalizeToolResultStreamPayload({
+      toolCallId: 'tc-json-1',
+      toolName: 'query_metrics',
+      toolOutput: largeJson,
+      isError: false,
+    })
+
+    emit({
+      type: 'agent_output',
+      runId: created.run.id,
+      timestamp: '2026-12-31T06:01:00.000Z',
+      agentId: 'a1',
+      kind: 'tool_call',
+      toolCallId: 'tc-json-1',
+      toolName: 'query_metrics',
+      toolSummary: 'metrics.json',
+      text: 'query_metrics metrics.json',
+      turnNumber: 1,
+    })
+    emit({
+      type: 'agent_output',
+      runId: created.run.id,
+      timestamp: '2026-12-31T06:01:01.000Z',
+      agentId: 'a1',
+      kind: 'tool_result',
+      ...runnerNormalized,
+      turnNumber: 1,
+    })
+
+    const resultEntry = bridge.app.getState().streamEntries[1]
+    expect(resultEntry?.toolOutputIsJson).toBe(true)
+    expect(resultEntry?.toolSummary).toBe(runnerNormalized.toolSummary)
+    expect(resultEntry?.toolOutput).toBe(runnerNormalized.toolOutput)
+    expect(resultEntry?.toolOutput).toContain(`${runnerNormalized.toolSummary} total)`)
+    expect(resultEntry?.toolOutput).not.toContain('4.0 KB total)')
+
+    const compactFrame = bridge.app.renderFrame(120, 30).map(stripTerminalSequences).join('\n')
+    expect(compactFrame).toContain(`JSON output (${runnerNormalized.toolSummary}) · [v] expand`)
+    expect(compactFrame).not.toContain('live-json-secret-0')
+
+    bridge.stop(false)
+  })
 })

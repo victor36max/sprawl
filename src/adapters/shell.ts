@@ -301,14 +301,14 @@ export class ShellDriver implements CliDriver {
       const textLines: string[] = []
       const stderrChunks: string[] = []
 
-      const processLine = (line: string): void => {
+      const processLine = (line: string, hasTrailingNewline: boolean): void => {
         if (tryHandleStructuredShellLine(line, sessionState, textLines, (e) => queue.push(e))) {
           return
         }
         textLines.push(line)
         queue.push({
           type: 'text',
-          text: line,
+          text: hasTrailingNewline ? `${line}\n` : line,
           raw: line,
         })
       }
@@ -318,7 +318,7 @@ export class ShellDriver implements CliDriver {
       })
       managed.child.stdout.on('data', (chunk: Buffer) => {
         for (const line of splitter.push(chunk)) {
-          processLine(line)
+          processLine(line, true)
         }
       })
       managed.child.stderr.on('data', (chunk: Buffer) => {
@@ -327,7 +327,7 @@ export class ShellDriver implements CliDriver {
 
       activeTurnDone = managed.exited.then(async (info) => {
         for (const line of splitter.flush()) {
-          processLine(line)
+          processLine(line, false)
         }
         if (managed.pid !== undefined && isProcessGroupAlive(managed.pid)) {
           await managed.stop('SIGTERM')

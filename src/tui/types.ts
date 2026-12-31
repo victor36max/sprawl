@@ -83,6 +83,7 @@ export interface StreamEntryView {
   readonly toolArgs?: unknown
   readonly toolSummary?: string
   readonly toolOutput?: string
+  readonly toolOutputIsJson?: boolean
   readonly isError?: boolean
   readonly turnNumber?: number
 }

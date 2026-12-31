@@ -18,6 +18,7 @@ import type { ExposureTheme, ZoneToken } from './theme'
 import {
   type AgentNodeView,
   type ExposureState,
+  isTerminalRunStatus,
   PROSE_MAX_MEASURE,
   type StreamEntryView,
   type StreamEventKind,
@@ -50,6 +51,7 @@ export type StreamRenderBlock =
       readonly toolArgs?: unknown
       readonly resultSummary?: string
       readonly toolOutput?: string
+      readonly toolOutputIsJson?: boolean
       readonly errorText?: string
     }
   | {
@@ -95,6 +97,7 @@ interface MutableToolCardBlock {
   readonly toolArgs?: unknown
   resultSummary?: string
   toolOutput?: string
+  toolOutputIsJson?: boolean
   errorText?: string
 }
 
@@ -159,19 +162,24 @@ function findMatchingOpenToolCall(
   openCalls: readonly MutableToolCardBlock[],
   entry: StreamEntryView,
 ): number {
-  if (entry.toolCallId !== undefined && entry.toolCallId.length > 0) {
+  const resultCallId =
+    entry.toolCallId !== undefined && entry.toolCallId.length > 0 ? entry.toolCallId : undefined
+  if (resultCallId !== undefined) {
     for (let i = openCalls.length - 1; i >= 0; i--) {
       const candidate = openCalls[i]
       if (
         candidate !== undefined &&
         candidate.agentId === entry.agentId &&
-        candidate.toolCallId === entry.toolCallId
+        candidate.toolCallId === resultCallId
       ) {
         return i
       }
     }
+    // Never pair a tool_result with an explicit toolCallId onto an unrelated open call.
+    return -1
   }
   if (entry.toolName !== undefined && entry.toolName.length > 0) {
+    let anyNameMatch = -1
     for (let i = openCalls.length - 1; i >= 0; i--) {
       const candidate = openCalls[i]
       if (
@@ -179,16 +187,24 @@ function findMatchingOpenToolCall(
         candidate.agentId === entry.agentId &&
         candidate.toolName === entry.toolName
       ) {
-        return i
+        if (candidate.toolCallId === undefined || candidate.toolCallId.length === 0) {
+          return i
+        }
+        if (anyNameMatch === -1) {
+          anyNameMatch = i
+        }
       }
     }
+    return anyNameMatch
   }
-  if (entry.toolCallId === undefined && entry.toolName === undefined) {
-    for (let i = openCalls.length - 1; i >= 0; i--) {
-      const candidate = openCalls[i]
-      if (candidate !== undefined && candidate.agentId === entry.agentId) {
-        return i
-      }
+  for (let i = openCalls.length - 1; i >= 0; i--) {
+    const candidate = openCalls[i]
+    if (
+      candidate !== undefined &&
+      candidate.agentId === entry.agentId &&
+      (candidate.toolCallId === undefined || candidate.toolCallId.length === 0)
+    ) {
+      return i
     }
   }
   return -1
@@ -273,8 +289,13 @@ export function buildStreamBlocks(entries: readonly StreamEntryView[]): StreamRe
           : entry.text.length > 0 && entry.text !== entry.toolSummary
             ? entry.text
             : undefined
-      const summaryMeta = summarizeToolOutput(rawOutput, isError)
-      const resultSummary = entry.toolSummary ?? summaryMeta.statsLabel
+      const summaryMeta =
+        entry.toolSummary === undefined || entry.toolOutputIsJson === undefined
+          ? summarizeToolOutput(rawOutput, isError)
+          : undefined
+      const resultSummary =
+        entry.toolSummary ?? summaryMeta?.statsLabel ?? (isError ? 'error' : 'done')
+      const toolOutputIsJson = entry.toolOutputIsJson ?? summaryMeta?.isJsonBlob ?? false
       const errorText = isError
         ? summarizeErrorMessage(rawOutput ?? entry.text ?? 'Tool execution failed', {
             maxChars: 240,
@@ -291,6 +312,7 @@ export function buildStreamBlocks(entries: readonly StreamEntryView[]): StreamRe
           if (rawOutput !== undefined) {
             matched.toolOutput = rawOutput
           }
+          matched.toolOutputIsJson = toolOutputIsJson
           if (errorText !== undefined) {
             matched.errorText = errorText
           }
@@ -308,6 +330,7 @@ export function buildStreamBlocks(entries: readonly StreamEntryView[]): StreamRe
         toolName: entry.toolName?.trim() || 'tool',
         resultSummary,
         ...(rawOutput !== undefined ? { toolOutput: rawOutput } : {}),
+        toolOutputIsJson,
         ...(errorText !== undefined ? { errorText } : {}),
       })
       continue
@@ -322,6 +345,7 @@ export function buildStreamBlocks(entries: readonly StreamEntryView[]): StreamRe
         parsed.target
       const summaryMeta =
         entry.toolOutput !== undefined ? summarizeToolOutput(entry.toolOutput, isError) : undefined
+      const toolOutputIsJson = entry.toolOutputIsJson ?? summaryMeta?.isJsonBlob
       blocks.push({
         kind: 'tool_card',
         id: entry.id,
@@ -334,6 +358,7 @@ export function buildStreamBlocks(entries: readonly StreamEntryView[]): StreamRe
         ...(entry.toolArgs !== undefined ? { toolArgs: entry.toolArgs } : {}),
         ...(summaryMeta !== undefined ? { resultSummary: summaryMeta.statsLabel } : {}),
         ...(entry.toolOutput !== undefined ? { toolOutput: entry.toolOutput } : {}),
+        ...(toolOutputIsJson !== undefined ? { toolOutputIsJson } : {}),
         ...(isError
           ? {
               errorText: summarizeErrorMessage(entry.toolOutput ?? entry.text, { maxChars: 240 }),
@@ -505,6 +530,7 @@ function renderToolCard(
   width: number,
   theme: ExposureTheme,
   verbose: boolean,
+  allowFiltration: boolean,
 ): string[] {
   const safeWidth = Math.max(1, Math.floor(width))
   const framed = safeWidth >= 5
@@ -512,13 +538,14 @@ function renderToolCard(
   const proseWidth = Math.min(PROSE_MAX_MEASURE, Math.max(1, innerWidth - 2))
   const isError = card.status === 'error'
   const isRunning = card.status === 'running'
-  const surfaceBg: ZoneToken = isError ? 'GATE_BG' : 'Z4'
-  const borderAccent: 'filtration' | 'neutral' = isError || isRunning ? 'filtration' : 'neutral'
+  const surfaceBg: ZoneToken = isError && allowFiltration ? 'GATE_BG' : 'Z4'
+  const borderAccent: 'filtration' | 'neutral' =
+    allowFiltration && (isError || isRunning) ? 'filtration' : 'neutral'
 
   const glyph = isRunning
-    ? theme.style('▸', 'FILTRATION', undefined, { bold: true })
+    ? theme.style('▸', allowFiltration ? 'FILTRATION' : 'Z10', undefined, { bold: true })
     : isError
-      ? theme.style('✕', 'FILTRATION', undefined, { bold: true })
+      ? theme.style('✕', allowFiltration ? 'FILTRATION' : 'Z10', undefined, { bold: true })
       : theme.style('✓', 'Z10', undefined, { bold: true })
 
   const nameStyled = theme.style(card.toolName, 'Z10', undefined, { bold: true })
@@ -531,9 +558,9 @@ function renderToolCard(
       ? (card.resultSummary ?? 'ERROR')
       : (card.resultSummary ?? 'done')
   const headerRight = isRunning
-    ? theme.style(rightText, 'FILTRATION')
+    ? theme.style(rightText, allowFiltration ? 'FILTRATION' : 'Z8')
     : isError
-      ? theme.style(rightText, 'FILTRATION', undefined, { bold: true })
+      ? theme.style(rightText, allowFiltration ? 'FILTRATION' : 'Z10', undefined, { bold: true })
       : theme.style(rightText, 'Z8')
 
   const contentLines: string[] = [
@@ -574,10 +601,14 @@ function renderToolCard(
 
     if (card.toolOutput !== undefined && card.toolOutput.trim().length > 0) {
       const maxLines = verbose ? VERBOSE_TOOL_PREVIEW_LINES : COMPACT_TOOL_PREVIEW_LINES
-      const summaryMeta = summarizeToolOutput(card.toolOutput, false)
-      if (!verbose && summaryMeta.isJsonBlob) {
+      const isJsonBlob =
+        card.toolOutputIsJson === true ||
+        (card.toolOutputIsJson === undefined &&
+          summarizeToolOutput(card.toolOutput, false).isJsonBlob)
+      if (!verbose && isJsonBlob) {
+        const stats = card.resultSummary ?? summarizeToolOutput(card.toolOutput, false).statsLabel
         contentLines.push(
-          `${bodyIndent}${theme.style(`JSON output (${summaryMeta.statsLabel}) · [v] expand`, 'Z7')}`,
+          `${bodyIndent}${theme.style(`JSON output (${stats}) · [v] expand`, 'Z7')}`,
         )
       } else {
         const extracted = extractToolOutputLines(card.toolOutput, maxLines, {
@@ -612,24 +643,27 @@ function renderErrorCard(
   card: Extract<StreamRenderBlock, { readonly kind: 'error_card' }>,
   width: number,
   theme: ExposureTheme,
+  allowFiltration: boolean,
 ): string[] {
   const safeWidth = Math.max(1, Math.floor(width))
   const framed = safeWidth >= 5
   const innerWidth = framed ? Math.max(1, safeWidth - 4) : safeWidth
   const proseWidth = Math.min(PROSE_MAX_MEASURE, innerWidth)
-  const headerLeft = `${theme.style('✕', 'FILTRATION', undefined, { bold: true })} ${theme.style('ERROR', 'FILTRATION', undefined, { bold: true })}`
+  const surfaceBg: ZoneToken = allowFiltration ? 'GATE_BG' : 'Z4'
+  const headerToken: ZoneToken = allowFiltration ? 'FILTRATION' : 'Z10'
+  const headerLeft = `${theme.style('✕', headerToken, undefined, { bold: true })} ${theme.style('ERROR', headerToken, undefined, { bold: true })}`
   const headerRight = theme.style(card.timestamp, 'Z8')
 
   const contentLines: string[] = [
-    theme.alignLeftRight(headerLeft, headerRight, innerWidth, 'GATE_BG'),
+    theme.alignLeftRight(headerLeft, headerRight, innerWidth, surfaceBg),
     ...wrapTextWithAnsi(theme.style(card.message, 'Z10'), proseWidth),
   ]
 
   return renderFramedSheet({
     theme,
     width: safeWidth,
-    surfaceBg: 'GATE_BG',
-    borderAccent: 'filtration',
+    surfaceBg,
+    borderAccent: allowFiltration ? 'filtration' : 'neutral',
     contentLines,
   })
 }
@@ -638,16 +672,21 @@ function renderFailedAgentBanner(
   agent: AgentNodeView,
   width: number,
   theme: ExposureTheme,
+  allowFiltration: boolean,
 ): string[] {
   const safeWidth = Math.max(1, Math.floor(width))
   const framed = safeWidth >= 5
   const innerWidth = framed ? Math.max(1, safeWidth - 4) : safeWidth
   const proseWidth = Math.min(PROSE_MAX_MEASURE, innerWidth)
+  const surfaceBg: ZoneToken = allowFiltration ? 'FILTRATION_SHEET_BG' : 'Z4'
 
   const headerLeft = theme.style(`╳╳ FAIL · ${agent.id} (${agent.harness})`, 'Z8')
-  const headerRight = theme.style(`DRIVER ERROR · ${agent.ageLabel}`, 'FILTRATION', undefined, {
-    bold: true,
-  })
+  const headerRight = theme.style(
+    `DRIVER ERROR · ${agent.ageLabel}`,
+    allowFiltration ? 'FILTRATION' : 'Z10',
+    undefined,
+    { bold: true },
+  )
   const titleLines = wrapTextWithAnsi(
     theme.style('Worker process exited abnormally', 'Z10', undefined, { bold: true }),
     proseWidth,
@@ -660,10 +699,10 @@ function renderFailedAgentBanner(
   return renderFramedSheet({
     theme,
     width: safeWidth,
-    surfaceBg: 'FILTRATION_SHEET_BG',
-    borderAccent: 'filtration',
+    surfaceBg,
+    borderAccent: allowFiltration ? 'filtration' : 'neutral',
     contentLines: [
-      theme.alignLeftRight(headerLeft, headerRight, innerWidth, 'FILTRATION_SHEET_BG'),
+      theme.alignLeftRight(headerLeft, headerRight, innerWidth, surfaceBg),
       ...titleLines,
       ...bodyLines,
     ],
@@ -745,16 +784,16 @@ export class StreamInspectorView implements Component {
     }
 
     const { theme, state, selectedAgent } = this
+    const allowFiltration = state.readOnly !== true && !isTerminalRunStatus(state.status)
     const lines: string[] = []
 
     const agentLabel = selectedAgent
-      ? `${theme.style('STREAM', 'Z8')} · ${theme.style(selectedAgent.id, 'Z10', undefined, { bold: true })} ${theme.style(`[${selectedAgent.harness}]`, 'Z8')} · ${theme.style(selectedAgent.status.toUpperCase(), selectedAgent.status === 'failed' ? 'FILTRATION' : 'Z9')}`
+      ? `${theme.style('STREAM', 'Z8')} · ${theme.style(selectedAgent.id, 'Z10', undefined, { bold: true })} ${theme.style(`[${selectedAgent.harness}]`, 'Z8')} · ${theme.style(selectedAgent.status.toUpperCase(), selectedAgent.status === 'failed' && allowFiltration ? 'FILTRATION' : 'Z9')}`
       : `${theme.style('STREAM', 'Z8')} · ${theme.style('No agent selected', 'Z7')}`
 
-    const keyHint =
-      state.readOnly === true
-        ? theme.style('[v]', 'Z10', undefined, { bold: true })
-        : theme.hotkey('v', true)
+    const keyHint = allowFiltration
+      ? theme.hotkey('v', true)
+      : theme.style('[v]', 'Z10', undefined, { bold: true })
     const modeRight =
       safeWidth >= 54
         ? `${keyHint} ${theme.style(this.verboseTools ? 'Verbose' : 'Compact', 'Z8')} `
@@ -766,7 +805,7 @@ export class StreamInspectorView implements Component {
     lines.push(theme.paintLine('', safeWidth, 'Z3'))
 
     if (selectedAgent?.status === 'failed') {
-      lines.push(...renderFailedAgentBanner(selectedAgent, safeWidth, theme))
+      lines.push(...renderFailedAgentBanner(selectedAgent, safeWidth, theme, allowFiltration))
     }
 
     const filtered = selectedAgent
@@ -825,12 +864,14 @@ export class StreamInspectorView implements Component {
           }
 
           case 'tool_card': {
-            lines.push(...renderToolCard(block, safeWidth, theme, this.verboseTools))
+            lines.push(
+              ...renderToolCard(block, safeWidth, theme, this.verboseTools, allowFiltration),
+            )
             break
           }
 
           case 'error_card': {
-            lines.push(...renderErrorCard(block, safeWidth, theme))
+            lines.push(...renderErrorCard(block, safeWidth, theme, allowFiltration))
             break
           }
 

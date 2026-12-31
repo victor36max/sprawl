@@ -4180,6 +4180,25 @@ describe('AgentRunner', () => {
           toolOutput: multiKbOutput,
           isError: false,
         })
+        const largeJsonBlob = JSON.stringify({
+          rows: Array.from({ length: 240 }, (_, i) => ({
+            id: i,
+            marker: `runner-json-payload-${String(i)}`,
+          })),
+        })
+        queue.push({
+          type: 'tool_call',
+          toolCallId: 'toolu_json1',
+          toolName: 'get_metrics',
+          toolArgs: { scope: 'all' },
+        })
+        queue.push({
+          type: 'tool_result',
+          toolCallId: 'toolu_json1',
+          toolName: 'get_metrics',
+          toolOutput: largeJsonBlob,
+          isError: false,
+        })
         queue.push({ type: 'usage', tokensIn: 100, tokensOut: 40 })
         queue.push({ type: 'turn_complete' })
         queue.push({ type: 'exit', exitCode: 0 })
@@ -4256,10 +4275,11 @@ describe('AgentRunner', () => {
       turnNumber: 1,
     })
 
-    const resEvt = outputs.find((e) => e.kind === 'tool_result')
+    const resEvt = outputs.find((e) => e.kind === 'tool_result' && e.toolCallId === 'toolu_abc1')
     expect(resEvt).toMatchObject({
       toolCallId: 'toolu_abc1',
       toolName: 'Read',
+      toolOutputIsJson: false,
       isError: false,
       turnNumber: 1,
     })
@@ -4267,6 +4287,19 @@ describe('AgentRunner', () => {
     expect(resEvt?.text.length).toBeLessThan(80)
     expect(resEvt?.toolOutput).toBeDefined()
     expect(resEvt?.toolOutput?.length).toBeLessThan(4_200)
+
+    const jsonResEvt = outputs.find(
+      (e) => e.kind === 'tool_result' && e.toolCallId === 'toolu_json1',
+    )
+    expect(jsonResEvt).toMatchObject({
+      toolCallId: 'toolu_json1',
+      toolName: 'get_metrics',
+      toolOutputIsJson: true,
+      isError: false,
+      turnNumber: 1,
+    })
+    expect(jsonResEvt?.toolSummary).toContain('KB')
+    expect(jsonResEvt?.toolOutput).toContain(`${jsonResEvt?.toolSummary ?? ''} total)`)
 
     await runner.stopAll('SIGTERM')
   })

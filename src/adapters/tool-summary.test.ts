@@ -6,6 +6,8 @@ import {
   formatToolCallSummary,
   MAX_STORED_TOOL_ARG_STRING_CHARS,
   MAX_STORED_TOOL_OUTPUT_CHARS,
+  normalizeToolCallStreamPayload,
+  normalizeToolResultStreamPayload,
   sanitizeToolArgsForStream,
   summarizeToolCallTarget,
   summarizeToolOutput,
@@ -124,19 +126,50 @@ describe('adapters/tool-summary', () => {
     expect(summary.byteLength).toBe(Buffer.byteLength(raw, 'utf8'))
     expect(summary.statsLabel).toContain('120 lines')
     expect(summary.statsLabel).toContain('KB')
-    expect(summary.previewLines).toHaveLength(3)
     expect(summary.isJsonBlob).toBe(false)
     expect(summary.boundedOutput).toBeDefined()
     expect(summary.boundedOutput!.length).toBeLessThan(MAX_STORED_TOOL_OUTPUT_CHARS + 64)
   })
 
-  it('detects JSON blobs and sanitizes error tool outputs', () => {
+  it('detects JSON blobs (including >4 KB truncated payloads), avoids double-truncation, and sanitizes error tool outputs', () => {
     const jsonOut = JSON.stringify({ items: Array.from({ length: 20 }, (_, i) => ({ id: i })) })
     const jsonSummary = summarizeToolOutput(jsonOut, false)
     expect(jsonSummary.isJsonBlob).toBe(true)
-    expect(jsonSummary.previewLines).toEqual([])
     expect(extractToolOutputLines(jsonOut, 3, { allowJsonBlob: false }).lines).toEqual([])
     expect(extractToolOutputLines(jsonOut, 3, { allowJsonBlob: true }).lines).toHaveLength(1)
+
+    const largeJsonOut = JSON.stringify({
+      items: Array.from({ length: 250 }, (_, i) => ({
+        id: i,
+        payload: `entry-${String(i)}-abcdefghij`,
+      })),
+    })
+    expect(largeJsonOut.length).toBeGreaterThan(MAX_STORED_TOOL_OUTPUT_CHARS)
+    const firstPass = normalizeToolResultStreamPayload({
+      toolCallId: 'tc-large-json',
+      toolName: 'query_json',
+      toolOutput: largeJsonOut,
+      isError: false,
+    })
+    expect(firstPass.toolOutputIsJson).toBe(true)
+    expect(firstPass.toolSummary).toContain('KB')
+    expect(firstPass.toolOutput).toContain(`${firstPass.toolSummary} total)`)
+
+    // Second pass (e.g. tui-bridge receiving agent-runner output) must preserve original trailer & JSON flag
+    const secondPass = normalizeToolResultStreamPayload(firstPass)
+    expect(secondPass).toEqual(firstPass)
+
+    const normalizedCall = normalizeToolCallStreamPayload({
+      toolCallId: 'tc-1',
+      toolName: 'read_file',
+      toolArgs: { path: 'src/a.ts' },
+    })
+    expect(normalizedCall).toMatchObject({
+      toolCallId: 'tc-1',
+      toolName: 'read_file',
+      toolSummary: 'src/a.ts',
+      text: 'read_file src/a.ts',
+    })
 
     const htmlErr =
       '<!DOCTYPE html><html><head><title>502 Bad Gateway</title><style>body{display:none}</style></head><body><h1>502 Bad Gateway</h1></body></html>'

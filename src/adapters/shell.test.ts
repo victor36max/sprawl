@@ -283,8 +283,8 @@ process.stdin.on('end', () => {
       'usage',
       'turn_complete',
     ])
-    expect(turn1[3]?.text).toBe('Plain stdout line for: Run custom exploration.')
-    expect(turn1[4]?.text).toBe('{"metric":99.5}')
+    expect(turn1[3]?.text).toBe('Plain stdout line for: Run custom exploration.\n')
+    expect(turn1[4]?.text).toBe('{"metric":99.5}\n')
     expect(turn1[5]).toMatchObject({ type: 'usage', tokensIn: 500, tokensOut: 40, costUsd: 0.002 })
     expect(turn1[6]?.text).toBe('Plain stdout line for: Run custom exploration.\n{"metric":99.5}')
 
@@ -352,7 +352,7 @@ process.stdin.on('end', () => {
 
     const iterator = handle.events()[Symbol.asyncIterator]()
     const turn1 = await collectUntil(iterator, (event) => event.type === 'turn_complete')
-    expect(turn1[0]?.text).toBe('ARG=hello arg mode|STDIN_LEN=0')
+    expect(turn1[0]?.text).toBe('ARG=hello arg mode|STDIN_LEN=0\n')
     await handle.stop()
   })
 

@@ -1,5 +1,6 @@
 import { stripTerminalSequences, visibleWidth } from '@earendil-works/pi-tui'
 import { describe, expect, it } from 'vitest'
+import { normalizeToolResultStreamPayload } from '@/adapters/tool-summary'
 import { buildStreamBlocks, StreamInspectorView } from './stream-view'
 import { createExposureTheme } from './theme'
 import type { AgentNodeView, ExposureState, StreamEntryView } from './types'
@@ -493,6 +494,177 @@ describe('tui/stream-view', () => {
     for (const tinyWidth of [1, 4, 8, 11]) {
       for (const line of view.render(tinyWidth)) {
         expect(visibleWidth(line)).toBeLessThanOrEqual(tinyWidth)
+      }
+    }
+  })
+
+  it('never pairs an orphan tool_result carrying a toolCallId onto an unrelated open tool_call', () => {
+    const entries: StreamEntryView[] = [
+      // Original call tc-evicted was evicted; tc-live is currently open for the same toolName
+      {
+        id: 'call-live',
+        agentId: 'a1',
+        timestamp: '10:03:00',
+        kind: 'tool',
+        eventKind: 'tool_call',
+        toolCallId: 'tc-live',
+        toolName: 'read_file',
+        toolArgs: { path: 'src/live.ts' },
+        text: 'read_file src/live.ts',
+      },
+      {
+        id: 'res-orphan',
+        agentId: 'a1',
+        timestamp: '10:03:01',
+        kind: 'tool',
+        eventKind: 'tool_result',
+        toolCallId: 'tc-evicted',
+        toolName: 'read_file',
+        toolOutput: 'stale file content',
+        toolSummary: '1 line · 18 B',
+        isError: false,
+        text: '1 line · 18 B',
+      },
+    ]
+
+    const blocks = buildStreamBlocks(entries)
+    expect(blocks).toHaveLength(2)
+    expect(blocks[0]).toMatchObject({
+      kind: 'tool_card',
+      status: 'running',
+      toolCallId: 'tc-live',
+      toolName: 'read_file',
+      target: 'src/live.ts',
+    })
+    expect(blocks[1]).toMatchObject({
+      kind: 'tool_card',
+      status: 'done',
+      toolCallId: 'tc-evicted',
+      toolName: 'read_file',
+      resultSummary: '1 line · 18 B',
+    })
+  })
+
+  it('collapses >4 KB truncated JSON tool outputs in compact view without leaking raw JSON lines', () => {
+    const hugeJson = JSON.stringify({
+      records: Array.from({ length: 220 }, (_, i) => ({
+        id: i,
+        secretMarker: `raw-json-leak-check-${String(i)}`,
+      })),
+    })
+    const normalized = normalizeToolResultStreamPayload({
+      toolCallId: 'tc-big-json',
+      toolName: 'fetch_metrics',
+      toolOutput: hugeJson,
+      isError: false,
+    })
+
+    const state = makeState([
+      {
+        id: 'c-big',
+        agentId: 'a1',
+        timestamp: '10:04:00',
+        kind: 'tool',
+        eventKind: 'tool_call',
+        toolCallId: 'tc-big-json',
+        toolName: 'fetch_metrics',
+        text: 'fetch_metrics',
+      },
+      {
+        id: 'r-big',
+        agentId: 'a1',
+        timestamp: '10:04:01',
+        kind: 'tool',
+        eventKind: 'tool_result',
+        ...normalized,
+      },
+    ])
+
+    const view = new StreamInspectorView(
+      state,
+      state.agents[0],
+      createExposureTheme({ color: 'none' }),
+    )
+    const compactPlain = view.render(100).map(stripTerminalSequences).join('\n')
+    expect(compactPlain).toContain(`JSON output (${normalized.toolSummary}) · [v] expand`)
+    expect(compactPlain).not.toContain('raw-json-leak-check-0')
+
+    view.setVerbose(true)
+    const verbosePlain = view.render(100).map(stripTerminalSequences).join('\n')
+    expect(verbosePlain).toContain(`${normalized.toolSummary} total)`)
+  })
+
+  it('strips FILTRATION accent from tool cards, error cards, failed-agent banners, and hints in read-only and terminal runs', () => {
+    const failedAgent = makeAgent({
+      status: 'failed',
+      errorReason: 'Driver exited abnormally (exit 1)',
+    })
+    const entries: StreamEntryView[] = [
+      {
+        id: 'run-call',
+        agentId: 'a1',
+        timestamp: '10:05:00',
+        kind: 'tool',
+        eventKind: 'tool_call',
+        toolCallId: 'c1',
+        toolName: 'bash',
+        toolArgs: { command: 'bun test' },
+        text: 'bash bun test',
+      },
+      {
+        id: 'err-call',
+        agentId: 'a1',
+        timestamp: '10:05:01',
+        kind: 'tool',
+        eventKind: 'tool_call',
+        toolCallId: 'c2',
+        toolName: 'edit_file',
+        toolArgs: { path: 'src/a.ts' },
+        text: 'edit_file src/a.ts',
+      },
+      {
+        id: 'err-res',
+        agentId: 'a1',
+        timestamp: '10:05:02',
+        kind: 'tool',
+        eventKind: 'tool_result',
+        toolCallId: 'c2',
+        toolName: 'edit_file',
+        toolOutput: 'Target not found',
+        toolSummary: 'ERROR · 1 line · 16 B',
+        isError: true,
+        text: 'Target not found',
+      },
+      {
+        id: 'stream-err',
+        agentId: 'a1',
+        timestamp: '10:05:03',
+        kind: 'error',
+        eventKind: 'error',
+        text: 'Provider timeout',
+      },
+    ]
+
+    for (const appearance of ['dark', 'light'] as const) {
+      const theme = createExposureTheme({ color: 'truecolor', appearance })
+      const filtrationEscape = theme.style('X', 'FILTRATION').split('X')[0] ?? ''
+      expect(filtrationEscape.length).toBeGreaterThan(0)
+
+      // Live running stream DOES use FILTRATION on active alerts/in-flight tools
+      const liveState = makeState(entries, { agents: [failedAgent], status: 'running' })
+      const liveRaw = new StreamInspectorView(liveState, failedAgent, theme).render(90).join('\n')
+      expect(liveRaw).toContain(filtrationEscape)
+
+      // Passive read-only inspect and terminal runs MUST NOT emit FILTRATION anywhere
+      const passiveStates: ExposureState[] = [
+        makeState(entries, { agents: [failedAgent], status: 'running', readOnly: true }),
+        makeState(entries, { agents: [failedAgent], status: 'completed' }),
+        makeState(entries, { agents: [failedAgent], status: 'failed' }),
+        makeState(entries, { agents: [failedAgent], status: 'cancelled' }),
+      ]
+      for (const passiveState of passiveStates) {
+        const raw = new StreamInspectorView(passiveState, failedAgent, theme).render(90).join('\n')
+        expect(raw).not.toContain(filtrationEscape)
       }
     }
   })

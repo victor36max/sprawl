@@ -1,10 +1,8 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { isUnfencedHtmlErrorPayload, summarizeErrorMessage } from '@/adapters/error-summary'
 import {
-  formatToolCallSummary,
-  sanitizeToolArgsForStream,
-  summarizeToolCallTarget,
-  summarizeToolOutput,
+  normalizeToolCallStreamPayload,
+  normalizeToolResultStreamPayload,
 } from '@/adapters/tool-summary'
 import { formatScoreDelta, resolveRunVerifyMode } from '@/cli/headless-bridge'
 import {
@@ -183,7 +181,7 @@ function isJsonObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-const MAX_REPLAY_LOG_LINES_PER_AGENT = 500
+const MAX_REPLAY_ENTRIES_PER_AGENT = 500
 const SKIPPED_JSONL_EVENT_TYPES = new Set(['session', 'usage', 'exit'])
 
 function extractLogClockTime(timestamp: unknown): string {
@@ -213,7 +211,13 @@ export function readAgentStreamEntries(
         .split('\n')
         .map((line) => line.trim())
         .filter((line) => line.length > 0)
-        .slice(-MAX_REPLAY_LOG_LINES_PER_AGENT)
+      const agentEntries: StreamEntryView[] = []
+      const pushAgentEntry = (entry: StreamEntryView): void => {
+        agentEntries.push(entry)
+        if (agentEntries.length > MAX_REPLAY_ENTRIES_PER_AGENT) {
+          agentEntries.splice(0, agentEntries.length - MAX_REPLAY_ENTRIES_PER_AGENT)
+        }
+      }
       let turnNumber = 1
       for (const line of lines) {
         let parsed: unknown
@@ -228,7 +232,7 @@ export function readAgentStreamEntries(
         if (!isJson) {
           seq += 1
           if (isUnfencedHtmlErrorPayload(line)) {
-            entries.push({
+            pushAgentEntry({
               id: `log-${String(seq)}`,
               agentId: agent.id,
               timestamp: '00:00:00',
@@ -237,7 +241,7 @@ export function readAgentStreamEntries(
               text: summarizeErrorMessage(line),
             })
           } else {
-            entries.push({
+            pushAgentEntry({
               id: `log-${String(seq)}`,
               agentId: agent.id,
               timestamp: '00:00:00',
@@ -271,7 +275,7 @@ export function readAgentStreamEntries(
 
         if (rawType === 'turn_complete') {
           seq += 1
-          entries.push({
+          pushAgentEntry({
             id: `log-${String(seq)}`,
             agentId: agent.id,
             timestamp,
@@ -288,29 +292,29 @@ export function readAgentStreamEntries(
           const toolCallId =
             typeof parsed['toolCallId'] === 'string' ? parsed['toolCallId'] : undefined
           const toolName = typeof parsed['toolName'] === 'string' ? parsed['toolName'] : undefined
-          const sanitizedArgs = sanitizeToolArgsForStream(parsed['toolArgs'])
           const fallbackText =
             typeof parsed['text'] === 'string'
               ? parsed['text']
               : typeof parsed['message'] === 'string'
                 ? parsed['message']
                 : undefined
-          const toolSummary =
-            typeof parsed['toolSummary'] === 'string'
-              ? parsed['toolSummary']
-              : summarizeToolCallTarget(toolName, sanitizedArgs)
+          const explicitToolSummary =
+            typeof parsed['toolSummary'] === 'string' ? parsed['toolSummary'] : undefined
+          const normalizedCall = normalizeToolCallStreamPayload({
+            ...(toolCallId !== undefined ? { toolCallId } : {}),
+            ...(toolName !== undefined ? { toolName } : {}),
+            ...(parsed['toolArgs'] !== undefined ? { toolArgs: parsed['toolArgs'] } : {}),
+            ...(explicitToolSummary !== undefined ? { toolSummary: explicitToolSummary } : {}),
+            ...(fallbackText !== undefined ? { fallbackText } : {}),
+          })
           seq += 1
-          entries.push({
+          pushAgentEntry({
             id: `log-${String(seq)}`,
             agentId: agent.id,
             timestamp,
             kind: 'tool',
             eventKind: 'tool_call',
-            text: formatToolCallSummary(toolName, sanitizedArgs, fallbackText),
-            ...(toolCallId !== undefined ? { toolCallId } : {}),
-            ...(toolName !== undefined ? { toolName } : {}),
-            ...(sanitizedArgs !== undefined ? { toolArgs: sanitizedArgs } : {}),
-            ...(toolSummary !== undefined ? { toolSummary } : {}),
+            ...normalizedCall,
             turnNumber: recordTurn,
           })
           continue
@@ -329,33 +333,27 @@ export function readAgentStreamEntries(
               : typeof parsed['message'] === 'string'
                 ? parsed['message']
                 : undefined
-          const rawOutput = explicitToolOutput ?? explicitText
-          const summarized = summarizeToolOutput(rawOutput, isError)
-          const displayText =
-            explicitToolOutput === undefined &&
-            explicitText !== undefined &&
-            !isError &&
-            explicitText.length <= 240
-              ? explicitText
-              : summarized.summary
+          const explicitToolSummary =
+            typeof parsed['toolSummary'] === 'string' ? parsed['toolSummary'] : undefined
+          const explicitIsJson =
+            typeof parsed['toolOutputIsJson'] === 'boolean' ? parsed['toolOutputIsJson'] : undefined
+          const normalizedResult = normalizeToolResultStreamPayload({
+            ...(toolCallId !== undefined ? { toolCallId } : {}),
+            ...(toolName !== undefined ? { toolName } : {}),
+            ...(explicitToolOutput !== undefined ? { toolOutput: explicitToolOutput } : {}),
+            ...(explicitText !== undefined ? { text: explicitText } : {}),
+            ...(explicitToolSummary !== undefined ? { toolSummary: explicitToolSummary } : {}),
+            ...(explicitIsJson !== undefined ? { toolOutputIsJson: explicitIsJson } : {}),
+            isError,
+          })
           seq += 1
-          entries.push({
+          pushAgentEntry({
             id: `log-${String(seq)}`,
             agentId: agent.id,
             timestamp,
             kind: 'tool',
             eventKind: 'tool_result',
-            text: displayText,
-            ...(toolCallId !== undefined ? { toolCallId } : {}),
-            ...(toolName !== undefined ? { toolName } : {}),
-            toolSummary:
-              typeof parsed['toolSummary'] === 'string'
-                ? parsed['toolSummary']
-                : summarized.statsLabel,
-            ...(summarized.boundedOutput !== undefined
-              ? { toolOutput: summarized.boundedOutput }
-              : {}),
-            isError,
+            ...normalizedResult,
             turnNumber: recordTurn,
           })
           continue
@@ -369,7 +367,7 @@ export function readAgentStreamEntries(
                 ? parsed['message']
                 : 'Agent error'
           seq += 1
-          entries.push({
+          pushAgentEntry({
             id: `log-${String(seq)}`,
             agentId: agent.id,
             timestamp,
@@ -390,7 +388,7 @@ export function readAgentStreamEntries(
                 : undefined
           if (sysText !== undefined && sysText.trim().length > 0) {
             seq += 1
-            entries.push({
+            pushAgentEntry({
               id: `log-${String(seq)}`,
               agentId: agent.id,
               timestamp,
@@ -413,9 +411,9 @@ export function readAgentStreamEntries(
           if (textVal === undefined || textVal.length === 0) {
             continue
           }
-          seq += 1
           if (isUnfencedHtmlErrorPayload(textVal)) {
-            entries.push({
+            seq += 1
+            pushAgentEntry({
               id: `log-${String(seq)}`,
               agentId: agent.id,
               timestamp,
@@ -425,18 +423,33 @@ export function readAgentStreamEntries(
               turnNumber: recordTurn,
             })
           } else {
-            entries.push({
-              id: `log-${String(seq)}`,
-              agentId: agent.id,
-              timestamp,
-              kind: 'output',
-              eventKind: 'assistant_text',
-              text: textVal,
-              turnNumber: recordTurn,
-            })
+            const last = agentEntries[agentEntries.length - 1]
+            const canCoalesce =
+              last !== undefined &&
+              last.eventKind === 'assistant_text' &&
+              (last.turnNumber === recordTurn || last.turnNumber === undefined)
+            if (canCoalesce) {
+              agentEntries[agentEntries.length - 1] = {
+                ...last,
+                text: `${last.text}${textVal}`,
+                ...(last.turnNumber === undefined ? { turnNumber: recordTurn } : {}),
+              }
+            } else {
+              seq += 1
+              pushAgentEntry({
+                id: `log-${String(seq)}`,
+                agentId: agent.id,
+                timestamp,
+                kind: 'output',
+                eventKind: 'assistant_text',
+                text: textVal,
+                turnNumber: recordTurn,
+              })
+            }
           }
         }
       }
+      entries.push(...agentEntries)
     } catch {
       // Ignore unreadable agent log files during inspection.
     }

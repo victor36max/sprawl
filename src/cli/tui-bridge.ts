@@ -1,10 +1,8 @@
 import type { Terminal } from '@earendil-works/pi-tui'
 import { summarizeErrorMessage } from '@/adapters/error-summary'
 import {
-  formatToolCallSummary,
-  sanitizeToolArgsForStream,
-  summarizeToolCallTarget,
-  summarizeToolOutput,
+  normalizeToolCallStreamPayload,
+  normalizeToolResultStreamPayload,
 } from '@/adapters/tool-summary'
 import {
   formatPromotionTarget,
@@ -545,44 +543,42 @@ export class TuiOrchestratorBridge {
           break
         }
         if (event.kind === 'tool_call') {
-          const sanitizedArgs = sanitizeToolArgsForStream(event.toolArgs)
-          const toolSummary =
-            event.toolSummary ?? summarizeToolCallTarget(event.toolName, sanitizedArgs)
+          const normalizedCall = normalizeToolCallStreamPayload({
+            ...(event.toolCallId !== undefined ? { toolCallId: event.toolCallId } : {}),
+            ...(event.toolName !== undefined ? { toolName: event.toolName } : {}),
+            ...(event.toolArgs !== undefined ? { toolArgs: event.toolArgs } : {}),
+            ...(event.toolSummary !== undefined ? { toolSummary: event.toolSummary } : {}),
+            fallbackText: event.text,
+            preferFallbackText: true,
+          })
           this.pushStreamEntry({
             agentId: event.agentId,
             timestamp,
             kind: 'tool',
             eventKind: 'tool_call',
-            text:
-              event.text.length > 0
-                ? event.text
-                : formatToolCallSummary(event.toolName, sanitizedArgs),
-            ...(event.toolCallId !== undefined ? { toolCallId: event.toolCallId } : {}),
-            ...(event.toolName !== undefined ? { toolName: event.toolName } : {}),
-            ...(sanitizedArgs !== undefined ? { toolArgs: sanitizedArgs } : {}),
-            ...(toolSummary !== undefined ? { toolSummary } : {}),
+            ...normalizedCall,
             ...(event.turnNumber !== undefined ? { turnNumber: event.turnNumber } : {}),
           })
           break
         }
         if (event.kind === 'tool_result') {
-          const isError = event.isError === true
-          const rawOutput =
-            event.toolOutput ?? (event.text !== event.toolSummary ? event.text : undefined)
-          const summarized = summarizeToolOutput(rawOutput, isError)
+          const normalizedResult = normalizeToolResultStreamPayload({
+            ...(event.toolCallId !== undefined ? { toolCallId: event.toolCallId } : {}),
+            ...(event.toolName !== undefined ? { toolName: event.toolName } : {}),
+            ...(event.toolOutput !== undefined ? { toolOutput: event.toolOutput } : {}),
+            text: event.text,
+            ...(event.toolSummary !== undefined ? { toolSummary: event.toolSummary } : {}),
+            ...(event.toolOutputIsJson !== undefined
+              ? { toolOutputIsJson: event.toolOutputIsJson }
+              : {}),
+            ...(event.isError !== undefined ? { isError: event.isError } : {}),
+          })
           this.pushStreamEntry({
             agentId: event.agentId,
             timestamp,
             kind: 'tool',
             eventKind: 'tool_result',
-            text: summarized.summary,
-            ...(event.toolCallId !== undefined ? { toolCallId: event.toolCallId } : {}),
-            ...(event.toolName !== undefined ? { toolName: event.toolName } : {}),
-            toolSummary: event.toolSummary ?? summarized.statsLabel,
-            ...(summarized.boundedOutput !== undefined
-              ? { toolOutput: summarized.boundedOutput }
-              : {}),
-            isError,
+            ...normalizedResult,
             ...(event.turnNumber !== undefined ? { turnNumber: event.turnNumber } : {}),
           })
           break

@@ -12,8 +12,6 @@ import {
 import { ResultFooterStripComponent, ResultInspectorView } from './result-view'
 import { StreamInspectorView } from './stream-view'
 import type { ExposureTheme } from './theme'
-
-export { StreamInspectorView } from './stream-view'
 import {
   type AgentNodeView,
   buildScoreSparkline,
