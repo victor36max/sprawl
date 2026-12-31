@@ -36,6 +36,25 @@ function trackRunner(runner: AgentRunner): AgentRunner {
   return runner
 }
 
+async function raceWithTimeout(
+  promise: Promise<void>,
+  timeoutMs = 2000,
+): Promise<'completed' | 'timed_out'> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await Promise.race([
+      promise.then(() => 'completed' as const),
+      new Promise<'timed_out'>((resolve) => {
+        timer = setTimeout(() => resolve('timed_out'), timeoutMs)
+      }),
+    ])
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer)
+    }
+  }
+}
+
 const CONFIG: ResolvedRunConfig = {
   branchFactor: 2,
   leadFraming: false,
@@ -4712,6 +4731,284 @@ describe('AgentRunner', () => {
     expect(router.hasPendingDirectPrompts(a0.id)).toBe(true)
 
     await runner.stopAll('SIGTERM')
+    expect(runner.activeSessionCount()).toBe(0)
+  })
+
+  it('avoids circular deadlock when single-flight reconcileCoalescer calls stopAgent(target) while target flushes turn_complete during handle.stop()', async () => {
+    const root = makeTempDir('sprawl-runner-coalescer-deadlock-')
+    const detection = await detectWorkspace(root)
+    const wm = createWorkspaceManager({ runId: 'runner-coalescer-deadlock', detection })
+    await wm.init()
+
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    const { runCtl } = await import('@/cli/ctl-core')
+    const { ProposalEvaluator } = await import('@/orchestrator/evaluator')
+    const { createSingleFlightCoalescer, reconcileStoreEvents } =
+      await import('@/orchestrator/recovery')
+
+    const { run, channels } = store.createRun({
+      id: 'runner-coalescer-deadlock',
+      prompt:
+        'Single-flight reconciler stopping target that flushes turn_complete must not deadlock',
+      mode: 'non-repo',
+      rootPath: root,
+      branchFactor: 3,
+      maxDepth: 2,
+      maxAgents: 6,
+      maxConcurrent: 3,
+      config: { leadFraming: true },
+    })
+
+    const wsA0 = await wm.createRootWorkspace('a0')
+    const a0 = store.createAgent({
+      id: 'a0',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Lead coordinator',
+      angle: 'Synthesis',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'sleeping',
+      workspacePath: wsA0.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+    const wsA1 = await wm.createChildWorkspace('a0', 'a1')
+    const a1 = store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      parentId: a0.id,
+      depth: 1,
+      hypothesis:
+        'Target flushing turn_complete after handle.stop resolves while stopAgent awaits entry.done',
+      angle: 'Async flush during teardown',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'queued',
+      workspacePath: wsA1.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+    const wsA2 = await wm.createChildWorkspace('a0', 'a2')
+    const a2 = store.createAgent({
+      id: 'a2',
+      runId: run.id,
+      parentId: a0.id,
+      depth: 1,
+      hypothesis: 'Target flushing turn_complete synchronously inside handle.stop',
+      angle: 'Sync flush inside handle.stop',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'queued',
+      workspacePath: wsA2.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+    const wsA3 = await wm.createChildWorkspace('a0', 'a3')
+    const a3 = store.createAgent({
+      id: 'a3',
+      runId: run.id,
+      parentId: a0.id,
+      depth: 1,
+      hypothesis: 'Target flushing turn_complete when run becomes inactive',
+      angle: 'Run inactive short-circuit',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'queued',
+      workspacePath: wsA3.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    const queues = new Map<string, AsyncEventQueue<AgentTurnEvent>>()
+    const stopScheduled = new Set<string>()
+    const stopCounts = new Map<string, number>()
+
+    const driver: CliDriver = {
+      kind: 'agy',
+      async checkAvailable() {
+        return { available: true }
+      },
+      async start(opts): Promise<AgentSessionHandle> {
+        const q = new AsyncEventQueue<AgentTurnEvent>()
+        queues.set(opts.agentId, q)
+        return {
+          pid: undefined,
+          sessionId: `sess-${opts.agentId}`,
+          async sendTurn() {},
+          events: () => q,
+          async stop() {
+            stopCounts.set(opts.agentId, (stopCounts.get(opts.agentId) ?? 0) + 1)
+            if (stopScheduled.has(opts.agentId)) {
+              return
+            }
+            stopScheduled.add(opts.agentId)
+            if (opts.agentId === a1.id) {
+              // Resolve handle.stop() first so stopAgent(a1) observes reconcilingEntries.has(entry) === false
+              // and awaits entry.done; then flush turn_complete and close the stream.
+              setTimeout(() => {
+                q.push({ type: 'turn_complete' })
+                q.close()
+              }, 5)
+              return
+            }
+            // Flush buffered turn_complete synchronously during handle.stop() before closing.
+            q.push({ type: 'turn_complete' })
+            q.close()
+          },
+        }
+      },
+    }
+
+    const sem = new ConcurrencySemaphore(3)
+    const router = new MessageRouter({ store, runId: run.id, onWakeAgent: () => {} })
+    const wd = new SwarmWatchdog({ store, runId: run.id, startedAtMs: 0 })
+    let runActive = true
+
+    const evaluator = new ProposalEvaluator({
+      runId: run.id,
+      store,
+      workspaceManager: wm,
+      drivers: new Map<HarnessKind, CliDriver>([['agy', driver]]),
+      config: { ...CONFIG, maxConcurrent: 3 },
+      semaphore: sem,
+      router,
+      watchdog: wd,
+      signal: new AbortController().signal,
+      autoApproveHumanGate: true,
+      callbacks: {
+        emit: () => {},
+        isRunActive: () => runActive,
+        onScheduleWake: () => {},
+        onRequestQuiescenceCheck: () => {},
+        onImmediateWinner: async () => {},
+      },
+    })
+
+    const handledEventIds = new Set<number>()
+    const notifiedParents = new Set<string>()
+    let lastProcessedEventId = 0
+    let reconcilePassCount = 0
+    let reconcileCallbackCalls = 0
+    let capCheckCalls = 0
+
+    let runner!: AgentRunner
+    const reconcileCoalescer = createSingleFlightCoalescer({
+      canRun: () => runActive,
+      runPass: async () => {
+        reconcilePassCount += 1
+        lastProcessedEventId = await reconcileStoreEvents({
+          runId: run.id,
+          store,
+          workspaceManager: wm,
+          router,
+          watchdog: wd,
+          evaluator,
+          handledEventIds,
+          lastProcessedEventId,
+          scheduleLaunch: () => {},
+          scheduleWake: () => {},
+          notifiedAllChildrenDoneParents: notifiedParents,
+          terminatePruned: async () => {},
+          stopCompleted: async (agentIds) => {
+            await Promise.allSettled(agentIds.map((id) => runner.stopAgent(id, 'SIGTERM')))
+          },
+          onCompletedSelfAgent: (agentId) => {
+            runner.scheduleCompletedSessionTeardown(agentId)
+          },
+        })
+      },
+    })
+
+    runner = trackRunner(
+      new AgentRunner({
+        runId: run.id,
+        store,
+        workspaceManager: wm,
+        drivers: new Map<HarnessKind, CliDriver>([['agy', driver]]),
+        config: { ...CONFIG, maxConcurrent: 3 },
+        semaphore: sem,
+        router,
+        watchdog: wd,
+        callbacks: {
+          emit: () => {},
+          getMcpEndpointUrl: () => '',
+          isRunActive: () => runActive,
+          onReconcileStore: async () => {
+            reconcileCallbackCalls += 1
+            await reconcileCoalescer.run()
+          },
+          onCheckRunCaps: async () => {
+            capCheckCalls += 1
+            return false
+          },
+          onStallDetected: async () => {},
+          onAgentFailed: async () => {},
+          onAgentSlept: () => {},
+          onSessionExited: () => {},
+          onScheduleWake: () => {},
+        },
+      }),
+    )
+
+    // Start a1, a2, and a3 concurrently.
+    await sem.acquire(a1.id)
+    expect(await runner.startOrWakeAgent(a1.id, { resumed: false, isWake: false })).toBe(true)
+    await sem.acquire(a2.id)
+    expect(await runner.startOrWakeAgent(a2.id, { resumed: false, isWake: false })).toBe(true)
+    await sem.acquire(a3.id)
+    expect(await runner.startOrWakeAgent(a3.id, { resumed: false, isWake: false })).toBe(true)
+
+    // Case 1: Parent retires a1 and a2 via out-of-process sprawl-ctl; single-flight P1 invokes
+    // stopAgent(a1) (async turn_complete flush while awaiting entry.done) and stopAgent(a2)
+    // (sync turn_complete flush inside handle.stop()). Neither may join P1 or invoke cap checks.
+    const ctlA1 = await runCtl(
+      ['complete-branch', '--child', a1.id, '--summary', 'Retire a1', '--json'],
+      {
+        env: {
+          SPRAWL_RUN_ID: run.id,
+          SPRAWL_AGENT_ID: a0.id,
+          SPRAWL_DB_PATH: store.dbPath,
+        },
+      },
+    )
+    expect(ctlA1.exitCode).toBe(0)
+    const ctlA2 = await runCtl(
+      ['complete-branch', '--child', a2.id, '--summary', 'Retire a2', '--json'],
+      {
+        env: {
+          SPRAWL_RUN_ID: run.id,
+          SPRAWL_AGENT_ID: a0.id,
+          SPRAWL_DB_PATH: store.dbPath,
+        },
+      },
+    )
+    expect(ctlA2.exitCode).toBe(0)
+
+    const passOutcome = await raceWithTimeout(reconcileCoalescer.run())
+    expect(passOutcome).toBe('completed')
+    expect(reconcileCoalescer.isInFlight).toBe(false)
+    expect(reconcilePassCount).toBe(1)
+    expect(reconcileCallbackCalls).toBe(0)
+    expect(capCheckCalls).toBe(0)
+    expect(store.getAgent(a1.id)?.status).toBe('completed')
+    expect(store.getAgent(a2.id)?.status).toBe('completed')
+    expect(sem.hasActive(a1.id)).toBe(false)
+    expect(sem.hasActive(a2.id)).toBe(false)
+    expect(runner.hasLiveSession(a1.id)).toBe(false)
+    expect(runner.hasLiveSession(a2.id)).toBe(false)
+    expect(stopCounts.get(a1.id)).toBeGreaterThanOrEqual(1)
+    expect(stopCounts.get(a2.id)).toBeGreaterThanOrEqual(1)
+
+    // Case 2: Run becomes inactive (teardownRuntime) before stopRequested is set while a3
+    // flushes turn_complete, then stopAll() completes with zero active handles.
+    runActive = false
+    queues.get(a3.id)?.push({ type: 'turn_complete' })
+    queues.get(a3.id)?.close()
+    const stopAllOutcome = await raceWithTimeout(runner.stopAll('SIGTERM'))
+    expect(stopAllOutcome).toBe('completed')
+    await reconcileCoalescer.waitForIdle()
+    expect(reconcileCallbackCalls).toBe(0)
+    expect(capCheckCalls).toBe(0)
+    expect(sem.activeCount).toBe(0)
     expect(runner.activeSessionCount()).toBe(0)
   })
 })

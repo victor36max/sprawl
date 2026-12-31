@@ -137,9 +137,18 @@ async function callMcp(mcpUrl, toolName, toolArgs, callLog) {
   return JSON.parse(firstText || '{}')
 }
 
+let sigtermReceived = false
+let inFlightTurn = false
+process.on('SIGTERM', () => {
+  sigtermReceived = true
+  if (!inFlightTurn) {
+    process.exit(0)
+  }
+})
+
 async function waitForChildrenLogged(logFile, expectedIds, timeoutMs = 8000) {
   const deadline = Date.now() + timeoutMs
-  while (Date.now() < deadline) {
+  while (Date.now() < deadline && !sigtermReceived) {
     if (fs.existsSync(logFile)) {
       const seen = new Set()
       const lines = fs.readFileSync(logFile, 'utf8').trim().split('\\n').filter(Boolean)
@@ -208,6 +217,8 @@ let buffer = ''
 let chain = Promise.resolve()
 
 async function handleTurn(promptText) {
+  inFlightTurn = true
+  try {
   turnIndex += 1
   record.turnPrompts.push(promptText)
 
@@ -264,6 +275,9 @@ async function handleTurn(promptText) {
     } else {
       // Multi-turn wake over stream-json stdin after children post results
       await waitForChildrenLogged(${JSON.stringify(logPath)}, ['a1', 'a2'])
+      if (sigtermReceived) {
+        return
+      }
       const readRes = await callMcp(mcpUrl, 'read_messages', {
         channel: 'children',
         unread_only: false,
@@ -311,6 +325,12 @@ async function handleTurn(promptText) {
   }
 
   fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify(record) + '\\n')
+  } finally {
+    inFlightTurn = false
+    if (sigtermReceived) {
+      process.exit(0)
+    }
+  }
 }
 
 process.stdin.setEncoding('utf8')
@@ -376,6 +396,7 @@ for (let i = 0; i < args.length - 1; i += 1) {
 const chunks = []
 process.stdin.on('data', (c) => chunks.push(c))
 process.stdin.on('end', async () => {
+  inFlightTurn = true
   const promptText = Buffer.concat(chunks).toString('utf8')
   const threadId = resumeSessionId || ('codex-thread-' + agentId)
   const record = {
@@ -443,6 +464,10 @@ process.stdin.on('end', async () => {
       } else {
         // Multi-turn wake via codex exec resume <thread_id>
         await waitForChildrenLogged(${JSON.stringify(logPath)}, ['a1', 'a2'])
+        if (sigtermReceived) {
+          inFlightTurn = false
+          process.exit(0)
+        }
         const readRes = await callMcp(mcpUrl, 'read_messages', {
           channel: 'children',
           unread_only: false,
@@ -487,12 +512,14 @@ process.stdin.on('end', async () => {
     }
 
     fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify(record) + '\\n')
+    inFlightTurn = false
     process.exit(0)
   } catch (err) {
     send({
       type: 'turn.failed',
       error: { message: err instanceof Error ? err.message : String(err) },
     })
+    inFlightTurn = false
     process.exit(1)
   }
 })

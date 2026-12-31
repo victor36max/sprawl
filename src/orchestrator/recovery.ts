@@ -996,3 +996,82 @@ export async function reconcileStoreEvents(params: ReconcileStoreEventsParams): 
 
   return lastId
 }
+
+export interface SingleFlightCoalescerOptions {
+  readonly canRun: () => boolean
+  readonly runPass: () => Promise<void>
+  readonly onCompletedCleanly?: () => void
+}
+
+export interface SingleFlightCoalescer {
+  readonly isInFlight: boolean
+  run(): Promise<void>
+  waitForIdle(): Promise<void>
+  reset(): void
+}
+
+/**
+ * Serializes async reconciliation passes into a single in-flight promise while
+ * coalescing overlapping callers into at most one trailing rerun.
+ *
+ * Uses `Promise.resolve().then(...)` so `currentInFlight` is assigned synchronously
+ * before `runPass()` begins, preventing re-entrant callers from starting a second
+ * concurrent pass. If a pass throws, `onCompletedCleanly` is skipped so callers can
+ * back off to the watchdog timer instead of spinning in a microtask loop.
+ */
+export function createSingleFlightCoalescer(
+  options: SingleFlightCoalescerOptions,
+): SingleFlightCoalescer {
+  let currentInFlight: Promise<void> | null = null
+  let pending = false
+
+  return {
+    get isInFlight(): boolean {
+      return currentInFlight !== null
+    },
+
+    run(): Promise<void> {
+      if (!options.canRun()) {
+        return Promise.resolve()
+      }
+      if (currentInFlight !== null) {
+        pending = true
+        return currentInFlight
+      }
+
+      const inFlight: Promise<void> = Promise.resolve().then(async () => {
+        let completedCleanly = false
+        try {
+          do {
+            pending = false
+            if (!options.canRun()) {
+              break
+            }
+            await options.runPass()
+          } while (pending && options.canRun())
+          completedCleanly = true
+        } finally {
+          if (currentInFlight === inFlight) {
+            currentInFlight = null
+            pending = false
+          }
+          if (completedCleanly && options.canRun()) {
+            options.onCompletedCleanly?.()
+          }
+        }
+      })
+
+      currentInFlight = inFlight
+      return inFlight
+    },
+
+    waitForIdle(): Promise<void> {
+      return currentInFlight ?? Promise.resolve()
+    },
+
+    reset(): void {
+      currentInFlight = null
+      pending = false
+    },
+  }
+}

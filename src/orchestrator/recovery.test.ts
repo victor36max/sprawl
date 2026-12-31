@@ -19,6 +19,7 @@ import {
 import { ProfileHealthTracker } from '@/orchestrator/profile-health'
 import {
   bootstrapRootCohort,
+  createSingleFlightCoalescer,
   initializeNewRunRecord,
   initializeResumedRunRecord,
   reconcileStoreEvents,
@@ -2304,6 +2305,78 @@ describe('orchestrator/recovery', () => {
     expect(stoppedCalls[2]).toEqual({ ids: ['a3'], reason: 'Parent retired track 3' })
     expect(wokenParents).toHaveLength(1)
     expect(quiescenceChecks).toBe(3)
+  })
+
+  it('createSingleFlightCoalescer serializes overlapping calls, coalesces trailing reruns, and skips onCompletedCleanly on error', async () => {
+    let active = true
+    let passCount = 0
+    let completedCallbacks = 0
+    let observedInFlightDuringPass = false
+    let resolveFirstPassStarted!: () => void
+    const firstPassStarted = new Promise<void>((resolve) => {
+      resolveFirstPassStarted = resolve
+    })
+    let releaseFirstPass!: () => void
+    const firstPassBlocked = new Promise<void>((resolve) => {
+      releaseFirstPass = resolve
+    })
+
+    const coalescer = createSingleFlightCoalescer({
+      canRun: () => active,
+      runPass: async () => {
+        passCount += 1
+        observedInFlightDuringPass = coalescer.isInFlight
+        if (passCount === 1) {
+          resolveFirstPassStarted()
+          await firstPassBlocked
+        } else if (passCount === 3) {
+          throw new Error('transient reconcile error')
+        }
+      },
+      onCompletedCleanly: () => {
+        completedCallbacks += 1
+      },
+    })
+
+    expect(coalescer.isInFlight).toBe(false)
+    const p1 = coalescer.run()
+    expect(coalescer.isInFlight).toBe(true)
+
+    // Synchronous caller before pass 1 starts shares the same in-flight promise.
+    expect(coalescer.run()).toBe(p1)
+
+    // Wait until pass 1 is actively executing, then issue multiple overlapping callers;
+    // they must share the same promise and coalesce into exactly one trailing rerun.
+    await firstPassStarted
+    const p2 = coalescer.run()
+    const p3 = coalescer.run()
+    expect(p2).toBe(p1)
+    expect(p3).toBe(p1)
+
+    const idleWait = coalescer.waitForIdle()
+    releaseFirstPass()
+    await Promise.all([p1, idleWait])
+
+    expect(observedInFlightDuringPass).toBe(true)
+    expect(passCount).toBe(2)
+    expect(completedCallbacks).toBe(1)
+    expect(coalescer.isInFlight).toBe(false)
+
+    // Failed pass must clear inFlight, skip onCompletedCleanly, and allow subsequent recovery.
+    await expect(coalescer.run()).rejects.toThrow('transient reconcile error')
+    expect(coalescer.isInFlight).toBe(false)
+    expect(completedCallbacks).toBe(1)
+
+    await coalescer.run()
+    expect(passCount).toBe(4)
+    expect(completedCallbacks).toBe(2)
+
+    // Inactive coalescer short-circuits cleanly; reset clears idle state safely.
+    active = false
+    await coalescer.run()
+    coalescer.reset()
+    expect(passCount).toBe(4)
+    expect(coalescer.isInFlight).toBe(false)
   })
 
   it('preserves activeFollowUp across WAL crash resume into Adversarial Critic evaluation and dedupes proposal notices', async () => {

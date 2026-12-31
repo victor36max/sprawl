@@ -15,6 +15,8 @@ import {
   type HarnessKind,
 } from '@/adapters/driver'
 import type { ResolvedRunConfig } from '@/config/loader'
+import { SprawlToolService } from '@/mcp/index'
+import { allocateChildAgentId } from '@/orchestrator/controls'
 import {
   createSwarmOrchestrator,
   OrchestratorError,
@@ -4857,4 +4859,275 @@ describe('SwarmOrchestrator stateful lifecycle tests', () => {
     expect(store.getAgent('a1')?.status).toBe('completed')
     expect(harness.getActiveHandleIds()).toEqual([])
   }, 15_000)
+
+  it('serializes out-of-process children_spawned reconciliation and prevents quiescence from launching queued children before their workspaces exist', async () => {
+    const repoDir = initTempGitRepo()
+    const runDir = join(repoDir, '.sprawl', 'runs', 'orch-reconcile-race')
+    const detection = await detectWorkspace(repoDir)
+    const wm = createWorkspaceManager({ runId: 'orch-reconcile-race', detection, runDir })
+    const store = SprawlStore.open(join(runDir, 'state.db'))
+    openStores.push(store)
+
+    let resolveCreationStarted!: () => void
+    const creationStarted = new Promise<void>((resolve) => {
+      resolveCreationStarted = resolve
+    })
+    let releaseWorkspaceCreation!: () => void
+    const allowWorkspaceCreation = new Promise<void>((resolve) => {
+      releaseWorkspaceCreation = resolve
+    })
+
+    let workspaceCreationFinished = false
+    const origCreateChildWorkspaces = wm.createChildWorkspaces.bind(wm)
+    wm.createChildWorkspaces = async (parentAgentId, childAgentIds, options) => {
+      resolveCreationStarted()
+      await allowWorkspaceCreation
+      const created = await origCreateChildWorkspaces(parentAgentId, childAgentIds, options)
+      workspaceCreationFinished = true
+      return created
+    }
+
+    const childStartsBeforeWorktreeReady: string[] = []
+    const observedWorkspaceChecks: Array<{
+      readonly agentId: string
+      readonly dirExists: boolean
+      readonly inheritedFileExists: boolean
+    }> = []
+
+    const harness = createScriptedDrivers({
+      scripts: (agentId) => {
+        if (agentId === 'a1') {
+          return {
+            async onStart(ctx) {
+              writeFileSync(join(ctx.options.workspacePath, 'parent-note.txt'), 'from-a1\n', 'utf8')
+              // Mirror out-of-process `sprawl-ctl spawn-children`: commits queued children &
+              // `children_spawned` directly to SQLite without creating worktrees on disk yet.
+              const ctlService = new SprawlToolService({
+                store,
+                childIdFactory: (parent, index) => allocateChildAgentId(store, parent, index),
+              })
+              await ctlService.spawnChildren(
+                { runId: 'orch-reconcile-race', agentId: 'a1' },
+                {
+                  children: [
+                    {
+                      hypothesis: 'SIMD unrolled child implementation',
+                      angle: 'simd-unrolling',
+                    },
+                    {
+                      hypothesis: 'Cache-oblivious tiled child implementation',
+                      angle: 'cache-oblivious-tiling',
+                    },
+                  ],
+                },
+              )
+
+              // Wait until the watchdog tick claims `children_spawned` and blocks inside
+              // `createChildWorkspaces`, then finish the parent turn + exit cleanly so
+              // concurrent `onReconcileStore()` and quiescence checks fire mid-creation.
+              await creationStarted
+              ctx.queue.push({ type: 'turn_complete' })
+              ctx.queue.push({ type: 'exit', exitCode: 0 })
+              ctx.queue.close()
+
+              setTimeout(() => {
+                releaseWorkspaceCreation()
+              }, 80)
+            },
+          }
+        }
+
+        const recordChildWorkspaceCheck = (workspacePath: string): void => {
+          if (!workspaceCreationFinished) {
+            childStartsBeforeWorktreeReady.push(agentId)
+          }
+          observedWorkspaceChecks.push({
+            agentId,
+            dirExists: existsSync(workspacePath),
+            inheritedFileExists: existsSync(join(workspacePath, 'parent-note.txt')),
+          })
+        }
+
+        return {
+          async onStart(ctx) {
+            recordChildWorkspaceCheck(ctx.options.workspacePath)
+            if (agentId === 'a1.1') {
+              await ctx.mcp('propose_solution', {
+                summary: 'Child solution after worktree creation completed',
+              })
+            }
+            ctx.queue.push({ type: 'turn_complete' })
+          },
+        }
+      },
+    })
+
+    const orch = trackOrchestrator(
+      createSwarmOrchestrator({
+        store,
+        workspaceManager: wm,
+        drivers: harness.drivers,
+        config: makeConfig({
+          branchFactor: 2,
+          leadFraming: false,
+          maxDepth: 2,
+          maxAgents: 4,
+          maxConcurrent: 2,
+          verify: `"${process.execPath}" -e "process.exit(0)"`,
+          verifyMode: 'pass-fail',
+          headless: true,
+        }),
+        rootHypotheses: [
+          {
+            hypothesis: 'Root explorer for reconcile race test',
+            angle: 'root-explorer',
+          },
+        ],
+        prompt: 'Verify out-of-process child worktree reconciliation ordering',
+        runId: 'orch-reconcile-race',
+        watchdog: { intervalMs: 20, defaultIdleMs: 30_000 },
+      }),
+    )
+
+    const result = await orch.start()
+
+    expect(result.outcome).toBe('solved')
+    expect(result.winnerAgent?.id).toBe('a1.1')
+    expect(childStartsBeforeWorktreeReady).toEqual([])
+    expect(observedWorkspaceChecks.some((c) => c.agentId === 'a1.1')).toBe(true)
+    for (const check of observedWorkspaceChecks) {
+      expect(check.dirExists).toBe(true)
+      expect(check.inheritedFileExists).toBe(true)
+    }
+    expect(harness.getActiveHandleIds()).toEqual([])
+  })
+
+  it('backs off to the watchdog timer on transient out-of-process reconciliation errors without spinning microtasks, then recovers cleanly', async () => {
+    const repoDir = initTempGitRepo()
+    const runDir = join(repoDir, '.sprawl', 'runs', 'orch-reconcile-error-backoff')
+    const detection = await detectWorkspace(repoDir)
+    const wm = createWorkspaceManager({
+      runId: 'orch-reconcile-error-backoff',
+      detection,
+      runDir,
+    })
+    const store = SprawlStore.open(join(runDir, 'state.db'))
+    openStores.push(store)
+
+    const origListEvents = store.listEvents.bind(store)
+    let failReconcile = false
+    let faultCleared = false
+    let reconcileFailures = 0
+    let reconcileSuccessesAfterRecovery = 0
+    let macrotaskRanWhileFaultActive = false
+    let failuresWhenMacrotaskRan = 0
+
+    store.listEvents = (targetRunId, options) => {
+      const inReconcile = new Error().stack?.includes('reconcileStoreEvents') === true
+      if (inReconcile) {
+        if (failReconcile) {
+          reconcileFailures += 1
+          throw new Error('SQLITE_BUSY: transient store lock during reconciliation')
+        }
+        if (faultCleared) {
+          reconcileSuccessesAfterRecovery += 1
+        }
+      }
+      return origListEvents(targetRunId, options)
+    }
+
+    let childInheritedParentFile = false
+
+    const harness = createScriptedDrivers({
+      scripts: (agentId) => {
+        if (agentId === 'a1') {
+          return {
+            async onStart(ctx) {
+              writeFileSync(join(ctx.options.workspacePath, 'parent-note.txt'), 'from-a1\n', 'utf8')
+              failReconcile = true
+
+              const ctlService = new SprawlToolService({
+                store,
+                childIdFactory: (parent, index) => allocateChildAgentId(store, parent, index),
+              })
+              await ctlService.spawnChildren(
+                { runId: 'orch-reconcile-error-backoff', agentId: 'a1' },
+                {
+                  children: [
+                    {
+                      hypothesis: 'Recovered child after transient reconciliation failure',
+                      angle: 'transient-error-recovery',
+                    },
+                  ],
+                },
+              )
+
+              ctx.queue.push({ type: 'turn_complete' })
+              ctx.queue.push({ type: 'exit', exitCode: 0 })
+              ctx.queue.close()
+
+              // If reconciliation spun in a microtask loop with checkQuiescence(), this
+              // macrotask timer would be starved and reconcileFailures would climb unboundedly.
+              setTimeout(() => {
+                macrotaskRanWhileFaultActive = true
+                failuresWhenMacrotaskRan = reconcileFailures
+                failReconcile = false
+                faultCleared = true
+              }, 70)
+            },
+          }
+        }
+
+        return {
+          async onStart(ctx) {
+            childInheritedParentFile = existsSync(
+              join(ctx.options.workspacePath, 'parent-note.txt'),
+            )
+            await ctx.mcp('propose_solution', {
+              summary: 'Child solution after watchdog reconciliation recovery',
+            })
+            ctx.queue.push({ type: 'turn_complete' })
+          },
+        }
+      },
+    })
+
+    const orch = trackOrchestrator(
+      createSwarmOrchestrator({
+        store,
+        workspaceManager: wm,
+        drivers: harness.drivers,
+        config: makeConfig({
+          branchFactor: 1,
+          leadFraming: false,
+          maxDepth: 2,
+          maxAgents: 3,
+          maxConcurrent: 2,
+          verify: `"${process.execPath}" -e "process.exit(0)"`,
+          verifyMode: 'pass-fail',
+          headless: true,
+        }),
+        rootHypotheses: [
+          {
+            hypothesis: 'Root explorer for transient reconciliation error backoff test',
+            angle: 'root-reconcile-backoff',
+          },
+        ],
+        prompt: 'Verify transient reconciliation failure backs off to watchdog and recovers',
+        runId: 'orch-reconcile-error-backoff',
+        watchdog: { intervalMs: 25, defaultIdleMs: 30_000 },
+      }),
+    )
+
+    const result = await orch.start()
+
+    expect(result.outcome).toBe('solved')
+    expect(result.winnerAgent?.id).toBe('a1.1')
+    expect(childInheritedParentFile).toBe(true)
+    expect(macrotaskRanWhileFaultActive).toBe(true)
+    expect(failuresWhenMacrotaskRan).toBeGreaterThanOrEqual(2)
+    expect(failuresWhenMacrotaskRan).toBeLessThanOrEqual(20)
+    expect(reconcileSuccessesAfterRecovery).toBeGreaterThanOrEqual(1)
+    expect(harness.getActiveHandleIds()).toEqual([])
+  })
 })

@@ -121,6 +121,11 @@ export class SwarmOrchestrator {
   private resolveRunLoop: (() => void) | null = null
   private runPromise: Promise<OrchestratorRunResult> | null = null
   private quiescenceQueued = false
+  private readonly reconcileCoalescer = recovery.createSingleFlightCoalescer({
+    canRun: () => this.runId !== null && this.runActive && !this.finished,
+    runPass: () => this.runReconcileStorePass(),
+    onCompletedCleanly: () => this.requestQuiescenceCheck(),
+  })
 
   constructor(options: SwarmOrchestratorOptions) {
     this.options = options
@@ -366,6 +371,7 @@ export class SwarmOrchestrator {
     this.runActive = true
     this.bootstrapping = false
     this.quiescenceQueued = false
+    this.reconcileCoalescer.reset()
     this.resolveRunLoop = null
     this.finishOutcome = null
     this.finishStopReason = ''
@@ -778,11 +784,15 @@ export class SwarmOrchestrator {
     return Promise.resolve()
   }
 
-  private async reconcileOutOfProcessEvents(): Promise<void> {
-    if (this.runId === null || !this.runActive || this.finished) {
+  private reconcileOutOfProcessEvents(): Promise<void> {
+    return this.reconcileCoalescer.run()
+  }
+
+  private async runReconcileStorePass(): Promise<void> {
+    if (this.runId === null) {
       return
     }
-    this.lastProcessedEventId = await recovery.reconcileStoreEvents({
+    const nextLastId = await recovery.reconcileStoreEvents({
       runId: this.runId,
       store: this.store,
       workspaceManager: this.workspaceManager,
@@ -807,6 +817,9 @@ export class SwarmOrchestrator {
       stopCompleted: (agentIds, reason) => this.stopCompletedAgents(agentIds, reason),
       onCompletedSelfAgent: (agentId, reason) => this.clearCompletedAgentState(agentId, reason),
     })
+    if (nextLastId > this.lastProcessedEventId) {
+      this.lastProcessedEventId = nextLastId
+    }
   }
 
   private async checkAndHandleRunCaps(): Promise<boolean> {
@@ -850,7 +863,10 @@ export class SwarmOrchestrator {
       return
     }
     try {
-      await this.reconcileOutOfProcessEvents().catch(() => {})
+      let reconciledCleanly = true
+      await this.reconcileOutOfProcessEvents().catch(() => {
+        reconciledCleanly = false
+      })
       if (!this.runActive || this.finished || !this.store.isOpen) {
         return
       }
@@ -864,7 +880,9 @@ export class SwarmOrchestrator {
       for (const stall of sweep.stalls) {
         await this.handleWatchdogStall(stall)
       }
-      this.requestQuiescenceCheck()
+      if (reconciledCleanly) {
+        this.requestQuiescenceCheck()
+      }
     } catch {
       if (!this.store.isOpen) {
         this.stopWatchdogTimer()
@@ -879,7 +897,9 @@ export class SwarmOrchestrator {
     this.quiescenceQueued = true
     queueMicrotask(() => {
       this.quiescenceQueued = false
-      void this.checkQuiescence()
+      void this.checkQuiescence().catch(() => {
+        // Transient store errors during quiescence checks back off to the watchdog timer.
+      })
     })
   }
 
@@ -894,6 +914,7 @@ export class SwarmOrchestrator {
     }
     if (
       this.bootstrapping ||
+      this.reconcileCoalescer.isInFlight ||
       this.semaphore.activeCount > 0 ||
       this.semaphore.queuedCount > 0 ||
       this.scheduledAgents.size > 0 ||
@@ -901,6 +922,14 @@ export class SwarmOrchestrator {
       this.evaluator.inFlightCount > 0 ||
       this.activeExpansions.size > 0
     ) {
+      return
+    }
+
+    const unreconciledEvents = this.store.listEvents(runId, {
+      afterId: this.lastProcessedEventId,
+    })
+    if (unreconciledEvents.some((event) => !this.handledEventIds.has(event.id))) {
+      void this.reconcileOutOfProcessEvents().catch(() => {})
       return
     }
 
@@ -1014,7 +1043,11 @@ export class SwarmOrchestrator {
     this.semaphore.cancelAllQueued(reason)
     await this.runner.stopAll('SIGTERM').catch(() => {})
     await this.evaluator.waitForAll().catch(() => {})
-    await Promise.allSettled([...this.activeTasks, ...this.activeExpansions])
+    await Promise.allSettled([
+      ...this.activeTasks,
+      ...this.activeExpansions,
+      this.reconcileCoalescer.waitForIdle(),
+    ])
     await this.mcpServer?.close().catch(() => {})
   }
 
