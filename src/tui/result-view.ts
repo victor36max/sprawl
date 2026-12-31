@@ -8,6 +8,7 @@ import {
 import type { ExposureTheme, ZoneToken } from './theme'
 import {
   canFollowUpRun,
+  canReturnToLauncher,
   type CompletionSummaryView,
   type ExposureState,
   PROSE_MAX_MEASURE,
@@ -425,31 +426,47 @@ export class ResultFooterStripComponent implements Component {
     const sep = theme.style(' · ', 'Z6')
 
     const candidates: string[] = []
+    const showLauncher = canReturnToLauncher(state)
+    const launcherPart = `${theme.hotkey('n', true)} ${theme.style('Launcher', 'Z10', undefined, { bold: true })}`
+    const browseFull = `${theme.style('[1-4]', 'Z10', undefined, { bold: true })} ${theme.style('Browse channels/stream', 'Z8')}`
+    const browseCompact = `${theme.style('[1-4]', 'Z10', undefined, { bold: true })} ${theme.style('Channels', 'Z8')}`
+    const browseTiny = `${theme.style('[0-4]', 'Z10', undefined, { bold: true })} ${theme.style('Panes', 'Z8')}`
+    const exitPart = `${theme.style('[q]', 'Z10', undefined, { bold: true })} ${theme.style('Exit', 'Z8')}`
+
     if (state.readOnly === true) {
       candidates.push(
-        ` ${theme.style('READ-ONLY', 'Z7')}${sep}${theme.style('[1-4]', 'Z10', undefined, { bold: true })} ${theme.style('Browse channels/stream', 'Z8')}${sep}${theme.style('[q/Esc]', 'Z10', undefined, { bold: true })} ${theme.style('Back', 'Z8')} `,
-        ` ${theme.style('READ-ONLY', 'Z7')}${sep}${theme.style('[1-4]', 'Z10', undefined, { bold: true })} ${theme.style('Channels', 'Z8')}${sep}${theme.style('[q]', 'Z10', undefined, { bold: true })} ${theme.style('Back', 'Z8')} `,
-        ` ${theme.style('[0-4]', 'Z10', undefined, { bold: true })} ${theme.style('Panes', 'Z8')}${sep}${theme.style('[q]', 'Z10', undefined, { bold: true })} ${theme.style('Back', 'Z8')} `,
+        ` ${theme.style('READ-ONLY', 'Z7')}${sep}${browseFull}${sep}${theme.style('[q/Esc]', 'Z10', undefined, { bold: true })} ${theme.style('Back', 'Z8')} `,
+        ` ${theme.style('READ-ONLY', 'Z7')}${sep}${browseCompact}${sep}${theme.style('[q]', 'Z10', undefined, { bold: true })} ${theme.style('Back', 'Z8')} `,
+        ` ${browseTiny}${sep}${theme.style('[q]', 'Z10', undefined, { bold: true })} ${theme.style('Back', 'Z8')} `,
       )
     } else if (canFollowUpRun(state)) {
       const followFull = `${theme.hotkey('f', true)} ${theme.style('Ask a0 a follow-up', 'Z10', undefined, { bold: true })}`
       const followCompact = `${theme.hotkey('f', true)} ${theme.style('Follow up a0', 'Z10', undefined, { bold: true })}`
       const followTiny = `${theme.hotkey('f', true)} ${theme.style('Follow up', 'Z10', undefined, { bold: true })}`
-      const browseFull = `${theme.style('[1-4]', 'Z10', undefined, { bold: true })} ${theme.style('Browse channels/stream', 'Z8')}`
-      const browseCompact = `${theme.style('[1-4]', 'Z10', undefined, { bold: true })} ${theme.style('Channels', 'Z8')}`
-      const browseTiny = `${theme.style('[0-4]', 'Z10', undefined, { bold: true })} ${theme.style('Panes', 'Z8')}`
-      const exitPart = `${theme.style('[q]', 'Z10', undefined, { bold: true })} ${theme.style('Exit', 'Z8')}`
+      if (showLauncher) {
+        candidates.push(
+          ` ${followFull}${sep}${launcherPart}${sep}${browseFull}${sep}${exitPart} `,
+          ` ${followCompact}${sep}${launcherPart}${sep}${browseCompact}${sep}${exitPart} `,
+          ` ${followTiny}${sep}${launcherPart}${sep}${browseTiny}${sep}${exitPart} `,
+          ` ${followTiny}${sep}${launcherPart}${sep}${exitPart} `,
+          ` ${followTiny}${sep}${exitPart} `,
+        )
+      } else {
+        candidates.push(
+          ` ${followFull}${sep}${browseFull}${sep}${exitPart} `,
+          ` ${followCompact}${sep}${browseCompact}${sep}${exitPart} `,
+          ` ${followTiny}${sep}${browseTiny}${sep}${exitPart} `,
+          ` ${followTiny}${sep}${exitPart} `,
+        )
+      }
+    } else if (showLauncher) {
       candidates.push(
-        ` ${followFull}${sep}${browseFull}${sep}${exitPart} `,
-        ` ${followCompact}${sep}${browseCompact}${sep}${exitPart} `,
-        ` ${followTiny}${sep}${browseTiny}${sep}${exitPart} `,
-        ` ${followTiny}${sep}${exitPart} `,
+        ` ${launcherPart}${sep}${browseFull}${sep}${exitPart} `,
+        ` ${launcherPart}${sep}${browseTiny}${sep}${exitPart} `,
+        ` ${launcherPart}${sep}${exitPart} `,
       )
     } else {
-      candidates.push(
-        ` ${theme.style('[1-4]', 'Z10', undefined, { bold: true })} ${theme.style('Browse channels/stream', 'Z8')}${sep}${theme.style('[q]', 'Z10', undefined, { bold: true })} ${theme.style('Exit', 'Z8')} `,
-        ` ${theme.style('[0-4]', 'Z10', undefined, { bold: true })} ${theme.style('Panes', 'Z8')}${sep}${theme.style('[q]', 'Z10', undefined, { bold: true })} ${theme.style('Exit', 'Z8')} `,
-      )
+      candidates.push(` ${browseFull}${sep}${exitPart} `, ` ${browseTiny}${sep}${exitPart} `)
     }
 
     let chosen = candidates[candidates.length - 1] ?? ''

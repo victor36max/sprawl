@@ -1772,6 +1772,148 @@ describe('TuiOrchestratorBridge', () => {
     bridge.stop(false)
   })
 
+  it('routes post-completion [n] Launcher and mid-run [n]+[y] pause confirmation through TuiOrchestratorBridge', async () => {
+    const store = createStore()
+    const created = store.createRun({
+      id: 'run-bridge-launcher',
+      prompt: 'Test return to launcher via bridge',
+      mode: 'non-repo',
+      rootPath: '/tmp/bridge-launcher',
+      branchFactor: 1,
+      maxDepth: 1,
+      maxAgents: 4,
+      maxConcurrent: 2,
+    })
+    const a0 = store.createAgent({
+      id: 'a0',
+      runId: created.run.id,
+      depth: 0,
+      hypothesis: 'Lead',
+      angle: 'Coord',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'running',
+      workspacePath: '/tmp/bridge-launcher/a0',
+      scopedChannelId: created.channels.rootScoped.id,
+    })
+
+    const pauseFn = vi.fn(async (_reason?: string) => {})
+    const cancelFn = vi.fn(async (_reason?: string) => {})
+    const orchestrator: TuiBridgeOptions['orchestrator'] = {
+      onEvent: () => () => {},
+      getRunId: () => created.run.id,
+      getPendingHumanGate: () => null,
+      getSnapshot: () => ({
+        run: store.getRun(created.run.id)!,
+        agents: store.listAgents(created.run.id),
+        activeSlots: 1,
+        maxConcurrent: 2,
+        queuedCount: 0,
+        totalAgents: 1,
+        maxAgents: 4,
+        maxDepthReached: 0,
+        maxDepth: 1,
+        totalTokensIn: 0,
+        totalTokensOut: 0,
+        totalCostUsd: 0,
+        elapsedMs: 1_000,
+        pendingHumanGate: null,
+        bestProposal: null,
+        mcpBaseUrl: null,
+      }),
+      steer: vi.fn(async () => {
+        throw new Error('unused')
+      }),
+      pruneBranch: vi.fn(async () => []),
+      expandAgent: vi.fn(async () => ({
+        parent: a0,
+        scopedChannel: created.channels.rootScoped,
+        children: [],
+        remainingAgentBudget: 3,
+      })),
+      acceptHumanGate: vi.fn(async () => {}),
+      steerHumanGate: vi.fn(async () => {}),
+      expandHumanGate: vi.fn(async () => ({
+        parent: a0,
+        scopedChannel: created.channels.rootScoped,
+        children: [],
+        remainingAgentBudget: 3,
+      })),
+      acceptCurrentBest: vi.fn(async () => {}),
+      pause: pauseFn,
+      cancel: cancelFn,
+    }
+
+    // 1. Mid-run: n -> Esc does NOT pause; n -> y pauses via orchestrator.pause and sets navigationAction = 'launcher'
+    const liveTerm = new VirtualTerminal({ columns: 120, rows: 28 })
+    const liveBridge = new TuiOrchestratorBridge({
+      store,
+      orchestrator,
+      initialRunId: created.run.id,
+      terminal: liveTerm,
+      canReturnToLauncher: true,
+      themeOptions: { color: 'none' },
+      writeOutput: () => {},
+      tickIntervalMs: 0,
+    })
+    liveBridge.start()
+    expect(liveBridge.app.getState().canReturnToLauncher).toBe(true)
+
+    liveTerm.sendInput('n')
+    expect(liveBridge.app.isReturnConfirmOpen()).toBe(true)
+    liveTerm.sendInput('\u001b')
+    expect(liveBridge.app.isReturnConfirmOpen()).toBe(false)
+    expect(pauseFn).not.toHaveBeenCalled()
+    expect(liveBridge.getNavigationAction()).toBeNull()
+
+    liveTerm.sendInput('n')
+    liveTerm.sendInput('y')
+    await Promise.resolve()
+    expect(pauseFn).toHaveBeenCalledWith('Paused by user to return to Launcher')
+    expect(cancelFn).not.toHaveBeenCalled()
+    expect(liveBridge.getNavigationAction()).toBe('launcher')
+    liveBridge.stop(false)
+
+    // 2. Post-completion: n resolves waitForPostCompletionAction with { kind: 'launcher' } without calling pause
+    pauseFn.mockClear()
+    store.updateRunStatus(created.run.id, 'completed')
+    const postTerm = new VirtualTerminal({ columns: 120, rows: 28 })
+    const postBridge = new TuiOrchestratorBridge({
+      store,
+      orchestrator,
+      initialRunId: created.run.id,
+      terminal: postTerm,
+      canReturnToLauncher: true,
+      themeOptions: { color: 'none' },
+      writeOutput: () => {},
+      tickIntervalMs: 0,
+    })
+    postBridge.start()
+    postBridge.enterPostCompletion({
+      run: store.getRun(created.run.id)!,
+      outcome: 'solved',
+      winnerProposal: null,
+      winnerAgent: a0,
+      promotion: null,
+      reportPath: null,
+      stopReason: 'Solved cleanly',
+      durationMs: 1_000,
+    })
+
+    const actionPromise = postBridge.waitForPostCompletionAction()
+    postTerm.sendInput('n')
+    const action = await actionPromise
+    expect(action).toEqual({ kind: 'launcher' })
+    expect(postBridge.getNavigationAction()).toBe('launcher')
+    expect(pauseFn).not.toHaveBeenCalled()
+
+    // beginFollowUp resets navigationAction cleanly
+    store.updateRunStatus(created.run.id, 'running')
+    postBridge.beginFollowUp()
+    expect(postBridge.getNavigationAction()).toBeNull()
+    postBridge.stop(false)
+  })
+
   it('clears stale stalledAgents entries and urgency banners when workers transition to completed or pruned', () => {
     const store = createStore()
     const created = store.createRun({

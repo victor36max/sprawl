@@ -172,6 +172,7 @@ export interface ExposureState {
   readonly completion?: CompletionSummaryView | null
   readonly settings?: LiveSettingsState
   readonly readOnly?: boolean
+  readonly canReturnToLauncher?: boolean
 }
 
 export type SteerTarget =
@@ -201,6 +202,7 @@ export interface ExposureActions {
     },
   ) => string | void | Promise<string | void>
   readonly onPauseOrQuit?: (reason: 'user_quit' | 'sigint') => void | Promise<void>
+  readonly onReturnToLauncher?: () => void | Promise<void>
 }
 
 export interface FlattenedTreeRow {
@@ -403,6 +405,13 @@ export function canFollowUpRun(state: ExposureState): boolean {
     return false
   }
   return isTerminalRunStatus(state.status)
+}
+
+export function canReturnToLauncher(state: ExposureState): boolean {
+  if (state.readOnly === true) {
+    return false
+  }
+  return state.canReturnToLauncher === true
 }
 
 export function canPruneAgent(state: ExposureState, agent: AgentNodeView | undefined): boolean {

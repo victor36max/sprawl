@@ -86,6 +86,8 @@ export {
   type PruneConfirmCallbacks,
   PruneConfirmBarComponent,
   type PruneConfirmState,
+  type ReturnToLauncherConfirmCallbacks,
+  ReturnToLauncherConfirmBarComponent,
   type SteerDockCallbacks,
   SteerDockComponent,
 } from './prompts'
@@ -130,6 +132,7 @@ export {
   canFollowUpRun,
   canOpenGate,
   canPruneAgent,
+  canReturnToLauncher,
   canSteerRun,
   type ChannelMessageView,
   type CompletionSummaryView,

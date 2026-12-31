@@ -67,8 +67,11 @@ export function readPersistedOptionalCap(
 const MAX_STREAM_ENTRIES = 500
 const DEFAULT_TICK_INTERVAL_MS = 1_000
 
+export type TuiNavigationAction = 'launcher' | 'quit'
+
 export type PostCompletionAction =
   | { readonly kind: 'follow-up'; readonly message: string }
+  | { readonly kind: 'launcher' }
   | { readonly kind: 'quit'; readonly reason: 'user_quit' | 'sigint' }
 
 export interface TuiBridgeOptions {
@@ -99,6 +102,7 @@ export interface TuiBridgeOptions {
   readonly initialDetectedAppearance?: ExposureAppearance
   readonly writeOutput?: (text: string) => void
   readonly logDirectory?: string
+  readonly canReturnToLauncher?: boolean
   readonly nowMs?: () => number
   readonly tickIntervalMs?: number
   readonly onActionError?: (action: string, error: unknown) => void
@@ -176,6 +180,7 @@ export class TuiOrchestratorBridge {
   private readonly homeDir: string | undefined
   private readonly nowMs: () => number
   private readonly tickIntervalMs: number
+  private readonly canReturnToLauncher: boolean
   private readonly onActionError: ((action: string, error: unknown) => void) | undefined
 
   private runId: string
@@ -190,6 +195,7 @@ export class TuiOrchestratorBridge {
   private guardrailMaxCostOverride: number | null | undefined = undefined
   private streamSeq = 0
   private quitReason: 'user_quit' | 'sigint' | null = null
+  private navigationAction: TuiNavigationAction | null = null
   private postCompletionActive = false
   private pendingPostCompletionAction: PostCompletionAction | null = null
   private resolvePostCompletion: ((action: PostCompletionAction) => void) | null = null
@@ -205,6 +211,7 @@ export class TuiOrchestratorBridge {
     this.runId = options.initialRunId
     this.nowMs = options.nowMs ?? (() => Date.now())
     this.tickIntervalMs = options.tickIntervalMs ?? DEFAULT_TICK_INTERVAL_MS
+    this.canReturnToLauncher = options.canReturnToLauncher === true
     this.onActionError = options.onActionError
     this.startedAtMs = this.nowMs()
 
@@ -352,6 +359,7 @@ export class TuiOrchestratorBridge {
           return saved.path
         },
         onPauseOrQuit: async (reason) => {
+          this.navigationAction = 'quit'
           if (this.postCompletionActive) {
             this.quitReason = reason
             this.dispatchPostCompletionAction({ kind: 'quit', reason })
@@ -377,12 +385,28 @@ export class TuiOrchestratorBridge {
             this.reportActionError('pauseOrQuit', error)
           }
         },
+        onReturnToLauncher: async () => {
+          this.navigationAction = 'launcher'
+          if (this.postCompletionActive) {
+            this.dispatchPostCompletionAction({ kind: 'launcher' })
+            return
+          }
+          try {
+            await this.orchestrator.pause('Paused by user to return to Launcher')
+          } catch (error) {
+            this.reportActionError('returnToLauncher', error)
+          }
+        },
       },
     })
   }
 
   getQuitReason(): 'user_quit' | 'sigint' | null {
     return this.quitReason
+  }
+
+  getNavigationAction(): TuiNavigationAction | null {
+    return this.navigationAction
   }
 
   isPostCompletionActive(): boolean {
@@ -487,6 +511,7 @@ export class TuiOrchestratorBridge {
     this.pendingPostCompletionAction = null
     this.resolvePostCompletion = null
     this.quitReason = null
+    this.navigationAction = null
     this.completion = null
     this.capsReached = false
     this.stalledAgents.clear()
@@ -775,6 +800,7 @@ export class TuiOrchestratorBridge {
         deadEnds: [],
         streamEntries: [...this.streamEntries],
         completion: this.completion,
+        ...(this.canReturnToLauncher ? { canReturnToLauncher: true } : {}),
       }
     }
 
@@ -978,6 +1004,7 @@ export class TuiOrchestratorBridge {
       pendingGate,
       completion: this.completion,
       settings,
+      ...(this.canReturnToLauncher ? { canReturnToLauncher: true } : {}),
     }
   }
 

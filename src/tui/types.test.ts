@@ -7,6 +7,7 @@ import {
   canExpandAgent,
   canOpenGate,
   canPruneAgent,
+  canReturnToLauncher,
   canSteerRun,
   type ExposureState,
   formatCompletionBanner,
@@ -308,7 +309,15 @@ describe('types helpers', () => {
       expect(canExpandAgent(readOnlyState, leadingAgent)).toBe(false)
       expect(canOpenGate(readOnlyState)).toBe(false)
       expect(canAcceptBest(readOnlyState)).toBe(false)
+      expect(canReturnToLauncher({ ...readOnlyState, canReturnToLauncher: true })).toBe(false)
     }
+
+    expect(canReturnToLauncher(makeBaseState())).toBe(false)
+    expect(canReturnToLauncher(makeBaseState({ canReturnToLauncher: false }))).toBe(false)
+    expect(canReturnToLauncher(makeBaseState({ canReturnToLauncher: true }))).toBe(true)
+    expect(
+      canReturnToLauncher(makeBaseState({ status: 'completed', canReturnToLauncher: true })),
+    ).toBe(true)
   })
 
   it('formats completion banners for completed, paused, failed, and cancelled runs', () => {
