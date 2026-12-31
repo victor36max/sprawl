@@ -1,5 +1,4 @@
 import { normalizeTextForSimilarity } from '@/mcp/diversity'
-import { isLeadCoordinatorAgent } from '@/orchestrator/prompts'
 import { countWakeEligibleUnreadMessages } from '@/orchestrator/router'
 import {
   DEFAULT_LEAD_FRAMING_TURN_BUDGET,
@@ -10,6 +9,7 @@ import {
   type WatchdogConfig,
 } from '@/orchestrator/types'
 import {
+  isLeadCoordinatorAgent,
   TERMINAL_AGENT_STATUSES,
   type AgentRecord,
   type ProposalRecord,
@@ -56,9 +56,15 @@ export interface WatchdogSweepResult {
   readonly stalls: readonly WatchdogStallDecision[]
 }
 
+export interface LeadFramingNudgeDecision {
+  readonly turnsUsed: number
+  readonly budget: number
+}
+
 interface AgentProgressTracker {
   turnsSinceProgress: number
   totalTurns: number
+  leadFramingNudgesSent: number
   lastProgressMs: number
   lastActivityMs: number
   stallReported: boolean
@@ -138,20 +144,31 @@ export class SwarmWatchdog {
     }
   }
 
-  getLeadFramingTurnBudget(): number {
-    return this.leadFramingTurnBudget
-  }
-
-  hasStallReported(agentId: string): boolean {
-    return this.trackers.get(agentId)?.stallReported ?? false
-  }
-
   isUnexpandedLeadCoordinator(agent: AgentRecord): boolean {
     return isLeadCoordinatorAgent(agent) && this.store.getAgentChildren(agent.id).length === 0
   }
 
-  hasOpenProposalForAgent(run: RunRecord, agentId: string): boolean {
-    return this.hasOpenProposal(run, agentId)
+  /**
+   * Evaluates whether a sleeping unexpanded root coordinator `a0` is eligible for a
+   * `lead_framing_nudge` wake instead of being treated as stalled/exhausted. Records the
+   * nudge attempt when returning a decision so broken 0-turn clean-exit drivers cannot loop.
+   */
+  consumeLeadFramingNudge(agentId: string): LeadFramingNudgeDecision | null {
+    const run = this.store.getRun(this.runId)
+    const agent = this.store.getAgent(agentId)
+    if (run === null || agent === null || agent.role !== 'worker' || agent.status !== 'sleeping') {
+      return null
+    }
+    const tracker = this.getOrCreateTracker(agent.id)
+    if (!this.canDeferForLeadFramingNudge(run, agent, tracker)) {
+      return null
+    }
+    const { framingTurns } = this.getLeadFramingProgress(agent, tracker)
+    tracker.leadFramingNudgesSent += 1
+    return {
+      turnsUsed: framingTurns,
+      budget: this.leadFramingTurnBudget,
+    }
   }
 
   getTurnBudgetForDepth(depth: number): number {
@@ -177,6 +194,7 @@ export class SwarmWatchdog {
       tracker = {
         turnsSinceProgress: 0,
         totalTurns: 0,
+        leadFramingNudgesSent: 0,
         lastProgressMs: now,
         lastActivityMs: now,
         stallReported: false,
@@ -363,6 +381,12 @@ export class SwarmWatchdog {
     if (tracker.stallReported) {
       return null
     }
+    // An unexpanded lead coordinator that completed at least one framing turn but still
+    // has framing turn budget left defers to the quiescence `lead_framing_nudge` rather
+    // than immediately auto-expanding on turn 1 (e.g., on one-shot/clean-exiting drivers).
+    if (this.canDeferForLeadFramingNudge(run, agent, tracker)) {
+      return null
+    }
     tracker.stallReported = true
 
     return this.resolveStallAction(
@@ -472,6 +496,31 @@ export class SwarmWatchdog {
     }
 
     return { capViolation: null, stalls }
+  }
+
+  private getLeadFramingProgress(
+    agent: AgentRecord,
+    tracker: AgentProgressTracker,
+  ): { readonly framingTurns: number; readonly attemptsUsed: number } {
+    const framingTurns = Math.max(tracker.totalTurns, agent.turnCount)
+    const attemptsUsed =
+      framingTurns > 0 ? Math.max(framingTurns, 1 + tracker.leadFramingNudgesSent) : 0
+    return { framingTurns, attemptsUsed }
+  }
+
+  private canDeferForLeadFramingNudge(
+    run: RunRecord,
+    agent: AgentRecord,
+    tracker: AgentProgressTracker,
+  ): boolean {
+    if (!this.isUnexpandedLeadCoordinator(agent) || tracker.stallReported) {
+      return false
+    }
+    if (this.hasOpenProposal(run, agent.id)) {
+      return false
+    }
+    const { framingTurns, attemptsUsed } = this.getLeadFramingProgress(agent, tracker)
+    return framingTurns > 0 && attemptsUsed < this.leadFramingTurnBudget
   }
 
   private hasActiveChildren(agentId: string): boolean {

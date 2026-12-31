@@ -32,6 +32,7 @@ import {
 import { assertSafePathSegment, type SprawlStore } from '@/store/index'
 import {
   DEFAULT_CHANNEL_NAMES,
+  isLeadCoordinatorAgent,
   StoreError,
   StoreNotFoundError,
   StoreValidationError,
@@ -565,7 +566,7 @@ export class SprawlToolService {
 
           let scopedChannel = this.findOwnedChildrenChannel(run.id, freshParent.id)
           if (scopedChannel === null) {
-            if (freshParent.id === 'a0') {
+            if (isLeadCoordinatorAgent(freshParent)) {
               const rootChannel = this.store.getChannelByName(
                 run.id,
                 DEFAULT_CHANNEL_NAMES.rootScoped,

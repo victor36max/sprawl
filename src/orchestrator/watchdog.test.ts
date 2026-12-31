@@ -1054,4 +1054,72 @@ describe('SwarmWatchdog', () => {
     expect(wd.recordTurnCompleted(lead.id)).toBeNull()
     expect(wd.recordTurnCompleted(lead.id)).toBeNull()
   })
+
+  it('defers clean-exiting unexpanded a0 to lead_framing_nudge while preventing 0-turn or repeated clean-exit loops', () => {
+    const store = createTestStore()
+    const { run, channels } = store.createRun({
+      id: 'run-wd-a0-clean-exit',
+      prompt: 'Clean-exiting a0 framing budget test',
+      mode: 'non-repo',
+      rootPath: '/tmp/wd-a0-clean',
+      branchFactor: 3,
+      maxDepth: 2,
+      maxAgents: 6,
+      maxConcurrent: 3,
+    })
+
+    const lead = store.createAgent({
+      id: 'a0',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Frame the problem space and fan out bespoke specialist hypotheses',
+      angle: 'Root framing coordinator',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'running',
+      workspacePath: '/tmp/a0',
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    // 1. Broken driver exits cleanly with 0 turns -> must NOT defer or nudge (avoids infinite loop)
+    const wdZero = new SwarmWatchdog({
+      store,
+      runId: run.id,
+      startedAtMs: 1_000,
+      nowMs: () => 1_000,
+      config: { defaultTurnBudget: 8, leadFramingTurnBudget: 2 },
+    })
+    wdZero.registerAgent(lead.id)
+    store.transitionAgentStatus(lead.id, 'sleeping')
+    expect(wdZero.consumeLeadFramingNudge(lead.id)).toBeNull()
+    const zeroTurnStall = wdZero.evaluateCleanExit(lead.id)
+    expect(zeroTurnStall).not.toBeNull()
+    expect(zeroTurnStall?.reason).toBe('clean_exit_unresolved')
+    expect(zeroTurnStall?.action).toBe('auto_expand')
+
+    // 2. Clean-exiting driver finishes Turn 1 (0 < framingTurns < 2):
+    //    evaluateCleanExit defers (returns null), then consumeLeadFramingNudge issues turn-2 nudge.
+    //    If Turn 2 then exits cleanly without turn_complete, evaluateCleanExit stops deferring.
+    const wd = new SwarmWatchdog({
+      store,
+      runId: run.id,
+      startedAtMs: 1_000,
+      nowMs: () => 1_000,
+      config: { defaultTurnBudget: 8, leadFramingTurnBudget: 2 },
+    })
+    wd.registerAgent(lead.id)
+    store.transitionAgentStatus(lead.id, 'running')
+    store.recordAgentUsage(lead.id, { turns: 1 })
+    expect(wd.recordTurnCompleted(lead.id)).toBeNull()
+    store.transitionAgentStatus(lead.id, 'sleeping')
+
+    expect(wd.evaluateCleanExit(lead.id)).toBeNull()
+    expect(wd.consumeLeadFramingNudge(lead.id)).toEqual({ turnsUsed: 1, budget: 2 })
+    // Second nudge attempt without a completed turn is rejected, and clean exit now stalls -> auto_expand
+    expect(wd.consumeLeadFramingNudge(lead.id)).toBeNull()
+    const postNudgeCleanStall = wd.evaluateCleanExit(lead.id)
+    expect(postNudgeCleanStall).not.toBeNull()
+    expect(postNudgeCleanStall?.reason).toBe('clean_exit_unresolved')
+    expect(postNudgeCleanStall?.action).toBe('auto_expand')
+  })
 })

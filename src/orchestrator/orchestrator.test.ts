@@ -4019,4 +4019,105 @@ describe('SwarmOrchestrator stateful lifecycle tests', () => {
     expect(workers.every((w) => w.depth === 0 && w.parentId === null)).toBe(true)
     expect(harness.getActiveHandleIds()).toEqual([])
   })
+
+  it('defers clean-exiting one-shot a0 on turn 1 to lead_framing_nudge before auto-expanding on turn 2', async () => {
+    const rootDir = makeTempDir('sprawl-orch-a0-clean-exit-')
+    const store = SprawlStore.open(':memory:')
+    openStores.push(store)
+
+    const detection = await detectWorkspace(rootDir)
+    const wm = createWorkspaceManager({
+      runId: 'orch-a0-clean-exit',
+      detection,
+      runDir: join(rootDir, '.sprawl', 'runs', 'orch-a0-clean-exit'),
+    })
+
+    const stallEvents: Array<{ agentId: string; reason: string; action: string }> = []
+    let a0Launches = 0
+    let a0LaunchesAtStall: number | null = null
+    let a0NudgeCount = 0
+
+    const harness = createScriptedDrivers({
+      scripts: (agentId, options) => {
+        if (agentId === 'a0') {
+          return {
+            async onStart(ctx) {
+              a0Launches += 1
+              if (options.initialPrompt.includes('Framing guardrail reminder')) {
+                a0NudgeCount += 1
+              }
+              // One-shot clean-exiting driver: emits turn_complete AND immediately exits 0
+              ctx.queue.push({ type: 'text', text: `One-shot framing pass ${String(a0Launches)}` })
+              ctx.queue.push({ type: 'turn_complete' })
+              ctx.queue.push({ type: 'exit', exitCode: 0 })
+              ctx.queue.close()
+            },
+          }
+        }
+        if (agentId === 'a1') {
+          return {
+            async onStart(ctx) {
+              await ctx.mcp('propose_solution', {
+                summary: 'Solved by watchdog-expanded child a1 after 2-turn clean-exit framing',
+              })
+              ctx.queue.push({ type: 'turn_complete' })
+              ctx.queue.push({ type: 'exit', exitCode: 0 })
+              ctx.queue.close()
+            },
+          }
+        }
+        return {
+          async onStart(ctx) {
+            ctx.queue.push({ type: 'turn_complete' })
+            ctx.queue.push({ type: 'exit', exitCode: 0 })
+            ctx.queue.close()
+          },
+        }
+      },
+    })
+
+    const orch = trackOrchestrator(
+      createSwarmOrchestrator({
+        store,
+        workspaceManager: wm,
+        drivers: harness.drivers,
+        config: makeConfig({
+          branchFactor: 3,
+          leadFraming: true,
+          maxDepth: 2,
+          maxAgents: 5,
+          maxConcurrent: 3,
+          verify: 'node -e "process.exit(0)"',
+          verifyMode: 'pass-fail',
+          headless: true,
+        }),
+        prompt: 'One-shot clean-exit framing budget test',
+        runId: 'orch-a0-clean-exit',
+        watchdog: { intervalMs: 30, defaultTurnBudget: 8, leadFramingTurnBudget: 2 },
+        onEvent: (ev) => {
+          if (ev.type === 'watchdog_stall_detected') {
+            if (ev.agentId === 'a0' && a0LaunchesAtStall === null) {
+              a0LaunchesAtStall = a0Launches
+            }
+            stallEvents.push({ agentId: ev.agentId, reason: ev.reason, action: ev.action })
+          }
+        },
+      }),
+    )
+
+    const result = await orch.start()
+
+    expect(result.outcome).toBe('solved')
+    expect(result.winnerAgent?.id).toBe('a1')
+    // Turn 1 clean exit deferred to a single lead_framing_nudge; auto-expand fired only after Turn 2
+    expect(a0NudgeCount).toBe(1)
+    expect(a0LaunchesAtStall).toBe(2)
+    expect(stallEvents).toContainEqual({
+      agentId: 'a0',
+      reason: 'turn_budget_exceeded',
+      action: 'auto_expand',
+    })
+    expect(store.getAgentChildren('a0').map((c) => c.id)).toEqual(['a1', 'a2', 'a3'])
+    expect(harness.getActiveHandleIds()).toEqual([])
+  })
 })

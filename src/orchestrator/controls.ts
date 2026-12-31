@@ -9,7 +9,6 @@ import {
   formatLeadFramingNudgePrompt,
   formatParentChildCompletionAlert,
   formatParentStallAlert,
-  LEAD_COORDINATOR_AGENT_ID,
 } from '@/orchestrator/prompts'
 import type { MessageRouter } from '@/orchestrator/router'
 import type { ConcurrencySemaphore } from '@/orchestrator/semaphore'
@@ -27,6 +26,7 @@ import {
 import type { SwarmWatchdog, WatchdogStallDecision } from '@/orchestrator/watchdog'
 import {
   DEFAULT_CHANNEL_NAMES,
+  isLeadCoordinatorAgent,
   TERMINAL_AGENT_STATUSES,
   nowIso,
   type AgentRecord,
@@ -111,7 +111,7 @@ export function allocateChildAgentId(
   index: number,
 ): string {
   let seq = index + 1
-  const isLeadRoot = parent.id === LEAD_COORDINATOR_AGENT_ID
+  const isLeadRoot = isLeadCoordinatorAgent(parent)
   for (;;) {
     const candidate = isLeadRoot ? `a${String(seq)}` : `${parent.id}.${String(seq)}`
     if (candidate.length <= 100 && store.getAgent(candidate) === null) {
@@ -1027,23 +1027,17 @@ export async function evaluateSwarmQuiescence(params: {
 
   const run = store.getRun(runId)
   if (run !== null) {
-    const framingBudget = watchdog.getLeadFramingTurnBudget()
     for (const agent of nonTerminal) {
-      if (
-        agent.status === 'sleeping' &&
-        watchdog.isUnexpandedLeadCoordinator(agent) &&
-        !watchdog.hasStallReported(agent.id) &&
-        !watchdog.hasOpenProposalForAgent(run, agent.id) &&
-        agent.turnCount < framingBudget
-      ) {
+      const nudge = watchdog.consumeLeadFramingNudge(agent.id)
+      if (nudge !== null) {
         const remainingBudget = Math.max(0, run.maxAgents - store.countAgents(run.id))
         router.enqueueDirectPrompt(
           agent.id,
           formatLeadFramingNudgePrompt({
             maxBranch: run.branchFactor,
             remainingBudget,
-            turnsUsed: agent.turnCount,
-            budget: framingBudget,
+            turnsUsed: nudge.turnsUsed,
+            budget: nudge.budget,
           }),
           { reason: 'lead_framing_nudge', priority: 14 },
         )

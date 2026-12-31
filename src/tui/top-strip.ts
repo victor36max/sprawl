@@ -216,7 +216,7 @@ export class UrgencyBandComponent implements Component {
       : state.readOnly !== true &&
         !isTerminalStatus &&
         !isCapsReached(state) &&
-        state.totalNodes + state.branchFactor <= state.maxAgents
+        state.totalNodes < state.maxAgents
     const stallHasNoLiveActions = isStallOnly && !canSteer && !canExpand
     const gateHasNoLiveActions = !isStallOnly && (!canOpenGate(state) || isTerminalStatus)
     const isPassiveBand = state.readOnly === true || stallHasNoLiveActions || gateHasNoLiveActions

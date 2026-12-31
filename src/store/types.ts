@@ -44,6 +44,14 @@ export const DEFAULT_CHANNEL_NAMES = {
   rootScoped: '#root',
 } as const
 
+export const LEAD_COORDINATOR_AGENT_ID = 'a0'
+
+export function isLeadCoordinatorAgent(
+  agent: Pick<AgentRecord, 'id' | 'parentId' | 'depth'>,
+): boolean {
+  return agent.id === LEAD_COORDINATOR_AGENT_ID && agent.parentId === null && agent.depth === 0
+}
+
 export const CRITIC_VERDICTS = ['pending', 'approved', 'rejected'] as const
 export type CriticVerdict = (typeof CRITIC_VERDICTS)[number]
 

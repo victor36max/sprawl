@@ -2,7 +2,14 @@ import { isRecord } from '@/adapters/driver'
 import type { HarnessProfile } from '@/config/schema'
 import { validateSpawnDiversity } from '@/mcp/diversity'
 import type { SpawnChildSpec } from '@/mcp/types'
-import type { AgentRecord, ChannelRecord, MessageRecord, RunRecord } from '@/store/types'
+import {
+  isLeadCoordinatorAgent,
+  LEAD_COORDINATOR_AGENT_ID,
+  type AgentRecord,
+  type ChannelRecord,
+  type MessageRecord,
+  type RunRecord,
+} from '@/store/types'
 import type { RootHypothesisSpec, StallReason } from '@/orchestrator/types'
 
 interface DiverseLensTemplate {
@@ -238,17 +245,11 @@ export function buildRootCohortSpecs(
   return specs
 }
 
-export const LEAD_COORDINATOR_AGENT_ID = 'a0'
+export { isLeadCoordinatorAgent, LEAD_COORDINATOR_AGENT_ID }
 export const LEAD_COORDINATOR_HYPOTHESIS =
   'Frame the problem space and fan out bespoke specialist hypotheses'
 export const LEAD_COORDINATOR_ANGLE =
   'Root framing coordinator: inspect workspace, post framing to #root, and spawn tailored tracks'
-
-export function isLeadCoordinatorAgent(
-  agent: Pick<AgentRecord, 'id' | 'parentId' | 'depth'>,
-): boolean {
-  return agent.id === LEAD_COORDINATOR_AGENT_ID && agent.parentId === null && agent.depth === 0
-}
 
 export function buildWorkerSystemPrompt(params: {
   readonly run: RunRecord
@@ -332,6 +333,26 @@ export function buildWorkerSystemPrompt(params: {
   ].join('\n')
 }
 
+function appendRecentBoardHighlights(
+  lines: string[],
+  findings: readonly MessageRecord[],
+  deadEnds: readonly MessageRecord[],
+): void {
+  if (findings.length > 0) {
+    lines.push('', '## Recent `#findings`')
+    for (const msg of findings.slice(-8)) {
+      lines.push(`- [${msg.senderLabel}] ${msg.body.trim()}`)
+    }
+  }
+
+  if (deadEnds.length > 0) {
+    lines.push('', '## Known `#dead-ends` (Avoid Repeating)')
+    for (const msg of deadEnds.slice(-8)) {
+      lines.push(`- [${msg.senderLabel}] ${msg.body.trim()}`)
+    }
+  }
+}
+
 export function buildWorkerInitialPrompt(params: {
   readonly run: RunRecord
   readonly agent: AgentRecord
@@ -351,19 +372,7 @@ export function buildWorkerInitialPrompt(params: {
       run.prompt.trim(),
     ]
 
-    if (findings.length > 0) {
-      leadLines.push('', '## Recent `#findings`')
-      for (const msg of findings.slice(-8)) {
-        leadLines.push(`- [${msg.senderLabel}] ${msg.body.trim()}`)
-      }
-    }
-
-    if (deadEnds.length > 0) {
-      leadLines.push('', '## Known `#dead-ends` (Avoid Repeating)')
-      for (const msg of deadEnds.slice(-8)) {
-        leadLines.push(`- [${msg.senderLabel}] ${msg.body.trim()}`)
-      }
-    }
+    appendRecentBoardHighlights(leadLines, findings, deadEnds)
 
     leadLines.push(
       '',
@@ -402,19 +411,7 @@ export function buildWorkerInitialPrompt(params: {
     )
   }
 
-  if (findings.length > 0) {
-    lines.push('', '## Recent `#findings`')
-    for (const msg of findings.slice(-8)) {
-      lines.push(`- [${msg.senderLabel}] ${msg.body.trim()}`)
-    }
-  }
-
-  if (deadEnds.length > 0) {
-    lines.push('', '## Known `#dead-ends` (Avoid Repeating)')
-    for (const msg of deadEnds.slice(-8)) {
-      lines.push(`- [${msg.senderLabel}] ${msg.body.trim()}`)
-    }
-  }
+  appendRecentBoardHighlights(lines, findings, deadEnds)
 
   lines.push(
     '',

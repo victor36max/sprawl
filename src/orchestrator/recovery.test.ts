@@ -1247,4 +1247,486 @@ describe('orchestrator/recovery', () => {
     expect(piCalled).toBe(0)
     expect(agyCalled).toBe(1)
   })
+
+  it('bootstraps a0 on the first healthy profile and falls back to direct cold-start when caps or rootHypotheses disallow lead framing', async () => {
+    const root = makeTempDir('sprawl-rec-a0-bootstrap-')
+    const detection = await detectWorkspace(root)
+
+    // 1. Healthy-profile selection: agy is unhealthy -> a0 spawns on healthy pi
+    const wmHealthy = createWorkspaceManager({ runId: 'rec-a0-healthy', detection })
+    await wmHealthy.init()
+    const storeHealthy = SprawlStore.open(join(wmHealthy.directories.runDir, 'state.db'))
+    openStores.push(storeHealthy)
+
+    const leadConfig: ResolvedRunConfig = {
+      ...CONFIG,
+      branchFactor: 3,
+      leadFraming: true,
+      maxDepth: 2,
+      maxAgents: 6,
+      maxConcurrent: 3,
+    }
+    const runHealthy = initializeNewRunRecord({
+      store: storeHealthy,
+      workspaceManager: wmHealthy,
+      config: leadConfig,
+      prompt: 'Frame problem and fan out on healthy profile',
+      runId: 'rec-a0-healthy',
+    })
+    const health = ProfileHealthTracker.fromStore(storeHealthy, runHealthy.id)
+    health.recordProviderFailure('agy', { fatal: true, reason: 'HTTP 503 provider outage' })
+
+    const launchedHealthy: Array<{ id: string; resumed: boolean }> = []
+    await bootstrapRootCohort({
+      store: storeHealthy,
+      workspaceManager: wmHealthy,
+      config: leadConfig,
+      run: runHealthy,
+      profileHealth: health,
+      emit: () => {},
+      scheduleLaunch: (id, resumed) => launchedHealthy.push({ id, resumed }),
+    })
+
+    expect(launchedHealthy).toEqual([{ id: 'a0', resumed: false }])
+    const a0 = storeHealthy.getAgent('a0')
+    expect(a0).not.toBeNull()
+    expect(a0?.parentId).toBeNull()
+    expect(a0?.depth).toBe(0)
+    expect(a0?.profileName).toBe('pi')
+    expect(a0?.harness).toBe('pi')
+    const rootChan = storeHealthy.getChannelByName(runHealthy.id, '#root')
+    expect(a0?.scopedChannelId).toBe(rootChan?.id)
+    expect(wmHealthy.getAgentWorkspace('a0')).toBeDefined()
+    expect(
+      storeHealthy
+        .listEvents(runHealthy.id, { kind: 'agent_spawned' })
+        .some((ev) => ev.agentId === 'a0' && ev.payload['leadCoordinator'] === true),
+    ).toBe(true)
+
+    // 2. All profiles unhealthy -> falls back to profiles[0] instead of throwing
+    const wmAllDown = createWorkspaceManager({ runId: 'rec-a0-all-down', detection })
+    await wmAllDown.init()
+    const storeAllDown = SprawlStore.open(join(wmAllDown.directories.runDir, 'state.db'))
+    openStores.push(storeAllDown)
+    const runAllDown = initializeNewRunRecord({
+      store: storeAllDown,
+      workspaceManager: wmAllDown,
+      config: leadConfig,
+      prompt: 'Fallback when all profiles degraded',
+      runId: 'rec-a0-all-down',
+    })
+    const allDownHealth = ProfileHealthTracker.fromStore(storeAllDown, runAllDown.id)
+    allDownHealth.recordProviderFailure('agy', { fatal: true, reason: 'down' })
+    allDownHealth.recordProviderFailure('pi', { fatal: true, reason: 'down' })
+    await bootstrapRootCohort({
+      store: storeAllDown,
+      workspaceManager: wmAllDown,
+      config: leadConfig,
+      run: runAllDown,
+      profileHealth: allDownHealth,
+      emit: () => {},
+      scheduleLaunch: () => {},
+    })
+    expect(storeAllDown.getAgent('a0')?.profileName).toBe('agy')
+
+    // 3. Fallback to direct cold-start when maxDepth < 1, maxAgents < 2, or custom rootHypotheses provided
+    const fallbackCases: Array<{
+      readonly runId: string
+      readonly overrides: Partial<ResolvedRunConfig>
+      readonly rootHypotheses?: ReadonlyArray<{ hypothesis: string; angle: string }>
+      readonly expectedIds: readonly string[]
+    }> = [
+      {
+        runId: 'rec-a0-cap-depth0',
+        overrides: { leadFraming: true, maxDepth: 0, maxAgents: 6, branchFactor: 3 },
+        expectedIds: ['a1', 'a2', 'a3'],
+      },
+      {
+        runId: 'rec-a0-cap-max1',
+        overrides: { leadFraming: true, maxDepth: 2, maxAgents: 1, branchFactor: 3 },
+        expectedIds: ['a1'],
+      },
+      {
+        runId: 'rec-a0-custom-hyps',
+        overrides: { leadFraming: true, maxDepth: 2, maxAgents: 6, branchFactor: 2 },
+        rootHypotheses: [
+          { hypothesis: 'Custom hypothesis alpha', angle: 'Alpha angle' },
+          { hypothesis: 'Custom hypothesis beta', angle: 'Beta angle' },
+        ],
+        expectedIds: ['a1', 'a2'],
+      },
+    ]
+
+    for (const testCase of fallbackCases) {
+      const wmCase = createWorkspaceManager({ runId: testCase.runId, detection })
+      await wmCase.init()
+      const storeCase = SprawlStore.open(join(wmCase.directories.runDir, 'state.db'))
+      openStores.push(storeCase)
+      const caseConfig: ResolvedRunConfig = { ...CONFIG, ...testCase.overrides }
+      const caseRun = initializeNewRunRecord({
+        store: storeCase,
+        workspaceManager: wmCase,
+        config: caseConfig,
+        prompt: `Fallback test ${testCase.runId}`,
+        runId: testCase.runId,
+      })
+      const caseLaunched: string[] = []
+      await bootstrapRootCohort({
+        store: storeCase,
+        workspaceManager: wmCase,
+        config: caseConfig,
+        run: caseRun,
+        ...(testCase.rootHypotheses !== undefined
+          ? { rootHypotheses: testCase.rootHypotheses }
+          : {}),
+        emit: () => {},
+        scheduleLaunch: (id) => caseLaunched.push(id),
+      })
+      expect(storeCase.getAgent('a0')).toBeNull()
+      expect(caseLaunched).toEqual(testCase.expectedIds)
+      const workers = storeCase.listAgents(caseRun.id, { role: 'worker' })
+      expect(workers.every((w) => w.depth === 0 && w.parentId === null)).toBe(true)
+    }
+  })
+
+  it('recovers an unexpanded a0 run and pre-bootstrap healthy-profile state across SQLite WAL crash and sprawl resume', async () => {
+    const root = makeTempDir('sprawl-rec-a0-wal-unexpanded-')
+    const detection = await detectWorkspace(root)
+    const wm = createWorkspaceManager({ runId: 'rec-a0-wal-1', detection })
+    await wm.init()
+    const dbPath = join(wm.directories.runDir, 'state.db')
+
+    const leadConfig: ResolvedRunConfig = {
+      ...CONFIG,
+      branchFactor: 3,
+      leadFraming: true,
+      maxDepth: 2,
+      maxAgents: 6,
+      maxConcurrent: 3,
+    }
+
+    // Phase 1: bootstrap a0, advance turn 1, post framing to #root, crash while running
+    const store1 = SprawlStore.open(dbPath)
+    const run1 = initializeNewRunRecord({
+      store: store1,
+      workspaceManager: wm,
+      config: leadConfig,
+      prompt: 'Crash during unexpanded a0 framing',
+      runId: 'rec-a0-wal-1',
+    })
+    await bootstrapRootCohort({
+      store: store1,
+      workspaceManager: wm,
+      config: leadConfig,
+      run: run1,
+      emit: () => {},
+      scheduleLaunch: () => {},
+    })
+    store1.transitionAgentStatus('a0', 'running')
+    store1.updateAgentSession('a0', 'sess-a0-turn1')
+    store1.recordAgentUsage('a0', { turns: 1, tokensIn: 120, tokensOut: 40 })
+    const rootChannel = store1.getChannelByName(run1.id, '#root')!
+    store1.postChannelMessage({
+      runId: run1.id,
+      channelId: rootChannel.id,
+      senderAgentId: 'a0',
+      senderLabel: 'a0 (agy)',
+      body: 'Framing notes persisted before crash',
+    })
+    // Simulate missing workspace directory on disk to also exercise root workspace recreation
+    const a0WsPath = store1.getAgent('a0')!.workspacePath
+    rmSync(a0WsPath, { recursive: true, force: true })
+    store1.close()
+
+    // Phase 2: reopen WAL SQLite store in a fresh process/WorkspaceManager and resume
+    const wm2 = createWorkspaceManager({ runId: 'rec-a0-wal-1', detection })
+    await wm2.init()
+    const store2 = SprawlStore.open(dbPath)
+    openStores.push(store2)
+
+    const { run: resumedRun } = initializeResumedRunRecord({
+      store: store2,
+      workspaceManager: wm2,
+      config: leadConfig,
+      runId: 'rec-a0-wal-1',
+    })
+
+    const recoveredA0 = store2.getAgent('a0')
+    expect(recoveredA0?.status).toBe('queued')
+    expect(recoveredA0?.cliSessionId).toBe('sess-a0-turn1')
+    expect(recoveredA0?.turnCount).toBe(1)
+
+    const sem = new ConcurrencySemaphore(3)
+    const router = new MessageRouter({ store: store2, runId: resumedRun.id, onWakeAgent: () => {} })
+    const wd = new SwarmWatchdog({ store: store2, runId: resumedRun.id, startedAtMs: 0 })
+    const evaluator = trackEvaluator(
+      new ProposalEvaluator({
+        runId: resumedRun.id,
+        store: store2,
+        workspaceManager: wm2,
+        drivers: new Map<HarnessKind, CliDriver>(),
+        config: leadConfig,
+        semaphore: sem,
+        router,
+        watchdog: wd,
+        signal: new AbortController().signal,
+        autoApproveHumanGate: true,
+        callbacks: {
+          emit: () => {},
+          isRunActive: () => true,
+          onScheduleWake: () => {},
+          onRequestQuiescenceCheck: () => {},
+          onImmediateWinner: async () => {},
+        },
+      }),
+    )
+
+    const resumedLaunches: Array<{ id: string; resumed: boolean }> = []
+    await recoverResumedRunState({
+      store: store2,
+      workspaceManager: wm2,
+      config: leadConfig,
+      run: resumedRun,
+      router,
+      evaluator,
+      autoApproveHumanGate: true,
+      emit: () => {},
+      scheduleLaunch: (id, resumed) => resumedLaunches.push({ id, resumed }),
+      scheduleWake: () => {},
+    })
+
+    expect(resumedLaunches).toEqual([{ id: 'a0', resumed: true }])
+    expect(wm2.getAgentWorkspace('a0')).toBeDefined()
+    expect(wd.isUnexpandedLeadCoordinator(store2.getAgent('a0')!)).toBe(true)
+    expect(store2.listChannelMessages(resumedRun.id, rootChannel.id)).toHaveLength(1)
+
+    // Phase 3: crash BEFORE a0 was bootstrapped, with unhealthy agy recorded -> resume forwards profileHealth to bootstrapRootCohort
+    const wmPre = createWorkspaceManager({ runId: 'rec-a0-preboot', detection })
+    await wmPre.init()
+    const preDbPath = join(wmPre.directories.runDir, 'state.db')
+    const preStore1 = SprawlStore.open(preDbPath)
+    const preRun1 = initializeNewRunRecord({
+      store: preStore1,
+      workspaceManager: wmPre,
+      config: leadConfig,
+      prompt: 'Crash before a0 created with unhealthy agy',
+      runId: 'rec-a0-preboot',
+    })
+    const preHealth = ProfileHealthTracker.fromStore(preStore1, preRun1.id)
+    preHealth.recordProviderFailure('agy', { fatal: true, reason: 'HTTP 403 blocked' })
+    preStore1.close()
+
+    const wmPre2 = createWorkspaceManager({ runId: 'rec-a0-preboot', detection })
+    await wmPre2.init()
+    const preStore2 = SprawlStore.open(preDbPath)
+    openStores.push(preStore2)
+    const { run: preResumed } = initializeResumedRunRecord({
+      store: preStore2,
+      workspaceManager: wmPre2,
+      config: leadConfig,
+      runId: 'rec-a0-preboot',
+    })
+    const resumedHealth = new ProfileHealthTracker()
+    const preRouter = new MessageRouter({
+      store: preStore2,
+      runId: preResumed.id,
+      onWakeAgent: () => {},
+    })
+    const preWd = new SwarmWatchdog({ store: preStore2, runId: preResumed.id, startedAtMs: 0 })
+    const preEvaluator = trackEvaluator(
+      new ProposalEvaluator({
+        runId: preResumed.id,
+        store: preStore2,
+        workspaceManager: wmPre2,
+        drivers: new Map<HarnessKind, CliDriver>(),
+        config: leadConfig,
+        semaphore: new ConcurrencySemaphore(2),
+        router: preRouter,
+        watchdog: preWd,
+        profileHealth: resumedHealth,
+        signal: new AbortController().signal,
+        autoApproveHumanGate: true,
+        callbacks: {
+          emit: () => {},
+          isRunActive: () => true,
+          onScheduleWake: () => {},
+          onRequestQuiescenceCheck: () => {},
+          onImmediateWinner: async () => {},
+        },
+      }),
+    )
+    const preLaunched: Array<{ id: string; resumed: boolean }> = []
+    await recoverResumedRunState({
+      store: preStore2,
+      workspaceManager: wmPre2,
+      config: leadConfig,
+      run: preResumed,
+      router: preRouter,
+      evaluator: preEvaluator,
+      profileHealth: resumedHealth,
+      autoApproveHumanGate: true,
+      emit: () => {},
+      scheduleLaunch: (id, resumed) => preLaunched.push({ id, resumed }),
+      scheduleWake: () => {},
+    })
+    expect(resumedHealth.isUnhealthy('agy')).toBe(true)
+    expect(preLaunched).toEqual([{ id: 'a0', resumed: false }])
+    expect(preStore2.getAgent('a0')?.profileName).toBe('pi')
+  })
+
+  it('recovers an expanded a0 + a1..aK cohort sharing #root across SQLite WAL crash and sprawl resume', async () => {
+    const root = makeTempDir('sprawl-rec-a0-wal-expanded-')
+    const detection = await detectWorkspace(root)
+    const wm = createWorkspaceManager({ runId: 'rec-a0-expanded', detection })
+    await wm.init()
+    const dbPath = join(wm.directories.runDir, 'state.db')
+
+    const leadConfig: ResolvedRunConfig = {
+      ...CONFIG,
+      branchFactor: 4,
+      leadFraming: true,
+      maxDepth: 2,
+      maxAgents: 8,
+      maxConcurrent: 4,
+    }
+
+    // Phase 1: bootstrap a0, spawn a1 & a2 sharing #root (owned by a0), a0 & a2 sleep, a1 running + posts #findings -> crash
+    const store1 = SprawlStore.open(dbPath)
+    const run1 = initializeNewRunRecord({
+      store: store1,
+      workspaceManager: wm,
+      config: leadConfig,
+      prompt: 'Crash after a0 expanded to a1 and a2 on #root',
+      runId: 'rec-a0-expanded',
+    })
+    await bootstrapRootCohort({
+      store: store1,
+      workspaceManager: wm,
+      config: leadConfig,
+      run: run1,
+      emit: () => {},
+      scheduleLaunch: () => {},
+    })
+    store1.transitionAgentStatus('a0', 'running')
+    store1.updateAgentSession('a0', 'sess-a0')
+    store1.recordAgentUsage('a0', { turns: 1 })
+
+    const rootChan = store1.getChannelByName(run1.id, '#root')!
+    const findingsChan = store1.getChannelByName(run1.id, '#findings')!
+    store1.setChannelOwner(rootChan.id, 'a0')
+
+    const [ws1, ws2] = await wm.createChildWorkspaces('a0', ['a1', 'a2'])
+    store1.createAgent({
+      id: 'a1',
+      runId: run1.id,
+      parentId: 'a0',
+      depth: 1,
+      role: 'worker',
+      hypothesis: 'Track one',
+      angle: 'First bespoke angle',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'running',
+      workspacePath: ws1!.path,
+      scopedChannelId: rootChan.id,
+    })
+    store1.updateAgentSession('a1', 'sess-a1')
+    store1.createAgent({
+      id: 'a2',
+      runId: run1.id,
+      parentId: 'a0',
+      depth: 1,
+      role: 'worker',
+      hypothesis: 'Track two',
+      angle: 'Second bespoke angle',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'sleeping',
+      workspacePath: ws2!.path,
+      scopedChannelId: rootChan.id,
+    })
+    store1.updateAgentSession('a2', 'sess-a2')
+    store1.transitionAgentStatus('a0', 'sleeping')
+
+    // a1 posts a #findings breakthrough unread by sleeping a0 and sleeping a2 before crash
+    store1.postChannelMessage({
+      runId: run1.id,
+      channelId: findingsChan.id,
+      senderAgentId: 'a1',
+      senderLabel: 'a1 (agy)',
+      body: 'Breakthrough invariant discovered by a1 before crash',
+    })
+    store1.close()
+
+    // Phase 2: reopen SQLite WAL store in fresh WorkspaceManager and recover
+    const wm2 = createWorkspaceManager({ runId: 'rec-a0-expanded', detection })
+    await wm2.init()
+    const store2 = SprawlStore.open(dbPath)
+    openStores.push(store2)
+
+    const { run: resumedRun } = initializeResumedRunRecord({
+      store: store2,
+      workspaceManager: wm2,
+      config: leadConfig,
+      runId: 'rec-a0-expanded',
+    })
+
+    expect(store2.getAgent('a0')?.status).toBe('sleeping')
+    expect(store2.getAgent('a1')?.status).toBe('queued')
+    expect(store2.getAgent('a1')?.cliSessionId).toBe('sess-a1')
+    expect(store2.getAgent('a2')?.status).toBe('sleeping')
+    expect(store2.getAgent('a2')?.cliSessionId).toBe('sess-a2')
+    expect(store2.getChannel(rootChan.id)?.ownerAgentId).toBe('a0')
+
+    const sem = new ConcurrencySemaphore(4)
+    const router = new MessageRouter({ store: store2, runId: resumedRun.id, onWakeAgent: () => {} })
+    const wd = new SwarmWatchdog({ store: store2, runId: resumedRun.id, startedAtMs: 0 })
+    const evaluator = trackEvaluator(
+      new ProposalEvaluator({
+        runId: resumedRun.id,
+        store: store2,
+        workspaceManager: wm2,
+        drivers: new Map<HarnessKind, CliDriver>(),
+        config: leadConfig,
+        semaphore: sem,
+        router,
+        watchdog: wd,
+        signal: new AbortController().signal,
+        autoApproveHumanGate: true,
+        callbacks: {
+          emit: () => {},
+          isRunActive: () => true,
+          onScheduleWake: () => {},
+          onRequestQuiescenceCheck: () => {},
+          onImmediateWinner: async () => {},
+        },
+      }),
+    )
+
+    const launched: Array<{ id: string; resumed: boolean }> = []
+    const woken: Array<{ id: string; reason: string }> = []
+    await recoverResumedRunState({
+      store: store2,
+      workspaceManager: wm2,
+      config: leadConfig,
+      run: resumedRun,
+      router,
+      evaluator,
+      autoApproveHumanGate: true,
+      emit: () => {},
+      scheduleLaunch: (id, resumed) => launched.push({ id, resumed }),
+      scheduleWake: (id, reason) => woken.push({ id, reason }),
+    })
+
+    // All three workspaces reconnected; a1 re-launched as resumed, sleeping a0 & a2 woken for unread #findings
+    expect(wm2.getAgentWorkspace('a0')).toBeDefined()
+    expect(wm2.getAgentWorkspace('a1')).toBeDefined()
+    expect(wm2.getAgentWorkspace('a2')).toBeDefined()
+    expect(launched).toEqual([{ id: 'a1', resumed: true }])
+    expect(woken.map((w) => w.id).toSorted()).toEqual(['a0', 'a2'])
+    expect(woken.every((w) => w.reason === 'resumed_with_unread')).toBe(true)
+    expect(wd.isUnexpandedLeadCoordinator(store2.getAgent('a0')!)).toBe(false)
+    expect(store2.getAgentChildren('a0').map((c) => c.id)).toEqual(['a1', 'a2'])
+    expect(store2.getAgentChildren('a0').every((c) => c.scopedChannelId === rootChan.id)).toBe(true)
+  })
 })

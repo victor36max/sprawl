@@ -1,4 +1,3 @@
-import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import {
   McpToolError,
@@ -14,6 +13,7 @@ import {
   type SprawlToolCallbacks,
   type ToolExecutionContext,
 } from '@/mcp/index'
+import { allocateChildAgentId } from '@/orchestrator/controls'
 import { readUnhealthyProfilesFromStore } from '@/orchestrator/profile-health'
 import { SprawlStore } from '@/store/index'
 import packageJson from '../../package.json' with { type: 'json' }
@@ -324,21 +324,6 @@ function formatErrorResult(error: unknown, asJson: boolean): CtlResult {
   }
 }
 
-function allocateHierarchicalChildId(store: SprawlStore, parentId: string, index: number): string {
-  let seq = index + 1
-  const isLeadRoot = parentId === 'a0'
-  for (;;) {
-    const candidate = isLeadRoot ? `a${String(seq)}` : `${parentId}.${String(seq)}`
-    if (candidate.length <= 100 && store.getAgent(candidate) === null) {
-      return candidate
-    }
-    if (candidate.length > 100) {
-      return `a-${randomUUID().replace(/-/g, '').slice(0, 10)}`
-    }
-    seq += 1
-  }
-}
-
 export async function runCtl(
   argv: readonly string[],
   options: RunCtlOptions = {},
@@ -431,7 +416,7 @@ export async function runCtl(
       store: activeStore,
       getUnhealthyProfiles: () =>
         readUnhealthyProfilesFromStore(activeStore, resolved.context.runId),
-      childIdFactory: (parent, index) => allocateHierarchicalChildId(activeStore, parent.id, index),
+      childIdFactory: (parent, index) => allocateChildAgentId(activeStore, parent, index),
       ...(options.callbacks ? { callbacks: options.callbacks } : {}),
     })
 
