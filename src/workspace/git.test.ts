@@ -1,8 +1,9 @@
 import { spawn } from 'node:child_process'
+import { EventEmitter } from 'node:events'
 import { mkdtemp, readFile, rm, unlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   buildSanitizedGitEnv,
   captureWorktreeSnapshot,
@@ -442,5 +443,106 @@ describe('workspace git helpers', () => {
       message: 'snapshot check',
     })
     expect(await readFile(join(repoDir, 'README.md'), 'utf8')).toBe('# edited\n')
+  })
+
+  it('awaits taskkill process-tree teardown on win32 before resolving, including escalation to SIGKILL', async () => {
+    class FakeWindowsChild extends EventEmitter {
+      pid: number | undefined
+      exitCode: number | null = null
+      signalCode: NodeJS.Signals | null = null
+      readonly killCalls: Array<NodeJS.Signals | number | undefined> = []
+      private readonly onKill: ((signal?: NodeJS.Signals | number) => void) | undefined
+
+      constructor(pid: number, onKill?: (signal?: NodeJS.Signals | number) => void) {
+        super()
+        this.pid = pid
+        this.onKill = onKill
+      }
+
+      kill(signal?: NodeJS.Signals | number): boolean {
+        this.killCalls.push(signal)
+        this.onKill?.(signal)
+        return true
+      }
+    }
+
+    // 1. Even if child emits 'close' early, terminateChildProcessGroup must wait until taskkill completes.
+    let resolveTaskkill!: () => void
+    const taskkillCalls: number[] = []
+    const earlyClosingChild = new FakeWindowsChild(1010)
+    let resolvedEarly = false
+
+    const earlyPromise = terminateChildProcessGroup(earlyClosingChild, 100, 100, {
+      platform: 'win32',
+      killWindowsTree: async (pid) => {
+        taskkillCalls.push(pid)
+        await new Promise<void>((resolve) => {
+          resolveTaskkill = resolve
+        })
+      },
+    }).then(() => {
+      resolvedEarly = true
+    })
+
+    // Simulate child closing while taskkill /T /F is still reaping grandchildren.
+    earlyClosingChild.exitCode = 1
+    earlyClosingChild.emit('close', 1, null)
+    await new Promise((resolve) => setTimeout(resolve, 25))
+    expect(taskkillCalls).toEqual([1010])
+    expect(resolvedEarly).toBe(false)
+
+    resolveTaskkill()
+    await earlyPromise
+    expect(resolvedEarly).toBe(true)
+    expect(earlyClosingChild.killCalls).toEqual([])
+
+    // 2. Stubborn child ignoring first pass escalates after graceMs and awaits the SIGKILL taskkill pass.
+    const events: string[] = []
+    let releaseEscalatedKill!: () => void
+    const stubbornChild = new FakeWindowsChild(2020, (signal) => {
+      events.push(`kill:${String(signal)}`)
+      if (signal === 'SIGKILL') {
+        stubbornChild.signalCode = 'SIGKILL'
+        queueMicrotask(() => {
+          stubbornChild.emit('close', null, 'SIGKILL')
+        })
+      }
+    })
+    let escalatedResolved = false
+
+    const escalatePromise = terminateChildProcessGroup(stubbornChild, 40, 100, {
+      platform: 'win32',
+      killWindowsTree: async (pid) => {
+        events.push(`taskkill:${String(pid)}`)
+        if (events.filter((entry) => entry === 'taskkill:2020').length === 2) {
+          await new Promise<void>((resolve) => {
+            releaseEscalatedKill = resolve
+          })
+        }
+      },
+    }).then(() => {
+      escalatedResolved = true
+    })
+
+    // Wait past graceMs (40ms) so the second taskkill pass is in flight.
+    await new Promise((resolve) => setTimeout(resolve, 75))
+    expect(events).toEqual(['taskkill:2020', 'kill:SIGTERM', 'taskkill:2020'])
+    expect(escalatedResolved).toBe(false)
+
+    releaseEscalatedKill()
+    await escalatePromise
+    expect(escalatedResolved).toBe(true)
+    expect(events).toEqual(['taskkill:2020', 'kill:SIGTERM', 'taskkill:2020', 'kill:SIGKILL'])
+
+    // 3. Already-exited child is a no-op on win32.
+    const exitedChild = new FakeWindowsChild(3030)
+    exitedChild.exitCode = 0
+    const noopKillTree = vi.fn(async () => {})
+    await terminateChildProcessGroup(exitedChild, 50, 50, {
+      platform: 'win32',
+      killWindowsTree: noopKillTree,
+    })
+    expect(noopKillTree).not.toHaveBeenCalled()
+    expect(exitedChild.killCalls).toEqual([])
   })
 })

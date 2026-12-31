@@ -264,6 +264,12 @@ function hasPathextExtension(command: string, pathextList: readonly string[]): b
   return pathextList.some((ext) => lowerCommand.endsWith(ext.toLowerCase()))
 }
 
+function hasExplicitFileExtension(command: string): boolean {
+  const baseName = path.win32.basename(command)
+  const ext = path.win32.extname(baseName)
+  return ext.length > 1
+}
+
 function joinDirAndName(dir: string, name: string, platform: NodeJS.Platform): string {
   if (platform === 'win32' && (dir.includes('\\') || /^[A-Za-z]:/.test(dir))) {
     return path.win32.join(dir, name)
@@ -285,6 +291,12 @@ function buildWindowsCandidateNames(command: string, pathextList: readonly strin
   if (hasPathextExtension(command, pathextList)) {
     pushUnique(command)
     return candidates
+  }
+
+  // Probe explicit file extensions (e.g. `C:\nodejs\node.exe` under custom `PATHEXT=.CMD`
+  // or `C:\tools\agent.py`) verbatim while still skipping extensionless POSIX shims on win32.
+  if (hasExplicitFileExtension(command)) {
+    pushUnique(command)
   }
 
   // On Windows, try PATHEXT extensions in strict priority order.
@@ -372,6 +384,40 @@ function resolveEffectivePathext(options: {
   return parsePathext(rawPathext)
 }
 
+function* iterCandidatePaths(
+  command: string,
+  options: {
+    readonly env?: Readonly<Record<string, string | undefined>>
+    readonly pathEnv?: string | undefined
+    readonly pathext?: string | undefined
+    readonly pathEntries?: readonly string[]
+    readonly pathDelimiter?: string
+  },
+  platform: NodeJS.Platform,
+): Generator<string> {
+  const pathextList = platform === 'win32' ? resolveEffectivePathext(options) : []
+  const names = platform === 'win32' ? buildWindowsCandidateNames(command, pathextList) : [command]
+
+  if (hasPathSeparator(command)) {
+    yield* names
+    return
+  }
+
+  const dirs = resolveCandidateDirs({
+    ...(options.env !== undefined ? { env: options.env } : {}),
+    ...(options.pathEnv !== undefined ? { pathEnv: options.pathEnv } : {}),
+    ...(options.pathEntries !== undefined ? { pathEntries: options.pathEntries } : {}),
+    platform,
+    ...(options.pathDelimiter !== undefined ? { pathDelimiter: options.pathDelimiter } : {}),
+  })
+
+  for (const dir of dirs) {
+    for (const name of names) {
+      yield joinDirAndName(dir, name, platform)
+    }
+  }
+}
+
 export async function resolveExecutableOnPath(
   command: string,
   pathEnvOrOptions?: string | ResolveExecutableOptions,
@@ -390,35 +436,9 @@ export async function resolveExecutableOnPath(
   const checkExecutable =
     options.isExecutable ?? ((candidate: string) => isExecutableFile(candidate, platform))
 
-  const pathextList = platform === 'win32' ? resolveEffectivePathext(options) : []
-
-  if (hasPathSeparator(command)) {
-    const candidates =
-      platform === 'win32' ? buildWindowsCandidateNames(command, pathextList) : [command]
-    for (const candidate of candidates) {
-      if (await checkExecutable(candidate)) {
-        return candidate
-      }
-    }
-    return undefined
-  }
-
-  const dirs = resolveCandidateDirs({
-    ...(options.env !== undefined ? { env: options.env } : {}),
-    ...(options.pathEnv !== undefined ? { pathEnv: options.pathEnv } : {}),
-    ...(options.pathEntries !== undefined ? { pathEntries: options.pathEntries } : {}),
-    platform,
-    ...(options.pathDelimiter !== undefined ? { pathDelimiter: options.pathDelimiter } : {}),
-  })
-
-  const names = platform === 'win32' ? buildWindowsCandidateNames(command, pathextList) : [command]
-
-  for (const dir of dirs) {
-    for (const name of names) {
-      const candidate = joinDirAndName(dir, name, platform)
-      if (await checkExecutable(candidate)) {
-        return candidate
-      }
+  for (const candidate of iterCandidatePaths(command, options, platform)) {
+    if (await checkExecutable(candidate)) {
+      return candidate
     }
   }
 
@@ -437,35 +457,9 @@ export function resolveExecutableOnPathSync(
   const checkExecutable =
     options.isExecutable ?? ((candidate: string) => isExecutableFileSync(candidate, platform))
 
-  const pathextList = platform === 'win32' ? resolveEffectivePathext(options) : []
-
-  if (hasPathSeparator(command)) {
-    const candidates =
-      platform === 'win32' ? buildWindowsCandidateNames(command, pathextList) : [command]
-    for (const candidate of candidates) {
-      if (checkExecutable(candidate)) {
-        return candidate
-      }
-    }
-    return undefined
-  }
-
-  const dirs = resolveCandidateDirs({
-    ...(options.env !== undefined ? { env: options.env } : {}),
-    ...(options.pathEnv !== undefined ? { pathEnv: options.pathEnv } : {}),
-    ...(options.pathEntries !== undefined ? { pathEntries: options.pathEntries } : {}),
-    platform,
-    ...(options.pathDelimiter !== undefined ? { pathDelimiter: options.pathDelimiter } : {}),
-  })
-
-  const names = platform === 'win32' ? buildWindowsCandidateNames(command, pathextList) : [command]
-
-  for (const dir of dirs) {
-    for (const name of names) {
-      const candidate = joinDirAndName(dir, name, platform)
-      if (checkExecutable(candidate)) {
-        return candidate
-      }
+  for (const candidate of iterCandidatePaths(command, options, platform)) {
+    if (checkExecutable(candidate)) {
+      return candidate
     }
   }
 

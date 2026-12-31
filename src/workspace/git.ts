@@ -1,10 +1,10 @@
-import { spawn, type ChildProcess } from 'node:child_process'
+import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { mergeEnvRecords } from '@/adapters/path-utils'
-import { buildSpawnPlan, stopWindowsProcessTree } from '@/adapters/process'
+import { buildSpawnPlan, isProcessGroupAlive, stopWindowsProcessTree } from '@/adapters/process'
 import { WorkspaceError, type WorkspaceDiffStats } from '@/workspace/types'
 
 export const DEFAULT_GIT_TIMEOUT_MS = 30_000
@@ -86,49 +86,124 @@ export function buildSanitizedGitEnv(
   return env
 }
 
-function killProcessGroup(child: ChildProcess, signal: NodeJS.Signals): void {
+export interface TerminateChildProcessOptions {
+  readonly platform?: NodeJS.Platform
+  readonly killWindowsTree?: (pid: number) => Promise<void>
+}
+
+export interface TerminableChildProcess {
+  readonly pid?: number | undefined
+  readonly exitCode: number | null
+  readonly signalCode: NodeJS.Signals | null
+  kill(signal?: NodeJS.Signals | number): boolean
+  once(event: 'close' | 'exit' | 'error', listener: () => void): unknown
+  off(event: 'close' | 'exit' | 'error', listener: () => void): unknown
+}
+
+function killPosixProcessGroup(child: TerminableChildProcess, signal: NodeJS.Signals): void {
   const pid = child.pid
   if (pid === undefined) {
     return
   }
-  if (process.platform !== 'win32') {
-    try {
-      process.kill(-pid, signal)
-      return
-    } catch {
-      // Fall through to direct child kill if group does not exist.
-    }
-    try {
-      child.kill(signal)
-    } catch {
-      // Process already exited.
-    }
+  try {
+    process.kill(-pid, signal)
+    return
+  } catch {
+    // Fall through to direct child kill if group does not exist.
+  }
+  try {
+    child.kill(signal)
+  } catch {
+    // Process already exited.
+  }
+}
+
+async function terminateWindowsChildProcess(
+  child: TerminableChildProcess,
+  graceMs: number,
+  reapFallbackMs: number,
+  options: TerminateChildProcessOptions,
+): Promise<void> {
+  if (child.exitCode !== null || child.signalCode !== null) {
     return
   }
 
-  void stopWindowsProcessTree(child, signal)
-}
+  let closed = false
+  const isChildRunning = (): boolean =>
+    !closed && child.exitCode === null && child.signalCode === null
+  let resolveClosed!: () => void
+  const closedPromise = new Promise<void>((resolve) => {
+    resolveClosed = resolve
+  })
 
-function isProcessGroupAlive(pid: number): boolean {
-  if (process.platform === 'win32') {
-    return false
+  const onCloseOrError = (): void => {
+    if (closed) {
+      return
+    }
+    closed = true
+    resolveClosed()
   }
+
+  child.once('close', onCloseOrError)
+  child.once('error', onCloseOrError)
+
+  const waitForCloseOrTimeout = async (ms: number): Promise<void> => {
+    if (closed || ms <= 0) {
+      return
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const timeoutPromise = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, ms)
+      timer.unref()
+    })
+    try {
+      await Promise.race([closedPromise, timeoutPromise])
+    } finally {
+      if (timer !== undefined) {
+        clearTimeout(timer)
+      }
+    }
+  }
+
+  const treeOptions = {
+    ...(options.killWindowsTree !== undefined ? { killTree: options.killWindowsTree } : {}),
+    isRunning: isChildRunning,
+  }
+
   try {
-    process.kill(-pid, 0)
-    return true
-  } catch (error) {
-    return typeof error === 'object' && error !== null && 'code' in error && error.code === 'EPERM'
+    await stopWindowsProcessTree(child, 'SIGTERM', treeOptions)
+
+    if (!closed && isChildRunning()) {
+      await waitForCloseOrTimeout(graceMs)
+    }
+
+    if (isChildRunning()) {
+      await stopWindowsProcessTree(child, 'SIGKILL', treeOptions)
+    }
+
+    if (!closed) {
+      await waitForCloseOrTimeout(reapFallbackMs)
+    }
+  } finally {
+    child.off('close', onCloseOrError)
+    child.off('error', onCloseOrError)
   }
 }
 
 export async function terminateChildProcessGroup(
-  child: ChildProcess,
+  child: TerminableChildProcess,
   graceMs = PROCESS_KILL_GRACE_MS,
   reapFallbackMs = PROCESS_KILL_REAP_FALLBACK_MS,
+  options: TerminateChildProcessOptions = {},
 ): Promise<void> {
+  const platform = options.platform ?? process.platform
+  if (platform === 'win32') {
+    await terminateWindowsChildProcess(child, graceMs, reapFallbackMs, options)
+    return
+  }
+
   const pid = child.pid
-  const isPosix = process.platform !== 'win32' && pid !== undefined
-  const groupAliveNow = (): boolean => isPosix && isProcessGroupAlive(pid)
+  const groupAliveNow = (): boolean => pid !== undefined && isProcessGroupAlive(pid)
 
   const initiallyExited = child.exitCode !== null || child.signalCode !== null
   if (initiallyExited && !groupAliveNow()) {
@@ -213,7 +288,7 @@ export async function terminateChildProcessGroup(
     child.once('exit', onExit)
     child.once('error', onError)
 
-    killProcessGroup(child, 'SIGTERM')
+    killPosixProcessGroup(child, 'SIGTERM')
 
     if (initiallyExited) {
       maybeFinishOrWait()
@@ -222,7 +297,7 @@ export async function terminateChildProcessGroup(
     const escalateTimer = setTimeout(() => {
       const leaderStillRunning = child.exitCode === null && child.signalCode === null
       if (leaderStillRunning || groupAliveNow()) {
-        killProcessGroup(child, 'SIGKILL')
+        killPosixProcessGroup(child, 'SIGKILL')
       }
       // Confirm group teardown / reaping with a short safety fallback.
       maybeFinishOrWait()

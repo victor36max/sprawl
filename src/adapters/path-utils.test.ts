@@ -266,4 +266,82 @@ describe('resolveExecutableOnPath & resolveExecutableOnPathSync', () => {
     expect(resolveExecutableOnPathSync('node', { env: {}, platform: 'win32' })).toBeUndefined()
     expect(await resolveExecutableOnPath('node', { env: {}, platform: 'win32' })).toBeUndefined()
   })
+
+  it('probes explicit-extension paths verbatim on win32 even outside custom PATHEXT while still skipping extensionless POSIX shims', async () => {
+    const dirWithDots = await makeTempDir('sprawl.win.dir-')
+    const nodeExe = path.join(dirWithDots, 'node.exe')
+    const agentPy = path.join(dirWithDots, 'agent.py')
+    const dottedToolExe = path.join(dirWithDots, 'my.tool.exe')
+    const posixCodex = path.join(dirWithDots, 'codex')
+    const cmdCodex = path.join(dirWithDots, 'codex.cmd')
+
+    await writeFile(nodeExe, 'fake pe binary', 'utf8')
+    await writeFile(agentPy, 'print("hi")\n', 'utf8')
+    await writeFile(dottedToolExe, 'fake pe binary', 'utf8')
+    await writeFile(posixCodex, '#!/bin/sh\necho posix\n', 'utf8')
+    await chmod(posixCodex, 0o755)
+    await writeFile(cmdCodex, '@echo off\r\necho codex\r\n', 'utf8')
+
+    // Explicit path with .exe under restrictive custom PATHEXT=.CMD resolves verbatim.
+    expect(
+      resolveExecutableOnPathSync(nodeExe, {
+        env: { PATHEXT: '.CMD' },
+        platform: 'win32',
+      }),
+    ).toBe(nodeExe)
+    expect(
+      await resolveExecutableOnPath(nodeExe, {
+        env: { PATHEXT: '.CMD' },
+        platform: 'win32',
+      }),
+    ).toBe(nodeExe)
+
+    // Explicit path with non-PATHEXT extension (.py) resolves verbatim.
+    expect(resolveExecutableOnPathSync(agentPy, { platform: 'win32' })).toBe(agentPy)
+    expect(await resolveExecutableOnPath(agentPy, { platform: 'win32' })).toBe(agentPy)
+
+    // Virtual Windows paths outside PATHEXT resolve verbatim.
+    expect(
+      resolveExecutableOnPathSync('C:\\nodejs\\node.exe', {
+        env: { PATHEXT: '.CMD' },
+        platform: 'win32',
+        isExecutable: (candidate) => candidate === 'C:\\nodejs\\node.exe',
+      }),
+    ).toBe('C:\\nodejs\\node.exe')
+    expect(
+      await resolveExecutableOnPath('C:\\tools\\agent.py', {
+        env: { PATHEXT: '.EXE;.CMD' },
+        platform: 'win32',
+        isExecutable: (candidate) => candidate === 'C:\\tools\\agent.py',
+      }),
+    ).toBe('C:\\tools\\agent.py')
+
+    // Bare name with explicit extension outside custom PATHEXT resolves on PATH.
+    expect(
+      resolveExecutableOnPathSync('node.exe', {
+        env: { Path: dirWithDots, PATHEXT: '.CMD' },
+        platform: 'win32',
+      }),
+    ).toBe(nodeExe)
+
+    // Basename containing a dot without matching literal file still falls back to PATHEXT.
+    expect(
+      resolveExecutableOnPathSync(path.join(dirWithDots, 'my.tool'), {
+        platform: 'win32',
+      }),
+    ).toBe(dottedToolExe)
+
+    // Directory name containing dots does NOT fool explicit-extension detection:
+    // extensionless POSIX shim `<dir.with.dots>/codex` is still skipped in favor of `codex.cmd`.
+    expect(
+      resolveExecutableOnPathSync(posixCodex, {
+        platform: 'win32',
+      }),
+    ).toBe(cmdCodex)
+    expect(
+      await resolveExecutableOnPath(posixCodex, {
+        platform: 'win32',
+      }),
+    ).toBe(cmdCodex)
+  })
 })

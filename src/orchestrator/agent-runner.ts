@@ -1,6 +1,6 @@
 import { appendFile, mkdir } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
-import { getEnvPath, prependEnvPath } from '@/adapters/path-utils'
+import { getEnvPath, mergeEnvRecords, prependEnvPath } from '@/adapters/path-utils'
 import {
   formatErrorMessage,
   type AgentSessionHandle,
@@ -1117,12 +1117,12 @@ export class AgentRunner {
     workspaceEnv: Readonly<Record<string, string>> | undefined,
     agentSharedDir: string,
   ): Record<string, string> {
+    const mergedOverrides = mergeEnvRecords(workspaceEnv ?? {}, this.extraEnv)
     const env: Record<string, string> = {
       SPRAWL_WORKSPACE_PATH: agent.workspacePath,
       SPRAWL_SHARED_DIR: this.workspaceManager.directories.sharedDir,
       SPRAWL_AGENT_SHARED_DIR: agentSharedDir,
-      ...workspaceEnv,
-      ...this.extraEnv,
+      ...mergedOverrides,
       SPRAWL_RUN_ID: this.runId,
       SPRAWL_AGENT_ID: agent.id,
       SPRAWL_DB_PATH: this.store.dbPath,
