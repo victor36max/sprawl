@@ -169,20 +169,13 @@ export function recordMessageWatchdogProgress(
   }
 }
 
-export interface CapOrExhaustionDecision {
-  readonly kind: 'halt'
-  readonly outcome: OrchestratorOutcome
-}
-
 export function resolveCapOrExhaustionOutcome(
   store: SprawlStore,
   run: RunRecord,
   reason: string,
-): CapOrExhaustionDecision {
+): OrchestratorOutcome {
   const totalAgents = store.countAgents(run.id, { role: 'worker' })
-  const outcome: OrchestratorOutcome =
-    totalAgents >= run.maxAgents || reason.includes('--max-') ? 'caps_exhausted' : 'unsolved'
-  return { kind: 'halt', outcome }
+  return totalAgents >= run.maxAgents || reason.includes('--max-') ? 'caps_exhausted' : 'unsolved'
 }
 
 export function notifyParentOfAgentFailure(params: {

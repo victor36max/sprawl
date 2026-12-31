@@ -1949,4 +1949,124 @@ describe('orchestrator/recovery', () => {
     expect(submittedNotices).toHaveLength(1)
     expect(submittedNotices[0]?.metadata?.['nonWake']).toBe(true)
   })
+
+  it('skips previously failed legacy --verify and Critic-rejected proposals on resume without auto-accepting or leaving watchdog open-proposal state stuck', async () => {
+    const root = makeTempDir('sprawl-rec-legacy-failed-')
+    const detection = await detectWorkspace(root)
+    const wm = createWorkspaceManager({ runId: 'rec-legacy-failed-1', detection })
+    await wm.init()
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    const { run, channels } = store.createRun({
+      id: 'rec-legacy-failed-1',
+      prompt: 'Resume historical --verify run',
+      mode: 'non-repo',
+      rootPath: root,
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 6,
+      maxConcurrent: 2,
+    })
+    const ws0 = await wm.createRootWorkspace('a0')
+    store.createAgent({
+      id: 'a0',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Lead',
+      angle: 'Lead',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'running',
+      workspacePath: ws0.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    // Legacy failed objective verifier proposal (verifierExitCode = 1, humanDecision = null, criticVerdict = null)
+    const failedVerifyProposal = store.createProposal({
+      runId: run.id,
+      agentId: 'a0',
+      summary: 'Failed legacy --verify attempt',
+    })
+    store.recordProposalVerifierResult(failedVerifyProposal.id, {
+      exitCode: 1,
+      output: 'FAIL: unit test assertion failed\n',
+    })
+
+    // Legacy Critic-rejected proposal (criticVerdict = 'rejected', humanDecision = null)
+    const legacyCritic = store.createAgent({
+      id: 'critic-1',
+      runId: run.id,
+      depth: 0,
+      role: 'critic',
+      hypothesis: 'Audit',
+      angle: 'Refute',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'completed',
+      workspacePath: ws0.path,
+    })
+    const rejectedCriticProposal = store.createProposal({
+      runId: run.id,
+      agentId: 'a0',
+      summary: 'Rejected legacy Critic attempt',
+    })
+    store.recordProposalCriticVerdict(rejectedCriticProposal.id, {
+      criticAgentId: legacyCritic.id,
+      verdict: 'rejected',
+    })
+
+    const { run: resumedRun } = initializeResumedRunRecord({
+      store,
+      workspaceManager: wm,
+      runId: run.id,
+    })
+
+    const winners: string[] = []
+    const launched: string[] = []
+    const router = new MessageRouter({ store, runId: run.id, onWakeAgent: () => {} })
+    const wd = new SwarmWatchdog({ store, runId: run.id, startedAtMs: 0 })
+    const evaluator = trackEvaluator(
+      new ProposalEvaluator({
+        runId: run.id,
+        store,
+        router,
+        watchdog: wd,
+        callbacks: {
+          emit: () => {},
+          isRunActive: () => true,
+          onScheduleWake: () => {},
+          onRequestQuiescenceCheck: () => {},
+          onImmediateWinner: async (params) => {
+            winners.push(params.proposalId)
+          },
+        },
+      }),
+    )
+
+    await recoverResumedRunState({
+      store,
+      workspaceManager: wm,
+      config: CONFIG,
+      run: resumedRun,
+      router,
+      evaluator,
+      watchdog: wd,
+      emit: () => {},
+      scheduleLaunch: (id) => launched.push(id),
+      scheduleWake: () => {},
+    })
+    await evaluator.waitForAll()
+
+    // Neither failed verifier nor Critic-rejected legacy proposal may be auto-accepted
+    expect(winners).toEqual([])
+    expect(evaluator.hasEvaluated(failedVerifyProposal.id)).toBe(true)
+    expect(evaluator.hasEvaluated(rejectedCriticProposal.id)).toBe(true)
+    expect(store.getProposal(failedVerifyProposal.id)?.humanDecision).toBeNull()
+    expect(store.getProposal(rejectedCriticProposal.id)?.humanDecision).toBeNull()
+    expect(store.getRun(run.id)?.winnerProposalId).toBeNull()
+    // Watchdog must not treat a0 as stuck in an open proposal state
+    expect(wd.hasOpenProposalForAgent('a0')).toBe(false)
+    expect(launched).toEqual(['a0'])
+  })
 })

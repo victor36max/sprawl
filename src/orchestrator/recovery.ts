@@ -262,6 +262,7 @@ export async function recoverResumedRunState(params: {
   readonly run: RunRecord
   readonly router: MessageRouter
   readonly evaluator: ProposalEvaluator
+  readonly watchdog?: SwarmWatchdog
   readonly profileHealth?: ProfileHealthTracker
   readonly clock?: Clock
   readonly emit: (event: OrchestratorEvent) => void
@@ -275,6 +276,7 @@ export async function recoverResumedRunState(params: {
     run,
     router,
     evaluator,
+    watchdog,
     profileHealth,
     clock,
     emit,
@@ -351,6 +353,7 @@ export async function recoverResumedRunState(params: {
     }
   }
 
+  const resolvedLegacyProposalIds: string[] = []
   for (const proposal of allProposals) {
     if (handledProposalIds.has(proposal.id)) {
       evaluator.markEvaluated(proposal.id)
@@ -360,12 +363,17 @@ export async function recoverResumedRunState(params: {
       proposal.humanDecision === 'steered' ||
       proposal.humanDecision === 'expanded' ||
       proposal.humanDecision === 'rejected' ||
-      proposal.criticVerdict === 'rejected'
+      proposal.criticVerdict === 'rejected' ||
+      (proposal.verifierExitCode !== null && proposal.verifierExitCode !== 0)
     if (alreadyResolvedInLegacyRun) {
       evaluator.markEvaluated(proposal.id)
+      resolvedLegacyProposalIds.push(proposal.id)
       continue
     }
     evaluator.triggerEvaluation(proposal)
+  }
+  if (resolvedLegacyProposalIds.length > 0) {
+    watchdog?.ignoreProposals(resolvedLegacyProposalIds)
   }
 
   for (const agent of existingWorkers) {
@@ -385,6 +393,7 @@ export async function bootstrapOrRecoverRun(params: {
   readonly run: RunRecord
   readonly router: MessageRouter
   readonly evaluator: ProposalEvaluator
+  readonly watchdog?: SwarmWatchdog
   readonly profileHealth?: ProfileHealthTracker
   readonly clock?: Clock
   readonly emit: (event: OrchestratorEvent) => void

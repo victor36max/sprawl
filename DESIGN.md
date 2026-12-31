@@ -127,7 +127,7 @@ An eleven-step neutral tonal ramp carries all structural hierarchy and prose in 
 - **Zone 7 — Retired & Disabled** (`#676d76` dark / `#737373` light): Strictly reserved for pruned/failed/conflict rows (paired with strikethrough), disabled hotkeys, and input placeholders (`Z7`). Never used for active hotkey hints or scrollbar thumbs.
 - **Zone 8 — Tracked Legend & Active Hints** (`#838a94` dark / `#525252` light): Uppercase column headers (`SLOTS`, `NODES`, `DEPTH`, `LINEAGE · LOAD HATCH`), inactive tab labels, timestamps, active keyboard hints (`[j/k/↑↓]`, `[v] expand`, `Alt+1/2`), and scrollbar thumbs (`Z8`).
 - **Zone 9 — Body Ink** (`#c7ccd4` dark / `#2c2c2c` light): Cleared-zone prose, running hatch glyphs, and secondary tabular values (`Z9`).
-- **Zone 10 — Primary Ink** (`#f0f2f5` dark / `#141414` light): Active headings, active tab labels, leading score values, and filled concurrency gauge cells (`Z10`).
+- **Zone 10 — Primary Ink** (`#f0f2f5` dark / `#141414` light): Active headings, active tab labels, key metric values, and filled concurrency gauge cells (`Z10`).
 
 ### Automatic Terminal Theme Detection & Precedence (`src/tui/theme-detect.ts`)
 

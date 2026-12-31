@@ -64,7 +64,7 @@ import type { RepoPromotionStrategy } from '@/workspace/types'
 /**
  * Core recursive swarm orchestration engine connecting SQLite WAL store, isolated
  * workspaces, local MCP server, CLI drivers, turn-boundary router, watchdog,
- * verification/Critic pipelines, Human Gate, and crash recovery.
+ * direct-to-result proposal finalization, and crash recovery.
  */
 export class SwarmOrchestrator {
   private readonly store: SprawlStore
@@ -392,6 +392,7 @@ export class SwarmOrchestrator {
         run,
         router: this.router,
         evaluator: this.evaluator,
+        watchdog: this.watchdog,
         profileHealth: this.profileHealth,
         ...(this.clock !== undefined ? { clock: this.clock } : {}),
         emit: (event) => this.emit(event),
@@ -931,8 +932,8 @@ export class SwarmOrchestrator {
     if (run === null) {
       return
     }
-    const decision = resolveCapOrExhaustionOutcome(this.store, run, reason)
-    this.haltRunExecution({ outcome: decision.outcome, stopReason: reason, runStatus: 'failed' })
+    const outcome = resolveCapOrExhaustionOutcome(this.store, run, reason)
+    this.haltRunExecution({ outcome, stopReason: reason, runStatus: 'failed' })
   }
 
   private haltRunExecution(params: {

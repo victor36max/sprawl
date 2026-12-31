@@ -1848,4 +1848,116 @@ describe('SwarmWatchdog', () => {
     expect(settledSweep.stalls[0]?.reason).toBe('time_budget_exceeded')
     expect(settledSweep.stalls[0]?.detail).toContain('sat sleeping')
   })
+
+  it('treats legacy Critic-rejected and verifier-failed proposals as closed in hasOpenProposal, evaluateCleanExit, and sweep', () => {
+    const store = createTestStore()
+    const { run, channels } = store.createRun({
+      id: 'wd-legacy-proposals',
+      prompt: 'Historical run with legacy verifier and critic outcomes',
+      mode: 'non-repo',
+      rootPath: '/tmp/wd-legacy-proposals',
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 6,
+      maxConcurrent: 2,
+    })
+    const a0 = store.createAgent({
+      id: 'a0',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Lead coordinator',
+      angle: 'Lead',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'sleeping',
+      workspacePath: '/tmp/a0',
+      scopedChannelId: channels.rootScoped.id,
+    })
+    store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      parentId: a0.id,
+      depth: 1,
+      hypothesis: 'Completed child',
+      angle: 'Child',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'completed',
+      workspacePath: '/tmp/a1',
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    // 1. Legacy Critic-rejected proposal (humanDecision still null) -> closed
+    const legacyCritic = store.createAgent({
+      id: 'critic-1',
+      runId: run.id,
+      depth: 0,
+      role: 'critic',
+      hypothesis: 'Audit',
+      angle: 'Refute',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'completed',
+      workspacePath: '/tmp/a0',
+    })
+    const criticRejected = store.createProposal({
+      runId: run.id,
+      agentId: a0.id,
+      summary: 'Rejected by legacy Critic',
+    })
+    store.recordProposalCriticVerdict(criticRejected.id, {
+      criticAgentId: legacyCritic.id,
+      verdict: 'rejected',
+    })
+
+    // 2. Legacy failed verifier proposal (verifierExitCode !== 0, humanDecision null) -> closed
+    const verifierFailed = store.createProposal({
+      runId: run.id,
+      agentId: a0.id,
+      summary: 'Failed legacy --verify command',
+    })
+    store.recordProposalVerifierResult(verifierFailed.id, {
+      exitCode: 2,
+      output: 'Verifier exited 2\n',
+    })
+
+    let now = 1_000
+    const wd = new SwarmWatchdog({
+      store,
+      runId: run.id,
+      startedAtMs: now,
+      nowMs: () => now,
+      config: { defaultIdleMs: 60_000 },
+    })
+    wd.registerAgent(a0.id)
+
+    expect(wd.hasOpenProposalForAgent(a0.id)).toBe(false)
+
+    // Watchdog sweep is NOT suppressed by closed legacy proposals
+    now += 65_000
+    const sweepResult = wd.sweep()
+    expect(sweepResult.stalls).toHaveLength(1)
+    expect(sweepResult.stalls[0]?.agent.id).toBe(a0.id)
+    expect(sweepResult.stalls[0]?.reason).toBe('time_budget_exceeded')
+
+    // evaluateCleanExit is also NOT suppressed by closed legacy proposals
+    const wdClean = new SwarmWatchdog({
+      store,
+      runId: run.id,
+      startedAtMs: 0,
+      nowMs: () => 0,
+    })
+    wdClean.registerAgent(a0.id)
+    const cleanDecision = wdClean.evaluateCleanExit(a0.id)
+    expect(cleanDecision).not.toBeNull()
+    expect(cleanDecision?.reason).toBe('clean_exit_unresolved')
+
+    // 3. A genuinely open proposal (no rejection, no failed verifier) IS still open
+    store.createProposal({
+      runId: run.id,
+      agentId: a0.id,
+      summary: 'Fresh active proposal',
+    })
+    expect(wdClean.hasOpenProposalForAgent(a0.id)).toBe(true)
+  })
 })

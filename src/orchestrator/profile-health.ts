@@ -41,7 +41,7 @@ function isPersistedProviderFailureReason(reason: string): boolean {
 
 /**
  * Tracks per-run harness profile health so profiles hitting fatal or repeated zero-token
- * provider errors are deprioritized for subsequent child spawns, synthesizer turns, and Critic evaluations.
+ * provider errors are deprioritized for subsequent child spawns and synthesizer turns.
  *
  * When constructed with `{ store, runId }` (or via `ProfileHealthTracker.fromStore`), health
  * transitions are persisted to the existing SQLite `events` table (`kind = 'profile_health'`) and
@@ -112,8 +112,8 @@ export class ProfileHealthTracker {
   }
 
   /**
-   * Replays persisted SQLite `events` (`profile_health`, `critic_failover`, provider `agent_failed`,
-   * and successful Critic `proposal_evaluated` events) in chronological order to restore profile health.
+   * Replays persisted SQLite `events` (`profile_health`, provider `agent_failed`, and legacy
+   * `critic_failover` / `proposal_evaluated` events) in chronological order to restore profile health.
    */
   rehydrateFromStore(store: SprawlStore, runId: string): void {
     this.records.clear()
