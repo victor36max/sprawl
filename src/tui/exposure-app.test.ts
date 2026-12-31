@@ -642,8 +642,8 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
     expect(app.isGateOverlayOpen()).toBe(true)
     app.tui.renderNow()
     const overlayScreen = app.tui.getScreenLines().map(stripTerminalSequences).join('\n')
-    expect(overlayScreen).toContain('Accept & Promote')
-    expect(overlayScreen).toContain('[Esc] Back')
+    expect(overlayScreen).toContain('Accept & Finish')
+    expect(overlayScreen).toContain('[Esc] Dismiss')
 
     // Overlay s transitions to gate steer -> Enter calls onSteerGate
     terminal.sendInput('s')
@@ -824,9 +824,9 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
     app.tui.renderNow()
     const narrowOverlayScreen = app.tui.getScreenLines().join('\n')
     expect(narrowOverlayScreen).toContain('[a] Accept')
-    expect(narrowOverlayScreen).toContain('[s] Steer')
+    expect(narrowOverlayScreen).toContain('[s] Revise')
     expect(narrowOverlayScreen).toContain('[e] Expand')
-    expect(narrowOverlayScreen).toContain('[Esc] Back')
+    expect(narrowOverlayScreen).toContain('[Esc] Dismiss')
     app.stop(false)
   })
 
@@ -1316,8 +1316,6 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
           state: completedState,
           terminal,
           themeOptions: { color },
-          initialTab: 'findings',
-          initialNarrowPane: 'findings',
           writeOutput: (text) => printed.push(text),
           actions: {
             onFollowUp: (message) => {
@@ -1330,6 +1328,8 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
         })
 
         app.start()
+        expect(app.getActiveTab()).toBe('result')
+        expect(app.getNarrowPane()).toBe('result')
         const screen = app.tui.getScreenLines()
         for (const line of screen) {
           expect(visibleWidth(line)).toBeLessThanOrEqual(width)
@@ -1344,6 +1344,22 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
         expect(plain).toContain('Follow up a0')
         expect(plain).toContain('q Quit')
 
+        // Switch to [2] #findings and confirm FindingsInspectorView is focused purely on #findings
+        terminal.sendInput('2')
+        app.tui.renderNow()
+        expect(app.getActiveTab()).toBe('findings')
+        const findingsScreen = app.tui.getScreenLines().map(stripTerminalSequences).join('\n')
+        expect(findingsScreen).not.toContain('RESULT · COMPLETE')
+
+        // Switch back to [5] Result via 'r' hotkey and verify '5' also works
+        terminal.sendInput('r')
+        app.tui.renderNow()
+        expect(app.getActiveTab()).toBe('result')
+        terminal.sendInput('1')
+        terminal.sendInput('5')
+        app.tui.renderNow()
+        expect(app.getActiveTab()).toBe('result')
+
         // Press 'f' to open docked inline FOLLOW UP → a0 input
         terminal.clearWrites()
         terminal.sendInput('f')
@@ -1357,7 +1373,7 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
         expect(withDock.map(stripTerminalSequences).join('\n')).toContain('FOLLOW UP → a0')
         expect(terminal.getCombinedOutput()).not.toContain('\u001b[2J')
 
-        // Submit follow-up and transition back to running mode
+        // Submit follow-up and transition back to running mode (Result tab hides & activeTab falls back off 'result')
         for (const ch of 'dig deeper into failover') {
           terminal.sendInput(ch)
         }
@@ -1367,6 +1383,7 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
 
         app.updateState(createRunningState({ status: 'running', completion: null }))
         app.tui.renderNow()
+        expect(app.getActiveTab()).toBe('findings')
         expect(app.tui.getScreenLines().map(stripTerminalSequences).join('\n')).toContain('q Pause')
 
         // Complete again, test 's' alias also opens follow-up dock, then Esc -> 'q' exits preserving summary
@@ -1493,5 +1510,66 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
     expect(savedPayloads).toEqual([{ scope: 'project', theme: 'light' }])
 
     app.stop(false)
+  })
+
+  it('auto-focuses dedicated [5] Result tab in read-only inspect mode with scrollable long Markdown across 60/90/140 cols in dark and light themes', () => {
+    const longMarkdown = [
+      '# Comprehensive Synthesis',
+      '',
+      ...Array.from(
+        { length: 24 },
+        (_, i) => `- Section ${String(i + 1)}: verified detail line for scrolling verification.`,
+      ),
+    ].join('\n')
+
+    for (const appearance of ['dark', 'light'] as const) {
+      for (const width of [60, 90, 140]) {
+        const terminal = new VirtualTerminal({ columns: width, rows: 18 })
+        const app = new ExposureRecordTui({
+          state: createRunningState({
+            status: 'completed',
+            readOnly: true,
+            completion: {
+              outcome: 'completed',
+              winnerAgentId: 'a0',
+              winnerHarness: 'claude',
+              winnerProposalId: 'prop-long',
+              winnerSummary: longMarkdown,
+              criticVerdict: 'approved',
+              criticFeedback: 'All checks passed.',
+              promotionTarget: 'branch sprawl/8f3a',
+              reportPath: '/tmp/8f3a/SPRAWL_REPORT.md',
+              resumeCommand: 'sprawl resume 8f3a',
+            },
+          }),
+          terminal,
+          themeOptions: { color: 'truecolor', appearance },
+        })
+
+        app.start()
+        expect(app.getActiveTab()).toBe('result')
+        expect(app.getNarrowPane()).toBe('result')
+
+        const topScreen = app.tui.getScreenLines()
+        for (const line of topScreen) {
+          expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+        }
+        const topPlain = topScreen.map(stripTerminalSequences).join('\n')
+        expect(topPlain).toContain('Comprehensive Synthesis')
+        expect(topPlain).toContain('Section 1:')
+        expect(topPlain).toContain('READ-ONLY')
+
+        // Scroll Result view down and verify scrollTop advances while pinned footer stays visible
+        const scrollView = app.getActiveInspectorScrollView()
+        expect(scrollView.scrollTop).toBe(0)
+        scrollView.scrollBy(15)
+        app.tui.renderNow()
+        expect(scrollView.scrollTop).toBeGreaterThan(0)
+        const scrolledPlain = app.tui.getScreenLines().map(stripTerminalSequences).join('\n')
+        expect(scrolledPlain).toContain('READ-ONLY')
+
+        app.stop(false)
+      }
+    }
   })
 })

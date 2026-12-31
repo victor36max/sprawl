@@ -5,6 +5,7 @@ import type { SpawnChildSpec } from '@/mcp/types'
 import {
   isLeadCoordinatorAgent,
   LEAD_COORDINATOR_AGENT_ID,
+  TERMINAL_AGENT_STATUSES,
   type AgentRecord,
   type ChannelRecord,
   type MessageRecord,
@@ -251,6 +252,42 @@ export const LEAD_COORDINATOR_HYPOTHESIS =
 export const LEAD_COORDINATOR_ANGLE =
   'Root framing coordinator: inspect workspace, post framing to #root, and spawn tailored tracks'
 
+export function isOpenEndedLeadFramingActive(
+  run: Pick<RunRecord, 'id' | 'verifyCmd' | 'config'>,
+  leadAgent: Pick<AgentRecord, 'id' | 'runId' | 'parentId' | 'depth' | 'role' | 'status'> | null,
+  configLeadFraming?: boolean,
+): boolean {
+  if (run.verifyCmd !== null) {
+    return false
+  }
+  if (run.config['leadFraming'] === false) {
+    return false
+  }
+  if (configLeadFraming === false && run.config['leadFraming'] !== true) {
+    return false
+  }
+  return (
+    leadAgent !== null &&
+    leadAgent.runId === run.id &&
+    isLeadCoordinatorAgent(leadAgent) &&
+    !TERMINAL_AGENT_STATUSES.has(leadAgent.status)
+  )
+}
+
+function isChildUnderLeadCoordinator(
+  run: Pick<RunRecord, 'config'>,
+  agent: Pick<AgentRecord, 'id' | 'parentId' | 'depth'>,
+  parent: Pick<AgentRecord, 'id' | 'parentId' | 'depth'> | null,
+): boolean {
+  if (isLeadCoordinatorAgent(agent) || agent.depth <= 0) {
+    return false
+  }
+  if (run.config['leadFraming'] === false) {
+    return false
+  }
+  return run.config['leadFraming'] === true || (parent !== null && isLeadCoordinatorAgent(parent))
+}
+
 export function buildWorkerSystemPrompt(params: {
   readonly run: RunRecord
   readonly agent: AgentRecord
@@ -276,6 +313,13 @@ export function buildWorkerSystemPrompt(params: {
       : `Open-ended mode: every \`propose_solution\` is audited by an independent Adversarial Critic before advancing to human review. Back up claims with concrete evidence, tests, or artifacts.`
 
   if (isLeadCoordinatorAgent(agent)) {
+    const openEndedSynthesisLines =
+      run.verifyCmd === null
+        ? [
+            '- **Final Synthesis Ownership:** You own final synthesis and calling `propose_solution` for the complete run answer. Specialist children deliver their verified findings to `#findings` for you to integrate rather than ending the run on a narrow sub-slice.',
+            '- **Synthesis Readiness:** Only submit your final synthesized `propose_solution` once all active child tracks have reported their findings or settled (`completed` / `failed` / `pruned`), or explicitly note any still-running child tracks and why their pending work is not required.',
+          ]
+        : []
     return [
       `You are root framing coordinator \`${agent.id}\` (profile: \`${agent.profileName}\`, depth 0/${String(run.maxDepth)}) inside a recursive **sprawl** swarm (run \`${run.id}\`).`,
       '',
@@ -283,7 +327,8 @@ export function buildWorkerSystemPrompt(params: {
       `- **Phase 1 (Quick Frame & Fan-Out):** Quickly inspect the problem statement and workspace, post a concise shared problem framing to \`"scoped"\` (\`#root\`), and call \`spawn_children\` with **1 to ${String(run.branchFactor)}** genuinely distinct, problem-tailored hypotheses and angles (\`a1..aK\` at depth 1).`,
       '- **Dynamic Fan-Out:** You choose how many children genuinely fit the problem decomposition (`1` up to `min(maxBranch, remainingBudget)`). Never invent filler branches.',
       '- **Do Not Solve Solo:** Do not spend multiple turns trying to solve a hard problem alone—fan out specialist workers quickly unless the problem is genuinely trivial and immediately solvable via `propose_solution`.',
-      '- **Phase 2 (Sleep & Coordinate):** Calling `spawn_children` transitions you immediately to `sleeping` while your workers collaborate peer-to-peer on `#root`, `#findings`, and `#dead-ends`. You wake automatically on `#findings`, child questions/stalls, or child proposals to steer (`post_message` to `"children"`/`"scoped"`), prune dead-end root branches (`prune_branch`), or synthesize the strongest combined proposal (`propose_solution`).',
+      '- **Phase 2 (Sleep & Coordinate):** Calling `spawn_children` transitions you immediately to `sleeping` while your workers collaborate peer-to-peer on `#root`, `#findings`, and `#dead-ends`. You wake automatically on `#findings`, child questions/stalls, or child deliverables to steer (`post_message` to `"children"`/`"scoped"`), prune dead-end root branches (`prune_branch`), or synthesize the strongest combined proposal (`propose_solution`).',
+      ...openEndedSynthesisLines,
       '',
       '## Environment & Isolation',
       modeGuidance,
@@ -298,12 +343,25 @@ export function buildWorkerSystemPrompt(params: {
     ].join('\n')
   }
 
+  const underLeadCoordinator = isChildUnderLeadCoordinator(run, agent, parent)
   const parentSection =
     parent !== null
       ? parent.id === LEAD_COORDINATOR_AGENT_ID
-        ? `You were spawned by root framing coordinator \`${parent.id}\` (depth 0) onto \`#root\`. Collaborate peer-to-peer with your siblings on \`"scoped"\` (\`#root\`), share verified breakthroughs on \`#findings\`, and log disproved approaches on \`#dead-ends\`.`
-        : `You were spawned by parent agent \`${parent.id}\` (depth ${String(parent.depth)}) to investigate a specialized sub-angle.`
+        ? `You were spawned by root framing coordinator \`${parent.id}\` (depth 0) onto \`#root\`. Collaborate peer-to-peer with your siblings on \`"scoped"\` (\`#root\`), deliver your verified specialist findings to \`#findings\` (which notifies \`${parent.id}\`), and log disproved approaches on \`#dead-ends\`.`
+        : underLeadCoordinator
+          ? `You were spawned by parent agent \`${parent.id}\` (depth ${String(parent.depth)}) under root lead coordinator \`${LEAD_COORDINATOR_AGENT_ID}\` to investigate a specialized sub-angle. Deliver verified findings to \`#findings\` so \`${LEAD_COORDINATOR_AGENT_ID}\` can synthesize the complete answer.`
+          : `You were spawned by parent agent \`${parent.id}\` (depth ${String(parent.depth)}) to investigate a specialized sub-angle.`
       : `You are a root cohort worker (depth 0).`
+
+  const proposeSolutionLine =
+    underLeadCoordinator && run.verifyCmd === null
+      ? `- \`propose_solution({ summary, artifacts? })\` — **Reserved for root lead \`${LEAD_COORDINATOR_AGENT_ID}\`'s final synthesis.** Deliver your specialist results to \`"findings"\` (\`#findings\`) and notify \`${LEAD_COORDINATOR_AGENT_ID}\` instead of ending the run on a narrow sub-slice. If you call \`propose_solution\` while \`${LEAD_COORDINATOR_AGENT_ID}\` is active, it is routed to \`#findings\` as a branch deliverable to wake \`${LEAD_COORDINATOR_AGENT_ID}\` rather than opening a run-ending Human Gate.`
+      : '- `propose_solution({ summary, artifacts? })` — Submit a verified or evidence-backed solution from your workspace.'
+
+  const closingDirective =
+    underLeadCoordinator && run.verifyCmd === null
+      ? `Stay concrete: use \`"scoped"\` (\`#root\` / \`#cohort-*\`) for quick sibling/parent coordination, questions, and division of work; deliver your verified specialist findings and evidence to \`#findings\` so \`${LEAD_COORDINATOR_AGENT_ID}\` can synthesize the final \`propose_solution\`; log disproved approaches to \`#dead-ends\`; and never fabricate verification results.`
+      : 'Stay concrete: use `"scoped"` (`#root` / `#cohort-*`) for quick sibling/parent coordination, questions, and division of work; reserve `#findings` for verified breakthroughs and `#dead-ends` for disproved approaches; and never fabricate verification results.'
 
   return [
     `You are agent \`${agent.id}\` (profile: \`${agent.profileName}\`, depth ${String(agent.depth)}/${String(run.maxDepth)}) inside a recursive **sprawl** swarm (run \`${run.id}\`).`,
@@ -327,9 +385,9 @@ export function buildWorkerSystemPrompt(params: {
     '- `read_messages({ channel?, unread_only?, limit? })` — Pull unread peer messages across subscribed channels.',
     `- \`spawn_children({ children })\` — If stuck or a problem splits cleanly, spawn between 1 and ${String(run.branchFactor)} children (up to remaining agent budget) with genuinely distinct \`hypothesis\` and \`angle\` fields (remaining depth budget: ${String(remainingDepth)}). Choose only as many branches as genuinely fit the decomposition. Spawning transitions you to sleeping coordinator mode until children report back.`,
     '- `prune_branch({ child_agent_id, reason })` — As a parent coordinator, prune dead-end child subtrees and log why to `#dead-ends`.',
-    '- `propose_solution({ summary, artifacts? })` — Submit a verified or evidence-backed solution from your workspace.',
+    proposeSolutionLine,
     '',
-    'Stay concrete: use `"scoped"` (`#root` / `#cohort-*`) for quick sibling/parent coordination, questions, and division of work; reserve `#findings` for verified breakthroughs and `#dead-ends` for disproved approaches; and never fabricate verification results.',
+    closingDirective,
   ].join('\n')
 }
 
@@ -413,11 +471,16 @@ export function buildWorkerInitialPrompt(params: {
 
   appendRecentBoardHighlights(lines, findings, deadEnds)
 
+  const underLeadCoordinator = isChildUnderLeadCoordinator(run, agent, parent)
   lines.push(
     '',
     resumed
-      ? 'This run was resumed after an interruption. Inspect your current workspace state, check unread messages, and continue making progress toward a solution.'
-      : 'Begin investigating your assigned hypothesis and angle. Use `"scoped"` (`#root` / `#cohort-*`) for quick sibling/parent coordination, questions, and division of work; reserve `#findings` for verified breakthroughs and `#dead-ends` for disproved approaches; spawn diverse children if blocked; or call `propose_solution` when ready.',
+      ? underLeadCoordinator && run.verifyCmd === null
+        ? `This run was resumed after an interruption. Inspect your current workspace state, check unread messages, and deliver verified specialist findings to \`#findings\` so root lead \`${LEAD_COORDINATOR_AGENT_ID}\` can synthesize the final answer.`
+        : 'This run was resumed after an interruption. Inspect your current workspace state, check unread messages, and continue making progress toward a solution.'
+      : underLeadCoordinator && run.verifyCmd === null
+        ? `Begin investigating your assigned specialist track. Use \`"scoped"\` (\`#root\` / \`#cohort-*\`) for quick sibling/parent coordination, deliver your verified findings and evidence to \`#findings\` (which notifies \`${LEAD_COORDINATOR_AGENT_ID}\`), log disproved paths to \`#dead-ends\`, and spawn children only if your slice splits cleanly. Root lead \`${LEAD_COORDINATOR_AGENT_ID}\` owns final synthesis and calling \`propose_solution\`.`
+        : 'Begin investigating your assigned hypothesis and angle. Use `"scoped"` (`#root` / `#cohort-*`) for quick sibling/parent coordination, questions, and division of work; reserve `#findings` for verified breakthroughs and `#dead-ends` for disproved approaches; spawn diverse children if blocked; or call `propose_solution` when ready.',
   )
 
   return lines.join('\n')
@@ -469,6 +532,76 @@ export function formatParentStallAlert(params: {
     `- Angle: ${params.child.angle}`,
     `- Detail: ${params.detail}`,
     'As parent coordinator, decide whether to steer the child via `post_message({ channel: "children", ... })`, call `prune_branch` to cut losses and record `#dead-ends`, synthesize child findings into `propose_solution`, or spawn a fresh exploration cohort if budget allows.',
+  ].join('\n')
+}
+
+export interface ChildTrackStatusSummary {
+  readonly agentId: string
+  readonly status: AgentRecord['status']
+  readonly reported: boolean
+  readonly hypothesis: string
+}
+
+export function formatChildDeliverableForLeadPrompt(params: {
+  readonly child: AgentRecord
+  readonly proposalId: string
+  readonly summary: string
+  readonly artifacts?: readonly string[]
+  readonly trackStatuses: readonly ChildTrackStatusSummary[]
+  readonly activeUnreportedIds: readonly string[]
+}): string {
+  const { child, proposalId, summary, artifacts = [], trackStatuses, activeUnreportedIds } = params
+  const lines: string[] = [
+    `Specialist child branch \`${child.id}\` (depth ${String(child.depth)}) submitted a branch deliverable (\`${proposalId}\`), which was routed to \`#findings\` for your synthesis instead of opening a premature Human Gate.`,
+    `- **Hypothesis:** ${child.hypothesis}`,
+    `- **Angle:** ${child.angle}`,
+    '',
+    '### Deliverable Summary',
+    summary.trim(),
+  ]
+
+  if (artifacts.length > 0) {
+    lines.push('', `- **Artifacts:** ${artifacts.join(', ')}`)
+  }
+
+  if (trackStatuses.length > 0) {
+    lines.push('', '### Child Track Status')
+    for (const track of trackStatuses) {
+      const stateLabel = track.reported
+        ? `${track.status}, reported`
+        : `${track.status}, not yet reported`
+      lines.push(`- \`${track.agentId}\` (${stateLabel}): ${track.hypothesis}`)
+    }
+  }
+
+  if (activeUnreportedIds.length > 0) {
+    lines.push(
+      '',
+      `Still-active unreported child track(s): ${activeUnreportedIds.map((id) => `\`${id}\``).join(', ')}.`,
+      'Wait for remaining active child tracks to report or settle (or steer/prune them) before calling `propose_solution` — or, if synthesizing early, explicitly note which tracks are still running and why their pending work is not required.',
+    )
+  } else {
+    lines.push(
+      '',
+      'All child tracks have reported or settled. Synthesize the combined verified findings into the complete run answer and call `propose_solution` (or steer/expand if critical gaps remain).',
+    )
+  }
+
+  return lines.join('\n')
+}
+
+export function formatLeadSynthesisDeferredPrompt(params: {
+  readonly proposalId: string
+  readonly activeUnreportedChildren: readonly Pick<AgentRecord, 'id' | 'status' | 'hypothesis'>[]
+}): string {
+  const activeList = params.activeUnreportedChildren
+    .map((child) => `- \`${child.id}\` (${child.status}): ${child.hypothesis}`)
+    .join('\n')
+  return [
+    `Your \`propose_solution\` (\`${params.proposalId}\`) was deferred because ${String(params.activeUnreportedChildren.length)} active child track(s) have not yet reported findings or settled, and your proposal did not explicitly note them:`,
+    activeList,
+    '',
+    'Either wait for these active child tracks to report/settle (or steer/prune them), OR re-submit `propose_solution` explicitly noting which child tracks are still running and why their pending work is not required.',
   ].join('\n')
 }
 

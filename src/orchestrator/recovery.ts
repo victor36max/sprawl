@@ -474,7 +474,24 @@ export async function recoverResumedRunState(params: {
     store.updateRunStatus(run.id, 'running')
   }
 
+  const handledProposalIds = new Set<string>()
+  for (const event of store.listEvents(run.id)) {
+    if (
+      event.kind === 'child_proposal_routed_to_lead' ||
+      event.kind === 'lead_synthesis_deferred'
+    ) {
+      const pid = event.payload['proposalId']
+      if (typeof pid === 'string') {
+        handledProposalIds.add(pid)
+      }
+    }
+  }
+
   for (const proposal of allProposals) {
+    if (handledProposalIds.has(proposal.id)) {
+      evaluator.markEvaluated(proposal.id)
+      continue
+    }
     const needsVerify =
       run.verifyCmd !== null
         ? proposal.verifierExitCode === null

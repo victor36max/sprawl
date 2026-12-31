@@ -9,15 +9,15 @@ import {
   visibleWidth,
   wrapTextWithAnsi,
 } from '@earendil-works/pi-tui'
+import { ResultFooterStripComponent, ResultInspectorView } from './result-view'
 import type { ExposureTheme } from './theme'
 import {
   type AgentNodeView,
   buildScoreSparkline,
-  canFollowUpRun,
   type ChannelMessageView,
   type ExposureState,
+  hasResultTab,
   type InspectorTab,
-  isTerminalRunStatus,
   type NarrowPane,
   PROSE_MAX_MEASURE,
   type ScorePointView,
@@ -37,6 +37,7 @@ interface TabSpec {
   readonly wideLabel: string
   readonly mediumLabel: string
   readonly narrowLabel: string
+  readonly ultraCompactLabel: string
   readonly count?: number
 }
 
@@ -49,6 +50,7 @@ interface TabSpan {
 export class InspectorTabBarComponent implements Component {
   private activePane: NarrowPane
   private unread: InspectorUnreadCounts
+  private showResultTab: boolean
   private readonly mode: ViewportBreakpoint
   private readonly theme: ExposureTheme
   private spans: TabSpan[] = []
@@ -60,16 +62,20 @@ export class InspectorTabBarComponent implements Component {
     unread: InspectorUnreadCounts,
     theme: ExposureTheme,
     mode: ViewportBreakpoint = 'wide',
+    showResultTab = false,
   ) {
     this.activePane = activePane
     this.unread = unread
     this.theme = theme
     this.mode = mode
+    this.showResultTab = showResultTab
   }
 
-  update(activePane: NarrowPane, unread: InspectorUnreadCounts): void {
+  update(activePane: NarrowPane, unread: InspectorUnreadCounts, showResultTab?: boolean): void {
+    const nextShowResult = showResultTab ?? this.showResultTab
     if (
       this.activePane === activePane &&
+      this.showResultTab === nextShowResult &&
       this.unread.channel === unread.channel &&
       this.unread.findings === unread.findings &&
       this.unread.deadEnds === unread.deadEnds &&
@@ -79,6 +85,7 @@ export class InspectorTabBarComponent implements Component {
     }
     this.activePane = activePane
     this.unread = unread
+    this.showResultTab = nextShowResult
     this.invalidate()
   }
 
@@ -104,6 +111,7 @@ export class InspectorTabBarComponent implements Component {
         wideLabel: 'Channel',
         mediumLabel: 'Chan',
         narrowLabel: 'Chan',
+        ultraCompactLabel: 'Ch',
         count: this.unread.channel,
       },
       {
@@ -112,6 +120,7 @@ export class InspectorTabBarComponent implements Component {
         wideLabel: '#findings',
         mediumLabel: 'Find',
         narrowLabel: 'Find',
+        ultraCompactLabel: 'Fn',
         count: this.unread.findings,
       },
       {
@@ -120,6 +129,7 @@ export class InspectorTabBarComponent implements Component {
         wideLabel: '#dead-ends',
         mediumLabel: 'Dead',
         narrowLabel: 'Dead',
+        ultraCompactLabel: 'Dd',
         count: this.unread.deadEnds,
       },
       {
@@ -128,9 +138,20 @@ export class InspectorTabBarComponent implements Component {
         wideLabel: 'Stream',
         mediumLabel: 'Log',
         narrowLabel: 'Log',
+        ultraCompactLabel: 'Lg',
         count: this.unread.stream,
       },
     ]
+    if (this.showResultTab) {
+      base.push({
+        id: 'result',
+        key: '5',
+        wideLabel: 'Result',
+        mediumLabel: 'Res',
+        narrowLabel: 'Res',
+        ultraCompactLabel: 'Res',
+      })
+    }
     if (this.mode === 'narrow') {
       return [
         {
@@ -139,6 +160,7 @@ export class InspectorTabBarComponent implements Component {
           wideLabel: 'Tree',
           mediumLabel: 'Tree',
           narrowLabel: 'Tree',
+          ultraCompactLabel: 'Tr',
         },
         ...base,
       ]
@@ -168,8 +190,10 @@ export class InspectorTabBarComponent implements Component {
 
     const gapSlots = Math.max(0, specs.length - 1)
     const compactWidthWithGap2 = 1 + compactContentWidth + gapSlots * 2
+    const compactWidthWithGap1 = 1 + compactContentWidth + gapSlots
 
     let compact: boolean
+    let ultraCompact = false
     let gap: number
     if (this.mode === 'wide') {
       if (1 + wideContentWidth + gapSlots * 3 <= safeWidth) {
@@ -184,13 +208,16 @@ export class InspectorTabBarComponent implements Component {
       } else {
         compact = true
         gap = compactWidthWithGap2 <= safeWidth ? 2 : 1
+        ultraCompact = compactWidthWithGap1 > safeWidth
       }
     } else if (this.mode === 'medium') {
       compact = true
       gap = compactWidthWithGap2 <= safeWidth ? 2 : 1
+      ultraCompact = compactWidthWithGap1 > safeWidth
     } else {
       compact = true
       gap = 1
+      ultraCompact = compactWidthWithGap1 > safeWidth
     }
     const { theme } = this
 
@@ -216,8 +243,16 @@ export class InspectorTabBarComponent implements Component {
             ? `·${String(spec.count)}`
             : ` (${String(spec.count)})`
           : ''
-      const baseName = isNarrow ? spec.narrowLabel : compact ? spec.mediumLabel : spec.wideLabel
-      const rawText = `[${spec.key}] ${baseName}${countSuffix}`
+      const baseName = ultraCompact
+        ? spec.ultraCompactLabel
+        : isNarrow
+          ? spec.narrowLabel
+          : compact
+            ? spec.mediumLabel
+            : spec.wideLabel
+      const rawText = ultraCompact
+        ? `${spec.key}:${baseName}${countSuffix}`
+        : `[${spec.key}] ${baseName}${countSuffix}`
       const textWidth = visibleWidth(rawText)
 
       const start = cursor
@@ -560,64 +595,15 @@ export class FindingsInspectorView implements Component {
     lines.push(theme.paintLine(` ${legend}`, safeWidth, 'Z2'))
     lines.push(theme.paintLine('', safeWidth, 'Z3'))
 
-    if (state.completion && isTerminalRunStatus(state.status)) {
-      const completion = state.completion
-      const isCompleted = completion.outcome === 'completed'
-      const bodyParts: string[] = []
-      if (completion.winnerSummary) {
-        bodyParts.push(completion.winnerSummary)
-      }
-      if (completion.promotionTarget) {
-        bodyParts.push(`**Promoted:** ${completion.promotionTarget}`)
-      }
-      if (completion.reportPath) {
-        bodyParts.push(`**Report:** \`${completion.reportPath}\``)
-      }
-      if (completion.message && completion.message !== completion.winnerSummary) {
-        bodyParts.push(completion.message)
-      }
-      if (canFollowUpRun(state)) {
-        bodyParts.push('Press `[f]` to send a follow-up to `a0`, or `[q]` to exit.')
-      }
-
+    if (state.findings.length === 0) {
       lines.push(
-        ...renderSheetLines(
-          {
-            id: -2,
-            channelKind: 'findings',
-            agentId: completion.winnerAgentId ?? null,
-            senderLabel: completion.winnerAgentId ?? 'sprawl',
-            badge: isCompleted
-              ? 'RESULT · COMPLETE'
-              : `RESULT · ${completion.outcome.toUpperCase()}`,
-            statusTag: completion.winnerAgentId
-              ? `WINNER ${completion.winnerAgentId}`
-              : state.status.toUpperCase(),
-            highlighted: isCompleted,
-            isConflict: !isCompleted,
-            title: isCompleted
-              ? 'Winning response ready'
-              : `Run ${completion.outcome} — ready for follow-up or exit`,
-            body: bodyParts.join('\n\n') || `Run ${state.runId} finished (${completion.outcome}).`,
-            createdAt: '',
-          },
+        ...renderEmptySheet(
+          'No verified #findings yet',
+          'Distilled breakthroughs, numeric score jumps, and Critic-approved records posted by active branches will accumulate here.',
           safeWidth,
           theme,
         ),
       )
-    }
-
-    if (state.findings.length === 0) {
-      if (!(state.completion && isTerminalRunStatus(state.status))) {
-        lines.push(
-          ...renderEmptySheet(
-            'No verified #findings yet',
-            'Distilled breakthroughs, numeric score jumps, and Critic-approved records posted by active branches will accumulate here.',
-            safeWidth,
-            theme,
-          ),
-        )
-      }
     } else {
       for (const finding of state.findings) {
         lines.push(...renderSheetLines(finding, safeWidth, theme))
@@ -824,12 +810,16 @@ export class InspectorPane {
   readonly findingsView: FindingsInspectorView
   readonly deadEndsView: DeadEndsInspectorView
   readonly streamView: StreamInspectorView
+  readonly resultView: ResultInspectorView
+  readonly resultFooter: ResultFooterStripComponent
 
   readonly channelScroll: ScrollView
   readonly findingsScroll: ScrollView
   readonly findingsContainer: VStack
   readonly deadEndsScroll: ScrollView
   readonly streamScroll: ScrollView
+  readonly resultScroll: ScrollView
+  readonly resultContainer: VStack
 
   readonly container: VStack
   readonly mediumContainer: VStack | undefined
@@ -845,7 +835,8 @@ export class InspectorPane {
     mode: ViewportBreakpoint = 'wide',
   ) {
     this.activeTab = activeTab
-    this.tabBar = new InspectorTabBarComponent(activeTab, unread, theme, mode)
+    const showResultTab = hasResultTab(state)
+    this.tabBar = new InspectorTabBarComponent(activeTab, unread, theme, mode, showResultTab)
     const clickableTabs = createClickableTabBar(this.tabBar, callbacks.onSelectPane)
 
     this.trajectoryStrip = new ScoreTrajectoryStripComponent(state.scoreTrajectory, theme)
@@ -853,6 +844,8 @@ export class InspectorPane {
     this.findingsView = new FindingsInspectorView(state, theme)
     this.deadEndsView = new DeadEndsInspectorView(state, theme)
     this.streamView = new StreamInspectorView(state, selectedAgent, theme)
+    this.resultView = new ResultInspectorView(state, theme)
+    this.resultFooter = new ResultFooterStripComponent(state, theme)
 
     const scrollbarTrackStyle = (text: string): string => theme.style(text, 'Z5')
     const scrollbarThumbStyle = (text: string): string => theme.style(text, 'Z7')
@@ -904,6 +897,28 @@ export class InspectorPane {
       scrollbarTrackStyle,
       scrollbarThumbStyle,
     })
+    this.resultScroll = new ScrollView(this.resultView, {
+      follow: 'none',
+      primary: true,
+      overscroll: 'chain',
+      scrollbar: 'auto',
+      scrollbarTrackStyle,
+      scrollbarThumbStyle,
+    })
+    this.resultContainer = new VStack([
+      {
+        component: this.resultScroll,
+        basis: 0,
+        grow: 1,
+        minSize: 1,
+      },
+      {
+        component: this.resultFooter,
+        basis: 1,
+        minSize: 1,
+        maxSize: 1,
+      },
+    ])
 
     const buildPaneContainer = (tabHeader: MouseRegion): VStack =>
       new VStack([
@@ -936,12 +951,25 @@ export class InspectorPane {
           minSize: 1,
           visible: () => this.activeTab === 'stream',
         },
+        {
+          component: this.resultContainer,
+          basis: 0,
+          grow: 1,
+          minSize: 1,
+          visible: () => this.activeTab === 'result',
+        },
       ])
 
     this.container = buildPaneContainer(clickableTabs)
 
     if (mode === 'wide') {
-      this.mediumTabBar = new InspectorTabBarComponent(activeTab, unread, theme, 'medium')
+      this.mediumTabBar = new InspectorTabBarComponent(
+        activeTab,
+        unread,
+        theme,
+        'medium',
+        showResultTab,
+      )
       const clickableMediumTabs = createClickableTabBar(this.mediumTabBar, callbacks.onSelectPane)
       this.mediumContainer = buildPaneContainer(clickableMediumTabs)
     }
@@ -955,6 +983,8 @@ export class InspectorPane {
         return this.findingsScroll
       case 'dead-ends':
         return this.deadEndsScroll
+      case 'result':
+        return this.resultScroll
       case 'stream':
       default:
         return this.streamScroll
@@ -968,12 +998,15 @@ export class InspectorPane {
     unread: InspectorUnreadCounts,
   ): void {
     this.activeTab = activeTab
-    this.tabBar.update(activeTab, unread)
-    this.mediumTabBar?.update(activeTab, unread)
+    const showResultTab = hasResultTab(state)
+    this.tabBar.update(activeTab, unread, showResultTab)
+    this.mediumTabBar?.update(activeTab, unread, showResultTab)
     this.trajectoryStrip.setPoints(state.scoreTrajectory)
     this.channelView.setState(state, selectedAgent)
     this.findingsView.setState(state)
     this.deadEndsView.setState(state)
     this.streamView.setState(state, selectedAgent)
+    this.resultView.setState(state)
+    this.resultFooter.setState(state)
   }
 }

@@ -7,7 +7,9 @@ import {
   buildWorkerInitialPrompt,
   buildWorkerSystemPrompt,
   detectRootHypothesisDomain,
+  formatChildDeliverableForLeadPrompt,
   formatLeadFramingNudgePrompt,
+  formatLeadSynthesisDeferredPrompt,
   formatParentChildCompletionAlert,
   formatParentStallAlert,
   formatUnreadMessagesDigest,
@@ -365,6 +367,9 @@ describe('orchestrator/prompts', () => {
     expect(sysPrompt).toContain('Frame & Fan-Out Root Coordinator')
     expect(sysPrompt).toContain('1 to 3')
     expect(sysPrompt).toContain('prune_branch')
+    // Objective verifier runs (verifyCmd !== null) must not claim open-ended Final Synthesis Ownership
+    expect(sysPrompt).not.toContain('Final Synthesis Ownership')
+    expect(sysPrompt).not.toContain('Synthesis Readiness')
 
     const initPrompt = buildWorkerInitialPrompt({
       run: SAMPLE_RUN,
@@ -402,5 +407,81 @@ describe('orchestrator/prompts', () => {
       existingChildren: [],
     })
     expect(clampedFallback).toHaveLength(2)
+
+    // Open-ended leadFraming prompts: children deliver findings to #findings; a0 owns final synthesis
+    const openEndedLeadRun: RunRecord = {
+      ...SAMPLE_RUN,
+      verifyCmd: null,
+      verifyMode: null,
+      verifyDirection: null,
+      targetScore: null,
+      config: { leadFraming: true },
+    }
+    const openEndedLeadSys = buildWorkerSystemPrompt({
+      run: openEndedLeadRun,
+      agent: leadAgent,
+      parent: null,
+      sharedDir: '/tmp/shared',
+    })
+    expect(openEndedLeadSys).toContain('Final Synthesis Ownership')
+    expect(openEndedLeadSys).toContain('Synthesis Readiness')
+
+    const specialistChild: AgentRecord = {
+      ...SAMPLE_AGENT,
+      id: 'a1',
+      parentId: 'a0',
+      depth: 1,
+    }
+    const specialistSys = buildWorkerSystemPrompt({
+      run: openEndedLeadRun,
+      agent: specialistChild,
+      parent: leadAgent,
+      sharedDir: '/tmp/shared',
+    })
+    expect(specialistSys).toContain("Reserved for root lead `a0`'s final synthesis")
+    expect(specialistSys).toContain('routed to `#findings` as a branch deliverable')
+
+    const specialistInit = buildWorkerInitialPrompt({
+      run: openEndedLeadRun,
+      agent: specialistChild,
+      parent: leadAgent,
+      findings: [],
+      deadEnds: [],
+      resumed: false,
+    })
+    expect(specialistInit).toContain('Root lead `a0` owns final synthesis')
+
+    const deliverableWithActive = formatChildDeliverableForLeadPrompt({
+      child: specialistChild,
+      proposalId: 'p-child-1',
+      summary: 'Verified sub-slice findings',
+      artifacts: ['slice.md'],
+      trackStatuses: [
+        { agentId: 'a1', status: 'sleeping', reported: true, hypothesis: 'Slice 1' },
+        { agentId: 'a2', status: 'running', reported: false, hypothesis: 'Slice 2' },
+      ],
+      activeUnreportedIds: ['a2'],
+    })
+    expect(deliverableWithActive).toContain('routed to `#findings`')
+    expect(deliverableWithActive).toContain('Still-active unreported child track(s): `a2`')
+
+    const deliverableAllDone = formatChildDeliverableForLeadPrompt({
+      child: specialistChild,
+      proposalId: 'p-child-2',
+      summary: 'Final slice',
+      trackStatuses: [
+        { agentId: 'a1', status: 'completed', reported: true, hypothesis: 'Slice 1' },
+        { agentId: 'a2', status: 'completed', reported: true, hypothesis: 'Slice 2' },
+      ],
+      activeUnreportedIds: [],
+    })
+    expect(deliverableAllDone).toContain('All child tracks have reported or settled')
+
+    const deferredNotice = formatLeadSynthesisDeferredPrompt({
+      proposalId: 'p-lead-early',
+      activeUnreportedChildren: [{ id: 'a2', status: 'running', hypothesis: 'Slice 2' }],
+    })
+    expect(deferredNotice).toContain('deferred')
+    expect(deferredNotice).toContain('`a2` (running)')
   })
 })

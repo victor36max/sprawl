@@ -4121,4 +4121,159 @@ describe('SwarmOrchestrator stateful lifecycle tests', () => {
     expect(store.getAgentChildren('a0').map((c) => c.id)).toEqual(['a1', 'a2', 'a3'])
     expect(harness.getActiveHandleIds()).toEqual([])
   })
+
+  it('routes child propose_solution to #findings and wakes a0 for lead synthesis before opening Human Gate under leadFraming', async () => {
+    const rootDir = makeTempDir('sprawl-orch-lead-gate-')
+    const store = SprawlStore.open(':memory:')
+    openStores.push(store)
+
+    const detection = await detectWorkspace(rootDir)
+    const wm = createWorkspaceManager({
+      runId: 'orch-lead-gate',
+      detection,
+      runDir: join(rootDir, '.sprawl', 'runs', 'orch-lead-gate'),
+    })
+
+    const openedGateAgentIds: string[] = []
+    let a0Spawned = false
+    let a0Synthesized = false
+    let a1Proposed = false
+    let a2Posted = false
+
+    const harness = createScriptedDrivers({
+      scripts: (agentId) => {
+        if (agentId.startsWith('critic-')) {
+          return {
+            async onStart(ctx) {
+              ctx.queue.push({
+                type: 'text',
+                text: JSON.stringify({
+                  verdict: 'approved',
+                  critique: 'Verified full synthesis from lead coordinator.',
+                  issues: [],
+                }),
+              })
+              ctx.queue.push({ type: 'turn_complete' })
+            },
+          }
+        }
+        if (agentId === 'a0') {
+          return {
+            async onStart(ctx) {
+              a0Spawned = true
+              await ctx.mcp('spawn_children', {
+                children: [
+                  {
+                    hypothesis: 'Analyze regional latency budgets and failover SLAs',
+                    angle: 'Latency profiling',
+                  },
+                  {
+                    hypothesis: 'Audit multi-region egress cost and capacity bounds',
+                    angle: 'Cost economics',
+                  },
+                ],
+              })
+              ctx.queue.push({ type: 'turn_complete' })
+            },
+            async onTurn(ctx, message) {
+              // Synthesize once both a1's routed deliverable and a2's finding are available
+              const findings = store.listChannelMessages(
+                'orch-lead-gate',
+                store.getChannelByName('orch-lead-gate', '#findings')!.id,
+              )
+              if (
+                !a0Synthesized &&
+                findings.some((m) => m.body.includes('Latency slice deliverable')) &&
+                findings.some((m) => m.body.includes('Egress cost reduced by 38%'))
+              ) {
+                a0Synthesized = true
+                await ctx.mcp('propose_solution', {
+                  summary:
+                    '# Final Lead Synthesis\n\nIntegrated latency slice deliverable and 38% egress cost reduction.',
+                })
+              } else {
+                ctx.queue.push({
+                  type: 'text',
+                  text: `Waiting for remaining child track after update: ${message.slice(0, 60)}`,
+                })
+              }
+              ctx.queue.push({ type: 'turn_complete' })
+            },
+          }
+        }
+        if (agentId === 'a1') {
+          return {
+            async onStart(ctx) {
+              if (!a1Proposed) {
+                a1Proposed = true
+                // Child mistakenly calls propose_solution -> must route to #findings + wake a0 instead of opening Human Gate
+                await ctx.mcp('propose_solution', {
+                  summary: 'Latency slice deliverable: p99 cut to 12ms.',
+                })
+              }
+              ctx.queue.push({ type: 'turn_complete' })
+            },
+          }
+        }
+        if (agentId === 'a2') {
+          return {
+            async onStart(ctx) {
+              await new Promise((resolve) => setTimeout(resolve, 35))
+              if (!a2Posted) {
+                a2Posted = true
+                await ctx.mcp('post_message', {
+                  channel: 'findings',
+                  body: 'Egress cost reduced by 38% via tiered PoP shielding.',
+                })
+              }
+              ctx.queue.push({ type: 'turn_complete' })
+            },
+          }
+        }
+        return {
+          async onStart(ctx) {
+            ctx.queue.push({ type: 'turn_complete' })
+          },
+        }
+      },
+    })
+
+    const orch = trackOrchestrator(
+      createSwarmOrchestrator({
+        store,
+        workspaceManager: wm,
+        drivers: harness.drivers,
+        config: makeConfig({
+          branchFactor: 2,
+          leadFraming: true,
+          maxDepth: 2,
+          maxAgents: 6,
+          maxConcurrent: 3,
+          headless: false,
+        }),
+        prompt: 'Design a multi-region edge caching architecture',
+        runId: 'orch-lead-gate',
+        watchdog: { intervalMs: 50, defaultIdleMs: 30_000 },
+      }),
+    )
+
+    orch.onEvent((event) => {
+      if (event.type === 'human_gate_opened') {
+        openedGateAgentIds.push(event.gate.agent.id)
+        void orch.acceptHumanGate(event.gate.proposal.id)
+      }
+    })
+
+    const result = await orch.start()
+
+    expect(a0Spawned).toBe(true)
+    expect(a1Proposed).toBe(true)
+    expect(a2Posted).toBe(true)
+    expect(a0Synthesized).toBe(true)
+    expect(openedGateAgentIds).toEqual(['a0'])
+    expect(result.outcome).toBe('accepted')
+    expect(result.winnerAgent?.id).toBe('a0')
+    expect(result.winnerProposal?.summary).toContain('Final Lead Synthesis')
+    expect(harness.getActiveHandleIds()).toEqual([])
+  })
 })

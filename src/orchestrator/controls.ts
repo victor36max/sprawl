@@ -9,6 +9,8 @@ import {
   formatLeadFramingNudgePrompt,
   formatParentChildCompletionAlert,
   formatParentStallAlert,
+  isOpenEndedLeadFramingActive,
+  LEAD_COORDINATOR_AGENT_ID,
 } from '@/orchestrator/prompts'
 import type { MessageRouter } from '@/orchestrator/router'
 import type { ConcurrencySemaphore } from '@/orchestrator/semaphore'
@@ -128,13 +130,26 @@ export function notifyParentOfSolutionProposal(
   store: SprawlStore,
   router: MessageRouter,
   proposal: ProposalRecord,
+  configLeadFraming?: boolean,
 ): void {
   const proposer = store.getAgent(proposal.agentId)
   if (proposer === null || proposer.parentId === null) {
     return
   }
   const parent = store.getAgent(proposer.parentId)
-  if (parent !== null && parent.status === 'sleeping') {
+  if (parent === null || TERMINAL_AGENT_STATUSES.has(parent.status)) {
+    return
+  }
+  // Under open-ended leadFraming, ProposalEvaluator routes non-root child proposals to
+  // #findings and delivers a structured child-deliverable wake prompt directly to a0.
+  const run = store.getRun(proposal.runId)
+  if (run !== null && proposer.depth > 0) {
+    const lead = store.getAgent(LEAD_COORDINATOR_AGENT_ID)
+    if (isOpenEndedLeadFramingActive(run, lead, configLeadFraming)) {
+      return
+    }
+  }
+  if (parent.status === 'sleeping') {
     router.enqueueDirectPrompt(
       parent.id,
       `Child branch \`${proposer.id}\` called \`propose_solution\` (${proposal.id}): ${proposal.summary}`,

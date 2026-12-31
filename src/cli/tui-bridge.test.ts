@@ -1086,7 +1086,7 @@ describe('TuiOrchestratorBridge', () => {
     expect(printed.join('')).toContain('SPRAWL COMPLETE · run-stay-open')
   })
 
-  it('brings RESULT · COMPLETE into view on enterPostCompletion() across narrow <80-col tree default, non-findings tabs, and scrolled findings', () => {
+  it('brings dedicated [5] Result tab into focus on enterPostCompletion() across narrow <80-col tree default, non-result tabs, and scrolled views, and returns off Result on beginFollowUp()', () => {
     const store = createStore()
     const created = store.createRun({
       id: 'run-view-complete',
@@ -1106,7 +1106,7 @@ describe('TuiOrchestratorBridge', () => {
       angle: 'Coord',
       profileName: 'agy',
       harness: 'agy',
-      status: 'completed',
+      status: 'running',
       workspacePath: '/tmp/view-complete/a0',
       scopedChannelId: created.channels.rootScoped.id,
     })
@@ -1119,14 +1119,29 @@ describe('TuiOrchestratorBridge', () => {
         body: `Historical finding entry #${String(i)} with sufficient detail to fill the viewport height cleanly.`,
       })
     }
+    const critic = store.createAgent({
+      id: 'critic-view-1',
+      runId: 'run-view-complete',
+      depth: 0,
+      role: 'critic',
+      hypothesis: 'Critic',
+      angle: 'Verify',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'completed',
+      workspacePath: '/tmp/view-complete/critic',
+    })
     const proposal = store.createProposal({
       id: 'prop-view-1',
       runId: 'run-view-complete',
       agentId: 'a0',
       summary: 'Final verified answer visible at top',
     })
-    store.setRunWinnerProposal('run-view-complete', proposal.id)
-    store.updateRunStatus('run-view-complete', 'completed')
+    store.recordProposalCriticVerdict(proposal.id, {
+      criticAgentId: critic.id,
+      verdict: 'approved',
+      feedback: 'All synthesis evidence verified.',
+    })
 
     const makeMockOrchestrator = () => ({
       onEvent: () => () => {},
@@ -1173,18 +1188,7 @@ describe('TuiOrchestratorBridge', () => {
       cancel: vi.fn(async () => {}),
     })
 
-    const runResult = {
-      run: store.getRun('run-view-complete')!,
-      outcome: 'solved' as const,
-      winnerProposal: proposal,
-      winnerAgent: a0,
-      promotion: null,
-      reportPath: '/tmp/view-complete/SPRAWL_REPORT.md',
-      stopReason: 'Solved cleanly',
-      durationMs: 3_000,
-    }
-
-    // 1. Narrow 60-col viewport defaults to 'tree' pane -> enterPostCompletion switches to 'findings' and reveals RESULT · COMPLETE
+    // 1. Narrow 60-col viewport starts running on 'tree' pane -> enterPostCompletion switches to 'result' scrolled to top
     const narrowTerm = new VirtualTerminal({ columns: 60, rows: 24 })
     const narrowBridge = new TuiOrchestratorBridge({
       store,
@@ -1198,17 +1202,32 @@ describe('TuiOrchestratorBridge', () => {
     narrowBridge.start()
     expect(narrowBridge.app.getNarrowPane()).toBe('tree')
 
-    narrowBridge.enterPostCompletion(runResult)
+    store.setRunWinnerProposal('run-view-complete', proposal.id)
+    store.updateRunStatus('run-view-complete', 'completed')
+    const completedRunResult = {
+      run: store.getRun('run-view-complete')!,
+      outcome: 'solved' as const,
+      winnerProposal: store.getProposal(proposal.id)!,
+      winnerAgent: a0,
+      promotion: null,
+      reportPath: '/tmp/view-complete/SPRAWL_REPORT.md',
+      stopReason: 'Solved cleanly',
+      durationMs: 3_000,
+    }
+
+    narrowBridge.enterPostCompletion(completedRunResult)
     narrowBridge.app.tui.renderNow()
-    expect(narrowBridge.app.getNarrowPane()).toBe('findings')
-    expect(narrowBridge.app.getActiveTab()).toBe('findings')
+    expect(narrowBridge.app.getNarrowPane()).toBe('result')
+    expect(narrowBridge.app.getActiveTab()).toBe('result')
     expect(narrowBridge.app.getActiveInspectorScrollView().scrollTop).toBe(0)
     const narrowScreen = stripTerminalSequences(narrowBridge.app.tui.getScreenLines().join('\n'))
     expect(narrowScreen).toContain('RESULT · COMPLETE')
     expect(narrowScreen).toContain('Final verified answer visible at top')
+    expect(narrowScreen).toContain('Follow up')
     narrowBridge.stop(false)
 
-    // 2. Wide 120-col viewport scrolled down in #findings and switched to 'stream' -> enterPostCompletion switches back to 'findings' and scrolls to top
+    // 2. Wide 120-col viewport starts running, switches to 'stream', completes -> enterPostCompletion switches to 'result' scrolled to top
+    store.updateRunStatus('run-view-complete', 'running')
     const wideTerm = new VirtualTerminal({ columns: 120, rows: 24 })
     const wideBridge = new TuiOrchestratorBridge({
       store,
@@ -1227,13 +1246,21 @@ describe('TuiOrchestratorBridge', () => {
     wideBridge.app.tui.renderNow()
     expect(wideBridge.app.getActiveTab()).toBe('stream')
 
-    wideBridge.enterPostCompletion(runResult)
+    store.updateRunStatus('run-view-complete', 'completed')
+    wideBridge.enterPostCompletion(completedRunResult)
     wideBridge.app.tui.renderNow()
-    expect(wideBridge.app.getActiveTab()).toBe('findings')
+    expect(wideBridge.app.getActiveTab()).toBe('result')
     expect(wideBridge.app.getActiveInspectorScrollView().scrollTop).toBe(0)
     const wideScreen = stripTerminalSequences(wideBridge.app.tui.getScreenLines().join('\n'))
     expect(wideScreen).toContain('RESULT · COMPLETE')
     expect(wideScreen).toContain('Final verified answer visible at top')
+    expect(wideScreen).toContain('All synthesis evidence verified.')
+    expect(wideScreen).toContain('Ask a0 a follow-up')
+
+    // Transitioning into follow-up hides Result tab and returns to #findings cleanly
+    store.updateRunStatus('run-view-complete', 'running')
+    wideBridge.beginFollowUp()
+    expect(wideBridge.app.getActiveTab()).toBe('findings')
     wideBridge.stop(false)
   })
 

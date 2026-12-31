@@ -24,7 +24,12 @@ import type {
   OrchestratorRunResult,
   SwarmOrchestrator,
 } from '@/orchestrator/index'
-import type { AgentRecord, SprawlStore } from '@/store/index'
+import {
+  isLeadCoordinatorAgent,
+  TERMINAL_AGENT_STATUSES,
+  type AgentRecord,
+  type SprawlStore,
+} from '@/store/index'
 import {
   ExposureRecordTui,
   type AgentNodeView,
@@ -112,15 +117,29 @@ function mapPromotionModeToStrategy(mode: PromotionMode): RepoPromotionStrategy 
 function mapHumanGateView(
   gate: HumanGateState | null,
   stopDelta: string | undefined,
+  workers: readonly AgentRecord[],
 ): HumanGateProposalView | null {
   if (gate === null) {
     return null
   }
+  const activeOtherAgentCount = workers.filter(
+    (worker) => worker.id !== gate.agent.id && !TERMINAL_AGENT_STATUSES.has(worker.status),
+  ).length
+  const activeSiblingCount = workers.filter(
+    (worker) =>
+      worker.id !== gate.agent.id &&
+      worker.parentId === gate.agent.parentId &&
+      !TERMINAL_AGENT_STATUSES.has(worker.status),
+  ).length
   return {
     proposalId: gate.proposal.id,
     agentId: gate.agent.id,
     harness: gate.agent.harness,
     summary: gate.proposal.summary,
+    depth: gate.agent.depth,
+    isRootSynthesis: isLeadCoordinatorAgent(gate.agent),
+    activeSiblingCount,
+    activeOtherAgentCount,
     ...(stopDelta !== undefined ? { deltaLabel: stopDelta } : {}),
     criticVerdict: gate.proposal.criticVerdict ?? 'approved',
     criticNotes:
@@ -389,10 +408,48 @@ export class TuiOrchestratorBridge {
             ? 'cancelled'
             : 'failed'
 
+    const diffStats =
+      result.promotion?.mode === 'repo'
+        ? {
+            filesChanged: result.promotion.diffStats.filesChanged,
+            insertions: result.promotion.diffStats.insertions,
+            deletions: result.promotion.diffStats.deletions,
+            files: result.promotion.diffStats.changedFiles,
+          }
+        : undefined
+
     return {
       outcome,
-      ...(result.winnerAgent !== null ? { winnerAgentId: result.winnerAgent.id } : {}),
-      ...(result.winnerProposal !== null ? { winnerSummary: result.winnerProposal.summary } : {}),
+      ...(result.winnerAgent !== null
+        ? {
+            winnerAgentId: result.winnerAgent.id,
+            winnerHarness: result.winnerAgent.harness,
+            winnerProfile: result.winnerAgent.profileName,
+            winnerHypothesis: result.winnerAgent.hypothesis,
+          }
+        : {}),
+      ...(result.winnerProposal !== null
+        ? {
+            winnerProposalId: result.winnerProposal.id,
+            winnerSummary: result.winnerProposal.summary,
+            ...(result.winnerProposal.criticVerdict !== null
+              ? { criticVerdict: result.winnerProposal.criticVerdict }
+              : {}),
+            ...(result.winnerProposal.criticFeedback !== null
+              ? { criticFeedback: result.winnerProposal.criticFeedback }
+              : {}),
+            ...(result.winnerProposal.verifierScore !== null
+              ? { verifierScore: result.winnerProposal.verifierScore }
+              : {}),
+            ...(result.winnerProposal.artifacts.length > 0
+              ? { artifacts: result.winnerProposal.artifacts }
+              : {}),
+          }
+        : {}),
+      ...(result.run.verifyDirection !== null
+        ? { verifierDirection: result.run.verifyDirection }
+        : {}),
+      ...(diffStats !== undefined ? { diffStats } : {}),
       ...(promotionTarget !== undefined ? { promotionTarget } : {}),
       ...(result.reportPath !== null ? { reportPath: result.reportPath } : {}),
       resumeCommand: `sprawl resume ${result.run.id}`,
@@ -406,7 +463,7 @@ export class TuiOrchestratorBridge {
     this.postCompletionActive = true
     this.pendingPostCompletionAction = null
     this.sync()
-    this.app.selectPane('findings')
+    this.app.selectPane('result')
     this.app.scrollInspectorToStart()
   }
 
@@ -690,7 +747,7 @@ export class TuiOrchestratorBridge {
       nowMs: now,
     })
 
-    const pendingGate = mapHumanGateView(pendingGateState, stopDelta)
+    const pendingGate = mapHumanGateView(pendingGateState, stopDelta, workers)
     let urgency: UrgencyBannerView | null = null
     if (pendingGate !== null) {
       urgency = {

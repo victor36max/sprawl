@@ -572,6 +572,17 @@ export async function completeRunFinalization(params: {
       .catch(() => {})
   }
 
+  const promotionTarget =
+    promotion === null
+      ? undefined
+      : promotion.mode === 'repo'
+        ? promotion.strategy === 'branch' && promotion.branchName !== null
+          ? `branch ${promotion.branchName}`
+          : promotion.strategy === 'patch'
+            ? `patch ${promotion.patchPath}`
+            : `report ${promotion.reportPath}`
+        : `exported ${promotion.outputDir}`
+
   store.appendEvent({
     runId,
     agentId: winnerAgent?.id ?? null,
@@ -582,6 +593,17 @@ export async function completeRunFinalization(params: {
       winnerProposalId: winnerProposal?.id ?? null,
       reportPath,
       durationMs,
+      ...(promotionTarget !== undefined ? { promotionTarget } : {}),
+      ...(promotion?.mode === 'repo'
+        ? {
+            diffStats: {
+              filesChanged: promotion.diffStats.filesChanged,
+              insertions: promotion.diffStats.insertions,
+              deletions: promotion.diffStats.deletions,
+              files: promotion.diffStats.changedFiles,
+            },
+          }
+        : {}),
     },
   })
 

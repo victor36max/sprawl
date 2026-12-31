@@ -63,6 +63,7 @@ export {
   type SignalTarget,
 } from './headless'
 export { type HumanGateOverlayCallbacks, HumanGateOverlayComponent } from './human-gate-overlay'
+export { ResultFooterStripComponent, ResultInspectorView } from './result-view'
 export {
   ChannelInspectorView,
   DeadEndsInspectorView,
@@ -136,10 +137,12 @@ export {
   type ExposureState,
   type FlattenedTreeRow,
   formatCompletionBanner,
+  hasResultTab,
   type HatchState,
   type HumanGateProposalView,
   type InspectorTab,
   isCapsReached,
+  isTerminalRunStatus,
   MEDIUM_BREAKPOINT,
   type NarrowPane,
   PROSE_MAX_MEASURE,
