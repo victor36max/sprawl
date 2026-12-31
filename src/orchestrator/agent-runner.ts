@@ -11,7 +11,7 @@ import {
 } from '@/adapters/driver'
 import {
   isFatalProviderError,
-  isHtmlErrorPayload,
+  isUnfencedHtmlErrorPayload,
   summarizeErrorMessage,
 } from '@/adapters/error-summary'
 import type { ResolvedRunConfig } from '@/config/loader'
@@ -614,6 +614,7 @@ export class AgentRunner {
     let turnRawError: string | null = null
     let turnSanitizedError: string | null = null
     let turnSawHtmlPayload = false
+    let turnSawCodeFence = false
     let turnUsedTools = false
     let turnPrefixText = ''
     let turnTokensOut = 0
@@ -642,14 +643,19 @@ export class AgentRunner {
               continue
             }
 
+            if (event.text.includes('```')) {
+              turnSawCodeFence = true
+            }
+
+            const htmlCandidate =
+              turnPrefixText.length > 0 ? `${turnPrefixText}${event.text}` : event.text
             if (
               turnTokensOut === 0 &&
               !turnUsedTools &&
-              isHtmlErrorPayload(event.text) &&
-              !event.text.includes('```')
+              !turnSawCodeFence &&
+              isUnfencedHtmlErrorPayload(htmlCandidate)
             ) {
-              const rawHtml =
-                turnPrefixText.length > 0 ? `${turnPrefixText}${event.text}` : event.text
+              const rawHtml = htmlCandidate
               const detail = summarizeErrorMessage(rawHtml)
               turnSawHtmlPayload = true
               turnProducedOutput = false
@@ -782,6 +788,7 @@ export class AgentRunner {
           turnRawError = null
           turnSanitizedError = null
           turnSawHtmlPayload = false
+          turnSawCodeFence = false
           turnUsedTools = false
           turnPrefixText = ''
           turnTokensOut = 0
@@ -956,6 +963,9 @@ export class AgentRunner {
       }
       this.router.markTurnEnded(agentId)
       this.releaseSessionSlot(entry)
+      if (!this.callbacks.isRunActive()) {
+        return
+      }
       await this.failAgent(currentAgent, detail)
       return
     }
@@ -1053,6 +1063,9 @@ export class AgentRunner {
     }
     this.router.markTurnEnded(agentId)
     this.releaseSessionSlot(entry)
+    if (!this.callbacks.isRunActive()) {
+      return true
+    }
     const freshAgent = this.store.getAgent(agentId)
     if (freshAgent !== null && !TERMINAL_AGENT_STATUSES.has(freshAgent.status)) {
       await this.failAgent(freshAgent, failDetail)

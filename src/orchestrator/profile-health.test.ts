@@ -127,6 +127,13 @@ describe('ProfileHealthTracker', () => {
       kind: 'agent_failed',
       payload: { reason: 'Failed to create child workspace: ENOSPC' },
     })
+    // Post-token CLI non-zero exit whose message mentions 403 must NOT mark agy unhealthy on rehydration
+    store.appendEvent({
+      runId: run.id,
+      agentId: aNonProvider.id,
+      kind: 'agent_failed',
+      payload: { reason: 'CLI exited with code 1: curl returned HTTP 403 Forbidden from test URL' },
+    })
     store.appendEvent({
       runId: run.id,
       agentId: null,

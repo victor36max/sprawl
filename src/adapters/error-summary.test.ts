@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import {
   isFatalProviderError,
   isHtmlErrorPayload,
+  isUnfencedHtmlErrorPayload,
   summarizeErrorMessage,
 } from '@/adapters/error-summary'
 
@@ -99,5 +100,51 @@ describe('adapters/error-summary', () => {
     expect(isFatalProviderError('Provider returned HTTP 429 rate_limit_exceeded')).toBe(false)
     expect(isFatalProviderError('Temporary upstream 503 service overloaded')).toBe(false)
     expect(isFatalProviderError('')).toBe(false)
+  })
+
+  it('does not misclassify normal prose mentioning HTML/SVG tags as an HTML error payload', () => {
+    const proseSamples = [
+      'I will fix the <svg> icon in the header.',
+      'Check the <head> and <title> tags before shipping.',
+      'Move inline <style> and <script> blocks out of <body>.',
+      'Make sure <html> has lang="en" and <body> uses flexbox.',
+      'In <html>, put metadata in <head> and content in <body>.',
+      'Insert the analytics snippet right before </head> or </body>.',
+      'Always start HTML files with <!DOCTYPE html> at the top.',
+      'Use `<!DOCTYPE html>` and `<head><title>App</title></head>` in index.html.',
+      'Change <title>Home</title> to <title>Dashboard</title> in the template.',
+      'The button renders an <svg><path d="M0 0 L10 10"/></svg> arrow.',
+      'Example: `<html><body>Hello</body></html>`',
+    ]
+
+    for (const sample of proseSamples) {
+      expect(isHtmlErrorPayload(sample), `expected false for: ${sample}`).toBe(false)
+      expect(isUnfencedHtmlErrorPayload(sample), `expected unfenced false for: ${sample}`).toBe(
+        false,
+      )
+      expect(summarizeErrorMessage(sample)).toBe(sample)
+    }
+
+    const fencedHtml = '```html\n<!DOCTYPE html><html><body><h1>Hi</h1></body></html>\n```'
+    expect(isUnfencedHtmlErrorPayload(fencedHtml)).toBe(false)
+  })
+
+  it('detects full and chunked Cloudflare/nginx HTML error pages reliably', () => {
+    const htmlSamples = [
+      '<!DOCTYPE html>',
+      '403 Forbidden: <!DOCTYPE html>',
+      '<html lang="en">\n<head>\n<title>Unable to load site</title>',
+      '<html><body><h1>502 Bad Gateway</h1>',
+      '<head><title>502 Bad Gateway</title></head><body><h1>502 Bad Gateway</h1>',
+      '<p>Access restricted by WAF. Ray ID: fedcba0987654321</p></body></html>',
+      '502 Bad Gateway: <title>502 Bad Gateway</title><h1>502 Bad Gateway</h1>',
+      '<style>.err{color:red}</style><h1>Service Unavailable</h1>',
+      '<svg viewBox="0 0 10 10"><path d="M0 0"/></svg><h1>Unable to load site</h1>',
+    ]
+
+    for (const sample of htmlSamples) {
+      expect(isHtmlErrorPayload(sample), `expected true for: ${sample}`).toBe(true)
+      expect(isUnfencedHtmlErrorPayload(sample), `expected unfenced true for: ${sample}`).toBe(true)
+    }
   })
 })

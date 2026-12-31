@@ -1,7 +1,49 @@
 const DEFAULT_ERROR_SUMMARY_MAX_CHARS = 280
 
-const HTML_MARKER_PATTERN =
-  /<!doctype\s+html|<html[\s>]|<head[\s>]|<body[\s>]|<style[\s>]|<script[\s>]|<svg[\s>]|<title[\s>]|<\/html>|<\/body>|<\/head>/i
+const HTML_ERROR_PREFIX_PATTERN =
+  /^(?:(?:http(?:\/\d(?:\.\d)?)?\s+)?[45]\d{2}\b[^<\n`]{0,80}|[^<\n`]{0,80}\b(?:error|failed|failure|exception|forbidden|unauthorized|denied|blocked|gateway|timeout|unavailable|upstream|provider|exited)\b[^<\n`]{0,60}:\s*)/i
+
+const HTML_DOCTYPE_WITH_TAG_PATTERN =
+  /(?<!`)<!doctype\s+html\b[^>]*>[\s\S]*?<(?:html|head|body|title|meta|style|script|div|h1|h2|p|center|main)\b[^>]*>/i
+
+const HTML_OPEN_TO_SECTION_PATTERN =
+  /(?<!`)<html\b[^>]*>\s*(?:<!--[\s\S]*?-->\s*)*<(?:head|body)\b[^>]*>/i
+
+const HTML_PAIRED_ROOT_PATTERN = /(?<!`)<html\b[^>]*>[\s\S]*<\/html>(?!`)/i
+
+const HTML_HEAD_TO_BODY_PATTERN =
+  /(?<!`)<head\b[^>]*>[\s\S]*<\/head>\s*(?:<!--[\s\S]*?-->\s*)*<body\b[^>]*>/i
+
+const HTML_PAIRED_SECTION_WITH_CHILD_PATTERN =
+  /(?<!`)<(head|body)\b[^>]*>[\s\S]*?<(?:title|meta|style|script|svg|h1|h2|p|div|main|center|pre|span)\b[^>]*>[\s\S]*?<\/\1>(?!`)/i
+
+const HTML_CLOSING_DOC_PAIR_PATTERN =
+  /(?:<\/[a-z][a-z0-9]*>\s*<\/(?:head|body|html)>(?!`)|(?<!`)<\/head>\s*<body\b[^>]*>)/i
+
+const HTML_PAIRED_BLOCK_TAG_PATTERN = /<(style|script|svg|title)\b[^>]*>[\s\S]*?<\/\1>/i
+
+const HTML_STRUCTURAL_TAG_NAMES = new Set([
+  'html',
+  'head',
+  'body',
+  'title',
+  'meta',
+  'style',
+  'script',
+  'svg',
+  'h1',
+  'h2',
+  'p',
+  'div',
+  'main',
+  'center',
+  'footer',
+  'header',
+  'section',
+  'article',
+  'table',
+  'form',
+])
 
 const FATAL_PROVIDER_ERROR_PATTERNS: readonly RegExp[] = [
   /\b(?:http\s*)?(?:401|402|403|451)\b/i,
@@ -39,8 +81,67 @@ export interface SummarizeErrorOptions {
   readonly maxChars?: number
 }
 
+function startsLikeHtmlPayload(trimmed: string): boolean {
+  if (trimmed.startsWith('<')) {
+    return true
+  }
+  const prefixMatch = HTML_ERROR_PREFIX_PATTERN.exec(trimmed)
+  return prefixMatch !== null && trimmed[prefixMatch[0].length] === '<'
+}
+
+function hasLeadingHtmlDoctype(trimmed: string): boolean {
+  if (/^<!doctype\s+html\b[^>]*>/i.test(trimmed)) {
+    return true
+  }
+  const prefixMatch = HTML_ERROR_PREFIX_PATTERN.exec(trimmed)
+  if (prefixMatch === null) {
+    return false
+  }
+  return /^<!doctype\s+html\b[^>]*>/i.test(trimmed.slice(prefixMatch[0].length))
+}
+
+function hasHtmlShapedPairedBlock(trimmed: string): boolean {
+  if (!startsLikeHtmlPayload(trimmed)) {
+    return false
+  }
+  const blockMatch = HTML_PAIRED_BLOCK_TAG_PATTERN.exec(trimmed)
+  if (!blockMatch?.[1]) {
+    return false
+  }
+  const matchedTag = blockMatch[1].toLowerCase()
+  const tagPattern = /<([a-z][a-z0-9]*)\b[^>]*>/gi
+  let tagMatch: RegExpExecArray | null
+  while ((tagMatch = tagPattern.exec(trimmed)) !== null) {
+    const tagName = tagMatch[1]?.toLowerCase()
+    if (tagName !== undefined && tagName !== matchedTag && HTML_STRUCTURAL_TAG_NAMES.has(tagName)) {
+      return true
+    }
+  }
+  return false
+}
+
 export function isHtmlErrorPayload(raw: string): boolean {
-  return HTML_MARKER_PATTERN.test(raw)
+  const trimmed = raw.trim()
+  if (trimmed.length === 0 || !trimmed.includes('<')) {
+    return false
+  }
+  if (hasLeadingHtmlDoctype(trimmed) || HTML_DOCTYPE_WITH_TAG_PATTERN.test(trimmed)) {
+    return true
+  }
+  if (
+    HTML_OPEN_TO_SECTION_PATTERN.test(trimmed) ||
+    HTML_PAIRED_ROOT_PATTERN.test(trimmed) ||
+    HTML_HEAD_TO_BODY_PATTERN.test(trimmed) ||
+    HTML_PAIRED_SECTION_WITH_CHILD_PATTERN.test(trimmed) ||
+    HTML_CLOSING_DOC_PAIR_PATTERN.test(trimmed)
+  ) {
+    return true
+  }
+  return hasHtmlShapedPairedBlock(trimmed)
+}
+
+export function isUnfencedHtmlErrorPayload(raw: string): boolean {
+  return !raw.includes('```') && isHtmlErrorPayload(raw)
 }
 
 export function isFatalProviderError(raw: string): boolean {

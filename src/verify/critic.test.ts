@@ -958,4 +958,105 @@ process.stdin.on('data', (chunk) => {
     expect(allFailRes.error).not.toContain('<svg')
     expect(allFailRes.proposal.criticFeedback).not.toContain('<style>')
   })
+
+  it('does not poison a healthy profile or fail over on one-shot exit(0) non-JSON prose, while failing over on non-HTML 0-token fatal provider errors in text', async () => {
+    const dir = makeTempDir('sprawl-critic-oneshot-and-text-fatal-')
+    const { store, run, worker } = setupOpenEndedRun(dir)
+
+    // 1. One-shot Critic emits multi-token non-JSON prose + exit(0) without turn_complete -> format error only (no failover, no onProfileFailure)
+    const piOneShotProse = createScriptedDriver('pi', ({ queue }) => {
+      queueMicrotask(() => {
+        queue.push({ type: 'usage', tokensIn: 400, tokensOut: 60, costUsd: 0.01 })
+        queue.push({
+          type: 'text',
+          text: 'The proposal looks well-structured, though I forgot to emit JSON.',
+        })
+        queue.push({ type: 'exit', exitCode: 0 })
+        queue.close()
+      })
+    })
+    const agyMustNotRun = createScriptedDriver('agy', () => {
+      throw new Error('agy must not be called on one-shot exit(0) non-JSON prose')
+    })
+
+    const failedProfiles1: string[] = []
+    const p1 = store.createProposal({
+      runId: run.id,
+      agentId: worker.id,
+      summary: 'One-shot exit(0) prose format error proposal',
+    })
+    const oneShotRes = await runAdversarialCritic({
+      store,
+      runId: run.id,
+      proposalId: p1.id,
+      drivers: new Map<HarnessKind, CliDriver>([
+        ['pi', piOneShotProse.driver],
+        ['agy', agyMustNotRun.driver],
+      ]),
+      pool: [AGY_PROFILE, PI_PROFILE],
+      onProfileFailure: (profile) => failedProfiles1.push(profile.name),
+    })
+
+    expect(oneShotRes.outcome).toBe('error')
+    expect(agyMustNotRun.calls).toHaveLength(0)
+    expect(failedProfiles1).toEqual([])
+    expect(store.listEvents(run.id, { kind: 'critic_failover' })).toHaveLength(0)
+
+    // 2. Non-HTML 0-token fatal provider error emitted via text + turn_complete (no error event) triggers immediate failover without wasting format retries
+    const piTextFatal = createScriptedDriver('pi', ({ queue }) => {
+      queueMicrotask(() => {
+        queue.push({ type: 'usage', tokensIn: 0, tokensOut: 0, costUsd: 0 })
+        queue.push({ type: 'text', text: 'HTTP 403 Forbidden: unsupported region' })
+        queue.push({ type: 'turn_complete' })
+      })
+    })
+    const agyHealthy = createScriptedDriver('agy', ({ queue }) => {
+      queueMicrotask(() => {
+        queue.push({ type: 'usage', tokensIn: 500, tokensOut: 90, costUsd: 0.01 })
+        queue.push({
+          type: 'text',
+          text: JSON.stringify({
+            verdict: 'approved',
+            critique: 'Approved after failover from non-HTML 0-token text provider error.',
+            issues: [],
+            strengths: ['Sound reasoning'],
+            confidence: 0.9,
+          }),
+        })
+        queue.push({ type: 'turn_complete' })
+      })
+    })
+
+    const failedProfiles2: string[] = []
+    const succeededProfiles2: string[] = []
+    const p2 = store.createProposal({
+      runId: run.id,
+      agentId: worker.id,
+      summary: 'Non-HTML 0-token text fatal error proposal',
+    })
+    const textFatalRes = await runAdversarialCritic({
+      store,
+      runId: run.id,
+      proposalId: p2.id,
+      drivers: new Map<HarnessKind, CliDriver>([
+        ['pi', piTextFatal.driver],
+        ['agy', agyHealthy.driver],
+      ]),
+      pool: [AGY_PROFILE, PI_PROFILE],
+      maxFormatRetries: 2,
+      onProfileFailure: (profile) => failedProfiles2.push(profile.name),
+      onProfileSuccess: (profile) => succeededProfiles2.push(profile.name),
+    })
+
+    expect(textFatalRes.outcome).toBe('approved')
+    expect(textFatalRes.advanceToHumanGate).toBe(true)
+    expect(textFatalRes.selectedProfile).toEqual(AGY_PROFILE)
+    expect(piTextFatal.calls[0]?.sentTurns).toEqual([])
+    expect(failedProfiles2).toEqual(['pi-default'])
+    expect(succeededProfiles2).toEqual(['agy-high'])
+    expect(textFatalRes.failoverAttempts).toHaveLength(1)
+    expect(textFatalRes.failoverAttempts?.[0]?.reason).toContain(
+      'HTTP 403 Forbidden: unsupported region',
+    )
+  })
 })

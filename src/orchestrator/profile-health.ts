@@ -1,4 +1,4 @@
-import { isFatalProviderError, summarizeErrorMessage } from '@/adapters/error-summary'
+import { summarizeErrorMessage } from '@/adapters/error-summary'
 import type { SprawlStore } from '@/store/index'
 
 export interface ProfileHealthRecord {
@@ -25,19 +25,18 @@ interface MutableProfileHealth {
   lastError: string | null
 }
 
+const PERSISTED_PROVIDER_FAILURE_PREFIXES: readonly string[] = [
+  'Provider fatal error',
+  'Consecutive zero-token provider errors',
+  'Failed to start driver ',
+]
+
 function isPersistedProviderFailureReason(reason: string): boolean {
   const trimmed = reason.trim()
   if (trimmed.length === 0) {
     return false
   }
-  if (
-    trimmed.startsWith('Provider fatal error') ||
-    trimmed.startsWith('Consecutive zero-token provider errors') ||
-    trimmed.startsWith('Failed to start driver ')
-  ) {
-    return true
-  }
-  return isFatalProviderError(trimmed)
+  return PERSISTED_PROVIDER_FAILURE_PREFIXES.some((prefix) => trimmed.startsWith(prefix))
 }
 
 /**

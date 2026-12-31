@@ -5,7 +5,11 @@ import {
   type AgentStartOptions,
   type AgentTurnEvent,
 } from '@/adapters/driver'
-import { isHtmlErrorPayload, summarizeErrorMessage } from '@/adapters/error-summary'
+import {
+  isFatalProviderError,
+  isHtmlErrorPayload,
+  summarizeErrorMessage,
+} from '@/adapters/error-summary'
 import { selectCriticProfileCandidates } from '@/verify/critic-profile'
 import {
   buildCriticFormatRepairPrompt,
@@ -178,7 +182,10 @@ async function consumeCriticSession(params: {
           break
         }
 
-        if (isHtmlErrorPayload(turnText)) {
+        if (
+          isHtmlErrorPayload(turnText) ||
+          (totalTokensOut === 0 && isFatalProviderError(turnText))
+        ) {
           sawErrorEvent = true
           lastError = turnText
           break
@@ -207,14 +214,20 @@ async function consumeCriticSession(params: {
       }
 
       if (event.type === 'exit') {
+        const abnormalExit = event.exitCode !== 0
         if (parsedVerdict === null && turnBuffer.trim().length > 0) {
           lastTurnText = turnBuffer
           const parsed = parseCriticVerdict(turnBuffer)
           if (parsed.ok) {
             parsedVerdict = parsed.value
           } else {
-            exitedWithoutVerdict = true
-            lastError = turnError ?? parsed.error
+            const isProviderTextError =
+              isHtmlErrorPayload(turnBuffer) ||
+              (totalTokensOut === 0 && isFatalProviderError(turnBuffer))
+            if (abnormalExit || turnError !== null || isProviderTextError) {
+              exitedWithoutVerdict = true
+            }
+            lastError = turnError ?? (isProviderTextError ? turnBuffer : parsed.error)
           }
         } else if (parsedVerdict === null) {
           exitedWithoutVerdict = true
@@ -295,6 +308,9 @@ function isCriticFailoverEligible(consumption: SessionConsumptionOutcome): boole
     return true
   }
   if (consumption.tokensOut === 0 && consumption.rawResponse.trim().length === 0) {
+    return true
+  }
+  if (consumption.tokensOut === 0 && isFatalProviderError(consumption.rawResponse)) {
     return true
   }
   return isHtmlErrorPayload(consumption.rawResponse)

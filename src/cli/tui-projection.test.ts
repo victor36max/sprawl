@@ -275,4 +275,68 @@ describe('cli/tui-projection', () => {
       store.close()
     }
   })
+
+  it('preserves normal prose log lines mentioning HTML/SVG tags as output without corrupting them to errors', () => {
+    const root = makeTempDir('sprawl-proj-prose-tags-')
+    const runDir = resolveRunDirectory('run-proj-prose-tags', { cwd: root, homeDir: root })
+    const store = SprawlStore.openForRunDir(runDir, {
+      clock: () => new Date('2026-12-30T11:00:00.000Z'),
+    })
+
+    try {
+      const { run, channels } = store.createRun({
+        id: 'run-proj-prose-tags',
+        prompt: 'Inspect prose mentioning HTML tags',
+        mode: 'non-repo',
+        workspaceMode: 'sandbox',
+        rootPath: root,
+        branchFactor: 2,
+        maxDepth: 1,
+        maxAgents: 4,
+        maxConcurrent: 2,
+      })
+
+      const a1 = store.createAgent({
+        id: 'a1',
+        runId: run.id,
+        depth: 0,
+        hypothesis: 'H1',
+        angle: 'A1',
+        profileName: 'agy',
+        harness: 'agy',
+        status: 'completed',
+        workspacePath: root,
+        scopedChannelId: channels.rootScoped.id,
+      })
+
+      const proseLines = [
+        'I will fix the <svg> icon alignment in the sidebar.',
+        'Check the <head> and <title> tags, and move inline <style> and <script> blocks out of <body>.',
+        'Make sure <html> has lang="en" and insert the analytics tag before </body>.',
+      ]
+
+      writeFileSync(
+        runDir.agentLogPath(a1.id),
+        proseLines
+          .map((text, idx) =>
+            JSON.stringify({
+              timestamp: `2026-12-30T11:03:0${String(idx + 1)}.000Z`,
+              type: 'text',
+              text,
+            }),
+          )
+          .join('\n'),
+        'utf8',
+      )
+
+      const entries = readAgentStreamEntries(runDir, [a1])
+      expect(entries).toHaveLength(3)
+      for (let i = 0; i < proseLines.length; i += 1) {
+        expect(entries[i]?.kind).toBe('output')
+        expect(entries[i]?.text).toBe(proseLines[i])
+      }
+    } finally {
+      store.close()
+    }
+  })
 })

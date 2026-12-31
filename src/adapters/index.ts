@@ -90,6 +90,7 @@ export {
 export {
   isFatalProviderError,
   isHtmlErrorPayload,
+  isUnfencedHtmlErrorPayload,
   summarizeErrorMessage,
   type SummarizeErrorOptions,
 } from '@/adapters/error-summary'
