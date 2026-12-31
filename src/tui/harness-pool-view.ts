@@ -1,7 +1,6 @@
 import {
   type Input,
   type SelectList,
-  stripTerminalSequences,
   truncateToWidth,
   visibleWidth,
   wrapTextWithAnsi,
@@ -15,7 +14,7 @@ import {
   type HarnessKind,
   type HarnessProfile,
 } from '@/config/index'
-import type { ExposureTheme, ZoneToken } from './theme'
+import { type ExposureTheme, isExposureSelectedListRow, type ZoneToken } from './theme'
 import { PROSE_MAX_MEASURE } from './types'
 
 export function formatProfileInlineSummary(
@@ -271,8 +270,7 @@ export function renderModelPickerView(params: RenderModelPickerParams): string[]
 
   if (selectList) {
     for (const row of selectList.render(safeWidth)) {
-      const plain = stripTerminalSequences(row)
-      const isSelectedRow = plain.startsWith('▎ ') || (theme.isNoColor && plain.startsWith('> '))
+      const isSelectedRow = isExposureSelectedListRow(row, theme)
       lines.push(
         theme.paintLine(row, safeWidth, isSelectedRow ? 'Z5' : bg, isSelectedRow ? 'Z10' : 'Z9'),
       )

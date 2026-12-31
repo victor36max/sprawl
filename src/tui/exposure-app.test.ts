@@ -1896,35 +1896,308 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
             expect(line).not.toContain('\u001b[38;')
             expect(line).not.toContain('\u001b[48;')
           } else {
-            expect(line).toContain('\u001b[48;')
+            assertFullRowBackgroundCoverage(line, vp.w)
           }
         }
         appComp.stop(false)
 
-        // 2. Live Stream view keeps sticky STREAM header + [v] toggle pinned even when scrolled to bottom
-        const appStream = new ExposureRecordTui({
-          state: createRunningState({ streamEntries: longStream, canReturnToLauncher: true }),
-          terminal: new VirtualTerminal({ columns: vp.w, rows: vp.h }),
-          themeOptions: { ...mode, disableTerminalColorQuery: true },
-          initialTab: 'stream',
-          initialNarrowPane: 'stream',
+        // 2. Live run tabs [1] Channel, [2] #findings, [3] #dead-ends, [4] Stream + overlays (HumanGate & Settings)
+        const liveMatrixState = createRunningState({
+          streamEntries: longStream,
+          canReturnToLauncher: true,
+          pendingGate: {
+            proposalId: 'p-matrix',
+            agentId: 'a1.2',
+            harness: 'agy',
+            summary: 'Adopted warp-aligned gather with +33.6% speedup.',
+            deltaLabel: '+33.6%',
+            criticVerdict: 'approved',
+            criticNotes: 'Clean verification pass across benchmark suite.',
+            diffStats: { filesChanged: 2, insertions: 42, deletions: 8, files: ['src/kv.cu'] },
+          },
+          settings: {
+            workspaceMode: 'worktree',
+            sandbox: false,
+            activePoolNames: ['agy', 'pi'],
+            criticProfileName: 'pi',
+            defaultSaveScope: 'project',
+          },
         })
-        const streamFrame = appStream.renderFrame(vp.w, vp.h)
-        expect(streamFrame).toHaveLength(vp.h)
-        const streamPlain = streamFrame.map(stripTerminalSequences).join('\n')
-        expect(streamPlain).toContain('STREAM · a1.2')
-        expect(streamPlain).toContain('Compact')
-        for (const line of streamFrame) {
-          expect(visibleWidth(line)).toBeLessThanOrEqual(vp.w)
-          if (mode.color === 'none') {
-            expect(line).not.toContain('\u001b[38;')
-            expect(line).not.toContain('\u001b[48;')
-          } else {
-            expect(line).toContain('\u001b[48;')
+        const liveTerm = new VirtualTerminal({ columns: vp.w, rows: vp.h })
+        const appLive = new ExposureRecordTui({
+          state: liveMatrixState,
+          terminal: liveTerm,
+          themeOptions: { ...mode, disableTerminalColorQuery: true },
+          initialTab: 'channel',
+          initialNarrowPane: 'channel',
+        })
+        appLive.start()
+
+        const checkLiveScreen = (lines: readonly string[]): void => {
+          expect(lines).toHaveLength(vp.h)
+          for (const line of lines) {
+            expect(visibleWidth(line)).toBeLessThanOrEqual(vp.w)
+            if (mode.color === 'none') {
+              expect(line).not.toContain('\u001b[38;')
+              expect(line).not.toContain('\u001b[48;')
+            } else {
+              assertFullRowBackgroundCoverage(line, vp.w)
+            }
           }
         }
-        appStream.stop(false)
+
+        // [1] Channel, [2] #findings, [3] #dead-ends, [4] Stream
+        for (const tab of ['channel', 'findings', 'dead-ends', 'stream'] as const) {
+          appLive.selectPane(tab)
+          appLive.tui.renderNow()
+          const screen = appLive.tui.getScreenLines()
+          checkLiveScreen(screen)
+          if (tab === 'stream') {
+            const streamPlain = screen.map(stripTerminalSequences).join('\n')
+            expect(streamPlain).toContain('STREAM · a1.2')
+            expect(streamPlain).toContain('Compact')
+          }
+        }
+
+        // HumanGateOverlay opened via 'a'
+        liveTerm.sendInput('a')
+        expect(appLive.isGateOverlayOpen()).toBe(true)
+        appLive.tui.renderNow()
+        const gateScreen = appLive.tui.getScreenLines()
+        checkLiveScreen(gateScreen)
+        const gatePlain = gateScreen.map(stripTerminalSequences).join('\n')
+        expect(gatePlain).toContain('GATE')
+        expect(gatePlain).toContain('Accept')
+        expect(gatePlain).not.toContain('...')
+        liveTerm.sendInput('\u001b')
+        expect(appLive.isGateOverlayOpen()).toBe(false)
+
+        // SettingsOverlay opened via 'c' (verifies 50-col overlay on 60-col viewport has zero mid-token truncation)
+        liveTerm.sendInput('c')
+        expect(appLive.isSettingsOverlayOpen()).toBe(true)
+        appLive.tui.renderNow()
+        const settingsScreen = appLive.tui.getScreenLines()
+        checkLiveScreen(settingsScreen)
+        const settingsPlain = settingsScreen.map(stripTerminalSequences).join('\n')
+        expect(settingsPlain).toContain('SETTINGS')
+        expect(settingsPlain).toContain('Save Defaults')
+        expect(settingsPlain).toContain('[Esc] Close')
+        if (vp.h >= 30) {
+          expect(settingsPlain).toContain('[j/k/↑↓] Move · [Enter/Space] Change')
+        }
+        expect(settingsPlain).not.toContain('[E...')
+        expect(settingsPlain).not.toContain('...')
+        if (vp.w === 60 && vp.h === 24) {
+          // Also resize to 60x30 (overlay 50 cols x maxHeight 24) so SettingsList hint row is visible and untruncated
+          liveTerm.resize(60, 30)
+          appLive.tui.renderNow()
+          const tallSettingsScreen = appLive.tui.getScreenLines()
+          const tallSettingsPlain = tallSettingsScreen.map(stripTerminalSequences).join('\n')
+          expect(tallSettingsPlain).toContain('[j/k/↑↓] Move · [Enter/Space] Change')
+          expect(tallSettingsPlain).not.toContain('[E...')
+          expect(tallSettingsPlain).not.toContain('...')
+          liveTerm.resize(vp.w, vp.h)
+        }
+        liveTerm.sendInput('\u001b')
+        expect(appLive.isSettingsOverlayOpen()).toBe(false)
+
+        appLive.stop(false)
       }
     }
   })
+
+  it('recomputes full-height background fills on live vertical resize (140x30->140x36, 60x24->60x30) and openSteer -> tab switch -> Esc close with zero unstyled voids across left and right panes', () => {
+    const shortLiveState = createRunningState({
+      urgency: null,
+      pendingGate: null,
+      channelMessages: [],
+      findings: [],
+      deadEnds: [],
+      streamEntries: [],
+    })
+
+    // 1. Wide Light live vertical resize (140x30 -> 140x36) across all inspector tabs + Result tab
+    const wideTerm = new VirtualTerminal({ columns: 140, rows: 30 })
+    const wideApp = new ExposureRecordTui({
+      state: shortLiveState,
+      terminal: wideTerm,
+      themeOptions: { color: 'truecolor', appearance: 'light', disableTerminalColorQuery: true },
+      initialTab: 'findings',
+    })
+    wideApp.start()
+    for (const row of wideApp.tui.getScreenLines()) {
+      assertFullRowBackgroundCoverage(row, 140)
+    }
+
+    wideTerm.resize(140, 36)
+    wideApp.tui.renderNow()
+    const resizedWide = wideApp.tui.getScreenLines()
+    expect(resizedWide).toHaveLength(36)
+    for (const row of resizedWide) {
+      assertFullRowBackgroundCoverage(row, 140)
+    }
+
+    // 2. openSteer -> switch tabs (channel / dead-ends / stream / findings) -> Esc close at 140x30 Light
+    wideTerm.resize(140, 30)
+    wideApp.tui.renderNow()
+    wideApp.openSteer('global')
+    wideApp.tui.renderNow()
+    expect(wideApp.isSteerOpen()).toBe(true)
+    for (const row of wideApp.tui.getScreenLines()) {
+      assertFullRowBackgroundCoverage(row, 140)
+    }
+
+    for (const tab of ['channel', 'dead-ends', 'stream', 'findings'] as const) {
+      wideApp.selectPane(tab)
+      wideApp.tui.renderNow()
+      for (const row of wideApp.tui.getScreenLines()) {
+        assertFullRowBackgroundCoverage(row, 140)
+      }
+    }
+
+    wideTerm.sendInput('\u001b')
+    expect(wideApp.isSteerOpen()).toBe(false)
+    wideApp.tui.renderNow()
+    const afterCloseWide = wideApp.tui.getScreenLines()
+    expect(afterCloseWide).toHaveLength(30)
+    for (const row of afterCloseWide) {
+      assertFullRowBackgroundCoverage(row, 140)
+    }
+
+    // Also verify every previously-cached tab re-expands to full height after Esc close
+    for (const tab of ['channel', 'dead-ends', 'stream'] as const) {
+      wideApp.selectPane(tab)
+      wideApp.tui.renderNow()
+      for (const row of wideApp.tui.getScreenLines()) {
+        assertFullRowBackgroundCoverage(row, 140)
+      }
+    }
+
+    // Transition to completed (Result tab) and resize vertically 140x30 -> 140x38
+    wideApp.updateState(
+      createRunningState({
+        status: 'completed',
+        urgency: null,
+        pendingGate: null,
+        findings: [],
+        completion: {
+          outcome: 'completed',
+          winnerAgentId: 'a0',
+          winnerSummary: 'Short final answer.',
+          resumeCommand: 'sprawl resume 8f3a',
+        },
+      }),
+    )
+    wideApp.selectPane('result')
+    wideApp.tui.renderNow()
+    wideTerm.resize(140, 38)
+    wideApp.tui.renderNow()
+    const resizedResult = wideApp.tui.getScreenLines()
+    expect(resizedResult).toHaveLength(38)
+    for (const row of resizedResult) {
+      assertFullRowBackgroundCoverage(row, 140)
+    }
+    wideApp.stop(false)
+
+    // 3. Narrow Light live vertical resize (60x24 -> 60x30) across Tree and Inspector panes
+    const narrowTerm = new VirtualTerminal({ columns: 60, rows: 24 })
+    const narrowApp = new ExposureRecordTui({
+      state: shortLiveState,
+      terminal: narrowTerm,
+      themeOptions: { color: 'truecolor', appearance: 'light', disableTerminalColorQuery: true },
+      initialNarrowPane: 'tree',
+    })
+    narrowApp.start()
+    narrowTerm.resize(60, 30)
+    narrowApp.tui.renderNow()
+    const resizedNarrowTree = narrowApp.tui.getScreenLines()
+    expect(resizedNarrowTree).toHaveLength(30)
+    for (const row of resizedNarrowTree) {
+      assertFullRowBackgroundCoverage(row, 60)
+    }
+
+    for (const pane of ['channel', 'findings', 'dead-ends', 'stream'] as const) {
+      narrowTerm.resize(60, 24)
+      narrowApp.selectPane(pane)
+      narrowApp.tui.renderNow()
+      narrowTerm.resize(60, 30)
+      narrowApp.tui.renderNow()
+      const resizedNarrowPane = narrowApp.tui.getScreenLines()
+      expect(resizedNarrowPane).toHaveLength(30)
+      for (const row of resizedNarrowPane) {
+        assertFullRowBackgroundCoverage(row, 60)
+      }
+    }
+    narrowApp.stop(false)
+  })
 })
+
+function assertFullRowBackgroundCoverage(line: string, expectedWidth: number): void {
+  let bgActive = false
+  let coveredCols = 0
+  let i = 0
+  while (i < line.length) {
+    if (line.charCodeAt(i) === 0x1b) {
+      const next = line.charCodeAt(i + 1)
+      if (next === 0x5b) {
+        let end = i + 2
+        while (end < line.length) {
+          const code = line.charCodeAt(end)
+          if (code >= 0x40 && code <= 0x7e) {
+            break
+          }
+          end += 1
+        }
+        if (end < line.length && line[end] === 'm') {
+          const rawParams = line.slice(i + 2, end)
+          const params =
+            rawParams.length === 0
+              ? [0]
+              : rawParams.split(';').map((p) => (p === '' ? 0 : Number(p)))
+          for (let p = 0; p < params.length; p += 1) {
+            const val = params[p] ?? 0
+            if (val === 0 || val === 49) {
+              bgActive = false
+            } else if ((val >= 40 && val <= 47) || (val >= 100 && val <= 107)) {
+              bgActive = true
+            } else if (val === 48) {
+              bgActive = true
+              const mode = params[p + 1]
+              p += mode === 2 ? 4 : mode === 5 ? 2 : 0
+            } else if (val === 38) {
+              const mode = params[p + 1]
+              p += mode === 2 ? 4 : mode === 5 ? 2 : 0
+            }
+          }
+        }
+        i = end + 1
+        continue
+      }
+      if (next === 0x5d || next === 0x5f) {
+        let end = i + 2
+        while (end < line.length) {
+          if (line.charCodeAt(end) === 0x07) {
+            end += 1
+            break
+          }
+          if (line.charCodeAt(end) === 0x1b && line.charCodeAt(end + 1) === 0x5c) {
+            end += 2
+            break
+          }
+          end += 1
+        }
+        i = end
+        continue
+      }
+    }
+    const cp = line.codePointAt(i)
+    const ch = cp !== undefined ? String.fromCodePoint(cp) : (line[i] ?? '')
+    const w = visibleWidth(ch)
+    if (w > 0) {
+      expect(bgActive).toBe(true)
+      coveredCols += w
+    }
+    i += ch.length
+  }
+  expect(coveredCols).toBe(expectedWidth)
+}

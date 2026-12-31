@@ -116,7 +116,7 @@ An eleven-step neutral tonal ramp carries all structural hierarchy and prose in 
 
 ### Primary (Dark / Light)
 
-- **Dichroic Filtration** (`oklch(62% 0.21 350)` / `#e03c91` dark; `oklch(48% 0.20 350)` / `#a7016d` light): Single interactive and urgency accent. Calibrated in light mode for >= 4.5:1 text contrast across paper surfaces (`Z0`–`Z5`, `GATE_BG`, `FILTRATION_SHEET_BG`) and >= 7:1 inverted `FILTER · GATE` pill contrast against `Z0`. Used exclusively for the selected tree left-edge marker (`▎`), active tab underline, `FILTER · GATE` inverted pill, `STOP Δ` score jump, and currently enabled hotkey verbs (`s`, `p`, `x`, `a`, `c`).
+- **Dichroic Filtration** (`oklch(62% 0.21 350)` / `#e03c91` dark; `oklch(48% 0.20 350)` / `#a7016d` light): Single interactive and urgency accent. Calibrated in light mode for >= 4.5:1 text contrast across paper surfaces (`Z0`–`Z5`, `GATE_BG`, `FILTRATION_SHEET_BG`) and >= 7:1 inverted `FILTER · GATE` pill contrast against `Z0`. Used exclusively for the selected tree left-edge marker (`▎`), active tab underline, `FILTER · GATE` inverted pill, `STOP Δ` score jump, and currently enabled hotkey verbs (`s`, `p`, `x`, `a`, `f`, `n`, `v`, `c`).
 - **Gate Urgency Ground** (`#22161d` dark; `#f3e3eb` light): Subtle magenta-tinted ground for the conditional top Human Gate / critical stall urgency band (`GATE_BG`).
 - **Filtration Sheet Ground** (`#252229` dark; `#eee9f0` light): Subtle tinted sheet fill for highlighted Critic-approved proposals and leading findings (`FILTRATION_SHEET_BG`).
 

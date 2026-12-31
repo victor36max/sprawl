@@ -7,6 +7,7 @@ import {
   type MarkdownTheme,
   parseColor,
   rgbColor,
+  stripTerminalSequences,
   styleTextWithAnsi,
   type TerminalColorMode,
   type TextAttributes,
@@ -221,6 +222,23 @@ export interface ExposureTheme {
   filtrationPill(label: string): string
   hotkey(key: string, enabled: boolean): string
   markdownTheme(bgToken?: ZoneToken): MarkdownTheme
+}
+
+export function padLinesToMinRows(
+  lines: string[],
+  minRows: number,
+  width: number,
+  theme: ExposureTheme,
+  bgToken: ZoneToken,
+): void {
+  while (lines.length < minRows) {
+    lines.push(theme.paintLine('', width, bgToken))
+  }
+}
+
+export function isExposureSelectedListRow(row: string, theme: ExposureTheme): boolean {
+  const plain = stripTerminalSequences(row)
+  return plain.startsWith('▎ ') || (theme.isNoColor && plain.startsWith('> '))
 }
 
 interface CachedPalette {

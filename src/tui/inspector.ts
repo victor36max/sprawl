@@ -11,7 +11,7 @@ import {
 } from '@earendil-works/pi-tui'
 import { ResultFooterStripComponent, ResultInspectorView } from './result-view'
 import { StreamHeaderStripComponent, StreamInspectorView } from './stream-view'
-import type { ExposureTheme } from './theme'
+import { type ExposureTheme, padLinesToMinRows } from './theme'
 import {
   type AgentNodeView,
   buildScoreSparkline,
@@ -465,6 +465,7 @@ export class ChannelInspectorView implements Component {
   private readonly includeHeader: boolean
   private readonly getMinRows: (() => number) | undefined
   private cachedWidth: number | undefined
+  private cachedMinRows: number | undefined
   private cachedLines: readonly string[] | undefined
 
   constructor(
@@ -491,12 +492,18 @@ export class ChannelInspectorView implements Component {
 
   invalidate(): void {
     this.cachedWidth = undefined
+    this.cachedMinRows = undefined
     this.cachedLines = undefined
   }
 
   render(width: number): readonly string[] {
     const safeWidth = Math.max(1, Math.floor(width))
-    if (this.cachedLines !== undefined && this.cachedWidth === safeWidth) {
+    const minRows = Math.max(0, Math.floor(this.getMinRows?.() ?? 0))
+    if (
+      this.cachedLines !== undefined &&
+      this.cachedWidth === safeWidth &&
+      this.cachedMinRows === minRows
+    ) {
       return this.cachedLines
     }
 
@@ -557,12 +564,10 @@ export class ChannelInspectorView implements Component {
       }
     }
 
-    const minRows = Math.max(0, Math.floor(this.getMinRows?.() ?? 0))
-    while (lines.length < minRows) {
-      lines.push(theme.paintLine('', safeWidth, 'Z3'))
-    }
+    padLinesToMinRows(lines, minRows, safeWidth, theme, 'Z3')
 
     this.cachedWidth = safeWidth
+    this.cachedMinRows = minRows
     this.cachedLines = lines
     return lines
   }
@@ -621,6 +626,7 @@ export class FindingsInspectorView implements Component {
   private readonly theme: ExposureTheme
   private readonly getMinRows: (() => number) | undefined
   private cachedWidth: number | undefined
+  private cachedMinRows: number | undefined
   private cachedLines: readonly string[] | undefined
 
   constructor(state: ExposureState, theme: ExposureTheme, getMinRows?: () => number) {
@@ -639,12 +645,18 @@ export class FindingsInspectorView implements Component {
 
   invalidate(): void {
     this.cachedWidth = undefined
+    this.cachedMinRows = undefined
     this.cachedLines = undefined
   }
 
   render(width: number): readonly string[] {
     const safeWidth = Math.max(1, Math.floor(width))
-    if (this.cachedLines !== undefined && this.cachedWidth === safeWidth) {
+    const minRows = Math.max(0, Math.floor(this.getMinRows?.() ?? 0))
+    if (
+      this.cachedLines !== undefined &&
+      this.cachedWidth === safeWidth &&
+      this.cachedMinRows === minRows
+    ) {
       return this.cachedLines
     }
 
@@ -673,12 +685,10 @@ export class FindingsInspectorView implements Component {
       }
     }
 
-    const minRows = Math.max(0, Math.floor(this.getMinRows?.() ?? 0))
-    while (lines.length < minRows) {
-      lines.push(theme.paintLine('', safeWidth, 'Z3'))
-    }
+    padLinesToMinRows(lines, minRows, safeWidth, theme, 'Z3')
 
     this.cachedWidth = safeWidth
+    this.cachedMinRows = minRows
     this.cachedLines = lines
     return lines
   }
@@ -689,6 +699,7 @@ export class DeadEndsInspectorView implements Component {
   private readonly theme: ExposureTheme
   private readonly getMinRows: (() => number) | undefined
   private cachedWidth: number | undefined
+  private cachedMinRows: number | undefined
   private cachedLines: readonly string[] | undefined
 
   constructor(state: ExposureState, theme: ExposureTheme, getMinRows?: () => number) {
@@ -707,12 +718,18 @@ export class DeadEndsInspectorView implements Component {
 
   invalidate(): void {
     this.cachedWidth = undefined
+    this.cachedMinRows = undefined
     this.cachedLines = undefined
   }
 
   render(width: number): readonly string[] {
     const safeWidth = Math.max(1, Math.floor(width))
-    if (this.cachedLines !== undefined && this.cachedWidth === safeWidth) {
+    const minRows = Math.max(0, Math.floor(this.getMinRows?.() ?? 0))
+    if (
+      this.cachedLines !== undefined &&
+      this.cachedWidth === safeWidth &&
+      this.cachedMinRows === minRows
+    ) {
       return this.cachedLines
     }
 
@@ -734,12 +751,10 @@ export class DeadEndsInspectorView implements Component {
       }
     }
 
-    const minRows = Math.max(0, Math.floor(this.getMinRows?.() ?? 0))
-    while (lines.length < minRows) {
-      lines.push(theme.paintLine('', safeWidth, 'Z3'))
-    }
+    padLinesToMinRows(lines, minRows, safeWidth, theme, 'Z3')
 
     this.cachedWidth = safeWidth
+    this.cachedMinRows = minRows
     this.cachedLines = lines
     return lines
   }

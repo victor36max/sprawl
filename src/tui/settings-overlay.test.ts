@@ -408,4 +408,62 @@ describe('SettingsOverlayComponent', () => {
     overlay.handleInput('j')
     expect(stripTerminalSequences(overlay.render(90).join('\n'))).toContain('j')
   })
+
+  it('renders 50-col SettingsOverlayComponent (60-col terminal, maxHeight 24) without mid-token hint truncation in dark, light, and NO_COLOR', () => {
+    const modes = [
+      { color: 'truecolor' as const, appearance: 'dark' as const },
+      { color: 'truecolor' as const, appearance: 'light' as const },
+      { color: 'none' as const, appearance: 'dark' as const },
+    ]
+
+    for (const mode of modes) {
+      const theme = createExposureTheme(mode)
+      const overlay = new SettingsOverlayComponent(
+        createState(),
+        theme,
+        {
+          onSaveDefaults: () => '/tmp/.sprawl/config.json',
+          onClose: () => {},
+        },
+        () => 24,
+      )
+      overlay.focused = true
+
+      const lines = overlay.render(50)
+      expect(lines.length).toBeLessThanOrEqual(24)
+      const plainLines = lines.map(stripTerminalSequences)
+      const plainAll = plainLines.join('\n')
+
+      // SettingsList hint fits inside 46-col inner width with zero mid-token truncation (no "[E..." chop)
+      expect(plainAll).toContain('[j/k/↑↓] Move · [Enter/Space] Change')
+      expect(plainAll).not.toContain('...')
+      expect(plainAll).not.toContain('[E…')
+      // Sticky footer keeps Save Defaults and [Enter] Edit · [Esc] Close intact
+      const footerPlain = plainLines[plainLines.length - 2] ?? ''
+      expect(footerPlain).toContain('Save Defaults')
+      expect(footerPlain).toContain('[Enter] Edit · [Esc] Close')
+      expect(footerPlain).not.toContain('…')
+
+      for (const line of lines) {
+        expect(visibleWidth(line)).toBeLessThanOrEqual(50)
+        if (mode.color === 'none') {
+          expect(line).not.toContain('\u001b[')
+        }
+      }
+
+      // Opening an inline submenu at 50 cols / maxHeight 24 also stays free of mid-token truncation
+      overlay.handleInput('\r')
+      const subLines = overlay.render(50)
+      expect(subLines.length).toBeLessThanOrEqual(24)
+      const subPlain = subLines.map(stripTerminalSequences).join('\n')
+      expect(subPlain).toContain('[Tab/↑↓] Preset · [Enter] Apply · [Esc] Back')
+      expect(subPlain).not.toContain('...')
+      for (const line of subLines) {
+        expect(visibleWidth(line)).toBeLessThanOrEqual(50)
+        if (mode.color === 'none') {
+          expect(line).not.toContain('\u001b[')
+        }
+      }
+    }
+  })
 })

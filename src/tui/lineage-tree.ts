@@ -8,7 +8,7 @@ import {
   VStack,
   visibleWidth,
 } from '@earendil-works/pi-tui'
-import type { ExposureTheme } from './theme'
+import { type ExposureTheme, padLinesToMinRows } from './theme'
 import {
   buildTreeRows,
   type ExposureState,
@@ -64,6 +64,7 @@ export class LineageTreeRowsComponent implements Component {
   private readonly getMinRows: (() => number) | undefined
   private rows: readonly FlattenedTreeRow[]
   private cachedWidth: number | undefined
+  private cachedMinRows: number | undefined
   private cachedLines: readonly string[] | undefined
 
   constructor(
@@ -103,6 +104,7 @@ export class LineageTreeRowsComponent implements Component {
 
   invalidate(): void {
     this.cachedWidth = undefined
+    this.cachedMinRows = undefined
     this.cachedLines = undefined
   }
 
@@ -201,11 +203,14 @@ export class LineageTreeRowsComponent implements Component {
 
   render(width: number): readonly string[] {
     const safeWidth = Math.max(1, Math.floor(width))
-    if (this.cachedLines !== undefined && this.cachedWidth === safeWidth) {
+    const minRows = Math.max(0, Math.floor(this.getMinRows?.() ?? 0))
+    if (
+      this.cachedLines !== undefined &&
+      this.cachedWidth === safeWidth &&
+      this.cachedMinRows === minRows
+    ) {
       return this.cachedLines
     }
-
-    const minRows = Math.max(0, Math.floor(this.getMinRows?.() ?? 0))
 
     if (this.rows.length === 0) {
       const emptyLines = [
@@ -215,19 +220,17 @@ export class LineageTreeRowsComponent implements Component {
           'Z1',
         ),
       ]
-      while (emptyLines.length < minRows) {
-        emptyLines.push(this.theme.paintLine('', safeWidth, 'Z1'))
-      }
+      padLinesToMinRows(emptyLines, minRows, safeWidth, this.theme, 'Z1')
       this.cachedWidth = safeWidth
+      this.cachedMinRows = minRows
       this.cachedLines = emptyLines
       return this.cachedLines
     }
 
     const lines = this.rows.map((row) => this.renderRow(row, safeWidth))
-    while (lines.length < minRows) {
-      lines.push(this.theme.paintLine('', safeWidth, 'Z1'))
-    }
+    padLinesToMinRows(lines, minRows, safeWidth, this.theme, 'Z1')
     this.cachedWidth = safeWidth
+    this.cachedMinRows = minRows
     this.cachedLines = lines
     return lines
   }

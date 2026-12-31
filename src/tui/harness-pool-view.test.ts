@@ -1,4 +1,10 @@
-import { colorToRgb, Input, stripTerminalSequences, visibleWidth } from '@earendil-works/pi-tui'
+import {
+  colorToRgb,
+  Input,
+  SelectList,
+  stripTerminalSequences,
+  visibleWidth,
+} from '@earendil-works/pi-tui'
 import { describe, expect, it } from 'vitest'
 import {
   formatDiscoveredModelDescription,
@@ -7,10 +13,12 @@ import {
   formatThinkingFlagHint,
   renderAddProfileView,
   renderEditProfileView,
+  renderModelPickerView,
   renderOptionChips,
   renderProfileListView,
   renderSingleInputView,
 } from './harness-pool-view'
+import { createExposureSelectTheme } from './settings-submenus'
 import { createExposureTheme } from './theme'
 
 describe('harness-pool-view', () => {
@@ -230,6 +238,136 @@ describe('harness-pool-view', () => {
     expect(focusedAddErrRow).toContain(filtrationRgb)
     for (const line of unfocusedAddErr) {
       expect(line).not.toContain(filtrationRgb)
+    }
+  })
+
+  it('enforces Light-theme Z5/Z10/Z9/Z8 ink and full-width selection bars across list, edit, model-picker, add, and single-input views', () => {
+    const light = createExposureTheme({ color: 'truecolor', appearance: 'light' })
+    const fgSeq = (token: 'Z8' | 'Z9' | 'Z10' | 'FILTRATION'): string => {
+      const { r, g, b } = colorToRgb(light.colors[token])
+      return `\u001b[38;2;${String(r)};${String(g)};${String(b)}m`
+    }
+    const bgSeq = (token: 'Z4' | 'Z5'): string => {
+      const { r, g, b } = colorToRgb(light.colors[token])
+      return `\u001b[48;2;${String(r)};${String(g)};${String(b)}m`
+    }
+
+    const filterInput = new Input({ prompt: '▸ ' })
+    filterInput.setValue('opus')
+    const selectList = new SelectList(
+      [
+        { value: '__default__', label: '(CLI default)' },
+        {
+          value: 'claude-opus-5-5-high',
+          label: 'claude-opus-5-5-high',
+          description: 'Claude Opus',
+        },
+      ],
+      6,
+      createExposureSelectTheme(light),
+    )
+
+    const nameInput = new Input({ prompt: '▸ ' })
+    nameInput.setValue('agy-fast')
+    const cmdInput = new Input({ prompt: '▸ ' })
+    cmdInput.setValue('./agent.sh')
+
+    for (const width of [60, 90, 140]) {
+      const listLines = renderProfileListView({
+        theme: light,
+        bg: 'Z4',
+        safeWidth: width,
+        isFocused: true,
+        orderedNames: ['agy', 'pi'],
+        profiles: {
+          agy: { name: 'agy', harness: 'agy', model: 'claude-opus-5-5-high', effort: 'high' },
+          pi: { name: 'pi', harness: 'pi' },
+        },
+        activePool: ['agy', 'pi'],
+        detectedSet: new Set(['agy', 'pi']),
+        selectedIndex: 0,
+        notice: undefined,
+        noticeIsError: false,
+      })
+      const selectedProfileRow = listLines.find((line) =>
+        stripTerminalSequences(line).includes('[✓] agy'),
+      )
+      const listFooter = listLines[listLines.length - 1] ?? ''
+      expect(selectedProfileRow).toContain(bgSeq('Z5'))
+      expect(selectedProfileRow).toContain(fgSeq('Z10'))
+      expect(selectedProfileRow).toContain(fgSeq('FILTRATION'))
+      expect(listFooter).toContain(fgSeq('Z8'))
+
+      const pickerLines = renderModelPickerView({
+        theme: light,
+        bg: 'Z4',
+        safeWidth: width,
+        isFocused: true,
+        profile: { name: 'agy', harness: 'agy' },
+        isLoadingModels: false,
+        discoveredCount: 2,
+        filterInput,
+        selectList,
+      })
+      const filterRow = pickerLines.find((line) => stripTerminalSequences(line).includes('opus'))
+      const selectedModelRow = pickerLines.find((line) =>
+        stripTerminalSequences(line).includes('(CLI default)'),
+      )
+      const unselectedModelRow = pickerLines.find((line) =>
+        stripTerminalSequences(line).includes('claude-opus-5-5-high'),
+      )
+      expect(filterRow).toContain(fgSeq('Z10'))
+      expect(selectedModelRow).toContain(bgSeq('Z5'))
+      expect(selectedModelRow).toContain(fgSeq('Z10'))
+      expect(unselectedModelRow).toContain(bgSeq('Z4'))
+      expect(unselectedModelRow).toContain(fgSeq('Z9'))
+
+      const editLines = renderEditProfileView({
+        theme: light,
+        bg: 'Z4',
+        safeWidth: width,
+        isFocused: true,
+        profile: { name: 'agy', harness: 'agy', model: 'claude-opus-5-5-high', effort: 'high' },
+        editFieldIndex: 0,
+        isLoadingModels: false,
+      })
+      const addLines = renderAddProfileView({
+        theme: light,
+        bg: 'Z4',
+        safeWidth: width,
+        isFocused: true,
+        activeField: 'name',
+        harness: 'shell',
+        nameInput,
+        commandInput: cmdInput,
+        errorMessage: undefined,
+      })
+      const singleLines = renderSingleInputView({
+        theme: light,
+        bg: 'Z4',
+        safeWidth: width,
+        isFocused: true,
+        title: 'CUSTOM MODEL · agy',
+        subtitle: 'Enter an explicit model ID.',
+        input: nameInput,
+      })
+      const addNameRow = addLines.find((line) => stripTerminalSequences(line).includes('agy-fast'))
+      const singleInputRow = singleLines.find((line) =>
+        stripTerminalSequences(line).includes('agy-fast'),
+      )
+      expect(addNameRow).toContain(fgSeq('Z10'))
+      expect(singleInputRow).toContain(fgSeq('Z10'))
+
+      for (const line of [
+        ...listLines,
+        ...pickerLines,
+        ...editLines,
+        ...addLines,
+        ...singleLines,
+      ]) {
+        expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+        expect(line).toContain('\u001b[48;2;')
+      }
     }
   })
 })

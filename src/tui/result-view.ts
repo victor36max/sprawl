@@ -5,7 +5,7 @@ import {
   visibleWidth,
   wrapTextWithAnsi,
 } from '@earendil-works/pi-tui'
-import type { ExposureTheme, ZoneToken } from './theme'
+import { type ExposureTheme, padLinesToMinRows, type ZoneToken } from './theme'
 import {
   canFollowUpRun,
   canReturnToLauncher,
@@ -87,6 +87,7 @@ export class ResultInspectorView implements Component {
   private answerMarkdownSource: string | undefined
   private answerMarkdownBg: ZoneToken | undefined
   private cachedWidth: number | undefined
+  private cachedMinRows: number | undefined
   private cachedLines: readonly string[] | undefined
 
   constructor(state: ExposureState, theme: ExposureTheme, getMinRows?: () => number) {
@@ -105,6 +106,7 @@ export class ResultInspectorView implements Component {
 
   invalidate(): void {
     this.cachedWidth = undefined
+    this.cachedMinRows = undefined
     this.cachedLines = undefined
     this.answerMarkdown?.invalidate()
   }
@@ -127,7 +129,12 @@ export class ResultInspectorView implements Component {
 
   render(width: number): readonly string[] {
     const safeWidth = Math.max(1, Math.floor(width))
-    if (this.cachedLines !== undefined && this.cachedWidth === safeWidth) {
+    const minRows = Math.max(0, Math.floor(this.getMinRows?.() ?? 0))
+    if (
+      this.cachedLines !== undefined &&
+      this.cachedWidth === safeWidth &&
+      this.cachedMinRows === minRows
+    ) {
       return this.cachedLines
     }
 
@@ -390,12 +397,10 @@ export class ResultInspectorView implements Component {
       )
     }
 
-    const minRows = Math.max(0, Math.floor(this.getMinRows?.() ?? 0))
-    while (lines.length < minRows) {
-      lines.push(theme.paintLine('', safeWidth, 'Z3'))
-    }
+    padLinesToMinRows(lines, minRows, safeWidth, theme, 'Z3')
 
     this.cachedWidth = safeWidth
+    this.cachedMinRows = minRows
     this.cachedLines = lines
     return lines
   }

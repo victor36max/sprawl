@@ -678,4 +678,96 @@ describe('harness-pool-submenu', () => {
       submenu.dispose()
     }
   })
+
+  it('renders HarnessPoolSubmenu cleanly in Light theme across 60/90/140 cols in list, edit, model-picker, and add views', async () => {
+    const light = createExposureTheme({ color: 'truecolor', appearance: 'light' })
+    const fgSeq = (token: 'Z8' | 'Z9' | 'Z10' | 'FILTRATION'): string => {
+      const { r, g, b } = colorToRgb(light.colors[token])
+      return `\u001b[38;2;${String(r)};${String(g)};${String(b)}m`
+    }
+    const bgSeq = (token: 'Z4' | 'Z5'): string => {
+      const { r, g, b } = colorToRgb(light.colors[token])
+      return `\u001b[48;2;${String(r)};${String(g)};${String(b)}m`
+    }
+
+    const submenu = new HarnessPoolSubmenu({
+      profiles: {
+        agy: { name: 'agy', harness: 'agy', model: 'claude-opus-5-5-high', effort: 'high' },
+        pi: { name: 'pi', harness: 'pi' },
+      },
+      activePool: ['agy', 'pi'],
+      detectedHarnesses: ['agy', 'pi'],
+      theme: light,
+      bgToken: 'Z4',
+      discoverModels: async () => STUB_AGY_MODELS,
+      onDone: () => {},
+    })
+    submenu.focused = true
+
+    // 1. List view in Light theme
+    for (const width of [60, 90, 140]) {
+      const listLines = submenu.render(width)
+      const selectedRow = listLines.find((line) => stripTerminalSequences(line).includes('[✓] agy'))
+      expect(selectedRow).toContain(bgSeq('Z5'))
+      expect(selectedRow).toContain(fgSeq('Z10'))
+      expect(selectedRow).toContain(fgSeq('FILTRATION'))
+      expect(listLines[listLines.length - 1]).toContain(fgSeq('Z8'))
+      for (const line of listLines) {
+        expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+        expect(line).toContain('\u001b[48;2;')
+      }
+    }
+
+    // 2. Edit + Model Picker views in Light theme
+    submenu.handleInput('e')
+    await flushMicrotasks()
+    for (const width of [60, 90, 140]) {
+      for (const line of submenu.render(width)) {
+        expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+        expect(line).toContain('\u001b[48;2;')
+      }
+    }
+
+    submenu.handleInput('\r')
+    expect(submenu.getMode()).toBe('model-picker')
+    for (const width of [60, 90, 140]) {
+      const pickerLines = submenu.render(width)
+      const filterRow = pickerLines.find((line) => stripTerminalSequences(line).includes('Filter'))
+      const selectedRow = pickerLines.find((line) =>
+        stripTerminalSequences(line).includes('claude-opus-5-5-high'),
+      )
+      const unselectedRow = pickerLines.find((line) =>
+        stripTerminalSequences(line).includes('gemini-4-neon-high'),
+      )
+      expect(filterRow).toContain(fgSeq('Z10'))
+      expect(selectedRow).toContain(bgSeq('Z5'))
+      expect(selectedRow).toContain(fgSeq('Z10'))
+      expect(unselectedRow).toContain(bgSeq('Z4'))
+      expect(unselectedRow).toContain(fgSeq('Z9'))
+      for (const line of pickerLines) {
+        expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+        expect(line).toContain('\u001b[48;2;')
+      }
+    }
+
+    // 3. Add view in Light theme
+    submenu.handleInput('\u001b') // model-picker -> edit
+    submenu.handleInput('\u001b') // edit -> list
+    submenu.handleInput('a')
+    expect(submenu.getMode()).toBe('add')
+    for (const ch of 'agy-light') {
+      submenu.handleInput(ch)
+    }
+    for (const width of [60, 90, 140]) {
+      const addLines = submenu.render(width)
+      const nameRow = addLines.find((line) => stripTerminalSequences(line).includes('agy-light'))
+      expect(nameRow).toContain(fgSeq('Z10'))
+      for (const line of addLines) {
+        expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+        expect(line).toContain('\u001b[48;2;')
+      }
+    }
+
+    submenu.dispose()
+  })
 })

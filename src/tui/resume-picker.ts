@@ -7,7 +7,6 @@ import {
   matchesKey,
   type SelectItem,
   SelectList,
-  stripTerminalSequences,
   truncateToWidth,
   type TuiMouseEvent,
   type TuiMouseEventResult,
@@ -22,7 +21,12 @@ import {
 } from './launcher-types'
 import { FOLLOW_UP_INPUT_PLACEHOLDER, renderPromptDockLines } from './prompts'
 import { createExposureSelectTheme } from './settings-submenus'
-import type { ExposureAppearance, ExposureTheme } from './theme'
+import {
+  type ExposureAppearance,
+  type ExposureTheme,
+  isExposureSelectedListRow,
+  padLinesToMinRows,
+} from './theme'
 import { PROSE_MAX_MEASURE, resolveViewportBreakpoint } from './types'
 
 export interface ResumePickerCallbacks {
@@ -61,6 +65,7 @@ export class ResumePickerPane implements Component, Focusable {
   private listBuiltForWidth: number | undefined
   private listBuiltForAppearance: ExposureAppearance | undefined
   private cachedWidth: number | undefined
+  private cachedMinRows: number | undefined
   private cachedLines: readonly string[] | undefined
 
   constructor(
@@ -296,6 +301,7 @@ export class ResumePickerPane implements Component, Focusable {
 
   invalidate(): void {
     this.cachedWidth = undefined
+    this.cachedMinRows = undefined
     this.cachedLines = undefined
     this.selectList?.invalidate()
     this.followUpInput.invalidate()
@@ -303,7 +309,12 @@ export class ResumePickerPane implements Component, Focusable {
 
   render(width: number): readonly string[] {
     const safeWidth = Math.max(1, Math.floor(width))
-    if (this.cachedLines !== undefined && this.cachedWidth === safeWidth) {
+    const minRows = Math.max(0, Math.floor(this.callbacks.getMinRows?.() ?? 0))
+    if (
+      this.cachedLines !== undefined &&
+      this.cachedWidth === safeWidth &&
+      this.cachedMinRows === minRows
+    ) {
       return this.cachedLines
     }
 
@@ -346,12 +357,10 @@ export class ResumePickerPane implements Component, Focusable {
         ),
       )
 
-      const minRows = Math.max(0, Math.floor(this.callbacks.getMinRows?.() ?? 0))
-      while (lines.length < minRows) {
-        lines.push(theme.paintLine('', safeWidth, 'Z3'))
-      }
+      padLinesToMinRows(lines, minRows, safeWidth, theme, 'Z3')
 
       this.cachedWidth = safeWidth
+      this.cachedMinRows = minRows
       this.cachedLines = lines
       return lines
     }
@@ -365,8 +374,7 @@ export class ResumePickerPane implements Component, Focusable {
     }
 
     for (const row of this.selectList.render(safeWidth)) {
-      const plain = stripTerminalSequences(row)
-      const isSelectedRow = plain.startsWith('▎ ') || (theme.isNoColor && plain.startsWith('> '))
+      const isSelectedRow = isExposureSelectedListRow(row, theme)
       lines.push(
         theme.paintLine(row, safeWidth, isSelectedRow ? 'Z5' : 'Z3', isSelectedRow ? 'Z10' : 'Z9'),
       )
@@ -447,10 +455,7 @@ export class ResumePickerPane implements Component, Focusable {
       }
     }
 
-    const minRows = Math.max(0, Math.floor(this.callbacks.getMinRows?.() ?? 0))
-    while (lines.length < minRows) {
-      lines.push(theme.paintLine('', safeWidth, 'Z3'))
-    }
+    padLinesToMinRows(lines, minRows, safeWidth, theme, 'Z3')
 
     for (let i = 0; i < lines.length; i += 1) {
       const line = lines[i]
@@ -460,6 +465,7 @@ export class ResumePickerPane implements Component, Focusable {
     }
 
     this.cachedWidth = safeWidth
+    this.cachedMinRows = minRows
     this.cachedLines = lines
     return lines
   }

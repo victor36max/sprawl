@@ -424,7 +424,7 @@
       },
       {
         "name": "The Clear-Zone Prose Rule",
-        "body": "All readable prose in #findings, #dead-ends, channel threads, and overlays sits strictly on cleared neutral grounds (Z3 or Z4); density hatching (··, ░░, ▒▒, ▓▓, ╳╳) halts at the 2-cell left gutter, top slot gauge, and compact conflict badges—never behind text.",
+        "body": "All readable prose in #findings, #dead-ends, channel threads, stream Markdown, final results, and overlays sits strictly on cleared neutral grounds (Z3 or Z4); density hatching (··, ░░, ▒▒, ▓▓, ╳╳) halts at the 2-cell left gutter, top slot gauge, and compact conflict badges—never behind text.",
         "section": "colors"
       },
       {

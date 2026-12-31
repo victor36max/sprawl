@@ -1,6 +1,5 @@
 import {
   type Component,
-  decodePrintableKey,
   Editor,
   type Focusable,
   Key,
@@ -44,8 +43,9 @@ import {
   createManagedInlineValueSubmenu,
   type InlineValueEditorSubmenu,
   invokeSaveDefaultsCallback,
+  normalizeSettingsListInput,
 } from './settings-submenus'
-import type { ExposureTheme, ZoneToken } from './theme'
+import { type ExposureTheme, padLinesToMinRows, type ZoneToken } from './theme'
 import { PROSE_MAX_MEASURE, resolveViewportBreakpoint } from './types'
 
 export type ConfiguratorFocusZone = 'prompt' | 'settings'
@@ -116,6 +116,7 @@ export class RunConfiguratorPane implements Component, Focusable {
   private lastRenderedWidth = 0
 
   private cachedWidth: number | undefined
+  private cachedMinRows: number | undefined
   private cachedLines: readonly string[] | undefined
 
   constructor(
@@ -750,19 +751,7 @@ export class RunConfiguratorPane implements Component, Focusable {
       return
     }
 
-    let listInput = data
-    if (this.activeSubmenu === undefined) {
-      if (matchesKey(data, Key.space)) {
-        listInput = ' '
-      } else {
-        const printable = decodePrintableKey(data) ?? data
-        if (printable === 'j') {
-          listInput = '\u001b[B'
-        } else if (printable === 'k') {
-          listInput = '\u001b[A'
-        }
-      }
-    }
+    const listInput = this.activeSubmenu === undefined ? normalizeSettingsListInput(data) : data
     this.settingsList.handleInput(listInput)
     this.invalidate()
   }
@@ -853,6 +842,7 @@ export class RunConfiguratorPane implements Component, Focusable {
 
   invalidate(): void {
     this.cachedWidth = undefined
+    this.cachedMinRows = undefined
     this.cachedLines = undefined
     this.promptEditor.invalidate()
     this.settingsList.invalidate()
@@ -979,7 +969,12 @@ export class RunConfiguratorPane implements Component, Focusable {
 
   render(width: number): readonly string[] {
     const safeWidth = Math.max(1, Math.floor(width))
-    if (this.cachedLines !== undefined && this.cachedWidth === safeWidth) {
+    const minRows = Math.max(0, Math.floor(this.callbacks.getMinRows?.() ?? 0))
+    if (
+      this.cachedLines !== undefined &&
+      this.cachedWidth === safeWidth &&
+      this.cachedMinRows === minRows
+    ) {
       return this.cachedLines
     }
 
@@ -987,8 +982,6 @@ export class RunConfiguratorPane implements Component, Focusable {
     const breakpoint = resolveViewportBreakpoint(safeWidth)
     const { theme } = this
     const lines: string[] = []
-
-    const minRows = Math.max(0, Math.floor(this.callbacks.getMinRows?.() ?? 0))
 
     if (breakpoint === 'wide') {
       this.lastStackedSettingsStartRow = 0
@@ -1014,9 +1007,7 @@ export class RunConfiguratorPane implements Component, Focusable {
       lines.push(theme.paintLine(theme.style('─'.repeat(safeWidth), 'Z5'), safeWidth, 'Z2'))
       this.lastStackedSettingsStartRow = lines.length
       lines.push(...settingsLines)
-      while (lines.length < minRows) {
-        lines.push(theme.paintLine('', safeWidth, 'Z4'))
-      }
+      padLinesToMinRows(lines, minRows, safeWidth, theme, 'Z4')
     }
 
     for (let i = 0; i < lines.length; i += 1) {
@@ -1027,6 +1018,7 @@ export class RunConfiguratorPane implements Component, Focusable {
     }
 
     this.cachedWidth = safeWidth
+    this.cachedMinRows = minRows
     this.cachedLines = lines
     return lines
   }

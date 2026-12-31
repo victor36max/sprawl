@@ -14,7 +14,7 @@ import {
   summarizeToolOutput,
   VERBOSE_TOOL_PREVIEW_LINES,
 } from '@/adapters/tool-summary'
-import type { ExposureTheme, ZoneToken } from './theme'
+import { type ExposureTheme, padLinesToMinRows, type ZoneToken } from './theme'
 import {
   type AgentNodeView,
   type ExposureState,
@@ -813,6 +813,7 @@ export class StreamInspectorView implements Component {
     { readonly source: string; readonly md: Markdown }
   >()
   private cachedWidth: number | undefined
+  private cachedMinRows: number | undefined
   private cachedLines: readonly string[] | undefined
 
   constructor(
@@ -853,11 +854,13 @@ export class StreamInspectorView implements Component {
     this.state = state
     this.selectedAgent = selectedAgent
     this.cachedWidth = undefined
+    this.cachedMinRows = undefined
     this.cachedLines = undefined
   }
 
   invalidate(): void {
     this.cachedWidth = undefined
+    this.cachedMinRows = undefined
     this.cachedLines = undefined
     this.markdownCache.clear()
   }
@@ -876,7 +879,12 @@ export class StreamInspectorView implements Component {
 
   render(width: number): readonly string[] {
     const safeWidth = Math.max(1, Math.floor(width))
-    if (this.cachedLines !== undefined && this.cachedWidth === safeWidth) {
+    const minRows = Math.max(0, Math.floor(this.getMinRows?.() ?? 0))
+    if (
+      this.cachedLines !== undefined &&
+      this.cachedWidth === safeWidth &&
+      this.cachedMinRows === minRows
+    ) {
       return this.cachedLines
     }
 
@@ -983,12 +991,10 @@ export class StreamInspectorView implements Component {
       }
     }
 
-    const minRows = Math.max(0, Math.floor(this.getMinRows?.() ?? 0))
-    while (lines.length < minRows) {
-      lines.push(theme.paintLine('', safeWidth, 'Z3'))
-    }
+    padLinesToMinRows(lines, minRows, safeWidth, theme, 'Z3')
 
     this.cachedWidth = safeWidth
+    this.cachedMinRows = minRows
     this.cachedLines = lines
     return lines
   }

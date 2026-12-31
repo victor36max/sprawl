@@ -13,6 +13,8 @@ import {
   EXPOSURE_RAW_TOKENS,
   getExposureRawTokens,
   HATCH_GLYPHS,
+  isExposureSelectedListRow,
+  padLinesToMinRows,
   resolveExposureAppearance,
   resolveExposureColorMode,
   ZONE_SWATCH_TOKENS,
@@ -255,5 +257,24 @@ describe('Exposure Record theme', () => {
     const plainLine = noColor.paintLine('plain input text', 20, 'Z4', 'Z10')
     expect(plainLine).not.toContain('\u001b[')
     expect(plainLine.trim()).toBe('plain input text')
+  })
+
+  it('pads lines to minRows with calibrated zone backgrounds and detects selected list rows in color and NO_COLOR', () => {
+    const light = createExposureTheme({ color: 'truecolor', appearance: 'light' })
+    const noColor = createExposureTheme({ color: 'none', appearance: 'dark' })
+
+    const lines = [light.paintLine('row 1', 12, 'Z3')]
+    padLinesToMinRows(lines, 4, 12, light, 'Z3')
+    expect(lines).toHaveLength(4)
+    for (const line of lines) {
+      expect(visibleWidth(line)).toBe(12)
+      expect(line).toContain('\u001b[48;2;')
+    }
+
+    expect(isExposureSelectedListRow(`${light.style('▎ ', 'FILTRATION')}item`, light)).toBe(true)
+    expect(isExposureSelectedListRow('  item', light)).toBe(false)
+    expect(isExposureSelectedListRow('> item', light)).toBe(false)
+    expect(isExposureSelectedListRow('> item', noColor)).toBe(true)
+    expect(isExposureSelectedListRow('  item', noColor)).toBe(false)
   })
 })

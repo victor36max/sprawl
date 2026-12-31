@@ -1,6 +1,5 @@
 import {
   type Component,
-  decodePrintableKey,
   type Focusable,
   Key,
   matchesKey,
@@ -27,6 +26,7 @@ import {
   createManagedInlineValueSubmenu,
   type InlineValueEditorSubmenu,
   invokeSaveDefaultsCallback,
+  normalizeSettingsListInput,
 } from './settings-submenus'
 import type { ExposureTheme } from './theme'
 import { type ExposureState, PROSE_MAX_MEASURE } from './types'
@@ -267,7 +267,8 @@ export class SettingsOverlayComponent implements Component, Focusable {
     this.settingsList = new SettingsList(
       items,
       6,
-      createExposureSettingsTheme(theme, () => this.isFocused, { cancelHint: '[Esc] Close' }),
+      // Omit redundant "[Esc] Close" here (shown in sticky footer below) so the hint stays <= 46 cols at 50-col overlay width.
+      createExposureSettingsTheme(theme, () => this.isFocused, { cancelHint: '' }),
       (id, newValue) => {
         if (id === 'saveScope') {
           this.saveScope = newValue === CONFIG_SCOPE_LABELS.user ? 'user' : 'project'
@@ -387,19 +388,7 @@ export class SettingsOverlayComponent implements Component, Focusable {
       this.triggerSaveDefaults()
       return
     }
-    let listInput = data
-    if (this.activeSubmenu === undefined) {
-      if (matchesKey(data, Key.space)) {
-        listInput = ' '
-      } else {
-        const printable = decodePrintableKey(data) ?? data
-        if (printable === 'j') {
-          listInput = '\u001b[B'
-        } else if (printable === 'k') {
-          listInput = '\u001b[A'
-        }
-      }
-    }
+    const listInput = this.activeSubmenu === undefined ? normalizeSettingsListInput(data) : data
     this.settingsList.handleInput(listInput)
     this.invalidate()
   }
