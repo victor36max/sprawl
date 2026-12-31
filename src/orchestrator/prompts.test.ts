@@ -6,6 +6,7 @@ import {
   buildSynthesizerPrompt,
   buildWorkerInitialPrompt,
   buildWorkerSystemPrompt,
+  detectRootHypothesisDomain,
   formatParentChildCompletionAlert,
   formatParentStallAlert,
   formatUnreadMessagesDigest,
@@ -218,5 +219,106 @@ describe('orchestrator/prompts', () => {
       children: fallback,
     })
     expect(validation.ok).toBe(true)
+  })
+
+  it('generates domain-appropriate non-code research root hypotheses for open-ended research prompts while passing Diversity Contract', () => {
+    const researchPrompt =
+      'Research global semiconductor supply-chain policy shifts and forecast 2027 competitive market scenarios'
+
+    expect(detectRootHypothesisDomain(researchPrompt, { mode: 'non-repo', verifyCmd: null })).toBe(
+      'research',
+    )
+    // Even inside a git repo without --verify, an open-ended research/forecast prompt uses research lenses
+    expect(detectRootHypothesisDomain(researchPrompt, { mode: 'repo', verifyCmd: null })).toBe(
+      'research',
+    )
+    // Explicit --verify command always selects engineering lenses
+    expect(
+      detectRootHypothesisDomain(researchPrompt, { mode: 'repo', verifyCmd: 'bun run bench' }),
+    ).toBe('engineering')
+    // Engineering prompt in repo mode selects engineering lenses
+    expect(
+      detectRootHypothesisDomain('Refactor the SQLite query planner to reduce p99 latency', {
+        mode: 'repo',
+        verifyCmd: null,
+      }),
+    ).toBe('engineering')
+
+    const pool = [
+      { name: 'agy-high', harness: 'agy' as const },
+      { name: 'pi-default', harness: 'pi' as const },
+    ]
+    const researchSpecs = buildRootCohortSpecs(researchPrompt, 6, pool, undefined, {
+      mode: 'non-repo',
+      verifyCmd: null,
+    })
+
+    expect(researchSpecs).toHaveLength(6)
+    expect(new Set(researchSpecs.map((s) => s.hypothesis)).size).toBe(6)
+    expect(new Set(researchSpecs.map((s) => s.angle)).size).toBe(6)
+
+    // Ensure no mismatched software-refactoring boilerplate leaks into research root hypotheses
+    const combinedText = researchSpecs.map((s) => `${s.hypothesis} ${s.angle}`).join(' ')
+    expect(combinedText.toLowerCase()).not.toContain('refactoring')
+    expect(combinedText.toLowerCase()).not.toContain('minimal diff')
+    expect(combinedText.toLowerCase()).not.toContain('debugging')
+    expect(combinedText.toLowerCase()).toContain('empirical')
+    expect(combinedText.toLowerCase()).toContain('systems dynamics')
+    expect(combinedText.toLowerCase()).toContain('contrarian')
+
+    // All generated depth-0 research hypotheses satisfy the Diversity Contract against each other
+    const diversityCheck = validateSpawnDiversity({
+      run: { branchFactor: 6, maxDepth: 3, maxAgents: 20 },
+      parent: {
+        id: 'root',
+        depth: -1,
+        hypothesis: 'Root research problem statement',
+        angle: 'Top-level framing',
+      },
+      totalAgentsInRun: 0,
+      children: researchSpecs.map((s) => ({ hypothesis: s.hypothesis, angle: s.angle })),
+    })
+    expect(diversityCheck.ok).toBe(true)
+
+    // Fallback subproblem children for research runs also avoid low-level memory/layout terms
+    const researchRun: RunRecord = {
+      ...SAMPLE_RUN,
+      prompt: researchPrompt,
+      mode: 'non-repo',
+      verifyCmd: null,
+      verifyMode: null,
+      verifyDirection: null,
+      targetScore: null,
+    }
+    const researchFallback = buildFallbackDiverseChildren({
+      run: researchRun,
+      parent: {
+        ...SAMPLE_AGENT,
+        hypothesis: researchSpecs[0]!.hypothesis,
+        angle: researchSpecs[0]!.angle,
+      },
+      totalAgentsInRun: 3,
+      existingChildren: [],
+    })
+    expect(researchFallback).toHaveLength(3)
+    expect(
+      validateSpawnDiversity({
+        run: researchRun,
+        parent: {
+          ...SAMPLE_AGENT,
+          hypothesis: researchSpecs[0]!.hypothesis,
+          angle: researchSpecs[0]!.angle,
+        },
+        totalAgentsInRun: 3,
+        existingChildren: [],
+        children: researchFallback,
+      }).ok,
+    ).toBe(true)
+    expect(
+      researchFallback
+        .map((c) => c.angle)
+        .join(' ')
+        .toLowerCase(),
+    ).not.toContain('memory layout')
   })
 })

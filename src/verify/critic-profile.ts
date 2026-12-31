@@ -4,6 +4,7 @@ import type { AgentRecord } from '@/store/index'
 import {
   CriticProfileError,
   type CriticProfileSelection,
+  type CriticProfileSelectionReason,
   type SelectCriticProfileOptions,
 } from '@/verify/types'
 
@@ -30,13 +31,15 @@ function isDiversifiedFrom(
   return candidate.name !== proposingAgent.profileName
 }
 
-function pickByAttempt<T>(items: readonly T[], attemptIndex: number): T {
-  const safeIndex = Math.abs(Math.trunc(attemptIndex)) % items.length
-  const chosen = items[safeIndex]
-  if (chosen === undefined) {
-    throw new CriticProfileError('Failed to select critic profile from candidate list')
+function rotateByAttempt<T>(items: readonly T[], attemptIndex: number): readonly T[] {
+  if (items.length <= 1) {
+    return items
   }
-  return chosen
+  const safeOffset = Math.abs(Math.trunc(attemptIndex)) % items.length
+  if (safeOffset === 0) {
+    return items
+  }
+  return [...items.slice(safeOffset), ...items.slice(0, safeOffset)]
 }
 
 function resolveExplicitCriticProfile(
@@ -67,18 +70,43 @@ function resolveExplicitCriticProfile(
   )
 }
 
+function appendUniqueTier(
+  target: CriticProfileSelection[],
+  seenNames: Set<string>,
+  profiles: readonly HarnessProfile[],
+  attemptIndex: number,
+  reason: CriticProfileSelectionReason,
+  diversified: boolean,
+): void {
+  for (const profile of rotateByAttempt(profiles, attemptIndex)) {
+    if (seenNames.has(profile.name)) {
+      continue
+    }
+    seenNames.add(profile.name)
+    target.push({ profile, diversified, reason })
+  }
+}
+
 /**
- * Selects the harness profile for an independent Adversarial Critic.
+ * Builds the ordered list of candidate harness profiles for an independent Adversarial Critic,
+ * supporting automatic failover when the preferred profile hits a provider/transport error.
  *
  * Priority:
  * 1. Explicit `criticProfile` override when configured.
- * 2. A pool profile using a different harness than the proposing agent.
- * 3. A pool profile using a different model than the proposing agent (explicit different model preferred).
- * 4. A pool profile using a different profile name than the proposing agent.
- * 5. Fallback to the available pool when only one profile exists.
+ * 2. Pool profiles using a different harness than the proposing agent.
+ * 3. Pool profiles using a different model than the proposing agent (explicit different model preferred).
+ * 4. Pool profiles using a different profile name than the proposing agent.
+ * 5. Fresh-context fallback on the proposing agent's own harness/profile as a last resort.
+ *
+ * When `deprioritizedProfiles` is provided, known-healthy profiles are ordered ahead of
+ * unhealthy profiles while preserving relative priority within each group.
  */
-export function selectCriticProfile(options: SelectCriticProfileOptions): CriticProfileSelection {
+export function selectCriticProfileCandidates(
+  options: SelectCriticProfileOptions,
+): readonly CriticProfileSelection[] {
   const attemptIndex = options.attemptIndex ?? 0
+  const candidates: CriticProfileSelection[] = []
+  const seenNames = new Set<string>()
 
   if (options.criticProfile !== undefined) {
     const resolved = resolveExplicitCriticProfile(
@@ -91,21 +119,21 @@ export function selectCriticProfile(options: SelectCriticProfileOptions): Critic
         `Configured criticProfile "${resolved.name}" requires unavailable harness "${resolved.harness}"`,
       )
     }
-    return {
+    seenNames.add(resolved.name)
+    candidates.push({
       profile: resolved,
       diversified: isDiversifiedFrom(resolved, options.proposingAgent),
       reason: 'explicit_critic_profile',
-    }
-  }
-
-  if (options.pool.length === 0) {
+    })
+  } else if (options.pool.length === 0) {
     throw new CriticProfileError('Cannot select a critic profile: harness pool is empty')
   }
 
   const eligible = options.pool.filter((profile) =>
     hasAvailableHarness(profile.harness, options.availableHarnesses),
   )
-  if (eligible.length === 0) {
+
+  if (eligible.length === 0 && candidates.length === 0) {
     throw new CriticProfileError(
       'Cannot select a critic profile: no harness profile in pool has an available CLI driver',
     )
@@ -114,49 +142,57 @@ export function selectCriticProfile(options: SelectCriticProfileOptions): Critic
   const differentHarness = eligible.filter(
     (profile) => profile.harness !== options.proposingAgent.harness,
   )
-  if (differentHarness.length > 0) {
-    return {
-      profile: pickByAttempt(differentHarness, attemptIndex),
-      diversified: true,
-      reason: 'different_harness',
-    }
-  }
+  appendUniqueTier(candidates, seenNames, differentHarness, attemptIndex, 'different_harness', true)
 
   const proposerModel = options.proposingAgent.model
   const explicitDifferentModel = eligible.filter(
     (profile) => profile.model !== undefined && profile.model !== proposerModel,
   )
-  if (explicitDifferentModel.length > 0) {
-    return {
-      profile: pickByAttempt(explicitDifferentModel, attemptIndex),
-      diversified: true,
-      reason: 'different_model',
-    }
-  }
+  appendUniqueTier(
+    candidates,
+    seenNames,
+    explicitDifferentModel,
+    attemptIndex,
+    'different_model',
+    true,
+  )
 
   const anyDifferentModel = eligible.filter((profile) => (profile.model ?? null) !== proposerModel)
-  if (anyDifferentModel.length > 0) {
-    return {
-      profile: pickByAttempt(anyDifferentModel, attemptIndex),
-      diversified: true,
-      reason: 'different_model',
-    }
-  }
+  appendUniqueTier(candidates, seenNames, anyDifferentModel, attemptIndex, 'different_model', true)
 
   const differentProfile = eligible.filter(
     (profile) => profile.name !== options.proposingAgent.profileName,
   )
-  if (differentProfile.length > 0) {
-    return {
-      profile: pickByAttempt(differentProfile, attemptIndex),
-      diversified: true,
-      reason: 'different_profile',
+  appendUniqueTier(candidates, seenNames, differentProfile, attemptIndex, 'different_profile', true)
+
+  appendUniqueTier(candidates, seenNames, eligible, attemptIndex, 'fallback_same_profile', false)
+
+  if (options.deprioritizedProfiles !== undefined && options.deprioritizedProfiles.size > 0) {
+    const healthy: CriticProfileSelection[] = []
+    const unhealthy: CriticProfileSelection[] = []
+    for (const candidate of candidates) {
+      if (options.deprioritizedProfiles.has(candidate.profile.name)) {
+        unhealthy.push(candidate)
+      } else {
+        healthy.push(candidate)
+      }
+    }
+    if (healthy.length > 0 && unhealthy.length > 0) {
+      return [...healthy, ...unhealthy]
     }
   }
 
-  return {
-    profile: pickByAttempt(eligible, attemptIndex),
-    diversified: false,
-    reason: 'fallback_same_profile',
+  return candidates
+}
+
+/**
+ * Selects the highest-priority harness profile for an independent Adversarial Critic.
+ */
+export function selectCriticProfile(options: SelectCriticProfileOptions): CriticProfileSelection {
+  const candidates = selectCriticProfileCandidates(options)
+  const chosen = candidates[0]
+  if (chosen === undefined) {
+    throw new CriticProfileError('Failed to select critic profile from candidate list')
   }
+  return chosen
 }

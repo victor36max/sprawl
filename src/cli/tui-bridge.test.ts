@@ -857,4 +857,90 @@ describe('TuiOrchestratorBridge', () => {
       rmSync(tempDir, { recursive: true, force: true })
     }
   })
+
+  it('sanitizes bloated HTML error outputs before storing in TUI stream entries and agent error reasons', () => {
+    const store = createStore()
+    const created = store.createRun({
+      id: 'run-html-tui',
+      prompt: 'Sanitize HTML errors in TUI',
+      mode: 'non-repo',
+      rootPath: '/tmp/html-tui',
+      branchFactor: 2,
+      maxDepth: 1,
+      maxAgents: 4,
+      maxConcurrent: 2,
+    })
+    store.createAgent({
+      id: 'a1',
+      runId: created.run.id,
+      depth: 0,
+      hypothesis: 'H1',
+      angle: 'A1',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'failed',
+      workspacePath: '/tmp/html-tui/a1',
+      scopedChannelId: created.channels.rootScoped.id,
+    })
+
+    const listeners = new Set<OrchestratorEventListener>()
+    const terminal = new VirtualTerminal({ columns: 100, rows: 24 })
+    const bridge = new TuiOrchestratorBridge({
+      store,
+      orchestrator: {
+        onEvent(listener) {
+          listeners.add(listener)
+          return () => listeners.delete(listener)
+        },
+        getRunId: () => created.run.id,
+        getPendingHumanGate: () => null,
+        getSnapshot: () => {
+          throw new Error('not started')
+        },
+        steer: vi.fn(async () => {
+          throw new Error('unused')
+        }),
+        pruneBranch: vi.fn(async () => []),
+        expandAgent: vi.fn(async () => {
+          throw new Error('unused')
+        }),
+        acceptHumanGate: vi.fn(async () => {}),
+        steerHumanGate: vi.fn(async () => {}),
+        expandHumanGate: vi.fn(async () => {
+          throw new Error('unused')
+        }),
+        acceptCurrentBest: vi.fn(async () => {}),
+        pause: vi.fn(async () => {}),
+        cancel: vi.fn(async () => {}),
+      },
+      initialRunId: created.run.id,
+      terminal,
+      themeOptions: { color: 'none' },
+      writeOutput: () => {},
+      tickIntervalMs: 0,
+    })
+
+    bridge.start()
+    const rawWafHtml = `403 <!DOCTYPE html><html><head><title>Unable to load site</title><style>${'div{color:red}'.repeat(1000)}</style></head><body><svg><path d="M0 0"/></svg><h1>Unable to load site</h1><footer>Ray ID: 0123456789abcdef</footer></body></html>`
+    for (const listener of listeners) {
+      listener({
+        type: 'agent_output',
+        runId: created.run.id,
+        timestamp: '2026-12-31T00:05:00.000Z',
+        agentId: 'a1',
+        kind: 'error',
+        text: rawWafHtml,
+      })
+    }
+
+    const state = bridge.app.getState()
+    expect(state.streamEntries).toHaveLength(1)
+    expect(state.streamEntries[0]?.text).toContain('Unable to load site')
+    expect(state.streamEntries[0]?.text).toContain('Ray ID: 0123456789abcdef')
+    expect(state.streamEntries[0]?.text).not.toContain('<style>')
+    expect(state.streamEntries[0]?.text).not.toContain('<svg>')
+    expect(state.agents[0]?.errorReason).toContain('Unable to load site')
+    expect(state.agents[0]?.errorReason).not.toContain('<style>')
+    bridge.stop(false)
+  })
 })

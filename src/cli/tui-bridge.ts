@@ -1,4 +1,5 @@
 import type { Terminal } from '@earendil-works/pi-tui'
+import { summarizeErrorMessage } from '@/adapters/error-summary'
 import {
   formatPromotionTarget,
   formatScoreDelta,
@@ -367,7 +368,8 @@ export class TuiOrchestratorBridge {
         }
         break
 
-      case 'agent_output':
+      case 'agent_output': {
+        const displayText = event.kind === 'error' ? summarizeErrorMessage(event.text) : event.text
         this.pushStreamEntry({
           agentId: event.agentId,
           timestamp: formatClockTime(event.timestamp),
@@ -377,12 +379,13 @@ export class TuiOrchestratorBridge {
               : event.kind === 'tool_call' || event.kind === 'tool_result'
                 ? 'tool'
                 : event.kind,
-          text: event.text,
+          text: displayText,
         })
         if (event.kind === 'error') {
-          this.agentErrors.set(event.agentId, event.text)
+          this.agentErrors.set(event.agentId, displayText)
         }
         break
+      }
 
       case 'agent_status_changed':
         if (event.agent.status === 'running' || event.agent.status === 'completed') {
@@ -695,7 +698,8 @@ export class TuiOrchestratorBridge {
   }
 
   private reportActionError(action: string, error: unknown): void {
-    const message = error instanceof Error ? error.message : String(error)
+    const raw = error instanceof Error ? error.message : String(error)
+    const message = summarizeErrorMessage(raw)
     const selectedId = this.app.getSelectedAgentId() ?? 'system'
     this.pushStreamEntry({
       agentId: selectedId,

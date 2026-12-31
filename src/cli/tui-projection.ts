@@ -1,4 +1,5 @@
 import { existsSync, readFileSync } from 'node:fs'
+import { summarizeErrorMessage } from '@/adapters/error-summary'
 import { formatScoreDelta, resolveRunVerifyMode } from '@/cli/headless-bridge'
 import {
   DEFAULT_CHANNEL_NAMES,
@@ -203,9 +204,15 @@ export function readAgentStreamEntries(
             } else if (typeof parsed['message'] === 'string') {
               text = parsed['message']
             }
-            if (parsed['kind'] === 'error') {
+            if (parsed['kind'] === 'error' || parsed['type'] === 'error') {
               kind = 'error'
-            } else if (parsed['kind'] === 'tool_call' || parsed['kind'] === 'tool_result') {
+              text = summarizeErrorMessage(text)
+            } else if (
+              parsed['kind'] === 'tool_call' ||
+              parsed['kind'] === 'tool_result' ||
+              parsed['type'] === 'tool_call' ||
+              parsed['type'] === 'tool_result'
+            ) {
               kind = 'tool'
             }
             if (typeof parsed['timestamp'] === 'string') {

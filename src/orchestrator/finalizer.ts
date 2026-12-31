@@ -1,8 +1,9 @@
 import { join } from 'node:path'
-import type { AgentTurnEvent, CliDriver, HarnessKind } from '@/adapters/driver'
+import type { AgentTurnEvent, CliDriver, HarnessKind, HarnessProfile } from '@/adapters/driver'
 import type { ResolvedRunConfig } from '@/config/loader'
 import { validateSpawnDiversity } from '@/mcp/diversity'
 import type { SpawnChildSpec } from '@/mcp/types'
+import type { ProfileHealthTracker } from '@/orchestrator/profile-health'
 import {
   buildFallbackDiverseChildren,
   buildSynthesizerPrompt,
@@ -268,6 +269,7 @@ export async function finalizeRunResult(params: {
 
 async function runDriverSynthesizerTurn(params: {
   readonly driver: CliDriver
+  readonly profile: HarnessProfile
   readonly run: RunRecord
   readonly parent: AgentRecord
   readonly config: ResolvedRunConfig
@@ -276,7 +278,7 @@ async function runDriverSynthesizerTurn(params: {
   readonly timeoutMs: number
   readonly signal?: AbortSignal
 }): Promise<string | null> {
-  const profile = resolveProfileForAgent(params.parent, params.config)
+  const { profile } = params
   if (params.signal?.aborted) {
     return null
   }
@@ -385,6 +387,7 @@ export async function synthesizeDiverseChildren(params: {
   readonly drivers: ReadonlyMap<HarnessKind, CliDriver>
   readonly config: ResolvedRunConfig
   readonly runDir: string
+  readonly profileHealth?: ProfileHealthTracker
   readonly customSynthesizer?: SwarmOrchestratorOptions['synthesizeChildren']
   readonly timeoutMs?: number
   readonly signal?: AbortSignal
@@ -439,8 +442,16 @@ export async function synthesizeDiverseChildren(params: {
       // Fall through to deterministic diverse fallback
     }
   } else {
-    const profile = resolveProfileForAgent(params.parent, params.config)
-    const driver = params.drivers.get(profile.harness)
+    const parentProfile = resolveProfileForAgent(params.parent, params.config)
+    const synthesizerProfile =
+      params.profileHealth?.isUnhealthy(parentProfile.name) === true
+        ? (params.config.pool.profiles.find(
+            (candidate) =>
+              !params.profileHealth?.isUnhealthy(candidate.name) &&
+              params.drivers.has(candidate.harness),
+          ) ?? parentProfile)
+        : parentProfile
+    const driver = params.drivers.get(synthesizerProfile.harness)
     if (driver !== undefined) {
       const promptText = buildSynthesizerPrompt({
         run: params.run,
@@ -451,6 +462,7 @@ export async function synthesizeDiverseChildren(params: {
       })
       const raw = await runDriverSynthesizerTurn({
         driver,
+        profile: synthesizerProfile,
         run: params.run,
         parent: params.parent,
         config: params.config,

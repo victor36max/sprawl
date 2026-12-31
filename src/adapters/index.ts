@@ -88,6 +88,13 @@ export {
 } from '@/adapters/shell'
 
 export {
+  isFatalProviderError,
+  isHtmlErrorPayload,
+  summarizeErrorMessage,
+  type SummarizeErrorOptions,
+} from '@/adapters/error-summary'
+
+export {
   ALL_HARNESS_KINDS,
   AUTO_DETECT_HARNESS_KINDS,
   buildAutoDetectedProfiles,

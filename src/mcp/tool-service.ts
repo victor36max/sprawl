@@ -45,6 +45,7 @@ export interface SprawlToolServiceOptions {
   readonly store: SprawlStore
   readonly callbacks?: SprawlToolCallbacks
   readonly harnessPool?: readonly HarnessPoolProfile[]
+  readonly getUnhealthyProfiles?: () => ReadonlySet<string>
   readonly diversityThresholds?: Partial<DiversityThresholds>
   readonly childIdFactory?: (parent: AgentRecord, index: number) => string
 }
@@ -149,6 +150,7 @@ export class SprawlToolService {
   readonly store: SprawlStore
   private readonly callbacks: SprawlToolCallbacks
   private readonly harnessPool: readonly HarnessPoolProfile[] | undefined
+  private readonly getUnhealthyProfiles: (() => ReadonlySet<string>) | undefined
   private readonly diversityThresholds: Partial<DiversityThresholds> | undefined
   private readonly childIdFactory: (parent: AgentRecord, index: number) => string
 
@@ -156,6 +158,7 @@ export class SprawlToolService {
     this.store = options.store
     this.callbacks = options.callbacks ?? {}
     this.harnessPool = options.harnessPool
+    this.getUnhealthyProfiles = options.getUnhealthyProfiles
     this.diversityThresholds = options.diversityThresholds
     this.childIdFactory = options.childIdFactory ?? defaultChildId
   }
@@ -489,6 +492,7 @@ export class SprawlToolService {
         pool,
         parentSnapshot,
         initialExistingChildren.length,
+        this.getUnhealthyProfiles?.(),
       )
 
       // Allocate child IDs and workspaces prior to DB write transaction, rolling back created workspaces on failure

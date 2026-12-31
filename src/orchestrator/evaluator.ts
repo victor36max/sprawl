@@ -1,6 +1,8 @@
 import type { CliDriver, HarnessKind } from '@/adapters/driver'
+import { summarizeErrorMessage } from '@/adapters/error-summary'
 import type { ResolvedRunConfig } from '@/config/loader'
 import { collectChannelMessagesByName } from '@/orchestrator/finalizer'
+import type { ProfileHealthTracker } from '@/orchestrator/profile-health'
 import type { MessageRouter } from '@/orchestrator/router'
 import type { ConcurrencySemaphore } from '@/orchestrator/semaphore'
 import {
@@ -52,6 +54,7 @@ export interface ProposalEvaluatorOptions {
   readonly autoApproveHumanGate: boolean
   readonly verifierTimeoutMs?: number
   readonly criticTimeoutMs?: number
+  readonly profileHealth?: ProfileHealthTracker
   readonly env?: Readonly<Record<string, string>>
   readonly clock?: Clock
   readonly callbacks: ProposalEvaluatorCallbacks
@@ -74,6 +77,7 @@ export class ProposalEvaluator {
   private readonly autoApproveHumanGate: boolean
   private readonly verifierTimeoutMs: number | undefined
   private readonly criticTimeoutMs: number | undefined
+  private readonly profileHealth: ProfileHealthTracker | undefined
   private readonly env: Readonly<Record<string, string>> | undefined
   private readonly clock: Clock | undefined
   private readonly callbacks: ProposalEvaluatorCallbacks
@@ -101,6 +105,7 @@ export class ProposalEvaluator {
     this.autoApproveHumanGate = options.autoApproveHumanGate
     this.verifierTimeoutMs = options.verifierTimeoutMs
     this.criticTimeoutMs = options.criticTimeoutMs
+    this.profileHealth = options.profileHealth
     this.env = options.env
     this.clock = options.clock
     this.callbacks = options.callbacks
@@ -683,6 +688,7 @@ export class ProposalEvaluator {
   }
 
   private async evaluateOpenEndedProposal(run: RunRecord, proposal: ProposalRecord): Promise<void> {
+    const deprioritized = this.profileHealth?.getUnhealthyProfiles()
     const result = await runAdversarialCritic({
       store: this.store,
       runId: run.id,
@@ -693,12 +699,21 @@ export class ProposalEvaluator {
         ? { criticProfile: this.config.pool.criticProfile }
         : {}),
       profilesByName: this.config.pool.allProfiles,
+      ...(deprioritized !== undefined && deprioritized.size > 0
+        ? { deprioritizedProfiles: deprioritized }
+        : {}),
       runDir: this.workspaceManager.directories.runDir,
       sharedDir: this.workspaceManager.directories.sharedDir,
       mcpEndpointUrl: '',
       ...(this.env !== undefined ? { env: this.env } : {}),
       sandbox: this.config.sandbox,
       ...(this.criticTimeoutMs !== undefined ? { timeoutMs: this.criticTimeoutMs } : {}),
+      onProfileFailure: (profile, reason) => {
+        this.profileHealth?.recordProviderFailure(profile.name, { fatal: true, reason })
+      },
+      onProfileSuccess: (profile) => {
+        this.profileHealth?.recordSuccess(profile.name)
+      },
       signal: this.signal,
     })
 
@@ -734,9 +749,10 @@ export class ProposalEvaluator {
     }
 
     if (result.outcome === 'error' || result.outcome === 'timed_out') {
+      const cleanReason = summarizeErrorMessage(result.error ?? result.outcome)
       this.router.enqueueDirectPrompt(
         proposal.agentId,
-        `Adversarial Critic could not finish evaluating proposal ${proposal.id} (${result.error ?? result.outcome}). You may continue refining or re-submit \`propose_solution\`.`,
+        `Adversarial Critic could not finish evaluating proposal ${proposal.id} (${cleanReason}). You may continue refining or re-submit \`propose_solution\`.`,
         { reason: 'critic_error', priority: 10 },
       )
       this.callbacks.onScheduleWake(proposal.agentId, 'critic_error', 10)

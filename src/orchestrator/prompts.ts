@@ -10,7 +10,35 @@ interface DiverseLensTemplate {
   readonly angle: string
 }
 
-const ROOT_LENS_TEMPLATES: readonly DiverseLensTemplate[] = [
+export type RootHypothesisDomain = 'engineering' | 'research'
+
+export interface RootCohortContext {
+  readonly mode?: RunRecord['mode']
+  readonly verifyCmd?: string | null
+  readonly workspaceMode?: RunRecord['workspaceMode']
+}
+
+const ENGINEERING_PROMPT_PATTERNS: readonly RegExp[] = [
+  /\b(?:refactor|refactoring|debug|debugging|bugfix|stack\s*trace|segfault|memory\s+leak|race\s+condition|deadlock)\b/i,
+  /\b(?:latency|p99|p95|throughput|benchmark|profiler|profiling|compiler|parser|lexer|runtime|transpiler)\b/i,
+  /\b(?:codebase|repository|git\s+worktree|pull\s+request|unit\s+test|integration\s+test|test\s+suite|typecheck|linter)\b/i,
+  /\b(?:sql|query\s+planner|database\s+index|schema\s+migration|rest\s+api|graphql|grpc|webhook|microservice|endpoint)\b/i,
+  /\b(?:typescript|javascript|python|rust|golang|c\+\+|vitest|jest|pytest|webpack|docker|kubernetes|ci\/cd)\b/i,
+  /\b(?:implement|implementation|algorithm|data\s+structure|lock-free|serialization|cache\s+invalidation|concurrency)\b/i,
+  /\bsrc\/[a-z0-9_./-]+|\.[cm]?[jt]sx?\b|\.py\b|\.rs\b|\.go\b/i,
+]
+
+const RESEARCH_PROMPT_PATTERNS: readonly RegExp[] = [
+  /\b(?:research|forecast|forecasting|predict|prediction|outlook|scenario|scenarios|projection)\b/i,
+  /\b(?:market|markets|macroeconomic|economy|economic|geopolitic|geopolitical|policy|regulatory|regulation)\b/i,
+  /\b(?:strategy|strategic|positioning|go-to-market|gtm|business\s+model|pricing|monetization|distribution)\b/i,
+  /\b(?:competitive|competitor|landscape|industry|ecosystem|sector|investment|thesis|valuation|portfolio)\b/i,
+  /\b(?:analysis|analyze|evaluate|compare|comparison|survey|literature|report|briefing|memo|essay|whitepaper)\b/i,
+  /\b(?:audience|growth|content\s+strategy|editorial|narrative|brand|trend|trends|adoption|sentiment)\b/i,
+  /\b(?:scientific|historical|social|demographic|clinical|legal|ethical|governance|stakeholder|tail\s+risk)\b/i,
+]
+
+const ENGINEERING_ROOT_LENS_TEMPLATES: readonly DiverseLensTemplate[] = [
   {
     hypothesis: 'Direct root-cause diagnosis and targeted minimal implementation',
     angle: 'First-principles debugging and surgical minimal diff',
@@ -37,7 +65,34 @@ const ROOT_LENS_TEMPLATES: readonly DiverseLensTemplate[] = [
   },
 ]
 
-const SUBPROBLEM_LENS_TEMPLATES: readonly DiverseLensTemplate[] = [
+const RESEARCH_ROOT_LENS_TEMPLATES: readonly DiverseLensTemplate[] = [
+  {
+    hypothesis: 'Primary-source empirical evidence and quantitative baseline synthesis',
+    angle: 'Data-first verification grounded in verifiable measurements and primary records',
+  },
+  {
+    hypothesis: 'Structural systems dynamics, incentives, and feedback-loop modeling',
+    angle: 'Second-order causal mechanisms, constraints, and equilibrium shifts',
+  },
+  {
+    hypothesis: 'Contrarian adversarial stress-test, blind spots, and tail-risk scenarios',
+    angle: 'Pre-mortem falsification, steel-manned counter-theses, and downside hazards',
+  },
+  {
+    hypothesis: 'Cross-domain historical analogies and comparative pattern transfer',
+    angle: 'Precedent benchmarking across adjacent markets, eras, and institutions',
+  },
+  {
+    hypothesis: 'Stakeholder game theory, governance, and execution feasibility audit',
+    angle: 'Decision-maker constraints, adoption friction, and operational sequencing',
+  },
+  {
+    hypothesis: 'Scenario-tree forecasting with leading indicators and falsifiable milestones',
+    angle: 'Probabilistic branching, trigger thresholds, and decision-relevant signposts',
+  },
+]
+
+const ENGINEERING_SUBPROBLEM_LENS_TEMPLATES: readonly DiverseLensTemplate[] = [
   {
     hypothesis: 'Isolate core failure mechanism through minimal reproducible harness',
     angle: 'Empirical fault localization and controlled ablation experiments',
@@ -65,6 +120,77 @@ const SUBPROBLEM_LENS_TEMPLATES: readonly DiverseLensTemplate[] = [
   },
 ]
 
+const RESEARCH_SUBPROBLEM_LENS_TEMPLATES: readonly DiverseLensTemplate[] = [
+  {
+    hypothesis: 'Disaggregate headline metrics into cohort-level empirical drivers',
+    angle: 'Granular dataset decomposition and confounding-variable isolation',
+  },
+  {
+    hypothesis: 'Construct explicit red-team counter-thesis challenging consensus premises',
+    angle: 'Adversarial assumption auditing and falsification criteria',
+  },
+  {
+    hypothesis: 'Map institutional bottlenecks, regulatory gates, and second-order incentives',
+    angle: 'Political-economy constraint analysis and stakeholder alignment',
+  },
+  {
+    hypothesis: 'Triangulate competing signals into a unified probabilistic synthesis',
+    angle: 'Cross-source reconciliation and confidence-weighted integration',
+  },
+  {
+    hypothesis: 'Stress-test extreme tail outcomes, regime shifts, and black-swan shocks',
+    angle: 'Nonlinear sensitivity mapping and resilience evaluation',
+  },
+  {
+    hypothesis: 'Compare historical precedent trajectories against present leading indicators',
+    angle: 'Longitudinal case-study transfer and divergence diagnostics',
+  },
+]
+
+function countPatternMatches(text: string, patterns: readonly RegExp[]): number {
+  let count = 0
+  for (const pattern of patterns) {
+    if (pattern.test(text)) {
+      count += 1
+    }
+  }
+  return count
+}
+
+/**
+ * Classifies whether a run's depth-0 root hypotheses should use software-engineering
+ * lenses or domain-neutral research/analysis lenses based on verifier presence,
+ * workspace mode, and prompt signals.
+ */
+export function detectRootHypothesisDomain(
+  prompt: string,
+  context?: RootCohortContext,
+): RootHypothesisDomain {
+  if (
+    context?.verifyCmd !== undefined &&
+    context.verifyCmd !== null &&
+    context.verifyCmd.trim().length > 0
+  ) {
+    return 'engineering'
+  }
+
+  const engScore = countPatternMatches(prompt, ENGINEERING_PROMPT_PATTERNS)
+  const researchScore = countPatternMatches(prompt, RESEARCH_PROMPT_PATTERNS)
+
+  if (context?.mode === 'non-repo') {
+    return engScore >= 2 && researchScore === 0 ? 'engineering' : 'research'
+  }
+
+  if (context?.mode === 'repo') {
+    return researchScore >= 1 && researchScore > engScore ? 'research' : 'engineering'
+  }
+
+  if (engScore > researchScore) {
+    return 'engineering'
+  }
+  return 'research'
+}
+
 function shortPromptSummary(prompt: string, maxChars = 120): string {
   const collapsed = prompt.replace(/\s+/g, ' ').trim()
   if (collapsed.length <= maxChars) {
@@ -74,23 +200,29 @@ function shortPromptSummary(prompt: string, maxChars = 120): string {
 }
 
 /**
- * Generates `branchFactor` distinct initial root hypotheses/angles distributed across the harness pool.
+ * Generates `branchFactor` distinct initial root hypotheses/angles distributed across the harness pool,
+ * tailored to the detected problem domain (software engineering vs open-ended research/analysis).
  */
 export function buildRootCohortSpecs(
   prompt: string,
   branchFactor: number,
   pool: readonly HarnessProfile[],
   customSpecs?: readonly RootHypothesisSpec[],
+  context?: RootCohortContext,
 ): readonly RootHypothesisSpec[] {
   if (customSpecs !== undefined && customSpecs.length > 0) {
     return customSpecs
   }
 
+  const domain = detectRootHypothesisDomain(prompt, context)
+  const templates =
+    domain === 'engineering' ? ENGINEERING_ROOT_LENS_TEMPLATES : RESEARCH_ROOT_LENS_TEMPLATES
+
   const specs: RootHypothesisSpec[] = []
   for (let i = 0; i < branchFactor; i += 1) {
-    const template = ROOT_LENS_TEMPLATES[i % ROOT_LENS_TEMPLATES.length]
+    const template = templates[i % templates.length]
     const profile = pool.length > 0 ? pool[i % pool.length] : undefined
-    const cycleSuffix = i >= ROOT_LENS_TEMPLATES.length ? ` (variant ${String(i + 1)})` : ''
+    const cycleSuffix = i >= templates.length ? ` (variant ${String(i + 1)})` : ''
     const hypothesis = template
       ? `${template.hypothesis}${cycleSuffix}`
       : `Independent exploration track ${String(i + 1)} for ${shortPromptSummary(prompt, 60)}`
@@ -425,7 +557,8 @@ const FALLBACK_METHODS = [
  * even if a synthesizer turn fails or returns near-duplicate specs.
  */
 export function buildFallbackDiverseChildren(params: {
-  readonly run: Pick<RunRecord, 'branchFactor' | 'maxDepth' | 'maxAgents'>
+  readonly run: Pick<RunRecord, 'branchFactor' | 'maxDepth' | 'maxAgents'> &
+    Partial<Pick<RunRecord, 'prompt' | 'mode' | 'verifyCmd' | 'workspaceMode'>>
   readonly parent: Pick<AgentRecord, 'id' | 'depth' | 'hypothesis' | 'angle'>
   readonly totalAgentsInRun: number
   readonly existingChildren: readonly Pick<AgentRecord, 'id' | 'hypothesis' | 'angle'>[]
@@ -433,12 +566,26 @@ export function buildFallbackDiverseChildren(params: {
 }): readonly SpawnChildSpec[] {
   const { run, parent, totalAgentsInRun, existingChildren } = params
   const baseOffset = (params.attemptOffset ?? 0) + existingChildren.length
+  const domain =
+    run.prompt !== undefined
+      ? detectRootHypothesisDomain(run.prompt, {
+          ...(run.mode !== undefined ? { mode: run.mode } : {}),
+          ...(run.verifyCmd !== undefined ? { verifyCmd: run.verifyCmd } : {}),
+          ...(run.workspaceMode !== undefined ? { workspaceMode: run.workspaceMode } : {}),
+        })
+      : run.mode === 'non-repo'
+        ? 'research'
+        : 'engineering'
+  const subproblemTemplates =
+    domain === 'research'
+      ? RESEARCH_SUBPROBLEM_LENS_TEMPLATES
+      : ENGINEERING_SUBPROBLEM_LENS_TEMPLATES
 
   for (let pass = 0; pass < 6; pass += 1) {
     const specs: SpawnChildSpec[] = []
     for (let i = 0; i < run.branchFactor; i += 1) {
       const idx = baseOffset + pass * run.branchFactor + i
-      const template = SUBPROBLEM_LENS_TEMPLATES[idx % SUBPROBLEM_LENS_TEMPLATES.length]
+      const template = subproblemTemplates[idx % subproblemTemplates.length]
       const domainTag = FALLBACK_DOMAINS[idx % FALLBACK_DOMAINS.length] ?? `track${String(idx)}`
       const methodTag =
         FALLBACK_METHODS[(idx * 5 + pass) % FALLBACK_METHODS.length] ?? `method${String(idx)}`

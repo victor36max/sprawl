@@ -3369,4 +3369,194 @@ describe('SwarmOrchestrator stateful lifecycle tests', () => {
     // Zero leaked agent handles after teardown
     expect(scripted.getActiveHandleIds()).toEqual([])
   })
+
+  it('fast-fails a WAF-blocked provider without waiting for 180s idle timeout, deprioritizes it on child spawns, fails over Critic, and uses research root hypotheses', async () => {
+    const workDir = makeTempDir('sprawl-orch-live-hardening-')
+    const detection = await detectWorkspace(workDir, { workspaceMode: 'auto' })
+    const wm = createWorkspaceManager({ runId: 'orch-live-hardening', detection })
+    const store = SprawlStore.open(':memory:')
+    openStores.push(store)
+
+    const wafHtml = [
+      '403 Forbidden: <!DOCTYPE html><html><head><title>Unable to load site</title>',
+      `<style>${'.cf-block{display:none;}\n'.repeat(1000)}</style></head>`,
+      '<body><svg><circle r="10"/></svg><h1>Unable to load site</h1>',
+      '<p>Blocked in your region.</p><span>Cloudflare Ray ID: ffeeddccbbaa9988</span></body></html>',
+    ].join('\n')
+
+    const piDriver: CliDriver = {
+      kind: 'pi',
+      async checkAvailable() {
+        return { available: true }
+      },
+      async start(): Promise<AgentSessionHandle> {
+        const q = new AsyncEventQueue<AgentTurnEvent>()
+        queueMicrotask(() => {
+          q.push({ type: 'error', text: wafHtml })
+          q.push({ type: 'usage', tokensIn: 0, tokensOut: 0, costUsd: 0 })
+          q.push({ type: 'turn_complete' })
+        })
+        return {
+          pid: undefined,
+          sessionId: 'pi-dead-session',
+          async sendTurn() {},
+          events: () => q,
+          async stop() {
+            q.close()
+          },
+        }
+      },
+    }
+
+    let a2FailedResolve!: () => void
+    const a2FailedPromise = new Promise<void>((resolve) => {
+      a2FailedResolve = resolve
+    })
+
+    const agyDriver: CliDriver = {
+      kind: 'agy',
+      async checkAvailable() {
+        return { available: true }
+      },
+      async start(opts): Promise<AgentSessionHandle> {
+        const q = new AsyncEventQueue<AgentTurnEvent>()
+        if (opts.env['SPRAWL_AGENT_ROLE'] === 'critic') {
+          queueMicrotask(() => {
+            q.push({ type: 'usage', tokensIn: 200, tokensOut: 60, costUsd: 0.01 })
+            q.push({
+              type: 'text',
+              text: JSON.stringify({
+                verdict: 'approved',
+                critique: 'Research synthesis is well-supported by primary sources.',
+                issues: [],
+                strengths: ['Empirical evidence', 'Clear risk scenarios'],
+                confidence: 0.94,
+              }),
+            })
+            q.push({ type: 'turn_complete' })
+          })
+        } else if (opts.agentId === 'a1') {
+          void (async () => {
+            // Wait until a2 (pi) has fast-failed so profile health marks pi unhealthy before spawning children
+            await a2FailedPromise
+            await callMcpTool(opts.mcpEndpointUrl, 'spawn_children', {
+              children: [
+                {
+                  hypothesis: 'Primary-source supply-chain shipment ledger analysis',
+                  angle: 'Customs and fab-utilization time-series verification',
+                },
+                {
+                  hypothesis: 'Regulatory export-control escalation tree and tail scenarios',
+                  angle: 'Geopolitical sanction triggers and compliance bottlenecks',
+                },
+              ],
+            })
+            q.push({ type: 'usage', tokensIn: 120, tokensOut: 80, costUsd: 0.01 })
+            q.push({ type: 'turn_complete' })
+          })()
+        } else if (opts.agentId === 'a1.1') {
+          void (async () => {
+            await callMcpTool(opts.mcpEndpointUrl, 'propose_solution', {
+              summary: 'Comprehensive 2027 semiconductor market forecast backed by fab data.',
+            })
+            q.push({ type: 'usage', tokensIn: 100, tokensOut: 60, costUsd: 0.01 })
+            q.push({ type: 'turn_complete' })
+          })()
+        } else {
+          queueMicrotask(() => {
+            q.push({ type: 'usage', tokensIn: 40, tokensOut: 20, costUsd: 0.005 })
+            q.push({ type: 'turn_complete' })
+          })
+        }
+
+        return {
+          pid: undefined,
+          sessionId: `sess-${opts.agentId}`,
+          async sendTurn() {
+            q.push({ type: 'turn_complete' })
+          },
+          events: () => q,
+          async stop() {
+            q.close()
+          },
+        }
+      },
+    }
+
+    const observedErrorOutputs: string[] = []
+    let gateOpenedResolve!: () => void
+    const gateOpenedPromise = new Promise<void>((resolve) => {
+      gateOpenedResolve = resolve
+    })
+
+    const orch = trackOrchestrator(
+      createSwarmOrchestrator({
+        store,
+        workspaceManager: wm,
+        drivers: new Map<HarnessKind, CliDriver>([
+          ['agy', agyDriver],
+          ['pi', piDriver],
+        ]),
+        config: makeConfig({
+          branchFactor: 2,
+          maxDepth: 2,
+          maxAgents: 8,
+          maxConcurrent: 3,
+          headless: false,
+        }),
+        prompt:
+          'Research global semiconductor supply-chain policy shifts and forecast 2027 market scenarios',
+        runId: 'orch-live-hardening',
+        // Intentionally long 180s idle timeout to prove pi fast-fails immediately without waiting
+        watchdog: { intervalMs: 60_000, defaultIdleMs: 180_000 },
+      }),
+    )
+
+    orch.onEvent((ev) => {
+      if (ev.type === 'agent_output' && ev.kind === 'error') {
+        observedErrorOutputs.push(ev.text)
+      }
+      if (
+        ev.type === 'agent_status_changed' &&
+        ev.agent.id === 'a2' &&
+        ev.agent.status === 'failed'
+      ) {
+        a2FailedResolve()
+      }
+      if (ev.type === 'human_gate_opened') {
+        gateOpenedResolve()
+      }
+    })
+
+    const runPromise = orch.start()
+    await gateOpenedPromise
+
+    // 1. Depth-0 root hypotheses are domain-appropriate research angles (not software refactoring)
+    const rootA1 = store.getAgent('a1')!
+    const rootA2 = store.getAgent('a2')!
+    expect(`${rootA1.hypothesis} ${rootA2.hypothesis}`.toLowerCase()).not.toContain('refactoring')
+    expect(`${rootA1.angle} ${rootA2.angle}`.toLowerCase()).not.toContain('debugging')
+    expect(rootA1.hypothesis.toLowerCase()).toContain('empirical')
+
+    // 2. a2 (pi) fast-failed promptly with sanitized error (no raw HTML/SVG/CSS)
+    expect(rootA2.status).toBe('failed')
+    expect(observedErrorOutputs.length).toBeGreaterThanOrEqual(1)
+    expect(observedErrorOutputs[0]).toContain('Unable to load site')
+    expect(observedErrorOutputs[0]).not.toContain('<style>')
+    expect(observedErrorOutputs[0]).not.toContain('<svg>')
+
+    // 3. Subsequent child spawns under a1 deprioritized unhealthy pi-default and chose healthy agy-high!
+    const children = store.getAgentChildren('a1')
+    expect(children).toHaveLength(2)
+    expect(children.every((c) => c.profileName === 'agy-high' && c.harness === 'agy')).toBe(true)
+
+    // 4. Proposal from a1.1 reached Human Gate via healthy Critic (never blocked by dead pi)
+    const gate = orch.getPendingHumanGate()
+    expect(gate).not.toBeNull()
+    await orch.acceptHumanGate(gate!.proposal.id)
+
+    const result = await runPromise
+    expect(result.outcome).toBe('accepted')
+    expect(result.winnerAgent?.id).toBe('a1.1')
+  })
 })

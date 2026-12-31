@@ -497,7 +497,8 @@ export function extractPoolFromRunConfig(
 /**
  * Assigns harness profiles for spawned children:
  * - Honors valid explicit `profile` overrides against the configured pool.
- * - Round-robins / diversifies across the pool (preferring profiles different from parent/already-picked siblings) otherwise.
+ * - Round-robins / diversifies across healthy profiles in the pool (deprioritizing any
+ *   profiles in `unhealthyProfileNames` whenever healthy alternatives exist).
  * - Falls back to the parent's profile when no pool is configured.
  */
 export function assignProfilesForChildren(
@@ -505,6 +506,7 @@ export function assignProfilesForChildren(
   pool: readonly HarnessPoolProfile[],
   parent: Pick<AgentRecord, 'profileName' | 'harness' | 'model'>,
   startOffset = 0,
+  unhealthyProfileNames?: ReadonlySet<string>,
 ): HarnessPoolProfile[] {
   const fallbackProfile: HarnessPoolProfile = {
     name: parent.profileName,
@@ -530,17 +532,24 @@ export function assignProfilesForChildren(
     byName.set(profile.name, profile)
   }
 
+  // Prefer healthy profiles for automatic assignment whenever at least one healthy profile exists.
+  const healthyPool =
+    unhealthyProfileNames !== undefined && unhealthyProfileNames.size > 0
+      ? pool.filter((profile) => !unhealthyProfileNames.has(profile.name))
+      : pool
+  const autoPool = healthyPool.length > 0 ? healthyPool : pool
+
   // Rotate pool order so we naturally diversify starting after the parent's profile when possible.
-  const parentPoolIndex = pool.findIndex((profile) => profile.name === parent.profileName)
+  const parentPoolIndex = autoPool.findIndex((profile) => profile.name === parent.profileName)
   const baseRotation =
     parentPoolIndex >= 0
-      ? (parentPoolIndex + 1 + startOffset) % pool.length
-      : startOffset % pool.length
+      ? (parentPoolIndex + 1 + startOffset) % autoPool.length
+      : startOffset % autoPool.length
 
   const rotatedPool: HarnessPoolProfile[] = []
   const seenProfileNames = new Set<string>()
-  for (let i = 0; i < pool.length; i += 1) {
-    const candidate = pool[(baseRotation + i) % pool.length]
+  for (let i = 0; i < autoPool.length; i += 1) {
+    const candidate = autoPool[(baseRotation + i) % autoPool.length]
     if (candidate && !seenProfileNames.has(candidate.name)) {
       seenProfileNames.add(candidate.name)
       rotatedPool.push(candidate)
