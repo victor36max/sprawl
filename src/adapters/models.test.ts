@@ -772,4 +772,21 @@ describe('adapters/models', () => {
       }),
     ).toEqual([])
   })
+
+  it('discovers models when env uses mixed-case Path', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'sprawl-models-mixed-path-'))
+    tempDirs.push(tempDir)
+    const fakeAgy = join(tempDir, 'agy')
+    writeFileSync(
+      fakeAgy,
+      `#!${process.execPath}\nconsole.log('gemini-2.5-pro\\tGemini 2.5 Pro')\n`,
+      'utf8',
+    )
+    chmodSync(fakeAgy, 0o755)
+
+    const discovered = await listAvailableModels('agy', {
+      env: { Path: tempDir },
+    })
+    expect(discovered).toEqual([{ id: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro' }])
+  })
 })

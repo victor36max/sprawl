@@ -1,6 +1,7 @@
 import path from 'node:path'
 import type { Writable } from 'node:stream'
 import { StringDecoder } from 'node:string_decoder'
+import { mergeEnvRecords, prependEnvPath, type PrependEnvPathOptions } from '@/adapters/path-utils'
 import type { HarnessKind, HarnessProfile } from '@/config/schema'
 
 export type { HarnessKind, HarnessProfile }
@@ -71,18 +72,9 @@ export interface CliDriver {
 export function buildAgentEnv(
   options: AgentStartOptions,
   baseEnv: NodeJS.ProcessEnv = process.env,
+  pathOptions?: PrependEnvPathOptions,
 ): Record<string, string> {
-  const merged: Record<string, string> = {}
-
-  for (const [key, value] of Object.entries(baseEnv)) {
-    if (value !== undefined) {
-      merged[key] = value
-    }
-  }
-
-  for (const [key, value] of Object.entries(options.env)) {
-    merged[key] = value
-  }
+  const merged = mergeEnvRecords(baseEnv, options.env, pathOptions)
 
   merged['SPRAWL_RUN_ID'] = options.runId
   merged['SPRAWL_AGENT_ID'] = options.agentId
@@ -98,14 +90,7 @@ export function buildAgentEnv(
     merged['SPRAWL_MCP_URL'] = options.mcpEndpointUrl
   }
   if (options.ctlBinDir !== undefined && options.ctlBinDir.length > 0) {
-    const existingPath = merged['PATH'] ?? ''
-    const segments = existingPath.split(path.delimiter).filter((entry) => entry.length > 0)
-    if (!segments.includes(options.ctlBinDir)) {
-      merged['PATH'] =
-        segments.length > 0
-          ? `${options.ctlBinDir}${path.delimiter}${existingPath}`
-          : options.ctlBinDir
-    }
+    prependEnvPath(merged, options.ctlBinDir, pathOptions)
   }
 
   return merged

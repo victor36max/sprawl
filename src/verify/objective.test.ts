@@ -3,7 +3,11 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { DEFAULT_CHANNEL_NAMES, SprawlStore } from '@/store/index'
-import { executeVerifierCommand, runObjectiveVerifier } from '@/verify/objective'
+import {
+  buildVerifierShellInvocation,
+  executeVerifierCommand,
+  runObjectiveVerifier,
+} from '@/verify/objective'
 import { VerifyConfigError } from '@/verify/types'
 
 const tempDirs: string[] = []
@@ -76,6 +80,33 @@ afterEach(() => {
       rmSync(dir, { recursive: true, force: true })
     }
   }
+})
+
+describe('buildVerifierShellInvocation', () => {
+  it('uses ComSpec with outer quotes and windowsVerbatimArguments on win32 and /bin/sh on POSIX', () => {
+    expect(
+      buildVerifierShellInvocation(
+        'bun test --filter "my test"',
+        { ComSpec: 'C:\\Windows\\System32\\cmd.exe' },
+        'win32',
+      ),
+    ).toEqual({
+      shell: 'C:\\Windows\\System32\\cmd.exe',
+      args: ['/d', '/s', '/c', '"bun test --filter "my test""'],
+      windowsVerbatimArguments: true,
+    })
+
+    expect(buildVerifierShellInvocation('echo ok', {}, 'win32')).toEqual({
+      shell: 'cmd.exe',
+      args: ['/d', '/s', '/c', '"echo ok"'],
+      windowsVerbatimArguments: true,
+    })
+
+    expect(buildVerifierShellInvocation('echo ok', {}, 'darwin')).toEqual({
+      shell: '/bin/sh',
+      args: ['-c', 'echo ok'],
+    })
+  })
 })
 
 describe('objective verifier runner', () => {

@@ -1,5 +1,4 @@
-import { accessSync, constants, statSync } from 'node:fs'
-import { delimiter, join } from 'node:path'
+import { resolveExecutableOnPathSync } from '@/adapters/path-utils'
 import {
   AUTO_DETECT_HARNESSES,
   ConfigError,
@@ -27,6 +26,9 @@ export interface ResolvedHarnessPool {
 export interface DetectHarnessesOptions {
   readonly env?: NodeJS.ProcessEnv
   readonly pathEntries?: readonly string[]
+  readonly pathext?: string
+  readonly platform?: NodeJS.Platform
+  readonly pathDelimiter?: string
   readonly isExecutable?: (filePath: string) => boolean
 }
 
@@ -54,19 +56,6 @@ export interface HarnessPoolDistributor {
   allocateCount(count: number): readonly HarnessProfile[]
 }
 
-function defaultIsExecutable(filePath: string): boolean {
-  try {
-    const stats = statSync(filePath)
-    if (!stats.isFile()) {
-      return false
-    }
-    accessSync(filePath, constants.X_OK)
-    return true
-  } catch {
-    return false
-  }
-}
-
 export function isBuiltinHarnessName(name: string): name is AutoDetectHarnessKind {
   return (AUTO_DETECT_HARNESSES as readonly string[]).includes(name)
 }
@@ -74,15 +63,17 @@ export function isBuiltinHarnessName(name: string): name is AutoDetectHarnessKin
 export function detectAvailableHarnesses(
   options: DetectHarnessesOptions = {},
 ): readonly AutoDetectHarnessKind[] {
-  const pathValue = (options.env !== undefined ? options.env['PATH'] : process.env['PATH']) ?? ''
-  const pathEntries =
-    options.pathEntries ?? pathValue.split(delimiter).filter((entry) => entry.length > 0)
-  const isExecutable = options.isExecutable ?? defaultIsExecutable
-
   const detected: AutoDetectHarnessKind[] = []
   for (const harness of AUTO_DETECT_HARNESSES) {
-    const found = pathEntries.some((dir) => isExecutable(join(dir, harness)))
-    if (found) {
+    const resolved = resolveExecutableOnPathSync(harness, {
+      ...(options.env !== undefined ? { env: options.env } : {}),
+      ...(options.pathEntries !== undefined ? { pathEntries: options.pathEntries } : {}),
+      ...(options.pathext !== undefined ? { pathext: options.pathext } : {}),
+      ...(options.platform !== undefined ? { platform: options.platform } : {}),
+      ...(options.pathDelimiter !== undefined ? { pathDelimiter: options.pathDelimiter } : {}),
+      ...(options.isExecutable !== undefined ? { isExecutable: options.isExecutable } : {}),
+    })
+    if (resolved !== undefined) {
       detected.push(harness)
     }
   }

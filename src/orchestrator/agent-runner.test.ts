@@ -4021,4 +4021,102 @@ describe('AgentRunner', () => {
     await a1SleptPromise
     await runner.stopAll('SIGTERM')
   })
+
+  it('preserves single Path env key casing without duplicating PATH when prepending ctlBinDir', async () => {
+    const root = makeTempDir('sprawl-runner-path-casing-')
+    const detection = await detectWorkspace(root)
+    const wm = createWorkspaceManager({ runId: 'runner-path-casing', detection })
+    await wm.init()
+
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    const { run, channels } = store.createRun({
+      id: 'runner-path-casing',
+      prompt: 'Verify Windows Path casing in child env',
+      mode: 'non-repo',
+      rootPath: root,
+      branchFactor: 1,
+      maxDepth: 1,
+      maxAgents: 2,
+      maxConcurrent: 1,
+    })
+    const ws = await wm.createRootWorkspace('a-path')
+    const agent = store.createAgent({
+      id: 'a-path',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'H-path',
+      angle: 'A-path',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'queued',
+      workspacePath: ws.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    let capturedEnv: Record<string, string> | undefined
+    const queue = new AsyncEventQueue<AgentTurnEvent>()
+    const driver: CliDriver = {
+      kind: 'agy',
+      async checkAvailable() {
+        return { available: true }
+      },
+      async start(opts): Promise<AgentSessionHandle> {
+        capturedEnv = opts.env
+        return {
+          pid: undefined,
+          sessionId: 'sess-path-casing',
+          async sendTurn() {},
+          events: () => queue,
+          async stop() {
+            queue.close()
+          },
+        }
+      },
+    }
+
+    const sem = new ConcurrencySemaphore(1)
+    const router = new MessageRouter({ store, runId: run.id, onWakeAgent: () => {} })
+    const wd = new SwarmWatchdog({ store, runId: run.id, startedAtMs: 0 })
+
+    const runner = trackRunner(
+      new AgentRunner({
+        runId: run.id,
+        store,
+        workspaceManager: wm,
+        drivers: new Map<HarnessKind, CliDriver>([['agy', driver]]),
+        config: CONFIG,
+        semaphore: sem,
+        router,
+        watchdog: wd,
+        ctlBinDir: '/custom/ctl/bin',
+        extraEnv: { Path: '/win/existing/bin' },
+        callbacks: {
+          emit: () => {},
+          getMcpEndpointUrl: (id) => `http://127.0.0.1:9999/mcp/agents/${id}`,
+          isRunActive: () => true,
+          onReconcileStore: async () => {},
+          onCheckRunCaps: async () => false,
+          onStallDetected: async () => {},
+          onAgentFailed: async () => {},
+          onAgentSlept: () => {},
+          onSessionExited: () => {},
+          onScheduleWake: () => {},
+        },
+      }),
+    )
+
+    await sem.acquire(agent.id)
+    expect(await runner.startOrWakeAgent(agent.id, { resumed: false, isWake: false })).toBe(true)
+    expect(capturedEnv).toBeDefined()
+    const envKeys = Object.keys(capturedEnv ?? {}).filter((key) => key.toLowerCase() === 'path')
+    expect(envKeys).toEqual(['Path'])
+    expect(capturedEnv?.['PATH']).toBeUndefined()
+    expect(capturedEnv?.['Path']).toContain('/custom/ctl/bin')
+    expect(capturedEnv?.['Path']).toContain('/win/existing/bin')
+    expect(capturedEnv?.['Path']?.startsWith('/custom/ctl/bin')).toBe(true)
+
+    await runner.stopAll('SIGTERM')
+  })
 })

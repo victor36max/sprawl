@@ -6,8 +6,10 @@ import { afterEach, describe, expect, it } from 'vitest'
 import {
   ensureCtlShim,
   formatCtlShimScript,
+  formatCtlWindowsShimScript,
   isCompiledSprawlBinary,
   quotePosixArg,
+  quoteWindowsBatchArg,
   resolveCtlInvocation,
 } from '@/cli/ctl-shim'
 
@@ -138,13 +140,17 @@ describe('ctl-shim', () => {
     ).toThrow(/Unable to resolve sprawl-ctl executable/)
   })
 
-  it('creates an executable sprawl-ctl shim in <runDir>/bin and executes real ctl --version', () => {
+  it('creates executable sprawl-ctl and sprawl-ctl.cmd shims in <runDir>/bin and executes real ctl --version', () => {
     const runDir = makeTempDir('sprawl-ctl-shim-run-')
     const binDir = ensureCtlShim(runDir)
     const shimPath = join(binDir, 'sprawl-ctl')
+    const cmdShimPath = join(binDir, 'sprawl-ctl.cmd')
     const scriptText = readFileSync(shimPath, 'utf8')
+    const cmdText = readFileSync(cmdShimPath, 'utf8')
     expect(scriptText).toContain('#!/bin/sh')
     expect(scriptText).toContain('exec ')
+    expect(cmdText).toContain('@echo off')
+    expect(cmdText).toContain('%*')
 
     const versionOut = execFileSync(shimPath, ['--version'], { encoding: 'utf8' })
     expect(versionOut.trim()).toMatch(/^sprawl-ctl \d+\.\d+\.\d+/)
@@ -155,5 +161,94 @@ describe('ctl-shim', () => {
       args: ['ctl'],
     })
     expect(formatted).toBe("#!/bin/sh\nexec '/opt/my bin/sprawl' 'ctl' \"$@\"\n")
+
+    expect(quoteWindowsBatchArg('C:\\Program Files\\100%dev\\sprawl.exe')).toBe(
+      '"C:\\Program Files\\100%%dev\\sprawl.exe"',
+    )
+    expect(
+      formatCtlWindowsShimScript({
+        kind: 'compiled-self',
+        command: 'C:\\Program Files\\Sprawl\\sprawl.exe',
+        args: ['ctl'],
+      }),
+    ).toBe('@echo off\r\n"C:\\Program Files\\Sprawl\\sprawl.exe" "ctl" %*\r\n')
+
+    // Wrapping another .cmd binary prefixes with `call` so exit codes propagate properly.
+    expect(
+      formatCtlWindowsShimScript({
+        kind: 'sibling-binary',
+        command: 'C:\\Users\\me\\AppData\\Roaming\\npm\\sprawl-ctl.cmd',
+        args: [],
+      }),
+    ).toBe('@echo off\r\ncall "C:\\Users\\me\\AppData\\Roaming\\npm\\sprawl-ctl.cmd" %*\r\n')
+  })
+
+  it('resolves bun.exe, dist/sprawl.exe, and sprawl-ctl.cmd on simulated win32 with Path casing', () => {
+    const dir = makeTempDir('sprawl-ctl-win-')
+    const binDir = join(dir, 'win bin')
+    const distDir = join(dir, 'dist')
+    mkdirSync(binDir, { recursive: true })
+    mkdirSync(distDir, { recursive: true })
+
+    // 1. bun.exe on mixed-case quoted Path with ctl.ts
+    const fakeBunExe = join(binDir, 'bun.exe')
+    const fakeCtlTs = join(dir, 'ctl.ts')
+    writeFileSync(fakeBunExe, 'pe binary', 'utf8')
+    writeFileSync(fakeCtlTs, 'console.log("ctl")\n', 'utf8')
+
+    expect(
+      resolveCtlInvocation({
+        execPath: 'C:\\Program Files\\nodejs\\node.exe',
+        argv1: 'C:\\app\\src\\cli.ts',
+        importMetaUrl: 'file:///app/src/cli.ts',
+        cwd: dir,
+        ctlScriptPath: fakeCtlTs,
+        env: { Path: `"${binDir}"` },
+        platform: 'win32',
+      }),
+    ).toEqual({
+      kind: 'bun-script',
+      command: fakeBunExe,
+      args: [fakeCtlTs],
+    })
+
+    // 2. dist/sprawl.exe fallback when bun.exe is absent
+    const fakeDistSprawlExe = join(distDir, 'sprawl.exe')
+    writeFileSync(fakeDistSprawlExe, 'pe binary', 'utf8')
+    expect(
+      resolveCtlInvocation({
+        execPath: 'C:\\Program Files\\nodejs\\node.exe',
+        argv1: 'C:\\app\\src\\cli.ts',
+        importMetaUrl: 'file:///app/src/cli.ts',
+        cwd: dir,
+        ctlScriptPath: join(dir, 'missing-ctl.ts'),
+        env: { Path: '' },
+        platform: 'win32',
+      }),
+    ).toEqual({
+      kind: 'compiled-self',
+      command: fakeDistSprawlExe,
+      args: ['ctl'],
+    })
+
+    // 3. sprawl-ctl.cmd on Path when dist binaries are absent
+    const cleanCwd = makeTempDir('sprawl-ctl-win-empty-')
+    const fakeCtlCmd = join(binDir, 'sprawl-ctl.cmd')
+    writeFileSync(fakeCtlCmd, '@echo off\r\n', 'utf8')
+    expect(
+      resolveCtlInvocation({
+        execPath: 'C:\\Program Files\\nodejs\\node.exe',
+        argv1: 'C:\\app\\src\\cli.ts',
+        importMetaUrl: 'file:///app/src/cli.ts',
+        cwd: cleanCwd,
+        ctlScriptPath: join(cleanCwd, 'missing-ctl.ts'),
+        env: { Path: `"${binDir}"` },
+        platform: 'win32',
+      }),
+    ).toEqual({
+      kind: 'sibling-binary',
+      command: fakeCtlCmd,
+      args: [],
+    })
   })
 })

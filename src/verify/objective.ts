@@ -1,3 +1,4 @@
+import { getEnvComSpec, mergeEnvRecords } from '@/adapters/path-utils'
 import { spawnManagedProcess } from '@/adapters/process'
 import {
   DEFAULT_CHANNEL_NAMES,
@@ -91,26 +92,27 @@ function buildVerifierEnv(
   extraEnv: Readonly<Record<string, string>> | undefined,
   baseEnv: NodeJS.ProcessEnv = process.env,
 ): Record<string, string> {
-  const merged: Record<string, string> = {}
-  for (const [key, value] of Object.entries(baseEnv)) {
-    if (value !== undefined) {
-      merged[key] = value
-    }
-  }
-  if (extraEnv !== undefined) {
-    for (const [key, value] of Object.entries(extraEnv)) {
-      merged[key] = value
-    }
-  }
-  return merged
+  return mergeEnvRecords(baseEnv, extraEnv)
 }
 
-function buildShellInvocation(command: string): {
+export interface VerifierShellInvocation {
   readonly shell: string
   readonly args: readonly string[]
-} {
-  if (process.platform === 'win32') {
-    return { shell: 'cmd.exe', args: ['/d', '/s', '/c', command] }
+  readonly windowsVerbatimArguments?: boolean
+}
+
+export function buildVerifierShellInvocation(
+  command: string,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+  platform: NodeJS.Platform = process.platform,
+): VerifierShellInvocation {
+  if (platform === 'win32') {
+    const comSpec = getEnvComSpec(env) ?? 'cmd.exe'
+    return {
+      shell: comSpec,
+      args: ['/d', '/s', '/c', `"${command}"`],
+      windowsVerbatimArguments: true,
+    }
   }
   return { shell: '/bin/sh', args: ['-c', command] }
 }
@@ -175,13 +177,18 @@ export async function executeVerifierCommand(
     }
   }
 
-  const { shell, args } = buildShellInvocation(command)
+  const verifierEnv = buildVerifierEnv(options.env)
+  const { shell, args, windowsVerbatimArguments } = buildVerifierShellInvocation(
+    command,
+    verifierEnv,
+  )
   const managed = spawnManagedProcess({
     command: shell,
     args,
     cwd: options.workspacePath,
-    env: buildVerifierEnv(options.env),
+    env: verifierEnv,
     stopGraceMs,
+    ...(windowsVerbatimArguments === true ? { windowsVerbatimArguments: true } : {}),
   })
 
   const stdoutCapture = new TailPreservingCapture(maxCaptureBytes)

@@ -1,13 +1,14 @@
 import { access, chmod, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { getErrorCode } from '@/adapters/driver'
 import {
   isProcessGroupAlive,
   probeCliAvailability,
   resolveExecutableOnPath,
   setupEphemeralDir,
+  signalProcessGroup,
   spawnManagedProcess,
   spawnManagedProcessWithCleanup,
   type ManagedProcess,
@@ -338,6 +339,34 @@ describe('resolveExecutableOnPath & probeCliAvailability', () => {
     const slowResult = await probeCliAvailability(slow, { timeoutMs: 120 })
     expect(slowResult.available).toBe(false)
     expect(slowResult.reason).toContain('timed out')
+
+    // Case-insensitive Path env override is recognized during probeCliAvailability.
+    const mixedCaseResult = await probeCliAvailability('good-cli', {
+      env: { Path: dir },
+    })
+    expect(mixedCaseResult).toEqual({
+      available: true,
+      version: '1.2.3',
+    })
+  })
+})
+
+describe('signalProcessGroup on win32', () => {
+  it('dispatches Windows process-tree teardown via killTree', async () => {
+    const killedPids: number[] = []
+    const signaledChild = {
+      pid: 5555,
+      kill: vi.fn(() => true),
+    }
+    signalProcessGroup(signaledChild, 'SIGTERM', {
+      platform: 'win32',
+      killTree: async (pid) => {
+        killedPids.push(pid)
+      },
+    })
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    expect(killedPids).toEqual([5555])
+    expect(signaledChild.kill).toHaveBeenCalledWith('SIGTERM')
   })
 })
 

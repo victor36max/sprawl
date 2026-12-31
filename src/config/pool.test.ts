@@ -67,6 +67,36 @@ describe('detectAvailableHarnesses', () => {
       }),
     ).toEqual([])
   })
+
+  it('auto-detects .exe, .cmd, and .bat harnesses on simulated win32 with mixed-case Path and quoted entries', () => {
+    const dirWithSpaces = mkdtempSync(join(tmpdir(), 'sprawl win pool '))
+    const secondDir = mkdtempSync(join(tmpdir(), 'sprawl-win-pool-2-'))
+    try {
+      // Leave files non-executable (0o644) to verify win32 uses F_OK + PATHEXT.
+      writeFileSync(join(dirWithSpaces, 'agy.exe'), 'fake exe')
+      chmodSync(join(dirWithSpaces, 'agy.exe'), 0o644)
+      // Extensionless POSIX shim in dir1 should be skipped in favor of codex.cmd in dir2.
+      writeFileSync(join(dirWithSpaces, 'codex'), '#!/bin/sh\n')
+      chmodSync(join(dirWithSpaces, 'codex'), 0o755)
+      writeFileSync(join(secondDir, 'codex.cmd'), '@echo off\r\n')
+      chmodSync(join(secondDir, 'codex.cmd'), 0o644)
+      writeFileSync(join(secondDir, 'opencode.bat'), '@echo off\r\n')
+      chmodSync(join(secondDir, 'opencode.bat'), 0o644)
+      // Extensionless pi file alone should NOT be detected on win32.
+      writeFileSync(join(secondDir, 'pi'), '#!/bin/sh\n')
+      chmodSync(join(secondDir, 'pi'), 0o755)
+
+      expect(
+        detectAvailableHarnesses({
+          env: { Path: `"${dirWithSpaces}";${secondDir}` },
+          platform: 'win32',
+        }),
+      ).toEqual(['agy', 'codex', 'opencode'])
+    } finally {
+      rmSync(dirWithSpaces, { recursive: true, force: true })
+      rmSync(secondDir, { recursive: true, force: true })
+    }
+  })
 })
 
 describe('resolveHarnessPool', () => {

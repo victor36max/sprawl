@@ -1,5 +1,6 @@
 import { appendFile, mkdir } from 'node:fs/promises'
-import { delimiter, dirname, join } from 'node:path'
+import { dirname, join } from 'node:path'
+import { getEnvPath, mergeEnvRecords, prependEnvPath } from '@/adapters/path-utils'
 import {
   formatErrorMessage,
   type AgentSessionHandle,
@@ -1116,21 +1117,26 @@ export class AgentRunner {
     workspaceEnv: Readonly<Record<string, string>> | undefined,
     agentSharedDir: string,
   ): Record<string, string> {
+    const mergedOverrides = mergeEnvRecords(workspaceEnv ?? {}, this.extraEnv)
     const env: Record<string, string> = {
       SPRAWL_WORKSPACE_PATH: agent.workspacePath,
       SPRAWL_SHARED_DIR: this.workspaceManager.directories.sharedDir,
       SPRAWL_AGENT_SHARED_DIR: agentSharedDir,
-      ...workspaceEnv,
-      ...this.extraEnv,
+      ...mergedOverrides,
       SPRAWL_RUN_ID: this.runId,
       SPRAWL_AGENT_ID: agent.id,
       SPRAWL_DB_PATH: this.store.dbPath,
     }
 
     if (this.ctlBinDir !== undefined && this.ctlBinDir.length > 0) {
-      const existingPath = env['PATH'] ?? process.env['PATH'] ?? ''
-      env['PATH'] =
-        existingPath.length > 0 ? `${this.ctlBinDir}${delimiter}${existingPath}` : this.ctlBinDir
+      const existingEnvPath = getEnvPath(env)
+      if (existingEnvPath === undefined) {
+        const ambientPath = getEnvPath(process.env)
+        if (ambientPath !== undefined) {
+          env['PATH'] = ambientPath
+        }
+      }
+      prependEnvPath(env, this.ctlBinDir)
     }
 
     return env

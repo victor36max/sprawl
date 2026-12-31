@@ -1,6 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
-import { constants as fsConstants } from 'node:fs'
-import { access, mkdir, mkdtemp, rm, stat } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import {
@@ -13,6 +12,46 @@ import {
   type AgentTurnEvent,
   type CliAvailabilityResult,
 } from '@/adapters/driver'
+import {
+  mergeEnvRecords,
+  resolveExecutableOnPath,
+  resolveExecutableOnPathSync,
+} from '@/adapters/path-utils'
+import {
+  buildSpawnPlan,
+  buildWindowsCmdCommandLine,
+  escapeWindowsCmdArg,
+  escapeWindowsCmdCommand,
+  runWindowsTaskkill,
+  stopWindowsProcessTree,
+  tryUnwrapWindowsCmdShim,
+  type BuildSpawnPlanRuntime,
+  type ResolvedSpawnPlan,
+  type StopWindowsProcessTreeOptions,
+  type TaskkillProcessLike,
+  type TaskkillSpawnFn,
+  type UnwrappedWindowsCmdShim,
+  type WindowsTaskkillOptions,
+} from '@/adapters/windows-spawn'
+
+export {
+  buildSpawnPlan,
+  buildWindowsCmdCommandLine,
+  escapeWindowsCmdArg,
+  escapeWindowsCmdCommand,
+  resolveExecutableOnPath,
+  resolveExecutableOnPathSync,
+  runWindowsTaskkill,
+  stopWindowsProcessTree,
+  tryUnwrapWindowsCmdShim,
+  type BuildSpawnPlanRuntime,
+  type ResolvedSpawnPlan,
+  type StopWindowsProcessTreeOptions,
+  type TaskkillProcessLike,
+  type TaskkillSpawnFn,
+  type UnwrappedWindowsCmdShim,
+  type WindowsTaskkillOptions,
+}
 
 export const DEFAULT_STOP_GRACE_MS = 3_000
 export const DEFAULT_PROBE_TIMEOUT_MS = 5_000
@@ -26,6 +65,7 @@ export interface SpawnManagedOptions {
   cwd: string
   env: Record<string, string>
   stopGraceMs?: number
+  windowsVerbatimArguments?: boolean
 }
 
 export interface ProcessExitInfo {
@@ -62,26 +102,37 @@ export function isProcessGroupAlive(pid: number): boolean {
 export function signalProcessGroup(
   child: Pick<ChildProcessWithoutNullStreams, 'pid' | 'kill'>,
   signal: NodeJS.Signals,
+  options: {
+    readonly platform?: NodeJS.Platform
+    readonly killTree?: (pid: number) => Promise<void>
+  } = {},
 ): void {
   const pid = child.pid
   if (pid === undefined) {
     return
   }
 
-  if (process.platform !== 'win32') {
+  const platform = options.platform ?? process.platform
+  if (platform !== 'win32') {
     try {
       process.kill(-pid, signal)
       return
     } catch {
       // Process group may already be gone; fall through to direct child kill just in case.
     }
+    try {
+      child.kill(signal)
+    } catch {
+      // Process already exited.
+    }
+    return
   }
 
-  try {
-    child.kill(signal)
-  } catch {
-    // Process already exited.
-  }
+  void stopWindowsProcessTree(
+    child,
+    signal,
+    options.killTree !== undefined ? { killTree: options.killTree } : undefined,
+  )
 }
 
 async function waitForGroupReap(pid: number): Promise<void> {
@@ -95,12 +146,14 @@ async function waitForGroupReap(pid: number): Promise<void> {
 }
 
 export function spawnManagedProcess(options: SpawnManagedOptions): ManagedProcess {
-  const detached = process.platform !== 'win32'
-  const child = spawn(options.command, [...options.args], {
+  const plan = buildSpawnPlan(options)
+  const child = spawn(plan.command, [...plan.args], {
     cwd: options.cwd,
     env: options.env,
     stdio: ['pipe', 'pipe', 'pipe'],
-    detached,
+    detached: plan.detached,
+    ...(plan.windowsHide ? { windowsHide: true } : {}),
+    ...(plan.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
   })
 
   const defaultGraceMs = options.stopGraceMs ?? DEFAULT_STOP_GRACE_MS
@@ -238,7 +291,13 @@ export function spawnManagedProcess(options: SpawnManagedOptions): ManagedProces
   ): Promise<ProcessExitInfo> => {
     if (signal === 'SIGKILL') {
       forceKillRequested = true
-      signalProcessGroup(child, 'SIGKILL')
+      if (process.platform === 'win32') {
+        if (stopPromise !== undefined) {
+          void stopWindowsProcessTree(child, 'SIGKILL', { isRunning: () => running })
+        }
+      } else {
+        signalProcessGroup(child, 'SIGKILL')
+      }
       wakeForceKillWaiters()
     }
 
@@ -276,6 +335,22 @@ export function spawnManagedProcess(options: SpawnManagedOptions): ManagedProces
 
       const pid = child.pid
       if (pid === undefined) {
+        return exited
+      }
+
+      if (process.platform === 'win32') {
+        if (!running) {
+          return exited
+        }
+        const effectiveSignal: NodeJS.Signals =
+          forceKillRequested || signal === 'SIGKILL' ? 'SIGKILL' : signal
+        await stopWindowsProcessTree(child, effectiveSignal, { isRunning: () => running })
+        if (running) {
+          await waitForExitOrTimeout(graceMs)
+        }
+        if (running) {
+          await stopWindowsProcessTree(child, 'SIGKILL', { isRunning: () => running })
+        }
         return exited
       }
 
@@ -322,42 +397,6 @@ export function spawnManagedProcess(options: SpawnManagedOptions): ManagedProces
   }
 }
 
-async function isExecutableFile(filePath: string): Promise<boolean> {
-  try {
-    const fileStat = await stat(filePath)
-    if (!fileStat.isFile()) {
-      return false
-    }
-    await access(filePath, process.platform === 'win32' ? fsConstants.F_OK : fsConstants.X_OK)
-    return true
-  } catch {
-    return false
-  }
-}
-
-export async function resolveExecutableOnPath(
-  command: string,
-  pathEnv: string | undefined = process.env['PATH'],
-): Promise<string | undefined> {
-  if (command.length === 0) {
-    return undefined
-  }
-
-  if (command.includes('/') || command.includes('\\')) {
-    return (await isExecutableFile(command)) ? command : undefined
-  }
-
-  const dirs = (pathEnv ?? '').split(path.delimiter).filter((entry) => entry.length > 0)
-  for (const dir of dirs) {
-    const candidate = path.join(dir, command)
-    if (await isExecutableFile(candidate)) {
-      return candidate
-    }
-  }
-
-  return undefined
-}
-
 export interface ProbeCliOptions {
   readonly versionArgs?: readonly string[]
   readonly timeoutMs?: number
@@ -369,19 +408,9 @@ export async function probeCliAvailability(
   command: string,
   options: ProbeCliOptions = {},
 ): Promise<CliAvailabilityResult> {
-  const env: Record<string, string> = {}
-  for (const [key, value] of Object.entries(process.env)) {
-    if (value !== undefined) {
-      env[key] = value
-    }
-  }
-  if (options.env !== undefined) {
-    for (const [key, value] of Object.entries(options.env)) {
-      env[key] = value
-    }
-  }
+  const env = mergeEnvRecords(process.env, options.env)
 
-  const resolved = await resolveExecutableOnPath(command, env['PATH'])
+  const resolved = await resolveExecutableOnPath(command, { env })
   if (resolved === undefined) {
     return {
       available: false,
