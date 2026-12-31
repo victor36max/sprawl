@@ -240,16 +240,26 @@ export class SwarmWatchdog {
   }
 
   /**
+   * Advances `lastProgressMs` and `lastActivityMs` while an agent is legitimately waiting on
+   * external work (active child cohorts or an open verifier/Critic/Human Gate proposal),
+   * without resetting `turnsSinceProgress` or `stallReported`, so wait time never triggers an
+   * immediate false `time_budget_exceeded` stall once waiting ends.
+   */
+  refreshWaitClock(agentId: string): void {
+    const now = this.nowMs()
+    const tracker = this.getOrCreateTracker(agentId)
+    tracker.lastProgressMs = now
+    tracker.lastActivityMs = now
+  }
+
+  /**
    * Advances `lastProgressMs` and `lastActivityMs` for a parent coordinator waiting on
    * active children (without resetting `turnsSinceProgress` or `stallReported`) so child
    * runtime does not immediately trigger `time_budget_exceeded` the moment the last child
    * finishes or is pruned.
    */
   refreshParentWaitClock(agentId: string): void {
-    const now = this.nowMs()
-    const tracker = this.getOrCreateTracker(agentId)
-    tracker.lastProgressMs = now
-    tracker.lastActivityMs = now
+    this.refreshWaitClock(agentId)
   }
 
   /**
@@ -376,6 +386,7 @@ export class SwarmWatchdog {
         continue
       }
       if (this.hasOpenProposal(run, agent.id)) {
+        this.refreshWaitClock(agent.id)
         continue
       }
 

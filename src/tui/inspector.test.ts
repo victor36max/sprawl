@@ -426,7 +426,7 @@ describe('InspectorPane', () => {
           'No scoped messages in #root yet — 7 in [2] #findings, 2 in [3] #dead-ends.',
         )
         expect(plain).toContain('Press [2] or [3] to inspect active boards')
-        expect(plain).toContain('Press [s] to steer'.slice(6))
+        expect(plain).toContain('[s] to steer')
         if (color === 'none') {
           expect(rendered.join('\n')).not.toContain('\x1b[')
         }
@@ -440,13 +440,18 @@ describe('InspectorPane', () => {
         deadEnds: [],
       })
       paneBoth.channelView.setState(findingsOnlyState, childAgent)
-      const childPlain = paneBoth.channelView
-        .render(90)
-        .map(stripTerminalSequences)
-        .join(' ')
-        .replace(/\s+/g, ' ')
-      expect(childPlain).toContain('No scoped messages in #cohort-a1 yet — 3 in [2] #findings.')
-      expect(childPlain).not.toContain('[3] #dead-ends')
+      for (const width of [60, 90, 140]) {
+        const rendered = paneBoth.channelView.render(width)
+        for (const line of rendered) {
+          expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+        }
+        const childPlain = rendered.map(stripTerminalSequences).join(' ').replace(/\s+/g, ' ')
+        expect(childPlain).toContain('No scoped messages in #cohort-a1 yet — 3 in [2] #findings.')
+        expect(childPlain).not.toContain('[3] #dead-ends')
+        if (color === 'none') {
+          expect(rendered.join('\n')).not.toContain('\x1b[')
+        }
+      }
 
       // 3. Only #dead-ends populated shows single #dead-ends count
       const deadEndsOnlyState = makeInspectorState({
@@ -456,15 +461,40 @@ describe('InspectorPane', () => {
         deadEnds: twoDeadEnds,
       })
       paneBoth.channelView.setState(deadEndsOnlyState, rootAgent)
-      const deadPlain = paneBoth.channelView
-        .render(90)
-        .map(stripTerminalSequences)
-        .join(' ')
-        .replace(/\s+/g, ' ')
-      expect(deadPlain).toContain('No scoped messages in #root yet — 2 in [3] #dead-ends.')
-      expect(deadPlain).not.toContain('[2] #findings')
+      for (const width of [60, 90, 140]) {
+        const rendered = paneBoth.channelView.render(width)
+        for (const line of rendered) {
+          expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+        }
+        const deadPlain = rendered.map(stripTerminalSequences).join(' ').replace(/\s+/g, ' ')
+        expect(deadPlain).toContain('No scoped messages in #root yet — 2 in [3] #dead-ends.')
+        expect(deadPlain).not.toContain('[2] #findings')
+        if (color === 'none') {
+          expect(rendered.join('\n')).not.toContain('\x1b[')
+        }
+      }
 
-      // 4. All tabs empty keeps clean instructional copy with zero cross-tab clutter
+      // 4. #global (selectedAgent === undefined) shows #global copy with and without cross-tab counts
+      paneBoth.channelView.setState(populatedOtherTabs, undefined)
+      for (const width of [60, 90, 140]) {
+        const rendered = paneBoth.channelView.render(width)
+        for (const line of rendered) {
+          expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+        }
+        const globalPopulatedPlain = rendered
+          .map(stripTerminalSequences)
+          .join(' ')
+          .replace(/\s+/g, ' ')
+        expect(globalPopulatedPlain).toContain(
+          'No #global messages yet — 7 in [2] #findings, 2 in [3] #dead-ends.',
+        )
+        expect(globalPopulatedPlain).toContain('[s] to steer')
+        if (color === 'none') {
+          expect(rendered.join('\n')).not.toContain('\x1b[')
+        }
+      }
+
+      // 5. All tabs empty keeps clean instructional copy with zero cross-tab clutter (root and #global)
       const allEmptyState = makeInspectorState({
         agents: [rootAgent, childAgent],
         channelMessages: [],
@@ -483,6 +513,23 @@ describe('InspectorPane', () => {
         expect(plain).toContain('Press [s] to steer')
         expect(plain).not.toContain('[2] #findings')
         expect(plain).not.toContain('[3] #dead-ends')
+      }
+
+      paneBoth.channelView.setState(allEmptyState, undefined)
+      for (const width of [60, 90, 140]) {
+        const rendered = paneBoth.channelView.render(width)
+        for (const line of rendered) {
+          expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+        }
+        const globalEmptyPlain = rendered.map(stripTerminalSequences).join(' ').replace(/\s+/g, ' ')
+        expect(globalEmptyPlain).toContain('Awaiting cohort dialogue')
+        expect(globalEmptyPlain).toContain('No scoped channel or #global messages yet.')
+        expect(globalEmptyPlain).toContain('Press [s] to steer')
+        expect(globalEmptyPlain).not.toContain('[2] #findings')
+        expect(globalEmptyPlain).not.toContain('[3] #dead-ends')
+        if (color === 'none') {
+          expect(rendered.join('\n')).not.toContain('\x1b[')
+        }
       }
     }
   })

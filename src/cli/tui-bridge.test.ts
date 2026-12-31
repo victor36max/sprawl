@@ -177,6 +177,7 @@ describe('TuiOrchestratorBridge', () => {
     })
 
     bridge.start()
+    expect(bridge.app.getState().agents.find((a) => a.id === 'a1')?.scopedChannelName).toBe('#root')
 
     emit({
       type: 'agent_output',

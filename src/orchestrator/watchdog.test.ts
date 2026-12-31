@@ -240,8 +240,11 @@ describe('SwarmWatchdog', () => {
     expect(wdObj.sweep().stalls).toEqual([])
     expect(wdObj.recordTurnCompleted(objWorker.id)).toBeNull()
 
-    // Once verifier fails (exitCode = 1), sweep detects the stall normally
+    // Once verifier fails (exitCode = 1), wait clock was refreshed during the open proposal so
+    // an immediate sweep does NOT false-stall, and a full fresh idleBudget (500ms) DOES stall.
     store.recordProposalVerifierResult(pObj.id, { exitCode: 1, output: 'failed' })
+    expect(wdObj.sweep().stalls).toEqual([])
+    now += 500
     const afterFailSweep = wdObj.sweep()
     expect(afterFailSweep.stalls).toHaveLength(1)
     expect(afterFailSweep.stalls[0]?.agent.id).toBe(objWorker.id)
@@ -303,6 +306,8 @@ describe('SwarmWatchdog', () => {
       criticAgentId: openCritic.id,
       verdict: 'rejected',
     })
+    expect(wdOpen.sweep().stalls).toEqual([])
+    now += 500
     const afterRejectSweep = wdOpen.sweep()
     expect(afterRejectSweep.stalls).toHaveLength(1)
     expect(afterRejectSweep.stalls[0]?.agent.id).toBe(openWorker.id)
@@ -452,8 +457,11 @@ describe('SwarmWatchdog', () => {
     expect(wdCritic.recordTurnCompleted(openWorker.id)).toBeNull()
 
     // After Critic fails/times out (persistCriticFailure keeps verdict='pending' with terminal critic),
-    // worker is once again eligible for stall detection
+    // wait clock was refreshed while Critic ran so an immediate sweep does NOT false-stall,
+    // and worker becomes eligible for stall detection after a full fresh idleBudget (500ms).
     store.transitionAgentStatus(runningCritic.id, 'failed')
+    expect(wdCritic.sweep().stalls).toEqual([])
+    now += 500
     const afterCriticFailSweep = wdCritic.sweep()
     expect(afterCriticFailSweep.stalls).toHaveLength(1)
     expect(afterCriticFailSweep.stalls[0]?.agent.id).toBe(openWorker.id)
@@ -834,5 +842,125 @@ describe('SwarmWatchdog', () => {
     expect(postRejectSweep.stalls).toHaveLength(1)
     expect(postRejectSweep.stalls[0]?.agent.id).toBe(worker.id)
     expect(postRejectSweep.stalls[0]?.reason).toBe('time_budget_exceeded')
+  })
+
+  it('refreshes wait clock during open proposals so rejecting a proposal after > idleBudget does not immediately false-stall while preserving turnsSinceProgress', () => {
+    const store = createTestStore()
+    const { run, channels } = store.createRun({
+      id: 'run-wd-long-critic-reject',
+      prompt: 'Long Critic rejection wait-clock test',
+      mode: 'non-repo',
+      rootPath: '/tmp/test',
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 10,
+      maxConcurrent: 2,
+    })
+
+    const worker = store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'H1',
+      angle: 'A1',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'running',
+      workspacePath: '/tmp/a1',
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    let now = 1_000
+    const wd = new SwarmWatchdog({
+      store,
+      runId: run.id,
+      startedAtMs: now,
+      nowMs: () => now,
+      config: { defaultTurnBudget: 2, defaultIdleMs: 180_000 },
+    })
+    wd.registerAgent(worker.id)
+
+    // Turn 1 completes (turnsSinceProgress = 1 of 2), submits proposal, and worker sleeps
+    wd.recordProposalSubmitted(worker.id)
+    const proposal = store.createProposal({
+      runId: run.id,
+      agentId: worker.id,
+      summary: 'Candidate v1',
+    })
+    expect(wd.recordTurnCompleted(worker.id)).toBeNull()
+    store.transitionAgentStatus(worker.id, 'sleeping')
+
+    const critic = store.createAgent({
+      id: 'critic-slow',
+      runId: run.id,
+      depth: 0,
+      role: 'critic',
+      hypothesis: 'Audit',
+      angle: 'Refute',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'running',
+      workspacePath: '/tmp/a1',
+    })
+    store.recordProposalCriticVerdict(proposal.id, {
+      criticAgentId: critic.id,
+      verdict: 'pending',
+    })
+
+    // Critic evaluates for 210s (> 180s idleBudget) with periodic watchdog sweeps refreshing wait clock
+    now += 100_000
+    expect(wd.sweep().stalls).toEqual([])
+    now += 100_000
+    expect(wd.sweep().stalls).toEqual([])
+
+    // Critic rejects the SAME proposal 10s later (total 210s > 180s since submission) while worker is still sleeping
+    now += 10_000
+    store.transitionAgentStatus(critic.id, 'completed')
+    store.recordProposalCriticVerdict(proposal.id, {
+      criticAgentId: critic.id,
+      verdict: 'rejected',
+    })
+
+    // Immediate sweep after rejection MUST NOT false-stall the sleeping proposer
+    expect(wd.sweep().stalls).toEqual([])
+
+    // turnsSinceProgress (1) was preserved across open-proposal wait-clock refreshes:
+    // completing turn 2 without progress hits turnBudget (2) -> turn_budget_exceeded!
+    const turnBudgetStall = wd.recordTurnCompleted(worker.id)
+    expect(turnBudgetStall?.reason).toBe('turn_budget_exceeded')
+    expect(turnBudgetStall?.agent.id).toBe(worker.id)
+
+    // Verify full fresh idleBudget post-rejection sleep DOES stall when stallReported is clear
+    const worker2 = store.createAgent({
+      id: 'a2',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'H2',
+      angle: 'A2',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'sleeping',
+      workspacePath: '/tmp/a2',
+      scopedChannelId: channels.rootScoped.id,
+    })
+    wd.registerAgent(worker2.id)
+    wd.recordProposalSubmitted(worker2.id)
+    const p2 = store.createProposal({ runId: run.id, agentId: worker2.id, summary: 'Candidate v2' })
+    store.recordProposalCriticVerdict(p2.id, { criticAgentId: critic.id, verdict: 'pending' })
+    store.transitionAgentStatus(critic.id, 'running', { force: true })
+
+    now += 200_000
+    expect(wd.sweep().stalls).toEqual([])
+    store.transitionAgentStatus(critic.id, 'completed')
+    store.recordProposalCriticVerdict(p2.id, { criticAgentId: critic.id, verdict: 'rejected' })
+
+    // 10s after rejection -> not stalled
+    now += 10_000
+    expect(wd.sweep().stalls).toEqual([])
+    // Full 180s after last wait-clock refresh -> stalled
+    now += 170_000
+    const postRejectSleepStall = wd.sweep()
+    expect(postRejectSleepStall.stalls.map((s) => s.agent.id)).toEqual([worker2.id])
+    expect(postRejectSleepStall.stalls[0]?.reason).toBe('time_budget_exceeded')
   })
 })
