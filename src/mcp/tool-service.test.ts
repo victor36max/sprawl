@@ -829,4 +829,116 @@ describe('SprawlToolService stateful lifecycle', () => {
       store.close()
     }
   })
+
+  it('supports dynamic fan-out (1..maxBranch), remainingBudget < maxBranch, and reuses #root for a0', async () => {
+    const store = SprawlStore.open(':memory:')
+    try {
+      const { run, channels } = store.createRun({
+        id: 'run-a0-dynamic',
+        prompt: 'Investigate distributed lock contention',
+        mode: 'non-repo',
+        rootPath: '/tmp/a0-dynamic',
+        branchFactor: 4,
+        maxDepth: 2,
+        maxAgents: 4,
+        maxConcurrent: 4,
+      })
+
+      const a0 = store.createAgent({
+        id: 'a0',
+        runId: run.id,
+        depth: 0,
+        hypothesis: 'Frame the problem space and fan out bespoke specialist hypotheses',
+        angle: 'Root framing coordinator',
+        profileName: 'agy-high',
+        harness: 'agy',
+        status: 'running',
+        workspacePath: '/tmp/a0-dynamic/a0',
+        scopedChannelId: channels.rootScoped.id,
+      })
+
+      let seq = 0
+      const service = new SprawlToolService({
+        store,
+        harnessPool: TEST_POOL,
+        childIdFactory: (parent) =>
+          parent.id === 'a0' ? `a${String((seq += 1))}` : `${parent.id}.${String((seq += 1))}`,
+      })
+
+      // Rejects 0 children with maxBranch & remainingBudget details
+      await expect(
+        service.spawnChildren({ runId: run.id, agentId: a0.id }, { children: [] }),
+      ).rejects.toMatchObject({
+        code: 'BRANCH_FACTOR_MISMATCH',
+        details: { maxBranch: 4, remainingBudget: 3 },
+      })
+
+      // Rejects near-duplicates when spawning >= 2 children
+      await expect(
+        service.spawnChildren(
+          { runId: run.id, agentId: a0.id },
+          {
+            children: [
+              {
+                hypothesis: 'Replace global mutex with striped rwlock buckets',
+                angle: 'Per-shard lock partitioning',
+              },
+              {
+                hypothesis: 'Replacing global mutex with striped rwlock bucket',
+                angle: 'Cache-line aligned shard table',
+              },
+            ],
+          },
+        ),
+      ).rejects.toMatchObject({
+        code: 'DIVERSITY_VIOLATION',
+      })
+
+      // Succeeds with parent-chosen 2 children (< maxBranch=4) and reuses #root owned by a0
+      const firstSpawn = await service.spawnChildren(
+        { runId: run.id, agentId: a0.id },
+        {
+          children: [
+            {
+              hypothesis: 'Replace global mutex with striped rwlock buckets',
+              angle: 'Per-shard lock partitioning',
+            },
+            {
+              hypothesis: 'Eliminate cross-thread writes using actor mailbox queues',
+              angle: 'Single-writer message passing architecture',
+            },
+          ],
+        },
+      )
+
+      expect(firstSpawn.scopedChannel.id).toBe(channels.rootScoped.id)
+      expect(firstSpawn.scopedChannel.name).toBe('#root')
+      expect(firstSpawn.scopedChannel.ownerAgentId).toBe('a0')
+      expect(firstSpawn.children.map((c) => c.id)).toEqual(['a1', 'a2'])
+      expect(firstSpawn.children.every((c) => c.scopedChannelId === channels.rootScoped.id)).toBe(
+        true,
+      )
+      expect(firstSpawn.parent.status).toBe('sleeping')
+      expect(firstSpawn.remainingAgentBudget).toBe(1)
+
+      // Succeeds with remainingBudget=1 (< maxBranch=4) child when a1 expands
+      const a1 = firstSpawn.children[0]!
+      store.transitionAgentStatus(a1.id, 'running')
+      const budgetFit = await service.spawnChildren(
+        { runId: run.id, agentId: a1.id },
+        {
+          children: [
+            {
+              hypothesis: 'Benchmark reader-writer spinlock backoff tuning',
+              angle: 'Hardware pause-loop contention profiling',
+            },
+          ],
+        },
+      )
+      expect(budgetFit.children).toHaveLength(1)
+      expect(budgetFit.remainingAgentBudget).toBe(0)
+    } finally {
+      store.close()
+    }
+  })
 })

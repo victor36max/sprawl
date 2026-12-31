@@ -91,6 +91,7 @@ export type DiversityValidationResult =
       readonly ok: false
       readonly code: McpToolErrorCode
       readonly message: string
+      readonly maxBranch: number
       readonly remainingBudget: number
       readonly violations?: readonly DiversityOverlapViolation[]
     }
@@ -231,14 +232,25 @@ export function validateSpawnDiversity(input: DiversityValidationInput): Diversi
     ...DEFAULT_DIVERSITY_THRESHOLDS,
     ...input.thresholds,
   }
+  const maxBranch = run.branchFactor
   const remainingBudget = Math.max(0, run.maxAgents - totalAgentsInRun)
+  const effectiveMax = Math.min(maxBranch, remainingBudget)
 
-  if (children.length !== run.branchFactor) {
+  if (children.length < 1 || children.length > maxBranch) {
+    const budgetHint =
+      effectiveMax >= 1
+        ? `Choose between 1 and ${String(effectiveMax)} genuinely distinct child hypotheses and angles.`
+        : `No agent budget remains (remainingBudget: 0). Continue working directly, call propose_solution, or report #findings/#dead-ends.`
+    const boundSummary =
+      children.length < 1
+        ? `spawn_children requires at least 1 child (allowed: 1..${String(maxBranch)}, maxBranch: ${String(maxBranch)}, remainingBudget: ${String(remainingBudget)}), received 0.`
+        : `spawn_children allows at most ${String(maxBranch)} children (allowed: 1..${String(maxBranch)}, maxBranch: ${String(maxBranch)}, remainingBudget: ${String(remainingBudget)}), received ${String(children.length)}.`
     return {
       ok: false,
       code: 'BRANCH_FACTOR_MISMATCH',
+      maxBranch,
       remainingBudget,
-      message: `spawn_children requires exactly ${String(run.branchFactor)} children (run branch_factor), received ${String(children.length)}. Provide ${String(run.branchFactor)} genuinely distinct child hypotheses and angles.`,
+      message: `${boundSummary} ${budgetHint}`,
     }
   }
 
@@ -246,17 +258,23 @@ export function validateSpawnDiversity(input: DiversityValidationInput): Diversi
     return {
       ok: false,
       code: 'MAX_DEPTH_EXCEEDED',
+      maxBranch,
       remainingBudget,
       message: `Cannot spawn children at depth ${String(parent.depth + 1)}: exceeds run max_depth (${String(run.maxDepth)}). Synthesize current findings to propose_solution or post a summary to #dead-ends instead.`,
     }
   }
 
   if (totalAgentsInRun + children.length > run.maxAgents) {
+    const budgetAction =
+      effectiveMax >= 1
+        ? `Spawn between 1 and ${String(effectiveMax)} children within budget, continue working directly, call propose_solution, or report #findings/#dead-ends.`
+        : `Continue working directly, call propose_solution, or report #findings/#dead-ends.`
     return {
       ok: false,
       code: 'MAX_AGENTS_EXCEEDED',
+      maxBranch,
       remainingBudget,
-      message: `Cannot spawn ${String(children.length)} children: total agents would reach ${String(totalAgentsInRun + children.length)}, exceeding max_agents (${String(run.maxAgents)}). Remaining agent budget: ${String(remainingBudget)}. Either continue working directly, call propose_solution, or report findings/#dead-ends.`,
+      message: `Cannot spawn ${String(children.length)} children: total agents would reach ${String(totalAgentsInRun + children.length)}, exceeding max_agents (${String(run.maxAgents)}) (maxBranch: ${String(maxBranch)}, remainingBudget: ${String(remainingBudget)}). ${budgetAction}`,
     }
   }
 
@@ -271,6 +289,7 @@ export function validateSpawnDiversity(input: DiversityValidationInput): Diversi
       return {
         ok: false,
         code: 'DIVERSITY_VIOLATION',
+        maxBranch,
         remainingBudget,
         message: `Child #${String(i + 1)} has an empty or non-descriptive hypothesis. Every spawned child must declare a concrete, non-empty hypothesis and distinct angle.`,
       }
@@ -279,6 +298,7 @@ export function validateSpawnDiversity(input: DiversityValidationInput): Diversi
       return {
         ok: false,
         code: 'DIVERSITY_VIOLATION',
+        maxBranch,
         remainingBudget,
         message: `Child #${String(i + 1)} has an empty or non-descriptive angle. Every spawned child must declare both a non-empty hypothesis and a distinct angle.`,
       }
@@ -378,6 +398,7 @@ export function validateSpawnDiversity(input: DiversityValidationInput): Diversi
     return {
       ok: false,
       code: 'DIVERSITY_VIOLATION',
+      maxBranch,
       remainingBudget,
       violations,
       message: `Diversity Contract rejected spawn_children: ${detailSummary} Revise the children so each branch investigates a genuinely distinct hypothesis and technical angle.`,
@@ -394,6 +415,7 @@ export function assertSpawnDiversity(input: DiversityValidationInput): number {
   const result = validateSpawnDiversity(input)
   if (!result.ok) {
     throw new McpToolError(result.code, result.message, {
+      maxBranch: result.maxBranch,
       remainingBudget: result.remainingBudget,
       ...(result.violations ? { violations: result.violations } : {}),
     })

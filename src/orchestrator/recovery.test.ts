@@ -38,6 +38,7 @@ function trackEvaluator(evaluator: ProposalEvaluator): ProposalEvaluator {
 
 const CONFIG: ResolvedRunConfig = {
   branchFactor: 2,
+  leadFraming: false,
   maxDepth: 2,
   maxAgents: 10,
   maxConcurrent: 2,

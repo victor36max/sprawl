@@ -16,6 +16,7 @@ function makeDraft() {
   return createLauncherDraft({
     merged: {
       branchFactor: DEFAULT_RUN_CONFIG.branchFactor,
+      leadFraming: DEFAULT_RUN_CONFIG.leadFraming,
       maxDepth: DEFAULT_RUN_CONFIG.maxDepth,
       maxAgents: DEFAULT_RUN_CONFIG.maxAgents,
       maxConcurrent: DEFAULT_RUN_CONFIG.maxConcurrent,
@@ -59,7 +60,8 @@ describe('RunConfiguratorPane', () => {
         const plain = stripTerminalSequences(joined)
         expect(plain).toContain('PROBLEM PROMPT')
         expect(plain).toContain('RUN CONFIGURATION')
-        expect(plain).toContain('Branch factor (-n)')
+        expect(plain).toContain('Max Branch (-n)')
+        expect(plain).toContain('Lead Framing (a0)')
         expect(plain).toContain('Workspace mode')
         for (const line of lines) {
           expect(visibleWidth(line)).toBeLessThanOrEqual(width)
@@ -75,7 +77,12 @@ describe('RunConfiguratorPane', () => {
     const terminal = new VirtualTerminal({ columns: 140, rows: 36 })
     const tui = new TuiAltScreen(terminal, false, undefined, { mouse: false })
     const theme = createExposureTheme({ color: 'truecolor' })
-    const launched: Array<{ prompt: string; workspaceMode?: string; branchFactor?: number }> = []
+    const launched: Array<{
+      prompt: string
+      workspaceMode?: string
+      branchFactor?: number
+      leadFraming?: boolean
+    }> = []
     const saved: Array<{ scope: ConfigScope; config: ConfigFile }> = []
 
     const pane = new RunConfiguratorPane(tui, makeDraft(), theme, {
@@ -87,6 +94,9 @@ describe('RunConfiguratorPane', () => {
             : {}),
           ...(payload.overrides.branchFactor !== undefined
             ? { branchFactor: payload.overrides.branchFactor }
+            : {}),
+          ...(payload.overrides.leadFraming !== undefined
+            ? { leadFraming: payload.overrides.leadFraming }
             : {}),
         })
       },
@@ -112,14 +122,20 @@ describe('RunConfiguratorPane', () => {
     pane.handleInput('\t')
     expect(pane.getFocusZone()).toBe('settings')
 
-    // Edit Branch factor (-n) submenu (index 0): Enter -> type 4 -> Enter
+    // Edit Max Branch (-n) submenu (index 0): Enter -> type 4 -> Enter
     pane.handleInput('\r')
     pane.handleInput('\u0015')
     pane.handleInput('4')
     pane.handleInput('\r')
     expect(pane.getDraft().branchFactor).toBe(4)
 
-    // Move down to Workspace mode (index 5: down x5) and cycle auto -> worktree -> shared
+    // Move down to Lead Framing (a0) (index 1: down x1) and toggle on -> off
+    pane.handleInput('\u001b[B')
+    expect(pane.getDraft().leadFraming).toBe(true)
+    pane.handleInput(' ')
+    expect(pane.getDraft().leadFraming).toBe(false)
+
+    // Move down to Workspace mode (index 6: down x5) and cycle auto -> worktree -> shared
     for (let i = 0; i < 5; i += 1) {
       pane.handleInput('\u001b[B')
     }
@@ -148,6 +164,7 @@ describe('RunConfiguratorPane', () => {
     expect(saved).toHaveLength(1)
     expect(saved[0]?.scope).toBe('project')
     expect(saved[0]?.config.branchFactor).toBe(4)
+    expect(saved[0]?.config.leadFraming).toBe(false)
     expect(saved[0]?.config.workspaceMode).toBe('shared')
     expect(pane.getStatusNotice()).toContain('Saved defaults')
 
@@ -158,6 +175,7 @@ describe('RunConfiguratorPane', () => {
         prompt: 'Optimize bloom filter lookup',
         workspaceMode: 'shared',
         branchFactor: 4,
+        leadFraming: false,
       },
     ])
   })
@@ -199,7 +217,7 @@ describe('RunConfiguratorPane', () => {
     expect(settingsFocusedLines[1]).not.toContain(filtrationRgb)
     const selectedSettingsRow = settingsFocusedLines
       .slice(pane.getStackedSettingsStartRow())
-      .find((line) => stripTerminalSequences(line).includes('Branch factor (-n)'))
+      .find((line) => stripTerminalSequences(line).includes('Max Branch (-n)'))
     expect(selectedSettingsRow).toBeDefined()
     expect(selectedSettingsRow).toContain(filtrationRgb)
   })
@@ -221,8 +239,8 @@ describe('RunConfiguratorPane', () => {
     pane.handleInput('\u001b') // close submenu
     expect(pane.hasActiveSubmenu()).toBe(false)
 
-    // Move down to Sandbox (index 4: down x4) and cycle off -> on via Kitty Space
-    for (let i = 0; i < 4; i += 1) {
+    // Move down to Sandbox (index 5: down x5) and cycle off -> on via Kitty Space
+    for (let i = 0; i < 5; i += 1) {
       pane.handleInput('\u001b[B')
     }
     expect(pane.getDraft().sandbox).toBe(false)
@@ -404,8 +422,8 @@ describe('RunConfiguratorPane', () => {
     expect(stateChanges).toBeGreaterThan(changesBeforeInlineClose)
     expect(getPromptActionCell()).toContain(filtrationRgb)
 
-    // 2. Open Harness pool submenu (index 6: down x6)
-    for (let i = 0; i < 6; i += 1) {
+    // 2. Open Harness pool submenu (index 7: down x7)
+    for (let i = 0; i < 7; i += 1) {
       pane.handleInput('\u001b[B')
     }
     const changesBeforePool = stateChanges

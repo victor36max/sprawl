@@ -7,9 +7,14 @@ import {
   buildWorkerInitialPrompt,
   buildWorkerSystemPrompt,
   detectRootHypothesisDomain,
+  formatLeadFramingNudgePrompt,
   formatParentChildCompletionAlert,
   formatParentStallAlert,
   formatUnreadMessagesDigest,
+  isLeadCoordinatorAgent,
+  LEAD_COORDINATOR_AGENT_ID,
+  LEAD_COORDINATOR_ANGLE,
+  LEAD_COORDINATOR_HYPOTHESIS,
   parseSynthesizerChildren,
 } from '@/orchestrator/prompts'
 import type { AgentRecord, ChannelRecord, MessageRecord, RunRecord } from '@/store/types'
@@ -206,7 +211,7 @@ describe('orchestrator/prompts', () => {
       findings: [],
       deadEnds: [],
     })
-    expect(synthPrompt).toContain('Generate exactly 3 genuinely distinct')
+    expect(synthPrompt).toContain('Generate 3 (between 1 and 3) genuinely distinct')
 
     const fallback = buildFallbackDiverseChildren({
       run: SAMPLE_RUN,
@@ -337,5 +342,65 @@ describe('orchestrator/prompts', () => {
     ]) {
       expect(researchFallbackText).not.toContain(forbiddenJargon)
     }
+  })
+
+  it('builds Frame & Fan-Out prompts for a0, nudge reminders, and budget-clamped fallback children', () => {
+    const leadAgent: AgentRecord = {
+      ...SAMPLE_AGENT,
+      id: LEAD_COORDINATOR_AGENT_ID,
+      parentId: null,
+      depth: 0,
+      hypothesis: LEAD_COORDINATOR_HYPOTHESIS,
+      angle: LEAD_COORDINATOR_ANGLE,
+    }
+    expect(isLeadCoordinatorAgent(leadAgent)).toBe(true)
+    expect(isLeadCoordinatorAgent(SAMPLE_AGENT)).toBe(false)
+
+    const sysPrompt = buildWorkerSystemPrompt({
+      run: SAMPLE_RUN,
+      agent: leadAgent,
+      parent: null,
+      sharedDir: '/tmp/shared',
+    })
+    expect(sysPrompt).toContain('Frame & Fan-Out Root Coordinator')
+    expect(sysPrompt).toContain('1 to 3')
+    expect(sysPrompt).toContain('prune_branch')
+
+    const initPrompt = buildWorkerInitialPrompt({
+      run: SAMPLE_RUN,
+      agent: leadAgent,
+      parent: null,
+      findings: [],
+      deadEnds: [],
+      resumed: false,
+    })
+    expect(initPrompt).toContain('Frame & Fan-Out')
+    expect(initPrompt).toContain('1 to 3')
+
+    const childSysPrompt = buildWorkerSystemPrompt({
+      run: SAMPLE_RUN,
+      agent: { ...SAMPLE_AGENT, id: 'a1', parentId: 'a0', depth: 1 },
+      parent: leadAgent,
+      sharedDir: '/tmp/shared',
+    })
+    expect(childSysPrompt).toContain('spawned by root framing coordinator `a0`')
+    expect(childSysPrompt).toContain('between 1 and 3 children')
+
+    const nudge = formatLeadFramingNudgePrompt({
+      maxBranch: 4,
+      remainingBudget: 2,
+      turnsUsed: 1,
+      budget: 2,
+    })
+    expect(nudge).toContain('1 of 2 framing turns')
+    expect(nudge).toContain('1..2')
+
+    const clampedFallback = buildFallbackDiverseChildren({
+      run: { ...SAMPLE_RUN, branchFactor: 4, maxAgents: 5 },
+      parent: leadAgent,
+      totalAgentsInRun: 3,
+      existingChildren: [],
+    })
+    expect(clampedFallback).toHaveLength(2)
   })
 })

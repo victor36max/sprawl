@@ -295,8 +295,49 @@ describe('parseCliArgs', () => {
     }
   })
 
+  it('supports --max-branch alias and --lead / --no-lead flags', () => {
+    const withMaxBranchAndNoLead = parseCliArgs([
+      'run',
+      'Design distributed consensus',
+      '--max-branch',
+      '5',
+      '--no-lead',
+    ])
+    expect(withMaxBranchAndNoLead).toEqual({
+      kind: 'run',
+      prompt: 'Design distributed consensus',
+      overrides: {
+        branchFactor: 5,
+        leadFraming: false,
+      },
+      json: false,
+    })
+
+    const withInlineMaxBranchAndLead = parseCliArgs([
+      'run',
+      '--max-branch=2',
+      '--lead',
+      'Investigate latency spike',
+    ])
+    expect(withInlineMaxBranchAndLead).toEqual({
+      kind: 'run',
+      prompt: 'Investigate latency spike',
+      overrides: {
+        branchFactor: 2,
+        leadFraming: true,
+      },
+      json: false,
+    })
+
+    expect(() => parseCliArgs(['run', 'x', '--max-branch', '0'])).toThrow(/integer >= 1/)
+    expect(() => parseCliArgs(['run', 'x', '--no-lead=true'])).toThrow(/does not accept a value/)
+    expect(() => parseCliArgs(['run', 'x', '--lead=false'])).toThrow(/does not accept a value/)
+  })
+
   it('formats top-level and per-command help text with documented flags', () => {
     const topHelp = formatCommandHelp('sprawl', '0.1.0')
+    expect(topHelp).toContain('--max-branch')
+    expect(topHelp).toContain('--no-lead')
     expect(topHelp).toContain('--branch-factor')
     expect(topHelp).toContain('--max-concurrent')
     expect(topHelp).toContain('--verify-mode')

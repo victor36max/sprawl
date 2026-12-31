@@ -29,6 +29,7 @@ function makeDraft() {
   return createLauncherDraft({
     merged: {
       branchFactor: DEFAULT_RUN_CONFIG.branchFactor,
+      leadFraming: DEFAULT_RUN_CONFIG.leadFraming,
       maxDepth: DEFAULT_RUN_CONFIG.maxDepth,
       maxAgents: DEFAULT_RUN_CONFIG.maxAgents,
       maxConcurrent: DEFAULT_RUN_CONFIG.maxConcurrent,
@@ -230,7 +231,8 @@ describe('ExposureLauncherTui', () => {
     expect(launcher.configuratorScrollView.scrollTop).toBeGreaterThan(0)
     const scrolledPlain = stripTerminalSequences(launcher.tui.getScreenLines().join('\n'))
     expect(scrolledPlain).toContain('RUN CONFIGURATION')
-    expect(scrolledPlain).toContain('Branch factor (-n)')
+    expect(scrolledPlain).toContain('Max Branch (-n)')
+    expect(scrolledPlain).toContain('Lead Framing (a0)')
     expect(scrolledPlain).toContain('Workspace mode')
 
     // Tab back to prompt scrolls back to top
@@ -459,8 +461,8 @@ describe('ExposureLauncherTui', () => {
     expect(railAfterInline).toContain(filtrationRgb)
     expect(stripTerminalSequences(railAfterInline)).toContain('Tab Prompt')
 
-    // Open Harness pool submenu (down x6 -> Enter) -> bottom rail strips FILTRATION again
-    for (let i = 0; i < 6; i += 1) {
+    // Open Harness pool submenu (down x7 -> Enter) -> bottom rail strips FILTRATION again
+    for (let i = 0; i < 7; i += 1) {
       term.sendInput('\u001b[B')
     }
     term.sendInput('\r')

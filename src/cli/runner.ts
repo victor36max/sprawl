@@ -122,6 +122,10 @@ export function mergeResumedRunConfig(
     overrides.maxTimeMs ?? readPersistedOptionalCap(persisted, 'maxTimeMs', loadedConfig.maxTimeMs)
   const maxCost =
     overrides.maxCost ?? readPersistedOptionalCap(persisted, 'maxCost', loadedConfig.maxCost)
+  const leadFraming =
+    overrides.leadFraming ??
+    readPersistedBoolean(persisted, 'leadFraming') ??
+    loadedConfig.leadFraming
   const sandbox =
     overrides.sandbox ?? readPersistedBoolean(persisted, 'sandbox') ?? loadedConfig.sandbox
   const headless =
@@ -157,6 +161,7 @@ export function mergeResumedRunConfig(
   return {
     ...restLoadedConfig,
     branchFactor: overrides.branchFactor ?? existingRun.branchFactor,
+    leadFraming,
     maxDepth: overrides.maxDepth ?? existingRun.maxDepth,
     maxAgents: overrides.maxAgents ?? existingRun.maxAgents,
     maxConcurrent: overrides.maxConcurrent ?? existingRun.maxConcurrent,

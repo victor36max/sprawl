@@ -16,6 +16,7 @@ function makeConfigDraft(): LauncherConfigDraft {
   return {
     merged: {
       branchFactor: DEFAULT_RUN_CONFIG.branchFactor,
+      leadFraming: DEFAULT_RUN_CONFIG.leadFraming,
       maxDepth: DEFAULT_RUN_CONFIG.maxDepth,
       maxAgents: DEFAULT_RUN_CONFIG.maxAgents,
       maxConcurrent: DEFAULT_RUN_CONFIG.maxConcurrent,

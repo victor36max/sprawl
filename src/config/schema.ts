@@ -21,6 +21,7 @@ export type WorkspaceModeOption = (typeof WORKSPACE_MODES)[number]
 
 export const DEFAULT_RUN_CONFIG = {
   branchFactor: 3,
+  leadFraming: true,
   maxDepth: 3,
   maxAgents: 20,
   maxConcurrent: 6,
@@ -73,6 +74,7 @@ export const ConfigFileSchema = z
     criticProfile: nonEmptyTrimmedString.optional(),
     profiles: z.record(z.string(), HarnessProfileInputSchema).optional(),
     branchFactor: z.number().int().min(1, 'must be an integer >= 1').optional(),
+    leadFraming: z.boolean().optional(),
     maxDepth: z.number().int().min(0, 'must be an integer >= 0').optional(),
     maxAgents: z.number().int().min(1, 'must be an integer >= 1').optional(),
     maxConcurrent: z.number().int().min(1, 'must be an integer >= 1').optional(),

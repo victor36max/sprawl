@@ -78,6 +78,38 @@ export function createScopedChannelForParent(
   )
 }
 
+export function setChannelOwner(
+  db: DatabaseSync,
+  channelId: string,
+  ownerAgentId: string | null,
+): ChannelRecord {
+  return withTransaction(db, () => {
+    const channel = getChannel(db, channelId)
+    if (!channel) {
+      throw new StoreNotFoundError(`Channel "${channelId}" not found`)
+    }
+    if (ownerAgentId !== null) {
+      const owner = getAgent(db, ownerAgentId)
+      if (!owner) {
+        throw new StoreNotFoundError(`Owner agent "${ownerAgentId}" not found`)
+      }
+      if (owner.runId !== channel.runId) {
+        throw new StoreValidationError(
+          `Owner agent "${ownerAgentId}" does not belong to run "${channel.runId}"`,
+        )
+      }
+    }
+
+    db.prepare('UPDATE channels SET owner_agent_id = ? WHERE id = ?').run(ownerAgentId, channelId)
+
+    const updated = getChannel(db, channelId)
+    if (!updated) {
+      throw new StoreNotFoundError(`Channel "${channelId}" not found after update`)
+    }
+    return updated
+  })
+}
+
 export function getChannel(db: DatabaseSync, channelId: string): ChannelRecord | null {
   const row = db.prepare('SELECT * FROM channels WHERE id = ?').get(channelId)
   return row ? mapChannelRow(row) : null

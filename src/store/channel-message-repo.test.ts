@@ -11,6 +11,7 @@ import {
   listChannelMessages,
   postMessage,
   readMessages,
+  setChannelOwner,
 } from '@/store/channel-message-repo'
 import { openDatabase } from '@/store/database'
 import { createRunWithDefaultChannels } from '@/store/run-repo'
@@ -285,6 +286,17 @@ describe('channel and message repository: subscriptions and atomic watermarks', 
       expect(() => readMessages(db, { agentId: parent.id, limit: 0 })).toThrow(StoreValidationError)
       expect(() => advanceMessageReadWatermark(db, parent.id, channels.findings.id, -5)).toThrow(
         StoreValidationError,
+      )
+
+      // setChannelOwner assigns & clears owner and validates missing/cross-run targets
+      expect(channels.rootScoped.ownerAgentId).toBeNull()
+      const owned = setChannelOwner(db, channels.rootScoped.id, parent.id)
+      expect(owned.ownerAgentId).toBe(parent.id)
+      const cleared = setChannelOwner(db, channels.rootScoped.id, null)
+      expect(cleared.ownerAgentId).toBeNull()
+      expect(() => setChannelOwner(db, 'missing-channel', parent.id)).toThrow(StoreNotFoundError)
+      expect(() => setChannelOwner(db, channels.rootScoped.id, 'missing-agent')).toThrow(
+        StoreNotFoundError,
       )
     } finally {
       db.close()

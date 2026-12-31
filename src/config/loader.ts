@@ -20,6 +20,7 @@ export const CONFIG_RELATIVE_PATH = join('.sprawl', 'config.json')
 
 export interface CliConfigOverrides {
   readonly branchFactor?: number
+  readonly leadFraming?: boolean
   readonly maxDepth?: number
   readonly maxAgents?: number
   readonly maxConcurrent?: number
@@ -43,6 +44,7 @@ export interface ConfigSources {
 
 export interface MergedRunConfig {
   readonly branchFactor: number
+  readonly leadFraming: boolean
   readonly maxDepth: number
   readonly maxAgents: number
   readonly maxConcurrent: number
@@ -164,6 +166,8 @@ export function mergeConfigLayers(layers: {
     project?.branchFactor ??
     user?.branchFactor ??
     DEFAULT_RUN_CONFIG.branchFactor
+  const leadFraming =
+    cli?.leadFraming ?? project?.leadFraming ?? user?.leadFraming ?? DEFAULT_RUN_CONFIG.leadFraming
   const maxDepth =
     cli?.maxDepth ?? project?.maxDepth ?? user?.maxDepth ?? DEFAULT_RUN_CONFIG.maxDepth
   const maxAgents =
@@ -221,6 +225,7 @@ export function mergeConfigLayers(layers: {
 
   return {
     branchFactor,
+    leadFraming,
     maxDepth,
     maxAgents,
     maxConcurrent,

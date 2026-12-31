@@ -74,6 +74,7 @@ function makeConfig(overrides: Partial<ResolvedRunConfig> = {}): ResolvedRunConf
   }
   return {
     branchFactor: 2,
+    leadFraming: false,
     maxDepth: 2,
     maxAgents: 10,
     maxConcurrent: 2,
@@ -3674,6 +3675,348 @@ describe('SwarmOrchestrator stateful lifecycle tests', () => {
     const result = await runPromise
     expect(result.outcome).toBe('accepted')
     expect(result.winnerAgent?.id).toBe('a1')
+    expect(harness.getActiveHandleIds()).toEqual([])
+  })
+
+  it('runs default a0 Frame & Fan-Out lifecycle: dynamic fan-out (2 of maxBranch=4), peer-to-peer #root & #findings, wake to prune failing root branch, and synthesize winning proposal', async () => {
+    const rootDir = makeTempDir('sprawl-orch-a0-lifecycle-')
+    const store = SprawlStore.open(':memory:')
+    openStores.push(store)
+
+    const detection = await detectWorkspace(rootDir)
+    const wm = createWorkspaceManager({
+      runId: 'orch-a0-lifecycle',
+      detection,
+      runDir: join(rootDir, '.sprawl', 'runs', 'orch-a0-lifecycle'),
+    })
+
+    const observedPrompts = new Map<string, { sys: string; initial: string }>()
+    let a0WakeCount = 0
+    let a1SawFraming = false
+    let a2SawLateralMessage = false
+    let a0PrunedA2 = false
+    let resolveA2Read!: () => void
+    const a2ReadDone = new Promise<void>((resolve) => {
+      resolveA2Read = resolve
+    })
+
+    const harness = createScriptedDrivers({
+      scripts: (agentId, opts) => {
+        if (!observedPrompts.has(agentId)) {
+          observedPrompts.set(agentId, { sys: opts.systemPrompt, initial: opts.initialPrompt })
+        }
+
+        if (agentId === 'a0') {
+          return {
+            async onStart(ctx) {
+              // Phase 1: post framing to #root and spawn 2 bespoke tracks (parent chooses 2 < maxBranch=4)
+              await ctx.mcp('post_message', {
+                channel: 'scoped',
+                body: 'Problem framing: decompose lock contention into striping vs lock-free snapshot paths.',
+              })
+              const spawned = await ctx.mcp('spawn_children', {
+                children: [
+                  {
+                    hypothesis: 'Partition hot mutex into cache-line striped rwlock buckets',
+                    angle: 'Low-contention sharded synchronization',
+                  },
+                  {
+                    hypothesis: 'Speculative retry transaction log with optimistic rollbacks',
+                    angle: 'Optimistic concurrency control prototype',
+                  },
+                ],
+              })
+              expect(spawned['error']).toBeUndefined()
+              ctx.queue.push({ type: 'turn_complete' })
+            },
+            async onTurn(ctx, message) {
+              a0WakeCount += 1
+              // When woken on child #findings / stall, prune failing a2 and synthesize winning proposal
+              if (!a0PrunedA2 && (message.includes('a2') || message.includes('Striped rwlock'))) {
+                const a2Record = store.getAgent('a2')
+                if (a2Record !== null && a2Record.status !== 'pruned') {
+                  const pruneRes = await ctx.mcp('prune_branch', {
+                    child_agent_id: 'a2',
+                    reason: 'Optimistic rollback overhead proved slower than striped rwlock',
+                  })
+                  if (pruneRes['error'] === undefined) {
+                    a0PrunedA2 = true
+                  }
+                }
+                if (a0PrunedA2 && message.includes('Striped rwlock')) {
+                  writeFileSync(join(ctx.options.workspacePath, 'synthesized.txt'), 'ok\n', 'utf8')
+                  await ctx.mcp('propose_solution', {
+                    summary: 'Synthesized striped rwlock solution validated across root cohort',
+                    artifacts: ['synthesized.txt'],
+                  })
+                }
+              }
+              ctx.queue.push({ type: 'turn_complete' })
+            },
+          }
+        }
+
+        if (agentId === 'a1') {
+          return {
+            async onStart(ctx) {
+              if (ctx.options.initialPrompt.includes('Problem framing:')) {
+                a1SawFraming = true
+              }
+              // Lateral coordination with sibling a2 on #root
+              await ctx.mcp('post_message', {
+                channel: 'scoped',
+                body: 'a1 update on #root: striped rwlock reduces p99 by 68%.',
+              })
+              // Wait for sibling a2 to observe the lateral #root message before waking a0 to prune
+              await a2ReadDone
+              // Publish verified breakthrough to #findings to wake sleeping a0
+              await ctx.mcp('post_message', {
+                channel: 'findings',
+                body: 'Striped rwlock achieves 68% p99 reduction with zero deadlocks.',
+              })
+              ctx.queue.push({ type: 'turn_complete' })
+            },
+          }
+        }
+
+        if (agentId === 'a2') {
+          return {
+            async onStart(ctx) {
+              for (let attempt = 0; attempt < 40 && !ctx.stoppedRef.stopped; attempt += 1) {
+                const unread = await ctx.mcp('read_messages', {
+                  channel: 'scoped',
+                  unread_only: false,
+                })
+                if (JSON.stringify(unread).includes('a1 update on #root')) {
+                  a2SawLateralMessage = true
+                  resolveA2Read()
+                  break
+                }
+                await new Promise((resolve) => setTimeout(resolve, 10))
+              }
+              resolveA2Read()
+              // Sit idle until pruned by a0
+              while (!ctx.stoppedRef.stopped) {
+                await new Promise((resolve) => setTimeout(resolve, 25))
+              }
+            },
+          }
+        }
+
+        return {
+          async onStart(ctx) {
+            ctx.queue.push({ type: 'turn_complete' })
+          },
+        }
+      },
+    })
+
+    const orch = trackOrchestrator(
+      createSwarmOrchestrator({
+        store,
+        workspaceManager: wm,
+        drivers: harness.drivers,
+        config: makeConfig({
+          branchFactor: 4,
+          leadFraming: true,
+          maxDepth: 2,
+          maxAgents: 8,
+          maxConcurrent: 4,
+          verify: 'node -e "process.exit(0)"',
+          verifyMode: 'pass-fail',
+          headless: true,
+        }),
+        prompt: 'Eliminate lock contention on shared cache index',
+        runId: 'orch-a0-lifecycle',
+        watchdog: { intervalMs: 50, defaultIdleMs: 30_000 },
+      }),
+    )
+
+    const result = await orch.start()
+
+    expect(result.outcome).toBe('solved')
+    expect(result.winnerAgent?.id).toBe('a0')
+    expect(observedPrompts.get('a0')?.sys).toContain('Frame & Fan-Out Root Coordinator')
+    expect(observedPrompts.get('a0')?.initial).toContain('Frame & Fan-Out')
+
+    const a0 = store.getAgent('a0')
+    const a1 = store.getAgent('a1')
+    const a2 = store.getAgent('a2')
+    expect(a0?.depth).toBe(0)
+    expect(a1?.parentId).toBe('a0')
+    expect(a1?.depth).toBe(1)
+    expect(a2?.parentId).toBe('a0')
+    expect(a2?.depth).toBe(1)
+    expect(store.getAgent('a3')).toBeNull() // Parent chose 2 children even though maxBranch=4
+
+    const rootChannel = store.getChannelByName(result.run.id, '#root')
+    expect(rootChannel?.ownerAgentId).toBe('a0')
+    expect(a1?.scopedChannelId).toBe(rootChannel?.id)
+    expect(a2?.scopedChannelId).toBe(rootChannel?.id)
+
+    expect(a1SawFraming).toBe(true)
+    expect(a2SawLateralMessage).toBe(true)
+    expect(a0WakeCount).toBeGreaterThanOrEqual(1)
+    expect(a0PrunedA2).toBe(true)
+    expect(a2?.status).toBe('pruned')
+    expect(harness.getActiveHandleIds()).toEqual([])
+  })
+
+  it('auto-expands via watchdog guardrail clamped to remainingBudget when a0 exceeds framing turn budget without spawning', async () => {
+    const rootDir = makeTempDir('sprawl-orch-a0-guardrail-')
+    const store = SprawlStore.open(':memory:')
+    openStores.push(store)
+
+    const detection = await detectWorkspace(rootDir)
+    const wm = createWorkspaceManager({
+      runId: 'orch-a0-guardrail',
+      detection,
+      runDir: join(rootDir, '.sprawl', 'runs', 'orch-a0-guardrail'),
+    })
+
+    const stallEvents: Array<{ agentId: string; reason: string; action: string }> = []
+    let a0Turns = 0
+    let a0TurnsAtStall: number | null = null
+    let sawFramingNudge = false
+
+    const harness = createScriptedDrivers({
+      scripts: (agentId) => {
+        if (agentId === 'a0') {
+          return {
+            async onStart(ctx) {
+              a0Turns += 1
+              // Turn 1: neither spawns nor proposes
+              ctx.queue.push({ type: 'text', text: 'Still reading workspace...' })
+              ctx.queue.push({ type: 'turn_complete' })
+            },
+            async onTurn(ctx, message) {
+              a0Turns += 1
+              if (message.includes('Framing guardrail reminder')) {
+                sawFramingNudge = true
+              }
+              // Turn 2 (after framing nudge): still neither spawns nor proposes -> hits framing budget 2
+              ctx.queue.push({ type: 'text', text: 'Still hesitating...' })
+              ctx.queue.push({ type: 'turn_complete' })
+            },
+          }
+        }
+        if (agentId === 'a1') {
+          return {
+            async onStart(ctx) {
+              await ctx.mcp('propose_solution', {
+                summary: 'Solved by watchdog-expanded child a1',
+              })
+              ctx.queue.push({ type: 'turn_complete' })
+            },
+          }
+        }
+        return {
+          async onStart(ctx) {
+            ctx.queue.push({ type: 'turn_complete' })
+          },
+        }
+      },
+    })
+
+    const orch = trackOrchestrator(
+      createSwarmOrchestrator({
+        store,
+        workspaceManager: wm,
+        drivers: harness.drivers,
+        config: makeConfig({
+          branchFactor: 4,
+          leadFraming: true,
+          maxDepth: 2,
+          // Total maxAgents=3 -> after a0 (1 agent), remainingBudget=2 < maxBranch=4!
+          maxAgents: 3,
+          maxConcurrent: 3,
+          verify: 'node -e "process.exit(0)"',
+          verifyMode: 'pass-fail',
+          headless: true,
+        }),
+        prompt: 'Solve stalled framing scenario',
+        runId: 'orch-a0-guardrail',
+        watchdog: { intervalMs: 30, defaultTurnBudget: 8, leadFramingTurnBudget: 2 },
+        onEvent: (ev) => {
+          if (ev.type === 'watchdog_stall_detected') {
+            if (ev.agentId === 'a0' && a0TurnsAtStall === null) {
+              a0TurnsAtStall = a0Turns
+            }
+            stallEvents.push({ agentId: ev.agentId, reason: ev.reason, action: ev.action })
+          }
+        },
+      }),
+    )
+
+    const result = await orch.start()
+
+    expect(result.outcome).toBe('solved')
+    expect(result.winnerAgent?.id).toBe('a1')
+    expect(sawFramingNudge).toBe(true)
+    expect(a0TurnsAtStall).toBe(2)
+    expect(stallEvents).toContainEqual({
+      agentId: 'a0',
+      reason: 'turn_budget_exceeded',
+      action: 'auto_expand',
+    })
+    // Watchdog clamped expansion count to min(maxBranch=4, remainingBudget=2) = 2 children (a1, a2)
+    const children = store.getAgentChildren('a0')
+    expect(children.map((c) => c.id)).toEqual(['a1', 'a2'])
+    expect(harness.getActiveHandleIds()).toEqual([])
+  })
+
+  it('preserves direct cold-start spawning of min(maxBranch, maxAgents) root workers when leadFraming is false (--no-lead)', async () => {
+    const rootDir = makeTempDir('sprawl-orch-no-lead-')
+    const store = SprawlStore.open(':memory:')
+    openStores.push(store)
+
+    const detection = await detectWorkspace(rootDir)
+    const wm = createWorkspaceManager({
+      runId: 'orch-no-lead',
+      detection,
+      runDir: join(rootDir, '.sprawl', 'runs', 'orch-no-lead'),
+    })
+
+    const harness = createScriptedDrivers({
+      scripts: (agentId) => ({
+        async onStart(ctx) {
+          if (agentId === 'a1') {
+            await ctx.mcp('propose_solution', { summary: 'Solved directly by cold-start root a1' })
+          }
+          ctx.queue.push({ type: 'turn_complete' })
+        },
+      }),
+    })
+
+    const orch = trackOrchestrator(
+      createSwarmOrchestrator({
+        store,
+        workspaceManager: wm,
+        drivers: harness.drivers,
+        config: makeConfig({
+          branchFactor: 4,
+          leadFraming: false,
+          maxDepth: 2,
+          // min(branchFactor=4, maxAgents=2) = 2 direct root workers (a1, a2)
+          maxAgents: 2,
+          maxConcurrent: 2,
+          verify: 'node -e "process.exit(0)"',
+          verifyMode: 'pass-fail',
+          headless: true,
+        }),
+        prompt: 'Direct cold-start without a0',
+        runId: 'orch-no-lead',
+      }),
+    )
+
+    const result = await orch.start()
+
+    expect(result.outcome).toBe('solved')
+    expect(result.winnerAgent?.id).toBe('a1')
+    expect(store.getAgent('a0')).toBeNull()
+    const workers = store.listAgents(result.run.id, { role: 'worker' })
+    expect(workers.map((w) => w.id)).toEqual(['a1', 'a2'])
+    expect(workers.every((w) => w.depth === 0 && w.parentId === null)).toBe(true)
     expect(harness.getActiveHandleIds()).toEqual([])
   })
 })

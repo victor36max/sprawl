@@ -28,6 +28,7 @@ describe('config loading and precedence', () => {
     try {
       const userPath = writeJson(homeDir, '.sprawl/config.json', {
         branchFactor: 4,
+        leadFraming: false,
         maxDepth: 5,
         maxAgents: 30,
         maxConcurrent: 8,
@@ -67,6 +68,7 @@ describe('config loading and precedence', () => {
       })
 
       expect(resolved.branchFactor).toBe(6)
+      expect(resolved.leadFraming).toBe(false)
       expect(resolved.maxDepth).toBe(2)
       expect(resolved.maxAgents).toBe(30)
       expect(resolved.maxConcurrent).toBe(8)
@@ -90,9 +92,11 @@ describe('config loading and precedence', () => {
         homeDir,
         cli: {
           workspaceMode: 'worktree',
+          leadFraming: true,
         },
       })
       expect(cliOverride.workspaceMode).toBe('worktree')
+      expect(cliOverride.leadFraming).toBe(true)
     } finally {
       rmSync(tempRoot, { recursive: true, force: true })
     }
@@ -113,6 +117,7 @@ describe('config loading and precedence', () => {
       })
 
       expect(resolved.branchFactor).toBe(3)
+      expect(resolved.leadFraming).toBe(true)
       expect(resolved.maxDepth).toBe(3)
       expect(resolved.maxAgents).toBe(20)
       expect(resolved.maxConcurrent).toBe(6)

@@ -1,6 +1,8 @@
 import { normalizeTextForSimilarity } from '@/mcp/diversity'
+import { isLeadCoordinatorAgent } from '@/orchestrator/prompts'
 import { countWakeEligibleUnreadMessages } from '@/orchestrator/router'
 import {
+  DEFAULT_LEAD_FRAMING_TURN_BUDGET,
   DEFAULT_STALL_IDLE_MS,
   DEFAULT_STALL_TURN_BUDGET,
   type CapKind,
@@ -56,6 +58,7 @@ export interface WatchdogSweepResult {
 
 interface AgentProgressTracker {
   turnsSinceProgress: number
+  totalTurns: number
   lastProgressMs: number
   lastActivityMs: number
   stallReported: boolean
@@ -81,6 +84,7 @@ export class SwarmWatchdog {
   private readonly store: SprawlStore
   private readonly runId: string
   private readonly defaultTurnBudget: number
+  private readonly leadFramingTurnBudget: number
   private readonly turnBudgetByDepth: Readonly<Record<number, number>>
   private readonly defaultIdleMs: number
   private readonly idleMsByDepth: Readonly<Record<number, number>>
@@ -99,6 +103,10 @@ export class SwarmWatchdog {
     this.defaultTurnBudget = Math.max(
       1,
       options.config?.defaultTurnBudget ?? DEFAULT_STALL_TURN_BUDGET,
+    )
+    this.leadFramingTurnBudget = Math.max(
+      1,
+      Math.floor(options.config?.leadFramingTurnBudget ?? DEFAULT_LEAD_FRAMING_TURN_BUDGET),
     )
     this.turnBudgetByDepth = options.config?.turnBudgetByDepth ?? {}
     this.defaultIdleMs = Math.max(1, options.config?.defaultIdleMs ?? DEFAULT_STALL_IDLE_MS)
@@ -130,6 +138,22 @@ export class SwarmWatchdog {
     }
   }
 
+  getLeadFramingTurnBudget(): number {
+    return this.leadFramingTurnBudget
+  }
+
+  hasStallReported(agentId: string): boolean {
+    return this.trackers.get(agentId)?.stallReported ?? false
+  }
+
+  isUnexpandedLeadCoordinator(agent: AgentRecord): boolean {
+    return isLeadCoordinatorAgent(agent) && this.store.getAgentChildren(agent.id).length === 0
+  }
+
+  hasOpenProposalForAgent(run: RunRecord, agentId: string): boolean {
+    return this.hasOpenProposal(run, agentId)
+  }
+
   getTurnBudgetForDepth(depth: number): number {
     const override = this.turnBudgetByDepth[depth]
     if (override !== undefined && Number.isFinite(override) && override >= 1) {
@@ -152,6 +176,7 @@ export class SwarmWatchdog {
       const now = this.nowMs()
       tracker = {
         turnsSinceProgress: 0,
+        totalTurns: 0,
         lastProgressMs: now,
         lastActivityMs: now,
         stallReported: false,
@@ -173,6 +198,7 @@ export class SwarmWatchdog {
   recordTurnCompleted(agentId: string): WatchdogStallDecision | null {
     const tracker = this.getOrCreateTracker(agentId)
     tracker.turnsSinceProgress += 1
+    tracker.totalTurns += 1
 
     const run = this.store.getRun(this.runId)
     const agent = this.store.getAgent(agentId)
@@ -180,6 +206,23 @@ export class SwarmWatchdog {
       return null
     }
     if (TERMINAL_AGENT_STATUSES.has(agent.status)) {
+      return null
+    }
+
+    if (this.isUnexpandedLeadCoordinator(agent)) {
+      const framingTurns = Math.max(tracker.totalTurns, agent.turnCount)
+      if (framingTurns >= this.leadFramingTurnBudget && !tracker.stallReported) {
+        if (this.hasOpenProposal(run, agent.id)) {
+          return null
+        }
+        tracker.stallReported = true
+        return this.resolveStallAction(
+          run,
+          agent,
+          'turn_budget_exceeded',
+          `Lead coordinator "${agent.id}" completed ${String(framingTurns)} framing turn(s) (budget ${String(this.leadFramingTurnBudget)}) without calling spawn_children or propose_solution.`,
+        )
+      }
       return null
     }
 
@@ -489,8 +532,9 @@ export class SwarmWatchdog {
     // 2. Otherwise (root agent or unparented cohort), auto-expand if caps & per-agent limit allow.
     const tracker = this.getOrCreateTracker(agent.id)
     const totalAgents = this.store.countAgents(run.id)
+    const remainingBudget = Math.max(0, run.maxAgents - totalAgents)
     const withinDepthCap = agent.depth + 1 <= run.maxDepth
-    const withinAgentCap = totalAgents + run.branchFactor <= run.maxAgents
+    const withinAgentCap = remainingBudget >= 1
     const withinExpansionLimit = tracker.autoExpansionCount < this.maxAutoExpansionsPerAgent
 
     if (withinDepthCap && withinAgentCap && withinExpansionLimit) {

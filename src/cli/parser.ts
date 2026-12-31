@@ -87,6 +87,8 @@ const NEGATIVE_NUMBER_RE = /^-(?:\d+(?:\.\d+)?|\.\d+)$/
 const RUN_ZERO_ARG_FLAGS = new Set([
   '-h',
   '--help',
+  '--lead',
+  '--no-lead',
   '--sandbox',
   '--no-sandbox',
   '--headless',
@@ -96,6 +98,7 @@ const RUN_ZERO_ARG_FLAGS = new Set([
 
 const RUN_NUMERIC_VALUE_FLAGS = new Set([
   '-n',
+  '--max-branch',
   '--branch-factor',
   '--max-depth',
   '--max-agents',
@@ -115,7 +118,8 @@ const RUN_STRING_VALUE_FLAGS = new Set([
 ])
 
 const RUN_OPTION_LINES: readonly string[] = [
-  `  -n, --branch-factor <N>      Cohort size per expansion (default: ${String(DEFAULT_RUN_CONFIG.branchFactor)})`,
+  `  -n, --max-branch, --branch-factor <N>  Max children per expansion, parent chooses 1..N (default: ${String(DEFAULT_RUN_CONFIG.branchFactor)})`,
+  '  --lead, --no-lead            Start with a0 Frame & Fan-Out root coordinator (default: on)',
   `  --max-depth <D>              Maximum tree depth, root is 0 (default: ${String(DEFAULT_RUN_CONFIG.maxDepth)})`,
   `  --max-agents <M>             Hard cap on total spawned agents (default: ${String(DEFAULT_RUN_CONFIG.maxAgents)})`,
   `  --max-concurrent <C>         Max concurrent active agent processes (default: ${String(DEFAULT_RUN_CONFIG.maxConcurrent)})`,
@@ -323,6 +327,7 @@ function parseRunOrResume(
   let afterDoubleDash = false
 
   let branchFactor: number | undefined
+  let leadFraming: boolean | undefined
   let maxDepth: number | undefined
   let maxAgents: number | undefined
   let maxConcurrent: number | undefined
@@ -370,12 +375,23 @@ function parseRunOrResume(
         return { kind: 'help', command }
 
       case '-n':
+      case '--max-branch':
       case '--branch-factor': {
         const read = readRequiredValue(args, i, flag, inlineValue, command, true)
         branchFactor = parseStrictInteger(read.value, flag, 1, command)
         i = read.nextIndex
         break
       }
+
+      case '--lead':
+        rejectInlineValue(flag, inlineValue, command)
+        leadFraming = true
+        break
+
+      case '--no-lead':
+        rejectInlineValue(flag, inlineValue, command)
+        leadFraming = false
+        break
 
       case '--max-depth': {
         const read = readRequiredValue(args, i, flag, inlineValue, command, true)
@@ -562,6 +578,7 @@ function parseRunOrResume(
 
   const overrides: CliConfigOverrides = {
     ...(branchFactor !== undefined ? { branchFactor } : {}),
+    ...(leadFraming !== undefined ? { leadFraming } : {}),
     ...(maxDepth !== undefined ? { maxDepth } : {}),
     ...(maxAgents !== undefined ? { maxAgents } : {}),
     ...(maxConcurrent !== undefined ? { maxConcurrent } : {}),

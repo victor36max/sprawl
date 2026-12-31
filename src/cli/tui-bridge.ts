@@ -254,7 +254,7 @@ export class TuiOrchestratorBridge {
             }
             if (updated !== undefined && patch.maxAgents !== undefined) {
               const workerCount = this.store.countAgents(updated.id, { role: 'worker' })
-              if (workerCount + updated.branchFactor <= updated.maxAgents) {
+              if (workerCount < updated.maxAgents) {
                 this.capsReached = false
               }
             }
@@ -274,6 +274,7 @@ export class TuiOrchestratorBridge {
             ...(this.config !== undefined
               ? {
                   branchFactor: this.config.branchFactor,
+                  leadFraming: this.config.leadFraming,
                   maxDepth: this.config.maxDepth,
                   workspaceMode: this.config.workspaceMode,
                   sandbox: this.config.sandbox,
@@ -397,15 +398,22 @@ export class TuiOrchestratorBridge {
         this.stalledAgents.delete(event.parentId)
         break
 
-      case 'watchdog_stall_detected':
+      case 'watchdog_stall_detected': {
+        const stalledRun = this.store.getRun(event.runId)
+        const remainingBudget =
+          stalledRun !== null
+            ? Math.max(0, stalledRun.maxAgents - this.store.countAgents(stalledRun.id))
+            : 0
+        const spawnCount =
+          event.action === 'auto_expand' && stalledRun !== null
+            ? Math.max(1, Math.min(stalledRun.branchFactor, Math.max(1, remainingBudget)))
+            : 0
         this.stalledAgents.set(event.agentId, {
           reason: event.reason,
-          spawnCount:
-            event.action === 'auto_expand'
-              ? (this.store.getRun(event.runId)?.branchFactor ?? 3)
-              : 0,
+          spawnCount,
         })
         break
+      }
 
       case 'score_improved': {
         const deltaLabel = formatScoreDelta(event.score, event.previousBestScore, event.direction)
@@ -678,7 +686,7 @@ export class TuiOrchestratorBridge {
       maxDepth: run.maxDepth,
       ...(stopDelta !== undefined ? { stopDelta } : {}),
       elapsedLabel: formatElapsedLabel(elapsedMs),
-      capsReached: this.capsReached || totalWorkers + run.branchFactor > run.maxAgents,
+      capsReached: this.capsReached || totalWorkers >= run.maxAgents,
       agents: agentViews,
       channelMessages,
       findings,

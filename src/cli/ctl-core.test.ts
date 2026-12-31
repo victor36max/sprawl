@@ -127,4 +127,72 @@ describe('ctl-core', () => {
     // Both spawned children must avoid unhealthy `pi` and prefer healthy `agy`
     expect(children.map((c) => c.profileName)).toEqual(['agy', 'agy'])
   })
+
+  it('allocates a1..aK on #root when a0 runs sprawl-ctl spawn-children with dynamic fan-out', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'sprawl-ctl-a0-'))
+    tempDirs.push(dir)
+    const dbPath = join(dir, 'state.db')
+
+    const store = SprawlStore.open(dbPath)
+    openStores.push(store)
+
+    const { run, channels } = store.createRun({
+      id: 'ctl-a0-run',
+      prompt: 'Dynamic fan-out from a0 via sprawl-ctl',
+      mode: 'non-repo',
+      rootPath: dir,
+      branchFactor: 4,
+      maxDepth: 2,
+      maxAgents: 8,
+      maxConcurrent: 4,
+      config: {
+        pool: {
+          profiles: [
+            { name: 'agy', harness: 'agy' },
+            { name: 'pi', harness: 'pi' },
+          ],
+        },
+      },
+    })
+
+    store.createAgent({
+      id: 'a0',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Frame the problem space and fan out bespoke specialist hypotheses',
+      angle: 'Root framing coordinator',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'running',
+      workspacePath: join(dir, 'a0'),
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    const childrenJson = JSON.stringify([
+      {
+        hypothesis: 'Empirical telemetry audit of lock wait histograms',
+        angle: 'Production flamegraph profiling',
+      },
+      {
+        hypothesis: 'Redesign state transitions with immutable snapshot swap',
+        angle: 'Copy-on-write lock-free reads',
+      },
+    ])
+
+    const res = await runCtl(['spawn-children', '--children', childrenJson, '--json'], {
+      env: {
+        SPRAWL_DB_PATH: dbPath,
+        SPRAWL_RUN_ID: run.id,
+        SPRAWL_AGENT_ID: 'a0',
+      },
+    })
+
+    expect(res.exitCode).toBe(0)
+    const children = store.getAgentChildren('a0')
+    expect(children.map((c) => c.id)).toEqual(['a1', 'a2'])
+    expect(children.every((c) => c.depth === 1)).toBe(true)
+    expect(children.every((c) => c.scopedChannelId === channels.rootScoped.id)).toBe(true)
+    expect(store.getChannel(channels.rootScoped.id)?.ownerAgentId).toBe('a0')
+    expect(formatCtlHelp()).toContain('1..maxBranch')
+  })
 })

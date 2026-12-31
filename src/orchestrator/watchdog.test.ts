@@ -130,8 +130,29 @@ describe('SwarmWatchdog', () => {
     expect(cleanStall?.action).toBe('wake_parent')
     expect(cleanStall?.parentAgentId).toBe(parent.id)
 
-    // Idle sweep when child becomes terminal and parent has caps exhausted (total=2, +2 > maxAgents=3)
+    // Idle sweep when child becomes terminal and remainingBudget=1 (< branchFactor=2) still allows auto_expand
     store.transitionAgentStatus(child.id, 'completed')
+    now += 2_000
+    const partialBudgetSweep = wd.sweep()
+    expect(partialBudgetSweep.capViolation).toBeNull()
+    expect(partialBudgetSweep.stalls).toHaveLength(1)
+    expect(partialBudgetSweep.stalls[0]?.agent.id).toBe(parent.id)
+    expect(partialBudgetSweep.stalls[0]?.action).toBe('auto_expand')
+
+    // When remainingBudget is 0 (totalAgents === maxAgents), parent is marked exhausted
+    store.createAgent({
+      id: 'a2',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Second root',
+      angle: 'Second angle',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'completed',
+      workspacePath: '/tmp/a2',
+      scopedChannelId: channels.rootScoped.id,
+    })
+    wd.recordProgress(parent.id)
     now += 2_000
     const sweep = wd.sweep()
     expect(sweep.capViolation).toBeNull()
@@ -962,5 +983,75 @@ describe('SwarmWatchdog', () => {
     const postRejectSleepStall = wd.sweep()
     expect(postRejectSleepStall.stalls.map((s) => s.agent.id)).toEqual([worker2.id])
     expect(postRejectSleepStall.stalls[0]?.reason).toBe('time_budget_exceeded')
+  })
+
+  it('enforces a0 framing turn budget guardrail until children are spawned, while respecting open proposals', () => {
+    const store = createTestStore()
+    const { run, channels } = store.createRun({
+      id: 'run-wd-a0-guardrail',
+      prompt: 'Frame and fan out',
+      mode: 'non-repo',
+      rootPath: '/tmp/wd-a0',
+      branchFactor: 4,
+      maxDepth: 2,
+      maxAgents: 6,
+      maxConcurrent: 4,
+    })
+
+    const lead = store.createAgent({
+      id: 'a0',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Frame the problem space and fan out bespoke specialist hypotheses',
+      angle: 'Root framing coordinator',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'running',
+      workspacePath: '/tmp/a0',
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    const wd = new SwarmWatchdog({
+      store,
+      runId: run.id,
+      startedAtMs: 1_000,
+      nowMs: () => 1_000,
+      config: {
+        defaultTurnBudget: 8,
+        leadFramingTurnBudget: 2,
+      },
+    })
+
+    wd.registerAgent(lead.id)
+    expect(wd.isUnexpandedLeadCoordinator(lead)).toBe(true)
+
+    // Turn 1 without spawning: still within framing budget (even if a0 posts a finding)
+    expect(wd.recordTurnCompleted(lead.id)).toBeNull()
+    wd.recordFindingPosted(lead.id, 'Initial workspace observation')
+
+    // Turn 2 without spawning or proposing -> triggers watchdog auto_expand guardrail
+    const stall = wd.recordTurnCompleted(lead.id)
+    expect(stall).not.toBeNull()
+    expect(stall?.reason).toBe('turn_budget_exceeded')
+    expect(stall?.action).toBe('auto_expand')
+
+    // Once a0 spawns a child, it is no longer an unexpanded lead coordinator and uses normal turn budget
+    store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      parentId: lead.id,
+      depth: 1,
+      hypothesis: 'First bespoke track',
+      angle: 'Specialized angle',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'completed',
+      workspacePath: '/tmp/a1',
+      scopedChannelId: channels.rootScoped.id,
+    })
+    wd.recordProgress(lead.id)
+    expect(wd.isUnexpandedLeadCoordinator(lead)).toBe(false)
+    expect(wd.recordTurnCompleted(lead.id)).toBeNull()
+    expect(wd.recordTurnCompleted(lead.id)).toBeNull()
   })
 })

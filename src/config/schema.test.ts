@@ -28,6 +28,7 @@ describe('config schema validation', () => {
           },
         },
         branchFactor: 4,
+        leadFraming: false,
         maxDepth: 2,
         maxAgents: 12,
         maxConcurrent: 4,
@@ -48,8 +49,10 @@ describe('config schema validation', () => {
     expect(parsed.defaultPool).toEqual(['agy-high', 'pi-default'])
     expect(parsed.profiles?.['pi-default']?.thinking).toBe('high')
     expect(parsed.workspaceMode).toBe('shared')
+    expect(parsed.leadFraming).toBe(false)
     expect(DEFAULT_RUN_CONFIG).toEqual({
       branchFactor: 3,
+      leadFraming: true,
       maxDepth: 3,
       maxAgents: 20,
       maxConcurrent: 6,

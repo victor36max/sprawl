@@ -29,6 +29,7 @@ import {
   listChannelMessages,
   postMessage,
   readMessages,
+  setChannelOwner,
 } from '@/store/channel-message-repo'
 import {
   getDatabasePragmas,
@@ -255,6 +256,10 @@ export class SprawlStore implements Disposable {
 
   createScopedChannelForParent(runId: string, parentAgentId: string, name?: string): ChannelRecord {
     return createScopedChannelForParent(this.db, runId, parentAgentId, name, this.clock)
+  }
+
+  setChannelOwner(channelId: string, ownerAgentId: string | null): ChannelRecord {
+    return setChannelOwner(this.db, channelId, ownerAgentId)
   }
 
   getChannel(channelId: string): ChannelRecord | null {

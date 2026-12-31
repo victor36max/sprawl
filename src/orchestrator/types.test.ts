@@ -18,6 +18,7 @@ function makeDummyDriver(kind: HarnessKind): CliDriver {
 
 const TEST_CONFIG: ResolvedRunConfig = {
   branchFactor: 2,
+  leadFraming: true,
   maxDepth: 2,
   maxAgents: 10,
   maxConcurrent: 4,

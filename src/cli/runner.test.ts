@@ -84,6 +84,7 @@ describe('CLI runner helpers', () => {
 
     const baseConfig: ResolvedRunConfig = {
       branchFactor: 3,
+      leadFraming: true,
       maxDepth: 3,
       maxAgents: 20,
       maxConcurrent: 6,
@@ -1126,6 +1127,7 @@ await new Promise((resolve) => setTimeout(resolve, 15_000))
           'Optimize algorithm.js to >= 95',
           '-n',
           '1',
+          '--no-lead',
           '--max-depth',
           '1',
           '--verify',
@@ -1434,6 +1436,7 @@ console.log('shared-mode worker finished')
         'Analyze unborn repo in shared mode',
         '-n',
         '1',
+        '--no-lead',
         '--workspace-mode',
         'shared',
         '--verify',
@@ -1530,6 +1533,7 @@ console.log('shared-mode worker finished')
         },
         {
           branchFactor: 2,
+          leadFraming: true,
           maxDepth: 2,
           maxAgents: 8,
           maxConcurrent: 2,

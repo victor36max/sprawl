@@ -93,17 +93,62 @@ describe('diversity contract validator', () => {
     ).toBe(4)
   })
 
-  it('enforces exact children.length === branch_factor', () => {
-    const tooFew = validateSpawnDiversity({
+  it('allows parent-determined dynamic fan-out (1..maxBranch) and rejects 0 or > maxBranch', () => {
+    const oneChild = validateSpawnDiversity({
+      run: baseRun,
+      parent: baseParent,
+      totalAgentsInRun: 3,
+      children: diverseChildren.slice(0, 1),
+    })
+    expect(oneChild).toEqual({
+      ok: true,
+      remainingBudgetAfterSpawn: 6,
+    })
+
+    const twoChildren = validateSpawnDiversity({
       run: baseRun,
       parent: baseParent,
       totalAgentsInRun: 3,
       children: diverseChildren.slice(0, 2),
     })
-    expect(tooFew.ok).toBe(false)
-    if (!tooFew.ok) {
-      expect(tooFew.code).toBe('BRANCH_FACTOR_MISMATCH')
-      expect(tooFew.message).toContain('exactly 3 children')
+    expect(twoChildren).toEqual({
+      ok: true,
+      remainingBudgetAfterSpawn: 5,
+    })
+
+    const zeroChildren = validateSpawnDiversity({
+      run: baseRun,
+      parent: baseParent,
+      totalAgentsInRun: 3,
+      children: [],
+    })
+    expect(zeroChildren.ok).toBe(false)
+    if (!zeroChildren.ok) {
+      expect(zeroChildren.code).toBe('BRANCH_FACTOR_MISMATCH')
+      expect(zeroChildren.maxBranch).toBe(3)
+      expect(zeroChildren.remainingBudget).toBe(7)
+      expect(zeroChildren.message).toContain('maxBranch: 3')
+      expect(zeroChildren.message).toContain('remainingBudget: 7')
+    }
+
+    const tooMany = validateSpawnDiversity({
+      run: baseRun,
+      parent: baseParent,
+      totalAgentsInRun: 3,
+      children: [
+        ...diverseChildren,
+        {
+          hypothesis: 'Stream tokens with coroutine ring buffer',
+          angle: 'Asynchronous producer-consumer pipeline',
+        },
+      ],
+    })
+    expect(tooMany.ok).toBe(false)
+    if (!tooMany.ok) {
+      expect(tooMany.code).toBe('BRANCH_FACTOR_MISMATCH')
+      expect(tooMany.maxBranch).toBe(3)
+      expect(tooMany.remainingBudget).toBe(7)
+      expect(tooMany.message).toContain('at most 3 children')
     }
   })
 
@@ -121,7 +166,7 @@ describe('diversity contract validator', () => {
     }
   })
 
-  it('enforces total_agents + N <= max_agents and returns remaining budget', () => {
+  it('enforces total_agents + children.length <= max_agents, reports maxBranch & remainingBudget, and succeeds when spawning within remainingBudget < maxBranch', () => {
     const result = validateSpawnDiversity({
       run: { ...baseRun, maxAgents: 5 },
       parent: baseParent,
@@ -131,9 +176,23 @@ describe('diversity contract validator', () => {
     expect(result.ok).toBe(false)
     if (!result.ok) {
       expect(result.code).toBe('MAX_AGENTS_EXCEEDED')
+      expect(result.maxBranch).toBe(3)
       expect(result.remainingBudget).toBe(2)
-      expect(result.message).toContain('Remaining agent budget: 2')
+      expect(result.message).toContain('maxBranch: 3')
+      expect(result.message).toContain('remainingBudget: 2')
     }
+
+    // Spawning remainingBudget (2 < maxBranch 3) succeeds cleanly
+    const fitsBudget = validateSpawnDiversity({
+      run: { ...baseRun, maxAgents: 5 },
+      parent: baseParent,
+      totalAgentsInRun: 3,
+      children: diverseChildren.slice(0, 2),
+    })
+    expect(fitsBudget).toEqual({
+      ok: true,
+      remainingBudgetAfterSpawn: 0,
+    })
 
     expect(() =>
       assertSpawnDiversity({

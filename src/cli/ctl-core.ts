@@ -70,7 +70,7 @@ export function formatCtlHelp(): string {
     'Usage:',
     '  sprawl-ctl post-message --channel <scoped|children|findings|dead-ends|global> --body "<text>" [--metadata \'<json>\'] [--json]',
     '  sprawl-ctl read-messages [--channel <name>] [--unread-only | --all] [--limit <N>] [--json]',
-    "  sprawl-ctl spawn-children --children '<json-array>' [--json]",
+    "  sprawl-ctl spawn-children --children '<json-array>' [--json]  (choose 1..maxBranch distinct children)",
     '  sprawl-ctl prune-branch --child <agent-id> --reason "<text>" [--json]',
     '  sprawl-ctl propose-solution --summary "<text>" [--artifacts <paths...>] [--json]',
     '',
@@ -326,8 +326,9 @@ function formatErrorResult(error: unknown, asJson: boolean): CtlResult {
 
 function allocateHierarchicalChildId(store: SprawlStore, parentId: string, index: number): string {
   let seq = index + 1
+  const isLeadRoot = parentId === 'a0'
   for (;;) {
-    const candidate = `${parentId}.${String(seq)}`
+    const candidate = isLeadRoot ? `a${String(seq)}` : `${parentId}.${String(seq)}`
     if (candidate.length <= 100 && store.getAgent(candidate) === null) {
       return candidate
     }

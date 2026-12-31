@@ -23,6 +23,7 @@ export type LauncherVerifyMode = 'none' | 'pass-fail' | 'numeric'
 export interface LauncherDraftConfig {
   readonly prompt: string
   readonly branchFactor: number
+  readonly leadFraming: boolean
   readonly maxDepth: number
   readonly maxAgents: number
   readonly maxConcurrent: number
@@ -186,6 +187,7 @@ export function createLauncherDraft(source: LauncherConfigDraft): LauncherDraftC
   return {
     prompt: '',
     branchFactor: merged.branchFactor,
+    leadFraming: merged.leadFraming,
     maxDepth: merged.maxDepth,
     maxAgents: merged.maxAgents,
     maxConcurrent: merged.maxConcurrent,
@@ -235,6 +237,7 @@ export function buildConfigFileFromDraft(draft: LauncherDraftConfig): ConfigFile
 
   const config: ConfigFile = {
     branchFactor: draft.branchFactor,
+    leadFraming: draft.leadFraming,
     maxDepth: draft.maxDepth,
     maxAgents: draft.maxAgents,
     maxConcurrent: draft.maxConcurrent,
@@ -277,7 +280,7 @@ export function validateLauncherDraft(
     errors.push('Problem prompt is required before launching a run.')
   }
   if (!Number.isInteger(draft.branchFactor) || draft.branchFactor < 1) {
-    errors.push('Branch factor (-n) must be an integer >= 1.')
+    errors.push('Max branch (-n) must be an integer >= 1.')
   }
   if (!Number.isInteger(draft.maxDepth) || draft.maxDepth < 0) {
     errors.push('Max depth must be an integer >= 0.')
@@ -334,6 +337,7 @@ export function validateLauncherDraft(
 
   const overrides: CliConfigOverrides = {
     branchFactor: draft.branchFactor,
+    leadFraming: draft.leadFraming,
     maxDepth: draft.maxDepth,
     maxAgents: draft.maxAgents,
     maxConcurrent: draft.maxConcurrent,
