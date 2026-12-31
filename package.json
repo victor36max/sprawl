@@ -1,6 +1,6 @@
 {
   "name": "sprawl",
-  "version": "0.10.1",
+  "version": "0.10.2",
   "description": "Token-insensitive CLI metaharness orchestrating diverse external coding-agent CLIs over scoped and global message boards",
   "keywords": [
     "agents",
