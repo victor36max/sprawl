@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
+  completeBranchInputSchema,
   LOGICAL_CHANNEL_NAMES,
   MCP_TOOL_NAMES,
   McpToolError,
@@ -12,12 +13,13 @@ import {
 } from '@/mcp/types'
 
 describe('mcp types and input schemas', () => {
-  it('defines the 5 canonical MCP tool names and logical channel names', () => {
+  it('defines the 6 canonical MCP tool names and logical channel names', () => {
     expect(MCP_TOOL_NAMES).toEqual([
       'post_message',
       'read_messages',
       'spawn_children',
       'prune_branch',
+      'complete_branch',
       'propose_solution',
     ])
     expect(LOGICAL_CHANNEL_NAMES).toEqual(['scoped', 'children', 'findings', 'dead-ends', 'global'])
@@ -56,6 +58,16 @@ describe('mcp types and input schemas', () => {
     expect(pruneBranchInputSchema.safeParse({ child_agent_id: '', reason: 'x' }).success).toBe(
       false,
     )
+
+    expect(completeBranchInputSchema.safeParse({}).success).toBe(true)
+    expect(
+      completeBranchInputSchema.safeParse({
+        child_agent_id: 'a1',
+        summary: 'Verified findings posted to #findings',
+      }).success,
+    ).toBe(true)
+    expect(completeBranchInputSchema.safeParse({ child_agent_id: '   ' }).success).toBe(false)
+    expect(completeBranchInputSchema.safeParse({ summary: '' }).success).toBe(false)
 
     expect(
       proposeSolutionInputSchema.safeParse({

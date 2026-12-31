@@ -556,6 +556,8 @@ export class SwarmOrchestrator {
       scheduleAgentLaunch: (agentId, options) => this.scheduleAgentLaunch(agentId, options),
       terminateAndCleanupPrunedAgents: (agentIds, reason) =>
         this.terminateAndCleanupPrunedAgents(agentIds, reason),
+      stopCompletedAgents: (agentIds, reason) => this.stopCompletedAgents(agentIds, reason),
+      clearCompletedAgentState: (agentId, reason) => this.clearCompletedAgentState(agentId, reason),
       reconcileOutOfProcessEvents: () => this.reconcileOutOfProcessEvents(),
       checkAndHandleRunCaps: () => this.checkAndHandleRunCaps(),
       handleWatchdogStall: (decision) => this.handleWatchdogStall(decision),
@@ -798,7 +800,12 @@ export class SwarmOrchestrator {
       onRequestQuiescenceCheck: () => this.requestQuiescenceCheck(),
       scheduleLaunch: (agentId, resumed) =>
         this.scheduleAgentLaunch(agentId, { resumed, priority: 0 }),
+      scheduleWake: (agentId, reason, priority) =>
+        this.scheduleAgentWake(agentId, reason, priority),
+      notifiedAllChildrenDoneParents: this.notifiedAllChildrenDoneParents,
       terminatePruned: (agentIds, reason) => this.terminateAndCleanupPrunedAgents(agentIds, reason),
+      stopCompleted: (agentIds, reason) => this.stopCompletedAgents(agentIds, reason),
+      onCompletedSelfAgent: (agentId, reason) => this.clearCompletedAgentState(agentId, reason),
     })
   }
 
@@ -847,6 +854,7 @@ export class SwarmOrchestrator {
       if (!this.runActive || this.finished || !this.store.isOpen) {
         return
       }
+      this.runner.reconcileCompletedLiveSessions()
       const sweep = this.watchdog.sweep()
       if (sweep.capViolation !== null) {
         this.emitCapReached(sweep.capViolation.cap, sweep.capViolation.detail)
@@ -1049,6 +1057,28 @@ export class SwarmOrchestrator {
       reason,
       stopAgent: (id) => this.runner.stopAgent(id, 'SIGTERM'),
     })
+  }
+
+  private clearCompletedAgentState(
+    agentId: string,
+    reason: string,
+    options: { readonly scheduleTeardown?: boolean } = {},
+  ): void {
+    this.semaphore.cancelQueued(agentId, reason)
+    this.scheduledAgents.delete(agentId)
+    this.pendingWakeAgents.delete(agentId)
+    this.router.clearAgent(agentId)
+    if (options.scheduleTeardown !== false) {
+      this.runner.scheduleCompletedSessionTeardown(agentId)
+    }
+  }
+
+  private async stopCompletedAgents(agentIds: readonly string[], reason: string): Promise<void> {
+    for (const id of agentIds) {
+      this.clearCompletedAgentState(id, reason, { scheduleTeardown: false })
+    }
+    // Intentionally preserve workspaces and #findings for synthesis (unlike prune_branch).
+    await Promise.allSettled(agentIds.map((id) => this.runner.stopAgent(id, 'SIGTERM')))
   }
 
   private markStoreEventHandled(

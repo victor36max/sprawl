@@ -194,5 +194,128 @@ describe('ctl-core', () => {
     expect(children.every((c) => c.scopedChannelId === channels.rootScoped.id)).toBe(true)
     expect(store.getChannel(channels.rootScoped.id)?.ownerAgentId).toBe('a0')
     expect(formatCtlHelp()).toContain('1..maxBranch')
+    expect(formatCtlHelp()).toContain('complete-branch')
+  })
+
+  it('supports sprawl-ctl complete-branch for child self-completion and parent retirement without posting to #dead-ends', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'sprawl-ctl-complete-'))
+    tempDirs.push(dir)
+    const dbPath = join(dir, 'state.db')
+
+    const store = SprawlStore.open(dbPath)
+    openStores.push(store)
+
+    const { run, channels } = store.createRun({
+      id: 'ctl-complete-run',
+      prompt: 'Complete specialist branches via sprawl-ctl',
+      mode: 'non-repo',
+      rootPath: dir,
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 6,
+      maxConcurrent: 3,
+    })
+
+    store.createAgent({
+      id: 'a0',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Root lead',
+      angle: 'Coord',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'running',
+      workspacePath: join(dir, 'a0'),
+      scopedChannelId: channels.rootScoped.id,
+    })
+    store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      parentId: 'a0',
+      depth: 1,
+      hypothesis: 'Track 1',
+      angle: 'Angle 1',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'running',
+      workspacePath: join(dir, 'a1'),
+      scopedChannelId: channels.rootScoped.id,
+    })
+    store.createAgent({
+      id: 'a2',
+      runId: run.id,
+      parentId: 'a0',
+      depth: 1,
+      hypothesis: 'Track 2',
+      angle: 'Angle 2',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'sleeping',
+      workspacePath: join(dir, 'a2'),
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    // Child a1 self-completes via sprawl-ctl complete-branch
+    const selfRes = await runCtl(
+      ['complete-branch', '--summary', 'Verified findings posted', '--json'],
+      {
+        env: {
+          SPRAWL_DB_PATH: dbPath,
+          SPRAWL_RUN_ID: run.id,
+          SPRAWL_AGENT_ID: 'a1',
+        },
+      },
+    )
+    expect(selfRes.exitCode).toBe(0)
+    expect(JSON.parse(selfRes.stdout)).toMatchObject({
+      ok: true,
+      targetAgentId: 'a1',
+      alreadyCompleted: false,
+      summary: 'Verified findings posted',
+    })
+    expect(store.getAgent('a1')?.status).toBe('completed')
+
+    // Parent a0 completes sleeping child a2 cleanly
+    const parentRes = await runCtl(
+      ['complete-branch', '--child', 'a2', '--summary', 'Integrated'],
+      {
+        env: {
+          SPRAWL_DB_PATH: dbPath,
+          SPRAWL_RUN_ID: run.id,
+          SPRAWL_AGENT_ID: 'a0',
+        },
+      },
+    )
+    expect(parentRes.exitCode).toBe(0)
+    expect(parentRes.stdout).toContain('Completed a2')
+    expect(store.getAgent('a2')?.status).toBe('completed')
+
+    // Idempotent second call succeeds cleanly
+    const idemRes = await runCtl(['complete-branch', '--child', 'a2'], {
+      env: {
+        SPRAWL_DB_PATH: dbPath,
+        SPRAWL_RUN_ID: run.id,
+        SPRAWL_AGENT_ID: 'a0',
+      },
+    })
+    expect(idemRes.exitCode).toBe(0)
+    expect(idemRes.stdout).toContain('already completed')
+
+    // Root a0 cannot self-complete
+    const rootErr = await runCtl(['complete-branch', '--json'], {
+      env: {
+        SPRAWL_DB_PATH: dbPath,
+        SPRAWL_RUN_ID: run.id,
+        SPRAWL_AGENT_ID: 'a0',
+      },
+    })
+    expect(rootErr.exitCode).toBe(1)
+    expect(JSON.parse(rootErr.stderr)).toMatchObject({
+      ok: false,
+      error: { code: 'INVALID_INPUT' },
+    })
+
+    // Zero #dead-ends entries created
+    expect(store.listChannelMessages(run.id, channels.deadEnds.id)).toEqual([])
   })
 })

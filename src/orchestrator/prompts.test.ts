@@ -425,6 +425,7 @@ describe('orchestrator/prompts', () => {
     })
     expect(openEndedLeadSys).toContain('Final Synthesis Ownership')
     expect(openEndedLeadSys).toContain('Synthesis Readiness')
+    expect(openEndedLeadSys).toContain('complete_branch')
 
     const specialistChild: AgentRecord = {
       ...SAMPLE_AGENT,
@@ -440,6 +441,7 @@ describe('orchestrator/prompts', () => {
     })
     expect(specialistSys).toContain("Reserved for root lead `a0`'s final synthesis")
     expect(specialistSys).toContain('routed to `#findings` as a branch deliverable')
+    expect(specialistSys).toContain('complete_branch')
 
     const specialistInit = buildWorkerInitialPrompt({
       run: openEndedLeadRun,
@@ -449,6 +451,7 @@ describe('orchestrator/prompts', () => {
       deadEnds: [],
       resumed: false,
     })
+    expect(specialistInit).toContain('complete_branch')
     expect(specialistInit).toContain('Root lead `a0` owns final synthesis')
 
     const deliverableWithActive = formatChildDeliverableForLeadPrompt({

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
+  completeAgentSubtree,
   countAgentsByRun,
   createAgent,
   getAgent,
@@ -375,6 +376,92 @@ describe('agent repository: lifecycle, tree queries, pruning, and crash recovery
       expect(listEvents(db, run.id, { kind: 'orphaned_agents_reset' })).toHaveLength(1)
 
       expect(() => resetOrphanedRunningAgents(db, 'missing-run')).toThrow(StoreNotFoundError)
+    } finally {
+      db.close()
+    }
+  })
+
+  it('completes a branch subtree cleanly while preserving already-terminal descendants and idempotency', () => {
+    const { db, clock, run, channels } = setupRun()
+    try {
+      const a0 = createAgent(
+        db,
+        {
+          id: 'a0',
+          runId: run.id,
+          depth: 0,
+          hypothesis: 'Lead',
+          angle: 'Coord',
+          profileName: 'agy',
+          harness: 'agy',
+          status: 'running',
+          workspacePath: '/wt/a0',
+          scopedChannelId: channels.rootScoped.id,
+        },
+        clock,
+      )
+      const a1 = createAgent(
+        db,
+        {
+          id: 'a1',
+          runId: run.id,
+          parentId: a0.id,
+          depth: 1,
+          hypothesis: 'Track 1',
+          angle: 'Angle 1',
+          profileName: 'pi',
+          harness: 'pi',
+          status: 'sleeping',
+          workspacePath: '/wt/a1',
+          scopedChannelId: channels.rootScoped.id,
+        },
+        clock,
+      )
+      const a1Child = createAgent(
+        db,
+        {
+          id: 'a1.1',
+          runId: run.id,
+          parentId: a1.id,
+          depth: 2,
+          hypothesis: 'Subtrack 1.1',
+          angle: 'Angle 1.1',
+          profileName: 'pi',
+          harness: 'pi',
+          status: 'queued',
+          workspacePath: '/wt/a1.1',
+          scopedChannelId: channels.rootScoped.id,
+        },
+        clock,
+      )
+      const a1Pruned = createAgent(
+        db,
+        {
+          id: 'a1.2',
+          runId: run.id,
+          parentId: a1.id,
+          depth: 2,
+          hypothesis: 'Pruned subtrack 1.2',
+          angle: 'Angle 1.2',
+          profileName: 'pi',
+          harness: 'pi',
+          status: 'pruned',
+          workspacePath: '/wt/a1.2',
+          scopedChannelId: channels.rootScoped.id,
+        },
+        clock,
+      )
+
+      const completed = completeAgentSubtree(db, a1.id, clock)
+      expect(completed.map((a) => a.id)).toEqual([a1.id, a1Child.id])
+      expect(getAgent(db, a1.id)?.status).toBe('completed')
+      expect(getAgent(db, a1Child.id)?.status).toBe('completed')
+      expect(getAgent(db, a1Pruned.id)?.status).toBe('pruned')
+      expect(getAgent(db, a0.id)?.status).toBe('running')
+
+      // Idempotent second call returns empty array
+      expect(completeAgentSubtree(db, a1.id, clock)).toEqual([])
+      expect(() => completeAgentSubtree(db, 'missing-agent', clock)).toThrow(StoreNotFoundError)
     } finally {
       db.close()
     }

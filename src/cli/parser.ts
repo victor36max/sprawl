@@ -1107,7 +1107,7 @@ export function formatCommandHelp(
       header,
       '',
       'Usage:',
-      `  ${cliName} ctl <post-message|read-messages|spawn-children|prune-branch|propose-solution> [options]`,
+      `  ${cliName} ctl <post-message|read-messages|spawn-children|prune-branch|complete-branch|propose-solution> [options]`,
       '',
       'Run "sprawl ctl --help" for full coordination CLI fallback usage.',
     ].join('\n')

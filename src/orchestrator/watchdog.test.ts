@@ -1122,4 +1122,449 @@ describe('SwarmWatchdog', () => {
     expect(postNudgeCleanStall?.reason).toBe('clean_exit_unresolved')
     expect(postNudgeCleanStall?.action).toBe('auto_expand')
   })
+
+  it('exempts delivered sleeping lead-framing children while a0 runs or evaluates with Critic, while preserving genuine stall and deadlock detection', () => {
+    const store = createTestStore()
+    const { run, channels } = store.createRun({
+      id: 'run-wd-fidgetry-exemption',
+      prompt: 'Reproduce fidgetry leadFraming 5-child synthesis',
+      mode: 'non-repo',
+      rootPath: '/tmp/wd-fidgetry',
+      branchFactor: 5,
+      maxDepth: 2,
+      maxAgents: 12,
+      maxConcurrent: 6,
+      config: { leadFraming: true },
+    })
+
+    const lead = store.createAgent({
+      id: 'a0',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Frame problem and synthesize',
+      angle: 'Root lead coordinator',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'running',
+      workspacePath: '/tmp/a0',
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    const childIds = ['a1', 'a2', 'a3', 'a4', 'a5'] as const
+    for (const id of childIds) {
+      store.createAgent({
+        id,
+        runId: run.id,
+        parentId: lead.id,
+        depth: 1,
+        hypothesis: `Specialist track ${id}`,
+        angle: `Angle ${id}`,
+        profileName: 'pi',
+        harness: 'pi',
+        status: 'sleeping',
+        workspacePath: `/tmp/${id}`,
+        scopedChannelId: channels.rootScoped.id,
+      })
+    }
+
+    // Extra child a6 that delivers NOTHING (0 #findings, no routed deliverable)
+    const silentChild = store.createAgent({
+      id: 'a6',
+      runId: run.id,
+      parentId: lead.id,
+      depth: 1,
+      hypothesis: 'Silent track a6',
+      angle: 'Angle a6',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'sleeping',
+      workspacePath: '/tmp/a6',
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    // a1..a4 post substantive findings to #findings; a5 has a child proposal routed to a0
+    for (const id of ['a1', 'a2', 'a3', 'a4'] as const) {
+      store.postChannelMessage({
+        runId: run.id,
+        channelId: channels.findings.id,
+        senderAgentId: id,
+        senderLabel: `${id} (pi)`,
+        body: `Verified findings from ${id}: measured exact tolerances.`,
+        markReadForSender: true,
+      })
+    }
+    const routedProp = store.createProposal({
+      runId: run.id,
+      agentId: 'a5',
+      summary: 'Specialist track a5 deliverable',
+    })
+    store.appendEvent({
+      runId: run.id,
+      agentId: 'a5',
+      kind: 'child_proposal_routed_to_lead',
+      payload: {
+        proposalId: routedProp.id,
+        agentId: 'a5',
+        leadAgentId: lead.id,
+      },
+    })
+
+    let now = 10_000
+    const wd = new SwarmWatchdog({
+      store,
+      runId: run.id,
+      startedAtMs: now,
+      nowMs: () => now,
+      config: { defaultIdleMs: 180_000 },
+    })
+    wd.registerAgent(lead.id)
+    for (const id of [...childIds, silentChild.id]) {
+      wd.registerAgent(id)
+    }
+
+    // Advance silentChild's watermark so it has zero unread messages when testing clean-exit stall
+    store.readMessages({ agentId: silentChild.id, unreadOnly: true })
+
+    // Clean exit on delivered child while a0 is active does NOT falsely trigger clean_exit_unresolved
+    expect(wd.evaluateCleanExit('a1')).toBeNull()
+    expect(wd.evaluateCleanExit('a5')).toBeNull()
+    // Clean exit on silent child that delivered nothing STILL triggers clean_exit_unresolved
+    const silentCleanStall = wd.evaluateCleanExit(silentChild.id)
+    expect(silentCleanStall?.reason).toBe('clean_exit_unresolved')
+    expect(silentCleanStall?.action).toBe('wake_parent')
+    wd.recordProgress(silentChild.id)
+
+    // Phase 1: a0 actively runs for 240s (> 180s depth-1 idle budget) synthesizing
+    for (let step = 0; step < 4; step += 1) {
+      now += 60_000
+      wd.recordActivity(lead.id)
+      const sweep = wd.sweep()
+      for (const id of childIds) {
+        expect(sweep.stalls.some((s) => s.agent.id === id)).toBe(false)
+      }
+      if (step === 2) {
+        // At 180s, silent child a6 (0 findings, no routed deliverable) STILL stalls!
+        expect(sweep.stalls.map((s) => s.agent.id)).toEqual([silentChild.id])
+        expect(sweep.stalls[0]?.reason).toBe('time_budget_exceeded')
+      }
+    }
+
+    // Retire silentChild so we can verify Critic evaluation and deadlock phases cleanly
+    store.transitionAgentStatus(silentChild.id, 'completed')
+
+    // Phase 2: a0 goes sleeping while its proposal is under active Critic evaluation for > 180s
+    store.transitionAgentStatus(lead.id, 'sleeping')
+    const leadProposal = store.createProposal({
+      runId: run.id,
+      agentId: lead.id,
+      summary: 'Final lead synthesis',
+    })
+    const critic = store.createAgent({
+      id: 'critic-fidgetry',
+      runId: run.id,
+      depth: 0,
+      role: 'critic',
+      hypothesis: 'Audit',
+      angle: 'Refute',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'running',
+      workspacePath: '/tmp/a0',
+    })
+    store.recordProposalCriticVerdict(leadProposal.id, {
+      criticAgentId: critic.id,
+      verdict: 'pending',
+    })
+
+    now += 240_000
+    expect(wd.sweep().stalls).toEqual([])
+
+    // Phase 3: Mid-turn silent hang on a running child (even if it previously posted #findings)
+    // MUST still trigger time_budget_exceeded
+    store.transitionAgentStatus('a1', 'running')
+    wd.recordActivity('a1')
+    now += 180_000
+    const runningHangSweep = wd.sweep()
+    expect(runningHangSweep.stalls.map((s) => s.agent.id)).toEqual(['a1'])
+    expect(runningHangSweep.stalls[0]?.detail).toContain('emitted no activity')
+    store.transitionAgentStatus('a1', 'completed')
+
+    // Phase 4: Deadlock — Critic finishes (rejected), a0 stays sleeping with no open proposal,
+    // and delivered children a2..a5 sit sleeping for >= 180s -> MUST trigger time_budget_exceeded!
+    store.transitionAgentStatus(critic.id, 'completed')
+    store.recordProposalCriticVerdict(leadProposal.id, {
+      criticAgentId: critic.id,
+      verdict: 'rejected',
+      feedback: 'Needs revision',
+    })
+
+    // Immediately after Critic ends, wait clocks were refreshed so no instant false stall
+    expect(wd.sweep().stalls).toEqual([])
+
+    // After a full 180s of mutual idleness (deadlock), a2..a5 (including routed-proposal a5!) stall
+    now += 180_000
+    const deadlockSweep = wd.sweep()
+    expect(deadlockSweep.stalls.map((s) => s.agent.id).toSorted()).toEqual(['a2', 'a3', 'a4', 'a5'])
+    expect(deadlockSweep.stalls.every((s) => s.reason === 'time_budget_exceeded')).toBe(true)
+    expect(deadlockSweep.stalls.every((s) => s.action === 'wake_parent')).toBe(true)
+  })
+
+  it('breaks mutual exemption deadlock when running a0 hangs silently mid-turn while delivered children sleep', () => {
+    const store = createTestStore()
+    const { run, channels } = store.createRun({
+      id: 'run-wd-hung-running-a0',
+      prompt: 'Detect mid-turn silent hang on running a0 even with sleeping children',
+      mode: 'non-repo',
+      rootPath: '/tmp/wd-hung-a0',
+      branchFactor: 3,
+      maxDepth: 2,
+      maxAgents: 10,
+      maxConcurrent: 4,
+      config: { leadFraming: true },
+    })
+
+    const lead = store.createAgent({
+      id: 'a0',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Frame problem and synthesize',
+      angle: 'Root lead coordinator',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'running',
+      workspacePath: '/tmp/a0',
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    const childIds = ['a1', 'a2'] as const
+    for (const id of childIds) {
+      store.createAgent({
+        id,
+        runId: run.id,
+        parentId: lead.id,
+        depth: 1,
+        hypothesis: `Track ${id}`,
+        angle: `Angle ${id}`,
+        profileName: 'pi',
+        harness: 'pi',
+        status: 'sleeping',
+        workspacePath: `/tmp/${id}`,
+        scopedChannelId: channels.rootScoped.id,
+      })
+      store.postChannelMessage({
+        runId: run.id,
+        channelId: channels.findings.id,
+        senderAgentId: id,
+        senderLabel: `${id} (pi)`,
+        body: `Verified deliverable from ${id}`,
+        markReadForSender: true,
+      })
+    }
+
+    let now = 10_000
+    const wd = new SwarmWatchdog({
+      store,
+      runId: run.id,
+      startedAtMs: now,
+      nowMs: () => now,
+      config: { defaultIdleMs: 180_000 },
+    })
+    wd.registerAgent(lead.id)
+    for (const id of childIds) {
+      wd.registerAgent(id)
+    }
+
+    // While a0 emits activity heartbeats, neither a0 nor delivered children stall
+    now += 60_000
+    wd.recordActivity(lead.id)
+    expect(wd.sweep().stalls).toEqual([])
+
+    // Now a0 hangs silently mid-turn (zero activity) across intermediate sweeps
+    now += 120_000
+    expect(wd.sweep().stalls).toEqual([]) // 120s < 180s
+
+    // At 180s of silence on running a0: a0 MUST stall despite sleeping children, and a0's
+    // hung/stalled state must stop refreshing delivered children's wait clocks!
+    now += 60_000
+    const hangSweep = wd.sweep()
+    expect(hangSweep.stalls.map((s) => s.agent.id)).toEqual(['a0'])
+    expect(hangSweep.stalls[0]?.reason).toBe('time_budget_exceeded')
+    expect(hangSweep.stalls[0]?.detail).toContain('emitted no activity')
+
+    // Because a0 is now stallReported, delivered sleeping children are NO LONGER exempted;
+    // once their wait clock reaches 180s from the last active sweep (120s ago -> +120s more), they stall too
+    now += 120_000
+    const childFollowupSweep = wd.sweep()
+    expect(childFollowupSweep.stalls.map((s) => s.agent.id).toSorted()).toEqual(['a1', 'a2'])
+    expect(childFollowupSweep.stalls.every((s) => s.reason === 'time_budget_exceeded')).toBe(true)
+  })
+
+  it('excludes lead_synthesis_deferred proposals from hasOpenProposal so deadlock detection stays active for a0 and delivered children', () => {
+    const store = createTestStore()
+    const { run, channels } = store.createRun({
+      id: 'run-wd-deferred-synthesis',
+      prompt: 'Verify lead_synthesis_deferred does not permanently suppress stall detection',
+      mode: 'non-repo',
+      rootPath: '/tmp/wd-deferred',
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 8,
+      maxConcurrent: 3,
+      config: { leadFraming: true },
+    })
+
+    const lead = store.createAgent({
+      id: 'a0',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Frame problem and synthesize',
+      angle: 'Root lead coordinator',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'sleeping',
+      workspacePath: '/tmp/a0',
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    const child = store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      parentId: lead.id,
+      depth: 1,
+      hypothesis: 'Specialist track 1',
+      angle: 'Empirical',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'sleeping',
+      workspacePath: '/tmp/a1',
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    store.postChannelMessage({
+      runId: run.id,
+      channelId: channels.findings.id,
+      senderAgentId: child.id,
+      senderLabel: 'a1 (pi)',
+      body: 'Delivered specialist finding from a1',
+      markReadForSender: true,
+    })
+
+    // Simulate ProposalEvaluator deferring premature a0 synthesis: proposal stays criticVerdict === null
+    const deferredProposal = store.createProposal({
+      runId: run.id,
+      agentId: lead.id,
+      summary: 'Premature synthesis before sibling tracks finished',
+    })
+    store.appendEvent({
+      runId: run.id,
+      agentId: lead.id,
+      kind: 'lead_synthesis_deferred',
+      payload: {
+        proposalId: deferredProposal.id,
+        leadAgentId: lead.id,
+        activeChildIds: [child.id],
+      },
+    })
+
+    let now = 5_000
+    const wd = new SwarmWatchdog({
+      store,
+      runId: run.id,
+      startedAtMs: now,
+      nowMs: () => now,
+      config: { defaultIdleMs: 180_000 },
+    })
+    wd.registerAgent(lead.id)
+    wd.registerAgent(child.id)
+
+    // Both a0 and a1 sit sleeping for >= 180s -> deferred synthesis MUST NOT treat a0 as active
+    now += 180_000
+    const childDeadlockSweep = wd.sweep()
+    expect(childDeadlockSweep.stalls.map((s) => s.agent.id)).toEqual([child.id])
+    expect(childDeadlockSweep.stalls[0]?.reason).toBe('time_budget_exceeded')
+    expect(childDeadlockSweep.stalls[0]?.action).toBe('wake_parent')
+
+    // Once a1 becomes terminal (completed), sleeping a0 with only the deferred proposal MUST also stall
+    store.transitionAgentStatus(child.id, 'completed')
+    wd.refreshWaitClock(lead.id)
+    now += 180_000
+    const leadDeadlockSweep = wd.sweep()
+    expect(leadDeadlockSweep.stalls.map((s) => s.agent.id)).toEqual([lead.id])
+    expect(leadDeadlockSweep.stalls[0]?.reason).toBe('time_budget_exceeded')
+  })
+
+  it('treats a running coordinator with an active open proposal as active even before sweep refreshes its wait clock', () => {
+    const store = createTestStore()
+    const { run, channels } = store.createRun({
+      id: 'run-wd-running-open-proposal',
+      prompt: 'Verify running coordinator with open proposal keeps delivered child exempt',
+      mode: 'non-repo',
+      rootPath: '/tmp/wd-running-open-proposal',
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 8,
+      maxConcurrent: 3,
+      config: { leadFraming: true },
+    })
+
+    const lead = store.createAgent({
+      id: 'a0',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Frame problem and synthesize',
+      angle: 'Root lead coordinator',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'running',
+      workspacePath: '/tmp/a0',
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    const child = store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      parentId: lead.id,
+      depth: 1,
+      hypothesis: 'Specialist track 1',
+      angle: 'Empirical',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'sleeping',
+      workspacePath: '/tmp/a1',
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    store.postChannelMessage({
+      runId: run.id,
+      channelId: channels.findings.id,
+      senderAgentId: child.id,
+      senderLabel: 'a1 (pi)',
+      body: 'Delivered specialist finding from a1',
+      markReadForSender: true,
+    })
+
+    // Lead submitted a genuine open proposal awaiting Critic evaluation while still running.
+    store.createProposal({
+      runId: run.id,
+      agentId: lead.id,
+      summary: 'Final lead synthesis awaiting Critic',
+    })
+
+    let now = 5_000
+    const wd = new SwarmWatchdog({
+      store,
+      runId: run.id,
+      startedAtMs: now,
+      nowMs: () => now,
+      config: { defaultIdleMs: 180_000 },
+    })
+    wd.registerAgent(lead.id)
+    wd.registerAgent(child.id)
+
+    // Advance past a0's depth-0 idle budget WITHOUT calling sweep() first so a0's tracker
+    // lastActivityMs is stale while a0's open proposal is still under Critic review.
+    now += 200_000
+    expect(wd.evaluateCleanExit(child.id)).toBeNull()
+    expect(wd.sweep().stalls).toEqual([])
+  })
 })

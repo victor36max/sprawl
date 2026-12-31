@@ -3,6 +3,7 @@ import type { ResolvedRunConfig } from '@/config/loader'
 import { LocalMcpServer } from '@/mcp/server'
 import { SprawlToolService } from '@/mcp/tool-service'
 import type {
+  BranchCompletedEvent,
   BranchPrunedEvent,
   ChildrenSpawnedEvent,
   MessagePostedEvent,
@@ -17,6 +18,7 @@ import {
 } from '@/orchestrator/controls'
 import { ProposalEvaluator } from '@/orchestrator/evaluator'
 import { ProfileHealthTracker } from '@/orchestrator/profile-health'
+import { applyBranchCompletedEffects } from '@/orchestrator/recovery'
 import { MessageRouter } from '@/orchestrator/router'
 import { ConcurrencySemaphore } from '@/orchestrator/semaphore'
 import type { OrchestratorEvent, SwarmOrchestratorOptions } from '@/orchestrator/types'
@@ -79,6 +81,8 @@ export interface CreateOrchestratorSubsystemsParams {
     agentIds: readonly string[],
     reason: string,
   ) => Promise<void>
+  readonly stopCompletedAgents: (agentIds: readonly string[], reason: string) => Promise<void>
+  readonly clearCompletedAgentState: (agentId: string, reason: string) => void
   readonly reconcileOutOfProcessEvents: () => Promise<void>
   readonly checkAndHandleRunCaps: () => Promise<boolean>
   readonly handleWatchdogStall: (decision: WatchdogStallDecision) => Promise<void>
@@ -164,6 +168,13 @@ export function createOrchestratorSubsystems(
         })
         await params.terminateAndCleanupPrunedAgents(agentIds, reason)
       },
+      stopCompletedAgentSubtree: async (agentIds, reason) => {
+        params.markStoreEventHandled('branch_completed', (payload) => {
+          const completed = payload['completedAgentIds']
+          return Array.isArray(completed) && agentIds.every((id) => completed.includes(id))
+        })
+        await params.stopCompletedAgents(agentIds, reason)
+      },
       onMessagePosted: (event: MessagePostedEvent) => {
         params.markStoreEventHandled(
           'message_posted',
@@ -243,6 +254,37 @@ export function createOrchestratorSubsystems(
         })
         params.requestQuiescenceCheck()
       },
+      onBranchCompleted: (event: BranchCompletedEvent) => {
+        params.markStoreEventHandled(
+          'branch_completed',
+          (payload) =>
+            payload['targetAgentId'] === event.targetAgentId &&
+            payload['callerAgentId'] === event.callerAgentId,
+        )
+        if (event.callerAgentId === event.targetAgentId) {
+          params.clearCompletedAgentState(
+            event.callerAgentId,
+            event.summary ?? `Branch ${event.targetAgentId} completed`,
+          )
+        }
+        applyBranchCompletedEffects({
+          runId: event.runId,
+          store,
+          router,
+          watchdog,
+          callerAgentId: event.callerAgentId,
+          parentAgentId: event.parentAgentId,
+          targetAgentId: event.targetAgentId,
+          completedAgents: event.completedAgents,
+          previousStatuses: event.previousStatuses,
+          summary: event.summary,
+          ...(clock !== undefined ? { clock } : {}),
+          emit: params.emit,
+          notifiedAllChildrenDoneParents: params.notifiedAllChildrenDoneParents,
+          scheduleWake: params.scheduleAgentWake,
+          onRequestQuiescenceCheck: params.requestQuiescenceCheck,
+        })
+      },
       onSolutionProposed: (event: SolutionProposedEvent) => {
         params.markStoreEventHandled(
           'solution_proposed',
@@ -281,6 +323,9 @@ export function createOrchestratorSubsystems(
     ...(options.ctlBinDir !== undefined ? { ctlBinDir: options.ctlBinDir } : {}),
     ...(options.env !== undefined ? { extraEnv: options.env } : {}),
     ...(options.stopGraceMs !== undefined ? { stopGraceMs: options.stopGraceMs } : {}),
+    ...(options.completedSelfStopGraceMs !== undefined
+      ? { completedSelfStopGraceMs: options.completedSelfStopGraceMs }
+      : {}),
     ...(clock !== undefined ? { clock } : {}),
     callbacks: {
       emit: params.emit,
