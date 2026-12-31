@@ -1,6 +1,7 @@
 import { normalizeTextForSimilarity } from '@/mcp/diversity'
 import { countWakeEligibleUnreadMessages } from '@/orchestrator/router'
 import {
+  DEFAULT_LEAD_FRAMING_TURN_BUDGET,
   DEFAULT_STALL_IDLE_MS,
   DEFAULT_STALL_TURN_BUDGET,
   type CapKind,
@@ -8,6 +9,7 @@ import {
   type WatchdogConfig,
 } from '@/orchestrator/types'
 import {
+  isLeadCoordinatorAgent,
   TERMINAL_AGENT_STATUSES,
   type AgentRecord,
   type ProposalRecord,
@@ -54,8 +56,15 @@ export interface WatchdogSweepResult {
   readonly stalls: readonly WatchdogStallDecision[]
 }
 
+export interface LeadFramingNudgeDecision {
+  readonly turnsUsed: number
+  readonly budget: number
+}
+
 interface AgentProgressTracker {
   turnsSinceProgress: number
+  totalTurns: number
+  leadFramingNudgesSent: number
   lastProgressMs: number
   lastActivityMs: number
   stallReported: boolean
@@ -81,6 +90,7 @@ export class SwarmWatchdog {
   private readonly store: SprawlStore
   private readonly runId: string
   private readonly defaultTurnBudget: number
+  private readonly leadFramingTurnBudget: number
   private readonly turnBudgetByDepth: Readonly<Record<number, number>>
   private readonly defaultIdleMs: number
   private readonly idleMsByDepth: Readonly<Record<number, number>>
@@ -99,6 +109,10 @@ export class SwarmWatchdog {
     this.defaultTurnBudget = Math.max(
       1,
       options.config?.defaultTurnBudget ?? DEFAULT_STALL_TURN_BUDGET,
+    )
+    this.leadFramingTurnBudget = Math.max(
+      1,
+      Math.floor(options.config?.leadFramingTurnBudget ?? DEFAULT_LEAD_FRAMING_TURN_BUDGET),
     )
     this.turnBudgetByDepth = options.config?.turnBudgetByDepth ?? {}
     this.defaultIdleMs = Math.max(1, options.config?.defaultIdleMs ?? DEFAULT_STALL_IDLE_MS)
@@ -130,6 +144,33 @@ export class SwarmWatchdog {
     }
   }
 
+  isUnexpandedLeadCoordinator(agent: AgentRecord): boolean {
+    return isLeadCoordinatorAgent(agent) && this.store.getAgentChildren(agent.id).length === 0
+  }
+
+  /**
+   * Evaluates whether a sleeping unexpanded root coordinator `a0` is eligible for a
+   * `lead_framing_nudge` wake instead of being treated as stalled/exhausted. Records the
+   * nudge attempt when returning a decision so broken 0-turn clean-exit drivers cannot loop.
+   */
+  consumeLeadFramingNudge(agentId: string): LeadFramingNudgeDecision | null {
+    const run = this.store.getRun(this.runId)
+    const agent = this.store.getAgent(agentId)
+    if (run === null || agent === null || agent.role !== 'worker' || agent.status !== 'sleeping') {
+      return null
+    }
+    const tracker = this.getOrCreateTracker(agent.id)
+    if (!this.canDeferForLeadFramingNudge(run, agent, tracker)) {
+      return null
+    }
+    const { framingTurns } = this.getLeadFramingProgress(agent, tracker)
+    tracker.leadFramingNudgesSent += 1
+    return {
+      turnsUsed: framingTurns,
+      budget: this.leadFramingTurnBudget,
+    }
+  }
+
   getTurnBudgetForDepth(depth: number): number {
     const override = this.turnBudgetByDepth[depth]
     if (override !== undefined && Number.isFinite(override) && override >= 1) {
@@ -152,6 +193,8 @@ export class SwarmWatchdog {
       const now = this.nowMs()
       tracker = {
         turnsSinceProgress: 0,
+        totalTurns: 0,
+        leadFramingNudgesSent: 0,
         lastProgressMs: now,
         lastActivityMs: now,
         stallReported: false,
@@ -173,6 +216,7 @@ export class SwarmWatchdog {
   recordTurnCompleted(agentId: string): WatchdogStallDecision | null {
     const tracker = this.getOrCreateTracker(agentId)
     tracker.turnsSinceProgress += 1
+    tracker.totalTurns += 1
 
     const run = this.store.getRun(this.runId)
     const agent = this.store.getAgent(agentId)
@@ -180,6 +224,23 @@ export class SwarmWatchdog {
       return null
     }
     if (TERMINAL_AGENT_STATUSES.has(agent.status)) {
+      return null
+    }
+
+    if (this.isUnexpandedLeadCoordinator(agent)) {
+      const framingTurns = Math.max(tracker.totalTurns, agent.turnCount)
+      if (framingTurns >= this.leadFramingTurnBudget && !tracker.stallReported) {
+        if (this.hasOpenProposal(run, agent.id)) {
+          return null
+        }
+        tracker.stallReported = true
+        return this.resolveStallAction(
+          run,
+          agent,
+          'turn_budget_exceeded',
+          `Lead coordinator "${agent.id}" completed ${String(framingTurns)} framing turn(s) (budget ${String(this.leadFramingTurnBudget)}) without calling spawn_children or propose_solution.`,
+        )
+      }
       return null
     }
 
@@ -320,6 +381,12 @@ export class SwarmWatchdog {
     if (tracker.stallReported) {
       return null
     }
+    // An unexpanded lead coordinator that completed at least one framing turn but still
+    // has framing turn budget left defers to the quiescence `lead_framing_nudge` rather
+    // than immediately auto-expanding on turn 1 (e.g., on one-shot/clean-exiting drivers).
+    if (this.canDeferForLeadFramingNudge(run, agent, tracker)) {
+      return null
+    }
     tracker.stallReported = true
 
     return this.resolveStallAction(
@@ -431,6 +498,31 @@ export class SwarmWatchdog {
     return { capViolation: null, stalls }
   }
 
+  private getLeadFramingProgress(
+    agent: AgentRecord,
+    tracker: AgentProgressTracker,
+  ): { readonly framingTurns: number; readonly attemptsUsed: number } {
+    const framingTurns = Math.max(tracker.totalTurns, agent.turnCount)
+    const attemptsUsed =
+      framingTurns > 0 ? Math.max(framingTurns, 1 + tracker.leadFramingNudgesSent) : 0
+    return { framingTurns, attemptsUsed }
+  }
+
+  private canDeferForLeadFramingNudge(
+    run: RunRecord,
+    agent: AgentRecord,
+    tracker: AgentProgressTracker,
+  ): boolean {
+    if (!this.isUnexpandedLeadCoordinator(agent) || tracker.stallReported) {
+      return false
+    }
+    if (this.hasOpenProposal(run, agent.id)) {
+      return false
+    }
+    const { framingTurns, attemptsUsed } = this.getLeadFramingProgress(agent, tracker)
+    return framingTurns > 0 && attemptsUsed < this.leadFramingTurnBudget
+  }
+
   private hasActiveChildren(agentId: string): boolean {
     const children = this.store.getAgentChildren(agentId)
     return children.some((child) => !TERMINAL_AGENT_STATUSES.has(child.status))
@@ -489,8 +581,9 @@ export class SwarmWatchdog {
     // 2. Otherwise (root agent or unparented cohort), auto-expand if caps & per-agent limit allow.
     const tracker = this.getOrCreateTracker(agent.id)
     const totalAgents = this.store.countAgents(run.id)
+    const remainingBudget = Math.max(0, run.maxAgents - totalAgents)
     const withinDepthCap = agent.depth + 1 <= run.maxDepth
-    const withinAgentCap = totalAgents + run.branchFactor <= run.maxAgents
+    const withinAgentCap = remainingBudget >= 1
     const withinExpansionLimit = tracker.autoExpansionCount < this.maxAutoExpansionsPerAgent
 
     if (withinDepthCap && withinAgentCap && withinExpansionLimit) {

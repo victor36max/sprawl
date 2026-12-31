@@ -715,6 +715,7 @@ describe('TuiOrchestratorBridge', () => {
 
       const config: ResolvedRunConfig = {
         branchFactor: 2,
+        leadFraming: true,
         maxDepth: 2,
         maxAgents: 10,
         maxConcurrent: 4,

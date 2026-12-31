@@ -45,6 +45,7 @@ function makeTempDir(prefix: string): string {
 
 const BASE_CONFIG: ResolvedRunConfig = {
   branchFactor: 2,
+  leadFraming: false,
   maxDepth: 2,
   maxAgents: 6,
   maxConcurrent: 2,

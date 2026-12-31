@@ -5,7 +5,11 @@ import type { SprawlToolService } from '@/mcp/tool-service'
 import type { HarnessPoolProfile, SpawnChildSpec, SpawnChildrenToolResult } from '@/mcp/types'
 import { synthesizeDiverseChildren } from '@/orchestrator/finalizer'
 import type { ProfileHealthTracker } from '@/orchestrator/profile-health'
-import { formatParentChildCompletionAlert, formatParentStallAlert } from '@/orchestrator/prompts'
+import {
+  formatLeadFramingNudgePrompt,
+  formatParentChildCompletionAlert,
+  formatParentStallAlert,
+} from '@/orchestrator/prompts'
 import type { MessageRouter } from '@/orchestrator/router'
 import type { ConcurrencySemaphore } from '@/orchestrator/semaphore'
 import {
@@ -22,6 +26,7 @@ import {
 import type { SwarmWatchdog, WatchdogStallDecision } from '@/orchestrator/watchdog'
 import {
   DEFAULT_CHANNEL_NAMES,
+  isLeadCoordinatorAgent,
   TERMINAL_AGENT_STATUSES,
   nowIso,
   type AgentRecord,
@@ -106,8 +111,9 @@ export function allocateChildAgentId(
   index: number,
 ): string {
   let seq = index + 1
+  const isLeadRoot = isLeadCoordinatorAgent(parent)
   for (;;) {
-    const candidate = `${parent.id}.${String(seq)}`
+    const candidate = isLeadRoot ? `a${String(seq)}` : `${parent.id}.${String(seq)}`
     if (candidate.length <= 100 && store.getAgent(candidate) === null) {
       return candidate
     }
@@ -782,6 +788,7 @@ export async function expandBranch(params: {
   }
 
   const totalAgents = store.countAgents(runId)
+  const remainingBudget = Math.max(0, run.maxAgents - totalAgents)
   if (agent.depth + 1 > run.maxDepth) {
     emitCapReached(
       'max_depth',
@@ -792,14 +799,15 @@ export async function expandBranch(params: {
       `Cannot expand "${agent.id}": exceeds max_depth (${String(run.maxDepth)})`,
     )
   }
-  if (totalAgents + run.branchFactor > run.maxAgents) {
+  const requiredChildren = customChildren !== undefined ? customChildren.length : 1
+  if (remainingBudget < 1 || requiredChildren > remainingBudget) {
     emitCapReached(
       'max_agents',
-      `Cannot expand ${agent.id}: total agents would exceed max_agents ${String(run.maxAgents)}`,
+      `Cannot expand ${agent.id}: remaining agent budget is ${String(remainingBudget)} (max_agents ${String(run.maxAgents)})`,
     )
     throw new OrchestratorError(
       'CAP_EXHAUSTED',
-      `Cannot expand "${agent.id}": exceeds max_agents (${String(run.maxAgents)})`,
+      `Cannot expand "${agent.id}": exceeds max_agents (${String(run.maxAgents)}, remaining budget: ${String(remainingBudget)})`,
     )
   }
 
@@ -1015,6 +1023,28 @@ export async function evaluateSwarmQuiescence(params: {
   }
   if (wokeAny) {
     return
+  }
+
+  const run = store.getRun(runId)
+  if (run !== null) {
+    for (const agent of nonTerminal) {
+      const nudge = watchdog.consumeLeadFramingNudge(agent.id)
+      if (nudge !== null) {
+        const remainingBudget = Math.max(0, run.maxAgents - store.countAgents(run.id))
+        router.enqueueDirectPrompt(
+          agent.id,
+          formatLeadFramingNudgePrompt({
+            maxBranch: run.branchFactor,
+            remainingBudget,
+            turnsUsed: nudge.turnsUsed,
+            budget: nudge.budget,
+          }),
+          { reason: 'lead_framing_nudge', priority: 14 },
+        )
+        scheduleWake(agent.id, 'lead_framing_nudge', 14)
+        return
+      }
+    }
   }
 
   let triggeredStall = false

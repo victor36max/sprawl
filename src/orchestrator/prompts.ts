@@ -2,7 +2,14 @@ import { isRecord } from '@/adapters/driver'
 import type { HarnessProfile } from '@/config/schema'
 import { validateSpawnDiversity } from '@/mcp/diversity'
 import type { SpawnChildSpec } from '@/mcp/types'
-import type { AgentRecord, ChannelRecord, MessageRecord, RunRecord } from '@/store/types'
+import {
+  isLeadCoordinatorAgent,
+  LEAD_COORDINATOR_AGENT_ID,
+  type AgentRecord,
+  type ChannelRecord,
+  type MessageRecord,
+  type RunRecord,
+} from '@/store/types'
 import type { RootHypothesisSpec, StallReason } from '@/orchestrator/types'
 
 interface DiverseLensTemplate {
@@ -238,6 +245,12 @@ export function buildRootCohortSpecs(
   return specs
 }
 
+export { isLeadCoordinatorAgent, LEAD_COORDINATOR_AGENT_ID }
+export const LEAD_COORDINATOR_HYPOTHESIS =
+  'Frame the problem space and fan out bespoke specialist hypotheses'
+export const LEAD_COORDINATOR_ANGLE =
+  'Root framing coordinator: inspect workspace, post framing to #root, and spawn tailored tracks'
+
 export function buildWorkerSystemPrompt(params: {
   readonly run: RunRecord
   readonly agent: AgentRecord
@@ -262,9 +275,34 @@ export function buildWorkerSystemPrompt(params: {
         : `An objective pass/fail verifier (\`${run.verifyCmd}\`) evaluates every \`propose_solution\`. Passing (exit code 0) solves the run immediately.`
       : `Open-ended mode: every \`propose_solution\` is audited by an independent Adversarial Critic before advancing to human review. Back up claims with concrete evidence, tests, or artifacts.`
 
+  if (isLeadCoordinatorAgent(agent)) {
+    return [
+      `You are root framing coordinator \`${agent.id}\` (profile: \`${agent.profileName}\`, depth 0/${String(run.maxDepth)}) inside a recursive **sprawl** swarm (run \`${run.id}\`).`,
+      '',
+      '## Role: Frame & Fan-Out Root Coordinator',
+      `- **Phase 1 (Quick Frame & Fan-Out):** Quickly inspect the problem statement and workspace, post a concise shared problem framing to \`"scoped"\` (\`#root\`), and call \`spawn_children\` with **1 to ${String(run.branchFactor)}** genuinely distinct, problem-tailored hypotheses and angles (\`a1..aK\` at depth 1).`,
+      '- **Dynamic Fan-Out:** You choose how many children genuinely fit the problem decomposition (`1` up to `min(maxBranch, remainingBudget)`). Never invent filler branches.',
+      '- **Do Not Solve Solo:** Do not spend multiple turns trying to solve a hard problem alone—fan out specialist workers quickly unless the problem is genuinely trivial and immediately solvable via `propose_solution`.',
+      '- **Phase 2 (Sleep & Coordinate):** Calling `spawn_children` transitions you immediately to `sleeping` while your workers collaborate peer-to-peer on `#root`, `#findings`, and `#dead-ends`. You wake automatically on `#findings`, child questions/stalls, or child proposals to steer (`post_message` to `"children"`/`"scoped"`), prune dead-end root branches (`prune_branch`), or synthesize the strongest combined proposal (`propose_solution`).',
+      '',
+      '## Environment & Isolation',
+      modeGuidance,
+      verifyGuidance,
+      '',
+      '## Coordination Tools (MCP & `sprawl-ctl` CLI fallback)',
+      '- `post_message({ channel, body })` — Post your framing to `"scoped"` (`#root`), steer children via `"children"` (also `#root`), share verified breakthroughs on `"findings"`, or record disproved approaches on `"dead-ends"`.',
+      '- `read_messages({ channel?, unread_only?, limit? })` — Pull unread peer/child messages across subscribed channels.',
+      `- \`spawn_children({ children })\` — Spawn between 1 and ${String(run.branchFactor)} bespoke child tracks with genuinely distinct \`hypothesis\` and \`angle\` fields (remaining depth budget: ${String(remainingDepth)}).`,
+      '- `prune_branch({ child_agent_id, reason })` — Prune any failing or redundant root branch and log why to `#dead-ends`.',
+      '- `propose_solution({ summary, artifacts? })` — Submit a synthesized or trivial verified solution.',
+    ].join('\n')
+  }
+
   const parentSection =
     parent !== null
-      ? `You were spawned by parent agent \`${parent.id}\` (depth ${String(parent.depth)}) to investigate a specialized sub-angle.`
+      ? parent.id === LEAD_COORDINATOR_AGENT_ID
+        ? `You were spawned by root framing coordinator \`${parent.id}\` (depth 0) onto \`#root\`. Collaborate peer-to-peer with your siblings on \`"scoped"\` (\`#root\`), share verified breakthroughs on \`#findings\`, and log disproved approaches on \`#dead-ends\`.`
+        : `You were spawned by parent agent \`${parent.id}\` (depth ${String(parent.depth)}) to investigate a specialized sub-angle.`
       : `You are a root cohort worker (depth 0).`
 
   return [
@@ -287,12 +325,32 @@ export function buildWorkerSystemPrompt(params: {
     '  - `"findings"` (`#findings`): Reserve for verified breakthroughs, concrete measurements, and reusable partial results that benefit the entire swarm.',
     '  - `"dead-ends"` (`#dead-ends`): Reserve for disproved approaches, refuted hypotheses, and failure diagnostics so other branches do not repeat wasted work.',
     '- `read_messages({ channel?, unread_only?, limit? })` — Pull unread peer messages across subscribed channels.',
-    `- \`spawn_children({ children })\` — If stuck or a problem splits cleanly, spawn exactly ${String(run.branchFactor)} children with genuinely distinct \`hypothesis\` and \`angle\` fields (remaining depth budget: ${String(remainingDepth)}). Spawning transitions you to sleeping coordinator mode until children report back.`,
+    `- \`spawn_children({ children })\` — If stuck or a problem splits cleanly, spawn between 1 and ${String(run.branchFactor)} children (up to remaining agent budget) with genuinely distinct \`hypothesis\` and \`angle\` fields (remaining depth budget: ${String(remainingDepth)}). Choose only as many branches as genuinely fit the decomposition. Spawning transitions you to sleeping coordinator mode until children report back.`,
     '- `prune_branch({ child_agent_id, reason })` — As a parent coordinator, prune dead-end child subtrees and log why to `#dead-ends`.',
     '- `propose_solution({ summary, artifacts? })` — Submit a verified or evidence-backed solution from your workspace.',
     '',
     'Stay concrete: use `"scoped"` (`#root` / `#cohort-*`) for quick sibling/parent coordination, questions, and division of work; reserve `#findings` for verified breakthroughs and `#dead-ends` for disproved approaches; and never fabricate verification results.',
   ].join('\n')
+}
+
+function appendRecentBoardHighlights(
+  lines: string[],
+  findings: readonly MessageRecord[],
+  deadEnds: readonly MessageRecord[],
+): void {
+  if (findings.length > 0) {
+    lines.push('', '## Recent `#findings`')
+    for (const msg of findings.slice(-8)) {
+      lines.push(`- [${msg.senderLabel}] ${msg.body.trim()}`)
+    }
+  }
+
+  if (deadEnds.length > 0) {
+    lines.push('', '## Known `#dead-ends` (Avoid Repeating)')
+    for (const msg of deadEnds.slice(-8)) {
+      lines.push(`- [${msg.senderLabel}] ${msg.body.trim()}`)
+    }
+  }
 }
 
 export function buildWorkerInitialPrompt(params: {
@@ -304,6 +362,34 @@ export function buildWorkerInitialPrompt(params: {
   readonly resumed: boolean
 }): string {
   const { run, agent, parent, findings, deadEnds, resumed } = params
+
+  if (isLeadCoordinatorAgent(agent)) {
+    const leadLines: string[] = [
+      resumed
+        ? `# Resumed Root Coordinator (Run ${run.id} · Agent ${agent.id})`
+        : `# Frame & Fan-Out (Run ${run.id} · Agent ${agent.id})`,
+      '',
+      run.prompt.trim(),
+    ]
+
+    appendRecentBoardHighlights(leadLines, findings, deadEnds)
+
+    leadLines.push(
+      '',
+      resumed
+        ? 'This run was resumed. Check unread messages and child status; steer, prune failing branches, spawn children if none exist yet, or synthesize into `propose_solution`.'
+        : [
+            '## Your Immediate Objective (Bounded Framing Turn)',
+            '1. Quickly inspect the problem and workspace context.',
+            '2. Post a concise shared problem framing (key constraints, unknowns, and decomposition plan) to `"scoped"` (`#root`).',
+            `3. Call \`spawn_children\` with **1 to ${String(run.branchFactor)}** genuinely distinct, domain-tailored hypotheses and angles (\`a1..aK\` will inherit \`#root\` and collaborate peer-to-peer).`,
+            '',
+            'Do not spend multiple turns solving solo unless the problem is genuinely trivial and can be resolved immediately via `propose_solution`. If you exceed the framing turn budget without spawning or proposing, the watchdog will auto-expand fallback branches.',
+          ].join('\n'),
+    )
+    return leadLines.join('\n')
+  }
+
   const lines: string[] = [
     resumed
       ? `# Resumed Task (Run ${run.id} · Agent ${agent.id})`
@@ -325,19 +411,7 @@ export function buildWorkerInitialPrompt(params: {
     )
   }
 
-  if (findings.length > 0) {
-    lines.push('', '## Recent `#findings`')
-    for (const msg of findings.slice(-8)) {
-      lines.push(`- [${msg.senderLabel}] ${msg.body.trim()}`)
-    }
-  }
-
-  if (deadEnds.length > 0) {
-    lines.push('', '## Known `#dead-ends` (Avoid Repeating)')
-    for (const msg of deadEnds.slice(-8)) {
-      lines.push(`- [${msg.senderLabel}] ${msg.body.trim()}`)
-    }
-  }
+  appendRecentBoardHighlights(lines, findings, deadEnds)
 
   lines.push(
     '',
@@ -411,16 +485,35 @@ export function formatParentChildCompletionAlert(params: {
   ].join('\n')
 }
 
+export function formatLeadFramingNudgePrompt(params: {
+  readonly maxBranch: number
+  readonly remainingBudget: number
+  readonly turnsUsed: number
+  readonly budget: number
+}): string {
+  const effectiveMax = Math.max(1, Math.min(params.maxBranch, params.remainingBudget))
+  return [
+    `Framing guardrail reminder: you have completed ${String(params.turnsUsed)} of ${String(params.budget)} framing turns without calling \`spawn_children\` or \`propose_solution\`.`,
+    `Post your concise problem framing to \`"scoped"\` (\`#root\`) if not already posted and call \`spawn_children\` with 1..${String(effectiveMax)} genuinely distinct, problem-tailored hypotheses now (or \`propose_solution\` only if the problem is trivial).`,
+    'If this turn finishes without spawning or proposing, the watchdog will automatically expand fallback branches.',
+  ].join('\n')
+}
+
 export function buildSynthesizerPrompt(params: {
   readonly run: RunRecord
   readonly parent: AgentRecord
   readonly existingChildren: readonly AgentRecord[]
   readonly findings: readonly MessageRecord[]
   readonly deadEnds: readonly MessageRecord[]
+  readonly targetCount?: number
 }): string {
   const { run, parent, existingChildren, findings, deadEnds } = params
+  const targetCount = Math.max(
+    1,
+    Math.min(run.branchFactor, params.targetCount ?? run.branchFactor),
+  )
   const lines: string[] = [
-    `Generate exactly ${String(run.branchFactor)} genuinely distinct child exploration specs for agent \`${parent.id}\` (depth ${String(parent.depth)} -> ${String(parent.depth + 1)}).`,
+    `Generate ${String(targetCount)} (between 1 and ${String(targetCount)}) genuinely distinct child exploration specs for agent \`${parent.id}\` (depth ${String(parent.depth)} -> ${String(parent.depth + 1)}).`,
     '',
     `Problem: ${run.prompt.trim()}`,
     `Parent Hypothesis: ${parent.hypothesis}`,
@@ -450,7 +543,7 @@ export function buildSynthesizerPrompt(params: {
 
   lines.push(
     '',
-    `Respond with ONLY a JSON array of ${String(run.branchFactor)} objects: [{"hypothesis": "...", "angle": "..."}].`,
+    `Respond with ONLY a JSON array of 1 to ${String(targetCount)} objects: [{"hypothesis": "...", "angle": "..."}].`,
     'Every child must have a distinct hypothesis and a distinct angle (low token overlap with siblings, parent, and existing children).',
   )
 
@@ -580,9 +673,18 @@ export function buildFallbackDiverseChildren(params: {
   readonly parent: Pick<AgentRecord, 'id' | 'depth' | 'hypothesis' | 'angle'>
   readonly totalAgentsInRun: number
   readonly existingChildren: readonly Pick<AgentRecord, 'id' | 'hypothesis' | 'angle'>[]
+  readonly targetCount?: number
   readonly attemptOffset?: number
 }): readonly SpawnChildSpec[] {
   const { run, parent, totalAgentsInRun, existingChildren } = params
+  const remainingBudget = Math.max(0, run.maxAgents - totalAgentsInRun)
+  const targetCount = Math.max(
+    1,
+    Math.min(
+      run.branchFactor,
+      params.targetCount ?? (remainingBudget > 0 ? remainingBudget : run.branchFactor),
+    ),
+  )
   const baseOffset = (params.attemptOffset ?? 0) + existingChildren.length
   const domain =
     run.prompt !== undefined
@@ -602,8 +704,8 @@ export function buildFallbackDiverseChildren(params: {
 
   for (let pass = 0; pass < 6; pass += 1) {
     const specs: SpawnChildSpec[] = []
-    for (let i = 0; i < run.branchFactor; i += 1) {
-      const idx = baseOffset + pass * run.branchFactor + i
+    for (let i = 0; i < targetCount; i += 1) {
+      const idx = baseOffset + pass * targetCount + i
       const template = subproblemTemplates[idx % subproblemTemplates.length]
       const domainTag = FALLBACK_DOMAINS[idx % FALLBACK_DOMAINS.length] ?? `track${String(idx)}`
       const methodTag =
@@ -634,7 +736,7 @@ export function buildFallbackDiverseChildren(params: {
   }
 
   // Final guaranteed-unique fallback with distinct disjoint vocabularies per slot
-  return Array.from({ length: run.branchFactor }, (_, i) => {
+  return Array.from({ length: targetCount }, (_, i) => {
     const seq = baseOffset + i + 1
     const domainTag = FALLBACK_DOMAINS[(seq * 3) % FALLBACK_DOMAINS.length] ?? `d${String(seq)}`
     const methodTag = fallbackMethods[(seq * 7) % fallbackMethods.length] ?? `m${String(seq)}`

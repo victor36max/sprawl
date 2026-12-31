@@ -376,7 +376,7 @@ export function canExpandAgent(state: ExposureState, agent: AgentNodeView | unde
   if (agent.depth + 1 > state.maxDepth) {
     return false
   }
-  if (state.totalNodes + state.branchFactor > state.maxAgents) {
+  if (state.totalNodes >= state.maxAgents) {
     return false
   }
   return agent.status === 'running' || agent.status === 'sleeping' || agent.status === 'queued'

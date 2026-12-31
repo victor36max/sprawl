@@ -376,9 +376,10 @@ async function runDriverSynthesizerTurn(params: {
 }
 
 /**
- * Generates `run.branchFactor` diverse children guaranteed to satisfy the Diversity Contract.
- * Uses a custom synthesizer hook if supplied, else attempts a brief driver synthesizer turn,
- * and falls back cleanly to deterministic diverse specs if synthesis fails or violates diversity.
+ * Generates `1..min(run.branchFactor, remainingBudget)` diverse children guaranteed to satisfy
+ * the Diversity Contract. Uses a custom synthesizer hook if supplied, else attempts a brief
+ * driver synthesizer turn, and falls back cleanly to deterministic diverse specs if synthesis
+ * fails or violates diversity.
  */
 export async function synthesizeDiverseChildren(params: {
   readonly store: SprawlStore
@@ -398,6 +399,8 @@ export async function synthesizeDiverseChildren(params: {
 
   const existingChildren = params.store.getAgentChildren(params.parent.id)
   const totalAgentsInRun = params.store.countAgents(params.run.id)
+  const remainingBudget = Math.max(0, params.run.maxAgents - totalAgentsInRun)
+  const targetCount = Math.max(1, Math.min(params.run.branchFactor, remainingBudget))
   const findings = readAllChannelMessages(
     params.store,
     params.run.id,
@@ -459,6 +462,7 @@ export async function synthesizeDiverseChildren(params: {
         existingChildren,
         findings,
         deadEnds,
+        targetCount,
       })
       const raw = await runDriverSynthesizerTurn({
         driver,
@@ -492,6 +496,7 @@ export async function synthesizeDiverseChildren(params: {
     parent: params.parent,
     totalAgentsInRun,
     existingChildren,
+    targetCount,
   })
 }
 

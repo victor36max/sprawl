@@ -386,6 +386,7 @@ export class SwarmOrchestrator {
             run,
             router: this.router,
             evaluator: this.evaluator,
+            profileHealth: this.profileHealth,
             autoApproveHumanGate: this.options.autoApproveHumanGate ?? this.config.headless,
             ...(this.options.rootHypotheses !== undefined
               ? { rootHypotheses: this.options.rootHypotheses }
@@ -403,6 +404,7 @@ export class SwarmOrchestrator {
             workspaceManager: this.workspaceManager,
             config: this.config,
             run,
+            profileHealth: this.profileHealth,
             ...(this.options.rootHypotheses !== undefined
               ? { rootHypotheses: this.options.rootHypotheses }
               : {}),

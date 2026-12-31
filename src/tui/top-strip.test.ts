@@ -195,58 +195,56 @@ describe('TopZoneStripComponent & UrgencyBandComponent', () => {
     }
   })
 
-  it('omits disabled [x] Expand when totalNodes + branchFactor > maxAgents, at maxDepth, or on terminal runs', () => {
+  it('enables [x] Expand whenever remainingBudget >= 1 (< branchFactor) and omits it when at maxAgents, maxDepth, or on terminal runs', () => {
     const truecolorTheme = createExposureTheme({ color: 'truecolor' })
     const noColorTheme = createExposureTheme({ color: 'none' })
     const { r, g, b } = colorToRgb(truecolorTheme.colors.FILTRATION)
     const filtrationRgb = `${String(r)};${String(g)};${String(b)}`
 
-    // 1. Branch-factor budget exceeded (18/20 with -n 3): isCapsReached is false, canExpandAgent is false
-    const branchBudgetState = makeState({
-      totalNodes: 18,
-      maxAgents: 20,
-      branchFactor: 3,
-      currentDepth: 2,
-      maxDepth: 3,
-      agents: [
-        {
-          id: 'a1.2',
-          parentId: 'a1',
-          depth: 1,
-          hypothesis: 'KV gather alignment',
-          harness: 'agy',
-          status: 'running',
-          isStalled: true,
-          ageLabel: '15m',
+    // 1. Partial budget remaining (18/20 and 19/20 with -n 3): dynamic fan-out allows expansion with remainingBudget >= 1
+    for (const totalNodes of [18, 19]) {
+      const partialBudgetState = makeState({
+        totalNodes,
+        maxAgents: 20,
+        branchFactor: 3,
+        currentDepth: 2,
+        maxDepth: 3,
+        agents: [
+          {
+            id: 'a1.2',
+            parentId: 'a1',
+            depth: 1,
+            hypothesis: 'KV gather alignment',
+            harness: 'agy',
+            status: 'running',
+            isStalled: true,
+            ageLabel: '15m',
+          },
+        ],
+        pendingGate: null,
+        urgency: {
+          kind: 'critical_stall',
+          agentId: 'a1.2',
+          summary: 'No breakthroughs for 15m; budget allows dynamic expansion.',
         },
-      ],
-      pendingGate: null,
-      urgency: {
-        kind: 'critical_stall',
-        agentId: 'a1.2',
-        summary: 'No breakthroughs for 15m; budget allows only 2 more nodes.',
-        actionsHint: '[s] Steer · [x] Expand',
-      },
-    })
+      })
 
-    for (const theme of [truecolorTheme, noColorTheme]) {
-      const band = new UrgencyBandComponent(branchBudgetState, theme)
-      for (const width of [60, 90, 140]) {
-        const line = band.render(width)[0] ?? ''
-        expect(visibleWidth(line)).toBeLessThanOrEqual(width)
-        const plain = stripTerminalSequences(line)
-        expect(plain).toContain('FILTER · STALL')
-        expect(plain).toContain(width < 80 ? '[s]' : '[s] Steer')
-        expect(plain).not.toContain('Expand')
-        expect(plain).not.toContain('[x]')
-        expect(plain).not.toContain('[s/x]')
+      for (const theme of [truecolorTheme, noColorTheme]) {
+        const band = new UrgencyBandComponent(partialBudgetState, theme)
+        for (const width of [60, 90, 140]) {
+          const line = band.render(width)[0] ?? ''
+          expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+          const plain = stripTerminalSequences(line)
+          expect(plain).toContain('FILTER · STALL')
+          expect(plain).toContain(width < 80 ? '[s/x]' : '[s] Steer · [x] Expand')
+        }
       }
     }
 
-    // Also applies when matching agent is absent from state.agents
-    const branchBudgetNoAgentBand = new UrgencyBandComponent(
+    // Also enables [x] Expand when matching agent is absent from state.agents and remainingBudget >= 1
+    const partialBudgetNoAgentBand = new UrgencyBandComponent(
       makeState({
-        totalNodes: 18,
+        totalNodes: 19,
         maxAgents: 20,
         branchFactor: 3,
         agents: [],
@@ -259,9 +257,45 @@ describe('TopZoneStripComponent & UrgencyBandComponent', () => {
       }),
       truecolorTheme,
     )
-    expect(stripTerminalSequences(branchBudgetNoAgentBand.render(140)[0] ?? '')).not.toContain(
-      'Expand',
+    expect(stripTerminalSequences(partialBudgetNoAgentBand.render(140)[0] ?? '')).toContain(
+      '[s] Steer · [x] Expand',
     )
+
+    // Still omits [x] Expand when totalNodes >= maxAgents (remainingBudget === 0)
+    const zeroBudgetBand = new UrgencyBandComponent(
+      makeState({
+        totalNodes: 20,
+        maxAgents: 20,
+        branchFactor: 3,
+        agents: [
+          {
+            id: 'a1.2',
+            parentId: 'a1',
+            depth: 1,
+            hypothesis: 'KV gather alignment',
+            harness: 'agy',
+            status: 'running',
+            isStalled: true,
+            ageLabel: '15m',
+          },
+        ],
+        pendingGate: null,
+        urgency: {
+          kind: 'critical_stall',
+          agentId: 'a1.2',
+          summary: 'No breakthroughs for 15m; budget exhausted.',
+          actionsHint: '[s] Steer · [x] Expand',
+        },
+      }),
+      truecolorTheme,
+    )
+    for (const width of [60, 90, 140]) {
+      const plain = stripTerminalSequences(zeroBudgetBand.render(width)[0] ?? '')
+      expect(plain).toContain(width < 80 ? '[s]' : '[s] Steer')
+      expect(plain).not.toContain('Expand')
+      expect(plain).not.toContain('[x]')
+      expect(plain).not.toContain('[s/x]')
+    }
 
     // 2. Stalled agent itself is at maxDepth (depth 3 of maxDepth 3) even while currentDepth < maxDepth
     const atMaxDepthBand = new UrgencyBandComponent(

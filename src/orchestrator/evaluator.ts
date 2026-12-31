@@ -528,7 +528,7 @@ export class ProposalEvaluator {
       )
     }
     const totalAgents = this.store.countAgents(this.runId)
-    if (totalAgents + run.branchFactor > run.maxAgents) {
+    if (totalAgents + 1 > run.maxAgents) {
       throw new OrchestratorError(
         'CAP_EXHAUSTED',
         `Cannot expand "${targetAgent.id}": exceeds max_agents (${String(run.maxAgents)})`,

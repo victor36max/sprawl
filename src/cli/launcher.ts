@@ -196,6 +196,7 @@ export function buildResolvedConfigFromLaunchAction(
 
   return {
     branchFactor: action.overrides.branchFactor ?? DEFAULT_RUN_CONFIG.branchFactor,
+    leadFraming: action.overrides.leadFraming ?? DEFAULT_RUN_CONFIG.leadFraming,
     maxDepth: action.overrides.maxDepth ?? DEFAULT_RUN_CONFIG.maxDepth,
     maxAgents: action.overrides.maxAgents ?? DEFAULT_RUN_CONFIG.maxAgents,
     maxConcurrent: action.overrides.maxConcurrent ?? DEFAULT_RUN_CONFIG.maxConcurrent,

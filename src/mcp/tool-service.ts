@@ -32,6 +32,7 @@ import {
 import { assertSafePathSegment, type SprawlStore } from '@/store/index'
 import {
   DEFAULT_CHANNEL_NAMES,
+  isLeadCoordinatorAgent,
   StoreError,
   StoreNotFoundError,
   StoreValidationError,
@@ -563,9 +564,21 @@ export class SprawlToolService {
             ...(this.diversityThresholds ? { thresholds: this.diversityThresholds } : {}),
           })
 
-          const scopedChannel =
-            this.findOwnedChildrenChannel(run.id, freshParent.id) ??
-            this.store.createScopedChannelForParent(run.id, freshParent.id)
+          let scopedChannel = this.findOwnedChildrenChannel(run.id, freshParent.id)
+          if (scopedChannel === null) {
+            if (isLeadCoordinatorAgent(freshParent)) {
+              const rootChannel = this.store.getChannelByName(
+                run.id,
+                DEFAULT_CHANNEL_NAMES.rootScoped,
+              )
+              scopedChannel =
+                rootChannel !== null
+                  ? this.store.setChannelOwner(rootChannel.id, freshParent.id)
+                  : this.store.createScopedChannelForParent(run.id, freshParent.id)
+            } else {
+              scopedChannel = this.store.createScopedChannelForParent(run.id, freshParent.id)
+            }
+          }
 
           const createdChildren: AgentRecord[] = []
           for (const planned of plannedChildren) {

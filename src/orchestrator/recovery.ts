@@ -8,7 +8,12 @@ import {
 import type { ProposalEvaluator } from '@/orchestrator/evaluator'
 import { collectChannelMessagesByName } from '@/orchestrator/finalizer'
 import type { ProfileHealthTracker } from '@/orchestrator/profile-health'
-import { buildRootCohortSpecs } from '@/orchestrator/prompts'
+import {
+  buildRootCohortSpecs,
+  LEAD_COORDINATOR_AGENT_ID,
+  LEAD_COORDINATOR_ANGLE,
+  LEAD_COORDINATOR_HYPOTHESIS,
+} from '@/orchestrator/prompts'
 import type { MessageRouter } from '@/orchestrator/router'
 import {
   OrchestratorError,
@@ -193,24 +198,91 @@ export function initializeRunForStart(params: {
 }
 
 /**
- * Creates the initial `N` diverse root worker agents, provisions their isolated root
- * workspaces, persists them in SQLite, and schedules them for launch.
+ * Bootstraps the initial root agent(s), provisions isolated root workspaces, persists
+ * them in SQLite, and schedules them for launch:
+ * - Default (`leadFraming: true` when `maxDepth >= 1`, `maxAgents >= 2`, and no custom
+ *   `rootHypotheses` override): spawns lightweight root framing coordinator `a0` (depth 0)
+ *   on `#root` using the first healthy profile in the pool.
+ * - Direct cold-start (`--no-lead` / `leadFraming: false` or fallback): spawns
+ *   `min(maxBranch, maxAgents)` root workers (`a1..aN`, depth 0).
  */
 export async function bootstrapRootCohort(params: {
   readonly store: SprawlStore
   readonly workspaceManager: WorkspaceManager
   readonly config: ResolvedRunConfig
   readonly run: RunRecord
+  readonly profileHealth?: ProfileHealthTracker
   readonly rootHypotheses?: readonly RootHypothesisSpec[]
   readonly clock?: Clock
   readonly emit: (event: OrchestratorEvent) => void
   readonly scheduleLaunch: (agentId: string, resumed: boolean) => void
 }): Promise<void> {
-  const { store, workspaceManager, config, run, clock, emit, scheduleLaunch } = params
+  const { store, workspaceManager, config, run, profileHealth, clock, emit, scheduleLaunch } =
+    params
   const rootChannel = store.getChannelByName(run.id, DEFAULT_CHANNEL_NAMES.rootScoped)
-  const specs = buildRootCohortSpecs(
+  const hasCustomRootSpecs = params.rootHypotheses !== undefined && params.rootHypotheses.length > 0
+  const useLeadFraming =
+    config.leadFraming && run.maxDepth >= 1 && run.maxAgents >= 2 && !hasCustomRootSpecs
+
+  if (useLeadFraming) {
+    const healthyProfile =
+      config.pool.profiles.find(
+        (candidate) => profileHealth?.isUnhealthy(candidate.name) !== true,
+      ) ?? config.pool.profiles[0]
+    if (healthyProfile === undefined) {
+      throw new OrchestratorError(
+        'INVALID_CONFIG',
+        'Cannot bootstrap root coordinator a0: harness pool is empty',
+      )
+    }
+
+    const workspace = await workspaceManager.createRootWorkspace(LEAD_COORDINATOR_AGENT_ID)
+    const created = store.createAgent({
+      id: LEAD_COORDINATOR_AGENT_ID,
+      runId: run.id,
+      parentId: null,
+      depth: 0,
+      role: 'worker',
+      hypothesis: LEAD_COORDINATOR_HYPOTHESIS,
+      angle: LEAD_COORDINATOR_ANGLE,
+      profileName: healthyProfile.name,
+      harness: healthyProfile.harness,
+      model: healthyProfile.model ?? null,
+      status: 'queued',
+      workspacePath: workspace.path,
+      scopedChannelId: rootChannel?.id ?? null,
+    })
+
+    store.appendEvent({
+      runId: run.id,
+      agentId: created.id,
+      kind: 'agent_spawned',
+      payload: {
+        parentId: null,
+        depth: 0,
+        leadCoordinator: true,
+        profileName: created.profileName,
+        harness: created.harness,
+        hypothesis: created.hypothesis,
+        angle: created.angle,
+      },
+    })
+
+    emit({
+      type: 'agent_spawned',
+      runId: run.id,
+      timestamp: nowIso(clock),
+      agent: created,
+    })
+
+    scheduleLaunch(created.id, false)
+    return
+  }
+
+  const rootCount = Math.max(1, Math.min(run.branchFactor, run.maxAgents))
+  const rawSpecs = buildRootCohortSpecs(
     run.prompt,
-    run.branchFactor,
+    rootCount,
     config.pool.profiles,
     params.rootHypotheses,
     {
@@ -218,6 +290,7 @@ export async function bootstrapRootCohort(params: {
       verifyCmd: run.verifyCmd,
     },
   )
+  const specs = rawSpecs.slice(0, run.maxAgents)
 
   const distributor = createPoolDistributor(config.pool)
   const profiles = distributor.allocate(
@@ -325,6 +398,7 @@ export async function recoverResumedRunState(params: {
       workspaceManager,
       config,
       run,
+      ...(profileHealth !== undefined ? { profileHealth } : {}),
       ...(params.rootHypotheses !== undefined ? { rootHypotheses: params.rootHypotheses } : {}),
       ...(clock !== undefined ? { clock } : {}),
       emit,

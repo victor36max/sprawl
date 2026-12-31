@@ -491,8 +491,8 @@ describe('cli/launcher', () => {
         queueMicrotask(() => {
           // Tab to settings pane
           terminal.sendInput('\t')
-          // Index 6: Harness pool -> open, edit agy (index 0), clear model, save, exit
-          for (let i = 0; i < 6; i += 1) {
+          // Index 7: Harness pool -> open, edit agy (index 0), clear model, save, exit
+          for (let i = 0; i < 7; i += 1) {
             terminal.sendInput('\u001b[B')
           }
           terminal.sendInput('\r')

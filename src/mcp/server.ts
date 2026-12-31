@@ -111,7 +111,7 @@ export function createAgentMcpServer(
     'spawn_children',
     {
       description:
-        'Recursively spawn N diverse specialist child agents under the calling agent. Enforces the Diversity Contract (exact branch_factor count, depth/agent caps, distinct non-duplicate hypotheses and angles) and transitions the parent to sleeping.',
+        'Recursively spawn 1 to maxBranch diverse specialist child agents under the calling agent. Choose the exact count (1..min(maxBranch, remainingBudget)) that genuinely fits the problem decomposition. Enforces the Diversity Contract (non-empty distinct hypotheses and angles, pairwise near-duplicate rejection when spawning 2+, depth/agent caps) and transitions the parent to sleeping.',
       inputSchema: spawnChildrenInputSchema.shape,
     },
     async (args) =>

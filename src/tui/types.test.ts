@@ -197,9 +197,21 @@ describe('types helpers', () => {
       }),
     ).toBe(false)
 
-    // Exceeding maxAgents with branchFactor disables expansion
+    // Dynamic fan-out allows expansion whenever remainingBudget >= 1 (even if < branchFactor)
     expect(
       canExpandAgent(makeBaseState({ totalNodes: 18, maxAgents: 20, branchFactor: 3 }), {
+        ...runningAgent,
+        depth: 0,
+      }),
+    ).toBe(true)
+    expect(
+      canExpandAgent(makeBaseState({ totalNodes: 19, maxAgents: 20, branchFactor: 3 }), {
+        ...runningAgent,
+        depth: 0,
+      }),
+    ).toBe(true)
+    expect(
+      canExpandAgent(makeBaseState({ totalNodes: 20, maxAgents: 20, branchFactor: 3 }), {
         ...runningAgent,
         depth: 0,
       }),

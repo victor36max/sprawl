@@ -18,6 +18,7 @@ import type { PromoteResult, RepoPromotionStrategy, WorkspaceDiffStats } from '@
 
 export const DEFAULT_WATCHDOG_INTERVAL_MS = 5_000
 export const DEFAULT_STALL_TURN_BUDGET = 8
+export const DEFAULT_LEAD_FRAMING_TURN_BUDGET = 2
 export const DEFAULT_STALL_IDLE_MS = 180_000
 export const DEFAULT_AGENT_STOP_GRACE_MS = 3_000
 export const DEFAULT_SYNTHESIZER_TIMEOUT_MS = 60_000
@@ -78,6 +79,8 @@ export interface WatchdogConfig {
   readonly intervalMs?: number
   /** Default max turns without novel #findings or score improvement before stalling. */
   readonly defaultTurnBudget?: number
+  /** Max framing turns for unexpanded root coordinator `a0` before watchdog fallback expansion. Default 2. */
+  readonly leadFramingTurnBudget?: number
   /** Optional per-depth turn budget overrides (`depth -> maxTurns`). */
   readonly turnBudgetByDepth?: Readonly<Record<number, number>>
   /** Default max wall-clock milliseconds without progress before stalling. */
@@ -213,7 +216,7 @@ export interface SwarmOrchestratorOptions {
   readonly runId?: string
   /** Set `true` to recover and resume an existing persisted run from `state.db`. */
   readonly resume?: boolean
-  /** Optional custom root cohort hypotheses/angles (length must equal `branchFactor` if provided). */
+  /** Optional custom root cohort hypotheses/angles (used for direct cold-start root workers). */
   readonly rootHypotheses?: readonly RootHypothesisSpec[]
   /** Optional directory containing `sprawl-ctl` binary to prepend to child `PATH`. */
   readonly ctlBinDir?: string

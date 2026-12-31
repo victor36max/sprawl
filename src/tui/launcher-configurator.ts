@@ -278,13 +278,13 @@ export class RunConfiguratorPane implements Component, Focusable {
     const items: SettingItem[] = [
       {
         id: 'branchFactor',
-        label: 'Branch factor (-n)',
+        label: 'Max Branch (-n)',
         description:
-          'Cohort size spawned per expansion level (presets 2–5 or custom integer >= 1).',
+          'Maximum children a parent may spawn per expansion (parent chooses 1..N; presets 2–5 or custom >= 1).',
         currentValue: String(this.draft.branchFactor),
         submenu: (currentValue, done) =>
           this.openInlineEditor(done, {
-            title: 'Branch factor (-n)',
+            title: 'Max Branch (-n)',
             subtitle: 'Select a preset (2, 3, 4, 5) or type any positive integer.',
             initialValue: currentValue,
             presets: ['2', '3', '4', '5'],
@@ -299,6 +299,14 @@ export class RunConfiguratorPane implements Component, Focusable {
               return String(next)
             },
           }),
+      },
+      {
+        id: 'leadFraming',
+        label: 'Lead Framing (a0)',
+        description:
+          'Start with a0 root coordinator to frame the problem and fan out 1..maxBranch tailored tracks (--no-lead to skip).',
+        currentValue: this.draft.leadFraming ? 'on' : 'off',
+        values: ['on', 'off'],
       },
       {
         id: 'maxDepth',
@@ -558,6 +566,9 @@ export class RunConfiguratorPane implements Component, Focusable {
     this.statusNotice = undefined
 
     switch (id) {
+      case 'leadFraming':
+        this.draft = { ...this.draft, leadFraming: newValue === 'on' }
+        break
       case 'maxDepth': {
         const parsed = parseNonNegativeIntInput(newValue)
         if (parsed !== undefined) {

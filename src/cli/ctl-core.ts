@@ -1,4 +1,3 @@
-import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import {
   McpToolError,
@@ -14,6 +13,7 @@ import {
   type SprawlToolCallbacks,
   type ToolExecutionContext,
 } from '@/mcp/index'
+import { allocateChildAgentId } from '@/orchestrator/controls'
 import { readUnhealthyProfilesFromStore } from '@/orchestrator/profile-health'
 import { SprawlStore } from '@/store/index'
 import packageJson from '../../package.json' with { type: 'json' }
@@ -70,7 +70,7 @@ export function formatCtlHelp(): string {
     'Usage:',
     '  sprawl-ctl post-message --channel <scoped|children|findings|dead-ends|global> --body "<text>" [--metadata \'<json>\'] [--json]',
     '  sprawl-ctl read-messages [--channel <name>] [--unread-only | --all] [--limit <N>] [--json]',
-    "  sprawl-ctl spawn-children --children '<json-array>' [--json]",
+    "  sprawl-ctl spawn-children --children '<json-array>' [--json]  (choose 1..maxBranch distinct children)",
     '  sprawl-ctl prune-branch --child <agent-id> --reason "<text>" [--json]',
     '  sprawl-ctl propose-solution --summary "<text>" [--artifacts <paths...>] [--json]',
     '',
@@ -324,20 +324,6 @@ function formatErrorResult(error: unknown, asJson: boolean): CtlResult {
   }
 }
 
-function allocateHierarchicalChildId(store: SprawlStore, parentId: string, index: number): string {
-  let seq = index + 1
-  for (;;) {
-    const candidate = `${parentId}.${String(seq)}`
-    if (candidate.length <= 100 && store.getAgent(candidate) === null) {
-      return candidate
-    }
-    if (candidate.length > 100) {
-      return `a-${randomUUID().replace(/-/g, '').slice(0, 10)}`
-    }
-    seq += 1
-  }
-}
-
 export async function runCtl(
   argv: readonly string[],
   options: RunCtlOptions = {},
@@ -430,7 +416,7 @@ export async function runCtl(
       store: activeStore,
       getUnhealthyProfiles: () =>
         readUnhealthyProfilesFromStore(activeStore, resolved.context.runId),
-      childIdFactory: (parent, index) => allocateHierarchicalChildId(activeStore, parent.id, index),
+      childIdFactory: (parent, index) => allocateChildAgentId(activeStore, parent, index),
       ...(options.callbacks ? { callbacks: options.callbacks } : {}),
     })
 
