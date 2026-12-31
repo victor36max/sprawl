@@ -119,6 +119,7 @@ export class ExposureRecordTui {
   private selectedAgentId: string | undefined
   private activeTab: InspectorTab
   private narrowPane: NarrowPane
+  private streamVerbose = false
   private pendingGateSteerProposalId: string | undefined
 
   private seenCounts = {
@@ -471,6 +472,20 @@ export class ExposureRecordTui {
 
   getNarrowPane(): NarrowPane {
     return this.narrowPane
+  }
+
+  isStreamVerbose(): boolean {
+    return this.streamVerbose
+  }
+
+  toggleStreamVerbose(): boolean {
+    this.streamVerbose = !this.streamVerbose
+    this.splitInspector.setStreamVerbose(this.streamVerbose)
+    this.narrowInspector.setStreamVerbose(this.streamVerbose)
+    if (this.started) {
+      this.tui.requestRender()
+    }
+    return this.streamVerbose
   }
 
   getUnreadCounts(): InspectorUnreadCounts {
@@ -903,6 +918,8 @@ export class ExposureRecordTui {
     this.urgencyBand.setState(this.state)
     this.divider.invalidate()
     this.treePane.setState(this.state, this.selectedAgentId)
+    this.splitInspector.setStreamVerbose(this.streamVerbose)
+    this.narrowInspector.setStreamVerbose(this.streamVerbose)
     this.splitInspector.update(this.state, selectedAgent, this.activeTab, unread)
     this.narrowInspector.update(this.state, selectedAgent, this.activeTab, unread)
     this.narrowTreeTabBar.update(this.narrowPane, unread, showResultTab)
@@ -1044,6 +1061,16 @@ export class ExposureRecordTui {
       case 'c':
         this.openSettingsOverlay()
         return
+      case 'v': {
+        const isStreamVisible =
+          this.terminal.columns < MEDIUM_BREAKPOINT
+            ? this.narrowPane === 'stream'
+            : this.activeTab === 'stream'
+        if (isStreamVisible) {
+          this.toggleStreamVerbose()
+        }
+        return
+      }
       case 'q':
         this.shutdown('user_quit')
         return

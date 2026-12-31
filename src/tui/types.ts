@@ -69,12 +69,23 @@ export interface ChannelMessageView {
   readonly ageLabel?: string
 }
 
+export type StreamEventKind = 'assistant_text' | 'tool_call' | 'tool_result' | 'error' | 'system'
+
 export interface StreamEntryView {
   readonly id: string
   readonly agentId: string
   readonly timestamp: string
   readonly kind: 'output' | 'tool' | 'error' | 'system'
   readonly text: string
+  readonly eventKind?: StreamEventKind
+  readonly toolCallId?: string
+  readonly toolName?: string
+  readonly toolArgs?: unknown
+  readonly toolSummary?: string
+  readonly toolOutput?: string
+  readonly toolOutputIsJson?: boolean
+  readonly isError?: boolean
+  readonly turnNumber?: number
 }
 
 export interface ScorePointView {

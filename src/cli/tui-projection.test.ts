@@ -1,6 +1,7 @@
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { stripTerminalSequences } from '@earendil-works/pi-tui'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   buildReadOnlyInspectState,
@@ -12,6 +13,7 @@ import {
   readAgentStreamEntries,
 } from '@/cli/tui-projection'
 import { resolveRunDirectory, SprawlStore } from '@/store/index'
+import { createExposureTheme, StreamInspectorView } from '@/tui/index'
 import { WINNER_PATCH_FILENAME } from '@/workspace/index'
 
 const tempDirs: string[] = []
@@ -331,11 +333,10 @@ describe('cli/tui-projection', () => {
       )
 
       const entries = readAgentStreamEntries(runDir, [a1])
-      expect(entries).toHaveLength(3)
-      for (let i = 0; i < proseLines.length; i += 1) {
-        expect(entries[i]?.kind).toBe('output')
-        expect(entries[i]?.text).toBe(proseLines[i])
-      }
+      expect(entries).toHaveLength(1)
+      expect(entries[0]?.kind).toBe('output')
+      expect(entries[0]?.eventKind).toBe('assistant_text')
+      expect(entries[0]?.text).toBe(proseLines.join(''))
 
       const state = buildReadOnlyInspectState(store, runDir, run)
       expect(state.agents[0]?.scopedChannelId).toBe(channels.rootScoped.id)
@@ -518,6 +519,286 @@ describe('cli/tui-projection', () => {
       writeFileSync(expectedPatchPath, 'diff --git a/a.ts b/a.ts\n', 'utf8')
       const patchState = buildReadOnlyInspectState(store, runDir, store.getRun(run.id)!)
       expect(patchState.completion?.promotionTarget).toBe(`patch ${expectedPatchPath}`)
+    } finally {
+      store.close()
+    }
+  })
+
+  it('replays structured JSONL logs (text, tool_call, tool_result, error, turn_complete) while skipping session/usage/exit metadata so inspect renders identically to live streaming', () => {
+    const root = makeTempDir('sprawl-proj-structured-replay-')
+    const runDir = resolveRunDirectory('run-proj-replay', { cwd: root, homeDir: root })
+    const store = SprawlStore.openForRunDir(runDir, {
+      clock: () => new Date('2026-12-31T05:00:00.000Z'),
+    })
+
+    try {
+      const { run, channels } = store.createRun({
+        id: 'run-proj-replay',
+        prompt: 'Replay structured stream logs cleanly',
+        mode: 'repo',
+        workspaceMode: 'worktree',
+        rootPath: root,
+        branchFactor: 2,
+        maxDepth: 2,
+        maxAgents: 6,
+        maxConcurrent: 2,
+      })
+
+      const a1 = store.createAgent({
+        id: 'a1',
+        runId: run.id,
+        depth: 0,
+        hypothesis: 'Harness replay check',
+        angle: 'Replay',
+        profileName: 'claude',
+        harness: 'claude',
+        status: 'completed',
+        workspacePath: root,
+        scopedChannelId: channels.rootScoped.id,
+      })
+
+      const hugeToolOutput = Array.from(
+        { length: 80 },
+        (_, i) => `export const line${String(i + 1)} = ${String(i + 1)} // ${'z'.repeat(60)}`,
+      ).join('\n')
+
+      writeFileSync(
+        runDir.agentLogPath(a1.id),
+        [
+          JSON.stringify({
+            timestamp: '2026-12-31T05:00:01.000Z',
+            type: 'session',
+            sessionId: 'sess-replay-123',
+            raw: { event: 'init', secret_noise: 'should_never_render' },
+          }),
+          JSON.stringify({
+            timestamp: '2026-12-31T05:00:02.000Z',
+            type: 'text',
+            text: 'Checking ',
+          }),
+          JSON.stringify({
+            timestamp: '2026-12-31T05:00:02.200Z',
+            type: 'text',
+            text: '**the entry file** first.',
+          }),
+          JSON.stringify({
+            timestamp: '2026-12-31T05:00:03.000Z',
+            type: 'tool_call',
+            toolCallId: 'toolu_1',
+            toolName: 'Read',
+            toolArgs: { file_path: 'src/index.ts', offset: 1, limit: 80 },
+          }),
+          JSON.stringify({
+            timestamp: '2026-12-31T05:00:03.500Z',
+            type: 'tool_result',
+            toolCallId: 'toolu_1',
+            toolName: 'Read',
+            toolOutput: hugeToolOutput,
+            isError: false,
+          }),
+          JSON.stringify({
+            timestamp: '2026-12-31T05:00:04.000Z',
+            type: 'usage',
+            tokensIn: 2400,
+            tokensOut: 320,
+            costUsd: 0.02,
+          }),
+          JSON.stringify({
+            timestamp: '2026-12-31T05:00:04.100Z',
+            type: 'turn_complete',
+            text: 'Checking **the entry file** first.',
+          }),
+          JSON.stringify({
+            timestamp: '2026-12-31T05:00:04.200Z',
+            type: 'exit',
+            exitCode: 0,
+          }),
+        ].join('\n'),
+        'utf8',
+      )
+
+      const entries = readAgentStreamEntries(runDir, [a1])
+      expect(entries.map((e) => e.eventKind)).toEqual([
+        'assistant_text',
+        'tool_call',
+        'tool_result',
+        'system',
+      ])
+      expect(entries[0]?.text).toBe('Checking **the entry file** first.')
+      expect(entries[1]).toMatchObject({
+        toolCallId: 'toolu_1',
+        toolName: 'Read',
+        toolSummary: 'src/index.ts:L1+80',
+      })
+      expect(entries[2]).toMatchObject({
+        toolCallId: 'toolu_1',
+        toolName: 'Read',
+        isError: false,
+      })
+      expect(entries[2]?.toolSummary).toContain('80 lines')
+      expect(entries[2]?.text).not.toContain('line80')
+      expect(entries[3]?.text).toBe('Turn 1 completed')
+
+      // Render replayed state through StreamInspectorView and verify zero raw JSONL blobs
+      const inspectState = buildReadOnlyInspectState(store, runDir, store.getRun(run.id)!)
+      const view = new StreamInspectorView(
+        inspectState,
+        inspectState.agents[0],
+        createExposureTheme({ color: 'none' }),
+      )
+      const rendered = view.render(100).map(stripTerminalSequences).join('\n')
+      expect(rendered).toContain('Checking the entry file first.')
+      expect(rendered).toContain('✓ Read')
+      expect(rendered).toContain('src/index.ts:L1+80')
+      expect(rendered).toContain('80 lines')
+      expect(rendered).toContain('Turn 1 completed')
+      expect(rendered).not.toContain('should_never_render')
+      expect(rendered).not.toContain('"type":"session"')
+      expect(rendered).not.toContain('"type":"usage"')
+      expect(rendered).not.toContain('line80')
+    } finally {
+      store.close()
+    }
+  })
+
+  it('coalesces >500 streaming text deltas before capping entries and collapses >4 KB JSON tool outputs on replay', () => {
+    const root = makeTempDir('sprawl-proj-replay-coalesce-')
+    const runDir = resolveRunDirectory('run-proj-coalesce', { cwd: root, homeDir: root })
+    const store = SprawlStore.openForRunDir(runDir, {
+      clock: () => new Date('2026-12-31T05:10:00.000Z'),
+    })
+
+    try {
+      const { run, channels } = store.createRun({
+        id: 'run-proj-coalesce',
+        prompt: 'Preserve tool calls across >500-delta turns',
+        mode: 'repo',
+        workspaceMode: 'worktree',
+        rootPath: root,
+        branchFactor: 2,
+        maxDepth: 2,
+        maxAgents: 6,
+        maxConcurrent: 2,
+      })
+
+      const a1 = store.createAgent({
+        id: 'a1',
+        runId: run.id,
+        depth: 0,
+        hypothesis: 'Coalesced replay check',
+        angle: 'Replay',
+        profileName: 'claude',
+        harness: 'claude',
+        status: 'completed',
+        workspacePath: root,
+        scopedChannelId: channels.rootScoped.id,
+      })
+
+      const largeJsonOutput = JSON.stringify({
+        metrics: Array.from({ length: 240 }, (_, i) => ({
+          idx: i,
+          marker: `replay-json-secret-${String(i)}`,
+        })),
+      })
+
+      const logLines: string[] = [
+        JSON.stringify({
+          timestamp: '2026-12-31T05:10:00.000Z',
+          type: 'session',
+          sessionId: 'sess-500',
+        }),
+        JSON.stringify({
+          timestamp: '2026-12-31T05:10:01.000Z',
+          type: 'tool_call',
+          toolCallId: 'tc-early',
+          toolName: 'fetch_metrics',
+          toolArgs: { path: 'metrics.json' },
+        }),
+        JSON.stringify({
+          timestamp: '2026-12-31T05:10:02.000Z',
+          type: 'tool_result',
+          toolCallId: 'tc-early',
+          toolName: 'fetch_metrics',
+          toolOutput: largeJsonOutput,
+          isError: false,
+        }),
+        JSON.stringify({
+          timestamp: '2026-12-31T05:10:03.000Z',
+          type: 'turn_complete',
+          text: 'Turn 1 done',
+        }),
+      ]
+
+      // Emit 600 streaming text deltas in turn 2 (would overflow raw 500-line pre-slice)
+      for (let i = 0; i < 600; i += 1) {
+        logLines.push(
+          JSON.stringify({
+            timestamp: '2026-12-31T05:10:04.000Z',
+            type: 'text',
+            text: i === 0 ? 'Opening prose ' : i === 599 ? 'and closing prose.' : 'w ',
+          }),
+        )
+      }
+
+      logLines.push(
+        JSON.stringify({
+          timestamp: '2026-12-31T05:10:05.000Z',
+          type: 'tool_call',
+          toolCallId: 'tc-late',
+          toolName: 'run_command',
+          toolArgs: { command: 'bun test' },
+        }),
+        JSON.stringify({
+          timestamp: '2026-12-31T05:10:06.000Z',
+          type: 'tool_result',
+          toolCallId: 'tc-late',
+          toolName: 'run_command',
+          toolOutput: 'ok\n',
+          isError: false,
+        }),
+        JSON.stringify({
+          timestamp: '2026-12-31T05:10:07.000Z',
+          type: 'turn_complete',
+          text: 'Turn 2 done',
+        }),
+      )
+
+      writeFileSync(runDir.agentLogPath(a1.id), logLines.join('\n'), 'utf8')
+
+      const entries = readAgentStreamEntries(runDir, [a1])
+      expect(entries.map((e) => e.eventKind)).toEqual([
+        'tool_call',
+        'tool_result',
+        'system',
+        'assistant_text',
+        'tool_call',
+        'tool_result',
+        'system',
+      ])
+      expect(entries[0]).toMatchObject({ toolCallId: 'tc-early', turnNumber: 1 })
+      expect(entries[1]).toMatchObject({
+        toolCallId: 'tc-early',
+        toolOutputIsJson: true,
+        turnNumber: 1,
+      })
+      expect(entries[2]).toMatchObject({ text: 'Turn 1 completed', turnNumber: 1 })
+      expect(entries[3]).toMatchObject({ eventKind: 'assistant_text', turnNumber: 2 })
+      expect(entries[3]?.text.startsWith('Opening prose ')).toBe(true)
+      expect(entries[3]?.text.endsWith('and closing prose.')).toBe(true)
+      expect(entries[6]).toMatchObject({ text: 'Turn 2 completed', turnNumber: 2 })
+
+      const inspectState = buildReadOnlyInspectState(store, runDir, store.getRun(run.id)!)
+      const view = new StreamInspectorView(
+        inspectState,
+        inspectState.agents[0],
+        createExposureTheme({ color: 'none' }),
+      )
+      const rendered = view.render(100).map(stripTerminalSequences).join('\n')
+      expect(rendered).toContain('✓ fetch_metrics')
+      expect(rendered).toContain(`JSON output (${entries[1]?.toolSummary ?? ''}) · [v] expand`)
+      expect(rendered).not.toContain('replay-json-secret-0')
+      expect(rendered).toContain('✓ run_command')
+      expect(rendered).toContain('Turn 2 completed')
     } finally {
       store.close()
     }

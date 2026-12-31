@@ -4119,4 +4119,188 @@ describe('AgentRunner', () => {
 
     await runner.stopAll('SIGTERM')
   })
+
+  it('emits structured tool_call and tool_result metadata on agent_output without dumping multi-KB toolOutput verbatim', async () => {
+    const root = makeTempDir('sprawl-runner-structured-stream-')
+    const detection = await detectWorkspace(root)
+    const wm = createWorkspaceManager({ runId: 'run-structured-stream', detection })
+    await wm.init()
+
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    const { run, channels } = store.createRun({
+      id: 'run-structured-stream',
+      prompt: 'Inspect structured agent_output events',
+      mode: 'non-repo',
+      workspaceMode: 'sandbox',
+      rootPath: root,
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 6,
+      maxConcurrent: 2,
+    })
+    const ws = await wm.createRootWorkspace('a1')
+    const agent = store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Structured output test',
+      angle: 'Structured',
+      profileName: 'claude',
+      harness: 'claude',
+      status: 'queued',
+      workspacePath: ws.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    const multiKbOutput = Array.from(
+      { length: 120 },
+      (_, idx) => `const entry_${String(idx + 1)} = "${'x'.repeat(80)}"`,
+    ).join('\n')
+    const queue = new AsyncEventQueue<AgentTurnEvent>()
+    const driver: CliDriver = {
+      kind: 'claude',
+      async checkAvailable() {
+        return { available: true }
+      },
+      async start(): Promise<AgentSessionHandle> {
+        queue.push({ type: 'text', text: 'Inspecting ' })
+        queue.push({ type: 'text', text: '`src/app.ts`.' })
+        queue.push({
+          type: 'tool_call',
+          toolCallId: 'toolu_abc1',
+          toolName: 'Read',
+          toolArgs: { file_path: 'src/app.ts', offset: 1, limit: 120 },
+        })
+        queue.push({
+          type: 'tool_result',
+          toolCallId: 'toolu_abc1',
+          toolName: 'Read',
+          toolOutput: multiKbOutput,
+          isError: false,
+        })
+        const largeJsonBlob = JSON.stringify({
+          rows: Array.from({ length: 240 }, (_, i) => ({
+            id: i,
+            marker: `runner-json-payload-${String(i)}`,
+          })),
+        })
+        queue.push({
+          type: 'tool_call',
+          toolCallId: 'toolu_json1',
+          toolName: 'get_metrics',
+          toolArgs: { scope: 'all' },
+        })
+        queue.push({
+          type: 'tool_result',
+          toolCallId: 'toolu_json1',
+          toolName: 'get_metrics',
+          toolOutput: largeJsonBlob,
+          isError: false,
+        })
+        queue.push({ type: 'usage', tokensIn: 100, tokensOut: 40 })
+        queue.push({ type: 'turn_complete' })
+        queue.push({ type: 'exit', exitCode: 0 })
+        queue.close()
+        return {
+          pid: undefined,
+          sessionId: 'sess-structured-1',
+          async sendTurn() {},
+          events: () => queue,
+          async stop() {
+            queue.close()
+          },
+        }
+      },
+    }
+
+    const sem = new ConcurrencySemaphore(1)
+    const router = new MessageRouter({ store, runId: run.id, onWakeAgent: () => {} })
+    const wd = new SwarmWatchdog({ store, runId: run.id, startedAtMs: 0 })
+    const outputs: Extract<OrchestratorEvent, { readonly type: 'agent_output' }>[] = []
+    let resolveSlept!: () => void
+    const slept = new Promise<void>((resolve) => {
+      resolveSlept = resolve
+    })
+
+    const runner = trackRunner(
+      new AgentRunner({
+        runId: run.id,
+        store,
+        workspaceManager: wm,
+        drivers: new Map<HarnessKind, CliDriver>([['claude', driver]]),
+        config: {
+          ...CONFIG,
+          pool: {
+            ...CONFIG.pool,
+            profiles: [{ name: 'claude', harness: 'claude' }],
+            allProfiles: { claude: { name: 'claude', harness: 'claude' } },
+          },
+        },
+        semaphore: sem,
+        router,
+        watchdog: wd,
+        callbacks: {
+          emit: (ev) => {
+            if (ev.type === 'agent_output') {
+              outputs.push(ev)
+            }
+          },
+          getMcpEndpointUrl: () => '',
+          isRunActive: () => true,
+          onReconcileStore: async () => {},
+          onCheckRunCaps: async () => false,
+          onStallDetected: async () => {},
+          onAgentFailed: async () => {},
+          onAgentSlept: () => {
+            resolveSlept()
+          },
+          onSessionExited: () => {},
+          onScheduleWake: () => {},
+        },
+      }),
+    )
+
+    await sem.acquire(agent.id)
+    await runner.startOrWakeAgent(agent.id, { resumed: false, isWake: false })
+    await slept
+
+    const callEvt = outputs.find((e) => e.kind === 'tool_call')
+    expect(callEvt).toMatchObject({
+      toolCallId: 'toolu_abc1',
+      toolName: 'Read',
+      toolSummary: 'src/app.ts:L1+120',
+      toolArgs: { file_path: 'src/app.ts', offset: 1, limit: 120 },
+      turnNumber: 1,
+    })
+
+    const resEvt = outputs.find((e) => e.kind === 'tool_result' && e.toolCallId === 'toolu_abc1')
+    expect(resEvt).toMatchObject({
+      toolCallId: 'toolu_abc1',
+      toolName: 'Read',
+      toolOutputIsJson: false,
+      isError: false,
+      turnNumber: 1,
+    })
+    expect(resEvt?.toolSummary).toContain('120 lines')
+    expect(resEvt?.text.length).toBeLessThan(80)
+    expect(resEvt?.toolOutput).toBeDefined()
+    expect(resEvt?.toolOutput?.length).toBeLessThan(4_200)
+
+    const jsonResEvt = outputs.find(
+      (e) => e.kind === 'tool_result' && e.toolCallId === 'toolu_json1',
+    )
+    expect(jsonResEvt).toMatchObject({
+      toolCallId: 'toolu_json1',
+      toolName: 'get_metrics',
+      toolOutputIsJson: true,
+      isError: false,
+      turnNumber: 1,
+    })
+    expect(jsonResEvt?.toolSummary).toContain('KB')
+    expect(jsonResEvt?.toolOutput).toContain(`${jsonResEvt?.toolSummary ?? ''} total)`)
+
+    await runner.stopAll('SIGTERM')
+  })
 })

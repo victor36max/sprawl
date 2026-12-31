@@ -64,6 +64,7 @@ export {
 } from './headless'
 export { type HumanGateOverlayCallbacks, HumanGateOverlayComponent } from './human-gate-overlay'
 export { ResultFooterStripComponent, ResultInspectorView } from './result-view'
+export { buildStreamBlocks, StreamInspectorView, type StreamRenderBlock } from './stream-view'
 export {
   ChannelInspectorView,
   DeadEndsInspectorView,
@@ -73,7 +74,6 @@ export {
   InspectorTabBarComponent,
   type InspectorUnreadCounts,
   ScoreTrajectoryStripComponent,
-  StreamInspectorView,
 } from './inspector'
 export {
   type LineageTreeCallbacks,
@@ -156,6 +156,7 @@ export {
   type SteerDockMode,
   type SteerTarget,
   type StreamEntryView,
+  type StreamEventKind,
   type UrgencyBannerView,
   type VerifyMode,
   type ViewportBreakpoint,

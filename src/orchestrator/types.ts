@@ -128,7 +128,14 @@ export type OrchestratorEvent =
       readonly agentId: string
       readonly kind: 'text' | 'tool_call' | 'tool_result' | 'error' | 'system'
       readonly text: string
+      readonly toolCallId?: string
       readonly toolName?: string
+      readonly toolArgs?: unknown
+      readonly toolSummary?: string
+      readonly toolOutput?: string
+      readonly toolOutputIsJson?: boolean
+      readonly isError?: boolean
+      readonly turnNumber?: number
     })
   | (OrchestratorEventBase & {
       readonly type: 'agent_turn_completed'

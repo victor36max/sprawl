@@ -136,6 +136,30 @@ async function callMcp(mcpUrl, toolName, toolArgs, callLog) {
   const firstText = Array.isArray(result.content) && result.content[0] ? result.content[0].text : '{}'
   return JSON.parse(firstText || '{}')
 }
+
+async function waitForChildrenLogged(logFile, expectedIds, timeoutMs = 8000) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (fs.existsSync(logFile)) {
+      const seen = new Set()
+      const lines = fs.readFileSync(logFile, 'utf8').trim().split('\\n').filter(Boolean)
+      for (const line of lines) {
+        try {
+          const parsed = JSON.parse(line)
+          if (parsed && typeof parsed.agentId === 'string') {
+            seen.add(parsed.agentId)
+          }
+        } catch {
+          // Ignore partial line while another process is appending
+        }
+      }
+      if (expectedIds.every((id) => seen.has(id))) {
+        return
+      }
+    }
+    await new Promise((resolve) => setTimeout(resolve, 15))
+  }
+}
 `
 
 function buildFakeClaudeCliSource(logPath: string): string {
@@ -239,6 +263,7 @@ async function handleTurn(promptText) {
       })
     } else {
       // Multi-turn wake over stream-json stdin after children post results
+      await waitForChildrenLogged(${JSON.stringify(logPath)}, ['a1', 'a2'])
       const readRes = await callMcp(mcpUrl, 'read_messages', {
         channel: 'children',
         unread_only: false,
@@ -417,6 +442,7 @@ process.stdin.on('end', async () => {
         })
       } else {
         // Multi-turn wake via codex exec resume <thread_id>
+        await waitForChildrenLogged(${JSON.stringify(logPath)}, ['a1', 'a2'])
         const readRes = await callMcp(mcpUrl, 'read_messages', {
           channel: 'children',
           unread_only: false,

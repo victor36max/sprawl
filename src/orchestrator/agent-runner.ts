@@ -15,6 +15,10 @@ import {
   isUnfencedHtmlErrorPayload,
   summarizeErrorMessage,
 } from '@/adapters/error-summary'
+import {
+  normalizeToolCallStreamPayload,
+  normalizeToolResultStreamPayload,
+} from '@/adapters/tool-summary'
 import type { ResolvedRunConfig } from '@/config/loader'
 import type { ProfileHealthTracker } from '@/orchestrator/profile-health'
 import { buildWorkerInitialPrompt, buildWorkerSystemPrompt } from '@/orchestrator/prompts'
@@ -623,6 +627,7 @@ export class AgentRunner {
     let turnTokensOut = 0
     let turnProducedOutput = false
     let sessionTokensOut = 0
+    let currentTurnNumber = (this.store.getAgent(agentId)?.turnCount ?? 0) + 1
 
     try {
       for await (const event of handle.events()) {
@@ -674,6 +679,7 @@ export class AgentRunner {
                 agentId,
                 kind: 'error',
                 text: detail,
+                turnNumber: currentTurnNumber,
               })
               continue
             }
@@ -692,6 +698,7 @@ export class AgentRunner {
               agentId,
               kind: 'text',
               text: event.text,
+              turnNumber: currentTurnNumber,
             })
           }
           continue
@@ -701,17 +708,20 @@ export class AgentRunner {
           turnProducedOutput = true
           turnUsedTools = true
           this.watchdog.recordActivity(agentId)
+          const normalizedCall = normalizeToolCallStreamPayload({
+            ...(event.toolCallId !== undefined ? { toolCallId: event.toolCallId } : {}),
+            ...(event.toolName !== undefined ? { toolName: event.toolName } : {}),
+            ...(event.toolArgs !== undefined ? { toolArgs: event.toolArgs } : {}),
+            ...(event.text !== undefined ? { fallbackText: event.text } : {}),
+          })
           this.callbacks.emit({
             type: 'agent_output',
             runId: this.runId,
             timestamp: nowIso(this.clock),
             agentId,
             kind: 'tool_call',
-            text:
-              event.toolName !== undefined
-                ? `tool_call ${event.toolName}`
-                : (event.text ?? 'tool_call'),
-            ...(event.toolName !== undefined ? { toolName: event.toolName } : {}),
+            ...normalizedCall,
+            turnNumber: currentTurnNumber,
           })
           continue
         }
@@ -720,14 +730,21 @@ export class AgentRunner {
           turnProducedOutput = true
           turnUsedTools = true
           this.watchdog.recordActivity(agentId)
+          const normalizedResult = normalizeToolResultStreamPayload({
+            ...(event.toolCallId !== undefined ? { toolCallId: event.toolCallId } : {}),
+            ...(event.toolName !== undefined ? { toolName: event.toolName } : {}),
+            ...(event.toolOutput !== undefined ? { toolOutput: event.toolOutput } : {}),
+            ...(event.text !== undefined ? { text: event.text } : {}),
+            ...(event.isError !== undefined ? { isError: event.isError } : {}),
+          })
           this.callbacks.emit({
             type: 'agent_output',
             runId: this.runId,
             timestamp: nowIso(this.clock),
             agentId,
             kind: 'tool_result',
-            text: event.toolOutput ?? event.text ?? 'tool_result',
-            ...(event.toolName !== undefined ? { toolName: event.toolName } : {}),
+            ...normalizedResult,
+            turnNumber: currentTurnNumber,
           })
           continue
         }
@@ -773,6 +790,7 @@ export class AgentRunner {
             agentId,
             kind: 'error',
             text: detail,
+            turnNumber: currentTurnNumber,
           })
           continue
         }
@@ -801,6 +819,7 @@ export class AgentRunner {
           turnProducedOutput = false
 
           const updated = this.store.recordAgentUsage(agentId, { turns: 1 })
+          currentTurnNumber = updated.turnCount + 1
           this.callbacks.emit({
             type: 'agent_turn_completed',
             runId: this.runId,
