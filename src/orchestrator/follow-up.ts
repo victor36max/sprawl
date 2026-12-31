@@ -28,12 +28,52 @@ import {
 import type { WorkspaceManager } from '@/workspace/manager'
 import { WorkspaceError } from '@/workspace/types'
 
+const TERMINAL_RUN_STATUSES: ReadonlySet<RunRecord['status']> = new Set([
+  'completed',
+  'failed',
+  'cancelled',
+])
+
 function isWorkspaceNotFound(error: unknown): boolean {
   return error instanceof WorkspaceError && error.code === 'WORKSPACE_NOT_FOUND'
 }
 
+function readPersistedOptionalCap(
+  persisted: Readonly<Record<string, unknown>>,
+  key: string,
+  fallback: number | undefined,
+): number | undefined {
+  if (Object.hasOwn(persisted, key)) {
+    const value = persisted[key]
+    if (value === null) {
+      return undefined
+    }
+    if (typeof value === 'number' && Number.isFinite(value)) {
+      return value
+    }
+  }
+  return fallback
+}
+
+export function reconcilePersistedGuardrails(
+  existing: RunRecord,
+  baseConfig: ResolvedRunConfig,
+): ResolvedRunConfig {
+  const maxTimeMs = readPersistedOptionalCap(existing.config, 'maxTimeMs', baseConfig.maxTimeMs)
+  const maxCost = readPersistedOptionalCap(existing.config, 'maxCost', baseConfig.maxCost)
+  const { maxTimeMs: _prevMaxTimeMs, maxCost: _prevMaxCost, ...rest } = baseConfig
+  return {
+    ...rest,
+    maxConcurrent: existing.maxConcurrent,
+    maxAgents: existing.maxAgents,
+    ...(maxTimeMs !== undefined ? { maxTimeMs } : {}),
+    ...(maxCost !== undefined ? { maxCost } : {}),
+  }
+}
+
 export interface InitializedFollowUpRun {
   readonly run: RunRecord
+  readonly effectiveConfig?: ResolvedRunConfig
   readonly message: string
   readonly previousStatus: RunRecord['status']
   readonly previousWinnerProposalId: string | null
@@ -49,6 +89,7 @@ export function initializeFollowUpRunRecord(params: {
   readonly store: SprawlStore
   readonly workspaceManager: WorkspaceManager
   readonly config?: ResolvedRunConfig
+  readonly preservePersistedGuardrails?: boolean
   readonly runId: string | undefined
   readonly message: string
   readonly options?: FollowUpOptions
@@ -73,6 +114,18 @@ export function initializeFollowUpRunRecord(params: {
       `Cannot follow up on run "${targetRunId}": not found in SQLite store`,
     )
   }
+  if (!TERMINAL_RUN_STATUSES.has(existing.status)) {
+    throw new OrchestratorError(
+      'INVALID_STATE',
+      `Cannot follow up on run "${existing.id}": run is currently "${existing.status}". Use "sprawl resume ${existing.id}" or live steering instead.`,
+      { runId: existing.id, status: existing.status },
+    )
+  }
+
+  const baseConfig =
+    params.config !== undefined && params.preservePersistedGuardrails === true
+      ? reconcilePersistedGuardrails(existing, params.config)
+      : params.config
 
   const previousStatus = existing.status
   const previousWinnerProposalId = existing.winnerProposalId
@@ -86,10 +139,12 @@ export function initializeFollowUpRunRecord(params: {
   const currentTotalAgents = params.store.countAgents(existing.id)
   const effectiveTotalAgents = currentTotalAgents + (hasExistingLead ? 0 : 1)
 
-  const effectiveBranchFactor = params.config?.branchFactor ?? existing.branchFactor
+  const effectiveBranchFactor = baseConfig?.branchFactor ?? existing.branchFactor
   const baseMaxAgents =
-    params.config?.maxAgents !== undefined
-      ? Math.max(existing.maxAgents, params.config.maxAgents)
+    baseConfig !== undefined
+      ? params.preservePersistedGuardrails === true
+        ? baseConfig.maxAgents
+        : Math.max(existing.maxAgents, baseConfig.maxAgents)
       : existing.maxAgents
 
   let newMaxAgents = baseMaxAgents
@@ -102,16 +157,16 @@ export function initializeFollowUpRunRecord(params: {
 
   const existingConfig = existing.config
   const mergedConfigJson =
-    params.config !== undefined
+    baseConfig !== undefined
       ? {
-          ...params.config,
+          ...baseConfig,
           maxAgents: newMaxAgents,
-          ...(params.config.maxTimeMs === undefined &&
+          ...(baseConfig.maxTimeMs === undefined &&
           Object.hasOwn(existingConfig, 'maxTimeMs') &&
           existingConfig['maxTimeMs'] === null
             ? { maxTimeMs: null }
             : {}),
-          ...(params.config.maxCost === undefined &&
+          ...(baseConfig.maxCost === undefined &&
           Object.hasOwn(existingConfig, 'maxCost') &&
           existingConfig['maxCost'] === null
             ? { maxCost: null }
@@ -122,21 +177,29 @@ export function initializeFollowUpRunRecord(params: {
           maxAgents: newMaxAgents,
         }
 
-  params.store.updateRunConfig(existing.id, {
-    ...(params.config !== undefined
+  const effectiveConfig: ResolvedRunConfig | undefined =
+    baseConfig !== undefined
       ? {
-          branchFactor: params.config.branchFactor,
-          maxDepth: params.config.maxDepth,
-          maxConcurrent: params.config.maxConcurrent,
-          verifyCmd: params.config.verify ?? null,
-          verifyMode: params.config.verify !== undefined ? params.config.verifyMode : null,
+          ...baseConfig,
+          maxAgents: newMaxAgents,
+        }
+      : undefined
+
+  params.store.updateRunConfig(existing.id, {
+    ...(baseConfig !== undefined
+      ? {
+          branchFactor: baseConfig.branchFactor,
+          maxDepth: baseConfig.maxDepth,
+          maxConcurrent: baseConfig.maxConcurrent,
+          verifyCmd: baseConfig.verify ?? null,
+          verifyMode: baseConfig.verify !== undefined ? baseConfig.verifyMode : null,
           verifyDirection:
-            params.config.verify !== undefined && params.config.verifyMode === 'numeric'
-              ? params.config.direction
+            baseConfig.verify !== undefined && baseConfig.verifyMode === 'numeric'
+              ? baseConfig.direction
               : null,
           targetScore:
-            params.config.verify !== undefined && params.config.verifyMode === 'numeric'
-              ? (params.config.targetScore ?? null)
+            baseConfig.verify !== undefined && baseConfig.verifyMode === 'numeric'
+              ? (baseConfig.targetScore ?? null)
               : null,
         }
       : {}),
@@ -163,6 +226,7 @@ export function initializeFollowUpRunRecord(params: {
 
   return {
     run: params.store.getRun(existing.id) ?? existing,
+    ...(effectiveConfig !== undefined ? { effectiveConfig } : {}),
     message: trimmedMessage,
     previousStatus,
     previousWinnerProposalId,

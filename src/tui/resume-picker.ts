@@ -19,6 +19,7 @@ import {
   type RecentRunItem,
   resolveRunStatusHatch,
 } from './launcher-types'
+import { FOLLOW_UP_INPUT_PLACEHOLDER, renderPromptDockLines } from './prompts'
 import { createExposureSelectTheme } from './settings-submenus'
 import type { ExposureTheme } from './theme'
 import { PROSE_MAX_MEASURE, resolveViewportBreakpoint } from './types'
@@ -69,7 +70,7 @@ export class ResumePickerPane implements Component, Focusable {
     this.callbacks = callbacks
     this.followUpInput = new Input({
       prompt: '▸ ',
-      placeholder: 'Ask a0 a follow-up question or refinement…',
+      placeholder: FOLLOW_UP_INPUT_PLACEHOLDER,
       placeholderStyle: (text: string) => theme.style(text, 'Z7'),
     })
     this.followUpInput.onSubmit = (value: string) => {
@@ -110,8 +111,8 @@ export class ResumePickerPane implements Component, Focusable {
     this.followUpRun = this.selectedRun
     this.followUpInput.setValue('')
     this.followUpInput.focused = this.isFocused
-    this.callbacks.onFollowUpModeChanged?.(true)
     this.invalidate()
+    this.callbacks.onFollowUpModeChanged?.(true)
     return true
   }
 
@@ -122,8 +123,8 @@ export class ResumePickerPane implements Component, Focusable {
     this.followUpRun = undefined
     this.followUpInput.setValue('')
     this.followUpInput.focused = false
-    this.callbacks.onFollowUpModeChanged?.(false)
     this.invalidate()
+    this.callbacks.onFollowUpModeChanged?.(false)
   }
 
   setRuns(runs: readonly RecentRunItem[]): void {
@@ -397,18 +398,17 @@ export class ResumePickerPane implements Component, Focusable {
 
       const followUpEligible = isFollowUpEligibleRunStatus(selected.status)
       const isNarrow = resolveViewportBreakpoint(safeWidth) === 'narrow'
-      const actionLine = resumable
-        ? `  ${theme.hotkey('Enter', true)} ${theme.style('Resume Run', 'Z10', undefined, { bold: true })}   ${theme.hotkey('i', true)} ${theme.style('Inspect (read-only)', 'Z9')}`
-        : followUpEligible
-          ? isNarrow
-            ? `  ${theme.hotkey('f', true)} ${theme.style('Follow up a0', 'Z10', undefined, { bold: true })}  ${theme.hotkey('Enter/i', true)} ${theme.style('Inspect', 'Z9')}`
-            : `  ${theme.hotkey('f', true)} ${theme.style('Follow up with a0', 'Z10', undefined, { bold: true })}   ${theme.hotkey('Enter/i', true)} ${theme.style('Inspect (read-only)', 'Z9')}`
-          : `  ${theme.hotkey('Enter/i', true)} ${theme.style('Inspect (read-only)', 'Z10', undefined, { bold: true })}`
-      lines.push(theme.paintLine(actionLine, safeWidth, 'Z4'))
-
-      if (this.followUpRun !== undefined) {
+      if (this.followUpRun === undefined) {
+        const actionLine = resumable
+          ? `  ${theme.hotkey('Enter', true)} ${theme.style('Resume Run', 'Z10', undefined, { bold: true })}   ${theme.hotkey('i', true)} ${theme.style('Inspect (read-only)', 'Z9')}`
+          : followUpEligible
+            ? isNarrow
+              ? `  ${theme.hotkey('f', true)} ${theme.style('Follow up a0', 'Z10', undefined, { bold: true })}  ${theme.hotkey('Enter/i', true)} ${theme.style('Inspect', 'Z9')}`
+              : `  ${theme.hotkey('f', true)} ${theme.style('Follow up with a0', 'Z10', undefined, { bold: true })}   ${theme.hotkey('Enter/i', true)} ${theme.style('Inspect (read-only)', 'Z9')}`
+            : `  ${theme.hotkey('Enter/i', true)} ${theme.style('Inspect (read-only)', 'Z10', undefined, { bold: true })}`
+        lines.push(theme.paintLine(actionLine, safeWidth, 'Z4'))
+      } else {
         const shortId = truncateToWidth(this.followUpRun.id, isNarrow ? 18 : 28, '…', false)
-        const dockHeaderLeft = `${theme.style('▎', 'FILTRATION', undefined, { bold: true })} ${theme.style('FOLLOW UP →', 'Z8')} ${theme.style('a0', 'FILTRATION', undefined, { bold: true })} ${theme.style(`(${shortId})`, 'Z8')}`
         const dockHeaderRight =
           safeWidth >= 70
             ? theme.style('[Enter] Send · [Esc] Cancel ', 'Z8')
@@ -416,22 +416,17 @@ export class ResumePickerPane implements Component, Focusable {
               ? theme.style('[Enter] [Esc] ', 'Z8')
               : ''
         lines.push(theme.paintLine(theme.style('─'.repeat(safeWidth), 'Z5'), safeWidth, 'Z4'))
-        lines.push(theme.alignLeftRight(dockHeaderLeft, dockHeaderRight, safeWidth, 'Z4'))
-        if (safeWidth >= 3) {
-          const inputLines = this.followUpInput.render(safeWidth - 2)
-          const rawInputLine = inputLines[0] ?? ''
-          lines.push(
-            theme.paintLine(
-              `${theme.style('▎', 'FILTRATION', undefined, { bold: true })} ${rawInputLine}`,
-              safeWidth,
-              'Z4',
-            ),
-          )
-        } else {
-          const inputLines = this.followUpInput.render(safeWidth)
-          lines.push(theme.paintLine(inputLines[0] ?? '', safeWidth, 'Z4'))
-        }
-        lines.push(theme.paintLine(theme.style('─'.repeat(safeWidth), 'Z5'), safeWidth, 'Z2'))
+        lines.push(
+          ...renderPromptDockLines({
+            theme,
+            width: safeWidth,
+            promptPrefix: 'FOLLOW UP →',
+            targetLabel: 'a0',
+            targetDetail: `(${shortId})`,
+            headerRight: dockHeaderRight,
+            input: this.followUpInput,
+          }),
+        )
       }
     }
 

@@ -1,4 +1,4 @@
-import { stripTerminalSequences, visibleWidth } from '@earendil-works/pi-tui'
+import { colorToRgb, stripTerminalSequences, visibleWidth } from '@earendil-works/pi-tui'
 import { describe, expect, it } from 'vitest'
 import type { RecentRunItem } from './launcher-types'
 import { ResumePickerPane } from './resume-picker'
@@ -278,10 +278,26 @@ describe('ResumePickerPane', () => {
 
       picker.handleInput('f')
       expect(picker.isFollowUpInputOpen()).toBe(true)
+      const { r, g, b } = colorToRgb(theme.colors.FILTRATION)
+      const filtrationRgb = `${String(r)};${String(g)};${String(b)}`
       for (const width of [60, 90, 140]) {
         const lines = picker.render(width)
         const plain = stripTerminalSequences(lines.join('\n'))
         expect(plain).toContain('FOLLOW UP → a0')
+        // Disabled [f] / [Enter/i] actionLine must be hidden while inline input is open
+        expect(plain).not.toContain('Follow up with a0')
+        expect(plain).not.toContain('Inspect (read-only)')
+        const followUpIdx = lines.findIndex((line) =>
+          stripTerminalSequences(line).includes('FOLLOW UP → a0'),
+        )
+        expect(followUpIdx).toBeGreaterThan(0)
+        // Lines above the inline FOLLOW UP dock must not contain stale FILTRATION hotkeys
+        if (color === 'truecolor') {
+          const detailLinesAboveDock = lines.slice(followUpIdx - 4, followUpIdx - 1)
+          for (const detailLine of detailLinesAboveDock) {
+            expect(detailLine).not.toContain(filtrationRgb)
+          }
+        }
         for (const line of lines) {
           expect(visibleWidth(line)).toBeLessThanOrEqual(width)
           if (color === 'none') {

@@ -408,6 +408,7 @@ export class ExposureLauncherTui {
 
   private removeInputListener: (() => void) | undefined
   private started = false
+  private pendingRevealFollowUp = false
   private resolvedAction: LauncherAction | undefined
   private pendingResolve: ((action: LauncherAction) => void) | undefined
 
@@ -485,11 +486,20 @@ export class ExposureLauncherTui {
           this.tui.requestRender()
         }
       },
-      onFollowUpModeChanged: () => {
+      onFollowUpModeChanged: (open) => {
         this.resumePicker.focused = this.inputRouter.focused && this.activeTab === 'recent-runs'
         this.syncBottomRail()
-        if (this.started) {
-          this.tui.requestRender()
+        if (open) {
+          this.pendingRevealFollowUp = true
+          if (this.started) {
+            this.revealResumePickerFollowUp()
+            this.tui.requestRender()
+          }
+        } else {
+          this.pendingRevealFollowUp = false
+          if (this.started) {
+            this.tui.requestRender()
+          }
         }
       },
     })
@@ -573,6 +583,21 @@ export class ExposureLauncherTui {
     }
   }
 
+  private revealResumePickerFollowUp(): void {
+    const viewportHeight = this.resumePickerScrollView.viewportHeight
+    if (viewportHeight > 0) {
+      const contentWidth = this.resumePickerScrollView.getContentWidth(this.terminal.columns)
+      const contentHeight = this.resumePicker.render(contentWidth).length
+      this.resumePickerScrollView.updateLayout(contentHeight, viewportHeight, () => {
+        if (this.started) {
+          this.tui.requestRender()
+        }
+      })
+    }
+    this.resumePickerScrollView.scrollToEnd()
+    this.pendingRevealFollowUp = false
+  }
+
   getActiveTab(): LauncherTab {
     return this.activeTab
   }
@@ -615,6 +640,10 @@ export class ExposureLauncherTui {
     this.configurator.focused = this.activeTab === 'new-run'
     this.resumePicker.focused = this.activeTab === 'recent-runs'
     this.tui.renderNow()
+    if (this.pendingRevealFollowUp) {
+      this.revealResumePickerFollowUp()
+      this.tui.renderNow()
+    }
   }
 
   stop(): void {
@@ -652,6 +681,11 @@ export class ExposureLauncherTui {
     tempTui.setLayoutRoot(this.layoutRoot)
     tempTui.start()
     tempTui.renderNow()
+    if (this.pendingRevealFollowUp) {
+      this.pendingRevealFollowUp = false
+      this.resumePickerScrollView.scrollToEnd()
+      tempTui.renderNow()
+    }
     const lines = tempTui.getScreenLines()
     tempTui.stop({ preserveScreen: true })
     return lines

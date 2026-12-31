@@ -650,4 +650,235 @@ describe('orchestrator/follow-up stateful lifecycle', () => {
     })
     await expect(missingOrch.followUp('hello')).rejects.toThrow(OrchestratorError)
   })
+
+  it('preserves FollowUpOptions (promotionStrategy and outputDir) across triggerImmediateResolution on win', async () => {
+    const repoDir = initTempGitRepo()
+    const customOutDir = makeTempDir('sprawl-followup-out-')
+    const detection = await detectWorkspace(repoDir)
+    const wm = createWorkspaceManager({ runId: 'followup-opts', detection })
+    await wm.init()
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    const driver = createScriptedDriver('agy', async (ctx) => {
+      if (ctx.options.resumeSessionId === undefined) {
+        writeFileSync(join(ctx.options.workspacePath, 'app.txt'), 'wave-1-branch\n', 'utf8')
+        await ctx.mcpCall('propose_solution', { summary: 'Wave 1 branch win' })
+      } else {
+        writeFileSync(join(ctx.options.workspacePath, 'app.txt'), 'wave-2-patched\n', 'utf8')
+        await ctx.mcpCall('propose_solution', { summary: 'Wave 2 patch + export win' })
+      }
+      ctx.queue.push({ type: 'turn_complete' })
+    })
+
+    const orch = createSwarmOrchestrator({
+      store,
+      workspaceManager: wm,
+      drivers: new Map<HarnessKind, CliDriver>([
+        ['agy', driver],
+        ['pi', driver],
+      ]),
+      config: makeConfig({ verify: 'true', verifyMode: 'pass-fail' }),
+      prompt: 'Verify follow-up promotion options',
+      runId: 'followup-opts',
+      watchdog: { intervalMs: 50 },
+    })
+    activeOrchestrators.push(orch)
+
+    const res1 = await orch.start()
+    expect(res1.outcome).toBe('solved')
+    expect(res1.promotion?.mode).toBe('repo')
+    if (res1.promotion?.mode === 'repo') {
+      expect(res1.promotion.strategy).toBe('branch')
+    }
+    expect(readFileSync(join(repoDir, 'app.txt'), 'utf8').trim()).toBe('initial')
+
+    const res2 = await orch.followUp('Apply as patch and export report', {
+      promotionStrategy: 'patch',
+      outputDir: customOutDir,
+    })
+    expect(res2.outcome).toBe('solved')
+    expect(res2.promotion?.mode).toBe('repo')
+    if (res2.promotion?.mode === 'repo') {
+      expect(res2.promotion.strategy).toBe('patch')
+      expect(res2.promotion.patchApplied).toBe(true)
+      expect(res2.promotion.exportedReportPath).toBe(join(customOutDir, 'SPRAWL_REPORT.md'))
+    }
+    expect(existsSync(join(customOutDir, 'SPRAWL_REPORT.md'))).toBe(true)
+    expect(readFileSync(join(repoDir, 'app.txt'), 'utf8').trim()).toBe('wave-2-patched')
+  })
+
+  it('rejects non-terminal runs (running and paused_human) with INVALID_STATE without cancelling active agents', async () => {
+    for (const activeStatus of ['running', 'paused_human'] as const) {
+      const workDir = makeTempDir(`sprawl-followup-${activeStatus}-`)
+      const detection = await detectWorkspace(workDir)
+      const runId = `active-${activeStatus}`
+      const wm = createWorkspaceManager({ runId, detection })
+      await wm.init()
+      const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+      openStores.push(store)
+
+      const { run, channels } = store.createRun({
+        id: runId,
+        prompt: 'Active run should reject follow-up',
+        mode: 'non-repo',
+        workspaceMode: 'sandbox',
+        rootPath: workDir,
+        branchFactor: 2,
+        maxDepth: 2,
+        maxAgents: 6,
+        maxConcurrent: 2,
+      })
+      store.createAgent({
+        id: 'a0',
+        runId: run.id,
+        depth: 0,
+        hypothesis: 'Lead',
+        angle: 'Coord',
+        profileName: 'agy-high',
+        harness: 'agy',
+        status: 'sleeping',
+        workspacePath: join(wm.directories.sandboxesDir, 'a0'),
+        scopedChannelId: channels.rootScoped.id,
+      })
+      store.createAgent({
+        id: 'a1',
+        runId: run.id,
+        parentId: 'a0',
+        depth: 1,
+        hypothesis: 'Active worker',
+        angle: 'Angle',
+        profileName: 'pi-default',
+        harness: 'pi',
+        status: 'running',
+        workspacePath: join(wm.directories.sandboxesDir, 'a1'),
+        scopedChannelId: channels.rootScoped.id,
+      })
+      if (activeStatus === 'paused_human') {
+        store.updateRunStatus(run.id, 'paused_human')
+      }
+
+      const driver = createScriptedDriver('agy', (ctx) => {
+        ctx.queue.push({ type: 'turn_complete' })
+      })
+      const orch = createSwarmOrchestrator({
+        store,
+        workspaceManager: wm,
+        drivers: new Map<HarnessKind, CliDriver>([
+          ['agy', driver],
+          ['pi', driver],
+        ]),
+        config: makeConfig(),
+        runId,
+        resume: true,
+      })
+      activeOrchestrators.push(orch)
+
+      await expect(orch.followUp('Do not corrupt active run')).rejects.toMatchObject({
+        name: 'OrchestratorError',
+        code: 'INVALID_STATE',
+      })
+      expect(store.getRun(run.id)?.status).toBe(activeStatus)
+      expect(store.getAgent('a1')?.status).toBe('running')
+    }
+  })
+
+  it('preserves live updateGuardrails() edits (maxConcurrent, maxAgents, maxTimeMs, maxCost, and null sentinels) in SQLite and SwarmWatchdog across in-session follow-ups', async () => {
+    const workDir = makeTempDir('sprawl-followup-guardrails-')
+    const detection = await detectWorkspace(workDir)
+    const wm = createWorkspaceManager({ runId: 'followup-guardrails', detection })
+    await wm.init()
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    let currentMs = 1_000
+    let observedWave2MaxConcurrent = -1
+    const events: OrchestratorEvent[] = []
+    let orchRef: SwarmOrchestrator | undefined
+
+    const driver = createScriptedDriver('agy', async (ctx) => {
+      if (ctx.options.resumeSessionId === undefined) {
+        await ctx.mcpCall('propose_solution', { summary: 'Wave 1 done' })
+        ctx.queue.push({ type: 'turn_complete' })
+        return
+      }
+      if (ctx.options.initialPrompt.includes('Wave 2 cleared caps')) {
+        observedWave2MaxConcurrent = orchRef?.getSnapshot().maxConcurrent ?? -1
+        // Advance far beyond initial 500ms maxTimeMs; cleared null cap must prevent max_time violation
+        currentMs += 10_000
+        await new Promise((resolve) => setTimeout(resolve, 40))
+        await ctx.mcpCall('propose_solution', { summary: 'Wave 2 survived beyond old maxTimeMs' })
+        ctx.queue.push({ type: 'turn_complete' })
+        return
+      }
+      if (ctx.options.initialPrompt.includes('Wave 3 tight time cap')) {
+        // Stay busy while clock crosses the newly-configured 200ms maxTimeMs cap
+        currentMs += 500
+        await new Promise((resolve) => setTimeout(resolve, 120))
+        ctx.queue.push({ type: 'turn_complete' })
+      }
+    })
+
+    const orch = createSwarmOrchestrator({
+      store,
+      workspaceManager: wm,
+      drivers: new Map<HarnessKind, CliDriver>([
+        ['agy', driver],
+        ['pi', driver],
+      ]),
+      config: makeConfig({
+        maxConcurrent: 2,
+        maxAgents: 10,
+        maxTimeMs: 500,
+        maxCost: 1.5,
+        verify: 'true',
+        verifyMode: 'pass-fail',
+      }),
+      prompt: 'Test live guardrail persistence',
+      runId: 'followup-guardrails',
+      nowMs: () => currentMs,
+      watchdog: { intervalMs: 15 },
+      onEvent: (ev) => events.push(ev),
+    })
+    orchRef = orch
+    activeOrchestrators.push(orch)
+
+    const res1 = await orch.start()
+    expect(res1.outcome).toBe('solved')
+
+    // Simulate live [c] Config edits during post-completion: raise maxConcurrent, lower maxAgents, clear maxTimeMs & maxCost to null
+    orch.updateGuardrails({
+      maxConcurrent: 5,
+      maxAgents: 8,
+      maxTimeMs: null,
+      maxCost: null,
+    })
+
+    const res2 = await orch.followUp('Wave 2 cleared caps')
+    expect(res2.outcome).toBe('solved')
+    expect(observedWave2MaxConcurrent).toBe(5)
+    expect(events.some((ev) => ev.type === 'cap_reached' && ev.cap === 'max_time')).toBe(false)
+
+    const afterWave2 = store.getRun('followup-guardrails')!
+    expect(afterWave2.maxConcurrent).toBe(5)
+    expect(afterWave2.maxAgents).toBe(8)
+    expect(afterWave2.config['maxTimeMs']).toBeNull()
+    expect(afterWave2.config['maxCost']).toBeNull()
+
+    // Now set explicit tighter caps via [c] Config and verify fresh SwarmWatchdog enforces them in Wave 3
+    orch.updateGuardrails({
+      maxConcurrent: 3,
+      maxTimeMs: 200,
+      maxCost: 4.5,
+    })
+
+    const res3 = await orch.followUp('Wave 3 tight time cap')
+    expect(res3.outcome).toBe('caps_exhausted')
+    expect(events.some((ev) => ev.type === 'cap_reached' && ev.cap === 'max_time')).toBe(true)
+
+    const afterWave3 = store.getRun('followup-guardrails')!
+    expect(afterWave3.maxConcurrent).toBe(3)
+    expect(afterWave3.config['maxTimeMs']).toBe(200)
+    expect(afterWave3.config['maxCost']).toBe(4.5)
+  })
 })

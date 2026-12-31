@@ -24,6 +24,41 @@ import {
 
 const EMPTY_LINES: readonly string[] = Object.freeze([])
 
+export const FOLLOW_UP_INPUT_PLACEHOLDER = 'Ask a0 a follow-up question or refinement…'
+
+export function renderPromptDockLines(params: {
+  readonly theme: ExposureTheme
+  readonly width: number
+  readonly promptPrefix: string
+  readonly targetLabel: string
+  readonly targetDetail?: string
+  readonly headerRight: string
+  readonly input: Input
+}): readonly [string, string, string] {
+  const { theme, width, promptPrefix, targetLabel, targetDetail, headerRight, input } = params
+  const detailPart = targetDetail ? ` ${theme.style(targetDetail, 'Z8')}` : ''
+  const headerLeft = `${theme.style('▎', 'FILTRATION', undefined, { bold: true })} ${theme.style(promptPrefix, 'Z8')} ${theme.style(targetLabel, 'FILTRATION', undefined, { bold: true })}${detailPart}`
+  const topRow = theme.alignLeftRight(headerLeft, headerRight, width, 'Z4')
+
+  let middleRow: string
+  if (width >= 3) {
+    const inputLines = input.render(width - 2)
+    const rawInputLine = inputLines[0] ?? ''
+    middleRow = theme.paintLine(
+      `${theme.style('▎', 'FILTRATION', undefined, { bold: true })} ${rawInputLine}`,
+      width,
+      'Z4',
+    )
+  } else {
+    const inputLines = input.render(width)
+    const rawInputLine = inputLines[0] ?? ''
+    middleRow = theme.paintLine(rawInputLine, width, 'Z4')
+  }
+
+  const bottomRow = theme.paintLine(theme.style('─'.repeat(width), 'Z5'), width, 'Z2')
+  return [topRow, middleRow, bottomRow]
+}
+
 export interface SteerDockCallbacks {
   readonly onSubmit: (target: SteerTarget, message: string) => void
   readonly onFollowUpSubmit?: (message: string) => void
@@ -55,7 +90,7 @@ export class SteerDockComponent implements Component, Focusable {
     })
     this.followUpInput = new Input({
       prompt: '▸ ',
-      placeholder: 'Ask a0 a follow-up question or refinement…',
+      placeholder: FOLLOW_UP_INPUT_PLACEHOLDER,
       placeholderStyle: (text: string) => theme.style(text, 'Z7'),
     })
 
@@ -203,7 +238,6 @@ export class SteerDockComponent implements Component, Focusable {
     const targetLabel = isFollowUp ? 'a0' : target.scope === 'global' ? '#global' : target.agentId
     const promptPrefix = isFollowUp ? 'FOLLOW UP →' : 'STEER →'
 
-    const headerLeft = `${theme.style('▎', 'FILTRATION', undefined, { bold: true })} ${theme.style(promptPrefix, 'Z8')} ${theme.style(targetLabel, 'FILTRATION', undefined, { bold: true })}`
     const headerRight = isFollowUp
       ? safeWidth >= 70
         ? theme.style('[Enter] Send · [Esc] Close ', 'Z8')
@@ -215,28 +249,16 @@ export class SteerDockComponent implements Component, Focusable {
         : safeWidth >= 36
           ? theme.style('[Tab] [Enter] [Esc] ', 'Z8')
           : ''
-    const topRow = theme.alignLeftRight(headerLeft, headerRight, safeWidth, 'Z4')
 
-    const input = this.activeInput()
-    let middleRow: string
-    if (safeWidth >= 3) {
-      const inputWidth = safeWidth - 2
-      const inputLines = input.render(inputWidth)
-      const rawInputLine = inputLines[0] ?? ''
-      middleRow = theme.paintLine(
-        `${theme.style('▎', 'FILTRATION', undefined, { bold: true })} ${rawInputLine}`,
-        safeWidth,
-        'Z4',
-      )
-    } else {
-      const inputLines = input.render(safeWidth)
-      const rawInputLine = inputLines[0] ?? ''
-      middleRow = theme.paintLine(rawInputLine, safeWidth, 'Z4')
-    }
-
-    const bottomRow = theme.paintLine(theme.style('─'.repeat(safeWidth), 'Z5'), safeWidth, 'Z2')
     this.cachedWidth = safeWidth
-    this.cachedLines = [topRow, middleRow, bottomRow]
+    this.cachedLines = renderPromptDockLines({
+      theme,
+      width: safeWidth,
+      promptPrefix,
+      targetLabel,
+      headerRight,
+      input: this.activeInput(),
+    })
     return this.cachedLines
   }
 }

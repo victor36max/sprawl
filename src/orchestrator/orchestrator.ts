@@ -29,6 +29,7 @@ import { completeRunFinalization, flushSqliteWal } from '@/orchestrator/finalize
 import {
   activateFollowUpLeadAndDeliver,
   initializeFollowUpRunRecord,
+  reconcilePersistedGuardrails,
 } from '@/orchestrator/follow-up'
 import type { ProfileHealthTracker } from '@/orchestrator/profile-health'
 import * as recovery from '@/orchestrator/recovery'
@@ -72,7 +73,7 @@ export class SwarmOrchestrator {
   private readonly store: SprawlStore
   private readonly workspaceManager: WorkspaceManager
   private readonly drivers: ReadonlyMap<HarnessKind, CliDriver>
-  private readonly config: ResolvedRunConfig
+  private config: ResolvedRunConfig
   private readonly options: SwarmOrchestratorOptions
   private readonly clock: Clock | undefined
   private readonly nowMs: () => number
@@ -311,13 +312,15 @@ export class SwarmOrchestrator {
   }
 
   updateGuardrails(patch: RuntimeGuardrailPatch): RunRecord {
-    return applyRuntimeGuardrails({
+    const updated = applyRuntimeGuardrails({
       runId: this.requireActiveRunId(),
       store: this.store,
       semaphore: this.semaphore,
       watchdog: this.watchdog,
       patch,
     })
+    this.config = reconcilePersistedGuardrails(updated, this.config)
+    return updated
   }
 
   async pause(reason = 'Paused by user'): Promise<void> {
@@ -472,11 +475,15 @@ export class SwarmOrchestrator {
       store: this.store,
       workspaceManager: this.workspaceManager,
       config: this.config,
+      preservePersistedGuardrails: this.runId !== null,
       runId: this.runId ?? this.options.runId,
       message,
       options,
     })
     const { run } = initialized
+    if (initialized.effectiveConfig !== undefined) {
+      this.config = initialized.effectiveConfig
+    }
     this.lastProcessedEventId = initialized.lastProcessedEventId
     this.runId = run.id
     this.resetWaveRuntimeState({
@@ -919,8 +926,12 @@ export class SwarmOrchestrator {
       return
     }
     this.winningProposalId = params.proposalId
-    this.winningPromotionStrategy = params.promotionStrategy
-    this.winningOutputDir = params.outputDir
+    if (params.promotionStrategy !== undefined) {
+      this.winningPromotionStrategy = params.promotionStrategy
+    }
+    if (params.outputDir !== undefined) {
+      this.winningOutputDir = params.outputDir
+    }
 
     const winningProposal = this.store.getProposal(params.proposalId)
     const winnerAgentId = winningProposal?.agentId ?? null

@@ -442,6 +442,14 @@ export class ExposureRecordTui {
       : this.splitInspector.getActiveScrollView()
   }
 
+  scrollInspectorToStart(): void {
+    this.splitInspector.getActiveScrollView().scrollToStart()
+    this.narrowInspector.getActiveScrollView().scrollToStart()
+    if (this.started) {
+      this.tui.requestRender()
+    }
+  }
+
   start(): void {
     if (this.started) {
       return

@@ -388,6 +388,8 @@ export class TuiOrchestratorBridge {
     this.postCompletionActive = true
     this.pendingPostCompletionAction = null
     this.sync()
+    this.app.selectPane('findings')
+    this.app.scrollInspectorToStart()
   }
 
   waitForPostCompletionAction(): Promise<PostCompletionAction> {

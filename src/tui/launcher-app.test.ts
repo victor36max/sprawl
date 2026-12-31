@@ -579,4 +579,64 @@ describe('ExposureLauncherTui', () => {
       prompt: 'q12 deeper audit',
     })
   })
+
+  it('scrolls resumePickerScrollView to end on short 24-row terminals when pressing [f] so FOLLOW UP → a0 input is visible', async () => {
+    const manyRuns: RecentRunItem[] = Array.from({ length: 10 }, (_, idx) => ({
+      id: `run-20261230-r${String(idx + 1).padStart(2, '0')}`,
+      status: 'completed',
+      mode: 'non-repo',
+      workspaceMode: 'sandbox',
+      prompt: `Completed run ${String(idx + 1)} investigating distributed consensus and failover`,
+      totalAgents: 5,
+      maxAgents: 20,
+      maxDepthReached: 1,
+      maxDepth: 3,
+      bestScore: null,
+      verifyDirection: null,
+      updatedAt: '2026-12-30T14:00:00.000Z',
+      ageLabel: `${String(idx + 1)}h`,
+      reportPath: '/tmp/SPRAWL_REPORT.md',
+    }))
+
+    for (const width of [60, 90]) {
+      const term = new VirtualTerminal({ columns: width, rows: 24 })
+      const launcher = new ExposureLauncherTui({
+        draft: makeDraft(),
+        recentRuns: manyRuns,
+        workspaceLabel: 'sprawl',
+        workspaceMode: 'repo',
+        initialTab: 'recent-runs',
+        terminal: term,
+        themeOptions: { color: 'truecolor' },
+        onSaveDefaults: () => '/tmp/.sprawl/config.json',
+      })
+
+      const runPromise = launcher.run()
+      expect(launcher.resumePickerScrollView.scrollTop).toBe(0)
+
+      term.sendInput('f')
+      launcher.tui.renderNow()
+
+      expect(launcher.resumePicker.isFollowUpInputOpen()).toBe(true)
+      expect(launcher.resumePickerScrollView.scrollTop).toBeGreaterThan(0)
+      const visibleLines = launcher.tui.getScreenLines()
+      const plainScreen = stripTerminalSequences(visibleLines.join('\n'))
+      expect(plainScreen).toContain('FOLLOW UP → a0')
+      expect(plainScreen).toContain('▸')
+      expect(plainScreen).not.toContain('Follow up with a0')
+      for (const line of visibleLines) {
+        expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+      }
+
+      for (const ch of 'narrow check') {
+        term.sendInput(ch)
+      }
+      term.sendInput('\r')
+      expect(await runPromise).toEqual({
+        kind: 'follow-up',
+        runId: 'run-20261230-r01',
+        prompt: 'narrow check',
+      })
+    }
+  })
 })
