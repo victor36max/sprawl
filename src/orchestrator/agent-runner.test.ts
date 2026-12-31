@@ -5171,4 +5171,225 @@ describe('AgentRunner', () => {
 
     await runner.stopAll('SIGTERM')
   })
+
+  it('ignores stray stream events on a sleeping warm session (holdsSlot=false) and does not arm lastSleepingActivityMs on warm wake before clean exit', async () => {
+    const root = makeTempDir('sprawl-runner-sleeping-stray-')
+    const detection = await detectWorkspace(root)
+    const wm = createWorkspaceManager({ runId: 'runner-sleeping-stray', detection })
+    await wm.init()
+
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    const { run, channels } = store.createRun({
+      id: 'runner-sleeping-stray',
+      prompt: 'Prevent lastSleepingActivityMs leaks on sleeping warm sessions',
+      mode: 'non-repo',
+      rootPath: root,
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 6,
+      maxConcurrent: 2,
+    })
+
+    const wsA1 = await wm.createRootWorkspace('a1')
+    const a1 = store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Worker for stray sleeping events',
+      angle: 'Idle warm session check',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'queued',
+      workspacePath: wsA1.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    const wsA0 = await wm.createRootWorkspace('a0')
+    const a0 = store.createAgent({
+      id: 'a0',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Lead coordinator',
+      angle: 'Warm wake clean exit check',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'queued',
+      workspacePath: wsA0.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    const queues = new Map<string, AsyncEventQueue<AgentTurnEvent>>()
+    const driver: CliDriver = {
+      kind: 'agy',
+      async checkAvailable() {
+        return { available: true }
+      },
+      async start(opts) {
+        const q = new AsyncEventQueue<AgentTurnEvent>()
+        queues.set(opts.agentId, q)
+        return {
+          pid: 99998,
+          sessionId: `sess-${opts.agentId}`,
+          events: () => q,
+          async sendTurn() {},
+          async stop() {
+            q.close()
+          },
+        }
+      },
+    }
+
+    let now = 1_000
+    const sem = new ConcurrencySemaphore(2)
+    const router = new MessageRouter({ store, runId: run.id, onWakeAgent: () => {} })
+    const wd = new SwarmWatchdog({
+      store,
+      runId: run.id,
+      startedAtMs: now,
+      nowMs: () => now,
+      config: { defaultIdleMs: 180_000, leadFramingTurnBudget: 3 },
+      isAgentInTurn: (id) => router.isInTurn(id),
+    })
+
+    const statusChanges: Array<{
+      readonly agentId: string
+      readonly from: string
+      readonly to: string
+    }> = []
+    const outputWaiters = new Map<string, () => void>()
+    const sleptWaiters = new Map<string, () => void>()
+    const exitWaiters = new Map<string, () => void>()
+
+    const runner = trackRunner(
+      new AgentRunner({
+        runId: run.id,
+        store,
+        workspaceManager: wm,
+        drivers: new Map<HarnessKind, CliDriver>([['agy', driver]]),
+        config: CONFIG,
+        semaphore: sem,
+        router,
+        watchdog: wd,
+        callbacks: {
+          emit: (event) => {
+            if (event.type === 'agent_status_changed') {
+              statusChanges.push({
+                agentId: event.agent.id,
+                from: event.previousStatus,
+                to: event.agent.status,
+              })
+            }
+            if (event.type === 'agent_output') {
+              const resolve = outputWaiters.get(event.agentId)
+              outputWaiters.delete(event.agentId)
+              resolve?.()
+            }
+          },
+          getMcpEndpointUrl: () => '',
+          isRunActive: () => true,
+          onReconcileStore: async () => {},
+          onCheckRunCaps: async () => false,
+          onStallDetected: async () => {},
+          onAgentFailed: async () => {},
+          onAgentSlept: (agent) => {
+            const resolve = sleptWaiters.get(agent.id)
+            sleptWaiters.delete(agent.id)
+            resolve?.()
+          },
+          onSessionExited: (agentId) => {
+            const resolve = exitWaiters.get(agentId)
+            exitWaiters.delete(agentId)
+            resolve?.()
+          },
+          onScheduleWake: () => {},
+        },
+      }),
+    )
+
+    const waitOutput = (agentId: string) =>
+      new Promise<void>((resolve) => {
+        outputWaiters.set(agentId, resolve)
+      })
+    const waitSlept = (agentId: string) =>
+      new Promise<void>((resolve) => {
+        sleptWaiters.set(agentId, resolve)
+      })
+    const waitExit = (agentId: string) =>
+      new Promise<void>((resolve) => {
+        exitWaiters.set(agentId, resolve)
+      })
+
+    // Case 1: Stray stream events on a sleeping warm session (holdsSlot === false) must neither
+    // restore running nor arm lastSleepingActivityMs / suppress sat sleeping.
+    await sem.acquire(a1.id)
+    expect(await runner.startOrWakeAgent(a1.id, { resumed: false, isWake: false })).toBe(true)
+    const a1Slept = waitSlept(a1.id)
+    queues.get(a1.id)?.push({ type: 'turn_complete' })
+    await a1Slept
+    expect(store.getAgent(a1.id)?.status).toBe('sleeping')
+    expect(runner.getLiveSession(a1.id)?.holdsSlot).toBe(false)
+    expect(sem.hasActive(a1.id)).toBe(false)
+
+    // Emit stray text, tool_call, and tool_result at t = 121s while warm session holds no slot
+    now += 120_000
+    const stray1 = waitOutput(a1.id)
+    queues.get(a1.id)?.push({ type: 'text', text: 'stray late text chunk' })
+    await stray1
+    const stray2 = waitOutput(a1.id)
+    queues.get(a1.id)?.push({ type: 'tool_call', toolName: 'bash', toolArgs: { command: 'true' } })
+    await stray2
+    const stray3 = waitOutput(a1.id)
+    queues.get(a1.id)?.push({ type: 'tool_result', toolName: 'bash', toolOutput: 'ok' })
+    await stray3
+
+    expect(store.getAgent(a1.id)?.status).toBe('sleeping')
+    expect(
+      statusChanges.filter(
+        (c) => c.agentId === a1.id && c.from === 'sleeping' && c.to === 'running',
+      ),
+    ).toHaveLength(0)
+
+    // Advance only 65s past the stray events (total 185s since lastProgressMs): sat sleeping MUST fire
+    now += 65_000
+    const straySweep = wd.sweep()
+    const a1Stall = straySweep.stalls.find((s) => s.agent.id === a1.id)
+    expect(a1Stall?.reason).toBe('time_budget_exceeded')
+    expect(a1Stall?.detail).toContain('sat sleeping')
+
+    // Case 2: Waking a sleeping warm session (wakeWarmSession) transitions to running BEFORE
+    // recording activity, so clean exit without turn_complete does not leave lastSleepingActivityMs armed.
+    now = 1_000
+    await sem.acquire(a0.id)
+    expect(await runner.startOrWakeAgent(a0.id, { resumed: false, isWake: false })).toBe(true)
+    const a0Slept = waitSlept(a0.id)
+    queues.get(a0.id)?.push({ type: 'turn_complete' })
+    await a0Slept
+    expect(store.getAgent(a0.id)?.status).toBe('sleeping')
+    expect(runner.hasLiveSession(a0.id)).toBe(true)
+
+    // Advance to t = 161s (within 180s budget), wake a0 via warm session, then exit cleanly without turn_complete.
+    now += 160_000
+    router.enqueueDirectPrompt(a0.id, 'Nudge lead framing')
+    await sem.acquire(a0.id)
+    expect(await runner.startOrWakeAgent(a0.id, { resumed: true, isWake: true })).toBe(true)
+    expect(store.getAgent(a0.id)?.status).toBe('running')
+
+    const a0Exited = waitExit(a0.id)
+    queues.get(a0.id)?.push({ type: 'exit', exitCode: 0 })
+    queues.get(a0.id)?.close()
+    await a0Exited
+    expect(store.getAgent(a0.id)?.status).toBe('sleeping')
+
+    // Advance only 25s past wake/clean-exit (185s since lastProgressMs): sat sleeping MUST fire
+    // (proving wakeWarmSession did NOT arm lastSleepingActivityMs while status was still sleeping).
+    now += 25_000
+    const postWakeSweep = wd.sweep()
+    const a0Stall = postWakeSweep.stalls.find((s) => s.agent.id === a0.id)
+    expect(a0Stall?.reason).toBe('time_budget_exceeded')
+    expect(a0Stall?.detail).toContain('sat sleeping')
+
+    await runner.stopAll('SIGTERM')
+  })
 })

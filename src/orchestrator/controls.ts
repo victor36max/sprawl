@@ -168,7 +168,10 @@ export function recordMessageWatchdogProgress(
   if (senderAgentId === null) {
     return
   }
-  watchdog.recordActivity(senderAgentId)
+  const sender = store.getAgent(senderAgentId)
+  if (sender !== null && sender.status === 'running') {
+    watchdog.recordActivity(senderAgentId)
+  }
   if (channel.kind === 'findings') {
     watchdog.recordFindingPosted(senderAgentId, body)
     return

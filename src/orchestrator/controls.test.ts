@@ -1087,5 +1087,102 @@ describe('orchestrator/controls', () => {
     store.transitionAgentStatus(a0.id, 'failed')
     notifyParentOfSolutionProposal(store, router, p2, true)
     expect(router.hasPendingDirectPrompts(a1.id)).toBe(true)
+    router.drainWakeDigest(a1.id)
+
+    // 5. When parent is actively running (mid-turn), notifyParentOfSolutionProposal queues the
+    // direct prompt for turn-boundary delivery without dropping it
+    store.transitionAgentStatus(a1.id, 'running')
+    notifyParentOfSolutionProposal(store, router, p2, true)
+    expect(router.hasPendingDirectPrompts(a1.id)).toBe(true)
+    const digest = router.drainWakeDigest(a1.id)
+    expect(digest.action).toBe('send_turn')
+    if (digest.action === 'send_turn') {
+      expect(digest.message).toContain(`Child branch \`${a1Sub.id}\` called \`propose_solution\``)
+      expect(digest.message).toContain('Deep slice')
+    }
+  })
+
+  it('does not arm lastSleepingActivityMs when recordMessageWatchdogProgress reconciles non-progress messages for a sleeping sender', () => {
+    const store = SprawlStore.open(':memory:')
+    openStores.push(store)
+
+    const { run, channels } = store.createRun({
+      id: 'ctrl-sleeping-msg-progress',
+      prompt: 'Reconcile non-progress messages on sleeping sender',
+      mode: 'non-repo',
+      rootPath: '/tmp/sleeping-msg-progress',
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 6,
+      maxConcurrent: 2,
+    })
+
+    const sleepingWorker = store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Sleeping sender',
+      angle: 'Idle check',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'sleeping',
+      workspacePath: '/tmp/sleeping-msg-progress/a1',
+      scopedChannelId: channels.rootScoped.id,
+    })
+    const runningWorker = store.createAgent({
+      id: 'a2',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Running sender',
+      angle: 'Active check',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'running',
+      workspacePath: '/tmp/sleeping-msg-progress/a2',
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    let now = 1_000
+    const wd = new SwarmWatchdog({
+      store,
+      runId: run.id,
+      startedAtMs: now,
+      nowMs: () => now,
+      config: { defaultIdleMs: 180_000 },
+    })
+    wd.registerAgent(sleepingWorker.id)
+    wd.registerAgent(runningWorker.id)
+
+    // At t = 171s, reconcile non-progress messages (#dead-ends and #scoped) for both workers
+    now += 170_000
+    recordMessageWatchdogProgress(
+      store,
+      wd,
+      channels.deadEnds,
+      sleepingWorker.id,
+      'Dead end logged before sleep',
+    )
+    recordMessageWatchdogProgress(
+      store,
+      wd,
+      channels.rootScoped,
+      sleepingWorker.id,
+      'Scoped status note before sleep',
+    )
+    recordMessageWatchdogProgress(
+      store,
+      wd,
+      channels.deadEnds,
+      runningWorker.id,
+      'Dead end logged mid-turn',
+    )
+
+    // At t = 186s (15s after reconciled messages, >= 180s since lastProgressMs):
+    // sleepingWorker MUST stall with sat sleeping; runningWorker stays active via refreshed lastActivityMs.
+    now += 15_000
+    const sweep = wd.sweep()
+    expect(sweep.stalls.map((s) => s.agent.id)).toEqual([sleepingWorker.id])
+    expect(sweep.stalls[0]?.reason).toBe('time_budget_exceeded')
+    expect(sweep.stalls[0]?.detail).toContain('sat sleeping')
   })
 })

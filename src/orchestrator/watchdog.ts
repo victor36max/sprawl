@@ -364,6 +364,8 @@ export class SwarmWatchdog {
     const agent = this.store.getAgent(agentId)
     if (agent !== null && agent.status === 'sleeping') {
       tracker.lastSleepingActivityMs = now
+    } else {
+      tracker.lastSleepingActivityMs = null
     }
   }
 

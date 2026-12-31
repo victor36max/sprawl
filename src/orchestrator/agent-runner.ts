@@ -406,10 +406,11 @@ export class AgentRunner {
     }
 
     const previousStatus = agent.status
+    const runningAgent =
+      agent.status === 'running' ? agent : this.store.transitionAgentStatus(agent.id, 'running')
     this.watchdog.recordActivity(agent.id)
-    if (agent.status !== 'running') {
-      const updated = this.store.transitionAgentStatus(agent.id, 'running')
-      this.emitStatusChange(updated, previousStatus)
+    if (previousStatus !== 'running') {
+      this.emitStatusChange(runningAgent, previousStatus)
     }
 
     this.router.markTurnStarted(agent.id)
@@ -514,9 +515,9 @@ export class AgentRunner {
 
     const previousStatus = agent.status
     this.watchdog.registerAgent(agent.id)
-    this.watchdog.recordActivity(agent.id)
     const runningAgent =
       agent.status === 'running' ? agent : this.store.transitionAgentStatus(agent.id, 'running')
+    this.watchdog.recordActivity(agent.id)
     if (previousStatus !== 'running') {
       this.emitStatusChange(runningAgent, previousStatus)
     }
@@ -1172,8 +1173,8 @@ export class AgentRunner {
         const running = this.store.transitionAgentStatus(entry.agentId, 'running')
         this.emitStatusChange(running, 'sleeping')
       }
+      this.watchdog.recordActivity(entry.agentId)
     }
-    this.watchdog.recordActivity(entry.agentId)
   }
 
   private emitStatusChange(agent: AgentRecord, previousStatus: AgentRecord['status']): void {
