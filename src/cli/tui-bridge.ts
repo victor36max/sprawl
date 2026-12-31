@@ -29,6 +29,7 @@ import {
   ExposureRecordTui,
   type AgentNodeView,
   type CompletionSummaryView,
+  type ExposureAppearance,
   type ExposureState,
   type ExposureThemeOptions,
   type HumanGateProposalView,
@@ -86,6 +87,7 @@ export interface TuiBridgeOptions {
   readonly homeDir?: string
   readonly terminal?: Terminal
   readonly themeOptions?: ExposureThemeOptions
+  readonly initialDetectedAppearance?: ExposureAppearance
   readonly writeOutput?: (text: string) => void
   readonly logDirectory?: string
   readonly nowMs?: () => number
@@ -184,11 +186,24 @@ export class TuiOrchestratorBridge {
     this.startedAtMs = this.nowMs()
 
     const initialState = this.buildState()
+    const effectiveThemeOptions: ExposureThemeOptions | undefined =
+      options.themeOptions?.appearance !== undefined || options.themeOptions?.mode !== undefined
+        ? options.themeOptions
+        : this.config !== undefined
+          ? {
+              ...options.themeOptions,
+              mode: this.config.theme,
+            }
+          : options.themeOptions
+
     this.app = new ExposureRecordTui({
       state: initialState,
       deferShutdownSummary: true,
       ...(options.terminal !== undefined ? { terminal: options.terminal } : {}),
-      ...(options.themeOptions !== undefined ? { themeOptions: options.themeOptions } : {}),
+      ...(effectiveThemeOptions !== undefined ? { themeOptions: effectiveThemeOptions } : {}),
+      ...(options.initialDetectedAppearance !== undefined
+        ? { initialDetectedAppearance: options.initialDetectedAppearance }
+        : {}),
       ...(options.writeOutput !== undefined ? { writeOutput: options.writeOutput } : {}),
       ...(options.logDirectory !== undefined ? { logDirectory: options.logDirectory } : {}),
       actions: {
@@ -284,6 +299,9 @@ export class TuiOrchestratorBridge {
               ? { maxTime: formatDurationMs(guardrails.maxTimeMs) }
               : {}),
             ...(guardrails.maxCost !== undefined ? { maxCost: guardrails.maxCost } : {}),
+            ...(guardrails.theme !== undefined
+              ? { theme: guardrails.theme }
+              : { theme: this.app.getThemePreference() }),
             ...(this.config !== undefined
               ? {
                   branchFactor: this.config.branchFactor,
@@ -741,6 +759,7 @@ export class TuiOrchestratorBridge {
       activePoolNames,
       ...(criticProfileName !== undefined ? { criticProfileName } : {}),
       defaultSaveScope: 'project',
+      theme: this.app?.getThemePreference() ?? this.config?.theme ?? 'auto',
     }
 
     return {

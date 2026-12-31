@@ -104,34 +104,44 @@ Designed for Operate mode across 30–120+ minute terminal sessions, the system 
 
 **Key Characteristics:**
 
-- Calibrated 11-step neutral zone ramp (`Z0`–`Z10`) with zero hue drift across backgrounds, hairlines, and ink.
-- One dichroic filtration accent (`oklch(62% 0.21 350)`) strictly bound to live focus, enabled actions, and urgent Human Gates.
+- Calibrated 11-step neutral zone ramp (`Z0`–`Z10`) in both darkroom (`EXPOSURE_DARK_RAW_TOKENS`) and archival-paper light (`EXPOSURE_LIGHT_RAW_TOKENS`) appearances with zero hue drift across backgrounds, hairlines, and ink.
+- One dichroic filtration accent (`oklch(62% 0.21 350)` on dark, `oklch(48% 0.20 350)` on light) strictly bound to live focus, enabled actions, and urgent Human Gates.
+- Automatic terminal background detection (`--theme auto`, default) via `@earendil-works/pi-tui` OSC 10/11 luminance query (`onLateReply` supported), DEC mode 2031 live scheme updates, and `COLORFGBG` fallback, with instant in-TUI `Theme` switching (`auto` / `dark` / `light`).
 - Non-color 2-cell density and cross-hatch geometry (`··`, `░░`, `▒▒`, `▓▓`, `╳╳`) guaranteeing 100% legibility under `NO_COLOR`.
 - Adaptive terminal cell layouts across wide (`>= 110` cols), medium (`80–109` cols), and narrow (`60–79` cols) panes via `@earendil-works/pi-tui` `TuiAltScreen`.
 
 ## Colors
 
-An eleven-step neutral darkroom ramp carries all structural hierarchy and prose, while one dichroic magenta filtration accent carries live interactivity and urgency—pre-cached from OKLCH/hex to RGB once at startup in `src/tui/theme.ts` (`EXPOSURE_RAW_TOKENS`) with automatic 256-color and `NO_COLOR` fallback.
+An eleven-step neutral tonal ramp carries all structural hierarchy and prose in both darkroom (`EXPOSURE_DARK_RAW_TOKENS`, aliased as `EXPOSURE_RAW_TOKENS`) and inverted archival-paper light (`EXPOSURE_LIGHT_RAW_TOKENS`) appearances, while one dichroic magenta filtration accent carries live interactivity and urgency—pre-cached from OKLCH/hex to RGB once at startup in `src/tui/theme.ts` with automatic 256-color and `NO_COLOR` fallback.
 
-### Primary
+### Primary (Dark / Light)
 
-- **Dichroic Filtration** (`oklch(62% 0.21 350)`, approx. `#e03c91`): Single interactive and urgency accent. Used exclusively for the selected tree left-edge marker (`▎`), active tab underline, `FILTER · GATE` inverted pill, `STOP Δ` score jump, and currently enabled hotkey verbs (`s`, `p`, `x`, `a`, `c`).
-- **Gate Urgency Ground** (`#22161d`): Subtle magenta-tinted dark ground for the conditional top Human Gate / critical stall urgency band (`GATE_BG`).
-- **Filtration Sheet Ground** (`#252229`): Subtle tinted sheet fill for highlighted Critic-approved proposals and leading findings (`FILTRATION_SHEET_BG`).
+- **Dichroic Filtration** (`oklch(62% 0.21 350)` / `#e03c91` dark; `oklch(48% 0.20 350)` / `#a7016d` light): Single interactive and urgency accent. Calibrated in light mode for >= 4.5:1 text contrast across paper surfaces (`Z0`–`Z5`, `GATE_BG`, `FILTRATION_SHEET_BG`) and >= 7:1 inverted `FILTER · GATE` pill contrast against `Z0`. Used exclusively for the selected tree left-edge marker (`▎`), active tab underline, `FILTER · GATE` inverted pill, `STOP Δ` score jump, and currently enabled hotkey verbs (`s`, `p`, `x`, `a`, `c`).
+- **Gate Urgency Ground** (`#22161d` dark; `#f3e3eb` light): Subtle magenta-tinted ground for the conditional top Human Gate / critical stall urgency band (`GATE_BG`).
+- **Filtration Sheet Ground** (`#252229` dark; `#eee9f0` light): Subtle tinted sheet fill for highlighted Critic-approved proposals and leading findings (`FILTRATION_SHEET_BG`).
 
-### Neutral
+### Neutral (Darkroom `EXPOSURE_DARK_RAW_TOKENS` / Archival Paper `EXPOSURE_LIGHT_RAW_TOKENS`)
 
-- **Zone 0 — Base Ground** (`#101113`): Deepest viewport canvas and dark foreground ink inside inverted filtration pills (`Z0`).
-- **Zone 1 — Rail Ground** (`#141619`): Left lineage tree rail and inspector tab bar surface (`Z1`).
-- **Zone 2 — Chrome Strip** (`#181a1d`): Top zone strip, bottom action rail, and docked steer bottom hairline ground (`Z2`).
-- **Zone 3 — Cleared Reading Field** (`#1b1d21`): Primary right-hand reading pane background where findings, channel threads, and stream output sit (`Z3`).
-- **Zone 4 — Sheet Surface** (`#22252b`): Elevated finding, dead-end, docked steer input rows, and Human Gate / Settings overlay sheet background (`Z4`).
-- **Zone 5 — Hairline & Selection** (`#2a2d33`): Vertical pane divider (`│`), horizontal separators (`─`), `[CAP]` pill fill, and selected row highlight (`Z5`).
-- **Zone 6 — Inactive Stem** (`#4d535d`): Tree connectors (`├─`, `╰─`), inactive sheet left borders, sleeping hatch glyphs, and open concurrency slot cells (`Z6`).
-- **Zone 7 — Retired & Disabled** (`#676d76`): Pruned/failed/conflict rows (paired with strikethrough), disabled hotkeys, and input placeholders (`Z7`).
-- **Zone 8 — Tracked Legend** (`#838a94`): Uppercase column headers (`SLOTS`, `NODES`, `DEPTH`, `LINEAGE · LOAD HATCH`), inactive tab labels, and timestamps (`Z8`).
-- **Zone 9 — Body Ink** (`#c7ccd4`): Cleared-zone prose, running hatch glyphs, and secondary tabular values (`Z9`).
-- **Zone 10 — Primary Ink** (`#f0f2f5`): Active headings, active tab labels, leading score values, and filled concurrency gauge cells (`Z10`).
+- **Zone 0 — Base Ground** (`#101113` dark / `#fafafa` light): Deepest viewport canvas (dark) or bright archival paper ground (light), and inverted foreground ink inside filtration pills (`Z0`).
+- **Zone 1 — Rail Ground** (`#141619` dark / `#f3f3f3` light): Left lineage tree rail and inspector tab bar surface (`Z1`).
+- **Zone 2 — Chrome Strip** (`#181a1d` dark / `#ececec` light): Top zone strip, bottom action rail, and docked steer bottom hairline ground (`Z2`).
+- **Zone 3 — Cleared Reading Field** (`#1b1d21` dark / `#e6e6e6` light): Primary right-hand reading pane background where findings, channel threads, and stream output sit (`Z3`).
+- **Zone 4 — Sheet Surface** (`#22252b` dark / `#e0e0e0` light): Elevated finding, dead-end, docked steer input rows, and Human Gate / Settings overlay sheet background (`Z4`).
+- **Zone 5 — Hairline & Selection** (`#2a2d33` dark / `#d0d0d0` light): Vertical pane divider (`│`), horizontal separators (`─`), `[CAP]` pill fill, and selected row highlight (`Z5`).
+- **Zone 6 — Inactive Stem** (`#4d535d` dark / `#9b9b9b` light): Tree connectors (`├─`, `╰─`), inactive sheet left borders, sleeping hatch glyphs, and open concurrency slot cells (`Z6`).
+- **Zone 7 — Retired & Disabled** (`#676d76` dark / `#737373` light): Pruned/failed/conflict rows (paired with strikethrough), disabled hotkeys, and input placeholders (`Z7`).
+- **Zone 8 — Tracked Legend** (`#838a94` dark / `#525252` light): Uppercase column headers (`SLOTS`, `NODES`, `DEPTH`, `LINEAGE · LOAD HATCH`), inactive tab labels, and timestamps (`Z8`).
+- **Zone 9 — Body Ink** (`#c7ccd4` dark / `#2c2c2c` light): Cleared-zone prose, running hatch glyphs, and secondary tabular values (`Z9`).
+- **Zone 10 — Primary Ink** (`#f0f2f5` dark / `#141414` light): Active headings, active tab labels, leading score values, and filled concurrency gauge cells (`Z10`).
+
+### Automatic Terminal Theme Detection & Precedence (`src/tui/theme-detect.ts`)
+
+Both the bare-`sprawl` Launcher (`ExposureLauncherTui`) and live dashboard (`ExposureRecordTui`) resolve appearance (`dark` vs `light`) in strict precedence order:
+
+1. **Explicit override:** `--theme dark|light` CLI flag or `"theme": "dark" | "light"` in `.sprawl/config.json` / `~/.sprawl/config.json`, or live `Theme` toggle inside Launcher Configurator / `c` Settings overlay.
+2. **Terminal color query & live scheme reports (`auto`):** Queries OSC 10/11 via `tui.queryTerminalColors({ timeoutMs, onLateReply })`, computing WCAG 2.1 relative luminance of `background` (or inverted `foreground` if `background` is absent) against `0.179`, and listens for DEC mode 2031 live theme-change reports (`parseTerminalColorSchemeReport` / `onTerminalColorSchemeChange`) to re-render cleanly in place.
+3. **`COLORFGBG` fallback:** When OSC 11 times out or is unsupported, parses `COLORFGBG` (`bg >= 7 && bg !== 8` → `light`, else `dark`).
+4. **Default:** Falls back to `dark` when undetermined (non-TTY, unsupported terminal, or timeout).
 
 ### Named Rules
 
@@ -185,7 +195,7 @@ Sharp terminal-cell geometry (`0px` radius). Every structure uses clean 1-cell U
 
 ### Do:
 
-- **Do** pre-cache all `EXPOSURE_RAW_TOKENS` via `createExposureTheme` and degrade cleanly across truecolor, 256-color, and `NO_COLOR`.
+- **Do** pre-cache both dark (`EXPOSURE_DARK_RAW_TOKENS`) and light (`EXPOSURE_LIGHT_RAW_TOKENS`) tokens via `createExposureTheme` and degrade cleanly across truecolor, 256-color, and `NO_COLOR`.
 - **Do** pair every color cue with a `HATCH_GLYPHS` symbol or explicit text tag (`[CAP]`, `[a]`, `╳╳`) so `NO_COLOR` stays 100% operable.
 - **Do** cap prose at `PROSE_MAX_MEASURE` (`72` columns) on cleared `Z3`/`Z4` surfaces and align numeric metrics cleanly via `theme.alignLeftRight`.
 - **Do** test every TUI component deterministically with `render(width)` and `VirtualTerminal` across `60`, `90`, and `140` columns plus `NO_COLOR`.

@@ -1,6 +1,7 @@
 import { colorToRgb, stripTerminalSequences, visibleWidth } from '@earendil-works/pi-tui'
 import { describe, expect, it } from 'vitest'
 import { ExposureRecordTui } from './exposure-app'
+import { createExposureTheme } from './theme'
 import type { ExposureState, PromotionMode, SteerTarget } from './types'
 import { VirtualTerminal } from './virtual-terminal'
 
@@ -1380,5 +1381,117 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
         expect(printed.join('')).toContain('SPRAWL COMPLETE · 8f3a')
       }
     }
+  })
+
+  it('auto-detects light terminal via COLORFGBG, OSC 11, DEC mode 2031, and toggles Theme live inside Settings overlay across 60/90/140 cols & NO_COLOR', async () => {
+    const lightZ2Rgb = (() => {
+      const t = createExposureTheme({ color: 'truecolor', appearance: 'light' })
+      const { r, g, b } = colorToRgb(t.colors.Z2)
+      return `48;2;${String(r)};${String(g)};${String(b)}`
+    })()
+    const darkZ2Rgb = (() => {
+      const t = createExposureTheme({ color: 'truecolor', appearance: 'dark' })
+      const { r, g, b } = colorToRgb(t.colors.Z2)
+      return `48;2;${String(r)};${String(g)};${String(b)}`
+    })()
+
+    // 1. COLORFGBG="0;15" renders light archival-paper palette cleanly across 60/90/140 cols & NO_COLOR
+    for (const color of ['truecolor', 'none'] as const) {
+      for (const width of [60, 90, 140]) {
+        const term = new VirtualTerminal({ columns: width, rows: 30 })
+        const app = new ExposureRecordTui({
+          state: createRunningState(),
+          terminal: term,
+          themeOptions: {
+            color,
+            mode: 'auto',
+            env: { COLORFGBG: '0;15' },
+            disableTerminalColorQuery: true,
+          },
+        })
+        expect(app.getThemeAppearance()).toBe('light')
+        const frame = app.renderFrame(width, 30)
+        for (const line of frame) {
+          expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+          if (color === 'none') {
+            expect(line).not.toContain('\u001b[38;')
+            expect(line).not.toContain('\u001b[48;')
+          }
+        }
+        if (color === 'truecolor') {
+          expect(frame[0]).toContain(lightZ2Rgb)
+        }
+      }
+    }
+
+    // 2. Live OSC 11 reply, DEC mode 2031 scheme change, and Settings overlay Theme toggle re-render without \x1b[2J
+    const savedPayloads: Array<{ scope: string; theme?: string }> = []
+    const terminal = new VirtualTerminal({ columns: 140, rows: 30 })
+    const app = new ExposureRecordTui({
+      state: createRunningState({
+        settings: {
+          workspaceMode: 'worktree',
+          sandbox: false,
+          activePoolNames: ['agy', 'pi'],
+          defaultSaveScope: 'project',
+          theme: 'auto',
+        },
+      }),
+      terminal,
+      themeOptions: {
+        color: 'truecolor',
+        mode: 'auto',
+        env: {},
+        terminalColorQueryTimeoutMs: 50,
+      },
+      actions: {
+        onSaveDefaults: (scope, guardrails) => {
+          savedPayloads.push({
+            scope,
+            ...(guardrails.theme !== undefined ? { theme: guardrails.theme } : {}),
+          })
+          return '/tmp/.sprawl/config.json'
+        },
+      },
+    })
+
+    app.start()
+    expect(app.getThemeAppearance()).toBe('dark')
+    expect(app.tui.getScreenLines()[0]).toContain(darkZ2Rgb)
+
+    terminal.clearWrites()
+    // OSC 11 light reply + DA1 triggers instant light re-theme
+    terminal.sendInput('\u001b]11;rgb:ffff/ffff/ffff\u0007')
+    terminal.sendInput('\u001b[?1;2c')
+    await Promise.resolve()
+    app.tui.renderNow()
+    expect(app.getThemeAppearance()).toBe('light')
+    expect(app.tui.getScreenLines()[0]).toContain(lightZ2Rgb)
+    expect(terminal.getCombinedOutput()).not.toContain('\u001b[2J')
+
+    // DEC mode 2031 switch back to dark re-themes cleanly
+    terminal.sendInput('\u001b[?997;1n')
+    app.tui.renderNow()
+    expect(app.getThemeAppearance()).toBe('dark')
+    expect(app.tui.getScreenLines()[0]).toContain(darkZ2Rgb)
+
+    // Open 'c' Settings overlay, navigate down 5 times to Theme, toggle auto -> dark -> light, Ctrl+S saves theme
+    terminal.sendInput('c')
+    expect(app.isSettingsOverlayOpen()).toBe(true)
+    for (let i = 0; i < 5; i += 1) {
+      terminal.sendInput('\u001b[B')
+    }
+    terminal.sendInput(' ') // auto -> dark
+    expect(app.getThemePreference()).toBe('dark')
+    terminal.sendInput(' ') // dark -> light
+    expect(app.getThemePreference()).toBe('light')
+    expect(app.getThemeAppearance()).toBe('light')
+    app.tui.renderNow()
+    expect(app.tui.getScreenLines()[0]).toContain(lightZ2Rgb)
+
+    terminal.sendInput('\u0013') // Ctrl+S Save Defaults
+    expect(savedPayloads).toEqual([{ scope: 'project', theme: 'light' }])
+
+    app.stop(false)
   })
 })

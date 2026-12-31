@@ -11,6 +11,7 @@ import {
   type HarnessProfile,
   type HarnessProfileInput,
   type LauncherConfigDraft,
+  type ThemeMode,
   type VerifyDirection,
   type WorkspaceModeOption,
 } from '@/config/index'
@@ -40,6 +41,7 @@ export interface LauncherDraftConfig {
   readonly maxTimeRaw: string
   readonly maxCostRaw: string
   readonly saveScope: ConfigScope
+  readonly theme: ThemeMode
 }
 
 export interface RecentRunItem {
@@ -209,6 +211,7 @@ export function createLauncherDraft(source: LauncherConfigDraft): LauncherDraftC
     maxTimeRaw: merged.maxTimeMs !== undefined ? formatDurationMs(merged.maxTimeMs) : '',
     maxCostRaw: merged.maxCost !== undefined ? String(merged.maxCost) : '',
     saveScope: source.defaultScope,
+    theme: merged.theme,
   }
 }
 
@@ -247,6 +250,7 @@ export function buildConfigFileFromDraft(draft: LauncherDraftConfig): ConfigFile
     maxAgents: draft.maxAgents,
     maxConcurrent: draft.maxConcurrent,
     workspaceMode: draft.workspaceMode,
+    theme: draft.theme,
     sandbox: draft.sandbox,
     ...(draft.activePool.length > 0 ? { defaultPool: [...draft.activePool] } : {}),
     ...(draft.criticProfile !== undefined && draft.criticProfile.length > 0
@@ -348,6 +352,7 @@ export function validateLauncherDraft(
     maxConcurrent: draft.maxConcurrent,
     sandbox: draft.sandbox,
     workspaceMode: draft.workspaceMode,
+    theme: draft.theme,
     pool: [...draft.activePool],
     headless: false,
     ...(maxTimeMs !== undefined ? { maxTimeMs } : {}),

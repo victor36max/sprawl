@@ -25,6 +25,7 @@ const TEST_CONFIG: ResolvedRunConfig = {
   verifyMode: 'pass-fail',
   direction: 'max',
   workspaceMode: 'auto',
+  theme: 'auto',
   sandbox: false,
   headless: false,
   profiles: {

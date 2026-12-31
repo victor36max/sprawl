@@ -11,6 +11,7 @@ import {
 import {
   formatDurationMs,
   type ConfigScope,
+  type ThemeMode,
   type VerifyDirection,
   type WorkspaceModeOption,
 } from '@/config/index'
@@ -40,6 +41,7 @@ export interface LiveSettingsState {
   readonly activePoolNames: readonly string[]
   readonly criticProfileName?: string
   readonly defaultSaveScope?: ConfigScope
+  readonly theme?: ThemeMode
 }
 
 export interface LiveGuardrailUpdate {
@@ -50,7 +52,9 @@ export interface LiveGuardrailUpdate {
 }
 
 export interface SettingsOverlayCallbacks {
+  readonly initialTheme?: ThemeMode
   readonly onUpdateGuardrails?: (patch: LiveGuardrailUpdate) => void | Promise<void>
+  readonly onThemeChange?: (theme: ThemeMode) => void
   readonly onSaveDefaults?: (
     scope: ConfigScope,
     guardrails: {
@@ -58,9 +62,14 @@ export interface SettingsOverlayCallbacks {
       readonly maxAgents: number
       readonly maxTimeMs?: number
       readonly maxCost?: number
+      readonly theme?: ThemeMode
     },
   ) => string | void | Promise<string | void>
   readonly onClose: () => void
+}
+
+function isThemeMode(value: string): value is ThemeMode {
+  return value === 'auto' || value === 'dark' || value === 'light'
 }
 
 export class SettingsOverlayComponent implements Component, Focusable {
@@ -76,6 +85,7 @@ export class SettingsOverlayComponent implements Component, Focusable {
   private maxTimeMs: number | undefined
   private maxCost: number | undefined
   private saveScope: ConfigScope
+  private themeMode: ThemeMode
   private activeSubmenu: InlineValueEditorSubmenu | undefined
   private statusNotice: string | undefined
   private statusNoticeIsError = false
@@ -102,6 +112,7 @@ export class SettingsOverlayComponent implements Component, Focusable {
     this.maxTimeMs = live?.maxTimeMs
     this.maxCost = live?.maxCost
     this.saveScope = live?.defaultSaveScope ?? 'project'
+    this.themeMode = callbacks.initialTheme ?? live?.theme ?? 'auto'
 
     const openInlineEditor = (
       done: (selectedValue?: string) => void,
@@ -242,6 +253,14 @@ export class SettingsOverlayComponent implements Component, Focusable {
         currentValue: CONFIG_SCOPE_LABELS[this.saveScope],
         values: [CONFIG_SCOPE_LABELS.project, CONFIG_SCOPE_LABELS.user],
       },
+      {
+        id: 'theme',
+        label: 'Theme',
+        description:
+          'Terminal palette appearance: auto (detect terminal light/dark), dark, or light.',
+        currentValue: this.themeMode,
+        values: ['auto', 'dark', 'light'],
+      },
     ]
 
     this.settingsList = new SettingsList(
@@ -251,6 +270,12 @@ export class SettingsOverlayComponent implements Component, Focusable {
       (id, newValue) => {
         if (id === 'saveScope') {
           this.saveScope = newValue === CONFIG_SCOPE_LABELS.user ? 'user' : 'project'
+          this.invalidate()
+        } else if (id === 'theme' && isThemeMode(newValue)) {
+          this.themeMode = newValue
+          this.statusNotice = `Theme set to ${newValue}.`
+          this.statusNoticeIsError = false
+          this.callbacks.onThemeChange?.(newValue)
           this.invalidate()
         }
       },
@@ -307,6 +332,10 @@ export class SettingsOverlayComponent implements Component, Focusable {
     return this.saveScope
   }
 
+  getThemeMode(): ThemeMode {
+    return this.themeMode
+  }
+
   private applyPatch(patch: LiveGuardrailUpdate): void {
     this.statusNotice = 'Updated live run guardrails.'
     this.statusNoticeIsError = false
@@ -333,6 +362,7 @@ export class SettingsOverlayComponent implements Component, Focusable {
       maxAgents: this.maxAgents,
       ...(this.maxTimeMs !== undefined ? { maxTimeMs: this.maxTimeMs } : {}),
       ...(this.maxCost !== undefined ? { maxCost: this.maxCost } : {}),
+      theme: this.themeMode,
     }
     invokeSaveDefaultsCallback(() => saveDefaults(this.saveScope, payload), this.saveScope, {
       onSuccess: (notice) => {

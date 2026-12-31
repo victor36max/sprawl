@@ -43,6 +43,7 @@ function makeConfig(): ResolvedRunConfig {
     verifyMode: 'pass-fail',
     direction: 'max',
     workspaceMode: 'auto',
+    theme: 'auto',
     sandbox: false,
     headless: true,
     profiles: {

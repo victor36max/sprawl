@@ -29,6 +29,8 @@ import {
   ExposureLauncherTui,
   ExposureRecordTui,
   type DiscoverModelsFn,
+  type ExposureAppearance,
+  type ExposureThemeOptions,
   type LauncherAction,
   type LauncherTab,
   type RecentRunItem,
@@ -54,6 +56,7 @@ export interface ExecuteLauncherOptions extends ExecuteCliRunOptions {
   readonly discoverModels?: DiscoverModelsFn
   readonly nowMs?: () => number
   readonly initialTab?: LauncherTab
+  readonly initialDetectedAppearance?: ExposureAppearance
   readonly onLauncherCreated?: (launcher: ExposureLauncherTui) => void
   readonly onInspectTuiCreated?: (tui: ExposureRecordTui) => void
 }
@@ -156,6 +159,9 @@ export async function openInspectRunTui(
         terminal,
         deferShutdownSummary: true,
         ...(options.themeOptions !== undefined ? { themeOptions: options.themeOptions } : {}),
+        ...(options.initialDetectedAppearance !== undefined
+          ? { initialDetectedAppearance: options.initialDetectedAppearance }
+          : {}),
         actions: {
           onPauseOrQuit: () => {
             resolveDone()
@@ -210,6 +216,7 @@ export function buildResolvedConfigFromLaunchAction(
     ...(targetScore !== undefined ? { targetScore } : {}),
     direction,
     workspaceMode: action.overrides.workspaceMode ?? DEFAULT_RUN_CONFIG.workspaceMode,
+    theme: action.overrides.theme ?? configDraft.merged.theme,
     sandbox: action.overrides.sandbox ?? DEFAULT_RUN_CONFIG.sandbox,
     headless: false,
     ...(configDraft.merged.output !== undefined ? { output: configDraft.merged.output } : {}),
@@ -239,6 +246,8 @@ export async function executeLauncherCommand(
   }
 
   let activeTab: LauncherTab = options.initialTab ?? 'new-run'
+  let sessionThemeMode = options.themeOptions?.appearance ?? options.themeOptions?.mode
+  let lastDetectedAppearance = options.initialDetectedAppearance
 
   while (true) {
     const configDraft = loadLauncherConfigDraft({
@@ -248,12 +257,22 @@ export async function executeLauncherCommand(
         ? { detectAvailable: options.detectAvailable }
         : {}),
     })
-    const draft = createLauncherDraft(configDraft)
+    const baseDraft = createLauncherDraft(configDraft)
+    const draft =
+      sessionThemeMode !== undefined ? { ...baseDraft, theme: sessionThemeMode } : baseDraft
     const recentRuns = listRecentRuns({
       cwd,
       ...(homeDir !== undefined ? { homeDir } : {}),
       ...(options.nowMs !== undefined ? { nowMs: options.nowMs } : {}),
     })
+
+    const launcherThemeOptions: ExposureThemeOptions | undefined =
+      sessionThemeMode !== undefined
+        ? {
+            ...options.themeOptions,
+            mode: sessionThemeMode,
+          }
+        : options.themeOptions
 
     const launcher = new ExposureLauncherTui({
       draft,
@@ -262,7 +281,10 @@ export async function executeLauncherCommand(
       workspaceMode,
       initialTab: activeTab,
       terminal,
-      ...(options.themeOptions !== undefined ? { themeOptions: options.themeOptions } : {}),
+      ...(launcherThemeOptions !== undefined ? { themeOptions: launcherThemeOptions } : {}),
+      ...(lastDetectedAppearance !== undefined
+        ? { initialDetectedAppearance: lastDetectedAppearance }
+        : {}),
       ...(options.discoverModels !== undefined ? { discoverModels: options.discoverModels } : {}),
       onSaveDefaults: (configFile, scope) => {
         const clearKeys = LAUNCHER_OPTIONAL_CONFIG_KEYS.filter(
@@ -282,6 +304,13 @@ export async function executeLauncherCommand(
     options.onLauncherCreated?.(launcher)
 
     const action: LauncherAction = await launcher.run()
+    sessionThemeMode = launcher.getThemePreference()
+    lastDetectedAppearance = launcher.getDetectedThemeAppearance() ?? lastDetectedAppearance
+
+    const handoffThemeOptions: ExposureThemeOptions = {
+      ...options.themeOptions,
+      mode: sessionThemeMode,
+    }
 
     if (action.kind === 'quit') {
       return {
@@ -296,6 +325,10 @@ export async function executeLauncherCommand(
         ...options,
         cwd,
         terminal,
+        themeOptions: handoffThemeOptions,
+        ...(lastDetectedAppearance !== undefined
+          ? { initialDetectedAppearance: lastDetectedAppearance }
+          : {}),
       })
       activeTab = 'recent-runs'
       continue
@@ -328,6 +361,10 @@ export async function executeLauncherCommand(
           ...options,
           cwd,
           terminal,
+          themeOptions: handoffThemeOptions,
+          ...(lastDetectedAppearance !== undefined
+            ? { initialDetectedAppearance: lastDetectedAppearance }
+            : {}),
           isInteractiveTty: true,
         },
       )
@@ -343,7 +380,7 @@ export async function executeLauncherCommand(
           ? { detectAvailable: options.detectAvailable }
           : {}),
         deferVerifyValidation: true,
-        cli: { headless: false },
+        cli: { headless: false, theme: sessionThemeMode },
       })
     } catch (error) {
       if (error instanceof ConfigError) {
@@ -362,7 +399,7 @@ export async function executeLauncherCommand(
           kind: 'follow-up',
           runId: action.runId,
           prompt: action.prompt,
-          overrides: { headless: false },
+          overrides: { headless: false, theme: sessionThemeMode },
           json: false,
         },
         resolved,
@@ -370,6 +407,10 @@ export async function executeLauncherCommand(
           ...options,
           cwd,
           terminal,
+          themeOptions: handoffThemeOptions,
+          ...(lastDetectedAppearance !== undefined
+            ? { initialDetectedAppearance: lastDetectedAppearance }
+            : {}),
           isInteractiveTty: true,
         },
       )
@@ -379,7 +420,7 @@ export async function executeLauncherCommand(
       {
         kind: 'resume',
         runId: action.runId,
-        overrides: { headless: false },
+        overrides: { headless: false, theme: sessionThemeMode },
         json: false,
       },
       resolved,
@@ -387,6 +428,10 @@ export async function executeLauncherCommand(
         ...options,
         cwd,
         terminal,
+        themeOptions: handoffThemeOptions,
+        ...(lastDetectedAppearance !== undefined
+          ? { initialDetectedAppearance: lastDetectedAppearance }
+          : {}),
         isInteractiveTty: true,
       },
     )

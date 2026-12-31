@@ -33,7 +33,7 @@ import {
   StoreValidationError,
   type RunRecord,
 } from '@/store/index'
-import type { ExposureThemeOptions, SignalTarget } from '@/tui/index'
+import type { ExposureAppearance, ExposureThemeOptions, SignalTarget } from '@/tui/index'
 import {
   createWorkspaceManager,
   detectWorkspace,
@@ -54,6 +54,7 @@ export interface ExecuteCliRunOptions {
   readonly isInteractiveTty?: boolean
   readonly terminal?: Terminal
   readonly themeOptions?: ExposureThemeOptions
+  readonly initialDetectedAppearance?: ExposureAppearance
   readonly signalTarget?: SignalTarget
   readonly drivers?: DriverRegistry | ReadonlyMap<HarnessKind, CliDriver>
   readonly ctlBinDir?: string
@@ -172,6 +173,7 @@ export function mergeResumedRunConfig(
     ...(targetScore !== undefined ? { targetScore } : {}),
     direction,
     workspaceMode: existingRun.workspaceMode,
+    theme: overrides.theme ?? loadedConfig.theme,
     sandbox,
     headless,
     ...(output !== undefined ? { output } : {}),
@@ -409,6 +411,14 @@ async function runOrchestratorWithUi(params: {
     }
   }
 
+  const tuiThemeOptions: ExposureThemeOptions =
+    options.themeOptions?.appearance !== undefined || options.themeOptions?.mode !== undefined
+      ? options.themeOptions
+      : {
+          ...options.themeOptions,
+          mode: config.theme,
+        }
+
   const tuiBridge = new TuiOrchestratorBridge({
     store,
     orchestrator,
@@ -417,7 +427,10 @@ async function runOrchestratorWithUi(params: {
     ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
     ...(options.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
     ...(options.terminal !== undefined ? { terminal: options.terminal } : {}),
-    ...(options.themeOptions !== undefined ? { themeOptions: options.themeOptions } : {}),
+    themeOptions: tuiThemeOptions,
+    ...(options.initialDetectedAppearance !== undefined
+      ? { initialDetectedAppearance: options.initialDetectedAppearance }
+      : {}),
     writeOutput: (text) => {
       writeStdout(text)
     },

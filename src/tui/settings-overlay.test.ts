@@ -319,4 +319,46 @@ describe('SettingsOverlayComponent', () => {
       }
     }
   })
+
+  it('exposes Theme setting (auto/dark/light), fires onThemeChange immediately, and includes theme in Ctrl+S save', () => {
+    const theme = createExposureTheme({ color: 'truecolor', appearance: 'dark' })
+    const themeChanges: string[] = []
+    const savedThemes: Array<string | undefined> = []
+
+    const overlay = new SettingsOverlayComponent(createState(), theme, {
+      initialTheme: 'auto',
+      onThemeChange: (next) => {
+        themeChanges.push(next)
+        if (next === 'light' || next === 'dark') {
+          theme.setAppearance(next)
+        }
+      },
+      onSaveDefaults: (_scope, guardrails) => {
+        savedThemes.push(guardrails.theme)
+        return '/tmp/.sprawl/config.json'
+      },
+      onClose: () => {},
+    })
+    overlay.focused = true
+
+    // Initial render includes Theme item with auto value
+    const initialPlain = stripTerminalSequences(overlay.render(90).join('\n'))
+    expect(initialPlain).toContain('Theme')
+    expect(overlay.getThemeMode()).toBe('auto')
+
+    // Move down 5 times to Theme row (index 5) and cycle auto -> dark -> light
+    for (let i = 0; i < 5; i += 1) {
+      overlay.handleInput('\u001b[B')
+    }
+    overlay.handleInput(' ') // dark
+    expect(overlay.getThemeMode()).toBe('dark')
+    overlay.handleInput(' ') // light
+    expect(overlay.getThemeMode()).toBe('light')
+    expect(theme.appearance).toBe('light')
+    expect(themeChanges).toEqual(['dark', 'light'])
+
+    // Ctrl+S includes theme: 'light' in saved defaults
+    overlay.handleInput('\u0013')
+    expect(savedThemes).toEqual(['light'])
+  })
 })

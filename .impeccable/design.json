@@ -216,6 +216,90 @@
         ]
       }
     },
+    "lightColorMeta": {
+      "zone-0": {
+        "role": "neutral",
+        "displayName": "Zone 0 — Archival Paper Ground",
+        "canonical": "#fafafa"
+      },
+      "zone-1": {
+        "role": "neutral",
+        "displayName": "Zone 1 — Light Rail Ground",
+        "canonical": "#f3f3f3"
+      },
+      "zone-2": {
+        "role": "neutral",
+        "displayName": "Zone 2 — Light Chrome Strip",
+        "canonical": "#ececec"
+      },
+      "zone-3": {
+        "role": "neutral",
+        "displayName": "Zone 3 — Light Cleared Reading Field",
+        "canonical": "#e6e6e6"
+      },
+      "zone-4": {
+        "role": "neutral",
+        "displayName": "Zone 4 — Light Sheet Surface",
+        "canonical": "#e0e0e0"
+      },
+      "zone-5": {
+        "role": "neutral",
+        "displayName": "Zone 5 — Light Hairline & Selection",
+        "canonical": "#d0d0d0"
+      },
+      "zone-6": {
+        "role": "neutral",
+        "displayName": "Zone 6 — Light Inactive Stem",
+        "canonical": "#9b9b9b"
+      },
+      "zone-7": {
+        "role": "neutral",
+        "displayName": "Zone 7 — Light Retired & Disabled",
+        "canonical": "#737373"
+      },
+      "zone-8": {
+        "role": "neutral",
+        "displayName": "Zone 8 — Light Tracked Legend",
+        "canonical": "#525252"
+      },
+      "zone-9": {
+        "role": "neutral",
+        "displayName": "Zone 9 — Light Body Ink",
+        "canonical": "#2c2c2c"
+      },
+      "zone-10": {
+        "role": "neutral",
+        "displayName": "Zone 10 — Deep Archival Ink",
+        "canonical": "#141414"
+      },
+      "filtration": {
+        "role": "primary",
+        "displayName": "Dichroic Filtration (Light)",
+        "canonical": "oklch(48% 0.20 350)",
+        "srgbHex": "#a7016d"
+      },
+      "gate-bg": {
+        "role": "primary",
+        "displayName": "Light Gate Urgency Ground",
+        "canonical": "#f3e3eb"
+      },
+      "filtration-sheet-bg": {
+        "role": "primary",
+        "displayName": "Light Filtration Sheet Ground",
+        "canonical": "#eee9f0"
+      }
+    },
+    "themeDetection": {
+      "defaultMode": "auto",
+      "supportedModes": ["auto", "dark", "light"],
+      "luminanceThreshold": 0.179,
+      "precedence": [
+        "Explicit CLI --theme <dark|light>, config theme, or live TUI Theme toggle",
+        "pi-tui OSC 10/11 queryTerminalColors (background luminance, foreground fallback, onLateReply) + DEC mode 2031 live scheme reports",
+        "COLORFGBG environment fallback (bg >= 7 && bg !== 8 => light, else dark)",
+        "Default dark when undetermined"
+      ]
+    },
     "typographyMeta": {
       "heading": {
         "displayName": "Heading",
@@ -310,8 +394,9 @@
     "northStar": "Exposure Record",
     "overview": "sprawl renders its live multi-agent swarm dashboard and interactive TUI launcher as a calibrated darkroom exposure record: a quiet, eleven-step neutral tonal field where prose sits strictly on cleared neutral zones, branch load and conflicts read through non-color density hatching, and a single dichroic filtration magenta marks only live focus, score breakthroughs, and active human decisions.\n\nDesigned for Operate mode across 30–120+ minute terminal sessions, the system explicitly refuses rainbow ANSI box-drawing cages, raw scrolling stdout firehoses, full-screen \\x1b[2J redraws, decorative spinners, and modal dialogs for routine steering or pruning. Every new screen (including the bare-sprawl TUI Launcher, Run Configurator, Resume Picker, and live Settings overlay) inherits the exact tokens and components implemented in src/tui/theme.ts and sibling modules.",
     "keyCharacteristics": [
-      "Calibrated 11-step neutral zone ramp (Z0–Z10) with zero hue drift across backgrounds, hairlines, and ink.",
-      "One dichroic filtration accent (oklch(62% 0.21 350)) strictly bound to live focus, enabled actions, and urgent Human Gates.",
+      "Calibrated 11-step neutral zone ramp (Z0–Z10) in both darkroom (EXPOSURE_DARK_RAW_TOKENS) and archival-paper light (EXPOSURE_LIGHT_RAW_TOKENS) appearances with zero hue drift across backgrounds, hairlines, and ink.",
+      "One dichroic filtration accent (oklch(62% 0.21 350) dark; oklch(48% 0.20 350) light) strictly bound to live focus, enabled actions, and urgent Human Gates.",
+      "Automatic terminal theme detection (--theme auto) via OSC 10/11 luminance query, onLateReply, DEC mode 2031 live scheme reports, and COLORFGBG fallback, with live Theme toggling in Launcher and Settings.",
       "Non-color 2-cell density and cross-hatch geometry (··, ░░, ▒▒, ▓▓, ╳╳) guaranteeing 100% legibility under NO_COLOR.",
       "Adaptive terminal cell layouts across wide (>= 110 cols), medium (80–109 cols), and narrow (60–79 cols) panes via @earendil-works/pi-tui TuiAltScreen."
     ],
@@ -333,7 +418,7 @@
       }
     ],
     "dos": [
-      "Do pre-cache all EXPOSURE_RAW_TOKENS via createExposureTheme and degrade cleanly across truecolor, 256-color, and NO_COLOR.",
+      "Do pre-cache both dark (EXPOSURE_DARK_RAW_TOKENS) and light (EXPOSURE_LIGHT_RAW_TOKENS) tokens via createExposureTheme and degrade cleanly across truecolor, 256-color, and NO_COLOR.",
       "Do pair every color cue with a HATCH_GLYPHS symbol or explicit text tag ([CAP], [a], ╳╳) so NO_COLOR stays 100% operable.",
       "Do cap prose at PROSE_MAX_MEASURE (72 columns) on cleared Z3/Z4 surfaces and align numeric metrics cleanly via theme.alignLeftRight.",
       "Do test every TUI component deterministically with render(width) and VirtualTerminal across 60, 90, and 140 columns plus NO_COLOR.",

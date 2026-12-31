@@ -15,6 +15,7 @@ import {
   type AutoDetectHarnessKind,
   type ConfigFile,
   type HarnessProfile,
+  type ThemeMode,
   type VerifyDirection,
   type VerifyMode,
   type WorkspaceModeOption,
@@ -35,6 +36,7 @@ export interface CliConfigOverrides {
   readonly targetScore?: number
   readonly direction?: VerifyDirection
   readonly workspaceMode?: WorkspaceModeOption
+  readonly theme?: ThemeMode
   readonly pool?: readonly string[]
   readonly modelOverrides?: Readonly<Record<string, string>>
   readonly thinkingOverrides?: Readonly<Record<string, string>>
@@ -61,6 +63,7 @@ export interface MergedRunConfig {
   readonly targetScore?: number
   readonly direction: VerifyDirection
   readonly workspaceMode: WorkspaceModeOption
+  readonly theme: ThemeMode
   readonly sandbox: boolean
   readonly headless: boolean
   readonly output?: string
@@ -279,6 +282,7 @@ export function mergeConfigLayers(layers: {
     project?.workspaceMode ??
     user?.workspaceMode ??
     DEFAULT_RUN_CONFIG.workspaceMode
+  const theme = cli?.theme ?? project?.theme ?? user?.theme ?? DEFAULT_RUN_CONFIG.theme
   const sandbox = cli?.sandbox ?? project?.sandbox ?? user?.sandbox ?? DEFAULT_RUN_CONFIG.sandbox
   const headless =
     cli?.headless ?? project?.headless ?? user?.headless ?? DEFAULT_RUN_CONFIG.headless
@@ -320,6 +324,7 @@ export function mergeConfigLayers(layers: {
     ...(targetScore !== undefined ? { targetScore } : {}),
     direction,
     workspaceMode,
+    theme,
     sandbox,
     headless,
     ...(output !== undefined ? { output } : {}),

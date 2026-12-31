@@ -473,4 +473,39 @@ describe('config loading and precedence', () => {
       rmSync(tempRoot, { recursive: true, force: true })
     }
   })
+
+  it('resolves theme with default auto and CLI > project > user precedence', () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), 'sprawl-theme-precedence-'))
+    const homeDir = join(tempRoot, 'home')
+    const projectDir = join(tempRoot, 'project')
+    mkdirSync(homeDir, { recursive: true })
+    mkdirSync(projectDir, { recursive: true })
+
+    try {
+      expect(
+        loadRunConfig({ cwd: projectDir, homeDir, detectAvailable: () => ['agy'] }).theme,
+      ).toBe('auto')
+
+      saveSprawlConfig({ theme: 'light' }, { scope: 'user', cwd: projectDir, homeDir })
+      expect(
+        loadRunConfig({ cwd: projectDir, homeDir, detectAvailable: () => ['agy'] }).theme,
+      ).toBe('light')
+
+      saveSprawlConfig({ theme: 'dark' }, { scope: 'project', cwd: projectDir, homeDir })
+      expect(
+        loadRunConfig({ cwd: projectDir, homeDir, detectAvailable: () => ['agy'] }).theme,
+      ).toBe('dark')
+
+      expect(
+        loadRunConfig({
+          cwd: projectDir,
+          homeDir,
+          detectAvailable: () => ['agy'],
+          cli: { theme: 'light' },
+        }).theme,
+      ).toBe('light')
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true })
+    }
+  })
 })

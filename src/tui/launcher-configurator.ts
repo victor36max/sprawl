@@ -17,6 +17,7 @@ import type {
   ConfigFile,
   ConfigScope,
   HarnessProfile,
+  ThemeMode,
   VerifyDirection,
   WorkspaceModeOption,
 } from '@/config/index'
@@ -61,12 +62,17 @@ export interface RunConfiguratorCallbacks {
   ) => string | void | Promise<string | void>
   readonly discoverModels?: DiscoverModelsFn
   readonly signal?: AbortSignal
+  readonly onThemeChange?: (theme: ThemeMode) => void
   readonly onStateChanged?: () => void
   readonly onFocusZoneChanged?: (zone: ConfiguratorFocusZone) => void
 }
 
 function isWorkspaceModeOption(value: string): value is WorkspaceModeOption {
   return value === 'auto' || value === 'worktree' || value === 'shared' || value === 'sandbox'
+}
+
+function isThemeMode(value: string): value is ThemeMode {
+  return value === 'auto' || value === 'dark' || value === 'light'
 }
 
 function isLauncherVerifyMode(value: string): value is LauncherVerifyMode {
@@ -579,6 +585,14 @@ export class RunConfiguratorPane implements Component, Focusable {
         currentValue: CONFIG_SCOPE_LABELS[this.draft.saveScope],
         values: [CONFIG_SCOPE_LABELS.project, CONFIG_SCOPE_LABELS.user],
       },
+      {
+        id: 'theme',
+        label: 'Theme',
+        description:
+          'Terminal palette appearance: auto (detect terminal light/dark), dark, or light.',
+        currentValue: this.draft.theme,
+        values: ['auto', 'dark', 'light'],
+      },
     ]
 
     this.settingsList = new SettingsList(
@@ -645,6 +659,12 @@ export class RunConfiguratorPane implements Component, Focusable {
         this.draft = {
           ...this.draft,
           saveScope: newValue === CONFIG_SCOPE_LABELS.user ? 'user' : 'project',
+        }
+        break
+      case 'theme':
+        if (isThemeMode(newValue)) {
+          this.draft = { ...this.draft, theme: newValue }
+          this.callbacks.onThemeChange?.(newValue)
         }
         break
       default:

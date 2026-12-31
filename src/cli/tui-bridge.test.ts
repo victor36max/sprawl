@@ -3,7 +3,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { stripTerminalSequences } from '@earendil-works/pi-tui'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { formatElapsedLabel, formatRelativeAge, TuiOrchestratorBridge } from '@/cli/tui-bridge'
+import {
+  formatElapsedLabel,
+  formatRelativeAge,
+  type TuiBridgeOptions,
+  TuiOrchestratorBridge,
+} from '@/cli/tui-bridge'
 import { loadRunConfig, type ResolvedRunConfig } from '@/config/index'
 import type {
   HumanGateState,
@@ -725,6 +730,7 @@ describe('TuiOrchestratorBridge', () => {
         verifyMode: 'pass-fail',
         direction: 'max',
         workspaceMode: 'sandbox',
+        theme: 'auto',
         sandbox: false,
         headless: false,
         profiles: { agy: { name: 'agy', harness: 'agy' } },
@@ -1229,5 +1235,139 @@ describe('TuiOrchestratorBridge', () => {
     expect(wideScreen).toContain('RESULT · COMPLETE')
     expect(wideScreen).toContain('Final verified answer visible at top')
     wideBridge.stop(false)
+  })
+
+  it('wires config.theme into ExposureRecordTui and saves live toggled theme via Ctrl+S defaults', () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'sprawl-tui-bridge-theme-'))
+    try {
+      const store = createStore()
+      const created = store.createRun({
+        id: 'run-theme-save',
+        prompt: 'Test live theme persistence',
+        mode: 'non-repo',
+        rootPath: tempDir,
+        branchFactor: 2,
+        maxDepth: 2,
+        maxAgents: 10,
+        maxConcurrent: 4,
+      })
+      const a0 = store.createAgent({
+        id: 'a0',
+        runId: 'run-theme-save',
+        depth: 0,
+        hypothesis: 'Root lead',
+        angle: 'root',
+        harness: 'agy',
+        profileName: 'agy',
+        workspacePath: tempDir,
+        status: 'running',
+        scopedChannelId: created.channels.rootScoped.id,
+      })
+
+      const orchestrator: TuiBridgeOptions['orchestrator'] = {
+        onEvent: () => () => {},
+        getRunId: () => 'run-theme-save',
+        getSnapshot: () => ({
+          run: store.getRun('run-theme-save')!,
+          agents: store.listAgents('run-theme-save'),
+          activeSlots: 1,
+          maxConcurrent: 4,
+          queuedCount: 0,
+          totalAgents: 1,
+          maxAgents: 10,
+          maxDepthReached: 0,
+          maxDepth: 2,
+          totalTokensIn: 0,
+          totalTokensOut: 0,
+          totalCostUsd: 0,
+          elapsedMs: 1_000,
+          pendingHumanGate: null,
+          bestProposal: null,
+          mcpBaseUrl: null,
+        }),
+        getPendingHumanGate: () => null,
+        steer: vi.fn(async () => {
+          throw new Error('unused')
+        }),
+        pruneBranch: vi.fn(async () => []),
+        expandAgent: vi.fn(async () => ({
+          parent: a0,
+          scopedChannel: created.channels.rootScoped,
+          children: [],
+          remainingAgentBudget: 9,
+        })),
+        acceptHumanGate: vi.fn(async () => {}),
+        steerHumanGate: vi.fn(async () => {}),
+        expandHumanGate: vi.fn(async () => ({
+          parent: a0,
+          scopedChannel: created.channels.rootScoped,
+          children: [],
+          remainingAgentBudget: 9,
+        })),
+        acceptCurrentBest: vi.fn(async () => {}),
+        pause: vi.fn(async () => {}),
+        cancel: vi.fn(async () => {}),
+      }
+
+      const config: ResolvedRunConfig = {
+        branchFactor: 2,
+        leadFraming: true,
+        maxDepth: 2,
+        maxAgents: 10,
+        maxConcurrent: 4,
+        verifyMode: 'pass-fail',
+        direction: 'max',
+        workspaceMode: 'sandbox',
+        theme: 'light',
+        sandbox: false,
+        headless: false,
+        profiles: { agy: { name: 'agy', harness: 'agy' } },
+        pool: {
+          source: 'config',
+          profiles: [{ name: 'agy', harness: 'agy' }],
+          allProfiles: { agy: { name: 'agy', harness: 'agy' } },
+        },
+        sources: {},
+      }
+
+      const term = new VirtualTerminal({ columns: 120, rows: 30 })
+      const bridge = new TuiOrchestratorBridge({
+        store,
+        orchestrator,
+        initialRunId: 'run-theme-save',
+        config,
+        cwd: tempDir,
+        homeDir: tempDir,
+        terminal: term,
+        themeOptions: { color: 'truecolor', disableTerminalColorQuery: true },
+        writeOutput: () => {},
+        tickIntervalMs: 0,
+      })
+
+      bridge.start()
+      expect(bridge.app.getThemePreference()).toBe('light')
+      expect(bridge.app.getThemeAppearance()).toBe('light')
+
+      // Open Settings overlay -> down x5 to Theme -> Space cycles light -> auto -> dark -> Ctrl+S saves
+      term.sendInput('c')
+      for (let i = 0; i < 5; i += 1) {
+        term.sendInput('\u001b[B')
+      }
+      term.sendInput(' ') // light -> auto
+      term.sendInput(' ') // auto -> dark
+      expect(bridge.app.getThemePreference()).toBe('dark')
+      expect(bridge.app.getThemeAppearance()).toBe('dark')
+
+      term.sendInput('\u0013') // Ctrl+S Save Defaults
+      const reloaded = loadRunConfig({
+        cwd: tempDir,
+        homeDir: tempDir,
+        detectAvailable: () => ['agy'],
+      })
+      expect(reloaded.theme).toBe('dark')
+      bridge.stop(false)
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true })
+    }
   })
 })

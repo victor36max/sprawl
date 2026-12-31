@@ -16,6 +16,7 @@ import {
   executeLauncherCommand,
   listRecentRuns,
 } from '@/cli/launcher'
+import { runCli } from '@/cli'
 import { loadLauncherConfigDraft, loadRunConfig } from '@/config/index'
 import { runCtl } from '@/ctl'
 import { resolveRunDirectory, SprawlStore } from '@/store/index'
@@ -727,5 +728,43 @@ describe('cli/launcher', () => {
       model: 'claude-opus-5-5-high',
       effort: 'max',
     })
+  })
+
+  it('passes --theme override through runCli to Launcher and persists theme toggle via Ctrl+S', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'sprawl-launcher-theme-'))
+    tempDirs.push(root)
+    const projectDir = join(root, 'project')
+    const homeDir = join(root, 'home')
+    mkdirSync(projectDir, { recursive: true })
+    mkdirSync(homeDir, { recursive: true })
+
+    const term = new VirtualTerminal({ columns: 140, rows: 34 })
+    let seenAppearance: string | undefined
+    let seenPreference: string | undefined
+    const res = await runCli(['--theme', 'light'], {
+      cwd: projectDir,
+      homeDir,
+      terminal: term,
+      themeOptions: { color: 'truecolor', disableTerminalColorQuery: true },
+      detectAvailable: () => ['agy'],
+      onLauncherCreated: (launcher) => {
+        seenAppearance = launcher.getThemeAppearance()
+        seenPreference = launcher.getThemePreference()
+        setTimeout(() => {
+          term.sendInput('\u0013') // Ctrl+S Save Defaults (persists theme: light)
+          term.sendInput('\u0003') // Ctrl+C Quit
+        }, 10)
+      },
+    })
+
+    expect(res.exitCode).toBe(0)
+    expect(seenAppearance).toBe('light')
+    expect(seenPreference).toBe('light')
+    const saved = loadRunConfig({
+      cwd: projectDir,
+      homeDir,
+      detectAvailable: () => ['agy'],
+    })
+    expect(saved.theme).toBe('light')
   })
 })

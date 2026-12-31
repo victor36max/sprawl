@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest'
 import { DEFAULT_RUN_CONFIG } from '@/config/index'
 import { ExposureLauncherTui } from './launcher-app'
 import { createLauncherDraft, type LauncherAction, type RecentRunItem } from './launcher-types'
+import { createExposureTheme } from './theme'
 import { VirtualTerminal } from './virtual-terminal'
 
 function openPoolEditMode(term: VirtualTerminal): void {
@@ -46,6 +47,7 @@ function makeDraft() {
       verifyMode: 'pass-fail',
       direction: 'max',
       workspaceMode: 'auto',
+      theme: 'auto',
       sandbox: false,
       headless: false,
       profiles: {
@@ -725,5 +727,114 @@ describe('ExposureLauncherTui', () => {
     expect(dismissSignal?.aborted).toBe(true)
     expect(launcher3.configurator.hasActiveSubmenu()).toBe(false)
     launcher3.stop()
+  })
+
+  it('auto-detects light terminal via COLORFGBG and OSC 11 and toggles Theme live in Configurator across both tabs', async () => {
+    const lightZ2Rgb = (() => {
+      const t = createExposureTheme({ color: 'truecolor', appearance: 'light' })
+      const { r, g, b } = colorToRgb(t.colors.Z2)
+      return `48;2;${String(r)};${String(g)};${String(b)}`
+    })()
+    const darkZ2Rgb = (() => {
+      const t = createExposureTheme({ color: 'truecolor', appearance: 'dark' })
+      const { r, g, b } = colorToRgb(t.colors.Z2)
+      return `48;2;${String(r)};${String(g)};${String(b)}`
+    })()
+
+    // 1. COLORFGBG="0;15" immediately renders light palette across 60/90/140 cols & NO_COLOR
+    for (const color of ['truecolor', 'none'] as const) {
+      for (const width of [60, 90, 140]) {
+        const term = new VirtualTerminal({ columns: width, rows: 32 })
+        const launcher = new ExposureLauncherTui({
+          draft: makeDraft(),
+          recentRuns: RECENT_RUNS,
+          workspaceLabel: 'sprawl',
+          workspaceMode: 'repo',
+          terminal: term,
+          themeOptions: {
+            color,
+            mode: 'auto',
+            env: { COLORFGBG: '0;15' },
+            disableTerminalColorQuery: true,
+          },
+          onSaveDefaults: () => '/tmp/.sprawl/config.json',
+        })
+        expect(launcher.getThemeAppearance()).toBe('light')
+        const frame = launcher.renderFrame(width, 32)
+        for (const line of frame) {
+          expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+          if (color === 'none') {
+            expect(line).not.toContain('\u001b[38;')
+            expect(line).not.toContain('\u001b[48;')
+          }
+        }
+        if (color === 'truecolor') {
+          expect(frame[0]).toContain(lightZ2Rgb)
+        }
+      }
+    }
+
+    // 2. Live OSC 11 reply and Configurator Theme toggle update both New Run and Recent Runs tabs cleanly
+    const savedConfigs: Array<{ theme?: string }> = []
+    const term = new VirtualTerminal({ columns: 140, rows: 34 })
+    const launcher = new ExposureLauncherTui({
+      draft: makeDraft(),
+      recentRuns: RECENT_RUNS,
+      workspaceLabel: 'sprawl',
+      workspaceMode: 'repo',
+      terminal: term,
+      themeOptions: {
+        color: 'truecolor',
+        mode: 'auto',
+        env: {},
+        terminalColorQueryTimeoutMs: 50,
+      },
+      onSaveDefaults: (configFile) => {
+        savedConfigs.push(configFile.theme !== undefined ? { theme: configFile.theme } : {})
+        return '/tmp/.sprawl/config.json'
+      },
+    })
+
+    launcher.start()
+    expect(launcher.getThemeAppearance()).toBe('dark')
+    expect(launcher.tui.getScreenLines()[0]).toContain(darkZ2Rgb)
+
+    // OSC 11 light background reply switches launcher to light immediately
+    term.clearWrites()
+    term.sendInput('\u001b]11;rgb:fafa/fafa/fafa\u0007')
+    term.sendInput('\u001b[?1;2c')
+    await Promise.resolve()
+    launcher.tui.renderNow()
+    expect(launcher.getThemeAppearance()).toBe('light')
+    expect(launcher.tui.getScreenLines()[0]).toContain(lightZ2Rgb)
+    expect(term.getCombinedOutput()).not.toContain('\u001b[2J')
+
+    // Switch to Settings zone (Tab), move to Theme (index 16: down x16), cycle auto -> dark -> light
+    term.sendInput('\t')
+    for (let i = 0; i < 16; i += 1) {
+      term.sendInput('\u001b[B')
+    }
+    term.sendInput(' ') // auto -> dark
+    launcher.tui.renderNow()
+    expect(launcher.getThemePreference()).toBe('dark')
+    expect(launcher.getThemeAppearance()).toBe('dark')
+    expect(launcher.tui.getScreenLines()[0]).toContain(darkZ2Rgb)
+
+    term.sendInput(' ') // dark -> light
+    launcher.tui.renderNow()
+    expect(launcher.getThemePreference()).toBe('light')
+    expect(launcher.getThemeAppearance()).toBe('light')
+    expect(launcher.tui.getScreenLines()[0]).toContain(lightZ2Rgb)
+
+    // Ctrl+S persists theme: 'light' to config
+    term.sendInput('\u0013')
+    expect(savedConfigs).toEqual([{ theme: 'light' }])
+
+    // Switching to Recent Runs tab also renders in light appearance (rebuilding SelectList hatch ANSI)
+    term.sendInput('\u001b2')
+    launcher.tui.renderNow()
+    expect(launcher.tui.getScreenLines()[0]).toContain(lightZ2Rgb)
+
+    launcher.stop()
   })
 })

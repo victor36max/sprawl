@@ -59,6 +59,7 @@ describe('config schema validation', () => {
       verifyMode: 'pass-fail',
       direction: 'max',
       workspaceMode: 'auto',
+      theme: 'auto',
       sandbox: false,
       headless: false,
     })
@@ -111,6 +112,11 @@ describe('config schema validation', () => {
     expect(() => parseConfigObject({ maxTime: 'not-a-duration' }, 'test.json')).toThrow(
       /Invalid duration "not-a-duration"/,
     )
+
+    expect(parseConfigObject({ theme: 'light' }, 'test.json').theme).toBe('light')
+    expect(parseConfigObject({ theme: 'dark' }, 'test.json').theme).toBe('dark')
+    expect(parseConfigObject({ theme: 'auto' }, 'test.json').theme).toBe('auto')
+    expect(() => parseConfigObject({ theme: 'neon' }, 'test.json')).toThrow(/Invalid configuration/)
 
     expect(() =>
       parseConfigObject(
