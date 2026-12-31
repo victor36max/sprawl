@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, readdirSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { StoreValidationError } from '@/store/types'
+import { areSamePath } from '@/workspace/paths'
 
 export const SPRAWL_DIR_NAME = '.sprawl'
 export const RUNS_DIR_NAME = 'runs'
@@ -67,7 +68,7 @@ export function findProjectSprawlRoot(startDir: string, homeDir: string): string
   const resolvedHome = resolve(homeDir)
   let current = resolve(startDir)
   while (true) {
-    if (current !== resolvedHome && existsSync(join(current, SPRAWL_DIR_NAME))) {
+    if (!areSamePath(current, resolvedHome) && existsSync(join(current, SPRAWL_DIR_NAME))) {
       return current
     }
     const parent = dirname(current)
@@ -234,7 +235,7 @@ export function locateRunDirectory(
 
   if (options.baseDir === undefined && (options.scope ?? 'auto') === 'auto') {
     const homeCandidate = resolveRunDirectory(runId, { ...options, scope: 'home' })
-    if (homeCandidate.runDir !== primary.runDir && homeCandidate.exists()) {
+    if (!areSamePath(homeCandidate.runDir, primary.runDir) && homeCandidate.exists()) {
       return homeCandidate
     }
   }
@@ -248,7 +249,12 @@ export function listRunDirectories(options: ResolveRunsBaseOptions = {}): RunDir
     return []
   }
 
-  const entries = readdirSync(resolved.baseDir)
+  let entries: string[]
+  try {
+    entries = readdirSync(resolved.baseDir)
+  } catch {
+    return []
+  }
   const dirs: RunDirectory[] = []
   for (const entry of entries) {
     if (!SAFE_SEGMENT_RE.test(entry) || entry.includes('..')) {

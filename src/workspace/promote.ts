@@ -8,7 +8,7 @@ import {
   runGit,
 } from '@/workspace/git'
 import { SHARED_SYMLINK_NAME } from '@/workspace/manager'
-import { canonicalizePath, isPathWithin, pathExists } from '@/workspace/paths'
+import { areSamePath, canonicalizePath, isPathWithin, pathExists } from '@/workspace/paths'
 import { writeSprawlReport } from '@/workspace/report'
 import {
   assertSafeIdentifier,
@@ -672,7 +672,8 @@ export async function promoteSharedResult(
   }
 
   const resolvedOutputOption = options.outputDir !== undefined ? resolve(options.outputDir) : null
-  const hasExplicitOutput = resolvedOutputOption !== null && resolvedOutputOption !== dirs.resultDir
+  const hasExplicitOutput =
+    resolvedOutputOption !== null && !areSamePath(resolvedOutputOption, dirs.resultDir)
   const outputDir = hasExplicitOutput ? resolvedOutputOption : dirs.resultDir
   const resultReportPath = join(dirs.resultDir, REPORT_FILENAME)
   const reportDestination = hasExplicitOutput ? join(outputDir, REPORT_FILENAME) : resultReportPath

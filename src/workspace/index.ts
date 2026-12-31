@@ -22,10 +22,20 @@ export {
   createWorkspaceManager,
   DEFAULT_MAX_SEED_BYTES,
   DEFAULT_MAX_SEED_FILES,
+  linkSharedDirectory,
   SHARED_SYMLINK_NAME,
   WorkspaceManager,
+  type LinkSharedDirectoryOptions,
+  type LinkSharedDirectoryResult,
 } from '@/workspace/manager'
-export { canonicalizePath, isPathWithin, pathExists } from '@/workspace/paths'
+export {
+  areSamePath,
+  canonicalizePath,
+  isPathWithin,
+  normalizePathKey,
+  pathExists,
+  stripWindowsExtendedPrefix,
+} from '@/workspace/paths'
 export {
   promoteNonRepoResult,
   promoteRepoResult,
@@ -77,8 +87,11 @@ export {
   type SprawlReportInput,
   type WorkspaceDetection,
   type WorkspaceDiffStats,
+  type WorkspaceDirentLike,
   type WorkspaceErrorCode,
+  type WorkspaceFsOperations,
   type WorkspaceManagerOptions,
   type WorkspaceMode,
   type WorkspaceOperationOptions,
+  type WorkspaceStatsLike,
 } from '@/workspace/types'

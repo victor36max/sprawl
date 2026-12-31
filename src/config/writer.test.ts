@@ -16,6 +16,7 @@ import { ConfigError, type ConfigFile } from '@/config/schema'
 import {
   loadLauncherConfigDraft,
   profileToConfigInput,
+  replaceFileWithRetrySync,
   resolveConfigFilePath,
   saveGlobalTheme,
   saveScopedRunConfig,
@@ -422,6 +423,58 @@ describe('saveSprawlConfig & loadLauncherConfigDraft', () => {
         expect(caughtThemeError.code).toBe('WRITE_ERROR')
       }
       expect(readdirSync(join(dirCollision, '.sprawl'))).toEqual(['config.json'])
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('retries transient EPERM/EBUSY rename locks on win32 without delaying permanent directory collisions', () => {
+    const root = mkdtempSync(join(tmpdir(), 'sprawl-writer-win-retry-'))
+    try {
+      const tempFile = join(root, 'config.json.tmp')
+      const targetFile = join(root, 'config.json')
+      writeFileSync(tempFile, '{"branchFactor":3}\n', 'utf8')
+      writeFileSync(targetFile, '{"branchFactor":2}\n', 'utf8')
+
+      let attempts = 0
+      const sleeps: number[] = []
+      replaceFileWithRetrySync(tempFile, targetFile, {
+        platform: 'win32',
+        retryDelaysMs: [5, 10, 20],
+        sleepFn: (ms) => {
+          sleeps.push(ms)
+        },
+        renameFn: () => {
+          attempts += 1
+          if (attempts < 3) {
+            const err: NodeJS.ErrnoException = new Error('EBUSY: file locked')
+            err.code = attempts === 1 ? 'EPERM' : 'EBUSY'
+            throw err
+          }
+        },
+      })
+      expect(attempts).toBe(3)
+      expect(sleeps).toEqual([5, 10])
+
+      // Directory target fails fast without sleeping/retrying.
+      const dirTarget = join(root, 'target-dir')
+      mkdirSync(dirTarget, { recursive: true })
+      const dirSleeps: number[] = []
+      expect(() =>
+        replaceFileWithRetrySync(tempFile, dirTarget, {
+          platform: 'win32',
+          retryDelaysMs: [5, 10],
+          sleepFn: (ms) => {
+            dirSleeps.push(ms)
+          },
+          renameFn: () => {
+            const err: NodeJS.ErrnoException = new Error('EPERM: directory collision')
+            err.code = 'EPERM'
+            throw err
+          },
+        }),
+      ).toThrow(/directory collision/)
+      expect(dirSleeps).toEqual([])
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
