@@ -603,6 +603,9 @@ describe('orchestrator/follow-up stateful lifecycle', () => {
     expect(capturedPrompt).toContain('Add multi-region failover recommendations')
     // Legacy run had 2 agents (maxAgents=2) + new a0 -> auto-extended maxAgents cleanly
     expect(store.getRun('legacy-nolead')?.maxAgents).toBeGreaterThanOrEqual(5)
+    const followUpStartedEvents = store.listEvents('legacy-nolead', { kind: 'follow_up_started' })
+    expect(followUpStartedEvents).toHaveLength(1)
+    expect(followUpStartedEvents[0]?.payload['existingProposalIds']).toEqual([prevWinner.id])
     expect(existsSync(result.reportPath!)).toBe(true)
   })
 

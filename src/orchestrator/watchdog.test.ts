@@ -309,6 +309,7 @@ describe('SwarmWatchdog', () => {
       summary: 'Final proposal',
     })
     store.recordProposalHumanDecision(pOpen.id, 'accepted')
+    store.setRunWinnerProposal(openRun.id, pOpen.id)
     now += 2_000
     expect(wdOpen.sweep().stalls).toEqual([])
 
@@ -1959,5 +1960,138 @@ describe('SwarmWatchdog', () => {
       summary: 'Fresh active proposal',
     })
     expect(wdClean.hasOpenProposalForAgent(a0.id)).toBe(true)
+  })
+
+  it('treats prior-wave accepted/follow-up proposals and intermediate legacy numeric proposals as closed without explicit ignoreProposals', () => {
+    const store = createTestStore()
+
+    // Case 1: Prior-wave accepted proposal + pre-follow-up proposal after winnerProposalId cleared
+    const { run: fuRun, channels: fuChannels } = store.createRun({
+      id: 'wd-prior-wave-closed',
+      prompt: 'Follow-up wave after completed run',
+      mode: 'non-repo',
+      rootPath: '/tmp/wd-prior-wave-closed',
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 6,
+      maxConcurrent: 2,
+    })
+    const fuLead = store.createAgent({
+      id: 'a0',
+      runId: fuRun.id,
+      depth: 0,
+      hypothesis: 'Lead',
+      angle: 'Lead',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'sleeping',
+      workspacePath: '/tmp/a0',
+      scopedChannelId: fuChannels.rootScoped.id,
+    })
+    const priorDraft = store.createProposal({
+      id: 'p-prior-draft',
+      runId: fuRun.id,
+      agentId: fuLead.id,
+      summary: 'Prior wave draft',
+    })
+    store.appendEvent({
+      runId: fuRun.id,
+      agentId: fuLead.id,
+      kind: 'solution_proposed',
+      payload: { proposalId: priorDraft.id, agentId: fuLead.id },
+    })
+    const priorAccepted = store.createProposal({
+      id: 'p-prior-accepted',
+      runId: fuRun.id,
+      agentId: fuLead.id,
+      summary: 'Prior wave accepted winner',
+    })
+    store.recordProposalHumanDecision(priorAccepted.id, 'accepted')
+    // Follow-up cleared run.winnerProposalId and logged follow_up_started (even without existingProposalIds)
+    store.setRunWinnerProposal(fuRun.id, null)
+    store.appendEvent({
+      runId: fuRun.id,
+      agentId: fuLead.id,
+      kind: 'follow_up_started',
+      payload: {
+        message: 'Refine result',
+        previousStatus: 'completed',
+        previousWinnerProposalId: priorAccepted.id,
+      },
+    })
+
+    const wdFu = new SwarmWatchdog({ store, runId: fuRun.id, startedAtMs: 0 })
+    expect(wdFu.hasOpenProposalForAgent(fuLead.id)).toBe(false)
+
+    // A fresh proposal submitted AFTER follow_up_started IS open
+    const wave2Proposal = store.createProposal({
+      id: 'p-wave2-fresh',
+      runId: fuRun.id,
+      agentId: fuLead.id,
+      summary: 'Fresh Wave 2 proposal',
+    })
+    store.appendEvent({
+      runId: fuRun.id,
+      agentId: fuLead.id,
+      kind: 'solution_proposed',
+      payload: { proposalId: wave2Proposal.id, agentId: fuLead.id },
+    })
+    expect(wdFu.hasOpenProposalForAgent(fuLead.id)).toBe(true)
+
+    // Case 2: Unaccepted intermediate legacy numeric --verify proposal (exitCode 0, score != null, humanDecision null)
+    const { run: numRun, channels: numChannels } = store.createRun({
+      id: 'wd-legacy-numeric-closed',
+      prompt: 'Legacy numeric run',
+      mode: 'non-repo',
+      rootPath: '/tmp/wd-legacy-numeric-closed',
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 6,
+      maxConcurrent: 2,
+      verifyCmd: 'node bench.mjs',
+      verifyMode: 'numeric',
+      verifyDirection: 'max',
+      targetScore: 100,
+    })
+    const numLead = store.createAgent({
+      id: 'a0-num',
+      runId: numRun.id,
+      depth: 0,
+      hypothesis: 'Lead',
+      angle: 'Lead',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'sleeping',
+      workspacePath: '/tmp/a0-num',
+      scopedChannelId: numChannels.rootScoped.id,
+    })
+    const intermediateNumeric = store.createProposal({
+      runId: numRun.id,
+      agentId: numLead.id,
+      summary: 'Sub-target numeric attempt',
+    })
+    store.recordProposalVerifierResult(intermediateNumeric.id, {
+      exitCode: 0,
+      score: 72,
+      output: 'score=72\n',
+    })
+    store.setRunWinnerProposal(numRun.id, intermediateNumeric.id)
+
+    let now = 1_000
+    const wdNum = new SwarmWatchdog({
+      store,
+      runId: numRun.id,
+      startedAtMs: now,
+      nowMs: () => now,
+      config: { defaultIdleMs: 60_000 },
+    })
+    wdNum.registerAgent(numLead.id)
+
+    expect(wdNum.hasOpenProposalForAgent(numLead.id)).toBe(false)
+    now += 65_000
+    const numericSweep = wdNum.sweep()
+    expect(numericSweep.stalls).toHaveLength(1)
+    expect(numericSweep.stalls[0]?.agent.id).toBe(numLead.id)
+    expect(numericSweep.stalls[0]?.reason).toBe('time_budget_exceeded')
   })
 })

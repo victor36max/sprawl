@@ -53,15 +53,15 @@ describe('Exposure Record theme', () => {
 
   it('emits truecolor and 256-color ANSI codes when color is enabled', () => {
     const truecolor = createExposureTheme({ color: 'truecolor' })
-    const styled24 = truecolor.style('STOP Δ', 'FILTRATION', undefined, { bold: true })
+    const styled24 = truecolor.style('ALERT', 'FILTRATION', undefined, { bold: true })
     expect(styled24).toContain('\u001b[38;2;')
-    expect(stripTerminalSequences(styled24)).toBe('STOP Δ')
+    expect(stripTerminalSequences(styled24)).toBe('ALERT')
 
     const color256 = createExposureTheme({ color: '256color' })
-    const styled8 = color256.style('STOP Δ', 'FILTRATION', 'GATE_BG')
+    const styled8 = color256.style('ALERT', 'FILTRATION', 'GATE_BG')
     expect(styled8).toContain('\u001b[38;5;')
     expect(styled8).toContain('\u001b[48;5;')
-    expect(stripTerminalSequences(styled8)).toBe('STOP Δ')
+    expect(stripTerminalSequences(styled8)).toBe('ALERT')
   })
 
   it('strips all ANSI escape sequences in NO_COLOR mode while keeping non-color glyphs', () => {
@@ -72,7 +72,7 @@ describe('Exposure Record theme', () => {
       theme.style('SPRAWL', 'Z10', 'Z2', { bold: true }),
       theme.zoneSwatch(),
       theme.slotGauge(4, 6),
-      theme.filtrationPill('FILTER · GATE'),
+      theme.filtrationPill('FILTER · STEER'),
       theme.hotkey('s', true),
       theme.hotkey('x', false),
       theme.hatch('queued'),

@@ -30,7 +30,7 @@ export interface AcquireSlotOptions {
  * Bounded concurrency semaphore enforcing `--max-concurrent` active agent slots.
  *
  * - Supports FIFO ordering within the same priority level (higher priority first).
- * - Supports pausing admissions (used during `paused_human` Human Gate).
+ * - Supports pausing and resuming admissions cleanly.
  * - Supports cancelling individual queued keys (used when pruning queued agents)
  *   and bulk cancellation (used on instant winner cancellation or shutdown).
  * - `release(key)` is idempotent so sleep/prune/exit paths never double-free slots.

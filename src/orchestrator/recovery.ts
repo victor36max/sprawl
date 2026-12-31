@@ -14,7 +14,12 @@ import {
 } from '@/orchestrator/prompts'
 import { wakeParentIfAllChildrenTerminal, type MessageRouter } from '@/orchestrator/router'
 import { OrchestratorError, type OrchestratorEvent } from '@/orchestrator/types'
-import type { SwarmWatchdog } from '@/orchestrator/watchdog'
+import {
+  collectExcludedProposalIds,
+  isProposalClosedForRun,
+  isUnacceptedLegacyNumericWinner,
+  type SwarmWatchdog,
+} from '@/orchestrator/watchdog'
 import {
   DEFAULT_CHANNEL_NAMES,
   TERMINAL_AGENT_STATUSES,
@@ -127,8 +132,8 @@ export function initializeResumedRunRecord(params: {
 
   params.store.resetOrphanedRunningAgents(existing.id, { recordEvent: true })
 
-  // Orphaned critic rows are never rescheduled as workers; mark any non-terminal critic
-  // terminal so fresh Critic evaluations can re-run pending proposals cleanly.
+  // Historical critic rows from pre-lead-first databases are never rescheduled as workers;
+  // mark any non-terminal legacy critic row cancelled so resume state stays clean.
   const criticAgents = params.store.listAgents(existing.id, { role: 'critic' })
   for (const critic of criticAgents) {
     if (!TERMINAL_AGENT_STATUSES.has(critic.status)) {
@@ -326,7 +331,7 @@ export async function recoverResumedRunState(params: {
 
   if (run.winnerProposalId !== null) {
     const winnerProposal = store.getProposal(run.winnerProposalId)
-    if (winnerProposal !== null) {
+    if (winnerProposal !== null && !isUnacceptedLegacyNumericWinner(run, winnerProposal)) {
       evaluator.markEvaluated(winnerProposal.id)
       const proposer = store.getAgent(winnerProposal.agentId)
       await evaluator.acceptProposalDirectly(
@@ -340,40 +345,27 @@ export async function recoverResumedRunState(params: {
   }
 
   const allProposals = store.listProposals(run.id)
-  const handledProposalIds = new Set<string>()
-  for (const event of store.listEvents(run.id)) {
-    if (
-      event.kind === 'child_proposal_routed_to_lead' ||
-      event.kind === 'lead_synthesis_deferred'
-    ) {
-      const pid = event.payload['proposalId']
-      if (typeof pid === 'string') {
-        handledProposalIds.add(pid)
-      }
-    }
+  const { excludedProposalIds, hasFollowUpWave } = collectExcludedProposalIds({
+    store,
+    run,
+    runId: run.id,
+    proposals: allProposals,
+  })
+  if (hasFollowUpWave) {
+    watchdog?.disableLeadFramingGuardrail(LEAD_COORDINATOR_AGENT_ID)
   }
 
-  const resolvedLegacyProposalIds: string[] = []
+  const closedProposalIds: string[] = []
   for (const proposal of allProposals) {
-    if (handledProposalIds.has(proposal.id)) {
+    if (isProposalClosedForRun(proposal, run, excludedProposalIds)) {
       evaluator.markEvaluated(proposal.id)
-      continue
-    }
-    const alreadyResolvedInLegacyRun =
-      proposal.humanDecision === 'steered' ||
-      proposal.humanDecision === 'expanded' ||
-      proposal.humanDecision === 'rejected' ||
-      proposal.criticVerdict === 'rejected' ||
-      (proposal.verifierExitCode !== null && proposal.verifierExitCode !== 0)
-    if (alreadyResolvedInLegacyRun) {
-      evaluator.markEvaluated(proposal.id)
-      resolvedLegacyProposalIds.push(proposal.id)
+      closedProposalIds.push(proposal.id)
       continue
     }
     evaluator.triggerEvaluation(proposal)
   }
-  if (resolvedLegacyProposalIds.length > 0) {
-    watchdog?.ignoreProposals(resolvedLegacyProposalIds)
+  if (closedProposalIds.length > 0) {
+    watchdog?.ignoreProposals(closedProposalIds)
   }
 
   for (const agent of existingWorkers) {

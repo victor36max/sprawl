@@ -2069,4 +2069,380 @@ describe('orchestrator/recovery', () => {
     expect(wd.hasOpenProposalForAgent('a0')).toBe(false)
     expect(launched).toEqual(['a0'])
   })
+
+  it('skips prior-wave accepted and pre-follow-up proposals when resuming an interrupted follow-up after a completed run', async () => {
+    const root = makeTempDir('sprawl-rec-followup-completed-')
+    const detection = await detectWorkspace(root)
+    const wm = createWorkspaceManager({ runId: 'rec-followup-completed-1', detection })
+    await wm.init()
+    const dbPath = join(wm.directories.runDir, 'state.db')
+    const store1 = SprawlStore.open(dbPath)
+    openStores.push(store1)
+
+    const { run, channels } = store1.createRun({
+      id: 'rec-followup-completed-1',
+      prompt: 'Solve initial task',
+      mode: 'non-repo',
+      rootPath: root,
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 6,
+      maxConcurrent: 2,
+      config: { ...CONFIG },
+    })
+    const ws0 = await wm.createRootWorkspace('a0')
+    store1.createAgent({
+      id: 'a0',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Lead',
+      angle: 'Lead',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'sleeping',
+      workspacePath: ws0.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    // Wave 1 creates an earlier unaccepted proposal + the accepted Wave 1 winner
+    const wave1Draft = store1.createProposal({
+      id: 'prop-wave1-draft',
+      runId: run.id,
+      agentId: 'a0',
+      summary: 'Wave 1 intermediate draft',
+    })
+    store1.appendEvent({
+      runId: run.id,
+      agentId: 'a0',
+      kind: 'solution_proposed',
+      payload: { proposalId: wave1Draft.id, agentId: 'a0' },
+    })
+    const wave1Winner = store1.createProposal({
+      id: 'prop-wave1-winner',
+      runId: run.id,
+      agentId: 'a0',
+      summary: 'Wave 1 accepted final answer',
+    })
+    store1.appendEvent({
+      runId: run.id,
+      agentId: 'a0',
+      kind: 'solution_proposed',
+      payload: { proposalId: wave1Winner.id, agentId: 'a0' },
+    })
+    store1.recordProposalHumanDecision(wave1Winner.id, 'accepted')
+    store1.setRunWinnerProposal(run.id, wave1Winner.id)
+    store1.transitionAgentStatus('a0', 'completed')
+    store1.updateRunStatus(run.id, 'completed')
+
+    // User initiates Wave 2 follow-up on the completed run
+    const initFollowUp = initializeFollowUpRunRecord({
+      store: store1,
+      workspaceManager: wm,
+      config: CONFIG,
+      runId: run.id,
+      message: 'Now also add edge-case handling',
+    })
+    const router1 = new MessageRouter({ store: store1, runId: run.id, onWakeAgent: () => {} })
+    const wd1 = new SwarmWatchdog({ store: store1, runId: run.id, startedAtMs: 0 })
+    const eval1 = trackEvaluator(
+      new ProposalEvaluator({
+        runId: run.id,
+        store: store1,
+        router: router1,
+        watchdog: wd1,
+        callbacks: {
+          emit: () => {},
+          isRunActive: () => true,
+          onScheduleWake: () => {},
+          onRequestQuiescenceCheck: () => {},
+          onImmediateWinner: async () => {},
+        },
+      }),
+    )
+
+    await activateFollowUpLeadAndDeliver({
+      store: store1,
+      workspaceManager: wm,
+      config: CONFIG,
+      initialized: initFollowUp,
+      router: router1,
+      watchdog: wd1,
+      evaluator: eval1,
+      notifiedAllChildrenDoneParents: new Set<string>(),
+      emit: () => {},
+      scheduleFollowUpLaunch: () => {},
+    })
+
+    // Simulate interruption mid-follow-up before Wave 2 submits any proposal
+    store1.transitionAgentStatus('a0', 'running')
+    store1.close()
+
+    // Reopen via sprawl resume
+    const wmResumed = createWorkspaceManager({ runId: 'rec-followup-completed-1', detection })
+    await wmResumed.init()
+    const storeResumed = SprawlStore.open(dbPath)
+    openStores.push(storeResumed)
+
+    const { run: resumedRun } = initializeResumedRunRecord({
+      store: storeResumed,
+      workspaceManager: wmResumed,
+      config: CONFIG,
+      runId: run.id,
+    })
+
+    const winners: string[] = []
+    const launched: string[] = []
+    const routerResumed = new MessageRouter({
+      store: storeResumed,
+      runId: run.id,
+      onWakeAgent: () => {},
+    })
+    const wdResumed = new SwarmWatchdog({ store: storeResumed, runId: run.id, startedAtMs: 0 })
+    const evalResumed = trackEvaluator(
+      new ProposalEvaluator({
+        runId: run.id,
+        store: storeResumed,
+        router: routerResumed,
+        watchdog: wdResumed,
+        callbacks: {
+          emit: () => {},
+          isRunActive: () => true,
+          onScheduleWake: () => {},
+          onRequestQuiescenceCheck: () => {},
+          onImmediateWinner: async (params) => {
+            winners.push(params.proposalId)
+          },
+        },
+      }),
+    )
+
+    await recoverResumedRunState({
+      store: storeResumed,
+      workspaceManager: wmResumed,
+      config: CONFIG,
+      run: resumedRun,
+      router: routerResumed,
+      evaluator: evalResumed,
+      watchdog: wdResumed,
+      emit: () => {},
+      scheduleLaunch: (id) => launched.push(id),
+      scheduleWake: () => {},
+    })
+    await evalResumed.waitForAll()
+
+    // Wave 1 proposals must NOT be re-accepted; a0 must launch to execute the follow-up turn
+    expect(winners).toEqual([])
+    expect(evalResumed.hasEvaluated(wave1Draft.id)).toBe(true)
+    expect(evalResumed.hasEvaluated(wave1Winner.id)).toBe(true)
+    expect(storeResumed.getRun(run.id)?.winnerProposalId).toBeNull()
+    expect(wdResumed.hasOpenProposalForAgent('a0')).toBe(false)
+    const freshWatchdog = new SwarmWatchdog({ store: storeResumed, runId: run.id, startedAtMs: 0 })
+    expect(freshWatchdog.hasOpenProposalForAgent('a0')).toBe(false)
+    const resumedLead = storeResumed.getAgent('a0')
+    expect(resumedLead).not.toBeNull()
+    expect(wdResumed.isUnexpandedLeadCoordinator(resumedLead!)).toBe(false)
+    expect(launched).toEqual(['a0'])
+  })
+
+  it('does not auto-accept unaccepted intermediate legacy numeric --verify proposals on resume while still finalizing accepted numeric winners', async () => {
+    const root = makeTempDir('sprawl-rec-legacy-numeric-')
+    const detection = await detectWorkspace(root)
+
+    // Case 1: Unfinished legacy numeric --verify run with intermediate best-so-far proposal
+    const wm1 = createWorkspaceManager({ runId: 'rec-legacy-numeric-mid', detection })
+    await wm1.init()
+    const store1 = SprawlStore.open(join(wm1.directories.runDir, 'state.db'))
+    openStores.push(store1)
+
+    const { run: run1, channels: ch1 } = store1.createRun({
+      id: 'rec-legacy-numeric-mid',
+      prompt: 'Optimize benchmark score to >= 100',
+      mode: 'non-repo',
+      rootPath: root,
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 6,
+      maxConcurrent: 2,
+      verifyCmd: 'node bench.mjs',
+      verifyMode: 'numeric',
+      verifyDirection: 'max',
+      targetScore: 100,
+    })
+    const ws1 = await wm1.createRootWorkspace('a0')
+    store1.createAgent({
+      id: 'a0',
+      runId: run1.id,
+      depth: 0,
+      hypothesis: 'Lead',
+      angle: 'Lead',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'running',
+      workspacePath: ws1.path,
+      scopedChannelId: ch1.rootScoped.id,
+    })
+
+    const subTargetFirst = store1.createProposal({
+      runId: run1.id,
+      agentId: 'a0',
+      summary: 'Intermediate attempt scoring 60',
+    })
+    store1.recordProposalVerifierResult(subTargetFirst.id, {
+      exitCode: 0,
+      score: 60,
+      output: 'score=60\n',
+    })
+
+    const subTargetBest = store1.createProposal({
+      runId: run1.id,
+      agentId: 'a0',
+      summary: 'Best-so-far attempt scoring 78 (< target 100)',
+    })
+    store1.recordProposalVerifierResult(subTargetBest.id, {
+      exitCode: 0,
+      score: 78,
+      output: 'score=78\n',
+    })
+    // Pre-ENG-38 numeric runs recorded winnerProposalId on every best-so-far improvement
+    store1.setRunWinnerProposal(run1.id, subTargetBest.id)
+
+    const { run: resumedRun1 } = initializeResumedRunRecord({
+      store: store1,
+      workspaceManager: wm1,
+      runId: run1.id,
+    })
+
+    const winners1: string[] = []
+    const launched1: string[] = []
+    const router1 = new MessageRouter({ store: store1, runId: run1.id, onWakeAgent: () => {} })
+    const wd1 = new SwarmWatchdog({ store: store1, runId: run1.id, startedAtMs: 0 })
+    const eval1 = trackEvaluator(
+      new ProposalEvaluator({
+        runId: run1.id,
+        store: store1,
+        router: router1,
+        watchdog: wd1,
+        callbacks: {
+          emit: () => {},
+          isRunActive: () => true,
+          onScheduleWake: () => {},
+          onRequestQuiescenceCheck: () => {},
+          onImmediateWinner: async (params) => {
+            winners1.push(params.proposalId)
+          },
+        },
+      }),
+    )
+
+    await recoverResumedRunState({
+      store: store1,
+      workspaceManager: wm1,
+      config: CONFIG,
+      run: resumedRun1,
+      router: router1,
+      evaluator: eval1,
+      watchdog: wd1,
+      emit: () => {},
+      scheduleLaunch: (id) => launched1.push(id),
+      scheduleWake: () => {},
+    })
+    await eval1.waitForAll()
+
+    expect(winners1).toEqual([])
+    expect(eval1.hasEvaluated(subTargetFirst.id)).toBe(true)
+    expect(eval1.hasEvaluated(subTargetBest.id)).toBe(true)
+    expect(store1.getProposal(subTargetBest.id)?.humanDecision).toBeNull()
+    expect(wd1.hasOpenProposalForAgent('a0')).toBe(false)
+    expect(launched1).toEqual(['a0'])
+
+    // Case 2: Legacy numeric --verify run whose winner WAS already accepted before crash DOES finalize
+    const wm2 = createWorkspaceManager({ runId: 'rec-legacy-numeric-accepted', detection })
+    await wm2.init()
+    const store2 = SprawlStore.open(join(wm2.directories.runDir, 'state.db'))
+    openStores.push(store2)
+
+    const { run: run2, channels: ch2 } = store2.createRun({
+      id: 'rec-legacy-numeric-accepted',
+      prompt: 'Optimize benchmark score to >= 100',
+      mode: 'non-repo',
+      rootPath: root,
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 6,
+      maxConcurrent: 2,
+      verifyCmd: 'node bench.mjs',
+      verifyMode: 'numeric',
+      verifyDirection: 'max',
+      targetScore: 100,
+    })
+    const ws2 = await wm2.createRootWorkspace('a0')
+    store2.createAgent({
+      id: 'a0',
+      runId: run2.id,
+      depth: 0,
+      hypothesis: 'Lead',
+      angle: 'Lead',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'sleeping',
+      workspacePath: ws2.path,
+      scopedChannelId: ch2.rootScoped.id,
+    })
+
+    const acceptedNumeric = store2.createProposal({
+      runId: run2.id,
+      agentId: 'a0',
+      summary: 'Accepted target-reaching numeric solution (score 105)',
+    })
+    store2.recordProposalVerifierResult(acceptedNumeric.id, {
+      exitCode: 0,
+      score: 105,
+      output: 'score=105\n',
+    })
+    store2.recordProposalHumanDecision(acceptedNumeric.id, 'accepted')
+    store2.setRunWinnerProposal(run2.id, acceptedNumeric.id)
+
+    const { run: resumedRun2 } = initializeResumedRunRecord({
+      store: store2,
+      workspaceManager: wm2,
+      runId: run2.id,
+    })
+
+    const winners2: string[] = []
+    const router2 = new MessageRouter({ store: store2, runId: run2.id, onWakeAgent: () => {} })
+    const wd2 = new SwarmWatchdog({ store: store2, runId: run2.id, startedAtMs: 0 })
+    const eval2 = trackEvaluator(
+      new ProposalEvaluator({
+        runId: run2.id,
+        store: store2,
+        router: router2,
+        watchdog: wd2,
+        callbacks: {
+          emit: () => {},
+          isRunActive: () => true,
+          onScheduleWake: () => {},
+          onRequestQuiescenceCheck: () => {},
+          onImmediateWinner: async (params) => {
+            winners2.push(params.proposalId)
+          },
+        },
+      }),
+    )
+
+    await recoverResumedRunState({
+      store: store2,
+      workspaceManager: wm2,
+      config: CONFIG,
+      run: resumedRun2,
+      router: router2,
+      evaluator: eval2,
+      watchdog: wd2,
+      emit: () => {},
+      scheduleLaunch: () => {},
+      scheduleWake: () => {},
+    })
+    await eval2.waitForAll()
+
+    expect(winners2).toEqual([acceptedNumeric.id])
+  })
 })

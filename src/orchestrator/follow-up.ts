@@ -165,6 +165,7 @@ export function initializeFollowUpRunRecord(params: {
     previousWinnerProposalId,
     previousWinnerSummary,
     afterEventId,
+    existingProposalIds,
   }
 
   const existingConfig = existing.config
@@ -430,6 +431,7 @@ export async function activateFollowUpLeadAndDeliver(params: {
       previousStatus: initialized.previousStatus,
       previousWinnerProposalId: initialized.previousWinnerProposalId,
       previousWinnerSummary: initialized.previousWinnerSummary,
+      existingProposalIds: initialized.existingProposalIds,
       budgetExtended: initialized.budgetExtended,
       previousMaxAgents: initialized.previousMaxAgents,
       newMaxAgents: initialized.newMaxAgents,

@@ -14,9 +14,169 @@ import {
   LEAD_COORDINATOR_AGENT_ID,
   TERMINAL_AGENT_STATUSES,
   type AgentRecord,
+  type EventRecord,
+  type ProposalRecord,
   type RunRecord,
   type SprawlStore,
 } from '@/store/index'
+
+function readNonEmptyStringArray(value: unknown): readonly string[] {
+  if (!Array.isArray(value)) {
+    return []
+  }
+  return value.filter((item): item is string => typeof item === 'string' && item.length > 0)
+}
+
+/**
+ * Returns `true` when `proposal` is an unaccepted intermediate best-so-far proposal from an
+ * unfinished legacy numeric `--verify` run that must not be auto-accepted on `sprawl resume`.
+ */
+export function isUnacceptedLegacyNumericWinner(run: RunRecord, proposal: ProposalRecord): boolean {
+  return (
+    run.verifyMode === 'numeric' &&
+    proposal.humanDecision !== 'accepted' &&
+    run.status !== 'completed'
+  )
+}
+
+/**
+ * Collects proposal IDs that are already excluded from active evaluation or open-proposal
+ * tracking based on persisted run events and active follow-up metadata:
+ * - Child proposals already routed to root lead `a0` (`child_proposal_routed_to_lead`)
+ * - Lead proposals explicitly deferred pending active child tracks (`lead_synthesis_deferred`)
+ * - Prior-wave proposals recorded before the latest `follow_up_started` wave (via persisted
+ *   `existingProposalIds` / `previousWinnerProposalId`, `solution_proposed` event order, or
+ *   earlier creation timestamp for historical databases).
+ */
+export function collectExcludedProposalIds(params: {
+  readonly store: SprawlStore
+  readonly run: RunRecord | null
+  readonly runId: string
+  readonly events?: readonly EventRecord[]
+  readonly proposals?: readonly ProposalRecord[]
+}): {
+  readonly excludedProposalIds: Set<string>
+  readonly hasFollowUpWave: boolean
+} {
+  const excludedProposalIds = new Set<string>()
+  const events = params.events ?? params.store.listEvents(params.runId)
+
+  let hasFollowUpWave = false
+  let latestFollowUpEvent: EventRecord | undefined
+
+  const activeFollowUp = params.run?.config['activeFollowUp']
+  if (
+    typeof activeFollowUp === 'object' &&
+    activeFollowUp !== null &&
+    !Array.isArray(activeFollowUp)
+  ) {
+    hasFollowUpWave = true
+    const followUpEntries = new Map<string, unknown>(Object.entries(activeFollowUp))
+    const prevWinner = followUpEntries.get('previousWinnerProposalId')
+    if (typeof prevWinner === 'string' && prevWinner.length > 0) {
+      excludedProposalIds.add(prevWinner)
+    }
+    for (const id of readNonEmptyStringArray(followUpEntries.get('existingProposalIds'))) {
+      excludedProposalIds.add(id)
+    }
+  }
+
+  for (const event of events) {
+    if (
+      event.kind === 'child_proposal_routed_to_lead' ||
+      event.kind === 'lead_synthesis_deferred'
+    ) {
+      const pid = event.payload['proposalId']
+      if (typeof pid === 'string' && pid.length > 0) {
+        excludedProposalIds.add(pid)
+      }
+    } else if (event.kind === 'follow_up_started') {
+      hasFollowUpWave = true
+      latestFollowUpEvent = event
+      const prevWinner = event.payload['previousWinnerProposalId']
+      if (typeof prevWinner === 'string' && prevWinner.length > 0) {
+        excludedProposalIds.add(prevWinner)
+      }
+      for (const id of readNonEmptyStringArray(event.payload['existingProposalIds'])) {
+        excludedProposalIds.add(id)
+      }
+    }
+  }
+
+  if (latestFollowUpEvent !== undefined) {
+    for (const event of events) {
+      if (event.id >= latestFollowUpEvent.id) {
+        break
+      }
+      if (event.kind === 'solution_proposed') {
+        const pid = event.payload['proposalId']
+        if (typeof pid === 'string' && pid.length > 0) {
+          excludedProposalIds.add(pid)
+        }
+      }
+    }
+
+    const proposals = params.proposals ?? params.store.listProposals(params.runId)
+    for (const proposal of proposals) {
+      if (proposal.createdAt < latestFollowUpEvent.createdAt) {
+        excludedProposalIds.add(proposal.id)
+      }
+    }
+  }
+
+  return { excludedProposalIds, hasFollowUpWave }
+}
+
+/**
+ * Shared closed-proposal predicate used by both crash recovery (`recoverResumedRunState`)
+ * and watchdog stall detection (`SwarmWatchdog.hasOpenProposal`).
+ *
+ * Returns `true` when `proposal` is already resolved, superseded, excluded, or closed and
+ * must neither be re-evaluated on resume nor suppress stall detection:
+ * - Explicitly excluded (routed child deliverable, deferred lead synthesis, or prior follow-up wave)
+ * - Closed by a non-accepted human decision (`steered`, `expanded`, `rejected`)
+ * - Previously accepted in an earlier wave (`humanDecision === 'accepted'` when no longer `run.winnerProposalId`)
+ * - Rejected by a legacy Adversarial Critic (`criticVerdict === 'rejected'`)
+ * - Failed by a legacy objective verifier (`verifierExitCode !== null && verifierExitCode !== 0`)
+ * - Scored as an intermediate unaccepted legacy numeric `--verify` attempt
+ *   (`verifierExitCode === 0 && verifierScore !== null && humanDecision === null`)
+ */
+export function isProposalClosedForRun(
+  proposal: ProposalRecord,
+  run: RunRecord | null,
+  excludedProposalIds?: ReadonlySet<string>,
+): boolean {
+  if (excludedProposalIds?.has(proposal.id) === true) {
+    return true
+  }
+  if (
+    proposal.humanDecision === 'steered' ||
+    proposal.humanDecision === 'expanded' ||
+    proposal.humanDecision === 'rejected'
+  ) {
+    return true
+  }
+  if (
+    proposal.humanDecision === 'accepted' &&
+    (run === null || run.winnerProposalId !== proposal.id)
+  ) {
+    return true
+  }
+  if (proposal.criticVerdict === 'rejected') {
+    return true
+  }
+  if (proposal.verifierExitCode !== null && proposal.verifierExitCode !== 0) {
+    return true
+  }
+  if (
+    proposal.verifierExitCode === 0 &&
+    proposal.verifierScore !== null &&
+    proposal.humanDecision === null
+  ) {
+    return true
+  }
+  return false
+}
 
 export interface WatchdogStallDecision {
   readonly agent: AgentRecord
@@ -628,7 +788,8 @@ export class SwarmWatchdog {
 
   private collectDeliveryState(): DeliveryState {
     const deliveredAgentIds = new Set<string>()
-    const excludedProposalIds = new Set<string>()
+    const run = this.store.getRun(this.runId)
+    const events = this.store.listEvents(this.runId)
 
     for (const [agentId, tracker] of this.trackers) {
       if (tracker.deliveredOutput) {
@@ -649,9 +810,10 @@ export class SwarmWatchdog {
       }
     }
 
-    for (const event of this.store.listEvents(this.runId, {
-      kind: 'child_proposal_routed_to_lead',
-    })) {
+    for (const event of events) {
+      if (event.kind !== 'child_proposal_routed_to_lead') {
+        continue
+      }
       if (event.agentId !== null) {
         deliveredAgentIds.add(event.agentId)
       }
@@ -659,20 +821,14 @@ export class SwarmWatchdog {
       if (typeof payloadAgentId === 'string') {
         deliveredAgentIds.add(payloadAgentId)
       }
-      const payloadProposalId = event.payload['proposalId']
-      if (typeof payloadProposalId === 'string') {
-        excludedProposalIds.add(payloadProposalId)
-      }
     }
 
-    for (const event of this.store.listEvents(this.runId, {
-      kind: 'lead_synthesis_deferred',
-    })) {
-      const payloadProposalId = event.payload['proposalId']
-      if (typeof payloadProposalId === 'string') {
-        excludedProposalIds.add(payloadProposalId)
-      }
-    }
+    const { excludedProposalIds } = collectExcludedProposalIds({
+      store: this.store,
+      run,
+      runId: this.runId,
+      events,
+    })
 
     return { deliveredAgentIds, excludedProposalIds }
   }
@@ -763,28 +919,23 @@ export class SwarmWatchdog {
   }
 
   private hasOpenProposal(agentId: string, excludedProposalIds?: ReadonlySet<string>): boolean {
+    const run = this.store.getRun(this.runId)
+    if (run === null) {
+      return false
+    }
     const proposals = this.store.listProposals(this.runId, { agentId })
+    if (proposals.length === 0) {
+      return false
+    }
     const resolvedExcludedIds =
-      excludedProposalIds ?? this.collectDeliveryState().excludedProposalIds
-    return proposals.some((proposal) => {
-      if (this.ignoredProposalIds.has(proposal.id)) {
-        return false
-      }
-      if (resolvedExcludedIds.has(proposal.id)) {
-        return false
-      }
-      if (proposal.criticVerdict === 'rejected') {
-        return false
-      }
-      if (proposal.verifierExitCode !== null && proposal.verifierExitCode !== 0) {
-        return false
-      }
-      return (
-        proposal.humanDecision === null ||
-        proposal.humanDecision === 'pending' ||
-        proposal.humanDecision === 'accepted'
-      )
-    })
+      excludedProposalIds ??
+      collectExcludedProposalIds({ store: this.store, run, runId: this.runId, proposals })
+        .excludedProposalIds
+    return proposals.some(
+      (proposal) =>
+        !this.ignoredProposalIds.has(proposal.id) &&
+        !isProposalClosedForRun(proposal, run, resolvedExcludedIds),
+    )
   }
 
   private resolveStallAction(
