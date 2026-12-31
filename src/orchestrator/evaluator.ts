@@ -145,10 +145,6 @@ export class ProposalEvaluator {
     this.activeFollowUp = context
   }
 
-  getActiveFollowUp(): CriticFollowUpContext | null {
-    return this.activeFollowUp
-  }
-
   async waitForAll(): Promise<void> {
     await Promise.allSettled(this.activeEvaluations)
   }

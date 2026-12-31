@@ -696,7 +696,7 @@ export class SwarmOrchestrator {
     })
 
     if (decision.action === 'wake_parent' && decision.parentAgentId !== null) {
-      this.watchdog.refreshParentWaitClock(decision.parentAgentId)
+      this.watchdog.recordCoordinatorProgress(decision.parentAgentId)
       await notifyParentOfChildStall({
         runId,
         store: this.store,

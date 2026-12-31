@@ -216,8 +216,8 @@ export class MessageRouter {
     readonly message: MessageRecord
     readonly senderAgentId: string | null
   }): readonly string[] {
-    const { channel, senderAgentId } = params
-    if (channel.kind === 'dead_ends') {
+    const { channel, message, senderAgentId } = params
+    if (channel.kind === 'dead_ends' || message.metadata?.['nonWake'] === true) {
       return []
     }
 

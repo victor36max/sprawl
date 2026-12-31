@@ -1730,4 +1730,94 @@ describe('SwarmWatchdog', () => {
     expect(wd.recordCriticRevisionCycle(nonLead.id)).toBe(false)
     expect(wd.recordTurnCompleted(nonLead.id)?.reason).toBe('turn_budget_exceeded')
   })
+
+  it('does not burn parent turnsSinceProgress while depth-2+ descendants are running or queued even when direct depth-1 children are sleeping', () => {
+    const store = createTestStore()
+    const { run, channels } = store.createRun({
+      id: 'run-wd-depth2-descendants',
+      prompt: 'Recursive depth-2 subtree coordination',
+      mode: 'non-repo',
+      rootPath: '/tmp/wd-depth2',
+      branchFactor: 2,
+      maxDepth: 3,
+      maxAgents: 10,
+      maxConcurrent: 4,
+      config: { leadFraming: true },
+    })
+
+    const lead = store.createAgent({
+      id: 'a0',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Root lead',
+      angle: 'Coord',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'running',
+      workspacePath: '/tmp/a0',
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    const depth1 = store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      parentId: lead.id,
+      depth: 1,
+      hypothesis: 'Mid-level parent',
+      angle: 'Sub-coord',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'sleeping',
+      workspacePath: '/tmp/a1',
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    const depth2 = store.createAgent({
+      id: 'a1.1',
+      runId: run.id,
+      parentId: depth1.id,
+      depth: 2,
+      hypothesis: 'Leaf specialist',
+      angle: 'Deep work',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'running',
+      workspacePath: '/tmp/a1.1',
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    let now = 1_000
+    const wd = new SwarmWatchdog({
+      store,
+      runId: run.id,
+      startedAtMs: now,
+      nowMs: () => now,
+      config: { defaultTurnBudget: 3, defaultIdleMs: 180_000 },
+    })
+    wd.registerAgent(lead.id)
+
+    // Direct child a1 is sleeping, but depth-2 descendant a1.1 is running:
+    // completing turns past budget (3) must NOT trigger turn_budget_exceeded on a0.
+    for (let turn = 0; turn < 5; turn += 1) {
+      now += 1_000
+      expect(wd.recordTurnCompleted(lead.id)).toBeNull()
+    }
+
+    // Also holds when depth-2 descendant is queued awaiting a concurrency slot.
+    store.transitionAgentStatus(depth2.id, 'queued', { force: true })
+    for (let turn = 0; turn < 4; turn += 1) {
+      now += 1_000
+      expect(wd.recordTurnCompleted(lead.id)).toBeNull()
+    }
+
+    // Once depth-2 descendant finishes (leaving zero executing descendants), spinning on a0
+    // burns turnsSinceProgress and trips turn_budget_exceeded at budget 3.
+    store.transitionAgentStatus(depth2.id, 'completed', { force: true })
+    expect(wd.recordTurnCompleted(lead.id)).toBeNull()
+    expect(wd.recordTurnCompleted(lead.id)).toBeNull()
+    const stall = wd.recordTurnCompleted(lead.id)
+    expect(stall).not.toBeNull()
+    expect(stall?.reason).toBe('turn_budget_exceeded')
+    expect(stall?.agent.id).toBe(lead.id)
+  })
 })

@@ -4,6 +4,7 @@ import { isRecord } from '@/adapters/driver'
 import { spawnManagedProcess } from '@/adapters/process'
 import {
   DEFAULT_CHANNEL_NAMES,
+  RUN_STATUSES,
   type AgentRecord,
   type ProposalRecord,
   type RunRecord,
@@ -420,16 +421,7 @@ export function collectDeadEndMessages(
 }
 
 function parseRunStatus(value: unknown): RunRecord['status'] | null {
-  switch (value) {
-    case 'running':
-    case 'paused_human':
-    case 'completed':
-    case 'failed':
-    case 'cancelled':
-      return value
-    default:
-      return null
-  }
+  return RUN_STATUSES.find((status) => status === value) ?? null
 }
 
 function readOptionalNonEmptyString(value: unknown): string | null {
@@ -440,9 +432,16 @@ function readOptionalNonEmptyString(value: unknown): string | null {
   return trimmed.length > 0 ? trimmed : null
 }
 
+function readOptionalNonNegativeInt(value: unknown): number | null {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : null
+}
+
 /**
  * Resolves the active follow-up prompt context for a run from the latest `follow_up_started`
  * event or persisted `run.config.activeFollowUp`, returning `null` for non-follow-up runs.
+ * Never mixes metadata fields across distinct follow-up waves, and prefers persisted
+ * `run.config.activeFollowUp` when `afterEventId` proves it was written after the latest
+ * recorded `follow_up_started` event (crash window before follow-up activation).
  */
 export function resolveActiveFollowUpContext(
   store: SprawlStore,
@@ -459,31 +458,13 @@ export function resolveActiveFollowUpContext(
       : null
   const persistedWinnerSummary =
     persistedRaw !== null ? readOptionalNonEmptyString(persistedRaw['previousWinnerSummary']) : null
+  const persistedAfterEventId =
+    persistedRaw !== null ? readOptionalNonNegativeInt(persistedRaw['afterEventId']) : null
 
-  const followUpEvents = store.listEvents(run.id, { kind: 'follow_up_started' })
-  const latestEvent = followUpEvents[followUpEvents.length - 1]
-  if (latestEvent !== undefined) {
-    const eventMessage = readOptionalNonEmptyString(latestEvent.payload['message'])
-    if (eventMessage !== null) {
-      const eventStatus = parseRunStatus(latestEvent.payload['previousStatus']) ?? persistedStatus
-      const eventWinnerId =
-        readOptionalNonEmptyString(latestEvent.payload['previousWinnerProposalId']) ??
-        persistedWinnerId
-      const eventWinnerSummary =
-        readOptionalNonEmptyString(latestEvent.payload['previousWinnerSummary']) ??
-        (eventMessage === persistedMessage ? persistedWinnerSummary : null) ??
-        (eventWinnerId !== null ? (store.getProposal(eventWinnerId)?.summary ?? null) : null)
-
-      return {
-        message: eventMessage,
-        previousStatus: eventStatus,
-        previousWinnerProposalId: eventWinnerId,
-        previousWinnerSummary: eventWinnerSummary,
-      }
+  const buildPersistedContext = (): CriticFollowUpContext | null => {
+    if (persistedMessage === null) {
+      return null
     }
-  }
-
-  if (persistedMessage !== null) {
     const resolvedSummary =
       persistedWinnerSummary ??
       (persistedWinnerId !== null ? (store.getProposal(persistedWinnerId)?.summary ?? null) : null)
@@ -495,7 +476,50 @@ export function resolveActiveFollowUpContext(
     }
   }
 
-  return null
+  const followUpEvents = store.listEvents(run.id, { kind: 'follow_up_started' })
+  const latestEvent = followUpEvents[followUpEvents.length - 1]
+
+  if (
+    persistedMessage !== null &&
+    persistedAfterEventId !== null &&
+    (latestEvent === undefined || latestEvent.id <= persistedAfterEventId)
+  ) {
+    return buildPersistedContext()
+  }
+
+  if (latestEvent !== undefined) {
+    const eventMessage = readOptionalNonEmptyString(latestEvent.payload['message'])
+    if (eventMessage !== null) {
+      const sameWave = persistedMessage !== null && eventMessage === persistedMessage
+      const eventStatus = Object.hasOwn(latestEvent.payload, 'previousStatus')
+        ? parseRunStatus(latestEvent.payload['previousStatus'])
+        : sameWave
+          ? persistedStatus
+          : null
+      const eventWinnerId = Object.hasOwn(latestEvent.payload, 'previousWinnerProposalId')
+        ? readOptionalNonEmptyString(latestEvent.payload['previousWinnerProposalId'])
+        : sameWave
+          ? persistedWinnerId
+          : null
+      const rawEventSummary = Object.hasOwn(latestEvent.payload, 'previousWinnerSummary')
+        ? readOptionalNonEmptyString(latestEvent.payload['previousWinnerSummary'])
+        : sameWave && eventWinnerId === persistedWinnerId
+          ? persistedWinnerSummary
+          : null
+      const eventWinnerSummary =
+        rawEventSummary ??
+        (eventWinnerId !== null ? (store.getProposal(eventWinnerId)?.summary ?? null) : null)
+
+      return {
+        message: eventMessage,
+        previousStatus: eventStatus,
+        previousWinnerProposalId: eventWinnerId,
+        previousWinnerSummary: eventWinnerSummary,
+      }
+    }
+  }
+
+  return buildPersistedContext()
 }
 
 export interface BuildCriticSystemPromptOptions {

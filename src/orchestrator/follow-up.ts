@@ -154,11 +154,17 @@ export function initializeFollowUpRunRecord(params: {
   }
   const budgetExtended = newMaxAgents > existing.maxAgents
 
+  const priorFollowUpEvents = params.store.listEvents(existing.id, {
+    kind: 'follow_up_started',
+  })
+  const afterEventId = priorFollowUpEvents[priorFollowUpEvents.length - 1]?.id ?? 0
+
   const activeFollowUp = {
     message: trimmedMessage,
     previousStatus,
     previousWinnerProposalId,
     previousWinnerSummary,
+    afterEventId,
   }
 
   const existingConfig = existing.config

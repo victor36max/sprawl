@@ -325,7 +325,8 @@ describe('MessageRouter', () => {
     })
 
     // Informational proposal/Critic lifecycle notices marked nonWake: true must not trigger pending work
-    store.postChannelMessage({
+    // and routeMessagePosted must skip them without waking sleeping workers.
+    const proposalNotice = store.postChannelMessage({
       runId: run.id,
       channelId: channels.rootScoped.id,
       senderAgentId: null,
@@ -333,7 +334,7 @@ describe('MessageRouter', () => {
       body: 'Submitted proposal prop-1 for Adversarial Critic review.',
       metadata: { kind: 'proposal_submitted', nonWake: true, proposalId: 'prop-1' },
     })
-    store.postChannelMessage({
+    const criticNotice = store.postChannelMessage({
       runId: run.id,
       channelId: channels.rootScoped.id,
       senderAgentId: null,
@@ -341,6 +342,37 @@ describe('MessageRouter', () => {
       body: 'Critic requested revisions on prop-1.',
       metadata: { kind: 'critic_rejected', nonWake: true, proposalId: 'prop-1' },
     })
+    const globalNotice = store.postChannelMessage({
+      runId: run.id,
+      channelId: channels.global.id,
+      senderAgentId: null,
+      senderLabel: 'critic (pi)',
+      body: 'Informational global lifecycle notice.',
+      metadata: { kind: 'critic_approved', nonWake: true, proposalId: 'prop-1' },
+    })
+
+    expect(
+      router.routeMessagePosted({
+        channel: channels.rootScoped,
+        message: proposalNotice,
+        senderAgentId: null,
+      }),
+    ).toEqual([])
+    expect(
+      router.routeMessagePosted({
+        channel: channels.rootScoped,
+        message: criticNotice,
+        senderAgentId: null,
+      }),
+    ).toEqual([])
+    expect(
+      router.routeMessagePosted({
+        channel: channels.global,
+        message: globalNotice,
+        senderAgentId: null,
+      }),
+    ).toEqual([])
+    expect(wakes).toHaveLength(0)
 
     expect(router.hasPendingWork(a0.id)).toBe(false)
     expect(router.hasPendingWork(a1.id)).toBe(false)

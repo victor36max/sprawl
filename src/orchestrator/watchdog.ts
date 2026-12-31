@@ -276,10 +276,10 @@ export class SwarmWatchdog {
       return null
     }
 
-    // Active parent coordination turns while children are still executing (`running` / `queued`)
-    // do not burn `turnsSinceProgress`, so multi-cohort coordinators (especially depth-0 lead `a0`)
-    // do not accumulate stalled turns while overseeing children and die once the last child finishes.
-    if (this.hasExecutingChildren(agent.id)) {
+    // Active parent coordination turns while any descendant is still executing (`running` / `queued`)
+    // do not burn `turnsSinceProgress`, so multi-cohort and depth-2+ coordinators (especially depth-0
+    // lead `a0`) do not accumulate stalled turns while overseeing active subtrees and die once work finishes.
+    if (this.hasExecutingDescendants(agent.id)) {
       const now = this.nowMs()
       tracker.lastProgressMs = now
       tracker.lastActivityMs = now
@@ -778,9 +778,11 @@ export class SwarmWatchdog {
     return false
   }
 
-  private hasExecutingChildren(agentId: string): boolean {
-    const children = this.store.getAgentChildren(agentId)
-    return children.some((child) => child.status === 'running' || child.status === 'queued')
+  private hasExecutingDescendants(agentId: string): boolean {
+    const descendants = this.store.getAgentDescendants(agentId)
+    return descendants.some(
+      (descendant) => descendant.status === 'running' || descendant.status === 'queued',
+    )
   }
 
   private hasActiveChildren(agentId: string): boolean {

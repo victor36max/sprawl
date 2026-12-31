@@ -528,4 +528,134 @@ describe('critic prompt, workspace evidence, and verdict parser', () => {
       store.close()
     }
   })
+
+  it('prevents cross-wave metadata leakage and resolves crash-window persisted follow-up context cleanly', () => {
+    const dir = makeTempDir('sprawl-critic-cross-wave-')
+    const store = SprawlStore.open(path.join(dir, 'state.db'))
+    try {
+      const { run } = store.createRun({
+        id: 'run-critic-cross-wave',
+        prompt: 'Build and verify all widgets',
+        mode: 'non-repo',
+        rootPath: dir,
+        branchFactor: 2,
+        maxDepth: 2,
+        maxAgents: 6,
+        maxConcurrent: 2,
+      })
+
+      const lead = store.createAgent({
+        id: 'a0',
+        runId: run.id,
+        depth: 0,
+        hypothesis: 'Root lead',
+        angle: 'Coordination',
+        profileName: 'agy-high',
+        harness: 'agy',
+        status: 'running',
+        workspacePath: dir,
+      })
+
+      const wave1Winner = store.createProposal({
+        runId: run.id,
+        agentId: lead.id,
+        summary: 'Wave 1 delivered all base widgets.',
+      })
+
+      // Wave 1 persisted activeFollowUp with a winner
+      store.updateRunConfig(run.id, {
+        config: {
+          ...run.config,
+          activeFollowUp: {
+            message: 'polish widget #1',
+            previousStatus: 'completed',
+            previousWinnerProposalId: wave1Winner.id,
+            previousWinnerSummary: wave1Winner.summary,
+          },
+        },
+      })
+
+      // 1. Wave 2 follow_up_started after failure (previousWinnerProposalId: null) must NOT
+      //    leak Wave 1's previousWinnerProposalId or summary from stale run.config.activeFollowUp.
+      const wave2Event = store.appendEvent({
+        runId: run.id,
+        agentId: lead.id,
+        kind: 'follow_up_started',
+        payload: {
+          message: 'why fail?',
+          previousStatus: 'failed',
+          previousWinnerProposalId: null,
+          previousWinnerSummary: null,
+        },
+      })
+      expect(resolveActiveFollowUpContext(store, store.getRun(run.id)!)).toEqual({
+        message: 'why fail?',
+        previousStatus: 'failed',
+        previousWinnerProposalId: null,
+        previousWinnerSummary: null,
+      })
+
+      // 2. Even if a newer wave event omits previousStatus / previousWinnerProposalId keys,
+      //    fields from a different persisted wave must never leak across waves.
+      const wave3Event = store.appendEvent({
+        runId: run.id,
+        agentId: lead.id,
+        kind: 'follow_up_started',
+        payload: {
+          message: 'summarize current status',
+        },
+      })
+      expect(wave3Event.id).toBeGreaterThan(wave2Event.id)
+      expect(resolveActiveFollowUpContext(store, store.getRun(run.id)!)).toEqual({
+        message: 'summarize current status',
+        previousStatus: null,
+        previousWinnerProposalId: null,
+        previousWinnerSummary: null,
+      })
+
+      // 3. Crash window: initializeFollowUpRunRecord writes Wave 4 to run.config.activeFollowUp
+      //    with afterEventId = wave3Event.id, then crashes before activateFollowUpLeadAndDeliver
+      //    appends Wave 4's follow_up_started event. Persisted Wave 4 MUST win over stale Wave 3.
+      store.updateRunConfig(run.id, {
+        config: {
+          ...run.config,
+          activeFollowUp: {
+            message: 'fix regression in widget #3',
+            previousStatus: 'failed',
+            previousWinnerProposalId: null,
+            previousWinnerSummary: null,
+            afterEventId: wave3Event.id,
+          },
+        },
+      })
+      expect(resolveActiveFollowUpContext(store, store.getRun(run.id)!)).toEqual({
+        message: 'fix regression in widget #3',
+        previousStatus: 'failed',
+        previousWinnerProposalId: null,
+        previousWinnerSummary: null,
+      })
+
+      // 4. Once Wave 4 activates and appends its follow_up_started event (id > afterEventId),
+      //    the new event resolves cleanly.
+      store.appendEvent({
+        runId: run.id,
+        agentId: lead.id,
+        kind: 'follow_up_started',
+        payload: {
+          message: 'fix regression in widget #3',
+          previousStatus: 'failed',
+          previousWinnerProposalId: null,
+          previousWinnerSummary: null,
+        },
+      })
+      expect(resolveActiveFollowUpContext(store, store.getRun(run.id)!)).toEqual({
+        message: 'fix regression in widget #3',
+        previousStatus: 'failed',
+        previousWinnerProposalId: null,
+        previousWinnerSummary: null,
+      })
+    } finally {
+      store.close()
+    }
+  })
 })
