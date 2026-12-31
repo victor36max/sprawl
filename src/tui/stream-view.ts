@@ -283,10 +283,12 @@ export function buildStreamBlocks(entries: readonly StreamEntryView[]): StreamRe
 
     if (effectiveKind === 'tool_result') {
       const isError = entry.isError === true
+      const isAlreadyNormalized =
+        entry.toolSummary !== undefined && entry.toolOutputIsJson !== undefined
       const rawOutput =
         entry.toolOutput !== undefined
           ? entry.toolOutput
-          : entry.text.length > 0 && entry.text !== entry.toolSummary
+          : !isAlreadyNormalized && entry.text.length > 0 && entry.text !== entry.toolSummary
             ? entry.text
             : undefined
       const summaryMeta =

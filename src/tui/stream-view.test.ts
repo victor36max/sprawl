@@ -1,6 +1,9 @@
 import { stripTerminalSequences, visibleWidth } from '@earendil-works/pi-tui'
 import { describe, expect, it } from 'vitest'
-import { normalizeToolResultStreamPayload } from '@/adapters/tool-summary'
+import {
+  normalizeToolCallStreamPayload,
+  normalizeToolResultStreamPayload,
+} from '@/adapters/tool-summary'
 import { buildStreamBlocks, StreamInspectorView } from './stream-view'
 import { createExposureTheme } from './theme'
 import type { AgentNodeView, ExposureState, StreamEntryView } from './types'
@@ -667,5 +670,147 @@ describe('tui/stream-view', () => {
         expect(raw).not.toContain(filtrationEscape)
       }
     }
+  })
+
+  it('renders normalized empty successful tool_result as header-only without a spurious "done" body line', () => {
+    const callPayload = normalizeToolCallStreamPayload({
+      toolCallId: 'tc-write',
+      toolName: 'write_file',
+      toolArgs: { path: 'src/empty-check.ts', content: 'export const ok = true\n' },
+    })
+    const emptyResultPayload = normalizeToolResultStreamPayload({
+      toolCallId: 'tc-write',
+      toolName: 'write_file',
+      toolOutput: '',
+      isError: false,
+    })
+    const legacySyntheticResult: StreamEntryView = {
+      id: 'res-legacy-empty',
+      agentId: 'a1',
+      timestamp: '10:06:03',
+      kind: 'tool',
+      eventKind: 'tool_result',
+      toolCallId: 'tc-silent',
+      toolName: 'edit_file',
+      text: 'done',
+      toolSummary: 'empty',
+      toolOutputIsJson: false,
+      isError: false,
+    }
+
+    const entries: StreamEntryView[] = [
+      {
+        id: 'call-write',
+        agentId: 'a1',
+        timestamp: '10:06:00',
+        kind: 'tool',
+        eventKind: 'tool_call',
+        ...callPayload,
+      },
+      {
+        id: 'res-write',
+        agentId: 'a1',
+        timestamp: '10:06:01',
+        kind: 'tool',
+        eventKind: 'tool_result',
+        ...emptyResultPayload,
+      },
+      {
+        id: 'call-silent',
+        agentId: 'a1',
+        timestamp: '10:06:02',
+        kind: 'tool',
+        eventKind: 'tool_call',
+        toolCallId: 'tc-silent',
+        toolName: 'edit_file',
+        toolArgs: { path: 'src/silent.ts' },
+        toolSummary: 'src/silent.ts',
+        text: 'edit_file src/silent.ts',
+      },
+      legacySyntheticResult,
+    ]
+
+    const blocks = buildStreamBlocks(entries)
+    expect(blocks).toHaveLength(2)
+    expect(blocks[0]).toMatchObject({
+      kind: 'tool_card',
+      status: 'done',
+      toolName: 'write_file',
+      target: 'src/empty-check.ts',
+      resultSummary: 'empty',
+    })
+    expect(blocks[0]?.kind === 'tool_card' ? blocks[0].toolOutput : 'unexpected').toBeUndefined()
+    expect(blocks[1]).toMatchObject({
+      kind: 'tool_card',
+      status: 'done',
+      toolName: 'edit_file',
+      target: 'src/silent.ts',
+      resultSummary: 'empty',
+    })
+    expect(blocks[1]?.kind === 'tool_card' ? blocks[1].toolOutput : 'unexpected').toBeUndefined()
+
+    const state = makeState(entries)
+    const view = new StreamInspectorView(
+      state,
+      state.agents[0],
+      createExposureTheme({ color: 'none' }),
+    )
+    const compactPlain = view.render(90).map(stripTerminalSequences).join('\n')
+    expect(compactPlain).toContain('✓ write_file src/empty-check.ts')
+    expect(compactPlain).toContain('✓ edit_file src/silent.ts')
+    expect(compactPlain).toContain('empty')
+    expect(compactPlain).not.toMatch(/^\s*│\s+done\s*$/m)
+  })
+
+  it('preserves spawn_children angles and Codex file_change paths through normalizeToolCallStreamPayload into rendered stream cards', () => {
+    const spawnCall = normalizeToolCallStreamPayload({
+      toolCallId: 'tc-spawn-render',
+      toolName: 'sprawl/spawn_children',
+      toolArgs: {
+        children: [
+          { hypothesis: 'H1', angle: 'Warp alignment' },
+          { hypothesis: 'H2', angle: 'FP8 quant' },
+        ],
+      },
+    })
+    const fileChangeCall = normalizeToolCallStreamPayload({
+      toolCallId: 'tc-fc-render',
+      toolName: 'file_change',
+      toolArgs: {
+        changes: [
+          { path: 'src/adapters/tool-summary.ts', kind: 'update' },
+          { path: 'src/tui/stream-view.ts', kind: 'update' },
+        ],
+      },
+    })
+
+    const state = makeState([
+      {
+        id: 'c-spawn',
+        agentId: 'a1',
+        timestamp: '10:07:00',
+        kind: 'tool',
+        eventKind: 'tool_call',
+        ...spawnCall,
+      },
+      {
+        id: 'c-fc',
+        agentId: 'a1',
+        timestamp: '10:07:01',
+        kind: 'tool',
+        eventKind: 'tool_call',
+        ...fileChangeCall,
+      },
+    ])
+
+    const view = new StreamInspectorView(
+      state,
+      state.agents[0],
+      createExposureTheme({ color: 'none' }),
+    )
+    const plain = view.render(120).map(stripTerminalSequences).join('\n')
+    expect(plain).toContain('2 children: Warp alignment, FP8 quant')
+    expect(plain).toContain('src/adapters/tool-summary.ts (+1 more)')
+    expect(plain).not.toContain('{…} (+1 more)')
   })
 })

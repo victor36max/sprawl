@@ -181,4 +181,81 @@ describe('adapters/tool-summary', () => {
     const emptyErr = summarizeToolOutput(undefined, true)
     expect(emptyErr.summary).toBe('Tool failed with no output')
   })
+
+  it('extracts nested object-array targets (spawn_children and file_change) before bounding toolArgs in normalizeToolCallStreamPayload', () => {
+    const spawnPayload = normalizeToolCallStreamPayload({
+      toolCallId: 'tc-spawn',
+      toolName: 'sprawl/spawn_children',
+      toolArgs: {
+        children: [
+          { hypothesis: 'H1', angle: 'Warp alignment' },
+          { hypothesis: 'H2', angle: 'FP8 quant' },
+        ],
+      },
+    })
+    expect(spawnPayload.toolSummary).toBe('2 children: Warp alignment, FP8 quant')
+    expect(spawnPayload.text).toBe('sprawl/spawn_children 2 children: Warp alignment, FP8 quant')
+    // Stored toolArgs remains depth-bounded for stream memory safety
+    expect(spawnPayload.toolArgs).toEqual({ children: ['{…}', '{…}'] })
+    // Second pass (e.g. tui-bridge re-normalizing) preserves the extracted summary cleanly
+    expect(normalizeToolCallStreamPayload(spawnPayload)).toEqual(spawnPayload)
+
+    const fileChangePayload = normalizeToolCallStreamPayload({
+      toolCallId: 'tc-fc',
+      toolName: 'file_change',
+      toolArgs: {
+        changes: [
+          { path: 'src/adapters/tool-summary.ts', kind: 'update' },
+          { path: 'src/tui/stream-view.ts', kind: 'update' },
+        ],
+      },
+    })
+    expect(fileChangePayload.toolSummary).toBe('src/adapters/tool-summary.ts (+1 more)')
+    expect(fileChangePayload.text).toBe('file_change src/adapters/tool-summary.ts (+1 more)')
+    expect(fileChangePayload.toolArgs).toEqual({ changes: ['{…}', '{…}'] })
+    expect(normalizeToolCallStreamPayload(fileChangePayload)).toEqual(fileChangePayload)
+  })
+
+  it('normalizes empty successful tool outputs without mismatched body text', () => {
+    const emptySummary = summarizeToolOutput('', false)
+    expect(emptySummary).toEqual({
+      summary: 'empty',
+      statsLabel: 'empty',
+      lineCount: 0,
+      byteLength: 0,
+      isJsonBlob: false,
+    })
+
+    const fromEmptyString = normalizeToolResultStreamPayload({
+      toolCallId: 'tc-empty-1',
+      toolName: 'write_file',
+      toolOutput: '',
+      isError: false,
+    })
+    expect(fromEmptyString).toEqual({
+      toolCallId: 'tc-empty-1',
+      toolName: 'write_file',
+      text: 'empty',
+      toolSummary: 'empty',
+      toolOutputIsJson: false,
+      isError: false,
+    })
+    expect(fromEmptyString.toolOutput).toBeUndefined()
+    expect(normalizeToolResultStreamPayload(fromEmptyString)).toEqual(fromEmptyString)
+
+    const fromUndefined = normalizeToolResultStreamPayload({
+      toolCallId: 'tc-empty-2',
+      toolName: 'edit_file',
+      text: '',
+      isError: false,
+    })
+    expect(fromUndefined).toEqual({
+      toolCallId: 'tc-empty-2',
+      toolName: 'edit_file',
+      text: 'empty',
+      toolSummary: 'empty',
+      toolOutputIsJson: false,
+      isError: false,
+    })
+  })
 })

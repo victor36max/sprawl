@@ -104,8 +104,11 @@ export function formatByteSize(bytes: number): string {
 function summarizeFileChangeArray(items: readonly unknown[]): string | undefined {
   const paths: string[] = []
   for (const item of items) {
-    if (typeof item === 'string' && item.trim().length > 0) {
-      paths.push(item.trim())
+    if (typeof item === 'string') {
+      const cleaned = item.trim()
+      if (cleaned.length > 0 && cleaned !== '{…}') {
+        paths.push(cleaned)
+      }
     } else if (isRecord(item)) {
       const p = readFirstString(item, ['path', 'file_path', 'filePath', 'file', 'target'])
       if (p !== undefined) {
@@ -390,6 +393,24 @@ export function summarizeToolCallTarget(
   return summarizeGenericRecord(toolArgs)
 }
 
+function formatToolCallText(
+  toolName: string | undefined,
+  target: string | undefined,
+  fallbackText?: string,
+): string {
+  const name = toolName?.trim()
+  if (name !== undefined && name.length > 0) {
+    return target !== undefined && target.length > 0 ? `${name} ${target}` : name
+  }
+  if (target !== undefined && target.length > 0) {
+    return target
+  }
+  if (fallbackText !== undefined && fallbackText.trim().length > 0) {
+    return truncateInline(collapseWhitespace(fallbackText), MAX_TOOL_TARGET_CHARS)
+  }
+  return 'tool_call'
+}
+
 export function formatToolCallSummary(
   toolName: string | undefined,
   toolArgs: unknown,
@@ -397,16 +418,7 @@ export function formatToolCallSummary(
 ): string {
   const name = toolName?.trim()
   const target = summarizeToolCallTarget(name, toolArgs)
-  if (name !== undefined && name.length > 0) {
-    return target !== undefined ? `${name} ${target}` : name
-  }
-  if (target !== undefined) {
-    return target
-  }
-  if (fallbackText !== undefined && fallbackText.trim().length > 0) {
-    return truncateInline(collapseWhitespace(fallbackText), MAX_TOOL_TARGET_CHARS)
-  }
-  return 'tool_call'
+  return formatToolCallText(name, target, fallbackText)
 }
 
 /**
@@ -524,7 +536,7 @@ export function summarizeToolOutput(
   if (toolOutput === undefined || toolOutput.length === 0) {
     const statsLabel = isError ? 'error' : 'empty'
     return {
-      summary: isError ? 'Tool failed with no output' : 'done',
+      summary: isError ? 'Tool failed with no output' : statsLabel,
       statsLabel,
       lineCount: 0,
       byteLength: 0,
@@ -585,14 +597,16 @@ export function normalizeToolCallStreamPayload(params: {
   readonly fallbackText?: string
   readonly preferFallbackText?: boolean
 }): NormalizedToolCallPayload {
-  const sanitizedArgs = sanitizeToolArgsForStream(params.toolArgs)
-  const toolSummary = params.toolSummary ?? summarizeToolCallTarget(params.toolName, sanitizedArgs)
+  // Extract human-readable target/text from raw toolArgs before bounding depth/strings for storage.
+  const toolSummary =
+    params.toolSummary ?? summarizeToolCallTarget(params.toolName, params.toolArgs)
   const text =
     params.preferFallbackText === true &&
     params.fallbackText !== undefined &&
     params.fallbackText.length > 0
       ? params.fallbackText
-      : formatToolCallSummary(params.toolName, sanitizedArgs, params.fallbackText)
+      : formatToolCallText(params.toolName, toolSummary, params.fallbackText)
+  const sanitizedArgs = sanitizeToolArgsForStream(params.toolArgs)
   return {
     text,
     ...(params.toolCallId !== undefined ? { toolCallId: params.toolCallId } : {}),
@@ -632,6 +646,7 @@ export function normalizeToolResultStreamPayload(params: {
   const displayText =
     explicitToolOutput === undefined &&
     explicitText !== undefined &&
+    explicitText.length > 0 &&
     !isError &&
     explicitText.length <= 240
       ? explicitText
