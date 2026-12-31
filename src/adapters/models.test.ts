@@ -13,6 +13,8 @@ import {
   isValidThinkingLevelForHarness,
   listAvailableModels,
   parseAgyModelsOutput,
+  parseClaudeSettingsModels,
+  parseCodexModelsJson,
   parsePiListModelsOutput,
 } from '@/adapters/models'
 
@@ -122,14 +124,21 @@ describe('adapters/models', () => {
       'low',
       'medium',
       'high',
+      'xhigh',
       'max',
+      'ultracode',
     ])
     expect(getThinkingLevelsForHarness('codex')).toEqual([
       'default',
+      'none',
+      'minimal',
       'low',
       'medium',
       'high',
       'xhigh',
+      'max',
+      'ultra',
+      'persistent',
     ])
     expect(getThinkingLevelsForHarness('shell')).toEqual([
       'default',
@@ -148,8 +157,15 @@ describe('adapters/models', () => {
     expect(isValidThinkingLevelForHarness('agy', 'xhigh')).toBe(true)
     expect(isValidThinkingLevelForHarness('agy', 'minimal')).toBe(false)
     expect(isValidThinkingLevelForHarness('pi', 'minimal')).toBe(true)
-    expect(isValidThinkingLevelForHarness('claude', 'xhigh')).toBe(false)
-    expect(isValidThinkingLevelForHarness('codex', 'max')).toBe(false)
+    expect(isValidThinkingLevelForHarness('claude', 'xhigh')).toBe(true)
+    expect(isValidThinkingLevelForHarness('claude', 'ultracode')).toBe(true)
+    expect(isValidThinkingLevelForHarness('claude', 'ultra')).toBe(false)
+    expect(isValidThinkingLevelForHarness('codex', 'none')).toBe(true)
+    expect(isValidThinkingLevelForHarness('codex', 'minimal')).toBe(true)
+    expect(isValidThinkingLevelForHarness('codex', 'max')).toBe(true)
+    expect(isValidThinkingLevelForHarness('codex', 'ultra')).toBe(true)
+    expect(isValidThinkingLevelForHarness('codex', 'persistent')).toBe(true)
+    expect(isValidThinkingLevelForHarness('codex', 'ultracode')).toBe(false)
     expect(isValidThinkingLevelForHarness('shell', 'custom-budget-42')).toBe(true)
     expect(isValidThinkingLevelForHarness('shell', '   ')).toBe(false)
 
@@ -349,18 +365,257 @@ describe('adapters/models', () => {
     ).toEqual([])
   }, 15_000)
 
-  it('returns curated presets for claude and codex and empty list for shell or when presets disabled', async () => {
-    expect(getCuratedModelsForHarness('claude').map((m) => m.id)).toEqual([
-      'sonnet',
-      'opus',
-      'haiku',
+  it('parses codex debug models / models_cache.json payloads, filtering hidden entries and sorting by priority', () => {
+    const raw = JSON.stringify({
+      models: [
+        {
+          slug: 'gpt-6.2-sol',
+          display_name: 'GPT-6.2-Sol',
+          visibility: 'list',
+          priority: 2,
+          context_window: 500000,
+          supported_reasoning_levels: [{ effort: 'low' }, { effort: 'ultra' }],
+        },
+        {
+          slug: 'codex-auto-review',
+          display_name: 'Codex Auto Review',
+          visibility: 'hide',
+          priority: 0,
+          context_window: 272000,
+        },
+        {
+          slug: 'gpt-6.3-astra',
+          display_name: 'GPT-6.3-Astra',
+          visibility: 'list',
+          priority: 1,
+          context_window: 272000,
+          default_reasoning_level: 'low',
+          supported_reasoning_levels: [{ effort: 'low' }, { effort: 'persistent' }],
+        },
+        {
+          slug: 'gpt-6.3-astra',
+          display_name: 'Duplicate Should Be Ignored',
+          visibility: 'list',
+          priority: 99,
+        },
+        {
+          slug: 'gpt-long-1m',
+          display_name: 'GPT Long 1M',
+          context_window: 1000000,
+          default_reasoning_level: 'none',
+        },
+        {
+          slug: 'bad slug with spaces',
+          display_name: 'Ignored',
+        },
+      ],
+    })
+
+    expect(parseCodexModelsJson(raw)).toEqual([
+      {
+        id: 'gpt-6.3-astra',
+        label: 'GPT-6.3-Astra',
+        provider: 'openai',
+        contextWindow: '272K',
+        supportsThinking: true,
+      },
+      {
+        id: 'gpt-6.2-sol',
+        label: 'GPT-6.2-Sol',
+        provider: 'openai',
+        contextWindow: '500K',
+        supportsThinking: true,
+      },
+      {
+        id: 'gpt-long-1m',
+        label: 'GPT Long 1M',
+        provider: 'openai',
+        contextWindow: '1M',
+      },
     ])
-    expect(getCuratedModelsForHarness('codex').length).toBeGreaterThan(0)
+    expect(parseCodexModelsJson('{not-json')).toEqual([])
+    expect(parseCodexModelsJson(JSON.stringify({ models: 'wrong' }))).toEqual([])
+  })
+
+  it('parses read-only Claude settings.json availableModels, enriching known aliases and preserving custom IDs', () => {
+    const raw = JSON.stringify({
+      availableModels: [
+        'opus',
+        'claude-sonnet-5-6',
+        'global.anthropic.claude-opus-5-6',
+        'opus',
+        'invalid with spaces',
+        '',
+        42,
+      ],
+    })
+
+    expect(parseClaudeSettingsModels(raw)).toEqual([
+      {
+        id: 'opus',
+        label: 'Claude Opus (alias · Opus 5.6)',
+        provider: 'anthropic',
+        contextWindow: '1M',
+        maxOutput: '128K',
+        supportsThinking: true,
+      },
+      {
+        id: 'claude-sonnet-5-6',
+        label: 'Claude Sonnet 5.6',
+        provider: 'anthropic',
+        contextWindow: '1M',
+        maxOutput: '128K',
+        supportsThinking: true,
+      },
+      {
+        id: 'global.anthropic.claude-opus-5-6',
+        label: 'global.anthropic.claude-opus-5-6',
+        provider: 'anthropic',
+      },
+    ])
+    expect(parseClaudeSettingsModels('{}')).toEqual([])
+    expect(parseClaudeSettingsModels('invalid')).toEqual([])
+  })
+
+  it('discovers codex models from debug models --bundled and models_cache.json, falling back to curated presets', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'sprawl-codex-models-'))
+    tempDirs.push(tempDir)
+    const counterPath = join(tempDir, 'codex-count.txt')
+    const codexStub = createExecutableStub(
+      tempDir,
+      'fake-codex',
+      [
+        '#!/bin/sh',
+        `echo x >> "${counterPath}"`,
+        'if [ "$1" = "debug" ] && [ "$2" = "models" ] && [ "$3" = "--bundled" ]; then',
+        '  printf \'{"models":[{"slug":"gpt-6.3-astra","display_name":"GPT-6.3-Astra","visibility":"list","priority":1,"context_window":272000,"supported_reasoning_levels":[{"effort":"ultra"}]},{"slug":"hidden-model","visibility":"hide","priority":0}]}\\n\'',
+        '  exit 0',
+        'fi',
+        'exit 1',
+        '',
+      ].join('\n'),
+    )
+
+    const liveFirst = await listAvailableModels('codex', { command: codexStub, timeoutMs: 8_000 })
+    const liveSecond = await listAvailableModels('codex', { command: codexStub, timeoutMs: 8_000 })
+    expect(liveFirst).toEqual([
+      {
+        id: 'gpt-6.3-astra',
+        label: 'GPT-6.3-Astra',
+        provider: 'openai',
+        contextWindow: '272K',
+        supportsThinking: true,
+      },
+    ])
+    expect(liveSecond).toEqual(liveFirst)
+    expect(readFileSync(counterPath, 'utf8').trim().split('\n')).toHaveLength(1)
+
+    await listAvailableModels('codex', {
+      command: codexStub,
+      forceRefresh: true,
+      timeoutMs: 8_000,
+    })
+    expect(readFileSync(counterPath, 'utf8').trim().split('\n')).toHaveLength(2)
+
+    // Read-only models_cache.json discovery takes precedence when CODEX_HOME has a cache
+    const codexHome = join(tempDir, 'codex-home')
+    const cachePath = join(codexHome, 'models_cache.json')
+    writeFileSync(
+      join(tempDir, 'models_cache.json'),
+      JSON.stringify({
+        fetched_at: '2026-12-31T00:00:00Z',
+        models: [
+          {
+            slug: 'gpt-6.4-preview',
+            display_name: 'GPT-6.4 Preview',
+            visibility: 'list',
+            priority: 1,
+            context_window: 1000000,
+            supported_reasoning_levels: [{ effort: 'persistent' }],
+          },
+        ],
+      }),
+      'utf8',
+    )
+    const fromCache = await listAvailableModels('codex', {
+      command: join(tempDir, 'missing-codex'),
+      env: { CODEX_HOME: tempDir },
+    })
+    expect(fromCache).toEqual([
+      {
+        id: 'gpt-6.4-preview',
+        label: 'GPT-6.4 Preview',
+        provider: 'openai',
+        contextWindow: '1M',
+        supportsThinking: true,
+      },
+    ])
+    expect(existsSync(cachePath)).toBe(false)
+
+    // Missing binary falls back to curated codex catalog (or [] when presets disabled or aborted)
+    const fallback = await listAvailableModels('codex', {
+      command: join(tempDir, 'missing-codex'),
+    })
+    expect(fallback).toEqual(getCuratedModelsForHarness('codex'))
+    expect(
+      await listAvailableModels('codex', {
+        command: join(tempDir, 'missing-codex'),
+        includeCuratedPresets: false,
+      }),
+    ).toEqual([])
+  }, 15_000)
+
+  it('returns curated presets and read-only settings.json models for claude and empty list for shell or when presets disabled', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'sprawl-claude-models-'))
+    tempDirs.push(tempDir)
+    const emptyConfigDir = join(tempDir, 'empty-claude')
+
+    expect(getCuratedModelsForHarness('claude').map((m) => m.id)).toEqual([
+      'opus',
+      'sonnet',
+      'haiku',
+      'fable',
+      'opusplan',
+      'claude-opus-5-6',
+      'claude-sonnet-5-6',
+      'claude-haiku-5-5',
+      'claude-fable-5-2',
+      'claude-opus-4-7',
+      'claude-sonnet-4-6',
+      'claude-haiku-4-5',
+    ])
+    expect(getCuratedModelsForHarness('codex').map((m) => m.id)).toContain('gpt-6.3-astra')
+    expect(getCuratedModelsForHarness('codex').map((m) => m.id)).toContain('gpt-6.2-sol')
     expect(getCuratedModelsForHarness('shell')).toEqual([])
 
-    expect(await listAvailableModels('claude')).toEqual(getCuratedModelsForHarness('claude'))
-    expect(await listAvailableModels('codex')).toEqual(getCuratedModelsForHarness('codex'))
+    expect(
+      await listAvailableModels('claude', { env: { CLAUDE_CONFIG_DIR: emptyConfigDir } }),
+    ).toEqual(getCuratedModelsForHarness('claude'))
+    expect(existsSync(emptyConfigDir)).toBe(false)
+
+    // Read-only settings.json availableModels override
+    const settingsPath = join(tempDir, 'settings.json')
+    writeFileSync(
+      settingsPath,
+      JSON.stringify({ availableModels: ['fable', 'claude-opus-5-6', 'custom-gateway-model'] }),
+      'utf8',
+    )
+    const fromSettings = await listAvailableModels('claude', {
+      env: { CLAUDE_CONFIG_DIR: tempDir },
+    })
+    expect(fromSettings.map((m) => m.id)).toEqual([
+      'fable',
+      'claude-opus-5-6',
+      'custom-gateway-model',
+    ])
+    expect(fromSettings[0]?.label).toBe('Claude Fable (alias · Fable 5.2)')
+
     expect(await listAvailableModels('shell')).toEqual([])
-    expect(await listAvailableModels('claude', { includeCuratedPresets: false })).toEqual([])
+    expect(
+      await listAvailableModels('claude', {
+        env: { CLAUDE_CONFIG_DIR: emptyConfigDir },
+        includeCuratedPresets: false,
+      }),
+    ).toEqual([])
   })
 })

@@ -148,6 +148,21 @@ describe('claude argument & ephemeral config builders', () => {
       '--dangerously-skip-permissions',
       '--include-partial-messages',
     ])
+
+    const ultracodeArgs = buildClaudeArgs(
+      createBaseOptions('/tmp/ws'),
+      {
+        name: 'claude-fable',
+        harness: 'claude',
+        model: 'claude-opus-5-6',
+        effort: 'ultracode',
+      },
+      {},
+    )
+    expect(ultracodeArgs).toContain('--model')
+    expect(ultracodeArgs).toContain('claude-opus-5-6')
+    expect(ultracodeArgs).toContain('--effort')
+    expect(ultracodeArgs).toContain('ultracode')
   })
 
   it('passes ephemeral --settings and --permission-mode acceptEdits when sandbox is true', () => {
@@ -524,7 +539,7 @@ process.stdin.on('end', () => process.exit(0))
     if (isRecord(captured) && typeof captured['ephemeralDir'] === 'string') {
       await expect(access(captured['ephemeralDir'])).rejects.toThrow()
     }
-  })
+  }, 15_000)
 
   it('surfaces MCP errors, error results, malformed JSON, and non-zero crash exits', async () => {
     const dir = await makeTempDir('sprawl-claude-err-')

@@ -1,3 +1,6 @@
+import { readFile } from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
 import {
   applyProfileThinkingLevel,
   getNativeThinkingField,
@@ -7,6 +10,7 @@ import {
   THINKING_LEVELS_BY_HARNESS,
   type HarnessKind,
 } from '@/config/schema'
+import { isRecord } from '@/adapters/driver'
 import {
   isProcessGroupAlive,
   resolveExecutableOnPath,
@@ -50,20 +54,186 @@ export const CURATED_MODELS_BY_HARNESS: Readonly<Record<HarnessKind, readonly Di
     agy: [],
     pi: [],
     claude: [
-      { id: 'sonnet', label: 'Claude Sonnet (CLI alias)', provider: 'anthropic' },
-      { id: 'opus', label: 'Claude Opus (CLI alias)', provider: 'anthropic' },
-      { id: 'haiku', label: 'Claude Haiku (CLI alias)', provider: 'anthropic' },
-    ],
-    codex: [
-      { id: 'gpt-5.4', label: 'GPT-5.4 (preset)', provider: 'openai', supportsThinking: true },
       {
-        id: 'gpt-5.3-codex',
-        label: 'GPT-5.3 Codex (preset)',
-        provider: 'openai',
+        id: 'opus',
+        label: 'Claude Opus (alias · Opus 5.6)',
+        provider: 'anthropic',
+        contextWindow: '1M',
+        maxOutput: '128K',
         supportsThinking: true,
       },
-      { id: 'o3', label: 'o3 (preset)', provider: 'openai', supportsThinking: true },
-      { id: 'o4-mini', label: 'o4-mini (preset)', provider: 'openai', supportsThinking: true },
+      {
+        id: 'sonnet',
+        label: 'Claude Sonnet (alias · Sonnet 5.6)',
+        provider: 'anthropic',
+        contextWindow: '1M',
+        maxOutput: '128K',
+        supportsThinking: true,
+      },
+      {
+        id: 'haiku',
+        label: 'Claude Haiku (alias · Haiku 5.5)',
+        provider: 'anthropic',
+        contextWindow: '1M',
+        maxOutput: '128K',
+        supportsThinking: true,
+      },
+      {
+        id: 'fable',
+        label: 'Claude Fable (alias · Fable 5.2)',
+        provider: 'anthropic',
+        contextWindow: '1M',
+        maxOutput: '128K',
+        supportsThinking: true,
+      },
+      {
+        id: 'opusplan',
+        label: 'Claude Opus Plan (alias · Opus plan / Sonnet exec)',
+        provider: 'anthropic',
+        supportsThinking: true,
+      },
+      {
+        id: 'claude-opus-5-6',
+        label: 'Claude Opus 5.6',
+        provider: 'anthropic',
+        contextWindow: '1M',
+        maxOutput: '128K',
+        supportsThinking: true,
+      },
+      {
+        id: 'claude-sonnet-5-6',
+        label: 'Claude Sonnet 5.6',
+        provider: 'anthropic',
+        contextWindow: '1M',
+        maxOutput: '128K',
+        supportsThinking: true,
+      },
+      {
+        id: 'claude-haiku-5-5',
+        label: 'Claude Haiku 5.5',
+        provider: 'anthropic',
+        contextWindow: '1M',
+        maxOutput: '128K',
+        supportsThinking: true,
+      },
+      {
+        id: 'claude-fable-5-2',
+        label: 'Claude Fable 5.2',
+        provider: 'anthropic',
+        contextWindow: '1M',
+        maxOutput: '128K',
+        supportsThinking: true,
+      },
+      {
+        id: 'claude-opus-4-7',
+        label: 'Claude Opus 4.7',
+        provider: 'anthropic',
+        contextWindow: '1M',
+        maxOutput: '128K',
+        supportsThinking: true,
+      },
+      {
+        id: 'claude-sonnet-4-6',
+        label: 'Claude Sonnet 4.6',
+        provider: 'anthropic',
+        contextWindow: '200K',
+        maxOutput: '64K',
+        supportsThinking: true,
+      },
+      {
+        id: 'claude-haiku-4-5',
+        label: 'Claude Haiku 4.5',
+        provider: 'anthropic',
+        contextWindow: '200K',
+        maxOutput: '64K',
+        supportsThinking: true,
+      },
+    ],
+    codex: [
+      {
+        id: 'gpt-6.3-astra',
+        label: 'GPT-6.3-Astra',
+        provider: 'openai',
+        contextWindow: '272K',
+        supportsThinking: true,
+      },
+      {
+        id: 'gpt-6.2-sol',
+        label: 'GPT-6.2-Sol',
+        provider: 'openai',
+        contextWindow: '500K',
+        supportsThinking: true,
+      },
+      {
+        id: 'gpt-6.2-astra',
+        label: 'GPT-6.2-Astra',
+        provider: 'openai',
+        contextWindow: '272K',
+        supportsThinking: true,
+      },
+      {
+        id: 'gpt-6.1-terra',
+        label: 'GPT-6.1 Terra',
+        provider: 'openai',
+        contextWindow: '500K',
+        supportsThinking: true,
+      },
+      {
+        id: 'gpt-6.1-sol',
+        label: 'GPT-6.1-Sol',
+        provider: 'openai',
+        contextWindow: '500K',
+        supportsThinking: true,
+      },
+      {
+        id: 'gpt-6-astra',
+        label: 'GPT-6-Astra',
+        provider: 'openai',
+        contextWindow: '272K',
+        supportsThinking: true,
+      },
+      {
+        id: 'gpt-6-sol',
+        label: 'GPT-6-Sol',
+        provider: 'openai',
+        contextWindow: '272K',
+        supportsThinking: true,
+      },
+      {
+        id: 'gpt-6-luna',
+        label: 'GPT-6-Luna',
+        provider: 'openai',
+        contextWindow: '272K',
+        supportsThinking: true,
+      },
+      {
+        id: 'gpt-5.6-sol',
+        label: 'GPT-5.6-Sol',
+        provider: 'openai',
+        contextWindow: '272K',
+        supportsThinking: true,
+      },
+      {
+        id: 'gpt-5.6-terra',
+        label: 'GPT-5.6-Terra',
+        provider: 'openai',
+        contextWindow: '272K',
+        supportsThinking: true,
+      },
+      {
+        id: 'gpt-5.6-luna',
+        label: 'GPT-5.6-Luna',
+        provider: 'openai',
+        contextWindow: '272K',
+        supportsThinking: true,
+      },
+      {
+        id: 'gpt-5.5',
+        label: 'GPT-5.5',
+        provider: 'openai',
+        contextWindow: '272K',
+        supportsThinking: true,
+      },
     ],
     shell: [],
   }
@@ -233,6 +403,156 @@ export function parsePiListModelsOutput(raw: string): DiscoveredModel[] {
   return results
 }
 
+const CLAUDE_SETTINGS_MODEL_ID_PATTERN = /^[^\s]+$/
+
+function formatTokenCount(tokens: unknown): string | undefined {
+  if (typeof tokens !== 'number' || !Number.isFinite(tokens) || tokens <= 0) {
+    return undefined
+  }
+  if (tokens >= 1_000_000) {
+    const millions = tokens / 1_000_000
+    const formatted = Number.isInteger(millions)
+      ? String(millions)
+      : millions.toFixed(1).replace(/\.0$/, '')
+    return `${formatted}M`
+  }
+  if (tokens >= 1_000) {
+    return `${String(Math.round(tokens / 1_000))}K`
+  }
+  return String(Math.round(tokens))
+}
+
+/**
+ * Parse JSON catalog payloads emitted by `codex debug models --bundled` (`ModelsResponse`)
+ * or cached on disk at `${CODEX_HOME:-~/.codex}/models_cache.json` (`ModelsCacheEntry`).
+ * Filters out `visibility: "hide"` entries, sorts by ascending `priority`, and deduplicates by slug.
+ */
+export function parseCodexModelsJson(raw: string): DiscoveredModel[] {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  } catch {
+    return []
+  }
+
+  if (!isRecord(parsed) || !Array.isArray(parsed['models'])) {
+    return []
+  }
+
+  interface RankedModel {
+    readonly priority: number
+    readonly index: number
+    readonly model: DiscoveredModel
+  }
+
+  const ranked: RankedModel[] = []
+  const seen = new Set<string>()
+
+  for (let index = 0; index < parsed['models'].length; index += 1) {
+    const entry = parsed['models'][index]
+    if (!isRecord(entry)) {
+      continue
+    }
+
+    const visibility = entry['visibility']
+    if (typeof visibility === 'string' && visibility.toLowerCase() === 'hide') {
+      continue
+    }
+
+    const slug = typeof entry['slug'] === 'string' ? entry['slug'].trim() : ''
+    if (!MODEL_ID_PATTERN.test(slug) || seen.has(slug)) {
+      continue
+    }
+    seen.add(slug)
+
+    const displayName =
+      typeof entry['display_name'] === 'string' && entry['display_name'].trim().length > 0
+        ? entry['display_name'].trim()
+        : slug
+    const contextWindow = formatTokenCount(entry['context_window'])
+    const supportedEfforts = Array.isArray(entry['supported_reasoning_levels'])
+      ? entry['supported_reasoning_levels']
+      : []
+    const defaultEffort =
+      typeof entry['default_reasoning_level'] === 'string'
+        ? entry['default_reasoning_level'].trim().toLowerCase()
+        : ''
+    const supportsThinking =
+      supportedEfforts.length > 0 || (defaultEffort.length > 0 && defaultEffort !== 'none')
+    const rawPriority = entry['priority']
+    const priority =
+      typeof rawPriority === 'number' && Number.isFinite(rawPriority)
+        ? rawPriority
+        : Number.MAX_SAFE_INTEGER
+
+    ranked.push({
+      priority,
+      index,
+      model: {
+        id: slug,
+        label: displayName,
+        provider: 'openai',
+        ...(contextWindow !== undefined ? { contextWindow } : {}),
+        ...(supportsThinking ? { supportsThinking: true } : {}),
+      },
+    })
+  }
+
+  ranked.sort((a, b) => a.priority - b.priority || a.index - b.index)
+  return ranked.map((item) => item.model)
+}
+
+/**
+ * Parse read-only Claude Code settings JSON (`${CLAUDE_CONFIG_DIR:-~/.claude}/settings.json`).
+ * When `availableModels` is configured as a non-empty array of model aliases/IDs, returns those
+ * entries enriched with curated metadata when recognized; otherwise returns `[]`.
+ */
+export function parseClaudeSettingsModels(
+  raw: string,
+  curatedCatalog: readonly DiscoveredModel[] = CURATED_MODELS_BY_HARNESS.claude,
+): DiscoveredModel[] {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  } catch {
+    return []
+  }
+
+  if (!isRecord(parsed) || !Array.isArray(parsed['availableModels'])) {
+    return []
+  }
+
+  const curatedById = new Map<string, DiscoveredModel>()
+  for (const model of curatedCatalog) {
+    curatedById.set(model.id, model)
+  }
+
+  const results: DiscoveredModel[] = []
+  const seen = new Set<string>()
+  for (const rawEntry of parsed['availableModels']) {
+    if (typeof rawEntry !== 'string') {
+      continue
+    }
+    const id = rawEntry.trim()
+    if (id.length === 0 || !CLAUDE_SETTINGS_MODEL_ID_PATTERN.test(id) || seen.has(id)) {
+      continue
+    }
+    seen.add(id)
+    const curated = curatedById.get(id)
+    results.push(
+      curated !== undefined
+        ? { ...curated }
+        : {
+            id,
+            label: id,
+            provider: 'anthropic',
+          },
+    )
+  }
+
+  return results
+}
+
 const discoveryCache = new Map<string, readonly DiscoveredModel[]>()
 const inflightDiscovery = new Map<string, Promise<readonly DiscoveredModel[]>>()
 
@@ -345,8 +665,48 @@ async function runModelDiscoveryCommand(
   return Buffer.concat(stdoutChunks).toString('utf8')
 }
 
+async function readJsonFileIfPresent(filePath: string): Promise<string | undefined> {
+  try {
+    return await readFile(filePath, 'utf8')
+  } catch {
+    return undefined
+  }
+}
+
+function resolveCodexHomeForRead(options: ListAvailableModelsOptions): string | undefined {
+  const explicitOverride = options.env?.['CODEX_HOME']?.trim()
+  if (explicitOverride !== undefined && explicitOverride.length > 0) {
+    return explicitOverride
+  }
+  // When the caller explicitly overrides command or env without CODEX_HOME, keep discovery
+  // isolated from the host user's ~/.codex cache so tests and custom binaries stay deterministic.
+  if (options.command !== undefined || options.env !== undefined) {
+    return undefined
+  }
+  const envCodexHome = process.env['CODEX_HOME']?.trim()
+  if (envCodexHome !== undefined && envCodexHome.length > 0) {
+    return envCodexHome
+  }
+  return path.join(os.homedir(), '.codex')
+}
+
+function resolveClaudeConfigDirForRead(options: ListAvailableModelsOptions): string | undefined {
+  const explicitOverride = options.env?.['CLAUDE_CONFIG_DIR']?.trim()
+  if (explicitOverride !== undefined && explicitOverride.length > 0) {
+    return explicitOverride
+  }
+  if (options.command !== undefined || options.env !== undefined) {
+    return undefined
+  }
+  const envClaudeDir = process.env['CLAUDE_CONFIG_DIR']?.trim()
+  if (envClaudeDir !== undefined && envClaudeDir.length > 0) {
+    return envClaudeDir
+  }
+  return path.join(os.homedir(), '.claude')
+}
+
 async function discoverLiveModels(
-  harness: 'agy' | 'pi',
+  harness: 'agy' | 'pi' | 'codex',
   command: string,
   options: ListAvailableModelsOptions,
 ): Promise<readonly DiscoveredModel[]> {
@@ -354,10 +714,31 @@ async function discoverLiveModels(
     return []
   }
 
+  if (harness === 'codex') {
+    const codexHome = resolveCodexHomeForRead(options)
+    if (codexHome !== undefined) {
+      const cachedRaw = await readJsonFileIfPresent(path.join(codexHome, 'models_cache.json'))
+      if (options.signal?.aborted) {
+        return []
+      }
+      if (cachedRaw !== undefined) {
+        const cachedModels = parseCodexModelsJson(cachedRaw)
+        if (cachedModels.length > 0) {
+          return cachedModels
+        }
+      }
+    }
+  }
+
   const timeoutMs = options.timeoutMs ?? DEFAULT_MODEL_DISCOVERY_TIMEOUT_MS
   const env = buildDiscoveryEnv(options.env)
   const cwd = options.cwd ?? process.cwd()
-  const args = harness === 'agy' ? ['models'] : ['--list-models']
+  const args =
+    harness === 'agy'
+      ? ['models']
+      : harness === 'pi'
+        ? ['--list-models']
+        : ['debug', 'models', '--bundled']
 
   try {
     const stdout = await runModelDiscoveryCommand(command, args, {
@@ -369,7 +750,13 @@ async function discoverLiveModels(
     if (stdout === undefined || options.signal?.aborted) {
       return []
     }
-    return harness === 'agy' ? parseAgyModelsOutput(stdout) : parsePiListModelsOutput(stdout)
+    if (harness === 'agy') {
+      return parseAgyModelsOutput(stdout)
+    }
+    if (harness === 'pi') {
+      return parsePiListModelsOutput(stdout)
+    }
+    return parseCodexModelsJson(stdout)
   } catch {
     return []
   }
@@ -379,8 +766,13 @@ async function discoverLiveModels(
  * Discover available models for a harness asynchronously with short timeout and in-memory caching.
  * - `agy`: runs `agy models`
  * - `pi`: runs `pi --list-models`
- * - `claude` / `codex` / `shell`: returns curated presets (or empty list for `shell`) without blocking
- * Never throws; degrades gracefully to `[]` on timeout, abort, missing binary, or command error.
+ * - `codex`: reads `${CODEX_HOME:-~/.codex}/models_cache.json` (read-only) or runs
+ *   `codex debug models --bundled`, falling back to curated presets when unavailable
+ * - `claude`: reads `${CLAUDE_CONFIG_DIR:-~/.claude}/settings.json` `availableModels` (read-only)
+ *   when configured, otherwise returns verified curated Claude Code aliases and API model IDs
+ * - `shell`: returns `[]`
+ * Never mutates global config and never throws; degrades gracefully on timeout, abort, missing binary,
+ * or command error.
  */
 export async function listAvailableModels(
   harness: HarnessKind,
@@ -390,11 +782,28 @@ export async function listAvailableModels(
     return []
   }
 
-  if (harness !== 'agy' && harness !== 'pi') {
+  if (harness === 'shell') {
+    return []
+  }
+
+  if (harness === 'claude') {
+    const claudeConfigDir = resolveClaudeConfigDirForRead(options)
+    if (claudeConfigDir !== undefined) {
+      const settingsRaw = await readJsonFileIfPresent(path.join(claudeConfigDir, 'settings.json'))
+      if (options.signal?.aborted) {
+        return []
+      }
+      if (settingsRaw !== undefined) {
+        const configured = parseClaudeSettingsModels(settingsRaw)
+        if (configured.length > 0) {
+          return configured
+        }
+      }
+    }
     if (options.includeCuratedPresets === false) {
       return []
     }
-    return [...CURATED_MODELS_BY_HARNESS[harness]]
+    return [...CURATED_MODELS_BY_HARNESS.claude]
   }
 
   const command = options.command ?? harness
@@ -424,8 +833,14 @@ export async function listAvailableModels(
 
   try {
     const models = await task
-    if (useCache && !options.signal?.aborted && models.length > 0) {
+    if (options.signal?.aborted) {
+      return []
+    }
+    if (useCache && models.length > 0) {
       discoveryCache.set(cacheKey, models)
+    }
+    if (models.length === 0 && harness === 'codex' && options.includeCuratedPresets !== false) {
+      return [...CURATED_MODELS_BY_HARNESS.codex]
     }
     return [...models]
   } finally {

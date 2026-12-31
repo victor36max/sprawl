@@ -7,8 +7,19 @@ export type HarnessKind = (typeof HARNESS_KINDS)[number]
 export const THINKING_LEVELS_BY_HARNESS: Readonly<Record<HarnessKind, readonly string[]>> = {
   agy: ['default', 'none', 'low', 'medium', 'high', 'xhigh', 'max'],
   pi: ['default', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
-  claude: ['default', 'low', 'medium', 'high', 'max'],
-  codex: ['default', 'low', 'medium', 'high', 'xhigh'],
+  claude: ['default', 'low', 'medium', 'high', 'xhigh', 'max', 'ultracode'],
+  codex: [
+    'default',
+    'none',
+    'minimal',
+    'low',
+    'medium',
+    'high',
+    'xhigh',
+    'max',
+    'ultra',
+    'persistent',
+  ],
   shell: ['default', 'low', 'medium', 'high', 'max'],
 }
 
