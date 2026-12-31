@@ -456,4 +456,46 @@ describe('HumanGateOverlayComponent', () => {
       }
     }
   })
+
+  it('keeps agent ID and harness visible at narrow 54-col width, avoids Active siblings: 0 on ROOT SYNTHESIS, and never emits [Esc] Esc', () => {
+    for (const appearance of ['dark', 'light'] as const) {
+      const theme = createExposureTheme({ color: 'truecolor', appearance })
+      const overlay = new HumanGateOverlayComponent(
+        {
+          proposalId: 'prop-4',
+          agentId: 'a0',
+          harness: 'agy',
+          depth: 0,
+          isRootSynthesis: true,
+          activeSiblingCount: 0,
+          activeOtherAgentCount: 2,
+          deltaLabel: '+33.6%',
+          summary: 'Adopt warp-aligned gather.',
+          criticVerdict: 'approved',
+          criticNotes: 'Verified clean.',
+          diffStats: { filesChanged: 3, insertions: 100, deletions: 20, files: ['src/kv.cu'] },
+        },
+        'run-8f3a',
+        'repo',
+        theme,
+        { onAccept: () => {}, onSteer: () => {}, onExpand: () => {}, onClose: () => {} },
+        () => 19,
+      )
+
+      const lines = overlay.render(54)
+      for (const line of lines) {
+        expect(visibleWidth(line)).toBeLessThanOrEqual(54)
+      }
+      const headerPlain = stripTerminalSequences(lines[1] ?? '')
+      expect(headerPlain).toContain('a0')
+      expect(headerPlain).toContain('[agy]')
+      expect(headerPlain).not.toContain('ROOT SYNTHESIS · …')
+
+      const allPlain = lines.map(stripTerminalSequences).join('\n')
+      expect(allPlain).toContain('ROOT SYNTHESIS · a0')
+      expect(allPlain).toContain('Active child branches: 2')
+      expect(allPlain).not.toContain('Active siblings: 0')
+      expect(allPlain).not.toContain('[Esc] Esc')
+    }
+  })
 })

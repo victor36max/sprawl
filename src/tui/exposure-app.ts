@@ -155,6 +155,7 @@ export class ExposureRecordTui {
   private gateOverlayComponent: HumanGateOverlayComponent | undefined
   private settingsOverlayHandle: OverlayHandle | undefined
   private settingsOverlayComponent: SettingsOverlayComponent | undefined
+  private overrideViewportWidth: number | undefined
   private overrideViewportHeight: number | undefined
   private removeInputListener: (() => void) | undefined
   private started = false
@@ -181,11 +182,13 @@ export class ExposureRecordTui {
     this.narrowPane = options.initialNarrowPane ?? (resultAvailable ? 'result' : 'tree')
     this.selectedAgentId = this.resolveInitialSelection(options.state)
 
+    const seedAllSeen = options.state.readOnly === true || isTerminalRunStatus(options.state.status)
     this.seenCounts = {
-      channel: this.activeTab === 'channel' ? options.state.channelMessages.length : 0,
-      findings: this.activeTab === 'findings' ? options.state.findings.length : 0,
-      deadEnds: this.activeTab === 'dead-ends' ? options.state.deadEnds.length : 0,
-      stream: this.activeTab === 'stream' ? options.state.streamEntries.length : 0,
+      channel:
+        seedAllSeen || this.activeTab === 'channel' ? options.state.channelMessages.length : 0,
+      findings: seedAllSeen || this.activeTab === 'findings' ? options.state.findings.length : 0,
+      deadEnds: seedAllSeen || this.activeTab === 'dead-ends' ? options.state.deadEnds.length : 0,
+      stream: seedAllSeen || this.activeTab === 'stream' ? options.state.streamEntries.length : 0,
     }
 
     this.tui = new TuiAltScreen(this.terminal, false, options.logDirectory, {
@@ -208,17 +211,24 @@ export class ExposureRecordTui {
 
     this.topStrip = new TopZoneStripComponent(this.state, this.theme)
     this.urgencyBand = new UrgencyBandComponent(this.state, this.theme)
-    this.divider = new VerticalDividerComponent(this.theme, () => {
+    const getWorkspaceRows = (): number => {
       const totalRows = this.overrideViewportHeight ?? this.terminal.rows
       const chromeRows =
         2 + (this.urgencyBand.isActive() ? 1 : 0) + (this.steerDock.isOpen() ? 3 : 0)
       return Math.max(5, totalRows - chromeRows)
-    })
+    }
+    const getBodyRows = (): number => Math.max(1, getWorkspaceRows() - 2)
+    const getTreeMinRows = (): number => {
+      const cols = this.overrideViewportWidth ?? this.terminal.columns
+      return Math.max(1, getWorkspaceRows() - (cols < MEDIUM_BREAKPOINT ? 4 : 2))
+    }
+    this.divider = new VerticalDividerComponent(this.theme, getWorkspaceRows)
 
     this.treePane = new LineageTreePane(this.state, this.selectedAgentId, this.theme, {
       onSelectAgent: (agentId) => {
         this.selectAgent(agentId)
       },
+      getMinRows: getTreeMinRows,
     })
 
     this.splitInspector = new InspectorPane(
@@ -231,6 +241,7 @@ export class ExposureRecordTui {
         onSelectPane: (pane) => {
           this.selectPane(pane)
         },
+        getMinBodyRows: getBodyRows,
       },
       'wide',
     )
@@ -245,6 +256,7 @@ export class ExposureRecordTui {
         onSelectPane: (pane) => {
           this.selectPane(pane)
         },
+        getMinBodyRows: getBodyRows,
       },
       'narrow',
     )
@@ -515,6 +527,9 @@ export class ExposureRecordTui {
   }
 
   getUnreadCounts(): InspectorUnreadCounts {
+    if (this.state.readOnly === true) {
+      return { channel: 0, findings: 0, deadEnds: 0, stream: 0 }
+    }
     return {
       channel: Math.max(0, this.state.channelMessages.length - this.seenCounts.channel),
       findings: Math.max(0, this.state.findings.length - this.seenCounts.findings),
@@ -935,8 +950,12 @@ export class ExposureRecordTui {
     }
     const tempTerminal = new VirtualTerminal({ columns: safeWidth, rows: safeHeight })
     const tempTui = new TuiAltScreen(tempTerminal, false, undefined, { mouse: false })
+    this.overrideViewportWidth = safeWidth
     this.overrideViewportHeight = safeHeight
     this.divider.invalidate()
+    this.treePane.list.invalidate()
+    this.splitInspector.invalidateBodies()
+    this.narrowInspector.invalidateBodies()
     try {
       tempTui.setLayoutRoot(this.layoutRoot)
       tempTui.start()
@@ -945,8 +964,12 @@ export class ExposureRecordTui {
       tempTui.stop({ preserveScreen: true })
       return lines
     } finally {
+      this.overrideViewportWidth = undefined
       this.overrideViewportHeight = undefined
       this.divider.invalidate()
+      this.treePane.list.invalidate()
+      this.splitInspector.invalidateBodies()
+      this.narrowInspector.invalidateBodies()
     }
   }
 

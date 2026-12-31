@@ -1,5 +1,6 @@
 import {
   type Component,
+  decodePrintableKey,
   type EditorTheme,
   type Focusable,
   Input,
@@ -24,6 +25,20 @@ export {
   type HarnessPoolSubmenuResult,
 } from './harness-pool-submenu'
 
+export function normalizeSettingsListInput(data: string): string {
+  if (matchesKey(data, Key.space)) {
+    return ' '
+  }
+  const printable = decodePrintableKey(data) ?? data
+  if (printable === 'j') {
+    return '\u001b[B'
+  }
+  if (printable === 'k') {
+    return '\u001b[A'
+  }
+  return data
+}
+
 export interface ExposureSettingsThemeOptions {
   readonly cancelHint?: string
 }
@@ -35,6 +50,7 @@ export function createExposureSettingsTheme(
 ): SettingsListTheme {
   const isActive = typeof activeFocus === 'function' ? activeFocus : () => activeFocus
   const cancelHint = options.cancelHint ?? '[Esc] Back'
+  const cancelSuffix = cancelHint.length > 0 ? ` · ${cancelHint}` : ''
   return {
     get cursor(): string {
       if (theme.isNoColor) {
@@ -59,9 +75,9 @@ export function createExposureSettingsTheme(
       // pi-tui SettingsList hardcodes "escape/ctrl+c to cancel", which is misleading because
       // Ctrl+C exits the launcher or pauses the active swarm run. Rewrite to truthful keys.
       const normalized = text.includes('to cancel')
-        ? `  [Enter/Space] Change · ${cancelHint}`
+        ? `  [j/k/↑↓] Move · [Enter/Space] Change${cancelSuffix}`
         : text
-      return theme.style(normalized, 'Z7')
+      return theme.style(normalized, 'Z8')
     },
   }
 }
@@ -280,7 +296,7 @@ export class InlineValueEditorSubmenu implements Component, Focusable {
     const inputMarker = this.isFocused
       ? theme.style('▎', 'FILTRATION', undefined, { bold: true })
       : theme.style('▎', 'Z6')
-    lines.push(theme.paintLine(`${inputMarker} ${renderedInput}`, safeWidth, bg))
+    lines.push(theme.paintLine(`${inputMarker} ${renderedInput}`, safeWidth, bg, 'Z10'))
 
     if (this.errorMessage !== undefined) {
       lines.push(
@@ -297,7 +313,7 @@ export class InlineValueEditorSubmenu implements Component, Focusable {
       this.options.presets && this.options.presets.length > 0
         ? '[Tab/↑↓] Preset · [Enter] Apply · [Esc] Back'
         : '[Enter] Apply · [Esc] Back'
-    lines.push(theme.paintLine(`  ${theme.style(hintText, 'Z7')}`, safeWidth, bg))
+    lines.push(theme.paintLine(`  ${theme.style(hintText, 'Z8')}`, safeWidth, bg))
 
     this.cachedWidth = safeWidth
     this.cachedLines = lines

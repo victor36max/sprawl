@@ -837,4 +837,176 @@ describe('ExposureLauncherTui', () => {
 
     launcher.stop()
   })
+
+  it('fills full viewport background without unstyled voids and preserves Alt+1/2 switch hint across 60/90/140 in dark, light, 256-color, and NO_COLOR', () => {
+    const modes = [
+      { color: 'truecolor' as const, appearance: 'dark' as const },
+      { color: 'truecolor' as const, appearance: 'light' as const },
+      { color: '256color' as const, appearance: 'light' as const },
+      { color: 'none' as const, appearance: 'dark' as const },
+    ]
+    const viewports = [
+      { w: 60, h: 24 },
+      { w: 90, h: 30 },
+      { w: 140, h: 40 },
+    ]
+
+    for (const mode of modes) {
+      for (const vp of viewports) {
+        for (const tab of ['new-run', 'recent-runs'] as const) {
+          const launcher = new ExposureLauncherTui({
+            draft: { ...makeDraft(), prompt: 'Audit full launcher matrix' },
+            recentRuns: RECENT_RUNS,
+            workspaceLabel: 'sprawl',
+            workspaceMode: 'repo',
+            initialTab: tab,
+            terminal: new VirtualTerminal({ columns: vp.w, rows: vp.h }),
+            themeOptions: { ...mode, disableTerminalColorQuery: true },
+            onSaveDefaults: () => '/tmp/.sprawl/config.json',
+          })
+
+          const frame = launcher.renderFrame(vp.w, vp.h)
+          expect(frame).toHaveLength(vp.h)
+          expect(stripTerminalSequences(frame[1] ?? '')).toContain('Alt+1/2')
+
+          for (const line of frame) {
+            expect(visibleWidth(line)).toBeLessThanOrEqual(vp.w)
+            if (mode.color === 'none') {
+              expect(line).not.toContain('\u001b[38;')
+              expect(line).not.toContain('\u001b[48;')
+            } else {
+              // Every viewport row carries explicit Exposure Record background fill (zero unstyled voids)
+              expect(line).toContain('\u001b[48;')
+            }
+          }
+          launcher.stop()
+        }
+      }
+    }
+  })
+
+  it('recomputes full-height background fills on live vertical resize across New Run, Recent Runs, and empty Recent Runs without unstyled voids', () => {
+    // 1. Wide Light New Run (140x30 -> 140x40) and Recent Runs (140x40 -> 140x46)
+    const wideTerm = new VirtualTerminal({ columns: 140, rows: 30 })
+    const wideLauncher = new ExposureLauncherTui({
+      draft: makeDraft(),
+      recentRuns: RECENT_RUNS,
+      workspaceLabel: 'sprawl',
+      workspaceMode: 'repo',
+      terminal: wideTerm,
+      themeOptions: { color: 'truecolor', appearance: 'light', disableTerminalColorQuery: true },
+      onSaveDefaults: () => '/tmp/.sprawl/config.json',
+    })
+    wideLauncher.start()
+    wideTerm.resize(140, 40)
+    wideLauncher.tui.renderNow()
+    const newRunRows = wideLauncher.tui.getScreenLines()
+    expect(newRunRows).toHaveLength(40)
+    for (const row of newRunRows) {
+      assertRowCovered(row, 140)
+    }
+
+    wideLauncher.selectTab('recent-runs')
+    wideLauncher.tui.renderNow()
+    wideTerm.resize(140, 46)
+    wideLauncher.tui.renderNow()
+    const recentRows = wideLauncher.tui.getScreenLines()
+    expect(recentRows).toHaveLength(46)
+    for (const row of recentRows) {
+      assertRowCovered(row, 140)
+    }
+    wideLauncher.stop()
+
+    // 2. Narrow Light Empty Recent Runs (60x24 -> 60x32)
+    const narrowTerm = new VirtualTerminal({ columns: 60, rows: 24 })
+    const narrowLauncher = new ExposureLauncherTui({
+      draft: makeDraft(),
+      recentRuns: [],
+      workspaceLabel: 'sprawl',
+      workspaceMode: 'repo',
+      initialTab: 'recent-runs',
+      terminal: narrowTerm,
+      themeOptions: { color: 'truecolor', appearance: 'light', disableTerminalColorQuery: true },
+      onSaveDefaults: () => '/tmp/.sprawl/config.json',
+    })
+    narrowLauncher.start()
+    narrowTerm.resize(60, 32)
+    narrowLauncher.tui.renderNow()
+    const emptyRecentRows = narrowLauncher.tui.getScreenLines()
+    expect(emptyRecentRows).toHaveLength(32)
+    for (const row of emptyRecentRows) {
+      assertRowCovered(row, 60)
+    }
+    narrowLauncher.stop()
+  })
 })
+
+function assertRowCovered(line: string, expectedWidth: number): void {
+  let bgActive = false
+  let coveredCols = 0
+  let i = 0
+  while (i < line.length) {
+    if (line.charCodeAt(i) === 0x1b) {
+      const next = line.charCodeAt(i + 1)
+      if (next === 0x5b) {
+        let end = i + 2
+        while (end < line.length) {
+          const code = line.charCodeAt(end)
+          if (code >= 0x40 && code <= 0x7e) {
+            break
+          }
+          end += 1
+        }
+        if (end < line.length && line[end] === 'm') {
+          const rawParams = line.slice(i + 2, end)
+          const params =
+            rawParams.length === 0
+              ? [0]
+              : rawParams.split(';').map((p) => (p === '' ? 0 : Number(p)))
+          for (let p = 0; p < params.length; p += 1) {
+            const val = params[p] ?? 0
+            if (val === 0 || val === 49) {
+              bgActive = false
+            } else if ((val >= 40 && val <= 47) || (val >= 100 && val <= 107)) {
+              bgActive = true
+            } else if (val === 48) {
+              bgActive = true
+              const mode = params[p + 1]
+              p += mode === 2 ? 4 : mode === 5 ? 2 : 0
+            } else if (val === 38) {
+              const mode = params[p + 1]
+              p += mode === 2 ? 4 : mode === 5 ? 2 : 0
+            }
+          }
+        }
+        i = end + 1
+        continue
+      }
+      if (next === 0x5d || next === 0x5f) {
+        let end = i + 2
+        while (end < line.length) {
+          if (line.charCodeAt(end) === 0x07) {
+            end += 1
+            break
+          }
+          if (line.charCodeAt(end) === 0x1b && line.charCodeAt(end + 1) === 0x5c) {
+            end += 2
+            break
+          }
+          end += 1
+        }
+        i = end
+        continue
+      }
+    }
+    const cp = line.codePointAt(i)
+    const ch = cp !== undefined ? String.fromCodePoint(cp) : (line[i] ?? '')
+    const w = visibleWidth(ch)
+    if (w > 0) {
+      expect(bgActive).toBe(true)
+      coveredCols += w
+    }
+    i += ch.length
+  }
+  expect(coveredCols).toBe(expectedWidth)
+}

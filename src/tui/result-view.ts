@@ -5,13 +5,15 @@ import {
   visibleWidth,
   wrapTextWithAnsi,
 } from '@earendil-works/pi-tui'
-import type { ExposureTheme, ZoneToken } from './theme'
+import { type ExposureTheme, padLinesToMinRows, type ZoneToken } from './theme'
 import {
   canFollowUpRun,
   canReturnToLauncher,
   type CompletionSummaryView,
   type ExposureState,
   PROSE_MAX_MEASURE,
+  resolveViewportBreakpoint,
+  type ViewportBreakpoint,
 } from './types'
 
 function renderResultSheet(params: {
@@ -80,15 +82,18 @@ function resolveOutcomeBadge(
 export class ResultInspectorView implements Component {
   private state: ExposureState
   private readonly theme: ExposureTheme
+  private readonly getMinRows: (() => number) | undefined
   private answerMarkdown: Markdown | undefined
   private answerMarkdownSource: string | undefined
   private answerMarkdownBg: ZoneToken | undefined
   private cachedWidth: number | undefined
+  private cachedMinRows: number | undefined
   private cachedLines: readonly string[] | undefined
 
-  constructor(state: ExposureState, theme: ExposureTheme) {
+  constructor(state: ExposureState, theme: ExposureTheme, getMinRows?: () => number) {
     this.state = state
     this.theme = theme
+    this.getMinRows = getMinRows
   }
 
   setState(state: ExposureState): void {
@@ -101,6 +106,7 @@ export class ResultInspectorView implements Component {
 
   invalidate(): void {
     this.cachedWidth = undefined
+    this.cachedMinRows = undefined
     this.cachedLines = undefined
     this.answerMarkdown?.invalidate()
   }
@@ -123,7 +129,12 @@ export class ResultInspectorView implements Component {
 
   render(width: number): readonly string[] {
     const safeWidth = Math.max(1, Math.floor(width))
-    if (this.cachedLines !== undefined && this.cachedWidth === safeWidth) {
+    const minRows = Math.max(0, Math.floor(this.getMinRows?.() ?? 0))
+    if (
+      this.cachedLines !== undefined &&
+      this.cachedWidth === safeWidth &&
+      this.cachedMinRows === minRows
+    ) {
       return this.cachedLines
     }
 
@@ -386,7 +397,10 @@ export class ResultInspectorView implements Component {
       )
     }
 
+    padLinesToMinRows(lines, minRows, safeWidth, theme, 'Z3')
+
     this.cachedWidth = safeWidth
+    this.cachedMinRows = minRows
     this.cachedLines = lines
     return lines
   }
@@ -395,12 +409,14 @@ export class ResultInspectorView implements Component {
 export class ResultFooterStripComponent implements Component {
   private state: ExposureState
   private readonly theme: ExposureTheme
+  private readonly mode: ViewportBreakpoint | undefined
   private cachedWidth: number | undefined
   private cachedLines: readonly string[] | undefined
 
-  constructor(state: ExposureState, theme: ExposureTheme) {
+  constructor(state: ExposureState, theme: ExposureTheme, mode?: ViewportBreakpoint) {
     this.state = state
     this.theme = theme
+    this.mode = mode
   }
 
   setState(state: ExposureState): void {
@@ -424,13 +440,15 @@ export class ResultFooterStripComponent implements Component {
 
     const { theme, state } = this
     const sep = theme.style(' · ', 'Z6')
+    const isNarrow = (this.mode ?? resolveViewportBreakpoint(safeWidth)) === 'narrow'
+    const navRange = isNarrow ? '[0-4]' : '[1-4]'
 
     const candidates: string[] = []
     const showLauncher = canReturnToLauncher(state)
     const launcherPart = `${theme.hotkey('n', true)} ${theme.style('Launcher', 'Z10', undefined, { bold: true })}`
-    const browseFull = `${theme.style('[1-4]', 'Z10', undefined, { bold: true })} ${theme.style('Browse channels/stream', 'Z8')}`
-    const browseCompact = `${theme.style('[1-4]', 'Z10', undefined, { bold: true })} ${theme.style('Channels', 'Z8')}`
-    const browseTiny = `${theme.style('[0-4]', 'Z10', undefined, { bold: true })} ${theme.style('Panes', 'Z8')}`
+    const browseFull = `${theme.style(navRange, 'Z10', undefined, { bold: true })} ${theme.style('Browse channels/stream', 'Z8')}`
+    const browseCompact = `${theme.style(navRange, 'Z10', undefined, { bold: true })} ${theme.style(isNarrow ? 'Panes' : 'Channels', 'Z8')}`
+    const browseTiny = `${theme.style(navRange, 'Z10', undefined, { bold: true })} ${theme.style(isNarrow ? 'Panes' : 'Tabs', 'Z8')}`
     const exitPart = `${theme.style('[q]', 'Z10', undefined, { bold: true })} ${theme.style('Exit', 'Z8')}`
 
     if (state.readOnly === true) {

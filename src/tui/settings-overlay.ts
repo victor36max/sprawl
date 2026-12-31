@@ -26,6 +26,7 @@ import {
   createManagedInlineValueSubmenu,
   type InlineValueEditorSubmenu,
   invokeSaveDefaultsCallback,
+  normalizeSettingsListInput,
 } from './settings-submenus'
 import type { ExposureTheme } from './theme'
 import { type ExposureState, PROSE_MAX_MEASURE } from './types'
@@ -266,16 +267,20 @@ export class SettingsOverlayComponent implements Component, Focusable {
     this.settingsList = new SettingsList(
       items,
       6,
-      createExposureSettingsTheme(theme, () => this.isFocused, { cancelHint: '[Esc] Close' }),
+      // Omit redundant "[Esc] Close" here (shown in sticky footer below) so the hint stays <= 46 cols at 50-col overlay width.
+      createExposureSettingsTheme(theme, () => this.isFocused, { cancelHint: '' }),
       (id, newValue) => {
         if (id === 'saveScope') {
           this.saveScope = newValue === CONFIG_SCOPE_LABELS.user ? 'user' : 'project'
           this.invalidate()
         } else if (id === 'theme' && isThemeMode(newValue)) {
           this.themeMode = newValue
-          this.statusNotice = `Theme set to ${newValue}.`
-          this.statusNoticeIsError = false
           this.callbacks.onThemeChange?.(newValue)
+          this.statusNotice =
+            newValue === 'auto'
+              ? `Theme set to auto (${this.theme.appearance}).`
+              : `Theme set to ${newValue}.`
+          this.statusNoticeIsError = false
           this.invalidate()
         }
       },
@@ -383,7 +388,7 @@ export class SettingsOverlayComponent implements Component, Focusable {
       this.triggerSaveDefaults()
       return
     }
-    const listInput = this.activeSubmenu === undefined && matchesKey(data, Key.space) ? ' ' : data
+    const listInput = this.activeSubmenu === undefined ? normalizeSettingsListInput(data) : data
     this.settingsList.handleInput(listInput)
     this.invalidate()
   }
@@ -474,11 +479,18 @@ export class SettingsOverlayComponent implements Component, Focusable {
 
     const submenuActive = this.activeSubmenu !== undefined
     const canSaveDefaults = this.callbacks.onSaveDefaults !== undefined && !submenuActive
-    const footerHint = submenuActive ? '[Enter] Apply · [Esc] Back' : '[Enter] Edit · [Esc] Close'
-    const footerActions = [
-      `${theme.hotkey('^S', canSaveDefaults)} ${theme.style('Save Defaults', canSaveDefaults ? 'Z10' : 'Z7', undefined, { bold: canSaveDefaults })}`,
-      theme.style(footerHint, 'Z8'),
-    ].join('  ')
+    const saveAction = `${theme.hotkey('^S', canSaveDefaults)} ${theme.style('Save Defaults', canSaveDefaults ? 'Z10' : 'Z7', undefined, { bold: canSaveDefaults })}`
+    const fullFooterHint = submenuActive
+      ? '[Enter] Apply · [Esc] Back'
+      : '[j/k/↑↓] Move · [Enter] Edit · [Esc] Close'
+    const compactFooterHint = submenuActive
+      ? '[Enter] Apply · [Esc] Back'
+      : '[Enter] Edit · [Esc] Close'
+    const fullFooter = [saveAction, theme.style(fullFooterHint, 'Z8')].join('  ')
+    const footerActions =
+      visibleWidth(fullFooter) <= innerWidth
+        ? fullFooter
+        : [saveAction, theme.style(compactFooterHint, 'Z8')].join('  ')
     const footerRow = sheetRow(footerActions)
 
     const chromeLines = padded ? 6 : 2

@@ -533,4 +533,89 @@ describe('InspectorPane', () => {
       }
     }
   })
+
+  it('pins Stream and Channel header strips above follow-end ScrollViews and matches Result footer tab ranges to viewport mode', () => {
+    const theme = createExposureTheme({ color: 'truecolor', appearance: 'light' })
+    const longStream = Array.from({ length: 30 }, (_, idx) => ({
+      id: `st-${String(idx)}`,
+      agentId: 'a1.2',
+      timestamp: '10:05:00',
+      kind: 'output' as const,
+      eventKind: 'assistant_text' as const,
+      turnNumber: idx + 1,
+      text: `Streaming step ${String(idx + 1)} verified output line.`,
+    }))
+    const longChannel = Array.from({ length: 15 }, (_, idx) => ({
+      id: 200 + idx,
+      channelKind: 'scoped' as const,
+      channelId: 'ch-a1',
+      agentId: 'a1.2',
+      senderLabel: 'a1.2',
+      harness: 'agy',
+      badge: `MSG #${String(idx + 1)}`,
+      body: `Scoped message body ${String(idx + 1)} verifying pinned header.`,
+      createdAt: '2026-12-30T10:05:00.000Z',
+    }))
+    const state = makeInspectorState({
+      status: 'completed',
+      streamEntries: longStream,
+      channelMessages: longChannel,
+      completion: {
+        outcome: 'completed',
+        winnerAgentId: 'a1.2',
+        winnerSummary: 'Done.',
+        resumeCommand: 'sprawl resume 8f3a',
+      },
+    })
+
+    // Stream header stays pinned on row 2 even when streamScroll follows end of 30+ lines
+    const splitPane = new InspectorPane(
+      state,
+      state.agents[0],
+      'stream',
+      { channel: 0, findings: 0, deadEnds: 0, stream: 0 },
+      theme,
+      { onSelectPane: () => {} },
+      'wide',
+    )
+    const term = new VirtualTerminal({ columns: 80, rows: 14 })
+    const tui = new TuiAltScreen(term, false, undefined, { mouse: false })
+    tui.setLayoutRoot(splitPane.container)
+    tui.start()
+    tui.renderNow()
+    const streamScreen = tui.getScreenLines().map(stripTerminalSequences)
+    expect(streamScreen[2]).toContain('STREAM · a1.2')
+    expect(streamScreen[2]).toContain('Compact')
+    expect(streamScreen.join('\n')).toContain('Streaming step 30')
+
+    // Channel header stays pinned on row 2 even when channelScroll follows end
+    splitPane.update(state, state.agents[0], 'channel', {
+      channel: 0,
+      findings: 0,
+      deadEnds: 0,
+      stream: 0,
+    })
+    tui.renderNow()
+    const channelScreen = tui.getScreenLines().map(stripTerminalSequences)
+    expect(channelScreen[2]).toContain('CHANNEL · a1.2')
+    expect(channelScreen.join('\n')).toContain('Scoped message body 15')
+    tui.stop({ preserveScreen: true })
+
+    // ResultFooterStripComponent matches split ('wide'/'medium' -> [1-4]) vs narrow ([0-4])
+    const splitFooterPlain = stripTerminalSequences(splitPane.resultFooter.render(55)[0] ?? '')
+    expect(splitFooterPlain).toContain('[1-4]')
+    expect(splitFooterPlain).not.toContain('[0-4]')
+
+    const narrowPane = new InspectorPane(
+      state,
+      state.agents[0],
+      'result',
+      { channel: 0, findings: 0, deadEnds: 0, stream: 0 },
+      theme,
+      { onSelectPane: () => {} },
+      'narrow',
+    )
+    const narrowFooterPlain = stripTerminalSequences(narrowPane.resultFooter.render(60)[0] ?? '')
+    expect(narrowFooterPlain).toContain('[0-4]')
+  })
 })

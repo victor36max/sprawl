@@ -10,8 +10,8 @@ import {
   wrapTextWithAnsi,
 } from '@earendil-works/pi-tui'
 import { ResultFooterStripComponent, ResultInspectorView } from './result-view'
-import { StreamInspectorView } from './stream-view'
-import type { ExposureTheme } from './theme'
+import { StreamHeaderStripComponent, StreamInspectorView } from './stream-view'
+import { type ExposureTheme, padLinesToMinRows } from './theme'
 import {
   type AgentNodeView,
   buildScoreSparkline,
@@ -407,28 +407,32 @@ function resolveScopedChannelLabel(selectedAgent: AgentNodeView | undefined): st
   return '#root'
 }
 
-export class ChannelInspectorView implements Component {
-  private state: ExposureState
+function renderChannelBannerLine(
+  selectedAgent: AgentNodeView | undefined,
+  theme: ExposureTheme,
+  safeWidth: number,
+): string {
+  const agentBanner = selectedAgent
+    ? `${theme.style('CHANNEL', 'Z8')} · ${theme.style(selectedAgent.id, 'Z10', undefined, { bold: true })} ${theme.style(`[${selectedAgent.harness}]`, 'Z8')} ${theme.style(selectedAgent.hypothesis, 'Z9')}`
+    : `${theme.style('CHANNEL', 'Z8')} · ${theme.style('#global', 'Z10', undefined, { bold: true })}`
+  return theme.paintLine(` ${agentBanner}`, safeWidth, 'Z2')
+}
+
+export class ChannelHeaderStripComponent implements Component {
   private selectedAgent: AgentNodeView | undefined
   private readonly theme: ExposureTheme
   private cachedWidth: number | undefined
   private cachedLines: readonly string[] | undefined
 
-  constructor(
-    state: ExposureState,
-    selectedAgent: AgentNodeView | undefined,
-    theme: ExposureTheme,
-  ) {
-    this.state = state
+  constructor(selectedAgent: AgentNodeView | undefined, theme: ExposureTheme) {
     this.selectedAgent = selectedAgent
     this.theme = theme
   }
 
-  setState(state: ExposureState, selectedAgent: AgentNodeView | undefined): void {
-    if (this.state === state && this.selectedAgent === selectedAgent) {
+  setAgent(selectedAgent: AgentNodeView | undefined): void {
+    if (this.selectedAgent === selectedAgent) {
       return
     }
-    this.state = state
     this.selectedAgent = selectedAgent
     this.invalidate()
   }
@@ -443,14 +447,72 @@ export class ChannelInspectorView implements Component {
     if (this.cachedLines !== undefined && this.cachedWidth === safeWidth) {
       return this.cachedLines
     }
+    this.cachedWidth = safeWidth
+    this.cachedLines = [renderChannelBannerLine(this.selectedAgent, this.theme, safeWidth)]
+    return this.cachedLines
+  }
+}
+
+export interface ChannelInspectorViewOptions {
+  readonly includeHeader?: boolean
+  readonly getMinRows?: () => number
+}
+
+export class ChannelInspectorView implements Component {
+  private state: ExposureState
+  private selectedAgent: AgentNodeView | undefined
+  private readonly theme: ExposureTheme
+  private readonly includeHeader: boolean
+  private readonly getMinRows: (() => number) | undefined
+  private cachedWidth: number | undefined
+  private cachedMinRows: number | undefined
+  private cachedLines: readonly string[] | undefined
+
+  constructor(
+    state: ExposureState,
+    selectedAgent: AgentNodeView | undefined,
+    theme: ExposureTheme,
+    options: ChannelInspectorViewOptions = {},
+  ) {
+    this.state = state
+    this.selectedAgent = selectedAgent
+    this.theme = theme
+    this.includeHeader = options.includeHeader ?? true
+    this.getMinRows = options.getMinRows
+  }
+
+  setState(state: ExposureState, selectedAgent: AgentNodeView | undefined): void {
+    if (this.state === state && this.selectedAgent === selectedAgent) {
+      return
+    }
+    this.state = state
+    this.selectedAgent = selectedAgent
+    this.invalidate()
+  }
+
+  invalidate(): void {
+    this.cachedWidth = undefined
+    this.cachedMinRows = undefined
+    this.cachedLines = undefined
+  }
+
+  render(width: number): readonly string[] {
+    const safeWidth = Math.max(1, Math.floor(width))
+    const minRows = Math.max(0, Math.floor(this.getMinRows?.() ?? 0))
+    if (
+      this.cachedLines !== undefined &&
+      this.cachedWidth === safeWidth &&
+      this.cachedMinRows === minRows
+    ) {
+      return this.cachedLines
+    }
 
     const { theme, state, selectedAgent } = this
     const lines: string[] = []
 
-    const agentBanner = selectedAgent
-      ? `${theme.style('CHANNEL', 'Z8')} · ${theme.style(selectedAgent.id, 'Z10', undefined, { bold: true })} ${theme.style(`[${selectedAgent.harness}]`, 'Z8')} ${theme.style(selectedAgent.hypothesis, 'Z9')}`
-      : `${theme.style('CHANNEL', 'Z8')} · ${theme.style('#global', 'Z10', undefined, { bold: true })}`
-    lines.push(theme.paintLine(` ${agentBanner}`, safeWidth, 'Z2'))
+    if (this.includeHeader) {
+      lines.push(renderChannelBannerLine(selectedAgent, theme, safeWidth))
+    }
     lines.push(theme.paintLine('', safeWidth, 'Z3'))
 
     const scopedId = selectedAgent?.scopedChannelId
@@ -502,7 +564,10 @@ export class ChannelInspectorView implements Component {
       }
     }
 
+    padLinesToMinRows(lines, minRows, safeWidth, theme, 'Z3')
+
     this.cachedWidth = safeWidth
+    this.cachedMinRows = minRows
     this.cachedLines = lines
     return lines
   }
@@ -559,12 +624,15 @@ export class ScoreTrajectoryStripComponent implements Component {
 export class FindingsInspectorView implements Component {
   private state: ExposureState
   private readonly theme: ExposureTheme
+  private readonly getMinRows: (() => number) | undefined
   private cachedWidth: number | undefined
+  private cachedMinRows: number | undefined
   private cachedLines: readonly string[] | undefined
 
-  constructor(state: ExposureState, theme: ExposureTheme) {
+  constructor(state: ExposureState, theme: ExposureTheme, getMinRows?: () => number) {
     this.state = state
     this.theme = theme
+    this.getMinRows = getMinRows
   }
 
   setState(state: ExposureState): void {
@@ -577,12 +645,18 @@ export class FindingsInspectorView implements Component {
 
   invalidate(): void {
     this.cachedWidth = undefined
+    this.cachedMinRows = undefined
     this.cachedLines = undefined
   }
 
   render(width: number): readonly string[] {
     const safeWidth = Math.max(1, Math.floor(width))
-    if (this.cachedLines !== undefined && this.cachedWidth === safeWidth) {
+    const minRows = Math.max(0, Math.floor(this.getMinRows?.() ?? 0))
+    if (
+      this.cachedLines !== undefined &&
+      this.cachedWidth === safeWidth &&
+      this.cachedMinRows === minRows
+    ) {
       return this.cachedLines
     }
 
@@ -590,8 +664,8 @@ export class FindingsInspectorView implements Component {
     const lines: string[] = []
 
     const legend =
-      safeWidth >= 68
-        ? `${theme.style('GLYPHS:', 'Z8')} ${theme.hatch('queued')} queued · ${theme.hatch('sleeping')} sleep · ${theme.hatch('running')} run · ${theme.hatch('leading')} lead · ${theme.hatch('conflict')} conflict`
+      safeWidth >= 72
+        ? `${theme.style('GLYPHS:', 'Z8')} ${theme.hatch('queued')} queued · ${theme.hatch('sleeping')} sleep · ${theme.hatch('running')} run · ${theme.hatch('leading')} done/lead · ${theme.hatch('conflict')} conflict`
         : `${theme.hatch('queued')} q · ${theme.hatch('sleeping')} slp · ${theme.hatch('running')} run · ${theme.hatch('leading')} lead · ${theme.hatch('conflict')} fail`
     lines.push(theme.paintLine(` ${legend}`, safeWidth, 'Z2'))
     lines.push(theme.paintLine('', safeWidth, 'Z3'))
@@ -611,7 +685,10 @@ export class FindingsInspectorView implements Component {
       }
     }
 
+    padLinesToMinRows(lines, minRows, safeWidth, theme, 'Z3')
+
     this.cachedWidth = safeWidth
+    this.cachedMinRows = minRows
     this.cachedLines = lines
     return lines
   }
@@ -620,12 +697,15 @@ export class FindingsInspectorView implements Component {
 export class DeadEndsInspectorView implements Component {
   private state: ExposureState
   private readonly theme: ExposureTheme
+  private readonly getMinRows: (() => number) | undefined
   private cachedWidth: number | undefined
+  private cachedMinRows: number | undefined
   private cachedLines: readonly string[] | undefined
 
-  constructor(state: ExposureState, theme: ExposureTheme) {
+  constructor(state: ExposureState, theme: ExposureTheme, getMinRows?: () => number) {
     this.state = state
     this.theme = theme
+    this.getMinRows = getMinRows
   }
 
   setState(state: ExposureState): void {
@@ -638,12 +718,18 @@ export class DeadEndsInspectorView implements Component {
 
   invalidate(): void {
     this.cachedWidth = undefined
+    this.cachedMinRows = undefined
     this.cachedLines = undefined
   }
 
   render(width: number): readonly string[] {
     const safeWidth = Math.max(1, Math.floor(width))
-    if (this.cachedLines !== undefined && this.cachedWidth === safeWidth) {
+    const minRows = Math.max(0, Math.floor(this.getMinRows?.() ?? 0))
+    if (
+      this.cachedLines !== undefined &&
+      this.cachedWidth === safeWidth &&
+      this.cachedMinRows === minRows
+    ) {
       return this.cachedLines
     }
 
@@ -665,7 +751,10 @@ export class DeadEndsInspectorView implements Component {
       }
     }
 
+    padLinesToMinRows(lines, minRows, safeWidth, theme, 'Z3')
+
     this.cachedWidth = safeWidth
+    this.cachedMinRows = minRows
     this.cachedLines = lines
     return lines
   }
@@ -673,6 +762,7 @@ export class DeadEndsInspectorView implements Component {
 
 export interface InspectorPaneCallbacks {
   readonly onSelectPane: (pane: NarrowPane) => void
+  readonly getMinBodyRows?: () => number
 }
 
 export function createClickableTabBar(
@@ -695,7 +785,9 @@ export function createClickableTabBar(
 export class InspectorPane {
   readonly tabBar: InspectorTabBarComponent
   readonly mediumTabBar: InspectorTabBarComponent | undefined
+  readonly channelHeader: ChannelHeaderStripComponent
   readonly trajectoryStrip: ScoreTrajectoryStripComponent
+  readonly streamHeader: StreamHeaderStripComponent
   readonly channelView: ChannelInspectorView
   readonly findingsView: FindingsInspectorView
   readonly deadEndsView: DeadEndsInspectorView
@@ -704,10 +796,12 @@ export class InspectorPane {
   readonly resultFooter: ResultFooterStripComponent
 
   readonly channelScroll: ScrollView
+  readonly channelContainer: VStack
   readonly findingsScroll: ScrollView
   readonly findingsContainer: VStack
   readonly deadEndsScroll: ScrollView
   readonly streamScroll: ScrollView
+  readonly streamContainer: VStack
   readonly resultScroll: ScrollView
   readonly resultContainer: VStack
 
@@ -728,17 +822,33 @@ export class InspectorPane {
     const showResultTab = hasResultTab(state)
     this.tabBar = new InspectorTabBarComponent(activeTab, unread, theme, mode, showResultTab)
     const clickableTabs = createClickableTabBar(this.tabBar, callbacks.onSelectPane)
+    const getBodyRows = callbacks.getMinBodyRows
+    const getSubRows = getBodyRows ? () => Math.max(0, getBodyRows() - 1) : undefined
 
+    this.channelHeader = new ChannelHeaderStripComponent(selectedAgent, theme)
     this.trajectoryStrip = new ScoreTrajectoryStripComponent(state.scoreTrajectory, theme)
-    this.channelView = new ChannelInspectorView(state, selectedAgent, theme)
-    this.findingsView = new FindingsInspectorView(state, theme)
-    this.deadEndsView = new DeadEndsInspectorView(state, theme)
-    this.streamView = new StreamInspectorView(state, selectedAgent, theme)
-    this.resultView = new ResultInspectorView(state, theme)
-    this.resultFooter = new ResultFooterStripComponent(state, theme)
+    this.streamHeader = new StreamHeaderStripComponent(state, selectedAgent, theme)
+    this.channelView = new ChannelInspectorView(state, selectedAgent, theme, {
+      includeHeader: false,
+      ...(getSubRows !== undefined ? { getMinRows: getSubRows } : {}),
+    })
+    this.findingsView = new FindingsInspectorView(
+      state,
+      theme,
+      getBodyRows
+        ? () => Math.max(0, getBodyRows() - (this.trajectoryStrip.isActive() ? 1 : 0))
+        : undefined,
+    )
+    this.deadEndsView = new DeadEndsInspectorView(state, theme, getBodyRows)
+    this.streamView = new StreamInspectorView(state, selectedAgent, theme, {
+      includeHeader: false,
+      ...(getSubRows !== undefined ? { getMinRows: getSubRows } : {}),
+    })
+    this.resultView = new ResultInspectorView(state, theme, getSubRows)
+    this.resultFooter = new ResultFooterStripComponent(state, theme, mode)
 
     const scrollbarTrackStyle = (text: string): string => theme.style(text, 'Z5')
-    const scrollbarThumbStyle = (text: string): string => theme.style(text, 'Z7')
+    const scrollbarThumbStyle = (text: string): string => theme.style(text, 'Z8')
 
     this.channelScroll = new ScrollView(this.channelView, {
       follow: 'end',
@@ -748,6 +858,10 @@ export class InspectorPane {
       scrollbarTrackStyle,
       scrollbarThumbStyle,
     })
+    this.channelContainer = new VStack([
+      { component: this.channelHeader, basis: 1, minSize: 1, maxSize: 1 },
+      { component: this.channelScroll, basis: 0, grow: 1, minSize: 1 },
+    ])
     this.findingsScroll = new ScrollView(this.findingsView, {
       follow: 'none',
       primary: true,
@@ -787,6 +901,10 @@ export class InspectorPane {
       scrollbarTrackStyle,
       scrollbarThumbStyle,
     })
+    this.streamContainer = new VStack([
+      { component: this.streamHeader, basis: 1, minSize: 1, maxSize: 1 },
+      { component: this.streamScroll, basis: 0, grow: 1, minSize: 1 },
+    ])
     this.resultScroll = new ScrollView(this.resultView, {
       follow: 'none',
       primary: true,
@@ -814,7 +932,7 @@ export class InspectorPane {
       new VStack([
         { component: tabHeader, basis: 2, minSize: 2, maxSize: 2 },
         {
-          component: this.channelScroll,
+          component: this.channelContainer,
           basis: 0,
           grow: 1,
           minSize: 1,
@@ -835,7 +953,7 @@ export class InspectorPane {
           visible: () => this.activeTab === 'dead-ends',
         },
         {
-          component: this.streamScroll,
+          component: this.streamContainer,
           basis: 0,
           grow: 1,
           minSize: 1,
@@ -882,7 +1000,16 @@ export class InspectorPane {
   }
 
   setStreamVerbose(verbose: boolean): void {
+    this.streamHeader.setVerbose(verbose)
     this.streamView.setVerbose(verbose)
+  }
+
+  invalidateBodies(): void {
+    this.channelView.invalidate()
+    this.findingsView.invalidate()
+    this.deadEndsView.invalidate()
+    this.streamView.invalidate()
+    this.resultView.invalidate()
   }
 
   update(
@@ -895,7 +1022,9 @@ export class InspectorPane {
     const showResultTab = hasResultTab(state)
     this.tabBar.update(activeTab, unread, showResultTab)
     this.mediumTabBar?.update(activeTab, unread, showResultTab)
+    this.channelHeader.setAgent(selectedAgent)
     this.trajectoryStrip.setPoints(state.scoreTrajectory)
+    this.streamHeader.setState(state, selectedAgent)
     this.channelView.setState(state, selectedAgent)
     this.findingsView.setState(state)
     this.deadEndsView.setState(state)

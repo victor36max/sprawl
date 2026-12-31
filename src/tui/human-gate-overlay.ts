@@ -150,18 +150,25 @@ export class HumanGateOverlayComponent implements Component {
     this.summaryMarkdown.invalidate()
   }
 
-  private formatScopeLabel(): string {
+  private isRootSynthesisProposal(): boolean {
     const { proposal } = this
-    const isRootSynthesis =
+    return (
       proposal.isRootSynthesis === true ||
       (proposal.agentId === 'a0' && (proposal.depth === undefined || proposal.depth === 0))
-    if (isRootSynthesis) {
-      return `ROOT SYNTHESIS · ${proposal.agentId}`
+    )
+  }
+
+  private formatScopeLabel(compact = false): string {
+    const { proposal } = this
+    if (this.isRootSynthesisProposal()) {
+      return compact ? `ROOT · ${proposal.agentId}` : `ROOT SYNTHESIS · ${proposal.agentId}`
     }
     if (proposal.depth !== undefined && proposal.depth > 0) {
-      return `SUB-BRANCH · ${proposal.agentId} (depth ${String(proposal.depth)})`
+      return compact
+        ? `BRANCH · ${proposal.agentId} (d${String(proposal.depth)})`
+        : `SUB-BRANCH · ${proposal.agentId} (depth ${String(proposal.depth)})`
     }
-    return `ROOT BRANCH · ${proposal.agentId}`
+    return compact ? `ROOT · ${proposal.agentId}` : `ROOT BRANCH · ${proposal.agentId}`
   }
 
   private buildConsequenceLines(
@@ -173,7 +180,6 @@ export class HumanGateOverlayComponent implements Component {
     const stopCount = proposal.activeOtherAgentCount ?? proposal.activeSiblingCount ?? 0
     const isWarning = stopCount > 0
     const surfaceBg = isWarning ? 'GATE_BG' : 'Z4'
-
     const rawText = isWarning
       ? `! Accepting ends the run and stops ${String(stopCount)} active agent${stopCount === 1 ? '' : 's'}`
       : 'Accepting ends the run and promotes this solution.'
@@ -209,7 +215,7 @@ export class HumanGateOverlayComponent implements Component {
     const expandCompact = `${theme.hotkey('e', true)} ${theme.style('Expand', 'Z9')}`
     const dismissFull = theme.style('[Esc] Dismiss (Keep Running)', 'Z8')
     const dismissCompact = theme.style('[Esc] Dismiss', 'Z8')
-    const dismissTiny = theme.style('[Esc] Esc', 'Z8')
+    const dismissTiny = theme.style('[Esc] Back', 'Z8')
 
     const candidates: Array<{ readonly line: string; readonly includesPromo: boolean }> = []
     if (canTogglePromo) {
@@ -306,28 +312,46 @@ export class HumanGateOverlayComponent implements Component {
           )
         : theme.paintLine(content, safeWidth, 'Z4')
 
-    const scopeLabel = this.formatScopeLabel()
-    const headerLeft = `${theme.filtrationPill('FILTER · GATE')} ${theme.style(scopeLabel, 'Z10', undefined, { bold: true })} ${theme.style(`[${proposal.harness}]`, 'Z8')}`
+    const scopeLabel = this.formatScopeLabel(false)
+    const compactScopeLabel = this.formatScopeLabel(true)
     const headerRight = theme.style(
       `${proposal.proposalId}${proposal.deltaLabel ? ` · ${proposal.deltaLabel}` : ''}`,
       'FILTRATION',
       undefined,
       { bold: true },
     )
+    const fullHeaderLeft = `${theme.filtrationPill('FILTER · GATE')} ${theme.style(scopeLabel, 'Z10', undefined, { bold: true })} ${theme.style(`[${proposal.harness}]`, 'Z8')}`
+    const compactHeaderLeft = `${theme.filtrationPill('GATE')} ${theme.style(compactScopeLabel, 'Z10', undefined, { bold: true })} ${theme.style(`[${proposal.harness}]`, 'Z8')}`
+    const headerLeft =
+      visibleWidth(fullHeaderLeft) + 1 + visibleWidth(headerRight) <= innerWidth
+        ? fullHeaderLeft
+        : compactHeaderLeft
     const headerRow = frameRow(theme.alignLeftRight(headerLeft, headerRight, innerWidth, 'Z4'))
     const dividerRow = frameRow(theme.style('─'.repeat(innerWidth), 'Z5'))
 
     const bodyLines: string[] = []
 
     // Scope & active sibling metadata row when provided
+    const isRootSynthesis = this.isRootSynthesisProposal()
     const metaParts: string[] = [scopeLabel]
-    if (proposal.activeSiblingCount !== undefined) {
+    if (
+      proposal.activeSiblingCount !== undefined &&
+      !(
+        isRootSynthesis &&
+        proposal.activeSiblingCount === 0 &&
+        proposal.activeOtherAgentCount !== undefined
+      )
+    ) {
       metaParts.push(`Active siblings: ${String(proposal.activeSiblingCount)}`)
     }
     if (proposal.activeOtherAgentCount !== undefined) {
-      metaParts.push(`Other active agents: ${String(proposal.activeOtherAgentCount)}`)
+      metaParts.push(
+        isRootSynthesis
+          ? `Active child branches: ${String(proposal.activeOtherAgentCount)}`
+          : `Other active agents: ${String(proposal.activeOtherAgentCount)}`,
+      )
     }
-    if (metaParts.length > 1) {
+    if (metaParts.length > 1 || headerLeft !== fullHeaderLeft) {
       for (const wrapped of wrapTextWithAnsi(
         theme.style(metaParts.join(' · '), 'Z8'),
         Math.max(1, innerWidth),

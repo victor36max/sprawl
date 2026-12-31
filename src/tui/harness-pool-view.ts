@@ -14,7 +14,7 @@ import {
   type HarnessKind,
   type HarnessProfile,
 } from '@/config/index'
-import type { ExposureTheme, ZoneToken } from './theme'
+import { type ExposureTheme, isExposureSelectedListRow, type ZoneToken } from './theme'
 import { PROSE_MAX_MEASURE } from './types'
 
 export function formatProfileInlineSummary(
@@ -158,7 +158,7 @@ export function renderEditProfileView(params: RenderEditProfileParams): string[]
   const modelRight = isLoadingModels
     ? theme.style('discovering… ', 'Z8')
     : safeWidth >= 56
-      ? theme.style('[Enter] Pick / custom ', 'Z7')
+      ? theme.style('[Enter] Pick / custom ', 'Z8')
       : ''
   lines.push(
     theme.alignLeftRight(
@@ -189,7 +189,7 @@ export function renderEditProfileView(params: RenderEditProfileParams): string[]
           profile.harness === 'shell'
             ? '[←/→/Space] Cycle · [c] Custom '
             : `[←/→/Space] Cycle (${nativeField}) `,
-          'Z7',
+          'Z8',
         )
       : ''
   lines.push(
@@ -218,7 +218,7 @@ export function renderEditProfileView(params: RenderEditProfileParams): string[]
       : visibleWidth(mediumHint) + 2 <= safeWidth
         ? mediumHint
         : shortHint
-  lines.push(theme.paintLine(`  ${theme.style(hint, 'Z7')}`, safeWidth, bg))
+  lines.push(theme.paintLine(`  ${theme.style(hint, 'Z8')}`, safeWidth, bg))
   return lines
 }
 
@@ -265,12 +265,15 @@ export function renderModelPickerView(params: RenderModelPickerParams): string[]
   const filterLabel = theme.style('Filter ', 'Z8')
   const filterWidth = Math.max(1, safeWidth - 10)
   const filterRow = filterInput.render(filterWidth)[0] ?? ''
-  lines.push(theme.paintLine(`${filterMarker} ${filterLabel}${filterRow}`, safeWidth, bg))
+  lines.push(theme.paintLine(`${filterMarker} ${filterLabel}${filterRow}`, safeWidth, bg, 'Z10'))
   lines.push(theme.paintLine(theme.style('─'.repeat(safeWidth), 'Z5'), safeWidth, bg))
 
   if (selectList) {
     for (const row of selectList.render(safeWidth)) {
-      lines.push(theme.paintLine(row, safeWidth, bg))
+      const isSelectedRow = isExposureSelectedListRow(row, theme)
+      lines.push(
+        theme.paintLine(row, safeWidth, isSelectedRow ? 'Z5' : bg, isSelectedRow ? 'Z10' : 'Z9'),
+      )
     }
   }
 
@@ -278,7 +281,7 @@ export function renderModelPickerView(params: RenderModelPickerParams): string[]
   const longHint = '[Type] Filter · [↑↓] Select · [Enter] Choose · [Esc] Back'
   const shortHint = '[↑↓] Move · [Enter] Pick · [Esc] Back'
   const hint = visibleWidth(longHint) + 2 <= safeWidth ? longHint : shortHint
-  lines.push(theme.paintLine(`  ${theme.style(hint, 'Z7')}`, safeWidth, bg))
+  lines.push(theme.paintLine(`  ${theme.style(hint, 'Z8')}`, safeWidth, bg))
   return lines
 }
 
@@ -303,9 +306,9 @@ export function renderSingleInputView(params: {
   lines.push(theme.paintLine('', safeWidth, bg))
   const marker = renderFocusMarker(theme, true, isFocused)
   const rendered = input.render(Math.max(1, safeWidth - 2))[0] ?? ''
-  lines.push(theme.paintLine(`${marker} ${rendered}`, safeWidth, bg))
+  lines.push(theme.paintLine(`${marker} ${rendered}`, safeWidth, bg, 'Z10'))
   lines.push(theme.paintLine('', safeWidth, bg))
-  lines.push(theme.paintLine(`  ${theme.style('[Enter] Apply · [Esc] Back', 'Z7')}`, safeWidth, bg))
+  lines.push(theme.paintLine(`  ${theme.style('[Enter] Apply · [Esc] Back', 'Z8')}`, safeWidth, bg))
   return lines
 }
 
@@ -357,6 +360,7 @@ export function renderAddProfileView(params: RenderAddProfileParams): string[] {
       `${renderFocusMarker(theme, nameActive, isFocused)} ${nameLabel} ${nameInput.render(inputWidth)[0] ?? ''}`,
       safeWidth,
       bg,
+      'Z10',
     ),
   )
 
@@ -383,6 +387,7 @@ export function renderAddProfileView(params: RenderAddProfileParams): string[] {
         `${renderFocusMarker(theme, cmdActive, isFocused)} ${cmdLabel} ${commandInput.render(inputWidth)[0] ?? ''}`,
         safeWidth,
         bg,
+        'Z10',
       ),
     )
   }
@@ -402,7 +407,7 @@ export function renderAddProfileView(params: RenderAddProfileParams): string[] {
   const longHint = '[Tab/↑↓] Field · [←/→/Space] Harness · [Enter] Create · [Esc] Cancel'
   const shortHint = '[Tab] Field · [←/→] Harness · [Enter] Add · [Esc] Back'
   const hint = visibleWidth(longHint) + 2 <= safeWidth ? longHint : shortHint
-  lines.push(theme.paintLine(`  ${theme.style(hint, 'Z7')}`, safeWidth, bg))
+  lines.push(theme.paintLine(`  ${theme.style(hint, 'Z8')}`, safeWidth, bg))
   return lines
 }
 
@@ -516,6 +521,6 @@ export function renderProfileListView(params: RenderProfileListParams): string[]
       : visibleWidth(mediumHint) + 2 <= safeWidth
         ? mediumHint
         : narrowHint
-  lines.push(theme.paintLine(`  ${theme.style(hint, 'Z7')}`, safeWidth, bg))
+  lines.push(theme.paintLine(`  ${theme.style(hint, 'Z8')}`, safeWidth, bg))
   return lines
 }

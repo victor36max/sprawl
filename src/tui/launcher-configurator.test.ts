@@ -555,4 +555,74 @@ describe('RunConfiguratorPane', () => {
       })
     }
   })
+
+  it('supports j/k navigation in Settings zone, fits long Harness pool values with ellipsis, paints Editor text with Z10 ink in Light theme, and fills viewport rows via getMinRows', () => {
+    const term = new VirtualTerminal({ columns: 140, rows: 32 })
+    const tui = new TuiAltScreen(term, false, undefined, { mouse: false })
+    const theme = createExposureTheme({ color: 'truecolor', appearance: 'light' })
+    const lightZ10 = colorToRgb(theme.colors.Z10)
+    const lightZ10Fg = `\u001b[38;2;${String(lightZ10.r)};${String(lightZ10.g)};${String(lightZ10.b)}m`
+
+    const pane = new RunConfiguratorPane(
+      tui,
+      {
+        ...makeDraft(),
+        prompt: 'Optimize distributed WAL checkpoints',
+        profiles: {
+          agy: {
+            name: 'agy',
+            harness: 'agy',
+            model: 'gemini-4-neon-super-long-model-name',
+            effort: 'high',
+          },
+          claude: {
+            name: 'claude',
+            harness: 'claude',
+            model: 'claude-sonnet-4-5-extended-thinking',
+            effort: 'medium',
+          },
+        },
+        activePool: ['agy', 'claude'],
+      },
+      theme,
+      {
+        onLaunch: () => {},
+        onSaveDefaults: () => '/tmp/.sprawl/config.json',
+        getMinRows: () => 28,
+      },
+    )
+    pane.focused = true
+
+    // Editor text in Light theme carries explicit Z10 foreground ANSI (never unstyled terminal-default white)
+    const wideLines = pane.render(140)
+    expect(wideLines.length).toBeGreaterThanOrEqual(28)
+    const promptRow = wideLines.find((line) =>
+      stripTerminalSequences(line).includes('Optimize distributed'),
+    )
+    expect(promptRow).toBeDefined()
+    expect(promptRow).toContain(lightZ10Fg)
+
+    // Long Harness pool value truncates cleanly with ellipsis across 60/90/140 without mid-paren hard chop
+    for (const width of [60, 90, 140]) {
+      const lines = pane.render(width)
+      const poolLine = lines.find((line) => stripTerminalSequences(line).includes('Harness pool'))
+      expect(poolLine).toBeDefined()
+      expect(stripTerminalSequences(poolLine ?? '')).toContain('…')
+      for (const line of lines) {
+        expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+      }
+    }
+
+    // Tab into Settings and navigate with 'j'/'k' (Lead Framing is index 1 -> Space toggles off)
+    pane.handleInput('\t')
+    expect(pane.getFocusZone()).toBe('settings')
+    expect(pane.getDraft().leadFraming).toBe(true)
+    pane.handleInput('j')
+    pane.handleInput(' ')
+    expect(pane.getDraft().leadFraming).toBe(false)
+    pane.handleInput('k')
+    pane.handleInput('j')
+    pane.handleInput(' ')
+    expect(pane.getDraft().leadFraming).toBe(true)
+  })
 })

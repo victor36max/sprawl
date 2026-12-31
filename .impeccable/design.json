@@ -1,6 +1,6 @@
 {
   "schemaVersion": 2,
-  "generatedAt": "2026-12-30T13:45:00.000Z",
+  "generatedAt": "2026-12-31T11:55:00.000Z",
   "title": "Design System: sprawl",
   "seededFrom": "operate-b-exposure-record-zone-sheets",
   "extensions": {
@@ -127,7 +127,7 @@
       },
       "zone-8": {
         "role": "neutral",
-        "displayName": "Zone 8 — Tracked Legend",
+        "displayName": "Zone 8 — Tracked Legend & Active Hints",
         "canonical": "#838a94",
         "tonalRamp": [
           "#101113",
@@ -259,7 +259,7 @@
       },
       "zone-8": {
         "role": "neutral",
-        "displayName": "Zone 8 — Light Tracked Legend",
+        "displayName": "Zone 8 — Light Tracked Legend & Active Hints",
         "canonical": "#525252"
       },
       "zone-9": {
@@ -366,10 +366,10 @@
       "css": ".ds-sheet { background: #22252b; color: #c7ccd4; border-left: 3px solid #4d535d; padding: 12px 16px; font-family: ui-monospace, monospace; } .ds-sheet-hi { background: #252229; border-left-color: oklch(62% 0.21 350); } .ds-sheet-meta { display: flex; justify-content: space-between; font-size: 12px; color: #838a94; margin-bottom: 6px; } .ds-sheet-tag { color: oklch(62% 0.21 350); font-weight: 700; } .ds-sheet-title { color: #f0f2f5; font-weight: 700; font-size: 14px; margin-bottom: 6px; } .ds-sheet-body { margin: 0; max-width: 72ch; font-size: 13px; line-height: 1.5; }"
     },
     {
-      "name": "Docked Steer Input",
+      "name": "Docked Steer & Follow-Up Input",
       "kind": "input",
       "refersTo": "steer-dock",
-      "description": "Inline 3-row steering prompt docked above the action rail on elevated Z4 rows with a left FILTRATION bar and bottom Z5/Z2 hairline so operators steer without leaving the workspace.",
+      "description": "Inline 3-row steering (s) or follow-up (f -> a0) prompt docked above the action rail on elevated Z4 rows with explicit Z10 input ink, a left FILTRATION bar, and a bottom Z5/Z2 hairline.",
       "html": "<div class=\"ds-steer\"><div class=\"ds-steer-hdr\"><span>STEER → <b>#global</b></span><span class=\"ds-steer-hint\">[Tab] Target · [Enter] Post · [Esc] Close</span></div><input class=\"ds-steer-input\" type=\"text\" value=\"▸ Focus on power-of-two stride alignment for a2.2\" aria-label=\"Steer input\" /></div>",
       "css": ".ds-steer { background: #22252b; color: #f0f2f5; border-left: 3px solid oklch(62% 0.21 350); border-bottom: 1px solid #2a2d33; padding: 8px 14px; font-family: ui-monospace, monospace; } .ds-steer-hdr { display: flex; justify-content: space-between; font-size: 12px; color: #838a94; margin-bottom: 6px; } .ds-steer-hdr b { color: oklch(62% 0.21 350); } .ds-steer-input { width: 100%; background: #22252b; color: #f0f2f5; border: 1px solid #2a2d33; padding: 6px 8px; font-family: inherit; font-size: 13px; } .ds-steer-input:focus-visible { outline: 1px solid oklch(62% 0.21 350); border-color: oklch(62% 0.21 350); }"
     },
@@ -377,16 +377,32 @@
       "name": "Human Gate Overlay",
       "kind": "card",
       "refersTo": "human-gate-overlay",
-      "description": "Centered 0px Z4 review sheet framed by Z5 hairlines with Markdown summary, Critic verdict, sticky footer keeping [b] branch/patch promotion toggle visible at 90 cols + NO_COLOR (and on the footer divider in both scrolling and non-scrolling modes at 60 cols), and j/k/PageUp/PageDown/g/G/wheel scrolling.",
-      "html": "<div class=\"ds-gate\"><div class=\"ds-gate-hdr\"><span><span class=\"ds-pill\">FILTER · GATE</span> <b>a1.2 [agy]</b></span><span class=\"ds-filt\">p4 · +33.6%</span></div><div class=\"ds-gate-body\">Warp-aligned KV gather eliminates L2 bank conflicts.</div><div class=\"ds-gate-actions\"><span><b class=\"ds-filt\">a</b> Accept &amp; Promote</span><span><b class=\"ds-filt\">s</b> Steer</span><span><b class=\"ds-filt\">e</b> Expand</span><span><b class=\"ds-filt\">b</b> Mode:branch</span><span>[Esc] Back</span></div></div>",
+      "description": "Centered 0px Z4 review sheet framed by Z5 hairlines showing ROOT SYNTHESIS vs SUB-BRANCH scope (adapting cleanly at 54 cols so agent ID & harness stay visible), Markdown summary, Critic verdict, stop-agent consequence warning, sticky footer keeping [b] branch/patch toggle visible across 60/90/140 cols + NO_COLOR, and j/k/PageUp/PageDown/g/G/wheel scrolling.",
+      "html": "<div class=\"ds-gate\"><div class=\"ds-gate-hdr\"><span><span class=\"ds-pill\">FILTER · GATE</span> <b>ROOT SYNTHESIS · a0 [agy]</b></span><span class=\"ds-filt\">p4 · +33.6%</span></div><div class=\"ds-gate-body\">Warp-aligned KV gather eliminates L2 bank conflicts.</div><div class=\"ds-gate-actions\"><span><b class=\"ds-filt\">a</b> Accept &amp; Finish</span><span><b class=\"ds-filt\">s</b> Revise</span><span><b class=\"ds-filt\">e</b> Expand</span><span><b class=\"ds-filt\">b</b> Mode:branch</span><span>[Esc] Dismiss</span></div></div>",
       "css": ".ds-gate { background: #22252b; color: #c7ccd4; border: 1px solid #2a2d33; padding: 10px 14px; font-family: ui-monospace, monospace; font-size: 13px; } .ds-gate-hdr, .ds-gate-actions { display: flex; justify-content: space-between; gap: 12px; } .ds-gate-body { padding: 10px 0; border-top: 1px solid #2a2d33; border-bottom: 1px solid #2a2d33; margin: 8px 0; max-width: 72ch; }"
+    },
+    {
+      "name": "Harness-Style Stream View",
+      "kind": "card",
+      "refersTo": "finding-sheet",
+      "description": "Tab [4] Stream with pinned StreamHeaderStripComponent ([v] Compact/Verbose toggle), coalesced 72ch Markdown prose on Z3, paired Z4 tool cards (▸ running, ✓ done, ✕ error on GATE_BG) with Z8 [v] expand hints, and system turn dividers.",
+      "html": "<div class=\"ds-stream\"><div class=\"ds-stream-hdr\"><span>STREAM · <b>a0.1</b> [claude] · RUNNING</span><span><b class=\"ds-filt\">v</b> Compact</span></div><div class=\"ds-tool\"><span><b>✓ Bash</b> bun test</span><span>5 lines · 116 B</span></div></div>",
+      "css": ".ds-stream { background: #1b1d21; color: #c7ccd4; font-family: ui-monospace, monospace; font-size: 13px; } .ds-stream-hdr { display: flex; justify-content: space-between; background: #181a1d; padding: 6px 12px; color: #838a94; } .ds-tool { display: flex; justify-content: space-between; background: #22252b; border-left: 3px solid #4d535d; padding: 8px 12px; margin: 8px 12px; }"
+    },
+    {
+      "name": "Dedicated Result View",
+      "kind": "card",
+      "refersTo": "finding-sheet-highlighted",
+      "description": "Tab [5] Result (r) auto-focused on terminal runs, presenting the final Markdown answer sheet, Verification & Critic summary, Promotion/Diff/Report/Artifacts metadata, Key #findings digest, and pinned viewport-aware footer ([f] Follow up, [n] Launcher, [1-4]/[0-4], [q] Exit).",
+      "html": "<div class=\"ds-result\"><div class=\"ds-result-hdr\"><span><b>RESULT · COMPLETE</b> · a0 [agy]</span><span class=\"ds-filt\">+33.6% · 42m 18s</span></div><div class=\"ds-result-foot\"><span><b class=\"ds-filt\">f</b> Follow up a0 · <b class=\"ds-filt\">n</b> Launcher · [1-4] Tabs · [q] Exit</span></div></div>",
+      "css": ".ds-result { background: #1b1d21; color: #c7ccd4; font-family: ui-monospace, monospace; font-size: 13px; } .ds-result-hdr, .ds-result-foot { display: flex; justify-content: space-between; background: #181a1d; padding: 6px 12px; }"
     },
     {
       "name": "Action Rail Hotkeys",
       "kind": "button",
       "refersTo": "filtration-pill",
-      "description": "Keyboard verb chips in the bottom action rail (s, p, x, a, c): live verbs carry filtration magenta while disabled verbs recede to Zone 7; read-only inspect mode replaces mutation verbs with neutral navigation and q/Esc Back.",
-      "html": "<div class=\"ds-rail\"><button class=\"ds-hk ds-hk-on\" type=\"button\"><b>s</b> Steer</button><button class=\"ds-hk ds-hk-on\" type=\"button\"><b>p</b> Prune</button><button class=\"ds-hk ds-hk-off\" type=\"button\" disabled><b>x</b> Expand</button><button class=\"ds-hk ds-hk-on\" type=\"button\"><b>a</b> Gate</button></div>",
+      "description": "Keyboard verb chips in the bottom action rail (s, p, x, a, c, n during live runs; f, n, c on terminal runs): live verbs carry filtration magenta while disabled verbs recede to Zone 7; read-only inspect mode replaces mutation verbs with neutral navigation and q/Esc Back.",
+      "html": "<div class=\"ds-rail\"><button class=\"ds-hk ds-hk-on\" type=\"button\"><b>s</b> Steer</button><button class=\"ds-hk ds-hk-on\" type=\"button\"><b>p</b> Prune</button><button class=\"ds-hk ds-hk-off\" type=\"button\" disabled><b>x</b> Expand</button><button class=\"ds-hk ds-hk-on\" type=\"button\"><b>a</b> Gate</button><button class=\"ds-hk ds-hk-on\" type=\"button\"><b>n</b> Launcher</button></div>",
       "css": ".ds-rail { display: flex; gap: 14px; background: #181a1d; padding: 8px 14px; font-family: ui-monospace, monospace; } .ds-hk { background: transparent; border: none; color: #838a94; font-family: inherit; font-size: 12px; cursor: pointer; padding: 2px 4px; } .ds-hk-on b { color: oklch(62% 0.21 350); font-weight: 700; } .ds-hk-on:hover, .ds-hk-on:focus-visible { background: #2a2d33; color: #f0f2f5; outline: none; } .ds-hk-on:active { background: #22161d; } .ds-hk-off { color: #676d76; opacity: 0.65; cursor: not-allowed; } .ds-hk-off b { color: #676d76; font-weight: 400; }"
     }
   ],
@@ -408,7 +424,12 @@
       },
       {
         "name": "The Clear-Zone Prose Rule",
-        "body": "All readable prose in #findings, #dead-ends, channel threads, and overlays sits strictly on cleared neutral grounds (Z3 or Z4); density hatching (··, ░░, ▒▒, ▓▓, ╳╳) halts at the 2-cell left gutter, top slot gauge, and compact conflict badges—never behind text.",
+        "body": "All readable prose in #findings, #dead-ends, channel threads, stream Markdown, final results, and overlays sits strictly on cleared neutral grounds (Z3 or Z4); density hatching (··, ░░, ▒▒, ▓▓, ╳╳) halts at the 2-cell left gutter, top slot gauge, and compact conflict badges—never behind text.",
+        "section": "colors"
+      },
+      {
+        "name": "The Explicit Ink & Full-Bleed Ground Rule",
+        "body": "Interactive text surfaces (Editor, Input, SelectList) enforce explicit Z10/Z9 foreground ink via theme.paintLine(..., bgToken, fgToken), and short scrollable panes fill their viewport height with calibrated Z1/Z3/Z4 grounds so dark/light theme switching never leaks terminal-default voids or illegible text.",
         "section": "colors"
       },
       {

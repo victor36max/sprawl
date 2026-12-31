@@ -8,7 +8,7 @@ import {
   VStack,
   visibleWidth,
 } from '@earendil-works/pi-tui'
-import type { ExposureTheme } from './theme'
+import { type ExposureTheme, padLinesToMinRows } from './theme'
 import {
   buildTreeRows,
   type ExposureState,
@@ -18,6 +18,7 @@ import {
 
 export interface LineageTreeCallbacks {
   readonly onSelectAgent: (agentId: string) => void
+  readonly getMinRows?: () => number
 }
 
 export class LineageTreeHeaderComponent implements Component {
@@ -60,14 +61,22 @@ export class LineageTreeRowsComponent implements Component {
   private state: ExposureState
   private selectedAgentId: string | undefined
   private readonly theme: ExposureTheme
+  private readonly getMinRows: (() => number) | undefined
   private rows: readonly FlattenedTreeRow[]
   private cachedWidth: number | undefined
+  private cachedMinRows: number | undefined
   private cachedLines: readonly string[] | undefined
 
-  constructor(state: ExposureState, selectedAgentId: string | undefined, theme: ExposureTheme) {
+  constructor(
+    state: ExposureState,
+    selectedAgentId: string | undefined,
+    theme: ExposureTheme,
+    getMinRows?: () => number,
+  ) {
     this.state = state
     this.selectedAgentId = selectedAgentId
     this.theme = theme
+    this.getMinRows = getMinRows
     this.rows = buildTreeRows(state.agents)
   }
 
@@ -95,6 +104,7 @@ export class LineageTreeRowsComponent implements Component {
 
   invalidate(): void {
     this.cachedWidth = undefined
+    this.cachedMinRows = undefined
     this.cachedLines = undefined
   }
 
@@ -193,23 +203,34 @@ export class LineageTreeRowsComponent implements Component {
 
   render(width: number): readonly string[] {
     const safeWidth = Math.max(1, Math.floor(width))
-    if (this.cachedLines !== undefined && this.cachedWidth === safeWidth) {
+    const minRows = Math.max(0, Math.floor(this.getMinRows?.() ?? 0))
+    if (
+      this.cachedLines !== undefined &&
+      this.cachedWidth === safeWidth &&
+      this.cachedMinRows === minRows
+    ) {
       return this.cachedLines
     }
 
     if (this.rows.length === 0) {
-      const emptyLine = this.theme.paintLine(
-        `${this.theme.hatch('queued')} ${this.theme.style('Booting root cohort…', 'Z8')}`,
-        safeWidth,
-        'Z1',
-      )
+      const emptyLines = [
+        this.theme.paintLine(
+          `${this.theme.hatch('queued')} ${this.theme.style('Booting root cohort…', 'Z8')}`,
+          safeWidth,
+          'Z1',
+        ),
+      ]
+      padLinesToMinRows(emptyLines, minRows, safeWidth, this.theme, 'Z1')
       this.cachedWidth = safeWidth
-      this.cachedLines = [emptyLine]
+      this.cachedMinRows = minRows
+      this.cachedLines = emptyLines
       return this.cachedLines
     }
 
     const lines = this.rows.map((row) => this.renderRow(row, safeWidth))
+    padLinesToMinRows(lines, minRows, safeWidth, this.theme, 'Z1')
     this.cachedWidth = safeWidth
+    this.cachedMinRows = minRows
     this.cachedLines = lines
     return lines
   }
@@ -228,7 +249,7 @@ export class LineageTreePane {
     callbacks: LineageTreeCallbacks,
   ) {
     this.header = new LineageTreeHeaderComponent(theme)
-    this.list = new LineageTreeRowsComponent(state, selectedAgentId, theme)
+    this.list = new LineageTreeRowsComponent(state, selectedAgentId, theme, callbacks.getMinRows)
 
     const clickableList = new MouseRegion(
       this.list,
@@ -251,7 +272,7 @@ export class LineageTreePane {
       overscroll: 'chain',
       scrollbar: 'auto',
       scrollbarTrackStyle: (text: string) => theme.style(text, 'Z5'),
-      scrollbarThumbStyle: (text: string) => theme.style(text, 'Z7'),
+      scrollbarThumbStyle: (text: string) => theme.style(text, 'Z8'),
     })
 
     this.container = new VStack([

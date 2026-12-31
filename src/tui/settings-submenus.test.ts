@@ -10,6 +10,7 @@ import {
   createExposureSelectTheme,
   createExposureSettingsTheme,
   InlineValueEditorSubmenu,
+  normalizeSettingsListInput,
 } from './settings-submenus'
 import { createExposureTheme } from './theme'
 
@@ -68,6 +69,22 @@ describe('settings-submenus', () => {
     )
     expect(normalizedHint).toContain('[Enter/Space] Change · [Esc] Close')
     expect(normalizedHint).not.toContain('ctrl+c')
+
+    // Empty cancelHint omits redundant Esc legend to fit compact 46-col inner widths cleanly
+    const compactSettingsTheme = createExposureSettingsTheme(colorTheme, true, {
+      cancelHint: '',
+    })
+    const compactHint = stripTerminalSequences(
+      compactSettingsTheme.hint('  enter/space to change · escape/ctrl+c to cancel'),
+    )
+    expect(compactHint).toBe('  [j/k/↑↓] Move · [Enter/Space] Change')
+    expect(visibleWidth(compactHint)).toBeLessThanOrEqual(46)
+
+    // normalizeSettingsListInput maps j/k and Kitty Space cleanly while passing other keys through
+    expect(normalizeSettingsListInput('j')).toBe('\u001b[B')
+    expect(normalizeSettingsListInput('k')).toBe('\u001b[A')
+    expect(normalizeSettingsListInput('\u001b[32u')).toBe(' ')
+    expect(normalizeSettingsListInput('\r')).toBe('\r')
 
     let active = false
     const dynamicEditorTheme = createExposureEditorTheme(colorTheme, () => active)

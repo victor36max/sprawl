@@ -7,6 +7,7 @@ import {
   type MarkdownTheme,
   parseColor,
   rgbColor,
+  stripTerminalSequences,
   styleTextWithAnsi,
   type TerminalColorMode,
   type TextAttributes,
@@ -213,7 +214,7 @@ export interface ExposureTheme {
   readonly colors: Readonly<Record<ZoneToken, Color>>
   setAppearance(appearance: ExposureAppearance): boolean
   style(text: string, fgToken?: ZoneToken, bgToken?: ZoneToken, attrs?: TextAttributes): string
-  paintLine(content: string, width: number, bgToken?: ZoneToken): string
+  paintLine(content: string, width: number, bgToken?: ZoneToken, fgToken?: ZoneToken): string
   alignLeftRight(left: string, right: string, width: number, bgToken?: ZoneToken): string
   hatch(state: HatchState, accentFiltration?: boolean): string
   zoneSwatch(): string
@@ -221,6 +222,23 @@ export interface ExposureTheme {
   filtrationPill(label: string): string
   hotkey(key: string, enabled: boolean): string
   markdownTheme(bgToken?: ZoneToken): MarkdownTheme
+}
+
+export function padLinesToMinRows(
+  lines: string[],
+  minRows: number,
+  width: number,
+  theme: ExposureTheme,
+  bgToken: ZoneToken,
+): void {
+  while (lines.length < minRows) {
+    lines.push(theme.paintLine('', width, bgToken))
+  }
+}
+
+export function isExposureSelectedListRow(row: string, theme: ExposureTheme): boolean {
+  const plain = stripTerminalSequences(row)
+  return plain.startsWith('▎ ') || (theme.isNoColor && plain.startsWith('> '))
 }
 
 interface CachedPalette {
@@ -317,21 +335,35 @@ export function createExposureTheme(options: ExposureThemeOptions = {}): Exposur
     return styleTextWithAnsi(text, fgAnsi, bgAnsi, attrs)
   }
 
-  const paintLine = (content: string, width: number, bgToken?: ZoneToken): string => {
+  const paintLine = (
+    content: string,
+    width: number,
+    bgToken?: ZoneToken,
+    fgToken?: ZoneToken,
+  ): string => {
     const safeWidth = Math.max(1, Math.floor(width))
     const fitted = truncateToWidth(content, safeWidth, '…', true)
     if (isNoColor) {
       return stripNonApcSequences(fitted)
     }
-    if (!bgToken) {
+    const bgAnsi = bgToken ? activePalette.ansi[bgToken].bg : undefined
+    const fgAnsi = fgToken ? activePalette.ansi[fgToken].fg : undefined
+    if (!bgAnsi && !fgAnsi) {
       return fitted
     }
-    const bgAnsi = activePalette.ansi[bgToken].bg
-    if (!bgAnsi) {
-      return fitted
+    let restored = fitted
+    if (bgAnsi) {
+      restored = restored.replaceAll('\u001b[49m', `\u001b[49m${bgAnsi}`)
     }
-    const restored = fitted.replaceAll('\u001b[49m', `\u001b[49m${bgAnsi}`)
-    return `${bgAnsi}${restored}\u001b[49m`
+    if (fgAnsi) {
+      restored = restored.replaceAll('\u001b[39m', `\u001b[39m${fgAnsi}`)
+    }
+    const basePrefix = `${fgAnsi ?? ''}${bgAnsi ?? ''}`
+    if (restored.includes('\u001b[0m')) {
+      restored = restored.replaceAll('\u001b[0m', `\u001b[0m${basePrefix}`)
+    }
+    const baseSuffix = `${fgAnsi ? '\u001b[39m' : ''}${bgAnsi ? '\u001b[49m' : ''}`
+    return `${basePrefix}${restored}${baseSuffix}`
   }
 
   const alignLeftRight = (

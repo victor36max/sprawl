@@ -64,9 +64,17 @@ export {
 } from './headless'
 export { type HumanGateOverlayCallbacks, HumanGateOverlayComponent } from './human-gate-overlay'
 export { ResultFooterStripComponent, ResultInspectorView } from './result-view'
-export { buildStreamBlocks, StreamInspectorView, type StreamRenderBlock } from './stream-view'
 export {
+  buildStreamBlocks,
+  StreamHeaderStripComponent,
+  StreamInspectorView,
+  type StreamInspectorViewOptions,
+  type StreamRenderBlock,
+} from './stream-view'
+export {
+  ChannelHeaderStripComponent,
   ChannelInspectorView,
+  type ChannelInspectorViewOptions,
   DeadEndsInspectorView,
   FindingsInspectorView,
   InspectorPane,

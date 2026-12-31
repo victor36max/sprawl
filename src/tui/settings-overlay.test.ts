@@ -361,4 +361,109 @@ describe('SettingsOverlayComponent', () => {
     overlay.handleInput('\u0013')
     expect(savedThemes).toEqual(['light'])
   })
+
+  it('supports j/k navigation in Settings list, preserves j/k typing in submenus, and reports resolved appearance for auto theme', () => {
+    const theme = createExposureTheme({ color: 'truecolor', appearance: 'light' })
+    const overlay = new SettingsOverlayComponent(createState(), theme, {
+      initialTheme: 'dark',
+      onThemeChange: (next) => {
+        if (next === 'dark') {
+          theme.setAppearance('dark')
+        } else {
+          theme.setAppearance('light')
+        }
+      },
+      onSaveDefaults: () => '/tmp/.sprawl/config.json',
+      onClose: () => {},
+    })
+    overlay.focused = true
+
+    // Navigate down 5 rows using 'j' to Theme (index 5), then up/down with 'k'/'j'
+    for (let i = 0; i < 5; i += 1) {
+      overlay.handleInput('j')
+    }
+    overlay.handleInput('k')
+    overlay.handleInput('j')
+    // Cycle dark -> light -> auto
+    overlay.handleInput(' ')
+    expect(overlay.getThemeMode()).toBe('light')
+    expect(overlay.getStatusNotice()).toBe('Theme set to light.')
+    overlay.handleInput(' ')
+    expect(overlay.getThemeMode()).toBe('auto')
+    expect(overlay.getStatusNotice()).toBe('Theme set to auto (light).')
+
+    // Footer shows j/k hint on wide overlays and stays within width across 60/90/140
+    expect(stripTerminalSequences(overlay.render(90).join('\n'))).toContain('[j/k/↑↓] Move')
+    for (const width of [50, 60, 90, 140]) {
+      for (const line of overlay.render(width)) {
+        expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+      }
+    }
+
+    // Move back up to Max time (index 2) via 'k' x3, open submenu, and ensure 'j'/'k' type into input rather than navigating list
+    overlay.handleInput('k')
+    overlay.handleInput('k')
+    overlay.handleInput('k')
+    overlay.handleInput('\r')
+    overlay.handleInput('j')
+    expect(stripTerminalSequences(overlay.render(90).join('\n'))).toContain('j')
+  })
+
+  it('renders 50-col SettingsOverlayComponent (60-col terminal, maxHeight 24) without mid-token hint truncation in dark, light, and NO_COLOR', () => {
+    const modes = [
+      { color: 'truecolor' as const, appearance: 'dark' as const },
+      { color: 'truecolor' as const, appearance: 'light' as const },
+      { color: 'none' as const, appearance: 'dark' as const },
+    ]
+
+    for (const mode of modes) {
+      const theme = createExposureTheme(mode)
+      const overlay = new SettingsOverlayComponent(
+        createState(),
+        theme,
+        {
+          onSaveDefaults: () => '/tmp/.sprawl/config.json',
+          onClose: () => {},
+        },
+        () => 24,
+      )
+      overlay.focused = true
+
+      const lines = overlay.render(50)
+      expect(lines.length).toBeLessThanOrEqual(24)
+      const plainLines = lines.map(stripTerminalSequences)
+      const plainAll = plainLines.join('\n')
+
+      // SettingsList hint fits inside 46-col inner width with zero mid-token truncation (no "[E..." chop)
+      expect(plainAll).toContain('[j/k/↑↓] Move · [Enter/Space] Change')
+      expect(plainAll).not.toContain('...')
+      expect(plainAll).not.toContain('[E…')
+      // Sticky footer keeps Save Defaults and [Enter] Edit · [Esc] Close intact
+      const footerPlain = plainLines[plainLines.length - 2] ?? ''
+      expect(footerPlain).toContain('Save Defaults')
+      expect(footerPlain).toContain('[Enter] Edit · [Esc] Close')
+      expect(footerPlain).not.toContain('…')
+
+      for (const line of lines) {
+        expect(visibleWidth(line)).toBeLessThanOrEqual(50)
+        if (mode.color === 'none') {
+          expect(line).not.toContain('\u001b[')
+        }
+      }
+
+      // Opening an inline submenu at 50 cols / maxHeight 24 also stays free of mid-token truncation
+      overlay.handleInput('\r')
+      const subLines = overlay.render(50)
+      expect(subLines.length).toBeLessThanOrEqual(24)
+      const subPlain = subLines.map(stripTerminalSequences).join('\n')
+      expect(subPlain).toContain('[Tab/↑↓] Preset · [Enter] Apply · [Esc] Back')
+      expect(subPlain).not.toContain('...')
+      for (const line of subLines) {
+        expect(visibleWidth(line)).toBeLessThanOrEqual(50)
+        if (mode.color === 'none') {
+          expect(line).not.toContain('\u001b[')
+        }
+      }
+    }
+  })
 })

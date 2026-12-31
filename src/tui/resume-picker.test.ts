@@ -322,4 +322,39 @@ describe('ResumePickerPane', () => {
       expect(modeChanges).toEqual([true, false, true, false])
     }
   })
+
+  it('paints full-width Z5 selection highlight, explicit Z9 ink on unselected rows in Light theme, and fills viewport height via getMinRows', () => {
+    const theme = createExposureTheme({ color: 'truecolor', appearance: 'light' })
+    const z5 = colorToRgb(theme.colors.Z5)
+    const z9 = colorToRgb(theme.colors.Z9)
+    const z5Bg = `\u001b[48;2;${String(z5.r)};${String(z5.g)};${String(z5.b)}m`
+    const z9Fg = `\u001b[38;2;${String(z9.r)};${String(z9.g)};${String(z9.b)}m`
+
+    const picker = new ResumePickerPane(SAMPLE_RUNS, theme, {
+      onResume: () => {},
+      onInspect: () => {},
+      onStartNewRun: () => {},
+      getMinRows: () => 22,
+    })
+    picker.focused = true
+
+    const lines = picker.render(90)
+    expect(lines.length).toBeGreaterThanOrEqual(22)
+    for (const line of lines) {
+      expect(visibleWidth(line)).toBeLessThanOrEqual(90)
+      expect(line).toContain('\u001b[48;2;')
+    }
+
+    const selectedRow = lines.find((line) =>
+      stripTerminalSequences(line).includes('run-20261230-paused'),
+    )
+    const unselectedRow = lines.find((line) =>
+      stripTerminalSequences(line).includes('run-20261230-done'),
+    )
+    expect(selectedRow).toBeDefined()
+    expect(unselectedRow).toBeDefined()
+    expect(selectedRow?.startsWith(`\u001b[38;2;`)).toBe(true)
+    expect(selectedRow).toContain(z5Bg)
+    expect(unselectedRow).toContain(z9Fg)
+  })
 })
