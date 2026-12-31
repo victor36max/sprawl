@@ -602,4 +602,138 @@ describe('InspectorPane', () => {
     const narrowFooterPlain = stripTerminalSequences(narrowPane.resultFooter.render(60)[0] ?? '')
     expect(narrowFooterPlain).toContain('[0-4]')
   })
+
+  it('pins Stream live activity footer and renders inline Channel working row while running, hiding both when settled', () => {
+    let now = 5_000_000
+    const runningLead = {
+      id: 'a0',
+      parentId: null,
+      depth: 0,
+      hypothesis: 'Root lead',
+      harness: 'pi',
+      status: 'running' as const,
+      ageLabel: '18s',
+      scopedChannelId: 'ch-root',
+      scopedChannelName: '#root',
+      liveActivity: {
+        phase: 'tool' as const,
+        toolName: 'bash',
+        toolTarget: 'bun test',
+        phaseStartedAtMs: now - 11_000,
+        runningSinceMs: now - 18_000,
+      },
+    }
+    const longStream = Array.from({ length: 24 }, (_, idx) => ({
+      id: `st-live-${String(idx)}`,
+      agentId: 'a0',
+      timestamp: '10:05:00',
+      kind: 'output' as const,
+      eventKind: 'assistant_text' as const,
+      turnNumber: idx + 1,
+      text: `Live turn line ${String(idx + 1)}`,
+    }))
+    const followUpMessage = {
+      id: 42,
+      channelKind: 'scoped' as const,
+      channelId: 'ch-root',
+      agentId: null,
+      senderLabel: 'human',
+      badge: 'FOLLOW-UP',
+      body: 'Double check edge cases.',
+      createdAt: '2026-12-30T10:05:00.000Z',
+    }
+    const activeState = makeInspectorState({
+      status: 'running',
+      agents: [runningLead],
+      channelMessages: [followUpMessage],
+      streamEntries: longStream,
+    })
+
+    for (const opts of [
+      { color: 'truecolor' as const, appearance: 'dark' as const },
+      { color: 'truecolor' as const, appearance: 'light' as const },
+      { color: 'none' as const, appearance: 'dark' as const },
+    ]) {
+      const theme = createExposureTheme(opts)
+      const pane = new InspectorPane(
+        activeState,
+        runningLead,
+        'stream',
+        { channel: 0, findings: 0, deadEnds: 0, stream: 0 },
+        theme,
+        { onSelectPane: () => {}, nowMs: () => now },
+        'wide',
+      )
+
+      // 1. Pinned bottom activity footer in [4] Stream across 60/90/140 cols
+      for (const cols of [60, 90, 140]) {
+        const term = new VirtualTerminal({ columns: cols, rows: 14 })
+        const tui = new TuiAltScreen(term, false, undefined, { mouse: false })
+        tui.setLayoutRoot(pane.container)
+        tui.start()
+        tui.renderNow()
+        const screen = tui.getScreenLines()
+        for (const line of screen) {
+          expect(visibleWidth(line)).toBeLessThanOrEqual(cols)
+          if (opts.color === 'none') {
+            expect(line).not.toContain('\u001b[38;')
+            expect(line).not.toContain('\u001b[48;')
+          }
+        }
+        if (opts.color === 'none') {
+          expect(pane.streamActivityFooter.render(cols).join('\n')).not.toContain('\u001b[')
+        }
+        const plainLines = screen.map(stripTerminalSequences)
+        expect(plainLines[plainLines.length - 1]).toContain('▓ Running bash (bun test) · 11s')
+        tui.stop({ preserveScreen: true })
+      }
+
+      // 2. Inline working acknowledgment at bottom of [1] Channel right after FOLLOW-UP
+      pane.update(activeState, runningLead, 'channel', {
+        channel: 0,
+        findings: 0,
+        deadEnds: 0,
+        stream: 0,
+      })
+      for (const width of [60, 90, 140]) {
+        const channelLines = pane.channelView.render(width)
+        for (const line of channelLines) {
+          expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+          if (opts.color === 'none') {
+            expect(line).not.toContain('\u001b[')
+          }
+        }
+        const channelPlain = channelLines.map(stripTerminalSequences).join('\n')
+        expect(channelPlain).toContain('Double check edge cases.')
+        expect(channelPlain).toContain('▒ a0 [pi] working · 18s · [4] Stream to watch live')
+      }
+
+      // 3. Advancing clock updates elapsed seconds cleanly via refreshLiveActivity()
+      now += 2_000
+      expect(pane.refreshLiveActivity()).toBe(true)
+      expect(pane.channelView.render(90).map(stripTerminalSequences).join('\n')).toContain(
+        '▒ a0 [pi] working · 20s · [4] Stream to watch live',
+      )
+      now -= 2_000
+
+      // 4. Settling agent hides both Stream footer and Channel working row
+      const settledLead = { ...runningLead, status: 'completed' as const }
+      const settledState = makeInspectorState({
+        status: 'completed',
+        agents: [settledLead],
+        channelMessages: [followUpMessage],
+        streamEntries: longStream,
+      })
+      pane.update(settledState, settledLead, 'channel', {
+        channel: 0,
+        findings: 0,
+        deadEnds: 0,
+        stream: 0,
+      })
+      expect(pane.streamActivityFooter.isVisible()).toBe(false)
+      expect(pane.channelView.render(90).map(stripTerminalSequences).join('\n')).not.toContain(
+        'working ·',
+      )
+    }
+  })
 })

@@ -306,4 +306,46 @@ describe('LineageTreePane', () => {
       }
     }
   })
+
+  it('pulses running worker gutters across Exposure Cadence frames while freezing non-running rows and supporting static fallback', () => {
+    const state = makeTreeState()
+    const expectedGlyphs = ['░▒', '▒▓', '▓▒', '▒░'] as const
+
+    for (const opts of [
+      { color: 'truecolor' as const, appearance: 'dark' as const },
+      { color: 'truecolor' as const, appearance: 'light' as const },
+      { color: 'none' as const, appearance: 'dark' as const },
+    ]) {
+      const theme = createExposureTheme(opts)
+      const pane = new LineageTreePane(state, 'a1.1', theme, { onSelectAgent: () => {} })
+
+      for (let frame = 0; frame < expectedGlyphs.length; frame++) {
+        pane.setCadenceFrame(frame)
+        const rows = pane.list.render(60)
+        for (const row of rows) {
+          expect(visibleWidth(row)).toBeLessThanOrEqual(60)
+          if (opts.color === 'none') {
+            expect(row).not.toContain('\u001b[')
+          }
+        }
+        const plain = rows.map(stripTerminalSequences)
+        // a1 (sleeping) freezes on ░░
+        expect(plain[0]).toContain('░░')
+        // a1.1 (running) and a1.2 (running, leading) pulse on Exposure Cadence
+        expect(plain[1]).toContain(expectedGlyphs[frame]!)
+        expect(plain[2]).toContain(expectedGlyphs[frame]!)
+        // a1.3 (pruned), a2 (stalled), a3 (failed), a4 (queued) stay frozen
+        expect(plain[3]).toContain('╳╳')
+        expect(plain[4]).toContain('╳╳')
+        expect(plain[5]).toContain('╳╳')
+        expect(plain[6]).toContain('··')
+      }
+
+      // Clearing cadenceFrame falls back cleanly to static ▒▒ / ▓▓
+      pane.setCadenceFrame(undefined)
+      const staticPlain = pane.list.render(60).map(stripTerminalSequences)
+      expect(staticPlain[1]).toContain('▒▒')
+      expect(staticPlain[2]).toContain('▓▓')
+    }
+  })
 })

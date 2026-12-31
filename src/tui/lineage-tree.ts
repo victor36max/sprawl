@@ -8,6 +8,7 @@ import {
   VStack,
   visibleWidth,
 } from '@earendil-works/pi-tui'
+import { getExposureCadenceGlyph } from './exposure-cadence'
 import { type ExposureTheme, padLinesToMinRows } from './theme'
 import {
   buildTreeRows,
@@ -60,6 +61,7 @@ export class LineageTreeHeaderComponent implements Component {
 export class LineageTreeRowsComponent implements Component {
   private state: ExposureState
   private selectedAgentId: string | undefined
+  private cadenceFrame: number | undefined
   private readonly theme: ExposureTheme
   private readonly getMinRows: (() => number) | undefined
   private rows: readonly FlattenedTreeRow[]
@@ -92,6 +94,21 @@ export class LineageTreeRowsComponent implements Component {
       this.rows = buildTreeRows(state.agents)
     }
     this.invalidate()
+  }
+
+  setCadenceFrame(frame: number | undefined): boolean {
+    if (this.cadenceFrame === frame) {
+      return false
+    }
+    this.cadenceFrame = frame
+    const hasAnimatedRow = this.rows.some(
+      (row) => row.agent.status === 'running' && !this.isEffectivelyStalled(row.agent),
+    )
+    if (hasAnimatedRow) {
+      this.invalidate()
+      return true
+    }
+    return false
   }
 
   getRows(): readonly FlattenedTreeRow[] {
@@ -167,9 +184,14 @@ export class LineageTreeRowsComponent implements Component {
 
     const marker = isSelected ? theme.style('▎', 'FILTRATION', undefined, { bold: true }) : ' '
     const styledPrefix = prefix.length > 0 ? theme.style(prefix, 'Z6') : ''
+    const isPulsingRunning =
+      this.cadenceFrame !== undefined &&
+      agent.status === 'running' &&
+      !this.isEffectivelyStalled(agent)
     const hatch = theme.hatch(
       hatchState,
       isSelected && (hatchState === 'leading' || this.isEffectivelyStalled(agent)),
+      isPulsingRunning ? getExposureCadenceGlyph(this.cadenceFrame ?? 0) : undefined,
     )
     const rightGutter = this.formatRightGutter(row, compact)
     const paddedRight = compact ? rightGutter : `${rightGutter} `
@@ -282,6 +304,10 @@ export class LineageTreePane {
 
   setState(state: ExposureState, selectedAgentId: string | undefined): void {
     this.list.setState(state, selectedAgentId)
+  }
+
+  setCadenceFrame(frame: number | undefined): boolean {
+    return this.list.setCadenceFrame(frame)
   }
 
   scrollToAgent(agentId: string): void {

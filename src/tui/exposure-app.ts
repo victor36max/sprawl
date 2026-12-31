@@ -11,6 +11,12 @@ import {
   TuiAltScreen,
   VStack,
 } from '@earendil-works/pi-tui'
+import {
+  EXPOSURE_CADENCE_INTERVAL_MS,
+  ExposureCadenceScheduler,
+  hasRunningWorkers,
+  isReducedMotionRequested,
+} from './exposure-cadence'
 import { SettingsOverlayComponent } from './settings-overlay'
 import {
   createClickableTabBar,
@@ -66,6 +72,9 @@ export interface ExposureRecordTuiOptions {
   readonly logDirectory?: string
   readonly writeOutput?: (text: string) => void
   readonly deferShutdownSummary?: boolean
+  readonly reducedMotion?: boolean
+  readonly cadenceIntervalMs?: number
+  readonly nowMs?: () => number
 }
 
 const BASE_NARROW_PANE_ORDER: readonly NarrowPane[] = [
@@ -145,6 +154,8 @@ export class ExposureRecordTui {
   private readonly navTarget: NavigationFocusTarget
   private readonly layoutRoot: VStack
   private readonly themeController: TerminalThemeController
+  private readonly cadenceScheduler: ExposureCadenceScheduler
+  private readonly nowMs: () => number
 
   private settingsOverlayHandle: OverlayHandle | undefined
   private settingsOverlayComponent: SettingsOverlayComponent | undefined
@@ -169,6 +180,7 @@ export class ExposureRecordTui {
     })
     this.writeOutput = options.writeOutput ?? ((text: string) => this.terminal.write(text))
     this.deferShutdownSummary = options.deferShutdownSummary ?? false
+    this.nowMs = options.nowMs ?? (() => Date.now())
 
     const resultAvailable = hasResultTab(options.state)
     this.activeTab = options.initialTab ?? (resultAvailable ? 'result' : 'findings')
@@ -235,6 +247,7 @@ export class ExposureRecordTui {
           this.selectPane(pane)
         },
         getMinBodyRows: getBodyRows,
+        nowMs: this.nowMs,
       },
       'wide',
     )
@@ -250,6 +263,7 @@ export class ExposureRecordTui {
           this.selectPane(pane)
         },
         getMinBodyRows: getBodyRows,
+        nowMs: this.nowMs,
       },
       'narrow',
     )
@@ -441,6 +455,28 @@ export class ExposureRecordTui {
         this.handleThemeAppearanceChanged()
       },
     })
+
+    const reducedMotion =
+      options.reducedMotion ?? isReducedMotionRequested(options.themeOptions?.env)
+    this.cadenceScheduler = new ExposureCadenceScheduler({
+      intervalMs: options.cadenceIntervalMs ?? EXPOSURE_CADENCE_INTERVAL_MS,
+      reducedMotion,
+      shouldRun: () => this.started && !this.stopped && hasRunningWorkers(this.state),
+      onTick: (frame) => {
+        const treeChanged = this.treePane.setCadenceFrame(frame)
+        const splitChanged = this.splitInspector.refreshLiveActivity()
+        const narrowChanged = this.narrowInspector.refreshLiveActivity()
+        if (this.started && (treeChanged || splitChanged || narrowChanged)) {
+          this.tui.requestRender()
+        }
+      },
+      onStop: () => {
+        const changed = this.treePane.setCadenceFrame(undefined)
+        if (this.started && changed) {
+          this.tui.requestRender()
+        }
+      },
+    })
   }
 
   private resolveInitialSelection(state: ExposureState): string | undefined {
@@ -499,6 +535,18 @@ export class ExposureRecordTui {
 
   isStreamVerbose(): boolean {
     return this.streamVerbose
+  }
+
+  isCadenceTimerActive(): boolean {
+    return this.cadenceScheduler.isActive()
+  }
+
+  getCadenceFrame(): number | undefined {
+    return this.cadenceScheduler.getFrame()
+  }
+
+  isReducedMotion(): boolean {
+    return this.cadenceScheduler.isReducedMotion()
   }
 
   toggleStreamVerbose(): boolean {
@@ -574,6 +622,7 @@ export class ExposureRecordTui {
     this.terminal.setTitle(`sprawl · ${this.state.runId}`)
     this.tui.start()
     this.themeController.start()
+    this.reconcileCadence()
     this.tui.setFocus(this.navTarget)
     this.tui.renderNow()
   }
@@ -582,6 +631,7 @@ export class ExposureRecordTui {
     const summary = formatCompletionBanner(this.state)
     if (!this.stopped) {
       this.stopped = true
+      this.cadenceScheduler.stop()
       this.themeController.stop()
       this.closeSettingsOverlay()
       this.closeSteerDock()
@@ -675,6 +725,7 @@ export class ExposureRecordTui {
       }
     }
 
+    this.reconcileCadence()
     this.syncComponents()
     if (this.started) {
       this.tui.requestRender()
@@ -899,6 +950,11 @@ export class ExposureRecordTui {
     }
   }
 
+  private reconcileCadence(): void {
+    this.cadenceScheduler.reconcile()
+    this.treePane.setCadenceFrame(this.cadenceScheduler.getFrame())
+  }
+
   private syncComponents(): void {
     const selectedAgent = this.getSelectedAgent()
     const unread = this.getUnreadCounts()
@@ -907,6 +963,7 @@ export class ExposureRecordTui {
     this.urgencyBand.setState(this.state)
     this.divider.invalidate()
     this.treePane.setState(this.state, this.selectedAgentId)
+    this.treePane.setCadenceFrame(this.cadenceScheduler.getFrame())
     this.splitInspector.setStreamVerbose(this.streamVerbose)
     this.narrowInspector.setStreamVerbose(this.streamVerbose)
     this.splitInspector.update(this.state, selectedAgent, this.activeTab, unread)

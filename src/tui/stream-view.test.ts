@@ -4,7 +4,11 @@ import {
   normalizeToolCallStreamPayload,
   normalizeToolResultStreamPayload,
 } from '@/adapters/tool-summary'
-import { buildStreamBlocks, StreamInspectorView } from './stream-view'
+import {
+  buildStreamBlocks,
+  StreamActivityFooterComponent,
+  StreamInspectorView,
+} from './stream-view'
 import { createExposureTheme } from './theme'
 import type { AgentNodeView, ExposureState, StreamEntryView } from './types'
 
@@ -811,5 +815,91 @@ describe('tui/stream-view', () => {
     expect(plain).toContain('2 children: Warp alignment, FP8 quant')
     expect(plain).toContain('src/adapters/tool-summary.ts (+1 more)')
     expect(plain).not.toContain('{…} (+1 more)')
+  })
+
+  it('renders pinned StreamActivityFooterComponent for Thinking and Running tool phases across 60/90/140 cols, Dark/Light/NO_COLOR, and hides when idle', () => {
+    let now = 1_000_000
+    const thinkingAgent = makeAgent({
+      id: 'a0',
+      harness: 'pi',
+      status: 'running',
+      liveActivity: {
+        phase: 'thinking',
+        phaseStartedAtMs: now - 14_000,
+        runningSinceMs: now - 18_000,
+      },
+    })
+    const toolAgent = makeAgent({
+      id: 'a0',
+      harness: 'pi',
+      status: 'running',
+      liveActivity: {
+        phase: 'tool',
+        toolName: 'bash',
+        toolTarget: 'bun run test:coverage -- src/tui/exposure-app.test.ts',
+        phaseStartedAtMs: now - 11_000,
+        runningSinceMs: now - 30_000,
+      },
+    })
+
+    for (const opts of [
+      { color: 'truecolor' as const, appearance: 'dark' as const },
+      { color: 'truecolor' as const, appearance: 'light' as const },
+      { color: 'none' as const, appearance: 'dark' as const },
+    ]) {
+      const theme = createExposureTheme(opts)
+      const thinkingState = makeState([], { agents: [thinkingAgent] })
+      const footer = new StreamActivityFooterComponent(
+        thinkingState,
+        thinkingAgent,
+        theme,
+        () => now,
+      )
+      expect(footer.isVisible()).toBe(true)
+
+      for (const width of [60, 90, 140]) {
+        const lines = footer.render(width)
+        expect(lines).toHaveLength(1)
+        expect(visibleWidth(lines[0] ?? '')).toBeLessThanOrEqual(width)
+        if (opts.color === 'none') {
+          expect(lines[0]).not.toContain('\u001b[')
+        }
+        expect(stripTerminalSequences(lines[0] ?? '')).toContain('▒ Thinking… · 14s')
+      }
+
+      // Clock refresh within the same second keeps cache; advancing 1s invalidates and updates
+      expect(footer.refreshClock()).toBe(false)
+      now += 1_000
+      expect(footer.refreshClock()).toBe(true)
+      expect(stripTerminalSequences(footer.render(90)[0] ?? '')).toContain('▒ Thinking… · 15s')
+      now -= 1_000
+
+      // Tool phase shows concise target and keeps elapsed seconds visible even at 60 cols
+      const toolState = makeState([], { agents: [toolAgent] })
+      footer.setState(toolState, toolAgent)
+      for (const width of [60, 90, 140]) {
+        const lines = footer.render(width)
+        expect(lines).toHaveLength(1)
+        expect(visibleWidth(lines[0] ?? '')).toBeLessThanOrEqual(width)
+        const plain = stripTerminalSequences(lines[0] ?? '')
+        expect(plain).toContain('▓ Running bash (')
+        expect(plain).toContain('· 11s')
+      }
+
+      // Hides cleanly when agent settles, run pauses/completes, or in readOnly inspect mode
+      const sleepingAgent = makeAgent({ id: 'a0', status: 'sleeping' })
+      footer.setState(makeState([], { agents: [sleepingAgent] }), sleepingAgent)
+      expect(footer.isVisible()).toBe(false)
+      expect(footer.render(90)).toEqual([])
+
+      footer.setState(makeState([], { agents: [thinkingAgent], readOnly: true }), thinkingAgent)
+      expect(footer.isVisible()).toBe(false)
+
+      footer.setState(
+        makeState([], { agents: [thinkingAgent], status: 'paused_human' }),
+        thinkingAgent,
+      )
+      expect(footer.isVisible()).toBe(false)
+    }
   })
 })

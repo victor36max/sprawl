@@ -14,6 +14,12 @@ import {
   summarizeToolOutput,
   VERBOSE_TOOL_PREVIEW_LINES,
 } from '@/adapters/tool-summary'
+import {
+  formatLiveElapsedSeconds,
+  isLiveActiveRunState,
+  renderStreamActivityFooterLine,
+  resolveAgentLiveActivity,
+} from './exposure-cadence'
 import { type ExposureTheme, padLinesToMinRows, type ZoneToken } from './theme'
 import {
   type AgentNodeView,
@@ -997,5 +1003,99 @@ export class StreamInspectorView implements Component {
     this.cachedMinRows = minRows
     this.cachedLines = lines
     return lines
+  }
+}
+
+export class StreamActivityFooterComponent implements Component {
+  private state: ExposureState
+  private selectedAgent: AgentNodeView | undefined
+  private readonly theme: ExposureTheme
+  private readonly nowMs: () => number
+  private cachedWidth: number | undefined
+  private cachedKey: string | undefined
+  private cachedLines: readonly string[] | undefined
+
+  constructor(
+    state: ExposureState,
+    selectedAgent: AgentNodeView | undefined,
+    theme: ExposureTheme,
+    nowMs: () => number = () => Date.now(),
+  ) {
+    this.state = state
+    this.selectedAgent = selectedAgent
+    this.theme = theme
+    this.nowMs = nowMs
+  }
+
+  isVisible(): boolean {
+    if (!isLiveActiveRunState(this.state)) {
+      return false
+    }
+    return this.selectedAgent !== undefined && this.selectedAgent.status === 'running'
+  }
+
+  setState(state: ExposureState, selectedAgent: AgentNodeView | undefined): void {
+    if (this.state === state && this.selectedAgent === selectedAgent) {
+      return
+    }
+    this.state = state
+    this.selectedAgent = selectedAgent
+    this.invalidate()
+  }
+
+  private computeRenderKey(now: number): string | undefined {
+    if (!this.isVisible() || this.selectedAgent === undefined) {
+      return undefined
+    }
+    const activity = resolveAgentLiveActivity(this.selectedAgent, this.state.streamEntries, now)
+    const elapsed = formatLiveElapsedSeconds(activity.phaseElapsedMs)
+    return `${this.selectedAgent.id}:${activity.phase}:${activity.toolName ?? ''}:${activity.toolTarget ?? ''}:${elapsed}`
+  }
+
+  refreshClock(): boolean {
+    const nextKey = this.computeRenderKey(this.nowMs())
+    if (nextKey === this.cachedKey) {
+      return false
+    }
+    this.invalidate()
+    return true
+  }
+
+  invalidate(): void {
+    this.cachedWidth = undefined
+    this.cachedKey = undefined
+    this.cachedLines = undefined
+  }
+
+  render(width: number): readonly string[] {
+    if (!this.isVisible() || this.selectedAgent === undefined) {
+      this.cachedWidth = undefined
+      this.cachedKey = undefined
+      this.cachedLines = []
+      return this.cachedLines
+    }
+    const safeWidth = Math.max(1, Math.floor(width))
+    const now = this.nowMs()
+    const activity = resolveAgentLiveActivity(this.selectedAgent, this.state.streamEntries, now)
+    const elapsed = formatLiveElapsedSeconds(activity.phaseElapsedMs)
+    const key = `${this.selectedAgent.id}:${activity.phase}:${activity.toolName ?? ''}:${activity.toolTarget ?? ''}:${elapsed}`
+    if (
+      this.cachedLines !== undefined &&
+      this.cachedWidth === safeWidth &&
+      this.cachedKey === key
+    ) {
+      return this.cachedLines
+    }
+
+    this.cachedWidth = safeWidth
+    this.cachedKey = key
+    this.cachedLines = [
+      renderStreamActivityFooterLine({
+        activity,
+        width: safeWidth,
+        theme: this.theme,
+      }),
+    ]
+    return this.cachedLines
   }
 }
