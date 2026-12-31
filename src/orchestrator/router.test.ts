@@ -277,4 +277,124 @@ describe('MessageRouter', () => {
       expect(digest.message).toContain('Dead end: brute force OOMs')
     }
   })
+
+  it('excludes nonWake informational lifecycle notices from wake counts and unread digests while delivering real messages', () => {
+    const store = createTestStore()
+    const { run, channels } = store.createRun({
+      id: 'run-router-nonwake',
+      prompt: 'test nonWake notices',
+      mode: 'non-repo',
+      rootPath: '/tmp/test',
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 8,
+      maxConcurrent: 2,
+    })
+
+    const a0 = store.createAgent({
+      id: 'a0',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Lead',
+      angle: 'Coord',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'sleeping',
+      workspacePath: '/tmp/a0',
+      scopedChannelId: channels.rootScoped.id,
+    })
+    const a1 = store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      parentId: 'a0',
+      depth: 1,
+      hypothesis: 'Child',
+      angle: 'Sub',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'sleeping',
+      workspacePath: '/tmp/a1',
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    const wakes: WakeRequest[] = []
+    const router = new MessageRouter({
+      store,
+      runId: run.id,
+      onWakeAgent: (req) => wakes.push(req),
+    })
+
+    // Informational proposal/Critic lifecycle notices marked nonWake: true must not trigger pending work
+    // and routeMessagePosted must skip them without waking sleeping workers.
+    const proposalNotice = store.postChannelMessage({
+      runId: run.id,
+      channelId: channels.rootScoped.id,
+      senderAgentId: null,
+      senderLabel: 'a0 (agy)',
+      body: 'Submitted proposal prop-1 for Adversarial Critic review.',
+      metadata: { kind: 'proposal_submitted', nonWake: true, proposalId: 'prop-1' },
+    })
+    const criticNotice = store.postChannelMessage({
+      runId: run.id,
+      channelId: channels.rootScoped.id,
+      senderAgentId: null,
+      senderLabel: 'critic (pi)',
+      body: 'Critic requested revisions on prop-1.',
+      metadata: { kind: 'critic_rejected', nonWake: true, proposalId: 'prop-1' },
+    })
+    const globalNotice = store.postChannelMessage({
+      runId: run.id,
+      channelId: channels.global.id,
+      senderAgentId: null,
+      senderLabel: 'critic (pi)',
+      body: 'Informational global lifecycle notice.',
+      metadata: { kind: 'critic_approved', nonWake: true, proposalId: 'prop-1' },
+    })
+
+    expect(
+      router.routeMessagePosted({
+        channel: channels.rootScoped,
+        message: proposalNotice,
+        senderAgentId: null,
+      }),
+    ).toEqual([])
+    expect(
+      router.routeMessagePosted({
+        channel: channels.rootScoped,
+        message: criticNotice,
+        senderAgentId: null,
+      }),
+    ).toEqual([])
+    expect(
+      router.routeMessagePosted({
+        channel: channels.global,
+        message: globalNotice,
+        senderAgentId: null,
+      }),
+    ).toEqual([])
+    expect(wakes).toHaveLength(0)
+
+    expect(router.hasPendingWork(a0.id)).toBe(false)
+    expect(router.hasPendingWork(a1.id)).toBe(false)
+    expect(router.drainWakeDigest(a1.id)).toEqual({ action: 'sleep' })
+
+    // When a real direct prompt arrives for a0, watermarks advance past nonWake notices and
+    // nonWake notices are omitted from the unread digest so a0 is not spammed with duplicates
+    router.enqueueDirectPrompt(a0.id, 'Detailed Critic feedback for a0', {
+      reason: 'critic_rejected',
+      priority: 18,
+    })
+    expect(wakes).toHaveLength(1)
+    expect(router.hasPendingWork(a0.id)).toBe(true)
+
+    const digest = router.drainWakeDigest(a0.id)
+    expect(digest.action).toBe('send_turn')
+    if (digest.action === 'send_turn') {
+      expect(digest.directPrompts).toEqual(['Detailed Critic feedback for a0'])
+      expect(digest.unreadMessages).toEqual([])
+      expect(digest.message).toContain('Detailed Critic feedback for a0')
+      expect(digest.message).not.toContain('Submitted proposal prop-1')
+    }
+    expect(router.hasPendingWork(a0.id)).toBe(false)
+  })
 })

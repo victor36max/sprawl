@@ -8,10 +8,13 @@ import {
   buildWorkerSystemPrompt,
   detectRootHypothesisDomain,
   formatChildDeliverableForLeadPrompt,
+  formatCriticRejectedNotice,
+  formatFollowUpTurnPrompt,
   formatLeadFramingNudgePrompt,
   formatLeadSynthesisDeferredPrompt,
   formatParentChildCompletionAlert,
   formatParentStallAlert,
+  formatProposalSubmittedNotice,
   formatUnreadMessagesDigest,
   isLeadCoordinatorAgent,
   LEAD_COORDINATOR_AGENT_ID,
@@ -486,5 +489,109 @@ describe('orchestrator/prompts', () => {
     })
     expect(deferredNotice).toContain('deferred')
     expect(deferredNotice).toContain('`a2` (running)')
+  })
+
+  it('instructs a0 to post direct Q&A answers to #root and submit via propose_solution, and formats proposal/Critic channel notices', () => {
+    const followUpPrompt = formatFollowUpTurnPrompt({
+      run: SAMPLE_RUN,
+      message: 'why fail?',
+      maxBranch: 3,
+      remainingBudget: 4,
+      previousStatus: 'failed',
+      previousWinnerSummary: null,
+      findings: [],
+      deadEnds: [],
+      isFreshSynthesisLead: false,
+    })
+    expect(followUpPrompt).toContain('why fail?')
+    expect(followUpPrompt).toContain('Previous status: `failed`')
+    expect(followUpPrompt).toContain('post_message')
+    expect(followUpPrompt).toContain('#root')
+    expect(followUpPrompt).toContain('propose_solution')
+    expect(followUpPrompt).toContain('without re-solving unrelated parts')
+
+    const proposalNotice = formatProposalSubmittedNotice({
+      id: 'prop-123',
+      runId: SAMPLE_RUN.id,
+      agentId: 'a0',
+      summary: 'Explained root cause of prior run failure.',
+      artifacts: ['notes.md'],
+      verifierExitCode: null,
+      verifierScore: null,
+      verifierOutput: null,
+      criticAgentId: null,
+      criticVerdict: null,
+      criticFeedback: null,
+      humanDecision: null,
+      createdAt: SAMPLE_RUN.createdAt,
+      updatedAt: SAMPLE_RUN.updatedAt,
+    })
+    expect(proposalNotice).toContain('prop-123')
+    expect(proposalNotice).toContain('Adversarial Critic review')
+    expect(proposalNotice).toContain('Explained root cause of prior run failure.')
+    expect(proposalNotice).toContain('Artifacts: notes.md')
+
+    const rejectedNotice = formatCriticRejectedNotice(
+      {
+        id: 'prop-123',
+        runId: SAMPLE_RUN.id,
+        agentId: 'a0',
+        summary: 'Draft',
+        artifacts: [],
+        verifierExitCode: null,
+        verifierScore: null,
+        verifierOutput: null,
+        criticAgentId: 'critic-1',
+        criticVerdict: 'rejected',
+        criticFeedback: 'Missing concrete evidence',
+        humanDecision: null,
+        createdAt: SAMPLE_RUN.createdAt,
+        updatedAt: SAMPLE_RUN.updatedAt,
+      },
+      {
+        outcome: 'rejected',
+        verdict: 'rejected',
+        proposal: {
+          id: 'prop-123',
+          runId: SAMPLE_RUN.id,
+          agentId: 'a0',
+          summary: 'Draft',
+          artifacts: [],
+          verifierExitCode: null,
+          verifierScore: null,
+          verifierOutput: null,
+          criticAgentId: 'critic-1',
+          criticVerdict: 'rejected',
+          criticFeedback: 'Missing concrete evidence',
+          humanDecision: null,
+          createdAt: SAMPLE_RUN.createdAt,
+          updatedAt: SAMPLE_RUN.updatedAt,
+        },
+        criticAgent: { ...SAMPLE_AGENT, id: 'critic-1', role: 'critic' },
+        selectedProfile: { name: 'pi-default', harness: 'pi' },
+        diversified: true,
+        selectionReason: 'different_harness',
+        parsedVerdict: {
+          verdict: 'rejected',
+          critique: 'Explanation omitted the watchdog stall event.',
+          issues: ['Issue 1', 'Issue 2', 'Issue 3', 'Issue 4'],
+          strengths: [],
+          confidence: 0.85,
+        },
+        feedback: 'Explanation omitted the watchdog stall event.',
+        rawResponse: '{}',
+        advanceToHumanGate: false,
+        wakeProposer: true,
+        proposerFeedback: 'fix it',
+        error: null,
+        durationMs: 120,
+      },
+    )
+    expect(rejectedNotice).toContain('pi-default/pi')
+    expect(rejectedNotice).toContain('prop-123')
+    expect(rejectedNotice).toContain('Explanation omitted the watchdog stall event.')
+    expect(rejectedNotice).toContain('- Issue 1')
+    expect(rejectedNotice).toContain('- Issue 3')
+    expect(rejectedNotice).toContain('+1 more sent to `a0`')
   })
 })

@@ -14,6 +14,7 @@ import {
   type CliDriver,
   type HarnessKind,
 } from '@/adapters/driver'
+import { projectStoreChannels } from '@/cli/tui-projection'
 import type { ResolvedRunConfig } from '@/config/loader'
 import {
   createSwarmOrchestrator,
@@ -366,19 +367,19 @@ describe('orchestrator/follow-up stateful lifecycle', () => {
     expect(followUp1Start?.prompt).toContain('Wave 1 baseline measurement')
     expect(followUp1Start?.prompt).toContain('Wave 1 initial solution')
 
-    // Verify user follow-up message recorded on #global and #root
+    // Verify user follow-up message recorded ONCE on #root (not duplicated to #global)
     const globalChannel = store.getChannelByName('followup-lifecycle', '#global')!
     const rootChannel = store.getChannelByName('followup-lifecycle', '#root')!
     expect(
       store
         .listChannelMessages('followup-lifecycle', globalChannel.id)
         .some((m) => m.body === 'dig deeper into X' && m.senderLabel === 'human'),
-    ).toBe(true)
+    ).toBe(false)
     expect(
       store
         .listChannelMessages('followup-lifecycle', rootChannel.id)
-        .some((m) => m.body === 'dig deeper into X' && m.senderLabel === 'human'),
-    ).toBe(true)
+        .filter((m) => m.body === 'dig deeper into X' && m.senderLabel === 'human'),
+    ).toHaveLength(1)
 
     // Verify updated SPRAWL_REPORT.md and updated git promotion branch
     const report2 = readFileSync(res2.reportPath!, 'utf8')
@@ -881,5 +882,396 @@ describe('orchestrator/follow-up stateful lifecycle', () => {
     expect(afterWave3.maxConcurrent).toBe(3)
     expect(afterWave3.config['maxTimeMs']).toBe(200)
     expect(afterWave3.config['maxCost']).toBe(4.5)
+  })
+
+  it('scopes Adversarial Critic to active follow-up ("why fail?"), posts follow-up once in Channel, surfaces proposal/Critic feedback in Channel, and keeps multi-cohort a0 alive past 8 turns', async () => {
+    const workDir = makeTempDir('sprawl-followup-critic-scoping-')
+    const detection = await detectWorkspace(workDir)
+    const wm = createWorkspaceManager({ runId: 'followup-why-fail', detection })
+    await wm.init()
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    // Seed a failed open-ended run with a0 and two finished cohorts (simulating prior run failure)
+    const { run, channels } = store.createRun({
+      id: 'followup-why-fail',
+      prompt: 'Redesign all 22 3D models and render every preview PNG',
+      mode: 'non-repo',
+      workspaceMode: 'sandbox',
+      rootPath: workDir,
+      branchFactor: 3,
+      maxDepth: 2,
+      maxAgents: 10,
+      maxConcurrent: 3,
+      config: { leadFraming: true },
+    })
+    const a0Ws = await wm.createRootWorkspace('a0')
+    store.createAgent({
+      id: 'a0',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Frame problem and synthesize',
+      angle: 'Root lead',
+      profileName: 'agy-high',
+      harness: 'agy',
+      status: 'completed',
+      workspacePath: a0Ws.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+    store.updateRunStatus(run.id, 'failed')
+
+    const criticPrompts: Array<{ readonly system: string; readonly user: string }> = []
+    let criticAttempt = 0
+    let a0FollowUpPrompt = ''
+    let a0TurnIndex = 0
+
+    const driverScript = async (ctx: FakeAgentContext): Promise<void> => {
+      const { agentId, initialPrompt, systemPrompt } = ctx.options
+      if (agentId.startsWith('critic-')) {
+        criticAttempt += 1
+        criticPrompts.push({ system: systemPrompt, user: initialPrompt })
+        if (criticAttempt === 1) {
+          ctx.queue.push({
+            type: 'text',
+            text: JSON.stringify({
+              verdict: 'rejected',
+              critique: 'Include the exact stall reason from the previous run record.',
+              issues: ['Cite the watchdog turn_budget_exceeded reason explicitly'],
+              strengths: ['Directly addressed the follow-up question'],
+              confidence: 0.88,
+            }),
+          })
+        } else {
+          ctx.queue.push({
+            type: 'text',
+            text: JSON.stringify({
+              verdict: 'approved',
+              critique: 'Accurately explains why the prior run failed.',
+              issues: [],
+              strengths: ['Grounded in run record and answers the user follow-up directly'],
+              confidence: 0.96,
+            }),
+          })
+        }
+        ctx.queue.push({ type: 'turn_complete' })
+        return
+      }
+
+      if (agentId === 'a0') {
+        a0FollowUpPrompt = initialPrompt
+        a0TurnIndex += 1
+        await ctx.mcpCall('post_message', {
+          channel: 'scoped',
+          body: 'The prior run failed because a0 hit its depth-0 turn budget during cohort coordination.',
+        })
+        await ctx.mcpCall('propose_solution', {
+          summary: 'Prior run failed during cohort coordination.',
+        })
+        ctx.queue.push({ type: 'turn_complete' })
+      }
+    }
+
+    const onTurn = async (ctx: FakeAgentContext, message: string): Promise<void> => {
+      if (ctx.options.agentId === 'a0' && message.includes('REJECTED proposal')) {
+        a0TurnIndex += 1
+        await ctx.mcpCall('propose_solution', {
+          summary:
+            'Prior run failed because watchdog triggered turn_budget_exceeded on depth-0 lead a0.',
+        })
+      }
+      ctx.queue.push({ type: 'turn_complete' })
+    }
+
+    const orch = createSwarmOrchestrator({
+      store,
+      workspaceManager: wm,
+      drivers: new Map<HarnessKind, CliDriver>([
+        ['agy', createScriptedDriver('agy', driverScript, onTurn)],
+        ['pi', createScriptedDriver('pi', driverScript, onTurn)],
+      ]),
+      config: makeConfig({
+        leadFraming: true,
+        headless: true,
+      }),
+      runId: run.id,
+      resume: true,
+      watchdog: { intervalMs: 50 },
+    })
+    activeOrchestrators.push(orch)
+
+    const result = await orch.followUp('why fail?')
+    expect(result.outcome).toBe('accepted')
+    expect(result.run.status).toBe('completed')
+    expect(a0TurnIndex).toBe(2)
+
+    // 1. Follow-up prompt instructs a0 to post directly to #root AND submit propose_solution
+    expect(a0FollowUpPrompt).toContain('Previous status: `failed`')
+    expect(a0FollowUpPrompt).toContain('post_message')
+    expect(a0FollowUpPrompt).toContain('#root')
+    expect(a0FollowUpPrompt).toContain('propose_solution')
+
+    // 2. Critic received "why fail?" as Active Follow-Up Request (primary objective), NOT original prompt
+    expect(criticPrompts).toHaveLength(2)
+    for (const cp of criticPrompts) {
+      expect(cp.system).toContain('Active Follow-Up Request')
+      expect(cp.system).toContain('DO NOT reject')
+      expect(cp.user).toContain('## Active Follow-Up Request (Primary Objective)')
+      expect(cp.user).toContain('why fail?')
+      expect(cp.user).toContain('## Background Context: Original Run Prompt')
+      expect(cp.user).toContain('Redesign all 22 3D models')
+      expect(cp.user).toContain('Prior Run Status: failed')
+    }
+
+    // 3. Project [1] Channel via TUI projection:
+    //    - "why fail?" appears ONCE (not twice!)
+    //    - Proposal submission, Critic rejection (with top issue), and Critic approval are all visible
+    const workers = store.listAgents(run.id, { role: 'worker' })
+    const projected = projectStoreChannels({
+      store,
+      runId: run.id,
+      channels: store.getChannelsByRun(run.id),
+      workerById: new Map(workers.map((w) => [w.id, w])),
+      leadingAgentId: 'a0',
+      nowMs: Date.now(),
+    })
+
+    const followUpEntries = projected.channelMessages.filter(
+      (msg) => msg.senderLabel === 'human' && msg.body === 'why fail?',
+    )
+    expect(followUpEntries).toHaveLength(1)
+    expect(followUpEntries[0]?.badge).toBe('FOLLOW-UP')
+
+    expect(
+      projected.channelMessages.some(
+        (msg) => msg.badge === 'PROPOSAL' && msg.body.includes('Adversarial Critic review'),
+      ),
+    ).toBe(true)
+    expect(
+      projected.channelMessages.some(
+        (msg) =>
+          msg.badge === 'CRITIC REJECTED' &&
+          msg.body.includes('Cite the watchdog turn_budget_exceeded reason explicitly'),
+      ),
+    ).toBe(true)
+    expect(projected.channelMessages.some((msg) => msg.badge === 'CRITIC APPROVED')).toBe(true)
+  })
+
+  it('falls back to posting human follow-up to #global only when #root does not exist', async () => {
+    const workDir = makeTempDir('sprawl-followup-noroot-')
+    const detection = await detectWorkspace(workDir)
+    const wm = createWorkspaceManager({ runId: 'followup-noroot', detection })
+    await wm.init()
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    const { run, channels } = store.createRun({
+      id: 'followup-noroot',
+      prompt: 'Fallback channel check',
+      mode: 'non-repo',
+      workspaceMode: 'sandbox',
+      rootPath: workDir,
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 6,
+      maxConcurrent: 2,
+      verifyCmd: 'true',
+      verifyMode: 'pass-fail',
+    })
+    const a0Ws = await wm.createRootWorkspace('a0')
+    store.createAgent({
+      id: 'a0',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Lead',
+      angle: 'Coord',
+      profileName: 'agy-high',
+      harness: 'agy',
+      status: 'completed',
+      workspacePath: a0Ws.path,
+      scopedChannelId: null,
+    })
+    // Simulate a run DB without #root
+    store.db.prepare('DELETE FROM channels WHERE id = ?').run(channels.rootScoped.id)
+    store.updateRunStatus(run.id, 'completed')
+
+    const driver = createScriptedDriver('agy', async (ctx) => {
+      await ctx.mcpCall('propose_solution', { summary: 'Done via global fallback' })
+      ctx.queue.push({ type: 'turn_complete' })
+    })
+
+    const orch = createSwarmOrchestrator({
+      store,
+      workspaceManager: wm,
+      drivers: new Map<HarnessKind, CliDriver>([
+        ['agy', driver],
+        ['pi', driver],
+      ]),
+      config: makeConfig({ verify: 'true', verifyMode: 'pass-fail' }),
+      runId: run.id,
+      resume: true,
+      watchdog: { intervalMs: 50 },
+    })
+    activeOrchestrators.push(orch)
+
+    const res = await orch.followUp('summarize status')
+    expect(res.outcome).toBe('solved')
+
+    const globalMsgs = store
+      .listChannelMessages(run.id, channels.global.id)
+      .filter((m) => m.senderLabel === 'human' && m.body === 'summarize status')
+    expect(globalMsgs).toHaveLength(1)
+  })
+
+  it('keeps depth-0 lead a0 alive across multi-cohort spawning, child completions/prunes, and Critic rejection revision past tight turn budget', async () => {
+    const workDir = makeTempDir('sprawl-multicohort-a0-')
+    const detection = await detectWorkspace(workDir)
+    const wm = createWorkspaceManager({ runId: 'multicohort-a0-budget', detection })
+    await wm.init()
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    let a0Turns = 0
+    let criticCalls = 0
+    let spawnedCohort2 = false
+    let submittedFinalProposal = false
+    const stallEvents: Array<{ readonly agentId: string; readonly reason: string }> = []
+
+    const driverScript = async (ctx: FakeAgentContext): Promise<void> => {
+      const { agentId } = ctx.options
+      if (agentId.startsWith('critic-')) {
+        criticCalls += 1
+        if (criticCalls === 1) {
+          ctx.queue.push({
+            type: 'text',
+            text: JSON.stringify({
+              verdict: 'rejected',
+              critique: 'Need a second specialist cohort to verify edge cases before approval.',
+              issues: ['Verify thermal stress edge case via second cohort'],
+              strengths: ['Cohort 1 synthesis is clear'],
+              confidence: 0.85,
+            }),
+          })
+        } else {
+          ctx.queue.push({
+            type: 'text',
+            text: JSON.stringify({
+              verdict: 'approved',
+              critique: 'Both cohorts synthesized and verified cleanly.',
+              issues: [],
+              strengths: ['Comprehensive multi-cohort verification'],
+              confidence: 0.97,
+            }),
+          })
+        }
+        ctx.queue.push({ type: 'turn_complete' })
+        return
+      }
+
+      if (agentId === 'a0') {
+        a0Turns += 1
+        // Turn 1: spawn Cohort 1 (a1, a2)
+        await ctx.mcpCall('spawn_children', {
+          children: [
+            { hypothesis: 'Cohort 1 structural tolerance analysis', angle: 'Mechanical geometry' },
+            { hypothesis: 'Cohort 1 material fatigue testing', angle: 'Metallurgy stress profile' },
+          ],
+        })
+        ctx.queue.push({ type: 'turn_complete' })
+        return
+      }
+
+      if (agentId === 'a1' || agentId === 'a2') {
+        await ctx.mcpCall('post_message', {
+          channel: 'findings',
+          body: `Cohort 1 verified measurement from ${agentId}: tolerance 0.05mm`,
+        })
+        await ctx.mcpCall('complete_branch', { summary: `${agentId} delivered findings` })
+        ctx.queue.push({ type: 'turn_complete' })
+        return
+      }
+
+      if (agentId === 'a3' || agentId === 'a4') {
+        await ctx.mcpCall('post_message', {
+          channel: 'findings',
+          body: `Cohort 2 verified thermal edge-case from ${agentId}: safe up to 140C`,
+        })
+        await ctx.mcpCall('complete_branch', { summary: `${agentId} completed cohort 2` })
+        ctx.queue.push({ type: 'turn_complete' })
+        return
+      }
+
+      ctx.queue.push({ type: 'turn_complete' })
+    }
+
+    const onTurn = async (ctx: FakeAgentContext, message: string): Promise<void> => {
+      if (ctx.options.agentId === 'a0') {
+        a0Turns += 1
+        if (message.includes('REJECTED proposal') && !spawnedCohort2) {
+          spawnedCohort2 = true
+          await ctx.mcpCall('spawn_children', {
+            children: [
+              {
+                hypothesis: 'Cohort 2 thermal expansion validation',
+                angle: 'High-temperature boundary check',
+              },
+              {
+                hypothesis: 'Cohort 2 acoustic resonance sweep',
+                angle: 'Vibration damping measurement',
+              },
+            ],
+          })
+        } else if (!spawnedCohort2 && message.includes('All child branches')) {
+          await ctx.mcpCall('propose_solution', {
+            summary: 'Cohort 1 synthesis ready for Critic review',
+          })
+        } else if (
+          spawnedCohort2 &&
+          !submittedFinalProposal &&
+          message.includes('All child branches')
+        ) {
+          submittedFinalProposal = true
+          await ctx.mcpCall('propose_solution', {
+            summary: 'Final synthesis combining Cohort 1 and Cohort 2 thermal & acoustic checks',
+          })
+        }
+      }
+      ctx.queue.push({ type: 'turn_complete' })
+    }
+
+    const orch = createSwarmOrchestrator({
+      store,
+      workspaceManager: wm,
+      drivers: new Map<HarnessKind, CliDriver>([
+        ['agy', createScriptedDriver('agy', driverScript, onTurn)],
+        ['pi', createScriptedDriver('pi', driverScript, onTurn)],
+      ]),
+      config: makeConfig({
+        branchFactor: 2,
+        leadFraming: true,
+        maxDepth: 2,
+        maxAgents: 10,
+        maxConcurrent: 3,
+        headless: true,
+      }),
+      prompt: 'Multi-cohort synthesis with Critic feedback',
+      runId: 'multicohort-a0-budget',
+      // Tight turn budget (2): without coordinator/Critic turn refresh, a0 would die immediately!
+      watchdog: { intervalMs: 50, defaultTurnBudget: 2, leadFramingTurnBudget: 2 },
+      onEvent: (ev) => {
+        if (ev.type === 'watchdog_stall_detected') {
+          stallEvents.push({ agentId: ev.agentId, reason: ev.reason })
+        }
+      },
+    })
+    activeOrchestrators.push(orch)
+
+    const result = await orch.start()
+    expect(result.outcome).toBe('accepted')
+    expect(result.winnerAgent?.id).toBe('a0')
+    expect(a0Turns).toBeGreaterThanOrEqual(4)
+    expect(criticCalls).toBe(2)
+    expect(
+      stallEvents.some((ev) => ev.agentId === 'a0' && ev.reason === 'turn_budget_exceeded'),
+    ).toBe(false)
   })
 })

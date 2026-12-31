@@ -4,7 +4,9 @@ import type { ResolvedRunConfig } from '@/config/loader'
 import { collectChannelMessagesByName } from '@/orchestrator/finalizer'
 import {
   formatChildDeliverableForLeadPrompt,
+  formatCriticRejectedNotice,
   formatLeadSynthesisDeferredPrompt,
+  formatProposalSubmittedNotice,
   isOpenEndedLeadFramingActive,
   type ChildTrackStatusSummary,
 } from '@/orchestrator/prompts'
@@ -24,6 +26,7 @@ import {
   TERMINAL_AGENT_STATUSES,
   nowIso,
   type AgentRecord,
+  type ChannelRecord,
   type Clock,
   type MessageRecord,
   type ProposalRecord,
@@ -31,8 +34,9 @@ import {
   type SprawlStore,
 } from '@/store/index'
 import { runAdversarialCritic } from '@/verify/critic'
+import { resolveActiveFollowUpContext } from '@/verify/critic-prompt'
 import { runObjectiveVerifier } from '@/verify/objective'
-import type { CriticEvaluationResult } from '@/verify/types'
+import type { CriticEvaluationResult, CriticFollowUpContext } from '@/verify/types'
 import type { WorkspaceManager } from '@/workspace/manager'
 import type { RepoPromotionStrategy, WorkspaceDiffStats } from '@/workspace/types'
 
@@ -100,6 +104,7 @@ export class ProposalEvaluator {
   private pendingHumanGate: HumanGateState | null = null
   private openingHumanGate = false
   private resolvingHumanGate = false
+  private activeFollowUp: CriticFollowUpContext | null = null
 
   constructor(options: ProposalEvaluatorOptions) {
     this.runId = options.runId
@@ -134,6 +139,10 @@ export class ProposalEvaluator {
 
   markEvaluated(proposalId: string): void {
     this.evaluatedProposalIds.add(proposalId)
+  }
+
+  setActiveFollowUp(context: CriticFollowUpContext | null): void {
+    this.activeFollowUp = context
   }
 
   async waitForAll(): Promise<void> {
@@ -878,7 +887,7 @@ export class ProposalEvaluator {
       })
     }
 
-    this.watchdog.refreshParentWaitClock(lead.id)
+    this.watchdog.recordCoordinatorProgress(lead.id)
     const { trackStatuses, activeUnreportedChildren } = this.buildLeadChildTrackSummary(run, lead)
     const leadPrompt = formatChildDeliverableForLeadPrompt({
       child: proposer,
@@ -894,6 +903,71 @@ export class ProposalEvaluator {
       priority: 16,
     })
     this.callbacks.onScheduleWake(lead.id, 'child_proposal_deliverable', 16)
+  }
+
+  private resolveProposalNoticeChannel(
+    run: RunRecord,
+    proposer: AgentRecord | null,
+  ): ChannelRecord | null {
+    if (proposer !== null && proposer.scopedChannelId !== null) {
+      const scoped = this.store.getChannel(proposer.scopedChannelId)
+      if (scoped !== null) {
+        return scoped
+      }
+    }
+    return (
+      this.store.getChannelByName(run.id, DEFAULT_CHANNEL_NAMES.rootScoped) ??
+      this.store.getChannelByName(run.id, DEFAULT_CHANNEL_NAMES.global)
+    )
+  }
+
+  private postProposalLifecycleNotice(params: {
+    readonly run: RunRecord
+    readonly proposer: AgentRecord | null
+    readonly kind: 'proposal_submitted' | 'critic_rejected' | 'critic_approved' | 'critic_error'
+    readonly proposalId: string
+    readonly agentId: string
+    readonly senderLabel: string
+    readonly body: string
+    readonly criticAgentId?: string
+  }): void {
+    const channel = this.resolveProposalNoticeChannel(params.run, params.proposer)
+    if (channel === null) {
+      return
+    }
+    const existing = this.store.listChannelMessages(params.run.id, channel.id)
+    const alreadyPosted = existing.some(
+      (msg) =>
+        msg.metadata?.['kind'] === params.kind &&
+        msg.metadata?.['proposalId'] === params.proposalId &&
+        (params.criticAgentId === undefined ||
+          msg.metadata?.['criticAgentId'] === params.criticAgentId),
+    )
+    if (alreadyPosted) {
+      return
+    }
+    const posted = this.store.postChannelMessage({
+      runId: params.run.id,
+      channelId: channel.id,
+      senderAgentId: null,
+      senderLabel: params.senderLabel,
+      body: params.body,
+      metadata: {
+        kind: params.kind,
+        nonWake: true,
+        proposalId: params.proposalId,
+        agentId: params.agentId,
+        ...(params.criticAgentId !== undefined ? { criticAgentId: params.criticAgentId } : {}),
+      },
+    })
+    this.callbacks.emit({
+      type: 'message_posted',
+      runId: params.run.id,
+      timestamp: nowIso(this.clock),
+      message: posted,
+      channelKind: channel.kind,
+      channelName: channel.name,
+    })
   }
 
   private async evaluateOpenEndedProposal(run: RunRecord, proposal: ProposalRecord): Promise<void> {
@@ -937,6 +1011,18 @@ export class ProposalEvaluator {
       }
     }
 
+    this.postProposalLifecycleNotice({
+      run,
+      proposer,
+      kind: 'proposal_submitted',
+      proposalId: proposal.id,
+      agentId: proposal.agentId,
+      senderLabel:
+        proposer !== null ? `${proposer.id} (${proposer.profileName})` : proposal.agentId,
+      body: formatProposalSubmittedNotice(proposal),
+    })
+
+    const activeFollowUp = this.activeFollowUp ?? resolveActiveFollowUpContext(this.store, run)
     const deprioritized = this.profileHealth?.getUnhealthyProfiles()
     const result = await runAdversarialCritic({
       store: this.store,
@@ -951,6 +1037,7 @@ export class ProposalEvaluator {
       ...(deprioritized !== undefined && deprioritized.size > 0
         ? { deprioritizedProfiles: deprioritized }
         : {}),
+      ...(activeFollowUp !== null ? { followUp: activeFollowUp } : {}),
       runDir: this.workspaceManager.directories.runDir,
       sharedDir: this.workspaceManager.directories.sharedDir,
       mcpEndpointUrl: '',
@@ -980,6 +1067,17 @@ export class ProposalEvaluator {
     })
 
     if (result.advanceToHumanGate) {
+      const criticLabel = `${result.selectedProfile.name}/${result.selectedProfile.harness}`
+      this.postProposalLifecycleNotice({
+        run,
+        proposer,
+        kind: 'critic_approved',
+        proposalId: proposal.id,
+        agentId: proposal.agentId,
+        criticAgentId: result.criticAgent.id,
+        senderLabel: `critic (${result.selectedProfile.name})`,
+        body: `Adversarial Critic (\`${criticLabel}\`) approved \`${proposal.id}\`${this.autoApproveHumanGate ? ' (auto-accepted).' : ' — ready for review.'}`,
+      })
       if (this.autoApproveHumanGate) {
         await this.autoAcceptApprovedProposal(result.proposal)
       } else {
@@ -989,7 +1087,17 @@ export class ProposalEvaluator {
     }
 
     if (result.wakeProposer && result.proposerFeedback !== null) {
-      this.watchdog.refreshWaitClock(proposal.agentId)
+      this.postProposalLifecycleNotice({
+        run,
+        proposer,
+        kind: 'critic_rejected',
+        proposalId: proposal.id,
+        agentId: proposal.agentId,
+        criticAgentId: result.criticAgent.id,
+        senderLabel: `critic (${result.selectedProfile.name})`,
+        body: formatCriticRejectedNotice(proposal, result),
+      })
+      this.watchdog.recordCriticRevisionCycle(proposal.agentId)
       this.router.enqueueDirectPrompt(proposal.agentId, result.proposerFeedback, {
         reason: 'critic_rejected',
         priority: 18,
@@ -1001,6 +1109,16 @@ export class ProposalEvaluator {
     if (result.outcome === 'error' || result.outcome === 'timed_out') {
       this.watchdog.refreshWaitClock(proposal.agentId)
       const cleanReason = summarizeErrorMessage(result.error ?? result.outcome)
+      this.postProposalLifecycleNotice({
+        run,
+        proposer,
+        kind: 'critic_error',
+        proposalId: proposal.id,
+        agentId: proposal.agentId,
+        criticAgentId: result.criticAgent.id,
+        senderLabel: `critic (${result.selectedProfile.name})`,
+        body: `Adversarial Critic could not finish evaluating \`${proposal.id}\` (${cleanReason}); returning to \`${proposal.agentId}\`.`,
+      })
       this.router.enqueueDirectPrompt(
         proposal.agentId,
         `Adversarial Critic could not finish evaluating proposal ${proposal.id} (${cleanReason}). You may continue refining or re-submit \`propose_solution\`.`,

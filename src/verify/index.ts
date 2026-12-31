@@ -26,6 +26,7 @@ export {
   VerifyError,
   type CriticEvaluationResult,
   type CriticFailoverAttempt,
+  type CriticFollowUpContext,
   type CriticProfileSelection,
   type CriticProfileSelectionReason,
   type CriticVerdictOutcome,
@@ -69,6 +70,8 @@ export {
   formatCriticFeedback,
   formatProposerCritiqueWakeMessage,
   parseCriticVerdict,
+  resolveActiveFollowUpContext,
+  type BuildCriticSystemPromptOptions,
   type CollectWorkspaceEvidenceOptions,
   type CriticPromptContext,
 } from '@/verify/critic-prompt'

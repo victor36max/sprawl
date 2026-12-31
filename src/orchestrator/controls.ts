@@ -228,7 +228,7 @@ export function notifyParentOfAgentFailure(params: {
   }
   const parent = store.getAgent(agent.parentId)
   if (parent !== null && !TERMINAL_AGENT_STATUSES.has(parent.status)) {
-    watchdog?.refreshParentWaitClock(parent.id)
+    watchdog?.recordCoordinatorProgress(parent.id)
     router.enqueueDirectPrompt(
       parent.id,
       formatParentChildCompletionAlert({ child: agent, status: 'failed', detail }),
@@ -720,7 +720,7 @@ export async function pruneBranchManually(params: {
   if (target.parentId !== null) {
     const parent = store.getAgent(target.parentId)
     if (parent !== null && !TERMINAL_AGENT_STATUSES.has(parent.status)) {
-      watchdog?.refreshParentWaitClock(parent.id)
+      watchdog?.recordCoordinatorProgress(parent.id)
       router.enqueueDirectPrompt(
         parent.id,
         formatParentChildCompletionAlert({
@@ -1025,7 +1025,7 @@ export async function evaluateSwarmQuiescence(params: {
         scheduleWake,
       })
     ) {
-      watchdog.refreshParentWaitClock(agent.id)
+      watchdog.recordCoordinatorProgress(agent.id)
       wokeAny = true
     }
   }

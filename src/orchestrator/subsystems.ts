@@ -241,7 +241,7 @@ export function createOrchestratorSubsystems(
             payload['targetAgentId'] === event.targetAgentId && payload['reason'] === event.reason,
         )
         if (event.parentAgentId !== null) {
-          watchdog.refreshParentWaitClock(event.parentAgentId)
+          watchdog.recordCoordinatorProgress(event.parentAgentId)
         }
         params.emit({
           type: 'branch_pruned',
