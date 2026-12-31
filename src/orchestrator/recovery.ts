@@ -1,6 +1,5 @@
 import { formatErrorMessage } from '@/adapters/driver'
 import type { ResolvedRunConfig } from '@/config/loader'
-import { createPoolDistributor } from '@/config/pool'
 import {
   notifyParentOfSolutionProposal,
   recordMessageWatchdogProgress,
@@ -9,18 +8,18 @@ import type { ProposalEvaluator } from '@/orchestrator/evaluator'
 import { collectChannelMessagesByName } from '@/orchestrator/finalizer'
 import type { ProfileHealthTracker } from '@/orchestrator/profile-health'
 import {
-  buildRootCohortSpecs,
   LEAD_COORDINATOR_AGENT_ID,
   LEAD_COORDINATOR_ANGLE,
   LEAD_COORDINATOR_HYPOTHESIS,
 } from '@/orchestrator/prompts'
 import { wakeParentIfAllChildrenTerminal, type MessageRouter } from '@/orchestrator/router'
+import { OrchestratorError, type OrchestratorEvent } from '@/orchestrator/types'
 import {
-  OrchestratorError,
-  type OrchestratorEvent,
-  type RootHypothesisSpec,
-} from '@/orchestrator/types'
-import { isObjectiveWinningProposal, type SwarmWatchdog } from '@/orchestrator/watchdog'
+  collectExcludedProposalIds,
+  isProposalClosedForRun,
+  isUnacceptedLegacyNumericWinner,
+  type SwarmWatchdog,
+} from '@/orchestrator/watchdog'
 import {
   DEFAULT_CHANNEL_NAMES,
   TERMINAL_AGENT_STATUSES,
@@ -72,16 +71,10 @@ export function initializeNewRunRecord(params: {
     maxDepth: params.config.maxDepth,
     maxAgents: params.config.maxAgents,
     maxConcurrent: params.config.maxConcurrent,
-    verifyCmd: params.config.verify ?? null,
-    verifyMode: params.config.verify !== undefined ? params.config.verifyMode : null,
-    verifyDirection:
-      params.config.verify !== undefined && params.config.verifyMode === 'numeric'
-        ? params.config.direction
-        : null,
-    targetScore:
-      params.config.verify !== undefined && params.config.verifyMode === 'numeric'
-        ? (params.config.targetScore ?? null)
-        : null,
+    verifyCmd: null,
+    verifyMode: null,
+    verifyDirection: null,
+    targetScore: null,
     config: { ...params.config },
   })
   return created.run
@@ -115,16 +108,6 @@ export function initializeResumedRunRecord(params: {
       maxDepth: params.config.maxDepth,
       maxAgents: params.config.maxAgents,
       maxConcurrent: params.config.maxConcurrent,
-      verifyCmd: params.config.verify ?? null,
-      verifyMode: params.config.verify !== undefined ? params.config.verifyMode : null,
-      verifyDirection:
-        params.config.verify !== undefined && params.config.verifyMode === 'numeric'
-          ? params.config.direction
-          : null,
-      targetScore:
-        params.config.verify !== undefined && params.config.verifyMode === 'numeric'
-          ? (params.config.targetScore ?? null)
-          : null,
       config: {
         ...params.config,
         ...(Object.hasOwn(existing.config, 'activeFollowUp')
@@ -149,8 +132,8 @@ export function initializeResumedRunRecord(params: {
 
   params.store.resetOrphanedRunningAgents(existing.id, { recordEvent: true })
 
-  // Orphaned critic rows are never rescheduled as workers; mark any non-terminal critic
-  // terminal so fresh Critic evaluations can re-run pending proposals cleanly.
+  // Historical critic rows from pre-lead-first databases are never rescheduled as workers;
+  // mark any non-terminal legacy critic row cancelled so resume state stays clean.
   const criticAgents = params.store.listAgents(existing.id, { role: 'critic' })
   for (const critic of criticAgents) {
     if (!TERMINAL_AGENT_STATUSES.has(critic.status)) {
@@ -201,13 +184,9 @@ export function initializeRunForStart(params: {
 }
 
 /**
- * Bootstraps the initial root agent(s), provisions isolated root workspaces, persists
- * them in SQLite, and schedules them for launch:
- * - Default (`leadFraming: true` when `maxDepth >= 1`, `maxAgents >= 2`, and no custom
- *   `rootHypotheses` override): spawns lightweight root framing coordinator `a0` (depth 0)
- *   on `#root` using the first healthy profile in the pool.
- * - Direct cold-start (`--no-lead` / `leadFraming: false` or fallback): spawns
- *   `min(maxBranch, maxAgents)` root workers (`a1..aN`, depth 0).
+ * Bootstraps the mandatory root lead orchestrator `a0` (depth 0) on `#root` using the first
+ * healthy profile in the pool, provisions its root workspace, persists it in SQLite, and
+ * schedules it for launch.
  */
 export async function bootstrapRootCohort(params: {
   readonly store: SprawlStore
@@ -215,7 +194,6 @@ export async function bootstrapRootCohort(params: {
   readonly config: ResolvedRunConfig
   readonly run: RunRecord
   readonly profileHealth?: ProfileHealthTracker
-  readonly rootHypotheses?: readonly RootHypothesisSpec[]
   readonly clock?: Clock
   readonly emit: (event: OrchestratorEvent) => void
   readonly scheduleLaunch: (agentId: string, resumed: boolean) => void
@@ -223,142 +201,63 @@ export async function bootstrapRootCohort(params: {
   const { store, workspaceManager, config, run, profileHealth, clock, emit, scheduleLaunch } =
     params
   const rootChannel = store.getChannelByName(run.id, DEFAULT_CHANNEL_NAMES.rootScoped)
-  const hasCustomRootSpecs = params.rootHypotheses !== undefined && params.rootHypotheses.length > 0
-  const useLeadFraming =
-    config.leadFraming && run.maxDepth >= 1 && run.maxAgents >= 2 && !hasCustomRootSpecs
 
-  if (useLeadFraming) {
-    const healthyProfile =
-      config.pool.profiles.find(
-        (candidate) => profileHealth?.isUnhealthy(candidate.name) !== true,
-      ) ?? config.pool.profiles[0]
-    if (healthyProfile === undefined) {
-      throw new OrchestratorError(
-        'INVALID_CONFIG',
-        'Cannot bootstrap root coordinator a0: harness pool is empty',
-      )
-    }
-
-    const workspace = await workspaceManager.createRootWorkspace(LEAD_COORDINATOR_AGENT_ID)
-    const created = store.createAgent({
-      id: LEAD_COORDINATOR_AGENT_ID,
-      runId: run.id,
-      parentId: null,
-      depth: 0,
-      role: 'worker',
-      hypothesis: LEAD_COORDINATOR_HYPOTHESIS,
-      angle: LEAD_COORDINATOR_ANGLE,
-      profileName: healthyProfile.name,
-      harness: healthyProfile.harness,
-      model: healthyProfile.model ?? null,
-      status: 'queued',
-      workspacePath: workspace.path,
-      scopedChannelId: rootChannel?.id ?? null,
-    })
-
-    store.appendEvent({
-      runId: run.id,
-      agentId: created.id,
-      kind: 'agent_spawned',
-      payload: {
-        parentId: null,
-        depth: 0,
-        leadCoordinator: true,
-        profileName: created.profileName,
-        harness: created.harness,
-        hypothesis: created.hypothesis,
-        angle: created.angle,
-      },
-    })
-
-    emit({
-      type: 'agent_spawned',
-      runId: run.id,
-      timestamp: nowIso(clock),
-      agent: created,
-    })
-
-    scheduleLaunch(created.id, false)
-    return
+  const healthyProfile =
+    config.pool.profiles.find((candidate) => profileHealth?.isUnhealthy(candidate.name) !== true) ??
+    config.pool.profiles[0]
+  if (healthyProfile === undefined) {
+    throw new OrchestratorError(
+      'INVALID_CONFIG',
+      'Cannot bootstrap root lead orchestrator a0: harness pool is empty',
+    )
   }
 
-  const rootCount = Math.max(1, Math.min(run.branchFactor, run.maxAgents))
-  const rawSpecs = buildRootCohortSpecs(
-    run.prompt,
-    rootCount,
-    config.pool.profiles,
-    params.rootHypotheses,
-    {
-      mode: run.mode,
-      verifyCmd: run.verifyCmd,
+  const workspace = await workspaceManager.createRootWorkspace(LEAD_COORDINATOR_AGENT_ID)
+  const created = store.createAgent({
+    id: LEAD_COORDINATOR_AGENT_ID,
+    runId: run.id,
+    parentId: null,
+    depth: 0,
+    role: 'worker',
+    hypothesis: LEAD_COORDINATOR_HYPOTHESIS,
+    angle: LEAD_COORDINATOR_ANGLE,
+    profileName: healthyProfile.name,
+    harness: healthyProfile.harness,
+    model: healthyProfile.model ?? null,
+    status: 'queued',
+    workspacePath: workspace.path,
+    scopedChannelId: rootChannel?.id ?? null,
+  })
+
+  store.appendEvent({
+    runId: run.id,
+    agentId: created.id,
+    kind: 'agent_spawned',
+    payload: {
+      parentId: null,
+      depth: 0,
+      leadCoordinator: true,
+      profileName: created.profileName,
+      harness: created.harness,
+      hypothesis: created.hypothesis,
+      angle: created.angle,
     },
-  )
-  const specs = rawSpecs.slice(0, run.maxAgents)
+  })
 
-  const distributor = createPoolDistributor(config.pool)
-  const profiles = distributor.allocate(
-    specs.map((spec) => (spec.profile !== undefined ? { requestedProfile: spec.profile } : {})),
-  )
+  emit({
+    type: 'agent_spawned',
+    runId: run.id,
+    timestamp: nowIso(clock),
+    agent: created,
+  })
 
-  const createdIds: string[] = []
-  for (let i = 0; i < specs.length; i += 1) {
-    const spec = specs[i]
-    const profile = profiles[i]
-    if (spec === undefined || profile === undefined) {
-      continue
-    }
-    const agentId = `a${String(i + 1)}`
-    const workspace = await workspaceManager.createRootWorkspace(agentId)
-
-    const created = store.createAgent({
-      id: agentId,
-      runId: run.id,
-      parentId: null,
-      depth: 0,
-      role: 'worker',
-      hypothesis: spec.hypothesis,
-      angle: spec.angle,
-      profileName: profile.name,
-      harness: profile.harness,
-      model: profile.model ?? null,
-      status: 'queued',
-      workspacePath: workspace.path,
-      scopedChannelId: rootChannel?.id ?? null,
-    })
-
-    store.appendEvent({
-      runId: run.id,
-      agentId: created.id,
-      kind: 'agent_spawned',
-      payload: {
-        parentId: null,
-        depth: 0,
-        profileName: created.profileName,
-        harness: created.harness,
-        hypothesis: created.hypothesis,
-        angle: created.angle,
-      },
-    })
-
-    emit({
-      type: 'agent_spawned',
-      runId: run.id,
-      timestamp: nowIso(clock),
-      agent: created,
-    })
-
-    createdIds.push(created.id)
-  }
-
-  for (const agentId of createdIds) {
-    scheduleLaunch(agentId, false)
-  }
+  scheduleLaunch(created.id, false)
 }
 
 /**
  * Recovers an existing persisted run on `sprawl resume <run-id>`:
  * - Reconnects existing worktrees/sandboxes (or recreates missing ones for queued agents).
- * - Rehydrates any pending Human Gate or un-evaluated proposals.
+ * - Normalizes any legacy `paused_human` status back to `running` and evaluates pending proposals.
  * - Re-queues orphaned `running` (now `queued`) workers and wakes sleeping workers with unread work.
  */
 export async function recoverResumedRunState(params: {
@@ -368,9 +267,8 @@ export async function recoverResumedRunState(params: {
   readonly run: RunRecord
   readonly router: MessageRouter
   readonly evaluator: ProposalEvaluator
+  readonly watchdog?: SwarmWatchdog
   readonly profileHealth?: ProfileHealthTracker
-  readonly autoApproveHumanGate: boolean
-  readonly rootHypotheses?: readonly RootHypothesisSpec[]
   readonly clock?: Clock
   readonly emit: (event: OrchestratorEvent) => void
   readonly scheduleLaunch: (agentId: string, resumed: boolean) => void
@@ -383,8 +281,8 @@ export async function recoverResumedRunState(params: {
     run,
     router,
     evaluator,
+    watchdog,
     profileHealth,
-    autoApproveHumanGate,
     clock,
     emit,
     scheduleLaunch,
@@ -402,7 +300,6 @@ export async function recoverResumedRunState(params: {
       config,
       run,
       ...(profileHealth !== undefined ? { profileHealth } : {}),
-      ...(params.rootHypotheses !== undefined ? { rootHypotheses: params.rootHypotheses } : {}),
       ...(clock !== undefined ? { clock } : {}),
       emit,
       scheduleLaunch,
@@ -428,82 +325,47 @@ export async function recoverResumedRunState(params: {
     }
   }
 
+  if (run.status === 'paused_human') {
+    store.updateRunStatus(run.id, 'running')
+  }
+
   if (run.winnerProposalId !== null) {
     const winnerProposal = store.getProposal(run.winnerProposalId)
-    if (winnerProposal !== null) {
-      if (run.verifyCmd !== null && isObjectiveWinningProposal(run, winnerProposal)) {
-        await evaluator.finalizeVerifiedObjectiveWinner(run, winnerProposal)
-        return
-      }
-      if (
-        run.verifyCmd === null &&
-        winnerProposal.criticVerdict === 'approved' &&
-        winnerProposal.humanDecision === 'accepted'
-      ) {
-        evaluator.markEvaluated(winnerProposal.id)
-        await evaluator.autoAcceptApprovedProposal(winnerProposal)
-        return
-      }
+    if (winnerProposal !== null && !isUnacceptedLegacyNumericWinner(run, winnerProposal)) {
+      evaluator.markEvaluated(winnerProposal.id)
+      const proposer = store.getAgent(winnerProposal.agentId)
+      await evaluator.acceptProposalDirectly(
+        run,
+        winnerProposal,
+        proposer,
+        `Resumed with accepted solution proposal ${winnerProposal.id} from agent ${winnerProposal.agentId}`,
+      )
+      return
     }
   }
 
   const allProposals = store.listProposals(run.id)
-  const pendingApprovedProposals = allProposals.filter(
-    (proposal) =>
-      proposal.criticVerdict === 'approved' &&
-      (proposal.humanDecision === null || proposal.humanDecision === 'pending'),
-  )
-
-  if (pendingApprovedProposals.length > 0) {
-    const firstApproved = pendingApprovedProposals[0]
-    if (firstApproved !== undefined) {
-      if (autoApproveHumanGate) {
-        evaluator.markEvaluated(firstApproved.id)
-        await evaluator.autoAcceptApprovedProposal(firstApproved)
-        return
-      }
-      for (const proposal of pendingApprovedProposals) {
-        evaluator.markEvaluated(proposal.id)
-      }
-      for (let i = 1; i < pendingApprovedProposals.length; i += 1) {
-        const queuedProposal = pendingApprovedProposals[i]
-        if (queuedProposal !== undefined) {
-          evaluator.enqueuePendingHumanGate(queuedProposal, null)
-        }
-      }
-      await evaluator.openHumanGate(firstApproved, null)
-    }
-  } else if (run.status === 'paused_human') {
-    store.updateRunStatus(run.id, 'running')
+  const { excludedProposalIds, hasFollowUpWave } = collectExcludedProposalIds({
+    store,
+    run,
+    runId: run.id,
+    proposals: allProposals,
+  })
+  if (hasFollowUpWave) {
+    watchdog?.disableLeadFramingGuardrail(LEAD_COORDINATOR_AGENT_ID)
   }
 
-  const handledProposalIds = new Set<string>()
-  for (const event of store.listEvents(run.id)) {
-    if (
-      event.kind === 'child_proposal_routed_to_lead' ||
-      event.kind === 'lead_synthesis_deferred'
-    ) {
-      const pid = event.payload['proposalId']
-      if (typeof pid === 'string') {
-        handledProposalIds.add(pid)
-      }
-    }
-  }
-
+  const closedProposalIds: string[] = []
   for (const proposal of allProposals) {
-    if (handledProposalIds.has(proposal.id)) {
+    if (isProposalClosedForRun(proposal, run, excludedProposalIds)) {
       evaluator.markEvaluated(proposal.id)
+      closedProposalIds.push(proposal.id)
       continue
     }
-    const needsVerify =
-      run.verifyCmd !== null
-        ? proposal.verifierExitCode === null
-        : proposal.criticVerdict === null || proposal.criticVerdict === 'pending'
-    if (needsVerify) {
-      evaluator.triggerEvaluation(proposal)
-    } else {
-      evaluator.markEvaluated(proposal.id)
-    }
+    evaluator.triggerEvaluation(proposal)
+  }
+  if (closedProposalIds.length > 0) {
+    watchdog?.ignoreProposals(closedProposalIds)
   }
 
   for (const agent of existingWorkers) {
@@ -523,9 +385,8 @@ export async function bootstrapOrRecoverRun(params: {
   readonly run: RunRecord
   readonly router: MessageRouter
   readonly evaluator: ProposalEvaluator
+  readonly watchdog?: SwarmWatchdog
   readonly profileHealth?: ProfileHealthTracker
-  readonly autoApproveHumanGate: boolean
-  readonly rootHypotheses?: readonly RootHypothesisSpec[]
   readonly clock?: Clock
   readonly emit: (event: OrchestratorEvent) => void
   readonly scheduleLaunch: (agentId: string, resumed: boolean) => void

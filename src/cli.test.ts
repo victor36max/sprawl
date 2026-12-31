@@ -53,7 +53,10 @@ describe('sprawl CLI', () => {
 
     const runHelp = await runCli(['run', '--help'])
     expect(runHelp.exitCode).toBe(0)
-    expect(runHelp.stdout).toContain('--verify-mode')
+    expect(runHelp.stdout).toContain('--max-branch')
+    expect(runHelp.stdout).not.toContain('--verify')
+    expect(runHelp.stdout).not.toContain('--no-lead')
+    expect(runHelp.stdout).not.toContain('--critic-profile')
 
     const ctlVersion = await runCli(['ctl', '--version'])
     expect(ctlVersion.exitCode).toBe(0)
@@ -136,25 +139,22 @@ describe('sprawl CLI', () => {
       expect(noHarnessResult.exitCode).toBe(1)
       expect(noHarnessResult.stderr).toContain('No harness profiles configured')
 
-      const resumeResult = await runCli(
-        ['resume', 'run-42', '--headless', '--target-score', '98.5'],
-        {
-          cwd: projectDir,
-          homeDir,
-          handlers: {
-            resume(command, config) {
-              return {
-                exitCode: 0,
-                stdout: `resumed:${command.runId}:${String(config.headless)}:${String(config.targetScore)}\n`,
-                stderr: '',
-              }
-            },
+      const resumeResult = await runCli(['resume', 'run-42', '--headless', '--max-agents', '16'], {
+        cwd: projectDir,
+        homeDir,
+        handlers: {
+          resume(command, config) {
+            return {
+              exitCode: 0,
+              stdout: `resumed:${command.runId}:${String(config.headless)}:${String(config.maxAgents)}\n`,
+              stderr: '',
+            }
           },
         },
-      )
+      })
       expect(resumeResult).toEqual({
         exitCode: 0,
-        stdout: 'resumed:run-42:true:98.5\n',
+        stdout: 'resumed:run-42:true:16\n',
         stderr: '',
       })
 
@@ -180,15 +180,19 @@ describe('sprawl CLI', () => {
         stderr: '',
       })
 
-      const runTargetWithoutVerify = await runCli(
+      for (const removedFlag of [
+        ['run', 'Improve speed', '--verify', 'bun test'],
+        ['run', 'Improve speed', '--verify-mode', 'numeric'],
         ['run', 'Improve speed', '--target-score', '98.5'],
-        {
-          cwd: projectDir,
-          homeDir,
-        },
-      )
-      expect(runTargetWithoutVerify.exitCode).toBe(1)
-      expect(runTargetWithoutVerify.stderr).toContain('--target-score requires --verify')
+        ['run', 'Improve speed', '--direction', 'min'],
+        ['run', 'Improve speed', '--no-lead'],
+        ['run', 'Improve speed', '--lead'],
+        ['run', 'Improve speed', '--critic-profile', 'pi-default'],
+      ]) {
+        const res = await runCli(removedFlag, { cwd: projectDir, homeDir })
+        expect(res.exitCode).toBe(1)
+        expect(res.stderr).toContain('Unknown option')
+      }
 
       // Repeatable --model / --thinking / --effort flags override resolved profiles
       let overrideConfig: ResolvedRunConfig | undefined

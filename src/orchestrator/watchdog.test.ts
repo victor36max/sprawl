@@ -251,19 +251,19 @@ describe('SwarmWatchdog', () => {
     })
     wdObj.registerAgent(objWorker.id)
 
-    // Open objective proposal (verifierExitCode === null) suppresses sweep and turn stall
+    // Open proposal (humanDecision === null) suppresses sweep and turn stall
     const pObj = store.createProposal({
       runId: objRun.id,
       agentId: objWorker.id,
-      summary: 'Awaiting slow verifier',
+      summary: 'Awaiting evaluation',
     })
     now += 2_000
     expect(wdObj.sweep().stalls).toEqual([])
     expect(wdObj.recordTurnCompleted(objWorker.id)).toBeNull()
 
-    // Once verifier fails (exitCode = 1), wait clock was refreshed during the open proposal so
-    // an immediate sweep does NOT false-stall, and a full fresh idleBudget (500ms) DOES stall.
-    store.recordProposalVerifierResult(pObj.id, { exitCode: 1, output: 'failed' })
+    // Once proposal is closed (humanDecision = 'rejected'), wait clock was refreshed during the
+    // open proposal so an immediate sweep does NOT false-stall, and a full fresh idleBudget (500ms) DOES stall.
+    store.recordProposalHumanDecision(pObj.id, 'rejected')
     expect(wdObj.sweep().stalls).toEqual([])
     now += 500
     const afterFailSweep = wdObj.sweep()
@@ -271,9 +271,9 @@ describe('SwarmWatchdog', () => {
     expect(afterFailSweep.stalls[0]?.agent.id).toBe(objWorker.id)
     expect(afterFailSweep.stalls[0]?.reason).toBe('time_budget_exceeded')
 
-    // Open-ended mode: pending Critic or approved/pending Human Gate suppresses sweep()
+    // Accepted proposal remains exempt; steered proposal closes exemption
     const { run: openRun, channels: openChannels } = store.createRun({
-      id: 'run-wd-open-critic',
+      id: 'run-wd-open-decision',
       prompt: 'Open-ended test',
       mode: 'non-repo',
       rootPath: '/tmp/test',
@@ -306,27 +306,14 @@ describe('SwarmWatchdog', () => {
     const pOpen = store.createProposal({
       runId: openRun.id,
       agentId: openWorker.id,
-      summary: 'Awaiting Critic audit',
+      summary: 'Final proposal',
     })
+    store.recordProposalHumanDecision(pOpen.id, 'accepted')
+    store.setRunWinnerProposal(openRun.id, pOpen.id)
     now += 2_000
     expect(wdOpen.sweep().stalls).toEqual([])
 
-    const openCritic = store.createAgent({
-      id: 'critic-open',
-      runId: openRun.id,
-      depth: 0,
-      role: 'critic',
-      hypothesis: 'Audit',
-      angle: 'Refute',
-      profileName: 'pi',
-      harness: 'pi',
-      status: 'completed',
-      workspacePath: '/tmp/b1',
-    })
-    store.recordProposalCriticVerdict(pOpen.id, {
-      criticAgentId: openCritic.id,
-      verdict: 'rejected',
-    })
+    store.recordProposalHumanDecision(pOpen.id, 'steered')
     expect(wdOpen.sweep().stalls).toEqual([])
     now += 500
     const afterRejectSweep = wdOpen.sweep()
@@ -334,29 +321,24 @@ describe('SwarmWatchdog', () => {
     expect(afterRejectSweep.stalls[0]?.agent.id).toBe(openWorker.id)
   })
 
-  it('does not exempt numeric best-of-sprawl leaders before targetScore or workers after Critic failure', () => {
+  it('does not exempt ignored, deferred, or closed proposals from turn-budget or idle stall checks', () => {
     const store = createTestStore()
 
-    // 1. Numeric best-of-sprawl leader (targetScore not yet reached) MUST stay watchdog-eligible
     const { run: numRun, channels: numChannels } = store.createRun({
-      id: 'run-wd-numeric-leader',
-      prompt: 'Maximize score',
+      id: 'run-wd-ignored-proposal',
+      prompt: 'Follow-up ignored proposal test',
       mode: 'non-repo',
       rootPath: '/tmp/test',
       branchFactor: 2,
       maxDepth: 2,
       maxAgents: 10,
       maxConcurrent: 2,
-      verifyCmd: 'cat score.txt',
-      verifyMode: 'numeric',
-      verifyDirection: 'max',
-      targetScore: 90,
     })
-    const leader = store.createAgent({
+    const worker = store.createAgent({
       id: 'n1',
       runId: numRun.id,
       depth: 0,
-      hypothesis: 'Leader',
+      hypothesis: 'Worker',
       angle: 'Baseline',
       profileName: 'agy',
       harness: 'agy',
@@ -373,120 +355,50 @@ describe('SwarmWatchdog', () => {
       nowMs: () => now,
       config: { defaultTurnBudget: 1, defaultIdleMs: 500 },
     })
-    wdNum.registerAgent(leader.id)
+    wdNum.registerAgent(worker.id)
 
-    const leadProposal = store.createProposal({
+    const prevWaveProposal = store.createProposal({
       runId: numRun.id,
-      agentId: leader.id,
-      summary: 'Score 55 (below target 90)',
+      agentId: worker.id,
+      summary: 'Prior wave accepted proposal',
     })
-    store.recordProposalVerifierResult(leadProposal.id, {
-      exitCode: 0,
-      score: 55,
-      output: '55',
-    })
-    store.setRunWinnerProposal(numRun.id, leadProposal.id)
+    store.recordProposalHumanDecision(prevWaveProposal.id, 'accepted')
+    // Ignoring prior-wave proposal on follow-up re-enables stall checks for the worker
+    wdNum.ignoreProposals([prevWaveProposal.id])
 
-    // Turn-budget stall fires for numeric leader below targetScore
-    const turnStall = wdNum.recordTurnCompleted(leader.id)
+    const turnStall = wdNum.recordTurnCompleted(worker.id)
     expect(turnStall).not.toBeNull()
     expect(turnStall?.reason).toBe('turn_budget_exceeded')
     expect(turnStall?.action).toBe('auto_expand')
 
-    // Idle-budget sweep also fires for numeric leader below targetScore
-    wdNum.recordProgress(leader.id)
+    wdNum.recordProgress(worker.id)
     now += 1_000
     const idleSweep = wdNum.sweep()
     expect(idleSweep.stalls).toHaveLength(1)
-    expect(idleSweep.stalls[0]?.agent.id).toBe(leader.id)
+    expect(idleSweep.stalls[0]?.agent.id).toBe(worker.id)
     expect(idleSweep.stalls[0]?.reason).toBe('time_budget_exceeded')
 
-    // Once targetScore IS reached, the winning numeric proposal IS exempt from stall detection
-    wdNum.recordProgress(leader.id)
-    const targetProposal = store.createProposal({
+    // A new open proposal (not ignored) IS exempt from stall detection
+    wdNum.recordProgress(worker.id)
+    const freshProposal = store.createProposal({
       runId: numRun.id,
-      agentId: leader.id,
-      summary: 'Score 95 (target met)',
+      agentId: worker.id,
+      summary: 'Fresh active proposal',
     })
-    store.recordProposalVerifierResult(targetProposal.id, {
-      exitCode: 0,
-      score: 95,
-      output: '95',
-    })
-    store.setRunWinnerProposal(numRun.id, targetProposal.id)
     now += 1_000
-    expect(wdNum.recordTurnCompleted(leader.id)).toBeNull()
+    expect(wdNum.recordTurnCompleted(worker.id)).toBeNull()
     expect(wdNum.sweep().stalls).toEqual([])
+    expect(wdNum.hasOpenProposalForAgent(worker.id)).toBe(true)
 
-    // 2. Open-ended mode: pending verdict with failed/cancelled Critic agent does NOT blind watchdog
-    const { run: criticFailRun, channels: criticFailChannels } = store.createRun({
-      id: 'run-wd-critic-fail',
-      prompt: 'Open-ended design',
-      mode: 'non-repo',
-      rootPath: '/tmp/test',
-      branchFactor: 2,
-      maxDepth: 2,
-      maxAgents: 10,
-      maxConcurrent: 2,
-    })
-    const openWorker = store.createAgent({
-      id: 'c1',
-      runId: criticFailRun.id,
-      depth: 0,
-      hypothesis: 'H1',
-      angle: 'A1',
-      profileName: 'agy',
-      harness: 'agy',
-      status: 'running',
-      workspacePath: '/tmp/c1',
-      scopedChannelId: criticFailChannels.rootScoped.id,
-    })
-    const runningCritic = store.createAgent({
-      id: 'critic-1',
-      runId: criticFailRun.id,
-      depth: 0,
-      role: 'critic',
-      hypothesis: 'Audit',
-      angle: 'Refute',
-      profileName: 'pi',
-      harness: 'pi',
-      status: 'running',
-      workspacePath: '/tmp/c1',
-    })
-    const pPending = store.createProposal({
-      runId: criticFailRun.id,
-      agentId: openWorker.id,
-      summary: 'Proposal under Critic audit',
-    })
-    store.recordProposalCriticVerdict(pPending.id, {
-      criticAgentId: runningCritic.id,
-      verdict: 'pending',
-    })
-
-    const wdCritic = new SwarmWatchdog({
-      store,
-      runId: criticFailRun.id,
-      startedAtMs: now,
-      nowMs: () => now,
-      config: { defaultTurnBudget: 1, defaultIdleMs: 500 },
-    })
-    wdCritic.registerAgent(openWorker.id)
-
-    // While Critic is still running, worker is exempt
-    now += 1_000
-    expect(wdCritic.sweep().stalls).toEqual([])
-    expect(wdCritic.recordTurnCompleted(openWorker.id)).toBeNull()
-
-    // After Critic fails/times out (persistCriticFailure keeps verdict='pending' with terminal critic),
-    // wait clock was refreshed while Critic ran so an immediate sweep does NOT false-stall,
-    // and worker becomes eligible for stall detection after a full fresh idleBudget (500ms).
-    store.transitionAgentStatus(runningCritic.id, 'failed')
-    expect(wdCritic.sweep().stalls).toEqual([])
+    // Closing freshProposal re-enables stall detection after a fresh idleBudget
+    store.recordProposalHumanDecision(freshProposal.id, 'expanded')
+    expect(wdNum.hasOpenProposalForAgent(worker.id)).toBe(false)
+    expect(wdNum.sweep().stalls).toEqual([])
     now += 500
-    const afterCriticFailSweep = wdCritic.sweep()
-    expect(afterCriticFailSweep.stalls).toHaveLength(1)
-    expect(afterCriticFailSweep.stalls[0]?.agent.id).toBe(openWorker.id)
-    expect(afterCriticFailSweep.stalls[0]?.reason).toBe('time_budget_exceeded')
+    const afterCloseSweep = wdNum.sweep()
+    expect(afterCloseSweep.stalls).toHaveLength(1)
+    expect(afterCloseSweep.stalls[0]?.agent.id).toBe(worker.id)
+    expect(afterCloseSweep.stalls[0]?.reason).toBe('time_budget_exceeded')
   })
 
   it('preserves existing progress budgets when registerAgent() is called again on subsequent wakes', () => {
@@ -841,7 +753,7 @@ describe('SwarmWatchdog', () => {
     now += 300_000
     expect(wd.sweep().stalls).toEqual([])
 
-    // Second proposal submitted at current `now`, rejected 10s later -> does NOT stall immediately
+    // Second proposal submitted at current `now`, closed 10s later -> does NOT stall immediately
     // because recordProposalSubmitted reset the idle progress timer
     const proposal2 = store.createProposal({
       runId: run.id,
@@ -851,10 +763,7 @@ describe('SwarmWatchdog', () => {
     wd.recordProposalSubmitted(worker.id)
     store.recordProposalHumanDecision(proposal.id, 'steered')
     now += 10_000
-    store.recordProposalCriticVerdict(proposal2.id, {
-      criticAgentId: critic.id,
-      verdict: 'rejected',
-    })
+    store.recordProposalHumanDecision(proposal2.id, 'rejected')
     expect(wd.sweep().stalls).toEqual([])
 
     // After a full fresh 180s sleeping without further progress, stall IS detected
@@ -928,21 +837,17 @@ describe('SwarmWatchdog', () => {
       verdict: 'pending',
     })
 
-    // Critic evaluates for 210s (> 180s idleBudget) with periodic watchdog sweeps refreshing wait clock
+    // Proposal stays open for 210s (> 180s idleBudget) with periodic watchdog sweeps refreshing wait clock
     now += 100_000
     expect(wd.sweep().stalls).toEqual([])
     now += 100_000
     expect(wd.sweep().stalls).toEqual([])
 
-    // Critic rejects the SAME proposal 10s later (total 210s > 180s since submission) while worker is still sleeping
+    // Closing the SAME proposal 10s later (total 210s > 180s since submission) while worker is still sleeping
     now += 10_000
-    store.transitionAgentStatus(critic.id, 'completed')
-    store.recordProposalCriticVerdict(proposal.id, {
-      criticAgentId: critic.id,
-      verdict: 'rejected',
-    })
+    store.recordProposalHumanDecision(proposal.id, 'rejected')
 
-    // Immediate sweep after rejection MUST NOT false-stall the sleeping proposer
+    // Immediate sweep after closing MUST NOT false-stall the sleeping proposer
     expect(wd.sweep().stalls).toEqual([])
 
     // turnsSinceProgress (1) was preserved across open-proposal wait-clock refreshes:
@@ -951,7 +856,7 @@ describe('SwarmWatchdog', () => {
     expect(turnBudgetStall?.reason).toBe('turn_budget_exceeded')
     expect(turnBudgetStall?.agent.id).toBe(worker.id)
 
-    // Verify full fresh idleBudget post-rejection sleep DOES stall when stallReported is clear
+    // Verify full fresh idleBudget post-close sleep DOES stall when stallReported is clear
     const worker2 = store.createAgent({
       id: 'a2',
       runId: run.id,
@@ -967,13 +872,10 @@ describe('SwarmWatchdog', () => {
     wd.registerAgent(worker2.id)
     wd.recordProposalSubmitted(worker2.id)
     const p2 = store.createProposal({ runId: run.id, agentId: worker2.id, summary: 'Candidate v2' })
-    store.recordProposalCriticVerdict(p2.id, { criticAgentId: critic.id, verdict: 'pending' })
-    store.transitionAgentStatus(critic.id, 'running', { force: true })
 
     now += 200_000
     expect(wd.sweep().stalls).toEqual([])
-    store.transitionAgentStatus(critic.id, 'completed')
-    store.recordProposalCriticVerdict(p2.id, { criticAgentId: critic.id, verdict: 'rejected' })
+    store.recordProposalHumanDecision(p2.id, 'rejected')
 
     // 10s after rejection -> not stalled
     now += 10_000
@@ -1289,14 +1191,9 @@ describe('SwarmWatchdog', () => {
     expect(runningHangSweep.stalls[0]?.detail).toContain('emitted no activity')
     store.transitionAgentStatus('a1', 'completed')
 
-    // Phase 4: Deadlock — Critic finishes (rejected), a0 stays sleeping with no open proposal,
+    // Phase 4: Deadlock — lead proposal is closed/deferred, a0 stays sleeping with no open proposal,
     // and delivered children a2..a5 sit sleeping for >= 180s -> MUST trigger time_budget_exceeded!
-    store.transitionAgentStatus(critic.id, 'completed')
-    store.recordProposalCriticVerdict(leadProposal.id, {
-      criticAgentId: critic.id,
-      verdict: 'rejected',
-      feedback: 'Needs revision',
-    })
+    store.recordProposalHumanDecision(leadProposal.id, 'rejected')
 
     // Immediately after Critic ends, wait clocks were refreshed so no instant false stall
     expect(wd.sweep().stalls).toEqual([])
@@ -1604,7 +1501,6 @@ describe('SwarmWatchdog', () => {
       config: {
         defaultTurnBudget: 8,
         defaultIdleMs: 180_000,
-        maxLeadCriticRevisions: 3,
       },
     })
     wd.registerAgent(lead.id)
@@ -1646,10 +1542,7 @@ describe('SwarmWatchdog', () => {
       expect(wd.recordTurnCompleted(lead.id)).toBeNull()
     }
 
-    // Critic rejects a0's proposal -> recordCriticRevisionCycle refreshes a0's turn budget (1 of 3)
-    expect(wd.recordCriticRevisionCycle(lead.id)).toBe(true)
-
-    // a0 spawns Cohort 2 (a6..a11) -> resets both turnsSinceProgress and consecutiveCriticRevisions
+    // a0 spawns Cohort 2 (a6..a11) -> resets turnsSinceProgress
     const cohort2Ids = ['a6', 'a7', 'a8', 'a9', 'a10', 'a11'] as const
     for (const id of cohort2Ids) {
       store.createAgent({
@@ -1673,7 +1566,7 @@ describe('SwarmWatchdog', () => {
       expect(wd.recordTurnCompleted(lead.id)).toBeNull()
     }
 
-    // Cohort 2 finishes -> a0 gets fresh synthesis turns + Critic revision
+    // Cohort 2 finishes -> a0 gets fresh synthesis turns
     for (const id of cohort2Ids) {
       store.transitionAgentStatus(id, 'completed')
       wd.recordCoordinatorProgress(lead.id)
@@ -1681,23 +1574,6 @@ describe('SwarmWatchdog', () => {
     for (let turn = 0; turn < 5; turn += 1) {
       expect(wd.recordTurnCompleted(lead.id)).toBeNull()
     }
-
-    // Bounded Critic revision safety ceiling: 3 consecutive rejections refresh budget, 4th does NOT
-    expect(wd.recordCriticRevisionCycle(lead.id)).toBe(true) // consecutive 1
-    expect(wd.recordTurnCompleted(lead.id)).toBeNull()
-    expect(wd.recordCriticRevisionCycle(lead.id)).toBe(true) // consecutive 2
-    expect(wd.recordTurnCompleted(lead.id)).toBeNull()
-    expect(wd.recordCriticRevisionCycle(lead.id)).toBe(true) // consecutive 3
-    for (let turn = 0; turn < 7; turn += 1) {
-      expect(wd.recordTurnCompleted(lead.id)).toBeNull()
-    }
-    // 4th consecutive rejection without intervening spawns/findings does NOT reset turnsSinceProgress
-    expect(wd.recordCriticRevisionCycle(lead.id)).toBe(false)
-    // Turn 8 without progress now trips turn_budget_exceeded!
-    const stuckLoopStall = wd.recordTurnCompleted(lead.id)
-    expect(stuckLoopStall).not.toBeNull()
-    expect(stuckLoopStall?.reason).toBe('turn_budget_exceeded')
-    expect(stuckLoopStall?.agent.id).toBe(lead.id)
 
     // Genuinely spinning depth-0 a0 with zero executing children, zero spawns, zero findings,
     // and zero proposals STILL trips turn_budget_exceeded at budget 8
@@ -1710,7 +1586,7 @@ describe('SwarmWatchdog', () => {
     expect(spinningStall?.reason).toBe('turn_budget_exceeded')
     expect(spinningStall?.agent.id).toBe(lead.id)
 
-    // Non-lead worker does NOT get Critic-rejection turn-budget resets
+    // Non-lead worker also trips turn_budget_exceeded at budget 8
     const nonLead = store.createAgent({
       id: 'a12',
       runId: run.id,
@@ -1727,8 +1603,54 @@ describe('SwarmWatchdog', () => {
     for (let turn = 1; turn <= 7; turn += 1) {
       expect(wd.recordTurnCompleted(nonLead.id)).toBeNull()
     }
-    expect(wd.recordCriticRevisionCycle(nonLead.id)).toBe(false)
     expect(wd.recordTurnCompleted(nonLead.id)?.reason).toBe('turn_budget_exceeded')
+  })
+
+  it('disables lead framing guardrail when maxDepth < 1 or maxAgents < 2 (solo a0 mode)', () => {
+    for (const caps of [
+      { id: 'run-wd-solo-depth0', maxDepth: 0, maxAgents: 4 },
+      { id: 'run-wd-solo-agents1', maxDepth: 2, maxAgents: 1 },
+    ]) {
+      const store = createTestStore()
+      const { run, channels } = store.createRun({
+        id: caps.id,
+        prompt: 'Solo lead execution',
+        mode: 'non-repo',
+        rootPath: `/tmp/${caps.id}`,
+        branchFactor: 2,
+        maxDepth: caps.maxDepth,
+        maxAgents: caps.maxAgents,
+        maxConcurrent: 2,
+      })
+      const lead = store.createAgent({
+        id: 'a0',
+        runId: run.id,
+        depth: 0,
+        hypothesis: 'Lead solo',
+        angle: 'Solo',
+        profileName: 'agy',
+        harness: 'agy',
+        status: 'running',
+        workspacePath: `/tmp/${caps.id}/a0`,
+        scopedChannelId: channels.rootScoped.id,
+      })
+      const wd = new SwarmWatchdog({
+        store,
+        runId: run.id,
+        startedAtMs: 0,
+        config: { defaultTurnBudget: 6, leadFramingTurnBudget: 2 },
+      })
+      wd.registerAgent(lead.id)
+
+      expect(wd.isUnexpandedLeadCoordinator(lead)).toBe(false)
+      // Must NOT stall at leadFramingTurnBudget (2); uses normal defaultTurnBudget (6)
+      for (let turn = 1; turn <= 5; turn += 1) {
+        expect(wd.recordTurnCompleted(lead.id)).toBeNull()
+      }
+      const stall = wd.recordTurnCompleted(lead.id)
+      expect(stall?.reason).toBe('turn_budget_exceeded')
+      expect(stall?.action).toBe('mark_exhausted')
+    }
   })
 
   it('does not burn parent turnsSinceProgress while depth-2+ descendants are running or queued even when direct depth-1 children are sleeping', () => {
@@ -1926,5 +1848,250 @@ describe('SwarmWatchdog', () => {
     expect(settledSweep.stalls).toHaveLength(1)
     expect(settledSweep.stalls[0]?.reason).toBe('time_budget_exceeded')
     expect(settledSweep.stalls[0]?.detail).toContain('sat sleeping')
+  })
+
+  it('treats legacy Critic-rejected and verifier-failed proposals as closed in hasOpenProposal, evaluateCleanExit, and sweep', () => {
+    const store = createTestStore()
+    const { run, channels } = store.createRun({
+      id: 'wd-legacy-proposals',
+      prompt: 'Historical run with legacy verifier and critic outcomes',
+      mode: 'non-repo',
+      rootPath: '/tmp/wd-legacy-proposals',
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 6,
+      maxConcurrent: 2,
+    })
+    const a0 = store.createAgent({
+      id: 'a0',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Lead coordinator',
+      angle: 'Lead',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'sleeping',
+      workspacePath: '/tmp/a0',
+      scopedChannelId: channels.rootScoped.id,
+    })
+    store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      parentId: a0.id,
+      depth: 1,
+      hypothesis: 'Completed child',
+      angle: 'Child',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'completed',
+      workspacePath: '/tmp/a1',
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    // 1. Legacy Critic-rejected proposal (humanDecision still null) -> closed
+    const legacyCritic = store.createAgent({
+      id: 'critic-1',
+      runId: run.id,
+      depth: 0,
+      role: 'critic',
+      hypothesis: 'Audit',
+      angle: 'Refute',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'completed',
+      workspacePath: '/tmp/a0',
+    })
+    const criticRejected = store.createProposal({
+      runId: run.id,
+      agentId: a0.id,
+      summary: 'Rejected by legacy Critic',
+    })
+    store.recordProposalCriticVerdict(criticRejected.id, {
+      criticAgentId: legacyCritic.id,
+      verdict: 'rejected',
+    })
+
+    // 2. Legacy failed verifier proposal (verifierExitCode !== 0, humanDecision null) -> closed
+    const verifierFailed = store.createProposal({
+      runId: run.id,
+      agentId: a0.id,
+      summary: 'Failed legacy --verify command',
+    })
+    store.recordProposalVerifierResult(verifierFailed.id, {
+      exitCode: 2,
+      output: 'Verifier exited 2\n',
+    })
+
+    let now = 1_000
+    const wd = new SwarmWatchdog({
+      store,
+      runId: run.id,
+      startedAtMs: now,
+      nowMs: () => now,
+      config: { defaultIdleMs: 60_000 },
+    })
+    wd.registerAgent(a0.id)
+
+    expect(wd.hasOpenProposalForAgent(a0.id)).toBe(false)
+
+    // Watchdog sweep is NOT suppressed by closed legacy proposals
+    now += 65_000
+    const sweepResult = wd.sweep()
+    expect(sweepResult.stalls).toHaveLength(1)
+    expect(sweepResult.stalls[0]?.agent.id).toBe(a0.id)
+    expect(sweepResult.stalls[0]?.reason).toBe('time_budget_exceeded')
+
+    // evaluateCleanExit is also NOT suppressed by closed legacy proposals
+    const wdClean = new SwarmWatchdog({
+      store,
+      runId: run.id,
+      startedAtMs: 0,
+      nowMs: () => 0,
+    })
+    wdClean.registerAgent(a0.id)
+    const cleanDecision = wdClean.evaluateCleanExit(a0.id)
+    expect(cleanDecision).not.toBeNull()
+    expect(cleanDecision?.reason).toBe('clean_exit_unresolved')
+
+    // 3. A genuinely open proposal (no rejection, no failed verifier) IS still open
+    store.createProposal({
+      runId: run.id,
+      agentId: a0.id,
+      summary: 'Fresh active proposal',
+    })
+    expect(wdClean.hasOpenProposalForAgent(a0.id)).toBe(true)
+  })
+
+  it('treats prior-wave accepted/follow-up proposals and intermediate legacy numeric proposals as closed without explicit ignoreProposals', () => {
+    const store = createTestStore()
+
+    // Case 1: Prior-wave accepted proposal + pre-follow-up proposal after winnerProposalId cleared
+    const { run: fuRun, channels: fuChannels } = store.createRun({
+      id: 'wd-prior-wave-closed',
+      prompt: 'Follow-up wave after completed run',
+      mode: 'non-repo',
+      rootPath: '/tmp/wd-prior-wave-closed',
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 6,
+      maxConcurrent: 2,
+    })
+    const fuLead = store.createAgent({
+      id: 'a0',
+      runId: fuRun.id,
+      depth: 0,
+      hypothesis: 'Lead',
+      angle: 'Lead',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'sleeping',
+      workspacePath: '/tmp/a0',
+      scopedChannelId: fuChannels.rootScoped.id,
+    })
+    const priorDraft = store.createProposal({
+      id: 'p-prior-draft',
+      runId: fuRun.id,
+      agentId: fuLead.id,
+      summary: 'Prior wave draft',
+    })
+    store.appendEvent({
+      runId: fuRun.id,
+      agentId: fuLead.id,
+      kind: 'solution_proposed',
+      payload: { proposalId: priorDraft.id, agentId: fuLead.id },
+    })
+    const priorAccepted = store.createProposal({
+      id: 'p-prior-accepted',
+      runId: fuRun.id,
+      agentId: fuLead.id,
+      summary: 'Prior wave accepted winner',
+    })
+    store.recordProposalHumanDecision(priorAccepted.id, 'accepted')
+    // Follow-up cleared run.winnerProposalId and logged follow_up_started (even without existingProposalIds)
+    store.setRunWinnerProposal(fuRun.id, null)
+    store.appendEvent({
+      runId: fuRun.id,
+      agentId: fuLead.id,
+      kind: 'follow_up_started',
+      payload: {
+        message: 'Refine result',
+        previousStatus: 'completed',
+        previousWinnerProposalId: priorAccepted.id,
+      },
+    })
+
+    const wdFu = new SwarmWatchdog({ store, runId: fuRun.id, startedAtMs: 0 })
+    expect(wdFu.hasOpenProposalForAgent(fuLead.id)).toBe(false)
+
+    // A fresh proposal submitted AFTER follow_up_started IS open
+    const wave2Proposal = store.createProposal({
+      id: 'p-wave2-fresh',
+      runId: fuRun.id,
+      agentId: fuLead.id,
+      summary: 'Fresh Wave 2 proposal',
+    })
+    store.appendEvent({
+      runId: fuRun.id,
+      agentId: fuLead.id,
+      kind: 'solution_proposed',
+      payload: { proposalId: wave2Proposal.id, agentId: fuLead.id },
+    })
+    expect(wdFu.hasOpenProposalForAgent(fuLead.id)).toBe(true)
+
+    // Case 2: Unaccepted intermediate legacy numeric --verify proposal (exitCode 0, score != null, humanDecision null)
+    const { run: numRun, channels: numChannels } = store.createRun({
+      id: 'wd-legacy-numeric-closed',
+      prompt: 'Legacy numeric run',
+      mode: 'non-repo',
+      rootPath: '/tmp/wd-legacy-numeric-closed',
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 6,
+      maxConcurrent: 2,
+      verifyCmd: 'node bench.mjs',
+      verifyMode: 'numeric',
+      verifyDirection: 'max',
+      targetScore: 100,
+    })
+    const numLead = store.createAgent({
+      id: 'a0-num',
+      runId: numRun.id,
+      depth: 0,
+      hypothesis: 'Lead',
+      angle: 'Lead',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'sleeping',
+      workspacePath: '/tmp/a0-num',
+      scopedChannelId: numChannels.rootScoped.id,
+    })
+    const intermediateNumeric = store.createProposal({
+      runId: numRun.id,
+      agentId: numLead.id,
+      summary: 'Sub-target numeric attempt',
+    })
+    store.recordProposalVerifierResult(intermediateNumeric.id, {
+      exitCode: 0,
+      score: 72,
+      output: 'score=72\n',
+    })
+    store.setRunWinnerProposal(numRun.id, intermediateNumeric.id)
+
+    let now = 1_000
+    const wdNum = new SwarmWatchdog({
+      store,
+      runId: numRun.id,
+      startedAtMs: now,
+      nowMs: () => now,
+      config: { defaultIdleMs: 60_000 },
+    })
+    wdNum.registerAgent(numLead.id)
+
+    expect(wdNum.hasOpenProposalForAgent(numLead.id)).toBe(false)
+    now += 65_000
+    const numericSweep = wdNum.sweep()
+    expect(numericSweep.stalls).toHaveLength(1)
+    expect(numericSweep.stalls[0]?.agent.id).toBe(numLead.id)
+    expect(numericSweep.stalls[0]?.reason).toBe('time_budget_exceeded')
   })
 })

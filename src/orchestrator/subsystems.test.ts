@@ -26,12 +26,9 @@ function makeConfig(): ResolvedRunConfig {
   }
   return {
     branchFactor: 2,
-    leadFraming: true,
     maxDepth: 2,
     maxAgents: 8,
     maxConcurrent: 2,
-    verifyMode: 'pass-fail',
-    direction: 'max',
     workspaceMode: 'auto',
     theme: 'auto',
     sandbox: false,

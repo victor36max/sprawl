@@ -173,9 +173,8 @@ export class ResumePickerPane implements Component, Focusable {
     const descBudget = Math.max(12, targetWidth - 4 - primaryColumnWidth)
 
     const items: SelectItem[] = this.runs.map((run, idx) => {
-      const scorePart = run.bestScore !== null ? ` · ★${String(run.bestScore)}` : ''
       const depthPart = `d${String(run.maxDepthReached)}/${String(run.maxDepth)}`
-      const metaPrefix = `${depthPart}${scorePart} · ${run.ageLabel}`
+      const metaPrefix = `${depthPart} · ${run.ageLabel}`
       return {
         value: run.id,
         label: rawLabels[idx] ?? run.id,
@@ -411,11 +410,6 @@ export class ResumePickerPane implements Component, Focusable {
       }
 
       const extraParts: string[] = [`Updated ${selected.ageLabel} ago`]
-      if (selected.bestScore !== null) {
-        extraParts.push(
-          `Best score ${String(selected.bestScore)} (${selected.verifyDirection ?? 'max'})`,
-        )
-      }
       if (selected.reportPath !== null) {
         extraParts.push(`Report ready`)
       }

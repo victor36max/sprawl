@@ -11,6 +11,7 @@ import { execFileSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
+import { z } from 'zod'
 import { loadRunConfig, readConfigFile } from '@/config/loader'
 import { ConfigError, type ConfigFile } from '@/config/schema'
 import {
@@ -55,14 +56,9 @@ describe('saveSprawlConfig & loadLauncherConfigDraft', () => {
         maxConcurrent: 5,
         maxTime: '45m',
         maxCost: 12.5,
-        verify: 'bun test',
-        verifyMode: 'numeric',
-        direction: 'min',
-        targetScore: 100,
         workspaceMode: 'shared',
         sandbox: true,
         defaultPool: ['agy-custom', 'pi'],
-        criticProfile: 'pi',
         profiles: {
           'agy-custom': { harness: 'agy', model: 'gemini-pro', effort: 'high' },
           pi: { harness: 'pi', thinking: 'high' },
@@ -96,15 +92,10 @@ describe('saveSprawlConfig & loadLauncherConfigDraft', () => {
       expect(loaded.maxConcurrent).toBe(5)
       expect(loaded.maxTimeMs).toBe(45 * 60_000)
       expect(loaded.maxCost).toBe(12.5)
-      expect(loaded.verify).toBe('bun test')
-      expect(loaded.verifyMode).toBe('numeric')
-      expect(loaded.direction).toBe('min')
-      expect(loaded.targetScore).toBe(100)
       expect(loaded.workspaceMode).toBe('shared')
       expect(loaded.sandbox).toBe(true)
       expect(loaded.pool.profiles.map((p) => p.name)).toEqual(['agy-custom', 'pi'])
       expect(loaded.pool.profiles[0]?.effort).toBe('high')
-      expect(loaded.pool.criticProfile?.name).toBe('pi')
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
@@ -148,7 +139,7 @@ describe('saveSprawlConfig & loadLauncherConfigDraft', () => {
         {
           maxTime: '30m',
           maxCost: 25,
-          verify: 'bun test',
+          output: './out-keep',
         },
         { scope: 'user', cwd: projectDir, homeDir, mergeExisting: true },
       )
@@ -167,7 +158,7 @@ describe('saveSprawlConfig & loadLauncherConfigDraft', () => {
       )
       expect(cleared.config.maxTime).toBeUndefined()
       expect(cleared.config.maxCost).toBeUndefined()
-      expect(cleared.config.verify).toBe('bun test')
+      expect(cleared.config.output).toBe('./out-keep')
       expect(cleared.config.maxConcurrent).toBe(6)
 
       // replaceProfiles: true replaces profiles wholesale while preserving unrelated keys like output/headless
@@ -195,12 +186,10 @@ describe('saveSprawlConfig & loadLauncherConfigDraft', () => {
           homeDir,
           mergeExisting: true,
           replaceProfiles: true,
-          clearKeys: ['verify'],
         },
       )
       expect(replaced.config.output).toBe('./exported')
       expect(replaced.config.headless).toBe(true)
-      expect(replaced.config.verify).toBeUndefined()
       expect(Object.keys(replaced.config.profiles ?? {})).toEqual(['pi-fast'])
 
       // replaceProfiles: true with config.profiles === undefined deletes existing.profiles even without clearKeys
@@ -423,6 +412,61 @@ describe('saveSprawlConfig & loadLauncherConfigDraft', () => {
         expect(caughtThemeError.code).toBe('WRITE_ERROR')
       }
       expect(readdirSync(join(dirCollision, '.sprawl'))).toEqual(['config.json'])
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('tolerates legacy config keys on read and strips them cleanly on next save', () => {
+    const root = mkdtempSync(join(tmpdir(), 'sprawl-writer-legacy-'))
+    const homeDir = join(root, 'home')
+    const projectDir = join(root, 'project')
+    mkdirSync(join(projectDir, '.sprawl'), { recursive: true })
+    mkdirSync(homeDir, { recursive: true })
+
+    try {
+      const legacyPath = join(projectDir, '.sprawl', 'config.json')
+      writeFileSync(
+        legacyPath,
+        JSON.stringify(
+          {
+            branchFactor: 4,
+            leadFraming: false,
+            criticProfile: 'pi',
+            verify: 'bun test',
+            verifyMode: 'numeric',
+            direction: 'min',
+            targetScore: 95,
+            defaultPool: ['agy'],
+          },
+          null,
+          2,
+        ),
+      )
+
+      const draft = loadLauncherConfigDraft({
+        cwd: projectDir,
+        homeDir,
+        detectAvailable: () => ['agy'],
+      })
+      expect(draft.configError).toBeUndefined()
+      expect(draft.merged.branchFactor).toBe(4)
+
+      saveScopedRunConfig(
+        { branchFactor: 5 },
+        { scope: 'project', cwd: projectDir, homeDir, mergeExisting: true },
+      )
+      const persistedRaw = z
+        .record(z.string(), z.unknown())
+        .parse(JSON.parse(readFileSync(legacyPath, 'utf8')))
+      expect(persistedRaw['branchFactor']).toBe(5)
+      expect(persistedRaw['defaultPool']).toEqual(['agy'])
+      expect(persistedRaw['leadFraming']).toBeUndefined()
+      expect(persistedRaw['criticProfile']).toBeUndefined()
+      expect(persistedRaw['verify']).toBeUndefined()
+      expect(persistedRaw['verifyMode']).toBeUndefined()
+      expect(persistedRaw['direction']).toBeUndefined()
+      expect(persistedRaw['targetScore']).toBeUndefined()
     } finally {
       rmSync(root, { recursive: true, force: true })
     }

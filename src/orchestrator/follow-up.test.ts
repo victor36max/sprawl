@@ -59,12 +59,9 @@ function makeConfig(overrides: Partial<ResolvedRunConfig> = {}): ResolvedRunConf
   }
   return {
     branchFactor: 2,
-    leadFraming: true,
     maxDepth: 2,
     maxAgents: 10,
     maxConcurrent: 2,
-    verifyMode: 'pass-fail',
-    direction: 'max',
     workspaceMode: 'auto',
     theme: 'auto',
     sandbox: false,
@@ -196,24 +193,59 @@ async function runBudgetFollowUpDriverScript(ctx: FakeAgentContext): Promise<voi
     ctx.queue.push({ type: 'turn_complete' })
     return
   }
-  if (agentId === 'a1') {
-    await ctx.mcpCall('propose_solution', { summary: 'Wave 1 winner at cap' })
+  if (agentId === 'a1' || agentId === 'a2') {
+    await ctx.mcpCall('post_message', {
+      channel: 'findings',
+      body: `Wave 1 finding from ${agentId}`,
+    })
+    await ctx.mcpCall('complete_branch', { summary: `${agentId} completed wave 1` })
     ctx.queue.push({ type: 'turn_complete' })
     return
   }
   if (agentId === 'a3') {
-    await ctx.mcpCall('propose_solution', {
-      summary: 'Follow-up winner after auto budget top-up',
+    await ctx.mcpCall('post_message', {
+      channel: 'findings',
+      body: 'Follow-up finding from a3 after auto budget top-up',
     })
+    await ctx.mcpCall('complete_branch', { summary: 'a3 completed wave 2' })
     ctx.queue.push({ type: 'turn_complete' })
     return
   }
   if (agentId === 'a4') {
-    await ctx.mcpCall('propose_solution', {
-      summary: 'Follow-up winner after explicit addAgents top-up',
+    await ctx.mcpCall('post_message', {
+      channel: 'findings',
+      body: 'Follow-up finding from a4 after explicit addAgents top-up',
     })
+    await ctx.mcpCall('complete_branch', { summary: 'a4 completed wave 3' })
     ctx.queue.push({ type: 'turn_complete' })
     return
+  }
+  ctx.queue.push({ type: 'turn_complete' })
+}
+
+async function runLifecycleFollowUpOnTurn(ctx: FakeAgentContext, message: string): Promise<void> {
+  if (ctx.options.agentId === 'a0' && message.includes('All child branches')) {
+    writeFileSync(join(ctx.options.workspacePath, 'app.txt'), 'wave-3-child-specialist\n', 'utf8')
+    await ctx.mcpCall('propose_solution', {
+      summary: 'Follow-up 2 child wave specialist solution for Y',
+    })
+  }
+  ctx.queue.push({ type: 'turn_complete' })
+}
+
+async function runBudgetFollowUpOnTurn(ctx: FakeAgentContext, message: string): Promise<void> {
+  if (ctx.options.agentId === 'a0' && message.includes('All child branches')) {
+    if (message.includes('a4')) {
+      await ctx.mcpCall('propose_solution', {
+        summary: 'Follow-up winner after explicit addAgents top-up',
+      })
+    } else if (message.includes('a3')) {
+      await ctx.mcpCall('propose_solution', {
+        summary: 'Follow-up winner after auto budget top-up',
+      })
+    } else {
+      await ctx.mcpCall('propose_solution', { summary: 'Wave 1 winner at cap' })
+    }
   }
   ctx.queue.push({ type: 'turn_complete' })
 }
@@ -302,14 +334,21 @@ describe('orchestrator/follow-up stateful lifecycle', () => {
       }
 
       if (agentId === 'a1') {
-        writeFileSync(join(workspacePath, 'app.txt'), 'wave-3-child-specialist\n', 'utf8')
         await ctx.mcpCall('post_message', {
           channel: 'findings',
           body: 'Specialist a1 cut Y latency to 11ms.',
         })
-        await ctx.mcpCall('propose_solution', {
-          summary: 'Follow-up 2 child wave specialist solution for Y',
+        await ctx.mcpCall('complete_branch', { summary: 'Specialist a1 finished Y optimization' })
+        ctx.queue.push({ type: 'turn_complete' })
+        return
+      }
+
+      if (agentId === 'a2') {
+        await ctx.mcpCall('post_message', {
+          channel: 'findings',
+          body: 'Specialist a2 confirmed lock-free queue stability.',
         })
+        await ctx.mcpCall('complete_branch', { summary: 'Specialist a2 finished verification' })
         ctx.queue.push({ type: 'turn_complete' })
         return
       }
@@ -319,14 +358,11 @@ describe('orchestrator/follow-up stateful lifecycle', () => {
     }
 
     const drivers = new Map<HarnessKind, CliDriver>([
-      ['agy', createScriptedDriver('agy', driverScript)],
-      ['pi', createScriptedDriver('pi', driverScript)],
+      ['agy', createScriptedDriver('agy', driverScript, runLifecycleFollowUpOnTurn)],
+      ['pi', createScriptedDriver('pi', driverScript, runLifecycleFollowUpOnTurn)],
     ])
 
     const config = makeConfig({
-      verify: 'true',
-      verifyMode: 'pass-fail',
-      leadFraming: true,
       maxDepth: 2,
       maxAgents: 8,
     })
@@ -344,9 +380,9 @@ describe('orchestrator/follow-up stateful lifecycle', () => {
     })
     activeOrchestrators.push(orch)
 
-    // Wave 1 completes
+    // Wave 1 completes directly to accepted
     const res1 = await orch.start()
-    expect(res1.outcome).toBe('solved')
+    expect(res1.outcome).toBe('accepted')
     expect(res1.run.status).toBe('completed')
     expect(res1.winnerAgent?.id).toBe('a0')
     expect(store.getAgent('a0')?.cliSessionId).toBe('agy-sess-a0')
@@ -355,7 +391,7 @@ describe('orchestrator/follow-up stateful lifecycle', () => {
 
     // Follow-up 1: direct reply from a0 with saved cli_session_id & #findings intact
     const res2 = await orch.followUp('dig deeper into X')
-    expect(res2.outcome).toBe('solved')
+    expect(res2.outcome).toBe('accepted')
     expect(res2.run.status).toBe('completed')
     expect(res2.winnerProposal?.summary).toBe('Follow-up 1 direct revision for X')
 
@@ -392,11 +428,11 @@ describe('orchestrator/follow-up stateful lifecycle', () => {
     })
     expect(promotedWave2.trim()).toBe('wave-2-direct-followup')
 
-    // Follow-up 2: a0 spawns a child specialist wave -> completes cleanly with updated report
+    // Follow-up 2: a0 spawns a child specialist wave -> synthesizes & completes cleanly with updated report
     const res3 = await orch.followUp('spawn specialists for Y')
-    expect(res3.outcome).toBe('solved')
+    expect(res3.outcome).toBe('accepted')
     expect(res3.run.status).toBe('completed')
-    expect(res3.winnerAgent?.id).toBe('a1')
+    expect(res3.winnerAgent?.id).toBe('a0')
     expect(res3.winnerProposal?.summary).toBe('Follow-up 2 child wave specialist solution for Y')
     expect(readFileSync(res3.reportPath!, 'utf8')).toContain('Specialist a1 cut Y latency to 11ms')
     const promotedWave3 = execFileSync('git', ['show', 'sprawl/followup-lifecycle:app.txt'], {
@@ -416,17 +452,14 @@ describe('orchestrator/follow-up stateful lifecycle', () => {
     openStores.push(store)
 
     const drivers = new Map<HarnessKind, CliDriver>([
-      ['agy', createScriptedDriver('agy', runBudgetFollowUpDriverScript)],
-      ['pi', createScriptedDriver('pi', runBudgetFollowUpDriverScript)],
+      ['agy', createScriptedDriver('agy', runBudgetFollowUpDriverScript, runBudgetFollowUpOnTurn)],
+      ['pi', createScriptedDriver('pi', runBudgetFollowUpDriverScript, runBudgetFollowUpOnTurn)],
     ])
 
     const config = makeConfig({
       branchFactor: 2,
-      leadFraming: true,
       maxDepth: 2,
       maxAgents: 3, // Saturated after Wave 1 (a0, a1, a2)
-      verify: 'true',
-      verifyMode: 'pass-fail',
     })
 
     const orch = createSwarmOrchestrator({
@@ -441,20 +474,24 @@ describe('orchestrator/follow-up stateful lifecycle', () => {
     activeOrchestrators.push(orch)
 
     const res1 = await orch.start()
-    expect(res1.outcome).toBe('solved')
+    expect(res1.outcome).toBe('accepted')
     expect(store.countAgents('followup-cap')).toBe(3)
     expect(store.getRun('followup-cap')?.maxAgents).toBe(3)
 
     // Auto top-up (+branchFactor = +2 -> maxAgents = 5) allows spawning a3!
     const res2 = await orch.followUp('Wave 2 needs sprawl')
-    expect(res2.outcome).toBe('solved')
-    expect(res2.winnerAgent?.id).toBe('a3')
+    expect(res2.outcome).toBe('accepted')
+    expect(store.getAgent('a3')).not.toBeNull()
+    expect(res2.winnerAgent?.id).toBe('a0')
+    expect(res2.winnerProposal?.summary).toBe('Follow-up winner after auto budget top-up')
     expect(store.getRun('followup-cap')?.maxAgents).toBe(5)
 
     // Explicit addAgents (+4 -> maxAgents = 9)
     const res3 = await orch.followUp('Wave 3 explicit budget sprawl', { addAgents: 4 })
-    expect(res3.outcome).toBe('solved')
-    expect(res3.winnerAgent?.id).toBe('a4')
+    expect(res3.outcome).toBe('accepted')
+    expect(store.getAgent('a4')).not.toBeNull()
+    expect(res3.winnerAgent?.id).toBe('a0')
+    expect(res3.winnerProposal?.summary).toBe('Follow-up winner after explicit addAgents top-up')
     expect(store.getRun('followup-cap')?.maxAgents).toBe(9)
   })
 
@@ -548,7 +585,7 @@ describe('orchestrator/follow-up stateful lifecycle', () => {
         ['agy', driver],
         ['pi', driver],
       ]),
-      config: makeConfig({ leadFraming: false, maxAgents: 2, verify: 'true' }),
+      config: makeConfig({ maxAgents: 2 }),
       runId: 'legacy-nolead',
       resume: true,
       watchdog: { intervalMs: 50 },
@@ -556,7 +593,7 @@ describe('orchestrator/follow-up stateful lifecycle', () => {
     activeOrchestrators.push(orch)
 
     const result = await orch.followUp('Add multi-region failover recommendations')
-    expect(result.outcome).toBe('solved')
+    expect(result.outcome).toBe('accepted')
     expect(result.winnerAgent?.id).toBe('a0')
     expect(result.winnerProposal?.summary).toBe('Synthesis a0 added multi-region failover guidance')
     expect(capturedPrompt).toContain('Design distributed rate limiter')
@@ -566,6 +603,9 @@ describe('orchestrator/follow-up stateful lifecycle', () => {
     expect(capturedPrompt).toContain('Add multi-region failover recommendations')
     // Legacy run had 2 agents (maxAgents=2) + new a0 -> auto-extended maxAgents cleanly
     expect(store.getRun('legacy-nolead')?.maxAgents).toBeGreaterThanOrEqual(5)
+    const followUpStartedEvents = store.listEvents('legacy-nolead', { kind: 'follow_up_started' })
+    expect(followUpStartedEvents).toHaveLength(1)
+    expect(followUpStartedEvents[0]?.payload['existingProposalIds']).toEqual([prevWinner.id])
     expect(existsSync(result.reportPath!)).toBe(true)
   })
 
@@ -621,7 +661,7 @@ describe('orchestrator/follow-up stateful lifecycle', () => {
         ['agy', driver],
         ['pi', driver],
       ]),
-      config: makeConfig({ verify: 'true' }),
+      config: makeConfig(),
       runId: 'cancelled-run',
       resume: true,
       watchdog: { intervalMs: 50 },
@@ -638,7 +678,7 @@ describe('orchestrator/follow-up stateful lifecycle', () => {
     })
 
     const res = await orch.followUp('Retry with focused constraints')
-    expect(res.outcome).toBe('solved')
+    expect(res.outcome).toBe('accepted')
     expect(resumedSession).toBe('saved-cancelled-sess')
     expect(res.winnerProposal?.summary).toBe('Recovered from cancelled run via follow-up')
 
@@ -680,7 +720,7 @@ describe('orchestrator/follow-up stateful lifecycle', () => {
         ['agy', driver],
         ['pi', driver],
       ]),
-      config: makeConfig({ verify: 'true', verifyMode: 'pass-fail' }),
+      config: makeConfig(),
       prompt: 'Verify follow-up promotion options',
       runId: 'followup-opts',
       watchdog: { intervalMs: 50 },
@@ -688,7 +728,7 @@ describe('orchestrator/follow-up stateful lifecycle', () => {
     activeOrchestrators.push(orch)
 
     const res1 = await orch.start()
-    expect(res1.outcome).toBe('solved')
+    expect(res1.outcome).toBe('accepted')
     expect(res1.promotion?.mode).toBe('repo')
     if (res1.promotion?.mode === 'repo') {
       expect(res1.promotion.strategy).toBe('branch')
@@ -699,7 +739,7 @@ describe('orchestrator/follow-up stateful lifecycle', () => {
       promotionStrategy: 'patch',
       outputDir: customOutDir,
     })
-    expect(res2.outcome).toBe('solved')
+    expect(res2.outcome).toBe('accepted')
     expect(res2.promotion?.mode).toBe('repo')
     if (res2.promotion?.mode === 'repo') {
       expect(res2.promotion.strategy).toBe('patch')
@@ -833,8 +873,6 @@ describe('orchestrator/follow-up stateful lifecycle', () => {
         maxAgents: 10,
         maxTimeMs: 500,
         maxCost: 1.5,
-        verify: 'true',
-        verifyMode: 'pass-fail',
       }),
       prompt: 'Test live guardrail persistence',
       runId: 'followup-guardrails',
@@ -846,7 +884,7 @@ describe('orchestrator/follow-up stateful lifecycle', () => {
     activeOrchestrators.push(orch)
 
     const res1 = await orch.start()
-    expect(res1.outcome).toBe('solved')
+    expect(res1.outcome).toBe('accepted')
 
     // Simulate live [c] Config edits during post-completion: raise maxConcurrent, lower maxAgents, clear maxTimeMs & maxCost to null
     orch.updateGuardrails({
@@ -857,7 +895,7 @@ describe('orchestrator/follow-up stateful lifecycle', () => {
     })
 
     const res2 = await orch.followUp('Wave 2 cleared caps')
-    expect(res2.outcome).toBe('solved')
+    expect(res2.outcome).toBe('accepted')
     expect(observedWave2MaxConcurrent).toBe(5)
     expect(events.some((ev) => ev.type === 'cap_reached' && ev.cap === 'max_time')).toBe(false)
 
@@ -884,15 +922,15 @@ describe('orchestrator/follow-up stateful lifecycle', () => {
     expect(afterWave3.config['maxCost']).toBe(4.5)
   })
 
-  it('scopes Adversarial Critic to active follow-up ("why fail?"), posts follow-up once in Channel, surfaces proposal/Critic feedback in Channel, and keeps multi-cohort a0 alive past 8 turns', async () => {
-    const workDir = makeTempDir('sprawl-followup-critic-scoping-')
+  it('routes follow-up ("why fail?") directly to a0, posts follow-up once in Channel, and finalizes directly to accepted outcome', async () => {
+    const workDir = makeTempDir('sprawl-followup-direct-result-')
     const detection = await detectWorkspace(workDir)
     const wm = createWorkspaceManager({ runId: 'followup-why-fail', detection })
     await wm.init()
     const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
     openStores.push(store)
 
-    // Seed a failed open-ended run with a0 and two finished cohorts (simulating prior run failure)
+    // Seed a failed run with a0
     const { run, channels } = store.createRun({
       id: 'followup-why-fail',
       prompt: 'Redesign all 22 3D models and render every preview PNG',
@@ -903,7 +941,6 @@ describe('orchestrator/follow-up stateful lifecycle', () => {
       maxDepth: 2,
       maxAgents: 10,
       maxConcurrent: 3,
-      config: { leadFraming: true },
     })
     const a0Ws = await wm.createRootWorkspace('a0')
     store.createAgent({
@@ -920,43 +957,11 @@ describe('orchestrator/follow-up stateful lifecycle', () => {
     })
     store.updateRunStatus(run.id, 'failed')
 
-    const criticPrompts: Array<{ readonly system: string; readonly user: string }> = []
-    let criticAttempt = 0
     let a0FollowUpPrompt = ''
     let a0TurnIndex = 0
 
     const driverScript = async (ctx: FakeAgentContext): Promise<void> => {
-      const { agentId, initialPrompt, systemPrompt } = ctx.options
-      if (agentId.startsWith('critic-')) {
-        criticAttempt += 1
-        criticPrompts.push({ system: systemPrompt, user: initialPrompt })
-        if (criticAttempt === 1) {
-          ctx.queue.push({
-            type: 'text',
-            text: JSON.stringify({
-              verdict: 'rejected',
-              critique: 'Include the exact stall reason from the previous run record.',
-              issues: ['Cite the watchdog turn_budget_exceeded reason explicitly'],
-              strengths: ['Directly addressed the follow-up question'],
-              confidence: 0.88,
-            }),
-          })
-        } else {
-          ctx.queue.push({
-            type: 'text',
-            text: JSON.stringify({
-              verdict: 'approved',
-              critique: 'Accurately explains why the prior run failed.',
-              issues: [],
-              strengths: ['Grounded in run record and answers the user follow-up directly'],
-              confidence: 0.96,
-            }),
-          })
-        }
-        ctx.queue.push({ type: 'turn_complete' })
-        return
-      }
-
+      const { agentId, initialPrompt } = ctx.options
       if (agentId === 'a0') {
         a0FollowUpPrompt = initialPrompt
         a0TurnIndex += 1
@@ -965,32 +970,21 @@ describe('orchestrator/follow-up stateful lifecycle', () => {
           body: 'The prior run failed because a0 hit its depth-0 turn budget during cohort coordination.',
         })
         await ctx.mcpCall('propose_solution', {
-          summary: 'Prior run failed during cohort coordination.',
-        })
-        ctx.queue.push({ type: 'turn_complete' })
-      }
-    }
-
-    const onTurn = async (ctx: FakeAgentContext, message: string): Promise<void> => {
-      if (ctx.options.agentId === 'a0' && message.includes('REJECTED proposal')) {
-        a0TurnIndex += 1
-        await ctx.mcpCall('propose_solution', {
           summary:
             'Prior run failed because watchdog triggered turn_budget_exceeded on depth-0 lead a0.',
         })
+        ctx.queue.push({ type: 'turn_complete' })
       }
-      ctx.queue.push({ type: 'turn_complete' })
     }
 
     const orch = createSwarmOrchestrator({
       store,
       workspaceManager: wm,
       drivers: new Map<HarnessKind, CliDriver>([
-        ['agy', createScriptedDriver('agy', driverScript, onTurn)],
-        ['pi', createScriptedDriver('pi', driverScript, onTurn)],
+        ['agy', createScriptedDriver('agy', driverScript)],
+        ['pi', createScriptedDriver('pi', driverScript)],
       ]),
       config: makeConfig({
-        leadFraming: true,
         headless: true,
       }),
       runId: run.id,
@@ -1002,7 +996,7 @@ describe('orchestrator/follow-up stateful lifecycle', () => {
     const result = await orch.followUp('why fail?')
     expect(result.outcome).toBe('accepted')
     expect(result.run.status).toBe('completed')
-    expect(a0TurnIndex).toBe(2)
+    expect(a0TurnIndex).toBe(1)
 
     // 1. Follow-up prompt instructs a0 to post directly to #root AND submit propose_solution
     expect(a0FollowUpPrompt).toContain('Previous status: `failed`')
@@ -1010,21 +1004,9 @@ describe('orchestrator/follow-up stateful lifecycle', () => {
     expect(a0FollowUpPrompt).toContain('#root')
     expect(a0FollowUpPrompt).toContain('propose_solution')
 
-    // 2. Critic received "why fail?" as Active Follow-Up Request (primary objective), NOT original prompt
-    expect(criticPrompts).toHaveLength(2)
-    for (const cp of criticPrompts) {
-      expect(cp.system).toContain('Active Follow-Up Request')
-      expect(cp.system).toContain('DO NOT reject')
-      expect(cp.user).toContain('## Active Follow-Up Request (Primary Objective)')
-      expect(cp.user).toContain('why fail?')
-      expect(cp.user).toContain('## Background Context: Original Run Prompt')
-      expect(cp.user).toContain('Redesign all 22 3D models')
-      expect(cp.user).toContain('Prior Run Status: failed')
-    }
-
-    // 3. Project [1] Channel via TUI projection:
+    // 2. Project [1] Channel via TUI projection:
     //    - "why fail?" appears ONCE (not twice!)
-    //    - Proposal submission, Critic rejection (with top issue), and Critic approval are all visible
+    //    - Finalized proposal notice is visible directly with no Critic or Human Gate rows
     const workers = store.listAgents(run.id, { role: 'worker' })
     const projected = projectStoreChannels({
       store,
@@ -1043,17 +1025,10 @@ describe('orchestrator/follow-up stateful lifecycle', () => {
 
     expect(
       projected.channelMessages.some(
-        (msg) => msg.badge === 'PROPOSAL' && msg.body.includes('Adversarial Critic review'),
+        (msg) => msg.badge === 'PROPOSAL' && msg.body.includes('Finalized solution proposal'),
       ),
     ).toBe(true)
-    expect(
-      projected.channelMessages.some(
-        (msg) =>
-          msg.badge === 'CRITIC REJECTED' &&
-          msg.body.includes('Cite the watchdog turn_budget_exceeded reason explicitly'),
-      ),
-    ).toBe(true)
-    expect(projected.channelMessages.some((msg) => msg.badge === 'CRITIC APPROVED')).toBe(true)
+    expect(store.listAgents(run.id, { role: 'critic' })).toHaveLength(0)
   })
 
   it('falls back to posting human follow-up to #global only when #root does not exist', async () => {
@@ -1074,8 +1049,6 @@ describe('orchestrator/follow-up stateful lifecycle', () => {
       maxDepth: 2,
       maxAgents: 6,
       maxConcurrent: 2,
-      verifyCmd: 'true',
-      verifyMode: 'pass-fail',
     })
     const a0Ws = await wm.createRootWorkspace('a0')
     store.createAgent({
@@ -1106,7 +1079,7 @@ describe('orchestrator/follow-up stateful lifecycle', () => {
         ['agy', driver],
         ['pi', driver],
       ]),
-      config: makeConfig({ verify: 'true', verifyMode: 'pass-fail' }),
+      config: makeConfig(),
       runId: run.id,
       resume: true,
       watchdog: { intervalMs: 50 },
@@ -1114,7 +1087,7 @@ describe('orchestrator/follow-up stateful lifecycle', () => {
     activeOrchestrators.push(orch)
 
     const res = await orch.followUp('summarize status')
-    expect(res.outcome).toBe('solved')
+    expect(res.outcome).toBe('accepted')
 
     const globalMsgs = store
       .listChannelMessages(run.id, channels.global.id)
@@ -1122,7 +1095,7 @@ describe('orchestrator/follow-up stateful lifecycle', () => {
     expect(globalMsgs).toHaveLength(1)
   })
 
-  it('keeps depth-0 lead a0 alive across multi-cohort spawning, child completions/prunes, and Critic rejection revision past tight turn budget', async () => {
+  it('keeps depth-0 lead a0 alive across multi-cohort spawning and child completions past tight turn budget', async () => {
     const workDir = makeTempDir('sprawl-multicohort-a0-')
     const detection = await detectWorkspace(workDir)
     const wm = createWorkspaceManager({ runId: 'multicohort-a0-budget', detection })
@@ -1131,41 +1104,12 @@ describe('orchestrator/follow-up stateful lifecycle', () => {
     openStores.push(store)
 
     let a0Turns = 0
-    let criticCalls = 0
     let spawnedCohort2 = false
     let submittedFinalProposal = false
     const stallEvents: Array<{ readonly agentId: string; readonly reason: string }> = []
 
     const driverScript = async (ctx: FakeAgentContext): Promise<void> => {
       const { agentId } = ctx.options
-      if (agentId.startsWith('critic-')) {
-        criticCalls += 1
-        if (criticCalls === 1) {
-          ctx.queue.push({
-            type: 'text',
-            text: JSON.stringify({
-              verdict: 'rejected',
-              critique: 'Need a second specialist cohort to verify edge cases before approval.',
-              issues: ['Verify thermal stress edge case via second cohort'],
-              strengths: ['Cohort 1 synthesis is clear'],
-              confidence: 0.85,
-            }),
-          })
-        } else {
-          ctx.queue.push({
-            type: 'text',
-            text: JSON.stringify({
-              verdict: 'approved',
-              critique: 'Both cohorts synthesized and verified cleanly.',
-              issues: [],
-              strengths: ['Comprehensive multi-cohort verification'],
-              confidence: 0.97,
-            }),
-          })
-        }
-        ctx.queue.push({ type: 'turn_complete' })
-        return
-      }
 
       if (agentId === 'a0') {
         a0Turns += 1
@@ -1206,7 +1150,7 @@ describe('orchestrator/follow-up stateful lifecycle', () => {
     const onTurn = async (ctx: FakeAgentContext, message: string): Promise<void> => {
       if (ctx.options.agentId === 'a0') {
         a0Turns += 1
-        if (message.includes('REJECTED proposal') && !spawnedCohort2) {
+        if (!spawnedCohort2 && message.includes('All child branches')) {
           spawnedCohort2 = true
           await ctx.mcpCall('spawn_children', {
             children: [
@@ -1219,10 +1163,6 @@ describe('orchestrator/follow-up stateful lifecycle', () => {
                 angle: 'Vibration damping measurement',
               },
             ],
-          })
-        } else if (!spawnedCohort2 && message.includes('All child branches')) {
-          await ctx.mcpCall('propose_solution', {
-            summary: 'Cohort 1 synthesis ready for Critic review',
           })
         } else if (
           spawnedCohort2 &&
@@ -1247,15 +1187,14 @@ describe('orchestrator/follow-up stateful lifecycle', () => {
       ]),
       config: makeConfig({
         branchFactor: 2,
-        leadFraming: true,
         maxDepth: 2,
         maxAgents: 10,
         maxConcurrent: 3,
         headless: true,
       }),
-      prompt: 'Multi-cohort synthesis with Critic feedback',
+      prompt: 'Multi-cohort synthesis under tight turn budget',
       runId: 'multicohort-a0-budget',
-      // Tight turn budget (2): without coordinator/Critic turn refresh, a0 would die immediately!
+      // Tight turn budget (2): without coordinator turn refresh, a0 would die immediately!
       watchdog: { intervalMs: 50, defaultTurnBudget: 2, leadFramingTurnBudget: 2 },
       onEvent: (ev) => {
         if (ev.type === 'watchdog_stall_detected') {
@@ -1268,8 +1207,7 @@ describe('orchestrator/follow-up stateful lifecycle', () => {
     const result = await orch.start()
     expect(result.outcome).toBe('accepted')
     expect(result.winnerAgent?.id).toBe('a0')
-    expect(a0Turns).toBeGreaterThanOrEqual(4)
-    expect(criticCalls).toBe(2)
+    expect(a0Turns).toBeGreaterThanOrEqual(3)
     expect(
       stallEvents.some((ev) => ev.agentId === 'a0' && ev.reason === 'turn_budget_exceeded'),
     ).toBe(false)

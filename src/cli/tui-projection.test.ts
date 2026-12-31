@@ -5,8 +5,6 @@ import { stripTerminalSequences } from '@earendil-works/pi-tui'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   buildReadOnlyInspectState,
-  buildScoreTrajectoryFromStore,
-  collectBestScoreByAgent,
   formatElapsedLabel,
   formatRelativeAge,
   projectStoreChannels,
@@ -138,15 +136,6 @@ describe('cli/tui-projection', () => {
         'utf8',
       )
 
-      const proposals = store.listProposals(run.id)
-      const trajectory = buildScoreTrajectoryFromStore(run, proposals)
-      expect(trajectory).toHaveLength(2)
-      expect(trajectory[0]?.score).toBe(50)
-      expect(trajectory[1]?.score).toBe(75)
-
-      const bestScores = collectBestScoreByAgent(proposals, 'max')
-      expect(bestScores.get('a1')).toBe(75)
-
       const projected = projectStoreChannels({
         store,
         runId: run.id,
@@ -173,9 +162,6 @@ describe('cli/tui-projection', () => {
         Date.parse('2026-12-30T11:05:00.000Z'),
       )
       expect(state.readOnly).toBe(true)
-      expect(state.verifyMode).toBe('numeric')
-      expect(state.agents[0]?.isLeading).toBe(true)
-      expect(state.scoreTrajectory).toHaveLength(2)
       expect(state.findings).toHaveLength(1)
       expect(state.streamEntries).toHaveLength(3)
     } finally {
@@ -441,8 +427,6 @@ describe('cli/tui-projection', () => {
         winnerProfile: 'claude-lead',
         winnerProposalId: 'prop-win',
         winnerSummary: '# Synthesized Answer\n\nAll specialist findings integrated cleanly.',
-        criticVerdict: 'approved',
-        criticFeedback: 'Complete and verified.',
         promotionTarget: 'branch sprawl/run-proj-complete',
         reportPath: runDir.resultFilePath('SPRAWL_REPORT.md'),
         artifacts: ['docs/architecture.md'],
@@ -804,7 +788,7 @@ describe('cli/tui-projection', () => {
     }
   })
 
-  it('projects follow-up, proposal submission, and Critic lifecycle notices with clear badges in [1] Channel', () => {
+  it('projects follow-up and proposal submission notices with clear badges in [1] Channel', () => {
     const root = makeTempDir('sprawl-proj-lifecycle-badges-')
     const runDir = resolveRunDirectory('run-proj-badges', { cwd: root, homeDir: root })
     const store = SprawlStore.openForRunDir(runDir, {
@@ -849,32 +833,8 @@ describe('cli/tui-projection', () => {
         channelId: channels.rootScoped.id,
         senderAgentId: null,
         senderLabel: 'a0 (agy)',
-        body: 'Submitted proposal prop-1 for Adversarial Critic review.',
+        body: 'Delivered final solution prop-1.',
         metadata: { kind: 'proposal_submitted', nonWake: true, proposalId: 'prop-1' },
-      })
-      store.postChannelMessage({
-        runId: run.id,
-        channelId: channels.rootScoped.id,
-        senderAgentId: null,
-        senderLabel: 'critic (pi)',
-        body: 'Critic requested revisions.',
-        metadata: { kind: 'critic_rejected', nonWake: true, proposalId: 'prop-1' },
-      })
-      store.postChannelMessage({
-        runId: run.id,
-        channelId: channels.rootScoped.id,
-        senderAgentId: null,
-        senderLabel: 'critic (pi)',
-        body: 'Critic approved proposal prop-2.',
-        metadata: { kind: 'critic_approved', nonWake: true, proposalId: 'prop-2' },
-      })
-      store.postChannelMessage({
-        runId: run.id,
-        channelId: channels.rootScoped.id,
-        senderAgentId: null,
-        senderLabel: 'critic (pi)',
-        body: 'Critic timed out.',
-        metadata: { kind: 'critic_error', nonWake: true, proposalId: 'prop-3' },
       })
 
       const projected = projectStoreChannels({
@@ -886,13 +846,7 @@ describe('cli/tui-projection', () => {
         nowMs: Date.parse('2026-12-31T10:01:00.000Z'),
       })
 
-      expect(projected.channelMessages.map((m) => m.badge)).toEqual([
-        'FOLLOW-UP',
-        'PROPOSAL',
-        'CRITIC REJECTED',
-        'CRITIC APPROVED',
-        'CRITIC ERROR',
-      ])
+      expect(projected.channelMessages.map((m) => m.badge)).toEqual(['FOLLOW-UP', 'PROPOSAL'])
       expect(projected.channelMessages.filter((m) => m.body === 'why fail?')).toHaveLength(1)
     } finally {
       store.close()

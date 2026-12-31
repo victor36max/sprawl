@@ -2,13 +2,11 @@ import { describe, expect, it } from 'vitest'
 import { validateSpawnDiversity } from '@/mcp/diversity'
 import {
   buildFallbackDiverseChildren,
-  buildRootCohortSpecs,
   buildSynthesizerPrompt,
   buildWorkerInitialPrompt,
   buildWorkerSystemPrompt,
   detectRootHypothesisDomain,
   formatChildDeliverableForLeadPrompt,
-  formatCriticRejectedNotice,
   formatFollowUpTurnPrompt,
   formatLeadFramingNudgePrompt,
   formatLeadSynthesisDeferredPrompt,
@@ -36,10 +34,10 @@ const SAMPLE_RUN: RunRecord = {
   maxDepth: 3,
   maxAgents: 20,
   maxConcurrent: 6,
-  verifyCmd: 'bun run bench',
-  verifyMode: 'numeric',
-  verifyDirection: 'min',
-  targetScore: 10,
+  verifyCmd: null,
+  verifyMode: null,
+  verifyDirection: null,
+  targetScore: null,
   winnerProposalId: null,
   config: {},
   createdAt: '2026-12-30T00:00:00.000Z',
@@ -49,8 +47,8 @@ const SAMPLE_RUN: RunRecord = {
 const SAMPLE_AGENT: AgentRecord = {
   id: 'a1',
   runId: 'run-1',
-  parentId: null,
-  depth: 0,
+  parentId: 'a0',
+  depth: 1,
   role: 'worker',
   hypothesis: 'Direct root-cause diagnosis',
   angle: 'First-principles profiling',
@@ -71,19 +69,7 @@ const SAMPLE_AGENT: AgentRecord = {
 }
 
 describe('orchestrator/prompts', () => {
-  it('builds N diverse root cohort specs distributed across pool', () => {
-    const specs = buildRootCohortSpecs(SAMPLE_RUN.prompt, 3, [
-      { name: 'agy-high', harness: 'agy' },
-      { name: 'pi-default', harness: 'pi' },
-    ])
-    expect(specs).toHaveLength(3)
-    expect(specs[0]?.profile).toBe('agy-high')
-    expect(specs[1]?.profile).toBe('pi-default')
-    expect(specs[2]?.profile).toBe('agy-high')
-    expect(new Set(specs.map((s) => s.hypothesis)).size).toBe(3)
-  })
-
-  it('formats worker system, initial, digest, stall, and completion prompts', () => {
+  it('formats specialist worker system, initial, digest, stall, and completion prompts', () => {
     const sys = buildWorkerSystemPrompt({
       run: SAMPLE_RUN,
       agent: SAMPLE_AGENT,
@@ -91,12 +77,12 @@ describe('orchestrator/prompts', () => {
       sharedDir: '/tmp/shared',
     })
     expect(sys).toContain('isolated git worktree')
-    expect(sys).toContain('numeric verifier')
     expect(sys).toContain('spawn_children')
     expect(sys).toContain('"scoped"` (`#root` / `#cohort-*`)')
     expect(sys).toContain('division of work')
-    expect(sys).toContain('Reserve for verified breakthroughs')
-    expect(sys).toContain('Reserve for disproved approaches')
+    expect(sys).toContain('Deliver verified breakthroughs')
+    expect(sys).toContain('Record disproved approaches')
+    expect(sys).toContain('root lead `a0`')
 
     const sharedRun: RunRecord = {
       ...SAMPLE_RUN,
@@ -121,7 +107,7 @@ describe('orchestrator/prompts', () => {
 
     const sharedChildInit = buildWorkerInitialPrompt({
       run: sharedRun,
-      agent: { ...sharedAgent, id: 'a1.1', parentId: 'a1', depth: 1 },
+      agent: { ...sharedAgent, id: 'a1.1', parentId: 'a1', depth: 2 },
       parent: sharedAgent,
       findings: [],
       deadEnds: [],
@@ -169,9 +155,9 @@ describe('orchestrator/prompts', () => {
       agent: SAMPLE_AGENT,
       messages: [msg],
       channelsById: chMap,
-      directPrompts: ['Verifier exited 1'],
+      directPrompts: ['Focus on p99 tail latency'],
     })
-    expect(digest).toContain('Verifier exited 1')
+    expect(digest).toContain('Focus on p99 tail latency')
     expect(digest).toContain('[#findings] a2 (pi)')
 
     expect(
@@ -235,96 +221,50 @@ describe('orchestrator/prompts', () => {
     expect(validation.ok).toBe(true)
   })
 
-  it('generates domain-appropriate non-code research root hypotheses for open-ended research prompts while passing Diversity Contract', () => {
+  it('detects research vs engineering domain and builds domain-appropriate fallback children passing Diversity Contract', () => {
     const researchPrompt =
       'Research global semiconductor supply-chain policy shifts and forecast 2027 competitive market scenarios'
 
-    expect(detectRootHypothesisDomain(researchPrompt, { mode: 'non-repo', verifyCmd: null })).toBe(
-      'research',
-    )
-    // Even inside a git repo without --verify, an open-ended research/forecast prompt uses research lenses
-    expect(detectRootHypothesisDomain(researchPrompt, { mode: 'repo', verifyCmd: null })).toBe(
-      'research',
-    )
-    // Explicit --verify command always selects engineering lenses
-    expect(
-      detectRootHypothesisDomain(researchPrompt, { mode: 'repo', verifyCmd: 'bun run bench' }),
-    ).toBe('engineering')
-    // Engineering prompt in repo mode selects engineering lenses
+    expect(detectRootHypothesisDomain(researchPrompt, { mode: 'non-repo' })).toBe('research')
+    expect(detectRootHypothesisDomain(researchPrompt, { mode: 'repo' })).toBe('research')
     expect(
       detectRootHypothesisDomain('Refactor the SQLite query planner to reduce p99 latency', {
         mode: 'repo',
-        verifyCmd: null,
       }),
     ).toBe('engineering')
+    expect(
+      detectRootHypothesisDomain(
+        'Debug race condition in TypeScript compiler parser and fix unit test failure',
+        { mode: 'non-repo' },
+      ),
+    ).toBe('engineering')
 
-    const pool = [
-      { name: 'agy-high', harness: 'agy' as const },
-      { name: 'pi-default', harness: 'pi' as const },
-    ]
-    const researchSpecs = buildRootCohortSpecs(researchPrompt, 6, pool, undefined, {
-      mode: 'non-repo',
-      verifyCmd: null,
-    })
-
-    expect(researchSpecs).toHaveLength(6)
-    expect(new Set(researchSpecs.map((s) => s.hypothesis)).size).toBe(6)
-    expect(new Set(researchSpecs.map((s) => s.angle)).size).toBe(6)
-
-    // Ensure no mismatched software-refactoring boilerplate leaks into research root hypotheses
-    const combinedText = researchSpecs.map((s) => `${s.hypothesis} ${s.angle}`).join(' ')
-    expect(combinedText.toLowerCase()).not.toContain('refactoring')
-    expect(combinedText.toLowerCase()).not.toContain('minimal diff')
-    expect(combinedText.toLowerCase()).not.toContain('debugging')
-    expect(combinedText.toLowerCase()).toContain('empirical')
-    expect(combinedText.toLowerCase()).toContain('systems dynamics')
-    expect(combinedText.toLowerCase()).toContain('contrarian')
-
-    // All generated depth-0 research hypotheses satisfy the Diversity Contract against each other
-    const diversityCheck = validateSpawnDiversity({
-      run: { branchFactor: 6, maxDepth: 3, maxAgents: 20 },
-      parent: {
-        id: 'root',
-        depth: -1,
-        hypothesis: 'Root research problem statement',
-        angle: 'Top-level framing',
-      },
-      totalAgentsInRun: 0,
-      children: researchSpecs.map((s) => ({ hypothesis: s.hypothesis, angle: s.angle })),
-    })
-    expect(diversityCheck.ok).toBe(true)
-
-    // Fallback subproblem children for research runs also avoid software-engineering/systems jargon
     const researchRun: RunRecord = {
       ...SAMPLE_RUN,
       prompt: researchPrompt,
       mode: 'non-repo',
       branchFactor: 6,
-      verifyCmd: null,
-      verifyMode: null,
-      verifyDirection: null,
-      targetScore: null,
+    }
+    const leadAgent: AgentRecord = {
+      ...SAMPLE_AGENT,
+      id: LEAD_COORDINATOR_AGENT_ID,
+      parentId: null,
+      depth: 0,
+      hypothesis: LEAD_COORDINATOR_HYPOTHESIS,
+      angle: LEAD_COORDINATOR_ANGLE,
     }
     const researchFallback = buildFallbackDiverseChildren({
       run: researchRun,
-      parent: {
-        ...SAMPLE_AGENT,
-        hypothesis: researchSpecs[0]!.hypothesis,
-        angle: researchSpecs[0]!.angle,
-      },
-      totalAgentsInRun: 6,
+      parent: leadAgent,
+      totalAgentsInRun: 1,
       existingChildren: [],
     })
     expect(researchFallback).toHaveLength(6)
     expect(
       validateSpawnDiversity({
         run: researchRun,
-        parent: {
-          ...SAMPLE_AGENT,
-          hypothesis: researchSpecs[0]!.hypothesis,
-          angle: researchSpecs[0]!.angle,
-        },
-        totalAgentsInRun: 6,
+        parent: leadAgent,
+        totalAgentsInRun: 1,
         existingChildren: [],
         children: researchFallback,
       }).ok,
@@ -349,7 +289,7 @@ describe('orchestrator/prompts', () => {
     }
   })
 
-  it('builds Frame & Fan-Out prompts for a0, nudge reminders, and budget-clamped fallback children', () => {
+  it('builds lead-first prompts for a0 (both fan-out and solo), specialist child prompts, nudge reminders, and budget-clamped fallback children', () => {
     const leadAgent: AgentRecord = {
       ...SAMPLE_AGENT,
       id: LEAD_COORDINATOR_AGENT_ID,
@@ -367,14 +307,14 @@ describe('orchestrator/prompts', () => {
       parent: null,
       sharedDir: '/tmp/shared',
     })
-    expect(sysPrompt).toContain('Frame & Fan-Out Root Coordinator')
+    expect(sysPrompt).toContain('Role: Root Lead Orchestrator, Verifier & Final Judge')
+    expect(sysPrompt).toContain('You Own ALL Verification & Judging')
     expect(sysPrompt).toContain('1 to 3')
     expect(sysPrompt).toContain('prune_branch')
+    expect(sysPrompt).toContain('complete_branch')
+    expect(sysPrompt).toContain('Synthesis Readiness')
     expect(sysPrompt).toContain('yields to `sleeping` once your turn completes')
     expect(sysPrompt).not.toContain('transitions you immediately to `sleeping`')
-    // Objective verifier runs (verifyCmd !== null) must not claim open-ended Final Synthesis Ownership
-    expect(sysPrompt).not.toContain('Final Synthesis Ownership')
-    expect(sysPrompt).not.toContain('Synthesis Readiness')
 
     const initPrompt = buildWorkerInitialPrompt({
       run: SAMPLE_RUN,
@@ -384,17 +324,58 @@ describe('orchestrator/prompts', () => {
       deadEnds: [],
       resumed: false,
     })
-    expect(initPrompt).toContain('Frame & Fan-Out')
     expect(initPrompt).toContain('1 to 3')
+    expect(initPrompt).toContain('You own ALL verification and judging')
 
-    const childSysPrompt = buildWorkerSystemPrompt({
+    // Solo lead execution when maxDepth === 0 or maxAgents === 1
+    const soloRun: RunRecord = { ...SAMPLE_RUN, maxDepth: 0, maxAgents: 1 }
+    const soloSys = buildWorkerSystemPrompt({
+      run: soloRun,
+      agent: leadAgent,
+      parent: null,
+      sharedDir: '/tmp/shared',
+    })
+    expect(soloSys).toContain('Direct Lead Execution')
+    expect(soloSys).not.toContain('Phase 1 (Quick Frame & Fan-Out)')
+
+    const soloInit = buildWorkerInitialPrompt({
+      run: soloRun,
+      agent: leadAgent,
+      parent: null,
+      findings: [],
+      deadEnds: [],
+      resumed: false,
+    })
+    expect(soloInit).toContain('solve the problem directly')
+
+    const specialistChild: AgentRecord = {
+      ...SAMPLE_AGENT,
+      id: 'a1',
+      parentId: 'a0',
+      depth: 1,
+    }
+    const specialistSys = buildWorkerSystemPrompt({
       run: SAMPLE_RUN,
-      agent: { ...SAMPLE_AGENT, id: 'a1', parentId: 'a0', depth: 1 },
+      agent: specialistChild,
       parent: leadAgent,
       sharedDir: '/tmp/shared',
     })
-    expect(childSysPrompt).toContain('spawned by root framing coordinator `a0`')
-    expect(childSysPrompt).toContain('between 1 and 3 children')
+    expect(specialistSys).toContain('spawned by root lead orchestrator `a0`')
+    expect(specialistSys).toContain('between 1 and 3 children')
+    expect(specialistSys).toContain("Reserved for root lead `a0`'s final answer")
+    expect(specialistSys).toContain('routed to `#findings` as a branch deliverable')
+    expect(specialistSys).toContain('complete_branch')
+
+    const specialistInit = buildWorkerInitialPrompt({
+      run: SAMPLE_RUN,
+      agent: specialistChild,
+      parent: leadAgent,
+      findings: [],
+      deadEnds: [],
+      resumed: false,
+    })
+    expect(specialistInit).toContain('complete_branch')
+    expect(specialistInit).toContain('Root lead `a0` owns final verification, judging')
 
     const nudge = formatLeadFramingNudgePrompt({
       maxBranch: 4,
@@ -412,52 +393,6 @@ describe('orchestrator/prompts', () => {
       existingChildren: [],
     })
     expect(clampedFallback).toHaveLength(2)
-
-    // Open-ended leadFraming prompts: children deliver findings to #findings; a0 owns final synthesis
-    const openEndedLeadRun: RunRecord = {
-      ...SAMPLE_RUN,
-      verifyCmd: null,
-      verifyMode: null,
-      verifyDirection: null,
-      targetScore: null,
-      config: { leadFraming: true },
-    }
-    const openEndedLeadSys = buildWorkerSystemPrompt({
-      run: openEndedLeadRun,
-      agent: leadAgent,
-      parent: null,
-      sharedDir: '/tmp/shared',
-    })
-    expect(openEndedLeadSys).toContain('Final Synthesis Ownership')
-    expect(openEndedLeadSys).toContain('Synthesis Readiness')
-    expect(openEndedLeadSys).toContain('complete_branch')
-
-    const specialistChild: AgentRecord = {
-      ...SAMPLE_AGENT,
-      id: 'a1',
-      parentId: 'a0',
-      depth: 1,
-    }
-    const specialistSys = buildWorkerSystemPrompt({
-      run: openEndedLeadRun,
-      agent: specialistChild,
-      parent: leadAgent,
-      sharedDir: '/tmp/shared',
-    })
-    expect(specialistSys).toContain("Reserved for root lead `a0`'s final synthesis")
-    expect(specialistSys).toContain('routed to `#findings` as a branch deliverable')
-    expect(specialistSys).toContain('complete_branch')
-
-    const specialistInit = buildWorkerInitialPrompt({
-      run: openEndedLeadRun,
-      agent: specialistChild,
-      parent: leadAgent,
-      findings: [],
-      deadEnds: [],
-      resumed: false,
-    })
-    expect(specialistInit).toContain('complete_branch')
-    expect(specialistInit).toContain('Root lead `a0` owns final synthesis')
 
     const deliverableWithActive = formatChildDeliverableForLeadPrompt({
       child: specialistChild,
@@ -493,7 +428,7 @@ describe('orchestrator/prompts', () => {
     expect(deferredNotice).toContain('`a2` (running)')
   })
 
-  it('instructs a0 to post direct Q&A answers to #root and submit via propose_solution, and formats proposal/Critic channel notices', () => {
+  it('instructs a0 to post direct Q&A answers to #root and submit via propose_solution, and formats proposal finalized notices', () => {
     const followUpPrompt = formatFollowUpTurnPrompt({
       run: SAMPLE_RUN,
       message: 'why fail?',
@@ -529,71 +464,8 @@ describe('orchestrator/prompts', () => {
       updatedAt: SAMPLE_RUN.updatedAt,
     })
     expect(proposalNotice).toContain('prop-123')
-    expect(proposalNotice).toContain('Adversarial Critic review')
+    expect(proposalNotice).toContain('Finalized solution proposal')
     expect(proposalNotice).toContain('Explained root cause of prior run failure.')
     expect(proposalNotice).toContain('Artifacts: notes.md')
-
-    const rejectedNotice = formatCriticRejectedNotice(
-      {
-        id: 'prop-123',
-        runId: SAMPLE_RUN.id,
-        agentId: 'a0',
-        summary: 'Draft',
-        artifacts: [],
-        verifierExitCode: null,
-        verifierScore: null,
-        verifierOutput: null,
-        criticAgentId: 'critic-1',
-        criticVerdict: 'rejected',
-        criticFeedback: 'Missing concrete evidence',
-        humanDecision: null,
-        createdAt: SAMPLE_RUN.createdAt,
-        updatedAt: SAMPLE_RUN.updatedAt,
-      },
-      {
-        outcome: 'rejected',
-        verdict: 'rejected',
-        proposal: {
-          id: 'prop-123',
-          runId: SAMPLE_RUN.id,
-          agentId: 'a0',
-          summary: 'Draft',
-          artifacts: [],
-          verifierExitCode: null,
-          verifierScore: null,
-          verifierOutput: null,
-          criticAgentId: 'critic-1',
-          criticVerdict: 'rejected',
-          criticFeedback: 'Missing concrete evidence',
-          humanDecision: null,
-          createdAt: SAMPLE_RUN.createdAt,
-          updatedAt: SAMPLE_RUN.updatedAt,
-        },
-        criticAgent: { ...SAMPLE_AGENT, id: 'critic-1', role: 'critic' },
-        selectedProfile: { name: 'pi-default', harness: 'pi' },
-        diversified: true,
-        selectionReason: 'different_harness',
-        parsedVerdict: {
-          verdict: 'rejected',
-          critique: 'Explanation omitted the watchdog stall event.',
-          issues: ['Issue 1', 'Issue 2', 'Issue 3', 'Issue 4'],
-          strengths: [],
-          confidence: 0.85,
-        },
-        feedback: 'Explanation omitted the watchdog stall event.',
-        rawResponse: '{}',
-        advanceToHumanGate: false,
-        wakeProposer: true,
-        proposerFeedback: 'fix it',
-        error: null,
-        durationMs: 120,
-      },
-    )
-    expect(rejectedNotice).toContain('pi-default/pi')
-    expect(rejectedNotice).toContain('prop-123')
-    expect(rejectedNotice).toContain('Explanation omitted the watchdog stall event.')
-    expect(rejectedNotice).toContain('- Issue 1')
-    expect(rejectedNotice).toContain('- Issue 3')
-    expect(rejectedNotice).toContain('+1 more sent to `a0`')
   })
 })

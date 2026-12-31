@@ -49,7 +49,6 @@ describe('SPRAWL_REPORT.md renderer', () => {
         profileName: 'pi-default',
         harness: 'pi',
         hypothesis: 'In-memory LRU only',
-        score: 41.2,
       },
       {
         id: 'a1.2',
@@ -59,7 +58,6 @@ describe('SPRAWL_REPORT.md renderer', () => {
         profileName: 'claude-sonnet',
         harness: 'claude',
         hypothesis: 'Arena-allocated statement cache',
-        score: 88.5,
       },
       {
         id: 'a2',
@@ -83,9 +81,9 @@ describe('SPRAWL_REPORT.md renderer', () => {
 
     const tree = renderAgentTree(agents, 'a1.2')
     expect(tree).toContain('a1 [sleeping] (agy-high/gemini-pro) — Cache hot query plans')
-    expect(tree).toContain('├── a1.1 [pruned] (pi-default) — In-memory LRU only [score: 41.2]')
+    expect(tree).toContain('├── a1.1 [pruned] (pi-default) — In-memory LRU only')
     expect(tree).toContain(
-      '└── a1.2 [completed] (claude-sonnet) — Arena-allocated statement cache [score: 88.5] ★ WINNER',
+      '└── a1.2 [completed] (claude-sonnet) — Arena-allocated statement cache ★ WINNER',
     )
     expect(tree).toContain('a2 [failed] (codex-default) — Rewrite parser in SIMD')
     expect(tree).toContain('orphan-1 [completed] (pi-default) — Recovered orphan branch')
@@ -119,8 +117,7 @@ describe('SPRAWL_REPORT.md renderer', () => {
     expect(cyclicTree).toContain('c2')
   })
 
-  it('renders a complete native-Markdown SPRAWL_REPORT.md for verified repo runs and writes to disk', async () => {
-    const longOutput = `${'ok '.repeat(900)}score=94.2`
+  it('renders a complete native-Markdown SPRAWL_REPORT.md for repo runs and writes to disk', async () => {
     const input: SprawlReportInput = {
       runId: 'run-perf-01',
       prompt: 'Reduce p99 query latency below 10ms without regressing correctness.',
@@ -136,7 +133,7 @@ describe('SPRAWL_REPORT.md renderer', () => {
       totalTokensOut: 34_200,
       totalCostUsd: 2.3456,
       winner: {
-        agentId: 'a1.2',
+        agentId: 'a0',
         profileName: 'agy-high',
         harness: 'agy',
         model: 'gemini-3-pro',
@@ -144,11 +141,6 @@ describe('SPRAWL_REPORT.md renderer', () => {
         angle: 'Zero-allocation hot path',
         summary:
           'Eliminated per-row allocations in filter evaluation, dropping p99 from 31ms to 7.4ms.',
-        verifierMode: 'numeric',
-        verifierDirection: 'max',
-        verifierExitCode: 0,
-        verifierScore: 94.2,
-        verifierOutput: longOutput,
         promotionTarget: 'branch `sprawl/run-perf-01` (deadbeef1234)',
       },
       findings: [
@@ -168,24 +160,23 @@ describe('SPRAWL_REPORT.md renderer', () => {
       ],
       agents: [
         {
-          id: 'a1',
+          id: 'a0',
           parentId: null,
           depth: 0,
-          status: 'sleeping',
-          profileName: 'agy-high',
-          harness: 'agy',
-          hypothesis: 'Eliminate hot-loop allocations',
-        },
-        {
-          id: 'a1.2',
-          parentId: 'a1',
-          depth: 1,
           status: 'completed',
           profileName: 'agy-high',
           harness: 'agy',
           model: 'gemini-3-pro',
+          hypothesis: 'Lead orchestrator',
+        },
+        {
+          id: 'a1',
+          parentId: 'a0',
+          depth: 1,
+          status: 'completed',
+          profileName: 'agy-high',
+          harness: 'agy',
           hypothesis: 'Precompile parameterized filters',
-          score: 94.2,
         },
       ],
     }
@@ -198,8 +189,7 @@ describe('SPRAWL_REPORT.md renderer', () => {
     expect(report).toContain('120,500 / 34,200 / 154,700')
     expect(report).toContain('$2.3456')
     expect(report).toContain('## Winning Solution')
-    expect(report).toContain('**Verifier (numeric):** exit code `0`, score `94.2` (max)')
-    expect(report).toContain('... (truncated')
+    expect(report).toContain('branch `sprawl/run-perf-01` (deadbeef1234)')
     expect(report).toContain('## Key Findings (`#findings`)')
     expect(report).toContain('Flamegraph shows 64% CPU')
     expect(report).toContain('## Dead Ends & Pruned Branches (`#dead-ends`)')
@@ -214,8 +204,8 @@ describe('SPRAWL_REPORT.md renderer', () => {
     expect(await readFile(reportPath, 'utf8')).toBe(report)
   })
 
-  it('renders open-ended Critic + Human Gate runs and no-winner runs cleanly', () => {
-    const openEndedReport = renderSprawlReport({
+  it('renders non-repo artifact exports and no-winner runs cleanly', () => {
+    const nonRepoReport = renderSprawlReport({
       runId: 'run-research-02',
       prompt: 'Design an offline-first sync protocol.',
       mode: 'non-repo',
@@ -225,19 +215,16 @@ describe('SPRAWL_REPORT.md renderer', () => {
       completedAt: '2026-12-30T10:01:00.000Z',
       durationMs: 60_000,
       totalAgents: 2,
-      maxDepthReached: 0,
+      maxDepthReached: 1,
       totalTokensIn: 5_000,
       totalTokensOut: 2_000,
       totalCostUsd: 0.12,
       winner: {
-        agentId: 'a1',
+        agentId: 'a0',
         profileName: 'pi-default',
         harness: 'pi',
         hypothesis: 'Hybrid CRDT + causal log',
         summary: 'Proposed a compact causal broadcast design.',
-        criticVerdict: 'approved',
-        criticFeedback: 'Edge cases around partition healing are addressed.',
-        humanDecision: 'accepted',
         artifacts: ['/tmp/out/design.md'],
       },
       findings: [],
@@ -245,12 +232,10 @@ describe('SPRAWL_REPORT.md renderer', () => {
       agents: [],
     })
 
-    expect(openEndedReport).toContain('**Adversarial Critic:** `approved`')
-    expect(openEndedReport).toContain('**Human Gate:** `accepted`')
-    expect(openEndedReport).toContain('### Critic Notes')
-    expect(openEndedReport).toContain('### Exported Artifacts')
-    expect(openEndedReport).toContain('_No findings recorded._')
-    expect(openEndedReport).toContain('_No dead ends recorded._')
+    expect(nonRepoReport).toContain('### Exported Artifacts')
+    expect(nonRepoReport).toContain('/tmp/out/design.md')
+    expect(nonRepoReport).toContain('_No findings recorded._')
+    expect(nonRepoReport).toContain('_No dead ends recorded._')
 
     const noWinnerReport = renderSprawlReport({
       runId: 'run-empty',

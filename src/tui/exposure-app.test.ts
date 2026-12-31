@@ -2,7 +2,7 @@ import { colorToRgb, stripTerminalSequences, visibleWidth } from '@earendil-work
 import { describe, expect, it } from 'vitest'
 import { ExposureRecordTui } from './exposure-app'
 import { createExposureTheme } from './theme'
-import type { ExposureState, PromotionMode, SteerTarget } from './types'
+import type { ExposureState, SteerTarget } from './types'
 import { VirtualTerminal } from './virtual-terminal'
 
 function hasColorOrStyleSgr(line: string): boolean {
@@ -22,7 +22,6 @@ function createRunningState(overrides: Partial<ExposureState> = {}): ExposureSta
     runId: '8f3a',
     mode: 'repo',
     status: 'running',
-    verifyMode: 'numeric',
     branchFactor: 3,
     activeSlots: 4,
     maxConcurrent: 6,
@@ -30,7 +29,6 @@ function createRunningState(overrides: Partial<ExposureState> = {}): ExposureSta
     maxAgents: 20,
     currentDepth: 2,
     maxDepth: 3,
-    stopDelta: '+33.6%',
     elapsedLabel: '42m 18s',
     agents: [
       {
@@ -49,7 +47,6 @@ function createRunningState(overrides: Partial<ExposureState> = {}): ExposureSta
         hypothesis: 'Async DMA ring',
         harness: 'pi',
         status: 'running',
-        deltaLabel: '+19.4%',
         ageLabel: '18m',
         scopedChannelId: 'ch-a1',
       },
@@ -61,7 +58,6 @@ function createRunningState(overrides: Partial<ExposureState> = {}): ExposureSta
         harness: 'agy',
         status: 'running',
         isLeading: true,
-        deltaLabel: '+33.6%',
         ageLabel: '21m',
         scopedChannelId: 'ch-a1',
       },
@@ -82,7 +78,6 @@ function createRunningState(overrides: Partial<ExposureState> = {}): ExposureSta
         hypothesis: 'Quantized FP8 KV path',
         harness: 'pi',
         status: 'running',
-        deltaLabel: '+24.1%',
         ageLabel: '41m',
       },
       {
@@ -118,7 +113,7 @@ function createRunningState(overrides: Partial<ExposureState> = {}): ExposureSta
         senderLabel: 'a1.2',
         harness: 'agy',
         badge: 'RECORD #p4',
-        statusTag: 'CRITIC APPROVED · +33.6%',
+        statusTag: 'VERIFIED BY a0',
         highlighted: true,
         title: 'Warp-aligned block-table gather eliminates L2 bank conflicts',
         body: '128B warp-strided KV index lookup reduces prefill stall cycles 31% on 32k context prompts.',
@@ -136,7 +131,7 @@ function createRunningState(overrides: Partial<ExposureState> = {}): ExposureSta
         statusTag: 'PRUNED BY a1 · 11m ago',
         isConflict: true,
         title: 'Static slab pool regressed p99 latency',
-        body: 'Refuted by Adversarial Critic at 64 concurrent requests.',
+        body: 'Refuted by benchmark profiling at 64 concurrent requests.',
         createdAt: '2026-12-30T10:02:00.000Z',
       },
     ],
@@ -150,11 +145,6 @@ function createRunningState(overrides: Partial<ExposureState> = {}): ExposureSta
       },
       { id: 'st2', agentId: 'a1.2', timestamp: '10:04:05', kind: 'tool', text: 'propose_solution' },
     ],
-    scoreTrajectory: [
-      { label: 'w0', score: 11.2 },
-      { label: 'w1', score: 24.1 },
-      { label: 'w2', score: 33.6, deltaLabel: '+33.6%' },
-    ],
     ...overrides,
   }
 }
@@ -162,16 +152,10 @@ function createRunningState(overrides: Partial<ExposureState> = {}): ExposureSta
 describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
   it('renders cleanly across 60, 90, and 140 columns and NO_COLOR with zero width overflow', () => {
     const state = createRunningState({
-      status: 'paused_human',
-      pendingGate: {
-        proposalId: 'p4',
+      urgency: {
+        kind: 'critical_stall',
         agentId: 'a1.2',
-        harness: 'agy',
-        summary: 'Warp-aligned KV gather passed Critic',
-        deltaLabel: '+33.6%',
-        criticVerdict: 'approved',
-        criticNotes: 'Verified clean.',
-        diffStats: { filesChanged: 2, insertions: 84, deletions: 12 },
+        summary: 'No breakthroughs for 15m; watchdog ready to expand.',
       },
     })
 
@@ -215,7 +199,7 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
         const plain = frame.map(stripTerminalSequences).join('\n')
         expect(plain).toContain('SPRAWL')
         expect(plain).toContain('8f3a')
-        expect(plain).toContain('FILTER · GATE')
+        expect(plain).toContain('FILTER · STALL')
         if (width >= 80) {
           // Split layout shows both tree and inspector simultaneously
           expect(plain).toContain('a1.2')
@@ -275,7 +259,7 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
     }
   })
 
-  it('keeps #findings TRAJECTORY strip pinned while scrolling #findings in ExposureRecordTui', () => {
+  it('scrolls #findings smoothly in ExposureRecordTui', () => {
     const manyFindings = Array.from({ length: 12 }, (_, index) => ({
       id: 200 + index,
       channelKind: 'findings' as const,
@@ -296,16 +280,14 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
     })
     app.start()
     const before = app.tui.getScreenLines().join('\n')
-    expect(before).toContain('TRAJECTORY')
-    expect(before).toContain('w0→w2')
+    expect(before).toContain('GLYPHS:')
     expect(before).toContain('FINDING #f1')
 
     app.getActiveInspectorScrollView().scrollTo(24)
     app.tui.renderNow()
     const after = app.tui.getScreenLines().join('\n')
-    expect(after).toContain('TRAJECTORY')
-    expect(after).toContain('w0→w2')
     expect(after).not.toContain('FINDING #f1')
+    expect(after).toContain('FINDING #f')
     app.stop(false)
   })
 
@@ -346,7 +328,6 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
         activeSlots: 0,
         totalNodes: 3,
         currentDepth: 0,
-        stopDelta: undefined,
         agents: [
           {
             id: 'a1',
@@ -380,7 +361,6 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
         findings: [],
         deadEnds: [],
         streamEntries: [],
-        scoreTrajectory: [],
       }),
       terminal,
       themeOptions: { color: 'none' },
@@ -415,11 +395,11 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
     app.tui.renderNow()
     expect(app.tui.getScreenLines().join('\n')).toContain('Jump to live end')
 
-    // 3. Numeric Optimization (STOP Δ + score trajectory)
+    // 3. Active #findings + glyph legend
     app.selectPane('findings')
     plain = app.renderFrame(140, 28).join('\n')
-    expect(plain).toContain('STOP Δ +33.6%')
-    expect(plain).toContain('w0→w2')
+    expect(plain).toContain('GLYPHS:')
+    expect(plain).toContain('RECORD #p4')
 
     // 4. Stall / Watchdog Expansion
     app.updateState(
@@ -522,36 +502,14 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
     expect(printed.join('')).toContain('branch sprawl/8f3a')
   })
 
-  it('routes keyboard focus across nav, Steer dock, inline Prune confirm, Human Gate overlay, Narrow 0-4 flip, and Ctrl-C', () => {
+  it('routes keyboard focus across nav, Steer dock, inline Prune confirm, Narrow 0-4 flip, and Ctrl-C', () => {
     const terminal = new VirtualTerminal({ columns: 140, rows: 30 })
     const steered: Array<{ target: SteerTarget; message: string }> = []
-    const gateSteered: Array<{ id: string; feedback: string }> = []
     const pruned: Array<{ id: string; count: number }> = []
     const expanded: string[] = []
-    const gateAccepted: Array<{ id: string; mode: PromotionMode }> = []
-    const gateExpanded: string[] = []
     const quits: string[] = []
 
     const runningState = createRunningState()
-    const pausedGateState = createRunningState({
-      status: 'paused_human',
-      pendingGate: {
-        proposalId: 'p4',
-        agentId: 'a1.2',
-        harness: 'agy',
-        summary: 'Warp-aligned KV gather passed Critic',
-        deltaLabel: '+33.6%',
-        criticVerdict: 'approved',
-        criticNotes: 'Verified clean.',
-        diffStats: {
-          filesChanged: 6,
-          insertions: 284,
-          deletions: 32,
-          files: ['src/a.ts', 'src/b.ts', 'src/c.ts', 'src/d.ts', 'src/e.ts', 'src/f.ts'],
-        },
-        keyFindings: ['Finding 1', 'Finding 2', 'Finding 3', 'Finding 4'],
-      },
-    })
 
     const app = new ExposureRecordTui({
       state: runningState,
@@ -561,20 +519,11 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
         onSteer: (target, message) => {
           steered.push({ target, message })
         },
-        onSteerGate: (id, feedback) => {
-          gateSteered.push({ id, feedback })
-        },
         onPrune: (id, count) => {
           pruned.push({ id, count })
         },
         onExpand: (id) => {
           expanded.push(id)
-        },
-        onAcceptGate: (id, mode) => {
-          gateAccepted.push({ id, mode })
-        },
-        onExpandGate: (id) => {
-          gateExpanded.push(id)
         },
         onPauseOrQuit: (reason) => {
           quits.push(reason)
@@ -623,50 +572,6 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
     terminal.sendInput('y')
     expect(app.isPruneConfirmOpen()).toBe(false)
     expect(pruned).toEqual([{ id: 'a1', count: 3 }])
-
-    // Transition into paused_human with pendingGate
-    app.updateState(pausedGateState)
-
-    // Urgency Band direct s hotkey routes to onSteerGate(pendingGate.proposalId)
-    terminal.sendInput('s')
-    expect(app.isSteerOpen()).toBe(true)
-    for (const ch of 'verify memory ceiling') {
-      terminal.sendInput(ch)
-    }
-    terminal.sendInput('\r')
-    expect(gateSteered).toEqual([{ id: 'p4', feedback: 'verify memory ceiling' }])
-
-    // Human Gate overlay on short 20-row terminal still keeps [a]/[s]/[e]/[Esc] visible
-    terminal.resize(100, 20)
-    terminal.sendInput('a')
-    expect(app.isGateOverlayOpen()).toBe(true)
-    app.tui.renderNow()
-    const overlayScreen = app.tui.getScreenLines().map(stripTerminalSequences).join('\n')
-    expect(overlayScreen).toContain('Accept & Finish')
-    expect(overlayScreen).toContain('[Esc] Dismiss')
-
-    // Overlay s transitions to gate steer -> Enter calls onSteerGate
-    terminal.sendInput('s')
-    expect(app.isGateOverlayOpen()).toBe(false)
-    expect(app.isSteerOpen()).toBe(true)
-    for (const ch of 'add fp8 guard') {
-      terminal.sendInput(ch)
-    }
-    terminal.sendInput('\r')
-    expect(gateSteered).toEqual([
-      { id: 'p4', feedback: 'verify memory ceiling' },
-      { id: 'p4', feedback: 'add fp8 guard' },
-    ])
-
-    // Reopen gate -> toggle b -> accept a
-    terminal.sendInput('a')
-    terminal.sendInput('b')
-    terminal.sendInput('a')
-    expect(gateAccepted).toEqual([{ id: 'p4', mode: 'patch' }])
-
-    // Direct e expand gate
-    terminal.sendInput('e')
-    expect(gateExpanded).toEqual(['p4'])
 
     // Narrow 60-col viewport flips single-pane via 0-4 and Tab
     terminal.resize(60, 26)
@@ -738,17 +643,14 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
     expect(quits).toEqual(['user_quit'])
   })
 
-  it('aligns Urgency Band hints and s/a/e hotkeys on pendingGate and keeps Narrow NO_COLOR gate actions untruncated', () => {
+  it('aligns Urgency Band hints and s/x hotkeys on critical_stall', () => {
     const steered: Array<{ target: SteerTarget; message: string }> = []
-    const gateSteered: Array<{ id: string; feedback: string }> = []
     const expanded: string[] = []
-    const gateExpanded: string[] = []
 
     const terminal = new VirtualTerminal({ columns: 120, rows: 24 })
     const app = new ExposureRecordTui({
       state: createRunningState({
         status: 'running',
-        pendingGate: null,
         urgency: {
           kind: 'critical_stall',
           agentId: 'a1',
@@ -761,14 +663,8 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
         onSteer: (target, message) => {
           steered.push({ target, message })
         },
-        onSteerGate: (id, feedback) => {
-          gateSteered.push({ id, feedback })
-        },
         onExpand: (id) => {
           expanded.push(id)
-        },
-        onExpandGate: (id) => {
-          gateExpanded.push(id)
         },
       },
     })
@@ -778,11 +674,7 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
     expect(stallScreen).toContain('FILTER · STALL')
     expect(stallScreen).toContain('[s] Steer · [x] Expand')
 
-    // Without pendingGate: a/e are no-ops, x expands selected branch, s steers normally
-    terminal.sendInput('a')
-    expect(app.isGateOverlayOpen()).toBe(false)
-    terminal.sendInput('e')
-    expect(gateExpanded).toEqual([])
+    // x expands selected branch, s steers normally
     terminal.sendInput('x')
     expect(expanded).toEqual(['a1.2'])
     terminal.sendInput('s')
@@ -791,62 +683,6 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
     }
     terminal.sendInput('\r')
     expect(steered).toEqual([{ target: { scope: 'global' }, message: 'unblock stall' }])
-
-    // With pendingGate even while status === 'running': s, a, and e all route consistently to gate
-    app.updateState(
-      createRunningState({
-        status: 'running',
-        pendingGate: {
-          proposalId: 'p9',
-          agentId: 'a1.2',
-          harness: 'agy',
-          summary: 'Candidate ready for review',
-          deltaLabel: '+33.6%',
-          criticVerdict: 'approved',
-          criticNotes: 'Clean pass.',
-        },
-      }),
-    )
-    terminal.sendInput('s')
-    for (const ch of 'tighten bounds') {
-      terminal.sendInput(ch)
-    }
-    terminal.sendInput('\r')
-    expect(gateSteered).toEqual([{ id: 'p9', feedback: 'tighten bounds' }])
-
-    terminal.sendInput('e')
-    expect(gateExpanded).toEqual(['p9'])
-
-    // Open gate overlay on Narrow 60-col NO_COLOR viewport (overlay minWidth: 54)
-    terminal.resize(60, 22)
-    terminal.sendInput('a')
-    expect(app.isGateOverlayOpen()).toBe(true)
-    app.tui.renderNow()
-    const narrowOverlayScreen = app.tui.getScreenLines().join('\n')
-    expect(narrowOverlayScreen).toContain('[a] Accept')
-    expect(narrowOverlayScreen).toContain('[s] Revise')
-    expect(narrowOverlayScreen).toContain('[e] Expand')
-    expect(narrowOverlayScreen).toContain('[Esc] Dismiss')
-    app.stop(false)
-  })
-
-  it('invokes onAcceptBest when pressing a in numeric mode with a leading agent and no pending gate', () => {
-    const terminal = new VirtualTerminal({ columns: 120, rows: 28 })
-    let acceptBestCount = 0
-    const app = new ExposureRecordTui({
-      state: createRunningState({ verifyMode: 'numeric', pendingGate: null }),
-      terminal,
-      themeOptions: { color: 'none' },
-      actions: {
-        onAcceptBest: () => {
-          acceptBestCount += 1
-        },
-      },
-    })
-    app.start()
-    terminal.sendInput('a')
-    expect(app.isGateOverlayOpen()).toBe(false)
-    expect(acceptBestCount).toBe(1)
     app.stop(false)
   })
 
@@ -859,7 +695,6 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
           workspaceMode: 'worktree',
           sandbox: false,
           activePoolNames: ['agy', 'pi'],
-          criticProfileName: 'pi',
           defaultSaveScope: 'project',
         },
       }),
@@ -899,21 +734,13 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
     app.stop(false)
   })
 
-  it('disables s/p/x/a/c hotkeys and FILTRATION accent in read-only inspect mode even for running runs', () => {
+  it('disables s/p/x/c hotkeys and FILTRATION accent in read-only inspect mode even for running runs', () => {
     const terminal = new VirtualTerminal({ columns: 140, rows: 30 })
     const invoked: string[] = []
     const app = new ExposureRecordTui({
       state: createRunningState({
         status: 'running',
         readOnly: true,
-        pendingGate: {
-          proposalId: 'prop-ro',
-          agentId: 'a1.2',
-          harness: 'pi',
-          summary: 'Proposal',
-          criticVerdict: 'approved',
-          criticNotes: 'Approved',
-        },
       }),
       terminal,
       themeOptions: { color: 'truecolor' },
@@ -927,9 +754,6 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
         onExpand: () => {
           invoked.push('expand')
         },
-        onAcceptBest: () => {
-          invoked.push('acceptBest')
-        },
         onPauseOrQuit: () => {
           invoked.push('quit')
         },
@@ -942,16 +766,15 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
     const filtrationRgb = `${String(r)};${String(g)};${String(b)}`
     const lines = app.tui.getScreenLines()
     const bottomRail = lines[lines.length - 1] ?? ''
-    // Bottom rail must NOT highlight s/p/x/a/c in FILTRATION in read-only mode
+    // Bottom rail must NOT highlight s/p/x/c in FILTRATION in read-only mode
     expect(bottomRail).not.toContain(filtrationRgb)
 
     // Pressing mutating hotkeys must be ignored
-    for (const key of ['s', 'p', 'x', 'a', 'e', 'c']) {
+    for (const key of ['s', 'p', 'x', 'c']) {
       terminal.sendInput(key)
     }
     expect(app.isSteerOpen()).toBe(false)
     expect(app.isPruneConfirmOpen()).toBe(false)
-    expect(app.isGateOverlayOpen()).toBe(false)
     expect(app.isSettingsOverlayOpen()).toBe(false)
     expect(invoked).toEqual([])
 
@@ -995,7 +818,6 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
             workspaceMode: 'worktree',
             sandbox: false,
             activePoolNames: ['agy', 'pi'],
-            criticProfileName: 'pi',
             defaultSaveScope: 'project',
           },
         }),
@@ -1095,43 +917,33 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
     app.stop(false)
   })
 
-  it('cleans up divider height, pendingGateSteerProposalId, and overlays across overlapping transitions and readOnly/terminal updates', () => {
+  it('cleans up divider height, docks, and overlays across overlapping transitions and readOnly/terminal updates', () => {
     const terminal = new VirtualTerminal({ columns: 120, rows: 28 })
     const steered: Array<{ target: SteerTarget; message: string }> = []
-    const gateSteered: Array<{ id: string; feedback: string }> = []
 
-    const gateProposal = {
-      proposalId: 'p4',
-      agentId: 'a1.2',
-      harness: 'agy',
-      summary: 'Warp-aligned KV gather passed Critic',
-      deltaLabel: '+33.6%',
-      criticVerdict: 'approved' as const,
-      criticNotes: 'Verified clean.',
-      diffStats: { filesChanged: 2, insertions: 84, deletions: 12, files: ['src/kv.cu'] },
-    }
     const baseSettings = {
       workspaceMode: 'worktree' as const,
       sandbox: false,
       activePoolNames: ['agy', 'pi'],
       defaultSaveScope: 'project' as const,
     }
-    const gateState = createRunningState({
-      status: 'paused_human',
-      pendingGate: gateProposal,
+    const stallState = createRunningState({
+      status: 'running',
+      urgency: {
+        kind: 'critical_stall',
+        agentId: 'a1.2',
+        summary: 'Branch stalled for 15m.',
+      },
       settings: baseSettings,
     })
 
     const app = new ExposureRecordTui({
-      state: gateState,
+      state: stallState,
       terminal,
       themeOptions: { color: 'none' },
       actions: {
         onSteer: (target, message) => {
           steered.push({ target, message })
-        },
-        onSteerGate: (id, feedback) => {
-          gateSteered.push({ id, feedback })
         },
       },
     })
@@ -1147,19 +959,19 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
     const fullDividerRows = countDividerRows()
     expect(fullDividerRows).toBe(25)
 
-    // 1. Open gate steer via s -> workspace shrinks by 3 rows for SteerDock
+    // 1. Open steer via s -> workspace shrinks by 3 rows for SteerDock
     terminal.sendInput('s')
     expect(app.isSteerOpen()).toBe(true)
     const dockedDividerRows = countDividerRows()
     expect(dockedDividerRows).toBe(fullDividerRows - 3)
 
-    // 2. Open Prune confirm while gate steer is open -> SteerDock closes, divider regains 3 rows, pendingGateSteerProposalId clears
+    // 2. Open Prune confirm while steer is open -> SteerDock closes, divider regains 3 rows
     app.openPruneConfirm()
     expect(app.isSteerOpen()).toBe(false)
     expect(app.isPruneConfirmOpen()).toBe(true)
     expect(countDividerRows()).toBe(fullDividerRows)
 
-    // Cancel prune, then open normal non-gate steer -> submitting must route to onSteer (not stale onSteerGate)
+    // Cancel prune, then open normal steer -> submitting routes to onSteer
     terminal.sendInput('n')
     expect(app.isPruneConfirmOpen()).toBe(false)
     app.openSteer('global')
@@ -1168,123 +980,26 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
     }
     terminal.sendInput('\r')
     expect(steered).toEqual([{ target: { scope: 'global' }, message: 'normal steer' }])
-    expect(gateSteered).toEqual([])
 
-    // 3. Reopen gate steer -> openGateOverlay closes SteerDock and invalidates divider height
+    // 3. Reopen steer -> openSettingsOverlay closes SteerDock and invalidates divider height
     terminal.sendInput('s')
     expect(app.isSteerOpen()).toBe(true)
     expect(countDividerRows()).toBe(fullDividerRows - 3)
-    app.openGateOverlay()
-    expect(app.isSteerOpen()).toBe(false)
-    expect(app.isGateOverlayOpen()).toBe(true)
-
-    // 4. openSettingsOverlay replaces gate overlay (no overlapping overlays)
     app.openSettingsOverlay()
-    expect(app.isGateOverlayOpen()).toBe(false)
+    expect(app.isSteerOpen()).toBe(false)
     expect(app.isSettingsOverlayOpen()).toBe(true)
 
-    // 5. openGateOverlay replaces settings overlay (no overlapping overlays)
-    app.openGateOverlay()
-    expect(app.isSettingsOverlayOpen()).toBe(false)
-    expect(app.isGateOverlayOpen()).toBe(true)
-
-    // 6. readOnly transition closes open gate overlay even when pendingGate stays populated, restoring nav focus
+    // 4. readOnly transition closes open Settings overlay and restores nav focus
     terminal.clearWrites()
-    app.updateState({ ...gateState, readOnly: true })
+    app.updateState({ ...stallState, readOnly: true })
     app.tui.renderNow()
-    expect(app.isGateOverlayOpen()).toBe(false)
+    expect(app.isSettingsOverlayOpen()).toBe(false)
     expect(countDividerRows()).toBe(fullDividerRows)
     expect(terminal.getCombinedOutput()).not.toContain('\u001b[2J')
 
     const beforeNav = app.getSelectedAgentId()
     terminal.sendInput('k')
     expect(app.getSelectedAgentId()).not.toBe(beforeNav)
-
-    // 7. Terminal run status also closes an open gate overlay even if pendingGate remains populated
-    app.updateState(gateState)
-    app.openGateOverlay()
-    expect(app.isGateOverlayOpen()).toBe(true)
-    app.updateState({ ...gateState, status: 'completed' })
-    expect(app.isGateOverlayOpen()).toBe(false)
-    app.stop(false)
-  })
-
-  it('closes stale gate steer dock and clears pendingGateSteerProposalId when pendingGate clears or changes while run remains steerable', () => {
-    const terminal = new VirtualTerminal({ columns: 120, rows: 28 })
-    const steered: Array<{ target: SteerTarget; message: string }> = []
-    const gateSteered: Array<{ id: string; feedback: string }> = []
-
-    const proposalP4 = {
-      proposalId: 'p4',
-      agentId: 'a1.2',
-      harness: 'agy',
-      summary: 'Candidate p4',
-      deltaLabel: '+33.6%',
-      criticVerdict: 'approved' as const,
-      criticNotes: 'Clean.',
-    }
-    const proposalP5 = {
-      proposalId: 'p5',
-      agentId: 'a1.2',
-      harness: 'pi',
-      summary: 'Candidate p5',
-      deltaLabel: '+41.2%',
-      criticVerdict: 'approved' as const,
-      criticNotes: 'Faster.',
-    }
-
-    const stateWithP4 = createRunningState({
-      status: 'running',
-      pendingGate: proposalP4,
-    })
-
-    const app = new ExposureRecordTui({
-      state: stateWithP4,
-      terminal,
-      themeOptions: { color: 'none' },
-      actions: {
-        onSteer: (target, message) => {
-          steered.push({ target, message })
-        },
-        onSteerGate: (id, feedback) => {
-          gateSteered.push({ id, feedback })
-        },
-      },
-    })
-
-    app.start()
-
-    // Case A: Gate steer opened for p4 -> pendingGate clears to null while run stays running (steerable)
-    terminal.sendInput('s')
-    expect(app.isSteerOpen()).toBe(true)
-    app.updateState({ ...stateWithP4, pendingGate: null })
-    expect(app.isSteerOpen()).toBe(false)
-
-    // Nav focus restored and opening a fresh steer routes to onSteer (never stale onSteerGate('p4', ...))
-    terminal.sendInput('s')
-    expect(app.isSteerOpen()).toBe(true)
-    for (const ch of 'fresh run steer') {
-      terminal.sendInput(ch)
-    }
-    terminal.sendInput('\r')
-    expect(steered).toEqual([{ target: { scope: 'global' }, message: 'fresh run steer' }])
-    expect(gateSteered).toEqual([])
-
-    // Case B: Gate steer opened for p4 -> pendingGate changes to p5 while run stays steerable
-    app.updateState(stateWithP4)
-    terminal.sendInput('s')
-    expect(app.isSteerOpen()).toBe(true)
-    app.updateState({ ...stateWithP4, pendingGate: proposalP5 })
-    expect(app.isSteerOpen()).toBe(false)
-
-    // Reopening steer via s now targets p5, never stale p4
-    terminal.sendInput('s')
-    expect(app.isSteerOpen()).toBe(true)
-    for (const ch of 'steer p5') {
-      terminal.sendInput(ch)
-    }
-    terminal.sendInput('\r')
-    expect(gateSteered).toEqual([{ id: 'p5', feedback: 'steer p5' }])
     app.stop(false)
   })
 
@@ -1299,7 +1014,6 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
         const completedState = createRunningState({
           status: 'completed',
           activeSlots: 0,
-          pendingGate: null,
           urgency: null,
           completion: {
             outcome: 'completed',
@@ -1544,8 +1258,6 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
               winnerHarness: 'claude',
               winnerProposalId: 'prop-long',
               winnerSummary: longMarkdown,
-              criticVerdict: 'approved',
-              criticFeedback: 'All checks passed.',
               promotionTarget: 'branch sprawl/8f3a',
               reportPath: '/tmp/8f3a/SPRAWL_REPORT.md',
               resumeCommand: 'sprawl resume 8f3a',
@@ -1724,21 +1436,13 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
       }
     }
 
-    // 2. Pressing 'n' while Steer dock, Prune confirm, Gate overlay, or Settings overlay is focused must NOT trigger return-to-Launcher
+    // 2. Pressing 'n' while Steer dock, Prune confirm, or Settings overlay is focused must NOT trigger return-to-Launcher
     const guardTerm = new VirtualTerminal({ columns: 120, rows: 28 })
     let guardReturns = 0
     const steeredMessages: string[] = []
     const guardState = createRunningState({
       status: 'running',
       canReturnToLauncher: true,
-      pendingGate: {
-        proposalId: 'p-guard',
-        agentId: 'a1.2',
-        harness: 'agy',
-        summary: 'Ready proposal',
-        criticVerdict: 'approved',
-        criticNotes: 'Clean',
-      },
     })
     const guardApp = new ExposureRecordTui({
       state: guardState,
@@ -1772,13 +1476,7 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
     expect(guardApp.isPruneConfirmOpen()).toBe(false)
     expect(guardApp.isReturnConfirmOpen()).toBe(false)
 
-    // Gate overlay and Settings overlay prevent top-level 'n'
-    guardTerm.sendInput('a')
-    expect(guardApp.isGateOverlayOpen()).toBe(true)
-    guardTerm.sendInput('n')
-    expect(guardApp.isReturnConfirmOpen()).toBe(false)
-    guardTerm.sendInput('\u001b')
-
+    // Settings overlay prevents top-level 'n'
     guardTerm.sendInput('c')
     expect(guardApp.isSettingsOverlayOpen()).toBe(true)
     guardTerm.sendInput('n')
@@ -1791,7 +1489,6 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
     guardApp.updateState({
       ...guardState,
       status: 'completed',
-      pendingGate: null,
       completion: {
         outcome: 'completed',
         winnerAgentId: 'a0',
@@ -1848,7 +1545,6 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
       activeSlots: 0,
       canReturnToLauncher: true,
       urgency: null,
-      pendingGate: null,
       streamEntries: longStream,
       completion: {
         outcome: 'completed',
@@ -1856,8 +1552,6 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
         winnerHarness: 'agy',
         winnerProposalId: 'p4',
         winnerSummary: 'Adopted warp-aligned gather with +33.6% speedup.',
-        criticVerdict: 'approved',
-        criticFeedback: 'All benchmarks and unit tests passed.',
         promotionTarget: 'branch sprawl/8f3a',
         reportPath: '/tmp/8f3a/SPRAWL_REPORT.md',
         resumeCommand: 'sprawl resume 8f3a',
@@ -1910,25 +1604,14 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
         }
         appComp.stop(false)
 
-        // 2. Live run tabs [1] Channel, [2] #findings, [3] #dead-ends, [4] Stream + overlays (HumanGate & Settings)
+        // 2. Live run tabs [1] Channel, [2] #findings, [3] #dead-ends, [4] Stream + Settings overlay
         const liveMatrixState = createRunningState({
           streamEntries: longStream,
           canReturnToLauncher: true,
-          pendingGate: {
-            proposalId: 'p-matrix',
-            agentId: 'a1.2',
-            harness: 'agy',
-            summary: 'Adopted warp-aligned gather with +33.6% speedup.',
-            deltaLabel: '+33.6%',
-            criticVerdict: 'approved',
-            criticNotes: 'Clean verification pass across benchmark suite.',
-            diffStats: { filesChanged: 2, insertions: 42, deletions: 8, files: ['src/kv.cu'] },
-          },
           settings: {
             workspaceMode: 'worktree',
             sandbox: false,
             activePoolNames: ['agy', 'pi'],
-            criticProfileName: 'pi',
             defaultSaveScope: 'project',
           },
         })
@@ -1968,19 +1651,6 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
           }
         }
 
-        // HumanGateOverlay opened via 'a'
-        liveTerm.sendInput('a')
-        expect(appLive.isGateOverlayOpen()).toBe(true)
-        appLive.tui.renderNow()
-        const gateScreen = appLive.tui.getScreenLines()
-        checkLiveScreen(gateScreen)
-        const gatePlain = gateScreen.map(stripTerminalSequences).join('\n')
-        expect(gatePlain).toContain('GATE')
-        expect(gatePlain).toContain('Accept')
-        expect(gatePlain).not.toContain('...')
-        liveTerm.sendInput('\u001b')
-        expect(appLive.isGateOverlayOpen()).toBe(false)
-
         // SettingsOverlay opened via 'c' (verifies 50-col overlay on 60-col viewport has zero mid-token truncation)
         liveTerm.sendInput('c')
         expect(appLive.isSettingsOverlayOpen()).toBe(true)
@@ -2018,7 +1688,6 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
   it('recomputes full-height background fills on live vertical resize (140x30->140x36, 60x24->60x30) and openSteer -> tab switch -> Esc close with zero unstyled voids across left and right panes', () => {
     const shortLiveState = createRunningState({
       urgency: null,
-      pendingGate: null,
       channelMessages: [],
       findings: [],
       deadEnds: [],
@@ -2087,7 +1756,6 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
       createRunningState({
         status: 'completed',
         urgency: null,
-        pendingGate: null,
         findings: [],
         completion: {
           outcome: 'completed',

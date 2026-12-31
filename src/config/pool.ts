@@ -20,7 +20,6 @@ export interface ResolvedHarnessPool {
   readonly source: PoolResolutionSource
   readonly profiles: readonly HarnessProfile[]
   readonly allProfiles: Readonly<Record<string, HarnessProfile>>
-  readonly criticProfile?: HarnessProfile
 }
 
 export interface DetectHarnessesOptions {
@@ -37,7 +36,6 @@ export interface ResolveHarnessPoolOptions {
   readonly configuredProfileNames?: readonly string[]
   readonly cliPool?: readonly string[]
   readonly configDefaultPool?: readonly string[]
-  readonly criticProfile?: string
   readonly detectAvailable?: () => readonly AutoDetectHarnessKind[]
 }
 
@@ -160,24 +158,10 @@ export function resolveHarnessPool(options: ResolveHarnessPoolOptions): Resolved
     allProfiles[profile.name] = profile
   }
 
-  let resolvedCritic: HarnessProfile | undefined
-  if (options.criticProfile !== undefined) {
-    const critic = lookupProfile(options.criticProfile, configuredProfiles)
-    if (critic === undefined) {
-      throw new ConfigError(
-        'UNKNOWN_PROFILE',
-        `Unknown criticProfile "${options.criticProfile}". ${formatAvailableProfilesHint(configuredProfiles)}`,
-      )
-    }
-    resolvedCritic = critic
-    allProfiles[critic.name] = critic
-  }
-
   return {
     source,
     profiles: resolvedPool,
     allProfiles,
-    ...(resolvedCritic !== undefined ? { criticProfile: resolvedCritic } : {}),
   }
 }
 
@@ -304,44 +288,4 @@ export function createPoolDistributor(
       return this.allocate(requests)
     },
   }
-}
-
-export function selectCriticProfile(
-  pool: ResolvedHarnessPool,
-  proposerProfileName: string,
-): HarnessProfile {
-  if (pool.criticProfile !== undefined) {
-    return pool.criticProfile
-  }
-
-  const proposerProfile = Object.hasOwn(pool.allProfiles, proposerProfileName)
-    ? pool.allProfiles[proposerProfileName]
-    : undefined
-  if (proposerProfile !== undefined) {
-    const differentHarness = pool.profiles.find(
-      (candidate) => candidate.harness !== proposerProfile.harness,
-    )
-    if (differentHarness !== undefined) {
-      return differentHarness
-    }
-
-    const differentModel =
-      pool.profiles.find(
-        (candidate) => candidate.model !== undefined && candidate.model !== proposerProfile.model,
-      ) ?? pool.profiles.find((candidate) => candidate.model !== proposerProfile.model)
-    if (differentModel !== undefined) {
-      return differentModel
-    }
-  }
-
-  const differentName = pool.profiles.find((candidate) => candidate.name !== proposerProfileName)
-  if (differentName !== undefined) {
-    return differentName
-  }
-
-  const fallback = pool.profiles[0]
-  if (fallback === undefined) {
-    throw new ConfigError('INVALID_OPTIONS', 'Cannot select critic from an empty harness pool.')
-  }
-  return fallback
 }

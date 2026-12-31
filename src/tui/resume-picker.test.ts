@@ -15,8 +15,6 @@ const SAMPLE_RUNS: readonly RecentRunItem[] = [
     maxAgents: 20,
     maxDepthReached: 2,
     maxDepth: 3,
-    bestScore: 94.2,
-    verifyDirection: 'max',
     updatedAt: '2026-12-30T14:55:00.000Z',
     ageLabel: '5m',
     reportPath: null,
@@ -31,8 +29,6 @@ const SAMPLE_RUNS: readonly RecentRunItem[] = [
     maxAgents: 20,
     maxDepthReached: 2,
     maxDepth: 3,
-    bestScore: null,
-    verifyDirection: null,
     updatedAt: '2026-12-30T12:00:00.000Z',
     ageLabel: '3h',
     reportPath: '/tmp/.sprawl/runs/run-20261230-done/result/SPRAWL_REPORT.md',
@@ -47,8 +43,6 @@ const SAMPLE_RUNS: readonly RecentRunItem[] = [
     maxAgents: 12,
     maxDepthReached: 1,
     maxDepth: 2,
-    bestScore: null,
-    verifyDirection: null,
     updatedAt: '2026-12-30T10:00:00.000Z',
     ageLabel: '5h',
     reportPath: null,
@@ -96,7 +90,7 @@ describe('ResumePickerPane', () => {
     expect(startedNew).toBe(6)
   })
 
-  it('renders status hatches (░░/▓▓/╳╳), scores, depth, age, and dispatches Resume vs Inspect', () => {
+  it('renders status hatches (░░/▓▓/╳╳), depth, age, and dispatches Resume vs Inspect', () => {
     const resumed: string[] = []
     const inspected: string[] = []
 
@@ -115,7 +109,8 @@ describe('ResumePickerPane', () => {
         expect(plain).toContain('▓▓')
         expect(plain).toContain('╳╳')
         expect(plain).toContain('run-20261230-paused')
-        expect(plain).toContain('94.2')
+        expect(plain).toContain('d2/3')
+        expect(plain).toContain('5m')
         for (const line of lines) {
           expect(visibleWidth(line)).toBeLessThanOrEqual(width)
           if (color === 'none') {
@@ -169,8 +164,6 @@ describe('ResumePickerPane', () => {
         maxAgents: 20,
         maxDepthReached: 2,
         maxDepth: 3,
-        bestScore: 142.8,
-        verifyDirection: 'max',
         updatedAt: '2026-12-30T16:00:00.000Z',
         ageLabel: '14m',
         reportPath: '/tmp/SPRAWL_REPORT.md',
@@ -185,8 +178,6 @@ describe('ResumePickerPane', () => {
         maxAgents: 6,
         maxDepthReached: 0,
         maxDepth: 2,
-        bestScore: null,
-        verifyDirection: null,
         updatedAt: '2026-12-30T15:00:00.000Z',
         ageLabel: '1h',
         reportPath: null,

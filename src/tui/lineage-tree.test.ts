@@ -9,7 +9,6 @@ function makeTreeState(): ExposureState {
     runId: '8f3a',
     mode: 'repo',
     status: 'running',
-    verifyMode: 'numeric',
     branchFactor: 3,
     activeSlots: 4,
     maxConcurrent: 6,
@@ -17,7 +16,6 @@ function makeTreeState(): ExposureState {
     maxAgents: 20,
     currentDepth: 2,
     maxDepth: 3,
-    stopDelta: '+33.6%',
     elapsedLabel: '42m 18s',
     agents: [
       {
@@ -36,7 +34,6 @@ function makeTreeState(): ExposureState {
         hypothesis: 'Async DMA ring',
         harness: 'pi',
         status: 'running',
-        deltaLabel: '+19.4%',
         ageLabel: '18m',
       },
       {
@@ -47,7 +44,6 @@ function makeTreeState(): ExposureState {
         harness: 'agy',
         status: 'running',
         isLeading: true,
-        deltaLabel: '+33.6%',
         ageLabel: '21m',
       },
       {
@@ -110,6 +106,14 @@ describe('LineageTreePane', () => {
       const rowLines = pane.list.render(width)
       for (const line of [...headerLines, ...rowLines]) {
         expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+      }
+      const headerPlain = headerLines.map(stripTerminalSequences).join('\n')
+      if (width <= 36) {
+        expect(headerPlain).toContain('LINEAGE')
+        expect(headerPlain).toContain('ST · AGE')
+      } else {
+        expect(headerPlain).toContain('LINEAGE · LOAD HATCH')
+        expect(headerPlain).toContain('STATUS · AGE')
       }
       const joined = rowLines.map(stripTerminalSequences).join('\n')
       expect(joined).toContain('░░')
@@ -221,7 +225,6 @@ describe('LineageTreePane', () => {
           harness: 'agy',
           status: 'running',
           isLeading: true,
-          deltaLabel: '+33.6%',
           ageLabel: '21m',
         },
         {
@@ -249,7 +252,6 @@ describe('LineageTreePane', () => {
   it('renders completed specialist children cleanly as done (never STALL or ╳╳ conflict) across 60, 90, and 140 cols plus NO_COLOR', () => {
     const completedState: ExposureState = {
       ...makeTreeState(),
-      verifyMode: 'open-ended',
       agents: [
         {
           id: 'a0',

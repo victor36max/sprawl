@@ -2,7 +2,6 @@ import { normalizeTextForSimilarity } from '@/mcp/diversity'
 import { countWakeEligibleUnreadMessages } from '@/orchestrator/router'
 import {
   DEFAULT_LEAD_FRAMING_TURN_BUDGET,
-  DEFAULT_MAX_LEAD_CRITIC_REVISIONS,
   DEFAULT_STALL_IDLE_MS,
   DEFAULT_STALL_TURN_BUDGET,
   type CapKind,
@@ -15,30 +14,168 @@ import {
   LEAD_COORDINATOR_AGENT_ID,
   TERMINAL_AGENT_STATUSES,
   type AgentRecord,
+  type EventRecord,
   type ProposalRecord,
   type RunRecord,
   type SprawlStore,
 } from '@/store/index'
-import { meetsTargetScore } from '@/verify/numeric-score'
+
+function readNonEmptyStringArray(value: unknown): readonly string[] {
+  if (!Array.isArray(value)) {
+    return []
+  }
+  return value.filter((item): item is string => typeof item === 'string' && item.length > 0)
+}
 
 /**
- * Returns `true` when `proposal` has already satisfied an objective run's terminal
- * winning condition (`pass-fail` exit 0, or `numeric` score meeting/beating `targetScore`).
- * Leading `numeric` best-of-sprawl proposals whose target has not been reached return `false`
- * so the swarm continues competing and stall detection stays active.
+ * Returns `true` when `proposal` is an unaccepted intermediate best-so-far proposal from an
+ * unfinished legacy numeric `--verify` run that must not be auto-accepted on `sprawl resume`.
  */
-export function isObjectiveWinningProposal(run: RunRecord, proposal: ProposalRecord): boolean {
-  if (run.verifyCmd === null || proposal.verifierExitCode !== 0) {
-    return false
+export function isUnacceptedLegacyNumericWinner(run: RunRecord, proposal: ProposalRecord): boolean {
+  return (
+    run.verifyMode === 'numeric' &&
+    proposal.humanDecision !== 'accepted' &&
+    run.status !== 'completed'
+  )
+}
+
+/**
+ * Collects proposal IDs that are already excluded from active evaluation or open-proposal
+ * tracking based on persisted run events and active follow-up metadata:
+ * - Child proposals already routed to root lead `a0` (`child_proposal_routed_to_lead`)
+ * - Lead proposals explicitly deferred pending active child tracks (`lead_synthesis_deferred`)
+ * - Prior-wave proposals recorded before the latest `follow_up_started` wave (via persisted
+ *   `existingProposalIds` / `previousWinnerProposalId`, `solution_proposed` event order, or
+ *   earlier creation timestamp for historical databases).
+ */
+export function collectExcludedProposalIds(params: {
+  readonly store: SprawlStore
+  readonly run: RunRecord | null
+  readonly runId: string
+  readonly events?: readonly EventRecord[]
+  readonly proposals?: readonly ProposalRecord[]
+}): {
+  readonly excludedProposalIds: Set<string>
+  readonly hasFollowUpWave: boolean
+} {
+  const excludedProposalIds = new Set<string>()
+  const events = params.events ?? params.store.listEvents(params.runId)
+
+  let hasFollowUpWave = false
+  let latestFollowUpEvent: EventRecord | undefined
+
+  const activeFollowUp = params.run?.config['activeFollowUp']
+  if (
+    typeof activeFollowUp === 'object' &&
+    activeFollowUp !== null &&
+    !Array.isArray(activeFollowUp)
+  ) {
+    hasFollowUpWave = true
+    const followUpEntries = new Map<string, unknown>(Object.entries(activeFollowUp))
+    const prevWinner = followUpEntries.get('previousWinnerProposalId')
+    if (typeof prevWinner === 'string' && prevWinner.length > 0) {
+      excludedProposalIds.add(prevWinner)
+    }
+    for (const id of readNonEmptyStringArray(followUpEntries.get('existingProposalIds'))) {
+      excludedProposalIds.add(id)
+    }
   }
-  if (run.verifyMode === 'numeric') {
-    return (
-      proposal.verifierScore !== null &&
-      run.targetScore !== null &&
-      meetsTargetScore(proposal.verifierScore, run.targetScore, run.verifyDirection ?? 'max')
-    )
+
+  for (const event of events) {
+    if (
+      event.kind === 'child_proposal_routed_to_lead' ||
+      event.kind === 'lead_synthesis_deferred'
+    ) {
+      const pid = event.payload['proposalId']
+      if (typeof pid === 'string' && pid.length > 0) {
+        excludedProposalIds.add(pid)
+      }
+    } else if (event.kind === 'follow_up_started') {
+      hasFollowUpWave = true
+      latestFollowUpEvent = event
+      const prevWinner = event.payload['previousWinnerProposalId']
+      if (typeof prevWinner === 'string' && prevWinner.length > 0) {
+        excludedProposalIds.add(prevWinner)
+      }
+      for (const id of readNonEmptyStringArray(event.payload['existingProposalIds'])) {
+        excludedProposalIds.add(id)
+      }
+    }
   }
-  return true
+
+  if (latestFollowUpEvent !== undefined) {
+    for (const event of events) {
+      if (event.id >= latestFollowUpEvent.id) {
+        break
+      }
+      if (event.kind === 'solution_proposed') {
+        const pid = event.payload['proposalId']
+        if (typeof pid === 'string' && pid.length > 0) {
+          excludedProposalIds.add(pid)
+        }
+      }
+    }
+
+    const proposals = params.proposals ?? params.store.listProposals(params.runId)
+    for (const proposal of proposals) {
+      if (proposal.createdAt < latestFollowUpEvent.createdAt) {
+        excludedProposalIds.add(proposal.id)
+      }
+    }
+  }
+
+  return { excludedProposalIds, hasFollowUpWave }
+}
+
+/**
+ * Shared closed-proposal predicate used by both crash recovery (`recoverResumedRunState`)
+ * and watchdog stall detection (`SwarmWatchdog.hasOpenProposal`).
+ *
+ * Returns `true` when `proposal` is already resolved, superseded, excluded, or closed and
+ * must neither be re-evaluated on resume nor suppress stall detection:
+ * - Explicitly excluded (routed child deliverable, deferred lead synthesis, or prior follow-up wave)
+ * - Closed by a non-accepted human decision (`steered`, `expanded`, `rejected`)
+ * - Previously accepted in an earlier wave (`humanDecision === 'accepted'` when no longer `run.winnerProposalId`)
+ * - Rejected by a legacy Adversarial Critic (`criticVerdict === 'rejected'`)
+ * - Failed by a legacy objective verifier (`verifierExitCode !== null && verifierExitCode !== 0`)
+ * - Scored as an intermediate unaccepted legacy numeric `--verify` attempt
+ *   (`verifierExitCode === 0 && verifierScore !== null && humanDecision === null`)
+ */
+export function isProposalClosedForRun(
+  proposal: ProposalRecord,
+  run: RunRecord | null,
+  excludedProposalIds?: ReadonlySet<string>,
+): boolean {
+  if (excludedProposalIds?.has(proposal.id) === true) {
+    return true
+  }
+  if (
+    proposal.humanDecision === 'steered' ||
+    proposal.humanDecision === 'expanded' ||
+    proposal.humanDecision === 'rejected'
+  ) {
+    return true
+  }
+  if (
+    proposal.humanDecision === 'accepted' &&
+    (run === null || run.winnerProposalId !== proposal.id)
+  ) {
+    return true
+  }
+  if (proposal.criticVerdict === 'rejected') {
+    return true
+  }
+  if (proposal.verifierExitCode !== null && proposal.verifierExitCode !== 0) {
+    return true
+  }
+  if (
+    proposal.verifierExitCode === 0 &&
+    proposal.verifierScore !== null &&
+    proposal.humanDecision === null
+  ) {
+    return true
+  }
+  return false
 }
 
 export interface WatchdogStallDecision {
@@ -68,7 +205,6 @@ interface AgentProgressTracker {
   turnsSinceProgress: number
   totalTurns: number
   leadFramingNudgesSent: number
-  consecutiveCriticRevisions: number
   lastProgressMs: number
   lastActivityMs: number
   lastSleepingActivityMs: number | null
@@ -94,7 +230,7 @@ export interface SwarmWatchdogOptions {
 }
 
 /**
- * Tracks per-agent progress (novel `#findings`, score improvements, turns, wall-clock)
+ * Tracks per-agent progress (novel `#findings`, turns, wall-clock)
  * and evaluates stall conditions + run-level caps (`--max-time`, `--max-cost`,
  * `--max-depth`, `--max-agents`).
  */
@@ -107,7 +243,6 @@ export class SwarmWatchdog {
   private readonly defaultIdleMs: number
   private readonly idleMsByDepth: Readonly<Record<number, number>>
   private readonly maxAutoExpansionsPerAgent: number
-  private readonly maxLeadCriticRevisions: number
   private maxTimeMs: number | undefined
   private maxCostUsd: number | undefined
   private readonly startedAtMs: number
@@ -134,10 +269,6 @@ export class SwarmWatchdog {
     this.defaultIdleMs = Math.max(1, options.config?.defaultIdleMs ?? DEFAULT_STALL_IDLE_MS)
     this.idleMsByDepth = options.config?.idleMsByDepth ?? {}
     this.maxAutoExpansionsPerAgent = Math.max(0, options.config?.maxAutoExpansionsPerAgent ?? 1)
-    this.maxLeadCriticRevisions = Math.max(
-      0,
-      Math.floor(options.config?.maxLeadCriticRevisions ?? DEFAULT_MAX_LEAD_CRITIC_REVISIONS),
-    )
     this.maxTimeMs = options.maxTimeMs
     this.maxCostUsd = options.maxCostUsd
     this.startedAtMs = options.startedAtMs
@@ -179,6 +310,10 @@ export class SwarmWatchdog {
     if (this.leadFramingDisabledAgents.has(agent.id)) {
       return false
     }
+    const run = this.store.getRun(this.runId)
+    if (run !== null && (run.maxDepth < 1 || run.maxAgents < 2)) {
+      return false
+    }
     return isLeadCoordinatorAgent(agent) && this.store.getAgentChildren(agent.id).length === 0
   }
 
@@ -194,7 +329,7 @@ export class SwarmWatchdog {
       return null
     }
     const tracker = this.getOrCreateTracker(agent.id)
-    if (!this.canDeferForLeadFramingNudge(run, agent, tracker)) {
+    if (!this.canDeferForLeadFramingNudge(agent, tracker)) {
       return null
     }
     const { framingTurns } = this.getLeadFramingProgress(agent, tracker)
@@ -229,7 +364,6 @@ export class SwarmWatchdog {
         turnsSinceProgress: 0,
         totalTurns: 0,
         leadFramingNudgesSent: 0,
-        consecutiveCriticRevisions: 0,
         lastProgressMs: now,
         lastActivityMs: now,
         lastSleepingActivityMs: null,
@@ -268,7 +402,7 @@ export class SwarmWatchdog {
       tracker.turnsSinceProgress += 1
       const framingTurns = Math.max(tracker.totalTurns, agent.turnCount)
       if (framingTurns >= this.leadFramingTurnBudget && !tracker.stallReported) {
-        if (this.hasOpenProposal(run, agent.id)) {
+        if (this.hasOpenProposal(agent.id)) {
           return null
         }
         tracker.stallReported = true
@@ -297,7 +431,7 @@ export class SwarmWatchdog {
     const budget = this.getTurnBudgetForDepth(agent.depth)
     if (tracker.turnsSinceProgress >= budget && !tracker.stallReported) {
       // Do not flag workers with actively open proposals
-      if (this.hasOpenProposal(run, agent.id)) {
+      if (this.hasOpenProposal(agent.id)) {
         return null
       }
       tracker.stallReported = true
@@ -305,7 +439,7 @@ export class SwarmWatchdog {
         run,
         agent,
         'turn_budget_exceeded',
-        `Completed ${String(tracker.turnsSinceProgress)} turns at depth ${String(agent.depth)} (budget ${String(budget)}) without score improvement or novel #findings.`,
+        `Completed ${String(tracker.turnsSinceProgress)} turns at depth ${String(agent.depth)} (budget ${String(budget)}) without novel #findings or resolution.`,
       )
     }
 
@@ -370,15 +504,14 @@ export class SwarmWatchdog {
   }
 
   /**
-   * Returns `true` if `agentId` currently has an open proposal (awaiting verifier,
-   * Critic, or Human Gate) in this run.
+   * Returns `true` if `agentId` currently has an open proposal awaiting evaluation
+   * or finalization in this run.
    */
   hasOpenProposalForAgent(agentId: string): boolean {
-    const run = this.store.getRun(this.runId)
-    if (run === null) {
+    if (this.store.getRun(this.runId) === null) {
       return false
     }
-    return this.hasOpenProposal(run, agentId)
+    return this.hasOpenProposal(agentId)
   }
 
   /**
@@ -397,9 +530,9 @@ export class SwarmWatchdog {
 
   /**
    * Advances `lastProgressMs` and `lastActivityMs` while an agent is legitimately waiting on
-   * external work (active child cohorts or an open verifier/Critic/Human Gate proposal),
-   * without resetting `turnsSinceProgress` or `stallReported`, so wait time never triggers an
-   * immediate false `time_budget_exceeded` stall once waiting ends.
+   * external work (active child cohorts or an open proposal), without resetting
+   * `turnsSinceProgress` or `stallReported`, so wait time never triggers an immediate false
+   * `time_budget_exceeded` stall once waiting ends.
    */
   refreshWaitClock(agentId: string): void {
     const now = this.nowMs()
@@ -420,13 +553,12 @@ export class SwarmWatchdog {
   }
 
   /**
-   * Records concrete progress (score improvement, novel finding, child spawn, or human steering).
+   * Records concrete progress (novel finding, child spawn, or human steering).
    */
   recordProgress(agentId: string): void {
     const now = this.nowMs()
     const tracker = this.getOrCreateTracker(agentId)
     tracker.turnsSinceProgress = 0
-    tracker.consecutiveCriticRevisions = 0
     tracker.lastProgressMs = now
     tracker.lastActivityMs = now
     tracker.lastSleepingActivityMs = null
@@ -436,38 +568,11 @@ export class SwarmWatchdog {
   /**
    * Records active parent/lead coordination progress (receiving novel child `#findings` or
    * routed deliverables, pruning/completing/failing child tracks, or all-children completion),
-   * resetting `turnsSinceProgress` and `consecutiveCriticRevisions` so multi-cohort
-   * coordinators are not prematurely killed on turn-budget exhaustion.
+   * resetting `turnsSinceProgress` so multi-cohort coordinators are not prematurely killed on
+   * turn-budget exhaustion.
    */
   recordCoordinatorProgress(agentId: string): void {
     this.recordProgress(agentId)
-  }
-
-  /**
-   * Handles a Critic rejection feedback cycle for `agentId`.
-   * - For root lead coordinator `a0`, resets `turnsSinceProgress` up to `maxLeadCriticRevisions`
-   *   consecutive rejections without intervening child spawns/completions or novel `#findings`,
-   *   giving `a0` room to revise while preserving a hard safety ceiling against infinite loops.
-   * - For non-lead workers (or once the consecutive revision ceiling is exhausted), refreshes
-   *   the wait clock only while preserving `turnsSinceProgress`.
-   */
-  recordCriticRevisionCycle(agentId: string): boolean {
-    const agent = this.store.getAgent(agentId)
-    if (agent !== null && isLeadCoordinatorAgent(agent)) {
-      const tracker = this.getOrCreateTracker(agentId)
-      if (tracker.consecutiveCriticRevisions < this.maxLeadCriticRevisions) {
-        const now = this.nowMs()
-        tracker.consecutiveCriticRevisions += 1
-        tracker.turnsSinceProgress = 0
-        tracker.lastProgressMs = now
-        tracker.lastActivityMs = now
-        tracker.lastSleepingActivityMs = null
-        tracker.stallReported = false
-        return true
-      }
-    }
-    this.refreshWaitClock(agentId)
-    return false
   }
 
   recordAutoExpansion(agentId: string): void {
@@ -510,7 +615,7 @@ export class SwarmWatchdog {
 
     // Check if the agent has an actively open or terminal-winning proposal.
     const deliveryState = this.collectDeliveryState()
-    if (this.hasOpenProposal(run, agent.id, deliveryState.excludedProposalIds)) {
+    if (this.hasOpenProposal(agent.id, deliveryState.excludedProposalIds)) {
       return null
     }
 
@@ -531,7 +636,7 @@ export class SwarmWatchdog {
     // An unexpanded lead coordinator that completed at least one framing turn but still
     // has framing turn budget left defers to the quiescence `lead_framing_nudge` rather
     // than immediately auto-expanding on turn 1 (e.g., on one-shot/clean-exiting drivers).
-    if (this.canDeferForLeadFramingNudge(run, agent, tracker)) {
+    if (this.canDeferForLeadFramingNudge(agent, tracker)) {
       return null
     }
     tracker.stallReported = true
@@ -600,7 +705,7 @@ export class SwarmWatchdog {
         this.refreshParentWaitClock(agent.id)
         continue
       }
-      if (this.hasOpenProposal(run, agent.id, deliveryState.excludedProposalIds)) {
+      if (this.hasOpenProposal(agent.id, deliveryState.excludedProposalIds)) {
         this.refreshWaitClock(agent.id)
         continue
       }
@@ -651,7 +756,7 @@ export class SwarmWatchdog {
             run,
             agent,
             'time_budget_exceeded',
-            `Worker "${agent.id}" sat sleeping for ${String(idleForMs)}ms (>= depth-${String(agent.depth)} idle budget ${String(idleBudget)}ms) without score improvement, novel #findings, or an open proposal.`,
+            `Worker "${agent.id}" sat sleeping for ${String(idleForMs)}ms (>= depth-${String(agent.depth)} idle budget ${String(idleBudget)}ms) without novel #findings or an open proposal.`,
           ),
         )
       }
@@ -670,15 +775,11 @@ export class SwarmWatchdog {
     return { framingTurns, attemptsUsed }
   }
 
-  private canDeferForLeadFramingNudge(
-    run: RunRecord,
-    agent: AgentRecord,
-    tracker: AgentProgressTracker,
-  ): boolean {
+  private canDeferForLeadFramingNudge(agent: AgentRecord, tracker: AgentProgressTracker): boolean {
     if (!this.isUnexpandedLeadCoordinator(agent) || tracker.stallReported) {
       return false
     }
-    if (this.hasOpenProposal(run, agent.id)) {
+    if (this.hasOpenProposal(agent.id)) {
       return false
     }
     const { framingTurns, attemptsUsed } = this.getLeadFramingProgress(agent, tracker)
@@ -687,7 +788,8 @@ export class SwarmWatchdog {
 
   private collectDeliveryState(): DeliveryState {
     const deliveredAgentIds = new Set<string>()
-    const excludedProposalIds = new Set<string>()
+    const run = this.store.getRun(this.runId)
+    const events = this.store.listEvents(this.runId)
 
     for (const [agentId, tracker] of this.trackers) {
       if (tracker.deliveredOutput) {
@@ -708,9 +810,10 @@ export class SwarmWatchdog {
       }
     }
 
-    for (const event of this.store.listEvents(this.runId, {
-      kind: 'child_proposal_routed_to_lead',
-    })) {
+    for (const event of events) {
+      if (event.kind !== 'child_proposal_routed_to_lead') {
+        continue
+      }
       if (event.agentId !== null) {
         deliveredAgentIds.add(event.agentId)
       }
@@ -718,26 +821,19 @@ export class SwarmWatchdog {
       if (typeof payloadAgentId === 'string') {
         deliveredAgentIds.add(payloadAgentId)
       }
-      const payloadProposalId = event.payload['proposalId']
-      if (typeof payloadProposalId === 'string') {
-        excludedProposalIds.add(payloadProposalId)
-      }
     }
 
-    for (const event of this.store.listEvents(this.runId, {
-      kind: 'lead_synthesis_deferred',
-    })) {
-      const payloadProposalId = event.payload['proposalId']
-      if (typeof payloadProposalId === 'string') {
-        excludedProposalIds.add(payloadProposalId)
-      }
-    }
+    const { excludedProposalIds } = collectExcludedProposalIds({
+      store: this.store,
+      run,
+      runId: this.runId,
+      events,
+    })
 
     return { deliveredAgentIds, excludedProposalIds }
   }
 
   private isCoordinatorActive(
-    run: RunRecord,
     coordinator: AgentRecord,
     excludedProposalIds: ReadonlySet<string>,
     allowUnreadWake: boolean,
@@ -750,7 +846,7 @@ export class SwarmWatchdog {
     if (tracker?.stallReported === true) {
       return false
     }
-    if (this.hasOpenProposal(run, coordinator.id, excludedProposalIds)) {
+    if (this.hasOpenProposal(coordinator.id, excludedProposalIds)) {
       return true
     }
     if (coordinator.status === 'running') {
@@ -789,30 +885,22 @@ export class SwarmWatchdog {
       const parent = this.store.getAgent(agent.parentId)
       if (
         parent !== null &&
-        this.isCoordinatorActive(
-          run,
-          parent,
-          deliveryState.excludedProposalIds,
-          allowUnreadWake,
-          now,
-        )
+        this.isCoordinatorActive(parent, deliveryState.excludedProposalIds, allowUnreadWake, now)
       ) {
         return true
       }
     }
 
-    if (run.config['leadFraming'] !== false) {
-      const lead = this.store.getAgent(LEAD_COORDINATOR_AGENT_ID)
-      if (
-        lead !== null &&
-        lead.id !== agent.id &&
-        lead.id !== agent.parentId &&
-        lead.runId === run.id &&
-        isLeadCoordinatorAgent(lead) &&
-        this.isCoordinatorActive(run, lead, deliveryState.excludedProposalIds, allowUnreadWake, now)
-      ) {
-        return true
-      }
+    const lead = this.store.getAgent(LEAD_COORDINATOR_AGENT_ID)
+    if (
+      lead !== null &&
+      lead.id !== agent.id &&
+      lead.id !== agent.parentId &&
+      lead.runId === run.id &&
+      isLeadCoordinatorAgent(lead) &&
+      this.isCoordinatorActive(lead, deliveryState.excludedProposalIds, allowUnreadWake, now)
+    ) {
+      return true
     }
 
     return false
@@ -830,47 +918,24 @@ export class SwarmWatchdog {
     return children.some((child) => !TERMINAL_AGENT_STATUSES.has(child.status))
   }
 
-  private hasOpenProposal(
-    run: RunRecord,
-    agentId: string,
-    excludedProposalIds?: ReadonlySet<string>,
-  ): boolean {
+  private hasOpenProposal(agentId: string, excludedProposalIds?: ReadonlySet<string>): boolean {
+    const run = this.store.getRun(this.runId)
+    if (run === null) {
+      return false
+    }
     const proposals = this.store.listProposals(this.runId, { agentId })
+    if (proposals.length === 0) {
+      return false
+    }
     const resolvedExcludedIds =
       excludedProposalIds ??
-      (run.verifyCmd === null ? this.collectDeliveryState().excludedProposalIds : undefined)
-    return proposals.some((proposal) => {
-      if (this.ignoredProposalIds.has(proposal.id)) {
-        return false
-      }
-      if (resolvedExcludedIds?.has(proposal.id)) {
-        return false
-      }
-      if (run.verifyCmd !== null) {
-        // Pending verifier evaluation (verifierExitCode === null) or terminal-winning
-        // objective proposal. Competing numeric best-of-sprawl leaders stay eligible for
-        // watchdog stall detection until targetScore is met or caps/exhaustion finalize.
-        return proposal.verifierExitCode === null || isObjectiveWinningProposal(run, proposal)
-      }
-      // Open-ended mode: pending Critic (only while unstarted or critic agent is still
-      // non-terminal) or approved proposal awaiting/accepted at the Human Gate.
-      if (proposal.criticVerdict === null) {
-        return true
-      }
-      if (proposal.criticVerdict === 'pending') {
-        if (proposal.criticAgentId === null) {
-          return true
-        }
-        const criticAgent = this.store.getAgent(proposal.criticAgentId)
-        return criticAgent !== null && !TERMINAL_AGENT_STATUSES.has(criticAgent.status)
-      }
-      return (
-        proposal.criticVerdict === 'approved' &&
-        (proposal.humanDecision === null ||
-          proposal.humanDecision === 'pending' ||
-          proposal.humanDecision === 'accepted')
-      )
-    })
+      collectExcludedProposalIds({ store: this.store, run, runId: this.runId, proposals })
+        .excludedProposalIds
+    return proposals.some(
+      (proposal) =>
+        !this.ignoredProposalIds.has(proposal.id) &&
+        !isProposalClosedForRun(proposal, run, resolvedExcludedIds),
+    )
   }
 
   private resolveStallAction(

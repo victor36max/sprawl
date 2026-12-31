@@ -9,7 +9,6 @@ function makeState(overrides: Partial<ExposureState> = {}): ExposureState {
     runId: '8f3a',
     mode: 'repo',
     status: 'running',
-    verifyMode: 'numeric',
     branchFactor: 3,
     activeSlots: 4,
     maxConcurrent: 6,
@@ -17,7 +16,6 @@ function makeState(overrides: Partial<ExposureState> = {}): ExposureState {
     maxAgents: 20,
     currentDepth: 2,
     maxDepth: 3,
-    stopDelta: '+33.6%',
     elapsedLabel: '42m 18s',
     agents: [],
     channelMessages: [],
@@ -42,20 +40,26 @@ describe('TopZoneStripComponent & UrgencyBandComponent', () => {
       expect(plain).toContain('8f3a')
       expect(plain).toContain('▓▓▓▓░░')
       expect(plain).toContain('4/6')
-      expect(plain).toContain('+33.6%')
     }
 
     // Caching preserves array reference for unchanged state & width
     const first = strip.render(140)
     expect(strip.render(140)).toBe(first)
 
-    // Wide shows DEPTH and STOP Δ; Narrow collapses gracefully
+    // Wide shows DEPTH and elapsed; Medium shows NODES and elapsed; Narrow collapses gracefully
     const widePlain = stripTerminalSequences(strip.render(140)[0] ?? '')
+    expect(widePlain).toContain('NODES 9/20')
     expect(widePlain).toContain('DEPTH 2/3')
-    expect(widePlain).toContain('STOP Δ +33.6%')
+    expect(widePlain).toContain('42m 18s')
+
+    const mediumPlain = stripTerminalSequences(strip.render(90)[0] ?? '')
+    expect(mediumPlain).toContain('NODES 9/20')
+    expect(mediumPlain).toContain('42m 18s')
+    expect(mediumPlain).not.toContain('DEPTH')
 
     const narrowPlain = stripTerminalSequences(strip.render(60)[0] ?? '')
     expect(narrowPlain).not.toContain('DEPTH')
+    expect(narrowPlain).not.toContain('NODES')
   })
 
   it('shows [CAP] badge when caps are reached', () => {
@@ -68,7 +72,7 @@ describe('TopZoneStripComponent & UrgencyBandComponent', () => {
     }
   })
 
-  it('hides urgency band completely (0 rows) when idle and shows FILTER · GATE when active', () => {
+  it('hides urgency band completely (0 rows) when idle and shows FILTER · STALL when active', () => {
     const theme = createExposureTheme({ color: 'truecolor' })
     const band = new UrgencyBandComponent(makeState(), theme)
     expect(band.isActive()).toBe(false)
@@ -76,15 +80,11 @@ describe('TopZoneStripComponent & UrgencyBandComponent', () => {
 
     band.setState(
       makeState({
-        status: 'paused_human',
-        pendingGate: {
-          proposalId: 'p4',
-          agentId: 'a1.2',
-          harness: 'agy',
-          summary: 'Warp-aligned KV gather passed Critic',
-          deltaLabel: '+33.6%',
-          criticVerdict: 'approved',
-          criticNotes: 'Verified on 32k context prompts.',
+        status: 'running',
+        urgency: {
+          kind: 'critical_stall',
+          agentId: 'a1',
+          summary: 'No breakthroughs for 15m; watchdog ready to expand.',
         },
       }),
     )
@@ -95,31 +95,10 @@ describe('TopZoneStripComponent & UrgencyBandComponent', () => {
       expect(lines).toHaveLength(1)
       expect(visibleWidth(lines[0] ?? '')).toBeLessThanOrEqual(width)
       const plain = stripTerminalSequences(lines[0] ?? '')
-      expect(plain).toContain('FILTER · GATE')
-      expect(plain).toContain('a1.2')
+      expect(plain).toContain('FILTER · STALL')
+      expect(plain).toContain('a1')
+      expect(plain).toContain(width < 80 ? '[s/x]' : '[s] Steer · [x] Expand')
     }
-
-    // Critical stall without pendingGate uses stall-appropriate default hints
-    band.setState(
-      makeState({
-        status: 'running',
-        pendingGate: null,
-        urgency: {
-          kind: 'critical_stall',
-          agentId: 'a1',
-          summary: 'No breakthroughs for 15m; watchdog ready to expand.',
-        },
-      }),
-    )
-    const stallWide = stripTerminalSequences(band.render(140)[0] ?? '')
-    expect(stallWide).toContain('FILTER · STALL')
-    expect(stallWide).toContain('[s] Steer · [x] Expand')
-    expect(stallWide).not.toContain('[a] Accept')
-
-    const stallNarrow = stripTerminalSequences(band.render(60)[0] ?? '')
-    expect(stallNarrow).toContain('FILTER · STALL')
-    expect(stallNarrow).toContain('[s/x]')
-    expect(visibleWidth(stallNarrow)).toBeLessThanOrEqual(60)
   })
 
   it('renders VerticalDividerComponent at requested height', () => {
@@ -131,7 +110,7 @@ describe('TopZoneStripComponent & UrgencyBandComponent', () => {
     expect(divider.render(1)).toBe(lines)
   })
 
-  it('shows [INSPECT] badge and strips interactive gate hotkeys from UrgencyBand in readOnly mode', () => {
+  it('shows [INSPECT] badge and strips interactive stall hotkeys from UrgencyBand in readOnly mode', () => {
     const theme = createExposureTheme({ color: 'truecolor' })
     const { r, g, b } = colorToRgb(theme.colors.FILTRATION)
     const filtrationRgb = `${String(r)};${String(g)};${String(b)}`
@@ -139,14 +118,10 @@ describe('TopZoneStripComponent & UrgencyBandComponent', () => {
     const readOnlyState = makeState({
       readOnly: true,
       status: 'paused_human',
-      pendingGate: {
-        proposalId: 'p4',
+      urgency: {
+        kind: 'critical_stall',
         agentId: 'a1.2',
-        harness: 'agy',
-        summary: 'Warp-aligned KV gather passed Critic',
-        deltaLabel: '+33.6%',
-        criticVerdict: 'approved',
-        criticNotes: 'Clean.',
+        summary: 'No breakthroughs for 15m; watchdog ready to expand.',
       },
     })
 
@@ -160,10 +135,11 @@ describe('TopZoneStripComponent & UrgencyBandComponent', () => {
       const bandLine = band.render(width)[0] ?? ''
       expect(visibleWidth(bandLine)).toBeLessThanOrEqual(width)
       const bandPlain = stripTerminalSequences(bandLine)
-      expect(bandPlain).toContain('FILTER · GATE')
+      expect(bandPlain).toContain('FILTER · STALL')
       expect(bandPlain).toContain('READ-ONLY')
-      expect(bandPlain).not.toContain('[a] Accept')
-      expect(bandPlain).not.toContain('[a/s/e]')
+      expect(bandPlain).not.toContain('[s] Steer')
+      expect(bandPlain).not.toContain('[x] Expand')
+      expect(bandPlain).not.toContain('[s/x]')
       // Read-only urgency band must not paint FILTRATION anywhere (neither left pill nor right hint)
       expect(bandLine).not.toContain(filtrationRgb)
     }
@@ -174,7 +150,6 @@ describe('TopZoneStripComponent & UrgencyBandComponent', () => {
     const cappedStallState = makeState({
       totalNodes: 20,
       maxAgents: 20,
-      pendingGate: null,
       urgency: {
         kind: 'critical_stall',
         agentId: 'a1',
@@ -221,7 +196,6 @@ describe('TopZoneStripComponent & UrgencyBandComponent', () => {
             ageLabel: '15m',
           },
         ],
-        pendingGate: null,
         urgency: {
           kind: 'critical_stall',
           agentId: 'a1.2',
@@ -248,7 +222,6 @@ describe('TopZoneStripComponent & UrgencyBandComponent', () => {
         maxAgents: 20,
         branchFactor: 3,
         agents: [],
-        pendingGate: null,
         urgency: {
           kind: 'critical_stall',
           agentId: 'a1.2',
@@ -279,7 +252,6 @@ describe('TopZoneStripComponent & UrgencyBandComponent', () => {
             ageLabel: '15m',
           },
         ],
-        pendingGate: null,
         urgency: {
           kind: 'critical_stall',
           agentId: 'a1.2',
@@ -317,7 +289,6 @@ describe('TopZoneStripComponent & UrgencyBandComponent', () => {
             ageLabel: '12m',
           },
         ],
-        pendingGate: null,
         urgency: {
           kind: 'critical_stall',
           agentId: 'a1.2.1',
@@ -353,7 +324,6 @@ describe('TopZoneStripComponent & UrgencyBandComponent', () => {
             ageLabel: '10m',
           },
         ],
-        pendingGate: null,
         urgency: {
           kind: 'critical_stall',
           agentId: 'a1',
@@ -383,7 +353,6 @@ describe('TopZoneStripComponent & UrgencyBandComponent', () => {
               ageLabel: '20m',
             },
           ],
-          pendingGate: null,
           urgency: {
             kind: 'critical_stall',
             agentId: 'a1',
@@ -405,74 +374,6 @@ describe('TopZoneStripComponent & UrgencyBandComponent', () => {
     }
   })
 
-  it('strips FILTRATION and gate hotkeys from UrgencyBand gate banners when !canOpenGate or on terminal statuses', () => {
-    const truecolorTheme = createExposureTheme({ color: 'truecolor' })
-    const noColorTheme = createExposureTheme({ color: 'none' })
-    const { r, g, b } = colorToRgb(truecolorTheme.colors.FILTRATION)
-    const filtrationRgb = `${String(r)};${String(g)};${String(b)}`
-
-    // 1. Stale human_gate urgency banner while pendingGate is null (!canOpenGate)
-    const noGateState = makeState({
-      status: 'running',
-      pendingGate: null,
-      urgency: {
-        kind: 'human_gate',
-        agentId: 'a1.2',
-        summary: 'Gate proposal resolved.',
-        actionsHint: '[a] Accept · [s] Steer · [e] Expand',
-      },
-    })
-    for (const theme of [truecolorTheme, noColorTheme]) {
-      const band = new UrgencyBandComponent(noGateState, theme)
-      for (const width of [60, 90, 140]) {
-        const line = band.render(width)[0] ?? ''
-        expect(visibleWidth(line)).toBeLessThanOrEqual(width)
-        expect(line).not.toContain(filtrationRgb)
-        const plain = stripTerminalSequences(line)
-        expect(plain).toContain('FILTER · GATE')
-        expect(plain).not.toContain('[a]')
-        expect(plain).not.toContain('[a/s/e]')
-        expect(plain).not.toContain('Accept')
-      }
-    }
-
-    // 2. Terminal run statuses (completed/failed/cancelled) strip FILTRATION even when pendingGate is present
-    for (const terminalStatus of ['completed', 'failed', 'cancelled'] as const) {
-      const terminalGateState = makeState({
-        status: terminalStatus,
-        pendingGate: {
-          proposalId: 'p4',
-          agentId: 'a1.2',
-          harness: 'agy',
-          summary: 'Warp-aligned KV gather',
-          deltaLabel: '+33.6%',
-          criticVerdict: 'approved',
-          criticNotes: 'Clean.',
-        },
-        urgency: {
-          kind: 'human_gate',
-          agentId: 'a1.2',
-          summary: 'Gate archived on terminal run.',
-          actionsHint: '[a] Accept · [s] Steer · [e] Expand',
-        },
-      })
-      for (const theme of [truecolorTheme, noColorTheme]) {
-        const band = new UrgencyBandComponent(terminalGateState, theme)
-        for (const width of [60, 90, 140]) {
-          const line = band.render(width)[0] ?? ''
-          expect(visibleWidth(line)).toBeLessThanOrEqual(width)
-          expect(line).not.toContain(filtrationRgb)
-          const plain = stripTerminalSequences(line)
-          expect(plain).toContain('FILTER · GATE')
-          expect(plain).toContain(terminalStatus.toUpperCase())
-          expect(plain).not.toContain('[a]')
-          expect(plain).not.toContain('[a/s/e]')
-          expect(plain).not.toContain('Accept')
-        }
-      }
-    }
-  })
-
   it('keeps [INSPECT] fully visible with real 24-char run IDs across 60, 80, 90, and 140 cols in truecolor and NO_COLOR', () => {
     const fullRunId = 'run-20261230-171713-7325'
     for (const color of ['truecolor', 'none'] as const) {
@@ -484,7 +385,6 @@ describe('TopZoneStripComponent & UrgencyBandComponent', () => {
             readOnly: true,
             totalNodes,
             maxAgents: 20,
-            stopDelta: '+33.6%',
             elapsedLabel: '42m 18s',
           }),
           theme,
@@ -515,7 +415,6 @@ describe('TopZoneStripComponent & UrgencyBandComponent', () => {
         readOnly: true,
         totalNodes: 20,
         maxAgents: 20,
-        stopDelta: '+33.6%',
         elapsedLabel: '42m 18s',
       }),
       theme,
@@ -532,7 +431,6 @@ describe('TopZoneStripComponent & UrgencyBandComponent', () => {
         const band = new UrgencyBandComponent(
           makeState({
             status: 'running',
-            pendingGate: null,
             agents: [
               {
                 id: 'a1',

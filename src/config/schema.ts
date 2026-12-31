@@ -75,12 +75,6 @@ export function applyProfileThinkingLevel(
 export const AUTO_DETECT_HARNESSES = ['agy', 'pi', 'claude', 'codex', 'opencode'] as const
 export type AutoDetectHarnessKind = (typeof AUTO_DETECT_HARNESSES)[number]
 
-export const VERIFY_MODES = ['pass-fail', 'numeric'] as const
-export type VerifyMode = (typeof VERIFY_MODES)[number]
-
-export const VERIFY_DIRECTIONS = ['max', 'min'] as const
-export type VerifyDirection = (typeof VERIFY_DIRECTIONS)[number]
-
 export const HEADLESS_FORMATS = ['json', 'text'] as const
 export type HeadlessFormat = (typeof HEADLESS_FORMATS)[number]
 
@@ -90,14 +84,26 @@ export type WorkspaceModeOption = (typeof WORKSPACE_MODES)[number]
 export const THEME_MODES = ['auto', 'dark', 'light'] as const
 export type ThemeMode = (typeof THEME_MODES)[number]
 
+/**
+ * Legacy config keys tolerated when reading existing `.sprawl/config.json` files
+ * and automatically stripped on next save so upgrades never crash.
+ */
+export const LEGACY_CONFIG_KEYS = [
+  'leadFraming',
+  'criticProfile',
+  'verify',
+  'verifyMode',
+  'direction',
+  'targetScore',
+] as const
+
+const LEGACY_CONFIG_KEY_SET: ReadonlySet<string> = new Set(LEGACY_CONFIG_KEYS)
+
 export const DEFAULT_RUN_CONFIG = {
   branchFactor: 3,
-  leadFraming: true,
   maxDepth: 3,
   maxAgents: 20,
   maxConcurrent: 6,
-  verifyMode: 'pass-fail' as VerifyMode,
-  direction: 'max' as VerifyDirection,
   workspaceMode: 'auto' as WorkspaceModeOption,
   theme: 'auto' as ThemeMode,
   sandbox: false,
@@ -143,19 +149,13 @@ export const ConfigFileSchema = z
       .array(nonEmptyTrimmedString)
       .min(1, 'must contain at least one profile name')
       .optional(),
-    criticProfile: nonEmptyTrimmedString.optional(),
     profiles: z.record(z.string(), HarnessProfileInputSchema).optional(),
     branchFactor: z.number().int().min(1, 'must be an integer >= 1').optional(),
-    leadFraming: z.boolean().optional(),
     maxDepth: z.number().int().min(0, 'must be an integer >= 0').optional(),
     maxAgents: z.number().int().min(1, 'must be an integer >= 1').optional(),
     maxConcurrent: z.number().int().min(1, 'must be an integer >= 1').optional(),
     maxTime: nonEmptyTrimmedString.optional(),
     maxCost: z.number().finite().positive('must be a positive number').optional(),
-    verify: nonEmptyTrimmedString.optional(),
-    verifyMode: z.enum(VERIFY_MODES).optional(),
-    targetScore: z.number().finite('must be a finite number').optional(),
-    direction: z.enum(VERIFY_DIRECTIONS).optional(),
     workspaceMode: z.enum(WORKSPACE_MODES).optional(),
     theme: z.enum(THEME_MODES).optional(),
     sandbox: z.boolean().optional(),
@@ -242,8 +242,22 @@ export function formatZodError(error: z.ZodError, sourceLabel: string): string {
   return `Invalid configuration in ${sourceLabel}:\n${details.join('\n')}`
 }
 
+function stripLegacyConfigKeys(raw: unknown): unknown {
+  const parsed = z.record(z.string(), z.unknown()).safeParse(raw)
+  if (!parsed.success) {
+    return raw
+  }
+  const cleaned: Record<string, unknown> = {}
+  for (const [key, value] of Object.entries(parsed.data)) {
+    if (!LEGACY_CONFIG_KEY_SET.has(key)) {
+      cleaned[key] = value
+    }
+  }
+  return cleaned
+}
+
 export function parseConfigObject(raw: unknown, sourceLabel: string): ConfigFile {
-  const result = ConfigFileSchema.safeParse(raw)
+  const result = ConfigFileSchema.safeParse(stripLegacyConfigKeys(raw))
   if (!result.success) {
     throw new ConfigError('INVALID_CONFIG', formatZodError(result.error, sourceLabel), sourceLabel)
   }

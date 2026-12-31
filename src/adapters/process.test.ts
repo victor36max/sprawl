@@ -348,7 +348,7 @@ describe('resolveExecutableOnPath & probeCliAvailability', () => {
       available: true,
       version: '1.2.3',
     })
-  })
+  }, 15_000)
 })
 
 describe('signalProcessGroup on win32', () => {

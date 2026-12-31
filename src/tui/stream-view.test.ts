@@ -30,7 +30,6 @@ function makeState(
     runId: 'run-stream-1',
     mode: 'repo',
     status: 'running',
-    verifyMode: 'open-ended',
     branchFactor: 3,
     activeSlots: 1,
     maxConcurrent: 4,

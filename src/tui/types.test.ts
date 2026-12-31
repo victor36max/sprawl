@@ -1,18 +1,18 @@
 import { describe, expect, it } from 'vitest'
 import {
   type AgentNodeView,
-  buildScoreSparkline,
   buildTreeRows,
-  canAcceptBest,
   canExpandAgent,
-  canOpenGate,
+  canFollowUpRun,
   canPruneAgent,
   canReturnToLauncher,
   canSteerRun,
   type ExposureState,
   formatCompletionBanner,
+  hasResultTab,
   isCapsReached,
   isTerminalAgentStatus,
+  isTerminalRunStatus,
   resolveHatchState,
   resolveViewportBreakpoint,
 } from './types'
@@ -22,7 +22,6 @@ function makeBaseState(overrides: Partial<ExposureState> = {}): ExposureState {
     runId: '8f3a',
     mode: 'repo',
     status: 'running',
-    verifyMode: 'numeric',
     branchFactor: 3,
     activeSlots: 4,
     maxConcurrent: 6,
@@ -30,7 +29,6 @@ function makeBaseState(overrides: Partial<ExposureState> = {}): ExposureState {
     maxAgents: 20,
     currentDepth: 2,
     maxDepth: 3,
-    stopDelta: '+33.6%',
     elapsedLabel: '42m 18s',
     agents: [],
     channelMessages: [],
@@ -146,20 +144,6 @@ describe('types helpers', () => {
     expect(rows[3]?.isDimmed).toBe(true)
   })
 
-  it('generates score sparkline trajectory strips', () => {
-    expect(buildScoreSparkline([])).toBe('')
-    expect(buildScoreSparkline([{ label: 'w0', score: 10, deltaLabel: '+5%' }])).toBe('▅ w0 +5%')
-    const spark = buildScoreSparkline([
-      { label: 'w0', score: 10 },
-      { label: 'w1', score: 18 },
-      { label: 'w2', score: 33.6, deltaLabel: '+33.6%' },
-    ])
-    expect(spark).toContain('w0→w2')
-    expect(spark).toContain('+33.6%')
-    expect(spark.startsWith('▁')).toBe(true)
-    expect(spark).toContain('█')
-  })
-
   it('evaluates action eligibility and cap guards', () => {
     const runningAgent: AgentNodeView = {
       id: 'a1',
@@ -173,11 +157,16 @@ describe('types helpers', () => {
     const prunedAgent: AgentNodeView = { ...runningAgent, status: 'pruned' }
     const openState = makeBaseState()
     expect(isCapsReached(openState)).toBe(false)
+    expect(isTerminalRunStatus('running')).toBe(false)
+    expect(isTerminalRunStatus('completed')).toBe(true)
+    expect(isTerminalRunStatus('failed')).toBe(true)
+    expect(isTerminalRunStatus('cancelled')).toBe(true)
+    expect(hasResultTab(openState)).toBe(false)
     expect(canSteerRun(openState)).toBe(true)
+    expect(canFollowUpRun(openState)).toBe(false)
     expect(canPruneAgent(openState, runningAgent)).toBe(true)
     expect(canPruneAgent(openState, prunedAgent)).toBe(false)
     expect(canExpandAgent(openState, runningAgent)).toBe(true)
-    expect(canOpenGate(openState)).toBe(false)
 
     const cappedState = makeBaseState({ totalNodes: 20, maxAgents: 20 })
     expect(isCapsReached(cappedState)).toBe(true)
@@ -228,87 +217,24 @@ describe('types helpers', () => {
     ).toBe(false)
 
     const completedState = makeBaseState({ status: 'completed' })
+    expect(hasResultTab(completedState)).toBe(true)
     expect(canSteerRun(completedState)).toBe(false)
+    expect(canFollowUpRun(completedState)).toBe(true)
     expect(canPruneAgent(completedState, runningAgent)).toBe(false)
     expect(canExpandAgent(completedState, runningAgent)).toBe(false)
-    expect(canAcceptBest(completedState)).toBe(false)
 
-    // Terminal run statuses disable canOpenGate even if pendingGate is populated
-    for (const terminalStatus of ['completed', 'failed', 'cancelled'] as const) {
-      expect(
-        canOpenGate(
-          makeBaseState({
-            status: terminalStatus,
-            pendingGate: {
-              proposalId: 'p1',
-              agentId: 'a1',
-              harness: 'agy',
-              summary: 'Ready',
-              criticVerdict: 'approved',
-              criticNotes: 'Ok',
-            },
-          }),
-        ),
-      ).toBe(false)
-    }
-
-    // canAcceptBest requires numeric mode, leading agent, non-terminal status, and no open gate
+    // Read-only inspect mode disables all mutating actions even for non-terminal or terminal runs
     const leadingAgent: AgentNodeView = { ...runningAgent, isLeading: true }
-    expect(canAcceptBest(makeBaseState({ verifyMode: 'numeric', agents: [leadingAgent] }))).toBe(
-      true,
-    )
-    expect(canAcceptBest(makeBaseState({ verifyMode: 'numeric', agents: [runningAgent] }))).toBe(
-      false,
-    )
-    expect(canAcceptBest(makeBaseState({ verifyMode: 'open-ended', agents: [leadingAgent] }))).toBe(
-      false,
-    )
-    expect(canAcceptBest(makeBaseState({ verifyMode: 'pass-fail', agents: [leadingAgent] }))).toBe(
-      false,
-    )
-    expect(
-      canAcceptBest(
-        makeBaseState({ verifyMode: 'numeric', status: 'completed', agents: [leadingAgent] }),
-      ),
-    ).toBe(false)
-    expect(
-      canAcceptBest(
-        makeBaseState({
-          verifyMode: 'numeric',
-          agents: [leadingAgent],
-          pendingGate: {
-            proposalId: 'p1',
-            agentId: 'a1',
-            harness: 'agy',
-            summary: 'Ready',
-            criticVerdict: 'approved',
-            criticNotes: 'Ok',
-          },
-        }),
-      ),
-    ).toBe(false)
-
-    // Read-only inspect mode disables all mutating actions even for non-terminal runs
-    for (const status of ['running', 'paused_human', 'booting'] as const) {
+    for (const status of ['running', 'paused_human', 'booting', 'completed'] as const) {
       const readOnlyState = makeBaseState({
         status,
         readOnly: true,
-        verifyMode: 'numeric',
         agents: [leadingAgent],
-        pendingGate: {
-          proposalId: 'p1',
-          agentId: 'a1',
-          harness: 'agy',
-          summary: 'Ready',
-          criticVerdict: 'approved',
-          criticNotes: 'Ok',
-        },
       })
       expect(canSteerRun(readOnlyState)).toBe(false)
+      expect(canFollowUpRun(readOnlyState)).toBe(false)
       expect(canPruneAgent(readOnlyState, leadingAgent)).toBe(false)
       expect(canExpandAgent(readOnlyState, leadingAgent)).toBe(false)
-      expect(canOpenGate(readOnlyState)).toBe(false)
-      expect(canAcceptBest(readOnlyState)).toBe(false)
       expect(canReturnToLauncher({ ...readOnlyState, canReturnToLauncher: true })).toBe(false)
     }
 

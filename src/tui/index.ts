@@ -13,7 +13,6 @@ export {
   type LauncherAction,
   type LauncherDraftConfig,
   type LauncherTab,
-  type LauncherVerifyMode,
   type RecentRunItem,
   resolveRunStatusHatch,
   validateLauncherDraft,
@@ -59,10 +58,8 @@ export {
   type RunCompletedEvent,
   type RunFailedEvent,
   type RunStartedEvent,
-  type ScoreImprovedEvent,
   type SignalTarget,
 } from './headless'
-export { type HumanGateOverlayCallbacks, HumanGateOverlayComponent } from './human-gate-overlay'
 export { ResultFooterStripComponent, ResultInspectorView } from './result-view'
 export {
   buildStreamBlocks,
@@ -81,7 +78,6 @@ export {
   type InspectorPaneCallbacks,
   InspectorTabBarComponent,
   type InspectorUnreadCounts,
-  ScoreTrajectoryStripComponent,
 } from './inspector'
 export {
   type LineageTreeCallbacks,
@@ -133,12 +129,9 @@ export { TopZoneStripComponent, UrgencyBandComponent, VerticalDividerComponent }
 export {
   type AgentNodeView,
   type AgentStatus,
-  buildScoreSparkline,
   buildTreeRows,
-  canAcceptBest,
   canExpandAgent,
   canFollowUpRun,
-  canOpenGate,
   canPruneAgent,
   canReturnToLauncher,
   canSteerRun,
@@ -150,26 +143,22 @@ export {
   formatCompletionBanner,
   hasResultTab,
   type HatchState,
-  type HumanGateProposalView,
   type InspectorTab,
   isCapsReached,
   isTerminalRunStatus,
   MEDIUM_BREAKPOINT,
   type NarrowPane,
   PROSE_MAX_MEASURE,
-  type PromotionMode,
   type RepoDiffStatsView,
   resolveHatchState,
   resolveViewportBreakpoint,
   type RunMode,
   type RunStatus,
-  type ScorePointView,
   type SteerDockMode,
   type SteerTarget,
   type StreamEntryView,
   type StreamEventKind,
   type UrgencyBannerView,
-  type VerifyMode,
   type ViewportBreakpoint,
   WIDE_BREAKPOINT,
 } from './types'

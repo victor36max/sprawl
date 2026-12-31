@@ -180,8 +180,8 @@ export class MessageRouter {
   }
 
   /**
-   * Enqueues a direct orchestrator notification for `agentId` (e.g., verifier failure,
-   * Critic rejection, child stall alert, or child completion alert).
+   * Enqueues a direct orchestrator notification for `agentId` (e.g., human steering,
+   * follow-up prompt, child deliverable, child stall alert, or child completion alert).
    *
    * - If the agent is mid-turn (`inTurn === true`), the prompt waits until turn completion.
    * - If the agent is `sleeping`, requests an immediate wake via `onWakeAgent`.

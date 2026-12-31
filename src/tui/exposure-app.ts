@@ -11,7 +11,6 @@ import {
   TuiAltScreen,
   VStack,
 } from '@earendil-works/pi-tui'
-import { HumanGateOverlayComponent } from './human-gate-overlay'
 import { SettingsOverlayComponent } from './settings-overlay'
 import {
   createClickableTabBar,
@@ -38,10 +37,8 @@ import { TopZoneStripComponent, UrgencyBandComponent, VerticalDividerComponent }
 import {
   type AgentNodeView,
   buildTreeRows,
-  canAcceptBest,
   canExpandAgent,
   canFollowUpRun,
-  canOpenGate,
   canPruneAgent,
   canReturnToLauncher,
   canSteerRun,
@@ -53,7 +50,6 @@ import {
   isTerminalRunStatus,
   MEDIUM_BREAKPOINT,
   type NarrowPane,
-  type PromotionMode,
   type SteerTarget,
   WIDE_BREAKPOINT,
 } from './types'
@@ -127,7 +123,6 @@ export class ExposureRecordTui {
   private activeTab: InspectorTab
   private narrowPane: NarrowPane
   private streamVerbose = false
-  private pendingGateSteerProposalId: string | undefined
 
   private seenCounts = {
     channel: 0,
@@ -151,8 +146,6 @@ export class ExposureRecordTui {
   private readonly layoutRoot: VStack
   private readonly themeController: TerminalThemeController
 
-  private gateOverlayHandle: OverlayHandle | undefined
-  private gateOverlayComponent: HumanGateOverlayComponent | undefined
   private settingsOverlayHandle: OverlayHandle | undefined
   private settingsOverlayComponent: SettingsOverlayComponent | undefined
   private overrideViewportWidth: number | undefined
@@ -274,26 +267,18 @@ export class ExposureRecordTui {
 
     this.steerDock = new SteerDockComponent(this.theme, {
       onSubmit: (target: SteerTarget, message: string) => {
-        const gateProposalId = this.pendingGateSteerProposalId
-        this.pendingGateSteerProposalId = undefined
         this.divider.invalidate()
         this.restoreNavFocus()
-        if (gateProposalId) {
-          invokeCallback(this.actions.onSteerGate?.(gateProposalId, message))
-        } else {
-          invokeCallback(this.actions.onSteer?.(target, message))
-        }
+        invokeCallback(this.actions.onSteer?.(target, message))
         this.tui.requestRender()
       },
       onFollowUpSubmit: (message: string) => {
-        this.pendingGateSteerProposalId = undefined
         this.divider.invalidate()
         this.restoreNavFocus()
         invokeCallback(this.actions.onFollowUp?.(message))
         this.tui.requestRender()
       },
       onCancel: () => {
-        this.pendingGateSteerProposalId = undefined
         this.divider.invalidate()
         this.restoreNavFocus()
         this.tui.requestRender()
@@ -554,10 +539,6 @@ export class ExposureRecordTui {
     return this.returnConfirmBar.isOpen()
   }
 
-  isGateOverlayOpen(): boolean {
-    return this.gateOverlayHandle !== undefined && this.tui.hasOverlay()
-  }
-
   isSettingsOverlayOpen(): boolean {
     return this.settingsOverlayHandle !== undefined && this.tui.hasOverlay()
   }
@@ -602,7 +583,6 @@ export class ExposureRecordTui {
     if (!this.stopped) {
       this.stopped = true
       this.themeController.stop()
-      this.closeGateOverlay()
       this.closeSettingsOverlay()
       this.closeSteerDock()
       this.pruneConfirmBar.close()
@@ -632,7 +612,6 @@ export class ExposureRecordTui {
   }
 
   private closeSteerDock(): void {
-    this.pendingGateSteerProposalId = undefined
     if (!this.steerDock.isOpen()) {
       return
     }
@@ -665,22 +644,13 @@ export class ExposureRecordTui {
       this.markTabSeen(this.activeTab)
     }
 
-    if (!canOpenGate(nextState) && this.gateOverlayHandle) {
-      this.closeGateOverlay()
-    }
-    const staleGateSteer =
-      this.pendingGateSteerProposalId !== undefined &&
-      (!canOpenGate(nextState) ||
-        nextState.pendingGate?.proposalId !== this.pendingGateSteerProposalId)
     const staleSteerDock =
       this.steerDock.isOpen() &&
-      ((this.steerDock.getMode() === 'steer' && (!canSteerRun(nextState) || staleGateSteer)) ||
+      ((this.steerDock.getMode() === 'steer' && !canSteerRun(nextState)) ||
         (this.steerDock.getMode() === 'follow-up' && !canFollowUpRun(nextState)))
     if (staleSteerDock) {
       this.closeSteerDock()
       this.restoreNavFocus()
-    } else if (staleGateSteer) {
-      this.pendingGateSteerProposalId = undefined
     }
     const pendingPrune = this.pruneConfirmBar.getPending()
     if (pendingPrune !== undefined) {
@@ -740,15 +710,13 @@ export class ExposureRecordTui {
     }
   }
 
-  openSteer(scope: 'global' | 'agent' = 'global', gateProposalId?: string): void {
+  openSteer(scope: 'global' | 'agent' = 'global'): void {
     if (!canSteerRun(this.state)) {
       return
     }
-    this.closeGateOverlay()
     this.closeSettingsOverlay()
     this.pruneConfirmBar.close()
     this.returnConfirmBar.close()
-    this.pendingGateSteerProposalId = gateProposalId
     this.steerDock.openFor(this.selectedAgentId, scope)
     this.divider.invalidate()
     this.tui.setFocus(this.steerDock)
@@ -761,11 +729,9 @@ export class ExposureRecordTui {
     if (!canFollowUpRun(this.state)) {
       return
     }
-    this.closeGateOverlay()
     this.closeSettingsOverlay()
     this.pruneConfirmBar.close()
     this.returnConfirmBar.close()
-    this.pendingGateSteerProposalId = undefined
     this.steerDock.openFollowUp()
     this.divider.invalidate()
     this.tui.setFocus(this.steerDock)
@@ -782,7 +748,6 @@ export class ExposureRecordTui {
     const row = this.treePane.list.getRows().find((item) => item.agent.id === selected.id)
     const descendants = row?.descendantCount ?? 0
     this.closeSteerDock()
-    this.closeGateOverlay()
     this.closeSettingsOverlay()
     this.returnConfirmBar.close()
     this.pruneConfirmBar.openFor(selected.id, descendants)
@@ -798,78 +763,12 @@ export class ExposureRecordTui {
     }
     this.closeSteerDock()
     this.pruneConfirmBar.close()
-    this.closeGateOverlay()
     this.closeSettingsOverlay()
     this.returnConfirmBar.openConfirm()
     this.tui.setFocus(this.returnConfirmBar)
     if (this.started) {
       this.tui.requestRender()
     }
-  }
-
-  openGateOverlay(): void {
-    const gate = this.state.pendingGate
-    if (!gate || !canOpenGate(this.state)) {
-      return
-    }
-    if (this.gateOverlayHandle) {
-      this.gateOverlayHandle.focus()
-      return
-    }
-
-    this.closeSteerDock()
-    this.pruneConfirmBar.close()
-    this.returnConfirmBar.close()
-    this.closeSettingsOverlay()
-
-    this.gateOverlayComponent = new HumanGateOverlayComponent(
-      gate,
-      this.state.runId,
-      this.state.mode,
-      this.theme,
-      {
-        onAccept: (proposalId: string, promotionMode: PromotionMode) => {
-          this.closeGateOverlay()
-          invokeCallback(this.actions.onAcceptGate?.(proposalId, promotionMode))
-          this.tui.requestRender()
-        },
-        onSteer: (proposalId: string) => {
-          this.closeGateOverlay()
-          this.selectAgent(gate.agentId)
-          this.openSteer('agent', proposalId)
-        },
-        onExpand: (proposalId: string) => {
-          this.closeGateOverlay()
-          invokeCallback(this.actions.onExpandGate?.(proposalId))
-          this.tui.requestRender()
-        },
-        onClose: () => {
-          this.closeGateOverlay()
-          this.tui.requestRender()
-        },
-      },
-      () => Math.max(1, Math.floor((this.terminal.rows * 80) / 100)),
-    )
-
-    this.gateOverlayHandle = this.tui.showOverlay(this.gateOverlayComponent, {
-      width: '80%',
-      minWidth: 54,
-      maxHeight: '80%',
-      anchor: 'center',
-    })
-    if (this.started) {
-      this.tui.requestRender()
-    }
-  }
-
-  closeGateOverlay(): void {
-    if (!this.gateOverlayHandle) {
-      return
-    }
-    this.gateOverlayHandle.hide()
-    this.gateOverlayHandle = undefined
-    this.gateOverlayComponent = undefined
-    this.restoreNavFocus()
   }
 
   openSettingsOverlay(): void {
@@ -884,7 +783,6 @@ export class ExposureRecordTui {
     this.closeSteerDock()
     this.pruneConfirmBar.close()
     this.returnConfirmBar.close()
-    this.closeGateOverlay()
 
     this.settingsOverlayComponent = new SettingsOverlayComponent(
       this.state,
@@ -1116,13 +1014,7 @@ export class ExposureRecordTui {
           this.openFollowUp()
           return
         }
-        const gate = canOpenGate(this.state) ? this.state.pendingGate : undefined
-        if (gate) {
-          this.selectAgent(gate.agentId)
-          this.openSteer('agent', gate.proposalId)
-        } else {
-          this.openSteer('global')
-        }
+        this.openSteer('global')
         return
       }
       case 'p':
@@ -1132,20 +1024,6 @@ export class ExposureRecordTui {
         const selected = this.getSelectedAgent()
         if (selected && canExpandAgent(this.state, selected)) {
           invokeCallback(this.actions.onExpand?.(selected.id))
-        }
-        return
-      }
-      case 'a':
-        if (canOpenGate(this.state)) {
-          this.openGateOverlay()
-        } else if (canAcceptBest(this.state)) {
-          invokeCallback(this.actions.onAcceptBest?.())
-        }
-        return
-      case 'e': {
-        const gate = canOpenGate(this.state) ? this.state.pendingGate : undefined
-        if (gate) {
-          invokeCallback(this.actions.onExpandGate?.(gate.proposalId))
         }
         return
       }

@@ -46,9 +46,6 @@ export interface RunStatusSummary {
   readonly maxDepth: number
   readonly maxAgents: number
   readonly maxConcurrent: number
-  readonly verifyMode: RunRecord['verifyMode']
-  readonly verifyDirection: RunRecord['verifyDirection']
-  readonly targetScore: number | null
   readonly totalAgents: number
   readonly maxDepthReached: number
   readonly agentStatusCounts: Readonly<Record<AgentStatus, number>>
@@ -56,7 +53,6 @@ export interface RunStatusSummary {
   readonly totalTokensOut: number
   readonly totalCostUsd: number
   readonly proposalCount: number
-  readonly bestScore: number | null
   readonly winnerProposalId: string | null
   readonly reportPath: string | null
   readonly createdAt: string
@@ -121,11 +117,6 @@ function summarizeRun(store: SprawlStore, runDir: RunDirectory, run: RunRecord):
     totalCostUsd += agent.costUsd
   }
 
-  const bestProposal =
-    run.verifyMode === 'numeric'
-      ? store.getBestVerifiedProposal(run.id, run.verifyDirection ?? 'max')
-      : null
-
   const candidateReportPath = runDir.resultFilePath(REPORT_FILENAME)
   const reportPath = existsSync(candidateReportPath) ? candidateReportPath : null
 
@@ -142,9 +133,6 @@ function summarizeRun(store: SprawlStore, runDir: RunDirectory, run: RunRecord):
     maxDepth: run.maxDepth,
     maxAgents: run.maxAgents,
     maxConcurrent: run.maxConcurrent,
-    verifyMode: run.verifyMode,
-    verifyDirection: run.verifyDirection,
-    targetScore: run.targetScore,
     totalAgents: workers.length,
     maxDepthReached,
     agentStatusCounts: counts,
@@ -152,7 +140,6 @@ function summarizeRun(store: SprawlStore, runDir: RunDirectory, run: RunRecord):
     totalTokensOut,
     totalCostUsd,
     proposalCount: proposals.length,
-    bestScore: bestProposal?.verifierScore ?? null,
     winnerProposalId: run.winnerProposalId,
     reportPath,
     createdAt: run.createdAt,
@@ -184,11 +171,6 @@ function formatRunSummaryText(
     `Proposals: ${String(summary.proposalCount)}`,
     `Tokens:    in=${String(summary.totalTokensIn)} out=${String(summary.totalTokensOut)} cost=$${summary.totalCostUsd.toFixed(4)}`,
   ]
-  if (summary.bestScore !== null) {
-    lines.push(
-      `Best:      ${String(summary.bestScore)} (${summary.verifyDirection ?? 'max'}${summary.targetScore !== null ? `, target=${String(summary.targetScore)}` : ''})`,
-    )
-  }
   if (winnerProposal !== null) {
     lines.push(
       `Winner:    ${winnerProposal.id} (agent ${winnerProposal.agentId}) — ${truncatePrompt(winnerProposal.summary, 80)}`,
@@ -206,8 +188,7 @@ function formatRunsTableText(runs: readonly RunStatusSummary[]): string {
     return 'No sprawl runs found.\n'
   }
   const lines = runs.map((run) => {
-    const scorePart = run.bestScore !== null ? ` score=${String(run.bestScore)}` : ''
-    return `${run.id}  [${run.status}]  (${run.mode})  agents=${String(run.totalAgents)}/${String(run.maxAgents)}${scorePart}  ${run.updatedAt}  ${truncatePrompt(run.prompt, 48)}`
+    return `${run.id}  [${run.status}]  (${run.mode})  agents=${String(run.totalAgents)}/${String(run.maxAgents)}  ${run.updatedAt}  ${truncatePrompt(run.prompt, 48)}`
   })
   return `${lines.join('\n')}\n`
 }
@@ -257,10 +238,6 @@ export function handleStatusCommand(
       const proposals = store.listProposals(run.id)
       const winnerProposal =
         run.winnerProposalId !== null ? store.getProposal(run.winnerProposalId) : null
-      const bestProposal =
-        run.verifyMode === 'numeric'
-          ? store.getBestVerifiedProposal(run.id, run.verifyDirection ?? 'max')
-          : null
 
       if (command.json) {
         return {
@@ -271,7 +248,6 @@ export function handleStatusCommand(
               agents,
               proposals,
               winnerProposal,
-              bestProposal,
             },
             null,
             2,
@@ -387,24 +363,7 @@ function readAgentLogTail(logPath: string, maxLines = 50): unknown[] {
   }
 }
 
-function buildReportTreeNodes(
-  agents: readonly AgentRecord[],
-  proposals: readonly ProposalRecord[],
-  direction: 'max' | 'min',
-): ReportAgentNode[] {
-  const bestByAgent = new Map<string, number>()
-  for (const proposal of proposals) {
-    if (proposal.verifierExitCode !== 0 || proposal.verifierScore === null) {
-      continue
-    }
-    const existing = bestByAgent.get(proposal.agentId)
-    if (
-      existing === undefined ||
-      (direction === 'min' ? proposal.verifierScore < existing : proposal.verifierScore > existing)
-    ) {
-      bestByAgent.set(proposal.agentId, proposal.verifierScore)
-    }
-  }
+function buildReportTreeNodes(agents: readonly AgentRecord[]): ReportAgentNode[] {
   return agents
     .filter((agent) => agent.role === 'worker')
     .map((agent) => ({
@@ -416,7 +375,6 @@ function buildReportTreeNodes(
       harness: agent.harness,
       model: agent.model,
       hypothesis: agent.hypothesis,
-      score: bestByAgent.get(agent.id) ?? null,
     }))
 }
 
@@ -598,10 +556,7 @@ export function handleInspectCommand(
       }
     }
 
-    const tree = renderAgentTree(
-      buildReportTreeNodes(agents, proposals, run.verifyDirection ?? 'max'),
-      winnerProposal?.agentId ?? null,
-    )
+    const tree = renderAgentTree(buildReportTreeNodes(agents), winnerProposal?.agentId ?? null)
     const findingsEntry = channelsWithMessages.find((entry) => entry.channel.kind === 'findings')
     const deadEndsEntry = channelsWithMessages.find((entry) => entry.channel.kind === 'dead_ends')
 

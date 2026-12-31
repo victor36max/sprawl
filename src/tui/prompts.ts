@@ -10,10 +10,8 @@ import {
 import type { ExposureTheme } from './theme'
 import {
   type AgentNodeView,
-  canAcceptBest,
   canExpandAgent,
   canFollowUpRun,
-  canOpenGate,
   canPruneAgent,
   canReturnToLauncher,
   canSteerRun,
@@ -566,10 +564,6 @@ export class BottomActionRailComponent implements Component {
     const steerEnabled = canSteerRun(state)
     const pruneEnabled = canPruneAgent(state, selectedAgent)
     const expandEnabled = canExpandAgent(state, selectedAgent)
-    const gateEnabled = canOpenGate(state)
-    const acceptBestEnabled = canAcceptBest(state)
-    const acceptEnabled = gateEnabled || acceptBestEnabled
-    const acceptLabel = gateEnabled ? 'Gate' : state.verifyMode === 'numeric' ? 'Best' : 'Gate'
     const configEnabled = true
     const showLauncher = canReturnToLauncher(state)
 
@@ -582,7 +576,6 @@ export class BottomActionRailComponent implements Component {
       verb('s', 'Steer', steerEnabled),
       verb('p', 'Prune', pruneEnabled),
       verb('x', 'Expand', expandEnabled),
-      verb('a', acceptLabel, acceptEnabled),
       verb('c', 'Config', configEnabled),
     ]
     const verbList = showLauncher ? [...baseVerbList, verb('n', 'Launcher', true)] : baseVerbList
@@ -599,7 +592,6 @@ export class BottomActionRailComponent implements Component {
         verb('s', 'Steer', steerEnabled),
         verb('p', 'Prune', pruneEnabled),
         verb('x', 'Exp', expandEnabled),
-        verb('a', acceptLabel, acceptEnabled),
         verb('c', 'Cfg', configEnabled),
       ]
       if (showLauncher) {
@@ -609,7 +601,6 @@ export class BottomActionRailComponent implements Component {
           tightVerb('s', 'Steer', steerEnabled),
           tightVerb('p', 'Prune', pruneEnabled),
           tightVerb('x', 'Exp', expandEnabled),
-          tightVerb('a', acceptLabel, acceptEnabled),
           tightVerb('c', 'Cfg', configEnabled),
           tightVerb('n', 'New', true),
         ].join(' ')}`

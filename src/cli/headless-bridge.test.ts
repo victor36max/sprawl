@@ -2,10 +2,8 @@ import { describe, expect, it, vi } from 'vitest'
 import { z } from 'zod'
 import {
   formatPromotionTarget,
-  formatScoreDelta,
   HeadlessOrchestratorBridge,
   mapCliFormatToHeadlessFormat,
-  resolveRunVerifyMode,
 } from '@/cli/headless-bridge'
 import type {
   OrchestratorEvent,
@@ -27,10 +25,10 @@ function makeRun(overrides: Partial<RunRecord> = {}): RunRecord {
     maxDepth: 2,
     maxAgents: 12,
     maxConcurrent: 4,
-    verifyCmd: 'bun run bench',
-    verifyMode: 'numeric',
-    verifyDirection: 'max',
-    targetScore: 95,
+    verifyCmd: null,
+    verifyMode: null,
+    verifyDirection: null,
+    targetScore: null,
     winnerProposalId: null,
     config: {},
     createdAt: '2026-12-30T10:00:00.000Z',
@@ -41,19 +39,19 @@ function makeRun(overrides: Partial<RunRecord> = {}): RunRecord {
 
 function makeAgent(overrides: Partial<AgentRecord> = {}): AgentRecord {
   return {
-    id: 'a1',
+    id: 'a0',
     runId: 'run-1',
     parentId: null,
     depth: 0,
     role: 'worker',
-    hypothesis: 'Use ring buffer',
-    angle: 'memory layout',
+    hypothesis: 'Root lead coordinator',
+    angle: 'coordination & verification',
     profileName: 'agy-high',
     harness: 'agy',
     model: 'gemini',
     status: 'running',
     cliSessionId: null,
-    workspacePath: '/tmp/repo/.sprawl/runs/run-1/worktrees/a1',
+    workspacePath: '/tmp/repo/.sprawl/runs/run-1/worktrees/a0',
     scopedChannelId: 'ch-root',
     turnCount: 1,
     tokensIn: 100,
@@ -70,16 +68,16 @@ function makeProposal(overrides: Partial<ProposalRecord> = {}): ProposalRecord {
   return {
     id: 'prop-1',
     runId: 'run-1',
-    agentId: 'a1',
-    summary: 'Ring buffer hit 96.2',
+    agentId: 'a0',
+    summary: 'Ring buffer verified with 40% lower cache misses',
     artifacts: [],
-    verifierExitCode: 0,
-    verifierScore: 96.2,
-    verifierOutput: '96.2',
+    verifierExitCode: null,
+    verifierScore: null,
+    verifierOutput: null,
     criticAgentId: null,
     criticVerdict: null,
     criticFeedback: null,
-    humanDecision: null,
+    humanDecision: 'accepted',
     createdAt: '2026-12-30T10:00:02.000Z',
     updatedAt: '2026-12-30T10:00:02.000Z',
     ...overrides,
@@ -160,22 +158,12 @@ describe('HeadlessOrchestratorBridge', () => {
       runId: 'run-1',
       timestamp: '2026-12-30T10:00:03.000Z',
       proposal,
-      mode: 'numeric',
-    })
-    emit({
-      type: 'score_improved',
-      runId: 'run-1',
-      timestamp: '2026-12-30T10:00:03.100Z',
-      proposal,
-      score: 96.2,
-      previousBestScore: 80,
-      direction: 'max',
-      targetScoreReached: true,
+      verdict: 'accepted',
     })
 
     const finalResult: OrchestratorRunResult = {
       run: makeRun({ status: 'completed', winnerProposalId: 'prop-1' }),
-      outcome: 'solved',
+      outcome: 'accepted',
       winnerProposal: proposal,
       winnerAgent: agent,
       promotion: {
@@ -199,7 +187,7 @@ describe('HeadlessOrchestratorBridge', () => {
         },
       },
       reportPath: '/tmp/repo/.sprawl/runs/run-1/result/SPRAWL_REPORT.md',
-      stopReason: 'Target score reached',
+      stopReason: 'Lead agent a0 delivered final solution prop-1',
       durationMs: 3200,
     }
 
@@ -213,11 +201,10 @@ describe('HeadlessOrchestratorBridge', () => {
       'agent_spawned',
       'message_posted',
       'proposal_evaluated',
-      'score_improved',
       'run_completed',
     ])
-    expect(parsed[4]?.['deltaLabel']).toBe('+20.3%')
-    expect(parsed[5]?.['promotionTarget']).toBe('branch sprawl/run-1')
+    expect(parsed[3]?.['verdict']).toBe('accepted')
+    expect(parsed[4]?.['promotionTarget']).toBe('branch sprawl/run-1')
   })
 
   it('handles SIGINT cleanly with exit code 130 and cancels the orchestrator', () => {
@@ -278,11 +265,7 @@ describe('HeadlessOrchestratorBridge', () => {
     expect(sigintListeners.size).toBe(0)
   })
 
-  it('formats helper outputs and emits critic evaluations + fatal errors', () => {
-    expect(formatScoreDelta(12, null, 'max')).toBe('12')
-    expect(formatScoreDelta(5, 0, 'max')).toBe('+5.00')
-    expect(resolveRunVerifyMode({ verifyCmd: null, verifyMode: null })).toBe('open-ended')
-    expect(resolveRunVerifyMode({ verifyCmd: 'test', verifyMode: 'pass-fail' })).toBe('pass-fail')
+  it('formats helper outputs and emits lead evaluations + fatal errors', () => {
     expect(formatPromotionTarget(null)).toBeUndefined()
     expect(
       formatPromotionTarget({
@@ -318,19 +301,15 @@ describe('HeadlessOrchestratorBridge', () => {
       runId: 'run-2',
       timestamp: '2026-12-30T10:01:00.000Z',
       proposal: makeProposal({
-        id: 'prop-critic',
-        criticVerdict: 'rejected',
-        criticFeedback: 'Missing edge case',
-        verifierExitCode: null,
-        verifierScore: null,
+        id: 'prop-lead',
+        summary: 'Lead verified fix across all unit tests',
       }),
-      mode: 'critic',
+      verdict: 'accepted',
     })
     const fatalCode = bridge.emitFatalError('run-2', new Error('boom'), '2026-12-30T10:01:05.000Z')
     expect(fatalCode).toBe(1)
     const events = chunks.map((line) => z.record(z.string(), z.unknown()).parse(JSON.parse(line)))
-    expect(events[0]?.['verdict']).toBe('rejected')
-    expect(events[0]?.['feedback']).toBe('Missing edge case')
+    expect(events[0]?.['verdict']).toBe('accepted')
     expect(events[1]?.['event']).toBe('run_failed')
     expect(events[1]?.['message']).toBe('boom')
   })

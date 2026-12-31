@@ -19,7 +19,6 @@ function makeState(overrides: Partial<ExposureState> = {}): ExposureState {
     runId: '8f3a',
     mode: 'repo',
     status: 'running',
-    verifyMode: 'open-ended',
     branchFactor: 3,
     activeSlots: 3,
     maxConcurrent: 6,
@@ -225,7 +224,7 @@ describe('Docked prompts and Bottom Action Rail', () => {
 
   it('dims inapplicable action verbs in BottomActionRailComponent and stays within width', () => {
     const theme = createExposureTheme({ color: 'none' })
-    const cappedState = makeState({ totalNodes: 20, maxAgents: 20, pendingGate: null })
+    const cappedState = makeState({ totalNodes: 20, maxAgents: 20 })
     const rail = new BottomActionRailComponent(cappedState, cappedState.agents[0], theme)
 
     for (const width of [140, 90, 60]) {
@@ -237,98 +236,10 @@ describe('Docked prompts and Bottom Action Rail', () => {
       expect(text).toContain('[s] Steer')
       expect(text).toContain('[p] Prune')
       expect(text).toContain(width < 80 ? '(x) Exp' : '(x) Expand')
-      expect(text).toContain('(a) Gate')
+      expect(text).toContain(width < 80 ? '[c] Cfg' : '[c] Config')
+      expect(text).not.toContain('Gate')
+      expect(text).not.toContain('Best')
     }
-  })
-
-  it('highlights a Best in FILTRATION when numeric accept-best is active and dims it before a leading candidate exists', () => {
-    const noColorTheme = createExposureTheme({ color: 'none' })
-    const colorTheme = createExposureTheme({ color: 'truecolor' })
-
-    const numericWithoutLeader = makeState({
-      verifyMode: 'numeric',
-      pendingGate: null,
-      agents: [
-        {
-          id: 'a1',
-          parentId: null,
-          depth: 0,
-          hypothesis: 'Candidate A',
-          harness: 'agy',
-          status: 'running',
-          ageLabel: '2m',
-        },
-      ],
-    })
-    const dimmedRail = new BottomActionRailComponent(
-      numericWithoutLeader,
-      numericWithoutLeader.agents[0],
-      noColorTheme,
-    )
-    for (const width of [140, 90, 60]) {
-      const line = dimmedRail.render(width)[0] ?? ''
-      expect(visibleWidth(line)).toBeLessThanOrEqual(width)
-      expect(line).toContain('(a) Best')
-    }
-
-    const numericWithLeader = makeState({
-      verifyMode: 'numeric',
-      pendingGate: null,
-      agents: [
-        {
-          id: 'a1',
-          parentId: null,
-          depth: 0,
-          hypothesis: 'Candidate A',
-          harness: 'agy',
-          status: 'running',
-          isLeading: true,
-          deltaLabel: '+25%',
-          ageLabel: '5m',
-        },
-      ],
-    })
-    const activeNoColorRail = new BottomActionRailComponent(
-      numericWithLeader,
-      numericWithLeader.agents[0],
-      noColorTheme,
-    )
-    const activeColorRail = new BottomActionRailComponent(
-      numericWithLeader,
-      numericWithLeader.agents[0],
-      colorTheme,
-    )
-    const filtrationHotkey = colorTheme.hotkey('a', true)
-    for (const width of [140, 90, 60]) {
-      const noColorLine = activeNoColorRail.render(width)[0] ?? ''
-      expect(visibleWidth(noColorLine)).toBeLessThanOrEqual(width)
-      expect(noColorLine).toContain('[a] Best')
-
-      const colorLine = activeColorRail.render(width)[0] ?? ''
-      expect(visibleWidth(colorLine)).toBeLessThanOrEqual(width)
-      expect(colorLine).toContain(filtrationHotkey)
-      expect(stripTerminalSequences(colorLine)).toContain('a Best')
-    }
-
-    // When a Human Gate is open, 'a' renders highlighted 'Gate' even in numeric mode
-    const numericWithGate = makeState({
-      verifyMode: 'numeric',
-      agents: numericWithLeader.agents,
-      pendingGate: {
-        proposalId: 'p1',
-        agentId: 'a1',
-        harness: 'agy',
-        summary: 'Approved proposal',
-        criticVerdict: 'approved',
-        criticNotes: 'Clean',
-      },
-    })
-    const gateRail = new BottomActionRailComponent(
-      numericWithGate,
-      numericWithGate.agents[0],
-      noColorTheme,
-    )
-    expect(gateRail.render(120)[0] ?? '').toContain('[a] Gate')
   })
 
   it('renders a clean read-only BottomActionRail without disabled mutation verbs and protects live verbs from long run IDs', () => {
@@ -358,14 +269,13 @@ describe('Docked prompts and Bottom Action Rail', () => {
         expect(plain).toContain('Steer')
         expect(plain).toContain('Prune')
         expect(plain).toContain(width < 80 ? 'Exp' : 'Expand')
-        expect(plain).toContain('Gate')
         expect(plain).toContain(width < 80 ? 'Cfg' : 'Config')
         expect(plain).toContain('q Pause')
+        expect(plain).not.toContain('Gate')
         if (color === 'none') {
           expect(plain).toContain('[s] Steer')
           expect(plain).toContain('[p] Prune')
           expect(plain).toContain(width < 80 ? '[x] Exp' : '[x] Expand')
-          expect(plain).toContain('(a) Gate')
           expect(plain).toContain(width < 80 ? '[c] Cfg' : '[c] Config')
         }
       }
@@ -566,9 +476,9 @@ describe('Docked prompts and Bottom Action Rail', () => {
         expect(plain).toContain('Steer')
         expect(plain).toContain('Prune')
         expect(plain).toContain(width < 80 ? 'Exp' : 'Expand')
-        expect(plain).toContain('Gate')
         expect(plain).toContain(width < 80 ? 'Cfg' : 'Config')
         expect(plain).toContain('q Pause')
+        expect(plain).not.toContain('Gate')
         if (width >= 90 || color === 'truecolor') {
           expect(plain).toContain('Launcher')
         } else {

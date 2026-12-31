@@ -7,9 +7,9 @@ import { createExposureTheme } from './theme'
 import { VirtualTerminal } from './virtual-terminal'
 
 function openPoolEditMode(term: VirtualTerminal): void {
-  // Tab to settings -> move down 7 times to Harness pool (index 7) -> Enter -> 'e' (triggers discovery)
+  // Tab to settings -> move down 6 times to Harness pool (index 6) -> Enter -> 'e' (triggers discovery)
   term.sendInput('\t')
-  for (let i = 0; i < 7; i += 1) {
+  for (let i = 0; i < 6; i += 1) {
     term.sendInput('\u001b[B')
   }
   term.sendInput('\r')
@@ -40,12 +40,9 @@ function makeDraft() {
   return createLauncherDraft({
     merged: {
       branchFactor: DEFAULT_RUN_CONFIG.branchFactor,
-      leadFraming: DEFAULT_RUN_CONFIG.leadFraming,
       maxDepth: DEFAULT_RUN_CONFIG.maxDepth,
       maxAgents: DEFAULT_RUN_CONFIG.maxAgents,
       maxConcurrent: DEFAULT_RUN_CONFIG.maxConcurrent,
-      verifyMode: 'pass-fail',
-      direction: 'max',
       workspaceMode: 'auto',
       theme: 'auto',
       sandbox: false,
@@ -77,8 +74,6 @@ const RECENT_RUNS: readonly RecentRunItem[] = [
     maxAgents: 20,
     maxDepthReached: 1,
     maxDepth: 3,
-    bestScore: 42.5,
-    verifyDirection: 'max',
     updatedAt: '2026-12-30T15:00:00.000Z',
     ageLabel: '3m',
     reportPath: null,
@@ -244,7 +239,7 @@ describe('ExposureLauncherTui', () => {
     const scrolledPlain = stripTerminalSequences(launcher.tui.getScreenLines().join('\n'))
     expect(scrolledPlain).toContain('RUN CONFIGURATION')
     expect(scrolledPlain).toContain('Max Branch (-n)')
-    expect(scrolledPlain).toContain('Lead Framing (a0)')
+    expect(scrolledPlain).toContain('Max depth')
     expect(scrolledPlain).toContain('Workspace mode')
 
     // Tab back to prompt scrolls back to top
@@ -474,8 +469,8 @@ describe('ExposureLauncherTui', () => {
     expect(railAfterInline).toContain(filtrationRgb)
     expect(stripTerminalSequences(railAfterInline)).toContain('Tab Prompt')
 
-    // Open Harness pool submenu (down x7 -> Enter) -> bottom rail strips FILTRATION again
-    for (let i = 0; i < 7; i += 1) {
+    // Open Harness pool submenu (down x6 -> Enter) -> bottom rail strips FILTRATION again
+    for (let i = 0; i < 6; i += 1) {
       term.sendInput('\u001b[B')
     }
     term.sendInput('\r')
@@ -549,8 +544,6 @@ describe('ExposureLauncherTui', () => {
         maxAgents: 20,
         maxDepthReached: 1,
         maxDepth: 3,
-        bestScore: null,
-        verifyDirection: null,
         updatedAt: '2026-12-30T14:00:00.000Z',
         ageLabel: '1h',
         reportPath: '/tmp/SPRAWL_REPORT.md',
@@ -605,8 +598,6 @@ describe('ExposureLauncherTui', () => {
       maxAgents: 20,
       maxDepthReached: 1,
       maxDepth: 3,
-      bestScore: null,
-      verifyDirection: null,
       updatedAt: '2026-12-30T14:00:00.000Z',
       ageLabel: `${String(idx + 1)}h`,
       reportPath: '/tmp/SPRAWL_REPORT.md',
@@ -816,9 +807,9 @@ describe('ExposureLauncherTui', () => {
     expect(launcher.tui.getScreenLines()[0]).toContain(lightZ2Rgb)
     expect(term.getCombinedOutput()).not.toContain('\u001b[2J')
 
-    // Switch to Settings zone (Tab), move to Theme (index 16: down x16), cycle auto -> dark -> light
+    // Switch to Settings zone (Tab), move to Theme (index 10: down x10), cycle auto -> dark -> light
     term.sendInput('\t')
-    for (let i = 0; i < 16; i += 1) {
+    for (let i = 0; i < 10; i += 1) {
       term.sendInput('\u001b[B')
     }
     term.sendInput(' ') // auto -> dark

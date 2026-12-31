@@ -43,7 +43,7 @@ export class LineageTreeHeaderComponent implements Component {
 
     const compact = safeWidth <= 36
     const left = this.theme.style(compact ? 'LINEAGE' : ' LINEAGE · LOAD HATCH', 'Z8')
-    const right = this.theme.style(compact ? 'Δ · AGE' : 'DELTA · AGE ', 'Z8')
+    const right = this.theme.style(compact ? 'ST · AGE' : 'STATUS · AGE ', 'Z8')
     const headerRow = this.theme.alignLeftRight(left, right, safeWidth, 'Z1')
     const ruleRow = this.theme.paintLine(
       this.theme.style('─'.repeat(safeWidth), 'Z5'),
@@ -131,7 +131,7 @@ export class LineageTreeRowsComponent implements Component {
       return theme.style(label, 'Z7', undefined, { bold: true })
     }
 
-    const statusFallback =
+    const statusLabel =
       agent.status === 'sleeping'
         ? 'sleep'
         : agent.status === 'queued'
@@ -144,8 +144,7 @@ export class LineageTreeRowsComponent implements Component {
                 ? 'done'
                 : 'run'
 
-    const metric = agent.deltaLabel ?? statusFallback
-    const combined = `${metric} · ${agent.ageLabel}`
+    const combined = `${statusLabel} · ${agent.ageLabel}`
 
     if (row.isStruck) {
       return theme.style(combined, 'Z7', undefined, { strikethrough: true })

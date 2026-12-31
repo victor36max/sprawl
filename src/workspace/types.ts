@@ -201,7 +201,6 @@ export interface ReportAgentNode {
   readonly harness: string
   readonly model?: string | null
   readonly hypothesis: string
-  readonly score?: number | null
 }
 
 export interface ReportWinner {
@@ -212,14 +211,6 @@ export interface ReportWinner {
   readonly hypothesis: string
   readonly angle?: string | null
   readonly summary: string
-  readonly verifierMode?: 'pass-fail' | 'numeric' | null
-  readonly verifierDirection?: 'max' | 'min' | null
-  readonly verifierExitCode?: number | null
-  readonly verifierScore?: number | null
-  readonly verifierOutput?: string | null
-  readonly criticVerdict?: 'pending' | 'approved' | 'rejected' | null
-  readonly criticFeedback?: string | null
-  readonly humanDecision?: 'pending' | 'accepted' | 'steered' | 'expanded' | 'rejected' | null
   readonly promotionTarget?: string | null
   readonly artifacts?: readonly string[]
 }

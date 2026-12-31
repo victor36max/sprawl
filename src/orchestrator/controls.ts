@@ -9,7 +9,6 @@ import {
   formatLeadFramingNudgePrompt,
   formatParentChildCompletionAlert,
   formatParentStallAlert,
-  isOpenEndedLeadFramingActive,
   LEAD_COORDINATOR_AGENT_ID,
 } from '@/orchestrator/prompts'
 import { wakeParentIfAllChildrenTerminal, type MessageRouter } from '@/orchestrator/router'
@@ -17,7 +16,6 @@ import type { ConcurrencySemaphore } from '@/orchestrator/semaphore'
 import {
   OrchestratorError,
   type CapKind,
-  type HumanGateState,
   type OrchestratorEvent,
   type OrchestratorOutcome,
   type OrchestratorSnapshot,
@@ -98,15 +96,6 @@ export function markAgentBranchExhausted(params: {
   return Promise.resolve()
 }
 
-export function resolveBestVerifiedProposal(
-  store: SprawlStore,
-  run: RunRecord,
-): ProposalRecord | null {
-  return run.winnerProposalId !== null
-    ? store.getProposal(run.winnerProposalId)
-    : store.getBestVerifiedProposal(run.id, run.verifyDirection ?? 'max')
-}
-
 export function allocateChildAgentId(
   store: SprawlStore,
   parent: AgentRecord,
@@ -130,7 +119,6 @@ export function notifyParentOfSolutionProposal(
   store: SprawlStore,
   router: MessageRouter,
   proposal: ProposalRecord,
-  configLeadFraming?: boolean,
 ): void {
   const proposer = store.getAgent(proposal.agentId)
   if (proposer === null || proposer.parentId === null) {
@@ -140,14 +128,10 @@ export function notifyParentOfSolutionProposal(
   if (parent === null || TERMINAL_AGENT_STATUSES.has(parent.status)) {
     return
   }
-  // Under open-ended leadFraming, ProposalEvaluator routes non-root child proposals to
-  // #findings and delivers a structured child-deliverable wake prompt directly to a0.
-  const run = store.getRun(proposal.runId)
-  if (run !== null && proposer.depth > 0) {
-    const lead = store.getAgent(LEAD_COORDINATOR_AGENT_ID)
-    if (isOpenEndedLeadFramingActive(run, lead, configLeadFraming)) {
-      return
-    }
+  // ProposalEvaluator routes depth >= 1 child proposals to #findings and delivers a
+  // structured child-deliverable wake prompt directly to a0 when a0 is active.
+  if (proposer.depth > 0 && parent.id === LEAD_COORDINATOR_AGENT_ID) {
+    return
   }
   if (parent.status === 'sleeping' || parent.status === 'running') {
     router.enqueueDirectPrompt(
@@ -185,36 +169,13 @@ export function recordMessageWatchdogProgress(
   }
 }
 
-export type CapOrExhaustionDecision =
-  | {
-      readonly kind: 'best_of_sprawl'
-      readonly proposalId: string
-      readonly stopReason: string
-    }
-  | {
-      readonly kind: 'halt'
-      readonly outcome: OrchestratorOutcome
-    }
-
 export function resolveCapOrExhaustionOutcome(
   store: SprawlStore,
   run: RunRecord,
   reason: string,
-): CapOrExhaustionDecision {
-  if (run.verifyMode === 'numeric') {
-    const best = resolveBestVerifiedProposal(store, run)
-    if (best !== null) {
-      return {
-        kind: 'best_of_sprawl',
-        proposalId: best.id,
-        stopReason: `${reason} — promoting best-of-sprawl proposal ${best.id} (score: ${String(best.verifierScore ?? 'n/a')})`,
-      }
-    }
-  }
+): OrchestratorOutcome {
   const totalAgents = store.countAgents(run.id, { role: 'worker' })
-  const outcome: OrchestratorOutcome =
-    totalAgents >= run.maxAgents || reason.includes('--max-') ? 'caps_exhausted' : 'unsolved'
-  return { kind: 'halt', outcome }
+  return totalAgents >= run.maxAgents || reason.includes('--max-') ? 'caps_exhausted' : 'unsolved'
 }
 
 export function notifyParentOfAgentFailure(params: {
@@ -433,37 +394,15 @@ export async function terminatePrunedAgentSubtree(params: {
   }
 }
 
-export function resolveCurrentBestProposalForAccept(
-  store: SprawlStore,
-  runId: string,
-): { readonly proposal: ProposalRecord; readonly stopReason: string } {
-  const run = store.getRun(runId)
-  if (run === null) {
-    throw new OrchestratorError('RUN_NOT_FOUND', `Run "${runId}" not found`)
-  }
-  const best = resolveBestVerifiedProposal(store, run)
-  if (best === null) {
-    throw new OrchestratorError(
-      'PROPOSAL_NOT_FOUND',
-      'No verified best proposal is available to accept yet',
-    )
-  }
-  return {
-    proposal: best,
-    stopReason: `Accepted current best proposal ${best.id} (score: ${String(best.verifierScore ?? 'n/a')})`,
-  }
-}
-
 export function buildOrchestratorSnapshot(params: {
   readonly runId: string
   readonly store: SprawlStore
   readonly semaphore: ConcurrencySemaphore | undefined
   readonly startedAtMs: number
   readonly nowMs: () => number
-  readonly pendingHumanGate: HumanGateState | null
   readonly mcpBaseUrl: string | null
 }): OrchestratorSnapshot {
-  const { runId, store, semaphore, startedAtMs, nowMs, pendingHumanGate, mcpBaseUrl } = params
+  const { runId, store, semaphore, startedAtMs, nowMs, mcpBaseUrl } = params
   const run = store.getRun(runId)
   if (run === null) {
     throw new OrchestratorError('RUN_NOT_FOUND', `Run "${runId}" not found`)
@@ -484,11 +423,6 @@ export function buildOrchestratorSnapshot(params: {
     totalCostUsd += agent.costUsd
   }
 
-  const bestProposal =
-    run.winnerProposalId !== null || run.verifyMode === 'numeric'
-      ? resolveBestVerifiedProposal(store, run)
-      : null
-
   return {
     run,
     agents,
@@ -503,8 +437,6 @@ export function buildOrchestratorSnapshot(params: {
     totalTokensOut,
     totalCostUsd,
     elapsedMs: startedAtMs > 0 ? Math.max(0, nowMs() - startedAtMs) : 0,
-    pendingHumanGate,
-    bestProposal,
     mcpBaseUrl,
   }
 }
@@ -752,7 +684,7 @@ export async function expandBranch(params: {
   readonly toolService: SprawlToolService
   readonly agentId: string
   readonly customChildren?: readonly SpawnChildSpec[]
-  readonly source: 'manual' | 'watchdog' | 'human_gate'
+  readonly source: 'manual' | 'watchdog'
   readonly customSynthesizer?: SwarmOrchestratorOptions['synthesizeChildren']
   readonly synthesizerTimeoutMs?: number
   readonly profileHealth?: ProfileHealthTracker
@@ -761,7 +693,7 @@ export async function expandBranch(params: {
   readonly emit: (event: OrchestratorEvent) => void
   readonly emitCapReached: (cap: CapKind, detail: string) => void
   readonly stopRunningAgent?: (agentId: string, reason: string) => Promise<void>
-  readonly onBeforeSpawn?: (agentId: string, source: 'manual' | 'watchdog' | 'human_gate') => void
+  readonly onBeforeSpawn?: (agentId: string, source: 'manual' | 'watchdog') => void
   readonly onAfterSpawn?: (agentId: string) => void
 }): Promise<SpawnChildrenToolResult> {
   const {

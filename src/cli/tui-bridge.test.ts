@@ -11,7 +11,6 @@ import {
 } from '@/cli/tui-bridge'
 import { loadRunConfig, readConfigFile, type ResolvedRunConfig } from '@/config/index'
 import type {
-  HumanGateState,
   OrchestratorEvent,
   OrchestratorEventListener,
   OrchestratorSnapshot,
@@ -88,13 +87,8 @@ describe('TuiOrchestratorBridge', () => {
       summary: 'Final consensus report',
       artifacts: ['report.md'],
     })
-    const approvedProposal = store.recordProposalCriticVerdict(proposal.id, {
-      criticAgentId: 'a1',
-      verdict: 'approved',
-      feedback: 'Thorough and well-evidenced',
-    })
+    const acceptedProposal = store.recordProposalHumanDecision(proposal.id, 'accepted')
 
-    let pendingGate: HumanGateState | null = null
     const listeners = new Set<OrchestratorEventListener>()
     const steer = vi.fn(async () =>
       store.postChannelMessage({
@@ -112,15 +106,6 @@ describe('TuiOrchestratorBridge', () => {
       children: [],
       remainingAgentBudget: 7,
     }))
-    const acceptHumanGate = vi.fn(async () => {})
-    const steerHumanGate = vi.fn(async () => {})
-    const expandHumanGate = vi.fn(async () => ({
-      parent: a1,
-      scopedChannel: created.channels.rootScoped,
-      children: [],
-      remainingAgentBudget: 7,
-    }))
-    const acceptCurrentBest = vi.fn(async () => {})
     const pause = vi.fn(async () => {})
     const cancel = vi.fn(async () => {})
 
@@ -130,7 +115,6 @@ describe('TuiOrchestratorBridge', () => {
         return () => listeners.delete(listener)
       },
       getRunId: () => 'run-tui',
-      getPendingHumanGate: () => pendingGate,
       getSnapshot(): OrchestratorSnapshot {
         return {
           run: store.getRun('run-tui')!,
@@ -146,18 +130,12 @@ describe('TuiOrchestratorBridge', () => {
           totalTokensOut: 0,
           totalCostUsd: 0,
           elapsedMs: 12_000,
-          pendingHumanGate: pendingGate,
-          bestProposal: null,
           mcpBaseUrl: 'http://127.0.0.1:4321',
         }
       },
       steer,
       pruneBranch,
       expandAgent,
-      acceptHumanGate,
-      steerHumanGate,
-      expandHumanGate,
-      acceptCurrentBest,
       pause,
       cancel,
     }
@@ -205,37 +183,11 @@ describe('TuiOrchestratorBridge', () => {
     terminal.sendInput('x')
     expect(expandAgent).toHaveBeenCalledWith('a1')
 
-    // Open Human Gate and accept via overlay ('a' -> 'a')
-    pendingGate = {
-      proposal: approvedProposal,
-      agent: a1,
-      criticResult: null,
-      diffStats: null,
-      keyFindings: [],
-      openedAt: '2026-12-30T12:00:10.000Z',
-    }
-    store.updateRunStatus('run-tui', 'paused_human')
-    emit({
-      type: 'human_gate_opened',
-      runId: 'run-tui',
-      timestamp: '2026-12-30T12:00:10.000Z',
-      gate: pendingGate,
-    })
-
-    const frameText = bridge.app.renderFrame(120, 30).map(stripTerminalSequences).join('\n')
-    expect(frameText).toContain('FILTER · GATE')
-    expect(frameText).toContain('Final consensus report')
-
-    terminal.sendInput('a')
-    expect(bridge.app.isGateOverlayOpen()).toBe(true)
-    terminal.sendInput('a')
-    expect(acceptHumanGate).toHaveBeenCalledWith('prop-1', { strategy: 'branch' })
-
     const banner = bridge.finish(
       {
         run: store.getRun('run-tui')!,
         outcome: 'accepted',
-        winnerProposal: approvedProposal,
+        winnerProposal: acceptedProposal,
         winnerAgent: a1,
         promotion: {
           mode: 'non-repo',
@@ -245,7 +197,7 @@ describe('TuiOrchestratorBridge', () => {
           exportedArtifacts: [],
         },
         reportPath: '/tmp/out/SPRAWL_REPORT.md',
-        stopReason: 'Human accepted',
+        stopReason: 'Lead agent delivered final solution',
         durationMs: 12_000,
       },
       true,
@@ -277,7 +229,6 @@ describe('TuiOrchestratorBridge', () => {
       orchestrator: {
         onEvent: () => () => {},
         getRunId: () => 'run-quit',
-        getPendingHumanGate: () => null,
         getSnapshot: () => {
           throw new Error('not started')
         },
@@ -288,12 +239,6 @@ describe('TuiOrchestratorBridge', () => {
         expandAgent: vi.fn(async () => {
           throw new Error('unused')
         }),
-        acceptHumanGate: vi.fn(async () => {}),
-        steerHumanGate: vi.fn(async () => {}),
-        expandHumanGate: vi.fn(async () => {
-          throw new Error('unused')
-        }),
-        acceptCurrentBest: vi.fn(async () => {}),
         pause,
         cancel,
       },
@@ -310,132 +255,6 @@ describe('TuiOrchestratorBridge', () => {
     expect(pause).toHaveBeenCalledTimes(1)
     expect(cancel).not.toHaveBeenCalled()
     bridge.detach()
-  })
-
-  it('routes numeric-mode q with a verified candidate to cancel (best-of-sprawl promotion) and defers scrollback banner until finish()', () => {
-    const store = createStore()
-    const created = store.createRun({
-      id: 'run-num-quit',
-      prompt: 'Optimize throughput',
-      mode: 'repo',
-      rootPath: '/tmp/num',
-      branchFactor: 2,
-      maxDepth: 2,
-      maxAgents: 6,
-      maxConcurrent: 2,
-      verifyCmd: 'node score.js',
-      verifyMode: 'numeric',
-      verifyDirection: 'max',
-      targetScore: 100,
-    })
-    const a1 = store.createAgent({
-      id: 'a1',
-      runId: 'run-num-quit',
-      depth: 0,
-      hypothesis: 'Vectorized loop',
-      angle: 'simd',
-      profileName: 'agy',
-      harness: 'agy',
-      status: 'running',
-      workspacePath: '/tmp/num/a1',
-      scopedChannelId: created.channels.rootScoped.id,
-    })
-    const bestProp = store.createProposal({
-      id: 'prop-best',
-      runId: 'run-num-quit',
-      agentId: 'a1',
-      summary: 'Score 72 candidate',
-    })
-    const verifiedBest = store.recordProposalVerifierResult(bestProp.id, {
-      exitCode: 0,
-      score: 72,
-      output: '{"score":72}',
-    })
-
-    const pause = vi.fn(async () => {})
-    const cancel = vi.fn(async () => {})
-    const terminal = new VirtualTerminal({ columns: 120, rows: 24 })
-    const printed: string[] = []
-    const bridge = new TuiOrchestratorBridge({
-      store,
-      orchestrator: {
-        onEvent: () => () => {},
-        getRunId: () => 'run-num-quit',
-        getPendingHumanGate: () => null,
-        getSnapshot: () => {
-          throw new Error('not started')
-        },
-        steer: vi.fn(async () => {
-          throw new Error('unused')
-        }),
-        pruneBranch: vi.fn(async () => []),
-        expandAgent: vi.fn(async () => {
-          throw new Error('unused')
-        }),
-        acceptHumanGate: vi.fn(async () => {}),
-        steerHumanGate: vi.fn(async () => {}),
-        expandHumanGate: vi.fn(async () => {
-          throw new Error('unused')
-        }),
-        acceptCurrentBest: vi.fn(async () => {}),
-        pause,
-        cancel,
-      },
-      initialRunId: 'run-num-quit',
-      terminal,
-      themeOptions: { color: 'none' },
-      writeOutput: (text) => printed.push(text),
-      tickIntervalMs: 0,
-    })
-
-    bridge.start()
-    terminal.sendInput('q')
-
-    // Alt-screen exited cleanly, but no stale premature pause banner was written yet
-    expect(bridge.getQuitReason()).toBe('user_quit')
-    expect(cancel).toHaveBeenCalledTimes(1)
-    expect(pause).not.toHaveBeenCalled()
-    expect(printed).toEqual([])
-    expect(terminal.getCombinedOutput()).toContain('\u001b[?1049l')
-
-    // Once orchestrator resolves with best_of_sprawl, finish() prints the real completion banner once
-    const banner = bridge.finish(
-      {
-        run: store.getRun('run-num-quit')!,
-        outcome: 'best_of_sprawl',
-        winnerProposal: verifiedBest,
-        winnerAgent: a1,
-        promotion: {
-          mode: 'repo',
-          strategy: 'branch',
-          baseCommit: 'abc123',
-          winningCommit: 'def456',
-          branchName: 'sprawl/run-num-quit',
-          patchApplied: false,
-          patchPath: '/tmp/num/result/winner.patch',
-          reportPath: '/tmp/num/result/SPRAWL_REPORT.md',
-          exportedReportPath: null,
-          diffStats: {
-            baseCommit: 'abc123',
-            headCommit: 'def456',
-            hasChanges: true,
-            filesChanged: 1,
-            insertions: 4,
-            deletions: 1,
-            changedFiles: ['algorithm.js'],
-          },
-        },
-        reportPath: '/tmp/num/result/SPRAWL_REPORT.md',
-        stopReason: 'Stopped by user — promoting best proposal',
-        durationMs: 4_000,
-      },
-      true,
-    )
-    expect(banner).toContain('SPRAWL COMPLETE · run-num-quit (winner: a1)')
-    expect(banner).toContain('Promoted: branch sprawl/run-num-quit')
-    expect(printed).toHaveLength(1)
-    expect(printed[0]).toContain('SPRAWL COMPLETE · run-num-quit')
-    expect(printed[0]).not.toContain('paused. Resume with')
   })
 
   it('scopes capsReached to run-wide caps so shallow siblings remain expandable when another branch reaches maxDepth', () => {
@@ -517,7 +336,6 @@ describe('TuiOrchestratorBridge', () => {
           return () => listeners.delete(listener)
         },
         getRunId: () => 'run-depth-cap',
-        getPendingHumanGate: () => null,
         getSnapshot: () => {
           throw new Error('not started')
         },
@@ -526,12 +344,6 @@ describe('TuiOrchestratorBridge', () => {
         }),
         pruneBranch: vi.fn(async () => []),
         expandAgent,
-        acceptHumanGate: vi.fn(async () => {}),
-        steerHumanGate: vi.fn(async () => {}),
-        expandHumanGate: vi.fn(async () => {
-          throw new Error('unused')
-        }),
-        acceptCurrentBest: vi.fn(async () => {}),
         pause: vi.fn(async () => {}),
         cancel: vi.fn(async () => {}),
       },
@@ -612,7 +424,6 @@ describe('TuiOrchestratorBridge', () => {
         orchestrator: {
           onEvent: () => () => {},
           getRunId: () => created.run.id,
-          getPendingHumanGate: () => null,
           getSnapshot: () => ({
             run: store.getRun(created.run.id)!,
             agents: [],
@@ -627,8 +438,6 @@ describe('TuiOrchestratorBridge', () => {
             totalTokensOut: 0,
             totalCostUsd: 0,
             elapsedMs: 5_000,
-            pendingHumanGate: null,
-            bestProposal: null,
             mcpBaseUrl: null,
           }),
           steer: vi.fn(async () => {
@@ -638,12 +447,6 @@ describe('TuiOrchestratorBridge', () => {
           expandAgent: vi.fn(async () => {
             throw new Error('unused')
           }),
-          acceptHumanGate: vi.fn(async () => {}),
-          steerHumanGate: vi.fn(async () => {}),
-          expandHumanGate: vi.fn(async () => {
-            throw new Error('unused')
-          }),
-          acceptCurrentBest: vi.fn(async () => {}),
           updateGuardrails,
           pause: vi.fn(async () => {}),
           cancel: vi.fn(async () => {}),
@@ -699,7 +502,7 @@ describe('TuiOrchestratorBridge', () => {
           maxAgents: 10,
           maxTime: '60m',
           maxCost: 25,
-          verify: 'bun test',
+          output: './out',
           defaultPool: ['agy'],
         }),
         'utf8',
@@ -720,15 +523,12 @@ describe('TuiOrchestratorBridge', () => {
 
       const config: ResolvedRunConfig = {
         branchFactor: 2,
-        leadFraming: true,
         maxDepth: 2,
         maxAgents: 10,
         maxConcurrent: 4,
         maxTimeMs: 3_600_000,
         maxCost: 25,
-        verify: 'bun test',
-        verifyMode: 'pass-fail',
-        direction: 'max',
+        output: './out',
         workspaceMode: 'sandbox',
         theme: 'auto',
         sandbox: false,
@@ -767,7 +567,6 @@ describe('TuiOrchestratorBridge', () => {
         orchestrator: {
           onEvent: () => () => {},
           getRunId: () => created.run.id,
-          getPendingHumanGate: () => null,
           getSnapshot: () => ({
             run: store.getRun(created.run.id)!,
             agents: [],
@@ -782,8 +581,6 @@ describe('TuiOrchestratorBridge', () => {
             totalTokensOut: 0,
             totalCostUsd: 0,
             elapsedMs: 1_000,
-            pendingHumanGate: null,
-            bestProposal: null,
             mcpBaseUrl: null,
           }),
           steer: vi.fn(async () => {
@@ -793,12 +590,6 @@ describe('TuiOrchestratorBridge', () => {
           expandAgent: vi.fn(async () => {
             throw new Error('unused')
           }),
-          acceptHumanGate: vi.fn(async () => {}),
-          steerHumanGate: vi.fn(async () => {}),
-          expandHumanGate: vi.fn(async () => {
-            throw new Error('unused')
-          }),
-          acceptCurrentBest: vi.fn(async () => {}),
           updateGuardrails,
           pause: vi.fn(async () => {}),
           cancel: vi.fn(async () => {}),
@@ -839,7 +630,7 @@ describe('TuiOrchestratorBridge', () => {
       expect(bridge.app.getState().settings?.maxTimeMs).toBeUndefined()
       expect(bridge.app.getState().settings?.maxCost).toBeUndefined()
 
-      // Save defaults via [s] -> clears persisted maxTime/maxCost on disk while preserving verify
+      // Save defaults via [s] -> clears persisted maxTime/maxCost on disk while preserving output
       terminal.sendInput('s')
       const persistedOnDisk = loadRunConfig({
         cwd: tempDir,
@@ -848,7 +639,7 @@ describe('TuiOrchestratorBridge', () => {
       })
       expect(persistedOnDisk.maxTimeMs).toBeUndefined()
       expect(persistedOnDisk.maxCost).toBeUndefined()
-      expect(persistedOnDisk.verify).toBe('bun test')
+      expect(persistedOnDisk.output).toBe('./out')
 
       // Close and reopen Settings overlay -> cleared caps must stay "none" (never revert to launch config)
       terminal.sendInput('\u001b')
@@ -901,7 +692,6 @@ describe('TuiOrchestratorBridge', () => {
           return () => listeners.delete(listener)
         },
         getRunId: () => created.run.id,
-        getPendingHumanGate: () => null,
         getSnapshot: () => {
           throw new Error('not started')
         },
@@ -912,12 +702,6 @@ describe('TuiOrchestratorBridge', () => {
         expandAgent: vi.fn(async () => {
           throw new Error('unused')
         }),
-        acceptHumanGate: vi.fn(async () => {}),
-        steerHumanGate: vi.fn(async () => {}),
-        expandHumanGate: vi.fn(async () => {
-          throw new Error('unused')
-        }),
-        acceptCurrentBest: vi.fn(async () => {}),
         pause: vi.fn(async () => {}),
         cancel: vi.fn(async () => {}),
       },
@@ -995,7 +779,6 @@ describe('TuiOrchestratorBridge', () => {
       orchestrator: {
         onEvent: () => () => {},
         getRunId: () => 'run-stay-open',
-        getPendingHumanGate: () => null,
         getSnapshot: () => ({
           run: store.getRun('run-stay-open')!,
           agents: store.listAgents('run-stay-open'),
@@ -1010,8 +793,6 @@ describe('TuiOrchestratorBridge', () => {
           totalTokensOut: 0,
           totalCostUsd: 0,
           elapsedMs: 4_000,
-          pendingHumanGate: null,
-          bestProposal: proposal,
           mcpBaseUrl: null,
         }),
         steer: vi.fn(async () => {
@@ -1024,15 +805,6 @@ describe('TuiOrchestratorBridge', () => {
           children: [],
           remainingAgentBudget: 4,
         })),
-        acceptHumanGate: vi.fn(async () => {}),
-        steerHumanGate: vi.fn(async () => {}),
-        expandHumanGate: vi.fn(async () => ({
-          parent: a0,
-          scopedChannel: created.channels.rootScoped,
-          children: [],
-          remainingAgentBudget: 4,
-        })),
-        acceptCurrentBest: vi.fn(async () => {}),
         pause,
         cancel,
       },
@@ -1119,34 +891,17 @@ describe('TuiOrchestratorBridge', () => {
         body: `Historical finding entry #${String(i)} with sufficient detail to fill the viewport height cleanly.`,
       })
     }
-    const critic = store.createAgent({
-      id: 'critic-view-1',
-      runId: 'run-view-complete',
-      depth: 0,
-      role: 'critic',
-      hypothesis: 'Critic',
-      angle: 'Verify',
-      profileName: 'pi',
-      harness: 'pi',
-      status: 'completed',
-      workspacePath: '/tmp/view-complete/critic',
-    })
     const proposal = store.createProposal({
       id: 'prop-view-1',
       runId: 'run-view-complete',
       agentId: 'a0',
       summary: 'Final verified answer visible at top',
     })
-    store.recordProposalCriticVerdict(proposal.id, {
-      criticAgentId: critic.id,
-      verdict: 'approved',
-      feedback: 'All synthesis evidence verified.',
-    })
+    store.recordProposalHumanDecision(proposal.id, 'accepted')
 
     const makeMockOrchestrator = () => ({
       onEvent: () => () => {},
       getRunId: () => 'run-view-complete',
-      getPendingHumanGate: () => null,
       getSnapshot: () => ({
         run: store.getRun('run-view-complete')!,
         agents: store.listAgents('run-view-complete'),
@@ -1161,8 +916,6 @@ describe('TuiOrchestratorBridge', () => {
         totalTokensOut: 0,
         totalCostUsd: 0,
         elapsedMs: 3_000,
-        pendingHumanGate: null,
-        bestProposal: proposal,
         mcpBaseUrl: null,
       }),
       steer: vi.fn(async () => {
@@ -1175,15 +928,6 @@ describe('TuiOrchestratorBridge', () => {
         children: [],
         remainingAgentBudget: 5,
       })),
-      acceptHumanGate: vi.fn(async () => {}),
-      steerHumanGate: vi.fn(async () => {}),
-      expandHumanGate: vi.fn(async () => ({
-        parent: a0,
-        scopedChannel: created.channels.rootScoped,
-        children: [],
-        remainingAgentBudget: 5,
-      })),
-      acceptCurrentBest: vi.fn(async () => {}),
       pause: vi.fn(async () => {}),
       cancel: vi.fn(async () => {}),
     })
@@ -1254,7 +998,6 @@ describe('TuiOrchestratorBridge', () => {
     const wideScreen = stripTerminalSequences(wideBridge.app.tui.getScreenLines().join('\n'))
     expect(wideScreen).toContain('RESULT · COMPLETE')
     expect(wideScreen).toContain('Final verified answer visible at top')
-    expect(wideScreen).toContain('All synthesis evidence verified.')
     expect(wideScreen).toContain('Ask a0 a follow-up')
 
     // Transitioning into follow-up hides Result tab and returns to #findings cleanly
@@ -1321,11 +1064,8 @@ describe('TuiOrchestratorBridge', () => {
           totalTokensOut: 0,
           totalCostUsd: 0,
           elapsedMs: 1_000,
-          pendingHumanGate: null,
-          bestProposal: null,
           mcpBaseUrl: null,
         }),
-        getPendingHumanGate: () => null,
         steer: vi.fn(async () => {
           throw new Error('unused')
         }),
@@ -1336,27 +1076,15 @@ describe('TuiOrchestratorBridge', () => {
           children: [],
           remainingAgentBudget: 9,
         })),
-        acceptHumanGate: vi.fn(async () => {}),
-        steerHumanGate: vi.fn(async () => {}),
-        expandHumanGate: vi.fn(async () => ({
-          parent: a0,
-          scopedChannel: created.channels.rootScoped,
-          children: [],
-          remainingAgentBudget: 9,
-        })),
-        acceptCurrentBest: vi.fn(async () => {}),
         pause: vi.fn(async () => {}),
         cancel: vi.fn(async () => {}),
       }
 
       const config: ResolvedRunConfig = {
         branchFactor: 2,
-        leadFraming: true,
         maxDepth: 2,
         maxAgents: 10,
         maxConcurrent: 4,
-        verifyMode: 'pass-fail',
-        direction: 'max',
         workspaceMode: 'sandbox',
         theme: 'light',
         sandbox: false,
@@ -1484,7 +1212,6 @@ describe('TuiOrchestratorBridge', () => {
           return () => listeners.delete(listener)
         },
         getRunId: () => created.run.id,
-        getPendingHumanGate: () => null,
         getSnapshot: () => ({
           run: store.getRun(created.run.id)!,
           agents: store.listAgents(created.run.id),
@@ -1499,8 +1226,6 @@ describe('TuiOrchestratorBridge', () => {
           totalTokensOut: 0,
           totalCostUsd: 0,
           elapsedMs: 5_000,
-          pendingHumanGate: null,
-          bestProposal: null,
           mcpBaseUrl: null,
         }),
         steer: vi.fn(async () => {
@@ -1513,15 +1238,6 @@ describe('TuiOrchestratorBridge', () => {
           children: [],
           remainingAgentBudget: 4,
         })),
-        acceptHumanGate: vi.fn(async () => {}),
-        steerHumanGate: vi.fn(async () => {}),
-        expandHumanGate: vi.fn(async () => ({
-          parent: a1,
-          scopedChannel: created.channels.rootScoped,
-          children: [],
-          remainingAgentBudget: 4,
-        })),
-        acceptCurrentBest: vi.fn(async () => {}),
         pause: vi.fn(async () => {}),
         cancel: vi.fn(async () => {}),
       },
@@ -1630,30 +1346,7 @@ describe('TuiOrchestratorBridge', () => {
       runId: created.run.id,
       timestamp: '2026-12-31T06:00:06.000Z',
       proposal,
-      mode: 'critic',
-      criticResult: {
-        outcome: 'approved',
-        verdict: 'approved',
-        proposal,
-        criticAgent: a1Child,
-        selectedProfile: { name: 'claude', harness: 'claude' },
-        diversified: true,
-        selectionReason: 'different_harness',
-        parsedVerdict: {
-          verdict: 'approved',
-          critique: 'Clean structured output.',
-          issues: [],
-          strengths: ['Clean layout'],
-          confidence: 0.95,
-        },
-        feedback: 'Clean structured output.',
-        rawResponse: '{"verdict":"approved"}',
-        advanceToHumanGate: true,
-        wakeProposer: false,
-        proposerFeedback: null,
-        error: null,
-        durationMs: 250,
-      },
+      verdict: 'accepted',
     })
 
     const compactFrame = bridge.app.renderFrame(120, 30).map(stripTerminalSequences).join('\n')
@@ -1664,7 +1357,7 @@ describe('TuiOrchestratorBridge', () => {
     expect(compactFrame).not.toContain('test case 9 passed')
     expect(compactFrame).toContain('Turn 1 completed')
     expect(compactFrame).toContain('Spawned 1 child: a1.1')
-    expect(compactFrame).toContain('Critic APPROVED — Clean structured output.')
+    expect(compactFrame).toContain('Accepted solution proposal prop-stream-1')
 
     // Press 'v' on Stream tab to expand tool output previews
     terminal.sendInput('v')
@@ -1711,7 +1404,6 @@ describe('TuiOrchestratorBridge', () => {
           return () => listeners.delete(listener)
         },
         getRunId: () => created.run.id,
-        getPendingHumanGate: () => null,
         getSnapshot: () => {
           throw new Error('not started')
         },
@@ -1725,15 +1417,6 @@ describe('TuiOrchestratorBridge', () => {
           children: [],
           remainingAgentBudget: 4,
         })),
-        acceptHumanGate: vi.fn(async () => {}),
-        steerHumanGate: vi.fn(async () => {}),
-        expandHumanGate: vi.fn(async () => ({
-          parent: a1,
-          scopedChannel: created.channels.rootScoped,
-          children: [],
-          remainingAgentBudget: 4,
-        })),
-        acceptCurrentBest: vi.fn(async () => {}),
         pause: vi.fn(async () => {}),
         cancel: vi.fn(async () => {}),
       },
@@ -1834,7 +1517,6 @@ describe('TuiOrchestratorBridge', () => {
     const orchestrator: TuiBridgeOptions['orchestrator'] = {
       onEvent: () => () => {},
       getRunId: () => created.run.id,
-      getPendingHumanGate: () => null,
       getSnapshot: () => ({
         run: store.getRun(created.run.id)!,
         agents: store.listAgents(created.run.id),
@@ -1849,8 +1531,6 @@ describe('TuiOrchestratorBridge', () => {
         totalTokensOut: 0,
         totalCostUsd: 0,
         elapsedMs: 1_000,
-        pendingHumanGate: null,
-        bestProposal: null,
         mcpBaseUrl: null,
       }),
       steer: vi.fn(async () => {
@@ -1863,15 +1543,6 @@ describe('TuiOrchestratorBridge', () => {
         children: [],
         remainingAgentBudget: 3,
       })),
-      acceptHumanGate: vi.fn(async () => {}),
-      steerHumanGate: vi.fn(async () => {}),
-      expandHumanGate: vi.fn(async () => ({
-        parent: a0,
-        scopedChannel: created.channels.rootScoped,
-        children: [],
-        remainingAgentBudget: 3,
-      })),
-      acceptCurrentBest: vi.fn(async () => {}),
       pause: pauseFn,
       cancel: cancelFn,
     }
@@ -2008,7 +1679,6 @@ describe('TuiOrchestratorBridge', () => {
           return () => listeners.delete(listener)
         },
         getRunId: () => created.run.id,
-        getPendingHumanGate: () => null,
         getSnapshot: () => ({
           run: store.getRun(created.run.id)!,
           agents: store.listAgents(created.run.id),
@@ -2023,8 +1693,6 @@ describe('TuiOrchestratorBridge', () => {
           totalTokensOut: 0,
           totalCostUsd: 0,
           elapsedMs: 1_000,
-          pendingHumanGate: null,
-          bestProposal: null,
           mcpBaseUrl: null,
         }),
         steer: vi.fn(async () => {
@@ -2034,12 +1702,6 @@ describe('TuiOrchestratorBridge', () => {
         expandAgent: vi.fn(async () => {
           throw new Error('unused')
         }),
-        acceptHumanGate: vi.fn(async () => {}),
-        steerHumanGate: vi.fn(async () => {}),
-        expandHumanGate: vi.fn(async () => {
-          throw new Error('unused')
-        }),
-        acceptCurrentBest: vi.fn(async () => {}),
         pause: vi.fn(async () => {}),
         cancel: vi.fn(async () => {}),
       },

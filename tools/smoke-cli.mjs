@@ -39,6 +39,12 @@ assert.match(helpOut, /sprawl resume/)
 assert.match(helpOut, /sprawl status/)
 assert.match(helpOut, /sprawl inspect/)
 assert.match(helpOut, /sprawl ctl/)
+assert.ok(!helpOut.includes('--verify'), 'Expected --verify to be absent from --help')
+assert.ok(!helpOut.includes('--no-lead'), 'Expected --no-lead to be absent from --help')
+assert.ok(
+  !helpOut.includes('--critic-profile'),
+  'Expected --critic-profile to be absent from --help',
+)
 assert.match(run(sprawlBin, ['ctl', '--version']).stdout.trim(), /^sprawl-ctl \d+\.\d+\.\d+/)
 assert.match(run(sprawlCtlBin, ['--version']).stdout.trim(), /^sprawl-ctl \d+\.\d+\.\d+/)
 assert.match(run(sprawlCtlBin, ['--help']).stdout, /post-message/)
@@ -90,12 +96,6 @@ execFileSync(
   )
   chmodSync(agentScript, 0o755)
 
-  writeFileSync(
-    join(workDir, 'check.js'),
-    `const fs = require('node:fs'); if (!fs.existsSync('result.txt')) process.exit(1);\n`,
-    'utf8',
-  )
-
   mkdirSync(join(workDir, '.sprawl'), { recursive: true })
   writeFileSync(
     join(workDir, '.sprawl', 'config.json'),
@@ -117,8 +117,6 @@ execFileSync(
       '1',
       '--max-depth',
       '1',
-      '--verify',
-      `"${process.execPath}" check.js`,
       '--headless',
       '--output',
       outputDir,
@@ -132,7 +130,7 @@ execFileSync(
     .map((line) => JSON.parse(line))
   const completed = events.find((e) => e.event === 'run_completed')
   assert.ok(completed, `Expected run_completed event in:\n${runRes.stdout}`)
-  assert.equal(completed.outcome, 'solved')
+  assert.equal(completed.outcome, 'accepted')
   assert.ok(existsSync(join(outputDir, 'result.txt')))
   assert.ok(existsSync(join(outputDir, 'SPRAWL_REPORT.md')))
 

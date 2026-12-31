@@ -8,8 +8,6 @@ import type {
   SprawlReportInput,
 } from '@/workspace/types'
 
-const MAX_VERIFIER_OUTPUT_CHARS = 2_000
-
 function computeDurationMs(input: SprawlReportInput): number {
   if (
     input.durationMs !== undefined &&
@@ -56,14 +54,6 @@ function collapseWhitespace(text: string): string {
   return text.replace(/\s+/g, ' ').trim()
 }
 
-function truncateText(text: string, maxChars: number): string {
-  const trimmed = text.trim()
-  if (trimmed.length <= maxChars) {
-    return trimmed
-  }
-  return `${trimmed.slice(0, maxChars)}\n... (truncated ${String(trimmed.length - maxChars)} chars)`
-}
-
 function formatProfileLabel(profileName: string, harness: string, model?: string | null): string {
   const base = model ? `${profileName} (${harness}/${model})` : `${profileName} (${harness})`
   return base
@@ -98,11 +88,9 @@ export function renderAgentTree(
 
   function formatNode(node: ReportAgentNode): string {
     const profile = node.model ? `${node.profileName}/${node.model}` : node.profileName
-    const scorePart =
-      node.score !== undefined && node.score !== null ? ` [score: ${String(node.score)}]` : ''
     const winnerPart = winnerAgentId === node.id ? ' ★ WINNER' : ''
     const hypothesis = collapseWhitespace(node.hypothesis)
-    return `${node.id} [${node.status}] (${profile}) — ${hypothesis}${scorePart}${winnerPart}`
+    return `${node.id} [${node.status}] (${profile}) — ${hypothesis}${winnerPart}`
   }
 
   function visit(node: ReportAgentNode, prefix: string, isLast: boolean, isRoot: boolean): void {
@@ -161,40 +149,8 @@ function renderWinnerSection(winner: ReportWinner | null | undefined): string[] 
   if (winner.promotionTarget) {
     lines.push(`- **Promotion Target:** ${winner.promotionTarget}`)
   }
-  if (winner.verifierMode) {
-    const exitPart =
-      winner.verifierExitCode !== undefined && winner.verifierExitCode !== null
-        ? `exit code \`${String(winner.verifierExitCode)}\``
-        : 'not run'
-    const scorePart =
-      winner.verifierScore !== undefined && winner.verifierScore !== null
-        ? `, score \`${String(winner.verifierScore)}\`${winner.verifierDirection ? ` (${winner.verifierDirection})` : ''}`
-        : ''
-    lines.push(`- **Verifier (${winner.verifierMode}):** ${exitPart}${scorePart}`)
-  }
-  if (winner.criticVerdict) {
-    lines.push(`- **Adversarial Critic:** \`${winner.criticVerdict}\``)
-  }
-  if (winner.humanDecision) {
-    lines.push(`- **Human Gate:** \`${winner.humanDecision}\``)
-  }
 
   lines.push('', '### Summary', '', winner.summary.trim())
-
-  if (winner.criticFeedback && winner.criticFeedback.trim().length > 0) {
-    lines.push('', '### Critic Notes', '', winner.criticFeedback.trim())
-  }
-
-  if (winner.verifierOutput && winner.verifierOutput.trim().length > 0) {
-    lines.push(
-      '',
-      '### Verifier Output',
-      '',
-      '```text',
-      truncateText(winner.verifierOutput, MAX_VERIFIER_OUTPUT_CHARS),
-      '```',
-    )
-  }
 
   if (winner.artifacts && winner.artifacts.length > 0) {
     lines.push('', '### Exported Artifacts', '')

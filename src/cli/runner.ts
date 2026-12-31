@@ -15,17 +15,11 @@ import {
   TuiOrchestratorBridge,
   type TuiNavigationAction,
 } from '@/cli/tui-bridge'
-import {
-  ConfigError,
-  validateVerificationConfig,
-  type CliConfigOverrides,
-  type ResolvedRunConfig,
-} from '@/config/index'
+import { ConfigError, type CliConfigOverrides, type ResolvedRunConfig } from '@/config/index'
 import {
   createSwarmOrchestrator,
   OrchestratorError,
   type OrchestratorRunResult,
-  type RootHypothesisSpec,
   type SwarmOrchestrator,
   type SwarmOrchestratorOptions,
   type WatchdogConfig,
@@ -71,12 +65,8 @@ export interface ExecuteCliRunOptions {
   readonly ctlBinDir?: string
   readonly runIdFactory?: () => string
   readonly watchdog?: WatchdogConfig
-  readonly verifierTimeoutMs?: number
-  readonly criticTimeoutMs?: number
   readonly stopGraceMs?: number
-  readonly rootHypotheses?: readonly RootHypothesisSpec[]
   readonly synthesizeChildren?: SwarmOrchestratorOptions['synthesizeChildren']
-  readonly autoApproveHumanGate?: boolean
   readonly promotionStrategy?: RepoPromotionStrategy
   readonly env?: Readonly<Record<string, string>>
   readonly onOrchestratorCreated?: (orchestrator: SwarmOrchestrator) => void
@@ -127,20 +117,10 @@ export function mergeResumedRunConfig(
   overrides: CliConfigOverrides,
 ): ResolvedRunConfig {
   const persisted = existingRun.config
-  const verify = overrides.verify ?? existingRun.verifyCmd ?? undefined
-  const verifyMode = overrides.verifyMode ?? existingRun.verifyMode ?? loadedConfig.verifyMode
-  const direction = overrides.direction ?? existingRun.verifyDirection ?? loadedConfig.direction
-  const targetScore =
-    overrides.targetScore ??
-    (verifyMode === 'numeric' ? (existingRun.targetScore ?? undefined) : undefined)
   const maxTimeMs =
     overrides.maxTimeMs ?? readPersistedOptionalCap(persisted, 'maxTimeMs', loadedConfig.maxTimeMs)
   const maxCost =
     overrides.maxCost ?? readPersistedOptionalCap(persisted, 'maxCost', loadedConfig.maxCost)
-  const leadFraming =
-    overrides.leadFraming ??
-    readPersistedBoolean(persisted, 'leadFraming') ??
-    loadedConfig.leadFraming
   const sandbox =
     overrides.sandbox ?? readPersistedBoolean(persisted, 'sandbox') ?? loadedConfig.sandbox
   const headless =
@@ -158,17 +138,9 @@ export function mergeResumedRunConfig(
     )
   }
 
-  validateVerificationConfig({
-    ...(verify !== undefined ? { verify } : {}),
-    verifyMode,
-    ...(targetScore !== undefined ? { targetScore } : {}),
-  })
-
   const {
     maxTimeMs: _loadedMaxTimeMs,
     maxCost: _loadedMaxCost,
-    verify: _loadedVerify,
-    targetScore: _loadedTargetScore,
     output: _loadedOutput,
     ...restLoadedConfig
   } = loadedConfig
@@ -176,16 +148,11 @@ export function mergeResumedRunConfig(
   return {
     ...restLoadedConfig,
     branchFactor: overrides.branchFactor ?? existingRun.branchFactor,
-    leadFraming,
     maxDepth: overrides.maxDepth ?? existingRun.maxDepth,
     maxAgents: overrides.maxAgents ?? existingRun.maxAgents,
     maxConcurrent: overrides.maxConcurrent ?? existingRun.maxConcurrent,
     ...(maxTimeMs !== undefined ? { maxTimeMs } : {}),
     ...(maxCost !== undefined ? { maxCost } : {}),
-    ...(verify !== undefined ? { verify } : {}),
-    verifyMode,
-    ...(targetScore !== undefined ? { targetScore } : {}),
-    direction,
     workspaceMode: existingRun.workspaceMode,
     theme: overrides.theme ?? loadedConfig.theme,
     sandbox,
@@ -215,12 +182,7 @@ function resolveTuiExitCode(
   result: OrchestratorRunResult,
   quitReason: 'user_quit' | 'sigint' | null,
 ): number {
-  if (
-    result.outcome === 'solved' ||
-    result.outcome === 'accepted' ||
-    result.outcome === 'best_of_sprawl' ||
-    result.outcome === 'paused'
-  ) {
+  if (result.outcome === 'solved' || result.outcome === 'accepted' || result.outcome === 'paused') {
     return 0
   }
   if (quitReason === 'sigint') {
@@ -325,7 +287,6 @@ async function runOrchestratorWithUi(params: {
     options,
   } = params
   const useHeadless = shouldUseHeadless(command, config, options)
-  const autoApproveHumanGate = options.autoApproveHumanGate ?? useHeadless
 
   let bufferedStdout = ''
   let bufferedStderr = ''
@@ -372,23 +333,13 @@ async function runOrchestratorWithUi(params: {
       resume,
       ...(prompt !== undefined ? { prompt } : {}),
       ctlBinDir,
-      autoApproveHumanGate,
-      promoteBestOnCancel:
-        !useHeadless && config.verify !== undefined && config.verifyMode === 'numeric',
       ...(resolvedOutputDir !== undefined ? { outputDir: resolvedOutputDir } : {}),
       ...(options.promotionStrategy !== undefined
         ? { promotionStrategy: options.promotionStrategy }
         : {}),
       ...(options.env !== undefined ? { env: options.env } : {}),
       ...(options.watchdog !== undefined ? { watchdog: options.watchdog } : {}),
-      ...(options.verifierTimeoutMs !== undefined
-        ? { verifierTimeoutMs: options.verifierTimeoutMs }
-        : {}),
-      ...(options.criticTimeoutMs !== undefined
-        ? { criticTimeoutMs: options.criticTimeoutMs }
-        : {}),
       ...(options.stopGraceMs !== undefined ? { stopGraceMs: options.stopGraceMs } : {}),
-      ...(options.rootHypotheses !== undefined ? { rootHypotheses: options.rootHypotheses } : {}),
       ...(options.synthesizeChildren !== undefined
         ? { synthesizeChildren: options.synthesizeChildren }
         : {}),

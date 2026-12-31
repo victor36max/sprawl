@@ -7,7 +7,7 @@ import {
 } from '@/config/schema'
 
 describe('config schema validation', () => {
-  it('accepts the documented harness pool config shape including effort and thinking', () => {
+  it('accepts the documented harness pool config shape including effort and thinking and strips legacy keys gracefully', () => {
     const parsed = parseConfigObject(
       {
         defaultPool: ['agy-high', 'pi-default'],
@@ -49,15 +49,17 @@ describe('config schema validation', () => {
     expect(parsed.defaultPool).toEqual(['agy-high', 'pi-default'])
     expect(parsed.profiles?.['pi-default']?.thinking).toBe('high')
     expect(parsed.workspaceMode).toBe('shared')
-    expect(parsed.leadFraming).toBe(false)
+    expect('leadFraming' in parsed).toBe(false)
+    expect('criticProfile' in parsed).toBe(false)
+    expect('verify' in parsed).toBe(false)
+    expect('verifyMode' in parsed).toBe(false)
+    expect('targetScore' in parsed).toBe(false)
+    expect('direction' in parsed).toBe(false)
     expect(DEFAULT_RUN_CONFIG).toEqual({
       branchFactor: 3,
-      leadFraming: true,
       maxDepth: 3,
       maxAgents: 20,
       maxConcurrent: 6,
-      verifyMode: 'pass-fail',
-      direction: 'max',
       workspaceMode: 'auto',
       theme: 'auto',
       sandbox: false,
