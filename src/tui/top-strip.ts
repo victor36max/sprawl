@@ -6,6 +6,7 @@ import {
   canSteerRun,
   type ExposureState,
   isCapsReached,
+  isTerminalAgentStatus,
   isTerminalRunStatus,
   resolveViewportBreakpoint,
 } from './types'
@@ -172,10 +173,20 @@ export class UrgencyBandComponent implements Component {
   }
 
   isActive(): boolean {
-    return (
-      (this.state.urgency !== undefined && this.state.urgency !== null) ||
-      (this.state.pendingGate !== undefined && this.state.pendingGate !== null)
-    )
+    if (this.state.pendingGate !== undefined && this.state.pendingGate !== null) {
+      return true
+    }
+    const urgency = this.state.urgency
+    if (urgency === undefined || urgency === null) {
+      return false
+    }
+    if (urgency.kind === 'critical_stall') {
+      const target = this.state.agents.find((agent) => agent.id === urgency.agentId)
+      if (target !== undefined && isTerminalAgentStatus(target.status)) {
+        return false
+      }
+    }
+    return true
   }
 
   invalidate(): void {

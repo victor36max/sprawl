@@ -447,6 +447,35 @@ export function isAgentDescendant(
   return row !== undefined
 }
 
+function transitionSubtreeStatus(
+  db: DatabaseSync,
+  target: AgentRecord,
+  status: 'pruned' | 'completed',
+  clock?: Clock,
+): AgentRecord[] {
+  const subtree = [target, ...getAgentDescendants(db, target.id)]
+  const toTransition = subtree.filter((agent) => !TERMINAL_AGENT_STATUSES.has(agent.status))
+  if (toTransition.length === 0) {
+    return []
+  }
+
+  const timestamp = nowIso(clock)
+  const updateStmt = db.prepare(
+    'UPDATE agents SET status = ?, last_activity_at = ?, updated_at = ? WHERE id = ?',
+  )
+  for (const agent of toTransition) {
+    updateStmt.run(status, timestamp, timestamp, agent.id)
+  }
+
+  return toTransition.map((agent) => {
+    const updated = getAgent(db, agent.id)
+    if (!updated) {
+      throw new StoreNotFoundError(`Agent "${agent.id}" not found after ${status} transition`)
+    }
+    return updated
+  })
+}
+
 export function pruneAgentSubtree(
   db: DatabaseSync,
   parentId: string,
@@ -468,27 +497,22 @@ export function pruneAgentSubtree(
       )
     }
 
-    const subtree = [target, ...getAgentDescendants(db, targetChildId)]
-    const toPrune = subtree.filter((agent) => !TERMINAL_AGENT_STATUSES.has(agent.status))
-    if (toPrune.length === 0) {
-      return []
+    return transitionSubtreeStatus(db, target, 'pruned', clock)
+  })
+}
+
+export function completeAgentSubtree(
+  db: DatabaseSync,
+  targetAgentId: string,
+  clock?: Clock,
+): AgentRecord[] {
+  return withTransaction(db, () => {
+    const target = getAgent(db, targetAgentId)
+    if (!target) {
+      throw new StoreNotFoundError(`Target agent "${targetAgentId}" not found`)
     }
 
-    const timestamp = nowIso(clock)
-    const updateStmt = db.prepare(
-      "UPDATE agents SET status = 'pruned', last_activity_at = ?, updated_at = ? WHERE id = ?",
-    )
-    for (const agent of toPrune) {
-      updateStmt.run(timestamp, timestamp, agent.id)
-    }
-
-    return toPrune.map((agent) => {
-      const updated = getAgent(db, agent.id)
-      if (!updated) {
-        throw new StoreNotFoundError(`Agent "${agent.id}" not found after prune`)
-      }
-      return updated
-    })
+    return transitionSubtreeStatus(db, target, 'completed', clock)
   })
 }
 

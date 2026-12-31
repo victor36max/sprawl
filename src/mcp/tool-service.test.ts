@@ -941,4 +941,136 @@ describe('SprawlToolService stateful lifecycle', () => {
       store.close()
     }
   })
+
+  it('supports completeBranch for child self-completion and parent completion without posting to #dead-ends or removing workspaces', async () => {
+    const store = SprawlStore.open(':memory:')
+    const { run, channels } = store.createRun({
+      id: 'run-complete-branch-1',
+      prompt: 'Complete specialist branches cleanly',
+      mode: 'non-repo',
+      rootPath: '/tmp/complete-branch',
+      branchFactor: 3,
+      maxDepth: 2,
+      maxAgents: 8,
+      maxConcurrent: 4,
+    })
+    const stopCompletedAgentSubtree = vi.fn()
+    const cleanupChildWorkspace = vi.fn()
+    const onBranchCompleted = vi.fn()
+
+    const a0 = store.createAgent({
+      id: 'a0',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Root lead',
+      angle: 'Frame and synthesize',
+      profileName: 'agy-high',
+      harness: 'agy',
+      status: 'running',
+      workspacePath: '/tmp/a0',
+      scopedChannelId: channels.rootScoped.id,
+    })
+    const a1 = store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      parentId: a0.id,
+      depth: 1,
+      hypothesis: 'Track 1',
+      angle: 'Angle 1',
+      profileName: 'pi-default',
+      harness: 'pi',
+      status: 'running',
+      workspacePath: '/tmp/a1',
+      scopedChannelId: channels.rootScoped.id,
+    })
+    const a2 = store.createAgent({
+      id: 'a2',
+      runId: run.id,
+      parentId: a0.id,
+      depth: 1,
+      hypothesis: 'Track 2',
+      angle: 'Angle 2',
+      profileName: 'pi-default',
+      harness: 'pi',
+      status: 'sleeping',
+      workspacePath: '/tmp/a2',
+      scopedChannelId: channels.rootScoped.id,
+    })
+    const a2Child = store.createAgent({
+      id: 'a2.1',
+      runId: run.id,
+      parentId: a2.id,
+      depth: 2,
+      hypothesis: 'Subtrack 2.1',
+      angle: 'Angle 2.1',
+      profileName: 'pi-default',
+      harness: 'pi',
+      status: 'sleeping',
+      workspacePath: '/tmp/a2.1',
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    const service = new SprawlToolService({
+      store,
+      harnessPool: TEST_POOL,
+      callbacks: {
+        stopCompletedAgentSubtree,
+        cleanupChildWorkspace,
+        onBranchCompleted,
+      },
+    })
+
+    try {
+      // 1. Root agent (depth 0) cannot self-complete via complete_branch
+      await expect(
+        service.completeBranch({ runId: run.id, agentId: a0.id }, {}),
+      ).rejects.toMatchObject({ code: 'INVALID_INPUT' })
+
+      // 2. Sibling cannot complete another sibling
+      await expect(
+        service.completeBranch({ runId: run.id, agentId: a1.id }, { child_agent_id: a2.id }),
+      ).rejects.toMatchObject({ code: 'OWNERSHIP_VIOLATION' })
+
+      // 3. Depth-1 child self-completes cleanly (no immediate SIGTERM on self mid-turn)
+      const selfRes = await service.completeBranch(
+        { runId: run.id, agentId: a1.id },
+        { summary: 'Posted verified tolerances to #findings' },
+      )
+      expect(selfRes.alreadyCompleted).toBe(false)
+      expect(selfRes.targetAgentId).toBe('a1')
+      expect(selfRes.completedAgents.map((a) => a.id)).toEqual(['a1'])
+      expect(store.getAgent('a1')?.status).toBe('completed')
+      expect(stopCompletedAgentSubtree).not.toHaveBeenCalled()
+      expect(onBranchCompleted).toHaveBeenCalledTimes(1)
+
+      // 4. Parent a0 completes sleeping child a2 (and its descendant a2.1), stopping idle processes immediately
+      const parentRes = await service.completeBranch(
+        { runId: run.id, agentId: a0.id },
+        { child_agent_id: a2.id, summary: 'Integrated into final synthesis' },
+      )
+      expect(parentRes.alreadyCompleted).toBe(false)
+      expect(parentRes.targetAgentId).toBe('a2')
+      expect(parentRes.completedAgents.map((a) => a.id)).toEqual(['a2', 'a2.1'])
+      expect(store.getAgent('a2')?.status).toBe('completed')
+      expect(store.getAgent(a2Child.id)?.status).toBe('completed')
+      expect(stopCompletedAgentSubtree).toHaveBeenCalledWith(
+        ['a2', 'a2.1'],
+        'Integrated into final synthesis',
+      )
+
+      // 5. Idempotent re-call on already-completed child
+      const idemRes = await service.completeBranch(
+        { runId: run.id, agentId: a0.id },
+        { child_agent_id: a2.id },
+      )
+      expect(idemRes.alreadyCompleted).toBe(true)
+      expect(idemRes.completedAgents).toEqual([])
+
+      // 6. Zero #dead-ends posts and zero workspace removals
+      expect(store.listChannelMessages(run.id, channels.deadEnds.id)).toEqual([])
+      expect(cleanupChildWorkspace).not.toHaveBeenCalled()
+    } finally {
+      store.close()
+    }
+  })
 })

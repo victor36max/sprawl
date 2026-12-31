@@ -245,4 +245,63 @@ describe('LineageTreePane', () => {
       }
     }
   })
+
+  it('renders completed specialist children cleanly as done (never STALL or ╳╳ conflict) across 60, 90, and 140 cols plus NO_COLOR', () => {
+    const completedState: ExposureState = {
+      ...makeTreeState(),
+      verifyMode: 'open-ended',
+      agents: [
+        {
+          id: 'a0',
+          parentId: null,
+          depth: 0,
+          hypothesis: 'Root lead synthesis',
+          harness: 'agy',
+          status: 'running',
+          ageLabel: '04m',
+        },
+        {
+          id: 'a1',
+          parentId: 'a0',
+          depth: 1,
+          hypothesis: 'Delivered specialist track',
+          harness: 'pi',
+          status: 'completed',
+          isStalled: true, // stale flag must never override completed display
+          ageLabel: '03m',
+        },
+        {
+          id: 'a2',
+          parentId: 'a0',
+          depth: 1,
+          hypothesis: 'Dead-end pruned track',
+          harness: 'claude',
+          status: 'pruned',
+          isStalled: true,
+          ageLabel: '02m',
+        },
+      ],
+    }
+
+    for (const color of ['truecolor', 'none'] as const) {
+      const theme = createExposureTheme({ color })
+      const pane = new LineageTreePane(completedState, 'a1', theme, { onSelectAgent: () => {} })
+      for (const width of [60, 90, 140]) {
+        const rows = pane.list.render(width)
+        for (const row of rows) {
+          expect(visibleWidth(row)).toBeLessThanOrEqual(width)
+        }
+        const a1Plain = stripTerminalSequences(rows[1] ?? '')
+        expect(a1Plain).toContain('▓▓')
+        expect(a1Plain).toContain('done · 03m')
+        expect(a1Plain).not.toContain('STALL')
+        expect(a1Plain).not.toContain('╳╳')
+
+        const a2Plain = stripTerminalSequences(rows[2] ?? '')
+        expect(a2Plain).toContain('╳╳')
+        expect(a2Plain).toContain('pruned · 02m')
+        expect(a2Plain).not.toContain('STALL')
+      }
+    }
+  })
 })

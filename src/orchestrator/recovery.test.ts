@@ -14,6 +14,7 @@ import { ProposalEvaluator } from '@/orchestrator/evaluator'
 import { ProfileHealthTracker } from '@/orchestrator/profile-health'
 import {
   bootstrapRootCohort,
+  createSingleFlightCoalescer,
   initializeNewRunRecord,
   initializeResumedRunRecord,
   reconcileStoreEvents,
@@ -1983,5 +1984,353 @@ describe('orchestrator/recovery', () => {
     expect(phase2CriticCalls).toBe(1)
     expect(eval2.getPendingHumanGate()?.proposal.id).toBe(finalLeadProp.id)
     expect(eval2.getPendingHumanGate()?.agent.id).toBe('a0')
+  })
+
+  it('reconciles out-of-process branch_completed events for parent completion, all_children_completed parent wake, and in-turn sprawl-ctl self-completion', async () => {
+    const root = makeTempDir('sprawl-rec-branch-completed-')
+    const detection = await detectWorkspace(root)
+    const wm = createWorkspaceManager({ runId: 'rec-branch-done', detection })
+    await wm.init()
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    const { run, channels } = store.createRun({
+      id: 'rec-branch-done',
+      prompt: 'Reconcile sprawl-ctl branch_completed events',
+      mode: 'non-repo',
+      rootPath: root,
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 8,
+      maxConcurrent: 3,
+      config: { leadFraming: true },
+    })
+
+    const wsA0 = await wm.createRootWorkspace('a0')
+    store.createAgent({
+      id: 'a0',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Root lead',
+      angle: 'Lead',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'sleeping',
+      workspacePath: wsA0.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+    const [wsA1, wsA2] = await wm.createChildWorkspaces('a0', ['a1', 'a2'])
+    store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      parentId: 'a0',
+      depth: 1,
+      hypothesis: 'Track 1',
+      angle: 'Angle 1',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'running',
+      workspacePath: wsA1!.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+    store.createAgent({
+      id: 'a2',
+      runId: run.id,
+      parentId: 'a0',
+      depth: 1,
+      hypothesis: 'Track 2',
+      angle: 'Angle 2',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'sleeping',
+      workspacePath: wsA2!.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+    const wsA11 = await wm.createChildWorkspace('a1', 'a1.1')
+    store.createAgent({
+      id: 'a1.1',
+      runId: run.id,
+      parentId: 'a1',
+      depth: 2,
+      hypothesis: 'Sub-track 1.1',
+      angle: 'Sub-angle',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'sleeping',
+      workspacePath: wsA11.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    const sem = new ConcurrencySemaphore(3)
+    const router = new MessageRouter({ store, runId: run.id, onWakeAgent: () => {} })
+    const wd = new SwarmWatchdog({ store, runId: run.id, startedAtMs: 0 })
+    const evaluator = trackEvaluator(
+      new ProposalEvaluator({
+        runId: run.id,
+        store,
+        workspaceManager: wm,
+        drivers: new Map<HarnessKind, CliDriver>(),
+        config: CONFIG,
+        semaphore: sem,
+        router,
+        watchdog: wd,
+        signal: new AbortController().signal,
+        autoApproveHumanGate: true,
+        callbacks: {
+          emit: () => {},
+          isRunActive: () => true,
+          onScheduleWake: () => {},
+          onRequestQuiescenceCheck: () => {},
+          onImmediateWinner: async () => {},
+        },
+      }),
+    )
+
+    const handledEventIds = new Set<number>()
+    const notifiedParents = new Set<string>()
+    const stoppedCalls: Array<{ readonly ids: readonly string[]; readonly reason: string }> = []
+    const completedSelfCalls: Array<{ readonly agentId: string; readonly reason: string }> = []
+    const wokenParents: Array<{ readonly agentId: string; readonly reason: string }> = []
+    const emitted: Array<{ readonly type: string; readonly detail: unknown }> = []
+    let quiescenceChecks = 0
+
+    // 1. Out-of-process sprawl-ctl self-completion by in-turn a1 (with sleeping descendant a1.1):
+    //    - stops non-self descendant a1.1 immediately
+    //    - skips immediate stopCompleted for in-turn self-caller a1 and calls onCompletedSelfAgent
+    //    - does NOT wake a0 yet because sibling a2 is still non-terminal
+    router.markTurnStarted('a1')
+    store.completeAgentSubtree('a1')
+    store.appendEvent({
+      runId: run.id,
+      agentId: 'a1',
+      kind: 'branch_completed',
+      payload: {
+        callerAgentId: 'a1',
+        parentAgentId: 'a0',
+        targetAgentId: 'a1',
+        completedAgentIds: ['a1', 'a1.1'],
+        previousStatuses: { a1: 'running', 'a1.1': 'sleeping' },
+        summary: 'Track 1 and sub-track complete',
+      },
+    })
+
+    let lastId = await reconcileStoreEvents({
+      runId: run.id,
+      store,
+      workspaceManager: wm,
+      router,
+      watchdog: wd,
+      evaluator,
+      handledEventIds,
+      lastProcessedEventId: 0,
+      emit: (ev) => emitted.push({ type: ev.type, detail: ev }),
+      onRequestQuiescenceCheck: () => {
+        quiescenceChecks += 1
+      },
+      scheduleLaunch: () => {},
+      scheduleWake: (agentId, reason) => wokenParents.push({ agentId, reason }),
+      notifiedAllChildrenDoneParents: notifiedParents,
+      terminatePruned: async () => {},
+      stopCompleted: async (ids, reason) => {
+        stoppedCalls.push({ ids, reason })
+      },
+      onCompletedSelfAgent: (agentId, reason) => {
+        completedSelfCalls.push({ agentId, reason })
+      },
+    })
+
+    expect(stoppedCalls).toEqual([{ ids: ['a1.1'], reason: 'Track 1 and sub-track complete' }])
+    expect(completedSelfCalls).toEqual([
+      { agentId: 'a1', reason: 'Track 1 and sub-track complete' },
+    ])
+    expect(wokenParents).toEqual([])
+    expect(emitted.filter((e) => e.type === 'agent_status_changed')).toHaveLength(2)
+    expect(emitted.filter((e) => e.type === 'branch_completed')).toHaveLength(1)
+    expect(quiescenceChecks).toBe(1)
+
+    // 2. Out-of-process self-completion by sleeping/not-in-turn a2 (all children now terminal):
+    //    - stops a2 immediately (not in-turn)
+    //    - wakes sleeping parent a0 with all_children_completed and enqueues direct prompt
+    store.completeAgentSubtree('a2')
+    store.appendEvent({
+      runId: run.id,
+      agentId: 'a2',
+      kind: 'branch_completed',
+      payload: {
+        callerAgentId: 'a2',
+        parentAgentId: 'a0',
+        targetAgentId: 'a2',
+        completedAgentIds: ['a2'],
+        previousStatuses: { a2: 'sleeping' },
+        summary: 'Track 2 complete',
+      },
+    })
+
+    lastId = await reconcileStoreEvents({
+      runId: run.id,
+      store,
+      workspaceManager: wm,
+      router,
+      watchdog: wd,
+      evaluator,
+      handledEventIds,
+      lastProcessedEventId: lastId,
+      emit: (ev) => emitted.push({ type: ev.type, detail: ev }),
+      onRequestQuiescenceCheck: () => {
+        quiescenceChecks += 1
+      },
+      scheduleLaunch: () => {},
+      scheduleWake: (agentId, reason) => wokenParents.push({ agentId, reason }),
+      notifiedAllChildrenDoneParents: notifiedParents,
+      terminatePruned: async () => {},
+      stopCompleted: async (ids, reason) => {
+        stoppedCalls.push({ ids, reason })
+      },
+      onCompletedSelfAgent: (agentId, reason) => {
+        completedSelfCalls.push({ agentId, reason })
+      },
+    })
+
+    expect(stoppedCalls).toEqual([
+      { ids: ['a1.1'], reason: 'Track 1 and sub-track complete' },
+      { ids: ['a2'], reason: 'Track 2 complete' },
+    ])
+    expect(completedSelfCalls).toHaveLength(1)
+    expect(wokenParents).toEqual([{ agentId: 'a0', reason: 'all_children_completed' }])
+    expect(notifiedParents.has('a0')).toBe(true)
+    expect(router.hasPendingDirectPrompts('a0')).toBe(true)
+    expect(quiescenceChecks).toBe(2)
+
+    // 3. Parent-initiated sprawl-ctl complete-branch for a3 calls stopCompleted without self-waking parent
+    const wsA3 = await wm.createChildWorkspace('a0', 'a3')
+    store.createAgent({
+      id: 'a3',
+      runId: run.id,
+      parentId: 'a0',
+      depth: 1,
+      hypothesis: 'Track 3',
+      angle: 'Angle 3',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'sleeping',
+      workspacePath: wsA3.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+    notifiedParents.delete('a0')
+    store.completeAgentSubtree('a3')
+    store.appendEvent({
+      runId: run.id,
+      agentId: 'a0',
+      kind: 'branch_completed',
+      payload: {
+        callerAgentId: 'a0',
+        parentAgentId: 'a0',
+        targetAgentId: 'a3',
+        completedAgentIds: ['a3'],
+        previousStatuses: { a3: 'sleeping' },
+        summary: 'Parent retired track 3',
+      },
+    })
+
+    await reconcileStoreEvents({
+      runId: run.id,
+      store,
+      workspaceManager: wm,
+      router,
+      watchdog: wd,
+      evaluator,
+      handledEventIds,
+      lastProcessedEventId: lastId,
+      emit: (ev) => emitted.push({ type: ev.type, detail: ev }),
+      onRequestQuiescenceCheck: () => {
+        quiescenceChecks += 1
+      },
+      scheduleLaunch: () => {},
+      scheduleWake: (agentId, reason) => wokenParents.push({ agentId, reason }),
+      notifiedAllChildrenDoneParents: notifiedParents,
+      terminatePruned: async () => {},
+      stopCompleted: async (ids, reason) => {
+        stoppedCalls.push({ ids, reason })
+      },
+      onCompletedSelfAgent: (agentId, reason) => {
+        completedSelfCalls.push({ agentId, reason })
+      },
+    })
+
+    expect(stoppedCalls[2]).toEqual({ ids: ['a3'], reason: 'Parent retired track 3' })
+    expect(wokenParents).toHaveLength(1)
+    expect(quiescenceChecks).toBe(3)
+  })
+
+  it('createSingleFlightCoalescer serializes overlapping calls, coalesces trailing reruns, and skips onCompletedCleanly on error', async () => {
+    let active = true
+    let passCount = 0
+    let completedCallbacks = 0
+    let observedInFlightDuringPass = false
+    let resolveFirstPassStarted!: () => void
+    const firstPassStarted = new Promise<void>((resolve) => {
+      resolveFirstPassStarted = resolve
+    })
+    let releaseFirstPass!: () => void
+    const firstPassBlocked = new Promise<void>((resolve) => {
+      releaseFirstPass = resolve
+    })
+
+    const coalescer = createSingleFlightCoalescer({
+      canRun: () => active,
+      runPass: async () => {
+        passCount += 1
+        observedInFlightDuringPass = coalescer.isInFlight
+        if (passCount === 1) {
+          resolveFirstPassStarted()
+          await firstPassBlocked
+        } else if (passCount === 3) {
+          throw new Error('transient reconcile error')
+        }
+      },
+      onCompletedCleanly: () => {
+        completedCallbacks += 1
+      },
+    })
+
+    expect(coalescer.isInFlight).toBe(false)
+    const p1 = coalescer.run()
+    expect(coalescer.isInFlight).toBe(true)
+
+    // Synchronous caller before pass 1 starts shares the same in-flight promise.
+    expect(coalescer.run()).toBe(p1)
+
+    // Wait until pass 1 is actively executing, then issue multiple overlapping callers;
+    // they must share the same promise and coalesce into exactly one trailing rerun.
+    await firstPassStarted
+    const p2 = coalescer.run()
+    const p3 = coalescer.run()
+    expect(p2).toBe(p1)
+    expect(p3).toBe(p1)
+
+    const idleWait = coalescer.waitForIdle()
+    releaseFirstPass()
+    await Promise.all([p1, idleWait])
+
+    expect(observedInFlightDuringPass).toBe(true)
+    expect(passCount).toBe(2)
+    expect(completedCallbacks).toBe(1)
+    expect(coalescer.isInFlight).toBe(false)
+
+    // Failed pass must clear inFlight, skip onCompletedCleanly, and allow subsequent recovery.
+    await expect(coalescer.run()).rejects.toThrow('transient reconcile error')
+    expect(coalescer.isInFlight).toBe(false)
+    expect(completedCallbacks).toBe(1)
+
+    await coalescer.run()
+    expect(passCount).toBe(4)
+    expect(completedCallbacks).toBe(2)
+
+    // Inactive coalescer short-circuits cleanly; reset clears idle state safely.
+    active = false
+    await coalescer.run()
+    coalescer.reset()
+    expect(passCount).toBe(4)
+    expect(coalescer.isInFlight).toBe(false)
   })
 })

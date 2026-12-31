@@ -205,7 +205,7 @@ if (agentId === 'a1') {
   }
 } else if (agentId === 'a2') {
   const hasBreakthrough = (text) =>
-    text.includes('Vectorized prefetch') && text.includes('New best score: 65')
+    text.includes('SIMD unrolling can reach 98') && text.includes('New best score: 65')
   let expanded = false
 
   if (!existsSync(join(workspace, '.a2-expanded'))) {

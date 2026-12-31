@@ -67,8 +67,11 @@ export function readPersistedOptionalCap(
 const MAX_STREAM_ENTRIES = 500
 const DEFAULT_TICK_INTERVAL_MS = 1_000
 
+export type TuiNavigationAction = 'launcher' | 'quit'
+
 export type PostCompletionAction =
   | { readonly kind: 'follow-up'; readonly message: string }
+  | { readonly kind: 'launcher' }
   | { readonly kind: 'quit'; readonly reason: 'user_quit' | 'sigint' }
 
 export interface TuiBridgeOptions {
@@ -99,6 +102,7 @@ export interface TuiBridgeOptions {
   readonly initialDetectedAppearance?: ExposureAppearance
   readonly writeOutput?: (text: string) => void
   readonly logDirectory?: string
+  readonly canReturnToLauncher?: boolean
   readonly nowMs?: () => number
   readonly tickIntervalMs?: number
   readonly onActionError?: (action: string, error: unknown) => void
@@ -176,6 +180,7 @@ export class TuiOrchestratorBridge {
   private readonly homeDir: string | undefined
   private readonly nowMs: () => number
   private readonly tickIntervalMs: number
+  private readonly canReturnToLauncher: boolean
   private readonly onActionError: ((action: string, error: unknown) => void) | undefined
 
   private runId: string
@@ -190,6 +195,7 @@ export class TuiOrchestratorBridge {
   private guardrailMaxCostOverride: number | null | undefined = undefined
   private streamSeq = 0
   private quitReason: 'user_quit' | 'sigint' | null = null
+  private navigationAction: TuiNavigationAction | null = null
   private postCompletionActive = false
   private pendingPostCompletionAction: PostCompletionAction | null = null
   private resolvePostCompletion: ((action: PostCompletionAction) => void) | null = null
@@ -205,6 +211,7 @@ export class TuiOrchestratorBridge {
     this.runId = options.initialRunId
     this.nowMs = options.nowMs ?? (() => Date.now())
     this.tickIntervalMs = options.tickIntervalMs ?? DEFAULT_TICK_INTERVAL_MS
+    this.canReturnToLauncher = options.canReturnToLauncher === true
     this.onActionError = options.onActionError
     this.startedAtMs = this.nowMs()
 
@@ -352,6 +359,7 @@ export class TuiOrchestratorBridge {
           return saved.path
         },
         onPauseOrQuit: async (reason) => {
+          this.navigationAction = 'quit'
           if (this.postCompletionActive) {
             this.quitReason = reason
             this.dispatchPostCompletionAction({ kind: 'quit', reason })
@@ -377,12 +385,28 @@ export class TuiOrchestratorBridge {
             this.reportActionError('pauseOrQuit', error)
           }
         },
+        onReturnToLauncher: async () => {
+          this.navigationAction = 'launcher'
+          if (this.postCompletionActive) {
+            this.dispatchPostCompletionAction({ kind: 'launcher' })
+            return
+          }
+          try {
+            await this.orchestrator.pause('Paused by user to return to Launcher')
+          } catch (error) {
+            this.reportActionError('returnToLauncher', error)
+          }
+        },
       },
     })
   }
 
   getQuitReason(): 'user_quit' | 'sigint' | null {
     return this.quitReason
+  }
+
+  getNavigationAction(): TuiNavigationAction | null {
+    return this.navigationAction
   }
 
   isPostCompletionActive(): boolean {
@@ -487,6 +511,7 @@ export class TuiOrchestratorBridge {
     this.pendingPostCompletionAction = null
     this.resolvePostCompletion = null
     this.quitReason = null
+    this.navigationAction = null
     this.completion = null
     this.capsReached = false
     this.stalledAgents.clear()
@@ -619,10 +644,35 @@ export class TuiOrchestratorBridge {
         break
 
       case 'agent_status_changed':
-        if (event.agent.status === 'running' || event.agent.status === 'completed') {
+        if (event.agent.status === 'running' || TERMINAL_AGENT_STATUSES.has(event.agent.status)) {
           this.stalledAgents.delete(event.agent.id)
         }
         break
+
+      case 'branch_pruned':
+        for (const id of event.prunedAgentIds) {
+          this.stalledAgents.delete(id)
+        }
+        break
+
+      case 'branch_completed': {
+        for (const id of event.completedAgentIds) {
+          this.stalledAgents.delete(id)
+        }
+        const completedLabel = event.completedAgentIds.join(', ')
+        const summarySuffix =
+          event.summary !== null && event.summary.trim().length > 0
+            ? ` — ${event.summary.trim()}`
+            : ''
+        this.pushStreamEntry({
+          agentId: event.targetAgentId,
+          timestamp: formatClockTime(event.timestamp),
+          kind: 'system',
+          eventKind: 'system',
+          text: `Completed track (${completedLabel})${summarySuffix}`,
+        })
+        break
+      }
 
       case 'children_spawned': {
         this.stalledAgents.delete(event.parentId)
@@ -657,6 +707,11 @@ export class TuiOrchestratorBridge {
         break
 
       case 'watchdog_stall_detected': {
+        const stalledAgent = this.store.isOpen ? this.store.getAgent(event.agentId) : null
+        if (stalledAgent !== null && TERMINAL_AGENT_STATUSES.has(stalledAgent.status)) {
+          this.stalledAgents.delete(event.agentId)
+          break
+        }
         const stalledRun = this.store.getRun(event.runId)
         const remainingBudget =
           stalledRun !== null
@@ -745,6 +800,7 @@ export class TuiOrchestratorBridge {
         deadEnds: [],
         streamEntries: [...this.streamEntries],
         completion: this.completion,
+        ...(this.canReturnToLauncher ? { canReturnToLauncher: true } : {}),
       }
     }
 
@@ -793,12 +849,21 @@ export class TuiOrchestratorBridge {
           : (latestPoint.deltaLabel ?? String(latestPoint.score))
         : undefined
 
+    for (const stalledId of this.stalledAgents.keys()) {
+      const worker = workerById.get(stalledId)
+      if (worker !== undefined && TERMINAL_AGENT_STATUSES.has(worker.status)) {
+        this.stalledAgents.delete(stalledId)
+      }
+    }
+
     let currentDepth = 0
     const agentViews: AgentNodeView[] = workers.map((agent) => {
       if (agent.depth > currentDepth) {
         currentDepth = agent.depth
       }
-      const stallInfo = this.stalledAgents.get(agent.id)
+      const stallInfo = TERMINAL_AGENT_STATUSES.has(agent.status)
+        ? undefined
+        : this.stalledAgents.get(agent.id)
       const score = bestScoreByAgent.get(agent.id)
       const deltaLabel =
         score !== undefined
@@ -939,6 +1004,7 @@ export class TuiOrchestratorBridge {
       pendingGate,
       completion: this.completion,
       settings,
+      ...(this.canReturnToLauncher ? { canReturnToLauncher: true } : {}),
     }
   }
 

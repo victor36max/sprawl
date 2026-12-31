@@ -20,7 +20,12 @@ import { runCli } from '@/cli'
 import { loadLauncherConfigDraft, loadRunConfig } from '@/config/index'
 import { runCtl } from '@/ctl'
 import { resolveRunDirectory, SprawlStore } from '@/store/index'
-import { createLauncherDraft, validateLauncherDraft, VirtualTerminal } from '@/tui/index'
+import {
+  createLauncherDraft,
+  isResumableRunStatus,
+  validateLauncherDraft,
+  VirtualTerminal,
+} from '@/tui/index'
 
 const tempDirs: string[] = []
 
@@ -766,5 +771,470 @@ describe('cli/launcher', () => {
       detectAvailable: () => ['agy'],
     })
     expect(saved.theme).toBe('light')
+  })
+
+  it('returns to Launcher after completion ([n]), preserves live theme changes, lists finished run in Recent Runs, launches a second run, and maintains clean terminal/listener hygiene', async () => {
+    const root = makeTempDir('sprawl-launcher-loop-post-')
+    const projectDir = join(root, 'project')
+    const homeDir = join(root, 'home')
+    mkdirSync(join(projectDir, '.sprawl'), { recursive: true })
+    mkdirSync(homeDir, { recursive: true })
+
+    const passScript = join(projectDir, 'pass.js')
+    writeFileSync(passScript, 'process.exit(0)\n', 'utf8')
+    writeFileSync(
+      join(projectDir, '.sprawl', 'config.json'),
+      JSON.stringify({
+        branchFactor: 1,
+        maxDepth: 1,
+        maxAgents: 4,
+        maxConcurrent: 2,
+        verify: `"${process.execPath}" "${passScript}"`,
+        verifyMode: 'pass-fail',
+        defaultPool: ['agy'],
+      }),
+      'utf8',
+    )
+
+    const driver = createCompletingDriver()
+    const drivers = new Map<HarnessKind, CliDriver>([['agy', driver]])
+    const term = new VirtualTerminal({ columns: 140, rows: 34 })
+
+    let startCalls = 0
+    let stopCalls = 0
+    const origStart = term.start.bind(term)
+    const origStop = term.stop.bind(term)
+    term.start = (onInput, onResize) => {
+      startCalls += 1
+      origStart(onInput, onResize)
+    }
+    term.stop = () => {
+      stopCalls += 1
+      origStop()
+    }
+
+    const exitListenersBefore = process.listenerCount('exit')
+    const runIds = ['run-loop-first', 'run-loop-second']
+    let runIndex = 0
+    let launcherIterations = 0
+    const launcherThemes: Array<{ pref: string; appearance: string }> = []
+    const launcherActiveTabs: string[] = []
+    const recentRunsAtIteration: string[][] = []
+    const capturedPrompts: string[] = []
+
+    const res = await executeLauncherCommand({
+      cwd: projectDir,
+      homeDir,
+      terminal: term,
+      themeOptions: { color: 'truecolor', mode: 'dark', disableTerminalColorQuery: true },
+      detectAvailable: () => ['agy'],
+      drivers,
+      watchdog: { intervalMs: 25 },
+      runIdFactory: () => runIds[runIndex++] ?? `run-extra-${String(runIndex)}`,
+      onLauncherCreated: (launcher) => {
+        launcherIterations += 1
+        const currentIteration = launcherIterations
+        launcherThemes.push({
+          pref: launcher.getThemePreference(),
+          appearance: launcher.getThemeAppearance(),
+        })
+        launcherActiveTabs.push(launcher.getActiveTab())
+        recentRunsAtIteration.push(listRecentRuns({ cwd: projectDir, homeDir }).map((r) => r.id))
+
+        if (currentIteration === 1) {
+          queueMicrotask(() => {
+            for (const ch of 'First launcher prompt') {
+              term.sendInput(ch)
+            }
+            term.sendInput('\u0012') // Ctrl+R Launch run 1
+          })
+        } else if (currentIteration === 2) {
+          queueMicrotask(() => {
+            // Confirm no duplicate keystrokes when typing second prompt after returning from Run 1
+            for (const ch of 'Second prompt clean') {
+              term.sendInput(ch)
+            }
+            term.sendInput('\u0012') // Ctrl+R Launch run 2
+          })
+        }
+      },
+      onOrchestratorCreated: (orchestrator) => {
+        const idx = runIndex
+        orchestrator.onEvent((event) => {
+          if (event.type === 'run_started') {
+            capturedPrompts.push(event.run.prompt)
+          }
+          if (event.type === 'run_finished') {
+            setTimeout(() => {
+              if (idx === 1) {
+                // Toggle theme from dark -> light in live Settings overlay before returning to Launcher
+                term.sendInput('c')
+                for (let i = 0; i < 5; i += 1) {
+                  term.sendInput('\u001b[B')
+                }
+                term.sendInput(' ') // dark -> light
+                term.sendInput('\u001b') // close settings
+                term.sendInput('n') // [n] Launcher
+              } else {
+                // Run 2 completes -> press 'q' to exit cleanly with preserved summary
+                term.sendInput('q')
+              }
+            }, 15)
+          }
+        })
+      },
+    })
+
+    expect(res.exitCode).toBe(0)
+    expect(res.runId).toBe('run-loop-second')
+    expect(res.orchestratorResult?.outcome).toBe('solved')
+    expect(launcherIterations).toBe(2)
+    expect(launcherActiveTabs).toEqual(['new-run', 'new-run'])
+    expect(launcherThemes).toEqual([
+      { pref: 'dark', appearance: 'dark' },
+      { pref: 'light', appearance: 'light' },
+    ])
+    expect(recentRunsAtIteration[0]).toEqual([])
+    expect(recentRunsAtIteration[1]).toEqual(['run-loop-first'])
+    expect(capturedPrompts).toEqual(['First launcher prompt', 'Second prompt clean'])
+
+    // Verify terminal hygiene across Launcher -> Run 1 -> Launcher -> Run 2 -> Exit
+    expect(term.isStarted).toBe(false)
+    expect(startCalls).toBe(4) // Launcher1, Run1, Launcher2, Run2
+    expect(stopCalls).toBe(4)
+    expect(process.listenerCount('exit')).toBe(exitListenersBefore)
+
+    const output = term.getCombinedOutput()
+    const altEnterCount = output.split('\u001b[?1049h').length - 1
+    const altExitCount = output.split('\u001b[?1049l').length - 1
+    const mouseEnableCount = output.split('\u001b[?1000h').length - 1
+    const mouseDisableCount = output.split('\u001b[?1000l').length - 1
+    expect(altEnterCount).toBe(4)
+    expect(altExitCount).toBe(4)
+    expect(mouseEnableCount).toBe(4)
+    expect(mouseDisableCount).toBe(4)
+  })
+
+  it('pauses an active run on [n] -> [y] confirmation (keeping run resumable in Recent Runs) and ignores [n] -> [Esc] cancellation, then resumes and returns to Launcher', async () => {
+    const root = makeTempDir('sprawl-launcher-midrun-')
+    const projectDir = join(root, 'project')
+    const homeDir = join(root, 'home')
+    mkdirSync(join(projectDir, '.sprawl'), { recursive: true })
+    mkdirSync(homeDir, { recursive: true })
+
+    const passScript = join(projectDir, 'pass.js')
+    writeFileSync(passScript, 'process.exit(0)\n', 'utf8')
+    writeFileSync(
+      join(projectDir, '.sprawl', 'config.json'),
+      JSON.stringify({
+        branchFactor: 1,
+        maxDepth: 1,
+        maxAgents: 4,
+        maxConcurrent: 2,
+        verify: `"${process.execPath}" "${passScript}"`,
+        verifyMode: 'pass-fail',
+        defaultPool: ['agy'],
+      }),
+      'utf8',
+    )
+
+    // First attempt stays running until paused; resumed attempt completes cleanly.
+    let startAttempt = 0
+    const controllableDriver: CliDriver = {
+      kind: 'agy',
+      async checkAvailable() {
+        return { available: true }
+      },
+      async start(options) {
+        startAttempt += 1
+        const attempt = startAttempt
+        const queue = new AsyncEventQueue<AgentTurnEvent>()
+        const sessionId = options.resumeSessionId ?? `sess-mid-${options.agentId}`
+
+        const finishTurn = async (): Promise<void> => {
+          if (options.runDir) {
+            await runCtl(['propose-solution', '--summary', 'Completed after resume'], {
+              env: {
+                SPRAWL_DB_PATH: join(options.runDir, 'state.db'),
+                SPRAWL_RUN_ID: options.runId,
+                SPRAWL_AGENT_ID: options.agentId,
+              },
+            })
+          }
+          queue.push({ type: 'text', text: 'Finished resumed run' })
+          queue.push({ type: 'turn_complete', sessionId })
+        }
+
+        const handle: AgentSessionHandle = {
+          pid: undefined,
+          get sessionId() {
+            return sessionId
+          },
+          events: () => queue,
+          sendTurn: async () => {
+            await finishTurn()
+          },
+          stop: async () => {
+            queue.close()
+          },
+        }
+
+        if (attempt === 1) {
+          queueMicrotask(() => {
+            queue.push({ type: 'text', text: 'Working on active branch…' })
+          })
+        } else {
+          queueMicrotask(() => {
+            void finishTurn()
+          })
+        }
+        return handle
+      },
+    }
+
+    const term = new VirtualTerminal({ columns: 140, rows: 34 })
+    const drivers = new Map<HarnessKind, CliDriver>([['agy', controllableDriver]])
+    let launcherCount = 0
+    let midRunTuiCount = 0
+    let sawConfirmCancelled = false
+    let sawPausedRunInRecent = false
+    let sawCompletedRunInRecent = false
+
+    const res = await executeLauncherCommand({
+      cwd: projectDir,
+      homeDir,
+      terminal: term,
+      themeOptions: { color: 'none' },
+      detectAvailable: () => ['agy'],
+      drivers,
+      watchdog: { intervalMs: 25 },
+      runIdFactory: () => 'run-midrun-pause',
+      onLauncherCreated: (launcher) => {
+        launcherCount += 1
+        const iter = launcherCount
+        const recent = listRecentRuns({ cwd: projectDir, homeDir })
+
+        if (iter === 1) {
+          queueMicrotask(() => {
+            for (const ch of 'Long running task') {
+              term.sendInput(ch)
+            }
+            term.sendInput('\u0012') // Ctrl+R Launch
+          })
+        } else if (iter === 2) {
+          expect(launcher.getActiveTab()).toBe('new-run')
+          const pausedEntry = recent.find((r) => r.id === 'run-midrun-pause')
+          sawPausedRunInRecent =
+            pausedEntry !== undefined && isResumableRunStatus(pausedEntry.status)
+          queueMicrotask(() => {
+            // Switch to Recent Runs (Alt+2) and press Enter to resume the paused run
+            term.sendInput('\u001b2')
+            term.sendInput('\r')
+          })
+        } else if (iter === 3) {
+          expect(launcher.getActiveTab()).toBe('new-run')
+          const completedEntry = recent.find((r) => r.id === 'run-midrun-pause')
+          sawCompletedRunInRecent = completedEntry?.status === 'completed'
+          queueMicrotask(() => {
+            term.sendInput('\u0003') // Ctrl+C Quit Launcher cleanly
+          })
+        }
+      },
+      onTuiCreated: (bridge) => {
+        midRunTuiCount += 1
+        const runNum = midRunTuiCount
+        if (runNum === 1) {
+          // Wait for worker to be running, then test n -> Esc (cancel) followed by n -> y (confirm pause & return)
+          const waitForRunning = (): void => {
+            if (bridge.app.getState().agents.some((a) => a.status === 'running')) {
+              term.sendInput('n')
+              expect(bridge.app.isReturnConfirmOpen()).toBe(true)
+              term.sendInput('\u001b') // cancel -> run continues uninterrupted
+              expect(bridge.app.isReturnConfirmOpen()).toBe(false)
+              expect(bridge.getNavigationAction()).toBeNull()
+              sawConfirmCancelled = true
+
+              // Now confirm pause & return to Launcher
+              term.sendInput('n')
+              expect(bridge.app.isReturnConfirmOpen()).toBe(true)
+              term.sendInput('y')
+              return
+            }
+            setTimeout(waitForRunning, 15)
+          }
+          setTimeout(waitForRunning, 15)
+        }
+      },
+      onOrchestratorCreated: (orchestrator) => {
+        if (midRunTuiCount >= 1) {
+          orchestrator.onEvent((event) => {
+            if (event.type === 'run_finished' && event.outcome === 'solved') {
+              setTimeout(() => {
+                // Return to Launcher after resumed run completes
+                term.sendInput('n')
+              }, 15)
+            }
+          })
+        }
+      },
+    })
+
+    expect(res.exitCode).toBe(0)
+    expect(sawConfirmCancelled).toBe(true)
+    expect(sawPausedRunInRecent).toBe(true)
+    expect(sawCompletedRunInRecent).toBe(true)
+    expect(launcherCount).toBe(3)
+    expect(term.isStarted).toBe(false)
+  })
+
+  it('transitions from a direct runCli("run") invocation to Launcher on [n] and exits cleanly', async () => {
+    const root = makeTempDir('sprawl-direct-return-')
+    const projectDir = join(root, 'project')
+    const homeDir = join(root, 'home')
+    mkdirSync(join(projectDir, '.sprawl'), { recursive: true })
+    mkdirSync(homeDir, { recursive: true })
+
+    const passScript = join(projectDir, 'pass.js')
+    writeFileSync(passScript, 'process.exit(0)\n', 'utf8')
+    writeFileSync(
+      join(projectDir, '.sprawl', 'config.json'),
+      JSON.stringify({
+        branchFactor: 1,
+        maxDepth: 1,
+        maxAgents: 4,
+        maxConcurrent: 2,
+        verify: `"${process.execPath}" "${passScript}"`,
+        verifyMode: 'pass-fail',
+        defaultPool: ['agy'],
+      }),
+      'utf8',
+    )
+
+    const term = new VirtualTerminal({ columns: 140, rows: 34 })
+    const driver = createCompletingDriver()
+    const drivers = new Map<HarnessKind, CliDriver>([['agy', driver]])
+    let reachedLauncher = false
+
+    const res = await runCli(['run', 'Direct CLI run then return'], {
+      cwd: projectDir,
+      homeDir,
+      terminal: term,
+      themeOptions: { color: 'none' },
+      detectAvailable: () => ['agy'],
+      drivers,
+      watchdog: { intervalMs: 25 },
+      runIdFactory: () => 'run-direct-return',
+      onOrchestratorCreated: (orchestrator) => {
+        orchestrator.onEvent((event) => {
+          if (event.type === 'run_finished') {
+            setTimeout(() => {
+              term.sendInput('n') // Return directly from direct run into Launcher
+            }, 15)
+          }
+        })
+      },
+      onLauncherCreated: (launcher) => {
+        reachedLauncher = true
+        expect(launcher.getActiveTab()).toBe('new-run')
+        expect(listRecentRuns({ cwd: projectDir, homeDir }).map((r) => r.id)).toContain(
+          'run-direct-return',
+        )
+        queueMicrotask(() => {
+          term.sendInput('\u0003') // Quit Launcher cleanly
+        })
+      },
+    })
+
+    expect(res.exitCode).toBe(0)
+    expect(reachedLauncher).toBe(true)
+    expect(term.isStarted).toBe(false)
+  })
+
+  it('loops back to Launcher prompt screen after pressing [n] on a completed follow-up launched from Recent Runs', async () => {
+    const root = makeTempDir('sprawl-launcher-followup-return-')
+    const projectDir = join(root, 'project')
+    const homeDir = join(root, 'home')
+    mkdirSync(projectDir, { recursive: true })
+    mkdirSync(homeDir, { recursive: true })
+
+    const passScript = join(projectDir, 'pass.js')
+    writeFileSync(passScript, 'process.exit(0)\n', 'utf8')
+
+    const runDir = resolveRunDirectory('run-followup-return', { cwd: projectDir, homeDir })
+    const store = SprawlStore.openForRunDir(runDir)
+    const created = store.createRun({
+      id: 'run-followup-return',
+      prompt: 'Initial completed task',
+      mode: 'non-repo',
+      workspaceMode: 'sandbox',
+      rootPath: projectDir,
+      branchFactor: 1,
+      maxDepth: 1,
+      maxAgents: 4,
+      maxConcurrent: 2,
+      verifyCmd: `"${process.execPath}" "${passScript}"`,
+      verifyMode: 'pass-fail',
+    })
+    store.createAgent({
+      id: 'a0',
+      runId: created.run.id,
+      depth: 0,
+      hypothesis: 'Lead',
+      angle: 'Coord',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'completed',
+      cliSessionId: 'sess-followup-return-a0',
+      workspacePath: join(runDir.runDir, 'sandboxes', 'a0'),
+      scopedChannelId: created.channels.rootScoped.id,
+    })
+    store.updateRunStatus(created.run.id, 'completed')
+    store.close()
+
+    const driver = createCompletingDriver()
+    const drivers = new Map<HarnessKind, CliDriver>([['agy', driver]])
+    const term = new VirtualTerminal({ columns: 140, rows: 34 })
+    let launcherCount = 0
+
+    const result = await executeLauncherCommand({
+      cwd: projectDir,
+      homeDir,
+      terminal: term,
+      initialTab: 'recent-runs',
+      themeOptions: { color: 'none' },
+      detectAvailable: () => ['agy'],
+      drivers,
+      watchdog: { intervalMs: 25 },
+      onLauncherCreated: (launcher) => {
+        launcherCount += 1
+        if (launcherCount === 1) {
+          queueMicrotask(() => {
+            term.sendInput('f')
+            for (const ch of 'refine conclusion') {
+              term.sendInput(ch)
+            }
+            term.sendInput('\r')
+          })
+        } else {
+          expect(launcher.getActiveTab()).toBe('new-run')
+          queueMicrotask(() => {
+            term.sendInput('\u0003') // Quit Launcher cleanly after returning
+          })
+        }
+      },
+      onOrchestratorCreated: (orchestrator) => {
+        orchestrator.onEvent((event) => {
+          if (event.type === 'run_finished') {
+            setTimeout(() => {
+              term.sendInput('n') // Return to Launcher after follow-up completes
+            }, 15)
+          }
+        })
+      },
+    })
+
+    expect(result.exitCode).toBe(0)
+    expect(launcherCount).toBe(2)
+    expect(term.isStarted).toBe(false)
   })
 })

@@ -172,6 +172,7 @@ export interface ExposureState {
   readonly completion?: CompletionSummaryView | null
   readonly settings?: LiveSettingsState
   readonly readOnly?: boolean
+  readonly canReturnToLauncher?: boolean
 }
 
 export type SteerTarget =
@@ -201,6 +202,7 @@ export interface ExposureActions {
     },
   ) => string | void | Promise<string | void>
   readonly onPauseOrQuit?: (reason: 'user_quit' | 'sigint') => void | Promise<void>
+  readonly onReturnToLauncher?: () => void | Promise<void>
 }
 
 export interface FlattenedTreeRow {
@@ -230,10 +232,13 @@ export function resolveHatchState(agent: AgentNodeView): HatchState {
   if (agent.status === 'pruned' || agent.status === 'failed' || agent.status === 'cancelled') {
     return 'conflict'
   }
+  if (agent.status === 'completed') {
+    return 'leading'
+  }
   if (agent.isStalled) {
     return agent.status === 'sleeping' ? 'sleeping' : 'conflict'
   }
-  if (agent.isLeading || agent.status === 'completed') {
+  if (agent.isLeading) {
     return 'leading'
   }
   if (agent.status === 'running') {
@@ -375,6 +380,12 @@ export function isTerminalRunStatus(status: ExposureState['status']): boolean {
   return status === 'completed' || status === 'failed' || status === 'cancelled'
 }
 
+export function isTerminalAgentStatus(status: AgentStatus): boolean {
+  return (
+    status === 'completed' || status === 'pruned' || status === 'failed' || status === 'cancelled'
+  )
+}
+
 export function hasResultTab(state: ExposureState): boolean {
   return (
     isTerminalRunStatus(state.status) ||
@@ -394,6 +405,13 @@ export function canFollowUpRun(state: ExposureState): boolean {
     return false
   }
   return isTerminalRunStatus(state.status)
+}
+
+export function canReturnToLauncher(state: ExposureState): boolean {
+  if (state.readOnly === true) {
+    return false
+  }
+  return state.canReturnToLauncher === true
 }
 
 export function canPruneAgent(state: ExposureState, agent: AgentNodeView | undefined): boolean {

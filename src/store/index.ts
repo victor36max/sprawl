@@ -1,5 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite'
 import {
+  completeAgentSubtree,
   countAgentsByRun,
   createAgent,
   getAgent,
@@ -241,6 +242,10 @@ export class SprawlStore implements Disposable {
 
   pruneAgentSubtree(parentId: string, targetChildId: string): AgentRecord[] {
     return pruneAgentSubtree(this.db, parentId, targetChildId, this.clock)
+  }
+
+  completeAgentSubtree(targetAgentId: string): AgentRecord[] {
+    return completeAgentSubtree(this.db, targetAgentId, this.clock)
   }
 
   resetOrphanedRunningAgents(

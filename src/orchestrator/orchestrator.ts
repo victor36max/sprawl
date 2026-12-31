@@ -121,8 +121,11 @@ export class SwarmOrchestrator {
   private resolveRunLoop: (() => void) | null = null
   private runPromise: Promise<OrchestratorRunResult> | null = null
   private quiescenceQueued = false
-  private reconcileInFlight: Promise<void> | null = null
-  private reconcilePending = false
+  private readonly reconcileCoalescer = recovery.createSingleFlightCoalescer({
+    canRun: () => this.runId !== null && this.runActive && !this.finished,
+    runPass: () => this.runReconcileStorePass(),
+    onCompletedCleanly: () => this.requestQuiescenceCheck(),
+  })
 
   constructor(options: SwarmOrchestratorOptions) {
     this.options = options
@@ -368,8 +371,7 @@ export class SwarmOrchestrator {
     this.runActive = true
     this.bootstrapping = false
     this.quiescenceQueued = false
-    this.reconcileInFlight = null
-    this.reconcilePending = false
+    this.reconcileCoalescer.reset()
     this.resolveRunLoop = null
     this.finishOutcome = null
     this.finishStopReason = ''
@@ -560,6 +562,8 @@ export class SwarmOrchestrator {
       scheduleAgentLaunch: (agentId, options) => this.scheduleAgentLaunch(agentId, options),
       terminateAndCleanupPrunedAgents: (agentIds, reason) =>
         this.terminateAndCleanupPrunedAgents(agentIds, reason),
+      stopCompletedAgents: (agentIds, reason) => this.stopCompletedAgents(agentIds, reason),
+      clearCompletedAgentState: (agentId, reason) => this.clearCompletedAgentState(agentId, reason),
       reconcileOutOfProcessEvents: () => this.reconcileOutOfProcessEvents(),
       checkAndHandleRunCaps: () => this.checkAndHandleRunCaps(),
       handleWatchdogStall: (decision) => this.handleWatchdogStall(decision),
@@ -781,61 +785,41 @@ export class SwarmOrchestrator {
   }
 
   private reconcileOutOfProcessEvents(): Promise<void> {
-    if (this.runId === null || !this.runActive || this.finished) {
-      return Promise.resolve()
-    }
-    if (this.reconcileInFlight !== null) {
-      this.reconcilePending = true
-      return this.reconcileInFlight
-    }
+    return this.reconcileCoalescer.run()
+  }
 
-    let inFlight!: Promise<void>
-    inFlight = Promise.resolve().then(async () => {
-      let reconciledCleanly = false
-      try {
-        do {
-          this.reconcilePending = false
-          if (this.runId === null || !this.runActive || this.finished) {
-            break
-          }
-          const nextLastId = await recovery.reconcileStoreEvents({
-            runId: this.runId,
-            store: this.store,
-            workspaceManager: this.workspaceManager,
-            router: this.router,
-            watchdog: this.watchdog,
-            evaluator: this.evaluator,
-            handledEventIds: this.handledEventIds,
-            lastProcessedEventId: this.lastProcessedEventId,
-            ...(this.clock !== undefined ? { clock: this.clock } : {}),
-            emit: (event) => this.emit(event),
-            onParentSpawnedChildren: (parentId) => {
-              this.notifiedAllChildrenDoneParents.delete(parentId)
-            },
-            onAgentFailed: (agent, detail) => this.handleAgentFailed(agent, detail),
-            onRequestQuiescenceCheck: () => this.requestQuiescenceCheck(),
-            scheduleLaunch: (agentId, resumed) =>
-              this.scheduleAgentLaunch(agentId, { resumed, priority: 0 }),
-            terminatePruned: (agentIds, reason) =>
-              this.terminateAndCleanupPrunedAgents(agentIds, reason),
-          })
-          if (nextLastId > this.lastProcessedEventId) {
-            this.lastProcessedEventId = nextLastId
-          }
-        } while (this.reconcilePending && this.runActive && !this.finished)
-        reconciledCleanly = true
-      } finally {
-        if (this.reconcileInFlight === inFlight) {
-          this.reconcileInFlight = null
-        }
-        if (reconciledCleanly && this.runActive && !this.finished) {
-          this.requestQuiescenceCheck()
-        }
-      }
+  private async runReconcileStorePass(): Promise<void> {
+    if (this.runId === null) {
+      return
+    }
+    const nextLastId = await recovery.reconcileStoreEvents({
+      runId: this.runId,
+      store: this.store,
+      workspaceManager: this.workspaceManager,
+      router: this.router,
+      watchdog: this.watchdog,
+      evaluator: this.evaluator,
+      handledEventIds: this.handledEventIds,
+      lastProcessedEventId: this.lastProcessedEventId,
+      ...(this.clock !== undefined ? { clock: this.clock } : {}),
+      emit: (event) => this.emit(event),
+      onParentSpawnedChildren: (parentId) => {
+        this.notifiedAllChildrenDoneParents.delete(parentId)
+      },
+      onAgentFailed: (agent, detail) => this.handleAgentFailed(agent, detail),
+      onRequestQuiescenceCheck: () => this.requestQuiescenceCheck(),
+      scheduleLaunch: (agentId, resumed) =>
+        this.scheduleAgentLaunch(agentId, { resumed, priority: 0 }),
+      scheduleWake: (agentId, reason, priority) =>
+        this.scheduleAgentWake(agentId, reason, priority),
+      notifiedAllChildrenDoneParents: this.notifiedAllChildrenDoneParents,
+      terminatePruned: (agentIds, reason) => this.terminateAndCleanupPrunedAgents(agentIds, reason),
+      stopCompleted: (agentIds, reason) => this.stopCompletedAgents(agentIds, reason),
+      onCompletedSelfAgent: (agentId, reason) => this.clearCompletedAgentState(agentId, reason),
     })
-
-    this.reconcileInFlight = inFlight
-    return inFlight
+    if (nextLastId > this.lastProcessedEventId) {
+      this.lastProcessedEventId = nextLastId
+    }
   }
 
   private async checkAndHandleRunCaps(): Promise<boolean> {
@@ -886,6 +870,7 @@ export class SwarmOrchestrator {
       if (!this.runActive || this.finished || !this.store.isOpen) {
         return
       }
+      this.runner.reconcileCompletedLiveSessions()
       const sweep = this.watchdog.sweep()
       if (sweep.capViolation !== null) {
         this.emitCapReached(sweep.capViolation.cap, sweep.capViolation.detail)
@@ -929,7 +914,7 @@ export class SwarmOrchestrator {
     }
     if (
       this.bootstrapping ||
-      this.reconcileInFlight !== null ||
+      this.reconcileCoalescer.isInFlight ||
       this.semaphore.activeCount > 0 ||
       this.semaphore.queuedCount > 0 ||
       this.scheduledAgents.size > 0 ||
@@ -1061,7 +1046,7 @@ export class SwarmOrchestrator {
     await Promise.allSettled([
       ...this.activeTasks,
       ...this.activeExpansions,
-      ...(this.reconcileInFlight !== null ? [this.reconcileInFlight] : []),
+      this.reconcileCoalescer.waitForIdle(),
     ])
     await this.mcpServer?.close().catch(() => {})
   }
@@ -1105,6 +1090,28 @@ export class SwarmOrchestrator {
       reason,
       stopAgent: (id) => this.runner.stopAgent(id, 'SIGTERM'),
     })
+  }
+
+  private clearCompletedAgentState(
+    agentId: string,
+    reason: string,
+    options: { readonly scheduleTeardown?: boolean } = {},
+  ): void {
+    this.semaphore.cancelQueued(agentId, reason)
+    this.scheduledAgents.delete(agentId)
+    this.pendingWakeAgents.delete(agentId)
+    this.router.clearAgent(agentId)
+    if (options.scheduleTeardown !== false) {
+      this.runner.scheduleCompletedSessionTeardown(agentId)
+    }
+  }
+
+  private async stopCompletedAgents(agentIds: readonly string[], reason: string): Promise<void> {
+    for (const id of agentIds) {
+      this.clearCompletedAgentState(id, reason, { scheduleTeardown: false })
+    }
+    // Intentionally preserve workspaces and #findings for synthesis (unlike prune_branch).
+    await Promise.allSettled(agentIds.map((id) => this.runner.stopAgent(id, 'SIGTERM')))
   }
 
   private markStoreEventHandled(

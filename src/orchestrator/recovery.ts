@@ -14,7 +14,7 @@ import {
   LEAD_COORDINATOR_ANGLE,
   LEAD_COORDINATOR_HYPOTHESIS,
 } from '@/orchestrator/prompts'
-import type { MessageRouter } from '@/orchestrator/router'
+import { wakeParentIfAllChildrenTerminal, type MessageRouter } from '@/orchestrator/router'
 import {
   OrchestratorError,
   type OrchestratorEvent,
@@ -574,7 +574,93 @@ export interface ReconcileStoreEventsParams {
   readonly onAgentFailed?: (agent: AgentRecord, detail: string) => Promise<void>
   readonly onRequestQuiescenceCheck?: () => void
   readonly scheduleLaunch: (agentId: string, resumed: boolean) => void
+  readonly scheduleWake?: (agentId: string, reason: string, priority: number) => void
+  readonly notifiedAllChildrenDoneParents?: Set<string>
   readonly terminatePruned: (agentIds: readonly string[], reason: string) => Promise<void>
+  readonly stopCompleted?: (agentIds: readonly string[], reason: string) => Promise<void>
+  readonly onCompletedSelfAgent?: (agentId: string, reason: string) => void
+}
+
+export interface ApplyBranchCompletedEffectsParams {
+  readonly runId: string
+  readonly store: SprawlStore
+  readonly router: MessageRouter
+  readonly watchdog: SwarmWatchdog
+  readonly callerAgentId: string
+  readonly parentAgentId: string | null
+  readonly targetAgentId: string
+  readonly completedAgents: readonly AgentRecord[]
+  readonly previousStatuses: Readonly<Record<string, AgentRecord['status']>>
+  readonly summary: string | null
+  readonly clock?: Clock
+  readonly emit?: (event: OrchestratorEvent) => void
+  readonly notifiedAllChildrenDoneParents?: Set<string>
+  readonly scheduleWake?: (agentId: string, reason: string, priority: number) => void
+  readonly onRequestQuiescenceCheck?: () => void
+}
+
+/**
+ * Shared post-completion orchestrator effects used by both in-process MCP (`onBranchCompleted`)
+ * and out-of-process `sprawl-ctl` WAL reconciliation (`reconcileStoreEvents`): emits status and
+ * branch events, refreshes the parent's wait clock, wakes a sleeping parent when all direct
+ * children become terminal, and queues a quiescence check.
+ */
+export function applyBranchCompletedEffects(params: ApplyBranchCompletedEffectsParams): void {
+  const {
+    runId,
+    store,
+    router,
+    watchdog,
+    callerAgentId,
+    parentAgentId,
+    targetAgentId,
+    completedAgents,
+    previousStatuses,
+    summary,
+    clock,
+    emit,
+    notifiedAllChildrenDoneParents,
+    scheduleWake,
+    onRequestQuiescenceCheck,
+  } = params
+  const timestamp = nowIso(clock)
+  for (const completedAgent of completedAgents) {
+    emit?.({
+      type: 'agent_status_changed',
+      runId,
+      timestamp,
+      agent: completedAgent,
+      previousStatus: previousStatuses[completedAgent.id] ?? 'sleeping',
+    })
+  }
+  emit?.({
+    type: 'branch_completed',
+    runId,
+    timestamp,
+    callerAgentId,
+    parentAgentId,
+    targetAgentId,
+    completedAgentIds: completedAgents.map((agent) => agent.id),
+    summary,
+  })
+  if (parentAgentId !== null) {
+    watchdog.refreshParentWaitClock(parentAgentId)
+    if (parentAgentId !== callerAgentId) {
+      const parent = store.getAgent(parentAgentId)
+      if (parent !== null) {
+        wakeParentIfAllChildrenTerminal({
+          store,
+          router,
+          parent,
+          ...(notifiedAllChildrenDoneParents !== undefined
+            ? { notifiedAllChildrenDoneParents }
+            : {}),
+          ...(scheduleWake !== undefined ? { scheduleWake } : {}),
+        })
+      }
+    }
+  }
+  onRequestQuiescenceCheck?.()
 }
 
 async function failReconciledChild(params: {
@@ -628,7 +714,11 @@ export async function reconcileStoreEvents(params: ReconcileStoreEventsParams): 
     onAgentFailed,
     onRequestQuiescenceCheck,
     scheduleLaunch,
+    scheduleWake,
+    notifiedAllChildrenDoneParents,
     terminatePruned,
+    stopCompleted,
+    onCompletedSelfAgent,
   } = params
 
   let lastId = params.lastProcessedEventId
@@ -776,6 +866,83 @@ export async function reconcileStoreEvents(params: ReconcileStoreEventsParams): 
         })
         onRequestQuiescenceCheck?.()
       }
+    } else if (event.kind === 'branch_completed') {
+      const completedIds = Array.isArray(event.payload['completedAgentIds'])
+        ? (event.payload['completedAgentIds'] as unknown[]).filter(
+            (id): id is string => typeof id === 'string',
+          )
+        : []
+      const summary = typeof event.payload['summary'] === 'string' ? event.payload['summary'] : null
+      const callerAgentId =
+        typeof event.payload['callerAgentId'] === 'string'
+          ? event.payload['callerAgentId']
+          : (event.agentId ?? '')
+      const parentAgentId =
+        typeof event.payload['parentAgentId'] === 'string' ? event.payload['parentAgentId'] : null
+      const targetAgentId =
+        typeof event.payload['targetAgentId'] === 'string'
+          ? event.payload['targetAgentId']
+          : (completedIds[0] ?? '')
+      const rawPrevStatuses = event.payload['previousStatuses']
+      const prevStatusById = new Map<string, unknown>(
+        typeof rawPrevStatuses === 'object' &&
+          rawPrevStatuses !== null &&
+          !Array.isArray(rawPrevStatuses)
+          ? Object.entries(rawPrevStatuses)
+          : [],
+      )
+
+      if (completedIds.length > 0) {
+        const completionReason = summary ?? `Branch ${targetAgentId} completed`
+        // Stop idle/sleeping or non-self completed processes immediately while letting a
+        // currently in-turn self-caller finish its active turn cleanly under bounded teardown.
+        const selfInTurn = completedIds.includes(callerAgentId) && router.isInTurn(callerAgentId)
+        const idsToStop = completedIds.filter((id) => !(selfInTurn && id === callerAgentId))
+        if (idsToStop.length > 0) {
+          await stopCompleted?.(idsToStop, completionReason)
+        }
+        if (selfInTurn) {
+          onCompletedSelfAgent?.(callerAgentId, completionReason)
+        }
+        const completedAgents: AgentRecord[] = []
+        const previousStatuses: Record<string, AgentRecord['status']> = {}
+        for (const id of completedIds) {
+          const completedAgent = store.getAgent(id)
+          if (completedAgent !== null) {
+            completedAgents.push(completedAgent)
+            const rawPrev = prevStatusById.get(id)
+            previousStatuses[id] =
+              rawPrev === 'queued' ||
+              rawPrev === 'running' ||
+              rawPrev === 'sleeping' ||
+              rawPrev === 'pruned' ||
+              rawPrev === 'completed' ||
+              rawPrev === 'failed' ||
+              rawPrev === 'cancelled'
+                ? rawPrev
+                : 'sleeping'
+          }
+        }
+        applyBranchCompletedEffects({
+          runId,
+          store,
+          router,
+          watchdog,
+          callerAgentId,
+          parentAgentId,
+          targetAgentId,
+          completedAgents,
+          previousStatuses,
+          summary,
+          ...(clock !== undefined ? { clock } : {}),
+          ...(emit !== undefined ? { emit } : {}),
+          ...(notifiedAllChildrenDoneParents !== undefined
+            ? { notifiedAllChildrenDoneParents }
+            : {}),
+          ...(scheduleWake !== undefined ? { scheduleWake } : {}),
+          ...(onRequestQuiescenceCheck !== undefined ? { onRequestQuiescenceCheck } : {}),
+        })
+      }
     } else if (event.kind === 'solution_proposed') {
       const proposalId =
         typeof event.payload['proposalId'] === 'string' ? event.payload['proposalId'] : null
@@ -825,4 +992,83 @@ export async function reconcileStoreEvents(params: ReconcileStoreEventsParams): 
   }
 
   return lastId
+}
+
+export interface SingleFlightCoalescerOptions {
+  readonly canRun: () => boolean
+  readonly runPass: () => Promise<void>
+  readonly onCompletedCleanly?: () => void
+}
+
+export interface SingleFlightCoalescer {
+  readonly isInFlight: boolean
+  run(): Promise<void>
+  waitForIdle(): Promise<void>
+  reset(): void
+}
+
+/**
+ * Serializes async reconciliation passes into a single in-flight promise while
+ * coalescing overlapping callers into at most one trailing rerun.
+ *
+ * Uses `Promise.resolve().then(...)` so `currentInFlight` is assigned synchronously
+ * before `runPass()` begins, preventing re-entrant callers from starting a second
+ * concurrent pass. If a pass throws, `onCompletedCleanly` is skipped so callers can
+ * back off to the watchdog timer instead of spinning in a microtask loop.
+ */
+export function createSingleFlightCoalescer(
+  options: SingleFlightCoalescerOptions,
+): SingleFlightCoalescer {
+  let currentInFlight: Promise<void> | null = null
+  let pending = false
+
+  return {
+    get isInFlight(): boolean {
+      return currentInFlight !== null
+    },
+
+    run(): Promise<void> {
+      if (!options.canRun()) {
+        return Promise.resolve()
+      }
+      if (currentInFlight !== null) {
+        pending = true
+        return currentInFlight
+      }
+
+      const inFlight: Promise<void> = Promise.resolve().then(async () => {
+        let completedCleanly = false
+        try {
+          do {
+            pending = false
+            if (!options.canRun()) {
+              break
+            }
+            await options.runPass()
+          } while (pending && options.canRun())
+          completedCleanly = true
+        } finally {
+          if (currentInFlight === inFlight) {
+            currentInFlight = null
+            pending = false
+          }
+          if (completedCleanly && options.canRun()) {
+            options.onCompletedCleanly?.()
+          }
+        }
+      })
+
+      currentInFlight = inFlight
+      return inFlight
+    },
+
+    waitForIdle(): Promise<void> {
+      return currentInFlight ?? Promise.resolve()
+    },
+
+    reset(): void {
+      currentInFlight = null
+      pending = false
+    },
+  }
 }

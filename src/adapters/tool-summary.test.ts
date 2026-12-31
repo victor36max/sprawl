@@ -258,4 +258,27 @@ describe('adapters/tool-summary', () => {
       isError: false,
     })
   })
+
+  it('formats complete_branch and prune_branch (child_agent_id) summaries cleanly', () => {
+    const completeSelf = normalizeToolCallStreamPayload({
+      toolCallId: 'tc-cb-1',
+      toolName: 'complete_branch',
+      toolArgs: { summary: 'Posted verified tolerances' },
+    })
+    expect(completeSelf.text).toBe('complete_branch Posted verified tolerances')
+
+    const completeChild = normalizeToolCallStreamPayload({
+      toolCallId: 'tc-cb-2',
+      toolName: 'complete_branch',
+      toolArgs: { child_agent_id: 'a1', summary: 'Integrated into synthesis' },
+    })
+    expect(completeChild.text).toBe('complete_branch a1 — Integrated into synthesis')
+
+    const pruneChild = normalizeToolCallStreamPayload({
+      toolCallId: 'tc-pb-1',
+      toolName: 'prune_branch',
+      toolArgs: { child_agent_id: 'a2', reason: 'Dead end' },
+    })
+    expect(pruneChild.text).toBe('prune_branch a2 — Dead end')
+  })
 })

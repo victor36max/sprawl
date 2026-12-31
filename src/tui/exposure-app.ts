@@ -20,7 +20,12 @@ import {
   type InspectorUnreadCounts,
 } from './inspector'
 import { LineageTreePane } from './lineage-tree'
-import { BottomActionRailComponent, PruneConfirmBarComponent, SteerDockComponent } from './prompts'
+import {
+  BottomActionRailComponent,
+  PruneConfirmBarComponent,
+  ReturnToLauncherConfirmBarComponent,
+  SteerDockComponent,
+} from './prompts'
 import {
   createExposureTheme,
   type ExposureAppearance,
@@ -38,12 +43,14 @@ import {
   canFollowUpRun,
   canOpenGate,
   canPruneAgent,
+  canReturnToLauncher,
   canSteerRun,
   type ExposureActions,
   type ExposureState,
   formatCompletionBanner,
   hasResultTab,
   type InspectorTab,
+  isTerminalRunStatus,
   MEDIUM_BREAKPOINT,
   type NarrowPane,
   type PromotionMode,
@@ -138,6 +145,7 @@ export class ExposureRecordTui {
   private readonly narrowTreeTabBar: InspectorTabBarComponent
   private readonly steerDock: SteerDockComponent
   private readonly pruneConfirmBar: PruneConfirmBarComponent
+  private readonly returnConfirmBar: ReturnToLauncherConfirmBarComponent
   private readonly bottomRail: BottomActionRailComponent
   private readonly navTarget: NavigationFocusTarget
   private readonly layoutRoot: VStack
@@ -295,6 +303,17 @@ export class ExposureRecordTui {
       },
     })
 
+    this.returnConfirmBar = new ReturnToLauncherConfirmBarComponent(this.theme, {
+      onConfirm: () => {
+        this.restoreNavFocus()
+        this.requestReturnToLauncher()
+      },
+      onCancel: () => {
+        this.restoreNavFocus()
+        this.tui.requestRender()
+      },
+    })
+
     this.bottomRail = new BottomActionRailComponent(this.state, selectedAgent, this.theme)
     this.navTarget = new NavigationFocusTarget((data) => {
       this.handleNavigationInput(data)
@@ -395,11 +414,18 @@ export class ExposureRecordTui {
         visible: () => this.pruneConfirmBar.isOpen(),
       },
       {
+        component: this.returnConfirmBar,
+        basis: 1,
+        minSize: 1,
+        maxSize: 1,
+        visible: () => this.returnConfirmBar.isOpen(),
+      },
+      {
         component: this.bottomRail,
         basis: 1,
         minSize: 1,
         maxSize: 1,
-        visible: () => !this.pruneConfirmBar.isOpen(),
+        visible: () => !this.pruneConfirmBar.isOpen() && !this.returnConfirmBar.isOpen(),
       },
     ])
 
@@ -509,6 +535,10 @@ export class ExposureRecordTui {
     return this.pruneConfirmBar.isOpen()
   }
 
+  isReturnConfirmOpen(): boolean {
+    return this.returnConfirmBar.isOpen()
+  }
+
   isGateOverlayOpen(): boolean {
     return this.gateOverlayHandle !== undefined && this.tui.hasOverlay()
   }
@@ -561,6 +591,7 @@ export class ExposureRecordTui {
       this.closeSettingsOverlay()
       this.closeSteerDock()
       this.pruneConfirmBar.close()
+      this.returnConfirmBar.close()
       this.removeInputListener?.()
       this.removeInputListener = undefined
       if (this.started) {
@@ -578,6 +609,11 @@ export class ExposureRecordTui {
   private shutdown(reason: 'user_quit' | 'sigint'): void {
     this.stop(!this.deferShutdownSummary)
     invokeCallback(this.actions.onPauseOrQuit?.(reason))
+  }
+
+  private requestReturnToLauncher(): void {
+    this.stop(false)
+    invokeCallback(this.actions.onReturnToLauncher?.())
   }
 
   private closeSteerDock(): void {
@@ -639,6 +675,13 @@ export class ExposureRecordTui {
         this.restoreNavFocus()
       }
     }
+    if (
+      this.returnConfirmBar.isOpen() &&
+      (!canReturnToLauncher(nextState) || isTerminalRunStatus(nextState.status))
+    ) {
+      this.returnConfirmBar.close()
+      this.restoreNavFocus()
+    }
     if (this.settingsOverlayComponent) {
       if (nextState.readOnly === true) {
         this.closeSettingsOverlay()
@@ -689,6 +732,7 @@ export class ExposureRecordTui {
     this.closeGateOverlay()
     this.closeSettingsOverlay()
     this.pruneConfirmBar.close()
+    this.returnConfirmBar.close()
     this.pendingGateSteerProposalId = gateProposalId
     this.steerDock.openFor(this.selectedAgentId, scope)
     this.divider.invalidate()
@@ -705,6 +749,7 @@ export class ExposureRecordTui {
     this.closeGateOverlay()
     this.closeSettingsOverlay()
     this.pruneConfirmBar.close()
+    this.returnConfirmBar.close()
     this.pendingGateSteerProposalId = undefined
     this.steerDock.openFollowUp()
     this.divider.invalidate()
@@ -724,8 +769,24 @@ export class ExposureRecordTui {
     this.closeSteerDock()
     this.closeGateOverlay()
     this.closeSettingsOverlay()
+    this.returnConfirmBar.close()
     this.pruneConfirmBar.openFor(selected.id, descendants)
     this.tui.setFocus(this.pruneConfirmBar)
+    if (this.started) {
+      this.tui.requestRender()
+    }
+  }
+
+  openReturnToLauncherConfirm(): void {
+    if (!canReturnToLauncher(this.state) || isTerminalRunStatus(this.state.status)) {
+      return
+    }
+    this.closeSteerDock()
+    this.pruneConfirmBar.close()
+    this.closeGateOverlay()
+    this.closeSettingsOverlay()
+    this.returnConfirmBar.openConfirm()
+    this.tui.setFocus(this.returnConfirmBar)
     if (this.started) {
       this.tui.requestRender()
     }
@@ -743,6 +804,7 @@ export class ExposureRecordTui {
 
     this.closeSteerDock()
     this.pruneConfirmBar.close()
+    this.returnConfirmBar.close()
     this.closeSettingsOverlay()
 
     this.gateOverlayComponent = new HumanGateOverlayComponent(
@@ -806,6 +868,7 @@ export class ExposureRecordTui {
 
     this.closeSteerDock()
     this.pruneConfirmBar.close()
+    this.returnConfirmBar.close()
     this.closeGateOverlay()
 
     this.settingsOverlayComponent = new SettingsOverlayComponent(
@@ -1071,6 +1134,15 @@ export class ExposureRecordTui {
         }
         return
       }
+      case 'n':
+        if (canReturnToLauncher(this.state)) {
+          if (isTerminalRunStatus(this.state.status)) {
+            this.requestReturnToLauncher()
+          } else {
+            this.openReturnToLauncherConfirm()
+          }
+        }
+        return
       case 'q':
         this.shutdown('user_quit')
         return

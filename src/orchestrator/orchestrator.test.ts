@@ -4279,6 +4279,587 @@ describe('SwarmOrchestrator stateful lifecycle tests', () => {
     expect(harness.getActiveHandleIds()).toEqual([])
   })
 
+  it('reproduces the 5-child leadFraming fidgetry lifecycle with zero false watchdog stalls across >180s synthesis, Critic iteration, and complete_branch (MCP + sprawl-ctl)', async () => {
+    const root = makeTempDir('sprawl-fidgetry-e2e-')
+    const detection = await detectWorkspace(root)
+    const wm = createWorkspaceManager({ runId: 'orch-fidgetry-e2e', detection })
+    await wm.init()
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    const { runCtl } = await import('@/cli/ctl-core')
+
+    let nowMs = 100_000
+    const watchdogStallEvents: Array<{ readonly agentId: string; readonly reason: string }> = []
+    const completedBranchEvents: string[] = []
+    let a0Spawned = false
+    let a0SynthesisStarted = false
+    let a0ProposalCount = 0
+    let criticCalls = 0
+    let a4WorkspacePath = ''
+    let a5WorkspacePath = ''
+    let a3WorkspacePath = ''
+    let a3ArtifactReadableDuringSynthesis = false
+    let a4ArtifactReadableDuringSynthesis = false
+    let a5ArtifactReadableDuringSynthesis = false
+
+    const harness = createScriptedDrivers({
+      scripts: (agentId) => {
+        if (agentId.startsWith('critic-')) {
+          criticCalls += 1
+          const verdictCall = criticCalls
+          return {
+            async onStart(ctx) {
+              // Simulate a slow Critic audit exceeding the 180s child idle budget
+              nowMs += 200_000
+              await new Promise((resolve) => setTimeout(resolve, 45))
+              if (verdictCall === 1) {
+                ctx.queue.push({
+                  type: 'text',
+                  text: JSON.stringify({
+                    verdict: 'rejected',
+                    critique: 'Add quantitative tolerance table from all five tracks.',
+                    issues: ['Missing quantitative tolerance table'],
+                  }),
+                })
+              } else {
+                ctx.queue.push({
+                  type: 'text',
+                  text: JSON.stringify({
+                    verdict: 'approved',
+                    critique: 'All five tracks synthesized with verified tolerances.',
+                    issues: [],
+                  }),
+                })
+              }
+              ctx.queue.push({ type: 'turn_complete' })
+              ctx.queue.push({ type: 'exit', exitCode: 0 })
+            },
+          }
+        }
+
+        if (agentId === 'a0') {
+          const runSynthesisAndPropose = async (ctx: FakeAgentContext) => {
+            const findingsChannel = store.getChannelByName(ctx.options.runId, '#findings')
+            const deliveredSenders = new Set(
+              (findingsChannel !== null
+                ? store.listChannelMessages(ctx.options.runId, findingsChannel.id)
+                : []
+              )
+                .map((m) => m.senderAgentId)
+                .filter((id): id is string => id !== null && id !== 'a0'),
+            )
+            if (deliveredSenders.size < 5) {
+              // Wait until all 5 children have delivered
+              ctx.queue.push({ type: 'turn_complete' })
+              return
+            }
+            if (!a0SynthesisStarted) {
+              a0SynthesisStarted = true
+              // Simulate a0 actively working for 240s (> 180s depth-1 idle budget) with heartbeats
+              for (let step = 0; step < 4; step += 1) {
+                nowMs += 60_000
+                ctx.queue.push({
+                  type: 'text',
+                  text: `Synthesizing track findings step ${String(step + 1)}/4...`,
+                })
+                await new Promise((resolve) => setTimeout(resolve, 30))
+              }
+              // Parent a0 cleanly retires sleeping child a3 via MCP complete_branch
+              await ctx.mcp('complete_branch', {
+                child_agent_id: 'a3',
+                summary: 'Track a3 findings integrated into synthesis',
+              })
+              // Workspaces for completed tracks (a3, a4, a5) must remain intact during a0 synthesis
+              a3ArtifactReadableDuringSynthesis = existsSync(
+                join(a3WorkspacePath, 'a3-artifact.txt'),
+              )
+              a4ArtifactReadableDuringSynthesis = existsSync(
+                join(a4WorkspacePath, 'a4-artifact.txt'),
+              )
+              a5ArtifactReadableDuringSynthesis = existsSync(
+                join(a5WorkspacePath, 'a5-artifact.txt'),
+              )
+              a0ProposalCount += 1
+              await ctx.mcp('propose_solution', {
+                summary: 'Draft synthesis v1 from a1..a5 findings',
+              })
+              ctx.queue.push({ type: 'turn_complete' })
+              return
+            }
+            if (a0ProposalCount === 1) {
+              // Second synthesis pass after Critic rejection, again exceeding 180s while children sleep
+              nowMs += 200_000
+              ctx.queue.push({
+                type: 'text',
+                text: 'Revising synthesis with quantitative tolerance table...',
+              })
+              await new Promise((resolve) => setTimeout(resolve, 35))
+              a0ProposalCount += 1
+              await ctx.mcp('propose_solution', {
+                summary: 'Final synthesis v2 integrating all five verified specialist tracks',
+              })
+            }
+            ctx.queue.push({ type: 'turn_complete' })
+          }
+
+          return {
+            async onStart(ctx) {
+              if (!a0Spawned) {
+                a0Spawned = true
+                await ctx.mcp('post_message', {
+                  channel: 'scoped',
+                  body: 'Splitting geometry investigation into 5 specialist tracks.',
+                })
+                await ctx.mcp('spawn_children', {
+                  children: [
+                    {
+                      hypothesis: 'Audit spring detent clearance tolerances in CAD mesh',
+                      angle: 'Mechanical interference geometry analysis',
+                    },
+                    {
+                      hypothesis: 'Evaluate PETG anisotropic layer adhesion under shear load',
+                      angle: 'Polymer material fatigue modeling',
+                    },
+                    {
+                      hypothesis: 'Measure acoustic click resonance across cavity wall thicknesses',
+                      angle: 'Vibro-acoustic frequency profiling',
+                    },
+                    {
+                      hypothesis: 'Optimize print-in-place overhang bridging without supports',
+                      angle: 'Additive manufacturing toolpath constraints',
+                    },
+                    {
+                      hypothesis: 'Benchmark ergonomic thumb actuation force distribution curve',
+                      angle: 'Human-factors tactile force calibration',
+                    },
+                  ],
+                })
+                ctx.queue.push({ type: 'turn_complete' })
+                return
+              }
+              await runSynthesisAndPropose(ctx)
+            },
+            async onTurn(ctx) {
+              await runSynthesisAndPropose(ctx)
+            },
+          }
+        }
+
+        // Five specialist children:
+        // - a1, a2: post #findings and settle to sleeping (stay exempt while a0 runs & Critic iterates)
+        // - a3: posts #findings and settles to sleeping, later retired by a0 via complete_branch
+        // - a4: posts #findings and self-completes via MCP complete_branch
+        // - a5: posts #findings and self-completes via out-of-process sprawl-ctl complete-branch
+        return {
+          async onStart(ctx) {
+            writeFileSync(
+              join(ctx.options.workspacePath, `${agentId}-artifact.txt`),
+              `artifact from ${agentId}\n`,
+              'utf8',
+            )
+            if (agentId === 'a3') {
+              a3WorkspacePath = ctx.options.workspacePath
+            } else if (agentId === 'a4') {
+              a4WorkspacePath = ctx.options.workspacePath
+            } else if (agentId === 'a5') {
+              a5WorkspacePath = ctx.options.workspacePath
+            }
+            await ctx.mcp('post_message', {
+              channel: 'findings',
+              body: `Verified specialist result from ${agentId}: tolerance 0.15mm confirmed.`,
+            })
+
+            if (agentId === 'a4') {
+              await ctx.mcp('complete_branch', {
+                summary: 'Overhang bridging study complete',
+              })
+            } else if (agentId === 'a5') {
+              const ctlRes = await runCtl(
+                ['complete-branch', '--summary', 'Ergonomic force calibration complete', '--json'],
+                {
+                  env: {
+                    SPRAWL_RUN_ID: ctx.options.runId,
+                    SPRAWL_AGENT_ID: agentId,
+                    SPRAWL_DB_PATH: store.dbPath,
+                  },
+                },
+              )
+              expect(ctlRes.exitCode).toBe(0)
+            }
+            ctx.queue.push({ type: 'turn_complete' })
+          },
+          onTurn(ctx) {
+            // Acknowledge sibling #findings updates and settle back into sleeping while a0 synthesizes
+            ctx.queue.push({ type: 'turn_complete' })
+          },
+        }
+      },
+    })
+
+    const orch = trackOrchestrator(
+      createSwarmOrchestrator({
+        store,
+        workspaceManager: wm,
+        drivers: harness.drivers,
+        config: makeConfig({
+          branchFactor: 5,
+          leadFraming: true,
+          maxDepth: 2,
+          maxAgents: 10,
+          maxConcurrent: 6,
+          headless: true,
+        }),
+        prompt: 'Design an optimized 3D-printable fidget slider mechanism',
+        runId: 'orch-fidgetry-e2e',
+        nowMs: () => nowMs,
+        watchdog: { intervalMs: 15, defaultIdleMs: 180_000 },
+      }),
+    )
+
+    orch.onEvent((event) => {
+      if (event.type === 'watchdog_stall_detected') {
+        watchdogStallEvents.push({ agentId: event.agentId, reason: event.reason })
+      } else if (event.type === 'branch_completed') {
+        completedBranchEvents.push(event.targetAgentId)
+      }
+    })
+
+    const result = await orch.start()
+
+    expect(result.outcome).toBe('accepted')
+    expect(result.winnerAgent?.id).toBe('a0')
+    expect(criticCalls).toBe(2)
+    expect(watchdogStallEvents).toEqual([])
+    expect(completedBranchEvents.toSorted()).toEqual(['a3', 'a4', 'a5'])
+
+    // Completed tracks preserved their completed status, workspaces (during synthesis), and #findings (zero #dead-ends)
+    expect(store.getAgent('a3')?.status).toBe('completed')
+    expect(store.getAgent('a4')?.status).toBe('completed')
+    expect(store.getAgent('a5')?.status).toBe('completed')
+    expect(a3ArtifactReadableDuringSynthesis).toBe(true)
+    expect(a4ArtifactReadableDuringSynthesis).toBe(true)
+    expect(a5ArtifactReadableDuringSynthesis).toBe(true)
+    const deadEndsChannel = store.getChannelByName(result.run.id, '#dead-ends')
+    expect(
+      deadEndsChannel !== null ? store.listChannelMessages(result.run.id, deadEndsChannel.id) : [],
+    ).toEqual([])
+    expect(harness.getActiveHandleIds()).toEqual([])
+  }, 15_000)
+
+  it('reclaims hung self-completed child processes and concurrency slots across both MCP and sprawl-ctl complete_branch under maxConcurrent=1', async () => {
+    const root = makeTempDir('sprawl-hung-self-complete-e2e-')
+    const detection = await detectWorkspace(root)
+    const wm = createWorkspaceManager({ runId: 'orch-hung-self-complete', detection })
+    await wm.init()
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    const { runCtl } = await import('@/cli/ctl-core')
+
+    const watchdogStalls: string[] = []
+    const completedTargets: string[] = []
+    let a0Spawned = false
+    let a0Proposed = false
+
+    const harness = createScriptedDrivers({
+      scripts: (agentId) => {
+        if (agentId.startsWith('critic-')) {
+          return {
+            onStart(ctx) {
+              ctx.queue.push({
+                type: 'text',
+                text: JSON.stringify({
+                  verdict: 'approved',
+                  critique: 'Both hung self-completed tracks were reclaimed and synthesized.',
+                  issues: [],
+                }),
+              })
+              ctx.queue.push({ type: 'turn_complete' })
+              ctx.queue.push({ type: 'exit', exitCode: 0 })
+            },
+          }
+        }
+
+        if (agentId === 'a0') {
+          const maybeSynthesize = async (ctx: FakeAgentContext) => {
+            const a1 = store.getAgent('a1')
+            const a2 = store.getAgent('a2')
+            if (a1?.status === 'completed' && a2?.status === 'completed' && !a0Proposed) {
+              a0Proposed = true
+              await ctx.mcp('propose_solution', {
+                summary: 'Synthesized findings from reclaimed self-completed tracks a1 and a2.',
+              })
+            }
+            ctx.queue.push({ type: 'turn_complete' })
+          }
+          return {
+            async onStart(ctx) {
+              if (!a0Spawned) {
+                a0Spawned = true
+                await ctx.mcp('spawn_children', {
+                  children: [
+                    {
+                      hypothesis: 'Track 1: MCP self-complete then hang',
+                      angle: 'MCP self-completion hang recovery',
+                    },
+                    {
+                      hypothesis: 'Track 2: sprawl-ctl self-complete then hang',
+                      angle: 'CLI fallback self-completion hang recovery',
+                    },
+                  ],
+                })
+                ctx.queue.push({ type: 'turn_complete' })
+                return
+              }
+              await maybeSynthesize(ctx)
+            },
+            async onTurn(ctx) {
+              await maybeSynthesize(ctx)
+            },
+          }
+        }
+
+        if (agentId === 'a1') {
+          return {
+            async onStart(ctx) {
+              await ctx.mcp('post_message', {
+                channel: 'findings',
+                body: 'Track 1 verified measurement before MCP self-complete hang.',
+              })
+              await ctx.mcp('complete_branch', {
+                summary: 'Track 1 complete via MCP',
+              })
+              // Intentionally hang: never emit turn_complete or exit!
+            },
+          }
+        }
+
+        return {
+          async onStart(ctx) {
+            await ctx.mcp('post_message', {
+              channel: 'findings',
+              body: 'Track 2 verified measurement before sprawl-ctl self-complete hang.',
+            })
+            const ctlRes = await runCtl(
+              ['complete-branch', '--summary', 'Track 2 complete via sprawl-ctl', '--json'],
+              {
+                env: {
+                  SPRAWL_RUN_ID: ctx.options.runId,
+                  SPRAWL_AGENT_ID: agentId,
+                  SPRAWL_DB_PATH: store.dbPath,
+                },
+              },
+            )
+            expect(ctlRes.exitCode).toBe(0)
+            // Intentionally hang: never emit turn_complete or exit!
+          },
+        }
+      },
+    })
+
+    const orch = trackOrchestrator(
+      createSwarmOrchestrator({
+        store,
+        workspaceManager: wm,
+        drivers: harness.drivers,
+        config: makeConfig({
+          branchFactor: 2,
+          leadFraming: true,
+          maxDepth: 2,
+          maxAgents: 6,
+          maxConcurrent: 1,
+          headless: true,
+        }),
+        prompt: 'Verify hung self-completed children release the sole concurrency slot',
+        runId: 'orch-hung-self-complete',
+        completedSelfStopGraceMs: 40,
+        watchdog: { intervalMs: 20, defaultIdleMs: 180_000 },
+      }),
+    )
+
+    orch.onEvent((event) => {
+      if (event.type === 'watchdog_stall_detected') {
+        watchdogStalls.push(event.agentId)
+      } else if (event.type === 'branch_completed') {
+        completedTargets.push(event.targetAgentId)
+      }
+    })
+
+    const result = await orch.start()
+
+    expect(result.outcome).toBe('accepted')
+    expect(result.winnerAgent?.id).toBe('a0')
+    expect(a0Proposed).toBe(true)
+    expect(watchdogStalls).toEqual([])
+    expect(completedTargets.toSorted()).toEqual(['a1', 'a2'])
+    expect(store.getAgent('a1')?.status).toBe('completed')
+    expect(store.getAgent('a2')?.status).toBe('completed')
+    expect(harness.getActiveHandleIds()).toEqual([])
+  }, 15_000)
+
+  it('reconciles parent sprawl-ctl complete-branch from the completed child turn_complete loop without deadlocking or leaking slots', async () => {
+    const root = makeTempDir('sprawl-reentrant-ctl-complete-e2e-')
+    const detection = await detectWorkspace(root)
+    const wm = createWorkspaceManager({ runId: 'orch-reentrant-ctl-complete', detection })
+    await wm.init()
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    const { runCtl } = await import('@/cli/ctl-core')
+
+    let resolveA1Started!: () => void
+    const a1Started = new Promise<void>((resolve) => {
+      resolveA1Started = resolve
+    })
+    let resolveParentRetiredA1!: () => void
+    const parentRetiredA1 = new Promise<void>((resolve) => {
+      resolveParentRetiredA1 = resolve
+    })
+    let resolveA1CompletedEvent!: () => void
+    const a1CompletedEvent = new Promise<void>((resolve) => {
+      resolveA1CompletedEvent = resolve
+    })
+
+    let a0Spawned = false
+    let a0RetiredA1 = false
+    let a0Proposed = false
+    const watchdogStalls: string[] = []
+
+    const harness = createScriptedDrivers({
+      scripts: (agentId) => {
+        if (agentId.startsWith('critic-')) {
+          return {
+            onStart(ctx) {
+              ctx.queue.push({
+                type: 'text',
+                text: JSON.stringify({
+                  verdict: 'approved',
+                  critique: 'Re-entrant sprawl-ctl complete-branch reconciled cleanly.',
+                  issues: [],
+                }),
+              })
+              ctx.queue.push({ type: 'turn_complete' })
+              ctx.queue.push({ type: 'exit', exitCode: 0 })
+            },
+          }
+        }
+
+        if (agentId === 'a0') {
+          const handleA0Turn = async (ctx: FakeAgentContext) => {
+            if (!a0RetiredA1) {
+              a0RetiredA1 = true
+              await a1Started
+              // Parent retires live child a1 via out-of-process sprawl-ctl, then waits until
+              // a1's own consumer loop reconciles the WAL event at turn_complete.
+              const ctlRes = await runCtl(
+                [
+                  'complete-branch',
+                  '--child',
+                  'a1',
+                  '--summary',
+                  'Integrated a1 findings via sprawl-ctl',
+                  '--json',
+                ],
+                {
+                  env: {
+                    SPRAWL_RUN_ID: ctx.options.runId,
+                    SPRAWL_AGENT_ID: 'a0',
+                    SPRAWL_DB_PATH: store.dbPath,
+                  },
+                },
+              )
+              expect(ctlRes.exitCode).toBe(0)
+              resolveParentRetiredA1()
+              await a1CompletedEvent
+            }
+
+            if (!a0Proposed && store.getAgent('a1')?.status === 'completed') {
+              a0Proposed = true
+              await ctx.mcp('propose_solution', {
+                summary: 'Synthesized a1 findings after re-entrant sprawl-ctl complete-branch.',
+              })
+            }
+            ctx.queue.push({ type: 'turn_complete' })
+          }
+
+          return {
+            async onStart(ctx) {
+              if (!a0Spawned) {
+                a0Spawned = true
+                await ctx.mcp('spawn_children', {
+                  children: [
+                    {
+                      hypothesis: 'Track 1 retired via parent sprawl-ctl while live',
+                      angle: 'Re-entrant WAL reconciliation',
+                    },
+                  ],
+                })
+                ctx.queue.push({ type: 'turn_complete' })
+                return
+              }
+              await handleA0Turn(ctx)
+            },
+            async onTurn(ctx) {
+              await handleA0Turn(ctx)
+            },
+          }
+        }
+
+        return {
+          async onStart(ctx) {
+            await ctx.mcp('post_message', {
+              channel: 'findings',
+              body: 'Track 1 verified finding ready for parent retirement.',
+            })
+            resolveA1Started()
+            // Wait until parent commits sprawl-ctl complete-branch --child a1, then emit
+            // turn_complete so a1 itself is the consumer loop that reconciles the WAL event.
+            await parentRetiredA1
+            ctx.queue.push({ type: 'turn_complete' })
+          },
+        }
+      },
+    })
+
+    const orch = trackOrchestrator(
+      createSwarmOrchestrator({
+        store,
+        workspaceManager: wm,
+        drivers: harness.drivers,
+        config: makeConfig({
+          branchFactor: 1,
+          leadFraming: true,
+          maxDepth: 2,
+          maxAgents: 5,
+          maxConcurrent: 2,
+          headless: true,
+        }),
+        prompt: 'Verify re-entrant sprawl-ctl complete-branch does not self-deadlock',
+        runId: 'orch-reentrant-ctl-complete',
+        // Large watchdog interval ensures a1's own turn_complete reconciles the WAL event first.
+        watchdog: { intervalMs: 60_000, defaultIdleMs: 180_000 },
+      }),
+    )
+
+    orch.onEvent((event) => {
+      if (event.type === 'watchdog_stall_detected') {
+        watchdogStalls.push(event.agentId)
+      } else if (event.type === 'branch_completed' && event.targetAgentId === 'a1') {
+        resolveA1CompletedEvent()
+      }
+    })
+
+    const result = await orch.start()
+
+    expect(result.outcome).toBe('accepted')
+    expect(result.winnerAgent?.id).toBe('a0')
+    expect(a0Proposed).toBe(true)
+    expect(watchdogStalls).toEqual([])
+    expect(store.getAgent('a1')?.status).toBe('completed')
+    expect(harness.getActiveHandleIds()).toEqual([])
+  }, 15_000)
+
   it('serializes out-of-process children_spawned reconciliation and prevents quiescence from launching queued children before their workspaces exist', async () => {
     const repoDir = initTempGitRepo()
     const runDir = join(repoDir, '.sprawl', 'runs', 'orch-reconcile-race')

@@ -349,7 +349,7 @@ export async function executeLauncherCommand(
         throw error
       }
 
-      return executeRunCommand(
+      const runResult = await executeRunCommand(
         {
           kind: 'run',
           prompt: action.prompt,
@@ -361,6 +361,7 @@ export async function executeLauncherCommand(
           ...options,
           cwd,
           terminal,
+          canReturnToLauncher: true,
           themeOptions: handoffThemeOptions,
           ...(lastDetectedAppearance !== undefined
             ? { initialDetectedAppearance: lastDetectedAppearance }
@@ -368,6 +369,13 @@ export async function executeLauncherCommand(
           isInteractiveTty: true,
         },
       )
+      if (runResult.navigationAction === 'launcher') {
+        sessionThemeMode = runResult.themePreference ?? sessionThemeMode
+        lastDetectedAppearance = runResult.detectedThemeAppearance ?? lastDetectedAppearance
+        activeTab = 'new-run'
+        continue
+      }
+      return runResult
     }
 
     // action.kind === 'resume' | 'follow-up'
@@ -394,7 +402,7 @@ export async function executeLauncherCommand(
     }
 
     if (action.kind === 'follow-up') {
-      return executeFollowUpCommand(
+      const followUpResult = await executeFollowUpCommand(
         {
           kind: 'follow-up',
           runId: action.runId,
@@ -407,6 +415,7 @@ export async function executeLauncherCommand(
           ...options,
           cwd,
           terminal,
+          canReturnToLauncher: true,
           themeOptions: handoffThemeOptions,
           ...(lastDetectedAppearance !== undefined
             ? { initialDetectedAppearance: lastDetectedAppearance }
@@ -414,9 +423,16 @@ export async function executeLauncherCommand(
           isInteractiveTty: true,
         },
       )
+      if (followUpResult.navigationAction === 'launcher') {
+        sessionThemeMode = followUpResult.themePreference ?? sessionThemeMode
+        lastDetectedAppearance = followUpResult.detectedThemeAppearance ?? lastDetectedAppearance
+        activeTab = 'new-run'
+        continue
+      }
+      return followUpResult
     }
 
-    return executeResumeCommand(
+    const resumeResult = await executeResumeCommand(
       {
         kind: 'resume',
         runId: action.runId,
@@ -428,6 +444,7 @@ export async function executeLauncherCommand(
         ...options,
         cwd,
         terminal,
+        canReturnToLauncher: true,
         themeOptions: handoffThemeOptions,
         ...(lastDetectedAppearance !== undefined
           ? { initialDetectedAppearance: lastDetectedAppearance }
@@ -435,5 +452,12 @@ export async function executeLauncherCommand(
         isInteractiveTty: true,
       },
     )
+    if (resumeResult.navigationAction === 'launcher') {
+      sessionThemeMode = resumeResult.themePreference ?? sessionThemeMode
+      lastDetectedAppearance = resumeResult.detectedThemeAppearance ?? lastDetectedAppearance
+      activeTab = 'new-run'
+      continue
+    }
+    return resumeResult
   }
 }

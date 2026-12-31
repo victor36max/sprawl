@@ -13,6 +13,7 @@ export const MCP_TOOL_NAMES = [
   'read_messages',
   'spawn_children',
   'prune_branch',
+  'complete_branch',
   'propose_solution',
 ] as const
 
@@ -81,6 +82,13 @@ export const pruneBranchInputSchema = z.object({
 })
 
 export type PruneBranchToolInput = z.infer<typeof pruneBranchInputSchema>
+
+export const completeBranchInputSchema = z.object({
+  child_agent_id: z.string().trim().min(1, 'child_agent_id must be non-empty').optional(),
+  summary: z.string().trim().min(1, 'summary must be non-empty').optional(),
+})
+
+export type CompleteBranchToolInput = z.infer<typeof completeBranchInputSchema>
 
 export const proposeSolutionInputSchema = z.object({
   summary: z.string().trim().min(1, 'summary must be non-empty'),
@@ -188,6 +196,13 @@ export interface PruneBranchToolResult {
   readonly reason: string
 }
 
+export interface CompleteBranchToolResult {
+  readonly targetAgentId: string
+  readonly completedAgents: readonly AgentRecord[]
+  readonly alreadyCompleted: boolean
+  readonly summary: string | null
+}
+
 export interface ProposeSolutionToolResult {
   readonly proposal: ProposalRecord
 }
@@ -216,6 +231,16 @@ export interface BranchPrunedEvent {
   readonly deadEndsMessage: MessageRecord
 }
 
+export interface BranchCompletedEvent {
+  readonly runId: string
+  readonly callerAgentId: string
+  readonly parentAgentId: string | null
+  readonly targetAgentId: string
+  readonly completedAgents: readonly AgentRecord[]
+  readonly previousStatuses: Readonly<Record<string, AgentRecord['status']>>
+  readonly summary: string | null
+}
+
 export interface SolutionProposedEvent {
   readonly runId: string
   readonly agentId: string
@@ -242,10 +267,15 @@ export interface SprawlToolCallbacks {
   readonly onMessagePosted?: (event: MessagePostedEvent) => void | Promise<void>
   readonly onChildrenSpawned?: (event: ChildrenSpawnedEvent) => void | Promise<void>
   readonly onBranchPruned?: (event: BranchPrunedEvent) => void | Promise<void>
+  readonly onBranchCompleted?: (event: BranchCompletedEvent) => void | Promise<void>
   readonly onSolutionProposed?: (event: SolutionProposedEvent) => void | Promise<void>
   readonly createChildWorkspace?: (request: ChildWorkspaceRequest) => string | Promise<string>
   readonly cleanupChildWorkspace?: (request: ChildWorkspaceCleanupRequest) => void | Promise<void>
   readonly terminateAgentSubtree?: (
+    agentIds: readonly string[],
+    reason: string,
+  ) => void | Promise<void>
+  readonly stopCompletedAgentSubtree?: (
     agentIds: readonly string[],
     reason: string,
   ) => void | Promise<void>

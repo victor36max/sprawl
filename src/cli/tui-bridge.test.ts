@@ -1771,4 +1771,327 @@ describe('TuiOrchestratorBridge', () => {
 
     bridge.stop(false)
   })
+
+  it('routes post-completion [n] Launcher and mid-run [n]+[y] pause confirmation through TuiOrchestratorBridge', async () => {
+    const store = createStore()
+    const created = store.createRun({
+      id: 'run-bridge-launcher',
+      prompt: 'Test return to launcher via bridge',
+      mode: 'non-repo',
+      rootPath: '/tmp/bridge-launcher',
+      branchFactor: 1,
+      maxDepth: 1,
+      maxAgents: 4,
+      maxConcurrent: 2,
+    })
+    const a0 = store.createAgent({
+      id: 'a0',
+      runId: created.run.id,
+      depth: 0,
+      hypothesis: 'Lead',
+      angle: 'Coord',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'running',
+      workspacePath: '/tmp/bridge-launcher/a0',
+      scopedChannelId: created.channels.rootScoped.id,
+    })
+
+    const pauseFn = vi.fn(async (_reason?: string) => {})
+    const cancelFn = vi.fn(async (_reason?: string) => {})
+    const orchestrator: TuiBridgeOptions['orchestrator'] = {
+      onEvent: () => () => {},
+      getRunId: () => created.run.id,
+      getPendingHumanGate: () => null,
+      getSnapshot: () => ({
+        run: store.getRun(created.run.id)!,
+        agents: store.listAgents(created.run.id),
+        activeSlots: 1,
+        maxConcurrent: 2,
+        queuedCount: 0,
+        totalAgents: 1,
+        maxAgents: 4,
+        maxDepthReached: 0,
+        maxDepth: 1,
+        totalTokensIn: 0,
+        totalTokensOut: 0,
+        totalCostUsd: 0,
+        elapsedMs: 1_000,
+        pendingHumanGate: null,
+        bestProposal: null,
+        mcpBaseUrl: null,
+      }),
+      steer: vi.fn(async () => {
+        throw new Error('unused')
+      }),
+      pruneBranch: vi.fn(async () => []),
+      expandAgent: vi.fn(async () => ({
+        parent: a0,
+        scopedChannel: created.channels.rootScoped,
+        children: [],
+        remainingAgentBudget: 3,
+      })),
+      acceptHumanGate: vi.fn(async () => {}),
+      steerHumanGate: vi.fn(async () => {}),
+      expandHumanGate: vi.fn(async () => ({
+        parent: a0,
+        scopedChannel: created.channels.rootScoped,
+        children: [],
+        remainingAgentBudget: 3,
+      })),
+      acceptCurrentBest: vi.fn(async () => {}),
+      pause: pauseFn,
+      cancel: cancelFn,
+    }
+
+    // 1. Mid-run: n -> Esc does NOT pause; n -> y pauses via orchestrator.pause and sets navigationAction = 'launcher'
+    const liveTerm = new VirtualTerminal({ columns: 120, rows: 28 })
+    const liveBridge = new TuiOrchestratorBridge({
+      store,
+      orchestrator,
+      initialRunId: created.run.id,
+      terminal: liveTerm,
+      canReturnToLauncher: true,
+      themeOptions: { color: 'none' },
+      writeOutput: () => {},
+      tickIntervalMs: 0,
+    })
+    liveBridge.start()
+    expect(liveBridge.app.getState().canReturnToLauncher).toBe(true)
+
+    liveTerm.sendInput('n')
+    expect(liveBridge.app.isReturnConfirmOpen()).toBe(true)
+    liveTerm.sendInput('\u001b')
+    expect(liveBridge.app.isReturnConfirmOpen()).toBe(false)
+    expect(pauseFn).not.toHaveBeenCalled()
+    expect(liveBridge.getNavigationAction()).toBeNull()
+
+    liveTerm.sendInput('n')
+    liveTerm.sendInput('y')
+    await Promise.resolve()
+    expect(pauseFn).toHaveBeenCalledWith('Paused by user to return to Launcher')
+    expect(cancelFn).not.toHaveBeenCalled()
+    expect(liveBridge.getNavigationAction()).toBe('launcher')
+    liveBridge.stop(false)
+
+    // 2. Post-completion: n resolves waitForPostCompletionAction with { kind: 'launcher' } without calling pause
+    pauseFn.mockClear()
+    store.updateRunStatus(created.run.id, 'completed')
+    const postTerm = new VirtualTerminal({ columns: 120, rows: 28 })
+    const postBridge = new TuiOrchestratorBridge({
+      store,
+      orchestrator,
+      initialRunId: created.run.id,
+      terminal: postTerm,
+      canReturnToLauncher: true,
+      themeOptions: { color: 'none' },
+      writeOutput: () => {},
+      tickIntervalMs: 0,
+    })
+    postBridge.start()
+    postBridge.enterPostCompletion({
+      run: store.getRun(created.run.id)!,
+      outcome: 'solved',
+      winnerProposal: null,
+      winnerAgent: a0,
+      promotion: null,
+      reportPath: null,
+      stopReason: 'Solved cleanly',
+      durationMs: 1_000,
+    })
+
+    const actionPromise = postBridge.waitForPostCompletionAction()
+    postTerm.sendInput('n')
+    const action = await actionPromise
+    expect(action).toEqual({ kind: 'launcher' })
+    expect(postBridge.getNavigationAction()).toBe('launcher')
+    expect(pauseFn).not.toHaveBeenCalled()
+
+    // beginFollowUp resets navigationAction cleanly
+    store.updateRunStatus(created.run.id, 'running')
+    postBridge.beginFollowUp()
+    expect(postBridge.getNavigationAction()).toBeNull()
+    postBridge.stop(false)
+  })
+
+  it('clears stale stalledAgents entries and urgency banners when workers transition to completed or pruned', () => {
+    const store = createStore()
+    const created = store.createRun({
+      id: 'run-bridge-clear-stalls',
+      prompt: 'Clear stalls on completed/pruned transitions',
+      mode: 'non-repo',
+      rootPath: '/tmp/bridge-clear-stalls',
+      branchFactor: 3,
+      maxDepth: 2,
+      maxAgents: 8,
+      maxConcurrent: 4,
+    })
+
+    store.createAgent({
+      id: 'a0',
+      runId: created.run.id,
+      depth: 0,
+      hypothesis: 'Root lead',
+      angle: 'Coord',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'running',
+      workspacePath: '/tmp/a0',
+      scopedChannelId: created.channels.rootScoped.id,
+    })
+    store.createAgent({
+      id: 'a1',
+      runId: created.run.id,
+      parentId: 'a0',
+      depth: 1,
+      hypothesis: 'Specialist track 1',
+      angle: 'Angle 1',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'sleeping',
+      workspacePath: '/tmp/a1',
+      scopedChannelId: created.channels.rootScoped.id,
+    })
+    store.createAgent({
+      id: 'a2',
+      runId: created.run.id,
+      parentId: 'a0',
+      depth: 1,
+      hypothesis: 'Specialist track 2',
+      angle: 'Angle 2',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'sleeping',
+      workspacePath: '/tmp/a2',
+      scopedChannelId: created.channels.rootScoped.id,
+    })
+
+    const listeners = new Set<(event: OrchestratorEvent) => void>()
+    const terminal = new VirtualTerminal({ columns: 120, rows: 30 })
+    const bridge = new TuiOrchestratorBridge({
+      store,
+      orchestrator: {
+        onEvent: (listener) => {
+          listeners.add(listener)
+          return () => listeners.delete(listener)
+        },
+        getRunId: () => created.run.id,
+        getPendingHumanGate: () => null,
+        getSnapshot: () => ({
+          run: store.getRun(created.run.id)!,
+          agents: store.listAgents(created.run.id),
+          activeSlots: 1,
+          maxConcurrent: 4,
+          queuedCount: 0,
+          totalAgents: 3,
+          maxAgents: 8,
+          maxDepthReached: 1,
+          maxDepth: 2,
+          totalTokensIn: 0,
+          totalTokensOut: 0,
+          totalCostUsd: 0,
+          elapsedMs: 1_000,
+          pendingHumanGate: null,
+          bestProposal: null,
+          mcpBaseUrl: null,
+        }),
+        steer: vi.fn(async () => {
+          throw new Error('unused')
+        }),
+        pruneBranch: vi.fn(async () => []),
+        expandAgent: vi.fn(async () => {
+          throw new Error('unused')
+        }),
+        acceptHumanGate: vi.fn(async () => {}),
+        steerHumanGate: vi.fn(async () => {}),
+        expandHumanGate: vi.fn(async () => {
+          throw new Error('unused')
+        }),
+        acceptCurrentBest: vi.fn(async () => {}),
+        pause: vi.fn(async () => {}),
+        cancel: vi.fn(async () => {}),
+      },
+      initialRunId: created.run.id,
+      terminal,
+      themeOptions: { color: 'none' },
+      writeOutput: () => {},
+      tickIntervalMs: 0,
+    })
+
+    const emit = (event: OrchestratorEvent) => {
+      for (const listener of listeners) {
+        listener(event)
+      }
+    }
+
+    bridge.start()
+
+    // Flag both a1 and a2 as stalled
+    emit({
+      type: 'watchdog_stall_detected',
+      runId: created.run.id,
+      timestamp: '2026-12-31T08:00:00.000Z',
+      agentId: 'a1',
+      reason: 'time_budget_exceeded',
+      action: 'wake_parent',
+    })
+    emit({
+      type: 'watchdog_stall_detected',
+      runId: created.run.id,
+      timestamp: '2026-12-31T08:00:01.000Z',
+      agentId: 'a2',
+      reason: 'time_budget_exceeded',
+      action: 'wake_parent',
+    })
+    expect(bridge.app.getState().urgency?.kind).toBe('critical_stall')
+
+    // Transition a1 to completed via branch_completed -> clears a1 stall cleanly
+    store.transitionAgentStatus('a1', 'completed')
+    emit({
+      type: 'branch_completed',
+      runId: created.run.id,
+      timestamp: '2026-12-31T08:00:02.000Z',
+      callerAgentId: 'a0',
+      parentAgentId: 'a0',
+      targetAgentId: 'a1',
+      completedAgentIds: ['a1'],
+      summary: 'Integrated findings',
+    })
+    const afterA1Complete = bridge.app.getState()
+    const a1Node = afterA1Complete.agents.find((agent) => agent.id === 'a1')
+    expect(a1Node?.status).toBe('completed')
+    expect(a1Node?.isStalled).toBeUndefined()
+    expect(afterA1Complete.urgency?.agentId).toBe('a2')
+
+    // Transition a2 to pruned via agent_status_changed -> clears remaining stall & urgency banner
+    const prunedA2 = store.transitionAgentStatus('a2', 'pruned')
+    emit({
+      type: 'agent_status_changed',
+      runId: created.run.id,
+      timestamp: '2026-12-31T08:00:03.000Z',
+      agent: prunedA2,
+      previousStatus: 'sleeping',
+    })
+    const afterA2Pruned = bridge.app.getState()
+    const a2Node = afterA2Pruned.agents.find((agent) => agent.id === 'a2')
+    expect(a2Node?.status).toBe('pruned')
+    expect(a2Node?.isStalled).toBeUndefined()
+    expect(afterA2Pruned.urgency).toBeNull()
+
+    // Late watchdog_stall_detected for already-completed a1 is ignored
+    emit({
+      type: 'watchdog_stall_detected',
+      runId: created.run.id,
+      timestamp: '2026-12-31T08:00:04.000Z',
+      agentId: 'a1',
+      reason: 'time_budget_exceeded',
+      action: 'wake_parent',
+    })
+    expect(bridge.app.getState().urgency).toBeNull()
+    expect(
+      bridge.app.getState().agents.find((agent) => agent.id === 'a1')?.isStalled,
+    ).toBeUndefined()
+
+    bridge.stop(false)
+  })
 })

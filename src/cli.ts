@@ -1,5 +1,6 @@
 import { realpathSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
+import { ProcessTerminal } from '@earendil-works/pi-tui'
 import packageJson from '../package.json' with { type: 'json' }
 import { executeLauncherCommand, type ExecuteLauncherOptions } from '@/cli/launcher'
 import {
@@ -15,7 +16,12 @@ import {
   type ParsedRunCommand,
   type ParsedStatusCommand,
 } from '@/cli/parser'
-import { executeFollowUpCommand, executeResumeCommand, executeRunCommand } from '@/cli/runner'
+import {
+  executeFollowUpCommand,
+  executeResumeCommand,
+  executeRunCommand,
+  type ExecuteCliRunResult,
+} from '@/cli/runner'
 import { handleInspectCommand, handleStatusCommand } from '@/cli/status-inspect'
 import {
   ConfigError,
@@ -121,11 +127,51 @@ export async function runCli(
     throw error
   }
 
+  const isInteractive =
+    options.isInteractiveTty ??
+    (options.terminal !== undefined ? true : process.stdin.isTTY && process.stdout.isTTY)
+
+  const runWithOptionalLauncherReturn = async (
+    cmd: ParsedRunCommand | ParsedResumeCommand | ParsedFollowUpCommand,
+    cfg: ResolvedRunConfig,
+    execute: (runOptions: RunCliOptions) => Promise<ExecuteCliRunResult>,
+  ): Promise<CliResult> => {
+    const canReturn =
+      options.canReturnToLauncher ??
+      (isInteractive && !cfg.headless && !cmd.json && cmd.format === undefined)
+    const sharedTerminal = options.terminal ?? (canReturn ? new ProcessTerminal() : undefined)
+    const result = await execute({
+      ...options,
+      ...(sharedTerminal !== undefined ? { terminal: sharedTerminal } : {}),
+      ...(canReturn ? { canReturnToLauncher: true } : {}),
+    })
+    if (result.navigationAction === 'launcher') {
+      const nextThemeMode = result.themePreference ?? options.themeOptions?.mode
+      const nextDetectedAppearance =
+        result.detectedThemeAppearance ?? options.initialDetectedAppearance
+      return executeLauncherCommand({
+        ...options,
+        ...(sharedTerminal !== undefined ? { terminal: sharedTerminal } : {}),
+        isInteractiveTty: true,
+        initialTab: 'new-run',
+        ...(nextThemeMode !== undefined
+          ? {
+              themeOptions: {
+                ...options.themeOptions,
+                mode: nextThemeMode,
+              },
+            }
+          : {}),
+        ...(nextDetectedAppearance !== undefined
+          ? { initialDetectedAppearance: nextDetectedAppearance }
+          : {}),
+      })
+    }
+    return result
+  }
+
   switch (parsed.kind) {
     case 'help': {
-      const isInteractive =
-        options.isInteractiveTty ??
-        (options.terminal !== undefined ? true : process.stdin.isTTY && process.stdout.isTTY)
       if ((isBareCliInvocation(argv) || parsed.launcherTheme !== undefined) && isInteractive) {
         const launcherOptions: RunCliOptions =
           parsed.launcherTheme !== undefined
@@ -166,7 +212,10 @@ export async function runCli(
         parsed,
         options,
         options.handlers?.run,
-        (cmd, cfg) => executeRunCommand(cmd, cfg, options),
+        (cmd, cfg) =>
+          runWithOptionalLauncherReturn(cmd, cfg, (runOpts) =>
+            executeRunCommand(cmd, cfg, runOpts),
+          ),
         false,
       )
 
@@ -175,7 +224,10 @@ export async function runCli(
         parsed,
         options,
         options.handlers?.resume,
-        (cmd, cfg) => executeResumeCommand(cmd, cfg, options),
+        (cmd, cfg) =>
+          runWithOptionalLauncherReturn(cmd, cfg, (runOpts) =>
+            executeResumeCommand(cmd, cfg, runOpts),
+          ),
         true,
       )
 
@@ -184,7 +236,10 @@ export async function runCli(
         parsed,
         options,
         options.handlers?.followUp,
-        (cmd, cfg) => executeFollowUpCommand(cmd, cfg, options),
+        (cmd, cfg) =>
+          runWithOptionalLauncherReturn(cmd, cfg, (runOpts) =>
+            executeFollowUpCommand(cmd, cfg, runOpts),
+          ),
         true,
       )
 

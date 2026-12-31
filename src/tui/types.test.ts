@@ -7,10 +7,12 @@ import {
   canExpandAgent,
   canOpenGate,
   canPruneAgent,
+  canReturnToLauncher,
   canSteerRun,
   type ExposureState,
   formatCompletionBanner,
   isCapsReached,
+  isTerminalAgentStatus,
   resolveHatchState,
   resolveViewportBreakpoint,
 } from './types'
@@ -70,6 +72,14 @@ describe('types helpers', () => {
     expect(resolveHatchState({ ...base, status: 'cancelled' })).toBe('conflict')
     expect(resolveHatchState({ ...base, status: 'running', isStalled: true })).toBe('conflict')
     expect(resolveHatchState({ ...base, status: 'sleeping', isStalled: true })).toBe('sleeping')
+
+    expect(isTerminalAgentStatus('queued')).toBe(false)
+    expect(isTerminalAgentStatus('running')).toBe(false)
+    expect(isTerminalAgentStatus('sleeping')).toBe(false)
+    expect(isTerminalAgentStatus('completed')).toBe(true)
+    expect(isTerminalAgentStatus('pruned')).toBe(true)
+    expect(isTerminalAgentStatus('failed')).toBe(true)
+    expect(isTerminalAgentStatus('cancelled')).toBe(true)
   })
 
   it('builds recursive lineage tree prefixes and descendant counts', () => {
@@ -299,7 +309,15 @@ describe('types helpers', () => {
       expect(canExpandAgent(readOnlyState, leadingAgent)).toBe(false)
       expect(canOpenGate(readOnlyState)).toBe(false)
       expect(canAcceptBest(readOnlyState)).toBe(false)
+      expect(canReturnToLauncher({ ...readOnlyState, canReturnToLauncher: true })).toBe(false)
     }
+
+    expect(canReturnToLauncher(makeBaseState())).toBe(false)
+    expect(canReturnToLauncher(makeBaseState({ canReturnToLauncher: false }))).toBe(false)
+    expect(canReturnToLauncher(makeBaseState({ canReturnToLauncher: true }))).toBe(true)
+    expect(
+      canReturnToLauncher(makeBaseState({ status: 'completed', canReturnToLauncher: true })),
+    ).toBe(true)
   })
 
   it('formats completion banners for completed, paused, failed, and cancelled runs', () => {

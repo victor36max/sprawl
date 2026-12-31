@@ -9,7 +9,12 @@ import {
   visibleWidth,
 } from '@earendil-works/pi-tui'
 import type { ExposureTheme } from './theme'
-import { buildTreeRows, type ExposureState, type FlattenedTreeRow } from './types'
+import {
+  buildTreeRows,
+  type ExposureState,
+  type FlattenedTreeRow,
+  isTerminalAgentStatus,
+} from './types'
 
 export interface LineageTreeCallbacks {
   readonly onSelectAgent: (agentId: string) => void
@@ -93,11 +98,15 @@ export class LineageTreeRowsComponent implements Component {
     this.cachedLines = undefined
   }
 
+  private isEffectivelyStalled(agent: FlattenedTreeRow['agent']): boolean {
+    return agent.isStalled === true && !isTerminalAgentStatus(agent.status)
+  }
+
   private formatRightGutter(row: FlattenedTreeRow, compact: boolean): string {
     const { agent } = row
     const { theme } = this
 
-    if (agent.isStalled) {
+    if (this.isEffectivelyStalled(agent)) {
       const spawnText =
         agent.stallSpawnCount !== undefined
           ? compact
@@ -151,7 +160,7 @@ export class LineageTreeRowsComponent implements Component {
     const styledPrefix = prefix.length > 0 ? theme.style(prefix, 'Z6') : ''
     const hatch = theme.hatch(
       hatchState,
-      isSelected && (hatchState === 'leading' || agent.isStalled),
+      isSelected && (hatchState === 'leading' || this.isEffectivelyStalled(agent)),
     )
     const rightGutter = this.formatRightGutter(row, compact)
     const paddedRight = compact ? rightGutter : `${rightGutter} `
