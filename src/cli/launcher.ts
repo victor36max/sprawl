@@ -11,7 +11,6 @@ import {
 import { discoverRunDirectories } from '@/cli/status-inspect'
 import { buildReadOnlyInspectState, formatRelativeAge } from '@/cli/tui-projection'
 import {
-  ConfigError,
   DEFAULT_RUN_CONFIG,
   loadLauncherConfigDraft,
   loadRunConfig,
@@ -316,14 +315,11 @@ export async function executeLauncherCommand(
       try {
         resolved = buildResolvedConfigFromLaunchAction(action, configDraft, options.detectAvailable)
       } catch (error) {
-        if (error instanceof ConfigError) {
-          return {
-            exitCode: 1,
-            stdout: '',
-            stderr: `${error.message}\n`,
-          }
+        return {
+          exitCode: 1,
+          stdout: '',
+          stderr: `${error instanceof Error ? error.message : String(error)}\n`,
         }
-        throw error
       }
 
       const runResult = await executeRunCommand(
@@ -367,14 +363,11 @@ export async function executeLauncherCommand(
         cli: { headless: false, theme: sessionThemeMode },
       })
     } catch (error) {
-      if (error instanceof ConfigError) {
-        return {
-          exitCode: 1,
-          stdout: '',
-          stderr: `${error.message}\n`,
-        }
+      return {
+        exitCode: 1,
+        stdout: '',
+        stderr: `${error instanceof Error ? error.message : String(error)}\n`,
       }
-      throw error
     }
 
     if (action.kind === 'follow-up') {

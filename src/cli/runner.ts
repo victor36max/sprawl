@@ -43,6 +43,7 @@ import {
   WorkspaceError,
   type RepoPromotionStrategy,
   type WorkspaceDetection,
+  type WorkspaceManager,
 } from '@/workspace/index'
 
 export interface CliRuntimeIo {
@@ -240,6 +241,15 @@ async function resolveDetectionForResume(existingRun: RunRecord): Promise<Worksp
   return detected
 }
 
+function buildTuiReturnMeta(bridge: TuiOrchestratorBridge, navigationAction: TuiNavigationAction) {
+  const detectedThemeAppearance = bridge.app.getDetectedThemeAppearance()
+  return {
+    navigationAction,
+    themePreference: bridge.app.getThemePreference(),
+    ...(detectedThemeAppearance !== undefined ? { detectedThemeAppearance } : {}),
+  }
+}
+
 function formatRuntimeError(error: unknown): string {
   if (
     error instanceof ConfigError ||
@@ -277,40 +287,6 @@ async function runOrchestratorWithUi(params: {
     options,
   } = params
   const useHeadless = shouldUseHeadless(command, config, options)
-  const drivers = options.drivers ?? createDriverRegistry()
-  const ctlBinDir = options.ctlBinDir ?? ensureCtlShim(runDirPath)
-
-  const workspaceManager = createWorkspaceManager({
-    runId,
-    detection,
-    runDir: runDirPath,
-  })
-
-  const resolvedOutputDir =
-    config.output !== undefined ? resolve(options.cwd ?? process.cwd(), config.output) : undefined
-
-  const orchestrator = createSwarmOrchestrator({
-    store,
-    workspaceManager,
-    drivers,
-    config,
-    runId,
-    resume,
-    ...(prompt !== undefined ? { prompt } : {}),
-    ctlBinDir,
-    ...(resolvedOutputDir !== undefined ? { outputDir: resolvedOutputDir } : {}),
-    ...(options.promotionStrategy !== undefined
-      ? { promotionStrategy: options.promotionStrategy }
-      : {}),
-    ...(options.env !== undefined ? { env: options.env } : {}),
-    ...(options.watchdog !== undefined ? { watchdog: options.watchdog } : {}),
-    ...(options.stopGraceMs !== undefined ? { stopGraceMs: options.stopGraceMs } : {}),
-    ...(options.synthesizeChildren !== undefined
-      ? { synthesizeChildren: options.synthesizeChildren }
-      : {}),
-  })
-
-  options.onOrchestratorCreated?.(orchestrator)
 
   let bufferedStdout = ''
   let bufferedStderr = ''
@@ -332,6 +308,68 @@ async function runOrchestratorWithUi(params: {
       bufferedStderr += text
     }
   }
+
+  let workspaceManager: WorkspaceManager
+  let orchestrator: SwarmOrchestrator
+  try {
+    const drivers = options.drivers ?? createDriverRegistry()
+    const ctlBinDir = options.ctlBinDir ?? ensureCtlShim(runDirPath)
+
+    workspaceManager = createWorkspaceManager({
+      runId,
+      detection,
+      runDir: runDirPath,
+    })
+
+    const resolvedOutputDir =
+      config.output !== undefined ? resolve(options.cwd ?? process.cwd(), config.output) : undefined
+
+    orchestrator = createSwarmOrchestrator({
+      store,
+      workspaceManager,
+      drivers,
+      config,
+      runId,
+      resume,
+      ...(prompt !== undefined ? { prompt } : {}),
+      ctlBinDir,
+      ...(resolvedOutputDir !== undefined ? { outputDir: resolvedOutputDir } : {}),
+      ...(options.promotionStrategy !== undefined
+        ? { promotionStrategy: options.promotionStrategy }
+        : {}),
+      ...(options.env !== undefined ? { env: options.env } : {}),
+      ...(options.watchdog !== undefined ? { watchdog: options.watchdog } : {}),
+      ...(options.stopGraceMs !== undefined ? { stopGraceMs: options.stopGraceMs } : {}),
+      ...(options.synthesizeChildren !== undefined
+        ? { synthesizeChildren: options.synthesizeChildren }
+        : {}),
+    })
+  } catch (error) {
+    if (useHeadless) {
+      const bridge = new HeadlessOrchestratorBridge({
+        format: mapCliFormatToHeadlessFormat(command.format),
+        stdout: { write: writeStdout },
+        signalTarget: options.signalTarget ?? process,
+      })
+      const exitCode = bridge.emitFatalError(runId, error)
+      writeStderr(formatRuntimeError(error))
+      return {
+        exitCode,
+        stdout: bufferedStdout,
+        stderr: bufferedStderr,
+        runId,
+      }
+    }
+    writeStderr(formatRuntimeError(error))
+    return {
+      exitCode: 1,
+      stdout: bufferedStdout,
+      stderr: bufferedStderr,
+      runId,
+    }
+  }
+
+  options.onOrchestratorCreated?.(orchestrator)
 
   for (const warning of detection.warnings) {
     if (useHeadless) {
@@ -385,37 +423,30 @@ async function runOrchestratorWithUi(params: {
           mode: config.theme,
         }
 
-  const tuiBridge = new TuiOrchestratorBridge({
-    store,
-    orchestrator,
-    initialRunId: runId,
-    config,
-    ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
-    ...(options.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
-    ...(options.terminal !== undefined ? { terminal: options.terminal } : {}),
-    ...(options.canReturnToLauncher === true ? { canReturnToLauncher: true } : {}),
-    themeOptions: tuiThemeOptions,
-    ...(options.initialDetectedAppearance !== undefined
-      ? { initialDetectedAppearance: options.initialDetectedAppearance }
-      : {}),
-    writeOutput: (text) => {
-      writeStdout(text)
-    },
-    logDirectory: workspaceManager.directories.logsDir,
-  })
-  options.onTuiCreated?.(tuiBridge)
-  tuiBridge.start()
-
-  const buildTuiReturnMeta = (navigationAction: TuiNavigationAction) => {
-    const detectedThemeAppearance = tuiBridge.app.getDetectedThemeAppearance()
-    return {
-      navigationAction,
-      themePreference: tuiBridge.app.getThemePreference(),
-      ...(detectedThemeAppearance !== undefined ? { detectedThemeAppearance } : {}),
-    }
-  }
+  let tuiBridge: TuiOrchestratorBridge | null = null
 
   try {
+    tuiBridge = new TuiOrchestratorBridge({
+      store,
+      orchestrator,
+      initialRunId: runId,
+      config,
+      ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
+      ...(options.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
+      ...(options.terminal !== undefined ? { terminal: options.terminal } : {}),
+      ...(options.canReturnToLauncher === true ? { canReturnToLauncher: true } : {}),
+      themeOptions: tuiThemeOptions,
+      ...(options.initialDetectedAppearance !== undefined
+        ? { initialDetectedAppearance: options.initialDetectedAppearance }
+        : {}),
+      writeOutput: (text) => {
+        writeStdout(text)
+      },
+      logDirectory: workspaceManager.directories.logsDir,
+    })
+    options.onTuiCreated?.(tuiBridge)
+    tuiBridge.start()
+
     let result =
       followUp !== undefined
         ? await orchestrator.followUp(
@@ -433,7 +464,7 @@ async function runOrchestratorWithUi(params: {
           stderr: bufferedStderr,
           runId: result.run.id,
           orchestratorResult: result,
-          ...buildTuiReturnMeta('launcher'),
+          ...buildTuiReturnMeta(tuiBridge, 'launcher'),
         }
       }
 
@@ -445,7 +476,7 @@ async function runOrchestratorWithUi(params: {
           stderr: bufferedStderr,
           runId: result.run.id,
           orchestratorResult: result,
-          ...buildTuiReturnMeta('quit'),
+          ...buildTuiReturnMeta(tuiBridge, 'quit'),
         }
       }
 
@@ -459,7 +490,7 @@ async function runOrchestratorWithUi(params: {
           stderr: bufferedStderr,
           runId: result.run.id,
           orchestratorResult: result,
-          ...buildTuiReturnMeta('launcher'),
+          ...buildTuiReturnMeta(tuiBridge, 'launcher'),
         }
       }
       if (nextAction.kind === 'quit') {
@@ -470,7 +501,7 @@ async function runOrchestratorWithUi(params: {
           stderr: bufferedStderr,
           runId: result.run.id,
           orchestratorResult: result,
-          ...buildTuiReturnMeta('quit'),
+          ...buildTuiReturnMeta(tuiBridge, 'quit'),
         }
       }
 
@@ -478,7 +509,7 @@ async function runOrchestratorWithUi(params: {
       result = await orchestrator.followUp(nextAction.message)
     }
   } catch (error) {
-    tuiBridge.stop(false)
+    tuiBridge?.stop(false)
     writeStderr(formatRuntimeError(error))
     return {
       exitCode: 1,
@@ -487,7 +518,7 @@ async function runOrchestratorWithUi(params: {
       runId,
     }
   } finally {
-    tuiBridge.detach()
+    tuiBridge?.detach()
   }
 }
 
@@ -509,12 +540,22 @@ export async function executeRunCommand(
   }
 
   const runId = (options.runIdFactory ?? generateRunId)()
-  const runDir = resolveRunDirectory(runId, {
-    cwd: detection.rootPath,
-    ...(options.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
-  })
-
-  const store = SprawlStore.openForRunDir(runDir)
+  let runDir
+  let store: SprawlStore
+  try {
+    runDir = resolveRunDirectory(runId, {
+      cwd: detection.rootPath,
+      ...(options.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
+    })
+    store = SprawlStore.openForRunDir(runDir)
+  } catch (error) {
+    return {
+      exitCode: 1,
+      stdout: '',
+      stderr: formatRuntimeError(error),
+      runId,
+    }
+  }
   try {
     return await runOrchestratorWithUi({
       runId,
@@ -563,7 +604,17 @@ async function executePersistedRunCommand(params: {
     }
   }
 
-  const store = SprawlStore.openForRunDir(runDir)
+  let store: SprawlStore
+  try {
+    store = SprawlStore.openForRunDir(runDir)
+  } catch (error) {
+    return {
+      exitCode: 1,
+      stdout: '',
+      stderr: formatRuntimeError(error),
+      runId,
+    }
+  }
   try {
     const existingRun = store.getRun(runId)
     if (existingRun === null) {

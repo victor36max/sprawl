@@ -1338,4 +1338,40 @@ describe('cli/launcher', () => {
     })
     expect(freshReloadOtherProject.theme).toBe('light')
   })
+
+  it('surfaces post-Enter fatal launch errors cleanly on stderr instead of crashing silently', async () => {
+    const root = makeTempDir('sprawl-launcher-fatal-')
+    const projectDir = join(root, 'project')
+    const homeDir = join(root, 'home')
+    mkdirSync(projectDir, { recursive: true })
+    mkdirSync(homeDir, { recursive: true })
+
+    // Block both project and home `.sprawl/runs` with regular files so SprawlStore.openForRunDir
+    // fails right after pressing Enter (even after auto-saving project `.sprawl/config.json`).
+    mkdirSync(join(projectDir, '.sprawl'), { recursive: true })
+    writeFileSync(join(projectDir, '.sprawl', 'runs'), 'blocking file\n', 'utf8')
+    mkdirSync(join(homeDir, '.sprawl'), { recursive: true })
+    writeFileSync(join(homeDir, '.sprawl', 'runs'), 'blocking file\n', 'utf8')
+
+    const term = new VirtualTerminal({ columns: 110, rows: 34 })
+    const res = await executeLauncherCommand({
+      cwd: projectDir,
+      homeDir,
+      terminal: term,
+      detectAvailable: () => ['agy'],
+      discoverModels: async () => [],
+      runIdFactory: () => 'run-fatal-launch-1',
+      onLauncherCreated: () => {
+        queueMicrotask(() => {
+          for (const ch of 'Trigger post-Enter launch error') {
+            term.sendInput(ch)
+          }
+          term.sendInput('\r')
+        })
+      },
+    })
+
+    expect(res.exitCode).toBe(1)
+    expect(res.stderr.trim().length).toBeGreaterThan(0)
+  })
 })

@@ -1,8 +1,15 @@
 import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { canonicalizePath, isPathWithin, pathExists } from '@/workspace/paths'
+import {
+  areSamePath,
+  canonicalizePath,
+  isPathWithin,
+  normalizePathKey,
+  pathExists,
+  stripWindowsExtendedPrefix,
+} from '@/workspace/paths'
 
 const tempDirs: string[] = []
 
@@ -63,5 +70,43 @@ describe('workspace path helpers', () => {
     expect(await canonicalizePath(join(aliasLink, 'nested', 'missing.txt'))).toBe(
       join(canonicalTarget, 'nested', 'missing.txt'),
     )
+
+    // Gracefully falls back to resolved path when realpath fails on Windows virtual/UNC mounts.
+    const fallback = await canonicalizePath(join(base, 'virtual'), async () => {
+      throw Object.assign(new Error('EPERM'), { code: 'EPERM' })
+    })
+    expect(fallback).toBe(resolve(join(base, 'virtual')))
+  })
+
+  it('handles Windows drive-letter casing, mixed slashes, UNC paths, and extended-length prefixes', () => {
+    expect(stripWindowsExtendedPrefix('\\\\?\\C:\\Users\\Alice')).toBe('C:\\Users\\Alice')
+    expect(stripWindowsExtendedPrefix('\\\\?\\UNC\\server\\share\\proj')).toBe(
+      '\\\\server\\share\\proj',
+    )
+    expect(stripWindowsExtendedPrefix('/plain/posix/path')).toBe('/plain/posix/path')
+
+    expect(isPathWithin('c:\\Users\\Alice', 'C:\\Users\\alice\\.sprawl\\runs\\r1', 'win32')).toBe(
+      true,
+    )
+    expect(isPathWithin('C:/Users/Alice', 'c:\\users\\alice\\sub\\file.txt', 'win32')).toBe(true)
+    expect(
+      isPathWithin('\\\\?\\C:\\Users\\Alice', 'C:\\Users\\Alice\\sub\\file.txt', 'win32'),
+    ).toBe(true)
+    expect(isPathWithin('\\\\server\\share\\root', '\\\\SERVER\\SHARE\\root\\sub', 'win32')).toBe(
+      true,
+    )
+    expect(isPathWithin('C:\\Users\\Alice', 'D:\\Users\\Alice\\file.txt', 'win32')).toBe(false)
+    expect(isPathWithin('C:\\Users\\Alice', 'C:\\Users\\Alice-other\\file.txt', 'win32')).toBe(
+      false,
+    )
+    expect(isPathWithin('C:\\Users\\Alice', 'C:\\Users\\Alice\\..\\Bob', 'win32')).toBe(false)
+    expect(isPathWithin('\\\\server\\share\\root', '\\\\other\\share\\root\\sub', 'win32')).toBe(
+      false,
+    )
+
+    expect(areSamePath('c:\\Users\\Alice\\', 'C:\\users\\alice', 'win32')).toBe(true)
+    expect(areSamePath('\\\\?\\C:\\Users\\Alice', 'c:/users/alice', 'win32')).toBe(true)
+    expect(areSamePath('/Users/Alice', '/users/alice', 'linux')).toBe(false)
+    expect(normalizePathKey('C:/Users/Alice', 'win32')).toBe('c:\\users\\alice')
   })
 })

@@ -16,6 +16,12 @@ const TEST_GIT_IDENTITY = {
   GIT_COMMITTER_EMAIL: 'test@sprawl.local',
 } as const
 
+function makeErrnoError(code: string, msg: string): NodeJS.ErrnoException {
+  const err: NodeJS.ErrnoException = new Error(msg)
+  err.code = code
+  return err
+}
+
 async function makeTempDir(prefix: string): Promise<string> {
   const dir = await mkdtemp(join(tmpdir(), prefix))
   tempDirs.push(dir)
@@ -690,5 +696,159 @@ describe('WorkspaceManager — non-repo mode stateful lifecycle', () => {
     expect(await readFile(join(sandboxWs.path, 'app.ts'), 'utf8')).toContain('version = 1')
     await expect(lstat(join(sandboxWs.path, '.git'))).rejects.toThrow()
     await sandboxMgr.cleanupRunWorkspaces()
+  })
+
+  it('uses junction on win32, degrades gracefully with warning on symlink EPERM, and protects sharedDir during sandbox cleanup', async () => {
+    const projectDir = await makeTempDir('sprawl-mgr-win-junction-')
+    await writeFile(join(projectDir, 'notes.md'), 'hello windows\n', 'utf8')
+    const detection = await detectWorkspace(projectDir)
+    const runDir = join(projectDir, '.sprawl', 'runs', 'run-win-junction')
+
+    // 1. win32 passes 'junction' (never 'dir') to symlink when linking .sprawl-shared.
+    const symlinkTypes: Array<string | null | undefined> = []
+    const junctionMgr = createWorkspaceManager({
+      runId: 'run-win-junction',
+      detection,
+      runDir,
+      platform: 'win32',
+      fsOps: {
+        symlink: async (target, linkPath, type) => {
+          symlinkTypes.push(type)
+          // Create a real POSIX dir symlink on macOS/Linux so downstream read/cleanup tests also run live.
+          await symlink(target, linkPath, 'dir')
+        },
+      },
+    })
+
+    const a0 = await junctionMgr.createRootWorkspace('a0')
+    expect(symlinkTypes).toEqual(['junction'])
+    expect(junctionMgr.warnings).toEqual([])
+    await writeFile(
+      join(a0.agentSharedDir, 'shared-artifact.txt'),
+      'must survive cleanup\n',
+      'utf8',
+    )
+    expect(
+      await readFile(join(a0.path, SHARED_SYMLINK_NAME, 'a0', 'shared-artifact.txt'), 'utf8'),
+    ).toBe('must survive cleanup\n')
+
+    // Child sandbox also uses 'junction' and does not recurse into parent's .sprawl-shared.
+    const [child] = await junctionMgr.createChildWorkspaces('a0', ['a0.1'])
+    expect(symlinkTypes).toEqual(['junction', 'junction'])
+    expect(child?.path).toBeDefined()
+
+    // Cleanup removes sandboxes without deleting any files inside sharedDir.
+    await junctionMgr.cleanupRunWorkspaces()
+    expect(
+      await readFile(join(junctionMgr.directories.sharedDir, 'a0', 'shared-artifact.txt'), 'utf8'),
+    ).toBe('must survive cleanup\n')
+
+    // 2. EPERM / EACCES / ENOTSUP / EXDEV fallback records a warning and does NOT crash launch.
+    const epermRunDir = join(projectDir, '.sprawl', 'runs', 'run-win-eperm')
+    const epermMgr = createWorkspaceManager({
+      runId: 'run-win-eperm',
+      detection,
+      runDir: epermRunDir,
+      platform: 'win32',
+      fsOps: {
+        symlink: async () => {
+          const err: NodeJS.ErrnoException = new Error('EPERM: operation not permitted, symlink')
+          err.code = 'EPERM'
+          throw err
+        },
+      },
+    })
+
+    const fallbackRoot = await epermMgr.createRootWorkspace('a0')
+    expect(fallbackRoot.env['SPRAWL_SHARED_DIR']).toBe(epermMgr.directories.sharedDir)
+    expect(fallbackRoot.env['SPRAWL_AGENT_SHARED_DIR']).toBe(
+      join(epermMgr.directories.sharedDir, 'a0'),
+    )
+    expect(await readFile(join(fallbackRoot.path, 'notes.md'), 'utf8')).toBe('hello windows\n')
+    await expect(lstat(join(fallbackRoot.path, SHARED_SYMLINK_NAME))).rejects.toThrow()
+    expect(
+      epermMgr.warnings.some((w) => w.includes('EPERM') && w.includes('SPRAWL_SHARED_DIR')),
+    ).toBe(true)
+
+    // Child creation & reconnect also succeed cleanly with EPERM fallback without duplicate warnings.
+    const [fallbackChild] = await epermMgr.createChildWorkspaces('a0', ['a0.1'])
+    expect(fallbackChild?.agentId).toBe('a0.1')
+    const reconnected = await epermMgr.reconnectAgentWorkspace('a0')
+    expect(reconnected.path).toBe(fallbackRoot.path)
+    expect(epermMgr.warnings.filter((w) => w.includes('EPERM'))).toHaveLength(1)
+
+    await epermMgr.cleanupRunWorkspaces()
+  })
+
+  it('skips unreadable/locked directories, locked files, and protected NTFS junctions while seeding sandboxes', async () => {
+    const userHomeDir = await makeTempDir('sprawl-mgr-win-home-')
+    await writeFile(join(userHomeDir, 'readme.md'), 'visible project file\n', 'utf8')
+    await writeFile(join(userHomeDir, 'NTUSER.DAT'), 'locked registry hive\n', 'utf8')
+    await mkdir(join(userHomeDir, 'Application Data'), { recursive: true })
+    await mkdir(join(userHomeDir, 'My Documents'), { recursive: true })
+    await writeFile(join(userHomeDir, 'My Documents', 'secret.txt'), 'junction target\n', 'utf8')
+    await mkdir(join(userHomeDir, 'sub'), { recursive: true })
+    await writeFile(join(userHomeDir, 'sub', 'ok.txt'), 'nested ok\n', 'utf8')
+
+    const detection = await detectWorkspace(userHomeDir)
+    const canonicalHome = detection.rootPath
+    const runDir = join(canonicalHome, '.sprawl', 'runs', 'run-win-seed')
+
+    const { copyFile, lstat: realLstat, readdir } = await import('node:fs/promises')
+    const manager = createWorkspaceManager({
+      runId: 'run-win-seed',
+      detection,
+      runDir,
+      platform: 'win32',
+      fsOps: {
+        readdir: async (dirPath, opts) => {
+          if (dirPath === join(canonicalHome, 'Application Data')) {
+            throw makeErrnoError('EACCES', 'EACCES: Application Data')
+          }
+          return readdir(dirPath, opts)
+        },
+        lstat: async (targetPath) => {
+          if (targetPath === join(canonicalHome, 'My Documents')) {
+            return {
+              size: 0,
+              isDirectory: () => false,
+              isFile: () => false,
+              isSymbolicLink: () => true,
+            }
+          }
+          return realLstat(targetPath)
+        },
+        copyFile: async (src, dest) => {
+          if (src === join(canonicalHome, 'NTUSER.DAT')) {
+            throw makeErrnoError('EBUSY', 'EBUSY: resource busy or locked')
+          }
+          await copyFile(src, dest)
+        },
+        realpath: async () => {
+          throw makeErrnoError('EPERM', 'EPERM: virtual drive realpath blocked')
+        },
+        symlink: async () => {
+          throw makeErrnoError('EPERM', 'EPERM: symlink blocked')
+        },
+      },
+    })
+
+    const ws = await manager.createRootWorkspace('a0')
+    expect(await readFile(join(ws.path, 'readme.md'), 'utf8')).toBe('visible project file\n')
+    expect(await readFile(join(ws.path, 'sub', 'ok.txt'), 'utf8')).toBe('nested ok\n')
+    await expect(lstat(join(ws.path, 'NTUSER.DAT'))).rejects.toThrow()
+    await expect(lstat(join(ws.path, 'My Documents'))).rejects.toThrow()
+    await expect(lstat(join(ws.path, 'Application Data'))).rejects.toThrow()
+
+    expect(
+      manager.warnings.some(
+        (w) =>
+          w.includes('Skipped 2 unreadable or locked entries') &&
+          w.includes('Application Data') &&
+          w.includes('NTUSER.DAT'),
+      ),
+    ).toBe(true)
+
+    await manager.cleanupRunWorkspaces()
   })
 })

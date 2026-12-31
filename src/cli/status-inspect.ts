@@ -15,7 +15,12 @@ import {
   type RunDirectory,
   type RunRecord,
 } from '@/store/index'
-import { renderAgentTree, REPORT_FILENAME, type ReportAgentNode } from '@/workspace/index'
+import {
+  normalizePathKey,
+  renderAgentTree,
+  REPORT_FILENAME,
+  type ReportAgentNode,
+} from '@/workspace/index'
 
 export interface StatusInspectOptions {
   readonly cwd?: string
@@ -65,10 +70,11 @@ export function discoverRunDirectories(options: StatusInspectOptions = {}): RunD
 
   const addDirs = (dirs: readonly RunDirectory[]): void => {
     for (const dir of dirs) {
-      if (seen.has(dir.runDir) || !dir.hasStateDb()) {
+      const key = normalizePathKey(dir.runDir)
+      if (seen.has(key) || !dir.hasStateDb()) {
         continue
       }
-      seen.add(dir.runDir)
+      seen.add(key)
       result.push(dir)
     }
   }

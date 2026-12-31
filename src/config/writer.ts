@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto'
-import { existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import {
@@ -19,6 +19,75 @@ import {
   type HarnessProfileInput,
   type ThemeMode,
 } from '@/config/schema'
+import { areSamePath } from '@/workspace/paths'
+
+const RETRYABLE_RENAME_ERROR_CODES = new Set(['EPERM', 'EBUSY', 'EACCES'])
+const DEFAULT_RENAME_RETRY_DELAYS_MS = [10, 25, 50, 100] as const
+
+export interface ReplaceFileSyncOptions {
+  readonly platform?: NodeJS.Platform
+  readonly renameFn?: (oldPath: string, newPath: string) => void
+  readonly retryDelaysMs?: readonly number[]
+  readonly sleepFn?: (ms: number) => void
+}
+
+function sleepSync(delayMs: number): void {
+  if (delayMs <= 0) {
+    return
+  }
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delayMs)
+  } catch {
+    const deadline = Date.now() + delayMs
+    while (Date.now() < deadline) {
+      // Fallback wait when SharedArrayBuffer is unavailable.
+    }
+  }
+}
+
+/**
+ * Atomically replaces `targetPath` with `tempPath` via `renameSync`, retrying brief
+ * transient `EPERM`/`EBUSY`/`EACCES` locks on Windows (e.g. Defender/Search Indexer
+ * scanning freshly written config files right as the Launcher launches a run).
+ */
+export function replaceFileWithRetrySync(
+  tempPath: string,
+  targetPath: string,
+  options: ReplaceFileSyncOptions = {},
+): void {
+  const platform = options.platform ?? process.platform
+  const renameFn = options.renameFn ?? renameSync
+  const retryDelays = options.retryDelaysMs ?? DEFAULT_RENAME_RETRY_DELAYS_MS
+  const sleepFn = options.sleepFn ?? sleepSync
+  const maxAttempts = platform === 'win32' ? retryDelays.length + 1 : 1
+
+  let attempt = 0
+  for (;;) {
+    try {
+      renameFn(tempPath, targetPath)
+      return
+    } catch (error) {
+      const code =
+        typeof error === 'object' && error !== null && 'code' in error
+          ? String((error as { readonly code?: unknown }).code)
+          : undefined
+      attempt += 1
+      if (attempt >= maxAttempts || code === undefined || !RETRYABLE_RENAME_ERROR_CODES.has(code)) {
+        throw error
+      }
+      try {
+        if (statSync(targetPath).isDirectory()) {
+          throw error
+        }
+      } catch (statError) {
+        if (statError === error) {
+          throw error
+        }
+      }
+      sleepFn(retryDelays[attempt - 1] ?? 25)
+    }
+  }
+}
 
 export type ConfigScope = 'project' | 'user'
 
@@ -191,11 +260,11 @@ export function saveSprawlConfig(
 
   try {
     mkdirSync(dir, { recursive: true })
-    if (scope === 'project' && targetPath !== userPath) {
+    if (scope === 'project' && !areSamePath(targetPath, userPath)) {
       ensureProjectSprawlGitignore(dir, resolvedCwd)
     }
     writeFileSync(tempPath, serialized, { encoding: 'utf8', mode: 0o644 })
-    renameSync(tempPath, targetPath)
+    replaceFileWithRetrySync(tempPath, targetPath)
   } catch (error) {
     try {
       rmSync(tempPath, { force: true })
@@ -254,7 +323,7 @@ export function saveGlobalTheme(
   })
   let clearedProjectTheme = false
 
-  if (projectPath !== saved.path && existsSync(projectPath)) {
+  if (!areSamePath(projectPath, saved.path) && existsSync(projectPath)) {
     let existingProject: ConfigFile | undefined
     try {
       existingProject = readConfigFile(projectPath)
@@ -300,7 +369,7 @@ export function loadLauncherConfigDraft(
   const homeDir = resolve(options.homeDir ?? homedir())
   const userPath = join(homeDir, CONFIG_RELATIVE_PATH)
   const projectPath = join(cwd, CONFIG_RELATIVE_PATH)
-  const samePath = userPath === projectPath
+  const samePath = areSamePath(userPath, projectPath)
 
   let userConfig: ConfigFile | undefined
   let projectConfig: ConfigFile | undefined

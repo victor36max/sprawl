@@ -1,4 +1,4 @@
-import { realpath, stat } from 'node:fs/promises'
+import { stat } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import {
   DEFAULT_GIT_TIMEOUT_MS,
@@ -6,6 +6,7 @@ import {
   parsePorcelainStatus,
   runGit,
 } from '@/workspace/git'
+import { canonicalizePath } from '@/workspace/paths'
 import {
   WorkspaceError,
   type NonRepoWorkspaceDetection,
@@ -91,7 +92,7 @@ export async function detectWorkspace(
     )
   }
 
-  const canonicalTarget = await realpath(resolvedTarget)
+  const canonicalTarget = await canonicalizePath(resolvedTarget)
 
   if (requestedMode === 'sandbox') {
     const sandboxDetection: NonRepoWorkspaceDetection = {
@@ -176,7 +177,7 @@ export async function detectWorkspace(
     return nonRepo
   }
 
-  const repoRoot = await realpath(topLevelStdout)
+  const repoRoot = await canonicalizePath(topLevelStdout)
 
   const headResult = await runGit(['rev-parse', '--verify', 'HEAD'], {
     cwd: repoRoot,
