@@ -525,34 +525,38 @@ describe('TopZoneStripComponent & UrgencyBandComponent', () => {
     expect(line).toContain('[INSPECT]')
   })
 
-  it('suppresses critical_stall UrgencyBand when the referenced agent is already completed or pruned', () => {
-    const theme = createExposureTheme({ color: 'truecolor' })
-    for (const status of ['completed', 'pruned'] as const) {
-      const band = new UrgencyBandComponent(
-        makeState({
-          status: 'running',
-          pendingGate: null,
-          agents: [
-            {
-              id: 'a1',
-              parentId: 'a0',
-              depth: 1,
-              hypothesis: 'Finished specialist track',
-              harness: 'pi',
-              status,
-              ageLabel: '03m',
+  it('suppresses critical_stall UrgencyBand when the referenced agent is terminal across widths 60, 90, 140 and NO_COLOR', () => {
+    for (const color of ['truecolor', 'none'] as const) {
+      const theme = createExposureTheme({ color })
+      for (const status of ['completed', 'pruned', 'failed', 'cancelled'] as const) {
+        const band = new UrgencyBandComponent(
+          makeState({
+            status: 'running',
+            pendingGate: null,
+            agents: [
+              {
+                id: 'a1',
+                parentId: 'a0',
+                depth: 1,
+                hypothesis: 'Finished specialist track',
+                harness: 'pi',
+                status,
+                ageLabel: '03m',
+              },
+            ],
+            urgency: {
+              kind: 'critical_stall',
+              agentId: 'a1',
+              summary: 'Stale stall banner',
             },
-          ],
-          urgency: {
-            kind: 'critical_stall',
-            agentId: 'a1',
-            summary: 'Stale stall banner',
-          },
-        }),
-        theme,
-      )
-      expect(band.isActive()).toBe(false)
-      expect(band.render(120)).toEqual([])
+          }),
+          theme,
+        )
+        expect(band.isActive()).toBe(false)
+        for (const width of [60, 90, 140]) {
+          expect(band.render(width)).toEqual([])
+        }
+      }
     }
   })
 })

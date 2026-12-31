@@ -4544,4 +4544,155 @@ describe('SwarmOrchestrator stateful lifecycle tests', () => {
     ).toEqual([])
     expect(harness.getActiveHandleIds()).toEqual([])
   }, 15_000)
+
+  it('reclaims hung self-completed child processes and concurrency slots across both MCP and sprawl-ctl complete_branch under maxConcurrent=1', async () => {
+    const root = makeTempDir('sprawl-hung-self-complete-e2e-')
+    const detection = await detectWorkspace(root)
+    const wm = createWorkspaceManager({ runId: 'orch-hung-self-complete', detection })
+    await wm.init()
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    const { runCtl } = await import('@/cli/ctl-core')
+
+    const watchdogStalls: string[] = []
+    const completedTargets: string[] = []
+    let a0Spawned = false
+    let a0Proposed = false
+
+    const harness = createScriptedDrivers({
+      scripts: (agentId) => {
+        if (agentId.startsWith('critic-')) {
+          return {
+            onStart(ctx) {
+              ctx.queue.push({
+                type: 'text',
+                text: JSON.stringify({
+                  verdict: 'approved',
+                  critique: 'Both hung self-completed tracks were reclaimed and synthesized.',
+                  issues: [],
+                }),
+              })
+              ctx.queue.push({ type: 'turn_complete' })
+              ctx.queue.push({ type: 'exit', exitCode: 0 })
+            },
+          }
+        }
+
+        if (agentId === 'a0') {
+          const maybeSynthesize = async (ctx: FakeAgentContext) => {
+            const a1 = store.getAgent('a1')
+            const a2 = store.getAgent('a2')
+            if (a1?.status === 'completed' && a2?.status === 'completed' && !a0Proposed) {
+              a0Proposed = true
+              await ctx.mcp('propose_solution', {
+                summary: 'Synthesized findings from reclaimed self-completed tracks a1 and a2.',
+              })
+            }
+            ctx.queue.push({ type: 'turn_complete' })
+          }
+          return {
+            async onStart(ctx) {
+              if (!a0Spawned) {
+                a0Spawned = true
+                await ctx.mcp('spawn_children', {
+                  children: [
+                    {
+                      hypothesis: 'Track 1: MCP self-complete then hang',
+                      angle: 'MCP self-completion hang recovery',
+                    },
+                    {
+                      hypothesis: 'Track 2: sprawl-ctl self-complete then hang',
+                      angle: 'CLI fallback self-completion hang recovery',
+                    },
+                  ],
+                })
+                ctx.queue.push({ type: 'turn_complete' })
+                return
+              }
+              await maybeSynthesize(ctx)
+            },
+            async onTurn(ctx) {
+              await maybeSynthesize(ctx)
+            },
+          }
+        }
+
+        if (agentId === 'a1') {
+          return {
+            async onStart(ctx) {
+              await ctx.mcp('post_message', {
+                channel: 'findings',
+                body: 'Track 1 verified measurement before MCP self-complete hang.',
+              })
+              await ctx.mcp('complete_branch', {
+                summary: 'Track 1 complete via MCP',
+              })
+              // Intentionally hang: never emit turn_complete or exit!
+            },
+          }
+        }
+
+        return {
+          async onStart(ctx) {
+            await ctx.mcp('post_message', {
+              channel: 'findings',
+              body: 'Track 2 verified measurement before sprawl-ctl self-complete hang.',
+            })
+            const ctlRes = await runCtl(
+              ['complete-branch', '--summary', 'Track 2 complete via sprawl-ctl', '--json'],
+              {
+                env: {
+                  SPRAWL_RUN_ID: ctx.options.runId,
+                  SPRAWL_AGENT_ID: agentId,
+                  SPRAWL_DB_PATH: store.dbPath,
+                },
+              },
+            )
+            expect(ctlRes.exitCode).toBe(0)
+            // Intentionally hang: never emit turn_complete or exit!
+          },
+        }
+      },
+    })
+
+    const orch = trackOrchestrator(
+      createSwarmOrchestrator({
+        store,
+        workspaceManager: wm,
+        drivers: harness.drivers,
+        config: makeConfig({
+          branchFactor: 2,
+          leadFraming: true,
+          maxDepth: 2,
+          maxAgents: 6,
+          maxConcurrent: 1,
+          headless: true,
+        }),
+        prompt: 'Verify hung self-completed children release the sole concurrency slot',
+        runId: 'orch-hung-self-complete',
+        completedSelfStopGraceMs: 40,
+        watchdog: { intervalMs: 20, defaultIdleMs: 180_000 },
+      }),
+    )
+
+    orch.onEvent((event) => {
+      if (event.type === 'watchdog_stall_detected') {
+        watchdogStalls.push(event.agentId)
+      } else if (event.type === 'branch_completed') {
+        completedTargets.push(event.targetAgentId)
+      }
+    })
+
+    const result = await orch.start()
+
+    expect(result.outcome).toBe('accepted')
+    expect(result.winnerAgent?.id).toBe('a0')
+    expect(a0Proposed).toBe(true)
+    expect(watchdogStalls).toEqual([])
+    expect(completedTargets.toSorted()).toEqual(['a1', 'a2'])
+    expect(store.getAgent('a1')?.status).toBe('completed')
+    expect(store.getAgent('a2')?.status).toBe('completed')
+    expect(harness.getActiveHandleIds()).toEqual([])
+  }, 15_000)
 })

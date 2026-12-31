@@ -1,10 +1,8 @@
 import { appendFile, mkdir } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
-import { getEnvPath, mergeEnvRecords, prependEnvPath } from '@/adapters/path-utils'
 import {
   formatErrorMessage,
   type AgentSessionHandle,
-  type AgentStartOptions,
   type AgentTurnEvent,
   type CliDriver,
   type HarnessKind,
@@ -20,18 +18,18 @@ import {
   normalizeToolResultStreamPayload,
 } from '@/adapters/tool-summary'
 import type { ResolvedRunConfig } from '@/config/loader'
+import { prepareFreshAgentStartOptions } from '@/orchestrator/agent-launch'
 import type { ProfileHealthTracker } from '@/orchestrator/profile-health'
-import { buildWorkerInitialPrompt, buildWorkerSystemPrompt } from '@/orchestrator/prompts'
 import type { MessageRouter } from '@/orchestrator/router'
 import type { ConcurrencySemaphore } from '@/orchestrator/semaphore'
 import {
   DEFAULT_AGENT_STOP_GRACE_MS,
+  DEFAULT_COMPLETED_SELF_STOP_GRACE_MS,
   resolveProfileForAgent,
   type OrchestratorEvent,
 } from '@/orchestrator/types'
 import type { SwarmWatchdog, WatchdogStallDecision } from '@/orchestrator/watchdog'
 import {
-  DEFAULT_CHANNEL_NAMES,
   TERMINAL_AGENT_STATUSES,
   nowIso,
   type AgentRecord,
@@ -82,6 +80,7 @@ export interface AgentRunnerOptions {
   readonly ctlBinDir?: string
   readonly extraEnv?: Readonly<Record<string, string>>
   readonly stopGraceMs?: number
+  readonly completedSelfStopGraceMs?: number
   readonly clock?: Clock
 }
 
@@ -109,12 +108,17 @@ export class AgentRunner {
   private readonly ctlBinDir: string | undefined
   private readonly extraEnv: Readonly<Record<string, string>> | undefined
   private readonly stopGraceMs: number
+  private readonly completedSelfStopGraceMs: number
   private readonly clock: Clock | undefined
 
   private readonly liveSessions = new Map<string, LiveSessionEntry>()
   private readonly startingSessions = new Map<string, StartingSessionEntry>()
   private readonly pendingStarts = new Set<string>()
   private readonly trackedSessions = new Set<LiveSessionEntry>()
+  private readonly completedSessionTimers = new Map<
+    string,
+    { readonly entry: LiveSessionEntry; readonly timer: ReturnType<typeof setTimeout> }
+  >()
   private readonly logWrites = new Map<string, Promise<void>>()
   private readonly consecutiveZeroTokenErrors = new Map<string, number>()
 
@@ -133,6 +137,10 @@ export class AgentRunner {
     this.ctlBinDir = options.ctlBinDir
     this.extraEnv = options.extraEnv
     this.stopGraceMs = options.stopGraceMs ?? DEFAULT_AGENT_STOP_GRACE_MS
+    this.completedSelfStopGraceMs = Math.max(
+      1,
+      options.completedSelfStopGraceMs ?? DEFAULT_COMPLETED_SELF_STOP_GRACE_MS,
+    )
     this.clock = options.clock
   }
 
@@ -213,6 +221,7 @@ export class AgentRunner {
    * and waits for its consumer loop and log flushes to finish.
    */
   async stopAgent(agentId: string, signal: NodeJS.Signals = 'SIGTERM'): Promise<void> {
+    this.clearCompletedSessionTimer(agentId)
     const starting = this.startingSessions.get(agentId)
     if (starting !== undefined) {
       starting.stopRequested = true
@@ -229,6 +238,78 @@ export class AgentRunner {
     this.releaseSessionSlot(entry)
   }
 
+  /**
+   * Arms a bounded grace teardown timer for a live session whose DB status is already
+   * terminal (e.g. a self-completed child whose CLI hangs after `complete_branch` without
+   * emitting `turn_complete`/`exit`), ensuring its process and semaphore slot are reclaimed.
+   */
+  scheduleCompletedSessionTeardown(agentId: string): void {
+    const entry = this.liveSessions.get(agentId)
+    if (entry === undefined || entry.exited || entry.stopRequested) {
+      return
+    }
+    const existing = this.completedSessionTimers.get(agentId)
+    if (existing !== undefined && existing.entry === entry) {
+      return
+    }
+    if (existing !== undefined) {
+      clearTimeout(existing.timer)
+    }
+    const timer = setTimeout(() => {
+      const currentTimer = this.completedSessionTimers.get(agentId)
+      if (currentTimer?.entry !== entry) {
+        return
+      }
+      this.completedSessionTimers.delete(agentId)
+      const currentEntry = this.liveSessions.get(agentId)
+      if (currentEntry !== entry || currentEntry.exited || currentEntry.stopRequested) {
+        return
+      }
+      const freshAgent = this.store.getAgent(agentId)
+      if (freshAgent !== null && !TERMINAL_AGENT_STATUSES.has(freshAgent.status)) {
+        return
+      }
+      void this.stopAgent(agentId, 'SIGTERM').catch(() => {})
+    }, this.completedSelfStopGraceMs)
+    timer.unref()
+    this.completedSessionTimers.set(agentId, { entry, timer })
+  }
+
+  /**
+   * Ensures every active live session whose persisted DB status is already `completed`
+   * has a bounded teardown timer armed so hung self-completed processes cannot leak slots.
+   */
+  reconcileCompletedLiveSessions(): void {
+    for (const [agentId, entry] of this.liveSessions) {
+      if (entry.exited || entry.stopRequested) {
+        continue
+      }
+      const agent = this.store.getAgent(agentId)
+      if (agent !== null && agent.status === 'completed') {
+        this.scheduleCompletedSessionTeardown(agentId)
+      }
+    }
+  }
+
+  private clearCompletedSessionTimer(agentId: string, entry?: LiveSessionEntry): void {
+    const existing = this.completedSessionTimers.get(agentId)
+    if (existing === undefined) {
+      return
+    }
+    if (entry !== undefined && existing.entry !== entry) {
+      return
+    }
+    clearTimeout(existing.timer)
+    this.completedSessionTimers.delete(agentId)
+  }
+
+  private clearAllCompletedSessionTimers(): void {
+    for (const existing of this.completedSessionTimers.values()) {
+      clearTimeout(existing.timer)
+    }
+    this.completedSessionTimers.clear()
+  }
+
   private releaseSessionSlot(entry: LiveSessionEntry): void {
     if (!entry.holdsSlot) {
       return
@@ -243,6 +324,7 @@ export class AgentRunner {
    * top-level teardown still awaits `stopAll()` to guarantee zero leaked processes.
    */
   signalStopAll(signal: NodeJS.Signals = 'SIGTERM'): void {
+    this.clearAllCompletedSessionTimers()
     for (const starting of this.startingSessions.values()) {
       starting.stopRequested = true
     }
@@ -256,6 +338,7 @@ export class AgentRunner {
    * Stops all live agent sessions cleanly and waits for every consumer loop and JSONL log flush.
    */
   async stopAll(signal: NodeJS.Signals = 'SIGTERM'): Promise<void> {
+    this.clearAllCompletedSessionTimers()
     for (const starting of this.startingSessions.values()) {
       starting.stopRequested = true
     }
@@ -277,6 +360,7 @@ export class AgentRunner {
       await Promise.allSettled(remaining.map((entry) => entry.done))
     }
     await Promise.allSettled(this.logWrites.values())
+    this.clearAllCompletedSessionTimers()
     this.startingSessions.clear()
     this.liveSessions.clear()
     this.trackedSessions.clear()
@@ -410,91 +494,37 @@ export class AgentRunner {
       return false
     }
 
-    const parent = agent.parentId !== null ? this.store.getAgent(agent.parentId) : null
-    const findingsChannel = this.store.getChannelByName(this.runId, DEFAULT_CHANNEL_NAMES.findings)
-    const deadEndsChannel = this.store.getChannelByName(this.runId, DEFAULT_CHANNEL_NAMES.deadEnds)
-    const findings =
-      findingsChannel !== null
-        ? this.store.readMessages({
-            agentId: agent.id,
-            channelId: findingsChannel.id,
-            unreadOnly: false,
-            advanceWatermark: false,
-          }).messages
-        : []
-    const deadEnds =
-      deadEndsChannel !== null
-        ? this.store.readMessages({
-            agentId: agent.id,
-            channelId: deadEndsChannel.id,
-            unreadOnly: false,
-            advanceWatermark: false,
-          }).messages
-        : []
-
-    let initialPrompt: string
-    if (options.isWake) {
-      const digest = this.router.drainWakeDigest(agent.id)
-      if (digest.action === 'send_turn') {
-        initialPrompt = digest.message
-      } else {
-        let updated: AgentRecord | null = null
-        let previousStatus: AgentRecord['status'] | null = null
-        if (agent.status !== 'sleeping' && !TERMINAL_AGENT_STATUSES.has(agent.status)) {
-          previousStatus = agent.status
-          updated = this.store.transitionAgentStatus(agent.id, 'sleeping', {
-            force: previousStatus === 'queued',
-          })
-        }
-        this.semaphore.release(agent.id)
-        if (updated !== null && previousStatus !== null) {
-          this.emitStatusChange(updated, previousStatus)
-        }
-        return false
-      }
-    } else {
-      initialPrompt = buildWorkerInitialPrompt({
-        run,
-        agent,
-        parent,
-        findings,
-        deadEnds,
-        resumed: options.resumed,
-      })
-      // If pending direct prompts arrived before initial launch (e.g. human steering on resume), append them.
-      const pending = this.router.drainWakeDigest(agent.id)
-      if (pending.action === 'send_turn') {
-        initialPrompt = `${initialPrompt}\n\n${pending.message}`
-      }
-    }
-
-    const workspace = this.workspaceManager.getAgentWorkspace(agent.id)
-    const agentSharedDir =
-      workspace?.agentSharedDir ?? join(this.workspaceManager.directories.sharedDir, agent.id)
-    const systemPrompt = buildWorkerSystemPrompt({
+    const prepared = prepareFreshAgentStartOptions({
+      runId: this.runId,
+      store: this.store,
+      workspaceManager: this.workspaceManager,
+      config: this.config,
+      router: this.router,
       run,
       agent,
-      parent,
-      sharedDir: this.workspaceManager.directories.sharedDir,
-      agentSharedDir,
-    })
-
-    const env = this.buildChildEnv(agent, workspace?.env, agentSharedDir)
-    const mcpEndpointUrl = this.callbacks.getMcpEndpointUrl(agent.id)
-
-    const startOptions: AgentStartOptions = {
-      agentId: agent.id,
-      runId: this.runId,
-      workspacePath: agent.workspacePath,
-      systemPrompt,
-      initialPrompt,
-      mcpEndpointUrl,
-      env,
-      sandbox: this.config.sandbox,
-      runDir: this.workspaceManager.directories.runDir,
+      resumed: options.resumed,
+      isWake: options.isWake,
+      mcpEndpointUrl: this.callbacks.getMcpEndpointUrl(agent.id),
       stopGraceMs: this.stopGraceMs,
-      ...(agent.cliSessionId !== null ? { resumeSessionId: agent.cliSessionId } : {}),
+      ...(this.ctlBinDir !== undefined ? { ctlBinDir: this.ctlBinDir } : {}),
+      ...(this.extraEnv !== undefined ? { extraEnv: this.extraEnv } : {}),
+    })
+    if (prepared.kind === 'no_pending_work') {
+      let updated: AgentRecord | null = null
+      let previousStatus: AgentRecord['status'] | null = null
+      if (agent.status !== 'sleeping' && !TERMINAL_AGENT_STATUSES.has(agent.status)) {
+        previousStatus = agent.status
+        updated = this.store.transitionAgentStatus(agent.id, 'sleeping', {
+          force: previousStatus === 'queued',
+        })
+      }
+      this.semaphore.release(agent.id)
+      if (updated !== null && previousStatus !== null) {
+        this.emitStatusChange(updated, previousStatus)
+      }
+      return false
     }
+    const { startOptions } = prepared
 
     const previousStatus = agent.status
     this.watchdog.registerAgent(agent.id)
@@ -593,6 +623,7 @@ export class AgentRunner {
 
     void this.consumeSessionEvents(entry).finally(async () => {
       entry.exited = true
+      this.clearCompletedSessionTimer(agent.id, entry)
       await entry.handle.stop('SIGTERM').catch(() => {})
       const isCurrentEntry = this.liveSessions.get(agent.id) === entry
       if (isCurrentEntry) {
@@ -1129,36 +1160,6 @@ export class AgentRunner {
       agent,
       previousStatus,
     })
-  }
-
-  private buildChildEnv(
-    agent: AgentRecord,
-    workspaceEnv: Readonly<Record<string, string>> | undefined,
-    agentSharedDir: string,
-  ): Record<string, string> {
-    const mergedOverrides = mergeEnvRecords(workspaceEnv ?? {}, this.extraEnv)
-    const env: Record<string, string> = {
-      SPRAWL_WORKSPACE_PATH: agent.workspacePath,
-      SPRAWL_SHARED_DIR: this.workspaceManager.directories.sharedDir,
-      SPRAWL_AGENT_SHARED_DIR: agentSharedDir,
-      ...mergedOverrides,
-      SPRAWL_RUN_ID: this.runId,
-      SPRAWL_AGENT_ID: agent.id,
-      SPRAWL_DB_PATH: this.store.dbPath,
-    }
-
-    if (this.ctlBinDir !== undefined && this.ctlBinDir.length > 0) {
-      const existingEnvPath = getEnvPath(env)
-      if (existingEnvPath === undefined) {
-        const ambientPath = getEnvPath(process.env)
-        if (ambientPath !== undefined) {
-          env['PATH'] = ambientPath
-        }
-      }
-      prependEnvPath(env, this.ctlBinDir)
-    }
-
-    return env
   }
 
   private enqueueEventLog(agentId: string, event: AgentTurnEvent): void {

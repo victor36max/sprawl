@@ -578,6 +578,98 @@ export interface ReconcileStoreEventsParams {
   readonly notifiedAllChildrenDoneParents?: Set<string>
   readonly terminatePruned: (agentIds: readonly string[], reason: string) => Promise<void>
   readonly stopCompleted?: (agentIds: readonly string[], reason: string) => Promise<void>
+  readonly onCompletedSelfAgent?: (agentId: string, reason: string) => void
+}
+
+export interface ApplyBranchCompletedEffectsParams {
+  readonly runId: string
+  readonly store: SprawlStore
+  readonly router: MessageRouter
+  readonly watchdog: SwarmWatchdog
+  readonly callerAgentId: string
+  readonly parentAgentId: string | null
+  readonly targetAgentId: string
+  readonly completedAgents: readonly AgentRecord[]
+  readonly previousStatuses: Readonly<Record<string, AgentRecord['status']>>
+  readonly summary: string | null
+  readonly clock?: Clock
+  readonly emit?: (event: OrchestratorEvent) => void
+  readonly notifiedAllChildrenDoneParents?: Set<string>
+  readonly scheduleWake?: (agentId: string, reason: string, priority: number) => void
+  readonly onRequestQuiescenceCheck?: () => void
+}
+
+/**
+ * Shared post-completion orchestrator effects used by both in-process MCP (`onBranchCompleted`)
+ * and out-of-process `sprawl-ctl` WAL reconciliation (`reconcileStoreEvents`): emits status and
+ * branch events, refreshes the parent's wait clock, wakes a sleeping parent when all direct
+ * children become terminal, and queues a quiescence check.
+ */
+export function applyBranchCompletedEffects(params: ApplyBranchCompletedEffectsParams): void {
+  const {
+    runId,
+    store,
+    router,
+    watchdog,
+    callerAgentId,
+    parentAgentId,
+    targetAgentId,
+    completedAgents,
+    previousStatuses,
+    summary,
+    clock,
+    emit,
+    notifiedAllChildrenDoneParents,
+    scheduleWake,
+    onRequestQuiescenceCheck,
+  } = params
+  const timestamp = nowIso(clock)
+  for (const completedAgent of completedAgents) {
+    emit?.({
+      type: 'agent_status_changed',
+      runId,
+      timestamp,
+      agent: completedAgent,
+      previousStatus: previousStatuses[completedAgent.id] ?? 'sleeping',
+    })
+  }
+  emit?.({
+    type: 'branch_completed',
+    runId,
+    timestamp,
+    callerAgentId,
+    parentAgentId,
+    targetAgentId,
+    completedAgentIds: completedAgents.map((agent) => agent.id),
+    summary,
+  })
+  if (parentAgentId !== null) {
+    watchdog.refreshParentWaitClock(parentAgentId)
+    if (parentAgentId !== callerAgentId) {
+      const parent = store.getAgent(parentAgentId)
+      if (
+        parent !== null &&
+        parent.status === 'sleeping' &&
+        !(notifiedAllChildrenDoneParents?.has(parent.id) ?? false)
+      ) {
+        const children = store.getAgentChildren(parent.id)
+        if (
+          children.length > 0 &&
+          children.every((child) => TERMINAL_AGENT_STATUSES.has(child.status))
+        ) {
+          notifiedAllChildrenDoneParents?.add(parent.id)
+          const childSummary = children.map((c) => `${c.id}:${c.status}`).join(', ')
+          router.enqueueDirectPrompt(
+            parent.id,
+            `All child branches under \`${parent.id}\` have finished (${childSummary}). Synthesize findings to call \`propose_solution\`, spawn a new cohort if budget permits, or conclude.`,
+            { reason: 'all_children_completed', priority: 12 },
+          )
+          scheduleWake?.(parent.id, 'all_children_completed', 12)
+        }
+      }
+    }
+  }
+  onRequestQuiescenceCheck?.()
 }
 
 async function failReconciledChild(params: {
@@ -635,6 +727,7 @@ export async function reconcileStoreEvents(params: ReconcileStoreEventsParams): 
     notifiedAllChildrenDoneParents,
     terminatePruned,
     stopCompleted,
+    onCompletedSelfAgent,
   } = params
 
   let lastId = params.lastProcessedEventId
@@ -809,20 +902,25 @@ export async function reconcileStoreEvents(params: ReconcileStoreEventsParams): 
       )
 
       if (completedIds.length > 0) {
-        // Stop idle/sleeping completed processes while letting a currently in-turn self-caller
-        // finish its active turn boundary cleanly (agent-runner releases its slot on turn_complete).
-        const idsToStop = completedIds.filter(
-          (id) => !(id === callerAgentId && router.isInTurn(id)),
-        )
+        const completionReason = summary ?? `Branch ${targetAgentId} completed`
+        // Stop idle/sleeping or non-self completed processes immediately while letting a
+        // currently in-turn self-caller finish its active turn cleanly under bounded teardown.
+        const selfInTurn = completedIds.includes(callerAgentId) && router.isInTurn(callerAgentId)
+        const idsToStop = completedIds.filter((id) => !(selfInTurn && id === callerAgentId))
         if (idsToStop.length > 0) {
-          await stopCompleted?.(idsToStop, summary ?? `Branch ${targetAgentId} completed`)
+          await stopCompleted?.(idsToStop, completionReason)
         }
-        const timestamp = nowIso(clock)
+        if (selfInTurn) {
+          onCompletedSelfAgent?.(callerAgentId, completionReason)
+        }
+        const completedAgents: AgentRecord[] = []
+        const previousStatuses: Record<string, AgentRecord['status']> = {}
         for (const id of completedIds) {
           const completedAgent = store.getAgent(id)
           if (completedAgent !== null) {
+            completedAgents.push(completedAgent)
             const rawPrev = prevStatusById.get(id)
-            const previousStatus: AgentRecord['status'] =
+            previousStatuses[id] =
               rawPrev === 'queued' ||
               rawPrev === 'running' ||
               rawPrev === 'sleeping' ||
@@ -832,52 +930,27 @@ export async function reconcileStoreEvents(params: ReconcileStoreEventsParams): 
               rawPrev === 'cancelled'
                 ? rawPrev
                 : 'sleeping'
-            emit?.({
-              type: 'agent_status_changed',
-              runId,
-              timestamp,
-              agent: completedAgent,
-              previousStatus,
-            })
           }
         }
-        emit?.({
-          type: 'branch_completed',
+        applyBranchCompletedEffects({
           runId,
-          timestamp,
+          store,
+          router,
+          watchdog,
           callerAgentId,
           parentAgentId,
           targetAgentId,
-          completedAgentIds: completedIds,
+          completedAgents,
+          previousStatuses,
           summary,
+          ...(clock !== undefined ? { clock } : {}),
+          ...(emit !== undefined ? { emit } : {}),
+          ...(notifiedAllChildrenDoneParents !== undefined
+            ? { notifiedAllChildrenDoneParents }
+            : {}),
+          ...(scheduleWake !== undefined ? { scheduleWake } : {}),
+          ...(onRequestQuiescenceCheck !== undefined ? { onRequestQuiescenceCheck } : {}),
         })
-        if (parentAgentId !== null) {
-          watchdog.refreshParentWaitClock(parentAgentId)
-          if (parentAgentId !== callerAgentId) {
-            const parent = store.getAgent(parentAgentId)
-            if (
-              parent !== null &&
-              parent.status === 'sleeping' &&
-              !(notifiedAllChildrenDoneParents?.has(parent.id) ?? false)
-            ) {
-              const children = store.getAgentChildren(parent.id)
-              if (
-                children.length > 0 &&
-                children.every((child) => TERMINAL_AGENT_STATUSES.has(child.status))
-              ) {
-                notifiedAllChildrenDoneParents?.add(parent.id)
-                const childSummary = children.map((c) => `${c.id}:${c.status}`).join(', ')
-                router.enqueueDirectPrompt(
-                  parent.id,
-                  `All child branches under \`${parent.id}\` have finished (${childSummary}). Synthesize findings to call \`propose_solution\`, spawn a new cohort if budget permits, or conclude.`,
-                  { reason: 'all_children_completed', priority: 12 },
-                )
-                scheduleWake?.(parent.id, 'all_children_completed', 12)
-              }
-            }
-          }
-        }
-        onRequestQuiescenceCheck?.()
       }
     } else if (event.kind === 'solution_proposed') {
       const proposalId =

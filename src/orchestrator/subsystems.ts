@@ -18,13 +18,13 @@ import {
 } from '@/orchestrator/controls'
 import { ProposalEvaluator } from '@/orchestrator/evaluator'
 import { ProfileHealthTracker } from '@/orchestrator/profile-health'
+import { applyBranchCompletedEffects } from '@/orchestrator/recovery'
 import { MessageRouter } from '@/orchestrator/router'
 import { ConcurrencySemaphore } from '@/orchestrator/semaphore'
 import type { OrchestratorEvent, SwarmOrchestratorOptions } from '@/orchestrator/types'
 import { SwarmWatchdog, type WatchdogStallDecision } from '@/orchestrator/watchdog'
 import {
   nowIso,
-  TERMINAL_AGENT_STATUSES,
   type AgentRecord,
   type Clock,
   type RunRecord,
@@ -267,53 +267,23 @@ export function createOrchestratorSubsystems(
             event.summary ?? `Branch ${event.targetAgentId} completed`,
           )
         }
-        const timestamp = nowIso(clock)
-        for (const completedAgent of event.completedAgents) {
-          params.emit({
-            type: 'agent_status_changed',
-            runId: event.runId,
-            timestamp,
-            agent: completedAgent,
-            previousStatus: event.previousStatuses[completedAgent.id] ?? 'sleeping',
-          })
-        }
-        params.emit({
-          type: 'branch_completed',
+        applyBranchCompletedEffects({
           runId: event.runId,
-          timestamp,
+          store,
+          router,
+          watchdog,
           callerAgentId: event.callerAgentId,
           parentAgentId: event.parentAgentId,
           targetAgentId: event.targetAgentId,
-          completedAgentIds: event.completedAgents.map((agent) => agent.id),
+          completedAgents: event.completedAgents,
+          previousStatuses: event.previousStatuses,
           summary: event.summary,
+          ...(clock !== undefined ? { clock } : {}),
+          emit: params.emit,
+          notifiedAllChildrenDoneParents: params.notifiedAllChildrenDoneParents,
+          scheduleWake: params.scheduleAgentWake,
+          onRequestQuiescenceCheck: params.requestQuiescenceCheck,
         })
-        if (event.parentAgentId !== null) {
-          watchdog.refreshParentWaitClock(event.parentAgentId)
-          if (event.parentAgentId !== event.callerAgentId) {
-            const parent = store.getAgent(event.parentAgentId)
-            if (
-              parent !== null &&
-              parent.status === 'sleeping' &&
-              !params.notifiedAllChildrenDoneParents.has(parent.id)
-            ) {
-              const children = store.getAgentChildren(parent.id)
-              if (
-                children.length > 0 &&
-                children.every((child) => TERMINAL_AGENT_STATUSES.has(child.status))
-              ) {
-                params.notifiedAllChildrenDoneParents.add(parent.id)
-                const childSummary = children.map((c) => `${c.id}:${c.status}`).join(', ')
-                router.enqueueDirectPrompt(
-                  parent.id,
-                  `All child branches under \`${parent.id}\` have finished (${childSummary}). Synthesize findings to call \`propose_solution\`, spawn a new cohort if budget permits, or conclude.`,
-                  { reason: 'all_children_completed', priority: 12 },
-                )
-                params.scheduleAgentWake(parent.id, 'all_children_completed', 12)
-              }
-            }
-          }
-        }
-        params.requestQuiescenceCheck()
       },
       onSolutionProposed: (event: SolutionProposedEvent) => {
         params.markStoreEventHandled(
@@ -353,6 +323,9 @@ export function createOrchestratorSubsystems(
     ...(options.ctlBinDir !== undefined ? { ctlBinDir: options.ctlBinDir } : {}),
     ...(options.env !== undefined ? { extraEnv: options.env } : {}),
     ...(options.stopGraceMs !== undefined ? { stopGraceMs: options.stopGraceMs } : {}),
+    ...(options.completedSelfStopGraceMs !== undefined
+      ? { completedSelfStopGraceMs: options.completedSelfStopGraceMs }
+      : {}),
     ...(clock !== undefined ? { clock } : {}),
     callbacks: {
       emit: params.emit,

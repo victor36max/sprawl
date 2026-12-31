@@ -911,7 +911,7 @@ export class SprawlToolService {
 
       // Stop non-self completed agents immediately to release concurrency slots while keeping
       // workspaces and #findings intact. If a running child completed itself mid-MCP call, let
-      // the HTTP response return cleanly so agent-runner releases its slot at turn_complete/exit.
+      // the HTTP response return cleanly while AgentRunner enforces bounded grace teardown.
       const stopIds = outcome.completedAgents
         .map((agent) => agent.id)
         .filter((id) => !(outcome.isSelf && id === outcome.callerId))

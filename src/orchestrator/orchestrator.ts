@@ -805,6 +805,7 @@ export class SwarmOrchestrator {
       notifiedAllChildrenDoneParents: this.notifiedAllChildrenDoneParents,
       terminatePruned: (agentIds, reason) => this.terminateAndCleanupPrunedAgents(agentIds, reason),
       stopCompleted: (agentIds, reason) => this.stopCompletedAgents(agentIds, reason),
+      onCompletedSelfAgent: (agentId, reason) => this.clearCompletedSelfAgent(agentId, reason),
     })
   }
 
@@ -853,6 +854,7 @@ export class SwarmOrchestrator {
       if (!this.runActive || this.finished || !this.store.isOpen) {
         return
       }
+      this.runner.reconcileCompletedLiveSessions()
       const sweep = this.watchdog.sweep()
       if (sweep.capViolation !== null) {
         this.emitCapReached(sweep.capViolation.cap, sweep.capViolation.detail)
@@ -1057,19 +1059,23 @@ export class SwarmOrchestrator {
     })
   }
 
-  private clearCompletedSelfAgent(agentId: string, reason: string): void {
+  private clearCompletedSelfAgent(
+    agentId: string,
+    reason: string,
+    options: { readonly scheduleTeardown?: boolean } = {},
+  ): void {
     this.semaphore.cancelQueued(agentId, reason)
     this.scheduledAgents.delete(agentId)
     this.pendingWakeAgents.delete(agentId)
     this.router.clearAgent(agentId)
+    if (options.scheduleTeardown !== false) {
+      this.runner.scheduleCompletedSessionTeardown(agentId)
+    }
   }
 
   private async stopCompletedAgents(agentIds: readonly string[], reason: string): Promise<void> {
     for (const id of agentIds) {
-      this.semaphore.cancelQueued(id, reason)
-      this.scheduledAgents.delete(id)
-      this.pendingWakeAgents.delete(id)
-      this.router.clearAgent(id)
+      this.clearCompletedSelfAgent(id, reason, { scheduleTeardown: false })
     }
     // Intentionally preserve workspaces and #findings for synthesis (unlike prune_branch).
     await Promise.allSettled(agentIds.map((id) => this.runner.stopAgent(id, 'SIGTERM')))

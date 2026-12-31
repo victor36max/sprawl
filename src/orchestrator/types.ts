@@ -21,6 +21,7 @@ export const DEFAULT_STALL_TURN_BUDGET = 8
 export const DEFAULT_LEAD_FRAMING_TURN_BUDGET = 2
 export const DEFAULT_STALL_IDLE_MS = 180_000
 export const DEFAULT_AGENT_STOP_GRACE_MS = 3_000
+export const DEFAULT_COMPLETED_SELF_STOP_GRACE_MS = 10_000
 export const DEFAULT_SYNTHESIZER_TIMEOUT_MS = 60_000
 
 export type OrchestratorErrorCode =
@@ -250,6 +251,8 @@ export interface SwarmOrchestratorOptions {
   readonly criticTimeoutMs?: number
   /** Grace window before SIGKILL when stopping child agent processes (ms). */
   readonly stopGraceMs?: number
+  /** Grace window before stopping a hung live session whose DB status is already `completed` (ms). */
+  readonly completedSelfStopGraceMs?: number
   /**
    * When true, Critic-approved proposals auto-accept without pausing at Human Gate.
    * Defaults to `config.headless`.

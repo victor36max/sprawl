@@ -378,6 +378,12 @@ export function isTerminalRunStatus(status: ExposureState['status']): boolean {
   return status === 'completed' || status === 'failed' || status === 'cancelled'
 }
 
+export function isTerminalAgentStatus(status: AgentStatus): boolean {
+  return (
+    status === 'completed' || status === 'pruned' || status === 'failed' || status === 'cancelled'
+  )
+}
+
 export function hasResultTab(state: ExposureState): boolean {
   return (
     isTerminalRunStatus(state.status) ||

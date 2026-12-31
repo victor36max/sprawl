@@ -9,7 +9,12 @@ import {
   visibleWidth,
 } from '@earendil-works/pi-tui'
 import type { ExposureTheme } from './theme'
-import { buildTreeRows, type ExposureState, type FlattenedTreeRow } from './types'
+import {
+  buildTreeRows,
+  type ExposureState,
+  type FlattenedTreeRow,
+  isTerminalAgentStatus,
+} from './types'
 
 export interface LineageTreeCallbacks {
   readonly onSelectAgent: (agentId: string) => void
@@ -94,13 +99,7 @@ export class LineageTreeRowsComponent implements Component {
   }
 
   private isEffectivelyStalled(agent: FlattenedTreeRow['agent']): boolean {
-    return (
-      agent.isStalled === true &&
-      agent.status !== 'completed' &&
-      agent.status !== 'pruned' &&
-      agent.status !== 'failed' &&
-      agent.status !== 'cancelled'
-    )
+    return agent.isStalled === true && !isTerminalAgentStatus(agent.status)
   }
 
   private formatRightGutter(row: FlattenedTreeRow, compact: boolean): string {

@@ -4303,4 +4303,167 @@ describe('AgentRunner', () => {
 
     await runner.stopAll('SIGTERM')
   })
+
+  it('reclaims hung self-completed sessions after bounded grace teardown and cancels timers cleanly on normal exit', async () => {
+    const root = makeTempDir('sprawl-runner-self-complete-teardown-')
+    const detection = await detectWorkspace(root)
+    const wm = createWorkspaceManager({ runId: 'runner-self-complete-teardown', detection })
+    await wm.init()
+
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    const { run, channels } = store.createRun({
+      id: 'runner-self-complete-teardown',
+      prompt: 'Bounded teardown for hung self-completed child sessions',
+      mode: 'non-repo',
+      rootPath: root,
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 6,
+      maxConcurrent: 1,
+    })
+
+    const wsA1 = await wm.createRootWorkspace('a1')
+    const a1 = store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      depth: 1,
+      hypothesis: 'Hung self-completed child',
+      angle: 'Hang test',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'queued',
+      workspacePath: wsA1.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+    const wsA2 = await wm.createRootWorkspace('a2')
+    const a2 = store.createAgent({
+      id: 'a2',
+      runId: run.id,
+      depth: 1,
+      hypothesis: 'Clean self-completed child',
+      angle: 'Clean wrap-up test',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'queued',
+      workspacePath: wsA2.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    const queues = new Map<string, AsyncEventQueue<AgentTurnEvent>>()
+    const stopCounts = new Map<string, number>()
+
+    const driver: CliDriver = {
+      kind: 'agy',
+      async checkAvailable() {
+        return { available: true }
+      },
+      async start(opts): Promise<AgentSessionHandle> {
+        const q = new AsyncEventQueue<AgentTurnEvent>()
+        queues.set(opts.agentId, q)
+        return {
+          pid: undefined,
+          sessionId: `sess-${opts.agentId}`,
+          async sendTurn() {},
+          events: () => q,
+          async stop() {
+            stopCounts.set(opts.agentId, (stopCounts.get(opts.agentId) ?? 0) + 1)
+            q.close()
+          },
+        }
+      },
+    }
+
+    const sem = new ConcurrencySemaphore(1)
+    const router = new MessageRouter({ store, runId: run.id, onWakeAgent: () => {} })
+    const wd = new SwarmWatchdog({ store, runId: run.id, startedAtMs: 0 })
+    const exitedAgents: string[] = []
+    let resolveA1Exited!: () => void
+    const a1ExitedPromise = new Promise<void>((resolve) => {
+      resolveA1Exited = resolve
+    })
+    let resolveA2Exited!: () => void
+    const a2ExitedPromise = new Promise<void>((resolve) => {
+      resolveA2Exited = resolve
+    })
+
+    const runner = trackRunner(
+      new AgentRunner({
+        runId: run.id,
+        store,
+        workspaceManager: wm,
+        drivers: new Map<HarnessKind, CliDriver>([['agy', driver]]),
+        config: { ...CONFIG, maxConcurrent: 1 },
+        semaphore: sem,
+        router,
+        watchdog: wd,
+        completedSelfStopGraceMs: 40,
+        callbacks: {
+          emit: () => {},
+          getMcpEndpointUrl: () => '',
+          isRunActive: () => true,
+          onReconcileStore: async () => {},
+          onCheckRunCaps: async () => false,
+          onStallDetected: async () => {},
+          onAgentFailed: async () => {},
+          onAgentSlept: () => {},
+          onSessionExited: (id) => {
+            exitedAgents.push(id)
+            if (id === a1.id) {
+              resolveA1Exited()
+            } else if (id === a2.id) {
+              resolveA2Exited()
+            }
+          },
+          onScheduleWake: () => {},
+        },
+      }),
+    )
+
+    // Case 1: a1 acquires the sole slot, self-completes in SQLite, then hangs (never emits turn_complete/exit)
+    await sem.acquire(a1.id)
+    expect(await runner.startOrWakeAgent(a1.id, { resumed: false, isWake: false })).toBe(true)
+    expect(sem.hasActive(a1.id)).toBe(true)
+    expect(runner.hasLiveSession(a1.id)).toBe(true)
+
+    store.completeAgentSubtree(a1.id)
+    // Calling reconcileCompletedLiveSessions arms bounded grace teardown (idempotently)
+    runner.reconcileCompletedLiveSessions()
+    runner.scheduleCompletedSessionTeardown(a1.id)
+
+    // Queue a2 on the sole semaphore slot — it must unblock automatically once grace teardown fires
+    let a2Acquired = false
+    const a2AcquirePromise = sem.acquire(a2.id).then(() => {
+      a2Acquired = true
+    })
+
+    await a1ExitedPromise
+    await a2AcquirePromise
+
+    expect(a2Acquired).toBe(true)
+    expect(sem.hasActive(a1.id)).toBe(false)
+    expect(sem.hasActive(a2.id)).toBe(true)
+    expect(runner.hasLiveSession(a1.id)).toBe(false)
+    expect(stopCounts.get(a1.id)).toBeGreaterThanOrEqual(1)
+    expect(exitedAgents).toContain(a1.id)
+
+    // Case 2: a2 self-completes and emits turn_complete cleanly before the grace window expires
+    expect(await runner.startOrWakeAgent(a2.id, { resumed: false, isWake: false })).toBe(true)
+    store.completeAgentSubtree(a2.id)
+    runner.scheduleCompletedSessionTeardown(a2.id)
+    queues.get(a2.id)?.push({ type: 'turn_complete' })
+
+    await a2ExitedPromise
+    const stopsAfterCleanExit = stopCounts.get(a2.id) ?? 0
+    expect(stopsAfterCleanExit).toBe(1)
+    expect(sem.activeCount).toBe(0)
+    expect(runner.hasLiveSession(a2.id)).toBe(false)
+
+    // Wait past the grace window to confirm the cancelled timer does NOT fire a second stop
+    await new Promise((resolve) => setTimeout(resolve, 70))
+    expect(stopCounts.get(a2.id)).toBe(stopsAfterCleanExit)
+
+    await runner.stopAll('SIGTERM')
+  })
 })

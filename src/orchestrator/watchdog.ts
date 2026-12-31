@@ -76,7 +76,7 @@ interface AgentProgressTracker {
 
 interface DeliveryState {
   readonly deliveredAgentIds: ReadonlySet<string>
-  readonly routedProposalIds: ReadonlySet<string>
+  readonly excludedProposalIds: ReadonlySet<string>
 }
 
 export interface SwarmWatchdogOptions {
@@ -400,14 +400,16 @@ export class SwarmWatchdog {
 
     // Check if the agent has an actively open or terminal-winning proposal.
     const deliveryState = this.collectDeliveryState()
-    if (this.hasOpenProposal(run, agent.id, deliveryState.routedProposalIds)) {
+    if (this.hasOpenProposal(run, agent.id, deliveryState.excludedProposalIds)) {
       return null
     }
 
     // A depth >= 1 specialist child that already delivered substantive output (#findings or
     // routed child deliverable) and is sleeping while its parent or root lead is actively
     // synthesizing/evaluating is not stalled on clean exit.
-    if (this.isDeliveredChildAwaitingActiveCoordinator(run, agent, deliveryState, true)) {
+    if (
+      this.isDeliveredChildAwaitingActiveCoordinator(run, agent, deliveryState, true, this.nowMs())
+    ) {
       this.refreshWaitClock(agent.id)
       return null
     }
@@ -484,15 +486,15 @@ export class SwarmWatchdog {
       if (agent.status !== 'running' && agent.status !== 'sleeping') {
         continue
       }
-      if (this.hasActiveChildren(agent.id)) {
+      if (agent.status === 'sleeping' && this.hasActiveChildren(agent.id)) {
         this.refreshParentWaitClock(agent.id)
         continue
       }
-      if (this.hasOpenProposal(run, agent.id, deliveryState.routedProposalIds)) {
+      if (this.hasOpenProposal(run, agent.id, deliveryState.excludedProposalIds)) {
         this.refreshWaitClock(agent.id)
         continue
       }
-      if (this.isDeliveredChildAwaitingActiveCoordinator(run, agent, deliveryState, false)) {
+      if (this.isDeliveredChildAwaitingActiveCoordinator(run, agent, deliveryState, false, now)) {
         this.refreshWaitClock(agent.id)
         continue
       }
@@ -565,7 +567,7 @@ export class SwarmWatchdog {
 
   private collectDeliveryState(): DeliveryState {
     const deliveredAgentIds = new Set<string>()
-    const routedProposalIds = new Set<string>()
+    const excludedProposalIds = new Set<string>()
 
     for (const [agentId, tracker] of this.trackers) {
       if (tracker.deliveredOutput) {
@@ -598,26 +600,49 @@ export class SwarmWatchdog {
       }
       const payloadProposalId = event.payload['proposalId']
       if (typeof payloadProposalId === 'string') {
-        routedProposalIds.add(payloadProposalId)
+        excludedProposalIds.add(payloadProposalId)
       }
     }
 
-    return { deliveredAgentIds, routedProposalIds }
+    for (const event of this.store.listEvents(this.runId, {
+      kind: 'lead_synthesis_deferred',
+    })) {
+      const payloadProposalId = event.payload['proposalId']
+      if (typeof payloadProposalId === 'string') {
+        excludedProposalIds.add(payloadProposalId)
+      }
+    }
+
+    return { deliveredAgentIds, excludedProposalIds }
   }
 
   private isCoordinatorActive(
     run: RunRecord,
     coordinator: AgentRecord,
-    routedProposalIds: ReadonlySet<string>,
+    excludedProposalIds: ReadonlySet<string>,
     allowUnreadWake: boolean,
+    now: number,
   ): boolean {
     if (TERMINAL_AGENT_STATUSES.has(coordinator.status)) {
       return false
     }
-    if (coordinator.status === 'running' || coordinator.status === 'queued') {
+    const tracker = this.trackers.get(coordinator.id)
+    if (tracker?.stallReported === true) {
+      return false
+    }
+    if (coordinator.status === 'running') {
+      if (
+        tracker !== undefined &&
+        now - tracker.lastActivityMs >= this.getIdleBudgetForDepth(coordinator.depth)
+      ) {
+        return false
+      }
       return true
     }
-    if (this.hasOpenProposal(run, coordinator.id, routedProposalIds)) {
+    if (coordinator.status === 'queued') {
+      return true
+    }
+    if (this.hasOpenProposal(run, coordinator.id, excludedProposalIds)) {
       return true
     }
     if (allowUnreadWake && countWakeEligibleUnreadMessages(this.store, coordinator.id) > 0) {
@@ -631,6 +656,7 @@ export class SwarmWatchdog {
     agent: AgentRecord,
     deliveryState: DeliveryState,
     allowUnreadWake: boolean,
+    now: number,
   ): boolean {
     if (agent.depth < 1 || agent.status !== 'sleeping') {
       return false
@@ -643,7 +669,13 @@ export class SwarmWatchdog {
       const parent = this.store.getAgent(agent.parentId)
       if (
         parent !== null &&
-        this.isCoordinatorActive(run, parent, deliveryState.routedProposalIds, allowUnreadWake)
+        this.isCoordinatorActive(
+          run,
+          parent,
+          deliveryState.excludedProposalIds,
+          allowUnreadWake,
+          now,
+        )
       ) {
         return true
       }
@@ -657,7 +689,7 @@ export class SwarmWatchdog {
         lead.id !== agent.parentId &&
         lead.runId === run.id &&
         isLeadCoordinatorAgent(lead) &&
-        this.isCoordinatorActive(run, lead, deliveryState.routedProposalIds, allowUnreadWake)
+        this.isCoordinatorActive(run, lead, deliveryState.excludedProposalIds, allowUnreadWake, now)
       ) {
         return true
       }
@@ -674,17 +706,17 @@ export class SwarmWatchdog {
   private hasOpenProposal(
     run: RunRecord,
     agentId: string,
-    routedProposalIds?: ReadonlySet<string>,
+    excludedProposalIds?: ReadonlySet<string>,
   ): boolean {
     const proposals = this.store.listProposals(this.runId, { agentId })
-    const resolvedRoutedIds =
-      routedProposalIds ??
-      (run.verifyCmd === null ? this.collectDeliveryState().routedProposalIds : undefined)
+    const resolvedExcludedIds =
+      excludedProposalIds ??
+      (run.verifyCmd === null ? this.collectDeliveryState().excludedProposalIds : undefined)
     return proposals.some((proposal) => {
       if (this.ignoredProposalIds.has(proposal.id)) {
         return false
       }
-      if (resolvedRoutedIds?.has(proposal.id)) {
+      if (resolvedExcludedIds?.has(proposal.id)) {
         return false
       }
       if (run.verifyCmd !== null) {
