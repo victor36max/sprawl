@@ -92,6 +92,24 @@ afterEach(async () => {
 })
 
 describe('agy argument & ephemeral config builders', () => {
+  it('omits --effort when profile effort or thinking is literal "default"', () => {
+    const args = buildAgyArgs(
+      createBaseOptions('/tmp/ws'),
+      {
+        name: 'agy-default',
+        harness: 'agy',
+        effort: 'default',
+        thinking: 'default',
+      },
+      {
+        ephemeralDir: '/tmp/eph',
+        settingsPath: '/tmp/eph/settings.json',
+      },
+    )
+    expect(args).not.toContain('--effort')
+    expect(args).not.toContain('default')
+  })
+
   it('builds verified stream-json flags without --print for autonomous and strict sandbox modes', () => {
     const autonomousArgs = buildAgyArgs(
       createBaseOptions('/tmp/ws', {

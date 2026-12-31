@@ -437,4 +437,93 @@ describe('parseCliArgs', () => {
       expect(() => parseCliArgs(args)).toThrow(pattern)
     }
   })
+
+  it('parses repeatable --model, --thinking, and --effort overrides on run, resume, and follow-up and rejects malformed syntax', () => {
+    const runParsed = parseCliArgs([
+      'run',
+      '--pool',
+      'agy',
+      'pi',
+      '--model',
+      'agy=claude-opus-5-5-high',
+      '--model=pi=openai-codex/gpt-6.3-astra',
+      '--thinking',
+      'agy=xhigh',
+      '--effort=pi=high',
+      'Solve distributed lock bug',
+    ])
+    expect(runParsed).toEqual({
+      kind: 'run',
+      prompt: 'Solve distributed lock bug',
+      overrides: {
+        pool: ['agy', 'pi'],
+        modelOverrides: {
+          agy: 'claude-opus-5-5-high',
+          pi: 'openai-codex/gpt-6.3-astra',
+        },
+        thinkingOverrides: {
+          agy: 'xhigh',
+          pi: 'high',
+        },
+      },
+      json: false,
+    })
+
+    // Later flag for the same profile wins cleanly
+    const resumeParsed = parseCliArgs([
+      'resume',
+      'run-42',
+      '--thinking',
+      'agy=low',
+      '--effort',
+      'agy=max',
+      '--model',
+      'agy=gemini-4-neon-high',
+    ])
+    expect(resumeParsed).toEqual({
+      kind: 'resume',
+      runId: 'run-42',
+      overrides: {
+        modelOverrides: { agy: 'gemini-4-neon-high' },
+        thinkingOverrides: { agy: 'max' },
+      },
+      json: false,
+    })
+
+    const followUpParsed = parseCliArgs([
+      'follow-up',
+      'run-42',
+      'Try alternative index',
+      '--model',
+      'pi=openai-codex/gpt-6.3-astra',
+      '--thinking=pi=medium',
+    ])
+    expect(followUpParsed).toEqual({
+      kind: 'follow-up',
+      runId: 'run-42',
+      prompt: 'Try alternative index',
+      overrides: {
+        modelOverrides: { pi: 'openai-codex/gpt-6.3-astra' },
+        thinkingOverrides: { pi: 'medium' },
+      },
+      json: false,
+    })
+
+    const helpText = formatCommandHelp('sprawl', '0.3.0', 'run')
+    expect(helpText).toContain('--model <profile>=<model>')
+    expect(helpText).toContain('--thinking, --effort <profile>=<level>')
+
+    const malformed: Array<{ readonly args: readonly string[]; readonly pattern: RegExp }> = [
+      { args: ['run', 'p', '--model', 'agy-no-equals'], pattern: /expected "<profile>=<model>"/ },
+      { args: ['run', 'p', '--model', '=claude-opus'], pattern: /profile name before "="/ },
+      { args: ['run', 'p', '--model', 'agy='], pattern: /model after "="/ },
+      { args: ['run', 'p', '--model', 'bad name=opus'], pattern: /cannot contain whitespace/ },
+      { args: ['run', 'p', '--thinking', 'agy'], pattern: /expected "<profile>=<level>"/ },
+      { args: ['run', 'p', '--effort', 'pi='], pattern: /level after "="/ },
+    ]
+    for (const { args, pattern } of malformed) {
+      expect(() => parseCliArgs(args)).toThrow(CliParseError)
+      expect(() => parseCliArgs(args)).toThrow(pattern)
+    }
+  })
 })

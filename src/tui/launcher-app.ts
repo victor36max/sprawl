@@ -14,6 +14,7 @@ import {
   visibleWidth,
 } from '@earendil-works/pi-tui'
 import type { ConfigFile, ConfigScope } from '@/config/index'
+import type { DiscoverModelsFn } from './harness-pool-submenu'
 import { type ConfiguratorFocusZone, RunConfiguratorPane } from './launcher-configurator'
 import {
   isFollowUpEligibleRunStatus,
@@ -41,6 +42,7 @@ export interface ExposureLauncherOptions {
     configFile: ConfigFile,
     scope: ConfigScope,
   ) => string | void | Promise<string | void>
+  readonly discoverModels?: DiscoverModelsFn
   readonly onAction?: (action: LauncherAction) => void
 }
 
@@ -405,6 +407,7 @@ export class ExposureLauncherTui {
   private readonly inputRouter: LauncherInputRouter
   private readonly layoutRoot: VStack
   private readonly onAction: ((action: LauncherAction) => void) | undefined
+  private readonly discoveryAbortController = new AbortController()
 
   private removeInputListener: (() => void) | undefined
   private started = false
@@ -447,6 +450,8 @@ export class ExposureLauncherTui {
         this.complete({ kind: 'launch', ...payload })
       },
       onSaveDefaults: (configFile, scope) => options.onSaveDefaults(configFile, scope),
+      signal: this.discoveryAbortController.signal,
+      ...(options.discoverModels !== undefined ? { discoverModels: options.discoverModels } : {}),
       onFocusZoneChanged: (zone) => {
         this.syncConfiguratorScroll(zone)
       },
@@ -647,6 +652,8 @@ export class ExposureLauncherTui {
   }
 
   stop(): void {
+    this.discoveryAbortController.abort()
+    this.configurator.dispose()
     if (!this.started) {
       return
     }

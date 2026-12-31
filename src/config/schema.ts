@@ -4,6 +4,62 @@ import { DurationParseError, parseDurationMs } from '@/config/duration'
 export const HARNESS_KINDS = ['agy', 'pi', 'claude', 'codex', 'shell'] as const
 export type HarnessKind = (typeof HARNESS_KINDS)[number]
 
+export const THINKING_LEVELS_BY_HARNESS: Readonly<Record<HarnessKind, readonly string[]>> = {
+  agy: ['default', 'none', 'low', 'medium', 'high', 'xhigh', 'max'],
+  pi: ['default', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
+  claude: ['default', 'low', 'medium', 'high', 'max'],
+  codex: ['default', 'low', 'medium', 'high', 'xhigh'],
+  shell: ['default', 'low', 'medium', 'high', 'max'],
+}
+
+export function getThinkingLevelsForHarness(harness: HarnessKind): readonly string[] {
+  return THINKING_LEVELS_BY_HARNESS[harness]
+}
+
+export function getNativeThinkingField(harness: HarnessKind): 'thinking' | 'effort' {
+  return harness === 'pi' ? 'thinking' : 'effort'
+}
+
+export function isValidThinkingLevelForHarness(harness: HarnessKind, level: string): boolean {
+  const trimmed = level.trim()
+  if (trimmed.length === 0) {
+    return false
+  }
+  if (harness === 'shell') {
+    return true
+  }
+  return THINKING_LEVELS_BY_HARNESS[harness].includes(trimmed)
+}
+
+export function getProfileThinkingLevel(
+  profile: Pick<HarnessProfile, 'harness' | 'effort' | 'thinking'>,
+): string | undefined {
+  const raw =
+    profile.harness === 'pi'
+      ? (profile.thinking ?? profile.effort)
+      : (profile.effort ?? profile.thinking)
+  if (raw === undefined) {
+    return undefined
+  }
+  const trimmed = raw.trim()
+  return trimmed.length > 0 && trimmed !== 'default' ? trimmed : undefined
+}
+
+export function applyProfileThinkingLevel(
+  profile: HarnessProfile,
+  level: string | undefined,
+): HarnessProfile {
+  const { effort: _prevEffort, thinking: _prevThinking, ...rest } = profile
+  const trimmed = level?.trim()
+  if (trimmed === undefined || trimmed.length === 0 || trimmed === 'default') {
+    return rest
+  }
+  if (profile.harness === 'pi') {
+    return { ...rest, thinking: trimmed }
+  }
+  return { ...rest, effort: trimmed }
+}
+
 export const AUTO_DETECT_HARNESSES = ['agy', 'pi', 'claude', 'codex'] as const
 export type AutoDetectHarnessKind = (typeof AUTO_DETECT_HARNESSES)[number]
 
@@ -143,13 +199,20 @@ export class ConfigError extends Error {
 }
 
 export function normalizeHarnessProfile(name: string, input: HarnessProfileInput): HarnessProfile {
+  const effort = input.effort?.trim()
+  const thinking = input.thinking?.trim()
+  const normalizedEffort =
+    effort !== undefined && effort.length > 0 && effort !== 'default' ? effort : undefined
+  const normalizedThinking =
+    thinking !== undefined && thinking.length > 0 && thinking !== 'default' ? thinking : undefined
+
   return {
     name,
     harness: input.harness,
     ...(input.command !== undefined ? { command: input.command } : {}),
     ...(input.model !== undefined ? { model: input.model } : {}),
-    ...(input.effort !== undefined ? { effort: input.effort } : {}),
-    ...(input.thinking !== undefined ? { thinking: input.thinking } : {}),
+    ...(normalizedEffort !== undefined ? { effort: normalizedEffort } : {}),
+    ...(normalizedThinking !== undefined ? { thinking: normalizedThinking } : {}),
     ...(input.extraArgs !== undefined ? { extraArgs: [...input.extraArgs] } : {}),
   }
 }

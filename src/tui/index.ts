@@ -27,12 +27,19 @@ export {
   SettingsOverlayComponent,
 } from './settings-overlay'
 export {
+  formatPoolInlineSummary,
+  formatProfileInlineSummary,
+  HarnessPoolSubmenu,
+  MODEL_PICKER_CUSTOM_VALUE,
+  MODEL_PICKER_DEFAULT_VALUE,
+  type DiscoverModelsFn,
+  type HarnessPoolSubmenuOptions,
+  type HarnessPoolSubmenuResult,
+} from './harness-pool-submenu'
+export {
   createExposureEditorTheme,
   createExposureSelectTheme,
   createExposureSettingsTheme,
-  HarnessPoolSubmenu,
-  type HarnessPoolSubmenuOptions,
-  type HarnessPoolSubmenuResult,
   InlineValueEditorSubmenu,
   type InlineValueEditorOptions,
 } from './settings-submenus'

@@ -88,6 +88,20 @@ afterEach(async () => {
 })
 
 describe('codex argument & prompt builders', () => {
+  it('omits --effort when profile effort or thinking is literal "default"', () => {
+    const args = buildCodexArgs(
+      { mcpEndpointUrl: 'http://127.0.0.1:4777/mcp', sandbox: false },
+      {
+        name: 'codex-default',
+        harness: 'codex',
+        effort: 'default',
+        thinking: 'default',
+      },
+    )
+    expect(args).not.toContain('--effort')
+    expect(args).not.toContain('default')
+  })
+
   it('builds initial exec --json args with --dangerously-bypass-approvals-and-sandbox, model, --effort, and inline MCP config', () => {
     const profile: HarnessProfile = {
       name: 'codex-high',

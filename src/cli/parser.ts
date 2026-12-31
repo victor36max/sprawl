@@ -127,6 +127,9 @@ const RUN_STRING_VALUE_FLAGS = new Set([
   '--verify-mode',
   '--direction',
   '--workspace-mode',
+  '--model',
+  '--thinking',
+  '--effort',
   '--output',
   '--format',
   '--follow-up',
@@ -146,6 +149,8 @@ const RUN_OPTION_LINES: readonly string[] = [
   `  --direction <max|min>        Numeric optimization direction (default: ${DEFAULT_RUN_CONFIG.direction})`,
   `  --workspace-mode <mode>      auto | worktree | shared | sandbox (default: ${DEFAULT_RUN_CONFIG.workspaceMode})`,
   '  --pool <profiles...>         Ordered CLI profile names to distribute across cohorts',
+  '  --model <profile>=<model>    Override model for a harness profile (repeatable)',
+  '  --thinking, --effort <profile>=<level>  Override thinking/effort level for a profile (repeatable)',
   '  --sandbox, --no-sandbox      Restrict shell/network permissions on child CLIs',
   '  --headless, --no-headless    Structured non-interactive output instead of TUI',
   '  --output <dir>               Target directory for artifact export and SPRAWL_REPORT.md',
@@ -336,6 +341,43 @@ function splitPoolTokens(rawToken: string, command: CliCommandName): readonly st
   return parts
 }
 
+function parseProfileKeyValue(
+  raw: string,
+  flag: string,
+  valueLabel: 'model' | 'level',
+  command: CliCommandName,
+): { readonly profile: string; readonly value: string } {
+  const eqIndex = raw.indexOf('=')
+  const example = valueLabel === 'model' ? `${flag} agy=claude-opus-5-5-high` : `${flag} agy=high`
+  if (eqIndex === -1) {
+    throw new CliParseError(
+      `Invalid value "${raw}" for ${flag}: expected "<profile>=<${valueLabel}>" (e.g. ${example}).`,
+      command,
+    )
+  }
+  const profile = raw.slice(0, eqIndex).trim()
+  const value = raw.slice(eqIndex + 1).trim()
+  if (profile.length === 0) {
+    throw new CliParseError(
+      `Invalid value "${raw}" for ${flag}: profile name before "=" cannot be empty (e.g. ${example}).`,
+      command,
+    )
+  }
+  if (/\s/.test(profile)) {
+    throw new CliParseError(
+      `Invalid value "${raw}" for ${flag}: profile name "${profile}" cannot contain whitespace.`,
+      command,
+    )
+  }
+  if (value.length === 0) {
+    throw new CliParseError(
+      `Invalid value "${raw}" for ${flag}: ${valueLabel} after "=" cannot be empty (e.g. ${example}).`,
+      command,
+    )
+  }
+  return { profile, value }
+}
+
 function parseRunOrResume(
   command: 'run' | 'resume' | 'follow-up',
   args: readonly string[],
@@ -357,6 +399,8 @@ function parseRunOrResume(
   let direction: VerifyDirection | undefined
   let workspaceMode: WorkspaceModeOption | undefined
   let pool: string[] | undefined
+  let modelOverrides: Record<string, string> | undefined
+  let thinkingOverrides: Record<string, string> | undefined
   let sandbox: boolean | undefined
   let headless: boolean | undefined
   let output: string | undefined
@@ -554,6 +598,29 @@ function parseRunOrResume(
         break
       }
 
+      case '--model': {
+        const read = readRequiredValue(args, i, flag, inlineValue, command)
+        const parsed = parseProfileKeyValue(read.value, flag, 'model', command)
+        modelOverrides = {
+          ...modelOverrides,
+          [parsed.profile]: parsed.value,
+        }
+        i = read.nextIndex
+        break
+      }
+
+      case '--thinking':
+      case '--effort': {
+        const read = readRequiredValue(args, i, flag, inlineValue, command)
+        const parsed = parseProfileKeyValue(read.value, flag, 'level', command)
+        thinkingOverrides = {
+          ...thinkingOverrides,
+          [parsed.profile]: parsed.value,
+        }
+        i = read.nextIndex
+        break
+      }
+
       case '--sandbox':
         rejectInlineValue(flag, inlineValue, command)
         sandbox = true
@@ -645,6 +712,8 @@ function parseRunOrResume(
       ...(direction !== undefined ? { direction } : {}),
       ...(workspaceMode !== undefined ? { workspaceMode } : {}),
       ...(pool !== undefined ? { pool } : {}),
+      ...(modelOverrides !== undefined ? { modelOverrides } : {}),
+      ...(thinkingOverrides !== undefined ? { thinkingOverrides } : {}),
       ...(sandbox !== undefined ? { sandbox } : {}),
       ...(headless !== undefined ? { headless } : {}),
       ...(output !== undefined ? { output } : {}),
@@ -706,6 +775,8 @@ function parseRunOrResume(
     ...(direction !== undefined ? { direction } : {}),
     ...(workspaceMode !== undefined ? { workspaceMode } : {}),
     ...(pool !== undefined ? { pool } : {}),
+    ...(modelOverrides !== undefined ? { modelOverrides } : {}),
+    ...(thinkingOverrides !== undefined ? { thinkingOverrides } : {}),
     ...(sandbox !== undefined ? { sandbox } : {}),
     ...(headless !== undefined ? { headless } : {}),
     ...(output !== undefined ? { output } : {}),

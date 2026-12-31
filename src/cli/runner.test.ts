@@ -1708,4 +1708,135 @@ console.log(JSON.stringify({ type: 'text', text: 'Done turn.' }))
     expect(resumeFollowUp.exitCode).toBe(0)
     expect(resumeFollowUp.stdout).toContain('RUN_COMPLETED')
   }, 30_000)
+
+  it('applies --model, --thinking, and --effort overrides on sprawl resume and sprawl follow-up without mutating config files', async () => {
+    const tempRoot = makeTempDir('sprawl-e2e-model-override-resume-')
+    const homeDir = join(tempRoot, 'home')
+    const workDir = join(tempRoot, 'work')
+    const scriptsDir = join(tempRoot, 'scripts')
+    mkdirSync(homeDir, { recursive: true })
+    mkdirSync(workDir, { recursive: true })
+    mkdirSync(scriptsDir, { recursive: true })
+
+    const passScript = join(workDir, 'pass.js')
+    writeFileSync(passScript, 'process.exit(0)\n', 'utf8')
+
+    const captureLogPath = join(tempRoot, 'env-captures.jsonl')
+    const agentScript = join(scriptsDir, 'fake-override-agent.mjs')
+    writeExecutableScript(
+      agentScript,
+      `#!${process.execPath}
+import { execFileSync } from 'node:child_process'
+import { appendFileSync } from 'node:fs'
+
+appendFileSync(
+  ${JSON.stringify(captureLogPath)},
+  JSON.stringify({
+    agentId: process.env.SPRAWL_AGENT_ID || '',
+    model: process.env.SPRAWL_MODEL || null,
+    effort: process.env.SPRAWL_EFFORT || null,
+  }) + '\\n',
+  'utf8',
+)
+execFileSync(
+  'sprawl-ctl',
+  ['propose-solution', '--summary', 'Recorded model & effort overrides'],
+  { env: process.env },
+)
+console.log(JSON.stringify({ type: 'text', text: 'Done.' }))
+`,
+    )
+
+    writeProjectConfig(workDir, {
+      defaultPool: ['worker-a'],
+      profiles: {
+        'worker-a': {
+          harness: 'shell',
+          command: agentScript,
+          model: 'config-base-model',
+          effort: 'low',
+        },
+      },
+    })
+    const configPath = join(workDir, '.sprawl', 'config.json')
+    const configBefore = readFileSync(configPath, 'utf8')
+
+    const runId = 'run-e2e-override-resume'
+    const initialRun = await runCli(
+      [
+        'run',
+        'Initial wave with config defaults',
+        '-n',
+        '1',
+        '--max-depth',
+        '1',
+        '--max-agents',
+        '6',
+        '--verify',
+        `"${process.execPath}" "${passScript}"`,
+        '--headless',
+      ],
+      { cwd: workDir, homeDir, runIdFactory: () => runId, stopGraceMs: 250 },
+    )
+    expect(initialRun.exitCode).toBe(0)
+
+    // 1. `sprawl follow-up` with --model and --thinking overrides
+    const followUpRes = await runCli(
+      [
+        'follow-up',
+        runId,
+        'Follow-up wave with thinking override',
+        '--model',
+        'worker-a=override-followup-model',
+        '--thinking',
+        'worker-a=high',
+        '--headless',
+      ],
+      { cwd: workDir, homeDir, stopGraceMs: 250 },
+    )
+    expect(followUpRes.exitCode).toBe(0)
+
+    // 2. `sprawl resume --follow-up` with --model and --effort alias overrides
+    const resumeRes = await runCli(
+      [
+        'resume',
+        runId,
+        '--follow-up',
+        'Resume wave with effort override',
+        '--model',
+        'worker-a=override-resume-model',
+        '--effort',
+        'worker-a=max',
+        '--headless',
+      ],
+      { cwd: workDir, homeDir, stopGraceMs: 250 },
+    )
+    expect(resumeRes.exitCode).toBe(0)
+
+    const captures = readFileSync(captureLogPath, 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) =>
+        z
+          .object({
+            agentId: z.string(),
+            model: z.string().nullable(),
+            effort: z.string().nullable(),
+          })
+          .parse(JSON.parse(line)),
+      )
+
+    expect(captures).toContainEqual(
+      expect.objectContaining({ model: 'config-base-model', effort: 'low' }),
+    )
+    expect(captures).toContainEqual(
+      expect.objectContaining({ model: 'override-followup-model', effort: 'high' }),
+    )
+    expect(captures).toContainEqual(
+      expect.objectContaining({ model: 'override-resume-model', effort: 'max' }),
+    )
+
+    // Config file on disk was never mutated by CLI overrides
+    expect(readFileSync(configPath, 'utf8')).toBe(configBefore)
+  }, 30_000)
 })

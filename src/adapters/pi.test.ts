@@ -93,6 +93,24 @@ afterEach(async () => {
 })
 
 describe('pi helpers & argument builder', () => {
+  it('omits --thinking when profile thinking or effort is literal "default"', () => {
+    const args = buildPiArgs(
+      createBaseOptions('/tmp/ws'),
+      {
+        name: 'pi-default',
+        harness: 'pi',
+        thinking: 'default',
+        effort: 'default',
+      },
+      {
+        sessionDir: '/tmp/run/pi-sessions/agent-1',
+        sessionId: 'agent-1',
+      },
+    )
+    expect(args).not.toContain('--thinking')
+    expect(args).not.toContain('default')
+  })
+
   it('sanitizes session IDs to satisfy pi [A-Za-z0-9._-] start/end alphanumeric rules', () => {
     expect(sanitizePiSessionId('agent-1.2_3')).toBe('agent-1.2_3')
     expect(sanitizePiSessionId('--weird/id!@#--')).toBe('weird-id')

@@ -19,6 +19,7 @@ import {
   setupEphemeralDir,
   spawnManagedProcessWithCleanup,
 } from '@/adapters/process'
+import { getProfileThinkingLevel } from '@/config/schema'
 
 export interface PiDriverOptions {
   readonly command?: string
@@ -136,8 +137,8 @@ export function buildPiArgs(
     args.push('--model', profile.model)
   }
 
-  const thinking = profile.thinking ?? profile.effort
-  if (thinking !== undefined && thinking.length > 0) {
+  const thinking = getProfileThinkingLevel(profile)
+  if (thinking !== undefined) {
     args.push('--thinking', thinking)
   }
 

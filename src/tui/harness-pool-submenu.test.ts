@@ -1,0 +1,461 @@
+import {
+  colorToRgb,
+  CURSOR_MARKER,
+  stripTerminalSequences,
+  visibleWidth,
+} from '@earendil-works/pi-tui'
+import { describe, expect, it } from 'vitest'
+import type { DiscoveredModel } from '@/adapters/models'
+import {
+  formatPoolInlineSummary,
+  formatProfileInlineSummary,
+  HarnessPoolSubmenu,
+} from './harness-pool-submenu'
+import { createExposureTheme } from './theme'
+
+function rgbSequence(
+  theme: ReturnType<typeof createExposureTheme>,
+  token: 'FILTRATION' | 'Z5',
+): string {
+  const { r, g, b } = colorToRgb(theme.colors[token])
+  return `${String(r)};${String(g)};${String(b)}`
+}
+
+async function flushMicrotasks(): Promise<void> {
+  await Promise.resolve()
+  await Promise.resolve()
+}
+
+const STUB_AGY_MODELS: readonly DiscoveredModel[] = [
+  { id: 'gemini-4-neon-high', label: 'Gemini Neon (High)' },
+  { id: 'claude-opus-5-5-high', label: 'Claude Opus 5.5 (High)' },
+]
+
+const STUB_PI_MODELS: readonly DiscoveredModel[] = [
+  {
+    id: 'openai-codex/gpt-6.3-astra',
+    label: 'openai-codex/gpt-6.3-astra',
+    provider: 'openai-codex',
+    contextWindow: '272K',
+    maxOutput: '128K',
+    supportsThinking: true,
+  },
+]
+
+describe('harness-pool-submenu', () => {
+  it('formats inline profile and pool summaries cleanly', () => {
+    expect(
+      formatProfileInlineSummary({
+        harness: 'agy',
+        model: 'claude-opus-5-5-high',
+        effort: 'high',
+      }),
+    ).toBe('claude-opus-5-5-high · high')
+
+    expect(formatProfileInlineSummary({ harness: 'pi', thinking: 'xhigh' })).toBe('default · xhigh')
+    expect(formatProfileInlineSummary({ harness: 'agy', model: 'gemini-4-neon-high' })).toBe(
+      'gemini-4-neon-high',
+    )
+    expect(formatProfileInlineSummary({ harness: 'agy' })).toBeUndefined()
+
+    expect(formatPoolInlineSummary([], {})).toBe('(none detected)')
+    expect(
+      formatPoolInlineSummary(['agy', 'pi'], {
+        agy: { name: 'agy', harness: 'agy', model: 'claude-opus-5-5-high', effort: 'high' },
+        pi: { name: 'pi', harness: 'pi' },
+      }),
+    ).toBe('agy (claude-opus-5-5-high · high), pi')
+  })
+
+  it('displays inline model and thinking summaries across 60/90/140 cols and NO_COLOR while honoring FILTRATION-only focus', () => {
+    for (const color of ['truecolor', 'none'] as const) {
+      const theme = createExposureTheme({ color })
+      const filtrationRgb = rgbSequence(theme, 'FILTRATION')
+
+      const submenu = new HarnessPoolSubmenu({
+        profiles: {
+          agy: {
+            name: 'agy',
+            harness: 'agy',
+            model: 'claude-opus-5-5-high',
+            effort: 'high',
+          },
+          pi: {
+            name: 'pi',
+            harness: 'pi',
+            model: 'openai-codex/gpt-6.3-astra',
+            thinking: 'medium',
+          },
+        },
+        activePool: ['agy', 'pi'],
+        detectedHarnesses: ['agy', 'pi'],
+        theme,
+        discoverModels: async () => [],
+        onDone: () => {},
+      })
+
+      if (color === 'truecolor') {
+        for (const line of submenu.render(90)) {
+          expect(line).not.toContain(filtrationRgb)
+        }
+      }
+
+      submenu.focused = true
+
+      for (const width of [60, 90, 140]) {
+        const lines = submenu.render(width)
+        const plain = stripTerminalSequences(lines.join('\n'))
+        expect(plain).toContain('[✓] agy')
+        expect(plain).toContain('claude-opus-5-5-high · high')
+        expect(plain).toContain('[✓] pi')
+
+        if (color === 'truecolor') {
+          expect(lines[0]).not.toContain(filtrationRgb)
+          const selectedRow = lines.find((l) => stripTerminalSequences(l).includes('[✓] agy'))
+          const unselectedRow = lines.find((l) => stripTerminalSequences(l).includes('[✓] pi'))
+          expect(selectedRow).toContain(filtrationRgb)
+          expect(unselectedRow).not.toContain(filtrationRgb)
+        }
+
+        for (const line of lines) {
+          expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+          if (color === 'none') {
+            expect(line).not.toContain('\u001b[')
+          }
+        }
+      }
+    }
+  })
+
+  it('supports interactive discovered model picking, substring filtering, CLI default, and custom model entry', async () => {
+    for (const color of ['truecolor', 'none'] as const) {
+      const theme = createExposureTheme({ color })
+      let asyncUpdates = 0
+
+      const submenu = new HarnessPoolSubmenu({
+        profiles: {
+          agy: { name: 'agy', harness: 'agy' },
+          pi: { name: 'pi', harness: 'pi' },
+        },
+        activePool: ['agy', 'pi'],
+        detectedHarnesses: ['agy', 'pi'],
+        theme,
+        discoverModels: async (harness) => (harness === 'agy' ? STUB_AGY_MODELS : STUB_PI_MODELS),
+        onAsyncUpdate: () => {
+          asyncUpdates += 1
+        },
+        onDone: () => {},
+      })
+      submenu.focused = true
+
+      // Press 'e' on agy -> configure profile
+      submenu.handleInput('e')
+      expect(submenu.getMode()).toBe('edit')
+      await flushMicrotasks()
+      expect(asyncUpdates).toBeGreaterThanOrEqual(1)
+
+      // Enter opens filterable SelectList Model Picker
+      submenu.handleInput('\r')
+      expect(submenu.getMode()).toBe('model-picker')
+
+      for (const width of [60, 90, 140]) {
+        const pickerLines = submenu.render(width)
+        const joined = pickerLines.join('\n')
+        expect(joined).toContain(CURSOR_MARKER)
+        const plain = stripTerminalSequences(joined)
+        expect(plain).toContain('(CLI default)')
+        expect(plain).toContain('(custom model…)')
+        expect(plain).toContain('claude-opus-5-5-high')
+        for (const line of pickerLines) {
+          expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+          if (color === 'none') {
+            expect(line).not.toContain('\u001b[')
+          }
+        }
+      }
+
+      // Filter by 'opus' and press Enter -> selects discovered claude-opus-5-5-high
+      for (const ch of 'opus') {
+        submenu.handleInput(ch)
+      }
+      submenu.handleInput('\r')
+      expect(submenu.getMode()).toBe('edit')
+      expect(submenu.getProfiles()['agy']?.model).toBe('claude-opus-5-5-high')
+
+      // Re-open picker and select (custom model…) -> type custom model ID
+      submenu.handleInput('\r')
+      expect(submenu.getMode()).toBe('model-picker')
+      for (const ch of 'my-custom-model-v2') {
+        submenu.handleInput(ch)
+      }
+      // Only '(custom model…)' remains when no discovered model matches
+      submenu.handleInput('\r')
+      expect(submenu.getMode()).toBe('custom-model')
+      const customLines = submenu.render(90)
+      expect(customLines.join('\n')).toContain(CURSOR_MARKER)
+      // Pre-seeded with filter text -> confirm immediately with Enter
+      submenu.handleInput('\r')
+      expect(submenu.getMode()).toBe('edit')
+      expect(submenu.getProfiles()['agy']?.model).toBe('my-custom-model-v2')
+
+      // Re-open picker and select (CLI default) (first item) -> clears model
+      submenu.handleInput('\r')
+      // Move up to index 0 ('(CLI default)') from current custom item
+      for (let i = 0; i < 2; i += 1) {
+        submenu.handleInput('\u001b[A')
+      }
+      submenu.handleInput('\r')
+      expect(submenu.getMode()).toBe('edit')
+      expect(submenu.getProfiles()['agy']?.model).toBeUndefined()
+    }
+  })
+
+  it('cycles harness-specific thinking levels and persists cleanly to effort vs thinking while clearing opposing legacy field', () => {
+    const theme = createExposureTheme({ color: 'truecolor' })
+    const submenu = new HarnessPoolSubmenu({
+      profiles: {
+        agy: { name: 'agy', harness: 'agy', thinking: 'low' },
+        pi: { name: 'pi', harness: 'pi', effort: 'low' },
+      },
+      activePool: ['agy', 'pi'],
+      detectedHarnesses: ['agy', 'pi'],
+      theme,
+      discoverModels: async () => [],
+      onDone: () => {},
+    })
+    submenu.focused = true
+
+    // Edit agy: move to Thinking field, cycle forward (low -> medium -> high -> xhigh)
+    submenu.handleInput('e')
+    submenu.handleInput('\t')
+    submenu.handleInput(' ') // medium
+    submenu.handleInput(' ') // high
+    submenu.handleInput(' ') // xhigh
+    const agyProfile = submenu.getProfiles()['agy']
+    expect(agyProfile?.effort).toBe('xhigh')
+    expect(agyProfile?.thinking).toBeUndefined()
+
+    // Cycle back to default (max -> default) clears both
+    submenu.handleInput(' ') // max
+    submenu.handleInput(' ') // default
+    expect(submenu.getProfiles()['agy']?.effort).toBeUndefined()
+    expect(submenu.getProfiles()['agy']?.thinking).toBeUndefined()
+    submenu.handleInput('\u001b') // back to list
+
+    // Move to pi (index 1) and edit thinking -> persists to `thinking`, clears legacy `effort`
+    submenu.handleInput('j')
+    submenu.handleInput('e')
+    submenu.handleInput('\t')
+    // pi levels: default, off, minimal, low, medium, high, xhigh, max (starts at legacy 'low')
+    submenu.handleInput('\u001b[D') // Left -> minimal
+    const piMinimal = submenu.getProfiles()['pi']
+    expect(piMinimal?.thinking).toBe('minimal')
+    expect(piMinimal?.effort).toBeUndefined()
+  })
+
+  it('adds, duplicates, and deletes custom profiles (including multiple agy profiles) with validation guards', () => {
+    const theme = createExposureTheme({ color: 'none' })
+    let donePayload:
+      | {
+          readonly activePool: readonly string[]
+          readonly profiles: Readonly<Record<string, { harness: string; model?: string }>>
+        }
+      | undefined
+
+    const submenu = new HarnessPoolSubmenu({
+      profiles: {
+        agy: { name: 'agy', harness: 'agy', model: 'gemini-4-neon-high', effort: 'high' },
+        pi: { name: 'pi', harness: 'pi' },
+      },
+      activePool: ['agy', 'pi'],
+      detectedHarnesses: ['agy', 'pi'],
+      theme,
+      discoverModels: async () => [],
+      onDone: (res) => {
+        donePayload = res
+      },
+    })
+    submenu.focused = true
+
+    // Press 'a' while on agy -> Add Custom Profile defaults harness to agy
+    submenu.handleInput('a')
+    expect(submenu.getMode()).toBe('add')
+
+    // Reject empty name
+    submenu.handleInput('\r')
+    expect(submenu.getMode()).toBe('add')
+    expect(stripTerminalSequences(submenu.render(90).join('\n'))).toContain('cannot be empty')
+
+    // Reject duplicate name 'agy'
+    for (const ch of 'agy') {
+      submenu.handleInput(ch)
+    }
+    submenu.handleInput('\r')
+    expect(submenu.getMode()).toBe('add')
+    expect(stripTerminalSequences(submenu.render(90).join('\n'))).toContain('already exists')
+
+    // Replace with 'agy-opus' and confirm -> created, active, selected
+    submenu.handleInput('\u0015')
+    for (const ch of 'agy-opus') {
+      submenu.handleInput(ch)
+    }
+    submenu.handleInput('\r')
+    expect(submenu.getMode()).toBe('list')
+    expect(submenu.getProfiles()['agy-opus']?.harness).toBe('agy')
+    expect(submenu.getActivePool()).toContain('agy-opus')
+
+    // Press 'c' to duplicate 'agy-opus' -> creates 'agy-opus-2'
+    submenu.handleInput('c')
+    expect(submenu.getProfiles()['agy-opus-2']?.harness).toBe('agy')
+    expect(submenu.getActivePool()).toContain('agy-opus-2')
+
+    // Press 'd' to delete custom 'agy-opus-2' -> removed cleanly
+    submenu.handleInput('d')
+    expect(submenu.getProfiles()['agy-opus-2']).toBeUndefined()
+    expect(submenu.getActivePool()).not.toContain('agy-opus-2')
+
+    // Built-in profile 'agy' (now at cursor index 1 after deleting 'agy-opus-2') cannot be deleted
+    submenu.handleInput('d')
+    expect(submenu.getProfiles()['agy']).toBeDefined()
+    expect(submenu.getNotice()).toContain('cannot be deleted')
+
+    // Kitty Space toggles active state of 'agy' + Esc returns result
+    submenu.handleInput('\u001b[32u')
+    expect(submenu.getActivePool()).not.toContain('agy')
+    submenu.handleInput('\u001b')
+    expect(donePayload?.profiles['agy-opus']?.harness).toBe('agy')
+    expect(donePayload?.activePool).toEqual(['pi', 'agy-opus'])
+  })
+
+  it('keeps footer hints untruncated across 52/60/90/140 cols in list and edit modes', () => {
+    for (const color of ['truecolor', 'none'] as const) {
+      const theme = createExposureTheme({ color })
+      const pool = new HarnessPoolSubmenu({
+        profiles: { agy: { name: 'agy', harness: 'agy' }, pi: { name: 'pi', harness: 'pi' } },
+        activePool: ['agy', 'pi'],
+        detectedHarnesses: ['agy', 'pi'],
+        theme,
+        discoverModels: async () => [],
+        onDone: () => {},
+      })
+      pool.focused = true
+
+      for (const width of [52, 60, 90, 140]) {
+        const listLines = pool.render(width)
+        const listFooter = stripTerminalSequences(listLines[listLines.length - 1] ?? '')
+        expect(listFooter).toContain('[Esc] Done')
+        expect(listFooter).not.toContain('…')
+        for (const line of listLines) {
+          expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+          if (color === 'none') {
+            expect(line).not.toContain('\u001b[')
+          }
+        }
+      }
+
+      pool.handleInput('e')
+      for (const width of [52, 60, 90, 140]) {
+        const editLines = pool.render(width)
+        const editFooter = stripTerminalSequences(editLines[editLines.length - 1] ?? '')
+        expect(editFooter).toContain('[Esc] Back')
+        expect(editFooter).not.toContain('…')
+        for (const line of editLines) {
+          expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+          if (color === 'none') {
+            expect(line).not.toContain('\u001b[')
+          }
+        }
+      }
+    }
+  })
+
+  it('supports interactive shell [c] custom effort entry and clearing', () => {
+    const theme = createExposureTheme({ color: 'none' })
+    const submenu = new HarnessPoolSubmenu({
+      profiles: {
+        'custom-sh': { name: 'custom-sh', harness: 'shell', command: './scripts/agent.sh' },
+        agy: { name: 'agy', harness: 'agy' },
+      },
+      activePool: ['custom-sh'],
+      detectedHarnesses: ['agy'],
+      theme,
+      discoverModels: async () => [],
+      onDone: () => {},
+    })
+    submenu.focused = true
+
+    // Custom profiles are ordered first -> 'custom-sh' is at index 0
+    submenu.handleInput('e')
+    expect(submenu.getMode()).toBe('edit')
+    // Move to Thinking field and press 'c' to enter custom SPRAWL_EFFORT
+    submenu.handleInput('\t')
+    submenu.handleInput('c')
+    expect(submenu.getMode()).toBe('custom-thinking')
+    const customView = stripTerminalSequences(submenu.render(90).join('\n'))
+    expect(customView).toContain('CUSTOM EFFORT · custom-sh')
+    expect(customView).toContain('SPRAWL_EFFORT')
+
+    for (const ch of 'budget-4096') {
+      submenu.handleInput(ch)
+    }
+    submenu.handleInput('\r')
+    expect(submenu.getMode()).toBe('edit')
+    expect(submenu.getProfiles()['custom-sh']?.effort).toBe('budget-4096')
+
+    // Esc from custom-thinking keeps current value unchanged
+    submenu.handleInput('c')
+    expect(submenu.getMode()).toBe('custom-thinking')
+    submenu.handleInput('x')
+    submenu.handleInput('\u001b')
+    expect(submenu.getMode()).toBe('edit')
+    expect(submenu.getProfiles()['custom-sh']?.effort).toBe('budget-4096')
+
+    // Clearing custom-thinking value resets effort to undefined (default)
+    submenu.handleInput('c')
+    submenu.handleInput('\u0015')
+    submenu.handleInput('\r')
+    expect(submenu.getMode()).toBe('edit')
+    expect(submenu.getProfiles()['custom-sh']?.effort).toBeUndefined()
+  })
+
+  it('aborts in-flight model discovery on submenu dismissal and ignores stale async completions', async () => {
+    const theme = createExposureTheme({ color: 'truecolor' })
+    let capturedSignal: AbortSignal | undefined
+    let resolveDiscovery: ((models: readonly DiscoveredModel[]) => void) | undefined
+    let asyncUpdates = 0
+
+    const submenu = new HarnessPoolSubmenu({
+      profiles: { agy: { name: 'agy', harness: 'agy' } },
+      activePool: ['agy'],
+      detectedHarnesses: ['agy'],
+      theme,
+      discoverModels: (_harness, opts) => {
+        capturedSignal = opts?.signal
+        return new Promise<readonly DiscoveredModel[]>((resolve) => {
+          resolveDiscovery = resolve
+        })
+      },
+      onAsyncUpdate: () => {
+        asyncUpdates += 1
+      },
+      onDone: () => {},
+    })
+    submenu.focused = true
+
+    // Enter edit mode triggers discovery with an active AbortSignal
+    submenu.handleInput('e')
+    expect(capturedSignal).toBeDefined()
+    expect(capturedSignal?.aborted).toBe(false)
+
+    // Exit edit -> list, then Esc dismisses submenu -> aborts signal immediately
+    submenu.handleInput('\u001b')
+    expect(capturedSignal?.aborted).toBe(false)
+    submenu.handleInput('\u001b')
+    expect(capturedSignal?.aborted).toBe(true)
+
+    // Late resolution after dismissal must not trigger onAsyncUpdate
+    resolveDiscovery?.(STUB_AGY_MODELS)
+    await flushMicrotasks()
+    expect(asyncUpdates).toBe(0)
+  })
+})

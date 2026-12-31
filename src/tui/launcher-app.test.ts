@@ -5,6 +5,16 @@ import { ExposureLauncherTui } from './launcher-app'
 import { createLauncherDraft, type LauncherAction, type RecentRunItem } from './launcher-types'
 import { VirtualTerminal } from './virtual-terminal'
 
+function openPoolEditMode(term: VirtualTerminal): void {
+  // Tab to settings -> move down 7 times to Harness pool (index 7) -> Enter -> 'e' (triggers discovery)
+  term.sendInput('\t')
+  for (let i = 0; i < 7; i += 1) {
+    term.sendInput('\u001b[B')
+  }
+  term.sendInput('\r')
+  term.sendInput('e')
+}
+
 function sendSgrClick(term: VirtualTerminal, x: number, y: number): void {
   const col = String(x + 1)
   const row = String(y + 1)
@@ -638,5 +648,82 @@ describe('ExposureLauncherTui', () => {
         prompt: 'narrow check',
       })
     }
+  })
+
+  it('aborts in-flight model discovery on ExposureLauncherTui.stop(), Ctrl+C, and submenu dismissal', async () => {
+    // 1. Ctrl+C aborts in-flight discovery cleanly
+    let ctrlCSignal: AbortSignal | undefined
+    const term1 = new VirtualTerminal({ columns: 140, rows: 34 })
+    const launcher1 = new ExposureLauncherTui({
+      draft: makeDraft(),
+      recentRuns: [],
+      workspaceLabel: 'sprawl',
+      workspaceMode: 'repo',
+      terminal: term1,
+      themeOptions: { color: 'none' },
+      discoverModels: (_harness, opts) => {
+        ctrlCSignal = opts?.signal
+        return new Promise(() => {})
+      },
+      onSaveDefaults: () => {},
+    })
+    const p1 = launcher1.run()
+    openPoolEditMode(term1)
+    expect(ctrlCSignal).toBeDefined()
+    expect(ctrlCSignal?.aborted).toBe(false)
+
+    term1.sendInput('\u0003') // Ctrl+C
+    expect(await p1).toEqual({ kind: 'quit' })
+    expect(ctrlCSignal?.aborted).toBe(true)
+
+    // 2. Direct ExposureLauncherTui.stop() aborts in-flight discovery cleanly
+    let stopSignal: AbortSignal | undefined
+    const term2 = new VirtualTerminal({ columns: 140, rows: 34 })
+    const launcher2 = new ExposureLauncherTui({
+      draft: makeDraft(),
+      recentRuns: [],
+      workspaceLabel: 'sprawl',
+      workspaceMode: 'repo',
+      terminal: term2,
+      themeOptions: { color: 'none' },
+      discoverModels: (_harness, opts) => {
+        stopSignal = opts?.signal
+        return new Promise(() => {})
+      },
+      onSaveDefaults: () => {},
+    })
+    launcher2.start()
+    openPoolEditMode(term2)
+    expect(stopSignal).toBeDefined()
+    expect(stopSignal?.aborted).toBe(false)
+
+    launcher2.stop()
+    expect(stopSignal?.aborted).toBe(true)
+
+    // 3. Dismissing submenu via focus zone switch (clicking prompt) aborts discovery while keeping launcher open
+    let dismissSignal: AbortSignal | undefined
+    const term3 = new VirtualTerminal({ columns: 140, rows: 34 })
+    const launcher3 = new ExposureLauncherTui({
+      draft: makeDraft(),
+      recentRuns: [],
+      workspaceLabel: 'sprawl',
+      workspaceMode: 'repo',
+      terminal: term3,
+      themeOptions: { color: 'none' },
+      discoverModels: (_harness, opts) => {
+        dismissSignal = opts?.signal
+        return new Promise(() => {})
+      },
+      onSaveDefaults: () => {},
+    })
+    launcher3.start()
+    openPoolEditMode(term3)
+    expect(dismissSignal).toBeDefined()
+    expect(dismissSignal?.aborted).toBe(false)
+
+    launcher3.configurator.setFocusZone('prompt')
+    expect(dismissSignal?.aborted).toBe(true)
+    expect(launcher3.configurator.hasActiveSubmenu()).toBe(false)
+    launcher3.stop()
   })
 })

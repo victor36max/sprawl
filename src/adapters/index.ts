@@ -108,3 +108,21 @@ export {
   type DriverRegistryOptions,
   type ProbedDriverAvailability,
 } from '@/adapters/registry'
+
+export {
+  applyProfileThinkingLevel,
+  clearModelDiscoveryCache,
+  CURATED_MODELS_BY_HARNESS,
+  DEFAULT_MODEL_DISCOVERY_TIMEOUT_MS,
+  getCuratedModelsForHarness,
+  getNativeThinkingField,
+  getProfileThinkingLevel,
+  getThinkingLevelsForHarness,
+  isValidThinkingLevelForHarness,
+  listAvailableModels,
+  parseAgyModelsOutput,
+  parsePiListModelsOutput,
+  THINKING_LEVELS_BY_HARNESS,
+  type DiscoveredModel,
+  type ListAvailableModelsOptions,
+} from '@/adapters/models'

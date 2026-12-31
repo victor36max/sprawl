@@ -2,10 +2,14 @@ import { readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { parseDurationMs } from '@/config/duration'
-import { resolveHarnessPool, type ResolvedHarnessPool } from '@/config/pool'
+import { isBuiltinHarnessName, resolveHarnessPool, type ResolvedHarnessPool } from '@/config/pool'
 import {
+  AUTO_DETECT_HARNESSES,
   ConfigError,
   DEFAULT_RUN_CONFIG,
+  applyProfileThinkingLevel,
+  getThinkingLevelsForHarness,
+  isValidThinkingLevelForHarness,
   normalizeHarnessProfile,
   parseConfigObject,
   type AutoDetectHarnessKind,
@@ -32,6 +36,8 @@ export interface CliConfigOverrides {
   readonly direction?: VerifyDirection
   readonly workspaceMode?: WorkspaceModeOption
   readonly pool?: readonly string[]
+  readonly modelOverrides?: Readonly<Record<string, string>>
+  readonly thinkingOverrides?: Readonly<Record<string, string>>
   readonly sandbox?: boolean
   readonly headless?: boolean
   readonly output?: string
@@ -135,7 +141,7 @@ export function readConfigFile(filePath: string): ConfigFile | undefined {
 function mergeProfileMaps(
   userConfig?: ConfigFile,
   projectConfig?: ConfigFile,
-): Readonly<Record<string, HarnessProfile>> {
+): Record<string, HarnessProfile> {
   const merged: Record<string, HarnessProfile> = {}
 
   if (userConfig?.profiles !== undefined) {
@@ -151,6 +157,84 @@ function mergeProfileMaps(
   }
 
   return merged
+}
+
+function formatOverrideProfilesHint(profiles: Readonly<Record<string, HarnessProfile>>): string {
+  const configured = Object.keys(profiles)
+  const builtins = AUTO_DETECT_HARNESSES.join(', ')
+  if (configured.length === 0) {
+    return `Built-in harness names: ${builtins}.`
+  }
+  return `Configured profiles: ${configured.join(', ')} (built-in harness names: ${builtins}).`
+}
+
+function resolveOverrideTargetProfile(
+  profileName: string,
+  profiles: Readonly<Record<string, HarnessProfile>>,
+  flagLabel: string,
+): HarnessProfile {
+  if (Object.hasOwn(profiles, profileName)) {
+    const existing = profiles[profileName]
+    if (existing !== undefined) {
+      return existing
+    }
+  }
+  if (isBuiltinHarnessName(profileName)) {
+    return { name: profileName, harness: profileName }
+  }
+  throw new ConfigError(
+    'UNKNOWN_PROFILE',
+    `Unknown harness profile "${profileName}" in ${flagLabel}. ${formatOverrideProfilesHint(profiles)}`,
+  )
+}
+
+function applyCliProfileOverrides(
+  baseProfiles: Record<string, HarnessProfile>,
+  cli?: CliConfigOverrides,
+): Readonly<Record<string, HarnessProfile>> {
+  const profiles: Record<string, HarnessProfile> = { ...baseProfiles }
+
+  if (cli?.modelOverrides !== undefined) {
+    for (const [rawName, rawModel] of Object.entries(cli.modelOverrides)) {
+      const profileName = rawName.trim()
+      const model = rawModel.trim()
+      if (profileName.length === 0 || model.length === 0) {
+        throw new ConfigError(
+          'INVALID_OPTIONS',
+          'Invalid --model override: expected "<profile>=<model>" with non-empty profile and model.',
+        )
+      }
+      const target = resolveOverrideTargetProfile(profileName, profiles, '--model')
+      profiles[profileName] = {
+        ...target,
+        model,
+      }
+    }
+  }
+
+  if (cli?.thinkingOverrides !== undefined) {
+    for (const [rawName, rawLevel] of Object.entries(cli.thinkingOverrides)) {
+      const profileName = rawName.trim()
+      const level = rawLevel.trim()
+      if (profileName.length === 0 || level.length === 0) {
+        throw new ConfigError(
+          'INVALID_OPTIONS',
+          'Invalid --thinking/--effort override: expected "<profile>=<level>" with non-empty profile and level.',
+        )
+      }
+      const target = resolveOverrideTargetProfile(profileName, profiles, '--thinking/--effort')
+      if (!isValidThinkingLevelForHarness(target.harness, level)) {
+        const valid = getThinkingLevelsForHarness(target.harness).join(', ')
+        throw new ConfigError(
+          'INVALID_OPTIONS',
+          `Invalid thinking/effort level "${level}" for profile "${profileName}" (harness: ${target.harness}). Valid levels: ${valid}.`,
+        )
+      }
+      profiles[profileName] = applyProfileThinkingLevel(target, level)
+    }
+  }
+
+  return profiles
 }
 
 export function mergeConfigLayers(layers: {
@@ -202,7 +286,7 @@ export function mergeConfigLayers(layers: {
 
   const configDefaultPool = project?.defaultPool ?? user?.defaultPool
   const criticProfile = project?.criticProfile ?? user?.criticProfile
-  const profiles = mergeProfileMaps(user, project)
+  const profiles = applyCliProfileOverrides(mergeProfileMaps(user, project), cli)
 
   if (deferVerifyValidation) {
     if (
@@ -266,8 +350,11 @@ export function loadRunConfig(options: LoadRunConfigOptions = {}): ResolvedRunCo
       : {}),
   })
 
+  const configuredProfileNames = Object.keys(mergeProfileMaps(userConfig, projectConfig))
+
   const pool = resolveHarnessPool({
     profiles: merged.profiles,
+    configuredProfileNames,
     ...(merged.cliPool !== undefined ? { cliPool: merged.cliPool } : {}),
     ...(merged.configDefaultPool !== undefined
       ? { configDefaultPool: merged.configDefaultPool }

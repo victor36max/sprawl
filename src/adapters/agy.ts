@@ -19,6 +19,7 @@ import {
   setupEphemeralDir,
   spawnManagedProcessWithCleanup,
 } from '@/adapters/process'
+import { getProfileThinkingLevel } from '@/config/schema'
 
 export interface AgyDriverOptions {
   readonly command?: string
@@ -117,8 +118,8 @@ export function buildAgyArgs(
   if (profile.model !== undefined && profile.model.length > 0) {
     args.push('--model', profile.model)
   }
-  const effort = profile.effort ?? profile.thinking
-  if (effort !== undefined && effort.length > 0) {
+  const effort = getProfileThinkingLevel(profile)
+  if (effort !== undefined) {
     args.push('--effort', effort)
   }
   if (profile.extraArgs !== undefined && profile.extraArgs.length > 0) {

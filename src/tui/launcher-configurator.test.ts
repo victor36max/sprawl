@@ -443,4 +443,115 @@ describe('RunConfiguratorPane', () => {
     expect(stateChanges).toBeGreaterThan(changesBeforePoolClose)
     expect(getPromptActionCell()).toContain(filtrationRgb)
   })
+
+  it('displays inline model + thinking in Launcher Harness Pool, picks discovered models, adds second agy profile, and saves defaults', async () => {
+    for (const color of ['truecolor', 'none'] as const) {
+      const terminal = new VirtualTerminal({ columns: 140, rows: 36 })
+      const tui = new TuiAltScreen(terminal, false, undefined, { mouse: false })
+      const theme = createExposureTheme({ color })
+      const saved: Array<{ scope: ConfigScope; config: ConfigFile }> = []
+
+      const initial = makeDraft()
+      const pane = new RunConfiguratorPane(
+        tui,
+        {
+          ...initial,
+          profiles: {
+            agy: { name: 'agy', harness: 'agy', model: 'gemini-4-neon-high', effort: 'medium' },
+            pi: { name: 'pi', harness: 'pi' },
+          },
+        },
+        theme,
+        {
+          discoverModels: async (harness) =>
+            harness === 'agy'
+              ? [
+                  { id: 'gemini-4-neon-high', label: 'Gemini Neon (High)' },
+                  { id: 'claude-opus-5-5-high', label: 'Claude Opus 5.5 (High)' },
+                ]
+              : [],
+          onLaunch: () => {},
+          onSaveDefaults: (config, scope) => {
+            saved.push({ scope, config })
+            return '/tmp/.sprawl/config.json'
+          },
+        },
+      )
+      pane.focused = true
+
+      // Launcher Harness pool row shows inline model + thinking summary at 60/90/140 cols
+      for (const width of [60, 90, 140]) {
+        const lines = pane.render(width)
+        const plain = stripTerminalSequences(lines.join('\n'))
+        expect(plain).toContain('Harness pool')
+        expect(plain).toContain('agy (gemini-4-neon-high')
+        for (const line of lines) {
+          expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+          if (color === 'none') {
+            expect(line).not.toContain('\u001b[')
+          }
+        }
+      }
+
+      // Open Harness pool submenu (Tab -> down x7 -> Enter)
+      pane.handleInput('\t')
+      for (let i = 0; i < 7; i += 1) {
+        pane.handleInput('\u001b[B')
+      }
+      pane.handleInput('\r')
+      expect(pane.hasActiveSubmenu()).toBe(true)
+
+      // Add a second agy profile ('agy-opus'): 'a' -> type 'agy-opus' -> Enter
+      pane.handleInput('a')
+      for (const ch of 'agy-opus') {
+        pane.handleInput(ch)
+      }
+      pane.handleInput('\r')
+
+      // Configure 'agy-opus': 'e' -> await discovery -> Enter (Model Picker) -> filter 'opus' -> Enter
+      pane.handleInput('e')
+      await Promise.resolve()
+      await Promise.resolve()
+      pane.handleInput('\r')
+      for (const ch of 'opus') {
+        pane.handleInput(ch)
+      }
+      pane.handleInput('\r')
+
+      // Cycle Thinking to 'high' (default -> none -> low -> medium -> high = 4x Space)
+      pane.handleInput('\t')
+      for (let i = 0; i < 4; i += 1) {
+        pane.handleInput(' ')
+      }
+
+      // Esc back to pool list -> Esc closes submenu back to Launcher
+      pane.handleInput('\u001b')
+      pane.handleInput('\u001b')
+      expect(pane.hasActiveSubmenu()).toBe(false)
+
+      // Draft now holds both agy profiles and activePool includes agy-opus
+      expect(pane.getDraft().profiles['agy-opus']).toEqual({
+        name: 'agy-opus',
+        harness: 'agy',
+        model: 'claude-opus-5-5-high',
+        effort: 'high',
+      })
+      expect(pane.getDraft().activePool).toEqual(['agy', 'pi', 'agy-opus'])
+
+      // Ctrl+S saves both agy profiles to ConfigFile
+      pane.handleInput('\u0013')
+      expect(saved).toHaveLength(1)
+      expect(saved[0]?.config.defaultPool).toEqual(['agy', 'pi', 'agy-opus'])
+      expect(saved[0]?.config.profiles?.['agy']).toEqual({
+        harness: 'agy',
+        model: 'gemini-4-neon-high',
+        effort: 'medium',
+      })
+      expect(saved[0]?.config.profiles?.['agy-opus']).toEqual({
+        harness: 'agy',
+        model: 'claude-opus-5-5-high',
+        effort: 'high',
+      })
+    }
+  })
 })

@@ -140,4 +140,28 @@ describe('config schema validation', () => {
     expect('model' in profile).toBe(false)
     expect('thinking' in profile).toBe(false)
   })
+
+  it('strips literal "default" from effort and thinking in normalizeHarnessProfile', () => {
+    const agyDefault = normalizeHarnessProfile('agy-default', {
+      harness: 'agy',
+      effort: 'default',
+      thinking: ' default ',
+    })
+    expect(agyDefault).toEqual({
+      name: 'agy-default',
+      harness: 'agy',
+    })
+    expect('effort' in agyDefault).toBe(false)
+    expect('thinking' in agyDefault).toBe(false)
+
+    const piDefault = normalizeHarnessProfile('pi-default', {
+      harness: 'pi',
+      thinking: 'default',
+    })
+    expect(piDefault).toEqual({
+      name: 'pi-default',
+      harness: 'pi',
+    })
+    expect('thinking' in piDefault).toBe(false)
+  })
 })
