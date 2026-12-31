@@ -1572,4 +1572,91 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
       }
     }
   })
+
+  it('toggles compact vs verbose Stream tool previews with v only when Stream tab/pane is active across wide, narrow, and read-only inspect modes', () => {
+    const multiLineOut = Array.from({ length: 10 }, (_, i) => `row-${String(i + 1)} payload`).join(
+      '\n',
+    )
+    const structuredStreamState = createRunningState({
+      streamEntries: [
+        {
+          id: 'st-call',
+          agentId: 'a1.2',
+          timestamp: '10:04:12',
+          kind: 'tool',
+          eventKind: 'tool_call',
+          toolCallId: 'tc-v1',
+          toolName: 'run_command',
+          toolArgs: { CommandLine: 'bun test' },
+          toolSummary: 'bun test',
+          text: 'run_command bun test',
+        },
+        {
+          id: 'st-res',
+          agentId: 'a1.2',
+          timestamp: '10:04:13',
+          kind: 'tool',
+          eventKind: 'tool_result',
+          toolCallId: 'tc-v1',
+          toolName: 'run_command',
+          toolOutput: multiLineOut,
+          toolSummary: '10 lines · 150 B',
+          isError: false,
+          text: '10 lines · 150 B',
+        },
+      ],
+    })
+
+    // Wide live mode: 'v' does nothing on #findings, toggles on [4] Stream
+    const wideTerm = new VirtualTerminal({ columns: 140, rows: 30 })
+    const wideApp = new ExposureRecordTui({
+      state: structuredStreamState,
+      terminal: wideTerm,
+      themeOptions: { color: 'none' },
+    })
+    wideApp.start()
+    expect(wideApp.getActiveTab()).toBe('findings')
+    wideTerm.sendInput('v')
+    expect(wideApp.isStreamVerbose()).toBe(false)
+
+    wideTerm.sendInput('4')
+    expect(wideApp.getActiveTab()).toBe('stream')
+    wideApp.tui.renderNow()
+    const compactWide = wideApp.tui.getScreenLines().map(stripTerminalSequences).join('\n')
+    expect(compactWide).toContain('Compact')
+    expect(compactWide).toContain('row-1 payload')
+    expect(compactWide).not.toContain('row-9 payload')
+
+    wideTerm.sendInput('v')
+    expect(wideApp.isStreamVerbose()).toBe(true)
+    wideApp.tui.renderNow()
+    const verboseWide = wideApp.tui.getScreenLines().map(stripTerminalSequences).join('\n')
+    expect(verboseWide).toContain('Verbose')
+    expect(verboseWide).toContain('row-9 payload')
+    wideApp.stop(false)
+
+    // Narrow read-only inspect mode (60 cols): 'v' ignored on [0] Tree, active on [4] Stream
+    const narrowTerm = new VirtualTerminal({ columns: 60, rows: 28 })
+    const narrowApp = new ExposureRecordTui({
+      state: { ...structuredStreamState, readOnly: true },
+      terminal: narrowTerm,
+      themeOptions: { color: 'truecolor', appearance: 'light' },
+      initialNarrowPane: 'tree',
+    })
+    narrowApp.start()
+    narrowTerm.sendInput('v')
+    expect(narrowApp.isStreamVerbose()).toBe(false)
+
+    narrowTerm.sendInput('4')
+    expect(narrowApp.getNarrowPane()).toBe('stream')
+    narrowTerm.sendInput('v')
+    expect(narrowApp.isStreamVerbose()).toBe(true)
+    narrowApp.tui.renderNow()
+    const narrowLines = narrowApp.tui.getScreenLines()
+    for (const line of narrowLines) {
+      expect(visibleWidth(line)).toBeLessThanOrEqual(60)
+    }
+    expect(narrowLines.map(stripTerminalSequences).join('\n')).toContain('row-9 payload')
+    narrowApp.stop(false)
+  })
 })

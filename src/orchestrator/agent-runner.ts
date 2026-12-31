@@ -15,6 +15,12 @@ import {
   isUnfencedHtmlErrorPayload,
   summarizeErrorMessage,
 } from '@/adapters/error-summary'
+import {
+  formatToolCallSummary,
+  sanitizeToolArgsForStream,
+  summarizeToolCallTarget,
+  summarizeToolOutput,
+} from '@/adapters/tool-summary'
 import type { ResolvedRunConfig } from '@/config/loader'
 import type { ProfileHealthTracker } from '@/orchestrator/profile-health'
 import { buildWorkerInitialPrompt, buildWorkerSystemPrompt } from '@/orchestrator/prompts'
@@ -623,6 +629,7 @@ export class AgentRunner {
     let turnTokensOut = 0
     let turnProducedOutput = false
     let sessionTokensOut = 0
+    let currentTurnNumber = (this.store.getAgent(agentId)?.turnCount ?? 0) + 1
 
     try {
       for await (const event of handle.events()) {
@@ -674,6 +681,7 @@ export class AgentRunner {
                 agentId,
                 kind: 'error',
                 text: detail,
+                turnNumber: currentTurnNumber,
               })
               continue
             }
@@ -692,6 +700,7 @@ export class AgentRunner {
               agentId,
               kind: 'text',
               text: event.text,
+              turnNumber: currentTurnNumber,
             })
           }
           continue
@@ -701,17 +710,20 @@ export class AgentRunner {
           turnProducedOutput = true
           turnUsedTools = true
           this.watchdog.recordActivity(agentId)
+          const sanitizedArgs = sanitizeToolArgsForStream(event.toolArgs)
+          const toolSummary = summarizeToolCallTarget(event.toolName, sanitizedArgs)
           this.callbacks.emit({
             type: 'agent_output',
             runId: this.runId,
             timestamp: nowIso(this.clock),
             agentId,
             kind: 'tool_call',
-            text:
-              event.toolName !== undefined
-                ? `tool_call ${event.toolName}`
-                : (event.text ?? 'tool_call'),
+            text: formatToolCallSummary(event.toolName, sanitizedArgs, event.text),
+            ...(event.toolCallId !== undefined ? { toolCallId: event.toolCallId } : {}),
             ...(event.toolName !== undefined ? { toolName: event.toolName } : {}),
+            ...(sanitizedArgs !== undefined ? { toolArgs: sanitizedArgs } : {}),
+            ...(toolSummary !== undefined ? { toolSummary } : {}),
+            turnNumber: currentTurnNumber,
           })
           continue
         }
@@ -720,14 +732,24 @@ export class AgentRunner {
           turnProducedOutput = true
           turnUsedTools = true
           this.watchdog.recordActivity(agentId)
+          const isError = event.isError === true
+          const rawOutput = event.toolOutput ?? event.text
+          const summarized = summarizeToolOutput(rawOutput, isError)
           this.callbacks.emit({
             type: 'agent_output',
             runId: this.runId,
             timestamp: nowIso(this.clock),
             agentId,
             kind: 'tool_result',
-            text: event.toolOutput ?? event.text ?? 'tool_result',
+            text: summarized.summary,
+            ...(event.toolCallId !== undefined ? { toolCallId: event.toolCallId } : {}),
             ...(event.toolName !== undefined ? { toolName: event.toolName } : {}),
+            toolSummary: summarized.statsLabel,
+            ...(summarized.boundedOutput !== undefined
+              ? { toolOutput: summarized.boundedOutput }
+              : {}),
+            isError,
+            turnNumber: currentTurnNumber,
           })
           continue
         }
@@ -773,6 +795,7 @@ export class AgentRunner {
             agentId,
             kind: 'error',
             text: detail,
+            turnNumber: currentTurnNumber,
           })
           continue
         }
@@ -801,6 +824,7 @@ export class AgentRunner {
           turnProducedOutput = false
 
           const updated = this.store.recordAgentUsage(agentId, { turns: 1 })
+          currentTurnNumber = updated.turnCount + 1
           this.callbacks.emit({
             type: 'agent_turn_completed',
             runId: this.runId,

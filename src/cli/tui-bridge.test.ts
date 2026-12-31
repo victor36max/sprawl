@@ -1397,4 +1397,250 @@ describe('TuiOrchestratorBridge', () => {
       rmSync(tempDir, { recursive: true, force: true })
     }
   })
+
+  it('coalesces live assistant_text deltas, pairs structured tool calls, records system milestones, and toggles verbose output via v on Stream tab', () => {
+    const store = createStore()
+    const created = store.createRun({
+      id: 'run-live-stream',
+      prompt: 'Stream harness-style output live',
+      mode: 'repo',
+      rootPath: '/tmp/live-stream',
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 6,
+      maxConcurrent: 2,
+    })
+    const a1 = store.createAgent({
+      id: 'a1',
+      runId: created.run.id,
+      depth: 0,
+      hypothesis: 'Structured stream test',
+      angle: 'Stream',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'running',
+      workspacePath: '/tmp/live-stream/a1',
+      scopedChannelId: created.channels.rootScoped.id,
+    })
+    const a1Child = store.createAgent({
+      id: 'a1.1',
+      runId: created.run.id,
+      parentId: a1.id,
+      depth: 1,
+      hypothesis: 'Child branch',
+      angle: 'Sub-angle',
+      profileName: 'claude',
+      harness: 'claude',
+      status: 'running',
+      workspacePath: '/tmp/live-stream/a1.1',
+      scopedChannelId: created.channels.rootScoped.id,
+    })
+    const proposal = store.createProposal({
+      id: 'prop-stream-1',
+      runId: created.run.id,
+      agentId: a1.id,
+      summary: 'Stream formatting fix',
+    })
+
+    const listeners = new Set<OrchestratorEventListener>()
+    const terminal = new VirtualTerminal({ columns: 120, rows: 30 })
+    const bridge = new TuiOrchestratorBridge({
+      store,
+      orchestrator: {
+        onEvent(listener) {
+          listeners.add(listener)
+          return () => listeners.delete(listener)
+        },
+        getRunId: () => created.run.id,
+        getPendingHumanGate: () => null,
+        getSnapshot: () => ({
+          run: store.getRun(created.run.id)!,
+          agents: store.listAgents(created.run.id),
+          activeSlots: 1,
+          maxConcurrent: 2,
+          queuedCount: 0,
+          totalAgents: 2,
+          maxAgents: 6,
+          maxDepthReached: 1,
+          maxDepth: 2,
+          totalTokensIn: 0,
+          totalTokensOut: 0,
+          totalCostUsd: 0,
+          elapsedMs: 5_000,
+          pendingHumanGate: null,
+          bestProposal: null,
+          mcpBaseUrl: null,
+        }),
+        steer: vi.fn(async () => {
+          throw new Error('unused')
+        }),
+        pruneBranch: vi.fn(async () => []),
+        expandAgent: vi.fn(async () => ({
+          parent: a1,
+          scopedChannel: created.channels.rootScoped,
+          children: [],
+          remainingAgentBudget: 4,
+        })),
+        acceptHumanGate: vi.fn(async () => {}),
+        steerHumanGate: vi.fn(async () => {}),
+        expandHumanGate: vi.fn(async () => ({
+          parent: a1,
+          scopedChannel: created.channels.rootScoped,
+          children: [],
+          remainingAgentBudget: 4,
+        })),
+        acceptCurrentBest: vi.fn(async () => {}),
+        pause: vi.fn(async () => {}),
+        cancel: vi.fn(async () => {}),
+      },
+      initialRunId: created.run.id,
+      terminal,
+      themeOptions: { color: 'none' },
+      writeOutput: () => {},
+      tickIntervalMs: 0,
+    })
+
+    const emit = (event: OrchestratorEvent) => {
+      for (const listener of listeners) {
+        listener(event)
+      }
+    }
+
+    bridge.start()
+    bridge.app.selectAgent('a1')
+    bridge.app.selectPane('stream')
+
+    // Stream 3 consecutive text deltas -> coalesced into 1 StreamEntryView in bridge!
+    emit({
+      type: 'agent_output',
+      runId: created.run.id,
+      timestamp: '2026-12-31T06:00:01.000Z',
+      agentId: 'a1',
+      kind: 'text',
+      text: 'Analyzing ',
+      turnNumber: 1,
+    })
+    emit({
+      type: 'agent_output',
+      runId: created.run.id,
+      timestamp: '2026-12-31T06:00:01.200Z',
+      agentId: 'a1',
+      kind: 'text',
+      text: '`stream-view.ts` ',
+      turnNumber: 1,
+    })
+    emit({
+      type: 'agent_output',
+      runId: created.run.id,
+      timestamp: '2026-12-31T06:00:01.400Z',
+      agentId: 'a1',
+      kind: 'text',
+      text: 'now.',
+      turnNumber: 1,
+    })
+
+    expect(bridge.app.getState().streamEntries).toHaveLength(1)
+    expect(bridge.app.getState().streamEntries[0]).toMatchObject({
+      eventKind: 'assistant_text',
+      text: 'Analyzing `stream-view.ts` now.',
+    })
+
+    // Emit tool_call + multi-line tool_result + turn_completed + children_spawned + critic evaluation
+    const multiLineOut = Array.from(
+      { length: 10 },
+      (_, i) => `test case ${String(i + 1)} passed`,
+    ).join('\n')
+    emit({
+      type: 'agent_output',
+      runId: created.run.id,
+      timestamp: '2026-12-31T06:00:02.000Z',
+      agentId: 'a1',
+      kind: 'tool_call',
+      toolCallId: 'call-99',
+      toolName: 'bash',
+      toolArgs: { command: 'bun run test' },
+      toolSummary: 'bun run test',
+      text: 'bash bun run test',
+      turnNumber: 1,
+    })
+    emit({
+      type: 'agent_output',
+      runId: created.run.id,
+      timestamp: '2026-12-31T06:00:03.000Z',
+      agentId: 'a1',
+      kind: 'tool_result',
+      toolCallId: 'call-99',
+      toolName: 'bash',
+      toolOutput: multiLineOut,
+      toolSummary: '10 lines · 200 B',
+      isError: false,
+      text: '10 lines · 200 B',
+      turnNumber: 1,
+    })
+    emit({
+      type: 'agent_turn_completed',
+      runId: created.run.id,
+      timestamp: '2026-12-31T06:00:04.000Z',
+      agentId: 'a1',
+      turnCount: 1,
+    })
+    emit({
+      type: 'children_spawned',
+      runId: created.run.id,
+      timestamp: '2026-12-31T06:00:05.000Z',
+      parentId: 'a1',
+      scopedChannelId: created.channels.rootScoped.id,
+      children: [a1Child],
+      source: 'agent',
+    })
+    emit({
+      type: 'proposal_evaluated',
+      runId: created.run.id,
+      timestamp: '2026-12-31T06:00:06.000Z',
+      proposal,
+      mode: 'critic',
+      criticResult: {
+        outcome: 'approved',
+        verdict: 'approved',
+        proposal,
+        criticAgent: a1Child,
+        selectedProfile: { name: 'claude', harness: 'claude' },
+        diversified: true,
+        selectionReason: 'different_harness',
+        parsedVerdict: {
+          verdict: 'approved',
+          critique: 'Clean structured output.',
+          issues: [],
+          strengths: ['Clean layout'],
+          confidence: 0.95,
+        },
+        feedback: 'Clean structured output.',
+        rawResponse: '{"verdict":"approved"}',
+        advanceToHumanGate: true,
+        wakeProposer: false,
+        proposerFeedback: null,
+        error: null,
+        durationMs: 250,
+      },
+    })
+
+    const compactFrame = bridge.app.renderFrame(120, 30).map(stripTerminalSequences).join('\n')
+    expect(compactFrame).toContain('Analyzing stream-view.ts now.')
+    expect(compactFrame).toContain('✓ bash')
+    expect(compactFrame).toContain('bun run test')
+    expect(compactFrame).toContain('test case 1 passed')
+    expect(compactFrame).not.toContain('test case 9 passed')
+    expect(compactFrame).toContain('Turn 1 completed')
+    expect(compactFrame).toContain('Spawned 1 child: a1.1')
+    expect(compactFrame).toContain('Critic APPROVED — Clean structured output.')
+
+    // Press 'v' on Stream tab to expand tool output previews
+    terminal.sendInput('v')
+    expect(bridge.app.isStreamVerbose()).toBe(true)
+    const verboseFrame = bridge.app.renderFrame(120, 30).map(stripTerminalSequences).join('\n')
+    expect(verboseFrame).toContain('Verbose')
+    expect(verboseFrame).toContain('test case 9 passed')
+
+    bridge.stop(false)
+  })
 })

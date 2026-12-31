@@ -10,7 +10,10 @@ import {
   wrapTextWithAnsi,
 } from '@earendil-works/pi-tui'
 import { ResultFooterStripComponent, ResultInspectorView } from './result-view'
+import { StreamInspectorView } from './stream-view'
 import type { ExposureTheme } from './theme'
+
+export { StreamInspectorView } from './stream-view'
 import {
   type AgentNodeView,
   buildScoreSparkline,
@@ -670,117 +673,6 @@ export class DeadEndsInspectorView implements Component {
   }
 }
 
-export class StreamInspectorView implements Component {
-  private state: ExposureState
-  private selectedAgent: AgentNodeView | undefined
-  private readonly theme: ExposureTheme
-  private cachedWidth: number | undefined
-  private cachedLines: readonly string[] | undefined
-
-  constructor(
-    state: ExposureState,
-    selectedAgent: AgentNodeView | undefined,
-    theme: ExposureTheme,
-  ) {
-    this.state = state
-    this.selectedAgent = selectedAgent
-    this.theme = theme
-  }
-
-  setState(state: ExposureState, selectedAgent: AgentNodeView | undefined): void {
-    if (this.state === state && this.selectedAgent === selectedAgent) {
-      return
-    }
-    this.state = state
-    this.selectedAgent = selectedAgent
-    this.invalidate()
-  }
-
-  invalidate(): void {
-    this.cachedWidth = undefined
-    this.cachedLines = undefined
-  }
-
-  render(width: number): readonly string[] {
-    const safeWidth = Math.max(1, Math.floor(width))
-    if (this.cachedLines !== undefined && this.cachedWidth === safeWidth) {
-      return this.cachedLines
-    }
-
-    const { theme, state, selectedAgent } = this
-    const lines: string[] = []
-
-    const agentLabel = selectedAgent
-      ? `${theme.style('STREAM', 'Z8')} · ${theme.style(selectedAgent.id, 'Z10', undefined, { bold: true })} ${theme.style(`[${selectedAgent.harness}]`, 'Z8')} · ${theme.style(selectedAgent.status.toUpperCase(), selectedAgent.status === 'failed' ? 'FILTRATION' : 'Z9')}`
-      : `${theme.style('STREAM', 'Z8')} · ${theme.style('No agent selected', 'Z7')}`
-    lines.push(theme.paintLine(` ${agentLabel}`, safeWidth, 'Z2'))
-    lines.push(theme.paintLine('', safeWidth, 'Z3'))
-
-    if (selectedAgent?.status === 'failed') {
-      lines.push(
-        ...renderSheetLines(
-          {
-            id: -1,
-            channelKind: 'scoped',
-            senderLabel: selectedAgent.id,
-            harness: selectedAgent.harness,
-            badge: '╳╳ FAIL',
-            statusTag: `DRIVER ERROR · ${selectedAgent.ageLabel}`,
-            highlighted: true,
-            isConflict: true,
-            title: 'Worker process exited abnormally',
-            body: selectedAgent.errorReason ?? 'Driver exited with a non-zero status.',
-            createdAt: '',
-          },
-          safeWidth,
-          theme,
-        ),
-      )
-    }
-
-    const filtered = selectedAgent
-      ? state.streamEntries.filter((entry) => entry.agentId === selectedAgent.id)
-      : state.streamEntries
-
-    if (filtered.length === 0) {
-      lines.push(
-        ...renderEmptySheet(
-          'No raw stream lines yet',
-          selectedAgent
-            ? `Raw stdout and tool telemetry for ${selectedAgent.id} will stream here on demand.`
-            : 'Select a branch to inspect its live CLI output stream.',
-          safeWidth,
-          theme,
-        ),
-      )
-    } else {
-      const textWidth = Math.max(1, safeWidth - (safeWidth >= 3 ? 2 : 0))
-      const padLeft = safeWidth >= 3 ? ' ' : ''
-      for (const entry of filtered) {
-        const tag =
-          entry.kind === 'error'
-            ? theme.style('ERR', 'FILTRATION', undefined, { bold: true })
-            : entry.kind === 'tool'
-              ? theme.style('TOOL', 'Z10', undefined, { bold: true })
-              : entry.kind === 'system'
-                ? theme.style('SYS', 'Z8')
-                : theme.style('OUT', 'Z7')
-        const prefix = `${theme.style(entry.timestamp, 'Z7')} ${tag} `
-        const body =
-          entry.kind === 'error' ? theme.style(entry.text, 'Z10') : theme.style(entry.text, 'Z9')
-        for (const wrapped of wrapTextWithAnsi(`${prefix}${body}`, textWidth)) {
-          lines.push(theme.paintLine(`${padLeft}${wrapped}`, safeWidth, 'Z3'))
-        }
-      }
-      lines.push(theme.paintLine('', safeWidth, 'Z3'))
-    }
-
-    this.cachedWidth = safeWidth
-    this.cachedLines = lines
-    return lines
-  }
-}
-
 export interface InspectorPaneCallbacks {
   readonly onSelectPane: (pane: NarrowPane) => void
 }
@@ -989,6 +881,10 @@ export class InspectorPane {
       default:
         return this.streamScroll
     }
+  }
+
+  setStreamVerbose(verbose: boolean): void {
+    this.streamView.setVerbose(verbose)
   }
 
   update(

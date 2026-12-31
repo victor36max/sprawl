@@ -1,6 +1,12 @@
 import type { Terminal } from '@earendil-works/pi-tui'
 import { summarizeErrorMessage } from '@/adapters/error-summary'
 import {
+  formatToolCallSummary,
+  sanitizeToolArgsForStream,
+  summarizeToolCallTarget,
+  summarizeToolOutput,
+} from '@/adapters/tool-summary'
+import {
   formatPromotionTarget,
   formatScoreDelta,
   resolveRunVerifyMode,
@@ -533,23 +539,88 @@ export class TuiOrchestratorBridge {
         break
 
       case 'agent_output': {
-        const displayText = event.kind === 'error' ? summarizeErrorMessage(event.text) : event.text
+        const timestamp = formatClockTime(event.timestamp)
+        if (event.kind === 'text') {
+          this.pushAssistantTextChunk(event.agentId, timestamp, event.text, event.turnNumber)
+          break
+        }
+        if (event.kind === 'tool_call') {
+          const sanitizedArgs = sanitizeToolArgsForStream(event.toolArgs)
+          const toolSummary =
+            event.toolSummary ?? summarizeToolCallTarget(event.toolName, sanitizedArgs)
+          this.pushStreamEntry({
+            agentId: event.agentId,
+            timestamp,
+            kind: 'tool',
+            eventKind: 'tool_call',
+            text:
+              event.text.length > 0
+                ? event.text
+                : formatToolCallSummary(event.toolName, sanitizedArgs),
+            ...(event.toolCallId !== undefined ? { toolCallId: event.toolCallId } : {}),
+            ...(event.toolName !== undefined ? { toolName: event.toolName } : {}),
+            ...(sanitizedArgs !== undefined ? { toolArgs: sanitizedArgs } : {}),
+            ...(toolSummary !== undefined ? { toolSummary } : {}),
+            ...(event.turnNumber !== undefined ? { turnNumber: event.turnNumber } : {}),
+          })
+          break
+        }
+        if (event.kind === 'tool_result') {
+          const isError = event.isError === true
+          const rawOutput =
+            event.toolOutput ?? (event.text !== event.toolSummary ? event.text : undefined)
+          const summarized = summarizeToolOutput(rawOutput, isError)
+          this.pushStreamEntry({
+            agentId: event.agentId,
+            timestamp,
+            kind: 'tool',
+            eventKind: 'tool_result',
+            text: summarized.summary,
+            ...(event.toolCallId !== undefined ? { toolCallId: event.toolCallId } : {}),
+            ...(event.toolName !== undefined ? { toolName: event.toolName } : {}),
+            toolSummary: event.toolSummary ?? summarized.statsLabel,
+            ...(summarized.boundedOutput !== undefined
+              ? { toolOutput: summarized.boundedOutput }
+              : {}),
+            isError,
+            ...(event.turnNumber !== undefined ? { turnNumber: event.turnNumber } : {}),
+          })
+          break
+        }
+        if (event.kind === 'error') {
+          const displayText = summarizeErrorMessage(event.text)
+          this.pushStreamEntry({
+            agentId: event.agentId,
+            timestamp,
+            kind: 'error',
+            eventKind: 'error',
+            text: displayText,
+            ...(event.turnNumber !== undefined ? { turnNumber: event.turnNumber } : {}),
+          })
+          this.agentErrors.set(event.agentId, displayText)
+          break
+        }
+        this.pushStreamEntry({
+          agentId: event.agentId,
+          timestamp,
+          kind: 'system',
+          eventKind: 'system',
+          text: event.text,
+          ...(event.turnNumber !== undefined ? { turnNumber: event.turnNumber } : {}),
+        })
+        break
+      }
+
+      case 'agent_turn_completed':
         this.pushStreamEntry({
           agentId: event.agentId,
           timestamp: formatClockTime(event.timestamp),
-          kind:
-            event.kind === 'text'
-              ? 'output'
-              : event.kind === 'tool_call' || event.kind === 'tool_result'
-                ? 'tool'
-                : event.kind,
-          text: displayText,
+          kind: 'system',
+          eventKind: 'system',
+          text: `Turn ${String(event.turnCount)} completed`,
+          turnNumber: event.turnCount,
         })
-        if (event.kind === 'error') {
-          this.agentErrors.set(event.agentId, displayText)
-        }
         break
-      }
 
       case 'agent_status_changed':
         if (event.agent.status === 'running' || event.agent.status === 'completed') {
@@ -557,8 +628,36 @@ export class TuiOrchestratorBridge {
         }
         break
 
-      case 'children_spawned':
+      case 'children_spawned': {
         this.stalledAgents.delete(event.parentId)
+        const childIds = event.children.map((child) => child.id).join(', ')
+        const label =
+          childIds.length > 0
+            ? `Spawned ${String(event.children.length)} ${event.children.length === 1 ? 'child' : 'children'}: ${childIds}`
+            : `Spawned ${String(event.children.length)} children`
+        this.pushStreamEntry({
+          agentId: event.parentId,
+          timestamp: formatClockTime(event.timestamp),
+          kind: 'system',
+          eventKind: 'system',
+          text: label,
+        })
+        break
+      }
+
+      case 'proposal_evaluated':
+        if (event.mode === 'critic' && event.criticResult !== undefined) {
+          const verdict = event.criticResult.verdict.toUpperCase()
+          const note = (event.criticResult.feedback ?? '').trim()
+          const detail = note.length > 0 ? ` — ${note}` : ''
+          this.pushStreamEntry({
+            agentId: event.proposal.agentId,
+            timestamp: formatClockTime(event.timestamp),
+            kind: 'system',
+            eventKind: 'system',
+            text: `Critic ${verdict}${detail}`,
+          })
+        }
         break
 
       case 'watchdog_stall_detected': {
@@ -845,6 +944,42 @@ export class TuiOrchestratorBridge {
       completion: this.completion,
       settings,
     }
+  }
+
+  private pushAssistantTextChunk(
+    agentId: string,
+    timestamp: string,
+    text: string,
+    turnNumber?: number,
+  ): void {
+    for (let i = this.streamEntries.length - 1; i >= 0; i--) {
+      const existing = this.streamEntries[i]
+      if (existing === undefined || existing.agentId !== agentId) {
+        continue
+      }
+      const sameTurn =
+        existing.turnNumber === turnNumber ||
+        existing.turnNumber === undefined ||
+        turnNumber === undefined
+      if (existing.eventKind === 'assistant_text' && sameTurn) {
+        this.streamEntries[i] = {
+          ...existing,
+          text: `${existing.text}${text}`,
+          ...(turnNumber !== undefined && existing.turnNumber === undefined ? { turnNumber } : {}),
+        }
+        return
+      }
+      break
+    }
+
+    this.pushStreamEntry({
+      agentId,
+      timestamp,
+      kind: 'output',
+      eventKind: 'assistant_text',
+      text,
+      ...(turnNumber !== undefined ? { turnNumber } : {}),
+    })
   }
 
   private pushStreamEntry(entry: Omit<StreamEntryView, 'id'>): void {

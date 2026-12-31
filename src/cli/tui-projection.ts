@@ -1,5 +1,11 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { isUnfencedHtmlErrorPayload, summarizeErrorMessage } from '@/adapters/error-summary'
+import {
+  formatToolCallSummary,
+  sanitizeToolArgsForStream,
+  summarizeToolCallTarget,
+  summarizeToolOutput,
+} from '@/adapters/tool-summary'
 import { formatScoreDelta, resolveRunVerifyMode } from '@/cli/headless-bridge'
 import {
   DEFAULT_CHANNEL_NAMES,
@@ -177,6 +183,19 @@ function isJsonObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
+const MAX_REPLAY_LOG_LINES_PER_AGENT = 500
+const SKIPPED_JSONL_EVENT_TYPES = new Set(['session', 'usage', 'exit'])
+
+function extractLogClockTime(timestamp: unknown): string {
+  if (typeof timestamp === 'string') {
+    const match = /T(\d{2}:\d{2}:\d{2})/.exec(timestamp)
+    if (match?.[1]) {
+      return match[1]
+    }
+  }
+  return '00:00:00'
+}
+
 export function readAgentStreamEntries(
   runDir: RunDirectory,
   agents: readonly AgentRecord[],
@@ -194,52 +213,229 @@ export function readAgentStreamEntries(
         .split('\n')
         .map((line) => line.trim())
         .filter((line) => line.length > 0)
-        .slice(-40)
+        .slice(-MAX_REPLAY_LOG_LINES_PER_AGENT)
+      let turnNumber = 1
       for (const line of lines) {
-        seq += 1
-        let text = line
-        let kind: StreamEntryView['kind'] = 'output'
-        let timestamp = '00:00:00'
+        let parsed: unknown
+        let isJson = false
         try {
-          const parsed: unknown = JSON.parse(line)
-          if (isJsonObject(parsed)) {
-            if (typeof parsed['text'] === 'string') {
-              text = parsed['text']
-            } else if (typeof parsed['message'] === 'string') {
-              text = parsed['message']
-            }
-            if (parsed['kind'] === 'error' || parsed['type'] === 'error') {
-              kind = 'error'
-              text = summarizeErrorMessage(text)
-            } else if (
-              parsed['kind'] === 'tool_call' ||
-              parsed['kind'] === 'tool_result' ||
-              parsed['type'] === 'tool_call' ||
-              parsed['type'] === 'tool_result'
-            ) {
-              kind = 'tool'
-            }
-            if (typeof parsed['timestamp'] === 'string') {
-              const match = /T(\d{2}:\d{2}:\d{2})/.exec(parsed['timestamp'])
-              if (match?.[1]) {
-                timestamp = match[1]
-              }
-            }
-          }
+          parsed = JSON.parse(line)
+          isJson = true
         } catch {
-          // Keep raw line text.
+          // Plain non-JSON log line
         }
-        if (kind === 'output' && isUnfencedHtmlErrorPayload(text)) {
-          kind = 'error'
-          text = summarizeErrorMessage(text)
+
+        if (!isJson) {
+          seq += 1
+          if (isUnfencedHtmlErrorPayload(line)) {
+            entries.push({
+              id: `log-${String(seq)}`,
+              agentId: agent.id,
+              timestamp: '00:00:00',
+              kind: 'error',
+              eventKind: 'error',
+              text: summarizeErrorMessage(line),
+            })
+          } else {
+            entries.push({
+              id: `log-${String(seq)}`,
+              agentId: agent.id,
+              timestamp: '00:00:00',
+              kind: 'output',
+              text: line,
+            })
+          }
+          continue
         }
-        entries.push({
-          id: `log-${String(seq)}`,
-          agentId: agent.id,
-          timestamp,
-          kind,
-          text,
-        })
+
+        if (!isJsonObject(parsed)) {
+          continue
+        }
+
+        const rawType =
+          typeof parsed['type'] === 'string'
+            ? parsed['type']
+            : typeof parsed['kind'] === 'string'
+              ? parsed['kind']
+              : undefined
+
+        if (rawType !== undefined && SKIPPED_JSONL_EVENT_TYPES.has(rawType)) {
+          continue
+        }
+
+        const timestamp = extractLogClockTime(parsed['timestamp'])
+        const recordTurn =
+          typeof parsed['turnNumber'] === 'number' && Number.isFinite(parsed['turnNumber'])
+            ? parsed['turnNumber']
+            : turnNumber
+
+        if (rawType === 'turn_complete') {
+          seq += 1
+          entries.push({
+            id: `log-${String(seq)}`,
+            agentId: agent.id,
+            timestamp,
+            kind: 'system',
+            eventKind: 'system',
+            text: `Turn ${String(recordTurn)} completed`,
+            turnNumber: recordTurn,
+          })
+          turnNumber = recordTurn + 1
+          continue
+        }
+
+        if (rawType === 'tool_call') {
+          const toolCallId =
+            typeof parsed['toolCallId'] === 'string' ? parsed['toolCallId'] : undefined
+          const toolName = typeof parsed['toolName'] === 'string' ? parsed['toolName'] : undefined
+          const sanitizedArgs = sanitizeToolArgsForStream(parsed['toolArgs'])
+          const fallbackText =
+            typeof parsed['text'] === 'string'
+              ? parsed['text']
+              : typeof parsed['message'] === 'string'
+                ? parsed['message']
+                : undefined
+          const toolSummary =
+            typeof parsed['toolSummary'] === 'string'
+              ? parsed['toolSummary']
+              : summarizeToolCallTarget(toolName, sanitizedArgs)
+          seq += 1
+          entries.push({
+            id: `log-${String(seq)}`,
+            agentId: agent.id,
+            timestamp,
+            kind: 'tool',
+            eventKind: 'tool_call',
+            text: formatToolCallSummary(toolName, sanitizedArgs, fallbackText),
+            ...(toolCallId !== undefined ? { toolCallId } : {}),
+            ...(toolName !== undefined ? { toolName } : {}),
+            ...(sanitizedArgs !== undefined ? { toolArgs: sanitizedArgs } : {}),
+            ...(toolSummary !== undefined ? { toolSummary } : {}),
+            turnNumber: recordTurn,
+          })
+          continue
+        }
+
+        if (rawType === 'tool_result') {
+          const toolCallId =
+            typeof parsed['toolCallId'] === 'string' ? parsed['toolCallId'] : undefined
+          const toolName = typeof parsed['toolName'] === 'string' ? parsed['toolName'] : undefined
+          const isError = parsed['isError'] === true
+          const explicitToolOutput =
+            typeof parsed['toolOutput'] === 'string' ? parsed['toolOutput'] : undefined
+          const explicitText =
+            typeof parsed['text'] === 'string'
+              ? parsed['text']
+              : typeof parsed['message'] === 'string'
+                ? parsed['message']
+                : undefined
+          const rawOutput = explicitToolOutput ?? explicitText
+          const summarized = summarizeToolOutput(rawOutput, isError)
+          const displayText =
+            explicitToolOutput === undefined &&
+            explicitText !== undefined &&
+            !isError &&
+            explicitText.length <= 240
+              ? explicitText
+              : summarized.summary
+          seq += 1
+          entries.push({
+            id: `log-${String(seq)}`,
+            agentId: agent.id,
+            timestamp,
+            kind: 'tool',
+            eventKind: 'tool_result',
+            text: displayText,
+            ...(toolCallId !== undefined ? { toolCallId } : {}),
+            ...(toolName !== undefined ? { toolName } : {}),
+            toolSummary:
+              typeof parsed['toolSummary'] === 'string'
+                ? parsed['toolSummary']
+                : summarized.statsLabel,
+            ...(summarized.boundedOutput !== undefined
+              ? { toolOutput: summarized.boundedOutput }
+              : {}),
+            isError,
+            turnNumber: recordTurn,
+          })
+          continue
+        }
+
+        if (rawType === 'error') {
+          const rawError =
+            typeof parsed['text'] === 'string'
+              ? parsed['text']
+              : typeof parsed['message'] === 'string'
+                ? parsed['message']
+                : 'Agent error'
+          seq += 1
+          entries.push({
+            id: `log-${String(seq)}`,
+            agentId: agent.id,
+            timestamp,
+            kind: 'error',
+            eventKind: 'error',
+            text: summarizeErrorMessage(rawError),
+            turnNumber: recordTurn,
+          })
+          continue
+        }
+
+        if (rawType === 'system') {
+          const sysText =
+            typeof parsed['text'] === 'string'
+              ? parsed['text']
+              : typeof parsed['message'] === 'string'
+                ? parsed['message']
+                : undefined
+          if (sysText !== undefined && sysText.trim().length > 0) {
+            seq += 1
+            entries.push({
+              id: `log-${String(seq)}`,
+              agentId: agent.id,
+              timestamp,
+              kind: 'system',
+              eventKind: 'system',
+              text: sysText.trim(),
+              turnNumber: recordTurn,
+            })
+          }
+          continue
+        }
+
+        if (rawType === 'text' || rawType === 'output' || rawType === undefined) {
+          const textVal =
+            typeof parsed['text'] === 'string'
+              ? parsed['text']
+              : typeof parsed['message'] === 'string'
+                ? parsed['message']
+                : undefined
+          if (textVal === undefined || textVal.length === 0) {
+            continue
+          }
+          seq += 1
+          if (isUnfencedHtmlErrorPayload(textVal)) {
+            entries.push({
+              id: `log-${String(seq)}`,
+              agentId: agent.id,
+              timestamp,
+              kind: 'error',
+              eventKind: 'error',
+              text: summarizeErrorMessage(textVal),
+              turnNumber: recordTurn,
+            })
+          } else {
+            entries.push({
+              id: `log-${String(seq)}`,
+              agentId: agent.id,
+              timestamp,
+              kind: 'output',
+              eventKind: 'assistant_text',
+              text: textVal,
+              turnNumber: recordTurn,
+            })
+          }
+        }
       }
     } catch {
       // Ignore unreadable agent log files during inspection.

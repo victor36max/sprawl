@@ -144,6 +144,21 @@ export {
 } from '@/adapters/error-summary'
 
 export {
+  COMPACT_TOOL_PREVIEW_LINES,
+  extractToolOutputLines,
+  formatByteSize,
+  formatToolCallSummary,
+  MAX_STORED_TOOL_ARG_STRING_CHARS,
+  MAX_STORED_TOOL_OUTPUT_CHARS,
+  MAX_TOOL_TARGET_CHARS,
+  sanitizeToolArgsForStream,
+  summarizeToolCallTarget,
+  summarizeToolOutput,
+  VERBOSE_TOOL_PREVIEW_LINES,
+  type ToolOutputSummary,
+} from '@/adapters/tool-summary'
+
+export {
   ALL_HARNESS_KINDS,
   AUTO_DETECT_HARNESS_KINDS,
   buildAutoDetectedProfiles,
