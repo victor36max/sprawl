@@ -8,6 +8,7 @@ import { buildSpawnPlan, isProcessGroupAlive, stopWindowsProcessTree } from '@/a
 import { WorkspaceError, type WorkspaceDiffStats } from '@/workspace/types'
 
 export const DEFAULT_GIT_TIMEOUT_MS = 30_000
+export const SPRAWL_EXCLUDE_PATHSPEC = ':(top,exclude).sprawl'
 const PROCESS_KILL_GRACE_MS = 3_000
 const PROCESS_KILL_REAP_FALLBACK_MS = 1_000
 const PROCESS_GROUP_POLL_MS = 25
@@ -470,7 +471,7 @@ export async function withTempGitIndex<T>(
       timeoutMs,
       ...signalOpt,
     })
-    await runGit(['add', '-A'], {
+    await runGit(['add', '-A', '--', '.', SPRAWL_EXCLUDE_PATHSPEC], {
       cwd: options.worktreePath,
       env: tempIndexEnv,
       timeoutMs,
@@ -522,7 +523,9 @@ export async function captureWorktreeSnapshot(options: {
     timeoutMs,
     ...signalOpt,
   })
-  const statusLines = parsePorcelainStatus(statusResult.stdout)
+  const statusLines = parsePorcelainStatus(statusResult.stdout).filter(
+    (entry) => !isSprawlInternalPath(entry),
+  )
 
   let snapshotCommit = headCommit
   let wasDirty = false
@@ -584,6 +587,23 @@ export async function captureWorktreeSnapshot(options: {
     headCommit,
     wasDirty,
   }
+}
+
+function normalizeGitStatusPath(rawPath: string): string {
+  const trimmed = rawPath.trim()
+  const unquoted =
+    trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')
+      ? trimmed.slice(1, -1)
+      : trimmed
+  return unquoted.replace(/\\/g, '/').replace(/^\.\//, '')
+}
+
+export function isSprawlInternalPath(rawPath: string): boolean {
+  const parts = rawPath.split(' -> ')
+  return parts.every((part) => {
+    const normalized = normalizeGitStatusPath(part)
+    return normalized === '.sprawl' || normalized.startsWith('.sprawl/')
+  })
 }
 
 export function parsePorcelainStatus(porcelainOutput: string): string[] {

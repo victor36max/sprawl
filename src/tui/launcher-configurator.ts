@@ -23,6 +23,7 @@ import type {
   WorkspaceModeOption,
 } from '@/config/index'
 import {
+  buildConfigFileFromDraft,
   CONFIG_SCOPE_LABELS,
   type LauncherDraftConfig,
   type LauncherVerifyMode,
@@ -42,7 +43,7 @@ import {
   createExposureSettingsTheme,
   createManagedInlineValueSubmenu,
   type InlineValueEditorSubmenu,
-  invokeSaveDefaultsCallback,
+  invokePersistCallback,
   normalizeSettingsListInput,
 } from './settings-submenus'
 import { type ExposureTheme, padLinesToMinRows, type ZoneToken } from './theme'
@@ -62,6 +63,7 @@ export interface RunConfiguratorCallbacks {
     configFile: ConfigFile,
     scope: ConfigScope,
   ) => string | void | Promise<string | void>
+  readonly onPersistTheme?: (theme: ThemeMode) => string | void | Promise<string | void>
   readonly discoverModels?: DiscoverModelsFn
   readonly signal?: AbortSignal
   readonly onThemeChange?: (theme: ThemeMode) => void
@@ -110,7 +112,9 @@ export class RunConfiguratorPane implements Component, Focusable {
   private disposed = false
   private isFocused = false
   private errorMessages: readonly string[] = []
+  private saveError: string | undefined
   private statusNotice: string | undefined
+  private statusNoticeKind: 'idle' | 'saved' | 'blocked' = 'idle'
   private lastStackedSettingsStartRow = 0
   private lastWideLeftWidth = 0
   private lastRenderedWidth = 0
@@ -250,7 +254,9 @@ export class RunConfiguratorPane implements Component, Focusable {
   }
 
   getErrors(): readonly string[] {
-    return this.errorMessages
+    return this.saveError !== undefined
+      ? [...this.errorMessages, this.saveError]
+      : this.errorMessages
   }
 
   getStatusNotice(): string | undefined {
@@ -290,6 +296,14 @@ export class RunConfiguratorPane implements Component, Focusable {
   ): InlineValueEditorSubmenu {
     return createManagedInlineValueSubmenu({
       ...config,
+      onApply: (raw) => {
+        const applied = config.onApply(raw)
+        if (applied !== undefined) {
+          this.errorMessages = []
+          this.autoSaveRunConfig()
+        }
+        return applied
+      },
       theme: this.theme,
       bgToken: 'Z4',
       isFocused: this.isFocused && this.focusZone === 'settings',
@@ -436,6 +450,7 @@ export class RunConfiguratorPane implements Component, Focusable {
             },
             onDone: (result) => {
               this.activeSubmenu = undefined
+              const prevSerialized = JSON.stringify(buildConfigFileFromDraft(this.draft))
               const nextCriticValid =
                 this.draft.criticProfile !== undefined &&
                 Object.hasOwn(result.profiles, this.draft.criticProfile)
@@ -448,8 +463,14 @@ export class RunConfiguratorPane implements Component, Focusable {
                   ? { criticProfile: this.draft.criticProfile }
                   : {}),
               }
+              const changed =
+                JSON.stringify(buildConfigFileFromDraft(this.draft)) !== prevSerialized
               done(formatPoolInlineSummary(result.activePool, result.profiles))
               this.rebuildSettingsList('harnessPool')
+              if (changed) {
+                this.errorMessages = []
+                this.autoSaveRunConfig()
+              }
               this.invalidate()
               this.callbacks.onStateChanged?.()
             },
@@ -585,7 +606,7 @@ export class RunConfiguratorPane implements Component, Focusable {
         id: 'saveScope',
         label: 'Defaults scope',
         description:
-          'Destination file for [Ctrl+S] Save Defaults: project (.sprawl/config.json) or user (~/.sprawl/config.json).',
+          'Auto-save target for run settings: project (.sprawl/config.json) or user (~/.sprawl/config.json). Theme always saves globally.',
         currentValue: CONFIG_SCOPE_LABELS[this.draft.saveScope],
         values: [CONFIG_SCOPE_LABELS.project, CONFIG_SCOPE_LABELS.user],
       },
@@ -593,7 +614,7 @@ export class RunConfiguratorPane implements Component, Focusable {
         id: 'theme',
         label: 'Theme',
         description:
-          'Terminal palette appearance: auto (detect terminal light/dark), dark, or light.',
+          'Terminal palette appearance (auto-saved globally to ~/.sprawl/config.json): auto, dark, or light.',
         currentValue: this.draft.theme,
         values: ['auto', 'dark', 'light'],
       },
@@ -621,42 +642,53 @@ export class RunConfiguratorPane implements Component, Focusable {
 
   private handleSettingChange(id: string, newValue: string): void {
     this.errorMessages = []
+    this.saveError = undefined
     this.statusNotice = undefined
+    this.statusNoticeKind = 'idle'
+    let changedRunConfig = false
+    let changedTheme: ThemeMode | undefined
 
     switch (id) {
       case 'leadFraming':
         this.draft = { ...this.draft, leadFraming: newValue === 'on' }
+        changedRunConfig = true
         break
       case 'maxDepth': {
         const parsed = parseNonNegativeIntInput(newValue)
         if (parsed !== undefined) {
           this.draft = { ...this.draft, maxDepth: parsed }
+          changedRunConfig = true
         }
         break
       }
       case 'sandbox':
         this.draft = { ...this.draft, sandbox: newValue === 'on' }
+        changedRunConfig = true
         break
       case 'workspaceMode': {
         if (isWorkspaceModeOption(newValue)) {
           this.draft = { ...this.draft, workspaceMode: newValue }
           this.rebuildSettingsList('workspaceMode')
+          changedRunConfig = true
         }
         break
       }
       case 'criticProfile': {
         const { criticProfile: _prev, ...rest } = this.draft
         this.draft = newValue === 'auto' ? rest : { ...rest, criticProfile: newValue }
+        changedRunConfig = true
         break
       }
       case 'verifyMode':
         if (isLauncherVerifyMode(newValue)) {
           this.draft = { ...this.draft, verifyMode: newValue }
+          changedRunConfig = true
         }
         break
       case 'direction':
         if (isVerifyDirection(newValue)) {
           this.draft = { ...this.draft, direction: newValue }
+          changedRunConfig = true
         }
         break
       case 'saveScope':
@@ -664,19 +696,79 @@ export class RunConfiguratorPane implements Component, Focusable {
           ...this.draft,
           saveScope: newValue === CONFIG_SCOPE_LABELS.user ? 'user' : 'project',
         }
+        changedRunConfig = true
         break
       case 'theme':
         if (isThemeMode(newValue)) {
           this.draft = { ...this.draft, theme: newValue }
           this.callbacks.onThemeChange?.(newValue)
+          changedTheme = newValue
         }
         break
       default:
         break
     }
 
+    if (changedRunConfig) {
+      this.autoSaveRunConfig()
+    } else if (changedTheme !== undefined) {
+      this.autoSaveTheme(changedTheme)
+    }
+
     this.invalidate()
     this.callbacks.onStateChanged?.()
+  }
+
+  private autoSaveRunConfig(): boolean {
+    const validated = validateLauncherDraft(this.draft, { requirePrompt: false })
+    if (!validated.ok) {
+      this.saveError = undefined
+      this.statusNotice = `Not saved: ${validated.errors[0] ?? 'Fix invalid configuration.'}`
+      this.statusNoticeKind = 'blocked'
+      return false
+    }
+
+    const scope = this.draft.saveScope
+    const scopeDisplay = scope === 'user' ? '~/.sprawl/config.json' : '.sprawl/config.json'
+    return invokePersistCallback(() => this.callbacks.onSaveDefaults(validated.configFile, scope), {
+      onSuccess: () => {
+        this.saveError = undefined
+        this.statusNotice = `Saved · ${scopeDisplay}`
+        this.statusNoticeKind = 'saved'
+        this.invalidate()
+        this.callbacks.onStateChanged?.()
+      },
+      onError: (message) => {
+        this.saveError = `Failed to save config: ${message}`
+        this.statusNotice = undefined
+        this.statusNoticeKind = 'idle'
+        this.invalidate()
+        this.callbacks.onStateChanged?.()
+      },
+    })
+  }
+
+  private autoSaveTheme(theme: ThemeMode): boolean {
+    const persistTheme = this.callbacks.onPersistTheme
+    if (!persistTheme) {
+      return true
+    }
+    return invokePersistCallback(() => persistTheme(theme), {
+      onSuccess: () => {
+        this.saveError = undefined
+        this.statusNotice = 'Saved · Theme → ~/.sprawl/config.json'
+        this.statusNoticeKind = 'saved'
+        this.invalidate()
+        this.callbacks.onStateChanged?.()
+      },
+      onError: (message) => {
+        this.saveError = `Failed to save theme: ${message}`
+        this.statusNotice = undefined
+        this.statusNoticeKind = 'idle'
+        this.invalidate()
+        this.callbacks.onStateChanged?.()
+      },
+    })
   }
 
   attemptLaunch(): boolean {
@@ -684,12 +776,13 @@ export class RunConfiguratorPane implements Component, Focusable {
     if (!validated.ok) {
       this.errorMessages = validated.errors
       this.statusNotice = undefined
+      this.statusNoticeKind = 'idle'
       this.invalidate()
       this.callbacks.onStateChanged?.()
       return false
     }
     this.errorMessages = []
-    this.statusNotice = undefined
+    this.autoSaveRunConfig()
     this.callbacks.onLaunch({
       prompt: validated.prompt,
       overrides: validated.overrides,
@@ -704,28 +797,15 @@ export class RunConfiguratorPane implements Component, Focusable {
     const validated = validateLauncherDraft(this.draft, { requirePrompt: false })
     if (!validated.ok) {
       this.errorMessages = validated.errors
+      this.saveError = undefined
       this.statusNotice = undefined
+      this.statusNoticeKind = 'idle'
       this.invalidate()
       this.callbacks.onStateChanged?.()
       return false
     }
     this.errorMessages = []
-    return invokeSaveDefaultsCallback(
-      () => this.callbacks.onSaveDefaults(validated.configFile, this.draft.saveScope),
-      this.draft.saveScope,
-      {
-        onSuccess: (notice) => {
-          this.statusNotice = notice
-          this.invalidate()
-          this.callbacks.onStateChanged?.()
-        },
-        onError: (message) => {
-          this.errorMessages = [`Failed to save defaults: ${message}`]
-          this.invalidate()
-          this.callbacks.onStateChanged?.()
-        },
-      },
-    )
+    return this.autoSaveRunConfig()
   }
 
   handleInput(data: string): void {
@@ -733,10 +813,6 @@ export class RunConfiguratorPane implements Component, Focusable {
     if (this.activeSubmenu === undefined) {
       if (matchesKey(data, Key.ctrl('r'))) {
         this.attemptLaunch()
-        return
-      }
-      if (matchesKey(data, Key.ctrl('s'))) {
-        this.attemptSaveDefaults()
         return
       }
       if (matchesKey(data, Key.tab)) {
@@ -893,10 +969,11 @@ export class RunConfiguratorPane implements Component, Focusable {
       }
     }
 
-    if (this.errorMessages.length > 0) {
+    const visibleErrors = this.getErrors()
+    if (visibleErrors.length > 0) {
       lines.push(theme.paintLine('', safeWidth, bg))
       const proseWidth = Math.max(1, Math.min(PROSE_MAX_MEASURE, safeWidth - 2))
-      for (const err of this.errorMessages.slice(0, 3)) {
+      for (const err of visibleErrors.slice(0, 3)) {
         for (const wrapped of wrapTextWithAnsi(
           theme.style(`╳╳ ${err}`, 'FILTRATION', undefined, { bold: true }),
           proseWidth,
@@ -907,23 +984,23 @@ export class RunConfiguratorPane implements Component, Focusable {
     } else if (this.statusNotice !== undefined) {
       lines.push(theme.paintLine('', safeWidth, bg))
       const noticeWidth = Math.max(1, Math.min(PROSE_MAX_MEASURE, safeWidth - 2))
+      const noticeToken: ZoneToken = this.statusNoticeKind === 'saved' ? 'Z8' : 'Z9'
+      const noticeBg: ZoneToken = this.statusNoticeKind === 'blocked' ? 'Z4' : bg
       for (const wrapped of wrapTextWithAnsi(
-        theme.style(this.statusNotice, 'Z10', undefined, { bold: true }),
+        theme.style(this.statusNotice, noticeToken),
         noticeWidth,
       )) {
-        lines.push(theme.paintLine(` ${wrapped}`, safeWidth, 'Z4'))
+        lines.push(theme.paintLine(` ${wrapped}`, safeWidth, noticeBg))
       }
     }
 
     lines.push(theme.paintLine('', safeWidth, bg))
     const canLaunch = this.canLaunch()
-    const canSave = this.canSaveDefaults()
     const launchKeyLabel = this.focusZone === 'prompt' ? 'Enter / ^R' : '^R'
     const launchAction = canLaunch
       ? `${theme.filtrationPill(launchKeyLabel)} ${theme.style('Launch Run', 'Z10', undefined, { bold: true })}`
       : `${theme.hotkey('^R', false)} ${theme.style('Launch Run', 'Z7')}`
-    const saveAction = `${theme.hotkey('^S', canSave)} ${theme.style('Save Defaults', canSave ? 'Z9' : 'Z7')}`
-    lines.push(theme.paintLine(` ${launchAction}   ${saveAction}`, safeWidth, bg))
+    lines.push(theme.paintLine(` ${launchAction}`, safeWidth, bg))
 
     return lines
   }
@@ -962,6 +1039,20 @@ export class RunConfiguratorPane implements Component, Focusable {
 
     for (const row of this.settingsList.render(safeWidth)) {
       lines.push(theme.paintLine(row, safeWidth, bg))
+    }
+
+    if (this.activeSubmenu === undefined) {
+      const fullScope =
+        this.draft.saveScope === 'user'
+          ? 'Theme & Run config → ~/.sprawl/config.json'
+          : 'Theme → ~/.sprawl/config.json · Run config → .sprawl/config.json'
+      const compactScope =
+        this.draft.saveScope === 'user'
+          ? 'Theme & Run → ~/.sprawl'
+          : 'Theme → ~/.sprawl · Run → .sprawl'
+      const scopeLine = visibleWidth(fullScope) + 2 <= safeWidth ? fullScope : compactScope
+      lines.push(theme.paintLine(theme.style('─'.repeat(safeWidth), 'Z5'), safeWidth, bg))
+      lines.push(theme.paintLine(` ${theme.style(scopeLine, 'Z8')}`, safeWidth, bg))
     }
 
     return lines

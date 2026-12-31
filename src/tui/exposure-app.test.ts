@@ -1462,6 +1462,10 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
         terminalColorQueryTimeoutMs: 50,
       },
       actions: {
+        onPersistTheme: (themeMode) => {
+          savedPayloads.push({ scope: 'user', theme: themeMode })
+          return '/home/user/.sprawl/config.json'
+        },
         onSaveDefaults: (scope, guardrails) => {
           savedPayloads.push({
             scope,
@@ -1492,7 +1496,7 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
     expect(app.getThemeAppearance()).toBe('dark')
     expect(app.tui.getScreenLines()[0]).toContain(darkZ2Rgb)
 
-    // Open 'c' Settings overlay, navigate down 5 times to Theme, toggle auto -> dark -> light, Ctrl+S saves theme
+    // Open 'c' Settings overlay, navigate down 5 times to Theme, toggle auto -> dark -> light (auto-persists globally)
     terminal.sendInput('c')
     expect(app.isSettingsOverlayOpen()).toBe(true)
     for (let i = 0; i < 5; i += 1) {
@@ -1506,8 +1510,13 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
     app.tui.renderNow()
     expect(app.tui.getScreenLines()[0]).toContain(lightZ2Rgb)
 
-    terminal.sendInput('\u0013') // Ctrl+S Save Defaults
-    expect(savedPayloads).toEqual([{ scope: 'project', theme: 'light' }])
+    // [s] Save Defaults saves project guardrails without theme; Theme auto-persisted globally to user scope
+    terminal.sendInput('s')
+    expect(savedPayloads).toEqual([
+      { scope: 'user', theme: 'dark' },
+      { scope: 'user', theme: 'light' },
+      { scope: 'project' },
+    ])
 
     app.stop(false)
   })

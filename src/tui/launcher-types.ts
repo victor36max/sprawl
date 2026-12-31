@@ -250,7 +250,6 @@ export function buildConfigFileFromDraft(draft: LauncherDraftConfig): ConfigFile
     maxAgents: draft.maxAgents,
     maxConcurrent: draft.maxConcurrent,
     workspaceMode: draft.workspaceMode,
-    theme: draft.theme,
     sandbox: draft.sandbox,
     ...(draft.activePool.length > 0 ? { defaultPool: [...draft.activePool] } : {}),
     ...(draft.criticProfile !== undefined && draft.criticProfile.length > 0

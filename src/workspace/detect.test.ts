@@ -239,4 +239,33 @@ describe('detectWorkspace', () => {
       code: 'ABORTED',
     })
   })
+
+  it('ignores untracked .sprawl/config.json in both worktree and shared detection even when .sprawl is not gitignored', async () => {
+    const repoDir = await makeTempDir('sprawl-detect-sprawl-config-')
+    await writeFile(join(repoDir, 'index.ts'), 'export const x = 1\n', 'utf8')
+    await runGit(['init', '-b', 'main'], { cwd: repoDir })
+    await runGit(['add', '-A'], { cwd: repoDir })
+    await runGit(['commit', '-m', 'init'], {
+      cwd: repoDir,
+      env: {
+        GIT_AUTHOR_NAME: 'test',
+        GIT_AUTHOR_EMAIL: 'test@example.com',
+        GIT_COMMITTER_NAME: 'test',
+        GIT_COMMITTER_EMAIL: 'test@example.com',
+      },
+    })
+
+    await mkdir(join(repoDir, '.sprawl'), { recursive: true })
+    await writeFile(join(repoDir, '.sprawl', 'config.json'), '{"branchFactor":4}\n', 'utf8')
+
+    const worktreeDetected = await detectWorkspace(repoDir, { workspaceMode: 'worktree' })
+    expect(worktreeDetected.hasUncommittedChanges).toBe(false)
+    expect(worktreeDetected.dirtyFiles).toEqual([])
+    expect(worktreeDetected.warnings).toEqual([])
+
+    const sharedDetected = await detectWorkspace(repoDir, { workspaceMode: 'shared' })
+    expect(sharedDetected.hasUncommittedChanges).toBe(false)
+    expect(sharedDetected.dirtyFiles).toEqual([])
+    expect(sharedDetected.warnings).toEqual([])
+  })
 })

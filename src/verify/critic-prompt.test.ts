@@ -190,6 +190,40 @@ describe('critic prompt, workspace evidence, and verdict parser', () => {
     }
   })
 
+  it('excludes .sprawl/config.json from Critic git status, diff, and untracked files even without .gitignore', async () => {
+    const repoDir = makeTempDir('sprawl-critic-exclude-sprawl-')
+    execFileSync('git', ['init', '-b', 'main'], { cwd: repoDir })
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir })
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repoDir })
+    writeFileSync(path.join(repoDir, 'app.ts'), 'export const v = 1\n', 'utf8')
+    execFileSync('git', ['add', 'app.ts'], { cwd: repoDir })
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: repoDir })
+
+    mkdirSync(path.join(repoDir, '.sprawl'), { recursive: true })
+    writeFileSync(path.join(repoDir, '.sprawl', 'config.json'), '{"branchFactor":5}\n', 'utf8')
+
+    const evidenceOnlyConfig = await collectWorkspaceEvidence({
+      mode: 'repo',
+      workspacePath: repoDir,
+      artifacts: [],
+    })
+    expect(evidenceOnlyConfig.statusSummary).toBeNull()
+    expect(evidenceOnlyConfig.diff).toBeNull()
+    expect(evidenceOnlyConfig.untrackedFiles).toEqual([])
+
+    writeFileSync(path.join(repoDir, 'app.ts'), 'export const v = 2\n', 'utf8')
+    const evidenceWithEdit = await collectWorkspaceEvidence({
+      mode: 'repo',
+      workspacePath: repoDir,
+      artifacts: [],
+    })
+    expect(evidenceWithEdit.statusSummary).toContain('app.ts')
+    expect(evidenceWithEdit.statusSummary).not.toContain('.sprawl')
+    expect(evidenceWithEdit.diff).toContain('export const v = 2')
+    expect(evidenceWithEdit.diff).not.toContain('.sprawl')
+    expect(evidenceWithEdit.untrackedFiles).toEqual([])
+  })
+
   it('collects #dead-ends without mutating worker read watermarks and renders full critic prompt', () => {
     const dir = makeTempDir('sprawl-critic-store-')
     const store = SprawlStore.open(path.join(dir, 'state.db'))

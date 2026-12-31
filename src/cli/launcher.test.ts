@@ -176,7 +176,7 @@ describe('cli/launcher', () => {
     expect(runs[1]?.ageLabel).toBe('2h')
   })
 
-  it('saves defaults via Ctrl+S, inspects a completed run read-only, and launches a run in-place on VirtualTerminal', async () => {
+  it('auto-saves config on change, inspects a completed run read-only, and launches a run in-place on VirtualTerminal', async () => {
     const root = makeTempDir('sprawl-launcher-e2e-')
     const projectDir = join(root, 'project')
     const homeDir = join(root, 'home')
@@ -224,7 +224,7 @@ describe('cli/launcher', () => {
     store.updateRunStatus('run-inspect-1', 'completed')
     store.close()
 
-    // 1. Test Save Defaults (Ctrl+S) -> Switch to Recent Runs -> Inspect -> return -> Quit
+    // 1. Test Auto-Save on config edit (no Ctrl+S) -> Switch to Recent Runs -> Inspect -> return -> Quit
     const term1 = new VirtualTerminal({ columns: 140, rows: 34 })
     let launcherCount = 0
     let inspectedScreen = ''
@@ -239,8 +239,11 @@ describe('cli/launcher', () => {
         launcherCount += 1
         if (launcherCount === 1) {
           queueMicrotask(() => {
-            // Save defaults via Ctrl+S
-            term1.sendInput('\u0013')
+            // Edit a setting (Tab -> Max depth down x2 -> Space cycles 3 -> 4) -> auto-persists without Ctrl+S
+            term1.sendInput('\t')
+            term1.sendInput('\u001b[B')
+            term1.sendInput('\u001b[B')
+            term1.sendInput(' ')
             // Switch to Recent Runs via Alt+2 and press 'i' to inspect
             term1.sendInput('\u001b2')
             term1.sendInput('i')
@@ -273,6 +276,7 @@ describe('cli/launcher', () => {
       detectAvailable: () => [],
     })
     expect(reloaded.pool.profiles.map((p) => p.name)).toEqual(['agy', 'pi'])
+    expect(reloaded.maxDepth).toBe(4)
 
     // 2. Test Launching a Run from Launcher via Ctrl+R -> transitions in-place into ExposureRecordTui
     const term2 = new VirtualTerminal({ columns: 140, rows: 34 })
@@ -468,7 +472,7 @@ describe('cli/launcher', () => {
     expect(resolved.pool.profiles.find((p) => p.name === 'agy')?.effort).toBe('high')
   })
 
-  it('preserves non-launcher keys (output, headless) while deleting cleared optional launcher keys on Ctrl+S Save Defaults', async () => {
+  it('preserves non-launcher keys (output, headless) while deleting cleared optional launcher keys on auto-save', async () => {
     const root = makeTempDir('sprawl-launcher-save-merge-')
     const projectDir = join(root, 'project')
     const homeDir = join(root, 'home')
@@ -544,13 +548,12 @@ describe('cli/launcher', () => {
           terminal.sendInput('\r')
           terminal.sendInput('\u0015')
           terminal.sendInput('\r')
-          // Index 13: Max cost -> clear
+          // Index 13: Max cost -> clear (auto-saves automatically without Ctrl+S)
           terminal.sendInput('\u001b[B')
           terminal.sendInput('\r')
           terminal.sendInput('\u0015')
           terminal.sendInput('\r')
-          // Save Defaults (Ctrl+S), then Quit (Ctrl+C)
-          terminal.sendInput('\u0013')
+          // Quit (Ctrl+C)
           terminal.sendInput('\u0003')
         })
       },
@@ -665,7 +668,7 @@ describe('cli/launcher', () => {
     expect(result.orchestratorResult?.outcome).toBe('solved')
   })
 
-  it('adds a second agy profile via VirtualTerminal, picks a discovered model, sets thinking level, and persists via Ctrl+S', async () => {
+  it('adds a second agy profile via VirtualTerminal, picks a discovered model, sets thinking level, and auto-persists without Ctrl+S', async () => {
     const root = mkdtempSync(join(tmpdir(), 'sprawl-launcher-multi-'))
     tempDirs.push(root)
     const projectDir = join(root, 'project')
@@ -712,8 +715,7 @@ describe('cli/launcher', () => {
             term.sendInput('\t') // Thinking row
             term.sendInput('\u001b[D') // Left wraps from default -> max
             term.sendInput('\u001b') // back to pool list
-            term.sendInput('\u001b') // close HarnessPoolSubmenu
-            term.sendInput('\u0013') // Ctrl+S Save Defaults
+            term.sendInput('\u001b') // close HarnessPoolSubmenu (auto-persists immediately!)
             term.sendInput('\u0003') // Ctrl+C Quit
           }, 25)
         }, 10)
@@ -735,12 +737,14 @@ describe('cli/launcher', () => {
     })
   })
 
-  it('passes --theme override through runCli to Launcher and persists theme toggle via Ctrl+S', async () => {
+  it('passes --theme override through runCli to Launcher and auto-persists Theme toggles globally to ~/.sprawl/config.json without creating project config', async () => {
     const root = mkdtempSync(join(tmpdir(), 'sprawl-launcher-theme-'))
     tempDirs.push(root)
     const projectDir = join(root, 'project')
+    const otherProjectDir = join(root, 'other-project')
     const homeDir = join(root, 'home')
     mkdirSync(projectDir, { recursive: true })
+    mkdirSync(otherProjectDir, { recursive: true })
     mkdirSync(homeDir, { recursive: true })
 
     const term = new VirtualTerminal({ columns: 140, rows: 34 })
@@ -756,8 +760,14 @@ describe('cli/launcher', () => {
         seenAppearance = launcher.getThemeAppearance()
         seenPreference = launcher.getThemePreference()
         setTimeout(() => {
-          term.sendInput('\u0013') // Ctrl+S Save Defaults (persists theme: light)
-          term.sendInput('\u0003') // Ctrl+C Quit
+          // Tab to settings -> move down x16 to Theme -> toggle light -> auto -> dark (auto-saves globally!)
+          term.sendInput('\t')
+          for (let i = 0; i < 16; i += 1) {
+            term.sendInput('\u001b[B')
+          }
+          term.sendInput(' ') // light -> auto
+          term.sendInput(' ') // auto -> dark
+          term.sendInput('\u0003') // Ctrl+C Quit (no Ctrl+S needed)
         }, 10)
       },
     })
@@ -765,12 +775,19 @@ describe('cli/launcher', () => {
     expect(res.exitCode).toBe(0)
     expect(seenAppearance).toBe('light')
     expect(seenPreference).toBe('light')
-    const saved = loadRunConfig({
-      cwd: projectDir,
+    // Project .sprawl/config.json was NOT created by toggling theme
+    expect(existsSync(join(projectDir, '.sprawl', 'config.json'))).toBe(false)
+    // Global ~/.sprawl/config.json stores theme: 'dark' and applies across directories
+    const globalRaw = z
+      .record(z.string(), z.unknown())
+      .parse(JSON.parse(readFileSync(join(homeDir, '.sprawl', 'config.json'), 'utf8')))
+    expect(globalRaw['theme']).toBe('dark')
+    const savedInOtherDir = loadRunConfig({
+      cwd: otherProjectDir,
       homeDir,
       detectAvailable: () => ['agy'],
     })
-    expect(saved.theme).toBe('light')
+    expect(savedInOtherDir.theme).toBe('dark')
   })
 
   it('returns to Launcher after completion ([n]), preserves live theme changes, lists finished run in Recent Runs, launches a second run, and maintains clean terminal/listener hygiene', async () => {
@@ -1236,5 +1253,155 @@ describe('cli/launcher', () => {
     expect(result.exitCode).toBe(0)
     expect(launcherCount).toBe(2)
     expect(term.isStarted).toBe(false)
+  })
+
+  it('auto-persists split global theme + project run config across Launcher -> Run -> [n] Launcher reload and full process restart while clearing stale project theme', async () => {
+    const root = makeTempDir('sprawl-launcher-roundtrip-persist-')
+    const projectDir = join(root, 'project')
+    const otherProjectDir = join(root, 'other-project')
+    const homeDir = join(root, 'home')
+    mkdirSync(join(projectDir, '.sprawl'), { recursive: true })
+    mkdirSync(otherProjectDir, { recursive: true })
+    mkdirSync(homeDir, { recursive: true })
+
+    const passScript = join(projectDir, 'pass.js')
+    writeFileSync(passScript, 'process.exit(0)\n', 'utf8')
+
+    // Seed project .sprawl/config.json with a stale theme key to confirm theme change clears it
+    writeFileSync(
+      join(projectDir, '.sprawl', 'config.json'),
+      JSON.stringify({
+        branchFactor: 2,
+        maxDepth: 1,
+        maxAgents: 6,
+        maxConcurrent: 2,
+        verify: `"${process.execPath}" "${passScript}"`,
+        verifyMode: 'pass-fail',
+        defaultPool: ['agy'],
+        theme: 'dark',
+      }),
+      'utf8',
+    )
+
+    const driver = createCompletingDriver()
+    const drivers = new Map<HarnessKind, CliDriver>([
+      ['agy', driver],
+      ['pi', driver],
+    ])
+    const term = new VirtualTerminal({ columns: 140, rows: 34 })
+    let launcherCount = 0
+    let reloadedDraftAfterReturn:
+      | {
+          branchFactor: number
+          leadFraming: boolean
+          maxDepth: number
+          theme: string
+          activePool: readonly string[]
+        }
+      | undefined
+
+    const res = await executeLauncherCommand({
+      cwd: projectDir,
+      homeDir,
+      terminal: term,
+      themeOptions: { color: 'truecolor', disableTerminalColorQuery: true },
+      detectAvailable: () => ['agy', 'pi'],
+      drivers,
+      watchdog: { intervalMs: 25 },
+      runIdFactory: () => 'run-persist-rt-1',
+      onLauncherCreated: (launcher) => {
+        launcherCount += 1
+        if (launcherCount === 1) {
+          queueMicrotask(() => {
+            // Type prompt
+            for (const ch of 'Verify auto-persisted launch config') {
+              term.sendInput(ch)
+            }
+            // Tab to settings: change Max Branch (2 -> 1), toggle Lead Framing (on -> off),
+            // bump Max depth (1 -> 2), and toggle Theme (dark -> light) — NO Ctrl+S!
+            term.sendInput('\t')
+            term.sendInput('\r') // Max Branch submenu
+            term.sendInput('\u0015')
+            term.sendInput('1')
+            term.sendInput('\r')
+            term.sendInput('\u001b[B') // Lead Framing
+            term.sendInput(' ') // on -> off
+            term.sendInput('\u001b[B') // Max depth
+            term.sendInput(' ') // 1 -> 2
+            // Move down x14 from index 2 (Max depth) to index 16 (Theme)
+            for (let i = 0; i < 14; i += 1) {
+              term.sendInput('\u001b[B')
+            }
+            term.sendInput(' ') // dark -> light (auto-persists globally + clears stale project theme)
+            // Launch immediately via Ctrl+R
+            term.sendInput('\u0012')
+          })
+        } else {
+          // Returned to Launcher via [n]: verify every single setting was retained seamlessly!
+          const d = launcher.configurator.getDraft()
+          reloadedDraftAfterReturn = {
+            branchFactor: d.branchFactor,
+            leadFraming: d.leadFraming,
+            maxDepth: d.maxDepth,
+            theme: d.theme,
+            activePool: d.activePool,
+          }
+          queueMicrotask(() => {
+            term.sendInput('\u0003') // Quit cleanly
+          })
+        }
+      },
+      onOrchestratorCreated: (orchestrator) => {
+        orchestrator.onEvent((event) => {
+          if (event.type === 'run_finished') {
+            setTimeout(() => {
+              term.sendInput('n') // Return to Launcher after run completes
+            }, 15)
+          }
+        })
+      },
+    })
+
+    expect(res.exitCode).toBe(0)
+    expect(launcherCount).toBe(2)
+    expect(reloadedDraftAfterReturn).toEqual({
+      branchFactor: 1,
+      leadFraming: false,
+      maxDepth: 2,
+      theme: 'light',
+      activePool: ['agy'],
+    })
+
+    // Disk check: project .sprawl/config.json has run config and ZERO theme key
+    const projectRaw = z
+      .record(z.string(), z.unknown())
+      .parse(JSON.parse(readFileSync(join(projectDir, '.sprawl', 'config.json'), 'utf8')))
+    expect(projectRaw['branchFactor']).toBe(1)
+    expect(projectRaw['leadFraming']).toBe(false)
+    expect(projectRaw['maxDepth']).toBe(2)
+    expect(projectRaw['theme']).toBeUndefined()
+
+    // Global ~/.sprawl/config.json holds theme: 'light' and survives restart in another directory
+    const globalRaw = z
+      .record(z.string(), z.unknown())
+      .parse(JSON.parse(readFileSync(join(homeDir, '.sprawl', 'config.json'), 'utf8')))
+    expect(globalRaw['theme']).toBe('light')
+
+    const freshReloadSameProject = loadRunConfig({
+      cwd: projectDir,
+      homeDir,
+      detectAvailable: () => ['agy', 'pi'],
+    })
+    expect(freshReloadSameProject.branchFactor).toBe(1)
+    expect(freshReloadSameProject.leadFraming).toBe(false)
+    expect(freshReloadSameProject.maxDepth).toBe(2)
+    expect(freshReloadSameProject.theme).toBe('light')
+
+    const freshReloadOtherProject = loadRunConfig({
+      cwd: otherProjectDir,
+      homeDir,
+      detectAvailable: () => ['agy', 'pi'],
+    })
+    expect(freshReloadOtherProject.theme).toBe('light')
   })
 })

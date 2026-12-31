@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto'
-import { mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import {
@@ -17,6 +17,7 @@ import {
   type ConfigFile,
   type HarnessProfile,
   type HarnessProfileInput,
+  type ThemeMode,
 } from '@/config/schema'
 
 export type ConfigScope = 'project' | 'user'
@@ -39,6 +40,19 @@ export interface SaveSprawlConfigOptions extends ResolveConfigPathOptions {
 export interface SaveSprawlConfigResult {
   readonly path: string
   readonly scope: ConfigScope
+  readonly config: ConfigFile
+}
+
+export interface SaveGlobalThemeOptions {
+  readonly cwd?: string
+  readonly homeDir?: string
+}
+
+export interface SaveGlobalThemeResult {
+  readonly path: string
+  readonly scope: 'user'
+  readonly theme: ThemeMode
+  readonly clearedProjectTheme: boolean
   readonly config: ConfigFile
 }
 
@@ -90,15 +104,54 @@ export function profileToConfigInput(profile: HarnessProfile): HarnessProfileInp
   }
 }
 
+function isInsideGitRepo(dir: string): boolean {
+  let current = resolve(dir)
+  for (;;) {
+    if (existsSync(join(current, '.git'))) {
+      return true
+    }
+    const parent = dirname(current)
+    if (parent === current) {
+      return false
+    }
+    current = parent
+  }
+}
+
+function ensureProjectSprawlGitignore(sprawlDir: string, cwd: string): void {
+  if (!isInsideGitRepo(cwd)) {
+    return
+  }
+  const gitignorePath = join(sprawlDir, '.gitignore')
+  if (existsSync(gitignorePath)) {
+    return
+  }
+  try {
+    writeFileSync(gitignorePath, '*\n', { encoding: 'utf8', mode: 0o644, flag: 'wx' })
+  } catch (error) {
+    const code = error instanceof Error && 'code' in error ? error.code : undefined
+    if (code !== 'EEXIST') {
+      throw error
+    }
+  }
+}
+
 export function saveSprawlConfig(
   config: ConfigFile,
   options: SaveSprawlConfigOptions = {},
 ): SaveSprawlConfigResult {
   const scope: ConfigScope = options.scope ?? 'project'
+  const resolvedCwd = resolve(options.cwd ?? process.cwd())
+  const resolvedHomeDir = resolve(options.homeDir ?? homedir())
   const targetPath = resolveConfigFilePath({
     scope,
-    ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
-    ...(options.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
+    cwd: resolvedCwd,
+    homeDir: resolvedHomeDir,
+  })
+  const userPath = resolveConfigFilePath({
+    scope: 'user',
+    cwd: resolvedCwd,
+    homeDir: resolvedHomeDir,
   })
 
   let candidate: Record<string, unknown> = stripUndefinedEntries(config)
@@ -139,6 +192,9 @@ export function saveSprawlConfig(
 
   try {
     mkdirSync(dir, { recursive: true })
+    if (scope === 'project' && targetPath !== userPath) {
+      ensureProjectSprawlGitignore(dir, resolvedCwd)
+    }
     writeFileSync(tempPath, serialized, { encoding: 'utf8', mode: 0o644 })
     renameSync(tempPath, targetPath)
   } catch (error) {
@@ -159,6 +215,82 @@ export function saveSprawlConfig(
     path: targetPath,
     scope,
     config: validated,
+  }
+}
+
+export function saveScopedRunConfig(
+  config: ConfigFile,
+  options: SaveSprawlConfigOptions = {},
+): SaveSprawlConfigResult {
+  const { theme: _omittedTheme, ...runConfigOnly } = config
+  const clearKeys =
+    options.clearKeys !== undefined ? options.clearKeys.filter((key) => key !== 'theme') : undefined
+  return saveSprawlConfig(runConfigOnly, {
+    ...options,
+    ...(clearKeys !== undefined ? { clearKeys } : {}),
+  })
+}
+
+export function saveGlobalTheme(
+  theme: ThemeMode,
+  options: SaveGlobalThemeOptions = {},
+): SaveGlobalThemeResult {
+  const resolvedCwd = resolve(options.cwd ?? process.cwd())
+  const resolvedHomeDir = resolve(options.homeDir ?? homedir())
+
+  const saved = saveSprawlConfig(
+    { theme },
+    {
+      scope: 'user',
+      cwd: resolvedCwd,
+      homeDir: resolvedHomeDir,
+      mergeExisting: true,
+    },
+  )
+
+  const projectPath = resolveConfigFilePath({
+    scope: 'project',
+    cwd: resolvedCwd,
+    homeDir: resolvedHomeDir,
+  })
+  let clearedProjectTheme = false
+
+  if (projectPath !== saved.path && existsSync(projectPath)) {
+    let existingProject: ConfigFile | undefined
+    try {
+      existingProject = readConfigFile(projectPath)
+    } catch (error) {
+      if (
+        !(
+          error instanceof ConfigError &&
+          (error.code === 'INVALID_JSON' || error.code === 'INVALID_CONFIG')
+        )
+      ) {
+        throw error
+      }
+    }
+
+    if (existingProject?.theme !== undefined) {
+      saveSprawlConfig(
+        {},
+        {
+          scope: 'project',
+          cwd: resolvedCwd,
+          homeDir: resolvedHomeDir,
+          mergeExisting: true,
+          clearKeys: ['theme'],
+        },
+      )
+      clearedProjectTheme = true
+    }
+  }
+
+  return {
+    path: saved.path,
+    scope: 'user',
+    theme,
+    clearedProjectTheme,
+    config: saved.config,
   }
 }
 

@@ -16,7 +16,8 @@ import {
   loadLauncherConfigDraft,
   loadRunConfig,
   resolveHarnessPool,
-  saveSprawlConfig,
+  saveGlobalTheme,
+  saveScopedRunConfig,
   validateVerificationConfig,
   type AutoDetectHarnessKind,
   type ConfigFile,
@@ -290,13 +291,20 @@ export async function executeLauncherCommand(
         const clearKeys = LAUNCHER_OPTIONAL_CONFIG_KEYS.filter(
           (key) => configFile[key] === undefined,
         )
-        const saved = saveSprawlConfig(configFile, {
+        const saved = saveScopedRunConfig(configFile, {
           scope,
           cwd,
           ...(homeDir !== undefined ? { homeDir } : {}),
           mergeExisting: true,
           clearKeys,
           replaceProfiles: true,
+        })
+        return saved.path
+      },
+      onPersistTheme: (theme) => {
+        const saved = saveGlobalTheme(theme, {
+          cwd,
+          ...(homeDir !== undefined ? { homeDir } : {}),
         })
         return saved.path
       },
