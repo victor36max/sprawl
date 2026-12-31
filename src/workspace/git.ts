@@ -3,6 +3,8 @@ import { randomUUID } from 'node:crypto'
 import { rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { mergeEnvRecords } from '@/adapters/path-utils'
+import { buildSpawnPlan, stopWindowsProcessTree } from '@/adapters/process'
 import { WorkspaceError, type WorkspaceDiffStats } from '@/workspace/types'
 
 export const DEFAULT_GIT_TIMEOUT_MS = 30_000
@@ -44,21 +46,42 @@ export interface GitCommandResult {
 
 export function buildSanitizedGitEnv(
   overrides?: Readonly<Record<string, string | undefined>>,
-): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env }
-  for (const key of GIT_ENV_KEYS_TO_STRIP) {
-    delete env[key]
+  baseEnv: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): Record<string, string> {
+  const env = mergeEnvRecords(baseEnv, undefined, { platform })
+  const stripSet = new Set<string>(GIT_ENV_KEYS_TO_STRIP.map((key) => key.toLowerCase()))
+  for (const key of Object.keys(env)) {
+    const matchKey = platform === 'win32' ? key.toLowerCase() : key
+    if (
+      platform === 'win32'
+        ? stripSet.has(matchKey)
+        : (GIT_ENV_KEYS_TO_STRIP as readonly string[]).includes(key)
+    ) {
+      delete env[key]
+    }
   }
   // Prevent interactive credential or editor prompts from hanging subprocesses.
   env['GIT_TERMINAL_PROMPT'] = '0'
   if (overrides) {
+    const definedOverrides: Record<string, string> = {}
     for (const [key, value] of Object.entries(overrides)) {
       if (value === undefined) {
-        delete env[key]
+        if (platform === 'win32') {
+          const lower = key.toLowerCase()
+          for (const existingKey of Object.keys(env)) {
+            if (existingKey.toLowerCase() === lower) {
+              delete env[existingKey]
+            }
+          }
+        } else {
+          delete env[key]
+        }
       } else {
-        env[key] = value
+        definedOverrides[key] = value
       }
     }
+    return mergeEnvRecords(env, definedOverrides, { platform })
   }
   return env
 }
@@ -75,12 +98,15 @@ function killProcessGroup(child: ChildProcess, signal: NodeJS.Signals): void {
     } catch {
       // Fall through to direct child kill if group does not exist.
     }
+    try {
+      child.kill(signal)
+    } catch {
+      // Process already exited.
+    }
+    return
   }
-  try {
-    child.kill(signal)
-  } catch {
-    // Process already exited.
-  }
+
+  void stopWindowsProcessTree(child, signal)
 }
 
 function isProcessGroupAlive(pid: number): boolean {
@@ -223,11 +249,18 @@ export async function runGit(
   const env = buildSanitizedGitEnv(options.env)
 
   return new Promise<GitCommandResult>((resolvePromise, rejectPromise) => {
-    const child = spawn('git', [...args], {
+    const plan = buildSpawnPlan({
+      command: 'git',
+      args,
+      env,
+    })
+    const child = spawn(plan.command, [...plan.args], {
       cwd: options.cwd,
       env,
-      detached: process.platform !== 'win32',
+      detached: plan.detached,
       stdio: ['ignore', 'pipe', 'pipe'],
+      ...(plan.windowsHide ? { windowsHide: true } : {}),
+      ...(plan.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
     })
 
     const stdoutChunks: Buffer[] = []

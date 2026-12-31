@@ -13,6 +13,7 @@ import {
   type CliDriver,
   type HarnessProfile,
 } from '@/adapters/driver'
+import { mergeEnvRecords } from '@/adapters/path-utils'
 import {
   isProcessGroupAlive,
   resolveExecutableOnPath,
@@ -224,8 +225,9 @@ export class ShellDriver implements CliDriver {
       }
     }
 
-    const pathEnv = this.probeEnv?.['PATH'] ?? process.env['PATH']
-    const resolved = await resolveExecutableOnPath(this.defaultCommand, pathEnv)
+    const env =
+      this.probeEnv !== undefined ? mergeEnvRecords(process.env, this.probeEnv) : process.env
+    const resolved = await resolveExecutableOnPath(this.defaultCommand, { env })
     if (resolved === undefined) {
       return {
         available: false,

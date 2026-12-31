@@ -631,4 +631,14 @@ sprawl-ctl post-message --channel findings --body "hello from shell" --json
     expect(readResult.exitCode).toBe(0)
     expect(readResult.stdout).toContain('verified via real sprawl-ctl')
   })
+
+  it('locates shell commands when probe env uses mixed-case Path', async () => {
+    const dir = await makeTempDir('sprawl-shell-mixed-path-')
+    await createFakeScript(dir, 'custom-shell-agent', `#!/bin/sh\necho ok\n`)
+    const driver = createShellDriver({
+      command: 'custom-shell-agent',
+      env: { Path: dir },
+    })
+    expect(await driver.checkAvailable()).toEqual({ available: true })
+  })
 })

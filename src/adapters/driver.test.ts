@@ -112,6 +112,36 @@ describe('buildAgentEnv', () => {
     )
     expect(ambientWithoutRunDir['SPRAWL_DB_PATH']).toBe('/inherited/state.db')
   })
+
+  it('preserves a single Path key on Windows without duplicating Path and PATH', () => {
+    const env = buildAgentEnv(
+      createStartOptions({
+        env: {},
+        ctlBinDir: 'C:\\sprawl\\runs\\run-42\\bin',
+      }),
+      { Path: 'C:\\Windows\\System32;C:\\Program Files\\nodejs' },
+      { platform: 'win32' },
+    )
+
+    expect(env['Path']).toBe(
+      'C:\\sprawl\\runs\\run-42\\bin;C:\\Windows\\System32;C:\\Program Files\\nodejs',
+    )
+    expect(env['PATH']).toBeUndefined()
+    expect(Object.keys(env).filter((key) => key.toLowerCase() === 'path')).toEqual(['Path'])
+
+    // Explicit PATH override in options.env replaces baseEnv.Path without keeping both keys.
+    const overridden = buildAgentEnv(
+      createStartOptions({
+        env: { PATH: 'C:\\Custom\\bin' },
+        ctlBinDir: 'C:\\sprawl\\bin',
+      }),
+      { Path: 'C:\\Windows\\System32' },
+      { platform: 'win32' },
+    )
+    expect(overridden['PATH']).toBe('C:\\sprawl\\bin;C:\\Custom\\bin')
+    expect(overridden['Path']).toBeUndefined()
+    expect(Object.keys(overridden).filter((key) => key.toLowerCase() === 'path')).toEqual(['PATH'])
+  })
 })
 
 describe('isRecord', () => {

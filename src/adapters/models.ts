@@ -11,6 +11,7 @@ import {
   type HarnessKind,
 } from '@/config/schema'
 import { isRecord } from '@/adapters/driver'
+import { getEnvCaseInsensitive, mergeEnvRecords } from '@/adapters/path-utils'
 import {
   isProcessGroupAlive,
   resolveExecutableOnPath,
@@ -607,18 +608,7 @@ export function clearModelDiscoveryCache(): void {
 }
 
 function buildDiscoveryEnv(overrideEnv?: Record<string, string>): Record<string, string> {
-  const env: Record<string, string> = {}
-  for (const [key, value] of Object.entries(process.env)) {
-    if (value !== undefined) {
-      env[key] = value
-    }
-  }
-  if (overrideEnv !== undefined) {
-    for (const [key, value] of Object.entries(overrideEnv)) {
-      env[key] = value
-    }
-  }
-  return env
+  return mergeEnvRecords(process.env, overrideEnv)
 }
 
 interface ModelDiscoveryCommandResult {
@@ -640,7 +630,7 @@ async function runModelDiscoveryCommand(
     return { terminatedEarly: true }
   }
 
-  const resolved = await resolveExecutableOnPath(command, options.env['PATH'])
+  const resolved = await resolveExecutableOnPath(command, { env: options.env })
   if (resolved === undefined || options.signal?.aborted) {
     return { terminatedEarly: Boolean(options.signal?.aborted) }
   }
@@ -727,7 +717,8 @@ async function readJsonFileIfPresent(filePath: string): Promise<string | undefin
 }
 
 function resolveCodexHomeForRead(options: ListAvailableModelsOptions): string | undefined {
-  const explicitOverride = options.env?.['CODEX_HOME']?.trim()
+  const explicitOverride =
+    options.env !== undefined ? getEnvCaseInsensitive(options.env, 'CODEX_HOME')?.trim() : undefined
   if (explicitOverride !== undefined && explicitOverride.length > 0) {
     return explicitOverride
   }
@@ -736,7 +727,7 @@ function resolveCodexHomeForRead(options: ListAvailableModelsOptions): string | 
   if (options.command !== undefined || options.env !== undefined) {
     return undefined
   }
-  const envCodexHome = process.env['CODEX_HOME']?.trim()
+  const envCodexHome = getEnvCaseInsensitive(process.env, 'CODEX_HOME')?.trim()
   if (envCodexHome !== undefined && envCodexHome.length > 0) {
     return envCodexHome
   }
@@ -744,14 +735,17 @@ function resolveCodexHomeForRead(options: ListAvailableModelsOptions): string | 
 }
 
 function resolveClaudeConfigDirForRead(options: ListAvailableModelsOptions): string | undefined {
-  const explicitOverride = options.env?.['CLAUDE_CONFIG_DIR']?.trim()
+  const explicitOverride =
+    options.env !== undefined
+      ? getEnvCaseInsensitive(options.env, 'CLAUDE_CONFIG_DIR')?.trim()
+      : undefined
   if (explicitOverride !== undefined && explicitOverride.length > 0) {
     return explicitOverride
   }
   if (options.command !== undefined || options.env !== undefined) {
     return undefined
   }
-  const envClaudeDir = process.env['CLAUDE_CONFIG_DIR']?.trim()
+  const envClaudeDir = getEnvCaseInsensitive(process.env, 'CLAUDE_CONFIG_DIR')?.trim()
   if (envClaudeDir !== undefined && envClaudeDir.length > 0) {
     return envClaudeDir
   }

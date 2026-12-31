@@ -70,6 +70,26 @@ describe('workspace git helpers', () => {
     }
   })
 
+  it('strips git override variables case-insensitively on win32 and avoids duplicate Path/PATH keys', () => {
+    const env = buildSanitizedGitEnv(
+      { PATH: 'C:\\Git\\cmd', UNSET_ME: undefined },
+      {
+        Path: 'C:\\Windows\\System32',
+        Git_Dir: 'C:\\stale\\.git',
+        git_work_tree: 'C:\\stale',
+        Unset_Me: 'remove-me',
+      },
+      'win32',
+    )
+    expect(env['Git_Dir']).toBeUndefined()
+    expect(env['git_work_tree']).toBeUndefined()
+    expect(env['Unset_Me']).toBeUndefined()
+    expect(env['PATH']).toBe('C:\\Git\\cmd')
+    expect(env['Path']).toBeUndefined()
+    expect(Object.keys(env).filter((key) => key.toLowerCase() === 'path')).toEqual(['PATH'])
+    expect(env['GIT_TERMINAL_PROMPT']).toBe('0')
+  })
+
   it('parses porcelain status and numstat output accurately', () => {
     const porcelain = ' M src/a.ts\n?? untracked.md\nD  old.ts\nR  from.ts -> to.ts\n'
     expect(parsePorcelainStatus(porcelain)).toEqual([

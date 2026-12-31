@@ -1,5 +1,6 @@
 import { appendFile, mkdir } from 'node:fs/promises'
-import { delimiter, dirname, join } from 'node:path'
+import { dirname, join } from 'node:path'
+import { getEnvPath, prependEnvPath } from '@/adapters/path-utils'
 import {
   formatErrorMessage,
   type AgentSessionHandle,
@@ -1128,9 +1129,14 @@ export class AgentRunner {
     }
 
     if (this.ctlBinDir !== undefined && this.ctlBinDir.length > 0) {
-      const existingPath = env['PATH'] ?? process.env['PATH'] ?? ''
-      env['PATH'] =
-        existingPath.length > 0 ? `${this.ctlBinDir}${delimiter}${existingPath}` : this.ctlBinDir
+      const existingEnvPath = getEnvPath(env)
+      if (existingEnvPath === undefined) {
+        const ambientPath = getEnvPath(process.env)
+        if (ambientPath !== undefined) {
+          env['PATH'] = ambientPath
+        }
+      }
+      prependEnvPath(env, this.ctlBinDir)
     }
 
     return env

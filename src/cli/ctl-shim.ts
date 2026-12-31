@@ -1,24 +1,21 @@
-import {
-  accessSync,
-  chmodSync,
-  constants,
-  existsSync,
-  mkdirSync,
-  statSync,
-  writeFileSync,
-} from 'node:fs'
-import { basename, delimiter, dirname, join, resolve } from 'node:path'
+import { chmodSync, existsSync, mkdirSync, writeFileSync } from 'node:fs'
+import path, { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { isWindowsBatchFile, resolveExecutableOnPathSync } from '@/adapters/path-utils'
 
 const JS_RUNTIME_BASENAMES = new Set([
   'bun',
   'bun.exe',
+  'bun.cmd',
   'node',
   'node.exe',
+  'node.cmd',
   'deno',
   'deno.exe',
   'tsx',
+  'tsx.cmd',
   'ts-node',
+  'ts-node.cmd',
 ])
 
 export interface DetectCompiledBinaryOptions {
@@ -37,6 +34,8 @@ export interface ResolveCtlInvocationOptions extends DetectCompiledBinaryOptions
   readonly env?: Readonly<Record<string, string | undefined>>
   readonly ctlScriptPath?: string
   readonly cwd?: string
+  readonly platform?: NodeJS.Platform
+  readonly pathDelimiter?: string
 }
 
 export interface EnsureCtlShimOptions extends ResolveCtlInvocationOptions {
@@ -47,34 +46,18 @@ export function quotePosixArg(value: string): string {
   return `'${value.replaceAll("'", `'\\''`)}'`
 }
 
-function isExecutableFile(filePath: string): boolean {
-  try {
-    const stats = statSync(filePath)
-    if (!stats.isFile()) {
-      return false
-    }
-    accessSync(filePath, constants.X_OK)
-    return true
-  } catch {
-    return false
-  }
+export function quoteWindowsBatchArg(value: string): string {
+  const escaped = value
+    .replace(/\r\n|\r|\n/g, ' ')
+    .replaceAll('%', '%%')
+    .replaceAll('"', '""')
+  return `"${escaped}"`
 }
 
-function findOnPath(
-  executableName: string,
-  env: Readonly<Record<string, string | undefined>>,
-): string | null {
-  const rawPath = env['PATH'] ?? ''
-  for (const entry of rawPath.split(delimiter)) {
-    if (entry.length === 0) {
-      continue
-    }
-    const candidate = join(entry, executableName)
-    if (isExecutableFile(candidate)) {
-      return candidate
-    }
-  }
-  return null
+function getExecutableBasename(filePath: string): string {
+  return (
+    filePath.includes('\\') ? path.win32.basename(filePath) : basename(filePath)
+  ).toLowerCase()
 }
 
 export function isCompiledSprawlBinary(options: DetectCompiledBinaryOptions = {}): boolean {
@@ -89,7 +72,7 @@ export function isCompiledSprawlBinary(options: DetectCompiledBinaryOptions = {}
     return true
   }
 
-  const execName = basename(execPath).toLowerCase()
+  const execName = getExecutableBasename(execPath)
   return !JS_RUNTIME_BASENAMES.has(execName) && existsSync(execPath)
 }
 
@@ -125,6 +108,12 @@ export function resolveCtlInvocation(options: ResolveCtlInvocationOptions = {}):
   const execPath = options.execPath ?? process.execPath
   const env = options.env ?? process.env
   const cwd = resolve(options.cwd ?? process.cwd())
+  const platform = options.platform ?? process.platform
+  const pathOpts = {
+    env,
+    platform,
+    ...(options.pathDelimiter !== undefined ? { pathDelimiter: options.pathDelimiter } : {}),
+  }
 
   if (isCompiledSprawlBinary(options)) {
     return {
@@ -144,8 +133,11 @@ export function resolveCtlInvocation(options: ResolveCtlInvocationOptions = {}):
   }
 
   const ctlScriptPath = options.ctlScriptPath ?? resolveDefaultCtlScriptPath(cwd)
-  const execName = basename(execPath).toLowerCase()
-  const bunPath = execName === 'bun' || execName === 'bun.exe' ? execPath : findOnPath('bun', env)
+  const execName = getExecutableBasename(execPath)
+  const bunPath =
+    execName === 'bun' || execName === 'bun.exe'
+      ? execPath
+      : (resolveExecutableOnPathSync('bun', pathOpts) ?? null)
 
   if (ctlScriptPath !== null && existsSync(ctlScriptPath) && bunPath !== null) {
     return {
@@ -155,8 +147,8 @@ export function resolveCtlInvocation(options: ResolveCtlInvocationOptions = {}):
     }
   }
 
-  const distCtl = resolve(cwd, 'dist', 'sprawl-ctl')
-  if (isExecutableFile(distCtl)) {
+  const distCtl = resolveExecutableOnPathSync(resolve(cwd, 'dist', 'sprawl-ctl'), pathOpts)
+  if (distCtl !== undefined) {
     return {
       kind: 'sibling-binary',
       command: distCtl,
@@ -164,8 +156,8 @@ export function resolveCtlInvocation(options: ResolveCtlInvocationOptions = {}):
     }
   }
 
-  const distSprawl = resolve(cwd, 'dist', 'sprawl')
-  if (isExecutableFile(distSprawl)) {
+  const distSprawl = resolveExecutableOnPathSync(resolve(cwd, 'dist', 'sprawl'), pathOpts)
+  if (distSprawl !== undefined) {
     return {
       kind: 'compiled-self',
       command: distSprawl,
@@ -173,8 +165,8 @@ export function resolveCtlInvocation(options: ResolveCtlInvocationOptions = {}):
     }
   }
 
-  const onPathCtl = findOnPath('sprawl-ctl', env)
-  if (onPathCtl !== null) {
+  const onPathCtl = resolveExecutableOnPathSync('sprawl-ctl', pathOpts)
+  if (onPathCtl !== undefined) {
     return {
       kind: 'sibling-binary',
       command: onPathCtl,
@@ -192,18 +184,29 @@ export function formatCtlShimScript(invocation: CtlInvocation): string {
   return `#!/bin/sh\nexec ${parts.join(' ')} "$@"\n`
 }
 
+export function formatCtlWindowsShimScript(invocation: CtlInvocation): string {
+  const parts = [invocation.command, ...invocation.args].map(quoteWindowsBatchArg)
+  const prefix = isWindowsBatchFile(invocation.command) ? 'call ' : ''
+  return `@echo off\r\n${prefix}${parts.join(' ')} %*\r\n`
+}
+
 /**
- * Generates an executable `sprawl-ctl` shim inside `<runDir>/bin/` so every spawned external
- * agent CLI can invoke `sprawl-ctl` on `PATH` identically in dev mode (`bun run`), Node-hosted
- * Vitest runs, and compiled single-binary `dist/sprawl` distributions.
+ * Generates executable `sprawl-ctl` (POSIX) and `sprawl-ctl.cmd` (Windows) shims inside
+ * `<runDir>/bin/` so every spawned external agent CLI can invoke `sprawl-ctl` on `PATH`
+ * identically in dev mode (`bun run`), Node-hosted Vitest runs, and compiled single-binary
+ * `dist/sprawl` distributions across POSIX and Windows.
  */
 export function ensureCtlShim(runDir: string, options: EnsureCtlShimOptions = {}): string {
   const invocation = options.invocation ?? resolveCtlInvocation(options)
   const binDir = join(resolve(runDir), 'bin')
-  const shimPath = join(binDir, 'sprawl-ctl')
+  const posixShimPath = join(binDir, 'sprawl-ctl')
+  const windowsShimPath = join(binDir, 'sprawl-ctl.cmd')
 
   mkdirSync(binDir, { recursive: true })
-  writeFileSync(shimPath, formatCtlShimScript(invocation), 'utf8')
-  chmodSync(shimPath, 0o755)
+  writeFileSync(posixShimPath, formatCtlShimScript(invocation), 'utf8')
+  writeFileSync(windowsShimPath, formatCtlWindowsShimScript(invocation), 'utf8')
+  if (process.platform !== 'win32') {
+    chmodSync(posixShimPath, 0o755)
+  }
   return binDir
 }
