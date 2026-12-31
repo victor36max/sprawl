@@ -204,34 +204,42 @@ if (agentId === 'a1') {
     console.log(JSON.stringify({ type: 'text', text: 'Posted #findings and submitted score 65.' }))
   }
 } else if (agentId === 'a2') {
-  let hasFinding = prompt.includes('Vectorized prefetch')
-  const deadline = Date.now() + 8_000
-  while (!hasFinding && Date.now() < deadline) {
-    const unreadRaw = ctl(['read-messages', '--channel', 'findings', '--all', '--json'])
-    if (unreadRaw.includes('Vectorized prefetch')) {
-      hasFinding = true
-      break
+  if (!existsSync(join(workspace, '.a2-expanded'))) {
+    let readyToExpand =
+      prompt.includes('Vectorized prefetch') && prompt.includes('New best score: 65')
+    const deadline = Date.now() + 15_000
+    while (!readyToExpand && Date.now() < deadline) {
+      const allMessagesRaw = ctl(['read-messages', '--all', '--json'])
+      if (
+        allMessagesRaw.includes('Vectorized prefetch') &&
+        allMessagesRaw.includes('New best score: 65')
+      ) {
+        readyToExpand = true
+        break
+      }
+      await new Promise((resolve) => setTimeout(resolve, 120))
     }
-    await new Promise((resolve) => setTimeout(resolve, 60))
-  }
-  if (hasFinding && !existsSync(join(workspace, '.a2-expanded'))) {
-    writeFileSync(join(workspace, 'prefetch.txt'), 'inherited-from-a2\\n', 'utf8')
-    writeFileSync(join(workspace, '.a2-expanded'), '1', 'utf8')
-    ctl([
-      'spawn-children',
-      '--children',
-      JSON.stringify([
-        {
-          hypothesis: 'SIMD unrolled inner loop compounding vectorized prefetch',
-          angle: 'simd-loop-unrolling',
-        },
-        {
-          hypothesis: 'Cache-tiled memory accumulator layout',
-          angle: 'cache-tiling',
-        },
-      ]),
-    ])
-    console.log(JSON.stringify({ type: 'text', text: 'Expanded into specialist children after reading #findings.' }))
+    if (readyToExpand) {
+      writeFileSync(join(workspace, 'prefetch.txt'), 'inherited-from-a2\\n', 'utf8')
+      writeFileSync(join(workspace, '.a2-expanded'), '1', 'utf8')
+      ctl([
+        'spawn-children',
+        '--children',
+        JSON.stringify([
+          {
+            hypothesis: 'SIMD unrolled inner loop compounding vectorized prefetch',
+            angle: 'simd-loop-unrolling',
+          },
+          {
+            hypothesis: 'Cache-tiled memory accumulator layout',
+            angle: 'cache-tiling',
+          },
+        ]),
+      ])
+      console.log(JSON.stringify({ type: 'text', text: 'Expanded into specialist children after reading #findings.' }))
+    } else {
+      console.log(JSON.stringify({ type: 'text', text: 'Waiting for #findings breakthrough.' }))
+    }
   } else {
     console.log(JSON.stringify({ type: 'text', text: 'Waiting for #findings breakthrough.' }))
   }

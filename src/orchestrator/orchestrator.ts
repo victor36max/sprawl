@@ -121,6 +121,8 @@ export class SwarmOrchestrator {
   private resolveRunLoop: (() => void) | null = null
   private runPromise: Promise<OrchestratorRunResult> | null = null
   private quiescenceQueued = false
+  private reconcileInFlight: Promise<void> | null = null
+  private reconcilePending = false
 
   constructor(options: SwarmOrchestratorOptions) {
     this.options = options
@@ -366,6 +368,8 @@ export class SwarmOrchestrator {
     this.runActive = true
     this.bootstrapping = false
     this.quiescenceQueued = false
+    this.reconcileInFlight = null
+    this.reconcilePending = false
     this.resolveRunLoop = null
     this.finishOutcome = null
     this.finishStopReason = ''
@@ -776,30 +780,60 @@ export class SwarmOrchestrator {
     return Promise.resolve()
   }
 
-  private async reconcileOutOfProcessEvents(): Promise<void> {
+  private reconcileOutOfProcessEvents(): Promise<void> {
     if (this.runId === null || !this.runActive || this.finished) {
-      return
+      return Promise.resolve()
     }
-    this.lastProcessedEventId = await recovery.reconcileStoreEvents({
-      runId: this.runId,
-      store: this.store,
-      workspaceManager: this.workspaceManager,
-      router: this.router,
-      watchdog: this.watchdog,
-      evaluator: this.evaluator,
-      handledEventIds: this.handledEventIds,
-      lastProcessedEventId: this.lastProcessedEventId,
-      ...(this.clock !== undefined ? { clock: this.clock } : {}),
-      emit: (event) => this.emit(event),
-      onParentSpawnedChildren: (parentId) => {
-        this.notifiedAllChildrenDoneParents.delete(parentId)
-      },
-      onAgentFailed: (agent, detail) => this.handleAgentFailed(agent, detail),
-      onRequestQuiescenceCheck: () => this.requestQuiescenceCheck(),
-      scheduleLaunch: (agentId, resumed) =>
-        this.scheduleAgentLaunch(agentId, { resumed, priority: 0 }),
-      terminatePruned: (agentIds, reason) => this.terminateAndCleanupPrunedAgents(agentIds, reason),
-    })
+    if (this.reconcileInFlight !== null) {
+      this.reconcilePending = true
+      return this.reconcileInFlight
+    }
+
+    let inFlight!: Promise<void>
+    inFlight = (async () => {
+      try {
+        do {
+          this.reconcilePending = false
+          if (this.runId === null || !this.runActive || this.finished) {
+            break
+          }
+          const nextLastId = await recovery.reconcileStoreEvents({
+            runId: this.runId,
+            store: this.store,
+            workspaceManager: this.workspaceManager,
+            router: this.router,
+            watchdog: this.watchdog,
+            evaluator: this.evaluator,
+            handledEventIds: this.handledEventIds,
+            lastProcessedEventId: this.lastProcessedEventId,
+            ...(this.clock !== undefined ? { clock: this.clock } : {}),
+            emit: (event) => this.emit(event),
+            onParentSpawnedChildren: (parentId) => {
+              this.notifiedAllChildrenDoneParents.delete(parentId)
+            },
+            onAgentFailed: (agent, detail) => this.handleAgentFailed(agent, detail),
+            onRequestQuiescenceCheck: () => this.requestQuiescenceCheck(),
+            scheduleLaunch: (agentId, resumed) =>
+              this.scheduleAgentLaunch(agentId, { resumed, priority: 0 }),
+            terminatePruned: (agentIds, reason) =>
+              this.terminateAndCleanupPrunedAgents(agentIds, reason),
+          })
+          if (nextLastId > this.lastProcessedEventId) {
+            this.lastProcessedEventId = nextLastId
+          }
+        } while (this.reconcilePending && this.runActive && !this.finished)
+      } finally {
+        if (this.reconcileInFlight === inFlight) {
+          this.reconcileInFlight = null
+        }
+        if (this.runActive && !this.finished) {
+          this.requestQuiescenceCheck()
+        }
+      }
+    })()
+
+    this.reconcileInFlight = inFlight
+    return inFlight
   }
 
   private async checkAndHandleRunCaps(): Promise<boolean> {
@@ -886,6 +920,7 @@ export class SwarmOrchestrator {
     }
     if (
       this.bootstrapping ||
+      this.reconcileInFlight !== null ||
       this.semaphore.activeCount > 0 ||
       this.semaphore.queuedCount > 0 ||
       this.scheduledAgents.size > 0 ||
@@ -893,6 +928,14 @@ export class SwarmOrchestrator {
       this.evaluator.inFlightCount > 0 ||
       this.activeExpansions.size > 0
     ) {
+      return
+    }
+
+    const unreconciledEvents = this.store.listEvents(runId, {
+      afterId: this.lastProcessedEventId,
+    })
+    if (unreconciledEvents.some((event) => !this.handledEventIds.has(event.id))) {
+      void this.reconcileOutOfProcessEvents().catch(() => {})
       return
     }
 
@@ -1006,7 +1049,11 @@ export class SwarmOrchestrator {
     this.semaphore.cancelAllQueued(reason)
     await this.runner.stopAll('SIGTERM').catch(() => {})
     await this.evaluator.waitForAll().catch(() => {})
-    await Promise.allSettled([...this.activeTasks, ...this.activeExpansions])
+    await Promise.allSettled([
+      ...this.activeTasks,
+      ...this.activeExpansions,
+      ...(this.reconcileInFlight !== null ? [this.reconcileInFlight] : []),
+    ])
     await this.mcpServer?.close().catch(() => {})
   }
 
