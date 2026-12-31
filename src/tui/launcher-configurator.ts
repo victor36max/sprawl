@@ -1,11 +1,13 @@
 import {
   type Component,
+  decodePrintableKey,
   Editor,
   type Focusable,
   Key,
   matchesKey,
   type SettingItem,
   SettingsList,
+  truncateToWidth,
   type TUI,
   type TuiMouseEvent,
   type TuiMouseEventResult,
@@ -65,6 +67,7 @@ export interface RunConfiguratorCallbacks {
   readonly onThemeChange?: (theme: ThemeMode) => void
   readonly onStateChanged?: () => void
   readonly onFocusZoneChanged?: (zone: ConfiguratorFocusZone) => void
+  readonly getMinRows?: () => number
 }
 
 function isWorkspaceModeOption(value: string): value is WorkspaceModeOption {
@@ -747,7 +750,19 @@ export class RunConfiguratorPane implements Component, Focusable {
       return
     }
 
-    const listInput = this.activeSubmenu === undefined && matchesKey(data, Key.space) ? ' ' : data
+    let listInput = data
+    if (this.activeSubmenu === undefined) {
+      if (matchesKey(data, Key.space)) {
+        listInput = ' '
+      } else {
+        const printable = decodePrintableKey(data) ?? data
+        if (printable === 'j') {
+          listInput = '\u001b[B'
+        } else if (printable === 'k') {
+          listInput = '\u001b[A'
+        }
+      }
+    }
     this.settingsList.handleInput(listInput)
     this.invalidate()
   }
@@ -856,20 +871,23 @@ export class RunConfiguratorPane implements Component, Focusable {
     const heading = `${headingMarker} ${theme.style('PROBLEM PROMPT', isPromptActive ? 'Z10' : 'Z8', undefined, { bold: isPromptActive })}`
     const hint =
       safeWidth >= 50
-        ? theme.style('Enter Launch · ⇧Enter Newline ', 'Z7')
+        ? theme.style('Enter Launch · ⇧Enter Newline ', 'Z8')
         : safeWidth >= 34
-          ? theme.style('^R Launch ', 'Z7')
+          ? theme.style('^R Launch ', 'Z8')
           : ''
     lines.push(theme.alignLeftRight(heading, hint, safeWidth, bg))
 
     for (const editorLine of this.promptEditor.render(safeWidth)) {
-      lines.push(theme.paintLine(editorLine, safeWidth, bg))
+      lines.push(theme.paintLine(editorLine, safeWidth, bg, 'Z10'))
     }
 
     if (this.draft.prompt.trim().length === 0) {
       const guideWidth = Math.max(1, Math.min(PROSE_MAX_MEASURE, safeWidth - 2))
       for (const wrapped of wrapTextWithAnsi(
-        theme.style('Describe the problem, constraints, and acceptance criteria.', 'Z7'),
+        theme.style(
+          'Describe the problem, constraints, and acceptance criteria. Press Enter or ^R to launch.',
+          'Z8',
+        ),
         guideWidth,
       )) {
         lines.push(theme.paintLine(` ${wrapped}`, safeWidth, bg))
@@ -933,10 +951,24 @@ export class RunConfiguratorPane implements Component, Focusable {
     const headerLeft = `${headingMarker} ${theme.style('RUN CONFIGURATION', isSettingsActive ? 'Z10' : 'Z8', undefined, { bold: isSettingsActive })}`
     const headerRight =
       safeWidth >= 42
-        ? theme.style(this.activeSubmenu !== undefined ? '[Esc] Back ' : '[Tab] Switch pane ', 'Z7')
+        ? theme.style(this.activeSubmenu !== undefined ? '[Esc] Back ' : '[Tab] Switch pane ', 'Z8')
         : ''
     lines.push(theme.alignLeftRight(headerLeft, headerRight, safeWidth, bg))
     lines.push(theme.paintLine(theme.style('─'.repeat(safeWidth), 'Z5'), safeWidth, bg))
+
+    // Fit long dynamic values with a clean ellipsis so SettingsList never hard-chops mid-token.
+    const valueBudget = Math.max(12, safeWidth - 24)
+    const rawPoolSummary = formatPoolInlineSummary(this.draft.activePool, this.draft.profiles)
+    this.settingsList.updateValue(
+      'harnessPool',
+      truncateToWidth(rawPoolSummary, valueBudget, '…', false),
+    )
+    const rawVerifyCmd =
+      this.draft.verifyCmd.trim().length > 0 ? this.draft.verifyCmd.trim() : '(none)'
+    this.settingsList.updateValue(
+      'verifyCmd',
+      truncateToWidth(rawVerifyCmd, valueBudget, '…', false),
+    )
 
     for (const row of this.settingsList.render(safeWidth)) {
       lines.push(theme.paintLine(row, safeWidth, bg))
@@ -956,6 +988,8 @@ export class RunConfiguratorPane implements Component, Focusable {
     const { theme } = this
     const lines: string[] = []
 
+    const minRows = Math.max(0, Math.floor(this.callbacks.getMinRows?.() ?? 0))
+
     if (breakpoint === 'wide') {
       this.lastStackedSettingsStartRow = 0
       const leftWidth = Math.max(40, Math.min(60, Math.floor(safeWidth * 0.44)))
@@ -963,7 +997,7 @@ export class RunConfiguratorPane implements Component, Focusable {
       const rightWidth = Math.max(1, safeWidth - leftWidth - 1)
       const leftLines = this.renderPromptColumn(leftWidth)
       const rightLines = this.renderSettingsColumn(rightWidth)
-      const totalRows = Math.max(leftLines.length, rightLines.length)
+      const totalRows = Math.max(leftLines.length, rightLines.length, minRows)
       const dividerCell = theme.style('│', 'Z5', 'Z1')
       const emptyLeft = theme.paintLine('', leftWidth, 'Z3')
       const emptyRight = theme.paintLine('', rightWidth, 'Z4')
@@ -980,6 +1014,9 @@ export class RunConfiguratorPane implements Component, Focusable {
       lines.push(theme.paintLine(theme.style('─'.repeat(safeWidth), 'Z5'), safeWidth, 'Z2'))
       this.lastStackedSettingsStartRow = lines.length
       lines.push(...settingsLines)
+      while (lines.length < minRows) {
+        lines.push(theme.paintLine('', safeWidth, 'Z4'))
+      }
     }
 
     for (let i = 0; i < lines.length; i += 1) {

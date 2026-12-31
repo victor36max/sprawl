@@ -1823,4 +1823,108 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
     expect(disabledTerm.isStarted).toBe(true)
     disabledApp.stop(false)
   })
+
+  it('passes full-matrix 60/90/140 x dark/light/256/NO_COLOR audit with full-bleed zone fills, pinned Stream header, truthful Result footer, and zero stale unread badges on terminal runs', () => {
+    const longStream = Array.from({ length: 28 }, (_, i) => ({
+      id: `m-${String(i)}`,
+      agentId: 'a1.2',
+      timestamp: '10:05:00',
+      kind: 'output' as const,
+      eventKind: 'assistant_text' as const,
+      turnNumber: i + 1,
+      text: `Stream turn ${String(i + 1)} verified output.`,
+    }))
+    const completedMatrixState = createRunningState({
+      status: 'completed',
+      activeSlots: 0,
+      canReturnToLauncher: true,
+      urgency: null,
+      pendingGate: null,
+      streamEntries: longStream,
+      completion: {
+        outcome: 'completed',
+        winnerAgentId: 'a1.2',
+        winnerHarness: 'agy',
+        winnerProposalId: 'p4',
+        winnerSummary: 'Adopted warp-aligned gather with +33.6% speedup.',
+        criticVerdict: 'approved',
+        criticFeedback: 'All benchmarks and unit tests passed.',
+        promotionTarget: 'branch sprawl/8f3a',
+        reportPath: '/tmp/8f3a/SPRAWL_REPORT.md',
+        resumeCommand: 'sprawl resume 8f3a',
+      },
+    })
+
+    const modes = [
+      { color: 'truecolor' as const, appearance: 'dark' as const },
+      { color: 'truecolor' as const, appearance: 'light' as const },
+      { color: '256color' as const, appearance: 'light' as const },
+      { color: 'none' as const, appearance: 'dark' as const },
+    ]
+    const viewports = [
+      { w: 60, h: 24 },
+      { w: 90, h: 30 },
+      { w: 140, h: 40 },
+    ]
+
+    for (const mode of modes) {
+      for (const vp of viewports) {
+        // 1. Completed run opens cleanly on [5] Result with zero stale unread badges
+        const appComp = new ExposureRecordTui({
+          state: completedMatrixState,
+          terminal: new VirtualTerminal({ columns: vp.w, rows: vp.h }),
+          themeOptions: { ...mode, disableTerminalColorQuery: true },
+        })
+        expect(appComp.getUnreadCounts()).toEqual({
+          channel: 0,
+          findings: 0,
+          deadEnds: 0,
+          stream: 0,
+        })
+        const resultFrame = appComp.renderFrame(vp.w, vp.h)
+        expect(resultFrame).toHaveLength(vp.h)
+        const resultPlain = resultFrame.map(stripTerminalSequences).join('\n')
+        if (vp.w >= 80) {
+          expect(resultPlain).toContain('[1-4]')
+          expect(resultPlain).not.toContain('[0-4] Panes')
+        } else {
+          expect(resultPlain).toContain('[0-4] Panes')
+        }
+        for (const line of resultFrame) {
+          expect(visibleWidth(line)).toBeLessThanOrEqual(vp.w)
+          if (mode.color === 'none') {
+            expect(line).not.toContain('\u001b[38;')
+            expect(line).not.toContain('\u001b[48;')
+          } else {
+            expect(line).toContain('\u001b[48;')
+          }
+        }
+        appComp.stop(false)
+
+        // 2. Live Stream view keeps sticky STREAM header + [v] toggle pinned even when scrolled to bottom
+        const appStream = new ExposureRecordTui({
+          state: createRunningState({ streamEntries: longStream, canReturnToLauncher: true }),
+          terminal: new VirtualTerminal({ columns: vp.w, rows: vp.h }),
+          themeOptions: { ...mode, disableTerminalColorQuery: true },
+          initialTab: 'stream',
+          initialNarrowPane: 'stream',
+        })
+        const streamFrame = appStream.renderFrame(vp.w, vp.h)
+        expect(streamFrame).toHaveLength(vp.h)
+        const streamPlain = streamFrame.map(stripTerminalSequences).join('\n')
+        expect(streamPlain).toContain('STREAM · a1.2')
+        expect(streamPlain).toContain('Compact')
+        for (const line of streamFrame) {
+          expect(visibleWidth(line)).toBeLessThanOrEqual(vp.w)
+          if (mode.color === 'none') {
+            expect(line).not.toContain('\u001b[38;')
+            expect(line).not.toContain('\u001b[48;')
+          } else {
+            expect(line).toContain('\u001b[48;')
+          }
+        }
+        appStream.stop(false)
+      }
+    }
+  })
 })

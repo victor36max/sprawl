@@ -1,5 +1,6 @@
 import {
   type Component,
+  decodePrintableKey,
   type Focusable,
   Key,
   matchesKey,
@@ -273,9 +274,12 @@ export class SettingsOverlayComponent implements Component, Focusable {
           this.invalidate()
         } else if (id === 'theme' && isThemeMode(newValue)) {
           this.themeMode = newValue
-          this.statusNotice = `Theme set to ${newValue}.`
-          this.statusNoticeIsError = false
           this.callbacks.onThemeChange?.(newValue)
+          this.statusNotice =
+            newValue === 'auto'
+              ? `Theme set to auto (${this.theme.appearance}).`
+              : `Theme set to ${newValue}.`
+          this.statusNoticeIsError = false
           this.invalidate()
         }
       },
@@ -383,7 +387,19 @@ export class SettingsOverlayComponent implements Component, Focusable {
       this.triggerSaveDefaults()
       return
     }
-    const listInput = this.activeSubmenu === undefined && matchesKey(data, Key.space) ? ' ' : data
+    let listInput = data
+    if (this.activeSubmenu === undefined) {
+      if (matchesKey(data, Key.space)) {
+        listInput = ' '
+      } else {
+        const printable = decodePrintableKey(data) ?? data
+        if (printable === 'j') {
+          listInput = '\u001b[B'
+        } else if (printable === 'k') {
+          listInput = '\u001b[A'
+        }
+      }
+    }
     this.settingsList.handleInput(listInput)
     this.invalidate()
   }
@@ -474,11 +490,18 @@ export class SettingsOverlayComponent implements Component, Focusable {
 
     const submenuActive = this.activeSubmenu !== undefined
     const canSaveDefaults = this.callbacks.onSaveDefaults !== undefined && !submenuActive
-    const footerHint = submenuActive ? '[Enter] Apply · [Esc] Back' : '[Enter] Edit · [Esc] Close'
-    const footerActions = [
-      `${theme.hotkey('^S', canSaveDefaults)} ${theme.style('Save Defaults', canSaveDefaults ? 'Z10' : 'Z7', undefined, { bold: canSaveDefaults })}`,
-      theme.style(footerHint, 'Z8'),
-    ].join('  ')
+    const saveAction = `${theme.hotkey('^S', canSaveDefaults)} ${theme.style('Save Defaults', canSaveDefaults ? 'Z10' : 'Z7', undefined, { bold: canSaveDefaults })}`
+    const fullFooterHint = submenuActive
+      ? '[Enter] Apply · [Esc] Back'
+      : '[j/k/↑↓] Move · [Enter] Edit · [Esc] Close'
+    const compactFooterHint = submenuActive
+      ? '[Enter] Apply · [Esc] Back'
+      : '[Enter] Edit · [Esc] Close'
+    const fullFooter = [saveAction, theme.style(fullFooterHint, 'Z8')].join('  ')
+    const footerActions =
+      visibleWidth(fullFooter) <= innerWidth
+        ? fullFooter
+        : [saveAction, theme.style(compactFooterHint, 'Z8')].join('  ')
     const footerRow = sheetRow(footerActions)
 
     const chromeLines = padded ? 6 : 2

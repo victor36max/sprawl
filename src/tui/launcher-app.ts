@@ -197,12 +197,13 @@ class LauncherTabBarComponent implements Component {
       cursor += cellWidth + 3
     }
 
-    const row1 = theme.alignLeftRight(
-      labelParts.join(''),
-      safeWidth >= 70 ? theme.style('[Alt+1/2] Switch View ', 'Z7') : '',
-      safeWidth,
-      'Z1',
-    )
+    const switchHint =
+      safeWidth >= 70
+        ? theme.style('[Alt+1/2] Switch View ', 'Z8')
+        : safeWidth >= 46
+          ? theme.style('Alt+1/2 ', 'Z8')
+          : ''
+    const row1 = theme.alignLeftRight(labelParts.join(''), switchHint, safeWidth, 'Z1')
     const remainingRule = Math.max(0, safeWidth - cursor)
     const row2 = theme.paintLine(
       `${underlineParts.join('')}${theme.style('─'.repeat(remainingRule), 'Z5')}`,
@@ -419,6 +420,7 @@ export class ExposureLauncherTui {
   private readonly discoveryAbortController = new AbortController()
 
   private removeInputListener: (() => void) | undefined
+  private overrideViewportHeight: number | undefined
   private started = false
   private pendingRevealFollowUp = false
   private resolvedAction: LauncherAction | undefined
@@ -481,6 +483,7 @@ export class ExposureLauncherTui {
       onFocusZoneChanged: (zone) => {
         this.syncConfiguratorScroll(zone)
       },
+      getMinRows: () => Math.max(5, (this.overrideViewportHeight ?? this.terminal.rows) - 4),
       onStateChanged: () => {
         this.syncBottomRail()
         if (this.started) {
@@ -495,7 +498,7 @@ export class ExposureLauncherTui {
       overscroll: 'contain',
       scrollbar: 'auto',
       scrollbarTrackStyle: (text: string) => this.theme.style(text, 'Z5'),
-      scrollbarThumbStyle: (text: string) => this.theme.style(text, 'Z7'),
+      scrollbarThumbStyle: (text: string) => this.theme.style(text, 'Z8'),
     })
 
     this.resumePicker = new ResumePickerPane(options.recentRuns, this.theme, {
@@ -533,6 +536,7 @@ export class ExposureLauncherTui {
           }
         }
       },
+      getMinRows: () => Math.max(5, (this.overrideViewportHeight ?? this.terminal.rows) - 4),
     })
 
     this.resumePickerScrollView = new ScrollView(this.resumePicker, {
@@ -541,7 +545,7 @@ export class ExposureLauncherTui {
       overscroll: 'contain',
       scrollbar: 'auto',
       scrollbarTrackStyle: (text: string) => this.theme.style(text, 'Z5'),
-      scrollbarThumbStyle: (text: string) => this.theme.style(text, 'Z7'),
+      scrollbarThumbStyle: (text: string) => this.theme.style(text, 'Z8'),
     })
 
     this.bottomRail = new LauncherBottomRailComponent(this.computeBottomRailState(), this.theme)
@@ -750,17 +754,26 @@ export class ExposureLauncherTui {
     }
     const tempTerminal = new VirtualTerminal({ columns: safeWidth, rows: safeHeight })
     const tempTui = new TuiAltScreen(tempTerminal, false, undefined, { mouse: false })
-    tempTui.setLayoutRoot(this.layoutRoot)
-    tempTui.start()
-    tempTui.renderNow()
-    if (this.pendingRevealFollowUp) {
-      this.pendingRevealFollowUp = false
-      this.resumePickerScrollView.scrollToEnd()
+    this.overrideViewportHeight = safeHeight
+    this.configurator.invalidate()
+    this.resumePicker.invalidate()
+    try {
+      tempTui.setLayoutRoot(this.layoutRoot)
+      tempTui.start()
       tempTui.renderNow()
+      if (this.pendingRevealFollowUp) {
+        this.pendingRevealFollowUp = false
+        this.resumePickerScrollView.scrollToEnd()
+        tempTui.renderNow()
+      }
+      const lines = tempTui.getScreenLines()
+      tempTui.stop({ preserveScreen: true })
+      return lines
+    } finally {
+      this.overrideViewportHeight = undefined
+      this.configurator.invalidate()
+      this.resumePicker.invalidate()
     }
-    const lines = tempTui.getScreenLines()
-    tempTui.stop({ preserveScreen: true })
-    return lines
   }
 
   private complete(action: LauncherAction): void {

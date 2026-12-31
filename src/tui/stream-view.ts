@@ -597,7 +597,7 @@ function renderToolCard(
   } else {
     if (verbose && card.toolArgs !== undefined) {
       for (const argLine of formatVerboseArgsLines(card.toolArgs, previewWidth)) {
-        contentLines.push(`${bodyIndent}${theme.style(argLine, 'Z7')}`)
+        contentLines.push(`${bodyIndent}${theme.style(argLine, 'Z8')}`)
       }
     }
 
@@ -610,7 +610,7 @@ function renderToolCard(
       if (!verbose && isJsonBlob) {
         const stats = card.resultSummary ?? summarizeToolOutput(card.toolOutput, false).statsLabel
         contentLines.push(
-          `${bodyIndent}${theme.style(`JSON output (${stats}) · [v] expand`, 'Z7')}`,
+          `${bodyIndent}${theme.style(`JSON output (${stats}) · [v] expand`, 'Z8')}`,
         )
       } else {
         const extracted = extractToolOutputLines(card.toolOutput, maxLines, {
@@ -626,7 +626,7 @@ function renderToolCard(
           const hint = verbose
             ? `… +${String(extracted.truncatedCount)} more lines`
             : `… +${String(extracted.truncatedCount)} lines · [v] expand`
-          contentLines.push(`${bodyIndent}${theme.style(hint, 'Z7')}`)
+          contentLines.push(`${bodyIndent}${theme.style(hint, 'Z8')}`)
         }
       }
     }
@@ -711,15 +711,37 @@ function renderFailedAgentBanner(
   })
 }
 
-export class StreamInspectorView implements Component {
+function renderStreamHeaderLine(params: {
+  readonly state: ExposureState
+  readonly selectedAgent: AgentNodeView | undefined
+  readonly verboseTools: boolean
+  readonly theme: ExposureTheme
+  readonly safeWidth: number
+}): string {
+  const { state, selectedAgent, verboseTools, theme, safeWidth } = params
+  const allowFiltration = state.readOnly !== true && !isTerminalRunStatus(state.status)
+  const agentLabel = selectedAgent
+    ? `${theme.style('STREAM', 'Z8')} · ${theme.style(selectedAgent.id, 'Z10', undefined, { bold: true })} ${theme.style(`[${selectedAgent.harness}]`, 'Z8')} · ${theme.style(selectedAgent.status.toUpperCase(), selectedAgent.status === 'failed' && allowFiltration ? 'FILTRATION' : 'Z9')}`
+    : `${theme.style('STREAM', 'Z8')} · ${theme.style('No agent selected', 'Z7')}`
+
+  const keyHint = allowFiltration
+    ? theme.hotkey('v', true)
+    : theme.style('[v]', 'Z10', undefined, { bold: true })
+  const modeRight =
+    safeWidth >= 54
+      ? `${keyHint} ${theme.style(verboseTools ? 'Verbose' : 'Compact', 'Z8')} `
+      : safeWidth >= 34
+        ? `${keyHint} ${theme.style(verboseTools ? 'Full' : 'Cmp', 'Z8')} `
+        : ''
+
+  return theme.alignLeftRight(` ${agentLabel}`, modeRight, safeWidth, 'Z2')
+}
+
+export class StreamHeaderStripComponent implements Component {
   private state: ExposureState
   private selectedAgent: AgentNodeView | undefined
   private verboseTools = false
   private readonly theme: ExposureTheme
-  private readonly markdownCache = new Map<
-    string,
-    { readonly source: string; readonly md: Markdown }
-  >()
   private cachedWidth: number | undefined
   private cachedLines: readonly string[] | undefined
 
@@ -731,6 +753,79 @@ export class StreamInspectorView implements Component {
     this.state = state
     this.selectedAgent = selectedAgent
     this.theme = theme
+  }
+
+  setState(state: ExposureState, selectedAgent: AgentNodeView | undefined): void {
+    if (this.state === state && this.selectedAgent === selectedAgent) {
+      return
+    }
+    this.state = state
+    this.selectedAgent = selectedAgent
+    this.invalidate()
+  }
+
+  setVerbose(verbose: boolean): void {
+    if (this.verboseTools === verbose) {
+      return
+    }
+    this.verboseTools = verbose
+    this.invalidate()
+  }
+
+  invalidate(): void {
+    this.cachedWidth = undefined
+    this.cachedLines = undefined
+  }
+
+  render(width: number): readonly string[] {
+    const safeWidth = Math.max(1, Math.floor(width))
+    if (this.cachedLines !== undefined && this.cachedWidth === safeWidth) {
+      return this.cachedLines
+    }
+    this.cachedWidth = safeWidth
+    this.cachedLines = [
+      renderStreamHeaderLine({
+        state: this.state,
+        selectedAgent: this.selectedAgent,
+        verboseTools: this.verboseTools,
+        theme: this.theme,
+        safeWidth,
+      }),
+    ]
+    return this.cachedLines
+  }
+}
+
+export interface StreamInspectorViewOptions {
+  readonly includeHeader?: boolean
+  readonly getMinRows?: () => number
+}
+
+export class StreamInspectorView implements Component {
+  private state: ExposureState
+  private selectedAgent: AgentNodeView | undefined
+  private verboseTools = false
+  private readonly theme: ExposureTheme
+  private readonly includeHeader: boolean
+  private readonly getMinRows: (() => number) | undefined
+  private readonly markdownCache = new Map<
+    string,
+    { readonly source: string; readonly md: Markdown }
+  >()
+  private cachedWidth: number | undefined
+  private cachedLines: readonly string[] | undefined
+
+  constructor(
+    state: ExposureState,
+    selectedAgent: AgentNodeView | undefined,
+    theme: ExposureTheme,
+    options: StreamInspectorViewOptions = {},
+  ) {
+    this.state = state
+    this.selectedAgent = selectedAgent
+    this.theme = theme
+    this.includeHeader = options.includeHeader ?? true
+    this.getMinRows = options.getMinRows
   }
 
   isVerbose(): boolean {
@@ -789,21 +884,17 @@ export class StreamInspectorView implements Component {
     const allowFiltration = state.readOnly !== true && !isTerminalRunStatus(state.status)
     const lines: string[] = []
 
-    const agentLabel = selectedAgent
-      ? `${theme.style('STREAM', 'Z8')} · ${theme.style(selectedAgent.id, 'Z10', undefined, { bold: true })} ${theme.style(`[${selectedAgent.harness}]`, 'Z8')} · ${theme.style(selectedAgent.status.toUpperCase(), selectedAgent.status === 'failed' && allowFiltration ? 'FILTRATION' : 'Z9')}`
-      : `${theme.style('STREAM', 'Z8')} · ${theme.style('No agent selected', 'Z7')}`
-
-    const keyHint = allowFiltration
-      ? theme.hotkey('v', true)
-      : theme.style('[v]', 'Z10', undefined, { bold: true })
-    const modeRight =
-      safeWidth >= 54
-        ? `${keyHint} ${theme.style(this.verboseTools ? 'Verbose' : 'Compact', 'Z8')} `
-        : safeWidth >= 34
-          ? `${keyHint} ${theme.style(this.verboseTools ? 'Full' : 'Cmp', 'Z8')} `
-          : ''
-
-    lines.push(theme.alignLeftRight(` ${agentLabel}`, modeRight, safeWidth, 'Z2'))
+    if (this.includeHeader) {
+      lines.push(
+        renderStreamHeaderLine({
+          state,
+          selectedAgent,
+          verboseTools: this.verboseTools,
+          theme,
+          safeWidth,
+        }),
+      )
+    }
     lines.push(theme.paintLine('', safeWidth, 'Z3'))
 
     if (selectedAgent?.status === 'failed') {
@@ -890,6 +981,11 @@ export class StreamInspectorView implements Component {
       if (!activeMarkdownIds.has(cachedId)) {
         this.markdownCache.delete(cachedId)
       }
+    }
+
+    const minRows = Math.max(0, Math.floor(this.getMinRows?.() ?? 0))
+    while (lines.length < minRows) {
+      lines.push(theme.paintLine('', safeWidth, 'Z3'))
     }
 
     this.cachedWidth = safeWidth

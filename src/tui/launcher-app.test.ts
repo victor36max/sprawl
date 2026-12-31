@@ -837,4 +837,51 @@ describe('ExposureLauncherTui', () => {
 
     launcher.stop()
   })
+
+  it('fills full viewport background without unstyled voids and preserves Alt+1/2 switch hint across 60/90/140 in dark, light, 256-color, and NO_COLOR', () => {
+    const modes = [
+      { color: 'truecolor' as const, appearance: 'dark' as const },
+      { color: 'truecolor' as const, appearance: 'light' as const },
+      { color: '256color' as const, appearance: 'light' as const },
+      { color: 'none' as const, appearance: 'dark' as const },
+    ]
+    const viewports = [
+      { w: 60, h: 24 },
+      { w: 90, h: 30 },
+      { w: 140, h: 40 },
+    ]
+
+    for (const mode of modes) {
+      for (const vp of viewports) {
+        for (const tab of ['new-run', 'recent-runs'] as const) {
+          const launcher = new ExposureLauncherTui({
+            draft: { ...makeDraft(), prompt: 'Audit full launcher matrix' },
+            recentRuns: RECENT_RUNS,
+            workspaceLabel: 'sprawl',
+            workspaceMode: 'repo',
+            initialTab: tab,
+            terminal: new VirtualTerminal({ columns: vp.w, rows: vp.h }),
+            themeOptions: { ...mode, disableTerminalColorQuery: true },
+            onSaveDefaults: () => '/tmp/.sprawl/config.json',
+          })
+
+          const frame = launcher.renderFrame(vp.w, vp.h)
+          expect(frame).toHaveLength(vp.h)
+          expect(stripTerminalSequences(frame[1] ?? '')).toContain('Alt+1/2')
+
+          for (const line of frame) {
+            expect(visibleWidth(line)).toBeLessThanOrEqual(vp.w)
+            if (mode.color === 'none') {
+              expect(line).not.toContain('\u001b[38;')
+              expect(line).not.toContain('\u001b[48;')
+            } else {
+              // Every viewport row carries explicit Exposure Record background fill (zero unstyled voids)
+              expect(line).toContain('\u001b[48;')
+            }
+          }
+          launcher.stop()
+        }
+      }
+    }
+  })
 })

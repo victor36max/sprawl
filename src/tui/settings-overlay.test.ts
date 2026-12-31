@@ -361,4 +361,51 @@ describe('SettingsOverlayComponent', () => {
     overlay.handleInput('\u0013')
     expect(savedThemes).toEqual(['light'])
   })
+
+  it('supports j/k navigation in Settings list, preserves j/k typing in submenus, and reports resolved appearance for auto theme', () => {
+    const theme = createExposureTheme({ color: 'truecolor', appearance: 'light' })
+    const overlay = new SettingsOverlayComponent(createState(), theme, {
+      initialTheme: 'dark',
+      onThemeChange: (next) => {
+        if (next === 'dark') {
+          theme.setAppearance('dark')
+        } else {
+          theme.setAppearance('light')
+        }
+      },
+      onSaveDefaults: () => '/tmp/.sprawl/config.json',
+      onClose: () => {},
+    })
+    overlay.focused = true
+
+    // Navigate down 5 rows using 'j' to Theme (index 5), then up/down with 'k'/'j'
+    for (let i = 0; i < 5; i += 1) {
+      overlay.handleInput('j')
+    }
+    overlay.handleInput('k')
+    overlay.handleInput('j')
+    // Cycle dark -> light -> auto
+    overlay.handleInput(' ')
+    expect(overlay.getThemeMode()).toBe('light')
+    expect(overlay.getStatusNotice()).toBe('Theme set to light.')
+    overlay.handleInput(' ')
+    expect(overlay.getThemeMode()).toBe('auto')
+    expect(overlay.getStatusNotice()).toBe('Theme set to auto (light).')
+
+    // Footer shows j/k hint on wide overlays and stays within width across 60/90/140
+    expect(stripTerminalSequences(overlay.render(90).join('\n'))).toContain('[j/k/↑↓] Move')
+    for (const width of [50, 60, 90, 140]) {
+      for (const line of overlay.render(width)) {
+        expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+      }
+    }
+
+    // Move back up to Max time (index 2) via 'k' x3, open submenu, and ensure 'j'/'k' type into input rather than navigating list
+    overlay.handleInput('k')
+    overlay.handleInput('k')
+    overlay.handleInput('k')
+    overlay.handleInput('\r')
+    overlay.handleInput('j')
+    expect(stripTerminalSequences(overlay.render(90).join('\n'))).toContain('j')
+  })
 })

@@ -59,9 +59,9 @@ export function createExposureSettingsTheme(
       // pi-tui SettingsList hardcodes "escape/ctrl+c to cancel", which is misleading because
       // Ctrl+C exits the launcher or pauses the active swarm run. Rewrite to truthful keys.
       const normalized = text.includes('to cancel')
-        ? `  [Enter/Space] Change · ${cancelHint}`
+        ? `  [j/k/↑↓] Move · [Enter/Space] Change · ${cancelHint}`
         : text
-      return theme.style(normalized, 'Z7')
+      return theme.style(normalized, 'Z8')
     },
   }
 }
@@ -280,7 +280,7 @@ export class InlineValueEditorSubmenu implements Component, Focusable {
     const inputMarker = this.isFocused
       ? theme.style('▎', 'FILTRATION', undefined, { bold: true })
       : theme.style('▎', 'Z6')
-    lines.push(theme.paintLine(`${inputMarker} ${renderedInput}`, safeWidth, bg))
+    lines.push(theme.paintLine(`${inputMarker} ${renderedInput}`, safeWidth, bg, 'Z10'))
 
     if (this.errorMessage !== undefined) {
       lines.push(
@@ -297,7 +297,7 @@ export class InlineValueEditorSubmenu implements Component, Focusable {
       this.options.presets && this.options.presets.length > 0
         ? '[Tab/↑↓] Preset · [Enter] Apply · [Esc] Back'
         : '[Enter] Apply · [Esc] Back'
-    lines.push(theme.paintLine(`  ${theme.style(hintText, 'Z7')}`, safeWidth, bg))
+    lines.push(theme.paintLine(`  ${theme.style(hintText, 'Z8')}`, safeWidth, bg))
 
     this.cachedWidth = safeWidth
     this.cachedLines = lines

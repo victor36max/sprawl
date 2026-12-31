@@ -7,6 +7,7 @@ import {
   matchesKey,
   type SelectItem,
   SelectList,
+  stripTerminalSequences,
   truncateToWidth,
   type TuiMouseEvent,
   type TuiMouseEventResult,
@@ -31,6 +32,7 @@ export interface ResumePickerCallbacks {
   readonly onStartNewRun: () => void
   readonly onSelectionChange?: (run: RecentRunItem | undefined) => void
   readonly onFollowUpModeChanged?: (open: boolean) => void
+  readonly getMinRows?: () => number
 }
 
 function normalizePromptText(text: string): string {
@@ -344,6 +346,11 @@ export class ResumePickerPane implements Component, Focusable {
         ),
       )
 
+      const minRows = Math.max(0, Math.floor(this.callbacks.getMinRows?.() ?? 0))
+      while (lines.length < minRows) {
+        lines.push(theme.paintLine('', safeWidth, 'Z3'))
+      }
+
       this.cachedWidth = safeWidth
       this.cachedLines = lines
       return lines
@@ -358,7 +365,11 @@ export class ResumePickerPane implements Component, Focusable {
     }
 
     for (const row of this.selectList.render(safeWidth)) {
-      lines.push(theme.paintLine(row, safeWidth, 'Z3'))
+      const plain = stripTerminalSequences(row)
+      const isSelectedRow = plain.startsWith('▎ ') || (theme.isNoColor && plain.startsWith('> '))
+      lines.push(
+        theme.paintLine(row, safeWidth, isSelectedRow ? 'Z5' : 'Z3', isSelectedRow ? 'Z10' : 'Z9'),
+      )
     }
 
     const selected = this.selectedRun
@@ -434,6 +445,11 @@ export class ResumePickerPane implements Component, Focusable {
           }),
         )
       }
+    }
+
+    const minRows = Math.max(0, Math.floor(this.callbacks.getMinRows?.() ?? 0))
+    while (lines.length < minRows) {
+      lines.push(theme.paintLine('', safeWidth, 'Z3'))
     }
 
     for (let i = 0; i < lines.length; i += 1) {

@@ -228,4 +228,32 @@ describe('Exposure Record theme', () => {
     expect(lightFiltRgb).not.toEqual(darkFiltRgb)
     expect(stripTerminalSequences(lightZ3Bg).trim()).toBe('hello')
   })
+
+  it('enforces explicit default foreground ink on paintLine and restores fg/bg across SGR resets in dark, light, and NO_COLOR', () => {
+    for (const appearance of ['dark', 'light'] as const) {
+      const theme = createExposureTheme({ color: 'truecolor', appearance })
+      const z10 = colorToRgb(theme.colors.Z10)
+      const z4 = colorToRgb(theme.colors.Z4)
+      const fgSeq = `\u001b[38;2;${String(z10.r)};${String(z10.g)};${String(z10.b)}m`
+      const bgSeq = `\u001b[48;2;${String(z4.r)};${String(z4.g)};${String(z4.b)}m`
+
+      const painted = theme.paintLine(
+        `${theme.style('prefix', 'Z8')} plain\u001b[0m after`,
+        24,
+        'Z4',
+        'Z10',
+      )
+      expect(painted).toContain(fgSeq)
+      expect(painted).toContain(bgSeq)
+      expect(painted).toContain(`\u001b[39m${fgSeq}`)
+      expect(painted).toContain(`\u001b[0m${fgSeq}${bgSeq}`)
+      expect(visibleWidth(painted)).toBeLessThanOrEqual(24)
+      expect(stripTerminalSequences(painted).trim()).toBe('prefix plain after')
+    }
+
+    const noColor = createExposureTheme({ color: 'none', appearance: 'light' })
+    const plainLine = noColor.paintLine('plain input text', 20, 'Z4', 'Z10')
+    expect(plainLine).not.toContain('\u001b[')
+    expect(plainLine.trim()).toBe('plain input text')
+  })
 })

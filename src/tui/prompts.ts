@@ -50,11 +50,12 @@ export function renderPromptDockLines(params: {
       `${theme.style('▎', 'FILTRATION', undefined, { bold: true })} ${rawInputLine}`,
       width,
       'Z4',
+      'Z10',
     )
   } else {
     const inputLines = input.render(width)
     const rawInputLine = inputLines[0] ?? ''
-    middleRow = theme.paintLine(rawInputLine, width, 'Z4')
+    middleRow = theme.paintLine(rawInputLine, width, 'Z4', 'Z10')
   }
 
   const bottomRow = theme.paintLine(theme.style('─'.repeat(width), 'Z5'), width, 'Z2')
