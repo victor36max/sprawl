@@ -19,7 +19,7 @@ import {
 import { ProposalEvaluator } from '@/orchestrator/evaluator'
 import { ProfileHealthTracker } from '@/orchestrator/profile-health'
 import { applyBranchCompletedEffects } from '@/orchestrator/recovery'
-import { MessageRouter } from '@/orchestrator/router'
+import { MessageRouter, wakeParentIfAllChildrenTerminal } from '@/orchestrator/router'
 import { ConcurrencySemaphore } from '@/orchestrator/semaphore'
 import type { OrchestratorEvent, SwarmOrchestratorOptions } from '@/orchestrator/types'
 import { SwarmWatchdog, type WatchdogStallDecision } from '@/orchestrator/watchdog'
@@ -110,6 +110,7 @@ export function createOrchestratorSubsystems(
     ...(config.maxCost !== undefined ? { maxCostUsd: config.maxCost } : {}),
     startedAtMs: params.startedAtMs,
     nowMs: params.nowMs,
+    isAgentInTurn: (agentId) => router.isInTurn(agentId),
   })
   const profileHealth = ProfileHealthTracker.fromStore(store, run.id)
 
@@ -337,6 +338,30 @@ export function createOrchestratorSubsystems(
       onStallDetected: params.handleWatchdogStall,
       onAgentFailed: params.handleAgentFailed,
       onAgentSlept: params.requestQuiescenceCheck,
+      onWakeIfAllChildrenTerminal: (agent) => {
+        if (!params.isRunActive() || params.isAgentExpanding(agent.id)) {
+          return false
+        }
+        const fresh = store.getAgent(agent.id)
+        if (
+          fresh === null ||
+          fresh.status !== 'sleeping' ||
+          watchdog.hasOpenProposalForAgent(fresh.id)
+        ) {
+          return false
+        }
+        const woke = wakeParentIfAllChildrenTerminal({
+          store,
+          router,
+          parent: fresh,
+          notifiedAllChildrenDoneParents: params.notifiedAllChildrenDoneParents,
+          scheduleWake: params.scheduleAgentWake,
+        })
+        if (woke) {
+          watchdog.recordCoordinatorProgress(fresh.id)
+        }
+        return woke
+      },
       onSessionExited: params.requestQuiescenceCheck,
       onScheduleWake: params.scheduleAgentWake,
     },

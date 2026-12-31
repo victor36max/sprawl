@@ -1820,4 +1820,111 @@ describe('SwarmWatchdog', () => {
     expect(stall?.reason).toBe('turn_budget_exceeded')
     expect(stall?.agent.id).toBe(lead.id)
   })
+
+  it('distinguishes actively streaming workers from genuinely idle sleeping workers across brief status transitions and isAgentInTurn', () => {
+    const store = createTestStore()
+    const { run, channels } = store.createRun({
+      id: 'run-wd-sleeping-live-guard',
+      prompt: 'Guard actively streaming worker from false sat sleeping stall',
+      mode: 'non-repo',
+      rootPath: '/tmp/test',
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 10,
+      maxConcurrent: 4,
+    })
+
+    const a0 = store.createAgent({
+      id: 'a0',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Lead coordinator',
+      angle: 'Frame and fan out',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'running',
+      workspacePath: '/tmp/a0',
+      scopedChannelId: channels.rootScoped.id,
+    })
+    const a1 = store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      parentId: a0.id,
+      depth: 1,
+      hypothesis: 'Child 1',
+      angle: 'Angle 1',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'completed',
+      workspacePath: '/tmp/a1',
+      scopedChannelId: channels.rootScoped.id,
+    })
+    expect(a1.status).toBe('completed')
+
+    // Case 1: isAgentInTurn returns true while DB briefly shows sleeping -> treated as live turn
+    let now = 1_000
+    let inTurn = true
+    const wdWithTurn = new SwarmWatchdog({
+      store,
+      runId: run.id,
+      startedAtMs: now,
+      nowMs: () => now,
+      config: { defaultIdleMs: 180_000 },
+      isAgentInTurn: (id) => id === a0.id && inTurn,
+    })
+    wdWithTurn.registerAgent(a0.id)
+    store.transitionAgentStatus(a0.id, 'sleeping')
+
+    for (let step = 0; step < 4; step += 1) {
+      now += 60_000
+      wdWithTurn.recordActivity(a0.id)
+      expect(wdWithTurn.sweep().stalls).toEqual([])
+    }
+
+    // If a live-turn worker truly hangs silently for >= 180s, it IS still stalled
+    now += 180_000
+    const hungLiveSweep = wdWithTurn.sweep()
+    expect(hungLiveSweep.stalls).toHaveLength(1)
+    expect(hungLiveSweep.stalls[0]?.reason).toBe('time_budget_exceeded')
+    expect(hungLiveSweep.stalls[0]?.detail).toContain('emitted no activity')
+
+    // Case 2: Standalone watchdog without isAgentInTurn still respects live activity heartbeats
+    // recorded while status transiently read `sleeping`, and stalls once activity stops or turn settles.
+    let now2 = 1_000
+    const wdStandalone = new SwarmWatchdog({
+      store,
+      runId: run.id,
+      startedAtMs: now2,
+      nowMs: () => now2,
+      config: { defaultIdleMs: 180_000 },
+    })
+    wdStandalone.registerAgent(a0.id)
+    expect(wdStandalone.hasOpenProposalForAgent(a0.id)).toBe(false)
+
+    // 240s elapses past lastProgressMs while live tool calls arrive on a transiently sleeping row
+    for (let step = 0; step < 4; step += 1) {
+      now2 += 60_000
+      wdStandalone.recordActivity(a0.id)
+      expect(wdStandalone.sweep().stalls).toEqual([])
+    }
+
+    // Once activity actually stops for a full 180s, sat sleeping DOES trigger
+    now2 += 180_000
+    const trulyIdleSweep = wdStandalone.sweep()
+    expect(trulyIdleSweep.stalls).toHaveLength(1)
+    expect(trulyIdleSweep.stalls[0]?.reason).toBe('time_budget_exceeded')
+    expect(trulyIdleSweep.stalls[0]?.detail).toContain('sat sleeping')
+
+    // And when a turn settles cleanly via recordTurnCompleted, sleeping activity guard clears
+    inTurn = false
+    wdStandalone.recordProgress(a0.id)
+    now2 += 120_000
+    wdStandalone.recordActivity(a0.id)
+    now2 += 60_000
+    wdStandalone.recordTurnCompleted(a0.id)
+    const settledSweep = wdStandalone.sweep()
+    expect(settledSweep.stalls).toHaveLength(1)
+    expect(settledSweep.stalls[0]?.reason).toBe('time_budget_exceeded')
+    expect(settledSweep.stalls[0]?.detail).toContain('sat sleeping')
+  })
 })

@@ -274,7 +274,7 @@ export class MessageRouter {
       return { action: 'sleep' }
     }
 
-    // If the agent just called `spawn_children` during this turn (and is now sleeping in DB),
+    // If the agent called `spawn_children` during this turn (or is already sleeping in DB),
     // yield the concurrency slot so queued children can run without deadlock.
     // Any pending notifications remain queued and will be delivered when the parent wakes.
     if (spawnedChildren || agent.status === 'sleeping') {

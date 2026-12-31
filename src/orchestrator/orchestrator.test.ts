@@ -5130,4 +5130,281 @@ describe('SwarmOrchestrator stateful lifecycle tests', () => {
     expect(reconcileSuccessesAfterRecovery).toBeGreaterThanOrEqual(1)
     expect(harness.getActiveHandleIds()).toEqual([])
   })
+
+  it('keeps a0 running after mid-turn spawn_children while continuing tool execution past 180s after children complete, preventing false watchdog auto_expand (ENG-34)', async () => {
+    const root = makeTempDir('sprawl-orch-eng34-mcp-')
+    const detection = await detectWorkspace(root)
+    const wm = createWorkspaceManager({ runId: 'orch-eng34-mcp', detection })
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    let now = 10_000
+    let a0MidTurn = false
+    const a0StatusWhileMidTurn: string[] = []
+    const a0StatusEventsWhileMidTurn: string[] = []
+    const stallEvents: OrchestratorEvent[] = []
+    let a0WakeMessages: string[] = []
+
+    let completedChildren = 0
+    let resolveBothChildrenCompleted!: () => void
+    const bothChildrenCompleted = new Promise<void>((resolve) => {
+      resolveBothChildrenCompleted = resolve
+    })
+
+    const harness = createScriptedDrivers({
+      scripts: (agentId) => {
+        if (agentId === 'a0') {
+          return {
+            async onStart(ctx) {
+              a0MidTurn = true
+              await ctx.mcp('spawn_children', {
+                children: [
+                  {
+                    hypothesis: 'Investigate renderer pipeline latency',
+                    angle: 'Frame timing instrumentation',
+                  },
+                  {
+                    hypothesis: 'Audit geometry shader buffer reuse',
+                    angle: 'GPU memory allocation profiling',
+                  },
+                ],
+              })
+              a0StatusWhileMidTurn.push(store.getAgent('a0')?.status ?? 'missing')
+
+              // Keep working mid-turn until both a1 and a2 post findings and complete_branch
+              await bothChildrenCompleted
+
+              // Continue emitting tool_call/tool_result/text across > 180s (240s total) in the same turn
+              for (let step = 0; step < 4; step += 1) {
+                now += 60_000
+                ctx.queue.push({
+                  type: 'tool_call',
+                  toolName: 'bash',
+                  toolArgs: { command: `inspect-render --step=${String(step)}` },
+                })
+                ctx.queue.push({
+                  type: 'tool_result',
+                  toolName: 'bash',
+                  toolOutput: `render-ok-${String(step)}`,
+                })
+                ctx.queue.push({
+                  type: 'text',
+                  text: `Verified render step ${String(step)}`,
+                })
+                await new Promise((resolve) => setTimeout(resolve, 35))
+                a0StatusWhileMidTurn.push(store.getAgent('a0')?.status ?? 'missing')
+              }
+
+              // Finally settle a0's turn
+              a0MidTurn = false
+              ctx.queue.push({ type: 'turn_complete' })
+            },
+            async onTurn(ctx, message) {
+              a0WakeMessages.push(message)
+              await ctx.mcp('propose_solution', {
+                summary: 'Synthesized final fix combining a1 and a2 findings',
+              })
+              ctx.queue.push({ type: 'turn_complete' })
+            },
+          }
+        }
+
+        return {
+          async onStart(ctx) {
+            await ctx.mcp('post_message', {
+              channel: 'findings',
+              body: `Verified specialist finding from ${agentId}`,
+            })
+            await ctx.mcp('complete_branch', {
+              summary: `${agentId} completed cleanly`,
+            })
+            ctx.queue.push({ type: 'turn_complete' })
+            completedChildren += 1
+            if (completedChildren === 2) {
+              resolveBothChildrenCompleted()
+            }
+          },
+        }
+      },
+    })
+
+    const orch = trackOrchestrator(
+      createSwarmOrchestrator({
+        store,
+        workspaceManager: wm,
+        drivers: harness.drivers,
+        config: makeConfig({
+          branchFactor: 3,
+          leadFraming: true,
+          maxDepth: 2,
+          maxAgents: 10,
+          maxConcurrent: 6,
+          verify: `"${process.execPath}" -e "process.exit(0)"`,
+          verifyMode: 'pass-fail',
+          headless: true,
+        }),
+        prompt: 'Reproduce fidgetry mid-turn spawn_children + >180s active work sequence',
+        runId: 'orch-eng34-mcp',
+        nowMs: () => now,
+        watchdog: { intervalMs: 15, defaultIdleMs: 180_000 },
+        onEvent: (event) => {
+          if (event.type === 'watchdog_stall_detected') {
+            stallEvents.push(event)
+          }
+          if (event.type === 'agent_status_changed' && event.agent.id === 'a0' && a0MidTurn) {
+            a0StatusEventsWhileMidTurn.push(event.agent.status)
+          }
+        },
+      }),
+    )
+
+    const result = await orch.start()
+
+    expect(result.outcome).toBe('solved')
+    expect(result.winnerAgent?.id).toBe('a0')
+    expect(a0StatusWhileMidTurn.length).toBeGreaterThanOrEqual(5)
+    expect(a0StatusWhileMidTurn.every((status) => status === 'running')).toBe(true)
+    expect(a0StatusEventsWhileMidTurn.includes('sleeping')).toBe(false)
+    expect(stallEvents).toEqual([])
+    // Only a0, a1, a2 — zero spurious auto_expand children (a3..a5)
+    expect(
+      store
+        .listAgents('orch-eng34-mcp', { role: 'worker' })
+        .map((a) => a.id)
+        .toSorted(),
+    ).toEqual(['a0', 'a1', 'a2'])
+    // When a0's turn finished, it woke with the unread child findings and proposed the solution
+    expect(a0WakeMessages.length).toBeGreaterThanOrEqual(1)
+    expect(a0WakeMessages.join('\n')).toContain('Verified specialist finding from a1')
+    expect(harness.getActiveHandleIds()).toEqual([])
+  })
+
+  it('keeps a0 running across out-of-process sprawl-ctl spawn-children reconciliation and wakes immediately on turn_complete when children already completed without findings', async () => {
+    const root = makeTempDir('sprawl-orch-eng34-ctl-')
+    const detection = await detectWorkspace(root)
+    const wm = createWorkspaceManager({ runId: 'orch-eng34-ctl', detection })
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    let now = 20_000
+    const a0ObservedMidTurnStatuses: string[] = []
+    const stallEvents: OrchestratorEvent[] = []
+    const wakeDigests: string[] = []
+
+    let resolveChildDone!: () => void
+    const childDone = new Promise<void>((resolve) => {
+      resolveChildDone = resolve
+    })
+
+    const harness = createScriptedDrivers({
+      scripts: (agentId) => {
+        if (agentId === 'a0') {
+          return {
+            async onStart(ctx) {
+              // Out-of-process sprawl-ctl spawn-children write directly to SQLite
+              const ctlService = new SprawlToolService({
+                store,
+                childIdFactory: (parent, index) => allocateChildAgentId(store, parent, index),
+              })
+              const spawned = await ctlService.spawnChildren(
+                { runId: 'orch-eng34-ctl', agentId: 'a0' },
+                {
+                  children: [
+                    {
+                      hypothesis: 'Evaluate vector quantization trade-offs',
+                      angle: 'Out-of-process ctl child',
+                    },
+                  ],
+                },
+              )
+              expect(spawned.parent.status).toBe('running')
+              a0ObservedMidTurnStatuses.push(store.getAgent('a0')?.status ?? 'missing')
+
+              // Wait for watchdog reconciliation to spawn a1 and for a1 to complete without #findings
+              await childDone
+
+              // Continue executing tool calls for > 180s after a1 completed
+              for (let step = 0; step < 4; step += 1) {
+                now += 60_000
+                ctx.queue.push({
+                  type: 'tool_call',
+                  toolName: 'bash',
+                  toolArgs: { command: `verify-step ${String(step)}` },
+                })
+                ctx.queue.push({
+                  type: 'tool_result',
+                  toolName: 'bash',
+                  toolOutput: 'ok',
+                })
+                await new Promise((resolve) => setTimeout(resolve, 35))
+                a0ObservedMidTurnStatuses.push(store.getAgent('a0')?.status ?? 'missing')
+              }
+
+              ctx.queue.push({ type: 'turn_complete' })
+            },
+            async onTurn(ctx, message) {
+              wakeDigests.push(message)
+              await ctx.mcp('propose_solution', {
+                summary: 'Lead proposal after out-of-process child completed mid-turn',
+              })
+              ctx.queue.push({ type: 'turn_complete' })
+            },
+          }
+        }
+
+        return {
+          async onStart(ctx) {
+            await ctx.mcp('complete_branch', {
+              summary: 'Finished cleanly without findings message',
+            })
+            ctx.queue.push({ type: 'turn_complete' })
+            resolveChildDone()
+          },
+        }
+      },
+    })
+
+    const orch = trackOrchestrator(
+      createSwarmOrchestrator({
+        store,
+        workspaceManager: wm,
+        drivers: harness.drivers,
+        config: makeConfig({
+          branchFactor: 2,
+          leadFraming: true,
+          maxDepth: 2,
+          maxAgents: 6,
+          maxConcurrent: 4,
+          verify: `"${process.execPath}" -e "process.exit(0)"`,
+          verifyMode: 'pass-fail',
+          headless: true,
+        }),
+        prompt:
+          'Verify out-of-process sprawl-ctl spawn-children keeps a0 running until turn_complete',
+        runId: 'orch-eng34-ctl',
+        nowMs: () => now,
+        watchdog: { intervalMs: 15, defaultIdleMs: 180_000 },
+        onEvent: (event) => {
+          if (event.type === 'watchdog_stall_detected') {
+            stallEvents.push(event)
+          }
+        },
+      }),
+    )
+
+    const result = await orch.start()
+
+    expect(result.outcome).toBe('solved')
+    expect(result.winnerAgent?.id).toBe('a0')
+    expect(a0ObservedMidTurnStatuses.every((status) => status === 'running')).toBe(true)
+    expect(stallEvents).toEqual([])
+    expect(
+      store
+        .listAgents('orch-eng34-ctl', { role: 'worker' })
+        .map((a) => a.id)
+        .toSorted(),
+    ).toEqual(['a0', 'a1'])
+    expect(wakeDigests.join('\n')).toContain('All child branches under `a0` have finished')
+    expect(harness.getActiveHandleIds()).toEqual([])
+  })
 })

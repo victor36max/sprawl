@@ -149,7 +149,7 @@ export function notifyParentOfSolutionProposal(
       return
     }
   }
-  if (parent.status === 'sleeping') {
+  if (parent.status === 'sleeping' || parent.status === 'running') {
     router.enqueueDirectPrompt(
       parent.id,
       `Child branch \`${proposer.id}\` called \`propose_solution\` (${proposal.id}): ${proposal.summary}`,

@@ -71,6 +71,7 @@ interface AgentProgressTracker {
   consecutiveCriticRevisions: number
   lastProgressMs: number
   lastActivityMs: number
+  lastSleepingActivityMs: number | null
   stallReported: boolean
   autoExpansionCount: number
   deliveredOutput: boolean
@@ -89,6 +90,7 @@ export interface SwarmWatchdogOptions {
   readonly maxCostUsd?: number
   readonly startedAtMs: number
   readonly nowMs?: () => number
+  readonly isAgentInTurn?: (agentId: string) => boolean
 }
 
 /**
@@ -110,6 +112,7 @@ export class SwarmWatchdog {
   private maxCostUsd: number | undefined
   private readonly startedAtMs: number
   private readonly nowMs: () => number
+  private readonly isAgentInTurn: ((agentId: string) => boolean) | undefined
 
   private readonly trackers = new Map<string, AgentProgressTracker>()
   private readonly seenFindingFingerprints = new Set<string>()
@@ -139,6 +142,7 @@ export class SwarmWatchdog {
     this.maxCostUsd = options.maxCostUsd
     this.startedAtMs = options.startedAtMs
     this.nowMs = options.nowMs ?? (() => Date.now())
+    this.isAgentInTurn = options.isAgentInTurn
   }
 
   getMaxTimeMs(): number | undefined {
@@ -228,6 +232,7 @@ export class SwarmWatchdog {
         consecutiveCriticRevisions: 0,
         lastProgressMs: now,
         lastActivityMs: now,
+        lastSleepingActivityMs: null,
         stallReported: false,
         autoExpansionCount: 0,
         deliveredOutput: false,
@@ -248,6 +253,7 @@ export class SwarmWatchdog {
   recordTurnCompleted(agentId: string): WatchdogStallDecision | null {
     const tracker = this.getOrCreateTracker(agentId)
     tracker.totalTurns += 1
+    tracker.lastSleepingActivityMs = null
 
     const run = this.store.getRun(this.runId)
     const agent = this.store.getAgent(agentId)
@@ -352,8 +358,25 @@ export class SwarmWatchdog {
    * multi-turn budget and sleeping-worker stall detection.
    */
   recordActivity(agentId: string): void {
+    const now = this.nowMs()
     const tracker = this.getOrCreateTracker(agentId)
-    tracker.lastActivityMs = this.nowMs()
+    tracker.lastActivityMs = now
+    const agent = this.store.getAgent(agentId)
+    if (agent !== null && agent.status === 'sleeping') {
+      tracker.lastSleepingActivityMs = now
+    }
+  }
+
+  /**
+   * Returns `true` if `agentId` currently has an open proposal (awaiting verifier,
+   * Critic, or Human Gate) in this run.
+   */
+  hasOpenProposalForAgent(agentId: string): boolean {
+    const run = this.store.getRun(this.runId)
+    if (run === null) {
+      return false
+    }
+    return this.hasOpenProposal(run, agentId)
   }
 
   /**
@@ -366,6 +389,7 @@ export class SwarmWatchdog {
     const tracker = this.getOrCreateTracker(agentId)
     tracker.lastProgressMs = now
     tracker.lastActivityMs = now
+    tracker.lastSleepingActivityMs = null
     tracker.stallReported = false
   }
 
@@ -380,6 +404,7 @@ export class SwarmWatchdog {
     const tracker = this.getOrCreateTracker(agentId)
     tracker.lastProgressMs = now
     tracker.lastActivityMs = now
+    tracker.lastSleepingActivityMs = null
   }
 
   /**
@@ -402,6 +427,7 @@ export class SwarmWatchdog {
     tracker.consecutiveCriticRevisions = 0
     tracker.lastProgressMs = now
     tracker.lastActivityMs = now
+    tracker.lastSleepingActivityMs = null
     tracker.stallReported = false
   }
 
@@ -433,6 +459,7 @@ export class SwarmWatchdog {
         tracker.turnsSinceProgress = 0
         tracker.lastProgressMs = now
         tracker.lastActivityMs = now
+        tracker.lastSleepingActivityMs = null
         tracker.stallReported = false
         return true
       }
@@ -448,6 +475,7 @@ export class SwarmWatchdog {
     tracker.turnsSinceProgress = 0
     tracker.lastProgressMs = now
     tracker.lastActivityMs = now
+    tracker.lastSleepingActivityMs = null
     // Keep stallReported = true until children are actually created (recordProgress resets it),
     // preventing a duplicate stall/exhaustion decision while async synthesis is in flight.
     tracker.stallReported = true
@@ -585,7 +613,8 @@ export class SwarmWatchdog {
       }
 
       const idleBudget = this.getIdleBudgetForDepth(agent.depth)
-      if (agent.status === 'running') {
+      const inLiveTurn = agent.status === 'running' || this.isAgentInTurn?.(agent.id) === true
+      if (inLiveTurn) {
         // Actively working (streaming text, calling tools, posting messages, or proposing)
         // workers are never falsely stalled mid-turn; only flag genuinely silent/hung workers.
         const silentForMs = now - tracker.lastActivityMs
@@ -600,6 +629,15 @@ export class SwarmWatchdog {
             ),
           )
         }
+        continue
+      }
+
+      if (
+        tracker.lastSleepingActivityMs !== null &&
+        now - tracker.lastSleepingActivityMs < idleBudget
+      ) {
+        // Live activity heartbeats arrived while DB status transiently read `sleeping`;
+        // distinguish actively streaming workers from genuinely idle sleeping ones.
         continue
       }
 

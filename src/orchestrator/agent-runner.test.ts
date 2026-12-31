@@ -5011,4 +5011,164 @@ describe('AgentRunner', () => {
     expect(sem.activeCount).toBe(0)
     expect(runner.activeSessionCount()).toBe(0)
   })
+
+  it('defensively restores sleeping -> running on live text, tool_call, and tool_result stream activity without resurrecting terminal agents', async () => {
+    const root = makeTempDir('sprawl-runner-live-restore-')
+    const detection = await detectWorkspace(root)
+    const wm = createWorkspaceManager({ runId: 'runner-live-restore', detection })
+    await wm.init()
+
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    const { run, channels } = store.createRun({
+      id: 'runner-live-restore',
+      prompt: 'Restore sleeping status on live stream activity',
+      mode: 'non-repo',
+      rootPath: root,
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 6,
+      maxConcurrent: 2,
+    })
+
+    const ws1 = await wm.createRootWorkspace('a0')
+    const a0 = store.createAgent({
+      id: 'a0',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Lead coordinator',
+      angle: 'Frame and fan out',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'queued',
+      workspacePath: ws1.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    const queue = new AsyncEventQueue<AgentTurnEvent>()
+    const driver: CliDriver = {
+      kind: 'agy',
+      async checkAvailable() {
+        return { available: true }
+      },
+      async start() {
+        return {
+          pid: 99999,
+          sessionId: 'sess-live-restore',
+          events: () => queue,
+          async sendTurn() {},
+          async stop() {
+            queue.close()
+          },
+        }
+      },
+    }
+
+    let now = 1_000
+    const sem = new ConcurrencySemaphore(2)
+    const router = new MessageRouter({ store, runId: run.id, onWakeAgent: () => {} })
+    const wd = new SwarmWatchdog({
+      store,
+      runId: run.id,
+      startedAtMs: now,
+      nowMs: () => now,
+      config: { defaultIdleMs: 180_000 },
+      isAgentInTurn: (id) => router.isInTurn(id),
+    })
+
+    const statusChanges: Array<{ readonly from: string; readonly to: string }> = []
+    let outputWaiter: (() => void) | null = null
+    let sleptResolve!: () => void
+    const sleptPromise = new Promise<void>((resolve) => {
+      sleptResolve = resolve
+    })
+
+    const runner = trackRunner(
+      new AgentRunner({
+        runId: run.id,
+        store,
+        workspaceManager: wm,
+        drivers: new Map<HarnessKind, CliDriver>([['agy', driver]]),
+        config: CONFIG,
+        semaphore: sem,
+        router,
+        watchdog: wd,
+        callbacks: {
+          emit: (event) => {
+            if (event.type === 'agent_status_changed' && event.agent.id === a0.id) {
+              statusChanges.push({ from: event.previousStatus, to: event.agent.status })
+            }
+            if (event.type === 'agent_output' && event.agentId === a0.id) {
+              const resolve = outputWaiter
+              outputWaiter = null
+              resolve?.()
+            }
+          },
+          getMcpEndpointUrl: () => '',
+          isRunActive: () => true,
+          onReconcileStore: async () => {},
+          onCheckRunCaps: async () => false,
+          onStallDetected: async () => {},
+          onAgentFailed: async () => {},
+          onAgentSlept: () => sleptResolve(),
+          onSessionExited: () => {},
+          onScheduleWake: () => {},
+        },
+      }),
+    )
+
+    await sem.acquire(a0.id)
+    expect(await runner.startOrWakeAgent(a0.id, { resumed: false, isWake: false })).toBe(true)
+    expect(store.getAgent(a0.id)?.status).toBe('running')
+
+    const waitNextOutput = () =>
+      new Promise<void>((resolve) => {
+        outputWaiter = resolve
+      })
+
+    // 1. Simulate external flip to sleeping mid-turn -> tool_call immediately restores running
+    store.transitionAgentStatus(a0.id, 'sleeping')
+    now += 100_000
+    const p1 = waitNextOutput()
+    queue.push({ type: 'tool_call', toolName: 'bash', toolArgs: { command: 'ls' } })
+    await p1
+    expect(store.getAgent(a0.id)?.status).toBe('running')
+    expect(wd.sweep().stalls).toEqual([])
+
+    // 2. Flip to sleeping again -> tool_result immediately restores running and refreshes activity
+    store.transitionAgentStatus(a0.id, 'sleeping')
+    now += 100_000
+    const p2 = waitNextOutput()
+    queue.push({ type: 'tool_result', toolName: 'bash', toolOutput: 'ok' })
+    await p2
+    expect(store.getAgent(a0.id)?.status).toBe('running')
+    expect(wd.sweep().stalls).toEqual([])
+
+    // 3. Flip to sleeping again -> non-empty text immediately restores running
+    store.transitionAgentStatus(a0.id, 'sleeping')
+    now += 100_000
+    const p3 = waitNextOutput()
+    queue.push({ type: 'text', text: 'Continuing inspection of artifacts' })
+    await p3
+    expect(store.getAgent(a0.id)?.status).toBe('running')
+    expect(wd.sweep().stalls).toEqual([])
+
+    expect(statusChanges.filter((c) => c.from === 'sleeping' && c.to === 'running')).toHaveLength(3)
+
+    // 4. Normal turn_complete cleanly transitions running -> sleeping and releases slot
+    queue.push({ type: 'turn_complete' })
+    await sleptPromise
+    expect(store.getAgent(a0.id)?.status).toBe('sleeping')
+    expect(sem.hasActive(a0.id)).toBe(false)
+
+    // 5. Terminal completed agent is NEVER resurrected back to running on trailing live events
+    store.transitionAgentStatus(a0.id, 'completed')
+    const p4 = waitNextOutput()
+    queue.push({ type: 'text', text: 'Late trailing flush after completion' })
+    await p4
+    expect(store.getAgent(a0.id)?.status).toBe('completed')
+
+    await runner.stopAll('SIGTERM')
+  })
 })

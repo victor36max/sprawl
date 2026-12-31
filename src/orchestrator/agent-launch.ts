@@ -1,12 +1,15 @@
-import { join } from 'node:path'
-import type { AgentStartOptions } from '@/adapters/driver'
+import { appendFile, mkdir } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
+import type { AgentStartOptions, AgentTurnEvent } from '@/adapters/driver'
 import { getEnvPath, mergeEnvRecords, prependEnvPath } from '@/adapters/path-utils'
 import type { ResolvedRunConfig } from '@/config/loader'
 import { buildWorkerInitialPrompt, buildWorkerSystemPrompt } from '@/orchestrator/prompts'
 import type { MessageRouter } from '@/orchestrator/router'
 import {
   DEFAULT_CHANNEL_NAMES,
+  nowIso,
   type AgentRecord,
+  type Clock,
   type RunRecord,
   type SprawlStore,
 } from '@/store/index'
@@ -156,4 +159,49 @@ export function prepareFreshAgentStartOptions(
       ...(agent.cliSessionId !== null ? { resumeSessionId: agent.cliSessionId } : {}),
     },
   }
+}
+
+export interface NormalizedAgentUsage {
+  readonly tokensIn: number
+  readonly tokensOut: number
+  readonly costUsd: number
+}
+
+export function normalizeAgentUsageEvent(
+  event: Pick<AgentTurnEvent, 'tokensIn' | 'tokensOut' | 'costUsd'>,
+): NormalizedAgentUsage {
+  const tokensIn =
+    event.tokensIn !== undefined && Number.isInteger(event.tokensIn) && event.tokensIn >= 0
+      ? event.tokensIn
+      : 0
+  const tokensOut =
+    event.tokensOut !== undefined && Number.isInteger(event.tokensOut) && event.tokensOut >= 0
+      ? event.tokensOut
+      : 0
+  const costUsd =
+    event.costUsd !== undefined && Number.isFinite(event.costUsd) && event.costUsd >= 0
+      ? event.costUsd
+      : 0
+  return { tokensIn, tokensOut, costUsd }
+}
+
+export function enqueueAgentEventLog(params: {
+  readonly logsDir: string
+  readonly agentId: string
+  readonly event: AgentTurnEvent
+  readonly logWrites: Map<string, Promise<void>>
+  readonly clock?: Clock
+}): void {
+  const logPath = join(params.logsDir, `${params.agentId}.jsonl`)
+  const line = `${JSON.stringify({ timestamp: nowIso(params.clock), ...params.event })}\n`
+  const previous = params.logWrites.get(params.agentId) ?? Promise.resolve()
+  const next = previous
+    .then(async () => {
+      await mkdir(dirname(logPath), { recursive: true })
+      await appendFile(logPath, line, 'utf8')
+    })
+    .catch(() => {
+      // Best-effort log persistence; never crash agent loop on log IO failure.
+    })
+  params.logWrites.set(params.agentId, next)
 }

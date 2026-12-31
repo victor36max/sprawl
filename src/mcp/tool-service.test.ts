@@ -175,7 +175,7 @@ describe('SprawlToolService stateful lifecycle', () => {
         },
       )
 
-      expect(spawned.parent.status).toBe('sleeping')
+      expect(spawned.parent.status).toBe('running')
       expect(spawned.children).toHaveLength(2)
       expect(spawned.remainingAgentBudget).toBe(2)
       expect(spawned.children.map((c) => c.profileName)).toEqual(['pi-default', 'claude-code'])
@@ -583,7 +583,12 @@ describe('SprawlToolService stateful lifecycle', () => {
 
       const a1Fresh = store.getAgent(a1.id)!
       const a2Fresh = store.getAgent(a2.id)!
-      expect([a1Fresh.status, a2Fresh.status].toSorted()).toEqual(['running', 'sleeping'])
+      expect([a1Fresh.status, a2Fresh.status].toSorted()).toEqual(['running', 'running'])
+      expect(
+        [store.getAgentChildren(a1.id).length, store.getAgentChildren(a2.id).length].toSorted(
+          (a, b) => a - b,
+        ),
+      ).toEqual([0, 2])
     } finally {
       store.close()
     }
@@ -918,12 +923,13 @@ describe('SprawlToolService stateful lifecycle', () => {
       expect(firstSpawn.children.every((c) => c.scopedChannelId === channels.rootScoped.id)).toBe(
         true,
       )
-      expect(firstSpawn.parent.status).toBe('sleeping')
+      expect(firstSpawn.parent.status).toBe('running')
       expect(firstSpawn.remainingAgentBudget).toBe(1)
 
-      // Succeeds with remainingBudget=1 (< maxBranch=4) child when a1 expands
+      // Already-sleeping parent (e.g. expandBranch / auto_expand) stays sleeping on spawn
       const a1 = firstSpawn.children[0]!
       store.transitionAgentStatus(a1.id, 'running')
+      store.transitionAgentStatus(a1.id, 'sleeping')
       const budgetFit = await service.spawnChildren(
         { runId: run.id, agentId: a1.id },
         {
@@ -935,6 +941,7 @@ describe('SprawlToolService stateful lifecycle', () => {
           ],
         },
       )
+      expect(budgetFit.parent.status).toBe('sleeping')
       expect(budgetFit.children).toHaveLength(1)
       expect(budgetFit.remainingAgentBudget).toBe(0)
     } finally {

@@ -1,9 +1,14 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { ResolvedRunConfig } from '@/config/loader'
-import { buildChildAgentEnv, prepareFreshAgentStartOptions } from '@/orchestrator/agent-launch'
+import {
+  buildChildAgentEnv,
+  enqueueAgentEventLog,
+  normalizeAgentUsageEvent,
+  prepareFreshAgentStartOptions,
+} from '@/orchestrator/agent-launch'
 import { MessageRouter } from '@/orchestrator/router'
 import { SprawlStore } from '@/store/index'
 import { detectWorkspace } from '@/workspace/detect'
@@ -39,6 +44,10 @@ const CONFIG: ResolvedRunConfig = {
     allProfiles: { agy: { name: 'agy', harness: 'agy' } },
   },
   sources: {},
+}
+
+function fixedTestClock(): Date {
+  return new Date('2026-12-31T15:00:00.000Z')
 }
 
 afterEach(() => {
@@ -219,5 +228,45 @@ describe('orchestrator/agent-launch', () => {
     if (activeWake.kind === 'ready') {
       expect(activeWake.startOptions.initialPrompt).toContain('Wake up with fresh directive')
     }
+  })
+
+  it('normalizes usage events and persists serialized JSONL agent event logs', async () => {
+    expect(normalizeAgentUsageEvent({ tokensIn: 120, tokensOut: 45, costUsd: 0.0125 })).toEqual({
+      tokensIn: 120,
+      tokensOut: 45,
+      costUsd: 0.0125,
+    })
+    expect(normalizeAgentUsageEvent({ tokensIn: -5, tokensOut: 1.5, costUsd: Number.NaN })).toEqual(
+      { tokensIn: 0, tokensOut: 0, costUsd: 0 },
+    )
+
+    const logsDir = join(makeTempDir('sprawl-launch-logs-'), 'logs')
+    const logWrites = new Map<string, Promise<void>>()
+
+    enqueueAgentEventLog({
+      logsDir,
+      agentId: 'a0',
+      event: { type: 'text', text: 'hello' },
+      logWrites,
+      clock: fixedTestClock,
+    })
+    enqueueAgentEventLog({
+      logsDir,
+      agentId: 'a0',
+      event: { type: 'turn_complete' },
+      logWrites,
+      clock: fixedTestClock,
+    })
+
+    await Promise.all(logWrites.values())
+    const lines = readFileSync(join(logsDir, 'a0.jsonl'), 'utf8')
+      .trim()
+      .split('\n')
+      .map((line): unknown => JSON.parse(line))
+
+    expect(lines).toEqual([
+      { timestamp: '2026-12-31T15:00:00.000Z', type: 'text', text: 'hello' },
+      { timestamp: '2026-12-31T15:00:00.000Z', type: 'turn_complete' },
+    ])
   })
 })
