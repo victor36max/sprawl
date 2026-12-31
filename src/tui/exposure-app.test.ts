@@ -1659,4 +1659,168 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
     expect(narrowLines.map(stripTerminalSequences).join('\n')).toContain('row-9 payload')
     narrowApp.stop(false)
   })
+
+  it('supports [n] Launcher directly on completed/failed runs and with inline pause confirmation during active runs without hotkey collisions', () => {
+    // 1. Mid-run confirmation across 60/90/140 cols & NO_COLOR: n opens confirm, Esc/n cancels, y/Enter confirms
+    for (const color of ['truecolor', 'none'] as const) {
+      for (const width of [60, 90, 140]) {
+        const terminal = new VirtualTerminal({ columns: width, rows: 28 })
+        let returnCount = 0
+        const printed: string[] = []
+        const app = new ExposureRecordTui({
+          state: createRunningState({ status: 'running', canReturnToLauncher: true }),
+          terminal,
+          themeOptions: { color },
+          writeOutput: (text) => printed.push(text),
+          actions: {
+            onReturnToLauncher: () => {
+              returnCount += 1
+            },
+          },
+        })
+
+        app.start()
+        terminal.clearWrites()
+        terminal.sendInput('n')
+        expect(app.isReturnConfirmOpen()).toBe(true)
+        app.tui.renderNow()
+        const confirmLines = app.tui.getScreenLines()
+        for (const line of confirmLines) {
+          expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+        }
+        expect(confirmLines.map(stripTerminalSequences).join('\n')).toContain('return to Launcher?')
+        expect(terminal.getCombinedOutput()).not.toContain('\u001b[2J')
+
+        // Esc cancels immediately without interrupting run
+        terminal.sendInput('\u001b')
+        expect(app.isReturnConfirmOpen()).toBe(false)
+        expect(returnCount).toBe(0)
+        expect(terminal.isStarted).toBe(true)
+
+        // Second 'n' then 'n' also cancels cleanly
+        terminal.sendInput('n')
+        expect(app.isReturnConfirmOpen()).toBe(true)
+        terminal.sendInput('n')
+        expect(app.isReturnConfirmOpen()).toBe(false)
+        expect(returnCount).toBe(0)
+
+        // 'n' then 'y' confirms, stops TUI cleanly without dumping shutdown summary, and invokes onReturnToLauncher
+        terminal.sendInput('n')
+        expect(app.isReturnConfirmOpen()).toBe(true)
+        terminal.sendInput('y')
+        expect(app.isReturnConfirmOpen()).toBe(false)
+        expect(returnCount).toBe(1)
+        expect(terminal.isStarted).toBe(false)
+        expect(printed).toEqual([])
+      }
+    }
+
+    // 2. Pressing 'n' while Steer dock, Prune confirm, Gate overlay, or Settings overlay is focused must NOT trigger return-to-Launcher
+    const guardTerm = new VirtualTerminal({ columns: 120, rows: 28 })
+    let guardReturns = 0
+    const steeredMessages: string[] = []
+    const guardState = createRunningState({
+      status: 'running',
+      canReturnToLauncher: true,
+      pendingGate: {
+        proposalId: 'p-guard',
+        agentId: 'a1.2',
+        harness: 'agy',
+        summary: 'Ready proposal',
+        criticVerdict: 'approved',
+        criticNotes: 'Clean',
+      },
+    })
+    const guardApp = new ExposureRecordTui({
+      state: guardState,
+      terminal: guardTerm,
+      themeOptions: { color: 'none' },
+      actions: {
+        onSteer: (_target, msg) => {
+          steeredMessages.push(msg)
+        },
+        onReturnToLauncher: () => {
+          guardReturns += 1
+        },
+      },
+    })
+    guardApp.start()
+
+    // Steer dock captures 'n' as text
+    guardApp.openSteer('global')
+    guardTerm.sendInput('n')
+    guardTerm.sendInput('o')
+    guardTerm.sendInput('w')
+    guardTerm.sendInput('\r')
+    expect(steeredMessages).toEqual(['now'])
+    expect(guardApp.isReturnConfirmOpen()).toBe(false)
+    expect(guardReturns).toBe(0)
+
+    // Prune confirm bar captures 'n' as cancel
+    guardTerm.sendInput('p')
+    expect(guardApp.isPruneConfirmOpen()).toBe(true)
+    guardTerm.sendInput('n')
+    expect(guardApp.isPruneConfirmOpen()).toBe(false)
+    expect(guardApp.isReturnConfirmOpen()).toBe(false)
+
+    // Gate overlay and Settings overlay prevent top-level 'n'
+    guardTerm.sendInput('a')
+    expect(guardApp.isGateOverlayOpen()).toBe(true)
+    guardTerm.sendInput('n')
+    expect(guardApp.isReturnConfirmOpen()).toBe(false)
+    guardTerm.sendInput('\u001b')
+
+    guardTerm.sendInput('c')
+    expect(guardApp.isSettingsOverlayOpen()).toBe(true)
+    guardTerm.sendInput('n')
+    expect(guardApp.isReturnConfirmOpen()).toBe(false)
+    guardTerm.sendInput('\u001b')
+
+    // Auto-closes open return confirm bar if run completes in the background
+    guardTerm.sendInput('n')
+    expect(guardApp.isReturnConfirmOpen()).toBe(true)
+    guardApp.updateState({
+      ...guardState,
+      status: 'completed',
+      pendingGate: null,
+      completion: {
+        outcome: 'completed',
+        winnerAgentId: 'a0',
+        winnerSummary: 'Done',
+        resumeCommand: 'sprawl resume 8f3a',
+      },
+    })
+    expect(guardApp.isReturnConfirmOpen()).toBe(false)
+
+    // Post-completion: Follow-up dock captures 'n' as text; top-level 'n' returns immediately without confirmation
+    guardTerm.sendInput('f')
+    expect(guardApp.isFollowUpOpen()).toBe(true)
+    guardTerm.sendInput('n')
+    expect(guardReturns).toBe(0)
+    guardTerm.sendInput('\u001b')
+    expect(guardApp.isFollowUpOpen()).toBe(false)
+
+    guardTerm.sendInput('n')
+    expect(guardReturns).toBe(1)
+    expect(guardTerm.isStarted).toBe(false)
+
+    // 3. When canReturnToLauncher is false/unset, 'n' is a no-op on both live and completed states
+    const disabledTerm = new VirtualTerminal({ columns: 120, rows: 28 })
+    let disabledReturns = 0
+    const disabledApp = new ExposureRecordTui({
+      state: createRunningState({ status: 'completed', canReturnToLauncher: false }),
+      terminal: disabledTerm,
+      themeOptions: { color: 'none' },
+      actions: {
+        onReturnToLauncher: () => {
+          disabledReturns += 1
+        },
+      },
+    })
+    disabledApp.start()
+    disabledTerm.sendInput('n')
+    expect(disabledReturns).toBe(0)
+    expect(disabledTerm.isStarted).toBe(true)
+    disabledApp.stop(false)
+  })
 })

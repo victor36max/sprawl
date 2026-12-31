@@ -5,7 +5,12 @@ import {
   visibleWidth,
 } from '@earendil-works/pi-tui'
 import { describe, expect, it } from 'vitest'
-import { BottomActionRailComponent, PruneConfirmBarComponent, SteerDockComponent } from './prompts'
+import {
+  BottomActionRailComponent,
+  PruneConfirmBarComponent,
+  ReturnToLauncherConfirmBarComponent,
+  SteerDockComponent,
+} from './prompts'
 import { createExposureTheme } from './theme'
 import type { ExposureState, SteerTarget } from './types'
 
@@ -451,6 +456,135 @@ describe('Docked prompts and Bottom Action Rail', () => {
       expect(stripTerminalSequences(liveResultRail.render(60)[0] ?? '')).toContain('0-5')
       expect(stripTerminalSequences(liveResultRail.render(90)[0] ?? '')).toContain('1-5')
       expect(stripTerminalSequences(liveResultRail.render(140)[0] ?? '')).toContain('1-5')
+    }
+  })
+
+  it('confirms or cancels inline 1-row ReturnToLauncherConfirmBarComponent across 60/90/140 cols, tiny widths, and NO_COLOR', () => {
+    for (const color of ['truecolor', 'none'] as const) {
+      const theme = createExposureTheme({ color })
+      let confirms = 0
+      let cancels = 0
+      const bar = new ReturnToLauncherConfirmBarComponent(theme, {
+        onConfirm: () => {
+          confirms += 1
+        },
+        onCancel: () => {
+          cancels += 1
+        },
+      })
+
+      const closed = bar.render(90)
+      expect(closed).toEqual([])
+      expect(bar.render(90)).toBe(closed)
+
+      bar.openConfirm()
+      expect(bar.isOpen()).toBe(true)
+      const cached90 = bar.render(90)
+      expect(bar.render(90)).toBe(cached90)
+
+      for (const width of [60, 90, 140]) {
+        const lines = bar.render(width)
+        expect(lines).toHaveLength(1)
+        const line = lines[0] ?? ''
+        expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+        const plain = stripTerminalSequences(line)
+        expect(plain).toContain('return to Launcher?')
+        expect(plain).toContain('Yes')
+        expect(plain).toContain('[n/Esc] Cancel')
+        if (color === 'none') {
+          expect(line).not.toContain('\u001b[')
+          expect(plain).toContain('[y] Yes')
+        }
+      }
+
+      for (const width of [1, 2, 4, 12, 24]) {
+        for (const line of bar.render(width)) {
+          expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+        }
+      }
+
+      // Esc and 'n' cancel without confirming
+      bar.handleInput('\u001b')
+      expect(bar.isOpen()).toBe(false)
+      expect(cancels).toBe(1)
+      expect(confirms).toBe(0)
+
+      bar.openConfirm()
+      bar.handleInput('n')
+      expect(bar.isOpen()).toBe(false)
+      expect(cancels).toBe(2)
+
+      // 'y' and Enter confirm
+      bar.openConfirm()
+      bar.handleInput('y')
+      expect(bar.isOpen()).toBe(false)
+      expect(confirms).toBe(1)
+
+      bar.openConfirm()
+      bar.handleInput('\r')
+      expect(bar.isOpen()).toBe(false)
+      expect(confirms).toBe(2)
+    }
+  })
+
+  it('renders [n] Launcher action in BottomActionRailComponent for both post-completion and live runs across 60/80/90/110/140 cols and NO_COLOR', () => {
+    for (const color of ['truecolor', 'none'] as const) {
+      const theme = createExposureTheme({ color })
+      const filtrationN = theme.hotkey('n', true)
+
+      // Post-completion (completed & failed)
+      for (const status of ['completed', 'failed'] as const) {
+        const postState = makeState({ status, canReturnToLauncher: true })
+        const postRail = new BottomActionRailComponent(postState, postState.agents[0], theme)
+        for (const width of [60, 90, 140]) {
+          const line = postRail.render(width)[0] ?? ''
+          expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+          const plain = stripTerminalSequences(line)
+          expect(plain).toContain('Follow up')
+          expect(plain).toContain('Launcher')
+          expect(plain).toContain('q Quit')
+          if (color === 'none') {
+            expect(plain).toContain('[n] Launcher')
+            expect(line).not.toContain('\u001b[')
+          } else {
+            expect(line).toContain(filtrationN)
+          }
+        }
+      }
+
+      // Live active run
+      const liveState = makeState({
+        status: 'running',
+        runId: 'run-20261231-launcher-return-test',
+        canReturnToLauncher: true,
+      })
+      const liveRail = new BottomActionRailComponent(liveState, liveState.agents[0], theme)
+      for (const width of [60, 80, 90, 110, 140]) {
+        const line = liveRail.render(width)[0] ?? ''
+        expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+        const plain = stripTerminalSequences(line)
+        expect(plain).toContain('Steer')
+        expect(plain).toContain('Prune')
+        expect(plain).toContain(width < 80 ? 'Exp' : 'Expand')
+        expect(plain).toContain('Gate')
+        expect(plain).toContain(width < 80 ? 'Cfg' : 'Config')
+        expect(plain).toContain('q Pause')
+        if (width >= 90 || color === 'truecolor') {
+          expect(plain).toContain('Launcher')
+        } else {
+          expect(plain).toContain('[n]')
+        }
+        if (color === 'none') {
+          expect(line).not.toContain('\u001b[')
+        } else {
+          expect(line).toContain(filtrationN)
+        }
+      }
+
+      // Read-only inspect suppresses [n] Launcher even if canReturnToLauncher is set
+      const roState = makeState({ readOnly: true, canReturnToLauncher: true })
+      const roRail = new BottomActionRailComponent(roState, roState.agents[0], theme)
+      expect(stripTerminalSequences(roRail.render(90)[0] ?? '')).not.toContain('[n]')
     }
   })
 })

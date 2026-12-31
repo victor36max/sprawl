@@ -15,6 +15,7 @@ import {
   canFollowUpRun,
   canOpenGate,
   canPruneAgent,
+  canReturnToLauncher,
   canSteerRun,
   type ExposureState,
   hasResultTab,
@@ -354,6 +355,99 @@ export class PruneConfirmBarComponent implements Component {
   }
 }
 
+export interface ReturnToLauncherConfirmCallbacks {
+  readonly onConfirm: () => void
+  readonly onCancel: () => void
+}
+
+export class ReturnToLauncherConfirmBarComponent implements Component {
+  private open = false
+  private readonly theme: ExposureTheme
+  private readonly callbacks: ReturnToLauncherConfirmCallbacks
+  private cachedWidth: number | undefined
+  private cachedLines: readonly string[] | undefined
+  readonly capturesViewportInput = true
+
+  constructor(theme: ExposureTheme, callbacks: ReturnToLauncherConfirmCallbacks) {
+    this.theme = theme
+    this.callbacks = callbacks
+  }
+
+  isOpen(): boolean {
+    return this.open
+  }
+
+  openConfirm(): void {
+    if (this.open) {
+      return
+    }
+    this.open = true
+    this.invalidate()
+  }
+
+  close(): void {
+    if (!this.open) {
+      return
+    }
+    this.open = false
+    this.invalidate()
+  }
+
+  handleInput(data: string): void {
+    if (!this.open) {
+      return
+    }
+    if (matchesKey(data, 'y') || matchesKey(data, Key.enter)) {
+      this.open = false
+      this.invalidate()
+      this.callbacks.onConfirm()
+      return
+    }
+    if (matchesKey(data, 'n') || matchesKey(data, Key.escape)) {
+      this.open = false
+      this.invalidate()
+      this.callbacks.onCancel()
+    }
+  }
+
+  invalidate(): void {
+    this.cachedWidth = undefined
+    this.cachedLines = undefined
+  }
+
+  render(width: number): readonly string[] {
+    if (!this.open) {
+      return EMPTY_LINES
+    }
+    const safeWidth = Math.max(1, Math.floor(width))
+    if (this.cachedLines !== undefined && this.cachedWidth === safeWidth) {
+      return this.cachedLines
+    }
+    const { theme } = this
+    const marker = theme.style('▎', 'FILTRATION', undefined, { bold: true })
+    const fullPrompt = ` ${marker} ${theme.style('Pause current run and return to Launcher?', 'Z10', undefined, { bold: true })}`
+    const compactPrompt = ` ${marker} ${theme.style('Pause & return to Launcher?', 'Z10', undefined, { bold: true })}`
+    const tinyPrompt = ` ${theme.style('Return to Launcher?', 'Z10', undefined, { bold: true })}`
+    const fullActions = `${theme.hotkey('y', true)} ${theme.style('Yes', 'Z10')}  ${theme.style('[n/Esc] Cancel', 'Z8')} `
+    const tinyActions = `${theme.hotkey('y', true)} ${theme.style('[n/Esc]', 'Z8')} `
+
+    let left = tinyPrompt
+    let right = tinyActions
+    if (visibleWidth(fullPrompt) + 1 + visibleWidth(fullActions) <= safeWidth) {
+      left = fullPrompt
+      right = fullActions
+    } else if (visibleWidth(compactPrompt) + 1 + visibleWidth(fullActions) <= safeWidth) {
+      left = compactPrompt
+      right = fullActions
+    }
+
+    const line = theme.alignLeftRight(left, right, safeWidth, 'GATE_BG')
+    this.cachedWidth = safeWidth
+    this.cachedLines = [line]
+    return this.cachedLines
+  }
+}
+
 export class BottomActionRailComponent implements Component {
   private state: ExposureState
   private selectedAgent: AgentNodeView | undefined
@@ -418,21 +512,34 @@ export class BottomActionRailComponent implements Component {
     }
 
     if (canFollowUpRun(state)) {
+      const showLauncher = canReturnToLauncher(state)
       const followUpVerb = `${theme.hotkey('f', true)} ${theme.style('Follow up a0', 'Z10', undefined, { bold: true })}`
+      const followUpShortVerb = `${theme.hotkey('f', true)} ${theme.style('Follow up', 'Z10', undefined, { bold: true })}`
+      const launcherVerb = `${theme.hotkey('n', true)} ${theme.style('Launcher', 'Z10', undefined, { bold: true })}`
       const configVerb = `${theme.hotkey('c', true)} ${theme.style('Config', 'Z9')}`
       const shortQuitRight = `${theme.style('q', 'Z10', undefined, { bold: true })} ${theme.style('Quit', 'Z8')} `
       const fullQuitRight = `${theme.style('q', 'Z10', undefined, { bold: true })} ${theme.style('Quit (preserve summary)', 'Z8')} `
 
       if (breakpoint === 'narrow') {
         const nav = theme.style(narrowPaneRange, 'Z10', undefined, { bold: true })
-        left = ` ${nav} ${followUpVerb}`
+        if (showLauncher) {
+          const fullNarrowLeft = ` ${nav} ${followUpVerb} ${launcherVerb}`
+          left =
+            visibleWidth(fullNarrowLeft) + 1 + visibleWidth(shortQuitRight) <= safeWidth
+              ? fullNarrowLeft
+              : ` ${nav} ${followUpShortVerb} ${launcherVerb}`
+        } else {
+          left = ` ${nav} ${followUpVerb}`
+        }
         right = shortQuitRight
       } else if (breakpoint === 'medium') {
         const nav = [
           `${theme.style('j/k', 'Z10', undefined, { bold: true })} ${theme.style('Sel', 'Z8')}`,
           `${theme.style(tabRange, 'Z10', undefined, { bold: true })} ${theme.style('Tab', 'Z8')}`,
         ].join(sep)
-        left = ` ${nav}${sep}${followUpVerb}${sep}${configVerb}`
+        left = showLauncher
+          ? ` ${nav}${sep}${followUpVerb}${sep}${launcherVerb}${sep}${configVerb}`
+          : ` ${nav}${sep}${followUpVerb}${sep}${configVerb}`
         right = shortQuitRight
       } else {
         const nav = [
@@ -440,7 +547,9 @@ export class BottomActionRailComponent implements Component {
           `${theme.style(tabRange, 'Z10', undefined, { bold: true })} ${theme.style('Tab', 'Z8')}`,
           `${theme.style('^⇧F', 'Z10', undefined, { bold: true })} ${theme.style('Search', 'Z8')}`,
         ].join(sep)
-        left = ` ${nav}${sep}${followUpVerb}${sep}${configVerb}`
+        left = showLauncher
+          ? ` ${nav}${sep}${followUpVerb}${sep}${launcherVerb}${sep}${configVerb}`
+          : ` ${nav}${sep}${followUpVerb}${sep}${configVerb}`
         right =
           visibleWidth(left) + 1 + visibleWidth(fullQuitRight) <= safeWidth
             ? fullQuitRight
@@ -461,17 +570,21 @@ export class BottomActionRailComponent implements Component {
     const acceptEnabled = gateEnabled || acceptBestEnabled
     const acceptLabel = gateEnabled ? 'Gate' : state.verifyMode === 'numeric' ? 'Best' : 'Gate'
     const configEnabled = true
+    const showLauncher = canReturnToLauncher(state)
 
     const verb = (key: string, label: string, enabled: boolean): string =>
       `${theme.hotkey(key, enabled)} ${theme.style(label, enabled ? 'Z9' : 'Z7')}`
+    const tightVerb = (key: string, label: string, enabled: boolean): string =>
+      `${theme.hotkey(key, enabled)}${theme.style(label, enabled ? 'Z9' : 'Z7')}`
 
-    const verbList = [
+    const baseVerbList = [
       verb('s', 'Steer', steerEnabled),
       verb('p', 'Prune', pruneEnabled),
       verb('x', 'Expand', expandEnabled),
       verb('a', acceptLabel, acceptEnabled),
       verb('c', 'Config', configEnabled),
     ]
+    const verbList = showLauncher ? [...baseVerbList, verb('n', 'Launcher', true)] : baseVerbList
     const verbs = verbList.join(sep)
 
     const shortRunId = truncateToWidth(state.runId, 14, '…', false)
@@ -480,15 +593,35 @@ export class BottomActionRailComponent implements Component {
     const resumePauseRight = `${theme.style('q', 'Z10', undefined, { bold: true })} ${theme.style(`Pause (sprawl resume ${shortRunId})`, 'Z8')} `
 
     if (breakpoint === 'narrow') {
-      const narrowVerbs = [
+      const nav = theme.style(narrowPaneRange, 'Z10', undefined, { bold: true })
+      const baseNarrowVerbs = [
         verb('s', 'Steer', steerEnabled),
         verb('p', 'Prune', pruneEnabled),
         verb('x', 'Exp', expandEnabled),
         verb('a', acceptLabel, acceptEnabled),
         verb('c', 'Cfg', configEnabled),
-      ].join(' ')
-      const nav = theme.style(narrowPaneRange, 'Z10', undefined, { bold: true })
-      left = ` ${nav} ${narrowVerbs}`
+      ]
+      if (showLauncher) {
+        const fullNarrowLeft = ` ${nav} ${[...baseNarrowVerbs, verb('n', 'Launcher', true)].join(' ')}`
+        const shortNarrowLeft = ` ${nav} ${[...baseNarrowVerbs, verb('n', 'New', true)].join(' ')}`
+        const tightNarrowLeft = ` ${nav} ${[
+          tightVerb('s', 'Steer', steerEnabled),
+          tightVerb('p', 'Prune', pruneEnabled),
+          tightVerb('x', 'Exp', expandEnabled),
+          tightVerb('a', acceptLabel, acceptEnabled),
+          tightVerb('c', 'Cfg', configEnabled),
+          tightVerb('n', 'New', true),
+        ].join(' ')}`
+        if (visibleWidth(fullNarrowLeft) + 1 + visibleWidth(shortPauseRight) <= safeWidth) {
+          left = fullNarrowLeft
+        } else if (visibleWidth(shortNarrowLeft) + 1 + visibleWidth(shortPauseRight) <= safeWidth) {
+          left = shortNarrowLeft
+        } else {
+          left = tightNarrowLeft
+        }
+      } else {
+        left = ` ${nav} ${baseNarrowVerbs.join(' ')}`
+      }
       right = shortPauseRight
     } else if (breakpoint === 'medium') {
       const nav = [
@@ -504,7 +637,19 @@ export class BottomActionRailComponent implements Component {
         right = shortPauseRight
       } else {
         const compactNav = `${theme.style('j/k', 'Z10', undefined, { bold: true })}${theme.style('·', 'Z6')}${theme.style(tabRange, 'Z10', undefined, { bold: true })}`
-        left = ` ${compactNav}  ${verbList.join('  ')}`
+        const compactDoubleLeft = ` ${compactNav}  ${verbList.join('  ')}`
+        const compactSingleLeft = ` ${compactNav} ${verbList.join(' ')}`
+        const compactShortLauncherLeft = ` ${compactNav} ${[...baseVerbList, verb('n', 'New', true)].join(' ')}`
+        if (visibleWidth(compactDoubleLeft) + 1 + visibleWidth(shortPauseRight) <= safeWidth) {
+          left = compactDoubleLeft
+        } else if (
+          visibleWidth(compactSingleLeft) + 1 + visibleWidth(shortPauseRight) <=
+          safeWidth
+        ) {
+          left = compactSingleLeft
+        } else {
+          left = showLauncher ? compactShortLauncherLeft : compactDoubleLeft
+        }
         right = shortPauseRight
       }
     } else {
@@ -513,12 +658,19 @@ export class BottomActionRailComponent implements Component {
         `${theme.style(tabRange, 'Z10', undefined, { bold: true })} ${theme.style('Tab', 'Z8')}`,
         `${theme.style('^⇧F', 'Z10', undefined, { bold: true })} ${theme.style('Search', 'Z8')}`,
       ].join(sep)
-      left = ` ${nav}${sep}${verbs}`
-      if (visibleWidth(left) + 1 + visibleWidth(resumePauseRight) <= safeWidth) {
+      const fullWideLeft = ` ${nav}${sep}${verbs}`
+      const mediumNavWideLeft = ` ${theme.style('j/k', 'Z10', undefined, { bold: true })} ${theme.style('Sel', 'Z8')}${sep}${theme.style(tabRange, 'Z10', undefined, { bold: true })} ${theme.style('Tab', 'Z8')}${sep}${verbs}`
+      if (visibleWidth(fullWideLeft) + 1 + visibleWidth(resumePauseRight) <= safeWidth) {
+        left = fullWideLeft
         right = resumePauseRight
-      } else if (visibleWidth(left) + 1 + visibleWidth(idPauseRight) <= safeWidth) {
+      } else if (visibleWidth(fullWideLeft) + 1 + visibleWidth(idPauseRight) <= safeWidth) {
+        left = fullWideLeft
         right = idPauseRight
+      } else if (visibleWidth(fullWideLeft) + 1 + visibleWidth(shortPauseRight) <= safeWidth) {
+        left = fullWideLeft
+        right = shortPauseRight
       } else {
+        left = mediumNavWideLeft
         right = shortPauseRight
       }
     }
