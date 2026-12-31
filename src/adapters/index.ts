@@ -134,6 +134,8 @@ export {
   isValidThinkingLevelForHarness,
   listAvailableModels,
   parseAgyModelsOutput,
+  parseClaudeSettingsModels,
+  parseCodexModelsJson,
   parseOpenCodeModelsOutput,
   parsePiListModelsOutput,
   THINKING_LEVELS_BY_HARNESS,

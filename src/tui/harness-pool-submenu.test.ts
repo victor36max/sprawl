@@ -5,7 +5,7 @@ import {
   visibleWidth,
 } from '@earendil-works/pi-tui'
 import { describe, expect, it } from 'vitest'
-import type { DiscoveredModel } from '@/adapters/models'
+import { listAvailableModels, type DiscoveredModel } from '@/adapters/models'
 import {
   formatPoolInlineSummary,
   formatProfileInlineSummary,
@@ -459,8 +459,7 @@ describe('harness-pool-submenu', () => {
     expect(asyncUpdates).toBe(0)
   })
 
-  it('supports opencode selection, discovered model picking, and thinking/variant cycling across 60/90/140 cols', async () => {
-    const theme = createExposureTheme({ color: 'truecolor' })
+  it('supports opencode selection, discovered model picking, and thinking/variant cycling across 60/90/140 cols and NO_COLOR', async () => {
     const opencodeModels: readonly DiscoveredModel[] = [
       {
         id: 'anthropic/claude-sonnet-5-5',
@@ -474,57 +473,209 @@ describe('harness-pool-submenu', () => {
       },
     ]
 
-    const submenu = new HarnessPoolSubmenu({
-      profiles: {},
-      activePool: ['opencode'],
-      detectedHarnesses: ['opencode'],
-      theme,
-      discoverModels: async (harness) => (harness === 'opencode' ? opencodeModels : []),
-      onDone: () => {},
-    })
-    submenu.focused = true
+    for (const color of ['truecolor', 'none'] as const) {
+      const theme = createExposureTheme({ color })
+      const submenu = new HarnessPoolSubmenu({
+        profiles: {},
+        activePool: ['opencode'],
+        detectedHarnesses: ['opencode'],
+        theme,
+        discoverModels: async (harness) => (harness === 'opencode' ? opencodeModels : []),
+        onDone: () => {},
+      })
+      submenu.focused = true
 
-    // opencode is the only detected built-in, so it is sorted first at index 0
-    for (const width of [60, 90, 140]) {
-      const listLines = submenu.render(width)
-      expect(stripTerminalSequences(listLines.join('\n'))).toContain('[✓] opencode')
-      for (const line of listLines) {
-        expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+      // opencode is the only detected built-in, so it is sorted first at index 0
+      for (const width of [60, 90, 140]) {
+        const listLines = submenu.render(width)
+        expect(stripTerminalSequences(listLines.join('\n'))).toContain('[✓] opencode')
+        for (const line of listLines) {
+          expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+          if (color === 'none') {
+            expect(line).not.toContain('\u001b[')
+          }
+        }
       }
+
+      // Press 'e' -> edit opencode profile, shows #variant hint across 60/90/140 cols + NO_COLOR
+      submenu.handleInput('e')
+      expect(submenu.getMode()).toBe('edit')
+      await flushMicrotasks()
+      for (const width of [60, 90, 140]) {
+        const editLines = submenu.render(width)
+        const plain = stripTerminalSequences(editLines.join('\n'))
+        expect(plain).toContain('CONFIGURE PROFILE · opencode')
+        expect(plain).toContain('#variant')
+        for (const line of editLines) {
+          expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+          if (color === 'none') {
+            expect(line).not.toContain('\u001b[')
+          }
+        }
+      }
+
+      // Pick discovered model 'openai/gpt-6.1-sol' via filter
+      submenu.handleInput('\r')
+      expect(submenu.getMode()).toBe('model-picker')
+      for (const width of [60, 90, 140]) {
+        const pickerLines = submenu.render(width)
+        const plain = stripTerminalSequences(pickerLines.join('\n'))
+        expect(plain).toContain('(CLI default)')
+        expect(plain).toContain('(custom model…)')
+        expect(plain).toContain('openai/gpt-6.1-sol')
+        for (const line of pickerLines) {
+          expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+          if (color === 'none') {
+            expect(line).not.toContain('\u001b[')
+          }
+        }
+      }
+      for (const ch of 'gpt-6.1') {
+        submenu.handleInput(ch)
+      }
+      submenu.handleInput('\r')
+      expect(submenu.getMode()).toBe('edit')
+      expect(submenu.getProfiles()['opencode']?.model).toBe('openai/gpt-6.1-sol')
+
+      // Move to Thinking field and cycle through opencode presets (default -> none -> minimal -> low -> medium -> high)
+      submenu.handleInput('\t')
+      submenu.handleInput(' ') // none
+      expect(submenu.getProfiles()['opencode']?.effort).toBe('none')
+      submenu.handleInput(' ') // minimal
+      expect(submenu.getProfiles()['opencode']?.effort).toBe('minimal')
+      submenu.handleInput(' ') // low
+      submenu.handleInput(' ') // medium
+      submenu.handleInput(' ') // high
+      expect(submenu.getProfiles()['opencode']?.effort).toBe('high')
+      expect(submenu.getProfiles()['opencode']?.thinking).toBeUndefined()
+
+      // Back to list verifies inline summary shows model + thinking variant
+      submenu.handleInput('\u001b')
+      expect(stripTerminalSequences(submenu.render(140).join('\n'))).toContain(
+        'openai/gpt-6.1-sol · high',
+      )
+
+      submenu.dispose()
     }
+  })
 
-    // Press 'e' -> edit opencode profile, shows #variant hint
-    submenu.handleInput('e')
-    expect(submenu.getMode()).toBe('edit')
-    await flushMicrotasks()
-    expect(stripTerminalSequences(submenu.render(90).join('\n'))).toContain('#variant')
+  it('displays verified selectable models and thinking presets for claude and codex across 60/90/140 cols and NO_COLOR', async () => {
+    for (const color of ['truecolor', 'none'] as const) {
+      const theme = createExposureTheme({ color })
+      const submenu = new HarnessPoolSubmenu({
+        profiles: {
+          claude: { name: 'claude', harness: 'claude' },
+          codex: { name: 'codex', harness: 'codex' },
+        },
+        activePool: ['claude', 'codex'],
+        detectedHarnesses: ['claude', 'codex'],
+        theme,
+        discoverModels: (harness, opts) =>
+          listAvailableModels(harness, {
+            ...opts,
+            env: { PATH: '', CLAUDE_CONFIG_DIR: '/nonexistent', CODEX_HOME: '/nonexistent' },
+          }),
+        onDone: () => {},
+      })
+      submenu.focused = true
 
-    // Pick discovered model 'openai/gpt-6.1-sol' via filter
-    submenu.handleInput('\r')
-    expect(submenu.getMode()).toBe('model-picker')
-    for (const ch of 'gpt-6.1') {
-      submenu.handleInput(ch)
+      // 1. Edit claude (index 0 among detected builtins: claude, codex)
+      submenu.handleInput('e')
+      expect(submenu.getMode()).toBe('edit')
+      await new Promise<void>((resolve) => setTimeout(resolve, 25))
+
+      // Verify edit view renders verified Claude effort levels (including xhigh, max, ultracode)
+      for (const width of [60, 90, 140]) {
+        const editLines = submenu.render(width)
+        const plain = stripTerminalSequences(editLines.join('\n'))
+        expect(plain).toContain('CONFIGURE PROFILE · claude')
+        expect(plain).toContain('xhigh')
+        expect(plain).toContain('ultracode')
+        for (const line of editLines) {
+          expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+          if (color === 'none') {
+            expect(line).not.toContain('\u001b[')
+          }
+        }
+      }
+
+      // Open model picker for claude -> verified aliases & API IDs + (CLI default) + (custom model…)
+      submenu.handleInput('\r')
+      expect(submenu.getMode()).toBe('model-picker')
+      for (const width of [60, 90, 140]) {
+        const pickerLines = submenu.render(width)
+        const plain = stripTerminalSequences(pickerLines.join('\n'))
+        expect(plain).toContain('(CLI default)')
+        expect(plain).toContain('(custom model…)')
+        expect(plain).toContain('opus')
+        expect(plain).toContain('fable')
+        for (const line of pickerLines) {
+          expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+          if (color === 'none') {
+            expect(line).not.toContain('\u001b[')
+          }
+        }
+      }
+
+      // Filter & select 'claude-opus-5-6'
+      for (const ch of 'claude-opus-5-6') {
+        submenu.handleInput(ch)
+      }
+      submenu.handleInput('\r')
+      expect(submenu.getMode()).toBe('edit')
+      expect(submenu.getProfiles()['claude']?.model).toBe('claude-opus-5-6')
+
+      // Cycle effort backward from 'default' -> 'ultracode'
+      submenu.handleInput('\t')
+      submenu.handleInput('\u001b[D')
+      expect(submenu.getProfiles()['claude']?.effort).toBe('ultracode')
+      expect(submenu.getProfiles()['claude']?.thinking).toBeUndefined()
+
+      // Back to list, move to codex, open editor
+      submenu.handleInput('\u001b')
+      submenu.handleInput('j')
+      submenu.handleInput('e')
+      await new Promise<void>((resolve) => setTimeout(resolve, 25))
+
+      // Verify edit view renders verified Codex ReasoningEffort levels (including max, ultra, persistent)
+      for (const width of [60, 90, 140]) {
+        const editLines = submenu.render(width)
+        const plain = stripTerminalSequences(editLines.join('\n'))
+        expect(plain).toContain('CONFIGURE PROFILE · codex')
+        expect(plain).toContain('ultra')
+        expect(plain).toContain('persistent')
+        for (const line of editLines) {
+          expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+          if (color === 'none') {
+            expect(line).not.toContain('\u001b[')
+          }
+        }
+      }
+
+      // Open model picker for codex -> verified gpt-6.3-astra & gpt-6.2-sol + default/custom
+      submenu.handleInput('\r')
+      expect(submenu.getMode()).toBe('model-picker')
+      const codexPickerPlain = stripTerminalSequences(submenu.render(90).join('\n'))
+      expect(codexPickerPlain).toContain('(CLI default)')
+      expect(codexPickerPlain).toContain('(custom model…)')
+      expect(codexPickerPlain).toContain('gpt-6.3-astra')
+      expect(codexPickerPlain).toContain('gpt-6.2-sol')
+
+      // Filter & select 'gpt-6.3-astra'
+      for (const ch of '6.3-astra') {
+        submenu.handleInput(ch)
+      }
+      submenu.handleInput('\r')
+      expect(submenu.getMode()).toBe('edit')
+      expect(submenu.getProfiles()['codex']?.model).toBe('gpt-6.3-astra')
+
+      // Cycle effort backward from 'default' -> 'persistent'
+      submenu.handleInput('\t')
+      submenu.handleInput('\u001b[D')
+      expect(submenu.getProfiles()['codex']?.effort).toBe('persistent')
+      expect(submenu.getProfiles()['codex']?.thinking).toBeUndefined()
+
+      submenu.dispose()
     }
-    submenu.handleInput('\r')
-    expect(submenu.getMode()).toBe('edit')
-    expect(submenu.getProfiles()['opencode']?.model).toBe('openai/gpt-6.1-sol')
-
-    // Move to Thinking field and cycle through opencode presets (default -> none -> minimal -> low -> medium -> high)
-    submenu.handleInput('\t')
-    submenu.handleInput(' ') // none
-    expect(submenu.getProfiles()['opencode']?.effort).toBe('none')
-    submenu.handleInput(' ') // minimal
-    expect(submenu.getProfiles()['opencode']?.effort).toBe('minimal')
-    submenu.handleInput(' ') // low
-    submenu.handleInput(' ') // medium
-    submenu.handleInput(' ') // high
-    expect(submenu.getProfiles()['opencode']?.effort).toBe('high')
-    expect(submenu.getProfiles()['opencode']?.thinking).toBeUndefined()
-
-    // Back to list verifies inline summary shows model + thinking variant
-    submenu.handleInput('\u001b')
-    expect(stripTerminalSequences(submenu.render(140).join('\n'))).toContain(
-      'openai/gpt-6.1-sol · high',
-    )
   })
 })

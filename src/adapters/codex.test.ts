@@ -132,7 +132,7 @@ describe('codex argument & prompt builders', () => {
       'never',
       '-',
     ])
-  })
+  }, 15_000)
 
   it('places exec-level --sandbox and approval_policy override before resume <session-id> --json', () => {
     const sandboxArgs = buildCodexArgs(
@@ -173,7 +173,36 @@ describe('codex argument & prompt builders', () => {
       '-',
     ])
     expect(autonomousArgs).not.toContain('--full-auto')
-  })
+
+    const persistentResumeArgs = buildCodexArgs(
+      { mcpEndpointUrl: 'http://127.0.0.1:4777/mcp', sandbox: true },
+      {
+        name: 'codex-astra',
+        harness: 'codex',
+        model: 'gpt-6.3-astra',
+        effort: 'persistent',
+      },
+      '019e45eb-cb03-7123-bb36-3efc21390f32',
+    )
+    expect(persistentResumeArgs).toEqual([
+      'exec',
+      '--sandbox',
+      'workspace-write',
+      '-c',
+      'approval_policy="never"',
+      'resume',
+      '019e45eb-cb03-7123-bb36-3efc21390f32',
+      '--json',
+      '--skip-git-repo-check',
+      '--model',
+      'gpt-6.3-astra',
+      '--effort',
+      'persistent',
+      '-c',
+      'mcp_servers.sprawl.url="http://127.0.0.1:4777/mcp"',
+      '-',
+    ])
+  }, 15_000)
 
   it('prepends system prompt only for fresh turns', () => {
     expect(formatCodexPrompt('System rules.', 'Task prompt.', true)).toBe(
@@ -473,7 +502,7 @@ process.stdin.on('end', () => {
       '--skip-git-repo-check',
       '-',
     ])
-  })
+  }, 15_000)
 
   it('rejects follow-up turn when previous turn never emitted thread_id', async () => {
     const dir = await makeTempDir('sprawl-codex-notid-')

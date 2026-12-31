@@ -408,4 +408,69 @@ describe('config loading and precedence', () => {
       rmSync(tempRoot, { recursive: true, force: true })
     }
   })
+
+  it('validates and applies verified CLI --model and --thinking overrides for claude and codex', () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), 'sprawl-claude-codex-overrides-'))
+    const homeDir = join(tempRoot, 'home')
+    const projectDir = join(tempRoot, 'project')
+    mkdirSync(homeDir, { recursive: true })
+    mkdirSync(projectDir, { recursive: true })
+
+    try {
+      const resolved = loadRunConfig({
+        cwd: projectDir,
+        homeDir,
+        detectAvailable: () => ['claude', 'codex'],
+        cli: {
+          modelOverrides: {
+            claude: 'claude-opus-5-6',
+            codex: 'gpt-6.3-astra',
+          },
+          thinkingOverrides: {
+            claude: 'ultracode',
+            codex: 'persistent',
+          },
+        },
+      })
+
+      expect(resolved.pool.profiles).toEqual([
+        { name: 'claude', harness: 'claude', model: 'claude-opus-5-6', effort: 'ultracode' },
+        { name: 'codex', harness: 'codex', model: 'gpt-6.3-astra', effort: 'persistent' },
+      ])
+
+      const claudeXhigh = loadRunConfig({
+        cwd: projectDir,
+        homeDir,
+        detectAvailable: () => ['claude', 'codex'],
+        cli: {
+          thinkingOverrides: {
+            claude: 'xhigh',
+            codex: 'ultra',
+          },
+        },
+      })
+      expect(claudeXhigh.pool.allProfiles['claude']?.effort).toBe('xhigh')
+      expect(claudeXhigh.pool.allProfiles['codex']?.effort).toBe('ultra')
+
+      expect(() =>
+        loadRunConfig({
+          cwd: projectDir,
+          homeDir,
+          detectAvailable: () => ['claude'],
+          cli: { thinkingOverrides: { claude: 'persistent' } },
+        }),
+      ).toThrow(/Invalid thinking\/effort level "persistent" for profile "claude"/)
+
+      expect(() =>
+        loadRunConfig({
+          cwd: projectDir,
+          homeDir,
+          detectAvailable: () => ['codex'],
+          cli: { thinkingOverrides: { codex: 'ultracode' } },
+        }),
+      ).toThrow(/Invalid thinking\/effort level "ultracode" for profile "codex"/)
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true })
+    }
+  })
 })
