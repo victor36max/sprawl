@@ -1,6 +1,6 @@
 # sprawl
 
-`sprawl` is a token-insensitive CLI metaharness for hard, open-ended problems. It orchestrates `N` diverse external coding-agent CLIs (`agy`, `pi`, Claude Code, Codex, and custom shell adapters) over scoped and global SQLite-backed message boards, recursively spawning specialist cohorts when branches stall until an objective verifier passes or an Adversarial Critic + human gate approves a solution. It operates in both git repositories (isolated `git worktree`s) and repo-less directories (isolated sandboxes + shared artifacts).
+`sprawl` is a token-insensitive CLI metaharness for hard, open-ended problems. It orchestrates `N` diverse external coding-agent CLIs (`agy`, `pi`, Claude Code, Codex, OpenCode, and custom shell adapters) over scoped and global SQLite-backed message boards, recursively spawning specialist cohorts when branches stall until an objective verifier passes or an Adversarial Critic + human gate approves a solution. It operates in both git repositories (isolated `git worktree`s) and repo-less directories (isolated sandboxes + shared artifacts).
 
 ## Source of Truth
 
@@ -14,7 +14,7 @@ Take the current deliverable, contracts, and acceptance criteria from the user o
 
 ## Non-Negotiable Operational & Safety Invariants
 
-- **Never mutate user global agent configs:** Drivers and tests must never modify `~/.gemini/`, `~/.pi/`, `~/.claude/`, or `~/.codex/`. Inject MCP server endpoints, system prompts, and session paths exclusively via ephemeral per-session flags or temporary files inside the run directory.
+- **Never mutate user global agent configs:** Drivers and tests must never modify `~/.gemini/`, `~/.pi/`, `~/.claude/`, `~/.codex/`, or `~/.config/opencode/`. Inject MCP server endpoints, system prompts, and session paths exclusively via ephemeral per-session flags or temporary files inside the run directory.
 - **Never touch the user's working tree before verification/acceptance:** Repo mode executes inside isolated `git worktree`s under `.sprawl/runs/<run-id>/worktrees/`; non-repo mode executes inside isolated sandboxes. Only promote results (new `sprawl/<run-id>` branch, explicit patch apply, or `--output` export) after verifier pass or human acceptance.
 - **No live paid swarms or committed credentials in tests:** Never invoke live paid LLM APIs or real multi-agent swarms in automated `vitest` runs, and never commit secrets, tokens, or API keys. Test CLI adapters against deterministic local stub/fake CLI scripts and reserve live `agy`/`pi` smoke checks for explicit opt-in spikes.
 - **Clean process-group teardown:** Every spawned child CLI, verifier command, or local MCP server must be torn down cleanly (`SIGTERM` to the entire child process group → short grace window → `SIGKILL`) on completion, pruning, cancellation, Ctrl-C, or test teardown so no orphaned processes or occupied ports survive.
@@ -23,7 +23,7 @@ Take the current deliverable, contracts, and acceptance criteria from the user o
 
 Before designing, implementing, reviewing, or documenting any external CLI adapter or third-party library integration, verify directly against the **upstream official docs and primary contracts**:
 
-- **External agent CLIs (`agy`, `pi`, `claude`, `codex`):** Verify flags, streaming NDJSON / JSON-RPC framing, session resume behavior, and sandbox options against live installed CLI `--help` output and real spike runs—never guess flags from memory.
+- **External agent CLIs (`agy`, `pi`, `claude`, `codex`, `opencode`):** Verify flags, streaming NDJSON / JSON-RPC framing, session resume behavior, and sandbox options against live installed CLI `--help` output and real spike runs—never guess flags from memory.
 - **TypeScript dependencies (`@earendil-works/pi-tui`, MCP SDK, etc.):** Inspect the installed `node_modules/<pkg>/dist/*.d.ts` and `README.md` before designing or editing code.
 - Never build from web-search summaries or memory, never hand-author fake upstream type stubs or mirror validators that produce false-green CI, and never document install commands or release artifacts until they exist and are verified live.
 

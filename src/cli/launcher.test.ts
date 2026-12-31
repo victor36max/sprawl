@@ -522,8 +522,9 @@ describe('cli/launcher', () => {
           terminal.sendInput('\r') // select (CLI default) -> clears model
           terminal.sendInput('\u001b') // back to harness pool list
           terminal.sendInput('\u001b') // exit harness pool submenu
-          // Index 7: Critic profile -> cycle pi -> claude -> codex -> auto
+          // Index 7: Critic profile -> cycle pi -> claude -> codex -> opencode -> auto
           terminal.sendInput('\u001b[B')
+          terminal.sendInput(' ')
           terminal.sendInput(' ')
           terminal.sendInput(' ')
           terminal.sendInput(' ')

@@ -86,6 +86,9 @@ export function formatThinkingFlagHint(harness: HarnessKind): string {
   if (harness === 'pi') {
     return '--thinking'
   }
+  if (harness === 'opencode') {
+    return '#variant'
+  }
   if (harness === 'shell') {
     return 'SPRAWL_EFFORT'
   }

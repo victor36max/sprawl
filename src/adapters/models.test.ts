@@ -15,6 +15,7 @@ import {
   parseAgyModelsOutput,
   parseClaudeSettingsModels,
   parseCodexModelsJson,
+  parseOpenCodeModelsOutput,
   parsePiListModelsOutput,
 } from '@/adapters/models'
 
@@ -99,6 +100,39 @@ describe('adapters/models', () => {
     ])
   })
 
+  it('parses opencode models output into provider/model IDs, preserves nested slashes, strips ANSI/CR, and ignores invalid lines', () => {
+    const raw = [
+      '\r⠋ Loading models...\r\u001b[36manthropic/claude-sonnet-5-5\u001b[0m',
+      'openai/gpt-6.1-sol',
+      'openrouter/anthropic/claude-3.5-sonnet',
+      'openai/gpt-6.1-sol',
+      'openai/gpt-6.1-sol#high',
+      'missing-slash',
+      '/leading-slash',
+      'trailing-slash/',
+      'Error: failed to connect',
+      '',
+    ].join('\n')
+
+    expect(parseOpenCodeModelsOutput(raw)).toEqual([
+      {
+        id: 'anthropic/claude-sonnet-5-5',
+        label: 'anthropic/claude-sonnet-5-5',
+        provider: 'anthropic',
+      },
+      {
+        id: 'openai/gpt-6.1-sol',
+        label: 'openai/gpt-6.1-sol',
+        provider: 'openai',
+      },
+      {
+        id: 'openrouter/anthropic/claude-3.5-sonnet',
+        label: 'openrouter/anthropic/claude-3.5-sonnet',
+        provider: 'openrouter',
+      },
+    ])
+  })
+
   it('exports harness-specific thinking levels and maps unified thinking/effort cleanly', () => {
     expect(getThinkingLevelsForHarness('agy')).toEqual([
       'default',
@@ -140,6 +174,16 @@ describe('adapters/models', () => {
       'ultra',
       'persistent',
     ])
+    expect(getThinkingLevelsForHarness('opencode')).toEqual([
+      'default',
+      'none',
+      'minimal',
+      'low',
+      'medium',
+      'high',
+      'xhigh',
+      'max',
+    ])
     expect(getThinkingLevelsForHarness('shell')).toEqual([
       'default',
       'low',
@@ -152,6 +196,7 @@ describe('adapters/models', () => {
     expect(getNativeThinkingField('agy')).toBe('effort')
     expect(getNativeThinkingField('claude')).toBe('effort')
     expect(getNativeThinkingField('codex')).toBe('effort')
+    expect(getNativeThinkingField('opencode')).toBe('effort')
     expect(getNativeThinkingField('shell')).toBe('effort')
 
     expect(isValidThinkingLevelForHarness('agy', 'xhigh')).toBe(true)
@@ -166,6 +211,9 @@ describe('adapters/models', () => {
     expect(isValidThinkingLevelForHarness('codex', 'ultra')).toBe(true)
     expect(isValidThinkingLevelForHarness('codex', 'persistent')).toBe(true)
     expect(isValidThinkingLevelForHarness('codex', 'ultracode')).toBe(false)
+    expect(isValidThinkingLevelForHarness('opencode', 'minimal')).toBe(true)
+    expect(isValidThinkingLevelForHarness('opencode', 'xhigh')).toBe(true)
+    expect(isValidThinkingLevelForHarness('opencode', 'off')).toBe(false)
     expect(isValidThinkingLevelForHarness('shell', 'custom-budget-42')).toBe(true)
     expect(isValidThinkingLevelForHarness('shell', '   ')).toBe(false)
 
@@ -248,6 +296,112 @@ describe('adapters/models', () => {
         supportsThinking: true,
       },
     ])
+
+    const opencodeV2Stub = createExecutableStub(
+      tempDir,
+      'fake-opencode-v2',
+      [
+        '#!/bin/sh',
+        'if [ "$1" = "models" ] && [ "$2" = "--standalone" ]; then',
+        '  printf "anthropic/claude-sonnet-5-5\\n"',
+        '  printf "openai/gpt-6.1-sol\\n"',
+        '  exit 0',
+        'fi',
+        'exit 1',
+        '',
+      ].join('\n'),
+    )
+    const opencodeV2Models = await listAvailableModels('opencode', {
+      command: opencodeV2Stub,
+      timeoutMs: 8_000,
+    })
+    expect(opencodeV2Models).toEqual([
+      {
+        id: 'anthropic/claude-sonnet-5-5',
+        label: 'anthropic/claude-sonnet-5-5',
+        provider: 'anthropic',
+      },
+      {
+        id: 'openai/gpt-6.1-sol',
+        label: 'openai/gpt-6.1-sol',
+        provider: 'openai',
+      },
+    ])
+
+    // Falls back to bare `opencode models` when `--standalone` is rejected (v1 compatibility)
+    const opencodeV1Stub = createExecutableStub(
+      tempDir,
+      'fake-opencode-v1',
+      [
+        '#!/bin/sh',
+        'if [ "$1" = "models" ] && [ "$#" -eq 1 ]; then',
+        '  printf "google/gemini-3-pro\\n"',
+        '  exit 0',
+        'fi',
+        'exit 1',
+        '',
+      ].join('\n'),
+    )
+    const opencodeV1Models = await listAvailableModels('opencode', {
+      command: opencodeV1Stub,
+      timeoutMs: 8_000,
+    })
+    expect(opencodeV1Models).toEqual([
+      { id: 'google/gemini-3-pro', label: 'google/gemini-3-pro', provider: 'google' },
+    ])
+
+    // Abort on `--standalone` does not invoke bare `opencode models` fallback
+    const opencodeAbortLog = join(tempDir, 'opencode-abort-calls.txt')
+    const opencodeAbortStub = createExecutableStub(
+      tempDir,
+      'fake-opencode-abort',
+      [
+        '#!/bin/sh',
+        `printf '%s\\n' "$*" >> "${opencodeAbortLog}"`,
+        'if [ "$2" = "--standalone" ]; then',
+        '  exec sleep 30',
+        'fi',
+        'printf "google/gemini-3-pro\\n"',
+        'exit 0',
+        '',
+      ].join('\n'),
+    )
+    const abortController = new AbortController()
+    const abortPending = listAvailableModels('opencode', {
+      command: opencodeAbortStub,
+      timeoutMs: 8_000,
+      signal: abortController.signal,
+    })
+    const waitDeadline = Date.now() + 5_000
+    while (!existsSync(opencodeAbortLog) && Date.now() < waitDeadline) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 15))
+    }
+    expect(existsSync(opencodeAbortLog)).toBe(true)
+    abortController.abort()
+    expect(await abortPending).toEqual([])
+    expect(readFileSync(opencodeAbortLog, 'utf8').trim().split('\n')).toEqual([
+      'models --standalone',
+    ])
+
+    // Fallback shares remaining timeout budget when `--standalone` fails slowly
+    const opencodeBudgetStub = createExecutableStub(
+      tempDir,
+      'fake-opencode-budget',
+      [
+        '#!/bin/sh',
+        'if [ "$2" = "--standalone" ]; then',
+        '  sleep 0.15',
+        '  exit 1',
+        'fi',
+        'exec sleep 30',
+        '',
+      ].join('\n'),
+    )
+    const budgetStart = Date.now()
+    expect(
+      await listAvailableModels('opencode', { command: opencodeBudgetStub, timeoutMs: 800 }),
+    ).toEqual([])
+    expect(Date.now() - budgetStart).toBeLessThan(4_000)
   }, 15_000)
 
   it('degrades gracefully to empty list on missing binary, non-zero exit, and timeout', async () => {

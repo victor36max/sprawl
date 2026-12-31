@@ -1,6 +1,6 @@
 # sprawl
 
-Token-insensitive CLI metaharness for hard, open-ended problems. `sprawl` orchestrates diverse external coding-agent CLIs (`agy`, `pi`, Claude Code, Codex, and custom shell adapters) over scoped and global SQLite-backed message boards, recursively spawning specialist cohorts when branches stall until an objective verifier passes or an Adversarial Critic and human review gate approves a solution.
+Token-insensitive CLI metaharness for hard, open-ended problems. `sprawl` orchestrates diverse external coding-agent CLIs (`agy`, `pi`, Claude Code, Codex, OpenCode, and custom shell adapters) over scoped and global SQLite-backed message boards, recursively spawning specialist cohorts when branches stall until an objective verifier passes or an Adversarial Critic and human review gate approves a solution.
 
 It runs in both git repositories (isolated `git worktree`s) and repo-less directories (isolated sandboxes + exported artifacts), and never touches your working tree until a solution is verified or accepted.
 

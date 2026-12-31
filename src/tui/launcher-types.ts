@@ -298,7 +298,7 @@ export function validateLauncherDraft(
   }
   if (draft.activePool.length === 0) {
     errors.push(
-      'Select at least one harness profile (install agy/pi/claude/codex or configure a profile).',
+      `Select at least one harness profile (install ${AUTO_DETECT_HARNESSES.join('/')} or configure a profile).`,
     )
   }
 

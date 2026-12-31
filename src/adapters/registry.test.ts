@@ -6,6 +6,7 @@ import { buildAgyArgs } from '@/adapters/agy'
 import { buildClaudeArgs } from '@/adapters/claude'
 import { buildCodexArgs } from '@/adapters/codex'
 import type { AgentStartOptions, CliDriver } from '@/adapters/driver'
+import { buildOpenCodeArgs } from '@/adapters/opencode'
 import { buildPiArgs } from '@/adapters/pi'
 import {
   ALL_HARNESS_KINDS,
@@ -51,7 +52,7 @@ afterEach(async () => {
 })
 
 describe('driver registry factory & PATH auto-detection', () => {
-  it('registers all 5 v1 adapters and resolves HarnessProfile.harness', () => {
+  it('registers all 6 v1 adapters and resolves HarnessProfile.harness', () => {
     const registry = createDriverRegistry()
 
     expect(registry.list().map((driver) => driver.kind)).toEqual([...ALL_HARNESS_KINDS])
@@ -93,6 +94,10 @@ describe('driver registry factory & PATH auto-detection', () => {
       {
         kind: 'codex',
         result: { available: true, version: 'codex-cli 0.45.0' },
+      },
+      {
+        kind: 'opencode',
+        result: { available: false, reason: 'Command "opencode" not found on PATH' },
       },
     ])
 
@@ -157,6 +162,7 @@ describe('driver registry factory & PATH auto-detection', () => {
     const registry = createDriverRegistry()
     expect(registry.resolve(configProfile).kind).toBe('codex')
     expect(buildCodexArgs(baseOptions, configProfile)).toContain('--color')
+    expect(buildOpenCodeArgs(baseOptions, configProfile)).toContain('--color')
     expect(buildClaudeArgs(baseOptions, configProfile, {})).toContain('--color')
     expect(
       buildAgyArgs(baseOptions, configProfile, {
@@ -173,21 +179,24 @@ describe('driver registry factory & PATH auto-detection', () => {
     expect(buildShellEnv(baseOptions, configProfile, 1)['SPRAWL_MODEL']).toBe('gpt-5.3-codex')
   })
 
-  it('creates all 5 default drivers via createDefaultDrivers and probes concurrently', async () => {
+  it('creates all 6 default drivers via createDefaultDrivers and probes concurrently', async () => {
     const binDir = await makeTempDir('sprawl-default-drivers-')
     const fakeAgy = await createFakeCli(binDir, 'agy', '1.6.6')
+    const fakeOpenCode = await createFakeCli(binDir, 'opencode', '2.7.0')
     const fakeShell = await createFakeCli(binDir, 'my-shell', 'ok')
 
     const drivers = createDefaultDrivers({
       env: { PATH: binDir },
       agy: { command: fakeAgy },
+      opencode: { command: fakeOpenCode },
       shell: { command: fakeShell },
     })
 
-    expect([...drivers.keys()]).toEqual(['agy', 'pi', 'claude', 'codex', 'shell'])
+    expect([...drivers.keys()]).toEqual(['agy', 'pi', 'claude', 'codex', 'opencode', 'shell'])
     const probed = await probeAvailableDrivers(drivers.values())
     expect(probed.filter((entry) => entry.result.available).map((entry) => entry.kind)).toEqual([
       'agy',
+      'opencode',
       'shell',
     ])
   })

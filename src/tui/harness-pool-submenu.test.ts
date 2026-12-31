@@ -459,6 +459,106 @@ describe('harness-pool-submenu', () => {
     expect(asyncUpdates).toBe(0)
   })
 
+  it('supports opencode selection, discovered model picking, and thinking/variant cycling across 60/90/140 cols and NO_COLOR', async () => {
+    const opencodeModels: readonly DiscoveredModel[] = [
+      {
+        id: 'anthropic/claude-sonnet-5-5',
+        label: 'anthropic/claude-sonnet-5-5',
+        provider: 'anthropic',
+      },
+      {
+        id: 'openai/gpt-6.1-sol',
+        label: 'openai/gpt-6.1-sol',
+        provider: 'openai',
+      },
+    ]
+
+    for (const color of ['truecolor', 'none'] as const) {
+      const theme = createExposureTheme({ color })
+      const submenu = new HarnessPoolSubmenu({
+        profiles: {},
+        activePool: ['opencode'],
+        detectedHarnesses: ['opencode'],
+        theme,
+        discoverModels: async (harness) => (harness === 'opencode' ? opencodeModels : []),
+        onDone: () => {},
+      })
+      submenu.focused = true
+
+      // opencode is the only detected built-in, so it is sorted first at index 0
+      for (const width of [60, 90, 140]) {
+        const listLines = submenu.render(width)
+        expect(stripTerminalSequences(listLines.join('\n'))).toContain('[✓] opencode')
+        for (const line of listLines) {
+          expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+          if (color === 'none') {
+            expect(line).not.toContain('\u001b[')
+          }
+        }
+      }
+
+      // Press 'e' -> edit opencode profile, shows #variant hint across 60/90/140 cols + NO_COLOR
+      submenu.handleInput('e')
+      expect(submenu.getMode()).toBe('edit')
+      await flushMicrotasks()
+      for (const width of [60, 90, 140]) {
+        const editLines = submenu.render(width)
+        const plain = stripTerminalSequences(editLines.join('\n'))
+        expect(plain).toContain('CONFIGURE PROFILE · opencode')
+        expect(plain).toContain('#variant')
+        for (const line of editLines) {
+          expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+          if (color === 'none') {
+            expect(line).not.toContain('\u001b[')
+          }
+        }
+      }
+
+      // Pick discovered model 'openai/gpt-6.1-sol' via filter
+      submenu.handleInput('\r')
+      expect(submenu.getMode()).toBe('model-picker')
+      for (const width of [60, 90, 140]) {
+        const pickerLines = submenu.render(width)
+        const plain = stripTerminalSequences(pickerLines.join('\n'))
+        expect(plain).toContain('(CLI default)')
+        expect(plain).toContain('(custom model…)')
+        expect(plain).toContain('openai/gpt-6.1-sol')
+        for (const line of pickerLines) {
+          expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+          if (color === 'none') {
+            expect(line).not.toContain('\u001b[')
+          }
+        }
+      }
+      for (const ch of 'gpt-6.1') {
+        submenu.handleInput(ch)
+      }
+      submenu.handleInput('\r')
+      expect(submenu.getMode()).toBe('edit')
+      expect(submenu.getProfiles()['opencode']?.model).toBe('openai/gpt-6.1-sol')
+
+      // Move to Thinking field and cycle through opencode presets (default -> none -> minimal -> low -> medium -> high)
+      submenu.handleInput('\t')
+      submenu.handleInput(' ') // none
+      expect(submenu.getProfiles()['opencode']?.effort).toBe('none')
+      submenu.handleInput(' ') // minimal
+      expect(submenu.getProfiles()['opencode']?.effort).toBe('minimal')
+      submenu.handleInput(' ') // low
+      submenu.handleInput(' ') // medium
+      submenu.handleInput(' ') // high
+      expect(submenu.getProfiles()['opencode']?.effort).toBe('high')
+      expect(submenu.getProfiles()['opencode']?.thinking).toBeUndefined()
+
+      // Back to list verifies inline summary shows model + thinking variant
+      submenu.handleInput('\u001b')
+      expect(stripTerminalSequences(submenu.render(140).join('\n'))).toContain(
+        'openai/gpt-6.1-sol · high',
+      )
+
+      submenu.dispose()
+    }
+  })
+
   it('displays verified selectable models and thinking presets for claude and codex across 60/90/140 cols and NO_COLOR', async () => {
     for (const color of ['truecolor', 'none'] as const) {
       const theme = createExposureTheme({ color })

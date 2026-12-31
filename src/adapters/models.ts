@@ -235,6 +235,7 @@ export const CURATED_MODELS_BY_HARNESS: Readonly<Record<HarnessKind, readonly Di
         supportsThinking: true,
       },
     ],
+    opencode: [],
     shell: [],
   }
 
@@ -397,6 +398,50 @@ export function parsePiListModelsOutput(raw: string): DiscoveredModel[] {
       ...(contextWindow !== undefined && contextWindow.length > 0 ? { contextWindow } : {}),
       ...(maxOutput !== undefined && maxOutput.length > 0 ? { maxOutput } : {}),
       ...(supportsThinking !== undefined ? { supportsThinking } : {}),
+    })
+  }
+
+  return results
+}
+
+/**
+ * Parse stdout from `opencode models`:
+ * - Emits one `<providerID>/<modelID>` entry per line (sorted by provider/model)
+ * - Strips ANSI sequences, spinner CR frames, blank lines, and status/warning lines
+ * - Preserves nested slashes in `<modelID>` (e.g. `openrouter/anthropic/claude-3.5-sonnet`)
+ */
+export function parseOpenCodeModelsOutput(raw: string): DiscoveredModel[] {
+  const results: DiscoveredModel[] = []
+  const seen = new Set<string>()
+
+  for (const rawLine of raw.split('\n')) {
+    const line = resolveTerminalLine(rawLine)
+    if (line.length === 0 || /\s/.test(line)) {
+      continue
+    }
+    const slashIndex = line.indexOf('/')
+    if (slashIndex <= 0 || slashIndex === line.length - 1) {
+      continue
+    }
+    const provider = line.slice(0, slashIndex)
+    const model = line.slice(slashIndex + 1)
+    if (
+      provider.includes('#') ||
+      model.includes('#') ||
+      !MODEL_ID_PATTERN.test(provider) ||
+      !MODEL_ID_PATTERN.test(model)
+    ) {
+      continue
+    }
+    if (seen.has(line)) {
+      continue
+    }
+    seen.add(line)
+
+    results.push({
+      id: line,
+      label: line,
+      provider,
     })
   }
 
@@ -576,6 +621,11 @@ function buildDiscoveryEnv(overrideEnv?: Record<string, string>): Record<string,
   return env
 }
 
+interface ModelDiscoveryCommandResult {
+  readonly stdout?: string
+  readonly terminatedEarly: boolean
+}
+
 async function runModelDiscoveryCommand(
   command: string,
   args: readonly string[],
@@ -585,14 +635,14 @@ async function runModelDiscoveryCommand(
     readonly cwd: string
     readonly signal?: AbortSignal
   },
-): Promise<string | undefined> {
+): Promise<ModelDiscoveryCommandResult> {
   if (options.signal?.aborted) {
-    return undefined
+    return { terminatedEarly: true }
   }
 
   const resolved = await resolveExecutableOnPath(command, options.env['PATH'])
   if (resolved === undefined || options.signal?.aborted) {
-    return undefined
+    return { terminatedEarly: Boolean(options.signal?.aborted) }
   }
 
   const managed = spawnManagedProcess({
@@ -651,7 +701,7 @@ async function runModelDiscoveryCommand(
 
   if (timedOut || aborted || stopPromise !== undefined || options.signal?.aborted) {
     await triggerStop()
-    return undefined
+    return { terminatedEarly: true }
   }
 
   if (managed.pid !== undefined && isProcessGroupAlive(managed.pid)) {
@@ -659,10 +709,13 @@ async function runModelDiscoveryCommand(
   }
 
   if (exitInfo.spawnError !== undefined || exitInfo.exitCode !== 0) {
-    return undefined
+    return { terminatedEarly: false }
   }
 
-  return Buffer.concat(stdoutChunks).toString('utf8')
+  return {
+    stdout: Buffer.concat(stdoutChunks).toString('utf8'),
+    terminatedEarly: false,
+  }
 }
 
 async function readJsonFileIfPresent(filePath: string): Promise<string | undefined> {
@@ -706,7 +759,7 @@ function resolveClaudeConfigDirForRead(options: ListAvailableModelsOptions): str
 }
 
 async function discoverLiveModels(
-  harness: 'agy' | 'pi' | 'codex',
+  harness: 'agy' | 'pi' | 'codex' | 'opencode',
   command: string,
   options: ListAvailableModelsOptions,
 ): Promise<readonly DiscoveredModel[]> {
@@ -733,30 +786,52 @@ async function discoverLiveModels(
   const timeoutMs = options.timeoutMs ?? DEFAULT_MODEL_DISCOVERY_TIMEOUT_MS
   const env = buildDiscoveryEnv(options.env)
   const cwd = options.cwd ?? process.cwd()
-  const args =
-    harness === 'agy'
-      ? ['models']
-      : harness === 'pi'
-        ? ['--list-models']
-        : ['debug', 'models', '--bundled']
+  const runOpts = {
+    timeoutMs,
+    env,
+    cwd,
+    ...(options.signal !== undefined ? { signal: options.signal } : {}),
+  }
 
   try {
-    const stdout = await runModelDiscoveryCommand(command, args, {
-      timeoutMs,
-      env,
-      cwd,
-      ...(options.signal !== undefined ? { signal: options.signal } : {}),
-    })
-    if (stdout === undefined || options.signal?.aborted) {
+    if (harness === 'opencode') {
+      // OpenCode v2 accepts `--standalone` on `opencode models` so discovery never starts a
+      // persistent background daemon; fall back to bare `opencode models` for v1 compatibility
+      // while sharing the remaining timeout budget across both attempts.
+      const startedAt = Date.now()
+      let result = await runModelDiscoveryCommand(command, ['models', '--standalone'], runOpts)
+      if (result.stdout === undefined && !result.terminatedEarly && !options.signal?.aborted) {
+        const remainingTimeoutMs = timeoutMs - (Date.now() - startedAt)
+        if (remainingTimeoutMs > 0) {
+          result = await runModelDiscoveryCommand(command, ['models'], {
+            ...runOpts,
+            timeoutMs: remainingTimeoutMs,
+          })
+        }
+      }
+      if (result.stdout === undefined || options.signal?.aborted) {
+        return []
+      }
+      return parseOpenCodeModelsOutput(result.stdout)
+    }
+
+    const args =
+      harness === 'agy'
+        ? ['models']
+        : harness === 'pi'
+          ? ['--list-models']
+          : ['debug', 'models', '--bundled']
+    const result = await runModelDiscoveryCommand(command, args, runOpts)
+    if (result.stdout === undefined || options.signal?.aborted) {
       return []
     }
     if (harness === 'agy') {
-      return parseAgyModelsOutput(stdout)
+      return parseAgyModelsOutput(result.stdout)
     }
     if (harness === 'pi') {
-      return parsePiListModelsOutput(stdout)
+      return parsePiListModelsOutput(result.stdout)
     }
-    return parseCodexModelsJson(stdout)
+    return parseCodexModelsJson(result.stdout)
   } catch {
     return []
   }
@@ -766,6 +841,7 @@ async function discoverLiveModels(
  * Discover available models for a harness asynchronously with short timeout and in-memory caching.
  * - `agy`: runs `agy models`
  * - `pi`: runs `pi --list-models`
+ * - `opencode`: runs `opencode models --standalone` (falling back to `opencode models` within the shared timeout budget)
  * - `codex`: reads `${CODEX_HOME:-~/.codex}/models_cache.json` (read-only) or runs
  *   `codex debug models --bundled`, falling back to curated presets when unavailable
  * - `claude`: reads `${CLAUDE_CONFIG_DIR:-~/.claude}/settings.json` `availableModels` (read-only)

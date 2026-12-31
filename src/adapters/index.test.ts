@@ -16,7 +16,7 @@ afterEach(async () => {
 })
 
 describe('adapters index barrel exports', () => {
-  it('registers all 5 default drivers and probes availability concurrently', async () => {
+  it('registers all 6 default drivers and probes availability concurrently', async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), 'sprawl-idx-test-'))
     tempDirs.push(dir)
 
@@ -30,9 +30,10 @@ describe('adapters index barrel exports', () => {
       pi: { command: path.join(dir, 'missing-pi') },
       claude: { command: path.join(dir, 'missing-claude') },
       codex: { command: path.join(dir, 'missing-codex') },
+      opencode: { command: path.join(dir, 'missing-opencode') },
     })
 
-    expect([...drivers.keys()]).toEqual(['agy', 'pi', 'claude', 'codex', 'shell'])
+    expect([...drivers.keys()]).toEqual(['agy', 'pi', 'claude', 'codex', 'opencode', 'shell'])
 
     const probed = await probeAvailableDrivers(drivers.values())
     expect(probed).toEqual([
@@ -62,6 +63,13 @@ describe('adapters index barrel exports', () => {
         },
       },
       {
+        kind: 'opencode',
+        result: {
+          available: false,
+          reason: `Command "${path.join(dir, 'missing-opencode')}" not found on PATH`,
+        },
+      },
+      {
         kind: 'shell',
         result: {
           available: false,
@@ -74,6 +82,7 @@ describe('adapters index barrel exports', () => {
     expect(registry.resolve({ harness: 'agy' }).kind).toBe('agy')
     expect(registry.resolve({ harness: 'claude' }).kind).toBe('claude')
     expect(registry.resolve({ harness: 'codex' }).kind).toBe('codex')
+    expect(registry.resolve({ harness: 'opencode' }).kind).toBe('opencode')
     expect(registry.resolve({ harness: 'shell' }).kind).toBe('shell')
   })
 })

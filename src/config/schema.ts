@@ -1,7 +1,7 @@
 import { z } from 'zod'
 import { DurationParseError, parseDurationMs } from '@/config/duration'
 
-export const HARNESS_KINDS = ['agy', 'pi', 'claude', 'codex', 'shell'] as const
+export const HARNESS_KINDS = ['agy', 'pi', 'claude', 'codex', 'opencode', 'shell'] as const
 export type HarnessKind = (typeof HARNESS_KINDS)[number]
 
 export const THINKING_LEVELS_BY_HARNESS: Readonly<Record<HarnessKind, readonly string[]>> = {
@@ -20,6 +20,7 @@ export const THINKING_LEVELS_BY_HARNESS: Readonly<Record<HarnessKind, readonly s
     'ultra',
     'persistent',
   ],
+  opencode: ['default', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
   shell: ['default', 'low', 'medium', 'high', 'max'],
 }
 
@@ -71,7 +72,7 @@ export function applyProfileThinkingLevel(
   return { ...rest, effort: trimmed }
 }
 
-export const AUTO_DETECT_HARNESSES = ['agy', 'pi', 'claude', 'codex'] as const
+export const AUTO_DETECT_HARNESSES = ['agy', 'pi', 'claude', 'codex', 'opencode'] as const
 export type AutoDetectHarnessKind = (typeof AUTO_DETECT_HARNESSES)[number]
 
 export const VERIFY_MODES = ['pass-fail', 'numeric'] as const
