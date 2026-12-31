@@ -519,6 +519,9 @@ export class TuiOrchestratorBridge {
     const workers = this.store.listAgents(run.id, { role: 'worker' })
     const proposals = this.store.listProposals(run.id)
     const channels = this.store.getChannelsByRun(run.id)
+    const channelNameById = new Map<string, string>(
+      channels.map((channel) => [channel.id, channel.name]),
+    )
     const workerById = new Map<string, AgentRecord>(workers.map((agent) => [agent.id, agent]))
 
     const direction = run.verifyDirection ?? 'max'
@@ -555,6 +558,8 @@ export class TuiOrchestratorBridge {
             : String(score)
           : undefined
       const errorReason = this.agentErrors.get(agent.id)
+      const scopedChannelName =
+        agent.scopedChannelId !== null ? channelNameById.get(agent.scopedChannelId) : undefined
 
       return {
         id: agent.id,
@@ -575,6 +580,7 @@ export class TuiOrchestratorBridge {
         ageLabel: formatRelativeAge(agent.lastActivityAt, now),
         ...(errorReason !== undefined ? { errorReason } : {}),
         ...(agent.scopedChannelId !== null ? { scopedChannelId: agent.scopedChannelId } : {}),
+        ...(scopedChannelName !== undefined ? { scopedChannelName } : {}),
       }
     })
 

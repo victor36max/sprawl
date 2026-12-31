@@ -668,6 +668,7 @@ export async function reconcileStoreEvents(params: ReconcileStoreEventsParams): 
       if (proposalId !== null && !evaluator.hasEvaluated(proposalId)) {
         const proposal: ProposalRecord | null = store.getProposal(proposalId)
         if (proposal !== null) {
+          watchdog.recordProposalSubmitted(proposal.agentId)
           emit?.({
             type: 'proposal_created',
             runId,

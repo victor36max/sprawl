@@ -49,6 +49,7 @@ export interface AgentNodeView {
   readonly ageLabel: string
   readonly errorReason?: string
   readonly scopedChannelId?: string
+  readonly scopedChannelName?: string
 }
 
 export interface ChannelMessageView {

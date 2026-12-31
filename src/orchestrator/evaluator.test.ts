@@ -1155,4 +1155,248 @@ describe('ProposalEvaluator', () => {
       expect(wakeDigest.message).not.toContain('<!DOCTYPE')
     }
   })
+
+  it('refreshes watchdog wait clock (lastProgressMs + lastActivityMs, preserving turnsSinceProgress) after long Critic rejection, Critic error, and verifier failure', async () => {
+    const root = makeTempDir('sprawl-eval-wait-clock-')
+    const detection = await detectWorkspace(root)
+
+    // --- Part 1: Open-ended Critic rejection and Critic error taking > idleBudget without intermediate sweeps ---
+    const wmOpen = createWorkspaceManager({ runId: 'eval-wait-open', detection })
+    await wmOpen.init()
+    const storeOpen = SprawlStore.open(join(wmOpen.directories.runDir, 'state.db'))
+    openStores.push(storeOpen)
+
+    const { run: openRun, channels: openChannels } = storeOpen.createRun({
+      id: 'eval-wait-open',
+      prompt: 'Long Critic evaluation wait-clock test',
+      mode: 'non-repo',
+      rootPath: root,
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 8,
+      maxConcurrent: 2,
+    })
+    const wsOpen = await wmOpen.createRootWorkspace('a1')
+    const a1 = storeOpen.createAgent({
+      id: 'a1',
+      runId: openRun.id,
+      depth: 0,
+      hypothesis: 'H1',
+      angle: 'A1',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'sleeping',
+      workspacePath: wsOpen.path,
+      scopedChannelId: openChannels.rootScoped.id,
+    })
+
+    let nowOpen = 1_000
+    const semOpen = new ConcurrencySemaphore(2)
+    const routerOpen = new MessageRouter({
+      store: storeOpen,
+      runId: openRun.id,
+      onWakeAgent: () => {},
+    })
+    const wdOpen = new SwarmWatchdog({
+      store: storeOpen,
+      runId: openRun.id,
+      startedAtMs: nowOpen,
+      nowMs: () => nowOpen,
+      config: { defaultTurnBudget: 2, defaultIdleMs: 180_000 },
+    })
+    wdOpen.registerAgent(a1.id)
+
+    let criticCall = 0
+    const slowCriticDriver: CliDriver = {
+      kind: 'pi',
+      async checkAvailable() {
+        return { available: true }
+      },
+      async start(): Promise<AgentSessionHandle> {
+        criticCall += 1
+        // Simulate 210s (> 180s idleBudget) Critic execution with ZERO intermediate sweeps
+        nowOpen += 210_000
+        const q = new AsyncEventQueue<AgentTurnEvent>()
+        if (criticCall === 1) {
+          q.push({
+            type: 'text',
+            text: JSON.stringify({
+              verdict: 'rejected',
+              critique: 'Missing edge-case proof',
+              issues: ['Prove termination under packet drop'],
+              strengths: ['Good structure'],
+              confidence: 0.85,
+            }),
+          })
+        } else {
+          q.push({ type: 'error', text: 'HTTP 503 Service Unavailable' })
+        }
+        q.push({ type: 'turn_complete' })
+        q.close()
+        return {
+          pid: undefined,
+          sessionId: undefined,
+          async sendTurn() {},
+          events: () => q,
+          async stop() {
+            q.close()
+          },
+        }
+      },
+    }
+
+    const openEvaluator = trackEvaluator(
+      new ProposalEvaluator({
+        runId: openRun.id,
+        store: storeOpen,
+        workspaceManager: wmOpen,
+        drivers: new Map<HarnessKind, CliDriver>([['pi', slowCriticDriver]]),
+        config: {
+          ...CONFIG,
+          pool: {
+            source: 'config',
+            profiles: [{ name: 'pi', harness: 'pi' }],
+            allProfiles: { pi: { name: 'pi', harness: 'pi' } },
+          },
+        },
+        semaphore: semOpen,
+        router: routerOpen,
+        watchdog: wdOpen,
+        signal: new AbortController().signal,
+        autoApproveHumanGate: false,
+        callbacks: {
+          emit: () => {},
+          isRunActive: () => true,
+          onScheduleWake: () => {},
+          onRequestQuiescenceCheck: () => {},
+          onImmediateWinner: async () => {},
+        },
+      }),
+    )
+
+    // Proposal 1 rejected after 210s -> sleeping proposer must NOT immediately false-stall
+    wdOpen.recordProposalSubmitted(a1.id)
+    const pReject = storeOpen.createProposal({
+      runId: openRun.id,
+      agentId: a1.id,
+      summary: 'Draft 1',
+    })
+    expect(wdOpen.recordTurnCompleted(a1.id)).toBeNull() // turnsSinceProgress = 1
+    openEvaluator.triggerEvaluation(pReject)
+    await openEvaluator.waitForAll()
+
+    nowOpen += 5_000
+    expect(wdOpen.sweep().stalls).toEqual([])
+
+    // Proposal 2 hits Critic error after another 210s -> sleeping proposer still must NOT immediately false-stall
+    wdOpen.recordProposalSubmitted(a1.id)
+    const pErr = storeOpen.createProposal({ runId: openRun.id, agentId: a1.id, summary: 'Draft 2' })
+    openEvaluator.triggerEvaluation(pErr)
+    await openEvaluator.waitForAll()
+
+    nowOpen += 5_000
+    expect(wdOpen.sweep().stalls).toEqual([])
+
+    // Sitting sleeping for a full fresh 180s after Critic error DOES trigger time_budget_exceeded
+    nowOpen += 175_000
+    const openSleepStall = wdOpen.sweep()
+    expect(openSleepStall.stalls.map((s) => s.agent.id)).toEqual([a1.id])
+    expect(openSleepStall.stalls[0]?.reason).toBe('time_budget_exceeded')
+
+    // And turnsSinceProgress was preserved (reset stallReported via recordProposalSubmitted, then turn 2 hits budget)
+    wdOpen.recordProposalSubmitted(a1.id)
+    const openTurnStall = wdOpen.recordTurnCompleted(a1.id)
+    expect(openTurnStall?.reason).toBe('turn_budget_exceeded')
+
+    // --- Part 2: Objective verifier failure after > idleBudget ---
+    const wmObj = createWorkspaceManager({ runId: 'eval-wait-obj', detection })
+    await wmObj.init()
+    const storeObj = SprawlStore.open(join(wmObj.directories.runDir, 'state.db'))
+    openStores.push(storeObj)
+
+    const { run: objRun, channels: objChannels } = storeObj.createRun({
+      id: 'eval-wait-obj',
+      prompt: 'Objective verifier failure wait-clock test',
+      mode: 'non-repo',
+      rootPath: root,
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 8,
+      maxConcurrent: 2,
+      verifyCmd: 'exit 1',
+      verifyMode: 'pass-fail',
+    })
+    const wsObj = await wmObj.createRootWorkspace('a1')
+    const aObj = storeObj.createAgent({
+      id: 'a1',
+      runId: objRun.id,
+      depth: 0,
+      hypothesis: 'H1',
+      angle: 'A1',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'sleeping',
+      workspacePath: wsObj.path,
+      scopedChannelId: objChannels.rootScoped.id,
+    })
+
+    let nowObj = 1_000
+    const semObj = new ConcurrencySemaphore(2)
+    const routerObj = new MessageRouter({
+      store: storeObj,
+      runId: objRun.id,
+      onWakeAgent: () => {},
+    })
+    const wdObj = new SwarmWatchdog({
+      store: storeObj,
+      runId: objRun.id,
+      startedAtMs: nowObj,
+      nowMs: () => nowObj,
+      config: { defaultTurnBudget: 2, defaultIdleMs: 180_000 },
+    })
+    wdObj.registerAgent(aObj.id)
+
+    const objEvaluator = trackEvaluator(
+      new ProposalEvaluator({
+        runId: objRun.id,
+        store: storeObj,
+        workspaceManager: wmObj,
+        drivers: new Map<HarnessKind, CliDriver>(),
+        config: CONFIG,
+        semaphore: semObj,
+        router: routerObj,
+        watchdog: wdObj,
+        signal: new AbortController().signal,
+        autoApproveHumanGate: true,
+        callbacks: {
+          emit: () => {},
+          isRunActive: () => true,
+          onScheduleWake: () => {},
+          onRequestQuiescenceCheck: () => {},
+          onImmediateWinner: async () => {},
+        },
+      }),
+    )
+
+    wdObj.recordProposalSubmitted(aObj.id)
+    const pFail = storeObj.createProposal({
+      runId: objRun.id,
+      agentId: aObj.id,
+      summary: 'Failing patch',
+    })
+    // Simulate 210s elapsed while verifier is executing (advance before triggering so completion lands at +210s)
+    nowObj += 210_000
+    objEvaluator.triggerEvaluation(pFail)
+    await objEvaluator.waitForAll()
+
+    // Immediate sweep while still sleeping MUST NOT false-stall
+    nowObj += 5_000
+    expect(wdObj.sweep().stalls).toEqual([])
+
+    // Full fresh 180s sleeping after verifier failure DOES stall
+    nowObj += 175_000
+    const objSleepStall = wdObj.sweep()
+    expect(objSleepStall.stalls.map((s) => s.agent.id)).toEqual([aObj.id])
+    expect(objSleepStall.stalls[0]?.reason).toBe('time_budget_exceeded')
+  })
 })

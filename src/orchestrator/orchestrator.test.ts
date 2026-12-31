@@ -3559,4 +3559,121 @@ describe('SwarmOrchestrator stateful lifecycle tests', () => {
     expect(result.outcome).toBe('accepted')
     expect(result.winnerAgent?.id).toBe('a1.1')
   })
+
+  it('does not falsely stall an actively streaming/tool-calling worker or one awaiting Critic/Human Gate past idle budget', async () => {
+    const root = makeTempDir('sprawl-active-no-false-stall-')
+    const det = await detectWorkspace(root)
+    const wm = createWorkspaceManager({ runId: 'orch-active-no-stall', detection: det })
+    await wm.init()
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    const stallEvents: Array<{ readonly agentId: string; readonly reason: string }> = []
+    const spawnEvents: Array<{ readonly parentId: string; readonly source: string }> = []
+    let gateOpenedResolve!: () => void
+    const gateOpenedPromise = new Promise<void>((resolve) => {
+      gateOpenedResolve = resolve
+    })
+
+    const harness = createScriptedDrivers({
+      scripts: (agentId) => {
+        if (agentId.startsWith('critic-')) {
+          return {
+            async onStart(ctx) {
+              // Deliberately take longer than defaultIdleMs (80ms) before approving
+              await new Promise((resolve) => setTimeout(resolve, 130))
+              ctx.queue.push({
+                type: 'text',
+                text: JSON.stringify({
+                  verdict: 'approved',
+                  critique: 'Thorough and verified.',
+                  issues: [],
+                  strengths: ['Deep empirical work'],
+                  confidence: 0.95,
+                }),
+              })
+              ctx.queue.push({ type: 'turn_complete' })
+            },
+          }
+        }
+        if (agentId === 'a1') {
+          return {
+            async onStart(ctx) {
+              // Stay actively working for ~180ms (> 2x defaultIdleMs of 80ms) without posting #findings
+              ctx.queue.push({ type: 'text', text: 'Step 1: reading documents' })
+              await new Promise((resolve) => setTimeout(resolve, 40))
+              ctx.queue.push({ type: 'tool_call', toolName: 'read_file' })
+              await new Promise((resolve) => setTimeout(resolve, 40))
+              ctx.queue.push({ type: 'tool_result', toolName: 'read_file', toolOutput: 'data' })
+              await new Promise((resolve) => setTimeout(resolve, 40))
+              await ctx.mcp('post_message', {
+                channel: 'scoped',
+                body: 'Coordinating approach on #root before proposing',
+              })
+              await new Promise((resolve) => setTimeout(resolve, 40))
+              ctx.queue.push({ type: 'text', text: 'Step 2: proposing final solution' })
+              await ctx.mcp('propose_solution', {
+                summary: 'Completed deep turn without false watchdog stall',
+              })
+              ctx.queue.push({ type: 'turn_complete' })
+            },
+          }
+        }
+        return {
+          async onStart(ctx) {
+            // Keep sibling a2 actively streaming until stopped/cancelled on accept
+            while (!ctx.stoppedRef.stopped) {
+              ctx.queue.push({ type: 'text', text: 'working...' })
+              await new Promise((resolve) => setTimeout(resolve, 30))
+            }
+          },
+        }
+      },
+    })
+
+    const orch = trackOrchestrator(
+      createSwarmOrchestrator({
+        store,
+        workspaceManager: wm,
+        drivers: harness.drivers,
+        config: makeConfig({
+          branchFactor: 2,
+          maxDepth: 2,
+          maxAgents: 8,
+          maxConcurrent: 3,
+          headless: false,
+        }),
+        prompt: 'Analyze policy scenarios thoroughly',
+        runId: 'orch-active-no-stall',
+        watchdog: { intervalMs: 15, defaultIdleMs: 80 },
+        onEvent: (ev) => {
+          if (ev.type === 'watchdog_stall_detected') {
+            stallEvents.push({ agentId: ev.agentId, reason: ev.reason })
+          }
+          if (ev.type === 'children_spawned') {
+            spawnEvents.push({ parentId: ev.parentId, source: ev.source })
+          }
+          if (ev.type === 'human_gate_opened') {
+            gateOpenedResolve()
+          }
+        },
+      }),
+    )
+
+    const runPromise = orch.start()
+    await gateOpenedPromise
+
+    // Zero false-positive stalls and zero unwanted auto-expansions across active turn + Critic wait!
+    expect(stallEvents).toEqual([])
+    expect(spawnEvents).toEqual([])
+
+    const gate = orch.getPendingHumanGate()
+    expect(gate?.agent.id).toBe('a1')
+    await orch.acceptHumanGate(gate!.proposal.id)
+
+    const result = await runPromise
+    expect(result.outcome).toBe('accepted')
+    expect(result.winnerAgent?.id).toBe('a1')
+    expect(harness.getActiveHandleIds()).toEqual([])
+  })
 })

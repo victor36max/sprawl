@@ -147,6 +147,7 @@ export function recordMessageWatchdogProgress(
   if (senderAgentId === null) {
     return
   }
+  watchdog.recordActivity(senderAgentId)
   if (channel.kind === 'findings') {
     watchdog.recordFindingPosted(senderAgentId, body)
     return

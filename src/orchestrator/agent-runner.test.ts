@@ -1577,7 +1577,7 @@ describe('AgentRunner', () => {
       resolveA1Slept = r
     })
     let resolveA2Slept!: () => void
-    const a2SleptPromise = new Promise<void>((r) => {
+    let a2SleptPromise = new Promise<void>((r) => {
       resolveA2Slept = r
     })
 
@@ -1765,7 +1765,7 @@ describe('AgentRunner', () => {
     const a2 = store.createAgent({
       id: 'a2',
       runId: run.id,
-      depth: 0,
+      depth: 1,
       hypothesis: 'Fresh restarting worker',
       angle: 'A2',
       profileName: 'agy',
@@ -1786,7 +1786,7 @@ describe('AgentRunner', () => {
       resolveA1Slept = r
     })
     let resolveA2Slept!: () => void
-    const a2SleptPromise = new Promise<void>((r) => {
+    let a2SleptPromise = new Promise<void>((r) => {
       resolveA2Slept = r
     })
     let resolveA2Exited!: () => void
@@ -1842,7 +1842,7 @@ describe('AgentRunner', () => {
       runId: run.id,
       startedAtMs: now,
       nowMs: () => now,
-      config: { turnBudgetByDepth: { 0: 2 }, defaultIdleMs: 1_000 },
+      config: { turnBudgetByDepth: { 0: 2, 1: 3 }, defaultIdleMs: 1_000 },
     })
     const detectedStalls: Array<{ agentId: string; reason: string }> = []
 
@@ -1921,12 +1921,22 @@ describe('AgentRunner', () => {
     await sem.acquire(a2.id)
     expect(await runner.startOrWakeAgent(a2.id, { resumed: true, isWake: true })).toBe(true)
 
-    now += 500 // 1,100ms elapsed since initial launch without progress (>= 1,000ms idle budget)
+    // 500ms into the freshly started turn (1,100ms since initial launch):
+    // while actively running, startFreshSession's activity refresh prevents a mid-turn false stall
+    now += 500
+    expect(wd.sweep().stalls.some((s) => s.agent.id === a2.id)).toBe(false)
+
+    // Once a2 finishes its turn and transitions back to sleeping without genuine progress,
+    // the preserved lastProgressMs (1,100ms >= 1,000ms idle budget) immediately triggers time_budget_exceeded.
+    a2SleptPromise = new Promise<void>((r) => {
+      resolveA2Slept = r
+    })
+    a2Queue2?.push({ type: 'turn_complete' })
+    await a2SleptPromise
     const sweep = wd.sweep()
     expect(
       sweep.stalls.some((s) => s.agent.id === a2.id && s.reason === 'time_budget_exceeded'),
     ).toBe(true)
-    a2Queue2?.push({ type: 'turn_complete' })
   })
 
   it('stops handle, ends turn, and frees slot when stopAgent/expand races in-flight driver.start()', async () => {
@@ -3643,5 +3653,370 @@ describe('AgentRunner', () => {
     expect(store.getAgent(a2.id)?.status).toBe('queued')
     expect(sem.hasActive(a2.id)).toBe(false)
     expect(failedAgents).toEqual([])
+  })
+
+  it('records watchdog activity heartbeats on streaming text/tool_call/tool_result without false stalls while preserving silent-hang detection and HTML 0-token fast-fail', async () => {
+    const root = makeTempDir('sprawl-runner-activity-hb-')
+    const detection = await detectWorkspace(root)
+    const wm = createWorkspaceManager({ runId: 'runner-activity-hb', detection })
+    await wm.init()
+
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    const { run, channels } = store.createRun({
+      id: 'runner-activity-hb',
+      prompt: 'Long streaming turn without false stall',
+      mode: 'non-repo',
+      rootPath: root,
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 8,
+      maxConcurrent: 3,
+    })
+
+    const ws1 = await wm.createRootWorkspace('a1')
+    const ws2 = await wm.createRootWorkspace('a2')
+    const ws3 = await wm.createRootWorkspace('a3')
+
+    const a1 = store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Active streaming worker',
+      angle: 'Deep research',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'queued',
+      workspacePath: ws1.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+    const a2 = store.createAgent({
+      id: 'a2',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Silent hung worker',
+      angle: 'No events',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'queued',
+      workspacePath: ws2.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+    const a3 = store.createAgent({
+      id: 'a3',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Broken HTML 502 provider',
+      angle: 'Fast fail',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'queued',
+      workspacePath: ws3.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    const queues = new Map<string, AsyncEventQueue<AgentTurnEvent>>()
+    let a3FailedResolve!: () => void
+    const a3FailedPromise = new Promise<void>((resolve) => {
+      a3FailedResolve = resolve
+    })
+    let resolveNextA1Output: (() => void) | null = null
+    const driver: CliDriver = {
+      kind: 'agy',
+      async checkAvailable() {
+        return { available: true }
+      },
+      async start(opts): Promise<AgentSessionHandle> {
+        const q = new AsyncEventQueue<AgentTurnEvent>()
+        queues.set(opts.agentId, q)
+        return {
+          pid: undefined,
+          sessionId: `sess-${opts.agentId}`,
+          async sendTurn() {},
+          events: () => q,
+          async stop() {
+            q.close()
+          },
+        }
+      },
+    }
+
+    let now = 1_000
+    const sem = new ConcurrencySemaphore(3)
+    const router = new MessageRouter({ store, runId: run.id, onWakeAgent: () => {} })
+    const wd = new SwarmWatchdog({
+      store,
+      runId: run.id,
+      startedAtMs: now,
+      nowMs: () => now,
+      config: { defaultTurnBudget: 4, defaultIdleMs: 180_000 },
+    })
+    const failedReasons = new Map<string, string>()
+
+    const runner = trackRunner(
+      new AgentRunner({
+        runId: run.id,
+        store,
+        workspaceManager: wm,
+        drivers: new Map<HarnessKind, CliDriver>([['agy', driver]]),
+        config: CONFIG,
+        semaphore: sem,
+        router,
+        watchdog: wd,
+        callbacks: {
+          emit: (ev) => {
+            if (ev.type === 'agent_output' && ev.agentId === a1.id) {
+              const notify = resolveNextA1Output
+              resolveNextA1Output = null
+              notify?.()
+            }
+          },
+          getMcpEndpointUrl: () => '',
+          isRunActive: () => true,
+          onReconcileStore: async () => {},
+          onCheckRunCaps: async () => false,
+          onStallDetected: async () => {},
+          onAgentFailed: async (agent, detail) => {
+            failedReasons.set(agent.id, detail)
+            if (agent.id === a3.id) {
+              a3FailedResolve()
+            }
+          },
+          onAgentSlept: () => {},
+          onSessionExited: () => {},
+          onScheduleWake: () => {},
+        },
+      }),
+    )
+
+    for (const agent of [a1, a2, a3]) {
+      await sem.acquire(agent.id)
+      expect(await runner.startOrWakeAgent(agent.id, { resumed: false, isWake: false })).toBe(true)
+    }
+
+    // Stream text -> tool_call -> tool_result -> text on a1 across 240s (> 180s idle budget)
+    const a1Q = queues.get(a1.id)!
+    const eventsToStream: AgentTurnEvent[] = [
+      { type: 'text', text: 'Investigating primary sources...' },
+      { type: 'tool_call', toolName: 'read_file', text: 'read_file' },
+      { type: 'tool_result', toolName: 'read_file', toolOutput: 'file contents' },
+      { type: 'text', text: 'Synthesizing final analysis...' },
+    ]
+    let a2StalledReason: string | null = null
+    for (let i = 0; i < eventsToStream.length; i += 1) {
+      now += 60_000
+      const processed = new Promise<void>((resolve) => {
+        resolveNextA1Output = resolve
+      })
+      a1Q.push(eventsToStream[i]!)
+      await processed
+      const sweep = wd.sweep()
+      expect(sweep.stalls.some((s) => s.agent.id === a1.id)).toBe(false)
+      const a2Stall = sweep.stalls.find((s) => s.agent.id === a2.id)
+      if (a2Stall !== undefined) {
+        a2StalledReason = a2Stall.reason
+      }
+    }
+
+    // Meanwhile a2 emitted zero events across 180s -> flagged as time_budget_exceeded!
+    expect(a2StalledReason).toBe('time_budget_exceeded')
+
+    // Now verify a3's HTML 502 error payload still fast-fails cleanly without breaking ENG-17
+    const a3Q = queues.get(a3.id)!
+    a3Q.push({
+      type: 'text',
+      text: '<!DOCTYPE html><html><head><title>502 Bad Gateway</title></head><body>Unable to load site</body></html>',
+    })
+    a3Q.push({ type: 'turn_complete' })
+    await a3FailedPromise
+    expect(store.getAgent(a3.id)?.status).toBe('failed')
+    expect(failedReasons.get(a3.id)).toContain('502 Bad Gateway')
+
+    // Confirm a1 was never stalled across the full 240s active turn
+    expect(store.getAgent(a1.id)?.status).toBe('running')
+    await runner.stopAll('SIGTERM')
+  })
+
+  it('refreshes watchdog lastActivityMs when starting or resuming a turn (wakeWarmSession, startFreshSession, turn-boundary sendTurn) so woken workers do not false-stall before first token', async () => {
+    const root = makeTempDir('sprawl-runner-wake-activity-')
+    const detection = await detectWorkspace(root)
+    const wm = createWorkspaceManager({ runId: 'runner-wake-activity', detection })
+    await wm.init()
+
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    const { run, channels } = store.createRun({
+      id: 'runner-wake-activity',
+      prompt: 'Wake activity refresh lifecycle test',
+      mode: 'non-repo',
+      rootPath: root,
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 8,
+      maxConcurrent: 2,
+    })
+
+    const ws1 = await wm.createRootWorkspace('a1')
+    const ws2 = await wm.createRootWorkspace('a2')
+    const a1 = store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Warm wake + turn-boundary sendTurn worker',
+      angle: 'Dialogue',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'queued',
+      workspacePath: ws1.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+    const a2 = store.createAgent({
+      id: 'a2',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Queued then fresh-started worker',
+      angle: 'Deferred start',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'queued',
+      workspacePath: ws2.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    const queues = new Map<string, AsyncEventQueue<AgentTurnEvent>>()
+    const sendTurnLog: Array<{ agentId: string; message: string }> = []
+    let resolveTurnBoundarySend!: () => void
+    const turnBoundarySendPromise = new Promise<void>((r) => {
+      resolveTurnBoundarySend = r
+    })
+    let resolveA1Slept!: () => void
+    let a1SleptPromise = new Promise<void>((r) => {
+      resolveA1Slept = r
+    })
+
+    const driver: CliDriver = {
+      kind: 'agy',
+      async checkAvailable() {
+        return { available: true }
+      },
+      async start(opts): Promise<AgentSessionHandle> {
+        const q = new AsyncEventQueue<AgentTurnEvent>()
+        queues.set(opts.agentId, q)
+        return {
+          pid: undefined,
+          sessionId: `sess-${opts.agentId}`,
+          async sendTurn(message: string) {
+            sendTurnLog.push({ agentId: opts.agentId, message })
+            if (message.includes('Turn-boundary follow-up')) {
+              resolveTurnBoundarySend()
+            }
+          },
+          events: () => q,
+          async stop() {
+            q.close()
+          },
+        }
+      },
+    }
+
+    let now = 1_000
+    const sem = new ConcurrencySemaphore(2)
+    const router = new MessageRouter({ store, runId: run.id, onWakeAgent: () => {} })
+    const wd = new SwarmWatchdog({
+      store,
+      runId: run.id,
+      startedAtMs: now,
+      nowMs: () => now,
+      config: { defaultTurnBudget: 5, defaultIdleMs: 180_000 },
+    })
+
+    // Pre-register a2 while it sits queued behind --max-concurrent
+    wd.registerAgent(a2.id)
+
+    const runner = trackRunner(
+      new AgentRunner({
+        runId: run.id,
+        store,
+        workspaceManager: wm,
+        drivers: new Map<HarnessKind, CliDriver>([['agy', driver]]),
+        config: CONFIG,
+        semaphore: sem,
+        router,
+        watchdog: wd,
+        callbacks: {
+          emit: () => {},
+          getMcpEndpointUrl: () => '',
+          isRunActive: () => true,
+          onReconcileStore: async () => {},
+          onCheckRunCaps: async () => false,
+          onStallDetected: async () => {},
+          onAgentFailed: async () => {},
+          onAgentSlept: (agent) => {
+            if (agent.id === a1.id) {
+              resolveA1Slept()
+            }
+          },
+          onSessionExited: () => {},
+          onScheduleWake: () => {},
+        },
+      }),
+    )
+
+    // 1. a1 runs turn 1 and transitions to sleeping
+    await sem.acquire(a1.id)
+    expect(await runner.startOrWakeAgent(a1.id, { resumed: false, isWake: false })).toBe(true)
+    queues.get(a1.id)!.push({ type: 'turn_complete' })
+    await a1SleptPromise
+    expect(store.getAgent(a1.id)?.status).toBe('sleeping')
+
+    // Advance 175s (near idleBudget) while a1 sleeps and a2 stays queued
+    now += 175_000
+
+    // 2. Wake a1 via wakeWarmSession() -> refreshes lastActivityMs before emitting any token
+    router.enqueueDirectPrompt(a1.id, 'Warm wake dialogue')
+    await sem.acquire(a1.id)
+    expect(await runner.startOrWakeAgent(a1.id, { resumed: true, isWake: true })).toBe(true)
+    expect(store.getAgent(a1.id)?.status).toBe('running')
+
+    // 3. Start queued a2 via startFreshSession() after 175s queued -> refreshes lastActivityMs
+    await sem.acquire(a2.id)
+    expect(await runner.startOrWakeAgent(a2.id, { resumed: false, isWake: false })).toBe(true)
+    expect(store.getAgent(a2.id)?.status).toBe('running')
+
+    // Advance 30s (total 205s since initial start/sleep > 180s idleBudget), still zero tokens emitted:
+    // NEITHER freshly woken a1 NOR freshly started a2 may false-stall during initial pre-token window!
+    now += 30_000
+    expect(wd.sweep().stalls).toEqual([])
+
+    // 4. Advance another 140s (170s since wake, still < 180s), then complete a1's turn with an
+    //    unread message queued so AgentRunner invokes turn-boundary sendTurn() directly.
+    now += 140_000
+    router.enqueueDirectPrompt(a1.id, 'Turn-boundary follow-up')
+    queues.get(a1.id)!.push({ type: 'turn_complete' })
+    await turnBoundarySendPromise
+    expect(sendTurnLog.some((entry) => entry.message.includes('Turn-boundary follow-up'))).toBe(
+      true,
+    )
+
+    // Advance 30s (200s since previous wake, 30s since turn-boundary sendTurn):
+    // a1 MUST NOT stall (turn-boundary sendTurn refreshed lastActivityMs),
+    // while silent a2 (200s since start with zero events) MUST stall!
+    now += 30_000
+    const sweepAfterTurnBoundary = wd.sweep()
+    expect(sweepAfterTurnBoundary.stalls.map((s) => s.agent.id)).toEqual([a2.id])
+    expect(sweepAfterTurnBoundary.stalls[0]?.reason).toBe('time_budget_exceeded')
+
+    // If a1 now stays truly silent for a full 180s after turn-boundary sendTurn, it DOES stall
+    now += 150_000
+    const a1HungSweep = wd.sweep()
+    expect(a1HungSweep.stalls.map((s) => s.agent.id)).toEqual([a1.id])
+    expect(a1HungSweep.stalls[0]?.reason).toBe('time_budget_exceeded')
+
+    // Keep linter happy with explicit reset reference
+    a1SleptPromise = Promise.resolve()
+    await a1SleptPromise
+    await runner.stopAll('SIGTERM')
   })
 })

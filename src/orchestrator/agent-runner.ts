@@ -320,6 +320,7 @@ export class AgentRunner {
     }
 
     const previousStatus = agent.status
+    this.watchdog.recordActivity(agent.id)
     if (agent.status !== 'running') {
       const updated = this.store.transitionAgentStatus(agent.id, 'running')
       this.emitStatusChange(updated, previousStatus)
@@ -491,6 +492,8 @@ export class AgentRunner {
     }
 
     const previousStatus = agent.status
+    this.watchdog.registerAgent(agent.id)
+    this.watchdog.recordActivity(agent.id)
     const runningAgent =
       agent.status === 'running' ? agent : this.store.transitionAgentStatus(agent.id, 'running')
     if (previousStatus !== 'running') {
@@ -498,7 +501,6 @@ export class AgentRunner {
     }
 
     this.router.markTurnStarted(agent.id)
-    this.watchdog.registerAgent(agent.id)
 
     let resolveStartDone!: () => void
     const startDone = new Promise<void>((resolve) => {
@@ -677,6 +679,7 @@ export class AgentRunner {
 
             if (event.text.trim().length > 0) {
               turnProducedOutput = true
+              this.watchdog.recordActivity(agentId)
               if (turnTokensOut === 0 && !turnUsedTools && turnPrefixText.length < 160) {
                 turnPrefixText += event.text
               }
@@ -696,6 +699,7 @@ export class AgentRunner {
         if (event.type === 'tool_call') {
           turnProducedOutput = true
           turnUsedTools = true
+          this.watchdog.recordActivity(agentId)
           this.callbacks.emit({
             type: 'agent_output',
             runId: this.runId,
@@ -714,6 +718,7 @@ export class AgentRunner {
         if (event.type === 'tool_result') {
           turnProducedOutput = true
           turnUsedTools = true
+          this.watchdog.recordActivity(agentId)
           this.callbacks.emit({
             type: 'agent_output',
             runId: this.runId,
@@ -862,6 +867,7 @@ export class AgentRunner {
           const decision = this.router.onTurnComplete(agentId)
           if (decision.action === 'send_turn') {
             this.router.markTurnStarted(agentId)
+            this.watchdog.recordActivity(agentId)
             try {
               await handle.sendTurn(decision.message)
               continue

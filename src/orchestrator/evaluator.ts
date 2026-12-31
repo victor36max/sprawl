@@ -622,6 +622,10 @@ export class ProposalEvaluator {
       return
     }
 
+    // Refresh wait clock (lastProgressMs + lastActivityMs, preserving turnsSinceProgress) so
+    // verifier execution time never causes an immediate post-evaluation false stall while sleeping.
+    this.watchdog.refreshWaitClock(proposal.agentId)
+
     this.callbacks.emit({
       type: 'proposal_evaluated',
       runId: run.id,
@@ -679,6 +683,7 @@ export class ProposalEvaluator {
     }
 
     if (result.wakeProposer && result.proposerFeedback !== null) {
+      this.watchdog.refreshWaitClock(proposal.agentId)
       this.router.enqueueDirectPrompt(proposal.agentId, result.proposerFeedback, {
         reason: 'verifier_failed',
         priority: 18,
@@ -740,6 +745,7 @@ export class ProposalEvaluator {
     }
 
     if (result.wakeProposer && result.proposerFeedback !== null) {
+      this.watchdog.refreshWaitClock(proposal.agentId)
       this.router.enqueueDirectPrompt(proposal.agentId, result.proposerFeedback, {
         reason: 'critic_rejected',
         priority: 18,
@@ -749,6 +755,7 @@ export class ProposalEvaluator {
     }
 
     if (result.outcome === 'error' || result.outcome === 'timed_out') {
+      this.watchdog.refreshWaitClock(proposal.agentId)
       const cleanReason = summarizeErrorMessage(result.error ?? result.outcome)
       this.router.enqueueDirectPrompt(
         proposal.agentId,

@@ -976,6 +976,38 @@ describe('orchestrator/recovery', () => {
 
     now += 200
     expect(wd.sweep().stalls.some((s) => s.agent.id === parent.id)).toBe(false)
+
+    // Out-of-process sprawl-ctl solution_proposed resets watchdog progress & activity timers
+    now += 1_500
+    const prop = store.createProposal({
+      runId: run.id,
+      agentId: parent.id,
+      summary: 'Submitted via sprawl-ctl',
+    })
+    store.appendEvent({
+      runId: run.id,
+      agentId: parent.id,
+      kind: 'solution_proposed',
+      payload: { proposalId: prop.id },
+    })
+    lastId = await reconcileStoreEvents({
+      runId: run.id,
+      store,
+      workspaceManager: wm,
+      router,
+      watchdog: wd,
+      evaluator,
+      handledEventIds: handled,
+      lastProcessedEventId: lastId,
+      scheduleLaunch: () => {},
+      terminatePruned: async () => {},
+    })
+    await evaluator.waitForAll()
+    expect(lastId).toBeGreaterThan(0)
+    // Mark proposal rejected right away -> parent must NOT stall because recordProposalSubmitted refreshed timers
+    store.recordProposalCriticVerdict(prop.id, { criticAgentId: child.id, verdict: 'rejected' })
+    now += 200
+    expect(wd.sweep().stalls.some((s) => s.agent.id === parent.id)).toBe(false)
   })
 
   it('persists resumed ResolvedRunConfig overrides to the SQLite runs table', async () => {

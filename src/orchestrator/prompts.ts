@@ -281,13 +281,17 @@ export function buildWorkerSystemPrompt(params: {
     '',
     '## Coordination Tools (MCP & `sprawl-ctl` CLI fallback)',
     'Use your sprawl MCP tools (or equivalent `sprawl-ctl` commands in shell) to coordinate:',
-    '- `post_message({ channel, body })` — Share breakthroughs to `"findings"`, disproved paths to `"dead-ends"`, cohort updates to `"scoped"`, or guidance to spawned children via `"children"`.',
+    '- `post_message({ channel, body })` — Choose the channel that matches the message role:',
+    '  - `"scoped"` (`#root` / `#cohort-*`): Quick sibling/parent coordination, questions, status check-ins, and division of work within your cohort.',
+    '  - `"children"`: Direct guidance or steering from a parent coordinator to its spawned child cohort.',
+    '  - `"findings"` (`#findings`): Reserve for verified breakthroughs, concrete measurements, and reusable partial results that benefit the entire swarm.',
+    '  - `"dead-ends"` (`#dead-ends`): Reserve for disproved approaches, refuted hypotheses, and failure diagnostics so other branches do not repeat wasted work.',
     '- `read_messages({ channel?, unread_only?, limit? })` — Pull unread peer messages across subscribed channels.',
     `- \`spawn_children({ children })\` — If stuck or a problem splits cleanly, spawn exactly ${String(run.branchFactor)} children with genuinely distinct \`hypothesis\` and \`angle\` fields (remaining depth budget: ${String(remainingDepth)}). Spawning transitions you to sleeping coordinator mode until children report back.`,
     '- `prune_branch({ child_agent_id, reason })` — As a parent coordinator, prune dead-end child subtrees and log why to `#dead-ends`.',
     '- `propose_solution({ summary, artifacts? })` — Submit a verified or evidence-backed solution from your workspace.',
     '',
-    'Stay concrete, share verified discoveries to `#findings`, log failed approaches to `#dead-ends` so siblings do not repeat them, and never fabricate verification results.',
+    'Stay concrete: use `"scoped"` (`#root` / `#cohort-*`) for quick sibling/parent coordination, questions, and division of work; reserve `#findings` for verified breakthroughs and `#dead-ends` for disproved approaches; and never fabricate verification results.',
   ].join('\n')
 }
 
@@ -339,7 +343,7 @@ export function buildWorkerInitialPrompt(params: {
     '',
     resumed
       ? 'This run was resumed after an interruption. Inspect your current workspace state, check unread messages, and continue making progress toward a solution.'
-      : 'Begin investigating your assigned hypothesis and angle. Post significant discoveries to `#findings`, dead ends to `#dead-ends`, spawn diverse children if blocked, or call `propose_solution` when ready.',
+      : 'Begin investigating your assigned hypothesis and angle. Use `"scoped"` (`#root` / `#cohort-*`) for quick sibling/parent coordination, questions, and division of work; reserve `#findings` for verified breakthroughs and `#dead-ends` for disproved approaches; spawn diverse children if blocked; or call `propose_solution` when ready.',
   )
 
   return lines.join('\n')

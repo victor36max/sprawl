@@ -253,6 +253,9 @@ export function buildReadOnlyInspectState(
   const workers = store.listAgents(run.id, { role: 'worker' })
   const proposals = store.listProposals(run.id)
   const channels = store.getChannelsByRun(run.id)
+  const channelNameById = new Map<string, string>(
+    channels.map((channel) => [channel.id, channel.name]),
+  )
   const workerById = new Map<string, AgentRecord>(workers.map((agent) => [agent.id, agent]))
   const direction = run.verifyDirection ?? 'max'
   const scoreTrajectory = buildScoreTrajectoryFromStore(run, proposals)
@@ -270,6 +273,8 @@ export function buildReadOnlyInspectState(
       currentDepth = agent.depth
     }
     const score = bestScoreByAgent.get(agent.id)
+    const scopedChannelName =
+      agent.scopedChannelId !== null ? channelNameById.get(agent.scopedChannelId) : undefined
     return {
       id: agent.id,
       parentId: agent.parentId,
@@ -283,6 +288,7 @@ export function buildReadOnlyInspectState(
       ...(score !== undefined ? { score, deltaLabel: String(score) } : {}),
       ageLabel: formatRelativeAge(agent.lastActivityAt, nowMs),
       ...(agent.scopedChannelId !== null ? { scopedChannelId: agent.scopedChannelId } : {}),
+      ...(scopedChannelName !== undefined ? { scopedChannelName } : {}),
     }
   })
 
