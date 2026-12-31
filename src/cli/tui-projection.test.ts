@@ -343,4 +343,116 @@ describe('cli/tui-projection', () => {
       store.close()
     }
   })
+
+  it('builds rich CompletionSummaryView for completed runs so read-only sprawl inspect auto-focuses [5] Result', () => {
+    const root = makeTempDir('sprawl-proj-complete-')
+    const runDir = resolveRunDirectory('run-proj-complete', { cwd: root, homeDir: root })
+    const store = SprawlStore.openForRunDir(runDir, {
+      clock: () => new Date('2026-12-31T05:00:00.000Z'),
+    })
+
+    try {
+      const { run, channels } = store.createRun({
+        id: 'run-proj-complete',
+        prompt: 'Synthesize final architecture recommendation',
+        mode: 'repo',
+        workspaceMode: 'worktree',
+        rootPath: root,
+        branchFactor: 2,
+        maxDepth: 2,
+        maxAgents: 6,
+        maxConcurrent: 2,
+      })
+
+      const a0 = store.createAgent({
+        id: 'a0',
+        runId: run.id,
+        depth: 0,
+        hypothesis: 'Root synthesis lead',
+        angle: 'Synthesis',
+        profileName: 'claude-lead',
+        harness: 'claude',
+        status: 'completed',
+        workspacePath: root,
+        scopedChannelId: channels.rootScoped.id,
+      })
+
+      const critic = store.createAgent({
+        id: 'critic-1',
+        runId: run.id,
+        depth: 0,
+        role: 'critic',
+        hypothesis: 'Adversarial critic',
+        angle: 'Verification',
+        profileName: 'pi',
+        harness: 'pi',
+        status: 'completed',
+        workspacePath: root,
+      })
+
+      const winner = store.createProposal({
+        id: 'prop-win',
+        runId: run.id,
+        agentId: a0.id,
+        summary: '# Synthesized Answer\n\nAll specialist findings integrated cleanly.',
+        artifacts: ['docs/architecture.md'],
+      })
+      store.recordProposalCriticVerdict(winner.id, {
+        criticAgentId: critic.id,
+        verdict: 'approved',
+        feedback: 'Complete and verified.',
+      })
+      store.recordProposalHumanDecision(winner.id, 'accepted')
+      store.setRunWinnerProposal(run.id, winner.id)
+      store.updateRunStatus(run.id, 'completed')
+      store.appendEvent({
+        runId: run.id,
+        agentId: a0.id,
+        kind: 'run_finished',
+        payload: {
+          outcome: 'accepted',
+          stopReason: 'Human accepted proposal prop-win from agent a0',
+          winnerProposalId: winner.id,
+          reportPath: runDir.resultFilePath('SPRAWL_REPORT.md'),
+          promotionTarget: 'branch sprawl/run-proj-complete',
+          diffStats: {
+            filesChanged: 2,
+            insertions: 64,
+            deletions: 8,
+            files: ['src/a.ts', 'src/b.ts'],
+          },
+        },
+      })
+
+      const state = buildReadOnlyInspectState(
+        store,
+        runDir,
+        store.getRun(run.id)!,
+        Date.parse('2026-12-31T05:05:00.000Z'),
+      )
+      expect(state.readOnly).toBe(true)
+      expect(state.status).toBe('completed')
+      expect(state.completion).toMatchObject({
+        outcome: 'completed',
+        winnerAgentId: 'a0',
+        winnerHarness: 'claude',
+        winnerProfile: 'claude-lead',
+        winnerProposalId: 'prop-win',
+        winnerSummary: '# Synthesized Answer\n\nAll specialist findings integrated cleanly.',
+        criticVerdict: 'approved',
+        criticFeedback: 'Complete and verified.',
+        promotionTarget: 'branch sprawl/run-proj-complete',
+        reportPath: runDir.resultFilePath('SPRAWL_REPORT.md'),
+        artifacts: ['docs/architecture.md'],
+        diffStats: {
+          filesChanged: 2,
+          insertions: 64,
+          deletions: 8,
+          files: ['src/a.ts', 'src/b.ts'],
+        },
+      })
+    } finally {
+      store.close()
+    }
+  })
 })

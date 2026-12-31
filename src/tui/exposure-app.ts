@@ -42,6 +42,7 @@ import {
   type ExposureActions,
   type ExposureState,
   formatCompletionBanner,
+  hasResultTab,
   type InspectorTab,
   MEDIUM_BREAKPOINT,
   type NarrowPane,
@@ -64,8 +65,15 @@ export interface ExposureRecordTuiOptions {
   readonly deferShutdownSummary?: boolean
 }
 
-const NARROW_PANE_ORDER: readonly NarrowPane[] = [
+const BASE_NARROW_PANE_ORDER: readonly NarrowPane[] = [
   'tree',
+  'channel',
+  'findings',
+  'dead-ends',
+  'stream',
+]
+
+const BASE_INSPECTOR_TAB_ORDER: readonly InspectorTab[] = [
   'channel',
   'findings',
   'dead-ends',
@@ -159,8 +167,9 @@ export class ExposureRecordTui {
     this.writeOutput = options.writeOutput ?? ((text: string) => this.terminal.write(text))
     this.deferShutdownSummary = options.deferShutdownSummary ?? false
 
-    this.activeTab = options.initialTab ?? 'findings'
-    this.narrowPane = options.initialNarrowPane ?? 'tree'
+    const resultAvailable = hasResultTab(options.state)
+    this.activeTab = options.initialTab ?? (resultAvailable ? 'result' : 'findings')
+    this.narrowPane = options.initialNarrowPane ?? (resultAvailable ? 'result' : 'tree')
     this.selectedAgentId = this.resolveInitialSelection(options.state)
 
     this.seenCounts = {
@@ -231,7 +240,13 @@ export class ExposureRecordTui {
       'narrow',
     )
 
-    this.narrowTreeTabBar = new InspectorTabBarComponent('tree', unread, this.theme, 'narrow')
+    this.narrowTreeTabBar = new InspectorTabBarComponent(
+      'tree',
+      unread,
+      this.theme,
+      'narrow',
+      resultAvailable,
+    )
     const clickableNarrowTreeTabBar = createClickableTabBar(this.narrowTreeTabBar, (pane) => {
       this.selectPane(pane)
     })
@@ -569,6 +584,15 @@ export class ExposureRecordTui {
       this.selectedAgentId = this.resolveInitialSelection(nextState)
     }
 
+    if (!hasResultTab(nextState)) {
+      if (this.activeTab === 'result') {
+        this.activeTab = 'findings'
+      }
+      if (this.narrowPane === 'result') {
+        this.narrowPane = 'findings'
+      }
+    }
+
     const isNarrowTreeVisible =
       this.terminal.columns < MEDIUM_BREAKPOINT && this.narrowPane === 'tree'
     if (!isNarrowTreeVisible) {
@@ -627,6 +651,9 @@ export class ExposureRecordTui {
   }
 
   selectPane(pane: NarrowPane): void {
+    if (pane === 'result' && !hasResultTab(this.state)) {
+      return
+    }
     if (pane === 'tree') {
       this.narrowPane = 'tree'
     } else {
@@ -863,19 +890,22 @@ export class ExposureRecordTui {
       case 'stream':
         this.seenCounts.stream = this.state.streamEntries.length
         break
+      case 'result':
+        break
     }
   }
 
   private syncComponents(): void {
     const selectedAgent = this.getSelectedAgent()
     const unread = this.getUnreadCounts()
+    const showResultTab = hasResultTab(this.state)
     this.topStrip.setState(this.state)
     this.urgencyBand.setState(this.state)
     this.divider.invalidate()
     this.treePane.setState(this.state, this.selectedAgentId)
     this.splitInspector.update(this.state, selectedAgent, this.activeTab, unread)
     this.narrowInspector.update(this.state, selectedAgent, this.activeTab, unread)
-    this.narrowTreeTabBar.update(this.narrowPane, unread)
+    this.narrowTreeTabBar.update(this.narrowPane, unread, showResultTab)
     this.bottomRail.setState(this.state, selectedAgent)
   }
 
@@ -894,18 +924,25 @@ export class ExposureRecordTui {
   }
 
   private cycleNarrowPane(direction: 1 | -1): void {
-    const index = NARROW_PANE_ORDER.indexOf(this.narrowPane)
+    const order: readonly NarrowPane[] = hasResultTab(this.state)
+      ? [...BASE_NARROW_PANE_ORDER, 'result']
+      : BASE_NARROW_PANE_ORDER
+    const index = order.indexOf(this.narrowPane)
     const current = index === -1 ? 0 : index
-    const next = (current + direction + NARROW_PANE_ORDER.length) % NARROW_PANE_ORDER.length
-    const pane = NARROW_PANE_ORDER[next]
+    const next = (current + direction + order.length) % order.length
+    const pane = order[next]
     if (pane) {
       this.selectPane(pane)
     }
   }
 
   private cycleInspectorTab(direction: 1 | -1): void {
-    const tabs: readonly InspectorTab[] = ['channel', 'findings', 'dead-ends', 'stream']
-    const next = (tabs.indexOf(this.activeTab) + direction + tabs.length) % tabs.length
+    const tabs: readonly InspectorTab[] = hasResultTab(this.state)
+      ? [...BASE_INSPECTOR_TAB_ORDER, 'result']
+      : BASE_INSPECTOR_TAB_ORDER
+    const index = tabs.indexOf(this.activeTab)
+    const current = index === -1 ? 0 : index
+    const next = (current + direction + tabs.length) % tabs.length
     const tab = tabs[next]
     if (tab) {
       this.selectPane(tab)
@@ -954,6 +991,12 @@ export class ExposureRecordTui {
         return
       case '4':
         this.selectPane('stream')
+        return
+      case '5':
+      case 'r':
+        if (hasResultTab(this.state)) {
+          this.selectPane('result')
+        }
         return
       case 'f':
         if (canFollowUpRun(this.state)) {

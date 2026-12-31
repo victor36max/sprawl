@@ -22,7 +22,7 @@ export type AgentStatus =
   | 'failed'
   | 'cancelled'
 
-export type InspectorTab = 'channel' | 'findings' | 'dead-ends' | 'stream'
+export type InspectorTab = 'channel' | 'findings' | 'dead-ends' | 'stream' | 'result'
 
 export type NarrowPane = 'tree' | InspectorTab
 
@@ -96,6 +96,10 @@ export interface HumanGateProposalView {
   readonly agentId: string
   readonly harness: string
   readonly summary: string
+  readonly depth?: number
+  readonly isRootSynthesis?: boolean
+  readonly activeSiblingCount?: number
+  readonly activeOtherAgentCount?: number
   readonly deltaLabel?: string
   readonly criticVerdict: 'pending' | 'approved' | 'rejected'
   readonly criticNotes: string
@@ -114,7 +118,17 @@ export interface UrgencyBannerView {
 export interface CompletionSummaryView {
   readonly outcome: 'completed' | 'paused' | 'failed' | 'cancelled'
   readonly winnerAgentId?: string
+  readonly winnerHarness?: string
+  readonly winnerProfile?: string
+  readonly winnerHypothesis?: string
+  readonly winnerProposalId?: string
   readonly winnerSummary?: string
+  readonly criticVerdict?: 'pending' | 'approved' | 'rejected'
+  readonly criticFeedback?: string
+  readonly verifierScore?: number
+  readonly verifierDirection?: 'max' | 'min'
+  readonly diffStats?: RepoDiffStatsView
+  readonly artifacts?: readonly string[]
   readonly promotionTarget?: string
   readonly reportPath?: string
   readonly resumeCommand: string
@@ -348,6 +362,13 @@ export function buildScoreSparkline(points: readonly ScorePointView[]): string {
 
 export function isTerminalRunStatus(status: ExposureState['status']): boolean {
   return status === 'completed' || status === 'failed' || status === 'cancelled'
+}
+
+export function hasResultTab(state: ExposureState): boolean {
+  return (
+    isTerminalRunStatus(state.status) ||
+    (state.completion !== undefined && state.completion !== null)
+  )
 }
 
 export function canSteerRun(state: ExposureState): boolean {

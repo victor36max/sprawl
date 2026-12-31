@@ -98,7 +98,7 @@ export class HumanGateOverlayComponent implements Component {
       this.scrollBy(-1)
       return
     }
-    if (matchesKey(data, Key.pageDown)) {
+    if (matchesKey(data, Key.pageDown) || matchesKey(data, Key.space)) {
       this.scrollBy(Math.max(1, this.lastVisibleBodyCount - 1))
       return
     }
@@ -149,34 +149,120 @@ export class HumanGateOverlayComponent implements Component {
     this.summaryMarkdown.invalidate()
   }
 
+  private formatScopeLabel(): string {
+    const { proposal } = this
+    const isRootSynthesis =
+      proposal.isRootSynthesis === true ||
+      (proposal.agentId === 'a0' && (proposal.depth === undefined || proposal.depth === 0))
+    if (isRootSynthesis) {
+      return `ROOT SYNTHESIS · ${proposal.agentId}`
+    }
+    if (proposal.depth !== undefined && proposal.depth > 0) {
+      return `SUB-BRANCH · ${proposal.agentId} (depth ${String(proposal.depth)})`
+    }
+    return `ROOT BRANCH · ${proposal.agentId}`
+  }
+
+  private buildConsequenceLines(
+    innerWidth: number,
+    framed: boolean,
+    safeWidth: number,
+  ): readonly string[] {
+    const { theme, proposal } = this
+    const stopCount = proposal.activeOtherAgentCount ?? proposal.activeSiblingCount ?? 0
+    const isWarning = stopCount > 0
+    const surfaceBg = isWarning ? 'GATE_BG' : 'Z4'
+
+    const rawText = isWarning
+      ? `! Accepting ends the run and stops ${String(stopCount)} active agent${stopCount === 1 ? '' : 's'}`
+      : 'Accepting ends the run and promotes this solution.'
+
+    const styled = isWarning
+      ? `${theme.style('!', 'FILTRATION', surfaceBg, { bold: true })} ${theme.style(rawText.slice(2), 'Z10', surfaceBg, { bold: true })}`
+      : theme.style(rawText, 'Z8', surfaceBg)
+
+    const wrapped = wrapTextWithAnsi(styled, Math.max(1, innerWidth))
+    return wrapped.map((line) =>
+      framed
+        ? theme.paintLine(
+            `${theme.style('│', 'Z5', 'Z4')} ${theme.paintLine(line, innerWidth, surfaceBg)} ${theme.style('│', 'Z5', 'Z4')}`,
+            safeWidth,
+            'Z4',
+          )
+        : theme.paintLine(line, safeWidth, surfaceBg),
+    )
+  }
+
   private buildActionsLine(
     innerWidth: number,
     canTogglePromo: boolean,
     promoTag: string,
   ): { readonly line: string; readonly includesPromo: boolean } {
     const { theme } = this
-    const acceptFull = `${theme.hotkey('a', true)} ${theme.style('Accept & Promote', 'Z10', undefined, { bold: true })}`
+    const acceptFull = `${theme.hotkey('a', true)} ${theme.style('Accept & Finish Run', 'Z10', undefined, { bold: true })}`
+    const acceptMedium = `${theme.hotkey('a', true)} ${theme.style('Accept & Finish', 'Z10', undefined, { bold: true })}`
     const acceptCompact = `${theme.hotkey('a', true)} ${theme.style('Accept', 'Z10', undefined, { bold: true })}`
-    const steer = `${theme.hotkey('s', true)} ${theme.style('Steer', 'Z9')}`
-    const expand = `${theme.hotkey('e', true)} ${theme.style('Expand', 'Z9')}`
-    const back = theme.style('[Esc] Back', 'Z8')
+    const steerFull = `${theme.hotkey('s', true)} ${theme.style('Request Revision', 'Z9')}`
+    const steerCompact = `${theme.hotkey('s', true)} ${theme.style('Revise', 'Z9')}`
+    const expandFull = `${theme.hotkey('e', true)} ${theme.style('Expand More', 'Z9')}`
+    const expandCompact = `${theme.hotkey('e', true)} ${theme.style('Expand', 'Z9')}`
+    const dismissFull = theme.style('[Esc] Dismiss (Keep Running)', 'Z8')
+    const dismissCompact = theme.style('[Esc] Dismiss', 'Z8')
+    const dismissTiny = theme.style('[Esc] Esc', 'Z8')
 
     const candidates: Array<{ readonly line: string; readonly includesPromo: boolean }> = []
     if (canTogglePromo) {
       const promoFull = `${theme.hotkey('b', true)} ${theme.style(`Mode:${promoTag}`, 'Z9')}`
       const promoCompact = `${theme.hotkey('b', true)} ${theme.style(promoTag, 'Z9')}`
       candidates.push(
-        { line: [acceptFull, steer, expand, promoFull, back].join('  '), includesPromo: true },
-        { line: [acceptFull, steer, expand, promoCompact, back].join('  '), includesPromo: true },
         {
-          line: [acceptCompact, steer, expand, promoCompact, back].join('  '),
+          line: [acceptFull, steerFull, expandFull, promoFull, dismissFull].join('  '),
+          includesPromo: true,
+        },
+        {
+          line: [acceptFull, steerFull, expandFull, promoCompact, dismissFull].join('  '),
+          includesPromo: true,
+        },
+        {
+          line: [acceptFull, steerFull, expandFull, promoCompact, dismissCompact].join('  '),
+          includesPromo: true,
+        },
+        {
+          line: [acceptMedium, steerCompact, expandCompact, promoCompact, dismissCompact].join(
+            '  ',
+          ),
+          includesPromo: true,
+        },
+        {
+          line: [acceptMedium, steerCompact, expandCompact, promoCompact, dismissCompact].join(' '),
+          includesPromo: true,
+        },
+        {
+          line: [acceptCompact, steerCompact, expandCompact, promoCompact, dismissCompact].join(
+            ' ',
+          ),
           includesPromo: true,
         },
       )
     }
     candidates.push(
-      { line: [acceptFull, steer, expand, back].join('  '), includesPromo: false },
-      { line: [acceptCompact, steer, expand, back].join('  '), includesPromo: false },
+      { line: [acceptFull, steerFull, expandFull, dismissFull].join('  '), includesPromo: false },
+      {
+        line: [acceptFull, steerFull, expandFull, dismissCompact].join('  '),
+        includesPromo: false,
+      },
+      {
+        line: [acceptMedium, steerCompact, expandCompact, dismissCompact].join('  '),
+        includesPromo: false,
+      },
+      {
+        line: [acceptCompact, steerCompact, expandCompact, dismissCompact].join('  '),
+        includesPromo: false,
+      },
+      {
+        line: [acceptCompact, steerCompact, expandCompact, dismissTiny].join(' '),
+        includesPromo: false,
+      },
     )
 
     for (const candidate of candidates) {
@@ -219,7 +305,8 @@ export class HumanGateOverlayComponent implements Component {
           )
         : theme.paintLine(content, safeWidth, 'Z4')
 
-    const headerLeft = `${theme.filtrationPill('FILTER · GATE')} ${theme.style(`${proposal.agentId} [${proposal.harness}]`, 'Z10', undefined, { bold: true })}`
+    const scopeLabel = this.formatScopeLabel()
+    const headerLeft = `${theme.filtrationPill('FILTER · GATE')} ${theme.style(scopeLabel, 'Z10', undefined, { bold: true })} ${theme.style(`[${proposal.harness}]`, 'Z8')}`
     const headerRight = theme.style(
       `${proposal.proposalId}${proposal.deltaLabel ? ` · ${proposal.deltaLabel}` : ''}`,
       'FILTRATION',
@@ -230,6 +317,24 @@ export class HumanGateOverlayComponent implements Component {
     const dividerRow = frameRow(theme.style('─'.repeat(innerWidth), 'Z5'))
 
     const bodyLines: string[] = []
+
+    // Scope & active sibling metadata row when provided
+    const metaParts: string[] = [scopeLabel]
+    if (proposal.activeSiblingCount !== undefined) {
+      metaParts.push(`Active siblings: ${String(proposal.activeSiblingCount)}`)
+    }
+    if (proposal.activeOtherAgentCount !== undefined) {
+      metaParts.push(`Other active agents: ${String(proposal.activeOtherAgentCount)}`)
+    }
+    if (metaParts.length > 1) {
+      for (const wrapped of wrapTextWithAnsi(
+        theme.style(metaParts.join(' · '), 'Z8'),
+        Math.max(1, innerWidth),
+      )) {
+        bodyLines.push(frameRow(wrapped))
+      }
+      bodyLines.push(frameRow(''))
+    }
 
     // Proposal summary
     bodyLines.push(frameRow(theme.style('PROPOSAL SUMMARY', 'Z8')))
@@ -300,6 +405,7 @@ export class HumanGateOverlayComponent implements Component {
       promoTag,
     )
     const actionsRow = frameRow(actionsLine)
+    const consequenceRows = this.buildConsequenceLines(innerWidth, framed, safeWidth)
     const promoHint =
       canTogglePromo && !includesPromo
         ? `${theme.hotkey('b', true)} ${theme.style(promoTag, 'Z9')}`
@@ -315,7 +421,7 @@ export class HumanGateOverlayComponent implements Component {
     }
 
     const headerLines = framed ? [frameTop, headerRow, dividerRow] : [headerRow]
-    const footerChromeCount = framed ? 3 : 1
+    const footerChromeCount = (framed ? 3 : 1) + consequenceRows.length
     const fullCount = headerLines.length + bodyLines.length + footerChromeCount
 
     let lines: string[]
@@ -333,17 +439,27 @@ export class HumanGateOverlayComponent implements Component {
         if (framed) {
           const rangeStart = bodyLines.length === 0 ? 0 : this.scrollOffset + 1
           const rangeEnd = Math.min(bodyLines.length, this.scrollOffset + availableBody)
+          const hasAbove = this.scrollOffset > 0
+          const hasBelow = this.scrollOffset + availableBody < bodyLines.length
+          const arrows = `${hasAbove ? '↑' : '·'}${hasBelow ? '↓' : '·'}`
           const scrollRange = theme.style(
-            `j/k ${String(rangeStart)}-${String(rangeEnd)}/${String(bodyLines.length)}`,
+            `${arrows} j/k ${String(rangeStart)}-${String(rangeEnd)}/${String(bodyLines.length)}`,
             'Z8',
           )
           const scrollHint = promoHint
             ? `${promoHint}${theme.style(' · ', 'Z8')}${scrollRange}`
             : scrollRange
           const scrollDivider = buildFooterDivider(scrollHint)
-          lines = [...headerLines, ...visibleBody, scrollDivider, actionsRow, frameBottom]
+          lines = [
+            ...headerLines,
+            ...visibleBody,
+            scrollDivider,
+            ...consequenceRows,
+            actionsRow,
+            frameBottom,
+          ]
         } else {
-          lines = [...headerLines, ...visibleBody, actionsRow]
+          lines = [...headerLines, ...visibleBody, ...consequenceRows, actionsRow]
         }
       } else {
         visibleBodyCount = 0
@@ -353,18 +469,25 @@ export class HumanGateOverlayComponent implements Component {
         } else if (maxHeight === 2) {
           lines = [headerRow, actionsRow]
         } else {
-          const compactFramed = [frameTop, headerRow, actionsRow, frameBottom]
+          const compactFramed = [frameTop, headerRow, ...consequenceRows, actionsRow, frameBottom]
           lines =
             compactFramed.length <= maxHeight
               ? compactFramed
-              : [headerRow, dividerRow, actionsRow].slice(0, maxHeight)
+              : [headerRow, ...consequenceRows, actionsRow].slice(0, maxHeight)
         }
       }
     } else {
       this.scrollOffset = 0
       lines = framed
-        ? [...headerLines, ...bodyLines, buildFooterDivider(promoHint), actionsRow, frameBottom]
-        : [...headerLines, ...bodyLines, actionsRow]
+        ? [
+            ...headerLines,
+            ...bodyLines,
+            buildFooterDivider(promoHint),
+            ...consequenceRows,
+            actionsRow,
+            frameBottom,
+          ]
+        : [...headerLines, ...bodyLines, ...consequenceRows, actionsRow]
     }
 
     this.lastBodyCount = bodyLines.length

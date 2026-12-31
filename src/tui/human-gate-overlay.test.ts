@@ -86,7 +86,7 @@ describe('HumanGateOverlayComponent', () => {
     expect(nonRepoText).toContain('shared/report.md')
   })
 
-  it('keeps [a], [s], [e], and [Esc] Back untruncated at minWidth 54 in both color and NO_COLOR', () => {
+  it('keeps [a], [s], [e], and [Esc] Dismiss untruncated at minWidth 54 in both color and NO_COLOR', () => {
     for (const color of ['none', 'truecolor'] as const) {
       const theme = createExposureTheme({ color })
       const overlay = new HumanGateOverlayComponent(
@@ -94,6 +94,9 @@ describe('HumanGateOverlayComponent', () => {
           proposalId: 'p4',
           agentId: 'a1.2',
           harness: 'agy',
+          depth: 1,
+          activeSiblingCount: 2,
+          activeOtherAgentCount: 3,
           summary: 'Warp-aligned KV gather eliminates L2 bank conflicts.',
           deltaLabel: '+33.6%',
           criticVerdict: 'approved',
@@ -112,31 +115,42 @@ describe('HumanGateOverlayComponent', () => {
       }
       const actionLine54 = stripTerminalSequences(lines54[lines54.length - 2] ?? '')
       expect(actionLine54).toContain('Accept')
-      expect(actionLine54).toContain('Steer')
+      expect(actionLine54).toContain('Revise')
       expect(actionLine54).toContain('Expand')
-      expect(actionLine54).toContain('[Esc] Back')
+      expect(actionLine54).toContain('[Esc] Dismiss')
       expect(actionLine54).not.toContain('…')
 
       if (color === 'none') {
         expect(actionLine54).toContain('[a] Accept')
-        expect(actionLine54).toContain('[s] Steer')
+        expect(actionLine54).toContain('[s] Revise')
         expect(actionLine54).toContain('[e] Expand')
       }
 
-      // 90-col terminal (overlayWidth 72, innerWidth 68) keeps Accept & Promote AND [b] branch/patch visible in both truecolor and NO_COLOR
+      // 90-col terminal (overlayWidth 72, innerWidth 68) keeps Accept & Finish AND [b] branch/patch visible in both truecolor and NO_COLOR
       const lines72 = overlay.render(72)
       for (const line of lines72) {
         expect(visibleWidth(line)).toBeLessThanOrEqual(72)
       }
       const actionLine72 = stripTerminalSequences(lines72[lines72.length - 2] ?? '')
-      expect(actionLine72).toContain('Accept & Promote')
-      expect(actionLine72).toContain('Steer')
+      expect(actionLine72).toContain('Accept & Finish')
+      expect(actionLine72).toContain('Revise')
       expect(actionLine72).toContain('Expand')
       expect(actionLine72).toContain('branch')
-      expect(actionLine72).toContain('[Esc] Back')
+      expect(actionLine72).toContain('[Esc] Dismiss')
       if (color === 'none') {
         expect(actionLine72).toContain('[b] branch')
       }
+
+      // 140-col terminal (overlayWidth 112, innerWidth 108) displays full verbose action labels
+      const lines112 = overlay.render(112)
+      for (const line of lines112) {
+        expect(visibleWidth(line)).toBeLessThanOrEqual(112)
+      }
+      const actionLine112 = stripTerminalSequences(lines112[lines112.length - 2] ?? '')
+      expect(actionLine112).toContain('Accept & Finish Run')
+      expect(actionLine112).toContain('Request Revision')
+      expect(actionLine112).toContain('Expand More')
+      expect(actionLine112).toContain('[Esc] Dismiss (Keep Running)')
 
       // Mid-tight overlay (width 62, innerWidth 58) in NO_COLOR prefers compactActionsWithPromo over dropping [b]
       const lines62 = overlay.render(62)
@@ -158,6 +172,60 @@ describe('HumanGateOverlayComponent', () => {
         expect(toggled72).toContain('[b] patch')
       }
     }
+  })
+
+  it('displays ROOT SYNTHESIS vs SUB-BRANCH scope, active sibling count, and explicit stop-agent warning above actions', () => {
+    const theme = createExposureTheme({ color: 'truecolor' })
+
+    const rootOverlay = new HumanGateOverlayComponent(
+      {
+        proposalId: 'p-root',
+        agentId: 'a0',
+        harness: 'claude',
+        depth: 0,
+        isRootSynthesis: true,
+        activeSiblingCount: 0,
+        activeOtherAgentCount: 0,
+        summary: 'Complete synthesized answer across all tracks.',
+        criticVerdict: 'approved',
+        criticNotes: 'Verified complete.',
+      },
+      'run-root',
+      'non-repo',
+      theme,
+      { onAccept: () => {}, onSteer: () => {}, onExpand: () => {}, onClose: () => {} },
+    )
+    const rootPlain = rootOverlay.render(108).map(stripTerminalSequences).join('\n')
+    expect(rootPlain).toContain('ROOT SYNTHESIS · a0')
+    expect(rootPlain).toContain('Accepting ends the run and promotes this solution.')
+    expect(rootPlain).not.toContain('stops 0 active')
+
+    const subOverlay = new HumanGateOverlayComponent(
+      {
+        proposalId: 'p-sub',
+        agentId: 'a1',
+        harness: 'agy',
+        depth: 1,
+        isRootSynthesis: false,
+        activeSiblingCount: 2,
+        activeOtherAgentCount: 3,
+        summary: 'Narrow sub-branch proposal.',
+        criticVerdict: 'approved',
+        criticNotes: 'Verified sub-branch.',
+      },
+      'run-sub',
+      'non-repo',
+      createExposureTheme({ color: 'none' }),
+      { onAccept: () => {}, onSteer: () => {}, onExpand: () => {}, onClose: () => {} },
+    )
+    const subLines = subOverlay.render(90)
+    const subPlain = subLines.map(stripTerminalSequences).join('\n')
+    expect(subPlain).toContain('SUB-BRANCH · a1 (depth 1)')
+    expect(subPlain).toContain('Active siblings: 2')
+    expect(subPlain).toContain('Accepting ends the run and stops 3 active agents')
+    expect(stripTerminalSequences(subLines[subLines.length - 3] ?? '')).toContain(
+      'Accepting ends the run and stops 3 active agents',
+    )
   })
 
   it('preserves [b] branch/patch toggle on the footer divider at 60 cols (width 54) in NO_COLOR with 24-char run IDs in both non-scrolling and scrolling modes', () => {
@@ -186,13 +254,13 @@ describe('HumanGateOverlayComponent', () => {
     for (const line of branchLines) {
       expect(visibleWidth(line)).toBeLessThanOrEqual(54)
     }
-    const branchFooterDivider = branchLines[branchLines.length - 3] ?? ''
+    const branchFooterDivider = branchLines[branchLines.length - 4] ?? ''
     const branchActionsRow = branchLines[branchLines.length - 2] ?? ''
     expect(branchFooterDivider).toContain('[b] branch')
     expect(branchActionsRow).toContain('[a] Accept')
-    expect(branchActionsRow).toContain('[s] Steer')
+    expect(branchActionsRow).toContain('[s] Revise')
     expect(branchActionsRow).toContain('[e] Expand')
-    expect(branchActionsRow).toContain('[Esc] Back')
+    expect(branchActionsRow).toContain('[Esc] Dismiss')
 
     // Toggle to patch mode -> footer divider updates to [b] patch even when body path truncates
     nonScrolling.handleInput('b')
@@ -200,9 +268,9 @@ describe('HumanGateOverlayComponent', () => {
     for (const line of patchLines) {
       expect(visibleWidth(line)).toBeLessThanOrEqual(54)
     }
-    expect(patchLines[patchLines.length - 3] ?? '').toContain('[b] patch')
+    expect(patchLines[patchLines.length - 4] ?? '').toContain('[b] patch')
 
-    // 2. Scrolling overlay at width 54 preserves both [b] toggle and j/k scroll range on divider
+    // 2. Scrolling overlay at width 54 preserves both [b] toggle and directional j/k scroll indicator on divider
     const scrolling = new HumanGateOverlayComponent(
       {
         proposalId: 'p4',
@@ -232,14 +300,18 @@ describe('HumanGateOverlayComponent', () => {
     for (const line of scrollBranch) {
       expect(visibleWidth(line)).toBeLessThanOrEqual(54)
     }
-    const scrollDividerBranch = scrollBranch[scrollBranch.length - 3] ?? ''
+    const scrollDividerBranch = scrollBranch[scrollBranch.length - 4] ?? ''
     expect(scrollDividerBranch).toContain('[b] branch')
-    expect(scrollDividerBranch).toContain('j/k 1-')
+    expect(scrollDividerBranch).toContain('·↓ j/k 1-')
+
+    scrolling.handleInput('j')
+    const scrollMid = scrolling.render(54)
+    expect(scrollMid[scrollMid.length - 4] ?? '').toContain('↑↓ j/k 2-')
 
     scrolling.handleInput('b')
     const scrollPatch = scrolling.render(54)
-    expect(scrollPatch[scrollPatch.length - 3] ?? '').toContain('[b] patch')
-    expect(scrollPatch[scrollPatch.length - 3] ?? '').toContain('j/k 1-')
+    expect(scrollPatch[scrollPatch.length - 4] ?? '').toContain('[b] patch')
+    expect(scrollPatch[scrollPatch.length - 4] ?? '').toContain('j/k 2-')
   })
 
   it('caches lines and pins header/footer actions within maxHeight with body scrolling', () => {
@@ -302,12 +374,12 @@ describe('HumanGateOverlayComponent', () => {
     expect(first[1]).toContain(filtrationRgb)
 
     expect(plainFirst.join('\n')).toContain('FILTER · GATE')
-    expect(plainFirst[plainFirst.length - 2]).toContain('Accept & Promote')
-    expect(plainFirst[plainFirst.length - 2]).toContain('Steer')
+    expect(plainFirst[plainFirst.length - 2]).toContain('Accept & Finish')
+    expect(plainFirst[plainFirst.length - 2]).toContain('Revise')
     expect(plainFirst[plainFirst.length - 2]).toContain('Expand')
-    expect(plainFirst[plainFirst.length - 2]).toContain('[Esc] Back')
+    expect(plainFirst[plainFirst.length - 2]).toContain('[Esc] Dismiss')
     // Sticky promotion mode remains visible even when body is scrolled above the fold
-    expect(plainFirst.slice(-3).join('\n')).toContain('branch')
+    expect(plainFirst.slice(-4).join('\n')).toContain('branch')
 
     // Scrolling updates scrollOffset and invalidates cache
     overlay.handleInput('j')
@@ -315,9 +387,7 @@ describe('HumanGateOverlayComponent', () => {
     const scrolled = overlay.render(72)
     expect(scrolled).not.toBe(first)
     expect(scrolled.length).toBeLessThanOrEqual(maxHeight)
-    expect(stripTerminalSequences(scrolled[scrolled.length - 2] ?? '')).toContain(
-      'Accept & Promote',
-    )
+    expect(stripTerminalSequences(scrolled[scrolled.length - 2] ?? '')).toContain('Accept & Finish')
 
     // Mouse wheel scrolls body and Home/End jump cleanly
     const wheelDown = overlay.handleMouse({
@@ -345,7 +415,7 @@ describe('HumanGateOverlayComponent', () => {
     // Toggling b updates sticky footer promotion mode to patch
     overlay.handleInput('b')
     const toggledPlain = overlay.render(72).map(stripTerminalSequences)
-    expect(toggledPlain.slice(-3).join('\n')).toContain('patch')
+    expect(toggledPlain.slice(-4).join('\n')).toContain('patch')
 
     // Explicit invalidate() forces fresh render
     overlay.invalidate()
@@ -355,7 +425,7 @@ describe('HumanGateOverlayComponent', () => {
     maxHeight = 2
     const tiny = overlay.render(72).map(stripTerminalSequences)
     expect(tiny).toHaveLength(2)
-    expect(tiny.join('\n')).toContain('Accept & Promote')
+    expect(tiny.join('\n')).toContain('Accept & Finish')
   })
 
   it('enforces visibleWidth(line) <= width on tiny widths', () => {

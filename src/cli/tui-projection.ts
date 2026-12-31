@@ -11,13 +11,17 @@ import {
   type RunRecord,
   type SprawlStore,
 } from '@/store/index'
-import type {
-  AgentNodeView,
-  ChannelMessageView,
-  ExposureState,
-  ScorePointView,
-  StreamEntryView,
+import {
+  isTerminalRunStatus,
+  type AgentNodeView,
+  type ChannelMessageView,
+  type CompletionSummaryView,
+  type ExposureState,
+  type RepoDiffStatsView,
+  type ScorePointView,
+  type StreamEntryView,
 } from '@/tui/index'
+import { REPORT_FILENAME } from '@/workspace/index'
 
 export function formatElapsedLabel(elapsedMs: number): string {
   const totalSeconds = Math.max(0, Math.floor(elapsedMs / 1_000))
@@ -244,6 +248,122 @@ export function readAgentStreamEntries(
   return entries
 }
 
+function parsePersistedDiffStats(raw: unknown): RepoDiffStatsView | undefined {
+  if (!isJsonObject(raw)) {
+    return undefined
+  }
+  const filesChanged = raw['filesChanged']
+  const insertions = raw['insertions']
+  const deletions = raw['deletions']
+  if (
+    typeof filesChanged !== 'number' ||
+    typeof insertions !== 'number' ||
+    typeof deletions !== 'number'
+  ) {
+    return undefined
+  }
+  const rawFiles = raw['files']
+  const files = Array.isArray(rawFiles)
+    ? rawFiles.filter((entry): entry is string => typeof entry === 'string')
+    : undefined
+  return {
+    filesChanged,
+    insertions,
+    deletions,
+    ...(files !== undefined && files.length > 0 ? { files } : {}),
+  }
+}
+
+function buildInspectCompletionSummary(params: {
+  readonly store: SprawlStore
+  readonly runDir: RunDirectory
+  readonly run: RunRecord
+  readonly winnerProposal: ProposalRecord | null
+  readonly workerById: ReadonlyMap<string, AgentRecord>
+}): CompletionSummaryView | null {
+  const { store, runDir, run, winnerProposal, workerById } = params
+  if (!isTerminalRunStatus(run.status) && winnerProposal === null) {
+    return null
+  }
+
+  const finishedEvents = store.listEvents(run.id, { kind: 'run_finished' })
+  const lastFinished = finishedEvents[finishedEvents.length - 1]
+  const stopReason =
+    typeof lastFinished?.payload['stopReason'] === 'string'
+      ? lastFinished.payload['stopReason']
+      : undefined
+  const persistedReportPath =
+    typeof lastFinished?.payload['reportPath'] === 'string'
+      ? lastFinished.payload['reportPath']
+      : undefined
+  const persistedPromotionTarget =
+    typeof lastFinished?.payload['promotionTarget'] === 'string'
+      ? lastFinished.payload['promotionTarget']
+      : undefined
+  const persistedDiffStats = parsePersistedDiffStats(lastFinished?.payload['diffStats'])
+
+  const candidateReportPath = runDir.resultFilePath(REPORT_FILENAME)
+  const reportPath =
+    persistedReportPath ?? (existsSync(candidateReportPath) ? candidateReportPath : undefined)
+
+  const patchPath = runDir.resultFilePath('solution.patch')
+  const inferredPromotionTarget =
+    persistedPromotionTarget ??
+    (existsSync(patchPath)
+      ? `patch ${patchPath}`
+      : run.mode === 'repo' && run.workspaceMode === 'worktree' && winnerProposal !== null
+        ? `branch sprawl/${run.id}`
+        : undefined)
+
+  const winnerAgent =
+    winnerProposal !== null
+      ? (workerById.get(winnerProposal.agentId) ?? store.getAgent(winnerProposal.agentId))
+      : null
+
+  const outcome: CompletionSummaryView['outcome'] =
+    run.status === 'completed'
+      ? 'completed'
+      : run.status === 'cancelled'
+        ? 'cancelled'
+        : run.status === 'failed'
+          ? 'failed'
+          : 'paused'
+
+  return {
+    outcome,
+    ...(winnerAgent !== null
+      ? {
+          winnerAgentId: winnerAgent.id,
+          winnerHarness: winnerAgent.harness,
+          winnerProfile: winnerAgent.profileName,
+          winnerHypothesis: winnerAgent.hypothesis,
+        }
+      : {}),
+    ...(winnerProposal !== null
+      ? {
+          winnerProposalId: winnerProposal.id,
+          winnerSummary: winnerProposal.summary,
+          ...(winnerProposal.criticVerdict !== null
+            ? { criticVerdict: winnerProposal.criticVerdict }
+            : {}),
+          ...(winnerProposal.criticFeedback !== null
+            ? { criticFeedback: winnerProposal.criticFeedback }
+            : {}),
+          ...(winnerProposal.verifierScore !== null
+            ? { verifierScore: winnerProposal.verifierScore }
+            : {}),
+          ...(winnerProposal.artifacts.length > 0 ? { artifacts: winnerProposal.artifacts } : {}),
+        }
+      : {}),
+    ...(run.verifyDirection !== null ? { verifierDirection: run.verifyDirection } : {}),
+    ...(persistedDiffStats !== undefined ? { diffStats: persistedDiffStats } : {}),
+    ...(inferredPromotionTarget !== undefined ? { promotionTarget: inferredPromotionTarget } : {}),
+    ...(reportPath !== undefined ? { reportPath } : {}),
+    resumeCommand: `sprawl resume ${run.id}`,
+    ...(stopReason !== undefined ? { message: stopReason } : {}),
+  }
+}
+
 export function buildReadOnlyInspectState(
   store: SprawlStore,
   runDir: RunDirectory,
@@ -303,6 +423,13 @@ export function buildReadOnlyInspectState(
 
   const elapsedMs = Math.max(0, Date.parse(run.updatedAt) - Date.parse(run.createdAt))
   const latestPoint = scoreTrajectory[scoreTrajectory.length - 1]
+  const completion = buildInspectCompletionSummary({
+    store,
+    runDir,
+    run,
+    winnerProposal,
+    workerById,
+  })
 
   return {
     runId: run.id,
@@ -324,6 +451,7 @@ export function buildReadOnlyInspectState(
     deadEnds,
     streamEntries: readAgentStreamEntries(runDir, workers),
     ...(scoreTrajectory.length > 0 ? { scoreTrajectory } : {}),
+    ...(completion !== null ? { completion } : {}),
     readOnly: true,
   }
 }

@@ -559,6 +559,7 @@ if (!hasRisk) {
       [
         'run',
         'Research multi-region edge caching trade-offs',
+        '--no-lead',
         '-n',
         '2',
         '--max-depth',
@@ -746,7 +747,17 @@ console.log(JSON.stringify({ verdict: 'approved', feedback: 'Approved after resu
     let sentQuit = false
 
     const firstResult = await runCli(
-      ['run', 'Pause and resume test', '-n', '1', '--max-depth', '1', '--output', outputDir],
+      [
+        'run',
+        'Pause and resume test',
+        '--no-lead',
+        '-n',
+        '1',
+        '--max-depth',
+        '1',
+        '--output',
+        outputDir,
+      ],
       {
         cwd: workDir,
         homeDir,

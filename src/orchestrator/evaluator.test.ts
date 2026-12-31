@@ -1401,4 +1401,220 @@ describe('ProposalEvaluator', () => {
     expect(objSleepStall.stalls.map((s) => s.agent.id)).toEqual([aObj.id])
     expect(objSleepStall.stalls[0]?.reason).toBe('time_budget_exceeded')
   })
+
+  it('routes non-root child proposals to #findings and wakes a0 under leadFraming while preserving normal gating when a0 is dead or leadFraming is false', async () => {
+    const root = makeTempDir('sprawl-eval-lead-')
+    const detection = await detectWorkspace(root)
+    const wm = createWorkspaceManager({ runId: 'eval-lead-1', detection })
+    await wm.init()
+
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    const { run, channels } = store.createRun({
+      id: 'eval-lead-1',
+      prompt: 'Synthesize cross-domain analysis',
+      mode: 'non-repo',
+      rootPath: root,
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 8,
+      maxConcurrent: 2,
+      config: { leadFraming: true },
+    })
+
+    const wsA0 = await wm.createRootWorkspace('a0')
+    const a0 = store.createAgent({
+      id: 'a0',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Frame and synthesize',
+      angle: 'Lead coordinator',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'sleeping',
+      workspacePath: wsA0.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    const wsA1 = await wm.createChildWorkspace('a0', 'a1')
+    const a1 = store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      parentId: a0.id,
+      depth: 1,
+      hypothesis: 'Track 1 empirical evidence',
+      angle: 'Empirical',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'running',
+      workspacePath: wsA1.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    const wsA2 = await wm.createChildWorkspace('a0', 'a2')
+    const a2 = store.createAgent({
+      id: 'a2',
+      runId: run.id,
+      parentId: a0.id,
+      depth: 1,
+      hypothesis: 'Track 2 adversarial risks',
+      angle: 'Risks',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'running',
+      workspacePath: wsA2.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    let criticInvocations = 0
+    const countingCriticDriver: CliDriver = {
+      kind: 'pi',
+      async checkAvailable() {
+        return { available: true }
+      },
+      async start(): Promise<AgentSessionHandle> {
+        criticInvocations += 1
+        const q = new AsyncEventQueue<AgentTurnEvent>()
+        q.push({
+          type: 'text',
+          text: JSON.stringify({
+            verdict: 'approved',
+            critique: 'Approved synthesis',
+            issues: [],
+          }),
+        })
+        q.push({ type: 'turn_complete' })
+        q.close()
+        return {
+          pid: undefined,
+          sessionId: undefined,
+          async sendTurn() {},
+          events: () => q,
+          async stop() {
+            q.close()
+          },
+        }
+      },
+    }
+
+    const sem = new ConcurrencySemaphore(2)
+    const scheduledWakes: Array<{ agentId: string; reason: string }> = []
+    const router = new MessageRouter({
+      store,
+      runId: run.id,
+      onWakeAgent: (req) => scheduledWakes.push({ agentId: req.agentId, reason: req.reason }),
+    })
+    const wd = new SwarmWatchdog({ store, runId: run.id, startedAtMs: 0 })
+    const events: OrchestratorEvent[] = []
+    const leadConfig: ResolvedRunConfig = { ...CONFIG, leadFraming: true }
+
+    const evaluator = trackEvaluator(
+      new ProposalEvaluator({
+        runId: run.id,
+        store,
+        workspaceManager: wm,
+        drivers: new Map<HarnessKind, CliDriver>([
+          [
+            'agy',
+            makeCriticDriver(
+              'agy',
+              JSON.stringify({ verdict: 'approved', critique: 'OK', issues: [] }),
+            ),
+          ],
+          ['pi', countingCriticDriver],
+        ]),
+        config: leadConfig,
+        semaphore: sem,
+        router,
+        watchdog: wd,
+        signal: new AbortController().signal,
+        autoApproveHumanGate: false,
+        callbacks: {
+          emit: (ev) => events.push(ev),
+          isRunActive: () => true,
+          onScheduleWake: (agentId, reason) => scheduledWakes.push({ agentId, reason }),
+          onRequestQuiescenceCheck: () => {},
+          onImmediateWinner: async () => {},
+        },
+      }),
+    )
+
+    // 1. Child a1 calls propose_solution while a0 is alive (sleeping) -> routed to #findings + wakes a0, NO Human Gate
+    const childProp = store.createProposal({
+      id: 'prop-child-a1',
+      runId: run.id,
+      agentId: a1.id,
+      summary: 'Empirical metrics for slice 1.',
+      artifacts: ['slice1.md'],
+    })
+    evaluator.triggerEvaluation(childProp)
+    await evaluator.waitForAll()
+
+    expect(evaluator.getPendingHumanGate()).toBeNull()
+    expect(criticInvocations).toBe(0)
+    const findingsAfterA1 = store.listChannelMessages(run.id, channels.findings.id)
+    expect(findingsAfterA1).toHaveLength(1)
+    expect(findingsAfterA1[0]?.body).toContain('Branch Deliverable · a1')
+    expect(findingsAfterA1[0]?.body).toContain('Empirical metrics for slice 1.')
+    expect(
+      scheduledWakes.some((w) => w.agentId === 'a0' && w.reason === 'child_proposal_deliverable'),
+    ).toBe(true)
+
+    const a0WakeDigest = router.drainWakeDigest('a0')
+    expect(a0WakeDigest.action).toBe('send_turn')
+    if (a0WakeDigest.action === 'send_turn') {
+      expect(a0WakeDigest.message).toContain('Still-active unreported child track(s): `a2`')
+    }
+
+    // 2. a0 submits premature synthesis while a2 is still running & unreported without noting a2 -> deferred
+    const earlyLeadProp = store.createProposal({
+      id: 'prop-lead-early',
+      runId: run.id,
+      agentId: a0.id,
+      summary: 'Complete answer based only on slice 1.',
+    })
+    evaluator.triggerEvaluation(earlyLeadProp)
+    await evaluator.waitForAll()
+
+    expect(evaluator.getPendingHumanGate()).toBeNull()
+    expect(criticInvocations).toBe(0)
+    const deferredDigest = router.drainWakeDigest('a0')
+    expect(deferredDigest.action).toBe('send_turn')
+    if (deferredDigest.action === 'send_turn') {
+      expect(deferredDigest.message).toContain('deferred')
+      expect(deferredDigest.message).toContain('`a2` (running)')
+    }
+
+    // 3. a0 explicitly notes still-running track a2 -> passes through to Critic & opens Human Gate for a0
+    const notedLeadProp = store.createProposal({
+      id: 'prop-lead-noted',
+      runId: run.id,
+      agentId: a0.id,
+      summary:
+        'Complete synthesis. Note: track a2 is still running and not required for this answer.',
+    })
+    evaluator.triggerEvaluation(notedLeadProp)
+    await evaluator.waitForAll()
+
+    expect(criticInvocations).toBe(1)
+    expect(evaluator.getPendingHumanGate()?.agent.id).toBe('a0')
+    expect(evaluator.getPendingHumanGate()?.proposal.id).toBe('prop-lead-noted')
+
+    // 4. When a0 is failed (dead), a child proposal IS eligible for Critic & Human Gate
+    await evaluator.steerHumanGate('prop-lead-noted', 'Needs revision')
+    store.transitionAgentStatus(a0.id, 'failed')
+
+    const childAfterLeadDead = store.createProposal({
+      id: 'prop-child-after-dead',
+      runId: run.id,
+      agentId: a2.id,
+      summary: 'Fallback proposal from a2 after a0 failed.',
+    })
+    evaluator.triggerEvaluation(childAfterLeadDead)
+    await evaluator.waitForAll()
+
+    expect(evaluator.getPendingHumanGate()?.agent.id).toBe('a2')
+    expect(evaluator.getPendingHumanGate()?.proposal.id).toBe('prop-child-after-dead')
+  })
 })

@@ -2,6 +2,11 @@ import type { CliDriver, HarnessKind } from '@/adapters/driver'
 import { summarizeErrorMessage } from '@/adapters/error-summary'
 import type { ResolvedRunConfig } from '@/config/loader'
 import { collectChannelMessagesByName } from '@/orchestrator/finalizer'
+import {
+  formatChildDeliverableForLeadPrompt,
+  formatLeadSynthesisDeferredPrompt,
+  type ChildTrackStatusSummary,
+} from '@/orchestrator/prompts'
 import type { ProfileHealthTracker } from '@/orchestrator/profile-health'
 import type { MessageRouter } from '@/orchestrator/router'
 import type { ConcurrencySemaphore } from '@/orchestrator/semaphore'
@@ -13,8 +18,11 @@ import {
 import type { SwarmWatchdog } from '@/orchestrator/watchdog'
 import {
   DEFAULT_CHANNEL_NAMES,
+  isLeadCoordinatorAgent,
+  LEAD_COORDINATOR_AGENT_ID,
   TERMINAL_AGENT_STATUSES,
   nowIso,
+  type AgentRecord,
   type Clock,
   type MessageRecord,
   type ProposalRecord,
@@ -692,7 +700,260 @@ export class ProposalEvaluator {
     }
   }
 
+  private isLeadFramingActiveForRun(run: RunRecord): boolean {
+    if (run.verifyCmd !== null) {
+      return false
+    }
+    if (run.config['leadFraming'] === false) {
+      return false
+    }
+    return this.config.leadFraming || run.config['leadFraming'] === true
+  }
+
+  private resolveActiveLeadCoordinator(run: RunRecord): AgentRecord | null {
+    if (!this.isLeadFramingActiveForRun(run)) {
+      return null
+    }
+    const lead = this.store.getAgent(LEAD_COORDINATOR_AGENT_ID)
+    if (
+      lead === null ||
+      lead.runId !== run.id ||
+      !isLeadCoordinatorAgent(lead) ||
+      TERMINAL_AGENT_STATUSES.has(lead.status)
+    ) {
+      return null
+    }
+    return lead
+  }
+
+  private buildLeadChildTrackSummary(
+    run: RunRecord,
+    lead: AgentRecord,
+  ): {
+    readonly trackStatuses: readonly ChildTrackStatusSummary[]
+    readonly activeUnreportedChildren: readonly AgentRecord[]
+  } {
+    const directChildren = this.store.getAgentChildren(lead.id)
+    const findingsMessages = collectChannelMessagesByName(
+      this.store,
+      run.id,
+      DEFAULT_CHANNEL_NAMES.findings,
+    )
+    const proposals = this.store.listProposals(run.id)
+
+    const reportedAgentIds = new Set<string>()
+    for (const msg of findingsMessages) {
+      if (msg.senderAgentId !== null) {
+        reportedAgentIds.add(msg.senderAgentId)
+      }
+      const metaAgentId = msg.metadata?.['agentId']
+      if (typeof metaAgentId === 'string') {
+        reportedAgentIds.add(metaAgentId)
+      }
+    }
+    for (const prop of proposals) {
+      reportedAgentIds.add(prop.agentId)
+    }
+
+    const trackStatuses: ChildTrackStatusSummary[] = []
+    const activeUnreportedChildren: AgentRecord[] = []
+
+    for (const child of directChildren) {
+      const descendants = this.store.getAgentDescendants(child.id)
+      const branchAgents = [child, ...descendants]
+      const reported =
+        TERMINAL_AGENT_STATUSES.has(child.status) ||
+        branchAgents.some((agent) => reportedAgentIds.has(agent.id))
+      const hasExecutingWork = branchAgents.some(
+        (agent) => agent.status === 'running' || agent.status === 'queued',
+      )
+
+      trackStatuses.push({
+        agentId: child.id,
+        status: child.status,
+        reported,
+        hypothesis: child.hypothesis,
+      })
+
+      if (!reported && hasExecutingWork) {
+        activeUnreportedChildren.push(child)
+      }
+    }
+
+    return { trackStatuses, activeUnreportedChildren }
+  }
+
+  private proposalExplicitlyNotesRunningTracks(
+    summary: string,
+    activeUnreportedChildren: readonly AgentRecord[],
+  ): boolean {
+    const normalized = summary.toLowerCase()
+    const explicitRunningPhrase =
+      /\b(?:still[\s-]+(?:running|active|in[\s-]+progress)|in[\s-]+progress|pending\s+track|remaining\s+track|active\s+track|early\s+synthesis|without\s+waiting|unreported\s+track|not\s+yet\s+reported)\b/i
+    if (explicitRunningPhrase.test(normalized)) {
+      return true
+    }
+    for (const child of activeUnreportedChildren) {
+      const escapedId = child.id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+      const idPattern = new RegExp(`\\b${escapedId}\\b`, 'i')
+      if (
+        idPattern.test(summary) &&
+        /\b(?:running|queued|pending|active|in[\s-]+progress|unreported|remaining|still|omit|skip|early)\b/i.test(
+          normalized,
+        )
+      ) {
+        return true
+      }
+    }
+    return false
+  }
+
+  private routeChildProposalToLead(
+    run: RunRecord,
+    proposal: ProposalRecord,
+    proposer: AgentRecord,
+    lead: AgentRecord,
+  ): void {
+    const findingsChannel = this.store.getChannelByName(run.id, DEFAULT_CHANNEL_NAMES.findings)
+    let postedMessage: MessageRecord | null = null
+
+    if (findingsChannel !== null) {
+      const existingFindings = this.store.listChannelMessages(run.id, findingsChannel.id)
+      const alreadyPosted = existingFindings.some(
+        (msg) =>
+          msg.metadata?.['kind'] === 'child_proposal_deliverable' &&
+          msg.metadata?.['proposalId'] === proposal.id,
+      )
+      if (!alreadyPosted) {
+        const deliverableParts = [
+          `[Branch Deliverable · ${proposer.id} · ${proposal.id}]`,
+          `**Hypothesis:** ${proposer.hypothesis}`,
+          '',
+          proposal.summary.trim(),
+        ]
+        if (proposal.artifacts.length > 0) {
+          deliverableParts.push('', `**Artifacts:** ${proposal.artifacts.join(', ')}`)
+        }
+        const deliverableBody = deliverableParts.join('\n')
+
+        this.store.transaction(() => {
+          postedMessage = this.store.postChannelMessage({
+            runId: run.id,
+            channelId: findingsChannel.id,
+            senderAgentId: proposer.id,
+            senderLabel: `${proposer.id} (${proposer.profileName})`,
+            body: deliverableBody,
+            metadata: {
+              kind: 'child_proposal_deliverable',
+              proposalId: proposal.id,
+              agentId: proposer.id,
+              routedToLead: lead.id,
+            },
+            markReadForSender: true,
+          })
+          this.store.appendEvent({
+            runId: run.id,
+            agentId: proposer.id,
+            kind: 'child_proposal_routed_to_lead',
+            payload: {
+              proposalId: proposal.id,
+              agentId: proposer.id,
+              leadAgentId: lead.id,
+              findingsMessageId: postedMessage.id,
+            },
+          })
+        })
+
+        if (postedMessage !== null) {
+          const posted: MessageRecord = postedMessage
+          this.callbacks.emit({
+            type: 'message_posted',
+            runId: run.id,
+            timestamp: nowIso(this.clock),
+            message: posted,
+            channelKind: findingsChannel.kind,
+            channelName: findingsChannel.name,
+          })
+          this.watchdog.recordFindingPosted(proposer.id, deliverableBody)
+          this.router.routeMessagePosted({
+            channel: findingsChannel,
+            message: posted,
+            senderAgentId: proposer.id,
+          })
+        }
+      }
+    } else {
+      this.store.appendEvent({
+        runId: run.id,
+        agentId: proposer.id,
+        kind: 'child_proposal_routed_to_lead',
+        payload: {
+          proposalId: proposal.id,
+          agentId: proposer.id,
+          leadAgentId: lead.id,
+        },
+      })
+    }
+
+    this.watchdog.refreshParentWaitClock(lead.id)
+    const { trackStatuses, activeUnreportedChildren } = this.buildLeadChildTrackSummary(run, lead)
+    const leadPrompt = formatChildDeliverableForLeadPrompt({
+      child: proposer,
+      proposalId: proposal.id,
+      summary: proposal.summary,
+      ...(proposal.artifacts.length > 0 ? { artifacts: proposal.artifacts } : {}),
+      trackStatuses,
+      activeUnreportedIds: activeUnreportedChildren.map((child) => child.id),
+    })
+
+    this.router.enqueueDirectPrompt(lead.id, leadPrompt, {
+      reason: 'child_proposal_deliverable',
+      priority: 16,
+    })
+    this.callbacks.onScheduleWake(lead.id, 'child_proposal_deliverable', 16)
+  }
+
   private async evaluateOpenEndedProposal(run: RunRecord, proposal: ProposalRecord): Promise<void> {
+    const proposer = this.store.getAgent(proposal.agentId)
+    if (proposer !== null) {
+      const activeLead = this.resolveActiveLeadCoordinator(run)
+      if (activeLead !== null) {
+        if (proposer.depth > 0) {
+          this.routeChildProposalToLead(run, proposal, proposer, activeLead)
+          return
+        }
+        if (isLeadCoordinatorAgent(proposer)) {
+          const { activeUnreportedChildren } = this.buildLeadChildTrackSummary(run, proposer)
+          if (
+            activeUnreportedChildren.length > 0 &&
+            !this.proposalExplicitlyNotesRunningTracks(proposal.summary, activeUnreportedChildren)
+          ) {
+            this.store.appendEvent({
+              runId: run.id,
+              agentId: proposer.id,
+              kind: 'lead_synthesis_deferred',
+              payload: {
+                proposalId: proposal.id,
+                leadAgentId: proposer.id,
+                activeChildIds: activeUnreportedChildren.map((child) => child.id),
+              },
+            })
+            this.watchdog.refreshWaitClock(proposer.id)
+            this.router.enqueueDirectPrompt(
+              proposer.id,
+              formatLeadSynthesisDeferredPrompt({
+                proposalId: proposal.id,
+                activeUnreportedChildren,
+              }),
+              { reason: 'lead_synthesis_deferred', priority: 16 },
+            )
+            this.callbacks.onScheduleWake(proposer.id, 'lead_synthesis_deferred', 16)
+            return
+          }
+        }
+      }
+    }
+
     const deprioritized = this.profileHealth?.getUnhealthyProfiles()
     const result = await runAdversarialCritic({
       store: this.store,

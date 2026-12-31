@@ -17,6 +17,7 @@ import {
   canPruneAgent,
   canSteerRun,
   type ExposureState,
+  hasResultTab,
   resolveViewportBreakpoint,
   type SteerDockMode,
   type SteerTarget,
@@ -394,17 +395,20 @@ export class BottomActionRailComponent implements Component {
     const breakpoint = resolveViewportBreakpoint(safeWidth)
     const sep = theme.style(' · ', 'Z6')
 
+    const tabRange = hasResultTab(state) ? '1-5' : '1-4'
+    const narrowPaneRange = hasResultTab(state) ? '0-5' : '0-4'
+
     let left: string
     let right: string
     if (state.readOnly === true) {
       if (breakpoint === 'narrow') {
-        left = ` ${theme.style('0-4', 'Z10', undefined, { bold: true })} ${theme.style('Pane', 'Z8')}${sep}${theme.style('j/k', 'Z10', undefined, { bold: true })} ${theme.style('Sel', 'Z8')}${sep}${theme.style('READ-ONLY', 'Z7')}`
+        left = ` ${theme.style(narrowPaneRange, 'Z10', undefined, { bold: true })} ${theme.style('Pane', 'Z8')}${sep}${theme.style('j/k', 'Z10', undefined, { bold: true })} ${theme.style('Sel', 'Z8')}${sep}${theme.style('READ-ONLY', 'Z7')}`
         right = `${theme.style('q/Esc', 'Z10', undefined, { bold: true })} ${theme.style('Back', 'Z8')} `
       } else if (breakpoint === 'medium') {
-        left = ` ${theme.style('j/k', 'Z10', undefined, { bold: true })} ${theme.style('Select', 'Z8')}${sep}${theme.style('1-4', 'Z10', undefined, { bold: true })} ${theme.style('Tab', 'Z8')}${sep}${theme.style('^⇧F', 'Z10', undefined, { bold: true })} ${theme.style('Search', 'Z8')}${sep}${theme.style('READ-ONLY', 'Z7')}`
+        left = ` ${theme.style('j/k', 'Z10', undefined, { bold: true })} ${theme.style('Select', 'Z8')}${sep}${theme.style(tabRange, 'Z10', undefined, { bold: true })} ${theme.style('Tab', 'Z8')}${sep}${theme.style('^⇧F', 'Z10', undefined, { bold: true })} ${theme.style('Search', 'Z8')}${sep}${theme.style('READ-ONLY', 'Z7')}`
         right = `${theme.style('q/Esc', 'Z10', undefined, { bold: true })} ${theme.style('Back', 'Z8')} `
       } else {
-        left = ` ${theme.style('j/k', 'Z10', undefined, { bold: true })} ${theme.style('Select', 'Z8')}${sep}${theme.style('1-4', 'Z10', undefined, { bold: true })} ${theme.style('Tab', 'Z8')}${sep}${theme.style('^⇧F', 'Z10', undefined, { bold: true })} ${theme.style('Search', 'Z8')}${sep}${theme.style('READ-ONLY INSPECT', 'Z7')}`
+        left = ` ${theme.style('j/k', 'Z10', undefined, { bold: true })} ${theme.style('Select', 'Z8')}${sep}${theme.style(tabRange, 'Z10', undefined, { bold: true })} ${theme.style('Tab', 'Z8')}${sep}${theme.style('^⇧F', 'Z10', undefined, { bold: true })} ${theme.style('Search', 'Z8')}${sep}${theme.style('READ-ONLY INSPECT', 'Z7')}`
         right = `${theme.style('q/Esc', 'Z10', undefined, { bold: true })} ${theme.style('Back to Launcher', 'Z8')} `
       }
       const line = theme.alignLeftRight(left, right, safeWidth, 'Z2')
@@ -420,20 +424,20 @@ export class BottomActionRailComponent implements Component {
       const fullQuitRight = `${theme.style('q', 'Z10', undefined, { bold: true })} ${theme.style('Quit (preserve summary)', 'Z8')} `
 
       if (breakpoint === 'narrow') {
-        const nav = theme.style('0-4', 'Z10', undefined, { bold: true })
+        const nav = theme.style(narrowPaneRange, 'Z10', undefined, { bold: true })
         left = ` ${nav} ${followUpVerb}`
         right = shortQuitRight
       } else if (breakpoint === 'medium') {
         const nav = [
           `${theme.style('j/k', 'Z10', undefined, { bold: true })} ${theme.style('Sel', 'Z8')}`,
-          `${theme.style('1-4', 'Z10', undefined, { bold: true })} ${theme.style('Tab', 'Z8')}`,
+          `${theme.style(tabRange, 'Z10', undefined, { bold: true })} ${theme.style('Tab', 'Z8')}`,
         ].join(sep)
         left = ` ${nav}${sep}${followUpVerb}${sep}${configVerb}`
         right = shortQuitRight
       } else {
         const nav = [
           `${theme.style('j/k', 'Z10', undefined, { bold: true })} ${theme.style('Select', 'Z8')}`,
-          `${theme.style('1-4', 'Z10', undefined, { bold: true })} ${theme.style('Tab', 'Z8')}`,
+          `${theme.style(tabRange, 'Z10', undefined, { bold: true })} ${theme.style('Tab', 'Z8')}`,
           `${theme.style('^⇧F', 'Z10', undefined, { bold: true })} ${theme.style('Search', 'Z8')}`,
         ].join(sep)
         left = ` ${nav}${sep}${followUpVerb}${sep}${configVerb}`
