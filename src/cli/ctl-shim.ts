@@ -65,10 +65,13 @@ export function isCompiledSprawlBinary(options: DetectCompiledBinaryOptions = {}
   const argv1 = options.argv1 ?? process.argv[1]
   const metaUrl = options.importMetaUrl ?? import.meta.url
 
-  if (metaUrl.includes('/$bunfs/') || metaUrl.includes('\\~BUN\\')) {
+  if (metaUrl.includes('/$bunfs/') || metaUrl.includes('/~BUN/') || metaUrl.includes('\\~BUN\\')) {
     return true
   }
-  if (argv1 !== undefined && (argv1.startsWith('/$bunfs/') || argv1.includes('\\~BUN\\'))) {
+  if (
+    argv1 !== undefined &&
+    (argv1.startsWith('/$bunfs/') || argv1.includes('/~BUN/') || argv1.includes('\\~BUN\\'))
+  ) {
     return true
   }
 

@@ -52,6 +52,14 @@ describe('ctl-shim', () => {
 
     expect(
       isCompiledSprawlBinary({
+        execPath: 'C:\\tools\\sprawl.exe',
+        argv1: 'B:/~BUN/root/cli.js',
+        importMetaUrl: 'file:///B:/~BUN/root/cli.js',
+      }),
+    ).toBe(true)
+
+    expect(
+      isCompiledSprawlBinary({
         execPath: fakeBin,
         argv1: undefined,
         importMetaUrl: 'file:///app/src/cli.ts',

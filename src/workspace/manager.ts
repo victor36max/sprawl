@@ -1,5 +1,5 @@
-import { copyFile, mkdir, readdir, realpath, rm, stat, symlink } from 'node:fs/promises'
-import { dirname, join, relative, resolve } from 'node:path'
+import { mkdir, readdir, rm } from 'node:fs/promises'
+import { join, resolve } from 'node:path'
 import {
   captureWorktreeSnapshot,
   DEFAULT_GIT_TIMEOUT_MS,
@@ -8,7 +8,21 @@ import {
   runGit,
   withTempGitIndex,
 } from '@/workspace/git'
-import { isPathWithin, pathExists } from '@/workspace/paths'
+import { areSamePath, canonicalizePath, isPathWithin, pathExists } from '@/workspace/paths'
+import {
+  collectSeedFiles,
+  copyDirectoryContents,
+  copySeedFiles,
+  DEFAULT_MAX_SEED_BYTES,
+  DEFAULT_MAX_SEED_FILES,
+  DEFAULT_WORKSPACE_FS_OPS,
+  formatSkippedEntriesWarning,
+  linkSharedDirectory,
+  removeSharedLinkIfPresent,
+  SHARED_SYMLINK_NAME,
+  type LinkSharedDirectoryOptions,
+  type LinkSharedDirectoryResult,
+} from '@/workspace/sandbox-fs'
 import {
   assertSafeIdentifier,
   buildInternalSnapshotRef,
@@ -24,121 +38,18 @@ import {
   type RunDirectories,
   type WorkspaceDetection,
   type WorkspaceDiffStats,
+  type WorkspaceFsOperations,
   type WorkspaceManagerOptions,
   type WorkspaceOperationOptions,
 } from '@/workspace/types'
 
-export const DEFAULT_MAX_SEED_BYTES = 10 * 1024 * 1024 // 10 MiB
-export const DEFAULT_MAX_SEED_FILES = 500
-export const SHARED_SYMLINK_NAME = '.sprawl-shared'
-
-const SEED_EXCLUDED_NAMES = new Set(['.git', '.sprawl', 'node_modules', SHARED_SYMLINK_NAME])
-
-interface SeedCandidate {
-  readonly sourcePath: string
-  readonly relativePath: string
-  readonly size: number
-}
-
-interface SeedCollection {
-  readonly files: readonly SeedCandidate[]
-  readonly totalBytes: number
-  readonly exceededReason: string | null
-}
-
-async function collectSeedFiles(options: {
-  readonly sourceRoot: string
-  readonly excludedAbsolutePaths: readonly string[]
-  readonly maxBytes: number
-  readonly maxFiles: number
-}): Promise<SeedCollection> {
-  const files: SeedCandidate[] = []
-  let totalBytes = 0
-
-  async function walk(currentDir: string): Promise<string | null> {
-    const entries = await readdir(currentDir, { withFileTypes: true })
-    entries.sort((a, b) => a.name.localeCompare(b.name))
-
-    for (const entry of entries) {
-      if (SEED_EXCLUDED_NAMES.has(entry.name) || entry.name.startsWith('sprawl-output-')) {
-        continue
-      }
-
-      const fullPath = join(currentDir, entry.name)
-      if (options.excludedAbsolutePaths.some((excluded) => isPathWithin(excluded, fullPath))) {
-        continue
-      }
-
-      if (entry.isSymbolicLink()) {
-        // Never follow symlinks when seeding initial sandboxes to avoid escaping sourceRoot or loops.
-        continue
-      }
-
-      if (entry.isDirectory()) {
-        const exceeded = await walk(fullPath)
-        if (exceeded !== null) {
-          return exceeded
-        }
-        continue
-      }
-
-      if (entry.isFile()) {
-        const fileStat = await stat(fullPath)
-        if (files.length + 1 > options.maxFiles) {
-          return `file count exceeds maxSeedFiles (${String(options.maxFiles)})`
-        }
-        if (totalBytes + fileStat.size > options.maxBytes) {
-          return `total size exceeds maxSeedBytes (${String(options.maxBytes)} bytes)`
-        }
-        totalBytes += fileStat.size
-        files.push({
-          sourcePath: fullPath,
-          relativePath: relative(options.sourceRoot, fullPath),
-          size: fileStat.size,
-        })
-      }
-    }
-    return null
-  }
-
-  const exceededReason = await walk(options.sourceRoot)
-  return { files, totalBytes, exceededReason }
-}
-
-async function copySeedFiles(files: readonly SeedCandidate[], targetDir: string): Promise<void> {
-  for (const file of files) {
-    const destination = join(targetDir, file.relativePath)
-    await mkdir(dirname(destination), { recursive: true })
-    await copyFile(file.sourcePath, destination)
-  }
-}
-
-async function copyDirectoryContents(sourceDir: string, destinationDir: string): Promise<void> {
-  const entries = await readdir(sourceDir, { withFileTypes: true })
-  for (const entry of entries) {
-    if (entry.name === SHARED_SYMLINK_NAME) {
-      continue
-    }
-    const srcPath = join(sourceDir, entry.name)
-    const destPath = join(destinationDir, entry.name)
-    if (entry.isSymbolicLink()) {
-      continue
-    }
-    if (entry.isDirectory()) {
-      await mkdir(destPath, { recursive: true })
-      await copyDirectoryContents(srcPath, destPath)
-    } else if (entry.isFile()) {
-      await copyFile(srcPath, destPath)
-    }
-  }
-}
-
-async function linkSharedDirectory(sandboxPath: string, sharedDir: string): Promise<void> {
-  const linkPath = join(sandboxPath, SHARED_SYMLINK_NAME)
-  if (await pathExists(linkPath)) {
-    return
-  }
-  await symlink(sharedDir, linkPath, 'dir')
+export {
+  DEFAULT_MAX_SEED_BYTES,
+  DEFAULT_MAX_SEED_FILES,
+  linkSharedDirectory,
+  SHARED_SYMLINK_NAME,
+  type LinkSharedDirectoryOptions,
+  type LinkSharedDirectoryResult,
 }
 
 export class WorkspaceManager {
@@ -151,6 +62,8 @@ export class WorkspaceManager {
   private readonly seedInitialInputs: boolean
   private readonly gitTimeoutMs: number
   private readonly signal: AbortSignal | undefined
+  private readonly platform: NodeJS.Platform
+  private readonly fsOps: WorkspaceFsOperations
   private readonly workspaces = new Map<string, AgentWorkspace>()
   private readonly warningList: string[]
   private initPromise: Promise<RunDirectories> | null = null
@@ -174,7 +87,29 @@ export class WorkspaceManager {
     this.seedInitialInputs = options.seedInitialInputs ?? true
     this.gitTimeoutMs = options.gitTimeoutMs ?? DEFAULT_GIT_TIMEOUT_MS
     this.signal = options.signal
+    this.platform = options.platform ?? process.platform
+    this.fsOps = {
+      ...DEFAULT_WORKSPACE_FS_OPS,
+      ...options.fsOps,
+    }
     this.warningList = [...options.detection.warnings]
+  }
+
+  private recordWarning(message: string): void {
+    if (!this.warningList.includes(message)) {
+      this.warningList.push(message)
+    }
+  }
+
+  private async linkSharedDirForSandbox(sandboxPath: string): Promise<void> {
+    const result = await linkSharedDirectory(sandboxPath, this.directories.sharedDir, {
+      platform: this.platform,
+      symlinkFn: this.fsOps.symlink,
+      lstatFn: this.fsOps.lstat,
+    })
+    if (result.warning !== null) {
+      this.recordWarning(result.warning)
+    }
   }
 
   private resolveSignal(callSignal?: AbortSignal): AbortSignal | undefined {
@@ -366,23 +301,41 @@ export class WorkspaceManager {
 
     await mkdir(workspacePath, { recursive: true })
     if (this.seedInitialInputs) {
-      const canonicalRunDir = await realpath(this.directories.runDir)
+      const resolvedRunDir = resolve(this.directories.runDir)
+      const canonicalRunDir = await canonicalizePath(resolvedRunDir, this.fsOps.realpath)
+      const excludedAbsolutePaths = areSamePath(resolvedRunDir, canonicalRunDir, this.platform)
+        ? [canonicalRunDir]
+        : [resolvedRunDir, canonicalRunDir]
       const collection = await collectSeedFiles({
         sourceRoot: this.detection.rootPath,
-        excludedAbsolutePaths: [canonicalRunDir],
+        excludedAbsolutePaths,
         maxBytes: this.maxSeedBytes,
         maxFiles: this.maxSeedFiles,
+        platform: this.platform,
+        fsOps: this.fsOps,
       })
+      let totalSkipped = collection.skippedCount
+      const skippedSamples = [...collection.skippedSamples]
       if (collection.exceededReason !== null) {
-        const message = `Skipped seeding initial inputs into sandbox for ${safeAgentId}: ${collection.exceededReason}.`
-        if (!this.warningList.includes(message)) {
-          this.warningList.push(message)
-        }
+        this.recordWarning(
+          `Skipped seeding initial inputs into sandbox for ${safeAgentId}: ${collection.exceededReason}.`,
+        )
       } else {
-        await copySeedFiles(collection.files, workspacePath)
+        const copyResult = await copySeedFiles(collection.files, workspacePath, this.fsOps.copyFile)
+        totalSkipped += copyResult.skippedCount
+        skippedSamples.push(...copyResult.skippedSamples)
+      }
+      if (totalSkipped > 0) {
+        this.recordWarning(
+          formatSkippedEntriesWarning(
+            `seeding sandbox for ${safeAgentId}`,
+            totalSkipped,
+            skippedSamples,
+          ),
+        )
       }
     }
-    await linkSharedDirectory(workspacePath, this.directories.sharedDir)
+    await this.linkSharedDirForSandbox(workspacePath)
 
     const record = this.buildAgentWorkspaceRecord({
       agentId: safeAgentId,
@@ -587,8 +540,17 @@ export class WorkspaceManager {
         const agentSharedDir = join(this.directories.sharedDir, childId)
         await mkdir(childPath, { recursive: true })
         await mkdir(agentSharedDir, { recursive: true })
-        await copyDirectoryContents(parentPath, childPath)
-        await linkSharedDirectory(childPath, this.directories.sharedDir)
+        const copyResult = await copyDirectoryContents(parentPath, childPath, this.fsOps)
+        if (copyResult.skippedCount > 0) {
+          this.recordWarning(
+            formatSkippedEntriesWarning(
+              `cloning sandbox for ${childId}`,
+              copyResult.skippedCount,
+              copyResult.skippedSamples,
+            ),
+          )
+        }
+        await this.linkSharedDirForSandbox(childPath)
 
         const record = this.buildAgentWorkspaceRecord({
           agentId: childId,
@@ -654,7 +616,7 @@ export class WorkspaceManager {
     } else if (this.detection.workspaceMode === 'shared') {
       baseCommit = this.detection.baseCommit
     } else {
-      await linkSharedDirectory(workspacePath, this.directories.sharedDir)
+      await this.linkSharedDirForSandbox(workspacePath)
     }
 
     const record = this.buildAgentWorkspaceRecord({
@@ -778,6 +740,7 @@ export class WorkspaceManager {
     }
 
     if (existedOnDisk) {
+      await removeSharedLinkIfPresent(workspacePath, this.fsOps)
       await rm(workspacePath, { recursive: true, force: true })
     }
     return existedOnDisk || existedInMap
@@ -835,7 +798,10 @@ export class WorkspaceManager {
           discoveredIds.add(entry.name)
         } else if (!preserveSet.has(entry.name)) {
           const strayPath = join(containerDir, entry.name)
-          if (isPathWithin(containerDir, strayPath) && strayPath !== containerDir) {
+          if (
+            isPathWithin(containerDir, strayPath, this.platform) &&
+            !areSamePath(strayPath, containerDir, this.platform)
+          ) {
             strayDirPaths.push(strayPath)
           }
         }
@@ -865,6 +831,8 @@ export class WorkspaceManager {
           allowFailure: true,
           ...signalOpt,
         })
+      } else {
+        await removeSharedLinkIfPresent(strayPath, this.fsOps)
       }
       await rm(strayPath, { recursive: true, force: true })
     }

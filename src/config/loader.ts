@@ -20,6 +20,7 @@ import {
   type VerifyMode,
   type WorkspaceModeOption,
 } from '@/config/schema'
+import { areSamePath } from '@/workspace/paths'
 
 export const CONFIG_RELATIVE_PATH = join('.sprawl', 'config.json')
 
@@ -341,7 +342,7 @@ export function loadRunConfig(options: LoadRunConfigOptions = {}): ResolvedRunCo
 
   const userPath = join(homeDir, CONFIG_RELATIVE_PATH)
   const projectPath = join(cwd, CONFIG_RELATIVE_PATH)
-  const samePath = userPath === projectPath
+  const samePath = areSamePath(userPath, projectPath)
 
   const userConfig = readConfigFile(userPath)
   const projectConfig = samePath ? undefined : readConfigFile(projectPath)

@@ -119,6 +119,37 @@ export interface WorkspaceOperationOptions {
   readonly signal?: AbortSignal
 }
 
+export interface WorkspaceDirentLike {
+  readonly name: string
+  isDirectory(): boolean
+  isFile(): boolean
+  isSymbolicLink(): boolean
+}
+
+export interface WorkspaceStatsLike {
+  readonly size: number
+  isDirectory(): boolean
+  isFile(): boolean
+  isSymbolicLink(): boolean
+}
+
+export interface WorkspaceFsOperations {
+  readonly readdir: (
+    dirPath: string,
+    options: { readonly withFileTypes: true },
+  ) => Promise<readonly WorkspaceDirentLike[]>
+  readonly lstat: (targetPath: string) => Promise<WorkspaceStatsLike>
+  readonly copyFile: (src: string, dest: string) => Promise<void>
+  readonly symlink: (
+    target: string,
+    path: string,
+    type?: 'dir' | 'file' | 'junction' | null,
+  ) => Promise<void>
+  readonly realpath: (targetPath: string) => Promise<string>
+  readonly unlink: (targetPath: string) => Promise<void>
+  readonly rmdir: (targetPath: string) => Promise<void>
+}
+
 export interface WorkspaceManagerOptions {
   readonly runId: string
   readonly detection: WorkspaceDetection
@@ -130,6 +161,8 @@ export interface WorkspaceManagerOptions {
   readonly seedInitialInputs?: boolean
   readonly gitTimeoutMs?: number
   readonly signal?: AbortSignal
+  readonly platform?: NodeJS.Platform
+  readonly fsOps?: Partial<WorkspaceFsOperations>
 }
 
 export interface CleanupRunWorkspacesOptions extends WorkspaceOperationOptions {
