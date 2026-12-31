@@ -833,15 +833,11 @@ export class AgentRunner {
 
         if (event.type === 'turn_complete') {
           const hadErrorForTurn = turnHadError
-          const hadFatalZeroTokenProviderError =
+          const hadZeroTokenError =
             turnHadError &&
             turnTokensOut === 0 &&
-            !turnUsedTools &&
-            turnRawError !== null &&
-            isFatalProviderError(turnRawError)
-          const hadZeroTokenError =
-            (turnHadError && turnTokensOut === 0 && !turnProducedOutput) ||
-            hadFatalZeroTokenProviderError
+            (!turnProducedOutput ||
+              (!turnUsedTools && turnRawError !== null && isFatalProviderError(turnRawError)))
           const rawErrForTurn = turnRawError
           const sanitizedErrForTurn = turnSanitizedError
           turnHadError = false
@@ -864,8 +860,15 @@ export class AgentRunner {
             turnCount: updated.turnCount,
           })
 
+          if (entry.stopRequested || !this.callbacks.isRunActive()) {
+            return
+          }
+
           // Reconcile any out-of-process sprawl-ctl SQLite writes made during the turn.
           await this.reconcileStoreForEntry(entry).catch(() => {})
+          if (entry.stopRequested || !this.callbacks.isRunActive()) {
+            return
+          }
 
           const capHit = await this.callbacks.onCheckRunCaps()
           if (capHit || entry.stopRequested || !this.callbacks.isRunActive()) {
@@ -1034,15 +1037,11 @@ export class AgentRunner {
 
     // Handle exit(0) after a zero-token provider error / HTML error payload without turn_complete
     // through the same fast-fail and profile-health tracking path.
-    const hadFatalZeroTokenProviderError =
+    if (
       turnHadError &&
       turnTokensOut === 0 &&
-      !turnUsedTools &&
-      turnRawError !== null &&
-      isFatalProviderError(turnRawError)
-    if (
-      (turnHadError && turnTokensOut === 0 && !turnProducedOutput) ||
-      hadFatalZeroTokenProviderError
+      (!turnProducedOutput ||
+        (!turnUsedTools && turnRawError !== null && isFatalProviderError(turnRawError)))
     ) {
       const fastFailed = await this.handleZeroTokenProviderError({
         entry,
@@ -1096,6 +1095,9 @@ export class AgentRunner {
   }
 
   private async reconcileStoreForEntry(entry: LiveSessionEntry): Promise<void> {
+    if (entry.stopRequested || !this.callbacks.isRunActive()) {
+      return
+    }
     this.reconcilingEntries.add(entry)
     try {
       await this.callbacks.onReconcileStore()
