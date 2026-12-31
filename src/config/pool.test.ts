@@ -7,7 +7,6 @@ import {
   createPoolDistributor,
   detectAvailableHarnesses,
   resolveHarnessPool,
-  selectCriticProfile,
 } from '@/config/pool'
 import { ConfigError, type HarnessProfile } from '@/config/schema'
 
@@ -148,21 +147,13 @@ describe('resolveHarnessPool', () => {
     ])
   })
 
-  it('rejects unknown profile names, unknown criticProfile, empty pool, and empty PATH auto-detect', () => {
+  it('rejects unknown profile names, empty pool, and empty PATH auto-detect', () => {
     expect(() =>
       resolveHarnessPool({
         profiles: SAMPLE_PROFILES,
         cliPool: ['agy-high', 'missing-profile'],
       }),
     ).toThrow(/Unknown harness profile "missing-profile".*agy-high, pi-default, claude-opus/)
-
-    expect(() =>
-      resolveHarnessPool({
-        profiles: SAMPLE_PROFILES,
-        configDefaultPool: ['agy-high'],
-        criticProfile: 'ghost-critic',
-      }),
-    ).toThrow(/Unknown criticProfile "ghost-critic"/)
 
     expect(() =>
       resolveHarnessPool({
@@ -179,7 +170,7 @@ describe('resolveHarnessPool', () => {
     ).toThrow(/No harness profiles configured/)
   })
 
-  it('rejects Object.prototype property names in --pool, defaultPool, and criticProfile', () => {
+  it('rejects Object.prototype property names in --pool and defaultPool', () => {
     for (const protoName of ['toString', 'constructor', 'valueOf']) {
       expectUnknownProfileError(() =>
         resolveHarnessPool({
@@ -191,13 +182,6 @@ describe('resolveHarnessPool', () => {
         resolveHarnessPool({
           profiles: SAMPLE_PROFILES,
           configDefaultPool: [protoName],
-        }),
-      )
-      expectUnknownProfileError(() =>
-        resolveHarnessPool({
-          profiles: SAMPLE_PROFILES,
-          configDefaultPool: ['agy-high'],
-          criticProfile: protoName,
         }),
       )
     }
@@ -250,14 +234,13 @@ describe('allocateCohortProfiles and distributor', () => {
     const pool = resolveHarnessPool({
       profiles: SAMPLE_PROFILES,
       cliPool: ['agy-high', 'pi-default'],
-      criticProfile: 'claude-opus',
     })
 
     expect(() => allocateCohortProfiles(pool, [{ requestedProfile: 'unknown' }])).toThrow(
       /Unknown requested profile "unknown" in active pool\. Active pool profiles: agy-high, pi-default\./,
     )
 
-    // Configured profile and dedicated criticProfile outside the active pool must be rejected
+    // Configured profile outside the active pool must be rejected
     expect(() => allocateCohortProfiles(pool, [{ requestedProfile: 'claude-opus' }])).toThrow(
       /Unknown requested profile "claude-opus" in active pool\. Active pool profiles: agy-high, pi-default\./,
     )
@@ -273,73 +256,5 @@ describe('allocateCohortProfiles and distributor', () => {
     expect(distributor.allocateCount(2).map((p) => p.name)).toEqual(['agy-high', 'pi-default'])
     expect(distributor.allocateCount(2).map((p) => p.name)).toEqual(['claude-opus', 'agy-high'])
     expect(distributor.allocateCount(2).map((p) => p.name)).toEqual(['pi-default', 'claude-opus'])
-  })
-
-  it('selects configured criticProfile or a diverse non-proposer harness profile', () => {
-    const withCritic = resolveHarnessPool({
-      profiles: SAMPLE_PROFILES,
-      configDefaultPool: ['agy-high', 'pi-default'],
-      criticProfile: 'claude-opus',
-    })
-    expect(selectCriticProfile(withCritic, 'agy-high').name).toBe('claude-opus')
-
-    const withoutCritic = resolveHarnessPool({
-      profiles: SAMPLE_PROFILES,
-      configDefaultPool: ['agy-high', 'pi-default'],
-    })
-    expect(selectCriticProfile(withoutCritic, 'agy-high').name).toBe('pi-default')
-    expect(selectCriticProfile(withoutCritic, 'pi-default').name).toBe('agy-high')
-
-    const singleProfile = resolveHarnessPool({
-      profiles: SAMPLE_PROFILES,
-      configDefaultPool: ['agy-high'],
-    })
-    expect(selectCriticProfile(singleProfile, 'agy-high').name).toBe('agy-high')
-
-    // Prototype property names as proposerProfileName must not match Object.prototype methods
-    expect(selectCriticProfile(withoutCritic, 'toString').name).toBe('agy-high')
-    expect(selectCriticProfile(withoutCritic, 'constructor').name).toBe('agy-high')
-    expect(selectCriticProfile(withoutCritic, 'valueOf').name).toBe('agy-high')
-  })
-
-  it('prefers a different model before falling back to any different name when all active profiles share a harness', () => {
-    const sameHarnessProfiles: Readonly<Record<string, HarnessProfile>> = {
-      'claude-opus-low': {
-        name: 'claude-opus-low',
-        harness: 'claude',
-        model: 'opus',
-        effort: 'low',
-      },
-      'claude-opus-high': {
-        name: 'claude-opus-high',
-        harness: 'claude',
-        model: 'opus',
-        effort: 'high',
-      },
-      'claude-default': { name: 'claude-default', harness: 'claude', effort: 'high' },
-      'claude-sonnet': { name: 'claude-sonnet', harness: 'claude', model: 'sonnet' },
-    }
-
-    const withDifferentExplicitModel = resolveHarnessPool({
-      profiles: sameHarnessProfiles,
-      cliPool: ['claude-opus-low', 'claude-opus-high', 'claude-default', 'claude-sonnet'],
-    })
-    expect(selectCriticProfile(withDifferentExplicitModel, 'claude-opus-low').name).toBe(
-      'claude-sonnet',
-    )
-
-    const withDefaultAndSameModel = resolveHarnessPool({
-      profiles: sameHarnessProfiles,
-      cliPool: ['claude-opus-low', 'claude-opus-high', 'claude-default'],
-    })
-    expect(selectCriticProfile(withDefaultAndSameModel, 'claude-opus-low').name).toBe(
-      'claude-default',
-    )
-
-    const withOnlySameModel = resolveHarnessPool({
-      profiles: sameHarnessProfiles,
-      cliPool: ['claude-opus-low', 'claude-opus-high'],
-    })
-    expect(selectCriticProfile(withOnlySameModel, 'claude-opus-low').name).toBe('claude-opus-high')
   })
 })

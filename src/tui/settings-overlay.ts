@@ -11,7 +11,6 @@ import {
   formatDurationMs,
   type ConfigScope,
   type ThemeMode,
-  type VerifyDirection,
   type WorkspaceModeOption,
 } from '@/config/index'
 import {
@@ -34,13 +33,9 @@ import { type ExposureState, PROSE_MAX_MEASURE } from './types'
 export interface LiveSettingsState {
   readonly workspaceMode: WorkspaceModeOption
   readonly sandbox: boolean
-  readonly verifyCmd?: string
-  readonly verifyDirection?: VerifyDirection
-  readonly targetScore?: number
   readonly maxTimeMs?: number
   readonly maxCost?: number
   readonly activePoolNames: readonly string[]
-  readonly criticProfileName?: string
   readonly defaultSaveScope?: ConfigScope
   readonly theme?: ThemeMode
 }
@@ -457,18 +452,11 @@ export class SettingsOverlayComponent implements Component, Focusable {
     // Compact read-only run summary
     const poolSummary =
       live && live.activePoolNames.length > 0 ? live.activePoolNames.join(', ') : 'default'
-    const verifySummary =
-      state.verifyMode === 'open-ended'
-        ? 'open-ended (Critic + Gate)'
-        : `${state.verifyMode}${live?.verifyCmd ? `: ${live.verifyCmd}` : ''}`
     const fullSummaryLines: string[] = [
       sheetRow(
         `${theme.style('CONFIG', 'Z8')} · ${theme.style(`-n ${String(state.branchFactor)} · depth ${String(state.maxDepth)} · sandbox ${live?.sandbox ? 'on' : 'off'}`, 'Z9')}`,
       ),
-      sheetRow(
-        `${theme.style('POOL', 'Z8')}   · ${theme.style(poolSummary, 'Z9')}${live?.criticProfileName ? theme.style(` · critic=${live.criticProfileName}`, 'Z8') : ''}`,
-      ),
-      sheetRow(`${theme.style('VERIFY', 'Z8')} · ${theme.style(verifySummary, 'Z9')}`),
+      sheetRow(`${theme.style('POOL', 'Z8')}   · ${theme.style(poolSummary, 'Z9')}`),
       sheetRow(theme.style('─'.repeat(innerWidth), 'Z5')),
     ]
     const compactSummaryLines: string[] = [

@@ -36,12 +36,9 @@ function makeTempDir(prefix: string): string {
 function makeConfig(): ResolvedRunConfig {
   return {
     branchFactor: 2,
-    leadFraming: false,
     maxDepth: 2,
     maxAgents: 10,
     maxConcurrent: 4,
-    verifyMode: 'pass-fail',
-    direction: 'max',
     workspaceMode: 'auto',
     theme: 'auto',
     sandbox: false,

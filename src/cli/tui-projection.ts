@@ -4,7 +4,6 @@ import {
   normalizeToolCallStreamPayload,
   normalizeToolResultStreamPayload,
 } from '@/adapters/tool-summary'
-import { formatScoreDelta, resolveRunVerifyMode } from '@/cli/headless-bridge'
 import {
   DEFAULT_CHANNEL_NAMES,
   type AgentRecord,
@@ -22,7 +21,6 @@ import {
   type CompletionSummaryView,
   type ExposureState,
   type RepoDiffStatsView,
-  type ScorePointView,
   type StreamEntryView,
 } from '@/tui/index'
 import { REPORT_FILENAME, WINNER_PATCH_FILENAME } from '@/workspace/index'
@@ -53,65 +51,6 @@ export function formatRelativeAge(isoTimestamp: string, nowMs: number): string {
   }
   const diffHours = Math.floor(diffMin / 60)
   return `${String(diffHours)}h`
-}
-
-export function buildScoreTrajectoryFromStore(
-  run: RunRecord,
-  proposals: readonly ProposalRecord[],
-): ScorePointView[] {
-  if (run.verifyMode !== 'numeric') {
-    return []
-  }
-  const direction = run.verifyDirection ?? 'max'
-  const verified = proposals
-    .filter((proposal) => proposal.verifierExitCode === 0 && proposal.verifierScore !== null)
-    .toSorted((a, b) => a.createdAt.localeCompare(b.createdAt))
-
-  const points: ScorePointView[] = []
-  let bestScore: number | null = null
-  let index = 0
-  for (const proposal of verified) {
-    const score = proposal.verifierScore
-    if (score === null) {
-      continue
-    }
-    const improved =
-      bestScore === null || (direction === 'min' ? score < bestScore : score > bestScore)
-    if (!improved) {
-      continue
-    }
-    const deltaLabel =
-      bestScore === null ? String(score) : formatScoreDelta(score, bestScore, direction)
-    bestScore = score
-    points.push({
-      label: `w${String(index)}`,
-      score,
-      deltaLabel,
-      agentId: proposal.agentId,
-    })
-    index += 1
-  }
-  return points
-}
-
-export function collectBestScoreByAgent(
-  proposals: readonly ProposalRecord[],
-  direction: 'max' | 'min',
-): Map<string, number> {
-  const bestScoreByAgent = new Map<string, number>()
-  for (const proposal of proposals) {
-    if (proposal.verifierExitCode !== 0 || proposal.verifierScore === null) {
-      continue
-    }
-    const existing = bestScoreByAgent.get(proposal.agentId)
-    if (
-      existing === undefined ||
-      (direction === 'min' ? proposal.verifierScore < existing : proposal.verifierScore > existing)
-    ) {
-      bestScoreByAgent.set(proposal.agentId, proposal.verifierScore)
-    }
-  }
-  return bestScoreByAgent
 }
 
 export function projectStoreChannels(params: {
@@ -147,15 +86,9 @@ export function projectStoreChannels(params: {
           ? 'FOLLOW-UP'
           : metaKind === 'proposal_submitted'
             ? 'PROPOSAL'
-            : metaKind === 'critic_rejected'
-              ? 'CRITIC REJECTED'
-              : metaKind === 'critic_approved'
-                ? 'CRITIC APPROVED'
-                : metaKind === 'critic_error'
-                  ? 'CRITIC ERROR'
-                  : channel.kind === 'global'
-                    ? 'GLOBAL'
-                    : channel.name.toUpperCase()
+            : channel.kind === 'global'
+              ? 'GLOBAL'
+              : channel.name.toUpperCase()
     return {
       id: msg.id,
       channelKind: channel.kind,
@@ -563,19 +496,9 @@ function buildInspectCompletionSummary(params: {
       ? {
           winnerProposalId: winnerProposal.id,
           winnerSummary: winnerProposal.summary,
-          ...(winnerProposal.criticVerdict !== null
-            ? { criticVerdict: winnerProposal.criticVerdict }
-            : {}),
-          ...(winnerProposal.criticFeedback !== null
-            ? { criticFeedback: winnerProposal.criticFeedback }
-            : {}),
-          ...(winnerProposal.verifierScore !== null
-            ? { verifierScore: winnerProposal.verifierScore }
-            : {}),
           ...(winnerProposal.artifacts.length > 0 ? { artifacts: winnerProposal.artifacts } : {}),
         }
       : {}),
-    ...(run.verifyDirection !== null ? { verifierDirection: run.verifyDirection } : {}),
     ...(persistedDiffStats !== undefined ? { diffStats: persistedDiffStats } : {}),
     ...(inferredPromotionTarget !== undefined ? { promotionTarget: inferredPromotionTarget } : {}),
     ...(reportPath !== undefined ? { reportPath } : {}),
@@ -591,28 +514,21 @@ export function buildReadOnlyInspectState(
   nowMs: number = Date.now(),
 ): ExposureState {
   const workers = store.listAgents(run.id, { role: 'worker' })
-  const proposals = store.listProposals(run.id)
   const channels = store.getChannelsByRun(run.id)
   const channelNameById = new Map<string, string>(
     channels.map((channel) => [channel.id, channel.name]),
   )
   const workerById = new Map<string, AgentRecord>(workers.map((agent) => [agent.id, agent]))
-  const direction = run.verifyDirection ?? 'max'
-  const scoreTrajectory = buildScoreTrajectoryFromStore(run, proposals)
 
   const winnerProposal =
     run.winnerProposalId !== null ? store.getProposal(run.winnerProposalId) : null
-  const leadingAgentId =
-    winnerProposal?.agentId ?? scoreTrajectory[scoreTrajectory.length - 1]?.agentId ?? null
-
-  const bestScoreByAgent = collectBestScoreByAgent(proposals, direction)
+  const leadingAgentId = winnerProposal?.agentId ?? null
 
   let currentDepth = 0
   const agents: AgentNodeView[] = workers.map((agent) => {
     if (agent.depth > currentDepth) {
       currentDepth = agent.depth
     }
-    const score = bestScoreByAgent.get(agent.id)
     const scopedChannelName =
       agent.scopedChannelId !== null ? channelNameById.get(agent.scopedChannelId) : undefined
     return {
@@ -625,7 +541,6 @@ export function buildReadOnlyInspectState(
       profileName: agent.profileName,
       status: agent.status,
       isLeading: leadingAgentId === agent.id,
-      ...(score !== undefined ? { score, deltaLabel: String(score) } : {}),
       ageLabel: formatRelativeAge(agent.lastActivityAt, nowMs),
       ...(agent.scopedChannelId !== null ? { scopedChannelId: agent.scopedChannelId } : {}),
       ...(scopedChannelName !== undefined ? { scopedChannelName } : {}),
@@ -642,7 +557,6 @@ export function buildReadOnlyInspectState(
   })
 
   const elapsedMs = Math.max(0, Date.parse(run.updatedAt) - Date.parse(run.createdAt))
-  const latestPoint = scoreTrajectory[scoreTrajectory.length - 1]
   const completion = buildInspectCompletionSummary({
     store,
     runDir,
@@ -655,7 +569,6 @@ export function buildReadOnlyInspectState(
     runId: run.id,
     mode: run.mode,
     status: run.status,
-    verifyMode: resolveRunVerifyMode(run),
     branchFactor: run.branchFactor,
     activeSlots: 0,
     maxConcurrent: run.maxConcurrent,
@@ -663,14 +576,12 @@ export function buildReadOnlyInspectState(
     maxAgents: run.maxAgents,
     currentDepth,
     maxDepth: run.maxDepth,
-    ...(latestPoint?.deltaLabel !== undefined ? { stopDelta: latestPoint.deltaLabel } : {}),
     elapsedLabel: formatElapsedLabel(Number.isNaN(elapsedMs) ? 0 : elapsedMs),
     agents,
     channelMessages,
     findings,
     deadEnds,
     streamEntries: readAgentStreamEntries(runDir, workers),
-    ...(scoreTrajectory.length > 0 ? { scoreTrajectory } : {}),
     ...(completion !== null ? { completion } : {}),
     readOnly: true,
   }

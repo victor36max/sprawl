@@ -11,7 +11,6 @@ import {
   type HeadlessFormat,
   type HeadlessRendererOptions,
   type SignalTarget,
-  type VerifyMode,
 } from '@/tui/index'
 import type { PromoteResult } from '@/workspace/index'
 
@@ -40,42 +39,12 @@ export function formatPromotionTarget(promotion: PromoteResult | null): string |
   return `export ${promotion.outputDir}`
 }
 
-export function formatScoreDelta(
-  score: number,
-  previousBest: number | null,
-  _direction: 'max' | 'min',
-): string {
-  if (previousBest === null) {
-    return String(score)
-  }
-  if (previousBest !== 0) {
-    const pct = ((score - previousBest) / Math.abs(previousBest)) * 100
-    const sign = pct >= 0 ? '+' : ''
-    return `${sign}${pct.toFixed(1)}%`
-  }
-  const diff = score - previousBest
-  const sign = diff >= 0 ? '+' : ''
-  return `${sign}${diff.toFixed(2)}`
-}
-
-export function resolveRunVerifyMode(run: {
-  readonly verifyCmd: string | null
-  readonly verifyMode: 'pass-fail' | 'numeric' | null
-}): VerifyMode {
-  if (run.verifyCmd === null) {
-    return 'open-ended'
-  }
-  return run.verifyMode ?? 'pass-fail'
-}
-
 export function mapCliFormatToHeadlessFormat(format: 'json' | 'text' | undefined): HeadlessFormat {
   return format === 'text' ? 'text' : 'ndjson'
 }
 
-function isWinningOutcome(
-  outcome: OrchestratorOutcome,
-): outcome is 'solved' | 'accepted' | 'best_of_sprawl' {
-  return outcome === 'solved' || outcome === 'accepted' || outcome === 'best_of_sprawl'
+function isWinningOutcome(outcome: OrchestratorOutcome): outcome is 'solved' | 'accepted' {
+  return outcome === 'solved' || outcome === 'accepted'
 }
 
 export class HeadlessOrchestratorBridge {
@@ -160,7 +129,6 @@ export class HeadlessOrchestratorBridge {
           maxDepth: event.run.maxDepth,
           maxAgents: event.run.maxAgents,
           maxConcurrent: event.run.maxConcurrent,
-          verifyMode: resolveRunVerifyMode(event.run),
         })
         return
 
@@ -194,54 +162,14 @@ export class HeadlessOrchestratorBridge {
         return
 
       case 'proposal_evaluated': {
-        if (event.mode === 'critic') {
-          const verdict = event.proposal.criticVerdict === 'approved' ? 'approved' : 'rejected'
-          const feedback = event.proposal.criticFeedback ?? event.criticResult?.error ?? undefined
-          this.renderer.emit({
-            event: 'proposal_evaluated',
-            timestamp: event.timestamp,
-            runId: event.runId,
-            proposalId: event.proposal.id,
-            agentId: event.proposal.agentId,
-            verdict,
-            summary: event.proposal.summary,
-            ...(feedback !== undefined ? { feedback } : {}),
-          })
-          return
-        }
-
-        const passed =
-          event.objectiveResult?.passed ??
-          (event.proposal.verifierExitCode !== null && event.proposal.verifierExitCode === 0)
-        const feedback =
-          event.objectiveResult?.proposerFeedback ??
-          (!passed && event.proposal.verifierOutput ? event.proposal.verifierOutput : undefined)
         this.renderer.emit({
           event: 'proposal_evaluated',
           timestamp: event.timestamp,
           runId: event.runId,
           proposalId: event.proposal.id,
           agentId: event.proposal.agentId,
-          verdict: passed ? 'pass' : 'fail',
-          ...(event.proposal.verifierScore !== null ? { score: event.proposal.verifierScore } : {}),
+          verdict: event.verdict,
           summary: event.proposal.summary,
-          ...(feedback !== undefined ? { feedback } : {}),
-        })
-        return
-      }
-
-      case 'score_improved': {
-        const deltaLabel = formatScoreDelta(event.score, event.previousBestScore, event.direction)
-        this.renderer.emit({
-          event: 'score_improved',
-          timestamp: event.timestamp,
-          runId: event.runId,
-          proposalId: event.proposal.id,
-          agentId: event.proposal.agentId,
-          score: event.score,
-          ...(event.previousBestScore !== null ? { previousBest: event.previousBestScore } : {}),
-          deltaLabel,
-          direction: event.direction,
         })
         return
       }
@@ -265,7 +193,6 @@ export class HeadlessOrchestratorBridge {
 
     if (isWinningOutcome(result.outcome)) {
       const promotionTarget = formatPromotionTarget(result.promotion)
-      const winnerScore = result.winnerProposal?.verifierScore ?? undefined
       this.renderer.emit({
         event: 'run_completed',
         timestamp: ts,
@@ -273,7 +200,6 @@ export class HeadlessOrchestratorBridge {
         outcome: result.outcome,
         ...(result.winnerAgent !== null ? { winnerAgentId: result.winnerAgent.id } : {}),
         ...(result.winnerProposal !== null ? { winnerProposalId: result.winnerProposal.id } : {}),
-        ...(winnerScore !== undefined ? { score: winnerScore } : {}),
         ...(promotionTarget !== undefined ? { promotionTarget } : {}),
         ...(result.reportPath !== null ? { reportPath: result.reportPath } : {}),
         durationMs: result.durationMs,

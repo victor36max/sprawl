@@ -1,4 +1,4 @@
-import type { RunMode, VerifyMode } from './types'
+import type { RunMode } from './types'
 
 export type HeadlessFormat = 'ndjson' | 'text'
 
@@ -7,7 +7,6 @@ export type HeadlessExitCode = 0 | 1 | 130
 export type HeadlessOutcome =
   | 'solved'
   | 'accepted'
-  | 'best_of_sprawl'
   | 'error'
   | 'unsolved'
   | 'caps_exhausted'
@@ -27,7 +26,6 @@ export interface RunStartedEvent extends HeadlessEventBase {
   readonly maxDepth: number
   readonly maxAgents: number
   readonly maxConcurrent: number
-  readonly verifyMode: VerifyMode
 }
 
 export interface AgentSpawnedEvent extends HeadlessEventBase {
@@ -55,28 +53,15 @@ export interface ProposalEvaluatedEvent extends HeadlessEventBase {
   readonly event: 'proposal_evaluated'
   readonly proposalId: string
   readonly agentId: string
-  readonly verdict: 'pass' | 'fail' | 'approved' | 'rejected'
-  readonly score?: number
+  readonly verdict: 'accepted'
   readonly summary: string
-  readonly feedback?: string
-}
-
-export interface ScoreImprovedEvent extends HeadlessEventBase {
-  readonly event: 'score_improved'
-  readonly proposalId: string
-  readonly agentId: string
-  readonly score: number
-  readonly previousBest?: number
-  readonly deltaLabel?: string
-  readonly direction: 'max' | 'min'
 }
 
 export interface RunCompletedEvent extends HeadlessEventBase {
   readonly event: 'run_completed'
-  readonly outcome: 'solved' | 'accepted' | 'best_of_sprawl'
+  readonly outcome: 'solved' | 'accepted'
   readonly winnerAgentId?: string
   readonly winnerProposalId?: string
-  readonly score?: number
   readonly promotionTarget?: string
   readonly reportPath?: string
   readonly durationMs?: number
@@ -94,7 +79,6 @@ export type HeadlessEvent =
   | AgentSpawnedEvent
   | MessagePostedEvent
   | ProposalEvaluatedEvent
-  | ScoreImprovedEvent
   | RunCompletedEvent
   | RunFailedEvent
 
@@ -102,7 +86,6 @@ export function resolveHeadlessExitCode(outcome: HeadlessOutcome): HeadlessExitC
   switch (outcome) {
     case 'solved':
     case 'accepted':
-    case 'best_of_sprawl':
       return 0
     case 'interrupted':
       return 130
@@ -129,31 +112,22 @@ export function formatHeadlessEvent(
   const ts = event.timestamp
   switch (event.event) {
     case 'run_started':
-      return `[${ts}] RUN_STARTED run=${event.runId} mode=${event.mode} verify=${event.verifyMode} n=${String(event.branchFactor)} depth=${String(event.maxDepth)} max_agents=${String(event.maxAgents)} max_concurrent=${String(event.maxConcurrent)} prompt="${sanitizeSingleLine(event.prompt)}"\n`
+      return `[${ts}] RUN_STARTED run=${event.runId} mode=${event.mode} n=${String(event.branchFactor)} depth=${String(event.maxDepth)} max_agents=${String(event.maxAgents)} max_concurrent=${String(event.maxConcurrent)} prompt="${sanitizeSingleLine(event.prompt)}"\n`
     case 'agent_spawned': {
       const parent = event.parentId ?? 'root'
       return `[${ts}] AGENT_SPAWNED run=${event.runId} agent=${event.agentId} parent=${parent} depth=${String(event.depth)} harness=${event.harness} hypothesis="${sanitizeSingleLine(event.hypothesis)}"\n`
     }
     case 'message_posted':
       return `[${ts}] MESSAGE_POSTED run=${event.runId} channel=${event.channelName} sender=${event.senderLabel} body="${sanitizeSingleLine(event.body)}"\n`
-    case 'proposal_evaluated': {
-      const scorePart = event.score !== undefined ? ` score=${String(event.score)}` : ''
-      const feedbackPart = event.feedback ? ` feedback="${sanitizeSingleLine(event.feedback)}"` : ''
-      return `[${ts}] PROPOSAL_EVALUATED run=${event.runId} proposal=${event.proposalId} agent=${event.agentId} verdict=${event.verdict}${scorePart} summary="${sanitizeSingleLine(event.summary)}"${feedbackPart}\n`
-    }
-    case 'score_improved': {
-      const prevPart = event.previousBest !== undefined ? ` prev=${String(event.previousBest)}` : ''
-      const deltaPart = event.deltaLabel ? ` delta=${event.deltaLabel}` : ''
-      return `[${ts}] SCORE_IMPROVED run=${event.runId} proposal=${event.proposalId} agent=${event.agentId} score=${String(event.score)}${prevPart}${deltaPart} dir=${event.direction}\n`
-    }
+    case 'proposal_evaluated':
+      return `[${ts}] PROPOSAL_EVALUATED run=${event.runId} proposal=${event.proposalId} agent=${event.agentId} verdict=${event.verdict} summary="${sanitizeSingleLine(event.summary)}"\n`
     case 'run_completed': {
       const winnerPart = event.winnerAgentId ? ` winner=${event.winnerAgentId}` : ''
-      const scorePart = event.score !== undefined ? ` score=${String(event.score)}` : ''
       const promoPart = event.promotionTarget
         ? ` promoted="${sanitizeSingleLine(event.promotionTarget)}"`
         : ''
       const reportPart = event.reportPath ? ` report="${sanitizeSingleLine(event.reportPath)}"` : ''
-      return `[${ts}] RUN_COMPLETED run=${event.runId} outcome=${event.outcome}${winnerPart}${scorePart}${promoPart}${reportPart}\n`
+      return `[${ts}] RUN_COMPLETED run=${event.runId} outcome=${event.outcome}${winnerPart}${promoPart}${reportPart}\n`
     }
     case 'run_failed':
     default:

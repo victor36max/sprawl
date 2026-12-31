@@ -19,14 +19,12 @@ import type {
   ConfigScope,
   HarnessProfile,
   ThemeMode,
-  VerifyDirection,
   WorkspaceModeOption,
 } from '@/config/index'
 import {
   buildConfigFileFromDraft,
   CONFIG_SCOPE_LABELS,
   type LauncherDraftConfig,
-  type LauncherVerifyMode,
   parseNonNegativeIntInput,
   parseOptionalCostInput,
   parseOptionalDurationInput,
@@ -57,7 +55,6 @@ export interface RunConfiguratorCallbacks {
     readonly overrides: CliConfigOverrides
     readonly configFile: ConfigFile
     readonly profiles: Readonly<Record<string, HarnessProfile>>
-    readonly criticProfile?: string
   }) => void
   readonly onSaveDefaults: (
     configFile: ConfigFile,
@@ -78,14 +75,6 @@ function isWorkspaceModeOption(value: string): value is WorkspaceModeOption {
 
 function isThemeMode(value: string): value is ThemeMode {
   return value === 'auto' || value === 'dark' || value === 'light'
-}
-
-function isLauncherVerifyMode(value: string): value is LauncherVerifyMode {
-  return value === 'none' || value === 'pass-fail' || value === 'numeric'
-}
-
-function isVerifyDirection(value: string): value is VerifyDirection {
-  return value === 'max' || value === 'min'
 }
 
 function stripMouseFocus(result: TuiMouseEventResult | undefined): TuiMouseEventResult | undefined {
@@ -277,11 +266,6 @@ export class RunConfiguratorPane implements Component, Focusable {
     }
   }
 
-  private availableCriticValues(): string[] {
-    const names = new Set<string>([...Object.keys(this.draft.profiles), ...this.draft.activePool])
-    return ['auto', ...names]
-  }
-
   private openInlineEditor(
     done: (selectedValue?: string) => void,
     config: {
@@ -350,17 +334,9 @@ export class RunConfiguratorPane implements Component, Focusable {
           }),
       },
       {
-        id: 'leadFraming',
-        label: 'Lead Framing (a0)',
-        description:
-          'Start with a0 root coordinator to frame the problem and fan out 1..maxBranch tailored tracks (--no-lead to skip).',
-        currentValue: this.draft.leadFraming ? 'on' : 'off',
-        values: ['on', 'off'],
-      },
-      {
         id: 'maxDepth',
         label: 'Max depth',
-        description: 'Maximum recursive tree depth (root is 0; standard range 1–5).',
+        description: 'Maximum recursive tree depth (root a0 is 0; standard range 1–5).',
         currentValue: String(this.draft.maxDepth),
         values: ['1', '2', '3', '4', '5'],
       },
@@ -451,17 +427,10 @@ export class RunConfiguratorPane implements Component, Focusable {
             onDone: (result) => {
               this.activeSubmenu = undefined
               const prevSerialized = JSON.stringify(buildConfigFileFromDraft(this.draft))
-              const nextCriticValid =
-                this.draft.criticProfile !== undefined &&
-                Object.hasOwn(result.profiles, this.draft.criticProfile)
-              const { criticProfile: _prevCritic, ...draftWithoutCritic } = this.draft
               this.draft = {
-                ...draftWithoutCritic,
+                ...this.draft,
                 profiles: result.profiles,
                 activePool: result.activePool,
-                ...(nextCriticValid && this.draft.criticProfile !== undefined
-                  ? { criticProfile: this.draft.criticProfile }
-                  : {}),
               }
               const changed =
                 JSON.stringify(buildConfigFileFromDraft(this.draft)) !== prevSerialized
@@ -481,83 +450,6 @@ export class RunConfiguratorPane implements Component, Focusable {
           this.callbacks.onStateChanged?.()
           return poolMenu
         },
-      },
-      {
-        id: 'criticProfile',
-        label: 'Critic profile',
-        description:
-          'Profile used for Adversarial Critic in open-ended mode (auto selects diverse profile).',
-        currentValue: this.draft.criticProfile ?? 'auto',
-        values: this.availableCriticValues(),
-      },
-      {
-        id: 'verifyMode',
-        label: 'Verify mode',
-        description:
-          'none (Critic + Human Gate), pass-fail (exit 0 wins), or numeric (Best-of-Sprawl).',
-        currentValue: this.draft.verifyMode,
-        values: ['none', 'pass-fail', 'numeric'],
-      },
-      {
-        id: 'verifyCmd',
-        label: 'Verify command',
-        description: 'Shell command executed inside candidate workspace on propose_solution.',
-        currentValue:
-          this.draft.verifyCmd.trim().length > 0 ? this.draft.verifyCmd.trim() : '(none)',
-        submenu: (_currentValue, done) =>
-          this.openInlineEditor(done, {
-            title: 'Verifier command (--verify)',
-            subtitle:
-              'Command run in candidate workspace (leave empty for open-ended Critic mode).',
-            initialValue: this.draft.verifyCmd,
-            placeholder: 'e.g. bun test or ./bench.sh',
-            onApply: (raw) => {
-              const nextMode: LauncherVerifyMode =
-                raw.length === 0
-                  ? 'none'
-                  : this.draft.verifyMode === 'none'
-                    ? 'pass-fail'
-                    : this.draft.verifyMode
-              this.draft = {
-                ...this.draft,
-                verifyCmd: raw,
-                verifyMode: nextMode,
-              }
-              this.settingsList.updateValue('verifyMode', nextMode)
-              return raw.length > 0 ? raw : '(none)'
-            },
-          }),
-      },
-      {
-        id: 'direction',
-        label: 'Score direction',
-        description: 'Numeric optimization direction (--direction max | min).',
-        currentValue: this.draft.direction,
-        values: ['max', 'min'],
-      },
-      {
-        id: 'targetScore',
-        label: 'Target score',
-        description: 'Optional numeric score threshold to trigger instant winner cancellation.',
-        currentValue:
-          this.draft.targetScoreRaw.trim().length > 0 ? this.draft.targetScoreRaw.trim() : '(none)',
-        submenu: (_currentValue, done) =>
-          this.openInlineEditor(done, {
-            title: 'Target score (--target-score)',
-            subtitle: 'Optional finite number (requires numeric verify mode + verify command).',
-            initialValue: this.draft.targetScoreRaw,
-            placeholder: 'e.g. 95.5 or empty',
-            validate: (raw) => {
-              if (raw.length === 0) {
-                return undefined
-              }
-              return Number.isFinite(Number(raw)) ? undefined : 'Must be a finite number'
-            },
-            onApply: (raw) => {
-              this.draft = { ...this.draft, targetScoreRaw: raw }
-              return raw.length > 0 ? raw : '(none)'
-            },
-          }),
       },
       {
         id: 'maxTime',
@@ -649,10 +541,6 @@ export class RunConfiguratorPane implements Component, Focusable {
     let changedTheme: ThemeMode | undefined
 
     switch (id) {
-      case 'leadFraming':
-        this.draft = { ...this.draft, leadFraming: newValue === 'on' }
-        changedRunConfig = true
-        break
       case 'maxDepth': {
         const parsed = parseNonNegativeIntInput(newValue)
         if (parsed !== undefined) {
@@ -673,24 +561,6 @@ export class RunConfiguratorPane implements Component, Focusable {
         }
         break
       }
-      case 'criticProfile': {
-        const { criticProfile: _prev, ...rest } = this.draft
-        this.draft = newValue === 'auto' ? rest : { ...rest, criticProfile: newValue }
-        changedRunConfig = true
-        break
-      }
-      case 'verifyMode':
-        if (isLauncherVerifyMode(newValue)) {
-          this.draft = { ...this.draft, verifyMode: newValue }
-          changedRunConfig = true
-        }
-        break
-      case 'direction':
-        if (isVerifyDirection(newValue)) {
-          this.draft = { ...this.draft, direction: newValue }
-          changedRunConfig = true
-        }
-        break
       case 'saveScope':
         this.draft = {
           ...this.draft,
@@ -788,7 +658,6 @@ export class RunConfiguratorPane implements Component, Focusable {
       overrides: validated.overrides,
       configFile: validated.configFile,
       profiles: validated.profiles,
-      ...(validated.criticProfile !== undefined ? { criticProfile: validated.criticProfile } : {}),
     })
     return true
   }
@@ -1029,12 +898,6 @@ export class RunConfiguratorPane implements Component, Focusable {
     this.settingsList.updateValue(
       'harnessPool',
       truncateToWidth(rawPoolSummary, valueBudget, '…', false),
-    )
-    const rawVerifyCmd =
-      this.draft.verifyCmd.trim().length > 0 ? this.draft.verifyCmd.trim() : '(none)'
-    this.settingsList.updateValue(
-      'verifyCmd',
-      truncateToWidth(rawVerifyCmd, valueBudget, '…', false),
     )
 
     for (const row of this.settingsList.render(safeWidth)) {

@@ -2,7 +2,6 @@ import { normalizeTextForSimilarity } from '@/mcp/diversity'
 import { countWakeEligibleUnreadMessages } from '@/orchestrator/router'
 import {
   DEFAULT_LEAD_FRAMING_TURN_BUDGET,
-  DEFAULT_MAX_LEAD_CRITIC_REVISIONS,
   DEFAULT_STALL_IDLE_MS,
   DEFAULT_STALL_TURN_BUDGET,
   type CapKind,
@@ -15,31 +14,9 @@ import {
   LEAD_COORDINATOR_AGENT_ID,
   TERMINAL_AGENT_STATUSES,
   type AgentRecord,
-  type ProposalRecord,
   type RunRecord,
   type SprawlStore,
 } from '@/store/index'
-import { meetsTargetScore } from '@/verify/numeric-score'
-
-/**
- * Returns `true` when `proposal` has already satisfied an objective run's terminal
- * winning condition (`pass-fail` exit 0, or `numeric` score meeting/beating `targetScore`).
- * Leading `numeric` best-of-sprawl proposals whose target has not been reached return `false`
- * so the swarm continues competing and stall detection stays active.
- */
-export function isObjectiveWinningProposal(run: RunRecord, proposal: ProposalRecord): boolean {
-  if (run.verifyCmd === null || proposal.verifierExitCode !== 0) {
-    return false
-  }
-  if (run.verifyMode === 'numeric') {
-    return (
-      proposal.verifierScore !== null &&
-      run.targetScore !== null &&
-      meetsTargetScore(proposal.verifierScore, run.targetScore, run.verifyDirection ?? 'max')
-    )
-  }
-  return true
-}
 
 export interface WatchdogStallDecision {
   readonly agent: AgentRecord
@@ -68,7 +45,6 @@ interface AgentProgressTracker {
   turnsSinceProgress: number
   totalTurns: number
   leadFramingNudgesSent: number
-  consecutiveCriticRevisions: number
   lastProgressMs: number
   lastActivityMs: number
   lastSleepingActivityMs: number | null
@@ -107,7 +83,6 @@ export class SwarmWatchdog {
   private readonly defaultIdleMs: number
   private readonly idleMsByDepth: Readonly<Record<number, number>>
   private readonly maxAutoExpansionsPerAgent: number
-  private readonly maxLeadCriticRevisions: number
   private maxTimeMs: number | undefined
   private maxCostUsd: number | undefined
   private readonly startedAtMs: number
@@ -134,10 +109,6 @@ export class SwarmWatchdog {
     this.defaultIdleMs = Math.max(1, options.config?.defaultIdleMs ?? DEFAULT_STALL_IDLE_MS)
     this.idleMsByDepth = options.config?.idleMsByDepth ?? {}
     this.maxAutoExpansionsPerAgent = Math.max(0, options.config?.maxAutoExpansionsPerAgent ?? 1)
-    this.maxLeadCriticRevisions = Math.max(
-      0,
-      Math.floor(options.config?.maxLeadCriticRevisions ?? DEFAULT_MAX_LEAD_CRITIC_REVISIONS),
-    )
     this.maxTimeMs = options.maxTimeMs
     this.maxCostUsd = options.maxCostUsd
     this.startedAtMs = options.startedAtMs
@@ -177,6 +148,10 @@ export class SwarmWatchdog {
 
   isUnexpandedLeadCoordinator(agent: AgentRecord): boolean {
     if (this.leadFramingDisabledAgents.has(agent.id)) {
+      return false
+    }
+    const run = this.store.getRun(this.runId)
+    if (run !== null && (run.maxDepth < 1 || run.maxAgents < 2)) {
       return false
     }
     return isLeadCoordinatorAgent(agent) && this.store.getAgentChildren(agent.id).length === 0
@@ -229,7 +204,6 @@ export class SwarmWatchdog {
         turnsSinceProgress: 0,
         totalTurns: 0,
         leadFramingNudgesSent: 0,
-        consecutiveCriticRevisions: 0,
         lastProgressMs: now,
         lastActivityMs: now,
         lastSleepingActivityMs: null,
@@ -305,7 +279,7 @@ export class SwarmWatchdog {
         run,
         agent,
         'turn_budget_exceeded',
-        `Completed ${String(tracker.turnsSinceProgress)} turns at depth ${String(agent.depth)} (budget ${String(budget)}) without score improvement or novel #findings.`,
+        `Completed ${String(tracker.turnsSinceProgress)} turns at depth ${String(agent.depth)} (budget ${String(budget)}) without novel #findings or resolution.`,
       )
     }
 
@@ -420,13 +394,12 @@ export class SwarmWatchdog {
   }
 
   /**
-   * Records concrete progress (score improvement, novel finding, child spawn, or human steering).
+   * Records concrete progress (novel finding, child spawn, or human steering).
    */
   recordProgress(agentId: string): void {
     const now = this.nowMs()
     const tracker = this.getOrCreateTracker(agentId)
     tracker.turnsSinceProgress = 0
-    tracker.consecutiveCriticRevisions = 0
     tracker.lastProgressMs = now
     tracker.lastActivityMs = now
     tracker.lastSleepingActivityMs = null
@@ -436,38 +409,11 @@ export class SwarmWatchdog {
   /**
    * Records active parent/lead coordination progress (receiving novel child `#findings` or
    * routed deliverables, pruning/completing/failing child tracks, or all-children completion),
-   * resetting `turnsSinceProgress` and `consecutiveCriticRevisions` so multi-cohort
-   * coordinators are not prematurely killed on turn-budget exhaustion.
+   * resetting `turnsSinceProgress` so multi-cohort coordinators are not prematurely killed on
+   * turn-budget exhaustion.
    */
   recordCoordinatorProgress(agentId: string): void {
     this.recordProgress(agentId)
-  }
-
-  /**
-   * Handles a Critic rejection feedback cycle for `agentId`.
-   * - For root lead coordinator `a0`, resets `turnsSinceProgress` up to `maxLeadCriticRevisions`
-   *   consecutive rejections without intervening child spawns/completions or novel `#findings`,
-   *   giving `a0` room to revise while preserving a hard safety ceiling against infinite loops.
-   * - For non-lead workers (or once the consecutive revision ceiling is exhausted), refreshes
-   *   the wait clock only while preserving `turnsSinceProgress`.
-   */
-  recordCriticRevisionCycle(agentId: string): boolean {
-    const agent = this.store.getAgent(agentId)
-    if (agent !== null && isLeadCoordinatorAgent(agent)) {
-      const tracker = this.getOrCreateTracker(agentId)
-      if (tracker.consecutiveCriticRevisions < this.maxLeadCriticRevisions) {
-        const now = this.nowMs()
-        tracker.consecutiveCriticRevisions += 1
-        tracker.turnsSinceProgress = 0
-        tracker.lastProgressMs = now
-        tracker.lastActivityMs = now
-        tracker.lastSleepingActivityMs = null
-        tracker.stallReported = false
-        return true
-      }
-    }
-    this.refreshWaitClock(agentId)
-    return false
   }
 
   recordAutoExpansion(agentId: string): void {
@@ -651,7 +597,7 @@ export class SwarmWatchdog {
             run,
             agent,
             'time_budget_exceeded',
-            `Worker "${agent.id}" sat sleeping for ${String(idleForMs)}ms (>= depth-${String(agent.depth)} idle budget ${String(idleBudget)}ms) without score improvement, novel #findings, or an open proposal.`,
+            `Worker "${agent.id}" sat sleeping for ${String(idleForMs)}ms (>= depth-${String(agent.depth)} idle budget ${String(idleBudget)}ms) without novel #findings or an open proposal.`,
           ),
         )
       }
@@ -801,18 +747,16 @@ export class SwarmWatchdog {
       }
     }
 
-    if (run.config['leadFraming'] !== false) {
-      const lead = this.store.getAgent(LEAD_COORDINATOR_AGENT_ID)
-      if (
-        lead !== null &&
-        lead.id !== agent.id &&
-        lead.id !== agent.parentId &&
-        lead.runId === run.id &&
-        isLeadCoordinatorAgent(lead) &&
-        this.isCoordinatorActive(run, lead, deliveryState.excludedProposalIds, allowUnreadWake, now)
-      ) {
-        return true
-      }
+    const lead = this.store.getAgent(LEAD_COORDINATOR_AGENT_ID)
+    if (
+      lead !== null &&
+      lead.id !== agent.id &&
+      lead.id !== agent.parentId &&
+      lead.runId === run.id &&
+      isLeadCoordinatorAgent(lead) &&
+      this.isCoordinatorActive(run, lead, deliveryState.excludedProposalIds, allowUnreadWake, now)
+    ) {
+      return true
     }
 
     return false
@@ -831,44 +775,24 @@ export class SwarmWatchdog {
   }
 
   private hasOpenProposal(
-    run: RunRecord,
+    _run: RunRecord,
     agentId: string,
     excludedProposalIds?: ReadonlySet<string>,
   ): boolean {
     const proposals = this.store.listProposals(this.runId, { agentId })
     const resolvedExcludedIds =
-      excludedProposalIds ??
-      (run.verifyCmd === null ? this.collectDeliveryState().excludedProposalIds : undefined)
+      excludedProposalIds ?? this.collectDeliveryState().excludedProposalIds
     return proposals.some((proposal) => {
       if (this.ignoredProposalIds.has(proposal.id)) {
         return false
       }
-      if (resolvedExcludedIds?.has(proposal.id)) {
+      if (resolvedExcludedIds.has(proposal.id)) {
         return false
       }
-      if (run.verifyCmd !== null) {
-        // Pending verifier evaluation (verifierExitCode === null) or terminal-winning
-        // objective proposal. Competing numeric best-of-sprawl leaders stay eligible for
-        // watchdog stall detection until targetScore is met or caps/exhaustion finalize.
-        return proposal.verifierExitCode === null || isObjectiveWinningProposal(run, proposal)
-      }
-      // Open-ended mode: pending Critic (only while unstarted or critic agent is still
-      // non-terminal) or approved proposal awaiting/accepted at the Human Gate.
-      if (proposal.criticVerdict === null) {
-        return true
-      }
-      if (proposal.criticVerdict === 'pending') {
-        if (proposal.criticAgentId === null) {
-          return true
-        }
-        const criticAgent = this.store.getAgent(proposal.criticAgentId)
-        return criticAgent !== null && !TERMINAL_AGENT_STATUSES.has(criticAgent.status)
-      }
       return (
-        proposal.criticVerdict === 'approved' &&
-        (proposal.humanDecision === null ||
-          proposal.humanDecision === 'pending' ||
-          proposal.humanDecision === 'accepted')
+        proposal.humanDecision === null ||
+        proposal.humanDecision === 'pending' ||
+        proposal.humanDecision === 'accepted'
       )
     })
   }

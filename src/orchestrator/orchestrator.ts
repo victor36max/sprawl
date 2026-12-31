@@ -18,9 +18,7 @@ import {
   pruneBranchManually,
   recordCapReached,
   recordWatchdogStallDetected,
-  resolveBestVerifiedProposal,
   resolveCapOrExhaustionOutcome,
-  resolveCurrentBestProposalForAccept,
   steerRun,
   terminatePrunedAgentSubtree,
 } from '@/orchestrator/controls'
@@ -42,7 +40,6 @@ import {
   resolveDriverMap,
   type CapKind,
   type FollowUpOptions,
-  type HumanGateState,
   type OrchestratorEvent,
   type OrchestratorEventListener,
   type OrchestratorOutcome,
@@ -103,10 +100,7 @@ export class SwarmOrchestrator {
   private readonly activeTasks = new Set<Promise<void>>()
   private readonly activeExpansions = new Set<Promise<void>>()
   private readonly expandingAgentIds = new Set<string>()
-  private readonly pendingSpawnSourceByParent = new Map<
-    string,
-    'manual' | 'watchdog' | 'human_gate'
-  >()
+  private readonly pendingSpawnSourceByParent = new Map<string, 'manual' | 'watchdog'>()
   private readonly handledEventIds = new Set<number>()
   private readonly notifiedAllChildrenDoneParents = new Set<string>()
   private lastProcessedEventId = 0
@@ -155,10 +149,6 @@ export class SwarmOrchestrator {
     return this.mcpServer?.isListening ? this.mcpServer.baseUrl : null
   }
 
-  getPendingHumanGate(): HumanGateState | null {
-    return this.evaluator?.getPendingHumanGate() ?? null
-  }
-
   getSnapshot(): OrchestratorSnapshot {
     return buildOrchestratorSnapshot({
       runId: this.requireActiveRunId(),
@@ -166,7 +156,6 @@ export class SwarmOrchestrator {
       semaphore: this.semaphore,
       startedAtMs: this.startedAtMs,
       nowMs: this.nowMs,
-      pendingHumanGate: this.getPendingHumanGate(),
       mcpBaseUrl: this.getMcpBaseUrl(),
     })
   }
@@ -229,7 +218,7 @@ export class SwarmOrchestrator {
   expandAgent(
     agentId: string,
     customChildren?: readonly SpawnChildSpec[],
-    source: 'manual' | 'watchdog' | 'human_gate' = 'manual',
+    source: 'manual' | 'watchdog' = 'manual',
   ): Promise<SpawnChildrenToolResult> {
     const runId = this.requireActiveRunId()
     const addedExpanding = !this.expandingAgentIds.has(agentId)
@@ -277,45 +266,6 @@ export class SwarmOrchestrator {
     })
   }
 
-  async acceptHumanGate(
-    proposalId: string,
-    options: { readonly strategy?: RepoPromotionStrategy; readonly outputDir?: string } = {},
-  ): Promise<void> {
-    this.requireActiveRunId()
-    await this.evaluator.acceptHumanGate(proposalId, options)
-  }
-
-  async steerHumanGate(proposalId: string, feedback: string): Promise<void> {
-    this.requireActiveRunId()
-    await this.evaluator.steerHumanGate(proposalId, feedback)
-  }
-
-  async expandHumanGate(
-    proposalId: string,
-    customChildren?: readonly SpawnChildSpec[],
-  ): Promise<SpawnChildrenToolResult> {
-    this.requireActiveRunId()
-    return this.evaluator.expandHumanGate(proposalId, (targetAgentId) =>
-      this.expandAgent(targetAgentId, customChildren, 'human_gate'),
-    )
-  }
-
-  async acceptCurrentBest(
-    options: { readonly strategy?: RepoPromotionStrategy; readonly outputDir?: string } = {},
-  ): Promise<void> {
-    const { proposal, stopReason } = resolveCurrentBestProposalForAccept(
-      this.store,
-      this.requireActiveRunId(),
-    )
-    await this.triggerImmediateResolution({
-      proposalId: proposal.id,
-      outcome: 'accepted',
-      stopReason,
-      ...(options.strategy !== undefined ? { promotionStrategy: options.strategy } : {}),
-      ...(options.outputDir !== undefined ? { outputDir: options.outputDir } : {}),
-    })
-  }
-
   updateGuardrails(patch: RuntimeGuardrailPatch): RunRecord {
     const updated = applyRuntimeGuardrails({
       runId: this.requireActiveRunId(),
@@ -346,19 +296,6 @@ export class SwarmOrchestrator {
     if (this.finished || this.runId === null) {
       return
     }
-    const run = this.store.getRun(this.runId)
-    if (this.options.promoteBestOnCancel && run !== null && run.verifyMode === 'numeric') {
-      const best = resolveBestVerifiedProposal(this.store, run)
-      if (best !== null) {
-        await this.triggerImmediateResolution({
-          proposalId: best.id,
-          outcome: 'best_of_sprawl',
-          stopReason: `${reason} — promoting current best proposal ${best.id}`,
-        })
-        return
-      }
-    }
-
     this.haltRunExecution({ outcome: 'cancelled', stopReason: reason, runStatus: 'cancelled' })
   }
 
@@ -456,10 +393,6 @@ export class SwarmOrchestrator {
         router: this.router,
         evaluator: this.evaluator,
         profileHealth: this.profileHealth,
-        autoApproveHumanGate: this.options.autoApproveHumanGate ?? this.config.headless,
-        ...(this.options.rootHypotheses !== undefined
-          ? { rootHypotheses: this.options.rootHypotheses }
-          : {}),
         ...(this.clock !== undefined ? { clock: this.clock } : {}),
         emit: (event) => this.emit(event),
         scheduleLaunch: (agentId, resumed) =>
@@ -954,7 +887,7 @@ export class SwarmOrchestrator {
 
   private async triggerImmediateResolution(params: {
     readonly proposalId: string
-    readonly outcome: 'solved' | 'accepted' | 'best_of_sprawl'
+    readonly outcome: 'solved' | 'accepted'
     readonly stopReason: string
     readonly promotionStrategy?: RepoPromotionStrategy
     readonly outputDir?: string
@@ -999,14 +932,6 @@ export class SwarmOrchestrator {
       return
     }
     const decision = resolveCapOrExhaustionOutcome(this.store, run, reason)
-    if (decision.kind === 'best_of_sprawl') {
-      await this.triggerImmediateResolution({
-        proposalId: decision.proposalId,
-        outcome: 'best_of_sprawl',
-        stopReason: decision.stopReason,
-      })
-      return
-    }
     this.haltRunExecution({ outcome: decision.outcome, stopReason: reason, runStatus: 'failed' })
   }
 

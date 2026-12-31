@@ -153,9 +153,7 @@ export class ResultInspectorView implements Component {
       ? `${completion.winnerAgentId}${completion.winnerHarness ? ` [${completion.winnerHarness}]` : ''}`
       : state.status.toUpperCase()
     const bannerLeft = ` ${theme.style(outcomeBadge, 'Z10', undefined, { bold: true })} ${theme.style('·', 'Z6')} ${theme.style(winnerLabel, 'Z10', undefined, { bold: true })}`
-    const bannerRight = state.stopDelta
-      ? `${theme.style(state.stopDelta, showBreakthroughAccent ? 'FILTRATION' : 'Z10', undefined, { bold: true })} ${theme.style(state.elapsedLabel, 'Z8')} `
-      : `${theme.style(state.elapsedLabel, 'Z8')} `
+    const bannerRight = `${theme.style(state.elapsedLabel, 'Z8')} `
     lines.push(theme.alignLeftRight(bannerLeft, bannerRight, safeWidth, 'Z2'))
     lines.push(theme.paintLine('', safeWidth, 'Z3'))
 
@@ -231,75 +229,7 @@ export class ResultInspectorView implements Component {
       }),
     )
 
-    // 2. Critic Verdict & Verification Summary Sheet
-    const hasVerificationInfo =
-      completion?.criticVerdict !== undefined ||
-      (completion?.criticFeedback !== undefined && completion.criticFeedback.trim().length > 0) ||
-      completion?.verifierScore !== undefined
-    if (hasVerificationInfo && completion) {
-      const verifyContent: string[] = []
-      if (completion.verifierScore !== undefined) {
-        const dirSuffix = completion.verifierDirection ? ` (${completion.verifierDirection})` : ''
-        verifyContent.push(
-          `${theme.style('VERIFIER SCORE:', 'Z8')} ${theme.style(`${String(completion.verifierScore)}${dirSuffix}`, showBreakthroughAccent ? 'FILTRATION' : 'Z10', undefined, { bold: true })}`,
-        )
-      }
-      if (completion.criticFeedback && completion.criticFeedback.trim().length > 0) {
-        if (verifyContent.length > 0) {
-          verifyContent.push('')
-        }
-        for (const wrapped of wrapTextWithAnsi(
-          theme.style(completion.criticFeedback.trim(), 'Z9'),
-          proseWidth,
-        )) {
-          verifyContent.push(wrapped)
-        }
-      }
-      if (verifyContent.length === 0) {
-        verifyContent.push(
-          theme.style(isCompleted ? 'Verified and accepted.' : 'Verification recorded.', 'Z9'),
-        )
-      }
-
-      const verdictRight =
-        completion.criticVerdict === 'approved'
-          ? theme.style(
-              'CRITIC APPROVED',
-              showBreakthroughAccent ? 'FILTRATION' : 'Z10',
-              undefined,
-              {
-                bold: true,
-              },
-            )
-          : completion.criticVerdict === 'rejected'
-            ? theme.style('CRITIC REJECTED ╳╳', 'Z7', undefined, { bold: true })
-            : completion.criticVerdict === 'pending'
-              ? theme.style('CRITIC PENDING', 'Z8')
-              : isCompleted
-                ? theme.style(
-                    'VERIFIED',
-                    showBreakthroughAccent ? 'FILTRATION' : 'Z10',
-                    undefined,
-                    {
-                      bold: true,
-                    },
-                  )
-                : theme.style('SCORE RECORDED', 'Z8')
-
-      lines.push(
-        ...renderResultSheet({
-          theme,
-          width: safeWidth,
-          surfaceBg: 'Z4',
-          highlighted: false,
-          headerLeft: theme.style('VERIFICATION & CRITIC', 'Z8'),
-          headerRight: verdictRight,
-          contentLines: verifyContent,
-        }),
-      )
-    }
-
-    // 3. Promotion, Diff Stats, Report & Artifacts Sheet
+    // 2. Promotion, Diff Stats, Report & Artifacts Sheet
     const hasPromotionMeta =
       completion !== undefined &&
       completion !== null &&

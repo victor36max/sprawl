@@ -1,19 +1,16 @@
 import { isRecord } from '@/adapters/driver'
-import type { HarnessProfile } from '@/config/schema'
 import { validateSpawnDiversity } from '@/mcp/diversity'
 import type { SpawnChildSpec } from '@/mcp/types'
 import {
   isLeadCoordinatorAgent,
   LEAD_COORDINATOR_AGENT_ID,
-  TERMINAL_AGENT_STATUSES,
   type AgentRecord,
   type ChannelRecord,
   type MessageRecord,
   type ProposalRecord,
   type RunRecord,
 } from '@/store/types'
-import type { RootHypothesisSpec, StallReason } from '@/orchestrator/types'
-import { truncateText, type CriticEvaluationResult } from '@/verify/types'
+import type { StallReason } from '@/orchestrator/types'
 
 interface DiverseLensTemplate {
   readonly hypothesis: string
@@ -24,7 +21,23 @@ export type RootHypothesisDomain = 'engineering' | 'research'
 
 export interface RootCohortContext {
   readonly mode?: RunRecord['mode']
-  readonly verifyCmd?: string | null
+}
+
+function truncatePreview(text: string, maxChars: number): string {
+  if (maxChars <= 0) {
+    return ''
+  }
+  if (text.length <= maxChars) {
+    return text
+  }
+  const marker = '\n...[truncated]...\n'
+  if (maxChars <= marker.length + 4) {
+    return text.slice(text.length - maxChars)
+  }
+  const available = maxChars - marker.length
+  const headLen = Math.floor(available * 0.4)
+  const tailLen = available - headLen
+  return `${text.slice(0, headLen)}${marker}${text.slice(text.length - tailLen)}`
 }
 
 const ENGINEERING_PROMPT_PATTERNS: readonly RegExp[] = [
@@ -45,60 +58,6 @@ const RESEARCH_PROMPT_PATTERNS: readonly RegExp[] = [
   /\b(?:analysis|analyze|evaluate|compare|comparison|survey|literature|report|briefing|memo|essay|whitepaper)\b/i,
   /\b(?:audience|growth|content\s+strategy|editorial|narrative|brand|trend|trends|adoption|sentiment)\b/i,
   /\b(?:scientific|historical|social|demographic|clinical|legal|ethical|governance|stakeholder|tail\s+risk)\b/i,
-]
-
-const ENGINEERING_ROOT_LENS_TEMPLATES: readonly DiverseLensTemplate[] = [
-  {
-    hypothesis: 'Direct root-cause diagnosis and targeted minimal implementation',
-    angle: 'First-principles debugging and surgical minimal diff',
-  },
-  {
-    hypothesis: 'Structural redesign using cleaner abstractions and invariants',
-    angle: 'Architectural refactoring for correctness and maintainability',
-  },
-  {
-    hypothesis: 'Algorithmic efficiency and data-flow bottleneck elimination',
-    angle: 'Profiling-driven performance and complexity optimization',
-  },
-  {
-    hypothesis: 'Edge-case hardening and adversarial verification first',
-    angle: 'Failure-mode analysis, boundary conditions, and invariant testing',
-  },
-  {
-    hypothesis: 'Alternative decomposition decoupling state and side effects',
-    angle: 'Functional isolation and deterministic state-machine modeling',
-  },
-  {
-    hypothesis: 'Incremental prototyping with fast empirical validation loops',
-    angle: 'Experimental benchmark-first exploration and rapid falsification',
-  },
-]
-
-const RESEARCH_ROOT_LENS_TEMPLATES: readonly DiverseLensTemplate[] = [
-  {
-    hypothesis: 'Primary-source empirical evidence and quantitative baseline synthesis',
-    angle: 'Data-first verification grounded in verifiable measurements and primary records',
-  },
-  {
-    hypothesis: 'Structural systems dynamics, incentives, and feedback-loop modeling',
-    angle: 'Second-order causal mechanisms, constraints, and equilibrium shifts',
-  },
-  {
-    hypothesis: 'Contrarian adversarial stress-test, blind spots, and tail-risk scenarios',
-    angle: 'Pre-mortem falsification, steel-manned counter-theses, and downside hazards',
-  },
-  {
-    hypothesis: 'Cross-domain historical analogies and comparative pattern transfer',
-    angle: 'Precedent benchmarking across adjacent markets, eras, and institutions',
-  },
-  {
-    hypothesis: 'Stakeholder game theory, governance, and execution feasibility audit',
-    angle: 'Decision-maker constraints, adoption friction, and operational sequencing',
-  },
-  {
-    hypothesis: 'Scenario-tree forecasting with leading indicators and falsifiable milestones',
-    angle: 'Probabilistic branching, trigger thresholds, and decision-relevant signposts',
-  },
 ]
 
 const ENGINEERING_SUBPROBLEM_LENS_TEMPLATES: readonly DiverseLensTemplate[] = [
@@ -167,22 +126,13 @@ function countPatternMatches(text: string, patterns: readonly RegExp[]): number 
 }
 
 /**
- * Classifies whether a run's depth-0 root hypotheses should use software-engineering
- * lenses or domain-neutral research/analysis lenses based on verifier presence,
- * workspace mode, and prompt signals.
+ * Classifies whether fallback sub-hypotheses should use software-engineering
+ * lenses or domain-neutral research/analysis lenses based on workspace mode and prompt signals.
  */
 export function detectRootHypothesisDomain(
   prompt: string,
   context?: RootCohortContext,
 ): RootHypothesisDomain {
-  if (
-    context?.verifyCmd !== undefined &&
-    context.verifyCmd !== null &&
-    context.verifyCmd.trim().length > 0
-  ) {
-    return 'engineering'
-  }
-
   const engScore = countPatternMatches(prompt, ENGINEERING_PROMPT_PATTERNS)
   const researchScore = countPatternMatches(prompt, RESEARCH_PROMPT_PATTERNS)
 
@@ -200,95 +150,11 @@ export function detectRootHypothesisDomain(
   return 'research'
 }
 
-function shortPromptSummary(prompt: string, maxChars = 120): string {
-  const collapsed = prompt.replace(/\s+/g, ' ').trim()
-  if (collapsed.length <= maxChars) {
-    return collapsed
-  }
-  return `${collapsed.slice(0, maxChars - 3)}...`
-}
-
-/**
- * Generates `branchFactor` distinct initial root hypotheses/angles distributed across the harness pool,
- * tailored to the detected problem domain (software engineering vs open-ended research/analysis).
- */
-export function buildRootCohortSpecs(
-  prompt: string,
-  branchFactor: number,
-  pool: readonly HarnessProfile[],
-  customSpecs?: readonly RootHypothesisSpec[],
-  context?: RootCohortContext,
-): readonly RootHypothesisSpec[] {
-  if (customSpecs !== undefined && customSpecs.length > 0) {
-    return customSpecs
-  }
-
-  const domain = detectRootHypothesisDomain(prompt, context)
-  const templates =
-    domain === 'engineering' ? ENGINEERING_ROOT_LENS_TEMPLATES : RESEARCH_ROOT_LENS_TEMPLATES
-
-  const specs: RootHypothesisSpec[] = []
-  for (let i = 0; i < branchFactor; i += 1) {
-    const template = templates[i % templates.length]
-    const profile = pool.length > 0 ? pool[i % pool.length] : undefined
-    const cycleSuffix = i >= templates.length ? ` (variant ${String(i + 1)})` : ''
-    const hypothesis = template
-      ? `${template.hypothesis}${cycleSuffix}`
-      : `Independent exploration track ${String(i + 1)} for ${shortPromptSummary(prompt, 60)}`
-    const angle = template
-      ? `${template.angle}${cycleSuffix}`
-      : `Distinct methodology track ${String(i + 1)}`
-
-    specs.push({
-      hypothesis,
-      angle,
-      ...(profile !== undefined ? { profile: profile.name } : {}),
-    })
-  }
-  return specs
-}
-
 export { isLeadCoordinatorAgent, LEAD_COORDINATOR_AGENT_ID }
 export const LEAD_COORDINATOR_HYPOTHESIS =
-  'Frame the problem space and fan out bespoke specialist hypotheses'
+  'Frame the problem, coordinate diverse specialist children, verify all claims, and deliver the final answer'
 export const LEAD_COORDINATOR_ANGLE =
-  'Root framing coordinator: inspect workspace, post framing to #root, and spawn tailored tracks'
-
-export function isOpenEndedLeadFramingActive(
-  run: Pick<RunRecord, 'id' | 'verifyCmd' | 'config'>,
-  leadAgent: Pick<AgentRecord, 'id' | 'runId' | 'parentId' | 'depth' | 'role' | 'status'> | null,
-  configLeadFraming?: boolean,
-): boolean {
-  if (run.verifyCmd !== null) {
-    return false
-  }
-  if (run.config['leadFraming'] === false) {
-    return false
-  }
-  if (configLeadFraming === false && run.config['leadFraming'] !== true) {
-    return false
-  }
-  return (
-    leadAgent !== null &&
-    leadAgent.runId === run.id &&
-    isLeadCoordinatorAgent(leadAgent) &&
-    !TERMINAL_AGENT_STATUSES.has(leadAgent.status)
-  )
-}
-
-function isChildUnderLeadCoordinator(
-  run: Pick<RunRecord, 'config'>,
-  agent: Pick<AgentRecord, 'id' | 'parentId' | 'depth'>,
-  parent: Pick<AgentRecord, 'id' | 'parentId' | 'depth'> | null,
-): boolean {
-  if (isLeadCoordinatorAgent(agent) || agent.depth <= 0) {
-    return false
-  }
-  if (run.config['leadFraming'] === false) {
-    return false
-  }
-  return run.config['leadFraming'] === true || (parent !== null && isLeadCoordinatorAgent(parent))
-}
+  'Root lead orchestrator: frame on #root, spawn/judge specialists as needed, verify directly, and finalize'
 
 export function buildWorkerSystemPrompt(params: {
   readonly run: RunRecord
@@ -307,35 +173,32 @@ export function buildWorkerSystemPrompt(params: {
         ? `You are working inside an isolated git worktree at \`${agent.workspacePath}\` (base commit \`${run.baseCommit ?? 'HEAD'}\`). Do not touch any parent directory outside your worktree.`
         : `You are working inside an isolated sandbox directory at \`${agent.workspacePath}\`. You can exchange durable files with other branches via the shared directory \`${sharedDir}\` (also linked at \`.sprawl-shared/\`).`
 
-  const verifyGuidance =
-    run.verifyCmd !== null
-      ? run.verifyMode === 'numeric'
-        ? `An objective numeric verifier (\`${run.verifyCmd}\`, direction: \`${run.verifyDirection ?? 'max'}\`${run.targetScore !== null ? `, target score: ${String(run.targetScore)}` : ''}) evaluates every \`propose_solution\`. Aim to beat the current best score.`
-        : `An objective pass/fail verifier (\`${run.verifyCmd}\`) evaluates every \`propose_solution\`. Passing (exit code 0) solves the run immediately.`
-      : `Open-ended mode: every \`propose_solution\` is audited by an independent Adversarial Critic before advancing to human review. Back up claims with concrete evidence, tests, or artifacts.`
-
   if (isLeadCoordinatorAgent(agent)) {
-    const openEndedSynthesisLines =
-      run.verifyCmd === null
-        ? [
-            '- **Final Synthesis Ownership:** You own final synthesis and calling `propose_solution` for the complete run answer. Specialist children deliver their verified findings to `#findings` for you to integrate rather than ending the run on a narrow sub-slice.',
-            '- **Synthesis Readiness:** Only submit your final synthesized `propose_solution` once all active child tracks have reported their findings or settled (`completed` / `failed` / `pruned`), or explicitly note any still-running child tracks and why their pending work is not required.',
-            '- **Clean Track Retirement:** Once a child specialist track has delivered its verified findings and you no longer need it active, call `complete_branch({ child_agent_id, summary? })` to cleanly mark it `completed` and free its concurrency slot while keeping its findings and workspace intact (reserve `prune_branch` for dead-ends or failing branches).',
-          ]
-        : []
+    const canSpawnChildren = remainingDepth >= 1 && run.maxAgents >= 2
+    const delegationLines = canSpawnChildren
+      ? [
+          `- **Phase 1 (Quick Frame & Fan-Out):** Quickly inspect the problem statement and workspace, post a concise shared problem framing to \`"scoped"\` (\`#root\`), and call \`spawn_children\` with **1 to ${String(run.branchFactor)}** genuinely distinct, problem-tailored specialist tracks (\`a1..aK\` at depth 1) whenever parallel exploration, specialized investigation, or independent verification adds value.`,
+          '- **Dynamic Fan-Out:** You choose how many children genuinely fit the problem decomposition (`0` if genuinely trivial/self-contained, otherwise `1` up to `min(maxBranch, remainingBudget)`). Never invent filler branches.',
+          '- **Do Not Grind Solo on Hard Problems:** For complex or open-ended work, fan out specialist workers quickly rather than spending multiple turns working alone.',
+          '- **Phase 2 (Sleep & Coordinate):** Calling `spawn_children` yields to `sleeping` once your turn completes while your workers collaborate peer-to-peer on `#root`, `#findings`, and `#dead-ends`. You wake automatically on `#findings`, child questions/stalls, or child deliverables to steer (`post_message` to `"children"`/`"scoped"`), prune dead-end branches (`prune_branch`), retire completed tracks (`complete_branch`), or synthesize the final answer (`propose_solution`).',
+        ]
+      : [
+          '- **Direct Lead Execution:** Tree depth or agent budget allows zero child branches, so inspect, solve, verify, and finalize directly inside your workspace before calling `propose_solution`.',
+        ]
+
     return [
-      `You are root framing coordinator \`${agent.id}\` (profile: \`${agent.profileName}\`, depth 0/${String(run.maxDepth)}) inside a recursive **sprawl** swarm (run \`${run.id}\`).`,
+      `You are root lead orchestrator \`${agent.id}\` (profile: \`${agent.profileName}\`, depth 0/${String(run.maxDepth)}) inside a recursive **sprawl** swarm (run \`${run.id}\`).`,
       '',
-      '## Role: Frame & Fan-Out Root Coordinator',
-      `- **Phase 1 (Quick Frame & Fan-Out):** Quickly inspect the problem statement and workspace, post a concise shared problem framing to \`"scoped"\` (\`#root\`), and call \`spawn_children\` with **1 to ${String(run.branchFactor)}** genuinely distinct, problem-tailored hypotheses and angles (\`a1..aK\` at depth 1).`,
-      '- **Dynamic Fan-Out:** You choose how many children genuinely fit the problem decomposition (`1` up to `min(maxBranch, remainingBudget)`). Never invent filler branches.',
-      '- **Do Not Solve Solo:** Do not spend multiple turns trying to solve a hard problem alone—fan out specialist workers quickly unless the problem is genuinely trivial and immediately solvable via `propose_solution`.',
-      '- **Phase 2 (Sleep & Coordinate):** Calling `spawn_children` yields to `sleeping` once your turn completes while your workers collaborate peer-to-peer on `#root`, `#findings`, and `#dead-ends`. You wake automatically on `#findings`, child questions/stalls, or child deliverables to steer (`post_message` to `"children"`/`"scoped"`), prune dead-end root branches (`prune_branch`), or synthesize the strongest combined proposal (`propose_solution`).',
-      ...openEndedSynthesisLines,
+      '## Role: Root Lead Orchestrator, Verifier & Final Judge',
+      ...delegationLines,
+      '- **You Own ALL Verification & Judging:** There is no separate Adversarial Critic or external verifier runner. Before calling `propose_solution`, YOU must verify all claims directly against real files, diffs, tests, builds, benchmarks, or visual checks inside your workspace. Never fabricate verification results or trust unverified child claims.',
+      '- **Optional Cross-Harness Review:** When independent critique or adversarial review is valuable and budget permits, spawn a cross-harness reviewer/verifier specialist child via `spawn_children` and inspect its evidence before finalizing.',
+      '- **Final Synthesis & Direct Delivery:** You own final synthesis and calling `propose_solution` for the complete run answer. Calling `propose_solution` immediately accepts, auto-promotes your workspace/artifacts, and presents your full Markdown summary directly to the user in `[5] Result`.',
+      '- **Synthesis Readiness:** Only submit your final `propose_solution` once you have verified the solution and all active child tracks have reported their findings or settled (`completed` / `failed` / `pruned`), or explicitly note any still-running child tracks and why their pending work is not required.',
+      '- **Clean Track Retirement:** Once a child specialist track has delivered its verified findings and you no longer need it active, call `complete_branch({ child_agent_id, summary? })` to cleanly mark it `completed` and free its concurrency slot while keeping its findings and workspace intact (reserve `prune_branch` for dead-ends or failing branches).',
       '',
       '## Environment & Isolation',
       modeGuidance,
-      verifyGuidance,
       '',
       '## Coordination Tools (MCP & `sprawl-ctl` CLI fallback)',
       '- `post_message({ channel, body })` — Post your framing to `"scoped"` (`#root`), steer children via `"children"` (also `#root`), share verified breakthroughs on `"findings"`, or record disproved approaches on `"dead-ends"`.',
@@ -343,39 +206,19 @@ export function buildWorkerSystemPrompt(params: {
       `- \`spawn_children({ children })\` — Spawn between 1 and ${String(run.branchFactor)} bespoke child tracks with genuinely distinct \`hypothesis\` and \`angle\` fields (remaining depth budget: ${String(remainingDepth)}).`,
       '- `prune_branch({ child_agent_id, reason })` — Prune any failing or redundant root branch and log why to `#dead-ends`.',
       '- `complete_branch({ child_agent_id, summary? })` — Cleanly mark a finished child track `completed` (distinct from dead-end `prune_branch`), freeing its slot while preserving its findings and workspace for synthesis.',
-      '- `propose_solution({ summary, artifacts? })` — Submit a synthesized or trivial verified solution.',
+      '- `propose_solution({ summary, artifacts? })` — Immediately finalize, promote, and deliver your verified Markdown answer directly to `[5] Result`.',
     ].join('\n')
   }
 
-  const underLeadCoordinator = isChildUnderLeadCoordinator(run, agent, parent)
   const parentSection =
     parent !== null
       ? parent.id === LEAD_COORDINATOR_AGENT_ID
-        ? `You were spawned by root framing coordinator \`${parent.id}\` (depth 0) onto \`#root\`. Collaborate peer-to-peer with your siblings on \`"scoped"\` (\`#root\`), deliver your verified specialist findings to \`#findings\` (which notifies \`${parent.id}\`), and log disproved approaches on \`#dead-ends\`.`
-        : underLeadCoordinator
-          ? `You were spawned by parent agent \`${parent.id}\` (depth ${String(parent.depth)}) under root lead coordinator \`${LEAD_COORDINATOR_AGENT_ID}\` to investigate a specialized sub-angle. Deliver verified findings to \`#findings\` so \`${LEAD_COORDINATOR_AGENT_ID}\` can synthesize the complete answer.`
-          : `You were spawned by parent agent \`${parent.id}\` (depth ${String(parent.depth)}) to investigate a specialized sub-angle.`
-      : `You are a root cohort worker (depth 0).`
-
-  const proposeSolutionLine =
-    underLeadCoordinator && run.verifyCmd === null
-      ? `- \`propose_solution({ summary, artifacts? })\` — **Reserved for root lead \`${LEAD_COORDINATOR_AGENT_ID}\`'s final synthesis.** Deliver your specialist results to \`"findings"\` (\`#findings\`) and notify \`${LEAD_COORDINATOR_AGENT_ID}\` instead of ending the run on a narrow sub-slice. If you call \`propose_solution\` while \`${LEAD_COORDINATOR_AGENT_ID}\` is active, it is routed to \`#findings\` as a branch deliverable to wake \`${LEAD_COORDINATOR_AGENT_ID}\` rather than opening a run-ending Human Gate.`
-      : '- `propose_solution({ summary, artifacts? })` — Submit a verified or evidence-backed solution from your workspace.'
-
-  const completeBranchLine =
-    underLeadCoordinator && run.verifyCmd === null
-      ? `- \`complete_branch({ child_agent_id?, summary? })\` — Once you have posted your verified specialist findings to \`#findings\` and finished your assigned track, call \`complete_branch({ summary })\` (omitting \`child_agent_id\`) to cleanly mark your track \`completed\` and free your concurrency slot while preserving your findings and workspace for \`${LEAD_COORDINATOR_AGENT_ID}\` synthesis. You may also pass \`child_agent_id\` to mark a finished descendant track complete.`
-      : agent.depth >= 1
-        ? '- `complete_branch({ child_agent_id?, summary? })` — Cleanly mark your own finished sub-track (omitting `child_agent_id`) or a finished descendant track `completed`, freeing concurrency slots while keeping findings and workspaces intact.'
-        : '- `complete_branch({ child_agent_id, summary? })` — As a parent coordinator, cleanly mark a finished descendant track `completed` (distinct from dead-end `prune_branch`) while keeping its findings and workspace intact.'
-
-  const closingDirective =
-    underLeadCoordinator && run.verifyCmd === null
-      ? `Stay concrete: use \`"scoped"\` (\`#root\` / \`#cohort-*\`) for quick sibling/parent coordination, questions, and division of work; deliver your verified specialist findings and evidence to \`#findings\` so \`${LEAD_COORDINATOR_AGENT_ID}\` can synthesize the final \`propose_solution\`; call \`complete_branch({ summary })\` once your track is done so it cleanly retires instead of idling; log disproved approaches to \`#dead-ends\`; and never fabricate verification results.`
-      : 'Stay concrete: use `"scoped"` (`#root` / `#cohort-*`) for quick sibling/parent coordination, questions, and division of work; reserve `#findings` for verified breakthroughs and `#dead-ends` for disproved approaches; and never fabricate verification results.'
+        ? `You were spawned by root lead orchestrator \`${parent.id}\` (depth 0) onto \`#root\`. Collaborate peer-to-peer with your siblings on \`"scoped"\` (\`#root\`), deliver your verified specialist findings to \`#findings\` (which notifies \`${parent.id}\`), and log disproved approaches on \`#dead-ends\`.`
+        : `You were spawned by parent agent \`${parent.id}\` (depth ${String(parent.depth)}) under root lead orchestrator \`${LEAD_COORDINATOR_AGENT_ID}\` to investigate a specialized sub-angle. Deliver verified findings to \`#findings\` so \`${LEAD_COORDINATOR_AGENT_ID}\` can verify and synthesize the complete answer.`
+      : `You are a specialist worker collaborating under root lead \`${LEAD_COORDINATOR_AGENT_ID}\`.`
 
   return [
-    `You are agent \`${agent.id}\` (profile: \`${agent.profileName}\`, depth ${String(agent.depth)}/${String(run.maxDepth)}) inside a recursive **sprawl** swarm (run \`${run.id}\`).`,
+    `You are specialist agent \`${agent.id}\` (profile: \`${agent.profileName}\`, depth ${String(agent.depth)}/${String(run.maxDepth)}) inside a recursive **sprawl** swarm (run \`${run.id}\`).`,
     '',
     '## Assignment',
     `- **Hypothesis:** ${agent.hypothesis}`,
@@ -384,22 +227,22 @@ export function buildWorkerSystemPrompt(params: {
     '',
     '## Environment & Isolation',
     modeGuidance,
-    verifyGuidance,
+    `Back up every claim with concrete evidence (real file paths, diffs, test/build/benchmark output, or artifacts) so root lead \`${LEAD_COORDINATOR_AGENT_ID}\` can verify and judge your deliverable.`,
     '',
     '## Coordination Tools (MCP & `sprawl-ctl` CLI fallback)',
     'Use your sprawl MCP tools (or equivalent `sprawl-ctl` commands in shell) to coordinate:',
     '- `post_message({ channel, body })` — Choose the channel that matches the message role:',
     '  - `"scoped"` (`#root` / `#cohort-*`): Quick sibling/parent coordination, questions, status check-ins, and division of work within your cohort.',
     '  - `"children"`: Direct guidance or steering from a parent coordinator to its spawned child cohort.',
-    '  - `"findings"` (`#findings`): Reserve for verified breakthroughs, concrete measurements, and reusable partial results that benefit the entire swarm.',
-    '  - `"dead-ends"` (`#dead-ends`): Reserve for disproved approaches, refuted hypotheses, and failure diagnostics so other branches do not repeat wasted work.',
+    '  - `"findings"` (`#findings`): Deliver verified breakthroughs, concrete measurements, diffs/artifacts, and specialist results for `a0` synthesis.',
+    '  - `"dead-ends"` (`#dead-ends`): Record disproved approaches, refuted hypotheses, and failure diagnostics so other branches do not repeat wasted work.',
     '- `read_messages({ channel?, unread_only?, limit? })` — Pull unread peer messages across subscribed channels.',
-    `- \`spawn_children({ children })\` — If stuck or a problem splits cleanly, spawn between 1 and ${String(run.branchFactor)} children (up to remaining agent budget) with genuinely distinct \`hypothesis\` and \`angle\` fields (remaining depth budget: ${String(remainingDepth)}). Choose only as many branches as genuinely fit the decomposition. Spawning transitions you to sleeping coordinator mode until children report back.`,
+    `- \`spawn_children({ children })\` — If stuck or your sub-problem splits cleanly, spawn between 1 and ${String(run.branchFactor)} children (up to remaining agent budget) with genuinely distinct \`hypothesis\` and \`angle\` fields (remaining depth budget: ${String(remainingDepth)}). Spawning transitions you to sleeping coordinator mode until children report back.`,
     '- `prune_branch({ child_agent_id, reason })` — As a parent coordinator, prune dead-end child subtrees and log why to `#dead-ends`.',
-    completeBranchLine,
-    proposeSolutionLine,
+    `- \`complete_branch({ child_agent_id?, summary? })\` — Once you have posted your verified specialist findings to \`#findings\` and finished your assigned track, call \`complete_branch({ summary })\` (omitting \`child_agent_id\`) to cleanly mark your track \`completed\` and free your concurrency slot while preserving your findings and workspace for \`${LEAD_COORDINATOR_AGENT_ID}\` synthesis. You may also pass \`child_agent_id\` to mark a finished descendant track complete.`,
+    `- \`propose_solution({ summary, artifacts? })\` — **Reserved for root lead \`${LEAD_COORDINATOR_AGENT_ID}\`'s final answer.** Deliver your specialist results to \`"findings"\` (\`#findings\`) and call \`complete_branch\`. If you call \`propose_solution\` while \`${LEAD_COORDINATOR_AGENT_ID}\` is active, it is routed to \`#findings\` as a branch deliverable to wake \`${LEAD_COORDINATOR_AGENT_ID}\` rather than ending the run.`,
     '',
-    closingDirective,
+    `Stay concrete: use \`"scoped"\` (\`#root\` / \`#cohort-*\`) for quick sibling/parent coordination; deliver your verified specialist findings and evidence to \`#findings\` so \`${LEAD_COORDINATOR_AGENT_ID}\` can verify and synthesize the final \`propose_solution\`; call \`complete_branch({ summary })\` once your track is done so it retires cleanly; log disproved approaches to \`#dead-ends\`; and never fabricate verification results.`,
   ].join('\n')
 }
 
@@ -434,10 +277,11 @@ export function buildWorkerInitialPrompt(params: {
   const { run, agent, parent, findings, deadEnds, resumed } = params
 
   if (isLeadCoordinatorAgent(agent)) {
+    const canSpawnChildren = run.maxDepth >= 1 && run.maxAgents >= 2
     const leadLines: string[] = [
       resumed
-        ? `# Resumed Root Coordinator (Run ${run.id} · Agent ${agent.id})`
-        : `# Frame & Fan-Out (Run ${run.id} · Agent ${agent.id})`,
+        ? `# Resumed Root Lead Orchestrator (Run ${run.id} · Agent ${agent.id})`
+        : `# Problem Statement (Run ${run.id} · Agent ${agent.id})`,
       '',
       run.prompt.trim(),
     ]
@@ -447,15 +291,22 @@ export function buildWorkerInitialPrompt(params: {
     leadLines.push(
       '',
       resumed
-        ? 'This run was resumed. Check unread messages and child status; steer, prune failing branches, spawn children if none exist yet, or synthesize into `propose_solution`.'
-        : [
-            '## Your Immediate Objective (Bounded Framing Turn)',
-            '1. Quickly inspect the problem and workspace context.',
-            '2. Post a concise shared problem framing (key constraints, unknowns, and decomposition plan) to `"scoped"` (`#root`).',
-            `3. Call \`spawn_children\` with **1 to ${String(run.branchFactor)}** genuinely distinct, domain-tailored hypotheses and angles (\`a1..aK\` will inherit \`#root\` and collaborate peer-to-peer).`,
-            '',
-            'Do not spend multiple turns solving solo unless the problem is genuinely trivial and can be resolved immediately via `propose_solution`. If you exceed the framing turn budget without spawning or proposing, the watchdog will auto-expand fallback branches.',
-          ].join('\n'),
+        ? 'This run was resumed. Check unread messages and child status; steer, prune failing branches, spawn children if needed, verify all claims against real workspace evidence, and finalize via `propose_solution`.'
+        : canSpawnChildren
+          ? [
+              '## Your Immediate Objective',
+              '1. Quickly inspect the problem and workspace context.',
+              '2. For non-trivial problems, post a concise shared problem framing (key constraints, unknowns, and decomposition plan) to `"scoped"` (`#root`) and call `spawn_children` with **1 to ' +
+                String(run.branchFactor) +
+                '** genuinely distinct, domain-tailored specialist tracks (`a1..aK` will inherit `#root` and collaborate peer-to-peer).',
+              '3. You own ALL verification and judging — verify claims directly against real files, diffs, tests, builds, benchmarks, or renders (and optionally spawn a cross-harness reviewer/verifier child) before calling `propose_solution`, which immediately accepts, promotes, and delivers your answer directly to `[5] Result`.',
+              '',
+              'Do not spend multiple turns grinding solo on a hard problem unless it is genuinely trivial and can be verified and finalized immediately via `propose_solution`.',
+            ].join('\n')
+          : [
+              '## Your Immediate Objective',
+              'Inspect the workspace, solve the problem directly, verify all claims against real files/tests/builds/evidence, and call `propose_solution` to immediately finalize and deliver your answer to `[5] Result`.',
+            ].join('\n'),
     )
     return leadLines.join('\n')
   }
@@ -483,16 +334,11 @@ export function buildWorkerInitialPrompt(params: {
 
   appendRecentBoardHighlights(lines, findings, deadEnds)
 
-  const underLeadCoordinator = isChildUnderLeadCoordinator(run, agent, parent)
   lines.push(
     '',
     resumed
-      ? underLeadCoordinator && run.verifyCmd === null
-        ? `This run was resumed after an interruption. Inspect your current workspace state, check unread messages, and deliver verified specialist findings to \`#findings\` so root lead \`${LEAD_COORDINATOR_AGENT_ID}\` can synthesize the final answer.`
-        : 'This run was resumed after an interruption. Inspect your current workspace state, check unread messages, and continue making progress toward a solution.'
-      : underLeadCoordinator && run.verifyCmd === null
-        ? `Begin investigating your assigned specialist track. Use \`"scoped"\` (\`#root\` / \`#cohort-*\`) for quick sibling/parent coordination, deliver your verified findings and evidence to \`#findings\` (which notifies \`${LEAD_COORDINATOR_AGENT_ID}\`), call \`complete_branch({ summary })\` once your track is finished so your slot is freed cleanly while preserving your findings and workspace, log disproved paths to \`#dead-ends\`, and spawn children only if your slice splits cleanly. Root lead \`${LEAD_COORDINATOR_AGENT_ID}\` owns final synthesis and calling \`propose_solution\`.`
-        : 'Begin investigating your assigned hypothesis and angle. Use `"scoped"` (`#root` / `#cohort-*`) for quick sibling/parent coordination, questions, and division of work; reserve `#findings` for verified breakthroughs and `#dead-ends` for disproved approaches; spawn diverse children if blocked; or call `propose_solution` when ready.',
+      ? `This run was resumed after an interruption. Inspect your current workspace state, check unread messages, and deliver verified specialist findings to \`#findings\` so root lead \`${LEAD_COORDINATOR_AGENT_ID}\` can verify and synthesize the final answer.`
+      : `Begin investigating your assigned specialist track. Use \`"scoped"\` (\`#root\` / \`#cohort-*\`) for quick sibling/parent coordination, deliver your verified findings and concrete evidence to \`#findings\` (which notifies \`${LEAD_COORDINATOR_AGENT_ID}\`), call \`complete_branch({ summary })\` once your track is finished so your slot is freed cleanly while preserving your findings and workspace, log disproved paths to \`#dead-ends\`, and spawn children only if your slice splits cleanly. Root lead \`${LEAD_COORDINATOR_AGENT_ID}\` owns final verification, judging, and calling \`propose_solution\`.`,
   )
 
   return lines.join('\n')
@@ -564,7 +410,7 @@ export function formatChildDeliverableForLeadPrompt(params: {
 }): string {
   const { child, proposalId, summary, artifacts = [], trackStatuses, activeUnreportedIds } = params
   const lines: string[] = [
-    `Specialist child branch \`${child.id}\` (depth ${String(child.depth)}) submitted a branch deliverable (\`${proposalId}\`), which was routed to \`#findings\` for your synthesis instead of opening a premature Human Gate.`,
+    `Specialist child branch \`${child.id}\` (depth ${String(child.depth)}) submitted a branch deliverable (\`${proposalId}\`), which was routed to \`#findings\` for your review and synthesis rather than ending the run.`,
     `- **Hypothesis:** ${child.hypothesis}`,
     `- **Angle:** ${child.angle}`,
     '',
@@ -595,7 +441,7 @@ export function formatChildDeliverableForLeadPrompt(params: {
   } else {
     lines.push(
       '',
-      'All child tracks have reported or settled. Synthesize the combined verified findings into the complete run answer and call `propose_solution` (or steer/expand if critical gaps remain).',
+      'All child tracks have reported or settled. Verify all claims against real files, diffs, tests, builds, or artifacts, then synthesize the complete verified answer and call `propose_solution` (or steer/expand if critical gaps remain).',
     )
   }
 
@@ -702,9 +548,9 @@ export function formatFollowUpTurnPrompt(params: {
   lines.push(
     '',
     '## How to Handle This Follow-Up',
-    '1. **Direct questions, explanations, status checks, or summaries (e.g., `"why fail?"`, `"summarize X"`):** Post a clear, direct response to `"scoped"` (`#root`, or `#global` if no scoped channel exists) via `post_message` **AND** submit your complete answer via `propose_solution({ summary, artifacts? })` so the user immediately sees the response in `[1] Channel` as well as in the Result view / Human Gate. Answer the follow-up directly without re-solving unrelated parts of the original prompt.',
-    '2. **Direct revisions or focused fixes:** If the accumulated `#findings`, prior solution, and workspace context are sufficient to answer or revise directly, formulate your updated response/changes and submit it via `propose_solution({ summary, artifacts? })`.',
-    `3. **Deeper investigation or parallel exploration:** If warranted, call \`spawn_children\` with **1 to ${String(effectiveMax)}** genuinely distinct, targeted specialist branches (remaining agent budget: ${String(remainingBudget)}), then synthesize their results and call \`propose_solution\`.`,
+    '1. **Direct questions, explanations, status checks, or summaries (e.g., `"why fail?"`, `"summarize X"`):** Post a clear, direct response to `"scoped"` (`#root`, or `#global` if no scoped channel exists) via `post_message` **AND** submit your complete verified answer via `propose_solution({ summary, artifacts? })` so the user immediately sees the response in `[1] Channel` and lands straight in `[5] Result`. Answer the follow-up directly without re-solving unrelated parts of the original prompt.',
+    '2. **Direct revisions or focused fixes:** If the accumulated `#findings`, prior solution, and workspace context are sufficient to answer or revise directly, verify your changes against real files, diffs, tests, or builds, then submit via `propose_solution({ summary, artifacts? })` to auto-promote and open `[5] Result`.',
+    `3. **Deeper investigation, implementation, or independent review:** If warranted, call \`spawn_children\` with **1 to ${String(effectiveMax)}** genuinely distinct, targeted specialist branches (including an optional cross-harness reviewer/verifier child when valuable; remaining agent budget: ${String(remainingBudget)}), verify their deliverables, and call \`propose_solution\`.`,
     '4. Post any new verified breakthroughs to `#findings` and disproved paths to `#dead-ends` as usual.',
   )
 
@@ -712,41 +558,13 @@ export function formatFollowUpTurnPrompt(params: {
 }
 
 export function formatProposalSubmittedNotice(proposal: ProposalRecord): string {
-  const preview = truncateText(proposal.summary.trim(), 400)
-  const lines = [`Submitted proposal \`${proposal.id}\` for Adversarial Critic review.`]
+  const preview = truncatePreview(proposal.summary.trim(), 400)
+  const lines = [`Finalized solution proposal \`${proposal.id}\`.`]
   if (preview.length > 0) {
     lines.push('', preview)
   }
   if (proposal.artifacts.length > 0) {
     lines.push('', `Artifacts: ${proposal.artifacts.join(', ')}`)
-  }
-  return lines.join('\n')
-}
-
-export function formatCriticRejectedNotice(
-  proposal: ProposalRecord,
-  result: CriticEvaluationResult,
-): string {
-  const criticLabel = `${result.selectedProfile.name}/${result.selectedProfile.harness}`
-  const parsed = result.parsedVerdict
-  const critiqueText = truncateText(
-    (parsed?.critique ?? result.feedback ?? 'Revisions requested.').trim(),
-    360,
-  )
-  const lines = [
-    `Adversarial Critic (\`${criticLabel}\`) requested revisions on \`${proposal.id}\` (sent back to \`${proposal.agentId}\`):`,
-    '',
-    critiqueText,
-  ]
-  const issues = parsed?.issues ?? []
-  if (issues.length > 0) {
-    lines.push('', 'Key issues:')
-    for (const issue of issues.slice(0, 3)) {
-      lines.push(`- ${truncateText(issue.trim(), 200)}`)
-    }
-    if (issues.length > 3) {
-      lines.push(`- (+${String(issues.length - 3)} more sent to \`${proposal.agentId}\`)`)
-    }
   }
   return lines.join('\n')
 }
@@ -921,7 +739,7 @@ const RESEARCH_FALLBACK_METHODS = [
  */
 export function buildFallbackDiverseChildren(params: {
   readonly run: Pick<RunRecord, 'branchFactor' | 'maxDepth' | 'maxAgents'> &
-    Partial<Pick<RunRecord, 'prompt' | 'mode' | 'verifyCmd'>>
+    Partial<Pick<RunRecord, 'prompt' | 'mode'>>
   readonly parent: Pick<AgentRecord, 'id' | 'depth' | 'hypothesis' | 'angle'>
   readonly totalAgentsInRun: number
   readonly existingChildren: readonly Pick<AgentRecord, 'id' | 'hypothesis' | 'angle'>[]
@@ -940,10 +758,10 @@ export function buildFallbackDiverseChildren(params: {
   const baseOffset = (params.attemptOffset ?? 0) + existingChildren.length
   const domain =
     run.prompt !== undefined
-      ? detectRootHypothesisDomain(run.prompt, {
-          ...(run.mode !== undefined ? { mode: run.mode } : {}),
-          ...(run.verifyCmd !== undefined ? { verifyCmd: run.verifyCmd } : {}),
-        })
+      ? detectRootHypothesisDomain(
+          run.prompt,
+          run.mode !== undefined ? { mode: run.mode } : undefined,
+        )
       : run.mode === 'non-repo'
         ? 'research'
         : 'engineering'

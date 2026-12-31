@@ -133,12 +133,14 @@ describe('status and inspect commands', () => {
     expect(listJson.exitCode).toBe(0)
     const parsedList = z
       .object({
-        runs: z.array(z.object({ id: z.string(), bestScore: z.number().nullable() })),
+        runs: z.array(
+          z.object({ id: z.string(), status: z.string(), winnerProposalId: z.string().nullable() }),
+        ),
       })
       .parse(JSON.parse(listJson.stdout))
     expect(parsedList.runs).toHaveLength(1)
     expect(parsedList.runs[0]?.id).toBe('run-alpha')
-    expect(parsedList.runs[0]?.bestScore).toBe(105)
+    expect(parsedList.runs[0]?.winnerProposalId).toBe('prop-1')
 
     const listText = handleStatusCommand(
       { kind: 'status', json: false },
@@ -146,7 +148,7 @@ describe('status and inspect commands', () => {
     )
     expect(listText.exitCode).toBe(0)
     expect(listText.stdout).toContain('run-alpha')
-    expect(listText.stdout).toContain('score=105')
+    expect(listText.stdout).toContain('completed')
 
     const singleJson = handleStatusCommand(
       { kind: 'status', runId: 'run-alpha', json: true },
@@ -156,12 +158,12 @@ describe('status and inspect commands', () => {
     const single = z
       .object({
         run: z.object({ id: z.string(), reportPath: z.string().nullable() }),
-        winnerProposal: z.object({ id: z.string(), verifierScore: z.number().nullable() }),
+        winnerProposal: z.object({ id: z.string(), summary: z.string() }),
       })
       .parse(JSON.parse(singleJson.stdout))
     expect(single.run.id).toBe('run-alpha')
     expect(single.run.reportPath).toContain('SPRAWL_REPORT.md')
-    expect(single.winnerProposal.verifierScore).toBe(105)
+    expect(single.winnerProposal.id).toBe('prop-1')
 
     const singleText = handleStatusCommand(
       { kind: 'status', runId: 'run-alpha', json: false },

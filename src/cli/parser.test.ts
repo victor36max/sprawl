@@ -32,14 +32,6 @@ describe('parseCliArgs', () => {
       '1h30m',
       '--max-cost',
       '42.5',
-      '--verify',
-      'bun run bench',
-      '--verify-mode',
-      'numeric',
-      '--target-score',
-      '-0.5',
-      '--direction',
-      'min',
       '--workspace-mode',
       'shared',
       '--pool',
@@ -64,10 +56,6 @@ describe('parseCliArgs', () => {
         maxConcurrent: 5,
         maxTimeMs: 5_400_000,
         maxCost: 42.5,
-        verify: 'bun run bench',
-        verifyMode: 'numeric',
-        targetScore: -0.5,
-        direction: 'min',
         workspaceMode: 'shared',
         pool: ['agy-high', 'pi-default'],
         sandbox: true,
@@ -272,8 +260,16 @@ describe('parseCliArgs', () => {
       { args: ['run', 'x', '--max-depth', '-1'], pattern: /integer >= 0/ },
       { args: ['run', 'x', '--max-cost', '-5'], pattern: /positive number > 0/ },
       { args: ['run', 'x', '--max-time', '99w'], pattern: /Invalid duration "99w"/ },
-      { args: ['run', 'x', '--verify-mode', 'fuzzy'], pattern: /pass-fail \| numeric/ },
-      { args: ['run', 'x', '--direction', 'sideways'], pattern: /max \| min/ },
+      { args: ['run', 'x', '--verify', 'bun test'], pattern: /Unknown option "--verify"/ },
+      { args: ['run', 'x', '--verify-mode', 'numeric'], pattern: /Unknown option "--verify-mode"/ },
+      { args: ['run', 'x', '--direction', 'min'], pattern: /Unknown option "--direction"/ },
+      { args: ['run', 'x', '--target-score', '100'], pattern: /Unknown option "--target-score"/ },
+      { args: ['run', 'x', '--no-lead'], pattern: /Unknown option "--no-lead"/ },
+      { args: ['run', 'x', '--lead'], pattern: /Unknown option "--lead"/ },
+      {
+        args: ['run', 'x', '--critic-profile', 'pi'],
+        pattern: /Unknown option "--critic-profile"/,
+      },
       {
         args: ['run', 'x', '--workspace-mode', 'invalid'],
         pattern: /auto \| worktree \| shared \| sandbox/,
@@ -295,57 +291,45 @@ describe('parseCliArgs', () => {
     }
   })
 
-  it('supports --max-branch alias and --lead / --no-lead flags', () => {
-    const withMaxBranchAndNoLead = parseCliArgs([
-      'run',
-      'Design distributed consensus',
-      '--max-branch',
-      '5',
-      '--no-lead',
-    ])
-    expect(withMaxBranchAndNoLead).toEqual({
+  it('supports --max-branch alias and rejects invalid values', () => {
+    const withMaxBranch = parseCliArgs(['run', 'Design distributed consensus', '--max-branch', '5'])
+    expect(withMaxBranch).toEqual({
       kind: 'run',
       prompt: 'Design distributed consensus',
       overrides: {
         branchFactor: 5,
-        leadFraming: false,
       },
       json: false,
     })
 
-    const withInlineMaxBranchAndLead = parseCliArgs([
-      'run',
-      '--max-branch=2',
-      '--lead',
-      'Investigate latency spike',
-    ])
-    expect(withInlineMaxBranchAndLead).toEqual({
+    const withInlineMaxBranch = parseCliArgs(['run', '--max-branch=2', 'Investigate latency spike'])
+    expect(withInlineMaxBranch).toEqual({
       kind: 'run',
       prompt: 'Investigate latency spike',
       overrides: {
         branchFactor: 2,
-        leadFraming: true,
       },
       json: false,
     })
 
     expect(() => parseCliArgs(['run', 'x', '--max-branch', '0'])).toThrow(/integer >= 1/)
-    expect(() => parseCliArgs(['run', 'x', '--no-lead=true'])).toThrow(/does not accept a value/)
-    expect(() => parseCliArgs(['run', 'x', '--lead=false'])).toThrow(/does not accept a value/)
   })
 
-  it('formats top-level and per-command help text with documented flags', () => {
+  it('formats top-level and per-command help text with documented flags and excludes removed flags', () => {
     const topHelp = formatCommandHelp('sprawl', '0.1.0')
     expect(topHelp).toContain('--max-branch')
-    expect(topHelp).toContain('--no-lead')
     expect(topHelp).toContain('--branch-factor')
     expect(topHelp).toContain('--max-concurrent')
-    expect(topHelp).toContain('--verify-mode')
     expect(topHelp).toContain('--workspace-mode <mode>')
     expect(topHelp).toContain('--pool')
     expect(topHelp).toContain('--no-sandbox')
     expect(topHelp).toContain('--no-headless')
     expect(topHelp).toContain('--format <json|text>')
+    expect(topHelp).not.toContain('--no-lead')
+    expect(topHelp).not.toContain('--verify')
+    expect(topHelp).not.toContain('--target-score')
+    expect(topHelp).not.toContain('--direction')
+    expect(topHelp).not.toContain('--critic-profile')
 
     expect(formatCommandHelp('sprawl', '0.1.0', 'run')).toContain('sprawl run "<problem prompt>"')
     expect(formatCommandHelp('sprawl', '0.1.0', 'resume')).toContain('sprawl resume <run-id>')

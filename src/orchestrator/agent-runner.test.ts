@@ -57,12 +57,9 @@ async function raceWithTimeout(
 
 const CONFIG: ResolvedRunConfig = {
   branchFactor: 2,
-  leadFraming: false,
   maxDepth: 2,
   maxAgents: 10,
   maxConcurrent: 2,
-  verifyMode: 'pass-fail',
-  direction: 'max',
   workspaceMode: 'auto',
   theme: 'auto',
   sandbox: false,
@@ -4600,14 +4597,8 @@ describe('AgentRunner', () => {
     const evaluator = new ProposalEvaluator({
       runId: run.id,
       store,
-      workspaceManager: wm,
-      drivers: new Map<HarnessKind, CliDriver>([['agy', driver]]),
-      config: CONFIG,
-      semaphore: sem,
       router,
       watchdog: wd,
-      signal: new AbortController().signal,
-      autoApproveHumanGate: true,
       callbacks: {
         emit: () => {},
         isRunActive: () => true,
@@ -4866,14 +4857,8 @@ describe('AgentRunner', () => {
     const evaluator = new ProposalEvaluator({
       runId: run.id,
       store,
-      workspaceManager: wm,
-      drivers: new Map<HarnessKind, CliDriver>([['agy', driver]]),
-      config: { ...CONFIG, maxConcurrent: 3 },
-      semaphore: sem,
       router,
       watchdog: wd,
-      signal: new AbortController().signal,
-      autoApproveHumanGate: true,
       callbacks: {
         emit: () => {},
         isRunActive: () => runActive,

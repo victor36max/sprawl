@@ -205,16 +205,6 @@ export function initializeFollowUpRunRecord(params: {
           branchFactor: baseConfig.branchFactor,
           maxDepth: baseConfig.maxDepth,
           maxConcurrent: baseConfig.maxConcurrent,
-          verifyCmd: baseConfig.verify ?? null,
-          verifyMode: baseConfig.verify !== undefined ? baseConfig.verifyMode : null,
-          verifyDirection:
-            baseConfig.verify !== undefined && baseConfig.verifyMode === 'numeric'
-              ? baseConfig.direction
-              : null,
-          targetScore:
-            baseConfig.verify !== undefined && baseConfig.verifyMode === 'numeric'
-              ? (baseConfig.targetScore ?? null)
-              : null,
         }
       : {}),
     maxAgents: newMaxAgents,
@@ -288,12 +278,6 @@ export async function activateFollowUpLeadAndDeliver(params: {
   for (const proposalId of initialized.existingProposalIds) {
     evaluator.markEvaluated(proposalId)
   }
-  evaluator.setActiveFollowUp({
-    message: initialized.message,
-    previousStatus: initialized.previousStatus,
-    previousWinnerProposalId: initialized.previousWinnerProposalId,
-    previousWinnerSummary: initialized.previousWinnerSummary,
-  })
   watchdog.ignoreProposals(initialized.existingProposalIds)
   watchdog.disableLeadFramingGuardrail(LEAD_COORDINATOR_AGENT_ID)
 

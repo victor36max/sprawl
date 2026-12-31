@@ -71,7 +71,7 @@ export interface CreateOrchestratorSubsystemsParams {
     kind: string,
     matches: (payload: Readonly<Record<string, unknown>>) => boolean,
   ) => void
-  readonly pendingSpawnSourceByParent: Map<string, 'manual' | 'watchdog' | 'human_gate'>
+  readonly pendingSpawnSourceByParent: Map<string, 'manual' | 'watchdog'>
   readonly notifiedAllChildrenDoneParents: Set<string>
   readonly scheduleAgentLaunch: (
     agentId: string,
@@ -117,20 +117,8 @@ export function createOrchestratorSubsystems(
   const evaluator = new ProposalEvaluator({
     runId: run.id,
     store,
-    workspaceManager,
-    drivers,
-    config,
-    semaphore,
     router,
     watchdog,
-    profileHealth,
-    signal: params.signal,
-    autoApproveHumanGate: options.autoApproveHumanGate ?? config.headless,
-    ...(options.verifierTimeoutMs !== undefined
-      ? { verifierTimeoutMs: options.verifierTimeoutMs }
-      : {}),
-    ...(options.criticTimeoutMs !== undefined ? { criticTimeoutMs: options.criticTimeoutMs } : {}),
-    ...(options.env !== undefined ? { env: options.env } : {}),
     ...(clock !== undefined ? { clock } : {}),
     callbacks: {
       emit: params.emit,
@@ -298,7 +286,7 @@ export function createOrchestratorSubsystems(
           timestamp: nowIso(clock),
           proposal: event.proposal,
         })
-        notifyParentOfSolutionProposal(store, router, event.proposal, config.leadFraming)
+        notifyParentOfSolutionProposal(store, router, event.proposal)
         evaluator.triggerEvaluation(event.proposal)
       },
     },

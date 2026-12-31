@@ -16,8 +16,6 @@ import {
   type ConfigFile,
   type HarnessProfile,
   type ThemeMode,
-  type VerifyDirection,
-  type VerifyMode,
   type WorkspaceModeOption,
 } from '@/config/schema'
 
@@ -25,16 +23,11 @@ export const CONFIG_RELATIVE_PATH = join('.sprawl', 'config.json')
 
 export interface CliConfigOverrides {
   readonly branchFactor?: number
-  readonly leadFraming?: boolean
   readonly maxDepth?: number
   readonly maxAgents?: number
   readonly maxConcurrent?: number
   readonly maxTimeMs?: number
   readonly maxCost?: number
-  readonly verify?: string
-  readonly verifyMode?: VerifyMode
-  readonly targetScore?: number
-  readonly direction?: VerifyDirection
   readonly workspaceMode?: WorkspaceModeOption
   readonly theme?: ThemeMode
   readonly pool?: readonly string[]
@@ -52,16 +45,11 @@ export interface ConfigSources {
 
 export interface MergedRunConfig {
   readonly branchFactor: number
-  readonly leadFraming: boolean
   readonly maxDepth: number
   readonly maxAgents: number
   readonly maxConcurrent: number
   readonly maxTimeMs?: number
   readonly maxCost?: number
-  readonly verify?: string
-  readonly verifyMode: VerifyMode
-  readonly targetScore?: number
-  readonly direction: VerifyDirection
   readonly workspaceMode: WorkspaceModeOption
   readonly theme: ThemeMode
   readonly sandbox: boolean
@@ -70,7 +58,6 @@ export interface MergedRunConfig {
   readonly profiles: Readonly<Record<string, HarnessProfile>>
   readonly configDefaultPool?: readonly string[]
   readonly cliPool?: readonly string[]
-  readonly criticProfile?: string
 }
 
 export interface ResolvedRunConfig extends MergedRunConfig {
@@ -83,27 +70,6 @@ export interface LoadRunConfigOptions {
   readonly homeDir?: string
   readonly cli?: CliConfigOverrides
   readonly detectAvailable?: () => readonly AutoDetectHarnessKind[]
-  readonly deferVerifyValidation?: boolean
-}
-
-export function validateVerificationConfig(config: {
-  readonly verify?: string
-  readonly verifyMode: VerifyMode
-  readonly targetScore?: number
-}): void {
-  if (config.targetScore !== undefined && config.verify === undefined) {
-    throw new ConfigError(
-      'INVALID_OPTIONS',
-      '--target-score requires --verify <cmd> with --verify-mode numeric.',
-    )
-  }
-
-  if (config.targetScore !== undefined && config.verifyMode !== 'numeric') {
-    throw new ConfigError(
-      'INVALID_OPTIONS',
-      `--target-score requires --verify-mode numeric (got "${config.verifyMode}").`,
-    )
-  }
 }
 
 function isNodeError(error: unknown): error is NodeJS.ErrnoException {
@@ -244,17 +210,14 @@ export function mergeConfigLayers(layers: {
   readonly user?: ConfigFile
   readonly project?: ConfigFile
   readonly cli?: CliConfigOverrides
-  readonly deferVerifyValidation?: boolean
 }): MergedRunConfig {
-  const { user, project, cli, deferVerifyValidation = false } = layers
+  const { user, project, cli } = layers
 
   const branchFactor =
     cli?.branchFactor ??
     project?.branchFactor ??
     user?.branchFactor ??
     DEFAULT_RUN_CONFIG.branchFactor
-  const leadFraming =
-    cli?.leadFraming ?? project?.leadFraming ?? user?.leadFraming ?? DEFAULT_RUN_CONFIG.leadFraming
   const maxDepth =
     cli?.maxDepth ?? project?.maxDepth ?? user?.maxDepth ?? DEFAULT_RUN_CONFIG.maxDepth
   const maxAgents =
@@ -271,12 +234,6 @@ export function mergeConfigLayers(layers: {
     (configMaxTimeRaw !== undefined ? parseDurationMs(configMaxTimeRaw) : undefined)
 
   const maxCost = cli?.maxCost ?? project?.maxCost ?? user?.maxCost
-  const verify = cli?.verify ?? project?.verify ?? user?.verify
-  const verifyMode =
-    cli?.verifyMode ?? project?.verifyMode ?? user?.verifyMode ?? DEFAULT_RUN_CONFIG.verifyMode
-  const targetScore = cli?.targetScore ?? project?.targetScore ?? user?.targetScore
-  const direction =
-    cli?.direction ?? project?.direction ?? user?.direction ?? DEFAULT_RUN_CONFIG.direction
   const workspaceMode =
     cli?.workspaceMode ??
     project?.workspaceMode ??
@@ -289,40 +246,15 @@ export function mergeConfigLayers(layers: {
   const output = cli?.output ?? project?.output ?? user?.output
 
   const configDefaultPool = project?.defaultPool ?? user?.defaultPool
-  const criticProfile = project?.criticProfile ?? user?.criticProfile
   const profiles = applyCliProfileOverrides(mergeProfileMaps(user, project), cli)
-
-  if (deferVerifyValidation) {
-    if (
-      cli?.targetScore !== undefined &&
-      cli.verifyMode !== undefined &&
-      cli.verifyMode !== 'numeric'
-    ) {
-      throw new ConfigError(
-        'INVALID_OPTIONS',
-        `--target-score requires --verify-mode numeric (got "${cli.verifyMode}").`,
-      )
-    }
-  } else {
-    validateVerificationConfig({
-      ...(verify !== undefined ? { verify } : {}),
-      verifyMode,
-      ...(targetScore !== undefined ? { targetScore } : {}),
-    })
-  }
 
   return {
     branchFactor,
-    leadFraming,
     maxDepth,
     maxAgents,
     maxConcurrent,
     ...(maxTimeMs !== undefined ? { maxTimeMs } : {}),
     ...(maxCost !== undefined ? { maxCost } : {}),
-    ...(verify !== undefined ? { verify } : {}),
-    verifyMode,
-    ...(targetScore !== undefined ? { targetScore } : {}),
-    direction,
     workspaceMode,
     theme,
     sandbox,
@@ -331,7 +263,6 @@ export function mergeConfigLayers(layers: {
     profiles,
     ...(configDefaultPool !== undefined ? { configDefaultPool: [...configDefaultPool] } : {}),
     ...(cli?.pool !== undefined ? { cliPool: [...cli.pool] } : {}),
-    ...(criticProfile !== undefined ? { criticProfile } : {}),
   }
 }
 
@@ -350,9 +281,6 @@ export function loadRunConfig(options: LoadRunConfigOptions = {}): ResolvedRunCo
     ...(userConfig !== undefined ? { user: userConfig } : {}),
     ...(projectConfig !== undefined ? { project: projectConfig } : {}),
     ...(options.cli !== undefined ? { cli: options.cli } : {}),
-    ...(options.deferVerifyValidation !== undefined
-      ? { deferVerifyValidation: options.deferVerifyValidation }
-      : {}),
   })
 
   const configuredProfileNames = Object.keys(mergeProfileMaps(userConfig, projectConfig))
@@ -364,7 +292,6 @@ export function loadRunConfig(options: LoadRunConfigOptions = {}): ResolvedRunCo
     ...(merged.configDefaultPool !== undefined
       ? { configDefaultPool: merged.configDefaultPool }
       : {}),
-    ...(merged.criticProfile !== undefined ? { criticProfile: merged.criticProfile } : {}),
     ...(options.detectAvailable !== undefined ? { detectAvailable: options.detectAvailable } : {}),
   })
 

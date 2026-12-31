@@ -67,7 +67,6 @@ export interface LauncherConfigDraft {
   readonly detectedHarnesses: readonly AutoDetectHarnessKind[]
   readonly availableProfiles: Readonly<Record<string, HarnessProfile>>
   readonly activePoolNames: readonly string[]
-  readonly criticProfileName?: string
   readonly sources: ConfigSources
   readonly defaultScope: ConfigScope
   readonly configError?: string
@@ -325,7 +324,6 @@ export function loadLauncherConfigDraft(
   const merged = mergeConfigLayers({
     ...(userConfig !== undefined ? { user: userConfig } : {}),
     ...(projectConfig !== undefined ? { project: projectConfig } : {}),
-    deferVerifyValidation: true,
   })
 
   const detectAvailable = options.detectAvailable ?? (() => detectAvailableHarnesses())
@@ -353,17 +351,6 @@ export function loadLauncherConfigDraft(
     activePoolNames = [...detectedHarnesses]
   }
 
-  if (
-    merged.criticProfile !== undefined &&
-    !Object.hasOwn(availableProfiles, merged.criticProfile) &&
-    isBuiltinHarnessName(merged.criticProfile)
-  ) {
-    availableProfiles[merged.criticProfile] = {
-      name: merged.criticProfile,
-      harness: merged.criticProfile,
-    }
-  }
-
   const sources: ConfigSources = {
     ...(userConfig !== undefined ? { userConfigPath: userPath } : {}),
     ...(projectConfig !== undefined ? { projectConfigPath: projectPath } : {}),
@@ -374,7 +361,6 @@ export function loadLauncherConfigDraft(
     detectedHarnesses,
     availableProfiles,
     activePoolNames,
-    ...(merged.criticProfile !== undefined ? { criticProfileName: merged.criticProfile } : {}),
     sources,
     defaultScope: samePath ? 'user' : 'project',
     ...(configError !== undefined ? { configError } : {}),

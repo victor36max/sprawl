@@ -4,18 +4,8 @@ import {
   normalizeToolCallStreamPayload,
   normalizeToolResultStreamPayload,
 } from '@/adapters/tool-summary'
-import {
-  formatPromotionTarget,
-  formatScoreDelta,
-  resolveRunVerifyMode,
-} from '@/cli/headless-bridge'
-import {
-  buildScoreTrajectoryFromStore,
-  collectBestScoreByAgent,
-  formatElapsedLabel,
-  formatRelativeAge,
-  projectStoreChannels,
-} from '@/cli/tui-projection'
+import { formatPromotionTarget } from '@/cli/headless-bridge'
+import { formatElapsedLabel, formatRelativeAge, projectStoreChannels } from '@/cli/tui-projection'
 import {
   formatDurationMs,
   saveGlobalTheme,
@@ -24,17 +14,11 @@ import {
   type ResolvedRunConfig,
 } from '@/config/index'
 import type {
-  HumanGateState,
   OrchestratorEvent,
   OrchestratorRunResult,
   SwarmOrchestrator,
 } from '@/orchestrator/index'
-import {
-  isLeadCoordinatorAgent,
-  TERMINAL_AGENT_STATUSES,
-  type AgentRecord,
-  type SprawlStore,
-} from '@/store/index'
+import { TERMINAL_AGENT_STATUSES, type AgentRecord, type SprawlStore } from '@/store/index'
 import {
   ExposureRecordTui,
   type AgentNodeView,
@@ -42,14 +26,10 @@ import {
   type ExposureAppearance,
   type ExposureState,
   type ExposureThemeOptions,
-  type HumanGateProposalView,
   type LiveSettingsState,
-  type PromotionMode,
-  type ScorePointView,
   type StreamEntryView,
   type UrgencyBannerView,
 } from '@/tui/index'
-import type { RepoPromotionStrategy } from '@/workspace/index'
 
 export { formatElapsedLabel, formatRelativeAge }
 
@@ -82,14 +62,9 @@ export interface TuiBridgeOptions {
     | 'onEvent'
     | 'getRunId'
     | 'getSnapshot'
-    | 'getPendingHumanGate'
     | 'steer'
     | 'pruneBranch'
     | 'expandAgent'
-    | 'acceptHumanGate'
-    | 'steerHumanGate'
-    | 'expandHumanGate'
-    | 'acceptCurrentBest'
     | 'pause'
     | 'cancel'
   > &
@@ -119,59 +94,6 @@ function formatClockTime(isoTimestamp: string): string {
   return match?.[1] ?? isoTimestamp.slice(0, 8)
 }
 
-function mapPromotionModeToStrategy(mode: PromotionMode): RepoPromotionStrategy {
-  return mode === 'patch' ? 'patch' : 'branch'
-}
-
-function mapHumanGateView(
-  gate: HumanGateState | null,
-  stopDelta: string | undefined,
-  workers: readonly AgentRecord[],
-): HumanGateProposalView | null {
-  if (gate === null) {
-    return null
-  }
-  const activeOtherAgentCount = workers.filter(
-    (worker) => worker.id !== gate.agent.id && !TERMINAL_AGENT_STATUSES.has(worker.status),
-  ).length
-  const activeSiblingCount = workers.filter(
-    (worker) =>
-      worker.id !== gate.agent.id &&
-      worker.parentId === gate.agent.parentId &&
-      !TERMINAL_AGENT_STATUSES.has(worker.status),
-  ).length
-  return {
-    proposalId: gate.proposal.id,
-    agentId: gate.agent.id,
-    harness: gate.agent.harness,
-    summary: gate.proposal.summary,
-    depth: gate.agent.depth,
-    isRootSynthesis: isLeadCoordinatorAgent(gate.agent),
-    activeSiblingCount,
-    activeOtherAgentCount,
-    ...(stopDelta !== undefined ? { deltaLabel: stopDelta } : {}),
-    criticVerdict: gate.proposal.criticVerdict ?? 'approved',
-    criticNotes:
-      gate.proposal.criticFeedback ??
-      gate.criticResult?.feedback ??
-      'Approved by Adversarial Critic.',
-    ...(gate.diffStats !== null
-      ? {
-          diffStats: {
-            filesChanged: gate.diffStats.filesChanged,
-            insertions: gate.diffStats.insertions,
-            deletions: gate.diffStats.deletions,
-            files: gate.diffStats.changedFiles,
-          },
-        }
-      : {}),
-    ...(gate.proposal.artifacts.length > 0 ? { artifacts: gate.proposal.artifacts } : {}),
-    ...(gate.keyFindings.length > 0
-      ? { keyFindings: gate.keyFindings.map((msg) => `${msg.senderLabel}: ${msg.body}`) }
-      : {}),
-  }
-}
-
 export class TuiOrchestratorBridge {
   readonly app: ExposureRecordTui
   private readonly store: SprawlStore
@@ -189,7 +111,6 @@ export class TuiOrchestratorBridge {
   private readonly streamEntries: StreamEntryView[] = []
   private readonly stalledAgents = new Map<string, StalledAgentInfo>()
   private readonly agentErrors = new Map<string, string>()
-  private scoreTrajectory: ScorePointView[] = []
   private completion: CompletionSummaryView | null = null
   private capsReached = false
   private guardrailMaxTimeOverride: number | null | undefined = undefined
@@ -268,40 +189,6 @@ export class TuiOrchestratorBridge {
             this.reportActionError('expand', error)
           }
         },
-        onAcceptGate: async (proposalId, promotionMode) => {
-          try {
-            await this.orchestrator.acceptHumanGate(proposalId, {
-              strategy: mapPromotionModeToStrategy(promotionMode),
-            })
-            this.sync()
-          } catch (error) {
-            this.reportActionError('acceptGate', error)
-          }
-        },
-        onSteerGate: async (proposalId, feedback) => {
-          try {
-            await this.orchestrator.steerHumanGate(proposalId, feedback)
-            this.sync()
-          } catch (error) {
-            this.reportActionError('steerGate', error)
-          }
-        },
-        onExpandGate: async (proposalId) => {
-          try {
-            await this.orchestrator.expandHumanGate(proposalId)
-            this.sync()
-          } catch (error) {
-            this.reportActionError('expandGate', error)
-          }
-        },
-        onAcceptBest: async () => {
-          try {
-            await this.orchestrator.acceptCurrentBest()
-            this.sync()
-          } catch (error) {
-            this.reportActionError('acceptBest', error)
-          }
-        },
         onUpdateGuardrails: (patch) => {
           try {
             const updated = this.orchestrator.updateGuardrails?.(patch)
@@ -340,7 +227,6 @@ export class TuiOrchestratorBridge {
             ...(this.config !== undefined
               ? {
                   branchFactor: this.config.branchFactor,
-                  leadFraming: this.config.leadFraming,
                   maxDepth: this.config.maxDepth,
                   workspaceMode: this.config.workspaceMode,
                   sandbox: this.config.sandbox,
@@ -373,16 +259,7 @@ export class TuiOrchestratorBridge {
           this.quitReason = reason
           try {
             if (reason === 'user_quit') {
-              const run = this.store.isOpen ? this.store.getRun(this.runId) : null
-              const hasVerifiedNumericBest =
-                run !== null &&
-                run.verifyMode === 'numeric' &&
-                this.store.getBestVerifiedProposal(run.id, run.verifyDirection ?? 'max') !== null
-              if (hasVerifiedNumericBest) {
-                await this.orchestrator.cancel('Stopped by user from Exposure Record TUI')
-              } else {
-                await this.orchestrator.pause('Paused by user from Exposure Record TUI')
-              }
+              await this.orchestrator.pause('Paused by user from Exposure Record TUI')
             } else {
               await this.orchestrator.cancel('Interrupted by SIGINT')
             }
@@ -431,9 +308,7 @@ export class TuiOrchestratorBridge {
   private buildCompletionSummary(result: OrchestratorRunResult): CompletionSummaryView {
     const promotionTarget = formatPromotionTarget(result.promotion)
     const outcome: CompletionSummaryView['outcome'] =
-      result.outcome === 'solved' ||
-      result.outcome === 'accepted' ||
-      result.outcome === 'best_of_sprawl'
+      result.outcome === 'solved' || result.outcome === 'accepted'
         ? 'completed'
         : result.outcome === 'paused'
           ? 'paused'
@@ -465,22 +340,10 @@ export class TuiOrchestratorBridge {
         ? {
             winnerProposalId: result.winnerProposal.id,
             winnerSummary: result.winnerProposal.summary,
-            ...(result.winnerProposal.criticVerdict !== null
-              ? { criticVerdict: result.winnerProposal.criticVerdict }
-              : {}),
-            ...(result.winnerProposal.criticFeedback !== null
-              ? { criticFeedback: result.winnerProposal.criticFeedback }
-              : {}),
-            ...(result.winnerProposal.verifierScore !== null
-              ? { verifierScore: result.winnerProposal.verifierScore }
-              : {}),
             ...(result.winnerProposal.artifacts.length > 0
               ? { artifacts: result.winnerProposal.artifacts }
               : {}),
           }
-        : {}),
-      ...(result.run.verifyDirection !== null
-        ? { verifierDirection: result.run.verifyDirection }
         : {}),
       ...(diffStats !== undefined ? { diffStats } : {}),
       ...(promotionTarget !== undefined ? { promotionTarget } : {}),
@@ -558,12 +421,6 @@ export class TuiOrchestratorBridge {
 
     switch (event.type) {
       case 'run_started':
-        if (this.store.isOpen) {
-          this.scoreTrajectory = buildScoreTrajectoryFromStore(
-            event.run,
-            this.store.listProposals(event.runId),
-          )
-        }
         break
 
       case 'agent_output': {
@@ -697,18 +554,13 @@ export class TuiOrchestratorBridge {
       }
 
       case 'proposal_evaluated':
-        if (event.mode === 'critic' && event.criticResult !== undefined) {
-          const verdict = event.criticResult.verdict.toUpperCase()
-          const note = (event.criticResult.feedback ?? '').trim()
-          const detail = note.length > 0 ? ` — ${note}` : ''
-          this.pushStreamEntry({
-            agentId: event.proposal.agentId,
-            timestamp: formatClockTime(event.timestamp),
-            kind: 'system',
-            eventKind: 'system',
-            text: `Critic ${verdict}${detail}`,
-          })
-        }
+        this.pushStreamEntry({
+          agentId: event.proposal.agentId,
+          timestamp: formatClockTime(event.timestamp),
+          kind: 'system',
+          eventKind: 'system',
+          text: `Accepted solution proposal ${event.proposal.id}`,
+        })
         break
 
       case 'watchdog_stall_detected': {
@@ -730,21 +582,6 @@ export class TuiOrchestratorBridge {
           reason: event.reason,
           spawnCount,
         })
-        break
-      }
-
-      case 'score_improved': {
-        const deltaLabel = formatScoreDelta(event.score, event.previousBestScore, event.direction)
-        this.scoreTrajectory = [
-          ...this.scoreTrajectory,
-          {
-            label: `w${String(this.scoreTrajectory.length)}`,
-            score: event.score,
-            deltaLabel,
-            agentId: event.proposal.agentId,
-          },
-        ]
-        this.stalledAgents.delete(event.proposal.agentId)
         break
       }
 
@@ -790,7 +627,6 @@ export class TuiOrchestratorBridge {
         runId: this.runId,
         mode: 'non-repo',
         status: 'booting',
-        verifyMode: 'open-ended',
         branchFactor: 3,
         activeSlots: 0,
         maxConcurrent: 6,
@@ -810,7 +646,6 @@ export class TuiOrchestratorBridge {
     }
 
     let activeSlots = 0
-    let pendingGateState: HumanGateState | null = null
     let elapsedMs = now - Date.parse(run.createdAt)
     if (Number.isNaN(elapsedMs) || elapsedMs < 0) {
       elapsedMs = now - this.startedAtMs
@@ -819,40 +654,21 @@ export class TuiOrchestratorBridge {
     try {
       const snapshot = this.orchestrator.getSnapshot()
       activeSlots = snapshot.activeSlots
-      pendingGateState = snapshot.pendingHumanGate
       elapsedMs = snapshot.elapsedMs
     } catch {
       // Orchestrator may not have initialized its snapshot yet during booting.
-      pendingGateState = this.orchestrator.getPendingHumanGate()
     }
 
     const workers = this.store.listAgents(run.id, { role: 'worker' })
-    const proposals = this.store.listProposals(run.id)
     const channels = this.store.getChannelsByRun(run.id)
     const channelNameById = new Map<string, string>(
       channels.map((channel) => [channel.id, channel.name]),
     )
     const workerById = new Map<string, AgentRecord>(workers.map((agent) => [agent.id, agent]))
 
-    const direction = run.verifyDirection ?? 'max'
-    const bestScoreByAgent = collectBestScoreByAgent(proposals, direction)
-
     const winnerProposal =
       run.winnerProposalId !== null ? this.store.getProposal(run.winnerProposalId) : null
-    const leadingAgentId =
-      winnerProposal?.agentId ??
-      pendingGateState?.agent.id ??
-      this.scoreTrajectory[this.scoreTrajectory.length - 1]?.agentId ??
-      null
-
-    const baselineScore = this.scoreTrajectory[0]?.score ?? null
-    const latestPoint = this.scoreTrajectory[this.scoreTrajectory.length - 1]
-    const stopDelta =
-      latestPoint !== undefined
-        ? this.scoreTrajectory.length > 1 && baselineScore !== null
-          ? formatScoreDelta(latestPoint.score, baselineScore, direction)
-          : (latestPoint.deltaLabel ?? String(latestPoint.score))
-        : undefined
+    const leadingAgentId = winnerProposal?.agentId ?? null
 
     for (const stalledId of this.stalledAgents.keys()) {
       const worker = workerById.get(stalledId)
@@ -869,13 +685,6 @@ export class TuiOrchestratorBridge {
       const stallInfo = TERMINAL_AGENT_STATUSES.has(agent.status)
         ? undefined
         : this.stalledAgents.get(agent.id)
-      const score = bestScoreByAgent.get(agent.id)
-      const deltaLabel =
-        score !== undefined
-          ? baselineScore !== null && score !== baselineScore
-            ? formatScoreDelta(score, baselineScore, direction)
-            : String(score)
-          : undefined
       const errorReason = this.agentErrors.get(agent.id)
       const scopedChannelName =
         agent.scopedChannelId !== null ? channelNameById.get(agent.scopedChannelId) : undefined
@@ -894,8 +703,6 @@ export class TuiOrchestratorBridge {
         ...(stallInfo !== undefined && stallInfo.spawnCount > 0
           ? { stallSpawnCount: stallInfo.spawnCount }
           : {}),
-        ...(score !== undefined ? { score } : {}),
-        ...(deltaLabel !== undefined ? { deltaLabel } : {}),
         ageLabel: formatRelativeAge(agent.lastActivityAt, now),
         ...(errorReason !== undefined ? { errorReason } : {}),
         ...(agent.scopedChannelId !== null ? { scopedChannelId: agent.scopedChannelId } : {}),
@@ -912,27 +719,17 @@ export class TuiOrchestratorBridge {
       nowMs: now,
     })
 
-    const pendingGate = mapHumanGateView(pendingGateState, stopDelta, workers)
     let urgency: UrgencyBannerView | null = null
-    if (pendingGate !== null) {
+    const firstStalled = this.stalledAgents.entries().next().value
+    if (firstStalled !== undefined) {
+      const [stalledAgentId, stallInfo] = firstStalled
       urgency = {
-        kind: 'human_gate',
-        agentId: pendingGate.agentId,
-        summary: pendingGate.summary,
-        actionsHint: '[a] Accept · [s] Steer · [e] Expand',
-      }
-    } else {
-      const firstStalled = this.stalledAgents.entries().next().value
-      if (firstStalled !== undefined) {
-        const [stalledAgentId, stallInfo] = firstStalled
-        urgency = {
-          kind: 'critical_stall',
-          agentId: stalledAgentId,
-          summary:
-            stallInfo.spawnCount > 0
-              ? `Stall (${stallInfo.reason}) → spawning N=${String(stallInfo.spawnCount)}`
-              : `Branch stalled (${stallInfo.reason})`,
-        }
+        kind: 'critical_stall',
+        agentId: stalledAgentId,
+        summary:
+          stallInfo.spawnCount > 0
+            ? `Stall (${stallInfo.reason}) → spawning N=${String(stallInfo.spawnCount)}`
+            : `Branch stalled (${stallInfo.reason})`,
       }
     }
 
@@ -968,18 +765,13 @@ export class TuiOrchestratorBridge {
               (entry): entry is string => typeof entry === 'string',
             )
           : []
-    const criticProfileName = this.config?.pool.criticProfile?.name
 
     const settings: LiveSettingsState = {
       workspaceMode: run.workspaceMode,
       sandbox: persistedSandbox,
-      ...(run.verifyCmd !== null ? { verifyCmd: run.verifyCmd } : {}),
-      ...(run.verifyDirection !== null ? { verifyDirection: run.verifyDirection } : {}),
-      ...(run.targetScore !== null ? { targetScore: run.targetScore } : {}),
       ...(persistedMaxTime !== undefined ? { maxTimeMs: persistedMaxTime } : {}),
       ...(persistedMaxCost !== undefined ? { maxCost: persistedMaxCost } : {}),
       activePoolNames,
-      ...(criticProfileName !== undefined ? { criticProfileName } : {}),
       defaultSaveScope: 'project',
       theme: this.app?.getThemePreference() ?? this.config?.theme ?? 'auto',
     }
@@ -988,7 +780,6 @@ export class TuiOrchestratorBridge {
       runId: run.id,
       mode: run.mode,
       status,
-      verifyMode: resolveRunVerifyMode(run),
       branchFactor: run.branchFactor,
       activeSlots,
       maxConcurrent: run.maxConcurrent,
@@ -996,7 +787,6 @@ export class TuiOrchestratorBridge {
       maxAgents: run.maxAgents,
       currentDepth,
       maxDepth: run.maxDepth,
-      ...(stopDelta !== undefined ? { stopDelta } : {}),
       elapsedLabel: formatElapsedLabel(elapsedMs),
       capsReached: this.capsReached || totalWorkers >= run.maxAgents,
       agents: agentViews,
@@ -1004,9 +794,7 @@ export class TuiOrchestratorBridge {
       findings,
       deadEnds,
       streamEntries: [...this.streamEntries],
-      ...(this.scoreTrajectory.length > 0 ? { scoreTrajectory: [...this.scoreTrajectory] } : {}),
       urgency,
-      pendingGate,
       completion: this.completion,
       settings,
       ...(this.canReturnToLauncher ? { canReturnToLauncher: true } : {}),

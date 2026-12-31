@@ -12,14 +12,12 @@ import type {
   RunRecord,
   SprawlStore,
 } from '@/store/index'
-import type { CriticEvaluationResult, ObjectiveVerificationResult } from '@/verify/types'
 import type { WorkspaceManager } from '@/workspace/manager'
-import type { PromoteResult, RepoPromotionStrategy, WorkspaceDiffStats } from '@/workspace/types'
+import type { PromoteResult, RepoPromotionStrategy } from '@/workspace/types'
 
 export const DEFAULT_WATCHDOG_INTERVAL_MS = 5_000
 export const DEFAULT_STALL_TURN_BUDGET = 8
 export const DEFAULT_LEAD_FRAMING_TURN_BUDGET = 2
-export const DEFAULT_MAX_LEAD_CRITIC_REVISIONS = 3
 export const DEFAULT_STALL_IDLE_MS = 180_000
 export const DEFAULT_AGENT_STOP_GRACE_MS = 3_000
 export const DEFAULT_COMPLETED_SELF_STOP_GRACE_MS = 10_000
@@ -32,7 +30,6 @@ export type OrchestratorErrorCode =
   | 'PROPOSAL_NOT_FOUND'
   | 'INVALID_STATE'
   | 'CAP_EXHAUSTED'
-  | 'HUMAN_GATE_NOT_PENDING'
   | 'ALREADY_STARTED'
 
 export class OrchestratorError extends Error {
@@ -55,7 +52,6 @@ export class OrchestratorError extends Error {
 export type OrchestratorOutcome =
   | 'solved'
   | 'accepted'
-  | 'best_of_sprawl'
   | 'caps_exhausted'
   | 'unsolved'
   | 'paused'
@@ -70,16 +66,10 @@ export type OrchestratorSteerTarget =
   | { readonly scope: 'global' }
   | { readonly scope: 'agent'; readonly agentId: string }
 
-export interface RootHypothesisSpec {
-  readonly hypothesis: string
-  readonly angle: string
-  readonly profile?: string
-}
-
 export interface WatchdogConfig {
   /** Interval between periodic watchdog sweeps in milliseconds. */
   readonly intervalMs?: number
-  /** Default max turns without novel #findings or score improvement before stalling. */
+  /** Default max turns without novel #findings before stalling. */
   readonly defaultTurnBudget?: number
   /** Max framing turns for unexpanded root coordinator `a0` before watchdog fallback expansion. Default 2. */
   readonly leadFramingTurnBudget?: number
@@ -91,19 +81,8 @@ export interface WatchdogConfig {
   readonly idleMsByDepth?: Readonly<Record<number, number>>
   /** Max automatic watchdog expansions per agent before marking exhausted. Default 1. */
   readonly maxAutoExpansionsPerAgent?: number
-  /** Max consecutive Critic rejections that refresh depth-0 lead coordinator turn budget without intervening child spawns or novel #findings. Default 3. */
-  readonly maxLeadCriticRevisions?: number
   /** Timeout for optional synthesizer turn when generating diverse children. */
   readonly synthesizerTimeoutMs?: number
-}
-
-export interface HumanGateState {
-  readonly proposal: ProposalRecord
-  readonly agent: AgentRecord
-  readonly criticResult: CriticEvaluationResult | null
-  readonly diffStats: WorkspaceDiffStats | null
-  readonly keyFindings: readonly MessageRecord[]
-  readonly openedAt: string
 }
 
 export interface OrchestratorEventBase {
@@ -157,7 +136,7 @@ export type OrchestratorEvent =
       readonly parentId: string
       readonly scopedChannelId: string
       readonly children: readonly AgentRecord[]
-      readonly source: 'agent' | 'watchdog' | 'manual' | 'human_gate'
+      readonly source: 'agent' | 'watchdog' | 'manual'
     })
   | (OrchestratorEventBase & {
       readonly type: 'branch_pruned'
@@ -181,27 +160,7 @@ export type OrchestratorEvent =
   | (OrchestratorEventBase & {
       readonly type: 'proposal_evaluated'
       readonly proposal: ProposalRecord
-      readonly mode: 'pass-fail' | 'numeric' | 'critic'
-      readonly objectiveResult?: ObjectiveVerificationResult
-      readonly criticResult?: CriticEvaluationResult
-    })
-  | (OrchestratorEventBase & {
-      readonly type: 'score_improved'
-      readonly proposal: ProposalRecord
-      readonly score: number
-      readonly previousBestScore: number | null
-      readonly direction: 'max' | 'min'
-      readonly targetScoreReached: boolean
-    })
-  | (OrchestratorEventBase & {
-      readonly type: 'human_gate_opened'
-      readonly gate: HumanGateState
-    })
-  | (OrchestratorEventBase & {
-      readonly type: 'human_gate_resolved'
-      readonly proposalId: string
-      readonly decision: 'accepted' | 'steered' | 'expanded'
-      readonly feedback?: string
+      readonly verdict: 'accepted'
     })
   | (OrchestratorEventBase & {
       readonly type: 'watchdog_stall_detected'
@@ -236,8 +195,6 @@ export interface SwarmOrchestratorOptions {
   readonly runId?: string
   /** Set `true` to recover and resume an existing persisted run from `state.db`. */
   readonly resume?: boolean
-  /** Optional custom root cohort hypotheses/angles (used for direct cold-start root workers). */
-  readonly rootHypotheses?: readonly RootHypothesisSpec[]
   /** Optional directory containing `sprawl-ctl` binary to prepend to child `PATH`. */
   readonly ctlBinDir?: string
   /** Loopback bind host for LocalMcpServer (default `127.0.0.1`). */
@@ -248,28 +205,14 @@ export interface SwarmOrchestratorOptions {
   readonly env?: Readonly<Record<string, string>>
   /** Watchdog tuning (intervals, turn/idle budgets). */
   readonly watchdog?: WatchdogConfig
-  /** Timeout for objective verifier commands (ms). */
-  readonly verifierTimeoutMs?: number
-  /** Timeout for Adversarial Critic sessions (ms). */
-  readonly criticTimeoutMs?: number
   /** Grace window before SIGKILL when stopping child agent processes (ms). */
   readonly stopGraceMs?: number
   /** Grace window before stopping a hung live session whose DB status is already `completed` (ms). */
   readonly completedSelfStopGraceMs?: number
-  /**
-   * When true, Critic-approved proposals auto-accept without pausing at Human Gate.
-   * Defaults to `config.headless`.
-   */
-  readonly autoApproveHumanGate?: boolean
   /** Repo mode promotion strategy (default `'branch'`). */
   readonly promotionStrategy?: RepoPromotionStrategy
   /** Optional output directory override for non-repo export / report export. */
   readonly outputDir?: string
-  /**
-   * When true in numeric mode, graceful cancel promotes the current best candidate
-   * instead of marking the run cancelled without promotion. Defaults to `false`.
-   */
-  readonly promoteBestOnCancel?: boolean
   /**
    * Optional hook to synthesize `N` diverse children during watchdog / manual expansion.
    * If omitted, the orchestrator runs a short synthesizer turn (or falls back deterministically).
@@ -303,8 +246,6 @@ export interface OrchestratorSnapshot {
   readonly totalTokensOut: number
   readonly totalCostUsd: number
   readonly elapsedMs: number
-  readonly pendingHumanGate: HumanGateState | null
-  readonly bestProposal: ProposalRecord | null
   readonly mcpBaseUrl: string | null
 }
 

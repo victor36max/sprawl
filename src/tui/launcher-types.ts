@@ -1,6 +1,5 @@
 import {
   AUTO_DETECT_HARNESSES,
-  DEFAULT_RUN_CONFIG,
   formatDurationMs,
   parseDurationMs,
   profileToConfigInput,
@@ -12,19 +11,15 @@ import {
   type HarnessProfileInput,
   type LauncherConfigDraft,
   type ThemeMode,
-  type VerifyDirection,
   type WorkspaceModeOption,
 } from '@/config/index'
 import type { HatchState, RunMode, RunStatus } from './types'
 
 export type LauncherTab = 'new-run' | 'recent-runs'
 
-export type LauncherVerifyMode = 'none' | 'pass-fail' | 'numeric'
-
 export interface LauncherDraftConfig {
   readonly prompt: string
   readonly branchFactor: number
-  readonly leadFraming: boolean
   readonly maxDepth: number
   readonly maxAgents: number
   readonly maxConcurrent: number
@@ -33,11 +28,6 @@ export interface LauncherDraftConfig {
   readonly profiles: Readonly<Record<string, HarnessProfile>>
   readonly activePool: readonly string[]
   readonly detectedHarnesses: readonly AutoDetectHarnessKind[]
-  readonly criticProfile?: string
-  readonly verifyMode: LauncherVerifyMode
-  readonly verifyCmd: string
-  readonly direction: VerifyDirection
-  readonly targetScoreRaw: string
   readonly maxTimeRaw: string
   readonly maxCostRaw: string
   readonly saveScope: ConfigScope
@@ -54,8 +44,6 @@ export interface RecentRunItem {
   readonly maxAgents: number
   readonly maxDepthReached: number
   readonly maxDepth: number
-  readonly bestScore: number | null
-  readonly verifyDirection: VerifyDirection | null
   readonly updatedAt: string
   readonly ageLabel: string
   readonly reportPath: string | null
@@ -68,7 +56,6 @@ export type LauncherAction =
       readonly overrides: CliConfigOverrides
       readonly configFile: ConfigFile
       readonly profiles: Readonly<Record<string, HarnessProfile>>
-      readonly criticProfile?: string
     }
   | { readonly kind: 'resume'; readonly runId: string }
   | { readonly kind: 'follow-up'; readonly runId: string; readonly prompt: string }
@@ -82,7 +69,6 @@ export type ValidateLauncherDraftResult =
       readonly overrides: CliConfigOverrides
       readonly configFile: ConfigFile
       readonly profiles: Readonly<Record<string, HarnessProfile>>
-      readonly criticProfile?: string
     }
   | {
       readonly ok: false
@@ -189,12 +175,10 @@ export function isFollowUpEligibleRunStatus(status: RunStatus): boolean {
 
 export function createLauncherDraft(source: LauncherConfigDraft): LauncherDraftConfig {
   const { merged } = source
-  const verifyMode: LauncherVerifyMode = merged.verify !== undefined ? merged.verifyMode : 'none'
 
   return {
     prompt: '',
     branchFactor: merged.branchFactor,
-    leadFraming: merged.leadFraming,
     maxDepth: merged.maxDepth,
     maxAgents: merged.maxAgents,
     maxConcurrent: merged.maxConcurrent,
@@ -203,11 +187,6 @@ export function createLauncherDraft(source: LauncherConfigDraft): LauncherDraftC
     profiles: { ...source.availableProfiles },
     activePool: [...source.activePoolNames],
     detectedHarnesses: [...source.detectedHarnesses],
-    ...(source.criticProfileName !== undefined ? { criticProfile: source.criticProfileName } : {}),
-    verifyMode,
-    verifyCmd: merged.verify ?? '',
-    direction: merged.direction,
-    targetScoreRaw: merged.targetScore !== undefined ? String(merged.targetScore) : '',
     maxTimeRaw: merged.maxTimeMs !== undefined ? formatDurationMs(merged.maxTimeMs) : '',
     maxCostRaw: merged.maxCost !== undefined ? String(merged.maxCost) : '',
     saveScope: source.defaultScope,
@@ -235,42 +214,22 @@ export function buildConfigFileFromDraft(draft: LauncherDraftConfig): ConfigFile
     }
   }
 
-  const verifyCmd = draft.verifyCmd.trim()
   const maxTimeRaw = draft.maxTimeRaw.trim()
   const maxCostRaw = draft.maxCostRaw.trim().replace(/^\$/, '')
-  const targetScoreRaw = draft.targetScoreRaw.trim()
-
   const parsedMaxCost = maxCostRaw.length > 0 ? Number(maxCostRaw) : undefined
-  const parsedTargetScore = targetScoreRaw.length > 0 ? Number(targetScoreRaw) : undefined
 
   const config: ConfigFile = {
     branchFactor: draft.branchFactor,
-    leadFraming: draft.leadFraming,
     maxDepth: draft.maxDepth,
     maxAgents: draft.maxAgents,
     maxConcurrent: draft.maxConcurrent,
     workspaceMode: draft.workspaceMode,
     sandbox: draft.sandbox,
     ...(draft.activePool.length > 0 ? { defaultPool: [...draft.activePool] } : {}),
-    ...(draft.criticProfile !== undefined && draft.criticProfile.length > 0
-      ? { criticProfile: draft.criticProfile }
-      : {}),
     ...(Object.keys(profilesRecord).length > 0 ? { profiles: profilesRecord } : {}),
     ...(maxTimeRaw.length > 0 ? { maxTime: maxTimeRaw } : {}),
     ...(parsedMaxCost !== undefined && Number.isFinite(parsedMaxCost) && parsedMaxCost > 0
       ? { maxCost: parsedMaxCost }
-      : {}),
-    ...(draft.verifyMode !== 'none' && verifyCmd.length > 0
-      ? {
-          verify: verifyCmd,
-          verifyMode: draft.verifyMode,
-          ...(draft.verifyMode === 'numeric' ? { direction: draft.direction } : {}),
-          ...(draft.verifyMode === 'numeric' &&
-          parsedTargetScore !== undefined &&
-          Number.isFinite(parsedTargetScore)
-            ? { targetScore: parsedTargetScore }
-            : {}),
-        }
       : {}),
   }
 
@@ -305,24 +264,6 @@ export function validateLauncherDraft(
     )
   }
 
-  const verifyCmd = draft.verifyCmd.trim()
-  if (draft.verifyMode !== 'none' && verifyCmd.length === 0) {
-    errors.push(`Verify mode "${draft.verifyMode}" requires a non-empty verifier command.`)
-  }
-
-  let targetScore: number | undefined
-  const targetScoreRaw = draft.targetScoreRaw.trim()
-  if (draft.verifyMode !== 'none' && targetScoreRaw.length > 0) {
-    const parsed = Number(targetScoreRaw)
-    if (!Number.isFinite(parsed)) {
-      errors.push(`Invalid target score "${targetScoreRaw}": expected a finite number.`)
-    } else if (draft.verifyMode !== 'numeric' || verifyCmd.length === 0) {
-      errors.push('Target score requires verify mode "numeric" with a verifier command.')
-    } else {
-      targetScore = parsed
-    }
-  }
-
   let maxTimeMs: number | undefined
   const parsedTime = parseOptionalDurationInput(draft.maxTimeRaw)
   if (!parsedTime.ok) {
@@ -345,7 +286,6 @@ export function validateLauncherDraft(
 
   const overrides: CliConfigOverrides = {
     branchFactor: draft.branchFactor,
-    leadFraming: draft.leadFraming,
     maxDepth: draft.maxDepth,
     maxAgents: draft.maxAgents,
     maxConcurrent: draft.maxConcurrent,
@@ -356,17 +296,6 @@ export function validateLauncherDraft(
     headless: false,
     ...(maxTimeMs !== undefined ? { maxTimeMs } : {}),
     ...(maxCost !== undefined ? { maxCost } : {}),
-    ...(draft.verifyMode !== 'none'
-      ? {
-          verify: verifyCmd,
-          verifyMode: draft.verifyMode,
-          direction: draft.direction,
-          ...(targetScore !== undefined ? { targetScore } : {}),
-        }
-      : {
-          verifyMode: DEFAULT_RUN_CONFIG.verifyMode,
-          direction: DEFAULT_RUN_CONFIG.direction,
-        }),
   }
 
   const configFile = buildConfigFileFromDraft(draft)
@@ -377,6 +306,5 @@ export function validateLauncherDraft(
     overrides,
     configFile,
     profiles: { ...draft.profiles },
-    ...(draft.criticProfile !== undefined ? { criticProfile: draft.criticProfile } : {}),
   }
 }

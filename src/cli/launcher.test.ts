@@ -171,7 +171,6 @@ describe('cli/launcher', () => {
 
     expect(runs[1]?.id).toBe('run-20261230-older')
     expect(runs[1]?.status).toBe('completed')
-    expect(runs[1]?.bestScore).toBe(88.5)
     expect(runs[1]?.maxDepthReached).toBe(1)
     expect(runs[1]?.ageLabel).toBe('2h')
   })
@@ -239,9 +238,8 @@ describe('cli/launcher', () => {
         launcherCount += 1
         if (launcherCount === 1) {
           queueMicrotask(() => {
-            // Edit a setting (Tab -> Max depth down x2 -> Space cycles 3 -> 4) -> auto-persists without Ctrl+S
+            // Edit a setting (Tab -> Max depth down x1 -> Space cycles 3 -> 4) -> auto-persists without Ctrl+S
             term1.sendInput('\t')
-            term1.sendInput('\u001b[B')
             term1.sendInput('\u001b[B')
             term1.sendInput(' ')
             // Switch to Recent Runs via Alt+2 and press 'i' to inspect
@@ -285,10 +283,7 @@ describe('cli/launcher', () => {
       ['agy', driver],
       ['pi', driver],
     ])
-    const passScript = join(projectDir, 'pass.js')
-    writeFileSync(passScript, 'process.exit(0)\n', 'utf8')
 
-    // Pre-configure pass-fail verifier in project config so launched run finishes deterministically
     writeFileSync(
       join(projectDir, '.sprawl', 'config.json'),
       JSON.stringify({
@@ -296,8 +291,6 @@ describe('cli/launcher', () => {
         maxDepth: 1,
         maxAgents: 4,
         maxConcurrent: 2,
-        verify: `"${process.execPath}" "${passScript}"`,
-        verifyMode: 'pass-fail',
         defaultPool: ['agy'],
       }),
       'utf8',
@@ -334,7 +327,7 @@ describe('cli/launcher', () => {
 
     expect(launchRes.exitCode).toBe(0)
     expect(launchRes.runId).toBe('run-from-launcher')
-    expect(launchRes.orchestratorResult?.outcome).toBe('solved')
+    expect(launchRes.orchestratorResult?.outcome).toBe('accepted')
 
     // 3. Test Resuming a paused run from Recent Runs via Enter
     const pausedRunDir = resolveRunDirectory('run-paused-resume', { cwd: projectDir, homeDir })
@@ -349,8 +342,6 @@ describe('cli/launcher', () => {
       maxDepth: 1,
       maxAgents: 4,
       maxConcurrent: 2,
-      verifyCmd: `"${process.execPath}" "${passScript}"`,
-      verifyMode: 'pass-fail',
     })
     pausedStore.updateRunStatus('run-paused-resume', 'paused_human')
     pausedStore.close()
@@ -384,17 +375,17 @@ describe('cli/launcher', () => {
 
     expect(resumeRes.exitCode).toBe(0)
     expect(resumeRes.runId).toBe('run-paused-resume')
-    expect(resumeRes.orchestratorResult?.outcome).toBe('solved')
+    expect(resumeRes.orchestratorResult?.outcome).toBe('accepted')
   })
 
-  it('respects cleared verify, targetScore, maxTime, maxCost, and criticProfile from Launcher even when persisted in config.json', () => {
+  it('respects cleared maxTime and maxCost from Launcher even when persisted in config.json and tolerates legacy keys', () => {
     const root = makeTempDir('sprawl-launcher-clear-')
     const projectDir = join(root, 'project')
     const homeDir = join(root, 'home')
     mkdirSync(join(projectDir, '.sprawl'), { recursive: true })
     mkdirSync(homeDir, { recursive: true })
 
-    // Persist optional fields in project config (including targetScore + criticProfile)
+    // Persist optional fields in project config (including legacy removed keys)
     writeFileSync(
       join(projectDir, '.sprawl', 'config.json'),
       JSON.stringify({
@@ -402,6 +393,7 @@ describe('cli/launcher', () => {
         maxDepth: 2,
         maxAgents: 10,
         maxConcurrent: 4,
+        leadFraming: false,
         verify: './bench.sh',
         verifyMode: 'numeric',
         direction: 'max',
@@ -420,20 +412,14 @@ describe('cli/launcher', () => {
       detectAvailable: () => ['agy', 'pi'],
     })
     const initialDraft = createLauncherDraft(configDraft)
-    expect(initialDraft.verifyMode).toBe('numeric')
-    expect(initialDraft.targetScoreRaw).toBe('95')
     expect(initialDraft.maxTimeRaw).toBe('30m')
     expect(initialDraft.maxCostRaw).toBe('12')
-    expect(initialDraft.criticProfile).toBe('pi')
 
-    // User switches verifyMode to 'none' (leaving stale targetScoreRaw or clearing fields) and clears maxTime/maxCost/criticProfile
-    const { criticProfile: _clearedCritic, ...restDraft } = initialDraft
+    // User clears maxTime/maxCost and customizes agy effort
     const validated = validateLauncherDraft(
       {
-        ...restDraft,
-        prompt: 'Open-ended design without verifier or caps',
-        verifyMode: 'none',
-        verifyCmd: '',
+        ...initialDraft,
+        prompt: 'Open-ended design without caps',
         maxTimeRaw: '',
         maxCostRaw: '',
         profiles: {
@@ -455,24 +441,18 @@ describe('cli/launcher', () => {
         overrides: validated.overrides,
         configFile: validated.configFile,
         profiles: validated.profiles,
-        ...(validated.criticProfile !== undefined
-          ? { criticProfile: validated.criticProfile }
-          : {}),
       },
       configDraft,
       () => ['agy', 'pi'],
     )
 
-    expect(resolved.verify).toBeUndefined()
-    expect(resolved.targetScore).toBeUndefined()
     expect(resolved.maxTimeMs).toBeUndefined()
     expect(resolved.maxCost).toBeUndefined()
-    expect(resolved.criticProfile).toBeUndefined()
     expect(resolved.profiles['agy']?.effort).toBe('high')
     expect(resolved.pool.profiles.find((p) => p.name === 'agy')?.effort).toBe('high')
   })
 
-  it('preserves non-launcher keys (output, headless) while deleting cleared optional launcher keys on auto-save', async () => {
+  it('preserves non-launcher keys (output, headless) while deleting cleared optional launcher keys and stripping legacy keys on auto-save', async () => {
     const root = makeTempDir('sprawl-launcher-save-merge-')
     const projectDir = join(root, 'project')
     const homeDir = join(root, 'home')
@@ -488,6 +468,7 @@ describe('cli/launcher', () => {
           maxDepth: 2,
           maxAgents: 12,
           maxConcurrent: 4,
+          leadFraming: false,
           verify: './bench.sh',
           verifyMode: 'numeric',
           direction: 'min',
@@ -520,8 +501,8 @@ describe('cli/launcher', () => {
         queueMicrotask(() => {
           // Tab to settings pane
           terminal.sendInput('\t')
-          // Index 7: Harness pool -> open, edit agy (index 0), pick (CLI default) to clear model, exit
-          for (let i = 0; i < 7; i += 1) {
+          // Index 6: Harness pool -> open, edit agy (index 0), pick (CLI default) to clear model, exit
+          for (let i = 0; i < 6; i += 1) {
             terminal.sendInput('\u001b[B')
           }
           terminal.sendInput('\r')
@@ -532,23 +513,12 @@ describe('cli/launcher', () => {
           terminal.sendInput('\r') // select (CLI default) -> clears model
           terminal.sendInput('\u001b') // back to harness pool list
           terminal.sendInput('\u001b') // exit harness pool submenu
-          // Index 7: Critic profile -> cycle pi -> claude -> codex -> opencode -> auto
+          // Index 7: Max time -> clear
           terminal.sendInput('\u001b[B')
-          terminal.sendInput(' ')
-          terminal.sendInput(' ')
-          terminal.sendInput(' ')
-          terminal.sendInput(' ')
-          // Index 8: Verify mode -> numeric -> none
-          terminal.sendInput('\u001b[B')
-          terminal.sendInput(' ')
-          // Index 12: Max time (down x4: verifyCmd, direction, targetScore, maxTime) -> clear
-          for (let i = 0; i < 4; i += 1) {
-            terminal.sendInput('\u001b[B')
-          }
           terminal.sendInput('\r')
           terminal.sendInput('\u0015')
           terminal.sendInput('\r')
-          // Index 13: Max cost -> clear (auto-saves automatically without Ctrl+S)
+          // Index 8: Max cost -> clear (auto-saves automatically without Ctrl+S)
           terminal.sendInput('\u001b[B')
           terminal.sendInput('\r')
           terminal.sendInput('\u0015')
@@ -565,6 +535,7 @@ describe('cli/launcher', () => {
       .parse(JSON.parse(readFileSync(configPath, 'utf8')))
     expect(rawSaved['output']).toBe('./custom-out')
     expect(rawSaved['headless']).toBe(true)
+    expect(rawSaved['leadFraming']).toBeUndefined()
     expect(rawSaved['verify']).toBeUndefined()
     expect(rawSaved['verifyMode']).toBeUndefined()
     expect(rawSaved['direction']).toBeUndefined()
@@ -581,11 +552,8 @@ describe('cli/launcher', () => {
     })
     expect(reloaded.output).toBe('./custom-out')
     expect(reloaded.headless).toBe(true)
-    expect(reloaded.verify).toBeUndefined()
-    expect(reloaded.targetScore).toBeUndefined()
     expect(reloaded.maxTimeMs).toBeUndefined()
     expect(reloaded.maxCost).toBeUndefined()
-    expect(reloaded.criticProfile).toBeUndefined()
     expect(reloaded.profiles['agy']).toBeUndefined()
   })
 
@@ -595,9 +563,6 @@ describe('cli/launcher', () => {
     const homeDir = join(root, 'home')
     mkdirSync(projectDir, { recursive: true })
     mkdirSync(homeDir, { recursive: true })
-
-    const passScript = join(projectDir, 'pass.js')
-    writeFileSync(passScript, 'process.exit(0)\n', 'utf8')
 
     const runDir = resolveRunDirectory('run-completed-followup', { cwd: projectDir, homeDir })
     const store = SprawlStore.openForRunDir(runDir)
@@ -611,8 +576,6 @@ describe('cli/launcher', () => {
       maxDepth: 1,
       maxAgents: 4,
       maxConcurrent: 2,
-      verifyCmd: `"${process.execPath}" "${passScript}"`,
-      verifyMode: 'pass-fail',
     })
     store.createAgent({
       id: 'a0',
@@ -665,7 +628,7 @@ describe('cli/launcher', () => {
 
     expect(result.exitCode).toBe(0)
     expect(result.runId).toBe('run-completed-followup')
-    expect(result.orchestratorResult?.outcome).toBe('solved')
+    expect(result.orchestratorResult?.outcome).toBe('accepted')
   })
 
   it('adds a second agy profile via VirtualTerminal, picks a discovered model, sets thinking level, and auto-persists without Ctrl+S', async () => {
@@ -692,9 +655,9 @@ describe('cli/launcher', () => {
           : [],
       onLauncherCreated: () => {
         setTimeout(() => {
-          // Tab to settings -> move to Harness pool (down x7) -> Enter
+          // Tab to settings -> move to Harness pool (down x6) -> Enter
           term.sendInput('\t')
-          for (let i = 0; i < 7; i += 1) {
+          for (let i = 0; i < 6; i += 1) {
             term.sendInput('\u001b[B')
           }
           term.sendInput('\r')
@@ -760,9 +723,9 @@ describe('cli/launcher', () => {
         seenAppearance = launcher.getThemeAppearance()
         seenPreference = launcher.getThemePreference()
         setTimeout(() => {
-          // Tab to settings -> move down x16 to Theme -> toggle light -> auto -> dark (auto-saves globally!)
+          // Tab to settings -> move down x10 to Theme -> toggle light -> auto -> dark (auto-saves globally!)
           term.sendInput('\t')
-          for (let i = 0; i < 16; i += 1) {
+          for (let i = 0; i < 10; i += 1) {
             term.sendInput('\u001b[B')
           }
           term.sendInput(' ') // light -> auto
@@ -797,8 +760,6 @@ describe('cli/launcher', () => {
     mkdirSync(join(projectDir, '.sprawl'), { recursive: true })
     mkdirSync(homeDir, { recursive: true })
 
-    const passScript = join(projectDir, 'pass.js')
-    writeFileSync(passScript, 'process.exit(0)\n', 'utf8')
     writeFileSync(
       join(projectDir, '.sprawl', 'config.json'),
       JSON.stringify({
@@ -806,8 +767,6 @@ describe('cli/launcher', () => {
         maxDepth: 1,
         maxAgents: 4,
         maxConcurrent: 2,
-        verify: `"${process.execPath}" "${passScript}"`,
-        verifyMode: 'pass-fail',
         defaultPool: ['agy'],
       }),
       'utf8',
@@ -904,7 +863,7 @@ describe('cli/launcher', () => {
 
     expect(res.exitCode).toBe(0)
     expect(res.runId).toBe('run-loop-second')
-    expect(res.orchestratorResult?.outcome).toBe('solved')
+    expect(res.orchestratorResult?.outcome).toBe('accepted')
     expect(launcherIterations).toBe(2)
     expect(launcherActiveTabs).toEqual(['new-run', 'new-run'])
     expect(launcherThemes).toEqual([
@@ -939,8 +898,6 @@ describe('cli/launcher', () => {
     mkdirSync(join(projectDir, '.sprawl'), { recursive: true })
     mkdirSync(homeDir, { recursive: true })
 
-    const passScript = join(projectDir, 'pass.js')
-    writeFileSync(passScript, 'process.exit(0)\n', 'utf8')
     writeFileSync(
       join(projectDir, '.sprawl', 'config.json'),
       JSON.stringify({
@@ -948,8 +905,6 @@ describe('cli/launcher', () => {
         maxDepth: 1,
         maxAgents: 4,
         maxConcurrent: 2,
-        verify: `"${process.execPath}" "${passScript}"`,
-        verifyMode: 'pass-fail',
         defaultPool: ['agy'],
       }),
       'utf8',
@@ -1085,7 +1040,7 @@ describe('cli/launcher', () => {
       onOrchestratorCreated: (orchestrator) => {
         if (midRunTuiCount >= 1) {
           orchestrator.onEvent((event) => {
-            if (event.type === 'run_finished' && event.outcome === 'solved') {
+            if (event.type === 'run_finished' && event.outcome === 'accepted') {
               setTimeout(() => {
                 // Return to Launcher after resumed run completes
                 term.sendInput('n')
@@ -1111,8 +1066,6 @@ describe('cli/launcher', () => {
     mkdirSync(join(projectDir, '.sprawl'), { recursive: true })
     mkdirSync(homeDir, { recursive: true })
 
-    const passScript = join(projectDir, 'pass.js')
-    writeFileSync(passScript, 'process.exit(0)\n', 'utf8')
     writeFileSync(
       join(projectDir, '.sprawl', 'config.json'),
       JSON.stringify({
@@ -1120,8 +1073,6 @@ describe('cli/launcher', () => {
         maxDepth: 1,
         maxAgents: 4,
         maxConcurrent: 2,
-        verify: `"${process.execPath}" "${passScript}"`,
-        verifyMode: 'pass-fail',
         defaultPool: ['agy'],
       }),
       'utf8',
@@ -1174,9 +1125,6 @@ describe('cli/launcher', () => {
     mkdirSync(projectDir, { recursive: true })
     mkdirSync(homeDir, { recursive: true })
 
-    const passScript = join(projectDir, 'pass.js')
-    writeFileSync(passScript, 'process.exit(0)\n', 'utf8')
-
     const runDir = resolveRunDirectory('run-followup-return', { cwd: projectDir, homeDir })
     const store = SprawlStore.openForRunDir(runDir)
     const created = store.createRun({
@@ -1189,8 +1137,6 @@ describe('cli/launcher', () => {
       maxDepth: 1,
       maxAgents: 4,
       maxConcurrent: 2,
-      verifyCmd: `"${process.execPath}" "${passScript}"`,
-      verifyMode: 'pass-fail',
     })
     store.createAgent({
       id: 'a0',
@@ -1264,9 +1210,6 @@ describe('cli/launcher', () => {
     mkdirSync(otherProjectDir, { recursive: true })
     mkdirSync(homeDir, { recursive: true })
 
-    const passScript = join(projectDir, 'pass.js')
-    writeFileSync(passScript, 'process.exit(0)\n', 'utf8')
-
     // Seed project .sprawl/config.json with a stale theme key to confirm theme change clears it
     writeFileSync(
       join(projectDir, '.sprawl', 'config.json'),
@@ -1275,8 +1218,6 @@ describe('cli/launcher', () => {
         maxDepth: 1,
         maxAgents: 6,
         maxConcurrent: 2,
-        verify: `"${process.execPath}" "${passScript}"`,
-        verifyMode: 'pass-fail',
         defaultPool: ['agy'],
         theme: 'dark',
       }),
@@ -1293,7 +1234,6 @@ describe('cli/launcher', () => {
     let reloadedDraftAfterReturn:
       | {
           branchFactor: number
-          leadFraming: boolean
           maxDepth: number
           theme: string
           activePool: readonly string[]
@@ -1317,19 +1257,17 @@ describe('cli/launcher', () => {
             for (const ch of 'Verify auto-persisted launch config') {
               term.sendInput(ch)
             }
-            // Tab to settings: change Max Branch (2 -> 1), toggle Lead Framing (on -> off),
-            // bump Max depth (1 -> 2), and toggle Theme (dark -> light) — NO Ctrl+S!
+            // Tab to settings: change Max Branch (2 -> 1), bump Max depth (1 -> 2),
+            // and toggle Theme (dark -> light) — NO Ctrl+S!
             term.sendInput('\t')
             term.sendInput('\r') // Max Branch submenu
             term.sendInput('\u0015')
             term.sendInput('1')
             term.sendInput('\r')
-            term.sendInput('\u001b[B') // Lead Framing
-            term.sendInput(' ') // on -> off
-            term.sendInput('\u001b[B') // Max depth
+            term.sendInput('\u001b[B') // Max depth (index 1)
             term.sendInput(' ') // 1 -> 2
-            // Move down x14 from index 2 (Max depth) to index 16 (Theme)
-            for (let i = 0; i < 14; i += 1) {
+            // Move down x9 from index 1 (Max depth) to index 10 (Theme)
+            for (let i = 0; i < 9; i += 1) {
               term.sendInput('\u001b[B')
             }
             term.sendInput(' ') // dark -> light (auto-persists globally + clears stale project theme)
@@ -1341,7 +1279,6 @@ describe('cli/launcher', () => {
           const d = launcher.configurator.getDraft()
           reloadedDraftAfterReturn = {
             branchFactor: d.branchFactor,
-            leadFraming: d.leadFraming,
             maxDepth: d.maxDepth,
             theme: d.theme,
             activePool: d.activePool,
@@ -1366,7 +1303,6 @@ describe('cli/launcher', () => {
     expect(launcherCount).toBe(2)
     expect(reloadedDraftAfterReturn).toEqual({
       branchFactor: 1,
-      leadFraming: false,
       maxDepth: 2,
       theme: 'light',
       activePool: ['agy'],
@@ -1377,7 +1313,6 @@ describe('cli/launcher', () => {
       .record(z.string(), z.unknown())
       .parse(JSON.parse(readFileSync(join(projectDir, '.sprawl', 'config.json'), 'utf8')))
     expect(projectRaw['branchFactor']).toBe(1)
-    expect(projectRaw['leadFraming']).toBe(false)
     expect(projectRaw['maxDepth']).toBe(2)
     expect(projectRaw['theme']).toBeUndefined()
 
@@ -1393,7 +1328,6 @@ describe('cli/launcher', () => {
       detectAvailable: () => ['agy', 'pi'],
     })
     expect(freshReloadSameProject.branchFactor).toBe(1)
-    expect(freshReloadSameProject.leadFraming).toBe(false)
     expect(freshReloadSameProject.maxDepth).toBe(2)
     expect(freshReloadSameProject.theme).toBe('light')
 

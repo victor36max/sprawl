@@ -14,7 +14,6 @@ function createState(): ExposureState {
     runId: 'run-live-1',
     mode: 'repo',
     status: 'running',
-    verifyMode: 'numeric',
     branchFactor: 3,
     activeSlots: 2,
     maxConcurrent: 6,
@@ -31,13 +30,9 @@ function createState(): ExposureState {
     settings: {
       workspaceMode: 'worktree',
       sandbox: true,
-      verifyCmd: 'bun run bench',
-      verifyDirection: 'max',
-      targetScore: 99,
       maxTimeMs: 3_600_000,
       maxCost: 25,
       activePoolNames: ['agy', 'pi'],
-      criticProfileName: 'pi',
       defaultSaveScope: 'project',
     },
   }

@@ -18,7 +18,6 @@ import {
   resolveHarnessPool,
   saveGlobalTheme,
   saveScopedRunConfig,
-  validateVerificationConfig,
   type AutoDetectHarnessKind,
   type ConfigFile,
   type LauncherConfigDraft,
@@ -39,13 +38,8 @@ import {
 import { detectWorkspace, REPORT_FILENAME } from '@/workspace/index'
 
 const LAUNCHER_OPTIONAL_CONFIG_KEYS: readonly (keyof ConfigFile)[] = [
-  'verify',
-  'verifyMode',
-  'direction',
-  'targetScore',
   'maxTime',
   'maxCost',
-  'criticProfile',
   'profiles',
   'defaultPool',
 ]
@@ -91,10 +85,6 @@ export function listRecentRuns(
           maxDepthReached = worker.depth
         }
       }
-      const bestProposal =
-        run.verifyMode === 'numeric'
-          ? store.getBestVerifiedProposal(run.id, run.verifyDirection ?? 'max')
-          : null
       const candidateReportPath = dir.resultFilePath(REPORT_FILENAME)
       const reportPath = existsSync(candidateReportPath) ? candidateReportPath : null
 
@@ -108,8 +98,6 @@ export function listRecentRuns(
         maxAgents: run.maxAgents,
         maxDepthReached,
         maxDepth: run.maxDepth,
-        bestScore: bestProposal?.verifierScore ?? null,
-        verifyDirection: run.verifyDirection,
         updatedAt: run.updatedAt,
         ageLabel: formatRelativeAge(run.updatedAt, now),
         reportPath,
@@ -183,39 +171,21 @@ export function buildResolvedConfigFromLaunchAction(
   configDraft: LauncherConfigDraft,
   detectAvailable?: () => readonly AutoDetectHarnessKind[],
 ): ResolvedRunConfig {
-  const verify = action.overrides.verify
-  const verifyMode = action.overrides.verifyMode ?? DEFAULT_RUN_CONFIG.verifyMode
-  const direction = action.overrides.direction ?? DEFAULT_RUN_CONFIG.direction
-  const targetScore =
-    verify !== undefined && verifyMode === 'numeric' ? action.overrides.targetScore : undefined
-
-  validateVerificationConfig({
-    ...(verify !== undefined ? { verify } : {}),
-    verifyMode,
-    ...(targetScore !== undefined ? { targetScore } : {}),
-  })
-
   const activePool = action.overrides.pool ?? []
   const profiles = { ...action.profiles }
   const pool = resolveHarnessPool({
     profiles,
     cliPool: activePool,
-    ...(action.criticProfile !== undefined ? { criticProfile: action.criticProfile } : {}),
     ...(detectAvailable !== undefined ? { detectAvailable } : {}),
   })
 
   return {
     branchFactor: action.overrides.branchFactor ?? DEFAULT_RUN_CONFIG.branchFactor,
-    leadFraming: action.overrides.leadFraming ?? DEFAULT_RUN_CONFIG.leadFraming,
     maxDepth: action.overrides.maxDepth ?? DEFAULT_RUN_CONFIG.maxDepth,
     maxAgents: action.overrides.maxAgents ?? DEFAULT_RUN_CONFIG.maxAgents,
     maxConcurrent: action.overrides.maxConcurrent ?? DEFAULT_RUN_CONFIG.maxConcurrent,
     ...(action.overrides.maxTimeMs !== undefined ? { maxTimeMs: action.overrides.maxTimeMs } : {}),
     ...(action.overrides.maxCost !== undefined ? { maxCost: action.overrides.maxCost } : {}),
-    ...(verify !== undefined ? { verify } : {}),
-    verifyMode,
-    ...(targetScore !== undefined ? { targetScore } : {}),
-    direction,
     workspaceMode: action.overrides.workspaceMode ?? DEFAULT_RUN_CONFIG.workspaceMode,
     theme: action.overrides.theme ?? configDraft.merged.theme,
     sandbox: action.overrides.sandbox ?? DEFAULT_RUN_CONFIG.sandbox,
@@ -223,7 +193,6 @@ export function buildResolvedConfigFromLaunchAction(
     ...(configDraft.merged.output !== undefined ? { output: configDraft.merged.output } : {}),
     profiles,
     cliPool: [...activePool],
-    ...(action.criticProfile !== undefined ? { criticProfile: action.criticProfile } : {}),
     pool,
     sources: configDraft.sources,
   }
@@ -395,7 +364,6 @@ export async function executeLauncherCommand(
         ...(options.detectAvailable !== undefined
           ? { detectAvailable: options.detectAvailable }
           : {}),
-        deferVerifyValidation: true,
         cli: { headless: false, theme: sessionThemeMode },
       })
     } catch (error) {

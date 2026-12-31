@@ -90,22 +90,6 @@ export function buildSprawlReportInput(params: {
   const { store, run, winnerProposal, winnerAgent, completedAt, durationMs } = params
   const allAgents = store.listAgents(run.id)
   const workerAgents = allAgents.filter((agent) => agent.role === 'worker')
-  const proposals = store.listProposals(run.id)
-
-  const bestScoreByAgent = new Map<string, number>()
-  const direction = run.verifyDirection ?? 'max'
-  for (const proposal of proposals) {
-    if (proposal.verifierScore === null) {
-      continue
-    }
-    const existing = bestScoreByAgent.get(proposal.agentId)
-    if (
-      existing === undefined ||
-      (direction === 'min' ? proposal.verifierScore < existing : proposal.verifierScore > existing)
-    ) {
-      bestScoreByAgent.set(proposal.agentId, proposal.verifierScore)
-    }
-  }
 
   let maxDepthReached = 0
   let totalTokensIn = 0
@@ -152,7 +136,6 @@ export function buildSprawlReportInput(params: {
     harness: agent.harness,
     model: agent.model,
     hypothesis: agent.hypothesis,
-    score: bestScoreByAgent.get(agent.id) ?? null,
   }))
 
   const winner: ReportWinner | null =
@@ -165,14 +148,6 @@ export function buildSprawlReportInput(params: {
           hypothesis: winnerAgent.hypothesis,
           angle: winnerAgent.angle,
           summary: winnerProposal.summary,
-          verifierMode: run.verifyMode,
-          verifierDirection: run.verifyDirection,
-          verifierExitCode: winnerProposal.verifierExitCode,
-          verifierScore: winnerProposal.verifierScore,
-          verifierOutput: winnerProposal.verifierOutput,
-          criticVerdict: winnerProposal.criticVerdict,
-          criticFeedback: winnerProposal.criticFeedback,
-          humanDecision: winnerProposal.humanDecision,
           artifacts: winnerProposal.artifacts,
         }
       : null
@@ -527,7 +502,7 @@ export async function completeRunFinalization(params: {
 
   const winnerProposalId = params.winningProposalId ?? run.winnerProposalId
   const winnerProposal =
-    outcome === 'solved' || outcome === 'accepted' || outcome === 'best_of_sprawl'
+    outcome === 'solved' || outcome === 'accepted'
       ? winnerProposalId !== null
         ? store.getProposal(winnerProposalId)
         : null

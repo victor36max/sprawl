@@ -9,7 +9,6 @@ function makeCompletedState(overrides: Partial<ExposureState> = {}): ExposureSta
     runId: 'run-20261231-result',
     mode: 'repo',
     status: 'completed',
-    verifyMode: 'open-ended',
     branchFactor: 3,
     activeSlots: 0,
     maxConcurrent: 6,
@@ -17,7 +16,6 @@ function makeCompletedState(overrides: Partial<ExposureState> = {}): ExposureSta
     maxAgents: 16,
     currentDepth: 1,
     maxDepth: 2,
-    stopDelta: '+33.6%',
     elapsedLabel: '12m 08s',
     agents: [
       {
@@ -72,8 +70,6 @@ function makeCompletedState(overrides: Partial<ExposureState> = {}): ExposureSta
         'export const swrWindowMs = 30_000',
         '```',
       ].join('\n'),
-      criticVerdict: 'approved',
-      criticFeedback: 'Verified failover trade-offs, benchmarks, and operational rollback plan.',
       diffStats: {
         filesChanged: 3,
         insertions: 148,
@@ -84,14 +80,14 @@ function makeCompletedState(overrides: Partial<ExposureState> = {}): ExposureSta
       promotionTarget: 'branch sprawl/run-20261231-result',
       reportPath: '/tmp/repo/.sprawl/runs/run-20261231-result/result/SPRAWL_REPORT.md',
       resumeCommand: 'sprawl resume run-20261231-result',
-      message: 'Human accepted proposal prop-final from agent a0',
+      message: 'Lead agent a0 accepted proposal prop-final',
     },
     ...overrides,
   }
 }
 
 describe('ResultInspectorView & ResultFooterStripComponent', () => {
-  it('renders full Markdown final answer, Critic summary, promotion metadata, report path, findings digest, and pinned footer across 60/90/140 cols in dark, light, and NO_COLOR', () => {
+  it('renders full Markdown final answer, promotion metadata, report path, findings digest, and pinned footer across 60/90/140 cols in dark, light, and NO_COLOR', () => {
     const state = makeCompletedState()
 
     for (const [color, appearance] of [
@@ -125,8 +121,7 @@ describe('ResultInspectorView & ResultFooterStripComponent', () => {
         expect(plain).toContain('Final Edge Caching Architecture')
         expect(plain).toContain('stale-while-revalidate')
         expect(plain).toContain('export const swrWindowMs = 30_000')
-        expect(plain).toContain('CRITIC APPROVED')
-        expect(plain).toContain('Verified failover trade-offs')
+        expect(plain).not.toContain('VERIFICATION & CRITIC')
         expect(plain).toContain('branch sprawl/run-20261231-result')
         expect(plain).toContain('3 files +148/-22')
         expect(unwrappedPathText).toContain('SPRAWL_REPORT.md')
@@ -153,7 +148,7 @@ describe('ResultInspectorView & ResultFooterStripComponent', () => {
     }
   })
 
-  it('re-renders cleanly when theme switches between dark and light and supports failed/read-only/numeric states and tiny widths', () => {
+  it('re-renders cleanly when theme switches between dark and light and supports failed/read-only states and tiny widths', () => {
     const theme = createExposureTheme({ color: 'truecolor', appearance: 'dark' })
     const failedState = makeCompletedState({
       status: 'failed',
@@ -161,11 +156,9 @@ describe('ResultInspectorView & ResultFooterStripComponent', () => {
       findings: [],
       completion: {
         outcome: 'failed',
-        verifierScore: 42.5,
-        verifierDirection: 'max',
         reportPath: '/tmp/repo/SPRAWL_REPORT.md',
         resumeCommand: 'sprawl resume run-failed',
-        message: 'Exhausted agent cap before reaching target score',
+        message: 'Exhausted agent cap before reaching convergence',
       },
     })
 
@@ -176,9 +169,6 @@ describe('ResultInspectorView & ResultFooterStripComponent', () => {
     const darkPlain = darkLines.map(stripTerminalSequences).join('\n')
     expect(darkPlain).toContain('RESULT · FAILED')
     expect(darkPlain).toContain('Exhausted agent cap')
-    expect(darkPlain).toContain('42.5 (max)')
-    expect(darkPlain).toContain('SCORE RECORDED')
-    expect(darkPlain).not.toContain('VERIFIED')
     expect(darkPlain).toContain('sprawl resume run-failed')
 
     // DESIGN.md Filtration-Only Accent Rule: failed outcomes must emit zero FILTRATION accent
@@ -186,38 +176,31 @@ describe('ResultInspectorView & ResultFooterStripComponent', () => {
     const darkFiltrationRgb = `${String(darkFiltration.r)};${String(darkFiltration.g)};${String(darkFiltration.b)}`
     expect(darkLines.join('\n')).not.toContain(darkFiltrationRgb)
 
-    // Live failed state (readOnly: false) also strips FILTRATION from score/header/chrome
+    // Live failed state (readOnly: false) also strips FILTRATION from header/chrome
     const liveFailedView = new ResultInspectorView(
       makeCompletedState({
         status: 'failed',
         readOnly: false,
-        stopDelta: '+12.0%',
         completion: {
           outcome: 'failed',
-          verifierScore: 42.5,
-          verifierDirection: 'max',
           resumeCommand: 'sprawl resume run-failed-live',
-          message: 'Exhausted agent cap before reaching target score',
+          message: 'Exhausted agent cap before reaching convergence',
         },
       }),
       theme,
     )
     const liveFailedLines = liveFailedView.render(90)
     expect(liveFailedLines.join('\n')).not.toContain(darkFiltrationRgb)
-    expect(liveFailedLines.map(stripTerminalSequences).join('\n')).not.toContain('VERIFIED')
 
-    // Read-only inspect of a completed run strips FILTRATION from banner, stopDelta, winnerProposalId, and sheets
+    // Read-only inspect of a completed run strips FILTRATION from banner, winnerProposalId, and sheets
     const readOnlyCompletedState = makeCompletedState({ readOnly: true })
     const roCompletedView = new ResultInspectorView(readOnlyCompletedState, theme)
     const roCompletedFooter = new ResultFooterStripComponent(readOnlyCompletedState, theme)
     expect(roCompletedView.render(90).join('\n')).not.toContain(darkFiltrationRgb)
     expect(roCompletedFooter.render(90).join('\n')).not.toContain(darkFiltrationRgb)
 
-    // Live completed run keeps passive RESULT · COMPLETE banner neutral while accentuating breakthrough delta/sheet
-    const liveCompletedView = new ResultInspectorView(
-      makeCompletedState({ stopDelta: undefined }),
-      theme,
-    )
+    // Live completed run keeps passive RESULT · COMPLETE banner neutral while accentuating breakthrough sheet
+    const liveCompletedView = new ResultInspectorView(makeCompletedState(), theme)
     expect(liveCompletedView.render(90)[0]).not.toContain(darkFiltrationRgb)
 
     theme.setAppearance('light')

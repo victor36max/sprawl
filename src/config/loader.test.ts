@@ -2,13 +2,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import {
-  loadRunConfig,
-  mergeConfigLayers,
-  readConfigFile,
-  validateVerificationConfig,
-} from '@/config/loader'
-import { ConfigError } from '@/config/schema'
+import { loadRunConfig, mergeConfigLayers, readConfigFile } from '@/config/loader'
 import { saveSprawlConfig } from '@/config/writer'
 
 function writeJson(dir: string, relPath: string, data: unknown): string {
@@ -51,6 +45,7 @@ describe('config loading and precedence', () => {
         verify: 'bun test',
         verifyMode: 'numeric',
         direction: 'min',
+        targetScore: 10.5,
         workspaceMode: 'shared',
         defaultPool: ['agy-proj', 'pi-user'],
         profiles: {
@@ -64,26 +59,19 @@ describe('config loading and precedence', () => {
         cli: {
           branchFactor: 6,
           sandbox: false,
-          targetScore: 10.5,
         },
       })
 
       expect(resolved.branchFactor).toBe(6)
-      expect(resolved.leadFraming).toBe(false)
       expect(resolved.maxDepth).toBe(2)
       expect(resolved.maxAgents).toBe(30)
       expect(resolved.maxConcurrent).toBe(8)
       expect(resolved.maxTimeMs).toBe(45 * 60_000)
       expect(resolved.sandbox).toBe(false)
       expect(resolved.headless).toBe(false)
-      expect(resolved.verify).toBe('bun test')
-      expect(resolved.verifyMode).toBe('numeric')
-      expect(resolved.direction).toBe('min')
       expect(resolved.workspaceMode).toBe('shared')
-      expect(resolved.targetScore).toBe(10.5)
       expect(resolved.pool.source).toBe('config')
       expect(resolved.pool.profiles.map((p) => p.name)).toEqual(['agy-proj', 'pi-user'])
-      expect(resolved.pool.criticProfile?.name).toBe('pi-user')
       expect(resolved.sources).toEqual({
         userConfigPath: userPath,
         projectConfigPath: projectPath,
@@ -93,11 +81,9 @@ describe('config loading and precedence', () => {
         homeDir,
         cli: {
           workspaceMode: 'worktree',
-          leadFraming: true,
         },
       })
       expect(cliOverride.workspaceMode).toBe('worktree')
-      expect(cliOverride.leadFraming).toBe(true)
     } finally {
       rmSync(tempRoot, { recursive: true, force: true })
     }
@@ -118,12 +104,9 @@ describe('config loading and precedence', () => {
       })
 
       expect(resolved.branchFactor).toBe(3)
-      expect(resolved.leadFraming).toBe(true)
       expect(resolved.maxDepth).toBe(3)
       expect(resolved.maxAgents).toBe(20)
       expect(resolved.maxConcurrent).toBe(6)
-      expect(resolved.verifyMode).toBe('pass-fail')
-      expect(resolved.direction).toBe('max')
       expect(resolved.workspaceMode).toBe('auto')
       expect(resolved.sandbox).toBe(false)
       expect(resolved.headless).toBe(false)
@@ -148,41 +131,6 @@ describe('config loading and precedence', () => {
     } finally {
       rmSync(tempRoot, { recursive: true, force: true })
     }
-  })
-
-  it('rejects --target-score without --verify or without numeric verify-mode unless deferred for resume', () => {
-    expect(() =>
-      mergeConfigLayers({
-        cli: { targetScore: 50 },
-      }),
-    ).toThrow(ConfigError)
-
-    expect(() =>
-      mergeConfigLayers({
-        cli: { verify: 'bun test', verifyMode: 'pass-fail', targetScore: 50 },
-      }),
-    ).toThrow(/--target-score requires --verify-mode numeric/)
-
-    const deferred = mergeConfigLayers({
-      cli: { targetScore: 50 },
-      deferVerifyValidation: true,
-    })
-    expect(deferred.targetScore).toBe(50)
-    expect(deferred.verify).toBeUndefined()
-
-    expect(() =>
-      mergeConfigLayers({
-        cli: { targetScore: 50, verifyMode: 'pass-fail' },
-        deferVerifyValidation: true,
-      }),
-    ).toThrow(/--target-score requires --verify-mode numeric/)
-
-    expect(() =>
-      validateVerificationConfig({ verify: 'bun bench', verifyMode: 'numeric', targetScore: 50 }),
-    ).not.toThrow()
-    expect(() => validateVerificationConfig({ verifyMode: 'numeric', targetScore: 50 })).toThrow(
-      /--target-score requires --verify/,
-    )
   })
 
   it('deduplicates config path when cwd equals homeDir', () => {

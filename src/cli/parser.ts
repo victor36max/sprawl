@@ -3,15 +3,11 @@ import {
   DurationParseError,
   HEADLESS_FORMATS,
   THEME_MODES,
-  VERIFY_DIRECTIONS,
-  VERIFY_MODES,
   WORKSPACE_MODES,
   parseDurationMs,
   type CliConfigOverrides,
   type HeadlessFormat,
   type ThemeMode,
-  type VerifyDirection,
-  type VerifyMode,
   type WorkspaceModeOption,
 } from '@/config'
 
@@ -103,8 +99,6 @@ const NEGATIVE_NUMBER_RE = /^-(?:\d+(?:\.\d+)?|\.\d+)$/
 const RUN_ZERO_ARG_FLAGS = new Set([
   '-h',
   '--help',
-  '--lead',
-  '--no-lead',
   '--sandbox',
   '--no-sandbox',
   '--headless',
@@ -122,13 +116,9 @@ const RUN_NUMERIC_VALUE_FLAGS = new Set([
   '--max-concurrent',
   '--max-time',
   '--max-cost',
-  '--target-score',
 ])
 
 const RUN_STRING_VALUE_FLAGS = new Set([
-  '--verify',
-  '--verify-mode',
-  '--direction',
   '--workspace-mode',
   '--theme',
   '--model',
@@ -141,16 +131,11 @@ const RUN_STRING_VALUE_FLAGS = new Set([
 
 const RUN_OPTION_LINES: readonly string[] = [
   `  -n, --max-branch, --branch-factor <N>  Max children per expansion, parent chooses 1..N (default: ${String(DEFAULT_RUN_CONFIG.branchFactor)})`,
-  '  --lead, --no-lead            Start with a0 Frame & Fan-Out root coordinator (default: on)',
-  `  --max-depth <D>              Maximum tree depth, root is 0 (default: ${String(DEFAULT_RUN_CONFIG.maxDepth)})`,
+  `  --max-depth <D>              Maximum tree depth, root a0 is 0 (default: ${String(DEFAULT_RUN_CONFIG.maxDepth)})`,
   `  --max-agents <M>             Hard cap on total spawned agents (default: ${String(DEFAULT_RUN_CONFIG.maxAgents)})`,
   `  --max-concurrent <C>         Max concurrent active agent processes (default: ${String(DEFAULT_RUN_CONFIG.maxConcurrent)})`,
   '  --max-time <duration>        Optional wall-clock timeout (e.g. 90s, 60m, 4h)',
   '  --max-cost <usd>             Optional spend cap in USD',
-  '  --verify <cmd>               Optional verifier command run in candidate workspace',
-  `  --verify-mode <mode>         pass-fail | numeric (default: ${DEFAULT_RUN_CONFIG.verifyMode})`,
-  '  --target-score <num>         Stop numeric optimization early when score is met',
-  `  --direction <max|min>        Numeric optimization direction (default: ${DEFAULT_RUN_CONFIG.direction})`,
   `  --workspace-mode <mode>      auto | worktree | shared | sandbox (default: ${DEFAULT_RUN_CONFIG.workspaceMode})`,
   `  --theme <auto|dark|light>    Terminal TUI theme appearance (default: ${DEFAULT_RUN_CONFIG.theme})`,
   '  --pool <profiles...>         Ordered CLI profile names to distribute across cohorts',
@@ -391,17 +376,12 @@ function parseRunOrResume(
   let afterDoubleDash = false
 
   let branchFactor: number | undefined
-  let leadFraming: boolean | undefined
   let maxDepth: number | undefined
   let maxAgents: number | undefined
   let addAgents: number | undefined
   let maxConcurrent: number | undefined
   let maxTimeMs: number | undefined
   let maxCost: number | undefined
-  let verify: string | undefined
-  let verifyMode: VerifyMode | undefined
-  let targetScore: number | undefined
-  let direction: VerifyDirection | undefined
   let workspaceMode: WorkspaceModeOption | undefined
   let theme: ThemeMode | undefined
   let pool: string[] | undefined
@@ -452,16 +432,6 @@ function parseRunOrResume(
         i = read.nextIndex
         break
       }
-
-      case '--lead':
-        rejectInlineValue(flag, inlineValue, command)
-        leadFraming = true
-        break
-
-      case '--no-lead':
-        rejectInlineValue(flag, inlineValue, command)
-        leadFraming = false
-        break
 
       case '--max-depth': {
         const read = readRequiredValue(args, i, flag, inlineValue, command, true)
@@ -528,34 +498,6 @@ function parseRunOrResume(
       case '--max-cost': {
         const read = readRequiredValue(args, i, flag, inlineValue, command, true)
         maxCost = parseStrictFloat(read.value, flag, command, { positiveOnly: true })
-        i = read.nextIndex
-        break
-      }
-
-      case '--verify': {
-        const read = readRequiredValue(args, i, flag, inlineValue, command)
-        verify = parseNonEmptyString(read.value, flag, command)
-        i = read.nextIndex
-        break
-      }
-
-      case '--verify-mode': {
-        const read = readRequiredValue(args, i, flag, inlineValue, command)
-        verifyMode = parseEnumValue(read.value, flag, VERIFY_MODES, command)
-        i = read.nextIndex
-        break
-      }
-
-      case '--target-score': {
-        const read = readRequiredValue(args, i, flag, inlineValue, command, true)
-        targetScore = parseStrictFloat(read.value, flag, command)
-        i = read.nextIndex
-        break
-      }
-
-      case '--direction': {
-        const read = readRequiredValue(args, i, flag, inlineValue, command)
-        direction = parseEnumValue(read.value, flag, VERIFY_DIRECTIONS, command)
         i = read.nextIndex
         break
       }
@@ -713,16 +655,11 @@ function parseRunOrResume(
 
     const overrides: CliConfigOverrides = {
       ...(branchFactor !== undefined ? { branchFactor } : {}),
-      ...(leadFraming !== undefined ? { leadFraming } : {}),
       ...(maxDepth !== undefined ? { maxDepth } : {}),
       ...(maxAgents !== undefined ? { maxAgents } : {}),
       ...(maxConcurrent !== undefined ? { maxConcurrent } : {}),
       ...(maxTimeMs !== undefined ? { maxTimeMs } : {}),
       ...(maxCost !== undefined ? { maxCost } : {}),
-      ...(verify !== undefined ? { verify } : {}),
-      ...(verifyMode !== undefined ? { verifyMode } : {}),
-      ...(targetScore !== undefined ? { targetScore } : {}),
-      ...(direction !== undefined ? { direction } : {}),
       ...(workspaceMode !== undefined ? { workspaceMode } : {}),
       ...(theme !== undefined ? { theme } : {}),
       ...(pool !== undefined ? { pool } : {}),
@@ -777,16 +714,11 @@ function parseRunOrResume(
 
   const overrides: CliConfigOverrides = {
     ...(branchFactor !== undefined ? { branchFactor } : {}),
-    ...(leadFraming !== undefined ? { leadFraming } : {}),
     ...(maxDepth !== undefined ? { maxDepth } : {}),
     ...(maxAgents !== undefined ? { maxAgents } : {}),
     ...(maxConcurrent !== undefined ? { maxConcurrent } : {}),
     ...(maxTimeMs !== undefined ? { maxTimeMs } : {}),
     ...(maxCost !== undefined ? { maxCost } : {}),
-    ...(verify !== undefined ? { verify } : {}),
-    ...(verifyMode !== undefined ? { verifyMode } : {}),
-    ...(targetScore !== undefined ? { targetScore } : {}),
-    ...(direction !== undefined ? { direction } : {}),
     ...(workspaceMode !== undefined ? { workspaceMode } : {}),
     ...(theme !== undefined ? { theme } : {}),
     ...(pool !== undefined ? { pool } : {}),

@@ -155,7 +155,7 @@ export function createAgentMcpServer(
     'propose_solution',
     {
       description:
-        'Submit a candidate solution from the current agent workspace, recording a proposal and triggering verification or Adversarial Critic review.',
+        'Submit a verified solution from the current agent workspace. For root lead a0, immediately accepts, promotes, and delivers the final result to the user; for specialist children, routes the deliverable to #findings to wake a0.',
       inputSchema: proposeSolutionInputSchema.shape,
     },
     async (args) =>

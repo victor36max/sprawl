@@ -84,12 +84,9 @@ describe('CLI runner helpers', () => {
 
     const baseConfig: ResolvedRunConfig = {
       branchFactor: 3,
-      leadFraming: true,
       maxDepth: 3,
       maxAgents: 20,
       maxConcurrent: 6,
-      verifyMode: 'pass-fail',
-      direction: 'max',
       workspaceMode: 'auto',
       theme: 'auto',
       sandbox: false,
@@ -104,23 +101,14 @@ describe('CLI runner helpers', () => {
     }
 
     const merged = mergeResumedRunConfig(existingRun, baseConfig, {
-      targetScore: 95,
+      maxConcurrent: 8,
       headless: true,
     })
-    expect(merged.verify).toBe('node score.js')
-    expect(merged.verifyMode).toBe('numeric')
-    expect(merged.targetScore).toBe(95)
-    expect(merged.maxConcurrent).toBe(4)
+    expect(merged.maxConcurrent).toBe(8)
+    expect(merged.maxAgents).toBe(12)
     expect(merged.sandbox).toBe(true)
     expect(merged.headless).toBe(true)
     expect(merged.output).toBe('./out')
-
-    // Switching verifyMode from numeric to pass-fail clears stale persisted targetScore
-    const switchedToPassFail = mergeResumedRunConfig(existingRun, baseConfig, {
-      verifyMode: 'pass-fail',
-    })
-    expect(switchedToPassFail.verifyMode).toBe('pass-fail')
-    expect(switchedToPassFail.targetScore).toBeUndefined()
 
     // Explicit null sentinels in persisted run.config keep cleared maxTimeMs/maxCost cleared instead of falling back to disk config
     const clearedCapsRun: RunRecord = {
@@ -147,7 +135,7 @@ describe('CLI runner helpers', () => {
 })
 
 describe('v1 E2E acceptance suite', () => {
-  it('completes Scenario 1: git repo numeric optimization with worktrees, #findings cross-pollination, recursive expansion, branch promotion, and SPRAWL_REPORT.md', async () => {
+  it('completes Scenario 1: git repo lead-first workflow with worktrees, #findings cross-pollination, recursive expansion, direct a0 verification, branch promotion, and SPRAWL_REPORT.md', async () => {
     const tempRoot = makeTempDir('sprawl-e2e-repo-')
     const homeDir = join(tempRoot, 'home')
     const repoDir = join(tempRoot, 'repo')
@@ -184,86 +172,68 @@ function ctl(args) {
   return execFileSync('sprawl-ctl', args, { encoding: 'utf8', env: process.env })
 }
 
-if (agentId === 'a1') {
-  if (!existsSync(join(workspace, '.a1-done'))) {
-    writeFileSync(join(workspace, 'algorithm.js'), 'export const score = 65\\n', 'utf8')
-    writeFileSync(join(workspace, '.a1-done'), '1', 'utf8')
+if (agentId === 'a0') {
+  if (!existsSync(join(workspace, '.a0-spawned'))) {
+    writeFileSync(join(workspace, 'prefetch.txt'), 'inherited-from-a0\\n', 'utf8')
+    writeFileSync(join(workspace, '.a0-spawned'), '1', 'utf8')
     ctl([
-      'post-message',
-      '--channel',
-      'findings',
-      '--body',
-      'Vectorized prefetch raised score from 40 to 65; SIMD unrolling can reach 98.',
+      'spawn-children',
+      '--children',
+      JSON.stringify([
+        {
+          hypothesis: 'Vectorized prefetch optimization',
+          angle: 'vectorized-prefetch',
+        },
+        {
+          hypothesis: 'SIMD unrolling compounding vectorized prefetch',
+          angle: 'simd-loop-unrolling',
+        },
+      ]),
     ])
-    ctl([
-      'propose-solution',
-      '--summary',
-      'Vectorized prefetch optimization (score 65)',
-    ])
-    console.log(JSON.stringify({ type: 'usage', tokensIn: 300, tokensOut: 120, costUsd: 0.005 }))
-    console.log(JSON.stringify({ type: 'text', text: 'Posted #findings and submitted score 65.' }))
-  }
-} else if (agentId === 'a2') {
-  const hasBreakthrough = (text) =>
-    text.includes('SIMD unrolling can reach 98') && text.includes('New best score: 65')
-  let expanded = false
-
-  if (!existsSync(join(workspace, '.a2-expanded'))) {
-    let readyToExpand = hasBreakthrough(prompt)
-    const deadline = Date.now() + 15_000
-    while (!readyToExpand && Date.now() < deadline) {
-      if (hasBreakthrough(ctl(['read-messages', '--all', '--json']))) {
-        readyToExpand = true
-        break
-      }
-      await new Promise((resolve) => setTimeout(resolve, 120))
-    }
-    if (readyToExpand) {
-      writeFileSync(join(workspace, 'prefetch.txt'), 'inherited-from-a2\\n', 'utf8')
-      writeFileSync(join(workspace, '.a2-expanded'), '1', 'utf8')
+    console.log(JSON.stringify({ type: 'text', text: 'Spawned specialist tracks.' }))
+  } else if (!existsSync(join(workspace, '.a0-proposed'))) {
+    const msgs = ctl(['read-messages', '--all', '--json'])
+    if (msgs.includes('Vectorized prefetch') && msgs.includes('Cache-tiled accumulator')) {
+      // Lead a0 verifies specialist results directly and delivers final solution
+      writeFileSync(join(workspace, 'algorithm.js'), 'export const score = 98\\n', 'utf8')
+      writeFileSync(join(workspace, '.a0-proposed'), '1', 'utf8')
+      const benchOut = execFileSync(process.execPath, ['score.js'], { cwd: workspace, encoding: 'utf8' }).trim()
       ctl([
-        'spawn-children',
-        '--children',
-        JSON.stringify([
-          {
-            hypothesis: 'SIMD unrolled inner loop compounding vectorized prefetch',
-            angle: 'simd-loop-unrolling',
-          },
-          {
-            hypothesis: 'Cache-tiled memory accumulator layout',
-            angle: 'cache-tiling',
-          },
-        ]),
+        'post-message',
+        '--channel',
+        'findings',
+        '--body',
+        'Lead a0 verified integrated SIMD prefetch solution: ' + benchOut,
       ])
-      expanded = true
-      console.log(JSON.stringify({ type: 'text', text: 'Expanded into specialist children after reading #findings.' }))
+      ctl([
+        'propose-solution',
+        '--summary',
+        'SIMD unrolled prefetch solution verified at score 98',
+      ])
+      console.log(JSON.stringify({ type: 'usage', tokensIn: 500, tokensOut: 200, costUsd: 0.008 }))
+      console.log(JSON.stringify({ type: 'text', text: 'Delivered final verified solution.' }))
     }
   }
-
-  if (!expanded) {
-    console.log(JSON.stringify({ type: 'text', text: 'Waiting for #findings breakthrough.' }))
-  }
-} else if (agentId === 'a2.1') {
+} else if (agentId === 'a1') {
   if (!existsSync(join(workspace, 'prefetch.txt'))) {
     console.error('Expected parent worktree snapshot file prefetch.txt to exist')
     process.exit(1)
   }
-  writeFileSync(join(workspace, 'algorithm.js'), 'export const score = 98\\n', 'utf8')
+  writeFileSync(join(workspace, 'algorithm.js'), 'export const score = 65\\n', 'utf8')
   ctl([
     'post-message',
     '--channel',
     'findings',
     '--body',
-    'SIMD unrolled loop combined with prefetch achieved score 98.',
+    'Vectorized prefetch raised score from 40 to 65; SIMD unrolling can reach 98.',
   ])
   ctl([
-    'propose-solution',
+    'complete-branch',
     '--summary',
-    'SIMD unrolled prefetch solution achieving score 98',
+    'Vectorized prefetch reached score 65',
   ])
-  console.log(JSON.stringify({ type: 'usage', tokensIn: 500, tokensOut: 200, costUsd: 0.008 }))
-  console.log(JSON.stringify({ type: 'text', text: 'Proposed winning score 98.' }))
-} else if (agentId === 'a2.2') {
+  console.log(JSON.stringify({ type: 'usage', tokensIn: 300, tokensOut: 120, costUsd: 0.005 }))
+} else if (agentId === 'a2') {
   ctl([
     'post-message',
     '--channel',
@@ -271,7 +241,12 @@ if (agentId === 'a1') {
     '--body',
     'Cache-tiled accumulator overflowed L1 cache on small batches.',
   ])
-  console.log(JSON.stringify({ type: 'text', text: 'Recorded dead-end.' }))
+  ctl([
+    'complete-branch',
+    '--summary',
+    'Confirmed SIMD unrolling beats cache tiling (score 98)',
+  ])
+  console.log(JSON.stringify({ type: 'text', text: 'Recorded dead-end and completed branch.' }))
 }
 `,
     )
@@ -297,14 +272,6 @@ if (agentId === 'a1') {
         '6',
         '--max-concurrent',
         '3',
-        '--verify',
-        `"${process.execPath}" score.js`,
-        '--verify-mode',
-        'numeric',
-        '--direction',
-        'max',
-        '--target-score',
-        '95',
         '--headless',
       ],
       {
@@ -328,22 +295,17 @@ if (agentId === 'a1') {
     expect(eventKinds).toContain('agent_spawned')
     expect(eventKinds).toContain('message_posted')
     expect(eventKinds).toContain('proposal_evaluated')
-    expect(eventKinds).toContain('score_improved')
     expect(eventKinds[eventKinds.length - 1]).toBe('run_completed')
 
-    const scoreEvents = ndjsonEvents.filter((e) => e['event'] === 'score_improved')
-    expect(scoreEvents.map((e) => e['score'])).toEqual([65, 98])
-
     const completed = ndjsonEvents[ndjsonEvents.length - 1]!
-    expect(completed['outcome']).toBe('solved')
-    expect(completed['winnerAgentId']).toBe('a2.1')
-    expect(completed['score']).toBe(98)
+    expect(completed['outcome']).toBe('accepted')
+    expect(completed['winnerAgentId']).toBe('a0')
     expect(completed['promotionTarget']).toBe(`branch sprawl/${runId}`)
 
     // Original user working tree MUST remain completely untouched (still baseline score 40).
     expect(readFileSync(join(repoDir, 'algorithm.js'), 'utf8')).toContain('score = 40')
 
-    // Promoted branch contains the winning code AND inherited parent snapshot artifact.
+    // Promoted branch contains the winning code AND inherited worktree artifact.
     const branchAlgorithm = execFileSync('git', ['show', `sprawl/${runId}:algorithm.js`], {
       cwd: repoDir,
       encoding: 'utf8',
@@ -354,7 +316,7 @@ if (agentId === 'a1') {
       cwd: repoDir,
       encoding: 'utf8',
     })
-    expect(branchPrefetch).toContain('inherited-from-a2')
+    expect(branchPrefetch).toContain('inherited-from-a0')
 
     // Verify winner.patch and SPRAWL_REPORT.md exist with required sections.
     const resultDir = join(repoDir, '.sprawl', 'runs', runId, 'result')
@@ -362,8 +324,7 @@ if (agentId === 'a1') {
     const reportText = readFileSync(join(resultDir, 'SPRAWL_REPORT.md'), 'utf8')
     expect(reportText).toContain('## Run Summary')
     expect(reportText).toContain('## Winning Solution')
-    expect(reportText).toContain('`a2.1`')
-    expect(reportText).toContain('score `98`')
+    expect(reportText).toContain('`a0`')
     expect(reportText).toContain('Vectorized prefetch')
     expect(reportText).toContain('## Agent Tree Overview')
 
@@ -372,14 +333,12 @@ if (agentId === 'a1') {
     expect(statusRes.exitCode).toBe(0)
     const statusJson = z
       .object({
-        run: z.object({ status: z.string(), bestScore: z.number().nullable() }),
-        winnerProposal: z.object({ agentId: z.string(), verifierScore: z.number().nullable() }),
+        run: z.object({ status: z.string() }),
+        winnerProposal: z.object({ agentId: z.string(), summary: z.string() }),
       })
       .parse(JSON.parse(statusRes.stdout))
     expect(statusJson.run.status).toBe('completed')
-    expect(statusJson.run.bestScore).toBe(98)
-    expect(statusJson.winnerProposal.agentId).toBe('a2.1')
-    expect(statusJson.winnerProposal.verifierScore).toBe(98)
+    expect(statusJson.winnerProposal.agentId).toBe('a0')
 
     const inspectRes = await runCli(['inspect', runId, '--channel', 'findings', '--json'], {
       cwd: repoDir,
@@ -392,7 +351,7 @@ if (agentId === 'a1') {
     expect(inspectJson.messages.some((m) => m.body.includes('Vectorized prefetch'))).toBe(true)
   }, 30_000)
 
-  it('completes Scenario 2: repo-less open-ended research with sandboxes, shared artifacts, Adversarial Critic rejection -> fix -> approval, Human Gate [s]teer -> [e]xpand -> [a]ccept via ExposureRecordTui, and clean artifact export', async () => {
+  it('completes Scenario 2: repo-less open-ended research with sandboxes, shared artifacts, lead-first synthesis directly into [5] Result via ExposureRecordTui, and clean artifact export', async () => {
     const tempRoot = makeTempDir('sprawl-e2e-nonrepo-')
     const homeDir = join(tempRoot, 'home')
     const workDir = join(tempRoot, 'research')
@@ -416,7 +375,6 @@ import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
-const prompt = readFileSync(0, 'utf8')
 const agentId = process.env.SPRAWL_AGENT_ID || ''
 const workspace = process.env.SPRAWL_WORKSPACE_PATH || process.cwd()
 const sharedDir = process.env.SPRAWL_SHARED_DIR || ''
@@ -425,7 +383,7 @@ function ctl(args) {
   return execFileSync('sprawl-ctl', args, { encoding: 'utf8', env: process.env })
 }
 
-if (agentId === 'a1') {
+if (agentId === 'a0') {
   if (!existsSync(join(workspace, 'brief-input.txt'))) {
     console.error('Seeded brief-input.txt missing in sandbox')
     process.exit(1)
@@ -437,143 +395,89 @@ if (agentId === 'a1') {
   if (stage === 0) {
     mkdirSync(sharedDir, { recursive: true })
     writeFileSync(join(sharedDir, 'notes.md'), '# Shared Benchmarks\\n- p99 hit latency: 11ms\\n', 'utf8')
-    writeFileSync(join(workspace, 'draft.md'), '# Edge Caching Draft v1\\nInitial findings only.\\n', 'utf8')
     writeFileSync(stageFile, '1', 'utf8')
     ctl([
-      'post-message',
-      '--channel',
-      'findings',
-      '--body',
-      'Regional PoP hit ratio reaches 92% with stale-while-revalidate.',
+      'spawn-children',
+      '--children',
+      JSON.stringify([
+        { hypothesis: 'Regional PoP SWR analysis', angle: 'swr-latency' },
+        { hypothesis: 'Static global TTL invalidation check', angle: 'static-ttl' },
+      ]),
     ])
-    ctl([
-      'propose-solution',
-      '--summary',
-      'Initial edge caching draft v1',
-      '--artifacts',
-      'draft.md',
-    ])
-  } else if (stage === 1 && prompt.includes('Missing risk analysis')) {
-    writeFileSync(
-      join(workspace, 'draft.md'),
-      '# Edge Caching Draft v2\\n## Risk Analysis\\nMitigates thundering herd via request coalescing.\\n',
-      'utf8',
-    )
-    writeFileSync(stageFile, '2', 'utf8')
-    ctl([
-      'propose-solution',
-      '--summary',
-      'Edge caching report v2 with risk analysis',
-      '--artifacts',
-      'draft.md',
-    ])
-  } else if (stage === 2 && prompt.includes('Include executive summary')) {
-    writeFileSync(
-      join(workspace, 'draft.md'),
-      '# Edge Caching Draft v3\\n## Executive Summary\\nAdopt SWR + request coalescing.\\n## Risk Analysis\\nMitigates thundering herd.\\n',
-      'utf8',
-    )
-    writeFileSync(stageFile, '3', 'utf8')
-    ctl([
-      'propose-solution',
-      '--summary',
-      'Edge caching report v3 with risk analysis and executive summary',
-      '--artifacts',
-      'draft.md',
-    ])
+  } else if (stage === 1) {
+    const msgs = ctl(['read-messages', '--all', '--json'])
+    if (
+      msgs.includes('Regional PoP hit ratio') &&
+      msgs.includes('Static global TTL invalidation')
+    ) {
+      const sharedNotes = readFileSync(join(sharedDir, 'notes.md'), 'utf8')
+      writeFileSync(
+        join(workspace, 'final-analysis.md'),
+        '# Final Edge Caching Architecture\\n## Executive Summary\\nAdopt SWR + coalescing.\\n## Risk Analysis\\nHandles origin failover.\\n' + sharedNotes,
+        'utf8',
+      )
+      writeFileSync(stageFile, '2', 'utf8')
+      ctl([
+        'post-message',
+        '--channel',
+        'findings',
+        '--body',
+        'Final synthesis combines regional failover and shared benchmarks.',
+      ])
+      ctl([
+        'propose-solution',
+        '--summary',
+        'Final lead synthesis with risk analysis and executive summary',
+        '--artifacts',
+        'final-analysis.md',
+        'shared/notes.md',
+      ])
+    }
   }
-} else if (agentId === 'a2') {
-  if (!existsSync(join(workspace, '.a2-done'))) {
-    writeFileSync(join(workspace, '.a2-done'), '1', 'utf8')
-    ctl([
-      'post-message',
-      '--channel',
-      'dead-ends',
-      '--body',
-      'Static global TTL invalidation causes cross-region cache stampedes.',
-    ])
-  }
-} else if (agentId === 'a1.1') {
-  if (!existsSync(join(workspace, 'draft.md'))) {
-    console.error('Expected child sandbox to inherit draft.md from a1')
-    process.exit(1)
-  }
-  const sharedNotes = readFileSync(join(sharedDir, 'notes.md'), 'utf8')
-  writeFileSync(
-    join(workspace, 'final-analysis.md'),
-    '# Final Edge Caching Architecture\\n## Executive Summary\\nAdopt SWR + coalescing.\\n## Risk Analysis\\nHandles origin failover.\\n' + sharedNotes,
-    'utf8',
-  )
+} else if (agentId === 'a1') {
   ctl([
     'post-message',
     '--channel',
     'findings',
     '--body',
-    'Final synthesis combines regional failover and shared benchmarks.',
+    'Regional PoP hit ratio reaches 92% with stale-while-revalidate.',
   ])
+  ctl(['complete-branch', '--summary', 'SWR hit ratio benchmarked at 92%'])
+} else if (agentId === 'a2') {
   ctl([
-    'propose-solution',
-    '--summary',
-    'Final specialist synthesis with risk analysis and executive summary',
-    '--artifacts',
-    'final-analysis.md',
-    'shared/notes.md',
+    'post-message',
+    '--channel',
+    'dead-ends',
+    '--body',
+    'Static global TTL invalidation causes cross-region cache stampedes.',
   ])
-} else {
-  console.log(JSON.stringify({ type: 'text', text: 'Sibling specialist idling.' }))
-}
-`,
-    )
-
-    const criticScriptPath = join(scriptsDir, 'fake-critic.mjs')
-    writeExecutableScript(
-      criticScriptPath,
-      `#!${process.execPath}
-import { readFileSync } from 'node:fs'
-
-const prompt = readFileSync(0, 'utf8')
-const hasRisk = prompt.toLowerCase().includes('risk analysis')
-
-if (!hasRisk) {
-  console.log(JSON.stringify({
-    verdict: 'rejected',
-    feedback: 'Missing risk analysis section and failure modes for origin stampedes.',
-  }))
-} else {
-  console.log(JSON.stringify({
-    verdict: 'approved',
-    feedback: 'Verified risk analysis, shared benchmark evidence, and concrete trade-offs.',
-  }))
+  ctl(['complete-branch', '--summary', 'Refuted static global TTL approach'])
 }
 `,
     )
 
     writeProjectConfig(workDir, {
       defaultPool: ['worker-research'],
-      criticProfile: 'critic-review',
       profiles: {
         'worker-research': { harness: 'shell', command: workerScriptPath },
-        'critic-review': { harness: 'shell', command: criticScriptPath },
       },
     })
 
     const terminal = new VirtualTerminal({ columns: 120, rows: 30 })
-    const gateActionsSeen: string[] = []
-    let gateCount = 0
     let tuiBridgeRef: TuiOrchestratorBridge | undefined
+    let resultScreenText = ''
 
     const runId = 'run-e2e-research'
     const result = await runCli(
       [
         'run',
         'Research multi-region edge caching trade-offs',
-        '--no-lead',
         '-n',
         '2',
         '--max-depth',
         '2',
         '--max-agents',
-        '16',
+        '8',
         '--max-concurrent',
         '3',
         '--output',
@@ -586,16 +490,6 @@ if (!hasRisk) {
         themeOptions: { color: 'none' },
         runIdFactory: () => runId,
         watchdog: { intervalMs: 100 },
-        synthesizeChildren: () => [
-          {
-            hypothesis: 'Deep regional failover synthesis with shared benchmarks',
-            angle: 'failover-synthesis',
-          },
-          {
-            hypothesis: 'Cost modeling for multi-tier PoP egress',
-            angle: 'cost-modeling',
-          },
-        ],
         onTuiCreated: (bridge) => {
           tuiBridgeRef = bridge
         },
@@ -603,43 +497,15 @@ if (!hasRisk) {
           orchestrator.onEvent((event: OrchestratorEvent) => {
             if (event.type === 'run_finished') {
               setTimeout(() => {
+                if (tuiBridgeRef !== undefined) {
+                  resultScreenText = tuiBridgeRef.app
+                    .renderFrame(120, 30)
+                    .map(stripTerminalSequences)
+                    .join('\n')
+                }
                 terminal.sendInput('q')
               }, 25)
-              return
             }
-            if (event.type !== 'human_gate_opened') {
-              return
-            }
-            gateCount += 1
-            const currentGate = gateCount
-            setTimeout(() => {
-              const bridge = tuiBridgeRef
-              if (bridge === undefined) {
-                return
-              }
-              const frame = bridge.app.renderFrame(120, 30).map(stripTerminalSequences).join('\n')
-              expect(frame).toContain('FILTER · GATE')
-
-              if (currentGate === 1) {
-                // Gate 1 (a1 v2): [s] Steer via inline Steer dock
-                gateActionsSeen.push(`steer:${event.gate.agent.id}`)
-                terminal.sendInput('s')
-                for (const ch of 'Include executive summary') {
-                  terminal.sendInput(ch)
-                }
-                terminal.sendInput('\r')
-              } else if (currentGate === 2) {
-                // Gate 2 (a1 v3): [e] Expand into specialist children
-                gateActionsSeen.push(`expand:${event.gate.agent.id}`)
-                terminal.sendInput('e')
-              } else if (currentGate === 3) {
-                // Gate 3 (a1.1 synthesis): [a] Open overlay -> [a] Accept & Promote
-                gateActionsSeen.push(`accept:${event.gate.agent.id}`)
-                terminal.sendInput('a')
-                expect(bridge.app.isGateOverlayOpen()).toBe(true)
-                terminal.sendInput('a')
-              }
-            }, 25)
           })
         },
       },
@@ -647,7 +513,8 @@ if (!hasRisk) {
 
     expect(result.stderr).toBe('')
     expect(result.exitCode).toBe(0)
-    expect(gateActionsSeen).toEqual(['steer:a1', 'expand:a1', 'accept:a1.1'])
+    expect(resultScreenText).toContain('RESULT · COMPLETE')
+    expect(resultScreenText).toContain('Final lead synthesis')
     expect(result.stdout).toContain(`SPRAWL COMPLETE · ${runId}`)
 
     // Verify exported artifacts + SPRAWL_REPORT.md in --output directory.
@@ -661,16 +528,13 @@ if (!hasRisk) {
     expect(exportedFinal).toContain('p99 hit latency: 11ms')
 
     const reportText = readFileSync(join(outputDir, 'SPRAWL_REPORT.md'), 'utf8')
-    expect(reportText).toContain('`a1.1`')
-    expect(reportText).toContain('`approved`')
-    expect(reportText).toContain('`accepted`')
+    expect(reportText).toContain('`a0`')
     expect(reportText).toContain('Static global TTL invalidation')
 
     // Original source directory was never polluted with exported artifacts.
     expect(existsSync(join(workDir, 'final-analysis.md'))).toBe(false)
     expect(existsSync(join(workDir, 'SPRAWL_REPORT.md'))).toBe(false)
 
-    // Verify persisted status/inspect show Critic rejection -> steer -> expand -> accept trail.
     const statusRes = await runCli(['status', runId, '--json'], { cwd: workDir, homeDir })
     expect(statusRes.exitCode).toBe(0)
     const statusJson = z
@@ -679,18 +543,14 @@ if (!hasRisk) {
         proposals: z.array(
           z.object({
             agentId: z.string(),
-            criticVerdict: z.string().nullable(),
             humanDecision: z.string().nullable(),
           }),
         ),
       })
       .parse(JSON.parse(statusRes.stdout))
     expect(statusJson.run.status).toBe('completed')
-    expect(statusJson.proposals.some((p) => p.criticVerdict === 'rejected')).toBe(true)
-    expect(statusJson.proposals.some((p) => p.humanDecision === 'steered')).toBe(true)
-    expect(statusJson.proposals.some((p) => p.humanDecision === 'expanded')).toBe(true)
     expect(
-      statusJson.proposals.some((p) => p.agentId === 'a1.1' && p.humanDecision === 'accepted'),
+      statusJson.proposals.some((p) => p.agentId === 'a0' && p.humanDecision === 'accepted'),
     ).toBe(true)
   }, 30_000)
 
@@ -722,7 +582,7 @@ if (!existsSync(${JSON.stringify(markerFile)})) {
   process.exit(0)
 }
 
-if (agentId === 'a1') {
+if (agentId === 'a0') {
   writeFileSync(join(workspace, 'answer.txt'), 'resumed-ok\\n', 'utf8')
   execFileSync(
     'sprawl-ctl',
@@ -733,20 +593,10 @@ if (agentId === 'a1') {
 `,
     )
 
-    const criticScript = join(scriptsDir, 'fake-critic-ok.mjs')
-    writeExecutableScript(
-      criticScript,
-      `#!${process.execPath}
-console.log(JSON.stringify({ verdict: 'approved', feedback: 'Approved after resume.' }))
-`,
-    )
-
     writeProjectConfig(workDir, {
       defaultPool: ['worker-a'],
-      criticProfile: 'critic-a',
       profiles: {
         'worker-a': { harness: 'shell', command: agentScript },
-        'critic-a': { harness: 'shell', command: criticScript },
       },
     })
 
@@ -755,17 +605,7 @@ console.log(JSON.stringify({ verdict: 'approved', feedback: 'Approved after resu
     let sentQuit = false
 
     const firstResult = await runCli(
-      [
-        'run',
-        'Pause and resume test',
-        '--no-lead',
-        '-n',
-        '1',
-        '--max-depth',
-        '1',
-        '--output',
-        outputDir,
-      ],
+      ['run', 'Pause and resume test', '-n', '1', '--max-depth', '1', '--output', outputDir],
       {
         cwd: workDir,
         homeDir,
@@ -831,7 +671,7 @@ if (!existsSync(${JSON.stringify(markerFile)})) {
   process.exit(0)
 }
 
-if (agentId === 'a1') {
+if (agentId === 'a0') {
   execFileSync('sprawl-ctl', ['propose-solution', '--summary', 'Solved after cap clear + resume'], {
     env: process.env,
   })
@@ -839,15 +679,10 @@ if (agentId === 'a1') {
 `,
     )
 
-    const passScript = join(workDir, 'pass.js')
-    writeFileSync(passScript, 'process.exit(0)\n', 'utf8')
-
     // Persist maxTime & maxCost on disk in .sprawl/config.json
     writeProjectConfig(workDir, {
       maxTime: '60m',
       maxCost: 25,
-      verify: `"${process.execPath}" "${passScript}"`,
-      verifyMode: 'pass-fail',
       defaultPool: ['worker-a'],
       profiles: {
         'worker-a': { harness: 'shell', command: agentScript },
@@ -1019,17 +854,7 @@ execFileSync('sprawl-ctl', ['propose-solution', '--summary', 'Updated target.txt
     })
 
     const patchRes = await runCli(
-      [
-        'run',
-        'Patch target.txt',
-        '-n',
-        '1',
-        '--max-depth',
-        '1',
-        '--verify',
-        `"${process.execPath}" -e "const fs=require('node:fs'); if(!fs.readFileSync('target.txt','utf8').includes('after-patch')) process.exit(1)"`,
-        '--headless',
-      ],
+      ['run', 'Patch target.txt', '-n', '1', '--max-depth', '1', '--headless'],
       {
         cwd: repoDir,
         homeDir,
@@ -1099,120 +924,51 @@ await new Promise((resolve) => setTimeout(resolve, 15_000))
     ).toBe(true)
   }, 30_000)
 
-  it('promotes current best with exit code 0 and deferred completion banner on numeric-mode q and Ctrl-C', async () => {
-    const tempRoot = makeTempDir('sprawl-e2e-num-quit-')
+  it('tolerates legacy config keys (leadFraming, criticProfile, verify*) in .sprawl/config.json during headless execution', async () => {
+    const tempRoot = makeTempDir('sprawl-e2e-legacy-cfg-')
     const homeDir = join(tempRoot, 'home')
+    const workDir = join(tempRoot, 'work')
     const scriptsDir = join(tempRoot, 'scripts')
     mkdirSync(homeDir, { recursive: true })
+    mkdirSync(workDir, { recursive: true })
     mkdirSync(scriptsDir, { recursive: true })
 
-    const workerScript = join(scriptsDir, 'numeric-best-wait.mjs')
+    const workerScript = join(scriptsDir, 'legacy-worker.mjs')
     writeExecutableScript(
       workerScript,
       `#!${process.execPath}
 import { execFileSync } from 'node:child_process'
-import { writeFileSync } from 'node:fs'
-import { join } from 'node:path'
-
-const workspace = process.env.SPRAWL_WORKSPACE_PATH || process.cwd()
-writeFileSync(join(workspace, 'algorithm.js'), 'export const score = 74\\n', 'utf8')
-execFileSync(
-  'sprawl-ctl',
-  ['propose-solution', '--summary', 'Improved score to 74'],
-  { env: process.env },
-)
-// Keep running so user can interrupt with q or Ctrl-C
-await new Promise((resolve) => setTimeout(resolve, 15_000))
+execFileSync('sprawl-ctl', ['propose-solution', '--summary', 'Completed with legacy config keys tolerated'], {
+  env: process.env,
+})
 `,
     )
 
-    for (const { label, key, runId } of [
-      { label: 'user_quit', key: 'q', runId: 'run-num-q' },
-      { label: 'sigint', key: '\u0003', runId: 'run-num-ctrlc' },
-    ]) {
-      const repoDir = join(tempRoot, `repo-${label}`)
-      mkdirSync(repoDir, { recursive: true })
-      initGitRepo(repoDir)
-      writeFileSync(join(repoDir, 'algorithm.js'), 'export const score = 40\n', 'utf8')
-      writeFileSync(
-        join(repoDir, 'score.js'),
-        `import { score } from './algorithm.js'\nconsole.log(JSON.stringify({ score }))\n`,
-        'utf8',
-      )
-      writeFileSync(join(repoDir, 'package.json'), '{"type":"module"}\n', 'utf8')
-      writeFileSync(join(repoDir, '.gitignore'), '.sprawl/\n', 'utf8')
-      execFileSync('git', ['add', '.'], { cwd: repoDir })
-      execFileSync('git', ['commit', '-m', 'baseline'], { cwd: repoDir })
+    writeProjectConfig(workDir, {
+      leadFraming: false,
+      criticProfile: 'old-critic',
+      verify: 'npm test',
+      verifyMode: 'numeric',
+      direction: 'min',
+      targetScore: 10,
+      defaultPool: ['worker-legacy'],
+      profiles: { 'worker-legacy': { harness: 'shell', command: workerScript } },
+    })
 
-      writeProjectConfig(repoDir, {
-        defaultPool: ['worker-num'],
-        profiles: { 'worker-num': { harness: 'shell', command: workerScript } },
-      })
+    const res = await runCli(['run', 'Run with legacy config', '-n', '1', '--headless'], {
+      cwd: workDir,
+      homeDir,
+      runIdFactory: () => 'run-legacy-cfg',
+      stopGraceMs: 250,
+    })
 
-      const terminal = new VirtualTerminal({ columns: 120, rows: 28 })
-      let sentKey = false
-
-      const res = await runCli(
-        [
-          'run',
-          'Optimize algorithm.js to >= 95',
-          '-n',
-          '1',
-          '--no-lead',
-          '--max-depth',
-          '1',
-          '--verify',
-          `"${process.execPath}" score.js`,
-          '--verify-mode',
-          'numeric',
-          '--direction',
-          'max',
-          '--target-score',
-          '95',
-        ],
-        {
-          cwd: repoDir,
-          homeDir,
-          terminal,
-          themeOptions: { color: 'none' },
-          runIdFactory: () => runId,
-          stopGraceMs: 250,
-          onOrchestratorCreated: (orchestrator) => {
-            orchestrator.onEvent((event) => {
-              if (!sentKey && event.type === 'score_improved') {
-                sentKey = true
-                setTimeout(() => {
-                  terminal.sendInput(key)
-                }, 25)
-              }
-              if (key === 'a' && event.type === 'run_finished') {
-                setTimeout(() => {
-                  terminal.sendInput('q')
-                }, 25)
-              }
-            })
-          },
-        },
-      )
-
-      expect(res.exitCode).toBe(0)
-      expect(res.stderr).toBe('')
-      expect(res.stdout).toContain(`SPRAWL COMPLETE · ${runId} (winner: a1)`)
-      expect(res.stdout).toContain(`Promoted: branch sprawl/${runId}`)
-      expect(res.stdout).not.toContain(`Run ${runId} paused. Resume with:`)
-
-      const promotedCode = execFileSync('git', ['show', `sprawl/${runId}:algorithm.js`], {
-        cwd: repoDir,
-        encoding: 'utf8',
-      })
-      expect(promotedCode).toContain('score = 74')
-      expect(
-        existsSync(join(repoDir, '.sprawl', 'runs', runId, 'result', 'SPRAWL_REPORT.md')),
-      ).toBe(true)
-    }
+    expect(res.exitCode).toBe(0)
+    expect(res.stderr).toBe('')
+    expect(res.stdout).toContain('"event":"run_completed"')
+    expect(res.stdout).toContain('"winnerAgentId":"a0"')
   }, 30_000)
 
-  it('persists sprawl resume CLI overrides to SQLite runs so resumed limits and targetScore take effect at runtime', async () => {
+  it('persists sprawl resume CLI overrides to SQLite runs so resumed limits take effect at runtime', async () => {
     const tempRoot = makeTempDir('sprawl-e2e-resume-overrides-')
     const homeDir = join(tempRoot, 'home')
     const workDir = join(tempRoot, 'work')
@@ -1221,45 +977,39 @@ await new Promise((resolve) => setTimeout(resolve, 15_000))
     mkdirSync(workDir, { recursive: true })
     mkdirSync(scriptsDir, { recursive: true })
 
-    writeFileSync(join(workDir, 'score.txt'), '40\n', 'utf8')
     const resumeFlag = join(tempRoot, 'resume-go.flag')
 
-    const workerScript = join(scriptsDir, 'resumable-numeric.mjs')
+    const workerScript = join(scriptsDir, 'resumable-limits.mjs')
     writeExecutableScript(
       workerScript,
       `#!${process.execPath}
 import { execFileSync } from 'node:child_process'
-import { existsSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
-
-const workspace = process.env.SPRAWL_WORKSPACE_PATH || process.cwd()
+import { existsSync } from 'node:fs'
 
 if (!existsSync(${JSON.stringify(resumeFlag)})) {
   await new Promise((resolve) => setTimeout(resolve, 15_000))
   process.exit(0)
 }
 
-writeFileSync(join(workspace, 'score.txt'), '65\\n', 'utf8')
-execFileSync('sprawl-ctl', ['propose-solution', '--summary', 'Reached score 65'], {
+execFileSync('sprawl-ctl', ['propose-solution', '--summary', 'Completed with updated limits'], {
   env: process.env,
 })
 `,
     )
 
     writeProjectConfig(workDir, {
-      defaultPool: ['worker-num'],
-      profiles: { 'worker-num': { harness: 'shell', command: workerScript } },
+      defaultPool: ['worker-lim'],
+      profiles: { 'worker-lim': { harness: 'shell', command: workerScript } },
     })
 
     const runId = 'run-resume-overrides'
     const terminal = new VirtualTerminal({ columns: 100, rows: 24 })
     let sentQuit = false
 
-    // Start numeric run with high target-score (95) and tight limits, then pause before any candidate is verified
     const first = await runCli(
       [
         'run',
-        'Numeric resume override test',
+        'Resume limit override test',
         '-n',
         '1',
         '--max-depth',
@@ -1268,14 +1018,6 @@ execFileSync('sprawl-ctl', ['propose-solution', '--summary', 'Reached score 65']
         '2',
         '--max-concurrent',
         '1',
-        '--verify',
-        `"${process.execPath}" -e "const fs=require('node:fs'); console.log(JSON.stringify({score:Number(fs.readFileSync('score.txt','utf8').trim())}))"`,
-        '--verify-mode',
-        'numeric',
-        '--direction',
-        'max',
-        '--target-score',
-        '95',
       ],
       {
         cwd: workDir,
@@ -1304,7 +1046,6 @@ execFileSync('sprawl-ctl', ['propose-solution', '--summary', 'Reached score 65']
     expect(first.exitCode).toBe(0)
     expect(first.stdout).toContain(`SPRAWL PAUSED · ${runId}`)
 
-    // Resume with lowered --target-score 60 and expanded limits; verify runtime snapshot & SQLite reflect overrides
     writeFileSync(resumeFlag, '1\n', 'utf8')
     let snapshotMaxConcurrent = 0
     let snapshotMaxAgents = 0
@@ -1314,8 +1055,6 @@ execFileSync('sprawl-ctl', ['propose-solution', '--summary', 'Reached score 65']
       [
         'resume',
         runId,
-        '--target-score',
-        '60',
         '--max-concurrent',
         '3',
         '--max-agents',
@@ -1351,12 +1090,9 @@ execFileSync('sprawl-ctl', ['propose-solution', '--summary', 'Reached score 65']
       .split('\n')
       .map((line) => z.record(z.string(), z.unknown()).parse(JSON.parse(line)))
     const finalEvent = ndjson[ndjson.length - 1]!
-    // Score 65 immediately satisfies the overridden target_score=60 as 'solved'
     expect(finalEvent['event']).toBe('run_completed')
-    expect(finalEvent['outcome']).toBe('solved')
-    expect(finalEvent['score']).toBe(65)
+    expect(finalEvent['outcome']).toBe('accepted')
 
-    // Persisted SQLite state via `sprawl status --json` reflects the updated limits and targetScore
     const statusRes = await runCli(['status', runId, '--json'], { cwd: workDir, homeDir })
     expect(statusRes.exitCode).toBe(0)
     const statusJson = z
@@ -1366,7 +1102,6 @@ execFileSync('sprawl-ctl', ['propose-solution', '--summary', 'Reached score 65']
           maxConcurrent: z.number(),
           maxAgents: z.number(),
           maxDepth: z.number(),
-          targetScore: z.number().nullable(),
         }),
       })
       .parse(JSON.parse(statusRes.stdout))
@@ -1374,7 +1109,6 @@ execFileSync('sprawl-ctl', ['propose-solution', '--summary', 'Reached score 65']
     expect(statusJson.run.maxConcurrent).toBe(3)
     expect(statusJson.run.maxAgents).toBe(8)
     expect(statusJson.run.maxDepth).toBe(3)
-    expect(statusJson.run.targetScore).toBe(60)
   }, 30_000)
 
   it('executes end-to-end --workspace-mode shared on an unborn-HEAD repo, preserves in-place files, and supports resume', async () => {
@@ -1472,11 +1206,8 @@ console.log('shared-mode worker finished')
         'Analyze unborn repo in shared mode',
         '-n',
         '1',
-        '--no-lead',
         '--workspace-mode',
         'shared',
-        '--verify',
-        'node -e "process.exit(0)"',
         '--output',
         outputDir,
         '--headless',
@@ -1502,7 +1233,7 @@ console.log('shared-mode worker finished')
       .parse(JSON.parse(readFileSync(promptCapturePath, 'utf8')))
     expect(captured.sysPrompt).toContain('SHARED WORKING DIRECTORY NOTICE')
     expect(captured.sysPrompt).toContain('$SPRAWL_AGENT_SHARED_DIR')
-    expect(captured.sharedDir).toContain(join('.sprawl', 'runs', runId, 'shared', 'a1'))
+    expect(captured.sharedDir).toContain(join('.sprawl', 'runs', runId, 'shared', 'a0'))
 
     // Verify zero worktrees created and in-place files/.env/WIP are 100% preserved
     const worktreesDir = join(repoDir, '.sprawl', 'runs', runId, 'worktrees')
@@ -1516,13 +1247,13 @@ console.log('shared-mode worker finished')
     expect(gitWorktreeLines).toHaveLength(1)
     expect(readFileSync(join(repoDir, '.env'), 'utf8')).toBe('LOCAL_TOKEN=keep-intact\n')
     expect(readFileSync(join(repoDir, 'wip.txt'), 'utf8')).toBe('uncommitted work\n')
-    expect(readFileSync(join(repoDir, 'in-place-fix.txt'), 'utf8')).toBe('written by a1\n')
+    expect(readFileSync(join(repoDir, 'in-place-fix.txt'), 'utf8')).toBe('written by a0\n')
 
     // Verify SPRAWL_REPORT.md + exported artifact written cleanly
     const exportedReport = join(outputDir, 'SPRAWL_REPORT.md')
     expect(existsSync(exportedReport)).toBe(true)
     expect(readFileSync(exportedReport, 'utf8')).toContain('| Workspace Mode | `shared` |')
-    expect(readFileSync(join(outputDir, 'shared', 'a1', 'findings-report.md'), 'utf8')).toContain(
+    expect(readFileSync(join(outputDir, 'shared', 'a0', 'findings-report.md'), 'utf8')).toContain(
       'Unborn HEAD repo analyzed in shared mode.',
     )
 
@@ -1569,12 +1300,9 @@ console.log('shared-mode worker finished')
         },
         {
           branchFactor: 2,
-          leadFraming: true,
           maxDepth: 2,
           maxAgents: 8,
           maxConcurrent: 2,
-          verifyMode: 'pass-fail',
-          direction: 'max',
           workspaceMode: 'auto',
           theme: 'auto',
           sandbox: false,
@@ -1646,20 +1374,7 @@ console.log(JSON.stringify({ type: 'text', text: 'Done turn.' }))
     let bridgeRef: TuiOrchestratorBridge | undefined
 
     const interactiveRes = await runCli(
-      [
-        'run',
-        'Explain caching strategy',
-        '-n',
-        '2',
-        '--max-depth',
-        '2',
-        '--max-agents',
-        '4',
-        '--verify',
-        `"${process.execPath}" "${passScript}"`,
-        '--verify-mode',
-        'pass-fail',
-      ],
+      ['run', 'Explain caching strategy', '-n', '2', '--max-depth', '2', '--max-agents', '4'],
       {
         cwd: workDir,
         homeDir,
@@ -1793,8 +1508,6 @@ console.log(JSON.stringify({ type: 'text', text: 'Done.' }))
         '1',
         '--max-agents',
         '6',
-        '--verify',
-        `"${process.execPath}" "${passScript}"`,
         '--headless',
       ],
       { cwd: workDir, homeDir, runIdFactory: () => runId, stopGraceMs: 250 },

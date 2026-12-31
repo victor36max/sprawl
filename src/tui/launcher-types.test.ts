@@ -16,12 +16,9 @@ function makeConfigDraft(): LauncherConfigDraft {
   return {
     merged: {
       branchFactor: DEFAULT_RUN_CONFIG.branchFactor,
-      leadFraming: DEFAULT_RUN_CONFIG.leadFraming,
       maxDepth: DEFAULT_RUN_CONFIG.maxDepth,
       maxAgents: DEFAULT_RUN_CONFIG.maxAgents,
       maxConcurrent: DEFAULT_RUN_CONFIG.maxConcurrent,
-      verifyMode: 'pass-fail',
-      direction: 'max',
       workspaceMode: 'auto',
       theme: 'auto',
       sandbox: false,
@@ -30,7 +27,6 @@ function makeConfigDraft(): LauncherConfigDraft {
         'agy-high': { name: 'agy-high', harness: 'agy', effort: 'high' },
       },
       configDefaultPool: ['agy-high', 'pi'],
-      criticProfile: 'pi',
     },
     detectedHarnesses: ['agy', 'pi'],
     availableProfiles: {
@@ -39,7 +35,6 @@ function makeConfigDraft(): LauncherConfigDraft {
       'agy-high': { name: 'agy-high', harness: 'agy', effort: 'high' },
     },
     activePoolNames: ['agy-high', 'pi'],
-    criticProfileName: 'pi',
     sources: {},
     defaultScope: 'project',
   }
@@ -64,9 +59,8 @@ describe('launcher-types', () => {
 
   it('builds draft from merged config and validates valid & invalid drafts cleanly', () => {
     const draft = createLauncherDraft(makeConfigDraft())
-    expect(draft.verifyMode).toBe('none')
     expect(draft.activePool).toEqual(['agy-high', 'pi'])
-    expect(draft.criticProfile).toBe('pi')
+    expect(draft.saveScope).toBe('project')
 
     // Missing prompt fails launch validation, succeeds save-defaults validation
     const missingPrompt = validateLauncherDraft(draft, { requirePrompt: true })
@@ -78,15 +72,12 @@ describe('launcher-types', () => {
     const saveOk = validateLauncherDraft(draft, { requirePrompt: false })
     expect(saveOk.ok).toBe(true)
 
-    // Invalid verifier, targetScore, maxTime, maxCost, empty pool all report clear errors
+    // Invalid maxTime, maxCost, empty pool, and invalid counts all report clear errors
     const invalid = validateLauncherDraft(
       {
         ...draft,
         prompt: 'Test problem',
         activePool: [],
-        verifyMode: 'numeric',
-        verifyCmd: '',
-        targetScoreRaw: 'not-a-number',
         maxTimeRaw: 'forever',
         maxCostRaw: '-5',
       },
@@ -95,22 +86,16 @@ describe('launcher-types', () => {
     expect(invalid.ok).toBe(false)
     if (!invalid.ok) {
       expect(invalid.errors.join('\n')).toContain('at least one harness profile')
-      expect(invalid.errors.join('\n')).toContain('requires a non-empty verifier command')
-      expect(invalid.errors.join('\n')).toContain('Invalid target score')
       expect(invalid.errors.join('\n')).toContain('Invalid max time')
       expect(invalid.errors.join('\n')).toContain('Invalid max cost')
     }
 
-    // Valid numeric optimization draft produces clean overrides and ConfigFile
-    const validNumeric = validateLauncherDraft(
+    // Valid draft produces clean overrides and ConfigFile
+    const valid = validateLauncherDraft(
       {
         ...draft,
         prompt: 'Optimize kernel throughput',
         branchFactor: 4,
-        verifyMode: 'numeric',
-        verifyCmd: 'bun run bench',
-        direction: 'min',
-        targetScoreRaw: '12.5',
         maxTimeRaw: '45m',
         maxCostRaw: '$20',
         workspaceMode: 'shared',
@@ -118,18 +103,14 @@ describe('launcher-types', () => {
       },
       { requirePrompt: true },
     )
-    expect(validNumeric.ok).toBe(true)
-    if (validNumeric.ok) {
-      expect(validNumeric.overrides.branchFactor).toBe(4)
-      expect(validNumeric.overrides.verify).toBe('bun run bench')
-      expect(validNumeric.overrides.verifyMode).toBe('numeric')
-      expect(validNumeric.overrides.direction).toBe('min')
-      expect(validNumeric.overrides.targetScore).toBe(12.5)
-      expect(validNumeric.overrides.maxTimeMs).toBe(45 * 60_000)
-      expect(validNumeric.overrides.maxCost).toBe(20)
-      expect(validNumeric.overrides.workspaceMode).toBe('shared')
-      expect(validNumeric.overrides.sandbox).toBe(true)
-      expect(validNumeric.configFile.profiles).toEqual({
+    expect(valid.ok).toBe(true)
+    if (valid.ok) {
+      expect(valid.overrides.branchFactor).toBe(4)
+      expect(valid.overrides.maxTimeMs).toBe(45 * 60_000)
+      expect(valid.overrides.maxCost).toBe(20)
+      expect(valid.overrides.workspaceMode).toBe('shared')
+      expect(valid.overrides.sandbox).toBe(true)
+      expect(valid.configFile.profiles).toEqual({
         'agy-high': { harness: 'agy', effort: 'high' },
       })
     }
@@ -142,25 +123,6 @@ describe('launcher-types', () => {
     })
     expect(cfg.profiles).toBeUndefined()
     expect(cfg.defaultPool).toEqual(['agy'])
-
-    // Switching verifyMode to 'none' ignores leftover targetScoreRaw and omits verify/targetScore
-    const noneMode = validateLauncherDraft(
-      {
-        ...draft,
-        prompt: 'Open-ended architecture review',
-        verifyMode: 'none',
-        verifyCmd: 'bun run bench',
-        targetScoreRaw: '95',
-      },
-      { requirePrompt: true },
-    )
-    expect(noneMode.ok).toBe(true)
-    if (noneMode.ok) {
-      expect(noneMode.overrides.verify).toBeUndefined()
-      expect(noneMode.overrides.targetScore).toBeUndefined()
-      expect(noneMode.configFile.verify).toBeUndefined()
-      expect(noneMode.configFile.targetScore).toBeUndefined()
-    }
 
     // Shared input parsers validate ints, durations, and USD costs
     expect(parsePositiveIntInput('4')).toBe(4)

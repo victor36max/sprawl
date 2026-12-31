@@ -10,7 +10,6 @@ function makeInspectorState(overrides: Partial<ExposureState> = {}): ExposureSta
     runId: '8f3a',
     mode: 'repo',
     status: 'running',
-    verifyMode: 'numeric',
     branchFactor: 3,
     activeSlots: 4,
     maxConcurrent: 6,
@@ -18,7 +17,6 @@ function makeInspectorState(overrides: Partial<ExposureState> = {}): ExposureSta
     maxAgents: 20,
     currentDepth: 2,
     maxDepth: 3,
-    stopDelta: '+33.6%',
     elapsedLabel: '42m 18s',
     agents: [
       {
@@ -29,7 +27,6 @@ function makeInspectorState(overrides: Partial<ExposureState> = {}): ExposureSta
         harness: 'agy',
         status: 'running',
         isLeading: true,
-        deltaLabel: '+33.6%',
         ageLabel: '21m',
         scopedChannelId: 'ch-a1',
       },
@@ -67,7 +64,7 @@ function makeInspectorState(overrides: Partial<ExposureState> = {}): ExposureSta
         senderLabel: 'a1.2',
         harness: 'agy',
         badge: 'RECORD #p4',
-        statusTag: 'CRITIC APPROVED · +33.6%',
+        statusTag: 'VERIFIED BY a0',
         highlighted: true,
         title: 'Warp-aligned block-table gather eliminates L2 bank conflicts',
         body: '128B warp-strided KV index lookup reduces prefill stall cycles by 31% on 32k context prompts and cleanly composes with FP8 dequantization across decode waves.',
@@ -85,7 +82,7 @@ function makeInspectorState(overrides: Partial<ExposureState> = {}): ExposureSta
         statusTag: 'PRUNED BY a1 · 11m ago',
         isConflict: true,
         title: 'Static slab pool regressed p99 latency at 64 concurrent requests',
-        body: 'Refuted by Adversarial Critic; fixed slab allocator causes severe tail queueing.',
+        body: 'Refuted by benchmark profiling; fixed slab allocator causes severe tail queueing.',
         createdAt: '2026-12-30T10:02:00.000Z',
       },
     ],
@@ -105,17 +102,12 @@ function makeInspectorState(overrides: Partial<ExposureState> = {}): ExposureSta
         text: 'fatal error: out of memory',
       },
     ],
-    scoreTrajectory: [
-      { label: 'w0', score: 11.2 },
-      { label: 'w1', score: 24.1 },
-      { label: 'w2', score: 33.6, deltaLabel: '+33.6%' },
-    ],
     ...overrides,
   }
 }
 
 describe('InspectorPane', () => {
-  it('renders all 4 tabs, score trajectory, 72ch prose measure, and click-to-switch tabs within width', () => {
+  it('renders all 4 tabs, glyph legend, 72ch prose measure, and click-to-switch tabs within width', () => {
     const theme = createExposureTheme({ color: 'truecolor' })
     const state = makeInspectorState()
     const clicks: NarrowPane[] = []
@@ -137,7 +129,6 @@ describe('InspectorPane', () => {
       }
 
       const views = [
-        pane.trajectoryStrip.render(width),
         pane.channelView.render(width),
         pane.findingsView.render(width),
         pane.deadEndsView.render(width),
@@ -150,15 +141,11 @@ describe('InspectorPane', () => {
       }
     }
 
-    // Score trajectory strip is pinned and cached separately from scrollable findings body
-    const trajectoryFirst = pane.trajectoryStrip.render(120)
-    expect(pane.trajectoryStrip.render(120)).toBe(trajectoryFirst)
-    expect(stripTerminalSequences(trajectoryFirst[0] ?? '')).toContain('TRAJECTORY')
-    expect(stripTerminalSequences(trajectoryFirst[0] ?? '')).toContain('w0→w2')
-
-    // Findings body caps prose width at 72ch and omits duplicate TRAJECTORY row
-    const findingsPlain = pane.findingsView.render(120).map(stripTerminalSequences)
-    expect(findingsPlain.join('\n')).not.toContain('TRAJECTORY')
+    // Findings body renders glyph legend, caps prose width at 72ch, and caches by (state, width)
+    const findingsFirst = pane.findingsView.render(120)
+    expect(pane.findingsView.render(120)).toBe(findingsFirst)
+    const findingsPlain = findingsFirst.map(stripTerminalSequences)
+    expect(findingsPlain[0]).toContain('GLYPHS:')
     expect(findingsPlain.join('\n')).toContain('RECORD #p4')
     const proseLines = findingsPlain.filter((line) => line.includes('128B warp-strided'))
     expect(proseLines.length).toBeGreaterThan(0)
@@ -191,7 +178,7 @@ describe('InspectorPane', () => {
     expect(clicks).toEqual(['dead-ends'])
   })
 
-  it('pins the #findings TRAJECTORY strip above findingsScroll while scrolling #findings', () => {
+  it('scrolls #findings smoothly inside findingsScroll across long finding lists', () => {
     const theme = createExposureTheme({ color: 'none' })
     const manyFindings = Array.from({ length: 12 }, (_, index) => ({
       id: 100 + index,
@@ -222,17 +209,15 @@ describe('InspectorPane', () => {
     tui.renderNow()
 
     const initialLines = tui.getScreenLines().map(stripTerminalSequences)
-    expect(initialLines[2]).toContain('TRAJECTORY')
-    expect(initialLines[2]).toContain('w0→w2')
+    expect(initialLines[2]).toContain('GLYPHS:')
     expect(initialLines.join('\n')).toContain('FINDING #f1')
 
-    // Scroll #findings down so FINDING #f1 leaves the viewport; TRAJECTORY stays pinned on row 2
+    // Scroll #findings down so FINDING #f1 leaves the viewport and later findings appear
     pane.findingsScroll.scrollTo(20)
     tui.renderNow()
     const scrolledLines = tui.getScreenLines().map(stripTerminalSequences)
-    expect(scrolledLines[2]).toContain('TRAJECTORY')
-    expect(scrolledLines[2]).toContain('w0→w2')
     expect(scrolledLines.join('\n')).not.toContain('FINDING #f1')
+    expect(scrolledLines.join('\n')).toContain('FINDING #f')
     tui.stop({ preserveScreen: true })
   })
 
@@ -342,7 +327,6 @@ describe('InspectorPane', () => {
       for (const width of [1, 4, 8, 11]) {
         for (const view of [
           pane.tabBar,
-          pane.trajectoryStrip,
           pane.channelView,
           pane.findingsView,
           pane.deadEndsView,

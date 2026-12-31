@@ -64,8 +64,7 @@ export interface CliCommandHandlers {
   readonly ctl?: (command: ParsedCtlCommand) => CliResult | Promise<CliResult>
 }
 
-export interface RunCliOptions
-  extends Omit<LoadRunConfigOptions, 'cli' | 'deferVerifyValidation'>, ExecuteLauncherOptions {
+export interface RunCliOptions extends Omit<LoadRunConfigOptions, 'cli'>, ExecuteLauncherOptions {
   readonly handlers?: CliCommandHandlers
 }
 
@@ -82,7 +81,6 @@ async function dispatchWithRunConfig<
     | ((command: TCommand, config: ResolvedRunConfig) => CliResult | Promise<CliResult>)
     | undefined,
   defaultExecutor: (command: TCommand, config: ResolvedRunConfig) => Promise<CliResult>,
-  deferVerifyValidation: boolean,
 ): Promise<CliResult> {
   let resolvedConfig: ResolvedRunConfig
   try {
@@ -92,7 +90,6 @@ async function dispatchWithRunConfig<
       ...(options.detectAvailable !== undefined
         ? { detectAvailable: options.detectAvailable }
         : {}),
-      ...(deferVerifyValidation ? { deferVerifyValidation: true } : {}),
       cli: command.overrides,
     })
   } catch (error) {
@@ -208,39 +205,22 @@ export async function runCli(
       return runCtl(parsed.args, options.env !== undefined ? { env: options.env } : {})
 
     case 'run':
-      return dispatchWithRunConfig(
-        parsed,
-        options,
-        options.handlers?.run,
-        (cmd, cfg) =>
-          runWithOptionalLauncherReturn(cmd, cfg, (runOpts) =>
-            executeRunCommand(cmd, cfg, runOpts),
-          ),
-        false,
+      return dispatchWithRunConfig(parsed, options, options.handlers?.run, (cmd, cfg) =>
+        runWithOptionalLauncherReturn(cmd, cfg, (runOpts) => executeRunCommand(cmd, cfg, runOpts)),
       )
 
     case 'resume':
-      return dispatchWithRunConfig(
-        parsed,
-        options,
-        options.handlers?.resume,
-        (cmd, cfg) =>
-          runWithOptionalLauncherReturn(cmd, cfg, (runOpts) =>
-            executeResumeCommand(cmd, cfg, runOpts),
-          ),
-        true,
+      return dispatchWithRunConfig(parsed, options, options.handlers?.resume, (cmd, cfg) =>
+        runWithOptionalLauncherReturn(cmd, cfg, (runOpts) =>
+          executeResumeCommand(cmd, cfg, runOpts),
+        ),
       )
 
     case 'follow-up':
-      return dispatchWithRunConfig(
-        parsed,
-        options,
-        options.handlers?.followUp,
-        (cmd, cfg) =>
-          runWithOptionalLauncherReturn(cmd, cfg, (runOpts) =>
-            executeFollowUpCommand(cmd, cfg, runOpts),
-          ),
-        true,
+      return dispatchWithRunConfig(parsed, options, options.handlers?.followUp, (cmd, cfg) =>
+        runWithOptionalLauncherReturn(cmd, cfg, (runOpts) =>
+          executeFollowUpCommand(cmd, cfg, runOpts),
+        ),
       )
 
     case 'status':

@@ -2,7 +2,6 @@ import { type Component, truncateToWidth, visibleWidth } from '@earendil-works/p
 import type { ExposureTheme } from './theme'
 import {
   canExpandAgent,
-  canOpenGate,
   canSteerRun,
   type ExposureState,
   isCapsReached,
@@ -54,10 +53,7 @@ export class TopZoneStripComponent implements Component {
 
     let line: string
     if (breakpoint === 'narrow') {
-      const deltaPart = state.stopDelta
-        ? `  ${theme.style(state.stopDelta, 'FILTRATION', undefined, { bold: true })}`
-        : ''
-      const right = `${gauge} ${theme.style(slotRatio, 'Z10', undefined, { bold: true })}${capTag}${deltaPart} `
+      const right = `${gauge} ${theme.style(slotRatio, 'Z10', undefined, { bold: true })}${capTag} `
       const left = this.buildLeft(
         `${compactBrand} `,
         compactBrand,
@@ -74,9 +70,6 @@ export class TopZoneStripComponent implements Component {
       ]
       if (capped) {
         parts.push(theme.style('[CAP]', 'Z10', 'Z5', { bold: true }))
-      }
-      if (state.stopDelta) {
-        parts.push(theme.style(`Δ ${state.stopDelta}`, 'FILTRATION', undefined, { bold: true }))
       }
       parts.push(theme.style(state.elapsedLabel, 'Z9'))
       const right = `${parts.join('  ')} `
@@ -97,11 +90,6 @@ export class TopZoneStripComponent implements Component {
       ]
       if (capped) {
         parts.push(theme.style('[CAP]', 'Z10', 'Z5', { bold: true }))
-      }
-      if (state.stopDelta) {
-        parts.push(
-          theme.style(`STOP Δ ${state.stopDelta}`, 'FILTRATION', undefined, { bold: true }),
-        )
       }
       parts.push(theme.style(state.elapsedLabel, 'Z9'))
       const right = `${parts.join('   ')} `
@@ -173,18 +161,13 @@ export class UrgencyBandComponent implements Component {
   }
 
   isActive(): boolean {
-    if (this.state.pendingGate !== undefined && this.state.pendingGate !== null) {
-      return true
-    }
     const urgency = this.state.urgency
     if (urgency === undefined || urgency === null) {
       return false
     }
-    if (urgency.kind === 'critical_stall') {
-      const target = this.state.agents.find((agent) => agent.id === urgency.agentId)
-      if (target !== undefined && isTerminalAgentStatus(target.status)) {
-        return false
-      }
+    const target = this.state.agents.find((agent) => agent.id === urgency.agentId)
+    if (target !== undefined && isTerminalAgentStatus(target.status)) {
+      return false
     }
     return true
   }
@@ -200,24 +183,17 @@ export class UrgencyBandComponent implements Component {
       return this.cachedLines
     }
 
-    if (!this.isActive()) {
+    const urgency = this.state.urgency
+    if (!this.isActive() || urgency === undefined || urgency === null) {
       this.cachedWidth = safeWidth
       this.cachedLines = []
       return this.cachedLines
     }
 
     const { theme, state } = this
-    const urgency = state.urgency
-    const gate = state.pendingGate
-    const isStallOnly = urgency?.kind === 'critical_stall' && !gate
-
-    const pillLabel = isStallOnly ? 'FILTER · STALL' : 'FILTER · GATE'
-    const agentId = urgency?.agentId ?? gate?.agentId ?? ''
-    const summary =
-      urgency?.summary ??
-      (gate
-        ? `${gate.summary}${gate.deltaLabel ? ` (${gate.deltaLabel})` : ''}. Ready for decision.`
-        : '')
+    const pillLabel = 'FILTER · STALL'
+    const agentId = urgency.agentId
+    const summary = urgency.summary
 
     const isTerminalStatus = isTerminalRunStatus(state.status)
     const targetAgent = agentId ? state.agents.find((agent) => agent.id === agentId) : undefined
@@ -228,9 +204,8 @@ export class UrgencyBandComponent implements Component {
         !isTerminalStatus &&
         !isCapsReached(state) &&
         state.totalNodes < state.maxAgents
-    const stallHasNoLiveActions = isStallOnly && !canSteer && !canExpand
-    const gateHasNoLiveActions = !isStallOnly && (!canOpenGate(state) || isTerminalStatus)
-    const isPassiveBand = state.readOnly === true || stallHasNoLiveActions || gateHasNoLiveActions
+    const stallHasNoLiveActions = !canSteer && !canExpand
+    const isPassiveBand = state.readOnly === true || stallHasNoLiveActions
 
     const breakpoint = resolveViewportBreakpoint(safeWidth)
     const passiveStatusHint = isTerminalStatus
@@ -244,25 +219,19 @@ export class UrgencyBandComponent implements Component {
       ? breakpoint === 'narrow'
         ? 'READ-ONLY'
         : 'READ-ONLY · Inspect via [1-4]'
-      : isStallOnly
-        ? stallHasNoLiveActions
-          ? passiveStatusHint
-          : canExpand
-            ? breakpoint === 'narrow'
-              ? '[s/x]'
-              : '[s] Steer · [x] Expand'
-            : breakpoint === 'narrow'
-              ? '[s]'
-              : '[s] Steer'
-        : gateHasNoLiveActions
-          ? passiveStatusHint
+      : stallHasNoLiveActions
+        ? passiveStatusHint
+        : canExpand
+          ? breakpoint === 'narrow'
+            ? '[s/x]'
+            : '[s] Steer · [x] Expand'
           : breakpoint === 'narrow'
-            ? '[a/s/e]'
-            : '[a] Accept · [s] Steer · [e] Expand'
+            ? '[s]'
+            : '[s] Steer'
     const actionsText =
-      isPassiveBand || (isStallOnly && (!canExpand || !canSteer))
+      isPassiveBand || !canExpand || !canSteer
         ? defaultActions
-        : (urgency?.actionsHint ?? defaultActions)
+        : (urgency.actionsHint ?? defaultActions)
 
     const pill = isPassiveBand
       ? theme.isNoColor

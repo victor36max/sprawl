@@ -19,7 +19,6 @@ const SAMPLE_EVENTS: readonly HeadlessEvent[] = [
     maxDepth: 3,
     maxAgents: 20,
     maxConcurrent: 6,
-    verifyMode: 'numeric',
   },
   {
     event: 'agent_spawned',
@@ -50,20 +49,8 @@ const SAMPLE_EVENTS: readonly HeadlessEvent[] = [
     runId: '8f3a',
     proposalId: 'p1',
     agentId: 'a1',
-    verdict: 'pass',
-    score: 33.6,
+    verdict: 'accepted',
     summary: 'Warp-aligned gather',
-  },
-  {
-    event: 'score_improved',
-    timestamp: '2026-12-30T10:02:00.100Z',
-    runId: '8f3a',
-    proposalId: 'p1',
-    agentId: 'a1',
-    score: 33.6,
-    previousBest: 24.1,
-    deltaLabel: '+33.6%',
-    direction: 'max',
   },
   {
     event: 'run_completed',
@@ -72,7 +59,6 @@ const SAMPLE_EVENTS: readonly HeadlessEvent[] = [
     outcome: 'solved',
     winnerAgentId: 'a1',
     winnerProposalId: 'p1',
-    score: 33.6,
     promotionTarget: 'branch sprawl/8f3a',
     reportPath: '.sprawl/runs/8f3a/result/SPRAWL_REPORT.md',
     durationMs: 180000,
@@ -138,7 +124,6 @@ describe('HeadlessRenderer (--headless NDJSON & text mode)', () => {
   it('maps outcomes to deterministic exit codes 0, 1, and 130 and handles SIGINT cleanly', () => {
     expect(resolveHeadlessExitCode('solved')).toBe(0)
     expect(resolveHeadlessExitCode('accepted')).toBe(0)
-    expect(resolveHeadlessExitCode('best_of_sprawl')).toBe(0)
     expect(resolveHeadlessExitCode('error')).toBe(1)
     expect(resolveHeadlessExitCode('unsolved')).toBe(1)
     expect(resolveHeadlessExitCode('caps_exhausted')).toBe(1)

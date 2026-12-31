@@ -309,7 +309,7 @@ async function handleTurn(promptText) {
     }, record.mcpCalls)
     if (turnIndex === 1) {
       await callMcp(mcpUrl, 'post_message', {
-        channel: 'scoped',
+        channel: 'findings',
         body: 'Claude child ' + agentId + ' verified optimization gain.',
       }, record.mcpCalls)
     }
@@ -497,7 +497,7 @@ process.stdin.on('end', async () => {
       }, record.mcpCalls)
       if (!isResume) {
         await callMcp(mcpUrl, 'post_message', {
-          channel: 'scoped',
+          channel: 'findings',
           body: 'Codex child ' + agentId + ' verified optimization gain.',
         }, record.mcpCalls)
       }
@@ -615,8 +615,6 @@ describe('ClaudeDriver & CodexDriver end-to-end orchestrator + follow-up lifecyc
         '6',
         '--max-concurrent',
         '2',
-        '--verify',
-        'true',
         '--headless',
         ...(sandbox ? ['--sandbox'] : ['--no-sandbox']),
       ])
@@ -663,7 +661,7 @@ describe('ClaudeDriver & CodexDriver end-to-end orchestrator + follow-up lifecyc
       activeOrchestrators.push(orch)
 
       const wave1 = await orch.start()
-      expect(wave1.outcome).toBe('solved')
+      expect(wave1.outcome).toBe('accepted')
       expect(wave1.winnerAgent?.id).toBe('a0')
       expect(wave1.winnerProposal?.summary).toContain('Claude a0 synthesized')
       expect(orch.getMcpBaseUrl()).toBeNull()
@@ -696,7 +694,6 @@ describe('ClaudeDriver & CodexDriver end-to-end orchestrator + follow-up lifecyc
         homeDir: fakeHome.homeDir,
         cli: parsedFollowUp.overrides,
         detectAvailable: () => ['claude'],
-        deferVerifyValidation: true,
       })
       const existingRun = store.getRun(runId)
       expect(existingRun).not.toBeNull()
@@ -726,7 +723,7 @@ describe('ClaudeDriver & CodexDriver end-to-end orchestrator + follow-up lifecyc
       activeOrchestrators.push(followUpOrch)
 
       const wave2 = await followUpOrch.followUp(parsedFollowUp.prompt)
-      expect(wave2.outcome).toBe('solved')
+      expect(wave2.outcome).toBe('accepted')
       expect(wave2.winnerAgent?.id).toBe('a0')
       expect(wave2.winnerProposal?.summary).toBe(
         'Claude follow-up solution tightened memory budget',
@@ -837,8 +834,6 @@ describe('ClaudeDriver & CodexDriver end-to-end orchestrator + follow-up lifecyc
         '6',
         '--max-concurrent',
         '2',
-        '--verify',
-        'true',
         '--headless',
         ...(sandbox ? ['--sandbox'] : ['--no-sandbox']),
       ])
@@ -885,7 +880,7 @@ describe('ClaudeDriver & CodexDriver end-to-end orchestrator + follow-up lifecyc
       activeOrchestrators.push(orch)
 
       const wave1 = await orch.start()
-      expect(wave1.outcome).toBe('solved')
+      expect(wave1.outcome).toBe('accepted')
       expect(wave1.winnerAgent?.id).toBe('a0')
       expect(wave1.winnerProposal?.summary).toContain('Codex a0 synthesized')
       expect(orch.getMcpBaseUrl()).toBeNull()
@@ -918,7 +913,6 @@ describe('ClaudeDriver & CodexDriver end-to-end orchestrator + follow-up lifecyc
         homeDir: fakeHome.homeDir,
         cli: parsedFollowUp.overrides,
         detectAvailable: () => ['codex'],
-        deferVerifyValidation: true,
       })
       const existingRun = store.getRun(runId)
       expect(existingRun).not.toBeNull()
@@ -948,7 +942,7 @@ describe('ClaudeDriver & CodexDriver end-to-end orchestrator + follow-up lifecyc
       activeOrchestrators.push(followUpOrch)
 
       const wave2 = await followUpOrch.followUp(parsedFollowUp.prompt)
-      expect(wave2.outcome).toBe('solved')
+      expect(wave2.outcome).toBe('accepted')
       expect(wave2.winnerAgent?.id).toBe('a0')
       expect(wave2.winnerProposal?.summary).toBe('Codex follow-up solution tightened memory budget')
       expect(followUpOrch.getMcpBaseUrl()).toBeNull()

@@ -11,8 +11,6 @@ export type RunStatus =
   | 'failed'
   | 'cancelled'
 
-export type VerifyMode = 'pass-fail' | 'numeric' | 'open-ended'
-
 export type AgentStatus =
   | 'queued'
   | 'running'
@@ -30,8 +28,6 @@ export type ViewportBreakpoint = 'wide' | 'medium' | 'narrow'
 
 export type HatchState = 'queued' | 'sleeping' | 'running' | 'leading' | 'conflict'
 
-export type PromotionMode = 'branch' | 'patch' | 'export'
-
 export interface AgentNodeView {
   readonly id: string
   readonly parentId: string | null
@@ -44,8 +40,6 @@ export interface AgentNodeView {
   readonly isLeading?: boolean
   readonly isStalled?: boolean
   readonly stallSpawnCount?: number
-  readonly deltaLabel?: string
-  readonly score?: number
   readonly ageLabel: string
   readonly errorReason?: string
   readonly scopedChannelId?: string
@@ -88,13 +82,6 @@ export interface StreamEntryView {
   readonly turnNumber?: number
 }
 
-export interface ScorePointView {
-  readonly label: string
-  readonly score: number
-  readonly deltaLabel?: string
-  readonly agentId?: string
-}
-
 export interface RepoDiffStatsView {
   readonly filesChanged: number
   readonly insertions: number
@@ -102,25 +89,8 @@ export interface RepoDiffStatsView {
   readonly files?: readonly string[]
 }
 
-export interface HumanGateProposalView {
-  readonly proposalId: string
-  readonly agentId: string
-  readonly harness: string
-  readonly summary: string
-  readonly depth?: number
-  readonly isRootSynthesis?: boolean
-  readonly activeSiblingCount?: number
-  readonly activeOtherAgentCount?: number
-  readonly deltaLabel?: string
-  readonly criticVerdict: 'pending' | 'approved' | 'rejected'
-  readonly criticNotes: string
-  readonly diffStats?: RepoDiffStatsView
-  readonly artifacts?: readonly string[]
-  readonly keyFindings?: readonly string[]
-}
-
 export interface UrgencyBannerView {
-  readonly kind: 'human_gate' | 'critical_stall'
+  readonly kind: 'critical_stall'
   readonly agentId: string
   readonly summary: string
   readonly actionsHint?: string
@@ -134,10 +104,6 @@ export interface CompletionSummaryView {
   readonly winnerHypothesis?: string
   readonly winnerProposalId?: string
   readonly winnerSummary?: string
-  readonly criticVerdict?: 'pending' | 'approved' | 'rejected'
-  readonly criticFeedback?: string
-  readonly verifierScore?: number
-  readonly verifierDirection?: 'max' | 'min'
   readonly diffStats?: RepoDiffStatsView
   readonly artifacts?: readonly string[]
   readonly promotionTarget?: string
@@ -150,7 +116,6 @@ export interface ExposureState {
   readonly runId: string
   readonly mode: RunMode
   readonly status: RunStatus
-  readonly verifyMode: VerifyMode
   readonly branchFactor: number
   readonly activeSlots: number
   readonly maxConcurrent: number
@@ -158,7 +123,6 @@ export interface ExposureState {
   readonly maxAgents: number
   readonly currentDepth: number
   readonly maxDepth: number
-  readonly stopDelta?: string | undefined
   readonly elapsedLabel: string
   readonly capsReached?: boolean
   readonly agents: readonly AgentNodeView[]
@@ -166,9 +130,7 @@ export interface ExposureState {
   readonly findings: readonly ChannelMessageView[]
   readonly deadEnds: readonly ChannelMessageView[]
   readonly streamEntries: readonly StreamEntryView[]
-  readonly scoreTrajectory?: readonly ScorePointView[]
   readonly urgency?: UrgencyBannerView | null
-  readonly pendingGate?: HumanGateProposalView | null
   readonly completion?: CompletionSummaryView | null
   readonly settings?: LiveSettingsState
   readonly readOnly?: boolean
@@ -186,10 +148,6 @@ export interface ExposureActions {
   readonly onFollowUp?: (message: string) => void | Promise<void>
   readonly onPrune?: (agentId: string, descendantCount: number) => void | Promise<void>
   readonly onExpand?: (agentId: string) => void | Promise<void>
-  readonly onAcceptGate?: (proposalId: string, promotionMode: PromotionMode) => void | Promise<void>
-  readonly onSteerGate?: (proposalId: string, feedback: string) => void | Promise<void>
-  readonly onExpandGate?: (proposalId: string) => void | Promise<void>
-  readonly onAcceptBest?: () => void | Promise<void>
   readonly onUpdateGuardrails?: (patch: LiveGuardrailUpdate) => void | Promise<void>
   readonly onPersistTheme?: (theme: ThemeMode) => string | void | Promise<string | void>
   readonly onSaveDefaults?: (
@@ -342,41 +300,6 @@ export function buildTreeRows(agents: readonly AgentNodeView[]): FlattenedTreeRo
   return rows
 }
 
-const SPARKLINE_BARS = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'] as const
-
-export function buildScoreSparkline(points: readonly ScorePointView[]): string {
-  if (points.length === 0) {
-    return ''
-  }
-  const scores = points.map((point) => point.score)
-  const minScore = Math.min(...scores)
-  const maxScore = Math.max(...scores)
-  const span = maxScore - minScore
-
-  const bars = points
-    .map((point) => {
-      if (span <= 0) {
-        return SPARKLINE_BARS[Math.floor(SPARKLINE_BARS.length / 2)] ?? '▄'
-      }
-      const ratio = (point.score - minScore) / span
-      const index = Math.min(
-        SPARKLINE_BARS.length - 1,
-        Math.max(0, Math.round(ratio * (SPARKLINE_BARS.length - 1))),
-      )
-      return SPARKLINE_BARS[index] ?? '▄'
-    })
-    .join('')
-
-  const first = points[0]
-  const last = points[points.length - 1]
-  if (!first || !last) {
-    return bars
-  }
-  const rangeLabel = first.label === last.label ? first.label : `${first.label}→${last.label}`
-  const tailDelta = last.deltaLabel ? ` ${last.deltaLabel}` : ''
-  return `${bars} ${rangeLabel}${tailDelta}`
-}
-
 export function isTerminalRunStatus(status: ExposureState['status']): boolean {
   return status === 'completed' || status === 'failed' || status === 'cancelled'
 }
@@ -442,29 +365,6 @@ export function canExpandAgent(state: ExposureState, agent: AgentNodeView | unde
     return false
   }
   return agent.status === 'running' || agent.status === 'sleeping' || agent.status === 'queued'
-}
-
-export function canOpenGate(state: ExposureState): boolean {
-  if (state.readOnly === true) {
-    return false
-  }
-  if (isTerminalRunStatus(state.status)) {
-    return false
-  }
-  return state.pendingGate !== undefined && state.pendingGate !== null
-}
-
-export function canAcceptBest(state: ExposureState): boolean {
-  if (state.readOnly === true) {
-    return false
-  }
-  if (canOpenGate(state)) {
-    return false
-  }
-  if (isTerminalRunStatus(state.status)) {
-    return false
-  }
-  return state.verifyMode === 'numeric' && state.agents.some((agent) => agent.isLeading)
 }
 
 export function formatCompletionBanner(state: ExposureState): string {

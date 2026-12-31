@@ -46,12 +46,9 @@ function makeTempDir(prefix: string): string {
 
 const BASE_CONFIG: ResolvedRunConfig = {
   branchFactor: 2,
-  leadFraming: false,
   maxDepth: 2,
   maxAgents: 6,
   maxConcurrent: 2,
-  verifyMode: 'pass-fail',
-  direction: 'max',
   workspaceMode: 'auto',
   theme: 'auto',
   sandbox: false,
@@ -163,7 +160,6 @@ describe('orchestrator/controls', () => {
       semaphore: sem,
       startedAtMs: 100,
       nowMs: () => 600,
-      pendingHumanGate: null,
       mcpBaseUrl: 'http://127.0.0.1:1234',
     })
     expect(snap.totalAgents).toBe(1)
@@ -1067,32 +1063,21 @@ describe('orchestrator/controls', () => {
 
     const router = new MessageRouter({ store, runId: run.id, onWakeAgent: () => {} })
 
-    // 1. Direct child a1 proposes while active a0 exists (run.config omits leadFraming) -> suppressed
+    // 1. Direct child a1 proposes while active a0 exists -> suppressed (evaluator delivers structured wake to a0)
     const p1 = store.createProposal({ runId: run.id, agentId: a1.id, summary: 'Slice 1' })
-    notifyParentOfSolutionProposal(store, router, p1, true)
     notifyParentOfSolutionProposal(store, router, p1)
     expect(router.hasPendingDirectPrompts(a0.id)).toBe(false)
 
-    // 2. Depth-2 grandchild a1.1 proposes while active a0 exists -> suppressed (evaluator routes to #findings + a0)
+    // 2. Depth-2 grandchild a1.1 proposes -> notifies its sleeping parent a1
     const p2 = store.createProposal({ runId: run.id, agentId: a1Sub.id, summary: 'Deep slice' })
-    notifyParentOfSolutionProposal(store, router, p2, true)
-    expect(router.hasPendingDirectPrompts(a1.id)).toBe(false)
-
-    // 3. When configLeadFraming is explicitly false (and run.config does not enable it), normal notification runs
-    notifyParentOfSolutionProposal(store, router, p1, false)
-    expect(router.hasPendingDirectPrompts(a0.id)).toBe(true)
-    router.drainWakeDigest(a0.id)
-
-    // 4. When a0 fails (terminal), depth-2 grandchild notifies its sleeping parent a1 normally
-    store.transitionAgentStatus(a0.id, 'failed')
-    notifyParentOfSolutionProposal(store, router, p2, true)
+    notifyParentOfSolutionProposal(store, router, p2)
     expect(router.hasPendingDirectPrompts(a1.id)).toBe(true)
     router.drainWakeDigest(a1.id)
 
-    // 5. When parent is actively running (mid-turn), notifyParentOfSolutionProposal queues the
+    // 3. When parent is actively running (mid-turn), notifyParentOfSolutionProposal queues the
     // direct prompt for turn-boundary delivery without dropping it
     store.transitionAgentStatus(a1.id, 'running')
-    notifyParentOfSolutionProposal(store, router, p2, true)
+    notifyParentOfSolutionProposal(store, router, p2)
     expect(router.hasPendingDirectPrompts(a1.id)).toBe(true)
     const digest = router.drainWakeDigest(a1.id)
     expect(digest.action).toBe('send_turn')
@@ -1100,6 +1085,11 @@ describe('orchestrator/controls', () => {
       expect(digest.message).toContain(`Child branch \`${a1Sub.id}\` called \`propose_solution\``)
       expect(digest.message).toContain('Deep slice')
     }
+
+    // 4. When parent is terminal, notifyParentOfSolutionProposal is a no-op
+    store.transitionAgentStatus(a1.id, 'completed')
+    notifyParentOfSolutionProposal(store, router, p2)
+    expect(router.hasPendingDirectPrompts(a1.id)).toBe(false)
   })
 
   it('does not arm lastSleepingActivityMs when recordMessageWatchdogProgress reconciles non-progress messages for a sleeping sender', () => {

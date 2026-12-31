@@ -16,12 +16,9 @@ function makeDraft() {
   return createLauncherDraft({
     merged: {
       branchFactor: DEFAULT_RUN_CONFIG.branchFactor,
-      leadFraming: DEFAULT_RUN_CONFIG.leadFraming,
       maxDepth: DEFAULT_RUN_CONFIG.maxDepth,
       maxAgents: DEFAULT_RUN_CONFIG.maxAgents,
       maxConcurrent: DEFAULT_RUN_CONFIG.maxConcurrent,
-      verifyMode: 'pass-fail',
-      direction: 'max',
       workspaceMode: 'auto',
       theme: 'auto',
       sandbox: false,
@@ -62,8 +59,11 @@ describe('RunConfiguratorPane', () => {
         expect(plain).toContain('PROBLEM PROMPT')
         expect(plain).toContain('RUN CONFIGURATION')
         expect(plain).toContain('Max Branch (-n)')
-        expect(plain).toContain('Lead Framing (a0)')
+        expect(plain).toContain('Max depth')
         expect(plain).toContain('Workspace mode')
+        expect(plain).not.toContain('Lead Framing')
+        expect(plain).not.toContain('Verify mode')
+        expect(plain).not.toContain('Critic profile')
         for (const line of lines) {
           expect(visibleWidth(line)).toBeLessThanOrEqual(width)
           if (color === 'none') {
@@ -74,7 +74,7 @@ describe('RunConfiguratorPane', () => {
     }
   })
 
-  it('supports editing prompt, cycling settings, surfacing shared-mode caution, validating verifier errors, saving defaults, and launching', () => {
+  it('supports editing prompt, cycling settings, surfacing shared-mode caution, validating errors, saving defaults, and launching', () => {
     const terminal = new VirtualTerminal({ columns: 140, rows: 36 })
     const tui = new TuiAltScreen(terminal, false, undefined, { mouse: false })
     const theme = createExposureTheme({ color: 'truecolor' })
@@ -82,7 +82,7 @@ describe('RunConfiguratorPane', () => {
       prompt: string
       workspaceMode?: string
       branchFactor?: number
-      leadFraming?: boolean
+      maxDepth?: number
     }> = []
     const saved: Array<{ scope: ConfigScope; config: ConfigFile }> = []
 
@@ -96,8 +96,8 @@ describe('RunConfiguratorPane', () => {
           ...(payload.overrides.branchFactor !== undefined
             ? { branchFactor: payload.overrides.branchFactor }
             : {}),
-          ...(payload.overrides.leadFraming !== undefined
-            ? { leadFraming: payload.overrides.leadFraming }
+          ...(payload.overrides.maxDepth !== undefined
+            ? { maxDepth: payload.overrides.maxDepth }
             : {}),
         })
       },
@@ -130,14 +130,15 @@ describe('RunConfiguratorPane', () => {
     pane.handleInput('\r')
     expect(pane.getDraft().branchFactor).toBe(4)
 
-    // Move down to Lead Framing (a0) (index 1: down x1) and toggle on -> off
+    // Move down to Max depth (index 1: down x1) and cycle 3 -> 4
+    const initialDepth = pane.getDraft().maxDepth
     pane.handleInput('\u001b[B')
-    expect(pane.getDraft().leadFraming).toBe(true)
     pane.handleInput(' ')
-    expect(pane.getDraft().leadFraming).toBe(false)
+    expect(pane.getDraft().maxDepth).not.toBe(initialDepth)
+    const updatedDepth = pane.getDraft().maxDepth
 
-    // Move down to Workspace mode (index 6: down x5) and cycle auto -> worktree -> shared
-    for (let i = 0; i < 5; i += 1) {
+    // Move down to Workspace mode (index 5: down x4) and cycle auto -> worktree -> shared
+    for (let i = 0; i < 4; i += 1) {
       pane.handleInput('\u001b[B')
     }
     pane.handleInput(' ') // worktree
@@ -147,27 +148,11 @@ describe('RunConfiguratorPane', () => {
     expect(sharedRendered).toContain('CAUTION')
     expect(sharedRendered).toContain('Shared workspace mode')
 
-    // Move down to Verify mode (index 9: down x3), switch to pass-fail without command -> auto-save blocked & launch fails validation
-    const savesBeforeInvalid = saved.length
-    for (let i = 0; i < 3; i += 1) {
-      pane.handleInput('\u001b[B')
-    }
-    pane.handleInput(' ') // pass-fail (invalid without verifyCmd -> must NOT overwrite disk)
-    expect(saved).toHaveLength(savesBeforeInvalid)
-    expect(pane.getStatusNotice()).toContain('Not saved:')
-    pane.handleInput('\u0012') // Ctrl+R
-    expect(launched).toHaveLength(0)
-    expect(pane.getErrors()[0]).toContain('requires a non-empty verifier command')
-
-    // Switch verify mode back to none (numeric -> none) -> immediately auto-saves valid run config (no Ctrl+S needed)
-    pane.handleInput(' ') // numeric (still invalid without verifyCmd)
-    expect(saved).toHaveLength(savesBeforeInvalid)
-    pane.handleInput(' ') // none (now valid -> auto-saves)
-    expect(saved).toHaveLength(savesBeforeInvalid + 1)
+    // Auto-saved valid run config without needing Ctrl+S
     const latestSaved = saved[saved.length - 1]
     expect(latestSaved?.scope).toBe('project')
     expect(latestSaved?.config.branchFactor).toBe(4)
-    expect(latestSaved?.config.leadFraming).toBe(false)
+    expect(latestSaved?.config.maxDepth).toBe(updatedDepth)
     expect(latestSaved?.config.workspaceMode).toBe('shared')
     expect(latestSaved?.config.theme).toBeUndefined()
     expect(pane.getStatusNotice()).toBe('Saved · .sprawl/config.json')
@@ -181,7 +166,7 @@ describe('RunConfiguratorPane', () => {
         prompt: 'Optimize bloom filter lookup',
         workspaceMode: 'shared',
         branchFactor: 4,
-        leadFraming: false,
+        maxDepth: updatedDepth,
       },
     ])
   })
@@ -245,8 +230,8 @@ describe('RunConfiguratorPane', () => {
     pane.handleInput('\u001b') // close submenu
     expect(pane.hasActiveSubmenu()).toBe(false)
 
-    // Move down to Sandbox (index 5: down x5) and cycle off -> on via Kitty Space
-    for (let i = 0; i < 5; i += 1) {
+    // Move down to Sandbox (index 4: down x4) and cycle off -> on via Kitty Space
+    for (let i = 0; i < 4; i += 1) {
       pane.handleInput('\u001b[B')
     }
     expect(pane.getDraft().sandbox).toBe(false)
@@ -434,8 +419,8 @@ describe('RunConfiguratorPane', () => {
     expect(stateChanges).toBeGreaterThan(changesBeforeInlineClose)
     expect(getPromptActionCell()).toContain(filtrationRgb)
 
-    // 2. Open Harness pool submenu (index 7: down x7)
-    for (let i = 0; i < 7; i += 1) {
+    // 2. Open Harness pool submenu (index 6: down x6)
+    for (let i = 0; i < 6; i += 1) {
       pane.handleInput('\u001b[B')
     }
     const changesBeforePool = stateChanges
@@ -505,9 +490,9 @@ describe('RunConfiguratorPane', () => {
         }
       }
 
-      // Open Harness pool submenu (Tab -> down x7 -> Enter)
+      // Open Harness pool submenu (Tab -> down x6 -> Enter)
       pane.handleInput('\t')
-      for (let i = 0; i < 7; i += 1) {
+      for (let i = 0; i < 6; i += 1) {
         pane.handleInput('\u001b[B')
       }
       pane.handleInput('\r')
@@ -622,17 +607,17 @@ describe('RunConfiguratorPane', () => {
       }
     }
 
-    // Tab into Settings and navigate with 'j'/'k' (Lead Framing is index 1 -> Space toggles off)
+    // Tab into Settings and navigate with 'j'/'k' (Max depth is index 1 -> Space cycles value)
     pane.handleInput('\t')
     expect(pane.getFocusZone()).toBe('settings')
-    expect(pane.getDraft().leadFraming).toBe(true)
+    const beforeDepth = pane.getDraft().maxDepth
     pane.handleInput('j')
     pane.handleInput(' ')
-    expect(pane.getDraft().leadFraming).toBe(false)
+    expect(pane.getDraft().maxDepth).not.toBe(beforeDepth)
     pane.handleInput('k')
     pane.handleInput('j')
     pane.handleInput(' ')
-    expect(pane.getDraft().leadFraming).toBe(true)
+    expect(pane.getDraft().maxDepth).not.toBe(beforeDepth)
   })
 
   it('auto-persists theme globally without calling onSaveDefaults, respects Defaults scope user switch, and surfaces I/O save errors cleanly', () => {
@@ -664,16 +649,16 @@ describe('RunConfiguratorPane', () => {
     pane.focused = true
     pane.handleInput('\t') // focus settings
 
-    // Opening and closing Harness pool submenu without changes must NOT trigger an unnecessary write
-    for (let i = 0; i < 7; i += 1) {
+    // Opening and closing Harness pool submenu (index 6) without changes must NOT trigger an unnecessary write
+    for (let i = 0; i < 6; i += 1) {
       pane.handleInput('\u001b[B')
     }
     pane.handleInput('\r')
     pane.handleInput('\u001b')
     expect(runSaves).toHaveLength(0)
 
-    // Move down to Defaults scope (index 15: down x8) and toggle to user -> auto-saves run config to user scope
-    for (let i = 0; i < 8; i += 1) {
+    // Move down to Defaults scope (index 9: down x3) and toggle to user -> auto-saves run config to user scope
+    for (let i = 0; i < 3; i += 1) {
       pane.handleInput('\u001b[B')
     }
     pane.handleInput(' ')
@@ -686,7 +671,7 @@ describe('RunConfiguratorPane', () => {
       'Theme & Run config → ~/.sprawl/config.json',
     )
 
-    // Move down to Theme (index 16) and toggle auto -> dark -> calls ONLY onPersistTheme (never onSaveDefaults)
+    // Move down to Theme (index 10) and toggle auto -> dark -> calls ONLY onPersistTheme (never onSaveDefaults)
     pane.handleInput('\u001b[B')
     pane.handleInput(' ')
     expect(themeSaves).toEqual(['dark'])
