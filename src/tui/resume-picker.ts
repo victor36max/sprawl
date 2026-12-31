@@ -1,6 +1,8 @@
 import {
   type Component,
   decodePrintableKey,
+  type Focusable,
+  Input,
   Key,
   matchesKey,
   type SelectItem,
@@ -11,16 +13,24 @@ import {
   visibleWidth,
   wrapTextWithAnsi,
 } from '@earendil-works/pi-tui'
-import { isResumableRunStatus, type RecentRunItem, resolveRunStatusHatch } from './launcher-types'
+import {
+  isFollowUpEligibleRunStatus,
+  isResumableRunStatus,
+  type RecentRunItem,
+  resolveRunStatusHatch,
+} from './launcher-types'
+import { FOLLOW_UP_INPUT_PLACEHOLDER, renderPromptDockLines } from './prompts'
 import { createExposureSelectTheme } from './settings-submenus'
 import type { ExposureTheme } from './theme'
 import { PROSE_MAX_MEASURE, resolveViewportBreakpoint } from './types'
 
 export interface ResumePickerCallbacks {
   readonly onResume: (run: RecentRunItem) => void
+  readonly onFollowUp?: (run: RecentRunItem, prompt: string) => void
   readonly onInspect: (run: RecentRunItem) => void
   readonly onStartNewRun: () => void
   readonly onSelectionChange?: (run: RecentRunItem | undefined) => void
+  readonly onFollowUpModeChanged?: (open: boolean) => void
 }
 
 function normalizePromptText(text: string): string {
@@ -36,13 +46,16 @@ function fitDescriptionToWidth(metaPrefix: string, prompt: string, maxDescWidth:
   return truncateToWidth(full, maxDescWidth, '…', false)
 }
 
-export class ResumePickerPane implements Component {
+export class ResumePickerPane implements Component, Focusable {
   readonly capturesViewportInput = true
   private runs: readonly RecentRunItem[]
   private readonly theme: ExposureTheme
   private readonly callbacks: ResumePickerCallbacks
+  private readonly followUpInput: Input
   private selectList: SelectList | undefined
   private selectedRun: RecentRunItem | undefined
+  private followUpRun: RecentRunItem | undefined
+  private isFocused = false
   private listBuiltForWidth: number | undefined
   private cachedWidth: number | undefined
   private cachedLines: readonly string[] | undefined
@@ -55,11 +68,70 @@ export class ResumePickerPane implements Component {
     this.runs = runs
     this.theme = theme
     this.callbacks = callbacks
+    this.followUpInput = new Input({
+      prompt: '▸ ',
+      placeholder: FOLLOW_UP_INPUT_PLACEHOLDER,
+      placeholderStyle: (text: string) => theme.style(text, 'Z7'),
+    })
+    this.followUpInput.onSubmit = (value: string) => {
+      const target = this.followUpRun
+      const trimmed = value.trim()
+      this.closeFollowUpPrompt()
+      if (target && trimmed.length > 0) {
+        this.callbacks.onFollowUp?.(target, trimmed)
+      }
+    }
+    this.followUpInput.onEscape = () => {
+      this.closeFollowUpPrompt()
+    }
     this.rebuildList(140)
+  }
+
+  get focused(): boolean {
+    return this.isFocused
+  }
+
+  set focused(value: boolean) {
+    if (this.isFocused === value) {
+      return
+    }
+    this.isFocused = value
+    this.followUpInput.focused = value && this.followUpRun !== undefined
+    this.invalidate()
+  }
+
+  isFollowUpInputOpen(): boolean {
+    return this.followUpRun !== undefined
+  }
+
+  openFollowUpPrompt(): boolean {
+    if (!this.selectedRun || !isFollowUpEligibleRunStatus(this.selectedRun.status)) {
+      return false
+    }
+    this.followUpRun = this.selectedRun
+    this.followUpInput.setValue('')
+    this.followUpInput.focused = this.isFocused
+    this.invalidate()
+    this.callbacks.onFollowUpModeChanged?.(true)
+    return true
+  }
+
+  closeFollowUpPrompt(): void {
+    if (this.followUpRun === undefined) {
+      return
+    }
+    this.followUpRun = undefined
+    this.followUpInput.setValue('')
+    this.followUpInput.focused = false
+    this.invalidate()
+    this.callbacks.onFollowUpModeChanged?.(false)
   }
 
   setRuns(runs: readonly RecentRunItem[]): void {
     this.runs = runs
+    if (this.followUpRun !== undefined && !runs.some((run) => run.id === this.followUpRun?.id)) {
+      this.closeFollowUpPrompt()
+    }
     this.rebuildList(this.listBuiltForWidth ?? 140)
     this.invalidate()
   }
@@ -140,6 +212,16 @@ export class ResumePickerPane implements Component {
   }
 
   handleInput(data: string): void {
+    if (this.followUpRun !== undefined) {
+      if (matchesKey(data, Key.escape)) {
+        this.closeFollowUpPrompt()
+        return
+      }
+      this.followUpInput.handleInput(data)
+      this.invalidate()
+      return
+    }
+
     if (this.runs.length === 0 || !this.selectList) {
       if (matchesKey(data, Key.enter) || (decodePrintableKey(data) ?? data) === 'n') {
         this.callbacks.onStartNewRun()
@@ -160,6 +242,10 @@ export class ResumePickerPane implements Component {
       this.invalidate()
       return
     }
+    if (printable === 'f') {
+      this.openFollowUpPrompt()
+      return
+    }
     if (printable === 'i') {
       if (this.selectedRun) {
         this.callbacks.onInspect(this.selectedRun)
@@ -173,6 +259,9 @@ export class ResumePickerPane implements Component {
   }
 
   handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+    if (this.followUpRun !== undefined) {
+      return undefined
+    }
     if (!this.selectList || event.y < 2) {
       return undefined
     }
@@ -205,6 +294,7 @@ export class ResumePickerPane implements Component {
     this.cachedWidth = undefined
     this.cachedLines = undefined
     this.selectList?.invalidate()
+    this.followUpInput.invalidate()
   }
 
   render(width: number): readonly string[] {
@@ -306,10 +396,38 @@ export class ResumePickerPane implements Component {
       }
       lines.push(theme.paintLine(`  ${theme.style(extraParts.join(' · '), 'Z8')}`, safeWidth, 'Z4'))
 
-      const actionLine = resumable
-        ? `  ${theme.hotkey('Enter', true)} ${theme.style('Resume Run', 'Z10', undefined, { bold: true })}   ${theme.hotkey('i', true)} ${theme.style('Inspect (read-only)', 'Z9')}`
-        : `  ${theme.hotkey('Enter/i', true)} ${theme.style('Inspect (read-only)', 'Z10', undefined, { bold: true })}`
-      lines.push(theme.paintLine(actionLine, safeWidth, 'Z4'))
+      const followUpEligible = isFollowUpEligibleRunStatus(selected.status)
+      const isNarrow = resolveViewportBreakpoint(safeWidth) === 'narrow'
+      if (this.followUpRun === undefined) {
+        const actionLine = resumable
+          ? `  ${theme.hotkey('Enter', true)} ${theme.style('Resume Run', 'Z10', undefined, { bold: true })}   ${theme.hotkey('i', true)} ${theme.style('Inspect (read-only)', 'Z9')}`
+          : followUpEligible
+            ? isNarrow
+              ? `  ${theme.hotkey('f', true)} ${theme.style('Follow up a0', 'Z10', undefined, { bold: true })}  ${theme.hotkey('Enter/i', true)} ${theme.style('Inspect', 'Z9')}`
+              : `  ${theme.hotkey('f', true)} ${theme.style('Follow up with a0', 'Z10', undefined, { bold: true })}   ${theme.hotkey('Enter/i', true)} ${theme.style('Inspect (read-only)', 'Z9')}`
+            : `  ${theme.hotkey('Enter/i', true)} ${theme.style('Inspect (read-only)', 'Z10', undefined, { bold: true })}`
+        lines.push(theme.paintLine(actionLine, safeWidth, 'Z4'))
+      } else {
+        const shortId = truncateToWidth(this.followUpRun.id, isNarrow ? 18 : 28, '…', false)
+        const dockHeaderRight =
+          safeWidth >= 70
+            ? theme.style('[Enter] Send · [Esc] Cancel ', 'Z8')
+            : safeWidth >= 42
+              ? theme.style('[Enter] [Esc] ', 'Z8')
+              : ''
+        lines.push(theme.paintLine(theme.style('─'.repeat(safeWidth), 'Z5'), safeWidth, 'Z4'))
+        lines.push(
+          ...renderPromptDockLines({
+            theme,
+            width: safeWidth,
+            promptPrefix: 'FOLLOW UP →',
+            targetLabel: 'a0',
+            targetDetail: `(${shortId})`,
+            headerRight: dockHeaderRight,
+            input: this.followUpInput,
+          }),
+        )
+      }
     }
 
     for (let i = 0; i < lines.length; i += 1) {

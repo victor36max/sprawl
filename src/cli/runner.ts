@@ -9,7 +9,7 @@ import {
 } from '@/adapters/index'
 import { ensureCtlShim } from '@/cli/ctl-shim'
 import { HeadlessOrchestratorBridge, mapCliFormatToHeadlessFormat } from '@/cli/headless-bridge'
-import type { ParsedResumeCommand, ParsedRunCommand } from '@/cli/parser'
+import type { ParsedFollowUpCommand, ParsedResumeCommand, ParsedRunCommand } from '@/cli/parser'
 import { readPersistedOptionalCap, TuiOrchestratorBridge } from '@/cli/tui-bridge'
 import {
   ConfigError,
@@ -179,7 +179,7 @@ export function mergeResumedRunConfig(
 }
 
 function shouldUseHeadless(
-  command: ParsedRunCommand | ParsedResumeCommand,
+  command: ParsedRunCommand | ParsedResumeCommand | ParsedFollowUpCommand,
   config: ResolvedRunConfig,
   options: ExecuteCliRunOptions,
 ): boolean {
@@ -279,14 +279,26 @@ async function runOrchestratorWithUi(params: {
   readonly runId: string
   readonly prompt?: string
   readonly resume: boolean
+  readonly followUp?: { readonly message: string; readonly addAgents?: number }
   readonly store: SprawlStore
   readonly detection: WorkspaceDetection
   readonly runDirPath: string
   readonly config: ResolvedRunConfig
-  readonly command: ParsedRunCommand | ParsedResumeCommand
+  readonly command: ParsedRunCommand | ParsedResumeCommand | ParsedFollowUpCommand
   readonly options: ExecuteCliRunOptions
 }): Promise<ExecuteCliRunResult> {
-  const { runId, prompt, resume, store, detection, runDirPath, config, command, options } = params
+  const {
+    runId,
+    prompt,
+    resume,
+    followUp,
+    store,
+    detection,
+    runDirPath,
+    config,
+    command,
+    options,
+  } = params
   const useHeadless = shouldUseHeadless(command, config, options)
   const autoApproveHumanGate = options.autoApproveHumanGate ?? useHeadless
   const drivers = options.drivers ?? createDriverRegistry()
@@ -368,7 +380,13 @@ async function runOrchestratorWithUi(params: {
 
     bridge.attach(orchestrator)
     try {
-      const result = await orchestrator.start()
+      const result =
+        followUp !== undefined
+          ? await orchestrator.followUp(
+              followUp.message,
+              followUp.addAgents !== undefined ? { addAgents: followUp.addAgents } : {},
+            )
+          : await orchestrator.start()
       const exitCode = bridge.emitFinalResult(result)
       return {
         exitCode,
@@ -409,14 +427,41 @@ async function runOrchestratorWithUi(params: {
   tuiBridge.start()
 
   try {
-    const result = await orchestrator.start()
-    tuiBridge.finish(result, true)
-    return {
-      exitCode: resolveTuiExitCode(result, tuiBridge.getQuitReason()),
-      stdout: bufferedStdout,
-      stderr: bufferedStderr,
-      runId: result.run.id,
-      orchestratorResult: result,
+    let result =
+      followUp !== undefined
+        ? await orchestrator.followUp(
+            followUp.message,
+            followUp.addAgents !== undefined ? { addAgents: followUp.addAgents } : {},
+          )
+        : await orchestrator.start()
+
+    for (;;) {
+      if (tuiBridge.getQuitReason() !== null || result.outcome === 'paused') {
+        tuiBridge.finish(result, true)
+        return {
+          exitCode: resolveTuiExitCode(result, tuiBridge.getQuitReason()),
+          stdout: bufferedStdout,
+          stderr: bufferedStderr,
+          runId: result.run.id,
+          orchestratorResult: result,
+        }
+      }
+
+      tuiBridge.enterPostCompletion(result)
+      const nextAction = await tuiBridge.waitForPostCompletionAction()
+      if (nextAction.kind === 'quit') {
+        tuiBridge.finish(result, true)
+        return {
+          exitCode: resolveTuiExitCode(result, null),
+          stdout: bufferedStdout,
+          stderr: bufferedStderr,
+          runId: result.run.id,
+          orchestratorResult: result,
+        }
+      }
+
+      tuiBridge.beginFollowUp()
+      result = await orchestrator.followUp(nextAction.message)
     }
   } catch (error) {
     tuiBridge.stop(false)
@@ -473,14 +518,18 @@ export async function executeRunCommand(
   }
 }
 
-export async function executeResumeCommand(
-  command: ParsedResumeCommand,
-  config: ResolvedRunConfig,
-  options: ExecuteCliRunOptions = {},
-): Promise<ExecuteCliRunResult> {
+async function executePersistedRunCommand(params: {
+  readonly runId: string
+  readonly actionLabel: 'resume' | 'follow up on'
+  readonly followUp?: { readonly message: string; readonly addAgents?: number }
+  readonly command: ParsedResumeCommand | ParsedFollowUpCommand
+  readonly config: ResolvedRunConfig
+  readonly options: ExecuteCliRunOptions
+}): Promise<ExecuteCliRunResult> {
+  const { runId, actionLabel, followUp, command, config, options } = params
   let runDir
   try {
-    runDir = locateRunDirectory(command.runId, {
+    runDir = locateRunDirectory(runId, {
       ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
       ...(options.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
     })
@@ -496,18 +545,18 @@ export async function executeResumeCommand(
     return {
       exitCode: 1,
       stdout: '',
-      stderr: `Cannot resume run "${command.runId}": run directory or state.db not found.\n`,
+      stderr: `Cannot ${actionLabel} run "${runId}": run directory or state.db not found.\n`,
     }
   }
 
   const store = SprawlStore.openForRunDir(runDir)
   try {
-    const existingRun = store.getRun(command.runId)
+    const existingRun = store.getRun(runId)
     if (existingRun === null) {
       return {
         exitCode: 1,
         stdout: '',
-        stderr: `Cannot resume run "${command.runId}": not found in ${runDir.stateDbPath}.\n`,
+        stderr: `Cannot ${actionLabel} run "${runId}": not found in ${runDir.stateDbPath}.\n`,
       }
     }
 
@@ -527,6 +576,7 @@ export async function executeResumeCommand(
     return await runOrchestratorWithUi({
       runId: existingRun.id,
       resume: true,
+      ...(followUp !== undefined ? { followUp } : {}),
       store,
       detection,
       runDirPath: runDir.runDir,
@@ -537,4 +587,44 @@ export async function executeResumeCommand(
   } finally {
     store.close()
   }
+}
+
+export function executeResumeCommand(
+  command: ParsedResumeCommand,
+  config: ResolvedRunConfig,
+  options: ExecuteCliRunOptions = {},
+): Promise<ExecuteCliRunResult> {
+  return executePersistedRunCommand({
+    runId: command.runId,
+    actionLabel: command.followUp !== undefined ? 'follow up on' : 'resume',
+    ...(command.followUp !== undefined
+      ? {
+          followUp: {
+            message: command.followUp,
+            ...(command.addAgents !== undefined ? { addAgents: command.addAgents } : {}),
+          },
+        }
+      : {}),
+    command,
+    config,
+    options,
+  })
+}
+
+export function executeFollowUpCommand(
+  command: ParsedFollowUpCommand,
+  config: ResolvedRunConfig,
+  options: ExecuteCliRunOptions = {},
+): Promise<ExecuteCliRunResult> {
+  return executePersistedRunCommand({
+    runId: command.runId,
+    actionLabel: 'follow up on',
+    followUp: {
+      message: command.prompt,
+      ...(command.addAgents !== undefined ? { addAgents: command.addAgents } : {}),
+    },
+    command,
+    config,
+    options,
+  })
 }

@@ -495,6 +495,29 @@ export async function recoverResumedRunState(params: {
   }
 }
 
+export async function bootstrapOrRecoverRun(params: {
+  readonly isResume: boolean
+  readonly store: SprawlStore
+  readonly workspaceManager: WorkspaceManager
+  readonly config: ResolvedRunConfig
+  readonly run: RunRecord
+  readonly router: MessageRouter
+  readonly evaluator: ProposalEvaluator
+  readonly profileHealth?: ProfileHealthTracker
+  readonly autoApproveHumanGate: boolean
+  readonly rootHypotheses?: readonly RootHypothesisSpec[]
+  readonly clock?: Clock
+  readonly emit: (event: OrchestratorEvent) => void
+  readonly scheduleLaunch: (agentId: string, resumed: boolean) => void
+  readonly scheduleWake: (agentId: string, reason: string, priority: number) => void
+}): Promise<void> {
+  if (params.isResume) {
+    await recoverResumedRunState(params)
+    return
+  }
+  await bootstrapRootCohort(params)
+}
+
 export function markStoreEventHandled(params: {
   readonly store: SprawlStore
   readonly runId: string | null

@@ -158,6 +158,28 @@ describe('sprawl CLI', () => {
         stderr: '',
       })
 
+      const followUpResult = await runCli(
+        ['follow-up', 'run-42', 'dig deeper', '--headless', '--add-agents', '3'],
+        {
+          cwd: projectDir,
+          homeDir,
+          handlers: {
+            followUp(command, config) {
+              return {
+                exitCode: 0,
+                stdout: `followup:${command.runId}:${command.prompt}:${String(command.addAgents)}:${String(config.headless)}\n`,
+                stderr: '',
+              }
+            },
+          },
+        },
+      )
+      expect(followUpResult).toEqual({
+        exitCode: 0,
+        stdout: 'followup:run-42:dig deeper:3:true\n',
+        stderr: '',
+      })
+
       const runTargetWithoutVerify = await runCli(
         ['run', 'Improve speed', '--target-score', '98.5'],
         {

@@ -16,6 +16,7 @@ import {
 import type { ConfigFile, ConfigScope } from '@/config/index'
 import { type ConfiguratorFocusZone, RunConfiguratorPane } from './launcher-configurator'
 import {
+  isFollowUpEligibleRunStatus,
   isResumableRunStatus,
   type LauncherAction,
   type LauncherDraftConfig,
@@ -50,6 +51,8 @@ interface LauncherBottomRailState {
   readonly canLaunch: boolean
   readonly canSave: boolean
   readonly canResume: boolean
+  readonly canFollowUp: boolean
+  readonly followUpInputOpen: boolean
   readonly canInspect: boolean
 }
 
@@ -222,6 +225,8 @@ class LauncherBottomRailComponent implements Component {
       this.railState.canLaunch === nextState.canLaunch &&
       this.railState.canSave === nextState.canSave &&
       this.railState.canResume === nextState.canResume &&
+      this.railState.canFollowUp === nextState.canFollowUp &&
+      this.railState.followUpInputOpen === nextState.followUpInputOpen &&
       this.railState.canInspect === nextState.canInspect
     ) {
       return
@@ -281,6 +286,12 @@ class LauncherBottomRailComponent implements Component {
           ].join(sep)}`
         }
       }
+    } else if (railState.followUpInputOpen) {
+      const items = [
+        action('Enter', 'Send Follow-Up', true, true),
+        `${theme.style('Esc', 'Z10', undefined, { bold: true })} ${theme.style('Cancel', 'Z8')}`,
+      ]
+      left = ` ${items.join(sep)}`
     } else if (railState.canResume) {
       const items =
         breakpoint === 'narrow'
@@ -293,6 +304,21 @@ class LauncherBottomRailComponent implements Component {
               `${theme.style('j/k', 'Z10', undefined, { bold: true })} ${theme.style('Select', 'Z8')}`,
               action('Enter', 'Resume', true, true),
               action('i', 'Inspect', railState.canInspect),
+              `${theme.style('1', 'Z10', undefined, { bold: true })} ${theme.style('New Run', 'Z8')}`,
+            ]
+      left = ` ${items.join(sep)}`
+    } else if (railState.canFollowUp) {
+      const items =
+        breakpoint === 'narrow'
+          ? [
+              action('f', 'Follow up', true, true),
+              action('i', 'Inspect', railState.canInspect),
+              `${theme.style('1', 'Z10', undefined, { bold: true })} ${theme.style('New', 'Z8')}`,
+            ]
+          : [
+              `${theme.style('j/k', 'Z10', undefined, { bold: true })} ${theme.style('Select', 'Z8')}`,
+              action('f', 'Follow up a0', true, true),
+              action('Enter/i', 'Inspect', railState.canInspect),
               `${theme.style('1', 'Z10', undefined, { bold: true })} ${theme.style('New Run', 'Z8')}`,
             ]
       left = ` ${items.join(sep)}`
@@ -382,6 +408,7 @@ export class ExposureLauncherTui {
 
   private removeInputListener: (() => void) | undefined
   private started = false
+  private pendingRevealFollowUp = false
   private resolvedAction: LauncherAction | undefined
   private pendingResolve: ((action: LauncherAction) => void) | undefined
 
@@ -444,6 +471,9 @@ export class ExposureLauncherTui {
       onResume: (run) => {
         this.complete({ kind: 'resume', runId: run.id })
       },
+      onFollowUp: (run, prompt) => {
+        this.complete({ kind: 'follow-up', runId: run.id, prompt })
+      },
       onInspect: (run) => {
         this.complete({ kind: 'inspect', runId: run.id })
       },
@@ -454,6 +484,22 @@ export class ExposureLauncherTui {
         this.syncBottomRail()
         if (this.started) {
           this.tui.requestRender()
+        }
+      },
+      onFollowUpModeChanged: (open) => {
+        this.resumePicker.focused = this.inputRouter.focused && this.activeTab === 'recent-runs'
+        this.syncBottomRail()
+        if (open) {
+          this.pendingRevealFollowUp = true
+          if (this.started) {
+            this.revealResumePickerFollowUp()
+            this.tui.requestRender()
+          }
+        } else {
+          this.pendingRevealFollowUp = false
+          if (this.started) {
+            this.tui.requestRender()
+          }
         }
       },
     })
@@ -471,6 +517,7 @@ export class ExposureLauncherTui {
     this.inputRouter = new LauncherInputRouter(
       (focused) => {
         this.configurator.focused = focused && this.activeTab === 'new-run'
+        this.resumePicker.focused = focused && this.activeTab === 'recent-runs'
       },
       (data) => {
         this.handleInput(data)
@@ -515,6 +562,8 @@ export class ExposureLauncherTui {
       canLaunch: this.configurator.canLaunch(),
       canSave: this.configurator.canSaveDefaults(),
       canResume: selectedRun !== undefined && isResumableRunStatus(selectedRun.status),
+      canFollowUp: selectedRun !== undefined && isFollowUpEligibleRunStatus(selectedRun.status),
+      followUpInputOpen: this.resumePicker.isFollowUpInputOpen(),
       canInspect: selectedRun !== undefined,
     }
   }
@@ -534,6 +583,21 @@ export class ExposureLauncherTui {
     }
   }
 
+  private revealResumePickerFollowUp(): void {
+    const viewportHeight = this.resumePickerScrollView.viewportHeight
+    if (viewportHeight > 0) {
+      const contentWidth = this.resumePickerScrollView.getContentWidth(this.terminal.columns)
+      const contentHeight = this.resumePicker.render(contentWidth).length
+      this.resumePickerScrollView.updateLayout(contentHeight, viewportHeight, () => {
+        if (this.started) {
+          this.tui.requestRender()
+        }
+      })
+    }
+    this.resumePickerScrollView.scrollToEnd()
+    this.pendingRevealFollowUp = false
+  }
+
   getActiveTab(): LauncherTab {
     return this.activeTab
   }
@@ -543,12 +607,16 @@ export class ExposureLauncherTui {
       return
     }
     this.activeTab = tab
+    if (tab !== 'recent-runs') {
+      this.resumePicker.closeFollowUpPrompt()
+    }
     this.tabBar.update(tab, this.recentCount)
     this.syncBottomRail()
     if (this.started) {
       this.tui.setFocus(this.inputRouter)
     }
     this.configurator.focused = this.inputRouter.focused && tab === 'new-run'
+    this.resumePicker.focused = this.inputRouter.focused && tab === 'recent-runs'
     if (this.started) {
       this.tui.requestRender()
     }
@@ -570,7 +638,12 @@ export class ExposureLauncherTui {
     this.tui.start()
     this.tui.setFocus(this.inputRouter)
     this.configurator.focused = this.activeTab === 'new-run'
+    this.resumePicker.focused = this.activeTab === 'recent-runs'
     this.tui.renderNow()
+    if (this.pendingRevealFollowUp) {
+      this.revealResumePickerFollowUp()
+      this.tui.renderNow()
+    }
   }
 
   stop(): void {
@@ -608,6 +681,11 @@ export class ExposureLauncherTui {
     tempTui.setLayoutRoot(this.layoutRoot)
     tempTui.start()
     tempTui.renderNow()
+    if (this.pendingRevealFollowUp) {
+      this.pendingRevealFollowUp = false
+      this.resumePickerScrollView.scrollToEnd()
+      tempTui.renderNow()
+    }
     const lines = tempTui.getScreenLines()
     tempTui.stop({ preserveScreen: true })
     return lines
@@ -653,7 +731,9 @@ export class ExposureLauncherTui {
       }
     }
 
-    const inTextEntry = this.activeTab === 'new-run' && this.configurator.isTextInputActive()
+    const inTextEntry =
+      (this.activeTab === 'new-run' && this.configurator.isTextInputActive()) ||
+      (this.activeTab === 'recent-runs' && this.resumePicker.isFollowUpInputOpen())
     if (!inTextEntry) {
       const printable = decodePrintableKey(data) ?? data
       if (printable === '1') {

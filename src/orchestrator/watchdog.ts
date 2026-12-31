@@ -102,6 +102,8 @@ export class SwarmWatchdog {
 
   private readonly trackers = new Map<string, AgentProgressTracker>()
   private readonly seenFindingFingerprints = new Set<string>()
+  private readonly ignoredProposalIds = new Set<string>()
+  private readonly leadFramingDisabledAgents = new Set<string>()
 
   constructor(options: SwarmWatchdogOptions) {
     this.store = options.store
@@ -144,7 +146,20 @@ export class SwarmWatchdog {
     }
   }
 
+  ignoreProposals(proposalIds: readonly string[]): void {
+    for (const id of proposalIds) {
+      this.ignoredProposalIds.add(id)
+    }
+  }
+
+  disableLeadFramingGuardrail(agentId: string): void {
+    this.leadFramingDisabledAgents.add(agentId)
+  }
+
   isUnexpandedLeadCoordinator(agent: AgentRecord): boolean {
+    if (this.leadFramingDisabledAgents.has(agent.id)) {
+      return false
+    }
     return isLeadCoordinatorAgent(agent) && this.store.getAgentChildren(agent.id).length === 0
   }
 
@@ -531,6 +546,9 @@ export class SwarmWatchdog {
   private hasOpenProposal(run: RunRecord, agentId: string): boolean {
     const proposals = this.store.listProposals(this.runId, { agentId })
     return proposals.some((proposal) => {
+      if (this.ignoredProposalIds.has(proposal.id)) {
+        return false
+      }
       if (run.verifyCmd !== null) {
         // Pending verifier evaluation (verifierExitCode === null) or terminal-winning
         // objective proposal. Competing numeric best-of-sprawl leaders stay eligible for

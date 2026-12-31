@@ -219,6 +219,7 @@ export interface BasePromoteOptions {
   readonly winnerAgentId: string
   readonly winnerWorkspacePath: string
   readonly outputDir?: string
+  readonly overwriteExisting?: boolean
   readonly reportInput: SprawlReportInput
   readonly signal?: AbortSignal
 }

@@ -1,20 +1,11 @@
 import type { CliDriver, HarnessKind } from '@/adapters/driver'
 import type { ResolvedRunConfig } from '@/config/loader'
-import { LocalMcpServer } from '@/mcp/server'
-import { SprawlToolService } from '@/mcp/tool-service'
-import type {
-  BranchPrunedEvent,
-  ChildrenSpawnedEvent,
-  MessagePostedEvent,
-  SolutionProposedEvent,
-  SpawnChildSpec,
-  SpawnChildrenToolResult,
-} from '@/mcp/types'
-import { AgentRunner } from '@/orchestrator/agent-runner'
+import type { LocalMcpServer } from '@/mcp/server'
+import type { SprawlToolService } from '@/mcp/tool-service'
+import type { SpawnChildSpec, SpawnChildrenToolResult } from '@/mcp/types'
+import type { AgentRunner } from '@/orchestrator/agent-runner'
 import {
-  allocateChildAgentId,
   applyRuntimeGuardrails,
-  buildMcpHarnessPool,
   type RuntimeGuardrailPatch,
   buildOrchestratorSnapshot,
   cancelRemainingNonTerminalAgents,
@@ -24,10 +15,8 @@ import {
   markAgentBranchExhausted,
   notifyParentOfAgentFailure,
   notifyParentOfChildStall,
-  notifyParentOfSolutionProposal,
   pruneBranchManually,
   recordCapReached,
-  recordMessageWatchdogProgress,
   recordWatchdogStallDetected,
   resolveBestVerifiedProposal,
   resolveCapOrExhaustionOutcome,
@@ -35,17 +24,24 @@ import {
   steerRun,
   terminatePrunedAgentSubtree,
 } from '@/orchestrator/controls'
-import { ProposalEvaluator } from '@/orchestrator/evaluator'
+import type { ProposalEvaluator } from '@/orchestrator/evaluator'
 import { completeRunFinalization, flushSqliteWal } from '@/orchestrator/finalizer'
-import { ProfileHealthTracker } from '@/orchestrator/profile-health'
+import {
+  activateFollowUpLeadAndDeliver,
+  initializeFollowUpRunRecord,
+  reconcilePersistedGuardrails,
+} from '@/orchestrator/follow-up'
+import type { ProfileHealthTracker } from '@/orchestrator/profile-health'
 import * as recovery from '@/orchestrator/recovery'
-import { MessageRouter } from '@/orchestrator/router'
-import { ConcurrencySemaphore, SemaphoreCancelledError } from '@/orchestrator/semaphore'
+import type { MessageRouter } from '@/orchestrator/router'
+import { type ConcurrencySemaphore, SemaphoreCancelledError } from '@/orchestrator/semaphore'
+import { createOrchestratorSubsystems } from '@/orchestrator/subsystems'
 import {
   DEFAULT_WATCHDOG_INTERVAL_MS,
   OrchestratorError,
   resolveDriverMap,
   type CapKind,
+  type FollowUpOptions,
   type HumanGateState,
   type OrchestratorEvent,
   type OrchestratorEventListener,
@@ -77,7 +73,7 @@ export class SwarmOrchestrator {
   private readonly store: SprawlStore
   private readonly workspaceManager: WorkspaceManager
   private readonly drivers: ReadonlyMap<HarnessKind, CliDriver>
-  private readonly config: ResolvedRunConfig
+  private config: ResolvedRunConfig
   private readonly options: SwarmOrchestratorOptions
   private readonly clock: Clock | undefined
   private readonly nowMs: () => number
@@ -120,6 +116,7 @@ export class SwarmOrchestrator {
   private winningOutputDir: string | undefined
   private finishOutcome: OrchestratorOutcome | null = null
   private finishStopReason = ''
+  private isFollowUpWave = false
 
   private resolveRunLoop: (() => void) | null = null
   private runPromise: Promise<OrchestratorRunResult> | null = null
@@ -175,6 +172,18 @@ export class SwarmOrchestrator {
     }
     this.started = true
     this.runPromise = this.executeRunLifecycle()
+    return this.runPromise
+  }
+
+  followUp(message: string, options: FollowUpOptions = {}): Promise<OrchestratorRunResult> {
+    if (this.runActive && !this.finished) {
+      throw new OrchestratorError(
+        'INVALID_STATE',
+        'Cannot start a follow-up while the run is still active; use steer() instead',
+      )
+    }
+    this.started = true
+    this.runPromise = this.executeFollowUpLifecycle(message, options)
     return this.runPromise
   }
 
@@ -303,13 +312,15 @@ export class SwarmOrchestrator {
   }
 
   updateGuardrails(patch: RuntimeGuardrailPatch): RunRecord {
-    return applyRuntimeGuardrails({
+    const updated = applyRuntimeGuardrails({
       runId: this.requireActiveRunId(),
       store: this.store,
       semaphore: this.semaphore,
       watchdog: this.watchdog,
       patch,
     })
+    this.config = reconcilePersistedGuardrails(updated, this.config)
+    return updated
   }
 
   async pause(reason = 'Paused by user'): Promise<void> {
@@ -346,6 +357,60 @@ export class SwarmOrchestrator {
     this.haltRunExecution({ outcome: 'cancelled', stopReason: reason, runStatus: 'cancelled' })
   }
 
+  private resetWaveRuntimeState(options?: {
+    readonly promotionStrategy?: RepoPromotionStrategy
+    readonly outputDir?: string
+    readonly isFollowUp?: boolean
+  }): void {
+    this.finished = false
+    this.runActive = true
+    this.bootstrapping = false
+    this.quiescenceQueued = false
+    this.resolveRunLoop = null
+    this.finishOutcome = null
+    this.finishStopReason = ''
+    this.winningProposalId = null
+    this.winningPromotionStrategy = options?.promotionStrategy
+    this.winningOutputDir = options?.outputDir
+    this.isFollowUpWave = options?.isFollowUp ?? false
+    this.runAbortController = new AbortController()
+    this.scheduledAgents.clear()
+    this.pendingWakeAgents.clear()
+    this.activeTasks.clear()
+    this.activeExpansions.clear()
+    this.expandingAgentIds.clear()
+    this.pendingSpawnSourceByParent.clear()
+    this.handledEventIds.clear()
+    this.notifiedAllChildrenDoneParents.clear()
+  }
+
+  private async runUntilFinished(
+    runId: string,
+    bootstrap: () => Promise<void>,
+  ): Promise<OrchestratorRunResult> {
+    try {
+      this.bootstrapping = true
+      try {
+        await bootstrap()
+      } finally {
+        this.bootstrapping = false
+      }
+      this.startWatchdogTimer()
+      this.requestQuiescenceCheck()
+      if (!this.finished && this.finishOutcome === null) {
+        await new Promise<void>((resolve) => {
+          this.resolveRunLoop = resolve
+        })
+      }
+      return await this.completeAndTeardown(runId)
+    } catch (error) {
+      this.runAbortController.abort(error instanceof Error ? error.message : String(error))
+      await this.teardownRuntime('fatal_error')
+      flushSqliteWal(this.store)
+      throw error
+    }
+  }
+
   private async executeRunLifecycle(): Promise<OrchestratorRunResult> {
     this.startedAtMs = this.nowMs()
     await this.workspaceManager.init()
@@ -362,7 +427,7 @@ export class SwarmOrchestrator {
     const { run } = initialized
     this.lastProcessedEventId = initialized.lastProcessedEventId
     this.runId = run.id
-    this.runActive = true
+    this.resetWaveRuntimeState()
 
     this.initializeSubsystems(run)
     await this.mcpServer?.start()
@@ -375,189 +440,135 @@ export class SwarmOrchestrator {
       resumed: isResume,
     })
 
-    try {
-      this.bootstrapping = true
-      try {
-        if (isResume) {
-          await recovery.recoverResumedRunState({
-            store: this.store,
-            workspaceManager: this.workspaceManager,
-            config: this.config,
-            run,
-            router: this.router,
-            evaluator: this.evaluator,
-            profileHealth: this.profileHealth,
-            autoApproveHumanGate: this.options.autoApproveHumanGate ?? this.config.headless,
-            ...(this.options.rootHypotheses !== undefined
-              ? { rootHypotheses: this.options.rootHypotheses }
-              : {}),
-            ...(this.clock !== undefined ? { clock: this.clock } : {}),
-            emit: (event) => this.emit(event),
-            scheduleLaunch: (agentId, resumed) =>
-              this.scheduleAgentLaunch(agentId, { resumed, priority: 0 }),
-            scheduleWake: (agentId, reason, priority) =>
-              this.scheduleAgentWake(agentId, reason, priority),
-          })
-        } else {
-          await recovery.bootstrapRootCohort({
-            store: this.store,
-            workspaceManager: this.workspaceManager,
-            config: this.config,
-            run,
-            profileHealth: this.profileHealth,
-            ...(this.options.rootHypotheses !== undefined
-              ? { rootHypotheses: this.options.rootHypotheses }
-              : {}),
-            ...(this.clock !== undefined ? { clock: this.clock } : {}),
-            emit: (event) => this.emit(event),
-            scheduleLaunch: (agentId, resumed) =>
-              this.scheduleAgentLaunch(agentId, { resumed, priority: 0 }),
-          })
-        }
-      } finally {
-        this.bootstrapping = false
-      }
+    return this.runUntilFinished(run.id, () =>
+      recovery.bootstrapOrRecoverRun({
+        isResume,
+        store: this.store,
+        workspaceManager: this.workspaceManager,
+        config: this.config,
+        run,
+        router: this.router,
+        evaluator: this.evaluator,
+        profileHealth: this.profileHealth,
+        autoApproveHumanGate: this.options.autoApproveHumanGate ?? this.config.headless,
+        ...(this.options.rootHypotheses !== undefined
+          ? { rootHypotheses: this.options.rootHypotheses }
+          : {}),
+        ...(this.clock !== undefined ? { clock: this.clock } : {}),
+        emit: (event) => this.emit(event),
+        scheduleLaunch: (agentId, resumed) =>
+          this.scheduleAgentLaunch(agentId, { resumed, priority: 0 }),
+        scheduleWake: (agentId, reason, priority) =>
+          this.scheduleAgentWake(agentId, reason, priority),
+      }),
+    )
+  }
 
-      this.startWatchdogTimer()
-      this.requestQuiescenceCheck()
+  private async executeFollowUpLifecycle(
+    message: string,
+    options: FollowUpOptions,
+  ): Promise<OrchestratorRunResult> {
+    this.startedAtMs = this.nowMs()
+    await this.workspaceManager.init()
 
-      if (!this.finished && this.finishOutcome === null) {
-        await new Promise<void>((resolve) => {
-          this.resolveRunLoop = resolve
-        })
-      }
-
-      return await this.completeAndTeardown(run.id)
-    } catch (error) {
-      this.runAbortController.abort(error instanceof Error ? error.message : String(error))
-      await this.teardownRuntime('fatal_error')
-      flushSqliteWal(this.store)
-      throw error
+    const initialized = initializeFollowUpRunRecord({
+      store: this.store,
+      workspaceManager: this.workspaceManager,
+      config: this.config,
+      preservePersistedGuardrails: this.runId !== null,
+      runId: this.runId ?? this.options.runId,
+      message,
+      options,
+    })
+    const { run } = initialized
+    if (initialized.effectiveConfig !== undefined) {
+      this.config = initialized.effectiveConfig
     }
+    this.lastProcessedEventId = initialized.lastProcessedEventId
+    this.runId = run.id
+    this.resetWaveRuntimeState({
+      ...(options.promotionStrategy !== undefined
+        ? { promotionStrategy: options.promotionStrategy }
+        : {}),
+      ...(options.outputDir !== undefined ? { outputDir: options.outputDir } : {}),
+      isFollowUp: true,
+    })
+
+    this.initializeSubsystems(run)
+    await this.mcpServer?.start()
+
+    this.emit({
+      type: 'run_started',
+      runId: run.id,
+      timestamp: nowIso(this.clock),
+      run,
+      resumed: true,
+      followUp: true,
+    })
+
+    return this.runUntilFinished(run.id, async () => {
+      await activateFollowUpLeadAndDeliver({
+        store: this.store,
+        workspaceManager: this.workspaceManager,
+        config: this.config,
+        initialized,
+        router: this.router,
+        watchdog: this.watchdog,
+        evaluator: this.evaluator,
+        profileHealth: this.profileHealth,
+        notifiedAllChildrenDoneParents: this.notifiedAllChildrenDoneParents,
+        ...(this.clock !== undefined ? { clock: this.clock } : {}),
+        emit: (event) => this.emit(event),
+        scheduleFollowUpLaunch: (agentId, resumed) =>
+          this.enqueueAgentSlot({
+            agentId,
+            trackingSet: this.scheduledAgents,
+            priority: 25,
+            resumed,
+            isWake: true,
+          }),
+      })
+    })
   }
 
   private initializeSubsystems(run: RunRecord): void {
-    this.semaphore = new ConcurrencySemaphore(run.maxConcurrent)
-    this.router = new MessageRouter({
+    const subsystems = createOrchestratorSubsystems({
+      run,
       store: this.store,
-      runId: run.id,
-      onWakeAgent: (request) => {
-        this.scheduleAgentWake(request.agentId, request.reason, request.priority)
-      },
-    })
-    this.watchdog = new SwarmWatchdog({
-      store: this.store,
-      runId: run.id,
-      ...(this.options.watchdog !== undefined ? { config: this.options.watchdog } : {}),
-      ...(this.config.maxTimeMs !== undefined ? { maxTimeMs: this.config.maxTimeMs } : {}),
-      ...(this.config.maxCost !== undefined ? { maxCostUsd: this.config.maxCost } : {}),
+      workspaceManager: this.workspaceManager,
+      drivers: this.drivers,
+      config: this.config,
+      options: this.options,
+      signal: this.runAbortController.signal,
       startedAtMs: this.startedAtMs,
       nowMs: this.nowMs,
-    })
-
-    this.profileHealth = ProfileHealthTracker.fromStore(this.store, run.id)
-
-    this.evaluator = new ProposalEvaluator({
-      runId: run.id,
-      store: this.store,
-      workspaceManager: this.workspaceManager,
-      drivers: this.drivers,
-      config: this.config,
-      semaphore: this.semaphore,
-      router: this.router,
-      watchdog: this.watchdog,
-      profileHealth: this.profileHealth,
-      signal: this.runAbortController.signal,
-      autoApproveHumanGate: this.options.autoApproveHumanGate ?? this.config.headless,
-      ...(this.options.verifierTimeoutMs !== undefined
-        ? { verifierTimeoutMs: this.options.verifierTimeoutMs }
-        : {}),
-      ...(this.options.criticTimeoutMs !== undefined
-        ? { criticTimeoutMs: this.options.criticTimeoutMs }
-        : {}),
-      ...(this.options.env !== undefined ? { env: this.options.env } : {}),
       ...(this.clock !== undefined ? { clock: this.clock } : {}),
-      callbacks: {
-        emit: (event) => this.emit(event),
-        isRunActive: () => this.runActive && !this.finished,
-        onScheduleWake: (agentId, reason, priority) =>
-          this.scheduleAgentWake(agentId, reason, priority),
-        onRequestQuiescenceCheck: () => this.requestQuiescenceCheck(),
-        onImmediateWinner: (params) => this.triggerImmediateResolution(params),
-      },
+      emit: (event) => this.emit(event),
+      isRunActive: () => this.runActive && !this.finished,
+      isAgentExpanding: (agentId) => this.expandingAgentIds.has(agentId),
+      scheduleAgentWake: (agentId, reason, priority) =>
+        this.scheduleAgentWake(agentId, reason, priority),
+      requestQuiescenceCheck: () => this.requestQuiescenceCheck(),
+      triggerImmediateResolution: (params) => this.triggerImmediateResolution(params),
+      markStoreEventHandled: (kind, matches) => this.markStoreEventHandled(kind, matches),
+      pendingSpawnSourceByParent: this.pendingSpawnSourceByParent,
+      notifiedAllChildrenDoneParents: this.notifiedAllChildrenDoneParents,
+      scheduleAgentLaunch: (agentId, options) => this.scheduleAgentLaunch(agentId, options),
+      terminateAndCleanupPrunedAgents: (agentIds, reason) =>
+        this.terminateAndCleanupPrunedAgents(agentIds, reason),
+      reconcileOutOfProcessEvents: () => this.reconcileOutOfProcessEvents(),
+      checkAndHandleRunCaps: () => this.checkAndHandleRunCaps(),
+      handleWatchdogStall: (decision) => this.handleWatchdogStall(decision),
+      handleAgentFailed: (agent, detail) => this.handleAgentFailed(agent, detail),
     })
-
-    this.toolService = new SprawlToolService({
-      store: this.store,
-      harnessPool: buildMcpHarnessPool(this.config),
-      getUnhealthyProfiles: () => this.profileHealth.getUnhealthyProfiles(),
-      childIdFactory: (parent, index) => allocateChildAgentId(this.store, parent, index),
-      callbacks: {
-        createChildWorkspace: async (request) => {
-          const workspace = await this.workspaceManager.createChildWorkspace(
-            request.parent.id,
-            request.childId,
-          )
-          return workspace.path
-        },
-        cleanupChildWorkspace: async (request) => {
-          await this.workspaceManager.removeAgentWorkspace(request.childId)
-        },
-        terminateAgentSubtree: async (agentIds, reason) => {
-          this.markStoreEventHandled('branch_pruned', (payload) => {
-            const pruned = payload['prunedAgentIds']
-            return (
-              payload['reason'] === reason &&
-              Array.isArray(pruned) &&
-              pruned.length === agentIds.length &&
-              agentIds.every((id) => pruned.includes(id))
-            )
-          })
-          await this.terminateAndCleanupPrunedAgents(agentIds, reason)
-        },
-        onMessagePosted: (event) => this.handleMessagePosted(event),
-        onChildrenSpawned: (event) => this.handleChildrenSpawned(event),
-        onBranchPruned: (event) => this.handleBranchPruned(event),
-        onSolutionProposed: (event) => this.handleSolutionProposed(event),
-      },
-    })
-
-    this.mcpServer = new LocalMcpServer({
-      service: this.toolService,
-      defaultRunId: run.id,
-      ...(this.options.mcpHost !== undefined ? { host: this.options.mcpHost } : {}),
-      ...(this.options.mcpPort !== undefined ? { port: this.options.mcpPort } : {}),
-    })
-
-    this.runner = new AgentRunner({
-      runId: run.id,
-      store: this.store,
-      workspaceManager: this.workspaceManager,
-      drivers: this.drivers,
-      config: this.config,
-      semaphore: this.semaphore,
-      router: this.router,
-      watchdog: this.watchdog,
-      profileHealth: this.profileHealth,
-      ...(this.options.ctlBinDir !== undefined ? { ctlBinDir: this.options.ctlBinDir } : {}),
-      ...(this.options.env !== undefined ? { extraEnv: this.options.env } : {}),
-      ...(this.options.stopGraceMs !== undefined ? { stopGraceMs: this.options.stopGraceMs } : {}),
-      ...(this.clock !== undefined ? { clock: this.clock } : {}),
-      callbacks: {
-        emit: (event) => this.emit(event),
-        getMcpEndpointUrl: (agentId) => this.mcpServer?.getAgentEndpointUrl(agentId, run.id) ?? '',
-        isRunActive: () => this.runActive && !this.finished,
-        isAgentExpanding: (agentId) => this.expandingAgentIds.has(agentId),
-        onReconcileStore: () => this.reconcileOutOfProcessEvents(),
-        onCheckRunCaps: () => this.checkAndHandleRunCaps(),
-        onStallDetected: (decision) => this.handleWatchdogStall(decision),
-        onAgentFailed: (agent, detail) => this.handleAgentFailed(agent, detail),
-        onAgentSlept: () => this.requestQuiescenceCheck(),
-        onSessionExited: () => this.requestQuiescenceCheck(),
-        onScheduleWake: (agentId, reason, priority) =>
-          this.scheduleAgentWake(agentId, reason, priority),
-      },
-    })
+    this.semaphore = subsystems.semaphore
+    this.router = subsystems.router
+    this.watchdog = subsystems.watchdog
+    this.profileHealth = subsystems.profileHealth
+    this.evaluator = subsystems.evaluator
+    this.toolService = subsystems.toolService
+    this.mcpServer = subsystems.mcpServer
+    this.runner = subsystems.runner
   }
 
   private enqueueAgentSlot(params: {
@@ -666,110 +677,6 @@ export class SwarmOrchestrator {
       resumed: true,
       isWake: true,
     })
-  }
-
-  private handleMessagePosted(event: MessagePostedEvent): void {
-    this.markStoreEventHandled(
-      'message_posted',
-      (payload) => payload['messageId'] === event.message.id,
-    )
-    this.emit({
-      type: 'message_posted',
-      runId: event.runId,
-      timestamp: nowIso(this.clock),
-      message: event.message,
-      channelKind: event.channel.kind,
-      channelName: event.channel.name,
-    })
-
-    recordMessageWatchdogProgress(
-      this.store,
-      this.watchdog,
-      event.channel,
-      event.agentId,
-      event.message.body,
-    )
-
-    this.router.routeMessagePosted({
-      channel: event.channel,
-      message: event.message,
-      senderAgentId: event.agentId,
-    })
-  }
-
-  private handleChildrenSpawned(event: ChildrenSpawnedEvent): void {
-    const firstChildId = event.children[0]?.id
-    this.markStoreEventHandled(
-      'children_spawned',
-      (payload) =>
-        payload['parentId'] === event.parent.id &&
-        Array.isArray(payload['childIds']) &&
-        (firstChildId === undefined || payload['childIds'].includes(firstChildId)),
-    )
-    this.router.markSpawnedChildrenInTurn(event.parent.id)
-    this.watchdog.recordProgress(event.parent.id)
-    this.notifiedAllChildrenDoneParents.delete(event.parent.id)
-
-    const source = this.pendingSpawnSourceByParent.get(event.parent.id) ?? 'agent'
-    this.pendingSpawnSourceByParent.delete(event.parent.id)
-
-    this.emit({
-      type: 'children_spawned',
-      runId: event.runId,
-      timestamp: nowIso(this.clock),
-      parentId: event.parent.id,
-      scopedChannelId: event.scopedChannel.id,
-      children: event.children,
-      source,
-    })
-
-    for (const child of event.children) {
-      this.emit({
-        type: 'agent_spawned',
-        runId: event.runId,
-        timestamp: nowIso(this.clock),
-        agent: child,
-      })
-      this.scheduleAgentLaunch(child.id, { resumed: false, priority: 0 })
-    }
-  }
-
-  private handleBranchPruned(event: BranchPrunedEvent): void {
-    this.markStoreEventHandled(
-      'branch_pruned',
-      (payload) =>
-        payload['targetAgentId'] === event.targetAgentId && payload['reason'] === event.reason,
-    )
-    if (event.parentAgentId !== null) {
-      this.watchdog.refreshParentWaitClock(event.parentAgentId)
-    }
-    this.emit({
-      type: 'branch_pruned',
-      runId: event.runId,
-      timestamp: nowIso(this.clock),
-      parentAgentId: event.parentAgentId,
-      targetAgentId: event.targetAgentId,
-      prunedAgentIds: event.prunedAgents.map((agent) => agent.id),
-      reason: event.reason,
-    })
-    this.requestQuiescenceCheck()
-  }
-
-  private handleSolutionProposed(event: SolutionProposedEvent): void {
-    this.markStoreEventHandled(
-      'solution_proposed',
-      (payload) => payload['proposalId'] === event.proposal.id,
-    )
-    this.watchdog.recordProposalSubmitted(event.proposal.agentId)
-    this.emit({
-      type: 'proposal_created',
-      runId: event.runId,
-      timestamp: nowIso(this.clock),
-      proposal: event.proposal,
-    })
-
-    notifyParentOfSolutionProposal(this.store, this.router, event.proposal)
-    this.evaluator.triggerEvaluation(event.proposal)
   }
 
   private async handleWatchdogStall(decision: WatchdogStallDecision): Promise<void> {
@@ -1019,8 +926,12 @@ export class SwarmOrchestrator {
       return
     }
     this.winningProposalId = params.proposalId
-    this.winningPromotionStrategy = params.promotionStrategy
-    this.winningOutputDir = params.outputDir
+    if (params.promotionStrategy !== undefined) {
+      this.winningPromotionStrategy = params.promotionStrategy
+    }
+    if (params.outputDir !== undefined) {
+      this.winningOutputDir = params.outputDir
+    }
 
     const winningProposal = this.store.getProposal(params.proposalId)
     const winnerAgentId = winningProposal?.agentId ?? null
@@ -1113,6 +1024,7 @@ export class SwarmOrchestrator {
       promotionStrategy:
         this.winningPromotionStrategy ?? this.options.promotionStrategy ?? 'branch',
       ...(outputDir !== undefined ? { outputDir } : {}),
+      ...(this.isFollowUpWave ? { overwritePromotion: true } : {}),
       startedAtMs: this.startedAtMs,
       nowMs: this.nowMs,
       ...(this.clock !== undefined ? { clock: this.clock } : {}),

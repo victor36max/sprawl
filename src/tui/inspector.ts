@@ -13,9 +13,11 @@ import type { ExposureTheme } from './theme'
 import {
   type AgentNodeView,
   buildScoreSparkline,
+  canFollowUpRun,
   type ChannelMessageView,
   type ExposureState,
   type InspectorTab,
+  isTerminalRunStatus,
   type NarrowPane,
   PROSE_MAX_MEASURE,
   type ScorePointView,
@@ -558,15 +560,64 @@ export class FindingsInspectorView implements Component {
     lines.push(theme.paintLine(` ${legend}`, safeWidth, 'Z2'))
     lines.push(theme.paintLine('', safeWidth, 'Z3'))
 
-    if (state.findings.length === 0) {
+    if (state.completion && isTerminalRunStatus(state.status)) {
+      const completion = state.completion
+      const isCompleted = completion.outcome === 'completed'
+      const bodyParts: string[] = []
+      if (completion.winnerSummary) {
+        bodyParts.push(completion.winnerSummary)
+      }
+      if (completion.promotionTarget) {
+        bodyParts.push(`**Promoted:** ${completion.promotionTarget}`)
+      }
+      if (completion.reportPath) {
+        bodyParts.push(`**Report:** \`${completion.reportPath}\``)
+      }
+      if (completion.message && completion.message !== completion.winnerSummary) {
+        bodyParts.push(completion.message)
+      }
+      if (canFollowUpRun(state)) {
+        bodyParts.push('Press `[f]` to send a follow-up to `a0`, or `[q]` to exit.')
+      }
+
       lines.push(
-        ...renderEmptySheet(
-          'No verified #findings yet',
-          'Distilled breakthroughs, numeric score jumps, and Critic-approved records posted by active branches will accumulate here.',
+        ...renderSheetLines(
+          {
+            id: -2,
+            channelKind: 'findings',
+            agentId: completion.winnerAgentId ?? null,
+            senderLabel: completion.winnerAgentId ?? 'sprawl',
+            badge: isCompleted
+              ? 'RESULT · COMPLETE'
+              : `RESULT · ${completion.outcome.toUpperCase()}`,
+            statusTag: completion.winnerAgentId
+              ? `WINNER ${completion.winnerAgentId}`
+              : state.status.toUpperCase(),
+            highlighted: isCompleted,
+            isConflict: !isCompleted,
+            title: isCompleted
+              ? 'Winning response ready'
+              : `Run ${completion.outcome} — ready for follow-up or exit`,
+            body: bodyParts.join('\n\n') || `Run ${state.runId} finished (${completion.outcome}).`,
+            createdAt: '',
+          },
           safeWidth,
           theme,
         ),
       )
+    }
+
+    if (state.findings.length === 0) {
+      if (!(state.completion && isTerminalRunStatus(state.status))) {
+        lines.push(
+          ...renderEmptySheet(
+            'No verified #findings yet',
+            'Distilled breakthroughs, numeric score jumps, and Critic-approved records posted by active branches will accumulate here.',
+            safeWidth,
+            theme,
+          ),
+        )
+      }
     } else {
       for (const finding of state.findings) {
         lines.push(...renderSheetLines(finding, safeWidth, theme))

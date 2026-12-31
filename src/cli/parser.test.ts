@@ -349,7 +349,92 @@ describe('parseCliArgs', () => {
 
     expect(formatCommandHelp('sprawl', '0.1.0', 'run')).toContain('sprawl run "<problem prompt>"')
     expect(formatCommandHelp('sprawl', '0.1.0', 'resume')).toContain('sprawl resume <run-id>')
+    expect(formatCommandHelp('sprawl', '0.1.0', 'resume')).toContain('--follow-up <prompt>')
+    expect(formatCommandHelp('sprawl', '0.1.0', 'follow-up')).toContain(
+      'sprawl follow-up <run-id> "<follow-up prompt>"',
+    )
+    expect(formatCommandHelp('sprawl', '0.1.0', 'follow-up')).toContain('--add-agents <N>')
     expect(formatCommandHelp('sprawl', '0.1.0', 'status')).toContain('sprawl status [run-id]')
     expect(formatCommandHelp('sprawl', '0.1.0', 'inspect')).toContain('--channel <name>')
+  })
+
+  it('parses sprawl follow-up and sprawl resume --follow-up with --add-agents and validates bad invocations', () => {
+    expect(
+      parseCliArgs([
+        'follow-up',
+        'run-123',
+        'dig deeper into edge caching',
+        '--headless',
+        '--add-agents',
+        '4',
+      ]),
+    ).toEqual({
+      kind: 'follow-up',
+      runId: 'run-123',
+      prompt: 'dig deeper into edge caching',
+      addAgents: 4,
+      overrides: { headless: true },
+      json: false,
+    })
+
+    expect(
+      parseCliArgs([
+        'follow-up',
+        '--pool',
+        'agy-high',
+        'pi-default',
+        'run-123',
+        'explore SIMD path',
+      ]),
+    ).toEqual({
+      kind: 'follow-up',
+      runId: 'run-123',
+      prompt: 'explore SIMD path',
+      overrides: { pool: ['agy-high', 'pi-default'] },
+      json: false,
+    })
+
+    expect(
+      parseCliArgs([
+        'resume',
+        'run-123',
+        '--follow-up',
+        'compare cost curves',
+        '--add-agents=3',
+        '--headless',
+      ]),
+    ).toEqual({
+      kind: 'resume',
+      runId: 'run-123',
+      followUp: 'compare cost curves',
+      addAgents: 3,
+      overrides: { headless: true },
+      json: false,
+    })
+
+    expect(parseCliArgs(['follow-up', '--help'])).toEqual({ kind: 'help', command: 'follow-up' })
+
+    const invalidFollowUps: Array<{ readonly args: readonly string[]; readonly pattern: RegExp }> =
+      [
+        { args: ['follow-up'], pattern: /Missing required <run-id>/ },
+        { args: ['follow-up', 'run-123'], pattern: /Missing required <prompt>/ },
+        {
+          args: ['follow-up', 'run-123', '   '],
+          pattern: /Prompt for "sprawl follow-up" cannot be empty/,
+        },
+        { args: ['follow-up', 'run-123', 'ok', 'extra'], pattern: /Unexpected extra positional/ },
+        { args: ['follow-up', 'run-123', 'ok', '--add-agents', '0'], pattern: /integer >= 1/ },
+        {
+          args: ['follow-up', 'run-123', 'ok', '--follow-up', 'dup'],
+          pattern: /Unknown option "--follow-up"/,
+        },
+        { args: ['resume', 'run-123', '--add-agents', '2'], pattern: /requires "--follow-up"/ },
+        { args: ['run', 'prompt', '--add-agents', '2'], pattern: /Unknown option "--add-agents"/ },
+        { args: ['run', 'prompt', '--follow-up', 'x'], pattern: /Unknown option "--follow-up"/ },
+      ]
+    for (const { args, pattern } of invalidFollowUps) {
+      expect(() => parseCliArgs(args)).toThrow(CliParseError)
+      expect(() => parseCliArgs(args)).toThrow(pattern)
+    }
   })
 })

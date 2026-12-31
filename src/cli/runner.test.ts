@@ -591,6 +591,12 @@ if (!hasRisk) {
         },
         onOrchestratorCreated: (orchestrator: SwarmOrchestrator) => {
           orchestrator.onEvent((event: OrchestratorEvent) => {
+            if (event.type === 'run_finished') {
+              setTimeout(() => {
+                terminal.sendInput('q')
+              }, 25)
+              return
+            }
             if (event.type !== 'human_gate_opened') {
               return
             }
@@ -906,6 +912,11 @@ if (agentId === 'a1') {
               ...(settings?.maxCost !== undefined ? { maxCost: settings.maxCost } : {}),
             }
           }
+          if (event.type === 'run_finished') {
+            setTimeout(() => {
+              resumeTerminal.sendInput('q')
+            }, 25)
+          }
         })
       },
     })
@@ -1152,6 +1163,11 @@ await new Promise((resolve) => setTimeout(resolve, 15_000))
                 sentKey = true
                 setTimeout(() => {
                   terminal.sendInput(key)
+                }, 25)
+              }
+              if (key === 'a' && event.type === 'run_finished') {
+                setTimeout(() => {
+                  terminal.sendInput('q')
                 }, 25)
               }
             })
@@ -1555,5 +1571,141 @@ console.log('shared-mode worker finished')
         { workspaceMode: 'worktree' },
       ),
     ).toThrow(/Cannot change workspace mode when resuming/)
+  }, 30_000)
+
+  it('supports interactive in-TUI post-completion follow-up loop, sprawl follow-up --headless --add-agents, and sprawl resume --follow-up --headless', async () => {
+    const tempRoot = makeTempDir('sprawl-e2e-followup-')
+    const homeDir = join(tempRoot, 'home')
+    const workDir = join(tempRoot, 'work')
+    const scriptsDir = join(tempRoot, 'scripts')
+    mkdirSync(homeDir, { recursive: true })
+    mkdirSync(workDir, { recursive: true })
+    mkdirSync(scriptsDir, { recursive: true })
+
+    const passScript = join(workDir, 'pass.js')
+    writeFileSync(passScript, 'process.exit(0)\n', 'utf8')
+
+    const agentScript = join(scriptsDir, 'fake-followup-agent.mjs')
+    writeExecutableScript(
+      agentScript,
+      `#!${process.execPath}
+import { execFileSync } from 'node:child_process'
+import { readFileSync } from 'node:fs'
+
+const prompt = readFileSync(0, 'utf8')
+function ctl(args) {
+  return execFileSync('sprawl-ctl', args, { encoding: 'utf8', env: process.env })
+}
+
+if (prompt.includes('headless cli follow-up')) {
+  ctl(['post-message', '--channel', 'findings', '--body', 'Headless follow-up finding verified.'])
+  ctl(['propose-solution', '--summary', 'Headless CLI follow-up answer'])
+} else if (prompt.includes('resume flag follow-up')) {
+  ctl(['propose-solution', '--summary', 'Resume --follow-up answer'])
+} else if (prompt.includes('in-tui second turn')) {
+  ctl(['post-message', '--channel', 'findings', '--body', 'In-TUI follow-up insight added.'])
+  ctl(['propose-solution', '--summary', 'Updated in-TUI follow-up answer'])
+} else {
+  ctl(['post-message', '--channel', 'findings', '--body', 'Initial wave 1 finding.'])
+  ctl(['propose-solution', '--summary', 'Initial wave 1 answer'])
+}
+console.log(JSON.stringify({ type: 'text', text: 'Done turn.' }))
+`,
+    )
+
+    writeProjectConfig(workDir, {
+      defaultPool: ['worker-a'],
+      profiles: { 'worker-a': { harness: 'shell', command: agentScript } },
+    })
+
+    // 1. Interactive TUI stays open after Wave 1 completion -> user presses [f] -> follow-up completes -> user presses [q]
+    const runId = 'run-e2e-followup'
+    const terminal = new VirtualTerminal({ columns: 120, rows: 30 })
+    let finishedWaves = 0
+    let bridgeRef: TuiOrchestratorBridge | undefined
+
+    const interactiveRes = await runCli(
+      [
+        'run',
+        'Explain caching strategy',
+        '-n',
+        '2',
+        '--max-depth',
+        '2',
+        '--max-agents',
+        '4',
+        '--verify',
+        `"${process.execPath}" "${passScript}"`,
+        '--verify-mode',
+        'pass-fail',
+      ],
+      {
+        cwd: workDir,
+        homeDir,
+        terminal,
+        themeOptions: { color: 'none' },
+        runIdFactory: () => runId,
+        stopGraceMs: 250,
+        onTuiCreated: (bridge) => {
+          bridgeRef = bridge
+        },
+        onOrchestratorCreated: (orchestrator) => {
+          orchestrator.onEvent((event) => {
+            if (event.type !== 'run_finished') {
+              return
+            }
+            finishedWaves += 1
+            const wave = finishedWaves
+            setTimeout(() => {
+              if (wave === 1) {
+                const screen = bridgeRef?.app
+                  .renderFrame(120, 30)
+                  .map(stripTerminalSequences)
+                  .join('\n')
+                expect(screen).toContain('Follow up a0')
+                terminal.sendInput('f')
+                for (const ch of 'in-tui second turn') {
+                  terminal.sendInput(ch)
+                }
+                terminal.sendInput('\r')
+              } else {
+                terminal.sendInput('q')
+              }
+            }, 25)
+          })
+        },
+      },
+    )
+
+    expect(interactiveRes.exitCode).toBe(0)
+    expect(finishedWaves).toBe(2)
+    expect(interactiveRes.stdout).toContain(`SPRAWL COMPLETE · ${runId}`)
+    expect(interactiveRes.stdout).toContain('Updated in-TUI follow-up answer')
+
+    // 2. CLI `sprawl follow-up <run-id> "<prompt>" --headless --add-agents 3` exits immediately with code 0
+    const headlessFollowUp = await runCli(
+      ['follow-up', runId, 'headless cli follow-up', '--headless', '--add-agents', '3'],
+      { cwd: workDir, homeDir, stopGraceMs: 250 },
+    )
+    expect(headlessFollowUp.exitCode).toBe(0)
+    expect(headlessFollowUp.stdout).toContain('"event":"run_completed"')
+
+    const storeAfter = SprawlStore.openForRunDir(
+      resolveRunDirectory(runId, { cwd: workDir, homeDir }),
+      { readOnly: true },
+    )
+    try {
+      expect(storeAfter.getRun(runId)?.maxAgents).toBe(7)
+    } finally {
+      storeAfter.close()
+    }
+
+    // 3. CLI `sprawl resume <run-id> --follow-up "<prompt>" --headless` reopens completed run cleanly
+    const resumeFollowUp = await runCli(
+      ['resume', runId, '--follow-up', 'resume flag follow-up', '--headless', '--format', 'text'],
+      { cwd: workDir, homeDir, stopGraceMs: 250 },
+    )
+    expect(resumeFollowUp.exitCode).toBe(0)
+    expect(resumeFollowUp.stdout).toContain('RUN_COMPLETED')
   }, 30_000)
 })
