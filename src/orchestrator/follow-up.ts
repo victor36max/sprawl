@@ -21,7 +21,6 @@ import {
   nowIso,
   type AgentRecord,
   type Clock,
-  type MessageRecord,
   type RunRecord,
   type SprawlStore,
 } from '@/store/index'
@@ -155,12 +154,20 @@ export function initializeFollowUpRunRecord(params: {
   }
   const budgetExtended = newMaxAgents > existing.maxAgents
 
+  const activeFollowUp = {
+    message: trimmedMessage,
+    previousStatus,
+    previousWinnerProposalId,
+    previousWinnerSummary,
+  }
+
   const existingConfig = existing.config
   const mergedConfigJson =
     baseConfig !== undefined
       ? {
           ...baseConfig,
           maxAgents: newMaxAgents,
+          activeFollowUp,
           ...(baseConfig.maxTimeMs === undefined &&
           Object.hasOwn(existingConfig, 'maxTimeMs') &&
           existingConfig['maxTimeMs'] === null
@@ -175,6 +182,7 @@ export function initializeFollowUpRunRecord(params: {
       : {
           ...existingConfig,
           maxAgents: newMaxAgents,
+          activeFollowUp,
         }
 
   const effectiveConfig: ResolvedRunConfig | undefined =
@@ -274,6 +282,12 @@ export async function activateFollowUpLeadAndDeliver(params: {
   for (const proposalId of initialized.existingProposalIds) {
     evaluator.markEvaluated(proposalId)
   }
+  evaluator.setActiveFollowUp({
+    message: initialized.message,
+    previousStatus: initialized.previousStatus,
+    previousWinnerProposalId: initialized.previousWinnerProposalId,
+    previousWinnerSummary: initialized.previousWinnerSummary,
+  })
   watchdog.ignoreProposals(initialized.existingProposalIds)
   watchdog.disableLeadFramingGuardrail(LEAD_COORDINATOR_AGENT_ID)
 
@@ -393,16 +407,11 @@ export async function activateFollowUpLeadAndDeliver(params: {
     })
   }
 
-  const postedMessages: Array<{
-    readonly channelKind: 'global' | 'scoped'
-    readonly channelName: string
-    readonly message: MessageRecord
-  }> = []
-
-  if (globalChannel !== null) {
-    const globalMsg = store.postChannelMessage({
+  const targetFollowUpChannel = rootChannel ?? globalChannel
+  if (targetFollowUpChannel !== null) {
+    const followUpMsg = store.postChannelMessage({
       runId: run.id,
-      channelId: globalChannel.id,
+      channelId: targetFollowUpChannel.id,
       senderAgentId: null,
       senderLabel: 'human',
       body: initialized.message,
@@ -411,42 +420,14 @@ export async function activateFollowUpLeadAndDeliver(params: {
         targetAgentId: leadAgent.id,
       },
     })
-    store.advanceMessageReadWatermark(leadAgent.id, globalChannel.id, globalMsg.id)
-    postedMessages.push({
-      channelKind: 'global',
-      channelName: globalChannel.name,
-      message: globalMsg,
-    })
-  }
-
-  if (rootChannel !== null && rootChannel.id !== globalChannel?.id) {
-    const rootMsg = store.postChannelMessage({
-      runId: run.id,
-      channelId: rootChannel.id,
-      senderAgentId: null,
-      senderLabel: 'human',
-      body: initialized.message,
-      metadata: {
-        kind: 'human_follow_up',
-        targetAgentId: leadAgent.id,
-      },
-    })
-    store.advanceMessageReadWatermark(leadAgent.id, rootChannel.id, rootMsg.id)
-    postedMessages.push({
-      channelKind: 'scoped',
-      channelName: rootChannel.name,
-      message: rootMsg,
-    })
-  }
-
-  for (const posted of postedMessages) {
+    store.advanceMessageReadWatermark(leadAgent.id, targetFollowUpChannel.id, followUpMsg.id)
     emit({
       type: 'message_posted',
       runId: run.id,
       timestamp: nowIso(clock),
-      message: posted.message,
-      channelKind: posted.channelKind,
-      channelName: posted.channelName,
+      message: followUpMsg,
+      channelKind: targetFollowUpChannel.kind,
+      channelName: targetFollowUpChannel.name,
     })
   }
 
@@ -458,6 +439,7 @@ export async function activateFollowUpLeadAndDeliver(params: {
       message: initialized.message,
       previousStatus: initialized.previousStatus,
       previousWinnerProposalId: initialized.previousWinnerProposalId,
+      previousWinnerSummary: initialized.previousWinnerSummary,
       budgetExtended: initialized.budgetExtended,
       previousMaxAgents: initialized.previousMaxAgents,
       newMaxAgents: initialized.newMaxAgents,
@@ -471,6 +453,7 @@ export async function activateFollowUpLeadAndDeliver(params: {
     message: initialized.message,
     maxBranch: run.branchFactor,
     remainingBudget,
+    previousStatus: initialized.previousStatus,
     previousWinnerSummary: initialized.previousWinnerSummary,
     findings,
     deadEnds,

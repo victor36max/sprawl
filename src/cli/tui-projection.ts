@@ -138,13 +138,24 @@ export function projectStoreChannels(params: {
     const sender = msg.senderAgentId !== null ? params.workerById.get(msg.senderAgentId) : undefined
     const isFinding = channel.kind === 'findings'
     const isDeadEnd = channel.kind === 'dead_ends'
+    const metaKind = typeof msg.metadata?.['kind'] === 'string' ? msg.metadata['kind'] : null
     const badge = isFinding
       ? `FINDING #f${String(index + 1)}`
       : isDeadEnd
         ? 'CONFLICT ╳╳'
-        : channel.kind === 'global'
-          ? 'GLOBAL'
-          : channel.name.toUpperCase()
+        : metaKind === 'human_follow_up'
+          ? 'FOLLOW-UP'
+          : metaKind === 'proposal_submitted'
+            ? 'PROPOSAL'
+            : metaKind === 'critic_rejected'
+              ? 'CRITIC REJECTED'
+              : metaKind === 'critic_approved'
+                ? 'CRITIC APPROVED'
+                : metaKind === 'critic_error'
+                  ? 'CRITIC ERROR'
+                  : channel.kind === 'global'
+                    ? 'GLOBAL'
+                    : channel.name.toUpperCase()
     return {
       id: msg.id,
       channelKind: channel.kind,

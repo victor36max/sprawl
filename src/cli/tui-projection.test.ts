@@ -803,4 +803,99 @@ describe('cli/tui-projection', () => {
       store.close()
     }
   })
+
+  it('projects follow-up, proposal submission, and Critic lifecycle notices with clear badges in [1] Channel', () => {
+    const root = makeTempDir('sprawl-proj-lifecycle-badges-')
+    const runDir = resolveRunDirectory('run-proj-badges', { cwd: root, homeDir: root })
+    const store = SprawlStore.openForRunDir(runDir, {
+      clock: () => new Date('2026-12-31T10:00:00.000Z'),
+    })
+
+    try {
+      const { run, channels } = store.createRun({
+        id: 'run-proj-badges',
+        prompt: 'Test channel lifecycle badges',
+        mode: 'non-repo',
+        workspaceMode: 'sandbox',
+        rootPath: root,
+        branchFactor: 2,
+        maxDepth: 2,
+        maxAgents: 6,
+        maxConcurrent: 2,
+      })
+      const a0 = store.createAgent({
+        id: 'a0',
+        runId: run.id,
+        depth: 0,
+        hypothesis: 'Lead',
+        angle: 'Coord',
+        profileName: 'agy',
+        harness: 'agy',
+        status: 'running',
+        workspacePath: root,
+        scopedChannelId: channels.rootScoped.id,
+      })
+
+      store.postChannelMessage({
+        runId: run.id,
+        channelId: channels.rootScoped.id,
+        senderAgentId: null,
+        senderLabel: 'human',
+        body: 'why fail?',
+        metadata: { kind: 'human_follow_up', targetAgentId: 'a0' },
+      })
+      store.postChannelMessage({
+        runId: run.id,
+        channelId: channels.rootScoped.id,
+        senderAgentId: null,
+        senderLabel: 'a0 (agy)',
+        body: 'Submitted proposal prop-1 for Adversarial Critic review.',
+        metadata: { kind: 'proposal_submitted', nonWake: true, proposalId: 'prop-1' },
+      })
+      store.postChannelMessage({
+        runId: run.id,
+        channelId: channels.rootScoped.id,
+        senderAgentId: null,
+        senderLabel: 'critic (pi)',
+        body: 'Critic requested revisions.',
+        metadata: { kind: 'critic_rejected', nonWake: true, proposalId: 'prop-1' },
+      })
+      store.postChannelMessage({
+        runId: run.id,
+        channelId: channels.rootScoped.id,
+        senderAgentId: null,
+        senderLabel: 'critic (pi)',
+        body: 'Critic approved proposal prop-2.',
+        metadata: { kind: 'critic_approved', nonWake: true, proposalId: 'prop-2' },
+      })
+      store.postChannelMessage({
+        runId: run.id,
+        channelId: channels.rootScoped.id,
+        senderAgentId: null,
+        senderLabel: 'critic (pi)',
+        body: 'Critic timed out.',
+        metadata: { kind: 'critic_error', nonWake: true, proposalId: 'prop-3' },
+      })
+
+      const projected = projectStoreChannels({
+        store,
+        runId: run.id,
+        channels: store.getChannelsByRun(run.id),
+        workerById: new Map([[a0.id, a0]]),
+        leadingAgentId: null,
+        nowMs: Date.parse('2026-12-31T10:01:00.000Z'),
+      })
+
+      expect(projected.channelMessages.map((m) => m.badge)).toEqual([
+        'FOLLOW-UP',
+        'PROPOSAL',
+        'CRITIC REJECTED',
+        'CRITIC APPROVED',
+        'CRITIC ERROR',
+      ])
+      expect(projected.channelMessages.filter((m) => m.body === 'why fail?')).toHaveLength(1)
+    } finally {
+      store.close()
+    }
+  })
 })

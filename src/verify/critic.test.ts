@@ -1059,4 +1059,86 @@ process.stdin.on('data', (chunk) => {
       'HTTP 403 Forbidden: unsupported region',
     )
   })
+
+  it('auto-resolves active follow-up context from follow_up_started events and passes follow-up-scoped prompts to Critic', async () => {
+    const dir = makeTempDir('sprawl-critic-followup-run-')
+    const store = SprawlStore.open(path.join(dir, 'state.db'))
+    openStores.push(store)
+
+    const { run, channels } = store.createRun({
+      id: 'run-critic-followup-auto',
+      prompt: 'Redesign all 22 assets from scratch',
+      mode: 'non-repo',
+      rootPath: dir,
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 8,
+      maxConcurrent: 2,
+    })
+    const lead = store.createAgent({
+      id: 'a0',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Root coordinator',
+      angle: 'Lead',
+      profileName: AGY_PROFILE.name,
+      harness: AGY_PROFILE.harness,
+      workspacePath: dir,
+      scopedChannelId: channels.rootScoped.id,
+    })
+    store.appendEvent({
+      runId: run.id,
+      agentId: lead.id,
+      kind: 'follow_up_started',
+      payload: {
+        message: 'why fail?',
+        previousStatus: 'failed',
+        previousWinnerProposalId: null,
+      },
+    })
+
+    const proposal = store.createProposal({
+      runId: run.id,
+      agentId: lead.id,
+      summary: 'The run failed because the watchdog killed a0 at turn 9.',
+    })
+
+    const piCritic = createScriptedDriver('pi', ({ queue }) => {
+      queueMicrotask(() => {
+        queue.push({
+          type: 'text',
+          text: JSON.stringify({
+            verdict: 'approved',
+            critique: 'Accurately explains why the prior run failed.',
+            issues: [],
+            strengths: ['Directly answers the follow-up question'],
+            confidence: 0.95,
+          }),
+        })
+        queue.push({ type: 'turn_complete' })
+      })
+    })
+
+    const res = await runAdversarialCritic({
+      store,
+      runId: run.id,
+      proposalId: proposal.id,
+      drivers: new Map<HarnessKind, CliDriver>([
+        ['pi', piCritic.driver],
+        ['agy', piCritic.driver],
+      ]),
+      pool: [AGY_PROFILE, PI_PROFILE],
+    })
+
+    expect(res.outcome).toBe('approved')
+    expect(res.advanceToHumanGate).toBe(true)
+    const call = piCritic.calls[0]
+    expect(call?.options.systemPrompt).toContain('Active Follow-Up Request')
+    expect(call?.options.systemPrompt).toContain('DO NOT reject')
+    expect(call?.options.initialPrompt).toContain('## Active Follow-Up Request (Primary Objective)')
+    expect(call?.options.initialPrompt).toContain('why fail?')
+    expect(call?.options.initialPrompt).toContain('## Background Context: Original Run Prompt')
+    expect(call?.options.initialPrompt).toContain('Redesign all 22 assets from scratch')
+    expect(call?.options.initialPrompt).toContain('Prior Run Status: failed')
+  })
 })

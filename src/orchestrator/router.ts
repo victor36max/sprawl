@@ -38,19 +38,31 @@ interface AgentRouterState {
 
 /**
  * Counts unread messages across all wake-eligible subscribed channels for `agentId`,
- * explicitly excluding `#dead-ends` (which must never wake sleeping agents or suppress
- * clean-exit stall detection).
+ * explicitly excluding `#dead-ends` and informational `nonWake` lifecycle notices
+ * (which must never wake sleeping agents or suppress clean-exit stall detection).
  */
 export function countWakeEligibleUnreadMessages(store: SprawlStore, agentId: string): number {
   const subscribed = store.getSubscribedChannelsForAgent(agentId)
-  let total = 0
-  for (const channel of subscribed) {
-    if (channel.kind === 'dead_ends') {
-      continue
-    }
-    total += store.countUnreadMessages(agentId, channel.id)
+  const eligibleChannelIds = subscribed
+    .filter((channel) => channel.kind !== 'dead_ends')
+    .map((channel) => channel.id)
+  if (eligibleChannelIds.length === 0) {
+    return 0
   }
-  return total
+  const placeholders = eligibleChannelIds.map(() => '?').join(', ')
+  const row = store.db
+    .prepare(
+      `SELECT COUNT(*) AS count
+       FROM messages m
+       LEFT JOIN message_reads mr
+         ON mr.channel_id = m.channel_id AND mr.agent_id = ?
+       WHERE m.channel_id IN (${placeholders})
+         AND m.id > COALESCE(mr.last_read_message_id, 0)
+         AND (m.sender_agent_id IS NULL OR m.sender_agent_id != ?)
+         AND COALESCE(json_extract(m.metadata_json, '$.nonWake'), 0) != 1`,
+    )
+    .get(agentId, ...eligibleChannelIds, agentId)
+  return Number(row?.['count'] ?? 0)
 }
 
 /**
@@ -326,13 +338,15 @@ export class MessageRouter {
       advanceWatermark: true,
     })
 
-    if (directPrompts.length === 0 && readResult.messages.length === 0) {
+    const digestMessages = readResult.messages.filter((msg) => msg.metadata?.['nonWake'] !== true)
+
+    if (directPrompts.length === 0 && digestMessages.length === 0) {
       return { action: 'sleep' }
     }
 
     const message = formatUnreadMessagesDigest({
       agent,
-      messages: readResult.messages,
+      messages: digestMessages,
       channelsById,
       directPrompts,
     })
@@ -340,7 +354,7 @@ export class MessageRouter {
     return {
       action: 'send_turn',
       message,
-      unreadMessages: readResult.messages,
+      unreadMessages: digestMessages,
       directPrompts,
     }
   }

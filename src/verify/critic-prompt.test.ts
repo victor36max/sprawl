@@ -13,6 +13,7 @@ import {
   formatCriticFeedback,
   formatProposerCritiqueWakeMessage,
   parseCriticVerdict,
+  resolveActiveFollowUpContext,
 } from '@/verify/critic-prompt'
 
 const tempDirs: string[] = []
@@ -388,6 +389,143 @@ describe('critic prompt, workspace evidence, and verdict parser', () => {
       )
       expect(wake).toContain('REJECTED proposal p1')
       expect(wake).toContain('pi-default/pi')
+    }
+  })
+
+  it('scopes Critic system and user prompts to active follow-ups (Q&A and scope-narrowing) and resolves follow-up context from store', () => {
+    const dir = makeTempDir('sprawl-critic-followup-')
+    const store = SprawlStore.open(path.join(dir, 'state.db'))
+
+    try {
+      const { run, channels } = store.createRun({
+        id: 'run-critic-followup',
+        prompt: 'Redesign all 22 3D models and re-render every asset',
+        mode: 'repo',
+        rootPath: dir,
+        branchFactor: 3,
+        maxDepth: 2,
+        maxAgents: 12,
+        maxConcurrent: 3,
+      })
+      const lead = store.createAgent({
+        id: 'a0',
+        runId: run.id,
+        depth: 0,
+        hypothesis: 'Frame and coordinate',
+        angle: 'Root lead',
+        profileName: 'agy-high',
+        harness: 'agy',
+        workspacePath: dir,
+        scopedChannelId: channels.rootScoped.id,
+      })
+
+      // Non-follow-up run resolves null
+      expect(resolveActiveFollowUpContext(store, run)).toBeNull()
+
+      // Q&A follow-up after a failed run (no diff / artifacts expected)
+      const qaProposal = store.createProposal({
+        runId: run.id,
+        agentId: lead.id,
+        summary:
+          'The previous run failed because depth-0 lead a0 exceeded its 8-turn budget while coordinating cohort 2.',
+      })
+
+      const followUpSystem = buildCriticSystemPrompt({ isFollowUp: true })
+      expect(followUpSystem).toContain('Active Follow-Up Request')
+      expect(followUpSystem).toContain('DO NOT reject')
+      expect(followUpSystem).toContain('why fail?')
+
+      const qaUserPrompt = buildCriticUserPrompt({
+        run,
+        proposal: qaProposal,
+        proposingAgent: lead,
+        evidence: { diff: null, statusSummary: null, artifacts: [] },
+        deadEnds: [],
+        followUp: {
+          message: 'why fail?',
+          previousStatus: 'failed',
+          previousWinnerProposalId: null,
+          previousWinnerSummary: null,
+        },
+      })
+      expect(qaUserPrompt).toContain('## Active Follow-Up Request (Primary Objective)')
+      expect(qaUserPrompt).toContain('why fail?')
+      expect(qaUserPrompt).toContain('Do NOT reject')
+      expect(qaUserPrompt).toContain('## Background Context: Original Run Prompt')
+      expect(qaUserPrompt).toContain('Redesign all 22 3D models')
+      expect(qaUserPrompt).toContain('Prior Run Status: failed')
+      expect(qaUserPrompt).toContain(
+        'For direct Q&A, diagnostic, status, or explanation follow-ups',
+      )
+      expect(qaUserPrompt.indexOf('Active Follow-Up Request')).toBeLessThan(
+        qaUserPrompt.indexOf('Background Context: Original Run Prompt'),
+      )
+
+      // Persisted activeFollowUp in run.config resolves cleanly
+      const priorWinner = store.createProposal({
+        runId: run.id,
+        agentId: lead.id,
+        summary: 'Completed 20 of 22 models cleanly.',
+      })
+      store.updateRunConfig(run.id, {
+        config: {
+          ...run.config,
+          activeFollowUp: {
+            message: 'why fail?',
+            previousStatus: 'failed',
+            previousWinnerProposalId: null,
+            previousWinnerSummary: null,
+          },
+        },
+      })
+      expect(resolveActiveFollowUpContext(store, store.getRun(run.id)!)).toEqual({
+        message: 'why fail?',
+        previousStatus: 'failed',
+        previousWinnerProposalId: null,
+        previousWinnerSummary: null,
+      })
+
+      // Scope-narrowing follow-up via follow_up_started event takes precedence as latest follow-up
+      store.appendEvent({
+        runId: run.id,
+        agentId: lead.id,
+        kind: 'follow_up_started',
+        payload: {
+          message: 'just fix model #7 seam alignment',
+          previousStatus: 'completed',
+          previousWinnerProposalId: priorWinner.id,
+        },
+      })
+      const resolvedNarrowed = resolveActiveFollowUpContext(store, store.getRun(run.id)!)
+      expect(resolvedNarrowed).toEqual({
+        message: 'just fix model #7 seam alignment',
+        previousStatus: 'completed',
+        previousWinnerProposalId: priorWinner.id,
+        previousWinnerSummary: 'Completed 20 of 22 models cleanly.',
+      })
+
+      const narrowedPrompt = buildCriticUserPrompt({
+        run,
+        proposal: store.createProposal({
+          runId: run.id,
+          agentId: lead.id,
+          summary: 'Fixed seam alignment on model #7 only.',
+        }),
+        proposingAgent: lead,
+        evidence: {
+          diff: '+aligned seam on model 7',
+          statusSummary: ' M model7.scad',
+          artifacts: [],
+        },
+        deadEnds: [],
+        followUp: resolvedNarrowed,
+      })
+      expect(narrowedPrompt).toContain('just fix model #7 seam alignment')
+      expect(narrowedPrompt).toContain('Prior Run Status: completed')
+      expect(narrowedPrompt).toContain(`Prior Winner Proposal ID: ${priorWinner.id}`)
+      expect(narrowedPrompt).toContain('Completed 20 of 22 models cleanly.')
+    } finally {
+      store.close()
     }
   })
 })

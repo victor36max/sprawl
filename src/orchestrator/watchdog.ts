@@ -2,6 +2,7 @@ import { normalizeTextForSimilarity } from '@/mcp/diversity'
 import { countWakeEligibleUnreadMessages } from '@/orchestrator/router'
 import {
   DEFAULT_LEAD_FRAMING_TURN_BUDGET,
+  DEFAULT_MAX_LEAD_CRITIC_REVISIONS,
   DEFAULT_STALL_IDLE_MS,
   DEFAULT_STALL_TURN_BUDGET,
   type CapKind,
@@ -67,6 +68,7 @@ interface AgentProgressTracker {
   turnsSinceProgress: number
   totalTurns: number
   leadFramingNudgesSent: number
+  consecutiveCriticRevisions: number
   lastProgressMs: number
   lastActivityMs: number
   stallReported: boolean
@@ -103,6 +105,7 @@ export class SwarmWatchdog {
   private readonly defaultIdleMs: number
   private readonly idleMsByDepth: Readonly<Record<number, number>>
   private readonly maxAutoExpansionsPerAgent: number
+  private readonly maxLeadCriticRevisions: number
   private maxTimeMs: number | undefined
   private maxCostUsd: number | undefined
   private readonly startedAtMs: number
@@ -128,6 +131,10 @@ export class SwarmWatchdog {
     this.defaultIdleMs = Math.max(1, options.config?.defaultIdleMs ?? DEFAULT_STALL_IDLE_MS)
     this.idleMsByDepth = options.config?.idleMsByDepth ?? {}
     this.maxAutoExpansionsPerAgent = Math.max(0, options.config?.maxAutoExpansionsPerAgent ?? 1)
+    this.maxLeadCriticRevisions = Math.max(
+      0,
+      Math.floor(options.config?.maxLeadCriticRevisions ?? DEFAULT_MAX_LEAD_CRITIC_REVISIONS),
+    )
     this.maxTimeMs = options.maxTimeMs
     this.maxCostUsd = options.maxCostUsd
     this.startedAtMs = options.startedAtMs
@@ -218,6 +225,7 @@ export class SwarmWatchdog {
         turnsSinceProgress: 0,
         totalTurns: 0,
         leadFramingNudgesSent: 0,
+        consecutiveCriticRevisions: 0,
         lastProgressMs: now,
         lastActivityMs: now,
         stallReported: false,
@@ -239,7 +247,6 @@ export class SwarmWatchdog {
    */
   recordTurnCompleted(agentId: string): WatchdogStallDecision | null {
     const tracker = this.getOrCreateTracker(agentId)
-    tracker.turnsSinceProgress += 1
     tracker.totalTurns += 1
 
     const run = this.store.getRun(this.runId)
@@ -252,6 +259,7 @@ export class SwarmWatchdog {
     }
 
     if (this.isUnexpandedLeadCoordinator(agent)) {
+      tracker.turnsSinceProgress += 1
       const framingTurns = Math.max(tracker.totalTurns, agent.turnCount)
       if (framingTurns >= this.leadFramingTurnBudget && !tracker.stallReported) {
         if (this.hasOpenProposal(run, agent.id)) {
@@ -268,10 +276,22 @@ export class SwarmWatchdog {
       return null
     }
 
+    // Active parent coordination turns while children are still executing (`running` / `queued`)
+    // do not burn `turnsSinceProgress`, so multi-cohort coordinators (especially depth-0 lead `a0`)
+    // do not accumulate stalled turns while overseeing children and die once the last child finishes.
+    if (this.hasExecutingChildren(agent.id)) {
+      const now = this.nowMs()
+      tracker.lastProgressMs = now
+      tracker.lastActivityMs = now
+      return null
+    }
+
+    tracker.turnsSinceProgress += 1
+
     const budget = this.getTurnBudgetForDepth(agent.depth)
     if (tracker.turnsSinceProgress >= budget && !tracker.stallReported) {
-      // Do not flag parent coordinators with active children or workers with open proposals
-      if (this.hasActiveChildren(agent.id) || this.hasOpenProposal(run, agent.id)) {
+      // Do not flag workers with actively open proposals
+      if (this.hasOpenProposal(run, agent.id)) {
         return null
       }
       tracker.stallReported = true
@@ -289,6 +309,8 @@ export class SwarmWatchdog {
   /**
    * Records a `#findings` message; resets progress counters only if the finding is novel
    * (non-duplicate normalized text) so repeated boilerplate does not defeat the watchdog.
+   * When a child posts a novel finding, also refreshes coordination progress on its active
+   * parent and root lead coordinator `a0`.
    */
   recordFindingPosted(agentId: string, body: string): boolean {
     const fingerprint = normalizeTextForSimilarity(body)
@@ -299,6 +321,27 @@ export class SwarmWatchdog {
     const tracker = this.getOrCreateTracker(agentId)
     tracker.deliveredOutput = true
     this.recordProgress(agentId)
+
+    const sender = this.store.getAgent(agentId)
+    if (sender !== null) {
+      if (sender.parentId !== null) {
+        const parent = this.store.getAgent(sender.parentId)
+        if (parent !== null && !TERMINAL_AGENT_STATUSES.has(parent.status)) {
+          this.recordCoordinatorProgress(parent.id)
+        }
+      }
+      if (sender.depth > 0 && sender.parentId !== LEAD_COORDINATOR_AGENT_ID) {
+        const lead = this.store.getAgent(LEAD_COORDINATOR_AGENT_ID)
+        if (
+          lead !== null &&
+          lead.runId === this.runId &&
+          isLeadCoordinatorAgent(lead) &&
+          !TERMINAL_AGENT_STATUSES.has(lead.status)
+        ) {
+          this.recordCoordinatorProgress(lead.id)
+        }
+      }
+    }
     return true
   }
 
@@ -356,9 +399,46 @@ export class SwarmWatchdog {
     const now = this.nowMs()
     const tracker = this.getOrCreateTracker(agentId)
     tracker.turnsSinceProgress = 0
+    tracker.consecutiveCriticRevisions = 0
     tracker.lastProgressMs = now
     tracker.lastActivityMs = now
     tracker.stallReported = false
+  }
+
+  /**
+   * Records active parent/lead coordination progress (receiving novel child `#findings` or
+   * routed deliverables, pruning/completing/failing child tracks, or all-children completion),
+   * resetting `turnsSinceProgress` and `consecutiveCriticRevisions` so multi-cohort
+   * coordinators are not prematurely killed on turn-budget exhaustion.
+   */
+  recordCoordinatorProgress(agentId: string): void {
+    this.recordProgress(agentId)
+  }
+
+  /**
+   * Handles a Critic rejection feedback cycle for `agentId`.
+   * - For root lead coordinator `a0`, resets `turnsSinceProgress` up to `maxLeadCriticRevisions`
+   *   consecutive rejections without intervening child spawns/completions or novel `#findings`,
+   *   giving `a0` room to revise while preserving a hard safety ceiling against infinite loops.
+   * - For non-lead workers (or once the consecutive revision ceiling is exhausted), refreshes
+   *   the wait clock only while preserving `turnsSinceProgress`.
+   */
+  recordCriticRevisionCycle(agentId: string): boolean {
+    const agent = this.store.getAgent(agentId)
+    if (agent !== null && isLeadCoordinatorAgent(agent)) {
+      const tracker = this.getOrCreateTracker(agentId)
+      if (tracker.consecutiveCriticRevisions < this.maxLeadCriticRevisions) {
+        const now = this.nowMs()
+        tracker.consecutiveCriticRevisions += 1
+        tracker.turnsSinceProgress = 0
+        tracker.lastProgressMs = now
+        tracker.lastActivityMs = now
+        tracker.stallReported = false
+        return true
+      }
+    }
+    this.refreshWaitClock(agentId)
+    return false
   }
 
   recordAutoExpansion(agentId: string): void {
@@ -696,6 +776,11 @@ export class SwarmWatchdog {
     }
 
     return false
+  }
+
+  private hasExecutingChildren(agentId: string): boolean {
+    const children = this.store.getAgentChildren(agentId)
+    return children.some((child) => child.status === 'running' || child.status === 'queued')
   }
 
   private hasActiveChildren(agentId: string): boolean {

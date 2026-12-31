@@ -19,6 +19,7 @@ import type { PromoteResult, RepoPromotionStrategy, WorkspaceDiffStats } from '@
 export const DEFAULT_WATCHDOG_INTERVAL_MS = 5_000
 export const DEFAULT_STALL_TURN_BUDGET = 8
 export const DEFAULT_LEAD_FRAMING_TURN_BUDGET = 2
+export const DEFAULT_MAX_LEAD_CRITIC_REVISIONS = 3
 export const DEFAULT_STALL_IDLE_MS = 180_000
 export const DEFAULT_AGENT_STOP_GRACE_MS = 3_000
 export const DEFAULT_COMPLETED_SELF_STOP_GRACE_MS = 10_000
@@ -90,6 +91,8 @@ export interface WatchdogConfig {
   readonly idleMsByDepth?: Readonly<Record<number, number>>
   /** Max automatic watchdog expansions per agent before marking exhausted. Default 1. */
   readonly maxAutoExpansionsPerAgent?: number
+  /** Max consecutive Critic rejections that refresh depth-0 lead coordinator turn budget without intervening child spawns or novel #findings. Default 3. */
+  readonly maxLeadCriticRevisions?: number
   /** Timeout for optional synthesizer turn when generating diverse children. */
   readonly synthesizerTimeoutMs?: number
 }

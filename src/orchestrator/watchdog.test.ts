@@ -1567,4 +1567,167 @@ describe('SwarmWatchdog', () => {
     expect(wd.evaluateCleanExit(child.id)).toBeNull()
     expect(wd.sweep().stalls).toEqual([])
   })
+
+  it('refreshes depth-0 lead a0 turn budget during multi-cohort coordination and bounded Critic revisions while preserving safety ceiling for spinning agents', () => {
+    const store = createTestStore()
+    const { run, channels } = store.createRun({
+      id: 'run-wd-a0-multicohort',
+      prompt: 'Multi-cohort lead coordination without premature turn_budget_exceeded',
+      mode: 'non-repo',
+      rootPath: '/tmp/wd-a0-multi',
+      branchFactor: 5,
+      maxDepth: 2,
+      maxAgents: 15,
+      maxConcurrent: 6,
+      config: { leadFraming: true },
+    })
+
+    const lead = store.createAgent({
+      id: 'a0',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Frame problem and synthesize',
+      angle: 'Root lead coordinator',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'running',
+      workspacePath: '/tmp/a0',
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    let now = 10_000
+    const wd = new SwarmWatchdog({
+      store,
+      runId: run.id,
+      startedAtMs: now,
+      nowMs: () => now,
+      config: {
+        defaultTurnBudget: 8,
+        defaultIdleMs: 180_000,
+        maxLeadCriticRevisions: 3,
+      },
+    })
+    wd.registerAgent(lead.id)
+
+    // Cohort 1: a0 spawns a1..a5
+    const cohort1Ids = ['a1', 'a2', 'a3', 'a4', 'a5'] as const
+    for (const id of cohort1Ids) {
+      store.createAgent({
+        id,
+        runId: run.id,
+        parentId: lead.id,
+        depth: 1,
+        hypothesis: `Cohort 1 track ${id}`,
+        angle: `Angle ${id}`,
+        profileName: 'pi',
+        harness: 'pi',
+        status: 'running',
+        workspacePath: `/tmp/${id}`,
+        scopedChannelId: channels.rootScoped.id,
+      })
+    }
+    wd.recordProgress(lead.id)
+
+    // While Cohort 1 is executing, a0 runs 10 coordination turns -> must NOT burn turnsSinceProgress
+    for (let turn = 0; turn < 10; turn += 1) {
+      now += 5_000
+      expect(wd.recordTurnCompleted(lead.id)).toBeNull()
+    }
+
+    // Children deliver novel #findings and complete/prune -> refreshes a0 coordinator progress
+    expect(wd.recordFindingPosted('a1', 'Cohort 1 novel geometry tolerance measurement')).toBe(true)
+    for (const id of cohort1Ids) {
+      store.transitionAgentStatus(id, id === 'a5' ? 'pruned' : 'completed')
+      wd.recordCoordinatorProgress(lead.id)
+    }
+
+    // a0 takes 4 synthesis turns after all Cohort 1 children finish -> well within fresh budget 8
+    for (let turn = 0; turn < 4; turn += 1) {
+      expect(wd.recordTurnCompleted(lead.id)).toBeNull()
+    }
+
+    // Critic rejects a0's proposal -> recordCriticRevisionCycle refreshes a0's turn budget (1 of 3)
+    expect(wd.recordCriticRevisionCycle(lead.id)).toBe(true)
+
+    // a0 spawns Cohort 2 (a6..a11) -> resets both turnsSinceProgress and consecutiveCriticRevisions
+    const cohort2Ids = ['a6', 'a7', 'a8', 'a9', 'a10', 'a11'] as const
+    for (const id of cohort2Ids) {
+      store.createAgent({
+        id,
+        runId: run.id,
+        parentId: lead.id,
+        depth: 1,
+        hypothesis: `Cohort 2 track ${id}`,
+        angle: `Angle ${id}`,
+        profileName: 'pi',
+        harness: 'pi',
+        status: 'running',
+        workspacePath: `/tmp/${id}`,
+        scopedChannelId: channels.rootScoped.id,
+      })
+    }
+    wd.recordProgress(lead.id)
+
+    // 6 more turns while Cohort 2 executes -> still zero stalls
+    for (let turn = 0; turn < 6; turn += 1) {
+      expect(wd.recordTurnCompleted(lead.id)).toBeNull()
+    }
+
+    // Cohort 2 finishes -> a0 gets fresh synthesis turns + Critic revision
+    for (const id of cohort2Ids) {
+      store.transitionAgentStatus(id, 'completed')
+      wd.recordCoordinatorProgress(lead.id)
+    }
+    for (let turn = 0; turn < 5; turn += 1) {
+      expect(wd.recordTurnCompleted(lead.id)).toBeNull()
+    }
+
+    // Bounded Critic revision safety ceiling: 3 consecutive rejections refresh budget, 4th does NOT
+    expect(wd.recordCriticRevisionCycle(lead.id)).toBe(true) // consecutive 1
+    expect(wd.recordTurnCompleted(lead.id)).toBeNull()
+    expect(wd.recordCriticRevisionCycle(lead.id)).toBe(true) // consecutive 2
+    expect(wd.recordTurnCompleted(lead.id)).toBeNull()
+    expect(wd.recordCriticRevisionCycle(lead.id)).toBe(true) // consecutive 3
+    for (let turn = 0; turn < 7; turn += 1) {
+      expect(wd.recordTurnCompleted(lead.id)).toBeNull()
+    }
+    // 4th consecutive rejection without intervening spawns/findings does NOT reset turnsSinceProgress
+    expect(wd.recordCriticRevisionCycle(lead.id)).toBe(false)
+    // Turn 8 without progress now trips turn_budget_exceeded!
+    const stuckLoopStall = wd.recordTurnCompleted(lead.id)
+    expect(stuckLoopStall).not.toBeNull()
+    expect(stuckLoopStall?.reason).toBe('turn_budget_exceeded')
+    expect(stuckLoopStall?.agent.id).toBe(lead.id)
+
+    // Genuinely spinning depth-0 a0 with zero executing children, zero spawns, zero findings,
+    // and zero proposals STILL trips turn_budget_exceeded at budget 8
+    wd.recordProgress(lead.id)
+    for (let turn = 1; turn <= 7; turn += 1) {
+      expect(wd.recordTurnCompleted(lead.id)).toBeNull()
+    }
+    const spinningStall = wd.recordTurnCompleted(lead.id)
+    expect(spinningStall).not.toBeNull()
+    expect(spinningStall?.reason).toBe('turn_budget_exceeded')
+    expect(spinningStall?.agent.id).toBe(lead.id)
+
+    // Non-lead worker does NOT get Critic-rejection turn-budget resets
+    const nonLead = store.createAgent({
+      id: 'a12',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Standalone worker',
+      angle: 'Worker angle',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'running',
+      workspacePath: '/tmp/a12',
+      scopedChannelId: channels.rootScoped.id,
+    })
+    wd.registerAgent(nonLead.id)
+    for (let turn = 1; turn <= 7; turn += 1) {
+      expect(wd.recordTurnCompleted(nonLead.id)).toBeNull()
+    }
+    expect(wd.recordCriticRevisionCycle(nonLead.id)).toBe(false)
+    expect(wd.recordTurnCompleted(nonLead.id)?.reason).toBe('turn_budget_exceeded')
+  })
 })

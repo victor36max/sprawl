@@ -20,6 +20,7 @@ import {
   formatCriticFeedback,
   formatProposerCritiqueWakeMessage,
   parseCriticVerdict,
+  resolveActiveFollowUpContext,
 } from '@/verify/critic-prompt'
 import {
   DEFAULT_CRITIC_FORMAT_RETRIES,
@@ -554,14 +555,17 @@ export async function runAdversarialCritic(
 
   const deadEnds =
     options.deadEnds !== undefined ? options.deadEnds : collectDeadEndMessages(store, runId)
+  const activeFollowUp =
+    options.followUp !== undefined ? options.followUp : resolveActiveFollowUpContext(store, run)
 
-  const systemPrompt = buildCriticSystemPrompt()
+  const systemPrompt = buildCriticSystemPrompt({ isFollowUp: activeFollowUp !== null })
   const initialPrompt = buildCriticUserPrompt({
     run,
     proposal,
     proposingAgent,
     evidence,
     deadEnds,
+    ...(activeFollowUp !== null ? { followUp: activeFollowUp } : {}),
   })
 
   const failoverAttempts: CriticFailoverAttempt[] = []
