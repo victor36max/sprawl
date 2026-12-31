@@ -149,7 +149,7 @@ export function notifyParentOfSolutionProposal(
       return
     }
   }
-  if (parent.status === 'sleeping') {
+  if (parent.status === 'sleeping' || parent.status === 'running') {
     router.enqueueDirectPrompt(
       parent.id,
       `Child branch \`${proposer.id}\` called \`propose_solution\` (${proposal.id}): ${proposal.summary}`,
@@ -168,7 +168,10 @@ export function recordMessageWatchdogProgress(
   if (senderAgentId === null) {
     return
   }
-  watchdog.recordActivity(senderAgentId)
+  const sender = store.getAgent(senderAgentId)
+  if (sender !== null && sender.status === 'running') {
+    watchdog.recordActivity(senderAgentId)
+  }
   if (channel.kind === 'findings') {
     watchdog.recordFindingPosted(senderAgentId, body)
     return

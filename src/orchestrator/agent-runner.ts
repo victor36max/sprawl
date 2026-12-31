@@ -1,5 +1,3 @@
-import { appendFile, mkdir } from 'node:fs/promises'
-import { dirname, join } from 'node:path'
 import {
   formatErrorMessage,
   type AgentSessionHandle,
@@ -18,7 +16,11 @@ import {
   normalizeToolResultStreamPayload,
 } from '@/adapters/tool-summary'
 import type { ResolvedRunConfig } from '@/config/loader'
-import { prepareFreshAgentStartOptions } from '@/orchestrator/agent-launch'
+import {
+  enqueueAgentEventLog,
+  normalizeAgentUsageEvent,
+  prepareFreshAgentStartOptions,
+} from '@/orchestrator/agent-launch'
 import type { ProfileHealthTracker } from '@/orchestrator/profile-health'
 import type { MessageRouter } from '@/orchestrator/router'
 import type { ConcurrencySemaphore } from '@/orchestrator/semaphore'
@@ -61,6 +63,7 @@ export interface AgentRunnerCallbacks {
   readonly onStallDetected: (decision: WatchdogStallDecision) => Promise<void>
   readonly onAgentFailed: (agent: AgentRecord, detail: string) => Promise<void>
   readonly onAgentSlept: (agent: AgentRecord) => void
+  readonly onWakeIfAllChildrenTerminal?: (agent: AgentRecord) => boolean
   readonly onSessionExited: (agentId: string) => void
   readonly onScheduleWake: (agentId: string, reason: string, priority: number) => void
 }
@@ -398,26 +401,16 @@ export class AgentRunner {
     if (decision.action === 'sleep') {
       // Nothing unread or pending after all; release slot BEFORE emitting status change so
       // synchronous listeners waking this agent preserve --max-concurrent and slot ownership.
-      let updated: AgentRecord | null = null
-      let previousStatus: AgentRecord['status'] | null = null
-      if (agent.status !== 'sleeping' && !TERMINAL_AGENT_STATUSES.has(agent.status)) {
-        previousStatus = agent.status
-        updated = this.store.transitionAgentStatus(agent.id, 'sleeping', {
-          force: previousStatus === 'queued',
-        })
-      }
-      this.semaphore.release(agent.id)
-      if (updated !== null && previousStatus !== null) {
-        this.emitStatusChange(updated, previousStatus)
-      }
+      this.sleepWithoutWork(agent)
       return false
     }
 
     const previousStatus = agent.status
+    const runningAgent =
+      agent.status === 'running' ? agent : this.store.transitionAgentStatus(agent.id, 'running')
     this.watchdog.recordActivity(agent.id)
-    if (agent.status !== 'running') {
-      const updated = this.store.transitionAgentStatus(agent.id, 'running')
-      this.emitStatusChange(updated, previousStatus)
+    if (previousStatus !== 'running') {
+      this.emitStatusChange(runningAgent, previousStatus)
     }
 
     this.router.markTurnStarted(agent.id)
@@ -515,27 +508,16 @@ export class AgentRunner {
       ...(this.extraEnv !== undefined ? { extraEnv: this.extraEnv } : {}),
     })
     if (prepared.kind === 'no_pending_work') {
-      let updated: AgentRecord | null = null
-      let previousStatus: AgentRecord['status'] | null = null
-      if (agent.status !== 'sleeping' && !TERMINAL_AGENT_STATUSES.has(agent.status)) {
-        previousStatus = agent.status
-        updated = this.store.transitionAgentStatus(agent.id, 'sleeping', {
-          force: previousStatus === 'queued',
-        })
-      }
-      this.semaphore.release(agent.id)
-      if (updated !== null && previousStatus !== null) {
-        this.emitStatusChange(updated, previousStatus)
-      }
+      this.sleepWithoutWork(agent)
       return false
     }
     const { startOptions } = prepared
 
     const previousStatus = agent.status
     this.watchdog.registerAgent(agent.id)
-    this.watchdog.recordActivity(agent.id)
     const runningAgent =
       agent.status === 'running' ? agent : this.store.transitionAgentStatus(agent.id, 'running')
+    this.watchdog.recordActivity(agent.id)
     if (previousStatus !== 'running') {
       this.emitStatusChange(runningAgent, previousStatus)
     }
@@ -722,7 +704,7 @@ export class AgentRunner {
 
             if (event.text.trim().length > 0) {
               turnProducedOutput = true
-              this.watchdog.recordActivity(agentId)
+              this.recordLiveStreamActivity(entry)
               if (turnTokensOut === 0 && !turnUsedTools && turnPrefixText.length < 160) {
                 turnPrefixText += event.text
               }
@@ -743,7 +725,7 @@ export class AgentRunner {
         if (event.type === 'tool_call') {
           turnProducedOutput = true
           turnUsedTools = true
-          this.watchdog.recordActivity(agentId)
+          this.recordLiveStreamActivity(entry)
           const normalizedCall = normalizeToolCallStreamPayload({
             ...(event.toolCallId !== undefined ? { toolCallId: event.toolCallId } : {}),
             ...(event.toolName !== undefined ? { toolName: event.toolName } : {}),
@@ -765,7 +747,7 @@ export class AgentRunner {
         if (event.type === 'tool_result') {
           turnProducedOutput = true
           turnUsedTools = true
-          this.watchdog.recordActivity(agentId)
+          this.recordLiveStreamActivity(entry)
           const normalizedResult = normalizeToolResultStreamPayload({
             ...(event.toolCallId !== undefined ? { toolCallId: event.toolCallId } : {}),
             ...(event.toolName !== undefined ? { toolName: event.toolName } : {}),
@@ -786,20 +768,7 @@ export class AgentRunner {
         }
 
         if (event.type === 'usage') {
-          const tokensIn =
-            event.tokensIn !== undefined && Number.isInteger(event.tokensIn) && event.tokensIn >= 0
-              ? event.tokensIn
-              : 0
-          const tokensOut =
-            event.tokensOut !== undefined &&
-            Number.isInteger(event.tokensOut) &&
-            event.tokensOut >= 0
-              ? event.tokensOut
-              : 0
-          const costUsd =
-            event.costUsd !== undefined && Number.isFinite(event.costUsd) && event.costUsd >= 0
-              ? event.costUsd
-              : 0
+          const { tokensIn, tokensOut, costUsd } = normalizeAgentUsageEvent(event)
           turnTokensOut += tokensOut
           sessionTokensOut += tokensOut
           if (tokensIn > 0 || tokensOut > 0 || costUsd > 0) {
@@ -957,6 +926,8 @@ export class AgentRunner {
             }
             if (this.router.hasPendingWork(agentId)) {
               this.callbacks.onScheduleWake(agentId, 'unread_after_yield', 8)
+            } else {
+              this.callbacks.onWakeIfAllChildrenTerminal?.(sleptAgent)
             }
             this.callbacks.onAgentSlept(sleptAgent)
           } else {
@@ -1084,6 +1055,12 @@ export class AgentRunner {
       return
     }
 
+    // If all direct children finished while this parent was mid-turn, wake to synthesize
+    // before evaluating clean-exit stall semantics.
+    if (this.callbacks.onWakeIfAllChildrenTerminal?.(sleepingAgent) === true) {
+      return
+    }
+
     // Otherwise check watchdog clean-exit stall semantics.
     const cleanExitStall = this.watchdog.evaluateCleanExit(agentId)
     if (cleanExitStall !== null) {
@@ -1168,6 +1145,38 @@ export class AgentRunner {
     await this.callbacks.onAgentFailed(failed, sanitizedDetail)
   }
 
+  private sleepWithoutWork(agent: AgentRecord): void {
+    let updated: AgentRecord | null = null
+    let previousStatus: AgentRecord['status'] | null = null
+    if (agent.status !== 'sleeping' && !TERMINAL_AGENT_STATUSES.has(agent.status)) {
+      previousStatus = agent.status
+      updated = this.store.transitionAgentStatus(agent.id, 'sleeping', {
+        force: previousStatus === 'queued',
+      })
+    }
+    this.semaphore.release(agent.id)
+    if (updated !== null && previousStatus !== null) {
+      this.emitStatusChange(updated, previousStatus)
+    }
+  }
+
+  private recordLiveStreamActivity(entry: LiveSessionEntry): void {
+    if (
+      !entry.stopRequested &&
+      !entry.exited &&
+      entry.holdsSlot &&
+      this.callbacks.isRunActive() &&
+      this.callbacks.isAgentExpanding?.(entry.agentId) !== true
+    ) {
+      const current = this.store.getAgent(entry.agentId)
+      if (current !== null && current.status === 'sleeping') {
+        const running = this.store.transitionAgentStatus(entry.agentId, 'running')
+        this.emitStatusChange(running, 'sleeping')
+      }
+      this.watchdog.recordActivity(entry.agentId)
+    }
+  }
+
   private emitStatusChange(agent: AgentRecord, previousStatus: AgentRecord['status']): void {
     this.callbacks.emit({
       type: 'agent_status_changed',
@@ -1179,17 +1188,12 @@ export class AgentRunner {
   }
 
   private enqueueEventLog(agentId: string, event: AgentTurnEvent): void {
-    const logPath = join(this.workspaceManager.directories.logsDir, `${agentId}.jsonl`)
-    const line = `${JSON.stringify({ timestamp: nowIso(this.clock), ...event })}\n`
-    const previous = this.logWrites.get(agentId) ?? Promise.resolve()
-    const next = previous
-      .then(async () => {
-        await mkdir(dirname(logPath), { recursive: true })
-        await appendFile(logPath, line, 'utf8')
-      })
-      .catch(() => {
-        // Best-effort log persistence; never crash agent loop on log IO failure.
-      })
-    this.logWrites.set(agentId, next)
+    enqueueAgentEventLog({
+      logsDir: this.workspaceManager.directories.logsDir,
+      agentId,
+      event,
+      logWrites: this.logWrites,
+      ...(this.clock !== undefined ? { clock: this.clock } : {}),
+    })
   }
 }

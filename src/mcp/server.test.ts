@@ -249,7 +249,7 @@ describe('LocalMcpServer end-to-end over Streamable HTTP and stdio', () => {
     expect(dupSpawnRes.isError).toBe(true)
     expect(errorPayloadSchema.parse(dupSpawnRes.data).error.code).toBe('DIVERSITY_VIOLATION')
 
-    // 4. spawn_children accepts genuinely diverse children and transitions parent to sleeping
+    // 4. spawn_children accepts genuinely diverse children while preserving running parent status
     const okSpawnRes = parseCallToolResult(
       await a1Conn.client.callTool({
         name: 'spawn_children',

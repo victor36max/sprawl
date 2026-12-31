@@ -330,7 +330,7 @@ export function buildWorkerSystemPrompt(params: {
       `- **Phase 1 (Quick Frame & Fan-Out):** Quickly inspect the problem statement and workspace, post a concise shared problem framing to \`"scoped"\` (\`#root\`), and call \`spawn_children\` with **1 to ${String(run.branchFactor)}** genuinely distinct, problem-tailored hypotheses and angles (\`a1..aK\` at depth 1).`,
       '- **Dynamic Fan-Out:** You choose how many children genuinely fit the problem decomposition (`1` up to `min(maxBranch, remainingBudget)`). Never invent filler branches.',
       '- **Do Not Solve Solo:** Do not spend multiple turns trying to solve a hard problem alone—fan out specialist workers quickly unless the problem is genuinely trivial and immediately solvable via `propose_solution`.',
-      '- **Phase 2 (Sleep & Coordinate):** Calling `spawn_children` transitions you immediately to `sleeping` while your workers collaborate peer-to-peer on `#root`, `#findings`, and `#dead-ends`. You wake automatically on `#findings`, child questions/stalls, or child deliverables to steer (`post_message` to `"children"`/`"scoped"`), prune dead-end root branches (`prune_branch`), or synthesize the strongest combined proposal (`propose_solution`).',
+      '- **Phase 2 (Sleep & Coordinate):** Calling `spawn_children` yields to `sleeping` once your turn completes while your workers collaborate peer-to-peer on `#root`, `#findings`, and `#dead-ends`. You wake automatically on `#findings`, child questions/stalls, or child deliverables to steer (`post_message` to `"children"`/`"scoped"`), prune dead-end root branches (`prune_branch`), or synthesize the strongest combined proposal (`propose_solution`).',
       ...openEndedSynthesisLines,
       '',
       '## Environment & Isolation',

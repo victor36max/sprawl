@@ -541,7 +541,7 @@ export class SprawlToolService {
           })
         }
 
-        // Atomically re-verify caps/diversity, create cohort channel & children, and sleep parent
+        // Atomically re-verify caps/diversity and create cohort channel & children while preserving parent status
         committed = this.store.transaction(() => {
           const freshParent = this.store.getAgent(parentSnapshot.id)
           if (!freshParent) {
@@ -603,7 +603,11 @@ export class SprawlToolService {
             createdChildren.push(created)
           }
 
-          const sleepingParent = this.store.transitionAgentStatus(freshParent.id, 'sleeping')
+          // Keep an actively running parent in `running` status until its current CLI turn
+          // actually settles (`turn_complete` / clean exit in AgentRunner) so mid-turn
+          // `spawn_children` never displays SLEEPING or trips the watchdog's `sat sleeping`
+          // check. Already-sleeping parents (e.g. `expandBranch` / `auto_expand`) stay `sleeping`.
+          const updatedParent = this.store.touchAgentActivity(freshParent.id)
 
           this.store.appendEvent({
             runId: run.id,
@@ -619,7 +623,7 @@ export class SprawlToolService {
           })
 
           return {
-            parent: sleepingParent,
+            parent: updatedParent,
             scopedChannel,
             children: createdChildren,
             remainingAgentBudget,
