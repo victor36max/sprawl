@@ -370,6 +370,50 @@ function persistCriticFailure(params: {
   }
 }
 
+function recordCriticFailover(params: {
+  readonly store: RunAdversarialCriticOptions['store']
+  readonly runId: string
+  readonly proposalId: string
+  readonly proposingAgentId: string
+  readonly failedCriticAgentId: string
+  readonly selection: CriticProfileSelection
+  readonly nextSelection: CriticProfileSelection
+  readonly attempt: number
+  readonly totalCandidates: number
+  readonly reason: string
+  readonly durationMs: number
+  readonly failoverAttempts: CriticFailoverAttempt[]
+}): void {
+  params.store.transaction(() => {
+    params.store.transitionAgentStatus(params.failedCriticAgentId, 'failed')
+    params.store.appendEvent({
+      runId: params.runId,
+      agentId: params.failedCriticAgentId,
+      kind: 'critic_failover',
+      payload: {
+        proposalId: params.proposalId,
+        proposingAgentId: params.proposingAgentId,
+        failedCriticAgentId: params.failedCriticAgentId,
+        failedProfileName: params.selection.profile.name,
+        failedHarness: params.selection.profile.harness,
+        nextProfileName: params.nextSelection.profile.name,
+        nextHarness: params.nextSelection.profile.harness,
+        attempt: params.attempt,
+        totalCandidates: params.totalCandidates,
+        reason: params.reason,
+        durationMs: params.durationMs,
+      },
+    })
+  })
+  params.failoverAttempts.push({
+    failedCriticAgentId: params.failedCriticAgentId,
+    failedProfile: params.selection.profile,
+    nextProfile: params.nextSelection.profile,
+    reason: params.reason,
+    durationMs: params.durationMs,
+  })
+}
+
 export async function runAdversarialCritic(
   options: RunAdversarialCriticOptions,
 ): Promise<CriticEvaluationResult> {
@@ -584,33 +628,19 @@ export async function runAdversarialCritic(
 
       const nextSelection = candidates[candidateIdx + 1]
       if (nextSelection !== undefined && !options.signal?.aborted) {
-        store.transaction(() => {
-          store.transitionAgentStatus(createdCritic.id, 'failed')
-          store.appendEvent({
-            runId,
-            agentId: createdCritic.id,
-            kind: 'critic_failover',
-            payload: {
-              proposalId: proposal.id,
-              proposingAgentId: proposingAgent.id,
-              failedCriticAgentId: createdCritic.id,
-              failedProfileName: selection.profile.name,
-              failedHarness: selection.profile.harness,
-              nextProfileName: nextSelection.profile.name,
-              nextHarness: nextSelection.profile.harness,
-              attempt: candidateIdx + 1,
-              totalCandidates: candidates.length,
-              reason: errorDetail,
-              durationMs: attemptDurationMs,
-            },
-          })
-        })
-        failoverAttempts.push({
+        recordCriticFailover({
+          store,
+          runId,
+          proposalId: proposal.id,
+          proposingAgentId: proposingAgent.id,
           failedCriticAgentId: createdCritic.id,
-          failedProfile: selection.profile,
-          nextProfile: nextSelection.profile,
+          selection,
+          nextSelection,
+          attempt: candidateIdx + 1,
+          totalCandidates: candidates.length,
           reason: errorDetail,
           durationMs: attemptDurationMs,
+          failoverAttempts,
         })
         continue
       }
@@ -740,33 +770,19 @@ export async function runAdversarialCritic(
 
     const nextSelection = candidates[candidateIdx + 1]
     if (failoverEligible && nextSelection !== undefined && !options.signal?.aborted) {
-      store.transaction(() => {
-        store.transitionAgentStatus(createdCritic.id, 'failed')
-        store.appendEvent({
-          runId,
-          agentId: createdCritic.id,
-          kind: 'critic_failover',
-          payload: {
-            proposalId: proposal.id,
-            proposingAgentId: proposingAgent.id,
-            failedCriticAgentId: createdCritic.id,
-            failedProfileName: selection.profile.name,
-            failedHarness: selection.profile.harness,
-            nextProfileName: nextSelection.profile.name,
-            nextHarness: nextSelection.profile.harness,
-            attempt: candidateIdx + 1,
-            totalCandidates: candidates.length,
-            reason: errorDetail,
-            durationMs: attemptDurationMs,
-          },
-        })
-      })
-      failoverAttempts.push({
+      recordCriticFailover({
+        store,
+        runId,
+        proposalId: proposal.id,
+        proposingAgentId: proposingAgent.id,
         failedCriticAgentId: createdCritic.id,
-        failedProfile: selection.profile,
-        nextProfile: nextSelection.profile,
+        selection,
+        nextSelection,
+        attempt: candidateIdx + 1,
+        totalCandidates: candidates.length,
         reason: errorDetail,
         durationMs: attemptDurationMs,
+        failoverAttempts,
       })
       continue
     }

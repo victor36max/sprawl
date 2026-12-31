@@ -280,11 +280,12 @@ describe('orchestrator/prompts', () => {
     })
     expect(diversityCheck.ok).toBe(true)
 
-    // Fallback subproblem children for research runs also avoid low-level memory/layout terms
+    // Fallback subproblem children for research runs also avoid software-engineering/systems jargon
     const researchRun: RunRecord = {
       ...SAMPLE_RUN,
       prompt: researchPrompt,
       mode: 'non-repo',
+      branchFactor: 6,
       verifyCmd: null,
       verifyMode: null,
       verifyDirection: null,
@@ -297,10 +298,10 @@ describe('orchestrator/prompts', () => {
         hypothesis: researchSpecs[0]!.hypothesis,
         angle: researchSpecs[0]!.angle,
       },
-      totalAgentsInRun: 3,
+      totalAgentsInRun: 6,
       existingChildren: [],
     })
-    expect(researchFallback).toHaveLength(3)
+    expect(researchFallback).toHaveLength(6)
     expect(
       validateSpawnDiversity({
         run: researchRun,
@@ -309,16 +310,28 @@ describe('orchestrator/prompts', () => {
           hypothesis: researchSpecs[0]!.hypothesis,
           angle: researchSpecs[0]!.angle,
         },
-        totalAgentsInRun: 3,
+        totalAgentsInRun: 6,
         existingChildren: [],
         children: researchFallback,
       }).ok,
     ).toBe(true)
-    expect(
-      researchFallback
-        .map((c) => c.angle)
-        .join(' ')
-        .toLowerCase(),
-    ).not.toContain('memory layout')
+    const researchFallbackText = researchFallback
+      .map((c) => `${c.hypothesis} ${c.angle}`)
+      .join(' ')
+      .toLowerCase()
+    for (const forbiddenJargon of [
+      'memory layout',
+      'lock-free',
+      'cache-coherent',
+      'zero-copy',
+      'serialization',
+      'fuzz',
+      'algebraic invariant',
+      'telemetry tracing',
+      'pipeline staging',
+      'schema boundary',
+    ]) {
+      expect(researchFallbackText).not.toContain(forbiddenJargon)
+    }
   })
 })

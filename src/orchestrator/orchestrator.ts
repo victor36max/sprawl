@@ -453,7 +453,7 @@ export class SwarmOrchestrator {
       nowMs: this.nowMs,
     })
 
-    this.profileHealth = new ProfileHealthTracker()
+    this.profileHealth = ProfileHealthTracker.fromStore(this.store, run.id)
 
     this.evaluator = new ProposalEvaluator({
       runId: run.id,

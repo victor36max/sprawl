@@ -150,6 +150,15 @@ function stripHtmlBlocksAndTags(html: string): string {
   return collapseWhitespace(decodeHtmlEntities(withoutHeavyBlocks.replace(/<[^>]+>/g, ' ')))
 }
 
+function appendTraceIdWithinBudget(base: string, traceId: string, maxChars: number): string {
+  const suffix = ` (${traceId})`
+  if (base.slice(0, maxChars).toLowerCase().includes(traceId.toLowerCase())) {
+    return truncateSingleLine(base, maxChars)
+  }
+  const allowedBase = Math.max(24, maxChars - suffix.length)
+  return `${truncateSingleLine(base, allowedBase)}${suffix}`
+}
+
 function summarizeHtmlError(raw: string, maxChars: number): string {
   const firstTagIndex = raw.search(/<!doctype\s+html|<[a-z][^>]*>/i)
   const rawPrefix = firstTagIndex > 0 ? collapseWhitespace(raw.slice(0, firstTagIndex)) : ''
@@ -216,10 +225,8 @@ function summarizeHtmlError(raw: string, maxChars: number): string {
   }
 
   let summary = parts.join(' — ')
-  if (traceId !== null && !summary.toLowerCase().includes(traceId.toLowerCase())) {
-    const suffix = ` (${traceId})`
-    const allowedBase = Math.max(24, maxChars - suffix.length)
-    summary = `${truncateSingleLine(summary, allowedBase)}${suffix}`
+  if (traceId !== null) {
+    summary = appendTraceIdWithinBudget(summary, traceId, maxChars)
   }
 
   return truncateSingleLine(summary, maxChars)
@@ -251,11 +258,7 @@ export function summarizeErrorMessage(raw: string, options: SummarizeErrorOption
 
   const traceId = extractRayOrRequestId(collapsed)
   if (traceId !== null) {
-    const suffix = ` (${traceId})`
-    if (!collapsed.slice(0, maxChars).toLowerCase().includes(traceId.toLowerCase())) {
-      const allowedBase = Math.max(24, maxChars - suffix.length)
-      return `${truncateSingleLine(collapsed, allowedBase)}${suffix}`
-    }
+    return appendTraceIdWithinBudget(collapsed, traceId, maxChars)
   }
 
   return truncateSingleLine(collapsed, maxChars)

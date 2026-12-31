@@ -18,6 +18,7 @@ import {
   flushSqliteWal,
   synthesizeDiverseChildren,
 } from '@/orchestrator/finalizer'
+import { ProfileHealthTracker } from '@/orchestrator/profile-health'
 import { OrchestratorError } from '@/orchestrator/types'
 import { SprawlStore } from '@/store/index'
 import { detectWorkspace } from '@/workspace/detect'
@@ -493,5 +494,144 @@ describe('orchestrator/finalizer', () => {
         children: fallbackChildren,
       }).ok,
     ).toBe(true)
+  })
+
+  it('fails over synthesizer away from an unhealthy parent profile to a healthy pool profile and recovers once healthy again', async () => {
+    const store = SprawlStore.open(':memory:')
+    openStores.push(store)
+
+    const { run, channels } = store.createRun({
+      id: 'synth-health-failover',
+      prompt: 'Evaluate global energy transition scenarios for 2030',
+      mode: 'non-repo',
+      rootPath: '/tmp/synth-failover',
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 10,
+      maxConcurrent: 2,
+    })
+    const parent = store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Baseline empirical forecast',
+      angle: 'Primary datasets',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'sleeping',
+      workspacePath: '/tmp/synth-failover/a1',
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    const profileHealth = new ProfileHealthTracker()
+    profileHealth.recordProviderFailure('pi', {
+      fatal: true,
+      reason: 'HTTP 403 Cloudflare WAF blocked',
+    })
+
+    const calledDrivers: string[] = []
+    const piDriver: CliDriver = {
+      kind: 'pi',
+      async checkAvailable() {
+        return { available: true }
+      },
+      async start(): Promise<AgentSessionHandle> {
+        calledDrivers.push('pi')
+        const q = new AsyncEventQueue<AgentTurnEvent>()
+        q.push({
+          type: 'text',
+          text: JSON.stringify([
+            {
+              hypothesis: 'Grid interconnection queue bottlenecks constrain solar growth',
+              angle: 'Regulatory permitting delays',
+            },
+            {
+              hypothesis: 'Industrial heat electrification accelerates demand curves',
+              angle: 'End-use sector economics',
+            },
+          ]),
+        })
+        q.push({ type: 'turn_complete' })
+        q.close()
+        return {
+          pid: undefined,
+          sessionId: 'pi-synth',
+          async sendTurn() {},
+          events: () => q,
+          async stop() {
+            q.close()
+          },
+        }
+      },
+    }
+
+    const agyDriver: CliDriver = {
+      kind: 'agy',
+      async checkAvailable() {
+        return { available: true }
+      },
+      async start(): Promise<AgentSessionHandle> {
+        calledDrivers.push('agy')
+        const q = new AsyncEventQueue<AgentTurnEvent>()
+        q.push({
+          type: 'text',
+          text: JSON.stringify([
+            {
+              hypothesis: 'Battery manufacturing oversupply collapses storage capex',
+              angle: 'Supply-chain learning curve analysis',
+            },
+            {
+              hypothesis: 'Sovereign trade tariffs fragment solar wafer markets',
+              angle: 'Geopolitical policy sensitivity',
+            },
+          ]),
+        })
+        q.push({ type: 'turn_complete' })
+        q.close()
+        return {
+          pid: undefined,
+          sessionId: 'agy-synth',
+          async sendTurn() {},
+          events: () => q,
+          async stop() {
+            q.close()
+          },
+        }
+      },
+    }
+
+    const drivers = new Map<HarnessKind, CliDriver>([
+      ['pi', piDriver],
+      ['agy', agyDriver],
+    ])
+
+    // Step 1: pi is unhealthy -> synthesizer swaps to healthy agy without touching pi
+    const firstBatch = await synthesizeDiverseChildren({
+      store,
+      run,
+      parent,
+      drivers,
+      config: makeConfig(),
+      runDir: '/tmp/synth-failover',
+      profileHealth,
+    })
+    expect(calledDrivers).toEqual(['agy'])
+    expect(firstBatch).toHaveLength(2)
+    expect(firstBatch[0]?.hypothesis).toContain('Battery manufacturing')
+
+    // Step 2: pi recovers -> synthesizer returns to parent profile pi
+    profileHealth.recordSuccess('pi')
+    const secondBatch = await synthesizeDiverseChildren({
+      store,
+      run,
+      parent,
+      drivers,
+      config: makeConfig(),
+      runDir: '/tmp/synth-failover',
+      profileHealth,
+    })
+    expect(calledDrivers).toEqual(['agy', 'pi'])
+    expect(secondBatch).toHaveLength(2)
+    expect(secondBatch[0]?.hypothesis).toContain('Grid interconnection')
   })
 })

@@ -9,7 +9,11 @@ import {
   type HarnessKind,
   type HarnessProfile,
 } from '@/adapters/driver'
-import { isFatalProviderError, summarizeErrorMessage } from '@/adapters/error-summary'
+import {
+  isFatalProviderError,
+  isHtmlErrorPayload,
+  summarizeErrorMessage,
+} from '@/adapters/error-summary'
 import type { ResolvedRunConfig } from '@/config/loader'
 import type { ProfileHealthTracker } from '@/orchestrator/profile-health'
 import { buildWorkerInitialPrompt, buildWorkerSystemPrompt } from '@/orchestrator/prompts'
@@ -609,6 +613,9 @@ export class AgentRunner {
     let turnHadError = false
     let turnRawError: string | null = null
     let turnSanitizedError: string | null = null
+    let turnSawHtmlPayload = false
+    let turnUsedTools = false
+    let turnPrefixText = ''
     let turnTokensOut = 0
     let turnProducedOutput = false
     let sessionTokensOut = 0
@@ -626,8 +633,47 @@ export class AgentRunner {
 
         if (event.type === 'text') {
           if (event.text !== undefined && event.text.length > 0) {
+            if (turnSawHtmlPayload && turnTokensOut === 0 && !turnUsedTools) {
+              const combined: string = `${turnRawError ?? ''}${event.text}`
+              const detail = summarizeErrorMessage(combined)
+              turnRawError = combined
+              turnSanitizedError = detail
+              entry.lastError = detail
+              continue
+            }
+
+            if (
+              turnTokensOut === 0 &&
+              !turnUsedTools &&
+              isHtmlErrorPayload(event.text) &&
+              !event.text.includes('```')
+            ) {
+              const rawHtml =
+                turnPrefixText.length > 0 ? `${turnPrefixText}${event.text}` : event.text
+              const detail = summarizeErrorMessage(rawHtml)
+              turnSawHtmlPayload = true
+              turnProducedOutput = false
+              turnPrefixText = ''
+              turnHadError = true
+              turnRawError = rawHtml
+              turnSanitizedError = detail
+              entry.lastError = detail
+              this.callbacks.emit({
+                type: 'agent_output',
+                runId: this.runId,
+                timestamp: nowIso(this.clock),
+                agentId,
+                kind: 'error',
+                text: detail,
+              })
+              continue
+            }
+
             if (event.text.trim().length > 0) {
               turnProducedOutput = true
+              if (turnTokensOut === 0 && !turnUsedTools && turnPrefixText.length < 160) {
+                turnPrefixText += event.text
+              }
             }
             this.callbacks.emit({
               type: 'agent_output',
@@ -643,6 +689,7 @@ export class AgentRunner {
 
         if (event.type === 'tool_call') {
           turnProducedOutput = true
+          turnUsedTools = true
           this.callbacks.emit({
             type: 'agent_output',
             runId: this.runId,
@@ -660,6 +707,7 @@ export class AgentRunner {
 
         if (event.type === 'tool_result') {
           turnProducedOutput = true
+          turnUsedTools = true
           this.callbacks.emit({
             type: 'agent_output',
             runId: this.runId,
@@ -724,6 +772,9 @@ export class AgentRunner {
           turnHadError = false
           turnRawError = null
           turnSanitizedError = null
+          turnSawHtmlPayload = false
+          turnUsedTools = false
+          turnPrefixText = ''
           turnTokensOut = 0
           turnProducedOutput = false
 
@@ -745,30 +796,12 @@ export class AgentRunner {
           }
 
           if (hadZeroTokenError) {
-            const consecutive = (this.consecutiveZeroTokenErrors.get(agentId) ?? 0) + 1
-            this.consecutiveZeroTokenErrors.set(agentId, consecutive)
-            const fatal = rawErrForTurn !== null && isFatalProviderError(rawErrForTurn)
-            const shouldFastFail = fatal || consecutive >= this.consecutiveZeroTokenErrorLimit
-            this.profileHealth?.recordProviderFailure(entry.profile.name, {
-              fatal: shouldFastFail,
-              reason: sanitizedErrForTurn ?? 'Zero-token provider error',
+            const fastFailed = await this.handleZeroTokenProviderError({
+              entry,
+              rawError: rawErrForTurn,
+              sanitizedError: sanitizedErrForTurn,
             })
-
-            if (shouldFastFail) {
-              const failDetail = fatal
-                ? `Provider fatal error (0 tokens): ${sanitizedErrForTurn ?? 'unknown error'}`
-                : `Consecutive zero-token provider errors (${String(consecutive)}): ${sanitizedErrForTurn ?? 'unknown error'}`
-              entry.stopRequested = true
-              if (this.liveSessions.get(agentId) === entry) {
-                this.liveSessions.delete(agentId)
-              }
-              this.router.markTurnEnded(agentId)
-              this.releaseSessionSlot(entry)
-              await handle.stop('SIGTERM').catch(() => {})
-              const freshAgent = this.store.getAgent(agentId)
-              if (freshAgent !== null && !TERMINAL_AGENT_STATUSES.has(freshAgent.status)) {
-                await this.failAgent(freshAgent, failDetail)
-              }
+            if (fastFailed) {
               return
             }
           } else {
@@ -908,6 +941,7 @@ export class AgentRunner {
           reason: detail,
         })
       }
+      await handle.stop('SIGTERM').catch(() => {})
       if (this.liveSessions.get(agentId) === entry) {
         this.liveSessions.delete(agentId)
       }
@@ -915,6 +949,19 @@ export class AgentRunner {
       this.releaseSessionSlot(entry)
       await this.failAgent(currentAgent, detail)
       return
+    }
+
+    // Handle exit(0) after a zero-token provider error / HTML error payload without turn_complete
+    // through the same fast-fail and profile-health tracking path.
+    if (turnHadError && turnTokensOut === 0 && !turnProducedOutput) {
+      const fastFailed = await this.handleZeroTokenProviderError({
+        entry,
+        rawError: turnRawError,
+        sanitizedError: turnSanitizedError,
+      })
+      if (fastFailed) {
+        return
+      }
     }
 
     // Clean exit (exitCode === 0):
@@ -956,6 +1003,43 @@ export class AgentRunner {
     }
 
     this.callbacks.onAgentSlept(sleepingAgent)
+  }
+
+  private async handleZeroTokenProviderError(params: {
+    readonly entry: LiveSessionEntry
+    readonly rawError: string | null
+    readonly sanitizedError: string | null
+  }): Promise<boolean> {
+    const { entry, rawError, sanitizedError } = params
+    const { agentId, handle } = entry
+    const consecutive = (this.consecutiveZeroTokenErrors.get(agentId) ?? 0) + 1
+    this.consecutiveZeroTokenErrors.set(agentId, consecutive)
+    const fatal = rawError !== null && isFatalProviderError(rawError)
+    const shouldFastFail = fatal || consecutive >= this.consecutiveZeroTokenErrorLimit
+    this.profileHealth?.recordProviderFailure(entry.profile.name, {
+      fatal: shouldFastFail,
+      reason: sanitizedError ?? 'Zero-token provider error',
+    })
+
+    if (!shouldFastFail) {
+      return false
+    }
+
+    const failDetail = fatal
+      ? `Provider fatal error (0 tokens): ${sanitizedError ?? 'unknown error'}`
+      : `Consecutive zero-token provider errors (${String(consecutive)}): ${sanitizedError ?? 'unknown error'}`
+    entry.stopRequested = true
+    await handle.stop('SIGTERM').catch(() => {})
+    if (this.liveSessions.get(agentId) === entry) {
+      this.liveSessions.delete(agentId)
+    }
+    this.router.markTurnEnded(agentId)
+    this.releaseSessionSlot(entry)
+    const freshAgent = this.store.getAgent(agentId)
+    if (freshAgent !== null && !TERMINAL_AGENT_STATUSES.has(freshAgent.status)) {
+      await this.failAgent(freshAgent, failDetail)
+    }
+    return true
   }
 
   private async failAgent(agent: AgentRecord, detail: string): Promise<void> {

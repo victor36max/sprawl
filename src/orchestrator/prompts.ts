@@ -15,7 +15,6 @@ export type RootHypothesisDomain = 'engineering' | 'research'
 export interface RootCohortContext {
   readonly mode?: RunRecord['mode']
   readonly verifyCmd?: string | null
-  readonly workspaceMode?: RunRecord['workspaceMode']
 }
 
 const ENGINEERING_PROMPT_PATTERNS: readonly RegExp[] = [
@@ -537,7 +536,7 @@ const FALLBACK_DOMAINS = [
   'silver',
 ] as const
 
-const FALLBACK_METHODS = [
+const ENGINEERING_FALLBACK_METHODS = [
   'differential telemetry tracing',
   'algebraic invariant rewriting',
   'contrarian interface decomposition',
@@ -552,13 +551,28 @@ const FALLBACK_METHODS = [
   'causal dependency inversion',
 ] as const
 
+const RESEARCH_FALLBACK_METHODS = [
+  'primary archival triangulation',
+  'longitudinal cohort decomposition',
+  'counterfactual scenario stress-testing',
+  'incentive-compatibility auditing',
+  'cross-market precedent benchmarking',
+  'bayesian base-rate calibration',
+  'stakeholder veto-point mapping',
+  'supply-chain bottleneck tracing',
+  'red-team hypothesis falsification',
+  'regulatory regime sensitivity',
+  'leading-indicator divergence tracking',
+  'tail-risk payoff asymmetry',
+] as const
+
 /**
  * Produces deterministic `N` diverse children guaranteed to satisfy `validateSpawnDiversity`
  * even if a synthesizer turn fails or returns near-duplicate specs.
  */
 export function buildFallbackDiverseChildren(params: {
   readonly run: Pick<RunRecord, 'branchFactor' | 'maxDepth' | 'maxAgents'> &
-    Partial<Pick<RunRecord, 'prompt' | 'mode' | 'verifyCmd' | 'workspaceMode'>>
+    Partial<Pick<RunRecord, 'prompt' | 'mode' | 'verifyCmd'>>
   readonly parent: Pick<AgentRecord, 'id' | 'depth' | 'hypothesis' | 'angle'>
   readonly totalAgentsInRun: number
   readonly existingChildren: readonly Pick<AgentRecord, 'id' | 'hypothesis' | 'angle'>[]
@@ -571,7 +585,6 @@ export function buildFallbackDiverseChildren(params: {
       ? detectRootHypothesisDomain(run.prompt, {
           ...(run.mode !== undefined ? { mode: run.mode } : {}),
           ...(run.verifyCmd !== undefined ? { verifyCmd: run.verifyCmd } : {}),
-          ...(run.workspaceMode !== undefined ? { workspaceMode: run.workspaceMode } : {}),
         })
       : run.mode === 'non-repo'
         ? 'research'
@@ -580,6 +593,8 @@ export function buildFallbackDiverseChildren(params: {
     domain === 'research'
       ? RESEARCH_SUBPROBLEM_LENS_TEMPLATES
       : ENGINEERING_SUBPROBLEM_LENS_TEMPLATES
+  const fallbackMethods =
+    domain === 'research' ? RESEARCH_FALLBACK_METHODS : ENGINEERING_FALLBACK_METHODS
 
   for (let pass = 0; pass < 6; pass += 1) {
     const specs: SpawnChildSpec[] = []
@@ -588,7 +603,7 @@ export function buildFallbackDiverseChildren(params: {
       const template = subproblemTemplates[idx % subproblemTemplates.length]
       const domainTag = FALLBACK_DOMAINS[idx % FALLBACK_DOMAINS.length] ?? `track${String(idx)}`
       const methodTag =
-        FALLBACK_METHODS[(idx * 5 + pass) % FALLBACK_METHODS.length] ?? `method${String(idx)}`
+        fallbackMethods[(idx * 5 + pass) % fallbackMethods.length] ?? `method${String(idx)}`
 
       const hypothesis =
         pass === 0 && template !== undefined
@@ -618,7 +633,7 @@ export function buildFallbackDiverseChildren(params: {
   return Array.from({ length: run.branchFactor }, (_, i) => {
     const seq = baseOffset + i + 1
     const domainTag = FALLBACK_DOMAINS[(seq * 3) % FALLBACK_DOMAINS.length] ?? `d${String(seq)}`
-    const methodTag = FALLBACK_METHODS[(seq * 7) % FALLBACK_METHODS.length] ?? `m${String(seq)}`
+    const methodTag = fallbackMethods[(seq * 7) % fallbackMethods.length] ?? `m${String(seq)}`
     return {
       hypothesis: `Hypothesis ${domainTag} track${String(seq)} depth${String(parent.depth + 1)}`,
       angle: `Strategy ${methodTag} lens${String(seq)}`,

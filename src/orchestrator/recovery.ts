@@ -7,6 +7,7 @@ import {
 } from '@/orchestrator/controls'
 import type { ProposalEvaluator } from '@/orchestrator/evaluator'
 import { collectChannelMessagesByName } from '@/orchestrator/finalizer'
+import type { ProfileHealthTracker } from '@/orchestrator/profile-health'
 import { buildRootCohortSpecs } from '@/orchestrator/prompts'
 import type { MessageRouter } from '@/orchestrator/router'
 import {
@@ -215,7 +216,6 @@ export async function bootstrapRootCohort(params: {
     {
       mode: run.mode,
       verifyCmd: run.verifyCmd,
-      workspaceMode: run.workspaceMode,
     },
   )
 
@@ -292,6 +292,7 @@ export async function recoverResumedRunState(params: {
   readonly run: RunRecord
   readonly router: MessageRouter
   readonly evaluator: ProposalEvaluator
+  readonly profileHealth?: ProfileHealthTracker
   readonly autoApproveHumanGate: boolean
   readonly rootHypotheses?: readonly RootHypothesisSpec[]
   readonly clock?: Clock
@@ -306,12 +307,15 @@ export async function recoverResumedRunState(params: {
     run,
     router,
     evaluator,
+    profileHealth,
     autoApproveHumanGate,
     clock,
     emit,
     scheduleLaunch,
     scheduleWake,
   } = params
+
+  profileHealth?.rehydrateFromStore(store, run.id)
 
   const existingWorkers = store.listAgents(run.id, { role: 'worker' })
 
