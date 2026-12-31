@@ -4695,4 +4695,166 @@ describe('SwarmOrchestrator stateful lifecycle tests', () => {
     expect(store.getAgent('a2')?.status).toBe('completed')
     expect(harness.getActiveHandleIds()).toEqual([])
   }, 15_000)
+
+  it('reconciles parent sprawl-ctl complete-branch from the completed child turn_complete loop without deadlocking or leaking slots', async () => {
+    const root = makeTempDir('sprawl-reentrant-ctl-complete-e2e-')
+    const detection = await detectWorkspace(root)
+    const wm = createWorkspaceManager({ runId: 'orch-reentrant-ctl-complete', detection })
+    await wm.init()
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    const { runCtl } = await import('@/cli/ctl-core')
+
+    let resolveA1Started!: () => void
+    const a1Started = new Promise<void>((resolve) => {
+      resolveA1Started = resolve
+    })
+    let resolveParentRetiredA1!: () => void
+    const parentRetiredA1 = new Promise<void>((resolve) => {
+      resolveParentRetiredA1 = resolve
+    })
+    let resolveA1CompletedEvent!: () => void
+    const a1CompletedEvent = new Promise<void>((resolve) => {
+      resolveA1CompletedEvent = resolve
+    })
+
+    let a0Spawned = false
+    let a0RetiredA1 = false
+    let a0Proposed = false
+    const watchdogStalls: string[] = []
+
+    const harness = createScriptedDrivers({
+      scripts: (agentId) => {
+        if (agentId.startsWith('critic-')) {
+          return {
+            onStart(ctx) {
+              ctx.queue.push({
+                type: 'text',
+                text: JSON.stringify({
+                  verdict: 'approved',
+                  critique: 'Re-entrant sprawl-ctl complete-branch reconciled cleanly.',
+                  issues: [],
+                }),
+              })
+              ctx.queue.push({ type: 'turn_complete' })
+              ctx.queue.push({ type: 'exit', exitCode: 0 })
+            },
+          }
+        }
+
+        if (agentId === 'a0') {
+          const handleA0Turn = async (ctx: FakeAgentContext) => {
+            if (!a0RetiredA1) {
+              a0RetiredA1 = true
+              await a1Started
+              // Parent retires live child a1 via out-of-process sprawl-ctl, then waits until
+              // a1's own consumer loop reconciles the WAL event at turn_complete.
+              const ctlRes = await runCtl(
+                [
+                  'complete-branch',
+                  '--child',
+                  'a1',
+                  '--summary',
+                  'Integrated a1 findings via sprawl-ctl',
+                  '--json',
+                ],
+                {
+                  env: {
+                    SPRAWL_RUN_ID: ctx.options.runId,
+                    SPRAWL_AGENT_ID: 'a0',
+                    SPRAWL_DB_PATH: store.dbPath,
+                  },
+                },
+              )
+              expect(ctlRes.exitCode).toBe(0)
+              resolveParentRetiredA1()
+              await a1CompletedEvent
+            }
+
+            if (!a0Proposed && store.getAgent('a1')?.status === 'completed') {
+              a0Proposed = true
+              await ctx.mcp('propose_solution', {
+                summary: 'Synthesized a1 findings after re-entrant sprawl-ctl complete-branch.',
+              })
+            }
+            ctx.queue.push({ type: 'turn_complete' })
+          }
+
+          return {
+            async onStart(ctx) {
+              if (!a0Spawned) {
+                a0Spawned = true
+                await ctx.mcp('spawn_children', {
+                  children: [
+                    {
+                      hypothesis: 'Track 1 retired via parent sprawl-ctl while live',
+                      angle: 'Re-entrant WAL reconciliation',
+                    },
+                  ],
+                })
+                ctx.queue.push({ type: 'turn_complete' })
+                return
+              }
+              await handleA0Turn(ctx)
+            },
+            async onTurn(ctx) {
+              await handleA0Turn(ctx)
+            },
+          }
+        }
+
+        return {
+          async onStart(ctx) {
+            await ctx.mcp('post_message', {
+              channel: 'findings',
+              body: 'Track 1 verified finding ready for parent retirement.',
+            })
+            resolveA1Started()
+            // Wait until parent commits sprawl-ctl complete-branch --child a1, then emit
+            // turn_complete so a1 itself is the consumer loop that reconciles the WAL event.
+            await parentRetiredA1
+            ctx.queue.push({ type: 'turn_complete' })
+          },
+        }
+      },
+    })
+
+    const orch = trackOrchestrator(
+      createSwarmOrchestrator({
+        store,
+        workspaceManager: wm,
+        drivers: harness.drivers,
+        config: makeConfig({
+          branchFactor: 1,
+          leadFraming: true,
+          maxDepth: 2,
+          maxAgents: 5,
+          maxConcurrent: 2,
+          headless: true,
+        }),
+        prompt: 'Verify re-entrant sprawl-ctl complete-branch does not self-deadlock',
+        runId: 'orch-reentrant-ctl-complete',
+        // Large watchdog interval ensures a1's own turn_complete reconciles the WAL event first.
+        watchdog: { intervalMs: 60_000, defaultIdleMs: 180_000 },
+      }),
+    )
+
+    orch.onEvent((event) => {
+      if (event.type === 'watchdog_stall_detected') {
+        watchdogStalls.push(event.agentId)
+      } else if (event.type === 'branch_completed' && event.targetAgentId === 'a1') {
+        resolveA1CompletedEvent()
+      }
+    })
+
+    const result = await orch.start()
+
+    expect(result.outcome).toBe('accepted')
+    expect(result.winnerAgent?.id).toBe('a0')
+    expect(a0Proposed).toBe(true)
+    expect(watchdogStalls).toEqual([])
+    expect(store.getAgent('a1')?.status).toBe('completed')
+    expect(harness.getActiveHandleIds()).toEqual([])
+  }, 15_000)
 })

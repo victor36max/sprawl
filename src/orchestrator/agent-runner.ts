@@ -115,6 +115,7 @@ export class AgentRunner {
   private readonly startingSessions = new Map<string, StartingSessionEntry>()
   private readonly pendingStarts = new Set<string>()
   private readonly trackedSessions = new Set<LiveSessionEntry>()
+  private readonly reconcilingEntries = new Set<LiveSessionEntry>()
   private readonly completedSessionTimers = new Map<
     string,
     { readonly entry: LiveSessionEntry; readonly timer: ReturnType<typeof setTimeout> }
@@ -234,6 +235,10 @@ export class AgentRunner {
     }
     entry.stopRequested = true
     await entry.handle.stop(signal).catch(() => {})
+    // Avoid self-deadlock on re-entrant stopAgent() from this entry's onReconcileStore().
+    if (this.reconcilingEntries.has(entry)) {
+      return
+    }
     await entry.done.catch(() => {})
     this.releaseSessionSlot(entry)
   }
@@ -860,7 +865,7 @@ export class AgentRunner {
           })
 
           // Reconcile any out-of-process sprawl-ctl SQLite writes made during the turn.
-          await this.callbacks.onReconcileStore()
+          await this.reconcileStoreForEntry(entry)
 
           const capHit = await this.callbacks.onCheckRunCaps()
           if (capHit || entry.stopRequested || !this.callbacks.isRunActive()) {
@@ -982,7 +987,7 @@ export class AgentRunner {
     }
 
     // Reconcile any final out-of-process sprawl-ctl writes before handling exit semantics.
-    await this.callbacks.onReconcileStore().catch(() => {})
+    await this.reconcileStoreForEntry(entry).catch(() => {})
 
     if (
       entry.waking ||
@@ -1088,6 +1093,15 @@ export class AgentRunner {
     }
 
     this.callbacks.onAgentSlept(sleepingAgent)
+  }
+
+  private async reconcileStoreForEntry(entry: LiveSessionEntry): Promise<void> {
+    this.reconcilingEntries.add(entry)
+    try {
+      await this.callbacks.onReconcileStore()
+    } finally {
+      this.reconcilingEntries.delete(entry)
+    }
   }
 
   private async handleZeroTokenProviderError(params: {

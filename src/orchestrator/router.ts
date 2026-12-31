@@ -54,6 +54,40 @@ export function countWakeEligibleUnreadMessages(store: SprawlStore, agentId: str
 }
 
 /**
+ * Wakes a sleeping parent once all of its direct children have reached terminal statuses,
+ * enqueuing a synthesis prompt and recording the parent in `notifiedAllChildrenDoneParents`
+ * so the notification is emitted at most once per cohort.
+ */
+export function wakeParentIfAllChildrenTerminal(params: {
+  readonly store: SprawlStore
+  readonly router: MessageRouter
+  readonly parent: AgentRecord
+  readonly notifiedAllChildrenDoneParents?: Set<string>
+  readonly scheduleWake?: (agentId: string, reason: string, priority: number) => void
+}): boolean {
+  const { store, router, parent, notifiedAllChildrenDoneParents, scheduleWake } = params
+  if (parent.status !== 'sleeping' || notifiedAllChildrenDoneParents?.has(parent.id) === true) {
+    return false
+  }
+  const children = store.getAgentChildren(parent.id)
+  if (
+    children.length === 0 ||
+    !children.every((child) => TERMINAL_AGENT_STATUSES.has(child.status))
+  ) {
+    return false
+  }
+  notifiedAllChildrenDoneParents?.add(parent.id)
+  const summary = children.map((child) => `${child.id}:${child.status}`).join(', ')
+  router.enqueueDirectPrompt(
+    parent.id,
+    `All child branches under \`${parent.id}\` have finished (${summary}). Synthesize findings to call \`propose_solution\`, spawn a new cohort if budget permits, or conclude.`,
+    { reason: 'all_children_completed', priority: 12 },
+  )
+  scheduleWake?.(parent.id, 'all_children_completed', 12)
+  return true
+}
+
+/**
  * Coordinates turn-boundary push + MCP pull message delivery and sleeping-agent wakeups.
  *
  * Invariants:

@@ -557,7 +557,7 @@ export class SwarmOrchestrator {
       terminateAndCleanupPrunedAgents: (agentIds, reason) =>
         this.terminateAndCleanupPrunedAgents(agentIds, reason),
       stopCompletedAgents: (agentIds, reason) => this.stopCompletedAgents(agentIds, reason),
-      clearCompletedSelfAgent: (agentId, reason) => this.clearCompletedSelfAgent(agentId, reason),
+      clearCompletedAgentState: (agentId, reason) => this.clearCompletedAgentState(agentId, reason),
       reconcileOutOfProcessEvents: () => this.reconcileOutOfProcessEvents(),
       checkAndHandleRunCaps: () => this.checkAndHandleRunCaps(),
       handleWatchdogStall: (decision) => this.handleWatchdogStall(decision),
@@ -805,7 +805,7 @@ export class SwarmOrchestrator {
       notifiedAllChildrenDoneParents: this.notifiedAllChildrenDoneParents,
       terminatePruned: (agentIds, reason) => this.terminateAndCleanupPrunedAgents(agentIds, reason),
       stopCompleted: (agentIds, reason) => this.stopCompletedAgents(agentIds, reason),
-      onCompletedSelfAgent: (agentId, reason) => this.clearCompletedSelfAgent(agentId, reason),
+      onCompletedSelfAgent: (agentId, reason) => this.clearCompletedAgentState(agentId, reason),
     })
   }
 
@@ -1059,7 +1059,7 @@ export class SwarmOrchestrator {
     })
   }
 
-  private clearCompletedSelfAgent(
+  private clearCompletedAgentState(
     agentId: string,
     reason: string,
     options: { readonly scheduleTeardown?: boolean } = {},
@@ -1075,7 +1075,7 @@ export class SwarmOrchestrator {
 
   private async stopCompletedAgents(agentIds: readonly string[], reason: string): Promise<void> {
     for (const id of agentIds) {
-      this.clearCompletedSelfAgent(id, reason, { scheduleTeardown: false })
+      this.clearCompletedAgentState(id, reason, { scheduleTeardown: false })
     }
     // Intentionally preserve workspaces and #findings for synthesis (unlike prune_branch).
     await Promise.allSettled(agentIds.map((id) => this.runner.stopAgent(id, 'SIGTERM')))

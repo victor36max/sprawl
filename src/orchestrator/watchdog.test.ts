@@ -1492,4 +1492,79 @@ describe('SwarmWatchdog', () => {
     expect(leadDeadlockSweep.stalls.map((s) => s.agent.id)).toEqual([lead.id])
     expect(leadDeadlockSweep.stalls[0]?.reason).toBe('time_budget_exceeded')
   })
+
+  it('treats a running coordinator with an active open proposal as active even before sweep refreshes its wait clock', () => {
+    const store = createTestStore()
+    const { run, channels } = store.createRun({
+      id: 'run-wd-running-open-proposal',
+      prompt: 'Verify running coordinator with open proposal keeps delivered child exempt',
+      mode: 'non-repo',
+      rootPath: '/tmp/wd-running-open-proposal',
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 8,
+      maxConcurrent: 3,
+      config: { leadFraming: true },
+    })
+
+    const lead = store.createAgent({
+      id: 'a0',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Frame problem and synthesize',
+      angle: 'Root lead coordinator',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'running',
+      workspacePath: '/tmp/a0',
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    const child = store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      parentId: lead.id,
+      depth: 1,
+      hypothesis: 'Specialist track 1',
+      angle: 'Empirical',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'sleeping',
+      workspacePath: '/tmp/a1',
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    store.postChannelMessage({
+      runId: run.id,
+      channelId: channels.findings.id,
+      senderAgentId: child.id,
+      senderLabel: 'a1 (pi)',
+      body: 'Delivered specialist finding from a1',
+      markReadForSender: true,
+    })
+
+    // Lead submitted a genuine open proposal awaiting Critic evaluation while still running.
+    store.createProposal({
+      runId: run.id,
+      agentId: lead.id,
+      summary: 'Final lead synthesis awaiting Critic',
+    })
+
+    let now = 5_000
+    const wd = new SwarmWatchdog({
+      store,
+      runId: run.id,
+      startedAtMs: now,
+      nowMs: () => now,
+      config: { defaultIdleMs: 180_000 },
+    })
+    wd.registerAgent(lead.id)
+    wd.registerAgent(child.id)
+
+    // Advance past a0's depth-0 idle budget WITHOUT calling sweep() first so a0's tracker
+    // lastActivityMs is stale while a0's open proposal is still under Critic review.
+    now += 200_000
+    expect(wd.evaluateCleanExit(child.id)).toBeNull()
+    expect(wd.sweep().stalls).toEqual([])
+  })
 })

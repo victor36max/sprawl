@@ -82,7 +82,7 @@ export interface CreateOrchestratorSubsystemsParams {
     reason: string,
   ) => Promise<void>
   readonly stopCompletedAgents: (agentIds: readonly string[], reason: string) => Promise<void>
-  readonly clearCompletedSelfAgent: (agentId: string, reason: string) => void
+  readonly clearCompletedAgentState: (agentId: string, reason: string) => void
   readonly reconcileOutOfProcessEvents: () => Promise<void>
   readonly checkAndHandleRunCaps: () => Promise<boolean>
   readonly handleWatchdogStall: (decision: WatchdogStallDecision) => Promise<void>
@@ -262,7 +262,7 @@ export function createOrchestratorSubsystems(
             payload['callerAgentId'] === event.callerAgentId,
         )
         if (event.callerAgentId === event.targetAgentId) {
-          params.clearCompletedSelfAgent(
+          params.clearCompletedAgentState(
             event.callerAgentId,
             event.summary ?? `Branch ${event.targetAgentId} completed`,
           )

@@ -14,7 +14,7 @@ import {
   LEAD_COORDINATOR_ANGLE,
   LEAD_COORDINATOR_HYPOTHESIS,
 } from '@/orchestrator/prompts'
-import type { MessageRouter } from '@/orchestrator/router'
+import { wakeParentIfAllChildrenTerminal, type MessageRouter } from '@/orchestrator/router'
 import {
   OrchestratorError,
   type OrchestratorEvent,
@@ -647,25 +647,16 @@ export function applyBranchCompletedEffects(params: ApplyBranchCompletedEffectsP
     watchdog.refreshParentWaitClock(parentAgentId)
     if (parentAgentId !== callerAgentId) {
       const parent = store.getAgent(parentAgentId)
-      if (
-        parent !== null &&
-        parent.status === 'sleeping' &&
-        !(notifiedAllChildrenDoneParents?.has(parent.id) ?? false)
-      ) {
-        const children = store.getAgentChildren(parent.id)
-        if (
-          children.length > 0 &&
-          children.every((child) => TERMINAL_AGENT_STATUSES.has(child.status))
-        ) {
-          notifiedAllChildrenDoneParents?.add(parent.id)
-          const childSummary = children.map((c) => `${c.id}:${c.status}`).join(', ')
-          router.enqueueDirectPrompt(
-            parent.id,
-            `All child branches under \`${parent.id}\` have finished (${childSummary}). Synthesize findings to call \`propose_solution\`, spawn a new cohort if budget permits, or conclude.`,
-            { reason: 'all_children_completed', priority: 12 },
-          )
-          scheduleWake?.(parent.id, 'all_children_completed', 12)
-        }
+      if (parent !== null) {
+        wakeParentIfAllChildrenTerminal({
+          store,
+          router,
+          parent,
+          ...(notifiedAllChildrenDoneParents !== undefined
+            ? { notifiedAllChildrenDoneParents }
+            : {}),
+          ...(scheduleWake !== undefined ? { scheduleWake } : {}),
+        })
       }
     }
   }

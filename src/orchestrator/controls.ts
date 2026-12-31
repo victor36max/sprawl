@@ -12,7 +12,7 @@ import {
   isOpenEndedLeadFramingActive,
   LEAD_COORDINATOR_AGENT_ID,
 } from '@/orchestrator/prompts'
-import type { MessageRouter } from '@/orchestrator/router'
+import { wakeParentIfAllChildrenTerminal, type MessageRouter } from '@/orchestrator/router'
 import type { ConcurrencySemaphore } from '@/orchestrator/semaphore'
 import {
   OrchestratorError,
@@ -1016,23 +1016,16 @@ export async function evaluateSwarmQuiescence(params: {
   }
 
   for (const agent of nonTerminal) {
-    if (agent.status !== 'sleeping' || notifiedAllChildrenDoneParents.has(agent.id)) {
-      continue
-    }
-    const children = store.getAgentChildren(agent.id)
     if (
-      children.length > 0 &&
-      children.every((child) => TERMINAL_AGENT_STATUSES.has(child.status))
+      wakeParentIfAllChildrenTerminal({
+        store,
+        router,
+        parent: agent,
+        notifiedAllChildrenDoneParents,
+        scheduleWake,
+      })
     ) {
-      notifiedAllChildrenDoneParents.add(agent.id)
       watchdog.refreshParentWaitClock(agent.id)
-      const summary = children.map((c) => `${c.id}:${c.status}`).join(', ')
-      router.enqueueDirectPrompt(
-        agent.id,
-        `All child branches under \`${agent.id}\` have finished (${summary}). Synthesize findings to call \`propose_solution\`, spawn a new cohort if budget permits, or conclude.`,
-        { reason: 'all_children_completed', priority: 12 },
-      )
-      scheduleWake(agent.id, 'all_children_completed', 12)
       wokeAny = true
     }
   }

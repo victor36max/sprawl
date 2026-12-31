@@ -630,6 +630,9 @@ export class SwarmWatchdog {
     if (tracker?.stallReported === true) {
       return false
     }
+    if (this.hasOpenProposal(run, coordinator.id, excludedProposalIds)) {
+      return true
+    }
     if (coordinator.status === 'running') {
       if (
         tracker !== undefined &&
@@ -640,9 +643,6 @@ export class SwarmWatchdog {
       return true
     }
     if (coordinator.status === 'queued') {
-      return true
-    }
-    if (this.hasOpenProposal(run, coordinator.id, excludedProposalIds)) {
       return true
     }
     if (allowUnreadWake && countWakeEligibleUnreadMessages(this.store, coordinator.id) > 0) {
