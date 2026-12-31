@@ -153,8 +153,11 @@ export type SteerTarget =
   | { readonly scope: 'global' }
   | { readonly scope: 'agent'; readonly agentId: string }
 
+export type SteerDockMode = 'steer' | 'follow-up'
+
 export interface ExposureActions {
   readonly onSteer?: (target: SteerTarget, message: string) => void | Promise<void>
+  readonly onFollowUp?: (message: string) => void | Promise<void>
   readonly onPrune?: (agentId: string, descendantCount: number) => void | Promise<void>
   readonly onExpand?: (agentId: string) => void | Promise<void>
   readonly onAcceptGate?: (proposalId: string, promotionMode: PromotionMode) => void | Promise<void>
@@ -351,6 +354,13 @@ export function canSteerRun(state: ExposureState): boolean {
     return false
   }
   return state.status === 'running' || state.status === 'paused_human' || state.status === 'booting'
+}
+
+export function canFollowUpRun(state: ExposureState): boolean {
+  if (state.readOnly === true) {
+    return false
+  }
+  return isTerminalRunStatus(state.status)
 }
 
 export function canPruneAgent(state: ExposureState, agent: AgentNodeView | undefined): boolean {

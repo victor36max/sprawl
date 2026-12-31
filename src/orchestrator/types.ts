@@ -112,6 +112,7 @@ export type OrchestratorEvent =
       readonly type: 'run_started'
       readonly run: RunRecord
       readonly resumed: boolean
+      readonly followUp?: boolean
     })
   | (OrchestratorEventBase & {
       readonly type: 'agent_spawned'
@@ -284,6 +285,15 @@ export interface OrchestratorSnapshot {
   readonly pendingHumanGate: HumanGateState | null
   readonly bestProposal: ProposalRecord | null
   readonly mcpBaseUrl: string | null
+}
+
+export interface FollowUpOptions {
+  /** Optional explicit agent budget top-up (`--add-agents`). */
+  readonly addAgents?: number
+  /** Override repo promotion strategy for this follow-up turn. */
+  readonly promotionStrategy?: RepoPromotionStrategy
+  /** Override output directory for this follow-up turn. */
+  readonly outputDir?: string
 }
 
 export interface OrchestratorRunResult {

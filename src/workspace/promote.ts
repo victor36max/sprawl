@@ -338,7 +338,11 @@ export async function promoteRepoResult(options: RepoPromoteOptions): Promise<Re
       )
     }
   }
-  if (exportedReportPath !== null && (await pathExists(exportedReportPath))) {
+  if (
+    !options.overwriteExisting &&
+    exportedReportPath !== null &&
+    (await pathExists(exportedReportPath))
+  ) {
     throw new WorkspaceError(
       'FILE_EXISTS',
       `Refusing to overwrite existing report file at ${exportedReportPath}.`,
@@ -576,9 +580,11 @@ export async function promoteNonRepoResult(
     }
   }
 
-  for (const destFile of plannedFiles) {
-    if (await pathExists(destFile)) {
-      collidingPaths.add(destFile)
+  if (!options.overwriteExisting) {
+    for (const destFile of plannedFiles) {
+      if (await pathExists(destFile)) {
+        collidingPaths.add(destFile)
+      }
     }
   }
 
@@ -733,9 +739,11 @@ export async function promoteSharedResult(
       }
     }
 
-    for (const destFile of plannedFiles) {
-      if (await pathExists(destFile)) {
-        collidingPaths.add(destFile)
+    if (!options.overwriteExisting) {
+      for (const destFile of plannedFiles) {
+        if (await pathExists(destFile)) {
+          collidingPaths.add(destFile)
+        }
       }
     }
 

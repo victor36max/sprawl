@@ -13,7 +13,7 @@ import {
   type WorkspaceModeOption,
 } from '@/config'
 
-export const CLI_COMMANDS = ['run', 'resume', 'status', 'inspect', 'ctl'] as const
+export const CLI_COMMANDS = ['run', 'resume', 'follow-up', 'status', 'inspect', 'ctl'] as const
 export type CliCommandName = (typeof CLI_COMMANDS)[number]
 
 export interface ParsedHelpCommand {
@@ -36,6 +36,18 @@ export interface ParsedRunCommand {
 export interface ParsedResumeCommand {
   readonly kind: 'resume'
   readonly runId: string
+  readonly followUp?: string
+  readonly addAgents?: number
+  readonly overrides: CliConfigOverrides
+  readonly json: boolean
+  readonly format?: HeadlessFormat
+}
+
+export interface ParsedFollowUpCommand {
+  readonly kind: 'follow-up'
+  readonly runId: string
+  readonly prompt: string
+  readonly addAgents?: number
   readonly overrides: CliConfigOverrides
   readonly json: boolean
   readonly format?: HeadlessFormat
@@ -65,6 +77,7 @@ export type ParsedCliCommand =
   | ParsedVersionCommand
   | ParsedRunCommand
   | ParsedResumeCommand
+  | ParsedFollowUpCommand
   | ParsedStatusCommand
   | ParsedInspectCommand
   | ParsedCtlCommand
@@ -102,6 +115,7 @@ const RUN_NUMERIC_VALUE_FLAGS = new Set([
   '--branch-factor',
   '--max-depth',
   '--max-agents',
+  '--add-agents',
   '--max-concurrent',
   '--max-time',
   '--max-cost',
@@ -115,6 +129,7 @@ const RUN_STRING_VALUE_FLAGS = new Set([
   '--workspace-mode',
   '--output',
   '--format',
+  '--follow-up',
 ])
 
 const RUN_OPTION_LINES: readonly string[] = [
@@ -138,17 +153,19 @@ const RUN_OPTION_LINES: readonly string[] = [
   '  --json                       Emit structured JSON output',
 ]
 
-function hasPositionalAfter(args: readonly string[], startIndex: number): boolean {
+function countPositionalsAfter(args: readonly string[], startIndex: number): number {
+  let count = 0
   for (let j = startIndex; j < args.length; j += 1) {
     const token = args[j]
     if (token === undefined) {
       continue
     }
     if (token === '--') {
-      return true
+      return Number.POSITIVE_INFINITY
     }
     if (!isOptionLike(token)) {
-      return true
+      count += 1
+      continue
     }
 
     const { flag, inlineValue } = splitOptionToken(token)
@@ -172,10 +189,10 @@ function hasPositionalAfter(args: readonly string[], startIndex: number): boolea
       continue
     }
 
-    return false
+    break
   }
 
-  return false
+  return count
 }
 
 function isCliCommand(value: string): value is CliCommandName {
@@ -320,9 +337,9 @@ function splitPoolTokens(rawToken: string, command: CliCommandName): readonly st
 }
 
 function parseRunOrResume(
-  command: 'run' | 'resume',
+  command: 'run' | 'resume' | 'follow-up',
   args: readonly string[],
-): ParsedHelpCommand | ParsedRunCommand | ParsedResumeCommand {
+): ParsedHelpCommand | ParsedRunCommand | ParsedResumeCommand | ParsedFollowUpCommand {
   const positionals: string[] = []
   let afterDoubleDash = false
 
@@ -330,6 +347,7 @@ function parseRunOrResume(
   let leadFraming: boolean | undefined
   let maxDepth: number | undefined
   let maxAgents: number | undefined
+  let addAgents: number | undefined
   let maxConcurrent: number | undefined
   let maxTimeMs: number | undefined
   let maxCost: number | undefined
@@ -342,8 +360,10 @@ function parseRunOrResume(
   let sandbox: boolean | undefined
   let headless: boolean | undefined
   let output: string | undefined
+  let followUp: string | undefined
   let json = false
   let format: HeadlessFormat | undefined
+  const requiredPositionalCount = command === 'follow-up' ? 2 : 1
 
   for (let i = 0; i < args.length; i += 1) {
     const token = args[i]
@@ -403,6 +423,32 @@ function parseRunOrResume(
       case '--max-agents': {
         const read = readRequiredValue(args, i, flag, inlineValue, command, true)
         maxAgents = parseStrictInteger(read.value, flag, 1, command)
+        i = read.nextIndex
+        break
+      }
+
+      case '--add-agents': {
+        if (command === 'run') {
+          throw new CliParseError(
+            `Unknown option "${flag}" for "sprawl ${command}". Run "sprawl ${command} --help" for usage.`,
+            command,
+          )
+        }
+        const read = readRequiredValue(args, i, flag, inlineValue, command, true)
+        addAgents = parseStrictInteger(read.value, flag, 1, command)
+        i = read.nextIndex
+        break
+      }
+
+      case '--follow-up': {
+        if (command !== 'resume') {
+          throw new CliParseError(
+            `Unknown option "${flag}" for "sprawl ${command}". Run "sprawl ${command} --help" for usage.`,
+            command,
+          )
+        }
+        const read = readRequiredValue(args, i, flag, inlineValue, command)
+        followUp = parseNonEmptyString(read.value, flag, command)
         i = read.nextIndex
         break
       }
@@ -489,9 +535,12 @@ function parseRunOrResume(
             runEnd += 1
           }
 
-          const consumeAllRun =
-            positionals.length > 0 || args[runEnd] === '--' || hasPositionalAfter(args, runEnd)
-          const lastPoolIndex = consumeAllRun ? runEnd - 1 : Math.max(i, runEnd - 2)
+          const remainingNeeded = Math.max(
+            0,
+            requiredPositionalCount - positionals.length - countPositionalsAfter(args, runEnd),
+          )
+          const lastPoolIndex =
+            remainingNeeded === 0 ? runEnd - 1 : Math.max(i, runEnd - 1 - remainingNeeded)
 
           while (i < lastPoolIndex) {
             i += 1
@@ -552,6 +601,73 @@ function parseRunOrResume(
     }
   }
 
+  if (command === 'follow-up') {
+    const rawRunId = positionals[0]
+    if (rawRunId === undefined) {
+      throw new CliParseError(
+        'Missing required <run-id> argument for "sprawl follow-up".',
+        'follow-up',
+      )
+    }
+    const rawPrompt = positionals[1]
+    if (rawPrompt === undefined) {
+      throw new CliParseError(
+        'Missing required <prompt> argument for "sprawl follow-up".',
+        'follow-up',
+      )
+    }
+    if (positionals.length > 2) {
+      throw new CliParseError(
+        `Unexpected extra positional argument "${positionals[2] ?? ''}" for "sprawl follow-up".`,
+        'follow-up',
+      )
+    }
+    const trimmedRunId = rawRunId.trim()
+    if (trimmedRunId.length === 0) {
+      throw new CliParseError('Run ID for "sprawl follow-up" cannot be empty.', 'follow-up')
+    }
+    const trimmedPrompt = rawPrompt.trim()
+    if (trimmedPrompt.length === 0) {
+      throw new CliParseError('Prompt for "sprawl follow-up" cannot be empty.', 'follow-up')
+    }
+
+    const overrides: CliConfigOverrides = {
+      ...(branchFactor !== undefined ? { branchFactor } : {}),
+      ...(leadFraming !== undefined ? { leadFraming } : {}),
+      ...(maxDepth !== undefined ? { maxDepth } : {}),
+      ...(maxAgents !== undefined ? { maxAgents } : {}),
+      ...(maxConcurrent !== undefined ? { maxConcurrent } : {}),
+      ...(maxTimeMs !== undefined ? { maxTimeMs } : {}),
+      ...(maxCost !== undefined ? { maxCost } : {}),
+      ...(verify !== undefined ? { verify } : {}),
+      ...(verifyMode !== undefined ? { verifyMode } : {}),
+      ...(targetScore !== undefined ? { targetScore } : {}),
+      ...(direction !== undefined ? { direction } : {}),
+      ...(workspaceMode !== undefined ? { workspaceMode } : {}),
+      ...(pool !== undefined ? { pool } : {}),
+      ...(sandbox !== undefined ? { sandbox } : {}),
+      ...(headless !== undefined ? { headless } : {}),
+      ...(output !== undefined ? { output } : {}),
+    }
+
+    return {
+      kind: 'follow-up',
+      runId: trimmedRunId,
+      prompt: trimmedPrompt,
+      ...(addAgents !== undefined ? { addAgents } : {}),
+      overrides,
+      json,
+      ...(format !== undefined ? { format } : {}),
+    }
+  }
+
+  if (command === 'resume' && addAgents !== undefined && followUp === undefined) {
+    throw new CliParseError(
+      'Option "--add-agents" requires "--follow-up" on "sprawl resume".',
+      'resume',
+    )
+  }
+
   const requiredLabel = command === 'run' ? '<prompt>' : '<run-id>'
   const firstPositional = positionals[0]
   if (firstPositional === undefined) {
@@ -608,6 +724,8 @@ function parseRunOrResume(
   return {
     kind: 'resume',
     runId: trimmedPositional,
+    ...(followUp !== undefined ? { followUp } : {}),
+    ...(addAgents !== undefined ? { addAgents } : {}),
     overrides,
     json,
     ...(format !== undefined ? { format } : {}),
@@ -783,6 +901,9 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliCommand {
   if (firstArg === 'resume') {
     return parseRunOrResume('resume', rest)
   }
+  if (firstArg === 'follow-up') {
+    return parseRunOrResume('follow-up', rest)
+  }
   if (firstArg === 'status') {
     return parseStatus(rest)
   }
@@ -799,11 +920,23 @@ export function formatCommandHelp(
 ): string {
   const header = `${cliName} ${version} — token-insensitive CLI metaharness for recursive multi-agent swarms`
 
-  if (command === 'run' || command === 'resume') {
+  if (command === 'run' || command === 'resume' || command === 'follow-up') {
     const usageLine =
       command === 'run'
         ? `  ${cliName} run "<problem prompt>" [options]`
-        : `  ${cliName} resume <run-id> [options]`
+        : command === 'resume'
+          ? `  ${cliName} resume <run-id> [options]`
+          : `  ${cliName} follow-up <run-id> "<follow-up prompt>" [options]`
+
+    const extraLines =
+      command === 'resume'
+        ? [
+            '  --follow-up <prompt>         Reopen a completed/cancelled/failed run with a follow-up to a0',
+            '  --add-agents <N>             Add N agents to max-agents cap for follow-up sprawl',
+          ]
+        : command === 'follow-up'
+          ? ['  --add-agents <N>             Add N agents to max-agents cap for follow-up sprawl']
+          : []
 
     return [
       header,
@@ -812,6 +945,7 @@ export function formatCommandHelp(
       usageLine,
       '',
       'Options:',
+      ...extraLines,
       ...RUN_OPTION_LINES,
       '  -h, --help                   Show help for this command',
     ].join('\n')
@@ -862,7 +996,8 @@ export function formatCommandHelp(
     'Usage:',
     `  ${cliName}                                      Open interactive TUI Launcher (TTY)`,
     `  ${cliName} run "<problem prompt>" [options]`,
-    `  ${cliName} resume <run-id> [options]`,
+    `  ${cliName} resume <run-id> [--follow-up "<prompt>"] [options]`,
+    `  ${cliName} follow-up <run-id> "<follow-up prompt>" [--headless] [--add-agents <N>]`,
     `  ${cliName} status [run-id] [--json]`,
     `  ${cliName} inspect <run-id> [--agent <id>] [--channel <name>] [--json]`,
     `  ${cliName} ctl <subcommand> [options]`,

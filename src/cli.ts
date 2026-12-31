@@ -9,12 +9,13 @@ import {
   parseCliArgs,
   type CliCommandName,
   type ParsedCtlCommand,
+  type ParsedFollowUpCommand,
   type ParsedInspectCommand,
   type ParsedResumeCommand,
   type ParsedRunCommand,
   type ParsedStatusCommand,
 } from '@/cli/parser'
-import { executeResumeCommand, executeRunCommand } from '@/cli/runner'
+import { executeFollowUpCommand, executeResumeCommand, executeRunCommand } from '@/cli/runner'
 import { handleInspectCommand, handleStatusCommand } from '@/cli/status-inspect'
 import {
   ConfigError,
@@ -48,6 +49,10 @@ export interface CliCommandHandlers {
     command: ParsedResumeCommand,
     config: ResolvedRunConfig,
   ) => CliResult | Promise<CliResult>
+  readonly followUp?: (
+    command: ParsedFollowUpCommand,
+    config: ResolvedRunConfig,
+  ) => CliResult | Promise<CliResult>
   readonly status?: (command: ParsedStatusCommand) => CliResult | Promise<CliResult>
   readonly inspect?: (command: ParsedInspectCommand) => CliResult | Promise<CliResult>
   readonly ctl?: (command: ParsedCtlCommand) => CliResult | Promise<CliResult>
@@ -62,7 +67,9 @@ export function formatHelp(command?: CliCommandName): string {
   return formatCommandHelp(CLI_NAME, CLI_VERSION, command)
 }
 
-async function dispatchWithRunConfig<TCommand extends ParsedRunCommand | ParsedResumeCommand>(
+async function dispatchWithRunConfig<
+  TCommand extends ParsedRunCommand | ParsedResumeCommand | ParsedFollowUpCommand,
+>(
   command: TCommand,
   options: RunCliOptions,
   handler:
@@ -159,6 +166,15 @@ export async function runCli(
         options,
         options.handlers?.resume,
         (cmd, cfg) => executeResumeCommand(cmd, cfg, options),
+        true,
+      )
+
+    case 'follow-up':
+      return dispatchWithRunConfig(
+        parsed,
+        options,
+        options.handlers?.followUp,
+        (cmd, cfg) => executeFollowUpCommand(cmd, cfg, options),
         true,
       )
 

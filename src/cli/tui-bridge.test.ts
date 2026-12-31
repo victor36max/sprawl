@@ -945,4 +945,138 @@ describe('TuiOrchestratorBridge', () => {
     expect(state.agents[0]?.errorReason).not.toContain('<style>')
     bridge.stop(false)
   })
+
+  it('supports post-completion stay-open mode, dispatches follow-up action, re-enters live mode, and quits cleanly without pausing orchestrator', async () => {
+    const store = createStore()
+    const created = store.createRun({
+      id: 'run-stay-open',
+      prompt: 'Follow-up bridge test',
+      mode: 'non-repo',
+      rootPath: '/tmp/stay-open',
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 6,
+      maxConcurrent: 2,
+    })
+    const a0 = store.createAgent({
+      id: 'a0',
+      runId: 'run-stay-open',
+      depth: 0,
+      hypothesis: 'Lead',
+      angle: 'Coord',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'completed',
+      workspacePath: '/tmp/stay-open/a0',
+      scopedChannelId: created.channels.rootScoped.id,
+    })
+    const proposal = store.createProposal({
+      id: 'prop-stay-1',
+      runId: 'run-stay-open',
+      agentId: 'a0',
+      summary: 'Initial synthesis',
+    })
+    store.setRunWinnerProposal('run-stay-open', proposal.id)
+    store.updateRunStatus('run-stay-open', 'completed')
+
+    const pause = vi.fn(async () => {})
+    const cancel = vi.fn(async () => {})
+    const terminal = new VirtualTerminal({ columns: 120, rows: 30 })
+    const printed: string[] = []
+
+    const bridge = new TuiOrchestratorBridge({
+      store,
+      orchestrator: {
+        onEvent: () => () => {},
+        getRunId: () => 'run-stay-open',
+        getPendingHumanGate: () => null,
+        getSnapshot: () => ({
+          run: store.getRun('run-stay-open')!,
+          agents: store.listAgents('run-stay-open'),
+          activeSlots: 0,
+          maxConcurrent: 2,
+          queuedCount: 0,
+          totalAgents: 1,
+          maxAgents: 6,
+          maxDepthReached: 0,
+          maxDepth: 2,
+          totalTokensIn: 0,
+          totalTokensOut: 0,
+          totalCostUsd: 0,
+          elapsedMs: 4_000,
+          pendingHumanGate: null,
+          bestProposal: proposal,
+          mcpBaseUrl: null,
+        }),
+        steer: vi.fn(async () => {
+          throw new Error('unused')
+        }),
+        pruneBranch: vi.fn(async () => []),
+        expandAgent: vi.fn(async () => ({
+          parent: a0,
+          scopedChannel: created.channels.rootScoped,
+          children: [],
+          remainingAgentBudget: 4,
+        })),
+        acceptHumanGate: vi.fn(async () => {}),
+        steerHumanGate: vi.fn(async () => {}),
+        expandHumanGate: vi.fn(async () => ({
+          parent: a0,
+          scopedChannel: created.channels.rootScoped,
+          children: [],
+          remainingAgentBudget: 4,
+        })),
+        acceptCurrentBest: vi.fn(async () => {}),
+        pause,
+        cancel,
+      },
+      initialRunId: 'run-stay-open',
+      terminal,
+      themeOptions: { color: 'none' },
+      writeOutput: (text) => printed.push(text),
+      tickIntervalMs: 0,
+    })
+
+    bridge.start()
+    const runResult = {
+      run: store.getRun('run-stay-open')!,
+      outcome: 'solved' as const,
+      winnerProposal: proposal,
+      winnerAgent: a0,
+      promotion: null,
+      reportPath: '/tmp/stay-open/SPRAWL_REPORT.md',
+      stopReason: 'Solved wave 1',
+      durationMs: 4_000,
+    }
+
+    bridge.enterPostCompletion(runResult)
+    expect(bridge.isPostCompletionActive()).toBe(true)
+
+    const waitFollowUp = bridge.waitForPostCompletionAction()
+    terminal.sendInput('f')
+    for (const ch of 'expand section 2') {
+      terminal.sendInput(ch)
+    }
+    terminal.sendInput('\r')
+    expect(await waitFollowUp).toEqual({ kind: 'follow-up', message: 'expand section 2' })
+
+    // Re-enter live mode
+    store.updateRunStatus('run-stay-open', 'running')
+    bridge.beginFollowUp()
+    expect(bridge.isPostCompletionActive()).toBe(false)
+    expect(bridge.app.getState().completion).toBeNull()
+
+    // Second completion -> user presses 'q' -> resolves quit without calling pause/cancel
+    store.updateRunStatus('run-stay-open', 'completed')
+    bridge.enterPostCompletion(runResult)
+    const waitQuit = bridge.waitForPostCompletionAction()
+    terminal.sendInput('q')
+    expect(await waitQuit).toEqual({ kind: 'quit', reason: 'user_quit' })
+    expect(pause).not.toHaveBeenCalled()
+    expect(cancel).not.toHaveBeenCalled()
+
+    const banner = bridge.finish(runResult, true)
+    expect(banner).toContain('SPRAWL COMPLETE · run-stay-open')
+    expect(printed.join('')).toContain('SPRAWL COMPLETE · run-stay-open')
+  })
 })

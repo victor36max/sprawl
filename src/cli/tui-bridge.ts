@@ -57,6 +57,10 @@ export function readPersistedOptionalCap(
 const MAX_STREAM_ENTRIES = 500
 const DEFAULT_TICK_INTERVAL_MS = 1_000
 
+export type PostCompletionAction =
+  | { readonly kind: 'follow-up'; readonly message: string }
+  | { readonly kind: 'quit'; readonly reason: 'user_quit' | 'sigint' }
+
 export interface TuiBridgeOptions {
   readonly store: SprawlStore
   readonly orchestrator: Pick<
@@ -161,6 +165,9 @@ export class TuiOrchestratorBridge {
   private guardrailMaxCostOverride: number | null | undefined = undefined
   private streamSeq = 0
   private quitReason: 'user_quit' | 'sigint' | null = null
+  private postCompletionActive = false
+  private pendingPostCompletionAction: PostCompletionAction | null = null
+  private resolvePostCompletion: ((action: PostCompletionAction) => void) | null = null
   private detachOrchestrator: (() => void) | null = null
   private tickTimer: ReturnType<typeof setInterval> | null = null
 
@@ -192,6 +199,12 @@ export class TuiOrchestratorBridge {
           } catch (error) {
             this.reportActionError('steer', error)
           }
+        },
+        onFollowUp: (message) => {
+          if (!this.postCompletionActive) {
+            return
+          }
+          this.dispatchPostCompletionAction({ kind: 'follow-up', message })
         },
         onPrune: async (agentId) => {
           try {
@@ -298,6 +311,11 @@ export class TuiOrchestratorBridge {
           return saved.path
         },
         onPauseOrQuit: async (reason) => {
+          if (this.postCompletionActive) {
+            this.quitReason = reason
+            this.dispatchPostCompletionAction({ kind: 'quit', reason })
+            return
+          }
           this.quitReason = reason
           try {
             if (reason === 'user_quit') {
@@ -324,6 +342,74 @@ export class TuiOrchestratorBridge {
 
   getQuitReason(): 'user_quit' | 'sigint' | null {
     return this.quitReason
+  }
+
+  isPostCompletionActive(): boolean {
+    return this.postCompletionActive
+  }
+
+  private dispatchPostCompletionAction(action: PostCompletionAction): void {
+    if (this.resolvePostCompletion !== null) {
+      const resolve = this.resolvePostCompletion
+      this.resolvePostCompletion = null
+      resolve(action)
+      return
+    }
+    this.pendingPostCompletionAction = action
+  }
+
+  private buildCompletionSummary(result: OrchestratorRunResult): CompletionSummaryView {
+    const promotionTarget = formatPromotionTarget(result.promotion)
+    const outcome: CompletionSummaryView['outcome'] =
+      result.outcome === 'solved' ||
+      result.outcome === 'accepted' ||
+      result.outcome === 'best_of_sprawl'
+        ? 'completed'
+        : result.outcome === 'paused'
+          ? 'paused'
+          : result.outcome === 'cancelled'
+            ? 'cancelled'
+            : 'failed'
+
+    return {
+      outcome,
+      ...(result.winnerAgent !== null ? { winnerAgentId: result.winnerAgent.id } : {}),
+      ...(result.winnerProposal !== null ? { winnerSummary: result.winnerProposal.summary } : {}),
+      ...(promotionTarget !== undefined ? { promotionTarget } : {}),
+      ...(result.reportPath !== null ? { reportPath: result.reportPath } : {}),
+      resumeCommand: `sprawl resume ${result.run.id}`,
+      message: result.stopReason,
+    }
+  }
+
+  enterPostCompletion(result: OrchestratorRunResult): void {
+    this.stalledAgents.clear()
+    this.completion = this.buildCompletionSummary(result)
+    this.postCompletionActive = true
+    this.pendingPostCompletionAction = null
+    this.sync()
+  }
+
+  waitForPostCompletionAction(): Promise<PostCompletionAction> {
+    if (this.pendingPostCompletionAction !== null) {
+      const action = this.pendingPostCompletionAction
+      this.pendingPostCompletionAction = null
+      return Promise.resolve(action)
+    }
+    return new Promise<PostCompletionAction>((resolve) => {
+      this.resolvePostCompletion = resolve
+    })
+  }
+
+  beginFollowUp(): void {
+    this.postCompletionActive = false
+    this.pendingPostCompletionAction = null
+    this.resolvePostCompletion = null
+    this.quitReason = null
+    this.completion = null
+    this.capsReached = false
+    this.stalledAgents.clear()
+    this.sync()
   }
 
   start(): () => void {
@@ -444,28 +530,11 @@ export class TuiOrchestratorBridge {
   }
 
   finish(result: OrchestratorRunResult, printSummary = true): string {
+    this.postCompletionActive = false
+    this.pendingPostCompletionAction = null
+    this.resolvePostCompletion = null
     this.detach()
-    const promotionTarget = formatPromotionTarget(result.promotion)
-    const outcome: CompletionSummaryView['outcome'] =
-      result.outcome === 'solved' ||
-      result.outcome === 'accepted' ||
-      result.outcome === 'best_of_sprawl'
-        ? 'completed'
-        : result.outcome === 'paused'
-          ? 'paused'
-          : result.outcome === 'cancelled'
-            ? 'cancelled'
-            : 'failed'
-
-    this.completion = {
-      outcome,
-      ...(result.winnerAgent !== null ? { winnerAgentId: result.winnerAgent.id } : {}),
-      ...(result.winnerProposal !== null ? { winnerSummary: result.winnerProposal.summary } : {}),
-      ...(promotionTarget !== undefined ? { promotionTarget } : {}),
-      ...(result.reportPath !== null ? { reportPath: result.reportPath } : {}),
-      resumeCommand: `sprawl resume ${result.run.id}`,
-      message: result.stopReason,
-    }
+    this.completion = this.buildCompletionSummary(result)
     this.sync()
     return this.app.stop(printSummary)
   }

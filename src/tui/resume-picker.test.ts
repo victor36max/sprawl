@@ -251,4 +251,59 @@ describe('ResumePickerPane', () => {
     expect(pressRes?.focus).toBeUndefined()
     expect(picker.getSelectedRun()?.id).toBe('run-20261230-done')
   })
+
+  it('opens inline FOLLOW UP → a0 prompt via [f] on completed/failed runs across 60/90/140 cols and NO_COLOR and dispatches onFollowUp', () => {
+    for (const color of ['truecolor', 'none'] as const) {
+      const theme = createExposureTheme({ color })
+      const followUps: Array<{ id: string; prompt: string }> = []
+      const modeChanges: boolean[] = []
+
+      const picker = new ResumePickerPane(SAMPLE_RUNS, theme, {
+        onResume: () => {},
+        onInspect: () => {},
+        onStartNewRun: () => {},
+        onFollowUp: (run, prompt) => followUps.push({ id: run.id, prompt }),
+        onFollowUpModeChanged: (open) => modeChanges.push(open),
+      })
+      picker.focused = true
+
+      // On paused_human run (index 0), 'f' does NOT open follow-up prompt
+      picker.handleInput('f')
+      expect(picker.isFollowUpInputOpen()).toBe(false)
+
+      // Move to completed run (index 1) -> detail shows [f] Follow up, pressing 'f' opens inline input
+      picker.handleInput('j')
+      expect(picker.getSelectedRun()?.id).toBe('run-20261230-done')
+      expect(stripTerminalSequences(picker.render(90).join('\n'))).toContain('Follow up with a0')
+
+      picker.handleInput('f')
+      expect(picker.isFollowUpInputOpen()).toBe(true)
+      for (const width of [60, 90, 140]) {
+        const lines = picker.render(width)
+        const plain = stripTerminalSequences(lines.join('\n'))
+        expect(plain).toContain('FOLLOW UP → a0')
+        for (const line of lines) {
+          expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+          if (color === 'none') {
+            expect(line).not.toContain('\u001b[')
+          }
+        }
+      }
+
+      // Esc cancels cleanly
+      picker.handleInput('\u001b')
+      expect(picker.isFollowUpInputOpen()).toBe(false)
+
+      // Reopen via Kitty 'f', type text including '1', '2', 'q', and press Enter
+      picker.handleInput('\u001b[102u')
+      expect(picker.isFollowUpInputOpen()).toBe(true)
+      for (const ch of 'q1 check failover') {
+        picker.handleInput(ch)
+      }
+      picker.handleInput('\r')
+      expect(picker.isFollowUpInputOpen()).toBe(false)
+      expect(followUps).toEqual([{ id: 'run-20261230-done', prompt: 'q1 check failover' }])
+      expect(modeChanges).toEqual([true, false, true, false])
+    }
+  })
 })

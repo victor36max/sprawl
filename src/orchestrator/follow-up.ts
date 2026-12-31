@@ -1,0 +1,426 @@
+import type { ResolvedRunConfig } from '@/config/loader'
+import type { ProposalEvaluator } from '@/orchestrator/evaluator'
+import { collectChannelMessagesByName } from '@/orchestrator/finalizer'
+import type { ProfileHealthTracker } from '@/orchestrator/profile-health'
+import {
+  formatFollowUpTurnPrompt,
+  LEAD_COORDINATOR_AGENT_ID,
+  LEAD_COORDINATOR_ANGLE,
+  LEAD_COORDINATOR_HYPOTHESIS,
+} from '@/orchestrator/prompts'
+import type { MessageRouter } from '@/orchestrator/router'
+import {
+  OrchestratorError,
+  type FollowUpOptions,
+  type OrchestratorEvent,
+} from '@/orchestrator/types'
+import type { SwarmWatchdog } from '@/orchestrator/watchdog'
+import {
+  DEFAULT_CHANNEL_NAMES,
+  TERMINAL_AGENT_STATUSES,
+  nowIso,
+  type AgentRecord,
+  type Clock,
+  type MessageRecord,
+  type RunRecord,
+  type SprawlStore,
+} from '@/store/index'
+import type { WorkspaceManager } from '@/workspace/manager'
+import { WorkspaceError } from '@/workspace/types'
+
+function isWorkspaceNotFound(error: unknown): boolean {
+  return error instanceof WorkspaceError && error.code === 'WORKSPACE_NOT_FOUND'
+}
+
+export interface InitializedFollowUpRun {
+  readonly run: RunRecord
+  readonly message: string
+  readonly previousStatus: RunRecord['status']
+  readonly previousWinnerProposalId: string | null
+  readonly previousWinnerSummary: string | null
+  readonly budgetExtended: boolean
+  readonly previousMaxAgents: number
+  readonly newMaxAgents: number
+  readonly existingProposalIds: readonly string[]
+  readonly lastProcessedEventId: number
+}
+
+export function initializeFollowUpRunRecord(params: {
+  readonly store: SprawlStore
+  readonly workspaceManager: WorkspaceManager
+  readonly config?: ResolvedRunConfig
+  readonly runId: string | undefined
+  readonly message: string
+  readonly options?: FollowUpOptions
+}): InitializedFollowUpRun {
+  const trimmedMessage = params.message.trim()
+  if (trimmedMessage.length === 0) {
+    throw new OrchestratorError('INVALID_CONFIG', 'Follow-up message must be non-empty')
+  }
+  const addAgents = params.options?.addAgents
+  if (addAgents !== undefined && (!Number.isInteger(addAgents) || addAgents < 1)) {
+    throw new OrchestratorError(
+      'INVALID_CONFIG',
+      `--add-agents must be a positive integer >= 1, received: ${String(addAgents)}`,
+    )
+  }
+
+  const targetRunId = params.runId ?? params.workspaceManager.runId
+  const existing = params.store.getRun(targetRunId)
+  if (existing === null) {
+    throw new OrchestratorError(
+      'RUN_NOT_FOUND',
+      `Cannot follow up on run "${targetRunId}": not found in SQLite store`,
+    )
+  }
+
+  const previousStatus = existing.status
+  const previousWinnerProposalId = existing.winnerProposalId
+  const previousWinnerProposal =
+    previousWinnerProposalId !== null ? params.store.getProposal(previousWinnerProposalId) : null
+  const previousWinnerSummary = previousWinnerProposal?.summary ?? null
+  const existingProposalIds = params.store.listProposals(existing.id).map((p) => p.id)
+
+  const existingLead = params.store.getAgent(LEAD_COORDINATOR_AGENT_ID)
+  const hasExistingLead = existingLead !== null && existingLead.runId === existing.id
+  const currentTotalAgents = params.store.countAgents(existing.id)
+  const effectiveTotalAgents = currentTotalAgents + (hasExistingLead ? 0 : 1)
+
+  const effectiveBranchFactor = params.config?.branchFactor ?? existing.branchFactor
+  const baseMaxAgents =
+    params.config?.maxAgents !== undefined
+      ? Math.max(existing.maxAgents, params.config.maxAgents)
+      : existing.maxAgents
+
+  let newMaxAgents = baseMaxAgents
+  if (addAgents !== undefined) {
+    newMaxAgents = Math.max(baseMaxAgents, effectiveTotalAgents) + addAgents
+  } else if (effectiveTotalAgents >= baseMaxAgents) {
+    newMaxAgents = effectiveTotalAgents + Math.max(1, effectiveBranchFactor)
+  }
+  const budgetExtended = newMaxAgents > existing.maxAgents
+
+  const existingConfig = existing.config
+  const mergedConfigJson =
+    params.config !== undefined
+      ? {
+          ...params.config,
+          maxAgents: newMaxAgents,
+          ...(params.config.maxTimeMs === undefined &&
+          Object.hasOwn(existingConfig, 'maxTimeMs') &&
+          existingConfig['maxTimeMs'] === null
+            ? { maxTimeMs: null }
+            : {}),
+          ...(params.config.maxCost === undefined &&
+          Object.hasOwn(existingConfig, 'maxCost') &&
+          existingConfig['maxCost'] === null
+            ? { maxCost: null }
+            : {}),
+        }
+      : {
+          ...existingConfig,
+          maxAgents: newMaxAgents,
+        }
+
+  params.store.updateRunConfig(existing.id, {
+    ...(params.config !== undefined
+      ? {
+          branchFactor: params.config.branchFactor,
+          maxDepth: params.config.maxDepth,
+          maxConcurrent: params.config.maxConcurrent,
+          verifyCmd: params.config.verify ?? null,
+          verifyMode: params.config.verify !== undefined ? params.config.verifyMode : null,
+          verifyDirection:
+            params.config.verify !== undefined && params.config.verifyMode === 'numeric'
+              ? params.config.direction
+              : null,
+          targetScore:
+            params.config.verify !== undefined && params.config.verifyMode === 'numeric'
+              ? (params.config.targetScore ?? null)
+              : null,
+        }
+      : {}),
+    maxAgents: newMaxAgents,
+    config: mergedConfigJson,
+  })
+
+  params.store.setRunWinnerProposal(existing.id, null)
+  params.store.updateRunStatus(existing.id, 'running')
+
+  // Cancel any leftover non-terminal agents (orphaned critics or interrupted non-a0 workers)
+  // so the follow-up turn starts cleanly with a0 in control.
+  for (const agent of params.store.listAgents(existing.id)) {
+    if (agent.id === LEAD_COORDINATOR_AGENT_ID) {
+      continue
+    }
+    if (!TERMINAL_AGENT_STATUSES.has(agent.status)) {
+      params.store.transitionAgentStatus(agent.id, 'cancelled', { force: true })
+    }
+  }
+
+  const events = params.store.listEvents(existing.id)
+  const lastProcessedEventId = events[events.length - 1]?.id ?? 0
+
+  return {
+    run: params.store.getRun(existing.id) ?? existing,
+    message: trimmedMessage,
+    previousStatus,
+    previousWinnerProposalId,
+    previousWinnerSummary,
+    budgetExtended,
+    previousMaxAgents: existing.maxAgents,
+    newMaxAgents,
+    existingProposalIds,
+    lastProcessedEventId,
+  }
+}
+
+export async function activateFollowUpLeadAndDeliver(params: {
+  readonly store: SprawlStore
+  readonly workspaceManager: WorkspaceManager
+  readonly config: ResolvedRunConfig
+  readonly initialized: InitializedFollowUpRun
+  readonly router: MessageRouter
+  readonly watchdog: SwarmWatchdog
+  readonly evaluator: ProposalEvaluator
+  readonly profileHealth?: ProfileHealthTracker
+  readonly notifiedAllChildrenDoneParents: Set<string>
+  readonly clock?: Clock
+  readonly emit: (event: OrchestratorEvent) => void
+  readonly scheduleFollowUpLaunch: (agentId: string, resumed: boolean) => void
+}): Promise<AgentRecord> {
+  const {
+    store,
+    workspaceManager,
+    config,
+    initialized,
+    router,
+    watchdog,
+    evaluator,
+    profileHealth,
+    notifiedAllChildrenDoneParents,
+    clock,
+    emit,
+    scheduleFollowUpLaunch,
+  } = params
+  const { run } = initialized
+
+  profileHealth?.rehydrateFromStore(store, run.id)
+
+  for (const proposalId of initialized.existingProposalIds) {
+    evaluator.markEvaluated(proposalId)
+  }
+  watchdog.ignoreProposals(initialized.existingProposalIds)
+  watchdog.disableLeadFramingGuardrail(LEAD_COORDINATOR_AGENT_ID)
+
+  const rootChannel = store.getChannelByName(run.id, DEFAULT_CHANNEL_NAMES.rootScoped)
+  const globalChannel = store.getChannelByName(run.id, DEFAULT_CHANNEL_NAMES.global)
+
+  const existingLead = store.getAgent(LEAD_COORDINATOR_AGENT_ID)
+  const isFreshSynthesisLead = existingLead === null || existingLead.runId !== run.id
+
+  let leadAgent: AgentRecord
+  if (!isFreshSynthesisLead) {
+    try {
+      await workspaceManager.reconnectAgentWorkspace(existingLead.id)
+    } catch (error) {
+      if (!isWorkspaceNotFound(error)) {
+        throw error
+      }
+      await workspaceManager.createRootWorkspace(existingLead.id)
+    }
+
+    const previousAgentStatus = existingLead.status
+    const needsRootChannel = existingLead.scopedChannelId === null && rootChannel !== null
+    leadAgent = store.transitionAgentStatus(existingLead.id, 'queued', {
+      force: true,
+      ...(needsRootChannel ? { scopedChannelId: rootChannel.id } : {}),
+    })
+
+    if (previousAgentStatus !== 'queued') {
+      emit({
+        type: 'agent_status_changed',
+        runId: run.id,
+        timestamp: nowIso(clock),
+        agent: leadAgent,
+        previousStatus: previousAgentStatus,
+      })
+    }
+
+    const existingChildren = store.getAgentChildren(leadAgent.id)
+    if (
+      existingChildren.length > 0 &&
+      existingChildren.every((child) => TERMINAL_AGENT_STATUSES.has(child.status))
+    ) {
+      notifiedAllChildrenDoneParents.add(leadAgent.id)
+    }
+  } else {
+    const healthyProfile =
+      config.pool.profiles.find(
+        (candidate) => profileHealth?.isUnhealthy(candidate.name) !== true,
+      ) ?? config.pool.profiles[0]
+    if (healthyProfile === undefined) {
+      throw new OrchestratorError(
+        'INVALID_CONFIG',
+        'Cannot create synthesis coordinator a0 for follow-up: harness pool is empty',
+      )
+    }
+
+    let workspace
+    try {
+      workspace = await workspaceManager.reconnectAgentWorkspace(LEAD_COORDINATOR_AGENT_ID)
+    } catch (error) {
+      if (!isWorkspaceNotFound(error)) {
+        throw error
+      }
+      workspace = await workspaceManager.createRootWorkspace(LEAD_COORDINATOR_AGENT_ID)
+    }
+
+    leadAgent = store.createAgent({
+      id: LEAD_COORDINATOR_AGENT_ID,
+      runId: run.id,
+      parentId: null,
+      depth: 0,
+      role: 'worker',
+      hypothesis: LEAD_COORDINATOR_HYPOTHESIS,
+      angle: LEAD_COORDINATOR_ANGLE,
+      profileName: healthyProfile.name,
+      harness: healthyProfile.harness,
+      model: healthyProfile.model ?? null,
+      status: 'queued',
+      workspacePath: workspace.path,
+      scopedChannelId: rootChannel?.id ?? null,
+    })
+
+    store.appendEvent({
+      runId: run.id,
+      agentId: leadAgent.id,
+      kind: 'agent_spawned',
+      payload: {
+        parentId: null,
+        depth: 0,
+        leadCoordinator: true,
+        followUpSynthesisLead: true,
+        profileName: leadAgent.profileName,
+        harness: leadAgent.harness,
+        hypothesis: leadAgent.hypothesis,
+        angle: leadAgent.angle,
+      },
+    })
+
+    emit({
+      type: 'agent_spawned',
+      runId: run.id,
+      timestamp: nowIso(clock),
+      agent: leadAgent,
+    })
+  }
+
+  const findings = collectChannelMessagesByName(store, run.id, DEFAULT_CHANNEL_NAMES.findings)
+  const deadEnds = collectChannelMessagesByName(store, run.id, DEFAULT_CHANNEL_NAMES.deadEnds)
+
+  // If this is a fresh synthesis a0 on a legacy --no-lead run, advance watermarks past
+  // historical channel messages since we seed #findings, #dead-ends, and winner context directly.
+  if (isFreshSynthesisLead) {
+    store.readMessages({
+      agentId: leadAgent.id,
+      unreadOnly: true,
+      advanceWatermark: true,
+    })
+  }
+
+  const postedMessages: Array<{
+    readonly channelKind: 'global' | 'scoped'
+    readonly channelName: string
+    readonly message: MessageRecord
+  }> = []
+
+  if (globalChannel !== null) {
+    const globalMsg = store.postChannelMessage({
+      runId: run.id,
+      channelId: globalChannel.id,
+      senderAgentId: null,
+      senderLabel: 'human',
+      body: initialized.message,
+      metadata: {
+        kind: 'human_follow_up',
+        targetAgentId: leadAgent.id,
+      },
+    })
+    store.advanceMessageReadWatermark(leadAgent.id, globalChannel.id, globalMsg.id)
+    postedMessages.push({
+      channelKind: 'global',
+      channelName: globalChannel.name,
+      message: globalMsg,
+    })
+  }
+
+  if (rootChannel !== null && rootChannel.id !== globalChannel?.id) {
+    const rootMsg = store.postChannelMessage({
+      runId: run.id,
+      channelId: rootChannel.id,
+      senderAgentId: null,
+      senderLabel: 'human',
+      body: initialized.message,
+      metadata: {
+        kind: 'human_follow_up',
+        targetAgentId: leadAgent.id,
+      },
+    })
+    store.advanceMessageReadWatermark(leadAgent.id, rootChannel.id, rootMsg.id)
+    postedMessages.push({
+      channelKind: 'scoped',
+      channelName: rootChannel.name,
+      message: rootMsg,
+    })
+  }
+
+  for (const posted of postedMessages) {
+    emit({
+      type: 'message_posted',
+      runId: run.id,
+      timestamp: nowIso(clock),
+      message: posted.message,
+      channelKind: posted.channelKind,
+      channelName: posted.channelName,
+    })
+  }
+
+  store.appendEvent({
+    runId: run.id,
+    agentId: leadAgent.id,
+    kind: 'follow_up_started',
+    payload: {
+      message: initialized.message,
+      previousStatus: initialized.previousStatus,
+      previousWinnerProposalId: initialized.previousWinnerProposalId,
+      budgetExtended: initialized.budgetExtended,
+      previousMaxAgents: initialized.previousMaxAgents,
+      newMaxAgents: initialized.newMaxAgents,
+      createdSynthesisLead: isFreshSynthesisLead,
+    },
+  })
+
+  const remainingBudget = Math.max(0, run.maxAgents - store.countAgents(run.id))
+  const followUpPrompt = formatFollowUpTurnPrompt({
+    run,
+    message: initialized.message,
+    maxBranch: run.branchFactor,
+    remainingBudget,
+    previousWinnerSummary: initialized.previousWinnerSummary,
+    findings,
+    deadEnds,
+    isFreshSynthesisLead,
+  })
+
+  watchdog.registerAgent(leadAgent.id)
+  watchdog.recordProgress(leadAgent.id)
+
+  router.enqueueDirectPrompt(leadAgent.id, followUpPrompt, {
+    reason: 'human_follow_up',
+    priority: 25,
+  })
+
+  scheduleFollowUpLaunch(leadAgent.id, !isFreshSynthesisLead)
+  return leadAgent
+}

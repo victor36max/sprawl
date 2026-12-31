@@ -69,6 +69,7 @@ export type LauncherAction =
       readonly criticProfile?: string
     }
   | { readonly kind: 'resume'; readonly runId: string }
+  | { readonly kind: 'follow-up'; readonly runId: string; readonly prompt: string }
   | { readonly kind: 'inspect'; readonly runId: string }
   | { readonly kind: 'quit' }
 
@@ -178,6 +179,10 @@ export function parseOptionalCostInput(
 
 export function isResumableRunStatus(status: RunStatus): boolean {
   return status === 'running' || status === 'paused_human' || status === 'booting'
+}
+
+export function isFollowUpEligibleRunStatus(status: RunStatus): boolean {
+  return status === 'completed' || status === 'cancelled' || status === 'failed'
 }
 
 export function createLauncherDraft(source: LauncherConfigDraft): LauncherDraftConfig {

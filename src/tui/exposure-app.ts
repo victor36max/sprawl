@@ -28,6 +28,7 @@ import {
   buildTreeRows,
   canAcceptBest,
   canExpandAgent,
+  canFollowUpRun,
   canOpenGate,
   canPruneAgent,
   canSteerRun,
@@ -232,6 +233,13 @@ export class ExposureRecordTui {
         }
         this.tui.requestRender()
       },
+      onFollowUpSubmit: (message: string) => {
+        this.pendingGateSteerProposalId = undefined
+        this.divider.invalidate()
+        this.restoreNavFocus()
+        invokeCallback(this.actions.onFollowUp?.(message))
+        this.tui.requestRender()
+      },
       onCancel: () => {
         this.pendingGateSteerProposalId = undefined
         this.divider.invalidate()
@@ -409,7 +417,11 @@ export class ExposureRecordTui {
   }
 
   isSteerOpen(): boolean {
-    return this.steerDock.isOpen()
+    return this.steerDock.isOpen() && this.steerDock.getMode() === 'steer'
+  }
+
+  isFollowUpOpen(): boolean {
+    return this.steerDock.isOpen() && this.steerDock.getMode() === 'follow-up'
   }
 
   isPruneConfirmOpen(): boolean {
@@ -509,7 +521,11 @@ export class ExposureRecordTui {
       this.pendingGateSteerProposalId !== undefined &&
       (!canOpenGate(nextState) ||
         nextState.pendingGate?.proposalId !== this.pendingGateSteerProposalId)
-    if (this.steerDock.isOpen() && (!canSteerRun(nextState) || staleGateSteer)) {
+    const staleSteerDock =
+      this.steerDock.isOpen() &&
+      ((this.steerDock.getMode() === 'steer' && (!canSteerRun(nextState) || staleGateSteer)) ||
+        (this.steerDock.getMode() === 'follow-up' && !canFollowUpRun(nextState)))
+    if (staleSteerDock) {
       this.closeSteerDock()
       this.restoreNavFocus()
     } else if (staleGateSteer) {
@@ -572,6 +588,22 @@ export class ExposureRecordTui {
     this.pruneConfirmBar.close()
     this.pendingGateSteerProposalId = gateProposalId
     this.steerDock.openFor(this.selectedAgentId, scope)
+    this.divider.invalidate()
+    this.tui.setFocus(this.steerDock)
+    if (this.started) {
+      this.tui.requestRender()
+    }
+  }
+
+  openFollowUp(): void {
+    if (!canFollowUpRun(this.state)) {
+      return
+    }
+    this.closeGateOverlay()
+    this.closeSettingsOverlay()
+    this.pruneConfirmBar.close()
+    this.pendingGateSteerProposalId = undefined
+    this.steerDock.openFollowUp()
     this.divider.invalidate()
     this.tui.setFocus(this.steerDock)
     if (this.started) {
@@ -858,7 +890,16 @@ export class ExposureRecordTui {
       case '4':
         this.selectPane('stream')
         return
+      case 'f':
+        if (canFollowUpRun(this.state)) {
+          this.openFollowUp()
+        }
+        return
       case 's': {
+        if (canFollowUpRun(this.state)) {
+          this.openFollowUp()
+          return
+        }
         const gate = canOpenGate(this.state) ? this.state.pendingGate : undefined
         if (gate) {
           this.selectAgent(gate.agentId)

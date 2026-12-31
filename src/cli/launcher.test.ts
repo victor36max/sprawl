@@ -311,6 +311,15 @@ describe('cli/launcher', () => {
           term2.sendInput('\u0012') // Ctrl+R
         })
       },
+      onOrchestratorCreated: (orchestrator) => {
+        orchestrator.onEvent((event) => {
+          if (event.type === 'run_finished') {
+            setTimeout(() => {
+              term2.sendInput('q')
+            }, 15)
+          }
+        })
+      },
     })
 
     expect(launchRes.exitCode).toBe(0)
@@ -350,6 +359,15 @@ describe('cli/launcher', () => {
         queueMicrotask(() => {
           // Select first run (newest = run-paused-resume) and press Enter to resume
           term3.sendInput('\r')
+        })
+      },
+      onOrchestratorCreated: (orchestrator) => {
+        orchestrator.onEvent((event) => {
+          if (event.type === 'run_finished') {
+            setTimeout(() => {
+              term3.sendInput('q')
+            }, 15)
+          }
         })
       },
     })
@@ -555,5 +573,84 @@ describe('cli/launcher', () => {
     expect(reloaded.maxCost).toBeUndefined()
     expect(reloaded.criticProfile).toBeUndefined()
     expect(reloaded.profiles['agy']).toBeUndefined()
+  })
+
+  it('opens inline [f] follow-up on a completed run in Recent Runs and resumes directly with a0', async () => {
+    const root = makeTempDir('sprawl-launcher-followup-')
+    const projectDir = join(root, 'project')
+    const homeDir = join(root, 'home')
+    mkdirSync(projectDir, { recursive: true })
+    mkdirSync(homeDir, { recursive: true })
+
+    const passScript = join(projectDir, 'pass.js')
+    writeFileSync(passScript, 'process.exit(0)\n', 'utf8')
+
+    const runDir = resolveRunDirectory('run-completed-followup', { cwd: projectDir, homeDir })
+    const store = SprawlStore.openForRunDir(runDir)
+    const created = store.createRun({
+      id: 'run-completed-followup',
+      prompt: 'Initial completed task',
+      mode: 'non-repo',
+      workspaceMode: 'sandbox',
+      rootPath: projectDir,
+      branchFactor: 1,
+      maxDepth: 1,
+      maxAgents: 4,
+      maxConcurrent: 2,
+      verifyCmd: `"${process.execPath}" "${passScript}"`,
+      verifyMode: 'pass-fail',
+    })
+    store.createAgent({
+      id: 'a0',
+      runId: created.run.id,
+      depth: 0,
+      hypothesis: 'Lead',
+      angle: 'Coord',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'completed',
+      cliSessionId: 'sess-launcher-a0',
+      workspacePath: join(runDir.runDir, 'sandboxes', 'a0'),
+      scopedChannelId: created.channels.rootScoped.id,
+    })
+    store.updateRunStatus(created.run.id, 'completed')
+    store.close()
+
+    const driver = createCompletingDriver()
+    const drivers = new Map<HarnessKind, CliDriver>([['agy', driver]])
+    const term = new VirtualTerminal({ columns: 140, rows: 34 })
+
+    const result = await executeLauncherCommand({
+      cwd: projectDir,
+      homeDir,
+      terminal: term,
+      initialTab: 'recent-runs',
+      themeOptions: { color: 'none' },
+      detectAvailable: () => ['agy'],
+      drivers,
+      watchdog: { intervalMs: 25 },
+      onLauncherCreated: () => {
+        queueMicrotask(() => {
+          term.sendInput('f')
+          for (const ch of 'add cost sensitivity table') {
+            term.sendInput(ch)
+          }
+          term.sendInput('\r')
+        })
+      },
+      onOrchestratorCreated: (orchestrator) => {
+        orchestrator.onEvent((event) => {
+          if (event.type === 'run_finished') {
+            setTimeout(() => {
+              term.sendInput('q')
+            }, 15)
+          }
+        })
+      },
+    })
+
+    expect(result.exitCode).toBe(0)
+    expect(result.runId).toBe('run-completed-followup')
+    expect(result.orchestratorResult?.outcome).toBe('solved')
   })
 })

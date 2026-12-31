@@ -521,4 +521,62 @@ describe('ExposureLauncherTui', () => {
       expect(plain90).not.toContain('…')
     }
   })
+
+  it('completes Launcher with follow-up action when pressing [f] on a completed run in Recent Runs without q/1/2 intercepting typed text', async () => {
+    const runsWithCompleted: readonly RecentRunItem[] = [
+      ...RECENT_RUNS,
+      {
+        id: 'run-20261230-done',
+        status: 'completed',
+        mode: 'non-repo',
+        workspaceMode: 'sandbox',
+        prompt: 'Synthesize multi-region failover playbook',
+        totalAgents: 6,
+        maxAgents: 20,
+        maxDepthReached: 1,
+        maxDepth: 3,
+        bestScore: null,
+        verifyDirection: null,
+        updatedAt: '2026-12-30T14:00:00.000Z',
+        ageLabel: '1h',
+        reportPath: '/tmp/SPRAWL_REPORT.md',
+      },
+    ]
+    const term = new VirtualTerminal({ columns: 120, rows: 32 })
+    const launcher = new ExposureLauncherTui({
+      draft: makeDraft(),
+      recentRuns: runsWithCompleted,
+      workspaceLabel: 'sprawl',
+      workspaceMode: 'repo',
+      initialTab: 'recent-runs',
+      terminal: term,
+      themeOptions: { color: 'none' },
+      onSaveDefaults: () => '/tmp/.sprawl/config.json',
+    })
+
+    const runPromise = launcher.run()
+    // Move from paused_human (index 0) down to completed (index 1)
+    term.sendInput('j')
+    for (const width of [60, 90, 140]) {
+      const frame = launcher.renderFrame(width, 32)
+      for (const line of frame) {
+        expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+      }
+      expect(stripTerminalSequences(frame[frame.length - 1] ?? '')).toContain('[f] Follow up')
+    }
+    term.sendInput('f')
+    expect(launcher.resumePicker.isFollowUpInputOpen()).toBe(true)
+    // Typing 'q', '1', '2' must enter the follow-up prompt rather than quitting or switching tabs
+    for (const ch of 'q12 deeper audit') {
+      term.sendInput(ch)
+    }
+    term.sendInput('\r')
+
+    const action = await runPromise
+    expect(action).toEqual({
+      kind: 'follow-up',
+      runId: 'run-20261230-done',
+      prompt: 'q12 deeper audit',
+    })
+  })
 })

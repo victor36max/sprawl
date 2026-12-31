@@ -499,6 +499,66 @@ export function formatLeadFramingNudgePrompt(params: {
   ].join('\n')
 }
 
+export function formatFollowUpTurnPrompt(params: {
+  readonly run: RunRecord
+  readonly message: string
+  readonly maxBranch: number
+  readonly remainingBudget: number
+  readonly previousWinnerSummary?: string | null
+  readonly findings?: readonly MessageRecord[]
+  readonly deadEnds?: readonly MessageRecord[]
+  readonly isFreshSynthesisLead: boolean
+}): string {
+  const {
+    run,
+    message,
+    maxBranch,
+    remainingBudget,
+    previousWinnerSummary,
+    findings = [],
+    deadEnds = [],
+    isFreshSynthesisLead,
+  } = params
+  const effectiveMax = Math.max(1, Math.min(maxBranch, Math.max(1, remainingBudget)))
+  const lines: string[] = [
+    `# User Follow-Up Request (Run ${run.id} · Agent ${LEAD_COORDINATOR_AGENT_ID})`,
+    '',
+    '## Follow-Up Prompt',
+    message.trim(),
+  ]
+
+  if (isFreshSynthesisLead) {
+    lines.push(
+      '',
+      '## Original Run Context',
+      run.prompt.trim(),
+      '',
+      'You were activated as root coordinator `a0` on a prior run to handle this follow-up conversation using the accumulated swarm record.',
+    )
+  }
+
+  if (previousWinnerSummary !== undefined && previousWinnerSummary !== null) {
+    const trimmedSummary = previousWinnerSummary.trim()
+    if (trimmedSummary.length > 0) {
+      lines.push('', '## Previous Winning Proposal Summary', trimmedSummary)
+    }
+  }
+
+  if (isFreshSynthesisLead || findings.length > 0 || deadEnds.length > 0) {
+    appendRecentBoardHighlights(lines, findings, deadEnds)
+  }
+
+  lines.push(
+    '',
+    '## How to Handle This Follow-Up',
+    '1. If the accumulated `#findings`, prior solution, and workspace context are sufficient to answer or revise directly, formulate your updated response/changes and submit it via `propose_solution({ summary, artifacts? })`.',
+    `2. If deeper investigation or parallel exploration is warranted, call \`spawn_children\` with **1 to ${String(effectiveMax)}** genuinely distinct, targeted specialist branches (remaining agent budget: ${String(remainingBudget)}), then synthesize their results and call \`propose_solution\`.`,
+    '3. Post any new verified breakthroughs to `#findings` and disproved paths to `#dead-ends` as usual.',
+  )
+
+  return lines.join('\n')
+}
+
 export function buildSynthesizerPrompt(params: {
   readonly run: RunRecord
   readonly parent: AgentRecord

@@ -12,11 +12,13 @@ import {
   type AgentNodeView,
   canAcceptBest,
   canExpandAgent,
+  canFollowUpRun,
   canOpenGate,
   canPruneAgent,
   canSteerRun,
   type ExposureState,
   resolveViewportBreakpoint,
+  type SteerDockMode,
   type SteerTarget,
 } from './types'
 
@@ -24,15 +26,18 @@ const EMPTY_LINES: readonly string[] = Object.freeze([])
 
 export interface SteerDockCallbacks {
   readonly onSubmit: (target: SteerTarget, message: string) => void
+  readonly onFollowUpSubmit?: (message: string) => void
   readonly onCancel: () => void
   readonly onTargetChanged?: (target: SteerTarget) => void
 }
 
 export class SteerDockComponent implements Component, Focusable {
-  private readonly input: Input
+  private readonly steerInput: Input
+  private readonly followUpInput: Input
   private readonly theme: ExposureTheme
   private readonly callbacks: SteerDockCallbacks
   private open = false
+  private mode: SteerDockMode = 'steer'
   private scope: 'global' | 'agent' = 'global'
   private agentId: string | undefined
   private isFocused = false
@@ -43,26 +48,45 @@ export class SteerDockComponent implements Component, Focusable {
   constructor(theme: ExposureTheme, callbacks: SteerDockCallbacks) {
     this.theme = theme
     this.callbacks = callbacks
-    this.input = new Input({
+    this.steerInput = new Input({
       prompt: '▸ ',
       placeholder: 'Enter steering guidance…',
       placeholderStyle: (text: string) => theme.style(text, 'Z7'),
     })
-    this.input.onSubmit = (value: string) => {
-      const trimmed = value.trim()
-      if (trimmed.length === 0) {
+    this.followUpInput = new Input({
+      prompt: '▸ ',
+      placeholder: 'Ask a0 a follow-up question or refinement…',
+      placeholderStyle: (text: string) => theme.style(text, 'Z7'),
+    })
+
+    const wireInput = (input: Input, mode: SteerDockMode): void => {
+      input.onSubmit = (value: string) => {
+        const trimmed = value.trim()
+        if (trimmed.length === 0) {
+          this.close()
+          this.callbacks.onCancel()
+          return
+        }
+        const target = this.getTarget()
+        this.close()
+        if (mode === 'follow-up') {
+          this.callbacks.onFollowUpSubmit?.(trimmed)
+        } else {
+          this.callbacks.onSubmit(target, trimmed)
+        }
+      }
+      input.onEscape = () => {
         this.close()
         this.callbacks.onCancel()
-        return
       }
-      const target = this.getTarget()
-      this.close()
-      this.callbacks.onSubmit(target, trimmed)
     }
-    this.input.onEscape = () => {
-      this.close()
-      this.callbacks.onCancel()
-    }
+
+    wireInput(this.steerInput, 'steer')
+    wireInput(this.followUpInput, 'follow-up')
+  }
+
+  private activeInput(): Input {
+    return this.mode === 'follow-up' ? this.followUpInput : this.steerInput
   }
 
   get focused(): boolean {
@@ -74,12 +98,17 @@ export class SteerDockComponent implements Component, Focusable {
       return
     }
     this.isFocused = value
-    this.input.focused = value
+    this.steerInput.focused = value && this.mode === 'steer'
+    this.followUpInput.focused = value && this.mode === 'follow-up'
     this.invalidate()
   }
 
   isOpen(): boolean {
     return this.open
+  }
+
+  getMode(): SteerDockMode {
+    return this.mode
   }
 
   getTarget(): SteerTarget {
@@ -90,20 +119,40 @@ export class SteerDockComponent implements Component, Focusable {
   }
 
   openFor(agentId: string | undefined, initialScope: 'global' | 'agent' = 'global'): void {
+    this.mode = 'steer'
     this.agentId = agentId
     this.scope = initialScope === 'agent' && agentId ? 'agent' : 'global'
-    this.input.setValue('')
+    this.steerInput.setValue('')
+    this.followUpInput.setValue('')
+    this.steerInput.focused = this.isFocused
+    this.followUpInput.focused = false
+    this.open = true
+    this.invalidate()
+  }
+
+  openFollowUp(): void {
+    this.mode = 'follow-up'
+    this.agentId = 'a0'
+    this.scope = 'agent'
+    this.steerInput.setValue('')
+    this.followUpInput.setValue('')
+    this.steerInput.focused = false
+    this.followUpInput.focused = this.isFocused
     this.open = true
     this.invalidate()
   }
 
   close(): void {
     this.open = false
-    this.input.setValue('')
+    this.steerInput.setValue('')
+    this.followUpInput.setValue('')
     this.invalidate()
   }
 
   toggleTarget(): void {
+    if (this.mode === 'follow-up') {
+      return
+    }
     if (!this.agentId) {
       if (this.scope !== 'global') {
         this.scope = 'global'
@@ -129,14 +178,15 @@ export class SteerDockComponent implements Component, Focusable {
       this.callbacks.onCancel()
       return
     }
-    this.input.handleInput(data)
+    this.activeInput().handleInput(data)
     this.invalidate()
   }
 
   invalidate(): void {
     this.cachedWidth = undefined
     this.cachedLines = undefined
-    this.input.invalidate()
+    this.steerInput.invalidate()
+    this.followUpInput.invalidate()
   }
 
   render(width: number): readonly string[] {
@@ -148,22 +198,30 @@ export class SteerDockComponent implements Component, Focusable {
       return this.cachedLines
     }
     const { theme } = this
+    const isFollowUp = this.mode === 'follow-up'
     const target = this.getTarget()
-    const targetLabel = target.scope === 'global' ? '#global' : target.agentId
+    const targetLabel = isFollowUp ? 'a0' : target.scope === 'global' ? '#global' : target.agentId
+    const promptPrefix = isFollowUp ? 'FOLLOW UP →' : 'STEER →'
 
-    const headerLeft = `${theme.style('▎', 'FILTRATION', undefined, { bold: true })} ${theme.style('STEER →', 'Z8')} ${theme.style(targetLabel, 'FILTRATION', undefined, { bold: true })}`
-    const headerRight =
-      safeWidth >= 70
+    const headerLeft = `${theme.style('▎', 'FILTRATION', undefined, { bold: true })} ${theme.style(promptPrefix, 'Z8')} ${theme.style(targetLabel, 'FILTRATION', undefined, { bold: true })}`
+    const headerRight = isFollowUp
+      ? safeWidth >= 70
+        ? theme.style('[Enter] Send · [Esc] Close ', 'Z8')
+        : safeWidth >= 36
+          ? theme.style('[Enter] [Esc] ', 'Z8')
+          : ''
+      : safeWidth >= 70
         ? theme.style('[Tab] Target · [Enter] Post · [Esc] Close ', 'Z8')
         : safeWidth >= 36
           ? theme.style('[Tab] [Enter] [Esc] ', 'Z8')
           : ''
     const topRow = theme.alignLeftRight(headerLeft, headerRight, safeWidth, 'Z4')
 
+    const input = this.activeInput()
     let middleRow: string
     if (safeWidth >= 3) {
       const inputWidth = safeWidth - 2
-      const inputLines = this.input.render(inputWidth)
+      const inputLines = input.render(inputWidth)
       const rawInputLine = inputLines[0] ?? ''
       middleRow = theme.paintLine(
         `${theme.style('▎', 'FILTRATION', undefined, { bold: true })} ${rawInputLine}`,
@@ -171,7 +229,7 @@ export class SteerDockComponent implements Component, Focusable {
         'Z4',
       )
     } else {
-      const inputLines = this.input.render(safeWidth)
+      const inputLines = input.render(safeWidth)
       const rawInputLine = inputLines[0] ?? ''
       middleRow = theme.paintLine(rawInputLine, safeWidth, 'Z4')
     }
@@ -327,6 +385,42 @@ export class BottomActionRailComponent implements Component {
         left = ` ${theme.style('j/k', 'Z10', undefined, { bold: true })} ${theme.style('Select', 'Z8')}${sep}${theme.style('1-4', 'Z10', undefined, { bold: true })} ${theme.style('Tab', 'Z8')}${sep}${theme.style('^⇧F', 'Z10', undefined, { bold: true })} ${theme.style('Search', 'Z8')}${sep}${theme.style('READ-ONLY INSPECT', 'Z7')}`
         right = `${theme.style('q/Esc', 'Z10', undefined, { bold: true })} ${theme.style('Back to Launcher', 'Z8')} `
       }
+      const line = theme.alignLeftRight(left, right, safeWidth, 'Z2')
+      this.cachedWidth = safeWidth
+      this.cachedLines = [line]
+      return this.cachedLines
+    }
+
+    if (canFollowUpRun(state)) {
+      const followUpVerb = `${theme.hotkey('f', true)} ${theme.style('Follow up a0', 'Z10', undefined, { bold: true })}`
+      const configVerb = `${theme.hotkey('c', true)} ${theme.style('Config', 'Z9')}`
+      const shortQuitRight = `${theme.style('q', 'Z10', undefined, { bold: true })} ${theme.style('Quit', 'Z8')} `
+      const fullQuitRight = `${theme.style('q', 'Z10', undefined, { bold: true })} ${theme.style('Quit (preserve summary)', 'Z8')} `
+
+      if (breakpoint === 'narrow') {
+        const nav = theme.style('0-4', 'Z10', undefined, { bold: true })
+        left = ` ${nav} ${followUpVerb}`
+        right = shortQuitRight
+      } else if (breakpoint === 'medium') {
+        const nav = [
+          `${theme.style('j/k', 'Z10', undefined, { bold: true })} ${theme.style('Sel', 'Z8')}`,
+          `${theme.style('1-4', 'Z10', undefined, { bold: true })} ${theme.style('Tab', 'Z8')}`,
+        ].join(sep)
+        left = ` ${nav}${sep}${followUpVerb}${sep}${configVerb}`
+        right = shortQuitRight
+      } else {
+        const nav = [
+          `${theme.style('j/k', 'Z10', undefined, { bold: true })} ${theme.style('Select', 'Z8')}`,
+          `${theme.style('1-4', 'Z10', undefined, { bold: true })} ${theme.style('Tab', 'Z8')}`,
+          `${theme.style('^⇧F', 'Z10', undefined, { bold: true })} ${theme.style('Search', 'Z8')}`,
+        ].join(sep)
+        left = ` ${nav}${sep}${followUpVerb}${sep}${configVerb}`
+        right =
+          visibleWidth(left) + 1 + visibleWidth(fullQuitRight) <= safeWidth
+            ? fullQuitRight
+            : shortQuitRight
+      }
+
       const line = theme.alignLeftRight(left, right, safeWidth, 'Z2')
       this.cachedWidth = safeWidth
       this.cachedLines = [line]

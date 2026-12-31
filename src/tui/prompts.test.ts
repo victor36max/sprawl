@@ -366,4 +366,73 @@ describe('Docked prompts and Bottom Action Rail', () => {
       }
     }
   })
+
+  it('supports FOLLOW UP → a0 mode in SteerDockComponent and highlights [f] Follow up a0 in post-completion BottomActionRail across 60/90/140 cols and NO_COLOR', () => {
+    for (const color of ['truecolor', 'none'] as const) {
+      const theme = createExposureTheme({ color })
+      const followUps: string[] = []
+      let cancels = 0
+
+      const dock = new SteerDockComponent(theme, {
+        onSubmit: () => {},
+        onFollowUpSubmit: (message) => followUps.push(message),
+        onCancel: () => {
+          cancels += 1
+        },
+      })
+
+      dock.openFollowUp()
+      dock.focused = true
+      expect(dock.isOpen()).toBe(true)
+      expect(dock.getMode()).toBe('follow-up')
+
+      for (const width of [60, 90, 140]) {
+        const lines = dock.render(width)
+        expect(lines).toHaveLength(3)
+        const plain = stripTerminalSequences(lines.join('\n'))
+        expect(plain).toContain('FOLLOW UP → a0')
+        expect(lines[1] ?? '').toContain(CURSOR_MARKER)
+        for (const line of lines) {
+          expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+        }
+      }
+
+      // Tab does not change target away from a0 in follow-up mode
+      dock.handleInput('\t')
+      expect(stripTerminalSequences(dock.render(90)[0] ?? '')).toContain('FOLLOW UP → a0')
+
+      for (const ch of 'compare latency with memory') {
+        dock.handleInput(ch)
+      }
+      dock.handleInput('\r')
+      expect(followUps).toEqual(['compare latency with memory'])
+      expect(dock.isOpen()).toBe(false)
+
+      dock.openFollowUp()
+      dock.handleInput('\u001b')
+      expect(cancels).toBe(1)
+      expect(dock.isOpen()).toBe(false)
+
+      const completedState = makeState({ status: 'completed' })
+      const postRail = new BottomActionRailComponent(
+        completedState,
+        completedState.agents[0],
+        theme,
+      )
+      const filtrationF = theme.hotkey('f', true)
+      for (const width of [60, 90, 140]) {
+        const line = postRail.render(width)[0] ?? ''
+        expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+        const plain = stripTerminalSequences(line)
+        expect(plain).toContain('Follow up a0')
+        expect(plain).toContain('q Quit')
+        if (color === 'none') {
+          expect(plain).toContain('[f] Follow up a0')
+          expect(line).not.toContain('\u001b[')
+        } else {
+          expect(line).toContain(filtrationF)
+        }
+      }
+    }
+  })
 })

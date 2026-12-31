@@ -8,6 +8,7 @@ export {
 export {
   buildConfigFileFromDraft,
   createLauncherDraft,
+  isFollowUpEligibleRunStatus,
   isResumableRunStatus,
   type LauncherAction,
   type LauncherDraftConfig,
@@ -99,6 +100,7 @@ export {
   buildTreeRows,
   canAcceptBest,
   canExpandAgent,
+  canFollowUpRun,
   canOpenGate,
   canPruneAgent,
   canSteerRun,
@@ -122,6 +124,7 @@ export {
   type RunMode,
   type RunStatus,
   type ScorePointView,
+  type SteerDockMode,
   type SteerTarget,
   type StreamEntryView,
   type UrgencyBannerView,

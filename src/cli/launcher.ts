@@ -2,6 +2,7 @@ import { existsSync } from 'node:fs'
 import { basename, resolve } from 'node:path'
 import { ProcessTerminal } from '@earendil-works/pi-tui'
 import {
+  executeFollowUpCommand,
   executeResumeCommand,
   executeRunCommand,
   type ExecuteCliRunOptions,
@@ -329,7 +330,7 @@ export async function executeLauncherCommand(
       )
     }
 
-    // action.kind === 'resume'
+    // action.kind === 'resume' | 'follow-up'
     let resolved: ResolvedRunConfig
     try {
       resolved = loadRunConfig({
@@ -350,6 +351,25 @@ export async function executeLauncherCommand(
         }
       }
       throw error
+    }
+
+    if (action.kind === 'follow-up') {
+      return executeFollowUpCommand(
+        {
+          kind: 'follow-up',
+          runId: action.runId,
+          prompt: action.prompt,
+          overrides: { headless: false },
+          json: false,
+        },
+        resolved,
+        {
+          ...options,
+          cwd,
+          terminal,
+          isInteractiveTty: true,
+        },
+      )
     }
 
     return executeResumeCommand(

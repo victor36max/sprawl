@@ -20,6 +20,7 @@ import {
 } from '@/orchestrator/types'
 import {
   DEFAULT_CHANNEL_NAMES,
+  LEAD_COORDINATOR_AGENT_ID,
   nowIso,
   type AgentRecord,
   type Clock,
@@ -213,6 +214,7 @@ export async function finalizeRunResult(params: {
   readonly durationMs: number
   readonly promotionStrategy: RepoPromotionStrategy
   readonly outputDir?: string
+  readonly overwritePromotion?: boolean
 }): Promise<{ readonly promotion: PromoteResult | null; readonly reportPath: string }> {
   const reportInput = buildSprawlReportInput({
     store: params.store,
@@ -232,6 +234,7 @@ export async function finalizeRunResult(params: {
       winnerWorkspacePath: params.winnerAgent.workspacePath,
       reportInput,
       ...(params.outputDir !== undefined ? { outputDir: params.outputDir } : {}),
+      ...(params.overwritePromotion === true ? { overwriteExisting: true } : {}),
     }
 
     const promotion =
@@ -240,6 +243,7 @@ export async function finalizeRunResult(params: {
             ...baseOptions,
             detection,
             strategy: params.promotionStrategy,
+            ...(params.overwritePromotion === true ? { forceBranch: true } : {}),
           })
         : detection.workspaceMode === 'shared'
           ? await promoteResult({
@@ -509,6 +513,7 @@ export async function completeRunFinalization(params: {
   readonly winningProposalId: string | null
   readonly promotionStrategy: RepoPromotionStrategy
   readonly outputDir?: string
+  readonly overwritePromotion?: boolean
   readonly startedAtMs: number
   readonly nowMs: () => number
   readonly clock?: Clock
@@ -546,13 +551,22 @@ export async function completeRunFinalization(params: {
       durationMs,
       promotionStrategy: params.promotionStrategy,
       ...(params.outputDir !== undefined ? { outputDir: params.outputDir } : {}),
+      ...(params.overwritePromotion === true ? { overwritePromotion: true } : {}),
     })
     promotion = finalized.promotion
     reportPath = finalized.reportPath
 
+    const preserveIds = new Set<string>()
+    if (winnerAgent !== null) {
+      preserveIds.add(winnerAgent.id)
+    }
+    if (outcome !== 'cancelled' && store.getAgent(LEAD_COORDINATOR_AGENT_ID) !== null) {
+      preserveIds.add(LEAD_COORDINATOR_AGENT_ID)
+    }
+
     await workspaceManager
       .cleanupRunWorkspaces({
-        ...(winnerAgent !== null ? { preserveAgentIds: [winnerAgent.id] } : {}),
+        ...(preserveIds.size > 0 ? { preserveAgentIds: preserveIds } : {}),
         removeInternalRefs: true,
       })
       .catch(() => {})

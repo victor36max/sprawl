@@ -1286,4 +1286,99 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
     expect(gateSteered).toEqual([{ id: 'p5', feedback: 'steer p5' }])
     app.stop(false)
   })
+
+  it('stays open on completion with RESULT sheet and [f]/[s] follow-up dock, re-enters running mode cleanly, and exits via q with preserveScreen across 60/90/140 cols and NO_COLOR', () => {
+    for (const color of ['truecolor', 'none'] as const) {
+      for (const width of [60, 90, 140]) {
+        const terminal = new VirtualTerminal({ columns: width, rows: 28 })
+        const followUps: string[] = []
+        const quitReasons: string[] = []
+        const printed: string[] = []
+
+        const completedState = createRunningState({
+          status: 'completed',
+          activeSlots: 0,
+          pendingGate: null,
+          urgency: null,
+          completion: {
+            outcome: 'completed',
+            winnerAgentId: 'a0',
+            winnerSummary: 'Delivered final architecture memo',
+            promotionTarget: 'export /tmp/out',
+            reportPath: '/tmp/out/SPRAWL_REPORT.md',
+            resumeCommand: 'sprawl resume 8f3a',
+            message: 'Accepted by user',
+          },
+        })
+
+        const app = new ExposureRecordTui({
+          state: completedState,
+          terminal,
+          themeOptions: { color },
+          initialTab: 'findings',
+          initialNarrowPane: 'findings',
+          writeOutput: (text) => printed.push(text),
+          actions: {
+            onFollowUp: (message) => {
+              followUps.push(message)
+            },
+            onPauseOrQuit: (reason) => {
+              quitReasons.push(reason)
+            },
+          },
+        })
+
+        app.start()
+        const screen = app.tui.getScreenLines()
+        for (const line of screen) {
+          expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+          if (color === 'none') {
+            expect(line).not.toContain('\u001b[38;')
+            expect(line).not.toContain('\u001b[48;')
+          }
+        }
+        const plain = screen.map(stripTerminalSequences).join('\n')
+        expect(plain).toContain('RESULT · COMPLETE')
+        expect(plain).toContain('Delivered final architecture memo')
+        expect(plain).toContain('Follow up a0')
+        expect(plain).toContain('q Quit')
+
+        // Press 'f' to open docked inline FOLLOW UP → a0 input
+        terminal.clearWrites()
+        terminal.sendInput('f')
+        expect(app.isFollowUpOpen()).toBe(true)
+        expect(app.isSteerOpen()).toBe(false)
+        app.tui.renderNow()
+        const withDock = app.tui.getScreenLines()
+        for (const line of withDock) {
+          expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+        }
+        expect(withDock.map(stripTerminalSequences).join('\n')).toContain('FOLLOW UP → a0')
+        expect(terminal.getCombinedOutput()).not.toContain('\u001b[2J')
+
+        // Submit follow-up and transition back to running mode
+        for (const ch of 'dig deeper into failover') {
+          terminal.sendInput(ch)
+        }
+        terminal.sendInput('\r')
+        expect(followUps).toEqual(['dig deeper into failover'])
+        expect(app.isFollowUpOpen()).toBe(false)
+
+        app.updateState(createRunningState({ status: 'running', completion: null }))
+        app.tui.renderNow()
+        expect(app.tui.getScreenLines().map(stripTerminalSequences).join('\n')).toContain('q Pause')
+
+        // Complete again, test 's' alias also opens follow-up dock, then Esc -> 'q' exits preserving summary
+        app.updateState(completedState)
+        terminal.sendInput('s')
+        expect(app.isFollowUpOpen()).toBe(true)
+        terminal.sendInput('\u001b')
+        expect(app.isFollowUpOpen()).toBe(false)
+
+        terminal.sendInput('q')
+        expect(quitReasons).toEqual(['user_quit'])
+        expect(printed.join('')).toContain('SPRAWL COMPLETE · 8f3a')
+      }
+    }
+  })
 })
