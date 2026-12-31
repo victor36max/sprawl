@@ -78,6 +78,19 @@ export {
 } from '@/adapters/codex'
 
 export {
+  buildOpenCodeArgs,
+  buildOpenCodeConfig,
+  createOpenCodeDriver,
+  formatOpenCodeModelArg,
+  OPENCODE_CONFIG_SCHEMA_URL,
+  OpenCodeDriver,
+  prepareOpenCodeEphemeralConfig,
+  type OpenCodeDriverOptions,
+  type OpenCodeEphemeralPaths,
+  type OpenCodePermissionRule,
+} from '@/adapters/opencode'
+
+export {
   buildShellEnv,
   createShellDriver,
   expandShellArgs,
@@ -121,6 +134,7 @@ export {
   isValidThinkingLevelForHarness,
   listAvailableModels,
   parseAgyModelsOutput,
+  parseOpenCodeModelsOutput,
   parsePiListModelsOutput,
   THINKING_LEVELS_BY_HARNESS,
   type DiscoveredModel,

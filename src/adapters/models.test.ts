@@ -13,6 +13,7 @@ import {
   isValidThinkingLevelForHarness,
   listAvailableModels,
   parseAgyModelsOutput,
+  parseOpenCodeModelsOutput,
   parsePiListModelsOutput,
 } from '@/adapters/models'
 
@@ -97,6 +98,39 @@ describe('adapters/models', () => {
     ])
   })
 
+  it('parses opencode models output into provider/model IDs, preserves nested slashes, strips ANSI/CR, and ignores invalid lines', () => {
+    const raw = [
+      '\r⠋ Loading models...\r\u001b[36manthropic/claude-sonnet-5-5\u001b[0m',
+      'openai/gpt-6.1-sol',
+      'openrouter/anthropic/claude-3.5-sonnet',
+      'openai/gpt-6.1-sol',
+      'openai/gpt-6.1-sol#high',
+      'missing-slash',
+      '/leading-slash',
+      'trailing-slash/',
+      'Error: failed to connect',
+      '',
+    ].join('\n')
+
+    expect(parseOpenCodeModelsOutput(raw)).toEqual([
+      {
+        id: 'anthropic/claude-sonnet-5-5',
+        label: 'anthropic/claude-sonnet-5-5',
+        provider: 'anthropic',
+      },
+      {
+        id: 'openai/gpt-6.1-sol',
+        label: 'openai/gpt-6.1-sol',
+        provider: 'openai',
+      },
+      {
+        id: 'openrouter/anthropic/claude-3.5-sonnet',
+        label: 'openrouter/anthropic/claude-3.5-sonnet',
+        provider: 'openrouter',
+      },
+    ])
+  })
+
   it('exports harness-specific thinking levels and maps unified thinking/effort cleanly', () => {
     expect(getThinkingLevelsForHarness('agy')).toEqual([
       'default',
@@ -131,6 +165,16 @@ describe('adapters/models', () => {
       'high',
       'xhigh',
     ])
+    expect(getThinkingLevelsForHarness('opencode')).toEqual([
+      'default',
+      'none',
+      'minimal',
+      'low',
+      'medium',
+      'high',
+      'xhigh',
+      'max',
+    ])
     expect(getThinkingLevelsForHarness('shell')).toEqual([
       'default',
       'low',
@@ -143,6 +187,7 @@ describe('adapters/models', () => {
     expect(getNativeThinkingField('agy')).toBe('effort')
     expect(getNativeThinkingField('claude')).toBe('effort')
     expect(getNativeThinkingField('codex')).toBe('effort')
+    expect(getNativeThinkingField('opencode')).toBe('effort')
     expect(getNativeThinkingField('shell')).toBe('effort')
 
     expect(isValidThinkingLevelForHarness('agy', 'xhigh')).toBe(true)
@@ -150,6 +195,9 @@ describe('adapters/models', () => {
     expect(isValidThinkingLevelForHarness('pi', 'minimal')).toBe(true)
     expect(isValidThinkingLevelForHarness('claude', 'xhigh')).toBe(false)
     expect(isValidThinkingLevelForHarness('codex', 'max')).toBe(false)
+    expect(isValidThinkingLevelForHarness('opencode', 'minimal')).toBe(true)
+    expect(isValidThinkingLevelForHarness('opencode', 'xhigh')).toBe(true)
+    expect(isValidThinkingLevelForHarness('opencode', 'off')).toBe(false)
     expect(isValidThinkingLevelForHarness('shell', 'custom-budget-42')).toBe(true)
     expect(isValidThinkingLevelForHarness('shell', '   ')).toBe(false)
 
@@ -231,6 +279,59 @@ describe('adapters/models', () => {
         maxOutput: '128K',
         supportsThinking: true,
       },
+    ])
+
+    const opencodeV2Stub = createExecutableStub(
+      tempDir,
+      'fake-opencode-v2',
+      [
+        '#!/bin/sh',
+        'if [ "$1" = "models" ] && [ "$2" = "--standalone" ]; then',
+        '  printf "anthropic/claude-sonnet-5-5\\n"',
+        '  printf "openai/gpt-6.1-sol\\n"',
+        '  exit 0',
+        'fi',
+        'exit 1',
+        '',
+      ].join('\n'),
+    )
+    const opencodeV2Models = await listAvailableModels('opencode', {
+      command: opencodeV2Stub,
+      timeoutMs: 8_000,
+    })
+    expect(opencodeV2Models).toEqual([
+      {
+        id: 'anthropic/claude-sonnet-5-5',
+        label: 'anthropic/claude-sonnet-5-5',
+        provider: 'anthropic',
+      },
+      {
+        id: 'openai/gpt-6.1-sol',
+        label: 'openai/gpt-6.1-sol',
+        provider: 'openai',
+      },
+    ])
+
+    // Falls back to bare `opencode models` when `--standalone` is rejected (v1 compatibility)
+    const opencodeV1Stub = createExecutableStub(
+      tempDir,
+      'fake-opencode-v1',
+      [
+        '#!/bin/sh',
+        'if [ "$1" = "models" ] && [ "$#" -eq 1 ]; then',
+        '  printf "google/gemini-3-pro\\n"',
+        '  exit 0',
+        'fi',
+        'exit 1',
+        '',
+      ].join('\n'),
+    )
+    const opencodeV1Models = await listAvailableModels('opencode', {
+      command: opencodeV1Stub,
+      timeoutMs: 8_000,
+    })
+    expect(opencodeV1Models).toEqual([
+      { id: 'google/gemini-3-pro', label: 'google/gemini-3-pro', provider: 'google' },
     ])
   }, 15_000)
 

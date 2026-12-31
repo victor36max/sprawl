@@ -7,6 +7,7 @@ import type {
   HarnessKind,
   HarnessProfile,
 } from '@/adapters/driver'
+import { createOpenCodeDriver, type OpenCodeDriverOptions } from '@/adapters/opencode'
 import { createPiDriver, type PiDriverOptions } from '@/adapters/pi'
 import { createShellDriver, type ShellDriverOptions } from '@/adapters/shell'
 
@@ -15,6 +16,7 @@ export const ALL_HARNESS_KINDS: readonly HarnessKind[] = [
   'pi',
   'claude',
   'codex',
+  'opencode',
   'shell',
 ] as const
 
@@ -23,6 +25,7 @@ export const AUTO_DETECT_HARNESS_KINDS: readonly HarnessKind[] = [
   'pi',
   'claude',
   'codex',
+  'opencode',
 ] as const
 
 export interface DefaultDriversOptions {
@@ -30,6 +33,7 @@ export interface DefaultDriversOptions {
   readonly pi?: PiDriverOptions
   readonly claude?: ClaudeDriverOptions
   readonly codex?: CodexDriverOptions
+  readonly opencode?: OpenCodeDriverOptions
   readonly shell?: ShellDriverOptions
   readonly env?: Record<string, string>
   readonly probeTimeoutMs?: number
@@ -86,6 +90,7 @@ export function createDefaultDrivers(
   drivers.set('pi', createPiDriver(mergeProbeOptions(options.pi, options)))
   drivers.set('claude', createClaudeDriver(mergeProbeOptions(options.claude, options)))
   drivers.set('codex', createCodexDriver(mergeProbeOptions(options.codex, options)))
+  drivers.set('opencode', createOpenCodeDriver(mergeProbeOptions(options.opencode, options)))
   drivers.set(
     'shell',
     createShellDriver({

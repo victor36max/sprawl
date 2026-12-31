@@ -347,6 +347,34 @@ describe('config loading and precedence', () => {
         { name: 'agy', harness: 'agy', model: 'claude-opus-5-5-high', effort: 'high' },
         { name: 'pi', harness: 'pi', thinking: 'xhigh' },
       ])
+
+      const resolvedOpenCode = loadRunConfig({
+        cwd: projectDir,
+        homeDir,
+        detectAvailable: () => ['opencode'],
+        cli: {
+          modelOverrides: { opencode: 'anthropic/claude-sonnet-5-5' },
+          thinkingOverrides: { opencode: 'xhigh' },
+        },
+      })
+      expect(resolvedOpenCode.pool.source).toBe('auto-detect')
+      expect(resolvedOpenCode.pool.profiles).toEqual([
+        {
+          name: 'opencode',
+          harness: 'opencode',
+          model: 'anthropic/claude-sonnet-5-5',
+          effort: 'xhigh',
+        },
+      ])
+
+      expect(() =>
+        loadRunConfig({
+          cwd: projectDir,
+          homeDir,
+          detectAvailable: () => ['opencode'],
+          cli: { thinkingOverrides: { opencode: 'off' } },
+        }),
+      ).toThrow(/Invalid thinking\/effort level "off" for profile "opencode"/)
     } finally {
       rmSync(tempRoot, { recursive: true, force: true })
     }
