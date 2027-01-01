@@ -1,0 +1,157 @@
+import { describe, expect, it } from 'vitest'
+import {
+  extractFalsificationVerdict,
+  formatFalsificationVerdictTag,
+  normalizeFalsifierFindingsMessage,
+} from '@/store/falsifier'
+
+describe('store/falsifier', () => {
+  describe('extractFalsificationVerdict', () => {
+    it('extracts explicit bracketed tags, labeled verdict lines, and leading verdicts', () => {
+      expect(extractFalsificationVerdict('[Falsification Verdict: FALSIFIED] Repro failed')).toBe(
+        'FALSIFIED',
+      )
+      expect(
+        extractFalsificationVerdict('[falsification verdict: survived] All checks passed'),
+      ).toBe('SURVIVED')
+      expect(extractFalsificationVerdict('**Verdict:** FALSIFIED\nSee repro.test.ts:14')).toBe(
+        'FALSIFIED',
+      )
+      expect(extractFalsificationVerdict('- Falsification Verdict: SURVIVED')).toBe('SURVIVED')
+      expect(extractFalsificationVerdict('FALSIFIED: null pointer at src/foo.ts:42')).toBe(
+        'FALSIFIED',
+      )
+      expect(extractFalsificationVerdict('SURVIVED — 200 boundary probes passed.')).toBe('SURVIVED')
+    })
+
+    it('detects affirmative counterevidence and negated SURVIVED as FALSIFIED', () => {
+      expect(
+        extractFalsificationVerdict('Found a counterexample via failing repro on empty payload.'),
+      ).toBe('FALSIFIED')
+      expect(extractFalsificationVerdict('repro.test.ts failed on candidate.ts:1.')).toBe(
+        'FALSIFIED',
+      )
+      expect(
+        extractFalsificationVerdict('The candidate patch did not survive boundary testing.'),
+      ).toBe('FALSIFIED')
+      expect(
+        extractFalsificationVerdict('Claim was refuted by primary source docs/spec.md:88.'),
+      ).toBe('FALSIFIED')
+    })
+
+    it('never inverts negated pass reports into FALSIFIED', () => {
+      expect(extractFalsificationVerdict('Could not be falsified; all 42 tests passed.')).toBe(
+        'SURVIVED',
+      )
+      expect(extractFalsificationVerdict('No counterexample / no failing test found.')).toBe(
+        'SURVIVED',
+      )
+      expect(
+        extractFalsificationVerdict(
+          'No counterexample or failing repro found after running 50 boundary checks.',
+        ),
+      ).toBe('SURVIVED')
+      expect(
+        extractFalsificationVerdict('Ran bun test and boundary script; all 12 edge cases passed.'),
+      ).toBe('SURVIVED')
+      expect(
+        extractFalsificationVerdict('Executed 30 fuzz probes; claim was not refuted or disproved.'),
+      ).toBe('SURVIVED')
+      expect(
+        extractFalsificationVerdict('Cannot reproduce the bug; 0 tests failed across 100 runs.'),
+      ).toBe('SURVIVED')
+    })
+
+    it('returns undefined for inconclusive or ungrounded summaries instead of fabricating SURVIVED', () => {
+      expect(extractFalsificationVerdict('Timed out before running checks.')).toBeUndefined()
+      expect(
+        extractFalsificationVerdict('Unable to reproduce; timed out before running tests.'),
+      ).toBeUndefined()
+      expect(
+        extractFalsificationVerdict('Cannot reproduce failure; missing database fixture.'),
+      ).toBeUndefined()
+      expect(
+        extractFalsificationVerdict('Looks good to me based on reading the diff.'),
+      ).toBeUndefined()
+      expect(extractFalsificationVerdict('Not falsified.')).toBeUndefined()
+      expect(extractFalsificationVerdict('Still investigating auth token expiry.')).toBeUndefined()
+    })
+
+    it('resolves order when both standalone words appear affirmatively', () => {
+      expect(
+        extractFalsificationVerdict('First attempt SURVIVED, second fuzz run FALSIFIED.'),
+      ).toBe('SURVIVED')
+      expect(
+        extractFalsificationVerdict(
+          'Candidate FALSIFIED on empty input though happy-path SURVIVED.',
+        ),
+      ).toBe('FALSIFIED')
+    })
+  })
+
+  describe('normalizeFalsifierFindingsMessage', () => {
+    it('prepends [Falsification Verdict: ...] and attaches metadata when absent', () => {
+      const normalized = normalizeFalsifierFindingsMessage({
+        body: 'Verdict: FALSIFIED — repro.test.ts failed on src/auth.ts:88.',
+        metadata: { wakeTargets: ['a0'] },
+      })
+
+      expect(normalized.verdict).toBe('FALSIFIED')
+      expect(normalized.body).toBe(
+        '[Falsification Verdict: FALSIFIED] Verdict: FALSIFIED — repro.test.ts failed on src/auth.ts:88.',
+      )
+      expect(normalized.metadata).toEqual({
+        wakeTargets: ['a0'],
+        specialization: 'falsifier',
+        falsificationVerdict: 'FALSIFIED',
+      })
+    })
+
+    it('uses a newline separator for multi-line bodies without an explicit tag', () => {
+      const normalized = normalizeFalsifierFindingsMessage({
+        body: 'Ran 42 adversarial tests; all 42 tests passed.\nSee logs/check.txt.',
+        metadata: null,
+      })
+
+      expect(normalized.verdict).toBe('SURVIVED')
+      expect(normalized.body).toBe(
+        `${formatFalsificationVerdictTag('SURVIVED')}\nRan 42 adversarial tests; all 42 tests passed.\nSee logs/check.txt.`,
+      )
+      expect(normalized.metadata).toEqual({
+        specialization: 'falsifier',
+        falsificationVerdict: 'SURVIVED',
+      })
+    })
+
+    it('preserves and canonicalizes an existing explicit tag without duplicating it', () => {
+      const normalized = normalizeFalsifierFindingsMessage({
+        body: '[falsification verdict: survived] Executed 200 probes; 0 failures.',
+        metadata: null,
+      })
+
+      expect(normalized.verdict).toBe('SURVIVED')
+      expect(normalized.body).toBe(
+        '[Falsification Verdict: SURVIVED] Executed 200 probes; 0 failures.',
+      )
+      expect(normalized.metadata).toEqual({
+        specialization: 'falsifier',
+        falsificationVerdict: 'SURVIVED',
+      })
+    })
+
+    it('attaches specialization without fabricating SURVIVED on inconclusive reports', () => {
+      const normalized = normalizeFalsifierFindingsMessage({
+        body: 'Timed out before running checks.',
+        metadata: { source: 'mcp' },
+      })
+
+      expect(normalized.verdict).toBeUndefined()
+      expect(normalized.body).toBe('Timed out before running checks.')
+      expect(normalized.metadata).toEqual({
+        source: 'mcp',
+        specialization: 'falsifier',
+      })
+      expect('falsificationVerdict' in normalized.metadata).toBe(false)
+    })
+  })
+})

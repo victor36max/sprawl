@@ -1,5 +1,8 @@
 import type { ConfigScope, ThemeMode } from '@/config/index'
+import type { AgentSpecialization } from '@/store/types'
 import type { LiveGuardrailUpdate, LiveSettingsState } from './settings-overlay'
+
+export type { AgentSpecialization }
 
 export type RunMode = 'repo' | 'non-repo'
 
@@ -19,8 +22,6 @@ export type AgentStatus =
   | 'completed'
   | 'failed'
   | 'cancelled'
-
-export type AgentSpecialization = 'explorer' | 'falsifier' | 'synthesizer'
 
 export type InspectorTab = 'channel' | 'findings' | 'dead-ends' | 'stream' | 'result'
 

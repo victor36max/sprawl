@@ -747,6 +747,13 @@ export async function expandBranch(params: {
       `Cannot expand agent "${agentId}" in terminal status "${agent.status}"`,
     )
   }
+  if (agent.specialization === 'falsifier') {
+    throw new OrchestratorError(
+      'ROLE_PERMISSION_DENIED',
+      `Cannot expand agent "${agent.id}": specialization "falsifier" has spawn_children disabled.`,
+      { agentId: agent.id, specialization: agent.specialization, tool: 'spawn_children' },
+    )
+  }
 
   const totalAgents = store.countAgents(runId)
   const remainingBudget = Math.max(0, run.maxAgents - totalAgents)

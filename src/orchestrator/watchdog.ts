@@ -27,6 +27,13 @@ function readNonEmptyStringArray(value: unknown): readonly string[] {
   return value.filter((item): item is string => typeof item === 'string' && item.length > 0)
 }
 
+function resolveExplicitTurnBudget(agent: Pick<AgentRecord, 'turnBudget'>): number | null {
+  if (agent.turnBudget !== null && Number.isInteger(agent.turnBudget) && agent.turnBudget >= 1) {
+    return agent.turnBudget
+  }
+  return null
+}
+
 /**
  * Returns `true` when `proposal` is an unaccepted intermediate best-so-far proposal from an
  * unfinished legacy numeric `--verify` run that must not be auto-accepted on `sprawl resume`.
@@ -385,10 +392,7 @@ export class SwarmWatchdog {
   }
 
   getTurnBudgetForAgent(agent: Pick<AgentRecord, 'depth' | 'turnBudget'>): number {
-    if (agent.turnBudget !== null && Number.isInteger(agent.turnBudget) && agent.turnBudget >= 1) {
-      return agent.turnBudget
-    }
-    return this.getTurnBudgetForDepth(agent.depth)
+    return resolveExplicitTurnBudget(agent) ?? this.getTurnBudgetForDepth(agent.depth)
   }
 
   getIdleBudgetForDepth(depth: number): number {
@@ -485,9 +489,9 @@ export class SwarmWatchdog {
 
     tracker.turnsSinceProgress += 1
 
-    const hasExplicitTurnBudget =
-      agent.turnBudget !== null && Number.isInteger(agent.turnBudget) && agent.turnBudget >= 1
-    const budget = this.getTurnBudgetForAgent(agent)
+    const explicitTurnBudget = resolveExplicitTurnBudget(agent)
+    const hasExplicitTurnBudget = explicitTurnBudget !== null
+    const budget = explicitTurnBudget ?? this.getTurnBudgetForDepth(agent.depth)
     const turnsUsed = hasExplicitTurnBudget
       ? Math.max(tracker.totalTurns, agent.turnCount)
       : tracker.turnsSinceProgress

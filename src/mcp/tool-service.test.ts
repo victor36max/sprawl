@@ -1661,6 +1661,85 @@ describe('SprawlToolService stateful lifecycle', () => {
       )
       expect(subSpawn.children).toHaveLength(1)
       expect(subSpawn.children[0]?.specialization).toBe('explorer')
+
+      // Falsifier #findings posts are normalized with [Falsification Verdict: ...] and tagged in metadata + events
+      const falsifiedFinding = await service.postMessage(
+        { runId: run.id, agentId: falsifier!.id },
+        {
+          channel: 'findings',
+          body: 'Verdict: FALSIFIED — race reproducer failed at ring.ts:42.',
+        },
+      )
+      expect(falsifiedFinding.message.body).toBe(
+        '[Falsification Verdict: FALSIFIED] Verdict: FALSIFIED — race reproducer failed at ring.ts:42.',
+      )
+      expect(falsifiedFinding.message.metadata).toMatchObject({
+        specialization: 'falsifier',
+        falsificationVerdict: 'FALSIFIED',
+      })
+
+      const survivedFinding = await service.postMessage(
+        { runId: run.id, agentId: falsifier!.id },
+        {
+          channel: 'findings',
+          body: 'Could not be falsified; all 42 stress tests passed.',
+        },
+      )
+      expect(survivedFinding.message.body).toBe(
+        '[Falsification Verdict: SURVIVED] Could not be falsified; all 42 stress tests passed.',
+      )
+      expect(survivedFinding.message.metadata).toMatchObject({
+        specialization: 'falsifier',
+        falsificationVerdict: 'SURVIVED',
+      })
+
+      // Inconclusive / ungrounded falsifier reports must NOT fabricate SURVIVED
+      const inconclusiveFinding = await service.postMessage(
+        { runId: run.id, agentId: falsifier!.id },
+        {
+          channel: 'findings',
+          body: 'Timed out before running stress checks.',
+        },
+      )
+      expect(inconclusiveFinding.message.body).toBe('Timed out before running stress checks.')
+      expect(inconclusiveFinding.message.metadata).toMatchObject({
+        specialization: 'falsifier',
+      })
+      expect(inconclusiveFinding.message.metadata?.['falsificationVerdict']).toBeUndefined()
+
+      // Non-#findings falsifier messages and non-falsifier #findings messages remain unmodified
+      const scopedNote = await service.postMessage(
+        { runId: run.id, agentId: falsifier!.id },
+        {
+          channel: 'scoped',
+          body: 'Running stress harness now.',
+        },
+      )
+      expect(scopedNote.message.body).toBe('Running stress harness now.')
+      expect(scopedNote.message.metadata?.['falsificationVerdict']).toBeUndefined()
+
+      store.transitionAgentStatus(explorer!.id, 'running')
+      const explorerFinding = await service.postMessage(
+        { runId: run.id, agentId: explorer!.id },
+        {
+          channel: 'findings',
+          body: 'Benchmark p99 dropped 18%.',
+        },
+      )
+      expect(explorerFinding.message.body).toBe('Benchmark p99 dropped 18%.')
+      expect(explorerFinding.message.metadata?.['falsificationVerdict']).toBeUndefined()
+
+      const postedEvents = store.listEvents(run.id, { kind: 'message_posted' })
+      expect(
+        postedEvents.find((ev) => ev.payload['messageId'] === falsifiedFinding.message.id)?.payload,
+      ).toMatchObject({
+        specialization: 'falsifier',
+        falsificationVerdict: 'FALSIFIED',
+      })
+      expect(
+        postedEvents.find((ev) => ev.payload['messageId'] === inconclusiveFinding.message.id)
+          ?.payload['falsificationVerdict'],
+      ).toBeUndefined()
     } finally {
       store.close()
     }

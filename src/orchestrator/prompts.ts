@@ -2,6 +2,7 @@ import { isRecord } from '@/adapters/driver'
 import { validateSpawnDiversity } from '@/mcp/diversity'
 import type { SpawnChildSpec } from '@/mcp/types'
 import { formatDeadEndAntiPheromoneRule, type PriorDeadEnd } from '@/store/dead-ends'
+import type { FalsificationVerdict } from '@/store/falsifier'
 import {
   isLeadCoordinatorAgent,
   LEAD_COORDINATOR_AGENT_ID,
@@ -459,7 +460,7 @@ export function formatChildDeliverableForLeadPrompt(params: {
   readonly proposalId: string
   readonly summary: string
   readonly artifacts?: readonly string[]
-  readonly falsificationVerdict?: 'FALSIFIED' | 'SURVIVED'
+  readonly falsificationVerdict?: FalsificationVerdict
   readonly trackStatuses: readonly ChildTrackStatusSummary[]
   readonly activeUnreportedIds: readonly string[]
 }): string {
@@ -475,7 +476,9 @@ export function formatChildDeliverableForLeadPrompt(params: {
   const leadHeadline =
     falsificationVerdict !== undefined
       ? `Falsifier child branch \`${child.id}\` (depth ${String(child.depth)}) returned \`[Falsification Verdict: ${falsificationVerdict}]\` (\`${proposalId}\`), routed to \`#findings\` for your review rather than ending the run.`
-      : `Specialist child branch \`${child.id}\` (depth ${String(child.depth)}) submitted a branch deliverable (\`${proposalId}\`), which was routed to \`#findings\` for your review and synthesis rather than ending the run.`
+      : child.specialization === 'falsifier'
+        ? `Falsifier child branch \`${child.id}\` (depth ${String(child.depth)}) submitted a deliverable (\`${proposalId}\`) without a grounded \`[Falsification Verdict: FALSIFIED | SURVIVED]\` — do not treat it as verified \`SURVIVED\` without checking concrete evidence.`
+        : `Specialist child branch \`${child.id}\` (depth ${String(child.depth)}) submitted a branch deliverable (\`${proposalId}\`), which was routed to \`#findings\` for your review and synthesis rather than ending the run.`
   const lines: string[] = [
     leadHeadline,
     `- **Hypothesis:** ${child.hypothesis}`,

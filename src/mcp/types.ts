@@ -1,12 +1,14 @@
 import { z } from 'zod'
 import type { DeadEndOverrideRecord } from '@/store/dead-ends'
-import type {
-  AgentRecord,
-  ChannelKind,
-  ChannelRecord,
-  MessageRecord,
-  ProposalRecord,
-  RunRecord,
+import {
+  AGENT_SPECIALIZATIONS,
+  type AgentRecord,
+  type AgentSpecialization,
+  type ChannelKind,
+  type ChannelRecord,
+  type MessageRecord,
+  type ProposalRecord,
+  type RunRecord,
 } from '@/store/types'
 import type {
   ApplyPatchToAgentWorkspaceOptions,
@@ -101,9 +103,9 @@ export const readMessagesInputSchema = z.object({
 
 export type ReadMessagesToolInput = z.infer<typeof readMessagesInputSchema>
 
-export const CHILD_SPECIALIZATION_SCHEMA = z.enum(['explorer', 'falsifier', 'synthesizer'])
+export const CHILD_SPECIALIZATION_SCHEMA = z.enum(AGENT_SPECIALIZATIONS)
 
-export type ChildSpecialization = z.infer<typeof CHILD_SPECIALIZATION_SCHEMA>
+export type ChildSpecialization = AgentSpecialization
 
 export const spawnChildSpecSchema = z.object({
   hypothesis: z.string(),

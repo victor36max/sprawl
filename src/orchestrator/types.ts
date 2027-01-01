@@ -29,6 +29,7 @@ export type OrchestratorErrorCode =
   | 'AGENT_NOT_FOUND'
   | 'PROPOSAL_NOT_FOUND'
   | 'INVALID_STATE'
+  | 'ROLE_PERMISSION_DENIED'
   | 'CAP_EXHAUSTED'
   | 'ALREADY_STARTED'
 

@@ -551,6 +551,16 @@ describe('ProposalEvaluator', () => {
     expect(
       extractFalsificationVerdict('Ran bun test and boundary script; all 12 edge cases passed.'),
     ).toBe('SURVIVED')
+    expect(extractFalsificationVerdict('Could not be falsified; all 42 tests passed.')).toBe(
+      'SURVIVED',
+    )
+    expect(extractFalsificationVerdict('No counterexample / no failing test found.')).toBe(
+      'SURVIVED',
+    )
+    expect(extractFalsificationVerdict('Timed out before running checks.')).toBeUndefined()
+    expect(
+      extractFalsificationVerdict('Looks fine to me; prose review found nothing obvious.'),
+    ).toBeUndefined()
 
     const root = makeTempDir('sprawl-eval-falsifier-')
     const detection = await detectWorkspace(root)
@@ -689,5 +699,31 @@ describe('ProposalEvaluator', () => {
       'FALSIFIED',
       'SURVIVED',
     ])
+    router.drainWakeDigest('a0')
+
+    // Inconclusive/ungrounded falsifier proposals must NOT fabricate SURVIVED
+    const pInconclusive = store.createProposal({
+      id: 'prop-fals-3',
+      runId: run.id,
+      agentId: falsifierPass.id,
+      summary: 'Timed out before running checks.',
+    })
+    evaluator.triggerEvaluation(pInconclusive)
+    await evaluator.waitForAll()
+
+    const findings3 = store.listChannelMessages(run.id, channels.findings.id)
+    expect(findings3).toHaveLength(3)
+    expect(findings3[2]?.body).toContain('Unverified / Inconclusive')
+    expect(findings3[2]?.body).not.toContain('[Falsification Verdict: SURVIVED]')
+    expect(findings3[2]?.metadata).toMatchObject({
+      specialization: 'falsifier',
+    })
+    expect(findings3[2]?.metadata?.['falsificationVerdict']).toBeUndefined()
+    const wake3 = router.drainWakeDigest('a0')
+    expect(wake3.action).toBe('send_turn')
+    if (wake3.action === 'send_turn') {
+      expect(wake3.message).toContain('without a grounded `[Falsification Verdict:')
+      expect(wake3.message).not.toContain('[Falsification Verdict: SURVIVED]')
+    }
   })
 })

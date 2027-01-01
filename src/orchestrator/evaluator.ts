@@ -11,6 +11,8 @@ import type { OrchestratorEvent } from '@/orchestrator/types'
 import type { SwarmWatchdog } from '@/orchestrator/watchdog'
 import {
   DEFAULT_CHANNEL_NAMES,
+  extractFalsificationVerdict,
+  formatFalsificationVerdictTag,
   isLeadCoordinatorAgent,
   LEAD_COORDINATOR_AGENT_ID,
   TERMINAL_AGENT_STATUSES,
@@ -18,6 +20,7 @@ import {
   type AgentRecord,
   type ChannelRecord,
   type Clock,
+  type FalsificationVerdict,
   type MessageRecord,
   type ProposalRecord,
   type RunRecord,
@@ -25,47 +28,7 @@ import {
 } from '@/store/index'
 import type { RepoPromotionStrategy } from '@/workspace/types'
 
-export type FalsificationVerdict = 'FALSIFIED' | 'SURVIVED'
-
-const EXPLICIT_VERDICT_TAG_REGEX = /\[Falsification\s+Verdict:\s*(FALSIFIED|SURVIVED)\]/i
-const LABELED_VERDICT_LINE_REGEX =
-  /(?:^|\n)\s*(?:[-*]\s*)?(?:\*\*|__)?(?:falsification\s+)?verdict(?:\*\*|__)?\s*[:\-–—]\s*(?:\*\*|__)?(FALSIFIED|SURVIVED)\b/i
-const LEADING_VERDICT_REGEX = /^\s*(?:\*\*|__)?(FALSIFIED|SURVIVED)\b/i
-const FALSIFIED_WORD_REGEX = /\bFALSIFIED\b/i
-const SURVIVED_WORD_REGEX = /\bSURVIVED\b/i
-const COUNTEREVIDENCE_FALLBACK_REGEX =
-  /\b(?:counterexample|refuted|disproved|failing\s+(?:test|repro|check)|repro(?:duced)?\s+(?:bug|failure|crash|regression))\b/i
-
-/**
- * Extracts a normalized `[Falsification Verdict: FALSIFIED | SURVIVED]` classification
- * from a `falsifier` child's deliverable summary.
- */
-export function extractFalsificationVerdict(summary: string): FalsificationVerdict {
-  const tagMatch = EXPLICIT_VERDICT_TAG_REGEX.exec(summary)
-  if (tagMatch?.[1]) {
-    return tagMatch[1].toUpperCase() === 'FALSIFIED' ? 'FALSIFIED' : 'SURVIVED'
-  }
-  const lineMatch = LABELED_VERDICT_LINE_REGEX.exec(summary)
-  if (lineMatch?.[1]) {
-    return lineMatch[1].toUpperCase() === 'FALSIFIED' ? 'FALSIFIED' : 'SURVIVED'
-  }
-  const leadingMatch = LEADING_VERDICT_REGEX.exec(summary)
-  if (leadingMatch?.[1]) {
-    return leadingMatch[1].toUpperCase() === 'FALSIFIED' ? 'FALSIFIED' : 'SURVIVED'
-  }
-  const falsifiedMatch = FALSIFIED_WORD_REGEX.exec(summary)
-  const survivedMatch = SURVIVED_WORD_REGEX.exec(summary)
-  if (falsifiedMatch !== null && survivedMatch === null) {
-    return 'FALSIFIED'
-  }
-  if (survivedMatch !== null && falsifiedMatch === null) {
-    return 'SURVIVED'
-  }
-  if (falsifiedMatch !== null && survivedMatch !== null) {
-    return falsifiedMatch.index <= survivedMatch.index ? 'FALSIFIED' : 'SURVIVED'
-  }
-  return COUNTEREVIDENCE_FALLBACK_REGEX.test(summary) ? 'FALSIFIED' : 'SURVIVED'
-}
+export { extractFalsificationVerdict, type FalsificationVerdict }
 
 export interface ProposalEvaluatorCallbacks {
   readonly emit: (event: OrchestratorEvent) => void
@@ -388,8 +351,10 @@ export class ProposalEvaluator {
       if (!alreadyPosted) {
         const deliverableHeader =
           falsificationVerdict !== undefined
-            ? `[Falsification Verdict: ${falsificationVerdict}] · ${proposer.id} · ${proposal.id}`
-            : `[Branch Deliverable · ${proposer.id} · ${proposal.id}]`
+            ? `${formatFalsificationVerdictTag(falsificationVerdict)} · ${proposer.id} · ${proposal.id}`
+            : proposer.specialization === 'falsifier'
+              ? `[Falsifier Deliverable (Unverified / Inconclusive) · ${proposer.id} · ${proposal.id}]`
+              : `[Branch Deliverable · ${proposer.id} · ${proposal.id}]`
         const deliverableParts = [
           deliverableHeader,
           `**Hypothesis:** ${proposer.hypothesis}`,
