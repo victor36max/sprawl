@@ -554,9 +554,12 @@ describe('ProposalEvaluator', () => {
     expect(extractFalsificationVerdict('Could not be falsified; all 42 tests passed.')).toBe(
       'SURVIVED',
     )
-    expect(extractFalsificationVerdict('No counterexample / no failing test found.')).toBe(
-      'SURVIVED',
-    )
+    expect(
+      extractFalsificationVerdict('Ran 50 checks; no counterexample / no failing test found.'),
+    ).toBe('SURVIVED')
+    expect(
+      extractFalsificationVerdict('Skipped suite due to missing fixture; no failures observed.'),
+    ).toBeUndefined()
     expect(extractFalsificationVerdict('Timed out before running checks.')).toBeUndefined()
     expect(
       extractFalsificationVerdict('Looks fine to me; prose review found nothing obvious.'),

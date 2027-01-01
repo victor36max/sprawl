@@ -2,8 +2,9 @@ export type FalsificationVerdict = 'FALSIFIED' | 'SURVIVED'
 
 const EXPLICIT_VERDICT_TAG_REGEX = /\[Falsification\s+Verdict:\s*(FALSIFIED|SURVIVED)\]/i
 const LABELED_VERDICT_LINE_REGEX =
-  /(?:^|\n)\s*(?:[-*]\s*)?(?:\*\*|__)?(?:falsification\s+)?verdict(?:\*\*|__)?\s*[:\-–—]\s*(?:\*\*|__)?(FALSIFIED|SURVIVED)\b/i
-const LEADING_VERDICT_REGEX = /^\s*(?:\*\*|__)?(FALSIFIED|SURVIVED)\b/i
+  /(?:^|\n)[ \t]*(?:(?:[-*+]|#{1,6})[ \t]+)?(?:\*\*|__|\*|_)?(?:falsification[ \t]+)?verdict(?:\*\*|__|\*|_)?[ \t]*[:\-–—][ \t]*(?:\*\*|__|\*|_)?[ \t]*(?:\*\*|__|\*|_|`)?(FALSIFIED|SURVIVED)\b/i
+const LEADING_VERDICT_REGEX =
+  /^\s*(?:\*\*|__|\*|_|`)?(FALSIFIED|SURVIVED)(?:\*\*|__|\*|_|`)?(?:$|[ \t]*[:\-–—.]|[ \t]*\n)/i
 
 const COUNTEREVIDENCE_TERM =
   '(?:counterexamples?|failing\\s+(?:tests?|repros?|checks?)|test\\s+failures?|repro(?:duction)?s?|failures?|regressions?|bugs?)'
@@ -33,7 +34,7 @@ const COUNTEREVIDENCE_FALLBACK_REGEX =
   /\b(?:counterexample|refuted|disproved|disproven|failing\s+(?:test|repro|check)|repro(?:duced)?\s+(?:bug|failure|crash|regression)|(?:[\w.-]*(?:test|repro|spec)\.[a-z0-9]+|(?:test|repro|check|assertion|probe|suite)s?)\s+failed)\b/i
 
 const VERIFIED_PASS_SIGNAL_REGEX =
-  /\b(?:all\s+(?:\d+\s+)?(?:tests?|checks?|probes?|cases?|edge\s+cases?|assertions?|specs?|suites?|runs?)\s+passed|(?:tests?|checks?|probes?|suite|build|verification)\s+passed|\d+\s+(?:tests?|checks?|probes?|cases?|edge\s+cases?|assertions?|runs?)\s+passed|passed\s+(?:all\s+)?(?:\d+\s+)?(?:tests?|checks?|probes?|cases?|edge\s+cases?|assertions?|runs?)|(?:0|zero|no)\s+(?:failures?|failing\s+(?:tests?|checks?|repros?)|test\s+failures?|regressions?)|(?:0|zero|no)\s+(?:tests?|checks?|repros?|assertions?|probes?|cases?|suites?)\s+failed)\b/i
+  /\b(?:all\s+(?:[1-9]\d*\s+)?(?:tests?|checks?|probes?|cases?|edge\s+cases?|assertions?|specs?|suites?|runs?)\s+passed|(?:tests?|checks?|probes?|suite|build|verification)\s+passed|[1-9]\d*\s+(?:tests?|checks?|probes?|cases?|edge\s+cases?|assertions?|runs?)\s+passed|passed\s+(?:all\s+)?(?:[1-9]\d*\s+)?(?:tests?|checks?|probes?|cases?|edge\s+cases?|assertions?|runs?)|(?:0|zero)\s+(?:tests?|checks?|repros?|assertions?|probes?|cases?|suites?)\s+failed)\b/i
 
 const EXECUTED_CHECK_CUE_REGEX =
   /\b(?:ran|executed|tested|probed|fuzzed|verified|after\s+running)\b[\s\S]{0,80}\b(?:tests?|checks?|repros?|scripts?|suites?|probes?|fuzz|cases?|edge\s+cases?|benchmarks?|assertions?)\b/i
@@ -88,22 +89,17 @@ export function extractFalsificationVerdict(summary: string): FalsificationVerdi
       return ' '
     })
 
-  const falsifiedMatch = FALSIFIED_WORD_REGEX.exec(sanitized)
-  const survivedMatch = SURVIVED_WORD_REGEX.exec(sanitized)
-  if (falsifiedMatch !== null && survivedMatch === null) {
+  if (FALSIFIED_WORD_REGEX.test(sanitized)) {
     return 'FALSIFIED'
-  }
-  if (survivedMatch !== null && falsifiedMatch === null) {
-    return 'SURVIVED'
-  }
-  if (falsifiedMatch !== null && survivedMatch !== null) {
-    return falsifiedMatch.index <= survivedMatch.index ? 'FALSIFIED' : 'SURVIVED'
   }
   if (hasNegatedSurvived) {
     return 'FALSIFIED'
   }
   if (COUNTEREVIDENCE_FALLBACK_REGEX.test(sanitized)) {
     return 'FALSIFIED'
+  }
+  if (SURVIVED_WORD_REGEX.test(sanitized)) {
+    return 'SURVIVED'
   }
   if (VERIFIED_PASS_SIGNAL_REGEX.test(summary)) {
     return 'SURVIVED'

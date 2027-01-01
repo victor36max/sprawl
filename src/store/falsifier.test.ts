@@ -17,6 +17,21 @@ describe('store/falsifier', () => {
       expect(extractFalsificationVerdict('**Verdict:** FALSIFIED\nSee repro.test.ts:14')).toBe(
         'FALSIFIED',
       )
+      expect(extractFalsificationVerdict('Happy path survived.\n**Verdict:** FALSIFIED')).toBe(
+        'FALSIFIED',
+      )
+      expect(extractFalsificationVerdict('Happy path falsified.\n**Verdict:** SURVIVED')).toBe(
+        'SURVIVED',
+      )
+      expect(extractFalsificationVerdict('### Verdict: FALSIFIED\nSee repro.test.ts:14')).toBe(
+        'FALSIFIED',
+      )
+      expect(
+        extractFalsificationVerdict(
+          'Happy path survived.\n### **Falsification Verdict:** FALSIFIED',
+        ),
+      ).toBe('FALSIFIED')
+      expect(extractFalsificationVerdict('## Falsification Verdict: **SURVIVED**')).toBe('SURVIVED')
       expect(extractFalsificationVerdict('- Falsification Verdict: SURVIVED')).toBe('SURVIVED')
       expect(extractFalsificationVerdict('FALSIFIED: null pointer at src/foo.ts:42')).toBe(
         'FALSIFIED',
@@ -43,13 +58,16 @@ describe('store/falsifier', () => {
       expect(extractFalsificationVerdict('Could not be falsified; all 42 tests passed.')).toBe(
         'SURVIVED',
       )
-      expect(extractFalsificationVerdict('No counterexample / no failing test found.')).toBe(
-        'SURVIVED',
-      )
+      expect(
+        extractFalsificationVerdict('Ran 50 checks; no counterexample / no failing test found.'),
+      ).toBe('SURVIVED')
       expect(
         extractFalsificationVerdict(
           'No counterexample or failing repro found after running 50 boundary checks.',
         ),
+      ).toBe('SURVIVED')
+      expect(
+        extractFalsificationVerdict('Executed 200 probes; no regressions or failures observed.'),
       ).toBe('SURVIVED')
       expect(
         extractFalsificationVerdict('Ran bun test and boundary script; all 12 edge cases passed.'),
@@ -73,17 +91,42 @@ describe('store/falsifier', () => {
       expect(
         extractFalsificationVerdict('Looks good to me based on reading the diff.'),
       ).toBeUndefined()
+      expect(
+        extractFalsificationVerdict('Skipped suite due to missing fixture; no failures observed.'),
+      ).toBeUndefined()
+      expect(
+        extractFalsificationVerdict('Timed out before writing repro; no failing tests found.'),
+      ).toBeUndefined()
+      expect(
+        extractFalsificationVerdict(
+          'Skipped suite due to missing fixture; no regressions observed.',
+        ),
+      ).toBeUndefined()
+      expect(
+        extractFalsificationVerdict('Skipped suite due to missing fixture; no tests failed.'),
+      ).toBeUndefined()
+      expect(
+        extractFalsificationVerdict('No counterexample / no failing test found.'),
+      ).toBeUndefined()
       expect(extractFalsificationVerdict('Not falsified.')).toBeUndefined()
       expect(extractFalsificationVerdict('Still investigating auth token expiry.')).toBeUndefined()
     })
 
-    it('resolves order when both standalone words appear affirmatively', () => {
+    it('fails safe to FALSIFIED when both standalone words or counterevidence appear affirmatively', () => {
       expect(
         extractFalsificationVerdict('First attempt SURVIVED, second fuzz run FALSIFIED.'),
-      ).toBe('SURVIVED')
+      ).toBe('FALSIFIED')
+      expect(
+        extractFalsificationVerdict('Survived initial check, then FALSIFIED on fuzzing.'),
+      ).toBe('FALSIFIED')
       expect(
         extractFalsificationVerdict(
           'Candidate FALSIFIED on empty input though happy-path SURVIVED.',
+        ),
+      ).toBe('FALSIFIED')
+      expect(
+        extractFalsificationVerdict(
+          'Happy path survived, but repro.test.ts failed on empty input.',
         ),
       ).toBe('FALSIFIED')
     })
