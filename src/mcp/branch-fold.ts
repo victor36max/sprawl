@@ -1,36 +1,30 @@
-import { dirname, join, resolve } from 'node:path'
-import { formatSenderLabel } from '@/mcp/tool-helpers'
+import {
+  findChannelWakeCandidates,
+  formatSenderLabel,
+  resolveRunDirectoryPath,
+} from '@/mcp/tool-helpers'
 import type {
   BranchFoldWorkspaceSummary,
   MessagePostedEvent,
   SprawlToolCallbacks,
 } from '@/mcp/types'
 import {
+  BRANCH_FOLD_KIND,
   buildRunAddressingContext,
   DEFAULT_CHANNEL_NAMES,
   LEAD_COORDINATOR_AGENT_ID,
   mergeAddressingMetadata,
   resolveMessageAddressing,
-  shouldChannelMessageWakeAgent,
   type AgentRecord,
   type ChannelRecord,
   type MessageRecord,
+  type ResolvedMessageAddressing,
   type RunRecord,
   type SprawlStore,
 } from '@/store/index'
 import { inspectSandboxBranch, inspectWorktreeDiffStats, pathExists } from '@/workspace/index'
 
 const MAX_FOLD_FILES_DISPLAYED = 12
-
-function resolveRunDirectoryPath(store: SprawlStore, run: RunRecord): string {
-  if (store.runDir !== null) {
-    return store.runDir.runDir
-  }
-  if (store.dbPath !== ':memory:') {
-    return dirname(resolve(store.dbPath))
-  }
-  return join(run.rootPath, '.sprawl', 'runs', run.id)
-}
 
 export function normalizeDeclaredArtifacts(artifacts: readonly string[] | undefined): string[] {
   if (artifacts === undefined || artifacts.length === 0) {
@@ -264,42 +258,89 @@ export interface PostedFoldArtifacts {
   readonly messagePostedEvents: readonly MessagePostedEvent[]
 }
 
-function findFoldWakeCandidates(params: {
+function postFoldCardToChannel(params: {
   readonly store: SprawlStore
   readonly runId: string
-  readonly sender: AgentRecord
+  readonly caller: AgentRecord
+  readonly target: AgentRecord
   readonly channel: ChannelRecord
-  readonly message: MessageRecord
+  readonly logicalChannel: 'scoped' | 'findings'
+  readonly body: string
+  readonly metadata: Readonly<Record<string, unknown>> | null
+  readonly addressing: ResolvedMessageAddressing
   readonly knownAgentIds: ReadonlySet<string>
   readonly leadAgentId: string | null
-}): string[] {
-  const { store, runId, sender, channel, message, knownAgentIds, leadAgentId } = params
-  if (channel.kind === 'dead_ends' || message.metadata?.['nonWake'] === true) {
-    return []
-  }
-  const sleepingAgents = store.listAgents(runId, { role: 'worker', status: 'sleeping' })
-  const candidates: string[] = []
-  for (const candidate of sleepingAgents) {
-    if (
-      shouldChannelMessageWakeAgent({
-        candidate,
-        channel,
-        message,
-        sender,
-        knownAgentIds,
-        leadAgentId,
-      })
-    ) {
-      candidates.push(candidate.id)
-    }
-  }
-  return candidates
+  readonly messagePostedEvents: MessagePostedEvent[]
+}): MessageRecord {
+  const {
+    store,
+    runId,
+    caller,
+    target,
+    channel,
+    logicalChannel,
+    body,
+    metadata,
+    addressing,
+    knownAgentIds,
+    leadAgentId,
+    messagePostedEvents,
+  } = params
+
+  const message = store.postChannelMessage({
+    runId,
+    channelId: channel.id,
+    senderAgentId: caller.id,
+    senderLabel: formatSenderLabel(caller),
+    body,
+    metadata,
+    markReadForSender: true,
+  })
+
+  const wakeIds = findChannelWakeCandidates({
+    store,
+    runId,
+    sender: caller,
+    channel,
+    message,
+    knownAgentIds,
+    leadAgentId,
+  })
+
+  store.appendEvent({
+    runId,
+    agentId: caller.id,
+    kind: 'message_posted',
+    payload: {
+      messageId: message.id,
+      channelId: channel.id,
+      channelName: channel.name,
+      channelKind: channel.kind,
+      logicalChannel,
+      kind: BRANCH_FOLD_KIND,
+      targetAgentId: target.id,
+      wakeCandidateAgentIds: wakeIds,
+      ...(addressing.mentions.length > 0 ? { mentions: [...addressing.mentions] } : {}),
+      ...(addressing.wakeTargets.length > 0 ? { wakeTargets: [...addressing.wakeTargets] } : {}),
+      ...(addressing.wakeAll ? { wakeAll: true } : {}),
+    },
+  })
+
+  messagePostedEvents.push({
+    runId,
+    agentId: caller.id,
+    channel,
+    message,
+    wakeCandidateAgentIds: wakeIds,
+  })
+
+  return message
 }
 
 /**
  * Atomically posts the Branch Fold outcome card to the parent's scoped channel (and
  * optionally `#findings` when `publish: true`, obeying targeted wakeup rules), marks
- * earlier raw `#cohort-<completedId>` and completed-subtree chatter as folded
+ * earlier raw `#cohort-<completedId>` and full-subtree chatter as folded
  * (`metadata.foldedChildId`), and records `message_posted` events in SQLite.
  */
 export function persistBranchFoldAndMarkChatter(params: {
@@ -329,7 +370,11 @@ export function persistBranchFoldAndMarkChatter(params: {
 
   return store.transaction(() => {
     const completedAgentIds = completedAgents.map((agent) => agent.id)
-    const completedAgentIdSet = new Set(completedAgentIds)
+    const fullSubtreeAgentIds = [
+      target.id,
+      ...store.getAgentDescendants(target.id).map((agent) => agent.id),
+    ]
+    const fullSubtreeAgentIdSet = new Set(fullSubtreeAgentIds)
     const runAgents = store.listAgents(run.id)
     const { knownAgentIds, leadAgentId } = buildRunAddressingContext(runAgents)
 
@@ -343,7 +388,7 @@ export function persistBranchFoldAndMarkChatter(params: {
     })
 
     const baseMetadata: Record<string, unknown> = {
-      kind: 'branch_fold',
+      kind: BRANCH_FOLD_KIND,
       targetAgentId: target.id,
       callerAgentId: caller.id,
       parentAgentId: target.parentId,
@@ -368,62 +413,28 @@ export function persistBranchFoldAndMarkChatter(params: {
 
     const parentScopedChannel = resolveParentScopedChannelForFold(store, run.id, target)
     if (parentScopedChannel !== null) {
-      foldMessage = store.postChannelMessage({
-        runId: run.id,
-        channelId: parentScopedChannel.id,
-        senderAgentId: caller.id,
-        senderLabel: formatSenderLabel(caller),
-        body: foldBody,
-        metadata: foldMetadata,
-        markReadForSender: true,
-      })
-
-      const wakeIds = findFoldWakeCandidates({
+      foldMessage = postFoldCardToChannel({
         store,
         runId: run.id,
-        sender: caller,
+        caller,
+        target,
         channel: parentScopedChannel,
-        message: foldMessage,
+        logicalChannel: 'scoped',
+        body: foldBody,
+        metadata: foldMetadata,
+        addressing,
         knownAgentIds,
         leadAgentId,
+        messagePostedEvents,
       })
 
-      store.appendEvent({
-        runId: run.id,
-        agentId: caller.id,
-        kind: 'message_posted',
-        payload: {
-          messageId: foldMessage.id,
-          channelId: parentScopedChannel.id,
-          channelName: parentScopedChannel.name,
-          channelKind: parentScopedChannel.kind,
-          logicalChannel: 'scoped',
-          kind: 'branch_fold',
-          targetAgentId: target.id,
-          wakeCandidateAgentIds: wakeIds,
-          ...(addressing.mentions.length > 0 ? { mentions: [...addressing.mentions] } : {}),
-          ...(addressing.wakeTargets.length > 0
-            ? { wakeTargets: [...addressing.wakeTargets] }
-            : {}),
-          ...(addressing.wakeAll ? { wakeAll: true } : {}),
-        },
-      })
-
-      messagePostedEvents.push({
-        runId: run.id,
-        agentId: caller.id,
-        channel: parentScopedChannel,
-        message: foldMessage,
-        wakeCandidateAgentIds: wakeIds,
-      })
-
-      // Mark earlier raw chatter sent by the completed subtree in parent's scoped channel as folded
+      // Mark earlier raw chatter sent by the full target subtree in parent's scoped channel as folded
       const foldedInParent = store.markMessagesFolded({
         runId: run.id,
         foldedChildId: target.id,
         foldedByMessageId: foldMessage.id,
         channelIds: [parentScopedChannel.id],
-        senderAgentIds: completedAgentIds,
+        senderAgentIds: fullSubtreeAgentIds,
         beforeMessageId: foldMessage.id,
       })
       for (const id of foldedInParent) {
@@ -431,11 +442,11 @@ export function persistBranchFoldAndMarkChatter(params: {
       }
     }
 
-    // Mark all raw chatter in `#cohort-<completedId>` (and any deeper completed cohort channels) as folded
+    // Mark all raw chatter in `#cohort-<targetId>` and any descendant cohort channels as folded
     const completedCohortChannelIds = collectCompletedCohortChannelIds(
       store,
       run.id,
-      completedAgentIdSet,
+      fullSubtreeAgentIdSet,
     )
     if (completedCohortChannelIds.length > 0) {
       const foldedInCohorts = store.markMessagesFolded({
@@ -452,53 +463,19 @@ export function persistBranchFoldAndMarkChatter(params: {
     if (publish) {
       const findingsChannel = store.getChannelByName(run.id, DEFAULT_CHANNEL_NAMES.findings)
       if (findingsChannel !== null) {
-        publishedFindingsMessage = store.postChannelMessage({
-          runId: run.id,
-          channelId: findingsChannel.id,
-          senderAgentId: caller.id,
-          senderLabel: formatSenderLabel(caller),
-          body: foldBody,
-          metadata: foldMetadata,
-          markReadForSender: true,
-        })
-
-        const wakeIds = findFoldWakeCandidates({
+        publishedFindingsMessage = postFoldCardToChannel({
           store,
           runId: run.id,
-          sender: caller,
+          caller,
+          target,
           channel: findingsChannel,
-          message: publishedFindingsMessage,
+          logicalChannel: 'findings',
+          body: foldBody,
+          metadata: foldMetadata,
+          addressing,
           knownAgentIds,
           leadAgentId,
-        })
-
-        store.appendEvent({
-          runId: run.id,
-          agentId: caller.id,
-          kind: 'message_posted',
-          payload: {
-            messageId: publishedFindingsMessage.id,
-            channelId: findingsChannel.id,
-            channelName: findingsChannel.name,
-            channelKind: findingsChannel.kind,
-            logicalChannel: 'findings',
-            kind: 'branch_fold',
-            targetAgentId: target.id,
-            wakeCandidateAgentIds: wakeIds,
-            ...(addressing.mentions.length > 0 ? { mentions: [...addressing.mentions] } : {}),
-            ...(addressing.wakeTargets.length > 0
-              ? { wakeTargets: [...addressing.wakeTargets] }
-              : {}),
-            ...(addressing.wakeAll ? { wakeAll: true } : {}),
-          },
-        })
-
-        messagePostedEvents.push({
-          runId: run.id,
-          agentId: caller.id,
-          channel: findingsChannel,
-          message: publishedFindingsMessage,
-          wakeCandidateAgentIds: wakeIds,
+          messagePostedEvents,
         })
       }
     }

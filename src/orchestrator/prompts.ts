@@ -279,33 +279,52 @@ export function buildWorkerSystemPrompt(params: {
   ].join('\n')
 }
 
+function appendSelectedFindingsSection(
+  lines: string[],
+  findings: readonly MessageRecord[],
+  options: {
+    readonly fallbackLimit: number
+    readonly checkpointHeading: (upToLabel: string) => string
+    readonly deltaHeading: string
+    readonly recentHeading: string
+  },
+): void {
+  if (findings.length === 0) {
+    return
+  }
+  const selected = selectFindingsForPromptContext(findings, options.fallbackLimit)
+  if (selected.checkpoint !== null) {
+    const upToLabel =
+      selected.supersedesUpToMessageId !== null && selected.supersedesUpToMessageId > 0
+        ? ` (through #${String(selected.supersedesUpToMessageId)})`
+        : ''
+    lines.push('', options.checkpointHeading(upToLabel))
+    lines.push(`[${selected.checkpoint.senderLabel}] ${selected.checkpoint.body.trim()}`)
+    if (selected.deltaFindings.length > 0) {
+      lines.push('', options.deltaHeading)
+      for (const msg of selected.deltaFindings) {
+        lines.push(`- [#${String(msg.id)} · ${msg.senderLabel}] ${msg.body.trim()}`)
+      }
+    }
+    return
+  }
+  lines.push('', options.recentHeading)
+  for (const msg of selected.deltaFindings) {
+    lines.push(`- [${msg.senderLabel}] ${msg.body.trim()}`)
+  }
+}
+
 function appendRecentBoardHighlights(
   lines: string[],
   findings: readonly MessageRecord[],
   deadEnds: readonly MessageRecord[],
 ): void {
-  if (findings.length > 0) {
-    const selected = selectFindingsForPromptContext(findings, 8)
-    if (selected.checkpoint !== null) {
-      const upToLabel =
-        selected.supersedesUpToMessageId !== null && selected.supersedesUpToMessageId > 0
-          ? ` (through #${String(selected.supersedesUpToMessageId)})`
-          : ''
-      lines.push('', `## \`#findings\` Checkpoint${upToLabel}`)
-      lines.push(`[${selected.checkpoint.senderLabel}] ${selected.checkpoint.body.trim()}`)
-      if (selected.deltaFindings.length > 0) {
-        lines.push('', '## New `#findings` Since Checkpoint')
-        for (const msg of selected.deltaFindings) {
-          lines.push(`- [#${String(msg.id)} · ${msg.senderLabel}] ${msg.body.trim()}`)
-        }
-      }
-    } else {
-      lines.push('', '## Recent `#findings`')
-      for (const msg of selected.deltaFindings) {
-        lines.push(`- [${msg.senderLabel}] ${msg.body.trim()}`)
-      }
-    }
-  }
+  appendSelectedFindingsSection(lines, findings, {
+    fallbackLimit: 8,
+    checkpointHeading: (upToLabel) => `## \`#findings\` Checkpoint${upToLabel}`,
+    deltaHeading: '## New `#findings` Since Checkpoint',
+    recentHeading: '## Recent `#findings`',
+  })
 
   if (deadEnds.length > 0) {
     lines.push('', '## Known `#dead-ends` (Avoid Repeating)')
@@ -757,24 +776,12 @@ export function buildSynthesizerPrompt(params: {
     }
   }
 
-  if (findings.length > 0) {
-    const selected = selectFindingsForPromptContext(findings, 6)
-    if (selected.checkpoint !== null) {
-      lines.push('', 'Current #findings checkpoint:')
-      lines.push(`[${selected.checkpoint.senderLabel}] ${selected.checkpoint.body.trim()}`)
-      if (selected.deltaFindings.length > 0) {
-        lines.push('', 'New #findings since checkpoint:')
-        for (const msg of selected.deltaFindings) {
-          lines.push(`- [#${String(msg.id)} · ${msg.senderLabel}] ${msg.body.trim()}`)
-        }
-      }
-    } else {
-      lines.push('', 'Current #findings:')
-      for (const msg of selected.deltaFindings) {
-        lines.push(`- [${msg.senderLabel}] ${msg.body.trim()}`)
-      }
-    }
-  }
+  appendSelectedFindingsSection(lines, findings, {
+    fallbackLimit: 6,
+    checkpointHeading: () => 'Current #findings checkpoint:',
+    deltaHeading: 'New #findings since checkpoint:',
+    recentHeading: 'Current #findings:',
+  })
 
   if (deadEnds.length > 0) {
     lines.push('', 'Known #dead-ends (must NOT repeat unless reopen_if now holds):')

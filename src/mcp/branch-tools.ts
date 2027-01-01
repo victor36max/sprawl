@@ -1,4 +1,5 @@
-import { dirname, join, resolve } from 'node:path'
+import { join } from 'node:path'
+import { resolveRunDirectoryPath } from '@/mcp/tool-helpers'
 import {
   cherryPickBranchInputSchema,
   formatZodIssues,
@@ -59,16 +60,6 @@ function normalizeWorkspaceError(error: unknown): McpToolError {
     return new McpToolError('INTERNAL_ERROR', error.message, undefined, { cause: error })
   }
   return new McpToolError('INTERNAL_ERROR', String(error))
-}
-
-function resolveRunDirectoryPath(store: SprawlStore, run: RunRecord): string {
-  if (store.runDir !== null) {
-    return store.runDir.runDir
-  }
-  if (store.dbPath !== ':memory:') {
-    return dirname(resolve(store.dbPath))
-  }
-  return join(run.rootPath, '.sprawl', 'runs', run.id)
 }
 
 function resolveAgentSharedDirPath(store: SprawlStore, run: RunRecord, agentId: string): string {

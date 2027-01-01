@@ -26,11 +26,9 @@ import {
   getChannel,
   getChannelByName,
   getChannelsByRun,
-  getLatestFindingsCheckpoint,
   getMessageReadWatermark,
   getSubscribedChannelsForAgent,
   listChannelMessages,
-  listCompactedFindings,
   listUnreadChannelMessages,
   listUnreadCrossBranchMentions,
   markChannelMessagesFolded,
@@ -41,7 +39,6 @@ import {
   type UnreadChannelMessage,
   type UnreadCrossBranchMention,
 } from '@/store/channel-message-repo'
-import type { SelectedFindingsContext } from '@/store/findings-checkpoint'
 import {
   getDatabasePragmas,
   openDatabase,
@@ -334,18 +331,6 @@ export class SprawlStore implements Disposable {
 
   markMessagesFolded(options: MarkMessagesFoldedOptions): number[] {
     return markChannelMessagesFolded(this.db, options)
-  }
-
-  getLatestFindingsCheckpoint(runId: string, channelId: string): MessageRecord | null {
-    return getLatestFindingsCheckpoint(this.db, runId, channelId)
-  }
-
-  listCompactedFindings(
-    runId: string,
-    channelId: string,
-    fallbackLimit?: number,
-  ): SelectedFindingsContext {
-    return listCompactedFindings(this.db, runId, channelId, fallbackLimit)
   }
 
   countUnreadMentionsForAgents(runId: string, agentIds: readonly string[]): Map<string, number> {

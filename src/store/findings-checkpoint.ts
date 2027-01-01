@@ -41,7 +41,9 @@ export function isFindingsCheckpointMessage(message: Pick<MessageRecord, 'metada
 }
 
 /**
- * Extracts `supersedesUpToMessageId` from a `findings_checkpoint` message.
+ * Extracts `supersedesUpToMessageId` from a `findings_checkpoint` message, defensively
+ * clamped strictly below `message.id` (`Math.max(0, message.id - 1)`) so a malformed or
+ * out-of-range pointer can never hide post-checkpoint `#findings`.
  * Falls back to `message.id - 1` (if positive) only for malformed historical rows
  * that carry `kind === 'findings_checkpoint'` without a valid numeric pointer.
  */
@@ -51,14 +53,31 @@ export function getFindingsCheckpointSupersedesUpTo(
   if (!isFindingsCheckpointMessage(message)) {
     return null
   }
+  const maxValidSupersedesId = message.id > 1 ? message.id - 1 : 0
   const meta = message.metadata
   const explicit =
     readPositiveInteger(meta?.['supersedesUpToMessageId']) ??
     readPositiveInteger(meta?.['supersedes_up_to_message_id'])
   if (explicit !== null) {
-    return explicit
+    return Math.min(explicit, maxValidSupersedesId)
   }
-  return message.id > 1 ? message.id - 1 : 0
+  return maxValidSupersedesId
+}
+
+/**
+ * Returns the highest message ID among non-checkpoint `#findings` entries, or `null`
+ * if the channel contains no non-checkpoint findings.
+ */
+export function findLatestNonCheckpointFindingId(
+  findings: readonly MessageRecord[],
+): number | null {
+  for (let i = findings.length - 1; i >= 0; i -= 1) {
+    const msg = findings[i]
+    if (msg !== undefined && !isFindingsCheckpointMessage(msg)) {
+      return msg.id
+    }
+  }
+  return null
 }
 
 /**
@@ -102,7 +121,9 @@ export function selectFindingsForPromptContext(
     }
   }
 
-  const supersedesUpTo = getFindingsCheckpointSupersedesUpTo(checkpoint) ?? 0
+  const rawSupersedesUpTo = getFindingsCheckpointSupersedesUpTo(checkpoint) ?? 0
+  const maxValidSupersedesId = checkpoint.id > 1 ? checkpoint.id - 1 : 0
+  const supersedesUpTo = Math.min(rawSupersedesUpTo, maxValidSupersedesId)
   const deltaFindings = findings.filter(
     (msg) =>
       msg.id > supersedesUpTo && msg.id !== checkpoint.id && !isFindingsCheckpointMessage(msg),
@@ -147,14 +168,7 @@ export function evaluateFindingsCompactionNeed(
     uncompactedBytes += Buffer.byteLength(msg.body, 'utf8')
   }
 
-  let latestFindingMessageId: number | null = null
-  for (let i = findings.length - 1; i >= 0; i -= 1) {
-    const msg = findings[i]
-    if (msg !== undefined && !isFindingsCheckpointMessage(msg)) {
-      latestFindingMessageId = msg.id
-      break
-    }
-  }
+  const latestFindingMessageId = findLatestNonCheckpointFindingId(findings)
 
   const shouldCompact =
     uncompacted.length > 0 && (uncompacted.length > maxEntries || uncompactedBytes > maxBytes)

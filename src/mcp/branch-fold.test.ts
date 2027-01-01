@@ -455,4 +455,157 @@ describe('mcp/branch-fold across worktree, sandbox, and shared modes', () => {
     expect(card).toContain('Summary: Completed branch a1.')
     expect(card).toContain('(+3 more)')
   })
+
+  it('folds full subtree channels and parent-channel chatter even when descendants or target are already terminal', async () => {
+    const rootDir = makeTempDir('sprawl-fold-terminal-subtree-')
+    const store = SprawlStore.open(':memory:')
+    openStores.push(store)
+
+    const { run, channels } = store.createRun({
+      id: 'run-fold-term',
+      prompt: 'Fold full subtree with already-terminal members',
+      mode: 'non-repo',
+      workspaceMode: 'shared',
+      rootPath: rootDir,
+      branchFactor: 3,
+      maxDepth: 3,
+      maxAgents: 10,
+      maxConcurrent: 4,
+    })
+
+    const a0 = store.createAgent({
+      id: 'a0',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Lead',
+      angle: 'Coord',
+      profileName: 'agy-high',
+      harness: 'agy',
+      status: 'running',
+      workspacePath: rootDir,
+      scopedChannelId: channels.rootScoped.id,
+    })
+    store.setChannelOwner(channels.rootScoped.id, a0.id)
+
+    // Case 1: active target `a1` with an already-failed descendant `a1.1` that owns `#cohort-a1.1`
+    const a1 = store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      parentId: a0.id,
+      depth: 1,
+      hypothesis: 'Branch 1',
+      angle: 'Angle 1',
+      profileName: 'pi-default',
+      harness: 'pi',
+      status: 'running',
+      workspacePath: rootDir,
+      scopedChannelId: channels.rootScoped.id,
+    })
+    const cohortA1 = store.createScopedChannelForParent(run.id, a1.id)
+    const a11 = store.createAgent({
+      id: 'a1.1',
+      runId: run.id,
+      parentId: a1.id,
+      depth: 2,
+      hypothesis: 'Sub-branch 1.1',
+      angle: 'Angle 1.1',
+      profileName: 'pi-default',
+      harness: 'pi',
+      status: 'failed',
+      workspacePath: rootDir,
+      scopedChannelId: cohortA1.id,
+    })
+    const cohortA11 = store.createScopedChannelForParent(run.id, a11.id)
+
+    const a11RootMsg = store.postChannelMessage({
+      runId: run.id,
+      channelId: channels.rootScoped.id,
+      senderAgentId: a11.id,
+      senderLabel: 'a1.1 (pi-default)',
+      body: 'Earlier chatter from already-failed descendant in #root',
+    })
+    const a11CohortMsg = store.postChannelMessage({
+      runId: run.id,
+      channelId: cohortA11.id,
+      senderAgentId: a11.id,
+      senderLabel: 'a1.1 (pi-default)',
+      body: 'Deep chatter inside #cohort-a1.1 owned by already-failed descendant',
+    })
+
+    // Case 2: already-failed target `a2` with an active child `a2.1` and `#cohort-a2` chatter
+    const a2 = store.createAgent({
+      id: 'a2',
+      runId: run.id,
+      parentId: a0.id,
+      depth: 1,
+      hypothesis: 'Branch 2 (target failed, child active)',
+      angle: 'Angle 2',
+      profileName: 'pi-default',
+      harness: 'pi',
+      status: 'failed',
+      workspacePath: rootDir,
+      scopedChannelId: channels.rootScoped.id,
+    })
+    const cohortA2 = store.createScopedChannelForParent(run.id, a2.id)
+    const a21 = store.createAgent({
+      id: 'a2.1',
+      runId: run.id,
+      parentId: a2.id,
+      depth: 2,
+      hypothesis: 'Sub-branch 2.1 still running',
+      angle: 'Angle 2.1',
+      profileName: 'pi-default',
+      harness: 'pi',
+      status: 'running',
+      workspacePath: rootDir,
+      scopedChannelId: cohortA2.id,
+    })
+    const a2RootMsg = store.postChannelMessage({
+      runId: run.id,
+      channelId: channels.rootScoped.id,
+      senderAgentId: a2.id,
+      senderLabel: 'a2 (pi-default)',
+      body: 'Earlier chatter from already-failed target a2 in #root',
+    })
+    const a2CohortMsg = store.postChannelMessage({
+      runId: run.id,
+      channelId: cohortA2.id,
+      senderAgentId: a21.id,
+      senderLabel: 'a2.1 (pi-default)',
+      body: 'Chatter inside #cohort-a2 owned by already-failed target a2',
+    })
+
+    const service = new SprawlToolService({ store, harnessPool: TEST_POOL })
+
+    // Complete a1 (with already-failed descendant a1.1)
+    const res1 = await service.completeBranch(
+      { runId: run.id, agentId: a1.id },
+      { summary: 'Branch 1 wrapped up' },
+    )
+    expect(res1.foldedMessageCount).toBe(2)
+    expect(
+      store.listChannelMessages(run.id, channels.rootScoped.id).find((m) => m.id === a11RootMsg.id)
+        ?.metadata?.['foldedChildId'],
+    ).toBe(a1.id)
+    expect(
+      store.listChannelMessages(run.id, cohortA11.id).find((m) => m.id === a11CohortMsg.id)
+        ?.metadata?.['foldedChildId'],
+    ).toBe(a1.id)
+
+    // Parent a0 completes a2 (target itself already failed, child a2.1 still running)
+    const res2 = await service.completeBranch(
+      { runId: run.id, agentId: a0.id },
+      { child_agent_id: a2.id, summary: 'Branch 2 wrapped up by lead' },
+    )
+    expect(res2.completedAgents.map((a) => a.id)).toEqual([a21.id])
+    expect(res2.foldedMessageCount).toBe(2)
+    expect(
+      store.listChannelMessages(run.id, channels.rootScoped.id).find((m) => m.id === a2RootMsg.id)
+        ?.metadata?.['foldedChildId'],
+    ).toBe(a2.id)
+    expect(
+      store.listChannelMessages(run.id, cohortA2.id).find((m) => m.id === a2CohortMsg.id)
+        ?.metadata?.['foldedChildId'],
+    ).toBe(a2.id)
+  })
 })

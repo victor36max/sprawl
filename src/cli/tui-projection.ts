@@ -6,6 +6,7 @@ import {
 } from '@/adapters/tool-summary'
 import { formatPromotionTarget } from '@/cli/headless-bridge'
 import {
+  BRANCH_FOLD_KIND,
   collectComposedSourceBranches,
   DEFAULT_CHANNEL_NAMES,
   getFindingsCheckpointSupersedesUpTo,
@@ -281,7 +282,7 @@ export function projectStoreChannels(params: {
         ? `FINDING #f${String(findingOrdinal)}`
         : isDeadEnd
           ? 'CONFLICT ╳╳'
-          : metaKind === 'branch_fold'
+          : metaKind === BRANCH_FOLD_KIND
             ? 'BRANCH FOLD'
             : metaKind === 'human_follow_up'
               ? 'FOLLOW-UP'

@@ -369,7 +369,7 @@ function renderSheetLines(
   const passive = options.passive === true
   const showMentionsHeader = options.showMentionsHeader !== false
   const isCheckpoint = message.isCheckpoint === true
-  const isHighlighted = (message.highlighted === true || isCheckpoint) && !passive
+  const isHighlighted = message.highlighted === true && !passive
   const surfaceBg = isHighlighted ? 'FILTRATION_SHEET_BG' : 'Z4'
   const borderGlyph = isHighlighted
     ? theme.style('▎', 'FILTRATION', undefined, { bold: true })
@@ -392,7 +392,7 @@ function renderSheetLines(
     ? formatMentionsHeaderSuffix(message.mentions, theme, passive)
     : ''
   const styledBadge = isCheckpoint
-    ? theme.style(badgeText, passive ? 'Z10' : 'FILTRATION', undefined, { bold: true })
+    ? theme.style(badgeText, 'Z10', undefined, { bold: true })
     : theme.style(badgeText, 'Z8')
   const topLeft = `${styledBadge}${theme.style(senderSuffix, 'Z8')}${mentionsSuffix}`
   const topRightRaw = message.statusTag ?? message.ageLabel ?? ''

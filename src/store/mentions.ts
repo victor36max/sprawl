@@ -343,13 +343,16 @@ export function mergeAddressingMetadata(
   return merged
 }
 
+export const BRANCH_FOLD_KIND = 'branch_fold' as const
+export const FOLDED_CHILD_ID_KEY = 'foldedChildId' as const
+
 /**
  * Returns true if a message has been marked as folded into a Branch Fold summary card
  * via `metadata.foldedChildId`. Folded messages remain immutable in SQLite history but
  * do not trigger wakeups or clutter parent wake digests.
  */
 export function isFoldedMessage(message: Pick<MessageRecord, 'metadata'>): boolean {
-  const foldedChildId = message.metadata?.['foldedChildId']
+  const foldedChildId = message.metadata?.[FOLDED_CHILD_ID_KEY]
   return typeof foldedChildId === 'string' && foldedChildId.trim().length > 0
 }
 
@@ -482,7 +485,7 @@ export function shouldChannelMessageWakeAgent(params: {
   }
 
   if (channel.kind === 'scoped') {
-    if (message.metadata?.['kind'] === 'branch_fold') {
+    if (message.metadata?.['kind'] === BRANCH_FOLD_KIND) {
       if (targeting.wakeAll) {
         return true
       }

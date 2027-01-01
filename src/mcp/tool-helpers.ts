@@ -4,10 +4,12 @@ import { formatZodIssues, McpToolError, normalizeMcpToolError } from '@/mcp/type
 import {
   assertSafePathSegment,
   FINDINGS_CHECKPOINT_KIND,
-  isFindingsCheckpointMessage,
+  findLatestNonCheckpointFindingId,
   isLeadCoordinatorAgent,
+  shouldChannelMessageWakeAgent,
   type ChannelRecord,
   type DeadEndMetadata,
+  type MessageRecord,
   type SprawlStore,
 } from '@/store/index'
 import {
@@ -27,6 +29,16 @@ export function defaultChildId(parent: AgentRecord, index: number): string {
   return `a-${shortSuffix}-${String(index + 1)}`
 }
 
+export function resolveRunDirectoryPath(store: SprawlStore, run: RunRecord): string {
+  if (store.runDir !== null) {
+    return store.runDir.runDir
+  }
+  if (store.dbPath !== ':memory:') {
+    return dirname(resolve(store.dbPath))
+  }
+  return join(run.rootPath, '.sprawl', 'runs', run.id)
+}
+
 export function defaultChildWorkspacePath(
   store: SprawlStore,
   run: RunRecord,
@@ -42,10 +54,40 @@ export function defaultChildWorkspacePath(
   }
   const bucket = run.workspaceMode === 'worktree' ? 'worktrees' : 'sandboxes'
   const safeChildId = assertSafePathSegment(childId, 'agentId')
-  if (store.dbPath !== ':memory:') {
-    return join(dirname(resolve(store.dbPath)), bucket, safeChildId)
+  return join(resolveRunDirectoryPath(store, run), bucket, safeChildId)
+}
+
+export function findChannelWakeCandidates(params: {
+  readonly store: SprawlStore
+  readonly runId: string
+  readonly sender: AgentRecord
+  readonly channel: ChannelRecord
+  readonly message: MessageRecord
+  readonly knownAgentIds: ReadonlySet<string>
+  readonly leadAgentId: string | null
+}): string[] {
+  const { store, runId, sender, channel, message, knownAgentIds, leadAgentId } = params
+  if (channel.kind === 'dead_ends' || message.metadata?.['nonWake'] === true) {
+    return []
   }
-  return join(run.rootPath, '.sprawl', 'runs', run.id, bucket, safeChildId)
+
+  const sleepingAgents = store.listAgents(runId, { role: 'worker', status: 'sleeping' })
+  const candidates: string[] = []
+  for (const candidate of sleepingAgents) {
+    if (
+      shouldChannelMessageWakeAgent({
+        candidate,
+        channel,
+        message,
+        sender,
+        knownAgentIds,
+        leadAgentId,
+      })
+    ) {
+      candidates.push(candidate.id)
+    }
+  }
+  return candidates
 }
 
 export function parseOrThrow<T>(
@@ -166,6 +208,8 @@ export function normalizeFindingsCheckpointMetadata(params: {
     )
   }
 
+  const existingFindings = store.listChannelMessages(runId, targetChannel.id)
+  const latestExistingId = existingFindings.reduce((max, msg) => Math.max(max, msg.id), 0)
   const rawSupersedes =
     metadata['supersedesUpToMessageId'] ?? metadata['supersedes_up_to_message_id']
   let supersedesUpToMessageId: number
@@ -181,17 +225,23 @@ export function normalizeFindingsCheckpointMetadata(params: {
         { supersedesUpToMessageId: rawSupersedes },
       )
     }
+    if (latestExistingId === 0) {
+      throw new McpToolError(
+        'INVALID_INPUT',
+        'Cannot post findings_checkpoint on an empty #findings channel.',
+        { supersedesUpToMessageId: rawSupersedes },
+      )
+    }
+    if (rawSupersedes > latestExistingId) {
+      throw new McpToolError(
+        'INVALID_INPUT',
+        `findings_checkpoint metadata.supersedesUpToMessageId (${String(rawSupersedes)}) cannot exceed the latest existing #findings message ID (${String(latestExistingId)}).`,
+        { supersedesUpToMessageId: rawSupersedes, latestExistingId },
+      )
+    }
     supersedesUpToMessageId = rawSupersedes
   } else {
-    const existingFindings = store.listChannelMessages(runId, targetChannel.id)
-    let latestFindingId: number | null = null
-    for (let i = existingFindings.length - 1; i >= 0; i -= 1) {
-      const msg = existingFindings[i]
-      if (msg !== undefined && !isFindingsCheckpointMessage(msg)) {
-        latestFindingId = msg.id
-        break
-      }
-    }
+    const latestFindingId = findLatestNonCheckpointFindingId(existingFindings)
     if (latestFindingId === null) {
       throw new McpToolError(
         'INVALID_INPUT',

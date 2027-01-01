@@ -2,15 +2,12 @@ import { randomUUID } from 'node:crypto'
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite'
 import { getAgent, listAgentsByRun } from '@/store/agent-repo'
 import { withTransaction } from '@/store/database'
+import { FINDINGS_CHECKPOINT_KIND } from '@/store/findings-checkpoint'
 import {
-  DEFAULT_RECENT_FINDINGS_FALLBACK_LIMIT,
-  findLatestFindingsCheckpoint,
-  selectFindingsForPromptContext,
-  type SelectedFindingsContext,
-} from '@/store/findings-checkpoint'
-import {
+  BRANCH_FOLD_KIND,
   buildRunAddressingContext,
   extractMessageWakeTargeting,
+  FOLDED_CHILD_ID_KEY,
   isAgentSubscribedToChannel,
 } from '@/store/mentions'
 import { mapChannelRow, mapMessageReadRow, mapMessageRow } from '@/store/row-mappers'
@@ -508,7 +505,7 @@ export function listUnreadChannelMessages(
     ? "AND COALESCE(json_extract(m.metadata_json, '$.nonWake'), 0) != 1"
     : ''
   const foldedClause = excludeFolded
-    ? "AND json_extract(m.metadata_json, '$.foldedChildId') IS NULL"
+    ? `AND json_extract(m.metadata_json, '$.${FOLDED_CHILD_ID_KEY}') IS NULL`
     : ''
 
   const rows = db
@@ -615,7 +612,7 @@ function scanUnreadMentions(params: ScanUnreadMentionsParams): UnreadCrossBranch
        WHERE m.run_id = ?
          AND ${channelWhereClause}
          AND COALESCE(json_extract(m.metadata_json, '$.nonWake'), 0) != 1
-         AND json_extract(m.metadata_json, '$.foldedChildId') IS NULL
+         AND json_extract(m.metadata_json, '$.${FOLDED_CHILD_ID_KEY}') IS NULL
          AND (m.metadata_json IS NOT NULL OR instr(m.body, '@') > 0)
        ORDER BY m.id ASC`,
     )
@@ -717,8 +714,8 @@ export function listUnreadCrossBranchMentions(
 }
 
 const NON_FOLDABLE_MESSAGE_KINDS = new Set([
-  'branch_fold',
-  'findings_checkpoint',
+  BRANCH_FOLD_KIND,
+  FINDINGS_CHECKPOINT_KIND,
   'human_message',
   'human_steer',
   'human_follow_up',
@@ -803,14 +800,14 @@ export function markChannelMessagesFolded(
       if (typeof kind === 'string' && NON_FOLDABLE_MESSAGE_KINDS.has(kind)) {
         continue
       }
-      const existingFold = parsedMeta['foldedChildId']
+      const existingFold = parsedMeta[FOLDED_CHILD_ID_KEY]
       if (typeof existingFold === 'string' && existingFold.trim().length > 0) {
         continue
       }
 
       const nextMeta: Record<string, unknown> = {
         ...parsedMeta,
-        foldedChildId: options.foldedChildId,
+        [FOLDED_CHILD_ID_KEY]: options.foldedChildId,
         ...(options.foldedByMessageId !== undefined
           ? { foldedByMessageId: options.foldedByMessageId }
           : {}),
@@ -821,45 +818,4 @@ export function markChannelMessagesFolded(
 
     return updatedIds
   })
-}
-
-/**
- * Returns the latest `findings_checkpoint` message in `channelId` (if any),
- * preserving complete immutable `#findings` history in SQLite.
- */
-export function getLatestFindingsCheckpoint(
-  db: DatabaseSync,
-  runId: string,
-  channelId: string,
-): MessageRecord | null {
-  const row = db
-    .prepare(
-      `SELECT *
-       FROM messages
-       WHERE run_id = ?
-         AND channel_id = ?
-         AND json_extract(metadata_json, '$.kind') = 'findings_checkpoint'
-       ORDER BY id DESC
-       LIMIT 1`,
-    )
-    .get(runId, channelId)
-  if (row) {
-    return mapMessageRow(row)
-  }
-  return findLatestFindingsCheckpoint(listChannelMessages(db, runId, channelId))
-}
-
-/**
- * Reads `#findings` for prompt injection using `[latest findings_checkpoint + delta after
- * supersedesUpToMessageId]` when a checkpoint exists, or the latest `fallbackLimit` entries
- * otherwise, while SQLite retains full immutable history.
- */
-export function listCompactedFindings(
-  db: DatabaseSync,
-  runId: string,
-  channelId: string,
-  fallbackLimit: number = DEFAULT_RECENT_FINDINGS_FALLBACK_LIMIT,
-): SelectedFindingsContext {
-  const allFindings = listChannelMessages(db, runId, channelId)
-  return selectFindingsForPromptContext(allFindings, fallbackLimit)
 }

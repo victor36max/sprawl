@@ -1104,7 +1104,7 @@ describe('InspectorPane', () => {
     }
   })
 
-  it('renders findings_checkpoint sheets with CHECKPOINT badge while retaining full immutable findings across 60/90/140 cols and NO_COLOR', () => {
+  it('renders findings_checkpoint sheets with neutral CHECKPOINT styling (no FILTRATION) while retaining full immutable findings across 60/90/140 cols and Dark/Light/NO_COLOR', () => {
     const state = makeInspectorState({
       findings: [
         {
@@ -1128,7 +1128,7 @@ describe('InspectorPane', () => {
           isCheckpoint: true,
           supersedesUpToMessageId: 1,
           statusTag: 'through #1 · 3m ago',
-          body: 'Distilled checkpoint preserving early lock inversion finding.',
+          body: 'Earlier superseded checkpoint preserving early lock inversion finding.',
           createdAt: '2026-12-30T10:03:00.000Z',
           ageLabel: '3m ago',
         },
@@ -1143,37 +1143,71 @@ describe('InspectorPane', () => {
           createdAt: '2026-12-30T10:05:00.000Z',
           ageLabel: '1m ago',
         },
+        {
+          id: 4,
+          channelKind: 'findings',
+          agentId: 'a0',
+          senderLabel: 'a0 (agy)',
+          harness: 'agy',
+          badge: 'CHECKPOINT',
+          isCheckpoint: true,
+          supersedesUpToMessageId: 3,
+          statusTag: 'through #3 · 30s ago',
+          body: 'Latest distilled checkpoint covering #1 through #3.',
+          createdAt: '2026-12-30T10:06:00.000Z',
+          ageLabel: '30s ago',
+        },
       ],
     })
 
-    for (const color of ['truecolor', 'none'] as const) {
-      const theme = createExposureTheme({ color })
-      const pane = new InspectorPane(
-        state,
-        state.agents[0],
-        'findings',
-        { channel: 0, findings: 3, deadEnds: 0, stream: 0 },
-        theme,
-        { onSelectPane: () => {} },
-        'wide',
-      )
+    const themes = [
+      { theme: createExposureTheme({ color: 'truecolor', appearance: 'dark' }), noColor: false },
+      { theme: createExposureTheme({ color: 'truecolor', appearance: 'light' }), noColor: false },
+      { theme: createExposureTheme({ color: 'none' }), noColor: true },
+    ] as const
 
-      for (const width of [60, 90, 140]) {
-        const lines = pane.findingsView.render(width)
-        for (const line of lines) {
-          expect(visibleWidth(line)).toBeLessThanOrEqual(width)
-          if (color === 'none') {
-            expect(line).not.toContain('\u001b[')
+    for (const { theme, noColor } of themes) {
+      const filtrationFg = theme.fgAnsi('FILTRATION')
+      const filtrationSheetBg =
+        theme.style('X', undefined, 'FILTRATION_SHEET_BG').split('X')[0] ?? ''
+
+      for (const status of ['running', 'completed'] as const) {
+        const pane = new InspectorPane(
+          { ...state, status },
+          state.agents[0],
+          'findings',
+          { channel: 0, findings: 4, deadEnds: 0, stream: 0 },
+          theme,
+          { onSelectPane: () => {} },
+          'wide',
+        )
+
+        for (const width of [60, 90, 140]) {
+          const lines = pane.findingsView.render(width)
+          for (const line of lines) {
+            expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+            if (noColor) {
+              expect(line).not.toContain('\u001b[')
+            }
           }
+          const raw = lines.join('\n')
+          if (!noColor) {
+            // Filtration-Only Accent Rule: checkpoint sheets (active, superseded, or passive)
+            // stay strictly neutral on Z4 and never paint FILTRATION / FILTRATION_SHEET_BG.
+            expect(raw).not.toContain(filtrationFg)
+            expect(raw).not.toContain(filtrationSheetBg)
+          }
+          const plain = lines.map(stripTerminalSequences).join('\n')
+          expect(plain).toContain('FINDING #f1')
+          expect(plain).toContain('CHECKPOINT')
+          expect(plain).toContain('through #1 · 3m ago')
+          expect(plain).toContain('through #3 · 30s ago')
+          expect(plain).toContain('FINDING #f2')
+          expect(plain).toContain('Early foundational discovery')
+          expect(plain).toContain('Earlier superseded checkpoint')
+          expect(plain).toContain('Latest distilled checkpoint')
+          expect(plain).toContain('Follow-up measurement')
         }
-        const plain = lines.map(stripTerminalSequences).join('\n')
-        expect(plain).toContain('FINDING #f1')
-        expect(plain).toContain('CHECKPOINT')
-        expect(plain).toContain('through #1 · 3m ago')
-        expect(plain).toContain('FINDING #f2')
-        expect(plain).toContain('Early foundational discovery')
-        expect(plain).toContain('Distilled checkpoint')
-        expect(plain).toContain('Follow-up measurement')
       }
     }
   })

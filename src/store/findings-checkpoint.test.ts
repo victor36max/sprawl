@@ -6,6 +6,7 @@ import {
   FINDINGS_COMPACTION_BYTES_THRESHOLD,
   FINDINGS_COMPACTION_ENTRY_THRESHOLD,
   findLatestFindingsCheckpoint,
+  findLatestNonCheckpointFindingId,
   formatFindingsCompactionHint,
   getFindingsCheckpointSupersedesUpTo,
   isFindingsCheckpointMessage,
@@ -160,5 +161,56 @@ describe('store/findings-checkpoint', () => {
     expect(crossedBytes.uncompactedCount).toBe(1)
     expect(crossedBytes.latestFindingMessageId).toBe(15)
     expect(formatFindingsCompactionHint(crossedBytes)).toContain('supersedesUpToMessageId: 15')
+  })
+
+  it('defensively clamps out-of-range supersedesUpToMessageId below checkpoint.id so future findings are never hidden', () => {
+    const f1 = makeFinding(1, 'Early finding #1')
+    const badCheckpoint = makeFinding(
+      2,
+      'Checkpoint with future supersedesUpToMessageId',
+      {
+        kind: FINDINGS_CHECKPOINT_KIND,
+        supersedesUpToMessageId: 999,
+        nonWake: true,
+      },
+      'a0 (agy-high)',
+    )
+    const selfPointerCheckpoint = makeFinding(
+      2,
+      'Checkpoint pointing to itself',
+      {
+        kind: FINDINGS_CHECKPOINT_KIND,
+        supersedesUpToMessageId: 2,
+        nonWake: true,
+      },
+      'a0 (agy-high)',
+    )
+    const idOneCheckpoint = makeFinding(
+      1,
+      'Checkpoint at message id 1',
+      {
+        kind: FINDINGS_CHECKPOINT_KIND,
+        supersedesUpToMessageId: 50,
+        nonWake: true,
+      },
+      'a0 (agy-high)',
+    )
+    const f3 = makeFinding(3, 'Post-checkpoint finding #3')
+    const f4 = makeFinding(4, 'Post-checkpoint finding #4')
+
+    expect(getFindingsCheckpointSupersedesUpTo(badCheckpoint)).toBe(1)
+    expect(getFindingsCheckpointSupersedesUpTo(selfPointerCheckpoint)).toBe(1)
+    expect(getFindingsCheckpointSupersedesUpTo(idOneCheckpoint)).toBe(0)
+
+    const selected = selectFindingsForPromptContext([f1, badCheckpoint, f3, f4])
+    expect(selected.checkpoint?.id).toBe(2)
+    expect(selected.supersedesUpToMessageId).toBe(1)
+    expect(selected.deltaFindings.map((m) => m.id)).toEqual([3, 4])
+
+    const compaction = evaluateFindingsCompactionNeed([f1, badCheckpoint, f3, f4])
+    expect(compaction.uncompactedCount).toBe(2)
+    expect(compaction.latestFindingMessageId).toBe(4)
+    expect(findLatestNonCheckpointFindingId([f1, badCheckpoint])).toBe(1)
+    expect(findLatestNonCheckpointFindingId([badCheckpoint])).toBeNull()
   })
 })

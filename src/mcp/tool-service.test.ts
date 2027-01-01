@@ -1861,6 +1861,18 @@ describe('SprawlToolService stateful lifecycle', () => {
         ),
       ).rejects.toMatchObject({ code: 'INVALID_INPUT' })
 
+      // Rejects supersedesUpToMessageId above the latest existing #findings message ID
+      await expect(
+        service.postMessage(
+          { runId: run.id, agentId: a0.id },
+          {
+            channel: 'findings',
+            body: 'Future pointer checkpoint',
+            metadata: { kind: 'findings_checkpoint', supersedesUpToMessageId: f2.message.id + 1 },
+          },
+        ),
+      ).rejects.toMatchObject({ code: 'INVALID_INPUT' })
+
       // Valid lead checkpoint defaults supersedesUpToMessageId to latest finding and forces nonWake: true
       const cp = await service.postMessage(
         { runId: run.id, agentId: a0.id },

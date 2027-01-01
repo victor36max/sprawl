@@ -14,6 +14,7 @@ import {
 import {
   defaultChildId,
   defaultChildWorkspacePath,
+  findChannelWakeCandidates,
   formatPruneSummary,
   formatSenderLabel,
   normalizeFindingsCheckpointMetadata,
@@ -58,7 +59,6 @@ import {
   mergeDeadEndMetadata,
   normalizeFalsifierFindingsMessage,
   resolveMessageAddressing,
-  shouldChannelMessageWakeAgent,
   type DeadEndOverrideRecord,
   type PriorDeadEnd,
   type SprawlStore,
@@ -270,29 +270,15 @@ export class SprawlToolService {
     knownAgentIds: ReadonlySet<string>,
     leadAgentId: string | null,
   ): string[] {
-    if (channel.kind === 'dead_ends' || message.metadata?.['nonWake'] === true) {
-      return []
-    }
-
-    const sleepingAgents = this.store.listAgents(runId, { role: 'worker', status: 'sleeping' })
-    const candidates: string[] = []
-
-    for (const candidate of sleepingAgents) {
-      if (
-        shouldChannelMessageWakeAgent({
-          candidate,
-          channel,
-          message,
-          sender,
-          knownAgentIds,
-          leadAgentId,
-        })
-      ) {
-        candidates.push(candidate.id)
-      }
-    }
-
-    return candidates
+    return findChannelWakeCandidates({
+      store: this.store,
+      runId,
+      sender,
+      channel,
+      message,
+      knownAgentIds,
+      leadAgentId,
+    })
   }
 
   async postMessage(

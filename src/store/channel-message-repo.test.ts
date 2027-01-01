@@ -7,11 +7,9 @@ import {
   createScopedChannelForParent,
   getChannelByName,
   getChannelsByRun,
-  getLatestFindingsCheckpoint,
   getMessageReadWatermark,
   getSubscribedChannelsForAgent,
   listChannelMessages,
-  listCompactedFindings,
   listUnreadChannelMessages,
   listUnreadCrossBranchMentions,
   markChannelMessagesFolded,
@@ -20,6 +18,10 @@ import {
   setChannelOwner,
 } from '@/store/channel-message-repo'
 import { openDatabase } from '@/store/database'
+import {
+  findLatestFindingsCheckpoint,
+  selectFindingsForPromptContext,
+} from '@/store/findings-checkpoint'
 import { createRunWithDefaultChannels } from '@/store/run-repo'
 import { DEFAULT_CHANNEL_NAMES, StoreNotFoundError, StoreValidationError } from '@/store/types'
 
@@ -532,16 +534,12 @@ describe('channel and message repository: subscriptions and atomic watermarks', 
         body: 'Post-checkpoint finding #3',
       })
 
-      expect(getLatestFindingsCheckpoint(db, run.id, channels.findings.id)?.id).toBe(cp.id)
-      const compacted = listCompactedFindings(db, run.id, channels.findings.id)
+      const allFindings = listChannelMessages(db, run.id, channels.findings.id)
+      expect(findLatestFindingsCheckpoint(allFindings)?.id).toBe(cp.id)
+      const compacted = selectFindingsForPromptContext(allFindings)
       expect(compacted.checkpoint?.id).toBe(cp.id)
       expect(compacted.deltaFindings.map((m) => m.id)).toEqual([f3.id])
-      expect(listChannelMessages(db, run.id, channels.findings.id).map((m) => m.id)).toEqual([
-        f1.id,
-        f2.id,
-        cp.id,
-        f3.id,
-      ])
+      expect(allFindings.map((m) => m.id)).toEqual([f1.id, f2.id, cp.id, f3.id])
     } finally {
       db.close()
     }
