@@ -48,7 +48,7 @@ describe('detectAvailableHarnesses', () => {
           pathEntries: [dir],
           platform: 'linux',
           ...(process.platform === 'win32'
-            ? { isExecutable: (filePath: string) => filePath !== nonExecAgy }
+            ? { isExecutable: (filePath: string) => filePath === piPath || filePath === codexPath }
             : {}),
         }),
       ).toEqual(['pi', 'codex'])
