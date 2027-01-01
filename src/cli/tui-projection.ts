@@ -32,6 +32,7 @@ import {
   type ExposureState,
   type HumanDeliveryBadge,
   type RepoDiffStatsView,
+  type RunUsageView,
   type StreamEntryView,
 } from '@/tui/index'
 import { type PromoteResult, REPORT_FILENAME, WINNER_PATCH_FILENAME } from '@/workspace/index'
@@ -1010,6 +1011,23 @@ export interface ProjectAgentNodeViewParams {
   readonly liveActivity?: AgentLiveActivityView
 }
 
+export function aggregateRunUsage(agents: readonly AgentRecord[]): RunUsageView {
+  let tokensIn = 0
+  let tokensOut = 0
+  let costUsd = 0
+  for (const agent of agents) {
+    tokensIn += agent.tokensIn
+    tokensOut += agent.tokensOut
+    costUsd += agent.costUsd
+  }
+  return {
+    tokensIn,
+    tokensOut,
+    totalTokens: tokensIn + tokensOut,
+    costUsd,
+  }
+}
+
 export function projectAgentNodeView(params: ProjectAgentNodeViewParams): AgentNodeView {
   const {
     agent,
@@ -1022,6 +1040,7 @@ export function projectAgentNodeView(params: ProjectAgentNodeViewParams): AgentN
     errorReason,
     liveActivity,
   } = params
+  const totalTokens = agent.tokensIn + agent.tokensOut
 
   return {
     id: agent.id,
@@ -1040,6 +1059,14 @@ export function projectAgentNodeView(params: ProjectAgentNodeViewParams): AgentN
       ? { stallSpawnCount }
       : {}),
     ageLabel: formatRelativeAge(agent.lastActivityAt, nowMs),
+    ...(totalTokens > 0 || agent.costUsd > 0
+      ? {
+          tokensIn: agent.tokensIn,
+          tokensOut: agent.tokensOut,
+          totalTokens,
+          costUsd: agent.costUsd,
+        }
+      : {}),
     ...(errorReason !== undefined ? { errorReason } : {}),
     ...(agent.scopedChannelId !== null ? { scopedChannelId: agent.scopedChannelId } : {}),
     ...(scopedChannelName !== undefined ? { scopedChannelName } : {}),
@@ -1054,7 +1081,9 @@ export function buildReadOnlyInspectState(
   run: RunRecord,
   nowMs: number = Date.now(),
 ): ExposureState {
-  const workers = store.listAgents(run.id, { role: 'worker' })
+  const allAgents = store.listAgents(run.id)
+  const workers = allAgents.filter((agent) => agent.role === 'worker')
+  const usage = aggregateRunUsage(allAgents)
   const channels = store.getChannelsByRun(run.id)
   const channelNameById = new Map<string, string>(
     channels.map((channel) => [channel.id, channel.name]),
@@ -1114,6 +1143,7 @@ export function buildReadOnlyInspectState(
     currentDepth,
     maxDepth: run.maxDepth,
     elapsedLabel: formatElapsedLabel(Number.isNaN(elapsedMs) ? 0 : elapsedMs),
+    usage,
     agents,
     channelMessages,
     findings,

@@ -2735,6 +2735,84 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
       }
     }
   })
+
+  it('renders live token & spend telemetry across Top Strip, wide Agent Tree, and Result View in VirtualTerminal for 60/90/140 cols across dark/light/NO_COLOR', () => {
+    const baseRunning = createRunningState({
+      usage: {
+        tokensIn: 120_000,
+        tokensOut: 62_000,
+        totalTokens: 182_000,
+        costUsd: 1.42,
+      },
+      agents: [
+        {
+          id: 'a0',
+          parentId: null,
+          depth: 0,
+          hypothesis: 'Coordinate latency investigation',
+          harness: 'claude',
+          status: 'sleeping',
+          ageLabel: '12m',
+          tokensIn: 80_000,
+          tokensOut: 40_000,
+          totalTokens: 120_000,
+          costUsd: 0.92,
+        },
+        {
+          id: 'a1',
+          parentId: 'a0',
+          depth: 1,
+          hypothesis: 'Profile lock contention',
+          harness: 'agy',
+          status: 'running',
+          ageLabel: '6m',
+          tokensIn: 40_000,
+          tokensOut: 22_000,
+          totalTokens: 62_000,
+          costUsd: 0.5,
+        },
+      ],
+    })
+
+    for (const mode of [
+      { color: 'truecolor' as const, appearance: 'dark' as const },
+      { color: 'truecolor' as const, appearance: 'light' as const },
+      { color: 'none' as const, appearance: 'dark' as const },
+    ]) {
+      for (const vp of [
+        { w: 60, h: 24 },
+        { w: 90, h: 28 },
+        { w: 140, h: 32 },
+      ]) {
+        const term = new VirtualTerminal({ columns: vp.w, rows: vp.h })
+        const app = new ExposureRecordTui({
+          state: baseRunning,
+          terminal: term,
+          themeOptions: { ...mode, disableTerminalColorQuery: true },
+        })
+        const frame = app.renderFrame(vp.w, vp.h)
+        for (const line of frame) {
+          expect(visibleWidth(line)).toBeLessThanOrEqual(vp.w)
+          if (mode.color === 'none') {
+            expect(line).not.toContain('\u001b[38;')
+            expect(line).not.toContain('\u001b[48;')
+          }
+        }
+        const topPlain = stripTerminalSequences(frame[0] ?? '')
+        const fullPlain = frame.map(stripTerminalSequences).join('\n')
+        if (vp.w >= 90) {
+          expect(topPlain).toContain('182k tok · $1.42')
+        } else {
+          expect(topPlain).not.toContain('182k tok')
+        }
+        if (vp.w === 140) {
+          expect(fullPlain).toContain('120k · sleep')
+          expect(fullPlain).toContain('62k · run')
+        }
+        app.stop(false)
+      }
+    }
+  })
 })
 
 function clickNeedle(term: VirtualTerminal, lines: readonly string[], needle: string): void {

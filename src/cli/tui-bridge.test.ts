@@ -2927,4 +2927,112 @@ describe('TuiOrchestratorBridge', () => {
     expect(frame).not.toContain('[exp]')
     bridge.stop(false)
   })
+
+  it('projects live SQLite token and spend usage into Top Strip and Agent Tree during active runs', () => {
+    const store = createStore()
+    const created = store.createRun({
+      id: 'run-live-usage',
+      prompt: 'Live token visibility',
+      mode: 'non-repo',
+      workspaceMode: 'sandbox',
+      rootPath: '/tmp/live-usage',
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 6,
+      maxConcurrent: 2,
+    })
+
+    const a0 = store.createAgent({
+      id: 'a0',
+      runId: created.run.id,
+      depth: 0,
+      hypothesis: 'Lead',
+      angle: 'Coord',
+      profileName: 'claude',
+      harness: 'claude',
+      status: 'sleeping',
+      workspacePath: '/tmp/live-usage/a0',
+      scopedChannelId: created.channels.rootScoped.id,
+    })
+    const a1 = store.createAgent({
+      id: 'a1',
+      runId: created.run.id,
+      parentId: a0.id,
+      depth: 1,
+      hypothesis: 'Heavy branch',
+      angle: 'Branch 1',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'running',
+      workspacePath: '/tmp/live-usage/a1',
+      scopedChannelId: created.channels.rootScoped.id,
+    })
+
+    store.recordAgentUsage(a0.id, { tokensIn: 100_000, tokensOut: 40_000, costUsd: 0 })
+    store.recordAgentUsage(a1.id, { tokensIn: 30_000, tokensOut: 12_000, costUsd: 0 })
+
+    const listeners = new Set<(event: OrchestratorEvent) => void>()
+    const terminal = new VirtualTerminal({ columns: 140, rows: 28 })
+    const bridge = new TuiOrchestratorBridge({
+      store,
+      orchestrator: {
+        onEvent: (listener) => {
+          listeners.add(listener)
+          return () => listeners.delete(listener)
+        },
+        getRunId: () => created.run.id,
+        getSnapshot: () => {
+          throw new Error('not started')
+        },
+        steer: vi.fn(async () => {
+          throw new Error('unused')
+        }),
+        pruneBranch: vi.fn(async () => []),
+        expandAgent: vi.fn(async () => ({
+          parent: a0,
+          scopedChannel: created.channels.rootScoped,
+          children: [],
+          remainingAgentBudget: 4,
+        })),
+        pause: vi.fn(async () => {}),
+        cancel: vi.fn(async () => {}),
+      },
+      initialRunId: created.run.id,
+      terminal,
+      themeOptions: { color: 'none' },
+      writeOutput: () => {},
+      tickIntervalMs: 0,
+    })
+    bridge.start()
+
+    // Subscription zero-cost run shows tokens without $0.00
+    expect(bridge.app.getState().usage).toEqual({
+      tokensIn: 130_000,
+      tokensOut: 52_000,
+      totalTokens: 182_000,
+      costUsd: 0,
+    })
+    const subFrame = bridge.app.renderFrame(140, 28).map(stripTerminalSequences).join('\n')
+    expect(subFrame).toContain('182k tok')
+    expect(subFrame).not.toContain('$0.00')
+    expect(subFrame).toContain('140k · sleep')
+    expect(subFrame).toContain('42k · run')
+
+    // Metered update surfaces USD on next turn event
+    store.recordAgentUsage(a1.id, { tokensIn: 10_000, tokensOut: 8_000, costUsd: 1.42 })
+    for (const listener of listeners) {
+      listener({
+        type: 'agent_turn_completed',
+        runId: created.run.id,
+        timestamp: '2027-01-01T12:02:00.000Z',
+        agentId: a1.id,
+        turnCount: 1,
+      })
+    }
+    const meteredFrame = bridge.app.renderFrame(140, 28).map(stripTerminalSequences).join('\n')
+    expect(meteredFrame).toContain('200k tok · $1.42')
+    expect(meteredFrame).toContain('60k · run')
+
+    bridge.stop(false)
+  })
 })

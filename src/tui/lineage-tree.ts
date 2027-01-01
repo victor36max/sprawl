@@ -15,9 +15,27 @@ import {
   buildTreeRows,
   type ExposureState,
   type FlattenedTreeRow,
+  formatCompactTokenCount,
   isTerminalAgentStatus,
   isTerminalRunStatus,
 } from './types'
+
+const WIDE_TREE_TOKEN_MIN_WIDTH = 44
+
+function getAgentTotalTokens(agent: AgentNodeView): number {
+  if (agent.totalTokens !== undefined && Number.isFinite(agent.totalTokens)) {
+    return Math.max(0, Math.round(agent.totalTokens))
+  }
+  const tokensIn =
+    agent.tokensIn !== undefined && Number.isFinite(agent.tokensIn)
+      ? Math.max(0, agent.tokensIn)
+      : 0
+  const tokensOut =
+    agent.tokensOut !== undefined && Number.isFinite(agent.tokensOut)
+      ? Math.max(0, agent.tokensOut)
+      : 0
+  return Math.round(tokensIn + tokensOut)
+}
 
 /**
  * Formats a compact neutral role marker (`[exp]`, `[fals]`, `[syn]`) for child Lineage rows.
@@ -69,8 +87,12 @@ export class LineageTreeHeaderComponent implements Component {
     }
 
     const compact = safeWidth <= 36
+    const showTokens = safeWidth >= WIDE_TREE_TOKEN_MIN_WIDTH
     const left = this.theme.style(compact ? 'AGENTS' : ' AGENT TREE', 'Z8')
-    const right = this.theme.style(compact ? 'ST · AGE' : 'STATUS · AGE ', 'Z8')
+    const right = this.theme.style(
+      compact ? 'ST · AGE' : showTokens ? 'TOK · STATUS · AGE ' : 'STATUS · AGE ',
+      'Z8',
+    )
     const headerRow = this.theme.alignLeftRight(left, right, safeWidth, 'Z1')
     const ruleRow = this.theme.paintLine(
       this.theme.style('─'.repeat(safeWidth), 'Z5'),
@@ -155,7 +177,7 @@ export class LineageTreeRowsComponent implements Component {
     return agent.isStalled === true && !isTerminalAgentStatus(agent.status)
   }
 
-  private formatRightGutter(row: FlattenedTreeRow, compact: boolean): string {
+  private formatRightGutter(row: FlattenedTreeRow, compact: boolean, showTokens: boolean): string {
     const { agent } = row
     const { theme } = this
 
@@ -169,9 +191,20 @@ export class LineageTreeRowsComponent implements Component {
       return theme.style(spawnText, 'FILTRATION', undefined, { bold: true })
     }
 
+    const totalTokens = showTokens ? getAgentTotalTokens(agent) : 0
+    const tokenPrefix =
+      totalTokens > 0
+        ? `${theme.style(
+            formatCompactTokenCount(totalTokens),
+            row.isStruck ? 'Z7' : 'Z8',
+            undefined,
+            row.isStruck ? { strikethrough: true } : {},
+          )}${theme.style(' · ', row.isStruck ? 'Z7' : 'Z6', undefined, row.isStruck ? { strikethrough: true } : {})}`
+        : ''
+
     if (agent.status === 'failed') {
       const label = compact ? 'FAIL' : `FAIL · ${agent.ageLabel}`
-      return theme.style(label, 'Z7', undefined, { bold: true })
+      return `${tokenPrefix}${theme.style(label, 'Z7', undefined, { bold: true })}`
     }
 
     const statusLabel =
@@ -190,7 +223,7 @@ export class LineageTreeRowsComponent implements Component {
     const combined = `${statusLabel} · ${agent.ageLabel}`
 
     if (row.isStruck) {
-      return theme.style(combined, 'Z7', undefined, { strikethrough: true })
+      return `${tokenPrefix}${theme.style(combined, 'Z7', undefined, { strikethrough: true })}`
     }
     const isWaiting = agent.status === 'sleeping' || agent.status === 'queued'
     const styledStatus = agent.isLeading
@@ -198,6 +231,8 @@ export class LineageTreeRowsComponent implements Component {
       : isWaiting
         ? theme.style(combined, 'Z8')
         : theme.style(combined, 'Z9')
+
+    const statusWithTokens = `${tokenPrefix}${styledStatus}`
 
     if (isWaiting) {
       const unreadMentions = agent.unreadMentions ?? 0
@@ -208,10 +243,10 @@ export class LineageTreeRowsComponent implements Component {
             ? 'Z10'
             : 'FILTRATION'
         const styledMention = theme.style(mentionLabel, mentionToken, undefined, { bold: true })
-        return `${styledMention} ${styledStatus}`
+        return `${styledMention} ${statusWithTokens}`
       }
     }
-    return styledStatus
+    return statusWithTokens
   }
 
   private renderRow(row: FlattenedTreeRow, width: number): string {
@@ -219,6 +254,7 @@ export class LineageTreeRowsComponent implements Component {
     const { theme } = this
     const isSelected = agent.id === this.selectedAgentId
     const compact = width <= 36
+    const showTokens = width >= WIDE_TREE_TOKEN_MIN_WIDTH
     const rowBg = isSelected ? 'Z5' : 'Z1'
 
     const marker = isSelected ? theme.style('▎', 'FILTRATION', undefined, { bold: true }) : ' '
@@ -232,7 +268,7 @@ export class LineageTreeRowsComponent implements Component {
       isSelected && (hatchState === 'leading' || this.isEffectivelyStalled(agent)),
       isPulsingRunning ? getExposureCadenceGlyph(this.cadenceFrame ?? 0) : undefined,
     )
-    const rightGutter = this.formatRightGutter(row, compact)
+    const rightGutter = this.formatRightGutter(row, compact, showTokens)
     const paddedRight = compact ? rightGutter : `${rightGutter} `
     const rightWidth = visibleWidth(paddedRight)
 

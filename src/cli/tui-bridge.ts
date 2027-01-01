@@ -5,6 +5,7 @@ import {
   normalizeToolResultStreamPayload,
 } from '@/adapters/tool-summary'
 import {
+  aggregateRunUsage,
   buildLiveCompletionSummary,
   compareChannelMessagesByTime,
   computeWaitingUnreadMentions,
@@ -887,7 +888,9 @@ export class TuiOrchestratorBridge {
       // Orchestrator may not have initialized its snapshot yet during booting.
     }
 
-    const workers = this.store.listAgents(run.id, { role: 'worker' })
+    const allAgents = this.store.listAgents(run.id)
+    const workers = allAgents.filter((agent) => agent.role === 'worker')
+    const usage = aggregateRunUsage(allAgents)
     const channels = this.store.getChannelsByRun(run.id)
     const channelNameById = new Map<string, string>(
       channels.map((channel) => [channel.id, channel.name]),
@@ -1024,6 +1027,7 @@ export class TuiOrchestratorBridge {
       currentDepth,
       maxDepth: run.maxDepth,
       elapsedLabel: formatElapsedLabel(elapsedMs),
+      usage,
       capsReached: this.capsReached || totalWorkers >= run.maxAgents,
       agents: agentViews,
       channelMessages: mergedChannelMessages,

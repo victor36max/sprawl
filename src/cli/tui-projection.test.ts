@@ -1678,4 +1678,78 @@ describe('cli/tui-projection', () => {
       store.close()
     }
   })
+
+  it('aggregates run-level and per-agent token and spend telemetry in buildReadOnlyInspectState', () => {
+    const root = makeTempDir('sprawl-proj-usage-')
+    const runDir = resolveRunDirectory('run-proj-usage', { cwd: root, homeDir: root })
+    const store = SprawlStore.openForRunDir(runDir, {
+      clock: () => new Date('2027-01-01T12:00:00.000Z'),
+    })
+
+    try {
+      const { run, channels } = store.createRun({
+        id: 'run-proj-usage',
+        prompt: 'Measure usage aggregation',
+        mode: 'non-repo',
+        workspaceMode: 'sandbox',
+        rootPath: root,
+        branchFactor: 2,
+        maxDepth: 2,
+        maxAgents: 6,
+        maxConcurrent: 2,
+      })
+
+      const a0 = store.createAgent({
+        id: 'a0',
+        runId: run.id,
+        depth: 0,
+        hypothesis: 'Lead',
+        angle: 'Coord',
+        profileName: 'claude',
+        harness: 'claude',
+        status: 'completed',
+        workspacePath: root,
+        scopedChannelId: channels.rootScoped.id,
+      })
+      const a1 = store.createAgent({
+        id: 'a1',
+        runId: run.id,
+        parentId: a0.id,
+        depth: 1,
+        hypothesis: 'Branch 1',
+        angle: 'Angle 1',
+        profileName: 'agy',
+        harness: 'agy',
+        status: 'completed',
+        workspacePath: root,
+        scopedChannelId: channels.rootScoped.id,
+      })
+
+      store.recordAgentUsage(a0.id, { tokensIn: 100_000, tokensOut: 40_000, costUsd: 1.15 })
+      store.recordAgentUsage(a1.id, { tokensIn: 20_000, tokensOut: 22_000, costUsd: 0.27 })
+
+      const state = buildReadOnlyInspectState(store, runDir, store.getRun(run.id)!)
+      expect(state.usage).toEqual({
+        tokensIn: 120_000,
+        tokensOut: 62_000,
+        totalTokens: 182_000,
+        costUsd: 1.42,
+      })
+      const byId = new Map(state.agents.map((a) => [a.id, a]))
+      expect(byId.get('a0')).toMatchObject({
+        tokensIn: 100_000,
+        tokensOut: 40_000,
+        totalTokens: 140_000,
+        costUsd: 1.15,
+      })
+      expect(byId.get('a1')).toMatchObject({
+        tokensIn: 20_000,
+        tokensOut: 22_000,
+        totalTokens: 42_000,
+        costUsd: 0.27,
+      })
+    } finally {
+      store.close()
+    }
+  })
 })
