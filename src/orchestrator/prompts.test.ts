@@ -700,6 +700,29 @@ describe('orchestrator/prompts', () => {
     expect(falsifierInit).toContain('Turn Budget:** 3 turn(s)')
     expect(falsifierInit).not.toContain('spawn children only if your slice splits cleanly')
 
+    const sharedFalsifierRun: RunRecord = { ...SAMPLE_RUN, workspaceMode: 'shared' }
+    const sharedFalsifierSys = buildWorkerSystemPrompt({
+      run: sharedFalsifierRun,
+      agent: { ...falsifierAgent, workspacePath: '/tmp/repo' },
+      parent: leadAgent,
+      sharedDir: '/tmp/repo/.sprawl/runs/run-1/shared',
+      agentSharedDir: '/tmp/repo/.sprawl/runs/run-1/shared/a2',
+    })
+    expect(sharedFalsifierSys).toContain('$SPRAWL_AGENT_SHARED_DIR')
+    expect(sharedFalsifierSys).not.toContain('isolated workspace')
+
+    const sharedFalsifierInit = buildWorkerInitialPrompt({
+      run: sharedFalsifierRun,
+      agent: { ...falsifierAgent, workspacePath: '/tmp/repo' },
+      parent: leadAgent,
+      findings: [],
+      deadEnds: [],
+      resumed: false,
+    })
+    expect(sharedFalsifierInit).toContain('$SPRAWL_AGENT_SHARED_DIR')
+    expect(sharedFalsifierInit).not.toContain('isolated worktree/sandbox')
+    expect(sharedFalsifierInit).not.toContain('isolated workspace')
+
     const synthesizerAgent: AgentRecord = {
       ...SAMPLE_AGENT,
       id: 'a3',

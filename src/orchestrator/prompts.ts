@@ -225,16 +225,20 @@ export function buildWorkerSystemPrompt(params: {
 
   const isFalsifier = agent.specialization === 'falsifier'
   const isSynthesizer = agent.specialization === 'synthesizer'
+  const falsifierWorkspacePhrase =
+    run.workspaceMode === 'shared'
+      ? 'the shared workspace (writing temporary repro scripts/artifacts into `$SPRAWL_AGENT_SHARED_DIR` without dirtying tracked files)'
+      : 'your isolated workspace'
   const roleLabel = agent.specialization !== null ? `role: \`${agent.specialization}\`, ` : ''
   const turnBudgetLine =
     agent.turnBudget !== null
       ? `- **Turn Budget:** ${String(agent.turnBudget)} turn(s) (\`max_turns\`)\n`
       : ''
   const spawnToolLine = isFalsifier
-    ? `- \`spawn_children\` — **Disabled for \`falsifier\` agents.** Do not fan out sub-children; run your repro tests or counterevidence checks directly inside your isolated workspace and report your \`[Falsification Verdict: FALSIFIED | SURVIVED]\` finding back to \`${LEAD_COORDINATOR_AGENT_ID}\`.`
+    ? `- \`spawn_children\` — **Disabled for \`falsifier\` agents.** Do not fan out sub-children; run your repro tests or counterevidence checks directly inside ${falsifierWorkspacePhrase} and report your \`[Falsification Verdict: FALSIFIED | SURVIVED]\` finding back to \`${LEAD_COORDINATOR_AGENT_ID}\`.`
     : `- \`spawn_children({ children })\` — If stuck or your sub-problem splits cleanly, spawn between 1 and ${String(run.branchFactor)} children (up to remaining agent budget) with genuinely distinct \`hypothesis\` and \`angle\` fields (optional \`kind?: "explorer" | "falsifier" | "synthesizer"\` and \`max_turns?: number\`; remaining depth budget: ${String(remainingDepth)}). Spawns duplicating prior \`#dead-ends\` are rejected unless \`override_dead_end_id\` and \`override_reason\` explain why \`reopen_if\` now holds. Spawning transitions you to sleeping coordinator mode until children report back.`
   const closingGuidance = isFalsifier
-    ? `Stay grounded: never issue ungrounded prose approval. Write and execute a concrete failing repro test/check in your isolated workspace or cite concrete file/line/primary-source counterevidence, report \`[Falsification Verdict: FALSIFIED]\` or \`[Falsification Verdict: SURVIVED]\` to \`#findings\` (or \`propose_solution\`), and call \`complete_branch({ summary })\` once done.`
+    ? `Stay grounded: never issue ungrounded prose approval. Write and execute a concrete failing repro test/check in ${falsifierWorkspacePhrase} or cite concrete file/line/primary-source counterevidence, report \`[Falsification Verdict: FALSIFIED]\` or \`[Falsification Verdict: SURVIVED]\` to \`#findings\` (or \`propose_solution\`), and call \`complete_branch({ summary })\` once done.`
     : isSynthesizer
       ? `Stay concrete: integrate verified \`#findings\`, complementary diffs, and artifacts cleanly without glossing over contradictions; verify the integrated state in your workspace, deliver your synthesized findings to \`#findings\`, and call \`complete_branch({ summary })\` once done.`
       : `Stay concrete: use \`"scoped"\` (\`#root\` / \`#cohort-*\`) for quick sibling/parent coordination; deliver your verified specialist findings and evidence to \`#findings\` so \`${LEAD_COORDINATOR_AGENT_ID}\` can verify and synthesize the final \`propose_solution\`; call \`complete_branch({ summary })\` once your track is done so it retires cleanly; log disproved approaches to \`#dead-ends\`; and never fabricate verification results.`
@@ -363,12 +367,19 @@ export function buildWorkerInitialPrompt(params: {
     )
   }
 
+  const falsifierWorkspaceLocation =
+    run.workspaceMode === 'shared'
+      ? 'the shared workspace (writing temporary repro scripts/artifacts into `$SPRAWL_AGENT_SHARED_DIR` without dirtying tracked files)'
+      : "your isolated worktree/sandbox (without dirtying `a0`'s workspace)"
+  const falsifierShortWorkspace =
+    run.workspaceMode === 'shared' ? 'shared workspace' : 'isolated workspace'
+
   if (agent.specialization === 'falsifier') {
     lines.push(
       '',
       '## Role Contract: Grounded Falsifier',
       '- **No Ungrounded Prose Approval:** Never approve, sign off, or critique based on hand-waving or prose intuition alone.',
-      "- **Require Concrete Counterevidence or Executed Checks:** In your isolated worktree/sandbox (without dirtying `a0`'s workspace), actively try to break the candidate solution/claim by writing and running a failing repro test, executable check, or boundary-case script — or, for architecture/legal/security/research claims, cite concrete `file:line` references, diff hunks, or primary-source counterevidence.",
+      `- **Require Concrete Counterevidence or Executed Checks:** In ${falsifierWorkspaceLocation}, actively try to break the candidate solution/claim by writing and running a failing repro test, executable check, or boundary-case script — or, for architecture/legal/security/research claims, cite concrete \`file:line\` references, diff hunks, or primary-source counterevidence.`,
       '- **No Recursive Fan-Out:** `spawn_children` is disabled for `falsifier` agents. Complete your check directly within your turn budget.',
       '- **Required Verdict Format:** Lead your `#findings` message (or `propose_solution` deliverable) with `[Falsification Verdict: FALSIFIED]` (if you produced a failing repro/check or concrete counterevidence) or `[Falsification Verdict: SURVIVED]` (only after documenting the exact checks/tests executed and edge cases probed), then call `complete_branch({ summary })`.',
     )
@@ -387,10 +398,10 @@ export function buildWorkerInitialPrompt(params: {
     '',
     resumed
       ? agent.specialization === 'falsifier'
-        ? `This run was resumed after an interruption. Inspect your isolated workspace state, check unread messages, complete your grounded falsification checks, report \`[Falsification Verdict: FALSIFIED]\` or \`[Falsification Verdict: SURVIVED]\` to \`#findings\`, and call \`complete_branch({ summary })\` so root lead \`${LEAD_COORDINATOR_AGENT_ID}\` can decide next steps.`
+        ? `This run was resumed after an interruption. Inspect your ${falsifierShortWorkspace} state, check unread messages, complete your grounded falsification checks, report \`[Falsification Verdict: FALSIFIED]\` or \`[Falsification Verdict: SURVIVED]\` to \`#findings\`, and call \`complete_branch({ summary })\` so root lead \`${LEAD_COORDINATOR_AGENT_ID}\` can decide next steps.`
         : `This run was resumed after an interruption. Inspect your current workspace state, check unread messages, and deliver verified specialist findings to \`#findings\` so root lead \`${LEAD_COORDINATOR_AGENT_ID}\` can verify and synthesize the final answer.`
       : agent.specialization === 'falsifier'
-        ? `Begin your grounded falsification pass inside your isolated workspace. Run concrete repro tests/checks or gather exact \`file:line\`/primary-source counterevidence, report \`[Falsification Verdict: FALSIFIED]\` or \`[Falsification Verdict: SURVIVED]\` to \`#findings\` (or \`propose_solution\`), and call \`complete_branch({ summary })\` once finished. Root lead \`${LEAD_COORDINATOR_AGENT_ID}\` owns final judging and \`propose_solution\`.`
+        ? `Begin your grounded falsification pass inside your ${falsifierShortWorkspace}. Run concrete repro tests/checks or gather exact \`file:line\`/primary-source counterevidence, report \`[Falsification Verdict: FALSIFIED]\` or \`[Falsification Verdict: SURVIVED]\` to \`#findings\` (or \`propose_solution\`), and call \`complete_branch({ summary })\` once finished. Root lead \`${LEAD_COORDINATOR_AGENT_ID}\` owns final judging and \`propose_solution\`.`
         : agent.specialization === 'synthesizer'
           ? `Begin integrating the relevant \`#findings\`, diffs, and artifacts in your workspace. Verify the combined result directly, post your clean synthesis and evidence to \`#findings\` (which notifies \`${LEAD_COORDINATOR_AGENT_ID}\`), and call \`complete_branch({ summary })\` once finished. Root lead \`${LEAD_COORDINATOR_AGENT_ID}\` owns final verification, judging, and calling \`propose_solution\`.`
           : `Begin investigating your assigned specialist track. Use \`"scoped"\` (\`#root\` / \`#cohort-*\`) for quick sibling/parent coordination, deliver your verified findings and concrete evidence to \`#findings\` (which notifies \`${LEAD_COORDINATOR_AGENT_ID}\`), call \`complete_branch({ summary })\` once your track is finished so your slot is freed cleanly while preserving your findings and workspace, log disproved paths to \`#dead-ends\`, and spawn children only if your slice splits cleanly. Root lead \`${LEAD_COORDINATOR_AGENT_ID}\` owns final verification, judging, and calling \`propose_solution\`.`,

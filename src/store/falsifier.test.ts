@@ -39,7 +39,7 @@ describe('store/falsifier', () => {
       expect(extractFalsificationVerdict('SURVIVED — 200 boundary probes passed.')).toBe('SURVIVED')
     })
 
-    it('detects affirmative counterevidence and negated SURVIVED as FALSIFIED', () => {
+    it('detects affirmative counterevidence, partial failures, and negated pass/SURVIVED as FALSIFIED', () => {
       expect(
         extractFalsificationVerdict('Found a counterexample via failing repro on empty payload.'),
       ).toBe('FALSIFIED')
@@ -52,6 +52,22 @@ describe('store/falsifier', () => {
       expect(
         extractFalsificationVerdict('Claim was refuted by primary source docs/spec.md:88.'),
       ).toBe('FALSIFIED')
+      expect(extractFalsificationVerdict('Ran 50 tests: 49 tests passed, 1 failed.')).toBe(
+        'FALSIFIED',
+      )
+      expect(extractFalsificationVerdict('10 checks passed, 2 failures.')).toBe('FALSIFIED')
+      expect(extractFalsificationVerdict('Not all tests passed.')).toBe('FALSIFIED')
+      expect(
+        extractFalsificationVerdict('Not all 12 checks passed — empty input threw TypeError.'),
+      ).toBe('FALSIFIED')
+      expect(extractFalsificationVerdict('Verification suite did not pass on empty payload.')).toBe(
+        'FALSIFIED',
+      )
+      expect(extractFalsificationVerdict('Boundary checks failed to pass on NaN input.')).toBe(
+        'FALSIFIED',
+      )
+      expect(extractFalsificationVerdict('Ran 50 tests: 49/50 tests passed.')).toBe('FALSIFIED')
+      expect(extractFalsificationVerdict('Ran 10 checks; passed 8 of 10 checks.')).toBe('FALSIFIED')
     })
 
     it('never inverts negated pass reports into FALSIFIED', () => {
@@ -78,6 +94,8 @@ describe('store/falsifier', () => {
       expect(
         extractFalsificationVerdict('Cannot reproduce the bug; 0 tests failed across 100 runs.'),
       ).toBe('SURVIVED')
+      expect(extractFalsificationVerdict('Ran 50 tests: 50 passed, 0 failed.')).toBe('SURVIVED')
+      expect(extractFalsificationVerdict('Ran 50 tests: 50/50 tests passed.')).toBe('SURVIVED')
     })
 
     it('returns undefined for inconclusive or ungrounded summaries instead of fabricating SURVIVED', () => {
@@ -104,6 +122,15 @@ describe('store/falsifier', () => {
       ).toBeUndefined()
       expect(
         extractFalsificationVerdict('Skipped suite due to missing fixture; no tests failed.'),
+      ).toBeUndefined()
+      expect(
+        extractFalsificationVerdict('Skipped suite due to missing fixture; 0 tests failed.'),
+      ).toBeUndefined()
+      expect(
+        extractFalsificationVerdict('Skipped suite due to missing fixture; 0 tests passed.'),
+      ).toBeUndefined()
+      expect(
+        extractFalsificationVerdict('Skipped suite due to missing fixture; no tests passed.'),
       ).toBeUndefined()
       expect(
         extractFalsificationVerdict('No counterexample / no failing test found.'),
