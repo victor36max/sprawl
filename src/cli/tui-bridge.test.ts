@@ -2677,4 +2677,125 @@ describe('TuiOrchestratorBridge', () => {
 
     wideBridge.stop(false)
   })
+
+  it('surfaces branch composition provenance (Composed: a1 + a2) on live deliverable_ready and [5] Result', () => {
+    const store = SprawlStore.open(':memory:')
+    openStores.push(store)
+    const created = store.createRun({
+      id: 'run-bridge-composed',
+      prompt: 'Compose a1 + a2',
+      mode: 'non-repo',
+      workspaceMode: 'sandbox',
+      rootPath: '/tmp/bridge-composed',
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 6,
+      maxConcurrent: 2,
+    })
+    const a0 = store.createAgent({
+      id: 'a0',
+      runId: created.run.id,
+      parentId: null,
+      depth: 0,
+      hypothesis: 'Lead',
+      angle: 'Compose',
+      profileName: 'claude',
+      harness: 'claude',
+      status: 'running',
+      workspacePath: '/tmp/bridge-composed/a0',
+      scopedChannelId: created.channels.rootScoped.id,
+    })
+    store.appendEvent({
+      runId: created.run.id,
+      agentId: a0.id,
+      kind: 'branch_cherry_picked',
+      payload: { sourceAgentId: 'a1', targetAgentId: a0.id, paths: ['fix.ts'] },
+    })
+    store.appendEvent({
+      runId: created.run.id,
+      agentId: a0.id,
+      kind: 'branch_cherry_picked',
+      payload: { sourceAgentId: 'a2', targetAgentId: a0.id, paths: ['fix.test.ts'] },
+    })
+    const proposal = store.createProposal({
+      runId: created.run.id,
+      agentId: a0.id,
+      summary: 'Composed solution verified',
+    })
+
+    const listeners = new Set<OrchestratorEventListener>()
+    const orchestrator: TuiBridgeOptions['orchestrator'] = {
+      onEvent(listener) {
+        listeners.add(listener)
+        return () => {
+          listeners.delete(listener)
+        }
+      },
+      getRunId: () => created.run.id,
+      getSnapshot(): OrchestratorSnapshot {
+        return {
+          run: store.getRun(created.run.id)!,
+          agents: store.listAgents(created.run.id),
+          activeSlots: 1,
+          maxConcurrent: 2,
+          queuedCount: 0,
+          totalAgents: 1,
+          maxAgents: 6,
+          maxDepthReached: 0,
+          maxDepth: 2,
+          totalTokensIn: 0,
+          totalTokensOut: 0,
+          totalCostUsd: 0,
+          elapsedMs: 1_000,
+          mcpBaseUrl: null,
+        }
+      },
+      steer: vi.fn(async () =>
+        store.postChannelMessage({
+          runId: created.run.id,
+          channelId: created.channels.rootScoped.id,
+          senderLabel: 'human',
+          body: 'ok',
+        }),
+      ),
+      pruneBranch: vi.fn(async () => []),
+      expandAgent: vi.fn(async () => ({
+        parent: a0,
+        scopedChannel: created.channels.rootScoped,
+        children: [],
+        remainingAgentBudget: 5,
+      })),
+      pause: vi.fn(async () => {}),
+      cancel: vi.fn(async () => {}),
+    }
+
+    const terminal = new VirtualTerminal({ columns: 100, rows: 30 })
+    const bridge = new TuiOrchestratorBridge({
+      store,
+      orchestrator,
+      initialRunId: created.run.id,
+      terminal,
+      themeOptions: { color: 'none' },
+      writeOutput: () => {},
+      tickIntervalMs: 0,
+    })
+    bridge.start()
+
+    const deliverableEvent: OrchestratorEvent = {
+      type: 'deliverable_ready',
+      runId: created.run.id,
+      timestamp: '2027-01-01T12:01:00.000Z',
+      proposal,
+      agent: a0,
+      promotion: null,
+      reportPath: '/tmp/bridge-composed/SPRAWL_REPORT.md',
+      checkpointNumber: 1,
+    }
+    for (const listener of listeners) {
+      listener(deliverableEvent)
+    }
+
+    expect(bridge.app.getState().completion?.composedFrom).toEqual(['a1', 'a2'])
+    bridge.stop(false)
+  })
 })

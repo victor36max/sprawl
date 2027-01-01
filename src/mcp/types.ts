@@ -8,6 +8,24 @@ import type {
   ProposalRecord,
   RunRecord,
 } from '@/store/types'
+import type {
+  ApplyPatchToAgentWorkspaceOptions,
+  ApplyPatchToWorktreeResult,
+  BranchFilePreview,
+  CherryPickAgentSandboxOptions,
+  CherryPickAgentSharedOptions,
+  CherryPickFilesResult,
+  CherryPickSharedBranchResult,
+  InspectAgentPatchOptions,
+  InspectAgentSandboxOptions,
+  InspectAgentSharedOptions,
+  SandboxBranchFileInfo,
+  SandboxBranchInspectionResult,
+  SharedBranchFileInfo,
+  SharedBranchInspectionResult,
+  WorkspaceDiffStats,
+  WorktreePatchInspectionResult,
+} from '@/workspace/index'
 
 export const MCP_TOOL_NAMES = [
   'post_message',
@@ -16,9 +34,25 @@ export const MCP_TOOL_NAMES = [
   'prune_branch',
   'complete_branch',
   'propose_solution',
+  'inspect_branch',
+  'cherry_pick_branch',
 ] as const
 
 export type McpToolName = (typeof MCP_TOOL_NAMES)[number]
+
+/**
+ * Formats Zod validation issues into a single human-readable error message.
+ */
+export function formatZodIssues(
+  issues: readonly { path: readonly PropertyKey[]; message: string }[],
+): string {
+  return issues
+    .map((issue) => {
+      const path = issue.path.map(String).join('.')
+      return path.length > 0 ? `${path}: ${issue.message}` : issue.message
+    })
+    .join('; ')
+}
 
 export const LOGICAL_CHANNEL_NAMES = [
   'scoped',
@@ -106,6 +140,24 @@ export const proposeSolutionInputSchema = z.object({
 })
 
 export type ProposeSolutionToolInput = z.infer<typeof proposeSolutionInputSchema>
+
+export const inspectBranchInputSchema = z.object({
+  agent_id: z.string().trim().min(1, 'agent_id must be non-empty'),
+  paths: z.array(z.string().trim().min(1, 'paths entries must be non-empty')).optional(),
+  stat_only: z.boolean().optional(),
+  max_bytes: z.number().int().positive().max(1_048_576).optional(),
+})
+
+export type InspectBranchToolInput = z.infer<typeof inspectBranchInputSchema>
+
+export const cherryPickBranchInputSchema = z.object({
+  source_agent_id: z.string().trim().min(1, 'source_agent_id must be non-empty'),
+  paths: z.array(z.string().trim().min(1, 'paths entries must be non-empty')).optional(),
+  dry_run: z.boolean().optional(),
+  overwrite: z.boolean().optional(),
+})
+
+export type CherryPickBranchToolInput = z.infer<typeof cherryPickBranchInputSchema>
 
 export type McpToolErrorCode =
   | 'INVALID_INPUT'
@@ -218,6 +270,72 @@ export interface ProposeSolutionToolResult {
   readonly proposal: ProposalRecord
 }
 
+export interface InspectWorktreeBranchToolResult {
+  readonly agentId: string
+  readonly workspaceMode: 'worktree'
+  readonly workspacePath: string
+  readonly statOnly: boolean
+  readonly diffStats: WorkspaceDiffStats
+  readonly patch: string | null
+  readonly truncated: boolean
+  readonly totalBytes: number
+}
+
+export interface InspectSandboxBranchToolResult {
+  readonly agentId: string
+  readonly workspaceMode: 'sandbox'
+  readonly workspacePath: string
+  readonly statOnly: boolean
+  readonly files: readonly SandboxBranchFileInfo[]
+  readonly previews: readonly BranchFilePreview[]
+  readonly skippedBinaryPaths: readonly string[]
+  readonly truncated: boolean
+  readonly totalPreviewBytes: number
+}
+
+export interface InspectSharedBranchToolResult {
+  readonly agentId: string
+  readonly workspaceMode: 'shared'
+  readonly workspacePath: string
+  readonly statOnly: boolean
+  readonly files: readonly SharedBranchFileInfo[]
+  readonly previews: readonly BranchFilePreview[]
+  readonly skippedBinaryPaths: readonly string[]
+  readonly truncated: boolean
+  readonly totalPreviewBytes: number
+  readonly sharedInPlace: true
+}
+
+export type InspectBranchToolResult =
+  | InspectWorktreeBranchToolResult
+  | InspectSandboxBranchToolResult
+  | InspectSharedBranchToolResult
+
+export interface CherryPickBranchToolResult {
+  readonly sourceAgentId: string
+  readonly targetAgentId: string
+  readonly workspaceMode: RunRecord['workspaceMode']
+  readonly applied: boolean
+  readonly dryRun: boolean
+  readonly conflict: boolean
+  readonly appliedPaths: readonly string[]
+  readonly skippedPaths: readonly string[]
+  readonly conflictingPaths: readonly string[]
+  readonly conflictingHunks: readonly string[]
+  readonly sharedInPlace: boolean
+  readonly message: string
+  readonly errorOutput?: string
+}
+
+export interface BranchCherryPickedEvent {
+  readonly runId: string
+  readonly sourceAgentId: string
+  readonly targetAgentId: string
+  readonly workspaceMode: RunRecord['workspaceMode']
+  readonly paths: readonly string[]
+  readonly overwrite: boolean
+}
+
 export interface MessagePostedEvent {
   readonly runId: string
   readonly agentId: string
@@ -281,8 +399,37 @@ export interface SprawlToolCallbacks {
   readonly onBranchPruned?: (event: BranchPrunedEvent) => void | Promise<void>
   readonly onBranchCompleted?: (event: BranchCompletedEvent) => void | Promise<void>
   readonly onSolutionProposed?: (event: SolutionProposedEvent) => void | Promise<void>
+  readonly onBranchCherryPicked?: (event: BranchCherryPickedEvent) => void | Promise<void>
   readonly createChildWorkspace?: (request: ChildWorkspaceRequest) => string | Promise<string>
   readonly cleanupChildWorkspace?: (request: ChildWorkspaceCleanupRequest) => void | Promise<void>
+  readonly inspectAgentDiff?: (agentId: string) => Promise<WorkspaceDiffStats>
+  readonly inspectAgentPatch?: (
+    agentId: string,
+    options?: InspectAgentPatchOptions,
+  ) => Promise<WorktreePatchInspectionResult>
+  readonly applyPatchToAgentWorkspace?: (
+    targetAgentId: string,
+    patch: string,
+    options?: ApplyPatchToAgentWorkspaceOptions,
+  ) => Promise<ApplyPatchToWorktreeResult>
+  readonly inspectAgentSandbox?: (
+    agentId: string,
+    options?: InspectAgentSandboxOptions,
+  ) => Promise<SandboxBranchInspectionResult>
+  readonly cherryPickAgentSandbox?: (
+    sourceAgentId: string,
+    targetAgentId: string,
+    options?: CherryPickAgentSandboxOptions,
+  ) => Promise<CherryPickFilesResult>
+  readonly inspectAgentShared?: (
+    agentId: string,
+    options?: InspectAgentSharedOptions,
+  ) => Promise<SharedBranchInspectionResult>
+  readonly cherryPickAgentShared?: (
+    sourceAgentId: string,
+    targetAgentId: string,
+    options?: CherryPickAgentSharedOptions,
+  ) => Promise<CherryPickSharedBranchResult>
   readonly terminateAgentSubtree?: (
     agentIds: readonly string[],
     reason: string,

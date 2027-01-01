@@ -155,6 +155,7 @@ export interface CompletionSummaryView {
   readonly winnerHypothesis?: string
   readonly winnerProposalId?: string
   readonly winnerSummary?: string
+  readonly composedFrom?: readonly string[]
   readonly diffStats?: RepoDiffStatsView
   readonly artifacts?: readonly string[]
   readonly promotionTarget?: string

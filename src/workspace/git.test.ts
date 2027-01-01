@@ -5,11 +5,15 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
+  applyPatchToWorktree,
   buildSanitizedGitEnv,
   captureWorktreeSnapshot,
   computeCommitDiffStats,
   createSquashPatch,
   deleteRefsByPrefix,
+  inspectWorktreeDiffStats,
+  inspectWorktreePatch,
+  parseGitApplyConflicts,
   parseNumstatOutput,
   parsePorcelainStatus,
   runGit,
@@ -572,5 +576,93 @@ describe('workspace git helpers', () => {
     })
     expect(noopKillTree).not.toHaveBeenCalled()
     expect(exitedChild.killCalls).toEqual([])
+  })
+
+  it('inspects uncommitted-aware worktree patches and applies patches atomically with git apply --check conflict parsing', async () => {
+    const { repoDir, baseCommit } = await createTempGitRepo()
+    const tempBase = await mkdtemp(join(tmpdir(), 'sprawl-git-wt-compose-'))
+    tempDirs.push(tempBase)
+    const sourceWt = join(tempBase, 'src-wt')
+    const targetWt = join(tempBase, 'dst-wt')
+
+    await runGit(['worktree', 'add', '--detach', sourceWt, baseCommit], { cwd: repoDir })
+    await runGit(['worktree', 'add', '--detach', targetWt, baseCommit], { cwd: repoDir })
+
+    // Source edits tracked README.md (uncommitted) and adds new untracked file helper.ts
+    await writeFile(join(sourceWt, 'README.md'), '# hello updated\n', 'utf8')
+    await writeFile(join(sourceWt, 'helper.ts'), 'export const helper = true\n', 'utf8')
+
+    // 1. inspectWorktreeDiffStats + inspectWorktreePatch with path filtering and maxBytes
+    const stats = await inspectWorktreeDiffStats({ worktreePath: sourceWt, baseCommit })
+    expect(stats.changedFiles.toSorted()).toEqual(['README.md', 'helper.ts'])
+
+    const bounded = await inspectWorktreePatch({
+      worktreePath: sourceWt,
+      baseCommit,
+      paths: ['README.md'],
+      maxBytes: 80,
+    })
+    expect(bounded.diffStats.changedFiles).toEqual(['README.md'])
+    expect(bounded.truncated).toBe(true)
+    expect(Buffer.byteLength(bounded.patch ?? '', 'utf8')).toBeLessThanOrEqual(80)
+
+    const fullPatch = await inspectWorktreePatch({
+      worktreePath: sourceWt,
+      baseCommit,
+    })
+    expect(fullPatch.truncated).toBe(false)
+    expect(fullPatch.patch).toContain('helper.ts')
+
+    // 2. Empty patch is a clean no-op
+    const emptyRes = await applyPatchToWorktree({
+      targetWorktreePath: targetWt,
+      patch: '   \n',
+    })
+    expect(emptyRes).toMatchObject({ applied: false, empty: true, conflict: false })
+
+    // 3. Dry-run succeeds without modifying targetWt
+    const dryRes = await applyPatchToWorktree({
+      targetWorktreePath: targetWt,
+      patch: fullPatch.patch ?? '',
+      dryRun: true,
+    })
+    expect(dryRes).toMatchObject({ applied: false, dryRun: true, conflict: false })
+    expect(await readFile(join(targetWt, 'README.md'), 'utf8')).toBe('# hello\n')
+
+    // 4. Conflicting target edit aborts ATOMICALLY via git apply --check (helper.ts is NOT created!)
+    await writeFile(join(targetWt, 'README.md'), '# conflicting edit\n', 'utf8')
+    const conflictRes = await applyPatchToWorktree({
+      targetWorktreePath: targetWt,
+      patch: fullPatch.patch ?? '',
+    })
+    expect(conflictRes.applied).toBe(false)
+    expect(conflictRes.conflict).toBe(true)
+    expect(conflictRes.conflictingPaths).toContain('README.md')
+    expect(conflictRes.conflictingHunks.length).toBeGreaterThan(0)
+    await expect(readFile(join(targetWt, 'helper.ts'), 'utf8')).rejects.toThrow()
+
+    // 5. Applying non-conflicting helper.ts patch succeeds cleanly
+    const helperPatch = await inspectWorktreePatch({
+      worktreePath: sourceWt,
+      baseCommit,
+      paths: ['helper.ts'],
+    })
+    const okRes = await applyPatchToWorktree({
+      targetWorktreePath: targetWt,
+      patch: helperPatch.patch ?? '',
+    })
+    expect(okRes).toMatchObject({ applied: true, conflict: false })
+    expect(await readFile(join(targetWt, 'helper.ts'), 'utf8')).toBe('export const helper = true\n')
+
+    // 6. parseGitApplyConflicts extracts multiple error formats
+    const parsed = parseGitApplyConflicts(
+      [
+        'error: patch failed: src/a.ts:14',
+        'error: src/a.ts: patch does not apply',
+        'error: src/b.ts: already exists in working directory',
+      ].join('\n'),
+    )
+    expect(parsed.conflictingPaths).toEqual(['src/a.ts', 'src/b.ts'])
+    expect(parsed.conflictingHunks).toHaveLength(3)
   })
 })

@@ -851,4 +851,74 @@ describe('WorkspaceManager — non-repo mode stateful lifecycle', () => {
 
     await manager.cleanupRunWorkspaces()
   })
+
+  it('supports serialized inspectAgentPatch / applyPatchToAgentWorkspace in worktree mode and sandbox/shared branch helpers with MODE_MISMATCH guards', async () => {
+    // 1. Worktree mode
+    const { repoDir } = await createTempGitRepo()
+    const wtDetection = await detectWorkspace(repoDir, { workspaceMode: 'worktree' })
+    const wtMgr = createWorkspaceManager({
+      runId: 'run-mgr-branch-wt',
+      detection: wtDetection,
+      runDir: join(repoDir, '.sprawl', 'runs', 'run-mgr-branch-wt'),
+    })
+    const a0 = await wtMgr.createRootWorkspace('a0')
+    const [a1] = await wtMgr.createChildWorkspaces('a0', ['a1'])
+    await writeFile(join(a1!.path, 'feature.ts'), 'export const ok = true\n', 'utf8')
+
+    const inspected = await wtMgr.inspectAgentPatch('a1', { paths: ['feature.ts'] })
+    expect(inspected.diffStats.changedFiles).toEqual(['feature.ts'])
+    expect(inspected.patch).toContain('export const ok = true')
+
+    const applied = await wtMgr.applyPatchToAgentWorkspace('a0', inspected.patch ?? '')
+    expect(applied).toMatchObject({ applied: true, conflict: false })
+    expect(await readFile(join(a0.path, 'feature.ts'), 'utf8')).toBe('export const ok = true\n')
+
+    await expect(wtMgr.inspectAgentSandbox('a1')).rejects.toMatchObject({ code: 'MODE_MISMATCH' })
+    await expect(wtMgr.inspectAgentShared('a1')).rejects.toMatchObject({ code: 'MODE_MISMATCH' })
+    await wtMgr.cleanupRunWorkspaces()
+
+    // 2. Sandbox mode
+    const sbDir = await makeTempDir('sprawl-mgr-branch-sb-')
+    await writeFile(join(sbDir, 'base.txt'), 'base\n', 'utf8')
+    const sbDetection = await detectWorkspace(sbDir, { workspaceMode: 'sandbox' })
+    const sbMgr = createWorkspaceManager({
+      runId: 'run-mgr-branch-sb',
+      detection: sbDetection,
+      runDir: join(sbDir, '.sprawl', 'runs', 'run-mgr-branch-sb'),
+    })
+    const sbA0 = await sbMgr.createRootWorkspace('a0')
+    const [sbA1] = await sbMgr.createChildWorkspaces('a0', ['a1'])
+    await writeFile(join(sbA1!.path, 'extra.txt'), 'from a1\n', 'utf8')
+
+    const sbInspected = await sbMgr.inspectAgentSandbox('a1')
+    expect(sbInspected.files.map((f) => f.path)).toEqual(['extra.txt'])
+    const sbPicked = await sbMgr.cherryPickAgentSandbox('a1', 'a0')
+    expect(sbPicked).toMatchObject({ applied: true, copiedPaths: ['extra.txt'] })
+    expect(await readFile(join(sbA0.path, 'extra.txt'), 'utf8')).toBe('from a1\n')
+
+    await expect(sbMgr.inspectAgentPatch('a1')).rejects.toMatchObject({ code: 'MODE_MISMATCH' })
+    await expect(sbMgr.applyPatchToAgentWorkspace('a0', '')).rejects.toMatchObject({
+      code: 'MODE_MISMATCH',
+    })
+    await sbMgr.cleanupRunWorkspaces()
+
+    // 3. Shared mode
+    const shDir = await makeTempDir('sprawl-mgr-branch-sh-')
+    const shDetection = await detectWorkspace(shDir, { workspaceMode: 'shared' })
+    const shMgr = createWorkspaceManager({
+      runId: 'run-mgr-branch-sh',
+      detection: shDetection,
+      runDir: join(shDir, '.sprawl', 'runs', 'run-mgr-branch-sh'),
+    })
+    const shA0 = await shMgr.createRootWorkspace('a0')
+    const [shA1] = await shMgr.createChildWorkspaces('a0', ['a1'])
+    await writeFile(join(shA1!.agentSharedDir, 'note.md'), 'shared note\n', 'utf8')
+
+    const shInspected = await shMgr.inspectAgentShared('a1')
+    expect(shInspected.files.map((f) => f.path)).toEqual(['note.md'])
+    const shPicked = await shMgr.cherryPickAgentShared('a1', 'a0')
+    expect(shPicked).toMatchObject({ applied: true, copiedPaths: ['note.md'] })
+    expect(await readFile(join(shA0.agentSharedDir, 'note.md'), 'utf8')).toBe('shared note\n')
+    await shMgr.cleanupRunWorkspaces()
+  })
 })

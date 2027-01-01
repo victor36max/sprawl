@@ -156,6 +156,28 @@ export function createOrchestratorSubsystems(
       cleanupChildWorkspace: async (request) => {
         await workspaceManager.removeAgentWorkspace(request.childId)
       },
+      inspectAgentDiff: (agentId) => workspaceManager.inspectAgentDiff(agentId),
+      inspectAgentPatch: (agentId, inspectOpts) =>
+        workspaceManager.inspectAgentPatch(agentId, inspectOpts),
+      applyPatchToAgentWorkspace: (targetAgentId, patch, applyOpts) =>
+        workspaceManager.applyPatchToAgentWorkspace(targetAgentId, patch, applyOpts),
+      inspectAgentSandbox: (agentId, inspectOpts) =>
+        workspaceManager.inspectAgentSandbox(agentId, inspectOpts),
+      cherryPickAgentSandbox: (sourceAgentId, targetAgentId, pickOpts) =>
+        workspaceManager.cherryPickAgentSandbox(sourceAgentId, targetAgentId, pickOpts),
+      inspectAgentShared: (agentId, inspectOpts) =>
+        workspaceManager.inspectAgentShared(agentId, inspectOpts),
+      cherryPickAgentShared: (sourceAgentId, targetAgentId, pickOpts) =>
+        workspaceManager.cherryPickAgentShared(sourceAgentId, targetAgentId, pickOpts),
+      onBranchCherryPicked: (event) => {
+        params.markStoreEventHandled(
+          'branch_cherry_picked',
+          (payload) =>
+            payload['sourceAgentId'] === event.sourceAgentId &&
+            payload['targetAgentId'] === event.targetAgentId,
+        )
+        watchdog.recordProgress(event.targetAgentId)
+      },
       terminateAgentSubtree: async (agentIds, reason) => {
         params.markStoreEventHandled('branch_pruned', (payload) => {
           const pruned = payload['prunedAgentIds']

@@ -1,14 +1,28 @@
 import { mkdir, readdir, rm } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import {
+  applyPatchToWorktree,
   captureWorktreeSnapshot,
   DEFAULT_GIT_TIMEOUT_MS,
   deleteRefsByPrefix,
-  parseNumstatOutput,
+  inspectWorktreeDiffStats,
+  inspectWorktreePatch,
+  resolveWorktreeForkBaseCommit,
   runGit,
-  withTempGitIndex,
+  type ApplyPatchToWorktreeResult,
+  type WorktreePatchInspectionResult,
 } from '@/workspace/git'
 import { areSamePath, canonicalizePath, isPathWithin, pathExists } from '@/workspace/paths'
+import {
+  cherryPickSandboxBranch,
+  cherryPickSharedBranch,
+  inspectSandboxBranch,
+  inspectSharedBranch,
+  type CherryPickFilesResult,
+  type CherryPickSharedBranchResult,
+  type SandboxBranchInspectionResult,
+  type SharedBranchInspectionResult,
+} from '@/workspace/sandbox-branch'
 import {
   collectSeedFiles,
   copyDirectoryContents,
@@ -26,6 +40,7 @@ import {
 import {
   assertSafeIdentifier,
   buildInternalSnapshotRef,
+  buildSnapshotCommitMessage,
   isSafeIdentifier,
   resolveDefaultRunDir,
   resolveRunDirectories,
@@ -51,6 +66,37 @@ export {
   type LinkSharedDirectoryOptions,
   type LinkSharedDirectoryResult,
 }
+
+export interface InspectAgentBranchOptions extends WorkspaceOperationOptions {
+  readonly paths?: readonly string[]
+  readonly statOnly?: boolean
+  readonly maxBytes?: number
+}
+
+export interface InspectAgentPatchOptions extends InspectAgentBranchOptions {
+  readonly baseCommit?: string
+  readonly forkBaseCallerAgentId?: string
+}
+
+export interface ApplyPatchToAgentWorkspaceOptions extends WorkspaceOperationOptions {
+  readonly dryRun?: boolean
+}
+
+export type InspectAgentSandboxOptions = InspectAgentBranchOptions
+
+export interface CherryPickAgentBranchOptions extends WorkspaceOperationOptions {
+  readonly paths?: readonly string[]
+  readonly dryRun?: boolean
+  readonly overwrite?: boolean
+}
+
+export type CherryPickAgentSandboxOptions = CherryPickAgentBranchOptions
+
+export interface InspectAgentSharedOptions extends InspectAgentBranchOptions {
+  readonly declaredArtifacts?: readonly string[]
+}
+
+export type CherryPickAgentSharedOptions = CherryPickAgentBranchOptions
 
 export class WorkspaceManager {
   readonly runId: string
@@ -383,7 +429,7 @@ export class WorkspaceManager {
     const snapshot = await captureWorktreeSnapshot({
       worktreePath: parentPath,
       repoRoot: this.detection.rootPath,
-      message: `sprawl snapshot ${this.runId}/${safeParentId}`,
+      message: buildSnapshotCommitMessage(this.runId, safeParentId),
       refName,
       timeoutMs: this.gitTimeoutMs,
       ...(signal !== undefined ? { signal } : {}),
@@ -654,46 +700,232 @@ export class WorkspaceManager {
       )
     }
 
-    const signalOpt = signal !== undefined ? { signal } : {}
-    const baseCommit = this.detection.baseCommit
-    const headResult = await runGit(['rev-parse', 'HEAD'], {
-      cwd: worktreePath,
+    return inspectWorktreeDiffStats({
+      worktreePath,
+      baseCommit: this.detection.baseCommit,
+      tempDir: this.directories.runDir,
       timeoutMs: this.gitTimeoutMs,
-      ...signalOpt,
+      ...(signal !== undefined ? { signal } : {}),
     })
-    const headCommit = headResult.stdout.trim()
+  }
 
-    return withTempGitIndex(
-      {
+  async inspectAgentPatch(
+    agentId: string,
+    options?: InspectAgentPatchOptions,
+  ): Promise<WorktreePatchInspectionResult> {
+    const signal = this.resolveSignal(options?.signal)
+    return this.runSerialized(async () => {
+      this.assertNotAborted(signal, `inspectAgentPatch(${agentId})`)
+      if (this.detection.workspaceMode !== 'worktree') {
+        throw new WorkspaceError(
+          'MODE_MISMATCH',
+          'inspectAgentPatch() is only supported in worktree mode.',
+          { mode: this.detection.mode, workspaceMode: this.detection.workspaceMode, agentId },
+        )
+      }
+
+      const safeAgentId = assertSafeIdentifier(agentId, 'agentId')
+      const worktreePath = this.getExpectedWorkspacePath(safeAgentId)
+      if (!(await pathExists(worktreePath))) {
+        throw new WorkspaceError(
+          'WORKSPACE_NOT_FOUND',
+          `Agent workspace for "${safeAgentId}" does not exist at ${worktreePath}.`,
+          { agentId: safeAgentId, worktreePath },
+        )
+      }
+
+      let baseCommit = options?.baseCommit ?? this.detection.baseCommit
+      if (options?.baseCommit === undefined && options?.forkBaseCallerAgentId !== undefined) {
+        const safeCallerId = assertSafeIdentifier(
+          options.forkBaseCallerAgentId,
+          'forkBaseCallerAgentId',
+        )
+        const targetWorktreePath = this.getExpectedWorkspacePath(safeCallerId)
+        const targetExists = await pathExists(targetWorktreePath)
+        baseCommit = await resolveWorktreeForkBaseCommit({
+          sourceWorktreePath: worktreePath,
+          ...(targetExists ? { targetWorktreePath } : {}),
+          fallbackBaseCommit: this.detection.baseCommit,
+          runId: this.runId,
+          callerAgentId: safeCallerId,
+          timeoutMs: this.gitTimeoutMs,
+          ...(signal !== undefined ? { signal } : {}),
+        })
+      }
+
+      return inspectWorktreePatch({
         worktreePath,
-        baseTreeish: headCommit,
+        baseCommit,
+        ...(options?.paths !== undefined ? { paths: options.paths } : {}),
+        ...(options?.statOnly !== undefined ? { statOnly: options.statOnly } : {}),
+        ...(options?.maxBytes !== undefined ? { maxBytes: options.maxBytes } : {}),
         tempDir: this.directories.runDir,
         timeoutMs: this.gitTimeoutMs,
-        ...signalOpt,
-      },
-      async (tempIndexEnv) => {
-        const numstat = await runGit(
-          [
-            '-c',
-            'color.ui=false',
-            'diff',
-            '--no-color',
-            '--no-ext-diff',
-            '--no-textconv',
-            '--cached',
-            '--numstat',
-            baseCommit,
-          ],
+        ...(signal !== undefined ? { signal } : {}),
+      })
+    })
+  }
+
+  async applyPatchToAgentWorkspace(
+    targetAgentId: string,
+    patch: string,
+    options?: ApplyPatchToAgentWorkspaceOptions,
+  ): Promise<ApplyPatchToWorktreeResult> {
+    const signal = this.resolveSignal(options?.signal)
+    return this.runSerialized(async () => {
+      this.assertNotAborted(signal, `applyPatchToAgentWorkspace(${targetAgentId})`)
+      if (this.detection.workspaceMode !== 'worktree') {
+        throw new WorkspaceError(
+          'MODE_MISMATCH',
+          'applyPatchToAgentWorkspace() is only supported in worktree mode.',
           {
-            cwd: worktreePath,
-            env: tempIndexEnv,
-            timeoutMs: this.gitTimeoutMs,
-            ...signalOpt,
+            mode: this.detection.mode,
+            workspaceMode: this.detection.workspaceMode,
+            targetAgentId,
           },
         )
-        return parseNumstatOutput(numstat.stdout, baseCommit, headCommit)
-      },
-    )
+      }
+
+      const safeTargetId = assertSafeIdentifier(targetAgentId, 'targetAgentId')
+      const targetWorktreePath = this.getExpectedWorkspacePath(safeTargetId)
+      if (!(await pathExists(targetWorktreePath))) {
+        throw new WorkspaceError(
+          'WORKSPACE_NOT_FOUND',
+          `Target agent workspace for "${safeTargetId}" does not exist at ${targetWorktreePath}.`,
+          { targetAgentId: safeTargetId, targetWorktreePath },
+        )
+      }
+
+      return applyPatchToWorktree({
+        targetWorktreePath,
+        patch,
+        ...(options?.dryRun !== undefined ? { dryRun: options.dryRun } : {}),
+        tempDir: this.directories.runDir,
+        timeoutMs: this.gitTimeoutMs,
+        ...(signal !== undefined ? { signal } : {}),
+      })
+    })
+  }
+
+  async inspectAgentSandbox(
+    agentId: string,
+    options?: InspectAgentSandboxOptions,
+  ): Promise<SandboxBranchInspectionResult> {
+    const signal = this.resolveSignal(options?.signal)
+    return this.runSerialized(async () => {
+      this.assertNotAborted(signal, `inspectAgentSandbox(${agentId})`)
+      if (this.detection.workspaceMode !== 'sandbox') {
+        throw new WorkspaceError(
+          'MODE_MISMATCH',
+          'inspectAgentSandbox() is only supported in sandbox mode.',
+          { mode: this.detection.mode, workspaceMode: this.detection.workspaceMode, agentId },
+        )
+      }
+      const safeAgentId = assertSafeIdentifier(agentId, 'agentId')
+      const sandboxPath = this.getExpectedWorkspacePath(safeAgentId)
+      return inspectSandboxBranch({
+        sandboxPath,
+        baselineRootPath: this.seedInitialInputs ? this.detection.rootPath : null,
+        ...(options?.paths !== undefined ? { paths: options.paths } : {}),
+        ...(options?.statOnly !== undefined ? { statOnly: options.statOnly } : {}),
+        ...(options?.maxBytes !== undefined ? { maxBytes: options.maxBytes } : {}),
+      })
+    })
+  }
+
+  async cherryPickAgentSandbox(
+    sourceAgentId: string,
+    targetAgentId: string,
+    options?: CherryPickAgentSandboxOptions,
+  ): Promise<CherryPickFilesResult> {
+    const signal = this.resolveSignal(options?.signal)
+    return this.runSerialized(async () => {
+      this.assertNotAborted(signal, `cherryPickAgentSandbox(${sourceAgentId}->${targetAgentId})`)
+      if (this.detection.workspaceMode !== 'sandbox') {
+        throw new WorkspaceError(
+          'MODE_MISMATCH',
+          'cherryPickAgentSandbox() is only supported in sandbox mode.',
+          {
+            mode: this.detection.mode,
+            workspaceMode: this.detection.workspaceMode,
+            sourceAgentId,
+            targetAgentId,
+          },
+        )
+      }
+      const safeSourceId = assertSafeIdentifier(sourceAgentId, 'sourceAgentId')
+      const safeTargetId = assertSafeIdentifier(targetAgentId, 'targetAgentId')
+      return cherryPickSandboxBranch({
+        sourceSandboxPath: this.getExpectedWorkspacePath(safeSourceId),
+        targetSandboxPath: this.getExpectedWorkspacePath(safeTargetId),
+        baselineRootPath: this.seedInitialInputs ? this.detection.rootPath : null,
+        ...(options?.paths !== undefined ? { paths: options.paths } : {}),
+        ...(options?.dryRun !== undefined ? { dryRun: options.dryRun } : {}),
+        ...(options?.overwrite !== undefined ? { overwrite: options.overwrite } : {}),
+      })
+    })
+  }
+
+  async inspectAgentShared(
+    agentId: string,
+    options?: InspectAgentSharedOptions,
+  ): Promise<SharedBranchInspectionResult> {
+    const signal = this.resolveSignal(options?.signal)
+    return this.runSerialized(async () => {
+      this.assertNotAborted(signal, `inspectAgentShared(${agentId})`)
+      if (this.detection.workspaceMode !== 'shared') {
+        throw new WorkspaceError(
+          'MODE_MISMATCH',
+          'inspectAgentShared() is only supported in shared mode.',
+          { mode: this.detection.mode, workspaceMode: this.detection.workspaceMode, agentId },
+        )
+      }
+      const safeAgentId = assertSafeIdentifier(agentId, 'agentId')
+      return inspectSharedBranch({
+        workspacePath: this.detection.rootPath,
+        agentSharedDir: join(this.directories.sharedDir, safeAgentId),
+        sharedDir: this.directories.sharedDir,
+        ...(options?.declaredArtifacts !== undefined
+          ? { declaredArtifacts: options.declaredArtifacts }
+          : {}),
+        ...(options?.paths !== undefined ? { paths: options.paths } : {}),
+        ...(options?.statOnly !== undefined ? { statOnly: options.statOnly } : {}),
+        ...(options?.maxBytes !== undefined ? { maxBytes: options.maxBytes } : {}),
+      })
+    })
+  }
+
+  async cherryPickAgentShared(
+    sourceAgentId: string,
+    targetAgentId: string,
+    options?: CherryPickAgentSharedOptions,
+  ): Promise<CherryPickSharedBranchResult> {
+    const signal = this.resolveSignal(options?.signal)
+    return this.runSerialized(async () => {
+      this.assertNotAborted(signal, `cherryPickAgentShared(${sourceAgentId}->${targetAgentId})`)
+      if (this.detection.workspaceMode !== 'shared') {
+        throw new WorkspaceError(
+          'MODE_MISMATCH',
+          'cherryPickAgentShared() is only supported in shared mode.',
+          {
+            mode: this.detection.mode,
+            workspaceMode: this.detection.workspaceMode,
+            sourceAgentId,
+            targetAgentId,
+          },
+        )
+      }
+      const safeSourceId = assertSafeIdentifier(sourceAgentId, 'sourceAgentId')
+      const safeTargetId = assertSafeIdentifier(targetAgentId, 'targetAgentId')
+      return cherryPickSharedBranch({
+        workspacePath: this.detection.rootPath,
+        sourceAgentSharedDir: join(this.directories.sharedDir, safeSourceId),
+        targetAgentSharedDir: join(this.directories.sharedDir, safeTargetId),
+        ...(options?.paths !== undefined ? { paths: options.paths } : {}),
+        ...(options?.dryRun !== undefined ? { dryRun: options.dryRun } : {}),
+        ...(options?.overwrite !== undefined ? { overwrite: options.overwrite } : {}),
+      })
+    })
   }
 
   async removeAgentWorkspace(

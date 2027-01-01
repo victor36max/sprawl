@@ -7,8 +7,10 @@ import {
   canonicalizePath,
   isPathWithin,
   normalizePathKey,
+  normalizeRelativeBranchPath,
   pathExists,
   stripWindowsExtendedPrefix,
+  truncateUtf8Bytes,
 } from '@/workspace/paths'
 
 const tempDirs: string[] = []
@@ -108,5 +110,34 @@ describe('workspace path helpers', () => {
     expect(areSamePath('\\\\?\\C:\\Users\\Alice', 'c:/users/alice', 'win32')).toBe(true)
     expect(areSamePath('/Users/Alice', '/users/alice', 'linux')).toBe(false)
     expect(normalizePathKey('C:/Users/Alice', 'win32')).toBe('c:\\users\\alice')
+  })
+
+  it('normalizes safe relative branch paths, rejects traversal/internal paths, and truncates UTF-8 on codepoint boundaries', () => {
+    expect(normalizeRelativeBranchPath('./src\\app.ts')).toBe('src/app.ts')
+    expect(normalizeRelativeBranchPath('src/nested/')).toBe('src/nested')
+    expect(() => normalizeRelativeBranchPath('')).toThrow(/empty/i)
+    expect(() => normalizeRelativeBranchPath('../escape.ts')).toThrow(/traversal/i)
+    expect(() => normalizeRelativeBranchPath('/etc/passwd')).toThrow(/relative/i)
+    expect(() => normalizeRelativeBranchPath('C:\\Windows\\win.ini')).toThrow(/relative/i)
+    expect(() => normalizeRelativeBranchPath(':(top)src/a.ts')).toThrow(/pathspec/i)
+    expect(() => normalizeRelativeBranchPath('.git/config')).toThrow(/internal/i)
+    expect(() => normalizeRelativeBranchPath('.sprawl/state.db')).toThrow(/internal/i)
+    expect(() => normalizeRelativeBranchPath('.sprawl-shared/a1')).toThrow(/internal/i)
+
+    // Multi-byte UTF-8 truncation never splits a character (🚀 is 4 bytes, é is 2 bytes)
+    expect(truncateUtf8Bytes('hello', 10)).toEqual({
+      text: 'hello',
+      truncated: false,
+      totalBytes: 5,
+    })
+    const cutEmoji = truncateUtf8Bytes('a🚀b', 3)
+    expect(cutEmoji.truncated).toBe(true)
+    expect(cutEmoji.text).toBe('a')
+    expect(Buffer.byteLength(cutEmoji.text, 'utf8')).toBeLessThanOrEqual(3)
+    expect(truncateUtf8Bytes('café', 0)).toEqual({
+      text: '',
+      truncated: true,
+      totalBytes: 5,
+    })
   })
 })

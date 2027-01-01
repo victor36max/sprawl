@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { dirname, join, resolve } from 'node:path'
+import { executeCherryPickBranch, executeInspectBranch } from '@/mcp/branch-tools'
 import {
   assertSpawnDiversity,
   assertSpawnDiversityWithOverrides,
@@ -9,6 +10,7 @@ import {
 } from '@/mcp/diversity'
 import {
   completeBranchInputSchema,
+  formatZodIssues,
   McpToolError,
   normalizeMcpToolError,
   postMessageInputSchema,
@@ -16,9 +18,13 @@ import {
   pruneBranchInputSchema,
   readMessagesInputSchema,
   spawnChildrenInputSchema,
+  type CherryPickBranchToolInput,
+  type CherryPickBranchToolResult,
   type CompleteBranchToolInput,
   type CompleteBranchToolResult,
   type HarnessPoolProfile,
+  type InspectBranchToolInput,
+  type InspectBranchToolResult,
   type MessageWithChannel,
   type PostMessageToolInput,
   type PostMessageToolResult,
@@ -96,17 +102,6 @@ function defaultChildWorkspacePath(store: SprawlStore, run: RunRecord, childId: 
   return join(run.rootPath, '.sprawl', 'runs', run.id, bucket, safeChildId)
 }
 
-function formatZodIssueMessage(
-  issues: readonly { path: readonly PropertyKey[]; message: string }[],
-): string {
-  return issues
-    .map((issue) => {
-      const path = issue.path.map(String).join('.')
-      return path.length > 0 ? `${path}: ${issue.message}` : issue.message
-    })
-    .join('; ')
-}
-
 function parseOrThrow<T>(
   schema: {
     safeParse(input: unknown):
@@ -120,7 +115,7 @@ function parseOrThrow<T>(
 ): T {
   const parsed = schema.safeParse(rawInput)
   if (!parsed.success) {
-    throw new McpToolError('INVALID_INPUT', formatZodIssueMessage(parsed.error.issues))
+    throw new McpToolError('INVALID_INPUT', formatZodIssues(parsed.error.issues))
   }
   return parsed.data
 }
@@ -1144,5 +1139,29 @@ export class SprawlToolService {
     } catch (error) {
       throw normalizeStoreError(error)
     }
+  }
+
+  async inspectBranch(
+    context: ToolExecutionContext,
+    rawInput: InspectBranchToolInput,
+  ): Promise<InspectBranchToolResult> {
+    return executeInspectBranch({
+      store: this.store,
+      callbacks: this.callbacks,
+      context,
+      rawInput,
+    })
+  }
+
+  async cherryPickBranch(
+    context: ToolExecutionContext,
+    rawInput: CherryPickBranchToolInput,
+  ): Promise<CherryPickBranchToolResult> {
+    return executeCherryPickBranch({
+      store: this.store,
+      callbacks: this.callbacks,
+      context,
+      rawInput,
+    })
   }
 }

@@ -3,6 +3,7 @@ import { createAgent } from '@/store/agent-repo'
 import { openDatabase } from '@/store/database'
 import {
   appendEvent,
+  collectComposedSourceBranches,
   createProposal,
   getBestVerifiedProposal,
   getProposal,
@@ -223,6 +224,55 @@ describe('proposal and event repository', () => {
         StoreNotFoundError,
       )
       expect(() => listEvents(db, run.id, { limit: -1 })).toThrow(StoreValidationError)
+
+      appendEvent(
+        db,
+        {
+          runId: run.id,
+          agentId: worker.id,
+          kind: 'branch_cherry_picked',
+          payload: { sourceAgentId: 'a1', targetAgentId: 'a0', paths: ['a.ts'] },
+        },
+        clock,
+      )
+      appendEvent(
+        db,
+        {
+          runId: run.id,
+          agentId: worker.id,
+          kind: 'branch_cherry_picked',
+          payload: { sourceAgentId: 'a2', targetAgentId: 'a0', paths: ['b.ts'] },
+        },
+        clock,
+      )
+      appendEvent(
+        db,
+        {
+          runId: run.id,
+          agentId: worker.id,
+          kind: 'branch_cherry_picked',
+          payload: { sourceAgentId: 'a1', targetAgentId: 'a0', paths: ['c.ts'] },
+        },
+        clock,
+      )
+      appendEvent(
+        db,
+        {
+          runId: run.id,
+          agentId: worker.id,
+          kind: 'branch_cherry_picked',
+          payload: { sourceAgentId: 'a1.1', targetAgentId: 'a1', paths: ['d.ts'] },
+        },
+        clock,
+      )
+
+      const storeLike = {
+        listEvents: (rId: string, opts?: Parameters<typeof listEvents>[2]) =>
+          listEvents(db, rId, opts),
+      }
+      expect(collectComposedSourceBranches(storeLike, run.id, 'a0')).toEqual(['a1', 'a2'])
+      expect(collectComposedSourceBranches(storeLike, run.id, 'a1')).toEqual(['a1.1'])
+      expect(collectComposedSourceBranches(storeLike, run.id)).toEqual(['a1', 'a2', 'a1.1'])
     } finally {
       db.close()
     }

@@ -26,7 +26,12 @@ import type {
   OrchestratorRunResult,
   SwarmOrchestrator,
 } from '@/orchestrator/index'
-import { TERMINAL_AGENT_STATUSES, type AgentRecord, type SprawlStore } from '@/store/index'
+import {
+  collectComposedSourceBranches,
+  TERMINAL_AGENT_STATUSES,
+  type AgentRecord,
+  type SprawlStore,
+} from '@/store/index'
 import {
   AgentLiveActivityTracker,
   ExposureRecordTui,
@@ -398,6 +403,10 @@ export class TuiOrchestratorBridge {
           : result.outcome === 'cancelled'
             ? 'cancelled'
             : 'failed'
+    const composedFrom =
+      this.store.isOpen && result.winnerAgent !== null
+        ? collectComposedSourceBranches(this.store, result.run.id, result.winnerAgent.id)
+        : []
     return buildLiveCompletionSummary({
       runId: result.run.id,
       outcome,
@@ -405,6 +414,7 @@ export class TuiOrchestratorBridge {
       winnerProposal: result.winnerProposal,
       promotion: result.promotion,
       reportPath: result.reportPath,
+      ...(composedFrom.length > 0 ? { composedFrom } : {}),
       message: result.stopReason,
     })
   }
@@ -690,6 +700,9 @@ export class TuiOrchestratorBridge {
         break
 
       case 'deliverable_ready': {
+        const composedFrom = this.store.isOpen
+          ? collectComposedSourceBranches(this.store, event.runId, event.agent.id)
+          : []
         const summary = buildLiveCompletionSummary({
           runId: event.runId,
           outcome: 'completed',
@@ -697,6 +710,7 @@ export class TuiOrchestratorBridge {
           winnerProposal: event.proposal,
           promotion: event.promotion,
           reportPath: event.reportPath,
+          ...(composedFrom.length > 0 ? { composedFrom } : {}),
         })
         this.latestDeliverable = summary
         this.completion = summary

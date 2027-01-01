@@ -839,4 +839,61 @@ describe('orchestrator/finalizer', () => {
       }).ok,
     ).toBe(true)
   })
+
+  it('populates winner composedFrom provenance in SPRAWL_REPORT.md from branch_cherry_picked SQLite events', () => {
+    const store = SprawlStore.open(':memory:')
+    openStores.push(store)
+
+    const { run, channels } = store.createRun({
+      id: 'compose-report-run',
+      prompt: 'Compose best fix and tests',
+      mode: 'non-repo',
+      workspaceMode: 'sandbox',
+      rootPath: '/tmp/compose-report',
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 6,
+      maxConcurrent: 2,
+    })
+    const a0 = store.createAgent({
+      id: 'a0',
+      runId: run.id,
+      parentId: null,
+      depth: 0,
+      hypothesis: 'Lead',
+      angle: 'Synthesize',
+      profileName: 'claude',
+      harness: 'claude',
+      status: 'completed',
+      workspacePath: '/tmp/compose-report/a0',
+      scopedChannelId: channels.rootScoped.id,
+    })
+    const proposal = store.createProposal({
+      runId: run.id,
+      agentId: a0.id,
+      summary: 'Composed fix from a1 and tests from a2',
+    })
+    store.appendEvent({
+      runId: run.id,
+      agentId: a0.id,
+      kind: 'branch_cherry_picked',
+      payload: { sourceAgentId: 'a1', targetAgentId: a0.id, paths: ['fix.ts'] },
+    })
+    store.appendEvent({
+      runId: run.id,
+      agentId: a0.id,
+      kind: 'branch_cherry_picked',
+      payload: { sourceAgentId: 'a2', targetAgentId: a0.id, paths: ['fix.test.ts'] },
+    })
+
+    const reportInput = buildSprawlReportInput({
+      store,
+      run,
+      winnerProposal: proposal,
+      winnerAgent: a0,
+      completedAt: '2026-12-30T00:05:00.000Z',
+      durationMs: 5_000,
+    })
+    expect(reportInput.winner?.composedFrom).toEqual(['a1', 'a2'])
+  })
 })

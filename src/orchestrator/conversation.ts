@@ -15,6 +15,7 @@ import {
 } from '@/orchestrator/types'
 import type { SwarmWatchdog } from '@/orchestrator/watchdog'
 import {
+  collectComposedSourceBranches,
   DEFAULT_CHANNEL_NAMES,
   isLeadCoordinatorAgent,
   LEAD_COORDINATOR_AGENT_ID,
@@ -1029,6 +1030,8 @@ export async function publishDeliverableCheckpoint(params: {
     })
   }
 
+  const composedFrom = collectComposedSourceBranches(store, runId, agent.id)
+
   store.appendEvent({
     runId,
     agentId: agent.id,
@@ -1038,6 +1041,7 @@ export async function publishDeliverableCheckpoint(params: {
       agentId: agent.id,
       checkpointNumber,
       reportPath: finalized.reportPath,
+      ...(composedFrom.length > 0 ? { composedFrom } : {}),
       ...(promotionTarget !== undefined ? { promotionTarget } : {}),
       ...(finalized.promotion?.mode === 'repo'
         ? {

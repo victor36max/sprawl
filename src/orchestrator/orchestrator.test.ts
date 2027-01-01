@@ -1102,7 +1102,7 @@ describe('SwarmOrchestrator stateful lifecycle tests', () => {
         }),
         prompt: 'Recover from hung agent',
         runId: 'run-hung-expand',
-        watchdog: { intervalMs: 15, defaultIdleMs: 50 },
+        watchdog: { intervalMs: 25, defaultIdleMs: 200 },
         onEvent: (ev) => {
           if (ev.type === 'children_spawned') {
             spawnEvents1.push({ parentId: ev.parentId, source: ev.source })

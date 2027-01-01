@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { Server } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -183,10 +183,12 @@ describe('LocalMcpServer end-to-end over Streamable HTTP and stdio', () => {
     const a2Conn = await connectHttpClient(server.getAgentEndpointUrl(a2.id, run.id))
     cleanups.push(() => a2Conn.close())
 
-    // 1. Verify all 6 tools are listed
+    // 1. Verify all 8 tools are listed
     const listed = await a1Conn.client.listTools()
     expect(listed.tools.map((tool) => tool.name).toSorted()).toEqual([
+      'cherry_pick_branch',
       'complete_branch',
+      'inspect_branch',
       'post_message',
       'propose_solution',
       'prune_branch',
@@ -391,7 +393,7 @@ describe('LocalMcpServer end-to-end over Streamable HTTP and stdio', () => {
     )
     cleanups.push(() => queryConn.close())
     const tools = await queryConn.client.listTools()
-    expect(tools.tools).toHaveLength(6)
+    expect(tools.tools).toHaveLength(8)
   })
 
   it('supports per-agent stdio MCP transport via connectStdioMcpServer', async () => {
@@ -722,5 +724,92 @@ describe('LocalMcpServer end-to-end over Streamable HTTP and stdio', () => {
       evidence: 'RSS peaked at 4.6GB during 10k-row test',
       reopenIf: 'Bounded ring eviction is implemented',
     })
+  })
+
+  it('exposes inspect_branch and cherry_pick_branch over real Streamable HTTP MCP transport', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'sprawl-mcp-branch-http-'))
+    tempDirs.push(dir)
+    const runDir = join(dir, 'run-http-branch')
+    const a0Sandbox = join(runDir, 'sandboxes', 'a0')
+    const a1Sandbox = join(runDir, 'sandboxes', 'a1')
+    mkdirSync(a0Sandbox, { recursive: true })
+    mkdirSync(a1Sandbox, { recursive: true })
+    writeFileSync(join(a1Sandbox, 'fix.txt'), 'composed via MCP HTTP\n', 'utf8')
+
+    const store = SprawlStore.open(join(runDir, 'state.db'))
+    cleanups.push(() => {
+      store.close()
+    })
+    const { run, channels } = store.createRun({
+      id: 'run-http-branch',
+      prompt: 'HTTP branch tools test',
+      mode: 'non-repo',
+      workspaceMode: 'sandbox',
+      rootPath: dir,
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 6,
+      maxConcurrent: 2,
+    })
+    store.createAgent({
+      id: 'a0',
+      runId: run.id,
+      parentId: null,
+      depth: 0,
+      hypothesis: 'Lead',
+      angle: 'Compose',
+      profileName: 'claude',
+      harness: 'claude',
+      status: 'running',
+      workspacePath: a0Sandbox,
+      scopedChannelId: channels.rootScoped.id,
+    })
+    store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      parentId: 'a0',
+      depth: 1,
+      hypothesis: 'Child fix',
+      angle: 'Patch',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'completed',
+      workspacePath: a1Sandbox,
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    const service = new SprawlToolService({ store })
+    const server = await startLocalMcpServer({ service, defaultRunId: run.id })
+    cleanups.push(() => server.close())
+
+    const connA0 = await connectHttpClient(server.getAgentEndpointUrl('a0'))
+    cleanups.push(() => connA0.close())
+
+    const inspectRes = parseCallToolResult(
+      await connA0.client.callTool({
+        name: 'inspect_branch',
+        arguments: { agent_id: 'a1' },
+      }),
+    )
+    expect(inspectRes.isError).toBe(false)
+    expect(inspectRes.data).toMatchObject({
+      agentId: 'a1',
+      workspaceMode: 'sandbox',
+      files: [{ path: 'fix.txt', status: 'created', isBinary: false }],
+    })
+
+    const pickRes = parseCallToolResult(
+      await connA0.client.callTool({
+        name: 'cherry_pick_branch',
+        arguments: { source_agent_id: 'a1', paths: ['fix.txt'] },
+      }),
+    )
+    expect(pickRes.isError).toBe(false)
+    expect(pickRes.data).toMatchObject({
+      applied: true,
+      conflict: false,
+      appliedPaths: ['fix.txt'],
+    })
+    expect(readFileSync(join(a0Sandbox, 'fix.txt'), 'utf8')).toBe('composed via MCP HTTP\n')
   })
 })

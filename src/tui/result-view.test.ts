@@ -371,4 +371,28 @@ describe('ResultInspectorView & ResultFooterStripComponent', () => {
       }
     }
   })
+
+  it('displays a subtle branch provenance badge (Composed: a1 + a2) across 60/90/140 columns and NO_COLOR when composedFrom is present', () => {
+    const baseState = makeCompletedState()
+    const state: ExposureState = {
+      ...baseState,
+      completion: {
+        ...baseState.completion!,
+        composedFrom: ['a1', 'a2'],
+      },
+    }
+
+    for (const color of ['truecolor', 'none'] as const) {
+      const theme = createExposureTheme({ color })
+      const view = new ResultInspectorView(state, theme)
+      for (const width of [60, 90, 140]) {
+        const lines = view.render(width)
+        for (const line of lines) {
+          expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+        }
+        const plain = lines.map((line) => stripTerminalSequences(line)).join('\n')
+        expect(plain).toContain('Composed: a1 + a2')
+      }
+    }
+  })
 })

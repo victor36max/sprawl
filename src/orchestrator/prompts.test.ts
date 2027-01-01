@@ -586,4 +586,40 @@ describe('orchestrator/prompts', () => {
       }).ok,
     ).toBe(true)
   })
+
+  it('teaches root lead a0 to verify real child diffs/files via inspect_branch and compose complementary edits via cherry_pick_branch', () => {
+    const leadAgent: AgentRecord = {
+      ...SAMPLE_AGENT,
+      id: LEAD_COORDINATOR_AGENT_ID,
+      parentId: null,
+      depth: 0,
+      hypothesis: LEAD_COORDINATOR_HYPOTHESIS,
+      angle: LEAD_COORDINATOR_ANGLE,
+    }
+    const leadSystem = buildWorkerSystemPrompt({
+      run: SAMPLE_RUN,
+      agent: leadAgent,
+      parent: null,
+      sharedDir: '/tmp/repo/.sprawl/runs/run-1/shared',
+    })
+    expect(leadSystem).toContain('inspect_branch')
+    expect(leadSystem).toContain('cherry_pick_branch')
+
+    const deliverablePrompt = formatChildDeliverableForLeadPrompt({
+      child: SAMPLE_AGENT,
+      proposalId: 'prop-1',
+      summary: 'Implemented core fix',
+      trackStatuses: [
+        {
+          agentId: SAMPLE_AGENT.id,
+          status: 'completed',
+          reported: true,
+          hypothesis: SAMPLE_AGENT.hypothesis,
+        },
+      ],
+      activeUnreportedIds: [],
+    })
+    expect(deliverablePrompt).toContain('inspect_branch')
+    expect(deliverablePrompt).toContain('cherry_pick_branch')
+  })
 })

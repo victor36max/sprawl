@@ -854,6 +854,14 @@ export async function reconcileStoreEvents(params: ReconcileStoreEventsParams): 
           }
         }
       }
+    } else if (event.kind === 'branch_cherry_picked') {
+      const targetAgentId =
+        typeof event.payload['targetAgentId'] === 'string'
+          ? event.payload['targetAgentId']
+          : event.agentId
+      if (targetAgentId !== null && targetAgentId.trim().length > 0) {
+        watchdog.recordProgress(targetAgentId)
+      }
     }
   }
 
