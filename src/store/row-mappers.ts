@@ -1,6 +1,7 @@
 import type { SQLOutputValue } from 'node:sqlite'
 import {
   AGENT_ROLES,
+  AGENT_SPECIALIZATIONS,
   AGENT_STATUSES,
   CHANNEL_KINDS,
   CRITIC_VERDICTS,
@@ -153,6 +154,8 @@ export function mapAgentRow(row: SqlRow): AgentRecord {
     parentId: readNullableString(row, 'parent_id'),
     depth: readNumber(row, 'depth'),
     role: readEnum(row, 'role', AGENT_ROLES),
+    specialization: readNullableEnum(row, 'specialization', AGENT_SPECIALIZATIONS),
+    turnBudget: readNullableNumber(row, 'turn_budget'),
     hypothesis: readString(row, 'hypothesis'),
     angle: readString(row, 'angle'),
     profileName: readString(row, 'profile_name'),

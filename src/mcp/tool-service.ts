@@ -225,6 +225,16 @@ export class SprawlToolService {
     }
   }
 
+  private assertCanSpawnChildren(agent: AgentRecord): void {
+    if (agent.specialization === 'falsifier') {
+      throw new McpToolError(
+        'ROLE_PERMISSION_DENIED',
+        `Agent "${agent.id}" has specialization "falsifier" and cannot call spawn_children. Run repro tests or verification checks directly in your isolated workspace and report your [Falsification Verdict: FALSIFIED | SURVIVED] finding back to a0.`,
+        { agentId: agent.id, specialization: agent.specialization, tool: 'spawn_children' },
+      )
+    }
+  }
+
   private findOwnedChildrenChannel(runId: string, agentId: string): ChannelRecord | null {
     const scopedChannels = this.store.getChannelsByRun(runId, 'scoped')
     for (let i = scopedChannels.length - 1; i >= 0; i -= 1) {
@@ -554,6 +564,7 @@ export class SprawlToolService {
       const input = parseOrThrow(spawnChildrenInputSchema, rawInput)
       const { run, agent: parentSnapshot } = this.resolveRunAndAgent(context)
       this.assertAgentNotTerminal(parentSnapshot, 'spawn_children')
+      this.assertCanSpawnChildren(parentSnapshot)
 
       if (parentSnapshot.status !== 'running' && parentSnapshot.status !== 'sleeping') {
         throw new McpToolError(
@@ -635,6 +646,7 @@ export class SprawlToolService {
             throw new McpToolError('NOT_FOUND', `Agent "${parentSnapshot.id}" not found`)
           }
           this.assertAgentNotTerminal(freshParent, 'spawn_children')
+          this.assertCanSpawnChildren(freshParent)
           if (freshParent.status !== 'running' && freshParent.status !== 'sleeping') {
             throw new McpToolError(
               'AGENT_NOT_ACTIVE',
@@ -681,6 +693,8 @@ export class SprawlToolService {
               parentId: freshParent.id,
               depth: freshParent.depth + 1,
               role: 'worker',
+              specialization: planned.spec.kind ?? 'explorer',
+              turnBudget: planned.spec.max_turns ?? null,
               hypothesis: planned.spec.hypothesis.trim(),
               angle: planned.spec.angle.trim(),
               profileName: planned.profile.name,

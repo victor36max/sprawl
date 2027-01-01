@@ -120,6 +120,7 @@ export {
   type InspectorUnreadCounts,
 } from './inspector'
 export {
+  formatAgentRoleMarker,
   type LineageTreeCallbacks,
   LineageTreeHeaderComponent,
   LineageTreePane,
@@ -174,6 +175,7 @@ export { TopZoneStripComponent, UrgencyBandComponent, VerticalDividerComponent }
 export {
   type AgentLiveActivityView,
   type AgentNodeView,
+  type AgentSpecialization,
   type AgentStatus,
   buildTreeRows,
   canExpandAgent,

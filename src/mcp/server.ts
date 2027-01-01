@@ -118,7 +118,7 @@ export function createAgentMcpServer(
     'spawn_children',
     {
       description:
-        'Recursively spawn 1 to maxBranch diverse specialist child agents under the calling agent. Choose the exact count (1..min(maxBranch, remainingBudget)) that genuinely fits the problem decomposition. Enforces the Diversity Contract (non-empty distinct hypotheses and angles, pairwise near-duplicate rejection, cross-tree #dead-ends & pruned-branch guard, depth/agent caps). To intentionally reopen a prior dead-end whose reopen_if condition now holds, supply matching `override_dead_end_id` + non-empty `override_reason` on that child spec; the parent yields to sleeping once its turn completes.',
+        'Recursively spawn 1 to maxBranch diverse specialist child agents under the calling agent. Choose the exact count (1..min(maxBranch, remainingBudget)) that genuinely fits the problem decomposition. Each child supports optional `kind` ("explorer" [default] | "falsifier" | "synthesizer") and `max_turns` (positive integer per-child turn budget override). `falsifier` children run in their own isolated worktree/sandbox and have `spawn_children` disabled by default. Enforces the Diversity Contract (non-empty distinct hypotheses and angles, pairwise near-duplicate rejection, cross-tree #dead-ends & pruned-branch guard, depth/agent caps). To intentionally reopen a prior dead-end whose reopen_if condition now holds, supply matching `override_dead_end_id` + non-empty `override_reason` on that child spec; the parent yields to sleeping once its turn completes.',
       inputSchema: spawnChildrenInputSchema.shape,
     },
     async (args) =>

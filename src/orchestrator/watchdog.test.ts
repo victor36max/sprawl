@@ -2234,4 +2234,147 @@ describe('SwarmWatchdog', () => {
     expect(a11Stall?.reason).toBe('clean_exit_unresolved')
     expect(a11Stall?.agent.id).toBe(a11.id)
   })
+
+  it('honors per-agent turn_budget (max_turns) overrides before depth defaults, enforces across resume, and prevents falsifier auto-expansion', () => {
+    const store = createTestStore()
+    const { run, channels } = store.createRun({
+      id: 'wd-turn-budget-overrides',
+      prompt: 'Enforce per-child turn_budget overrides',
+      mode: 'non-repo',
+      rootPath: '/tmp/wd-turn-budget',
+      branchFactor: 2,
+      maxDepth: 3,
+      maxAgents: 10,
+      maxConcurrent: 4,
+    })
+
+    const lead = store.createAgent({
+      id: 'a0',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Root lead',
+      angle: 'Lead',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'sleeping',
+      workspacePath: '/tmp/a0',
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    // Tight override: depth-1 default is 4, falsifier has turnBudget = 2
+    const tightFalsifier = store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      parentId: lead.id,
+      depth: 1,
+      specialization: 'falsifier',
+      turnBudget: 2,
+      hypothesis: 'Repro bug in 2 turns',
+      angle: 'Falsifier',
+      profileName: 'claude',
+      harness: 'claude',
+      status: 'running',
+      workspacePath: '/tmp/a1',
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    // Looser override: depth-1 default is 4, explorer has turnBudget = 6
+    const looseExplorer = store.createAgent({
+      id: 'a2',
+      runId: run.id,
+      parentId: lead.id,
+      depth: 1,
+      specialization: 'explorer',
+      turnBudget: 6,
+      hypothesis: 'Deep multi-step exploration',
+      angle: 'Explorer',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'running',
+      workspacePath: '/tmp/a2',
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    // Null override: falls back to depth-1 default (4)
+    const defaultChild = store.createAgent({
+      id: 'a3',
+      runId: run.id,
+      parentId: lead.id,
+      depth: 1,
+      specialization: 'explorer',
+      hypothesis: 'Default depth budget child',
+      angle: 'Default',
+      profileName: 'codex',
+      harness: 'codex',
+      status: 'running',
+      workspacePath: '/tmp/a3',
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    const wd = new SwarmWatchdog({
+      store,
+      runId: run.id,
+      startedAtMs: 0,
+      config: { defaultTurnBudget: 8, turnBudgetByDepth: { 1: 4 } },
+    })
+
+    expect(wd.getTurnBudgetForAgent(tightFalsifier)).toBe(2)
+    expect(wd.getTurnBudgetForAgent(looseExplorer)).toBe(6)
+    expect(wd.getTurnBudgetForAgent(defaultChild)).toBe(4)
+
+    // 1. Tight override triggers at turn 2 even if an intermediate finding was posted on turn 1
+    expect(wd.recordTurnCompleted(tightFalsifier.id)).toBeNull()
+    wd.recordFindingPosted(tightFalsifier.id, 'Intermediate partial check before turn 2')
+    const tightStall = wd.recordTurnCompleted(tightFalsifier.id)
+    expect(tightStall).not.toBeNull()
+    expect(tightStall?.reason).toBe('turn_budget_exceeded')
+    expect(tightStall?.action).toBe('wake_parent')
+    expect(tightStall?.parentAgentId).toBe(lead.id)
+    expect(tightStall?.detail).toContain('per-agent turn budget of 2')
+
+    // 2. Looser override (6) does NOT stall at depth-1 default (4) or turn 5, stalls at turn 6
+    for (let turn = 1; turn <= 5; turn += 1) {
+      expect(wd.recordTurnCompleted(looseExplorer.id)).toBeNull()
+    }
+    const looseStall = wd.recordTurnCompleted(looseExplorer.id)
+    expect(looseStall?.reason).toBe('turn_budget_exceeded')
+    expect(looseStall?.detail).toContain('per-agent turn budget of 6')
+
+    // 3. Default child (turnBudget === null) falls back to depth-1 budget (4)
+    for (let turn = 1; turn <= 3; turn += 1) {
+      expect(wd.recordTurnCompleted(defaultChild.id)).toBeNull()
+    }
+    expect(wd.recordTurnCompleted(defaultChild.id)?.reason).toBe('turn_budget_exceeded')
+
+    // 4. Persisted turnCount is honored across resume on a fresh SwarmWatchdog instance,
+    // and when parent a0 is terminal, a falsifier marks exhausted instead of auto-expanding!
+    store.transitionAgentStatus(lead.id, 'failed')
+    const resumedFalsifier = store.createAgent({
+      id: 'a4',
+      runId: run.id,
+      parentId: lead.id,
+      depth: 1,
+      specialization: 'falsifier',
+      turnBudget: 3,
+      hypothesis: 'Resumed falsifier with 2 prior persisted turns',
+      angle: 'Falsifier resume check',
+      profileName: 'claude',
+      harness: 'claude',
+      status: 'running',
+      workspacePath: '/tmp/a4',
+      scopedChannelId: channels.rootScoped.id,
+    })
+    store.recordAgentUsage(resumedFalsifier.id, { turns: 3 })
+
+    const wdAfterResume = new SwarmWatchdog({
+      store,
+      runId: run.id,
+      startedAtMs: 0,
+      config: { defaultTurnBudget: 8, turnBudgetByDepth: { 1: 8 } },
+    })
+    const resumeStall = wdAfterResume.recordTurnCompleted(resumedFalsifier.id)
+    expect(resumeStall).not.toBeNull()
+    expect(resumeStall?.reason).toBe('turn_budget_exceeded')
+    expect(resumeStall?.action).toBe('mark_exhausted')
+  })
 })

@@ -1,3 +1,4 @@
+import { DatabaseSync } from 'node:sqlite'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -11,7 +12,7 @@ import {
   projectStoreChannels,
   readAgentStreamEntries,
 } from '@/cli/tui-projection'
-import { resolveRunDirectory, SprawlStore } from '@/store/index'
+import { MIGRATIONS, resolveRunDirectory, runMigrations, SprawlStore } from '@/store/index'
 import { createExposureTheme, StreamInspectorView } from '@/tui/index'
 import { WINNER_PATCH_FILENAME } from '@/workspace/index'
 
@@ -1409,6 +1410,159 @@ describe('cli/tui-projection', () => {
       expect(hydrated?.composedFrom).toBeUndefined()
     } finally {
       store.close()
+    }
+  })
+
+  it('projects persisted specialization and turnBudget onto AgentNodeView and handles historical v2 read-only DBs cleanly', () => {
+    const root = makeTempDir('sprawl-proj-roles-')
+    const runDir = resolveRunDirectory('run-proj-roles', { cwd: root, homeDir: root })
+    const store = SprawlStore.openForRunDir(runDir, {
+      clock: () => new Date('2027-01-01T08:00:00.000Z'),
+    })
+
+    try {
+      const { run, channels } = store.createRun({
+        id: 'run-proj-roles',
+        prompt: 'Inspect specialization badges',
+        mode: 'non-repo',
+        workspaceMode: 'sandbox',
+        rootPath: root,
+        branchFactor: 3,
+        maxDepth: 2,
+        maxAgents: 8,
+        maxConcurrent: 3,
+      })
+
+      store.createAgent({
+        id: 'a0',
+        runId: run.id,
+        depth: 0,
+        hypothesis: 'Root lead',
+        angle: 'Lead',
+        profileName: 'agy',
+        harness: 'agy',
+        status: 'sleeping',
+        workspacePath: root,
+        scopedChannelId: channels.rootScoped.id,
+      })
+      store.createAgent({
+        id: 'a1',
+        runId: run.id,
+        parentId: 'a0',
+        depth: 1,
+        specialization: 'falsifier',
+        turnBudget: 2,
+        hypothesis: 'Repro bug',
+        angle: 'Falsifier',
+        profileName: 'claude',
+        harness: 'claude',
+        status: 'completed',
+        workspacePath: root,
+        scopedChannelId: channels.rootScoped.id,
+      })
+      store.createAgent({
+        id: 'a2',
+        runId: run.id,
+        parentId: 'a0',
+        depth: 1,
+        specialization: 'synthesizer',
+        turnBudget: 4,
+        hypothesis: 'Compose fix',
+        angle: 'Synthesizer',
+        profileName: 'pi',
+        harness: 'pi',
+        status: 'running',
+        workspacePath: root,
+        scopedChannelId: channels.rootScoped.id,
+      })
+
+      const state = buildReadOnlyInspectState(store, runDir, store.getRun(run.id)!)
+      const byId = new Map(state.agents.map((a) => [a.id, a]))
+      expect(byId.get('a0')?.specialization).toBeUndefined()
+      expect(byId.get('a0')?.turnBudget).toBeUndefined()
+      expect(byId.get('a1')?.specialization).toBe('falsifier')
+      expect(byId.get('a1')?.turnBudget).toBe(2)
+      expect(byId.get('a2')?.specialization).toBe('synthesizer')
+      expect(byId.get('a2')?.turnBudget).toBe(4)
+    } finally {
+      store.close()
+    }
+
+    // Legacy v2 database (without specialization/turn_budget columns) opens read-only cleanly
+    const legacyDir = makeTempDir('sprawl-proj-legacy-v2-')
+    const legacyRunDir = resolveRunDirectory('run-legacy-v2', {
+      cwd: legacyDir,
+      homeDir: legacyDir,
+    })
+    legacyRunDir.ensure()
+    const rawDb = new DatabaseSync(legacyRunDir.stateDbPath)
+    try {
+      runMigrations(rawDb, { migrations: MIGRATIONS.slice(0, 2) })
+      rawDb
+        .prepare(
+          `INSERT INTO runs (
+            id, prompt, mode, workspace_mode, root_path, base_commit, status,
+            branch_factor, max_depth, max_agents, max_concurrent,
+            config_json, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          'run-legacy-v2',
+          'Historical v2 run',
+          'non-repo',
+          'sandbox',
+          legacyDir,
+          null,
+          'completed',
+          2,
+          2,
+          6,
+          2,
+          '{}',
+          '2026-12-30T00:00:00.000Z',
+          '2026-12-30T00:00:00.000Z',
+        )
+      rawDb
+        .prepare(
+          `INSERT INTO agents (
+            id, run_id, parent_id, depth, role, hypothesis, angle,
+            profile_name, harness, model, status, cli_session_id,
+            workspace_path, scoped_channel_id, turn_count, tokens_in,
+            tokens_out, cost_usd, last_activity_at, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, ?, ?, ?)`,
+        )
+        .run(
+          'a0',
+          'run-legacy-v2',
+          null,
+          0,
+          'worker',
+          'Legacy root',
+          'Legacy angle',
+          'agy',
+          'agy',
+          null,
+          'completed',
+          null,
+          legacyDir,
+          null,
+          '2026-12-30T00:00:00.000Z',
+          '2026-12-30T00:00:00.000Z',
+          '2026-12-30T00:00:00.000Z',
+        )
+    } finally {
+      rawDb.close()
+    }
+
+    const roStore = SprawlStore.openForRunDir(legacyRunDir, { readOnly: true })
+    try {
+      const legacyRun = roStore.getRun('run-legacy-v2')!
+      const legacyState = buildReadOnlyInspectState(roStore, legacyRunDir, legacyRun)
+      expect(legacyState.agents).toHaveLength(1)
+      expect(legacyState.agents[0]?.specialization).toBeUndefined()
+      expect(legacyState.agents[0]?.turnBudget).toBeUndefined()
+    } finally {
+      roStore.close()
     }
   })
 })

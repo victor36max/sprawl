@@ -4896,4 +4896,155 @@ describe('SwarmOrchestrator stateful lifecycle tests', () => {
     expect(wakeDigests.join('\n')).toContain('All child branches under `a0` have finished')
     expect(harness.getActiveHandleIds()).toEqual([])
   })
+
+  it('runs a grounded falsifier in an isolated workspace, blocks falsifier spawn_children, routes [Falsification Verdict: FALSIFIED] to a0, and enforces per-child max_turns', async () => {
+    const root = makeTempDir('sprawl-orch-falsifier-e2e-')
+    const detection = await detectWorkspace(root)
+    const wm = createWorkspaceManager({ runId: 'orch-falsifier-e2e', detection })
+    await wm.init()
+    const dbPath = join(wm.directories.runDir, 'state.db')
+    const store = SprawlStore.open(dbPath)
+    openStores.push(store)
+
+    let falsifierSpawnError: unknown = null
+    let falsifierWorkspacePath = ''
+    let leadWorkspacePath = ''
+    let reproExistsInFalsifierBeforeFinalize = false
+    let reproExistsInLeadBeforeFinalize = false
+    const leadWakeMessages: string[] = []
+    let falsifierInitialPrompt = ''
+
+    const harness = createScriptedDrivers({
+      scripts: (agentId) => {
+        if (agentId === 'a0') {
+          return {
+            async onStart(ctx) {
+              leadWorkspacePath = ctx.options.workspacePath
+              writeFileSync(join(leadWorkspacePath, 'candidate.ts'), 'export const ok = false\n')
+              await ctx.mcp('spawn_children', {
+                children: [
+                  {
+                    hypothesis: 'Write failing repro test against candidate.ts',
+                    angle: 'Adversarial isolated repro harness',
+                    kind: 'falsifier',
+                    max_turns: 2,
+                  },
+                ],
+              })
+              ctx.queue.push({ type: 'turn_complete' })
+            },
+            async onTurn(ctx, message) {
+              leadWakeMessages.push(message)
+              if (message.includes('[Falsification Verdict: FALSIFIED]')) {
+                reproExistsInFalsifierBeforeFinalize = existsSync(
+                  join(falsifierWorkspacePath, 'repro.test.ts'),
+                )
+                reproExistsInLeadBeforeFinalize = existsSync(
+                  join(ctx.options.workspacePath, 'repro.test.ts'),
+                )
+                writeFileSync(
+                  join(ctx.options.workspacePath, 'candidate.ts'),
+                  'export const ok = true\n',
+                )
+                await ctx.mcp('complete_branch', {
+                  child_agent_id: 'a1',
+                  summary: 'Falsifier repro addressed',
+                })
+                await ctx.mcp('propose_solution', {
+                  summary: 'Fixed candidate.ts after falsifier repro and verified.',
+                  artifacts: ['candidate.ts'],
+                })
+              }
+              ctx.queue.push({ type: 'turn_complete' })
+            },
+          }
+        }
+
+        return {
+          async onStart(ctx) {
+            falsifierInitialPrompt = ctx.options.initialPrompt
+            falsifierWorkspacePath = ctx.options.workspacePath
+            // Write a repro script in falsifier's isolated workspace (must NOT dirty a0's workspace)
+            writeFileSync(
+              join(falsifierWorkspacePath, 'repro.test.ts'),
+              'throw new Error("boom")\n',
+            )
+
+            // Attempting recursive fan-out must be rejected with ROLE_PERMISSION_DENIED
+            const denied = await ctx.mcp('spawn_children', {
+              children: [
+                {
+                  hypothesis: 'Recursive sub-falsifier attempt',
+                  angle: 'Nested repro',
+                },
+              ],
+            })
+            falsifierSpawnError = denied
+
+            await ctx.mcp('propose_solution', {
+              summary:
+                '[Falsification Verdict: FALSIFIED] repro.test.ts failed on candidate.ts:1 (ok === false).',
+              artifacts: ['repro.test.ts'],
+            })
+            ctx.queue.push({ type: 'turn_complete' })
+          },
+        }
+      },
+    })
+
+    const orch = trackOrchestrator(
+      createSwarmOrchestrator({
+        store,
+        workspaceManager: wm,
+        drivers: harness.drivers,
+        config: makeConfig({
+          branchFactor: 2,
+          maxDepth: 2,
+          maxAgents: 6,
+          maxConcurrent: 2,
+          headless: true,
+        }),
+        prompt: 'Verify candidate.ts with discretionary falsifier',
+        runId: 'orch-falsifier-e2e',
+        watchdog: { intervalMs: 50, defaultIdleMs: 30_000 },
+      }),
+    )
+
+    const result = await orch.start()
+    expect(result.outcome).toBe('accepted')
+    expect(result.winnerAgent?.id).toBe('a0')
+
+    // Falsifier received grounded prompt contract & isolated workspace without dirtying a0
+    expect(falsifierInitialPrompt).toContain('## Role Contract: Grounded Falsifier')
+    expect(falsifierInitialPrompt).toContain('No Ungrounded Prose Approval')
+    expect(falsifierWorkspacePath).not.toBe('')
+    expect(falsifierWorkspacePath).not.toBe(leadWorkspacePath)
+    expect(reproExistsInFalsifierBeforeFinalize).toBe(true)
+    expect(reproExistsInLeadBeforeFinalize).toBe(false)
+
+    // Falsifier spawn_children was cleanly rejected with ROLE_PERMISSION_DENIED
+    expect(falsifierSpawnError).toMatchObject({
+      error: {
+        code: 'ROLE_PERMISSION_DENIED',
+        details: {
+          agentId: 'a1',
+          specialization: 'falsifier',
+          tool: 'spawn_children',
+        },
+      },
+    })
+
+    // Deliverable routed to a0 with [Falsification Verdict: FALSIFIED]
+    expect(leadWakeMessages.join('\n')).toContain('[Falsification Verdict: FALSIFIED]')
+
+    // Persisted cleanly across DB reopen (resume/inspect)
+    const reopened = SprawlStore.open(dbPath, { readOnly: true })
+    openStores.push(reopened)
+    expect(reopened.getAgent('a1')).toMatchObject({
+      specialization: 'falsifier',
+      turnBudget: 2,
+      role: 'worker',
+    })
+    expect(harness.getActiveHandleIds()).toEqual([])
+  })
 })

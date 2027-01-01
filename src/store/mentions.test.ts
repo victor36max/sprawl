@@ -17,6 +17,8 @@ function makeAgent(overrides: Partial<AgentRecord> & Pick<AgentRecord, 'id'>): A
     parentId: null,
     depth: 0,
     role: 'worker',
+    specialization: null,
+    turnBudget: null,
     hypothesis: 'H',
     angle: 'A',
     profileName: 'pi',

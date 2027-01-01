@@ -812,4 +812,65 @@ describe('LocalMcpServer end-to-end over Streamable HTTP and stdio', () => {
     })
     expect(readFileSync(join(a0Sandbox, 'fix.txt'), 'utf8')).toBe('composed via MCP HTTP\n')
   })
+
+  it('spawns falsifier with max_turns over MCP HTTP and rejects recursive spawn_children from falsifier with ROLE_PERMISSION_DENIED', async () => {
+    const { store, run, a1 } = createDiskFixture()
+    const service = new SprawlToolService({ store })
+    const server = await startLocalMcpServer({ service, defaultRunId: run.id })
+    cleanups.push(() => server.close())
+
+    const connA1 = await connectHttpClient(server.getAgentEndpointUrl(a1.id))
+    cleanups.push(() => connA1.close())
+
+    const spawnRes = parseCallToolResult(
+      await connA1.client.callTool({
+        name: 'spawn_children',
+        arguments: {
+          children: [
+            {
+              hypothesis: 'Reproduce cache corruption under concurrent eviction',
+              angle: 'Adversarial stress test harness',
+              kind: 'falsifier',
+              max_turns: 2,
+            },
+          ],
+        },
+      }),
+    )
+    expect(spawnRes.isError).toBe(false)
+    const spawned = z
+      .object({
+        children: z.array(
+          z.object({
+            id: z.string(),
+            specialization: z.literal('falsifier'),
+            turnBudget: z.literal(2),
+          }),
+        ),
+      })
+      .parse(spawnRes.data)
+    const falsifierId = spawned.children[0]!.id
+    store.transitionAgentStatus(falsifierId, 'running')
+
+    const connFalsifier = await connectHttpClient(server.getAgentEndpointUrl(falsifierId))
+    cleanups.push(() => connFalsifier.close())
+
+    const deniedRes = parseCallToolResult(
+      await connFalsifier.client.callTool({
+        name: 'spawn_children',
+        arguments: {
+          children: [
+            {
+              hypothesis: 'Attempt recursive sub-branch from falsifier',
+              angle: 'Nested verification',
+            },
+          ],
+        },
+      }),
+    )
+    expect(deniedRes.isError).toBe(true)
+    const err = errorPayloadSchema.parse(deniedRes.data).error
+    expect(err.code).toBe('ROLE_PERMISSION_DENIED')
+    expect(err.message).toContain('falsifier')
+  })
 })

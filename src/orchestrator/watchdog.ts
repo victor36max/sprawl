@@ -384,6 +384,13 @@ export class SwarmWatchdog {
     return this.defaultTurnBudget
   }
 
+  getTurnBudgetForAgent(agent: Pick<AgentRecord, 'depth' | 'turnBudget'>): number {
+    if (agent.turnBudget !== null && Number.isInteger(agent.turnBudget) && agent.turnBudget >= 1) {
+      return agent.turnBudget
+    }
+    return this.getTurnBudgetForDepth(agent.depth)
+  }
+
   getIdleBudgetForDepth(depth: number): number {
     const override = this.idleMsByDepth[depth]
     if (override !== undefined && Number.isFinite(override) && override >= 1) {
@@ -478,19 +485,22 @@ export class SwarmWatchdog {
 
     tracker.turnsSinceProgress += 1
 
-    const budget = this.getTurnBudgetForDepth(agent.depth)
-    if (tracker.turnsSinceProgress >= budget && !tracker.stallReported) {
+    const hasExplicitTurnBudget =
+      agent.turnBudget !== null && Number.isInteger(agent.turnBudget) && agent.turnBudget >= 1
+    const budget = this.getTurnBudgetForAgent(agent)
+    const turnsUsed = hasExplicitTurnBudget
+      ? Math.max(tracker.totalTurns, agent.turnCount)
+      : tracker.turnsSinceProgress
+    if (turnsUsed >= budget && !tracker.stallReported) {
       // Do not flag workers with actively open proposals
       if (this.hasOpenProposal(agent.id)) {
         return null
       }
       tracker.stallReported = true
-      return this.resolveStallAction(
-        run,
-        agent,
-        'turn_budget_exceeded',
-        `Completed ${String(tracker.turnsSinceProgress)} turns at depth ${String(agent.depth)} (budget ${String(budget)}) without novel #findings or resolution.`,
-      )
+      const detail = hasExplicitTurnBudget
+        ? `Reached per-agent turn budget of ${String(budget)} turn(s) (${String(turnsUsed)} completed) without resolution.`
+        : `Completed ${String(tracker.turnsSinceProgress)} turns at depth ${String(agent.depth)} (budget ${String(budget)}) without novel #findings or resolution.`
+      return this.resolveStallAction(run, agent, 'turn_budget_exceeded', detail)
     }
 
     return null
@@ -1034,7 +1044,12 @@ export class SwarmWatchdog {
     const withinAgentCap = remainingBudget >= 1
     const withinExpansionLimit = tracker.autoExpansionCount < this.maxAutoExpansionsPerAgent
 
-    if (withinDepthCap && withinAgentCap && withinExpansionLimit) {
+    if (
+      agent.specialization !== 'falsifier' &&
+      withinDepthCap &&
+      withinAgentCap &&
+      withinExpansionLimit
+    ) {
       return {
         agent,
         reason,

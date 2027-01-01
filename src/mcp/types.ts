@@ -101,9 +101,15 @@ export const readMessagesInputSchema = z.object({
 
 export type ReadMessagesToolInput = z.infer<typeof readMessagesInputSchema>
 
+export const CHILD_SPECIALIZATION_SCHEMA = z.enum(['explorer', 'falsifier', 'synthesizer'])
+
+export type ChildSpecialization = z.infer<typeof CHILD_SPECIALIZATION_SCHEMA>
+
 export const spawnChildSpecSchema = z.object({
   hypothesis: z.string(),
   angle: z.string(),
+  kind: CHILD_SPECIALIZATION_SCHEMA.optional(),
+  max_turns: z.number().int().positive().optional(),
   profile: z.string().trim().min(1).optional(),
   override_dead_end_id: z.union([z.number().int().positive(), z.string().trim().min(1)]).optional(),
   override_reason: z.string().optional(),
@@ -170,6 +176,7 @@ export type McpToolErrorCode =
   | 'DIVERSITY_VIOLATION'
   | 'INVALID_PROFILE'
   | 'OWNERSHIP_VIOLATION'
+  | 'ROLE_PERMISSION_DENIED'
   | 'INTERNAL_ERROR'
 
 export class McpToolError extends Error {

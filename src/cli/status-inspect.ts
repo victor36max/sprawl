@@ -473,6 +473,8 @@ export function handleInspectCommand(
 
       const sections = [
         `Agent:      ${agent.id} (${agent.role}, ${agent.status})`,
+        ...(agent.specialization !== null ? [`Role:       ${agent.specialization}`] : []),
+        ...(agent.turnBudget !== null ? [`Max Turns:  ${String(agent.turnBudget)}`] : []),
         `Profile:    ${agent.profileName} [${agent.harness}${agent.model ? `/${agent.model}` : ''}]`,
         `Depth:      ${String(agent.depth)}${agent.parentId ? ` (parent: ${agent.parentId})` : ' (root)'}`,
         `Hypothesis: ${agent.hypothesis}`,

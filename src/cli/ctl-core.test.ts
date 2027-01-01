@@ -915,4 +915,95 @@ describe('ctl-core', () => {
     expect(sbOverwrite.stdout).toContain('Copied 1 file(s)')
     expect(readFileSync(join(a0Sb, 'memo.md'), 'utf8')).toBe('a1 revised\n')
   })
+
+  it('persists child kind and max_turns via sprawl-ctl spawn-children and rejects recursive spawn-children from falsifier with ROLE_PERMISSION_DENIED', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'sprawl-ctl-roles-'))
+    tempDirs.push(dir)
+    const dbPath = join(dir, 'state.db')
+    const store = SprawlStore.open(dbPath)
+    openStores.push(store)
+
+    const { run, channels } = store.createRun({
+      id: 'run-ctl-roles',
+      prompt: 'Role contracts via sprawl-ctl',
+      mode: 'non-repo',
+      workspaceMode: 'sandbox',
+      rootPath: dir,
+      branchFactor: 3,
+      maxDepth: 3,
+      maxAgents: 10,
+      maxConcurrent: 3,
+    })
+    store.createAgent({
+      id: 'a0',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Root lead',
+      angle: 'Lead',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'running',
+      workspacePath: join(dir, 'a0'),
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    const envA0 = { SPRAWL_DB_PATH: dbPath, SPRAWL_RUN_ID: run.id, SPRAWL_AGENT_ID: 'a0' }
+    const spawnRes = await runCtl(
+      [
+        'spawn-children',
+        '--children',
+        JSON.stringify([
+          {
+            hypothesis: 'Write failing repro for parser escape bug',
+            angle: 'Adversarial repro harness',
+            kind: 'falsifier',
+            max_turns: 2,
+          },
+          {
+            hypothesis: 'Integrate verified patch and docs',
+            angle: 'Cross-branch synthesis',
+            kind: 'synthesizer',
+            max_turns: 4,
+          },
+        ]),
+        '--json',
+      ],
+      { env: envA0 },
+    )
+    expect(spawnRes.exitCode).toBe(0)
+    const parsed = z
+      .object({
+        ok: z.literal(true),
+        children: z.array(
+          z.object({
+            id: z.string(),
+            specialization: z.enum(['explorer', 'falsifier', 'synthesizer']),
+            turnBudget: z.number().nullable(),
+          }),
+        ),
+      })
+      .parse(JSON.parse(spawnRes.stdout))
+    expect(parsed.children).toEqual([
+      { id: 'a1', specialization: 'falsifier', turnBudget: 2 },
+      { id: 'a2', specialization: 'synthesizer', turnBudget: 4 },
+    ])
+
+    store.transitionAgentStatus('a1', 'running')
+    const denied = await runCtl(
+      [
+        'spawn-children',
+        '--children',
+        JSON.stringify([
+          {
+            hypothesis: 'Sub-branch from falsifier',
+            angle: 'Nested exploration',
+          },
+        ]),
+        '--json',
+      ],
+      { env: { SPRAWL_DB_PATH: dbPath, SPRAWL_RUN_ID: run.id, SPRAWL_AGENT_ID: 'a1' } },
+    )
+    expect(denied.exitCode).toBe(1)
+    expect(denied.stderr).toContain('ROLE_PERMISSION_DENIED')
+  })
 })

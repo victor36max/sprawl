@@ -466,4 +466,128 @@ describe('agent repository: lifecycle, tree queries, pruning, and crash recovery
       db.close()
     }
   })
+
+  it('persists nullable specialization and turnBudget on agents, filters by specialization, and validates turnBudget', () => {
+    const { db, clock, run, channels } = setupRun()
+    try {
+      const lead = createAgent(
+        db,
+        {
+          id: 'a0',
+          runId: run.id,
+          depth: 0,
+          hypothesis: 'Lead coordinator',
+          angle: 'Lead',
+          profileName: 'agy',
+          harness: 'agy',
+          workspacePath: '/wt/a0',
+          scopedChannelId: channels.rootScoped.id,
+        },
+        clock,
+      )
+      expect(lead.role).toBe('worker')
+      expect(lead.specialization).toBeNull()
+      expect(lead.turnBudget).toBeNull()
+
+      const falsifier = createAgent(
+        db,
+        {
+          id: 'a1',
+          runId: run.id,
+          parentId: lead.id,
+          depth: 1,
+          specialization: 'falsifier',
+          turnBudget: 3,
+          hypothesis: 'Write failing repro test for auth race',
+          angle: 'Adversarial repro harness',
+          profileName: 'claude',
+          harness: 'claude',
+          workspacePath: '/wt/a1',
+          scopedChannelId: channels.rootScoped.id,
+        },
+        clock,
+      )
+      const synthesizer = createAgent(
+        db,
+        {
+          id: 'a2',
+          runId: run.id,
+          parentId: lead.id,
+          depth: 1,
+          specialization: 'synthesizer',
+          turnBudget: 5,
+          hypothesis: 'Compose verified patches',
+          angle: 'Cross-branch integration',
+          profileName: 'pi',
+          harness: 'pi',
+          workspacePath: '/wt/a2',
+          scopedChannelId: channels.rootScoped.id,
+        },
+        clock,
+      )
+      const explorer = createAgent(
+        db,
+        {
+          id: 'a3',
+          runId: run.id,
+          parentId: lead.id,
+          depth: 1,
+          specialization: 'explorer',
+          hypothesis: 'Investigate alternative index layout',
+          angle: 'Storage structure',
+          profileName: 'codex',
+          harness: 'codex',
+          workspacePath: '/wt/a3',
+          scopedChannelId: channels.rootScoped.id,
+        },
+        clock,
+      )
+
+      expect(getAgent(db, falsifier.id)).toMatchObject({
+        role: 'worker',
+        specialization: 'falsifier',
+        turnBudget: 3,
+      })
+      expect(getAgent(db, synthesizer.id)).toMatchObject({
+        role: 'worker',
+        specialization: 'synthesizer',
+        turnBudget: 5,
+      })
+      expect(getAgent(db, explorer.id)).toMatchObject({
+        role: 'worker',
+        specialization: 'explorer',
+        turnBudget: null,
+      })
+
+      expect(listAgentsByRun(db, run.id, { specialization: 'falsifier' }).map((a) => a.id)).toEqual(
+        ['a1'],
+      )
+      expect(
+        listAgentsByRun(db, run.id, { specialization: 'synthesizer' }).map((a) => a.id),
+      ).toEqual(['a2'])
+
+      for (const badBudget of [0, -1, 2.5, Number.NaN]) {
+        expect(() =>
+          createAgent(
+            db,
+            {
+              id: `bad-budget-${String(badBudget)}`,
+              runId: run.id,
+              parentId: lead.id,
+              depth: 1,
+              turnBudget: badBudget,
+              hypothesis: 'Bad budget',
+              angle: 'Validation',
+              profileName: 'pi',
+              harness: 'pi',
+              workspacePath: '/wt/bad',
+            },
+            clock,
+          ),
+        ).toThrow(StoreValidationError)
+      }
+    } finally {
+      db.close()
+    }
+  })
 })

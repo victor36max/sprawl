@@ -1,8 +1,8 @@
 import { stripTerminalSequences, visibleWidth } from '@earendil-works/pi-tui'
 import { describe, expect, it } from 'vitest'
-import { LineageTreePane } from './lineage-tree'
+import { formatAgentRoleMarker, LineageTreePane } from './lineage-tree'
 import { createExposureTheme } from './theme'
-import type { ExposureState } from './types'
+import { canExpandAgent, type ExposureState } from './types'
 
 function makeTreeState(): ExposureState {
   return {
@@ -516,6 +516,118 @@ describe('LineageTreePane', () => {
     expect(noColorRows[1]).toContain('@3 queue · 1m')
     for (const row of noColorRows) {
       expect(row).not.toContain('\u001b[')
+    }
+  })
+
+  it('renders subtle neutral [fals] and [syn] role markers (omitting default [exp]) across wide/medium/narrow/compact widths and Dark/Light/NO_COLOR, and blocks expand on falsifier', () => {
+    expect(formatAgentRoleMarker({ depth: 0, specialization: 'falsifier' })).toBe('')
+    expect(formatAgentRoleMarker({ depth: 1, specialization: 'falsifier' })).toBe('[fals]')
+    expect(formatAgentRoleMarker({ depth: 1, specialization: 'synthesizer' })).toBe('[syn]')
+    expect(formatAgentRoleMarker({ depth: 1, specialization: 'explorer' })).toBe('')
+    expect(
+      formatAgentRoleMarker({ depth: 1, specialization: 'explorer' }, { includeExplorer: true }),
+    ).toBe('[exp]')
+
+    const roleState: ExposureState = {
+      ...makeTreeState(),
+      agents: [
+        {
+          id: 'a0',
+          parentId: null,
+          depth: 0,
+          hypothesis: 'Root lead coordinator',
+          harness: 'agy',
+          status: 'sleeping',
+          ageLabel: '5m',
+        },
+        {
+          id: 'a1',
+          parentId: 'a0',
+          depth: 1,
+          specialization: 'explorer',
+          hypothesis: 'Default explorer track',
+          harness: 'pi',
+          status: 'running',
+          ageLabel: '4m',
+        },
+        {
+          id: 'a2',
+          parentId: 'a0',
+          depth: 1,
+          specialization: 'falsifier',
+          turnBudget: 2,
+          hypothesis: 'Repro auth expiry bypass',
+          harness: 'claude',
+          status: 'running',
+          ageLabel: '2m',
+        },
+        {
+          id: 'a3',
+          parentId: 'a0',
+          depth: 1,
+          specialization: 'synthesizer',
+          turnBudget: 4,
+          hypothesis: 'Integrate verified fix and tests',
+          harness: 'codex',
+          status: 'sleeping',
+          ageLabel: '1m',
+        },
+        {
+          id: 'a4',
+          parentId: 'a0',
+          depth: 1,
+          specialization: 'falsifier',
+          hypothesis: 'Pruned falsifier attempt',
+          harness: 'pi',
+          status: 'pruned',
+          ageLabel: '3m',
+        },
+      ],
+    }
+
+    expect(canExpandAgent(roleState, roleState.agents[1])).toBe(true)
+    expect(canExpandAgent(roleState, roleState.agents[2])).toBe(false)
+    expect(canExpandAgent(roleState, roleState.agents[3])).toBe(true)
+
+    for (const themeOpts of [
+      { color: 'truecolor' as const, appearance: 'dark' as const },
+      { color: 'truecolor' as const, appearance: 'light' as const },
+      { color: 'none' as const, appearance: 'dark' as const },
+    ]) {
+      const theme = createExposureTheme(themeOpts)
+      const filtrationFg = theme.fgAnsi('FILTRATION')
+      const pane = new LineageTreePane(roleState, undefined, theme, { onSelectAgent: () => {} })
+
+      for (const width of [34, 60, 90, 140]) {
+        const rows = pane.list.render(width)
+        for (const row of rows) {
+          expect(visibleWidth(row)).toBeLessThanOrEqual(width)
+          if (themeOpts.color === 'none') {
+            expect(row).not.toContain('\u001b[')
+          } else {
+            // Unselected rows must keep role markers strictly neutral (zero FILTRATION magenta)
+            expect(row).not.toContain(filtrationFg)
+          }
+        }
+        const plain = rows.map(stripTerminalSequences)
+        expect(plain[0]).not.toContain('[exp]')
+        expect(plain[0]).not.toContain('[fals]')
+        expect(plain[1]).not.toContain('[exp]')
+        expect(plain[2]).toContain('a2 [fals]')
+        expect(plain[3]).toContain('a3 [syn]')
+        expect(plain[4]).toContain('a4 [fals]')
+        if (width >= 60) {
+          expect(plain[2]).toContain('[claude]')
+          expect(plain[3]).toContain('[codex]')
+        }
+      }
+
+      // Degenerate tiny widths never overflow
+      for (const tinyWidth of [5, 8, 12]) {
+        for (const row of pane.list.render(tinyWidth)) {
+          expect(visibleWidth(row)).toBeLessThanOrEqual(tinyWidth)
+        }
+      }
     }
   })
 })

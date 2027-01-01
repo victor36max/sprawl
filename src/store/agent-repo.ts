@@ -3,6 +3,7 @@ import type { DatabaseSync, SQLInputValue } from 'node:sqlite'
 import { withTransaction } from '@/store/database'
 import { mapAgentRow } from '@/store/row-mappers'
 import {
+  AGENT_SPECIALIZATIONS,
   InvalidAgentTransitionError,
   StoreNotFoundError,
   StoreValidationError,
@@ -30,6 +31,18 @@ export function createAgent(db: DatabaseSync, input: CreateAgentInput, clock?: C
   if (!Number.isInteger(input.depth) || input.depth < 0) {
     throw new StoreValidationError(
       `Agent depth must be a non-negative integer, received: ${String(input.depth)}`,
+    )
+  }
+  const specialization = input.specialization ?? null
+  if (specialization !== null && !AGENT_SPECIALIZATIONS.includes(specialization)) {
+    throw new StoreValidationError(
+      `Agent specialization must be one of ${AGENT_SPECIALIZATIONS.join(', ')}, received: ${specialization}`,
+    )
+  }
+  const turnBudget = input.turnBudget ?? null
+  if (turnBudget !== null && (!Number.isInteger(turnBudget) || turnBudget < 1)) {
+    throw new StoreValidationError(
+      `Agent turnBudget must be a positive integer, received: ${String(turnBudget)}`,
     )
   }
   assertNonEmpty(input.hypothesis, 'hypothesis')
@@ -79,17 +92,19 @@ export function createAgent(db: DatabaseSync, input: CreateAgentInput, clock?: C
 
     db.prepare(
       `INSERT INTO agents (
-        id, run_id, parent_id, depth, role, hypothesis, angle,
+        id, run_id, parent_id, depth, role, specialization, turn_budget, hypothesis, angle,
         profile_name, harness, model, status, cli_session_id,
         workspace_path, scoped_channel_id, turn_count, tokens_in,
         tokens_out, cost_usd, last_activity_at, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, ?, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, ?, ?, ?)`,
     ).run(
       id,
       input.runId,
       parentId,
       input.depth,
       role,
+      specialization,
+      turnBudget,
       input.hypothesis,
       input.angle,
       input.profileName,
@@ -140,6 +155,11 @@ function buildAgentFilterClause(
   if (filter.role !== undefined) {
     clauses.push('role = ?')
     params.push(filter.role)
+  }
+
+  if (filter.specialization !== undefined) {
+    clauses.push('specialization = ?')
+    params.push(filter.specialization)
   }
 
   if (filter.parentId !== undefined) {
