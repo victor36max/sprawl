@@ -119,9 +119,9 @@ An eleven-step neutral tonal ramp carries all structural hierarchy and prose in 
 
 - **Zone 0 — Base Ground** (`#101113` dark / `#fafafa` light): Deepest viewport canvas (dark) or bright archival paper ground (light), and inverted foreground ink inside filtration pills (`Z0`).
 - **Zone 1 — Rail Ground** (`#141619` dark / `#f3f3f3` light): Left lineage tree rail and inspector tab bar surface (`Z1`).
-- **Zone 2 — Chrome Strip** (`#181a1d` dark / `#ececec` light): Top zone strip, bottom action rail, and docked steer bottom hairline ground (`Z2`).
+- **Zone 2 — Chrome Strip** (`#181a1d` dark / `#ececec` light): Top zone strip, bottom action rail, and Composer Dock bottom hairline ground (`Z2`).
 - **Zone 3 — Cleared Reading Field** (`#1b1d21` dark / `#e6e6e6` light): Primary right-hand reading pane background where findings, channel threads, and stream output sit (`Z3`).
-- **Zone 4 — Sheet Surface** (`#22252b` dark / `#e0e0e0` light): Elevated finding, dead-end, docked steer input rows, and Settings overlay sheet background (`Z4`).
+- **Zone 4 — Sheet Surface** (`#22252b` dark / `#e0e0e0` light): Elevated finding, dead-end, Composer Dock input rows, and Settings overlay sheet background (`Z4`).
 - **Zone 5 — Hairline & Selection** (`#2a2d33` dark / `#d0d0d0` light): Vertical pane divider (`│`), horizontal separators (`─`), `[CAP]` pill fill, and selected row highlight (`Z5`).
 - **Zone 6 — Inactive Stem** (`#4d535d` dark / `#9b9b9b` light): Tree connectors (`├─`, `╰─`), inactive sheet left borders, sleeping hatch glyphs, and open concurrency slot cells (`Z6`).
 - **Zone 7 — Retired & Disabled** (`#676d76` dark / `#737373` light): Strictly reserved for pruned/failed/conflict rows (paired with strikethrough), disabled hotkeys, and input placeholders (`Z7`). Never used for active hotkey hints or scrollbar thumbs.

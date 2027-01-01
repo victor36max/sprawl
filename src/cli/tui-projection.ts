@@ -188,6 +188,15 @@ function projectSwarmMilestoneEvents(params: {
   return milestones
 }
 
+export function compareChannelMessagesByTime(a: ChannelMessageView, b: ChannelMessageView): number {
+  const aMs = Date.parse(a.createdAt)
+  const bMs = Date.parse(b.createdAt)
+  if (!Number.isNaN(aMs) && !Number.isNaN(bMs) && aMs !== bMs) {
+    return aMs - bMs
+  }
+  return a.id - b.id
+}
+
 export function projectStoreChannels(params: {
   readonly store: SprawlStore
   readonly runId: string
@@ -366,14 +375,7 @@ export function projectStoreChannels(params: {
   })
   channelMessages.push(...milestones)
 
-  channelMessages.sort((a, b) => {
-    const aMs = Date.parse(a.createdAt)
-    const bMs = Date.parse(b.createdAt)
-    if (!Number.isNaN(aMs) && !Number.isNaN(bMs) && aMs !== bMs) {
-      return aMs - bMs
-    }
-    return a.id - b.id
-  })
+  channelMessages.sort(compareChannelMessagesByTime)
   return { channelMessages, findings, deadEnds }
 }
 

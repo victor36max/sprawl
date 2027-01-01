@@ -2499,4 +2499,182 @@ describe('TuiOrchestratorBridge', () => {
     expect(a2.id).toBe('a2')
     bridge.stop(false)
   })
+
+  it('lands on [1] Chat with [5] Result enabled when constructed for a persisted completed run (follow-up / resume) and orders local send error notices chronologically', async () => {
+    let nowMs = Date.parse('2027-01-01T12:00:00.000Z')
+    const store = SprawlStore.open(':memory:', { clock: () => new Date(nowMs) })
+    openStores.push(store)
+    const created = store.createRun({
+      id: 'run-completed-followup',
+      prompt: 'Follow-up on completed run',
+      mode: 'repo',
+      rootPath: '/tmp/completed-followup',
+      workspaceMode: 'worktree',
+      branchFactor: 2,
+      maxConcurrent: 3,
+      maxAgents: 6,
+      maxDepth: 2,
+    })
+
+    const a0 = store.createAgent({
+      id: 'a0',
+      runId: created.run.id,
+      parentId: null,
+      depth: 0,
+      role: 'worker',
+      harness: 'pi',
+      profileName: 'pi',
+      hypothesis: 'Lead',
+      angle: 'Coord',
+      workspacePath: '/tmp/completed-followup/a0',
+      scopedChannelId: created.channels.rootScoped.id,
+    })
+    store.transitionAgentStatus('a0', 'running')
+    store.transitionAgentStatus('a0', 'completed')
+
+    const proposal = store.createProposal({
+      id: 'prop-completed-1',
+      runId: created.run.id,
+      agentId: 'a0',
+      summary: 'Completed wave 1 deliverable',
+    })
+    store.recordProposalHumanDecision(proposal.id, 'accepted')
+    store.setRunWinnerProposal(created.run.id, proposal.id)
+    store.updateRunStatus(created.run.id, 'completed')
+
+    let shouldFailSend = true
+    const sendHumanMessage = vi.fn(async (message: string, opts?: { target?: string }) => {
+      if (shouldFailSend) {
+        shouldFailSend = false
+        throw new Error('Agent a2 is no longer active')
+      }
+      const posted = store.postChannelMessage({
+        runId: created.run.id,
+        channelId: created.channels.rootScoped.id,
+        senderAgentId: null,
+        senderLabel: 'human',
+        body: message,
+        metadata: { kind: 'human_message', targetAgentId: opts?.target ?? 'a0', delivery: 'woke' },
+      })
+      return {
+        targetAgentId: opts?.target ?? 'a0',
+        scope: 'agent' as const,
+        delivery: 'woke' as const,
+        message: posted,
+        activeChildIds: [],
+      }
+    })
+
+    const makeOrchestrator = (): TuiBridgeOptions['orchestrator'] => ({
+      onEvent: () => () => {},
+      getRunId: () => created.run.id,
+      getSnapshot: () => ({
+        run: store.getRun(created.run.id)!,
+        agents: store.listAgents(created.run.id),
+        activeSlots: 0,
+        maxConcurrent: 3,
+        queuedCount: 0,
+        totalAgents: 1,
+        maxAgents: 6,
+        maxDepthReached: 0,
+        maxDepth: 2,
+        totalTokensIn: 0,
+        totalTokensOut: 0,
+        totalCostUsd: 0,
+        elapsedMs: 10_000,
+        mcpBaseUrl: null,
+      }),
+      steer: vi.fn(async () => {
+        throw new Error('unused')
+      }),
+      sendHumanMessage,
+      pruneBranch: vi.fn(async () => []),
+      expandAgent: vi.fn(async () => ({
+        parent: a0,
+        scopedChannel: created.channels.rootScoped,
+        children: [],
+        remainingAgentBudget: 5,
+      })),
+      pause: vi.fn(async () => {}),
+      cancel: vi.fn(async () => {}),
+    })
+
+    // 1. Both narrow (60) and wide (120) interactive bridges land on [1] Chat with [5] Result enabled
+    const narrowBridge = new TuiOrchestratorBridge({
+      store,
+      orchestrator: makeOrchestrator(),
+      initialRunId: created.run.id,
+      terminal: new VirtualTerminal({ columns: 60, rows: 24 }),
+      themeOptions: { color: 'none' },
+      writeOutput: () => {},
+      nowMs: () => nowMs,
+      tickIntervalMs: 0,
+    })
+    narrowBridge.start()
+    expect(narrowBridge.app.getActiveTab()).toBe('channel')
+    expect(narrowBridge.app.getNarrowPane()).toBe('channel')
+    expect(narrowBridge.app.getState().completion?.winnerProposalId).toBe(proposal.id)
+    narrowBridge.app.selectPane('result')
+    expect(narrowBridge.app.getActiveTab()).toBe('result')
+    expect(narrowBridge.app.getNarrowPane()).toBe('result')
+    narrowBridge.stop(false)
+
+    const wideTerm = new VirtualTerminal({ columns: 120, rows: 30 })
+    const wideBridge = new TuiOrchestratorBridge({
+      store,
+      orchestrator: makeOrchestrator(),
+      initialRunId: created.run.id,
+      terminal: wideTerm,
+      themeOptions: { color: 'none' },
+      writeOutput: () => {},
+      nowMs: () => nowMs,
+      tickIntervalMs: 0,
+    })
+    wideBridge.start()
+    expect(wideBridge.app.getActiveTab()).toBe('channel')
+    expect(wideBridge.app.getNarrowPane()).toBe('channel')
+    expect(wideBridge.app.getState().completion?.winnerSummary).toBe('Completed wave 1 deliverable')
+
+    // 2. Failed send notice recorded at T0 stays chronologically before messages posted at T+10s and T+20s
+    store.updateRunStatus(created.run.id, 'running')
+    wideBridge.sync()
+
+    for (const ch of 'first failed send') {
+      wideTerm.sendInput(ch)
+    }
+    wideTerm.sendInput('\r')
+    await Promise.resolve()
+    await Promise.resolve()
+
+    nowMs = Date.parse('2027-01-01T12:00:10.000Z')
+    for (const ch of 'subsequent human message') {
+      wideTerm.sendInput(ch)
+    }
+    wideTerm.sendInput('\r')
+    await Promise.resolve()
+    await Promise.resolve()
+
+    nowMs = Date.parse('2027-01-01T12:00:20.000Z')
+    store.postChannelMessage({
+      runId: created.run.id,
+      channelId: created.channels.rootScoped.id,
+      senderAgentId: 'a0',
+      senderLabel: 'a0 (pi)',
+      body: 'Follow-up reply from a0',
+      metadata: { kind: 'lead_reply' },
+    })
+    wideBridge.sync()
+
+    const timeline = wideBridge.app.getState().channelMessages
+    const errorIdx = timeline.findIndex(
+      (m) => m.chatKind === 'milestone' && m.body.includes('Could not send to a0'),
+    )
+    const humanIdx = timeline.findIndex((m) => m.body === 'subsequent human message')
+    const replyIdx = timeline.findIndex((m) => m.body === 'Follow-up reply from a0')
+    expect(errorIdx).toBeGreaterThan(-1)
+    expect(humanIdx).toBeGreaterThan(errorIdx)
+    expect(replyIdx).toBeGreaterThan(humanIdx)
+
+    wideBridge.stop(false)
+  })
 })

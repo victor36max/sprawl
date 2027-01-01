@@ -105,11 +105,13 @@ function renderHumanTurnSheet(
   message: ChannelMessageView,
   width: number,
   theme: ExposureTheme,
+  readOnly: boolean,
 ): string[] {
   const safeWidth = Math.max(1, Math.floor(width))
   const framed = safeWidth >= 5
   const innerWidth = framed ? Math.max(1, safeWidth - 4) : safeWidth
   const proseWidth = Math.min(PROSE_MAX_MEASURE, innerWidth)
+  const useAccent = !readOnly
 
   const targetDisplay =
     message.targetAgentId === null
@@ -118,14 +120,17 @@ function renderHumanTurnSheet(
         ? `@${message.targetAgentId}`
         : LEAD_AGENT_ID
 
-  const headerLeft = `${theme.style('YOU', 'Z10', undefined, { bold: true })} ${theme.style('→', 'Z6')} ${theme.style(targetDisplay, targetDisplay === LEAD_AGENT_ID ? 'Z10' : 'FILTRATION', undefined, { bold: true })}`
+  const targetToken: ZoneToken = useAccent && targetDisplay !== LEAD_AGENT_ID ? 'FILTRATION' : 'Z10'
+  const headerLeft = `${theme.style('YOU', 'Z10', undefined, { bold: true })} ${theme.style('→', 'Z6')} ${theme.style(targetDisplay, targetToken, undefined, { bold: true })}`
 
   const clock = message.clockTime ?? formatClockFromIso(message.createdAt) ?? message.ageLabel ?? ''
   let headerRight = theme.style(clock, 'Z8')
   if (message.deliveryStatus === 'steered') {
     const tag = theme.isNoColor
       ? '[STEERED]'
-      : theme.style(' STEERED ', 'Z0', 'FILTRATION', { bold: true })
+      : useAccent
+        ? theme.style(' STEERED ', 'Z0', 'FILTRATION', { bold: true })
+        : theme.style(' STEERED ', 'Z10', 'Z5', { bold: true })
     headerRight = clock.length > 0 ? `${tag} ${theme.style(clock, 'Z8')}` : tag
   } else if (message.deliveryStatus === 'queued') {
     const tag = theme.isNoColor ? '[QUEUED]' : theme.style(' QUEUED ', 'Z10', 'Z5', { bold: true })
@@ -203,7 +208,7 @@ function renderMilestoneDivider(
   const timeSuffix = clock ? ` · ${clock}` : ''
   const maxBodyWidth = Math.max(8, safeWidth - indent.length - 4 - timeSuffix.length)
   const fittedBody = truncateToWidth(cleanBody, maxBodyWidth, '…', false)
-  const line = `${indent}${theme.style('──', 'Z6')} ${theme.style(fittedBody, 'Z8')}${timeSuffix.length > 0 ? theme.style(timeSuffix, 'Z7') : ''}`
+  const line = `${indent}${theme.style('──', 'Z6')} ${theme.style(fittedBody, 'Z8')}${timeSuffix.length > 0 ? theme.style(timeSuffix, 'Z8') : ''}`
   return [theme.paintLine(line, safeWidth, 'Z3')]
 }
 
@@ -383,12 +388,13 @@ function renderGenericMessageSheet(
   message: ChannelMessageView,
   width: number,
   theme: ExposureTheme,
+  readOnly: boolean,
 ): string[] {
   const safeWidth = Math.max(1, Math.floor(width))
   const framed = safeWidth >= 5
   const innerWidth = framed ? Math.max(1, safeWidth - 4) : safeWidth
   const proseWidth = Math.min(PROSE_MAX_MEASURE, innerWidth)
-  const isHighlighted = message.highlighted === true
+  const isHighlighted = message.highlighted === true && !readOnly
   const surfaceBg: ZoneToken = isHighlighted ? 'FILTRATION_SHEET_BG' : 'Z4'
   const borderGlyph = isHighlighted
     ? theme.style('▎', 'FILTRATION', undefined, { bold: true })
@@ -718,7 +724,7 @@ export class ChatTimelineView implements Component {
         }
         const kind = resolveChatEntryKind(message)
         if (kind === 'human') {
-          lines.push(...renderHumanTurnSheet(message, safeWidth, theme))
+          lines.push(...renderHumanTurnSheet(message, safeWidth, theme, state.readOnly === true))
         } else if (kind === 'lead_reply') {
           lines.push(...renderLeadReplySheet(message, safeWidth, theme))
         } else if (kind === 'milestone') {
@@ -742,7 +748,9 @@ export class ChatTimelineView implements Component {
             ...renderDeliverableFailedSheet(message, safeWidth, theme, state.readOnly === true),
           )
         } else {
-          lines.push(...renderGenericMessageSheet(message, safeWidth, theme))
+          lines.push(
+            ...renderGenericMessageSheet(message, safeWidth, theme, state.readOnly === true),
+          )
         }
       }
     }

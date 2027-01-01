@@ -558,4 +558,81 @@ describe('ComposerDockComponent', () => {
       ])
     }
   })
+
+  it('keeps clickable [↵] Send at narrow (60-col) width when only one stop control is shown', () => {
+    const leadOnlyBusy = makeComposerState({
+      agents: [
+        {
+          id: 'a0',
+          parentId: null,
+          depth: 0,
+          hypothesis: 'Lead',
+          harness: 'pi',
+          status: 'running',
+          ageLabel: '10s',
+          liveActivity: { phase: 'thinking', phaseStartedAtMs: 1_000, runningSinceMs: 1_000 },
+        },
+      ],
+    })
+    const childrenOnlyBusy = makeComposerState({
+      agents: [
+        {
+          id: 'a0',
+          parentId: null,
+          depth: 0,
+          hypothesis: 'Lead',
+          harness: 'pi',
+          status: 'sleeping',
+          ageLabel: '10s',
+        },
+        {
+          id: 'a1',
+          parentId: 'a0',
+          depth: 1,
+          hypothesis: 'Child 1',
+          harness: 'claude',
+          status: 'running',
+          ageLabel: '5s',
+        },
+      ],
+    })
+
+    for (const { state, stopNeedle, draft } of [
+      { state: leadOnlyBusy, stopNeedle: '[Esc] Stop', draft: 'steer lead narrow' },
+      { state: childrenOnlyBusy, stopNeedle: '[×2] Stop(1)', draft: 'send with child narrow' },
+    ]) {
+      const h = createDockHarness({ state, width: 60, nowMs: () => 15_000 })
+      h.dock.setText(draft)
+      const lines = h.dock.render(60)
+      for (const line of lines) {
+        expect(visibleWidth(line)).toBeLessThanOrEqual(60)
+      }
+      const headerPlain = stripTerminalSequences(lines[0] ?? '')
+      expect(headerPlain).toContain(stopNeedle)
+      expect(headerPlain).toContain('[↵] Send')
+
+      const sendCol = headerPlain.indexOf('[↵] Send')
+      expect(h.dock.getHeaderActionAtColumn(sendCol + 2)).toBe('send')
+      h.dock.handleMouse({
+        type: 'click',
+        button: 'left',
+        x: sendCol + 2,
+        y: 0,
+        screenX: sendCol + 2,
+        screenY: 0,
+        width: 60,
+        height: 3,
+        shift: false,
+        alt: false,
+        ctrl: false,
+      })
+      expect(h.submits).toEqual([
+        {
+          targetAgentId: 'a0',
+          message: draft,
+          rawInput: draft,
+        },
+      ])
+    }
+  })
 })

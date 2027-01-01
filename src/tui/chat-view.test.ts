@@ -393,4 +393,106 @@ describe('ChatTimelineView & ChatHeaderStripComponent', () => {
     expect(readOnlyOutput).not.toContain(filtrationFgSample)
     expect(readOnlyOutput).not.toContain(gateBgSample)
   })
+
+  it('strips FILTRATION accents from human turns and highlighted generic sheets in read-only mode and styles milestone timestamps in Z8', () => {
+    const theme = createExposureTheme({ color: 'truecolor', appearance: 'dark' })
+    const mixedState = makeChatState({
+      agents: [
+        {
+          id: 'a0',
+          parentId: null,
+          depth: 0,
+          hypothesis: 'Lead',
+          harness: 'pi',
+          status: 'completed',
+          ageLabel: '1m',
+        },
+      ],
+      channelMessages: [
+        {
+          id: 11,
+          channelKind: 'scoped',
+          agentId: null,
+          senderLabel: 'human',
+          chatKind: 'human',
+          targetAgentId: 'a2',
+          deliveryStatus: 'steered',
+          body: 'Focus on wraparound edge cases.',
+          createdAt: '2027-01-01T11:10:00.000Z',
+          clockTime: '11:10',
+        },
+        {
+          id: 12,
+          channelKind: 'global',
+          agentId: null,
+          senderLabel: 'human',
+          chatKind: 'human',
+          targetAgentId: null,
+          body: 'Pause all benchmarks.',
+          createdAt: '2027-01-01T11:11:00.000Z',
+          clockTime: '11:11',
+        },
+        {
+          id: 13,
+          channelKind: 'scoped',
+          agentId: 'a1',
+          senderLabel: 'a1',
+          harness: 'claude',
+          chatKind: 'message',
+          highlighted: true,
+          statusTag: 'LEADING',
+          body: 'Highlighted generic note.',
+          createdAt: '2027-01-01T11:12:00.000Z',
+          clockTime: '11:12',
+        },
+        {
+          id: 14,
+          channelKind: 'scoped',
+          agentId: 'a0',
+          senderLabel: 'system',
+          chatKind: 'milestone',
+          body: 'a0 spawned a1, a2',
+          createdAt: '2027-01-01T11:13:00.000Z',
+          clockTime: '11:13',
+        },
+      ],
+    })
+
+    const filtrationFg = theme.style('X', 'FILTRATION').split('X')[0] ?? ''
+    const filtrationBg = theme.style('X', undefined, 'FILTRATION').split('X')[0] ?? ''
+    const filtrationSheetBg = theme.style('X', undefined, 'FILTRATION_SHEET_BG').split('X')[0] ?? ''
+    const z7Fg = theme.style('X', 'Z7').split('X')[0] ?? ''
+    const z8Fg = theme.style('X', 'Z8').split('X')[0] ?? ''
+
+    const liveLines = new ChatTimelineView(mixedState, mixedState.agents[0], theme).render(90)
+    const liveOutput = liveLines.join('\n')
+    expect(liveOutput).toContain(filtrationFg)
+    expect(liveOutput).toContain(filtrationBg)
+    expect(liveOutput).toContain(filtrationSheetBg)
+
+    // Milestone divider timestamp uses Z8 (not Z7)
+    const milestoneLine = liveLines.find((line) =>
+      stripTerminalSequences(line).includes('a0 spawned a1, a2 · 11:13'),
+    )
+    expect(milestoneLine).toBeDefined()
+    expect(milestoneLine).toContain(`${z8Fg} · 11:13`)
+    expect(milestoneLine).not.toContain(z7Fg)
+
+    // Read-only inspect strips all FILTRATION tokens from human turns and highlighted generic sheets
+    const readOnlyOutput = new ChatTimelineView(
+      { ...mixedState, readOnly: true },
+      mixedState.agents[0],
+      theme,
+    )
+      .render(90)
+      .join('\n')
+    const readOnlyPlain = stripTerminalSequences(readOnlyOutput)
+    expect(readOnlyPlain).toContain('YOU → @a2')
+    expect(readOnlyPlain).toContain('STEERED')
+    expect(readOnlyPlain).toContain('YOU → #global')
+    expect(readOnlyPlain).toContain('Highlighted generic note.')
+    expect(readOnlyOutput).not.toContain(filtrationFg)
+    expect(readOnlyOutput).not.toContain(filtrationBg)
+    expect(readOnlyOutput).not.toContain(filtrationSheetBg)
+  })
 })

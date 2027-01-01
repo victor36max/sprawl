@@ -566,8 +566,8 @@ export class ComposerDockComponent implements Component, Focusable {
           },
         )
       }
-      if (breakpoint !== 'narrow') {
-        right.push({ text: sep }, sendSeg(breakpoint === 'medium'))
+      if (breakpoint !== 'narrow' || activeChildCount === 0) {
+        right.push({ text: breakpoint === 'narrow' ? ' ' : sep }, sendSeg(breakpoint !== 'wide'))
       }
       right.push({ text: ' ' })
     } else if (activeChildCount > 0) {
@@ -575,15 +575,16 @@ export class ComposerDockComponent implements Component, Focusable {
         breakpoint === 'narrow'
           ? `[×2] Stop(${String(activeChildCount)})`
           : `[Esc×2] Stop all (${String(activeChildCount)})`
-      right.push({
-        text: theme.style(stopAllLabel, 'FILTRATION', undefined, { bold: true }),
-        hitId: 'stop-all',
-        enabled: true,
-      })
-      if (breakpoint !== 'narrow') {
-        right.push({ text: sep }, sendSeg(breakpoint === 'medium'))
-      }
-      right.push({ text: ' ' })
+      right.push(
+        {
+          text: theme.style(stopAllLabel, 'FILTRATION', undefined, { bold: true }),
+          hitId: 'stop-all',
+          enabled: true,
+        },
+        { text: breakpoint === 'narrow' ? ' ' : sep },
+        sendSeg(breakpoint !== 'wide'),
+        { text: ' ' },
+      )
     } else {
       const focusToggleLabel = this.isFocused
         ? breakpoint === 'narrow'

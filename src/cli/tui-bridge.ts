@@ -6,6 +6,7 @@ import {
 } from '@/adapters/tool-summary'
 import {
   buildLiveCompletionSummary,
+  compareChannelMessagesByTime,
   extractShortClockTime,
   formatElapsedLabel,
   formatRelativeAge,
@@ -173,6 +174,8 @@ export class TuiOrchestratorBridge {
 
     this.app = new ExposureRecordTui({
       state: initialState,
+      initialTab: 'channel',
+      initialNarrowPane: 'channel',
       deferShutdownSummary: true,
       nowMs: this.nowMs,
       ...(options.terminal !== undefined ? { terminal: options.terminal } : {}),
@@ -933,10 +936,14 @@ export class TuiOrchestratorBridge {
       nowMs: now,
     })
 
-    const mergedChannelMessages =
-      this.pendingHumanEchoes.length > 0 || this.localChatNotices.length > 0
-        ? [...channelMessages, ...this.localChatNotices, ...this.pendingHumanEchoes]
+    const baseChannelMessages =
+      this.localChatNotices.length > 0
+        ? [...channelMessages, ...this.localChatNotices].toSorted(compareChannelMessagesByTime)
         : channelMessages
+    const mergedChannelMessages =
+      this.pendingHumanEchoes.length > 0
+        ? [...baseChannelMessages, ...this.pendingHumanEchoes]
+        : baseChannelMessages
 
     let urgency: UrgencyBannerView | null = null
     const firstStalled = this.stalledAgents.entries().next().value
