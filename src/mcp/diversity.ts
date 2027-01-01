@@ -9,7 +9,7 @@ import {
   DEFAULT_SEMANTIC_OVERLAP_THRESHOLDS,
   type SemanticOverlapThresholds,
 } from '@/mcp/semantic-overlap'
-import { normalizeDeadEndId, type PriorDeadEnd } from '@/store/dead-ends'
+import { LEAD_COORDINATOR_AGENT_ID, normalizeDeadEndId, type PriorDeadEnd } from '@/store/index'
 import type { AgentRecord, RunRecord } from '@/store/types'
 
 export {
@@ -693,11 +693,19 @@ export function validateSpawnDiversity(input: DiversityValidationInput): Diversi
       }
     }
 
+    const challengedBranchId =
+      childA.kind === 'falsifier' ? childA.challenge_agent_id?.trim() : undefined
+
     for (const existing of existingChildren) {
       if (
         skippedExistingAgentIds.has(existing.id) &&
         (existing.status === undefined || existing.status === 'pruned')
       ) {
+        continue
+      }
+      // A falsifier explicitly challenging an existing branch is expected to reference that
+      // branch's target files, symbols, and claim; do not flag it as duplicating the target.
+      if (challengedBranchId !== undefined && existing.id === challengedBranchId) {
         continue
       }
       const overlap = checkPairOverlap(childA, existing, thresholds)
@@ -732,19 +740,25 @@ export function validateSpawnDiversity(input: DiversityValidationInput): Diversi
       }
     }
 
-    const parentCombinedSim = jaccardSimilarity(
-      tokenizeForDiversity(`${childA.hypothesis} ${childA.angle}`),
-      tokenizeForDiversity(`${parent.hypothesis} ${parent.angle}`),
-    )
-    if (parentCombinedSim >= thresholds.parentCloneJaccardMax) {
-      violations.push({
-        kind: 'parent_clone',
-        childIndex: i,
-        otherAgentId: parent.id,
-        field: 'combined',
-        similarity: Number(parentCombinedSim.toFixed(3)),
-        threshold: thresholds.parentCloneJaccardMax,
-      })
+    const challengesParent =
+      childA.kind === 'falsifier' &&
+      (challengedBranchId === parent.id ||
+        (challengedBranchId === undefined && parent.id === LEAD_COORDINATOR_AGENT_ID))
+    if (!challengesParent) {
+      const parentCombinedSim = jaccardSimilarity(
+        tokenizeForDiversity(`${childA.hypothesis} ${childA.angle}`),
+        tokenizeForDiversity(`${parent.hypothesis} ${parent.angle}`),
+      )
+      if (parentCombinedSim >= thresholds.parentCloneJaccardMax) {
+        violations.push({
+          kind: 'parent_clone',
+          childIndex: i,
+          otherAgentId: parent.id,
+          field: 'combined',
+          similarity: Number(parentCombinedSim.toFixed(3)),
+          threshold: thresholds.parentCloneJaccardMax,
+        })
+      }
     }
   }
 

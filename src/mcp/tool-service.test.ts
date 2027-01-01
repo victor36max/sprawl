@@ -1955,8 +1955,9 @@ describe('SprawlToolService stateful lifecycle', () => {
         {
           children: [
             {
-              hypothesis: 'Introduce monotonic token version guard in auth middleware',
-              angle: 'Atomic compare-and-swap on refresh store',
+              hypothesis:
+                'Introduce monotonic token version guard in src/auth/refresh.ts via refreshTokenStore',
+              angle: 'Atomic compare-and-swap on refreshTokenStore',
               capability: 'repo-edit',
             },
             {
@@ -1975,14 +1976,17 @@ describe('SprawlToolService stateful lifecycle', () => {
       expect(piScout.profileName).toBe('pi-scout')
       expect(piScout.harness).toBe('pi')
 
-      // 2. Spawn a Falsifier challenging the codex Explorer (no explicit profile) -> auto-selects non-codex healthy harness
+      // 2. Spawn a Falsifier challenging the codex Explorer while citing its exact file, symbol,
+      // and mechanism — must NOT falsely trip DIVERSITY_VIOLATION and auto-selects non-codex harness
       const falsifierSpawn = await service.spawnChildren(
         { runId: run.id, agentId: lead.id },
         {
           children: [
             {
-              hypothesis: 'Stress-test concurrent token rotation to break CAS guard',
-              angle: 'Adversarial 64-worker race repro script',
+              hypothesis:
+                'Falsify monotonic token version guard in src/auth/refresh.ts on refreshTokenStore',
+              angle:
+                'Adversarial 64-worker race repro targeting compare-and-swap on refreshTokenStore',
               kind: 'falsifier',
               challenge_agent_id: codexExplorer.id,
               capability: 'falsifier',
@@ -2010,7 +2014,8 @@ describe('SprawlToolService stateful lifecycle', () => {
         }),
       )
 
-      // 3. Unknown challenge_agent_id fails fast with NOT_FOUND
+      // 3. Unknown challenge_agent_id fails fast with NOT_FOUND, and challenge_agent_id on a
+      // non-falsifier child fails fast with INVALID_INPUT
       await expect(
         service.spawnChildren(
           { runId: run.id, agentId: lead.id },
@@ -2026,6 +2031,22 @@ describe('SprawlToolService stateful lifecycle', () => {
           },
         ),
       ).rejects.toMatchObject({ code: 'NOT_FOUND' })
+
+      await expect(
+        service.spawnChildren(
+          { runId: run.id, agentId: lead.id },
+          {
+            children: [
+              {
+                hypothesis: 'Explorer should not accept challenge_agent_id',
+                angle: 'Non-falsifier validation check',
+                kind: 'explorer',
+                challenge_agent_id: codexExplorer.id,
+              },
+            ],
+          },
+        ),
+      ).rejects.toMatchObject({ code: 'INVALID_INPUT' })
 
       // 4. Falsifier posts structured verdict to #findings and completes branch with structured verdict
       store.transitionAgentStatus(falsifier.id, 'running')

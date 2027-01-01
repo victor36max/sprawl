@@ -206,6 +206,7 @@ describe('HeadlessOrchestratorBridge', () => {
       'proposal_evaluated',
       'run_completed',
     ])
+    expect(parsed[1]?.['crossVendor']).toBe(true)
     expect(parsed[3]?.['verdict']).toBe('accepted')
     expect(parsed[4]?.['promotionTarget']).toBe('branch sprawl/run-1')
   })

@@ -9,6 +9,7 @@ import {
   normalizeFindingsCheckpointMetadata,
   normalizeStoreError,
   parseOrThrow,
+  resolveChallengedAgentForFalsifier,
   resolveRunDirectoryPath,
 } from '@/mcp/tool-helpers'
 import { McpToolError } from '@/mcp/types'
@@ -238,6 +239,118 @@ describe('mcp/tool-helpers', () => {
         leadAgentId: 'a0',
       })
       expect(wakeIds).toEqual(['a1'])
+    } finally {
+      store.close()
+    }
+  })
+
+  it('resolves challenged agents for falsifiers and rejects challenge_agent_id on non-falsifiers', () => {
+    const store = SprawlStore.open(':memory:')
+    try {
+      const { run, channels } = store.createRun({
+        id: 'run-challenge-helper',
+        prompt: 'Challenge target resolution',
+        mode: 'non-repo',
+        rootPath: '/tmp/root',
+        branchFactor: 2,
+        maxDepth: 2,
+        maxAgents: 6,
+        maxConcurrent: 2,
+      })
+      const a0 = store.createAgent({
+        id: 'a0',
+        runId: run.id,
+        depth: 0,
+        hypothesis: 'Lead',
+        angle: 'Coord',
+        profileName: 'agy',
+        harness: 'agy',
+        status: 'running',
+        workspacePath: '/tmp/root',
+        scopedChannelId: channels.rootScoped.id,
+      })
+      const a1 = store.createAgent({
+        id: 'a1',
+        runId: run.id,
+        parentId: a0.id,
+        depth: 1,
+        hypothesis: 'Explorer',
+        angle: 'Patch',
+        profileName: 'codex',
+        harness: 'codex',
+        status: 'running',
+        workspacePath: '/tmp/root',
+        scopedChannelId: channels.rootScoped.id,
+      })
+
+      // Non-falsifier without challenge_agent_id returns null
+      expect(
+        resolveChallengedAgentForFalsifier({
+          store,
+          runId: run.id,
+          parent: a0,
+          child: { hypothesis: 'Explore', angle: 'Alt', kind: 'explorer' },
+        }),
+      ).toBeNull()
+
+      // Non-falsifier WITH challenge_agent_id throws INVALID_INPUT
+      expect(() =>
+        resolveChallengedAgentForFalsifier({
+          store,
+          runId: run.id,
+          parent: a0,
+          child: {
+            hypothesis: 'Explore',
+            angle: 'Alt',
+            kind: 'explorer',
+            challenge_agent_id: a1.id,
+          },
+        }),
+      ).toThrow(expect.objectContaining({ code: 'INVALID_INPUT' }))
+
+      // Falsifier with explicit valid challenge_agent_id resolves target harness
+      expect(
+        resolveChallengedAgentForFalsifier({
+          store,
+          runId: run.id,
+          parent: a0,
+          child: {
+            hypothesis: 'Challenge a1',
+            angle: 'Repro',
+            kind: 'falsifier',
+            challenge_agent_id: a1.id,
+          },
+        }),
+      ).toEqual({ agentId: 'a1', harness: 'codex' })
+
+      // Falsifier without challenge_agent_id defaults to Lead a0
+      expect(
+        resolveChallengedAgentForFalsifier({
+          store,
+          runId: run.id,
+          parent: a1,
+          child: {
+            hypothesis: 'Challenge default lead',
+            angle: 'Repro',
+            kind: 'falsifier',
+          },
+        }),
+      ).toEqual({ agentId: 'a0', harness: 'agy' })
+
+      // Falsifier with missing challenge_agent_id throws NOT_FOUND
+      expect(() =>
+        resolveChallengedAgentForFalsifier({
+          store,
+          runId: run.id,
+          parent: a0,
+          child: {
+            hypothesis: 'Challenge missing',
+            angle: 'Repro',
+            kind: 'falsifier',
+            challenge_agent_id: 'a999',
+          },
+        }),
+      ).toThrow(expect.objectContaining({ code: 'NOT_FOUND' }))
     } finally {
       store.close()
     }

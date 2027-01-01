@@ -105,6 +105,60 @@ describe('mcp/semantic-overlap', () => {
     expect(assessment).toBeNull()
   })
 
+  it('excludes shared multi-word camelCase, PascalCase, and snake_case identifiers from mechanism similarity so distinct approaches on the same symbol do not falsely warn or reject', () => {
+    const camelCaseDistinct = assessSemanticPairOverlap(
+      {
+        hypothesis: 'Speed up validateSpawnDiversity with radix prefix trie',
+        angle: 'Precomputed bitset index',
+      },
+      {
+        hypothesis: 'Harden validateSpawnDiversity with deadline watchdog',
+        angle: 'Abortable timeout guard',
+      },
+    )
+    expect(camelCaseDistinct).toBeNull()
+
+    const pascalAndBacktickDistinct = assessSemanticPairOverlap(
+      {
+        hypothesis: 'Memoize `ReconcileStoreEvents` via bounded LRU table',
+        angle: 'Per-run hash lookup',
+      },
+      {
+        hypothesis: 'Shard ReconcileStoreEvents across worker lanes',
+        angle: 'Consistent ring partitioning',
+      },
+    )
+    expect(pascalAndBacktickDistinct).toBeNull()
+
+    const snakeCaseDistinct = assessSemanticPairOverlap(
+      {
+        hypothesis: 'Compress build_pruned_dead_end_metadata with zstd frames',
+        angle: 'Binary payload framing',
+      },
+      {
+        hypothesis: 'Sign build_pruned_dead_end_metadata with ed25519 digests',
+        angle: 'Cryptographic provenance proof',
+      },
+    )
+    expect(snakeCaseDistinct).toBeNull()
+
+    // Genuine paraphrased duplicates targeting the same multi-word symbol are still rejected
+    const sameSymbolParaphrase = assessSemanticPairOverlap(
+      {
+        hypothesis: 'Fix memory leak in validateSpawnDiversity by evicting stale cache entries',
+        angle: 'LRU sweep',
+      },
+      {
+        hypothesis:
+          'Resolve RAM exhaustion in validateSpawnDiversity via expiring old cached items',
+        angle: 'TTL purge',
+      },
+    )
+    expect(sameSymbolParaphrase?.level).toBe('reject')
+    expect(sameSymbolParaphrase?.matchKind).toBe('shared_target_semantic')
+    expect(sameSymbolParaphrase?.sharedTargets).toContain('validatespawndiversity')
+  })
+
   it('emits a non-blocking warning for moderate semantic overlap below the rejection threshold', () => {
     const assessment = assessSemanticPairOverlap(
       {

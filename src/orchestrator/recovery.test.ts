@@ -2956,4 +2956,173 @@ describe('orchestrator/recovery', () => {
 
     expect(recordProgressSpy).toHaveBeenCalledWith('a0')
   })
+
+  it('replays crossVendorByAgentId onto emitted agent_spawned events during WAL reconciliation and stays idempotent on repeat sweeps', async () => {
+    const root = makeTempDir('sprawl-rec-cross-vendor-')
+    const detection = await detectWorkspace(root)
+    const wm = createWorkspaceManager({ runId: 'rec-cross-vendor', detection })
+    await wm.init()
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    const { run, channels } = store.createRun({
+      id: 'rec-cross-vendor',
+      prompt: 'Reconcile cross-vendor falsifier metadata from WAL',
+      mode: 'non-repo',
+      rootPath: root,
+      branchFactor: 3,
+      maxDepth: 2,
+      maxAgents: 8,
+      maxConcurrent: 3,
+    })
+
+    const a0Ws = await wm.createRootWorkspace('a0')
+    store.createAgent({
+      id: 'a0',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Lead',
+      angle: 'Coordinate',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'running',
+      workspacePath: a0Ws.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    const childChannel = store.createScopedChannelForParent(run.id, 'a0')
+    const crossVendorChild = store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      parentId: 'a0',
+      depth: 1,
+      specialization: 'falsifier',
+      hypothesis: 'Falsify refresh token lock',
+      angle: 'Race repro',
+      profileName: 'claude',
+      harness: 'claude',
+      status: 'queued',
+      workspacePath: join(wm.directories.sandboxesDir, 'a1'),
+      scopedChannelId: childChannel.id,
+    })
+    const sameVendorChild = store.createAgent({
+      id: 'a2',
+      runId: run.id,
+      parentId: 'a0',
+      depth: 1,
+      specialization: 'explorer',
+      hypothesis: 'Benchmark latency',
+      angle: 'Flamegraph trace',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'queued',
+      workspacePath: join(wm.directories.sandboxesDir, 'a2'),
+      scopedChannelId: childChannel.id,
+    })
+    const legacyChild = store.createAgent({
+      id: 'a3',
+      runId: run.id,
+      parentId: 'a0',
+      depth: 1,
+      specialization: 'explorer',
+      hypothesis: 'Legacy spawn without crossVendor map entry',
+      angle: 'Compat check',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'queued',
+      workspacePath: join(wm.directories.sandboxesDir, 'a3'),
+      scopedChannelId: childChannel.id,
+    })
+
+    store.appendEvent({
+      runId: run.id,
+      agentId: 'a0',
+      kind: 'children_spawned',
+      payload: {
+        parentId: 'a0',
+        scopedChannelId: childChannel.id,
+        childIds: [crossVendorChild.id, sameVendorChild.id, legacyChild.id],
+        crossVendorByAgentId: {
+          [crossVendorChild.id]: true,
+          [sameVendorChild.id]: false,
+        },
+      },
+    })
+
+    const router = new MessageRouter({ store, runId: run.id, onWakeAgent: () => {} })
+    const watchdog = new SwarmWatchdog({ store, runId: run.id, startedAtMs: 1_000 })
+    const evaluator = trackEvaluator(
+      new ProposalEvaluator({
+        runId: run.id,
+        store,
+        router,
+        watchdog,
+        callbacks: {
+          emit: () => {},
+          isRunActive: () => true,
+          onScheduleWake: () => {},
+          onRequestQuiescenceCheck: () => {},
+          onImmediateWinner: async () => {},
+        },
+      }),
+    )
+
+    const emitted: Array<{
+      readonly type: string
+      readonly agentId?: string
+      readonly crossVendor?: boolean
+    }> = []
+    const launched: string[] = []
+    const handledEventIds = new Set<number>()
+
+    const nextId = await reconcileStoreEvents({
+      runId: run.id,
+      store,
+      workspaceManager: wm,
+      router,
+      watchdog,
+      evaluator,
+      handledEventIds,
+      lastProcessedEventId: 0,
+      emit: (ev) => {
+        if (ev.type === 'agent_spawned') {
+          emitted.push({
+            type: ev.type,
+            agentId: ev.agent.id,
+            ...(ev.crossVendor !== undefined ? { crossVendor: ev.crossVendor } : {}),
+          })
+        } else {
+          emitted.push({ type: ev.type })
+        }
+      },
+      scheduleLaunch: (id) => launched.push(id),
+      terminatePruned: async () => {},
+    })
+
+    expect(launched).toEqual(['a1', 'a2', 'a3'])
+    const spawnedEvents = emitted.filter((ev) => ev.type === 'agent_spawned')
+    expect(spawnedEvents).toEqual([
+      { type: 'agent_spawned', agentId: 'a1', crossVendor: true },
+      { type: 'agent_spawned', agentId: 'a2', crossVendor: false },
+      { type: 'agent_spawned', agentId: 'a3' },
+    ])
+
+    // Repeat reconciliation with the returned cursor + handled set is a no-op
+    const repeatId = await reconcileStoreEvents({
+      runId: run.id,
+      store,
+      workspaceManager: wm,
+      router,
+      watchdog,
+      evaluator,
+      handledEventIds,
+      lastProcessedEventId: nextId,
+      emit: (ev) => emitted.push({ type: ev.type }),
+      scheduleLaunch: (id) => launched.push(id),
+      terminatePruned: async () => {},
+    })
+    expect(repeatId).toBe(nextId)
+    expect(launched).toEqual(['a1', 'a2', 'a3'])
+    expect(emitted.filter((ev) => ev.type === 'agent_spawned')).toHaveLength(3)
+  })
 })

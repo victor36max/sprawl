@@ -236,5 +236,21 @@ describe('mcp/profile-assignment', () => {
         PARENT_CODEX,
       ),
     ).toThrow(McpToolError)
+
+    // challenge_agent_id on a non-falsifier throws INVALID_INPUT instead of being silently ignored
+    expect(() =>
+      assignProfilesWithDetails(
+        [
+          {
+            hypothesis: 'Explorer with invalid challenge_agent_id',
+            angle: 'Validation check',
+            kind: 'explorer',
+            challenge_agent_id: 'a1',
+          },
+        ],
+        multiPool,
+        PARENT_CODEX,
+      ),
+    ).toThrow(expect.objectContaining({ code: 'INVALID_INPUT' }))
   })
 })

@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { CliDriver, HarnessKind } from '@/adapters/driver'
 import type { ResolvedRunConfig } from '@/config/loader'
+import { markStoreEventHandled, reconcileStoreEvents } from '@/orchestrator/recovery'
 import { createOrchestratorSubsystems } from '@/orchestrator/subsystems'
 import type { OrchestratorEvent } from '@/orchestrator/types'
 import { SprawlStore } from '@/store/index'
@@ -164,5 +165,192 @@ describe('orchestrator/subsystems', () => {
     } finally {
       await subsystems.mcpServer.close()
     }
+  })
+
+  it('forwards capability-tagged pool profiles, emits crossVendor on agent_spawned, and deduplicates agent_spawned + children_spawned events before WAL reconciliation', async () => {
+    const root = makeTempDir('sprawl-subsys-cross-vendor-')
+    const detection = await detectWorkspace(root)
+    const wm = createWorkspaceManager({ runId: 'subsys-cv', detection })
+    await wm.init()
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    const { run, channels } = store.createRun({
+      id: 'subsys-cv',
+      prompt: 'Test capability routing, crossVendor forwarding, and event dedup',
+      mode: 'non-repo',
+      rootPath: root,
+      branchFactor: 3,
+      maxDepth: 2,
+      maxAgents: 8,
+      maxConcurrent: 3,
+    })
+
+    const profiles = {
+      'agy-lead': { name: 'agy-lead', harness: 'agy' as const, capabilities: ['deep-reasoning'] },
+      'codex-edit': { name: 'codex-edit', harness: 'codex' as const, capabilities: ['repo-edit'] },
+      'claude-falsifier': {
+        name: 'claude-falsifier',
+        harness: 'claude' as const,
+        capabilities: ['falsifier'],
+      },
+    }
+    const taggedConfig: ResolvedRunConfig = {
+      branchFactor: 3,
+      maxDepth: 2,
+      maxAgents: 8,
+      maxConcurrent: 3,
+      workspaceMode: 'auto',
+      theme: 'auto',
+      sandbox: false,
+      headless: true,
+      profiles,
+      pool: {
+        source: 'config',
+        profiles: [profiles['agy-lead'], profiles['codex-edit'], profiles['claude-falsifier']],
+        allProfiles: profiles,
+      },
+      sources: {},
+    }
+
+    const wsA0 = await wm.createRootWorkspace('a0')
+    store.createAgent({
+      id: 'a0',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Frame problem',
+      angle: 'Root lead',
+      profileName: 'agy-lead',
+      harness: 'agy',
+      status: 'running',
+      workspacePath: wsA0.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    const events: OrchestratorEvent[] = []
+    const launched: string[] = []
+    const handledEventIds = new Set<number>()
+    const markedKinds: string[] = []
+    const lastProcessedEventId = 0
+
+    const subsystems = createOrchestratorSubsystems({
+      run,
+      store,
+      workspaceManager: wm,
+      drivers: new Map<HarnessKind, CliDriver>(),
+      config: taggedConfig,
+      options: {
+        store,
+        workspaceManager: wm,
+        drivers: new Map<HarnessKind, CliDriver>(),
+        config: taggedConfig,
+      },
+      signal: new AbortController().signal,
+      startedAtMs: 0,
+      nowMs: () => 1_000,
+      emit: (event) => events.push(event),
+      isRunActive: () => true,
+      isAgentExpanding: () => false,
+      scheduleAgentWake: () => {},
+      requestQuiescenceCheck: () => {},
+      triggerImmediateResolution: async () => {},
+      markStoreEventHandled: (kind, matches) => {
+        markedKinds.push(kind)
+        markStoreEventHandled({
+          store,
+          runId: run.id,
+          lastProcessedEventId,
+          handledEventIds,
+          kind,
+          matches,
+        })
+      },
+      pendingSpawnSourceByParent: new Map(),
+      notifiedAllChildrenDoneParents: new Set(),
+      scheduleAgentLaunch: (agentId) => launched.push(agentId),
+      terminateAndCleanupPrunedAgents: async () => {},
+      stopCompletedAgents: async () => {},
+      clearCompletedAgentState: () => {},
+      reconcileOutOfProcessEvents: async () => {},
+      checkAndHandleRunCaps: async () => false,
+      handleWatchdogStall: async () => {},
+      handleAgentFailed: async () => {},
+    })
+
+    // 1. Spawn Explorer using capability routing (repo-edit -> codex-edit)
+    const explorerSpawn = await subsystems.toolService.spawnChildren(
+      { runId: run.id, agentId: 'a0' },
+      {
+        children: [
+          {
+            hypothesis: 'Fix race in src/auth/refresh.ts via atomic CAS on refreshTokenStore',
+            angle: 'Monotonic token version check',
+            capability: 'repo-edit',
+          },
+        ],
+      },
+    )
+    const explorer = explorerSpawn.children[0]!
+    expect(explorer.profileName).toBe('codex-edit')
+    expect(explorer.harness).toBe('codex')
+
+    // 2. Spawn Falsifier challenging codex-edit -> auto-routed cross-vendor to claude-falsifier
+    const falsifierSpawn = await subsystems.toolService.spawnChildren(
+      { runId: run.id, agentId: 'a0' },
+      {
+        children: [
+          {
+            hypothesis: 'Falsify refreshTokenStore CAS race in src/auth/refresh.ts',
+            angle: 'Concurrent 64-worker refresh stress test',
+            kind: 'falsifier',
+            challenge_agent_id: explorer.id,
+            capability: 'falsifier',
+          },
+        ],
+      },
+    )
+    const falsifier = falsifierSpawn.children[0]!
+    expect(falsifier.profileName).toBe('claude-falsifier')
+    expect(falsifier.harness).toBe('claude')
+
+    const spawnedEvents = events.filter(
+      (ev): ev is Extract<OrchestratorEvent, { type: 'agent_spawned' }> =>
+        ev.type === 'agent_spawned',
+    )
+    expect(spawnedEvents.map((ev) => ({ id: ev.agent.id, crossVendor: ev.crossVendor }))).toEqual([
+      { id: explorer.id, crossVendor: true },
+      { id: falsifier.id, crossVendor: true },
+    ])
+    expect(markedKinds).toContain('children_spawned')
+    expect(markedKinds).toContain('agent_spawned')
+
+    // Every persisted children_spawned and agent_spawned event is already marked handled
+    const persistedSpawnEvents = store
+      .listEvents(run.id)
+      .filter((ev) => ev.kind === 'children_spawned' || ev.kind === 'agent_spawned')
+    expect(persistedSpawnEvents.length).toBeGreaterThanOrEqual(4)
+    for (const ev of persistedSpawnEvents) {
+      expect(handledEventIds.has(ev.id)).toBe(true)
+    }
+
+    // Running WAL reconciliation afterward must NOT double-emit agent_spawned or double-launch
+    const countBeforeReconcile = events.length
+    const launchesBeforeReconcile = [...launched]
+    await reconcileStoreEvents({
+      runId: run.id,
+      store,
+      workspaceManager: wm,
+      router: subsystems.router,
+      watchdog: subsystems.watchdog,
+      evaluator: subsystems.evaluator,
+      handledEventIds,
+      lastProcessedEventId,
+      emit: (ev) => events.push(ev),
+      scheduleLaunch: (id) => launched.push(id),
+      terminatePruned: async () => {},
+    })
+
+    expect(events).toHaveLength(countBeforeReconcile)
+    expect(launched).toEqual(launchesBeforeReconcile)
   })
 })

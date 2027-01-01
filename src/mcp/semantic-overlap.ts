@@ -444,15 +444,55 @@ function stripFilePathsFromText(text: string): string {
   return text.replace(FILE_PATH_REGEX, ' ')
 }
 
+function stripExcludedTargetsFromText(text: string, excludeTargets: ReadonlySet<string>): string {
+  if (excludeTargets.size === 0) {
+    return text
+  }
+  let result = text
+
+  BACKTICK_IDENTIFIER_REGEX.lastIndex = 0
+  result = result.replace(BACKTICK_IDENTIFIER_REGEX, (full, captured: string) => {
+    const normalized = captured.trim().replace(/^\.\//, '').toLowerCase()
+    return excludeTargets.has(normalized) ? ' ' : full
+  })
+
+  FILE_PATH_REGEX.lastIndex = 0
+  result = result.replace(FILE_PATH_REGEX, (full, captured: string) => {
+    const normalized = captured.replace(/^\.\//, '').toLowerCase()
+    return excludeTargets.has(normalized) ? ' ' : full
+  })
+
+  CAMEL_OR_PASCAL_IDENTIFIER_REGEX.lastIndex = 0
+  result = result.replace(CAMEL_OR_PASCAL_IDENTIFIER_REGEX, (full, captured: string) =>
+    excludeTargets.has(captured.toLowerCase()) ? ' ' : full,
+  )
+
+  SNAKE_IDENTIFIER_REGEX.lastIndex = 0
+  result = result.replace(SNAKE_IDENTIFIER_REGEX, (full, captured: string) =>
+    excludeTargets.has(captured.toLowerCase()) ? ' ' : full,
+  )
+
+  return result
+}
+
 /**
  * Tokenizes free-form text into canonicalized semantic tokens (stem + synonym normalized,
  * camelCase/snake_case split, filler stopwords filtered).
  */
 export function tokenizeForSemanticSimilarity(
   text: string,
-  options: { readonly excludeFilePaths?: boolean } = {},
+  options: {
+    readonly excludeFilePaths?: boolean
+    readonly excludeTargets?: ReadonlySet<string>
+  } = {},
 ): ReadonlySet<string> {
-  const source = options.excludeFilePaths === true ? stripFilePathsFromText(text) : text
+  let source =
+    options.excludeTargets !== undefined && options.excludeTargets.size > 0
+      ? stripExcludedTargetsFromText(text, options.excludeTargets)
+      : text
+  if (options.excludeFilePaths === true) {
+    source = stripFilePathsFromText(source)
+  }
   const expanded = splitIdentifierWords(source)
     .normalize('NFKD')
     .replace(/[\u0300-\u036f]/g, '')
@@ -545,20 +585,39 @@ export function assessSemanticPairOverlap(
   const targetsA = extractKeyTargets(combinedTextA)
   const targetsB = extractKeyTargets(combinedTextB)
   const sharedTargets = setIntersection(targetsA, targetsB)
+  const sharedTargetSet = new Set(sharedTargets)
 
-  const hypTokensA = tokenizeForSemanticSimilarity(a.hypothesis)
-  const hypTokensB = tokenizeForSemanticSimilarity(b.hypothesis)
+  // Exclude shared file paths and shared multi-word identifiers (camelCase/PascalCase/snake_case)
+  // so repeating a target symbol like `validateSpawnDiversity` or `reconcile_store_events`
+  // does not inflate semantic similarity for genuinely distinct mechanisms.
+  const hypTokensA = tokenizeForSemanticSimilarity(a.hypothesis, {
+    excludeTargets: sharedTargetSet,
+  })
+  const hypTokensB = tokenizeForSemanticSimilarity(b.hypothesis, {
+    excludeTargets: sharedTargetSet,
+  })
   const hypSim = semanticJaccard(hypTokensA, hypTokensB)
 
-  const combinedTokensA = tokenizeForSemanticSimilarity(combinedTextA)
-  const combinedTokensB = tokenizeForSemanticSimilarity(combinedTextB)
+  const combinedTokensA = tokenizeForSemanticSimilarity(combinedTextA, {
+    excludeTargets: sharedTargetSet,
+  })
+  const combinedTokensB = tokenizeForSemanticSimilarity(combinedTextB, {
+    excludeTargets: sharedTargetSet,
+  })
   const combinedSim = semanticJaccard(combinedTokensA, combinedTokensB)
 
-  // Strip literal file paths when assessing shared-target mechanism overlap so two
-  // genuinely different approaches on the same file (e.g. SIMD vs streaming on src/parser.ts)
-  // are never penalized merely for repeating the path segments.
-  const mechTokensA = tokenizeForSemanticSimilarity(combinedTextA, { excludeFilePaths: true })
-  const mechTokensB = tokenizeForSemanticSimilarity(combinedTextB, { excludeFilePaths: true })
+  // Strip literal file paths and shared identifier targets when assessing shared-target
+  // mechanism overlap so two genuinely different approaches touching the same file or symbol
+  // (e.g. SIMD vs streaming on src/parser.ts, or caching vs sharding on validateSpawnDiversity)
+  // are never penalized merely for repeating the target name.
+  const mechTokensA = tokenizeForSemanticSimilarity(combinedTextA, {
+    excludeFilePaths: true,
+    excludeTargets: sharedTargetSet,
+  })
+  const mechTokensB = tokenizeForSemanticSimilarity(combinedTextB, {
+    excludeFilePaths: true,
+    excludeTargets: sharedTargetSet,
+  })
   const mechSim = semanticJaccard(mechTokensA, mechTokensB)
 
   // Require at least 2 semantic tokens on each side before rejecting purely on semantic stems

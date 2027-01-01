@@ -1102,5 +1102,49 @@ describe('ctl-core', () => {
       repro_command: 'bun test src/parser.repro.test.ts',
       evidence: 'Unexpected token at col 14',
     })
+
+    // Default text output of spawn-children surfaces non-blocking diversityWarnings
+    const warnSpawnText = await runCtl(
+      [
+        'spawn-children',
+        '--children',
+        JSON.stringify([
+          {
+            hypothesis: 'Reduce query latency in database planner using covering indexes',
+            angle: 'B-tree index-only scans for hot lookups',
+          },
+          {
+            hypothesis: 'Lower query delay in database planner via materialized summaries',
+            angle: 'Precomputed rollup tables for dashboard reads',
+          },
+        ]),
+      ],
+      { env: envA0 },
+    )
+    expect(warnSpawnText.exitCode).toBe(0)
+    expect(warnSpawnText.stdout).toContain('Spawned 2 children')
+    expect(warnSpawnText.stdout).toContain('Diversity warnings:')
+    expect(warnSpawnText.stdout).toContain('moderate semantic overlap')
+
+    // Non-falsifier child with challenge_agent_id fails fast via sprawl-ctl validation
+    const invalidChallenge = await runCtl(
+      [
+        'spawn-children',
+        '--children',
+        JSON.stringify([
+          {
+            hypothesis: 'Invalid explorer challenge target',
+            angle: 'Schema guardrail check',
+            kind: 'explorer',
+            challenge_agent_id: 'a1',
+          },
+        ]),
+        '--json',
+      ],
+      { env: envA0 },
+    )
+    expect(invalidChallenge.exitCode).toBe(1)
+    expect(invalidChallenge.stderr).toContain('INVALID_INPUT')
+    expect(invalidChallenge.stderr).toContain('challenge_agent_id')
   })
 })

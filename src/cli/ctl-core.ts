@@ -314,12 +314,19 @@ function formatSuccessOutput(output: CtlCommandOutput, asJson: boolean): string 
     }
     case 'spawn-children': {
       const { result } = output
-      const childSummary = result.children
-        .map(
+      const lines = [
+        `Spawned ${String(result.children.length)} children in ${result.scopedChannel.name} (remaining budget: ${String(result.remainingAgentBudget)}):`,
+        ...result.children.map(
           (child) => `  - ${child.id} [${child.profileName}/${child.harness}] ${child.hypothesis}`,
-        )
-        .join('\n')
-      return `Spawned ${String(result.children.length)} children in ${result.scopedChannel.name} (remaining budget: ${String(result.remainingAgentBudget)}):\n${childSummary}\n`
+        ),
+      ]
+      if (result.diversityWarnings !== undefined && result.diversityWarnings.length > 0) {
+        lines.push('Diversity warnings:')
+        for (const warning of result.diversityWarnings) {
+          lines.push(`  ! ${warning.message}`)
+        }
+      }
+      return `${lines.join('\n')}\n`
     }
     case 'prune-branch': {
       const { result } = output

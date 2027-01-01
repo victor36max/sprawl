@@ -115,17 +115,29 @@ export const CHILD_SPECIALIZATION_SCHEMA = z.enum(AGENT_SPECIALIZATIONS)
 
 export type ChildSpecialization = AgentSpecialization
 
-export const spawnChildSpecSchema = z.object({
-  hypothesis: z.string(),
-  angle: z.string(),
-  kind: CHILD_SPECIALIZATION_SCHEMA.optional(),
-  max_turns: z.number().int().positive().optional(),
-  profile: z.string().trim().min(1).optional(),
-  capability: z.string().trim().min(1).optional(),
-  challenge_agent_id: z.string().trim().min(1).optional(),
-  override_dead_end_id: z.union([z.number().int().positive(), z.string().trim().min(1)]).optional(),
-  override_reason: z.string().optional(),
-})
+export const spawnChildSpecSchema = z
+  .object({
+    hypothesis: z.string(),
+    angle: z.string(),
+    kind: CHILD_SPECIALIZATION_SCHEMA.optional(),
+    max_turns: z.number().int().positive().optional(),
+    profile: z.string().trim().min(1).optional(),
+    capability: z.string().trim().min(1).optional(),
+    challenge_agent_id: z.string().trim().min(1).optional(),
+    override_dead_end_id: z
+      .union([z.number().int().positive(), z.string().trim().min(1)])
+      .optional(),
+    override_reason: z.string().optional(),
+  })
+  .superRefine((child, ctx) => {
+    if (child.challenge_agent_id !== undefined && child.kind !== 'falsifier') {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['challenge_agent_id'],
+        message: 'challenge_agent_id is only supported when kind is "falsifier"',
+      })
+    }
+  })
 
 export type SpawnChildSpec = z.infer<typeof spawnChildSpecSchema>
 

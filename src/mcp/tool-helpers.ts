@@ -277,6 +277,19 @@ export function resolveChallengedAgentForFalsifier(params: {
   readonly parent: AgentRecord
   readonly child: SpawnChildSpec
 }): ChallengedAgentInfo | null {
+  if (params.child.kind !== 'falsifier') {
+    if (params.child.challenge_agent_id !== undefined) {
+      throw new McpToolError(
+        'INVALID_INPUT',
+        'challenge_agent_id is only supported when kind is "falsifier".',
+        {
+          challengeAgentId: params.child.challenge_agent_id,
+          kind: params.child.kind ?? 'explorer',
+        },
+      )
+    }
+    return null
+  }
   if (params.child.challenge_agent_id !== undefined) {
     const challenged = params.store.getAgent(params.child.challenge_agent_id)
     if (challenged === null || challenged.runId !== params.runId) {
@@ -286,12 +299,7 @@ export function resolveChallengedAgentForFalsifier(params: {
         { challengeAgentId: params.child.challenge_agent_id },
       )
     }
-    return params.child.kind === 'falsifier'
-      ? { agentId: challenged.id, harness: challenged.harness }
-      : null
-  }
-  if (params.child.kind !== 'falsifier') {
-    return null
+    return { agentId: challenged.id, harness: challenged.harness }
   }
   const lead = params.store.getAgent(LEAD_COORDINATOR_AGENT_ID)
   if (lead !== null && lead.runId === params.runId) {

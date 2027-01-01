@@ -1,10 +1,10 @@
-import { isBuiltinHarnessName, profileHasCapability } from '@/config/pool'
+import { isBuiltinHarnessName, selectPoolCandidates } from '@/config/pool'
 import { normalizeProfileCapabilities } from '@/config/schema'
 import { McpToolError, type HarnessPoolProfile, type SpawnChildSpec } from '@/mcp/types'
 import type { AgentRecord } from '@/store/types'
 
 export interface ChallengedAgentInfo {
-  readonly agentId: string
+  readonly agentId?: string
   readonly harness: string
 }
 
@@ -176,6 +176,13 @@ export function assignProfilesWithDetails(
 
   const challengedPerChild: Array<ChallengedAgentInfo | null> = children.map((child) => {
     if (child.kind !== 'falsifier') {
+      if (child.challenge_agent_id !== undefined) {
+        throw new McpToolError(
+          'INVALID_INPUT',
+          'challenge_agent_id is only supported when kind is "falsifier".',
+          { challengeAgentId: child.challenge_agent_id, kind: child.kind ?? 'explorer' },
+        )
+      }
       return null
     }
     const resolved = options?.resolveChallengedAgent?.(child) ?? null
@@ -184,7 +191,7 @@ export function assignProfilesWithDetails(
     }
     return child.challenge_agent_id !== undefined
       ? { agentId: child.challenge_agent_id, harness: parent.harness }
-      : { agentId: '', harness: parent.harness }
+      : { harness: parent.harness }
   })
 
   if (pool.length === 0) {
@@ -200,7 +207,9 @@ export function assignProfilesWithDetails(
       const refHarness =
         child.kind === 'falsifier' && challenged !== null ? challenged.harness : parent.harness
       const challengeAgentId =
-        challenged !== null && challenged.agentId.length > 0 ? challenged.agentId : undefined
+        challenged?.agentId !== undefined && challenged.agentId.length > 0
+          ? challenged.agentId
+          : undefined
       return {
         profile: fallbackProfile,
         crossVendor: fallbackProfile.harness.toLowerCase() !== refHarness.toLowerCase(),
@@ -275,33 +284,11 @@ export function assignProfilesWithDetails(
     }
     const child = children[i]
     const challenged = challengedPerChild[i] ?? null
-    const avoidHarness =
-      child?.kind === 'falsifier' && challenged !== null
-        ? challenged.harness.toLowerCase()
-        : undefined
-    const wantedCapability = child?.capability?.trim().toLowerCase()
-
-    const diffHarnessCandidates =
-      avoidHarness !== undefined
-        ? rotatedPool.filter((profile) => profile.harness.toLowerCase() !== avoidHarness)
-        : []
-    const capabilityCandidates =
-      wantedCapability !== undefined && wantedCapability.length > 0
-        ? rotatedPool.filter((profile) => profileHasCapability(profile, wantedCapability))
-        : []
-    const crossVendorCapabilityCandidates =
-      diffHarnessCandidates.length > 0 && capabilityCandidates.length > 0
-        ? diffHarnessCandidates.filter((profile) => profileHasCapability(profile, wantedCapability))
-        : []
-
-    const candidates =
-      crossVendorCapabilityCandidates.length > 0
-        ? crossVendorCapabilityCandidates
-        : diffHarnessCandidates.length > 0
-          ? diffHarnessCandidates
-          : capabilityCandidates.length > 0
-            ? capabilityCandidates
-            : rotatedPool
+    const candidates = selectPoolCandidates(rotatedPool, (profile) => profile, {
+      avoidHarness:
+        child?.kind === 'falsifier' && challenged !== null ? challenged.harness : undefined,
+      capability: child?.capability,
+    })
 
     const chosen = selectLeastUsedCandidate(candidates, usageCounts, fallbackProfile)
     assigned[i] = chosen
@@ -314,7 +301,9 @@ export function assignProfilesWithDetails(
     const refHarness =
       child.kind === 'falsifier' && challenged !== null ? challenged.harness : parent.harness
     const challengeAgentId =
-      challenged !== null && challenged.agentId.length > 0 ? challenged.agentId : undefined
+      challenged?.agentId !== undefined && challenged.agentId.length > 0
+        ? challenged.agentId
+        : undefined
     return {
       profile,
       crossVendor: profile.harness.toLowerCase() !== refHarness.toLowerCase(),

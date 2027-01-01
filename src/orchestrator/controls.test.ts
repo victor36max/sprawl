@@ -13,6 +13,7 @@ import type { ResolvedRunConfig } from '@/config/loader'
 import { SprawlToolService } from '@/mcp/tool-service'
 import {
   applyRuntimeGuardrails,
+  buildMcpHarnessPool,
   buildOrchestratorSnapshot,
   cancelRemainingNonTerminalAgents,
   completeWinningAgent,
@@ -1503,5 +1504,58 @@ describe('orchestrator/controls', () => {
     expect(pendingWakeAgents.has(falsifier.id)).toBe(true)
     expect(emitted).toEqual([])
     expect(store.getAgentChildren(falsifier.id)).toEqual([])
+  })
+
+  it('builds MCP harness pool entries while preserving capabilities as defensive copies and omitting empty lists', () => {
+    const taggedCapabilities = ['deep-reasoning', 'falsifier']
+    const configWithCapabilities: ResolvedRunConfig = {
+      ...BASE_CONFIG,
+      pool: {
+        source: 'config',
+        profiles: [
+          {
+            name: 'claude-deep',
+            harness: 'claude',
+            model: 'claude-opus-4',
+            capabilities: taggedCapabilities,
+          },
+          {
+            name: 'codex-empty-caps',
+            harness: 'codex',
+            capabilities: [],
+          },
+          {
+            name: 'agy-plain',
+            harness: 'agy',
+          },
+        ],
+        allProfiles: {},
+      },
+    }
+
+    const pool = buildMcpHarnessPool(configWithCapabilities)
+    expect(pool).toEqual([
+      {
+        name: 'claude-deep',
+        harness: 'claude',
+        model: 'claude-opus-4',
+        capabilities: ['deep-reasoning', 'falsifier'],
+      },
+      {
+        name: 'codex-empty-caps',
+        harness: 'codex',
+        model: null,
+      },
+      {
+        name: 'agy-plain',
+        harness: 'agy',
+        model: null,
+      },
+    ])
+    // Defensive copy: mutating original capabilities does not mutate the returned pool entry
+    taggedCapabilities.push('mutated')
+    expect(pool[0]?.capabilities).toEqual(['deep-reasoning', 'falsifier'])
+    expect('capabilities' in (pool[1] ?? {})).toBe(false)
+    expect('capabilities' in (pool[2] ?? {})).toBe(false)
   })
 })
