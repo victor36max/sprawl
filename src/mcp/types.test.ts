@@ -2,7 +2,9 @@ import { describe, expect, it } from 'vitest'
 import {
   cherryPickBranchInputSchema,
   completeBranchInputSchema,
+  forgetFactInputSchema,
   inspectBranchInputSchema,
+  listMemoryInputSchema,
   LOGICAL_CHANNEL_NAMES,
   MCP_TOOL_NAMES,
   McpToolError,
@@ -11,6 +13,7 @@ import {
   proposeSolutionInputSchema,
   pruneBranchInputSchema,
   readMessagesInputSchema,
+  rememberFactInputSchema,
   spawnChildrenInputSchema,
 } from '@/mcp/types'
 
@@ -25,6 +28,8 @@ describe('mcp types and input schemas', () => {
       'propose_solution',
       'inspect_branch',
       'cherry_pick_branch',
+      'remember_fact',
+      'forget_fact',
     ])
     expect(LOGICAL_CHANNEL_NAMES).toEqual(['scoped', 'children', 'findings', 'dead-ends', 'global'])
   })
@@ -104,6 +109,34 @@ describe('mcp types and input schemas', () => {
       }).success,
     ).toBe(true)
     expect(cherryPickBranchInputSchema.safeParse({ source_agent_id: '' }).success).toBe(false)
+
+    expect(
+      rememberFactInputSchema.safeParse({
+        kind: 'invariant',
+        summary: 'WAL mode is always enabled',
+        evidence: 'src/store/database.ts',
+        paths: ['src/store/database.ts'],
+      }).success,
+    ).toBe(true)
+    expect(
+      rememberFactInputSchema.safeParse({
+        kind: 'invariant',
+        summary: 'Invalid invariant with root_cause',
+        root_cause: 'Should be rejected',
+      }).success,
+    ).toBe(false)
+    expect(
+      rememberFactInputSchema.safeParse({
+        kind: 'dead_end',
+        summary: 'WeakMap with string keys',
+        root_cause: 'WeakMap rejects primitives',
+        reopen_if: 'Keys become objects',
+        paths: ['src/cache.ts'],
+      }).success,
+    ).toBe(true)
+    expect(forgetFactInputSchema.safeParse({ id: 'inv-12345678' }).success).toBe(true)
+    expect(forgetFactInputSchema.safeParse({ id: '   ' }).success).toBe(false)
+    expect(listMemoryInputSchema.safeParse({ include_expired: true }).success).toBe(true)
   })
 
   it('serializes McpToolError cleanly with optional details', () => {

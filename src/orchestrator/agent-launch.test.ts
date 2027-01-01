@@ -1,8 +1,9 @@
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { ResolvedRunConfig } from '@/config/loader'
+import { SprawlToolService } from '@/mcp/tool-service'
 import {
   buildChildAgentEnv,
   enqueueAgentEventLog,
@@ -14,9 +15,16 @@ import {
 import { MessageRouter, wakeParentIfAllChildrenTerminal } from '@/orchestrator/router'
 import type { OrchestratorEvent } from '@/orchestrator/types'
 import { SwarmWatchdog } from '@/orchestrator/watchdog'
-import { BRANCH_FOLD_KIND, SprawlStore } from '@/store/index'
+import {
+  BRANCH_FOLD_KIND,
+  LEAD_COORDINATOR_AGENT_ID,
+  loadProjectMemory,
+  SprawlStore,
+} from '@/store/index'
 import { detectWorkspace } from '@/workspace/detect'
+import { captureWorktreeSnapshot, inspectWorktreePatch, runGit } from '@/workspace/git'
 import { createWorkspaceManager } from '@/workspace/manager'
+import { promoteRepoResult } from '@/workspace/promote'
 
 const tempDirs: string[] = []
 const openStores: SprawlStore[] = []
@@ -664,5 +672,370 @@ describe('orchestrator/agent-launch', () => {
     expect(releaseCount).toBe(3)
     expect(scheduledWakes).toEqual([])
     expect(stallDecisions).toEqual([])
+  })
+
+  it('injects cross-run project memory, auto-expires stale dead ends on file changes, and keeps .sprawl/memory.* out of git diffs & promoted branches', async () => {
+    const repoDir = makeTempDir('sprawl-git-memory-e2e-')
+    // Intentionally do NOT add .sprawl/ to .gitignore to verify git snapshot/diff/promotion exclusion directly!
+    mkdirSync(join(repoDir, 'src'), { recursive: true })
+    writeFileSync(join(repoDir, 'src', 'core.ts'), 'export const core = 1\n', 'utf8')
+    await runGit(['init'], { cwd: repoDir })
+    await runGit(['config', 'user.email', 'test@sprawl.local'], { cwd: repoDir })
+    await runGit(['config', 'user.name', 'Sprawl Test'], { cwd: repoDir })
+    await runGit(['add', '.'], { cwd: repoDir })
+    await runGit(['commit', '-m', 'initial commit'], { cwd: repoDir })
+
+    const detection1 = await detectWorkspace(repoDir)
+    expect(detection1.mode).toBe('repo')
+    expect(detection1.workspaceMode).toBe('worktree')
+    if (detection1.workspaceMode !== 'worktree') {
+      throw new Error('Expected worktree detection')
+    }
+
+    // Run 1: No memory exists initially -> launching a0 must NOT create .sprawl/memory.*
+    const wm1 = createWorkspaceManager({
+      runId: 'run-mem-git-1',
+      detection: detection1,
+    })
+    const a0Ws1 = await wm1.createRootWorkspace(LEAD_COORDINATOR_AGENT_ID)
+    const store1 = SprawlStore.open(join(wm1.directories.runDir, 'state.db'))
+    openStores.push(store1)
+    const { run: run1, channels: ch1 } = store1.createRun({
+      id: 'run-mem-git-1',
+      prompt: 'Fix core.ts bug',
+      mode: 'repo',
+      workspaceMode: 'worktree',
+      rootPath: detection1.rootPath,
+      baseCommit: detection1.baseCommit,
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 6,
+      maxConcurrent: 2,
+    })
+    const a0Run1 = store1.createAgent({
+      id: LEAD_COORDINATOR_AGENT_ID,
+      runId: run1.id,
+      depth: 0,
+      hypothesis: 'Lead',
+      angle: 'Lead angle',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'running',
+      workspacePath: a0Ws1.path,
+      scopedChannelId: ch1.rootScoped.id,
+    })
+    const router1 = new MessageRouter({ store: store1, runId: run1.id, onWakeAgent: () => {} })
+    const prep1 = prepareFreshAgentStartOptions({
+      runId: run1.id,
+      store: store1,
+      workspaceManager: wm1,
+      config: CONFIG,
+      router: router1,
+      run: run1,
+      agent: a0Run1,
+      resumed: false,
+      isWake: false,
+      mcpEndpointUrl: 'http://127.0.0.1:9999/mcp/agents/a0',
+      stopGraceMs: 1_000,
+    })
+    expect(prep1.kind).toBe('ready')
+    if (prep1.kind === 'ready') {
+      expect(prep1.startOptions.initialPrompt).not.toContain('## Project Memory')
+    }
+    expect(existsSync(join(repoDir, '.sprawl', 'memory.json'))).toBe(false)
+    expect(existsSync(join(repoDir, '.sprawl', 'memory.md'))).toBe(false)
+
+    // Lead a0 remembers an invariant and a path-fingerprinted dead end during Run 1
+    const toolService = new SprawlToolService({ store: store1 })
+    toolService.rememberFact(
+      { runId: run1.id, agentId: LEAD_COORDINATOR_AGENT_ID },
+      {
+        kind: 'invariant',
+        summary: 'core.ts exports must stay pure functions',
+        paths: ['src/core.ts'],
+      },
+    )
+    const savedDeadEnd = toolService.rememberFact(
+      { runId: run1.id, agentId: LEAD_COORDINATOR_AGENT_ID },
+      {
+        kind: 'dead_end',
+        summary: 'Mutate global state inside core.ts',
+        root_cause: 'Breaks parallel test isolation',
+        reopen_if: 'core.ts introduces per-request context',
+        paths: ['src/core.ts'],
+      },
+    )
+
+    // Also plant a stray .sprawl/memory.md inside a0's worktree alongside a real source edit
+    mkdirSync(join(a0Ws1.path, '.sprawl'), { recursive: true })
+    writeFileSync(join(a0Ws1.path, '.sprawl', 'memory.md'), '# stray memory\n', 'utf8')
+    writeFileSync(join(a0Ws1.path, 'src', 'core.ts'), 'export const core = 42\n', 'utf8')
+
+    // Verify .sprawl/memory.* never pollutes snapshot, inspectWorktreePatch, winner.patch, or promoted branch!
+    const snapshot = await captureWorktreeSnapshot({
+      worktreePath: a0Ws1.path,
+      repoRoot: detection1.rootPath,
+      message: 'snapshot with memory present',
+    })
+    const patchInspect = await inspectWorktreePatch({
+      worktreePath: a0Ws1.path,
+      baseCommit: detection1.baseCommit,
+    })
+    expect(patchInspect.diffStats.changedFiles).toEqual(['src/core.ts'])
+    expect(patchInspect.patch).not.toContain('.sprawl/memory')
+
+    const promoted = await promoteRepoResult({
+      runId: run1.id,
+      winnerAgentId: LEAD_COORDINATOR_AGENT_ID,
+      winnerWorkspacePath: a0Ws1.path,
+      detection: detection1,
+      runDir: wm1.directories.runDir,
+      strategy: 'branch',
+      reportInput: {
+        runId: run1.id,
+        prompt: run1.prompt,
+        mode: 'repo',
+        workspaceMode: 'worktree',
+        rootPath: detection1.rootPath,
+        status: 'completed',
+        baseCommit: detection1.baseCommit,
+        startedAt: '2027-01-01T00:00:00.000Z',
+        completedAt: '2027-01-01T00:01:00.000Z',
+        totalAgents: 1,
+        maxDepthReached: 0,
+        totalTokensIn: 0,
+        totalTokensOut: 0,
+        totalCostUsd: 0,
+        agents: [],
+        findings: [],
+        deadEnds: [],
+      },
+    })
+    expect(promoted.diffStats.changedFiles).toEqual(['src/core.ts'])
+    expect(readFileSync(promoted.patchPath, 'utf8')).not.toContain('.sprawl/')
+    const branchFiles = await runGit(['ls-tree', '-r', '--name-only', promoted.branchName!], {
+      cwd: detection1.rootPath,
+    })
+    expect(branchFiles.stdout).not.toContain('.sprawl')
+    expect(snapshot.wasDirty).toBe(true)
+
+    // Run 2 (before modifying src/core.ts in rootPath): both invariant and dead_end inject into a0 & worker a1
+    const wm2 = createWorkspaceManager({
+      runId: 'run-mem-git-2',
+      detection: detection1,
+    })
+    const a0Ws2 = await wm2.createRootWorkspace(LEAD_COORDINATOR_AGENT_ID)
+    const a1Ws2 = await wm2.createChildWorkspace(LEAD_COORDINATOR_AGENT_ID, 'a1')
+    const store2 = SprawlStore.open(join(wm2.directories.runDir, 'state.db'))
+    openStores.push(store2)
+    const { run: run2, channels: ch2 } = store2.createRun({
+      id: 'run-mem-git-2',
+      prompt: 'Extend core.ts safely',
+      mode: 'repo',
+      workspaceMode: 'worktree',
+      rootPath: detection1.rootPath,
+      baseCommit: detection1.baseCommit,
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 6,
+      maxConcurrent: 2,
+    })
+    const a0Run2 = store2.createAgent({
+      id: LEAD_COORDINATOR_AGENT_ID,
+      runId: run2.id,
+      depth: 0,
+      hypothesis: 'Lead',
+      angle: 'Lead angle',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'running',
+      workspacePath: a0Ws2.path,
+      scopedChannelId: ch2.rootScoped.id,
+    })
+    const a1Run2 = store2.createAgent({
+      id: 'a1',
+      runId: run2.id,
+      parentId: a0Run2.id,
+      depth: 1,
+      hypothesis: 'Explore pure refactor',
+      angle: 'Functional design',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'running',
+      workspacePath: a1Ws2.path,
+      scopedChannelId: ch2.rootScoped.id,
+    })
+    const router2 = new MessageRouter({ store: store2, runId: run2.id, onWakeAgent: () => {} })
+
+    const prep2A0 = prepareFreshAgentStartOptions({
+      runId: run2.id,
+      store: store2,
+      workspaceManager: wm2,
+      config: CONFIG,
+      router: router2,
+      run: run2,
+      agent: a0Run2,
+      resumed: false,
+      isWake: false,
+      mcpEndpointUrl: 'http://127.0.0.1:9999/mcp/agents/a0',
+      stopGraceMs: 1_000,
+    })
+    const prep2A1 = prepareFreshAgentStartOptions({
+      runId: run2.id,
+      store: store2,
+      workspaceManager: wm2,
+      config: CONFIG,
+      router: router2,
+      run: run2,
+      agent: a1Run2,
+      resumed: false,
+      isWake: false,
+      mcpEndpointUrl: 'http://127.0.0.1:9999/mcp/agents/a1',
+      stopGraceMs: 1_000,
+    })
+    expect(prep2A0.kind).toBe('ready')
+    expect(prep2A1.kind).toBe('ready')
+    if (prep2A0.kind === 'ready' && prep2A1.kind === 'ready') {
+      for (const prompt of [
+        prep2A0.startOptions.initialPrompt,
+        prep2A1.startOptions.initialPrompt,
+      ]) {
+        expect(prompt).toContain('## Project Memory (`.sprawl/memory.md`)')
+        expect(prompt).toContain('core.ts exports must stay pure functions')
+        expect(prompt).toContain('Mutate global state inside core.ts')
+      }
+    }
+
+    // Now modify src/core.ts in rootPath -> Run 3 auto-expires the dead end and omits it from prompts while keeping the invariant!
+    writeFileSync(join(repoDir, 'src', 'core.ts'), 'export const core = 99\n', 'utf8')
+    const prep3A0 = prepareFreshAgentStartOptions({
+      runId: run2.id,
+      store: store2,
+      workspaceManager: wm2,
+      config: CONFIG,
+      router: router2,
+      run: run2,
+      agent: a0Run2,
+      resumed: false,
+      isWake: false,
+      mcpEndpointUrl: 'http://127.0.0.1:9999/mcp/agents/a0',
+      stopGraceMs: 1_000,
+    })
+    expect(prep3A0.kind).toBe('ready')
+    if (prep3A0.kind === 'ready') {
+      expect(prep3A0.startOptions.initialPrompt).toContain(
+        'core.ts exports must stay pure functions',
+      )
+      expect(prep3A0.startOptions.initialPrompt).not.toContain('Mutate global state inside core.ts')
+    }
+    const postExpire = loadProjectMemory(repoDir)
+    expect(postExpire.expiredDeadEnds.map((e) => e.id)).toEqual([savedDeadEnd.entry.id])
+
+    await wm1.cleanupRunWorkspaces()
+    await wm2.cleanupRunWorkspaces()
+  })
+
+  it('works identically in non-repo sandbox directories without git and excludes .sprawl/memory.* from sandbox seeding', async () => {
+    const dir = makeTempDir('sprawl-nonrepo-memory-e2e-')
+    writeFileSync(join(dir, 'brief.md'), 'Original brief\n', 'utf8')
+
+    const detection = await detectWorkspace(dir)
+    expect(detection.mode).toBe('non-repo')
+    expect(detection.workspaceMode).toBe('sandbox')
+
+    const wm = createWorkspaceManager({
+      runId: 'run-nonrepo-mem',
+      detection,
+      runDir: join(dir, '.sprawl', 'runs', 'run-nonrepo-mem'),
+    })
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+    const { run, channels } = store.createRun({
+      id: 'run-nonrepo-mem',
+      prompt: 'Analyze brief.md',
+      mode: 'non-repo',
+      workspaceMode: 'sandbox',
+      rootPath: detection.rootPath,
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 6,
+      maxConcurrent: 2,
+    })
+
+    const a0Ws = await wm.createRootWorkspace(LEAD_COORDINATOR_AGENT_ID)
+    const a0 = store.createAgent({
+      id: LEAD_COORDINATOR_AGENT_ID,
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Lead',
+      angle: 'Lead angle',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'running',
+      workspacePath: a0Ws.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    const service = new SprawlToolService({ store })
+    service.rememberFact(
+      { runId: run.id, agentId: LEAD_COORDINATOR_AGENT_ID },
+      {
+        kind: 'dead_end',
+        summary: 'Assume brief.md uses CSV sections',
+        root_cause: 'brief.md is freeform Markdown',
+        paths: ['brief.md'],
+      },
+    )
+
+    // Subsequent sandbox creation must NOT copy .sprawl/memory.* into agent sandboxes
+    const wmNext = createWorkspaceManager({
+      runId: 'run-nonrepo-mem-2',
+      detection,
+      runDir: join(dir, '.sprawl', 'runs', 'run-nonrepo-mem-2'),
+    })
+    const nextWs = await wmNext.createRootWorkspace(LEAD_COORDINATOR_AGENT_ID)
+    expect(existsSync(join(nextWs.path, 'brief.md'))).toBe(true)
+    expect(existsSync(join(nextWs.path, '.sprawl'))).toBe(false)
+
+    // Before modifying brief.md: dead_end is injected into initial prompt
+    const router = new MessageRouter({ store, runId: run.id, onWakeAgent: () => {} })
+    const beforeMod = prepareFreshAgentStartOptions({
+      runId: run.id,
+      store,
+      workspaceManager: wmNext,
+      config: CONFIG,
+      router,
+      run,
+      agent: a0,
+      resumed: false,
+      isWake: false,
+      mcpEndpointUrl: 'http://127.0.0.1:9999/mcp/agents/a0',
+      stopGraceMs: 1_000,
+    })
+    expect(beforeMod.kind).toBe('ready')
+    if (beforeMod.kind === 'ready') {
+      expect(beforeMod.startOptions.initialPrompt).toContain('Assume brief.md uses CSV sections')
+    }
+
+    // Modify brief.md without git -> dead_end expires automatically on next prompt prep
+    writeFileSync(join(dir, 'brief.md'), 'Updated brief with CSV table\n', 'utf8')
+    const afterMod = prepareFreshAgentStartOptions({
+      runId: run.id,
+      store,
+      workspaceManager: wmNext,
+      config: CONFIG,
+      router,
+      run,
+      agent: a0,
+      resumed: false,
+      isWake: false,
+      mcpEndpointUrl: 'http://127.0.0.1:9999/mcp/agents/a0',
+      stopGraceMs: 1_000,
+    })
+    expect(afterMod.kind).toBe('ready')
+    if (afterMod.kind === 'ready') {
+      expect(afterMod.startOptions.initialPrompt).not.toContain('Assume brief.md uses CSV sections')
+      expect(afterMod.startOptions.initialPrompt).not.toContain('## Project Memory')
+    }
   })
 })

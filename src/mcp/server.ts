@@ -8,12 +8,14 @@ import { SprawlToolService } from '@/mcp/tool-service'
 import {
   cherryPickBranchInputSchema,
   completeBranchInputSchema,
+  forgetFactInputSchema,
   inspectBranchInputSchema,
   normalizeMcpToolError,
   postMessageInputSchema,
   proposeSolutionInputSchema,
   pruneBranchInputSchema,
   readMessagesInputSchema,
+  rememberFactInputSchema,
   spawnChildrenInputSchema,
   type ToolExecutionContext,
 } from '@/mcp/types'
@@ -215,6 +217,41 @@ export function createAgentMcpServer(
           ...(args.paths !== undefined ? { paths: args.paths } : {}),
           ...(args.dry_run !== undefined ? { dry_run: args.dry_run } : {}),
           ...(args.overwrite !== undefined ? { overwrite: args.overwrite } : {}),
+        }),
+      ),
+  )
+
+  server.registerTool(
+    'remember_fact',
+    {
+      description:
+        'Persist an opt-in cross-run project memory entry into `.sprawl/memory.json` and synced `.sprawl/memory.md` (gated exclusively to Lead `a0` so children cannot pollute cross-run memory). Use `kind: "invariant"` for durable verified repo/domain facts or `kind: "dead_end"` for refuted approaches (with optional `root_cause`, `evidence`, `reopen_if`, and `paths`; referenced `paths` are SHA-256 fingerprinted so stale Dead Ends expire automatically on future Runs when those files change or are deleted).',
+      inputSchema: rememberFactInputSchema.shape,
+    },
+    async (args) =>
+      runToolSafely(() =>
+        service.rememberFact(context, {
+          kind: args.kind,
+          summary: args.summary,
+          ...(args.root_cause !== undefined ? { root_cause: args.root_cause } : {}),
+          ...(args.evidence !== undefined ? { evidence: args.evidence } : {}),
+          ...(args.reopen_if !== undefined ? { reopen_if: args.reopen_if } : {}),
+          ...(args.paths !== undefined ? { paths: args.paths } : {}),
+        }),
+      ),
+  )
+
+  server.registerTool(
+    'forget_fact',
+    {
+      description:
+        'Remove a persisted cross-run project memory entry by `id` from `.sprawl/memory.json` and `.sprawl/memory.md` (gated exclusively to Lead `a0`).',
+      inputSchema: forgetFactInputSchema.shape,
+    },
+    async (args) =>
+      runToolSafely(() =>
+        service.forgetFact(context, {
+          id: args.id,
         }),
       ),
   )

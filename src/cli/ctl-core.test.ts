@@ -1147,4 +1147,162 @@ describe('ctl-core', () => {
     expect(invalidChallenge.stderr).toContain('INVALID_INPUT')
     expect(invalidChallenge.stderr).toContain('challenge_agent_id')
   })
+
+  it('supports remember-fact, forget-fact, and list-memory via sprawl-ctl (in-run a0 gate and standalone --root)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'sprawl-ctl-memory-'))
+    tempDirs.push(dir)
+    mkdirSync(join(dir, 'src'), { recursive: true })
+    writeFileSync(join(dir, 'src', 'worker.ts'), 'export const worker = 1\n', 'utf8')
+
+    const dbPath = join(dir, 'state.db')
+    const store = SprawlStore.open(dbPath)
+    openStores.push(store)
+
+    const { run, channels } = store.createRun({
+      id: 'ctl-memory-run',
+      prompt: 'Test sprawl-ctl cross-run project memory',
+      mode: 'non-repo',
+      workspaceMode: 'sandbox',
+      rootPath: dir,
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 6,
+      maxConcurrent: 4,
+      config: {},
+    })
+
+    store.createAgent({
+      id: LEAD_COORDINATOR_AGENT_ID,
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Lead',
+      angle: 'Lead angle',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'running',
+      workspacePath: join(dir, 'sb-a0'),
+      scopedChannelId: channels.rootScoped.id,
+    })
+    store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      parentId: LEAD_COORDINATOR_AGENT_ID,
+      depth: 1,
+      hypothesis: 'Child',
+      angle: 'Child angle',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'running',
+      workspacePath: join(dir, 'sb-a1'),
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    const envA0 = { SPRAWL_RUN_ID: run.id, SPRAWL_AGENT_ID: 'a0', SPRAWL_DB_PATH: dbPath }
+    const envA1 = { SPRAWL_RUN_ID: run.id, SPRAWL_AGENT_ID: 'a1', SPRAWL_DB_PATH: dbPath }
+
+    // Child a1 cannot call remember-fact
+    const denied = await runCtl(
+      [
+        'remember-fact',
+        '--kind',
+        'invariant',
+        '--summary',
+        'Child should not write memory',
+        '--json',
+      ],
+      { env: envA1 },
+    )
+    expect(denied.exitCode).toBe(1)
+    expect(denied.stderr).toContain('ROLE_PERMISSION_DENIED')
+
+    // Lead a0 records an invariant and a path-fingerprinted dead end
+    const invRes = await runCtl(
+      [
+        'remember-fact',
+        '--kind',
+        'invariant',
+        '--summary',
+        'Worker module is pure ESM',
+        '--evidence',
+        'package.json type=module',
+        '--paths',
+        'src/worker.ts',
+        '--json',
+      ],
+      { env: envA0 },
+    )
+    expect(invRes.exitCode).toBe(0)
+    const invId = z
+      .object({ ok: z.literal(true), entry: z.object({ id: z.string() }) })
+      .parse(JSON.parse(invRes.stdout)).entry.id
+
+    const deRes = await runCtl(
+      [
+        'remember-fact',
+        '--kind',
+        'dead_end',
+        '--summary',
+        'Use require() inside worker.ts',
+        '--root-cause',
+        'ESM module rejects CJS require',
+        '--reopen-if',
+        'Module switches to CJS',
+        '--paths',
+        'src/worker.ts',
+      ],
+      { env: envA0 },
+    )
+    expect(deRes.exitCode).toBe(0)
+    expect(deRes.stdout).toContain('Remembered dead_end')
+
+    // list-memory works both in-run and standalone with --root
+    const listed = await runCtl(['list-memory', '--json'], { env: envA1 })
+    expect(listed.exitCode).toBe(0)
+    const listedParsed = z
+      .object({
+        ok: z.literal(true),
+        exists: z.literal(true),
+        entries: z.array(z.object({ id: z.string(), kind: z.string() })),
+      })
+      .parse(JSON.parse(listed.stdout))
+    expect(listedParsed.entries).toHaveLength(2)
+
+    // Modify referenced file -> standalone list-memory expires dead_end automatically
+    writeFileSync(join(dir, 'src', 'worker.ts'), 'export const worker = 2\n', 'utf8')
+    const standaloneList = await runCtl(['list-memory', '--root', dir, '--include-expired'], {
+      env: {},
+    })
+    expect(standaloneList.exitCode).toBe(0)
+    expect(standaloneList.stdout).toContain('dead_end · expired')
+
+    // Standalone user can add and forget directly with --root
+    const manualSave = await runCtl(
+      [
+        'remember-fact',
+        '--root',
+        dir,
+        '--kind',
+        'invariant',
+        '--summary',
+        'Human curated invariant',
+        '--json',
+      ],
+      { env: {} },
+    )
+    expect(manualSave.exitCode).toBe(0)
+    const manualId = z
+      .object({ ok: z.literal(true), entry: z.object({ id: z.string() }) })
+      .parse(JSON.parse(manualSave.stdout)).entry.id
+
+    const forgotManual = await runCtl(['forget-fact', '--root', dir, '--id', manualId], {
+      env: {},
+    })
+    expect(forgotManual.exitCode).toBe(0)
+    expect(forgotManual.stdout).toContain(`Forgot invariant ${manualId}`)
+
+    // Lead a0 forgets its invariant via in-run context
+    const forgotA0 = await runCtl(['forget-fact', '--id', invId, '--json'], { env: envA0 })
+    expect(forgotA0.exitCode).toBe(0)
+    expect(readFileSync(join(dir, '.sprawl', 'memory.md'), 'utf8')).not.toContain(invId)
+  })
 })

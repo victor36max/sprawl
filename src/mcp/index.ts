@@ -1,6 +1,7 @@
 export * from '@/mcp/branch-fold'
 export * from '@/mcp/branch-tools'
 export * from '@/mcp/diversity'
+export * from '@/mcp/memory-tools'
 export * from '@/mcp/profile-assignment'
 export * from '@/mcp/semantic-overlap'
 export * from '@/mcp/server'
