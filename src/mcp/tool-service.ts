@@ -4,6 +4,7 @@ import {
   persistBranchFoldAndMarkChatter,
 } from '@/mcp/branch-fold'
 import { executeCherryPickBranch, executeInspectBranch } from '@/mcp/branch-tools'
+import { executeForgetFact, executeListMemory, executeRememberFact } from '@/mcp/memory-tools'
 import {
   assertSpawnDiversity,
   assertSpawnDiversityWithOverrides,
@@ -36,9 +37,13 @@ import {
   type CherryPickBranchToolResult,
   type CompleteBranchToolInput,
   type CompleteBranchToolResult,
+  type ForgetFactToolInput,
+  type ForgetFactToolResult,
   type HarnessPoolProfile,
   type InspectBranchToolInput,
   type InspectBranchToolResult,
+  type ListMemoryToolInput,
+  type ListMemoryToolResult,
   type MessageWithChannel,
   type PostMessageToolInput,
   type PostMessageToolResult,
@@ -48,6 +53,8 @@ import {
   type PruneBranchToolResult,
   type ReadMessagesToolInput,
   type ReadMessagesToolResult,
+  type RememberFactToolInput,
+  type RememberFactToolResult,
   type SpawnChildrenToolInput,
   type SpawnChildrenToolResult,
   type SprawlToolCallbacks,
@@ -1097,6 +1104,36 @@ export class SprawlToolService {
     return executeCherryPickBranch({
       store: this.store,
       callbacks: this.callbacks,
+      context,
+      rawInput,
+    })
+  }
+
+  rememberFact(
+    context: ToolExecutionContext,
+    rawInput: RememberFactToolInput,
+  ): RememberFactToolResult {
+    return executeRememberFact({
+      store: this.store,
+      context,
+      rawInput,
+    })
+  }
+
+  forgetFact(context: ToolExecutionContext, rawInput: ForgetFactToolInput): ForgetFactToolResult {
+    return executeForgetFact({
+      store: this.store,
+      context,
+      rawInput,
+    })
+  }
+
+  listMemory(
+    context: ToolExecutionContext,
+    rawInput: ListMemoryToolInput = {},
+  ): ListMemoryToolResult {
+    return executeListMemory({
+      store: this.store,
       context,
       rawInput,
     })

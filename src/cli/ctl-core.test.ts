@@ -1147,4 +1147,285 @@ describe('ctl-core', () => {
     expect(invalidChallenge.stderr).toContain('INVALID_INPUT')
     expect(invalidChallenge.stderr).toContain('challenge_agent_id')
   })
+
+  it('supports remember-fact, forget-fact, and list-memory via sprawl-ctl (in-run a0 gate and standalone --root)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'sprawl-ctl-memory-'))
+    tempDirs.push(dir)
+    mkdirSync(join(dir, 'src'), { recursive: true })
+    writeFileSync(join(dir, 'src', 'worker.ts'), 'export const worker = 1\n', 'utf8')
+
+    const dbPath = join(dir, 'state.db')
+    const store = SprawlStore.open(dbPath)
+    openStores.push(store)
+
+    const { run, channels } = store.createRun({
+      id: 'ctl-memory-run',
+      prompt: 'Test sprawl-ctl cross-run project memory',
+      mode: 'non-repo',
+      workspaceMode: 'sandbox',
+      rootPath: dir,
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 6,
+      maxConcurrent: 4,
+      config: {},
+    })
+
+    store.createAgent({
+      id: LEAD_COORDINATOR_AGENT_ID,
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Lead',
+      angle: 'Lead angle',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'running',
+      workspacePath: join(dir, 'sb-a0'),
+      scopedChannelId: channels.rootScoped.id,
+    })
+    store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      parentId: LEAD_COORDINATOR_AGENT_ID,
+      depth: 1,
+      hypothesis: 'Child',
+      angle: 'Child angle',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'running',
+      workspacePath: join(dir, 'sb-a1'),
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    const envA0 = { SPRAWL_RUN_ID: run.id, SPRAWL_AGENT_ID: 'a0', SPRAWL_DB_PATH: dbPath }
+    const envA1 = { SPRAWL_RUN_ID: run.id, SPRAWL_AGENT_ID: 'a1', SPRAWL_DB_PATH: dbPath }
+
+    // Child a1 cannot call remember-fact
+    const denied = await runCtl(
+      [
+        'remember-fact',
+        '--kind',
+        'invariant',
+        '--summary',
+        'Child should not write memory',
+        '--json',
+      ],
+      { env: envA1 },
+    )
+    expect(denied.exitCode).toBe(1)
+    expect(denied.stderr).toContain('ROLE_PERMISSION_DENIED')
+
+    // Lead a0 records an invariant and a path-fingerprinted dead end
+    const invRes = await runCtl(
+      [
+        'remember-fact',
+        '--kind',
+        'invariant',
+        '--summary',
+        'Worker module is pure ESM',
+        '--evidence',
+        'package.json type=module',
+        '--paths',
+        'src/worker.ts',
+        '--json',
+      ],
+      { env: envA0 },
+    )
+    expect(invRes.exitCode).toBe(0)
+    const invId = z
+      .object({ ok: z.literal(true), entry: z.object({ id: z.string() }) })
+      .parse(JSON.parse(invRes.stdout)).entry.id
+
+    const deRes = await runCtl(
+      [
+        'remember-fact',
+        '--kind',
+        'dead_end',
+        '--summary',
+        'Use require() inside worker.ts',
+        '--root-cause',
+        'ESM module rejects CJS require',
+        '--reopen-if',
+        'Module switches to CJS',
+        '--paths',
+        'src/worker.ts',
+      ],
+      { env: envA0 },
+    )
+    expect(deRes.exitCode).toBe(0)
+    expect(deRes.stdout).toContain('Remembered dead_end')
+
+    // list-memory works both in-run and standalone with --root
+    const listed = await runCtl(['list-memory', '--json'], { env: envA1 })
+    expect(listed.exitCode).toBe(0)
+    const listedParsed = z
+      .object({
+        ok: z.literal(true),
+        exists: z.literal(true),
+        entries: z.array(z.object({ id: z.string(), kind: z.string() })),
+      })
+      .parse(JSON.parse(listed.stdout))
+    expect(listedParsed.entries).toHaveLength(2)
+
+    // Modify referenced file -> standalone list-memory expires dead_end automatically
+    writeFileSync(join(dir, 'src', 'worker.ts'), 'export const worker = 2\n', 'utf8')
+    const standaloneList = await runCtl(['list-memory', '--root', dir, '--include-expired'], {
+      env: {},
+    })
+    expect(standaloneList.exitCode).toBe(0)
+    expect(standaloneList.stdout).toContain('dead_end · expired')
+
+    // Standalone user can add and forget directly with --root
+    const manualSave = await runCtl(
+      [
+        'remember-fact',
+        '--root',
+        dir,
+        '--kind',
+        'invariant',
+        '--summary',
+        'Human curated invariant',
+        '--json',
+      ],
+      { env: {} },
+    )
+    expect(manualSave.exitCode).toBe(0)
+    const manualId = z
+      .object({ ok: z.literal(true), entry: z.object({ id: z.string() }) })
+      .parse(JSON.parse(manualSave.stdout)).entry.id
+
+    const forgotManual = await runCtl(['forget-fact', '--root', dir, '--id', manualId], {
+      env: {},
+    })
+    expect(forgotManual.exitCode).toBe(0)
+    expect(forgotManual.stdout).toContain(`Forgot invariant ${manualId}`)
+
+    // Lead a0 forgets its invariant via in-run context
+    const forgotA0 = await runCtl(['forget-fact', '--id', invId, '--json'], { env: envA0 })
+    expect(forgotA0.exitCode).toBe(0)
+    expect(readFileSync(join(dir, '.sprawl', 'memory.md'), 'utf8')).not.toContain(invId)
+
+    // Child a1 cannot bypass in-run gating even if it passes --root
+    const deniedWithRoot = await runCtl(
+      [
+        'remember-fact',
+        '--root',
+        dir,
+        '--kind',
+        'invariant',
+        '--summary',
+        'Bypass attempt with --root',
+        '--json',
+      ],
+      { env: envA1 },
+    )
+    expect(deniedWithRoot.exitCode).toBe(1)
+    expect(deniedWithRoot.stderr).toContain('ROLE_PERMISSION_DENIED')
+
+    // Partial run-context signals stay in in-run mode (missing env error) rather than falling back to standalone
+    const partialEnv = await runCtl(
+      ['remember-fact', '--kind', 'invariant', '--summary', 'Partial run env', '--json'],
+      { env: { SPRAWL_RUN_ID: run.id }, cwd: dir },
+    )
+    expect(partialEnv.exitCode).toBe(1)
+    expect(partialEnv.stderr).toContain('Missing required environment variable(s)')
+  })
+
+  it('supports standalone remember-fact, list-memory, and forget-fact without --root in both non-repo and git subdirectories', async () => {
+    // 1. Non-repo directory: omits --root and defaults to cwd
+    const nonRepoDir = mkdtempSync(join(tmpdir(), 'sprawl-ctl-mem-cwd-'))
+    tempDirs.push(nonRepoDir)
+    writeFileSync(join(nonRepoDir, 'notes.txt'), 'v1\n', 'utf8')
+
+    const nonRepoRemember = await runCtl(
+      [
+        'remember-fact',
+        '--kind',
+        'invariant',
+        '--summary',
+        'Standalone non-repo invariant without --root',
+        '--json',
+      ],
+      { env: {}, cwd: nonRepoDir },
+    )
+    expect(nonRepoRemember.exitCode).toBe(0)
+    const nonRepoId = z
+      .object({
+        ok: z.literal(true),
+        entry: z.object({ id: z.string(), runId: z.literal('manual') }),
+      })
+      .parse(JSON.parse(nonRepoRemember.stdout)).entry.id
+
+    const nonRepoList = await runCtl(['list-memory', '--json'], { env: {}, cwd: nonRepoDir })
+    expect(nonRepoList.exitCode).toBe(0)
+    expect(JSON.parse(nonRepoList.stdout)).toMatchObject({
+      ok: true,
+      exists: true,
+      totalEntries: 1,
+    })
+
+    const nonRepoForget = await runCtl(['forget-fact', '--id', nonRepoId, '--json'], {
+      env: {},
+      cwd: nonRepoDir,
+    })
+    expect(nonRepoForget.exitCode).toBe(0)
+    expect(JSON.parse(nonRepoForget.stdout)).toMatchObject({
+      ok: true,
+      removed: { id: nonRepoId },
+      totalEntries: 0,
+    })
+
+    // 2. Git repo from nested subdirectory: omits --root, resolves to git root, and populates baseCommit
+    const repoDir = mkdtempSync(join(tmpdir(), 'sprawl-ctl-mem-git-'))
+    tempDirs.push(repoDir)
+    const nestedDir = join(repoDir, 'packages', 'sub')
+    mkdirSync(nestedDir, { recursive: true })
+    writeFileSync(join(repoDir, 'app.ts'), 'export const ok = true\n', 'utf8')
+    await runGit(['init', '-b', 'main'], { cwd: repoDir })
+    await runGit(['config', 'user.email', 'test@sprawl.local'], { cwd: repoDir })
+    await runGit(['config', 'user.name', 'Sprawl Test'], { cwd: repoDir })
+    await runGit(['add', 'app.ts'], { cwd: repoDir })
+    await runGit(['commit', '-m', 'init'], { cwd: repoDir })
+    const headCommit = (await runGit(['rev-parse', 'HEAD'], { cwd: repoDir })).stdout.trim()
+
+    const gitRemember = await runCtl(
+      [
+        'remember-fact',
+        '--kind',
+        'dead_end',
+        '--summary',
+        'Avoid blocking sync IO in hot path',
+        '--root-cause',
+        'Stalls event loop',
+        '--paths',
+        'app.ts',
+        '--json',
+      ],
+      { env: {}, cwd: nestedDir },
+    )
+    expect(gitRemember.exitCode).toBe(0)
+    const gitParsed = z
+      .object({
+        ok: z.literal(true),
+        entry: z.object({
+          id: z.string(),
+          kind: z.literal('dead_end'),
+          baseCommit: z.string(),
+          fileHashes: z.record(z.string(), z.string()),
+        }),
+      })
+      .parse(JSON.parse(gitRemember.stdout))
+    expect(gitParsed.entry.baseCommit).toBe(headCommit)
+    expect(gitParsed.entry.fileHashes['app.ts']).toMatch(/^[a-f0-9]{64}$/)
+    expect(readFileSync(join(repoDir, '.sprawl', 'memory.md'), 'utf8')).toContain(
+      gitParsed.entry.id,
+    )
+
+    const gitForget = await runCtl(['forget-fact', '--id', gitParsed.entry.id], {
+      env: {},
+      cwd: nestedDir,
+    })
+    expect(gitForget.exitCode).toBe(0)
+    expect(gitForget.stdout).toContain(`Forgot dead_end ${gitParsed.entry.id}`)
+  })
 })

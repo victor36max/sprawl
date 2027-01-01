@@ -1,26 +1,43 @@
 import { existsSync } from 'node:fs'
 import {
   completeBranchInputSchema,
+  forgetFactInputSchema,
   formatZodIssues,
+  listMemoryInputSchema,
   McpToolError,
   normalizeMcpToolError,
   postMessageInputSchema,
+  rememberFactInputSchema,
   SprawlToolService,
   spawnChildrenInputSchema,
   type CherryPickBranchToolResult,
   type CompleteBranchToolResult,
+  type ForgetFactToolInput,
+  type ForgetFactToolResult,
   type InspectBranchToolResult,
+  type ListMemoryToolInput,
+  type ListMemoryToolResult,
   type PostMessageToolResult,
   type ProposeSolutionToolResult,
   type PruneBranchToolResult,
   type ReadMessagesToolResult,
+  type RememberFactToolInput,
+  type RememberFactToolResult,
   type SpawnChildrenToolResult,
   type SprawlToolCallbacks,
   type ToolExecutionContext,
 } from '@/mcp/index'
+import { normalizeStoreError } from '@/mcp/tool-helpers'
 import { allocateChildAgentId } from '@/orchestrator/controls'
 import { readUnhealthyProfilesFromStore } from '@/orchestrator/profile-health'
-import { SprawlStore } from '@/store/index'
+import {
+  findGitRoot,
+  forgetProjectFact,
+  loadProjectMemory,
+  rememberProjectFact,
+  SprawlStore,
+} from '@/store/index'
+import { runGit } from '@/workspace/git'
 import packageJson from '../../package.json' with { type: 'json' }
 
 export const CTL_NAME = 'sprawl-ctl'
@@ -39,6 +56,7 @@ export interface CtlIo {
 
 export interface RunCtlOptions {
   readonly env?: Readonly<Record<string, string | undefined>>
+  readonly cwd?: string
   readonly callbacks?: SprawlToolCallbacks
 }
 
@@ -69,6 +87,9 @@ const VALUE_FLAGS = new Set([
   'max-bytes',
   'reason',
   'summary',
+  'kind',
+  'id',
+  'root',
   'run-id',
   'agent-id',
   'db-path',
@@ -84,6 +105,7 @@ const BOOLEAN_FLAGS = new Set([
   'stat-only',
   'dry-run',
   'overwrite',
+  'include-expired',
   'help',
   'version',
 ])
@@ -101,6 +123,9 @@ export function formatCtlHelp(): string {
     '  sprawl-ctl propose-solution --summary "<text>" [--artifacts <paths...>] [--json]',
     '  sprawl-ctl inspect-branch --child <agent-id> [--paths <paths...>] [--stat-only] [--max-bytes <N>] [--json]',
     '  sprawl-ctl cherry-pick-branch --source <agent-id> [--paths <paths...>] [--dry-run] [--overwrite] [--json]',
+    '  sprawl-ctl remember-fact --kind <invariant|dead_end> --summary "<text>" [--root-cause "<text>"] [--evidence "<text>"] [--reopen-if "<text>"] [--paths <paths...>] [--root <dir>] [--json]',
+    '  sprawl-ctl forget-fact --id <fact-id> [--root <dir>] [--json]',
+    '  sprawl-ctl list-memory [--include-expired] [--root <dir>] [--json]',
     '',
     'Environment:',
     '  SPRAWL_RUN_ID     Run identifier (or --run-id <id>)',
@@ -265,6 +290,9 @@ type CtlCommandOutput =
   | { readonly kind: 'propose-solution'; readonly result: ProposeSolutionToolResult }
   | { readonly kind: 'inspect-branch'; readonly result: InspectBranchToolResult }
   | { readonly kind: 'cherry-pick-branch'; readonly result: CherryPickBranchToolResult }
+  | { readonly kind: 'remember-fact'; readonly result: RememberFactToolResult }
+  | { readonly kind: 'forget-fact'; readonly result: ForgetFactToolResult }
+  | { readonly kind: 'list-memory'; readonly result: ListMemoryToolResult }
 
 function parseCommaSeparatedPathsFlag(
   rawPaths: readonly string[] | undefined,
@@ -277,6 +305,56 @@ function parseCommaSeparatedPathsFlag(
     .map((entry) => entry.trim())
     .filter((entry) => entry.length > 0)
   return parsed.length > 0 ? parsed : undefined
+}
+
+function parseRememberFactFlags(flags: ParsedFlags): RememberFactToolInput {
+  const rawKind = flags.singles.get('kind')
+  const summary = flags.singles.get('summary')
+  if (!rawKind) {
+    throw new McpToolError('INVALID_INPUT', 'remember-fact requires --kind <invariant|dead_end>')
+  }
+  if (summary === undefined) {
+    throw new McpToolError('INVALID_INPUT', 'remember-fact requires --summary "<text>"')
+  }
+  const rootCause = flags.singles.get('root-cause')
+  const evidence = flags.singles.get('evidence')
+  const reopenIf = flags.singles.get('reopen-if')
+  const paths = parseCommaSeparatedPathsFlag(flags.lists.get('paths'))
+  const validated = rememberFactInputSchema.safeParse({
+    kind: rawKind,
+    summary,
+    ...(rootCause !== undefined ? { root_cause: rootCause } : {}),
+    ...(evidence !== undefined ? { evidence } : {}),
+    ...(reopenIf !== undefined ? { reopen_if: reopenIf } : {}),
+    ...(paths !== undefined ? { paths } : {}),
+  })
+  if (!validated.success) {
+    throw new McpToolError('INVALID_INPUT', formatZodIssues(validated.error.issues))
+  }
+  return validated.data
+}
+
+function parseForgetFactFlags(flags: ParsedFlags): ForgetFactToolInput {
+  const id = flags.singles.get('id')
+  if (!id) {
+    throw new McpToolError('INVALID_INPUT', 'forget-fact requires --id <fact-id>')
+  }
+  const validated = forgetFactInputSchema.safeParse({ id })
+  if (!validated.success) {
+    throw new McpToolError('INVALID_INPUT', formatZodIssues(validated.error.issues))
+  }
+  return validated.data
+}
+
+function parseListMemoryFlags(flags: ParsedFlags): ListMemoryToolInput {
+  const includeExpired = flags.booleans.get('include-expired')
+  const validated = listMemoryInputSchema.safeParse(
+    includeExpired !== undefined ? { include_expired: includeExpired } : {},
+  )
+  if (!validated.success) {
+    throw new McpToolError('INVALID_INPUT', formatZodIssues(validated.error.issues))
+  }
+  return validated.data
 }
 
 function parseJsonArg(raw: string, label: string): unknown {
@@ -400,6 +478,41 @@ function formatSuccessOutput(output: CtlCommandOutput, asJson: boolean): string 
       }
       return `${lines.join('\n')}\n`
     }
+    case 'remember-fact': {
+      const { result } = output
+      const title =
+        result.entry.kind === 'invariant' ? result.entry.summary : result.entry.hypothesis
+      const suffix = result.deduplicated ? ' (updated existing)' : ''
+      return `Remembered ${result.entry.kind} ${result.entry.id}${suffix}: ${title}\n`
+    }
+    case 'forget-fact': {
+      const { result } = output
+      const title =
+        result.removed.kind === 'invariant' ? result.removed.summary : result.removed.hypothesis
+      return `Forgot ${result.removed.kind} ${result.removed.id}: ${title}\n`
+    }
+    case 'list-memory': {
+      const { result } = output
+      if (!result.exists || result.entries.length === 0) {
+        return 'No project memory entries.\n'
+      }
+      const lines = result.entries.map((entry) => {
+        if (entry.kind === 'invariant') {
+          const pathPart =
+            entry.paths !== undefined && entry.paths.length > 0
+              ? ` [paths: ${entry.paths.join(', ')}]`
+              : ''
+          return `[${entry.id} · invariant] ${entry.summary}${pathPart}`
+        }
+        const statusPart = entry.status === 'expired' ? ' · expired' : ''
+        const pathPart =
+          entry.paths !== undefined && entry.paths.length > 0
+            ? ` [paths: ${entry.paths.join(', ')}]`
+            : ''
+        return `[${entry.id} · dead_end${statusPart}] ${entry.hypothesis} — Root cause: ${entry.rootCause}${pathPart}`
+      })
+      return `${lines.join('\n')}\n`
+    }
     default: {
       const exhaustiveCheck: never = output
       return `${JSON.stringify(exhaustiveCheck)}\n`
@@ -483,6 +596,9 @@ export async function runCtl(
     'propose-solution',
     'inspect-branch',
     'cherry-pick-branch',
+    'remember-fact',
+    'forget-fact',
+    'list-memory',
   ])
 
   if (!validCommands.has(command)) {
@@ -503,6 +619,89 @@ export async function runCtl(
       ),
       asJson,
     )
+  }
+
+  const hasRunContextSignals =
+    (flags.singles.get('run-id') ?? env['SPRAWL_RUN_ID'] ?? '').trim().length > 0 ||
+    (flags.singles.get('agent-id') ?? env['SPRAWL_AGENT_ID'] ?? '').trim().length > 0 ||
+    (flags.singles.get('db-path') ?? env['SPRAWL_DB_PATH'] ?? '').trim().length > 0
+  const explicitRoot = flags.singles.get('root')?.trim()
+  const isMemoryCommand =
+    command === 'list-memory' || command === 'remember-fact' || command === 'forget-fact'
+
+  if (!hasRunContextSignals && isMemoryCommand) {
+    try {
+      const cwd = options.cwd ?? process.cwd()
+      const targetRoot =
+        explicitRoot !== undefined && explicitRoot.length > 0
+          ? explicitRoot
+          : (findGitRoot(cwd) ?? cwd)
+
+      let output: CtlCommandOutput
+      if (command === 'remember-fact') {
+        const input = parseRememberFactFlags(flags)
+        let baseCommit: string | undefined
+        if (input.kind === 'dead_end' && findGitRoot(targetRoot) !== null) {
+          const headResult = await runGit(['rev-parse', '--verify', 'HEAD'], {
+            cwd: targetRoot,
+            allowFailure: true,
+          })
+          if (headResult.exitCode === 0) {
+            const trimmed = headResult.stdout.trim()
+            if (trimmed.length > 0) {
+              baseCommit = trimmed
+            }
+          }
+        }
+        const result = rememberProjectFact({
+          rootPath: targetRoot,
+          kind: input.kind,
+          summary: input.summary,
+          ...(input.root_cause !== undefined ? { rootCause: input.root_cause } : {}),
+          ...(input.evidence !== undefined ? { evidence: input.evidence } : {}),
+          ...(input.reopen_if !== undefined ? { reopenIf: input.reopen_if } : {}),
+          ...(input.paths !== undefined ? { paths: input.paths } : {}),
+          ...(baseCommit !== undefined ? { baseCommit } : {}),
+          runId: 'manual',
+        })
+        output = { kind: 'remember-fact', result }
+      } else if (command === 'forget-fact') {
+        const input = parseForgetFactFlags(flags)
+        const result = forgetProjectFact({
+          rootPath: targetRoot,
+          id: input.id,
+        })
+        output = { kind: 'forget-fact', result }
+      } else {
+        const input = parseListMemoryFlags(flags)
+        const includeExpired = input.include_expired === true
+        const loaded = loadProjectMemory(targetRoot)
+        const entries = includeExpired
+          ? loaded.entries
+          : loaded.entries.filter((entry) => entry.kind !== 'dead_end' || entry.status === 'active')
+        output = {
+          kind: 'list-memory',
+          result: {
+            rootPath: loaded.rootPath,
+            paths: loaded.paths,
+            exists: loaded.exists,
+            entries,
+            totalEntries: loaded.entries.length,
+            activeCount: loaded.activeInvariants.length + loaded.activeDeadEnds.length,
+            expiredCount: loaded.expiredDeadEnds.length,
+            newlyExpiredIds: loaded.newlyExpiredIds,
+          },
+        }
+      }
+
+      return {
+        exitCode: 0,
+        stdout: formatSuccessOutput(output, asJson),
+        stderr: '',
+      }
+    } catch (error) {
+      return formatErrorResult(normalizeStoreError(error), asJson)
+    }
   }
 
   let resolved: { readonly context: ToolExecutionContext; readonly dbPath: string }
@@ -746,6 +945,24 @@ export async function runCtl(
           ...(overwrite !== undefined ? { overwrite } : {}),
         })
         output = { kind: 'cherry-pick-branch', result }
+        break
+      }
+
+      case 'remember-fact': {
+        const result = service.rememberFact(resolved.context, parseRememberFactFlags(flags))
+        output = { kind: 'remember-fact', result }
+        break
+      }
+
+      case 'forget-fact': {
+        const result = service.forgetFact(resolved.context, parseForgetFactFlags(flags))
+        output = { kind: 'forget-fact', result }
+        break
+      }
+
+      case 'list-memory': {
+        const result = service.listMemory(resolved.context, parseListMemoryFlags(flags))
+        output = { kind: 'list-memory', result }
         break
       }
 

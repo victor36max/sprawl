@@ -8,6 +8,7 @@ import {
   formatFindingsCompactionHint,
   selectFindingsForPromptContext,
 } from '@/store/findings-checkpoint'
+import { formatProjectMemoryPromptSection, type LoadedProjectMemory } from '@/store/memory'
 import {
   isLeadCoordinatorAgent,
   LEAD_COORDINATOR_AGENT_ID,
@@ -217,6 +218,7 @@ export function buildWorkerSystemPrompt(params: {
       '- `complete_branch({ child_agent_id, summary?, artifacts?, publish?, verdict?, repro_command?, evidence? })` — Cleanly mark a finished child track `completed` (distinct from dead-end `prune_branch`), automatically posting a compact Branch Fold outcome card (summary + optional structured falsification `verdict`/`repro_command`/`evidence` + artifacts + workspace diffstat/file list) to the parent scoped channel (and `#findings` when `publish: true`) and folding earlier raw `#cohort-*` chatter while preserving findings and workspace for synthesis.',
       "- `inspect_branch({ agent_id, paths?, stat_only?, max_bytes? })` — Inspect a descendant branch's real diffstat and bounded unified patch (`worktree`), created/modified files + text previews (`sandbox`), or declared artifacts + `$SPRAWL_AGENT_SHARED_DIR` (`shared`) before synthesizing.",
       '- `cherry_pick_branch({ source_agent_id, paths?, dry_run?, overwrite? })` — Safely compose complementary patches or files from a descendant branch into your workspace (atomic `git apply --check` in `worktree`, atomic overwrite-conflict check in `sandbox`, or `$SPRAWL_AGENT_SHARED_DIR` copy / in-place report in `shared`).',
+      '- `remember_fact({ kind, summary, root_cause?, evidence?, reopen_if?, paths? })` & `forget_fact({ id })` — Optional cross-run project memory (gated to Lead `a0`, persisted to `.sprawl/memory.json` + `.sprawl/memory.md`). Only save durable, verified invariants (`kind: "invariant"`) or refuted dead ends (`kind: "dead_end"` with `paths` so stale Dead Ends expire automatically when those files change); leave memory untouched if nothing durable needs to outlive this Run.',
       '- `propose_solution({ summary, artifacts? })` — Immediately finalize, promote, and deliver your verified Markdown answer directly to `[5] Result`.',
     ].join('\n')
   }
@@ -340,9 +342,14 @@ export function buildWorkerInitialPrompt(params: {
   readonly parent: AgentRecord | null
   readonly findings: readonly MessageRecord[]
   readonly deadEnds: readonly MessageRecord[]
+  readonly projectMemory?: Pick<LoadedProjectMemory, 'activeInvariants' | 'activeDeadEnds'> | null
   readonly resumed: boolean
 }): string {
-  const { run, agent, parent, findings, deadEnds, resumed } = params
+  const { run, agent, parent, findings, deadEnds, projectMemory, resumed } = params
+  const projectMemorySection =
+    projectMemory !== undefined && projectMemory !== null
+      ? formatProjectMemoryPromptSection(projectMemory)
+      : null
 
   if (isLeadCoordinatorAgent(agent)) {
     const canSpawnChildren = run.maxDepth >= 1 && run.maxAgents >= 2
@@ -353,6 +360,10 @@ export function buildWorkerInitialPrompt(params: {
       '',
       run.prompt.trim(),
     ]
+
+    if (projectMemorySection !== null) {
+      leadLines.push('', projectMemorySection)
+    }
 
     appendRecentBoardHighlights(leadLines, findings, deadEnds)
 
@@ -435,6 +446,10 @@ export function buildWorkerInitialPrompt(params: {
       '- Focus on integrating verified `#findings`, complementary diffs, and artifacts cleanly into a cohesive, conflict-free deliverable.',
       '- Reconcile discrepancies across branches explicitly using concrete file/line, diff, or test evidence rather than glossing over conflicts, verify the integrated result in your workspace, post the synthesis to `#findings`, and call `complete_branch({ summary })`.',
     )
+  }
+
+  if (projectMemorySection !== null) {
+    lines.push('', projectMemorySection)
   }
 
   appendRecentBoardHighlights(lines, findings, deadEnds)

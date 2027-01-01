@@ -5,6 +5,13 @@ import {
   type StructuredFalsificationMetadata,
 } from '@/store/falsifier'
 import {
+  PROJECT_MEMORY_ENTRY_KINDS,
+  type ForgetProjectFactResult,
+  type ProjectMemoryEntry,
+  type ProjectMemoryPaths,
+  type RememberProjectFactResult,
+} from '@/store/memory'
+import {
   AGENT_SPECIALIZATIONS,
   type AgentRecord,
   type AgentSpecialization,
@@ -42,6 +49,8 @@ export const MCP_TOOL_NAMES = [
   'propose_solution',
   'inspect_branch',
   'cherry_pick_branch',
+  'remember_fact',
+  'forget_fact',
 ] as const
 
 export type McpToolName = (typeof MCP_TOOL_NAMES)[number]
@@ -193,6 +202,50 @@ export const cherryPickBranchInputSchema = z.object({
 })
 
 export type CherryPickBranchToolInput = z.infer<typeof cherryPickBranchInputSchema>
+
+export const PROJECT_MEMORY_KIND_SCHEMA = z.enum(PROJECT_MEMORY_ENTRY_KINDS)
+
+export const rememberFactInputSchema = z
+  .object({
+    kind: PROJECT_MEMORY_KIND_SCHEMA,
+    summary: z.string().trim().min(1, 'summary must be non-empty'),
+    root_cause: z.string().trim().min(1, 'root_cause must be non-empty').optional(),
+    evidence: z.string().trim().min(1, 'evidence must be non-empty').optional(),
+    reopen_if: z.string().trim().min(1, 'reopen_if must be non-empty').optional(),
+    paths: z.array(z.string().trim().min(1, 'paths entries must be non-empty')).optional(),
+  })
+  .superRefine((input, ctx) => {
+    if (input.kind === 'invariant') {
+      if (input.root_cause !== undefined) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['root_cause'],
+          message: 'root_cause is only supported when kind is "dead_end"',
+        })
+      }
+      if (input.reopen_if !== undefined) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['reopen_if'],
+          message: 'reopen_if is only supported when kind is "dead_end"',
+        })
+      }
+    }
+  })
+
+export type RememberFactToolInput = z.infer<typeof rememberFactInputSchema>
+
+export const forgetFactInputSchema = z.object({
+  id: z.string().trim().min(1, 'id must be non-empty'),
+})
+
+export type ForgetFactToolInput = z.infer<typeof forgetFactInputSchema>
+
+export const listMemoryInputSchema = z.object({
+  include_expired: z.boolean().optional(),
+})
+
+export type ListMemoryToolInput = z.infer<typeof listMemoryInputSchema>
 
 export type McpToolErrorCode =
   | 'INVALID_INPUT'
@@ -392,6 +445,21 @@ export interface CherryPickBranchToolResult {
   readonly sharedInPlace: boolean
   readonly message: string
   readonly errorOutput?: string
+}
+
+export type RememberFactToolResult = RememberProjectFactResult
+
+export type ForgetFactToolResult = ForgetProjectFactResult
+
+export interface ListMemoryToolResult {
+  readonly rootPath: string
+  readonly paths: ProjectMemoryPaths
+  readonly exists: boolean
+  readonly entries: readonly ProjectMemoryEntry[]
+  readonly totalEntries: number
+  readonly activeCount: number
+  readonly expiredCount: number
+  readonly newlyExpiredIds: readonly string[]
 }
 
 export interface BranchCherryPickedEvent {

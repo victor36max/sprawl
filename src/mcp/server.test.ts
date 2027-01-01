@@ -183,16 +183,18 @@ describe('LocalMcpServer end-to-end over Streamable HTTP and stdio', () => {
     const a2Conn = await connectHttpClient(server.getAgentEndpointUrl(a2.id, run.id))
     cleanups.push(() => a2Conn.close())
 
-    // 1. Verify all 8 tools are listed
+    // 1. Verify all 10 tools are listed
     const listed = await a1Conn.client.listTools()
     expect(listed.tools.map((tool) => tool.name).toSorted()).toEqual([
       'cherry_pick_branch',
       'complete_branch',
+      'forget_fact',
       'inspect_branch',
       'post_message',
       'propose_solution',
       'prune_branch',
       'read_messages',
+      'remember_fact',
       'spawn_children',
     ])
 
@@ -393,7 +395,7 @@ describe('LocalMcpServer end-to-end over Streamable HTTP and stdio', () => {
     )
     cleanups.push(() => queryConn.close())
     const tools = await queryConn.client.listTools()
-    expect(tools.tools).toHaveLength(8)
+    expect(tools.tools).toHaveLength(10)
   })
 
   it('supports per-agent stdio MCP transport via connectStdioMcpServer', async () => {
@@ -872,5 +874,105 @@ describe('LocalMcpServer end-to-end over Streamable HTTP and stdio', () => {
     const err = errorPayloadSchema.parse(deniedRes.data).error
     expect(err.code).toBe('ROLE_PERMISSION_DENIED')
     expect(err.message).toContain('falsifier')
+  })
+
+  it('exposes remember_fact and forget_fact over real Streamable HTTP MCP transport with a0 gating', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'sprawl-mcp-http-memory-'))
+    tempDirs.push(dir)
+    writeFileSync(join(dir, 'index.ts'), 'export const v = 1\n', 'utf8')
+
+    const store = SprawlStore.open(join(dir, 'state.db'))
+    cleanups.push(() => store.close())
+
+    const { run, channels } = store.createRun({
+      id: 'run-http-memory',
+      prompt: 'HTTP MCP memory test',
+      mode: 'non-repo',
+      workspaceMode: 'sandbox',
+      rootPath: dir,
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 6,
+      maxConcurrent: 4,
+      config: {},
+    })
+
+    const a0 = store.createAgent({
+      id: 'a0',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Lead',
+      angle: 'Lead angle',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'running',
+      workspacePath: join(dir, 'sb-a0'),
+      scopedChannelId: channels.rootScoped.id,
+    })
+    const a1 = store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      parentId: a0.id,
+      depth: 1,
+      hypothesis: 'Child',
+      angle: 'Child angle',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'running',
+      workspacePath: join(dir, 'sb-a1'),
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    const service = new SprawlToolService({ store })
+    const server = await startLocalMcpServer({ service, defaultRunId: run.id })
+    cleanups.push(() => server.close())
+
+    const connA0 = await connectHttpClient(server.getAgentEndpointUrl(a0.id))
+    cleanups.push(() => connA0.close())
+    const connA1 = await connectHttpClient(server.getAgentEndpointUrl(a1.id))
+    cleanups.push(() => connA1.close())
+
+    // Child a1 is denied
+    const childDenied = parseCallToolResult(
+      await connA1.client.callTool({
+        name: 'remember_fact',
+        arguments: {
+          kind: 'invariant',
+          summary: 'Child must not persist project memory',
+        },
+      }),
+    )
+    expect(childDenied.isError).toBe(true)
+    expect(errorPayloadSchema.parse(childDenied.data).error.code).toBe('ROLE_PERMISSION_DENIED')
+
+    // Lead a0 persists a dead_end with paths
+    const remembered = parseCallToolResult(
+      await connA0.client.callTool({
+        name: 'remember_fact',
+        arguments: {
+          kind: 'dead_end',
+          summary: 'Inline index.ts sync loader',
+          root_cause: 'Blocks event loop under heavy fixtures',
+          reopen_if: 'index.ts switches to async streaming',
+          paths: ['index.ts'],
+        },
+      }),
+    )
+    expect(remembered.isError).toBe(false)
+    const savedId = z.object({ entry: z.object({ id: z.string() }) }).parse(remembered.data)
+      .entry.id
+    expect(readFileSync(join(dir, '.sprawl', 'memory.md'), 'utf8')).toContain(
+      'Inline index.ts sync loader',
+    )
+
+    // Lead a0 forgets it
+    const forgotten = parseCallToolResult(
+      await connA0.client.callTool({
+        name: 'forget_fact',
+        arguments: { id: savedId },
+      }),
+    )
+    expect(forgotten.isError).toBe(false)
+    expect(forgotten.data['totalEntries']).toBe(0)
   })
 })

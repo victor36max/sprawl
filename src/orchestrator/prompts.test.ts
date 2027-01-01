@@ -869,4 +869,101 @@ describe('orchestrator/prompts', () => {
     expect(synthPrompt).toContain('Delta finding 15')
     expect(synthPrompt).toContain('Delta finding 24')
   })
+
+  it('documents remember_fact/forget_fact for a0 and injects bounded Project Memory into a0 and worker initial prompts only when active entries exist', () => {
+    const a0: AgentRecord = {
+      ...SAMPLE_AGENT,
+      id: LEAD_COORDINATOR_AGENT_ID,
+      parentId: null,
+      depth: 0,
+      hypothesis: LEAD_COORDINATOR_HYPOTHESIS,
+      angle: LEAD_COORDINATOR_ANGLE,
+    }
+    const a1: AgentRecord = {
+      ...SAMPLE_AGENT,
+      id: 'a1',
+      parentId: a0.id,
+      depth: 1,
+    }
+
+    const a0System = buildWorkerSystemPrompt({
+      run: SAMPLE_RUN,
+      agent: a0,
+      parent: null,
+      sharedDir: '/tmp/repo/.sprawl/runs/run-1/shared',
+    })
+    expect(a0System).toContain('remember_fact')
+    expect(a0System).toContain('forget_fact')
+    expect(a0System).toContain('.sprawl/memory.md')
+
+    // No Project Memory section when null or empty
+    const leadWithoutMemory = buildWorkerInitialPrompt({
+      run: SAMPLE_RUN,
+      agent: a0,
+      parent: null,
+      findings: [],
+      deadEnds: [],
+      projectMemory: { activeInvariants: [], activeDeadEnds: [] },
+      resumed: false,
+    })
+    expect(leadWithoutMemory).not.toContain('## Project Memory')
+
+    const activeMemory = {
+      activeInvariants: [
+        {
+          kind: 'invariant' as const,
+          id: 'inv-11111111',
+          summary: 'All SQLite connections must use node:sqlite with WAL enabled',
+          evidence: 'src/store/database.ts',
+          paths: ['src/store/database.ts'],
+          runId: 'run-prev',
+          createdAt: '2027-01-01T00:00:00.000Z',
+          updatedAt: '2027-01-01T00:00:00.000Z',
+        },
+      ],
+      activeDeadEnds: [
+        {
+          kind: 'dead_end' as const,
+          id: 'de-22222222',
+          hypothesis: 'Cache primitive strings inside WeakMap',
+          rootCause: 'WeakMap requires object keys',
+          reopenIf: 'Keys change to wrapper objects',
+          paths: ['src/cache.ts'],
+          status: 'active' as const,
+          runId: 'run-prev',
+          createdAt: '2027-01-01T00:00:00.000Z',
+          updatedAt: '2027-01-01T00:00:00.000Z',
+        },
+      ],
+    }
+
+    const leadWithMemory = buildWorkerInitialPrompt({
+      run: SAMPLE_RUN,
+      agent: a0,
+      parent: null,
+      findings: [],
+      deadEnds: [],
+      projectMemory: activeMemory,
+      resumed: false,
+    })
+    expect(leadWithMemory).toContain('## Project Memory (`.sprawl/memory.md`)')
+    expect(leadWithMemory).toContain('All SQLite connections must use node:sqlite with WAL enabled')
+    expect(leadWithMemory).toContain('Cache primitive strings inside WeakMap')
+    expect(leadWithMemory).toContain('WeakMap requires object keys')
+
+    const workerWithMemory = buildWorkerInitialPrompt({
+      run: SAMPLE_RUN,
+      agent: a1,
+      parent: a0,
+      findings: [],
+      deadEnds: [],
+      projectMemory: activeMemory,
+      resumed: false,
+    })
+    expect(workerWithMemory).toContain('## Project Memory (`.sprawl/memory.md`)')
+    expect(workerWithMemory).toContain(
+      'All SQLite connections must use node:sqlite with WAL enabled',
+    )
+    expect(workerWithMemory).toContain('Cache primitive strings inside WeakMap')
+  })
 })

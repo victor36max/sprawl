@@ -19,10 +19,12 @@ import type { SwarmWatchdog, WatchdogStallDecision } from '@/orchestrator/watchd
 import {
   DEFAULT_CHANNEL_NAMES,
   LEAD_COORDINATOR_AGENT_ID,
+  loadProjectMemory,
   TERMINAL_AGENT_STATUSES,
   nowIso,
   type AgentRecord,
   type Clock,
+  type LoadedProjectMemory,
   type RunRecord,
   type SprawlStore,
 } from '@/store/index'
@@ -119,12 +121,24 @@ export function prepareFreshAgentStartOptions(
     }
     initialPrompt = digest.message
   } else {
+    let projectMemory: LoadedProjectMemory | null = null
+    try {
+      const loaded = loadProjectMemory(run.rootPath)
+      if (loaded.exists) {
+        projectMemory = loaded
+      }
+    } catch {
+      // Do not fail agent startup if a user hand-edited .sprawl/memory.json into an invalid state.
+      projectMemory = null
+    }
+
     initialPrompt = buildWorkerInitialPrompt({
       run,
       agent,
       parent,
       findings,
       deadEnds,
+      projectMemory,
       resumed: params.resumed,
     })
     // If pending direct prompts arrived before initial launch (e.g. human steering on resume), append them.
