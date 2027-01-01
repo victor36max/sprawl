@@ -80,7 +80,7 @@ export function createAgentMcpServer(
     'post_message',
     {
       description:
-        'Post a message to a sprawl message board channel ("scoped", "children", "findings", "dead-ends", or "global"). Optionally address peers via `to` (agent IDs, "parent", "lead", "all") or inline `@agentId` / `@all` in `body`. On `#findings`, only the sender\'s parent, `a0`, and explicitly targeted/mentioned agents wake unless `@all` / `to: ["all"]` is used. When targeting `"dead-ends"`, optionally include structured `root_cause`, `evidence`, and `reopen_if` fields.',
+        'Post a message to a sprawl message board channel ("scoped", "children", "findings", "dead-ends", or "global"). Optionally address peers via `to` (agent IDs, "parent", "lead", "all") or inline `@agentId` / `@all` in `body`. On `#findings`, only the sender\'s parent, `a0`, and explicitly targeted/mentioned agents wake unless `@all` / `to: ["all"]` is used. Root lead `a0` may optionally post a `#findings` compaction checkpoint with `metadata: { kind: "findings_checkpoint", supersedesUpToMessageId, nonWake: true }`. When targeting `"dead-ends"`, optionally include structured `root_cause`, `evidence`, and `reopen_if` fields.',
       inputSchema: postMessageInputSchema.shape,
     },
     async (args) =>
@@ -148,7 +148,7 @@ export function createAgentMcpServer(
     'complete_branch',
     {
       description:
-        'Cleanly mark a finished specialist branch (and any non-terminal descendants) completed — distinct from prune_branch dead-ends. A depth >= 1 child may omit child_agent_id to mark itself complete after posting verified #findings; a parent may pass child_agent_id to mark a finished descendant track complete. Stops idle processes to free concurrency slots while preserving findings and workspaces intact.',
+        "Cleanly mark a finished specialist branch (and any non-terminal descendants) completed — distinct from prune_branch dead-ends. Automatically posts a compact Branch Fold outcome card (summary + optional `artifacts` + workspace diffstat in `worktree` or changed-file list in `sandbox`) to the parent's scoped channel (and `#findings` when `publish: true`, obeying targeted wakeup rules) and marks earlier raw `#cohort-*` chatter as folded so parent wake digests stay concise. A depth >= 1 child may omit child_agent_id to self-complete; a parent may pass child_agent_id to retire a finished descendant track.",
       inputSchema: completeBranchInputSchema.shape,
     },
     async (args) =>
@@ -156,6 +156,8 @@ export function createAgentMcpServer(
         service.completeBranch(context, {
           ...(args.child_agent_id !== undefined ? { child_agent_id: args.child_agent_id } : {}),
           ...(args.summary !== undefined ? { summary: args.summary } : {}),
+          ...(args.artifacts !== undefined ? { artifacts: args.artifacts } : {}),
+          ...(args.publish !== undefined ? { publish: args.publish } : {}),
         }),
       ),
   )

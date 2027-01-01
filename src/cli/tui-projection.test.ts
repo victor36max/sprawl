@@ -1565,4 +1565,117 @@ describe('cli/tui-projection', () => {
       roStore.close()
     }
   })
+
+  it('projects findings_checkpoint with CHECKPOINT badge and branch_fold with BRANCH FOLD badge while preserving full immutable #findings history', () => {
+    const root = makeTempDir('sprawl-proj-checkpoint-')
+    const runDir = resolveRunDirectory('run-proj-cp', { cwd: root, homeDir: root })
+    const store = SprawlStore.openForRunDir(runDir, {
+      clock: () => new Date('2027-01-01T12:00:00.000Z'),
+    })
+
+    try {
+      const { run, channels } = store.createRun({
+        id: 'run-proj-cp',
+        prompt: 'Project checkpoints and branch folds',
+        mode: 'non-repo',
+        workspaceMode: 'sandbox',
+        rootPath: root,
+        branchFactor: 2,
+        maxDepth: 2,
+        maxAgents: 6,
+        maxConcurrent: 2,
+      })
+
+      const a0 = store.createAgent({
+        id: 'a0',
+        runId: run.id,
+        depth: 0,
+        hypothesis: 'Lead',
+        angle: 'Coord',
+        profileName: 'agy',
+        harness: 'agy',
+        status: 'running',
+        workspacePath: root,
+        scopedChannelId: channels.rootScoped.id,
+      })
+      const a1 = store.createAgent({
+        id: 'a1',
+        runId: run.id,
+        parentId: a0.id,
+        depth: 1,
+        hypothesis: 'Worker',
+        angle: 'Explore',
+        profileName: 'pi',
+        harness: 'pi',
+        status: 'completed',
+        workspacePath: root,
+        scopedChannelId: channels.rootScoped.id,
+      })
+
+      store.postChannelMessage({
+        runId: run.id,
+        channelId: channels.rootScoped.id,
+        senderAgentId: a1.id,
+        senderLabel: 'a1 (pi)',
+        body: '[Branch Fold] a1 (completed)\nSummary: Done',
+        metadata: { kind: 'branch_fold', targetAgentId: a1.id },
+      })
+
+      const f1 = store.postChannelMessage({
+        runId: run.id,
+        channelId: channels.findings.id,
+        senderAgentId: a1.id,
+        senderLabel: 'a1 (pi)',
+        body: 'Foundational finding #1',
+      })
+      store.postChannelMessage({
+        runId: run.id,
+        channelId: channels.findings.id,
+        senderAgentId: a0.id,
+        senderLabel: 'a0 (agy)',
+        body: 'Checkpoint summarizing #1',
+        metadata: {
+          kind: 'findings_checkpoint',
+          supersedesUpToMessageId: f1.id,
+          nonWake: true,
+        },
+      })
+      store.postChannelMessage({
+        runId: run.id,
+        channelId: channels.findings.id,
+        senderAgentId: a1.id,
+        senderLabel: 'a1 (pi)',
+        body: 'Delta finding #2',
+      })
+
+      const projected = projectStoreChannels({
+        store,
+        runId: run.id,
+        channels: store.getChannelsByRun(run.id),
+        workerById: new Map([
+          [a0.id, a0],
+          [a1.id, a1],
+        ]),
+        leadingAgentId: null,
+        nowMs: Date.parse('2027-01-01T12:02:00.000Z'),
+      })
+
+      expect(projected.channelMessages.find((m) => m.body.includes('[Branch Fold]'))?.badge).toBe(
+        'BRANCH FOLD',
+      )
+      expect(projected.findings).toHaveLength(3)
+      expect(projected.findings.map((f) => f.badge)).toEqual([
+        'FINDING #f1',
+        'CHECKPOINT',
+        'FINDING #f2',
+      ])
+      expect(projected.findings[1]).toMatchObject({
+        isCheckpoint: true,
+        supersedesUpToMessageId: f1.id,
+        statusTag: `through #${String(f1.id)} · 2m ago`,
+      })
+    } finally {
+      store.close()
+    }
+  })
 })

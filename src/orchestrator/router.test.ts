@@ -848,4 +848,81 @@ describe('MessageRouter', () => {
     expect(countWakeEligibleUnreadMessages(store, a21.id)).toBe(0)
     expect(router.hasPendingWork(a21.id)).toBe(false)
   })
+
+  it('excludes folded chatter from wake digests and appends subtle compaction hint for a0 when #findings crosses threshold', () => {
+    const store = createTestStore()
+    const { run, channels } = store.createRun({
+      id: 'run-router-fold-and-hint',
+      prompt: 'Folded digest filtering & compaction hint',
+      mode: 'non-repo',
+      rootPath: '/tmp/test',
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 8,
+      maxConcurrent: 4,
+    })
+
+    const a0 = store.createAgent({
+      id: 'a0',
+      runId: run.id,
+      parentId: null,
+      depth: 0,
+      hypothesis: 'Lead',
+      angle: 'Lead',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'sleeping',
+      workspacePath: '/tmp/a0',
+      scopedChannelId: channels.rootScoped.id,
+    })
+    store.setChannelOwner(channels.rootScoped.id, a0.id)
+
+    const a1 = store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      parentId: a0.id,
+      depth: 1,
+      hypothesis: 'Worker 1',
+      angle: 'W1',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'running',
+      workspacePath: '/tmp/a1',
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    // Folded raw chatter should not trigger wakeups or appear in a0's wake digest
+    const rawMsg = store.postChannelMessage({
+      runId: run.id,
+      channelId: channels.rootScoped.id,
+      senderAgentId: a1.id,
+      senderLabel: 'a1 (pi)',
+      body: 'Noisy raw intermediate log line',
+      metadata: { foldedChildId: 'a1' },
+    })
+    expect(countWakeEligibleUnreadMessages(store, a0.id)).toBe(0)
+    expect(rawMsg.metadata?.['foldedChildId']).toBe('a1')
+
+    // Post 13 findings to cross the compaction entry threshold (> 12)
+    let lastFindingId = 0
+    for (let i = 1; i <= 13; i += 1) {
+      const posted = store.postChannelMessage({
+        runId: run.id,
+        channelId: channels.findings.id,
+        senderAgentId: a1.id,
+        senderLabel: 'a1 (pi)',
+        body: `Verified finding #${String(i)}`,
+      })
+      lastFindingId = posted.id
+    }
+
+    const router = new MessageRouter({ store, runId: run.id, onWakeAgent: () => {} })
+    const digest = router.drainWakeDigest(a0.id)
+    expect(digest.action).toBe('send_turn')
+    if (digest.action === 'send_turn') {
+      expect(digest.message).not.toContain('Noisy raw intermediate log line')
+      expect(digest.message).toContain('Compaction hint:')
+      expect(digest.message).toContain(`supersedesUpToMessageId: ${String(lastFindingId)}`)
+    }
+  })
 })

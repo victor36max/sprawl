@@ -754,4 +754,114 @@ describe('orchestrator/prompts', () => {
     expect(falsifierDeliverable).toContain('[Falsification Verdict: FALSIFIED]')
     expect(falsifierDeliverable).toContain('Falsifier child branch `a2`')
   })
+
+  it('injects [latest findings_checkpoint + delta] into worker/lead/follow-up/synthesizer prompts and falls back to last-8 when no checkpoint exists', () => {
+    const run = SAMPLE_RUN
+    const a0: AgentRecord = { ...SAMPLE_AGENT, id: 'a0', parentId: null, depth: 0 }
+    const a2: AgentRecord = { ...SAMPLE_AGENT, id: 'a2', parentId: 'a0', depth: 1 }
+
+    const makeFinding = (
+      id: number,
+      body: string,
+      metadata: Readonly<Record<string, unknown>> | null = null,
+      senderLabel = 'a1 (pi)',
+    ): MessageRecord => ({
+      id,
+      runId: run.id,
+      channelId: 'ch-findings',
+      senderAgentId: senderLabel.startsWith('a0') ? 'a0' : 'a1',
+      senderLabel,
+      body,
+      metadata,
+      createdAt: '2027-01-01T00:00:00.000Z',
+    })
+
+    // 1. Without a checkpoint, falls back to last-8 rows (dropping #1..#5 of 13 entries)
+    const thirteenFindings = Array.from({ length: 13 }, (_, idx) =>
+      makeFinding(idx + 1, `Finding entry ${String(idx + 1)}`),
+    )
+    const fallbackWorkerPrompt = buildWorkerInitialPrompt({
+      run,
+      agent: a2,
+      parent: a0,
+      findings: thirteenFindings,
+      deadEnds: [],
+      resumed: false,
+    })
+    expect(fallbackWorkerPrompt).toContain('## Recent `#findings`')
+    expect(fallbackWorkerPrompt).not.toContain('Finding entry 1\n')
+    expect(fallbackWorkerPrompt).toContain('Finding entry 6')
+    expect(fallbackWorkerPrompt).toContain('Finding entry 13')
+    // Non-lead workers never receive the lead compaction hint
+    expect(fallbackWorkerPrompt).not.toContain('findings_checkpoint')
+
+    // Lead a0 receives subtle compaction hint when > 12 uncompacted entries exist
+    const leadResumedPrompt = buildWorkerInitialPrompt({
+      run,
+      agent: a0,
+      parent: null,
+      findings: thirteenFindings,
+      deadEnds: [],
+      resumed: true,
+    })
+    expect(leadResumedPrompt).toContain('Compaction hint:')
+    expect(leadResumedPrompt).toContain('supersedesUpToMessageId: 13')
+
+    // 2. Once a0 posts a findings_checkpoint covering up to #13 plus 10 subsequent delta findings,
+    // newly spawned workers receive the checkpoint AND all 10 delta findings (not truncated to 8!)
+    const withCheckpoint: MessageRecord[] = [
+      ...thirteenFindings,
+      makeFinding(
+        14,
+        'FOUNDATIONAL BREAKTHROUGH FROM #1: lock inversion in queue dispatch.',
+        { kind: 'findings_checkpoint', supersedesUpToMessageId: 13, nonWake: true },
+        'a0 (agy)',
+      ),
+      ...Array.from({ length: 10 }, (_, idx) =>
+        makeFinding(15 + idx, `Delta finding ${String(15 + idx)}`),
+      ),
+    ]
+
+    const checkpointWorkerPrompt = buildWorkerInitialPrompt({
+      run,
+      agent: a2,
+      parent: a0,
+      findings: withCheckpoint,
+      deadEnds: [],
+      resumed: false,
+    })
+    expect(checkpointWorkerPrompt).toContain('## `#findings` Checkpoint (through #13)')
+    expect(checkpointWorkerPrompt).toContain('FOUNDATIONAL BREAKTHROUGH FROM #1')
+    expect(checkpointWorkerPrompt).toContain('## New `#findings` Since Checkpoint')
+    expect(checkpointWorkerPrompt).toContain('Delta finding 15')
+    expect(checkpointWorkerPrompt).toContain('Delta finding 24')
+    expect(checkpointWorkerPrompt).not.toContain('Finding entry 1\n')
+    expect(checkpointWorkerPrompt).not.toContain('Finding entry 13')
+
+    // Follow-up prompt and synthesizer prompt also honor [checkpoint + delta]
+    const followUpPrompt = formatFollowUpTurnPrompt({
+      run,
+      message: 'Refine fix',
+      maxBranch: 3,
+      remainingBudget: 5,
+      findings: withCheckpoint,
+      deadEnds: [],
+      isFreshSynthesisLead: false,
+    })
+    expect(followUpPrompt).toContain('FOUNDATIONAL BREAKTHROUGH FROM #1')
+    expect(followUpPrompt).toContain('Delta finding 15')
+    // Only 10 uncompacted delta entries (< 12), so no compaction hint nag
+    expect(followUpPrompt).not.toContain('Compaction hint:')
+
+    const synthPrompt = buildSynthesizerPrompt({
+      run,
+      parent: a0,
+      existingChildren: [],
+      findings: withCheckpoint,
+      deadEnds: [],
+    })
+    expect(synthPrompt).toContain('FOUNDATIONAL BREAKTHROUGH FROM #1')
+    expect(synthPrompt).toContain('Delta finding 15')
+    expect(synthPrompt).toContain('Delta finding 24')
+  })
 })

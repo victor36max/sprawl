@@ -105,6 +105,8 @@ export interface ChannelMessageView {
   readonly statusTag?: string
   readonly highlighted?: boolean
   readonly isConflict?: boolean
+  readonly isCheckpoint?: boolean
+  readonly supersedesUpToMessageId?: number
   readonly title?: string
   readonly body: string
   readonly createdAt: string

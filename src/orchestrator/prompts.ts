@@ -4,6 +4,11 @@ import type { SpawnChildSpec } from '@/mcp/types'
 import { formatDeadEndAntiPheromoneRule, type PriorDeadEnd } from '@/store/dead-ends'
 import type { FalsificationVerdict } from '@/store/falsifier'
 import {
+  evaluateFindingsCompactionNeed,
+  formatFindingsCompactionHint,
+  selectFindingsForPromptContext,
+} from '@/store/findings-checkpoint'
+import {
   isLeadCoordinatorAgent,
   LEAD_COORDINATOR_AGENT_ID,
   type AgentRecord,
@@ -205,11 +210,11 @@ export function buildWorkerSystemPrompt(params: {
       modeGuidance,
       '',
       '## Coordination Tools (MCP & `sprawl-ctl` CLI fallback)',
-      '- `post_message({ channel, body, to? })` — Post your framing to `"scoped"` (`#root`), steer children via `"children"` (also `#root`), share verified breakthroughs on `"findings"`, or record disproved approaches on `"dead-ends"` (optionally passing structured `root_cause`, `evidence`, and `reopen_if` fields). Pass optional `to: ["a1", "a2.1", "parent", "lead", "all"]` or inline `@agentId` / `@all` in `body` to wake specific peers (including across branches); on `#findings`, only the sender\'s parent, `a0`, and explicitly targeted/`@mentioned` agents wake unless `to: ["all"]` / `@all` is used.',
+      '- `post_message({ channel, body, to? })` — Post your framing to `"scoped"` (`#root`), steer children via `"children"` (also `#root`), share verified breakthroughs on `"findings"`, or record disproved approaches on `"dead-ends"` (optionally passing structured `root_cause`, `evidence`, and `reopen_if` fields). Pass optional `to: ["a1", "a2.1", "parent", "lead", "all"]` or inline `@agentId` / `@all` in `body` to wake specific peers (including across branches); on `#findings`, only the sender\'s parent, `a0`, and explicitly targeted/`@mentioned` agents wake unless `to: ["all"]` / `@all` is used. When `#findings` grows large, you may optionally post a non-waking compaction checkpoint (`metadata: { kind: "findings_checkpoint", supersedesUpToMessageId, nonWake: true }`) so newly spawned branches receive `[checkpoint + delta]` while SQLite retains full history.',
       '- `read_messages({ channel?, unread_only?, limit? })` — Pull unread peer/child messages across subscribed channels.',
       `- \`spawn_children({ children })\` — Spawn between 1 and ${String(run.branchFactor)} bespoke child tracks with genuinely distinct \`hypothesis\` and \`angle\` fields plus optional \`kind?: "explorer" | "falsifier" | "synthesizer"\` (default \`"explorer"\`) and \`max_turns?: number\` (remaining depth budget: ${String(remainingDepth)}). Spawns duplicating prior \`#dead-ends\` are rejected unless the child provides matching \`override_dead_end_id\` and \`override_reason\` explaining why \`reopen_if\` now holds.`,
       '- `prune_branch({ child_agent_id, reason, root_cause?, evidence?, reopen_if? })` — Prune any failing or redundant root branch and log structured root cause, concrete evidence, and reopen conditions to `#dead-ends`.',
-      '- `complete_branch({ child_agent_id, summary? })` — Cleanly mark a finished child track `completed` (distinct from dead-end `prune_branch`), freeing its slot while preserving its findings and workspace for synthesis.',
+      '- `complete_branch({ child_agent_id, summary?, artifacts?, publish? })` — Cleanly mark a finished child track `completed` (distinct from dead-end `prune_branch`), automatically posting a compact Branch Fold outcome card (summary + artifacts + workspace diffstat/file list) to the parent scoped channel (and `#findings` when `publish: true`) and folding earlier raw `#cohort-*` chatter while preserving findings and workspace for synthesis.',
       "- `inspect_branch({ agent_id, paths?, stat_only?, max_bytes? })` — Inspect a descendant branch's real diffstat and bounded unified patch (`worktree`), created/modified files + text previews (`sandbox`), or declared artifacts + `$SPRAWL_AGENT_SHARED_DIR` (`shared`) before synthesizing.",
       '- `cherry_pick_branch({ source_agent_id, paths?, dry_run?, overwrite? })` — Safely compose complementary patches or files from a descendant branch into your workspace (atomic `git apply --check` in `worktree`, atomic overwrite-conflict check in `sandbox`, or `$SPRAWL_AGENT_SHARED_DIR` copy / in-place report in `shared`).',
       '- `propose_solution({ summary, artifacts? })` — Immediately finalize, promote, and deliver your verified Markdown answer directly to `[5] Result`.',
@@ -266,7 +271,7 @@ export function buildWorkerSystemPrompt(params: {
     '- `read_messages({ channel?, unread_only?, limit? })` — Pull unread peer messages across subscribed channels.',
     spawnToolLine,
     '- `prune_branch({ child_agent_id, reason, root_cause?, evidence?, reopen_if? })` — As a parent coordinator, prune dead-end child subtrees and log structured root cause, concrete evidence, and reopen conditions to `#dead-ends`.',
-    `- \`complete_branch({ child_agent_id?, summary? })\` — Once you have posted your verified specialist findings to \`#findings\` and finished your assigned track, call \`complete_branch({ summary })\` (omitting \`child_agent_id\`) to cleanly mark your track \`completed\` and free your concurrency slot while preserving your findings and workspace for \`${LEAD_COORDINATOR_AGENT_ID}\` synthesis. You may also pass \`child_agent_id\` to mark a finished descendant track complete.`,
+    `- \`complete_branch({ child_agent_id?, summary?, artifacts?, publish? })\` — Once you have finished your assigned track, call \`complete_branch({ summary, artifacts?, publish? })\` (omitting \`child_agent_id\`) to cleanly mark your track \`completed\`, automatically post a compact Branch Fold card (summary + artifacts + workspace changes) to your parent's scoped channel (and \`#findings\` when \`publish: true\`), fold intermediate \`#cohort-*\` chatter, and free your concurrency slot while preserving your findings and workspace for \`${LEAD_COORDINATOR_AGENT_ID}\` synthesis. You may also pass \`child_agent_id\` to mark a finished descendant track complete.`,
     "- `inspect_branch({ agent_id, paths?, stat_only?, max_bytes? })` & `cherry_pick_branch({ source_agent_id, paths?, dry_run?, overwrite? })` — If you spawn sub-children, use these to inspect your descendants' real diffs/files and compose complementary edits into your own workspace before reporting back.",
     `- \`propose_solution({ summary, artifacts? })\` — **Reserved for root lead \`${LEAD_COORDINATOR_AGENT_ID}\`'s final answer.** Deliver your specialist results to \`"findings"\` (\`#findings\`) and call \`complete_branch\`. If you call \`propose_solution\` while \`${LEAD_COORDINATOR_AGENT_ID}\` is active, it is routed to \`#findings\` as a branch deliverable to wake \`${LEAD_COORDINATOR_AGENT_ID}\` rather than ending the run.`,
     '',
@@ -280,9 +285,25 @@ function appendRecentBoardHighlights(
   deadEnds: readonly MessageRecord[],
 ): void {
   if (findings.length > 0) {
-    lines.push('', '## Recent `#findings`')
-    for (const msg of findings.slice(-8)) {
-      lines.push(`- [${msg.senderLabel}] ${msg.body.trim()}`)
+    const selected = selectFindingsForPromptContext(findings, 8)
+    if (selected.checkpoint !== null) {
+      const upToLabel =
+        selected.supersedesUpToMessageId !== null && selected.supersedesUpToMessageId > 0
+          ? ` (through #${String(selected.supersedesUpToMessageId)})`
+          : ''
+      lines.push('', `## \`#findings\` Checkpoint${upToLabel}`)
+      lines.push(`[${selected.checkpoint.senderLabel}] ${selected.checkpoint.body.trim()}`)
+      if (selected.deltaFindings.length > 0) {
+        lines.push('', '## New `#findings` Since Checkpoint')
+        for (const msg of selected.deltaFindings) {
+          lines.push(`- [#${String(msg.id)} · ${msg.senderLabel}] ${msg.body.trim()}`)
+        }
+      }
+    } else {
+      lines.push('', '## Recent `#findings`')
+      for (const msg of selected.deltaFindings) {
+        lines.push(`- [${msg.senderLabel}] ${msg.body.trim()}`)
+      }
     }
   }
 
@@ -315,6 +336,11 @@ export function buildWorkerInitialPrompt(params: {
     ]
 
     appendRecentBoardHighlights(leadLines, findings, deadEnds)
+
+    const compactionHint = formatFindingsCompactionHint(evaluateFindingsCompactionNeed(findings))
+    if (compactionHint !== null) {
+      leadLines.push('', compactionHint)
+    }
 
     leadLines.push(
       '',
@@ -415,8 +441,9 @@ export function formatUnreadMessagesDigest(params: {
   readonly messages: readonly MessageRecord[]
   readonly channelsById: ReadonlyMap<string, ChannelRecord>
   readonly directPrompts?: readonly string[]
+  readonly findingsCompactionHint?: string
 }): string {
-  const { agent, messages, channelsById, directPrompts = [] } = params
+  const { agent, messages, channelsById, directPrompts = [], findingsCompactionHint } = params
   const sections: string[] = [`# Swarm Update for \`${agent.id}\``]
 
   if (directPrompts.length > 0) {
@@ -435,6 +462,10 @@ export function formatUnreadMessagesDigest(params: {
         `- **[${channelName}] ${message.senderLabel}** (#${String(message.id)}): ${message.body.trim()}`,
       )
     }
+  }
+
+  if (findingsCompactionHint !== undefined && findingsCompactionHint.trim().length > 0) {
+    sections.push('', findingsCompactionHint.trim())
   }
 
   sections.push(
@@ -627,6 +658,10 @@ export function formatFollowUpTurnPrompt(params: {
 
   if (isFreshSynthesisLead || findings.length > 0 || deadEnds.length > 0) {
     appendRecentBoardHighlights(lines, findings, deadEnds)
+    const compactionHint = formatFindingsCompactionHint(evaluateFindingsCompactionNeed(findings))
+    if (compactionHint !== null) {
+      lines.push('', compactionHint)
+    }
   }
 
   lines.push(
@@ -723,9 +758,21 @@ export function buildSynthesizerPrompt(params: {
   }
 
   if (findings.length > 0) {
-    lines.push('', 'Current #findings:')
-    for (const msg of findings.slice(-6)) {
-      lines.push(`- [${msg.senderLabel}] ${msg.body.trim()}`)
+    const selected = selectFindingsForPromptContext(findings, 6)
+    if (selected.checkpoint !== null) {
+      lines.push('', 'Current #findings checkpoint:')
+      lines.push(`[${selected.checkpoint.senderLabel}] ${selected.checkpoint.body.trim()}`)
+      if (selected.deltaFindings.length > 0) {
+        lines.push('', 'New #findings since checkpoint:')
+        for (const msg of selected.deltaFindings) {
+          lines.push(`- [#${String(msg.id)} · ${msg.senderLabel}] ${msg.body.trim()}`)
+        }
+      }
+    } else {
+      lines.push('', 'Current #findings:')
+      for (const msg of selected.deltaFindings) {
+        lines.push(`- [${msg.senderLabel}] ${msg.body.trim()}`)
+      }
     }
   }
 

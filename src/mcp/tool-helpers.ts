@@ -1,7 +1,15 @@
 import { randomUUID } from 'node:crypto'
 import { dirname, join, resolve } from 'node:path'
 import { formatZodIssues, McpToolError, normalizeMcpToolError } from '@/mcp/types'
-import { assertSafePathSegment, type DeadEndMetadata, type SprawlStore } from '@/store/index'
+import {
+  assertSafePathSegment,
+  FINDINGS_CHECKPOINT_KIND,
+  isFindingsCheckpointMessage,
+  isLeadCoordinatorAgent,
+  type ChannelRecord,
+  type DeadEndMetadata,
+  type SprawlStore,
+} from '@/store/index'
 import {
   StoreError,
   StoreNotFoundError,
@@ -113,4 +121,90 @@ export function formatPruneSummary(
   }
   lines.push(`Pruned agents (${String(prunedAgents.length)}): ${prunedIds}`)
   return lines.join('\n')
+}
+
+/**
+ * Validates and normalizes `metadata.kind === 'findings_checkpoint'` on `post_message`:
+ * - Restricted to root lead `a0` targeting `#findings`.
+ * - Enforces `nonWake: true` (rejecting explicit `nonWake: false`).
+ * - Validates `supersedesUpToMessageId` as a positive integer (defaulting to the latest
+ *   non-checkpoint `#findings` message ID when omitted).
+ */
+export function normalizeFindingsCheckpointMetadata(params: {
+  readonly store: SprawlStore
+  readonly runId: string
+  readonly agent: AgentRecord
+  readonly targetChannel: ChannelRecord
+  readonly metadata: Readonly<Record<string, unknown>> | undefined
+}): Record<string, unknown> | undefined {
+  const { store, runId, agent, targetChannel, metadata } = params
+  if (metadata?.['kind'] !== FINDINGS_CHECKPOINT_KIND) {
+    return metadata ? { ...metadata } : undefined
+  }
+
+  if (!isLeadCoordinatorAgent(agent)) {
+    throw new McpToolError(
+      'ROLE_PERMISSION_DENIED',
+      `Agent "${agent.id}" cannot post a findings_checkpoint: only root lead a0 may author #findings compaction checkpoints.`,
+      { agentId: agent.id, kind: FINDINGS_CHECKPOINT_KIND },
+    )
+  }
+
+  if (targetChannel.kind !== 'findings') {
+    throw new McpToolError(
+      'INVALID_INPUT',
+      `metadata.kind="${FINDINGS_CHECKPOINT_KIND}" is only supported when posting to channel "findings".`,
+      { channel: targetChannel.name, kind: FINDINGS_CHECKPOINT_KIND },
+    )
+  }
+
+  if (metadata['nonWake'] === false) {
+    throw new McpToolError(
+      'INVALID_INPUT',
+      'findings_checkpoint messages must set nonWake: true (cannot disable nonWake).',
+      { kind: FINDINGS_CHECKPOINT_KIND },
+    )
+  }
+
+  const rawSupersedes =
+    metadata['supersedesUpToMessageId'] ?? metadata['supersedes_up_to_message_id']
+  let supersedesUpToMessageId: number
+  if (rawSupersedes !== undefined) {
+    if (
+      typeof rawSupersedes !== 'number' ||
+      !Number.isInteger(rawSupersedes) ||
+      rawSupersedes <= 0
+    ) {
+      throw new McpToolError(
+        'INVALID_INPUT',
+        'findings_checkpoint requires metadata.supersedesUpToMessageId to be a positive integer.',
+        { supersedesUpToMessageId: rawSupersedes },
+      )
+    }
+    supersedesUpToMessageId = rawSupersedes
+  } else {
+    const existingFindings = store.listChannelMessages(runId, targetChannel.id)
+    let latestFindingId: number | null = null
+    for (let i = existingFindings.length - 1; i >= 0; i -= 1) {
+      const msg = existingFindings[i]
+      if (msg !== undefined && !isFindingsCheckpointMessage(msg)) {
+        latestFindingId = msg.id
+        break
+      }
+    }
+    if (latestFindingId === null) {
+      throw new McpToolError(
+        'INVALID_INPUT',
+        'Cannot post findings_checkpoint on an empty #findings channel without supersedesUpToMessageId.',
+      )
+    }
+    supersedesUpToMessageId = latestFindingId
+  }
+
+  const normalized: Record<string, unknown> = { ...metadata }
+  delete normalized['supersedes_up_to_message_id']
+  normalized['kind'] = FINDINGS_CHECKPOINT_KIND
+  normalized['supersedesUpToMessageId'] = supersedesUpToMessageId
+  normalized['nonWake'] = true
+  return normalized
 }

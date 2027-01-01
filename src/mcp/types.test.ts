@@ -68,10 +68,13 @@ describe('mcp types and input schemas', () => {
       completeBranchInputSchema.safeParse({
         child_agent_id: 'a1',
         summary: 'Verified findings posted to #findings',
+        artifacts: ['src/fix.ts', 'bench.json'],
+        publish: true,
       }).success,
     ).toBe(true)
     expect(completeBranchInputSchema.safeParse({ child_agent_id: '   ' }).success).toBe(false)
     expect(completeBranchInputSchema.safeParse({ summary: '' }).success).toBe(false)
+    expect(completeBranchInputSchema.safeParse({ artifacts: ['   '] }).success).toBe(false)
 
     expect(
       proposeSolutionInputSchema.safeParse({

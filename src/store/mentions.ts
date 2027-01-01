@@ -344,6 +344,16 @@ export function mergeAddressingMetadata(
 }
 
 /**
+ * Returns true if a message has been marked as folded into a Branch Fold summary card
+ * via `metadata.foldedChildId`. Folded messages remain immutable in SQLite history but
+ * do not trigger wakeups or clutter parent wake digests.
+ */
+export function isFoldedMessage(message: Pick<MessageRecord, 'metadata'>): boolean {
+  const foldedChildId = message.metadata?.['foldedChildId']
+  return typeof foldedChildId === 'string' && foldedChildId.trim().length > 0
+}
+
+/**
  * Extracts effective wake targets and `wakeAll` from a persisted `MessageRecord`,
  * supporting both enriched `metadata_json` (`wakeTargets` / `mentions` / `wakeAll`)
  * and direct `store.postChannelMessage` messages containing inline `@mentions`.
@@ -355,7 +365,11 @@ export function extractMessageWakeTargeting(
   leadAgentId?: string | null,
 ): ExtractedMessageTargeting {
   const meta = message.metadata
-  if (meta?.['nonWake'] === true || meta?.['kind'] === 'human_follow_up') {
+  if (
+    meta?.['nonWake'] === true ||
+    meta?.['kind'] === 'human_follow_up' ||
+    isFoldedMessage(message)
+  ) {
     return { wakeTargets: new Set<string>(), wakeAll: false }
   }
 
@@ -434,7 +448,11 @@ export function shouldChannelMessageWakeAgent(params: {
 }): boolean {
   const { candidate, channel, message, sender, knownAgentIds, leadAgentId } = params
 
-  if (channel.kind === 'dead_ends' || message.metadata?.['nonWake'] === true) {
+  if (
+    channel.kind === 'dead_ends' ||
+    message.metadata?.['nonWake'] === true ||
+    isFoldedMessage(message)
+  ) {
     return false
   }
   if (candidate.role !== 'worker' || TERMINAL_AGENT_STATUSES.has(candidate.status)) {
@@ -464,6 +482,15 @@ export function shouldChannelMessageWakeAgent(params: {
   }
 
   if (channel.kind === 'scoped') {
+    if (message.metadata?.['kind'] === 'branch_fold') {
+      if (targeting.wakeAll) {
+        return true
+      }
+      if (channel.ownerAgentId === candidate.id) {
+        return true
+      }
+      return targeting.wakeTargets.has(candidate.id)
+    }
     if (candidate.scopedChannelId === channel.id || channel.ownerAgentId === candidate.id) {
       return true
     }

@@ -645,10 +645,9 @@ export function transitionPostTurnToSleep(params: {
       previousStatus,
     })
   }
-  if (params.router.hasPendingWork(params.agentId)) {
+  const wokeForAllChildren = params.onWakeIfAllChildrenTerminal?.(sleptAgent) === true
+  if (!wokeForAllChildren && params.router.hasPendingWork(params.agentId)) {
     params.onScheduleWake(params.agentId, 'unread_after_yield', 8)
-  } else {
-    params.onWakeIfAllChildrenTerminal?.(sleptAgent)
   }
   params.onAgentSlept(sleptAgent)
   return true
@@ -780,11 +779,11 @@ export async function finalizeCleanSessionExit(params: {
   if (params.pendingStarts.has(agentId)) {
     return
   }
-  if (params.router.hasPendingWork(agentId)) {
-    params.onScheduleWake(agentId, 'unread_after_clean_exit', 8)
+  if (params.onWakeIfAllChildrenTerminal?.(sleepingAgent) === true) {
     return
   }
-  if (params.onWakeIfAllChildrenTerminal?.(sleepingAgent) === true) {
+  if (params.router.hasPendingWork(agentId)) {
+    params.onScheduleWake(agentId, 'unread_after_clean_exit', 8)
     return
   }
   const cleanExitStall = params.watchdog.evaluateCleanExit(agentId)

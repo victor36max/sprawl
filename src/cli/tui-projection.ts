@@ -8,7 +8,9 @@ import { formatPromotionTarget } from '@/cli/headless-bridge'
 import {
   collectComposedSourceBranches,
   DEFAULT_CHANNEL_NAMES,
+  getFindingsCheckpointSupersedesUpTo,
   hasStructuredDeadEndMetadata,
+  isFindingsCheckpointMessage,
   parseDeadEndMetadata,
   type AgentRecord,
   type ChannelRecord,
@@ -262,27 +264,39 @@ export function projectStoreChannels(params: {
   const mapMessage = (
     channel: ChannelRecord,
     msg: MessageRecord,
-    index: number,
+    findingOrdinal: number,
   ): ChannelMessageView => {
     const sender = msg.senderAgentId !== null ? params.workerById.get(msg.senderAgentId) : undefined
     const isFinding = channel.kind === 'findings'
     const isDeadEnd = channel.kind === 'dead_ends'
+    const isCheckpoint = isFinding && isFindingsCheckpointMessage(msg)
+    const supersedesUpTo = isCheckpoint ? getFindingsCheckpointSupersedesUpTo(msg) : null
     const meta = msg.metadata
     const metaKind = typeof meta?.['kind'] === 'string' ? meta['kind'] : null
     const clockTime = extractShortClockTime(msg.createdAt)
-    const badge = isFinding
-      ? `FINDING #f${String(index + 1)}`
-      : isDeadEnd
-        ? 'CONFLICT ╳╳'
-        : metaKind === 'human_follow_up'
-          ? 'FOLLOW-UP'
-          : metaKind === 'proposal_submitted'
-            ? 'PROPOSAL'
-            : channel.kind === 'global'
-              ? 'GLOBAL'
-              : channel.name.toUpperCase()
+    const ageLabel = `${formatRelativeAge(msg.createdAt, params.nowMs)} ago`
+    const badge = isCheckpoint
+      ? 'CHECKPOINT'
+      : isFinding
+        ? `FINDING #f${String(findingOrdinal)}`
+        : isDeadEnd
+          ? 'CONFLICT ╳╳'
+          : metaKind === 'branch_fold'
+            ? 'BRANCH FOLD'
+            : metaKind === 'human_follow_up'
+              ? 'FOLLOW-UP'
+              : metaKind === 'proposal_submitted'
+                ? 'PROPOSAL'
+                : channel.kind === 'global'
+                  ? 'GLOBAL'
+                  : channel.name.toUpperCase()
 
     const mentions = readStringArray(meta?.['mentions'])
+
+    const checkpointStatusTag =
+      isCheckpoint && supersedesUpTo !== null && supersedesUpTo > 0
+        ? `through #${String(supersedesUpTo)} · ${ageLabel}`
+        : undefined
 
     const base: ChannelMessageView = {
       id: msg.id,
@@ -292,12 +306,20 @@ export function projectStoreChannels(params: {
       senderLabel: msg.senderLabel,
       ...(sender !== undefined ? { harness: sender.harness } : {}),
       badge,
+      ...(checkpointStatusTag !== undefined ? { statusTag: checkpointStatusTag } : {}),
       highlighted:
-        isFinding && params.leadingAgentId !== null && msg.senderAgentId === params.leadingAgentId,
+        isFinding &&
+        !isCheckpoint &&
+        params.leadingAgentId !== null &&
+        msg.senderAgentId === params.leadingAgentId,
       isConflict: isDeadEnd,
+      ...(isCheckpoint ? { isCheckpoint: true } : {}),
+      ...(supersedesUpTo !== null && supersedesUpTo > 0
+        ? { supersedesUpToMessageId: supersedesUpTo }
+        : {}),
       body: msg.body,
       createdAt: msg.createdAt,
-      ageLabel: `${formatRelativeAge(msg.createdAt, params.nowMs)} ago`,
+      ageLabel,
       ...(clockTime !== undefined ? { clockTime } : {}),
       ...(mentions.length > 0 ? { mentions } : {}),
     }
@@ -311,7 +333,6 @@ export function projectStoreChannels(params: {
         return base
       }
       const parsed = parseDeadEndMetadata(msg)
-      const ageLabel = base.ageLabel ?? ''
       const statusTag =
         ageLabel.length > 0 ? `#${String(msg.id)} · ${ageLabel}` : `#${String(msg.id)}`
       let body = msg.body
@@ -435,11 +456,17 @@ export function projectStoreChannels(params: {
   for (const channel of params.channels) {
     const rawMessages = params.store.listChannelMessages(params.runId, channel.id)
     if (channel.kind === 'findings' || channel.name === DEFAULT_CHANNEL_NAMES.findings) {
-      rawMessages.forEach((msg, idx) => findings.push(mapMessage(channel, msg, idx)))
+      let findingOrdinal = 0
+      for (const msg of rawMessages) {
+        if (!isFindingsCheckpointMessage(msg)) {
+          findingOrdinal += 1
+        }
+        findings.push(mapMessage(channel, msg, findingOrdinal))
+      }
     } else if (channel.kind === 'dead_ends' || channel.name === DEFAULT_CHANNEL_NAMES.deadEnds) {
-      rawMessages.forEach((msg, idx) => deadEnds.push(mapMessage(channel, msg, idx)))
+      rawMessages.forEach((msg, idx) => deadEnds.push(mapMessage(channel, msg, idx + 1)))
     } else {
-      rawMessages.forEach((msg, idx) => channelMessages.push(mapMessage(channel, msg, idx)))
+      rawMessages.forEach((msg, idx) => channelMessages.push(mapMessage(channel, msg, idx + 1)))
     }
   }
 

@@ -3,6 +3,12 @@ import type { DatabaseSync, SQLInputValue } from 'node:sqlite'
 import { getAgent, listAgentsByRun } from '@/store/agent-repo'
 import { withTransaction } from '@/store/database'
 import {
+  DEFAULT_RECENT_FINDINGS_FALLBACK_LIMIT,
+  findLatestFindingsCheckpoint,
+  selectFindingsForPromptContext,
+  type SelectedFindingsContext,
+} from '@/store/findings-checkpoint'
+import {
   buildRunAddressingContext,
   extractMessageWakeTargeting,
   isAgentSubscribedToChannel,
@@ -476,10 +482,12 @@ export function listUnreadChannelMessages(
   options: {
     readonly excludeDeadEnds?: boolean
     readonly excludeNonWake?: boolean
+    readonly excludeFolded?: boolean
   } = {},
 ): UnreadChannelMessage[] {
   const excludeDeadEnds = options.excludeDeadEnds ?? false
   const excludeNonWake = options.excludeNonWake ?? false
+  const excludeFolded = options.excludeFolded ?? false
   const subscribed = getSubscribedChannelsForAgent(db, agentId)
   const channels = excludeDeadEnds
     ? subscribed.filter((channel) => channel.kind !== 'dead_ends')
@@ -499,6 +507,9 @@ export function listUnreadChannelMessages(
   const nonWakeClause = excludeNonWake
     ? "AND COALESCE(json_extract(m.metadata_json, '$.nonWake'), 0) != 1"
     : ''
+  const foldedClause = excludeFolded
+    ? "AND json_extract(m.metadata_json, '$.foldedChildId') IS NULL"
+    : ''
 
   const rows = db
     .prepare(
@@ -510,6 +521,7 @@ export function listUnreadChannelMessages(
          AND m.id > COALESCE(mr.last_read_message_id, 0)
          AND (m.sender_agent_id IS NULL OR m.sender_agent_id != ?)
          ${nonWakeClause}
+         ${foldedClause}
        ORDER BY m.id ASC`,
     )
     .all(agentId, ...channelIds, agentId)
@@ -603,6 +615,7 @@ function scanUnreadMentions(params: ScanUnreadMentionsParams): UnreadCrossBranch
        WHERE m.run_id = ?
          AND ${channelWhereClause}
          AND COALESCE(json_extract(m.metadata_json, '$.nonWake'), 0) != 1
+         AND json_extract(m.metadata_json, '$.foldedChildId') IS NULL
          AND (m.metadata_json IS NOT NULL OR instr(m.body, '@') > 0)
        ORDER BY m.id ASC`,
     )
@@ -701,4 +714,152 @@ export function listUnreadCrossBranchMentions(
     crossBranchOnly: true,
     runAgents,
   })
+}
+
+const NON_FOLDABLE_MESSAGE_KINDS = new Set([
+  'branch_fold',
+  'findings_checkpoint',
+  'human_message',
+  'human_steer',
+  'human_follow_up',
+  'deliverable_ready',
+  'deliverable_failed',
+])
+
+export interface MarkMessagesFoldedOptions {
+  readonly runId: string
+  readonly foldedChildId: string
+  readonly foldedByMessageId?: number
+  readonly channelIds: readonly string[]
+  readonly senderAgentIds?: readonly string[]
+  readonly beforeMessageId?: number
+}
+
+/**
+ * Annotates matching channel messages with `metadata.foldedChildId` (and optional
+ * `metadata.foldedByMessageId`) in place while preserving full immutable message text
+ * and existing metadata fields in SQLite. Skips already-folded messages and structural
+ * messages (branch fold cards, checkpoints, human messages, deliverables).
+ */
+export function markChannelMessagesFolded(
+  db: DatabaseSync,
+  options: MarkMessagesFoldedOptions,
+): number[] {
+  const uniqueChannelIds = [...new Set(options.channelIds.filter((id) => id.trim().length > 0))]
+  if (uniqueChannelIds.length === 0) {
+    return []
+  }
+
+  const uniqueSenderIds =
+    options.senderAgentIds !== undefined
+      ? [...new Set(options.senderAgentIds.filter((id) => id.trim().length > 0))]
+      : undefined
+  if (uniqueSenderIds !== undefined && uniqueSenderIds.length === 0) {
+    return []
+  }
+
+  return withTransaction(db, () => {
+    const channelPlaceholders = uniqueChannelIds.map(() => '?').join(', ')
+    const params: SQLInputValue[] = [options.runId, ...uniqueChannelIds]
+    let whereSql = `run_id = ? AND channel_id IN (${channelPlaceholders})`
+
+    if (options.beforeMessageId !== undefined) {
+      whereSql += ' AND id < ?'
+      params.push(options.beforeMessageId)
+    }
+
+    if (uniqueSenderIds !== undefined) {
+      const senderPlaceholders = uniqueSenderIds.map(() => '?').join(', ')
+      whereSql += ` AND sender_agent_id IN (${senderPlaceholders})`
+      params.push(...uniqueSenderIds)
+    }
+
+    const rows = db
+      .prepare(`SELECT id, metadata_json FROM messages WHERE ${whereSql} ORDER BY id ASC`)
+      .all(...params)
+
+    const updateStmt = db.prepare('UPDATE messages SET metadata_json = ? WHERE id = ?')
+    const updatedIds: number[] = []
+
+    for (const row of rows) {
+      const id = row['id']
+      if (typeof id !== 'number') {
+        continue
+      }
+      const rawMeta = row['metadata_json']
+      let parsedMeta: Record<string, unknown> = {}
+      if (typeof rawMeta === 'string' && rawMeta.length > 0) {
+        try {
+          const decoded: unknown = JSON.parse(rawMeta)
+          if (typeof decoded === 'object' && decoded !== null && !Array.isArray(decoded)) {
+            parsedMeta = Object.fromEntries(Object.entries(decoded))
+          }
+        } catch {
+          parsedMeta = {}
+        }
+      }
+
+      const kind = parsedMeta['kind']
+      if (typeof kind === 'string' && NON_FOLDABLE_MESSAGE_KINDS.has(kind)) {
+        continue
+      }
+      const existingFold = parsedMeta['foldedChildId']
+      if (typeof existingFold === 'string' && existingFold.trim().length > 0) {
+        continue
+      }
+
+      const nextMeta: Record<string, unknown> = {
+        ...parsedMeta,
+        foldedChildId: options.foldedChildId,
+        ...(options.foldedByMessageId !== undefined
+          ? { foldedByMessageId: options.foldedByMessageId }
+          : {}),
+      }
+      updateStmt.run(JSON.stringify(nextMeta), id)
+      updatedIds.push(id)
+    }
+
+    return updatedIds
+  })
+}
+
+/**
+ * Returns the latest `findings_checkpoint` message in `channelId` (if any),
+ * preserving complete immutable `#findings` history in SQLite.
+ */
+export function getLatestFindingsCheckpoint(
+  db: DatabaseSync,
+  runId: string,
+  channelId: string,
+): MessageRecord | null {
+  const row = db
+    .prepare(
+      `SELECT *
+       FROM messages
+       WHERE run_id = ?
+         AND channel_id = ?
+         AND json_extract(metadata_json, '$.kind') = 'findings_checkpoint'
+       ORDER BY id DESC
+       LIMIT 1`,
+    )
+    .get(runId, channelId)
+  if (row) {
+    return mapMessageRow(row)
+  }
+  return findLatestFindingsCheckpoint(listChannelMessages(db, runId, channelId))
+}
+
+/**
+ * Reads `#findings` for prompt injection using `[latest findings_checkpoint + delta after
+ * supersedesUpToMessageId]` when a checkpoint exists, or the latest `fallbackLimit` entries
+ * otherwise, while SQLite retains full immutable history.
+ */
+export function listCompactedFindings(
+  db: DatabaseSync,
+  runId: string,
+  channelId: string,
+  fallbackLimit: number = DEFAULT_RECENT_FINDINGS_FALLBACK_LIMIT,
+): SelectedFindingsContext {
+  const allFindings = listChannelMessages(db, runId, channelId)
+  return selectFindingsForPromptContext(allFindings, fallbackLimit)
 }
