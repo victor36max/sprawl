@@ -843,16 +843,17 @@ export function buildAddProfileHits(
   }
   const footerRow = lines.length - 1
   let commandRow = -1
-  if (requiresProfileCommand(harness)) {
-    for (let row = 4; row < footerRow; row += 1) {
-      const plain = stripTerminalSequences(lines[row] ?? '')
-      if (/^.\s+Command\s+/.test(plain)) {
-        commandRow = row
-        break
-      }
+  let errorRow = -1
+  for (let row = 4; row < footerRow; row += 1) {
+    const plain = stripTerminalSequences(lines[row] ?? '')
+    if (requiresProfileCommand(harness) && commandRow === -1 && /^.\s+Command\s+/.test(plain)) {
+      commandRow = row
+    } else if (errorRow === -1 && /^\s*╳╳\s/.test(plain)) {
+      errorRow = row
     }
   }
-  const chipEndRow = commandRow > 3 ? commandRow : Math.max(4, footerRow - 1)
+  const chipEndRow =
+    commandRow > 3 ? commandRow : errorRow > 3 ? errorRow : Math.max(4, footerRow - 1)
   if (lines.length > 3) {
     hits.push(
       ...findChipSpans<HarnessKind, HarnessPoolHit>(

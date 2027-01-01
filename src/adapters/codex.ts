@@ -5,7 +5,6 @@ import {
   isRecord,
   NdjsonLineSplitter,
   readFiniteNumber,
-  writeTextAndCloseStdin,
   type AgentSessionHandle,
   type AgentStartOptions,
   type AgentTurnEvent,
@@ -17,6 +16,7 @@ import {
   isProcessGroupAlive,
   probeCliAvailability,
   spawnManagedProcess,
+  writePromptToManagedStdin,
   type ManagedProcess,
 } from '@/adapters/process'
 import { getProfileThinkingLevel } from '@/config/schema'
@@ -574,25 +574,13 @@ export class CodexDriver implements CliDriver {
         )
       })
 
-      void writeTextAndCloseStdin(managed.child.stdin, promptPayload, 'codex').catch(
-        async (error: unknown) => {
-          const exitInfo = await Promise.race([
-            managed.exited,
-            Promise.resolve<undefined>(undefined),
-          ])
-          if (
-            exitInfo?.spawnError === undefined &&
-            !stoppedByCaller &&
-            !interruptedProcesses.has(managed)
-          ) {
-            queue.push({
-              type: 'error',
-              text: `Failed to write prompt to codex stdin: ${formatErrorMessage(error)}`,
-              raw: error,
-            })
-          }
-        },
-      )
+      writePromptToManagedStdin({
+        managed,
+        prompt: promptPayload,
+        driverLabel: 'codex',
+        emit: (event) => queue.push(event),
+        shouldSuppressError: () => stoppedByCaller || interruptedProcesses.has(managed),
+      })
     }
 
     const sendTurn = async (message: string): Promise<void> => {

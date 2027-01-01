@@ -80,18 +80,24 @@ describe('ACP v1 protocol helpers', () => {
   })
 
   it('builds capability-gated mcpServers and session setup params', () => {
-    expect(
-      buildAcpMcpServers('http://127.0.0.1:9999/mcp', { mcpHttp: true, mcpSse: true }),
-    ).toEqual([{ type: 'http', name: 'sprawl', url: 'http://127.0.0.1:9999/mcp', headers: [] }])
+    expect(buildAcpMcpServers('http://127.0.0.1:9999/mcp', { mcpHttp: true })).toEqual([
+      { type: 'http', name: 'sprawl', url: 'http://127.0.0.1:9999/mcp', headers: [] },
+    ])
 
+    // LocalMcpServer is stateless Streamable HTTP (POST-only) and returns 405 on GET,
+    // so SSE-only ACP agents must receive [] and fall back cleanly to sprawl-ctl.
+    expect(buildAcpMcpServers('http://127.0.0.1:9999/mcp', { mcpHttp: false })).toEqual([])
     expect(
-      buildAcpMcpServers('http://127.0.0.1:9999/mcp', { mcpHttp: false, mcpSse: true }),
-    ).toEqual([{ type: 'sse', name: 'sprawl', url: 'http://127.0.0.1:9999/mcp', headers: [] }])
-
-    expect(
-      buildAcpMcpServers('http://127.0.0.1:9999/mcp', { mcpHttp: false, mcpSse: false }),
+      buildAcpSessionSetupParams(
+        {
+          workspacePath: '.',
+          mcpEndpointUrl: 'http://127.0.0.1:9999/mcp',
+          systemPrompt: '',
+        },
+        { mcpHttp: false, mcpSse: true, sessionSystemPrompt: false },
+      )['mcpServers'],
     ).toEqual([])
-    expect(buildAcpMcpServers('', { mcpHttp: true, mcpSse: true })).toEqual([])
+    expect(buildAcpMcpServers('', { mcpHttp: true })).toEqual([])
 
     const withSys = buildAcpSessionSetupParams(
       {

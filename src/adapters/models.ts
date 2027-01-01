@@ -7,6 +7,7 @@ import {
   getProfileThinkingLevel,
   getThinkingLevelsForHarness,
   isValidThinkingLevelForHarness,
+  requiresProfileCommand,
   THINKING_LEVELS_BY_HARNESS,
   type HarnessKind,
 } from '@/config/schema'
@@ -854,7 +855,7 @@ export async function listAvailableModels(
     return []
   }
 
-  if (harness === 'shell' || harness === 'acp') {
+  if (requiresProfileCommand(harness)) {
     return []
   }
 

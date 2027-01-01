@@ -40,7 +40,7 @@ function makeFakeDriver(kind: HarnessKind, availability: CliAvailabilityResult):
 }
 
 function makeFakeRegistry(map: Partial<Record<HarnessKind, CliAvailabilityResult>>) {
-  const kinds: readonly HarnessKind[] = ['agy', 'pi', 'claude', 'codex', 'opencode', 'shell']
+  const kinds: readonly HarnessKind[] = ['agy', 'pi', 'claude', 'codex', 'opencode', 'acp', 'shell']
   return createDriverRegistry({
     drivers: kinds.map((kind) =>
       makeFakeDriver(
@@ -808,5 +808,66 @@ describe('sprawl doctor', () => {
     expect(blockedWorktreeReport.workspace.status).toBe('fail')
     expect(blockedWorktreeReport.ok).toBe(false)
     expect(blockedWorktreeReport.exitCode).toBe(1)
+  })
+
+  it('probes custom ACP profiles via PATH resolution and reports remediation when missing', async () => {
+    const root = makeTempDir('sprawl-doctor-acp-')
+    const homeDir = path.join(root, 'home')
+    const cwd = path.join(root, 'repo')
+    mkdirSync(path.join(cwd, '.sprawl'), { recursive: true })
+    mkdirSync(homeDir, { recursive: true })
+
+    writeFileSync(
+      path.join(cwd, '.sprawl', 'config.json'),
+      JSON.stringify({
+        profiles: {
+          'acp-ok': { harness: 'acp', command: 'my-acp-cli', model: 'acp-model-1', effort: 'high' },
+          'acp-missing': { harness: 'acp', command: 'missing-acp-cli' },
+        },
+        defaultPool: ['acp-ok'],
+      }),
+      'utf8',
+    )
+
+    const report = await runDoctor({
+      cwd,
+      homeDir,
+      platform: 'darwin',
+      env: { PATH: '/usr/local/bin' },
+      driverRegistry: makeFakeRegistry({}),
+      resolveExecutable: async (command) =>
+        command === 'my-acp-cli' ? '/usr/local/bin/my-acp-cli' : undefined,
+      detectWorkspaceFn: async () => makeSandboxDetection(cwd),
+    })
+
+    expect(report.ok).toBe(true)
+    expect(report.exitCode).toBe(0)
+
+    const acpOk = report.harnesses.find((h) => h.name === 'acp-ok')
+    expect(acpOk).toMatchObject({
+      harness: 'acp',
+      kind: 'profile',
+      available: true,
+      status: 'ok',
+      resolvedPath: '/usr/local/bin/my-acp-cli',
+      model: 'acp-model-1',
+      thinking: 'high',
+      authHint: { status: 'not_applicable' },
+      remediation: null,
+    })
+
+    const acpMissing = report.harnesses.find((h) => h.name === 'acp-missing')
+    expect(acpMissing).toMatchObject({
+      harness: 'acp',
+      kind: 'profile',
+      available: false,
+      status: 'fail',
+      authHint: { status: 'not_applicable' },
+    })
+    expect(acpMissing?.remediation).toContain('missing-acp-cli')
+
+    const formatted = formatDoctorReport(report)
+    expect(formatted).toContain('acp-ok [Profile → acp]')
+    expect(formatted).toContain('acp-missing [Profile → acp]')
   })
 })

@@ -37,6 +37,7 @@ import {
   isBuiltinHarnessName,
   mergeConfigLayers,
   readConfigFile,
+  requiresProfileCommand,
   type ConfigFile,
   type HarnessKind,
   type HarnessProfile,
@@ -553,8 +554,7 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
       command,
       model: override?.model ?? null,
       thinking: override !== undefined ? (getProfileThinkingLevel(override) ?? null) : null,
-      useRegistryDriver:
-        override?.command === undefined && harness !== 'shell' && harness !== 'acp',
+      useRegistryDriver: override?.command === undefined && !requiresProfileCommand(harness),
     })
   }
 
@@ -570,8 +570,7 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
       command,
       model: profile.model ?? null,
       thinking: getProfileThinkingLevel(profile) ?? null,
-      useRegistryDriver:
-        profile.command === undefined && profile.harness !== 'shell' && profile.harness !== 'acp',
+      useRegistryDriver: profile.command === undefined && !requiresProfileCommand(profile.harness),
     })
   }
 
@@ -590,7 +589,7 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
       return promise
     }
 
-    if (target.harness === 'shell' || target.harness === 'acp') {
+    if (requiresProfileCommand(target.harness)) {
       const cacheKey = `${target.harness}:${target.command}`
       const existing = customProbeCache.get(cacheKey)
       if (existing !== undefined) {

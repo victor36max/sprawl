@@ -4,7 +4,7 @@ import { DurationParseError, parseDurationMs } from '@/config/duration'
 export const HARNESS_KINDS = ['agy', 'pi', 'claude', 'codex', 'opencode', 'acp', 'shell'] as const
 export type HarnessKind = (typeof HARNESS_KINDS)[number]
 
-export function requiresProfileCommand(harness: HarnessKind): boolean {
+export function requiresProfileCommand(harness: HarnessKind): harness is 'shell' | 'acp' {
   return harness === 'shell' || harness === 'acp'
 }
 
@@ -42,7 +42,7 @@ export function isValidThinkingLevelForHarness(harness: HarnessKind, level: stri
   if (trimmed.length === 0) {
     return false
   }
-  if (harness === 'shell' || harness === 'acp') {
+  if (requiresProfileCommand(harness)) {
     return true
   }
   return THINKING_LEVELS_BY_HARNESS[harness].includes(trimmed)

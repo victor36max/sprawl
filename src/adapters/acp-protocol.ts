@@ -36,7 +36,7 @@ export interface AcpAgentCapabilities {
 }
 
 export interface AcpMcpServerConfig {
-  readonly type: 'http' | 'sse'
+  readonly type: 'http'
   readonly name: string
   readonly url: string
   readonly headers: readonly { readonly name: string; readonly value: string }[]
@@ -154,35 +154,30 @@ export function parseAcpAgentCapabilities(result: unknown): AcpAgentCapabilities
   }
 }
 
+/**
+ * Builds ACP `mcpServers` entries for `session/new` / `session/load`.
+ *
+ * `LocalMcpServer` exposes a stateless Streamable HTTP (`POST`-only) MCP endpoint
+ * and rejects `GET` (SSE) requests with HTTP 405. Only emit `{ type: 'http', ... }`
+ * when the agent advertises `mcpCapabilities.http: true`; otherwise return `[]` so
+ * SSE-only or non-HTTP agents fall back cleanly to `sprawl-ctl` on `PATH`.
+ */
 export function buildAcpMcpServers(
   mcpEndpointUrl: string,
-  capabilities: Pick<AcpAgentCapabilities, 'mcpHttp' | 'mcpSse'>,
+  capabilities: Pick<AcpAgentCapabilities, 'mcpHttp'>,
 ): AcpMcpServerConfig[] {
   const trimmed = mcpEndpointUrl.trim()
-  if (trimmed.length === 0) {
+  if (trimmed.length === 0 || !capabilities.mcpHttp) {
     return []
   }
-  if (capabilities.mcpHttp) {
-    return [
-      {
-        type: 'http',
-        name: 'sprawl',
-        url: trimmed,
-        headers: [],
-      },
-    ]
-  }
-  if (capabilities.mcpSse) {
-    return [
-      {
-        type: 'sse',
-        name: 'sprawl',
-        url: trimmed,
-        headers: [],
-      },
-    ]
-  }
-  return []
+  return [
+    {
+      type: 'http',
+      name: 'sprawl',
+      url: trimmed,
+      headers: [],
+    },
+  ]
 }
 
 export function buildAcpSessionSetupParams(

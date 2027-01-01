@@ -8,6 +8,7 @@ import {
   getErrorCode,
   isRecord,
   NdjsonLineSplitter,
+  writeTextAndCloseStdin,
   type AgentStartOptions,
   type AgentTurnEvent,
   type CliAvailabilityResult,
@@ -927,4 +928,26 @@ export function attachNdjsonProcessSession(
       await exitHandled
     },
   }
+}
+
+export function writePromptToManagedStdin(params: {
+  readonly managed: ManagedProcess
+  readonly prompt: string
+  readonly driverLabel: string
+  readonly emit: (event: AgentTurnEvent) => void
+  readonly shouldSuppressError: () => boolean
+}): void {
+  const { managed, prompt, driverLabel, emit, shouldSuppressError } = params
+  void writeTextAndCloseStdin(managed.child.stdin, prompt, driverLabel).catch(
+    async (error: unknown) => {
+      const exitInfo = await Promise.race([managed.exited, Promise.resolve<undefined>(undefined)])
+      if (exitInfo?.spawnError === undefined && !shouldSuppressError()) {
+        emit({
+          type: 'error',
+          text: `Failed to write prompt to ${driverLabel} stdin: ${formatErrorMessage(error)}`,
+          raw: error,
+        })
+      }
+    },
+  )
 }

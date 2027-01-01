@@ -1,11 +1,9 @@
 import {
   AsyncEventQueue,
   buildAgentEnv,
-  formatErrorMessage,
   isRecord,
   NdjsonLineSplitter,
   readFiniteNumber,
-  writeTextAndCloseStdin,
   type AgentSessionHandle,
   type AgentStartOptions,
   type AgentTurnEvent,
@@ -18,6 +16,7 @@ import {
   isProcessGroupAlive,
   resolveExecutableOnPath,
   spawnManagedProcess,
+  writePromptToManagedStdin,
   type ManagedProcess,
 } from '@/adapters/process'
 import { getProfileThinkingLevel } from '@/config/schema'
@@ -380,25 +379,13 @@ export class ShellDriver implements CliDriver {
       if (expanded.promptInterpolated) {
         managed.child.stdin.end()
       } else {
-        void writeTextAndCloseStdin(managed.child.stdin, prompt, 'shell').catch(
-          async (error: unknown) => {
-            const exitInfo = await Promise.race([
-              managed.exited,
-              Promise.resolve<undefined>(undefined),
-            ])
-            if (
-              exitInfo?.spawnError === undefined &&
-              !stoppedByCaller &&
-              !interruptedProcesses.has(managed)
-            ) {
-              queue.push({
-                type: 'error',
-                text: `Failed to write prompt to shell stdin: ${formatErrorMessage(error)}`,
-                raw: error,
-              })
-            }
-          },
-        )
+        writePromptToManagedStdin({
+          managed,
+          prompt,
+          driverLabel: 'shell',
+          emit: (event) => queue.push(event),
+          shouldSuppressError: () => stoppedByCaller || interruptedProcesses.has(managed),
+        })
       }
     }
 

@@ -6,6 +6,7 @@ import { z } from 'zod'
 import { ACP_METHOD_NOT_FOUND_CODE, AcpCliDriver, createAcpDriver } from '@/adapters/acp'
 import {
   isRecord,
+  type AgentSessionHandle,
   type AgentStartOptions,
   type AgentTurnEvent,
   type HarnessProfile,
@@ -18,6 +19,12 @@ async function readMockLog(logPath: string): Promise<Array<Record<string, unknow
 }
 
 const tempDirs: string[] = []
+const activeHandles: AgentSessionHandle[] = []
+
+function trackHandle(handle: AgentSessionHandle): AgentSessionHandle {
+  activeHandles.push(handle)
+  return handle
+}
 
 async function createTempDir(): Promise<string> {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'sprawl-acp-test-'))
@@ -464,6 +471,7 @@ process.stdin.on('end', () => {
 `
 
 afterEach(async () => {
+  await Promise.allSettled(activeHandles.splice(0).map((handle) => handle.stop('SIGKILL')))
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()
     if (dir !== undefined) {
@@ -496,15 +504,17 @@ describe('AcpCliDriver end-to-end JSON-RPC stdio lifecycle', () => {
     const logPath = path.join(dir, 'acp-log.json')
 
     const driver = new AcpCliDriver()
-    const handle = await driver.start(
-      makeStartOptions(dir, {
-        initialPrompt: 'Hello ACP TRIGGER_PERMISSION TRIGGER_NOTICE_ERROR',
-        env: { MOCK_ACP_LOG_PATH: logPath },
-      }),
-      makeNodeAcpProfile(scriptPath, {
-        model: 'custom-model-1',
-        effort: 'high',
-      }),
+    const handle = trackHandle(
+      await driver.start(
+        makeStartOptions(dir, {
+          initialPrompt: 'Hello ACP TRIGGER_PERMISSION TRIGGER_NOTICE_ERROR',
+          env: { MOCK_ACP_LOG_PATH: logPath },
+        }),
+        makeNodeAcpProfile(scriptPath, {
+          model: 'custom-model-1',
+          effort: 'high',
+        }),
+      ),
     )
 
     expect(handle.sessionId).toBe('acp-sess-1')
@@ -589,13 +599,15 @@ describe('AcpCliDriver end-to-end JSON-RPC stdio lifecycle', () => {
     const logPath = path.join(dir, 'acp-sb-log.json')
 
     const driver = new AcpCliDriver()
-    const handle = await driver.start(
-      makeStartOptions(dir, {
-        sandbox: true,
-        initialPrompt: 'TRIGGER_PERMISSION',
-        env: { MOCK_ACP_LOG_PATH: logPath },
-      }),
-      makeNodeAcpProfile(scriptPath),
+    const handle = trackHandle(
+      await driver.start(
+        makeStartOptions(dir, {
+          sandbox: true,
+          initialPrompt: 'TRIGGER_PERMISSION',
+          env: { MOCK_ACP_LOG_PATH: logPath },
+        }),
+        makeNodeAcpProfile(scriptPath),
+      ),
     )
 
     const collected: AgentTurnEvent[] = []
@@ -615,9 +627,11 @@ describe('AcpCliDriver end-to-end JSON-RPC stdio lifecycle', () => {
     const scriptPath = await writeMockAcpAgent(dir, 'mock-acp-cancel.mjs', MOCK_ACP_AGENT_SCRIPT)
 
     const driver = new AcpCliDriver()
-    const handle = await driver.start(
-      makeStartOptions(dir, { initialPrompt: 'TRIGGER_SLOW' }),
-      makeNodeAcpProfile(scriptPath),
+    const handle = trackHandle(
+      await driver.start(
+        makeStartOptions(dir, { initialPrompt: 'TRIGGER_SLOW' }),
+        makeNodeAcpProfile(scriptPath),
+      ),
     )
 
     const collected: AgentTurnEvent[] = []
@@ -652,12 +666,14 @@ describe('AcpCliDriver end-to-end JSON-RPC stdio lifecycle', () => {
 
     // 1. Successful session/load suppresses REPLAYED_OLD_HISTORY
     const driver = new AcpCliDriver()
-    const resumedHandle = await driver.start(
-      makeStartOptions(dir, {
-        resumeSessionId: 'prev-session-42',
-        initialPrompt: 'Continue work',
-      }),
-      makeNodeAcpProfile(scriptPath),
+    const resumedHandle = trackHandle(
+      await driver.start(
+        makeStartOptions(dir, {
+          resumeSessionId: 'prev-session-42',
+          initialPrompt: 'Continue work',
+        }),
+        makeNodeAcpProfile(scriptPath),
+      ),
     )
     expect(resumedHandle.sessionId).toBe('prev-session-42')
 
@@ -688,14 +704,16 @@ describe('AcpCliDriver end-to-end JSON-RPC stdio lifecycle', () => {
       'utf8',
     )
 
-    const fallbackHandle = await driver.start(
-      makeStartOptions(dir, {
-        resumeSessionId: 'stale-session-99',
-        systemPrompt: 'SYSTEM_INSTRUCTIONS',
-        initialPrompt: 'USER_PROMPT',
-        env: { MOCK_ACP_CONFIG_PATH: cfgPath },
-      }),
-      makeNodeAcpProfile(scriptPath),
+    const fallbackHandle = trackHandle(
+      await driver.start(
+        makeStartOptions(dir, {
+          resumeSessionId: 'stale-session-99',
+          systemPrompt: 'SYSTEM_INSTRUCTIONS',
+          initialPrompt: 'USER_PROMPT',
+          env: { MOCK_ACP_CONFIG_PATH: cfgPath },
+        }),
+        makeNodeAcpProfile(scriptPath),
+      ),
     )
     expect(fallbackHandle.sessionId).toBe('acp-sess-1')
 
@@ -717,9 +735,11 @@ describe('AcpCliDriver end-to-end JSON-RPC stdio lifecycle', () => {
     const driver = new AcpCliDriver()
 
     // Refusal + RPC error during prompt turns
-    const handle = await driver.start(
-      makeStartOptions(dir, { initialPrompt: 'TRIGGER_REFUSAL' }),
-      makeNodeAcpProfile(scriptPath),
+    const handle = trackHandle(
+      await driver.start(
+        makeStartOptions(dir, { initialPrompt: 'TRIGGER_REFUSAL' }),
+        makeNodeAcpProfile(scriptPath),
+      ),
     )
     const events: AgentTurnEvent[] = []
     const iter = handle.events()[Symbol.asyncIterator]()
@@ -739,12 +759,14 @@ describe('AcpCliDriver end-to-end JSON-RPC stdio lifecycle', () => {
     // Incompatible protocolVersion stops process and emits error + exit
     const badProtoPath = path.join(dir, 'bad-proto.json')
     await writeFile(badProtoPath, JSON.stringify({ protocolVersion: 99 }), 'utf8')
-    const badHandle = await driver.start(
-      makeStartOptions(dir, {
-        initialPrompt: '',
-        env: { MOCK_ACP_CONFIG_PATH: badProtoPath },
-      }),
-      makeNodeAcpProfile(scriptPath),
+    const badHandle = trackHandle(
+      await driver.start(
+        makeStartOptions(dir, {
+          initialPrompt: '',
+          env: { MOCK_ACP_CONFIG_PATH: badProtoPath },
+        }),
+        makeNodeAcpProfile(scriptPath),
+      ),
     )
     const badEvents = await collectAllEvents(badHandle.events())
     expect(badEvents.some((e) => e.type === 'error' && e.text?.includes('protocolVersion'))).toBe(

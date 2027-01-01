@@ -7,6 +7,7 @@ import {
 } from '@earendil-works/pi-tui'
 import { describe, expect, it } from 'vitest'
 import {
+  buildAddProfileHits,
   formatDiscoveredModelDescription,
   formatPoolInlineSummary,
   formatProfileInlineSummary,
@@ -369,6 +370,69 @@ describe('harness-pool-view', () => {
         expect(visibleWidth(line)).toBeLessThanOrEqual(width)
         expect(line).toContain('\u001b[48;2;')
       }
+    }
+  })
+
+  it('does not bind harness-field mouse hits onto the Add Profile error row', () => {
+    const theme = createExposureTheme({ color: 'none' })
+    const nameInput = new Input({ prompt: '▸ ' })
+    nameInput.setValue('agy')
+    const cmdInput = new Input({ prompt: '▸ ' })
+
+    for (const width of [60, 90, 140]) {
+      // Non-command harness with an error banner: error row must stay outside harness hit rows.
+      const nonCmdLines = renderAddProfileView({
+        theme,
+        bg: 'Z4',
+        safeWidth: width,
+        isFocused: true,
+        activeField: 'name',
+        harness: 'agy',
+        nameInput,
+        commandInput: cmdInput,
+        errorMessage: 'Profile "agy" already exists.',
+      })
+      const nonCmdErrorRow = nonCmdLines.findIndex((line) =>
+        stripTerminalSequences(line).includes('╳╳ Profile "agy" already exists.'),
+      )
+      expect(nonCmdErrorRow).toBeGreaterThan(3)
+      const nonCmdHits = buildAddProfileHits(nonCmdLines, 'agy', width)
+      expect(nonCmdHits.filter((hit) => hit.row === nonCmdErrorRow)).toEqual([])
+      expect(
+        nonCmdHits.some((hit) => hit.id.kind === 'add-field' && hit.id.field === 'harness'),
+      ).toBe(true)
+      expect(
+        nonCmdHits.some((hit) => hit.id.kind === 'add-harness-chip' && hit.id.harness === 'acp'),
+      ).toBe(true)
+
+      // Command-requiring harness (`acp`) with an error banner: command row keeps its hit, error row has none.
+      const acpLines = renderAddProfileView({
+        theme,
+        bg: 'Z4',
+        safeWidth: width,
+        isFocused: true,
+        activeField: 'command',
+        harness: 'acp',
+        nameInput,
+        commandInput: cmdInput,
+        errorMessage: 'ACP harness profiles require a command.',
+      })
+      const acpErrorRow = acpLines.findIndex((line) =>
+        stripTerminalSequences(line).includes('╳╳ ACP harness profiles require a command.'),
+      )
+      const acpCommandRow = acpLines.findIndex((line) =>
+        /^.\s+Command\s+/.test(stripTerminalSequences(line)),
+      )
+      expect(acpCommandRow).toBeGreaterThan(3)
+      expect(acpErrorRow).toBeGreaterThan(acpCommandRow)
+      const acpHits = buildAddProfileHits(acpLines, 'acp', width)
+      expect(acpHits.filter((hit) => hit.row === acpErrorRow)).toEqual([])
+      expect(
+        acpHits.some(
+          (hit) =>
+            hit.row === acpCommandRow && hit.id.kind === 'add-field' && hit.id.field === 'command',
+        ),
+      ).toBe(true)
     }
   })
 })
