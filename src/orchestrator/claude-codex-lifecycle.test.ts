@@ -144,14 +144,18 @@ process.on('SIGTERM', () => {
 })
 
 let _logSeq = 0
-function writeInvocationLog(logDir, record) {
-  fs.mkdirSync(logDir, { recursive: true })
+function nextLogFileName() {
   _logSeq += 1
-  const name = String(Date.now()).padStart(14, '0') + '-' + String(process.pid).padStart(7, '0') + '-' + String(_logSeq).padStart(4, '0') + '.json'
+  return String(Date.now()).padStart(14, '0') + '-' + String(process.pid).padStart(7, '0') + '-' + String(_logSeq).padStart(4, '0') + '.json'
+}
+function writeInvocationLog(logDir, record, existingName) {
+  fs.mkdirSync(logDir, { recursive: true })
+  const name = existingName || nextLogFileName()
   const tmpFile = path.join(logDir, name + '.tmp')
   const finalFile = path.join(logDir, name)
   fs.writeFileSync(tmpFile, JSON.stringify(record) + '\\n', 'utf8')
   fs.renameSync(tmpFile, finalFile)
+  return name
 }
 
 async function waitForChildrenLogged(logDir, expectedIds, timeoutMs = 8000) {
@@ -432,6 +436,10 @@ process.stdin.on('end', async () => {
           body: 'Codex follow-up finding: reduced peak heap by 40%.',
         }, record.mcpCalls)
         fs.writeFileSync(path.join(process.cwd(), 'followup-note.txt'), 'codex-followup-ok\\n', 'utf8')
+        const preLogName = writeInvocationLog(
+          ${JSON.stringify(logPath)},
+          { ...record, mcpCalls: [...record.mcpCalls, { tool: 'propose_solution', ok: true }] },
+        )
         await callMcp(mcpUrl, 'propose_solution', {
           summary: 'Codex follow-up solution tightened memory budget',
           artifacts: ['followup-note.txt'],
@@ -440,7 +448,7 @@ process.stdin.on('end', async () => {
           type: 'item.completed',
           item: { id: 'msg_fu', type: 'agent_message', text: 'Codex follow-up complete.' },
         })
-        writeInvocationLog(${JSON.stringify(logPath)}, record)
+        writeInvocationLog(${JSON.stringify(logPath)}, record, preLogName)
         send({
           type: 'turn.completed',
           usage: { input_tokens: 510, output_tokens: 72, cost_usd: 0.005 },
@@ -487,6 +495,10 @@ process.stdin.on('end', async () => {
           'codex-synthesized:' + String((readRes.messages || []).length) + '\\n',
           'utf8',
         )
+        const preLogName = writeInvocationLog(
+          ${JSON.stringify(logPath)},
+          { ...record, mcpCalls: [...record.mcpCalls, { tool: 'propose_solution', ok: true }] },
+        )
         await callMcp(mcpUrl, 'propose_solution', {
           summary: 'Codex a0 synthesized specialist findings into winning solution',
           artifacts: ['wave1-solution.txt'],
@@ -495,7 +507,7 @@ process.stdin.on('end', async () => {
           type: 'item.completed',
           item: { id: 'msg_wake', type: 'agent_message', text: 'Synthesized proposal submitted.' },
         })
-        writeInvocationLog(${JSON.stringify(logPath)}, record)
+        writeInvocationLog(${JSON.stringify(logPath)}, record, preLogName)
         send({
           type: 'turn.completed',
           usage: { input_tokens: 760, output_tokens: 90, cost_usd: 0.007 },
