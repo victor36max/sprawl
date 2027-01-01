@@ -19,6 +19,7 @@ import {
   type SwarmOrchestratorOptions,
 } from '@/orchestrator/types'
 import {
+  collectRunPriorDeadEnds,
   DEFAULT_CHANNEL_NAMES,
   LEAD_COORDINATOR_AGENT_ID,
   nowIso,
@@ -390,6 +391,11 @@ export async function synthesizeDiverseChildren(params: {
     params.run.id,
     DEFAULT_CHANNEL_NAMES.deadEnds,
   )
+  const prunedAgents = params.store.listAgents(params.run.id, { status: 'pruned' })
+  const priorDeadEnds = collectRunPriorDeadEnds({
+    deadEndMessages: deadEnds,
+    prunedAgents,
+  })
 
   const validate = (candidate: readonly SpawnChildSpec[]): boolean =>
     validateSpawnDiversity({
@@ -397,6 +403,7 @@ export async function synthesizeDiverseChildren(params: {
       parent: params.parent,
       totalAgentsInRun,
       existingChildren,
+      priorDeadEnds,
       children: candidate,
     }).ok
 
@@ -475,6 +482,7 @@ export async function synthesizeDiverseChildren(params: {
     parent: params.parent,
     totalAgentsInRun,
     existingChildren,
+    priorDeadEnds,
     targetCount,
   })
 }

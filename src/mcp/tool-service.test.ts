@@ -1080,4 +1080,428 @@ describe('SprawlToolService stateful lifecycle', () => {
       store.close()
     }
   })
+
+  it('persists structured #dead-ends metadata (root_cause, evidence, reopen_if) with backward-compatible defaults and rejects them on non-dead-end channels', async () => {
+    const { store, run, a1 } = createFixture()
+    const service = new SprawlToolService({ store })
+
+    try {
+      // 1. Spawn a child under a1 so we can prune it with explicit structured fields
+      const spawn1 = await service.spawnChildren(
+        { runId: run.id, agentId: a1.id },
+        {
+          children: [
+            {
+              hypothesis: 'Use fixed static slab pool for request frames',
+              angle: 'Contiguous 4KB preallocated buffer',
+            },
+            {
+              hypothesis: 'Compress wire frames with custom Huffman table',
+              angle: 'Frequency-coded frame dictionary',
+            },
+          ],
+        },
+      )
+      const slabChild = spawn1.children[0]!
+      const huffmanChild = spawn1.children[1]!
+
+      const prunedStructured = await service.pruneBranch(
+        { runId: run.id, agentId: a1.id },
+        {
+          child_agent_id: slabChild.id,
+          reason: 'p99 latency regressed under load',
+          root_cause: 'Slab pool exhaustion causes head-of-line queueing past 64 requests',
+          evidence: 'bench/slab.test.ts p99=88ms vs 18ms baseline',
+          reopen_if: 'Dynamic spillover allocator is added or concurrency <= 16',
+        },
+      )
+      expect(prunedStructured.deadEndsMessage?.metadata).toMatchObject({
+        type: 'branch_pruned',
+        deadEnd: {
+          hypothesis: 'Use fixed static slab pool for request frames',
+          angle: 'Contiguous 4KB preallocated buffer',
+          rootCause: 'Slab pool exhaustion causes head-of-line queueing past 64 requests',
+          evidence: 'bench/slab.test.ts p99=88ms vs 18ms baseline',
+          reopenIf: 'Dynamic spillover allocator is added or concurrency <= 16',
+          targetAgentId: slabChild.id,
+          source: 'prune_branch',
+        },
+      })
+      expect(prunedStructured.deadEndsMessage?.body).toContain('Root Cause:')
+      expect(prunedStructured.deadEndsMessage?.body).toContain('Evidence:')
+      expect(prunedStructured.deadEndsMessage?.body).toContain('Reopen If:')
+
+      // 2. Backward-compatible prune_branch omitting optional structured fields backfills defaults
+      const prunedDefault = await service.pruneBranch(
+        { runId: run.id, agentId: a1.id },
+        {
+          child_agent_id: huffmanChild.id,
+          reason: 'CPU overhead exceeded bandwidth savings',
+        },
+      )
+      expect(prunedDefault.deadEndsMessage?.metadata).toMatchObject({
+        deadEnd: {
+          hypothesis: 'Compress wire frames with custom Huffman table',
+          rootCause: 'CPU overhead exceeded bandwidth savings',
+          source: 'prune_branch',
+        },
+      })
+
+      // 3. post_message to dead-ends persists structured fields in metadata.deadEnd
+      const postedDeadEnd = await service.postMessage(
+        { runId: run.id, agentId: a1.id },
+        {
+          channel: 'dead-ends',
+          body: 'Bloom filter precheck fails at 1M entries',
+          root_cause: '10-bit hash saturates above 12% load factor',
+          evidence: 'src/bloom.test.ts false-positive rate 19%',
+          reopen_if: 'Memory budget raised above 256MB',
+        },
+      )
+      expect(postedDeadEnd.message.metadata).toMatchObject({
+        deadEnd: {
+          hypothesis: 'Bloom filter precheck fails at 1M entries',
+          rootCause: '10-bit hash saturates above 12% load factor',
+          evidence: 'src/bloom.test.ts false-positive rate 19%',
+          reopenIf: 'Memory budget raised above 256MB',
+          source: 'post_message',
+        },
+      })
+
+      // 4. Structured dead-end fields on non-dead-ends channels are rejected with INVALID_INPUT
+      await expect(
+        service.postMessage(
+          { runId: run.id, agentId: a1.id },
+          {
+            channel: 'findings',
+            body: 'Valid finding',
+            root_cause: 'Should not be accepted on findings',
+          },
+        ),
+      ).rejects.toMatchObject({ code: 'INVALID_INPUT' })
+    } finally {
+      store.close()
+    }
+  })
+
+  it('blocks cross-tree cousin and follow-up wave duplicates against #dead-ends and records explicit overrides', async () => {
+    const { store, run, a1, a2 } = createFixture({ maxDepth: 3, maxAgents: 12 })
+    const onChildrenSpawned = vi.fn()
+    const service = new SprawlToolService({
+      store,
+      callbacks: { onChildrenSpawned },
+    })
+
+    try {
+      // Wave 1: a1 spawns a1.1 -> a1.1 spawns a1.1.1 -> a1 prunes a1.1 (taking a1.1.1 down too)
+      const a1Spawn = await service.spawnChildren(
+        { runId: run.id, agentId: a1.id },
+        {
+          children: [
+            {
+              hypothesis: 'Use fixed static slab pool for request frames',
+              angle: 'Contiguous 4KB preallocated arena',
+            },
+          ],
+        },
+      )
+      const a1Child = a1Spawn.children[0]!
+      store.transitionAgentStatus(a1Child.id, 'running')
+
+      const grandSpawn = await service.spawnChildren(
+        { runId: run.id, agentId: a1Child.id },
+        {
+          children: [
+            {
+              hypothesis: 'Pin hugepage mmap buffers for slab storage',
+              angle: 'Linux MAP_HUGETLB backing',
+            },
+          ],
+        },
+      )
+      expect(grandSpawn.children).toHaveLength(1)
+
+      const pruneRes = await service.pruneBranch(
+        { runId: run.id, agentId: a1.id },
+        {
+          child_agent_id: a1Child.id,
+          reason: 'Slab pool regressed p99 tail latency',
+          root_cause: 'Fixed slab pool exhausts under 64 concurrent requests',
+          evidence: 'bench/slab.test.ts p99=91ms',
+          reopen_if: 'Dynamic spillover queue is added or concurrency <= 16',
+        },
+      )
+      const deadEndMsgId = pruneRes.deadEndsMessage!.id
+
+      // Parallel cousin a2 tries to duplicate pruned a1.1 -> rejected with DIVERSITY_VIOLATION citing dead-end ID and reopen_if
+      await expect(
+        service.spawnChildren(
+          { runId: run.id, agentId: a2.id },
+          {
+            children: [
+              {
+                hypothesis: 'Use fixed static slab pool for request frames',
+                angle: 'Preallocated frame memory cache',
+              },
+            ],
+          },
+        ),
+      ).rejects.toMatchObject({
+        code: 'DIVERSITY_VIOLATION',
+        message: expect.stringContaining(`#${String(deadEndMsgId)}`),
+      })
+
+      // Parallel cousin a2 tries to duplicate pruned descendant a1.1.1 -> ALSO rejected citing parent prune dead-end ID
+      await expect(
+        service.spawnChildren(
+          { runId: run.id, agentId: a2.id },
+          {
+            children: [
+              {
+                hypothesis: 'Pin hugepage mmap buffers for slab storage',
+                angle: 'Kernel hugepage table allocation',
+              },
+            ],
+          },
+        ),
+      ).rejects.toMatchObject({
+        code: 'DIVERSITY_VIOLATION',
+        message: expect.stringContaining('Dynamic spillover queue is added or concurrency <= 16'),
+      })
+
+      // Cousin a2 explicitly overrides dead-end #deadEndMsgId with non-empty override_reason -> succeeds & records override event/metadata
+      const overrideSpawn = await service.spawnChildren(
+        { runId: run.id, agentId: a2.id },
+        {
+          children: [
+            {
+              hypothesis: 'Use fixed static slab pool for request frames',
+              angle: 'Hybrid slab pool with overflow heap fallback',
+              override_dead_end_id: deadEndMsgId,
+              override_reason: 'Overflow heap fallback added so concurrency > 64 no longer queues',
+            },
+          ],
+        },
+      )
+      expect(overrideSpawn.children).toHaveLength(1)
+      const reopenedChildId = overrideSpawn.children[0]!.id
+      expect(overrideSpawn.deadEndOverrides).toEqual([
+        {
+          childAgentId: reopenedChildId,
+          deadEndId: String(deadEndMsgId),
+          deadEndMessageId: deadEndMsgId,
+          overrideReason: 'Overflow heap fallback added so concurrency > 64 no longer queues',
+          reopenIf: 'Dynamic spillover queue is added or concurrency <= 16',
+        },
+      ])
+
+      const overrideEvents = store.listEvents(run.id, { kind: 'dead_end_overridden' })
+      expect(overrideEvents).toHaveLength(1)
+      expect(overrideEvents[0]?.payload).toMatchObject({
+        parentId: a2.id,
+        childAgentId: reopenedChildId,
+        deadEndId: String(deadEndMsgId),
+        deadEndMessageId: deadEndMsgId,
+        overrideReason: 'Overflow heap fallback added so concurrency > 64 no longer queues',
+      })
+
+      const spawnEvents = store.listEvents(run.id, { kind: 'children_spawned' })
+      const latestSpawnEvent = spawnEvents[spawnEvents.length - 1]
+      expect(latestSpawnEvent?.payload['deadEndOverrides']).toEqual(overrideSpawn.deadEndOverrides)
+
+      // Earlier-wave post_message dead-end also blocks later-wave spawns
+      const wave1Post = await service.postMessage(
+        { runId: run.id, agentId: a1.id },
+        {
+          channel: 'dead-ends',
+          body: 'Use bloom filter precheck for SQLite key lookup',
+          root_cause: 'False positive rate exceeded 15% at 1M rows',
+          reopen_if: 'Memory cap increases past 512MB',
+        },
+      )
+      await expect(
+        service.spawnChildren(
+          { runId: run.id, agentId: a2.id },
+          {
+            children: [
+              {
+                hypothesis: 'Use bloom filter precheck for SQLite key lookup',
+                angle: 'Bitset probabilistic index filter',
+              },
+            ],
+          },
+        ),
+      ).rejects.toMatchObject({
+        code: 'DIVERSITY_VIOLATION',
+        message: expect.stringContaining(`#${String(wave1Post.message.id)}`),
+      })
+    } finally {
+      store.close()
+    }
+  })
+
+  it('avoids override deadlock across (a) worker post_message + parent prune_branch and (b) override -> second prune -> second override', async () => {
+    const { store, run, a1, a2 } = createFixture({ maxDepth: 3, maxAgents: 16 })
+    const service = new SprawlToolService({ store })
+
+    try {
+      // (a) a1 spawns a1.1; worker a1.1 posts #dead-ends (#postId) AND parent a1 prunes a1.1 (#firstPruneId) on the same hypothesis
+      const initialSpawn = await service.spawnChildren(
+        { runId: run.id, agentId: a1.id },
+        {
+          children: [
+            {
+              hypothesis: 'Use static slab pool allocator for request frames',
+              angle: 'Fixed 4KB contiguous slab ring',
+            },
+          ],
+        },
+      )
+      const firstChild = initialSpawn.children[0]!
+      store.transitionAgentStatus(firstChild.id, 'running')
+
+      const workerPost = await service.postMessage(
+        { runId: run.id, agentId: firstChild.id },
+        {
+          channel: 'dead-ends',
+          body: 'Use static slab pool allocator for request frames',
+          root_cause: 'Worker observed queue stalls at 64 concurrent requests',
+          evidence: 'bench/slab.test.ts p99=84ms',
+          reopen_if: 'Spillover queue added',
+        },
+      )
+      const firstPrune = await service.pruneBranch(
+        { runId: run.id, agentId: a1.id },
+        {
+          child_agent_id: firstChild.id,
+          reason: 'Confirmed tail latency regression under concurrency',
+          root_cause: 'Fixed slab pool exhausts past 64 concurrent requests',
+          evidence: 'bench/slab.test.ts p99=88ms',
+          reopen_if: 'Dynamic spillover queue is added or max concurrency <= 16',
+        },
+      )
+      const workerPostId = workerPost.message.id
+      const firstPruneId = firstPrune.deadEndsMessage!.id
+      expect(firstPruneId).toBeGreaterThan(workerPostId)
+
+      // Un-overridden spawn cites the latest authoritative dead-end (#firstPruneId)
+      await expect(
+        service.spawnChildren(
+          { runId: run.id, agentId: a2.id },
+          {
+            children: [
+              {
+                hypothesis: 'Use static slab pool allocator for request frames',
+                angle: 'Hybrid spillover slab pool with 16-request cap',
+              },
+            ],
+          },
+        ),
+      ).rejects.toMatchObject({
+        code: 'DIVERSITY_VIOLATION',
+        message: expect.stringContaining(`#${String(firstPruneId)}`),
+      })
+
+      // Passing stale worker post ID (#workerPostId) is rejected citing #firstPruneId
+      await expect(
+        service.spawnChildren(
+          { runId: run.id, agentId: a2.id },
+          {
+            children: [
+              {
+                hypothesis: 'Use static slab pool allocator for request frames',
+                angle: 'Hybrid spillover slab pool with 16-request cap',
+                override_dead_end_id: workerPostId,
+                override_reason: 'Stale override targeting earlier worker post',
+              },
+            ],
+          },
+        ),
+      ).rejects.toMatchObject({
+        code: 'DIVERSITY_VIOLATION',
+        message: expect.stringContaining(`#${String(firstPruneId)}`),
+      })
+
+      // Passing latest ID (#firstPruneId) supersedes #workerPostId and succeeds
+      const firstOverrideSpawn = await service.spawnChildren(
+        { runId: run.id, agentId: a1.id },
+        {
+          children: [
+            {
+              hypothesis: 'Use static slab pool allocator for request frames',
+              angle: 'Hybrid spillover slab pool with 16-request cap',
+              override_dead_end_id: firstPruneId,
+              override_reason: 'Dynamic spillover queue implemented for >16 concurrency',
+            },
+          ],
+        },
+      )
+      expect(firstOverrideSpawn.children).toHaveLength(1)
+      expect(firstOverrideSpawn.deadEndOverrides?.[0]?.deadEndMessageId).toBe(firstPruneId)
+      const secondAttemptChild = firstOverrideSpawn.children[0]!
+      store.transitionAgentStatus(secondAttemptChild.id, 'running')
+
+      // (b) Second attempt also fails and is pruned with a NEW reopen_if -> #secondPruneId
+      const secondPrune = await service.pruneBranch(
+        { runId: run.id, agentId: a1.id },
+        {
+          child_agent_id: secondAttemptChild.id,
+          reason: 'Spillover slabs still fragmented after 10-minute soak',
+          root_cause: 'Uncompacted spillover chunks exhaust arena pages',
+          evidence: 'soak/slab-frag.test.ts RSS +420MB',
+          reopen_if: 'Per-worker arena compaction is implemented',
+        },
+      )
+      const secondPruneId = secondPrune.deadEndsMessage!.id
+      expect(secondPruneId).toBeGreaterThan(firstPruneId)
+
+      // Stale override using #firstPruneId is rejected citing #secondPruneId and its new reopen_if
+      await expect(
+        service.spawnChildren(
+          { runId: run.id, agentId: a1.id },
+          {
+            children: [
+              {
+                hypothesis: 'Use static slab pool allocator for request frames',
+                angle: 'Compacting per-worker slab arena',
+                override_dead_end_id: firstPruneId,
+                override_reason: 'Reusing stale first prune ID',
+              },
+            ],
+          },
+        ),
+      ).rejects.toMatchObject({
+        code: 'DIVERSITY_VIOLATION',
+        message: expect.stringContaining(`#${String(secondPruneId)}`),
+      })
+
+      // Second override using #secondPruneId succeeds under the SAME parent (skipping both pruned children)
+      const secondOverrideSpawn = await service.spawnChildren(
+        { runId: run.id, agentId: a1.id },
+        {
+          children: [
+            {
+              hypothesis: 'Use static slab pool allocator for request frames',
+              angle: 'Compacting per-worker slab arena',
+              override_dead_end_id: secondPruneId,
+              override_reason: 'Per-worker arena compaction added and verified under soak test',
+            },
+          ],
+        },
+      )
+      expect(secondOverrideSpawn.children).toHaveLength(1)
+      expect(secondOverrideSpawn.deadEndOverrides).toEqual([
+        {
+          childAgentId: secondOverrideSpawn.children[0]!.id,
+          deadEndId: String(secondPruneId),
+          deadEndMessageId: secondPruneId,
+          overrideReason: 'Per-worker arena compaction added and verified under soak test',
+          reopenIf: 'Per-worker arena compaction is implemented',
+        },
+      ])
+      expect(store.listEvents(run.id, { kind: 'dead_end_overridden' })).toHaveLength(2)
+    } finally {
+      store.close()
+    }
+  })
 })

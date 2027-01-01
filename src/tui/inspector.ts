@@ -29,6 +29,7 @@ import { type ExposureTheme, padLinesToMinRows } from './theme'
 import {
   type AgentNodeView,
   type ChannelMessageView,
+  type DeadEndDetailsView,
   type ExposureState,
   hasResultTab,
   type InspectorTab,
@@ -321,6 +322,43 @@ interface RenderSheetOptions {
   readonly showMentionsHeader?: boolean
 }
 
+function renderDeadEndStructuredLines(
+  deadEnd: DeadEndDetailsView,
+  proseWidth: number,
+  innerWidth: number,
+  surfaceBg: 'Z4' | 'FILTRATION_SHEET_BG',
+  theme: ExposureTheme,
+): string[] {
+  const rows: Array<{
+    readonly label: string
+    readonly value: string
+    readonly valueToken: 'Z8' | 'Z9'
+  }> = []
+
+  const rootCause = deadEnd.rootCause.trim()
+  if (rootCause.length > 0) {
+    rows.push({ label: 'Root Cause:', value: rootCause, valueToken: 'Z9' })
+  }
+  const evidence = deadEnd.evidence?.trim()
+  if (evidence !== undefined && evidence.length > 0) {
+    rows.push({ label: 'Evidence:', value: evidence, valueToken: 'Z8' })
+  }
+  const reopenIf = deadEnd.reopenIf?.trim()
+  if (reopenIf !== undefined && reopenIf.length > 0) {
+    rows.push({ label: 'Reopen If:', value: reopenIf, valueToken: 'Z9' })
+  }
+
+  const lines: string[] = []
+  for (const row of rows) {
+    const labeled = `${theme.style(row.label, 'Z10', undefined, { bold: true })} ${theme.style(row.value, row.valueToken)}`
+    const wrapped = wrapTextWithAnsi(labeled, proseWidth)
+    for (const line of wrapped) {
+      lines.push(theme.paintLine(line, innerWidth, surfaceBg))
+    }
+  }
+  return lines
+}
+
 function renderSheetLines(
   message: ChannelMessageView,
   width: number,
@@ -368,18 +406,37 @@ function renderSheetLines(
     }
   }
 
-  const md = new Markdown(message.body, 0, 0, theme.markdownTheme(surfaceBg), {
-    color: (text: string) => theme.style(text, 'Z9'),
-  })
-  const bodyLines = md.render(proseWidth)
-  for (const bodyLine of bodyLines) {
-    const highlightedLine = highlightMentionsInAnsiLine(bodyLine, theme, {
-      bgToken: surfaceBg,
-      restoreFgToken: 'Z9',
-      ...(options.knownAgentIds !== undefined ? { knownAgentIds: options.knownAgentIds } : {}),
-      passive,
+  const hasBody = message.body.trim().length > 0
+  if (hasBody) {
+    const md = new Markdown(message.body, 0, 0, theme.markdownTheme(surfaceBg), {
+      color: (text: string) => theme.style(text, 'Z9'),
     })
-    contentLines.push(theme.paintLine(highlightedLine, innerWidth, surfaceBg))
+    const bodyLines = md.render(proseWidth)
+    for (const bodyLine of bodyLines) {
+      const highlightedLine = highlightMentionsInAnsiLine(bodyLine, theme, {
+        bgToken: surfaceBg,
+        restoreFgToken: 'Z9',
+        ...(options.knownAgentIds !== undefined ? { knownAgentIds: options.knownAgentIds } : {}),
+        passive,
+      })
+      contentLines.push(theme.paintLine(highlightedLine, innerWidth, surfaceBg))
+    }
+  }
+
+  if (message.deadEnd !== undefined) {
+    const structuredLines = renderDeadEndStructuredLines(
+      message.deadEnd,
+      proseWidth,
+      innerWidth,
+      surfaceBg,
+      theme,
+    )
+    if (structuredLines.length > 0) {
+      if (hasBody) {
+        contentLines.push(theme.paintLine('', innerWidth, surfaceBg))
+      }
+      contentLines.push(...structuredLines)
+    }
   }
 
   if (!framed) {

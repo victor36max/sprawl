@@ -1120,4 +1120,176 @@ describe('cli/tui-projection', () => {
       store.close()
     }
   })
+
+  it('projects structured #dead-ends metadata (rootCause, evidence, reopenIf) while keeping legacy plain #dead-ends compatible', () => {
+    const root = makeTempDir('sprawl-proj-dead-ends-')
+    const runDir = resolveRunDirectory('run-proj-dead-ends', { cwd: root, homeDir: root })
+    const store = SprawlStore.openForRunDir(runDir, {
+      clock: () => new Date('2026-12-30T11:00:00.000Z'),
+    })
+
+    try {
+      const { run, channels } = store.createRun({
+        id: 'run-proj-dead-ends',
+        prompt: 'Structured dead-ends projection test',
+        mode: 'non-repo',
+        workspaceMode: 'sandbox',
+        rootPath: root,
+        branchFactor: 2,
+        maxDepth: 2,
+        maxAgents: 6,
+        maxConcurrent: 2,
+      })
+
+      const a0 = store.createAgent({
+        id: 'a0',
+        runId: run.id,
+        depth: 0,
+        hypothesis: 'Root lead',
+        angle: 'Coord',
+        profileName: 'agy',
+        harness: 'agy',
+        status: 'running',
+        workspacePath: root,
+        scopedChannelId: channels.rootScoped.id,
+      })
+
+      const msg1 = store.postChannelMessage({
+        runId: run.id,
+        channelId: channels.deadEnds.id,
+        senderAgentId: a0.id,
+        senderLabel: 'a0 (agy)',
+        body: '[Pruned Branch] a1',
+        metadata: {
+          type: 'branch_pruned',
+          deadEnd: {
+            hypothesis: 'Static slab pool allocator',
+            angle: 'Fixed 4KB slab ring',
+            rootCause: 'Tail queueing at 64 concurrent requests',
+            evidence: 'bench/slab.test.ts p99=88ms',
+            reopenIf: 'Dynamic spillover queue is added',
+            targetAgentId: 'a1',
+            prunedAgentIds: ['a1', 'a1.1'],
+            source: 'prune_branch',
+          },
+        },
+      })
+
+      const msg2 = store.postChannelMessage({
+        runId: run.id,
+        channelId: channels.deadEnds.id,
+        senderAgentId: a0.id,
+        senderLabel: 'a0 (agy)',
+        body: 'Bloom filter precheck fails above 1M entries',
+        metadata: {
+          deadEnd: {
+            hypothesis: 'Bloom filter precheck fails above 1M entries',
+            rootCause: '10-bit hash saturates past 12% load factor',
+            evidence: 'bloom.test.ts fp=19%',
+            reopenIf: 'Memory budget >= 512MB',
+            source: 'post_message',
+          },
+        },
+      })
+
+      const msgPlainSingle = store.postChannelMessage({
+        runId: run.id,
+        channelId: channels.deadEnds.id,
+        senderAgentId: a0.id,
+        senderLabel: 'a0 (agy)',
+        body: 'Static cache OOMs at 100k keys',
+        metadata: {
+          deadEnd: {
+            hypothesis: 'Static cache OOMs at 100k keys',
+            rootCause: 'Static cache OOMs at 100k keys',
+            reopenIf: 'New evidence or changed constraints invalidate the recorded root cause',
+            source: 'post_message',
+          },
+        },
+      })
+
+      const msgPlainMulti = store.postChannelMessage({
+        runId: run.id,
+        channelId: channels.deadEnds.id,
+        senderAgentId: a0.id,
+        senderLabel: 'a0 (agy)',
+        body: 'Static cache OOMs at 100k keys\nTested 64MB and 128MB caps, both failed.',
+        metadata: {
+          deadEnd: {
+            hypothesis: 'Static cache OOMs at 100k keys',
+            rootCause: 'Static cache OOMs at 100k keys Tested 64MB and 128MB caps, both failed.',
+            reopenIf: 'New evidence or changed constraints invalidate the recorded root cause',
+            source: 'post_message',
+          },
+        },
+      })
+
+      store.postChannelMessage({
+        runId: run.id,
+        channelId: channels.deadEnds.id,
+        senderAgentId: a0.id,
+        senderLabel: 'a0 (agy)',
+        body: 'Plain legacy dead-end note',
+      })
+
+      const projected = projectStoreChannels({
+        store,
+        runId: run.id,
+        channels: store.getChannelsByRun(run.id),
+        workerById: new Map([[a0.id, a0]]),
+        leadingAgentId: null,
+        nowMs: Date.parse('2026-12-30T11:05:00.000Z'),
+      })
+
+      expect(projected.deadEnds).toHaveLength(5)
+      expect(projected.deadEnds[0]).toMatchObject({
+        id: msg1.id,
+        title: 'Static slab pool allocator',
+        statusTag: `#${String(msg1.id)} · 5m ago`,
+        body: 'Pruned `a1` · Angle: Fixed 4KB slab ring · 2 agents pruned',
+        deadEnd: {
+          hypothesis: 'Static slab pool allocator',
+          rootCause: 'Tail queueing at 64 concurrent requests',
+          evidence: 'bench/slab.test.ts p99=88ms',
+          reopenIf: 'Dynamic spillover queue is added',
+        },
+      })
+      expect(projected.deadEnds[1]).toMatchObject({
+        id: msg2.id,
+        title: 'Bloom filter precheck fails above 1M entries',
+        body: '',
+        deadEnd: {
+          hypothesis: 'Bloom filter precheck fails above 1M entries',
+          rootCause: '10-bit hash saturates past 12% load factor',
+          evidence: 'bloom.test.ts fp=19%',
+          reopenIf: 'Memory budget >= 512MB',
+        },
+      })
+      // Plain post_message omitting structured fields does not duplicate title/body into Root Cause
+      expect(projected.deadEnds[2]).toMatchObject({
+        id: msgPlainSingle.id,
+        title: 'Static cache OOMs at 100k keys',
+        body: '',
+        deadEnd: {
+          hypothesis: 'Static cache OOMs at 100k keys',
+          rootCause: '',
+          reopenIf: 'New evidence or changed constraints invalidate the recorded root cause',
+        },
+      })
+      expect(projected.deadEnds[3]).toMatchObject({
+        id: msgPlainMulti.id,
+        title: 'Static cache OOMs at 100k keys',
+        body: 'Tested 64MB and 128MB caps, both failed.',
+        deadEnd: {
+          hypothesis: 'Static cache OOMs at 100k keys',
+          rootCause: '',
+          reopenIf: 'New evidence or changed constraints invalidate the recorded root cause',
+        },
+      })
+      expect(projected.deadEnds[4]?.deadEnd).toBeUndefined()
+      expect(projected.deadEnds[4]?.body).toBe('Plain legacy dead-end note')
+    } finally {
+      store.close()
+    }
+  })
 })

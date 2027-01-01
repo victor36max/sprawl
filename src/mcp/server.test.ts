@@ -604,4 +604,123 @@ describe('LocalMcpServer end-to-end over Streamable HTTP and stdio', () => {
     const healthAfterRecovery = await fetch(`${server.baseUrl}/health`)
     expect(healthAfterRecovery.status).toBe(200)
   })
+
+  it('supports structured #dead-ends fields and override_dead_end_id escape hatch over real MCP HTTP transport', async () => {
+    const { store, run, a1, a2 } = createDiskFixture()
+    const service = new SprawlToolService({ store })
+    const server = await startLocalMcpServer({ service, defaultRunId: run.id })
+    cleanups.push(() => server.close())
+
+    const connA1 = await connectHttpClient(server.getAgentEndpointUrl(a1.id))
+    const connA2 = await connectHttpClient(server.getAgentEndpointUrl(a2.id))
+    cleanups.push(
+      () => connA1.close(),
+      () => connA2.close(),
+    )
+
+    // 1. a1 posts structured #dead-ends via MCP post_message
+    const postRes = await connA1.client.callTool({
+      name: 'post_message',
+      arguments: {
+        channel: 'dead-ends',
+        body: 'Replace WAL journal with in-memory snapshot buffer',
+        root_cause: 'Crash recovery loses committed writes on SIGKILL',
+        evidence: 'src/store/recovery.test.ts lost 14 rows',
+        reopen_if: 'Durability requirement is explicitly relaxed',
+      },
+    })
+    const parsedPost = parseCallToolResult(postRes)
+    expect(parsedPost.isError).toBe(false)
+    const postData = z
+      .object({
+        message: z.object({
+          id: z.number(),
+          metadata: z.object({
+            deadEnd: z.object({
+              hypothesis: z.string(),
+              rootCause: z.string(),
+              evidence: z.string(),
+              reopenIf: z.string(),
+            }),
+          }),
+        }),
+      })
+      .parse(parsedPost.data)
+    const deadEndId = postData.message.id
+    expect(postData.message.metadata.deadEnd.reopenIf).toBe(
+      'Durability requirement is explicitly relaxed',
+    )
+
+    // 2. a2 tries to spawn near-duplicate -> MCP returns isError DIVERSITY_VIOLATION citing dead-end ID & reopen_if
+    const blockedRes = await connA2.client.callTool({
+      name: 'spawn_children',
+      arguments: {
+        children: [
+          {
+            hypothesis: 'Replace WAL journal with in-memory snapshot buffer',
+            angle: 'RAM ring buffer write-ahead bypass',
+          },
+        ],
+      },
+    })
+    const parsedBlocked = parseCallToolResult(blockedRes)
+    expect(parsedBlocked.isError).toBe(true)
+    const blockedErr = errorPayloadSchema.parse(parsedBlocked.data).error
+    expect(blockedErr.code).toBe('DIVERSITY_VIOLATION')
+    expect(blockedErr.message).toContain(`#${String(deadEndId)}`)
+    expect(blockedErr.message).toContain('Durability requirement is explicitly relaxed')
+
+    // 3. a2 retries with override_dead_end_id + override_reason -> succeeds via MCP
+    const overrideRes = await connA2.client.callTool({
+      name: 'spawn_children',
+      arguments: {
+        children: [
+          {
+            hypothesis: 'Replace WAL journal with in-memory snapshot buffer',
+            angle: 'Ephemeral dry-run mode snapshot buffer',
+            override_dead_end_id: deadEndId,
+            override_reason: 'User enabled --ephemeral dry-run relaxing crash durability',
+          },
+        ],
+      },
+    })
+    const parsedOverride = parseCallToolResult(overrideRes)
+    expect(parsedOverride.isError).toBe(false)
+
+    // 4. a2 prunes that child with structured root_cause / evidence / reopen_if via MCP prune_branch
+    const spawnedChildId = z
+      .object({ children: z.array(z.object({ id: z.string() })) })
+      .parse(parsedOverride.data).children[0]!.id
+    const pruneRes = await connA2.client.callTool({
+      name: 'prune_branch',
+      arguments: {
+        child_agent_id: spawnedChildId,
+        reason: 'Memory footprint exceeded 4GB limit',
+        root_cause: 'Unbounded in-memory WAL snapshot growth',
+        evidence: 'RSS peaked at 4.6GB during 10k-row test',
+        reopen_if: 'Bounded ring eviction is implemented',
+      },
+    })
+    const parsedPrune = parseCallToolResult(pruneRes)
+    expect(parsedPrune.isError).toBe(false)
+    expect(
+      z
+        .object({
+          deadEndsMessage: z.object({
+            metadata: z.object({
+              deadEnd: z.object({
+                rootCause: z.string(),
+                evidence: z.string(),
+                reopenIf: z.string(),
+              }),
+            }),
+          }),
+        })
+        .parse(parsedPrune.data).deadEndsMessage.metadata.deadEnd,
+    ).toEqual({
+      rootCause: 'Unbounded in-memory WAL snapshot growth',
+      evidence: 'RSS peaked at 4.6GB during 10k-row test',
+      reopenIf: 'Bounded ring eviction is implemented',
+    })
+  })
 })

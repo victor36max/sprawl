@@ -185,6 +185,7 @@ export {
   type ChatEntryKind,
   type CompletionSummaryView,
   type ComposerSubmitPayload,
+  type DeadEndDetailsView,
   type DeliverableCardView,
   type ExposureActions,
   type ExposureState,

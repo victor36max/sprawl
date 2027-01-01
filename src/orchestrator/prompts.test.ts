@@ -481,4 +481,109 @@ describe('orchestrator/prompts', () => {
     expect(proposalNotice).toContain('Explained root cause of prior run failure.')
     expect(proposalNotice).toContain('Artifacts: notes.md')
   })
+
+  it('renders #dead-ends as constructive anti-pheromone rules in initial, follow-up, and synthesizer prompts and avoids them in fallback children', () => {
+    const structuredDeadEnd: MessageRecord = {
+      id: 42,
+      runId: SAMPLE_RUN.id,
+      channelId: 'ch-dead-ends',
+      senderAgentId: 'a0',
+      senderLabel: 'a0 (agy)',
+      body: '[Pruned Branch] a1',
+      metadata: {
+        type: 'branch_pruned',
+        deadEnd: {
+          hypothesis: 'Static slab pool allocator',
+          angle: 'Fixed 4KB contiguous slab ring',
+          rootCause: 'Head-of-line blocking above 64 concurrent requests',
+          evidence: 'bench/slab.test.ts p99=84ms',
+          reopenIf: 'Dynamic spillover queue is added',
+          targetAgentId: 'a1',
+          source: 'prune_branch',
+        },
+      },
+      createdAt: SAMPLE_RUN.createdAt,
+    }
+
+    const legacyDeadEnd: MessageRecord = {
+      id: 43,
+      runId: SAMPLE_RUN.id,
+      channelId: 'ch-dead-ends',
+      senderAgentId: 'a2',
+      senderLabel: 'a2 (pi)',
+      body: 'Regex JSON parser failed on nested quotes',
+      metadata: null,
+      createdAt: SAMPLE_RUN.createdAt,
+    }
+
+    const workerInit = buildWorkerInitialPrompt({
+      run: SAMPLE_RUN,
+      agent: SAMPLE_AGENT,
+      parent: null,
+      findings: [],
+      deadEnds: [structuredDeadEnd, legacyDeadEnd],
+      resumed: false,
+    })
+
+    expect(workerInit).toContain(
+      '- [#42 · a0 (agy)] Avoid Static slab pool allocator — Root cause: Head-of-line blocking above 64 concurrent requests — Evidence: bench/slab.test.ts p99=84ms — Reopen ONLY if: Dynamic spillover queue is added',
+    )
+    expect(workerInit).toContain(
+      '- [#43 · a2 (pi)] Avoid Regex JSON parser failed on nested quotes — Root cause: Regex JSON parser failed on nested quotes — Evidence: none cited — Reopen ONLY if:',
+    )
+
+    const followUp = formatFollowUpTurnPrompt({
+      run: SAMPLE_RUN,
+      message: 'Try a new memory strategy',
+      maxBranch: 2,
+      remainingBudget: 4,
+      findings: [],
+      deadEnds: [structuredDeadEnd],
+      isFreshSynthesisLead: false,
+    })
+    expect(followUp).toContain(
+      'Avoid Static slab pool allocator — Root cause: Head-of-line blocking above 64 concurrent requests — Evidence: bench/slab.test.ts p99=84ms — Reopen ONLY if: Dynamic spillover queue is added',
+    )
+
+    const synth = buildSynthesizerPrompt({
+      run: SAMPLE_RUN,
+      parent: SAMPLE_AGENT,
+      existingChildren: [],
+      findings: [],
+      deadEnds: [structuredDeadEnd],
+      targetCount: 2,
+    })
+    expect(synth).toContain('Avoid Static slab pool allocator')
+    expect(synth).toContain('Reopen ONLY if: Dynamic spillover queue is added')
+
+    const priorDeadEnds = [
+      {
+        id: '42',
+        messageId: 42,
+        hypothesis:
+          'Isolate core failure mechanism through minimal reproducible harness [mercury branch 1]',
+        angle: 'Empirical fault localization and controlled ablation experiments',
+        reopenIf: 'New reproducer appears',
+        source: 'prune_branch' as const,
+      },
+    ]
+    const fallback = buildFallbackDiverseChildren({
+      run: SAMPLE_RUN,
+      parent: SAMPLE_AGENT,
+      totalAgentsInRun: 3,
+      existingChildren: [],
+      priorDeadEnds,
+      targetCount: 2,
+    })
+    expect(
+      validateSpawnDiversity({
+        run: SAMPLE_RUN,
+        parent: SAMPLE_AGENT,
+        totalAgentsInRun: 3,
+        existingChildren: [],
+        priorDeadEnds,
+        children: fallback,
+      }).ok,
+    ).toBe(true)
+  })
 })

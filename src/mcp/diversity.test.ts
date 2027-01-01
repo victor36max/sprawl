@@ -565,4 +565,336 @@ describe('diversity contract validator', () => {
     )
     expect(allUnhealthy).toHaveLength(3)
   })
+
+  it('rejects cross-tree near-duplicate spawns against prior #dead-ends and supports override_dead_end_id + override_reason escape hatch', () => {
+    const priorDeadEnds = [
+      {
+        id: '42',
+        messageId: 42,
+        hypothesis: 'Use static slab pool allocator for request buffers',
+        angle: 'Fixed 4KB contiguous slab ring',
+        rootCause: 'Head-of-line blocking under 64 concurrent requests',
+        evidence: 'bench/slab.test.ts p99=84ms',
+        reopenIf: 'Dynamic spillover queue is added or max concurrency <= 16',
+        targetAgentId: 'a1.1',
+        prunedAgentIds: ['a1.1'],
+        source: 'prune_branch' as const,
+      },
+    ]
+
+    // 1. Cousin spawn duplicating a prior dead-end fails with DIVERSITY_VIOLATION citing dead-end ID and reopen_if
+    const blocked = validateSpawnDiversity({
+      run: baseRun,
+      parent: { ...baseParent, id: 'a2' },
+      totalAgentsInRun: 4,
+      priorDeadEnds,
+      children: [
+        {
+          hypothesis: 'Use static slab pool allocator for request buffers',
+          angle: 'Preallocated slab frame cache',
+        },
+      ],
+    })
+    expect(blocked.ok).toBe(false)
+    if (!blocked.ok) {
+      expect(blocked.code).toBe('DIVERSITY_VIOLATION')
+      expect(blocked.message).toContain('#42')
+      expect(blocked.message).toContain('Dynamic spillover queue is added or max concurrency <= 16')
+      expect(blocked.message).toContain('override_dead_end_id')
+      expect(blocked.violations?.[0]).toMatchObject({
+        kind: 'dead_end_overlap',
+        deadEndId: '42',
+        deadEndMessageId: 42,
+        reopenIf: 'Dynamic spillover queue is added or max concurrency <= 16',
+      })
+    }
+
+    // 2. Supplying matching override_dead_end_id without override_reason still fails
+    const missingReason = validateSpawnDiversity({
+      run: baseRun,
+      parent: { ...baseParent, id: 'a2' },
+      totalAgentsInRun: 4,
+      priorDeadEnds,
+      children: [
+        {
+          hypothesis: 'Use static slab pool allocator for request buffers',
+          angle: 'Preallocated slab frame cache',
+          override_dead_end_id: 42,
+          override_reason: '   ',
+        },
+      ],
+    })
+    expect(missingReason.ok).toBe(false)
+    if (!missingReason.ok) {
+      expect(missingReason.code).toBe('DIVERSITY_VIOLATION')
+      expect(missingReason.violations?.[0]?.overrideError).toBe('missing_reason')
+      expect(missingReason.message).toContain('non-empty override_reason')
+    }
+
+    // 3. Supplying wrong override_dead_end_id fails with id_mismatch
+    const wrongId = validateSpawnDiversity({
+      run: baseRun,
+      parent: { ...baseParent, id: 'a2' },
+      totalAgentsInRun: 4,
+      priorDeadEnds,
+      children: [
+        {
+          hypothesis: 'Use static slab pool allocator for request buffers',
+          angle: 'Preallocated slab frame cache',
+          override_dead_end_id: 999,
+          override_reason: 'Concurrency cap was lowered to 8',
+        },
+      ],
+    })
+    expect(wrongId.ok).toBe(false)
+    if (!wrongId.ok) {
+      expect(wrongId.code).toBe('DIVERSITY_VIOLATION')
+      expect(wrongId.violations?.[0]?.overrideError).toBe('id_mismatch')
+      expect(wrongId.message).toContain('#42')
+    }
+
+    // 4. Supplying matching override_dead_end_id (numeric or "#42") + non-empty override_reason succeeds
+    // even when the parent also has the pruned child in existingChildren
+    for (const overrideId of [42, '42', '#42']) {
+      const overridden = validateSpawnDiversity({
+        run: baseRun,
+        parent: { ...baseParent, id: 'a1' },
+        totalAgentsInRun: 4,
+        existingChildren: [
+          {
+            id: 'a1.1',
+            hypothesis: 'Use static slab pool allocator for request buffers',
+            angle: 'Fixed 4KB contiguous slab ring',
+            status: 'pruned',
+          },
+        ],
+        priorDeadEnds,
+        children: [
+          {
+            hypothesis: 'Use static slab pool allocator for request buffers',
+            angle: 'Adaptive spillover slab pool with 16-request cap',
+            override_dead_end_id: overrideId,
+            override_reason: 'Config now caps concurrency at 16 and enables dynamic spillover',
+          },
+        ],
+      })
+      expect(overridden.ok).toBe(true)
+      if (overridden.ok) {
+        expect(overridden.approvedDeadEndOverrides).toEqual([
+          {
+            childIndex: 0,
+            deadEndId: '42',
+            deadEndMessageId: 42,
+            targetAgentId: 'a1.1',
+            reopenIf: 'Dynamic spillover queue is added or max concurrency <= 16',
+            overrideReason: 'Config now caps concurrency at 16 and enables dynamic spillover',
+          },
+        ])
+      }
+    }
+  })
+
+  it('cites the latest overlapping dead-end when 2+ #dead-ends match the same hypothesis and lets its override supersede older entries while rejecting stale IDs', () => {
+    const overlappingDeadEnds = [
+      {
+        id: '18',
+        messageId: 18,
+        hypothesis: 'Use static slab pool allocator for request buffers',
+        rootCause: 'Worker self-reported head-of-line queueing',
+        reopenIf: 'Spillover queue added',
+        source: 'post_message' as const,
+      },
+      {
+        id: '19',
+        messageId: 19,
+        hypothesis: 'Use static slab pool allocator for request buffers',
+        angle: 'Fixed 4KB contiguous slab ring',
+        rootCause: 'Parent confirmed p99=88ms regression under 64 concurrent requests',
+        reopenIf: 'Dynamic spillover queue is added or max concurrency <= 16',
+        targetAgentId: 'a1.1',
+        prunedAgentIds: ['a1.1'],
+        source: 'prune_branch' as const,
+      },
+      {
+        id: '25',
+        messageId: 25,
+        hypothesis: 'Use static slab pool allocator for request buffers',
+        angle: 'Adaptive spillover slab pool with 16-request cap',
+        rootCause: 'Second attempt still fragmented arenas after 10m soak test',
+        reopenIf: 'Per-worker arena compaction is implemented',
+        targetAgentId: 'a1.2',
+        prunedAgentIds: ['a1.2'],
+        source: 'prune_branch' as const,
+      },
+    ]
+
+    // 1. Un-overridden spawn cites the latest authoritative dead-end (#25) and its reopen_if
+    const blocked = validateSpawnDiversity({
+      run: baseRun,
+      parent: { ...baseParent, id: 'a1' },
+      totalAgentsInRun: 5,
+      priorDeadEnds: overlappingDeadEnds,
+      children: [
+        {
+          hypothesis: 'Use static slab pool allocator for request buffers',
+          angle: 'Compacting per-worker slab ring',
+        },
+      ],
+    })
+    expect(blocked.ok).toBe(false)
+    if (!blocked.ok) {
+      expect(blocked.code).toBe('DIVERSITY_VIOLATION')
+      expect(blocked.violations).toHaveLength(1)
+      expect(blocked.violations?.[0]).toMatchObject({
+        kind: 'dead_end_overlap',
+        deadEndId: '25',
+        deadEndMessageId: 25,
+        reopenIf: 'Per-worker arena compaction is implemented',
+      })
+      expect(blocked.message).toContain('#25')
+      expect(blocked.message).toContain('Per-worker arena compaction is implemented')
+    }
+
+    // 2. Stale older dead-end IDs (#18 and #19) are rejected with id_mismatch citing #25
+    for (const staleId of [18, 19]) {
+      const stale = validateSpawnDiversity({
+        run: baseRun,
+        parent: { ...baseParent, id: 'a1' },
+        totalAgentsInRun: 5,
+        priorDeadEnds: overlappingDeadEnds,
+        children: [
+          {
+            hypothesis: 'Use static slab pool allocator for request buffers',
+            angle: 'Compacting per-worker slab ring',
+            override_dead_end_id: staleId,
+            override_reason: 'Attempting to reopen with stale ID',
+          },
+        ],
+      })
+      expect(stale.ok).toBe(false)
+      if (!stale.ok) {
+        expect(stale.code).toBe('DIVERSITY_VIOLATION')
+        expect(stale.violations?.[0]).toMatchObject({
+          deadEndId: '25',
+          deadEndMessageId: 25,
+          overrideError: 'id_mismatch',
+        })
+        expect(stale.message).toContain('#25')
+      }
+    }
+
+    // 3. Matching the latest dead-end (#25) supersedes #18 and #19 and skips BOTH pruned existingChildren (a1.1 & a1.2)
+    const reopened = validateSpawnDiversity({
+      run: baseRun,
+      parent: { ...baseParent, id: 'a1' },
+      totalAgentsInRun: 5,
+      existingChildren: [
+        {
+          id: 'a1.1',
+          hypothesis: 'Use static slab pool allocator for request buffers',
+          angle: 'Fixed 4KB contiguous slab ring',
+          status: 'pruned',
+        },
+        {
+          id: 'a1.2',
+          hypothesis: 'Use static slab pool allocator for request buffers',
+          angle: 'Adaptive spillover slab pool with 16-request cap',
+          status: 'pruned',
+        },
+      ],
+      priorDeadEnds: overlappingDeadEnds,
+      children: [
+        {
+          hypothesis: 'Use static slab pool allocator for request buffers',
+          angle: 'Compacting per-worker slab ring',
+          override_dead_end_id: 25,
+          override_reason: 'Per-worker arena compaction landed in commit abc123',
+        },
+      ],
+    })
+    expect(reopened.ok).toBe(true)
+    if (reopened.ok) {
+      expect(reopened.approvedDeadEndOverrides).toEqual([
+        {
+          childIndex: 0,
+          deadEndId: '25',
+          deadEndMessageId: 25,
+          targetAgentId: 'a1.2',
+          reopenIf: 'Per-worker arena compaction is implemented',
+          overrideReason: 'Per-worker arena compaction landed in commit abc123',
+        },
+      ])
+    }
+
+    // 4. An active (non-pruned) existing child with the same hypothesis is STILL blocked even with a valid dead-end override
+    const blockedByActiveChild = validateSpawnDiversity({
+      run: baseRun,
+      parent: { ...baseParent, id: 'a1' },
+      totalAgentsInRun: 6,
+      existingChildren: [
+        {
+          id: 'a1.2',
+          hypothesis: 'Use static slab pool allocator for request buffers',
+          angle: 'Adaptive spillover slab pool with 16-request cap',
+          status: 'pruned',
+        },
+        {
+          id: 'a1.3',
+          hypothesis: 'Use static slab pool allocator for request buffers',
+          angle: 'Compacting per-worker slab ring',
+          status: 'running',
+        },
+      ],
+      priorDeadEnds: overlappingDeadEnds,
+      children: [
+        {
+          hypothesis: 'Use static slab pool allocator for request buffers',
+          angle: 'Generational compacting slab ring',
+          override_dead_end_id: 25,
+          override_reason: 'Per-worker arena compaction landed in commit abc123',
+        },
+      ],
+    })
+    expect(blockedByActiveChild.ok).toBe(false)
+    if (!blockedByActiveChild.ok) {
+      expect(blockedByActiveChild.violations?.[0]).toMatchObject({
+        kind: 'existing_child_overlap',
+        otherAgentId: 'a1.3',
+      })
+    }
+
+    // 5. Messaged dead-ends take precedence over unmessaged pruned_agent fallbacks, and among unmessaged entries the latest wins
+    const unmessagedFallback = validateSpawnDiversity({
+      run: baseRun,
+      parent: { ...baseParent, id: 'a2' },
+      totalAgentsInRun: 4,
+      priorDeadEnds: [
+        {
+          id: 'a1.1',
+          hypothesis: 'Use static slab pool allocator for request buffers',
+          reopenIf: 'Older unmessaged prune',
+          targetAgentId: 'a1.1',
+          prunedAgentIds: ['a1.1'],
+          source: 'pruned_agent',
+        },
+        {
+          id: 'a1.2',
+          hypothesis: 'Use static slab pool allocator for request buffers',
+          reopenIf: 'Newer unmessaged prune',
+          targetAgentId: 'a1.2',
+          prunedAgentIds: ['a1.2'],
+          source: 'pruned_agent',
+        },
+      ],
+      children: [
+        {
+          hypothesis: 'Use static slab pool allocator for request buffers',
+          angle: 'Compacting slab ring',
+          override_dead_end_id: 'a1.2',
+          override_reason: 'Newer unmessaged condition met',
+        },
+      ],
+    })
+    expect(unmessagedFallback.ok).toBe(true)
+  })
 })

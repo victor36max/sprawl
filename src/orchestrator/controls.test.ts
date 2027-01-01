@@ -31,7 +31,7 @@ import { MessageRouter } from '@/orchestrator/router'
 import { ConcurrencySemaphore } from '@/orchestrator/semaphore'
 import { OrchestratorError, type OrchestratorEvent } from '@/orchestrator/types'
 import { SwarmWatchdog } from '@/orchestrator/watchdog'
-import { SprawlStore } from '@/store/index'
+import { DEFAULT_DEAD_END_REOPEN_IF, SprawlStore } from '@/store/index'
 import { detectWorkspace } from '@/workspace/detect'
 import { createWorkspaceManager } from '@/workspace/manager'
 
@@ -1174,5 +1174,224 @@ describe('orchestrator/controls', () => {
     expect(sweep.stalls.map((s) => s.agent.id)).toEqual([sleepingWorker.id])
     expect(sweep.stalls[0]?.reason).toBe('time_budget_exceeded')
     expect(sweep.stalls[0]?.detail).toContain('sat sleeping')
+  })
+
+  it('persists structured metadata.deadEnd on pruneBranchManually and blocks downstream duplicate spawn_children across cousins until explicitly overridden', async () => {
+    const root = makeTempDir('sprawl-ctrl-manual-dead-end-')
+    const detection = await detectWorkspace(root)
+    const wm = createWorkspaceManager({ runId: 'ctrl-manual-dead-end', detection })
+    await wm.init()
+
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    const { run, channels } = store.createRun({
+      id: 'ctrl-manual-dead-end',
+      prompt: 'Eliminate p99 latency spikes in request allocator',
+      mode: 'non-repo',
+      rootPath: root,
+      branchFactor: 2,
+      maxDepth: 3,
+      maxAgents: 10,
+      maxConcurrent: 2,
+    })
+
+    const ws1 = await wm.createRootWorkspace('a1')
+    const ws2 = await wm.createRootWorkspace('a2')
+    const a1 = store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Root memory allocator track',
+      angle: 'Allocator internals',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'running',
+      workspacePath: ws1.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+    const a2 = store.createAgent({
+      id: 'a2',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Root concurrency scheduling track',
+      angle: 'Queueing dynamics',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'running',
+      workspacePath: ws2.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    const cleanedUpWorkspaces: string[] = []
+    const toolService = new SprawlToolService({
+      store,
+      harnessPool: [
+        { name: 'agy', harness: 'agy', model: null },
+        { name: 'pi', harness: 'pi', model: null },
+      ],
+      callbacks: {
+        createChildWorkspace: async (req) => {
+          const childWs = await wm.createChildWorkspace(req.parent.id, req.childId)
+          return childWs.path
+        },
+        cleanupChildWorkspace: async (req) => {
+          cleanedUpWorkspaces.push(req.childId)
+        },
+      },
+    })
+
+    // 1. a1 spawns a1.1, and a1.1 spawns grandchild a1.1.1
+    const a1Spawn = await toolService.spawnChildren(
+      { runId: run.id, agentId: a1.id },
+      {
+        children: [
+          {
+            hypothesis: 'Use fixed static slab pool allocator for request frames',
+            angle: 'Contiguous 4KB preallocated arena',
+          },
+        ],
+      },
+    )
+    const targetChild = a1Spawn.children[0]!
+    store.transitionAgentStatus(targetChild.id, 'running')
+
+    const grandSpawn = await toolService.spawnChildren(
+      { runId: run.id, agentId: targetChild.id },
+      {
+        children: [
+          {
+            hypothesis: 'Pin hugepage mmap buffers for slab storage',
+            angle: 'Kernel MAP_HUGETLB backing',
+          },
+        ],
+      },
+    )
+    const grandchild = grandSpawn.children[0]!
+
+    // 2. Manual prune of targetChild prunes subtree, persists structured metadata.deadEnd, and notifies parent
+    const woken: string[] = []
+    const terminated: string[] = []
+    let quiescenceRequested = 0
+    const router = new MessageRouter({
+      store,
+      runId: run.id,
+      onWakeAgent: (req) => woken.push(req.agentId),
+    })
+
+    const pruned = await pruneBranchManually({
+      runId: run.id,
+      store,
+      router,
+      agentId: targetChild.id,
+      reason: 'Fixed slab pool caused p99=88ms queueing under 64 concurrent requests',
+      emit: () => {},
+      terminateAndCleanup: async (ids) => {
+        terminated.push(...ids)
+      },
+      requestQuiescenceCheck: () => {
+        quiescenceRequested += 1
+      },
+    })
+
+    expect(pruned.map((agent) => agent.id)).toEqual([targetChild.id, grandchild.id])
+    expect(terminated).toEqual([targetChild.id, grandchild.id])
+    expect(quiescenceRequested).toBe(1)
+    expect(store.getAgent(targetChild.id)?.status).toBe('pruned')
+    expect(store.getAgent(grandchild.id)?.status).toBe('pruned')
+
+    const deadEndMessages = store.listChannelMessages(run.id, channels.deadEnds.id)
+    expect(deadEndMessages).toHaveLength(1)
+    const deadEndMsg = deadEndMessages[0]!
+    expect(deadEndMsg.metadata).toMatchObject({
+      type: 'manual_prune',
+      targetAgentId: targetChild.id,
+      prunedAgentIds: [targetChild.id, grandchild.id],
+      deadEnd: {
+        hypothesis: 'Use fixed static slab pool allocator for request frames',
+        angle: 'Contiguous 4KB preallocated arena',
+        rootCause: 'Fixed slab pool caused p99=88ms queueing under 64 concurrent requests',
+        reopenIf: DEFAULT_DEAD_END_REOPEN_IF,
+        targetAgentId: targetChild.id,
+        prunedAgentIds: [targetChild.id, grandchild.id],
+        source: 'manual_prune',
+      },
+    })
+
+    // 3. Re-pruning the already-pruned branch is idempotent (no duplicate #dead-ends post)
+    const secondPrune = await pruneBranchManually({
+      runId: run.id,
+      store,
+      router,
+      agentId: targetChild.id,
+      reason: 'Duplicate prune attempt',
+      emit: () => {},
+      terminateAndCleanup: async () => {},
+      requestQuiescenceCheck: () => {},
+    })
+    expect(secondPrune).toEqual([])
+    expect(store.listChannelMessages(run.id, channels.deadEnds.id)).toHaveLength(1)
+
+    // 4. Downstream cousin spawn duplicating the manually pruned hypothesis (or its pruned descendant) fails with DIVERSITY_VIOLATION
+    await expect(
+      toolService.spawnChildren(
+        { runId: run.id, agentId: a2.id },
+        {
+          children: [
+            {
+              hypothesis: 'Use fixed static slab pool allocator for request frames',
+              angle: 'Preallocated slab frame cache',
+            },
+          ],
+        },
+      ),
+    ).rejects.toMatchObject({
+      code: 'DIVERSITY_VIOLATION',
+      message: expect.stringContaining(`#${String(deadEndMsg.id)}`),
+    })
+
+    await expect(
+      toolService.spawnChildren(
+        { runId: run.id, agentId: a2.id },
+        {
+          children: [
+            {
+              hypothesis: 'Pin hugepage mmap buffers for slab storage',
+              angle: 'Hugepage table backing',
+            },
+          ],
+        },
+      ),
+    ).rejects.toMatchObject({
+      code: 'DIVERSITY_VIOLATION',
+      message: expect.stringContaining(`#${String(deadEndMsg.id)}`),
+    })
+
+    // 5. Explicit override_dead_end_id + override_reason unlocks reopening and records the override event
+    const overridden = await toolService.spawnChildren(
+      { runId: run.id, agentId: a2.id },
+      {
+        children: [
+          {
+            hypothesis: 'Use fixed static slab pool allocator for request frames',
+            angle: 'Adaptive spillover slab pool with 16-request cap',
+            override_dead_end_id: deadEndMsg.id,
+            override_reason: 'Dynamic spillover queue eliminates queueing past 16 requests',
+          },
+        ],
+      },
+    )
+    expect(overridden.children).toHaveLength(1)
+    expect(overridden.deadEndOverrides).toEqual([
+      {
+        childAgentId: overridden.children[0]!.id,
+        deadEndId: String(deadEndMsg.id),
+        deadEndMessageId: deadEndMsg.id,
+        overrideReason: 'Dynamic spillover queue eliminates queueing past 16 requests',
+        reopenIf: DEFAULT_DEAD_END_REOPEN_IF,
+      },
+    ])
+    expect(store.listEvents(run.id, { kind: 'dead_end_overridden' })).toHaveLength(1)
+    expect(cleanedUpWorkspaces).toEqual([])
   })
 })

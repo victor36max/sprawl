@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { dirname, join, resolve } from 'node:path'
 import {
   assertSpawnDiversity,
+  assertSpawnDiversityWithOverrides,
   assignProfilesForChildren,
   extractPoolFromRunConfig,
   type DiversityThresholds,
@@ -34,10 +35,17 @@ import {
 } from '@/mcp/types'
 import {
   assertSafePathSegment,
+  buildPostedDeadEndMetadata,
+  buildPrunedDeadEndMetadata,
   buildRunAddressingContext,
+  collectRunPriorDeadEnds,
   mergeAddressingMetadata,
+  mergeDeadEndMetadata,
   resolveMessageAddressing,
   shouldChannelMessageWakeAgent,
+  type DeadEndMetadata,
+  type DeadEndOverrideRecord,
+  type PriorDeadEnd,
   type SprawlStore,
 } from '@/store/index'
 import {
@@ -147,15 +155,31 @@ function formatPruneSummary(
   target: AgentRecord,
   prunedAgents: readonly AgentRecord[],
   reason: string,
+  deadEnd: DeadEndMetadata,
+  explicitFields: {
+    readonly rootCause?: string
+    readonly evidence?: string
+    readonly reopenIf?: string
+  },
 ): string {
   const prunedIds = prunedAgents.map((agent) => agent.id).join(', ')
-  return [
+  const lines = [
     `[Pruned Branch] ${target.id} (pruned by ${parent.id})`,
     `Hypothesis: ${target.hypothesis}`,
     `Angle: ${target.angle}`,
     `Reason: ${reason}`,
-    `Pruned agents (${String(prunedAgents.length)}): ${prunedIds}`,
-  ].join('\n')
+  ]
+  if (explicitFields.rootCause !== undefined && explicitFields.rootCause !== reason) {
+    lines.push(`Root Cause: ${deadEnd.rootCause}`)
+  }
+  if (deadEnd.evidence !== undefined) {
+    lines.push(`Evidence: ${deadEnd.evidence}`)
+  }
+  if (explicitFields.reopenIf !== undefined) {
+    lines.push(`Reopen If: ${deadEnd.reopenIf}`)
+  }
+  lines.push(`Pruned agents (${String(prunedAgents.length)}): ${prunedIds}`)
+  return lines.join('\n')
 }
 
 export class SprawlToolService {
@@ -320,6 +344,14 @@ export class SprawlToolService {
     )
   }
 
+  private collectPriorDeadEndsForRun(runId: string): PriorDeadEnd[] {
+    const deadEndsChannel = this.store.getChannelByName(runId, DEFAULT_CHANNEL_NAMES.deadEnds)
+    const deadEndMessages =
+      deadEndsChannel !== null ? this.store.listChannelMessages(runId, deadEndsChannel.id) : []
+    const prunedAgents = this.store.listAgents(runId, { status: 'pruned' })
+    return collectRunPriorDeadEnds({ deadEndMessages, prunedAgents })
+  }
+
   private findWakeCandidates(
     runId: string,
     sender: AgentRecord,
@@ -365,6 +397,17 @@ export class SprawlToolService {
         this.assertAgentNotTerminal(resolved.agent, 'post_message')
 
         const targetChannel = this.resolveChannelForAgent(resolved.agent, input.channel, 'post')
+        const hasStructuredDeadEndInput =
+          input.root_cause !== undefined ||
+          input.evidence !== undefined ||
+          input.reopen_if !== undefined
+        if (hasStructuredDeadEndInput && targetChannel.kind !== 'dead_ends') {
+          throw new McpToolError(
+            'INVALID_INPUT',
+            'Structured dead-end fields (root_cause, evidence, reopen_if) are only supported when posting to channel "dead-ends".',
+          )
+        }
+
         const runAgents = this.store.listAgents(resolved.run.id)
         const { knownAgentIds, leadAgentId } = buildRunAddressingContext(runAgents)
         const addressing = resolveMessageAddressing({
@@ -374,7 +417,21 @@ export class SprawlToolService {
           sender: resolved.agent,
           runAgents,
         })
-        const mergedMetadata = mergeAddressingMetadata(input.metadata, addressing)
+        const addressedMetadata = mergeAddressingMetadata(input.metadata, addressing)
+        const deadEnd =
+          targetChannel.kind === 'dead_ends'
+            ? buildPostedDeadEndMetadata({
+                body: input.body,
+                ...(input.root_cause !== undefined ? { rootCause: input.root_cause } : {}),
+                ...(input.evidence !== undefined ? { evidence: input.evidence } : {}),
+                ...(input.reopen_if !== undefined ? { reopenIf: input.reopen_if } : {}),
+                ...(addressedMetadata !== null ? { existingMetadata: addressedMetadata } : {}),
+              })
+            : undefined
+        const mergedMetadata =
+          deadEnd !== undefined
+            ? mergeDeadEndMetadata(addressedMetadata, deadEnd)
+            : addressedMetadata
 
         const created = this.store.postChannelMessage({
           runId: resolved.run.id,
@@ -413,6 +470,7 @@ export class SprawlToolService {
               ? { wakeTargets: [...addressing.wakeTargets] }
               : {}),
             ...(addressing.wakeAll ? { wakeAll: true } : {}),
+            ...(deadEnd !== undefined ? { deadEnd } : {}),
           },
         })
 
@@ -512,13 +570,15 @@ export class SprawlToolService {
 
       const pool = this.harnessPool ?? extractPoolFromRunConfig(run.config)
       const initialExistingChildren = this.store.getAgentChildren(parentSnapshot.id)
+      const initialPriorDeadEnds = this.collectPriorDeadEndsForRun(run.id)
 
-      // Pre-validate diversity and profile assignments before allocating workspaces
+      // Pre-validate diversity (including cross-tree #dead-ends) and profile assignments before allocating workspaces
       assertSpawnDiversity({
         run,
         parent: parentSnapshot,
         totalAgentsInRun: this.store.countAgents(run.id),
         existingChildren: initialExistingChildren,
+        priorDeadEnds: initialPriorDeadEnds,
         children: input.children,
         ...(this.diversityThresholds ? { thresholds: this.diversityThresholds } : {}),
       })
@@ -589,15 +649,18 @@ export class SprawlToolService {
 
           const totalAgentsNow = this.store.countAgents(run.id)
           const existingChildrenNow = this.store.getAgentChildren(freshParent.id)
+          const priorDeadEndsNow = this.collectPriorDeadEndsForRun(run.id)
 
-          const remainingAgentBudget = assertSpawnDiversity({
-            run,
-            parent: freshParent,
-            totalAgentsInRun: totalAgentsNow,
-            existingChildren: existingChildrenNow,
-            children: input.children,
-            ...(this.diversityThresholds ? { thresholds: this.diversityThresholds } : {}),
-          })
+          const { remainingBudgetAfterSpawn: remainingAgentBudget, approvedDeadEndOverrides } =
+            assertSpawnDiversityWithOverrides({
+              run,
+              parent: freshParent,
+              totalAgentsInRun: totalAgentsNow,
+              existingChildren: existingChildrenNow,
+              priorDeadEnds: priorDeadEndsNow,
+              children: input.children,
+              ...(this.diversityThresholds ? { thresholds: this.diversityThresholds } : {}),
+            })
 
           let scopedChannel = this.findOwnedChildrenChannel(run.id, freshParent.id)
           if (scopedChannel === null) {
@@ -641,6 +704,37 @@ export class SprawlToolService {
           // check. Already-sleeping parents (e.g. `expandBranch` / `auto_expand`) stay `sleeping`.
           const updatedParent = this.store.touchAgentActivity(freshParent.id)
 
+          const recordedDeadEndOverrides: DeadEndOverrideRecord[] =
+            approvedDeadEndOverrides.flatMap((override) => {
+              const child = createdChildren[override.childIndex]
+              if (!child) {
+                return []
+              }
+              return [
+                {
+                  childAgentId: child.id,
+                  deadEndId: override.deadEndId,
+                  ...(override.deadEndMessageId !== undefined
+                    ? { deadEndMessageId: override.deadEndMessageId }
+                    : {}),
+                  overrideReason: override.overrideReason,
+                  reopenIf: override.reopenIf,
+                },
+              ]
+            })
+
+          for (const overrideRecord of recordedDeadEndOverrides) {
+            this.store.appendEvent({
+              runId: run.id,
+              agentId: freshParent.id,
+              kind: 'dead_end_overridden',
+              payload: {
+                parentId: freshParent.id,
+                ...overrideRecord,
+              },
+            })
+          }
+
           this.store.appendEvent({
             runId: run.id,
             agentId: freshParent.id,
@@ -651,6 +745,9 @@ export class SprawlToolService {
               depth: freshParent.depth + 1,
               childIds: createdChildren.map((child) => child.id),
               remainingAgentBudget,
+              ...(recordedDeadEndOverrides.length > 0
+                ? { deadEndOverrides: recordedDeadEndOverrides }
+                : {}),
             },
           })
 
@@ -659,6 +756,9 @@ export class SprawlToolService {
             scopedChannel,
             children: createdChildren,
             remainingAgentBudget,
+            ...(recordedDeadEndOverrides.length > 0
+              ? { deadEndOverrides: recordedDeadEndOverrides }
+              : {}),
           }
         })
       } catch (error) {
@@ -688,6 +788,9 @@ export class SprawlToolService {
         parent: committed.parent,
         scopedChannel: committed.scopedChannel,
         children: committed.children,
+        ...(committed.deadEndOverrides !== undefined
+          ? { deadEndOverrides: committed.deadEndOverrides }
+          : {}),
       })
 
       return committed
@@ -755,7 +858,21 @@ export class SprawlToolService {
           )
         }
 
-        const summary = formatPruneSummary(parent, target, pruned, input.reason)
+        const prunedAgentIds = pruned.map((agent) => agent.id)
+        const deadEnd = buildPrunedDeadEndMetadata({
+          target,
+          prunedAgentIds,
+          reason: input.reason,
+          ...(input.root_cause !== undefined ? { rootCause: input.root_cause } : {}),
+          ...(input.evidence !== undefined ? { evidence: input.evidence } : {}),
+          ...(input.reopen_if !== undefined ? { reopenIf: input.reopen_if } : {}),
+          source: 'prune_branch',
+        })
+        const summary = formatPruneSummary(parent, target, pruned, input.reason, deadEnd, {
+          ...(input.root_cause !== undefined ? { rootCause: input.root_cause } : {}),
+          ...(input.evidence !== undefined ? { evidence: input.evidence } : {}),
+          ...(input.reopen_if !== undefined ? { reopenIf: input.reopen_if } : {}),
+        })
         const posted = this.store.postChannelMessage({
           runId: run.id,
           channelId: deadEndsChannel.id,
@@ -766,8 +883,9 @@ export class SprawlToolService {
             type: 'branch_pruned',
             parentAgentId: parent.id,
             targetAgentId: target.id,
-            prunedAgentIds: pruned.map((agent) => agent.id),
+            prunedAgentIds,
             reason: input.reason,
+            deadEnd,
           },
           markReadForSender: true,
         })
@@ -781,8 +899,9 @@ export class SprawlToolService {
           payload: {
             parentAgentId: parent.id,
             targetAgentId: target.id,
-            prunedAgentIds: pruned.map((agent) => agent.id),
+            prunedAgentIds,
             reason: input.reason,
+            deadEnd,
             deadEndsMessageId: posted.id,
           },
         })

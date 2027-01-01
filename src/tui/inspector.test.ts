@@ -996,4 +996,111 @@ describe('InspectorPane', () => {
       expect(stripTerminalSequences(out)).toContain('@a3')
     }
   })
+
+  it('formats structured Root Cause / Evidence / Reopen If inside [3] Dead-Ends across 60/90/140 cols and Dark/Light/NO_COLOR', () => {
+    const structuredDeadEndsState = makeInspectorState({
+      deadEnds: [
+        {
+          id: 42,
+          channelKind: 'dead_ends',
+          agentId: 'a0',
+          senderLabel: 'a0 (agy)',
+          harness: 'agy',
+          badge: 'CONFLICT ╳╳',
+          statusTag: '#42 · 4m ago',
+          isConflict: true,
+          highlighted: true,
+          title: 'Static slab pool allocator for 4KB request frames',
+          body: 'Pruned `a1.1` · Angle: Fixed contiguous slab ring · 2 agents pruned',
+          deadEnd: {
+            hypothesis: 'Static slab pool allocator for 4KB request frames',
+            rootCause: 'Head-of-line queueing past 64 concurrent requests stalled p99 latency',
+            evidence: 'bench/slab.test.ts failed with p99=88ms vs 18ms baseline',
+            reopenIf: 'Dynamic spillover queue is added or max concurrency <= 16',
+          },
+          createdAt: '2026-12-30T10:02:00.000Z',
+        },
+        {
+          id: 43,
+          channelKind: 'dead_ends',
+          agentId: 'a2',
+          senderLabel: 'a2 (pi)',
+          harness: 'pi',
+          badge: 'CONFLICT ╳╳',
+          statusTag: '#43 · 2m ago',
+          isConflict: true,
+          title: 'Bloom filter precheck fails at 1M keys',
+          body: '',
+          deadEnd: {
+            hypothesis: 'Bloom filter precheck fails at 1M keys',
+            rootCause: '10-bit hash window saturated past 12% load factor',
+            reopenIf: 'Memory budget increases past 512MB',
+          },
+          createdAt: '2026-12-30T10:04:00.000Z',
+        },
+      ],
+    })
+
+    const themes = [
+      {
+        label: 'dark',
+        theme: createExposureTheme({ color: 'truecolor', appearance: 'dark' }),
+        noColor: false,
+      },
+      {
+        label: 'light',
+        theme: createExposureTheme({ color: 'truecolor', appearance: 'light' }),
+        noColor: false,
+      },
+      {
+        label: 'no-color',
+        theme: createExposureTheme({ color: 'none' }),
+        noColor: true,
+      },
+    ] as const
+
+    for (const { theme, noColor } of themes) {
+      const pane = new InspectorPane(
+        structuredDeadEndsState,
+        structuredDeadEndsState.agents[0],
+        'dead-ends',
+        { channel: 0, findings: 0, deadEnds: 2, stream: 0 },
+        theme,
+        { onSelectPane: () => {} },
+        'wide',
+      )
+
+      for (const width of [60, 90, 140]) {
+        const lines = pane.deadEndsView.render(width)
+        for (const line of lines) {
+          expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+        }
+        const raw = lines.join('\n')
+        if (noColor) {
+          expect(raw).not.toContain('\u001b[')
+        } else {
+          // Dead-ends sheets remain strictly neutral (never emit FILTRATION accent)
+          const filtrationFg = theme.fgAnsi('FILTRATION')
+          const filtrationSheetBg =
+            theme.style('X', undefined, 'FILTRATION_SHEET_BG').split('X')[0] ?? ''
+          expect(raw).not.toContain(filtrationFg)
+          expect(raw).not.toContain(filtrationSheetBg)
+        }
+
+        const plain = stripTerminalSequences(raw)
+        const collapsed = plain.replace(/[│\s]+/g, ' ')
+        expect(collapsed).toContain('Static slab pool allocator for 4KB request frames')
+        expect(plain).toContain('#42 · 4m ago')
+        expect(plain).toContain('Root Cause:')
+        expect(collapsed).toContain('Head-of-line queueing past 64 concurrent requests')
+        expect(plain).toContain('Evidence:')
+        expect(collapsed).toContain('bench/slab.test.ts failed with p99=88ms')
+        expect(plain).toContain('Reopen If:')
+        expect(collapsed).toContain('Dynamic spillover queue is added')
+        expect(collapsed).toContain('Bloom filter precheck fails at 1M keys')
+        expect(collapsed).toContain('10-bit hash window saturated past 12% load factor')
+        expect(collapsed).toContain('Memory budget increases past 512MB')
+      }
+    }
+  })
 })
