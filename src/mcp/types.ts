@@ -6,8 +6,10 @@ import {
 } from '@/store/falsifier'
 import {
   PROJECT_MEMORY_ENTRY_KINDS,
+  type ForgetProjectFactResult,
   type ProjectMemoryEntry,
   type ProjectMemoryPaths,
+  type RememberProjectFactResult,
 } from '@/store/memory'
 import {
   AGENT_SPECIALIZATIONS,
@@ -445,22 +447,9 @@ export interface CherryPickBranchToolResult {
   readonly errorOutput?: string
 }
 
-export interface RememberFactToolResult {
-  readonly entry: ProjectMemoryEntry
-  readonly deduplicated: boolean
-  readonly paths: ProjectMemoryPaths
-  readonly totalEntries: number
-  readonly activeCount: number
-  readonly expiredCount: number
-}
+export type RememberFactToolResult = RememberProjectFactResult
 
-export interface ForgetFactToolResult {
-  readonly removed: ProjectMemoryEntry
-  readonly paths: ProjectMemoryPaths
-  readonly totalEntries: number
-  readonly activeCount: number
-  readonly expiredCount: number
-}
+export type ForgetFactToolResult = ForgetProjectFactResult
 
 export interface ListMemoryToolResult {
   readonly rootPath: string

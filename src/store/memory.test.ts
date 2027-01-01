@@ -344,6 +344,84 @@ describe('store/memory', () => {
     })
   })
 
+  it('keeps an expired dead end active after human reactivation in .sprawl/memory.md and deduplicates colliding IDs', () => {
+    const root = makeTempDir()
+    writeFileSync(join(root, 'app.ts'), 'export const v = 1\n', 'utf8')
+
+    const inv = rememberProjectFact({
+      rootPath: root,
+      kind: 'invariant',
+      summary: 'Keep strict types enabled',
+      runId: 'run-1',
+    })
+    const de = rememberProjectFact({
+      rootPath: root,
+      kind: 'dead_end',
+      summary: 'Use sync polling loop',
+      rootCause: 'Blocks main thread',
+      paths: ['app.ts'],
+      runId: 'run-1',
+    })
+
+    // Modify app.ts so de expires automatically on load
+    writeFileSync(join(root, 'app.ts'), 'export const v = 2\n', 'utf8')
+    const expiredLoad = loadProjectMemory(root)
+    expect(expiredLoad.newlyExpiredIds).toEqual([de.entry.id])
+    expect(expiredLoad.expiredDeadEnds).toHaveLength(1)
+
+    // Human moves de back under ## Dead Ends and copy-pastes inv without changing its [id]
+    const editedMd = [
+      '# Sprawl Project Memory',
+      '',
+      '## Invariants',
+      '',
+      `### [${inv.entry.id}] Keep strict types enabled`,
+      '',
+      `### [${inv.entry.id}] Keep strict types enabled (copied for another rule)`,
+      '',
+      '## Dead Ends',
+      '',
+      `### [${de.entry.id}] Use sync polling loop`,
+      '- **Root Cause:** Blocks main thread',
+      '- **Paths:** `app.ts`',
+      '',
+    ].join('\n')
+    writeFileSync(de.paths.markdownPath, editedMd, 'utf8')
+
+    // Reactivated dead end must stay active on the same load with refreshed hash for v2,
+    // and duplicated invariant ID must receive a fresh unique ID.
+    const reloaded = loadProjectMemory(root)
+    expect(reloaded.reconciledFromMarkdown).toBe(true)
+    expect(reloaded.newlyExpiredIds).toEqual([])
+    expect(reloaded.activeDeadEnds).toHaveLength(1)
+    expect(reloaded.expiredDeadEnds).toHaveLength(0)
+    expect(reloaded.activeDeadEnds[0]?.id).toBe(de.entry.id)
+    expect(reloaded.activeDeadEnds[0]?.fileHashes).toEqual({
+      'app.ts': sha256('export const v = 2\n'),
+    })
+
+    expect(reloaded.activeInvariants).toHaveLength(2)
+    const invIds = reloaded.activeInvariants.map((entry) => entry.id)
+    expect(new Set(invIds).size).toBe(2)
+    expect(invIds[0]).toBe(inv.entry.id)
+
+    // Forgetting original inv.entry.id must remove only the original entry, not the duplicate!
+    const forgotten = forgetProjectFact({ rootPath: root, id: inv.entry.id })
+    expect(forgotten.removed.id).toBe(inv.entry.id)
+    expect(forgotten.totalEntries).toBe(2)
+    const afterForget = loadProjectMemory(root)
+    expect(afterForget.activeInvariants).toHaveLength(1)
+    expect(afterForget.activeInvariants[0]?.summary).toBe(
+      'Keep strict types enabled (copied for another rule)',
+    )
+
+    // Subsequent edit to app.ts -> v3 expires the reactivated dead end again
+    writeFileSync(join(root, 'app.ts'), 'export const v = 3\n', 'utf8')
+    const reExpired = loadProjectMemory(root)
+    expect(reExpired.newlyExpiredIds).toEqual([de.entry.id])
+    expect(reExpired.expiredDeadEnds).toHaveLength(1)
+  })
+
   it('supports hand-authored .sprawl/memory.md when memory.json does not yet exist', () => {
     const root = makeTempDir()
     const paths = resolveProjectMemoryPaths(root)

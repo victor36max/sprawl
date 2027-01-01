@@ -1,26 +1,26 @@
-import {
-  DEFAULT_MAX_ENTRY_TEXT_CHARS,
-  DEFAULT_MAX_PROMPT_DEAD_ENDS,
-  DEFAULT_MAX_PROMPT_INVARIANTS,
-  DEFAULT_MAX_PROMPT_MEMORY_CHARS,
-  computeProjectFileHashes,
-  type FormatProjectMemoryPromptOptions,
-  type LoadedProjectMemory,
-  type ProjectMemoryDeadEndEntry,
-  type ProjectMemoryDocument,
-  type ProjectMemoryEntry,
-  type ProjectMemoryEntryKind,
-  type ProjectMemoryInvariantEntry,
-  type ProjectMemoryStatus,
+import type {
+  FormatProjectMemoryPromptOptions,
+  LoadedProjectMemory,
+  ProjectMemoryDeadEndEntry,
+  ProjectMemoryDocument,
+  ProjectMemoryEntry,
+  ProjectMemoryEntryKind,
+  ProjectMemoryInvariantEntry,
+  ProjectMemoryStatus,
 } from '@/store/memory'
 import { nowIso, type Clock } from '@/store/types'
 import { normalizeBranchPaths } from '@/workspace/paths'
+
+export const DEFAULT_MAX_PROMPT_INVARIANTS = 12
+export const DEFAULT_MAX_PROMPT_DEAD_ENDS = 10
+export const DEFAULT_MAX_PROMPT_MEMORY_CHARS = 4_000
+export const DEFAULT_MAX_ENTRY_TEXT_CHARS = 280
 
 function collapseInlineText(text: string): string {
   return text.replace(/\s+/g, ' ').trim()
 }
 
-function normalizeOptionalText(value: unknown): string | undefined {
+export function normalizeOptionalText(value: unknown): string | undefined {
   if (typeof value !== 'string') {
     return undefined
   }
@@ -65,6 +65,37 @@ function parseInlineCodeList(raw: string): string[] | undefined {
 
 function formatEntryMetadataLine(entry: Pick<ProjectMemoryEntry, 'runId' | 'createdAt'>): string {
   return `- **Run:** \`${entry.runId}\` · **Recorded:** \`${entry.createdAt}\``
+}
+
+function appendDeadEndMarkdownLines(
+  lines: string[],
+  deadEnd: ProjectMemoryDeadEndEntry,
+  includeExpiredLine: boolean,
+): void {
+  lines.push('', `### [${deadEnd.id}] ${collapseInlineText(deadEnd.hypothesis)}`)
+  lines.push(`- **Root Cause:** ${collapseInlineText(deadEnd.rootCause)}`)
+  if (
+    includeExpiredLine &&
+    (deadEnd.expiredAt !== undefined || deadEnd.expiredReason !== undefined)
+  ) {
+    const atPart = deadEnd.expiredAt !== undefined ? `\`${deadEnd.expiredAt}\`` : 'unknown'
+    const reasonPart =
+      deadEnd.expiredReason !== undefined ? ` — ${collapseInlineText(deadEnd.expiredReason)}` : ''
+    lines.push(`- **Expired:** ${atPart}${reasonPart}`)
+  }
+  if (deadEnd.evidence !== undefined) {
+    lines.push(`- **Evidence:** ${collapseInlineText(deadEnd.evidence)}`)
+  }
+  if (deadEnd.reopenIf !== undefined) {
+    lines.push(`- **Reopen If:** ${collapseInlineText(deadEnd.reopenIf)}`)
+  }
+  if (deadEnd.paths !== undefined && deadEnd.paths.length > 0) {
+    lines.push(`- **Paths:** ${formatCodeList(deadEnd.paths)}`)
+  }
+  if (deadEnd.baseCommit !== undefined && deadEnd.baseCommit !== null) {
+    lines.push(`- **Base Commit:** \`${deadEnd.baseCommit}\``)
+  }
+  lines.push(formatEntryMetadataLine(deadEnd))
 }
 
 /**
@@ -113,50 +144,14 @@ export function renderProjectMemoryMarkdown(doc: ProjectMemoryDocument): string 
     lines.push('', '_None recorded._')
   } else {
     for (const deadEnd of activeDeadEnds) {
-      lines.push('', `### [${deadEnd.id}] ${collapseInlineText(deadEnd.hypothesis)}`)
-      lines.push(`- **Root Cause:** ${collapseInlineText(deadEnd.rootCause)}`)
-      if (deadEnd.evidence !== undefined) {
-        lines.push(`- **Evidence:** ${collapseInlineText(deadEnd.evidence)}`)
-      }
-      if (deadEnd.reopenIf !== undefined) {
-        lines.push(`- **Reopen If:** ${collapseInlineText(deadEnd.reopenIf)}`)
-      }
-      if (deadEnd.paths !== undefined && deadEnd.paths.length > 0) {
-        lines.push(`- **Paths:** ${formatCodeList(deadEnd.paths)}`)
-      }
-      if (deadEnd.baseCommit !== undefined && deadEnd.baseCommit !== null) {
-        lines.push(`- **Base Commit:** \`${deadEnd.baseCommit}\``)
-      }
-      lines.push(formatEntryMetadataLine(deadEnd))
+      appendDeadEndMarkdownLines(lines, deadEnd, false)
     }
   }
 
   if (expiredDeadEnds.length > 0) {
     lines.push('', '## Expired Dead Ends')
     for (const deadEnd of expiredDeadEnds) {
-      lines.push('', `### [${deadEnd.id}] ${collapseInlineText(deadEnd.hypothesis)}`)
-      lines.push(`- **Root Cause:** ${collapseInlineText(deadEnd.rootCause)}`)
-      if (deadEnd.expiredAt !== undefined || deadEnd.expiredReason !== undefined) {
-        const atPart = deadEnd.expiredAt !== undefined ? `\`${deadEnd.expiredAt}\`` : 'unknown'
-        const reasonPart =
-          deadEnd.expiredReason !== undefined
-            ? ` — ${collapseInlineText(deadEnd.expiredReason)}`
-            : ''
-        lines.push(`- **Expired:** ${atPart}${reasonPart}`)
-      }
-      if (deadEnd.evidence !== undefined) {
-        lines.push(`- **Evidence:** ${collapseInlineText(deadEnd.evidence)}`)
-      }
-      if (deadEnd.reopenIf !== undefined) {
-        lines.push(`- **Reopen If:** ${collapseInlineText(deadEnd.reopenIf)}`)
-      }
-      if (deadEnd.paths !== undefined && deadEnd.paths.length > 0) {
-        lines.push(`- **Paths:** ${formatCodeList(deadEnd.paths)}`)
-      }
-      if (deadEnd.baseCommit !== undefined && deadEnd.baseCommit !== null) {
-        lines.push(`- **Base Commit:** \`${deadEnd.baseCommit}\``)
-      }
-      lines.push(formatEntryMetadataLine(deadEnd))
+      appendDeadEndMarkdownLines(lines, deadEnd, true)
     }
   }
 
@@ -286,7 +281,9 @@ function sameStringArray(
 export function parseProjectMemoryMarkdown(params: {
   readonly markdown: string
   readonly existingEntries: readonly ProjectMemoryEntry[]
-  readonly rootPath: string
+  readonly computeFileHashes?: (
+    paths?: readonly string[],
+  ) => Readonly<Record<string, string>> | undefined
   readonly generateId: (kind: ProjectMemoryEntryKind, usedIds: ReadonlySet<string>) => string
   readonly clock?: Clock
 }): ProjectMemoryEntry[] {
@@ -299,10 +296,30 @@ export function parseProjectMemoryMarkdown(params: {
   }
 
   const blocks = parseMarkdownBlocks(params.markdown)
+  for (const block of blocks) {
+    if (block.id !== undefined) {
+      usedIds.add(block.id)
+    }
+  }
+
+  const emittedIds = new Set<string>()
   const nextEntries: ProjectMemoryEntry[] = []
 
   for (const block of blocks) {
-    const existing = block.id !== undefined ? existingById.get(block.id) : undefined
+    const title = collapseInlineText(block.title)
+    if (title.length === 0) {
+      continue
+    }
+
+    const kind: ProjectMemoryEntryKind = block.section === 'invariants' ? 'invariant' : 'dead_end'
+    const isDuplicateId = block.id !== undefined && emittedIds.has(block.id)
+    const id =
+      block.id !== undefined && !isDuplicateId ? block.id : params.generateId(kind, usedIds)
+    usedIds.add(id)
+    emittedIds.add(id)
+
+    const existing =
+      !isDuplicateId && block.id !== undefined ? existingById.get(block.id) : undefined
     const rawPaths = block.fields.get('paths')
     let parsedPaths: string[] | undefined
     if (rawPaths !== undefined) {
@@ -314,18 +331,12 @@ export function parseProjectMemoryMarkdown(params: {
     }
     const evidence = normalizeOptionalText(block.fields.get('evidence'))
 
-    if (block.section === 'invariants') {
-      const id = block.id ?? params.generateId('invariant', usedIds)
-      usedIds.add(id)
+    if (kind === 'invariant') {
       const prevInv = existing?.kind === 'invariant' ? existing : undefined
-      const summary = collapseInlineText(block.title)
-      if (summary.length === 0) {
-        continue
-      }
       nextEntries.push({
         kind: 'invariant',
         id,
-        summary,
+        summary: title,
         ...(evidence !== undefined ? { evidence } : {}),
         ...(parsedPaths !== undefined ? { paths: parsedPaths } : {}),
         runId: prevInv?.runId ?? 'manual',
@@ -335,14 +346,8 @@ export function parseProjectMemoryMarkdown(params: {
       continue
     }
 
-    const id = block.id ?? params.generateId('dead_end', usedIds)
-    usedIds.add(id)
     const prevDeadEnd = existing?.kind === 'dead_end' ? existing : undefined
-    const hypothesis = collapseInlineText(block.title)
-    if (hypothesis.length === 0) {
-      continue
-    }
-    const rootCause = normalizeOptionalText(block.fields.get('root cause')) ?? hypothesis
+    const rootCause = normalizeOptionalText(block.fields.get('root cause')) ?? title
     const reopenIf = normalizeOptionalText(block.fields.get('reopen if'))
     const rawBaseCommit = block.fields
       .get('base commit')
@@ -351,18 +356,18 @@ export function parseProjectMemoryMarkdown(params: {
     const baseCommit =
       rawBaseCommit && rawBaseCommit.length > 0 ? rawBaseCommit : prevDeadEnd?.baseCommit
 
-    const pathsChanged = !sameStringArray(parsedPaths, prevDeadEnd?.paths)
-    const fileHashes =
-      pathsChanged || prevDeadEnd === undefined
-        ? computeProjectFileHashes(params.rootPath, parsedPaths)
-        : prevDeadEnd.fileHashes
-
     const status: ProjectMemoryStatus = block.section === 'expired_dead_ends' ? 'expired' : 'active'
+    const pathsChanged = !sameStringArray(parsedPaths, prevDeadEnd?.paths)
+    const reactivated = prevDeadEnd?.status === 'expired' && status === 'active'
+    const fileHashes =
+      pathsChanged || prevDeadEnd === undefined || reactivated
+        ? params.computeFileHashes?.(parsedPaths)
+        : prevDeadEnd.fileHashes
 
     nextEntries.push({
       kind: 'dead_end',
       id,
-      hypothesis,
+      hypothesis: title,
       rootCause,
       ...(evidence !== undefined ? { evidence } : {}),
       ...(reopenIf !== undefined ? { reopenIf } : {}),

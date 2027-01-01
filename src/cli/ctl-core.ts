@@ -12,13 +12,16 @@ import {
   spawnChildrenInputSchema,
   type CherryPickBranchToolResult,
   type CompleteBranchToolResult,
+  type ForgetFactToolInput,
   type ForgetFactToolResult,
   type InspectBranchToolResult,
+  type ListMemoryToolInput,
   type ListMemoryToolResult,
   type PostMessageToolResult,
   type ProposeSolutionToolResult,
   type PruneBranchToolResult,
   type ReadMessagesToolResult,
+  type RememberFactToolInput,
   type RememberFactToolResult,
   type SpawnChildrenToolResult,
   type SprawlToolCallbacks,
@@ -34,6 +37,7 @@ import {
   rememberProjectFact,
   SprawlStore,
 } from '@/store/index'
+import { runGit } from '@/workspace/git'
 import packageJson from '../../package.json' with { type: 'json' }
 
 export const CTL_NAME = 'sprawl-ctl'
@@ -52,6 +56,7 @@ export interface CtlIo {
 
 export interface RunCtlOptions {
   readonly env?: Readonly<Record<string, string | undefined>>
+  readonly cwd?: string
   readonly callbacks?: SprawlToolCallbacks
 }
 
@@ -300,6 +305,56 @@ function parseCommaSeparatedPathsFlag(
     .map((entry) => entry.trim())
     .filter((entry) => entry.length > 0)
   return parsed.length > 0 ? parsed : undefined
+}
+
+function parseRememberFactFlags(flags: ParsedFlags): RememberFactToolInput {
+  const rawKind = flags.singles.get('kind')
+  const summary = flags.singles.get('summary')
+  if (!rawKind) {
+    throw new McpToolError('INVALID_INPUT', 'remember-fact requires --kind <invariant|dead_end>')
+  }
+  if (summary === undefined) {
+    throw new McpToolError('INVALID_INPUT', 'remember-fact requires --summary "<text>"')
+  }
+  const rootCause = flags.singles.get('root-cause')
+  const evidence = flags.singles.get('evidence')
+  const reopenIf = flags.singles.get('reopen-if')
+  const paths = parseCommaSeparatedPathsFlag(flags.lists.get('paths'))
+  const validated = rememberFactInputSchema.safeParse({
+    kind: rawKind,
+    summary,
+    ...(rootCause !== undefined ? { root_cause: rootCause } : {}),
+    ...(evidence !== undefined ? { evidence } : {}),
+    ...(reopenIf !== undefined ? { reopen_if: reopenIf } : {}),
+    ...(paths !== undefined ? { paths } : {}),
+  })
+  if (!validated.success) {
+    throw new McpToolError('INVALID_INPUT', formatZodIssues(validated.error.issues))
+  }
+  return validated.data
+}
+
+function parseForgetFactFlags(flags: ParsedFlags): ForgetFactToolInput {
+  const id = flags.singles.get('id')
+  if (!id) {
+    throw new McpToolError('INVALID_INPUT', 'forget-fact requires --id <fact-id>')
+  }
+  const validated = forgetFactInputSchema.safeParse({ id })
+  if (!validated.success) {
+    throw new McpToolError('INVALID_INPUT', formatZodIssues(validated.error.issues))
+  }
+  return validated.data
+}
+
+function parseListMemoryFlags(flags: ParsedFlags): ListMemoryToolInput {
+  const includeExpired = flags.booleans.get('include-expired')
+  const validated = listMemoryInputSchema.safeParse(
+    includeExpired !== undefined ? { include_expired: includeExpired } : {},
+  )
+  if (!validated.success) {
+    throw new McpToolError('INVALID_INPUT', formatZodIssues(validated.error.issues))
+  }
+  return validated.data
 }
 
 function parseJsonArg(raw: string, label: string): unknown {
@@ -571,81 +626,55 @@ export async function runCtl(
     (flags.singles.get('agent-id') ?? env['SPRAWL_AGENT_ID'] ?? '').trim().length > 0 ||
     (flags.singles.get('db-path') ?? env['SPRAWL_DB_PATH'] ?? '').trim().length > 0
   const explicitRoot = flags.singles.get('root')?.trim()
+  const isMemoryCommand =
+    command === 'list-memory' || command === 'remember-fact' || command === 'forget-fact'
 
-  if (
-    !hasRunContextSignals &&
-    (command === 'list-memory' ||
-      ((command === 'remember-fact' || command === 'forget-fact') &&
-        explicitRoot !== undefined &&
-        explicitRoot.length > 0))
-  ) {
+  if (!hasRunContextSignals && isMemoryCommand) {
     try {
+      const cwd = options.cwd ?? process.cwd()
       const targetRoot =
         explicitRoot !== undefined && explicitRoot.length > 0
           ? explicitRoot
-          : (findGitRoot(process.cwd()) ?? process.cwd())
+          : (findGitRoot(cwd) ?? cwd)
 
       let output: CtlCommandOutput
       if (command === 'remember-fact') {
-        const rawKind = flags.singles.get('kind')
-        const summary = flags.singles.get('summary')
-        if (!rawKind) {
-          throw new McpToolError(
-            'INVALID_INPUT',
-            'remember-fact requires --kind <invariant|dead_end>',
-          )
-        }
-        if (summary === undefined) {
-          throw new McpToolError('INVALID_INPUT', 'remember-fact requires --summary "<text>"')
-        }
-        const rootCause = flags.singles.get('root-cause')
-        const evidence = flags.singles.get('evidence')
-        const reopenIf = flags.singles.get('reopen-if')
-        const paths = parseCommaSeparatedPathsFlag(flags.lists.get('paths'))
-        const validated = rememberFactInputSchema.safeParse({
-          kind: rawKind,
-          summary,
-          ...(rootCause !== undefined ? { root_cause: rootCause } : {}),
-          ...(evidence !== undefined ? { evidence } : {}),
-          ...(reopenIf !== undefined ? { reopen_if: reopenIf } : {}),
-          ...(paths !== undefined ? { paths } : {}),
-        })
-        if (!validated.success) {
-          throw new McpToolError('INVALID_INPUT', formatZodIssues(validated.error.issues))
+        const input = parseRememberFactFlags(flags)
+        let baseCommit: string | undefined
+        if (input.kind === 'dead_end' && findGitRoot(targetRoot) !== null) {
+          const headResult = await runGit(['rev-parse', '--verify', 'HEAD'], {
+            cwd: targetRoot,
+            allowFailure: true,
+          })
+          if (headResult.exitCode === 0) {
+            const trimmed = headResult.stdout.trim()
+            if (trimmed.length > 0) {
+              baseCommit = trimmed
+            }
+          }
         }
         const result = rememberProjectFact({
           rootPath: targetRoot,
-          kind: validated.data.kind,
-          summary: validated.data.summary,
-          ...(validated.data.root_cause !== undefined
-            ? { rootCause: validated.data.root_cause }
-            : {}),
-          ...(validated.data.evidence !== undefined ? { evidence: validated.data.evidence } : {}),
-          ...(validated.data.reopen_if !== undefined ? { reopenIf: validated.data.reopen_if } : {}),
-          ...(validated.data.paths !== undefined ? { paths: validated.data.paths } : {}),
+          kind: input.kind,
+          summary: input.summary,
+          ...(input.root_cause !== undefined ? { rootCause: input.root_cause } : {}),
+          ...(input.evidence !== undefined ? { evidence: input.evidence } : {}),
+          ...(input.reopen_if !== undefined ? { reopenIf: input.reopen_if } : {}),
+          ...(input.paths !== undefined ? { paths: input.paths } : {}),
+          ...(baseCommit !== undefined ? { baseCommit } : {}),
           runId: 'manual',
         })
         output = { kind: 'remember-fact', result }
       } else if (command === 'forget-fact') {
-        const id = flags.singles.get('id')
-        if (!id) {
-          throw new McpToolError('INVALID_INPUT', 'forget-fact requires --id <fact-id>')
-        }
-        const validated = forgetFactInputSchema.safeParse({ id })
-        if (!validated.success) {
-          throw new McpToolError('INVALID_INPUT', formatZodIssues(validated.error.issues))
-        }
+        const input = parseForgetFactFlags(flags)
         const result = forgetProjectFact({
           rootPath: targetRoot,
-          id: validated.data.id,
+          id: input.id,
         })
         output = { kind: 'forget-fact', result }
       } else {
-        const includeExpired = flags.booleans.get('include-expired') === true
-        const validated = listMemoryInputSchema.safeParse({ include_expired: includeExpired })
-        if (!validated.success) {
-          throw new McpToolError('INVALID_INPUT', formatZodIssues(validated.error.issues))
-        }
+        const input = parseListMemoryFlags(flags)
+        const includeExpired = input.include_expired === true
         const loaded = loadProjectMemory(targetRoot)
         const entries = includeExpired
           ? loaded.entries
@@ -920,57 +949,19 @@ export async function runCtl(
       }
 
       case 'remember-fact': {
-        const rawKind = flags.singles.get('kind')
-        const summary = flags.singles.get('summary')
-        if (!rawKind) {
-          throw new McpToolError(
-            'INVALID_INPUT',
-            'remember-fact requires --kind <invariant|dead_end>',
-          )
-        }
-        if (summary === undefined) {
-          throw new McpToolError('INVALID_INPUT', 'remember-fact requires --summary "<text>"')
-        }
-        const rootCause = flags.singles.get('root-cause')
-        const evidence = flags.singles.get('evidence')
-        const reopenIf = flags.singles.get('reopen-if')
-        const paths = parseCommaSeparatedPathsFlag(flags.lists.get('paths'))
-        const validated = rememberFactInputSchema.safeParse({
-          kind: rawKind,
-          summary,
-          ...(rootCause !== undefined ? { root_cause: rootCause } : {}),
-          ...(evidence !== undefined ? { evidence } : {}),
-          ...(reopenIf !== undefined ? { reopen_if: reopenIf } : {}),
-          ...(paths !== undefined ? { paths } : {}),
-        })
-        if (!validated.success) {
-          throw new McpToolError('INVALID_INPUT', formatZodIssues(validated.error.issues))
-        }
-        const result = service.rememberFact(resolved.context, validated.data)
+        const result = service.rememberFact(resolved.context, parseRememberFactFlags(flags))
         output = { kind: 'remember-fact', result }
         break
       }
 
       case 'forget-fact': {
-        const id = flags.singles.get('id')
-        if (!id) {
-          throw new McpToolError('INVALID_INPUT', 'forget-fact requires --id <fact-id>')
-        }
-        const validated = forgetFactInputSchema.safeParse({ id })
-        if (!validated.success) {
-          throw new McpToolError('INVALID_INPUT', formatZodIssues(validated.error.issues))
-        }
-        const result = service.forgetFact(resolved.context, validated.data)
+        const result = service.forgetFact(resolved.context, parseForgetFactFlags(flags))
         output = { kind: 'forget-fact', result }
         break
       }
 
       case 'list-memory': {
-        const includeExpired = flags.booleans.get('include-expired')
-        const result = service.listMemory(
-          resolved.context,
-          includeExpired !== undefined ? { include_expired: includeExpired } : {},
-        )
+        const result = service.listMemory(resolved.context, parseListMemoryFlags(flags))
         output = { kind: 'list-memory', result }
         break
       }

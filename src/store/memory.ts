@@ -5,14 +5,19 @@ import {
   mkdirSync,
   readFileSync,
   realpathSync,
-  renameSync,
   rmSync,
   statSync,
   writeFileSync,
 } from 'node:fs'
 import { join, resolve } from 'node:path'
+import { replaceFileWithRetrySync } from '@/config/writer'
 import {
+  DEFAULT_MAX_ENTRY_TEXT_CHARS,
+  DEFAULT_MAX_PROMPT_DEAD_ENDS,
+  DEFAULT_MAX_PROMPT_INVARIANTS,
+  DEFAULT_MAX_PROMPT_MEMORY_CHARS,
   formatProjectMemoryPromptSection,
+  normalizeOptionalText,
   parseProjectMemoryMarkdown,
   renderProjectMemoryMarkdown,
 } from '@/store/memory-markdown'
@@ -20,16 +25,19 @@ import { SPRAWL_DIR_NAME } from '@/store/run-dir'
 import { nowIso, StoreNotFoundError, StoreValidationError, type Clock } from '@/store/types'
 import { isPathWithin, normalizeBranchPaths } from '@/workspace/paths'
 
-export { formatProjectMemoryPromptSection, parseProjectMemoryMarkdown, renderProjectMemoryMarkdown }
+export {
+  DEFAULT_MAX_ENTRY_TEXT_CHARS,
+  DEFAULT_MAX_PROMPT_DEAD_ENDS,
+  DEFAULT_MAX_PROMPT_INVARIANTS,
+  DEFAULT_MAX_PROMPT_MEMORY_CHARS,
+  formatProjectMemoryPromptSection,
+  parseProjectMemoryMarkdown,
+  renderProjectMemoryMarkdown,
+}
 
 export const PROJECT_MEMORY_SCHEMA_VERSION = 1 as const
 export const PROJECT_MEMORY_JSON_FILENAME = 'memory.json'
 export const PROJECT_MEMORY_MD_FILENAME = 'memory.md'
-
-export const DEFAULT_MAX_PROMPT_INVARIANTS = 12
-export const DEFAULT_MAX_PROMPT_DEAD_ENDS = 10
-export const DEFAULT_MAX_PROMPT_MEMORY_CHARS = 4_000
-export const DEFAULT_MAX_ENTRY_TEXT_CHARS = 280
 
 export const PROJECT_MEMORY_ENTRY_KINDS = ['invariant', 'dead_end'] as const
 export type ProjectMemoryEntryKind = (typeof PROJECT_MEMORY_ENTRY_KINDS)[number]
@@ -143,75 +151,21 @@ export interface FormatProjectMemoryPromptOptions {
   readonly maxEntryChars?: number
 }
 
-const RETRYABLE_RENAME_ERROR_CODES = new Set(['EPERM', 'EBUSY', 'EACCES'])
-const RENAME_RETRY_DELAYS_MS = [10, 25, 50, 100] as const
 const SHA256_HEX_RE = /^[a-f0-9]{64}$/
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-function sleepSync(delayMs: number): void {
-  if (delayMs <= 0) {
-    return
-  }
-  try {
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delayMs)
-  } catch {
-    const deadline = Date.now() + delayMs
-    while (Date.now() < deadline) {
-      // Busy-wait fallback when SharedArrayBuffer is unavailable.
-    }
-  }
-}
-
-function replaceFileAtomicSync(tempPath: string, targetPath: string): void {
-  const maxAttempts = process.platform === 'win32' ? RENAME_RETRY_DELAYS_MS.length + 1 : 1
-  let attempt = 0
-  for (;;) {
-    try {
-      renameSync(tempPath, targetPath)
-      return
-    } catch (error) {
-      const code =
-        typeof error === 'object' && error !== null && 'code' in error
-          ? String((error as { readonly code?: unknown }).code)
-          : undefined
-      attempt += 1
-      if (attempt >= maxAttempts || code === undefined || !RETRYABLE_RENAME_ERROR_CODES.has(code)) {
-        throw error
-      }
-      try {
-        if (statSync(targetPath).isDirectory()) {
-          throw error
-        }
-      } catch (statError) {
-        if (statError === error) {
-          throw error
-        }
-      }
-      sleepSync(RENAME_RETRY_DELAYS_MS[attempt - 1] ?? 25)
-    }
-  }
-}
-
 function writeFileAtomicSync(targetPath: string, content: string): void {
   const tempPath = `${targetPath}.${String(process.pid)}.${randomBytes(6).toString('hex')}.tmp`
   try {
     writeFileSync(tempPath, content, 'utf8')
-    replaceFileAtomicSync(tempPath, targetPath)
+    replaceFileWithRetrySync(tempPath, targetPath)
   } catch (error) {
     rmSync(tempPath, { force: true })
     throw error
   }
-}
-
-function normalizeOptionalText(value: unknown): string | undefined {
-  if (typeof value !== 'string') {
-    return undefined
-  }
-  const trimmed = value.trim()
-  return trimmed.length > 0 ? trimmed : undefined
 }
 
 function normalizeMatchKey(text: string): string {
@@ -605,7 +559,7 @@ export function loadProjectMemory(
         const reconciledEntries = parseProjectMemoryMarkdown({
           markdown: actualMd,
           existingEntries: doc.entries,
-          rootPath: paths.rootPath,
+          computeFileHashes: (entryPaths) => computeProjectFileHashes(paths.rootPath, entryPaths),
           generateId: generateEntryId,
           ...(options.clock !== undefined ? { clock: options.clock } : {}),
         })
@@ -622,7 +576,7 @@ export function loadProjectMemory(
     const parsedEntries = parseProjectMemoryMarkdown({
       markdown: rawMd,
       existingEntries: [],
-      rootPath: paths.rootPath,
+      computeFileHashes: (entryPaths) => computeProjectFileHashes(paths.rootPath, entryPaths),
       generateId: generateEntryId,
       ...(options.clock !== undefined ? { clock: options.clock } : {}),
     })

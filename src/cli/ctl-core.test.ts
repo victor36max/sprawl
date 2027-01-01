@@ -1304,5 +1304,128 @@ describe('ctl-core', () => {
     const forgotA0 = await runCtl(['forget-fact', '--id', invId, '--json'], { env: envA0 })
     expect(forgotA0.exitCode).toBe(0)
     expect(readFileSync(join(dir, '.sprawl', 'memory.md'), 'utf8')).not.toContain(invId)
+
+    // Child a1 cannot bypass in-run gating even if it passes --root
+    const deniedWithRoot = await runCtl(
+      [
+        'remember-fact',
+        '--root',
+        dir,
+        '--kind',
+        'invariant',
+        '--summary',
+        'Bypass attempt with --root',
+        '--json',
+      ],
+      { env: envA1 },
+    )
+    expect(deniedWithRoot.exitCode).toBe(1)
+    expect(deniedWithRoot.stderr).toContain('ROLE_PERMISSION_DENIED')
+
+    // Partial run-context signals stay in in-run mode (missing env error) rather than falling back to standalone
+    const partialEnv = await runCtl(
+      ['remember-fact', '--kind', 'invariant', '--summary', 'Partial run env', '--json'],
+      { env: { SPRAWL_RUN_ID: run.id }, cwd: dir },
+    )
+    expect(partialEnv.exitCode).toBe(1)
+    expect(partialEnv.stderr).toContain('Missing required environment variable(s)')
+  })
+
+  it('supports standalone remember-fact, list-memory, and forget-fact without --root in both non-repo and git subdirectories', async () => {
+    // 1. Non-repo directory: omits --root and defaults to cwd
+    const nonRepoDir = mkdtempSync(join(tmpdir(), 'sprawl-ctl-mem-cwd-'))
+    tempDirs.push(nonRepoDir)
+    writeFileSync(join(nonRepoDir, 'notes.txt'), 'v1\n', 'utf8')
+
+    const nonRepoRemember = await runCtl(
+      [
+        'remember-fact',
+        '--kind',
+        'invariant',
+        '--summary',
+        'Standalone non-repo invariant without --root',
+        '--json',
+      ],
+      { env: {}, cwd: nonRepoDir },
+    )
+    expect(nonRepoRemember.exitCode).toBe(0)
+    const nonRepoId = z
+      .object({
+        ok: z.literal(true),
+        entry: z.object({ id: z.string(), runId: z.literal('manual') }),
+      })
+      .parse(JSON.parse(nonRepoRemember.stdout)).entry.id
+
+    const nonRepoList = await runCtl(['list-memory', '--json'], { env: {}, cwd: nonRepoDir })
+    expect(nonRepoList.exitCode).toBe(0)
+    expect(JSON.parse(nonRepoList.stdout)).toMatchObject({
+      ok: true,
+      exists: true,
+      totalEntries: 1,
+    })
+
+    const nonRepoForget = await runCtl(['forget-fact', '--id', nonRepoId, '--json'], {
+      env: {},
+      cwd: nonRepoDir,
+    })
+    expect(nonRepoForget.exitCode).toBe(0)
+    expect(JSON.parse(nonRepoForget.stdout)).toMatchObject({
+      ok: true,
+      removed: { id: nonRepoId },
+      totalEntries: 0,
+    })
+
+    // 2. Git repo from nested subdirectory: omits --root, resolves to git root, and populates baseCommit
+    const repoDir = mkdtempSync(join(tmpdir(), 'sprawl-ctl-mem-git-'))
+    tempDirs.push(repoDir)
+    const nestedDir = join(repoDir, 'packages', 'sub')
+    mkdirSync(nestedDir, { recursive: true })
+    writeFileSync(join(repoDir, 'app.ts'), 'export const ok = true\n', 'utf8')
+    await runGit(['init', '-b', 'main'], { cwd: repoDir })
+    await runGit(['config', 'user.email', 'test@sprawl.local'], { cwd: repoDir })
+    await runGit(['config', 'user.name', 'Sprawl Test'], { cwd: repoDir })
+    await runGit(['add', 'app.ts'], { cwd: repoDir })
+    await runGit(['commit', '-m', 'init'], { cwd: repoDir })
+    const headCommit = (await runGit(['rev-parse', 'HEAD'], { cwd: repoDir })).stdout.trim()
+
+    const gitRemember = await runCtl(
+      [
+        'remember-fact',
+        '--kind',
+        'dead_end',
+        '--summary',
+        'Avoid blocking sync IO in hot path',
+        '--root-cause',
+        'Stalls event loop',
+        '--paths',
+        'app.ts',
+        '--json',
+      ],
+      { env: {}, cwd: nestedDir },
+    )
+    expect(gitRemember.exitCode).toBe(0)
+    const gitParsed = z
+      .object({
+        ok: z.literal(true),
+        entry: z.object({
+          id: z.string(),
+          kind: z.literal('dead_end'),
+          baseCommit: z.string(),
+          fileHashes: z.record(z.string(), z.string()),
+        }),
+      })
+      .parse(JSON.parse(gitRemember.stdout))
+    expect(gitParsed.entry.baseCommit).toBe(headCommit)
+    expect(gitParsed.entry.fileHashes['app.ts']).toMatch(/^[a-f0-9]{64}$/)
+    expect(readFileSync(join(repoDir, '.sprawl', 'memory.md'), 'utf8')).toContain(
+      gitParsed.entry.id,
+    )
+
+    const gitForget = await runCtl(['forget-fact', '--id', gitParsed.entry.id], {
+      env: {},
+      cwd: nestedDir,
+    })
+    expect(gitForget.exitCode).toBe(0)
+    expect(gitForget.stdout).toContain(`Forgot dead_end ${gitParsed.entry.id}`)
   })
 })
