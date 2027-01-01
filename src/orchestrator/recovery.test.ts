@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { ResolvedRunConfig } from '@/config/loader'
+import { steerRun } from '@/orchestrator/controls'
 import { ProposalEvaluator } from '@/orchestrator/evaluator'
 import {
   activateFollowUpLeadAndDeliver,
@@ -2668,5 +2669,206 @@ describe('orchestrator/recovery', () => {
     expect(router3.rehydrateUnreadCrossBranchMentions()).toEqual([])
     expect(router3.hasPendingWork('a2.1')).toBe(false)
     expect(router3.hasPendingWork('a1.1')).toBe(false)
+  })
+
+  it('does not leak phantom @ badges or wake unrelated cousins on sprawl resume for human_follow_up and single-agent human_steer referencing @a2.1 in prose', async () => {
+    const dir = makeTempDir('sprawl-rec-human-prose-')
+    const detection = await detectWorkspace(dir)
+    const wm1 = createWorkspaceManager({ runId: 'rec-human-prose', detection })
+    await wm1.init()
+
+    const dbPath = join(wm1.directories.runDir, 'state.db')
+    const store1 = SprawlStore.open(dbPath)
+    openStores.push(store1)
+
+    const { run, channels } = store1.createRun({
+      id: 'rec-human-prose',
+      prompt: 'Human prose mention isolation',
+      mode: 'non-repo',
+      rootPath: dir,
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 10,
+      maxConcurrent: 4,
+    })
+
+    const wsA0 = await wm1.createRootWorkspace('a0')
+    const wsA1 = await wm1.createChildWorkspace('a0', 'a1')
+    const wsA2 = await wm1.createChildWorkspace('a0', 'a2')
+    const wsA21 = await wm1.createChildWorkspace('a2', 'a2.1')
+
+    store1.createAgent({
+      id: 'a0',
+      runId: run.id,
+      parentId: null,
+      depth: 0,
+      hypothesis: 'Lead',
+      angle: 'Lead',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'completed',
+      workspacePath: wsA0.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+    store1.setChannelOwner(channels.rootScoped.id, 'a0')
+
+    store1.createAgent({
+      id: 'a1',
+      runId: run.id,
+      parentId: 'a0',
+      depth: 1,
+      hypothesis: 'Branch 1',
+      angle: 'B1',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'sleeping',
+      workspacePath: wsA1.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+    store1.createAgent({
+      id: 'a2',
+      runId: run.id,
+      parentId: 'a0',
+      depth: 1,
+      hypothesis: 'Branch 2',
+      angle: 'B2',
+      profileName: 'claude',
+      harness: 'claude',
+      status: 'completed',
+      workspacePath: wsA2.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+    const chA2 = store1.createScopedChannelForParent(run.id, 'a2')
+    store1.createAgent({
+      id: 'a2.1',
+      runId: run.id,
+      parentId: 'a2',
+      depth: 2,
+      hypothesis: 'Sub 2.1',
+      angle: 'S2.1',
+      profileName: 'codex',
+      harness: 'codex',
+      status: 'sleeping',
+      workspacePath: wsA21.path,
+      scopedChannelId: chA2.id,
+    })
+
+    // 1. Trigger a real follow-up turn to a0 whose prose references @a2.1
+    store1.updateRunStatus(run.id, 'completed')
+    const initFollowUp = initializeFollowUpRunRecord({
+      store: store1,
+      workspaceManager: wm1,
+      runId: run.id,
+      message: 'Please summarize why @a2.1 differed from @a1.',
+    })
+    const router1 = new MessageRouter({ store: store1, runId: run.id, onWakeAgent: () => {} })
+    const wd1 = new SwarmWatchdog({ store: store1, runId: run.id, startedAtMs: 0 })
+    const eval1 = trackEvaluator(
+      new ProposalEvaluator({
+        runId: run.id,
+        store: store1,
+        router: router1,
+        watchdog: wd1,
+        callbacks: {
+          emit: () => {},
+          isRunActive: () => true,
+          onScheduleWake: () => {},
+          onRequestQuiescenceCheck: () => {},
+          onImmediateWinner: async () => {},
+        },
+      }),
+    )
+    await activateFollowUpLeadAndDeliver({
+      store: store1,
+      workspaceManager: wm1,
+      config: CONFIG,
+      initialized: initFollowUp,
+      router: router1,
+      evaluator: eval1,
+      watchdog: wd1,
+      notifiedAllChildrenDoneParents: new Set<string>(),
+      emit: () => {},
+      scheduleFollowUpLaunch: () => {},
+    })
+
+    // 2. Trigger a real single-agent human_steer to a1 whose prose references @a2.1
+    const steerMsg = steerRun({
+      runId: run.id,
+      store: store1,
+      router: router1,
+      watchdog: wd1,
+      target: { scope: 'agent', agentId: 'a1' },
+      message: 'Double check whether your fix conflicts with @a2.1.',
+      emit: () => {},
+      scheduleWake: () => {},
+    })
+    expect(steerMsg.metadata?.['wakeTargets']).toEqual(['a1'])
+
+    // Verify human_follow_up persisted nonWake: true
+    const rootMessages = store1.listChannelMessages(run.id, channels.rootScoped.id)
+    const followUpRecord = rootMessages.find((m) => m.metadata?.['kind'] === 'human_follow_up')
+    expect(followUpRecord?.metadata?.['nonWake']).toBe(true)
+
+    // Pre-resume unread mention badges: a2.1 MUST have zero phantom badges; a1 has 1 (its own steer)
+    const preBadges = store1.countUnreadMentionsForAgents(run.id, ['a0', 'a1', 'a2.1'])
+    expect(preBadges.get('a2.1')).toBeUndefined()
+    expect(preBadges.get('a0')).toBeUndefined()
+    expect(preBadges.get('a1')).toBe(1)
+
+    // Advance a1's watermark past its own steer, then crash & resume to verify a2.1 stays asleep
+    store1.advanceMessageReadWatermark('a1', channels.rootScoped.id, steerMsg.id)
+    store1.advanceMessageReadWatermark('a0', channels.rootScoped.id, steerMsg.id)
+    store1.transitionAgentStatus('a0', 'sleeping', { force: true })
+    store1.close()
+
+    const store2 = SprawlStore.open(dbPath)
+    openStores.push(store2)
+    const wm2 = createWorkspaceManager({ runId: 'rec-human-prose', detection })
+    await wm2.init()
+
+    const { run: resumedRun } = initializeResumedRunRecord({
+      store: store2,
+      workspaceManager: wm2,
+      runId: run.id,
+    })
+    const scheduledWakes: string[] = []
+    const scheduledLaunches: string[] = []
+    const router2 = new MessageRouter({ store: store2, runId: run.id, onWakeAgent: () => {} })
+    const wd2 = new SwarmWatchdog({ store: store2, runId: run.id, startedAtMs: 0 })
+    const eval2 = trackEvaluator(
+      new ProposalEvaluator({
+        runId: run.id,
+        store: store2,
+        router: router2,
+        watchdog: wd2,
+        callbacks: {
+          emit: () => {},
+          isRunActive: () => true,
+          onScheduleWake: (id) => scheduledWakes.push(id),
+          onRequestQuiescenceCheck: () => {},
+          onImmediateWinner: async () => {},
+        },
+      }),
+    )
+
+    await recoverResumedRunState({
+      store: store2,
+      workspaceManager: wm2,
+      config: CONFIG,
+      run: resumedRun,
+      router: router2,
+      evaluator: eval2,
+      watchdog: wd2,
+      emit: () => {},
+      scheduleLaunch: (id) => scheduledLaunches.push(id),
+      scheduleWake: (id) => scheduledWakes.push(id),
+    })
+
+    expect(scheduledWakes).not.toContain('a2.1')
+    expect(scheduledLaunches).not.toContain('a2.1')
+    expect(router2.hasPendingDirectPrompts('a2.1')).toBe(false)
+    expect(router2.hasPendingWork('a2.1')).toBe(false)
+    expect(store2.listUnreadCrossBranchMentions(run.id)).toEqual([])
+    expect(store2.countUnreadMentionsForAgents(run.id, ['a2.1']).size).toBe(0)
   })
 })

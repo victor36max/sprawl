@@ -535,4 +535,72 @@ describe('ChatTimelineView & ChatHeaderStripComponent', () => {
       }
     }
   })
+
+  it('downgrades Chat @mentions and → @target suffixes from FILTRATION to Z10 on terminal run statuses', () => {
+    const theme = createExposureTheme({ color: 'truecolor', appearance: 'dark' })
+    const filtrationFg = theme.fgAnsi('FILTRATION')
+    const z10Fg = theme.fgAnsi('Z10')
+
+    const baseMessages = [
+      {
+        id: 60,
+        channelKind: 'scoped' as const,
+        agentId: null,
+        senderLabel: 'human',
+        chatKind: 'human' as const,
+        targetAgentId: 'a2',
+        body: 'Ask @a2 to verify bounds.',
+        createdAt: '2027-01-01T11:16:00.000Z',
+        clockTime: '11:16',
+      },
+      {
+        id: 61,
+        channelKind: 'scoped' as const,
+        agentId: 'a0',
+        senderLabel: 'a0 (pi)',
+        harness: 'pi',
+        chatKind: 'lead_reply' as const,
+        mentions: ['a2'],
+        body: 'Confirmed with @a2 that bounds hold.',
+        createdAt: '2027-01-01T11:17:00.000Z',
+        clockTime: '11:17',
+      },
+      {
+        id: 62,
+        channelKind: 'scoped' as const,
+        agentId: 'a1',
+        senderLabel: 'a1 (claude)',
+        harness: 'claude',
+        badge: '#ROOT',
+        mentions: ['a2'],
+        body: 'Handing off to @a2 now.',
+        createdAt: '2027-01-01T11:18:00.000Z',
+        clockTime: '11:18',
+      },
+    ]
+
+    const liveOutput = new ChatTimelineView(
+      makeChatState({ status: 'running', channelMessages: baseMessages }),
+      undefined,
+      theme,
+    )
+      .render(90)
+      .join('\n')
+    expect(liveOutput).toContain(filtrationFg)
+
+    for (const terminalStatus of ['completed', 'failed', 'cancelled'] as const) {
+      const terminalOutput = new ChatTimelineView(
+        makeChatState({ status: terminalStatus, readOnly: false, channelMessages: baseMessages }),
+        undefined,
+        theme,
+      )
+        .render(90)
+        .join('\n')
+      expect(terminalOutput).not.toContain(filtrationFg)
+      expect(terminalOutput).toContain(z10Fg)
+      const plain = stripTerminalSequences(terminalOutput)
+      expect(plain).toContain('→ @a2')
+      expect(plain).toContain('@a2')
+    }
+  })
 })

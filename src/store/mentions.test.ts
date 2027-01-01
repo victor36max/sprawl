@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
+  buildRunAddressingContext,
   extractMessageWakeTargeting,
   findMentionMatchesInText,
   isAgentSubscribedToChannel,
@@ -326,5 +327,42 @@ describe('store/mentions', () => {
       'a0',
     )
     expect([...selfLeadExtracted.wakeTargets]).toEqual([])
+
+    // buildRunAddressingContext bundles agentById, knownAgentIds, and leadAgentId
+    const ctx = buildRunAddressingContext([a0, a1, a11, a21])
+    expect(ctx.leadAgentId).toBe('a0')
+    expect(ctx.agentById.get('a2.1')).toBe(a21)
+    expect(ctx.knownAgentIds.has('a1.1')).toBe(true)
+
+    // nonWake, human_follow_up, and single-agent human_steer ignore prose @mentions
+    expect(
+      extractMessageWakeTargeting(
+        { body: 'Check @a2.1 and @all', metadata: { kind: 'human_follow_up', nonWake: true } },
+        null,
+        ctx.knownAgentIds,
+        ctx.leadAgentId,
+      ),
+    ).toEqual({ wakeTargets: new Set(), wakeAll: false })
+
+    expect(
+      extractMessageWakeTargeting(
+        { body: 'Legacy follow-up referencing @a2.1', metadata: { kind: 'human_follow_up' } },
+        null,
+        ctx.knownAgentIds,
+        ctx.leadAgentId,
+      ),
+    ).toEqual({ wakeTargets: new Set(), wakeAll: false })
+
+    const singleSteer = extractMessageWakeTargeting(
+      {
+        body: 'Coordinate with @a2.1 and @all on the interface',
+        metadata: { kind: 'human_steer', scope: 'agent', targetAgentId: 'a1' },
+      },
+      null,
+      ctx.knownAgentIds,
+      ctx.leadAgentId,
+    )
+    expect(singleSteer.wakeAll).toBe(false)
+    expect([...singleSteer.wakeTargets]).toEqual(['a1'])
   })
 })

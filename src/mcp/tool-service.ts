@@ -34,7 +34,7 @@ import {
 } from '@/mcp/types'
 import {
   assertSafePathSegment,
-  findLeadAgentId,
+  buildRunAddressingContext,
   mergeAddressingMetadata,
   resolveMessageAddressing,
   shouldChannelMessageWakeAgent,
@@ -366,7 +366,7 @@ export class SprawlToolService {
 
         const targetChannel = this.resolveChannelForAgent(resolved.agent, input.channel, 'post')
         const runAgents = this.store.listAgents(resolved.run.id)
-        const knownAgentIds = new Set(runAgents.map((entry) => entry.id))
+        const { knownAgentIds, leadAgentId } = buildRunAddressingContext(runAgents)
         const addressing = resolveMessageAddressing({
           body: input.body,
           ...(input.to !== undefined ? { to: input.to } : {}),
@@ -394,7 +394,7 @@ export class SprawlToolService {
           targetChannel,
           created,
           knownAgentIds,
-          findLeadAgentId(runAgents),
+          leadAgentId,
         )
 
         this.store.appendEvent({

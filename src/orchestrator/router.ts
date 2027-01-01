@@ -1,7 +1,7 @@
 import { formatUnreadMessagesDigest } from '@/orchestrator/prompts'
 import {
+  buildRunAddressingContext,
   extractMessageWakeTargeting,
-  findLeadAgentId,
   isAgentSubscribedToChannel,
   shouldChannelMessageWakeAgent,
   TERMINAL_AGENT_STATUSES,
@@ -52,45 +52,48 @@ function formatCrossBranchMentionPrompt(channel: ChannelRecord, message: Message
 }
 
 /**
- * Counts unread messages across all wake-eligible subscribed channels for `agentId`,
- * enforcing selective `#findings` routing (sender's parent, `a0`, explicitly targeted/mentioned
- * agents, or `@all` / `wakeAll: true`) while excluding `#dead-ends` and `nonWake: true` notices.
+ * Counts unread wake-eligible messages for `agentId` across subscribed channels (enforcing
+ * selective `#findings` routing while excluding `#dead-ends` and `nonWake: true` notices)
+ * plus any unread cross-branch scoped `@mention` / `to` messages targeting `agentId`.
  */
 export function countWakeEligibleUnreadMessages(store: SprawlStore, agentId: string): number {
   const agent = store.getAgent(agentId)
-  if (agent === null) {
+  if (agent === null || agent.role !== 'worker' || TERMINAL_AGENT_STATUSES.has(agent.status)) {
     return 0
   }
+
+  let count = 0
   const unread = store.listUnreadChannelMessages(agentId, {
     excludeDeadEnds: true,
     excludeNonWake: true,
   })
-  if (unread.length === 0) {
-    return 0
-  }
-
-  const runAgents = store.listAgents(agent.runId)
-  const agentById = new Map<string, AgentRecord>(runAgents.map((entry) => [entry.id, entry]))
-  const knownAgentIds = new Set<string>(agentById.keys())
-  const leadAgentId = findLeadAgentId(runAgents)
-
-  let count = 0
-  for (const { channel, message } of unread) {
-    const sender =
-      message.senderAgentId !== null ? (agentById.get(message.senderAgentId) ?? null) : null
-    if (
-      shouldChannelMessageWakeAgent({
-        candidate: agent,
-        channel,
-        message,
-        sender,
-        knownAgentIds,
-        leadAgentId,
-      })
-    ) {
-      count += 1
+  if (unread.length > 0) {
+    const { agentById, knownAgentIds, leadAgentId } = buildRunAddressingContext(
+      store.listAgents(agent.runId),
+    )
+    for (const { channel, message } of unread) {
+      const sender =
+        message.senderAgentId !== null ? (agentById.get(message.senderAgentId) ?? null) : null
+      if (
+        shouldChannelMessageWakeAgent({
+          candidate: agent,
+          channel,
+          message,
+          sender,
+          knownAgentIds,
+          leadAgentId,
+        })
+      ) {
+        count += 1
+      }
     }
   }
+
+  const crossBranchMentions = store.listUnreadCrossBranchMentions(agent.runId, {
+    agentId: agent.id,
+  })
+  count += crossBranchMentions.length
+
   return count
 }
 
@@ -359,9 +362,7 @@ export class MessageRouter {
     }
 
     const runAgents = this.store.listAgents(this.runId)
-    const agentById = new Map<string, AgentRecord>(runAgents.map((entry) => [entry.id, entry]))
-    const knownAgentIds = new Set<string>(agentById.keys())
-    const leadAgentId = findLeadAgentId(runAgents)
+    const { agentById, knownAgentIds, leadAgentId } = buildRunAddressingContext(runAgents)
     const effectiveSenderId = senderAgentId ?? message.senderAgentId
     const sender = effectiveSenderId !== null ? (agentById.get(effectiveSenderId) ?? null) : null
     const targeting = extractMessageWakeTargeting(message, sender, knownAgentIds, leadAgentId)
@@ -503,10 +504,26 @@ export class MessageRouter {
       return { action: 'sleep' }
     }
 
+    // Bridge any unread cross-branch scoped mentions persisted directly in SQLite (e.g., via
+    // sprawl-ctl or prior to routing) so turn-boundary delivery and watermark advancement stay
+    // consistent with `countWakeEligibleUnreadMessages`.
+    const unreadCrossBranch = this.store.listUnreadCrossBranchMentions(this.runId, {
+      agentId: agent.id,
+    })
+    for (const entry of unreadCrossBranch) {
+      this.bridgeCrossBranchMention({
+        candidate: agent,
+        channel: entry.channel,
+        message: entry.message,
+        notifyWake: false,
+      })
+    }
+
     const directPrompts = state.pendingDirectPrompts.splice(0, state.pendingDirectPrompts.length)
     const bridgedReads = state.pendingBridgedReads.splice(0, state.pendingBridgedReads.length)
     for (const bridged of bridgedReads) {
       this.store.advanceMessageReadWatermark(agent.id, bridged.channelId, bridged.messageId)
+      state.bridgedMessageIds.delete(bridged.messageId)
     }
 
     const subscribedChannels = this.store.getSubscribedChannelsForAgent(agent.id)
@@ -548,10 +565,9 @@ export class MessageRouter {
     message: MessageRecord,
   ): boolean {
     const runAgents = this.store.listAgents(this.runId)
+    const { agentById, knownAgentIds, leadAgentId } = buildRunAddressingContext(runAgents)
     const sender =
-      message.senderAgentId !== null ? this.store.getAgent(message.senderAgentId) : null
-    const knownAgentIds = new Set(runAgents.map((entry) => entry.id))
-    const leadAgentId = findLeadAgentId(runAgents)
+      message.senderAgentId !== null ? (agentById.get(message.senderAgentId) ?? null) : null
     return shouldChannelMessageWakeAgent({
       candidate: agent,
       channel,

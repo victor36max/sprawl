@@ -736,4 +736,116 @@ describe('MessageRouter', () => {
     const freshRouter = new MessageRouter({ store, runId: run.id, onWakeAgent: () => {} })
     expect(freshRouter.rehydrateUnreadCrossBranchMentions()).toEqual([])
   })
+
+  it('includes unread cross-branch scoped mentions in countWakeEligibleUnreadMessages and delivers unbridged SQLite mentions on turn boundary', () => {
+    const store = createTestStore()
+    const { run, channels } = store.createRun({
+      id: 'run-router-cross-unread-count',
+      prompt: 'Cross-branch unread count & delivery',
+      mode: 'non-repo',
+      rootPath: '/tmp/test',
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 10,
+      maxConcurrent: 4,
+    })
+
+    const a0 = store.createAgent({
+      id: 'a0',
+      runId: run.id,
+      parentId: null,
+      depth: 0,
+      hypothesis: 'Lead',
+      angle: 'Lead',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'sleeping',
+      workspacePath: '/tmp/a0',
+      scopedChannelId: channels.rootScoped.id,
+    })
+    store.setChannelOwner(channels.rootScoped.id, a0.id)
+
+    const a1 = store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      parentId: a0.id,
+      depth: 1,
+      hypothesis: 'Branch 1',
+      angle: 'B1',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'sleeping',
+      workspacePath: '/tmp/a1',
+      scopedChannelId: channels.rootScoped.id,
+    })
+    const a2 = store.createAgent({
+      id: 'a2',
+      runId: run.id,
+      parentId: a0.id,
+      depth: 1,
+      hypothesis: 'Branch 2',
+      angle: 'B2',
+      profileName: 'claude',
+      harness: 'claude',
+      status: 'sleeping',
+      workspacePath: '/tmp/a2',
+      scopedChannelId: channels.rootScoped.id,
+    })
+    const chA1 = store.createScopedChannelForParent(run.id, a1.id)
+    const chA2 = store.createScopedChannelForParent(run.id, a2.id)
+    const a11 = store.createAgent({
+      id: 'a1.1',
+      runId: run.id,
+      parentId: a1.id,
+      depth: 2,
+      hypothesis: 'Sub 1.1',
+      angle: 'S1.1',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'running',
+      workspacePath: '/tmp/a1.1',
+      scopedChannelId: chA1.id,
+    })
+    const a21 = store.createAgent({
+      id: 'a2.1',
+      runId: run.id,
+      parentId: a2.id,
+      depth: 2,
+      hypothesis: 'Sub 2.1',
+      angle: 'S2.1',
+      profileName: 'codex',
+      harness: 'codex',
+      status: 'sleeping',
+      workspacePath: '/tmp/a2.1',
+      scopedChannelId: chA2.id,
+    })
+
+    // Post directly to #cohort-a1 (simulating sprawl-ctl write before routeMessagePosted)
+    const crossMsg = store.postChannelMessage({
+      runId: run.id,
+      channelId: chA1.id,
+      senderAgentId: a11.id,
+      senderLabel: 'a1.1 (pi)',
+      body: 'Need @a2.1 and @lead to cross-check hash seed',
+      metadata: { mentions: ['a2.1', 'lead'], wakeTargets: ['a2.1', 'a0'] },
+    })
+
+    // Both unsubscribed targets see the unread cross-branch mention via countWakeEligibleUnreadMessages
+    expect(countWakeEligibleUnreadMessages(store, a21.id)).toBe(1)
+    expect(countWakeEligibleUnreadMessages(store, a0.id)).toBe(1)
+    expect(countWakeEligibleUnreadMessages(store, a2.id)).toBe(0)
+
+    // Even without routeMessagePosted, router.hasPendingWork & drainWakeDigest bridge, deliver, and watermark cleanly
+    const router = new MessageRouter({ store, runId: run.id, onWakeAgent: () => {} })
+    expect(router.hasPendingWork(a21.id)).toBe(true)
+    const digest = router.drainWakeDigest(a21.id)
+    expect(digest.action).toBe('send_turn')
+    if (digest.action === 'send_turn') {
+      expect(digest.directPrompts).toHaveLength(1)
+      expect(digest.directPrompts[0]).toContain('cross-check hash seed')
+    }
+    expect(store.getMessageReadWatermark(a21.id, chA1.id)).toBe(crossMsg.id)
+    expect(countWakeEligibleUnreadMessages(store, a21.id)).toBe(0)
+    expect(router.hasPendingWork(a21.id)).toBe(false)
+  })
 })

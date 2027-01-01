@@ -330,8 +330,11 @@ export class SprawlStore implements Disposable {
     return countUnreadMentionsForAgents(this.db, runId, agentIds)
   }
 
-  listUnreadCrossBranchMentions(runId: string): UnreadCrossBranchMention[] {
-    return listUnreadCrossBranchMentions(this.db, runId)
+  listUnreadCrossBranchMentions(
+    runId: string,
+    options?: { readonly agentId?: string },
+  ): UnreadCrossBranchMention[] {
+    return listUnreadCrossBranchMentions(this.db, runId, options)
   }
 
   createProposal(input: CreateProposalInput): ProposalRecord {

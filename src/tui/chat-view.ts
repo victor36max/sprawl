@@ -31,6 +31,7 @@ import {
   type ChatEntryKind,
   type ExposureState,
   hasResultTab,
+  isTerminalRunStatus,
   PROSE_MAX_MEASURE,
 } from './types'
 
@@ -106,14 +107,14 @@ function renderHumanTurnSheet(
   message: ChannelMessageView,
   width: number,
   theme: ExposureTheme,
-  readOnly: boolean,
+  passive: boolean,
   knownAgentIds?: ReadonlySet<string>,
 ): string[] {
   const safeWidth = Math.max(1, Math.floor(width))
   const framed = safeWidth >= 5
   const innerWidth = framed ? Math.max(1, safeWidth - 4) : safeWidth
   const proseWidth = Math.min(PROSE_MAX_MEASURE, innerWidth)
-  const useAccent = !readOnly
+  const useAccent = !passive
 
   const targetDisplay =
     message.targetAgentId === null
@@ -154,7 +155,7 @@ function renderHumanTurnSheet(
           bgToken: 'Z4',
           restoreFgToken: 'Z10',
           ...(knownAgentIds !== undefined ? { knownAgentIds } : {}),
-          readOnly,
+          passive,
         }),
       )
     }
@@ -176,7 +177,7 @@ function renderLeadReplySheet(
   message: ChannelMessageView,
   width: number,
   theme: ExposureTheme,
-  readOnly = false,
+  passive = false,
   knownAgentIds?: ReadonlySet<string>,
 ): string[] {
   const safeWidth = Math.max(1, Math.floor(width))
@@ -186,7 +187,7 @@ function renderLeadReplySheet(
 
   const speaker = message.agentId ?? message.senderLabel
   const harnessSuffix = message.harness ? ` ${theme.style(`[${message.harness}]`, 'Z8')}` : ''
-  const mentionsSuffix = formatMentionsHeaderSuffix(message.mentions, theme, readOnly)
+  const mentionsSuffix = formatMentionsHeaderSuffix(message.mentions, theme, passive)
   const headerLeft = `${theme.style(speaker, 'Z10', undefined, { bold: true })}${harnessSuffix}${mentionsSuffix}`
   const clock = message.clockTime ?? formatClockFromIso(message.createdAt) ?? message.ageLabel ?? ''
   const headerRight = theme.style(clock, 'Z8')
@@ -199,7 +200,7 @@ function renderLeadReplySheet(
       bgToken: 'Z4',
       restoreFgToken: 'Z9',
       ...(knownAgentIds !== undefined ? { knownAgentIds } : {}),
-      readOnly,
+      passive,
     }),
   )
 
@@ -407,14 +408,14 @@ function renderGenericMessageSheet(
   message: ChannelMessageView,
   width: number,
   theme: ExposureTheme,
-  readOnly: boolean,
+  passive: boolean,
   knownAgentIds?: ReadonlySet<string>,
 ): string[] {
   const safeWidth = Math.max(1, Math.floor(width))
   const framed = safeWidth >= 5
   const innerWidth = framed ? Math.max(1, safeWidth - 4) : safeWidth
   const proseWidth = Math.min(PROSE_MAX_MEASURE, innerWidth)
-  const isHighlighted = message.highlighted === true && !readOnly
+  const isHighlighted = message.highlighted === true && !passive
   const surfaceBg: ZoneToken = isHighlighted ? 'FILTRATION_SHEET_BG' : 'Z4'
   const borderGlyph = isHighlighted
     ? theme.style('▎', 'FILTRATION', undefined, { bold: true })
@@ -424,7 +425,7 @@ function renderGenericMessageSheet(
   const senderSuffix = message.harness
     ? ` · ${message.senderLabel} (${message.harness})`
     : ` · ${message.senderLabel}`
-  const mentionsSuffix = formatMentionsHeaderSuffix(message.mentions, theme, readOnly)
+  const mentionsSuffix = formatMentionsHeaderSuffix(message.mentions, theme, passive)
   const headerLeft = `${theme.style(`${badgeText}${senderSuffix}`, 'Z8')}${mentionsSuffix}`
   const topRightRaw = message.statusTag ?? message.ageLabel ?? ''
   const headerRight = isHighlighted
@@ -449,7 +450,7 @@ function renderGenericMessageSheet(
         bgToken: surfaceBg,
         restoreFgToken: 'Z9',
         ...(knownAgentIds !== undefined ? { knownAgentIds } : {}),
-        readOnly,
+        passive,
       }),
     ),
   )
@@ -749,6 +750,7 @@ export class ChatTimelineView implements Component {
     } else {
       const knownAgentIds = new Set(state.agents.map((agent) => agent.id))
       const readOnly = state.readOnly === true
+      const passive = readOnly || isTerminalRunStatus(state.status)
       for (let i = 0; i < messages.length; i += 1) {
         const message = messages[i]
         if (!message) {
@@ -756,9 +758,9 @@ export class ChatTimelineView implements Component {
         }
         const kind = resolveChatEntryKind(message)
         if (kind === 'human') {
-          lines.push(...renderHumanTurnSheet(message, safeWidth, theme, readOnly, knownAgentIds))
+          lines.push(...renderHumanTurnSheet(message, safeWidth, theme, passive, knownAgentIds))
         } else if (kind === 'lead_reply') {
-          lines.push(...renderLeadReplySheet(message, safeWidth, theme, readOnly, knownAgentIds))
+          lines.push(...renderLeadReplySheet(message, safeWidth, theme, passive, knownAgentIds))
         } else if (kind === 'milestone') {
           lines.push(...renderMilestoneDivider(message, safeWidth, theme))
           const nextMsg = messages[i + 1]
@@ -779,7 +781,7 @@ export class ChatTimelineView implements Component {
           lines.push(...renderDeliverableFailedSheet(message, safeWidth, theme, readOnly))
         } else {
           lines.push(
-            ...renderGenericMessageSheet(message, safeWidth, theme, readOnly, knownAgentIds),
+            ...renderGenericMessageSheet(message, safeWidth, theme, passive, knownAgentIds),
           )
         }
       }

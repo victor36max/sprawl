@@ -49,4 +49,38 @@ describe('tui/mentions', () => {
     expect(many).toBe(' → @a1, @a2, @a2.1 +1')
     expect(many).not.toContain('\u001b[')
   })
+
+  it('downgrades inline @mentions and header suffixes from FILTRATION to Z10 when passive is true', () => {
+    const theme = createExposureTheme({ color: 'truecolor', appearance: 'dark' })
+    const filtrationFg = theme.fgAnsi('FILTRATION')
+    const z10Fg = theme.fgAnsi('Z10')
+    const known = new Set(['a0', 'a1', 'a2.1'])
+    const baseLine = theme.style('Ping @a2.1 and @all', 'Z9')
+
+    const liveInline = highlightMentionsInAnsiLine(baseLine, theme, {
+      bgToken: 'Z4',
+      restoreFgToken: 'Z9',
+      knownAgentIds: known,
+      passive: false,
+    })
+    expect(liveInline).toContain(filtrationFg)
+
+    const passiveInline = highlightMentionsInAnsiLine(baseLine, theme, {
+      bgToken: 'Z4',
+      restoreFgToken: 'Z9',
+      knownAgentIds: known,
+      passive: true,
+    })
+    expect(passiveInline).not.toContain(filtrationFg)
+    expect(passiveInline).toContain(z10Fg)
+    expect(passiveInline).toContain('\u001b[1m@a2.1\u001b[22m')
+
+    const liveSuffix = formatMentionsHeaderSuffix(['a2.1'], theme, false)
+    expect(liveSuffix).toContain(filtrationFg)
+
+    const passiveSuffix = formatMentionsHeaderSuffix(['a2.1'], theme, true)
+    expect(passiveSuffix).not.toContain(filtrationFg)
+    expect(passiveSuffix).toContain(z10Fg)
+    expect(stripTerminalSequences(passiveSuffix)).toBe(' → @a2.1')
+  })
 })

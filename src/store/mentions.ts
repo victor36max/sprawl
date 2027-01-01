@@ -32,6 +32,12 @@ export interface ExtractedMessageTargeting {
   readonly wakeAll: boolean
 }
 
+export interface RunAddressingContext {
+  readonly agentById: ReadonlyMap<string, AgentRecord>
+  readonly knownAgentIds: ReadonlySet<string>
+  readonly leadAgentId: string | null
+}
+
 function readStringArray(value: unknown): string[] {
   if (!Array.isArray(value)) {
     return []
@@ -164,6 +170,24 @@ export function findLeadAgentId(
   return null
 }
 
+/**
+ * Builds the lookup context (`agentById`, `knownAgentIds`, `leadAgentId`) used when
+ * resolving message addressing and selective channel wake rules across a run.
+ */
+export function buildRunAddressingContext(runAgents: readonly AgentRecord[]): RunAddressingContext {
+  const agentById = new Map<string, AgentRecord>()
+  const knownAgentIds = new Set<string>()
+  for (const agent of runAgents) {
+    agentById.set(agent.id, agent)
+    knownAgentIds.add(agent.id)
+  }
+  return {
+    agentById,
+    knownAgentIds,
+    leadAgentId: findLeadAgentId(runAgents),
+  }
+}
+
 type ResolvedTargetToken =
   | { readonly kind: 'none' }
   | { readonly kind: 'all' }
@@ -210,14 +234,7 @@ export function resolveMessageAddressing(params: {
   readonly runAgents: readonly AgentRecord[]
 }): ResolvedMessageAddressing {
   const { body, to, metadata, sender, runAgents } = params
-  const agentById = new Map<string, AgentRecord>()
-  const knownAgentIds = new Set<string>()
-  for (const agent of runAgents) {
-    agentById.set(agent.id, agent)
-    knownAgentIds.add(agent.id)
-  }
-
-  const leadAgentId = findLeadAgentId(runAgents)
+  const { agentById, knownAgentIds, leadAgentId } = buildRunAddressingContext(runAgents)
   const mentionList: string[] = []
   const mentionSeen = new Set<string>()
 
@@ -338,6 +355,10 @@ export function extractMessageWakeTargeting(
   leadAgentId?: string | null,
 ): ExtractedMessageTargeting {
   const meta = message.metadata
+  if (meta?.['nonWake'] === true || meta?.['kind'] === 'human_follow_up') {
+    return { wakeTargets: new Set<string>(), wakeAll: false }
+  }
+
   let wakeAll = meta?.['wakeAll'] === true
   const wakeTargets = new Set<string>()
 
@@ -350,6 +371,16 @@ export function extractMessageWakeTargeting(
     if (resolved.kind === 'agent') {
       wakeTargets.add(resolved.agentId)
     }
+  }
+
+  // Single-agent human_steer messages are addressed exclusively to `targetAgentId`;
+  // never fall back to prose `@mentions` inside the steering body.
+  if (meta?.['kind'] === 'human_steer' && meta?.['scope'] === 'agent') {
+    const targetAgentId = meta['targetAgentId']
+    if (typeof targetAgentId === 'string' && targetAgentId.trim().length > 0) {
+      addResolved(targetAgentId)
+    }
+    return { wakeTargets, wakeAll: false }
   }
 
   const metaWakeTargets = meta ? readStringArray(meta['wakeTargets']) : []

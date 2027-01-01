@@ -409,6 +409,7 @@ export async function activateFollowUpLeadAndDeliver(params: {
       metadata: {
         kind: 'human_follow_up',
         targetAgentId: leadAgent.id,
+        nonWake: true,
       },
     })
     store.advanceMessageReadWatermark(leadAgent.id, targetFollowUpChannel.id, followUpMsg.id)

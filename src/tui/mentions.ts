@@ -40,7 +40,8 @@ export interface HighlightMentionsOptions {
   readonly bgToken?: ZoneToken
   readonly restoreFgToken?: ZoneToken
   readonly knownAgentIds?: ReadonlySet<string>
-  readonly readOnly?: boolean
+  /** When true, suppresses FILTRATION accent (e.g. read-only inspect, terminal runs, or #dead-ends). */
+  readonly passive?: boolean
 }
 
 /**
@@ -57,7 +58,7 @@ export function highlightMentionsInAnsiLine(
     return line
   }
 
-  const accentToken: ZoneToken = options.readOnly === true ? 'Z10' : 'FILTRATION'
+  const accentToken: ZoneToken = options.passive === true ? 'Z10' : 'FILTRATION'
   const fallbackRestoreFg =
     options.restoreFgToken !== undefined ? theme.fgAnsi(options.restoreFgToken) : ''
 
@@ -120,7 +121,7 @@ export function highlightMentionsInAnsiLine(
 export function formatMentionsHeaderSuffix(
   mentions: readonly string[] | undefined,
   theme: ExposureTheme,
-  readOnly = false,
+  passive = false,
 ): string {
   if (mentions === undefined || mentions.length === 0) {
     return ''
@@ -128,6 +129,6 @@ export function formatMentionsHeaderSuffix(
   const preview = mentions.slice(0, 3).map((token) => (token.startsWith('@') ? token : `@${token}`))
   const extra = mentions.length > 3 ? ` +${String(mentions.length - 3)}` : ''
   const targetText = `${preview.join(', ')}${extra}`
-  const accentToken: ZoneToken = readOnly ? 'Z10' : 'FILTRATION'
+  const accentToken: ZoneToken = passive ? 'Z10' : 'FILTRATION'
   return ` ${theme.style('→', 'Z6')} ${theme.style(targetText, accentToken, undefined, { bold: true })}`
 }

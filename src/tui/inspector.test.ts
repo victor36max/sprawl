@@ -904,4 +904,96 @@ describe('InspectorPane', () => {
       }
     }
   })
+
+  it('suppresses FILTRATION accents in Findings on terminal/read-only runs and always suppresses FILTRATION & wake-target badges on #dead-ends', () => {
+    const theme = createExposureTheme({ color: 'truecolor', appearance: 'dark' })
+    const filtrationFg = theme.fgAnsi('FILTRATION')
+    const filtrationSheetBg = theme.style('X', undefined, 'FILTRATION_SHEET_BG').split('X')[0] ?? ''
+    const z10Fg = theme.fgAnsi('Z10')
+
+    const findings = [
+      {
+        id: 21,
+        channelKind: 'findings' as const,
+        agentId: 'a1.2',
+        senderLabel: 'a1.2',
+        harness: 'agy',
+        badge: 'FINDING #f1',
+        statusTag: 'LEADING',
+        highlighted: true,
+        mentions: ['a3'],
+        body: 'Ping @a3 to adopt the verified layout.',
+        createdAt: '2026-12-30T10:05:00.000Z',
+      },
+    ]
+    const deadEnds = [
+      {
+        id: 22,
+        channelKind: 'dead_ends' as const,
+        agentId: 'a1.2',
+        senderLabel: 'a1.2',
+        harness: 'claude',
+        badge: 'CONFLICT ╳╳',
+        isConflict: true,
+        highlighted: true,
+        mentions: ['a3'],
+        body: 'Refuted hypothesis originally explored with @a3.',
+        createdAt: '2026-12-30T10:06:00.000Z',
+      },
+    ]
+
+    // Live running state: Findings uses FILTRATION; DeadEnds ALWAYS suppresses FILTRATION and omits → @target badges
+    const liveState = makeInspectorState({
+      status: 'running',
+      readOnly: false,
+      findings,
+      deadEnds,
+    })
+    const livePane = new InspectorPane(
+      liveState,
+      liveState.agents[0],
+      'findings',
+      { channel: 0, findings: 1, deadEnds: 1, stream: 0 },
+      theme,
+      { onSelectPane: () => {} },
+      'wide',
+    )
+    const liveFindingsOut = livePane.findingsView.render(90).join('\n')
+    expect(liveFindingsOut).toContain(filtrationFg)
+    expect(liveFindingsOut).toContain(filtrationSheetBg)
+
+    const liveDeadEndsOut = livePane.deadEndsView.render(90).join('\n')
+    expect(liveDeadEndsOut).not.toContain(filtrationFg)
+    expect(liveDeadEndsOut).not.toContain(filtrationSheetBg)
+    expect(liveDeadEndsOut).toContain(z10Fg)
+    expect(liveDeadEndsOut).toContain('\u001b[1m@a3\u001b[22m')
+    const deadEndsPlain = stripTerminalSequences(liveDeadEndsOut)
+    expect(deadEndsPlain).toContain('@a3')
+    expect(deadEndsPlain).not.toContain('→ @a3')
+
+    // Terminal statuses (completed/failed/cancelled) and readOnly downgrade Findings mentions & highlights from FILTRATION to Z10
+    for (const overrides of [
+      { status: 'completed' as const, readOnly: false },
+      { status: 'failed' as const, readOnly: false },
+      { status: 'cancelled' as const, readOnly: false },
+      { status: 'running' as const, readOnly: true },
+    ]) {
+      const terminalState = makeInspectorState({ ...overrides, findings, deadEnds })
+      const terminalPane = new InspectorPane(
+        terminalState,
+        terminalState.agents[0],
+        'findings',
+        { channel: 0, findings: 1, deadEnds: 1, stream: 0 },
+        theme,
+        { onSelectPane: () => {} },
+        'wide',
+      )
+      const out = terminalPane.findingsView.render(90).join('\n')
+      expect(out).not.toContain(filtrationFg)
+      expect(out).not.toContain(filtrationSheetBg)
+      expect(out).toContain(z10Fg)
+      expect(stripTerminalSequences(out)).toContain('→ @a3')
+      expect(stripTerminalSequences(out)).toContain('@a3')
+    }
+  })
 })
