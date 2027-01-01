@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto'
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite'
-import { getAgent } from '@/store/agent-repo'
+import { getAgent, listAgentsByRun } from '@/store/agent-repo'
 import { withTransaction } from '@/store/database'
+import { extractMessageWakeTargeting } from '@/store/mentions'
 import { mapChannelRow, mapMessageReadRow, mapMessageRow } from '@/store/row-mappers'
 import {
   StoreNotFoundError,
@@ -452,4 +453,152 @@ export function listChannelMessages(
     .prepare('SELECT * FROM messages WHERE run_id = ? AND channel_id = ? ORDER BY id ASC')
     .all(runId, channelId)
     .map((row) => mapMessageRow(row))
+}
+
+export interface UnreadChannelMessage {
+  readonly channel: ChannelRecord
+  readonly message: MessageRecord
+}
+
+/**
+ * Lists unread messages across `agentId`'s subscribed channels without advancing read watermarks.
+ * Used by `countWakeEligibleUnreadMessages` to evaluate per-message selective wake eligibility.
+ */
+export function listUnreadChannelMessages(
+  db: DatabaseSync,
+  agentId: string,
+  options: {
+    readonly excludeDeadEnds?: boolean
+    readonly excludeNonWake?: boolean
+  } = {},
+): UnreadChannelMessage[] {
+  const excludeDeadEnds = options.excludeDeadEnds ?? false
+  const excludeNonWake = options.excludeNonWake ?? false
+  const subscribed = getSubscribedChannelsForAgent(db, agentId)
+  const channels = excludeDeadEnds
+    ? subscribed.filter((channel) => channel.kind !== 'dead_ends')
+    : subscribed
+  if (channels.length === 0) {
+    return []
+  }
+
+  const channelById = new Map<string, ChannelRecord>()
+  const channelIds: string[] = []
+  for (const channel of channels) {
+    channelById.set(channel.id, channel)
+    channelIds.push(channel.id)
+  }
+
+  const placeholders = channelIds.map(() => '?').join(', ')
+  const nonWakeClause = excludeNonWake
+    ? "AND COALESCE(json_extract(m.metadata_json, '$.nonWake'), 0) != 1"
+    : ''
+
+  const rows = db
+    .prepare(
+      `SELECT m.*
+       FROM messages m
+       LEFT JOIN message_reads mr
+         ON mr.channel_id = m.channel_id AND mr.agent_id = ?
+       WHERE m.channel_id IN (${placeholders})
+         AND m.id > COALESCE(mr.last_read_message_id, 0)
+         AND (m.sender_agent_id IS NULL OR m.sender_agent_id != ?)
+         ${nonWakeClause}
+       ORDER BY m.id ASC`,
+    )
+    .all(agentId, ...channelIds, agentId)
+
+  const results: UnreadChannelMessage[] = []
+  for (const row of rows) {
+    const message = mapMessageRow(row)
+    const channel = channelById.get(message.channelId)
+    if (channel !== undefined) {
+      results.push({ channel, message })
+    }
+  }
+  return results
+}
+
+/**
+ * Counts unread explicit `@mention` / `to` messages targeting each requested agent ID
+ * across all non-`#dead-ends`, non-`nonWake` channels in `runId`.
+ */
+export function countUnreadMentionsForAgents(
+  db: DatabaseSync,
+  runId: string,
+  agentIds: readonly string[],
+): Map<string, number> {
+  const counts = new Map<string, number>()
+  if (agentIds.length === 0) {
+    return counts
+  }
+
+  const runAgents = listAgentsByRun(db, runId)
+  const agentById = new Map(runAgents.map((agent) => [agent.id, agent]))
+  const knownAgentIds = new Set(agentById.keys())
+
+  const candidateRows = db
+    .prepare(
+      `SELECT m.*
+       FROM messages m
+       INNER JOIN channels c ON c.id = m.channel_id
+       WHERE m.run_id = ?
+         AND c.kind != 'dead_ends'
+         AND COALESCE(json_extract(m.metadata_json, '$.nonWake'), 0) != 1
+         AND (m.metadata_json IS NOT NULL OR instr(m.body, '@') > 0)
+       ORDER BY m.id ASC`,
+    )
+    .all(runId)
+
+  if (candidateRows.length === 0) {
+    return counts
+  }
+
+  const placeholders = agentIds.map(() => '?').join(', ')
+  const watermarkRows = db
+    .prepare(
+      `SELECT agent_id, channel_id, last_read_message_id
+       FROM message_reads
+       WHERE agent_id IN (${placeholders})`,
+    )
+    .all(...agentIds)
+
+  const watermarks = new Map<string, Map<string, number>>()
+  for (const row of watermarkRows) {
+    const aId = row['agent_id']
+    const cId = row['channel_id']
+    const lastRead = row['last_read_message_id']
+    if (typeof aId === 'string' && typeof cId === 'string' && typeof lastRead === 'number') {
+      let byChannel = watermarks.get(aId)
+      if (byChannel === undefined) {
+        byChannel = new Map<string, number>()
+        watermarks.set(aId, byChannel)
+      }
+      byChannel.set(cId, lastRead)
+    }
+  }
+
+  const targetAgentSet = new Set(agentIds)
+
+  for (const row of candidateRows) {
+    const message = mapMessageRow(row)
+    const sender =
+      message.senderAgentId !== null ? (agentById.get(message.senderAgentId) ?? null) : null
+    const targeting = extractMessageWakeTargeting(message, sender, knownAgentIds)
+    if (targeting.wakeTargets.size === 0) {
+      continue
+    }
+
+    for (const targetId of targeting.wakeTargets) {
+      if (!targetAgentSet.has(targetId) || message.senderAgentId === targetId) {
+        continue
+      }
+      const lastRead = watermarks.get(targetId)?.get(message.channelId) ?? 0
+      if (message.id > lastRead) {
+        counts.set(targetId, (counts.get(targetId) ?? 0) + 1)
+      }
+    }
+  }
+
+  return counts
 }

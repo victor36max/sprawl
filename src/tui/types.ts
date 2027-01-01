@@ -53,6 +53,7 @@ export interface AgentNodeView {
   readonly scopedChannelId?: string
   readonly scopedChannelName?: string
   readonly liveActivity?: AgentLiveActivityView
+  readonly unreadMentions?: number
 }
 
 export type LeadWaitingReason =
@@ -101,6 +102,7 @@ export interface ChannelMessageView {
   readonly deliveryStatus?: HumanDeliveryBadge
   readonly clockTime?: string
   readonly deliverable?: DeliverableCardView
+  readonly mentions?: readonly string[]
 }
 
 export type StreamEventKind = 'assistant_text' | 'tool_call' | 'tool_result' | 'error' | 'system'

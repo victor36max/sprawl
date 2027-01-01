@@ -49,6 +49,7 @@ export const POST_MESSAGE_CHANNEL_INPUT = z.enum([
 export const postMessageInputSchema = z.object({
   channel: POST_MESSAGE_CHANNEL_INPUT,
   body: z.string().trim().min(1, 'body must be non-empty'),
+  to: z.array(z.string().trim().min(1, 'to entries must be non-empty')).optional(),
   metadata: z.record(z.string(), z.unknown()).optional(),
 })
 

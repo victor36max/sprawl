@@ -81,8 +81,21 @@ describe('orchestrator/prompts', () => {
     expect(sys).toContain('"scoped"` (`#root` / `#cohort-*`)')
     expect(sys).toContain('division of work')
     expect(sys).toContain('Deliver verified breakthroughs')
+    expect(sys).toContain('post_message({ channel, body, to? })')
+    expect(sys).toContain('@agentId')
+    expect(sys).toContain('unrelated sleeping siblings/cousins stay asleep')
     expect(sys).toContain('Record disproved approaches')
     expect(sys).toContain('root lead `a0`')
+
+    const leadSys = buildWorkerSystemPrompt({
+      run: SAMPLE_RUN,
+      agent: { ...SAMPLE_AGENT, id: 'a0', parentId: null, depth: 0 },
+      parent: null,
+      sharedDir: '/tmp/shared',
+    })
+    expect(leadSys).toContain('post_message({ channel, body, to? })')
+    expect(leadSys).toContain('@agentId')
+    expect(leadSys).toContain('`#findings`')
 
     const sharedRun: RunRecord = {
       ...SAMPLE_RUN,

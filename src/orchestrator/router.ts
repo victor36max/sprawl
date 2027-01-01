@@ -1,5 +1,8 @@
 import { formatUnreadMessagesDigest } from '@/orchestrator/prompts'
 import {
+  extractMessageWakeTargeting,
+  isAgentSubscribedToChannel,
+  shouldChannelMessageWakeAgent,
   TERMINAL_AGENT_STATUSES,
   type AgentRecord,
   type ChannelRecord,
@@ -30,39 +33,62 @@ export interface MessageRouterOptions {
   readonly onWakeAgent: (request: WakeRequest) => void
 }
 
+interface BridgedMessageRead {
+  readonly channelId: string
+  readonly messageId: number
+}
+
 interface AgentRouterState {
   inTurn: boolean
   readonly pendingDirectPrompts: string[]
+  readonly pendingBridgedReads: BridgedMessageRead[]
+  readonly bridgedMessageIds: Set<number>
   spawnedChildrenThisTurn: boolean
+}
+
+function formatCrossBranchMentionPrompt(channel: ChannelRecord, message: MessageRecord): string {
+  return `Cross-branch mention from ${message.senderLabel} in ${channel.name} (#${String(message.id)}):\n${message.body.trim()}`
 }
 
 /**
  * Counts unread messages across all wake-eligible subscribed channels for `agentId`,
- * explicitly excluding `#dead-ends` and informational `nonWake` lifecycle notices
- * (which must never wake sleeping agents or suppress clean-exit stall detection).
+ * enforcing selective `#findings` routing (sender's parent, `a0`, explicitly targeted/mentioned
+ * agents, or `@all` / `wakeAll: true`) while excluding `#dead-ends` and `nonWake: true` notices.
  */
 export function countWakeEligibleUnreadMessages(store: SprawlStore, agentId: string): number {
-  const subscribed = store.getSubscribedChannelsForAgent(agentId)
-  const eligibleChannelIds = subscribed
-    .filter((channel) => channel.kind !== 'dead_ends')
-    .map((channel) => channel.id)
-  if (eligibleChannelIds.length === 0) {
+  const agent = store.getAgent(agentId)
+  if (agent === null) {
     return 0
   }
-  const placeholders = eligibleChannelIds.map(() => '?').join(', ')
-  const row = store.db
-    .prepare(
-      `SELECT COUNT(*) AS count
-       FROM messages m
-       LEFT JOIN message_reads mr
-         ON mr.channel_id = m.channel_id AND mr.agent_id = ?
-       WHERE m.channel_id IN (${placeholders})
-         AND m.id > COALESCE(mr.last_read_message_id, 0)
-         AND (m.sender_agent_id IS NULL OR m.sender_agent_id != ?)
-         AND COALESCE(json_extract(m.metadata_json, '$.nonWake'), 0) != 1`,
-    )
-    .get(agentId, ...eligibleChannelIds, agentId)
-  return Number(row?.['count'] ?? 0)
+  const unread = store.listUnreadChannelMessages(agentId, {
+    excludeDeadEnds: true,
+    excludeNonWake: true,
+  })
+  if (unread.length === 0) {
+    return 0
+  }
+
+  const runAgents = store.listAgents(agent.runId)
+  const agentById = new Map<string, AgentRecord>(runAgents.map((entry) => [entry.id, entry]))
+  const knownAgentIds = new Set<string>(agentById.keys())
+
+  let count = 0
+  for (const { channel, message } of unread) {
+    const sender =
+      message.senderAgentId !== null ? (agentById.get(message.senderAgentId) ?? null) : null
+    if (
+      shouldChannelMessageWakeAgent({
+        candidate: agent,
+        channel,
+        message,
+        sender,
+        knownAgentIds,
+      })
+    ) {
+      count += 1
+    }
+  }
+  return count
 }
 
 /**
@@ -111,10 +137,13 @@ export function wakeParentIfAllChildrenTerminal(params: {
  *    If the agent called `spawn_children` during this turn, it always yields its slot
  *    (transitioning to `sleeping`) first to prevent concurrency deadlocks.
  * 3. While `sleeping`, evaluates subscription wake rules:
- *    - Parents wake on child `#findings`, `propose_solution`, child questions in the
- *      parent-children scoped channel, child stalls/completions/failures, or `#global`.
- *    - Workers wake on sibling posts to their scoped channel, `#findings`, or `#global`.
- *    - `#dead-ends` never wakes sleeping agents (read passively on next turn/spawn).
+ *    - `#findings` wakes only the sender's parent, `a0`, and explicitly targeted/`@mentioned`
+ *      agents (unless `to: ["all"]` / `@all` / `metadata.wakeAll: true`). Unrelated sleeping
+ *      siblings/cousins stay asleep and read `#findings` passively on their next turn.
+ *    - Scoped channels (`#root`, `#cohort-*`) wake cohort members + parent owner, and bridge
+ *      explicit cross-branch `to`/`@mention` targets via `enqueueDirectPrompt`.
+ *    - `#global` wakes all sleeping workers.
+ *    - `#dead-ends` and `metadata.nonWake: true` never wake sleeping agents.
  */
 export class MessageRouter {
   private readonly store: SprawlStore
@@ -134,6 +163,8 @@ export class MessageRouter {
       state = {
         inTurn: false,
         pendingDirectPrompts: [],
+        pendingBridgedReads: [],
+        bridgedMessageIds: new Set<number>(),
         spawnedChildrenThisTurn: false,
       }
       this.states.set(agentId, state)
@@ -179,6 +210,10 @@ export class MessageRouter {
     const state = this.states.get(agentId)
     if (state !== undefined) {
       state.pendingDirectPrompts.length = 0
+      for (const bridged of state.pendingBridgedReads) {
+        state.bridgedMessageIds.delete(bridged.messageId)
+      }
+      state.pendingBridgedReads.length = 0
     }
   }
 
@@ -205,6 +240,7 @@ export class MessageRouter {
       readonly reason?: string
       readonly priority?: number
       readonly front?: boolean
+      readonly bridgedRead?: BridgedMessageRead
     } = {},
   ): void {
     const agent = this.store.getAgent(agentId)
@@ -216,6 +252,9 @@ export class MessageRouter {
       state.pendingDirectPrompts.unshift(prompt)
     } else {
       state.pendingDirectPrompts.push(prompt)
+    }
+    if (options.bridgedRead !== undefined) {
+      state.pendingBridgedReads.push(options.bridgedRead)
     }
 
     if (!state.inTurn && agent.status === 'sleeping') {
@@ -229,7 +268,9 @@ export class MessageRouter {
 
   /**
    * Evaluates wake rules when a new message is posted to `channel`.
-   * Returns the list of agent IDs that were requested to wake.
+   * Returns the list of sleeping agent IDs that were requested to wake.
+   * For explicit cross-branch `to`/`@mention` targets on scoped channels that the target
+   * is not subscribed to, bridges the message via `enqueueDirectPrompt`.
    */
   routeMessagePosted(params: {
     readonly channel: ChannelRecord
@@ -241,16 +282,51 @@ export class MessageRouter {
       return []
     }
 
-    const workers = this.store.listAgents(this.runId, { role: 'worker' })
+    const runAgents = this.store.listAgents(this.runId)
+    const agentById = new Map<string, AgentRecord>(runAgents.map((entry) => [entry.id, entry]))
+    const knownAgentIds = new Set<string>(agentById.keys())
+    const effectiveSenderId = senderAgentId ?? message.senderAgentId
+    const sender = effectiveSenderId !== null ? (agentById.get(effectiveSenderId) ?? null) : null
+    const targeting = extractMessageWakeTargeting(message, sender, knownAgentIds)
+
+    const workers = runAgents.filter((agent) => agent.role === 'worker')
     const woken: string[] = []
 
     for (const candidate of workers) {
-      if (candidate.id === senderAgentId) {
+      if (candidate.id === effectiveSenderId) {
         continue
       }
       if (TERMINAL_AGENT_STATUSES.has(candidate.status)) {
         continue
       }
+
+      const isExplicitTarget = targeting.wakeTargets.has(candidate.id)
+
+      // Bridge explicit cross-branch mentions on scoped channels to unsubscribed agents
+      if (
+        channel.kind === 'scoped' &&
+        isExplicitTarget &&
+        !isAgentSubscribedToChannel(candidate, channel)
+      ) {
+        const state = this.getOrCreateState(candidate.id)
+        const alreadyBridged =
+          state.bridgedMessageIds.has(message.id) ||
+          this.store.getMessageReadWatermark(candidate.id, channel.id) >= message.id
+        if (!alreadyBridged) {
+          state.bridgedMessageIds.add(message.id)
+          const willWakeNow = candidate.status === 'sleeping' && !this.isInTurn(candidate.id)
+          this.enqueueDirectPrompt(candidate.id, formatCrossBranchMentionPrompt(channel, message), {
+            reason: `mention:${channel.name}`,
+            priority: 10,
+            bridgedRead: { channelId: channel.id, messageId: message.id },
+          })
+          if (willWakeNow) {
+            woken.push(candidate.id)
+          }
+        }
+        continue
+      }
+
       if (candidate.status !== 'sleeping') {
         continue
       }
@@ -258,16 +334,28 @@ export class MessageRouter {
         continue
       }
 
-      const shouldWake = this.shouldChannelWakeAgent(candidate, channel)
+      const shouldWake = shouldChannelMessageWakeAgent({
+        candidate,
+        channel,
+        message,
+        sender,
+        knownAgentIds,
+      })
       if (!shouldWake) {
         continue
       }
 
       const priority =
-        channel.kind === 'global' ? 15 : channel.ownerAgentId === candidate.id ? 8 : 5
+        channel.kind === 'global'
+          ? 15
+          : isExplicitTarget
+            ? 10
+            : channel.ownerAgentId === candidate.id
+              ? 8
+              : 5
       this.onWakeAgent({
         agentId: candidate.id,
-        reason: `message:${channel.name}`,
+        reason: isExplicitTarget ? `mention:${channel.name}` : `message:${channel.name}`,
         priority,
       })
       woken.push(candidate.id)
@@ -345,6 +433,10 @@ export class MessageRouter {
     }
 
     const directPrompts = state.pendingDirectPrompts.splice(0, state.pendingDirectPrompts.length)
+    const bridgedReads = state.pendingBridgedReads.splice(0, state.pendingBridgedReads.length)
+    for (const bridged of bridgedReads) {
+      this.store.advanceMessageReadWatermark(agent.id, bridged.channelId, bridged.messageId)
+    }
 
     const subscribedChannels = this.store.getSubscribedChannelsForAgent(agent.id)
     const channelsById = new Map<string, ChannelRecord>()
@@ -379,13 +471,20 @@ export class MessageRouter {
     }
   }
 
-  private shouldChannelWakeAgent(agent: AgentRecord, channel: ChannelRecord): boolean {
-    if (channel.kind === 'global' || channel.kind === 'findings') {
-      return true
-    }
-    if (channel.kind === 'scoped') {
-      return agent.scopedChannelId === channel.id || channel.ownerAgentId === agent.id
-    }
-    return false
+  shouldChannelWakeAgent(
+    agent: AgentRecord,
+    channel: ChannelRecord,
+    message: MessageRecord,
+  ): boolean {
+    const sender =
+      message.senderAgentId !== null ? this.store.getAgent(message.senderAgentId) : null
+    const knownAgentIds = new Set(this.store.listAgents(this.runId).map((entry) => entry.id))
+    return shouldChannelMessageWakeAgent({
+      candidate: agent,
+      channel,
+      message,
+      sender,
+      knownAgentIds,
+    })
   }
 }

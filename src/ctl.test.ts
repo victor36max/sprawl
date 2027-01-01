@@ -166,7 +166,7 @@ describe('sprawl-ctl CLI fallback', () => {
       SPRAWL_DB_PATH: dbPath,
     }
 
-    // 1. post-message (JSON + metadata)
+    // 1. post-message (JSON + metadata): untargeted #findings does NOT storm-wake unrelated sibling a2
     const post1 = await runCtl(
       [
         'post-message',
@@ -183,12 +183,32 @@ describe('sprawl-ctl CLI fallback', () => {
     expect(post1.exitCode).toBe(0)
     const post1Json = postJsonSchema.parse(JSON.parse(post1.stdout))
     expect(post1Json.ok).toBe(true)
-    expect(post1Json.wakeCandidateAgentIds).toEqual([a2.id])
+    expect(post1Json.wakeCandidateAgentIds).toEqual([])
+
+    // Explicit --to a2 on #findings wakes sleeping peer a2
+    const postTargeted = await runCtl(
+      [
+        'post-message',
+        '--channel',
+        'findings',
+        '--to',
+        a2.id,
+        '--body',
+        'Please verify Merkle diffing benchmark',
+        '--json',
+      ],
+      { env: envA1 },
+    )
+    expect(postTargeted.exitCode).toBe(0)
+    const postTargetedJson = postJsonSchema.parse(JSON.parse(postTargeted.stdout))
+    expect(postTargetedJson.ok).toBe(true)
+    expect(postTargetedJson.wakeCandidateAgentIds).toEqual([a2.id])
 
     // 2. read-messages for a2 (text mode, then unread watermark yields empty, then --all returns history)
     const readA2Text = await runCtl(['read-messages', '--unread-only'], { env: envA2 })
     expect(readA2Text.exitCode).toBe(0)
     expect(readA2Text.stdout).toContain('Merkle diffing cut rebuild latency by 4.1x')
+    expect(readA2Text.stdout).toContain('Please verify Merkle diffing benchmark')
 
     const readA2Again = await runCtl(['read-messages'], { env: envA2 })
     expect(readA2Again.exitCode).toBe(0)
@@ -199,7 +219,7 @@ describe('sprawl-ctl CLI fallback', () => {
       { env: envA2 },
     )
     expect(readA2All.exitCode).toBe(0)
-    expect(readJsonSchema.parse(JSON.parse(readA2All.stdout)).messages).toHaveLength(1)
+    expect(readJsonSchema.parse(JSON.parse(readA2All.stdout)).messages).toHaveLength(2)
 
     // 3. spawn-children rejects duplicates and accepts genuinely diverse children
     const badSpawn = await runCtl(

@@ -194,13 +194,14 @@ describe('LocalMcpServer end-to-end over Streamable HTTP and stdio', () => {
       'spawn_children',
     ])
 
-    // 2. post_message & read_messages unread watermark isolation
+    // 2. post_message & read_messages unread watermark isolation (including targeted `to`)
     const postRes = parseCallToolResult(
       await a1Conn.client.callTool({
         name: 'post_message',
         arguments: {
           channel: 'findings',
           body: 'Ghost queue hit rate improved +14.2%',
+          to: [a2.id],
           metadata: { deltaPct: 14.2 },
         },
       }),

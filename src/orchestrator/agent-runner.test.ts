@@ -201,13 +201,13 @@ describe('AgentRunner', () => {
     expect(startedOpts?.env['PATH']).toContain('/custom/ctl/bin')
     expect(store.getAgent(a1.id)?.cliSessionId).toBe('sess-init-1')
 
-    // Post unread finding while a1 is mid-turn -> turn_complete pushes immediately via sendTurn without sleeping
+    // Post targeted unread finding while a1 is mid-turn -> turn_complete pushes immediately via sendTurn without sleeping
     store.postChannelMessage({
       runId: run.id,
       channelId: channels.findings.id,
       senderAgentId: null,
       senderLabel: 'peer',
-      body: 'Mid-turn insight',
+      body: '@a1 Mid-turn insight',
     })
 
     queue.push({ type: 'session', sessionId: 'sess-updated-2' })
@@ -805,13 +805,13 @@ describe('AgentRunner', () => {
     await sem.acquire(a1.id)
     expect(await runner.startOrWakeAgent(a1.id, { resumed: false, isWake: false })).toBe(true)
 
-    // Unread finding arrives mid-turn, then CLI exits cleanly (exitCode 0) WITHOUT turn_complete
+    // Targeted unread finding arrives mid-turn, then CLI exits cleanly (exitCode 0) WITHOUT turn_complete
     store.postChannelMessage({
       runId: run.id,
       channelId: channels.findings.id,
       senderAgentId: null,
       senderLabel: 'peer',
-      body: 'Unread finding before clean exit',
+      body: '@a1 Unread finding before clean exit',
     })
     firstQueue?.push({ type: 'exit', exitCode: 0 })
     firstQueue?.close()
@@ -1312,13 +1312,13 @@ describe('AgentRunner', () => {
     await sem.acquire(a1.id)
     expect(await runner.startOrWakeAgent(a1.id, { resumed: false, isWake: false })).toBe(true)
 
-    // Post unread finding, then exit session 1 cleanly without turn_complete
+    // Post targeted unread finding, then exit session 1 cleanly without turn_complete
     store.postChannelMessage({
       runId: run.id,
       channelId: channels.findings.id,
       senderAgentId: null,
       senderLabel: 'peer',
-      body: 'Unread finding triggering clean-exit restart',
+      body: '@a1 Unread finding triggering clean-exit restart',
     })
     firstQueue?.push({ type: 'exit', exitCode: 0 })
     firstQueue?.close()
@@ -1343,13 +1343,13 @@ describe('AgentRunner', () => {
     expect(router.isInTurn(a1.id)).toBe(true)
     expect(store.getAgent(a1.id)?.status).toBe('running')
 
-    // Post a new message mid-turn: router must queue it without waking or invoking sendTurn mid-turn
+    // Post a new targeted message mid-turn: router must queue it without waking or invoking sendTurn mid-turn
     const midTurnMsg = store.postChannelMessage({
       runId: run.id,
       channelId: channels.findings.id,
       senderAgentId: null,
       senderLabel: 'peer',
-      body: 'Mid-turn finding during restarted session',
+      body: '@a1 Mid-turn finding during restarted session',
     })
     router.routeMessagePosted({
       channel: channels.findings,

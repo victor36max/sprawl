@@ -7,6 +7,7 @@ import {
 import {
   buildLiveCompletionSummary,
   compareChannelMessagesByTime,
+  computeWaitingUnreadMentions,
   extractShortClockTime,
   formatElapsedLabel,
   formatRelativeAge,
@@ -890,6 +891,7 @@ export class TuiOrchestratorBridge {
     }
 
     this.activityTracker.reconcileWorkers(workers, now)
+    const unreadMentionsByAgent = computeWaitingUnreadMentions(this.store, run.id, workers)
 
     let currentDepth = 0
     const agentViews: AgentNodeView[] = workers.map((agent) => {
@@ -904,6 +906,7 @@ export class TuiOrchestratorBridge {
         agent.scopedChannelId !== null ? channelNameById.get(agent.scopedChannelId) : undefined
       const liveActivity =
         agent.status === 'running' ? this.activityTracker.getView(agent.id) : undefined
+      const unreadMentions = unreadMentionsByAgent.get(agent.id)
 
       return {
         id: agent.id,
@@ -924,6 +927,7 @@ export class TuiOrchestratorBridge {
         ...(agent.scopedChannelId !== null ? { scopedChannelId: agent.scopedChannelId } : {}),
         ...(scopedChannelName !== undefined ? { scopedChannelName } : {}),
         ...(liveActivity !== undefined ? { liveActivity } : {}),
+        ...(unreadMentions !== undefined && unreadMentions > 0 ? { unreadMentions } : {}),
       }
     })
 

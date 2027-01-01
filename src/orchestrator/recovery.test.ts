@@ -238,7 +238,8 @@ describe('orchestrator/recovery', () => {
       channelId: findingsCh.id,
       senderAgentId: 'a0',
       senderLabel: 'a0',
-      body: 'External sprawl-ctl finding',
+      body: 'External sprawl-ctl finding for @a1',
+      metadata: { mentions: ['a1'], wakeTargets: ['a1'] },
     })
     store.appendEvent({
       runId: run.id,
@@ -1239,12 +1240,12 @@ describe('orchestrator/recovery', () => {
       scheduleWake: (id, reason) => woken.push({ id, reason }),
     })
 
-    // All three workspaces reconnected; a1 re-launched as resumed, sleeping a0 & a2 woken for unread #findings
+    // All three workspaces reconnected; a1 re-launched as resumed, sleeping a0 woken for unread #findings while unrelated sleeping sibling a2 stays asleep
     expect(wm2.getAgentWorkspace('a0')).toBeDefined()
     expect(wm2.getAgentWorkspace('a1')).toBeDefined()
     expect(wm2.getAgentWorkspace('a2')).toBeDefined()
     expect(launched).toEqual([{ id: 'a1', resumed: true }])
-    expect(woken.map((w) => w.id).toSorted()).toEqual(['a0', 'a2'])
+    expect(woken.map((w) => w.id).toSorted()).toEqual(['a0'])
     expect(woken.every((w) => w.reason === 'resumed_with_unread')).toBe(true)
     expect(wd.isUnexpandedLeadCoordinator(store2.getAgent('a0')!)).toBe(false)
     expect(store2.getAgentChildren('a0').map((c) => c.id)).toEqual(['a1', 'a2'])

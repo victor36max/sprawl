@@ -246,6 +246,8 @@ export function projectStoreChannels(params: {
               ? 'GLOBAL'
               : channel.name.toUpperCase()
 
+    const mentions = readStringArray(meta?.['mentions'])
+
     const base: ChannelMessageView = {
       id: msg.id,
       channelKind: channel.kind,
@@ -261,6 +263,7 @@ export function projectStoreChannels(params: {
       createdAt: msg.createdAt,
       ageLabel: `${formatRelativeAge(msg.createdAt, params.nowMs)} ago`,
       ...(clockTime !== undefined ? { clockTime } : {}),
+      ...(mentions.length > 0 ? { mentions } : {}),
     }
 
     if (isFinding || isDeadEnd) {
@@ -848,6 +851,20 @@ export function hydratePersistedDeliverableSummary(params: {
     resumeCommand: `sprawl resume ${run.id}`,
     ...(stopReason !== undefined ? { message: stopReason } : {}),
   }
+}
+
+export function computeWaitingUnreadMentions(
+  store: SprawlStore,
+  runId: string,
+  workers: readonly AgentRecord[],
+): ReadonlyMap<string, number> {
+  const waitingIds = workers
+    .filter((agent) => agent.status === 'sleeping' || agent.status === 'queued')
+    .map((agent) => agent.id)
+  if (waitingIds.length === 0) {
+    return new Map<string, number>()
+  }
+  return store.countUnreadMentionsForAgents(runId, waitingIds)
 }
 
 export function buildReadOnlyInspectState(

@@ -32,7 +32,13 @@ import {
   type SprawlToolCallbacks,
   type ToolExecutionContext,
 } from '@/mcp/types'
-import { assertSafePathSegment, type SprawlStore } from '@/store/index'
+import {
+  assertSafePathSegment,
+  mergeAddressingMetadata,
+  resolveMessageAddressing,
+  shouldChannelMessageWakeAgent,
+  type SprawlStore,
+} from '@/store/index'
 import {
   DEFAULT_CHANNEL_NAMES,
   isLeadCoordinatorAgent,
@@ -42,6 +48,7 @@ import {
   TERMINAL_AGENT_STATUSES,
   type AgentRecord,
   type ChannelRecord,
+  type MessageRecord,
   type RunRecord,
 } from '@/store/types'
 
@@ -314,27 +321,27 @@ export class SprawlToolService {
 
   private findWakeCandidates(
     runId: string,
-    senderAgentId: string,
+    sender: AgentRecord,
     channel: ChannelRecord,
+    message: MessageRecord,
+    knownAgentIds: ReadonlySet<string>,
   ): string[] {
-    if (channel.kind === 'dead_ends') {
+    if (channel.kind === 'dead_ends' || message.metadata?.['nonWake'] === true) {
       return []
     }
 
-    const sleepingAgents = this.store.listAgents(runId, { status: 'sleeping' })
+    const sleepingAgents = this.store.listAgents(runId, { role: 'worker', status: 'sleeping' })
     const candidates: string[] = []
 
     for (const candidate of sleepingAgents) {
-      if (candidate.id === senderAgentId) {
-        continue
-      }
-      if (channel.kind === 'findings' || channel.kind === 'global') {
-        candidates.push(candidate.id)
-        continue
-      }
       if (
-        channel.kind === 'scoped' &&
-        (candidate.scopedChannelId === channel.id || channel.ownerAgentId === candidate.id)
+        shouldChannelMessageWakeAgent({
+          candidate,
+          channel,
+          message,
+          sender,
+          knownAgentIds,
+        })
       ) {
         candidates.push(candidate.id)
       }
@@ -355,6 +362,16 @@ export class SprawlToolService {
         this.assertAgentNotTerminal(resolved.agent, 'post_message')
 
         const targetChannel = this.resolveChannelForAgent(resolved.agent, input.channel, 'post')
+        const runAgents = this.store.listAgents(resolved.run.id)
+        const knownAgentIds = new Set(runAgents.map((entry) => entry.id))
+        const addressing = resolveMessageAddressing({
+          body: input.body,
+          ...(input.to !== undefined ? { to: input.to } : {}),
+          ...(input.metadata !== undefined ? { metadata: input.metadata } : {}),
+          sender: resolved.agent,
+          runAgents,
+        })
+        const mergedMetadata = mergeAddressingMetadata(input.metadata, addressing)
 
         const created = this.store.postChannelMessage({
           runId: resolved.run.id,
@@ -362,13 +379,19 @@ export class SprawlToolService {
           senderAgentId: resolved.agent.id,
           senderLabel: formatSenderLabel(resolved.agent),
           body: input.body,
-          metadata: input.metadata ?? null,
+          metadata: mergedMetadata,
           markReadForSender: true,
         })
 
         this.store.touchAgentActivity(resolved.agent.id)
 
-        const wakeIds = this.findWakeCandidates(resolved.run.id, resolved.agent.id, targetChannel)
+        const wakeIds = this.findWakeCandidates(
+          resolved.run.id,
+          resolved.agent,
+          targetChannel,
+          created,
+          knownAgentIds,
+        )
 
         this.store.appendEvent({
           runId: resolved.run.id,
@@ -381,6 +404,11 @@ export class SprawlToolService {
             channelKind: targetChannel.kind,
             logicalChannel: input.channel,
             wakeCandidateAgentIds: wakeIds,
+            ...(addressing.mentions.length > 0 ? { mentions: [...addressing.mentions] } : {}),
+            ...(addressing.wakeTargets.length > 0
+              ? { wakeTargets: [...addressing.wakeTargets] }
+              : {}),
+            ...(addressing.wakeAll ? { wakeAll: true } : {}),
           },
         })
 

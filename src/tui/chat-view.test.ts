@@ -495,4 +495,44 @@ describe('ChatTimelineView & ChatHeaderStripComponent', () => {
     expect(readOnlyOutput).not.toContain(filtrationBg)
     expect(readOnlyOutput).not.toContain(filtrationSheetBg)
   })
+
+  it('highlights inline @agentId mentions and explicit target header suffixes cleanly in Chat across 60/90/140 cols and NO_COLOR', () => {
+    const state = makeChatState({
+      channelMessages: [
+        {
+          id: 50,
+          channelKind: 'scoped',
+          agentId: 'a1',
+          senderLabel: 'a1 (claude)',
+          harness: 'claude',
+          badge: '#ROOT',
+          mentions: ['a2'],
+          body: 'Hey @a2 please cross-check wraparound bounds.',
+          createdAt: '2027-01-01T11:15:00.000Z',
+          clockTime: '11:15',
+        },
+      ],
+    })
+
+    for (const color of ['truecolor', 'none'] as const) {
+      const theme = createExposureTheme({ color })
+      const view = new ChatTimelineView(state, state.agents[0], theme, { nowMs: () => 25_000 })
+      for (const width of [60, 90, 140]) {
+        const lines = view.render(width)
+        for (const line of lines) {
+          expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+          if (color === 'none') {
+            expect(line).not.toContain('\u001b[')
+          }
+        }
+        const raw = lines.join('\n')
+        const plain = lines.map(stripTerminalSequences).join('\n')
+        expect(plain).toContain('→ @a2')
+        expect(plain).toContain('@a2')
+        if (color === 'truecolor') {
+          expect(raw).toContain('\u001b[1m@a2\u001b[22m')
+        }
+      }
+    }
+  })
 })

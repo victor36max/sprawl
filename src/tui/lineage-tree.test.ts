@@ -348,4 +348,70 @@ describe('LineageTreePane', () => {
       expect(staticPlain[2]).toContain('▓▓')
     }
   })
+
+  it('shows subtle unread-mention @ indicator only on waiting (sleeping/queued) targeted rows across 60/90/140 cols and NO_COLOR', () => {
+    const state: ExposureState = {
+      ...makeTreeState(),
+      agents: [
+        {
+          id: 'a0',
+          parentId: null,
+          depth: 0,
+          hypothesis: 'Root lead',
+          harness: 'agy',
+          status: 'sleeping',
+          ageLabel: '1m',
+          unreadMentions: 1,
+        },
+        {
+          id: 'a1',
+          parentId: 'a0',
+          depth: 1,
+          hypothesis: 'Waiting peer with two mentions',
+          harness: 'pi',
+          status: 'queued',
+          ageLabel: '2m',
+          unreadMentions: 2,
+        },
+        {
+          id: 'a2',
+          parentId: 'a0',
+          depth: 1,
+          hypothesis: 'Running peer (no waiting badge)',
+          harness: 'claude',
+          status: 'running',
+          ageLabel: '3m',
+          unreadMentions: 3,
+        },
+        {
+          id: 'a3',
+          parentId: 'a0',
+          depth: 1,
+          hypothesis: 'Untargeted sleeping peer',
+          harness: 'codex',
+          status: 'sleeping',
+          ageLabel: '4m',
+        },
+      ],
+    }
+
+    for (const color of ['truecolor', 'none'] as const) {
+      const theme = createExposureTheme({ color })
+      const pane = new LineageTreePane(state, 'a0', theme, { onSelectAgent: () => {} })
+      for (const width of [34, 60, 90, 140]) {
+        const rows = pane.list.render(width)
+        for (const row of rows) {
+          expect(visibleWidth(row)).toBeLessThanOrEqual(width)
+          if (color === 'none') {
+            expect(row).not.toContain('\u001b[')
+          }
+        }
+        const plain = rows.map(stripTerminalSequences)
+        expect(plain[0]).toContain('@ sleep · 1m')
+        expect(plain[1]).toContain('@2 queue · 2m')
+        expect(plain[2]).not.toContain('@3')
+        expect(plain[3]).not.toContain('@')
+      }
+    }
+  })
 })

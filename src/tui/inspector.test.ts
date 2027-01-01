@@ -854,4 +854,54 @@ describe('InspectorPane', () => {
     ).toBe(true)
     expect(resultActions).toEqual(['quit'])
   })
+
+  it('highlights inline @agentId mentions and explicit target header suffixes in Findings across 60/90/140 cols and NO_COLOR', () => {
+    const state = makeInspectorState({
+      findings: [
+        {
+          id: 9,
+          channelKind: 'findings',
+          agentId: 'a1.2',
+          senderLabel: 'a1.2',
+          harness: 'agy',
+          badge: 'FINDING #f1',
+          mentions: ['a3', 'all'],
+          body: 'Verified speedup; ping @a3 and @all to adopt the new layout.',
+          createdAt: '2026-12-30T10:05:00.000Z',
+          ageLabel: '1m ago',
+        },
+      ],
+    })
+
+    for (const color of ['truecolor', 'none'] as const) {
+      const theme = createExposureTheme({ color })
+      const pane = new InspectorPane(
+        state,
+        state.agents[0],
+        'findings',
+        { channel: 0, findings: 1, deadEnds: 0, stream: 0 },
+        theme,
+        { onSelectPane: () => {} },
+        'wide',
+      )
+      for (const width of [60, 90, 140]) {
+        const lines = pane.findingsView.render(width)
+        for (const line of lines) {
+          expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+          if (color === 'none') {
+            expect(line).not.toContain('\u001b[')
+          }
+        }
+        const raw = lines.join('\n')
+        const plain = lines.map(stripTerminalSequences).join('\n')
+        expect(plain).toContain('→ @a3, @all')
+        expect(plain).toContain('@a3')
+        expect(plain).toContain('@all')
+        if (color === 'truecolor') {
+          expect(raw).toContain('\u001b[1m@a3\u001b[22m')
+          expect(raw).toContain('\u001b[1m@all\u001b[22m')
+        }
+      }
+    }
+  })
 })

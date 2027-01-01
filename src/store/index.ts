@@ -19,6 +19,7 @@ import {
 } from '@/store/agent-repo'
 import {
   advanceMessageReadWatermark,
+  countUnreadMentionsForAgents,
   countUnreadMessages,
   createChannel,
   createScopedChannelForParent,
@@ -28,9 +29,11 @@ import {
   getMessageReadWatermark,
   getSubscribedChannelsForAgent,
   listChannelMessages,
+  listUnreadChannelMessages,
   postMessage,
   readMessages,
   setChannelOwner,
+  type UnreadChannelMessage,
 } from '@/store/channel-message-repo'
 import {
   getDatabasePragmas,
@@ -311,6 +314,20 @@ export class SprawlStore implements Disposable {
     return listChannelMessages(this.db, runId, channelId)
   }
 
+  listUnreadChannelMessages(
+    agentId: string,
+    options?: {
+      readonly excludeDeadEnds?: boolean
+      readonly excludeNonWake?: boolean
+    },
+  ): UnreadChannelMessage[] {
+    return listUnreadChannelMessages(this.db, agentId, options)
+  }
+
+  countUnreadMentionsForAgents(runId: string, agentIds: readonly string[]): Map<string, number> {
+    return countUnreadMentionsForAgents(this.db, runId, agentIds)
+  }
+
   createProposal(input: CreateProposalInput): ProposalRecord {
     return createProposal(this.db, input, this.clock)
   }
@@ -354,6 +371,7 @@ export class SprawlStore implements Disposable {
 export * from '@/store/agent-repo'
 export * from '@/store/channel-message-repo'
 export * from '@/store/database'
+export * from '@/store/mentions'
 export * from '@/store/migrations'
 export * from '@/store/proposal-event-repo'
 export * from '@/store/row-mappers'

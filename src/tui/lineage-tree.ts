@@ -170,7 +170,14 @@ export class LineageTreeRowsComponent implements Component {
       return theme.style(combined, 'Z10', undefined, { bold: true })
     }
     if (agent.status === 'sleeping' || agent.status === 'queued') {
-      return theme.style(combined, 'Z8')
+      const styledStatus = theme.style(combined, 'Z8')
+      const unreadMentions = agent.unreadMentions ?? 0
+      if (unreadMentions > 0) {
+        const mentionLabel = unreadMentions === 1 ? '@' : `@${String(unreadMentions)}`
+        const styledMention = theme.style(mentionLabel, 'FILTRATION', undefined, { bold: true })
+        return `${styledMention} ${styledStatus}`
+      }
+      return styledStatus
     }
     return theme.style(combined, 'Z9')
   }
