@@ -41,6 +41,82 @@ export interface ResolveHarnessPoolOptions {
 
 export interface CohortProfileRequest {
   readonly requestedProfile?: string
+  readonly capability?: string
+  readonly preferDifferentHarnessFrom?: string
+}
+
+export function profileHasCapability(
+  profile: { readonly capabilities?: readonly string[] | undefined },
+  capability: string | undefined,
+): boolean {
+  if (capability === undefined) {
+    return false
+  }
+  const target = capability.trim().toLowerCase()
+  if (
+    target.length === 0 ||
+    profile.capabilities === undefined ||
+    profile.capabilities.length === 0
+  ) {
+    return false
+  }
+  return profile.capabilities.some((tag) => tag.trim().toLowerCase() === target)
+}
+
+/**
+ * 4-tier candidate preference cascade shared by pool allocation and MCP profile assignment:
+ * 1. Different harness family + matching capability
+ * 2. Different harness family
+ * 3. Matching capability
+ * 4. All candidates (round-robin fallback)
+ */
+export function selectPoolCandidates<T>(
+  items: readonly T[],
+  getProfile: (
+    item: T,
+  ) =>
+    | { readonly harness: string; readonly capabilities?: readonly string[] | undefined }
+    | undefined,
+  options: {
+    readonly avoidHarness?: string | undefined
+    readonly capability?: string | undefined
+  },
+): readonly T[] {
+  const avoidHarness = options.avoidHarness?.trim().toLowerCase()
+  const wantedCapability = options.capability?.trim().toLowerCase()
+
+  const diffHarnessItems =
+    avoidHarness !== undefined && avoidHarness.length > 0
+      ? items.filter((item) => {
+          const profile = getProfile(item)
+          return profile !== undefined && profile.harness.toLowerCase() !== avoidHarness
+        })
+      : []
+  const capabilityItems =
+    wantedCapability !== undefined && wantedCapability.length > 0
+      ? items.filter((item) => {
+          const profile = getProfile(item)
+          return profile !== undefined && profileHasCapability(profile, wantedCapability)
+        })
+      : []
+  const bothItems =
+    diffHarnessItems.length > 0 && capabilityItems.length > 0
+      ? diffHarnessItems.filter((item) => {
+          const profile = getProfile(item)
+          return profile !== undefined && profileHasCapability(profile, wantedCapability)
+        })
+      : []
+
+  if (bothItems.length > 0) {
+    return bothItems
+  }
+  if (diffHarnessItems.length > 0) {
+    return diffHarnessItems
+  }
+  if (capabilityItems.length > 0) {
+    return capabilityItems
+  }
+  return items
 }
 
 export interface CohortAllocationResult {
@@ -221,28 +297,39 @@ export function allocateCohortProfiles(
     }
   }
 
-  let cursor = normalizedStart
-  for (let i = 0; i < requests.length; i += 1) {
-    if (assignments[i] !== undefined) {
-      continue
-    }
-
+  const selectLeastUsedSlot = (candidateSlots: readonly number[], fromCursor: number): number => {
     let minUsage = Number.POSITIVE_INFINITY
-    for (let slot = 0; slot < poolSize; slot += 1) {
+    for (const slot of candidateSlots) {
       const usage = slotUsage[slot] ?? 0
       if (usage < minUsage) {
         minUsage = usage
       }
     }
 
-    let chosenSlot = cursor
+    const candidateSet = new Set(candidateSlots)
     for (let offset = 0; offset < poolSize; offset += 1) {
-      const slot = (cursor + offset) % poolSize
-      if ((slotUsage[slot] ?? 0) === minUsage) {
-        chosenSlot = slot
-        break
+      const slot = (fromCursor + offset) % poolSize
+      if (candidateSet.has(slot) && (slotUsage[slot] ?? 0) === minUsage) {
+        return slot
       }
     }
+    return candidateSlots[0] ?? fromCursor
+  }
+
+  const allSlots = Array.from({ length: poolSize }, (_, slot) => slot)
+  let cursor = normalizedStart
+  for (let i = 0; i < requests.length; i += 1) {
+    if (assignments[i] !== undefined) {
+      continue
+    }
+
+    const request = requests[i]
+    const candidateSlots = selectPoolCandidates(allSlots, (slot) => pool.profiles[slot], {
+      avoidHarness: request?.preferDifferentHarnessFrom,
+      capability: request?.capability,
+    })
+
+    const chosenSlot = selectLeastUsedSlot(candidateSlots, cursor)
 
     const chosenProfile = pool.profiles[chosenSlot]
     if (chosenProfile === undefined) {

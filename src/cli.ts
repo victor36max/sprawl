@@ -2,6 +2,7 @@ import { realpathSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { ProcessTerminal } from '@earendil-works/pi-tui'
 import packageJson from '../package.json' with { type: 'json' }
+import { handleDoctorCommand } from '@/cli/doctor'
 import { executeLauncherCommand, type ExecuteLauncherOptions } from '@/cli/launcher'
 import {
   CliParseError,
@@ -10,6 +11,7 @@ import {
   parseCliArgs,
   type CliCommandName,
   type ParsedCtlCommand,
+  type ParsedDoctorCommand,
   type ParsedFollowUpCommand,
   type ParsedInspectCommand,
   type ParsedResumeCommand,
@@ -61,6 +63,7 @@ export interface CliCommandHandlers {
   ) => CliResult | Promise<CliResult>
   readonly status?: (command: ParsedStatusCommand) => CliResult | Promise<CliResult>
   readonly inspect?: (command: ParsedInspectCommand) => CliResult | Promise<CliResult>
+  readonly doctor?: (command: ParsedDoctorCommand) => CliResult | Promise<CliResult>
   readonly ctl?: (command: ParsedCtlCommand) => CliResult | Promise<CliResult>
 }
 
@@ -229,6 +232,16 @@ export async function runCli(
         : handleStatusCommand(parsed, {
             ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
             ...(options.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
+          })
+
+    case 'doctor':
+      return options.handlers?.doctor
+        ? options.handlers.doctor(parsed)
+        : handleDoctorCommand(parsed, {
+            ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
+            ...(options.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
+            ...(options.env !== undefined ? { env: options.env } : {}),
+            ...(options.isInteractiveTty !== undefined ? { isTty: options.isInteractiveTty } : {}),
           })
 
     default: {

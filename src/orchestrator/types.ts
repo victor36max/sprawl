@@ -140,6 +140,7 @@ export type OrchestratorEvent =
   | (OrchestratorEventBase & {
       readonly type: 'agent_spawned'
       readonly agent: AgentRecord
+      readonly crossVendor?: boolean
     })
   | (OrchestratorEventBase & {
       readonly type: 'agent_status_changed'

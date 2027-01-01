@@ -19,6 +19,10 @@ Standalone binaries for macOS (`arm64`, `x64`) and Linux (`x64`, `arm64`) are al
 ## Usage
 
 ```bash
+# Check environment, installed harnesses, workspace, and config health
+sprawl doctor
+sprawl doctor --json
+
 # Open the interactive TUI Launcher & Run Configurator in a TTY
 sprawl
 
@@ -50,6 +54,7 @@ sprawl inspect <run-id> --channel findings --json
 - `sprawl follow-up <run-id> "<prompt>" [options]` — Continue a completed/failed run with root lead `a0` (`--add-agents <N>`).
 - `sprawl status [run-id] [--json]` — List runs or inspect summary status for a specific run.
 - `sprawl inspect <run-id> [--agent <id>] [--channel <name>] [--json]` — Inspect agent lineage, messages, and proposals.
+- `sprawl doctor [--json]` — Run a non-destructive preflight check across runtime, installed Harnesses/Profiles, active Pool, Workspace readiness, and config files.
 - `sprawl ctl <subcommand>` / `sprawl-ctl <subcommand>` — CLI fallback mirroring `sprawl` MCP coordination tools (`post-message`, `read-messages`, `spawn-children`, `complete-branch`, `prune-branch`, `propose-solution`).
 
 ## Development

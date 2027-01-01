@@ -12,8 +12,10 @@ import {
   BRANCH_FOLD_KIND,
   buildRunAddressingContext,
   DEFAULT_CHANNEL_NAMES,
+  formatFalsificationVerdictTag,
   LEAD_COORDINATOR_AGENT_ID,
   mergeAddressingMetadata,
+  mergeFalsificationMetadata,
   resolveMessageAddressing,
   type AgentRecord,
   type ChannelRecord,
@@ -21,6 +23,7 @@ import {
   type ResolvedMessageAddressing,
   type RunRecord,
   type SprawlStore,
+  type StructuredFalsificationMetadata,
 } from '@/store/index'
 import { inspectSandboxBranch, inspectWorktreeDiffStats, pathExists } from '@/workspace/index'
 
@@ -170,19 +173,33 @@ export function formatBranchFoldCard(params: {
   readonly summary: string | null
   readonly artifacts: readonly string[]
   readonly workspaceSummary: BranchFoldWorkspaceSummary | null
+  readonly falsification?: StructuredFalsificationMetadata
 }): string {
-  const { target, caller, completedAgents, summary, artifacts, workspaceSummary } = params
+  const { target, caller, completedAgents, summary, artifacts, workspaceSummary, falsification } =
+    params
   const bySuffix = caller.id !== target.id ? ` by ${caller.id}` : ''
   const lines: string[] = [
     `[Branch Fold] ${target.id} (completed${bySuffix})`,
     `Hypothesis: ${target.hypothesis}`,
   ]
 
+  if (falsification?.verdict !== undefined) {
+    lines.push(`Verdict: ${formatFalsificationVerdictTag(falsification.verdict)}`)
+  }
+
   const trimmedSummary = summary?.trim() ?? ''
   if (trimmedSummary.length > 0) {
     lines.push(`Summary: ${trimmedSummary}`)
   } else {
     lines.push(`Summary: Completed branch ${target.id}.`)
+  }
+
+  if (falsification?.repro_command !== undefined) {
+    lines.push(`Repro Command: ${falsification.repro_command}`)
+  }
+
+  if (falsification?.evidence !== undefined) {
+    lines.push(`Evidence: ${falsification.evidence}`)
   }
 
   if (artifacts.length > 0) {
@@ -354,6 +371,7 @@ export function persistBranchFoldAndMarkChatter(params: {
   readonly artifacts: readonly string[]
   readonly publish: boolean
   readonly workspaceSummary: BranchFoldWorkspaceSummary | null
+  readonly falsification?: StructuredFalsificationMetadata
 }): PostedFoldArtifacts {
   const {
     store,
@@ -366,6 +384,7 @@ export function persistBranchFoldAndMarkChatter(params: {
     artifacts,
     publish,
     workspaceSummary,
+    falsification,
   } = params
 
   return store.transaction(() => {
@@ -385,6 +404,7 @@ export function persistBranchFoldAndMarkChatter(params: {
       summary,
       artifacts,
       workspaceSummary,
+      ...(falsification !== undefined ? { falsification } : {}),
     })
 
     const baseMetadata: Record<string, unknown> = {
@@ -393,18 +413,20 @@ export function persistBranchFoldAndMarkChatter(params: {
       callerAgentId: caller.id,
       parentAgentId: target.parentId,
       completedAgentIds,
+      ...(target.specialization !== null ? { specialization: target.specialization } : {}),
       ...(artifacts.length > 0 ? { artifacts: [...artifacts] } : {}),
       ...(workspaceSummary !== null ? { workspaceSummary } : {}),
       ...(publish ? { published: true } : {}),
     }
 
+    const withFalsification = mergeFalsificationMetadata(baseMetadata, falsification)
     const addressing = resolveMessageAddressing({
       body: foldBody,
-      metadata: baseMetadata,
+      ...(withFalsification !== null ? { metadata: withFalsification } : {}),
       sender: caller,
       runAgents,
     })
-    const foldMetadata = mergeAddressingMetadata(baseMetadata, addressing)
+    const foldMetadata = mergeAddressingMetadata(withFalsification, addressing)
 
     const messagePostedEvents: MessagePostedEvent[] = []
     let foldMessage: MessageRecord | null = null
@@ -493,6 +515,7 @@ export function persistBranchFoldAndMarkChatter(params: {
         summary,
         ...(artifacts.length > 0 ? { artifacts: [...artifacts] } : {}),
         ...(publish ? { publish: true } : {}),
+        ...(falsification !== undefined ? { falsification } : {}),
         foldMessageId: foldMessage?.id ?? null,
         publishedFindingsMessageId: publishedFindingsMessage?.id ?? null,
         foldedMessageCount: foldedMessageIds.size,

@@ -169,6 +169,9 @@ export function profileToConfigInput(profile: HarnessProfile): HarnessProfileInp
     ...(profile.effort !== undefined ? { effort: profile.effort } : {}),
     ...(profile.thinking !== undefined ? { thinking: profile.thinking } : {}),
     ...(profile.extraArgs !== undefined ? { extraArgs: [...profile.extraArgs] } : {}),
+    ...(profile.capabilities !== undefined && profile.capabilities.length > 0
+      ? { capabilities: [...profile.capabilities] }
+      : {}),
   }
 }
 

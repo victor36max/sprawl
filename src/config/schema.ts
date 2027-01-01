@@ -118,6 +118,7 @@ export interface HarnessProfile {
   readonly effort?: string
   readonly thinking?: string
   readonly extraArgs?: readonly string[]
+  readonly capabilities?: readonly string[]
 }
 
 const nonEmptyTrimmedString = z.string().trim().min(1, 'must be a non-empty string')
@@ -130,6 +131,7 @@ export const HarnessProfileInputSchema = z
     effort: nonEmptyTrimmedString.optional(),
     thinking: nonEmptyTrimmedString.optional(),
     extraArgs: z.array(z.string()).optional(),
+    capabilities: z.array(nonEmptyTrimmedString).optional(),
   })
   .superRefine((value, ctx) => {
     if (value.harness === 'shell' && value.command === undefined) {
@@ -215,6 +217,24 @@ export class ConfigError extends Error {
   }
 }
 
+export function normalizeProfileCapabilities(
+  capabilities: readonly string[] | undefined,
+): readonly string[] | undefined {
+  if (capabilities === undefined || capabilities.length === 0) {
+    return undefined
+  }
+  const seen = new Set<string>()
+  const normalized: string[] = []
+  for (const tag of capabilities) {
+    const clean = tag.trim().toLowerCase()
+    if (clean.length > 0 && !seen.has(clean)) {
+      seen.add(clean)
+      normalized.push(clean)
+    }
+  }
+  return normalized.length > 0 ? normalized : undefined
+}
+
 export function normalizeHarnessProfile(name: string, input: HarnessProfileInput): HarnessProfile {
   const effort = input.effort?.trim()
   const thinking = input.thinking?.trim()
@@ -222,6 +242,7 @@ export function normalizeHarnessProfile(name: string, input: HarnessProfileInput
     effort !== undefined && effort.length > 0 && effort !== 'default' ? effort : undefined
   const normalizedThinking =
     thinking !== undefined && thinking.length > 0 && thinking !== 'default' ? thinking : undefined
+  const normalizedCapabilities = normalizeProfileCapabilities(input.capabilities)
 
   return {
     name,
@@ -231,6 +252,7 @@ export function normalizeHarnessProfile(name: string, input: HarnessProfileInput
     ...(normalizedEffort !== undefined ? { effort: normalizedEffort } : {}),
     ...(normalizedThinking !== undefined ? { thinking: normalizedThinking } : {}),
     ...(input.extraArgs !== undefined ? { extraArgs: [...input.extraArgs] } : {}),
+    ...(normalizedCapabilities !== undefined ? { capabilities: normalizedCapabilities } : {}),
   }
 }
 

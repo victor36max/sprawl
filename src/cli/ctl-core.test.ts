@@ -1021,5 +1021,130 @@ describe('ctl-core', () => {
     )
     expect(denied.exitCode).toBe(1)
     expect(denied.stderr).toContain('ROLE_PERMISSION_DENIED')
+
+    // Structured falsification fields via sprawl-ctl post-message and complete-branch
+    const envA1 = { SPRAWL_DB_PATH: dbPath, SPRAWL_RUN_ID: run.id, SPRAWL_AGENT_ID: 'a1' }
+    const postRes = await runCtl(
+      [
+        'post-message',
+        '--channel',
+        'findings',
+        '--body',
+        'All unit tests passed locally, staging fixture missing.',
+        '--verdict',
+        'INCONCLUSIVE',
+        '--repro-command',
+        'bun test src/parser.repro.test.ts',
+        '--evidence',
+        'Staging auth secret unavailable in sandbox',
+        '--json',
+      ],
+      { env: envA1 },
+    )
+    expect(postRes.exitCode).toBe(0)
+    const postParsed = z
+      .object({
+        ok: z.literal(true),
+        message: z.object({
+          body: z.string(),
+          metadata: z.record(z.string(), z.unknown()).nullable(),
+        }),
+      })
+      .parse(JSON.parse(postRes.stdout))
+    expect(postParsed.message.body).toMatch(/^\[Falsification Verdict: INCONCLUSIVE\] /)
+    expect(postParsed.message.metadata).toMatchObject({
+      falsificationVerdict: 'INCONCLUSIVE',
+      falsification: {
+        verdict: 'INCONCLUSIVE',
+        repro_command: 'bun test src/parser.repro.test.ts',
+        evidence: 'Staging auth secret unavailable in sandbox',
+      },
+    })
+
+    // Invalid verdict value rejected cleanly
+    const badVerdict = await runCtl(
+      ['complete-branch', '--summary', 'Bad verdict test', '--verdict', 'MAYBE', '--json'],
+      { env: envA1 },
+    )
+    expect(badVerdict.exitCode).toBe(1)
+    expect(badVerdict.stderr).toContain('INVALID_INPUT')
+
+    // Valid structured verdict on complete-branch
+    const completeRes = await runCtl(
+      [
+        'complete-branch',
+        '--summary',
+        'Confirmed repro failure on escaped quotes.',
+        '--verdict',
+        'FALSIFIED',
+        '--repro-command',
+        'bun test src/parser.repro.test.ts',
+        '--evidence',
+        'Unexpected token at col 14',
+        '--publish',
+        '--json',
+      ],
+      { env: envA1 },
+    )
+    expect(completeRes.exitCode).toBe(0)
+    const completeParsed = z
+      .object({
+        ok: z.literal(true),
+        falsification: z.object({
+          verdict: z.string(),
+          repro_command: z.string(),
+          evidence: z.string(),
+        }),
+      })
+      .parse(JSON.parse(completeRes.stdout))
+    expect(completeParsed.falsification).toEqual({
+      verdict: 'FALSIFIED',
+      repro_command: 'bun test src/parser.repro.test.ts',
+      evidence: 'Unexpected token at col 14',
+    })
+
+    // Default text output of spawn-children surfaces non-blocking diversityWarnings
+    const warnSpawnText = await runCtl(
+      [
+        'spawn-children',
+        '--children',
+        JSON.stringify([
+          {
+            hypothesis: 'Reduce query latency in database planner using covering indexes',
+            angle: 'B-tree index-only scans for hot lookups',
+          },
+          {
+            hypothesis: 'Lower query delay in database planner via materialized summaries',
+            angle: 'Precomputed rollup tables for dashboard reads',
+          },
+        ]),
+      ],
+      { env: envA0 },
+    )
+    expect(warnSpawnText.exitCode).toBe(0)
+    expect(warnSpawnText.stdout).toContain('Spawned 2 children')
+    expect(warnSpawnText.stdout).toContain('Diversity warnings:')
+    expect(warnSpawnText.stdout).toContain('moderate semantic overlap')
+
+    // Non-falsifier child with challenge_agent_id fails fast via sprawl-ctl validation
+    const invalidChallenge = await runCtl(
+      [
+        'spawn-children',
+        '--children',
+        JSON.stringify([
+          {
+            hypothesis: 'Invalid explorer challenge target',
+            angle: 'Schema guardrail check',
+            kind: 'explorer',
+            challenge_agent_id: 'a1',
+          },
+        ]),
+        '--json',
+      ],
+      { env: envA0 },
+    )
+    expect(invalidChallenge.exitCode).toBe(1)
+    expect(invalidChallenge.stderr).toContain('INVALID_INPUT')
+    expect(invalidChallenge.stderr).toContain('challenge_agent_id')
   })
 })

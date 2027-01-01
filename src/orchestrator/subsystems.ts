@@ -247,11 +247,17 @@ export function createOrchestratorSubsystems(
           source,
         })
         for (const child of event.children) {
+          params.markStoreEventHandled(
+            'agent_spawned',
+            (payload) => payload['agentId'] === child.id && payload['parentId'] === event.parent.id,
+          )
+          const crossVendor = event.crossVendorByAgentId?.[child.id]
           params.emit({
             type: 'agent_spawned',
             runId: event.runId,
             timestamp: nowIso(clock),
             agent: child,
+            ...(crossVendor !== undefined ? { crossVendor } : {}),
           })
           params.scheduleAgentLaunch(child.id, { resumed: false, priority: 0 })
         }

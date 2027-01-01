@@ -172,4 +172,39 @@ describe('config schema validation', () => {
     })
     expect('thinking' in piDefault).toBe(false)
   })
+
+  it('validates and normalizes optional profile capabilities while remaining backward-compatible', () => {
+    const parsed = parseConfigObject(
+      {
+        profiles: {
+          'claude-deep': {
+            harness: 'claude',
+            model: 'claude-opus-4',
+            capabilities: ['Deep-Reasoning', ' falsifier ', 'deep-reasoning'],
+          },
+          'codex-legacy': {
+            harness: 'codex',
+          },
+        },
+      },
+      'test.json',
+    )
+
+    const claudeProfile = normalizeHarnessProfile('claude-deep', parsed.profiles!['claude-deep']!)
+    expect(claudeProfile.capabilities).toEqual(['deep-reasoning', 'falsifier'])
+
+    const legacyProfile = normalizeHarnessProfile('codex-legacy', parsed.profiles!['codex-legacy']!)
+    expect('capabilities' in legacyProfile).toBe(false)
+
+    expect(() =>
+      parseConfigObject(
+        {
+          profiles: {
+            bad: { harness: 'agy', capabilities: ['   '] },
+          },
+        },
+        'test.json',
+      ),
+    ).toThrow(/Invalid configuration/)
+  })
 })

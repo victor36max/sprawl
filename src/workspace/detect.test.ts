@@ -268,4 +268,42 @@ describe('detectWorkspace', () => {
     expect(sharedDetected.dirtyFiles).toEqual([])
     expect(sharedDetected.warnings).toEqual([])
   })
+
+  it('honors custom env when git is absent from PATH even inside a git repository', async () => {
+    const repoDir = await makeTempDir('sprawl-detect-env-nogit-')
+    await writeFile(join(repoDir, 'index.ts'), 'export const x = 1\n', 'utf8')
+    await runGit(['init', '-b', 'main'], { cwd: repoDir })
+    await runGit(['add', '-A'], { cwd: repoDir })
+    await runGit(['commit', '-m', 'init'], {
+      cwd: repoDir,
+      env: {
+        GIT_AUTHOR_NAME: 'test',
+        GIT_AUTHOR_EMAIL: 'test@example.com',
+        GIT_COMMITTER_NAME: 'test',
+        GIT_COMMITTER_EMAIL: 'test@example.com',
+      },
+    })
+
+    const autoDetected = await detectWorkspace(repoDir, {
+      env: { PATH: '' },
+      gitTimeoutMs: 1_500,
+    })
+    expect(autoDetected.mode).toBe('non-repo')
+    expect(autoDetected.workspaceMode).toBe('sandbox')
+    expect(autoDetected.warnings).toEqual([
+      'git executable not found on PATH; running in non-repo sandbox mode.',
+    ])
+
+    await expect(
+      detectWorkspace(repoDir, {
+        workspaceMode: 'worktree',
+        env: { PATH: '' },
+        gitTimeoutMs: 1_500,
+      }),
+    ).rejects.toMatchObject({
+      name: 'WorkspaceError',
+      code: 'MODE_MISMATCH',
+      message: expect.stringContaining('git was not found'),
+    })
+  })
 })

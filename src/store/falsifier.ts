@@ -1,10 +1,19 @@
-export type FalsificationVerdict = 'FALSIFIED' | 'SURVIVED'
+export const STRUCTURED_FALSIFICATION_VERDICTS = ['FALSIFIED', 'SURVIVED', 'INCONCLUSIVE'] as const
 
-const EXPLICIT_VERDICT_TAG_REGEX = /\[Falsification\s+Verdict:\s*(FALSIFIED|SURVIVED)\]/i
+export type FalsificationVerdict = (typeof STRUCTURED_FALSIFICATION_VERDICTS)[number]
+
+export interface StructuredFalsificationMetadata {
+  readonly verdict?: FalsificationVerdict
+  readonly repro_command?: string
+  readonly evidence?: string
+}
+
+const EXPLICIT_VERDICT_TAG_REGEX =
+  /\[Falsification\s+Verdict:\s*(FALSIFIED|SURVIVED|INCONCLUSIVE)\]/i
 const LABELED_VERDICT_LINE_REGEX =
-  /(?:^|\n)[ \t]*(?:(?:[-*+]|#{1,6})[ \t]+)?(?:\*\*|__|\*|_)?(?:falsification[ \t]+)?verdict(?:\*\*|__|\*|_)?[ \t]*[:\-–—][ \t]*(?:\*\*|__|\*|_)?[ \t]*(?:\*\*|__|\*|_|`)?(FALSIFIED|SURVIVED)\b/i
+  /(?:^|\n)[ \t]*(?:(?:[-*+]|#{1,6})[ \t]+)?(?:\*\*|__|\*|_)?(?:falsification[ \t]+)?verdict(?:\*\*|__|\*|_)?[ \t]*[:\-–—][ \t]*(?:\*\*|__|\*|_)?[ \t]*(?:\*\*|__|\*|_|`)?(FALSIFIED|SURVIVED|INCONCLUSIVE)\b/i
 const LEADING_VERDICT_REGEX =
-  /^\s*(?:\*\*|__|\*|_|`)?(FALSIFIED|SURVIVED)(?:\*\*|__|\*|_|`)?(?:$|[ \t]*[:\-–—.]|[ \t]*\n)/i
+  /^\s*(?:\*\*|__|\*|_|`)?(FALSIFIED|SURVIVED|INCONCLUSIVE)(?:\*\*|__|\*|_|`)?(?:$|[ \t]*[:\-–—.]|[ \t]*\n)/i
 
 const EXPLICIT_VERDICT_PATTERNS: readonly RegExp[] = [
   EXPLICIT_VERDICT_TAG_REGEX,
@@ -58,6 +67,103 @@ const VERIFIED_PASS_SIGNAL_REGEX = new RegExp(
 const EXECUTED_CHECK_CUE_REGEX =
   /\b(?:(?:ran|executed|tested|probed|fuzzed|verified|after\s+running)\b[\s\S]{0,80}\b(?:tests?|checks?|repros?|scripts?|suites?|probes?|fuzz|cases?|edge\s+cases?|benchmarks?|assertions?)|across\s+[1-9]\d*\s+(?:runs?|tests?|checks?|probes?|cases?|edge\s+cases?|iterations?|benchmarks?))\b/i
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function normalizeNonEmptyString(value: unknown): string | undefined {
+  if (typeof value !== 'string') {
+    return undefined
+  }
+  const trimmed = value.trim()
+  return trimmed.length > 0 ? trimmed : undefined
+}
+
+export function parseFalsificationVerdictValue(raw: unknown): FalsificationVerdict | undefined {
+  if (typeof raw !== 'string') {
+    return undefined
+  }
+  const upper = raw.trim().toUpperCase()
+  if (upper === 'FALSIFIED' || upper === 'SURVIVED' || upper === 'INCONCLUSIVE') {
+    return upper
+  }
+  return undefined
+}
+
+/**
+ * Extracts normalized structured falsification metadata from `metadata_json.falsification`.
+ */
+export function parseStructuredFalsificationMetadata(
+  metadata: Readonly<Record<string, unknown>> | null | undefined,
+): StructuredFalsificationMetadata | undefined {
+  if (!isPlainRecord(metadata)) {
+    return undefined
+  }
+  const raw = metadata['falsification']
+  if (!isPlainRecord(raw)) {
+    return undefined
+  }
+  const verdict = parseFalsificationVerdictValue(raw['verdict'])
+  const reproCommand = normalizeNonEmptyString(raw['repro_command'] ?? raw['reproCommand'])
+  const evidence = normalizeNonEmptyString(raw['evidence'])
+  if (verdict === undefined && reproCommand === undefined && evidence === undefined) {
+    return undefined
+  }
+  return {
+    ...(verdict !== undefined ? { verdict } : {}),
+    ...(reproCommand !== undefined ? { repro_command: reproCommand } : {}),
+    ...(evidence !== undefined ? { evidence } : {}),
+  }
+}
+
+/**
+ * Builds structured falsification metadata by merging explicit tool inputs over any
+ * existing `metadata.falsification` object.
+ */
+export function buildStructuredFalsificationMetadata(params: {
+  readonly verdict?: FalsificationVerdict
+  readonly reproCommand?: string
+  readonly evidence?: string
+  readonly existingMetadata?: Readonly<Record<string, unknown>> | null
+}): StructuredFalsificationMetadata | undefined {
+  const existing = parseStructuredFalsificationMetadata(params.existingMetadata)
+  const verdict = params.verdict ?? existing?.verdict
+  const reproCommand = normalizeNonEmptyString(params.reproCommand) ?? existing?.repro_command
+  const evidence = normalizeNonEmptyString(params.evidence) ?? existing?.evidence
+  if (verdict === undefined && reproCommand === undefined && evidence === undefined) {
+    return undefined
+  }
+  return {
+    ...(verdict !== undefined ? { verdict } : {}),
+    ...(reproCommand !== undefined ? { repro_command: reproCommand } : {}),
+    ...(evidence !== undefined ? { evidence } : {}),
+  }
+}
+
+/**
+ * Merges structured falsification metadata into `metadata_json.falsification` (and mirrors
+ * `falsificationVerdict` when `verdict` is present for backward compatibility).
+ */
+export function mergeFalsificationMetadata(
+  metadata: Readonly<Record<string, unknown>> | null | undefined,
+  falsification: StructuredFalsificationMetadata | undefined,
+): Record<string, unknown> | null {
+  if (falsification === undefined) {
+    return metadata !== null && metadata !== undefined ? { ...metadata } : null
+  }
+  return {
+    ...metadata,
+    falsification: {
+      ...(falsification.verdict !== undefined ? { verdict: falsification.verdict } : {}),
+      ...(falsification.repro_command !== undefined
+        ? { repro_command: falsification.repro_command }
+        : {}),
+      ...(falsification.evidence !== undefined ? { evidence: falsification.evidence } : {}),
+    },
+    ...(falsification.verdict !== undefined ? { falsificationVerdict: falsification.verdict } : {}),
+  }
+}
+
 function hasPartialPassRatio(text: string): boolean {
   PASS_RATIO_REGEX.lastIndex = 0
   for (const match of text.matchAll(PASS_RATIO_REGEX)) {
@@ -75,18 +181,34 @@ export function formatFalsificationVerdictTag(verdict: FalsificationVerdict): st
 }
 
 /**
- * Extracts a normalized `FALSIFIED | SURVIVED` classification from a `falsifier`
- * deliverable summary or `#findings` message.
+ * Extracts a normalized `FALSIFIED | SURVIVED | INCONCLUSIVE` classification from a
+ * `falsifier` deliverable summary or `#findings` message.
  *
- * Returns `undefined` when the text is inconclusive or ungrounded (e.g., timed out before
- * running checks or prose-only commentary with no explicit verdict or executed-check signal)
+ * Prefers structured `metadata.falsification.verdict` (or `metadata.falsificationVerdict`)
+ * first, falling back to regex heuristics for legacy/free-text posts.
+ *
+ * Returns `undefined` when neither structured metadata nor grounded regex signals are present
  * so incomplete/ungrounded reports are never silently converted into `SURVIVED`.
  */
-export function extractFalsificationVerdict(summary: string): FalsificationVerdict | undefined {
+export function extractFalsificationVerdict(
+  summary: string,
+  metadata?: Readonly<Record<string, unknown>> | null,
+): FalsificationVerdict | undefined {
+  const structured = parseStructuredFalsificationMetadata(metadata)
+  if (structured?.verdict !== undefined) {
+    return structured.verdict
+  }
+  if (isPlainRecord(metadata)) {
+    const topLevelVerdict = parseFalsificationVerdictValue(metadata['falsificationVerdict'])
+    if (topLevelVerdict !== undefined) {
+      return topLevelVerdict
+    }
+  }
+
   for (const pattern of EXPLICIT_VERDICT_PATTERNS) {
     const match = pattern.exec(summary)
     if (match?.[1]) {
-      return match[1].toUpperCase() === 'FALSIFIED' ? 'FALSIFIED' : 'SURVIVED'
+      return parseFalsificationVerdictValue(match[1])
     }
   }
 
@@ -144,21 +266,31 @@ export interface NormalizedFalsifierFinding {
 /**
  * Normalizes a `#findings` message posted by a `falsifier` agent:
  * - Always attaches `specialization: 'falsifier'` metadata.
- * - When a grounded `FALSIFIED | SURVIVED` verdict is present, ensures the body carries
- *   a canonical `[Falsification Verdict: FALSIFIED | SURVIVED]` label and attaches
- *   `falsificationVerdict` metadata.
- * - When the message is inconclusive/ungrounded (`verdict === undefined`), leaves the body
- *   unmodified and omits `falsificationVerdict` rather than fabricating `SURVIVED`.
+ * - Prefers structured `metadata.falsification.verdict` over regex heuristics.
+ * - When a grounded verdict is present, ensures the body carries a canonical
+ *   `[Falsification Verdict: FALSIFIED | SURVIVED | INCONCLUSIVE]` label and attaches
+ *   `falsificationVerdict` (preserving `metadata.falsification` when supplied).
+ * - When the message is inconclusive/ungrounded with no structured verdict (`verdict === undefined`),
+ *   leaves the body unmodified and omits `falsificationVerdict` rather than fabricating `SURVIVED`.
  */
 export function normalizeFalsifierFindingsMessage(params: {
   readonly body: string
   readonly metadata: Record<string, unknown> | null
 }): NormalizedFalsifierFinding {
-  const verdict = extractFalsificationVerdict(params.body)
+  const verdict = extractFalsificationVerdict(params.body, params.metadata)
+  const existingStructured = parseStructuredFalsificationMetadata(params.metadata)
   const metadata: Record<string, unknown> = {
     ...params.metadata,
     specialization: 'falsifier',
     ...(verdict !== undefined ? { falsificationVerdict: verdict } : {}),
+    ...(existingStructured !== undefined
+      ? {
+          falsification: {
+            ...existingStructured,
+            ...(verdict !== undefined ? { verdict } : {}),
+          },
+        }
+      : {}),
   }
 
   if (verdict === undefined) {

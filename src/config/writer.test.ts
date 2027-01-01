@@ -265,7 +265,7 @@ describe('saveSprawlConfig & loadLauncherConfigDraft', () => {
       expect(detectedDraft.activePoolNames).toEqual(['agy', 'pi'])
       expect(Object.keys(detectedDraft.availableProfiles)).toEqual(['agy', 'pi'])
 
-      // Converts profile back to config input cleanly
+      // Converts profile back to config input cleanly (preserving optional capabilities)
       expect(
         profileToConfigInput({
           name: 'custom-pi',
@@ -273,12 +273,14 @@ describe('saveSprawlConfig & loadLauncherConfigDraft', () => {
           model: 'sonnet',
           thinking: 'high',
           extraArgs: ['--verbose'],
+          capabilities: ['deep-reasoning', 'falsifier'],
         }),
       ).toEqual({
         harness: 'pi',
         model: 'sonnet',
         thinking: 'high',
         extraArgs: ['--verbose'],
+        capabilities: ['deep-reasoning', 'falsifier'],
       })
 
       // Recovers gracefully with configError if config file has malformed JSON

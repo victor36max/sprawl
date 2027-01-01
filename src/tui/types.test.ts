@@ -8,7 +8,11 @@ import {
   canReturnToLauncher,
   canSteerRun,
   type ExposureState,
+  formatCompactTokenCount,
+  formatCompactUsageTelemetry,
   formatCompletionBanner,
+  formatResultUsageSummary,
+  formatUsdCost,
   hasResultTab,
   isCapsReached,
   isTerminalAgentStatus,
@@ -301,5 +305,72 @@ describe('types helpers', () => {
         }),
       ),
     ).toContain('SPRAWL CANCELLED')
+  })
+
+  it('formats compact token counts, metered USD costs, and subscription zero-cost usage telemetry', () => {
+    expect(formatCompactTokenCount(0)).toBe('0')
+    expect(formatCompactTokenCount(-10)).toBe('0')
+    expect(formatCompactTokenCount(Number.NaN)).toBe('0')
+    expect(formatCompactTokenCount(420)).toBe('420')
+    expect(formatCompactTokenCount(1_200)).toBe('1.2k')
+    expect(formatCompactTokenCount(9_950)).toBe('10k')
+    expect(formatCompactTokenCount(42_000)).toBe('42k')
+    expect(formatCompactTokenCount(182_400)).toBe('182k')
+    expect(formatCompactTokenCount(999_600)).toBe('1M')
+    expect(formatCompactTokenCount(1_250_000)).toBe('1.25M')
+    expect(formatCompactTokenCount(12_400_000)).toBe('12.4M')
+
+    expect(formatUsdCost(0)).toBe('$0.00')
+    expect(formatUsdCost(-1)).toBe('$0.00')
+    expect(formatUsdCost(0.0004)).toBe('$<0.001')
+    expect(formatUsdCost(0.0042)).toBe('$0.004')
+    expect(formatUsdCost(1.42)).toBe('$1.42')
+
+    expect(formatCompactUsageTelemetry(undefined)).toBeUndefined()
+    expect(
+      formatCompactUsageTelemetry({ tokensIn: 0, tokensOut: 0, totalTokens: 0, costUsd: 0 }),
+    ).toBeUndefined()
+    expect(
+      formatCompactUsageTelemetry({
+        tokensIn: 120_000,
+        tokensOut: 62_000,
+        totalTokens: 182_000,
+        costUsd: 1.42,
+      }),
+    ).toBe('182k tok · $1.42')
+    expect(
+      formatCompactUsageTelemetry({
+        tokensIn: 120_000,
+        tokensOut: 62_000,
+        totalTokens: 182_000,
+        costUsd: 0,
+      }),
+    ).toBe('182k tok')
+    expect(
+      formatCompactUsageTelemetry({ tokensIn: 0, tokensOut: 0, totalTokens: 0, costUsd: 0.25 }),
+    ).toBe('$0.25')
+
+    expect(
+      formatResultUsageSummary({
+        usage: { tokensIn: 120_000, tokensOut: 62_000, totalTokens: 182_000, costUsd: 1.42 },
+        totalAgents: 4,
+        elapsedLabel: '12m 08s',
+      }),
+    ).toBe('182k tok (120k in / 62k out) · $1.42 · 4 agents · 12m 08s')
+
+    expect(
+      formatResultUsageSummary({
+        usage: { tokensIn: 120_000, tokensOut: 62_000, totalTokens: 182_000, costUsd: 0 },
+        totalAgents: 1,
+        elapsedLabel: '03m 10s',
+      }),
+    ).toBe('182k tok (120k in / 62k out) · 1 agent · 03m 10s')
+
+    expect(
+      formatResultUsageSummary({
+        totalAgents: 2,
+        elapsedLabel: '00m 15s',
+      }),
+    ).toBe('0 tok · 2 agents · 00m 15s')
   })
 })
