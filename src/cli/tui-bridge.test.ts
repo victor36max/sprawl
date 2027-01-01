@@ -3140,4 +3140,128 @@ describe('TuiOrchestratorBridge', () => {
 
     bridge.stop(false)
   })
+
+  it('wires workspaceManager diff inspection into ExposureRecordTui so pressing d opens the unified diff overlay', async () => {
+    const store = createStore()
+
+    const created = store.createRun({
+      id: 'run-diff-bridge',
+      prompt: 'Inspect diff from bridge',
+      mode: 'repo',
+      workspaceMode: 'worktree',
+      rootPath: '/tmp/repo',
+      baseCommit: '1111111',
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 6,
+      maxConcurrent: 2,
+    })
+    store.updateRunStatus(created.run.id, 'running')
+    const a0 = store.createAgent({
+      id: 'a0',
+      runId: created.run.id,
+      parentId: null,
+      depth: 0,
+      role: 'worker',
+      profileName: 'claude-lead',
+      harness: 'claude',
+      hypothesis: 'Lead branch',
+      angle: 'Lead',
+      workspacePath: '/tmp/repo/.sprawl/runs/run-diff-bridge/worktrees/a0',
+      scopedChannelId: created.channels.rootScoped.id,
+    })
+
+    const inspectAgentDiff = vi.fn(async () => ({
+      baseCommit: '1111111',
+      headCommit: '2222222',
+      hasChanges: true,
+      filesChanged: 1,
+      insertions: 2,
+      deletions: 1,
+      changedFiles: ['src/index.ts'],
+    }))
+    const inspectAgentPatch = vi.fn(async () => ({
+      diffStats: {
+        baseCommit: '1111111',
+        headCommit: '2222222',
+        hasChanges: true,
+        filesChanged: 1,
+        insertions: 2,
+        deletions: 1,
+        changedFiles: ['src/index.ts'],
+      },
+      patch: [
+        'diff --git a/src/index.ts b/src/index.ts',
+        '--- a/src/index.ts',
+        '+++ b/src/index.ts',
+        '@@ -1 +1,2 @@',
+        '-export const v = 1',
+        '+export const v = 2',
+        '+export const ok = true',
+      ].join('\n'),
+      truncated: false,
+      totalBytes: 140,
+    }))
+
+    const orchestrator: TuiBridgeOptions['orchestrator'] = {
+      onEvent: () => () => {},
+      getRunId: () => created.run.id,
+      getSnapshot: () => ({
+        run: store.getRun(created.run.id)!,
+        agents: store.listAgents(created.run.id),
+        activeSlots: 1,
+        maxConcurrent: 2,
+        queuedCount: 0,
+        totalAgents: 1,
+        maxAgents: 6,
+        maxDepthReached: 0,
+        maxDepth: 2,
+        totalTokensIn: 0,
+        totalTokensOut: 0,
+        totalCostUsd: 0,
+        elapsedMs: 1_000,
+        mcpBaseUrl: null,
+      }),
+      steer: vi.fn(async () => {
+        throw new Error('unused')
+      }),
+      pruneBranch: vi.fn(async () => []),
+      expandAgent: vi.fn(async () => ({
+        parent: a0,
+        scopedChannel: created.channels.rootScoped,
+        children: [],
+        remainingAgentBudget: 5,
+      })),
+      pause: vi.fn(async () => {}),
+      cancel: vi.fn(async () => {}),
+    }
+
+    const terminal = new VirtualTerminal({ columns: 120, rows: 28 })
+    const bridge = new TuiOrchestratorBridge({
+      store,
+      orchestrator,
+      initialRunId: created.run.id,
+      workspaceManager: { inspectAgentDiff, inspectAgentPatch },
+      terminal,
+      themeOptions: { color: 'none' },
+      writeOutput: () => {},
+      tickIntervalMs: 0,
+    })
+    bridge.start()
+
+    expect(bridge.app.getState().canInspectDiff).toBe(true)
+    terminal.sendInput('\t')
+    terminal.sendInput('d')
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    bridge.app.tui.renderNow()
+
+    expect(bridge.app.isDiffOverlayOpen()).toBe(true)
+    expect(inspectAgentDiff).not.toHaveBeenCalled()
+    expect(inspectAgentPatch).toHaveBeenCalledWith('a0', { maxBytes: 128 * 1024 })
+    const screen = bridge.app.tui.getScreenLines().join('\n')
+    expect(screen).toContain('src/index.ts')
+    expect(screen).toContain('+export const v = 2')
+
+    bridge.stop(false)
+  })
 })

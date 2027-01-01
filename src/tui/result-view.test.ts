@@ -453,4 +453,59 @@ describe('ResultInspectorView & ResultFooterStripComponent', () => {
       }
     }
   })
+
+  it('renders subtle clickable [d] Diff chip on ResultFooterStripComponent when deliverable has changes and hides it in shared mode or when clean', () => {
+    const theme = createExposureTheme({ color: 'truecolor', appearance: 'dark' })
+    const actions: string[] = []
+    const state = makeCompletedState()
+    const footer = new ResultFooterStripComponent(state, theme, 'wide', (action) =>
+      actions.push(action),
+    )
+
+    const plain = stripTerminalSequences(footer.render(90)[0] ?? '')
+    expect(plain).toContain('[d] Diff')
+    const diffCol = plain.indexOf('[d] Diff')
+    const clickRes = footer.handleMouse({
+      type: 'click',
+      button: 'left',
+      x: diffCol + 1,
+      y: 0,
+      screenX: diffCol + 1,
+      screenY: 20,
+      width: 90,
+      height: 1,
+      shift: false,
+      alt: false,
+      ctrl: false,
+    })
+    expect(clickRes?.handled).toBe(true)
+    expect(clickRes?.capture).toBeUndefined()
+    expect(actions).toEqual(['diff'])
+
+    // Clean diffStats (0 files, no artifacts) hides [d] Diff chip
+    const cleanFooter = new ResultFooterStripComponent(
+      makeCompletedState({
+        completion: {
+          ...state.completion!,
+          diffStats: { filesChanged: 0, insertions: 0, deletions: 0, files: [] },
+          artifacts: [],
+        },
+      }),
+      theme,
+    )
+    expect(stripTerminalSequences(cleanFooter.render(90)[0] ?? '')).not.toContain('[d] Diff')
+
+    // Shared workspace mode hides [d] Diff chip
+    const sharedFooter = new ResultFooterStripComponent(
+      makeCompletedState({
+        settings: {
+          workspaceMode: 'shared',
+          sandbox: false,
+          activePoolNames: ['claude-lead'],
+        },
+      }),
+      theme,
+    )
+    expect(stripTerminalSequences(sharedFooter.render(90)[0] ?? '')).not.toContain('[d] Diff')
+  })
 })

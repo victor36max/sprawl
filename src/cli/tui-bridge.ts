@@ -4,17 +4,20 @@ import {
   normalizeToolCallStreamPayload,
   normalizeToolResultStreamPayload,
 } from '@/adapters/tool-summary'
+import { createRunDiffPeekHandler, type DiffPeekWorkspaceManager } from '@/cli/diff-peek'
 import {
   aggregateRunUsage,
   buildLiveCompletionSummary,
   compareChannelMessagesByTime,
   computeWaitingUnreadMentions,
   extractShortClockTime,
+  formatClockTime,
   formatElapsedLabel,
   formatRelativeAge,
   hydratePersistedDeliverableSummary,
   projectAgentNodeView,
   projectStoreChannels,
+  readPersistedOptionalCap,
 } from '@/cli/tui-projection'
 import {
   formatDurationMs,
@@ -51,19 +54,7 @@ import {
   type UrgencyBannerView,
 } from '@/tui/index'
 
-export { formatElapsedLabel, formatRelativeAge }
-
-export function readPersistedOptionalCap(
-  persisted: Readonly<Record<string, unknown>>,
-  key: string,
-  fallback: number | undefined,
-): number | undefined {
-  if (Object.hasOwn(persisted, key) && persisted[key] === null) {
-    return undefined
-  }
-  const value = persisted[key]
-  return typeof value === 'number' && Number.isFinite(value) ? value : fallback
-}
+export { formatElapsedLabel, formatRelativeAge, readPersistedOptionalCap }
 
 const MAX_STREAM_ENTRIES = 500
 const DEFAULT_TICK_INTERVAL_MS = 1_000
@@ -95,6 +86,7 @@ export interface TuiBridgeOptions {
       >
     >
   readonly initialRunId: string
+  readonly workspaceManager?: DiffPeekWorkspaceManager
   readonly config?: ResolvedRunConfig
   readonly cwd?: string
   readonly homeDir?: string
@@ -112,11 +104,6 @@ export interface TuiBridgeOptions {
 interface StalledAgentInfo {
   readonly reason: string
   readonly spawnCount: number
-}
-
-function formatClockTime(isoTimestamp: string): string {
-  const match = /T(\d{2}:\d{2}:\d{2})/.exec(isoTimestamp)
-  return match?.[1] ?? isoTimestamp.slice(0, 8)
 }
 
 export class TuiOrchestratorBridge {
@@ -194,6 +181,13 @@ export class TuiOrchestratorBridge {
       ...(options.writeOutput !== undefined ? { writeOutput: options.writeOutput } : {}),
       ...(options.logDirectory !== undefined ? { logDirectory: options.logDirectory } : {}),
       actions: {
+        onInspectDiff: createRunDiffPeekHandler({
+          store: options.store,
+          getRunId: () => this.runId,
+          ...(options.workspaceManager !== undefined
+            ? { workspaceManager: options.workspaceManager }
+            : {}),
+        }),
         onSendMessage: async ({ targetAgentId, message, rawInput }) => {
           if (this.postCompletionActive) {
             this.dispatchPostCompletionAction({ kind: 'follow-up', message: rawInput })
@@ -1041,7 +1035,9 @@ export class TuiOrchestratorBridge {
       urgency,
       completion: this.completion,
       leadWaitingReason: this.leadWaitingReason,
+      workspaceMode: run.workspaceMode,
       settings,
+      canInspectDiff: run.workspaceMode !== 'shared',
       ...(this.canReturnToLauncher ? { canReturnToLauncher: true } : {}),
     }
   }

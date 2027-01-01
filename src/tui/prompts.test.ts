@@ -697,6 +697,98 @@ describe('Docked prompts and Bottom Action Rail', () => {
     expect(navRail.handleMouse(makePromptMouse(typeCol + 1, 0))?.handled).toBe(true)
     expect(clicked).toEqual(['focus-composer'])
   })
+
+  it('renders clickable Diff chip on BottomActionRailComponent across nav, composer, follow-up, and read-only modes when canInspectDiff is enabled', () => {
+    const theme = createExposureTheme({ color: 'truecolor' })
+    const clicked: string[] = []
+
+    const navState = makeState({ canInspectDiff: true })
+    const navRail = new BottomActionRailComponent(
+      navState,
+      navState.agents[0],
+      theme,
+      (action) => clicked.push(action),
+      'nav',
+    )
+    const navPlain = stripTerminalSequences(navRail.render(120)[0] ?? '')
+    expect(navPlain).toContain('d Diff')
+    expect(navRail.handleMouse(makePromptMouse(navPlain.indexOf('d Diff') + 1, 0))?.handled).toBe(
+      true,
+    )
+
+    const composerRail = new BottomActionRailComponent(
+      navState,
+      navState.agents[0],
+      theme,
+      (action) => clicked.push(action),
+      'composer',
+    )
+    const composerPlain = stripTerminalSequences(composerRail.render(120)[0] ?? '')
+    expect(composerPlain).toContain('Diff')
+    expect(
+      composerRail.handleMouse(makePromptMouse(composerPlain.indexOf('Diff') + 1, 0))?.handled,
+    ).toBe(true)
+
+    const roRail = new BottomActionRailComponent(
+      makeState({ readOnly: true, canInspectDiff: true }),
+      navState.agents[0],
+      theme,
+      (action) => clicked.push(action),
+      'nav',
+    )
+    const roPlain = stripTerminalSequences(roRail.render(100)[0] ?? '')
+    expect(roPlain).toContain('d Diff')
+    expect(roRail.handleMouse(makePromptMouse(roPlain.indexOf('d Diff') + 1, 0))?.handled).toBe(
+      true,
+    )
+
+    // Shared workspace mode hides Diff chip on the bottom rail
+    const sharedRail = new BottomActionRailComponent(
+      makeState({
+        canInspectDiff: true,
+        settings: { workspaceMode: 'shared', sandbox: false, activePoolNames: ['agy'] },
+      }),
+      navState.agents[0],
+      theme,
+      (action) => clicked.push(action),
+      'nav',
+    )
+    expect(stripTerminalSequences(sharedRail.render(120)[0] ?? '')).not.toContain('Diff')
+
+    expect(clicked).toEqual(['diff', 'diff', 'diff'])
+  })
+
+  it('includes clickable d Diff chip in narrow 60-col active-run Nav bottom rail when width permits', () => {
+    for (const color of ['truecolor', 'none'] as const) {
+      for (const canReturnToLauncher of [false, true]) {
+        const theme = createExposureTheme({ color })
+        const clicked: string[] = []
+        const state = makeState({
+          status: 'running',
+          canInspectDiff: true,
+          canReturnToLauncher,
+        })
+        const navRail = new BottomActionRailComponent(
+          state,
+          state.agents[0],
+          theme,
+          (action) => clicked.push(action),
+          'nav',
+        )
+        const line = navRail.render(60)[0] ?? ''
+        expect(visibleWidth(line)).toBeLessThanOrEqual(60)
+        const plain = stripTerminalSequences(line)
+        expect(plain).toContain('d Diff')
+        expect(plain).toContain('Type')
+        expect(plain).toContain('Prune')
+        expect(plain).toContain('Pause')
+        const diffCol = plain.indexOf('d Diff')
+        expect(navRail.getActionAtColumn(diffCol + 1)).toBe('diff')
+        expect(navRail.handleMouse(makePromptMouse(diffCol + 1, 0))?.handled).toBe(true)
+        expect(clicked).toEqual(['diff'])
+      }
+    }
+  })
 })
 
 function makePromptMouse(x: number, y = 0, type: 'click' | 'press' | 'drag' | 'release' = 'click') {

@@ -90,6 +90,7 @@ describe('exposure-layout key routers', () => {
         onSelectPane: (p) => log.push(`pane:${p}`),
         onPrune: () => log.push('prune'),
         onExpand: () => log.push('expand'),
+        onInspectDiff: () => log.push('diff'),
         onConfig: () => log.push('config'),
         onToggleStreamVerbose: () => log.push('verbose'),
         onReturnToLauncher: () => log.push('launcher'),
@@ -109,6 +110,7 @@ describe('exposure-layout key routers', () => {
     dispatch('i', true)
     dispatch('p')
     dispatch('x')
+    dispatch('d')
     dispatch('c')
     dispatch('v')
     dispatch('n')
@@ -127,6 +129,7 @@ describe('exposure-layout key routers', () => {
       'composer',
       'prune',
       'expand',
+      'diff',
       'config',
       'verbose',
       'launcher',

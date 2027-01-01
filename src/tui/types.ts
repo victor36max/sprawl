@@ -1,5 +1,6 @@
 import type { ConfigScope, ThemeMode } from '@/config/index'
 import type { AgentSpecialization } from '@/store/types'
+import type { DiffPeekData, DiffPeekRequest, DiffPeekWorkspaceMode } from './diff-overlay'
 import type { LiveGuardrailUpdate, LiveSettingsState } from './settings-overlay'
 
 export type { AgentSpecialization }
@@ -205,9 +206,11 @@ export interface ExposureState {
   readonly urgency?: UrgencyBannerView | null
   readonly completion?: CompletionSummaryView | null
   readonly leadWaitingReason?: LeadWaitingReason | null
+  readonly workspaceMode?: DiffPeekWorkspaceMode
   readonly settings?: LiveSettingsState
   readonly readOnly?: boolean
   readonly canReturnToLauncher?: boolean
+  readonly canInspectDiff?: boolean
 }
 
 export type FocusMode = 'composer' | 'nav'
@@ -244,6 +247,7 @@ export interface ExposureActions {
       readonly theme?: ThemeMode
     },
   ) => string | void | Promise<string | void>
+  readonly onInspectDiff?: (request: DiffPeekRequest) => DiffPeekData | Promise<DiffPeekData>
   readonly onPauseOrQuit?: (reason: 'user_quit' | 'sigint') => void | Promise<void>
   readonly onReturnToLauncher?: () => void | Promise<void>
 }
@@ -420,6 +424,44 @@ export function canReturnToLauncher(state: ExposureState): boolean {
     return false
   }
   return state.canReturnToLauncher === true
+}
+
+export function canShowDeliverableDiffChip(state: ExposureState): boolean {
+  const completion = state.completion
+  if (!completion) {
+    return false
+  }
+  if (
+    state.canInspectDiff === false ||
+    state.workspaceMode === 'shared' ||
+    state.settings?.workspaceMode === 'shared'
+  ) {
+    return false
+  }
+  if (completion.diffStats !== undefined) {
+    return completion.diffStats.filesChanged > 0
+  }
+  if (completion.artifacts !== undefined && completion.artifacts.length > 0) {
+    return true
+  }
+  return state.canInspectDiff === true && completion.winnerAgentId !== undefined
+}
+
+export function canShowBranchDiffChip(
+  state: ExposureState,
+  selectedAgent: AgentNodeView | undefined,
+): boolean {
+  if (
+    state.canInspectDiff === false ||
+    state.workspaceMode === 'shared' ||
+    state.settings?.workspaceMode === 'shared'
+  ) {
+    return false
+  }
+  if (canShowDeliverableDiffChip(state)) {
+    return true
+  }
+  return state.canInspectDiff === true && selectedAgent !== undefined
 }
 
 export function canPruneAgent(state: ExposureState, agent: AgentNodeView | undefined): boolean {

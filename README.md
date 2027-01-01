@@ -55,7 +55,24 @@ sprawl inspect <run-id> --channel findings --json
 - `sprawl status [run-id] [--json]` — List runs or inspect summary status for a specific run.
 - `sprawl inspect <run-id> [--agent <id>] [--channel <name>] [--json]` — Inspect agent lineage, messages, and proposals.
 - `sprawl doctor [--json]` — Run a non-destructive preflight check across runtime, installed Harnesses/Profiles, active Pool, Workspace readiness, and config files.
-- `sprawl ctl <subcommand>` / `sprawl-ctl <subcommand>` — CLI fallback mirroring `sprawl` MCP coordination tools (`post-message`, `read-messages`, `spawn-children`, `complete-branch`, `prune-branch`, `propose-solution`).
+- `sprawl ctl <subcommand>` / `sprawl-ctl <subcommand>` — CLI fallback mirroring `sprawl` MCP coordination tools (`post-message`, `read-messages`, `spawn-children`, `complete-branch`, `prune-branch`, `propose-solution`, `inspect-branch`, `cherry-pick-branch`).
+
+### Branch Inspection & Composition (`sprawl ctl`)
+
+During a run, `Lead` (`a0`) or any parent `Agent` can inspect descendant `Branch` changes across `worktree`, `sandbox`, and `shared` modes, cherry-pick selected files or patches into its own workspace, and close finished branches with structured outcomes:
+
+```bash
+# Inspect a child branch's diffstat and bounded unified patch / sandbox previews
+sprawl ctl inspect-branch --child a1 [--paths src/cache] [--stat-only] [--max-bytes 65536] [--json]
+
+# Cherry-pick selected changes from a descendant branch (supports --dry-run preflight)
+sprawl ctl cherry-pick-branch --source a1 [--paths src/cache] [--dry-run] [--overwrite] [--json]
+
+# Mark a branch complete and optionally publish a Branch Fold summary to #findings
+sprawl ctl complete-branch [--child a1] [--summary "Verified cache shield"] [--artifacts report.md] [--publish] [--json]
+```
+
+In the interactive TUI, press `d` in Nav mode (or click `[d] Diff` on `[5] Result` or the bottom rail) to open a read-only unified diff / sandbox file-change peek for the selected `Branch` or `Deliverable`.
 
 ## Development
 

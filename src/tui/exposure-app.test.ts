@@ -2914,6 +2914,180 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
       }
     }
   })
+
+  it('opens read-only Diff Peek overlay via d and [d] Diff clicks across Result and Agent Tree, supports keyboard/wheel scroll, click-outside/Esc/d/q dismiss, resize 60/90/140, and Dark/Light/NO_COLOR', async () => {
+    const requested: Array<{ agentId: string; isDeliverable?: boolean }> = []
+    const longPatch = [
+      'diff --git a/src/cache.ts b/src/cache.ts',
+      '--- a/src/cache.ts',
+      '+++ b/src/cache.ts',
+      '@@ -1,2 +1,45 @@',
+      '-export const old = 1',
+      ...Array.from(
+        { length: 45 },
+        (_, idx) => `+export const line${String(idx)} = ${String(idx)}`,
+      ),
+    ].join('\n')
+
+    const terminal = new VirtualTerminal({ columns: 120, rows: 28 })
+    const state = createRunningState({
+      status: 'completed',
+      canInspectDiff: true,
+      completion: {
+        outcome: 'completed',
+        winnerAgentId: 'a1.1',
+        winnerHarness: 'codex',
+        winnerProfile: 'codex-fast',
+        winnerSummary: 'Implemented cache coalescing.',
+        diffStats: {
+          filesChanged: 1,
+          insertions: 45,
+          deletions: 1,
+          files: ['src/cache.ts'],
+        },
+        resumeCommand: 'sprawl resume run-test',
+      },
+    })
+
+    const app = new ExposureRecordTui({
+      state,
+      terminal,
+      themeOptions: { color: 'truecolor', appearance: 'dark' },
+      writeOutput: () => {},
+      actions: {
+        onInspectDiff: (req) => {
+          requested.push(req)
+          return {
+            agentId: req.agentId,
+            agentLabel: `${req.agentId} (codex)`,
+            ...(req.isDeliverable === true ? { isDeliverable: true } : {}),
+            workspaceMode: 'worktree',
+            kind: 'patch',
+            summary: { filesChanged: 1, insertions: 45, deletions: 1 },
+            files: [{ path: 'src/cache.ts', status: 'modified', insertions: 45, deletions: 1 }],
+            patch: longPatch,
+          }
+        },
+      },
+    })
+    app.start()
+
+    // Lands on [5] Result in composer mode; switch to Nav mode via Tab and press d -> peeks Deliverable (a1.1)
+    terminal.sendInput('\t')
+    expect(app.getFocusMode()).toBe('nav')
+    terminal.sendInput('d')
+    app.tui.renderNow()
+    expect(app.isDiffOverlayOpen()).toBe(true)
+    expect(requested.at(-1)).toEqual({ agentId: 'a1.1', isDeliverable: true })
+
+    const screen = app.tui.getScreenLines().map(stripTerminalSequences).join('\n')
+    expect(screen).toContain('DIFF')
+    expect(screen).toContain('Deliverable')
+    expect(screen).toContain('src/cache.ts')
+    expect(screen).toContain('+export const line0 = 0')
+
+    // Scroll with j, PgDn, and SGR wheel inside overlay
+    const overlay = app.getDiffOverlayComponent()
+    expect(overlay).toBeDefined()
+    terminal.sendInput('j')
+    app.tui.renderNow()
+    expect(overlay?.getScrollOffset()).toBe(1)
+
+    // SGR wheel down (button 65) centered inside overlay
+    terminal.sendInput('\u001b[<65;60;14M')
+    app.tui.renderNow()
+    expect(overlay?.getScrollOffset()).toBeGreaterThan(1)
+
+    // Resize 120 -> 60 -> 90 -> 140 while overlay stays open
+    for (const width of [60, 90, 140]) {
+      terminal.resize(width, 26)
+      app.tui.renderNow()
+      const resized = app.tui.getScreenLines()
+      for (const line of resized) {
+        expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+      }
+    }
+
+    // Switch theme dark -> light while overlay is open
+    app.setThemePreference('light')
+    app.tui.renderNow()
+    expect(app.getThemeAppearance()).toBe('light')
+    expect(app.isDiffOverlayOpen()).toBe(true)
+
+    // Dismiss via clicking outside the overlay (top-left corner row 0, col 0)
+    sendSgrClick(terminal, 0, 0)
+    app.tui.renderNow()
+    expect(app.isDiffOverlayOpen()).toBe(false)
+
+    // Click subtle [d] Diff chip on [5] Result footer -> re-opens Deliverable diff
+    const baseLines = app.tui.getScreenLines()
+    clickNeedle(terminal, baseLines, '[d] Diff')
+    app.tui.renderNow()
+    expect(app.isDiffOverlayOpen()).toBe(true)
+    expect(requested.at(-1)).toEqual({ agentId: 'a1.1', isDeliverable: true })
+
+    // Dismiss via d toggle
+    terminal.sendInput('d')
+    app.tui.renderNow()
+    expect(app.isDiffOverlayOpen()).toBe(false)
+
+    // Move selection in Agent Tree (j) while on Result, then press d -> peeks selected Branch instead of Deliverable
+    app.selectAgent('a1')
+    terminal.sendInput('d')
+    app.tui.renderNow()
+    expect(app.isDiffOverlayOpen()).toBe(true)
+    expect(requested.at(-1)).toEqual({ agentId: 'a1' })
+
+    // Dismiss via q
+    terminal.sendInput('q')
+    app.tui.renderNow()
+    expect(app.isDiffOverlayOpen()).toBe(false)
+
+    // Async diff peek shows loading immediately, then hydrates; stale closed request is ignored
+    let resolveAsync: ((value: import('./diff-overlay').DiffPeekData) => void) | undefined
+    const asyncTerm = new VirtualTerminal({ columns: 90, rows: 24 })
+    const asyncApp = new ExposureRecordTui({
+      state: createRunningState({ readOnly: true, canInspectDiff: true }),
+      terminal: asyncTerm,
+      themeOptions: { color: 'none' },
+      writeOutput: () => {},
+      actions: {
+        onInspectDiff: () =>
+          new Promise((resolve) => {
+            resolveAsync = resolve
+          }),
+      },
+    })
+    asyncApp.start()
+    asyncTerm.sendInput('d')
+    asyncApp.tui.renderNow()
+    expect(asyncApp.isDiffOverlayOpen()).toBe(true)
+    expect(asyncApp.tui.getScreenLines().join('\n')).toContain('Inspecting read-only workspace')
+
+    resolveAsync?.({
+      agentId: 'a0',
+      agentLabel: 'a0 (claude)',
+      workspaceMode: 'sandbox',
+      kind: 'empty',
+      files: [],
+    })
+    await Promise.resolve()
+    asyncApp.tui.renderNow()
+    const resolvedLines = asyncApp.tui.getScreenLines()
+    const resolvedPlain = resolvedLines.map(stripTerminalSequences).join('\n')
+    expect(resolvedPlain).toContain('NO WORKSPACE CHANGES')
+    for (const line of resolvedLines) {
+      expect(hasColorOrStyleSgr(line)).toBe(false)
+    }
+
+    // Dismiss via Esc in read-only mode does NOT exit the app—only closes the diff overlay
+    asyncTerm.sendInput('\u001b')
+    asyncApp.tui.renderNow()
+    expect(asyncApp.isDiffOverlayOpen()).toBe(false)
+
+    app.stop(false)
+    asyncApp.stop(false)
+  })
 })
 
 function clickNeedle(term: VirtualTerminal, lines: readonly string[], needle: string): void {

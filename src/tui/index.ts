@@ -20,6 +20,18 @@ export {
   type ParsedComposerInput,
   resolveComposerDeliveryCue,
 } from './composer-dock'
+export {
+  buildFallbackDiffPeekData,
+  type DiffPeekData,
+  type DiffPeekFileEntry,
+  type DiffPeekKind,
+  type DiffPeekOverlayCallbacks,
+  DiffPeekOverlayComponent,
+  type DiffPeekRequest,
+  type DiffPeekSandboxPreview,
+  type DiffPeekSummary,
+  type DiffPeekWorkspaceMode,
+} from './diff-overlay'
 export { ExposureRecordTui, type ExposureRecordTuiOptions } from './exposure-app'
 export {
   AgentLiveActivityTracker,
@@ -184,6 +196,8 @@ export {
   canFollowUpRun,
   canPruneAgent,
   canReturnToLauncher,
+  canShowBranchDiffChip,
+  canShowDeliverableDiffChip,
   canSteerRun,
   type ChannelMessageView,
   type ChatEntryKind,
