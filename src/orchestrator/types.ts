@@ -248,6 +248,13 @@ export type OrchestratorEvent =
       readonly checkpointNumber: number
     })
   | (OrchestratorEventBase & {
+      readonly type: 'deliverable_failed'
+      readonly proposal: ProposalRecord
+      readonly agent: AgentRecord
+      readonly error: string
+      readonly errorCode?: string
+    })
+  | (OrchestratorEventBase & {
       readonly type: 'run_finished'
       readonly outcome: OrchestratorOutcome
       readonly run: RunRecord

@@ -551,38 +551,27 @@ export class ClaudeDriver implements CliDriver {
     })
     session.attach(managed)
 
-    const ensureRunningProcess = (): ReturnType<typeof spawnManagedProcess> => {
-      const current = session.activeManaged
-      if (current !== undefined && current.isRunning) {
-        return current
-      }
-      const nextArgs = buildClaudeArgs(
-        {
-          ...options,
-          ...(parserState.sessionId !== undefined
-            ? { resumeSessionId: parserState.sessionId }
-            : {}),
-        },
-        profile,
-        paths,
-      )
-      const nextManaged = spawnManagedProcess({
-        command,
-        args: nextArgs,
-        cwd: options.workspacePath,
-        env,
-        ...(options.stopGraceMs !== undefined ? { stopGraceMs: options.stopGraceMs } : {}),
-      })
-      session.attach(nextManaged)
-      return nextManaged
-    }
-
     const sendTurn = async (message: string): Promise<void> => {
       await session.waitForInterrupt()
-      if (session.isStoppedByCaller || session.isClosed) {
-        throw new Error('Cannot send turn: claude session is no longer running')
-      }
-      const targetManaged = ensureRunningProcess()
+      const targetManaged = session.ensureRunningProcess(() => {
+        const nextArgs = buildClaudeArgs(
+          {
+            ...options,
+            ...(parserState.sessionId !== undefined
+              ? { resumeSessionId: parserState.sessionId }
+              : {}),
+          },
+          profile,
+          paths,
+        )
+        return spawnManagedProcess({
+          command,
+          args: nextArgs,
+          cwd: options.workspacePath,
+          env,
+          ...(options.stopGraceMs !== undefined ? { stopGraceMs: options.stopGraceMs } : {}),
+        })
+      })
       await writeJsonLine(targetManaged.child.stdin, buildClaudeUserMessage(message))
     }
 

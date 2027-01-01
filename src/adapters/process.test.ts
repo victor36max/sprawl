@@ -4,6 +4,7 @@ import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { getErrorCode } from '@/adapters/driver'
 import {
+  createInterruptibleNdjsonSession,
   isProcessGroupAlive,
   probeCliAvailability,
   resolveExecutableOnPath,
@@ -430,5 +431,238 @@ describe('setupEphemeralDir & spawnManagedProcessWithCleanup', () => {
       ),
     ).rejects.toThrow()
     await expect(access(callerDir)).resolves.toBeUndefined()
+  })
+})
+
+describe('createInterruptibleNdjsonSession', () => {
+  it('never respawns or leaks a child when the active process crashes before exited settles', async () => {
+    const dir = await makeTempDir('sprawl-int-crash-')
+    const ephemeralDir = await makeTempDir('sprawl-int-ephemeral-')
+    let cleanupCount = 0
+    let resolveCleanup!: () => void
+    const cleanupCompleted = new Promise<void>((resolve) => {
+      resolveCleanup = resolve
+    })
+    const spawnedPids: number[] = []
+
+    const session = createInterruptibleNdjsonSession({
+      driverName: 'test-driver',
+      protocolLabel: 'test ndjson',
+      onRecord: (record, emit) => {
+        if (typeof record['text'] === 'string') {
+          emit({ type: 'text', text: record['text'] })
+        }
+      },
+      onCleanup: async () => {
+        cleanupCount += 1
+        await rm(ephemeralDir, { recursive: true, force: true })
+        resolveCleanup()
+      },
+    })
+
+    const crashing = spawnTrackedProcess({
+      command: process.execPath,
+      args: ['-e', 'process.stderr.write("boom\\n"); process.exit(2)'],
+      cwd: dir,
+      env: { PATH: process.env['PATH'] ?? '' },
+    })
+    session.attach(crashing)
+
+    await crashing.exited
+
+    let spawnNextCalls = 0
+    expect(() =>
+      session.ensureRunningProcess(() => {
+        spawnNextCalls += 1
+        const leaked = spawnTrackedProcess({
+          command: process.execPath,
+          args: ['-e', 'setInterval(() => {}, 1000)'],
+          cwd: dir,
+          env: { PATH: process.env['PATH'] ?? '' },
+        })
+        if (leaked.pid !== undefined) {
+          spawnedPids.push(leaked.pid)
+        }
+        return leaked
+      }),
+    ).toThrow(/no longer running/)
+
+    expect(spawnNextCalls).toBe(0)
+    expect(spawnedPids).toHaveLength(0)
+
+    const events = []
+    for await (const ev of session.queue) {
+      events.push(ev)
+    }
+    expect(session.isClosed).toBe(true)
+    expect(session.canRespawn).toBe(false)
+    expect(events.some((e) => e.type === 'error' && e.text?.includes('boom'))).toBe(true)
+    expect(events.some((e) => e.type === 'exit' && e.exitCode === 2)).toBe(true)
+    await cleanupCompleted
+    expect(cleanupCount).toBe(1)
+    await expect(access(ephemeralDir)).rejects.toThrow()
+
+    // Defensive guard: attaching a new process to an already closed session stops it immediately.
+    const stray = spawnTrackedProcess({
+      command: process.execPath,
+      args: ['-e', 'setInterval(() => {}, 1000)'],
+      cwd: dir,
+      env: { PATH: process.env['PATH'] ?? '' },
+    })
+    session.attach(stray)
+    await stray.exited
+    expect(stray.isRunning).toBe(false)
+  })
+
+  it('supports idempotent double-interrupt, grandchild process-group teardown, and clean respawn', async () => {
+    const dir = await makeTempDir('sprawl-int-lifecycle-')
+    const ephemeralDir = await makeTempDir('sprawl-int-ephemeral-keep-')
+    const markerFile = path.join(ephemeralDir, 'config.json')
+    await writeFile(markerFile, '{"ok":true}', 'utf8')
+
+    const script = await createExecutable(
+      dir,
+      'stubborn-ndjson.mjs',
+      `#!${process.execPath}
+import { spawn } from 'node:child_process'
+process.on('SIGTERM', () => {})
+const grandchild = spawn(
+  process.execPath,
+  ['-e', 'process.on("SIGTERM", () => {}); setInterval(() => {}, 1000)'],
+  { stdio: 'ignore' },
+)
+process.stdout.write(JSON.stringify({ grandchildPid: grandchild.pid }) + '\\n')
+process.stdin.setEncoding('utf8')
+process.stdin.on('data', (chunk) => {
+  for (const line of chunk.split('\\n').filter(Boolean)) {
+    const parsed = JSON.parse(line)
+    process.stdout.write(JSON.stringify({ reply: parsed.msg }) + '\\n')
+  }
+})
+setInterval(() => {}, 1000)
+`,
+    )
+
+    let interruptedCallbacks = 0
+    let cleanupCount = 0
+    const grandchildPids: number[] = []
+    const session = createInterruptibleNdjsonSession({
+      driverName: 'test-driver',
+      protocolLabel: 'test ndjson',
+      onRecord: (record, emit) => {
+        if (typeof record['grandchildPid'] === 'number') {
+          grandchildPids.push(record['grandchildPid'])
+          emit({ type: 'text', text: `gc:${String(record['grandchildPid'])}` })
+        }
+        if (typeof record['reply'] === 'string') {
+          emit({ type: 'turn_complete', text: record['reply'] })
+        }
+      },
+      onTurnInterrupted: () => {
+        interruptedCallbacks += 1
+      },
+      onCleanup: async () => {
+        cleanupCount += 1
+        await rm(ephemeralDir, { recursive: true, force: true })
+      },
+    })
+
+    const spawnWorker = (): ManagedProcess =>
+      spawnTrackedProcess({
+        command: script,
+        args: [],
+        cwd: dir,
+        env: { PATH: process.env['PATH'] ?? '' },
+        stopGraceMs: 120,
+      })
+
+    const first = spawnWorker()
+    session.attach(first)
+
+    const iterator = session.queue[Symbol.asyncIterator]()
+    const firstEv = await iterator.next()
+    expect(firstEv.done).toBe(false)
+    const gcPid1 = grandchildPids[0]!
+    expect(isPidAlive(gcPid1)).toBe(true)
+
+    // Concurrent double-interrupt shares one teardown and kills stubborn grandchildren.
+    await Promise.all([session.interrupt(), session.interrupt()])
+    // Sequential interrupt while awaiting respawn is a no-op and preserves canRespawn.
+    await session.interrupt()
+
+    expect(interruptedCallbacks).toBe(1)
+    expect(session.isClosed).toBe(false)
+    expect(session.canRespawn).toBe(true)
+    expect(session.hasRunningProcess).toBe(false)
+    expect(isPidAlive(gcPid1)).toBe(false)
+    if (first.pid !== undefined) {
+      expect(isProcessGroupAlive(first.pid)).toBe(false)
+    }
+    // Ephemeral dir must remain intact across interrupt().
+    expect(cleanupCount).toBe(0)
+    await expect(access(markerFile)).resolves.toBeUndefined()
+
+    // Respawn succeeds after explicit interrupt() and handles a new turn.
+    const second = session.ensureRunningProcess(spawnWorker)
+    expect(second.pid).not.toBe(first.pid)
+    expect(session.canRespawn).toBe(false)
+    expect(session.hasRunningProcess).toBe(true)
+    second.child.stdin.write(`${JSON.stringify({ msg: 'after-respawn' })}\n`)
+
+    const nextEvents: string[] = []
+    while (nextEvents.length < 2) {
+      const next = await iterator.next()
+      if (next.done) break
+      nextEvents.push(
+        next.value.type === 'turn_complete' ? (next.value.text ?? '') : next.value.type,
+      )
+    }
+    expect(nextEvents).toContain('after-respawn')
+
+    // Final stop cleans up both process group and ephemeralDir.
+    await session.stop('SIGTERM')
+    expect(session.isClosed).toBe(true)
+    expect(cleanupCount).toBe(1)
+    expect(isPidAlive(grandchildPids[1]!)).toBe(false)
+    await expect(access(ephemeralDir)).rejects.toThrow()
+  })
+
+  it('handles concurrent interrupt() + stop() race cleanly without leaking processes or skipping cleanup', async () => {
+    const dir = await makeTempDir('sprawl-int-stop-race-')
+    const ephemeralDir = await makeTempDir('sprawl-int-stop-ephemeral-')
+    let cleanupCount = 0
+
+    const session = createInterruptibleNdjsonSession({
+      driverName: 'test-driver',
+      protocolLabel: 'test ndjson',
+      onRecord: () => {},
+      onCleanup: async () => {
+        cleanupCount += 1
+        await rm(ephemeralDir, { recursive: true, force: true })
+      },
+    })
+
+    const proc = spawnTrackedProcess({
+      command: process.execPath,
+      args: ['-e', 'process.on("SIGTERM", () => {}); setInterval(() => {}, 1000)'],
+      cwd: dir,
+      env: { PATH: process.env['PATH'] ?? '' },
+      stopGraceMs: 120,
+    })
+    session.attach(proc)
+
+    await Promise.all([session.interrupt(), session.stop('SIGTERM')])
+
+    expect(session.isStoppedByCaller).toBe(true)
+    expect(session.isClosed).toBe(true)
+    expect(session.canRespawn).toBe(false)
+    expect(proc.isRunning).toBe(false)
+    expect(cleanupCount).toBe(1)
+    await expect(access(ephemeralDir)).rejects.toThrow()
+    expect(() =>
+      session.ensureRunningProcess(() => {
+        throw new Error('must not spawn after stop')
+      }),
+    ).toThrow(/no longer running/)
   })
 })

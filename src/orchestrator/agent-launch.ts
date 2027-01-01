@@ -15,9 +15,11 @@ import type { ResolvedRunConfig } from '@/config/loader'
 import { buildWorkerInitialPrompt, buildWorkerSystemPrompt } from '@/orchestrator/prompts'
 import type { MessageRouter } from '@/orchestrator/router'
 import type { OrchestratorEvent } from '@/orchestrator/types'
+import type { SwarmWatchdog, WatchdogStallDecision } from '@/orchestrator/watchdog'
 import {
   DEFAULT_CHANNEL_NAMES,
   LEAD_COORDINATOR_AGENT_ID,
+  TERMINAL_AGENT_STATUSES,
   nowIso,
   type AgentRecord,
   type Clock,
@@ -480,4 +482,284 @@ export function enqueueAgentEventLog(params: {
       // Best-effort log persistence; never crash agent loop on log IO failure.
     })
   params.logWrites.set(params.agentId, next)
+}
+
+export function persistAgentFailure(params: {
+  readonly runId: string
+  readonly store: SprawlStore
+  readonly agentId: string
+  readonly detail: string
+  readonly clock?: Clock
+  readonly emit: (event: OrchestratorEvent) => void
+}): { readonly failed: AgentRecord; readonly sanitizedDetail: string } | null {
+  const fresh = params.store.getAgent(params.agentId)
+  if (fresh === null || TERMINAL_AGENT_STATUSES.has(fresh.status)) {
+    return null
+  }
+  const sanitizedDetail = summarizeErrorMessage(params.detail)
+  const previousStatus = fresh.status
+  const failed = params.store.transitionAgentStatus(fresh.id, 'failed')
+  params.store.appendEvent({
+    runId: params.runId,
+    agentId: fresh.id,
+    kind: 'agent_failed',
+    payload: { reason: sanitizedDetail, previousStatus },
+  })
+  params.emit({
+    type: 'agent_status_changed',
+    runId: params.runId,
+    timestamp: nowIso(params.clock),
+    agent: failed,
+    previousStatus,
+  })
+  return { failed, sanitizedDetail }
+}
+
+export function evaluateZeroTokenProviderOutcome(params: {
+  readonly agentId: string
+  readonly consecutiveZeroTokenErrors: Map<string, number>
+  readonly limit: number
+  readonly rawError: string | null
+  readonly sanitizedError: string | null
+}): { readonly shouldFastFail: boolean; readonly failDetail: string } {
+  const consecutive = (params.consecutiveZeroTokenErrors.get(params.agentId) ?? 0) + 1
+  params.consecutiveZeroTokenErrors.set(params.agentId, consecutive)
+  const fatal = params.rawError !== null && isFatalProviderError(params.rawError)
+  const shouldFastFail = fatal || consecutive >= params.limit
+  const failDetail = fatal
+    ? `Provider fatal error (0 tokens): ${params.sanitizedError ?? 'unknown error'}`
+    : `Consecutive zero-token provider errors (${String(consecutive)}): ${params.sanitizedError ?? 'unknown error'}`
+  return { shouldFastFail, failDetail }
+}
+
+export function formatNonZeroExitDetail(exitCode: number, lastError: string | null): string {
+  return lastError !== null
+    ? summarizeErrorMessage(`CLI exited with code ${String(exitCode)}: ${lastError}`)
+    : `CLI exited unexpectedly with code ${String(exitCode)}`
+}
+
+export function transitionAgentSleepingForIdle(params: {
+  readonly runId: string
+  readonly store: SprawlStore
+  readonly agent: AgentRecord
+  readonly releaseSlot: () => void
+  readonly clock?: Clock
+  readonly emit: (event: OrchestratorEvent) => void
+}): void {
+  let updated: AgentRecord | null = null
+  let previousStatus: AgentRecord['status'] | null = null
+  if (params.agent.status !== 'sleeping' && !TERMINAL_AGENT_STATUSES.has(params.agent.status)) {
+    previousStatus = params.agent.status
+    updated = params.store.transitionAgentStatus(params.agent.id, 'sleeping', {
+      force: previousStatus === 'queued',
+    })
+  }
+  params.releaseSlot()
+  if (updated !== null && previousStatus !== null) {
+    params.emit({
+      type: 'agent_status_changed',
+      runId: params.runId,
+      timestamp: nowIso(params.clock),
+      agent: updated,
+      previousStatus,
+    })
+  }
+}
+
+export function finalizeTurnStallState(params: {
+  readonly runId: string
+  readonly store: SprawlStore
+  readonly router: MessageRouter
+  readonly agentId: string
+  readonly isExpanding: boolean
+  readonly stallAction: string
+  readonly releaseSlot: () => void
+  readonly onAgentSlept: (agent: AgentRecord) => void
+  readonly clock?: Clock
+  readonly emit: (event: OrchestratorEvent) => void
+}): 'continue_turn' | 'continue_loop' | 'return_loop' {
+  const afterStall = params.store.getAgent(params.agentId)
+  if (
+    afterStall !== null &&
+    !TERMINAL_AGENT_STATUSES.has(afterStall.status) &&
+    afterStall.status !== 'sleeping' &&
+    !params.isExpanding &&
+    params.stallAction !== 'wake_parent'
+  ) {
+    return 'continue_turn'
+  }
+  let latest = afterStall
+  let previousStatus: AgentRecord['status'] | null = null
+  if (latest !== null && latest.status === 'running') {
+    previousStatus = latest.status
+    latest = params.store.transitionAgentStatus(params.agentId, 'sleeping')
+  }
+  params.router.markTurnEnded(params.agentId)
+  params.releaseSlot()
+  if (latest !== null && previousStatus !== null) {
+    params.emit({
+      type: 'agent_status_changed',
+      runId: params.runId,
+      timestamp: nowIso(params.clock),
+      agent: latest,
+      previousStatus,
+    })
+  }
+  if (latest?.status === 'sleeping') {
+    params.onAgentSlept(latest)
+  }
+  return latest === null || TERMINAL_AGENT_STATUSES.has(latest.status)
+    ? 'return_loop'
+    : 'continue_loop'
+}
+
+export function transitionPostTurnToSleep(params: {
+  readonly runId: string
+  readonly store: SprawlStore
+  readonly router: MessageRouter
+  readonly agentId: string
+  readonly releaseSlot: () => void
+  readonly onScheduleWake: (agentId: string, reason: string, priority: number) => void
+  readonly onWakeIfAllChildrenTerminal?: (agent: AgentRecord) => boolean
+  readonly onAgentSlept: (agent: AgentRecord) => void
+  readonly clock?: Clock
+  readonly emit: (event: OrchestratorEvent) => void
+}): boolean {
+  const currentAgent = params.store.getAgent(params.agentId)
+  if (currentAgent === null || TERMINAL_AGENT_STATUSES.has(currentAgent.status)) {
+    params.releaseSlot()
+    return false
+  }
+  const previousStatus = currentAgent.status
+  const sleptAgent =
+    previousStatus === 'sleeping'
+      ? currentAgent
+      : params.store.transitionAgentStatus(params.agentId, 'sleeping')
+  params.releaseSlot()
+  if (previousStatus !== 'sleeping') {
+    params.emit({
+      type: 'agent_status_changed',
+      runId: params.runId,
+      timestamp: nowIso(params.clock),
+      agent: sleptAgent,
+      previousStatus,
+    })
+  }
+  if (params.router.hasPendingWork(params.agentId)) {
+    params.onScheduleWake(params.agentId, 'unread_after_yield', 8)
+  } else {
+    params.onWakeIfAllChildrenTerminal?.(sleptAgent)
+  }
+  params.onAgentSlept(sleptAgent)
+  return true
+}
+
+export async function finalizeCleanSessionExit(params: {
+  readonly runId: string
+  readonly store: SprawlStore
+  readonly router: MessageRouter
+  readonly watchdog: SwarmWatchdog
+  readonly currentAgent: AgentRecord
+  readonly pendingStarts: ReadonlySet<string>
+  readonly detachSession: () => void
+  readonly releaseSlot: () => void
+  readonly onScheduleWake: (agentId: string, reason: string, priority: number) => void
+  readonly onWakeIfAllChildrenTerminal?: (agent: AgentRecord) => boolean
+  readonly onStallDetected: (decision: WatchdogStallDecision) => Promise<void>
+  readonly onAgentSlept: (agent: AgentRecord) => void
+  readonly clock?: Clock
+  readonly emit: (event: OrchestratorEvent) => void
+}): Promise<void> {
+  const { agentId } = { agentId: params.currentAgent.id }
+  const previousStatus = params.currentAgent.status
+  const sleepingAgent =
+    previousStatus === 'running'
+      ? params.store.transitionAgentStatus(agentId, 'sleeping')
+      : params.currentAgent
+  params.detachSession()
+  params.router.markTurnEnded(agentId)
+  params.releaseSlot()
+  if (previousStatus === 'running') {
+    params.emit({
+      type: 'agent_status_changed',
+      runId: params.runId,
+      timestamp: nowIso(params.clock),
+      agent: sleepingAgent,
+      previousStatus,
+    })
+  }
+  if (params.pendingStarts.has(agentId)) {
+    return
+  }
+  if (params.router.hasPendingWork(agentId)) {
+    params.onScheduleWake(agentId, 'unread_after_clean_exit', 8)
+    return
+  }
+  if (params.onWakeIfAllChildrenTerminal?.(sleepingAgent) === true) {
+    return
+  }
+  const cleanExitStall = params.watchdog.evaluateCleanExit(agentId)
+  if (cleanExitStall !== null) {
+    await params.onStallDetected(cleanExitStall)
+    return
+  }
+  params.onAgentSlept(sleepingAgent)
+}
+
+export class CompletedSessionTimerRegistry<
+  TEntry extends { readonly exited: boolean; readonly stopRequested: boolean },
+> {
+  private readonly timers = new Map<
+    string,
+    { readonly entry: TEntry; readonly timer: ReturnType<typeof setTimeout> }
+  >()
+
+  schedule(params: {
+    readonly agentId: string
+    readonly entry: TEntry
+    readonly graceMs: number
+    readonly isCurrent: () => boolean
+    readonly isTerminal: () => boolean
+    readonly onExpire: () => void
+  }): void {
+    const existing = this.timers.get(params.agentId)
+    if (existing !== undefined && existing.entry === params.entry) {
+      return
+    }
+    if (existing !== undefined) {
+      clearTimeout(existing.timer)
+    }
+    const timer = setTimeout(() => {
+      const currentTimer = this.timers.get(params.agentId)
+      if (currentTimer?.entry !== params.entry) {
+        return
+      }
+      this.timers.delete(params.agentId)
+      if (!params.isCurrent() || params.entry.exited || params.entry.stopRequested) {
+        return
+      }
+      if (!params.isTerminal()) {
+        return
+      }
+      params.onExpire()
+    }, params.graceMs)
+    timer.unref()
+    this.timers.set(params.agentId, { entry: params.entry, timer })
+  }
+
+  clear(agentId: string, entry?: TEntry): void {
+    const existing = this.timers.get(agentId)
+    if (existing === undefined || (entry !== undefined && existing.entry !== entry)) {
+      return
+    }
+    clearTimeout(existing.timer)
+    this.timers.delete(agentId)
+  }
+
+  clearAll(): void {
+    for (const existing of this.timers.values()) {
+      clearTimeout(existing.timer)
+    }
+    this.timers.clear()
+  }
 }

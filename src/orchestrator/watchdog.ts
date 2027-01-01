@@ -760,7 +760,7 @@ export class SwarmWatchdog {
         continue
       }
       if (
-        this.awaitingHumanAgents.has(agent.id) ||
+        (this.awaitingHumanAgents.has(agent.id) && agent.status === 'sleeping') ||
         (this.continuousMode &&
           isLeadCoordinatorAgent(agent) &&
           agent.status === 'sleeping' &&

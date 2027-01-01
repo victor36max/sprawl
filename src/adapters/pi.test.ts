@@ -753,6 +753,7 @@ const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n')
 
 let buf = ''
 let streaming = false
+const queuedSteers = []
 process.stdin.setEncoding('utf8')
 process.stdin.on('data', (chunk) => {
   buf += chunk
@@ -797,12 +798,22 @@ process.stdin.on('data', (chunk) => {
         send({ type: 'agent_settled', aborted: false })
       }
     } else if (cmd.type === 'steer') {
+      queuedSteers.push(cmd.message)
       send({
         id: cmd.id,
         type: 'response',
         command: 'steer',
         success: true,
         data: { disposition: 'queued' },
+      })
+    } else if (cmd.type === 'clear_queue') {
+      const drained = queuedSteers.splice(0)
+      send({
+        id: cmd.id,
+        type: 'response',
+        command: 'clear_queue',
+        success: true,
+        data: { steering: drained, followUp: [] },
       })
     } else if (cmd.type === 'abort') {
       streaming = false
@@ -817,6 +828,16 @@ process.stdin.on('data', (chunk) => {
         command: 'abort',
         success: true,
       })
+      // Mirror Pi 1.10.0 semantics: if queued steers were NOT cleared before abort, execute them!
+      if (queuedSteers.length > 0) {
+        const leakedSteer = queuedSteers.shift()
+        send({ type: 'agent_start' })
+        send({
+          type: 'message_end',
+          message: { role: 'assistant', content: [{ type: 'text', text: 'leaked-steer:' + leakedSteer }], stopReason: 'stop' },
+        })
+        send({ type: 'agent_settled', aborted: false })
+      }
     }
   }
 })
@@ -844,7 +865,7 @@ process.stdin.on('end', () => process.exit(0))
     // Live mid-turn steer succeeds while streaming.
     expect(await handle.steer?.('focus on edge cases')).toBe(true)
 
-    // Native RPC abort interrupts the in-flight turn WITHOUT killing the RPC process.
+    // Native RPC clear_queue + abort interrupts the in-flight turn WITHOUT executing the queued steer or killing the process.
     await handle.interrupt?.()
     expect(handle.pid).toBe(initialPid)
     expect(handle.sessionId).toBe('pi-live-1')
@@ -852,11 +873,12 @@ process.stdin.on('end', () => process.exit(0))
     // When idle after abort, steer() returns false so callers fall back to sendTurn / wake.
     expect(await handle.steer?.('idle steer')).toBe(false)
 
-    // Next sendTurn runs seamlessly on the SAME persistent RPC process with no spurious abort error.
+    // Next sendTurn runs seamlessly on the SAME persistent RPC process with no spurious abort error or leaked steer.
     await handle.sendTurn('turn-after-abort')
     const resumedBatch = await collectUntil(iterator, (event) => event.type === 'turn_complete')
     expect(resumedBatch.some((e) => e.type === 'error')).toBe(false)
     expect(resumedBatch.some((e) => e.type === 'exit')).toBe(false)
+    expect(resumedBatch.some((e) => e.text?.includes('leaked-steer:'))).toBe(false)
     expect(resumedBatch.find((e) => e.type === 'turn_complete')?.text).toBe(
       'resumed:turn-after-abort',
     )
@@ -867,8 +889,100 @@ process.stdin.on('end', () => process.exit(0))
     expect(Array.isArray(recorded)).toBe(true)
     if (Array.isArray(recorded)) {
       const types = recorded.filter(isRecord).map((cmd) => cmd['type'])
-      expect(types).toContain('steer')
-      expect(types).toContain('abort')
+      const steerIdx = types.indexOf('steer')
+      const clearQueueIdx = types.indexOf('clear_queue')
+      const abortIdx = types.indexOf('abort')
+      expect(steerIdx).toBeGreaterThan(-1)
+      expect(clearQueueIdx).toBeGreaterThan(steerIdx)
+      expect(abortIdx).toBeGreaterThan(clearQueueIdx)
     }
+  })
+
+  it('seeds handle.sessionId immediately from paths.sessionId before get_state responds and tolerates unsupported clear_queue', async () => {
+    const dir = await makeTempDir('sprawl-pi-seed-sid-')
+    const ws = path.join(dir, 'ws')
+    await mkdir(ws, { recursive: true })
+
+    const fakePi = await createFakeScript(
+      dir,
+      'fake-pi-delayed-state.mjs',
+      `#!${process.execPath}
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n')
+let pendingGetStateId = null
+let buf = ''
+process.stdin.setEncoding('utf8')
+process.stdin.on('data', (chunk) => {
+  buf += chunk
+  let idx
+  while ((idx = buf.indexOf('\\n')) !== -1) {
+    const line = buf.slice(0, idx).replace(/\\r$/, '')
+    buf = buf.slice(idx + 1)
+    if (!line) continue
+    const cmd = JSON.parse(line)
+    if (cmd.type === 'get_state') {
+      // Delay get_state response until after interrupt() is called.
+      pendingGetStateId = cmd.id
+    } else if (cmd.type === 'clear_queue') {
+      // Simulate older Pi CLI returning unsupported clear_queue error.
+      send({
+        id: cmd.id,
+        type: 'response',
+        command: 'clear_queue',
+        success: false,
+        error: 'Unknown command: clear_queue',
+      })
+    } else if (cmd.type === 'abort') {
+      send({ id: cmd.id, type: 'response', command: 'abort', success: true })
+      if (pendingGetStateId) {
+        send({
+          id: pendingGetStateId,
+          type: 'response',
+          command: 'get_state',
+          success: true,
+          data: { sessionId: 'agent-1', isStreaming: false },
+        })
+        pendingGetStateId = null
+      }
+    } else if (cmd.type === 'prompt') {
+      send({ id: cmd.id, type: 'response', command: 'prompt', success: true, data: { disposition: 'started' } })
+      send({ type: 'agent_start' })
+      send({
+        type: 'message_end',
+        message: { role: 'assistant', content: [{ type: 'text', text: 'ok:' + cmd.message }], stopReason: 'stop' },
+      })
+      send({ type: 'agent_settled', aborted: false })
+    }
+  }
+})
+process.stdin.on('end', () => process.exit(0))
+`,
+    )
+
+    const driver = createPiDriver({ command: fakePi })
+    const handle = trackHandle(
+      await driver.start(createBaseOptions(ws, { agentId: 'agent-1', initialPrompt: '' }), {
+        name: 'pi-seed',
+        harness: 'pi',
+      }),
+    )
+
+    // sessionId must already be seeded immediately before get_state returns!
+    expect(handle.sessionId).toBe('agent-1')
+
+    // Interrupting before get_state responds preserves sessionId and does NOT emit spurious clear_queue error.
+    await handle.interrupt?.()
+    expect(handle.sessionId).toBe('agent-1')
+
+    await handle.sendTurn('hello after early interrupt')
+    const iterator = handle.events()[Symbol.asyncIterator]()
+    const batch = await collectUntil(iterator, (event) => event.type === 'turn_complete')
+    expect(batch.some((e) => e.type === 'error')).toBe(false)
+    // Confirm get_state still emits the initial session event even when sid matches seeded paths.sessionId.
+    expect(batch.some((e) => e.type === 'session' && e.sessionId === 'agent-1')).toBe(true)
+    expect(batch.find((e) => e.type === 'turn_complete')?.text).toBe(
+      'ok:hello after early interrupt',
+    )
+
+    await handle.stop()
   })
 })

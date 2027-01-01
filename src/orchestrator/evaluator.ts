@@ -1,3 +1,4 @@
+import { formatErrorMessage } from '@/adapters/driver'
 import { collectChannelMessagesByName } from '@/orchestrator/finalizer'
 import {
   formatChildDeliverableForLeadPrompt,
@@ -104,8 +105,18 @@ export class ProposalEvaluator {
     this.evaluatedProposalIds.add(proposal.id)
 
     const evalPromise = this.evaluateProposal(proposal)
-      .catch(() => {
-        // Proposal evaluation errors are surfaced via store/events or cancellation.
+      .catch((error: unknown) => {
+        if (this.callbacks.isRunActive()) {
+          this.store.appendEvent({
+            runId: this.runId,
+            agentId: proposal.agentId,
+            kind: 'proposal_evaluation_failed',
+            payload: {
+              proposalId: proposal.id,
+              error: formatErrorMessage(error),
+            },
+          })
+        }
       })
       .finally(() => {
         this.activeEvaluations.delete(evalPromise)
@@ -128,9 +139,22 @@ export class ProposalEvaluator {
       return
     }
 
-    if (!this.continuousMode) {
-      this.postProposalSubmittedNotice(run, proposer, proposal)
+    const resolvedStopReason =
+      stopReason ?? `Lead orchestrator ${proposal.agentId} finalized solution (${proposal.id})`
+
+    if (this.continuousMode) {
+      // In continuous mode, defer mutating proposal decision / runs.winner_proposal_id and
+      // emitting proposal_evaluated until promotion succeeds so promotion failures never leave
+      // stale winner metadata or silently disappear.
+      await this.callbacks.onImmediateWinner({
+        proposalId: proposal.id,
+        outcome: 'accepted',
+        stopReason: resolvedStopReason,
+      })
+      return
     }
+
+    this.postProposalSubmittedNotice(run, proposer, proposal)
 
     let acceptedProposal: ProposalRecord = proposal
     this.store.transaction(() => {
@@ -149,9 +173,7 @@ export class ProposalEvaluator {
     await this.callbacks.onImmediateWinner({
       proposalId: acceptedProposal.id,
       outcome: 'accepted',
-      stopReason:
-        stopReason ??
-        `Lead orchestrator ${acceptedProposal.agentId} finalized solution (${acceptedProposal.id})`,
+      stopReason: resolvedStopReason,
     })
   }
 

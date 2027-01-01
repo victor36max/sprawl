@@ -25,10 +25,11 @@ import { ProposalEvaluator } from '@/orchestrator/evaluator'
 import { ProfileHealthTracker } from '@/orchestrator/profile-health'
 import { applyBranchCompletedEffects } from '@/orchestrator/recovery'
 import { MessageRouter, wakeParentIfAllChildrenTerminal } from '@/orchestrator/router'
-import { ConcurrencySemaphore } from '@/orchestrator/semaphore'
+import { ConcurrencySemaphore, SemaphoreCancelledError } from '@/orchestrator/semaphore'
 import type { CapKind, OrchestratorEvent, SwarmOrchestratorOptions } from '@/orchestrator/types'
 import { SwarmWatchdog, type WatchdogStallDecision } from '@/orchestrator/watchdog'
 import {
+  LEAD_COORDINATOR_AGENT_ID,
   nowIso,
   type AgentRecord,
   type Clock,
@@ -605,4 +606,58 @@ export async function runOrchestratorQuiescencePass(params: {
   }
 
   await params.evaluateQuiescence(runId)
+}
+
+export async function runQueuedAgentSlot(params: {
+  readonly agentId: string
+  readonly trackingSet: Set<string>
+  readonly priority: number
+  readonly resumed: boolean
+  readonly isWake: boolean
+  readonly semaphore: ConcurrencySemaphore
+  readonly signal: AbortSignal
+  readonly store: SprawlStore
+  readonly runner: AgentRunner
+  readonly expandingAgentIds: ReadonlySet<string>
+  readonly isRunActive: () => boolean
+  readonly onBeforeLeadStart: () => void
+  readonly requestQuiescenceCheck: () => void
+}): Promise<void> {
+  const { agentId, trackingSet, priority, resumed, isWake, semaphore } = params
+  try {
+    await semaphore.acquire(agentId, { priority, signal: params.signal })
+  } catch (error) {
+    if (error instanceof SemaphoreCancelledError) {
+      return
+    }
+    throw error
+  } finally {
+    trackingSet.delete(agentId)
+  }
+
+  if (!params.isRunActive() || params.expandingAgentIds.has(agentId)) {
+    semaphore.release(agentId)
+    return
+  }
+
+  const fresh = params.store.getAgent(agentId)
+  if (fresh === null || fresh.status !== 'queued') {
+    semaphore.release(agentId)
+    return
+  }
+
+  if (agentId === LEAD_COORDINATOR_AGENT_ID) {
+    params.onBeforeLeadStart()
+  }
+
+  let startedTurn = false
+  try {
+    startedTurn = await params.runner.startOrWakeAgent(agentId, { resumed, isWake })
+  } catch (error) {
+    semaphore.release(agentId)
+    throw error
+  }
+  if (!startedTurn) {
+    params.requestQuiescenceCheck()
+  }
 }

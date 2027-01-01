@@ -113,6 +113,7 @@ function createControlledDriver(params: {
   readonly kind: HarnessProfile['harness']
   readonly supportLiveSteer?: boolean
   readonly supportInterrupt?: boolean
+  readonly onBeforeSendTurn?: (session: ControlledSession, message: string) => Promise<void> | void
   readonly onTurn?: (session: ControlledSession, message: string, turnIndex: number) => void
 }): {
   readonly driver: CliDriver
@@ -175,6 +176,7 @@ function createControlledDriver(params: {
           if (controlled.stopped) {
             throw new Error(`Controlled session for ${options.agentId} is stopped`)
           }
+          await params.onBeforeSendTurn?.(controlled, message)
           dispatchTurn(message)
         },
         ...(params.supportLiveSteer === true
@@ -1014,6 +1016,424 @@ describe('orchestrator continuous conversation lifecycle integration', () => {
     } finally {
       await orchestrator.pause('edge test done')
       await runPromise
+    }
+  })
+
+  it('preserves warm session when interruptAgent races with turn_complete and re-interrupts superseded wakeWarmSession sendTurn', async () => {
+    const rootDir = makeTempDir('sprawl-conv-interrupt-race-')
+    const detection = await detectWorkspace(rootDir)
+    const runId = 'run-conv-interrupt-race'
+    const wm = createWorkspaceManager({ runId, detection })
+    const store = SprawlStore.open(':memory:')
+    openStores.push(store)
+
+    const sendTurnGate: { release: (() => void) | null } = { release: null }
+    let blockNextSendTurn = false
+    let blockedSendEntered = false
+
+    const controlled = createControlledDriver({
+      kind: 'shell',
+      supportLiveSteer: false,
+      supportInterrupt: true,
+      onBeforeSendTurn: async () => {
+        if (blockNextSendTurn) {
+          blockNextSendTurn = false
+          blockedSendEntered = true
+          await new Promise<void>((resolve) => {
+            sendTurnGate.release = resolve
+          })
+        }
+      },
+    })
+
+    const orchestrator = createSwarmOrchestrator({
+      store,
+      workspaceManager: wm,
+      drivers: new Map<HarnessProfile['harness'], CliDriver>([['shell', controlled.driver]]),
+      config: makeConfig({ maxDepth: 1, maxAgents: 2 }),
+      prompt: 'Race resilience test',
+      runId,
+      continuous: true,
+    })
+
+    const runPromise = orchestrator.start()
+
+    try {
+      await waitForCondition(() => controlled.latestSession('a0') !== undefined, 5_000, 'a0 start')
+      const a0Session = controlled.latestSession('a0')!
+
+      // Race 1: interruptLead() racing right as turn_complete is being processed must NOT tear down the warm session.
+      a0Session.finishTurn('in-flight reply interrupted mid-reconcile')
+      await orchestrator.interruptLead('race with turn_complete')
+      expect(a0Session.stopCount).toBe(0)
+      expect(a0Session.stopped).toBe(false)
+      expect(orchestrator.getSnapshot().activeSlots).toBe(0)
+
+      // Race 2: interruptLead() racing while wakeWarmSession() is awaiting handle.sendTurn().
+      blockNextSendTurn = true
+      await orchestrator.sendHumanMessage('stale wake message')
+      await waitForCondition(() => blockedSendEntered, 5_000, 'blocked sendTurn entered')
+
+      const interruptsBefore = a0Session.interruptCount
+      await orchestrator.interruptLead('race with wakeWarmSession sendTurn')
+      expect(a0Session.interruptCount).toBe(interruptsBefore + 1)
+      expect(orchestrator.getSnapshot().activeSlots).toBe(0)
+
+      // Now let the superseded sendTurn resolve: runner must re-interrupt the stale prompt and preserve the warm session.
+      sendTurnGate.release?.()
+      await waitForCondition(
+        () => a0Session.interruptCount >= interruptsBefore + 2,
+        5_000,
+        'superseded sendTurn re-interrupted',
+      )
+      expect(a0Session.stopCount).toBe(0)
+      expect(a0Session.stopped).toBe(false)
+      expect(orchestrator.getSnapshot().activeSlots).toBe(0)
+      expect(store.getAgent('a0')?.status).toBe('sleeping')
+
+      // Subsequent human message wakes cleanly on the SAME surviving warm session.
+      await orchestrator.sendHumanMessage('clean post-race prompt')
+      await waitForCondition(
+        () => a0Session.prompts.some((p) => p.includes('clean post-race prompt')),
+        5_000,
+        'clean post-race prompt delivered on warm session',
+      )
+      expect(controlled.sessionsByAgent.get('a0')).toHaveLength(1)
+    } finally {
+      sendTurnGate.release?.()
+      await orchestrator.pause('race test done')
+      await runPromise
+    }
+  })
+
+  it('preserves leadWaitingHumanReason across watchdog ticks and clears waiting_human on child-triggered wakes', async () => {
+    const rootDir = makeTempDir('sprawl-conv-wait-reason-')
+    const detection = await detectWorkspace(rootDir)
+    const runId = 'run-conv-wait-reason'
+    const wm = createWorkspaceManager({ runId, detection })
+    const store = SprawlStore.open(':memory:')
+    openStores.push(store)
+
+    let fakeNow = 1_000_000
+    const shellControlled = createControlledDriver({ kind: 'shell', supportInterrupt: true })
+    const piControlled = createControlledDriver({ kind: 'pi', supportInterrupt: true })
+    const events: OrchestratorEvent[] = []
+
+    const orchestrator = createSwarmOrchestrator({
+      store,
+      workspaceManager: wm,
+      drivers: new Map<HarnessProfile['harness'], CliDriver>([
+        ['shell', shellControlled.driver],
+        ['pi', piControlled.driver],
+      ]),
+      config: makeConfig({ maxDepth: 2, maxAgents: 4, maxConcurrent: 3 }),
+      prompt: 'Preserve waiting reason test',
+      runId,
+      continuous: true,
+      nowMs: () => fakeNow,
+      watchdog: { intervalMs: 20, defaultIdleMs: 5_000, defaultTurnBudget: 10 },
+      onEvent: (event) => events.push(event),
+    })
+
+    const runPromise = orchestrator.start()
+
+    try {
+      await waitForCondition(
+        () => shellControlled.latestSession('a0') !== undefined,
+        5_000,
+        'a0 started',
+      )
+      const mcpUrl = orchestrator.getMcpBaseUrl()!
+
+      // Interrupt a0 with no children: leadWaitingHumanReason becomes 'interrupted'.
+      await orchestrator.interruptLead('user hit esc')
+      const interruptedEventsBefore = events.filter((e) => e.type === 'lead_waiting_human')
+      expect(interruptedEventsBefore).toHaveLength(1)
+      expect(interruptedEventsBefore[0]).toMatchObject({ reason: 'interrupted' })
+
+      // Wait across multiple watchdog/quiescence ticks: reason must NOT be overwritten with 'conversational_reply'.
+      await new Promise((resolve) => setTimeout(resolve, 90))
+      const waitingEventsAfterTicks = events.filter((e) => e.type === 'lead_waiting_human')
+      expect(waitingEventsAfterTicks).toHaveLength(1)
+
+      // Redirecting now must still observe wasLeadRecentlyInterrupted() === true!
+      await orchestrator.sendHumanMessage('Redirect after idle ticks')
+      const a0Session = shellControlled.latestSession('a0')!
+      await waitForCondition(
+        () => a0Session.prompts.some((p) => p.includes('Redirect after idle ticks')),
+        5_000,
+        'a0 redirect delivered',
+      )
+      expect(a0Session.prompts[a0Session.prompts.length - 1]).toContain(
+        'Your previous turn was interrupted by the user',
+      )
+
+      // Spawn a child, interrupt a0 (leaving a0 waiting_human while child runs), then let child complete to wake a0.
+      await callMcpTool(mcpUrl, 'a0', runId, 'spawn_children', {
+        children: [{ hypothesis: 'Worker track', angle: 'analysis', profile: 'worker-pi' }],
+      })
+      await waitForCondition(
+        () => piControlled.latestSession('a1') !== undefined,
+        5_000,
+        'child a1 started',
+      )
+      await orchestrator.interruptLead('pause lead while child finishes')
+      expect(orchestrator.isLeadWaitingHuman()).toBe(true)
+
+      // Child finishes and wakes a0 via all_children_completed: waiting_human MUST clear immediately!
+      await callMcpTool(mcpUrl, 'a1', runId, 'complete_branch', {
+        summary: 'Child analysis complete',
+      })
+      piControlled.latestSession('a1')!.finishTurn('done')
+
+      await waitForCondition(
+        () => store.getAgent('a0')?.status === 'running',
+        5_000,
+        'a0 woken by child completion',
+      )
+      expect(orchestrator.isLeadWaitingHuman()).toBe(false)
+
+      // Now advance fake clock well past defaultIdleMs while a0 is silently running: watchdog MUST detect mid-turn hang!
+      fakeNow += 60_000
+      await waitForCondition(
+        () =>
+          events.some(
+            (e) =>
+              e.type === 'watchdog_stall_detected' &&
+              e.agentId === 'a0' &&
+              e.reason === 'time_budget_exceeded',
+          ),
+        5_000,
+        'watchdog detects mid-turn hang on child-woken a0',
+      )
+    } finally {
+      await orchestrator.pause('wait reason test done')
+      await runPromise
+    }
+  })
+
+  it('reclaims all maxConcurrent slots on stopAllActive() so a0 can immediately pivot and spawn fresh children', async () => {
+    const rootDir = makeTempDir('sprawl-conv-slot-reclaim-')
+    const detection = await detectWorkspace(rootDir)
+    const runId = 'run-conv-slot-reclaim'
+    const wm = createWorkspaceManager({ runId, detection })
+    const store = SprawlStore.open(':memory:')
+    openStores.push(store)
+
+    const shellControlled = createControlledDriver({ kind: 'shell', supportInterrupt: true })
+    const piControlled = createControlledDriver({ kind: 'pi', supportInterrupt: true })
+
+    const orchestrator = createSwarmOrchestrator({
+      store,
+      workspaceManager: wm,
+      drivers: new Map<HarnessProfile['harness'], CliDriver>([
+        ['shell', shellControlled.driver],
+        ['pi', piControlled.driver],
+      ]),
+      config: makeConfig({ maxDepth: 2, maxAgents: 6, maxConcurrent: 2 }),
+      prompt: 'Slot reclamation test',
+      runId,
+      continuous: true,
+    })
+
+    const runPromise = orchestrator.start()
+
+    try {
+      await waitForCondition(
+        () => shellControlled.latestSession('a0') !== undefined,
+        5_000,
+        'a0 started',
+      )
+      const mcpUrl = orchestrator.getMcpBaseUrl()!
+
+      // Spawn 2 children under tight maxConcurrent: 2 (a0 + a1 occupy both slots; a2 waits queued).
+      await callMcpTool(mcpUrl, 'a0', runId, 'spawn_children', {
+        children: [
+          { hypothesis: 'Slot 1 worker', angle: 'a', profile: 'worker-pi' },
+          { hypothesis: 'Queued worker', angle: 'b', profile: 'worker-pi' },
+        ],
+      })
+      await waitForCondition(
+        () => piControlled.latestSession('a1') !== undefined,
+        5_000,
+        'a1 running',
+      )
+      expect(orchestrator.getSnapshot().activeSlots).toBe(2)
+
+      // stopAllActive must reclaim ALL slots cleanly.
+      const stopped = await orchestrator.stopAllActive('hard reset')
+      expect(stopped.stoppedChildIds.toSorted()).toEqual(['a1', 'a2'])
+      expect(orchestrator.getSnapshot().activeSlots).toBe(0)
+      expect(orchestrator.getSnapshot().queuedCount).toBe(0)
+
+      // Fresh pivot wakes a0 and can immediately acquire slots for a new child.
+      await orchestrator.sendHumanMessage('Pivot to fresh track')
+      const a0Session = shellControlled.latestSession('a0')!
+      await waitForCondition(
+        () => a0Session.prompts.some((p) => p.includes('Pivot to fresh track')),
+        5_000,
+        'a0 pivot wake',
+      )
+      await callMcpTool(mcpUrl, 'a0', runId, 'spawn_children', {
+        children: [{ hypothesis: 'Fresh worker', angle: 'fresh', profile: 'worker-pi' }],
+      })
+      await waitForCondition(
+        () => piControlled.latestSession('a3') !== undefined,
+        5_000,
+        'fresh child a3 started with reclaimed slot',
+      )
+      expect(orchestrator.getSnapshot().activeSlots).toBe(2)
+    } finally {
+      await orchestrator.pause('slot reclaim test done')
+      await runPromise
+    }
+  })
+
+  it('surfaces continuous promotion errors without clobbering winner_proposal_id and supports repeated patch checkpoints', async () => {
+    // Part A: Non-repo continuous promotion failure (ARTIFACT_NOT_FOUND) preserves prior winner and alerts user + a0.
+    const nonRepoDir = makeTempDir('sprawl-conv-promo-err-')
+    const nonRepoDetection = await detectWorkspace(nonRepoDir)
+    const errRunId = 'run-conv-promo-err'
+    const errWm = createWorkspaceManager({ runId: errRunId, detection: nonRepoDetection })
+    const errStore = SprawlStore.open(':memory:')
+    openStores.push(errStore)
+    const errControlled = createControlledDriver({ kind: 'shell', supportInterrupt: true })
+    const errEvents: OrchestratorEvent[] = []
+
+    const errOrchestrator = createSwarmOrchestrator({
+      store: errStore,
+      workspaceManager: errWm,
+      drivers: new Map<HarnessProfile['harness'], CliDriver>([['shell', errControlled.driver]]),
+      config: makeConfig({ maxDepth: 1, maxAgents: 2 }),
+      prompt: 'Export deliverables',
+      runId: errRunId,
+      continuous: true,
+      outputDir: join(nonRepoDir, 'out'),
+      onEvent: (event) => errEvents.push(event),
+    })
+
+    const errRunPromise = errOrchestrator.start()
+    try {
+      await waitForCondition(
+        () => errControlled.latestSession('a0') !== undefined,
+        5_000,
+        'a0 started (non-repo)',
+      )
+      const a0Session = errControlled.latestSession('a0')!
+      const mcpUrl = errOrchestrator.getMcpBaseUrl()!
+      const a0Ws = errStore.getAgent('a0')!.workspacePath
+
+      // Checkpoint 1 succeeds with a real artifact.
+      writeFileSync(join(a0Ws, 'deliverable.txt'), 'valid v1\n', 'utf8')
+      await callMcpTool(mcpUrl, 'a0', errRunId, 'propose_solution', {
+        summary: 'Deliverable v1',
+        artifacts: ['deliverable.txt'],
+      })
+      a0Session.finishTurn('Proposed v1')
+      await waitForCondition(
+        () => errEvents.some((e) => e.type === 'deliverable_ready' && e.checkpointNumber === 1),
+        5_000,
+        'checkpoint 1 ready',
+      )
+      const winner1Id = errStore.getRun(errRunId)?.winnerProposalId
+      expect(winner1Id).toBeTruthy()
+
+      // Checkpoint 2 references a missing artifact -> must fail visibly WITHOUT overwriting winner_proposal_id!
+      await errOrchestrator.sendHumanMessage('Update deliverable')
+      await waitForCondition(() => a0Session.prompts.length >= 2, 5_000, 'a0 turn 2')
+      await callMcpTool(mcpUrl, 'a0', errRunId, 'propose_solution', {
+        summary: 'Broken v2',
+        artifacts: ['does-not-exist.txt'],
+      })
+      a0Session.finishTurn('Proposed v2')
+
+      await waitForCondition(
+        () => errEvents.some((e) => e.type === 'deliverable_failed'),
+        5_000,
+        'deliverable_failed event emitted',
+      )
+
+      const failedEvent = errEvents.find((e) => e.type === 'deliverable_failed')
+      expect(failedEvent?.type).toBe('deliverable_failed')
+      if (failedEvent?.type === 'deliverable_failed') {
+        expect(failedEvent.errorCode).toBe('ARTIFACT_NOT_FOUND')
+      }
+      // Prior winner_proposal_id must remain untouched!
+      expect(errStore.getRun(errRunId)?.winnerProposalId).toBe(winner1Id)
+
+      // #root shows system failure notice AND a0 is woken with the promotion failure prompt.
+      const rootChannel = errStore.getChannelByName(errRunId, DEFAULT_CHANNEL_NAMES.rootScoped)!
+      const rootMsgs = errStore.listChannelMessages(errRunId, rootChannel.id)
+      expect(rootMsgs.some((m) => m.metadata?.['kind'] === 'deliverable_failed')).toBe(true)
+      await waitForCondition(
+        () => a0Session.prompts.some((p) => p.includes('Deliverable Promotion Failed')),
+        5_000,
+        'a0 notified of promotion failure',
+      )
+    } finally {
+      await errOrchestrator.pause('promo err test done')
+      await errRunPromise
+    }
+
+    // Part B: Repo continuous mode with promotionStrategy: 'patch' cleanly updates across repeated checkpoints.
+    const repoDir = makeGitRepo('sprawl-conv-patch-cp-')
+    const repoDetection = await detectWorkspace(repoDir)
+    const patchRunId = 'run-conv-patch-cp'
+    const patchWm = createWorkspaceManager({ runId: patchRunId, detection: repoDetection })
+    const patchStore = SprawlStore.open(':memory:')
+    openStores.push(patchStore)
+    const patchControlled = createControlledDriver({ kind: 'shell', supportInterrupt: true })
+    const patchEvents: OrchestratorEvent[] = []
+
+    const patchOrchestrator = createSwarmOrchestrator({
+      store: patchStore,
+      workspaceManager: patchWm,
+      drivers: new Map<HarnessProfile['harness'], CliDriver>([['shell', patchControlled.driver]]),
+      config: makeConfig({ maxDepth: 1, maxAgents: 2 }),
+      prompt: 'Iterate with patch promotion',
+      runId: patchRunId,
+      continuous: true,
+      promotionStrategy: 'patch',
+      onEvent: (event) => patchEvents.push(event),
+    })
+
+    const patchRunPromise = patchOrchestrator.start()
+    try {
+      await waitForCondition(
+        () => patchControlled.latestSession('a0') !== undefined,
+        5_000,
+        'a0 started (patch repo)',
+      )
+      const a0Session = patchControlled.latestSession('a0')!
+      const mcpUrl = patchOrchestrator.getMcpBaseUrl()!
+      const a0Ws = patchStore.getAgent('a0')!.workspacePath
+
+      writeFileSync(join(a0Ws, 'README.md'), '# Test Repo\n\nPatch v1\n', 'utf8')
+      await callMcpTool(mcpUrl, 'a0', patchRunId, 'propose_solution', { summary: 'Patch v1' })
+      a0Session.finishTurn('Delivered patch v1')
+      await waitForCondition(
+        () => patchEvents.some((e) => e.type === 'deliverable_ready' && e.checkpointNumber === 1),
+        5_000,
+        'patch checkpoint 1 ready',
+      )
+      expect(readFileSync(join(repoDir, 'README.md'), 'utf8')).toContain('Patch v1')
+
+      // Checkpoint 2 edits the same file and promotes cleanly with patch strategy.
+      await patchOrchestrator.sendHumanMessage('Refine patch to v2')
+      await waitForCondition(() => a0Session.prompts.length >= 2, 5_000, 'a0 turn 2 (patch)')
+      writeFileSync(join(a0Ws, 'README.md'), '# Test Repo\n\nPatch v2\n', 'utf8')
+      await callMcpTool(mcpUrl, 'a0', patchRunId, 'propose_solution', { summary: 'Patch v2' })
+      a0Session.finishTurn('Delivered patch v2')
+      await waitForCondition(
+        () => patchEvents.some((e) => e.type === 'deliverable_ready' && e.checkpointNumber === 2),
+        5_000,
+        'patch checkpoint 2 ready',
+      )
+      expect(readFileSync(join(repoDir, 'README.md'), 'utf8')).toContain('Patch v2')
+      expect(patchEvents.some((e) => e.type === 'deliverable_failed')).toBe(false)
+    } finally {
+      await patchOrchestrator.pause('patch checkpoint test done')
+      await patchRunPromise
     }
   })
 })

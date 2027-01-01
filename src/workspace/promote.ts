@@ -1,4 +1,14 @@
-import { copyFile, lstat, mkdir, readdir, realpath, stat, writeFile } from 'node:fs/promises'
+import {
+  copyFile,
+  lstat,
+  mkdir,
+  readdir,
+  readFile,
+  realpath,
+  rm,
+  stat,
+  writeFile,
+} from 'node:fs/promises'
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import {
   captureWorktreeSnapshot,
@@ -414,12 +424,20 @@ export async function promoteRepoResult(options: RepoPromoteOptions): Promise<Re
   })
 
   const patchPath = join(dirs.resultDir, WINNER_PATCH_FILENAME)
-  await writeFile(patchPath, patchContent, 'utf8')
+  let previousPatchContent: string | null = null
+  if (
+    options.strategy === 'patch' &&
+    options.overwriteExisting === true &&
+    (await pathExists(patchPath))
+  ) {
+    previousPatchContent = await readFile(patchPath, 'utf8')
+  }
 
   let patchApplied = false
   let promotionTarget: string
 
   if (options.strategy === 'branch' && resolvedBranchName !== null) {
+    await writeFile(patchPath, patchContent, 'utf8')
     const branchArgs = options.forceBranch
       ? ['branch', '-f', resolvedBranchName, winningCommit]
       : ['branch', resolvedBranchName, winningCommit]
@@ -430,31 +448,106 @@ export async function promoteRepoResult(options: RepoPromoteOptions): Promise<Re
     })
     promotionTarget = `branch \`${resolvedBranchName}\` (${winningCommit.slice(0, 12)})`
   } else if (options.strategy === 'patch') {
-    if (patchContent.length > 0) {
-      const checkResult = await runGit(['apply', '--check', patchPath], {
-        cwd: options.detection.rootPath,
-        timeoutMs,
-        allowFailure: true,
-        ...signalOpt,
-      })
-      if (checkResult.exitCode !== 0) {
-        throw new WorkspaceError(
-          'PATCH_CONFLICT',
-          `Cannot cleanly apply winning squash patch to ${options.detection.rootPath}: ${checkResult.stderr.trim()}`,
-          { patchPath, stderr: checkResult.stderr.trim() },
-        )
+    const stagedPatchPath = join(dirs.resultDir, `${WINNER_PATCH_FILENAME}.next`)
+    try {
+      await writeFile(stagedPatchPath, patchContent, 'utf8')
+      if (patchContent.length === 0) {
+        if (previousPatchContent !== null && previousPatchContent.length > 0) {
+          const reverseCheck = await runGit(['apply', '--reverse', '--check', patchPath], {
+            cwd: options.detection.rootPath,
+            timeoutMs,
+            allowFailure: true,
+            ...signalOpt,
+          })
+          if (reverseCheck.exitCode === 0) {
+            await runGit(['apply', '--reverse', patchPath], {
+              cwd: options.detection.rootPath,
+              timeoutMs,
+              ...signalOpt,
+            })
+          }
+        }
+        await writeFile(patchPath, patchContent, 'utf8')
+      } else {
+        const directCheck = await runGit(['apply', '--check', stagedPatchPath], {
+          cwd: options.detection.rootPath,
+          timeoutMs,
+          allowFailure: true,
+          ...signalOpt,
+        })
+        if (directCheck.exitCode === 0) {
+          await runGit(['apply', stagedPatchPath], {
+            cwd: options.detection.rootPath,
+            timeoutMs,
+            ...signalOpt,
+          })
+          await writeFile(patchPath, patchContent, 'utf8')
+          patchApplied = true
+        } else if (previousPatchContent !== null && previousPatchContent.length > 0) {
+          const reverseCheck = await runGit(['apply', '--reverse', '--check', patchPath], {
+            cwd: options.detection.rootPath,
+            timeoutMs,
+            allowFailure: true,
+            ...signalOpt,
+          })
+          if (reverseCheck.exitCode === 0 && previousPatchContent === patchContent) {
+            patchApplied = true
+          } else if (reverseCheck.exitCode === 0) {
+            await runGit(['apply', '--reverse', patchPath], {
+              cwd: options.detection.rootPath,
+              timeoutMs,
+              ...signalOpt,
+            })
+            const retryCheck = await runGit(['apply', '--check', stagedPatchPath], {
+              cwd: options.detection.rootPath,
+              timeoutMs,
+              allowFailure: true,
+              ...signalOpt,
+            })
+            if (retryCheck.exitCode === 0) {
+              await runGit(['apply', stagedPatchPath], {
+                cwd: options.detection.rootPath,
+                timeoutMs,
+                ...signalOpt,
+              })
+              await writeFile(patchPath, patchContent, 'utf8')
+              patchApplied = true
+            } else {
+              await runGit(['apply', patchPath], {
+                cwd: options.detection.rootPath,
+                timeoutMs,
+                allowFailure: true,
+                ...signalOpt,
+              })
+              throw new WorkspaceError(
+                'PATCH_CONFLICT',
+                `Cannot cleanly apply winning squash patch to ${options.detection.rootPath}: ${retryCheck.stderr.trim()}`,
+                { patchPath, stderr: retryCheck.stderr.trim() },
+              )
+            }
+          } else {
+            throw new WorkspaceError(
+              'PATCH_CONFLICT',
+              `Cannot cleanly apply winning squash patch to ${options.detection.rootPath}: ${directCheck.stderr.trim()}`,
+              { patchPath, stderr: directCheck.stderr.trim() },
+            )
+          }
+        } else {
+          throw new WorkspaceError(
+            'PATCH_CONFLICT',
+            `Cannot cleanly apply winning squash patch to ${options.detection.rootPath}: ${directCheck.stderr.trim()}`,
+            { patchPath, stderr: directCheck.stderr.trim() },
+          )
+        }
       }
-      await runGit(['apply', patchPath], {
-        cwd: options.detection.rootPath,
-        timeoutMs,
-        ...signalOpt,
-      })
-      patchApplied = true
+    } finally {
+      await rm(stagedPatchPath, { force: true }).catch(() => {})
     }
     promotionTarget = patchApplied
       ? `squash patch applied to working tree (\`${patchPath}\`)`
       : `no file diff to apply (\`${patchPath}\`)`
   } else {
+    await writeFile(patchPath, patchContent, 'utf8')
     promotionTarget = `result directory only (\`${patchPath}\`)`
   }
 

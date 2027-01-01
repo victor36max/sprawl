@@ -578,57 +578,21 @@ export interface InterruptibleNdjsonSession {
   readonly isStoppedByCaller: boolean
   readonly isClosed: boolean
   readonly hasRunningProcess: boolean
+  readonly canRespawn: boolean
   attach(managed: ManagedProcess): void
+  ensureRunningProcess(spawnNext: () => ManagedProcess): ManagedProcess
   waitForInterrupt(): Promise<void>
   emit(event: AgentTurnEvent): void
   interrupt(): Promise<void>
   stop(signal?: NodeJS.Signals): Promise<void>
 }
 
-/**
- * Persistent NDJSON event session supporting clean mid-turn `interrupt()` (stopping the
- * active child process without closing the event queue or cleaning up ephemeral config)
- * followed by seamless respawn on the next `sendTurn()`.
- */
-export function createInterruptibleNdjsonSession(
-  options: InterruptibleNdjsonSessionOptions,
-): InterruptibleNdjsonSession {
-  const { driverName, protocolLabel, onRecord, onTurnInterrupted, onCleanup } = options
-  const queue = new AsyncEventQueue<AgentTurnEvent>()
-  const interruptedProcesses = new WeakSet<ManagedProcess>()
-
-  let activeManaged: ManagedProcess | undefined
-  let activeExitHandled: Promise<void> = Promise.resolve()
-  let interruptInFlight: Promise<void> | undefined
-  let stoppedByCaller = false
-  let closed = false
-  let cleanupDone = false
-
-  const emit = (event: AgentTurnEvent): void => {
-    queue.push(event)
-  }
-
-  const runCleanup = async (): Promise<void> => {
-    if (cleanupDone || onCleanup === undefined) {
-      return
-    }
-    cleanupDone = true
-    await onCleanup().catch(() => {})
-  }
-
-  const closeSession = async (exitCode?: number): Promise<void> => {
-    if (!closed) {
-      closed = true
-      emit({
-        type: 'exit',
-        ...(exitCode !== undefined ? { exitCode } : {}),
-      })
-      queue.close()
-    }
-    await runCleanup()
-  }
-
-  const processLine = (line: string): void => {
+function createNdjsonLineProcessor(
+  protocolLabel: string,
+  onRecord: (record: Record<string, unknown>, emit: (event: AgentTurnEvent) => void) => void,
+  emit: (event: AgentTurnEvent) => void,
+): (line: string) => void {
+  return (line: string): void => {
     let parsed: unknown
     try {
       parsed = JSON.parse(line)
@@ -650,9 +614,99 @@ export function createInterruptibleNdjsonSession(
     }
     onRecord(parsed, emit)
   }
+}
+
+function emitProcessExitError(params: {
+  readonly driverName: string
+  readonly info: ProcessExitInfo
+  readonly stderrChunks: readonly string[]
+  readonly stoppedByCaller: boolean
+  readonly emit: (event: AgentTurnEvent) => void
+}): void {
+  const { driverName, info, stderrChunks, stoppedByCaller, emit } = params
+  if (info.spawnError !== undefined) {
+    emit({
+      type: 'error',
+      text: `Failed to spawn ${driverName} process: ${info.spawnError.message}`,
+      raw: info.spawnError,
+    })
+    return
+  }
+  if (!stoppedByCaller && (info.exitCode !== 0 || info.signal !== null)) {
+    const stderrText = stderrChunks.join('').trim()
+    const detail =
+      stderrText.length > 0
+        ? stderrText
+        : info.signal !== null
+          ? `${driverName} process terminated by signal ${info.signal}`
+          : `${driverName} process exited with code ${String(info.exitCode)}`
+    emit({
+      type: 'error',
+      text: detail,
+      ...(info.exitCode !== null ? { exitCode: info.exitCode } : {}),
+    })
+  }
+}
+
+/**
+ * Persistent NDJSON event session supporting clean mid-turn `interrupt()` (stopping the
+ * active child process without closing the event queue or cleaning up ephemeral config)
+ * followed by seamless respawn on the next `sendTurn()`.
+ */
+export function createInterruptibleNdjsonSession(
+  options: InterruptibleNdjsonSessionOptions,
+): InterruptibleNdjsonSession {
+  const { driverName, protocolLabel, onRecord, onTurnInterrupted, onCleanup } = options
+  const queue = new AsyncEventQueue<AgentTurnEvent>()
+  const interruptedProcesses = new WeakSet<ManagedProcess>()
+
+  let activeManaged: ManagedProcess | undefined
+  let activeExitHandled: Promise<void> = Promise.resolve()
+  let interruptInFlight: Promise<void> | undefined
+  let awaitingRespawn = false
+  let stoppedByCaller = false
+  let closed = false
+  let cleanupDone = false
+
+  const emit = (event: AgentTurnEvent): void => {
+    queue.push(event)
+  }
+
+  const runCleanup = async (): Promise<void> => {
+    if (cleanupDone || onCleanup === undefined) {
+      return
+    }
+    cleanupDone = true
+    await onCleanup().catch(() => {})
+  }
+
+  const closeSession = async (exitCode?: number): Promise<void> => {
+    awaitingRespawn = false
+    const stray = activeManaged
+    if (stray !== undefined) {
+      activeManaged = undefined
+      await stray.stop('SIGTERM').catch(() => {})
+    }
+    if (!closed) {
+      closed = true
+      emit({
+        type: 'exit',
+        ...(exitCode !== undefined ? { exitCode } : {}),
+      })
+      queue.close()
+    }
+    await runCleanup()
+  }
+
+  const processLine = createNdjsonLineProcessor(protocolLabel, onRecord, emit)
 
   const attach = (managed: ManagedProcess): void => {
+    if (stoppedByCaller || closed) {
+      void managed.stop('SIGTERM').catch(() => {})
+      return
+    }
     activeManaged = managed
+    awaitingRespawn = false
     const splitter = new NdjsonLineSplitter()
     const stderrChunks: string[] = []
 
@@ -679,38 +733,53 @@ export function createInterruptibleNdjsonSession(
         await managed.stop('SIGTERM')
       }
 
-      if (activeManaged === managed) {
+      const wasActive = activeManaged === managed
+      if (wasActive) {
         activeManaged = undefined
       }
 
       if (interruptedProcesses.has(managed) && !stoppedByCaller) {
+        if (wasActive && !closed) {
+          awaitingRespawn = true
+        }
         onTurnInterrupted?.()
         return
       }
 
-      if (info.spawnError !== undefined) {
-        emit({
-          type: 'error',
-          text: `Failed to spawn ${driverName} process: ${info.spawnError.message}`,
-          raw: info.spawnError,
-        })
-      } else if (!stoppedByCaller && (info.exitCode !== 0 || info.signal !== null)) {
-        const stderrText = stderrChunks.join('').trim()
-        const detail =
-          stderrText.length > 0
-            ? stderrText
-            : info.signal !== null
-              ? `${driverName} process terminated by signal ${info.signal}`
-              : `${driverName} process exited with code ${String(info.exitCode)}`
-        emit({
-          type: 'error',
-          text: detail,
-          ...(info.exitCode !== null ? { exitCode: info.exitCode } : {}),
-        })
+      if (!wasActive && !stoppedByCaller) {
+        // Never allow a superseded process's exit callback to tear down or clean up a newer process.
+        return
       }
+
+      awaitingRespawn = false
+      emitProcessExitError({
+        driverName,
+        info,
+        stderrChunks,
+        stoppedByCaller,
+        emit,
+      })
 
       await closeSession(info.exitCode ?? undefined)
     })
+  }
+
+  const ensureRunningProcess = (spawnNext: () => ManagedProcess): ManagedProcess => {
+    if (stoppedByCaller || closed) {
+      throw new Error(`Cannot send turn: ${driverName} session is no longer running`)
+    }
+    if (activeManaged !== undefined) {
+      if (activeManaged.isRunning) {
+        return activeManaged
+      }
+      throw new Error(`Cannot send turn: ${driverName} session is no longer running`)
+    }
+    if (!awaitingRespawn) {
+      throw new Error(`Cannot send turn: ${driverName} session is no longer running`)
+    }
+    const nextManaged = spawnNext()
+    attach(nextManaged)
+    return nextManaged
   }
 
   const interrupt = (): Promise<void> => {
@@ -750,7 +819,11 @@ export function createInterruptibleNdjsonSession(
     get hasRunningProcess(): boolean {
       return activeManaged !== undefined && activeManaged.isRunning
     },
+    get canRespawn(): boolean {
+      return !stoppedByCaller && !closed && awaitingRespawn && activeManaged === undefined
+    },
     attach,
+    ensureRunningProcess,
     async waitForInterrupt(): Promise<void> {
       if (interruptInFlight !== undefined) {
         await interruptInFlight
@@ -760,6 +833,7 @@ export function createInterruptibleNdjsonSession(
     interrupt,
     async stop(signal?: NodeJS.Signals): Promise<void> {
       stoppedByCaller = true
+      awaitingRespawn = false
       if (interruptInFlight !== undefined) {
         await interruptInFlight
       }
@@ -796,28 +870,7 @@ export function attachNdjsonProcessSession(
     await onCleanup().catch(() => {})
   }
 
-  const processLine = (line: string): void => {
-    let parsed: unknown
-    try {
-      parsed = JSON.parse(line)
-    } catch (error) {
-      emit({
-        type: 'error',
-        text: `Failed to parse ${protocolLabel} output: ${formatErrorMessage(error)}`,
-        raw: line,
-      })
-      return
-    }
-    if (!isRecord(parsed)) {
-      emit({
-        type: 'error',
-        text: `Unexpected non-object JSON record from ${protocolLabel} output`,
-        raw: parsed,
-      })
-      return
-    }
-    onRecord(parsed, emit)
-  }
+  const processLine = createNdjsonLineProcessor(protocolLabel, onRecord, emit)
 
   managed.child.stdin.on('error', () => {
     // Stdin write errors are surfaced through writeJsonLine or process exit.
@@ -842,26 +895,13 @@ export function attachNdjsonProcessSession(
       await managed.stop('SIGTERM')
     }
 
-    if (info.spawnError !== undefined) {
-      emit({
-        type: 'error',
-        text: `Failed to spawn ${driverName} process: ${info.spawnError.message}`,
-        raw: info.spawnError,
-      })
-    } else if (!stoppedByCaller && (info.exitCode !== 0 || info.signal !== null)) {
-      const stderrText = stderrChunks.join('').trim()
-      const detail =
-        stderrText.length > 0
-          ? stderrText
-          : info.signal !== null
-            ? `${driverName} process terminated by signal ${info.signal}`
-            : `${driverName} process exited with code ${String(info.exitCode)}`
-      emit({
-        type: 'error',
-        text: detail,
-        ...(info.exitCode !== null ? { exitCode: info.exitCode } : {}),
-      })
-    }
+    emitProcessExitError({
+      driverName,
+      info,
+      stderrChunks,
+      stoppedByCaller,
+      emit,
+    })
 
     emit({
       type: 'exit',
