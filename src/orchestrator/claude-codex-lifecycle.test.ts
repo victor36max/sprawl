@@ -7,10 +7,10 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs'
-import { chmod } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { createFakeNodeCli } from '../../tools/test-fake-cli'
 import {
   createClaudeDriver,
   createCodexDriver,
@@ -37,10 +37,7 @@ function makeTempDir(prefix: string): string {
 }
 
 async function createFakeCliScript(dir: string, name: string, source: string): Promise<string> {
-  const filePath = join(dir, name)
-  writeFileSync(filePath, source, 'utf8')
-  await chmod(filePath, 0o755)
-  return filePath
+  return createFakeNodeCli(dir, name, source)
 }
 
 interface CapturedInvocation {

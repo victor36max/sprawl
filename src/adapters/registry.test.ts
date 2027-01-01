@@ -1,7 +1,8 @@
-import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, rm } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { createFakeNodeCli } from '../../tools/test-fake-cli'
 import { buildAgyArgs } from '@/adapters/agy'
 import { buildClaudeArgs } from '@/adapters/claude'
 import { buildCodexArgs } from '@/adapters/codex'
@@ -32,14 +33,7 @@ async function makeTempDir(prefix: string): Promise<string> {
 }
 
 async function createFakeCli(dir: string, name: string, versionOutput: string): Promise<string> {
-  const filePath = path.join(dir, name)
-  await writeFile(
-    filePath,
-    `#!${process.execPath}\nconsole.log(${JSON.stringify(versionOutput)})\n`,
-    'utf8',
-  )
-  await chmod(filePath, 0o755)
-  return filePath
+  return createFakeNodeCli(dir, name, `console.log(${JSON.stringify(versionOutput)})\n`)
 }
 
 afterEach(async () => {

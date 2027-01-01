@@ -1,3 +1,4 @@
+import { pathToFileURL } from 'node:url'
 import {
   colorToRgb,
   getOsc8LinkAtColumn,
@@ -280,7 +281,9 @@ describe('ResultInspectorView & ResultFooterStripComponent', () => {
 
   it('renders SPRAWL_REPORT.md as an OSC-8 file:// hyperlink when color is enabled, keeps plain text under NO_COLOR, and handles ResultFooterStripComponent clicks across 60/90/140', () => {
     const state = makeCompletedState({ canReturnToLauncher: true })
-    const expectedUrl = 'file:///tmp/repo/.sprawl/runs/run-20261231-result/result/SPRAWL_REPORT.md'
+    const expectedUrl = pathToFileURL(
+      '/tmp/repo/.sprawl/runs/run-20261231-result/result/SPRAWL_REPORT.md',
+    ).href
 
     // Color enabled: OSC-8 file:// hyperlink on every wrapped chunk of reportPath
     const colorTheme = createExposureTheme({ color: 'truecolor' })

@@ -1,6 +1,5 @@
 import { execFileSync } from 'node:child_process'
 import {
-  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -10,7 +9,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { stripTerminalSequences } from '@earendil-works/pi-tui'
 import { afterEach, describe, expect, it } from 'vitest'
 import { z } from 'zod'
@@ -21,6 +20,7 @@ import type { ResolvedRunConfig } from '@/config/index'
 import type { OrchestratorEvent, SwarmOrchestrator } from '@/orchestrator/index'
 import { resolveRunDirectory, SprawlStore, type RunRecord } from '@/store/index'
 import { VirtualTerminal } from '@/tui/index'
+import { createFakeNodeCliSync } from '../../tools/test-fake-cli'
 
 const tempDirs: string[] = []
 
@@ -36,9 +36,28 @@ function initGitRepo(repoDir: string): void {
   execFileSync('git', ['config', 'user.name', 'Sprawl Test'], { cwd: repoDir })
 }
 
-function writeExecutableScript(filePath: string, content: string): void {
-  writeFileSync(filePath, content, 'utf8')
-  chmodSync(filePath, 0o755)
+const WIN_CTL_SNIPPET = `
+import { spawnSync as _sprawlSpawnSync } from 'node:child_process'
+function execSprawlCtl(args, opts = {}) {
+  if (process.platform !== 'win32') {
+    return execFileSync('sprawl-ctl', args, { env: process.env, ...opts })
+  }
+  const cmdLine = '"' + ['"sprawl-ctl.cmd"', ...args.map((a) => '"' + String(a) + '"')].join(' ') + '"'
+  const res = _sprawlSpawnSync(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', cmdLine], {
+    env: process.env,
+    windowsVerbatimArguments: true,
+    ...opts,
+  })
+  if (res.error) throw res.error
+  if (res.status !== 0) {
+    throw new Error('sprawl-ctl exited with ' + String(res.status) + ': ' + String(res.stderr || ''))
+  }
+  return res.stdout
+}
+`
+
+function writeExecutableScript(filePath: string, content: string): string {
+  return createFakeNodeCliSync(dirname(filePath), basename(filePath), content)
 }
 
 function writeProjectConfig(projectDir: string, config: Record<string, unknown>): void {
@@ -50,7 +69,7 @@ afterEach(() => {
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()
     if (dir !== undefined) {
-      rmSync(dir, { recursive: true, force: true })
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
     }
   }
 })
@@ -156,20 +175,19 @@ describe('v1 E2E acceptance suite', () => {
     execFileSync('git', ['add', '.'], { cwd: repoDir })
     execFileSync('git', ['commit', '-m', 'initial baseline'], { cwd: repoDir })
 
-    const agentScriptPath = join(scriptsDir, 'fake-opt-agent.mjs')
-    writeExecutableScript(
-      agentScriptPath,
+    const agentScriptPath = writeExecutableScript(
+      join(scriptsDir, 'fake-opt-agent.mjs'),
       `#!${process.execPath}
 import { execFileSync } from 'node:child_process'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-
+${WIN_CTL_SNIPPET}
 const prompt = readFileSync(0, 'utf8')
 const agentId = process.env.SPRAWL_AGENT_ID || ''
 const workspace = process.env.SPRAWL_WORKSPACE_PATH || process.cwd()
 
 function ctl(args) {
-  return execFileSync('sprawl-ctl', args, { encoding: 'utf8', env: process.env })
+  return execSprawlCtl(args, { encoding: 'utf8' })
 }
 
 if (agentId === 'a0') {
@@ -367,20 +385,19 @@ if (agentId === 'a0') {
       'utf8',
     )
 
-    const workerScriptPath = join(scriptsDir, 'fake-research-worker.mjs')
-    writeExecutableScript(
-      workerScriptPath,
+    const workerScriptPath = writeExecutableScript(
+      join(scriptsDir, 'fake-research-worker.mjs'),
       `#!${process.execPath}
 import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-
+${WIN_CTL_SNIPPET}
 const agentId = process.env.SPRAWL_AGENT_ID || ''
 const workspace = process.env.SPRAWL_WORKSPACE_PATH || process.cwd()
 const sharedDir = process.env.SPRAWL_SHARED_DIR || ''
 
 function ctl(args) {
-  return execFileSync('sprawl-ctl', args, { encoding: 'utf8', env: process.env })
+  return execSprawlCtl(args, { encoding: 'utf8' })
 }
 
 if (agentId === 'a0') {
@@ -574,14 +591,13 @@ if (agentId === 'a0') {
     mkdirSync(scriptsDir, { recursive: true })
 
     const markerFile = join(tempRoot, 'resume-ready.flag')
-    const agentScript = join(scriptsDir, 'fake-resumable.mjs')
-    writeExecutableScript(
-      agentScript,
+    const agentScript = writeExecutableScript(
+      join(scriptsDir, 'fake-resumable.mjs'),
       `#!${process.execPath}
 import { execFileSync } from 'node:child_process'
 import { existsSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-
+${WIN_CTL_SNIPPET}
 const workspace = process.env.SPRAWL_WORKSPACE_PATH || process.cwd()
 const agentId = process.env.SPRAWL_AGENT_ID || ''
 
@@ -593,11 +609,7 @@ if (!existsSync(${JSON.stringify(markerFile)})) {
 
 if (agentId === 'a0') {
   writeFileSync(join(workspace, 'answer.txt'), 'resumed-ok\\n', 'utf8')
-  execFileSync(
-    'sprawl-ctl',
-    ['propose-solution', '--summary', 'Solved after resume', '--artifacts', 'answer.txt'],
-    { env: process.env },
-  )
+  execSprawlCtl(['propose-solution', '--summary', 'Solved after resume', '--artifacts', 'answer.txt'])
 }
 `,
     )
@@ -667,13 +679,12 @@ if (agentId === 'a0') {
     mkdirSync(scriptsDir, { recursive: true })
 
     const markerFile = join(tempRoot, 'resume-ready.flag')
-    const agentScript = join(scriptsDir, 'fake-cap-resumable.mjs')
-    writeExecutableScript(
-      agentScript,
+    const agentScript = writeExecutableScript(
+      join(scriptsDir, 'fake-cap-resumable.mjs'),
       `#!${process.execPath}
 import { execFileSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
-
+${WIN_CTL_SNIPPET}
 const agentId = process.env.SPRAWL_AGENT_ID || ''
 
 if (!existsSync(${JSON.stringify(markerFile)})) {
@@ -682,9 +693,7 @@ if (!existsSync(${JSON.stringify(markerFile)})) {
 }
 
 if (agentId === 'a0') {
-  execFileSync('sprawl-ctl', ['propose-solution', '--summary', 'Solved after cap clear + resume'], {
-    env: process.env,
-  })
+  execSprawlCtl(['propose-solution', '--summary', 'Solved after cap clear + resume'])
 }
 `,
     )
@@ -847,17 +856,16 @@ if (agentId === 'a0') {
     execFileSync('git', ['add', '.'], { cwd: repoDir })
     execFileSync('git', ['commit', '-m', 'base'], { cwd: repoDir })
 
-    const patchAgent = join(scriptsDir, 'patch-agent.mjs')
-    writeExecutableScript(
-      patchAgent,
+    const patchAgent = writeExecutableScript(
+      join(scriptsDir, 'patch-agent.mjs'),
       `#!${process.execPath}
 import { execFileSync } from 'node:child_process'
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-
+${WIN_CTL_SNIPPET}
 const workspace = process.env.SPRAWL_WORKSPACE_PATH || process.cwd()
 writeFileSync(join(workspace, 'target.txt'), 'after-patch\\n', 'utf8')
-execFileSync('sprawl-ctl', ['propose-solution', '--summary', 'Updated target.txt'], { env: process.env })
+execSprawlCtl(['propose-solution', '--summary', 'Updated target.txt'])
 `,
     )
     writeProjectConfig(repoDir, {
@@ -878,9 +886,8 @@ execFileSync('sprawl-ctl', ['propose-solution', '--summary', 'Updated target.txt
     expect(readFileSync(join(repoDir, 'target.txt'), 'utf8')).toBe('after-patch\n')
 
     // 4. Headless SIGINT returns deterministic exit code 130 with clean teardown
-    const slowAgent = join(scriptsDir, 'slow-agent.mjs')
-    writeExecutableScript(
-      slowAgent,
+    const slowAgent = writeExecutableScript(
+      join(scriptsDir, 'slow-agent.mjs'),
       `#!${process.execPath}
 await new Promise((resolve) => setTimeout(resolve, 15_000))
 `,
@@ -945,14 +952,12 @@ await new Promise((resolve) => setTimeout(resolve, 15_000))
     mkdirSync(workDir, { recursive: true })
     mkdirSync(scriptsDir, { recursive: true })
 
-    const workerScript = join(scriptsDir, 'legacy-worker.mjs')
-    writeExecutableScript(
-      workerScript,
+    const workerScript = writeExecutableScript(
+      join(scriptsDir, 'legacy-worker.mjs'),
       `#!${process.execPath}
 import { execFileSync } from 'node:child_process'
-execFileSync('sprawl-ctl', ['propose-solution', '--summary', 'Completed with legacy config keys tolerated'], {
-  env: process.env,
-})
+${WIN_CTL_SNIPPET}
+execSprawlCtl(['propose-solution', '--summary', 'Completed with legacy config keys tolerated'])
 `,
     )
 
@@ -991,21 +996,18 @@ execFileSync('sprawl-ctl', ['propose-solution', '--summary', 'Completed with leg
 
     const resumeFlag = join(tempRoot, 'resume-go.flag')
 
-    const workerScript = join(scriptsDir, 'resumable-limits.mjs')
-    writeExecutableScript(
-      workerScript,
+    const workerScript = writeExecutableScript(
+      join(scriptsDir, 'resumable-limits.mjs'),
       `#!${process.execPath}
 import { execFileSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
-
+${WIN_CTL_SNIPPET}
 if (!existsSync(${JSON.stringify(resumeFlag)})) {
   await new Promise((resolve) => setTimeout(resolve, 15_000))
   process.exit(0)
 }
 
-execFileSync('sprawl-ctl', ['propose-solution', '--summary', 'Completed with updated limits'], {
-  env: process.env,
-})
+execSprawlCtl(['propose-solution', '--summary', 'Completed with updated limits'])
 `,
     )
 
@@ -1141,13 +1143,12 @@ execFileSync('sprawl-ctl', ['propose-solution', '--summary', 'Completed with upd
 
     const workerScript = join(scriptDir, 'shared-worker.mjs')
     const promptCapturePath = join(tempRoot, 'captured-prompt.txt')
-    writeExecutableScript(
+    writeFileSync(
       workerScript,
-      `#!/usr/bin/env node
-import { writeFileSync } from 'node:fs'
+      `import { writeFileSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
 import { join } from 'node:path'
-
+${WIN_CTL_SNIPPET}
 const agentId = process.env.SPRAWL_AGENT_ID
 const sharedDir = process.env.SPRAWL_AGENT_SHARED_DIR
 const sysPrompt = process.env.SPRAWL_SYSTEM_PROMPT || ''
@@ -1162,7 +1163,7 @@ const notePath = join(sharedDir, 'findings-report.md')
 writeFileSync(notePath, '# Findings\\nUnborn HEAD repo analyzed in shared mode.\\n', 'utf8')
 writeFileSync(join(process.cwd(), 'in-place-fix.txt'), 'written by ' + agentId + '\\n', 'utf8')
 
-execFileSync('sprawl-ctl', [
+execSprawlCtl([
   'propose-solution',
   '--summary', 'Completed shared-mode analysis and in-place update',
   '--artifacts', notePath,
@@ -1170,6 +1171,7 @@ execFileSync('sprawl-ctl', [
 ], { stdio: 'inherit' })
 console.log('shared-mode worker finished')
 `,
+      'utf8',
     )
 
     writeProjectConfig(repoDir, {
@@ -1347,16 +1349,15 @@ console.log('shared-mode worker finished')
     const passScript = join(workDir, 'pass.js')
     writeFileSync(passScript, 'process.exit(0)\n', 'utf8')
 
-    const agentScript = join(scriptsDir, 'fake-followup-agent.mjs')
-    writeExecutableScript(
-      agentScript,
+    const agentScript = writeExecutableScript(
+      join(scriptsDir, 'fake-followup-agent.mjs'),
       `#!${process.execPath}
 import { execFileSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
-
+${WIN_CTL_SNIPPET}
 const prompt = readFileSync(0, 'utf8')
 function ctl(args) {
-  return execFileSync('sprawl-ctl', args, { encoding: 'utf8', env: process.env })
+  return execSprawlCtl(args, { encoding: 'utf8' })
 }
 
 if (prompt.includes('headless cli follow-up')) {
@@ -1473,13 +1474,12 @@ console.log(JSON.stringify({ type: 'text', text: 'Done turn.' }))
     writeFileSync(passScript, 'process.exit(0)\n', 'utf8')
 
     const captureLogPath = join(tempRoot, 'env-captures.jsonl')
-    const agentScript = join(scriptsDir, 'fake-override-agent.mjs')
-    writeExecutableScript(
-      agentScript,
+    const agentScript = writeExecutableScript(
+      join(scriptsDir, 'fake-override-agent.mjs'),
       `#!${process.execPath}
 import { execFileSync } from 'node:child_process'
 import { appendFileSync } from 'node:fs'
-
+${WIN_CTL_SNIPPET}
 appendFileSync(
   ${JSON.stringify(captureLogPath)},
   JSON.stringify({
@@ -1489,11 +1489,7 @@ appendFileSync(
   }) + '\\n',
   'utf8',
 )
-execFileSync(
-  'sprawl-ctl',
-  ['propose-solution', '--summary', 'Recorded model & effort overrides'],
-  { env: process.env },
-)
+execSprawlCtl(['propose-solution', '--summary', 'Recorded model & effort overrides'])
 console.log(JSON.stringify({ type: 'text', text: 'Done.' }))
 `,
     )

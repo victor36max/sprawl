@@ -68,11 +68,13 @@ describe('buildAgentEnv', () => {
         runDir: '/tmp/sprawl/runs/run-42',
         ctlBinDir: '/opt/sprawl/bin',
       }),
-      { PATH: '/usr/local/bin:/usr/bin' },
+      { PATH: `/usr/local/bin${path.delimiter}/usr/bin` },
     )
 
     expect(env['SPRAWL_DB_PATH']).toBe(path.join('/tmp/sprawl/runs/run-42', 'state.db'))
-    expect(env['PATH']).toBe(`/opt/sprawl/bin${path.delimiter}/usr/local/bin:/usr/bin`)
+    expect(env['PATH']).toBe(
+      `/opt/sprawl/bin${path.delimiter}/usr/local/bin${path.delimiter}/usr/bin`,
+    )
 
     // Does not override explicit SPRAWL_DB_PATH or duplicate an existing ctlBinDir entry.
     const explicit = buildAgentEnv(
@@ -81,10 +83,10 @@ describe('buildAgentEnv', () => {
         runDir: '/tmp/sprawl/runs/run-42',
         ctlBinDir: '/usr/local/bin',
       }),
-      { PATH: '/usr/local/bin:/usr/bin' },
+      { PATH: `/usr/local/bin${path.delimiter}/usr/bin` },
     )
     expect(explicit['SPRAWL_DB_PATH']).toBe('/custom/state.db')
-    expect(explicit['PATH']).toBe('/usr/local/bin:/usr/bin')
+    expect(explicit['PATH']).toBe(`/usr/local/bin${path.delimiter}/usr/bin`)
   })
 
   it('prefers runDir over ambient baseEnv.SPRAWL_DB_PATH while preserving explicit options.env override', () => {

@@ -1,8 +1,9 @@
 import { existsSync } from 'node:fs'
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { createFakeNodeCli } from '../../tools/test-fake-cli'
 import {
   isRecord,
   type AgentSessionHandle,
@@ -35,10 +36,7 @@ async function makeTempDir(prefix: string): Promise<string> {
 }
 
 async function createFakeScript(dir: string, name: string, source: string): Promise<string> {
-  const filePath = path.join(dir, name)
-  await writeFile(filePath, source, 'utf8')
-  await chmod(filePath, 0o755)
-  return filePath
+  return createFakeNodeCli(dir, name, source)
 }
 
 function isPidAlive(pid: number): boolean {

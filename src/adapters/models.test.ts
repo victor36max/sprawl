@@ -1,8 +1,9 @@
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { isProcessGroupAlive } from '@/adapters/process'
+import { createFakeNodeCliSync } from '../../tools/test-fake-cli'
 import {
   applyProfileThinkingLevel,
   clearModelDiscoveryCache,
@@ -29,10 +30,7 @@ function isPidAlive(pid: number): boolean {
 }
 
 function createExecutableStub(dir: string, name: string, script: string): string {
-  const filePath = join(dir, name)
-  writeFileSync(filePath, script, 'utf8')
-  chmodSync(filePath, 0o755)
-  return filePath
+  return createFakeNodeCliSync(dir, name, script)
 }
 
 describe('adapters/models', () => {
@@ -245,15 +243,15 @@ describe('adapters/models', () => {
       tempDir,
       'fake-agy',
       [
-        '#!/bin/sh',
-        `echo x >> "${counterPath}"`,
-        'if [ "$1" = "models" ]; then',
-        '  printf "Fetching available models...\\n"',
-        '  printf "claude-opus-5-5-high\\tClaude Opus 5.5 (High)\\n"',
-        '  printf "gemini-4-neon-high\\tGemini Neon (High)\\n"',
-        '  exit 0',
-        'fi',
-        'exit 1',
+        "import { appendFileSync } from 'node:fs'",
+        `appendFileSync(${JSON.stringify(counterPath)}, 'x\\n', 'utf8')`,
+        'if (process.argv[2] === "models") {',
+        '  process.stdout.write("Fetching available models...\\n")',
+        '  process.stdout.write("claude-opus-5-5-high\\tClaude Opus 5.5 (High)\\n")',
+        '  process.stdout.write("gemini-4-neon-high\\tGemini Neon (High)\\n")',
+        '  process.exit(0)',
+        '}',
+        'process.exit(1)',
         '',
       ].join('\n'),
     )
@@ -262,13 +260,12 @@ describe('adapters/models', () => {
       tempDir,
       'fake-pi',
       [
-        '#!/bin/sh',
-        'if [ "$1" = "--list-models" ]; then',
-        '  printf "provider      model          context  max-out  thinking  images\\n"',
-        '  printf "openai-codex  gpt-6.3-astra  272K     128K     yes       yes\\n"',
-        '  exit 0',
-        'fi',
-        'exit 1',
+        'if (process.argv[2] === "--list-models") {',
+        '  process.stdout.write("provider      model          context  max-out  thinking  images\\n")',
+        '  process.stdout.write("openai-codex  gpt-6.3-astra  272K     128K     yes       yes\\n")',
+        '  process.exit(0)',
+        '}',
+        'process.exit(1)',
         '',
       ].join('\n'),
     )
@@ -301,13 +298,12 @@ describe('adapters/models', () => {
       tempDir,
       'fake-opencode-v2',
       [
-        '#!/bin/sh',
-        'if [ "$1" = "models" ] && [ "$2" = "--standalone" ]; then',
-        '  printf "anthropic/claude-sonnet-5-5\\n"',
-        '  printf "openai/gpt-6.1-sol\\n"',
-        '  exit 0',
-        'fi',
-        'exit 1',
+        'if (process.argv[2] === "models" && process.argv[3] === "--standalone") {',
+        '  process.stdout.write("anthropic/claude-sonnet-5-5\\n")',
+        '  process.stdout.write("openai/gpt-6.1-sol\\n")',
+        '  process.exit(0)',
+        '}',
+        'process.exit(1)',
         '',
       ].join('\n'),
     )
@@ -333,12 +329,11 @@ describe('adapters/models', () => {
       tempDir,
       'fake-opencode-v1',
       [
-        '#!/bin/sh',
-        'if [ "$1" = "models" ] && [ "$#" -eq 1 ]; then',
-        '  printf "google/gemini-3-pro\\n"',
-        '  exit 0',
-        'fi',
-        'exit 1',
+        'if (process.argv[2] === "models" && process.argv.length === 3) {',
+        '  process.stdout.write("google/gemini-3-pro\\n")',
+        '  process.exit(0)',
+        '}',
+        'process.exit(1)',
         '',
       ].join('\n'),
     )
@@ -356,13 +351,14 @@ describe('adapters/models', () => {
       tempDir,
       'fake-opencode-abort',
       [
-        '#!/bin/sh',
-        `printf '%s\\n' "$*" >> "${opencodeAbortLog}"`,
-        'if [ "$2" = "--standalone" ]; then',
-        '  exec sleep 30',
-        'fi',
-        'printf "google/gemini-3-pro\\n"',
-        'exit 0',
+        "import { appendFileSync } from 'node:fs'",
+        `appendFileSync(${JSON.stringify(opencodeAbortLog)}, process.argv.slice(2).join(' ') + '\\n', 'utf8')`,
+        'if (process.argv[3] === "--standalone") {',
+        '  setInterval(() => {}, 1000)',
+        '} else {',
+        '  process.stdout.write("google/gemini-3-pro\\n")',
+        '  process.exit(0)',
+        '}',
         '',
       ].join('\n'),
     )
@@ -388,12 +384,11 @@ describe('adapters/models', () => {
       tempDir,
       'fake-opencode-budget',
       [
-        '#!/bin/sh',
-        'if [ "$2" = "--standalone" ]; then',
-        '  sleep 0.15',
-        '  exit 1',
-        'fi',
-        'exec sleep 30',
+        'if (process.argv[3] === "--standalone") {',
+        '  setTimeout(() => process.exit(1), 150)',
+        '} else {',
+        '  setInterval(() => {}, 1000)',
+        '}',
         '',
       ].join('\n'),
     )
@@ -416,14 +411,14 @@ describe('adapters/models', () => {
     const failingStub = createExecutableStub(
       tempDir,
       'fail-pi',
-      ['#!/bin/sh', 'echo "boom" >&2', 'exit 2', ''].join('\n'),
+      ['console.error("boom")', 'process.exit(2)', ''].join('\n'),
     )
     expect(await listAvailableModels('pi', { command: failingStub })).toEqual([])
 
     const hangingStub = createExecutableStub(
       tempDir,
       'hang-agy',
-      ['#!/bin/sh', 'exec sleep 30', ''].join('\n'),
+      ['setInterval(() => {}, 1000)', ''].join('\n'),
     )
     const start = Date.now()
     const timedOut = await listAvailableModels('agy', {
@@ -483,7 +478,9 @@ describe('adapters/models', () => {
     })
 
     const { parentPid, grandchildPid } = await waitForPidFile()
-    expect(isProcessGroupAlive(parentPid)).toBe(true)
+    if (process.platform !== 'win32') {
+      expect(isProcessGroupAlive(parentPid)).toBe(true)
+    }
     expect(isPidAlive(grandchildPid)).toBe(true)
 
     controller.abort()
@@ -639,13 +636,27 @@ describe('adapters/models', () => {
       tempDir,
       'fake-codex',
       [
-        '#!/bin/sh',
-        `echo x >> "${counterPath}"`,
-        'if [ "$1" = "debug" ] && [ "$2" = "models" ] && [ "$3" = "--bundled" ]; then',
-        '  printf \'{"models":[{"slug":"gpt-6.3-astra","display_name":"GPT-6.3-Astra","visibility":"list","priority":1,"context_window":272000,"supported_reasoning_levels":[{"effort":"ultra"}]},{"slug":"hidden-model","visibility":"hide","priority":0}]}\\n\'',
-        '  exit 0',
-        'fi',
-        'exit 1',
+        "import { appendFileSync } from 'node:fs'",
+        `appendFileSync(${JSON.stringify(counterPath)}, 'x\\n', 'utf8')`,
+        'if (process.argv[2] === "debug" && process.argv[3] === "models" && process.argv[4] === "--bundled") {',
+        `  process.stdout.write(${JSON.stringify(
+          JSON.stringify({
+            models: [
+              {
+                slug: 'gpt-6.3-astra',
+                display_name: 'GPT-6.3-Astra',
+                visibility: 'list',
+                priority: 1,
+                context_window: 272000,
+                supported_reasoning_levels: [{ effort: 'ultra' }],
+              },
+              { slug: 'hidden-model', visibility: 'hide', priority: 0 },
+            ],
+          }) + '\n',
+        )})`,
+        '  process.exit(0)',
+        '}',
+        'process.exit(1)',
         '',
       ].join('\n'),
     )
@@ -776,13 +787,7 @@ describe('adapters/models', () => {
   it('discovers models when env uses mixed-case Path', async () => {
     const tempDir = mkdtempSync(join(tmpdir(), 'sprawl-models-mixed-path-'))
     tempDirs.push(tempDir)
-    const fakeAgy = join(tempDir, 'agy')
-    writeFileSync(
-      fakeAgy,
-      `#!${process.execPath}\nconsole.log('gemini-2.5-pro\\tGemini 2.5 Pro')\n`,
-      'utf8',
-    )
-    chmodSync(fakeAgy, 0o755)
+    createExecutableStub(tempDir, 'agy', `console.log('gemini-2.5-pro\\tGemini 2.5 Pro')\n`)
 
     const discovered = await listAvailableModels('agy', {
       env: { Path: tempDir },

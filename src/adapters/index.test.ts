@@ -1,8 +1,9 @@
-import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, rm } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { createDefaultDrivers, createDriverRegistry, probeAvailableDrivers } from '@/adapters/index'
+import { createFakeNodeCli } from '../../tools/test-fake-cli'
 
 const tempDirs: string[] = []
 
@@ -20,9 +21,7 @@ describe('adapters index barrel exports', () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), 'sprawl-idx-test-'))
     tempDirs.push(dir)
 
-    const fakeAgy = path.join(dir, 'fake-agy')
-    await writeFile(fakeAgy, `#!${process.execPath}\nconsole.log('1.6.6')\n`, 'utf8')
-    await chmod(fakeAgy, 0o755)
+    const fakeAgy = await createFakeNodeCli(dir, 'fake-agy', `console.log('1.6.6')\n`)
 
     const drivers = createDefaultDrivers({
       env: { PATH: dir },

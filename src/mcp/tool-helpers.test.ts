@@ -1,3 +1,4 @@
+import path from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { z } from 'zod'
 import {
@@ -76,10 +77,10 @@ describe('mcp/tool-helpers', () => {
         '/tmp/root',
       )
       expect(defaultChildWorkspacePath(store, { ...run, workspaceMode: 'worktree' }, 'a1')).toBe(
-        '/tmp/root/.sprawl/runs/run-helper/worktrees/a1',
+        path.join('/tmp/root', '.sprawl', 'runs', 'run-helper', 'worktrees', 'a1'),
       )
       expect(defaultChildWorkspacePath(store, { ...run, workspaceMode: 'sandbox' }, 'a1')).toBe(
-        '/tmp/root/.sprawl/runs/run-helper/sandboxes/a1',
+        path.join('/tmp/root', '.sprawl', 'runs', 'run-helper', 'sandboxes', 'a1'),
       )
     } finally {
       store.close()
@@ -165,7 +166,9 @@ describe('mcp/tool-helpers', () => {
         scopedChannelId: channels.rootScoped.id,
       })
 
-      expect(resolveRunDirectoryPath(store, run)).toBe('/tmp/root/.sprawl/runs/run-cp-bounds')
+      expect(resolveRunDirectoryPath(store, run)).toBe(
+        path.join('/tmp/root', '.sprawl', 'runs', 'run-cp-bounds'),
+      )
 
       // Empty #findings rejects explicit supersedesUpToMessageId as well as omitted
       expect(() =>

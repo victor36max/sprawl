@@ -78,6 +78,7 @@ jobs:
           path: ~/.bun/install/cache
           key: bun-v1-windows-${{ runner.arch }}-${{ hashFiles('.tool-versions', 'bun.lock') }}
       - run: bun install --frozen-lockfile
+      - run: git config --global core.autocrlf false
       - run: bun run typecheck
       - run: bun run test
 
