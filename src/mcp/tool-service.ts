@@ -34,6 +34,7 @@ import {
 } from '@/mcp/types'
 import {
   assertSafePathSegment,
+  findLeadAgentId,
   mergeAddressingMetadata,
   resolveMessageAddressing,
   shouldChannelMessageWakeAgent,
@@ -325,6 +326,7 @@ export class SprawlToolService {
     channel: ChannelRecord,
     message: MessageRecord,
     knownAgentIds: ReadonlySet<string>,
+    leadAgentId: string | null,
   ): string[] {
     if (channel.kind === 'dead_ends' || message.metadata?.['nonWake'] === true) {
       return []
@@ -341,6 +343,7 @@ export class SprawlToolService {
           message,
           sender,
           knownAgentIds,
+          leadAgentId,
         })
       ) {
         candidates.push(candidate.id)
@@ -391,6 +394,7 @@ export class SprawlToolService {
           targetChannel,
           created,
           knownAgentIds,
+          findLeadAgentId(runAgents),
         )
 
         this.store.appendEvent({

@@ -309,5 +309,22 @@ describe('store/mentions', () => {
     )
     expect(extracted.wakeAll).toBe(false)
     expect([...extracted.wakeTargets].toSorted()).toEqual(['a1', 'a2.1'])
+
+    // Unified lead resolution supports custom leadAgentId and excludes self-mentions
+    const customLeadExtracted = extractMessageWakeTargeting(
+      { body: 'Ping @lead', metadata: null },
+      a11,
+      undefined,
+      'custom-lead',
+    )
+    expect([...customLeadExtracted.wakeTargets]).toEqual(['custom-lead'])
+
+    const selfLeadExtracted = extractMessageWakeTargeting(
+      { body: 'Note @lead', metadata: null },
+      a0,
+      undefined,
+      'a0',
+    )
+    expect([...selfLeadExtracted.wakeTargets]).toEqual([])
   })
 })

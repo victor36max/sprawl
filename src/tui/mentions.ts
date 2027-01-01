@@ -1,34 +1,5 @@
 import { findMentionMatchesInText } from '@/store/mentions'
-import type { ExposureTheme, ZoneToken } from './theme'
-
-function ansiSequenceLength(str: string, pos: number): number {
-  if (pos >= str.length || str.charCodeAt(pos) !== 0x1b) {
-    return 0
-  }
-  const next = str.charCodeAt(pos + 1)
-  if (next === 0x5b) {
-    for (let j = pos + 2; j < str.length; j += 1) {
-      const c = str.charCodeAt(j)
-      if (c >= 0x40 && c <= 0x7e) {
-        return j + 1 - pos
-      }
-    }
-    return 0
-  }
-  if (next === 0x5d || next === 0x5f) {
-    for (let j = pos + 2; j < str.length; j += 1) {
-      const c = str.charCodeAt(j)
-      if (c === 0x07) {
-        return j + 1 - pos
-      }
-      if (c === 0x1b && str.charCodeAt(j + 1) === 0x5c) {
-        return j + 2 - pos
-      }
-    }
-    return 0
-  }
-  return 0
-}
+import { ansiSequenceLength, type ExposureTheme, type ZoneToken } from './theme'
 
 function updateActiveForeground(currentFg: string, ansiSeq: string): string {
   if (!ansiSeq.startsWith('\u001b[') || !ansiSeq.endsWith('m')) {
@@ -88,9 +59,7 @@ export function highlightMentionsInAnsiLine(
 
   const accentToken: ZoneToken = options.readOnly === true ? 'Z10' : 'FILTRATION'
   const fallbackRestoreFg =
-    options.restoreFgToken !== undefined
-      ? (theme.style('x', options.restoreFgToken).split('x')[0] ?? '')
-      : ''
+    options.restoreFgToken !== undefined ? theme.fgAnsi(options.restoreFgToken) : ''
 
   let out = ''
   let activeFg = ''

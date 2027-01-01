@@ -651,4 +651,89 @@ describe('MessageRouter', () => {
     ).toEqual([])
     expect(router.shouldChannelWakeAgent(a21, channels.deadEnds, deadRes.message)).toBe(false)
   })
+
+  it('advances SQLite watermarks for dropped bridged cross-branch mentions on clearPendingDirectPrompts so interrupts leave no phantom @ badges', async () => {
+    const store = createTestStore()
+    const { run, channels } = store.createRun({
+      id: 'run-router-interrupt-bridge',
+      prompt: 'Interrupt cleanup for bridged cross-branch mentions',
+      mode: 'non-repo',
+      rootPath: '/tmp/test',
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 8,
+      maxConcurrent: 4,
+    })
+
+    const a0 = store.createAgent({
+      id: 'a0',
+      runId: run.id,
+      parentId: null,
+      depth: 0,
+      hypothesis: 'Lead',
+      angle: 'Lead',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'running',
+      workspacePath: '/tmp/a0',
+      scopedChannelId: channels.rootScoped.id,
+    })
+    store.setChannelOwner(channels.rootScoped.id, a0.id)
+
+    const a1 = store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      parentId: a0.id,
+      depth: 1,
+      hypothesis: 'Branch 1',
+      angle: 'B1',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'sleeping',
+      workspacePath: '/tmp/a1',
+      scopedChannelId: channels.rootScoped.id,
+    })
+    const chA1 = store.createScopedChannelForParent(run.id, a1.id)
+    const a11 = store.createAgent({
+      id: 'a1.1',
+      runId: run.id,
+      parentId: a1.id,
+      depth: 2,
+      hypothesis: 'Sub 1.1',
+      angle: 'S1.1',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'running',
+      workspacePath: '/tmp/a1.1',
+      scopedChannelId: chA1.id,
+    })
+
+    const router = new MessageRouter({ store, runId: run.id, onWakeAgent: () => {} })
+    router.markTurnStarted(a0.id)
+
+    // a1.1 mentions @lead on #cohort-a1 (a0 is not subscribed to #cohort-a1)
+    const msg = store.postChannelMessage({
+      runId: run.id,
+      channelId: chA1.id,
+      senderAgentId: a11.id,
+      senderLabel: 'a1.1 (pi)',
+      body: '@lead check invariant in cohort-a1',
+      metadata: { mentions: ['lead'], wakeTargets: ['a0'] },
+    })
+    router.routeMessagePosted({ channel: chA1, message: msg, senderAgentId: a11.id })
+
+    expect(router.hasPendingDirectPrompts(a0.id)).toBe(true)
+    expect(store.countUnreadMentionsForAgents(run.id, [a0.id]).get(a0.id)).toBe(1)
+
+    // User interrupts a0 -> clearPendingDirectPrompts discards bridged prompt AND clears watermark
+    router.clearPendingDirectPrompts(a0.id)
+
+    expect(router.hasPendingDirectPrompts(a0.id)).toBe(false)
+    expect(store.getMessageReadWatermark(a0.id, chA1.id)).toBe(msg.id)
+    expect(store.countUnreadMentionsForAgents(run.id, [a0.id]).get(a0.id)).toBeUndefined()
+
+    // Re-hydrating on a fresh router does not resurrect the interrupted prompt
+    const freshRouter = new MessageRouter({ store, runId: run.id, onWakeAgent: () => {} })
+    expect(freshRouter.rehydrateUnreadCrossBranchMentions()).toEqual([])
+  })
 })

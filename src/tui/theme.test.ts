@@ -7,6 +7,7 @@ import {
 } from '@earendil-works/pi-tui'
 import { describe, expect, it } from 'vitest'
 import {
+  ansiSequenceLength,
   createExposureTheme,
   EXPOSURE_DARK_RAW_TOKENS,
   EXPOSURE_LIGHT_RAW_TOKENS,
@@ -276,5 +277,23 @@ describe('Exposure Record theme', () => {
     expect(isExposureSelectedListRow('> item', light)).toBe(false)
     expect(isExposureSelectedListRow('> item', noColor)).toBe(true)
     expect(isExposureSelectedListRow('  item', noColor)).toBe(false)
+  })
+
+  it('exposes fgAnsi for color and NO_COLOR themes and exports ansiSequenceLength for CSI/OSC/APC escapes', () => {
+    const dark = createExposureTheme({ color: 'truecolor', appearance: 'dark' })
+    const noColor = createExposureTheme({ color: 'none' })
+
+    const filtFg = dark.fgAnsi('FILTRATION')
+    expect(filtFg.startsWith('\u001b[38;2;')).toBe(true)
+    expect(filtFg.endsWith('m')).toBe(true)
+    expect(dark.style('x', 'FILTRATION').startsWith(filtFg)).toBe(true)
+    expect(noColor.fgAnsi('FILTRATION')).toBe('')
+
+    expect(ansiSequenceLength('plain', 0)).toBe(0)
+    expect(ansiSequenceLength('\u001b[38;2;1;2;3mtext', 0)).toBe('\u001b[38;2;1;2;3m'.length)
+    expect(ansiSequenceLength('\u001b]8;;https://example.com\u0007link', 0)).toBe(
+      '\u001b]8;;https://example.com\u0007'.length,
+    )
+    expect(ansiSequenceLength('\u001b_pi:c\u001b\\tail', 0)).toBe('\u001b_pi:c\u001b\\'.length)
   })
 })

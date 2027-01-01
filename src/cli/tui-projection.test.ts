@@ -1032,4 +1032,92 @@ describe('cli/tui-projection', () => {
       store.close()
     }
   })
+
+  it('populates unreadMentions on waiting (sleeping/queued) agents in buildReadOnlyInspectState while omitting them on running/terminal agents', () => {
+    const root = makeTempDir('sprawl-proj-unread-mentions-')
+    const runDir = resolveRunDirectory('run-proj-mentions', { cwd: root, homeDir: root })
+    const store = SprawlStore.openForRunDir(runDir, {
+      clock: () => new Date('2027-01-01T12:00:00.000Z'),
+    })
+
+    try {
+      const { run, channels } = store.createRun({
+        id: 'run-proj-mentions',
+        prompt: 'Inspect waiting unread mentions',
+        mode: 'non-repo',
+        workspaceMode: 'sandbox',
+        rootPath: root,
+        branchFactor: 2,
+        maxDepth: 2,
+        maxAgents: 6,
+        maxConcurrent: 2,
+      })
+
+      store.createAgent({
+        id: 'a0',
+        runId: run.id,
+        depth: 0,
+        hypothesis: 'Lead sleeping',
+        angle: 'Lead',
+        profileName: 'agy',
+        harness: 'agy',
+        status: 'sleeping',
+        workspacePath: root,
+        scopedChannelId: channels.rootScoped.id,
+      })
+      store.createAgent({
+        id: 'a1',
+        runId: run.id,
+        parentId: 'a0',
+        depth: 1,
+        hypothesis: 'Queued peer',
+        angle: 'B1',
+        profileName: 'pi',
+        harness: 'pi',
+        status: 'queued',
+        workspacePath: root,
+        scopedChannelId: channels.rootScoped.id,
+      })
+      store.createAgent({
+        id: 'a2',
+        runId: run.id,
+        parentId: 'a0',
+        depth: 1,
+        hypothesis: 'Running peer',
+        angle: 'B2',
+        profileName: 'claude',
+        harness: 'claude',
+        status: 'running',
+        workspacePath: root,
+        scopedChannelId: channels.rootScoped.id,
+      })
+
+      store.postChannelMessage({
+        runId: run.id,
+        channelId: channels.findings.id,
+        senderAgentId: 'a2',
+        senderLabel: 'a2 (claude)',
+        body: 'Ping @a0 and @a1 to verify cache metrics',
+        metadata: { mentions: ['a0', 'a1'], wakeTargets: ['a0', 'a1'] },
+      })
+      store.postChannelMessage({
+        runId: run.id,
+        channelId: channels.rootScoped.id,
+        senderAgentId: 'a2',
+        senderLabel: 'a2 (claude)',
+        body: 'Second ping for @a1 and @a2',
+        metadata: { mentions: ['a1', 'a2'], wakeTargets: ['a1'] },
+      })
+
+      const inspectState = buildReadOnlyInspectState(store, runDir, store.getRun(run.id)!)
+      expect(inspectState.readOnly).toBe(true)
+
+      const byId = new Map(inspectState.agents.map((agent) => [agent.id, agent]))
+      expect(byId.get('a0')?.unreadMentions).toBe(1)
+      expect(byId.get('a1')?.unreadMentions).toBe(2)
+      expect(byId.get('a2')?.unreadMentions).toBeUndefined()
+    } finally {
+      store.close()
+    }
+  })
 })

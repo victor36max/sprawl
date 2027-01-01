@@ -2,11 +2,16 @@ import { randomUUID } from 'node:crypto'
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite'
 import { getAgent, listAgentsByRun } from '@/store/agent-repo'
 import { withTransaction } from '@/store/database'
-import { extractMessageWakeTargeting } from '@/store/mentions'
+import {
+  extractMessageWakeTargeting,
+  findLeadAgentId,
+  isAgentSubscribedToChannel,
+} from '@/store/mentions'
 import { mapChannelRow, mapMessageReadRow, mapMessageRow } from '@/store/row-mappers'
 import {
   StoreNotFoundError,
   StoreValidationError,
+  TERMINAL_AGENT_STATUSES,
   nowIso,
   type ChannelKind,
   type ChannelRecord,
@@ -519,6 +524,40 @@ export function listUnreadChannelMessages(
   return results
 }
 
+function loadMessageReadWatermarks(
+  db: DatabaseSync,
+  agentIds: readonly string[],
+): Map<string, Map<string, number>> {
+  const watermarks = new Map<string, Map<string, number>>()
+  if (agentIds.length === 0) {
+    return watermarks
+  }
+
+  const placeholders = agentIds.map(() => '?').join(', ')
+  const watermarkRows = db
+    .prepare(
+      `SELECT agent_id, channel_id, last_read_message_id
+       FROM message_reads
+       WHERE agent_id IN (${placeholders})`,
+    )
+    .all(...agentIds)
+
+  for (const row of watermarkRows) {
+    const aId = row['agent_id']
+    const cId = row['channel_id']
+    const lastRead = row['last_read_message_id']
+    if (typeof aId === 'string' && typeof cId === 'string' && typeof lastRead === 'number') {
+      let byChannel = watermarks.get(aId)
+      if (byChannel === undefined) {
+        byChannel = new Map<string, number>()
+        watermarks.set(aId, byChannel)
+      }
+      byChannel.set(cId, lastRead)
+    }
+  }
+  return watermarks
+}
+
 /**
  * Counts unread explicit `@mention` / `to` messages targeting each requested agent ID
  * across all non-`#dead-ends`, non-`nonWake` channels in `runId`.
@@ -536,6 +575,7 @@ export function countUnreadMentionsForAgents(
   const runAgents = listAgentsByRun(db, runId)
   const agentById = new Map(runAgents.map((agent) => [agent.id, agent]))
   const knownAgentIds = new Set(agentById.keys())
+  const leadAgentId = findLeadAgentId(runAgents)
 
   const candidateRows = db
     .prepare(
@@ -554,37 +594,14 @@ export function countUnreadMentionsForAgents(
     return counts
   }
 
-  const placeholders = agentIds.map(() => '?').join(', ')
-  const watermarkRows = db
-    .prepare(
-      `SELECT agent_id, channel_id, last_read_message_id
-       FROM message_reads
-       WHERE agent_id IN (${placeholders})`,
-    )
-    .all(...agentIds)
-
-  const watermarks = new Map<string, Map<string, number>>()
-  for (const row of watermarkRows) {
-    const aId = row['agent_id']
-    const cId = row['channel_id']
-    const lastRead = row['last_read_message_id']
-    if (typeof aId === 'string' && typeof cId === 'string' && typeof lastRead === 'number') {
-      let byChannel = watermarks.get(aId)
-      if (byChannel === undefined) {
-        byChannel = new Map<string, number>()
-        watermarks.set(aId, byChannel)
-      }
-      byChannel.set(cId, lastRead)
-    }
-  }
-
+  const watermarks = loadMessageReadWatermarks(db, agentIds)
   const targetAgentSet = new Set(agentIds)
 
   for (const row of candidateRows) {
     const message = mapMessageRow(row)
     const sender =
       message.senderAgentId !== null ? (agentById.get(message.senderAgentId) ?? null) : null
-    const targeting = extractMessageWakeTargeting(message, sender, knownAgentIds)
+    const targeting = extractMessageWakeTargeting(message, sender, knownAgentIds, leadAgentId)
     if (targeting.wakeTargets.size === 0) {
       continue
     }
@@ -601,4 +618,91 @@ export function countUnreadMentionsForAgents(
   }
 
   return counts
+}
+
+export interface UnreadCrossBranchMention {
+  readonly targetAgentId: string
+  readonly channel: ChannelRecord
+  readonly message: MessageRecord
+}
+
+/**
+ * Lists unread scoped-channel `@mention` / `to` messages targeting non-terminal workers
+ * that are not subscribed to that scoped channel. Used on `sprawl resume` to re-hydrate
+ * bridged cross-branch wake prompts from SQLite WAL state.
+ */
+export function listUnreadCrossBranchMentions(
+  db: DatabaseSync,
+  runId: string,
+): UnreadCrossBranchMention[] {
+  const runAgents = listAgentsByRun(db, runId)
+  const activeWorkers = runAgents.filter(
+    (agent) => agent.role === 'worker' && !TERMINAL_AGENT_STATUSES.has(agent.status),
+  )
+  if (activeWorkers.length === 0) {
+    return []
+  }
+
+  const scopedChannels = getChannelsByRun(db, runId, 'scoped')
+  if (scopedChannels.length === 0) {
+    return []
+  }
+
+  const channelById = new Map(scopedChannels.map((channel) => [channel.id, channel]))
+  const candidateRows = db
+    .prepare(
+      `SELECT m.*
+       FROM messages m
+       INNER JOIN channels c ON c.id = m.channel_id
+       WHERE m.run_id = ?
+         AND c.kind = 'scoped'
+         AND COALESCE(json_extract(m.metadata_json, '$.nonWake'), 0) != 1
+         AND (m.metadata_json IS NOT NULL OR instr(m.body, '@') > 0)
+       ORDER BY m.id ASC`,
+    )
+    .all(runId)
+
+  if (candidateRows.length === 0) {
+    return []
+  }
+
+  const agentById = new Map(runAgents.map((agent) => [agent.id, agent]))
+  const activeWorkerById = new Map(activeWorkers.map((agent) => [agent.id, agent]))
+  const knownAgentIds = new Set(agentById.keys())
+  const leadAgentId = findLeadAgentId(runAgents)
+  const watermarks = loadMessageReadWatermarks(
+    db,
+    activeWorkers.map((agent) => agent.id),
+  )
+
+  const results: UnreadCrossBranchMention[] = []
+  for (const row of candidateRows) {
+    const message = mapMessageRow(row)
+    const channel = channelById.get(message.channelId)
+    if (channel === undefined) {
+      continue
+    }
+    const sender =
+      message.senderAgentId !== null ? (agentById.get(message.senderAgentId) ?? null) : null
+    const targeting = extractMessageWakeTargeting(message, sender, knownAgentIds, leadAgentId)
+    if (targeting.wakeTargets.size === 0) {
+      continue
+    }
+
+    for (const targetId of targeting.wakeTargets) {
+      if (message.senderAgentId === targetId) {
+        continue
+      }
+      const target = activeWorkerById.get(targetId)
+      if (target === undefined || isAgentSubscribedToChannel(target, channel)) {
+        continue
+      }
+      const lastRead = watermarks.get(targetId)?.get(channel.id) ?? 0
+      if (message.id > lastRead) {
+        results.push({ targetAgentId: targetId, channel, message })
+      }
+    }
+  }
+
+  return results
 }

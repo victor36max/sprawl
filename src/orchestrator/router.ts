@@ -1,6 +1,7 @@
 import { formatUnreadMessagesDigest } from '@/orchestrator/prompts'
 import {
   extractMessageWakeTargeting,
+  findLeadAgentId,
   isAgentSubscribedToChannel,
   shouldChannelMessageWakeAgent,
   TERMINAL_AGENT_STATUSES,
@@ -71,6 +72,7 @@ export function countWakeEligibleUnreadMessages(store: SprawlStore, agentId: str
   const runAgents = store.listAgents(agent.runId)
   const agentById = new Map<string, AgentRecord>(runAgents.map((entry) => [entry.id, entry]))
   const knownAgentIds = new Set<string>(agentById.keys())
+  const leadAgentId = findLeadAgentId(runAgents)
 
   let count = 0
   for (const { channel, message } of unread) {
@@ -83,6 +85,7 @@ export function countWakeEligibleUnreadMessages(store: SprawlStore, agentId: str
         message,
         sender,
         knownAgentIds,
+        leadAgentId,
       })
     ) {
       count += 1
@@ -204,16 +207,19 @@ export class MessageRouter {
   /**
    * Drops queued direct prompts for `agentId` while preserving its `inTurn` state
    * (used on explicit user interrupts / hard stops so stale notifications do not
-   * auto-wake `a0` before the user enters their redirect).
+   * auto-wake `a0` before the user enters their redirect). Advances SQLite read
+   * watermarks for any discarded bridged cross-branch mentions so dropped prompts
+   * neither leave permanent phantom `@` badges nor resurrect on `sprawl resume`.
    */
   clearPendingDirectPrompts(agentId: string): void {
     const state = this.states.get(agentId)
     if (state !== undefined) {
       state.pendingDirectPrompts.length = 0
-      for (const bridged of state.pendingBridgedReads) {
+      const droppedBridged = state.pendingBridgedReads.splice(0, state.pendingBridgedReads.length)
+      for (const bridged of droppedBridged) {
+        this.store.advanceMessageReadWatermark(agentId, bridged.channelId, bridged.messageId)
         state.bridgedMessageIds.delete(bridged.messageId)
       }
-      state.pendingBridgedReads.length = 0
     }
   }
 
@@ -266,6 +272,76 @@ export class MessageRouter {
     }
   }
 
+  private bridgeCrossBranchMention(params: {
+    readonly candidate: AgentRecord
+    readonly channel: ChannelRecord
+    readonly message: MessageRecord
+    readonly notifyWake: boolean
+  }): { readonly bridged: boolean; readonly woken: boolean } {
+    const { candidate, channel, message, notifyWake } = params
+    const state = this.getOrCreateState(candidate.id)
+    const alreadyBridged =
+      state.bridgedMessageIds.has(message.id) ||
+      this.store.getMessageReadWatermark(candidate.id, channel.id) >= message.id
+    if (alreadyBridged) {
+      return { bridged: false, woken: false }
+    }
+
+    state.bridgedMessageIds.add(message.id)
+    const prompt = formatCrossBranchMentionPrompt(channel, message)
+    const bridgedRead: BridgedMessageRead = { channelId: channel.id, messageId: message.id }
+
+    if (notifyWake) {
+      const willWakeNow = candidate.status === 'sleeping' && !this.isInTurn(candidate.id)
+      this.enqueueDirectPrompt(candidate.id, prompt, {
+        reason: `mention:${channel.name}`,
+        priority: 10,
+        bridgedRead,
+      })
+      return { bridged: true, woken: willWakeNow }
+    }
+
+    state.pendingDirectPrompts.push(prompt)
+    state.pendingBridgedReads.push(bridgedRead)
+    return { bridged: true, woken: false }
+  }
+
+  /**
+   * Re-hydrates unread cross-branch scoped `@mention` / `to` messages from SQLite WAL
+   * into `pendingDirectPrompts` (without firing `onWakeAgent` prematurely). Call during
+   * `sprawl resume` before the worker wake loop so targeted unsubscribed workers wake
+   * cleanly and advance their read watermarks upon delivery.
+   */
+  rehydrateUnreadCrossBranchMentions(): readonly string[] {
+    const unreadMentions = this.store.listUnreadCrossBranchMentions(this.runId)
+    if (unreadMentions.length === 0) {
+      return []
+    }
+
+    const agentsById = new Map<string, AgentRecord>(
+      this.store.listAgents(this.runId).map((agent) => [agent.id, agent]),
+    )
+    const rehydrated = new Set<string>()
+
+    for (const entry of unreadMentions) {
+      const candidate = agentsById.get(entry.targetAgentId)
+      if (candidate === undefined || TERMINAL_AGENT_STATUSES.has(candidate.status)) {
+        continue
+      }
+      const { bridged } = this.bridgeCrossBranchMention({
+        candidate,
+        channel: entry.channel,
+        message: entry.message,
+        notifyWake: false,
+      })
+      if (bridged) {
+        rehydrated.add(candidate.id)
+      }
+    }
+
+    return [...rehydrated]
+  }
+
   /**
    * Evaluates wake rules when a new message is posted to `channel`.
    * Returns the list of sleeping agent IDs that were requested to wake.
@@ -285,9 +361,10 @@ export class MessageRouter {
     const runAgents = this.store.listAgents(this.runId)
     const agentById = new Map<string, AgentRecord>(runAgents.map((entry) => [entry.id, entry]))
     const knownAgentIds = new Set<string>(agentById.keys())
+    const leadAgentId = findLeadAgentId(runAgents)
     const effectiveSenderId = senderAgentId ?? message.senderAgentId
     const sender = effectiveSenderId !== null ? (agentById.get(effectiveSenderId) ?? null) : null
-    const targeting = extractMessageWakeTargeting(message, sender, knownAgentIds)
+    const targeting = extractMessageWakeTargeting(message, sender, knownAgentIds, leadAgentId)
 
     const workers = runAgents.filter((agent) => agent.role === 'worker')
     const woken: string[] = []
@@ -308,21 +385,14 @@ export class MessageRouter {
         isExplicitTarget &&
         !isAgentSubscribedToChannel(candidate, channel)
       ) {
-        const state = this.getOrCreateState(candidate.id)
-        const alreadyBridged =
-          state.bridgedMessageIds.has(message.id) ||
-          this.store.getMessageReadWatermark(candidate.id, channel.id) >= message.id
-        if (!alreadyBridged) {
-          state.bridgedMessageIds.add(message.id)
-          const willWakeNow = candidate.status === 'sleeping' && !this.isInTurn(candidate.id)
-          this.enqueueDirectPrompt(candidate.id, formatCrossBranchMentionPrompt(channel, message), {
-            reason: `mention:${channel.name}`,
-            priority: 10,
-            bridgedRead: { channelId: channel.id, messageId: message.id },
-          })
-          if (willWakeNow) {
-            woken.push(candidate.id)
-          }
+        const result = this.bridgeCrossBranchMention({
+          candidate,
+          channel,
+          message,
+          notifyWake: true,
+        })
+        if (result.woken) {
+          woken.push(candidate.id)
         }
         continue
       }
@@ -340,6 +410,7 @@ export class MessageRouter {
         message,
         sender,
         knownAgentIds,
+        leadAgentId,
       })
       if (!shouldWake) {
         continue
@@ -476,15 +547,18 @@ export class MessageRouter {
     channel: ChannelRecord,
     message: MessageRecord,
   ): boolean {
+    const runAgents = this.store.listAgents(this.runId)
     const sender =
       message.senderAgentId !== null ? this.store.getAgent(message.senderAgentId) : null
-    const knownAgentIds = new Set(this.store.listAgents(this.runId).map((entry) => entry.id))
+    const knownAgentIds = new Set(runAgents.map((entry) => entry.id))
+    const leadAgentId = findLeadAgentId(runAgents)
     return shouldChannelMessageWakeAgent({
       candidate: agent,
       channel,
       message,
       sender,
       knownAgentIds,
+      leadAgentId,
     })
   }
 }

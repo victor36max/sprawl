@@ -15,6 +15,7 @@ import {
   type ExposureState,
   type FlattenedTreeRow,
   isTerminalAgentStatus,
+  isTerminalRunStatus,
 } from './types'
 
 export interface LineageTreeCallbacks {
@@ -166,20 +167,26 @@ export class LineageTreeRowsComponent implements Component {
     if (row.isStruck) {
       return theme.style(combined, 'Z7', undefined, { strikethrough: true })
     }
-    if (agent.isLeading) {
-      return theme.style(combined, 'Z10', undefined, { bold: true })
-    }
-    if (agent.status === 'sleeping' || agent.status === 'queued') {
-      const styledStatus = theme.style(combined, 'Z8')
+    const isWaiting = agent.status === 'sleeping' || agent.status === 'queued'
+    const styledStatus = agent.isLeading
+      ? theme.style(combined, 'Z10', undefined, { bold: true })
+      : isWaiting
+        ? theme.style(combined, 'Z8')
+        : theme.style(combined, 'Z9')
+
+    if (isWaiting) {
       const unreadMentions = agent.unreadMentions ?? 0
       if (unreadMentions > 0) {
         const mentionLabel = unreadMentions === 1 ? '@' : `@${String(unreadMentions)}`
-        const styledMention = theme.style(mentionLabel, 'FILTRATION', undefined, { bold: true })
+        const mentionToken =
+          this.state.readOnly === true || isTerminalRunStatus(this.state.status)
+            ? 'Z10'
+            : 'FILTRATION'
+        const styledMention = theme.style(mentionLabel, mentionToken, undefined, { bold: true })
         return `${styledMention} ${styledStatus}`
       }
-      return styledStatus
     }
-    return theme.style(combined, 'Z9')
+    return styledStatus
   }
 
   private renderRow(row: FlattenedTreeRow, width: number): string {

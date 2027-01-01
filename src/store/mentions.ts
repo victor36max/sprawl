@@ -153,13 +153,49 @@ export function parseMentionsFromBody(body: string, knownAgentIds?: ReadonlySet<
   return result
 }
 
-function findLeadAgentId(agents: readonly AgentRecord[]): string | null {
+export function findLeadAgentId(
+  agents: readonly Pick<AgentRecord, 'id' | 'parentId' | 'depth' | 'role'>[],
+): string | null {
   for (const agent of agents) {
     if (isLeadCoordinatorAgent(agent)) {
       return agent.id
     }
   }
   return null
+}
+
+type ResolvedTargetToken =
+  | { readonly kind: 'none' }
+  | { readonly kind: 'all' }
+  | { readonly kind: 'agent'; readonly agentId: string }
+
+function resolveTargetToken(
+  raw: string,
+  sender: Pick<AgentRecord, 'id' | 'parentId'> | null,
+  leadAgentId?: string | null,
+): ResolvedTargetToken {
+  const token = normalizeTargetToken(raw)
+  if (token.length === 0) {
+    return { kind: 'none' }
+  }
+  if (token === 'all') {
+    return { kind: 'all' }
+  }
+  if (token === 'parent') {
+    const parentId = sender?.parentId
+    return parentId ? { kind: 'agent', agentId: parentId } : { kind: 'none' }
+  }
+  if (token === 'lead') {
+    const resolvedLeadId = leadAgentId ?? LEAD_COORDINATOR_AGENT_ID
+    if (sender !== null && resolvedLeadId === sender.id) {
+      return { kind: 'none' }
+    }
+    return { kind: 'agent', agentId: resolvedLeadId }
+  }
+  if (sender !== null && token === sender.id) {
+    return { kind: 'none' }
+  }
+  return { kind: 'agent', agentId: token }
 }
 
 /**
@@ -236,20 +272,14 @@ export function resolveMessageAddressing(params: {
   }
 
   const processToken = (token: string): void => {
-    const normalized = normalizeTargetToken(token)
-    if (normalized === 'all') {
+    const resolved = resolveTargetToken(token, sender, leadAgentId)
+    if (resolved.kind === 'all') {
       wakeAll = true
       return
     }
-    if (normalized === 'parent') {
-      addWakeTarget(sender?.parentId)
-      return
+    if (resolved.kind === 'agent') {
+      addWakeTarget(resolved.agentId)
     }
-    if (normalized === 'lead') {
-      addWakeTarget(leadAgentId ?? LEAD_COORDINATOR_AGENT_ID)
-      return
-    }
-    addWakeTarget(normalized)
   }
 
   for (const token of mentionList) {
@@ -305,32 +335,20 @@ export function extractMessageWakeTargeting(
   message: Pick<MessageRecord, 'body' | 'metadata'>,
   sender: Pick<AgentRecord, 'id' | 'parentId'> | null,
   knownAgentIds?: ReadonlySet<string>,
+  leadAgentId?: string | null,
 ): ExtractedMessageTargeting {
   const meta = message.metadata
   let wakeAll = meta?.['wakeAll'] === true
   const wakeTargets = new Set<string>()
 
   const addResolved = (raw: string): void => {
-    const token = normalizeTargetToken(raw)
-    if (token.length === 0) {
-      return
-    }
-    if (token === 'all') {
+    const resolved = resolveTargetToken(raw, sender, leadAgentId)
+    if (resolved.kind === 'all') {
       wakeAll = true
       return
     }
-    if (token === 'parent') {
-      if (sender?.parentId) {
-        wakeTargets.add(sender.parentId)
-      }
-      return
-    }
-    if (token === 'lead') {
-      wakeTargets.add(LEAD_COORDINATOR_AGENT_ID)
-      return
-    }
-    if (sender === null || token !== sender.id) {
-      wakeTargets.add(token)
+    if (resolved.kind === 'agent') {
+      wakeTargets.add(resolved.agentId)
     }
   }
 
@@ -381,8 +399,9 @@ export function shouldChannelMessageWakeAgent(params: {
   readonly message: Pick<MessageRecord, 'senderAgentId' | 'body' | 'metadata'>
   readonly sender: Pick<AgentRecord, 'id' | 'parentId'> | null
   readonly knownAgentIds?: ReadonlySet<string>
+  readonly leadAgentId?: string | null
 }): boolean {
-  const { candidate, channel, message, sender, knownAgentIds } = params
+  const { candidate, channel, message, sender, knownAgentIds, leadAgentId } = params
 
   if (channel.kind === 'dead_ends' || message.metadata?.['nonWake'] === true) {
     return false
@@ -398,7 +417,7 @@ export function shouldChannelMessageWakeAgent(params: {
     return true
   }
 
-  const targeting = extractMessageWakeTargeting(message, sender, knownAgentIds)
+  const targeting = extractMessageWakeTargeting(message, sender, knownAgentIds, leadAgentId)
 
   if (channel.kind === 'findings') {
     if (targeting.wakeAll) {

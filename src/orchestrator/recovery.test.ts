@@ -2446,4 +2446,227 @@ describe('orchestrator/recovery', () => {
 
     expect(winners2).toEqual([acceptedNumeric.id])
   })
+
+  it('re-hydrates unread cross-branch scoped @mentions across crash/pause and sprawl resume, wakes targeted workers once, and clears unread badges on delivery', async () => {
+    const root = makeTempDir('sprawl-rec-cross-mention-')
+    const detection = await detectWorkspace(root)
+    const wm1 = createWorkspaceManager({ runId: 'rec-cross-mention', detection })
+    await wm1.init()
+
+    const dbPath = join(wm1.directories.runDir, 'state.db')
+    const store1 = SprawlStore.open(dbPath)
+    openStores.push(store1)
+
+    const { run, channels } = store1.createRun({
+      id: 'rec-cross-mention',
+      prompt: 'Cross-branch scoped mention WAL recovery',
+      mode: 'non-repo',
+      rootPath: root,
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 10,
+      maxConcurrent: 4,
+    })
+
+    const wsA0 = await wm1.createRootWorkspace('a0')
+    store1.createAgent({
+      id: 'a0',
+      runId: run.id,
+      parentId: null,
+      depth: 0,
+      hypothesis: 'Lead',
+      angle: 'Lead',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'sleeping',
+      workspacePath: wsA0.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+    store1.setChannelOwner(channels.rootScoped.id, 'a0')
+
+    const wsA1 = await wm1.createChildWorkspace('a0', 'a1')
+    const wsA2 = await wm1.createChildWorkspace('a0', 'a2')
+    store1.createAgent({
+      id: 'a1',
+      runId: run.id,
+      parentId: 'a0',
+      depth: 1,
+      hypothesis: 'Branch 1',
+      angle: 'B1',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'sleeping',
+      workspacePath: wsA1.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+    store1.createAgent({
+      id: 'a2',
+      runId: run.id,
+      parentId: 'a0',
+      depth: 1,
+      hypothesis: 'Branch 2',
+      angle: 'B2',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'sleeping',
+      workspacePath: wsA2.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    const chA1 = store1.createScopedChannelForParent(run.id, 'a1')
+    const chA2 = store1.createScopedChannelForParent(run.id, 'a2')
+    const wsA11 = await wm1.createChildWorkspace('a1', 'a1.1')
+    const wsA21 = await wm1.createChildWorkspace('a2', 'a2.1')
+    const wsA22 = await wm1.createChildWorkspace('a2', 'a2.2')
+
+    // a1.1 is mid-turn (orphaned 'running' on crash -> reset to 'queued')
+    store1.createAgent({
+      id: 'a1.1',
+      runId: run.id,
+      parentId: 'a1',
+      depth: 2,
+      hypothesis: 'Sub 1.1',
+      angle: 'S1.1',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'running',
+      workspacePath: wsA11.path,
+      scopedChannelId: chA1.id,
+    })
+    // a2.1 and a2.2 are sleeping in #cohort-a2 (NOT subscribed to #root)
+    store1.createAgent({
+      id: 'a2.1',
+      runId: run.id,
+      parentId: 'a2',
+      depth: 2,
+      hypothesis: 'Sub 2.1',
+      angle: 'S2.1',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'sleeping',
+      workspacePath: wsA21.path,
+      scopedChannelId: chA2.id,
+    })
+    store1.createAgent({
+      id: 'a2.2',
+      runId: run.id,
+      parentId: 'a2',
+      depth: 2,
+      hypothesis: 'Sub 2.2',
+      angle: 'S2.2',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'sleeping',
+      workspacePath: wsA22.path,
+      scopedChannelId: chA2.id,
+    })
+
+    // Advance watermarks for subscribed #root members so only the cross-branch targets remain unread
+    const crossMsg = store1.postChannelMessage({
+      runId: run.id,
+      channelId: channels.rootScoped.id,
+      senderAgentId: 'a1',
+      senderLabel: 'a1 (pi)',
+      body: 'Cross-branch ping for @a2.1 and @a1.1: verify framing checksum',
+      metadata: { mentions: ['a2.1', 'a1.1'], wakeTargets: ['a2.1', 'a1.1'] },
+    })
+    store1.advanceMessageReadWatermark('a0', channels.rootScoped.id, crossMsg.id)
+    store1.advanceMessageReadWatermark('a2', channels.rootScoped.id, crossMsg.id)
+
+    // Pre-crash unread mention counts show badges for both targeted unsubscribed workers
+    const preResumeBadges = store1.countUnreadMentionsForAgents(run.id, ['a2.1', 'a1.1', 'a2.2'])
+    expect(preResumeBadges.get('a2.1')).toBe(1)
+    expect(preResumeBadges.get('a1.1')).toBe(1)
+    expect(preResumeBadges.get('a2.2')).toBeUndefined()
+
+    // Simulate hard crash & process restart: close DB and reopen fresh WorkspaceManager + Store + Router
+    store1.close()
+    const store2 = SprawlStore.open(dbPath)
+    openStores.push(store2)
+    const wm2 = createWorkspaceManager({ runId: 'rec-cross-mention', detection })
+    await wm2.init()
+
+    const { run: resumedRun } = initializeResumedRunRecord({
+      store: store2,
+      workspaceManager: wm2,
+      runId: run.id,
+    })
+    expect(store2.getAgent('a1.1')?.status).toBe('queued')
+    expect(store2.getAgent('a2.1')?.status).toBe('sleeping')
+
+    const routerWakes: string[] = []
+    const scheduledWakes: string[] = []
+    const scheduledLaunches: string[] = []
+    const router2 = new MessageRouter({
+      store: store2,
+      runId: run.id,
+      onWakeAgent: (req) => routerWakes.push(req.agentId),
+    })
+    const wd2 = new SwarmWatchdog({ store: store2, runId: run.id, startedAtMs: 0 })
+    const eval2 = trackEvaluator(
+      new ProposalEvaluator({
+        runId: run.id,
+        store: store2,
+        router: router2,
+        watchdog: wd2,
+        callbacks: {
+          emit: () => {},
+          isRunActive: () => true,
+          onScheduleWake: (id) => scheduledWakes.push(id),
+          onRequestQuiescenceCheck: () => {},
+          onImmediateWinner: async () => {},
+        },
+      }),
+    )
+
+    await recoverResumedRunState({
+      store: store2,
+      workspaceManager: wm2,
+      config: CONFIG,
+      run: resumedRun,
+      router: router2,
+      evaluator: eval2,
+      watchdog: wd2,
+      emit: () => {},
+      scheduleLaunch: (id) => scheduledLaunches.push(id),
+      scheduleWake: (id) => scheduledWakes.push(id),
+    })
+
+    // Rehydration must not double-wake via onWakeAgent; recovery wakes sleeping a2.1 once and launches queued a1.1
+    expect(routerWakes).toEqual([])
+    expect(scheduledWakes).toEqual(['a2.1'])
+    expect(scheduledLaunches).toEqual(['a1.1'])
+    expect(router2.hasPendingDirectPrompts('a2.1')).toBe(true)
+    expect(router2.hasPendingDirectPrompts('a1.1')).toBe(true)
+    expect(router2.hasPendingDirectPrompts('a2.2')).toBe(false)
+
+    // Re-running rehydration is idempotent before consumption
+    expect(router2.rehydrateUnreadCrossBranchMentions()).toEqual([])
+
+    // Delivering wake digests to a2.1 and a1.1 includes the bridged #root message and clears SQLite watermarks
+    const digestA21 = router2.drainWakeDigest('a2.1')
+    expect(digestA21.action).toBe('send_turn')
+    if (digestA21.action === 'send_turn') {
+      expect(digestA21.directPrompts).toHaveLength(1)
+      expect(digestA21.directPrompts[0]).toContain('#root')
+      expect(digestA21.directPrompts[0]).toContain('verify framing checksum')
+    }
+
+    const digestA11 = router2.drainWakeDigest('a1.1')
+    expect(digestA11.action).toBe('send_turn')
+    if (digestA11.action === 'send_turn') {
+      expect(digestA11.directPrompts).toHaveLength(1)
+      expect(digestA11.directPrompts[0]).toContain('verify framing checksum')
+    }
+
+    expect(store2.getMessageReadWatermark('a2.1', channels.rootScoped.id)).toBe(crossMsg.id)
+    expect(store2.getMessageReadWatermark('a1.1', channels.rootScoped.id)).toBe(crossMsg.id)
+    expect(store2.countUnreadMentionsForAgents(run.id, ['a2.1', 'a1.1', 'a2.2']).size).toBe(0)
+
+    // Subsequent resume sees zero unread cross-branch mentions and does not re-wake either worker
+    const router3 = new MessageRouter({ store: store2, runId: run.id, onWakeAgent: () => {} })
+    expect(router3.rehydrateUnreadCrossBranchMentions()).toEqual([])
+    expect(router3.hasPendingWork('a2.1')).toBe(false)
+    expect(router3.hasPendingWork('a1.1')).toBe(false)
+  })
 })

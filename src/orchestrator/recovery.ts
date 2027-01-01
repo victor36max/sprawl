@@ -368,6 +368,8 @@ export async function recoverResumedRunState(params: {
     watchdog?.ignoreProposals(closedProposalIds)
   }
 
+  router.rehydrateUnreadCrossBranchMentions()
+
   for (const agent of existingWorkers) {
     if (agent.status === 'queued') {
       scheduleLaunch(agent.id, true)

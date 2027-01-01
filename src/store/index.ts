@@ -30,10 +30,12 @@ import {
   getSubscribedChannelsForAgent,
   listChannelMessages,
   listUnreadChannelMessages,
+  listUnreadCrossBranchMentions,
   postMessage,
   readMessages,
   setChannelOwner,
   type UnreadChannelMessage,
+  type UnreadCrossBranchMention,
 } from '@/store/channel-message-repo'
 import {
   getDatabasePragmas,
@@ -326,6 +328,10 @@ export class SprawlStore implements Disposable {
 
   countUnreadMentionsForAgents(runId: string, agentIds: readonly string[]): Map<string, number> {
     return countUnreadMentionsForAgents(this.db, runId, agentIds)
+  }
+
+  listUnreadCrossBranchMentions(runId: string): UnreadCrossBranchMention[] {
+    return listUnreadCrossBranchMentions(this.db, runId)
   }
 
   createProposal(input: CreateProposalInput): ProposalRecord {
