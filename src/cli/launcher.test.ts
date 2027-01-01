@@ -316,8 +316,9 @@ describe('cli/launcher', () => {
       },
       onOrchestratorCreated: (orchestrator) => {
         orchestrator.onEvent((event) => {
-          if (event.type === 'run_finished') {
+          if (event.type === 'deliverable_ready') {
             setTimeout(() => {
+              term2.sendInput('\t')
               term2.sendInput('q')
             }, 15)
           }
@@ -327,7 +328,7 @@ describe('cli/launcher', () => {
 
     expect(launchRes.exitCode).toBe(0)
     expect(launchRes.runId).toBe('run-from-launcher')
-    expect(launchRes.orchestratorResult?.outcome).toBe('accepted')
+    expect(launchRes.stdout).toContain('SPRAWL COMPLETE · run-from-launcher')
 
     // 3. Test Resuming a paused run from Recent Runs via Enter
     const pausedRunDir = resolveRunDirectory('run-paused-resume', { cwd: projectDir, homeDir })
@@ -364,8 +365,9 @@ describe('cli/launcher', () => {
       },
       onOrchestratorCreated: (orchestrator) => {
         orchestrator.onEvent((event) => {
-          if (event.type === 'run_finished') {
+          if (event.type === 'deliverable_ready') {
             setTimeout(() => {
+              term3.sendInput('\t')
               term3.sendInput('q')
             }, 15)
           }
@@ -375,7 +377,7 @@ describe('cli/launcher', () => {
 
     expect(resumeRes.exitCode).toBe(0)
     expect(resumeRes.runId).toBe('run-paused-resume')
-    expect(resumeRes.orchestratorResult?.outcome).toBe('accepted')
+    expect(resumeRes.stdout).toContain('SPRAWL COMPLETE · run-paused-resume')
   })
 
   it('respects cleared maxTime and maxCost from Launcher even when persisted in config.json and tolerates legacy keys', () => {
@@ -617,10 +619,11 @@ describe('cli/launcher', () => {
       },
       onOrchestratorCreated: (orchestrator) => {
         orchestrator.onEvent((event) => {
-          if (event.type === 'run_finished') {
+          if (event.type === 'deliverable_ready') {
             setTimeout(() => {
+              term.sendInput('\t')
               term.sendInput('q')
-            }, 15)
+            }, 25)
           }
         })
       },
@@ -628,7 +631,7 @@ describe('cli/launcher', () => {
 
     expect(result.exitCode).toBe(0)
     expect(result.runId).toBe('run-completed-followup')
-    expect(result.orchestratorResult?.outcome).toBe('accepted')
+    expect(result.stdout).toContain('SPRAWL COMPLETE · run-completed-followup')
   })
 
   it('adds a second agy profile via VirtualTerminal, picks a discovered model, sets thinking level, and auto-persists without Ctrl+S', async () => {
@@ -840,10 +843,11 @@ describe('cli/launcher', () => {
           if (event.type === 'run_started') {
             capturedPrompts.push(event.run.prompt)
           }
-          if (event.type === 'run_finished') {
+          if (event.type === 'deliverable_ready') {
             setTimeout(() => {
               if (idx === 1) {
-                // Toggle theme from dark -> light in live Settings overlay before returning to Launcher
+                // Switch to Nav mode, toggle theme from dark -> light in live Settings overlay before returning to Launcher
+                term.sendInput('\t')
                 term.sendInput('c')
                 for (let i = 0; i < 5; i += 1) {
                   term.sendInput('\u001b[B')
@@ -852,10 +856,11 @@ describe('cli/launcher', () => {
                 term.sendInput('\u001b') // close settings
                 term.sendInput('n') // [n] Launcher
               } else {
-                // Run 2 completes -> press 'q' to exit cleanly with preserved summary
+                // Run 2 delivered -> switch to Nav mode and press 'q' to exit cleanly with preserved summary
+                term.sendInput('\t')
                 term.sendInput('q')
               }
-            }, 15)
+            }, 25)
           }
         })
       },
@@ -863,7 +868,7 @@ describe('cli/launcher', () => {
 
     expect(res.exitCode).toBe(0)
     expect(res.runId).toBe('run-loop-second')
-    expect(res.orchestratorResult?.outcome).toBe('accepted')
+    expect(res.stdout).toContain('SPRAWL COMPLETE · run-loop-second')
     expect(launcherIterations).toBe(2)
     expect(launcherActiveTabs).toEqual(['new-run', 'new-run'])
     expect(launcherThemes).toEqual([
@@ -1005,8 +1010,8 @@ describe('cli/launcher', () => {
           })
         } else if (iter === 3) {
           expect(launcher.getActiveTab()).toBe('new-run')
-          const completedEntry = recent.find((r) => r.id === 'run-midrun-pause')
-          sawCompletedRunInRecent = completedEntry?.status === 'completed'
+          const resumedEntry = recent.find((r) => r.id === 'run-midrun-pause')
+          sawCompletedRunInRecent = resumedEntry !== undefined
           queueMicrotask(() => {
             term.sendInput('\u0003') // Ctrl+C Quit Launcher cleanly
           })
@@ -1016,9 +1021,10 @@ describe('cli/launcher', () => {
         midRunTuiCount += 1
         const runNum = midRunTuiCount
         if (runNum === 1) {
-          // Wait for worker to be running, then test n -> Esc (cancel) followed by n -> y (confirm pause & return)
+          // Wait for worker to be running, switch to Nav mode, then test n -> Esc (cancel) followed by n -> y (confirm pause & return)
           const waitForRunning = (): void => {
             if (bridge.app.getState().agents.some((a) => a.status === 'running')) {
+              term.sendInput('\t')
               term.sendInput('n')
               expect(bridge.app.isReturnConfirmOpen()).toBe(true)
               term.sendInput('\u001b') // cancel -> run continues uninterrupted
@@ -1040,11 +1046,12 @@ describe('cli/launcher', () => {
       onOrchestratorCreated: (orchestrator) => {
         if (midRunTuiCount >= 1) {
           orchestrator.onEvent((event) => {
-            if (event.type === 'run_finished' && event.outcome === 'accepted') {
+            if (event.type === 'deliverable_ready') {
               setTimeout(() => {
-                // Return to Launcher after resumed run completes
+                // Return to Launcher after resumed run delivers its solution
+                term.sendInput('\t')
                 term.sendInput('n')
-              }, 15)
+              }, 25)
             }
           })
         }
@@ -1094,10 +1101,11 @@ describe('cli/launcher', () => {
       runIdFactory: () => 'run-direct-return',
       onOrchestratorCreated: (orchestrator) => {
         orchestrator.onEvent((event) => {
-          if (event.type === 'run_finished') {
+          if (event.type === 'deliverable_ready') {
             setTimeout(() => {
+              term.sendInput('\t')
               term.sendInput('n') // Return directly from direct run into Launcher
-            }, 15)
+            }, 25)
           }
         })
       },
@@ -1187,10 +1195,11 @@ describe('cli/launcher', () => {
       },
       onOrchestratorCreated: (orchestrator) => {
         orchestrator.onEvent((event) => {
-          if (event.type === 'run_finished') {
+          if (event.type === 'deliverable_ready') {
             setTimeout(() => {
-              term.sendInput('n') // Return to Launcher after follow-up completes
-            }, 15)
+              term.sendInput('\t')
+              term.sendInput('n') // Return to Launcher after follow-up delivers
+            }, 25)
           }
         })
       },
@@ -1290,10 +1299,11 @@ describe('cli/launcher', () => {
       },
       onOrchestratorCreated: (orchestrator) => {
         orchestrator.onEvent((event) => {
-          if (event.type === 'run_finished') {
+          if (event.type === 'deliverable_ready') {
             setTimeout(() => {
-              term.sendInput('n') // Return to Launcher after run completes
-            }, 15)
+              term.sendInput('\t')
+              term.sendInput('n') // Return to Launcher after run delivers
+            }, 25)
           }
         })
       },

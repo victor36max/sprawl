@@ -852,4 +852,184 @@ describe('cli/tui-projection', () => {
       store.close()
     }
   })
+
+  it('projects unified [1] Chat human turns, a0 replies, swarm milestones, and Deliverable cards with diffStats for live and inspect views', () => {
+    const root = makeTempDir('sprawl-proj-chat-timeline-')
+    const runDir = resolveRunDirectory('run-proj-chat', { cwd: root, homeDir: root })
+    let tick = Date.parse('2027-01-01T11:00:00.000Z')
+    const store = SprawlStore.openForRunDir(runDir, {
+      clock: () => {
+        tick += 60_000
+        return new Date(tick)
+      },
+    })
+
+    try {
+      const { run, channels } = store.createRun({
+        id: 'run-proj-chat',
+        prompt: 'Build unified chat timeline',
+        mode: 'repo',
+        workspaceMode: 'worktree',
+        rootPath: root,
+        branchFactor: 2,
+        maxDepth: 2,
+        maxAgents: 6,
+        maxConcurrent: 3,
+      })
+
+      const a0 = store.createAgent({
+        id: 'a0',
+        runId: run.id,
+        depth: 0,
+        hypothesis: 'Root lead',
+        angle: 'Lead',
+        profileName: 'pi-lead',
+        harness: 'pi',
+        status: 'sleeping',
+        workspacePath: root,
+        scopedChannelId: channels.rootScoped.id,
+      })
+
+      store.createAgent({
+        id: 'a1',
+        runId: run.id,
+        parentId: 'a0',
+        depth: 1,
+        hypothesis: 'Latency child',
+        angle: 'Latency',
+        profileName: 'claude',
+        harness: 'claude',
+        status: 'completed',
+        workspacePath: root,
+        scopedChannelId: channels.rootScoped.id,
+      })
+
+      store.postChannelMessage({
+        runId: run.id,
+        channelId: channels.rootScoped.id,
+        senderAgentId: null,
+        senderLabel: 'human',
+        body: 'Steer toward latency optimization',
+        metadata: { kind: 'human_message', delivery: 'steered', targetAgentId: 'a0' },
+      })
+
+      store.appendEvent({
+        runId: run.id,
+        agentId: 'a0',
+        kind: 'children_spawned',
+        payload: { parentId: 'a0', childIds: ['a1', 'a2'] },
+      })
+
+      store.postChannelMessage({
+        runId: run.id,
+        channelId: channels.findings.id,
+        senderAgentId: 'a1',
+        senderLabel: 'a1',
+        body: 'Measured 41% p99 drop.',
+      })
+
+      store.appendEvent({
+        runId: run.id,
+        agentId: 'a1',
+        kind: 'branch_completed',
+        payload: { targetAgentId: 'a1', completedAgentIds: ['a1'], summary: null },
+      })
+
+      store.postChannelMessage({
+        runId: run.id,
+        channelId: channels.rootScoped.id,
+        senderAgentId: a0.id,
+        senderLabel: 'a0 (pi-lead)',
+        body: 'Verified **a1** findings; ready to promote.',
+        metadata: { kind: 'lead_reply' },
+      })
+
+      const proposal = store.createProposal({
+        id: 'prop-chat-1',
+        runId: run.id,
+        agentId: a0.id,
+        summary: 'Optimized queue batching and added regression tests.',
+        artifacts: ['bench.json'],
+      })
+      store.recordProposalHumanDecision(proposal.id, 'accepted')
+      store.setRunWinnerProposal(run.id, proposal.id)
+
+      store.appendEvent({
+        runId: run.id,
+        agentId: a0.id,
+        kind: 'deliverable_ready',
+        payload: {
+          proposalId: proposal.id,
+          agentId: a0.id,
+          checkpointNumber: 1,
+          reportPath: '/tmp/SPRAWL_REPORT.md',
+          promotionTarget: 'branch sprawl/run-proj-chat',
+          diffStats: { filesChanged: 2, insertions: 45, deletions: 10, files: ['src/q.ts'] },
+        },
+      })
+
+      store.postChannelMessage({
+        runId: run.id,
+        channelId: channels.rootScoped.id,
+        senderAgentId: a0.id,
+        senderLabel: 'a0 (pi-lead)',
+        body: 'Optimized queue batching',
+        metadata: {
+          kind: 'deliverable_ready',
+          proposalId: proposal.id,
+          checkpointNumber: 1,
+          promotionTarget: 'branch sprawl/run-proj-chat',
+          reportPath: '/tmp/SPRAWL_REPORT.md',
+          artifacts: ['bench.json'],
+        },
+      })
+
+      store.postChannelMessage({
+        runId: run.id,
+        channelId: channels.rootScoped.id,
+        senderAgentId: null,
+        senderLabel: 'system',
+        body: 'Interrupted a0',
+        metadata: { kind: 'agent_interrupted', agentId: 'a0', activeChildIds: ['a2'] },
+      })
+
+      store.postChannelMessage({
+        runId: run.id,
+        channelId: channels.rootScoped.id,
+        senderAgentId: null,
+        senderLabel: 'system',
+        body: 'Stopped a0 and 1 child',
+        metadata: { kind: 'active_stopped', leadAgentId: 'a0', stoppedChildIds: ['a2'] },
+      })
+
+      const inspectState = buildReadOnlyInspectState(
+        store,
+        runDir,
+        store.getRun(run.id)!,
+        tick + 30_000,
+      )
+      expect(inspectState.readOnly).toBe(true)
+      expect(inspectState.completion?.promotionTarget).toBe('branch sprawl/run-proj-chat')
+      expect(inspectState.completion?.diffStats?.filesChanged).toBe(2)
+
+      const kinds = inspectState.channelMessages.map((m) => m.chatKind)
+      expect(kinds).toEqual([
+        'human',
+        'milestone',
+        'milestone',
+        'lead_reply',
+        'deliverable',
+        'milestone',
+        'milestone',
+      ])
+      expect(inspectState.channelMessages[0]?.deliveryStatus).toBe('steered')
+      expect(inspectState.channelMessages[1]?.body).toBe('a0 spawned a1, a2')
+      expect(inspectState.channelMessages[2]?.body).toBe('a1 completed · findings posted')
+      expect(inspectState.channelMessages[4]?.deliverable?.diffStats?.insertions).toBe(45)
+      expect(inspectState.channelMessages[5]?.body).toContain('a0 interrupted by user')
+      expect(inspectState.channelMessages[6]?.body).toBe('Stopped a0 + 1 child')
+    } finally {
+      store.close()
+    }
+  })
 })

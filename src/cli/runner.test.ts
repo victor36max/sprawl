@@ -495,14 +495,23 @@ if (agentId === 'a0') {
         },
         onOrchestratorCreated: (orchestrator: SwarmOrchestrator) => {
           orchestrator.onEvent((event: OrchestratorEvent) => {
-            if (event.type === 'run_finished') {
+            if (event.type === 'deliverable_ready') {
               setTimeout(() => {
                 if (tuiBridgeRef !== undefined) {
+                  // Deliverable card is visible inline in [1] Chat, and Alt+5 opens [5] Result
+                  const chatScreen = tuiBridgeRef.app
+                    .renderFrame(120, 30)
+                    .map(stripTerminalSequences)
+                    .join('\n')
+                  expect(chatScreen).toContain('DELIVERABLE')
+                  expect(chatScreen).toContain('[5] Open in Result')
+                  terminal.sendInput('\x1b5')
                   resultScreenText = tuiBridgeRef.app
                     .renderFrame(120, 30)
                     .map(stripTerminalSequences)
                     .join('\n')
                 }
+                terminal.sendInput('\t')
                 terminal.sendInput('q')
               }, 25)
             }
@@ -539,7 +548,7 @@ if (agentId === 'a0') {
     expect(statusRes.exitCode).toBe(0)
     const statusJson = z
       .object({
-        run: z.object({ status: z.string() }),
+        run: z.object({ status: z.string(), winnerProposalId: z.string().nullable() }),
         proposals: z.array(
           z.object({
             agentId: z.string(),
@@ -548,7 +557,7 @@ if (agentId === 'a0') {
         ),
       })
       .parse(JSON.parse(statusRes.stdout))
-    expect(statusJson.run.status).toBe('completed')
+    expect(statusJson.run.winnerProposalId).not.toBeNull()
     expect(
       statusJson.proposals.some((p) => p.agentId === 'a0' && p.humanDecision === 'accepted'),
     ).toBe(true)
@@ -622,6 +631,7 @@ if (agentId === 'a0') {
             ) {
               sentQuit = true
               setTimeout(() => {
+                terminal.sendInput('\t')
                 terminal.sendInput('q')
               }, 20)
             }
@@ -711,7 +721,8 @@ if (agentId === 'a0') {
             ) {
               sentClearAndPause = true
               setTimeout(() => {
-                // Open in-run 'c' Settings overlay, clear Max time (index 2) & Max cost (index 3) via "none"
+                // Switch to Nav mode via Tab, open in-run 'c' Settings overlay, clear Max time (index 2) & Max cost (index 3) via "none"
+                terminal.sendInput('\t')
                 terminal.sendInput('c')
                 terminal.sendInput('\u001b[B')
                 terminal.sendInput('\u001b[B')
@@ -767,8 +778,9 @@ if (agentId === 'a0') {
               ...(settings?.maxCost !== undefined ? { maxCost: settings.maxCost } : {}),
             }
           }
-          if (event.type === 'run_finished') {
+          if (event.type === 'deliverable_ready') {
             setTimeout(() => {
+              resumeTerminal.sendInput('\t')
               resumeTerminal.sendInput('q')
             }, 25)
           }
@@ -786,7 +798,7 @@ if (agentId === 'a0') {
     )
     try {
       const persistedRun = persistedStore.getRun(runId)
-      expect(persistedRun?.status).toBe('completed')
+      expect(persistedRun?.winnerProposalId).not.toBeNull()
       expect(persistedRun?.config['maxTimeMs']).toBeNull()
       expect(persistedRun?.config['maxCost']).toBeNull()
     } finally {
@@ -1035,6 +1047,7 @@ execFileSync('sprawl-ctl', ['propose-solution', '--summary', 'Completed with upd
             ) {
               sentQuit = true
               setTimeout(() => {
+                terminal.sendInput('\t')
                 terminal.sendInput('q')
               }, 20)
             }
@@ -1367,10 +1380,10 @@ console.log(JSON.stringify({ type: 'text', text: 'Done turn.' }))
       profiles: { 'worker-a': { harness: 'shell', command: agentScript } },
     })
 
-    // 1. Interactive TUI stays open after Wave 1 completion -> user presses [f] -> follow-up completes -> user presses [q]
+    // 1. Continuous interactive TUI stays open after Deliverable 1 -> user types directly in Composer -> Deliverable 2 arrives without restarting the run -> Tab + q exits cleanly
     const runId = 'run-e2e-followup'
     const terminal = new VirtualTerminal({ columns: 120, rows: 30 })
-    let finishedWaves = 0
+    let deliverableCount = 0
     let bridgeRef: TuiOrchestratorBridge | undefined
 
     const interactiveRes = await runCli(
@@ -1387,24 +1400,26 @@ console.log(JSON.stringify({ type: 'text', text: 'Done turn.' }))
         },
         onOrchestratorCreated: (orchestrator) => {
           orchestrator.onEvent((event) => {
-            if (event.type !== 'run_finished') {
+            if (event.type !== 'deliverable_ready') {
               return
             }
-            finishedWaves += 1
-            const wave = finishedWaves
+            deliverableCount += 1
+            const checkpoint = deliverableCount
             setTimeout(() => {
-              if (wave === 1) {
+              if (checkpoint === 1) {
                 const screen = bridgeRef?.app
                   .renderFrame(120, 30)
                   .map(stripTerminalSequences)
                   .join('\n')
-                expect(screen).toContain('Follow up a0')
-                terminal.sendInput('f')
+                expect(screen).toContain('DELIVERABLE')
+                expect(screen).toContain('To: a0 ▾')
+                // Composer is already focused: type follow-up directly and press Enter
                 for (const ch of 'in-tui second turn') {
                   terminal.sendInput(ch)
                 }
                 terminal.sendInput('\r')
               } else {
+                terminal.sendInput('\t')
                 terminal.sendInput('q')
               }
             }, 25)
@@ -1414,7 +1429,7 @@ console.log(JSON.stringify({ type: 'text', text: 'Done turn.' }))
     )
 
     expect(interactiveRes.exitCode).toBe(0)
-    expect(finishedWaves).toBe(2)
+    expect(deliverableCount).toBe(2)
     expect(interactiveRes.stdout).toContain(`SPRAWL COMPLETE · ${runId}`)
     expect(interactiveRes.stdout).toContain('Updated in-TUI follow-up answer')
 

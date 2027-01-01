@@ -10,12 +10,10 @@ import {
   wrapTextWithAnsi,
 } from '@earendil-works/pi-tui'
 import {
-  findChannelWorkingAgent,
-  formatLiveElapsedSeconds,
-  renderChannelWorkingStatusLine,
-  resolveAgentLiveActivity,
-} from './exposure-cadence'
-import { findHitAt, findPlainTextSpan, type HitSpan, isLeftClick, mouseHandled } from './mouse-hit'
+  ChatHeaderStripComponent,
+  ChatTimelineView,
+  type ChatTimelineViewOptions,
+} from './chat-view'
 import {
   type ResultFooterAction,
   ResultFooterStripComponent,
@@ -37,6 +35,12 @@ import {
   PROSE_MAX_MEASURE,
   type ViewportBreakpoint,
 } from './types'
+
+export {
+  ChatHeaderStripComponent as ChannelHeaderStripComponent,
+  ChatTimelineView as ChannelInspectorView,
+  type ChatTimelineViewOptions as ChannelInspectorViewOptions,
+}
 
 export interface InspectorUnreadCounts {
   readonly channel: number
@@ -122,9 +126,9 @@ export class InspectorTabBarComponent implements Component {
       {
         id: 'channel',
         key: '1',
-        wideLabel: 'Channel',
-        mediumLabel: 'Chan',
-        narrowLabel: 'Chan',
+        wideLabel: 'Chat',
+        mediumLabel: 'Chat',
+        narrowLabel: 'Chat',
         ultraCompactLabel: 'Ch',
         count: this.unread.channel,
       },
@@ -407,256 +411,6 @@ function renderEmptySheet(
   return lines
 }
 
-function resolveScopedChannelLabel(selectedAgent: AgentNodeView | undefined): string {
-  if (!selectedAgent) {
-    return '#global'
-  }
-  if (selectedAgent.scopedChannelName && selectedAgent.scopedChannelName.trim().length > 0) {
-    return selectedAgent.scopedChannelName.trim()
-  }
-  if (selectedAgent.parentId !== null) {
-    return `#cohort-${selectedAgent.parentId}`
-  }
-  return '#root'
-}
-
-function renderChannelBannerLine(
-  selectedAgent: AgentNodeView | undefined,
-  theme: ExposureTheme,
-  safeWidth: number,
-): string {
-  const agentBanner = selectedAgent
-    ? `${theme.style('CHANNEL', 'Z8')} · ${theme.style(selectedAgent.id, 'Z10', undefined, { bold: true })} ${theme.style(`[${selectedAgent.harness}]`, 'Z8')} ${theme.style(selectedAgent.hypothesis, 'Z9')}`
-    : `${theme.style('CHANNEL', 'Z8')} · ${theme.style('#global', 'Z10', undefined, { bold: true })}`
-  return theme.paintLine(` ${agentBanner}`, safeWidth, 'Z2')
-}
-
-export class ChannelHeaderStripComponent implements Component {
-  private selectedAgent: AgentNodeView | undefined
-  private readonly theme: ExposureTheme
-  private cachedWidth: number | undefined
-  private cachedLines: readonly string[] | undefined
-
-  constructor(selectedAgent: AgentNodeView | undefined, theme: ExposureTheme) {
-    this.selectedAgent = selectedAgent
-    this.theme = theme
-  }
-
-  setAgent(selectedAgent: AgentNodeView | undefined): void {
-    if (this.selectedAgent === selectedAgent) {
-      return
-    }
-    this.selectedAgent = selectedAgent
-    this.invalidate()
-  }
-
-  invalidate(): void {
-    this.cachedWidth = undefined
-    this.cachedLines = undefined
-  }
-
-  render(width: number): readonly string[] {
-    const safeWidth = Math.max(1, Math.floor(width))
-    if (this.cachedLines !== undefined && this.cachedWidth === safeWidth) {
-      return this.cachedLines
-    }
-    this.cachedWidth = safeWidth
-    this.cachedLines = [renderChannelBannerLine(this.selectedAgent, this.theme, safeWidth)]
-    return this.cachedLines
-  }
-}
-
-export interface ChannelInspectorViewOptions {
-  readonly includeHeader?: boolean
-  readonly getMinRows?: () => number
-  readonly nowMs?: () => number
-  readonly onJumpToStream?: () => void
-}
-
-export class ChannelInspectorView implements Component {
-  private state: ExposureState
-  private selectedAgent: AgentNodeView | undefined
-  private readonly theme: ExposureTheme
-  private readonly includeHeader: boolean
-  private readonly getMinRows: (() => number) | undefined
-  private readonly nowMs: () => number
-  private readonly onJumpToStream: (() => void) | undefined
-  private streamJumpHits: readonly HitSpan<'stream'>[] = []
-  private cachedWidth: number | undefined
-  private cachedMinRows: number | undefined
-  private cachedWorkingKey: string | undefined
-  private cachedLines: readonly string[] | undefined
-
-  constructor(
-    state: ExposureState,
-    selectedAgent: AgentNodeView | undefined,
-    theme: ExposureTheme,
-    options: ChannelInspectorViewOptions = {},
-  ) {
-    this.state = state
-    this.selectedAgent = selectedAgent
-    this.theme = theme
-    this.includeHeader = options.includeHeader ?? true
-    this.getMinRows = options.getMinRows
-    this.nowMs = options.nowMs ?? (() => Date.now())
-    this.onJumpToStream = options.onJumpToStream
-  }
-
-  handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
-    if (!isLeftClick(event) || findHitAt(this.streamJumpHits, event.x, event.y) === undefined) {
-      return undefined
-    }
-    this.onJumpToStream?.()
-    return mouseHandled()
-  }
-
-  setState(state: ExposureState, selectedAgent: AgentNodeView | undefined): void {
-    if (this.state === state && this.selectedAgent === selectedAgent) {
-      return
-    }
-    this.state = state
-    this.selectedAgent = selectedAgent
-    this.invalidate()
-  }
-
-  private computeWorkingKey(now: number): string | undefined {
-    const workingAgent = findChannelWorkingAgent(this.state, this.selectedAgent)
-    if (workingAgent === undefined) {
-      return undefined
-    }
-    const activity = resolveAgentLiveActivity(workingAgent, this.state.streamEntries, now)
-    return `${workingAgent.id}:${workingAgent.harness}:${formatLiveElapsedSeconds(activity.workingElapsedMs)}`
-  }
-
-  refreshClock(): boolean {
-    const nextKey = this.computeWorkingKey(this.nowMs())
-    if (nextKey === this.cachedWorkingKey) {
-      return false
-    }
-    this.invalidate()
-    return true
-  }
-
-  invalidate(): void {
-    this.cachedWidth = undefined
-    this.cachedMinRows = undefined
-    this.cachedWorkingKey = undefined
-    this.cachedLines = undefined
-  }
-
-  render(width: number): readonly string[] {
-    const safeWidth = Math.max(1, Math.floor(width))
-    const minRows = Math.max(0, Math.floor(this.getMinRows?.() ?? 0))
-    const now = this.nowMs()
-    const workingAgent = findChannelWorkingAgent(this.state, this.selectedAgent)
-    const workingActivity =
-      workingAgent !== undefined
-        ? resolveAgentLiveActivity(workingAgent, this.state.streamEntries, now)
-        : undefined
-    const workingKey =
-      workingAgent !== undefined && workingActivity !== undefined
-        ? `${workingAgent.id}:${workingAgent.harness}:${formatLiveElapsedSeconds(workingActivity.workingElapsedMs)}`
-        : undefined
-    if (
-      this.cachedLines !== undefined &&
-      this.cachedWidth === safeWidth &&
-      this.cachedMinRows === minRows &&
-      this.cachedWorkingKey === workingKey
-    ) {
-      return this.cachedLines
-    }
-
-    const { theme, state, selectedAgent } = this
-    const lines: string[] = []
-
-    if (this.includeHeader) {
-      lines.push(renderChannelBannerLine(selectedAgent, theme, safeWidth))
-    }
-    lines.push(theme.paintLine('', safeWidth, 'Z3'))
-
-    const scopedId = selectedAgent?.scopedChannelId
-    const filtered = state.channelMessages.filter((msg) => {
-      if (msg.channelKind === 'global') {
-        return true
-      }
-      if (!selectedAgent) {
-        return true
-      }
-      if (scopedId && msg.channelId === scopedId) {
-        return true
-      }
-      return msg.agentId === selectedAgent.id
-    })
-
-    if (filtered.length === 0) {
-      const channelLabel = resolveScopedChannelLabel(selectedAgent)
-      const crossTabParts: string[] = []
-      if (state.findings.length > 0) {
-        crossTabParts.push(`${String(state.findings.length)} in [2] #findings`)
-      }
-      if (state.deadEnds.length > 0) {
-        crossTabParts.push(`${String(state.deadEnds.length)} in [3] #dead-ends`)
-      }
-
-      if (crossTabParts.length > 0) {
-        const summaryLine = selectedAgent
-          ? `No scoped messages in ${channelLabel} yet — ${crossTabParts.join(', ')}.`
-          : `No #global messages yet — ${crossTabParts.join(', ')}.`
-        const tabHint =
-          state.findings.length > 0 && state.deadEnds.length > 0
-            ? 'Press [2] or [3] to inspect active boards, or [s] to steer #global or the selected branch.'
-            : state.findings.length > 0
-              ? 'Press [2] to inspect #findings, or [s] to steer #global or the selected branch.'
-              : 'Press [3] to inspect #dead-ends, or [s] to steer #global or the selected branch.'
-        lines.push(
-          ...renderEmptySheet('Awaiting cohort dialogue', tabHint, safeWidth, theme, summaryLine),
-        )
-      } else {
-        const emptyGuidance = selectedAgent
-          ? `No scoped messages in ${channelLabel} or #global yet. Press [s] to steer #global or the selected branch.`
-          : 'No scoped channel or #global messages yet. Press [s] to steer #global or the selected branch.'
-        lines.push(...renderEmptySheet('Awaiting cohort dialogue', emptyGuidance, safeWidth, theme))
-      }
-    } else {
-      for (const message of filtered) {
-        lines.push(...renderSheetLines(message, safeWidth, theme))
-      }
-    }
-
-    const jumpHits: HitSpan<'stream'>[] = []
-    if (workingAgent !== undefined && workingActivity !== undefined) {
-      const workingRow = lines.length
-      const workingLine = renderChannelWorkingStatusLine({
-        agent: workingAgent,
-        activity: workingActivity,
-        width: safeWidth,
-        theme,
-      })
-      lines.push(workingLine)
-      const jumpSpan =
-        findPlainTextSpan<'stream'>(
-          workingLine,
-          '[4] Stream to watch live',
-          'stream',
-          workingRow,
-        ) ?? findPlainTextSpan<'stream'>(workingLine, '[4] Stream', 'stream', workingRow)
-      if (jumpSpan) {
-        jumpHits.push(jumpSpan)
-      }
-      lines.push(theme.paintLine('', safeWidth, 'Z3'))
-    }
-
-    padLinesToMinRows(lines, minRows, safeWidth, theme, 'Z3')
-
-    this.streamJumpHits = jumpHits
-    this.cachedWidth = safeWidth
-    this.cachedMinRows = minRows
-    this.cachedWorkingKey = workingKey
-    this.cachedLines = lines
-    return lines
-  }
-}
-
 export class FindingsInspectorView implements Component {
   private state: ExposureState
   private readonly theme: ExposureTheme
@@ -824,10 +578,10 @@ export function createClickableTabBar(
 export class InspectorPane {
   readonly tabBar: InspectorTabBarComponent
   readonly mediumTabBar: InspectorTabBarComponent | undefined
-  readonly channelHeader: ChannelHeaderStripComponent
+  readonly channelHeader: ChatHeaderStripComponent
   readonly streamHeader: StreamHeaderStripComponent
   readonly streamActivityFooter: StreamActivityFooterComponent
-  readonly channelView: ChannelInspectorView
+  readonly channelView: ChatTimelineView
   readonly findingsView: FindingsInspectorView
   readonly deadEndsView: DeadEndsInspectorView
   readonly streamView: StreamInspectorView
@@ -864,7 +618,9 @@ export class InspectorPane {
     const getSubRows = getBodyRows ? () => Math.max(0, getBodyRows() - 1) : undefined
     const nowMs = callbacks.nowMs ?? (() => Date.now())
 
-    this.channelHeader = new ChannelHeaderStripComponent(selectedAgent, theme)
+    this.channelHeader = new ChatHeaderStripComponent(state, theme, (target) => {
+      callbacks.onSelectPane(target === 'result' ? 'result' : 'stream')
+    })
     this.streamHeader = new StreamHeaderStripComponent(
       state,
       selectedAgent,
@@ -880,10 +636,11 @@ export class InspectorPane {
     const getStreamSubRows = getBodyRows
       ? () => Math.max(0, getBodyRows() - (this.streamActivityFooter.isVisible() ? 2 : 1))
       : undefined
-    this.channelView = new ChannelInspectorView(state, selectedAgent, theme, {
+    this.channelView = new ChatTimelineView(state, selectedAgent, theme, {
       includeHeader: false,
       nowMs,
       onJumpToStream: () => callbacks.onSelectPane('stream'),
+      onOpenResult: () => callbacks.onSelectPane('result'),
       ...(getSubRows !== undefined ? { getMinRows: getSubRows } : {}),
     })
     this.findingsView = new FindingsInspectorView(state, theme, getBodyRows)
@@ -1073,7 +830,7 @@ export class InspectorPane {
     const prevFooterVisible = this.streamActivityFooter.isVisible()
     this.tabBar.update(activeTab, unread, showResultTab)
     this.mediumTabBar?.update(activeTab, unread, showResultTab)
-    this.channelHeader.setAgent(selectedAgent)
+    this.channelHeader.setState(state)
     this.streamHeader.setState(state, selectedAgent)
     this.streamActivityFooter.setState(state, selectedAgent)
     this.channelView.setState(state, selectedAgent)

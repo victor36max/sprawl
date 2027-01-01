@@ -29,6 +29,7 @@ import {
   canReturnToLauncher,
   canSteerRun,
   type ExposureState,
+  type FocusMode,
   hasResultTab,
   resolveViewportBreakpoint,
   type SteerDockMode,
@@ -623,6 +624,8 @@ export class ReturnToLauncherConfirmBarComponent implements Component {
 
 export type BottomRailAction =
   | 'cycle-tab'
+  | 'toggle-focus'
+  | 'focus-composer'
   | 'steer'
   | 'prune'
   | 'expand'
@@ -638,6 +641,7 @@ function segmentsWidth(segments: readonly HitSegment<BottomRailAction>[]): numbe
 export class BottomActionRailComponent implements Component {
   private state: ExposureState
   private selectedAgent: AgentNodeView | undefined
+  private focusMode: FocusMode | undefined
   private readonly theme: ExposureTheme
   private readonly onAction: ((action: BottomRailAction) => void) | undefined
   private hitSpans: readonly HitSpan<BottomRailAction>[] = []
@@ -649,19 +653,31 @@ export class BottomActionRailComponent implements Component {
     selectedAgent: AgentNodeView | undefined,
     theme: ExposureTheme,
     onAction?: (action: BottomRailAction) => void,
+    focusMode?: FocusMode,
   ) {
     this.state = state
     this.selectedAgent = selectedAgent
     this.theme = theme
     this.onAction = onAction
+    this.focusMode = focusMode
   }
 
-  setState(state: ExposureState, selectedAgent: AgentNodeView | undefined): void {
-    if (this.state === state && this.selectedAgent === selectedAgent) {
+  setState(
+    state: ExposureState,
+    selectedAgent: AgentNodeView | undefined,
+    focusMode?: FocusMode,
+  ): void {
+    const nextFocusMode = focusMode ?? this.focusMode
+    if (
+      this.state === state &&
+      this.selectedAgent === selectedAgent &&
+      this.focusMode === nextFocusMode
+    ) {
       return
     }
     this.state = state
     this.selectedAgent = selectedAgent
+    this.focusMode = nextFocusMode
     this.invalidate()
   }
 
@@ -758,6 +774,60 @@ export class BottomActionRailComponent implements Component {
         { text: ' ' },
       ]
       return commit(leftSegs, rightSegs)
+    }
+
+    if (this.focusMode === 'composer') {
+      const showLauncher = canReturnToLauncher(state)
+      const tabHintKey = breakpoint === 'narrow' ? `Alt+${narrowPaneRange}` : `Alt+${tabRange}`
+      const configSeg: HitSegment<BottomRailAction> = {
+        text: theme.style('Config', 'Z9'),
+        hitId: 'config',
+      }
+      const launcherSeg: HitSegment<BottomRailAction> = {
+        text: theme.style('Launcher', 'Z9'),
+        hitId: 'launcher',
+      }
+      const quitRight: readonly HitSegment<BottomRailAction>[] = [
+        neutralSeg('^C', 'Quit', 'quit'),
+        { text: ' ' },
+      ]
+
+      let leftSegs: HitSegment<BottomRailAction>[]
+      if (breakpoint === 'narrow') {
+        leftSegs = joinHitSegments<BottomRailAction>(
+          [
+            neutralSeg(tabHintKey, 'Tab', 'cycle-tab'),
+            neutralSeg('Tab', 'Nav', 'toggle-focus'),
+            ...(showLauncher ? [launcherSeg] : []),
+          ],
+          ' ',
+          ' ',
+        )
+      } else if (breakpoint === 'medium') {
+        leftSegs = joinHitSegments<BottomRailAction>(
+          [
+            neutralSeg(tabHintKey, 'Tab', 'cycle-tab'),
+            neutralSeg('Tab', 'Nav', 'toggle-focus'),
+            configSeg,
+            ...(showLauncher ? [launcherSeg] : []),
+          ],
+          sep,
+          ' ',
+        )
+      } else {
+        leftSegs = joinHitSegments<BottomRailAction>(
+          [
+            neutralSeg(tabHintKey, 'Tab', 'cycle-tab'),
+            neutralSeg('Tab', 'Nav mode', 'toggle-focus'),
+            neutralSeg('^⇧F', 'Search'),
+            configSeg,
+            ...(showLauncher ? [launcherSeg] : []),
+          ],
+          sep,
+          ' ',
+        )
+      }
+      return commit(leftSegs, quitRight)
     }
 
     if (canFollowUpRun(state)) {
@@ -861,7 +931,9 @@ export class BottomActionRailComponent implements Component {
     })
 
     const baseVerbList: HitSegment<BottomRailAction>[] = [
-      verbSeg('s', 'Steer', steerEnabled, 'steer'),
+      this.focusMode === 'nav'
+        ? verbSeg('i', 'Type', true, 'focus-composer')
+        : verbSeg('s', 'Steer', steerEnabled, 'steer'),
       verbSeg('p', 'Prune', pruneEnabled, 'prune'),
       verbSeg('x', 'Expand', expandEnabled, 'expand'),
       verbSeg('c', 'Config', configEnabled, 'config'),
@@ -892,7 +964,9 @@ export class BottomActionRailComponent implements Component {
         hitId: 'cycle-tab',
       }
       const baseNarrowVerbs: HitSegment<BottomRailAction>[] = [
-        verbSeg('s', 'Steer', steerEnabled, 'steer'),
+        this.focusMode === 'nav'
+          ? verbSeg('i', 'Type', true, 'focus-composer')
+          : verbSeg('s', 'Steer', steerEnabled, 'steer'),
         verbSeg('p', 'Prune', pruneEnabled, 'prune'),
         verbSeg('x', 'Exp', expandEnabled, 'expand'),
         verbSeg('c', 'Cfg', configEnabled, 'config'),
@@ -911,7 +985,9 @@ export class BottomActionRailComponent implements Component {
         const tightNarrow = joinHitSegments(
           [
             navSeg,
-            tightVerbSeg('s', 'Steer', steerEnabled, 'steer'),
+            this.focusMode === 'nav'
+              ? tightVerbSeg('i', 'Type', true, 'focus-composer')
+              : tightVerbSeg('s', 'Steer', steerEnabled, 'steer'),
             tightVerbSeg('p', 'Prune', pruneEnabled, 'prune'),
             tightVerbSeg('x', 'Exp', expandEnabled, 'expand'),
             tightVerbSeg('c', 'Cfg', configEnabled, 'config'),

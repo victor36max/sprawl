@@ -10,7 +10,8 @@ function hasColorOrStyleSgr(line: string): boolean {
   const parts = line.split(`${esc}[`)
   for (let i = 1; i < parts.length; i++) {
     const seq = parts[i] ?? ''
-    if (!seq.startsWith('0m')) {
+    // Allow TuiAltScreen's segment reset (0m) and pi-tui fake cursor reverse-video (7m/27m)
+    if (!seq.startsWith('0m') && !seq.startsWith('7m') && !seq.startsWith('27m')) {
       return true
     }
   }
@@ -200,25 +201,25 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
         expect(plain).toContain('SPRAWL')
         expect(plain).toContain('8f3a')
         expect(plain).toContain('FILTER · STALL')
+        expect(plain).toContain('To: a0 ▾')
         if (width >= 80) {
           // Split layout shows both tree and inspector simultaneously
           expect(plain).toContain('a1.2')
-          expect(plain).toContain('RECORD #p4')
           if (width < 110) {
-            expect(plain).toContain('[1] Chan')
+            expect(plain).toContain('[1] Chat')
             expect(plain).toContain('[2] Find')
             expect(plain).toContain('[3] Dead')
             expect(plain).toContain('[4] Log')
           } else {
-            expect(plain).toContain('[1] Channel')
+            expect(plain).toContain('[1] Chat')
             expect(plain).toContain('[2] #findings')
             expect(plain).toContain('[3] #dead-ends')
             expect(plain).toContain('[4] Stream')
           }
         } else {
-          // Narrow layout defaults to [0] Tree pane with 0-4 pane switcher
+          // Narrow layout lands on [1] Chat with [0] Tree switcher visible
           expect(plain).toContain('[0] Tree')
-          expect(plain).toContain('a1.2')
+          expect(plain).toContain('[1] Chat')
         }
 
         app.stop(false)
@@ -249,7 +250,7 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
       expect(dividerCol / width).toBeLessThanOrEqual(0.38)
 
       // Wide tab labels remain visible on the right pane without degrading to Medium compact labels
-      expect(tabRow).toContain('[1] Channel')
+      expect(tabRow).toContain('[1] Chat')
       expect(tabRow).toContain('[2] #findings')
       expect(tabRow).toContain('[3] #dead-ends')
       expect(tabRow).toContain('[4] Stream')
@@ -368,6 +369,7 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
     })
 
     // 1. Booting / Empty
+    app.selectPane('findings')
     let plain = app.renderFrame(140, 28).join('\n')
     expect(plain).toContain('··')
     expect(plain).toContain('No verified #findings yet')
@@ -451,7 +453,8 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
     expect(plain).toContain('╳╳ STALL → SPAWNING N=3')
     expect(plain).toContain('··')
 
-    // 5. Caps Reached ([CAP] + disabled x hotkey)
+    // 5. Caps Reached ([CAP] + disabled x hotkey in Nav mode)
+    app.focusNav()
     app.updateState(createRunningState({ totalNodes: 20, maxAgents: 20 }))
     plain = app.renderFrame(140, 28).join('\n')
     expect(plain).toContain('[CAP]')
@@ -532,15 +535,27 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
     })
 
     app.start()
+    expect(app.getFocusMode()).toBe('composer')
 
-    // Initial selection is leading agent a1.2; k moves up to a1.1, j moves back down
+    // Composer-first input: typing goes straight in and Enter sends cleanly
+    for (const ch of '@a1.2 check 64k ctx') {
+      terminal.sendInput(ch)
+    }
+    terminal.sendInput('\r')
+    expect(steered).toEqual([
+      { target: { scope: 'agent', agentId: 'a1.2' }, message: 'check 64k ctx' },
+    ])
+
+    // Tab switches to Nav mode; k moves up to a1.1, j moves back down
+    terminal.sendInput('\t')
+    expect(app.getFocusMode()).toBe('nav')
     expect(app.getSelectedAgentId()).toBe('a1.2')
     terminal.sendInput('k')
     expect(app.getSelectedAgentId()).toBe('a1.1')
     terminal.sendInput('j')
     expect(app.getSelectedAgentId()).toBe('a1.2')
 
-    // Tab switching 1-4
+    // Tab switching 1-4 in Nav mode
     terminal.sendInput('1')
     expect(app.getActiveTab()).toBe('channel')
     terminal.sendInput('3')
@@ -552,19 +567,6 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
     terminal.sendInput('x')
     expect(expanded).toEqual(['a1.2'])
 
-    // Docked Steer Input while running: s -> Tab -> type -> Enter routes to onSteer
-    terminal.sendInput('s')
-    expect(app.isSteerOpen()).toBe(true)
-    terminal.sendInput('\t')
-    for (const ch of 'check 64k ctx') {
-      terminal.sendInput(ch)
-    }
-    terminal.sendInput('\r')
-    expect(app.isSteerOpen()).toBe(false)
-    expect(steered).toEqual([
-      { target: { scope: 'agent', agentId: 'a1.2' }, message: 'check 64k ctx' },
-    ])
-
     // Inline Prune confirm on parent a1 (3 children): select a1 -> p -> y
     app.selectAgent('a1')
     terminal.sendInput('p')
@@ -573,15 +575,15 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
     expect(app.isPruneConfirmOpen()).toBe(false)
     expect(pruned).toEqual([{ id: 'a1', count: 3 }])
 
-    // Narrow 60-col viewport flips single-pane via 0-4 and Tab
+    // Narrow 60-col viewport flips single-pane via 0-4 and Shift+Tab
     terminal.resize(60, 26)
     expect(app.getNarrowPane()).toBe('findings')
     terminal.sendInput('0')
     expect(app.getNarrowPane()).toBe('tree')
-    terminal.sendInput('\t')
+    terminal.sendInput('\u001b[Z') // Shift+Tab cycles backward
+    expect(app.getNarrowPane()).toBe('stream')
+    terminal.sendInput('1')
     expect(app.getNarrowPane()).toBe('channel')
-    terminal.sendInput('\u001b[Z') // Shift+Tab
-    expect(app.getNarrowPane()).toBe('tree')
 
     // Ctrl-C performs graceful shutdown with sigint reason
     terminal.sendInput('\u0003')
@@ -608,6 +610,7 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
     })
 
     app.start()
+    terminal.sendInput('\t')
     terminal.sendInput('x')
     expect(expanded).toEqual([])
     terminal.sendInput('q')
@@ -629,13 +632,15 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
     })
 
     app.start()
+    // Switch to Nav mode via Tab, then open built-in Ctrl+Shift+F search
+    terminal.sendInput('\t')
     // Kitty CSI-u sequence for Ctrl+Shift+F (102;6u)
     terminal.sendInput('\u001b[102;6u')
-    // Typing 'q' or 's' inside search must NOT quit or open Steer dock
+    // Typing 'q' or 's' inside search must NOT quit or focus composer
     terminal.sendInput('q')
     terminal.sendInput('s')
     expect(quits).toEqual([])
-    expect(app.isSteerOpen()).toBe(false)
+    expect(app.getFocusMode()).toBe('nav')
 
     // Escape closes search; subsequent 'q' quits cleanly
     terminal.sendInput('\u001b')
@@ -674,11 +679,12 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
     expect(stallScreen).toContain('FILTER · STALL')
     expect(stallScreen).toContain('[s] Steer · [x] Expand')
 
-    // x expands selected branch, s steers normally
+    // Switch to Nav mode: x expands selected branch, s focuses composer to steer
+    terminal.sendInput('\t')
     terminal.sendInput('x')
     expect(expanded).toEqual(['a1.2'])
     terminal.sendInput('s')
-    for (const ch of 'unblock stall') {
+    for (const ch of '@global unblock stall') {
       terminal.sendInput(ch)
     }
     terminal.sendInput('\r')
@@ -712,6 +718,7 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
     app.start()
 
     const initialSelected = app.getSelectedAgentId()
+    terminal.sendInput('\t')
     terminal.sendInput('c')
     expect(app.isSettingsOverlayOpen()).toBe(true)
     app.tui.renderNow()
@@ -826,6 +833,7 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
       })
 
       app.start()
+      terminal.sendInput('\t')
       terminal.sendInput('c')
       expect(app.isSettingsOverlayOpen()).toBe(true)
       app.tui.renderNow()
@@ -863,14 +871,17 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
     app.start()
     terminal.clearWrites()
 
-    // Tab forward (findings -> dead-ends) and Shift+Tab backward (dead-ends -> findings -> channel) in wide mode
-    expect(app.getActiveTab()).toBe('findings')
+    // Starts in Composer mode on [1] Chat; Tab switches to Nav, Shift+Tab cycles backward cleanly
+    expect(app.getActiveTab()).toBe('channel')
+    expect(app.getFocusMode()).toBe('composer')
     terminal.sendInput('\t')
-    expect(app.getActiveTab()).toBe('dead-ends')
-    terminal.sendInput('\u001b[Z')
+    expect(app.getFocusMode()).toBe('nav')
+    terminal.sendInput('2')
     expect(app.getActiveTab()).toBe('findings')
     terminal.sendInput('\u001b[Z')
     expect(app.getActiveTab()).toBe('channel')
+    terminal.sendInput('\u001b[Z')
+    expect(app.getActiveTab()).toBe('stream')
 
     // Open Prune confirm on a1.2, then transition a1.2 to pruned -> PruneConfirmBar auto-closes and restores nav focus
     app.selectAgent('a1.2')
@@ -907,12 +918,12 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
     terminal.sendInput('\u001b')
     expect(app.isSettingsOverlayOpen()).toBe(false)
 
-    // Open Steer dock, then complete the run -> SteerDock auto-closes cleanly without \x1b[2J
-    terminal.sendInput('s')
-    expect(app.isSteerOpen()).toBe(true)
+    // Composer stays visible after completion (continuous conversation) without \x1b[2J
+    app.focusComposer()
+    expect(app.getFocusMode()).toBe('composer')
     app.updateState({ ...initial, status: 'completed' })
     app.tui.renderNow()
-    expect(app.isSteerOpen()).toBe(false)
+    expect(app.getComposerDock().isVisible()).toBe(true)
     expect(terminal.getCombinedOutput()).not.toContain('\u001b[2J')
     app.stop(false)
   })
@@ -956,45 +967,33 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
     }
 
     app.start()
-    const fullDividerRows = countDividerRows()
-    expect(fullDividerRows).toBe(25)
-
-    // 1. Open steer via s -> workspace shrinks by 3 rows for SteerDock
-    terminal.sendInput('s')
-    expect(app.isSteerOpen()).toBe(true)
     const dockedDividerRows = countDividerRows()
-    expect(dockedDividerRows).toBe(fullDividerRows - 3)
+    // Interactive mode always shows the 3-row Composer Dock above the bottom rail (25 - 3 = 22)
+    expect(dockedDividerRows).toBe(22)
 
-    // 2. Open Prune confirm while steer is open -> SteerDock closes, divider regains 3 rows
-    app.openPruneConfirm()
-    expect(app.isSteerOpen()).toBe(false)
-    expect(app.isPruneConfirmOpen()).toBe(true)
-    expect(countDividerRows()).toBe(fullDividerRows)
-
-    // Cancel prune, then open normal steer -> submitting routes to onSteer
-    terminal.sendInput('n')
-    expect(app.isPruneConfirmOpen()).toBe(false)
-    app.openSteer('global')
-    for (const ch of 'normal steer') {
+    // 1. Composer accepts direct steering message cleanly
+    for (const ch of '@global normal steer') {
       terminal.sendInput(ch)
     }
     terminal.sendInput('\r')
     expect(steered).toEqual([{ target: { scope: 'global' }, message: 'normal steer' }])
 
-    // 3. Reopen steer -> openSettingsOverlay closes SteerDock and invalidates divider height
-    terminal.sendInput('s')
-    expect(app.isSteerOpen()).toBe(true)
-    expect(countDividerRows()).toBe(fullDividerRows - 3)
+    // 2. Open Prune confirm -> cancel -> open Settings overlay
+    app.openPruneConfirm()
+    expect(app.isPruneConfirmOpen()).toBe(true)
+    terminal.sendInput('n')
+    expect(app.isPruneConfirmOpen()).toBe(false)
+
     app.openSettingsOverlay()
-    expect(app.isSteerOpen()).toBe(false)
     expect(app.isSettingsOverlayOpen()).toBe(true)
 
-    // 4. readOnly transition closes open Settings overlay and restores nav focus
+    // 3. readOnly transition closes open Settings overlay, hides Composer Dock (+3 divider rows), and restores nav focus
     terminal.clearWrites()
     app.updateState({ ...stallState, readOnly: true })
     app.tui.renderNow()
     expect(app.isSettingsOverlayOpen()).toBe(false)
-    expect(countDividerRows()).toBe(fullDividerRows)
+    expect(app.getComposerDock().isVisible()).toBe(false)
+    expect(countDividerRows()).toBe(25)
     expect(terminal.getCombinedOutput()).not.toContain('\u001b[2J')
 
     const beforeNav = app.getSelectedAgentId()
@@ -1055,10 +1054,11 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
         const plain = screen.map(stripTerminalSequences).join('\n')
         expect(plain).toContain('RESULT · COMPLETE')
         expect(plain).toContain('Delivered final architecture memo')
-        expect(plain).toContain('Follow up a0')
-        expect(plain).toContain('q Quit')
+        expect(plain).toContain('To: a0 ▾')
+        expect(plain).toContain('Quit')
 
-        // Switch to [2] #findings and confirm FindingsInspectorView is focused purely on #findings
+        // Switch to Nav mode via Tab, then jump to [2] #findings
+        terminal.sendInput('\t')
         terminal.sendInput('2')
         app.tui.renderNow()
         expect(app.getActiveTab()).toBe('findings')
@@ -1074,39 +1074,31 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
         app.tui.renderNow()
         expect(app.getActiveTab()).toBe('result')
 
-        // Press 'f' to open docked inline FOLLOW UP → a0 input
+        // Press 'f' to focus Composer Dock and submit follow-up directly
         terminal.clearWrites()
         terminal.sendInput('f')
-        expect(app.isFollowUpOpen()).toBe(true)
-        expect(app.isSteerOpen()).toBe(false)
+        expect(app.getFocusMode()).toBe('composer')
         app.tui.renderNow()
         const withDock = app.tui.getScreenLines()
         for (const line of withDock) {
           expect(visibleWidth(line)).toBeLessThanOrEqual(width)
         }
-        expect(withDock.map(stripTerminalSequences).join('\n')).toContain('FOLLOW UP → a0')
         expect(terminal.getCombinedOutput()).not.toContain('\u001b[2J')
 
-        // Submit follow-up and transition back to running mode (Result tab hides & activeTab falls back off 'result')
+        // Submit follow-up and transition back to running mode (Result tab hides & activeTab falls back to [1] Chat)
         for (const ch of 'dig deeper into failover') {
           terminal.sendInput(ch)
         }
         terminal.sendInput('\r')
         expect(followUps).toEqual(['dig deeper into failover'])
-        expect(app.isFollowUpOpen()).toBe(false)
 
         app.updateState(createRunningState({ status: 'running', completion: null }))
         app.tui.renderNow()
-        expect(app.getActiveTab()).toBe('findings')
-        expect(app.tui.getScreenLines().map(stripTerminalSequences).join('\n')).toContain('q Pause')
+        expect(app.getActiveTab()).toBe('channel')
 
-        // Complete again, test 's' alias also opens follow-up dock, then Esc -> 'q' exits preserving summary
+        // Complete again -> switch to Nav via Tab -> 'q' exits preserving summary
         app.updateState(completedState)
-        terminal.sendInput('s')
-        expect(app.isFollowUpOpen()).toBe(true)
-        terminal.sendInput('\u001b')
-        expect(app.isFollowUpOpen()).toBe(false)
-
+        terminal.sendInput('\t')
         terminal.sendInput('q')
         expect(quitReasons).toEqual(['user_quit'])
         expect(printed.join('')).toContain('SPRAWL COMPLETE · 8f3a')
@@ -1210,7 +1202,8 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
     expect(app.getThemeAppearance()).toBe('dark')
     expect(app.tui.getScreenLines()[0]).toContain(darkZ2Rgb)
 
-    // Open 'c' Settings overlay, navigate down 5 times to Theme, toggle auto -> dark -> light (auto-persists globally)
+    // Switch to Nav mode via Tab, open 'c' Settings overlay, navigate down 5 times to Theme, toggle auto -> dark -> light (auto-persists globally)
+    terminal.sendInput('\t')
     terminal.sendInput('c')
     expect(app.isSettingsOverlayOpen()).toBe(true)
     for (let i = 0; i < 5; i += 1) {
@@ -1336,7 +1329,8 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
       themeOptions: { color: 'none' },
     })
     wideApp.start()
-    expect(wideApp.getActiveTab()).toBe('findings')
+    expect(wideApp.getActiveTab()).toBe('channel')
+    wideTerm.sendInput('\t') // Switch to Nav mode
     wideTerm.sendInput('v')
     expect(wideApp.isStreamVerbose()).toBe(false)
 
@@ -1401,6 +1395,7 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
         })
 
         app.start()
+        terminal.sendInput('\t') // Switch Composer -> Nav mode
         terminal.clearWrites()
         terminal.sendInput('n')
         expect(app.isReturnConfirmOpen()).toBe(true)
@@ -1459,8 +1454,7 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
     })
     guardApp.start()
 
-    // Steer dock captures 'n' as text
-    guardApp.openSteer('global')
+    // Composer captures 'n' as text
     guardTerm.sendInput('n')
     guardTerm.sendInput('o')
     guardTerm.sendInput('w')
@@ -1469,7 +1463,8 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
     expect(guardApp.isReturnConfirmOpen()).toBe(false)
     expect(guardReturns).toBe(0)
 
-    // Prune confirm bar captures 'n' as cancel
+    // Switch to Nav mode via Tab: Prune confirm bar captures 'n' as cancel
+    guardTerm.sendInput('\t')
     guardTerm.sendInput('p')
     expect(guardApp.isPruneConfirmOpen()).toBe(true)
     guardTerm.sendInput('n')
@@ -1498,13 +1493,13 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
     })
     expect(guardApp.isReturnConfirmOpen()).toBe(false)
 
-    // Post-completion: Follow-up dock captures 'n' as text; top-level 'n' returns immediately without confirmation
+    // Post-completion: Composer captures 'n' as text; Nav-mode 'n' returns immediately without confirmation
     guardTerm.sendInput('f')
-    expect(guardApp.isFollowUpOpen()).toBe(true)
+    expect(guardApp.getFocusMode()).toBe('composer')
     guardTerm.sendInput('n')
     expect(guardReturns).toBe(0)
-    guardTerm.sendInput('\u001b')
-    expect(guardApp.isFollowUpOpen()).toBe(false)
+    guardTerm.sendInput('\t')
+    expect(guardApp.getFocusMode()).toBe('nav')
 
     guardTerm.sendInput('n')
     expect(guardReturns).toBe(1)
@@ -1524,6 +1519,7 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
       },
     })
     disabledApp.start()
+    disabledTerm.sendInput('\t')
     disabledTerm.sendInput('n')
     expect(disabledReturns).toBe(0)
     expect(disabledTerm.isStarted).toBe(true)
@@ -1651,7 +1647,8 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
           }
         }
 
-        // SettingsOverlay opened via 'c' (verifies 50-col overlay on 60-col viewport has zero mid-token truncation)
+        // Switch to Nav mode via Tab, then open SettingsOverlay via 'c' (verifies 50-col overlay on 60-col viewport has zero mid-token truncation)
+        liveTerm.sendInput('\t')
         liveTerm.sendInput('c')
         expect(appLive.isSettingsOverlayOpen()).toBe(true)
         appLive.tui.renderNow()
@@ -2156,11 +2153,13 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
     })
     app.start()
 
-    // 1. Urgency band clicks: agent ID selects a1.2, [x] Expand expands a1.2, [s] Steer opens steer dock
+    // 1. Urgency band clicks: agent ID selects a1.2 (composer stays addressed to a0!), [x] Expand expands a1.2, [s] Steer targets a1.2
     expect(app.getSelectedAgentId()).toBe('a1')
+    expect(app.getComposerTarget()).toBe('a0')
     clickNeedleOnScreen(term, app.tui.getScreenLines(), 'a1.2', (r) => r === 1)
     app.tui.renderNow()
     expect(app.getSelectedAgentId()).toBe('a1.2')
+    expect(app.getComposerTarget()).toBe('a0')
 
     clickNeedleOnScreen(term, app.tui.getScreenLines(), '[x] Expand', (r) => r === 1)
     app.tui.renderNow()
@@ -2168,16 +2167,15 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
 
     clickNeedleOnScreen(term, app.tui.getScreenLines(), '[s] Steer', (r) => r === 1)
     app.tui.renderNow()
-    expect(app.isSteerOpen()).toBe(true)
+    expect(app.getFocusMode()).toBe('composer')
+    expect(app.getComposerTarget()).toBe('a1.2')
 
-    // 2. SteerDock clicks: toggle target label, type message, click [Esc] Close
-    clickNeedleOnScreen(term, app.tui.getScreenLines(), '[Tab] Target')
+    // 2. ComposerDock clicks: cycle target pill back to a0
+    clickNeedleOnScreen(term, app.tui.getScreenLines(), 'To: a1.2 ▾')
     app.tui.renderNow()
-    clickNeedleOnScreen(term, app.tui.getScreenLines(), '[Esc] Close')
-    app.tui.renderNow()
-    expect(app.isSteerOpen()).toBe(false)
+    expect(app.getComposerTarget()).toBe('a0')
 
-    // 3. Channel live working strip [4] Stream click switches to Stream tab
+    // 3. Chat live working strip [4] Stream click switches to Stream tab
     clickNeedleOnScreen(term, app.tui.getScreenLines(), '[4] Stream')
     app.tui.renderNow()
     expect(app.getActiveTab()).toBe('stream')
@@ -2194,7 +2192,10 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
     app.tui.renderNow()
     expect(app.isStreamVerbose()).toBe(true)
 
-    // 5. Bottom action rail: click p Prune -> opens PruneConfirmBar -> click OUTSIDE confirm bar cancels cleanly!
+    // 5. Switch to Nav mode via Tab on rail click, then click Prune -> opens PruneConfirmBar -> click OUTSIDE confirm bar cancels cleanly!
+    clickNeedleOnScreen(term, app.tui.getScreenLines(), 'Nav mode', (r) => r === 31)
+    app.tui.renderNow()
+    expect(app.getFocusMode()).toBe('nav')
     clickNeedleOnScreen(term, app.tui.getScreenLines(), 'Prune', (r) => r === 31)
     app.tui.renderNow()
     expect(app.isPruneConfirmOpen()).toBe(true)
@@ -2211,7 +2212,7 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
     expect(app.isPruneConfirmOpen()).toBe(false)
     expect(pruned).toEqual(['a1.2'])
 
-    // 6. Bottom rail click c Config -> opens SettingsOverlay -> click Max concurrent + preset 8 + Apply -> click OUTSIDE overlay dismisses it!
+    // 6. Bottom rail click Config -> opens SettingsOverlay -> click Max concurrent + preset 8 + Apply -> click OUTSIDE overlay dismisses it!
     clickNeedleOnScreen(term, app.tui.getScreenLines(), 'Config', (r) => r === 31)
     app.tui.renderNow()
     expect(app.isSettingsOverlayOpen()).toBe(true)
@@ -2235,7 +2236,7 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
     app.tui.renderNow()
     expect(app.tui.hasActiveSelection()).toBe(true)
 
-    // 8. Click n Launcher on bottom rail -> ReturnToLauncherConfirmBar -> click outside cancels, click Yes returns
+    // 8. Click Launcher on bottom rail -> ReturnToLauncherConfirmBar -> click outside cancels
     clickNeedleOnScreen(term, app.tui.getScreenLines(), 'Launcher', (r) => r === 31)
     app.tui.renderNow()
     expect(app.isReturnConfirmOpen()).toBe(true)
@@ -2262,16 +2263,13 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
     app.tui.renderNow()
     clickNeedleOnScreen(term, app.tui.getScreenLines(), 'Ask a0 a follow-up')
     app.tui.renderNow()
-    expect(app.isFollowUpOpen()).toBe(true)
-    clickNeedleOnScreen(term, app.tui.getScreenLines(), '[Esc] Close')
-    app.tui.renderNow()
-    expect(app.isFollowUpOpen()).toBe(false)
+    expect(app.getFocusMode()).toBe('composer')
 
     clickNeedleOnScreen(term, app.tui.getScreenLines(), '[1-4]')
     app.tui.renderNow()
     expect(app.getActiveTab()).toBe('channel')
 
-    // Click q Quit on bottom rail
+    // Click Quit on bottom rail
     clickNeedleOnScreen(term, app.tui.getScreenLines(), 'Quit', (r) => r === 31)
     expect(quitCount).toBe(1)
     expect(steered).toEqual([])
@@ -2279,18 +2277,6 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
   })
 
   it('handles rapid SGR double-clicks in SettingsOverlayComponent and SteerDockComponent without TuiAltScreen word-selection swallowing the second click', () => {
-    const clickNeedle = (term: VirtualTerminal, lines: readonly string[], needle: string): void => {
-      for (let r = 0; r < lines.length; r += 1) {
-        const plain = stripTerminalSequences(lines[r] ?? '')
-        const idx = plain.indexOf(needle)
-        if (idx >= 0) {
-          sendSgrClick(term, idx + 1, r)
-          return
-        }
-      }
-      throw new Error(`Could not find "${needle}" on screen`)
-    }
-
     const term = new VirtualTerminal({ columns: 140, rows: 32 })
     const savedScopes: string[] = []
     const app = new ExposureRecordTui({
@@ -2319,6 +2305,7 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
     app.start()
 
     // 1. SettingsOverlayComponent rapid double-clicks on Theme, Defaults scope, and InlineValueEditor [Tab/↑↓] Preset
+    term.sendInput('\t')
     term.sendInput('c')
     app.tui.renderNow()
     expect(app.isSettingsOverlayOpen()).toBe(true)
@@ -2364,48 +2351,291 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
     app.tui.renderNow()
     expect(app.isSettingsOverlayOpen()).toBe(false)
 
-    // 2. SteerDockComponent rapid double-clicks on #global / agent label and [Tab] Target
-    app.openSteer('global')
+    // 2. ComposerDockComponent rapid double-clicks on To: a0 ▾ pill cycles a0 -> a1 -> a1.1 without word selection
+    clickNeedle(term, app.tui.getScreenLines(), 'To: a0 ▾')
     app.tui.renderNow()
-    expect(app.isSteerOpen()).toBe(true)
-
-    // Rapid double-click on [Tab] Target cycles #global -> a1.2 -> #global
-    clickNeedle(term, app.tui.getScreenLines(), '[Tab] Target')
+    expect(app.getComposerTarget()).toBe('a1')
+    clickNeedle(term, app.tui.getScreenLines(), 'To: a1 ▾')
     app.tui.renderNow()
-    expect(app.tui.getScreenLines().map(stripTerminalSequences).join('\n')).toContain(
-      'STEER → a1.2',
-    )
-    clickNeedle(term, app.tui.getScreenLines(), '[Tab] Target')
-    app.tui.renderNow()
-    expect(app.tui.getScreenLines().map(stripTerminalSequences).join('\n')).toContain(
-      'STEER → #global',
-    )
-    expect(app.tui.hasActiveSelection()).toBe(false)
-
-    // Rapid double-click on target token itself (#global -> a1.2 -> #global)
-    const headerRow = app.tui
-      .getScreenLines()
-      .findIndex((line) => stripTerminalSequences(line).includes('STEER → #global'))
-    expect(headerRow).toBeGreaterThan(0)
-    const targetCol = stripTerminalSequences(app.tui.getScreenLines()[headerRow] ?? '').indexOf(
-      '#global',
-    )
-    sendSgrClick(term, targetCol + 1, headerRow)
-    app.tui.renderNow()
-    expect(app.tui.getScreenLines().map(stripTerminalSequences).join('\n')).toContain(
-      'STEER → a1.2',
-    )
-    sendSgrClick(term, targetCol + 1, headerRow)
-    app.tui.renderNow()
-    expect(app.tui.getScreenLines().map(stripTerminalSequences).join('\n')).toContain(
-      'STEER → #global',
-    )
+    expect(app.getComposerTarget()).toBe('a1.1')
     expect(app.tui.hasActiveSelection()).toBe(false)
 
     expect(savedScopes).toEqual([])
     app.stop(false)
   })
+
+  it('delivers Composer-first conversational UX: default focus, Alt+1..5 in both modes, Esc/Esc x2 interrupt & stopAll, Lineage click isolation, @aN targeting, and inline Deliverable card click-through', () => {
+    let now = Date.parse('2027-01-01T11:00:00.000Z')
+    const sent: Array<{ targetAgentId: string | null; message: string }> = []
+    let interrupts = 0
+    let stopAlls = 0
+
+    const state = createRunningState({
+      agents: [
+        {
+          id: 'a0',
+          parentId: null,
+          depth: 0,
+          hypothesis: 'Lead orchestrator',
+          harness: 'pi',
+          status: 'running',
+          ageLabel: '10s',
+          liveActivity: {
+            phase: 'thinking',
+            phaseStartedAtMs: now - 10_000,
+            runningSinceMs: now - 10_000,
+          },
+        },
+        {
+          id: 'a1',
+          parentId: 'a0',
+          depth: 1,
+          hypothesis: 'Cache latency probe',
+          harness: 'claude',
+          status: 'running',
+          ageLabel: '5s',
+        },
+        {
+          id: 'a2',
+          parentId: 'a0',
+          depth: 1,
+          hypothesis: 'Lock-free ring queue',
+          harness: 'codex',
+          status: 'running',
+          ageLabel: '4s',
+        },
+      ],
+      channelMessages: [
+        {
+          id: 10,
+          channelKind: 'scoped',
+          agentId: 'a0',
+          senderLabel: 'a0 (pi)',
+          harness: 'pi',
+          chatKind: 'deliverable',
+          highlighted: true,
+          body: 'Delivered verified queue fix.',
+          createdAt: '2027-01-01T11:00:00.000Z',
+          clockTime: '11:00',
+          deliverable: {
+            proposalId: 'prop-41',
+            checkpointNumber: 1,
+            summary: 'Delivered verified queue fix.',
+            promotionTarget: 'branch sprawl/eng-41',
+            reportPath: '/tmp/SPRAWL_REPORT.md',
+          },
+        },
+      ],
+      completion: {
+        outcome: 'completed',
+        winnerAgentId: 'a0',
+        winnerSummary: 'Delivered verified queue fix.',
+        reportPath: '/tmp/SPRAWL_REPORT.md',
+        resumeCommand: 'sprawl resume 8f3a',
+      },
+    })
+
+    const term = new VirtualTerminal({ columns: 140, rows: 32 })
+    const app = new ExposureRecordTui({
+      state,
+      terminal: term,
+      themeOptions: { color: 'truecolor', disableTerminalColorQuery: true },
+      nowMs: () => now,
+      actions: {
+        onSendMessage: (payload) => {
+          sent.push({ targetAgentId: payload.targetAgentId, message: payload.message })
+        },
+        onInterruptLead: () => {
+          interrupts += 1
+        },
+        onStopAllActive: () => {
+          stopAlls += 1
+        },
+      },
+    })
+    app.start()
+
+    // 1. Lands in Composer-first mode on [1] Chat addressed to a0
+    expect(app.getFocusMode()).toBe('composer')
+    expect(app.getActiveTab()).toBe('channel')
+    expect(app.getComposerTarget()).toBe('a0')
+
+    // 2. Clicking a1 in Lineage selects a1 for Stream inspection WITHOUT hijacking composer target away from a0
+    const a1Row = app.tui
+      .getScreenLines()
+      .findIndex((line) => stripTerminalSequences(line).includes('a1 Cache latency'))
+    expect(a1Row).toBeGreaterThan(1)
+    sendSgrClick(term, 6, a1Row)
+    app.tui.renderNow()
+    expect(app.getSelectedAgentId()).toBe('a1')
+    expect(app.getComposerTarget()).toBe('a0')
+
+    // 3. Alt+4 switches to Stream while keeping Composer focus; Alt+1 returns to Chat
+    term.sendInput('\x1b4')
+    expect(app.getActiveTab()).toBe('stream')
+    expect(app.getFocusMode()).toBe('composer')
+    term.sendInput('\x1b1')
+    expect(app.getActiveTab()).toBe('channel')
+    expect(app.getFocusMode()).toBe('composer')
+
+    // 4. Clicking [5] Open in Result on inline Deliverable card opens Result tab
+    app.tui.renderNow()
+    const openResultRow = app.tui
+      .getScreenLines()
+      .findIndex((line) => stripTerminalSequences(line).includes('[5] Open in Result'))
+    expect(openResultRow).toBeGreaterThan(1)
+    const openResultCol = stripTerminalSequences(
+      app.tui.getScreenLines()[openResultRow] ?? '',
+    ).indexOf('[5] Open in Result')
+    sendSgrClick(term, openResultCol + 2, openResultRow)
+    app.tui.renderNow()
+    expect(app.getActiveTab()).toBe('result')
+
+    // Return to Chat via Alt+1
+    term.sendInput('\x1b1')
+    expect(app.getActiveTab()).toBe('channel')
+
+    // 5. Typing @a2 <msg> + Enter targets a2 cleanly while keeping focus in Composer
+    for (const ch of '@a2 benchmark 64 threads') {
+      term.sendInput(ch)
+    }
+    term.sendInput('\r')
+    expect(sent).toEqual([{ targetAgentId: 'a2', message: 'benchmark 64 threads' }])
+    expect(app.getFocusMode()).toBe('composer')
+
+    // 6. Esc interrupts running a0 (staying in Composer), second Esc within 1s calls stopAllActive
+    term.sendInput('\x1b')
+    expect(interrupts).toBe(1)
+    expect(app.getFocusMode()).toBe('composer')
+
+    now += 350
+    term.sendInput('\x1b')
+    expect(stopAlls).toBe(1)
+    expect(app.getFocusMode()).toBe('composer')
+
+    // 7. When a0 is idle and no active children remain, Esc blurs composer into Nav mode; 'i' returns to Composer
+    app.updateState({
+      ...state,
+      agents: state.agents.map((a) => ({ ...a, status: 'sleeping' as const })),
+    })
+    now += 2_000
+    term.sendInput('\x1b')
+    expect(app.getFocusMode()).toBe('nav')
+    term.sendInput('i')
+    expect(app.getFocusMode()).toBe('composer')
+
+    app.stop(false)
+  })
+
+  it('clears Esc double-tap window on non-Esc composer input or focus changes so Esc -> type -> Esc blurs to Nav instead of calling stopAllActive', () => {
+    let now = 50_000
+    let interrupts = 0
+    let stopAlls = 0
+    const busyWithChild = createRunningState({
+      agents: [
+        {
+          id: 'a0',
+          parentId: null,
+          depth: 0,
+          hypothesis: 'Lead',
+          harness: 'pi',
+          status: 'running',
+          ageLabel: '10s',
+        },
+        {
+          id: 'a1',
+          parentId: 'a0',
+          depth: 1,
+          hypothesis: 'Active child',
+          harness: 'claude',
+          status: 'running',
+          ageLabel: '5s',
+        },
+      ],
+    })
+    const idleLeadWithChild: ExposureState = {
+      ...busyWithChild,
+      leadWaitingReason: 'interrupted',
+      agents: busyWithChild.agents.map((a) =>
+        a.id === 'a0' ? { ...a, status: 'sleeping' as const } : a,
+      ),
+    }
+
+    const term = new VirtualTerminal({ columns: 120, rows: 28 })
+    const app = new ExposureRecordTui({
+      state: busyWithChild,
+      terminal: term,
+      themeOptions: { color: 'none' },
+      reducedMotion: true,
+      nowMs: () => now,
+      actions: {
+        onInterruptLead: () => {
+          interrupts += 1
+          app.updateState(idleLeadWithChild)
+        },
+        onStopAllActive: () => {
+          stopAlls += 1
+        },
+      },
+    })
+    app.start()
+
+    // 1. Esc interrupts a0 -> user types a redirect char within 1s -> Esc within 1s blurs to Nav (NOT stopAllActive)
+    term.sendInput('\x1b')
+    expect(interrupts).toBe(1)
+    expect(app.getFocusMode()).toBe('composer')
+
+    now += 150
+    term.sendInput('r')
+    expect(app.getComposerText()).toBe('r')
+
+    now += 150
+    term.sendInput('\x1b')
+    expect(stopAlls).toBe(0)
+    expect(app.getFocusMode()).toBe('nav')
+
+    // 2. Focus switch via Tab clears Esc window too
+    app.updateState(busyWithChild)
+    term.sendInput('i')
+    expect(app.getFocusMode()).toBe('composer')
+    now += 2_000
+    term.sendInput('\x1b')
+    expect(interrupts).toBe(2)
+
+    now += 100
+    term.sendInput('\t')
+    expect(app.getFocusMode()).toBe('nav')
+    now += 100
+    term.sendInput('\x1b')
+    expect(stopAlls).toBe(0)
+
+    // 3. Kitty Esc key-release between two Esc presses does NOT break intentional Esc x2
+    app.updateState(busyWithChild)
+    term.sendInput('i')
+    now += 2_000
+    term.sendInput('\x1b')
+    expect(interrupts).toBe(3)
+    now += 50
+    term.sendInput('\x1b[27;1:3u')
+    now += 100
+    term.sendInput('\x1b')
+    expect(stopAlls).toBe(1)
+
+    app.stop(false)
+  })
 })
+
+function clickNeedle(term: VirtualTerminal, lines: readonly string[], needle: string): void {
+  for (let r = 0; r < lines.length; r += 1) {
+    const plain = stripTerminalSequences(lines[r] ?? '')
+    const idx = plain.indexOf(needle)
+    if (idx >= 0) {
+      sendSgrClick(term, idx + 1, r)
+      return
+    }
+  }
+  throw new Error(`Could not find "${needle}" on screen`)
+}
 
 function sendSgrClick(term: VirtualTerminal, x: number, y: number): void {
   const col = String(x + 1)

@@ -672,6 +672,31 @@ describe('Docked prompts and Bottom Action Rail', () => {
     expect(dock.isOpen()).toBe(false)
     expect(steerEvents).toEqual(['submit:global::focus cache', 'cancel'])
   })
+
+  it('uses i Type (focus-composer) in tightNarrow Nav-mode rail fallback instead of s Steer', () => {
+    const theme = createExposureTheme({ color: 'none' })
+    const state = makeState({ canReturnToLauncher: true })
+    const clicked: string[] = []
+    const navRail = new BottomActionRailComponent(
+      state,
+      state.agents[0],
+      theme,
+      (action) => clicked.push(action),
+      'nav',
+    )
+
+    // Width 50 forces tightNarrow fallback when showLauncher === true
+    const tightLine = navRail.render(50)[0] ?? ''
+    expect(visibleWidth(tightLine)).toBeLessThanOrEqual(50)
+    const plain = stripTerminalSequences(tightLine)
+    expect(plain).toContain('[i]Type')
+    expect(plain).not.toContain('Steer')
+
+    const typeCol = plain.indexOf('[i]Type')
+    expect(navRail.getActionAtColumn(typeCol + 1)).toBe('focus-composer')
+    expect(navRail.handleMouse(makePromptMouse(typeCol + 1, 0))?.handled).toBe(true)
+    expect(clicked).toEqual(['focus-composer'])
+  })
 })
 
 function makePromptMouse(x: number, y = 0, type: 'click' | 'press' | 'drag' | 'release' = 'click') {

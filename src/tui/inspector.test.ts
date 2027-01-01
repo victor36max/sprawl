@@ -240,7 +240,8 @@ describe('InspectorPane', () => {
     )
 
     const channelOut = pane.channelView.render(60).join(' ').replace(/\s+/g, ' ')
-    expect(channelOut).toContain('Press [s] to steer')
+    expect(channelOut).toContain('Conversation with a0')
+    expect(channelOut).toContain('Type below to talk directly')
     expect(pane.findingsView.render(60).join('\n')).toContain('No verified #findings yet')
     expect(pane.deadEndsView.render(60).join('\n')).toContain('No #dead-ends recorded')
     const streamOut = pane.streamView.render(60).join('\n')
@@ -269,7 +270,7 @@ describe('InspectorPane', () => {
       const tabLines = mediumPane.tabBar.render(rightPaneWidth)
       const tabRow = tabLines[0] ?? ''
       expect(visibleWidth(tabRow)).toBeLessThanOrEqual(rightPaneWidth)
-      expect(tabRow).toContain('[1] Chan·2')
+      expect(tabRow).toContain('[1] Chat·2')
       expect(tabRow).toContain('[2] Find·5')
       expect(tabRow).toContain('[3] Dead·3')
       expect(tabRow).toContain('[4] Log·4')
@@ -292,7 +293,7 @@ describe('InspectorPane', () => {
     for (const rightPaneWidth of [69, 76, 89]) {
       const tabRow = widePane.tabBar.render(rightPaneWidth)[0] ?? ''
       expect(visibleWidth(tabRow)).toBeLessThanOrEqual(rightPaneWidth)
-      expect(tabRow).toContain('[1] Channel (2)')
+      expect(tabRow).toContain('[1] Chat (2)')
       expect(tabRow).toContain('[2] #findings (5)')
       expect(tabRow).toContain('[3] #dead-ends (3)')
       expect(tabRow).toContain('[4] Stream (4)')
@@ -301,7 +302,7 @@ describe('InspectorPane', () => {
     // Falls back to compact only when Wide labels genuinely exceed available width
     const fallbackRow = widePane.tabBar.render(50)[0] ?? ''
     expect(visibleWidth(fallbackRow)).toBeLessThanOrEqual(50)
-    expect(fallbackRow).toContain('[1] Chan·2')
+    expect(fallbackRow).toContain('[1] Chat·2')
   })
 
   it('never exceeds width on tiny widths across all inspector views', () => {
@@ -405,18 +406,15 @@ describe('InspectorPane', () => {
           expect(visibleWidth(line)).toBeLessThanOrEqual(width)
         }
         const plain = rendered.map(stripTerminalSequences).join(' ').replace(/\s+/g, ' ')
-        expect(plain).toContain('Awaiting cohort dialogue')
-        expect(plain).toContain(
-          'No scoped messages in #root yet — 7 in [2] #findings, 2 in [3] #dead-ends.',
-        )
-        expect(plain).toContain('Press [2] or [3] to inspect active boards')
-        expect(plain).toContain('[s] to steer')
+        expect(plain).toContain('Conversation with a0')
+        expect(plain).toContain('Swarm activity recorded: 7 in [2] #findings, 2 in [3] #dead-ends.')
+        expect(plain).toContain('Type below to talk directly')
         if (color === 'none') {
           expect(rendered.join('\n')).not.toContain('\x1b[')
         }
       }
 
-      // 2. Child agent with only #findings populated shows #cohort-a1 and single cross-tab count
+      // 2. Child agent with only #findings populated shows single cross-tab count
       const findingsOnlyState = makeInspectorState({
         agents: [rootAgent, childAgent],
         channelMessages: [],
@@ -430,7 +428,7 @@ describe('InspectorPane', () => {
           expect(visibleWidth(line)).toBeLessThanOrEqual(width)
         }
         const childPlain = rendered.map(stripTerminalSequences).join(' ').replace(/\s+/g, ' ')
-        expect(childPlain).toContain('No scoped messages in #cohort-a1 yet — 3 in [2] #findings.')
+        expect(childPlain).toContain('Swarm activity recorded: 3 in [2] #findings.')
         expect(childPlain).not.toContain('[3] #dead-ends')
         if (color === 'none') {
           expect(rendered.join('\n')).not.toContain('\x1b[')
@@ -451,14 +449,14 @@ describe('InspectorPane', () => {
           expect(visibleWidth(line)).toBeLessThanOrEqual(width)
         }
         const deadPlain = rendered.map(stripTerminalSequences).join(' ').replace(/\s+/g, ' ')
-        expect(deadPlain).toContain('No scoped messages in #root yet — 2 in [3] #dead-ends.')
+        expect(deadPlain).toContain('Swarm activity recorded: 2 in [3] #dead-ends.')
         expect(deadPlain).not.toContain('[2] #findings')
         if (color === 'none') {
           expect(rendered.join('\n')).not.toContain('\x1b[')
         }
       }
 
-      // 4. #global (selectedAgent === undefined) shows #global copy with and without cross-tab counts
+      // 4. #global (selectedAgent === undefined) keeps unified chat empty copy
       paneBoth.channelView.setState(populatedOtherTabs, undefined)
       for (const width of [60, 90, 140]) {
         const rendered = paneBoth.channelView.render(width)
@@ -470,15 +468,15 @@ describe('InspectorPane', () => {
           .join(' ')
           .replace(/\s+/g, ' ')
         expect(globalPopulatedPlain).toContain(
-          'No #global messages yet — 7 in [2] #findings, 2 in [3] #dead-ends.',
+          'Swarm activity recorded: 7 in [2] #findings, 2 in [3] #dead-ends.',
         )
-        expect(globalPopulatedPlain).toContain('[s] to steer')
+        expect(globalPopulatedPlain).toContain('Type below to talk directly')
         if (color === 'none') {
           expect(rendered.join('\n')).not.toContain('\x1b[')
         }
       }
 
-      // 5. All tabs empty keeps clean instructional copy with zero cross-tab clutter (root and #global)
+      // 5. All tabs empty keeps clean instructional copy with zero cross-tab clutter
       const allEmptyState = makeInspectorState({
         agents: [rootAgent, childAgent],
         channelMessages: [],
@@ -492,9 +490,8 @@ describe('InspectorPane', () => {
           expect(visibleWidth(line)).toBeLessThanOrEqual(width)
         }
         const plain = rendered.map(stripTerminalSequences).join(' ').replace(/\s+/g, ' ')
-        expect(plain).toContain('Awaiting cohort dialogue')
-        expect(plain).toContain('No scoped messages in #root or #global yet.')
-        expect(plain).toContain('Press [s] to steer')
+        expect(plain).toContain('Conversation with a0')
+        expect(plain).toContain('Type below to talk directly')
         expect(plain).not.toContain('[2] #findings')
         expect(plain).not.toContain('[3] #dead-ends')
       }
@@ -506,9 +503,8 @@ describe('InspectorPane', () => {
           expect(visibleWidth(line)).toBeLessThanOrEqual(width)
         }
         const globalEmptyPlain = rendered.map(stripTerminalSequences).join(' ').replace(/\s+/g, ' ')
-        expect(globalEmptyPlain).toContain('Awaiting cohort dialogue')
-        expect(globalEmptyPlain).toContain('No scoped channel or #global messages yet.')
-        expect(globalEmptyPlain).toContain('Press [s] to steer')
+        expect(globalEmptyPlain).toContain('Conversation with a0')
+        expect(globalEmptyPlain).toContain('Type below to talk directly')
         expect(globalEmptyPlain).not.toContain('[2] #findings')
         expect(globalEmptyPlain).not.toContain('[3] #dead-ends')
         if (color === 'none') {
@@ -572,7 +568,7 @@ describe('InspectorPane', () => {
     expect(streamScreen[2]).toContain('Compact')
     expect(streamScreen.join('\n')).toContain('Streaming step 30')
 
-    // Channel header stays pinned on row 2 even when channelScroll follows end
+    // Chat header stays pinned on row 2 even when channelScroll follows end
     splitPane.update(state, state.agents[0], 'channel', {
       channel: 0,
       findings: 0,
@@ -581,7 +577,7 @@ describe('InspectorPane', () => {
     })
     tui.renderNow()
     const channelScreen = tui.getScreenLines().map(stripTerminalSequences)
-    expect(channelScreen[2]).toContain('CHANNEL · a1.2')
+    expect(channelScreen[2]).toContain('CHAT · a0')
     expect(channelScreen.join('\n')).toContain('Scoped message body 15')
     tui.stop({ preserveScreen: true })
 
