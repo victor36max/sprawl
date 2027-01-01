@@ -7,10 +7,10 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs'
-import { chmod } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { createFakeNodeCli } from '../../tools/test-fake-cli'
 import {
   createClaudeDriver,
   createCodexDriver,
@@ -37,10 +37,7 @@ function makeTempDir(prefix: string): string {
 }
 
 async function createFakeCliScript(dir: string, name: string, source: string): Promise<string> {
-  const filePath = join(dir, name)
-  writeFileSync(filePath, source, 'utf8')
-  await chmod(filePath, 0o755)
-  return filePath
+  return createFakeNodeCli(dir, name, source)
 }
 
 interface CapturedInvocation {
@@ -146,20 +143,35 @@ process.on('SIGTERM', () => {
   }
 })
 
-async function waitForChildrenLogged(logFile, expectedIds, timeoutMs = 8000) {
+let _logSeq = 0
+function nextLogFileName() {
+  _logSeq += 1
+  return String(Date.now()).padStart(14, '0') + '-' + String(process.pid).padStart(7, '0') + '-' + String(_logSeq).padStart(4, '0') + '.json'
+}
+function writeInvocationLog(logDir, record, existingName) {
+  fs.mkdirSync(logDir, { recursive: true })
+  const name = existingName || nextLogFileName()
+  const tmpFile = path.join(logDir, name + '.tmp')
+  const finalFile = path.join(logDir, name)
+  fs.writeFileSync(tmpFile, JSON.stringify(record) + '\\n', 'utf8')
+  fs.renameSync(tmpFile, finalFile)
+  return name
+}
+
+async function waitForChildrenLogged(logDir, expectedIds, timeoutMs = 8000) {
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline && !sigtermReceived) {
-    if (fs.existsSync(logFile)) {
+    if (fs.existsSync(logDir)) {
       const seen = new Set()
-      const lines = fs.readFileSync(logFile, 'utf8').trim().split('\\n').filter(Boolean)
-      for (const line of lines) {
+      for (const file of fs.readdirSync(logDir)) {
+        if (!file.endsWith('.json')) continue
         try {
-          const parsed = JSON.parse(line)
+          const parsed = JSON.parse(fs.readFileSync(path.join(logDir, file), 'utf8'))
           if (parsed && typeof parsed.agentId === 'string') {
             seen.add(parsed.agentId)
           }
         } catch {
-          // Ignore partial line while another process is appending
+          // Ignore transient read errors
         }
       }
       if (expectedIds.every((id) => seen.has(id))) {
@@ -324,7 +336,7 @@ async function handleTurn(promptText) {
     })
   }
 
-  fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify(record) + '\\n')
+  writeInvocationLog(${JSON.stringify(logPath)}, record)
   } finally {
     inFlightTurn = false
     if (sigtermReceived) {
@@ -424,6 +436,10 @@ process.stdin.on('end', async () => {
           body: 'Codex follow-up finding: reduced peak heap by 40%.',
         }, record.mcpCalls)
         fs.writeFileSync(path.join(process.cwd(), 'followup-note.txt'), 'codex-followup-ok\\n', 'utf8')
+        const preLogName = writeInvocationLog(
+          ${JSON.stringify(logPath)},
+          { ...record, mcpCalls: [...record.mcpCalls, { tool: 'propose_solution', ok: true }] },
+        )
         await callMcp(mcpUrl, 'propose_solution', {
           summary: 'Codex follow-up solution tightened memory budget',
           artifacts: ['followup-note.txt'],
@@ -432,6 +448,7 @@ process.stdin.on('end', async () => {
           type: 'item.completed',
           item: { id: 'msg_fu', type: 'agent_message', text: 'Codex follow-up complete.' },
         })
+        writeInvocationLog(${JSON.stringify(logPath)}, record, preLogName)
         send({
           type: 'turn.completed',
           usage: { input_tokens: 510, output_tokens: 72, cost_usd: 0.005 },
@@ -457,6 +474,7 @@ process.stdin.on('end', async () => {
           type: 'item.completed',
           item: { id: 'msg_w1', type: 'agent_message', text: 'Spawned specialist tracks.' },
         })
+        writeInvocationLog(${JSON.stringify(logPath)}, record)
         send({
           type: 'turn.completed',
           usage: { input_tokens: 880, output_tokens: 105, cost_usd: 0.008 },
@@ -477,6 +495,10 @@ process.stdin.on('end', async () => {
           'codex-synthesized:' + String((readRes.messages || []).length) + '\\n',
           'utf8',
         )
+        const preLogName = writeInvocationLog(
+          ${JSON.stringify(logPath)},
+          { ...record, mcpCalls: [...record.mcpCalls, { tool: 'propose_solution', ok: true }] },
+        )
         await callMcp(mcpUrl, 'propose_solution', {
           summary: 'Codex a0 synthesized specialist findings into winning solution',
           artifacts: ['wave1-solution.txt'],
@@ -485,6 +507,7 @@ process.stdin.on('end', async () => {
           type: 'item.completed',
           item: { id: 'msg_wake', type: 'agent_message', text: 'Synthesized proposal submitted.' },
         })
+        writeInvocationLog(${JSON.stringify(logPath)}, record, preLogName)
         send({
           type: 'turn.completed',
           usage: { input_tokens: 760, output_tokens: 90, cost_usd: 0.007 },
@@ -505,13 +528,13 @@ process.stdin.on('end', async () => {
         type: 'item.completed',
         item: { id: 'msg_c', type: 'agent_message', text: 'Child ' + agentId + ' finished.' },
       })
+      writeInvocationLog(${JSON.stringify(logPath)}, record)
       send({
         type: 'turn.completed',
         usage: { input_tokens: 280, output_tokens: 35, cost_usd: 0.002 },
       })
     }
 
-    fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify(record) + '\\n')
     inFlightTurn = false
     process.exit(0)
   } catch (err) {
@@ -557,15 +580,14 @@ function parseCapturedInvocation(line: string): CapturedInvocation {
   }
 }
 
-function readCapturedInvocations(logPath: string): CapturedInvocation[] {
-  if (!existsSync(logPath)) {
+function readCapturedInvocations(logDir: string): CapturedInvocation[] {
+  if (!existsSync(logDir)) {
     return []
   }
-  return readFileSync(logPath, 'utf8')
-    .trim()
-    .split('\n')
-    .filter((line) => line.length > 0)
-    .map(parseCapturedInvocation)
+  return readdirSync(logDir)
+    .filter((file) => file.endsWith('.json'))
+    .toSorted()
+    .map((file) => parseCapturedInvocation(readFileSync(join(logDir, file), 'utf8').trim()))
 }
 
 afterEach(async () => {
@@ -591,7 +613,7 @@ describe('ClaudeDriver & CodexDriver end-to-end orchestrator + follow-up lifecyc
       const workDir = join(root, 'project')
       mkdirSync(workDir, { recursive: true })
       const fakeHome = createFakeHomeWithSentinels(root)
-      const logPath = join(root, 'claude-invocations.jsonl')
+      const logPath = join(root, 'claude-invocations')
       const fakeClaude = await createFakeCliScript(
         root,
         'fake-claude.mjs',
@@ -810,7 +832,7 @@ describe('ClaudeDriver & CodexDriver end-to-end orchestrator + follow-up lifecyc
       const workDir = join(root, 'project')
       mkdirSync(workDir, { recursive: true })
       const fakeHome = createFakeHomeWithSentinels(root)
-      const logPath = join(root, 'codex-invocations.jsonl')
+      const logPath = join(root, 'codex-invocations')
       const fakeCodex = await createFakeCliScript(
         root,
         'fake-codex.mjs',

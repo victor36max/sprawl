@@ -99,7 +99,7 @@ describe('config schema validation', () => {
     ).toThrow(/Invalid configuration in \.sprawl\/config\.json/)
   })
 
-  it('rejects shell profiles without a command, invalid durations, and blank profile names', () => {
+  it('rejects shell and acp profiles without a command, invalid durations, and blank profile names', () => {
     expect(() =>
       parseConfigObject(
         {
@@ -110,6 +110,36 @@ describe('config schema validation', () => {
         'test.json',
       ),
     ).toThrow(/shell harness profiles must specify a non-empty "command"/)
+
+    expect(() =>
+      parseConfigObject(
+        {
+          profiles: {
+            'broken-acp': { harness: 'acp' },
+          },
+        },
+        'test.json',
+      ),
+    ).toThrow(/acp harness profiles must specify a non-empty "command"/)
+
+    const parsedAcp = parseConfigObject(
+      {
+        defaultPool: ['my-acp'],
+        profiles: {
+          'my-acp': {
+            harness: 'acp',
+            command: 'goose-acp',
+            extraArgs: ['--stdio'],
+            model: 'claude-sonnet',
+            effort: 'high',
+          },
+        },
+      },
+      'test.json',
+    )
+    expect(parsedAcp.profiles?.['my-acp']?.harness).toBe('acp')
+    expect(parsedAcp.profiles?.['my-acp']?.command).toBe('goose-acp')
+    expect(parsedAcp.profiles?.['my-acp']?.extraArgs).toEqual(['--stdio'])
 
     expect(() => parseConfigObject({ maxTime: 'not-a-duration' }, 'test.json')).toThrow(
       /Invalid duration "not-a-duration"/,

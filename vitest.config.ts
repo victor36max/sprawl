@@ -9,6 +9,7 @@ export default defineConfig({
   },
   test: {
     environment: 'node',
+    testTimeout: process.platform === 'win32' ? 20_000 : 10_000,
     include: ['src/**/*.test.ts', 'tools/**/*.test.ts'],
     coverage: {
       provider: 'v8',

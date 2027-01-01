@@ -7,7 +7,6 @@ import {
   isRecord,
   NdjsonLineSplitter,
   readFiniteNumber,
-  writeTextAndCloseStdin,
   type AgentSessionHandle,
   type AgentStartOptions,
   type AgentTurnEvent,
@@ -20,6 +19,7 @@ import {
   probeCliAvailability,
   setupEphemeralDir,
   spawnManagedProcess,
+  writePromptToManagedStdin,
   type ManagedProcess,
 } from '@/adapters/process'
 import { getProfileThinkingLevel } from '@/config/schema'
@@ -543,18 +543,13 @@ export class OpenCodeDriver implements CliDriver {
         })
       })
 
-      try {
-        await writeTextAndCloseStdin(managed.child.stdin, rawMessage, 'opencode')
-      } catch (error) {
-        const exitInfo = await Promise.race([managed.exited, Promise.resolve<undefined>(undefined)])
-        if (exitInfo?.spawnError === undefined && !stoppedByCaller) {
-          queue.push({
-            type: 'error',
-            text: `Failed to write prompt to opencode stdin: ${formatErrorMessage(error)}`,
-            raw: error,
-          })
-        }
-      }
+      writePromptToManagedStdin({
+        managed,
+        prompt: rawMessage,
+        driverLabel: 'opencode',
+        emit: (event) => queue.push(event),
+        shouldSuppressError: () => stoppedByCaller || interruptedProcesses.has(managed),
+      })
     }
 
     const sendTurn = async (message: string): Promise<void> => {

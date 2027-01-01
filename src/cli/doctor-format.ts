@@ -1,4 +1,4 @@
-import type { HarnessKind, ThemeMode } from '@/config/index'
+import { requiresProfileCommand, type HarnessKind, type ThemeMode } from '@/config/index'
 import type { ExposureAppearance, ExposureColorMode } from '@/tui/theme'
 
 export type DoctorCheckStatus = 'ok' | 'warn' | 'fail'
@@ -121,7 +121,7 @@ export interface HarnessRemediationSpec {
 }
 
 export const HARNESS_REMEDIATION: Readonly<
-  Record<Exclude<HarnessKind, 'shell'>, HarnessRemediationSpec>
+  Record<Exclude<HarnessKind, 'shell' | 'acp'>, HarnessRemediationSpec>
 > = {
   agy: {
     installPosix:
@@ -159,7 +159,7 @@ export function buildHarnessRemediation(
   available: boolean,
   authHint: DoctorAuthHint,
 ): string | null {
-  if (harness === 'shell') {
+  if (requiresProfileCommand(harness)) {
     if (available) {
       return null
     }

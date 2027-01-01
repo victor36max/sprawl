@@ -97,6 +97,7 @@ export interface CliDriver {
  * - `agy`: `stream-json` processes sequential turns only (no mid-turn steer frame).
  * - `codex`: `codex exec` reads stdin to EOF before turn start (one-shot per turn).
  * - `opencode`: `opencode run --standalone` reads stdin to EOF before turn start (one-shot per turn).
+ * - `acp`: Agent Client Protocol JSON-RPC 2.0 over stdio processes sequential `session/prompt` turns and uses `session/cancel` for mid-turn interrupts.
  * - `shell`: generic per-turn subprocess adapter.
  */
 export const DEFAULT_LIVE_STEER_SUPPORT_BY_HARNESS: Readonly<Record<HarnessKind, boolean>> = {
@@ -105,6 +106,7 @@ export const DEFAULT_LIVE_STEER_SUPPORT_BY_HARNESS: Readonly<Record<HarnessKind,
   agy: false,
   codex: false,
   opencode: false,
+  acp: false,
   shell: false,
 }
 

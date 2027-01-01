@@ -1,8 +1,12 @@
 import { z } from 'zod'
 import { DurationParseError, parseDurationMs } from '@/config/duration'
 
-export const HARNESS_KINDS = ['agy', 'pi', 'claude', 'codex', 'opencode', 'shell'] as const
+export const HARNESS_KINDS = ['agy', 'pi', 'claude', 'codex', 'opencode', 'acp', 'shell'] as const
 export type HarnessKind = (typeof HARNESS_KINDS)[number]
+
+export function requiresProfileCommand(harness: HarnessKind): harness is 'shell' | 'acp' {
+  return harness === 'shell' || harness === 'acp'
+}
 
 export const THINKING_LEVELS_BY_HARNESS: Readonly<Record<HarnessKind, readonly string[]>> = {
   agy: ['default', 'none', 'low', 'medium', 'high', 'xhigh', 'max'],
@@ -21,6 +25,7 @@ export const THINKING_LEVELS_BY_HARNESS: Readonly<Record<HarnessKind, readonly s
     'persistent',
   ],
   opencode: ['default', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
+  acp: ['default', 'low', 'medium', 'high', 'max'],
   shell: ['default', 'low', 'medium', 'high', 'max'],
 }
 
@@ -37,7 +42,7 @@ export function isValidThinkingLevelForHarness(harness: HarnessKind, level: stri
   if (trimmed.length === 0) {
     return false
   }
-  if (harness === 'shell') {
+  if (requiresProfileCommand(harness)) {
     return true
   }
   return THINKING_LEVELS_BY_HARNESS[harness].includes(trimmed)
@@ -134,11 +139,11 @@ export const HarnessProfileInputSchema = z
     capabilities: z.array(nonEmptyTrimmedString).optional(),
   })
   .superRefine((value, ctx) => {
-    if (value.harness === 'shell' && value.command === undefined) {
+    if (requiresProfileCommand(value.harness) && value.command === undefined) {
       ctx.addIssue({
         code: 'custom',
         path: ['command'],
-        message: 'shell harness profiles must specify a non-empty "command"',
+        message: `${value.harness} harness profiles must specify a non-empty "command"`,
       })
     }
   })

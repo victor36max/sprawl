@@ -68,11 +68,13 @@ describe('buildAgentEnv', () => {
         runDir: '/tmp/sprawl/runs/run-42',
         ctlBinDir: '/opt/sprawl/bin',
       }),
-      { PATH: '/usr/local/bin:/usr/bin' },
+      { PATH: `/usr/local/bin${path.delimiter}/usr/bin` },
     )
 
     expect(env['SPRAWL_DB_PATH']).toBe(path.join('/tmp/sprawl/runs/run-42', 'state.db'))
-    expect(env['PATH']).toBe(`/opt/sprawl/bin${path.delimiter}/usr/local/bin:/usr/bin`)
+    expect(env['PATH']).toBe(
+      `/opt/sprawl/bin${path.delimiter}/usr/local/bin${path.delimiter}/usr/bin`,
+    )
 
     // Does not override explicit SPRAWL_DB_PATH or duplicate an existing ctlBinDir entry.
     const explicit = buildAgentEnv(
@@ -81,10 +83,10 @@ describe('buildAgentEnv', () => {
         runDir: '/tmp/sprawl/runs/run-42',
         ctlBinDir: '/usr/local/bin',
       }),
-      { PATH: '/usr/local/bin:/usr/bin' },
+      { PATH: `/usr/local/bin${path.delimiter}/usr/bin` },
     )
     expect(explicit['SPRAWL_DB_PATH']).toBe('/custom/state.db')
-    expect(explicit['PATH']).toBe('/usr/local/bin:/usr/bin')
+    expect(explicit['PATH']).toBe(`/usr/local/bin${path.delimiter}/usr/bin`)
   })
 
   it('prefers runDir over ambient baseEnv.SPRAWL_DB_PATH while preserving explicit options.env override', () => {
@@ -319,13 +321,14 @@ describe('writeTextAndCloseStdin', () => {
 })
 
 describe('live mid-turn steer capability helpers', () => {
-  it('reports audited defaults for all 6 built-in harnesses and false for unknown harnesses', () => {
+  it('reports audited defaults for all 7 built-in harnesses and false for unknown harnesses', () => {
     expect(DEFAULT_LIVE_STEER_SUPPORT_BY_HARNESS).toEqual({
       pi: true,
       claude: true,
       agy: false,
       codex: false,
       opencode: false,
+      acp: false,
       shell: false,
     })
     expect(harnessSupportsLiveSteer('pi')).toBe(true)
@@ -333,6 +336,7 @@ describe('live mid-turn steer capability helpers', () => {
     expect(harnessSupportsLiveSteer('agy')).toBe(false)
     expect(harnessSupportsLiveSteer('codex')).toBe(false)
     expect(harnessSupportsLiveSteer('opencode')).toBe(false)
+    expect(harnessSupportsLiveSteer('acp')).toBe(false)
     expect(harnessSupportsLiveSteer('shell')).toBe(false)
     expect(harnessSupportsLiveSteer('custom-unknown')).toBe(false)
   })

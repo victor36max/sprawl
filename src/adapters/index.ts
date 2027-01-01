@@ -132,6 +132,33 @@ export {
 } from '@/adapters/opencode'
 
 export {
+  ACP_CLIENT_NAME,
+  ACP_CLIENT_TITLE,
+  ACP_DEFAULT_CLIENT_VERSION,
+  ACP_DEFAULT_RPC_TIMEOUT_MS,
+  ACP_METHOD_NOT_FOUND_CODE,
+  ACP_PROTOCOL_VERSION,
+  ACP_REQUEST_CANCELLED_CODE,
+  AcpCliDriver,
+  buildAcpEnv,
+  buildAcpInitializeParams,
+  buildAcpMcpServers,
+  buildAcpSessionSetupParams,
+  createAcpDriver,
+  extractAcpContentText,
+  extractAcpToolOutput,
+  formatAcpFirstTurnPrompt,
+  parseAcpAgentCapabilities,
+  selectAcpPermissionOutcome,
+  type AcpAgentCapabilities,
+  type AcpDriverOptions,
+  type AcpMcpServerConfig,
+  type AcpPermissionOption,
+  type AcpPermissionOutcome,
+  type AcpPermissionRequestParams,
+} from '@/adapters/acp'
+
+export {
   buildShellEnv,
   createShellDriver,
   expandShellArgs,

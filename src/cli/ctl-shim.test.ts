@@ -1,7 +1,8 @@
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { delimiter, join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   ensureCtlShim,
@@ -104,7 +105,7 @@ describe('ctl-shim', () => {
       resolveCtlInvocation({
         execPath: '/usr/local/bin/node',
         argv1: bundledCli,
-        importMetaUrl: `file://${bundledCli}`,
+        importMetaUrl: pathToFileURL(bundledCli).href,
         cwd: dir,
         ctlScriptPath: join(dir, 'missing-ctl.ts'),
         env: { PATH: '' },
@@ -129,6 +130,8 @@ describe('ctl-shim', () => {
         cwd: dir,
         ctlScriptPath: join(dir, 'missing-ctl.ts'),
         env: { PATH: fakeBinDir },
+        platform: 'linux',
+        pathDelimiter: delimiter,
       }),
     ).toEqual({
       kind: 'sibling-binary',
@@ -160,7 +163,21 @@ describe('ctl-shim', () => {
     expect(cmdText).toContain('@echo off')
     expect(cmdText).toContain('%*')
 
-    const versionOut = execFileSync(shimPath, ['--version'], { encoding: 'utf8' })
+    const versionOut =
+      process.platform === 'win32'
+        ? (() => {
+            const res = spawnSync(
+              process.env['ComSpec'] ?? 'cmd.exe',
+              ['/d', '/s', '/c', `""${cmdShimPath}" --version"`],
+              {
+                encoding: 'utf8',
+                windowsVerbatimArguments: true,
+              },
+            )
+            expect(res.status).toBe(0)
+            return res.stdout
+          })()
+        : execFileSync(shimPath, ['--version'], { encoding: 'utf8' })
     expect(versionOut.trim()).toMatch(/^sprawl-ctl \d+\.\d+\.\d+/)
 
     const formatted = formatCtlShimScript({

@@ -61,10 +61,31 @@ jobs:
       - run: bun run smoke:cli
       - run: bun run smoke:npm
 
+  windows:
+    name: Windows (typecheck, tests)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26.13.1
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - name: Cache Bun packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: bun-v1-windows-${{ runner.arch }}-${{ hashFiles('.tool-versions', 'bun.lock') }}
+      - run: bun install --frozen-lockfile
+      - run: git config --global core.autocrlf false
+      - run: bun run typecheck
+      - run: bun run test
+
   # Always-reporting single gate check for branch protection.
   ci:
     name: CI Gate
-    needs: [typescript, smoke-binary]
+    needs: [typescript, smoke-binary, windows]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     steps:
@@ -76,6 +97,6 @@ jobs:
           jq -r 'to_entries[] | "  \(.key): \(.value.result)"' <<< "$NEEDS_JSON"
           jq -e '
             . as $r
-            | ["typescript", "smoke-binary"]
+            | ["typescript", "smoke-binary", "windows"]
             | all(.[]; $r[.].result == "success")
           ' <<< "$NEEDS_JSON" >/dev/null

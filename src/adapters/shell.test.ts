@@ -1,7 +1,8 @@
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { createFakeNodeCli } from '../../tools/test-fake-cli'
 import {
   isRecord,
   type AgentSessionHandle,
@@ -28,10 +29,7 @@ async function makeTempDir(prefix: string): Promise<string> {
 }
 
 async function createFakeScript(dir: string, name: string, source: string): Promise<string> {
-  const filePath = path.join(dir, name)
-  await writeFile(filePath, source, 'utf8')
-  await chmod(filePath, 0o755)
-  return filePath
+  return createFakeNodeCli(dir, name, source)
 }
 
 async function collectUntil(
@@ -187,7 +185,7 @@ describe('shell template expansion & env helpers', () => {
 describe('ShellDriver integration with fake shell scripts', () => {
   it('checks availability for explicit commands and reports unconfigured default driver', async () => {
     const dir = await makeTempDir('sprawl-shell-avail-')
-    const customBin = await createFakeScript(dir, 'my-agent.sh', '#!/bin/sh\necho ok\n')
+    const customBin = await createFakeScript(dir, 'my-agent.sh', 'console.log("ok")\n')
 
     const unconfigured = createShellDriver()
     expect(unconfigured.kind).toBe('shell')
@@ -576,9 +574,20 @@ console.log(JSON.stringify({ ok: true }))
 
     const shellAgent = await createFakeScript(
       dir,
-      'ctl-caller.sh',
-      `#!/bin/sh
-sprawl-ctl post-message --channel findings --body "hello from shell" --json
+      'ctl-caller.mjs',
+      `import { execFileSync, spawnSync } from 'node:child_process'
+const args = ['post-message', '--channel', 'findings', '--body', 'hello from shell', '--json']
+if (process.platform === 'win32') {
+  const cmdLine = '"' + ['"sprawl-ctl.cmd"', ...args.map((a) => '"' + a + '"')].join(' ') + '"'
+  const res = spawnSync(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', cmdLine], {
+    stdio: 'inherit',
+    env: process.env,
+    windowsVerbatimArguments: true,
+  })
+  if (res.status !== 0) process.exit(res.status ?? 1)
+} else {
+  execFileSync('sprawl-ctl', args, { stdio: 'inherit', env: process.env })
+}
 `,
     )
 
@@ -637,7 +646,7 @@ sprawl-ctl post-message --channel findings --body "hello from shell" --json
 
   it('locates shell commands when probe env uses mixed-case Path', async () => {
     const dir = await makeTempDir('sprawl-shell-mixed-path-')
-    await createFakeScript(dir, 'custom-shell-agent', `#!/bin/sh\necho ok\n`)
+    await createFakeScript(dir, 'custom-shell-agent', 'console.log("ok")\n')
     const driver = createShellDriver({
       command: 'custom-shell-agent',
       env: { Path: dir },

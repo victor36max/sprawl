@@ -1,3 +1,4 @@
+import { createAcpDriver, type AcpDriverOptions } from '@/adapters/acp'
 import { createAgyDriver, type AgyDriverOptions } from '@/adapters/agy'
 import { createClaudeDriver, type ClaudeDriverOptions } from '@/adapters/claude'
 import { createCodexDriver, type CodexDriverOptions } from '@/adapters/codex'
@@ -17,6 +18,7 @@ export const ALL_HARNESS_KINDS: readonly HarnessKind[] = [
   'claude',
   'codex',
   'opencode',
+  'acp',
   'shell',
 ] as const
 
@@ -34,6 +36,7 @@ export interface DefaultDriversOptions {
   readonly claude?: ClaudeDriverOptions
   readonly codex?: CodexDriverOptions
   readonly opencode?: OpenCodeDriverOptions
+  readonly acp?: AcpDriverOptions
   readonly shell?: ShellDriverOptions
   readonly env?: Record<string, string>
   readonly probeTimeoutMs?: number
@@ -91,6 +94,13 @@ export function createDefaultDrivers(
   drivers.set('claude', createClaudeDriver(mergeProbeOptions(options.claude, options)))
   drivers.set('codex', createCodexDriver(mergeProbeOptions(options.codex, options)))
   drivers.set('opencode', createOpenCodeDriver(mergeProbeOptions(options.opencode, options)))
+  drivers.set(
+    'acp',
+    createAcpDriver({
+      ...(options.env !== undefined ? { env: options.env } : {}),
+      ...options.acp,
+    }),
+  )
   drivers.set(
     'shell',
     createShellDriver({

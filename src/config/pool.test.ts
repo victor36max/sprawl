@@ -43,7 +43,15 @@ describe('detectAvailableHarnesses', () => {
       writeFileSync(nonExecAgy, 'not executable')
       chmodSync(nonExecAgy, 0o644)
 
-      expect(detectAvailableHarnesses({ pathEntries: [dir] })).toEqual(['pi', 'codex'])
+      expect(
+        detectAvailableHarnesses({
+          pathEntries: [dir],
+          platform: 'linux',
+          ...(process.platform === 'win32'
+            ? { isExecutable: (filePath: string) => filePath === piPath || filePath === codexPath }
+            : {}),
+        }),
+      ).toEqual(['pi', 'codex'])
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }

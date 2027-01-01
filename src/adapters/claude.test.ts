@@ -1,7 +1,8 @@
-import { access, chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { access, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { createFakeNodeCli } from '../../tools/test-fake-cli'
 import {
   buildClaudeArgs,
   buildClaudeSteerMessage,
@@ -32,10 +33,7 @@ async function makeTempDir(prefix: string): Promise<string> {
 }
 
 async function createFakeScript(dir: string, name: string, source: string): Promise<string> {
-  const filePath = path.join(dir, name)
-  await writeFile(filePath, source, 'utf8')
-  await chmod(filePath, 0o755)
-  return filePath
+  return createFakeNodeCli(dir, name, source)
 }
 
 async function collectUntil(
@@ -1260,16 +1258,18 @@ process.stdin.on('end', () => process.exit(0))
     expect(received).toHaveLength(2)
   })
 
-  it('rolls back pendingSteerUuids and returns false when writing steer() to stdin fails', async () => {
-    const dir = await makeTempDir('sprawl-claude-steer-epipe-')
-    const ws = path.join(dir, 'ws')
-    const triggerPath = path.join(dir, 'emit-result.flag')
-    await mkdir(ws, { recursive: true })
+  it.skipIf(process.platform === 'win32')(
+    'rolls back pendingSteerUuids and returns false when writing steer() to stdin fails',
+    async () => {
+      const dir = await makeTempDir('sprawl-claude-steer-epipe-')
+      const ws = path.join(dir, 'ws')
+      const triggerPath = path.join(dir, 'emit-result.flag')
+      await mkdir(ws, { recursive: true })
 
-    const fakeClaude = await createFakeScript(
-      dir,
-      'fake-claude-steer-epipe.mjs',
-      `#!${process.execPath}
+      const fakeClaude = await createFakeScript(
+        dir,
+        'fake-claude-steer-epipe.mjs',
+        `#!${process.execPath}
 import fs from 'node:fs'
 const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n')
 send({ type: 'system', subtype: 'init', session_id: 'claude-epipe-1' })
@@ -1310,27 +1310,28 @@ const timer = setInterval(() => {
   }
 }, 10)
 `,
-    )
+      )
 
-    const driver = createClaudeDriver({ command: fakeClaude })
-    const handle = trackHandle(
-      await driver.start(createBaseOptions(ws, { initialPrompt: 'start turn' }), {
-        name: 'claude-epipe',
-        harness: 'claude',
-      }),
-    )
+      const driver = createClaudeDriver({ command: fakeClaude })
+      const handle = trackHandle(
+        await driver.start(createBaseOptions(ws, { initialPrompt: 'start turn' }), {
+          name: 'claude-epipe',
+          harness: 'claude',
+        }),
+      )
 
-    const iterator = handle.events()[Symbol.asyncIterator]()
-    await collectUntil(iterator, (event) => event.type === 'tool_call')
+      const iterator = handle.events()[Symbol.asyncIterator]()
+      await collectUntil(iterator, (event) => event.type === 'tool_call')
 
-    expect(await handle.steer?.('failed steer write')).toBe(false)
+      expect(await handle.steer?.('failed steer write')).toBe(false)
 
-    // Trigger Turn 1's attributed result; if pendingSteerUuids was not rolled back,
-    // turn_complete would be wrongly deferred because turn-1-uuid does not match the failed steer.
-    await writeFile(triggerPath, 'go', 'utf8')
-    const events = await collectUntil(iterator, (event) => event.type === 'turn_complete')
-    expect(events.find((e) => e.type === 'turn_complete')?.text).toBe('turn-1-completed-cleanly')
+      // Trigger Turn 1's attributed result; if pendingSteerUuids was not rolled back,
+      // turn_complete would be wrongly deferred because turn-1-uuid does not match the failed steer.
+      await writeFile(triggerPath, 'go', 'utf8')
+      const events = await collectUntil(iterator, (event) => event.type === 'turn_complete')
+      expect(events.find((e) => e.type === 'turn_complete')?.text).toBe('turn-1-completed-cleanly')
 
-    await handle.stop()
-  })
+      await handle.stop()
+    },
+  )
 })

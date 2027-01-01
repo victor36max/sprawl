@@ -1,7 +1,8 @@
-import { access, chmod, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { access, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { createFakeNodeCli } from '../../tools/test-fake-cli'
 import { getErrorCode } from '@/adapters/driver'
 import {
   createInterruptibleNdjsonSession,
@@ -53,10 +54,7 @@ async function makeTempDir(prefix: string): Promise<string> {
 }
 
 async function createExecutable(dir: string, name: string, source: string): Promise<string> {
-  const filePath = path.join(dir, name)
-  await writeFile(filePath, source, 'utf8')
-  await chmod(filePath, 0o755)
-  return filePath
+  return createFakeNodeCli(dir, name, source)
 }
 
 function isPidAlive(pid: number): boolean {
@@ -153,7 +151,9 @@ setInterval(() => {}, 1000)
     ])
 
     expect(info1).toEqual(info2)
-    expect(info1.signal).toBe('SIGKILL')
+    if (process.platform !== 'win32') {
+      expect(info1.signal).toBe('SIGKILL')
+    }
     expect(managed.isRunning).toBe(false)
 
     expect(isPidAlive(grandchildPid)).toBe(false)
@@ -233,7 +233,9 @@ setInterval(() => {}, 1000)
     expect(isPidAlive(grandchildPid)).toBe(true)
 
     const info = await managed.stop('SIGTERM', { graceMs: 120 })
-    expect(info.signal).toBe('SIGTERM')
+    if (process.platform !== 'win32') {
+      expect(info.signal).toBe('SIGTERM')
+    }
     expect(managed.isRunning).toBe(false)
     expect(isPidAlive(grandchildPid)).toBe(false)
     if (managed.pid !== undefined) {
@@ -279,7 +281,9 @@ setInterval(() => {}, 1000)
     const elapsedMs = Date.now() - startedAt
 
     expect(gracefulInfo).toEqual(forcedInfo)
-    expect(forcedInfo.signal).toBe('SIGKILL')
+    if (process.platform !== 'win32') {
+      expect(forcedInfo.signal).toBe('SIGKILL')
+    }
     expect(elapsedMs).toBeLessThan(2_000)
     expect(isPidAlive(grandchildPid)).toBe(false)
   })
@@ -293,7 +297,7 @@ describe('resolveExecutableOnPath & probeCliAvailability', () => {
       'fake-tool',
       `#!${process.execPath}\nconsole.log('fake-tool 2.3.4')\n`,
     )
-    const nonExe = path.join(dir, 'plain.txt')
+    const nonExe = path.join(dir, process.platform === 'win32' ? 'plain-no-ext' : 'plain.txt')
     await writeFile(nonExe, 'not executable', 'utf8')
 
     expect(await resolveExecutableOnPath('')).toBeUndefined()

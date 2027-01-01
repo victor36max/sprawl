@@ -24,6 +24,7 @@ import {
   getThinkingLevelsForHarness,
   HARNESS_KINDS,
   isBuiltinHarnessName,
+  requiresProfileCommand,
   type HarnessKind,
   type HarnessProfile,
 } from '@/config/index'
@@ -88,7 +89,7 @@ type SubmenuMode = 'list' | 'edit' | 'model-picker' | 'custom-model' | 'custom-t
 type ProfileConfigField = 'model' | 'thinking'
 const PROFILE_CONFIG_FIELDS: readonly ProfileConfigField[] = ['model', 'thinking']
 const ADD_PROFILE_FIELDS_DEFAULT: readonly AddProfileField[] = ['name', 'harness']
-const ADD_PROFILE_FIELDS_SHELL: readonly AddProfileField[] = ['name', 'harness', 'command']
+const ADD_PROFILE_FIELDS_COMMAND: readonly AddProfileField[] = ['name', 'harness', 'command']
 
 function nextUniqueProfileName(base: string, existing: Readonly<Record<string, unknown>>): string {
   const root = base.replace(/-\d+$/, '')
@@ -185,7 +186,7 @@ export class HarnessPoolSubmenu implements Component, Focusable {
     this.customModelInput = makeInput('e.g. claude-opus-5-5-high or provider/model')
     this.customThinkingInput = makeInput('e.g. high or custom SPRAWL_EFFORT value')
     this.addNameInput = makeInput('e.g. agy-opus')
-    this.addCommandInput = makeInput('e.g. ./scripts/agent.sh')
+    this.addCommandInput = makeInput('e.g. ./scripts/agent.sh or my-acp-agent')
   }
 
   get focused(): boolean {
@@ -449,7 +450,9 @@ export class HarnessPoolSubmenu implements Component, Focusable {
   }
 
   private getAddFields(): readonly AddProfileField[] {
-    return this.getAddHarness() === 'shell' ? ADD_PROFILE_FIELDS_SHELL : ADD_PROFILE_FIELDS_DEFAULT
+    return requiresProfileCommand(this.getAddHarness())
+      ? ADD_PROFILE_FIELDS_COMMAND
+      : ADD_PROFILE_FIELDS_DEFAULT
   }
 
   private getActiveAddField(): AddProfileField {
@@ -477,8 +480,9 @@ export class HarnessPoolSubmenu implements Component, Focusable {
       this.invalidate()
       return
     }
-    if (harness === 'shell' && command.length === 0) {
-      this.addError = 'Shell harness profiles require a command.'
+    const needsCommand = requiresProfileCommand(harness)
+    if (needsCommand && command.length === 0) {
+      this.addError = `${harness === 'acp' ? 'ACP' : 'Shell'} harness profiles require a command.`
       this.invalidate()
       return
     }
@@ -486,7 +490,7 @@ export class HarnessPoolSubmenu implements Component, Focusable {
     this.profiles[name] = {
       name,
       harness,
-      ...(harness === 'shell' ? { command } : {}),
+      ...(needsCommand ? { command } : {}),
     }
     this.activePool.push(name)
     this.orderedNames = this.buildOrderedNames()
@@ -625,7 +629,7 @@ export class HarnessPoolSubmenu implements Component, Focusable {
       this.cycleEditingThinking(-1)
       return
     }
-    if (profile.harness === 'shell' && printable === 'c') {
+    if (requiresProfileCommand(profile.harness) && printable === 'c') {
       this.customThinkingInput.setValue(getProfileThinkingLevel(profile) ?? '')
       this.mode = 'custom-thinking'
       this.syncInputFocus()
@@ -943,7 +947,11 @@ export class HarnessPoolSubmenu implements Component, Focusable {
         } else if (hit.action === 'cycle-thinking') {
           this.editFieldIndex = 1
           this.cycleEditingThinking(1)
-        } else if (hit.action === 'custom-thinking' && profile && profile.harness === 'shell') {
+        } else if (
+          hit.action === 'custom-thinking' &&
+          profile &&
+          requiresProfileCommand(profile.harness)
+        ) {
           this.editFieldIndex = 1
           this.customThinkingInput.setValue(getProfileThinkingLevel(profile) ?? '')
           this.mode = 'custom-thinking'

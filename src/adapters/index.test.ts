@@ -1,8 +1,9 @@
-import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, rm } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { createDefaultDrivers, createDriverRegistry, probeAvailableDrivers } from '@/adapters/index'
+import { createFakeNodeCli } from '../../tools/test-fake-cli'
 
 const tempDirs: string[] = []
 
@@ -16,13 +17,11 @@ afterEach(async () => {
 })
 
 describe('adapters index barrel exports', () => {
-  it('registers all 6 default drivers and probes availability concurrently', async () => {
+  it('registers all 7 default drivers and probes availability concurrently', async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), 'sprawl-idx-test-'))
     tempDirs.push(dir)
 
-    const fakeAgy = path.join(dir, 'fake-agy')
-    await writeFile(fakeAgy, `#!${process.execPath}\nconsole.log('1.6.6')\n`, 'utf8')
-    await chmod(fakeAgy, 0o755)
+    const fakeAgy = await createFakeNodeCli(dir, 'fake-agy', `console.log('1.6.6')\n`)
 
     const drivers = createDefaultDrivers({
       env: { PATH: dir },
@@ -33,7 +32,15 @@ describe('adapters index barrel exports', () => {
       opencode: { command: path.join(dir, 'missing-opencode') },
     })
 
-    expect([...drivers.keys()]).toEqual(['agy', 'pi', 'claude', 'codex', 'opencode', 'shell'])
+    expect([...drivers.keys()]).toEqual([
+      'agy',
+      'pi',
+      'claude',
+      'codex',
+      'opencode',
+      'acp',
+      'shell',
+    ])
 
     const probed = await probeAvailableDrivers(drivers.values())
     expect(probed).toEqual([
@@ -70,6 +77,13 @@ describe('adapters index barrel exports', () => {
         },
       },
       {
+        kind: 'acp',
+        result: {
+          available: false,
+          reason: 'ACP driver requires an explicit command in HarnessProfile.command',
+        },
+      },
+      {
         kind: 'shell',
         result: {
           available: false,
@@ -83,6 +97,7 @@ describe('adapters index barrel exports', () => {
     expect(registry.resolve({ harness: 'claude' }).kind).toBe('claude')
     expect(registry.resolve({ harness: 'codex' }).kind).toBe('codex')
     expect(registry.resolve({ harness: 'opencode' }).kind).toBe('opencode')
+    expect(registry.resolve({ harness: 'acp' }).kind).toBe('acp')
     expect(registry.resolve({ harness: 'shell' }).kind).toBe('shell')
   })
 })
