@@ -723,4 +723,45 @@ describe('RunConfiguratorPane', () => {
     pane.handleInput(' ') // user -> project
     expect(pane.getErrors()[0]).toContain('Failed to save config: disk full')
   })
+
+  it('bounds settings wheel forwarding to rendered SettingsList rows so save-scope footer wheel events bubble to parent ScrollView', () => {
+    const terminal = new VirtualTerminal({ columns: 60, rows: 30 })
+    const tui = new TuiAltScreen(terminal, false, undefined, { mouse: false })
+    const theme = createExposureTheme({ color: 'truecolor' })
+    const pane = new RunConfiguratorPane(tui, makeDraft(), theme, {
+      onLaunch: () => {},
+      onSaveDefaults: () => '/tmp/.sprawl/config.json',
+    })
+    pane.focused = true
+
+    const lines = pane.render(60)
+    const settingsStart = pane.getStackedSettingsStartRow()
+    expect(settingsStart).toBeGreaterThan(0)
+    const footerRow = lines.findIndex((line) =>
+      stripTerminalSequences(line).includes('Theme → ~/.sprawl'),
+    )
+    expect(footerRow).toBeGreaterThan(settingsStart + 2)
+
+    const makeWheel = (y: number) => ({
+      type: 'wheel' as const,
+      button: 'none' as const,
+      wheelDelta: 1,
+      x: 10,
+      y,
+      screenX: 10,
+      screenY: y,
+      width: 60,
+      height: lines.length,
+      shift: false,
+      alt: false,
+      ctrl: false,
+    })
+
+    // Inside rendered SettingsList rows -> handled by SettingsList
+    expect(pane.handleMouse(makeWheel(settingsStart + 2))?.handled).toBe(true)
+    // On save-scope divider (footerRow - 1), save-scope footer (footerRow), and below -> undefined (bubbles to ScrollView)
+    expect(pane.handleMouse(makeWheel(footerRow - 1))).toBeUndefined()
+    expect(pane.handleMouse(makeWheel(footerRow))).toBeUndefined()
+    expect(pane.handleMouse(makeWheel(footerRow + 1))).toBeUndefined()
+  })
 })

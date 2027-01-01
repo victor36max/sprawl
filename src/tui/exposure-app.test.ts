@@ -2277,6 +2277,134 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
     expect(steered).toEqual([])
     app.stop(false)
   })
+
+  it('handles rapid SGR double-clicks in SettingsOverlayComponent and SteerDockComponent without TuiAltScreen word-selection swallowing the second click', () => {
+    const clickNeedle = (term: VirtualTerminal, lines: readonly string[], needle: string): void => {
+      for (let r = 0; r < lines.length; r += 1) {
+        const plain = stripTerminalSequences(lines[r] ?? '')
+        const idx = plain.indexOf(needle)
+        if (idx >= 0) {
+          sendSgrClick(term, idx + 1, r)
+          return
+        }
+      }
+      throw new Error(`Could not find "${needle}" on screen`)
+    }
+
+    const term = new VirtualTerminal({ columns: 140, rows: 32 })
+    const savedScopes: string[] = []
+    const app = new ExposureRecordTui({
+      state: createRunningState({
+        settings: {
+          workspaceMode: 'worktree',
+          sandbox: false,
+          activePoolNames: ['agy', 'pi'],
+          defaultSaveScope: 'project',
+        },
+      }),
+      terminal: term,
+      themeOptions: {
+        color: 'truecolor',
+        mode: 'dark',
+        appearance: 'dark',
+        disableTerminalColorQuery: true,
+      },
+      actions: {
+        onSaveDefaults: (scope) => {
+          savedScopes.push(scope)
+          return '.sprawl/config.json'
+        },
+      },
+    })
+    app.start()
+
+    // 1. SettingsOverlayComponent rapid double-clicks on Theme, Defaults scope, and InlineValueEditor [Tab/↑↓] Preset
+    term.sendInput('c')
+    app.tui.renderNow()
+    expect(app.isSettingsOverlayOpen()).toBe(true)
+    expect(app.getThemePreference()).toBe('dark')
+
+    // Rapid double-click on Theme cycles dark -> light -> auto without triggering word selection
+    clickNeedle(term, app.tui.getScreenLines(), 'Theme')
+    app.tui.renderNow()
+    expect(app.getThemePreference()).toBe('light')
+    clickNeedle(term, app.tui.getScreenLines(), 'Theme')
+    app.tui.renderNow()
+    expect(app.getThemePreference()).toBe('auto')
+    expect(app.tui.hasActiveSelection()).toBe(false)
+
+    // Rapid double-click on Defaults scope toggles project -> user -> project
+    clickNeedle(term, app.tui.getScreenLines(), 'Defaults scope')
+    app.tui.renderNow()
+    expect(app.tui.getScreenLines().map(stripTerminalSequences).join('\n')).toContain(
+      'user (~/.sprawl)',
+    )
+    clickNeedle(term, app.tui.getScreenLines(), 'Defaults scope')
+    app.tui.renderNow()
+    expect(app.tui.getScreenLines().map(stripTerminalSequences).join('\n')).toContain(
+      'project (.sprawl)',
+    )
+    expect(app.tui.hasActiveSelection()).toBe(false)
+
+    // Open Max concurrent InlineValueEditorSubmenu (initial=6, presets=['2','4','6','8','12']) and rapid double-click [Tab/↑↓] Preset -> 8 -> 12
+    clickNeedle(term, app.tui.getScreenLines(), 'Max concurrent')
+    app.tui.renderNow()
+    clickNeedle(term, app.tui.getScreenLines(), '[Tab/↑↓] Preset')
+    app.tui.renderNow()
+    expect(app.tui.getScreenLines().map(stripTerminalSequences).join('\n')).toContain('▸ 8')
+    clickNeedle(term, app.tui.getScreenLines(), '[Tab/↑↓] Preset')
+    app.tui.renderNow()
+    expect(app.tui.getScreenLines().map(stripTerminalSequences).join('\n')).toContain('▸ 12')
+    expect(app.tui.hasActiveSelection()).toBe(false)
+
+    // Close submenu and overlay cleanly
+    clickNeedle(term, app.tui.getScreenLines(), '[Esc] Back')
+    app.tui.renderNow()
+    clickNeedle(term, app.tui.getScreenLines(), '[Esc] Close')
+    app.tui.renderNow()
+    expect(app.isSettingsOverlayOpen()).toBe(false)
+
+    // 2. SteerDockComponent rapid double-clicks on #global / agent label and [Tab] Target
+    app.openSteer('global')
+    app.tui.renderNow()
+    expect(app.isSteerOpen()).toBe(true)
+
+    // Rapid double-click on [Tab] Target cycles #global -> a1.2 -> #global
+    clickNeedle(term, app.tui.getScreenLines(), '[Tab] Target')
+    app.tui.renderNow()
+    expect(app.tui.getScreenLines().map(stripTerminalSequences).join('\n')).toContain(
+      'STEER → a1.2',
+    )
+    clickNeedle(term, app.tui.getScreenLines(), '[Tab] Target')
+    app.tui.renderNow()
+    expect(app.tui.getScreenLines().map(stripTerminalSequences).join('\n')).toContain(
+      'STEER → #global',
+    )
+    expect(app.tui.hasActiveSelection()).toBe(false)
+
+    // Rapid double-click on target token itself (#global -> a1.2 -> #global)
+    const headerRow = app.tui
+      .getScreenLines()
+      .findIndex((line) => stripTerminalSequences(line).includes('STEER → #global'))
+    expect(headerRow).toBeGreaterThan(0)
+    const targetCol = stripTerminalSequences(app.tui.getScreenLines()[headerRow] ?? '').indexOf(
+      '#global',
+    )
+    sendSgrClick(term, targetCol + 1, headerRow)
+    app.tui.renderNow()
+    expect(app.tui.getScreenLines().map(stripTerminalSequences).join('\n')).toContain(
+      'STEER → a1.2',
+    )
+    sendSgrClick(term, targetCol + 1, headerRow)
+    app.tui.renderNow()
+    expect(app.tui.getScreenLines().map(stripTerminalSequences).join('\n')).toContain(
+      'STEER → #global',
+    )
+    expect(app.tui.hasActiveSelection()).toBe(false)
+
+    expect(savedScopes).toEqual([])
+    app.stop(false)
+  })
 })
 
 function sendSgrClick(term: VirtualTerminal, x: number, y: number): void {

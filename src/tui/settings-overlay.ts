@@ -73,6 +73,7 @@ export interface SettingsOverlayCallbacks {
       readonly theme?: ThemeMode
     },
   ) => string | void | Promise<string | void>
+  readonly onResetTextSelection?: () => void
   readonly onClose: () => void
 }
 
@@ -456,6 +457,7 @@ export class SettingsOverlayComponent implements Component, Focusable {
           height: Math.max(1, this.listRowCount),
         })
         if (res) {
+          this.callbacks.onResetTextSelection?.()
           this.invalidate()
           return sanitizeMouseResult(res)
         }
@@ -464,6 +466,7 @@ export class SettingsOverlayComponent implements Component, Focusable {
 
     const footerHit = findHitAt(this.footerHits, event.x, event.y)
     if (footerHit !== undefined) {
+      this.callbacks.onResetTextSelection?.()
       if (footerHit === 'save-defaults') {
         this.triggerSaveDefaults()
       } else if (footerHit === 'apply' || footerHit === 'edit') {

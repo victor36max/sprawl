@@ -109,6 +109,7 @@ export class RunConfiguratorPane implements Component, Focusable {
   private statusNotice: string | undefined
   private statusNoticeKind: 'idle' | 'saved' | 'blocked' = 'idle'
   private lastStackedSettingsStartRow = 0
+  private lastSettingsListRowCount = 0
   private lastWideLeftWidth = 0
   private lastRenderedWidth = 0
   private launchButtonHits: readonly HitSpan<'launch'>[] = []
@@ -772,6 +773,7 @@ export class RunConfiguratorPane implements Component, Focusable {
     if (!isLeftClick(event) && !isWheelEvent(event)) {
       return undefined
     }
+    const inSettingsList = localY >= 2 && localY < 2 + this.lastSettingsListRowCount
     if (isLeftClick(event)) {
       const headerHit = findHitAt(this.settingsHeaderHits, localX, localY)
       if (headerHit === 'back' && this.activeSubmenu !== undefined) {
@@ -790,12 +792,13 @@ export class RunConfiguratorPane implements Component, Focusable {
         this.resetTuiSelection()
         this.setFocusZone('settings')
       }
-      if (localY >= 2) {
+      if (inSettingsList) {
         const res = this.settingsList.handleMouse?.({
           ...event,
           x: localX,
           y: localY - 2,
           width: columnWidth,
+          height: Math.max(1, this.lastSettingsListRowCount),
         })
         if (res) {
           this.resetTuiSelection()
@@ -805,12 +808,13 @@ export class RunConfiguratorPane implements Component, Focusable {
       }
       return focusChanged ? mouseHandled() : undefined
     }
-    if (localY >= 2) {
+    if (inSettingsList) {
       const res = this.settingsList.handleMouse?.({
         ...event,
         x: localX,
         y: localY - 2,
         width: columnWidth,
+        height: Math.max(1, this.lastSettingsListRowCount),
       })
       if (res) {
         this.invalidate()
@@ -986,7 +990,9 @@ export class RunConfiguratorPane implements Component, Focusable {
       truncateToWidth(rawPoolSummary, valueBudget, '…', false),
     )
 
-    for (const row of this.settingsList.render(safeWidth)) {
+    const renderedSettingsRows = this.settingsList.render(safeWidth)
+    this.lastSettingsListRowCount = renderedSettingsRows.length
+    for (const row of renderedSettingsRows) {
       lines.push(theme.paintLine(row, safeWidth, bg))
     }
 

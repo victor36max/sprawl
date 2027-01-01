@@ -182,15 +182,22 @@ describe('mouse-hit utilities', () => {
     expect(findPlainTextSpan(styled, '', 'stream', 3)).toBeUndefined()
   })
 
-  it('formats OSC-8 file:// hyperlinks when enabled and keeps plain text under NO_COLOR', () => {
+  it('formats ST-terminated OSC-8 file:// hyperlinks via pi-tui hyperlink with length guard and keeps plain text under NO_COLOR', () => {
     const path = '/tmp/my repo/SPRAWL_REPORT.md'
     expect(toFileUrl(path)).toBe('file:///tmp/my%20repo/SPRAWL_REPORT.md')
     expect(toFileUrl('file:///already/url.md')).toBe('file:///already/url.md')
 
     const linked = formatOsc8FileLink(path, path, true)
-    expect(linked).toContain('\u001b]8;;file:///tmp/my%20repo/SPRAWL_REPORT.md\u0007')
+    expect(linked).toBe(
+      `\u001b]8;;file:///tmp/my%20repo/SPRAWL_REPORT.md\u001b\\${path}\u001b]8;;\u001b\\`,
+    )
+    expect(linked).not.toContain('\u0007')
     expect(getOsc8LinkAtColumn(linked, 2)).toBe('file:///tmp/my%20repo/SPRAWL_REPORT.md')
     expect(stripTerminalSequences(linked)).toBe(path)
+
+    // URLs exceeding pi-tui MAX_HYPERLINK_URL_LENGTH (8192) fall back to plain label
+    const overlongUrl = `file:///${'a'.repeat(8200)}/SPRAWL_REPORT.md`
+    expect(formatOsc8FileLink(overlongUrl, 'SPRAWL_REPORT.md', true)).toBe('SPRAWL_REPORT.md')
 
     const plain = formatOsc8FileLink(path, path, false)
     expect(plain).toBe(path)

@@ -1194,6 +1194,112 @@ describe('ExposureLauncherTui', () => {
 
     app.stop()
   })
+
+  it('routes wheel events over the save-scope footer in stacked 60/90 configurator layouts to configuratorScrollView while keeping SettingsList rows scrollable', () => {
+    for (const width of [60, 90]) {
+      const term = new VirtualTerminal({ columns: width, rows: 18 })
+      const app = new ExposureLauncherTui({
+        draft: makeDraft(),
+        recentRuns: RECENT_RUNS,
+        workspaceLabel: 'sprawl',
+        workspaceMode: 'repo',
+        terminal: term,
+        themeOptions: { color: 'truecolor', disableTerminalColorQuery: true },
+        onSaveDefaults: () => '/tmp/.sprawl/config.json',
+      })
+      app.start()
+      app.tui.renderNow()
+
+      // Scroll to bottom so the save-scope footer row is visible in the viewport
+      app.configuratorScrollView.scrollToEnd()
+      app.tui.renderNow()
+      const startScrollTop = app.configuratorScrollView.scrollTop
+      expect(startScrollTop).toBeGreaterThan(0)
+
+      const lines = app.tui.getScreenLines()
+      const footerRow = lines.findIndex((line) =>
+        stripTerminalSequences(line).includes('Theme → ~/.sprawl'),
+      )
+      expect(footerRow).toBeGreaterThan(2)
+
+      // Wheel-UP over the save-scope footer bubbles to configuratorScrollView instead of SettingsList
+      term.sendInput(`\u001b[<64;10;${String(footerRow + 1)}M`)
+      app.tui.renderNow()
+      expect(app.configuratorScrollView.scrollTop).toBeLessThan(startScrollTop)
+
+      // Wheel-DOWN over the save-scope divider row (one row above footer) scrolls configuratorScrollView back down
+      const afterUpScrollTop = app.configuratorScrollView.scrollTop
+      const updatedLines = app.tui.getScreenLines()
+      const updatedFooterRow = updatedLines.findIndex((line) =>
+        stripTerminalSequences(line).includes('Theme → ~/.sprawl'),
+      )
+      if (updatedFooterRow > 3) {
+        term.sendInput(`\u001b[<65;10;${String(updatedFooterRow)}M`)
+        app.tui.renderNow()
+        expect(app.configuratorScrollView.scrollTop).toBeGreaterThan(afterUpScrollTop)
+      }
+
+      // Wheel over an actual SettingsList row (Defaults scope) still stays in SettingsList without scrolling configuratorScrollView
+      const listLines = app.tui.getScreenLines()
+      const scopeRow = listLines.findIndex((line) =>
+        stripTerminalSequences(line).includes('Defaults scope'),
+      )
+      expect(scopeRow).toBeGreaterThan(2)
+      const beforeListWheel = app.configuratorScrollView.scrollTop
+      term.sendInput(`\u001b[<64;10;${String(scopeRow + 1)}M`)
+      app.tui.renderNow()
+      expect(app.configuratorScrollView.scrollTop).toBe(beforeListWheel)
+
+      app.stop()
+    }
+  })
+
+  it('handles rapid SGR double-clicks inside HarnessPoolSubmenu without TuiAltScreen word-selection swallowing the second click', () => {
+    const term = new VirtualTerminal({ columns: 140, rows: 34 })
+    const app = new ExposureLauncherTui({
+      draft: makeDraft(),
+      recentRuns: RECENT_RUNS,
+      workspaceLabel: 'sprawl',
+      workspaceMode: 'repo',
+      terminal: term,
+      themeOptions: { color: 'truecolor', disableTerminalColorQuery: true },
+      onSaveDefaults: () => '/tmp/.sprawl/config.json',
+    })
+    app.start()
+    app.tui.renderNow()
+
+    const findNeedle = (needle: string): { row: number; col: number } => {
+      const lines = app.tui.getScreenLines()
+      for (let r = 0; r < lines.length; r += 1) {
+        const idx = stripTerminalSequences(lines[r] ?? '').indexOf(needle)
+        if (idx >= 0) {
+          return { row: r, col: idx }
+        }
+      }
+      throw new Error(`Could not find "${needle}" on screen`)
+    }
+
+    // Open Harness pool submenu via click
+    const poolPos = findNeedle('Harness pool')
+    sendSgrClick(term, poolPos.col + 1, poolPos.row)
+    app.tui.renderNow()
+    expect(app.configurator.hasActiveSubmenu()).toBe(true)
+
+    // Click pi row once to focus/toggle, then rapidly double-click the same cell to toggle back and forth
+    const piPos = findNeedle('[✓] pi')
+    sendSgrClick(term, piPos.col + 1, piPos.row)
+    app.tui.renderNow()
+    const afterFirstPlain = app.tui.getScreenLines()[piPos.row] ?? ''
+    expect(stripTerminalSequences(afterFirstPlain)).toContain('[ ] pi')
+
+    sendSgrClick(term, piPos.col + 1, piPos.row)
+    app.tui.renderNow()
+    const afterSecondPlain = app.tui.getScreenLines()[piPos.row] ?? ''
+    expect(stripTerminalSequences(afterSecondPlain)).toContain('[✓] pi')
+    expect(app.tui.hasActiveSelection()).toBe(false)
+
+    app.stop()
+  })
 })
 
 function extractOsc52Clipboard(raw: string): string | undefined {

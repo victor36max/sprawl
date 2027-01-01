@@ -1,6 +1,7 @@
 import { resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import {
+  hyperlink,
   type Input,
   type StackEntry,
   stripTerminalSequences,
@@ -261,8 +262,7 @@ export function formatOsc8FileLink(filePath: string, label: string, enabled: boo
   if (!enabled || filePath.trim().length === 0 || label.length === 0) {
     return label
   }
-  const url = toFileUrl(filePath)
-  return `\u001b]8;;${url}\u0007${label}\u001b]8;;\u0007`
+  return hyperlink(label, toFileUrl(filePath))
 }
 
 /**

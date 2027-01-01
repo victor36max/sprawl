@@ -315,9 +315,8 @@ export class ExposureRecordTui {
         this.restoreNavFocus()
         this.tui.requestRender()
       },
-      onTargetChanged: () => {
-        this.tui.requestRender()
-      },
+      onTargetChanged: () => this.tui.requestRender(),
+      onResetTextSelection: () => this.tui.resetTextSelection(),
     })
 
     this.pruneConfirmBar = new PruneConfirmBarComponent(this.theme, {
@@ -343,17 +342,10 @@ export class ExposureRecordTui {
       },
     })
 
-    this.bottomRail = new BottomActionRailComponent(
-      this.state,
-      selectedAgent,
-      this.theme,
-      (action) => {
-        this.handleBottomRailAction(action)
-      },
+    this.bottomRail = new BottomActionRailComponent(this.state, selectedAgent, this.theme, (a) =>
+      this.handleBottomRailAction(a),
     )
-    this.navTarget = new NavigationFocusTarget((data) => {
-      this.handleNavigationInput(data)
-    })
+    this.navTarget = new NavigationFocusTarget((data) => this.handleNavigationInput(data))
 
     // Wide split targets ~36% left pane (38–56 cols) across >=110 cols.
     // Bases (38 + 1 + 68 = 107) start at ~35.8%, and grow weights (29 / 71) account for
@@ -875,13 +867,9 @@ export class ExposureRecordTui {
       this.theme,
       {
         initialTheme: this.getThemePreference(),
-        onThemeChange: (mode) => {
-          this.setThemePreference(mode)
-        },
+        onThemeChange: (mode) => this.setThemePreference(mode),
         ...(this.actions.onPersistTheme !== undefined
-          ? {
-              onPersistTheme: (mode) => this.actions.onPersistTheme?.(mode),
-            }
+          ? { onPersistTheme: (mode) => this.actions.onPersistTheme?.(mode) }
           : {}),
         ...(this.actions.onUpdateGuardrails !== undefined
           ? {
@@ -897,6 +885,7 @@ export class ExposureRecordTui {
                 this.actions.onSaveDefaults?.(scope, guardrails),
             }
           : {}),
+        onResetTextSelection: () => this.tui.resetTextSelection(),
         onClose: () => {
           this.closeSettingsOverlay()
           this.tui.requestRender()

@@ -78,6 +78,7 @@ export interface SteerDockCallbacks {
   readonly onFollowUpSubmit?: (message: string) => void
   readonly onCancel: () => void
   readonly onTargetChanged?: (target: SteerTarget) => void
+  readonly onResetTextSelection?: () => void
 }
 
 type SteerDockHit = 'toggle-target' | 'submit' | 'cancel'
@@ -245,15 +246,18 @@ export class SteerDockComponent implements Component, Focusable {
     if (event.y === 0) {
       const hit = this.getHeaderActionAtColumn(event.x)
       if (hit === 'toggle-target') {
+        this.callbacks.onResetTextSelection?.()
         this.toggleTarget()
         return mouseHandled()
       }
       if (hit === 'submit') {
+        this.callbacks.onResetTextSelection?.()
         this.activeInput().handleInput('\r')
         this.invalidate()
         return mouseHandled()
       }
       if (hit === 'cancel') {
+        this.callbacks.onResetTextSelection?.()
         this.close()
         this.callbacks.onCancel()
         return mouseHandled()
@@ -261,6 +265,7 @@ export class SteerDockComponent implements Component, Focusable {
       return undefined
     }
     if (event.y === 1) {
+      this.callbacks.onResetTextSelection?.()
       positionInputCursorOnClick(this.activeInput(), event, event.width >= 3 ? 2 : 0)
       this.invalidate()
       return { handled: true, focus: true, render: true }
