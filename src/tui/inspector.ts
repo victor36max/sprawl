@@ -15,7 +15,12 @@ import {
   renderChannelWorkingStatusLine,
   resolveAgentLiveActivity,
 } from './exposure-cadence'
-import { ResultFooterStripComponent, ResultInspectorView } from './result-view'
+import { findHitAt, findPlainTextSpan, type HitSpan, isLeftClick, mouseHandled } from './mouse-hit'
+import {
+  type ResultFooterAction,
+  ResultFooterStripComponent,
+  ResultInspectorView,
+} from './result-view'
 import {
   StreamActivityFooterComponent,
   StreamHeaderStripComponent,
@@ -465,6 +470,7 @@ export interface ChannelInspectorViewOptions {
   readonly includeHeader?: boolean
   readonly getMinRows?: () => number
   readonly nowMs?: () => number
+  readonly onJumpToStream?: () => void
 }
 
 export class ChannelInspectorView implements Component {
@@ -474,6 +480,8 @@ export class ChannelInspectorView implements Component {
   private readonly includeHeader: boolean
   private readonly getMinRows: (() => number) | undefined
   private readonly nowMs: () => number
+  private readonly onJumpToStream: (() => void) | undefined
+  private streamJumpHits: readonly HitSpan<'stream'>[] = []
   private cachedWidth: number | undefined
   private cachedMinRows: number | undefined
   private cachedWorkingKey: string | undefined
@@ -491,6 +499,15 @@ export class ChannelInspectorView implements Component {
     this.includeHeader = options.includeHeader ?? true
     this.getMinRows = options.getMinRows
     this.nowMs = options.nowMs ?? (() => Date.now())
+    this.onJumpToStream = options.onJumpToStream
+  }
+
+  handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+    if (!isLeftClick(event) || findHitAt(this.streamJumpHits, event.x, event.y) === undefined) {
+      return undefined
+    }
+    this.onJumpToStream?.()
+    return mouseHandled()
   }
 
   setState(state: ExposureState, selectedAgent: AgentNodeView | undefined): void {
@@ -606,20 +623,32 @@ export class ChannelInspectorView implements Component {
       }
     }
 
+    const jumpHits: HitSpan<'stream'>[] = []
     if (workingAgent !== undefined && workingActivity !== undefined) {
-      lines.push(
-        renderChannelWorkingStatusLine({
-          agent: workingAgent,
-          activity: workingActivity,
-          width: safeWidth,
-          theme,
-        }),
-      )
+      const workingRow = lines.length
+      const workingLine = renderChannelWorkingStatusLine({
+        agent: workingAgent,
+        activity: workingActivity,
+        width: safeWidth,
+        theme,
+      })
+      lines.push(workingLine)
+      const jumpSpan =
+        findPlainTextSpan<'stream'>(
+          workingLine,
+          '[4] Stream to watch live',
+          'stream',
+          workingRow,
+        ) ?? findPlainTextSpan<'stream'>(workingLine, '[4] Stream', 'stream', workingRow)
+      if (jumpSpan) {
+        jumpHits.push(jumpSpan)
+      }
       lines.push(theme.paintLine('', safeWidth, 'Z3'))
     }
 
     padLinesToMinRows(lines, minRows, safeWidth, theme, 'Z3')
 
+    this.streamJumpHits = jumpHits
     this.cachedWidth = safeWidth
     this.cachedMinRows = minRows
     this.cachedWorkingKey = workingKey
@@ -769,6 +798,8 @@ export class DeadEndsInspectorView implements Component {
 
 export interface InspectorPaneCallbacks {
   readonly onSelectPane: (pane: NarrowPane) => void
+  readonly onToggleStreamVerbose?: () => void
+  readonly onResultAction?: (action: ResultFooterAction) => void
   readonly getMinBodyRows?: () => number
   readonly nowMs?: () => number
 }
@@ -834,7 +865,12 @@ export class InspectorPane {
     const nowMs = callbacks.nowMs ?? (() => Date.now())
 
     this.channelHeader = new ChannelHeaderStripComponent(selectedAgent, theme)
-    this.streamHeader = new StreamHeaderStripComponent(state, selectedAgent, theme)
+    this.streamHeader = new StreamHeaderStripComponent(
+      state,
+      selectedAgent,
+      theme,
+      callbacks.onToggleStreamVerbose,
+    )
     this.streamActivityFooter = new StreamActivityFooterComponent(
       state,
       selectedAgent,
@@ -847,16 +883,20 @@ export class InspectorPane {
     this.channelView = new ChannelInspectorView(state, selectedAgent, theme, {
       includeHeader: false,
       nowMs,
+      onJumpToStream: () => callbacks.onSelectPane('stream'),
       ...(getSubRows !== undefined ? { getMinRows: getSubRows } : {}),
     })
     this.findingsView = new FindingsInspectorView(state, theme, getBodyRows)
     this.deadEndsView = new DeadEndsInspectorView(state, theme, getBodyRows)
     this.streamView = new StreamInspectorView(state, selectedAgent, theme, {
       includeHeader: false,
+      ...(callbacks.onToggleStreamVerbose !== undefined
+        ? { onToggleVerbose: callbacks.onToggleStreamVerbose }
+        : {}),
       ...(getStreamSubRows !== undefined ? { getMinRows: getStreamSubRows } : {}),
     })
     this.resultView = new ResultInspectorView(state, theme, getSubRows)
-    this.resultFooter = new ResultFooterStripComponent(state, theme, mode)
+    this.resultFooter = new ResultFooterStripComponent(state, theme, mode, callbacks.onResultAction)
 
     const scrollbarTrackStyle = (text: string): string => theme.style(text, 'Z5')
     const scrollbarThumbStyle = (text: string): string => theme.style(text, 'Z8')

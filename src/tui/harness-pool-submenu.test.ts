@@ -770,4 +770,134 @@ describe('harness-pool-submenu', () => {
 
     submenu.dispose()
   })
+
+  it('supports left-click and wheel-scroll across list, edit, model-picker, and add-profile modes without capture', async () => {
+    const theme = createExposureTheme({ color: 'truecolor' })
+    let completed: { activePool: readonly string[] } | undefined
+    const submenu = new HarnessPoolSubmenu({
+      profiles: {
+        agy: { name: 'agy', harness: 'agy' },
+        pi: { name: 'pi', harness: 'pi' },
+        claude: { name: 'claude', harness: 'claude' },
+      },
+      activePool: ['agy', 'pi'],
+      detectedHarnesses: ['agy', 'pi', 'claude'],
+      theme,
+      discoverModels: async () => [
+        { id: 'gemini-4-neon-high', label: 'Gemini 4 Neon' },
+        { id: 'claude-opus-5-5-high', label: 'Claude Opus 5.5' },
+      ],
+      onDone: (res) => {
+        completed = res
+      },
+    })
+    submenu.focused = true
+
+    // 1. List mode: press/drag ignored; clicking [✓]/[ ] checkbox toggles immediately; clicking unselected row selects
+    let lines = submenu.render(90)
+    expect(submenu.handleMouse(makePoolMouse(3, 2, { type: 'press' }))).toBeUndefined()
+    expect(submenu.handleMouse(makePoolMouse(3, 2, { type: 'drag' }))).toBeUndefined()
+
+    // Click row 2 (claude, currently inactive) on its name -> selects claude without toggling yet
+    const selectClaude = submenu.handleMouse(makePoolMouse(10, 4))
+    expect(selectClaude?.handled).toBe(true)
+    expect(selectClaude?.capture).toBeUndefined()
+    expect(submenu.getActivePool()).toEqual(['agy', 'pi'])
+
+    // Click row 2's checkbox [ ] at col 3 -> activates claude
+    expect(submenu.handleMouse(makePoolMouse(3, 4))?.handled).toBe(true)
+    expect(submenu.getActivePool()).toEqual(['agy', 'pi', 'claude'])
+
+    // Wheel up moves selection back to pi (row 1)
+    expect(
+      submenu.handleMouse(makePoolMouse(10, 3, { type: 'wheel', wheelDelta: -1 }))?.handled,
+    ).toBe(true)
+
+    // Click [e] Configure in footer -> opens edit mode for pi
+    lines = submenu.render(90)
+    const footerRow = lines.length - 1
+    const editCol = stripTerminalSequences(lines[footerRow] ?? '').indexOf('[e] Configure')
+    expect(submenu.handleMouse(makePoolMouse(editCol + 2, footerRow))?.handled).toBe(true)
+    expect(submenu.getMode()).toBe('edit')
+    await Promise.resolve()
+
+    // 2. Edit mode: click Thinking row to focus field, click thinking chip "high", then click Model row to open picker
+    lines = submenu.render(90)
+    expect(submenu.handleMouse(makePoolMouse(5, 3))?.handled).toBe(true) // focus Thinking field
+    const chipRow = lines.findIndex((line) => stripTerminalSequences(line).includes('[high]'))
+    expect(chipRow).toBeGreaterThanOrEqual(4)
+    const highCol = stripTerminalSequences(lines[chipRow] ?? '').indexOf('[high]')
+    expect(submenu.handleMouse(makePoolMouse(highCol + 2, chipRow))?.handled).toBe(true)
+    expect(submenu.getProfiles()['pi']?.thinking).toBe('high')
+
+    // Click [Enter] Pick / custom on Model row (row 2) -> opens model-picker
+    lines = submenu.render(90)
+    const pickCol = stripTerminalSequences(lines[2] ?? '').indexOf('[Enter] Pick / custom')
+    expect(submenu.handleMouse(makePoolMouse(pickCol + 2, 2))?.handled).toBe(true)
+    expect(submenu.getMode()).toBe('model-picker')
+
+    // 3. Model picker: wheel scroll + click a discovered model row -> applies model and returns to edit
+    lines = submenu.render(90)
+    expect(
+      submenu.handleMouse(makePoolMouse(10, 4, { type: 'wheel', wheelDelta: 1 }))?.handled,
+    ).toBe(true)
+    lines = submenu.render(90)
+    const modelRow = lines.findIndex((line) =>
+      stripTerminalSequences(line).includes('gemini-4-neon-high'),
+    )
+    expect(modelRow).toBeGreaterThanOrEqual(3)
+    expect(submenu.handleMouse(makePoolMouse(10, modelRow))?.handled).toBe(true)
+    expect(submenu.getMode()).toBe('edit')
+    expect(submenu.getProfiles()['pi']?.model).toBe('gemini-4-neon-high')
+
+    // Click [Esc] Back in edit footer -> back to list
+    lines = submenu.render(90)
+    const backRow = lines.length - 1
+    const backCol = stripTerminalSequences(lines[backRow] ?? '').indexOf('[Esc] Back')
+    expect(submenu.handleMouse(makePoolMouse(backCol + 2, backRow))?.handled).toBe(true)
+    expect(submenu.getMode()).toBe('list')
+
+    // 4. Add profile mode: click [a] Add, click harness chip "shell", click Command field, click [Esc] Cancel
+    lines = submenu.render(90)
+    const addCol = stripTerminalSequences(lines[lines.length - 1] ?? '').indexOf('[a] Add')
+    expect(submenu.handleMouse(makePoolMouse(addCol + 2, lines.length - 1))?.handled).toBe(true)
+    expect(submenu.getMode()).toBe('add')
+    lines = submenu.render(90)
+    const shellCol = stripTerminalSequences(lines[3] ?? '').indexOf('[shell]')
+    expect(submenu.handleMouse(makePoolMouse(shellCol + 2, 3))?.handled).toBe(true)
+    lines = submenu.render(90)
+    expect(stripTerminalSequences(lines[4] ?? '')).toContain('Command')
+    expect(submenu.handleMouse(makePoolMouse(15, 4))?.handled).toBe(true) // focus Command field
+    expect(submenu.handleMouse(makePoolMouse(15, 2))?.handled).toBe(true) // click back to Name field
+    const cancelCol = stripTerminalSequences(lines[lines.length - 1] ?? '').indexOf('[Esc] Cancel')
+    expect(submenu.handleMouse(makePoolMouse(cancelCol + 2, lines.length - 1))?.handled).toBe(true)
+    expect(submenu.getMode()).toBe('list')
+
+    // 5. Click [Esc] Done -> finishes submenu
+    lines = submenu.render(90)
+    const doneCol = stripTerminalSequences(lines[lines.length - 1] ?? '').indexOf('[Esc] Done')
+    expect(submenu.handleMouse(makePoolMouse(doneCol + 2, lines.length - 1))?.handled).toBe(true)
+    expect(completed?.activePool).toEqual(['agy', 'pi', 'claude'])
+  })
 })
+
+function makePoolMouse(
+  x: number,
+  y: number,
+  extra: { type?: 'click' | 'press' | 'drag' | 'wheel'; wheelDelta?: number } = {},
+) {
+  return {
+    type: extra.type ?? ('click' as const),
+    button: extra.type === 'wheel' ? ('none' as const) : ('left' as const),
+    x,
+    y,
+    screenX: x,
+    screenY: y,
+    width: 90,
+    height: 20,
+    shift: false,
+    alt: false,
+    ctrl: false,
+    ...(extra.wheelDelta !== undefined ? { wheelDelta: extra.wheelDelta } : {}),
+  }
+}

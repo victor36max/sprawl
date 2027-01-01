@@ -19,6 +19,17 @@ import {
   type RecentRunItem,
   resolveRunStatusHatch,
 } from './launcher-types'
+import {
+  findHitAt,
+  findPlainTextSpan,
+  type HitSpan,
+  isLeftClick,
+  isWheelEvent,
+  mouseHandled,
+  paintLineWithHits,
+  positionInputCursorOnClick,
+  sanitizeMouseResult,
+} from './mouse-hit'
 import { FOLLOW_UP_INPUT_PLACEHOLDER, renderPromptDockLines } from './prompts'
 import { createExposureSelectTheme } from './settings-submenus'
 import {
@@ -52,6 +63,16 @@ function fitDescriptionToWidth(metaPrefix: string, prompt: string, maxDescWidth:
   return truncateToWidth(full, maxDescWidth, '…', false)
 }
 
+type ResumePickerHit =
+  | 'new-run'
+  | 'resume'
+  | 'follow-up'
+  | 'inspect'
+  | 'follow-up-submit'
+  | 'follow-up-cancel'
+
+const RESUME_LIST_MAX_VISIBLE = 10
+
 export class ResumePickerPane implements Component, Focusable {
   readonly capturesViewportInput = true
   private runs: readonly RecentRunItem[]
@@ -64,6 +85,8 @@ export class ResumePickerPane implements Component, Focusable {
   private isFocused = false
   private listBuiltForWidth: number | undefined
   private listBuiltForAppearance: ExposureAppearance | undefined
+  private actionHits: readonly HitSpan<ResumePickerHit>[] = []
+  private followUpInputRow: number | undefined
   private cachedWidth: number | undefined
   private cachedMinRows: number | undefined
   private cachedLines: readonly string[] | undefined
@@ -182,11 +205,16 @@ export class ResumePickerPane implements Component, Focusable {
       }
     })
 
-    const list = new SelectList(items, 10, createExposureSelectTheme(this.theme), {
-      minPrimaryColumnWidth: minPrimary,
-      maxPrimaryColumnWidth: maxPrimary,
-      truncatePrimary: ({ text, maxWidth }) => truncateToWidth(text, maxWidth, '…', false),
-    })
+    const list = new SelectList(
+      items,
+      RESUME_LIST_MAX_VISIBLE,
+      createExposureSelectTheme(this.theme),
+      {
+        minPrimaryColumnWidth: minPrimary,
+        maxPrimaryColumnWidth: maxPrimary,
+        truncatePrimary: ({ text, maxWidth }) => truncateToWidth(text, maxWidth, '…', false),
+      },
+    )
 
     if (prevSelectedId !== undefined) {
       const prevIdx = this.runs.findIndex((run) => run.id === prevSelectedId)
@@ -266,25 +294,120 @@ export class ResumePickerPane implements Component, Focusable {
     this.invalidate()
   }
 
+  private triggerPrimaryAction(run: RecentRunItem): void {
+    if (isResumableRunStatus(run.status)) {
+      this.callbacks.onResume(run)
+    } else {
+      this.callbacks.onInspect(run)
+    }
+  }
+
+  private getListVisibleRange(): { readonly startIndex: number; readonly endIndex: number } {
+    if (this.runs.length === 0) {
+      return { startIndex: 0, endIndex: 0 }
+    }
+    const selectedIdx = this.selectedRun
+      ? Math.max(
+          0,
+          this.runs.findIndex((run) => run.id === this.selectedRun?.id),
+        )
+      : 0
+    const startIndex = Math.max(
+      0,
+      Math.min(
+        selectedIdx - Math.floor(RESUME_LIST_MAX_VISIBLE / 2),
+        this.runs.length - RESUME_LIST_MAX_VISIBLE,
+      ),
+    )
+    return {
+      startIndex,
+      endIndex: Math.min(startIndex + RESUME_LIST_MAX_VISIBLE, this.runs.length),
+    }
+  }
+
   handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
-    if (this.followUpRun !== undefined) {
+    if (isWheelEvent(event)) {
+      if (this.followUpRun !== undefined || !this.selectList || event.y < 2) {
+        return undefined
+      }
+      const res = this.selectList.handleMouse({ ...event, y: event.y - 2 })
+      if (res) {
+        this.syncSelectedFromList()
+        this.invalidate()
+        return sanitizeMouseResult(res)
+      }
       return undefined
     }
+
+    if (!isLeftClick(event)) {
+      return undefined
+    }
+
+    const hit = findHitAt(this.actionHits, event.x, event.y)
+    if (hit !== undefined) {
+      switch (hit) {
+        case 'new-run':
+          this.callbacks.onStartNewRun()
+          return mouseHandled()
+        case 'resume':
+          if (this.selectedRun && isResumableRunStatus(this.selectedRun.status)) {
+            this.callbacks.onResume(this.selectedRun)
+          }
+          return mouseHandled()
+        case 'follow-up':
+          this.openFollowUpPrompt()
+          return mouseHandled()
+        case 'inspect':
+          if (this.selectedRun) {
+            this.callbacks.onInspect(this.selectedRun)
+          }
+          return mouseHandled()
+        case 'follow-up-submit':
+          if (this.followUpRun !== undefined) {
+            this.followUpInput.handleInput('\r')
+            this.invalidate()
+          }
+          return mouseHandled()
+        case 'follow-up-cancel':
+          this.closeFollowUpPrompt()
+          return mouseHandled()
+      }
+    }
+
+    if (this.followUpRun !== undefined) {
+      if (this.followUpInputRow !== undefined && event.y === this.followUpInputRow) {
+        positionInputCursorOnClick(this.followUpInput, event, event.width >= 3 ? 2 : 0)
+        this.invalidate()
+        return mouseHandled()
+      }
+      return undefined
+    }
+
     if (!this.selectList || event.y < 2) {
       return undefined
     }
-    const localEvent: TuiMouseEvent = {
-      ...event,
-      y: event.y - 2,
+    const { startIndex, endIndex } = this.getListVisibleRange()
+    const clickedIndex = startIndex + (event.y - 2)
+    if (clickedIndex < startIndex || clickedIndex >= endIndex) {
+      return undefined
     }
-    const res = this.selectList.handleMouse(localEvent)
-    if (res) {
-      this.syncSelectedFromList()
+    const clickedRun = this.runs[clickedIndex]
+    if (!clickedRun) {
+      return undefined
+    }
+    const wasSelected = this.selectedRun?.id === clickedRun.id
+    if (!wasSelected) {
+      this.selectList.setSelectedIndex(clickedIndex)
+      this.selectedRun = clickedRun
+      this.callbacks.onSelectionChange?.(clickedRun)
       this.invalidate()
-      const { focus, ...rest } = res
-      return focus ? { ...rest, handled: true } : rest
+      if ((event.clickCount ?? 1) >= 2) {
+        this.triggerPrimaryAction(clickedRun)
+      }
+    } else {
+      this.triggerPrimaryAction(clickedRun)
     }
-    return undefined
+    return mouseHandled()
   }
 
   private syncSelectedFromList(): void {
@@ -319,6 +442,8 @@ export class ResumePickerPane implements Component, Focusable {
 
     const { theme } = this
     const lines: string[] = []
+    const hits: HitSpan<ResumePickerHit>[] = []
+    this.followUpInputRow = undefined
 
     const header = theme.alignLeftRight(
       ` ${theme.style('RECENT RUNS · RESUME / INSPECT', 'Z8')}`,
@@ -348,16 +473,25 @@ export class ResumePickerPane implements Component, Focusable {
         lines.push(theme.paintLine(`     ${wrapped}`, safeWidth, 'Z3'))
       }
       lines.push(theme.paintLine('', safeWidth, 'Z3'))
-      lines.push(
-        theme.paintLine(
-          `  ${theme.hotkey('Enter', true)} ${theme.style('New Run Configurator', 'Z10', undefined, { bold: true })}`,
-          safeWidth,
-          'Z3',
-        ),
-      )
+      const emptyBtn = paintLineWithHits<ResumePickerHit>({
+        theme,
+        segments: [
+          { text: '  ' },
+          {
+            text: `${theme.hotkey('Enter', true)} ${theme.style('New Run Configurator', 'Z10', undefined, { bold: true })}`,
+            hitId: 'new-run',
+          },
+        ],
+        width: safeWidth,
+        bgToken: 'Z3',
+        row: lines.length,
+      })
+      lines.push(emptyBtn.line)
+      hits.push(...emptyBtn.hits)
 
       padLinesToMinRows(lines, minRows, safeWidth, theme, 'Z3')
 
+      this.actionHits = hits
       this.cachedWidth = safeWidth
       this.cachedMinRows = minRows
       this.cachedLines = lines
@@ -418,14 +552,61 @@ export class ResumePickerPane implements Component, Focusable {
       const followUpEligible = isFollowUpEligibleRunStatus(selected.status)
       const isNarrow = resolveViewportBreakpoint(safeWidth) === 'narrow'
       if (this.followUpRun === undefined) {
-        const actionLine = resumable
-          ? `  ${theme.hotkey('Enter', true)} ${theme.style('Resume Run', 'Z10', undefined, { bold: true })}   ${theme.hotkey('i', true)} ${theme.style('Inspect (read-only)', 'Z9')}`
+        const actionSegments = resumable
+          ? [
+              { text: '  ' },
+              {
+                text: `${theme.hotkey('Enter', true)} ${theme.style('Resume Run', 'Z10', undefined, { bold: true })}`,
+                hitId: 'resume' as const,
+              },
+              { text: '   ' },
+              {
+                text: `${theme.hotkey('i', true)} ${theme.style('Inspect (read-only)', 'Z9')}`,
+                hitId: 'inspect' as const,
+              },
+            ]
           : followUpEligible
             ? isNarrow
-              ? `  ${theme.hotkey('f', true)} ${theme.style('Follow up a0', 'Z10', undefined, { bold: true })}  ${theme.hotkey('Enter/i', true)} ${theme.style('Inspect', 'Z9')}`
-              : `  ${theme.hotkey('f', true)} ${theme.style('Follow up with a0', 'Z10', undefined, { bold: true })}   ${theme.hotkey('Enter/i', true)} ${theme.style('Inspect (read-only)', 'Z9')}`
-            : `  ${theme.hotkey('Enter/i', true)} ${theme.style('Inspect (read-only)', 'Z10', undefined, { bold: true })}`
-        lines.push(theme.paintLine(actionLine, safeWidth, 'Z4'))
+              ? [
+                  { text: '  ' },
+                  {
+                    text: `${theme.hotkey('f', true)} ${theme.style('Follow up a0', 'Z10', undefined, { bold: true })}`,
+                    hitId: 'follow-up' as const,
+                  },
+                  { text: '  ' },
+                  {
+                    text: `${theme.hotkey('Enter/i', true)} ${theme.style('Inspect', 'Z9')}`,
+                    hitId: 'inspect' as const,
+                  },
+                ]
+              : [
+                  { text: '  ' },
+                  {
+                    text: `${theme.hotkey('f', true)} ${theme.style('Follow up with a0', 'Z10', undefined, { bold: true })}`,
+                    hitId: 'follow-up' as const,
+                  },
+                  { text: '   ' },
+                  {
+                    text: `${theme.hotkey('Enter/i', true)} ${theme.style('Inspect (read-only)', 'Z9')}`,
+                    hitId: 'inspect' as const,
+                  },
+                ]
+            : [
+                { text: '  ' },
+                {
+                  text: `${theme.hotkey('Enter/i', true)} ${theme.style('Inspect (read-only)', 'Z10', undefined, { bold: true })}`,
+                  hitId: 'inspect' as const,
+                },
+              ]
+        const renderedAction = paintLineWithHits<ResumePickerHit>({
+          theme,
+          segments: actionSegments,
+          width: safeWidth,
+          bgToken: 'Z4',
+          row: lines.length,
+        })
+        lines.push(renderedAction.line)
+        hits.push(...renderedAction.hits)
       } else {
         const shortId = truncateToWidth(this.followUpRun.id, isNarrow ? 18 : 28, '…', false)
         const dockHeaderRight =
@@ -435,17 +616,40 @@ export class ResumePickerPane implements Component, Focusable {
               ? theme.style('[Enter] [Esc] ', 'Z8')
               : ''
         lines.push(theme.paintLine(theme.style('─'.repeat(safeWidth), 'Z5'), safeWidth, 'Z4'))
-        lines.push(
-          ...renderPromptDockLines({
-            theme,
-            width: safeWidth,
-            promptPrefix: 'FOLLOW UP →',
-            targetLabel: 'a0',
-            targetDetail: `(${shortId})`,
-            headerRight: dockHeaderRight,
-            input: this.followUpInput,
-          }),
-        )
+        const dockTopRow = lines.length
+        const dockLines = renderPromptDockLines({
+          theme,
+          width: safeWidth,
+          promptPrefix: 'FOLLOW UP →',
+          targetLabel: 'a0',
+          targetDetail: `(${shortId})`,
+          headerRight: dockHeaderRight,
+          input: this.followUpInput,
+        })
+        lines.push(...dockLines)
+        this.followUpInputRow = dockTopRow + 1
+        const topLine = dockLines[0]
+        const sendSpan =
+          findPlainTextSpan<ResumePickerHit>(
+            topLine,
+            '[Enter] Send',
+            'follow-up-submit',
+            dockTopRow,
+          ) ??
+          findPlainTextSpan<ResumePickerHit>(topLine, '[Enter]', 'follow-up-submit', dockTopRow)
+        if (sendSpan) {
+          hits.push(sendSpan)
+        }
+        const cancelSpan =
+          findPlainTextSpan<ResumePickerHit>(
+            topLine,
+            '[Esc] Cancel',
+            'follow-up-cancel',
+            dockTopRow,
+          ) ?? findPlainTextSpan<ResumePickerHit>(topLine, '[Esc]', 'follow-up-cancel', dockTopRow)
+        if (cancelSpan) {
+          hits.push(cancelSpan)
+        }
       }
     }
 
@@ -458,6 +662,7 @@ export class ResumePickerPane implements Component, Focusable {
       }
     }
 
+    this.actionHits = hits
     this.cachedWidth = safeWidth
     this.cachedMinRows = minRows
     this.cachedLines = lines

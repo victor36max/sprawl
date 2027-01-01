@@ -216,17 +216,25 @@ describe('ResumePickerPane', () => {
     }
   })
 
-  it('handles mouse press on run rows without stealing TuiAltScreen focus', () => {
+  it('handles left-click selection, second-click/double-click activation, wheel scroll, detail actions, and ignores press/drag without stealing focus', () => {
     const theme = createExposureTheme({ color: 'truecolor' })
+    const resumed: string[] = []
+    const inspected: string[] = []
+    const followUps: Array<{ id: string; prompt: string }> = []
+    let startedNew = 0
+
     const picker = new ResumePickerPane(SAMPLE_RUNS, theme, {
-      onResume: () => {},
-      onInspect: () => {},
-      onStartNewRun: () => {},
+      onResume: (run) => resumed.push(run.id),
+      onInspect: (run) => inspected.push(run.id),
+      onFollowUp: (run, prompt) => followUps.push({ id: run.id, prompt }),
+      onStartNewRun: () => {
+        startedNew += 1
+      },
     })
     picker.render(90)
-    const pressRes = picker.handleMouse({
-      type: 'press',
-      button: 'left',
+
+    const baseMouse = {
+      button: 'left' as const,
       x: 10,
       y: 3, // header (0), divider (1), row 0 (2), row 1 (3)
       screenX: 10,
@@ -237,10 +245,87 @@ describe('ResumePickerPane', () => {
       alt: false,
       ctrl: false,
       clickCount: 1,
-    })
-    expect(pressRes?.handled).toBe(true)
-    expect(pressRes?.focus).toBeUndefined()
+    }
+
+    // press / drag / release must be ignored so native terminal drag-to-select stays intact
+    expect(picker.handleMouse({ ...baseMouse, type: 'press' })).toBeUndefined()
+    expect(picker.handleMouse({ ...baseMouse, type: 'drag' })).toBeUndefined()
+    expect(picker.handleMouse({ ...baseMouse, type: 'release' })).toBeUndefined()
+    expect(picker.getSelectedRun()?.id).toBe('run-20261230-paused')
+
+    // First left-click on unselected row 1 selects it without triggering primary action
+    const firstClick = picker.handleMouse({ ...baseMouse, type: 'click', y: 3 })
+    expect(firstClick?.handled).toBe(true)
+    expect(firstClick?.focus).toBeUndefined()
+    expect(firstClick?.capture).toBeUndefined()
     expect(picker.getSelectedRun()?.id).toBe('run-20261230-done')
+    expect(inspected).toEqual([])
+    expect(resumed).toEqual([])
+
+    // Second left-click on already-selected terminal row triggers Inspect
+    const secondClick = picker.handleMouse({ ...baseMouse, type: 'click', y: 3 })
+    expect(secondClick?.handled).toBe(true)
+    expect(inspected).toEqual(['run-20261230-done'])
+
+    // Double-click on unselected resumable row 0 selects AND triggers Resume
+    const dblClick = picker.handleMouse({ ...baseMouse, type: 'click', y: 2, clickCount: 2 })
+    expect(dblClick?.handled).toBe(true)
+    expect(picker.getSelectedRun()?.id).toBe('run-20261230-paused')
+    expect(resumed).toEqual(['run-20261230-paused'])
+
+    // Wheel scroll moves selection down and up cleanly without stealing focus
+    const wheelDown = picker.handleMouse({
+      ...baseMouse,
+      type: 'wheel',
+      button: 'none',
+      wheelDelta: 1,
+      y: 2,
+    })
+    expect(wheelDown?.handled).toBe(true)
+    expect(wheelDown?.focus).toBeUndefined()
+    expect(picker.getSelectedRun()?.id).toBe('run-20261230-done')
+
+    // Click detail-card Follow up button on completed run -> opens inline follow-up prompt
+    const lines = picker.render(90)
+    const actionRow = lines.findIndex((line) =>
+      stripTerminalSequences(line).includes('Follow up with a0'),
+    )
+    expect(actionRow).toBeGreaterThan(2)
+    const actionPlain = stripTerminalSequences(lines[actionRow] ?? '')
+    const followCol = actionPlain.indexOf('Follow up with a0')
+    expect(
+      picker.handleMouse({ ...baseMouse, type: 'click', x: followCol + 2, y: actionRow })?.handled,
+    ).toBe(true)
+    expect(picker.isFollowUpInputOpen()).toBe(true)
+
+    // Click [Esc] Cancel on follow-up dock header closes it
+    const dockLines = picker.render(90)
+    const dockTopRow = dockLines.findIndex((line) =>
+      stripTerminalSequences(line).includes('FOLLOW UP → a0'),
+    )
+    const escCol = stripTerminalSequences(dockLines[dockTopRow] ?? '').indexOf('[Esc] Cancel')
+    expect(
+      picker.handleMouse({ ...baseMouse, type: 'click', x: escCol + 2, y: dockTopRow })?.handled,
+    ).toBe(true)
+    expect(picker.isFollowUpInputOpen()).toBe(false)
+
+    // Empty state [Enter] New Run Configurator button is clickable
+    const emptyPicker = new ResumePickerPane([], theme, {
+      onResume: () => {},
+      onInspect: () => {},
+      onStartNewRun: () => {
+        startedNew += 1
+      },
+    })
+    const emptyLines = emptyPicker.render(90)
+    const btnRow = emptyLines.findIndex((line) =>
+      stripTerminalSequences(line).includes('New Run Configurator'),
+    )
+    const btnCol = stripTerminalSequences(emptyLines[btnRow] ?? '').indexOf('New Run Configurator')
+    expect(
+      emptyPicker.handleMouse({ ...baseMouse, type: 'click', x: btnCol + 2, y: btnRow })?.handled,
+    ).toBe(true)
+    expect(startedNew).toBe(1)
   })
 
   it('opens inline FOLLOW UP → a0 prompt via [f] on completed/failed runs across 60/90/140 cols and NO_COLOR and dispatches onFollowUp', () => {

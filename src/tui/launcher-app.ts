@@ -10,6 +10,8 @@ import {
   ScrollView,
   type Terminal,
   TuiAltScreen,
+  type TuiMouseEvent,
+  type TuiMouseEventResult,
   VStack,
   visibleWidth,
 } from '@earendil-works/pi-tui'
@@ -24,6 +26,15 @@ import {
   type LauncherTab,
   type RecentRunItem,
 } from './launcher-types'
+import {
+  alignLeftRightWithHits,
+  findHitAt,
+  type HitSegment,
+  type HitSpan,
+  isLeftClick,
+  joinHitSegments,
+  mouseHandled,
+} from './mouse-hit'
 import { ResumePickerPane } from './resume-picker'
 import {
   createExposureTheme,
@@ -217,15 +228,35 @@ class LauncherTabBarComponent implements Component {
   }
 }
 
+type LauncherBottomRailAction =
+  | 'launch'
+  | 'toggle-focus'
+  | 'submenu-back'
+  | 'recent-runs'
+  | 'send-follow-up'
+  | 'cancel-follow-up'
+  | 'resume'
+  | 'follow-up'
+  | 'inspect'
+  | 'new-run'
+  | 'quit'
+
 class LauncherBottomRailComponent implements Component {
   private railState: LauncherBottomRailState
   private readonly theme: ExposureTheme
+  private readonly onAction: ((action: LauncherBottomRailAction) => void) | undefined
+  private hitSpans: readonly HitSpan<LauncherBottomRailAction>[] = []
   private cachedWidth: number | undefined
   private cachedLines: readonly string[] | undefined
 
-  constructor(initialState: LauncherBottomRailState, theme: ExposureTheme) {
+  constructor(
+    initialState: LauncherBottomRailState,
+    theme: ExposureTheme,
+    onAction?: (action: LauncherBottomRailAction) => void,
+  ) {
     this.railState = initialState
     this.theme = theme
+    this.onAction = onAction
   }
 
   update(nextState: LauncherBottomRailState): void {
@@ -245,6 +276,22 @@ class LauncherBottomRailComponent implements Component {
     this.invalidate()
   }
 
+  getActionAtColumn(col: number): LauncherBottomRailAction | undefined {
+    return findHitAt(this.hitSpans, col, 0)
+  }
+
+  handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+    if (!isLeftClick(event) || event.y !== 0) {
+      return undefined
+    }
+    const action = this.getActionAtColumn(event.x)
+    if (!action) {
+      return undefined
+    }
+    this.onAction?.(action)
+    return mouseHandled()
+  }
+
   invalidate(): void {
     this.cachedWidth = undefined
     this.cachedLines = undefined
@@ -259,99 +306,151 @@ class LauncherBottomRailComponent implements Component {
     const breakpoint = resolveViewportBreakpoint(safeWidth)
     const sep = theme.style(' · ', 'Z6')
 
-    const action = (key: string, label: string, enabled: boolean, primary = false): string =>
-      `${theme.hotkey(key, enabled)} ${theme.style(label, enabled ? (primary ? 'Z10' : 'Z9') : 'Z7', undefined, { bold: enabled && primary })}`
+    const actionSeg = (
+      key: string,
+      label: string,
+      enabled: boolean,
+      hitId: LauncherBottomRailAction,
+      primary = false,
+    ): HitSegment<LauncherBottomRailAction> => ({
+      text: `${theme.hotkey(key, enabled)} ${theme.style(label, enabled ? (primary ? 'Z10' : 'Z9') : 'Z7', undefined, { bold: enabled && primary })}`,
+      hitId,
+      enabled,
+    })
 
-    const right = `${theme.style('^C', 'Z10', undefined, { bold: true })} ${theme.style('Quit', 'Z8')} `
+    const neutralSeg = (
+      key: string,
+      label: string,
+      hitId?: LauncherBottomRailAction,
+    ): HitSegment<LauncherBottomRailAction> => ({
+      text: `${theme.style(key, 'Z10', undefined, { bold: true })} ${theme.style(label, 'Z8')}`,
+      ...(hitId !== undefined ? { hitId } : {}),
+    })
 
-    let left: string
+    const rightSegs: readonly HitSegment<LauncherBottomRailAction>[] = [
+      neutralSeg('^C', 'Quit', 'quit'),
+      { text: ' ' },
+    ]
+    const rightWidth = rightSegs.reduce((sum, seg) => sum + visibleWidth(seg.text), 0)
+
+    let leftSegs: HitSegment<LauncherBottomRailAction>[]
     if (railState.activeTab === 'new-run') {
       const launchKey = railState.focusZone === 'prompt' ? 'Enter/^R' : '^R'
-      const navItem = railState.hasActiveSubmenu
-        ? `${theme.style('Esc', 'Z10', undefined, { bold: true })} ${theme.style('Back', 'Z8')}`
-        : `${theme.style('Tab', 'Z10', undefined, { bold: true })} ${theme.style(railState.focusZone === 'prompt' ? 'Config' : 'Prompt', 'Z8')}`
+      const navSeg = railState.hasActiveSubmenu
+        ? neutralSeg('Esc', 'Back', 'submenu-back')
+        : neutralSeg('Tab', railState.focusZone === 'prompt' ? 'Config' : 'Prompt', 'toggle-focus')
       if (breakpoint === 'narrow') {
-        const items = [action('^R', 'Run', railState.canLaunch, true), navItem]
-        left = ` ${items.join(sep)}`
+        leftSegs = joinHitSegments(
+          [actionSeg('^R', 'Run', railState.canLaunch, 'launch', true), navSeg],
+          sep,
+          ' ',
+        )
       } else {
-        const recentRunsItem = `${theme.style('Alt+2', 'Z10', undefined, { bold: true })} ${theme.style('Recent Runs', 'Z8')}`
-        const fullLeft = ` ${[
-          action(launchKey, 'Launch Run', railState.canLaunch, true),
-          navItem,
-          recentRunsItem,
-        ].join(sep)}`
-        if (visibleWidth(fullLeft) + visibleWidth(right) + 1 <= safeWidth) {
-          left = fullLeft
-        } else {
-          left = ` ${[
-            action(launchKey, 'Launch', railState.canLaunch, true),
-            navItem,
-            recentRunsItem,
-          ].join(sep)}`
-        }
+        const recentRunsSeg = neutralSeg('Alt+2', 'Recent Runs', 'recent-runs')
+        const fullLeftSegs = joinHitSegments(
+          [
+            actionSeg(launchKey, 'Launch Run', railState.canLaunch, 'launch', true),
+            navSeg,
+            recentRunsSeg,
+          ],
+          sep,
+          ' ',
+        )
+        const fullWidth = fullLeftSegs.reduce((sum, seg) => sum + visibleWidth(seg.text), 0)
+        leftSegs =
+          fullWidth + rightWidth + 1 <= safeWidth
+            ? fullLeftSegs
+            : joinHitSegments(
+                [
+                  actionSeg(launchKey, 'Launch', railState.canLaunch, 'launch', true),
+                  navSeg,
+                  recentRunsSeg,
+                ],
+                sep,
+                ' ',
+              )
       }
     } else if (railState.followUpInputOpen) {
-      const items = [
-        action('Enter', 'Send Follow-Up', true, true),
-        `${theme.style('Esc', 'Z10', undefined, { bold: true })} ${theme.style('Cancel', 'Z8')}`,
-      ]
-      left = ` ${items.join(sep)}`
+      leftSegs = joinHitSegments(
+        [
+          actionSeg('Enter', 'Send Follow-Up', true, 'send-follow-up', true),
+          neutralSeg('Esc', 'Cancel', 'cancel-follow-up'),
+        ],
+        sep,
+        ' ',
+      )
     } else if (railState.canResume) {
-      const items =
+      leftSegs = joinHitSegments(
         breakpoint === 'narrow'
           ? [
-              action('Enter', 'Resume', true, true),
-              action('i', 'Inspect', railState.canInspect),
-              `${theme.style('1', 'Z10', undefined, { bold: true })} ${theme.style('New', 'Z8')}`,
+              actionSeg('Enter', 'Resume', true, 'resume', true),
+              actionSeg('i', 'Inspect', railState.canInspect, 'inspect'),
+              neutralSeg('1', 'New', 'new-run'),
             ]
           : [
-              `${theme.style('j/k', 'Z10', undefined, { bold: true })} ${theme.style('Select', 'Z8')}`,
-              action('Enter', 'Resume', true, true),
-              action('i', 'Inspect', railState.canInspect),
-              `${theme.style('1', 'Z10', undefined, { bold: true })} ${theme.style('New Run', 'Z8')}`,
-            ]
-      left = ` ${items.join(sep)}`
+              neutralSeg('j/k', 'Select'),
+              actionSeg('Enter', 'Resume', true, 'resume', true),
+              actionSeg('i', 'Inspect', railState.canInspect, 'inspect'),
+              neutralSeg('1', 'New Run', 'new-run'),
+            ],
+        sep,
+        ' ',
+      )
     } else if (railState.canFollowUp) {
-      const items =
+      leftSegs = joinHitSegments(
         breakpoint === 'narrow'
           ? [
-              action('f', 'Follow up', true, true),
-              action('i', 'Inspect', railState.canInspect),
-              `${theme.style('1', 'Z10', undefined, { bold: true })} ${theme.style('New', 'Z8')}`,
+              actionSeg('f', 'Follow up', true, 'follow-up', true),
+              actionSeg('i', 'Inspect', railState.canInspect, 'inspect'),
+              neutralSeg('1', 'New', 'new-run'),
             ]
           : [
-              `${theme.style('j/k', 'Z10', undefined, { bold: true })} ${theme.style('Select', 'Z8')}`,
-              action('f', 'Follow up a0', true, true),
-              action('Enter/i', 'Inspect', railState.canInspect),
-              `${theme.style('1', 'Z10', undefined, { bold: true })} ${theme.style('New Run', 'Z8')}`,
-            ]
-      left = ` ${items.join(sep)}`
+              neutralSeg('j/k', 'Select'),
+              actionSeg('f', 'Follow up a0', true, 'follow-up', true),
+              actionSeg('Enter/i', 'Inspect', railState.canInspect, 'inspect'),
+              neutralSeg('1', 'New Run', 'new-run'),
+            ],
+        sep,
+        ' ',
+      )
     } else if (railState.canInspect) {
-      const items =
+      leftSegs = joinHitSegments(
         breakpoint === 'narrow'
           ? [
-              action('Enter/i', 'Inspect', true, true),
-              `${theme.style('1', 'Z10', undefined, { bold: true })} ${theme.style('New', 'Z8')}`,
+              actionSeg('Enter/i', 'Inspect', true, 'inspect', true),
+              neutralSeg('1', 'New', 'new-run'),
             ]
           : [
-              `${theme.style('j/k', 'Z10', undefined, { bold: true })} ${theme.style('Select', 'Z8')}`,
-              action('Enter/i', 'Inspect', true, true),
-              `${theme.style('1', 'Z10', undefined, { bold: true })} ${theme.style('New Run', 'Z8')}`,
-            ]
-      left = ` ${items.join(sep)}`
+              neutralSeg('j/k', 'Select'),
+              actionSeg('Enter/i', 'Inspect', true, 'inspect', true),
+              neutralSeg('1', 'New Run', 'new-run'),
+            ],
+        sep,
+        ' ',
+      )
     } else {
-      const items =
-        breakpoint === 'narrow'
-          ? [
-              `${theme.style('Enter/1', 'Z10', undefined, { bold: true })} ${theme.style('New Run', 'Z8')}`,
-            ]
-          : [
-              `${theme.style('Enter/1', 'Z10', undefined, { bold: true })} ${theme.style('New Run Configurator', 'Z8')}`,
-            ]
-      left = ` ${items.join(sep)}`
+      leftSegs = joinHitSegments(
+        [
+          neutralSeg(
+            'Enter/1',
+            breakpoint === 'narrow' ? 'New Run' : 'New Run Configurator',
+            'new-run',
+          ),
+        ],
+        sep,
+        ' ',
+      )
     }
 
-    const line = theme.alignLeftRight(left, right, safeWidth, 'Z2')
+    const { line, hits } = alignLeftRightWithHits({
+      theme,
+      left: leftSegs,
+      right: rightSegs,
+      width: safeWidth,
+      bgToken: 'Z2',
+      row: 0,
+    })
+    this.hitSpans = hits
     this.cachedWidth = safeWidth
     this.cachedLines = [line]
     return this.cachedLines
@@ -457,6 +556,7 @@ export class ExposureLauncherTui {
       }
       const tab = this.tabBar.tabAtColumn(event.x)
       if (tab) {
+        this.tui.resetTextSelection()
         this.selectTab(tab)
         return { handled: true, render: true }
       }
@@ -509,6 +609,7 @@ export class ExposureLauncherTui {
         this.selectTab('new-run')
       },
       onSelectionChange: () => {
+        this.tui.resetTextSelection()
         this.syncBottomRail()
         if (this.started) {
           this.tui.requestRender()
@@ -542,7 +643,13 @@ export class ExposureLauncherTui {
       scrollbarThumbStyle: (text: string) => this.theme.style(text, 'Z8'),
     })
 
-    this.bottomRail = new LauncherBottomRailComponent(this.computeBottomRailState(), this.theme)
+    this.bottomRail = new LauncherBottomRailComponent(
+      this.computeBottomRailState(),
+      this.theme,
+      (action) => {
+        this.handleBottomRailAction(action)
+      },
+    )
     this.inputRouter = new LauncherInputRouter(
       (focused) => {
         this.configurator.focused = focused && this.activeTab === 'new-run'
@@ -766,6 +873,68 @@ export class ExposureLauncherTui {
       this.overrideViewportHeight = undefined
       this.configurator.invalidate()
       this.resumePicker.invalidate()
+    }
+  }
+
+  private handleBottomRailAction(action: LauncherBottomRailAction): void {
+    this.tui.resetTextSelection()
+    switch (action) {
+      case 'launch':
+        if (this.activeTab === 'new-run' && this.configurator.canLaunch()) {
+          this.configurator.attemptLaunch()
+        }
+        return
+      case 'toggle-focus':
+        if (this.activeTab === 'new-run' && !this.configurator.hasActiveSubmenu()) {
+          this.configurator.setFocusZone(
+            this.configurator.getFocusZone() === 'prompt' ? 'settings' : 'prompt',
+          )
+        }
+        return
+      case 'submenu-back':
+        if (this.activeTab === 'new-run' && this.configurator.hasActiveSubmenu()) {
+          this.configurator.handleInput('\u001b')
+          this.syncBottomRail()
+        }
+        return
+      case 'recent-runs':
+        this.selectTab('recent-runs')
+        return
+      case 'send-follow-up':
+        if (this.activeTab === 'recent-runs' && this.resumePicker.isFollowUpInputOpen()) {
+          this.resumePicker.handleInput('\r')
+        }
+        return
+      case 'cancel-follow-up':
+        if (this.activeTab === 'recent-runs' && this.resumePicker.isFollowUpInputOpen()) {
+          this.resumePicker.closeFollowUpPrompt()
+        }
+        return
+      case 'resume': {
+        const selected = this.resumePicker.getSelectedRun()
+        if (selected && isResumableRunStatus(selected.status)) {
+          this.complete({ kind: 'resume', runId: selected.id })
+        }
+        return
+      }
+      case 'follow-up':
+        if (this.activeTab === 'recent-runs') {
+          this.resumePicker.openFollowUpPrompt()
+        }
+        return
+      case 'inspect': {
+        const selected = this.resumePicker.getSelectedRun()
+        if (selected) {
+          this.complete({ kind: 'inspect', runId: selected.id })
+        }
+        return
+      }
+      case 'new-run':
+        this.selectTab('new-run')
+        return
+      case 'quit':
+        this.complete({ kind: 'quit' })
+        return
     }
   }
 

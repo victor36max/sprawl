@@ -1,4 +1,19 @@
-import { type Component, truncateToWidth, visibleWidth } from '@earendil-works/pi-tui'
+import {
+  type Component,
+  truncateToWidth,
+  type TuiMouseEvent,
+  type TuiMouseEventResult,
+  visibleWidth,
+} from '@earendil-works/pi-tui'
+import {
+  alignLeftRightWithHits,
+  findHitAt,
+  findPlainTextSpan,
+  type HitSegment,
+  type HitSpan,
+  isLeftClick,
+  mouseHandled,
+} from './mouse-hit'
 import type { ExposureTheme } from './theme'
 import {
   canExpandAgent,
@@ -141,15 +156,25 @@ export class TopZoneStripComponent implements Component {
   }
 }
 
+export type UrgencyBandAction = 'select-agent' | 'steer' | 'expand'
+
 export class UrgencyBandComponent implements Component {
   private state: ExposureState
   private readonly theme: ExposureTheme
+  private readonly onAction: ((action: UrgencyBandAction, agentId: string) => void) | undefined
+  private hitSpans: readonly HitSpan<UrgencyBandAction>[] = []
+  private activeAgentId = ''
   private cachedWidth: number | undefined
   private cachedLines: readonly string[] | undefined
 
-  constructor(state: ExposureState, theme: ExposureTheme) {
+  constructor(
+    state: ExposureState,
+    theme: ExposureTheme,
+    onAction?: (action: UrgencyBandAction, agentId: string) => void,
+  ) {
     this.state = state
     this.theme = theme
+    this.onAction = onAction
   }
 
   setState(state: ExposureState): void {
@@ -172,6 +197,22 @@ export class UrgencyBandComponent implements Component {
     return true
   }
 
+  getActionAtColumn(col: number): UrgencyBandAction | undefined {
+    return findHitAt(this.hitSpans, col, 0)
+  }
+
+  handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+    if (!this.isActive() || !isLeftClick(event) || event.y !== 0) {
+      return undefined
+    }
+    const action = this.getActionAtColumn(event.x)
+    if (!action) {
+      return undefined
+    }
+    this.onAction?.(action, this.activeAgentId)
+    return mouseHandled()
+  }
+
   invalidate(): void {
     this.cachedWidth = undefined
     this.cachedLines = undefined
@@ -185,6 +226,8 @@ export class UrgencyBandComponent implements Component {
 
     const urgency = this.state.urgency
     if (!this.isActive() || urgency === undefined || urgency === null) {
+      this.hitSpans = []
+      this.activeAgentId = ''
       this.cachedWidth = safeWidth
       this.cachedLines = []
       return this.cachedLines
@@ -193,6 +236,7 @@ export class UrgencyBandComponent implements Component {
     const { theme, state } = this
     const pillLabel = 'FILTER · STALL'
     const agentId = urgency.agentId
+    this.activeAgentId = agentId
     const summary = urgency.summary
 
     const isTerminalStatus = isTerminalRunStatus(state.status)
@@ -228,22 +272,107 @@ export class UrgencyBandComponent implements Component {
           : breakpoint === 'narrow'
             ? '[s]'
             : '[s] Steer'
-    const actionsText =
-      isPassiveBand || !canExpand || !canSteer
-        ? defaultActions
-        : (urgency.actionsHint ?? defaultActions)
+    const useCustomHint =
+      !isPassiveBand && canExpand && canSteer && urgency.actionsHint !== undefined
+    const actionsText = useCustomHint ? (urgency.actionsHint ?? defaultActions) : defaultActions
 
     const pill = isPassiveBand
       ? theme.isNoColor
         ? `[${pillLabel}]`
         : theme.style(` ${pillLabel} `, 'Z10', 'Z5', { bold: true })
       : theme.filtrationPill(pillLabel)
-    const left = ` ${pill} ${theme.style(agentId, 'Z10', undefined, { bold: true })} ${theme.style(summary, 'Z9')}`
-    const right = isPassiveBand
-      ? theme.style(`${actionsText} `, 'Z8')
-      : theme.style(`${actionsText} `, 'FILTRATION', undefined, { bold: true })
-    const line = theme.alignLeftRight(left, right, safeWidth, 'GATE_BG')
 
+    const leftSegs: HitSegment<UrgencyBandAction>[] = [
+      { text: ` ${pill} ` },
+      {
+        text: theme.style(agentId, 'Z10', undefined, { bold: true }),
+        hitId: 'select-agent',
+        enabled: agentId.length > 0,
+      },
+      { text: ` ${theme.style(summary, 'Z9')}` },
+    ]
+
+    const rightSegs: HitSegment<UrgencyBandAction>[] = []
+    if (isPassiveBand || useCustomHint) {
+      rightSegs.push({
+        text: isPassiveBand
+          ? theme.style(`${actionsText} `, 'Z8')
+          : theme.style(`${actionsText} `, 'FILTRATION', undefined, { bold: true }),
+      })
+    } else if (canExpand && canSteer) {
+      if (breakpoint === 'narrow') {
+        rightSegs.push(
+          { text: theme.style('[s', 'FILTRATION', undefined, { bold: true }), hitId: 'steer' },
+          { text: theme.style('/x]', 'FILTRATION', undefined, { bold: true }), hitId: 'expand' },
+          { text: theme.style(' ', 'FILTRATION', undefined, { bold: true }) },
+        )
+      } else {
+        rightSegs.push(
+          {
+            text: theme.style('[s] Steer', 'FILTRATION', undefined, { bold: true }),
+            hitId: 'steer',
+          },
+          { text: theme.style(' · ', 'FILTRATION', undefined, { bold: true }) },
+          {
+            text: theme.style('[x] Expand', 'FILTRATION', undefined, { bold: true }),
+            hitId: 'expand',
+          },
+          { text: theme.style(' ', 'FILTRATION', undefined, { bold: true }) },
+        )
+      }
+    } else if (canSteer) {
+      rightSegs.push(
+        {
+          text: theme.style(
+            breakpoint === 'narrow' ? '[s]' : '[s] Steer',
+            'FILTRATION',
+            undefined,
+            { bold: true },
+          ),
+          hitId: 'steer',
+        },
+        { text: theme.style(' ', 'FILTRATION', undefined, { bold: true }) },
+      )
+    } else if (canExpand) {
+      rightSegs.push(
+        {
+          text: theme.style(
+            breakpoint === 'narrow' ? '[x]' : '[x] Expand',
+            'FILTRATION',
+            undefined,
+            { bold: true },
+          ),
+          hitId: 'expand',
+        },
+        { text: theme.style(' ', 'FILTRATION', undefined, { bold: true }) },
+      )
+    }
+
+    const { line, hits } = alignLeftRightWithHits<UrgencyBandAction>({
+      theme,
+      left: leftSegs,
+      right: rightSegs,
+      width: safeWidth,
+      bgToken: 'GATE_BG',
+      row: 0,
+    })
+
+    if (useCustomHint) {
+      const steerSpan =
+        findPlainTextSpan<UrgencyBandAction>(line, '[s] Steer', 'steer', 0) ??
+        findPlainTextSpan<UrgencyBandAction>(line, '[s]', 'steer', 0)
+      if (steerSpan) {
+        hits.push(steerSpan)
+      }
+      const expandSpan =
+        findPlainTextSpan<UrgencyBandAction>(line, '[x] Expand', 'expand', 0) ??
+        findPlainTextSpan<UrgencyBandAction>(line, '[x]', 'expand', 0)
+      if (expandSpan) {
+        hits.push(expandSpan)
+      }
+    }
+
+    this.hitSpans = hits
     this.cachedWidth = safeWidth
     this.cachedLines = [line]
     return this.cachedLines

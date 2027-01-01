@@ -478,4 +478,105 @@ describe('SettingsOverlayComponent', () => {
       }
     }
   })
+
+  it('forwards wheel scroll and left-click to SettingsList rows, InlineValueEditorSubmenu chips/actions, Save Defaults, and Close without capture', () => {
+    const theme = createExposureTheme({ color: 'truecolor' })
+    const patches: Array<Record<string, unknown>> = []
+    let saved = 0
+    let closed = 0
+    const themes: string[] = []
+    const overlay = new SettingsOverlayComponent(
+      createState(),
+      theme,
+      {
+        initialTheme: 'dark',
+        onUpdateGuardrails: (patch) => {
+          patches.push({ ...patch })
+        },
+        onThemeChange: (mode) => themes.push(mode),
+        onSaveDefaults: () => {
+          saved += 1
+          return '.sprawl/config.json'
+        },
+        onClose: () => {
+          closed += 1
+        },
+      },
+      () => 26,
+    )
+    overlay.focused = true
+
+    let lines = overlay.render(74)
+    const themeRow = lines.findIndex((line) => stripTerminalSequences(line).includes('Theme'))
+    const maxConcRow = lines.findIndex((line) =>
+      stripTerminalSequences(line).includes('Max concurrent'),
+    )
+    expect(themeRow).toBeGreaterThan(maxConcRow)
+
+    // press/drag ignored
+    expect(overlay.handleMouse(makeOverlayMouse(10, themeRow, { type: 'press' }))).toBeUndefined()
+    expect(overlay.handleMouse(makeOverlayMouse(10, themeRow, { type: 'drag' }))).toBeUndefined()
+
+    // Wheel scroll moves selection without stealing focus or capturing
+    const wheelRes = overlay.handleMouse(
+      makeOverlayMouse(10, maxConcRow, { type: 'wheel', wheelDelta: 1 }),
+    )
+    expect(wheelRes?.handled).toBe(true)
+    expect(wheelRes?.capture).toBeUndefined()
+
+    // Left-click Theme row cycles dark -> light
+    const clickTheme = overlay.handleMouse(makeOverlayMouse(10, themeRow))
+    expect(clickTheme?.handled).toBe(true)
+    expect(clickTheme?.capture).toBeUndefined()
+    expect(themes).toEqual(['light'])
+
+    // Left-click Max concurrent row opens inline value editor submenu
+    expect(overlay.handleMouse(makeOverlayMouse(10, maxConcRow))?.handled).toBe(true)
+    lines = overlay.render(74)
+    const presetRow = lines.findIndex((line) => stripTerminalSequences(line).includes('Presets:'))
+    expect(presetRow).toBeGreaterThan(0)
+    const chip12Col = stripTerminalSequences(lines[presetRow] ?? '').indexOf('12')
+    expect(overlay.handleMouse(makeOverlayMouse(chip12Col, presetRow))?.handled).toBe(true)
+    const applyRow = lines.findIndex((line) =>
+      stripTerminalSequences(line).includes('[Enter] Apply'),
+    )
+    const applyCol = stripTerminalSequences(lines[applyRow] ?? '').indexOf('[Enter] Apply')
+    expect(overlay.handleMouse(makeOverlayMouse(applyCol + 2, applyRow))?.handled).toBe(true)
+    expect(patches).toEqual([{ maxConcurrent: 12 }])
+
+    // Click s Save Defaults in overlay footer
+    lines = overlay.render(74)
+    const footerRow = lines.length - 2
+    const saveCol = stripTerminalSequences(lines[footerRow] ?? '').indexOf('Save Defaults')
+    expect(overlay.handleMouse(makeOverlayMouse(saveCol, footerRow))?.handled).toBe(true)
+    expect(saved).toBe(1)
+
+    // Click [Esc] Close in overlay footer
+    lines = overlay.render(74)
+    const closeRow = lines.length - 2
+    const closeCol = stripTerminalSequences(lines[closeRow] ?? '').indexOf('[Esc] Close')
+    expect(overlay.handleMouse(makeOverlayMouse(closeCol + 2, closeRow))?.handled).toBe(true)
+    expect(closed).toBe(1)
+  })
 })
+
+function makeOverlayMouse(
+  x: number,
+  y: number,
+  extra: { type?: 'click' | 'press' | 'drag' | 'wheel'; wheelDelta?: number } = {},
+) {
+  return {
+    type: extra.type ?? ('click' as const),
+    button: extra.type === 'wheel' ? ('none' as const) : ('left' as const),
+    x,
+    y,
+    screenX: x,
+    screenY: y,
+    width: 74,
+    height: 24,
+    shift: false,
+    alt: false,
+    ctrl: false,
+    ...(extra.wheelDelta !== undefined ? { wheelDelta: extra.wheelDelta } : {}),
+  }
+}

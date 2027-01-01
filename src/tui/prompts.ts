@@ -5,8 +5,21 @@ import {
   Key,
   matchesKey,
   truncateToWidth,
+  type TuiMouseEvent,
+  type TuiMouseEventResult,
   visibleWidth,
 } from '@earendil-works/pi-tui'
+import {
+  alignLeftRightWithHits,
+  findHitAt,
+  findPlainTextSpan,
+  type HitSegment,
+  type HitSpan,
+  isLeftClick,
+  joinHitSegments,
+  mouseHandled,
+  positionInputCursorOnClick,
+} from './mouse-hit'
 import type { ExposureTheme } from './theme'
 import {
   type AgentNodeView,
@@ -67,6 +80,8 @@ export interface SteerDockCallbacks {
   readonly onTargetChanged?: (target: SteerTarget) => void
 }
 
+type SteerDockHit = 'toggle-target' | 'submit' | 'cancel'
+
 export class SteerDockComponent implements Component, Focusable {
   private readonly steerInput: Input
   private readonly followUpInput: Input
@@ -77,6 +92,7 @@ export class SteerDockComponent implements Component, Focusable {
   private scope: 'global' | 'agent' = 'global'
   private agentId: string | undefined
   private isFocused = false
+  private headerHits: readonly HitSpan<SteerDockHit>[] = []
   private cachedWidth: number | undefined
   private cachedLines: readonly string[] | undefined
   readonly capturesViewportInput = true
@@ -218,6 +234,40 @@ export class SteerDockComponent implements Component, Focusable {
     this.invalidate()
   }
 
+  getHeaderActionAtColumn(col: number): SteerDockHit | undefined {
+    return findHitAt(this.headerHits, col, 0)
+  }
+
+  handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+    if (!this.open || !isLeftClick(event)) {
+      return undefined
+    }
+    if (event.y === 0) {
+      const hit = this.getHeaderActionAtColumn(event.x)
+      if (hit === 'toggle-target') {
+        this.toggleTarget()
+        return mouseHandled()
+      }
+      if (hit === 'submit') {
+        this.activeInput().handleInput('\r')
+        this.invalidate()
+        return mouseHandled()
+      }
+      if (hit === 'cancel') {
+        this.close()
+        this.callbacks.onCancel()
+        return mouseHandled()
+      }
+      return undefined
+    }
+    if (event.y === 1) {
+      positionInputCursorOnClick(this.activeInput(), event, event.width >= 3 ? 2 : 0)
+      this.invalidate()
+      return { handled: true, focus: true, render: true }
+    }
+    return undefined
+  }
+
   invalidate(): void {
     this.cachedWidth = undefined
     this.cachedLines = undefined
@@ -227,6 +277,7 @@ export class SteerDockComponent implements Component, Focusable {
 
   render(width: number): readonly string[] {
     if (!this.open) {
+      this.headerHits = []
       return EMPTY_LINES
     }
     const safeWidth = Math.max(1, Math.floor(width))
@@ -251,8 +302,7 @@ export class SteerDockComponent implements Component, Focusable {
           ? theme.style('[Tab] [Enter] [Esc] ', 'Z8')
           : ''
 
-    this.cachedWidth = safeWidth
-    this.cachedLines = renderPromptDockLines({
+    const rendered = renderPromptDockLines({
       theme,
       width: safeWidth,
       promptPrefix,
@@ -260,6 +310,38 @@ export class SteerDockComponent implements Component, Focusable {
       headerRight,
       input: this.activeInput(),
     })
+
+    const hits: HitSpan<SteerDockHit>[] = []
+    const topLine = rendered[0]
+    if (!isFollowUp) {
+      const targetSpan = findPlainTextSpan<SteerDockHit>(topLine, targetLabel, 'toggle-target', 0)
+      if (targetSpan) {
+        hits.push(targetSpan)
+      }
+      const tabSpan =
+        findPlainTextSpan<SteerDockHit>(topLine, '[Tab] Target', 'toggle-target', 0) ??
+        findPlainTextSpan<SteerDockHit>(topLine, '[Tab]', 'toggle-target', 0)
+      if (tabSpan) {
+        hits.push(tabSpan)
+      }
+    }
+    const submitSpan =
+      findPlainTextSpan<SteerDockHit>(topLine, '[Enter] Post', 'submit', 0) ??
+      findPlainTextSpan<SteerDockHit>(topLine, '[Enter] Send', 'submit', 0) ??
+      findPlainTextSpan<SteerDockHit>(topLine, '[Enter]', 'submit', 0)
+    if (submitSpan) {
+      hits.push(submitSpan)
+    }
+    const cancelSpan =
+      findPlainTextSpan<SteerDockHit>(topLine, '[Esc] Close', 'cancel', 0) ??
+      findPlainTextSpan<SteerDockHit>(topLine, '[Esc]', 'cancel', 0)
+    if (cancelSpan) {
+      hits.push(cancelSpan)
+    }
+
+    this.headerHits = hits
+    this.cachedWidth = safeWidth
+    this.cachedLines = rendered
     return this.cachedLines
   }
 }
@@ -274,10 +356,13 @@ export interface PruneConfirmCallbacks {
   readonly onCancel: () => void
 }
 
+export type ConfirmBarAction = 'confirm' | 'cancel'
+
 export class PruneConfirmBarComponent implements Component {
   private pending: PruneConfirmState | undefined
   private readonly theme: ExposureTheme
   private readonly callbacks: PruneConfirmCallbacks
+  private hitSpans: readonly HitSpan<ConfirmBarAction>[] = []
   private cachedWidth: number | undefined
   private cachedLines: readonly string[] | undefined
   readonly capturesViewportInput = true
@@ -326,6 +411,31 @@ export class PruneConfirmBarComponent implements Component {
     }
   }
 
+  getActionAtColumn(col: number): ConfirmBarAction | undefined {
+    return findHitAt(this.hitSpans, col, 0)
+  }
+
+  handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+    if (!this.pending || !isLeftClick(event) || event.y !== 0) {
+      return undefined
+    }
+    const action = this.getActionAtColumn(event.x)
+    if (action === 'confirm') {
+      const target = this.pending
+      this.pending = undefined
+      this.invalidate()
+      this.callbacks.onConfirm(target.agentId, target.descendantCount)
+      return mouseHandled()
+    }
+    if (action === 'cancel') {
+      this.pending = undefined
+      this.invalidate()
+      this.callbacks.onCancel()
+      return mouseHandled()
+    }
+    return mouseHandled(false)
+  }
+
   invalidate(): void {
     this.cachedWidth = undefined
     this.cachedLines = undefined
@@ -333,6 +443,7 @@ export class PruneConfirmBarComponent implements Component {
 
   render(width: number): readonly string[] {
     if (!this.pending) {
+      this.hitSpans = []
       return []
     }
     const safeWidth = Math.max(1, Math.floor(width))
@@ -346,8 +457,20 @@ export class PruneConfirmBarComponent implements Component {
         ? ` & ${String(descendantCount)} ${descendantCount === 1 ? 'child' : 'children'}`
         : ''
     const prompt = `${theme.style('╳╳', 'FILTRATION', undefined, { bold: true })} ${theme.style(`Prune ${agentId}${childText}?`, 'Z10', undefined, { bold: true })}`
-    const actions = `${theme.hotkey('y', true)} ${theme.style('Yes', 'Z10')}  ${theme.style('[n/Esc] Cancel', 'Z8')}`
-    const line = theme.alignLeftRight(` ${prompt}`, `${actions} `, safeWidth, 'GATE_BG')
+    const { line, hits } = alignLeftRightWithHits<ConfirmBarAction>({
+      theme,
+      left: [{ text: ` ${prompt}` }],
+      right: [
+        { text: `${theme.hotkey('y', true)} ${theme.style('Yes', 'Z10')}`, hitId: 'confirm' },
+        { text: '  ' },
+        { text: theme.style('[n/Esc] Cancel', 'Z8'), hitId: 'cancel' },
+        { text: ' ' },
+      ],
+      width: safeWidth,
+      bgToken: 'GATE_BG',
+      row: 0,
+    })
+    this.hitSpans = hits
     this.cachedWidth = safeWidth
     this.cachedLines = [line]
     return this.cachedLines
@@ -363,6 +486,7 @@ export class ReturnToLauncherConfirmBarComponent implements Component {
   private open = false
   private readonly theme: ExposureTheme
   private readonly callbacks: ReturnToLauncherConfirmCallbacks
+  private hitSpans: readonly HitSpan<ConfirmBarAction>[] = []
   private cachedWidth: number | undefined
   private cachedLines: readonly string[] | undefined
   readonly capturesViewportInput = true
@@ -409,6 +533,30 @@ export class ReturnToLauncherConfirmBarComponent implements Component {
     }
   }
 
+  getActionAtColumn(col: number): ConfirmBarAction | undefined {
+    return findHitAt(this.hitSpans, col, 0)
+  }
+
+  handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+    if (!this.open || !isLeftClick(event) || event.y !== 0) {
+      return undefined
+    }
+    const action = this.getActionAtColumn(event.x)
+    if (action === 'confirm') {
+      this.open = false
+      this.invalidate()
+      this.callbacks.onConfirm()
+      return mouseHandled()
+    }
+    if (action === 'cancel') {
+      this.open = false
+      this.invalidate()
+      this.callbacks.onCancel()
+      return mouseHandled()
+    }
+    return mouseHandled(false)
+  }
+
   invalidate(): void {
     this.cachedWidth = undefined
     this.cachedLines = undefined
@@ -416,6 +564,7 @@ export class ReturnToLauncherConfirmBarComponent implements Component {
 
   render(width: number): readonly string[] {
     if (!this.open) {
+      this.hitSpans = []
       return EMPTY_LINES
     }
     const safeWidth = Math.max(1, Math.floor(width))
@@ -427,30 +576,66 @@ export class ReturnToLauncherConfirmBarComponent implements Component {
     const fullPrompt = ` ${marker} ${theme.style('Pause current run and return to Launcher?', 'Z10', undefined, { bold: true })}`
     const compactPrompt = ` ${marker} ${theme.style('Pause & return to Launcher?', 'Z10', undefined, { bold: true })}`
     const tinyPrompt = ` ${theme.style('Return to Launcher?', 'Z10', undefined, { bold: true })}`
-    const fullActions = `${theme.hotkey('y', true)} ${theme.style('Yes', 'Z10')}  ${theme.style('[n/Esc] Cancel', 'Z8')} `
-    const tinyActions = `${theme.hotkey('y', true)} ${theme.style('[n/Esc]', 'Z8')} `
 
-    let left = tinyPrompt
-    let right = tinyActions
-    if (visibleWidth(fullPrompt) + 1 + visibleWidth(fullActions) <= safeWidth) {
-      left = fullPrompt
-      right = fullActions
-    } else if (visibleWidth(compactPrompt) + 1 + visibleWidth(fullActions) <= safeWidth) {
-      left = compactPrompt
-      right = fullActions
+    const fullRightSegs: readonly HitSegment<ConfirmBarAction>[] = [
+      { text: `${theme.hotkey('y', true)} ${theme.style('Yes', 'Z10')}`, hitId: 'confirm' },
+      { text: '  ' },
+      { text: theme.style('[n/Esc] Cancel', 'Z8'), hitId: 'cancel' },
+      { text: ' ' },
+    ]
+    const tinyRightSegs: readonly HitSegment<ConfirmBarAction>[] = [
+      { text: theme.hotkey('y', true), hitId: 'confirm' },
+      { text: ' ' },
+      { text: theme.style('[n/Esc]', 'Z8'), hitId: 'cancel' },
+      { text: ' ' },
+    ]
+    const fullActionsWidth = fullRightSegs.reduce((sum, seg) => sum + visibleWidth(seg.text), 0)
+
+    let leftText = tinyPrompt
+    let rightSegs = tinyRightSegs
+    if (visibleWidth(fullPrompt) + 1 + fullActionsWidth <= safeWidth) {
+      leftText = fullPrompt
+      rightSegs = fullRightSegs
+    } else if (visibleWidth(compactPrompt) + 1 + fullActionsWidth <= safeWidth) {
+      leftText = compactPrompt
+      rightSegs = fullRightSegs
     }
 
-    const line = theme.alignLeftRight(left, right, safeWidth, 'GATE_BG')
+    const { line, hits } = alignLeftRightWithHits<ConfirmBarAction>({
+      theme,
+      left: [{ text: leftText }],
+      right: rightSegs,
+      width: safeWidth,
+      bgToken: 'GATE_BG',
+      row: 0,
+    })
+    this.hitSpans = hits
     this.cachedWidth = safeWidth
     this.cachedLines = [line]
     return this.cachedLines
   }
 }
 
+export type BottomRailAction =
+  | 'cycle-tab'
+  | 'steer'
+  | 'prune'
+  | 'expand'
+  | 'config'
+  | 'launcher'
+  | 'follow-up'
+  | 'quit'
+
+function segmentsWidth(segments: readonly HitSegment<BottomRailAction>[]): number {
+  return segments.reduce((sum, seg) => sum + visibleWidth(seg.text), 0)
+}
+
 export class BottomActionRailComponent implements Component {
   private state: ExposureState
   private selectedAgent: AgentNodeView | undefined
   private readonly theme: ExposureTheme
+  private readonly onAction: ((action: BottomRailAction) => void) | undefined
+  private hitSpans: readonly HitSpan<BottomRailAction>[] = []
   private cachedWidth: number | undefined
   private cachedLines: readonly string[] | undefined
 
@@ -458,10 +643,12 @@ export class BottomActionRailComponent implements Component {
     state: ExposureState,
     selectedAgent: AgentNodeView | undefined,
     theme: ExposureTheme,
+    onAction?: (action: BottomRailAction) => void,
   ) {
     this.state = state
     this.selectedAgent = selectedAgent
     this.theme = theme
+    this.onAction = onAction
   }
 
   setState(state: ExposureState, selectedAgent: AgentNodeView | undefined): void {
@@ -471,6 +658,22 @@ export class BottomActionRailComponent implements Component {
     this.state = state
     this.selectedAgent = selectedAgent
     this.invalidate()
+  }
+
+  getActionAtColumn(col: number): BottomRailAction | undefined {
+    return findHitAt(this.hitSpans, col, 0)
+  }
+
+  handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+    if (!isLeftClick(event) || event.y !== 0) {
+      return undefined
+    }
+    const action = this.getActionAtColumn(event.x)
+    if (!action) {
+      return undefined
+    }
+    this.onAction?.(action)
+    return mouseHandled()
   }
 
   invalidate(): void {
@@ -491,74 +694,138 @@ export class BottomActionRailComponent implements Component {
     const tabRange = hasResultTab(state) ? '1-5' : '1-4'
     const narrowPaneRange = hasResultTab(state) ? '0-5' : '0-4'
 
-    let left: string
-    let right: string
-    if (state.readOnly === true) {
-      if (breakpoint === 'narrow') {
-        left = ` ${theme.style(narrowPaneRange, 'Z10', undefined, { bold: true })} ${theme.style('Pane', 'Z8')}${sep}${theme.style('j/k', 'Z10', undefined, { bold: true })} ${theme.style('Sel', 'Z8')}${sep}${theme.style('READ-ONLY', 'Z7')}`
-        right = `${theme.style('q/Esc', 'Z10', undefined, { bold: true })} ${theme.style('Back', 'Z8')} `
-      } else if (breakpoint === 'medium') {
-        left = ` ${theme.style('j/k', 'Z10', undefined, { bold: true })} ${theme.style('Select', 'Z8')}${sep}${theme.style(tabRange, 'Z10', undefined, { bold: true })} ${theme.style('Tab', 'Z8')}${sep}${theme.style('^⇧F', 'Z10', undefined, { bold: true })} ${theme.style('Search', 'Z8')}${sep}${theme.style('READ-ONLY', 'Z7')}`
-        right = `${theme.style('q/Esc', 'Z10', undefined, { bold: true })} ${theme.style('Back', 'Z8')} `
-      } else {
-        left = ` ${theme.style('j/k', 'Z10', undefined, { bold: true })} ${theme.style('Select', 'Z8')}${sep}${theme.style(tabRange, 'Z10', undefined, { bold: true })} ${theme.style('Tab', 'Z8')}${sep}${theme.style('^⇧F', 'Z10', undefined, { bold: true })} ${theme.style('Search', 'Z8')}${sep}${theme.style('READ-ONLY INSPECT', 'Z7')}`
-        right = `${theme.style('q/Esc', 'Z10', undefined, { bold: true })} ${theme.style('Back to Launcher', 'Z8')} `
-      }
-      const line = theme.alignLeftRight(left, right, safeWidth, 'Z2')
+    const neutralSeg = (
+      key: string,
+      label: string,
+      hitId?: BottomRailAction,
+    ): HitSegment<BottomRailAction> => ({
+      text: `${theme.style(key, 'Z10', undefined, { bold: true })} ${theme.style(label, 'Z8')}`,
+      ...(hitId !== undefined ? { hitId } : {}),
+    })
+
+    const commit = (
+      leftSegs: readonly HitSegment<BottomRailAction>[],
+      rightSegs: readonly HitSegment<BottomRailAction>[],
+    ): readonly string[] => {
+      const { line, hits } = alignLeftRightWithHits<BottomRailAction>({
+        theme,
+        left: leftSegs,
+        right: rightSegs,
+        width: safeWidth,
+        bgToken: 'Z2',
+        row: 0,
+      })
+      this.hitSpans = hits
       this.cachedWidth = safeWidth
       this.cachedLines = [line]
       return this.cachedLines
     }
 
+    if (state.readOnly === true) {
+      const leftSegs =
+        breakpoint === 'narrow'
+          ? joinHitSegments<BottomRailAction>(
+              [
+                neutralSeg(narrowPaneRange, 'Pane', 'cycle-tab'),
+                neutralSeg('j/k', 'Sel'),
+                { text: theme.style('READ-ONLY', 'Z7') },
+              ],
+              sep,
+              ' ',
+            )
+          : joinHitSegments<BottomRailAction>(
+              [
+                neutralSeg('j/k', 'Select'),
+                neutralSeg(tabRange, 'Tab', 'cycle-tab'),
+                neutralSeg('^⇧F', 'Search'),
+                {
+                  text: theme.style(
+                    breakpoint === 'medium' ? 'READ-ONLY' : 'READ-ONLY INSPECT',
+                    'Z7',
+                  ),
+                },
+              ],
+              sep,
+              ' ',
+            )
+      const rightSegs: readonly HitSegment<BottomRailAction>[] = [
+        neutralSeg('q/Esc', breakpoint === 'wide' ? 'Back to Launcher' : 'Back', 'quit'),
+        { text: ' ' },
+      ]
+      return commit(leftSegs, rightSegs)
+    }
+
     if (canFollowUpRun(state)) {
       const showLauncher = canReturnToLauncher(state)
-      const followUpVerb = `${theme.hotkey('f', true)} ${theme.style('Follow up a0', 'Z10', undefined, { bold: true })}`
-      const followUpShortVerb = `${theme.hotkey('f', true)} ${theme.style('Follow up', 'Z10', undefined, { bold: true })}`
-      const launcherVerb = `${theme.hotkey('n', true)} ${theme.style('Launcher', 'Z10', undefined, { bold: true })}`
-      const configVerb = `${theme.hotkey('c', true)} ${theme.style('Config', 'Z9')}`
-      const shortQuitRight = `${theme.style('q', 'Z10', undefined, { bold: true })} ${theme.style('Quit', 'Z8')} `
-      const fullQuitRight = `${theme.style('q', 'Z10', undefined, { bold: true })} ${theme.style('Quit (preserve summary)', 'Z8')} `
+      const followUpSeg: HitSegment<BottomRailAction> = {
+        text: `${theme.hotkey('f', true)} ${theme.style('Follow up a0', 'Z10', undefined, { bold: true })}`,
+        hitId: 'follow-up',
+      }
+      const followUpShortSeg: HitSegment<BottomRailAction> = {
+        text: `${theme.hotkey('f', true)} ${theme.style('Follow up', 'Z10', undefined, { bold: true })}`,
+        hitId: 'follow-up',
+      }
+      const launcherSeg: HitSegment<BottomRailAction> = {
+        text: `${theme.hotkey('n', true)} ${theme.style('Launcher', 'Z10', undefined, { bold: true })}`,
+        hitId: 'launcher',
+      }
+      const configSeg: HitSegment<BottomRailAction> = {
+        text: `${theme.hotkey('c', true)} ${theme.style('Config', 'Z9')}`,
+        hitId: 'config',
+      }
+      const shortQuitRight: readonly HitSegment<BottomRailAction>[] = [
+        neutralSeg('q', 'Quit', 'quit'),
+        { text: ' ' },
+      ]
+      const fullQuitRight: readonly HitSegment<BottomRailAction>[] = [
+        neutralSeg('q', 'Quit (preserve summary)', 'quit'),
+        { text: ' ' },
+      ]
 
+      let leftSegs: HitSegment<BottomRailAction>[]
+      let rightSegs: readonly HitSegment<BottomRailAction>[]
       if (breakpoint === 'narrow') {
-        const nav = theme.style(narrowPaneRange, 'Z10', undefined, { bold: true })
-        if (showLauncher) {
-          const fullNarrowLeft = ` ${nav} ${followUpVerb} ${launcherVerb}`
-          left =
-            visibleWidth(fullNarrowLeft) + 1 + visibleWidth(shortQuitRight) <= safeWidth
-              ? fullNarrowLeft
-              : ` ${nav} ${followUpShortVerb} ${launcherVerb}`
-        } else {
-          left = ` ${nav} ${followUpVerb}`
+        const navSeg: HitSegment<BottomRailAction> = {
+          text: theme.style(narrowPaneRange, 'Z10', undefined, { bold: true }),
+          hitId: 'cycle-tab',
         }
-        right = shortQuitRight
+        if (showLauncher) {
+          const fullNarrow = joinHitSegments([navSeg, followUpSeg, launcherSeg], ' ', ' ')
+          leftSegs =
+            segmentsWidth(fullNarrow) + 1 + segmentsWidth(shortQuitRight) <= safeWidth
+              ? fullNarrow
+              : joinHitSegments([navSeg, followUpShortSeg, launcherSeg], ' ', ' ')
+        } else {
+          leftSegs = joinHitSegments([navSeg, followUpSeg], ' ', ' ')
+        }
+        rightSegs = shortQuitRight
       } else if (breakpoint === 'medium') {
-        const nav = [
-          `${theme.style('j/k', 'Z10', undefined, { bold: true })} ${theme.style('Sel', 'Z8')}`,
-          `${theme.style(tabRange, 'Z10', undefined, { bold: true })} ${theme.style('Tab', 'Z8')}`,
-        ].join(sep)
-        left = showLauncher
-          ? ` ${nav}${sep}${followUpVerb}${sep}${launcherVerb}${sep}${configVerb}`
-          : ` ${nav}${sep}${followUpVerb}${sep}${configVerb}`
-        right = shortQuitRight
+        const items: HitSegment<BottomRailAction>[] = [
+          neutralSeg('j/k', 'Sel'),
+          neutralSeg(tabRange, 'Tab', 'cycle-tab'),
+          followUpSeg,
+          ...(showLauncher ? [launcherSeg] : []),
+          configSeg,
+        ]
+        leftSegs = joinHitSegments(items, sep, ' ')
+        rightSegs = shortQuitRight
       } else {
-        const nav = [
-          `${theme.style('j/k', 'Z10', undefined, { bold: true })} ${theme.style('Select', 'Z8')}`,
-          `${theme.style(tabRange, 'Z10', undefined, { bold: true })} ${theme.style('Tab', 'Z8')}`,
-          `${theme.style('^⇧F', 'Z10', undefined, { bold: true })} ${theme.style('Search', 'Z8')}`,
-        ].join(sep)
-        left = showLauncher
-          ? ` ${nav}${sep}${followUpVerb}${sep}${launcherVerb}${sep}${configVerb}`
-          : ` ${nav}${sep}${followUpVerb}${sep}${configVerb}`
-        right =
-          visibleWidth(left) + 1 + visibleWidth(fullQuitRight) <= safeWidth
+        const items: HitSegment<BottomRailAction>[] = [
+          neutralSeg('j/k', 'Select'),
+          neutralSeg(tabRange, 'Tab', 'cycle-tab'),
+          neutralSeg('^⇧F', 'Search'),
+          followUpSeg,
+          ...(showLauncher ? [launcherSeg] : []),
+          configSeg,
+        ]
+        leftSegs = joinHitSegments(items, sep, ' ')
+        rightSegs =
+          segmentsWidth(leftSegs) + 1 + segmentsWidth(fullQuitRight) <= safeWidth
             ? fullQuitRight
             : shortQuitRight
       }
 
-      const line = theme.alignLeftRight(left, right, safeWidth, 'Z2')
-      this.cachedWidth = safeWidth
-      this.cachedLines = [line]
-      return this.cachedLines
+      return commit(leftSegs, rightSegs)
     }
 
     const steerEnabled = canSteerRun(state)
@@ -567,109 +834,172 @@ export class BottomActionRailComponent implements Component {
     const configEnabled = true
     const showLauncher = canReturnToLauncher(state)
 
-    const verb = (key: string, label: string, enabled: boolean): string =>
-      `${theme.hotkey(key, enabled)} ${theme.style(label, enabled ? 'Z9' : 'Z7')}`
-    const tightVerb = (key: string, label: string, enabled: boolean): string =>
-      `${theme.hotkey(key, enabled)}${theme.style(label, enabled ? 'Z9' : 'Z7')}`
+    const verbSeg = (
+      key: string,
+      label: string,
+      enabled: boolean,
+      hitId: BottomRailAction,
+    ): HitSegment<BottomRailAction> => ({
+      text: `${theme.hotkey(key, enabled)} ${theme.style(label, enabled ? 'Z9' : 'Z7')}`,
+      hitId,
+      enabled,
+    })
+    const tightVerbSeg = (
+      key: string,
+      label: string,
+      enabled: boolean,
+      hitId: BottomRailAction,
+    ): HitSegment<BottomRailAction> => ({
+      text: `${theme.hotkey(key, enabled)}${theme.style(label, enabled ? 'Z9' : 'Z7')}`,
+      hitId,
+      enabled,
+    })
 
-    const baseVerbList = [
-      verb('s', 'Steer', steerEnabled),
-      verb('p', 'Prune', pruneEnabled),
-      verb('x', 'Expand', expandEnabled),
-      verb('c', 'Config', configEnabled),
+    const baseVerbList: HitSegment<BottomRailAction>[] = [
+      verbSeg('s', 'Steer', steerEnabled, 'steer'),
+      verbSeg('p', 'Prune', pruneEnabled, 'prune'),
+      verbSeg('x', 'Expand', expandEnabled, 'expand'),
+      verbSeg('c', 'Config', configEnabled, 'config'),
     ]
-    const verbList = showLauncher ? [...baseVerbList, verb('n', 'Launcher', true)] : baseVerbList
-    const verbs = verbList.join(sep)
+    const verbList = showLauncher
+      ? [...baseVerbList, verbSeg('n', 'Launcher', true, 'launcher')]
+      : baseVerbList
 
     const shortRunId = truncateToWidth(state.runId, 14, '…', false)
-    const shortPauseRight = `${theme.style('q', 'Z10', undefined, { bold: true })} ${theme.style('Pause', 'Z8')} `
-    const idPauseRight = `${theme.style('q', 'Z10', undefined, { bold: true })} ${theme.style(`Pause (${shortRunId})`, 'Z8')} `
-    const resumePauseRight = `${theme.style('q', 'Z10', undefined, { bold: true })} ${theme.style(`Pause (sprawl resume ${shortRunId})`, 'Z8')} `
+    const shortPauseRight: readonly HitSegment<BottomRailAction>[] = [
+      neutralSeg('q', 'Pause', 'quit'),
+      { text: ' ' },
+    ]
+    const idPauseRight: readonly HitSegment<BottomRailAction>[] = [
+      neutralSeg('q', `Pause (${shortRunId})`, 'quit'),
+      { text: ' ' },
+    ]
+    const resumePauseRight: readonly HitSegment<BottomRailAction>[] = [
+      neutralSeg('q', `Pause (sprawl resume ${shortRunId})`, 'quit'),
+      { text: ' ' },
+    ]
 
+    let leftSegs: HitSegment<BottomRailAction>[]
+    let rightSegs: readonly HitSegment<BottomRailAction>[]
     if (breakpoint === 'narrow') {
-      const nav = theme.style(narrowPaneRange, 'Z10', undefined, { bold: true })
-      const baseNarrowVerbs = [
-        verb('s', 'Steer', steerEnabled),
-        verb('p', 'Prune', pruneEnabled),
-        verb('x', 'Exp', expandEnabled),
-        verb('c', 'Cfg', configEnabled),
+      const navSeg: HitSegment<BottomRailAction> = {
+        text: theme.style(narrowPaneRange, 'Z10', undefined, { bold: true }),
+        hitId: 'cycle-tab',
+      }
+      const baseNarrowVerbs: HitSegment<BottomRailAction>[] = [
+        verbSeg('s', 'Steer', steerEnabled, 'steer'),
+        verbSeg('p', 'Prune', pruneEnabled, 'prune'),
+        verbSeg('x', 'Exp', expandEnabled, 'expand'),
+        verbSeg('c', 'Cfg', configEnabled, 'config'),
       ]
       if (showLauncher) {
-        const fullNarrowLeft = ` ${nav} ${[...baseNarrowVerbs, verb('n', 'Launcher', true)].join(' ')}`
-        const shortNarrowLeft = ` ${nav} ${[...baseNarrowVerbs, verb('n', 'New', true)].join(' ')}`
-        const tightNarrowLeft = ` ${nav} ${[
-          tightVerb('s', 'Steer', steerEnabled),
-          tightVerb('p', 'Prune', pruneEnabled),
-          tightVerb('x', 'Exp', expandEnabled),
-          tightVerb('c', 'Cfg', configEnabled),
-          tightVerb('n', 'New', true),
-        ].join(' ')}`
-        if (visibleWidth(fullNarrowLeft) + 1 + visibleWidth(shortPauseRight) <= safeWidth) {
-          left = fullNarrowLeft
-        } else if (visibleWidth(shortNarrowLeft) + 1 + visibleWidth(shortPauseRight) <= safeWidth) {
-          left = shortNarrowLeft
+        const fullNarrow = joinHitSegments(
+          [navSeg, ...baseNarrowVerbs, verbSeg('n', 'Launcher', true, 'launcher')],
+          ' ',
+          ' ',
+        )
+        const shortNarrow = joinHitSegments(
+          [navSeg, ...baseNarrowVerbs, verbSeg('n', 'New', true, 'launcher')],
+          ' ',
+          ' ',
+        )
+        const tightNarrow = joinHitSegments(
+          [
+            navSeg,
+            tightVerbSeg('s', 'Steer', steerEnabled, 'steer'),
+            tightVerbSeg('p', 'Prune', pruneEnabled, 'prune'),
+            tightVerbSeg('x', 'Exp', expandEnabled, 'expand'),
+            tightVerbSeg('c', 'Cfg', configEnabled, 'config'),
+            tightVerbSeg('n', 'New', true, 'launcher'),
+          ],
+          ' ',
+          ' ',
+        )
+        if (segmentsWidth(fullNarrow) + 1 + segmentsWidth(shortPauseRight) <= safeWidth) {
+          leftSegs = fullNarrow
+        } else if (segmentsWidth(shortNarrow) + 1 + segmentsWidth(shortPauseRight) <= safeWidth) {
+          leftSegs = shortNarrow
         } else {
-          left = tightNarrowLeft
+          leftSegs = tightNarrow
         }
       } else {
-        left = ` ${nav} ${baseNarrowVerbs.join(' ')}`
+        leftSegs = joinHitSegments([navSeg, ...baseNarrowVerbs], ' ', ' ')
       }
-      right = shortPauseRight
+      rightSegs = shortPauseRight
     } else if (breakpoint === 'medium') {
-      const nav = [
-        `${theme.style('j/k', 'Z10', undefined, { bold: true })} ${theme.style('Sel', 'Z8')}`,
-        `${theme.style(tabRange, 'Z10', undefined, { bold: true })} ${theme.style('Tab', 'Z8')}`,
-      ].join(sep)
-      const fullMediumLeft = ` ${nav}${sep}${verbs}`
-      if (visibleWidth(fullMediumLeft) + 1 + visibleWidth(idPauseRight) <= safeWidth) {
-        left = fullMediumLeft
-        right = idPauseRight
-      } else if (visibleWidth(fullMediumLeft) + 1 + visibleWidth(shortPauseRight) <= safeWidth) {
-        left = fullMediumLeft
-        right = shortPauseRight
+      const fullMedium = joinHitSegments(
+        [neutralSeg('j/k', 'Sel'), neutralSeg(tabRange, 'Tab', 'cycle-tab'), ...verbList],
+        sep,
+        ' ',
+      )
+      if (segmentsWidth(fullMedium) + 1 + segmentsWidth(idPauseRight) <= safeWidth) {
+        leftSegs = fullMedium
+        rightSegs = idPauseRight
+      } else if (segmentsWidth(fullMedium) + 1 + segmentsWidth(shortPauseRight) <= safeWidth) {
+        leftSegs = fullMedium
+        rightSegs = shortPauseRight
       } else {
-        const compactNav = `${theme.style('j/k', 'Z10', undefined, { bold: true })}${theme.style('·', 'Z6')}${theme.style(tabRange, 'Z10', undefined, { bold: true })}`
-        const compactDoubleLeft = ` ${compactNav}  ${verbList.join('  ')}`
-        const compactSingleLeft = ` ${compactNav} ${verbList.join(' ')}`
-        const compactShortLauncherLeft = ` ${compactNav} ${[...baseVerbList, verb('n', 'New', true)].join(' ')}`
-        if (visibleWidth(compactDoubleLeft) + 1 + visibleWidth(shortPauseRight) <= safeWidth) {
-          left = compactDoubleLeft
-        } else if (
-          visibleWidth(compactSingleLeft) + 1 + visibleWidth(shortPauseRight) <=
-          safeWidth
-        ) {
-          left = compactSingleLeft
+        const compactNav: HitSegment<BottomRailAction>[] = [
+          { text: ' ' },
+          { text: theme.style('j/k', 'Z10', undefined, { bold: true }) },
+          { text: theme.style('·', 'Z6') },
+          { text: theme.style(tabRange, 'Z10', undefined, { bold: true }), hitId: 'cycle-tab' },
+        ]
+        const compactDouble: HitSegment<BottomRailAction>[] = [
+          ...compactNav,
+          { text: '  ' },
+          ...joinHitSegments(verbList, '  '),
+        ]
+        const compactSingle: HitSegment<BottomRailAction>[] = [
+          ...compactNav,
+          { text: ' ' },
+          ...joinHitSegments(verbList, ' '),
+        ]
+        const compactShortLauncher: HitSegment<BottomRailAction>[] = [
+          ...compactNav,
+          { text: ' ' },
+          ...joinHitSegments([...baseVerbList, verbSeg('n', 'New', true, 'launcher')], ' '),
+        ]
+        if (segmentsWidth(compactDouble) + 1 + segmentsWidth(shortPauseRight) <= safeWidth) {
+          leftSegs = compactDouble
+        } else if (segmentsWidth(compactSingle) + 1 + segmentsWidth(shortPauseRight) <= safeWidth) {
+          leftSegs = compactSingle
         } else {
-          left = showLauncher ? compactShortLauncherLeft : compactDoubleLeft
+          leftSegs = showLauncher ? compactShortLauncher : compactDouble
         }
-        right = shortPauseRight
+        rightSegs = shortPauseRight
       }
     } else {
-      const nav = [
-        `${theme.style('j/k', 'Z10', undefined, { bold: true })} ${theme.style('Select', 'Z8')}`,
-        `${theme.style(tabRange, 'Z10', undefined, { bold: true })} ${theme.style('Tab', 'Z8')}`,
-        `${theme.style('^⇧F', 'Z10', undefined, { bold: true })} ${theme.style('Search', 'Z8')}`,
-      ].join(sep)
-      const fullWideLeft = ` ${nav}${sep}${verbs}`
-      const mediumNavWideLeft = ` ${theme.style('j/k', 'Z10', undefined, { bold: true })} ${theme.style('Sel', 'Z8')}${sep}${theme.style(tabRange, 'Z10', undefined, { bold: true })} ${theme.style('Tab', 'Z8')}${sep}${verbs}`
-      if (visibleWidth(fullWideLeft) + 1 + visibleWidth(resumePauseRight) <= safeWidth) {
-        left = fullWideLeft
-        right = resumePauseRight
-      } else if (visibleWidth(fullWideLeft) + 1 + visibleWidth(idPauseRight) <= safeWidth) {
-        left = fullWideLeft
-        right = idPauseRight
-      } else if (visibleWidth(fullWideLeft) + 1 + visibleWidth(shortPauseRight) <= safeWidth) {
-        left = fullWideLeft
-        right = shortPauseRight
+      const fullWide = joinHitSegments(
+        [
+          neutralSeg('j/k', 'Select'),
+          neutralSeg(tabRange, 'Tab', 'cycle-tab'),
+          neutralSeg('^⇧F', 'Search'),
+          ...verbList,
+        ],
+        sep,
+        ' ',
+      )
+      const mediumNavWide = joinHitSegments(
+        [neutralSeg('j/k', 'Sel'), neutralSeg(tabRange, 'Tab', 'cycle-tab'), ...verbList],
+        sep,
+        ' ',
+      )
+      if (segmentsWidth(fullWide) + 1 + segmentsWidth(resumePauseRight) <= safeWidth) {
+        leftSegs = fullWide
+        rightSegs = resumePauseRight
+      } else if (segmentsWidth(fullWide) + 1 + segmentsWidth(idPauseRight) <= safeWidth) {
+        leftSegs = fullWide
+        rightSegs = idPauseRight
+      } else if (segmentsWidth(fullWide) + 1 + segmentsWidth(shortPauseRight) <= safeWidth) {
+        leftSegs = fullWide
+        rightSegs = shortPauseRight
       } else {
-        left = mediumNavWideLeft
-        right = shortPauseRight
+        leftSegs = mediumNavWide
+        rightSegs = shortPauseRight
       }
     }
 
-    const line = theme.alignLeftRight(left, right, safeWidth, 'Z2')
-    this.cachedWidth = safeWidth
-    this.cachedLines = [line]
-    return this.cachedLines
+    return commit(leftSegs, rightSegs)
   }
 }

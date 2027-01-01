@@ -2,9 +2,21 @@ import {
   type Component,
   Markdown,
   truncateToWidth,
+  type TuiMouseEvent,
+  type TuiMouseEventResult,
   visibleWidth,
   wrapTextWithAnsi,
 } from '@earendil-works/pi-tui'
+import {
+  findHitAt,
+  formatOsc8FileLink,
+  type HitSegment,
+  type HitSpan,
+  isLeftClick,
+  joinHitSegments,
+  mouseHandled,
+  paintLineWithHits,
+} from './mouse-hit'
 import { type ExposureTheme, padLinesToMinRows, type ZoneToken } from './theme'
 import {
   canFollowUpRun,
@@ -264,11 +276,35 @@ export class ResultInspectorView implements Component {
         }
       }
       if (completion.reportPath) {
-        for (const wrapped of wrapTextWithAnsi(
-          `${theme.style('REPORT:', 'Z8')} ${theme.style(completion.reportPath, 'Z9')}`,
-          innerWidth,
-        )) {
-          metaContent.push(wrapped)
+        const enableLink = !theme.isNoColor
+        const reportPrefix = 'REPORT: '
+        const wrappedPlain = wrapTextWithAnsi(`${reportPrefix}${completion.reportPath}`, innerWidth)
+        for (let idx = 0; idx < wrappedPlain.length; idx += 1) {
+          const chunk = wrappedPlain[idx] ?? ''
+          if (idx === 0 && (chunk === 'REPORT:' || chunk.startsWith(reportPrefix))) {
+            const pathPart = chunk.startsWith(reportPrefix) ? chunk.slice(reportPrefix.length) : ''
+            const styledPath =
+              pathPart.length > 0
+                ? formatOsc8FileLink(
+                    completion.reportPath,
+                    theme.style(pathPart, 'Z9', undefined, { underline: enableLink }),
+                    enableLink,
+                  )
+                : ''
+            metaContent.push(
+              styledPath.length > 0
+                ? `${theme.style('REPORT:', 'Z8')} ${styledPath}`
+                : theme.style('REPORT:', 'Z8'),
+            )
+          } else {
+            metaContent.push(
+              formatOsc8FileLink(
+                completion.reportPath,
+                theme.style(chunk, 'Z9', undefined, { underline: enableLink }),
+                enableLink,
+              ),
+            )
+          }
         }
       }
       if (completion.artifacts && completion.artifacts.length > 0) {
@@ -336,17 +372,27 @@ export class ResultInspectorView implements Component {
   }
 }
 
+export type ResultFooterAction = 'follow-up' | 'launcher' | 'browse' | 'quit'
+
 export class ResultFooterStripComponent implements Component {
   private state: ExposureState
   private readonly theme: ExposureTheme
   private readonly mode: ViewportBreakpoint | undefined
+  private readonly onAction: ((action: ResultFooterAction) => void) | undefined
+  private hitSpans: readonly HitSpan<ResultFooterAction>[] = []
   private cachedWidth: number | undefined
   private cachedLines: readonly string[] | undefined
 
-  constructor(state: ExposureState, theme: ExposureTheme, mode?: ViewportBreakpoint) {
+  constructor(
+    state: ExposureState,
+    theme: ExposureTheme,
+    mode?: ViewportBreakpoint,
+    onAction?: (action: ResultFooterAction) => void,
+  ) {
     this.state = state
     this.theme = theme
     this.mode = mode
+    this.onAction = onAction
   }
 
   setState(state: ExposureState): void {
@@ -355,6 +401,22 @@ export class ResultFooterStripComponent implements Component {
     }
     this.state = state
     this.invalidate()
+  }
+
+  getActionAtColumn(col: number): ResultFooterAction | undefined {
+    return findHitAt(this.hitSpans, col, 0)
+  }
+
+  handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+    if (!isLeftClick(event) || event.y !== 0) {
+      return undefined
+    }
+    const action = this.getActionAtColumn(event.x)
+    if (!action) {
+      return undefined
+    }
+    this.onAction?.(action)
+    return mouseHandled()
   }
 
   invalidate(): void {
@@ -373,59 +435,105 @@ export class ResultFooterStripComponent implements Component {
     const isNarrow = (this.mode ?? resolveViewportBreakpoint(safeWidth)) === 'narrow'
     const navRange = isNarrow ? '[0-4]' : '[1-4]'
 
-    const candidates: string[] = []
     const showLauncher = canReturnToLauncher(state)
-    const launcherPart = `${theme.hotkey('n', true)} ${theme.style('Launcher', 'Z10', undefined, { bold: true })}`
-    const browseFull = `${theme.style(navRange, 'Z10', undefined, { bold: true })} ${theme.style('Browse channels/stream', 'Z8')}`
-    const browseCompact = `${theme.style(navRange, 'Z10', undefined, { bold: true })} ${theme.style(isNarrow ? 'Panes' : 'Channels', 'Z8')}`
-    const browseTiny = `${theme.style(navRange, 'Z10', undefined, { bold: true })} ${theme.style(isNarrow ? 'Panes' : 'Tabs', 'Z8')}`
-    const exitPart = `${theme.style('[q]', 'Z10', undefined, { bold: true })} ${theme.style('Exit', 'Z8')}`
+    const launcherSeg: HitSegment<ResultFooterAction> = {
+      text: `${theme.hotkey('n', true)} ${theme.style('Launcher', 'Z10', undefined, { bold: true })}`,
+      hitId: 'launcher',
+    }
+    const browseFull: HitSegment<ResultFooterAction> = {
+      text: `${theme.style(navRange, 'Z10', undefined, { bold: true })} ${theme.style('Browse channels/stream', 'Z8')}`,
+      hitId: 'browse',
+    }
+    const browseCompact: HitSegment<ResultFooterAction> = {
+      text: `${theme.style(navRange, 'Z10', undefined, { bold: true })} ${theme.style(isNarrow ? 'Panes' : 'Channels', 'Z8')}`,
+      hitId: 'browse',
+    }
+    const browseTiny: HitSegment<ResultFooterAction> = {
+      text: `${theme.style(navRange, 'Z10', undefined, { bold: true })} ${theme.style(isNarrow ? 'Panes' : 'Tabs', 'Z8')}`,
+      hitId: 'browse',
+    }
+    const exitSeg: HitSegment<ResultFooterAction> = {
+      text: `${theme.style('[q]', 'Z10', undefined, { bold: true })} ${theme.style('Exit', 'Z8')}`,
+      hitId: 'quit',
+    }
+    const backFullSeg: HitSegment<ResultFooterAction> = {
+      text: `${theme.style('[q/Esc]', 'Z10', undefined, { bold: true })} ${theme.style('Back', 'Z8')}`,
+      hitId: 'quit',
+    }
+    const backShortSeg: HitSegment<ResultFooterAction> = {
+      text: `${theme.style('[q]', 'Z10', undefined, { bold: true })} ${theme.style('Back', 'Z8')}`,
+      hitId: 'quit',
+    }
+    const readOnlySeg: HitSegment<ResultFooterAction> = {
+      text: theme.style('READ-ONLY', 'Z7'),
+    }
 
+    const candidates: HitSegment<ResultFooterAction>[][] = []
     if (state.readOnly === true) {
       candidates.push(
-        ` ${theme.style('READ-ONLY', 'Z7')}${sep}${browseFull}${sep}${theme.style('[q/Esc]', 'Z10', undefined, { bold: true })} ${theme.style('Back', 'Z8')} `,
-        ` ${theme.style('READ-ONLY', 'Z7')}${sep}${browseCompact}${sep}${theme.style('[q]', 'Z10', undefined, { bold: true })} ${theme.style('Back', 'Z8')} `,
-        ` ${browseTiny}${sep}${theme.style('[q]', 'Z10', undefined, { bold: true })} ${theme.style('Back', 'Z8')} `,
+        joinHitSegments([readOnlySeg, browseFull, backFullSeg], sep, ' ', ' '),
+        joinHitSegments([readOnlySeg, browseCompact, backShortSeg], sep, ' ', ' '),
+        joinHitSegments([browseTiny, backShortSeg], sep, ' ', ' '),
       )
     } else if (canFollowUpRun(state)) {
-      const followFull = `${theme.hotkey('f', true)} ${theme.style('Ask a0 a follow-up', 'Z10', undefined, { bold: true })}`
-      const followCompact = `${theme.hotkey('f', true)} ${theme.style('Follow up a0', 'Z10', undefined, { bold: true })}`
-      const followTiny = `${theme.hotkey('f', true)} ${theme.style('Follow up', 'Z10', undefined, { bold: true })}`
+      const followFull: HitSegment<ResultFooterAction> = {
+        text: `${theme.hotkey('f', true)} ${theme.style('Ask a0 a follow-up', 'Z10', undefined, { bold: true })}`,
+        hitId: 'follow-up',
+      }
+      const followCompact: HitSegment<ResultFooterAction> = {
+        text: `${theme.hotkey('f', true)} ${theme.style('Follow up a0', 'Z10', undefined, { bold: true })}`,
+        hitId: 'follow-up',
+      }
+      const followTiny: HitSegment<ResultFooterAction> = {
+        text: `${theme.hotkey('f', true)} ${theme.style('Follow up', 'Z10', undefined, { bold: true })}`,
+        hitId: 'follow-up',
+      }
       if (showLauncher) {
         candidates.push(
-          ` ${followFull}${sep}${launcherPart}${sep}${browseFull}${sep}${exitPart} `,
-          ` ${followCompact}${sep}${launcherPart}${sep}${browseCompact}${sep}${exitPart} `,
-          ` ${followTiny}${sep}${launcherPart}${sep}${browseTiny}${sep}${exitPart} `,
-          ` ${followTiny}${sep}${launcherPart}${sep}${exitPart} `,
-          ` ${followTiny}${sep}${exitPart} `,
+          joinHitSegments([followFull, launcherSeg, browseFull, exitSeg], sep, ' ', ' '),
+          joinHitSegments([followCompact, launcherSeg, browseCompact, exitSeg], sep, ' ', ' '),
+          joinHitSegments([followTiny, launcherSeg, browseTiny, exitSeg], sep, ' ', ' '),
+          joinHitSegments([followTiny, launcherSeg, exitSeg], sep, ' ', ' '),
+          joinHitSegments([followTiny, exitSeg], sep, ' ', ' '),
         )
       } else {
         candidates.push(
-          ` ${followFull}${sep}${browseFull}${sep}${exitPart} `,
-          ` ${followCompact}${sep}${browseCompact}${sep}${exitPart} `,
-          ` ${followTiny}${sep}${browseTiny}${sep}${exitPart} `,
-          ` ${followTiny}${sep}${exitPart} `,
+          joinHitSegments([followFull, browseFull, exitSeg], sep, ' ', ' '),
+          joinHitSegments([followCompact, browseCompact, exitSeg], sep, ' ', ' '),
+          joinHitSegments([followTiny, browseTiny, exitSeg], sep, ' ', ' '),
+          joinHitSegments([followTiny, exitSeg], sep, ' ', ' '),
         )
       }
     } else if (showLauncher) {
       candidates.push(
-        ` ${launcherPart}${sep}${browseFull}${sep}${exitPart} `,
-        ` ${launcherPart}${sep}${browseTiny}${sep}${exitPart} `,
-        ` ${launcherPart}${sep}${exitPart} `,
+        joinHitSegments([launcherSeg, browseFull, exitSeg], sep, ' ', ' '),
+        joinHitSegments([launcherSeg, browseTiny, exitSeg], sep, ' ', ' '),
+        joinHitSegments([launcherSeg, exitSeg], sep, ' ', ' '),
       )
     } else {
-      candidates.push(` ${browseFull}${sep}${exitPart} `, ` ${browseTiny}${sep}${exitPart} `)
+      candidates.push(
+        joinHitSegments([browseFull, exitSeg], sep, ' ', ' '),
+        joinHitSegments([browseTiny, exitSeg], sep, ' ', ' '),
+      )
     }
 
-    let chosen = candidates[candidates.length - 1] ?? ''
+    let chosen = candidates[candidates.length - 1] ?? []
     for (const candidate of candidates) {
-      if (visibleWidth(candidate) <= safeWidth) {
+      const candidateWidth = candidate.reduce((sum, seg) => sum + visibleWidth(seg.text), 0)
+      if (candidateWidth <= safeWidth) {
         chosen = candidate
         break
       }
     }
 
-    const line = theme.paintLine(chosen, safeWidth, 'Z2')
+    const { line, hits } = paintLineWithHits<ResultFooterAction>({
+      theme,
+      segments: chosen,
+      width: safeWidth,
+      bgToken: 'Z2',
+      row: 0,
+    })
+    this.hitSpans = hits
     this.cachedWidth = safeWidth
     this.cachedLines = [line]
     return this.cachedLines

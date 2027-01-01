@@ -937,6 +937,157 @@ describe('ExposureLauncherTui', () => {
     }
     narrowLauncher.stop()
   })
+
+  it('handles SGR left-clicks on every Launcher Bottom Action Rail control across 60/90/140 cols and respects disabled Launch', async () => {
+    const clickTextOnRow = (
+      term: VirtualTerminal,
+      lines: readonly string[],
+      rowIndex: number,
+      needle: string,
+    ): void => {
+      const plain = stripTerminalSequences(lines[rowIndex] ?? '')
+      const col = plain.indexOf(needle)
+      expect(
+        col,
+        `Expected "${needle}" on row ${String(rowIndex)}: "${plain}"`,
+      ).toBeGreaterThanOrEqual(0)
+      sendSgrClick(term, col + 1, rowIndex)
+    }
+
+    // 1. New Run tab across 60/90/140: disabled Launch no-op, Tab Config/Prompt, Esc Back submenu, Alt+2 Recent Runs, ^C Quit
+    for (const width of [60, 90, 140]) {
+      const term = new VirtualTerminal({ columns: width, rows: 30 })
+      const launcher = new ExposureLauncherTui({
+        draft: makeDraft(),
+        recentRuns: RECENT_RUNS,
+        workspaceLabel: 'sprawl',
+        workspaceMode: 'repo',
+        terminal: term,
+        themeOptions: { color: 'truecolor', disableTerminalColorQuery: true },
+        onSaveDefaults: () => '/tmp/.sprawl/config.json',
+      })
+      const runPromise = launcher.run()
+      launcher.tui.renderNow()
+
+      // Disabled Launch (empty prompt) is a clean no-op
+      const railRow = 29
+      clickTextOnRow(term, launcher.tui.getScreenLines(), railRow, width < 80 ? 'Run' : 'Launch')
+      launcher.tui.renderNow()
+      expect(launcher.getActiveTab()).toBe('new-run')
+
+      // Click Tab Config toggles focus zone to settings, then Tab Prompt toggles back
+      clickTextOnRow(term, launcher.tui.getScreenLines(), railRow, 'Tab Config')
+      launcher.tui.renderNow()
+      expect(launcher.configurator.getFocusZone()).toBe('settings')
+
+      // Open submenu via Enter -> rail shows Esc Back -> click Esc Back dismisses submenu
+      term.sendInput('\r')
+      launcher.tui.renderNow()
+      expect(launcher.configurator.hasActiveSubmenu()).toBe(true)
+      clickTextOnRow(term, launcher.tui.getScreenLines(), railRow, 'Esc Back')
+      launcher.tui.renderNow()
+      expect(launcher.configurator.hasActiveSubmenu()).toBe(false)
+
+      // Click Tab Prompt switches back to prompt
+      clickTextOnRow(term, launcher.tui.getScreenLines(), railRow, 'Tab Prompt')
+      launcher.tui.renderNow()
+      expect(launcher.configurator.getFocusZone()).toBe('prompt')
+
+      // Click Alt+2 Recent Runs on medium/wide -> switches to recent-runs tab
+      if (width >= 80) {
+        clickTextOnRow(term, launcher.tui.getScreenLines(), railRow, 'Recent Runs')
+        launcher.tui.renderNow()
+        expect(launcher.getActiveTab()).toBe('recent-runs')
+
+        // Click 1 New Run -> switches back to new-run
+        clickTextOnRow(term, launcher.tui.getScreenLines(), railRow, 'New Run')
+        launcher.tui.renderNow()
+        expect(launcher.getActiveTab()).toBe('new-run')
+      }
+
+      // Click ^C Quit -> exits cleanly
+      clickTextOnRow(term, launcher.tui.getScreenLines(), railRow, 'Quit')
+      expect(await runPromise).toEqual({ kind: 'quit' })
+    }
+
+    // 2. Enabled Launch Run click on bottom rail launches the run
+    const launchTerm = new VirtualTerminal({ columns: 140, rows: 30 })
+    const launchApp = new ExposureLauncherTui({
+      draft: makeDraft(),
+      recentRuns: RECENT_RUNS,
+      workspaceLabel: 'sprawl',
+      workspaceMode: 'repo',
+      terminal: launchTerm,
+      themeOptions: { color: 'truecolor', disableTerminalColorQuery: true },
+      onSaveDefaults: () => '/tmp/.sprawl/config.json',
+    })
+    const launchPromise = launchApp.run()
+    launchApp.configurator.setPromptText('Investigate lock contention')
+    launchApp.tui.renderNow()
+    clickTextOnRow(launchTerm, launchApp.tui.getScreenLines(), 29, 'Launch Run')
+    const launchRes = await launchPromise
+    expect(launchRes.kind).toBe('launch')
+
+    // 3. Recent Runs rail: Enter Resume, f Follow up a0 + Esc Cancel, and Enter/i Inspect
+    const resumeTerm = new VirtualTerminal({ columns: 140, rows: 30 })
+    const resumeApp = new ExposureLauncherTui({
+      draft: makeDraft(),
+      recentRuns: RECENT_RUNS,
+      workspaceLabel: 'sprawl',
+      workspaceMode: 'repo',
+      initialTab: 'recent-runs',
+      terminal: resumeTerm,
+      themeOptions: { color: 'truecolor', disableTerminalColorQuery: true },
+      onSaveDefaults: () => '/tmp/.sprawl/config.json',
+    })
+    const resumePromise = resumeApp.run()
+    resumeApp.tui.renderNow()
+    clickTextOnRow(resumeTerm, resumeApp.tui.getScreenLines(), 29, 'Resume')
+    expect(await resumePromise).toEqual({ kind: 'resume', runId: 'run-20261230-alpha' })
+
+    const followRuns: readonly RecentRunItem[] = [
+      ...RECENT_RUNS,
+      {
+        id: 'run-20261229-beta',
+        status: 'completed',
+        mode: 'repo',
+        workspaceMode: 'worktree',
+        prompt: 'Verify distributed locking',
+        totalAgents: 4,
+        maxAgents: 20,
+        maxDepthReached: 1,
+        maxDepth: 3,
+        updatedAt: '2026-12-29T15:00:00.000Z',
+        ageLabel: '1d',
+        reportPath: '/tmp/SPRAWL_REPORT.md',
+      },
+    ]
+    const followTerm = new VirtualTerminal({ columns: 140, rows: 30 })
+    const followApp = new ExposureLauncherTui({
+      draft: makeDraft(),
+      recentRuns: followRuns,
+      workspaceLabel: 'sprawl',
+      workspaceMode: 'repo',
+      initialTab: 'recent-runs',
+      terminal: followTerm,
+      themeOptions: { color: 'truecolor', disableTerminalColorQuery: true },
+      onSaveDefaults: () => '/tmp/.sprawl/config.json',
+    })
+    const followPromise = followApp.run()
+    followApp.tui.renderNow()
+    // Select completed run (row 1 -> screen y=6) via single click, verify Follow up a0 opens & Esc Cancel closes, then Inspect clicks
+    sendSgrClick(followTerm, 12, 6)
+    followApp.tui.renderNow()
+    expect(followApp.resumePicker.getSelectedRun()?.id).toBe('run-20261229-beta')
+    clickTextOnRow(followTerm, followApp.tui.getScreenLines(), 29, 'Follow up a0')
+    followApp.tui.renderNow()
+    expect(followApp.resumePicker.isFollowUpInputOpen()).toBe(true)
+    clickTextOnRow(followTerm, followApp.tui.getScreenLines(), 29, 'Cancel')
+    followApp.tui.renderNow()
+    expect(followApp.resumePicker.isFollowUpInputOpen()).toBe(false)
+    clickTextOnRow(followTerm, followApp.tui.getScreenLines(), 29, 'Inspect')
+    expect(await followPromise).toEqual({ kind: 'inspect', runId: 'run-20261229-beta' })
+  })
 })
 
 function assertRowCovered(line: string, expectedWidth: number): void {

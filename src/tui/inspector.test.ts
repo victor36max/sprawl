@@ -736,4 +736,126 @@ describe('InspectorPane', () => {
       )
     }
   })
+
+  it('makes [4] Stream clickable in Channel live working strip and forwards Stream toggle and Result footer actions', () => {
+    const now = 1_735_689_620_000
+    const runningLead = {
+      id: 'a0',
+      parentId: null,
+      depth: 0,
+      hypothesis: 'Lead orchestrator',
+      harness: 'pi',
+      status: 'running' as const,
+      ageLabel: '10s',
+      liveActivity: {
+        phase: 'thinking' as const,
+        phaseStartedAtMs: now - 5_000,
+        runningSinceMs: now - 10_000,
+      },
+    }
+    const state = makeInspectorState({
+      status: 'running',
+      agents: [runningLead],
+      channelMessages: [],
+      streamEntries: [],
+    })
+    const selectedPanes: string[] = []
+    let verboseToggles = 0
+    const resultActions: string[] = []
+    const pane = new InspectorPane(
+      state,
+      runningLead,
+      'channel',
+      { channel: 0, findings: 0, deadEnds: 0, stream: 0 },
+      createExposureTheme({ color: 'truecolor' }),
+      {
+        onSelectPane: (next) => selectedPanes.push(next),
+        onToggleStreamVerbose: () => {
+          verboseToggles += 1
+        },
+        onResultAction: (action) => resultActions.push(action),
+        nowMs: () => now,
+      },
+    )
+
+    const channelLines = pane.channelView.render(90)
+    const jumpRow = channelLines.findIndex((line) =>
+      stripTerminalSequences(line).includes('[4] Stream'),
+    )
+    expect(jumpRow).toBeGreaterThanOrEqual(0)
+    const jumpCol = stripTerminalSequences(channelLines[jumpRow] ?? '').indexOf('[4] Stream')
+    // Non-click ignored
+    expect(
+      pane.channelView.handleMouse({
+        type: 'press',
+        button: 'left',
+        x: jumpCol + 2,
+        y: jumpRow,
+        screenX: jumpCol + 2,
+        screenY: jumpRow,
+        width: 90,
+        height: 20,
+        shift: false,
+        alt: false,
+        ctrl: false,
+      }),
+    ).toBeUndefined()
+    // Left-click jumps to stream
+    const jumpRes = pane.channelView.handleMouse({
+      type: 'click',
+      button: 'left',
+      x: jumpCol + 2,
+      y: jumpRow,
+      screenX: jumpCol + 2,
+      screenY: jumpRow,
+      width: 90,
+      height: 20,
+      shift: false,
+      alt: false,
+      ctrl: false,
+    })
+    expect(jumpRes?.handled).toBe(true)
+    expect(jumpRes?.capture).toBeUndefined()
+    expect(selectedPanes).toEqual(['stream'])
+
+    // Stream header click forwards to onToggleStreamVerbose
+    const streamHeaderPlain = stripTerminalSequences(pane.streamHeader.render(90)[0] ?? '')
+    const compactCol = streamHeaderPlain.indexOf('Compact')
+    expect(
+      pane.streamHeader.handleMouse({
+        type: 'click',
+        button: 'left',
+        x: compactCol,
+        y: 0,
+        screenX: compactCol,
+        screenY: 2,
+        width: 90,
+        height: 1,
+        shift: false,
+        alt: false,
+        ctrl: false,
+      })?.handled,
+    ).toBe(true)
+    expect(verboseToggles).toBe(1)
+
+    // Result footer click forwards to onResultAction
+    const footerPlain = stripTerminalSequences(pane.resultFooter.render(90)[0] ?? '')
+    const quitCol = footerPlain.indexOf('[q] Exit')
+    expect(
+      pane.resultFooter.handleMouse({
+        type: 'click',
+        button: 'left',
+        x: quitCol + 1,
+        y: 0,
+        screenX: quitCol + 1,
+        screenY: 20,
+        width: 90,
+        height: 1,
+        shift: false,
+        alt: false,
+        ctrl: false,
+      })?.handled,
+    ).toBe(true)
+    expect(resultActions).toEqual(['quit'])
+  })
 })

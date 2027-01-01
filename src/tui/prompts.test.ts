@@ -497,4 +497,195 @@ describe('Docked prompts and Bottom Action Rail', () => {
       expect(stripTerminalSequences(roRail.render(90)[0] ?? '')).not.toContain('[n]')
     }
   })
+
+  it('handles left-click hit-maps on BottomActionRailComponent across 60/90/140 cols, respects disabled controls, and ignores press/drag/release', () => {
+    for (const width of [60, 90, 140]) {
+      const fired: string[] = []
+      const liveState = makeState({ status: 'running', canReturnToLauncher: true })
+      const rail = new BottomActionRailComponent(
+        liveState,
+        liveState.agents[0],
+        createExposureTheme({ color: 'truecolor' }),
+        (action) => fired.push(action),
+      )
+      const plain = stripTerminalSequences(rail.render(width)[0] ?? '')
+
+      // press/drag/release never handled or captured
+      const steerCol = plain.indexOf('Steer')
+      expect(rail.handleMouse(makePromptMouse(steerCol, 0, 'press'))).toBeUndefined()
+      expect(rail.handleMouse(makePromptMouse(steerCol, 0, 'drag'))).toBeUndefined()
+      expect(rail.handleMouse(makePromptMouse(steerCol, 0, 'release'))).toBeUndefined()
+
+      // Enabled actions fire cleanly
+      for (const [needle, expected] of [
+        ['Steer', 'steer'],
+        ['Prune', 'prune'],
+        [width < 80 ? 'Exp' : 'Expand', 'expand'],
+        [width < 80 ? 'Cfg' : 'Config', 'config'],
+        [plain.includes('Launcher') ? 'Launcher' : 'New', 'launcher'],
+        ['Pause', 'quit'],
+      ] as const) {
+        const col = plain.indexOf(needle)
+        expect(col).toBeGreaterThanOrEqual(0)
+        const res = rail.handleMouse(makePromptMouse(col))
+        expect(res?.handled).toBe(true)
+        expect(res?.capture).toBeUndefined()
+        expect(fired.at(-1)).toBe(expected)
+      }
+
+      // Tab hint is clickable
+      const tabCol = plain.indexOf(width < 80 ? '0-4' : '1-4')
+      expect(tabCol).toBeGreaterThanOrEqual(0)
+      expect(rail.handleMouse(makePromptMouse(tabCol))?.handled).toBe(true)
+      expect(fired.at(-1)).toBe('cycle-tab')
+
+      // Disabled Prune (on completed/pruned agent) and Expand (at cap) are clean no-ops
+      const cappedState = makeState({
+        status: 'running',
+        totalNodes: 20,
+        maxAgents: 20,
+        agents: [
+          {
+            id: 'a0',
+            parentId: null,
+            depth: 0,
+            hypothesis: 'Lead',
+            harness: 'claude',
+            status: 'completed',
+            ageLabel: '1m',
+          },
+        ],
+      })
+      rail.setState(cappedState, cappedState.agents[0])
+      const cappedPlain = stripTerminalSequences(rail.render(width)[0] ?? '')
+      const beforeCount = fired.length
+      expect(rail.handleMouse(makePromptMouse(cappedPlain.indexOf('Prune')))).toBeUndefined()
+      expect(
+        rail.handleMouse(makePromptMouse(cappedPlain.indexOf(width < 80 ? 'Exp' : 'Expand'))),
+      ).toBeUndefined()
+      expect(fired.length).toBe(beforeCount)
+    }
+
+    // Completed follow-up rail & read-only rail clicks
+    const followFired: string[] = []
+    const completedState = makeState({ status: 'completed', canReturnToLauncher: true })
+    const followRail = new BottomActionRailComponent(
+      completedState,
+      completedState.agents[0],
+      createExposureTheme({ color: 'none' }),
+      (action) => followFired.push(action),
+    )
+    const followPlain = stripTerminalSequences(followRail.render(90)[0] ?? '')
+    expect(followRail.handleMouse(makePromptMouse(followPlain.indexOf('Follow up')))?.handled).toBe(
+      true,
+    )
+    expect(followRail.handleMouse(makePromptMouse(followPlain.indexOf('Launcher')))?.handled).toBe(
+      true,
+    )
+    expect(followRail.handleMouse(makePromptMouse(followPlain.indexOf('Quit')))?.handled).toBe(true)
+    expect(followFired).toEqual(['follow-up', 'launcher', 'quit'])
+  })
+
+  it('handles mouse clicks on PruneConfirmBarComponent, ReturnToLauncherConfirmBarComponent, and SteerDockComponent', () => {
+    const theme = createExposureTheme({ color: 'truecolor' })
+
+    // PruneConfirmBarComponent
+    const pruneEvents: string[] = []
+    const pruneBar = new PruneConfirmBarComponent(theme, {
+      onConfirm: (id, desc) => pruneEvents.push(`confirm:${id}:${String(desc)}`),
+      onCancel: () => pruneEvents.push('cancel'),
+    })
+    pruneBar.openFor('a1', 2)
+    const prunePlain = stripTerminalSequences(pruneBar.render(90)[0] ?? '')
+    // Clicking non-button text on the bar itself consumes click without cancelling
+    expect(pruneBar.handleMouse(makePromptMouse(2, 0))).toEqual({ handled: true, render: false })
+    expect(pruneBar.isOpen()).toBe(true)
+    // Clicking [n/Esc] Cancel cancels
+    expect(
+      pruneBar.handleMouse(makePromptMouse(prunePlain.indexOf('[n/Esc] Cancel') + 2, 0))?.handled,
+    ).toBe(true)
+    expect(pruneBar.isOpen()).toBe(false)
+    // Clicking y Yes confirms
+    pruneBar.openFor('a1', 2)
+    const prunePlain2 = stripTerminalSequences(pruneBar.render(90)[0] ?? '')
+    expect(pruneBar.handleMouse(makePromptMouse(prunePlain2.indexOf('Yes'), 0))?.handled).toBe(true)
+    expect(pruneEvents).toEqual(['cancel', 'confirm:a1:2'])
+
+    // ReturnToLauncherConfirmBarComponent across 60/90/140 cols
+    const returnEvents: string[] = []
+    const returnBar = new ReturnToLauncherConfirmBarComponent(theme, {
+      onConfirm: () => returnEvents.push('confirm'),
+      onCancel: () => returnEvents.push('cancel'),
+    })
+    for (const width of [60, 90, 140]) {
+      returnBar.openConfirm()
+      const retPlain = stripTerminalSequences(returnBar.render(width)[0] ?? '')
+      const yesCol = retPlain.includes('Yes') ? retPlain.indexOf('Yes') : retPlain.indexOf('y ')
+      expect(returnBar.handleMouse(makePromptMouse(yesCol, 0))?.handled).toBe(true)
+      returnBar.openConfirm()
+      const cancelCol = retPlain.indexOf('[n/Esc]')
+      expect(returnBar.handleMouse(makePromptMouse(cancelCol + 1, 0))?.handled).toBe(true)
+    }
+    expect(returnEvents).toEqual(['confirm', 'cancel', 'confirm', 'cancel', 'confirm', 'cancel'])
+
+    // SteerDockComponent: target toggle, input focus, submit, and cancel
+    const steerEvents: string[] = []
+    const dock = new SteerDockComponent(theme, {
+      onSubmit: (target, message) =>
+        steerEvents.push(
+          `submit:${target.scope}:${target.scope === 'agent' ? target.agentId : ''}:${message}`,
+        ),
+      onCancel: () => steerEvents.push('cancel'),
+    })
+    dock.openFor('a1.2', 'global')
+    const topPlain = stripTerminalSequences(dock.render(90)[0] ?? '')
+    // Click #global target label toggles to a1.2
+    expect(dock.handleMouse(makePromptMouse(topPlain.indexOf('#global') + 1, 0))?.handled).toBe(
+      true,
+    )
+    expect(dock.getTarget()).toEqual({ scope: 'agent', agentId: 'a1.2' })
+    // Click [Tab] Target toggles back to #global
+    const topPlain2 = stripTerminalSequences(dock.render(90)[0] ?? '')
+    expect(
+      dock.handleMouse(makePromptMouse(topPlain2.indexOf('[Tab] Target') + 2, 0))?.handled,
+    ).toBe(true)
+    expect(dock.getTarget()).toEqual({ scope: 'global' })
+    // Click inside input row (y=1) requests focus without capture
+    const inputRes = dock.handleMouse(makePromptMouse(10, 1))
+    expect(inputRes?.handled).toBe(true)
+    expect(inputRes?.focus).toBe(true)
+    expect(inputRes?.capture).toBeUndefined()
+    // Type guidance and click [Enter] Post to submit
+    for (const ch of 'focus cache') {
+      dock.handleInput(ch)
+    }
+    const topPlain3 = stripTerminalSequences(dock.render(90)[0] ?? '')
+    expect(
+      dock.handleMouse(makePromptMouse(topPlain3.indexOf('[Enter] Post') + 2, 0))?.handled,
+    ).toBe(true)
+    // Reopen and click [Esc] Close to cancel
+    dock.openFor('a1.2', 'global')
+    const topPlain4 = stripTerminalSequences(dock.render(90)[0] ?? '')
+    expect(
+      dock.handleMouse(makePromptMouse(topPlain4.indexOf('[Esc] Close') + 2, 0))?.handled,
+    ).toBe(true)
+    expect(dock.isOpen()).toBe(false)
+    expect(steerEvents).toEqual(['submit:global::focus cache', 'cancel'])
+  })
 })
+
+function makePromptMouse(x: number, y = 0, type: 'click' | 'press' | 'drag' | 'release' = 'click') {
+  return {
+    type,
+    button: 'left' as const,
+    x,
+    y,
+    screenX: x,
+    screenY: y,
+    width: 90,
+    height: 3,
+    shift: false,
+    alt: false,
+    ctrl: false,
+  }
+}

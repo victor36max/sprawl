@@ -1,4 +1,9 @@
-import { colorToRgb, stripTerminalSequences, visibleWidth } from '@earendil-works/pi-tui'
+import {
+  colorToRgb,
+  getOsc8LinkAtColumn,
+  stripTerminalSequences,
+  visibleWidth,
+} from '@earendil-works/pi-tui'
 import { describe, expect, it } from 'vitest'
 import { ResultFooterStripComponent, ResultInspectorView } from './result-view'
 import { createExposureTheme } from './theme'
@@ -270,6 +275,100 @@ describe('ResultInspectorView & ResultFooterStripComponent', () => {
       const roPlain = stripTerminalSequences(roFooter.render(90)[0] ?? '')
       expect(roPlain).toContain('[q/Esc] Back')
       expect(roPlain).not.toContain('Launcher')
+    }
+  })
+
+  it('renders SPRAWL_REPORT.md as an OSC-8 file:// hyperlink when color is enabled, keeps plain text under NO_COLOR, and handles ResultFooterStripComponent clicks across 60/90/140', () => {
+    const state = makeCompletedState({ canReturnToLauncher: true })
+    const expectedUrl = 'file:///tmp/repo/.sprawl/runs/run-20261231-result/result/SPRAWL_REPORT.md'
+
+    // Color enabled: OSC-8 file:// hyperlink on every wrapped chunk of reportPath
+    const colorTheme = createExposureTheme({ color: 'truecolor' })
+    const colorView = new ResultInspectorView(state, colorTheme)
+    for (const width of [60, 90, 140]) {
+      const lines = colorView.render(width)
+      const pathLineIdx = lines.findIndex((line) =>
+        stripTerminalSequences(line).includes('/tmp/repo'),
+      )
+      expect(pathLineIdx).toBeGreaterThan(0)
+      const pathLine = lines[pathLineIdx] ?? ''
+      const plainPathLine = stripTerminalSequences(pathLine)
+      const pathStart = plainPathLine.indexOf('/tmp/repo')
+      expect(pathStart).toBeGreaterThan(0)
+      expect(getOsc8LinkAtColumn(pathLine, pathStart + 2)).toBe(expectedUrl)
+      // REPORT: label itself must not be wrapped in an OSC-8 link
+      const reportLabelIdx = lines.findIndex((line) =>
+        stripTerminalSequences(line).includes('REPORT:'),
+      )
+      expect(reportLabelIdx).toBeGreaterThan(0)
+      const reportLabelLine = lines[reportLabelIdx] ?? ''
+      expect(
+        getOsc8LinkAtColumn(
+          reportLabelLine,
+          stripTerminalSequences(reportLabelLine).indexOf('REPORT:'),
+        ),
+      ).toBeUndefined()
+      if (!plainPathLine.includes('SPRAWL_REPORT.md')) {
+        const nextLine = lines[pathLineIdx + 1] ?? ''
+        const nextPlain = stripTerminalSequences(nextLine)
+        const contCol = nextPlain.indexOf('.md')
+        expect(contCol).toBeGreaterThan(0)
+        expect(getOsc8LinkAtColumn(nextLine, contCol)).toBe(expectedUrl)
+      }
+    }
+
+    // NO_COLOR: zero OSC-8 sequences, plain path text preserved
+    const noColorTheme = createExposureTheme({ color: 'none' })
+    const noColorView = new ResultInspectorView(state, noColorTheme)
+    for (const width of [60, 90, 140]) {
+      const joined = noColorView.render(width).join('\n')
+      expect(joined).not.toContain('\u001b]8')
+      expect(joined).toContain('REPORT:')
+    }
+
+    // ResultFooterStripComponent mouse clicks across 60/90/140 cols
+    for (const width of [60, 90, 140]) {
+      const actions: string[] = []
+      const footer = new ResultFooterStripComponent(
+        state,
+        colorTheme,
+        width < 80 ? 'narrow' : 'wide',
+        (action) => actions.push(action),
+      )
+      const plain = stripTerminalSequences(footer.render(width)[0] ?? '')
+      const clickAt = (col: number, type: 'click' | 'press' = 'click') =>
+        footer.handleMouse({
+          type,
+          button: 'left',
+          x: col,
+          y: 0,
+          screenX: col,
+          screenY: 20,
+          width,
+          height: 1,
+          shift: false,
+          alt: false,
+          ctrl: false,
+        })
+
+      const followCol = plain.toLowerCase().indexOf('follow')
+      expect(clickAt(followCol, 'press')).toBeUndefined()
+      const followRes = clickAt(followCol)
+      expect(followRes?.handled).toBe(true)
+      expect(followRes?.capture).toBeUndefined()
+
+      expect(clickAt(plain.indexOf('Launcher'))?.handled).toBe(true)
+      const navToken = width < 80 ? '[0-4]' : '[1-4]'
+      if (plain.includes(navToken)) {
+        expect(clickAt(plain.indexOf(navToken) + 1)?.handled).toBe(true)
+      }
+      expect(clickAt(plain.indexOf('[q] Exit') + 1)?.handled).toBe(true)
+
+      if (plain.includes(navToken)) {
+        expect(actions).toEqual(['follow-up', 'launcher', 'browse', 'quit'])
+      } else {
+        expect(actions).toEqual(['follow-up', 'launcher', 'quit'])
+      }
     }
   })
 })

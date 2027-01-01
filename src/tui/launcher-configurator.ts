@@ -37,6 +37,15 @@ import {
   type DiscoverModelsFn,
 } from './harness-pool-submenu'
 import {
+  findHitAt,
+  findPlainTextSpan,
+  type HitSpan,
+  isLeftClick,
+  mouseHandled,
+  paintLineWithHits,
+  sanitizeMouseResult,
+} from './mouse-hit'
+import {
   createExposureEditorTheme,
   createExposureSettingsTheme,
   createManagedInlineValueSubmenu,
@@ -78,11 +87,7 @@ function isThemeMode(value: string): value is ThemeMode {
 }
 
 function stripMouseFocus(result: TuiMouseEventResult | undefined): TuiMouseEventResult | undefined {
-  if (!result) {
-    return undefined
-  }
-  const { focus, ...rest } = result
-  return focus ? { ...rest, handled: true } : rest
+  return sanitizeMouseResult(result)
 }
 
 export class RunConfiguratorPane implements Component, Focusable {
@@ -107,6 +112,8 @@ export class RunConfiguratorPane implements Component, Focusable {
   private lastStackedSettingsStartRow = 0
   private lastWideLeftWidth = 0
   private lastRenderedWidth = 0
+  private launchButtonHits: readonly HitSpan<'launch'>[] = []
+  private settingsHeaderHits: readonly HitSpan<'back' | 'switch-pane'>[] = []
 
   private cachedWidth: number | undefined
   private cachedMinRows: number | undefined
@@ -710,6 +717,10 @@ export class RunConfiguratorPane implements Component, Focusable {
     if (event.type === 'press' && event.button === 'left') {
       this.setFocusZone('prompt')
     }
+    if (isLeftClick(event) && findHitAt(this.launchButtonHits, localX, localY) === 'launch') {
+      this.attemptLaunch()
+      return mouseHandled()
+    }
     if (localY >= 1) {
       const res = this.promptEditor.handleMouse?.({
         ...event,
@@ -735,6 +746,18 @@ export class RunConfiguratorPane implements Component, Focusable {
   ): TuiMouseEventResult | undefined {
     if (event.type === 'press' && event.button === 'left') {
       this.setFocusZone('settings')
+    }
+    if (isLeftClick(event)) {
+      const headerHit = findHitAt(this.settingsHeaderHits, localX, localY)
+      if (headerHit === 'back' && this.activeSubmenu !== undefined) {
+        this.settingsList.handleInput('\u001b')
+        this.invalidate()
+        return mouseHandled()
+      }
+      if (headerHit === 'switch-pane' && this.activeSubmenu === undefined) {
+        this.setFocusZone('prompt')
+        return mouseHandled()
+      }
     }
     if (localY >= 2) {
       const res = this.settingsList.handleMouse?.({
@@ -869,7 +892,15 @@ export class RunConfiguratorPane implements Component, Focusable {
     const launchAction = canLaunch
       ? `${theme.filtrationPill(launchKeyLabel)} ${theme.style('Launch Run', 'Z10', undefined, { bold: true })}`
       : `${theme.hotkey('^R', false)} ${theme.style('Launch Run', 'Z7')}`
-    lines.push(theme.paintLine(` ${launchAction}`, safeWidth, bg))
+    const renderedLaunch = paintLineWithHits<'launch'>({
+      theme,
+      segments: [{ text: ' ' }, { text: launchAction, hitId: 'launch', enabled: canLaunch }],
+      width: safeWidth,
+      bgToken: bg,
+      row: lines.length,
+    })
+    this.launchButtonHits = renderedLaunch.hits
+    lines.push(renderedLaunch.line)
 
     return lines
   }
@@ -889,7 +920,18 @@ export class RunConfiguratorPane implements Component, Focusable {
       safeWidth >= 42
         ? theme.style(this.activeSubmenu !== undefined ? '[Esc] Back ' : '[Tab] Switch pane ', 'Z8')
         : ''
-    lines.push(theme.alignLeftRight(headerLeft, headerRight, safeWidth, bg))
+    const headerLine = theme.alignLeftRight(headerLeft, headerRight, safeWidth, bg)
+    lines.push(headerLine)
+    const headerHit =
+      this.activeSubmenu !== undefined
+        ? findPlainTextSpan<'back' | 'switch-pane'>(headerLine, '[Esc] Back', 'back', 0)
+        : findPlainTextSpan<'back' | 'switch-pane'>(
+            headerLine,
+            '[Tab] Switch pane',
+            'switch-pane',
+            0,
+          )
+    this.settingsHeaderHits = headerHit ? [headerHit] : []
     lines.push(theme.paintLine(theme.style('─'.repeat(safeWidth), 'Z5'), safeWidth, bg))
 
     // Fit long dynamic values with a clean ellipsis so SettingsList never hard-chops mid-token.

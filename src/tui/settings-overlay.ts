@@ -4,6 +4,8 @@ import {
   type Focusable,
   type SettingItem,
   SettingsList,
+  type TuiMouseEvent,
+  type TuiMouseEventResult,
   visibleWidth,
   wrapTextWithAnsi,
 } from '@earendil-works/pi-tui'
@@ -19,6 +21,15 @@ import {
   parseOptionalDurationInput,
   parsePositiveIntInput,
 } from './launcher-types'
+import {
+  findHitAt,
+  findPlainTextSpan,
+  type HitSpan,
+  isLeftClick,
+  isWheelEvent,
+  mouseHandled,
+  sanitizeMouseResult,
+} from './mouse-hit'
 import {
   createExposureSettingsTheme,
   createManagedInlineValueSubmenu,
@@ -69,6 +80,8 @@ function isThemeMode(value: string): value is ThemeMode {
   return value === 'auto' || value === 'dark' || value === 'light'
 }
 
+type SettingsOverlayFooterHit = 'save-defaults' | 'apply' | 'edit' | 'back' | 'close'
+
 export class SettingsOverlayComponent implements Component, Focusable {
   readonly capturesViewportInput = true
   private readonly theme: ExposureTheme
@@ -87,6 +100,12 @@ export class SettingsOverlayComponent implements Component, Focusable {
   private statusNotice: string | undefined
   private statusNoticeIsError = false
   private isFocused = false
+
+  private listOriginX = 0
+  private listOriginY = 0
+  private listRowCount = 0
+  private listInnerWidth = 0
+  private footerHits: readonly HitSpan<SettingsOverlayFooterHit>[] = []
 
   private cachedWidth: number | undefined
   private cachedMaxHeight: number | undefined
@@ -405,6 +424,63 @@ export class SettingsOverlayComponent implements Component, Focusable {
     this.invalidate()
   }
 
+  handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+    if (isWheelEvent(event)) {
+      const localEvent: TuiMouseEvent = {
+        ...event,
+        x: Math.max(0, event.x - this.listOriginX),
+        y: Math.max(0, event.y - this.listOriginY),
+        width: Math.max(1, this.listInnerWidth || event.width),
+        height: Math.max(1, this.listRowCount),
+      }
+      const res = this.settingsList.handleMouse(localEvent)
+      if (res) {
+        this.invalidate()
+        return sanitizeMouseResult(res)
+      }
+      return undefined
+    }
+
+    if (!isLeftClick(event)) {
+      return undefined
+    }
+
+    if (event.y >= this.listOriginY && event.y < this.listOriginY + this.listRowCount) {
+      const localX = event.x - this.listOriginX
+      if (localX >= 0 && localX < this.listInnerWidth) {
+        const res = this.settingsList.handleMouse({
+          ...event,
+          x: localX,
+          y: event.y - this.listOriginY,
+          width: Math.max(1, this.listInnerWidth),
+          height: Math.max(1, this.listRowCount),
+        })
+        if (res) {
+          this.invalidate()
+          return sanitizeMouseResult(res)
+        }
+      }
+    }
+
+    const footerHit = findHitAt(this.footerHits, event.x, event.y)
+    if (footerHit !== undefined) {
+      if (footerHit === 'save-defaults') {
+        this.triggerSaveDefaults()
+      } else if (footerHit === 'apply' || footerHit === 'edit') {
+        this.settingsList.handleInput('\r')
+        this.invalidate()
+      } else if (footerHit === 'back') {
+        this.settingsList.handleInput('\u001b')
+        this.invalidate()
+      } else {
+        this.callbacks.onClose()
+      }
+      return mouseHandled()
+    }
+
+    return undefined
+  }
+
   invalidate(): void {
     this.cachedWidth = undefined
     this.cachedMaxHeight = undefined
@@ -505,19 +581,24 @@ export class SettingsOverlayComponent implements Component, Focusable {
         : undefined
 
     let bodyLines: string[]
+    let summaryRowCount: number
     if (
       availableForContent !== undefined &&
       fullSummaryLines.length + listLines.length > availableForContent
     ) {
       if (this.activeSubmenu !== undefined) {
         // Prioritize the active submenu input, error, and hint over passive summary lines
+        summaryRowCount = 0
         bodyLines = listLines.slice(0, availableForContent)
       } else if (compactSummaryLines.length + listLines.length <= availableForContent) {
+        summaryRowCount = compactSummaryLines.length
         bodyLines = [...compactSummaryLines, ...listLines]
       } else {
+        summaryRowCount = compactSummaryLines.length
         bodyLines = [...compactSummaryLines, ...listLines].slice(0, availableForContent)
       }
     } else {
+      summaryRowCount = fullSummaryLines.length
       bodyLines = [...fullSummaryLines, ...listLines]
     }
 
@@ -534,19 +615,94 @@ export class SettingsOverlayComponent implements Component, Focusable {
         ]
       : [headerRow, ...bodyLines, ...noticeLines, footerRow]
 
-    const lines =
-      maxHeight !== undefined && allLines.length > maxHeight
-        ? padded && maxHeight >= 4
-          ? [
-              hairlineRule,
-              headerRow,
-              ...bodyLines.slice(0, Math.max(0, maxHeight - 4 - noticeLines.length)),
-              ...noticeLines.slice(0, Math.max(0, maxHeight - 4)),
-              footerRow,
-              hairlineRule,
-            ]
-          : allLines.slice(0, maxHeight)
-        : allLines
+    let bodyStartRow = padded ? 3 : 1
+    let visibleBodyCount = bodyLines.length
+    let footerRowIndex = padded ? allLines.length - 2 : allLines.length - 1
+    let lines: string[]
+    if (maxHeight !== undefined && allLines.length > maxHeight) {
+      if (padded && maxHeight >= 4) {
+        bodyStartRow = 2
+        const slicedBody = bodyLines.slice(0, Math.max(0, maxHeight - 4 - noticeLines.length))
+        visibleBodyCount = slicedBody.length
+        const slicedNotice = noticeLines.slice(0, Math.max(0, maxHeight - 4))
+        lines = [hairlineRule, headerRow, ...slicedBody, ...slicedNotice, footerRow, hairlineRule]
+        footerRowIndex = lines.length - 2
+      } else {
+        lines = allLines.slice(0, maxHeight)
+        visibleBodyCount = Math.max(0, Math.min(bodyLines.length, maxHeight - bodyStartRow))
+        footerRowIndex = allLines.length <= maxHeight ? footerRowIndex : -1
+      }
+    } else {
+      lines = allLines
+    }
+
+    this.listOriginX = padded ? 2 : 0
+    this.listOriginY = bodyStartRow + summaryRowCount
+    this.listRowCount = Math.max(0, visibleBodyCount - summaryRowCount)
+    this.listInnerWidth = innerWidth
+
+    const footerHits: HitSpan<SettingsOverlayFooterHit>[] = []
+    if (footerRowIndex >= 0 && footerRowIndex < lines.length) {
+      const renderedFooter = lines[footerRowIndex] ?? ''
+      if (canSaveDefaults) {
+        const saveSpan =
+          findPlainTextSpan<SettingsOverlayFooterHit>(
+            renderedFooter,
+            '[s] Save Defaults',
+            'save-defaults',
+            footerRowIndex,
+          ) ??
+          findPlainTextSpan<SettingsOverlayFooterHit>(
+            renderedFooter,
+            's Save Defaults',
+            'save-defaults',
+            footerRowIndex,
+          )
+        if (saveSpan) {
+          footerHits.push(saveSpan)
+        }
+      }
+      if (submenuActive) {
+        const applySpan = findPlainTextSpan<SettingsOverlayFooterHit>(
+          renderedFooter,
+          '[Enter] Apply',
+          'apply',
+          footerRowIndex,
+        )
+        if (applySpan) {
+          footerHits.push(applySpan)
+        }
+        const backSpan = findPlainTextSpan<SettingsOverlayFooterHit>(
+          renderedFooter,
+          '[Esc] Back',
+          'back',
+          footerRowIndex,
+        )
+        if (backSpan) {
+          footerHits.push(backSpan)
+        }
+      } else {
+        const editSpan = findPlainTextSpan<SettingsOverlayFooterHit>(
+          renderedFooter,
+          '[Enter] Edit',
+          'edit',
+          footerRowIndex,
+        )
+        if (editSpan) {
+          footerHits.push(editSpan)
+        }
+        const closeSpan = findPlainTextSpan<SettingsOverlayFooterHit>(
+          renderedFooter,
+          '[Esc] Close',
+          'close',
+          footerRowIndex,
+        )
+        if (closeSpan) {
+          footerHits.push(closeSpan)
+        }
+      }
+    }
+    this.footerHits = footerHits
 
     for (let i = 0; i < lines.length; i += 1) {
       const line = lines[i]

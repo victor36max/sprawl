@@ -7,6 +7,7 @@ import {
 import {
   buildStreamBlocks,
   StreamActivityFooterComponent,
+  StreamHeaderStripComponent,
   StreamInspectorView,
 } from './stream-view'
 import { createExposureTheme } from './theme'
@@ -901,5 +902,130 @@ describe('tui/stream-view', () => {
       )
       expect(footer.isVisible()).toBe(false)
     }
+  })
+
+  it('handles left-click on StreamHeaderStripComponent toggle pill and StreamInspectorView [v] expand / [v] collapse tool card rows', () => {
+    const theme = createExposureTheme({ color: 'truecolor' })
+    const longOutput = Array.from({ length: 14 }, (_, i) => `tool-out-line-${String(i + 1)}`).join(
+      '\n',
+    )
+    const state = makeState([
+      {
+        id: 'tc-1',
+        agentId: 'a1',
+        timestamp: '10:00:01',
+        kind: 'tool',
+        eventKind: 'tool_call',
+        toolCallId: 'call-1',
+        toolName: 'bash',
+        text: 'bash run',
+      },
+      {
+        id: 'tr-1',
+        agentId: 'a1',
+        timestamp: '10:00:02',
+        kind: 'tool',
+        eventKind: 'tool_result',
+        toolCallId: 'call-1',
+        toolName: 'bash',
+        toolOutput: longOutput,
+        text: longOutput,
+      },
+    ])
+
+    let headerToggles = 0
+    const header = new StreamHeaderStripComponent(state, state.agents[0], theme, () => {
+      headerToggles += 1
+    })
+    for (const width of [48, 60, 90, 140]) {
+      const headerPlain = stripTerminalSequences(header.render(width)[0] ?? '')
+      const label = width >= 54 ? 'Compact' : 'Cmp'
+      const col = headerPlain.indexOf(label)
+      expect(col).toBeGreaterThan(0)
+      expect(header.isToggleAtColumn(col)).toBe(true)
+      expect(header.isToggleAtColumn(2)).toBe(false)
+      // press/drag ignored
+      expect(
+        header.handleMouse({
+          type: 'press',
+          button: 'left',
+          x: col,
+          y: 0,
+          screenX: col,
+          screenY: 2,
+          width,
+          height: 1,
+          shift: false,
+          alt: false,
+          ctrl: false,
+        }),
+      ).toBeUndefined()
+      const res = header.handleMouse({
+        type: 'click',
+        button: 'left',
+        x: col,
+        y: 0,
+        screenX: col,
+        screenY: 2,
+        width,
+        height: 1,
+        shift: false,
+        alt: false,
+        ctrl: false,
+      })
+      expect(res?.handled).toBe(true)
+      expect(res?.capture).toBeUndefined()
+    }
+    expect(headerToggles).toBe(4)
+
+    // Clicking [v] expand on truncated tool card toggles to verbose, and clicking [v] collapse collapses back
+    const view = new StreamInspectorView(state, state.agents[0], theme, { includeHeader: false })
+    const compactLines = view.render(90)
+    const expandRow = compactLines.findIndex((line) =>
+      stripTerminalSequences(line).includes('[v] expand'),
+    )
+    expect(expandRow).toBeGreaterThan(0)
+    const expandCol = stripTerminalSequences(compactLines[expandRow] ?? '').indexOf('[v] expand')
+    const expandRes = view.handleMouse({
+      type: 'click',
+      button: 'left',
+      x: expandCol + 2,
+      y: expandRow,
+      screenX: expandCol + 2,
+      screenY: expandRow,
+      width: 90,
+      height: 20,
+      shift: false,
+      alt: false,
+      ctrl: false,
+    })
+    expect(expandRes?.handled).toBe(true)
+    expect(expandRes?.capture).toBeUndefined()
+    expect(view.isVerbose()).toBe(true)
+
+    const verboseLines = view.render(90)
+    const collapseRow = verboseLines.findIndex((line) =>
+      stripTerminalSequences(line).includes('[v] collapse'),
+    )
+    expect(collapseRow).toBeGreaterThan(0)
+    const collapseCol = stripTerminalSequences(verboseLines[collapseRow] ?? '').indexOf(
+      '[v] collapse',
+    )
+    expect(
+      view.handleMouse({
+        type: 'click',
+        button: 'left',
+        x: collapseCol + 2,
+        y: collapseRow,
+        screenX: collapseCol + 2,
+        screenY: collapseRow,
+        width: 90,
+        height: 20,
+        shift: false,
+        alt: false,
+        ctrl: false,
+      })?.handled,
+    ).toBe(true)
+    expect(view.isVerbose()).toBe(false)
   })
 })
