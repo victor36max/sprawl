@@ -457,4 +457,104 @@ describe('TopZoneStripComponent & UrgencyBandComponent', () => {
       }
     }
   })
+
+  it('handles left-click hit-maps on UrgencyBandComponent for agent ID, [s] Steer, and [x] Expand across 60/90/140 cols and respects disabled/passive states', () => {
+    for (const color of ['truecolor', 'none'] as const) {
+      const theme = createExposureTheme({ color })
+      for (const width of [60, 90, 140]) {
+        const events: Array<{ action: string; agentId: string }> = []
+        const band = new UrgencyBandComponent(
+          makeState({
+            urgency: {
+              kind: 'critical_stall',
+              agentId: 'a1.2',
+              summary: 'Stalled 12m with no findings',
+            },
+          }),
+          theme,
+          (action, agentId) => events.push({ action, agentId }),
+        )
+        const plain = stripTerminalSequences(band.render(width)[0] ?? '')
+
+        // Ignore press/drag
+        expect(band.handleMouse(makeUrgencyMouse(plain.indexOf('a1.2'), 'press'))).toBeUndefined()
+        expect(band.handleMouse(makeUrgencyMouse(plain.indexOf('a1.2'), 'drag'))).toBeUndefined()
+
+        // Click agent ID
+        const agentRes = band.handleMouse(makeUrgencyMouse(plain.indexOf('a1.2') + 1))
+        expect(agentRes?.handled).toBe(true)
+        expect(agentRes?.capture).toBeUndefined()
+
+        // Click [s] Steer (or [s in narrow [s/x])
+        const steerCol = width < 80 ? plain.indexOf('[s/x]') + 1 : plain.indexOf('[s] Steer') + 2
+        expect(band.handleMouse(makeUrgencyMouse(steerCol))?.handled).toBe(true)
+
+        // Click [x] Expand (or /x] in narrow [s/x])
+        const expandCol = width < 80 ? plain.indexOf('[s/x]') + 3 : plain.indexOf('[x] Expand') + 2
+        expect(band.handleMouse(makeUrgencyMouse(expandCol))?.handled).toBe(true)
+
+        expect(events).toEqual([
+          { action: 'select-agent', agentId: 'a1.2' },
+          { action: 'steer', agentId: 'a1.2' },
+          { action: 'expand', agentId: 'a1.2' },
+        ])
+      }
+    }
+
+    // Passive read-only band disables steer/expand clicks while keeping agent ID clickable
+    const roEvents: string[] = []
+    const roBand = new UrgencyBandComponent(
+      makeState({
+        readOnly: true,
+        urgency: { kind: 'critical_stall', agentId: 'a1.2', summary: 'Historical stall' },
+      }),
+      createExposureTheme({ color: 'truecolor' }),
+      (action, agentId) => roEvents.push(`${action}:${agentId}`),
+    )
+    const roPlain = stripTerminalSequences(roBand.render(90)[0] ?? '')
+    expect(roBand.handleMouse(makeUrgencyMouse(roPlain.indexOf('READ-ONLY')))).toBeUndefined()
+    expect(roBand.handleMouse(makeUrgencyMouse(roPlain.indexOf('a1.2')))?.handled).toBe(true)
+    expect(roEvents).toEqual(['select-agent:a1.2'])
+
+    // Custom urgency.actionsHint using compact [s/x] maps [s -> steer and /x] -> expand
+    const customEvents: Array<{ action: string; agentId: string }> = []
+    const customBand = new UrgencyBandComponent(
+      makeState({
+        urgency: {
+          kind: 'critical_stall',
+          agentId: 'a1.2',
+          summary: 'Stalled 12m',
+          actionsHint: 'Act [s/x]',
+        },
+      }),
+      createExposureTheme({ color: 'truecolor' }),
+      (action, agentId) => customEvents.push({ action, agentId }),
+    )
+    const customPlain = stripTerminalSequences(customBand.render(90)[0] ?? '')
+    const pairCol = customPlain.indexOf('[s/x]')
+    expect(pairCol).toBeGreaterThan(0)
+    expect(customBand.handleMouse(makeUrgencyMouse(customPlain.indexOf('Act')))).toBeUndefined()
+    expect(customBand.handleMouse(makeUrgencyMouse(pairCol + 1))?.handled).toBe(true)
+    expect(customBand.handleMouse(makeUrgencyMouse(pairCol + 3))?.handled).toBe(true)
+    expect(customEvents).toEqual([
+      { action: 'steer', agentId: 'a1.2' },
+      { action: 'expand', agentId: 'a1.2' },
+    ])
+  })
 })
+
+function makeUrgencyMouse(x: number, type: 'click' | 'press' | 'drag' = 'click') {
+  return {
+    type,
+    button: 'left' as const,
+    x,
+    y: 0,
+    screenX: x,
+    screenY: 1,
+    width: 140,
+    height: 1,
+    shift: false,
+    alt: false,
+    ctrl: false,
+  }
+}

@@ -8,6 +8,8 @@ import {
   type SelectItem,
   SelectList,
   truncateToWidth,
+  type TuiMouseEvent,
+  type TuiMouseEventResult,
   visibleWidth,
 } from '@earendil-works/pi-tui'
 import {
@@ -26,9 +28,15 @@ import {
   type HarnessProfile,
 } from '@/config/index'
 import {
-  formatDiscoveredModelDescription,
+  buildAddProfileHits,
+  buildEditProfileHits,
+  buildModelPickerHits,
+  buildModelPickerItems,
+  buildProfileListHits,
+  buildSingleInputHits,
   formatPoolInlineSummary,
   formatProfileInlineSummary,
+  type HarnessPoolHit,
   renderAddProfileView,
   renderEditProfileView,
   renderModelPickerView,
@@ -36,6 +44,15 @@ import {
   renderSingleInputView,
   type AddProfileField,
 } from './harness-pool-view'
+import {
+  findHitAt,
+  type HitSpan,
+  isLeftClick,
+  isWheelEvent,
+  mouseHandled,
+  positionInputCursorOnClick,
+  sanitizeMouseResult,
+} from './mouse-hit'
 import { createExposureSelectTheme } from './settings-submenus'
 import type { ExposureTheme, ZoneToken } from './theme'
 
@@ -123,6 +140,8 @@ export class HarnessPoolSubmenu implements Component, Focusable {
   private addError: string | undefined
 
   private isFocused = false
+  private hitSpans: readonly HitSpan<HarnessPoolHit>[] = []
+  private modelListRowCount = 0
   private cachedWidth: number | undefined
   private cachedLines: readonly string[] | undefined
 
@@ -307,64 +326,14 @@ export class HarnessPoolSubmenu implements Component, Focusable {
 
   private rebuildModelSelectList(profile: HarnessProfile, rawFilter: string): void {
     const filter = rawFilter.trim().toLowerCase()
-    const key = this.discoveryKey(profile)
-    const discovered = this.discoveredByKey.get(key) ?? []
-
-    const items: SelectItem[] = []
-    if (filter.length === 0 || 'cli default'.includes(filter) || 'default'.includes(filter)) {
-      items.push({
-        value: MODEL_PICKER_DEFAULT_VALUE,
-        label: '(CLI default)',
-        description: 'Use harness CLI default model',
-      })
-    }
-
-    const customDesc =
-      filter.length > 0 ? `Enter "${rawFilter.trim()}" or custom ID` : 'Type any model ID manually'
-    if (filter.length === 0) {
-      items.push({
-        value: MODEL_PICKER_CUSTOM_VALUE,
-        label: '(custom model…)',
-        description: customDesc,
-      })
-    }
-
-    const hasCurrentInDiscovered =
-      profile.model !== undefined && discovered.some((model) => model.id === profile.model)
-    if (
-      profile.model !== undefined &&
-      !hasCurrentInDiscovered &&
-      (filter.length === 0 || profile.model.toLowerCase().includes(filter))
-    ) {
-      items.push({
-        value: profile.model,
-        label: profile.model,
-        description: 'current',
-      })
-    }
-
-    for (const model of discovered) {
-      if (filter.length > 0) {
-        const haystack = `${model.id} ${model.label} ${model.provider ?? ''}`.toLowerCase()
-        if (!haystack.includes(filter)) {
-          continue
-        }
-      }
-      const desc = formatDiscoveredModelDescription(model)
-      items.push({
-        value: model.id,
-        label: model.id,
-        ...(desc !== undefined ? { description: desc } : {}),
-      })
-    }
-
-    if (filter.length > 0) {
-      items.push({
-        value: MODEL_PICKER_CUSTOM_VALUE,
-        label: '(custom model…)',
-        description: customDesc,
-      })
-    }
+    const discovered = this.discoveredByKey.get(this.discoveryKey(profile)) ?? []
+    const items = buildModelPickerItems({
+      profile,
+      discovered,
+      rawFilter,
+      defaultValue: MODEL_PICKER_DEFAULT_VALUE,
+      customValue: MODEL_PICKER_CUSTOM_VALUE,
+    })
 
     const selectTheme = createExposureSelectTheme(this.theme, () => this.isFocused)
     const list = new SelectList(items, 7, selectTheme, {
@@ -866,6 +835,223 @@ export class HarnessPoolSubmenu implements Component, Focusable {
     }
   }
 
+  handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+    if (isWheelEvent(event)) {
+      if (this.mode === 'model-picker' && this.modelSelectList) {
+        const res = this.modelSelectList.handleMouse({
+          ...event,
+          y: Math.max(0, event.y - 3),
+        })
+        if (res) {
+          this.invalidate()
+          return sanitizeMouseResult(res)
+        }
+      }
+      if (this.mode === 'list' && this.orderedNames.length > 0) {
+        const delta = (event.wheelDelta ?? 0) < 0 ? -1 : 1
+        const next = Math.max(0, Math.min(this.orderedNames.length - 1, this.selectedIndex + delta))
+        if (next !== this.selectedIndex) {
+          this.selectedIndex = next
+          this.invalidate()
+          return mouseHandled(true)
+        }
+        return mouseHandled(false)
+      }
+      return undefined
+    }
+
+    if (!isLeftClick(event)) {
+      return undefined
+    }
+
+    if (
+      this.mode === 'model-picker' &&
+      this.modelSelectList &&
+      event.y >= 3 &&
+      event.y < 3 + this.modelListRowCount
+    ) {
+      const res = this.modelSelectList.handleMouse({ ...event, y: event.y - 3 })
+      if (res) {
+        this.invalidate()
+        return sanitizeMouseResult(res)
+      }
+    }
+
+    const hit = findHitAt(this.hitSpans, event.x, event.y)
+    if (!hit) {
+      return undefined
+    }
+    return this.applyMouseHit(hit, event)
+  }
+
+  private applyMouseHit(hit: HarnessPoolHit, event: TuiMouseEvent): TuiMouseEventResult {
+    switch (hit.kind) {
+      case 'profile-toggle':
+        this.selectedIndex = hit.index
+        this.toggleSelected()
+        break
+      case 'profile-row': {
+        const alreadySelected = this.selectedIndex === hit.index
+        this.selectedIndex = hit.index
+        if (alreadySelected) {
+          this.toggleSelected()
+        } else {
+          this.invalidate()
+        }
+        break
+      }
+      case 'list-action':
+        if (hit.action === 'toggle') {
+          this.toggleSelected()
+        } else if (hit.action === 'edit') {
+          const name = this.orderedNames[this.selectedIndex]
+          if (name) {
+            this.openProfileEditor(name)
+          }
+        } else if (hit.action === 'add') {
+          this.openAddProfile()
+        } else if (hit.action === 'clone') {
+          this.duplicateSelectedProfile()
+        } else if (hit.action === 'delete') {
+          this.deleteSelectedProfile()
+        } else {
+          this.dispose()
+          this.onDone({ profiles: { ...this.profiles }, activePool: [...this.activePool] })
+        }
+        break
+      case 'edit-field': {
+        const profile = this.getEditingProfile()
+        const targetIdx = hit.field === 'model' ? 0 : 1
+        const wasActive = this.editFieldIndex === targetIdx
+        this.editFieldIndex = targetIdx
+        if (wasActive && profile) {
+          if (hit.field === 'model') {
+            this.openModelPicker(profile)
+          } else {
+            this.cycleEditingThinking(1)
+          }
+        } else {
+          this.invalidate()
+        }
+        break
+      }
+      case 'edit-action': {
+        const profile = this.getEditingProfile()
+        if (hit.action === 'pick-model' && profile) {
+          this.editFieldIndex = 0
+          this.openModelPicker(profile)
+        } else if (hit.action === 'cycle-thinking') {
+          this.editFieldIndex = 1
+          this.cycleEditingThinking(1)
+        } else if (hit.action === 'custom-thinking' && profile && profile.harness === 'shell') {
+          this.editFieldIndex = 1
+          this.customThinkingInput.setValue(getProfileThinkingLevel(profile) ?? '')
+          this.mode = 'custom-thinking'
+          this.syncInputFocus()
+          this.invalidate()
+        } else if (hit.action === 'toggle-field') {
+          this.editFieldIndex = (this.editFieldIndex + 1) % PROFILE_CONFIG_FIELDS.length
+          this.invalidate()
+        } else if (hit.action === 'back') {
+          this.handleEditInput('\u001b')
+        }
+        break
+      }
+      case 'thinking-chip': {
+        const profile = this.getEditingProfile()
+        if (profile) {
+          this.editFieldIndex = 1
+          this.profiles[profile.name] = applyProfileThinkingLevel(profile, hit.level)
+          this.invalidate()
+        }
+        break
+      }
+      case 'model-filter':
+        positionInputCursorOnClick(this.modelFilterInput, event, 9)
+        this.invalidate()
+        break
+      case 'model-action':
+        if (hit.action === 'choose') {
+          const selected = this.modelSelectList?.getSelectedItem()
+          if (selected) {
+            this.applySelectedModelItem(selected)
+          }
+        } else {
+          this.mode = 'edit'
+          this.syncInputFocus()
+          this.invalidate()
+        }
+        break
+      case 'single-input':
+        positionInputCursorOnClick(
+          this.mode === 'custom-model' ? this.customModelInput : this.customThinkingInput,
+          event,
+          2,
+        )
+        this.invalidate()
+        break
+      case 'single-action':
+        if (hit.action === 'apply') {
+          if (this.mode === 'custom-model') {
+            this.commitCustomModel()
+          } else {
+            this.commitCustomThinking()
+          }
+        } else {
+          this.mode = this.mode === 'custom-model' ? 'model-picker' : 'edit'
+          this.syncInputFocus()
+          this.invalidate()
+        }
+        break
+      case 'add-field': {
+        const idx = this.getAddFields().indexOf(hit.field)
+        if (idx >= 0) {
+          this.addFieldIndex = idx
+          this.syncInputFocus()
+          if (hit.field === 'name') {
+            positionInputCursorOnClick(this.addNameInput, event, 12)
+          } else if (hit.field === 'command') {
+            positionInputCursorOnClick(this.addCommandInput, event, 12)
+          }
+          this.invalidate()
+        }
+        break
+      }
+      case 'add-harness-chip': {
+        const hIdx = HARNESS_KINDS.indexOf(hit.harness)
+        if (hIdx >= 0) {
+          this.addFieldIndex = 1
+          this.addHarnessIndex = hIdx
+          this.addError = undefined
+          this.syncInputFocus()
+          this.invalidate()
+        }
+        break
+      }
+      case 'add-action':
+        if (hit.action === 'next-field') {
+          this.addFieldIndex = (this.addFieldIndex + 1) % this.getAddFields().length
+          this.syncInputFocus()
+          this.invalidate()
+        } else if (hit.action === 'cycle-harness') {
+          this.addFieldIndex = 1
+          this.addHarnessIndex = (this.addHarnessIndex + 1) % HARNESS_KINDS.length
+          this.addError = undefined
+          this.syncInputFocus()
+          this.invalidate()
+        } else if (hit.action === 'create') {
+          this.commitAddProfile()
+        } else {
+          this.addError = undefined
+          this.mode = 'list'
+          this.syncInputFocus()
+          this.invalidate()
+        }
+        break
+    }
+    return mouseHandled()
+  }
+
   invalidate(): void {
     this.cachedWidth = undefined
     this.cachedLines = undefined
@@ -884,7 +1070,9 @@ export class HarnessPoolSubmenu implements Component, Focusable {
     }
 
     const profile = this.getEditingProfile()
+    this.modelListRowCount = 0
     let lines: string[]
+    let hits: HitSpan<HarnessPoolHit>[] = []
     switch (this.mode) {
       case 'edit':
         lines = profile
@@ -898,6 +1086,9 @@ export class HarnessPoolSubmenu implements Component, Focusable {
               isLoadingModels: this.loadingKeys.has(this.discoveryKey(profile)),
             })
           : [this.theme.paintLine('', safeWidth, this.bgToken)]
+        if (profile) {
+          hits = buildEditProfileHits(lines, profile.harness, safeWidth, this.editFieldIndex)
+        }
         break
       case 'model-picker':
         lines = profile
@@ -913,6 +1104,10 @@ export class HarnessPoolSubmenu implements Component, Focusable {
               selectList: this.modelSelectList,
             })
           : [this.theme.paintLine('', safeWidth, this.bgToken)]
+        if (profile) {
+          this.modelListRowCount = Math.max(0, lines.length - 5)
+          hits = buildModelPickerHits(lines, safeWidth)
+        }
         break
       case 'custom-model':
         lines = renderSingleInputView({
@@ -924,6 +1119,7 @@ export class HarnessPoolSubmenu implements Component, Focusable {
           subtitle: 'Enter any model ID (leave empty for CLI default).',
           input: this.customModelInput,
         })
+        hits = buildSingleInputHits(lines, safeWidth)
         break
       case 'custom-thinking':
         lines = renderSingleInputView({
@@ -935,6 +1131,7 @@ export class HarnessPoolSubmenu implements Component, Focusable {
           subtitle: 'Enter a custom SPRAWL_EFFORT value (leave empty for default).',
           input: this.customThinkingInput,
         })
+        hits = buildSingleInputHits(lines, safeWidth)
         break
       case 'add':
         lines = renderAddProfileView({
@@ -948,6 +1145,7 @@ export class HarnessPoolSubmenu implements Component, Focusable {
           commandInput: this.addCommandInput,
           errorMessage: this.addError,
         })
+        hits = buildAddProfileHits(lines, this.getAddHarness(), safeWidth)
         break
       case 'list':
       default:
@@ -964,6 +1162,7 @@ export class HarnessPoolSubmenu implements Component, Focusable {
           notice: this.notice,
           noticeIsError: this.noticeIsError,
         })
+        hits = buildProfileListHits(lines, this.orderedNames.length, safeWidth)
         break
     }
 
@@ -974,6 +1173,7 @@ export class HarnessPoolSubmenu implements Component, Focusable {
       }
     }
 
+    this.hitSpans = hits
     this.cachedWidth = safeWidth
     this.cachedLines = lines
     return lines

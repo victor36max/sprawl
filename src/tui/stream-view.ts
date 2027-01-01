@@ -1,7 +1,10 @@
 import {
   type Component,
   Markdown,
+  stripTerminalSequences,
   truncateToWidth,
+  type TuiMouseEvent,
+  type TuiMouseEventResult,
   visibleWidth,
   wrapTextWithAnsi,
 } from '@earendil-works/pi-tui'
@@ -20,6 +23,7 @@ import {
   renderStreamActivityFooterLine,
   resolveAgentLiveActivity,
 } from './exposure-cadence'
+import { findHitAt, findPlainTextSpan, type HitSpan, isLeftClick, mouseHandled } from './mouse-hit'
 import { type ExposureTheme, padLinesToMinRows, type ZoneToken } from './theme'
 import {
   type AgentNodeView,
@@ -533,13 +537,18 @@ function renderSystemDivider(
   return [theme.paintLine(row, safeWidth, 'Z3'), theme.paintLine('', safeWidth, 'Z3')]
 }
 
+interface RenderedToolCard {
+  readonly lines: string[]
+  readonly toggleRowOffsets: readonly number[]
+}
+
 function renderToolCard(
   card: Extract<StreamRenderBlock, { readonly kind: 'tool_card' }>,
   width: number,
   theme: ExposureTheme,
   verbose: boolean,
   allowFiltration: boolean,
-): string[] {
+): RenderedToolCard {
   const safeWidth = Math.max(1, Math.floor(width))
   const framed = safeWidth >= 5
   const innerWidth = framed ? Math.max(1, safeWidth - 4) : safeWidth
@@ -574,6 +583,7 @@ function renderToolCard(
   const contentLines: string[] = [
     theme.alignLeftRight(headerLeft, headerRight, innerWidth, surfaceBg),
   ]
+  const toggleRowOffsets: number[] = []
 
   const bodyIndent = innerWidth >= 6 ? '  ' : ''
   const previewWidth = Math.max(1, innerWidth - bodyIndent.length)
@@ -595,8 +605,9 @@ function renderToolCard(
         }
       }
       if (truncatedCount > 0) {
+        toggleRowOffsets.push(contentLines.length)
         contentLines.push(
-          `${bodyIndent}${theme.style(`… +${String(truncatedCount)} more lines`, 'Z7')}`,
+          `${bodyIndent}${theme.style(`… +${String(truncatedCount)} more lines · [v] collapse`, 'Z7')}`,
         )
       }
     }
@@ -615,6 +626,7 @@ function renderToolCard(
           summarizeToolOutput(card.toolOutput, false).isJsonBlob)
       if (!verbose && isJsonBlob) {
         const stats = card.resultSummary ?? summarizeToolOutput(card.toolOutput, false).statsLabel
+        toggleRowOffsets.push(contentLines.length)
         contentLines.push(
           `${bodyIndent}${theme.style(`JSON output (${stats}) · [v] expand`, 'Z8')}`,
         )
@@ -630,21 +642,28 @@ function renderToolCard(
         }
         if (extracted.truncatedCount > 0) {
           const hint = verbose
-            ? `… +${String(extracted.truncatedCount)} more lines`
+            ? `… +${String(extracted.truncatedCount)} more lines · [v] collapse`
             : `… +${String(extracted.truncatedCount)} lines · [v] expand`
+          toggleRowOffsets.push(contentLines.length)
           contentLines.push(`${bodyIndent}${theme.style(hint, 'Z8')}`)
+        } else if (verbose && (isJsonBlob || extracted.lines.length > COMPACT_TOOL_PREVIEW_LINES)) {
+          toggleRowOffsets.push(contentLines.length)
+          contentLines.push(`${bodyIndent}${theme.style('[v] collapse', 'Z8')}`)
         }
       }
     }
   }
 
-  return renderFramedSheet({
-    theme,
-    width: safeWidth,
-    surfaceBg,
-    borderAccent,
-    contentLines,
-  })
+  return {
+    lines: renderFramedSheet({
+      theme,
+      width: safeWidth,
+      surfaceBg,
+      borderAccent,
+      contentLines,
+    }),
+    toggleRowOffsets,
+  }
 }
 
 function renderErrorCard(
@@ -723,7 +742,7 @@ function renderStreamHeaderLine(params: {
   readonly verboseTools: boolean
   readonly theme: ExposureTheme
   readonly safeWidth: number
-}): string {
+}): { readonly line: string; readonly toggleHit: HitSpan<'toggle-verbose'> | undefined } {
   const { state, selectedAgent, verboseTools, theme, safeWidth } = params
   const allowFiltration = state.readOnly !== true && !isTerminalRunStatus(state.status)
   const agentLabel = selectedAgent
@@ -740,7 +759,13 @@ function renderStreamHeaderLine(params: {
         ? `${keyHint} ${theme.style(verboseTools ? 'Full' : 'Cmp', 'Z8')} `
         : ''
 
-  return theme.alignLeftRight(` ${agentLabel}`, modeRight, safeWidth, 'Z2')
+  const line = theme.alignLeftRight(` ${agentLabel}`, modeRight, safeWidth, 'Z2')
+  const modePlain = stripTerminalSequences(modeRight).trim()
+  const toggleHit =
+    modePlain.length > 0
+      ? findPlainTextSpan<'toggle-verbose'>(line, modePlain, 'toggle-verbose', 0)
+      : undefined
+  return { line, toggleHit }
 }
 
 export class StreamHeaderStripComponent implements Component {
@@ -748,6 +773,8 @@ export class StreamHeaderStripComponent implements Component {
   private selectedAgent: AgentNodeView | undefined
   private verboseTools = false
   private readonly theme: ExposureTheme
+  private readonly onToggleVerbose: (() => void) | undefined
+  private toggleHit: HitSpan<'toggle-verbose'> | undefined
   private cachedWidth: number | undefined
   private cachedLines: readonly string[] | undefined
 
@@ -755,10 +782,12 @@ export class StreamHeaderStripComponent implements Component {
     state: ExposureState,
     selectedAgent: AgentNodeView | undefined,
     theme: ExposureTheme,
+    onToggleVerbose?: () => void,
   ) {
     this.state = state
     this.selectedAgent = selectedAgent
     this.theme = theme
+    this.onToggleVerbose = onToggleVerbose
   }
 
   setState(state: ExposureState, selectedAgent: AgentNodeView | undefined): void {
@@ -778,6 +807,18 @@ export class StreamHeaderStripComponent implements Component {
     this.invalidate()
   }
 
+  isToggleAtColumn(col: number): boolean {
+    return this.toggleHit !== undefined && col >= this.toggleHit.start && col < this.toggleHit.end
+  }
+
+  handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+    if (!isLeftClick(event) || event.y !== 0 || !this.isToggleAtColumn(event.x)) {
+      return undefined
+    }
+    this.onToggleVerbose?.()
+    return mouseHandled()
+  }
+
   invalidate(): void {
     this.cachedWidth = undefined
     this.cachedLines = undefined
@@ -788,16 +829,16 @@ export class StreamHeaderStripComponent implements Component {
     if (this.cachedLines !== undefined && this.cachedWidth === safeWidth) {
       return this.cachedLines
     }
+    const { line, toggleHit } = renderStreamHeaderLine({
+      state: this.state,
+      selectedAgent: this.selectedAgent,
+      verboseTools: this.verboseTools,
+      theme: this.theme,
+      safeWidth,
+    })
+    this.toggleHit = toggleHit
     this.cachedWidth = safeWidth
-    this.cachedLines = [
-      renderStreamHeaderLine({
-        state: this.state,
-        selectedAgent: this.selectedAgent,
-        verboseTools: this.verboseTools,
-        theme: this.theme,
-        safeWidth,
-      }),
-    ]
+    this.cachedLines = [line]
     return this.cachedLines
   }
 }
@@ -805,6 +846,7 @@ export class StreamHeaderStripComponent implements Component {
 export interface StreamInspectorViewOptions {
   readonly includeHeader?: boolean
   readonly getMinRows?: () => number
+  readonly onToggleVerbose?: () => void
 }
 
 export class StreamInspectorView implements Component {
@@ -814,10 +856,12 @@ export class StreamInspectorView implements Component {
   private readonly theme: ExposureTheme
   private readonly includeHeader: boolean
   private readonly getMinRows: (() => number) | undefined
+  private readonly onToggleVerbose: (() => void) | undefined
   private readonly markdownCache = new Map<
     string,
     { readonly source: string; readonly md: Markdown }
   >()
+  private toggleHits: readonly HitSpan<'toggle-verbose'>[] = []
   private cachedWidth: number | undefined
   private cachedMinRows: number | undefined
   private cachedLines: readonly string[] | undefined
@@ -833,6 +877,19 @@ export class StreamInspectorView implements Component {
     this.theme = theme
     this.includeHeader = options.includeHeader ?? true
     this.getMinRows = options.getMinRows
+    this.onToggleVerbose = options.onToggleVerbose
+  }
+
+  handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+    if (!isLeftClick(event) || findHitAt(this.toggleHits, event.x, event.y) === undefined) {
+      return undefined
+    }
+    if (this.onToggleVerbose) {
+      this.onToggleVerbose()
+    } else {
+      this.toggleVerbose()
+    }
+    return mouseHandled()
   }
 
   isVerbose(): boolean {
@@ -897,17 +954,20 @@ export class StreamInspectorView implements Component {
     const { theme, state, selectedAgent } = this
     const allowFiltration = state.readOnly !== true && !isTerminalRunStatus(state.status)
     const lines: string[] = []
+    const hits: HitSpan<'toggle-verbose'>[] = []
 
     if (this.includeHeader) {
-      lines.push(
-        renderStreamHeaderLine({
-          state,
-          selectedAgent,
-          verboseTools: this.verboseTools,
-          theme,
-          safeWidth,
-        }),
-      )
+      const header = renderStreamHeaderLine({
+        state,
+        selectedAgent,
+        verboseTools: this.verboseTools,
+        theme,
+        safeWidth,
+      })
+      lines.push(header.line)
+      if (header.toggleHit) {
+        hits.push(header.toggleHit)
+      }
     }
     lines.push(theme.paintLine('', safeWidth, 'Z3'))
 
@@ -971,9 +1031,25 @@ export class StreamInspectorView implements Component {
           }
 
           case 'tool_card': {
-            lines.push(
-              ...renderToolCard(block, safeWidth, theme, this.verboseTools, allowFiltration),
+            const cardStartRow = lines.length
+            const renderedCard = renderToolCard(
+              block,
+              safeWidth,
+              theme,
+              this.verboseTools,
+              allowFiltration,
             )
+            lines.push(...renderedCard.lines)
+            const startCol = Math.min(safeWidth, safeWidth >= 5 ? 3 : 0)
+            const endCol = Math.max(startCol, safeWidth - (safeWidth >= 5 ? 1 : 0))
+            for (const offset of renderedCard.toggleRowOffsets) {
+              hits.push({
+                id: 'toggle-verbose',
+                row: cardStartRow + offset,
+                start: startCol,
+                end: endCol,
+              })
+            }
             break
           }
 
@@ -999,6 +1075,7 @@ export class StreamInspectorView implements Component {
 
     padLinesToMinRows(lines, minRows, safeWidth, theme, 'Z3')
 
+    this.toggleHits = hits
     this.cachedWidth = safeWidth
     this.cachedMinRows = minRows
     this.cachedLines = lines

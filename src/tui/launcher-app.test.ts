@@ -937,7 +937,386 @@ describe('ExposureLauncherTui', () => {
     }
     narrowLauncher.stop()
   })
+
+  it('handles SGR left-clicks on every Launcher Bottom Action Rail control across 60/90/140 cols and respects disabled Launch', async () => {
+    const clickTextOnRow = (
+      term: VirtualTerminal,
+      lines: readonly string[],
+      rowIndex: number,
+      needle: string,
+    ): void => {
+      const plain = stripTerminalSequences(lines[rowIndex] ?? '')
+      const col = plain.indexOf(needle)
+      expect(
+        col,
+        `Expected "${needle}" on row ${String(rowIndex)}: "${plain}"`,
+      ).toBeGreaterThanOrEqual(0)
+      sendSgrClick(term, col + 1, rowIndex)
+    }
+
+    // 1. New Run tab across 60/90/140: disabled Launch no-op, Tab Config/Prompt, Esc Back submenu, Alt+2 Recent Runs, ^C Quit
+    for (const width of [60, 90, 140]) {
+      const term = new VirtualTerminal({ columns: width, rows: 30 })
+      const launcher = new ExposureLauncherTui({
+        draft: makeDraft(),
+        recentRuns: RECENT_RUNS,
+        workspaceLabel: 'sprawl',
+        workspaceMode: 'repo',
+        terminal: term,
+        themeOptions: { color: 'truecolor', disableTerminalColorQuery: true },
+        onSaveDefaults: () => '/tmp/.sprawl/config.json',
+      })
+      const runPromise = launcher.run()
+      launcher.tui.renderNow()
+
+      // Disabled Launch (empty prompt) is a clean no-op
+      const railRow = 29
+      clickTextOnRow(term, launcher.tui.getScreenLines(), railRow, width < 80 ? 'Run' : 'Launch')
+      launcher.tui.renderNow()
+      expect(launcher.getActiveTab()).toBe('new-run')
+
+      // Click Tab Config toggles focus zone to settings, then Tab Prompt toggles back
+      clickTextOnRow(term, launcher.tui.getScreenLines(), railRow, 'Tab Config')
+      launcher.tui.renderNow()
+      expect(launcher.configurator.getFocusZone()).toBe('settings')
+
+      // Open submenu via Enter -> rail shows Esc Back -> click Esc Back dismisses submenu
+      term.sendInput('\r')
+      launcher.tui.renderNow()
+      expect(launcher.configurator.hasActiveSubmenu()).toBe(true)
+      clickTextOnRow(term, launcher.tui.getScreenLines(), railRow, 'Esc Back')
+      launcher.tui.renderNow()
+      expect(launcher.configurator.hasActiveSubmenu()).toBe(false)
+
+      // Click Tab Prompt switches back to prompt
+      clickTextOnRow(term, launcher.tui.getScreenLines(), railRow, 'Tab Prompt')
+      launcher.tui.renderNow()
+      expect(launcher.configurator.getFocusZone()).toBe('prompt')
+
+      // Click Alt+2 Recent Runs on medium/wide -> switches to recent-runs tab
+      if (width >= 80) {
+        clickTextOnRow(term, launcher.tui.getScreenLines(), railRow, 'Recent Runs')
+        launcher.tui.renderNow()
+        expect(launcher.getActiveTab()).toBe('recent-runs')
+
+        // Click 1 New Run -> switches back to new-run
+        clickTextOnRow(term, launcher.tui.getScreenLines(), railRow, 'New Run')
+        launcher.tui.renderNow()
+        expect(launcher.getActiveTab()).toBe('new-run')
+      }
+
+      // Click ^C Quit -> exits cleanly
+      clickTextOnRow(term, launcher.tui.getScreenLines(), railRow, 'Quit')
+      expect(await runPromise).toEqual({ kind: 'quit' })
+    }
+
+    // 2. Enabled Launch Run click on bottom rail launches the run
+    const launchTerm = new VirtualTerminal({ columns: 140, rows: 30 })
+    const launchApp = new ExposureLauncherTui({
+      draft: makeDraft(),
+      recentRuns: RECENT_RUNS,
+      workspaceLabel: 'sprawl',
+      workspaceMode: 'repo',
+      terminal: launchTerm,
+      themeOptions: { color: 'truecolor', disableTerminalColorQuery: true },
+      onSaveDefaults: () => '/tmp/.sprawl/config.json',
+    })
+    const launchPromise = launchApp.run()
+    launchApp.configurator.setPromptText('Investigate lock contention')
+    launchApp.tui.renderNow()
+    clickTextOnRow(launchTerm, launchApp.tui.getScreenLines(), 29, 'Launch Run')
+    const launchRes = await launchPromise
+    expect(launchRes.kind).toBe('launch')
+
+    // 3. Recent Runs rail: Enter Resume, f Follow up a0 + Esc Cancel, and Enter/i Inspect
+    const resumeTerm = new VirtualTerminal({ columns: 140, rows: 30 })
+    const resumeApp = new ExposureLauncherTui({
+      draft: makeDraft(),
+      recentRuns: RECENT_RUNS,
+      workspaceLabel: 'sprawl',
+      workspaceMode: 'repo',
+      initialTab: 'recent-runs',
+      terminal: resumeTerm,
+      themeOptions: { color: 'truecolor', disableTerminalColorQuery: true },
+      onSaveDefaults: () => '/tmp/.sprawl/config.json',
+    })
+    const resumePromise = resumeApp.run()
+    resumeApp.tui.renderNow()
+    clickTextOnRow(resumeTerm, resumeApp.tui.getScreenLines(), 29, 'Resume')
+    expect(await resumePromise).toEqual({ kind: 'resume', runId: 'run-20261230-alpha' })
+
+    const followRuns: readonly RecentRunItem[] = [
+      ...RECENT_RUNS,
+      {
+        id: 'run-20261229-beta',
+        status: 'completed',
+        mode: 'repo',
+        workspaceMode: 'worktree',
+        prompt: 'Verify distributed locking',
+        totalAgents: 4,
+        maxAgents: 20,
+        maxDepthReached: 1,
+        maxDepth: 3,
+        updatedAt: '2026-12-29T15:00:00.000Z',
+        ageLabel: '1d',
+        reportPath: '/tmp/SPRAWL_REPORT.md',
+      },
+    ]
+    const followTerm = new VirtualTerminal({ columns: 140, rows: 30 })
+    const followApp = new ExposureLauncherTui({
+      draft: makeDraft(),
+      recentRuns: followRuns,
+      workspaceLabel: 'sprawl',
+      workspaceMode: 'repo',
+      initialTab: 'recent-runs',
+      terminal: followTerm,
+      themeOptions: { color: 'truecolor', disableTerminalColorQuery: true },
+      onSaveDefaults: () => '/tmp/.sprawl/config.json',
+    })
+    const followPromise = followApp.run()
+    followApp.tui.renderNow()
+    // Select completed run (row 1 -> screen y=6) via single click, verify Follow up a0 opens & Esc Cancel closes, then Inspect clicks
+    sendSgrClick(followTerm, 12, 6)
+    followApp.tui.renderNow()
+    expect(followApp.resumePicker.getSelectedRun()?.id).toBe('run-20261229-beta')
+    clickTextOnRow(followTerm, followApp.tui.getScreenLines(), 29, 'Follow up a0')
+    followApp.tui.renderNow()
+    expect(followApp.resumePicker.isFollowUpInputOpen()).toBe(true)
+    clickTextOnRow(followTerm, followApp.tui.getScreenLines(), 29, 'Cancel')
+    followApp.tui.renderNow()
+    expect(followApp.resumePicker.isFollowUpInputOpen()).toBe(false)
+    clickTextOnRow(followTerm, followApp.tui.getScreenLines(), 29, 'Inspect')
+    expect(await followPromise).toEqual({ kind: 'inspect', runId: 'run-20261229-beta' })
+  })
+
+  it('toggles [Tab] Switch pane from both focus zones via real SGR press+release and preserves native drag-to-select in Configurator', () => {
+    const term = new VirtualTerminal({ columns: 140, rows: 34 })
+    const app = new ExposureLauncherTui({
+      draft: { ...makeDraft(), prompt: 'Investigate deadlock in worker pool' },
+      recentRuns: RECENT_RUNS,
+      workspaceLabel: 'sprawl',
+      workspaceMode: 'repo',
+      terminal: term,
+      themeOptions: { color: 'truecolor', disableTerminalColorQuery: true },
+      onSaveDefaults: () => '/tmp/.sprawl/config.json',
+    })
+    app.start()
+    app.tui.renderNow()
+
+    expect(app.configurator.getFocusZone()).toBe('prompt')
+    const lines = app.tui.getScreenLines()
+    const switchRow = lines.findIndex((line) =>
+      stripTerminalSequences(line).includes('[Tab] Switch pane'),
+    )
+    expect(switchRow).toBeGreaterThanOrEqual(0)
+    const switchCol = stripTerminalSequences(lines[switchRow] ?? '').indexOf('[Tab] Switch pane')
+    expect(switchCol).toBeGreaterThan(0)
+
+    // Press+release on [Tab] Switch pane while focused in prompt toggles cleanly to settings
+    sendSgrClick(term, switchCol + 2, switchRow)
+    app.tui.renderNow()
+    expect(app.configurator.getFocusZone()).toBe('settings')
+
+    // Rapid second press+release on [Tab] Switch pane toggles cleanly back to prompt
+    sendSgrClick(term, switchCol + 2, switchRow)
+    app.tui.renderNow()
+    expect(app.configurator.getFocusZone()).toBe('prompt')
+
+    // Native drag-to-select inside the prompt column selects and copies text via OSC 52 without focus interception
+    const promptRow = lines.findIndex((line) =>
+      stripTerminalSequences(line).includes('Investigate deadlock'),
+    )
+    expect(promptRow).toBeGreaterThan(0)
+    const promptCol = stripTerminalSequences(lines[promptRow] ?? '').indexOf('Investigate')
+    term.clearWrites()
+    term.sendInput(`\u001b[<0;${String(promptCol + 1)};${String(promptRow + 1)}M`)
+    term.sendInput(`\u001b[<32;${String(promptCol + 11)};${String(promptRow + 1)}M`)
+    term.sendInput(`\u001b[<0;${String(promptCol + 11)};${String(promptRow + 1)}m`)
+    expect(app.tui.hasActiveSelection()).toBe(true)
+    expect(extractOsc52Clipboard(term.getCombinedOutput())).toBe('Investigate')
+
+    // Native drag-to-select inside the settings column also selects and copies text cleanly
+    const settingsRow = lines.findIndex((line) =>
+      stripTerminalSequences(line).includes('Max Branch (-n)'),
+    )
+    expect(settingsRow).toBeGreaterThan(0)
+    const settingsCol = stripTerminalSequences(lines[settingsRow] ?? '').indexOf('Max Branch')
+    term.clearWrites()
+    term.sendInput(`\u001b[<0;${String(settingsCol + 1)};${String(settingsRow + 1)}M`)
+    term.sendInput(`\u001b[<32;${String(settingsCol + 10)};${String(settingsRow + 1)}M`)
+    term.sendInput(`\u001b[<0;${String(settingsCol + 10)};${String(settingsRow + 1)}m`)
+    expect(app.tui.hasActiveSelection()).toBe(true)
+    expect(extractOsc52Clipboard(term.getCombinedOutput())).toBe('Max Branch')
+    expect(app.configurator.hasActiveSubmenu()).toBe(false)
+
+    app.stop()
+  })
+
+  it('routes wheel events over Recent Runs Details panel to resumePickerScrollView instead of SelectList', () => {
+    const longPromptRun: RecentRunItem = {
+      id: 'run-20261230-long',
+      status: 'completed',
+      mode: 'repo',
+      workspaceMode: 'worktree',
+      prompt:
+        'Long diagnostic prompt '.repeat(25) +
+        'with enough wrapped lines to overflow the short details viewport cleanly',
+      totalAgents: 5,
+      maxAgents: 20,
+      maxDepthReached: 1,
+      maxDepth: 3,
+      updatedAt: '2026-12-30T15:00:00.000Z',
+      ageLabel: '3m',
+      reportPath: '/tmp/SPRAWL_REPORT.md',
+    }
+    const term = new VirtualTerminal({ columns: 60, rows: 14 })
+    const app = new ExposureLauncherTui({
+      draft: makeDraft(),
+      recentRuns: [longPromptRun, ...RECENT_RUNS],
+      workspaceLabel: 'sprawl',
+      workspaceMode: 'repo',
+      initialTab: 'recent-runs',
+      terminal: term,
+      themeOptions: { color: 'truecolor', disableTerminalColorQuery: true },
+      onSaveDefaults: () => '/tmp/.sprawl/config.json',
+    })
+    app.start()
+    app.tui.renderNow()
+
+    expect(app.resumePicker.getSelectedRun()?.id).toBe('run-20261230-long')
+    expect(app.resumePickerScrollView.scrollTop).toBe(0)
+
+    // Details panel sits below the 2-row run list (screen row 9 is well inside Details)
+    term.sendInput('\u001b[<65;15;10M')
+    app.tui.renderNow()
+    expect(app.resumePickerScrollView.scrollTop).toBeGreaterThan(0)
+    expect(app.resumePicker.getSelectedRun()?.id).toBe('run-20261230-long')
+
+    app.stop()
+  })
+
+  it('routes wheel events over the save-scope footer in stacked 60/90 configurator layouts to configuratorScrollView while keeping SettingsList rows scrollable', () => {
+    for (const width of [60, 90]) {
+      const term = new VirtualTerminal({ columns: width, rows: 18 })
+      const app = new ExposureLauncherTui({
+        draft: makeDraft(),
+        recentRuns: RECENT_RUNS,
+        workspaceLabel: 'sprawl',
+        workspaceMode: 'repo',
+        terminal: term,
+        themeOptions: { color: 'truecolor', disableTerminalColorQuery: true },
+        onSaveDefaults: () => '/tmp/.sprawl/config.json',
+      })
+      app.start()
+      app.tui.renderNow()
+
+      // Scroll to bottom so the save-scope footer row is visible in the viewport
+      app.configuratorScrollView.scrollToEnd()
+      app.tui.renderNow()
+      const startScrollTop = app.configuratorScrollView.scrollTop
+      expect(startScrollTop).toBeGreaterThan(0)
+
+      const lines = app.tui.getScreenLines()
+      const footerRow = lines.findIndex((line) =>
+        stripTerminalSequences(line).includes('Theme → ~/.sprawl'),
+      )
+      expect(footerRow).toBeGreaterThan(2)
+
+      // Wheel-UP over the save-scope footer bubbles to configuratorScrollView instead of SettingsList
+      term.sendInput(`\u001b[<64;10;${String(footerRow + 1)}M`)
+      app.tui.renderNow()
+      expect(app.configuratorScrollView.scrollTop).toBeLessThan(startScrollTop)
+
+      // Wheel-DOWN over the save-scope divider row (one row above footer) scrolls configuratorScrollView back down
+      const afterUpScrollTop = app.configuratorScrollView.scrollTop
+      const updatedLines = app.tui.getScreenLines()
+      const updatedFooterRow = updatedLines.findIndex((line) =>
+        stripTerminalSequences(line).includes('Theme → ~/.sprawl'),
+      )
+      if (updatedFooterRow > 3) {
+        term.sendInput(`\u001b[<65;10;${String(updatedFooterRow)}M`)
+        app.tui.renderNow()
+        expect(app.configuratorScrollView.scrollTop).toBeGreaterThan(afterUpScrollTop)
+      }
+
+      // Wheel over an actual SettingsList row (Defaults scope) still stays in SettingsList without scrolling configuratorScrollView
+      const listLines = app.tui.getScreenLines()
+      const scopeRow = listLines.findIndex((line) =>
+        stripTerminalSequences(line).includes('Defaults scope'),
+      )
+      expect(scopeRow).toBeGreaterThan(2)
+      const beforeListWheel = app.configuratorScrollView.scrollTop
+      term.sendInput(`\u001b[<64;10;${String(scopeRow + 1)}M`)
+      app.tui.renderNow()
+      expect(app.configuratorScrollView.scrollTop).toBe(beforeListWheel)
+
+      app.stop()
+    }
+  })
+
+  it('handles rapid SGR double-clicks inside HarnessPoolSubmenu without TuiAltScreen word-selection swallowing the second click', () => {
+    const term = new VirtualTerminal({ columns: 140, rows: 34 })
+    const app = new ExposureLauncherTui({
+      draft: makeDraft(),
+      recentRuns: RECENT_RUNS,
+      workspaceLabel: 'sprawl',
+      workspaceMode: 'repo',
+      terminal: term,
+      themeOptions: { color: 'truecolor', disableTerminalColorQuery: true },
+      onSaveDefaults: () => '/tmp/.sprawl/config.json',
+    })
+    app.start()
+    app.tui.renderNow()
+
+    const findNeedle = (needle: string): { row: number; col: number } => {
+      const lines = app.tui.getScreenLines()
+      for (let r = 0; r < lines.length; r += 1) {
+        const idx = stripTerminalSequences(lines[r] ?? '').indexOf(needle)
+        if (idx >= 0) {
+          return { row: r, col: idx }
+        }
+      }
+      throw new Error(`Could not find "${needle}" on screen`)
+    }
+
+    // Open Harness pool submenu via click
+    const poolPos = findNeedle('Harness pool')
+    sendSgrClick(term, poolPos.col + 1, poolPos.row)
+    app.tui.renderNow()
+    expect(app.configurator.hasActiveSubmenu()).toBe(true)
+
+    // Click pi row once to focus/toggle, then rapidly double-click the same cell to toggle back and forth
+    const piPos = findNeedle('[✓] pi')
+    sendSgrClick(term, piPos.col + 1, piPos.row)
+    app.tui.renderNow()
+    const afterFirstPlain = app.tui.getScreenLines()[piPos.row] ?? ''
+    expect(stripTerminalSequences(afterFirstPlain)).toContain('[ ] pi')
+
+    sendSgrClick(term, piPos.col + 1, piPos.row)
+    app.tui.renderNow()
+    const afterSecondPlain = app.tui.getScreenLines()[piPos.row] ?? ''
+    expect(stripTerminalSequences(afterSecondPlain)).toContain('[✓] pi')
+    expect(app.tui.hasActiveSelection()).toBe(false)
+
+    app.stop()
+  })
 })
+
+function extractOsc52Clipboard(raw: string): string | undefined {
+  const prefix = `${String.fromCharCode(0x1b)}]52;c;`
+  const start = raw.indexOf(prefix)
+  if (start < 0) {
+    return undefined
+  }
+  const payloadStart = start + prefix.length
+  const belEnd = raw.indexOf(String.fromCharCode(0x07), payloadStart)
+  const stEnd = raw.indexOf(`${String.fromCharCode(0x1b)}\\`, payloadStart)
+  const end = belEnd >= 0 && stEnd >= 0 ? Math.min(belEnd, stEnd) : belEnd >= 0 ? belEnd : stEnd
+  if (end < 0) {
+    return undefined
+  }
+  return Buffer.from(raw.slice(payloadStart, end), 'base64').toString('utf8')
+}
 
 function assertRowCovered(line: string, expectedWidth: number): void {
   let bgActive = false

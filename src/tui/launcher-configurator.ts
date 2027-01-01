@@ -8,6 +8,7 @@ import {
   SettingsList,
   truncateToWidth,
   type TUI,
+  TuiAltScreen,
   type TuiMouseEvent,
   type TuiMouseEventResult,
   visibleWidth,
@@ -36,6 +37,16 @@ import {
   HarnessPoolSubmenu,
   type DiscoverModelsFn,
 } from './harness-pool-submenu'
+import {
+  findHitAt,
+  findPlainTextSpan,
+  type HitSpan,
+  isLeftClick,
+  isWheelEvent,
+  mouseHandled,
+  paintLineWithHits,
+  sanitizeMouseResult,
+} from './mouse-hit'
 import {
   createExposureEditorTheme,
   createExposureSettingsTheme,
@@ -77,16 +88,9 @@ function isThemeMode(value: string): value is ThemeMode {
   return value === 'auto' || value === 'dark' || value === 'light'
 }
 
-function stripMouseFocus(result: TuiMouseEventResult | undefined): TuiMouseEventResult | undefined {
-  if (!result) {
-    return undefined
-  }
-  const { focus, ...rest } = result
-  return focus ? { ...rest, handled: true } : rest
-}
-
 export class RunConfiguratorPane implements Component, Focusable {
   readonly capturesViewportInput = true
+  private readonly tui: TUI
   private readonly theme: ExposureTheme
   private readonly callbacks: RunConfiguratorCallbacks
   private readonly promptEditor: Editor
@@ -105,8 +109,11 @@ export class RunConfiguratorPane implements Component, Focusable {
   private statusNotice: string | undefined
   private statusNoticeKind: 'idle' | 'saved' | 'blocked' = 'idle'
   private lastStackedSettingsStartRow = 0
+  private lastSettingsListRowCount = 0
   private lastWideLeftWidth = 0
   private lastRenderedWidth = 0
+  private launchButtonHits: readonly HitSpan<'launch'>[] = []
+  private settingsHeaderHits: readonly HitSpan<'back' | 'switch-pane'>[] = []
 
   private cachedWidth: number | undefined
   private cachedMinRows: number | undefined
@@ -118,6 +125,7 @@ export class RunConfiguratorPane implements Component, Focusable {
     theme: ExposureTheme,
     callbacks: RunConfiguratorCallbacks,
   ) {
+    this.tui = tui
     this.draft = initialDraft
     this.theme = theme
     this.callbacks = callbacks
@@ -701,14 +709,45 @@ export class RunConfiguratorPane implements Component, Focusable {
     this.invalidate()
   }
 
+  private resetTuiSelection(): void {
+    if (this.tui instanceof TuiAltScreen) {
+      this.tui.resetTextSelection()
+    }
+  }
+
   private dispatchPromptMouse(
     event: TuiMouseEvent,
     localX: number,
     localY: number,
     columnWidth: number,
   ): TuiMouseEventResult | undefined {
-    if (event.type === 'press' && event.button === 'left') {
-      this.setFocusZone('prompt')
+    if (!isLeftClick(event) && !isWheelEvent(event)) {
+      return undefined
+    }
+    if (isLeftClick(event)) {
+      if (findHitAt(this.launchButtonHits, localX, localY) === 'launch') {
+        this.resetTuiSelection()
+        this.attemptLaunch()
+        return mouseHandled()
+      }
+      const focusChanged = this.focusZone !== 'prompt'
+      if (focusChanged) {
+        this.resetTuiSelection()
+        this.setFocusZone('prompt')
+      }
+      if (localY >= 1) {
+        const res = this.promptEditor.handleMouse?.({
+          ...event,
+          x: localX,
+          y: localY - 1,
+          width: columnWidth,
+        })
+        if (res) {
+          this.invalidate()
+          return sanitizeMouseResult(res)
+        }
+      }
+      return focusChanged ? mouseHandled() : undefined
     }
     if (localY >= 1) {
       const res = this.promptEditor.handleMouse?.({
@@ -719,12 +758,10 @@ export class RunConfiguratorPane implements Component, Focusable {
       })
       if (res) {
         this.invalidate()
-        return stripMouseFocus(res)
+        return sanitizeMouseResult(res)
       }
     }
-    return event.type === 'press' && event.button === 'left'
-      ? { handled: true, render: true }
-      : undefined
+    return undefined
   }
 
   private dispatchSettingsMouse(
@@ -733,24 +770,58 @@ export class RunConfiguratorPane implements Component, Focusable {
     localY: number,
     columnWidth: number,
   ): TuiMouseEventResult | undefined {
-    if (event.type === 'press' && event.button === 'left') {
-      this.setFocusZone('settings')
+    if (!isLeftClick(event) && !isWheelEvent(event)) {
+      return undefined
     }
-    if (localY >= 2) {
+    const inSettingsList = localY >= 2 && localY < 2 + this.lastSettingsListRowCount
+    if (isLeftClick(event)) {
+      const headerHit = findHitAt(this.settingsHeaderHits, localX, localY)
+      if (headerHit === 'back' && this.activeSubmenu !== undefined) {
+        this.resetTuiSelection()
+        this.settingsList.handleInput('\u001b')
+        this.invalidate()
+        return mouseHandled()
+      }
+      if (headerHit === 'switch-pane' && this.activeSubmenu === undefined) {
+        this.resetTuiSelection()
+        this.setFocusZone(this.focusZone === 'prompt' ? 'settings' : 'prompt')
+        return mouseHandled()
+      }
+      const focusChanged = this.focusZone !== 'settings'
+      if (focusChanged) {
+        this.resetTuiSelection()
+        this.setFocusZone('settings')
+      }
+      if (inSettingsList) {
+        const res = this.settingsList.handleMouse?.({
+          ...event,
+          x: localX,
+          y: localY - 2,
+          width: columnWidth,
+          height: Math.max(1, this.lastSettingsListRowCount),
+        })
+        if (res) {
+          this.resetTuiSelection()
+          this.invalidate()
+          return sanitizeMouseResult(res)
+        }
+      }
+      return focusChanged ? mouseHandled() : undefined
+    }
+    if (inSettingsList) {
       const res = this.settingsList.handleMouse?.({
         ...event,
         x: localX,
         y: localY - 2,
         width: columnWidth,
+        height: Math.max(1, this.lastSettingsListRowCount),
       })
       if (res) {
         this.invalidate()
-        return stripMouseFocus(res)
+        return sanitizeMouseResult(res)
       }
     }
-    return event.type === 'press' && event.button === 'left'
-      ? { handled: true, render: true }
-      : undefined
+    return undefined
   }
 
   handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
@@ -869,7 +940,15 @@ export class RunConfiguratorPane implements Component, Focusable {
     const launchAction = canLaunch
       ? `${theme.filtrationPill(launchKeyLabel)} ${theme.style('Launch Run', 'Z10', undefined, { bold: true })}`
       : `${theme.hotkey('^R', false)} ${theme.style('Launch Run', 'Z7')}`
-    lines.push(theme.paintLine(` ${launchAction}`, safeWidth, bg))
+    const renderedLaunch = paintLineWithHits<'launch'>({
+      theme,
+      segments: [{ text: ' ' }, { text: launchAction, hitId: 'launch', enabled: canLaunch }],
+      width: safeWidth,
+      bgToken: bg,
+      row: lines.length,
+    })
+    this.launchButtonHits = renderedLaunch.hits
+    lines.push(renderedLaunch.line)
 
     return lines
   }
@@ -889,7 +968,18 @@ export class RunConfiguratorPane implements Component, Focusable {
       safeWidth >= 42
         ? theme.style(this.activeSubmenu !== undefined ? '[Esc] Back ' : '[Tab] Switch pane ', 'Z8')
         : ''
-    lines.push(theme.alignLeftRight(headerLeft, headerRight, safeWidth, bg))
+    const headerLine = theme.alignLeftRight(headerLeft, headerRight, safeWidth, bg)
+    lines.push(headerLine)
+    const headerHit =
+      this.activeSubmenu !== undefined
+        ? findPlainTextSpan<'back' | 'switch-pane'>(headerLine, '[Esc] Back', 'back', 0)
+        : findPlainTextSpan<'back' | 'switch-pane'>(
+            headerLine,
+            '[Tab] Switch pane',
+            'switch-pane',
+            0,
+          )
+    this.settingsHeaderHits = headerHit ? [headerHit] : []
     lines.push(theme.paintLine(theme.style('─'.repeat(safeWidth), 'Z5'), safeWidth, bg))
 
     // Fit long dynamic values with a clean ellipsis so SettingsList never hard-chops mid-token.
@@ -900,7 +990,9 @@ export class RunConfiguratorPane implements Component, Focusable {
       truncateToWidth(rawPoolSummary, valueBudget, '…', false),
     )
 
-    for (const row of this.settingsList.render(safeWidth)) {
+    const renderedSettingsRows = this.settingsList.render(safeWidth)
+    this.lastSettingsListRowCount = renderedSettingsRows.length
+    for (const row of renderedSettingsRows) {
       lines.push(theme.paintLine(row, safeWidth, bg))
     }
 

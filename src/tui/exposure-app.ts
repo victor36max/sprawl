@@ -25,12 +25,15 @@ import {
   type InspectorUnreadCounts,
 } from './inspector'
 import { LineageTreePane } from './lineage-tree'
+import { DismissableVStack } from './mouse-hit'
 import {
   BottomActionRailComponent,
+  type BottomRailAction,
   PruneConfirmBarComponent,
   ReturnToLauncherConfirmBarComponent,
   SteerDockComponent,
 } from './prompts'
+import type { ResultFooterAction } from './result-view'
 import {
   createExposureTheme,
   type ExposureAppearance,
@@ -39,7 +42,12 @@ import {
   type ExposureThemeOptions,
 } from './theme'
 import { resolveInitialAppearanceForAutoMode, TerminalThemeController } from './theme-detect'
-import { TopZoneStripComponent, UrgencyBandComponent, VerticalDividerComponent } from './top-strip'
+import {
+  TopZoneStripComponent,
+  type UrgencyBandAction,
+  UrgencyBandComponent,
+  VerticalDividerComponent,
+} from './top-strip'
 import {
   type AgentNodeView,
   buildTreeRows,
@@ -215,7 +223,9 @@ export class ExposureRecordTui {
     const unread = this.getUnreadCounts()
 
     this.topStrip = new TopZoneStripComponent(this.state, this.theme)
-    this.urgencyBand = new UrgencyBandComponent(this.state, this.theme)
+    this.urgencyBand = new UrgencyBandComponent(this.state, this.theme, (action, agentId) => {
+      this.handleUrgencyAction(action, agentId)
+    })
     const getWorkspaceRows = (): number => {
       const totalRows = this.overrideViewportHeight ?? this.terminal.rows
       const chromeRows =
@@ -231,40 +241,46 @@ export class ExposureRecordTui {
 
     this.treePane = new LineageTreePane(this.state, this.selectedAgentId, this.theme, {
       onSelectAgent: (agentId) => {
-        this.selectAgent(agentId)
+        if (!this.dismissModalOrConfirm()) {
+          this.selectAgent(agentId)
+        }
       },
       getMinRows: getTreeMinRows,
     })
 
+    const inspectorCallbacks = {
+      onSelectPane: (pane: NarrowPane) => {
+        if (!this.dismissModalOrConfirm()) {
+          this.selectPane(pane)
+        }
+      },
+      onToggleStreamVerbose: () => {
+        if (!this.dismissModalOrConfirm()) {
+          this.toggleStreamVerbose()
+        }
+      },
+      onResultAction: (action: ResultFooterAction) => {
+        this.handleResultFooterAction(action)
+      },
+      getMinBodyRows: getBodyRows,
+      nowMs: this.nowMs,
+    }
     this.splitInspector = new InspectorPane(
       this.state,
       selectedAgent,
       this.activeTab,
       unread,
       this.theme,
-      {
-        onSelectPane: (pane) => {
-          this.selectPane(pane)
-        },
-        getMinBodyRows: getBodyRows,
-        nowMs: this.nowMs,
-      },
+      inspectorCallbacks,
       'wide',
     )
-
     this.narrowInspector = new InspectorPane(
       this.state,
       selectedAgent,
       this.activeTab,
       unread,
       this.theme,
-      {
-        onSelectPane: (pane) => {
-          this.selectPane(pane)
-        },
-        getMinBodyRows: getBodyRows,
-        nowMs: this.nowMs,
-      },
+      inspectorCallbacks,
       'narrow',
     )
 
@@ -276,7 +292,9 @@ export class ExposureRecordTui {
       resultAvailable,
     )
     const clickableNarrowTreeTabBar = createClickableTabBar(this.narrowTreeTabBar, (pane) => {
-      this.selectPane(pane)
+      if (!this.dismissModalOrConfirm()) {
+        this.selectPane(pane)
+      }
     })
 
     this.steerDock = new SteerDockComponent(this.theme, {
@@ -297,9 +315,8 @@ export class ExposureRecordTui {
         this.restoreNavFocus()
         this.tui.requestRender()
       },
-      onTargetChanged: () => {
-        this.tui.requestRender()
-      },
+      onTargetChanged: () => this.tui.requestRender(),
+      onResetTextSelection: () => this.tui.resetTextSelection(),
     })
 
     this.pruneConfirmBar = new PruneConfirmBarComponent(this.theme, {
@@ -325,10 +342,10 @@ export class ExposureRecordTui {
       },
     })
 
-    this.bottomRail = new BottomActionRailComponent(this.state, selectedAgent, this.theme)
-    this.navTarget = new NavigationFocusTarget((data) => {
-      this.handleNavigationInput(data)
-    })
+    this.bottomRail = new BottomActionRailComponent(this.state, selectedAgent, this.theme, (a) =>
+      this.handleBottomRailAction(a),
+    )
+    this.navTarget = new NavigationFocusTarget((data) => this.handleNavigationInput(data))
 
     // Wide split targets ~36% left pane (38–56 cols) across >=110 cols.
     // Bases (38 + 1 + 68 = 107) start at ~35.8%, and grow weights (29 / 71) account for
@@ -402,43 +419,46 @@ export class ExposureRecordTui {
       },
     ])
 
-    this.layoutRoot = new VStack([
-      { component: this.topStrip, basis: 1, minSize: 1, maxSize: 1 },
-      {
-        component: this.urgencyBand,
-        basis: 'auto',
-        minSize: 0,
-        visible: () => this.urgencyBand.isActive(),
-      },
-      { component: adaptiveWorkspace, basis: 0, grow: 1, minSize: 5 },
-      {
-        component: this.steerDock,
-        basis: 'auto',
-        minSize: 0,
-        visible: () => this.steerDock.isOpen(),
-      },
-      {
-        component: this.pruneConfirmBar,
-        basis: 1,
-        minSize: 1,
-        maxSize: 1,
-        visible: () => this.pruneConfirmBar.isOpen(),
-      },
-      {
-        component: this.returnConfirmBar,
-        basis: 1,
-        minSize: 1,
-        maxSize: 1,
-        visible: () => this.returnConfirmBar.isOpen(),
-      },
-      {
-        component: this.bottomRail,
-        basis: 1,
-        minSize: 1,
-        maxSize: 1,
-        visible: () => !this.pruneConfirmBar.isOpen() && !this.returnConfirmBar.isOpen(),
-      },
-    ])
+    this.layoutRoot = new DismissableVStack(
+      [
+        { component: this.topStrip, basis: 1, minSize: 1, maxSize: 1 },
+        {
+          component: this.urgencyBand,
+          basis: 'auto',
+          minSize: 0,
+          visible: () => this.urgencyBand.isActive(),
+        },
+        { component: adaptiveWorkspace, basis: 0, grow: 1, minSize: 5 },
+        {
+          component: this.steerDock,
+          basis: 'auto',
+          minSize: 0,
+          visible: () => this.steerDock.isOpen(),
+        },
+        {
+          component: this.pruneConfirmBar,
+          basis: 1,
+          minSize: 1,
+          maxSize: 1,
+          visible: () => this.pruneConfirmBar.isOpen(),
+        },
+        {
+          component: this.returnConfirmBar,
+          basis: 1,
+          minSize: 1,
+          maxSize: 1,
+          visible: () => this.returnConfirmBar.isOpen(),
+        },
+        {
+          component: this.bottomRail,
+          basis: 1,
+          minSize: 1,
+          maxSize: 1,
+          visible: () => !this.pruneConfirmBar.isOpen() && !this.returnConfirmBar.isOpen(),
+        },
+      ],
+      () => this.dismissModalOrConfirm(),
+    )
 
     this.tui.addChild(this.navTarget)
     this.tui.setLayoutRoot(this.layoutRoot)
@@ -550,6 +570,7 @@ export class ExposureRecordTui {
   }
 
   toggleStreamVerbose(): boolean {
+    this.tui.resetTextSelection()
     this.streamVerbose = !this.streamVerbose
     this.splitInspector.setStreamVerbose(this.streamVerbose)
     this.narrowInspector.setStreamVerbose(this.streamVerbose)
@@ -736,6 +757,7 @@ export class ExposureRecordTui {
     if (!this.state.agents.some((agent) => agent.id === agentId)) {
       return
     }
+    this.tui.resetTextSelection()
     this.selectedAgentId = agentId
     this.treePane.scrollToAgent(agentId)
     this.syncComponents()
@@ -748,6 +770,7 @@ export class ExposureRecordTui {
     if (pane === 'result' && !hasResultTab(this.state)) {
       return
     }
+    this.tui.resetTextSelection()
     if (pane === 'tree') {
       this.narrowPane = 'tree'
     } else {
@@ -761,13 +784,26 @@ export class ExposureRecordTui {
     }
   }
 
+  private closeTransientPrompts(keep?: 'steer' | 'prune' | 'return' | 'settings'): void {
+    if (keep !== 'steer') {
+      this.closeSteerDock()
+    }
+    if (keep !== 'settings') {
+      this.closeSettingsOverlay()
+    }
+    if (keep !== 'prune') {
+      this.pruneConfirmBar.close()
+    }
+    if (keep !== 'return') {
+      this.returnConfirmBar.close()
+    }
+  }
+
   openSteer(scope: 'global' | 'agent' = 'global'): void {
     if (!canSteerRun(this.state)) {
       return
     }
-    this.closeSettingsOverlay()
-    this.pruneConfirmBar.close()
-    this.returnConfirmBar.close()
+    this.closeTransientPrompts('steer')
     this.steerDock.openFor(this.selectedAgentId, scope)
     this.divider.invalidate()
     this.tui.setFocus(this.steerDock)
@@ -780,9 +816,7 @@ export class ExposureRecordTui {
     if (!canFollowUpRun(this.state)) {
       return
     }
-    this.closeSettingsOverlay()
-    this.pruneConfirmBar.close()
-    this.returnConfirmBar.close()
+    this.closeTransientPrompts('steer')
     this.steerDock.openFollowUp()
     this.divider.invalidate()
     this.tui.setFocus(this.steerDock)
@@ -798,9 +832,7 @@ export class ExposureRecordTui {
     }
     const row = this.treePane.list.getRows().find((item) => item.agent.id === selected.id)
     const descendants = row?.descendantCount ?? 0
-    this.closeSteerDock()
-    this.closeSettingsOverlay()
-    this.returnConfirmBar.close()
+    this.closeTransientPrompts('prune')
     this.pruneConfirmBar.openFor(selected.id, descendants)
     this.tui.setFocus(this.pruneConfirmBar)
     if (this.started) {
@@ -812,9 +844,7 @@ export class ExposureRecordTui {
     if (!canReturnToLauncher(this.state) || isTerminalRunStatus(this.state.status)) {
       return
     }
-    this.closeSteerDock()
-    this.pruneConfirmBar.close()
-    this.closeSettingsOverlay()
+    this.closeTransientPrompts('return')
     this.returnConfirmBar.openConfirm()
     this.tui.setFocus(this.returnConfirmBar)
     if (this.started) {
@@ -830,23 +860,16 @@ export class ExposureRecordTui {
       this.settingsOverlayHandle.focus()
       return
     }
-
-    this.closeSteerDock()
-    this.pruneConfirmBar.close()
-    this.returnConfirmBar.close()
+    this.closeTransientPrompts('settings')
 
     this.settingsOverlayComponent = new SettingsOverlayComponent(
       this.state,
       this.theme,
       {
         initialTheme: this.getThemePreference(),
-        onThemeChange: (mode) => {
-          this.setThemePreference(mode)
-        },
+        onThemeChange: (mode) => this.setThemePreference(mode),
         ...(this.actions.onPersistTheme !== undefined
-          ? {
-              onPersistTheme: (mode) => this.actions.onPersistTheme?.(mode),
-            }
+          ? { onPersistTheme: (mode) => this.actions.onPersistTheme?.(mode) }
           : {}),
         ...(this.actions.onUpdateGuardrails !== undefined
           ? {
@@ -862,6 +885,7 @@ export class ExposureRecordTui {
                 this.actions.onSaveDefaults?.(scope, guardrails),
             }
           : {}),
+        onResetTextSelection: () => this.tui.resetTextSelection(),
         onClose: () => {
           this.closeSettingsOverlay()
           this.tui.requestRender()
@@ -895,6 +919,13 @@ export class ExposureRecordTui {
     return this.layoutRoot.render(Math.max(1, Math.floor(width)))
   }
 
+  private invalidateViewportBodies(): void {
+    this.divider.invalidate()
+    this.treePane.list.invalidate()
+    this.splitInspector.invalidateBodies()
+    this.narrowInspector.invalidateBodies()
+  }
+
   renderFrame(width: number, height = 30): readonly string[] {
     const safeWidth = Math.max(1, Math.floor(width))
     const safeHeight = Math.max(1, Math.floor(height))
@@ -906,10 +937,7 @@ export class ExposureRecordTui {
     const tempTui = new TuiAltScreen(tempTerminal, false, undefined, { mouse: false })
     this.overrideViewportWidth = safeWidth
     this.overrideViewportHeight = safeHeight
-    this.divider.invalidate()
-    this.treePane.list.invalidate()
-    this.splitInspector.invalidateBodies()
-    this.narrowInspector.invalidateBodies()
+    this.invalidateViewportBodies()
     try {
       tempTui.setLayoutRoot(this.layoutRoot)
       tempTui.start()
@@ -920,10 +948,90 @@ export class ExposureRecordTui {
     } finally {
       this.overrideViewportWidth = undefined
       this.overrideViewportHeight = undefined
-      this.divider.invalidate()
-      this.treePane.list.invalidate()
-      this.splitInspector.invalidateBodies()
-      this.narrowInspector.invalidateBodies()
+      this.invalidateViewportBodies()
+    }
+  }
+
+  private dismissModalOrConfirm(): boolean {
+    if (this.isSettingsOverlayOpen()) {
+      this.closeSettingsOverlay()
+    } else if (this.pruneConfirmBar.isOpen()) {
+      this.pruneConfirmBar.close()
+      this.restoreNavFocus()
+    } else if (this.returnConfirmBar.isOpen()) {
+      this.returnConfirmBar.close()
+      this.restoreNavFocus()
+    } else {
+      return false
+    }
+    this.tui.resetTextSelection()
+    this.tui.requestRender()
+    return true
+  }
+
+  private expandAgent(agent: AgentNodeView | undefined): void {
+    if (agent && canExpandAgent(this.state, agent)) {
+      invokeCallback(this.actions.onExpand?.(agent.id))
+    }
+  }
+
+  private triggerReturnOrConfirm(): void {
+    if (!canReturnToLauncher(this.state)) {
+      return
+    }
+    if (isTerminalRunStatus(this.state.status)) {
+      this.requestReturnToLauncher()
+    } else {
+      this.openReturnToLauncherConfirm()
+    }
+  }
+
+  private handleUrgencyAction(action: UrgencyBandAction, agentId: string): void {
+    if (this.dismissModalOrConfirm()) {
+      return
+    }
+    if (agentId.length > 0) {
+      this.selectAgent(agentId)
+    }
+    if (action === 'steer') {
+      this.openSteer(agentId.length > 0 ? 'agent' : 'global')
+    } else if (action === 'expand') {
+      this.expandAgent(
+        this.state.agents.find((agent) => agent.id === agentId) ?? this.getSelectedAgent(),
+      )
+    }
+  }
+
+  private handleBottomRailAction(action: BottomRailAction): void {
+    if (this.dismissModalOrConfirm()) {
+      return
+    }
+    this.tui.resetTextSelection()
+    const dispatch: Record<BottomRailAction, () => void> = {
+      'cycle-tab': () => this.cycleActivePane(1),
+      steer: () => this.openSteer('global'),
+      prune: () => this.openPruneConfirm(),
+      expand: () => this.expandAgent(this.getSelectedAgent()),
+      config: () => this.openSettingsOverlay(),
+      launcher: () => this.triggerReturnOrConfirm(),
+      'follow-up': () => this.openFollowUp(),
+      quit: () => this.shutdown('user_quit'),
+    }
+    dispatch[action]()
+  }
+
+  private handleResultFooterAction(action: ResultFooterAction): void {
+    if (this.dismissModalOrConfirm()) {
+      return
+    }
+    if (action === 'follow-up') {
+      this.openFollowUp()
+    } else if (action === 'launcher') {
+      this.triggerReturnOrConfirm()
+    } else if (action === 'browse') {
+      this.selectPane(this.terminal.columns < MEDIUM_BREAKPOINT ? 'tree' : 'channel')
+    } else {
+      this.shutdown('user_quit')
     }
   }
 
@@ -932,22 +1040,21 @@ export class ExposureRecordTui {
   }
 
   private markTabSeen(tab: InspectorTab): void {
-    switch (tab) {
-      case 'channel':
+    const counts: Partial<Record<InspectorTab, () => void>> = {
+      channel: () => {
         this.seenCounts.channel = this.state.channelMessages.length
-        break
-      case 'findings':
+      },
+      findings: () => {
         this.seenCounts.findings = this.state.findings.length
-        break
-      case 'dead-ends':
+      },
+      'dead-ends': () => {
         this.seenCounts.deadEnds = this.state.deadEnds.length
-        break
-      case 'stream':
+      },
+      stream: () => {
         this.seenCounts.stream = this.state.streamEntries.length
-        break
-      case 'result':
-        break
+      },
     }
+    counts[tab]?.()
   }
 
   private reconcileCadence(): void {
@@ -986,29 +1093,14 @@ export class ExposureRecordTui {
     }
   }
 
-  private cycleNarrowPane(direction: 1 | -1): void {
-    const order: readonly NarrowPane[] = hasResultTab(this.state)
-      ? [...BASE_NARROW_PANE_ORDER, 'result']
-      : BASE_NARROW_PANE_ORDER
-    const index = order.indexOf(this.narrowPane)
-    const current = index === -1 ? 0 : index
-    const next = (current + direction + order.length) % order.length
-    const pane = order[next]
-    if (pane) {
-      this.selectPane(pane)
-    }
-  }
-
-  private cycleInspectorTab(direction: 1 | -1): void {
-    const tabs: readonly InspectorTab[] = hasResultTab(this.state)
-      ? [...BASE_INSPECTOR_TAB_ORDER, 'result']
-      : BASE_INSPECTOR_TAB_ORDER
-    const index = tabs.indexOf(this.activeTab)
-    const current = index === -1 ? 0 : index
-    const next = (current + direction + tabs.length) % tabs.length
-    const tab = tabs[next]
-    if (tab) {
-      this.selectPane(tab)
+  private cycleActivePane(direction: 1 | -1): void {
+    const isNarrow = this.terminal.columns < MEDIUM_BREAKPOINT
+    const base = isNarrow ? BASE_NARROW_PANE_ORDER : BASE_INSPECTOR_TAB_ORDER
+    const order: readonly NarrowPane[] = hasResultTab(this.state) ? [...base, 'result'] : base
+    const current = Math.max(0, order.indexOf(isNarrow ? this.narrowPane : this.activeTab))
+    const next = order[(current + direction + order.length) % order.length]
+    if (next) {
+      this.selectPane(next)
     }
   }
 
@@ -1022,39 +1114,28 @@ export class ExposureRecordTui {
       return
     }
     if (matchesKey(data, Key.tab)) {
-      if (this.terminal.columns < MEDIUM_BREAKPOINT) {
-        this.cycleNarrowPane(1)
-      } else {
-        this.cycleInspectorTab(1)
-      }
+      this.cycleActivePane(1)
       return
     }
     if (matchesKey(data, Key.shift('tab'))) {
-      if (this.terminal.columns < MEDIUM_BREAKPOINT) {
-        this.cycleNarrowPane(-1)
-      } else {
-        this.cycleInspectorTab(-1)
-      }
+      this.cycleActivePane(-1)
       return
     }
 
+    const paneHotkeys: Readonly<Record<string, NarrowPane>> = {
+      '0': 'tree',
+      '1': 'channel',
+      '2': 'findings',
+      '3': 'dead-ends',
+      '4': 'stream',
+    }
     const printable = decodePrintableKey(data) ?? data
+    const mappedPane = paneHotkeys[printable]
+    if (mappedPane !== undefined) {
+      this.selectPane(mappedPane)
+      return
+    }
     switch (printable) {
-      case '0':
-        this.selectPane('tree')
-        return
-      case '1':
-        this.selectPane('channel')
-        return
-      case '2':
-        this.selectPane('findings')
-        return
-      case '3':
-        this.selectPane('dead-ends')
-        return
-      case '4':
-        this.selectPane('stream')
-        return
       case '5':
       case 'r':
         if (hasResultTab(this.state)) {
@@ -1066,24 +1147,19 @@ export class ExposureRecordTui {
           this.openFollowUp()
         }
         return
-      case 's': {
+      case 's':
         if (canFollowUpRun(this.state)) {
           this.openFollowUp()
-          return
+        } else {
+          this.openSteer('global')
         }
-        this.openSteer('global')
         return
-      }
       case 'p':
         this.openPruneConfirm()
         return
-      case 'x': {
-        const selected = this.getSelectedAgent()
-        if (selected && canExpandAgent(this.state, selected)) {
-          invokeCallback(this.actions.onExpand?.(selected.id))
-        }
+      case 'x':
+        this.expandAgent(this.getSelectedAgent())
         return
-      }
       case 'c':
         this.openSettingsOverlay()
         return
@@ -1098,13 +1174,7 @@ export class ExposureRecordTui {
         return
       }
       case 'n':
-        if (canReturnToLauncher(this.state)) {
-          if (isTerminalRunStatus(this.state.status)) {
-            this.requestReturnToLauncher()
-          } else {
-            this.openReturnToLauncherConfirm()
-          }
-        }
+        this.triggerReturnOrConfirm()
         return
       case 'q':
         this.shutdown('user_quit')

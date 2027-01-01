@@ -201,4 +201,75 @@ describe('settings-submenus', () => {
     expect(customLine).toContain('Presets: none 15m 30m 1h 2h')
     expect(customLine).not.toContain('[')
   })
+
+  it('handles left-click on preset chips, input row, Confirm, and Cancel across color and NO_COLOR without capture', () => {
+    for (const color of ['truecolor', 'none'] as const) {
+      const theme = createExposureTheme({ color })
+      const confirmed: string[] = []
+      let cancelled = 0
+      const editor = new InlineValueEditorSubmenu({
+        title: 'Max time',
+        subtitle: 'Select duration.',
+        initialValue: '30m',
+        presets: ['none', '15m', '30m', '1h', '2h'],
+        theme,
+        onConfirm: (value) => confirmed.push(value),
+        onCancel: () => {
+          cancelled += 1
+        },
+      })
+      editor.focused = true
+
+      const lines = editor.render(90)
+      const presetRow = lines.findIndex((line) => stripTerminalSequences(line).includes('Presets:'))
+      const presetPlain = stripTerminalSequences(lines[presetRow] ?? '')
+      const chip1hCol = presetPlain.indexOf('1h')
+      expect(chip1hCol).toBeGreaterThan(0)
+
+      // press and drag are ignored
+      expect(editor.handleMouse(makeSubmenuMouse(chip1hCol, presetRow, 'press'))).toBeUndefined()
+      expect(editor.handleMouse(makeSubmenuMouse(chip1hCol, presetRow, 'drag'))).toBeUndefined()
+
+      // Left-click preset chip "1h" updates value
+      const chipRes = editor.handleMouse(makeSubmenuMouse(chip1hCol, presetRow))
+      expect(chipRes?.handled).toBe(true)
+      expect(chipRes?.capture).toBeUndefined()
+      expect(editor.getValue()).toBe('1h')
+
+      // Click input row positions cursor cleanly
+      const inputRow = lines.findIndex((line) => stripTerminalSequences(line).includes('▸'))
+      expect(editor.handleMouse(makeSubmenuMouse(8, inputRow))?.handled).toBe(true)
+
+      // Click [Enter] Apply confirms
+      const hintRow = lines.length - 1
+      const hintPlain = stripTerminalSequences(lines[hintRow] ?? '')
+      expect(
+        editor.handleMouse(makeSubmenuMouse(hintPlain.indexOf('[Enter] Apply') + 2, hintRow))
+          ?.handled,
+      ).toBe(true)
+      expect(confirmed).toEqual(['1h'])
+
+      // Click [Esc] Back cancels
+      expect(
+        editor.handleMouse(makeSubmenuMouse(hintPlain.indexOf('[Esc] Back') + 2, hintRow))?.handled,
+      ).toBe(true)
+      expect(cancelled).toBe(1)
+    }
+  })
 })
+
+function makeSubmenuMouse(x: number, y: number, type: 'click' | 'press' | 'drag' = 'click') {
+  return {
+    type,
+    button: 'left' as const,
+    x,
+    y,
+    screenX: x,
+    screenY: y,
+    width: 90,
+    height: 12,
+    shift: false,
+    alt: false,
+    ctrl: false,
+  }
+}

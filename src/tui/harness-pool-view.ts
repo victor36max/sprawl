@@ -1,6 +1,8 @@
 import {
   type Input,
+  type SelectItem,
   type SelectList,
+  stripTerminalSequences,
   truncateToWidth,
   visibleWidth,
   wrapTextWithAnsi,
@@ -14,6 +16,7 @@ import {
   type HarnessKind,
   type HarnessProfile,
 } from '@/config/index'
+import { findPlainTextSpan, type HitSpan } from './mouse-hit'
 import { type ExposureTheme, isExposureSelectedListRow, type ZoneToken } from './theme'
 import { PROSE_MAX_MEASURE } from './types'
 
@@ -523,4 +526,344 @@ export function renderProfileListView(params: RenderProfileListParams): string[]
         : narrowHint
   lines.push(theme.paintLine(`  ${theme.style(hint, 'Z8')}`, safeWidth, bg))
   return lines
+}
+
+export type HarnessPoolHit =
+  | { readonly kind: 'profile-toggle'; readonly index: number }
+  | { readonly kind: 'profile-row'; readonly index: number }
+  | {
+      readonly kind: 'list-action'
+      readonly action: 'toggle' | 'edit' | 'add' | 'clone' | 'delete' | 'done'
+    }
+  | { readonly kind: 'edit-field'; readonly field: 'model' | 'thinking' }
+  | {
+      readonly kind: 'edit-action'
+      readonly action: 'pick-model' | 'cycle-thinking' | 'custom-thinking' | 'toggle-field' | 'back'
+    }
+  | { readonly kind: 'thinking-chip'; readonly level: string }
+  | { readonly kind: 'model-filter' }
+  | { readonly kind: 'model-action'; readonly action: 'choose' | 'back' }
+  | { readonly kind: 'single-input' }
+  | { readonly kind: 'single-action'; readonly action: 'apply' | 'back' }
+  | { readonly kind: 'add-field'; readonly field: AddProfileField }
+  | { readonly kind: 'add-harness-chip'; readonly harness: HarnessKind }
+  | {
+      readonly kind: 'add-action'
+      readonly action: 'next-field' | 'cycle-harness' | 'create' | 'cancel'
+    }
+
+function findChipSpans<V extends string, T>(
+  lines: readonly string[],
+  startRow: number,
+  endRowExclusive: number,
+  values: readonly V[],
+  toHit: (value: V) => T,
+): HitSpan<T>[] {
+  const hits: HitSpan<T>[] = []
+  let valueIdx = 0
+  for (let row = startRow; row < endRowExclusive && valueIdx < values.length; row += 1) {
+    const plain = stripTerminalSequences(lines[row] ?? '')
+    let searchFrom = 0
+    while (valueIdx < values.length) {
+      const value = values[valueIdx]
+      if (value === undefined) {
+        break
+      }
+      const candidates = [`[${value}]`, ` ${value} `, value]
+      let matchedPos = -1
+      let matchedToken = ''
+      for (const candidate of candidates) {
+        const idx = plain.indexOf(candidate, searchFrom)
+        if (idx !== -1 && (matchedPos === -1 || idx < matchedPos)) {
+          matchedPos = idx
+          matchedToken = candidate
+        }
+      }
+      if (matchedPos === -1) {
+        break
+      }
+      const colStart = visibleWidth(plain.slice(0, matchedPos))
+      const colEnd = colStart + visibleWidth(matchedToken)
+      hits.push({ id: toHit(value), row, start: colStart, end: colEnd })
+      searchFrom = matchedPos + matchedToken.length
+      valueIdx += 1
+    }
+  }
+  return hits
+}
+
+function pushFirstMatch<T>(
+  hits: HitSpan<T>[],
+  line: string,
+  row: number,
+  id: T,
+  needles: readonly string[],
+): void {
+  for (const needle of needles) {
+    const span = findPlainTextSpan(line, needle, id, row)
+    if (span) {
+      hits.push(span)
+      return
+    }
+  }
+}
+
+export function buildProfileListHits(
+  lines: readonly string[],
+  profileCount: number,
+  safeWidth: number,
+): HitSpan<HarnessPoolHit>[] {
+  const hits: HitSpan<HarnessPoolHit>[] = []
+  for (let i = 0; i < profileCount; i += 1) {
+    const row = 2 + i
+    if (row >= lines.length) {
+      break
+    }
+    hits.push({
+      id: { kind: 'profile-toggle', index: i },
+      row,
+      start: 2,
+      end: Math.min(safeWidth, 5),
+    })
+    hits.push({ id: { kind: 'profile-row', index: i }, row, start: 0, end: safeWidth })
+  }
+  const footerRow = lines.length - 1
+  const footerLine = lines[footerRow] ?? ''
+  pushFirstMatch(hits, footerLine, footerRow, { kind: 'list-action', action: 'toggle' }, [
+    '[Space] Toggle',
+  ])
+  pushFirstMatch(hits, footerLine, footerRow, { kind: 'list-action', action: 'edit' }, [
+    '[e] Configure',
+    '[e] Config',
+    '[e] Edit',
+  ])
+  pushFirstMatch(hits, footerLine, footerRow, { kind: 'list-action', action: 'add' }, [
+    '[a] Add',
+    '[a',
+  ])
+  pushFirstMatch(hits, footerLine, footerRow, { kind: 'list-action', action: 'clone' }, [
+    '[c] Clone',
+    '/c',
+  ])
+  pushFirstMatch(hits, footerLine, footerRow, { kind: 'list-action', action: 'delete' }, [
+    '[d] Delete',
+    '[d] Del',
+    '/d] ±',
+  ])
+  pushFirstMatch(hits, footerLine, footerRow, { kind: 'list-action', action: 'done' }, [
+    '[Esc] Done',
+  ])
+  return hits
+}
+
+export function buildEditProfileHits(
+  lines: readonly string[],
+  harness: HarnessKind,
+  safeWidth: number,
+  editFieldIndex = 0,
+): HitSpan<HarnessPoolHit>[] {
+  const hits: HitSpan<HarnessPoolHit>[] = []
+  if (lines.length > 2) {
+    pushFirstMatch(hits, lines[2] ?? '', 2, { kind: 'edit-action', action: 'pick-model' }, [
+      '[Enter] Pick / custom',
+    ])
+    hits.push({ id: { kind: 'edit-field', field: 'model' }, row: 2, start: 0, end: safeWidth })
+  }
+  if (lines.length > 3) {
+    const thinkingRow = lines[3] ?? ''
+    pushFirstMatch(hits, thinkingRow, 3, { kind: 'edit-action', action: 'custom-thinking' }, [
+      '[c] Custom',
+    ])
+    pushFirstMatch(hits, thinkingRow, 3, { kind: 'edit-action', action: 'cycle-thinking' }, [
+      '[←/→/Space] Cycle',
+    ])
+    hits.push({ id: { kind: 'edit-field', field: 'thinking' }, row: 3, start: 0, end: safeWidth })
+  }
+  const footerRow = lines.length - 1
+  if (footerRow > 4) {
+    hits.push(
+      ...findChipSpans<string, HarnessPoolHit>(
+        lines,
+        4,
+        footerRow - 1,
+        getThinkingLevelsForHarness(harness),
+        (level) => ({ kind: 'thinking-chip', level }),
+      ),
+    )
+  }
+  const footerLine = lines[footerRow] ?? ''
+  pushFirstMatch(hits, footerLine, footerRow, { kind: 'edit-action', action: 'toggle-field' }, [
+    '[↑↓/Tab] Field',
+    '[Tab] Field',
+  ])
+  pushFirstMatch(hits, footerLine, footerRow, { kind: 'edit-action', action: 'pick-model' }, [
+    '[Enter] Pick model',
+    '[Enter] Pick',
+  ])
+  pushFirstMatch(hits, footerLine, footerRow, { kind: 'edit-action', action: 'cycle-thinking' }, [
+    '[←/→/Space] Thinking',
+    '[←/→] Level',
+  ])
+  pushFirstMatch(
+    hits,
+    footerLine,
+    footerRow,
+    { kind: 'edit-action', action: editFieldIndex === 0 ? 'pick-model' : 'cycle-thinking' },
+    ['[Enter/←→] Edit'],
+  )
+  pushFirstMatch(hits, footerLine, footerRow, { kind: 'edit-action', action: 'back' }, [
+    '[Esc] Back',
+  ])
+  return hits
+}
+
+export function buildModelPickerHits(
+  lines: readonly string[],
+  safeWidth: number,
+): HitSpan<HarnessPoolHit>[] {
+  const hits: HitSpan<HarnessPoolHit>[] = []
+  if (lines.length > 1) {
+    hits.push({ id: { kind: 'model-filter' }, row: 1, start: 0, end: safeWidth })
+  }
+  const footerRow = lines.length - 1
+  const footerLine = lines[footerRow] ?? ''
+  pushFirstMatch(hits, footerLine, footerRow, { kind: 'model-action', action: 'choose' }, [
+    '[Enter] Choose',
+    '[Enter] Pick',
+  ])
+  pushFirstMatch(hits, footerLine, footerRow, { kind: 'model-action', action: 'back' }, [
+    '[Esc] Back',
+  ])
+  return hits
+}
+
+export function buildSingleInputHits(
+  lines: readonly string[],
+  safeWidth: number,
+): HitSpan<HarnessPoolHit>[] {
+  const hits: HitSpan<HarnessPoolHit>[] = []
+  const inputRow = lines.length - 3
+  if (inputRow >= 0) {
+    hits.push({ id: { kind: 'single-input' }, row: inputRow, start: 0, end: safeWidth })
+  }
+  const footerRow = lines.length - 1
+  const footerLine = lines[footerRow] ?? ''
+  pushFirstMatch(hits, footerLine, footerRow, { kind: 'single-action', action: 'apply' }, [
+    '[Enter] Apply',
+  ])
+  pushFirstMatch(hits, footerLine, footerRow, { kind: 'single-action', action: 'back' }, [
+    '[Esc] Back',
+  ])
+  return hits
+}
+
+export function buildModelPickerItems(params: {
+  readonly profile: HarnessProfile
+  readonly discovered: readonly DiscoveredModel[]
+  readonly rawFilter: string
+  readonly defaultValue: string
+  readonly customValue: string
+}): SelectItem[] {
+  const { profile, discovered, rawFilter, defaultValue, customValue } = params
+  const filter = rawFilter.trim().toLowerCase()
+  const items: SelectItem[] = []
+
+  if (filter.length === 0 || 'cli default'.includes(filter) || 'default'.includes(filter)) {
+    items.push({
+      value: defaultValue,
+      label: '(CLI default)',
+      description: 'Use harness CLI default model',
+    })
+  }
+
+  const customDesc =
+    filter.length > 0 ? `Enter "${rawFilter.trim()}" or custom ID` : 'Type any model ID manually'
+  if (filter.length === 0) {
+    items.push({
+      value: customValue,
+      label: '(custom model…)',
+      description: customDesc,
+    })
+  }
+
+  const hasCurrentInDiscovered =
+    profile.model !== undefined && discovered.some((model) => model.id === profile.model)
+  if (
+    profile.model !== undefined &&
+    !hasCurrentInDiscovered &&
+    (filter.length === 0 || profile.model.toLowerCase().includes(filter))
+  ) {
+    items.push({
+      value: profile.model,
+      label: profile.model,
+      description: 'current',
+    })
+  }
+
+  for (const model of discovered) {
+    if (filter.length > 0) {
+      const haystack = `${model.id} ${model.label} ${model.provider ?? ''}`.toLowerCase()
+      if (!haystack.includes(filter)) {
+        continue
+      }
+    }
+    const desc = formatDiscoveredModelDescription(model)
+    items.push({
+      value: model.id,
+      label: model.id,
+      ...(desc !== undefined ? { description: desc } : {}),
+    })
+  }
+
+  if (filter.length > 0) {
+    items.push({
+      value: customValue,
+      label: '(custom model…)',
+      description: customDesc,
+    })
+  }
+
+  return items
+}
+
+export function buildAddProfileHits(
+  lines: readonly string[],
+  harness: HarnessKind,
+  safeWidth: number,
+): HitSpan<HarnessPoolHit>[] {
+  const hits: HitSpan<HarnessPoolHit>[] = []
+  if (lines.length > 2) {
+    hits.push({ id: { kind: 'add-field', field: 'name' }, row: 2, start: 0, end: safeWidth })
+  }
+  if (lines.length > 3) {
+    hits.push(
+      ...findChipSpans<HarnessKind, HarnessPoolHit>(lines, 3, 4, HARNESS_KINDS, (kind) => ({
+        kind: 'add-harness-chip',
+        harness: kind,
+      })),
+    )
+    hits.push({ id: { kind: 'add-field', field: 'harness' }, row: 3, start: 0, end: safeWidth })
+  }
+  if (harness === 'shell' && lines.length > 4) {
+    hits.push({ id: { kind: 'add-field', field: 'command' }, row: 4, start: 0, end: safeWidth })
+  }
+  const footerRow = lines.length - 1
+  const footerLine = lines[footerRow] ?? ''
+  pushFirstMatch(hits, footerLine, footerRow, { kind: 'add-action', action: 'next-field' }, [
+    '[Tab/↑↓] Field',
+    '[Tab] Field',
+  ])
+  pushFirstMatch(hits, footerLine, footerRow, { kind: 'add-action', action: 'cycle-harness' }, [
+    '[←/→/Space] Harness',
+    '[←/→] Harness',
+  ])
+  pushFirstMatch(hits, footerLine, footerRow, { kind: 'add-action', action: 'create' }, [
+    '[Enter] Create',
+    '[Enter] Add',
+  ])
+  pushFirstMatch(hits, footerLine, footerRow, { kind: 'add-action', action: 'cancel' }, [
+    '[Esc] Cancel',
+    '[Esc] Back',
+  ])
+  return hits
 }

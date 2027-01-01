@@ -8,9 +8,21 @@ import {
   matchesKey,
   type SelectListTheme,
   type SettingsListTheme,
+  type TuiMouseEvent,
+  type TuiMouseEventResult,
   wrapTextWithAnsi,
 } from '@earendil-works/pi-tui'
 import type { ConfigScope } from '@/config/index'
+import {
+  findHitAt,
+  type HitSegment,
+  type HitSpan,
+  isLeftClick,
+  joinHitSegments,
+  mouseHandled,
+  paintLineWithHits,
+  positionInputCursorOnClick,
+} from './mouse-hit'
 import type { ExposureTheme, ZoneToken } from './theme'
 import { PROSE_MAX_MEASURE } from './types'
 
@@ -139,6 +151,12 @@ export interface InlineValueEditorOptions {
   readonly onCancel: () => void
 }
 
+type InlineValueHit =
+  | { readonly kind: 'preset'; readonly value: string }
+  | { readonly kind: 'cycle-preset' }
+  | { readonly kind: 'confirm' }
+  | { readonly kind: 'cancel' }
+
 export class InlineValueEditorSubmenu implements Component, Focusable {
   readonly capturesViewportInput = true
   private readonly options: InlineValueEditorOptions
@@ -146,6 +164,8 @@ export class InlineValueEditorSubmenu implements Component, Focusable {
   private readonly bgToken: ZoneToken
   private isFocused = false
   private errorMessage: string | undefined
+  private hitSpans: readonly HitSpan<InlineValueHit>[] = []
+  private inputRow = -1
   private cachedWidth: number | undefined
   private cachedLines: readonly string[] | undefined
 
@@ -242,6 +262,39 @@ export class InlineValueEditorSubmenu implements Component, Focusable {
     this.invalidate()
   }
 
+  handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+    if (!isLeftClick(event)) {
+      return undefined
+    }
+    const hit = findHitAt(this.hitSpans, event.x, event.y)
+    if (hit !== undefined) {
+      if (hit.kind === 'preset') {
+        this.input.setValue(hit.value)
+        this.errorMessage = undefined
+        this.invalidate()
+        return mouseHandled()
+      }
+      if (hit.kind === 'cycle-preset') {
+        this.cyclePreset(1)
+        return mouseHandled()
+      }
+      if (hit.kind === 'confirm') {
+        this.submitValue(this.input.getValue())
+        return mouseHandled()
+      }
+      if (hit.kind === 'cancel') {
+        this.options.onCancel()
+        return mouseHandled()
+      }
+    }
+    if (event.y === this.inputRow) {
+      positionInputCursorOnClick(this.input, event, 2)
+      this.invalidate()
+      return mouseHandled()
+    }
+    return undefined
+  }
+
   invalidate(): void {
     this.cachedWidth = undefined
     this.cachedLines = undefined
@@ -256,6 +309,7 @@ export class InlineValueEditorSubmenu implements Component, Focusable {
     const { theme } = this.options
     const bg = this.bgToken
     const lines: string[] = []
+    const hits: HitSpan<InlineValueHit>[] = []
 
     const titleLine = `  ${theme.style(this.options.title, 'Z10', undefined, { bold: true })}`
     lines.push(theme.paintLine(titleLine, safeWidth, bg))
@@ -272,25 +326,39 @@ export class InlineValueEditorSubmenu implements Component, Focusable {
 
     if (this.options.presets && this.options.presets.length > 0) {
       const current = this.input.getValue().trim()
-      const chips = this.options.presets
-        .map((preset) => {
-          const displayLabel = preset.length === 0 ? 'none' : preset
-          if (preset === current) {
-            if (theme.isNoColor) {
-              return `[${displayLabel}]`
-            }
-            return this.isFocused
+      const chipSegments: HitSegment<InlineValueHit>[] = this.options.presets.map((preset) => {
+        const displayLabel = preset.length === 0 ? 'none' : preset
+        let text: string
+        if (preset === current) {
+          if (theme.isNoColor) {
+            text = `[${displayLabel}]`
+          } else {
+            text = this.isFocused
               ? theme.style(` ${displayLabel} `, 'Z0', 'FILTRATION', { bold: true })
               : theme.style(` ${displayLabel} `, 'Z10', 'Z5', { bold: true })
           }
-          return theme.isNoColor ? displayLabel : theme.style(`[${displayLabel}]`, 'Z8')
-        })
-        .join(' ')
-      lines.push(theme.paintLine(`  ${theme.style('Presets:', 'Z8')} ${chips}`, safeWidth, bg))
+        } else {
+          text = theme.isNoColor ? displayLabel : theme.style(`[${displayLabel}]`, 'Z8')
+        }
+        return { text, hitId: { kind: 'preset', value: preset } }
+      })
+      const renderedPresets = paintLineWithHits<InlineValueHit>({
+        theme,
+        segments: [
+          { text: `  ${theme.style('Presets:', 'Z8')} ` },
+          ...joinHitSegments(chipSegments, ' '),
+        ],
+        width: safeWidth,
+        bgToken: bg,
+        row: lines.length,
+      })
+      lines.push(renderedPresets.line)
+      hits.push(...renderedPresets.hits)
     }
 
     lines.push(theme.paintLine('', safeWidth, bg))
 
+    this.inputRow = lines.length
     const inputWidth = Math.max(1, safeWidth - 2)
     const renderedInput = this.input.render(inputWidth)[0] ?? ''
     const inputMarker = this.isFocused
@@ -309,12 +377,25 @@ export class InlineValueEditorSubmenu implements Component, Focusable {
     }
 
     lines.push(theme.paintLine('', safeWidth, bg))
-    const hintText =
-      this.options.presets && this.options.presets.length > 0
-        ? '[Tab/↑↓] Preset · [Enter] Apply · [Esc] Back'
-        : '[Enter] Apply · [Esc] Back'
-    lines.push(theme.paintLine(`  ${theme.style(hintText, 'Z8')}`, safeWidth, bg))
+    const hintSep = theme.style(' · ', 'Z8')
+    const hintItems: HitSegment<InlineValueHit>[] = [
+      ...(this.options.presets && this.options.presets.length > 0
+        ? [{ text: theme.style('[Tab/↑↓] Preset', 'Z8'), hitId: { kind: 'cycle-preset' as const } }]
+        : []),
+      { text: theme.style('[Enter] Apply', 'Z8'), hitId: { kind: 'confirm' as const } },
+      { text: theme.style('[Esc] Back', 'Z8'), hitId: { kind: 'cancel' as const } },
+    ]
+    const renderedHint = paintLineWithHits<InlineValueHit>({
+      theme,
+      segments: joinHitSegments(hintItems, hintSep, '  '),
+      width: safeWidth,
+      bgToken: bg,
+      row: lines.length,
+    })
+    lines.push(renderedHint.line)
+    hits.push(...renderedHint.hits)
 
+    this.hitSpans = hits
     this.cachedWidth = safeWidth
     this.cachedLines = lines
     return lines

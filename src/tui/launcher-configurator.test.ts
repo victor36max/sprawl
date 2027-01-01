@@ -291,10 +291,44 @@ describe('RunConfiguratorPane', () => {
     expect(savedAt60).toContain('Saved · .sprawl/config.json')
     expect(savedAt60).toContain('Theme → ~/.sprawl · Run → .sprawl')
 
-    // Mouse click in right settings column (wide 140) on row y=2 (index 0: Branch factor) switches focus without stealing TuiAltScreen focus
+    // press / drag / release must be ignored so native terminal drag-to-select stays intact
     pane.render(140)
+    expect(
+      pane.handleMouse({
+        type: 'press',
+        button: 'left',
+        x: 80,
+        y: 2,
+        screenX: 80,
+        screenY: 5,
+        width: 140,
+        height: 30,
+        shift: false,
+        alt: false,
+        ctrl: false,
+        clickCount: 1,
+      }),
+    ).toBeUndefined()
+    expect(
+      pane.handleMouse({
+        type: 'drag',
+        button: 'left',
+        x: 85,
+        y: 2,
+        screenX: 85,
+        screenY: 5,
+        width: 140,
+        height: 30,
+        shift: false,
+        alt: false,
+        ctrl: false,
+      }),
+    ).toBeUndefined()
+    expect(pane.getFocusZone()).toBe('prompt')
+
+    // Mouse click in right settings column (wide 140) on row y=2 (index 0: Branch factor) switches focus without stealing TuiAltScreen focus
     const clickSettings = pane.handleMouse({
-      type: 'press',
+      type: 'click',
       button: 'left',
       x: 80,
       y: 2,
@@ -309,16 +343,16 @@ describe('RunConfiguratorPane', () => {
     })
     expect(clickSettings?.handled).toBe(true)
     expect(clickSettings?.focus).toBeUndefined()
+    expect(clickSettings?.capture).toBeUndefined()
     expect(pane.getFocusZone()).toBe('settings')
+    expect(pane.hasActiveSubmenu()).toBe(true)
     const settingsFocusedPlain = stripTerminalSequences(pane.render(140).join('\n'))
     expect(settingsFocusedPlain).not.toContain('Enter / ^R')
     expect(settingsFocusedPlain).toContain('^R')
 
-    // Opening a submenu (Branch factor) and clicking the prompt column dismisses the submenu cleanly (no ghost-submenu trap)
-    pane.handleInput('\r')
-    expect(pane.hasActiveSubmenu()).toBe(true)
+    // Clicking the prompt column while a submenu is open dismisses the submenu cleanly (no ghost-submenu trap)
     const clickPrompt = pane.handleMouse({
-      type: 'press',
+      type: 'click',
       button: 'left',
       x: 10,
       y: 2,
@@ -333,6 +367,7 @@ describe('RunConfiguratorPane', () => {
     })
     expect(clickPrompt?.handled).toBe(true)
     expect(clickPrompt?.focus).toBeUndefined()
+    expect(clickPrompt?.capture).toBeUndefined()
     expect(pane.getFocusZone()).toBe('prompt')
     expect(pane.hasActiveSubmenu()).toBe(false)
 
@@ -687,5 +722,46 @@ describe('RunConfiguratorPane', () => {
     pane.handleInput('\u001b[A') // back to Defaults scope
     pane.handleInput(' ') // user -> project
     expect(pane.getErrors()[0]).toContain('Failed to save config: disk full')
+  })
+
+  it('bounds settings wheel forwarding to rendered SettingsList rows so save-scope footer wheel events bubble to parent ScrollView', () => {
+    const terminal = new VirtualTerminal({ columns: 60, rows: 30 })
+    const tui = new TuiAltScreen(terminal, false, undefined, { mouse: false })
+    const theme = createExposureTheme({ color: 'truecolor' })
+    const pane = new RunConfiguratorPane(tui, makeDraft(), theme, {
+      onLaunch: () => {},
+      onSaveDefaults: () => '/tmp/.sprawl/config.json',
+    })
+    pane.focused = true
+
+    const lines = pane.render(60)
+    const settingsStart = pane.getStackedSettingsStartRow()
+    expect(settingsStart).toBeGreaterThan(0)
+    const footerRow = lines.findIndex((line) =>
+      stripTerminalSequences(line).includes('Theme → ~/.sprawl'),
+    )
+    expect(footerRow).toBeGreaterThan(settingsStart + 2)
+
+    const makeWheel = (y: number) => ({
+      type: 'wheel' as const,
+      button: 'none' as const,
+      wheelDelta: 1,
+      x: 10,
+      y,
+      screenX: 10,
+      screenY: y,
+      width: 60,
+      height: lines.length,
+      shift: false,
+      alt: false,
+      ctrl: false,
+    })
+
+    // Inside rendered SettingsList rows -> handled by SettingsList
+    expect(pane.handleMouse(makeWheel(settingsStart + 2))?.handled).toBe(true)
+    // On save-scope divider (footerRow - 1), save-scope footer (footerRow), and below -> undefined (bubbles to ScrollView)
+    expect(pane.handleMouse(makeWheel(footerRow - 1))).toBeUndefined()
+    expect(pane.handleMouse(makeWheel(footerRow))).toBeUndefined()
+    expect(pane.handleMouse(makeWheel(footerRow + 1))).toBeUndefined()
   })
 })

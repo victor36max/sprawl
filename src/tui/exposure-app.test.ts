@@ -2026,7 +2026,393 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
       }
     })
   })
+
+  it('supports end-to-end SGR mouse clicks across Dashboard rail, Urgency band, Steer dock, Confirm bars, Settings overlay, Stream, Channel, Result, outside-click dismissal, and native drag-to-select', () => {
+    const clickNeedleOnScreen = (
+      term: VirtualTerminal,
+      lines: readonly string[],
+      needle: string,
+      rowFilter?: (rowIdx: number) => boolean,
+    ): { row: number; col: number } => {
+      for (let r = 0; r < lines.length; r += 1) {
+        if (rowFilter && !rowFilter(r)) {
+          continue
+        }
+        const plain = stripTerminalSequences(lines[r] ?? '')
+        const idx = plain.indexOf(needle)
+        if (idx >= 0) {
+          sendSgrClick(term, idx + 1, r)
+          return { row: r, col: idx }
+        }
+      }
+      throw new Error(`Could not find "${needle}" on screen`)
+    }
+
+    const longToolOutput = Array.from({ length: 14 }, (_, i) => `tool-row-${String(i + 1)}`).join(
+      '\n',
+    )
+    const now = 1_735_689_620_000
+    const liveState = createRunningState({
+      canReturnToLauncher: true,
+      urgency: {
+        kind: 'critical_stall',
+        agentId: 'a1.2',
+        summary: 'No breakthroughs for 12m; ready to expand.',
+      },
+      agents: [
+        {
+          id: 'a0',
+          parentId: null,
+          depth: 0,
+          hypothesis: 'Lead orchestrator',
+          harness: 'claude',
+          status: 'running',
+          ageLabel: '10s',
+          liveActivity: {
+            phase: 'thinking',
+            phaseStartedAtMs: now - 5_000,
+            runningSinceMs: now - 10_000,
+          },
+        },
+        {
+          id: 'a1',
+          parentId: 'a0',
+          depth: 1,
+          hypothesis: 'Partitioned lock-free ring buffer',
+          harness: 'agy',
+          status: 'running',
+          isLeading: true,
+          ageLabel: '4m',
+        },
+        {
+          id: 'a1.2',
+          parentId: 'a1',
+          depth: 2,
+          hypothesis: 'Adaptive backoff queue',
+          harness: 'pi',
+          status: 'running',
+          ageLabel: '12m',
+        },
+      ],
+      streamEntries: [
+        {
+          id: 's-tc',
+          agentId: 'a1.2',
+          timestamp: '10:00:01',
+          kind: 'tool',
+          eventKind: 'tool_call',
+          toolCallId: 'c1',
+          toolName: 'bash',
+          text: 'bash bench',
+        },
+        {
+          id: 's-tr',
+          agentId: 'a1.2',
+          timestamp: '10:00:02',
+          kind: 'tool',
+          eventKind: 'tool_result',
+          toolCallId: 'c1',
+          toolName: 'bash',
+          toolOutput: longToolOutput,
+          text: longToolOutput,
+        },
+      ],
+    })
+
+    const expanded: string[] = []
+    const pruned: string[] = []
+    const steered: Array<{ scope: string; message: string }> = []
+    const guardrailUpdates: Array<Record<string, unknown>> = []
+    let returnedToLauncher = 0
+    let quitCount = 0
+
+    const term = new VirtualTerminal({ columns: 140, rows: 32 })
+    const app = new ExposureRecordTui({
+      state: liveState,
+      terminal: term,
+      initialTab: 'channel',
+      themeOptions: { color: 'truecolor', disableTerminalColorQuery: true },
+      nowMs: () => now,
+      actions: {
+        onExpand: (id) => {
+          expanded.push(id)
+        },
+        onPrune: (id) => {
+          pruned.push(id)
+        },
+        onSteer: (target, message) => {
+          steered.push({ scope: target.scope, message })
+        },
+        onUpdateGuardrails: (patch) => {
+          guardrailUpdates.push({ ...patch })
+        },
+        onReturnToLauncher: () => {
+          returnedToLauncher += 1
+        },
+        onPauseOrQuit: () => {
+          quitCount += 1
+        },
+      },
+    })
+    app.start()
+
+    // 1. Urgency band clicks: agent ID selects a1.2, [x] Expand expands a1.2, [s] Steer opens steer dock
+    expect(app.getSelectedAgentId()).toBe('a1')
+    clickNeedleOnScreen(term, app.tui.getScreenLines(), 'a1.2', (r) => r === 1)
+    app.tui.renderNow()
+    expect(app.getSelectedAgentId()).toBe('a1.2')
+
+    clickNeedleOnScreen(term, app.tui.getScreenLines(), '[x] Expand', (r) => r === 1)
+    app.tui.renderNow()
+    expect(expanded).toEqual(['a1.2'])
+
+    clickNeedleOnScreen(term, app.tui.getScreenLines(), '[s] Steer', (r) => r === 1)
+    app.tui.renderNow()
+    expect(app.isSteerOpen()).toBe(true)
+
+    // 2. SteerDock clicks: toggle target label, type message, click [Esc] Close
+    clickNeedleOnScreen(term, app.tui.getScreenLines(), '[Tab] Target')
+    app.tui.renderNow()
+    clickNeedleOnScreen(term, app.tui.getScreenLines(), '[Esc] Close')
+    app.tui.renderNow()
+    expect(app.isSteerOpen()).toBe(false)
+
+    // 3. Channel live working strip [4] Stream click switches to Stream tab
+    clickNeedleOnScreen(term, app.tui.getScreenLines(), '[4] Stream')
+    app.tui.renderNow()
+    expect(app.getActiveTab()).toBe('stream')
+
+    // 4. Stream header v Compact pill & tool card [v] collapse row toggle verbosity
+    expect(app.isStreamVerbose()).toBe(false)
+    clickNeedleOnScreen(term, app.tui.getScreenLines(), 'Compact')
+    app.tui.renderNow()
+    expect(app.isStreamVerbose()).toBe(true)
+    clickNeedleOnScreen(term, app.tui.getScreenLines(), '[v] collapse')
+    app.tui.renderNow()
+    expect(app.isStreamVerbose()).toBe(false)
+    clickNeedleOnScreen(term, app.tui.getScreenLines(), '[v] expand')
+    app.tui.renderNow()
+    expect(app.isStreamVerbose()).toBe(true)
+
+    // 5. Bottom action rail: click p Prune -> opens PruneConfirmBar -> click OUTSIDE confirm bar cancels cleanly!
+    clickNeedleOnScreen(term, app.tui.getScreenLines(), 'Prune', (r) => r === 31)
+    app.tui.renderNow()
+    expect(app.isPruneConfirmOpen()).toBe(true)
+    sendSgrClick(term, 5, 0) // click top strip outside confirm bar
+    app.tui.renderNow()
+    expect(app.isPruneConfirmOpen()).toBe(false)
+    expect(pruned).toEqual([])
+
+    // Reopen Prune via rail and click y Yes -> confirms prune
+    clickNeedleOnScreen(term, app.tui.getScreenLines(), 'Prune', (r) => r === 31)
+    app.tui.renderNow()
+    clickNeedleOnScreen(term, app.tui.getScreenLines(), 'Yes', (r) => r === 31)
+    app.tui.renderNow()
+    expect(app.isPruneConfirmOpen()).toBe(false)
+    expect(pruned).toEqual(['a1.2'])
+
+    // 6. Bottom rail click c Config -> opens SettingsOverlay -> click Max concurrent + preset 8 + Apply -> click OUTSIDE overlay dismisses it!
+    clickNeedleOnScreen(term, app.tui.getScreenLines(), 'Config', (r) => r === 31)
+    app.tui.renderNow()
+    expect(app.isSettingsOverlayOpen()).toBe(true)
+    clickNeedleOnScreen(term, app.tui.getScreenLines(), 'Max concurrent')
+    app.tui.renderNow()
+    clickNeedleOnScreen(term, app.tui.getScreenLines(), '[8]')
+    app.tui.renderNow()
+    clickNeedleOnScreen(term, app.tui.getScreenLines(), '[Enter] Apply')
+    app.tui.renderNow()
+    expect(guardrailUpdates).toEqual([{ maxConcurrent: 8 }])
+
+    // Clicking outside SettingsOverlay on top-left corner (0, 0) dismisses overlay cleanly
+    sendSgrClick(term, 0, 0)
+    app.tui.renderNow()
+    expect(app.isSettingsOverlayOpen()).toBe(false)
+
+    // 7. Native drag-to-select clipboard copy works without being hijacked by mouse handlers
+    term.sendInput('\u001b[<0;5;5M')
+    term.sendInput('\u001b[<32;15;5M')
+    term.sendInput('\u001b[<0;15;5m')
+    app.tui.renderNow()
+    expect(app.tui.hasActiveSelection()).toBe(true)
+
+    // 8. Click n Launcher on bottom rail -> ReturnToLauncherConfirmBar -> click outside cancels, click Yes returns
+    clickNeedleOnScreen(term, app.tui.getScreenLines(), 'Launcher', (r) => r === 31)
+    app.tui.renderNow()
+    expect(app.isReturnConfirmOpen()).toBe(true)
+    sendSgrClick(term, 5, 0)
+    app.tui.renderNow()
+    expect(app.isReturnConfirmOpen()).toBe(false)
+    expect(returnedToLauncher).toBe(0)
+
+    // 9. Completed run with [5] Result tab: click Result footer [f] Follow up, [1-4] Browse, [q] Exit
+    app.updateState(
+      createRunningState({
+        status: 'completed',
+        canReturnToLauncher: true,
+        completion: {
+          outcome: 'completed',
+          winnerAgentId: 'a0',
+          winnerSummary: 'All benchmarks passed.',
+          reportPath: '/tmp/sprawl/SPRAWL_REPORT.md',
+          resumeCommand: 'sprawl resume run-1',
+        },
+      }),
+    )
+    app.selectPane('result')
+    app.tui.renderNow()
+    clickNeedleOnScreen(term, app.tui.getScreenLines(), 'Ask a0 a follow-up')
+    app.tui.renderNow()
+    expect(app.isFollowUpOpen()).toBe(true)
+    clickNeedleOnScreen(term, app.tui.getScreenLines(), '[Esc] Close')
+    app.tui.renderNow()
+    expect(app.isFollowUpOpen()).toBe(false)
+
+    clickNeedleOnScreen(term, app.tui.getScreenLines(), '[1-4]')
+    app.tui.renderNow()
+    expect(app.getActiveTab()).toBe('channel')
+
+    // Click q Quit on bottom rail
+    clickNeedleOnScreen(term, app.tui.getScreenLines(), 'Quit', (r) => r === 31)
+    expect(quitCount).toBe(1)
+    expect(steered).toEqual([])
+    app.stop(false)
+  })
+
+  it('handles rapid SGR double-clicks in SettingsOverlayComponent and SteerDockComponent without TuiAltScreen word-selection swallowing the second click', () => {
+    const clickNeedle = (term: VirtualTerminal, lines: readonly string[], needle: string): void => {
+      for (let r = 0; r < lines.length; r += 1) {
+        const plain = stripTerminalSequences(lines[r] ?? '')
+        const idx = plain.indexOf(needle)
+        if (idx >= 0) {
+          sendSgrClick(term, idx + 1, r)
+          return
+        }
+      }
+      throw new Error(`Could not find "${needle}" on screen`)
+    }
+
+    const term = new VirtualTerminal({ columns: 140, rows: 32 })
+    const savedScopes: string[] = []
+    const app = new ExposureRecordTui({
+      state: createRunningState({
+        settings: {
+          workspaceMode: 'worktree',
+          sandbox: false,
+          activePoolNames: ['agy', 'pi'],
+          defaultSaveScope: 'project',
+        },
+      }),
+      terminal: term,
+      themeOptions: {
+        color: 'truecolor',
+        mode: 'dark',
+        appearance: 'dark',
+        disableTerminalColorQuery: true,
+      },
+      actions: {
+        onSaveDefaults: (scope) => {
+          savedScopes.push(scope)
+          return '.sprawl/config.json'
+        },
+      },
+    })
+    app.start()
+
+    // 1. SettingsOverlayComponent rapid double-clicks on Theme, Defaults scope, and InlineValueEditor [Tab/↑↓] Preset
+    term.sendInput('c')
+    app.tui.renderNow()
+    expect(app.isSettingsOverlayOpen()).toBe(true)
+    expect(app.getThemePreference()).toBe('dark')
+
+    // Rapid double-click on Theme cycles dark -> light -> auto without triggering word selection
+    clickNeedle(term, app.tui.getScreenLines(), 'Theme')
+    app.tui.renderNow()
+    expect(app.getThemePreference()).toBe('light')
+    clickNeedle(term, app.tui.getScreenLines(), 'Theme')
+    app.tui.renderNow()
+    expect(app.getThemePreference()).toBe('auto')
+    expect(app.tui.hasActiveSelection()).toBe(false)
+
+    // Rapid double-click on Defaults scope toggles project -> user -> project
+    clickNeedle(term, app.tui.getScreenLines(), 'Defaults scope')
+    app.tui.renderNow()
+    expect(app.tui.getScreenLines().map(stripTerminalSequences).join('\n')).toContain(
+      'user (~/.sprawl)',
+    )
+    clickNeedle(term, app.tui.getScreenLines(), 'Defaults scope')
+    app.tui.renderNow()
+    expect(app.tui.getScreenLines().map(stripTerminalSequences).join('\n')).toContain(
+      'project (.sprawl)',
+    )
+    expect(app.tui.hasActiveSelection()).toBe(false)
+
+    // Open Max concurrent InlineValueEditorSubmenu (initial=6, presets=['2','4','6','8','12']) and rapid double-click [Tab/↑↓] Preset -> 8 -> 12
+    clickNeedle(term, app.tui.getScreenLines(), 'Max concurrent')
+    app.tui.renderNow()
+    clickNeedle(term, app.tui.getScreenLines(), '[Tab/↑↓] Preset')
+    app.tui.renderNow()
+    expect(app.tui.getScreenLines().map(stripTerminalSequences).join('\n')).toContain('▸ 8')
+    clickNeedle(term, app.tui.getScreenLines(), '[Tab/↑↓] Preset')
+    app.tui.renderNow()
+    expect(app.tui.getScreenLines().map(stripTerminalSequences).join('\n')).toContain('▸ 12')
+    expect(app.tui.hasActiveSelection()).toBe(false)
+
+    // Close submenu and overlay cleanly
+    clickNeedle(term, app.tui.getScreenLines(), '[Esc] Back')
+    app.tui.renderNow()
+    clickNeedle(term, app.tui.getScreenLines(), '[Esc] Close')
+    app.tui.renderNow()
+    expect(app.isSettingsOverlayOpen()).toBe(false)
+
+    // 2. SteerDockComponent rapid double-clicks on #global / agent label and [Tab] Target
+    app.openSteer('global')
+    app.tui.renderNow()
+    expect(app.isSteerOpen()).toBe(true)
+
+    // Rapid double-click on [Tab] Target cycles #global -> a1.2 -> #global
+    clickNeedle(term, app.tui.getScreenLines(), '[Tab] Target')
+    app.tui.renderNow()
+    expect(app.tui.getScreenLines().map(stripTerminalSequences).join('\n')).toContain(
+      'STEER → a1.2',
+    )
+    clickNeedle(term, app.tui.getScreenLines(), '[Tab] Target')
+    app.tui.renderNow()
+    expect(app.tui.getScreenLines().map(stripTerminalSequences).join('\n')).toContain(
+      'STEER → #global',
+    )
+    expect(app.tui.hasActiveSelection()).toBe(false)
+
+    // Rapid double-click on target token itself (#global -> a1.2 -> #global)
+    const headerRow = app.tui
+      .getScreenLines()
+      .findIndex((line) => stripTerminalSequences(line).includes('STEER → #global'))
+    expect(headerRow).toBeGreaterThan(0)
+    const targetCol = stripTerminalSequences(app.tui.getScreenLines()[headerRow] ?? '').indexOf(
+      '#global',
+    )
+    sendSgrClick(term, targetCol + 1, headerRow)
+    app.tui.renderNow()
+    expect(app.tui.getScreenLines().map(stripTerminalSequences).join('\n')).toContain(
+      'STEER → a1.2',
+    )
+    sendSgrClick(term, targetCol + 1, headerRow)
+    app.tui.renderNow()
+    expect(app.tui.getScreenLines().map(stripTerminalSequences).join('\n')).toContain(
+      'STEER → #global',
+    )
+    expect(app.tui.hasActiveSelection()).toBe(false)
+
+    expect(savedScopes).toEqual([])
+    app.stop(false)
+  })
 })
+
+function sendSgrClick(term: VirtualTerminal, x: number, y: number): void {
+  const col = String(x + 1)
+  const row = String(y + 1)
+  term.sendInput(`\u001b[<0;${col};${row}M`)
+  term.sendInput(`\u001b[<0;${col};${row}m`)
+}
 
 function assertFullRowBackgroundCoverage(line: string, expectedWidth: number): void {
   let bgActive = false

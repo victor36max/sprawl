@@ -7,6 +7,7 @@ import {
 import {
   buildStreamBlocks,
   StreamActivityFooterComponent,
+  StreamHeaderStripComponent,
   StreamInspectorView,
 } from './stream-view'
 import { createExposureTheme } from './theme'
@@ -901,5 +902,235 @@ describe('tui/stream-view', () => {
       )
       expect(footer.isVisible()).toBe(false)
     }
+  })
+
+  it('handles left-click on StreamHeaderStripComponent toggle pill and StreamInspectorView [v] expand / [v] collapse tool card rows', () => {
+    const theme = createExposureTheme({ color: 'truecolor' })
+    const longOutput = Array.from({ length: 14 }, (_, i) => `tool-out-line-${String(i + 1)}`).join(
+      '\n',
+    )
+    const state = makeState([
+      {
+        id: 'tc-1',
+        agentId: 'a1',
+        timestamp: '10:00:01',
+        kind: 'tool',
+        eventKind: 'tool_call',
+        toolCallId: 'call-1',
+        toolName: 'bash',
+        text: 'bash run',
+      },
+      {
+        id: 'tr-1',
+        agentId: 'a1',
+        timestamp: '10:00:02',
+        kind: 'tool',
+        eventKind: 'tool_result',
+        toolCallId: 'call-1',
+        toolName: 'bash',
+        toolOutput: longOutput,
+        text: longOutput,
+      },
+    ])
+
+    let headerToggles = 0
+    const header = new StreamHeaderStripComponent(state, state.agents[0], theme, () => {
+      headerToggles += 1
+    })
+    for (const width of [48, 60, 90, 140]) {
+      const headerPlain = stripTerminalSequences(header.render(width)[0] ?? '')
+      const label = width >= 54 ? 'Compact' : 'Cmp'
+      const col = headerPlain.indexOf(label)
+      expect(col).toBeGreaterThan(0)
+      expect(header.isToggleAtColumn(col)).toBe(true)
+      expect(header.isToggleAtColumn(2)).toBe(false)
+      // press/drag ignored
+      expect(
+        header.handleMouse({
+          type: 'press',
+          button: 'left',
+          x: col,
+          y: 0,
+          screenX: col,
+          screenY: 2,
+          width,
+          height: 1,
+          shift: false,
+          alt: false,
+          ctrl: false,
+        }),
+      ).toBeUndefined()
+      const res = header.handleMouse({
+        type: 'click',
+        button: 'left',
+        x: col,
+        y: 0,
+        screenX: col,
+        screenY: 2,
+        width,
+        height: 1,
+        shift: false,
+        alt: false,
+        ctrl: false,
+      })
+      expect(res?.handled).toBe(true)
+      expect(res?.capture).toBeUndefined()
+    }
+    expect(headerToggles).toBe(4)
+
+    // Clicking [v] expand on truncated tool card toggles to verbose, and clicking [v] collapse collapses back
+    const view = new StreamInspectorView(state, state.agents[0], theme, { includeHeader: false })
+    const compactLines = view.render(90)
+    const expandRow = compactLines.findIndex((line) =>
+      stripTerminalSequences(line).includes('[v] expand'),
+    )
+    expect(expandRow).toBeGreaterThan(0)
+    const expandCol = stripTerminalSequences(compactLines[expandRow] ?? '').indexOf('[v] expand')
+    const expandRes = view.handleMouse({
+      type: 'click',
+      button: 'left',
+      x: expandCol + 2,
+      y: expandRow,
+      screenX: expandCol + 2,
+      screenY: expandRow,
+      width: 90,
+      height: 20,
+      shift: false,
+      alt: false,
+      ctrl: false,
+    })
+    expect(expandRes?.handled).toBe(true)
+    expect(expandRes?.capture).toBeUndefined()
+    expect(view.isVerbose()).toBe(true)
+
+    const verboseLines = view.render(90)
+    const collapseRow = verboseLines.findIndex((line) =>
+      stripTerminalSequences(line).includes('[v] collapse'),
+    )
+    expect(collapseRow).toBeGreaterThan(0)
+    const collapseCol = stripTerminalSequences(verboseLines[collapseRow] ?? '').indexOf(
+      '[v] collapse',
+    )
+    expect(
+      view.handleMouse({
+        type: 'click',
+        button: 'left',
+        x: collapseCol + 2,
+        y: collapseRow,
+        screenX: collapseCol + 2,
+        screenY: collapseRow,
+        width: 90,
+        height: 20,
+        shift: false,
+        alt: false,
+        ctrl: false,
+      })?.handled,
+    ).toBe(true)
+    expect(view.isVerbose()).toBe(false)
+  })
+
+  it('does not treat literal [v] expand or [v] collapse inside tool output as clickable toggle rows', () => {
+    const theme = createExposureTheme({ color: 'truecolor' })
+    const literalLine = 'stdout: press [v] expand or [v] collapse in help text'
+    const state = makeState([
+      {
+        id: 'e-lit-1',
+        agentId: 'a1',
+        timestamp: '10:00:01',
+        kind: 'tool',
+        eventKind: 'tool_call',
+        toolCallId: 'tc-lit-short',
+        toolName: 'bash',
+        text: 'echo help',
+      },
+      {
+        id: 'e-lit-2',
+        agentId: 'a1',
+        timestamp: '10:00:02',
+        kind: 'tool',
+        eventKind: 'tool_result',
+        toolCallId: 'tc-lit-short',
+        toolName: 'bash',
+        toolOutput: literalLine,
+        text: literalLine,
+      },
+      {
+        id: 'e-lit-3',
+        agentId: 'a1',
+        timestamp: '10:00:03',
+        kind: 'tool',
+        eventKind: 'tool_call',
+        toolCallId: 'tc-lit-long',
+        toolName: 'bash',
+        text: 'cat log',
+      },
+      {
+        id: 'e-lit-4',
+        agentId: 'a1',
+        timestamp: '10:00:04',
+        kind: 'tool',
+        eventKind: 'tool_result',
+        toolCallId: 'tc-lit-long',
+        toolName: 'bash',
+        toolOutput: [literalLine, 'line 2', 'line 3', 'line 4', 'line 5', 'line 6', 'line 7'].join(
+          '\n',
+        ),
+        text: 'log output',
+      },
+    ])
+
+    const view = new StreamInspectorView(state, state.agents[0], theme, { includeHeader: false })
+    const lines = view.render(90)
+
+    // Both cards render the literal stdout line; clicking EITHER literal line must NOT toggle verbose
+    const literalRows = lines
+      .map((line, idx) => ({ idx, plain: stripTerminalSequences(line) }))
+      .filter(({ plain }) => plain.includes('stdout: press [v] expand'))
+    expect(literalRows).toHaveLength(2)
+
+    for (const row of literalRows) {
+      const col = row.plain.indexOf('[v] expand')
+      expect(
+        view.handleMouse({
+          type: 'click',
+          button: 'left',
+          x: col + 2,
+          y: row.idx,
+          screenX: col + 2,
+          screenY: row.idx,
+          width: 90,
+          height: 24,
+          shift: false,
+          alt: false,
+          ctrl: false,
+        }),
+      ).toBeUndefined()
+      expect(view.isVerbose()).toBe(false)
+    }
+
+    // The real truncation footer row emitted by renderToolCard IS clickable
+    const realToggleRow = lines.findIndex(
+      (line) =>
+        stripTerminalSequences(line).includes('more lines') ||
+        stripTerminalSequences(line).includes('lines · [v] expand'),
+    )
+    expect(realToggleRow).toBeGreaterThan(0)
+    const toggleCol = stripTerminalSequences(lines[realToggleRow] ?? '').indexOf('[v] expand')
+    expect(
+      view.handleMouse({
+        type: 'click',
+        button: 'left',
+        x: toggleCol + 2,
+        y: realToggleRow,
+        screenX: toggleCol + 2,
+        screenY: realToggleRow,
+        width: 90,
+        height: 24,
+        shift: false,
+        alt: false,
+        ctrl: false,
+      })?.handled,
+    ).toBe(true)
+    expect(view.isVerbose()).toBe(true)
   })
 })
