@@ -395,6 +395,7 @@ function handleCodexRecord(
 
 export class CodexDriver implements CliDriver {
   readonly kind = 'codex' as const
+  readonly supportsLiveSteer = false as const
   private readonly defaultCommand: string
   private readonly probeTimeoutMs: number | undefined
   private readonly probeEnv: Record<string, string> | undefined
@@ -677,6 +678,7 @@ export class CodexDriver implements CliDriver {
       get sessionId(): string | undefined {
         return sessionState.sessionId
       },
+      supportsLiveSteer: false,
       sendTurn,
       interrupt,
       events(): AsyncIterable<AgentTurnEvent> {

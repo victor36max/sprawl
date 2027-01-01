@@ -52,6 +52,11 @@ export interface AgentTurnEvent {
 export interface AgentSessionHandle {
   readonly pid: number | undefined
   readonly sessionId: string | undefined
+  /**
+   * Whether this session's underlying harness protocol supports safe mid-turn
+   * live steering without aborting the active turn.
+   */
+  readonly supportsLiveSteer?: boolean
   sendTurn(message: string): Promise<void>
   /**
    * Attempts to deliver a steering message live into an in-flight turn.
@@ -76,8 +81,54 @@ export interface CliAvailabilityResult {
 
 export interface CliDriver {
   readonly kind: HarnessProfile['harness']
+  /**
+   * Declarative capability flag indicating whether sessions started by this
+   * driver support safe live mid-turn `steer(message)` without aborting.
+   */
+  readonly supportsLiveSteer?: boolean
   checkAvailable(): Promise<CliAvailabilityResult>
   start(options: AgentStartOptions, profile: HarnessProfile): Promise<AgentSessionHandle>
+}
+
+/**
+ * Audited live mid-turn `steer()` support by built-in harness kind:
+ * - `pi`: native `--mode rpc` `{ type: "steer" }` command with explicit ACK.
+ * - `claude`: bidirectional `--input-format stream-json` `SDKUserMessage` (`priority: "next"`).
+ * - `agy`: `stream-json` processes sequential turns only (no mid-turn steer frame).
+ * - `codex`: `codex exec` reads stdin to EOF before turn start (one-shot per turn).
+ * - `opencode`: `opencode run --standalone` reads stdin to EOF before turn start (one-shot per turn).
+ * - `shell`: generic per-turn subprocess adapter.
+ */
+export const DEFAULT_LIVE_STEER_SUPPORT_BY_HARNESS: Readonly<Record<HarnessKind, boolean>> = {
+  pi: true,
+  claude: true,
+  agy: false,
+  codex: false,
+  opencode: false,
+  shell: false,
+}
+
+const LIVE_STEER_BY_HARNESS_MAP: ReadonlyMap<string, boolean> = new Map(
+  Object.entries(DEFAULT_LIVE_STEER_SUPPORT_BY_HARNESS),
+)
+
+export function harnessSupportsLiveSteer(harness: string): boolean {
+  return LIVE_STEER_BY_HARNESS_MAP.get(harness) === true
+}
+
+export function driverSupportsLiveSteer(
+  driver: Pick<CliDriver, 'kind' | 'supportsLiveSteer'>,
+): boolean {
+  return driver.supportsLiveSteer ?? harnessSupportsLiveSteer(driver.kind)
+}
+
+export function sessionSupportsLiveSteer(
+  handle: Pick<AgentSessionHandle, 'supportsLiveSteer' | 'steer'>,
+): boolean {
+  if (typeof handle.supportsLiveSteer === 'boolean') {
+    return handle.supportsLiveSteer
+  }
+  return typeof handle.steer === 'function'
 }
 
 export function buildAgentEnv(

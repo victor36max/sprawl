@@ -49,6 +49,7 @@ export interface AgentNodeView {
   readonly angle?: string
   readonly harness: string
   readonly profileName?: string
+  readonly supportsLiveSteer?: boolean
   readonly status: AgentStatus
   readonly isLeading?: boolean
   readonly isStalled?: boolean

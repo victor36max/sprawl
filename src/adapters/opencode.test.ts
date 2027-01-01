@@ -396,6 +396,7 @@ process.exit(0)
     )
 
     const driver = createOpenCodeDriver({ command: fakeCli })
+    expect(driver.supportsLiveSteer).toBe(false)
     const handle = trackHandle(
       await driver.start(
         createBaseOptions(dir, {
@@ -411,6 +412,8 @@ process.exit(0)
         },
       ),
     )
+    expect(handle.supportsLiveSteer).toBe(false)
+    expect('steer' in handle).toBe(false)
 
     const iterator = handle.events()[Symbol.asyncIterator]()
     const turn1 = await collectUntil(iterator, (event) => event.type === 'turn_complete')

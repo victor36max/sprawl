@@ -2927,4 +2927,109 @@ describe('TuiOrchestratorBridge', () => {
     expect(frame).not.toContain('[exp]')
     bridge.stop(false)
   })
+
+  it('projects liveSteerByAgent from orchestrator snapshot into ExposureState and switches Composer cue dynamically', () => {
+    const store = createStore()
+    const created = store.createRun({
+      id: 'run-bridge-live-steer',
+      prompt: 'Compare live steer vs queued harness cue',
+      mode: 'non-repo',
+      rootPath: '/tmp/bridge-steer',
+      branchFactor: 2,
+      maxConcurrent: 3,
+      maxAgents: 6,
+      maxDepth: 2,
+    })
+    store.updateRunStatus(created.run.id, 'running')
+
+    const a0 = store.createAgent({
+      id: 'a0',
+      runId: created.run.id,
+      parentId: null,
+      depth: 0,
+      role: 'worker',
+      hypothesis: 'Lead on claude',
+      angle: 'Lead',
+      profileName: 'claude',
+      harness: 'claude',
+      status: 'running',
+      workspacePath: '/tmp/bridge-steer/a0',
+      scopedChannelId: created.channels.rootScoped.id,
+    })
+    store.createAgent({
+      id: 'a1',
+      runId: created.run.id,
+      parentId: 'a0',
+      depth: 1,
+      role: 'worker',
+      hypothesis: 'Explorer on codex',
+      angle: 'Codex branch',
+      profileName: 'codex',
+      harness: 'codex',
+      status: 'running',
+      workspacePath: '/tmp/bridge-steer/a1',
+      scopedChannelId: created.channels.rootScoped.id,
+    })
+
+    const orchestrator: TuiBridgeOptions['orchestrator'] = {
+      onEvent: () => () => {},
+      getRunId: () => created.run.id,
+      getSnapshot: () => ({
+        run: store.getRun(created.run.id)!,
+        agents: store.listAgents(created.run.id),
+        activeSlots: 2,
+        maxConcurrent: 3,
+        queuedCount: 0,
+        totalAgents: 2,
+        maxAgents: 6,
+        maxDepthReached: 1,
+        maxDepth: 2,
+        totalTokensIn: 0,
+        totalTokensOut: 0,
+        totalCostUsd: 0,
+        elapsedMs: 5_000,
+        mcpBaseUrl: null,
+        liveSteerByAgent: { a0: true, a1: false },
+      }),
+      steer: vi.fn(async () => {
+        throw new Error('unused')
+      }),
+      pruneBranch: vi.fn(async () => []),
+      expandAgent: vi.fn(async () => ({
+        parent: a0,
+        scopedChannel: created.channels.rootScoped,
+        children: [],
+        remainingAgentBudget: 4,
+      })),
+      pause: vi.fn(async () => {}),
+      cancel: vi.fn(async () => {}),
+    }
+
+    const terminal = new VirtualTerminal({ columns: 120, rows: 28 })
+    const bridge = new TuiOrchestratorBridge({
+      store,
+      orchestrator,
+      initialRunId: created.run.id,
+      terminal,
+      themeOptions: { color: 'none' },
+      writeOutput: () => {},
+      tickIntervalMs: 0,
+    })
+    bridge.start()
+
+    const byId = new Map(bridge.app.getState().agents.map((a) => [a.id, a]))
+    expect(byId.get('a0')?.supportsLiveSteer).toBe(true)
+    expect(byId.get('a1')?.supportsLiveSteer).toBe(false)
+
+    // Targeting a0 (claude, supportsLiveSteer: true) displays Steer live
+    const frameA0 = bridge.app.renderFrame(120, 28).map(stripTerminalSequences).join('\n')
+    expect(frameA0).toContain('[Enter] Steer live · [Esc] Interrupt')
+
+    // Targeting @a1 (codex, supportsLiveSteer: false) switches Composer cue to Queue next · [Esc] Interrupt
+    bridge.app.getComposerDock().setText('@a1 check cache key')
+    const frameA1 = bridge.app.renderFrame(120, 28).map(stripTerminalSequences).join('\n')
+    expect(frameA1).toContain('[Enter] Queue next · [Esc] Interrupt')
+
+    bridge.stop(false)
+  })
 })

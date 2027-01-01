@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { rm, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import {
@@ -154,6 +155,37 @@ export function buildClaudeUserMessage(content: string): {
   }
 }
 
+export interface ClaudeSteerMessage {
+  readonly type: 'user'
+  readonly message: { readonly role: 'user'; readonly content: string }
+  readonly parent_tool_use_id: null
+  readonly uuid: string
+  readonly priority: 'next'
+  readonly origin: { readonly kind: 'human' }
+}
+
+/**
+ * Builds an official Claude Code `SDKUserMessage` for safe live mid-turn steering
+ * over `--input-format stream-json`: `priority: "next"` delivers after active tool
+ * calls finish without aborting or corrupting partial tool execution.
+ */
+export function buildClaudeSteerMessage(
+  content: string,
+  uuid: string = randomUUID(),
+): ClaudeSteerMessage {
+  return {
+    type: 'user',
+    message: {
+      role: 'user',
+      content,
+    },
+    parent_tool_use_id: null,
+    uuid,
+    priority: 'next',
+    origin: { kind: 'human' },
+  }
+}
+
 function extractTextFromClaudeContent(content: unknown): string {
   if (typeof content === 'string') {
     return content
@@ -189,6 +221,8 @@ function extractToolResultText(content: unknown): string | undefined {
 
 interface ClaudeParserState {
   sessionId: string | undefined
+  inTurn: boolean
+  pendingSteerUuids: Set<string>
   prevCumulativeCostUsd: number
   emittedTextThisTurn: boolean
   streamedTextInAssistantMsg: boolean
@@ -201,6 +235,8 @@ function createInitialClaudeParserState(initialSessionId?: string): ClaudeParser
   return {
     sessionId:
       initialSessionId !== undefined && initialSessionId.length > 0 ? initialSessionId : undefined,
+    inTurn: false,
+    pendingSteerUuids: new Set<string>(),
     prevCumulativeCostUsd: 0,
     emittedTextThisTurn: false,
     streamedTextInAssistantMsg: false,
@@ -211,6 +247,8 @@ function createInitialClaudeParserState(initialSessionId?: string): ClaudeParser
 }
 
 function resetClaudeTurnParserState(state: ClaudeParserState): void {
+  state.inTurn = false
+  state.pendingSteerUuids.clear()
   state.emittedTextThisTurn = false
   state.streamedTextInAssistantMsg = false
   state.lastAssistantText = ''
@@ -481,22 +519,51 @@ function handleClaudeRecord(
           ? state.lastAssistantText
           : undefined
 
-    emit({
-      type: 'turn_complete',
-      ...(finalText !== undefined ? { text: finalText } : {}),
-      raw: record,
-    })
+    if (Array.isArray(record['user_message_uuids'])) {
+      for (const id of record['user_message_uuids']) {
+        if (typeof id === 'string') {
+          state.pendingSteerUuids.delete(id)
+        }
+      }
+    }
+    if (typeof record['user_message_uuid'] === 'string') {
+      state.pendingSteerUuids.delete(record['user_message_uuid'])
+    }
+
+    const queuedTurnCount = readFiniteNumber(record['queued_turn_count'])
+    const hasQueuedSteerFollowOn =
+      !isError &&
+      queuedTurnCount !== undefined &&
+      queuedTurnCount > 0 &&
+      state.pendingSteerUuids.size > 0
 
     state.emittedTextThisTurn = false
     state.streamedTextInAssistantMsg = false
     state.lastAssistantText = ''
     state.announcedToolCallIds.clear()
     state.toolNamesById.clear()
+
+    if (hasQueuedSteerFollowOn) {
+      // A mid-turn steer arrived just as this turn ended; Claude Code reports it queued
+      // (`queued_turn_count > 0`) and immediately begins answering it, so keep the turn active.
+      state.inTurn = true
+      return
+    }
+
+    state.inTurn = false
+    state.pendingSteerUuids.clear()
+
+    emit({
+      type: 'turn_complete',
+      ...(finalText !== undefined ? { text: finalText } : {}),
+      raw: record,
+    })
   }
 }
 
 export class ClaudeDriver implements CliDriver {
   readonly kind = 'claude' as const
+  readonly supportsLiveSteer = true as const
   private readonly defaultCommand: string
   private readonly probeTimeoutMs: number | undefined
   private readonly probeEnv: Record<string, string> | undefined
@@ -572,7 +639,37 @@ export class ClaudeDriver implements CliDriver {
           ...(options.stopGraceMs !== undefined ? { stopGraceMs: options.stopGraceMs } : {}),
         })
       })
-      await writeJsonLine(targetManaged.child.stdin, buildClaudeUserMessage(message))
+      parserState.inTurn = true
+      try {
+        await writeJsonLine(targetManaged.child.stdin, buildClaudeUserMessage(message))
+      } catch (error) {
+        parserState.inTurn = false
+        throw error
+      }
+    }
+
+    const steer = async (message: string): Promise<boolean> => {
+      if (
+        session.isStoppedByCaller ||
+        session.isClosed ||
+        session.isInterruptInFlight ||
+        !parserState.inTurn
+      ) {
+        return false
+      }
+      const targetManaged = session.activeManaged
+      if (targetManaged === undefined || !targetManaged.isRunning) {
+        return false
+      }
+      const steerPayload = buildClaudeSteerMessage(message)
+      parserState.pendingSteerUuids.add(steerPayload.uuid)
+      try {
+        await writeJsonLine(targetManaged.child.stdin, steerPayload)
+        return true
+      } catch {
+        parserState.pendingSteerUuids.delete(steerPayload.uuid)
+        return false
+      }
     }
 
     if (options.initialPrompt.length > 0) {
@@ -597,7 +694,9 @@ export class ClaudeDriver implements CliDriver {
       get sessionId(): string | undefined {
         return parserState.sessionId
       },
+      supportsLiveSteer: true,
       sendTurn,
+      steer,
       async interrupt(): Promise<void> {
         await session.interrupt()
       },

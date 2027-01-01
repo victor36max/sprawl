@@ -336,6 +336,8 @@ export interface OrchestratorSnapshot {
   readonly totalCostUsd: number
   readonly elapsedMs: number
   readonly mcpBaseUrl: string | null
+  /** Live mid-turn steering capability per worker agent ID (`true` when live `steer()` is supported). */
+  readonly liveSteerByAgent?: Readonly<Record<string, boolean>>
 }
 
 export interface FollowUpOptions {

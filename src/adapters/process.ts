@@ -577,6 +577,7 @@ export interface InterruptibleNdjsonSession {
   readonly activeManaged: ManagedProcess | undefined
   readonly isStoppedByCaller: boolean
   readonly isClosed: boolean
+  readonly isInterruptInFlight: boolean
   readonly hasRunningProcess: boolean
   readonly canRespawn: boolean
   attach(managed: ManagedProcess): void
@@ -815,6 +816,9 @@ export function createInterruptibleNdjsonSession(
     },
     get isClosed(): boolean {
       return closed
+    },
+    get isInterruptInFlight(): boolean {
+      return interruptInFlight !== undefined
     },
     get hasRunningProcess(): boolean {
       return activeManaged !== undefined && activeManaged.isRunning

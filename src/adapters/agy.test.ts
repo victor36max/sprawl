@@ -433,6 +433,7 @@ process.stdin.on('end', () => {
     await mkdir(ws, { recursive: true })
 
     const driver = createAgyDriver({ command: fakeAgy })
+    expect(driver.supportsLiveSteer).toBe(false)
     const handle = trackHandle(
       await driver.start(createBaseOptions(ws, { sandbox: true }), {
         name: 'agy-test',
@@ -441,6 +442,8 @@ process.stdin.on('end', () => {
         effort: 'low',
       }),
     )
+    expect(handle.supportsLiveSteer).toBe(false)
+    expect('steer' in handle).toBe(false)
 
     const iterator = handle.events()[Symbol.asyncIterator]()
     const turn1Events = await collectUntil(iterator, (event) => event.type === 'turn_complete')

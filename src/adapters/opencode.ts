@@ -364,6 +364,7 @@ function handleOpenCodeRecord(
 
 export class OpenCodeDriver implements CliDriver {
   readonly kind = 'opencode' as const
+  readonly supportsLiveSteer = false as const
   private readonly defaultCommand: string
   private readonly probeTimeoutMs: number | undefined
   private readonly probeEnv: Record<string, string> | undefined
@@ -637,6 +638,7 @@ export class OpenCodeDriver implements CliDriver {
       get sessionId(): string | undefined {
         return sessionState.sessionId
       },
+      supportsLiveSteer: false,
       sendTurn,
       interrupt,
       events(): AsyncIterable<AgentTurnEvent> {

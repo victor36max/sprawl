@@ -14,6 +14,7 @@ import {
   listActiveChildAgents,
   MAX_COMPOSER_INPUT_ROWS,
   parseComposerInput,
+  resolveComposerDeliveryCue,
 } from './composer-dock'
 import { createExposureTheme, type ExposureAppearance, type ExposureColorMode } from './theme'
 import type { ComposerSubmitPayload, ExposureState } from './types'
@@ -281,8 +282,9 @@ describe('ComposerDockComponent', () => {
     const headerPlain = stripTerminalSequences(lines[0] ?? '')
     expect(headerPlain).toContain('To: a0 ▾')
     expect(headerPlain).toContain('▒▓')
-    expect(headerPlain).toContain('[Esc] Stop')
-    expect(headerPlain).toContain('[Esc×2] Stop all (2)')
+    expect(headerPlain).toContain('[Enter] Steer live')
+    expect(headerPlain).toContain('[Esc] Interrupt')
+    expect(headerPlain).toContain('[Esc×2] Stop All (2)')
 
     // Click To: a0 ▾ -> cycles to a1 -> a2 -> a0
     const pillCol = headerPlain.indexOf('To: a0 ▾')
@@ -302,8 +304,8 @@ describe('ComposerDockComponent', () => {
     })
     expect(h.dock.getRecipientTarget()).toBe('a1')
 
-    // Click [Esc] Stop
-    const stopCol = headerPlain.indexOf('[Esc] Stop')
+    // Click [Esc] Interrupt
+    const stopCol = headerPlain.indexOf('[Esc] Interrupt')
     h.dock.handleMouse({
       type: 'click',
       button: 'left',
@@ -319,8 +321,8 @@ describe('ComposerDockComponent', () => {
     })
     expect(h.getInterruptCalls()).toBe(1)
 
-    // Click [Esc×2] Stop all (2)
-    const stopAllCol = headerPlain.indexOf('[Esc×2] Stop all (2)')
+    // Click [Esc×2] Stop All (2)
+    const stopAllCol = headerPlain.indexOf('[Esc×2] Stop All (2)')
     h.dock.handleMouse({
       type: 'click',
       button: 'left',
@@ -493,7 +495,7 @@ describe('ComposerDockComponent', () => {
     ])
   })
 
-  it('keeps clickable Send alongside Stop and Stop all (N) when lead and children are busy at wide and medium widths', () => {
+  it('keeps clickable delivery cue alongside Interrupt and Stop All (N) when lead and children are busy at wide and medium widths', () => {
     const busyState = makeComposerState({
       agents: [
         {
@@ -502,6 +504,7 @@ describe('ComposerDockComponent', () => {
           depth: 0,
           hypothesis: 'Lead',
           harness: 'pi',
+          supportsLiveSteer: true,
           status: 'running',
           ageLabel: '10s',
         },
@@ -511,6 +514,7 @@ describe('ComposerDockComponent', () => {
           depth: 1,
           hypothesis: 'Child 1',
           harness: 'claude',
+          supportsLiveSteer: true,
           status: 'running',
           ageLabel: '5s',
         },
@@ -520,6 +524,7 @@ describe('ComposerDockComponent', () => {
           depth: 1,
           hypothesis: 'Child 2',
           harness: 'codex',
+          supportsLiveSteer: false,
           status: 'running',
           ageLabel: '4s',
         },
@@ -529,9 +534,9 @@ describe('ComposerDockComponent', () => {
       const h = createDockHarness({ state: busyState })
       h.dock.setText('redirect while busy')
       const headerLine = stripTerminalSequences(h.dock.render(width)[0] ?? '')
-      expect(headerLine).toContain('[Esc] Stop')
-      expect(headerLine).toContain('[Esc×2] Stop all (2)')
-      const sendNeedle = width >= 110 ? '[Enter] Send' : '[↵] Send'
+      expect(headerLine).toContain('[Esc] Interrupt')
+      expect(headerLine).toContain(width >= 110 ? '[Esc×2] Stop All (2)' : '[×2] All(2)')
+      const sendNeedle = width >= 110 ? '[Enter] Steer live' : '[↵] Steer live'
       expect(headerLine).toContain(sendNeedle)
 
       const sendCol = headerLine.indexOf(sendNeedle)
@@ -559,7 +564,7 @@ describe('ComposerDockComponent', () => {
     }
   })
 
-  it('keeps clickable [↵] Send at narrow (60-col) width when only one stop control is shown', () => {
+  it('keeps clickable delivery cue at narrow (60-col) width when lead or children are busy', () => {
     const leadOnlyBusy = makeComposerState({
       agents: [
         {
@@ -568,6 +573,7 @@ describe('ComposerDockComponent', () => {
           depth: 0,
           hypothesis: 'Lead',
           harness: 'pi',
+          supportsLiveSteer: true,
           status: 'running',
           ageLabel: '10s',
           liveActivity: { phase: 'thinking', phaseStartedAtMs: 1_000, runningSinceMs: 1_000 },
@@ -582,6 +588,7 @@ describe('ComposerDockComponent', () => {
           depth: 0,
           hypothesis: 'Lead',
           harness: 'pi',
+          supportsLiveSteer: true,
           status: 'sleeping',
           ageLabel: '10s',
         },
@@ -591,15 +598,26 @@ describe('ComposerDockComponent', () => {
           depth: 1,
           hypothesis: 'Child 1',
           harness: 'claude',
+          supportsLiveSteer: true,
           status: 'running',
           ageLabel: '5s',
         },
       ],
     })
 
-    for (const { state, stopNeedle, draft } of [
-      { state: leadOnlyBusy, stopNeedle: '[Esc] Stop', draft: 'steer lead narrow' },
-      { state: childrenOnlyBusy, stopNeedle: '[×2] Stop(1)', draft: 'send with child narrow' },
+    for (const { state, stopNeedle, sendNeedle, draft } of [
+      {
+        state: leadOnlyBusy,
+        stopNeedle: '[Esc] Interrupt',
+        sendNeedle: '[↵] Steer live',
+        draft: 'steer lead narrow',
+      },
+      {
+        state: childrenOnlyBusy,
+        stopNeedle: '[×2] All(1)',
+        sendNeedle: '[↵] Send',
+        draft: 'send with child narrow',
+      },
     ]) {
       const h = createDockHarness({ state, width: 60, nowMs: () => 15_000 })
       h.dock.setText(draft)
@@ -609,9 +627,9 @@ describe('ComposerDockComponent', () => {
       }
       const headerPlain = stripTerminalSequences(lines[0] ?? '')
       expect(headerPlain).toContain(stopNeedle)
-      expect(headerPlain).toContain('[↵] Send')
+      expect(headerPlain).toContain(sendNeedle)
 
-      const sendCol = headerPlain.indexOf('[↵] Send')
+      const sendCol = headerPlain.indexOf(sendNeedle)
       expect(h.dock.getHeaderActionAtColumn(sendCol + 2)).toBe('send')
       h.dock.handleMouse({
         type: 'click',
@@ -633,6 +651,122 @@ describe('ComposerDockComponent', () => {
           rawInput: draft,
         },
       ])
+    }
+  })
+
+  it('switches truthfully between Steer live and Queue next · [Esc] Interrupt across 60/90/140 cols and Dark/Light/NO_COLOR', () => {
+    const mixedBusyState = makeComposerState({
+      agents: [
+        {
+          id: 'a0',
+          parentId: null,
+          depth: 0,
+          hypothesis: 'Lead on Codex (queued-only)',
+          harness: 'codex',
+          supportsLiveSteer: false,
+          status: 'running',
+          ageLabel: '12s',
+          liveActivity: { phase: 'thinking', phaseStartedAtMs: 1_000, runningSinceMs: 1_000 },
+        },
+        {
+          id: 'a1',
+          parentId: 'a0',
+          depth: 1,
+          hypothesis: 'Child on Claude (live steer)',
+          harness: 'claude',
+          supportsLiveSteer: true,
+          status: 'running',
+          ageLabel: '6s',
+        },
+        {
+          id: 'a2',
+          parentId: 'a0',
+          depth: 1,
+          hypothesis: 'Child on Agy (queued-only)',
+          harness: 'agy',
+          supportsLiveSteer: false,
+          status: 'running',
+          ageLabel: '5s',
+        },
+        {
+          id: 'a3',
+          parentId: 'a0',
+          depth: 1,
+          hypothesis: 'Sleeping child',
+          harness: 'pi',
+          supportsLiveSteer: true,
+          status: 'sleeping',
+          ageLabel: '2s',
+        },
+      ],
+    })
+
+    expect(
+      resolveComposerDeliveryCue(mixedBusyState, { targetAgentId: 'a0', isTargetValid: true }),
+    ).toBe('queue_next')
+    expect(
+      resolveComposerDeliveryCue(mixedBusyState, { targetAgentId: 'a1', isTargetValid: true }),
+    ).toBe('steer_live')
+    expect(
+      resolveComposerDeliveryCue(mixedBusyState, { targetAgentId: 'a2', isTargetValid: true }),
+    ).toBe('queue_next')
+    expect(
+      resolveComposerDeliveryCue(mixedBusyState, { targetAgentId: 'a3', isTargetValid: true }),
+    ).toBe('send')
+    expect(
+      resolveComposerDeliveryCue(mixedBusyState, { targetAgentId: null, isTargetValid: true }),
+    ).toBe('send')
+
+    const appearances: readonly { color: ExposureColorMode; appearance: ExposureAppearance }[] = [
+      { color: 'truecolor', appearance: 'dark' },
+      { color: 'truecolor', appearance: 'light' },
+      { color: 'none', appearance: 'dark' },
+    ]
+
+    for (const cfg of appearances) {
+      for (const width of [60, 90, 140]) {
+        const h = createDockHarness({
+          state: mixedBusyState,
+          color: cfg.color,
+          appearance: cfg.appearance,
+          width,
+          nowMs: () => 15_000,
+        })
+
+        // Default target a0 (codex, supportsLiveSteer: false) -> Queue next · [Esc] Interrupt
+        const queuedLines = h.dock.render(width)
+        for (const line of queuedLines) {
+          expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+        }
+        const queuedHeader = stripTerminalSequences(queuedLines[0] ?? '')
+        expect(queuedHeader).toContain('Queue next · [Esc] Interrupt')
+
+        // Inline @a1 (claude, supportsLiveSteer: true) -> switches to Steer live
+        h.dock.setText('@a1 tighten bounds')
+        const steeredLines = h.dock.render(width)
+        for (const line of steeredLines) {
+          expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+        }
+        const steeredHeader = stripTerminalSequences(steeredLines[0] ?? '')
+        expect(steeredHeader).toContain('Steer live · [Esc] Interrupt')
+
+        // Inline @a2 (agy, supportsLiveSteer: false) -> switches back to Queue next · [Esc] Interrupt
+        h.dock.setText('@a2 check edge case')
+        const agyHeader = stripTerminalSequences(h.dock.render(width)[0] ?? '')
+        expect(agyHeader).toContain('Queue next · [Esc] Interrupt')
+
+        // Inline @a3 (sleeping pi) -> reverts to Send
+        h.dock.setText('@a3 wake up')
+        const idleHeader = stripTerminalSequences(h.dock.render(width)[0] ?? '')
+        expect(idleHeader).toContain('Send · [Esc] Interrupt')
+
+        // Cycling recipient pill (a0 -> a1) switches cue without inline mention
+        h.dock.setText('')
+        h.dock.cycleRecipientTarget()
+        expect(h.dock.getRecipientTarget()).toBe('a1')
+        const cycledHeader = stripTerminalSequences(h.dock.render(width)[0] ?? '')
+        expect(cycledHeader).toContain('Steer live · [Esc] Interrupt')
+      }
     }
   })
 })

@@ -4,6 +4,7 @@ import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   buildClaudeArgs,
+  buildClaudeSteerMessage,
   buildClaudeUserMessage,
   createClaudeDriver,
   prepareClaudeEphemeralConfig,
@@ -852,5 +853,230 @@ process.stdin.on('end', () => process.exit(0))
     expect(lines).toHaveLength(2)
     expect(lines[0]).not.toContain('--resume')
     expect(lines[1]).toEqual(expect.arrayContaining(['--resume', 'claude-sess-interrupt-1']))
+  })
+
+  it('builds SDKUserMessage steer frames with priority:"next" and delivers live mid-turn steer() during active tool execution', async () => {
+    const steerFrame = buildClaudeSteerMessage('Focus on mutex ordering', 'steer-uuid-1')
+    expect(steerFrame).toEqual({
+      type: 'user',
+      message: { role: 'user', content: 'Focus on mutex ordering' },
+      parent_tool_use_id: null,
+      uuid: 'steer-uuid-1',
+      priority: 'next',
+      origin: { kind: 'human' },
+    })
+
+    const dir = await makeTempDir('sprawl-claude-live-steer-')
+    const ws = path.join(dir, 'ws')
+    const receivedPath = path.join(dir, 'received.jsonl')
+    await mkdir(ws, { recursive: true })
+
+    const fakeClaude = await createFakeScript(
+      dir,
+      'fake-claude-steer.mjs',
+      `#!${process.execPath}
+import fs from 'node:fs'
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n')
+send({ type: 'system', subtype: 'init', session_id: 'claude-steer-sess-1' })
+
+let inTurn = false
+let initialUuid = null
+let buf = ''
+process.stdin.setEncoding('utf8')
+process.stdin.on('data', (chunk) => {
+  buf += chunk
+  let idx
+  while ((idx = buf.indexOf('\\n')) !== -1) {
+    const line = buf.slice(0, idx).replace(/\\r$/, '')
+    buf = buf.slice(idx + 1)
+    if (!line) continue
+    const msg = JSON.parse(line)
+    fs.appendFileSync(${JSON.stringify(receivedPath)}, JSON.stringify(msg) + '\\n')
+    if (!inTurn) {
+      inTurn = true
+      initialUuid = msg.uuid ?? 'turn-1'
+      send({
+        type: 'assistant',
+        session_id: 'claude-steer-sess-1',
+        message: {
+          role: 'assistant',
+          content: [{ type: 'tool_use', id: 'tool-1', name: 'Bash', input: { command: 'npm test' } }],
+        },
+      })
+    } else {
+      // Mid-turn steer received while tool_use is active: complete tool, incorporate steer, emit single result.
+      send({
+        type: 'user',
+        session_id: 'claude-steer-sess-1',
+        message: {
+          role: 'user',
+          content: [{ type: 'tool_result', tool_use_id: 'tool-1', content: 'ok', is_error: false }],
+        },
+      })
+      send({
+        type: 'assistant',
+        session_id: 'claude-steer-sess-1',
+        message: {
+          role: 'assistant',
+          content: [{ type: 'text', text: 'Steered answer: ' + msg.message.content }],
+        },
+      })
+      send({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        session_id: 'claude-steer-sess-1',
+        result: 'Steered answer: ' + msg.message.content,
+        user_message_uuids: [initialUuid, msg.uuid],
+        queued_turn_count: 0,
+        usage: { input_tokens: 120, output_tokens: 45 },
+        total_cost_usd: 0.012,
+      })
+      inTurn = false
+    }
+  }
+})
+process.stdin.on('end', () => process.exit(0))
+`,
+    )
+
+    const driver = createClaudeDriver({ command: fakeClaude })
+    expect(driver.supportsLiveSteer).toBe(true)
+
+    const handle = trackHandle(
+      await driver.start(createBaseOptions(ws, { initialPrompt: 'Run full test suite' }), {
+        name: 'claude-steer',
+        harness: 'claude',
+      }),
+    )
+    expect(handle.supportsLiveSteer).toBe(true)
+
+    const iterator = handle.events()[Symbol.asyncIterator]()
+    const beforeSteer = await collectUntil(iterator, (event) => event.type === 'tool_call')
+    expect(beforeSteer.some((e) => e.type === 'tool_call' && e.toolName === 'Bash')).toBe(true)
+
+    // Mid-turn steer succeeds live without aborting tool_use
+    const steered = await handle.steer?.('Skip slow integration tests')
+    expect(steered).toBe(true)
+
+    const afterSteer = await collectUntil(iterator, (event) => event.type === 'turn_complete')
+    expect(afterSteer.some((e) => e.type === 'tool_result' && e.toolCallId === 'tool-1')).toBe(true)
+    expect(afterSteer.find((e) => e.type === 'turn_complete')?.text).toBe(
+      'Steered answer: Skip slow integration tests',
+    )
+
+    // Idle between turns -> steer() honestly returns false so caller queues/wakes instead
+    expect(await handle.steer?.('idle steer should not send')).toBe(false)
+
+    await handle.stop()
+    expect(await handle.steer?.('stopped steer should return false')).toBe(false)
+
+    const received: unknown[] = (await readFile(receivedPath, 'utf8'))
+      .trim()
+      .split('\n')
+      .map((line): unknown => JSON.parse(line))
+    expect(received).toHaveLength(2)
+    const secondFrame = received[1]
+    expect(isRecord(secondFrame)).toBe(true)
+    if (isRecord(secondFrame)) {
+      expect(secondFrame['priority']).toBe('next')
+      expect(secondFrame['origin']).toEqual({ kind: 'human' })
+      expect(typeof secondFrame['uuid']).toBe('string')
+    }
+  })
+
+  it('defers turn_complete across a boundary race when Claude reports queued_turn_count > 0 for a pending steer', async () => {
+    const dir = await makeTempDir('sprawl-claude-steer-race-')
+    const ws = path.join(dir, 'ws')
+    await mkdir(ws, { recursive: true })
+
+    const fakeClaude = await createFakeScript(
+      dir,
+      'fake-claude-race.mjs',
+      `#!${process.execPath}
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n')
+send({ type: 'system', subtype: 'init', session_id: 'claude-race-1' })
+
+let seen = 0
+let buf = ''
+process.stdin.setEncoding('utf8')
+process.stdin.on('data', (chunk) => {
+  buf += chunk
+  let idx
+  while ((idx = buf.indexOf('\\n')) !== -1) {
+    const line = buf.slice(0, idx).replace(/\\r$/, '')
+    buf = buf.slice(idx + 1)
+    if (!line) continue
+    const msg = JSON.parse(line)
+    seen += 1
+    if (seen === 1) {
+      send({
+        type: 'stream_event',
+        session_id: 'claude-race-1',
+        event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'first-part' } },
+      })
+    } else if (seen === 2) {
+      // Simulate Turn 1 already finishing when steer arrived (queued_turn_count: 1),
+      // followed immediately by Turn 2 answering the steered message.
+      send({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        session_id: 'claude-race-1',
+        result: 'first-part',
+        queued_turn_count: 1,
+        usage: { input_tokens: 50, output_tokens: 10 },
+        total_cost_usd: 0.005,
+      })
+      send({
+        type: 'assistant',
+        session_id: 'claude-race-1',
+        message: {
+          role: 'assistant',
+          content: [{ type: 'text', text: 'second-part:' + msg.message.content }],
+        },
+      })
+      send({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        session_id: 'claude-race-1',
+        result: 'second-part:' + msg.message.content,
+        user_message_uuids: [msg.uuid],
+        queued_turn_count: 0,
+        usage: { input_tokens: 30, output_tokens: 15 },
+        total_cost_usd: 0.009,
+      })
+    }
+  }
+})
+process.stdin.on('end', () => process.exit(0))
+`,
+    )
+
+    const driver = createClaudeDriver({ command: fakeClaude })
+    const handle = trackHandle(
+      await driver.start(createBaseOptions(ws, { initialPrompt: 'initial work' }), {
+        name: 'claude-race',
+        harness: 'claude',
+      }),
+    )
+
+    const iterator = handle.events()[Symbol.asyncIterator]()
+    await collectUntil(iterator, (event) => event.type === 'text' && event.text === 'first-part')
+
+    expect(await handle.steer?.('boundary steer')).toBe(true)
+
+    const events = await collectUntil(iterator, (event) => event.type === 'turn_complete')
+    const turnCompletes = events.filter((e) => e.type === 'turn_complete')
+    expect(turnCompletes).toHaveLength(1)
+    expect(turnCompletes[0]?.text).toBe('second-part:boundary steer')
+    // Usage deltas from both result frames are preserved accurately
+    const usages = events.filter((e) => e.type === 'usage')
+    expect(usages).toHaveLength(2)
+    expect(usages[0]?.costUsd).toBeCloseTo(0.005, 6)
+    expect(usages[1]?.costUsd).toBeCloseTo(0.004, 6)
+
+    await handle.stop()
   })
 })

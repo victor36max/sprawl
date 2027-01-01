@@ -13,6 +13,7 @@ import {
   type TuiMouseEvent,
   type TuiMouseEventResult,
 } from '@earendil-works/pi-tui'
+import { harnessSupportsLiveSteer } from '@/adapters/driver'
 import {
   formatLiveElapsedSeconds,
   getExposureCadenceGlyph,
@@ -132,6 +133,29 @@ export function isTargetAgentBusy(state: ExposureState, targetAgentId: string | 
   }
   const target = state.agents.find((agent) => agent.id === targetAgentId)
   return target !== undefined && (target.status === 'running' || target.status === 'queued')
+}
+
+export type ComposerDeliveryCue = 'send' | 'steer_live' | 'queue_next'
+
+/**
+ * Resolves the truthful pre-send delivery cue for the currently targeted agent:
+ * - `'steer_live'` when the target agent is `running` and supports live mid-turn `steer()`
+ * - `'queue_next'` when the target agent is `running` on a queued-only harness
+ * - `'send'` otherwise (idle/sleeping/queued target, `#global`, or non-live run)
+ */
+export function resolveComposerDeliveryCue(
+  state: ExposureState,
+  parsed: Pick<ParsedComposerInput, 'targetAgentId' | 'isTargetValid'>,
+): ComposerDeliveryCue {
+  if (!isLiveActiveRunState(state) || !parsed.isTargetValid || parsed.targetAgentId === null) {
+    return 'send'
+  }
+  const target = state.agents.find((agent) => agent.id === parsed.targetAgentId)
+  if (target === undefined || target.status !== 'running') {
+    return 'send'
+  }
+  const liveSteer = target.supportsLiveSteer ?? harnessSupportsLiveSteer(target.harness)
+  return liveSteer ? 'steer_live' : 'queue_next'
 }
 
 function highlightLeadingMentionInRow(
@@ -535,28 +559,42 @@ export class ComposerDockComponent implements Component, Focusable {
 
     const sep = theme.style(' · ', 'Z6')
     const right: HitSegment<ComposerDockHit>[] = []
+    const deliveryCue = resolveComposerDeliveryCue(state, parsed)
+    const sendActionText =
+      deliveryCue === 'steer_live'
+        ? 'Steer live'
+        : deliveryCue === 'queue_next'
+          ? 'Queue next'
+          : 'Send'
 
-    const sendSeg = (compact: boolean): HitSegment<ComposerDockHit> => ({
-      text: hasDraft
-        ? theme.style(compact ? '[↵] Send' : '[Enter] Send', 'FILTRATION', undefined, {
-            bold: true,
-          })
-        : theme.style(compact ? '[↵] Send' : '[Enter] Send', 'Z8'),
-      hitId: 'send',
-      enabled: true,
-    })
+    const sendSeg = (compact: boolean): HitSegment<ComposerDockHit> => {
+      const label = `${compact ? '[↵]' : '[Enter]'} ${sendActionText}`
+      return {
+        text: hasDraft
+          ? theme.style(label, 'FILTRATION', undefined, { bold: true })
+          : deliveryCue === 'steer_live'
+            ? theme.style(label, 'FILTRATION')
+            : theme.style(label, 'Z8'),
+        hitId: 'send',
+        enabled: true,
+      }
+    }
 
     if (leadBusy) {
-      right.push({
-        text: theme.style('[Esc] Stop', 'FILTRATION', undefined, { bold: true }),
-        hitId: 'stop-lead',
-        enabled: true,
-      })
-      if (activeChildCount > 0) {
+      right.push(
+        sendSeg(breakpoint !== 'wide'),
+        { text: sep },
+        {
+          text: theme.style('[Esc] Interrupt', 'FILTRATION', undefined, { bold: true }),
+          hitId: 'stop-lead',
+          enabled: true,
+        },
+      )
+      if (activeChildCount > 0 && breakpoint !== 'narrow') {
         const stopAllLabel =
-          breakpoint === 'narrow'
-            ? `[×2] All(${String(activeChildCount)})`
-            : `[Esc×2] Stop all (${String(activeChildCount)})`
+          breakpoint === 'wide'
+            ? `[Esc×2] Stop All (${String(activeChildCount)})`
+            : `[×2] All(${String(activeChildCount)})`
         right.push(
           { text: sep },
           {
@@ -566,23 +604,20 @@ export class ComposerDockComponent implements Component, Focusable {
           },
         )
       }
-      if (breakpoint !== 'narrow' || activeChildCount === 0) {
-        right.push({ text: breakpoint === 'narrow' ? ' ' : sep }, sendSeg(breakpoint !== 'wide'))
-      }
       right.push({ text: ' ' })
     } else if (activeChildCount > 0) {
       const stopAllLabel =
         breakpoint === 'narrow'
-          ? `[×2] Stop(${String(activeChildCount)})`
-          : `[Esc×2] Stop all (${String(activeChildCount)})`
+          ? `[×2] All(${String(activeChildCount)})`
+          : `[Esc×2] Stop All (${String(activeChildCount)})`
       right.push(
+        sendSeg(breakpoint !== 'wide'),
+        { text: sep },
         {
           text: theme.style(stopAllLabel, 'FILTRATION', undefined, { bold: true }),
           hitId: 'stop-all',
           enabled: true,
         },
-        { text: breakpoint === 'narrow' ? ' ' : sep },
-        sendSeg(breakpoint !== 'wide'),
         { text: ' ' },
       )
     } else {

@@ -6,6 +6,7 @@ export {
   resolveChatEntryKind,
 } from './chat-view'
 export {
+  type ComposerDeliveryCue,
   ComposerDockComponent,
   type ComposerDockCallbacks,
   type ComposerDockHit,
@@ -17,6 +18,7 @@ export {
   MAX_COMPOSER_INPUT_ROWS,
   parseComposerInput,
   type ParsedComposerInput,
+  resolveComposerDeliveryCue,
 } from './composer-dock'
 export { ExposureRecordTui, type ExposureRecordTuiOptions } from './exposure-app'
 export {

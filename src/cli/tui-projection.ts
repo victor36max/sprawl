@@ -1,4 +1,5 @@
 import { existsSync, readFileSync } from 'node:fs'
+import { harnessSupportsLiveSteer } from '@/adapters/driver'
 import { isUnfencedHtmlErrorPayload, summarizeErrorMessage } from '@/adapters/error-summary'
 import {
   normalizeToolCallStreamPayload,
@@ -1002,6 +1003,7 @@ export interface ProjectAgentNodeViewParams {
   readonly agent: AgentRecord
   readonly leadingAgentId: string | null
   readonly nowMs: number
+  readonly supportsLiveSteer?: boolean
   readonly scopedChannelName?: string
   readonly unreadMentions?: number
   readonly isStalled?: boolean
@@ -1015,6 +1017,7 @@ export function projectAgentNodeView(params: ProjectAgentNodeViewParams): AgentN
     agent,
     leadingAgentId,
     nowMs,
+    supportsLiveSteer,
     scopedChannelName,
     unreadMentions,
     isStalled,
@@ -1033,6 +1036,7 @@ export function projectAgentNodeView(params: ProjectAgentNodeViewParams): AgentN
     angle: agent.angle,
     harness: agent.harness,
     profileName: agent.profileName,
+    supportsLiveSteer: supportsLiveSteer ?? harnessSupportsLiveSteer(agent.harness),
     status: agent.status,
     isLeading: leadingAgentId === agent.id,
     ...(isStalled === true ? { isStalled: true } : {}),
