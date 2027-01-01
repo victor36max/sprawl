@@ -412,6 +412,10 @@ export class SwarmOrchestrator {
     if (this.finished || this.runId === null) {
       return
     }
+    const hasDelivered =
+      this.isContinuousMode() &&
+      this.deliverableCheckpointCount > 0 &&
+      this.winningProposalId !== null
     this.finishOutcome = 'paused'
     this.finishStopReason = reason
     this.runActive = false
@@ -419,6 +423,9 @@ export class SwarmOrchestrator {
     this.semaphore.cancelAllQueued(reason)
     this.runner.signalStopAll('SIGTERM')
     this.store.resetOrphanedRunningAgents(this.runId, { recordEvent: true })
+    if (hasDelivered) {
+      this.store.updateRunStatus(this.runId, 'completed')
+    }
     this.resolveRunLoop?.()
   }
 

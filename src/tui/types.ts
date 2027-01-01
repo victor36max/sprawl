@@ -55,6 +55,32 @@ export interface AgentNodeView {
   readonly liveActivity?: AgentLiveActivityView
 }
 
+export type LeadWaitingReason =
+  | 'conversational_reply'
+  | 'deliverable_ready'
+  | 'interrupted'
+  | 'stopped_all'
+
+export type ChatEntryKind =
+  | 'human'
+  | 'lead_reply'
+  | 'milestone'
+  | 'deliverable'
+  | 'deliverable_failed'
+  | 'message'
+
+export type HumanDeliveryBadge = 'steered' | 'queued' | 'woke' | 'sent'
+
+export interface DeliverableCardView {
+  readonly proposalId: string
+  readonly checkpointNumber?: number
+  readonly summary: string
+  readonly promotionTarget?: string
+  readonly diffStats?: RepoDiffStatsView
+  readonly reportPath?: string
+  readonly artifacts?: readonly string[]
+}
+
 export interface ChannelMessageView {
   readonly id: number
   readonly channelKind: 'scoped' | 'findings' | 'dead_ends' | 'global'
@@ -70,6 +96,11 @@ export interface ChannelMessageView {
   readonly body: string
   readonly createdAt: string
   readonly ageLabel?: string
+  readonly chatKind?: ChatEntryKind
+  readonly targetAgentId?: string | null
+  readonly deliveryStatus?: HumanDeliveryBadge
+  readonly clockTime?: string
+  readonly deliverable?: DeliverableCardView
 }
 
 export type StreamEventKind = 'assistant_text' | 'tool_call' | 'tool_result' | 'error' | 'system'
@@ -142,9 +173,18 @@ export interface ExposureState {
   readonly streamEntries: readonly StreamEntryView[]
   readonly urgency?: UrgencyBannerView | null
   readonly completion?: CompletionSummaryView | null
+  readonly leadWaitingReason?: LeadWaitingReason | null
   readonly settings?: LiveSettingsState
   readonly readOnly?: boolean
   readonly canReturnToLauncher?: boolean
+}
+
+export type FocusMode = 'composer' | 'nav'
+
+export interface ComposerSubmitPayload {
+  readonly targetAgentId: string | null
+  readonly message: string
+  readonly rawInput: string
 }
 
 export type SteerTarget =
@@ -154,6 +194,9 @@ export type SteerTarget =
 export type SteerDockMode = 'steer' | 'follow-up'
 
 export interface ExposureActions {
+  readonly onSendMessage?: (payload: ComposerSubmitPayload) => void | Promise<void>
+  readonly onInterruptLead?: () => void | Promise<void>
+  readonly onStopAllActive?: () => void | Promise<void>
   readonly onSteer?: (target: SteerTarget, message: string) => void | Promise<void>
   readonly onFollowUp?: (message: string) => void | Promise<void>
   readonly onPrune?: (agentId: string, descendantCount: number) => void | Promise<void>

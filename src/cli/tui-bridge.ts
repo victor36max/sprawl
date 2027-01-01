@@ -5,7 +5,12 @@ import {
   normalizeToolResultStreamPayload,
 } from '@/adapters/tool-summary'
 import { formatPromotionTarget } from '@/cli/headless-bridge'
-import { formatElapsedLabel, formatRelativeAge, projectStoreChannels } from '@/cli/tui-projection'
+import {
+  extractShortClockTime,
+  formatElapsedLabel,
+  formatRelativeAge,
+  projectStoreChannels,
+} from '@/cli/tui-projection'
 import {
   formatDurationMs,
   saveGlobalTheme,
@@ -22,12 +27,15 @@ import { TERMINAL_AGENT_STATUSES, type AgentRecord, type SprawlStore } from '@/s
 import {
   AgentLiveActivityTracker,
   ExposureRecordTui,
+  isLeadAgentBusy,
   parseIsoTimestampMs,
   type AgentNodeView,
+  type ChannelMessageView,
   type CompletionSummaryView,
   type ExposureAppearance,
   type ExposureState,
   type ExposureThemeOptions,
+  type LeadWaitingReason,
   type LiveSettingsState,
   type StreamEntryView,
   type UrgencyBannerView,
@@ -70,7 +78,12 @@ export interface TuiBridgeOptions {
     | 'pause'
     | 'cancel'
   > &
-    Partial<Pick<SwarmOrchestrator, 'updateGuardrails'>>
+    Partial<
+      Pick<
+        SwarmOrchestrator,
+        'updateGuardrails' | 'sendHumanMessage' | 'interruptLead' | 'stopAllActive'
+      >
+    >
   readonly initialRunId: string
   readonly config?: ResolvedRunConfig
   readonly cwd?: string
@@ -111,14 +124,18 @@ export class TuiOrchestratorBridge {
   private runId: string
   private readonly startedAtMs: number
   private readonly streamEntries: StreamEntryView[] = []
+  private readonly pendingHumanEchoes: ChannelMessageView[] = []
   private readonly stalledAgents = new Map<string, StalledAgentInfo>()
   private readonly agentErrors = new Map<string, string>()
   private readonly activityTracker = new AgentLiveActivityTracker()
   private completion: CompletionSummaryView | null = null
+  private latestDeliverable: CompletionSummaryView | null = null
+  private leadWaitingReason: LeadWaitingReason | null = null
   private capsReached = false
   private guardrailMaxTimeOverride: number | null | undefined = undefined
   private guardrailMaxCostOverride: number | null | undefined = undefined
   private streamSeq = 0
+  private pendingEchoSeq = 0
   private quitReason: 'user_quit' | 'sigint' | null = null
   private navigationAction: TuiNavigationAction | null = null
   private postCompletionActive = false
@@ -163,6 +180,61 @@ export class TuiOrchestratorBridge {
       ...(options.writeOutput !== undefined ? { writeOutput: options.writeOutput } : {}),
       ...(options.logDirectory !== undefined ? { logDirectory: options.logDirectory } : {}),
       actions: {
+        onSendMessage: async ({ targetAgentId, message, rawInput }) => {
+          if (this.postCompletionActive) {
+            this.dispatchPostCompletionAction({ kind: 'follow-up', message: rawInput })
+            return
+          }
+          if (this.orchestrator.sendHumanMessage !== undefined) {
+            const echoId = this.pushOptimisticHumanEcho(targetAgentId, message)
+            this.sync()
+            try {
+              await this.orchestrator.sendHumanMessage(
+                message,
+                targetAgentId !== null ? { target: targetAgentId } : { target: 'global' },
+              )
+              this.removeOptimisticHumanEcho(echoId)
+              this.sync()
+            } catch (error) {
+              this.removeOptimisticHumanEcho(echoId)
+              this.reportActionError('sendMessage', error)
+            }
+            return
+          }
+          try {
+            await this.orchestrator.steer(
+              targetAgentId === null
+                ? { scope: 'global' }
+                : { scope: 'agent', agentId: targetAgentId },
+              message,
+            )
+            this.sync()
+          } catch (error) {
+            this.reportActionError('steer', error)
+          }
+        },
+        onInterruptLead: async () => {
+          if (this.orchestrator.interruptLead === undefined) {
+            return
+          }
+          try {
+            await this.orchestrator.interruptLead('Interrupted by user')
+            this.sync()
+          } catch (error) {
+            this.reportActionError('interruptLead', error)
+          }
+        },
+        onStopAllActive: async () => {
+          if (this.orchestrator.stopAllActive === undefined) {
+            return
+          }
+          try {
+            await this.orchestrator.stopAllActive('Stopped by user')
+            this.sync()
+          } catch (error) {
+            this.reportActionError('stopAllActive', error)
+          }
+        },
         onSteer: async (target, message) => {
           try {
             await this.orchestrator.steer(target, message)
@@ -387,6 +459,9 @@ export class TuiOrchestratorBridge {
     this.quitReason = null
     this.navigationAction = null
     this.completion = null
+    this.latestDeliverable = null
+    this.leadWaitingReason = null
+    this.pendingHumanEchoes.length = 0
     this.capsReached = false
     this.stalledAgents.clear()
     this.activityTracker.clear()
@@ -563,9 +638,116 @@ export class TuiOrchestratorBridge {
 
       case 'agent_status_changed':
         this.activityTracker.onAgentStatus(event.agent.id, event.agent.status, eventTimestampMs)
+        if (event.agent.id === 'a0' && event.agent.status === 'running') {
+          this.leadWaitingReason = null
+        }
         if (event.agent.status === 'running' || TERMINAL_AGENT_STATUSES.has(event.agent.status)) {
           this.stalledAgents.delete(event.agent.id)
         }
+        break
+
+      case 'message_posted':
+        this.reconcileOptimisticEcho(event.message.body)
+        break
+
+      case 'human_message_steered':
+        this.reconcileOptimisticEcho(event.message.body)
+        this.pushStreamEntry({
+          agentId: event.agentId,
+          timestamp: formatClockTime(event.timestamp),
+          timestampMs: eventTimestampMs,
+          kind: 'system',
+          eventKind: 'system',
+          text: 'Human steer delivered mid-turn',
+        })
+        break
+
+      case 'human_message_queued':
+        this.reconcileOptimisticEcho(event.message.body)
+        this.pushStreamEntry({
+          agentId: event.agentId,
+          timestamp: formatClockTime(event.timestamp),
+          timestampMs: eventTimestampMs,
+          kind: 'system',
+          eventKind: 'system',
+          text: 'Human message queued for next turn boundary',
+        })
+        break
+
+      case 'agent_interrupted':
+        this.activityTracker.clearAgents([event.agentId])
+        this.leadWaitingReason = 'interrupted'
+        this.pushStreamEntry({
+          agentId: event.agentId,
+          timestamp: formatClockTime(event.timestamp),
+          timestampMs: eventTimestampMs,
+          kind: 'system',
+          eventKind: 'system',
+          text: `Interrupted by user (${event.reason})`,
+        })
+        break
+
+      case 'active_stopped':
+        this.activityTracker.clear()
+        this.stalledAgents.clear()
+        this.leadWaitingReason = 'stopped_all'
+        this.pushStreamEntry({
+          agentId: event.leadAgentId ?? 'a0',
+          timestamp: formatClockTime(event.timestamp),
+          timestampMs: eventTimestampMs,
+          kind: 'system',
+          eventKind: 'system',
+          text:
+            event.stoppedChildIds.length > 0
+              ? `Stopped active session and ${String(event.stoppedChildIds.length)} children`
+              : 'Stopped active session',
+        })
+        break
+
+      case 'lead_waiting_human':
+        this.leadWaitingReason = event.reason
+        break
+
+      case 'deliverable_ready': {
+        const promotionTarget = formatPromotionTarget(event.promotion)
+        const diffStats =
+          event.promotion?.mode === 'repo'
+            ? {
+                filesChanged: event.promotion.diffStats.filesChanged,
+                insertions: event.promotion.diffStats.insertions,
+                deletions: event.promotion.diffStats.deletions,
+                files: event.promotion.diffStats.changedFiles,
+              }
+            : undefined
+        const summary: CompletionSummaryView = {
+          outcome: 'completed',
+          winnerAgentId: event.agent.id,
+          winnerHarness: event.agent.harness,
+          winnerProfile: event.agent.profileName,
+          winnerHypothesis: event.agent.hypothesis,
+          winnerProposalId: event.proposal.id,
+          winnerSummary: event.proposal.summary,
+          ...(event.proposal.artifacts.length > 0 ? { artifacts: event.proposal.artifacts } : {}),
+          ...(diffStats !== undefined ? { diffStats } : {}),
+          ...(promotionTarget !== undefined ? { promotionTarget } : {}),
+          reportPath: event.reportPath,
+          resumeCommand: `sprawl resume ${event.runId}`,
+        }
+        this.latestDeliverable = summary
+        this.completion = summary
+        this.leadWaitingReason = 'deliverable_ready'
+        break
+      }
+
+      case 'deliverable_failed':
+        this.pushStreamEntry({
+          agentId: event.agent.id,
+          timestamp: formatClockTime(event.timestamp),
+          timestampMs: eventTimestampMs,
+          kind: 'error',
+          eventKind: 'error',
+          text: `Deliverable promotion failed: ${summarizeErrorMessage(event.error)}`,
+        })
         break
 
       case 'branch_pruned':
@@ -661,8 +843,15 @@ export class TuiOrchestratorBridge {
     this.postCompletionActive = false
     this.pendingPostCompletionAction = null
     this.resolvePostCompletion = null
+    this.pendingHumanEchoes.length = 0
     this.detach()
-    this.completion = this.buildCompletionSummary(result)
+    this.completion =
+      result.outcome === 'paused' && this.latestDeliverable !== null
+        ? {
+            ...this.latestDeliverable,
+            resumeCommand: `sprawl resume ${result.run.id}`,
+          }
+        : this.buildCompletionSummary(result)
     this.sync()
     return this.app.stop(printSummary)
   }
@@ -783,6 +972,11 @@ export class TuiOrchestratorBridge {
       nowMs: now,
     })
 
+    const mergedChannelMessages =
+      this.pendingHumanEchoes.length > 0
+        ? [...channelMessages, ...this.pendingHumanEchoes]
+        : channelMessages
+
     let urgency: UrgencyBannerView | null = null
     const firstStalled = this.stalledAgents.entries().next().value
     if (firstStalled !== undefined) {
@@ -854,14 +1048,53 @@ export class TuiOrchestratorBridge {
       elapsedLabel: formatElapsedLabel(elapsedMs),
       capsReached: this.capsReached || totalWorkers >= run.maxAgents,
       agents: agentViews,
-      channelMessages,
+      channelMessages: mergedChannelMessages,
       findings,
       deadEnds,
       streamEntries: [...this.streamEntries],
       urgency,
       completion: this.completion,
+      leadWaitingReason: this.leadWaitingReason,
       settings,
       ...(this.canReturnToLauncher ? { canReturnToLauncher: true } : {}),
+    }
+  }
+
+  private pushOptimisticHumanEcho(targetAgentId: string | null, message: string): number {
+    this.pendingEchoSeq += 1
+    const echoId = 900_000_000 + this.pendingEchoSeq
+    const isoNow = new Date(this.nowMs()).toISOString()
+    const clockTime = extractShortClockTime(isoNow)
+    const currentState = this.app.getState()
+    const deliveryStatus = isLeadAgentBusy(currentState) ? 'queued' : 'sent'
+    this.pendingHumanEchoes.push({
+      id: echoId,
+      channelKind: targetAgentId === null ? 'global' : 'scoped',
+      agentId: null,
+      senderLabel: 'human',
+      chatKind: 'human',
+      targetAgentId,
+      deliveryStatus,
+      body: message,
+      createdAt: isoNow,
+      ageLabel: '0s ago',
+      ...(clockTime !== undefined ? { clockTime } : {}),
+    })
+    return echoId
+  }
+
+  private removeOptimisticHumanEcho(echoId: number): void {
+    const idx = this.pendingHumanEchoes.findIndex((entry) => entry.id === echoId)
+    if (idx !== -1) {
+      this.pendingHumanEchoes.splice(idx, 1)
+    }
+  }
+
+  private reconcileOptimisticEcho(body: string): void {
+    const trimmed = body.trim()
+    const idx = this.pendingHumanEchoes.findIndex((entry) => entry.body.trim() === trimmed)
+    if (idx !== -1) {
+      this.pendingHumanEchoes.splice(idx, 1)
     }
   }
 

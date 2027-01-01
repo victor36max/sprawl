@@ -19,7 +19,9 @@ import {
   type AgentNodeView,
   type ChannelMessageView,
   type CompletionSummaryView,
+  type DeliverableCardView,
   type ExposureState,
+  type HumanDeliveryBadge,
   type RepoDiffStatsView,
   type StreamEntryView,
 } from '@/tui/index'
@@ -53,6 +55,138 @@ export function formatRelativeAge(isoTimestamp: string, nowMs: number): string {
   return `${String(diffHours)}h`
 }
 
+export function extractShortClockTime(isoTimestamp: string): string | undefined {
+  const match = /T(\d{2}:\d{2})/.exec(isoTimestamp)
+  return match?.[1]
+}
+
+function readStringArray(value: unknown): string[] {
+  return Array.isArray(value)
+    ? value.filter((entry): entry is string => typeof entry === 'string' && entry.length > 0)
+    : []
+}
+
+function parseDeliveryBadge(value: unknown): HumanDeliveryBadge | undefined {
+  if (value === 'steered' || value === 'queued' || value === 'woke' || value === 'sent') {
+    return value
+  }
+  return undefined
+}
+
+function formatInterruptMilestoneBody(
+  metadata: Readonly<Record<string, unknown>> | null,
+  fallbackBody: string,
+): string {
+  const agentId = typeof metadata?.['agentId'] === 'string' ? metadata['agentId'] : 'a0'
+  const activeChildren = readStringArray(metadata?.['activeChildIds'])
+  if (activeChildren.length > 0) {
+    return `${agentId} interrupted by user · ${String(activeChildren.length)} ${activeChildren.length === 1 ? 'child' : 'children'} still active`
+  }
+  return fallbackBody.trim().length > 0
+    ? `${agentId} interrupted by user`
+    : `${agentId} interrupted`
+}
+
+function formatStoppedAllMilestoneBody(
+  metadata: Readonly<Record<string, unknown>> | null,
+  fallbackBody: string,
+): string {
+  const leadId = typeof metadata?.['leadAgentId'] === 'string' ? metadata['leadAgentId'] : 'a0'
+  const stoppedChildren = readStringArray(metadata?.['stoppedChildIds'])
+  if (stoppedChildren.length > 0) {
+    return `Stopped ${leadId} + ${String(stoppedChildren.length)} ${stoppedChildren.length === 1 ? 'child' : 'children'}`
+  }
+  return fallbackBody.trim().length > 0 ? `Stopped ${leadId}` : 'Stopped active agents'
+}
+
+function projectSwarmMilestoneEvents(params: {
+  readonly store: SprawlStore
+  readonly runId: string
+  readonly findingsAgentIds: ReadonlySet<string>
+  readonly nowMs: number
+}): ChannelMessageView[] {
+  const milestones: ChannelMessageView[] = []
+  const events = params.store.listEvents(params.runId)
+
+  for (const event of events) {
+    const clockTime = extractShortClockTime(event.createdAt)
+    const ageLabel = `${formatRelativeAge(event.createdAt, params.nowMs)} ago`
+    const syntheticId = -(1_000_000 + event.id)
+
+    if (event.kind === 'children_spawned') {
+      const parentId =
+        typeof event.payload['parentId'] === 'string'
+          ? event.payload['parentId']
+          : (event.agentId ?? 'a0')
+      const childIds = readStringArray(event.payload['childIds'])
+      if (childIds.length === 0) {
+        continue
+      }
+      milestones.push({
+        id: syntheticId,
+        channelKind: 'scoped',
+        agentId: parentId,
+        senderLabel: 'system',
+        chatKind: 'milestone',
+        body: `${parentId} spawned ${childIds.join(', ')}`,
+        createdAt: event.createdAt,
+        ageLabel,
+        ...(clockTime !== undefined ? { clockTime } : {}),
+      })
+      continue
+    }
+
+    if (event.kind === 'branch_completed') {
+      const targetId =
+        typeof event.payload['targetAgentId'] === 'string'
+          ? event.payload['targetAgentId']
+          : (event.agentId ?? 'branch')
+      const summary =
+        typeof event.payload['summary'] === 'string' ? event.payload['summary'].trim() : ''
+      const suffix =
+        summary.length > 0
+          ? summary
+          : params.findingsAgentIds.has(targetId)
+            ? 'findings posted'
+            : ''
+      milestones.push({
+        id: syntheticId,
+        channelKind: 'scoped',
+        agentId: targetId,
+        senderLabel: 'system',
+        chatKind: 'milestone',
+        body: suffix.length > 0 ? `${targetId} completed · ${suffix}` : `${targetId} completed`,
+        createdAt: event.createdAt,
+        ageLabel,
+        ...(clockTime !== undefined ? { clockTime } : {}),
+      })
+      continue
+    }
+
+    if (event.kind === 'branch_pruned') {
+      const targetId =
+        typeof event.payload['targetAgentId'] === 'string'
+          ? event.payload['targetAgentId']
+          : (event.agentId ?? 'branch')
+      const reason =
+        typeof event.payload['reason'] === 'string' ? event.payload['reason'].trim() : ''
+      milestones.push({
+        id: syntheticId,
+        channelKind: 'scoped',
+        agentId: targetId,
+        senderLabel: 'system',
+        chatKind: 'milestone',
+        body: reason.length > 0 ? `${targetId} pruned · ${reason}` : `${targetId} pruned`,
+        createdAt: event.createdAt,
+        ageLabel,
+        ...(clockTime !== undefined ? { clockTime } : {}),
+      })
+    }
+  }
+
+  return milestones
+}
+
 export function projectStoreChannels(params: {
   readonly store: SprawlStore
   readonly runId: string
@@ -69,6 +203,16 @@ export function projectStoreChannels(params: {
   const findings: ChannelMessageView[] = []
   const deadEnds: ChannelMessageView[] = []
 
+  const deliverableEvents = params.store.listEvents(params.runId, { kind: 'deliverable_ready' })
+  const deliverableDiffByProposalId = new Map<string, RepoDiffStatsView>()
+  for (const event of deliverableEvents) {
+    const proposalId = event.payload['proposalId']
+    const diffStats = parsePersistedDiffStats(event.payload['diffStats'])
+    if (typeof proposalId === 'string' && diffStats !== undefined) {
+      deliverableDiffByProposalId.set(proposalId, diffStats)
+    }
+  }
+
   const mapMessage = (
     channel: ChannelRecord,
     msg: MessageRecord,
@@ -77,7 +221,9 @@ export function projectStoreChannels(params: {
     const sender = msg.senderAgentId !== null ? params.workerById.get(msg.senderAgentId) : undefined
     const isFinding = channel.kind === 'findings'
     const isDeadEnd = channel.kind === 'dead_ends'
-    const metaKind = typeof msg.metadata?.['kind'] === 'string' ? msg.metadata['kind'] : null
+    const meta = msg.metadata
+    const metaKind = typeof meta?.['kind'] === 'string' ? meta['kind'] : null
+    const clockTime = extractShortClockTime(msg.createdAt)
     const badge = isFinding
       ? `FINDING #f${String(index + 1)}`
       : isDeadEnd
@@ -89,7 +235,8 @@ export function projectStoreChannels(params: {
             : channel.kind === 'global'
               ? 'GLOBAL'
               : channel.name.toUpperCase()
-    return {
+
+    const base: ChannelMessageView = {
       id: msg.id,
       channelKind: channel.kind,
       channelId: channel.id,
@@ -103,7 +250,93 @@ export function projectStoreChannels(params: {
       body: msg.body,
       createdAt: msg.createdAt,
       ageLabel: `${formatRelativeAge(msg.createdAt, params.nowMs)} ago`,
+      ...(clockTime !== undefined ? { clockTime } : {}),
     }
+
+    if (isFinding || isDeadEnd) {
+      return base
+    }
+
+    if (
+      metaKind === 'human_message' ||
+      metaKind === 'human_steer' ||
+      metaKind === 'human_follow_up'
+    ) {
+      const targetAgentId =
+        typeof meta?.['targetAgentId'] === 'string'
+          ? meta['targetAgentId']
+          : meta?.['scope'] === 'global'
+            ? null
+            : 'a0'
+      const deliveryStatus = parseDeliveryBadge(meta?.['delivery'])
+      return {
+        ...base,
+        chatKind: 'human',
+        targetAgentId,
+        ...(deliveryStatus !== undefined ? { deliveryStatus } : {}),
+      }
+    }
+
+    if (metaKind === 'lead_reply') {
+      return {
+        ...base,
+        chatKind: 'lead_reply',
+      }
+    }
+
+    if (metaKind === 'agent_interrupted') {
+      return {
+        ...base,
+        chatKind: 'milestone',
+        body: formatInterruptMilestoneBody(meta, msg.body),
+      }
+    }
+
+    if (metaKind === 'active_stopped') {
+      return {
+        ...base,
+        chatKind: 'milestone',
+        body: formatStoppedAllMilestoneBody(meta, msg.body),
+      }
+    }
+
+    if (metaKind === 'deliverable_ready') {
+      const proposalId =
+        typeof meta?.['proposalId'] === 'string' ? meta['proposalId'] : `p-${String(msg.id)}`
+      const proposal = params.store.getProposal(proposalId)
+      const promotionTarget =
+        typeof meta?.['promotionTarget'] === 'string' ? meta['promotionTarget'] : undefined
+      const reportPath = typeof meta?.['reportPath'] === 'string' ? meta['reportPath'] : undefined
+      const checkpointNumber =
+        typeof meta?.['checkpointNumber'] === 'number' ? meta['checkpointNumber'] : undefined
+      const artifacts = readStringArray(meta?.['artifacts'])
+      const diffStats = deliverableDiffByProposalId.get(proposalId)
+      const deliverable: DeliverableCardView = {
+        proposalId,
+        summary: proposal?.summary.trim() || msg.body.trim(),
+        ...(checkpointNumber !== undefined ? { checkpointNumber } : {}),
+        ...(promotionTarget !== undefined ? { promotionTarget } : {}),
+        ...(diffStats !== undefined ? { diffStats } : {}),
+        ...(reportPath !== undefined ? { reportPath } : {}),
+        ...(artifacts.length > 0 ? { artifacts } : {}),
+      }
+      return {
+        ...base,
+        chatKind: 'deliverable',
+        highlighted: true,
+        deliverable,
+      }
+    }
+
+    if (metaKind === 'deliverable_failed') {
+      return {
+        ...base,
+        chatKind: 'deliverable_failed',
+        isConflict: true,
+      }
+    }
+
+    return base
   }
 
   for (const channel of params.channels) {
@@ -117,7 +350,29 @@ export function projectStoreChannels(params: {
     }
   }
 
-  channelMessages.sort((a, b) => a.id - b.id)
+  const findingsAgentIds = new Set<string>()
+  for (const finding of findings) {
+    if (finding.agentId) {
+      findingsAgentIds.add(finding.agentId)
+    }
+  }
+
+  const milestones = projectSwarmMilestoneEvents({
+    store: params.store,
+    runId: params.runId,
+    findingsAgentIds,
+    nowMs: params.nowMs,
+  })
+  channelMessages.push(...milestones)
+
+  channelMessages.sort((a, b) => {
+    const aMs = Date.parse(a.createdAt)
+    const bMs = Date.parse(b.createdAt)
+    if (!Number.isNaN(aMs) && !Number.isNaN(bMs) && aMs !== bMs) {
+      return aMs - bMs
+    }
+    return a.id - b.id
+  })
   return { channelMessages, findings, deadEnds }
 }
 
@@ -441,6 +696,8 @@ function buildInspectCompletionSummary(params: {
 
   const finishedEvents = store.listEvents(run.id, { kind: 'run_finished' })
   const lastFinished = finishedEvents[finishedEvents.length - 1]
+  const deliverableEvents = store.listEvents(run.id, { kind: 'deliverable_ready' })
+  const lastDeliverable = deliverableEvents[deliverableEvents.length - 1]
   const stopReason =
     typeof lastFinished?.payload['stopReason'] === 'string'
       ? lastFinished.payload['stopReason']
@@ -448,12 +705,18 @@ function buildInspectCompletionSummary(params: {
   const persistedReportPath =
     typeof lastFinished?.payload['reportPath'] === 'string'
       ? lastFinished.payload['reportPath']
-      : undefined
+      : typeof lastDeliverable?.payload['reportPath'] === 'string'
+        ? lastDeliverable.payload['reportPath']
+        : undefined
   const persistedPromotionTarget =
     typeof lastFinished?.payload['promotionTarget'] === 'string'
       ? lastFinished.payload['promotionTarget']
-      : undefined
-  const persistedDiffStats = parsePersistedDiffStats(lastFinished?.payload['diffStats'])
+      : typeof lastDeliverable?.payload['promotionTarget'] === 'string'
+        ? lastDeliverable.payload['promotionTarget']
+        : undefined
+  const persistedDiffStats =
+    parsePersistedDiffStats(lastFinished?.payload['diffStats']) ??
+    parsePersistedDiffStats(lastDeliverable?.payload['diffStats'])
 
   const candidateReportPath = runDir.resultFilePath(REPORT_FILENAME)
   const reportPath =

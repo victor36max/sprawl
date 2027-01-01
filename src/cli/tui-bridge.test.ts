@@ -171,15 +171,15 @@ describe('TuiOrchestratorBridge', () => {
       text: 'Evaluating quorum read latency',
     })
 
-    // Trigger steer dock via 's', type guidance, press Enter
-    terminal.sendInput('s')
-    for (const ch of 'Focus on tail latency') {
+    // Composer is focused by default: typing goes straight in and Enter submits via fallback steer
+    for (const ch of '@global Focus on tail latency') {
       terminal.sendInput(ch)
     }
     terminal.sendInput('\r')
     expect(steer).toHaveBeenCalledWith({ scope: 'global' }, 'Focus on tail latency')
 
-    // Trigger expand via 'x'
+    // Switch to Nav mode via Tab, then trigger expand via 'x'
+    terminal.sendInput('\t')
     terminal.sendInput('x')
     expect(expandAgent).toHaveBeenCalledWith('a1')
 
@@ -250,6 +250,7 @@ describe('TuiOrchestratorBridge', () => {
     })
 
     bridge.start()
+    terminal.sendInput('\t')
     terminal.sendInput('q')
     expect(bridge.getQuitReason()).toBe('user_quit')
     expect(pause).toHaveBeenCalledTimes(1)
@@ -369,6 +370,9 @@ describe('TuiOrchestratorBridge', () => {
 
     expect(bridge.app.getState().capsReached).toBe(false)
 
+    // Switch to Nav mode via Tab before pressing x
+    terminal.sendInput('\t')
+
     // Deep leaf at maxDepth cannot expand via x
     bridge.app.selectAgent('a1.1.1')
     terminal.sendInput('x')
@@ -461,6 +465,7 @@ describe('TuiOrchestratorBridge', () => {
       })
 
       bridge.start()
+      terminal.sendInput('\t')
       terminal.sendInput('c')
       expect(bridge.app.isSettingsOverlayOpen()).toBe(true)
 
@@ -608,7 +613,8 @@ describe('TuiOrchestratorBridge', () => {
       expect(bridge.app.getState().settings?.maxTimeMs).toBe(3_600_000)
       expect(bridge.app.getState().settings?.maxCost).toBe(25)
 
-      // Open Settings overlay, clear Max time (index 2) and Max cost (index 3) via "none"
+      // Switch to Nav mode via Tab, open Settings overlay, clear Max time (index 2) and Max cost (index 3) via "none"
+      terminal.sendInput('\t')
       terminal.sendInput('c')
       terminal.sendInput('\u001b[B')
       terminal.sendInput('\u001b[B')
@@ -831,7 +837,6 @@ describe('TuiOrchestratorBridge', () => {
     expect(bridge.isPostCompletionActive()).toBe(true)
 
     const waitFollowUp = bridge.waitForPostCompletionAction()
-    terminal.sendInput('f')
     for (const ch of 'expand section 2') {
       terminal.sendInput(ch)
     }
@@ -844,10 +849,11 @@ describe('TuiOrchestratorBridge', () => {
     expect(bridge.isPostCompletionActive()).toBe(false)
     expect(bridge.app.getState().completion).toBeNull()
 
-    // Second completion -> user presses 'q' -> resolves quit without calling pause/cancel
+    // Second completion -> switch to Nav mode via Tab -> press 'q' -> resolves quit without calling pause/cancel
     store.updateRunStatus('run-stay-open', 'completed')
     bridge.enterPostCompletion(runResult)
     const waitQuit = bridge.waitForPostCompletionAction()
+    terminal.sendInput('\t')
     terminal.sendInput('q')
     expect(await waitQuit).toEqual({ kind: 'quit', reason: 'user_quit' })
     expect(pause).not.toHaveBeenCalled()
@@ -944,7 +950,7 @@ describe('TuiOrchestratorBridge', () => {
       tickIntervalMs: 0,
     })
     narrowBridge.start()
-    expect(narrowBridge.app.getNarrowPane()).toBe('tree')
+    expect(narrowBridge.app.getNarrowPane()).toBe('channel')
 
     store.setRunWinnerProposal('run-view-complete', proposal.id)
     store.updateRunStatus('run-view-complete', 'completed')
@@ -983,6 +989,8 @@ describe('TuiOrchestratorBridge', () => {
       tickIntervalMs: 0,
     })
     wideBridge.start()
+    wideBridge.app.selectPane('findings')
+    wideBridge.app.tui.renderNow()
     wideBridge.app.getActiveInspectorScrollView().scrollBy(25)
     wideBridge.app.tui.renderNow()
     expect(wideBridge.app.getActiveInspectorScrollView().scrollTop).toBeGreaterThan(0)
@@ -1000,10 +1008,10 @@ describe('TuiOrchestratorBridge', () => {
     expect(wideScreen).toContain('Final verified answer visible at top')
     expect(wideScreen).toContain('Ask a0 a follow-up')
 
-    // Transitioning into follow-up hides Result tab and returns to #findings cleanly
+    // Transitioning into follow-up hides Result tab and returns to [1] Chat cleanly
     store.updateRunStatus('run-view-complete', 'running')
     wideBridge.beginFollowUp()
-    expect(wideBridge.app.getActiveTab()).toBe('findings')
+    expect(wideBridge.app.getActiveTab()).toBe('channel')
     wideBridge.stop(false)
   })
 
@@ -1116,7 +1124,8 @@ describe('TuiOrchestratorBridge', () => {
       expect(bridge.app.getThemePreference()).toBe('light')
       expect(bridge.app.getThemeAppearance()).toBe('light')
 
-      // Open Settings overlay -> down x5 to Theme -> Space cycles light -> auto -> dark (auto-persists globally immediately!)
+      // Switch to Nav mode via Tab -> Open Settings overlay -> down x5 to Theme -> Space cycles light -> auto -> dark (auto-persists globally immediately!)
+      term.sendInput('\t')
       term.sendInput('c')
       for (let i = 0; i < 5; i += 1) {
         term.sendInput('\u001b[B')
@@ -1359,7 +1368,8 @@ describe('TuiOrchestratorBridge', () => {
     expect(compactFrame).toContain('Spawned 1 child: a1.1')
     expect(compactFrame).toContain('Accepted solution proposal prop-stream-1')
 
-    // Press 'v' on Stream tab to expand tool output previews
+    // Switch to Nav mode via Tab, then press 'v' on Stream tab to expand tool output previews
+    terminal.sendInput('\t')
     terminal.sendInput('v')
     expect(bridge.app.isStreamVerbose()).toBe(true)
     const verboseFrame = bridge.app.renderFrame(120, 30).map(stripTerminalSequences).join('\n')
@@ -1562,6 +1572,7 @@ describe('TuiOrchestratorBridge', () => {
     liveBridge.start()
     expect(liveBridge.app.getState().canReturnToLauncher).toBe(true)
 
+    liveTerm.sendInput('\t')
     liveTerm.sendInput('n')
     expect(liveBridge.app.isReturnConfirmOpen()).toBe(true)
     liveTerm.sendInput('\u001b')
@@ -1604,6 +1615,7 @@ describe('TuiOrchestratorBridge', () => {
     })
 
     const actionPromise = postBridge.waitForPostCompletionAction()
+    postTerm.sendInput('\t')
     postTerm.sendInput('n')
     const action = await actionPromise
     expect(action).toEqual({ kind: 'launcher' })
@@ -1980,5 +1992,244 @@ describe('TuiOrchestratorBridge', () => {
     )
 
     bridge.stop(false)
+  })
+
+  it('routes continuous Composer messages with optimistic echo, Esc interruptLead, Esc x2 stopAllActive, and deliverable_ready checkpoints', async () => {
+    const store = createStore()
+    const created = store.createRun({
+      id: 'run-bridge-continuous',
+      prompt: 'Continuous chat lifecycle',
+      mode: 'repo',
+      rootPath: '/tmp/cont',
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 6,
+      maxConcurrent: 3,
+    })
+    const a0 = store.createAgent({
+      id: 'a0',
+      runId: created.run.id,
+      depth: 0,
+      hypothesis: 'Lead',
+      angle: 'Coord',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'running',
+      workspacePath: '/tmp/cont/a0',
+      scopedChannelId: created.channels.rootScoped.id,
+    })
+    store.createAgent({
+      id: 'a1',
+      runId: created.run.id,
+      parentId: 'a0',
+      depth: 1,
+      hypothesis: 'Child 1',
+      angle: 'A1',
+      profileName: 'claude',
+      harness: 'claude',
+      status: 'running',
+      workspacePath: '/tmp/cont/a1',
+      scopedChannelId: created.channels.rootScoped.id,
+    })
+
+    const listeners = new Set<OrchestratorEventListener>()
+    const emit = (event: OrchestratorEvent) => {
+      for (const listener of listeners) {
+        listener(event)
+      }
+    }
+
+    let resolveSend!: () => void
+    const sendHumanMessage = vi.fn(
+      (message: string, options?: { readonly target?: string }) =>
+        new Promise<{
+          readonly targetAgentId: string | null
+          readonly scope: 'agent' | 'global'
+          readonly delivery: 'steered'
+          readonly message: ReturnType<SprawlStore['postChannelMessage']>
+          readonly activeChildIds: readonly string[]
+        }>((resolve) => {
+          resolveSend = () => {
+            const posted = store.postChannelMessage({
+              runId: created.run.id,
+              channelId: created.channels.rootScoped.id,
+              senderAgentId: null,
+              senderLabel: 'human',
+              body: message,
+              metadata: {
+                kind: 'human_message',
+                delivery: 'steered',
+                targetAgentId: options?.target ?? 'a0',
+              },
+            })
+            emit({
+              type: 'human_message_steered',
+              runId: created.run.id,
+              timestamp: '2027-01-01T11:01:00.000Z',
+              agentId: options?.target ?? 'a0',
+              message: posted,
+            })
+            resolve({
+              targetAgentId: options?.target ?? 'a0',
+              scope: 'agent',
+              delivery: 'steered',
+              message: posted,
+              activeChildIds: ['a1'],
+            })
+          }
+        }),
+    )
+    const interruptLead = vi.fn(async () => {
+      emit({
+        type: 'agent_interrupted',
+        runId: created.run.id,
+        timestamp: '2027-01-01T11:02:00.000Z',
+        agentId: 'a0',
+        reason: 'Interrupted by user',
+        activeChildIds: ['a1'],
+      })
+      return {
+        agentId: 'a0',
+        interrupted: true,
+        activeChildIds: ['a1'],
+        markerMessage: null,
+      }
+    })
+    const stopAllActive = vi.fn(async () => {
+      emit({
+        type: 'active_stopped',
+        runId: created.run.id,
+        timestamp: '2027-01-01T11:02:01.000Z',
+        leadAgentId: 'a0',
+        stoppedChildIds: ['a1'],
+        reason: 'Stopped by user',
+      })
+      return {
+        leadAgentId: 'a0',
+        stoppedChildIds: ['a1'],
+        markerMessage: null,
+      }
+    })
+
+    let now = Date.parse('2027-01-01T11:00:00.000Z')
+    const terminal = new VirtualTerminal({ columns: 120, rows: 30 })
+    const bridge = new TuiOrchestratorBridge({
+      store,
+      orchestrator: {
+        onEvent: (listener) => {
+          listeners.add(listener)
+          return () => listeners.delete(listener)
+        },
+        getRunId: () => created.run.id,
+        getSnapshot: () => ({
+          run: store.getRun(created.run.id)!,
+          agents: store.listAgents(created.run.id),
+          activeSlots: 2,
+          maxConcurrent: 3,
+          queuedCount: 0,
+          totalAgents: 2,
+          maxAgents: 6,
+          maxDepthReached: 1,
+          maxDepth: 2,
+          totalTokensIn: 0,
+          totalTokensOut: 0,
+          totalCostUsd: 0,
+          elapsedMs: 5_000,
+          mcpBaseUrl: null,
+        }),
+        steer: vi.fn(async () => {
+          throw new Error('unused')
+        }),
+        sendHumanMessage,
+        interruptLead,
+        stopAllActive,
+        pruneBranch: vi.fn(async () => []),
+        expandAgent: vi.fn(async () => ({
+          parent: a0,
+          scopedChannel: created.channels.rootScoped,
+          children: [],
+          remainingAgentBudget: 4,
+        })),
+        pause: vi.fn(async () => {}),
+        cancel: vi.fn(async () => {}),
+      },
+      initialRunId: created.run.id,
+      terminal,
+      themeOptions: { color: 'none' },
+      writeOutput: () => {},
+      nowMs: () => now,
+      tickIntervalMs: 0,
+    })
+
+    bridge.start()
+    expect(bridge.app.getActiveTab()).toBe('channel')
+    expect(bridge.app.getFocusMode()).toBe('composer')
+
+    // 1. Mid-turn send -> immediately shows optimistic echo before promise resolves
+    for (const ch of 'Check cache invalidation') {
+      terminal.sendInput(ch)
+    }
+    terminal.sendInput('\r')
+    expect(sendHumanMessage).toHaveBeenCalledWith('Check cache invalidation', { target: 'a0' })
+    expect(
+      bridge.app.getState().channelMessages.some((m) => m.body === 'Check cache invalidation'),
+    ).toBe(true)
+    resolveSend()
+    await Promise.resolve()
+    const persistedMsgs = bridge.app
+      .getState()
+      .channelMessages.filter((m) => m.body === 'Check cache invalidation')
+    expect(persistedMsgs).toHaveLength(1)
+    expect(persistedMsgs[0]?.deliveryStatus).toBe('steered')
+
+    // 2. Esc interrupts lead (keeps Composer focus), second Esc within 1s triggers stopAllActive
+    terminal.sendInput('\x1b')
+    expect(interruptLead).toHaveBeenCalledTimes(1)
+    expect(bridge.app.getFocusMode()).toBe('composer')
+
+    now += 400
+    terminal.sendInput('\x1b')
+    expect(stopAllActive).toHaveBeenCalledTimes(1)
+    expect(bridge.app.getState().leadWaitingReason).toBe('stopped_all')
+
+    // 3. deliverable_ready updates [5] Result without stealing focus or tab from [1] Chat
+    const proposal = store.createProposal({
+      id: 'prop-cont-1',
+      runId: created.run.id,
+      agentId: 'a0',
+      summary: 'Implemented cache invalidation fix.',
+    })
+    emit({
+      type: 'deliverable_ready',
+      runId: created.run.id,
+      timestamp: '2027-01-01T11:03:00.000Z',
+      proposal,
+      agent: a0,
+      promotion: null,
+      reportPath: '/tmp/cont/SPRAWL_REPORT.md',
+      checkpointNumber: 1,
+    })
+    expect(bridge.app.getActiveTab()).toBe('channel')
+    expect(bridge.app.getFocusMode()).toBe('composer')
+    expect(bridge.app.getState().completion?.winnerSummary).toBe(
+      'Implemented cache invalidation fix.',
+    )
+
+    // Pausing after a promoted deliverable preserves the deliverable summary in the printed exit banner
+    const exitBanner = bridge.finish(
+      {
+        run: store.getRun(created.run.id)!,
+        outcome: 'paused',
+        winnerProposal: null,
+        winnerAgent: null,
+        promotion: null,
+        reportPath: null,
+        stopReason: 'Paused by user',
+        durationMs: 9_000,
+      },
+      false,
+    )
+    expect(exitBanner).toContain('Implemented cache invalidation fix.')
+    expect(exitBanner).toContain('SPRAWL_REPORT.md')
   })
 })

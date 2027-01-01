@@ -1,0 +1,382 @@
+import {
+  CURSOR_MARKER,
+  Key,
+  stripTerminalSequences,
+  TuiAltScreen,
+  visibleWidth,
+} from '@earendil-works/pi-tui'
+import { describe, expect, it } from 'vitest'
+import {
+  ComposerDockComponent,
+  isLeadAgentBusy,
+  listActiveChildAgents,
+  MAX_COMPOSER_INPUT_ROWS,
+  parseComposerInput,
+} from './composer-dock'
+import { createExposureTheme, type ExposureAppearance, type ExposureColorMode } from './theme'
+import type { ComposerSubmitPayload, ExposureState } from './types'
+import { VirtualTerminal } from './virtual-terminal'
+
+function makeComposerState(overrides: Partial<ExposureState> = {}): ExposureState {
+  return {
+    runId: 'run-chat-1',
+    mode: 'repo',
+    status: 'running',
+    branchFactor: 3,
+    activeSlots: 2,
+    maxConcurrent: 6,
+    totalNodes: 3,
+    maxAgents: 20,
+    currentDepth: 1,
+    maxDepth: 3,
+    elapsedLabel: '01m 12s',
+    agents: [
+      {
+        id: 'a0',
+        parentId: null,
+        depth: 0,
+        hypothesis: 'Lead orchestrator',
+        harness: 'pi',
+        status: 'sleeping',
+        ageLabel: '12s',
+      },
+      {
+        id: 'a1',
+        parentId: 'a0',
+        depth: 1,
+        hypothesis: 'Benchmark cache layer',
+        harness: 'claude',
+        status: 'running',
+        ageLabel: '8s',
+      },
+      {
+        id: 'a2',
+        parentId: 'a0',
+        depth: 1,
+        hypothesis: 'Profile lock contention',
+        harness: 'codex',
+        status: 'queued',
+        ageLabel: '4s',
+      },
+      {
+        id: 'a3',
+        parentId: 'a0',
+        depth: 1,
+        hypothesis: 'Completed helper',
+        harness: 'agy',
+        status: 'completed',
+        ageLabel: '2s',
+      },
+    ],
+    channelMessages: [],
+    findings: [],
+    deadEnds: [],
+    streamEntries: [],
+    ...overrides,
+  }
+}
+
+function createDockHarness(
+  options: {
+    readonly state?: ExposureState
+    readonly color?: ExposureColorMode
+    readonly appearance?: ExposureAppearance
+    readonly width?: number
+    readonly nowMs?: () => number
+  } = {},
+) {
+  const terminal = new VirtualTerminal({ columns: options.width ?? 120, rows: 30 })
+  const tui = new TuiAltScreen(terminal, false, undefined, { mouse: true })
+  const theme = createExposureTheme({
+    color: options.color ?? 'truecolor',
+    appearance: options.appearance ?? 'dark',
+  })
+  const submits: ComposerSubmitPayload[] = []
+  let escapes = 0
+  let toggleFocuses = 0
+  let focusRequests = 0
+  let interruptCalls = 0
+  let stopAllCalls = 0
+  const targetChanges: string[] = []
+  const heightChanges: number[] = []
+
+  const dock = new ComposerDockComponent(tui, options.state ?? makeComposerState(), theme, {
+    onSubmit: (payload) => submits.push(payload),
+    onEscape: () => {
+      escapes += 1
+    },
+    onToggleFocus: () => {
+      toggleFocuses += 1
+    },
+    onFocusRequested: () => {
+      focusRequests += 1
+    },
+    onInterruptLead: () => {
+      interruptCalls += 1
+    },
+    onStopAllActive: () => {
+      stopAllCalls += 1
+    },
+    onTargetChanged: (target) => targetChanges.push(target),
+    onHeightChanged: (height) => heightChanges.push(height),
+    ...(options.nowMs !== undefined ? { nowMs: options.nowMs } : {}),
+  })
+  dock.focused = true
+
+  return {
+    tui,
+    theme,
+    dock,
+    submits,
+    getEscapes: () => escapes,
+    getToggleFocuses: () => toggleFocuses,
+    getFocusRequests: () => focusRequests,
+    getInterruptCalls: () => interruptCalls,
+    getStopAllCalls: () => stopAllCalls,
+    targetChanges,
+    heightChanges,
+  }
+}
+
+describe('ComposerDockComponent', () => {
+  it('parses default target, @aN inline prefix, @global prefix, and unknown agent mentions cleanly', () => {
+    const ids = ['a0', 'a1', 'a2', 'a1.1']
+
+    expect(parseComposerInput('Explain the diff', ids, 'a0')).toEqual({
+      targetAgentId: 'a0',
+      displayTarget: 'a0',
+      message: 'Explain the diff',
+      hasInlineMention: false,
+      isTargetValid: true,
+    })
+
+    expect(parseComposerInput('@a2 focus on mutex ordering', ids, 'a0')).toEqual({
+      targetAgentId: 'a2',
+      displayTarget: 'a2',
+      message: 'focus on mutex ordering',
+      hasInlineMention: true,
+      mentionToken: '@a2',
+      isTargetValid: true,
+    })
+
+    expect(parseComposerInput('@global pause benchmarking', ids, 'a0')).toEqual({
+      targetAgentId: null,
+      displayTarget: '#global',
+      message: 'pause benchmarking',
+      hasInlineMention: true,
+      mentionToken: '@global',
+      isTargetValid: true,
+    })
+
+    expect(parseComposerInput('@a99 missing agent', ids, 'a0')).toEqual({
+      targetAgentId: 'a99',
+      displayTarget: 'a99',
+      message: 'missing agent',
+      hasInlineMention: true,
+      mentionToken: '@a99',
+      isTargetValid: false,
+    })
+  })
+
+  it('detects active child agents and lead busy states accurately', () => {
+    const state = makeComposerState()
+    expect(listActiveChildAgents(state).map((a) => a.id)).toEqual(['a1', 'a2'])
+    expect(isLeadAgentBusy(state)).toBe(false)
+
+    const busyLeadState = makeComposerState({
+      agents: state.agents.map((a) => (a.id === 'a0' ? { ...a, status: 'running' } : a)),
+    })
+    expect(isLeadAgentBusy(busyLeadState)).toBe(true)
+
+    const readOnlyState = makeComposerState({ readOnly: true })
+    expect(listActiveChildAgents(readOnlyState)).toEqual([])
+    expect(isLeadAgentBusy(readOnlyState)).toBe(false)
+  })
+
+  it('supports Enter submit, Shift+Enter/Ctrl+J multi-line newlines bounded to 1-4 rows, Tab, and Esc', () => {
+    const h = createDockHarness()
+
+    for (const ch of 'Line one') {
+      h.dock.handleInput(ch)
+    }
+    // Ctrl+J inserts newline (and pi-tui maps Shift+Enter & Ctrl+J to tui.input.newLine)
+    h.dock.handleInput('\n')
+    for (const ch of 'Line two') {
+      h.dock.handleInput(ch)
+    }
+    h.dock.handleInput('\x1b[13;2u') // Kitty Shift+Enter
+    for (const ch of 'Line three') {
+      h.dock.handleInput(ch)
+    }
+    h.dock.handleInput('\n')
+    for (const ch of 'Line four') {
+      h.dock.handleInput(ch)
+    }
+    h.dock.handleInput('\n')
+    for (const ch of 'Line five') {
+      h.dock.handleInput(ch)
+    }
+
+    const lines = h.dock.render(100)
+    // Header (1) + bounded input rows (<= 4) + bottom hairline (1) = 6 rows max
+    expect(lines.length).toBe(MAX_COMPOSER_INPUT_ROWS + 2)
+    expect(h.dock.getLastRenderedHeight()).toBe(6)
+    const plain = lines.map(stripTerminalSequences).join('\n')
+    expect(plain).toContain('Line five')
+
+    // Enter submits full multi-line draft
+    h.dock.handleInput('\r')
+    expect(h.submits).toHaveLength(1)
+    expect(h.submits[0]?.targetAgentId).toBe('a0')
+    expect(h.submits[0]?.message).toContain('Line one\nLine two')
+    expect(h.submits[0]?.message).toContain('Line five')
+    expect(h.dock.getText()).toBe('')
+
+    // Tab and Esc delegate cleanly
+    h.dock.handleInput('\t')
+    h.dock.handleInput('\x1b')
+    expect(h.getToggleFocuses()).toBe(1)
+    expect(h.getEscapes()).toBe(1)
+  })
+
+  it('cycles To: a0 ▾ through active children via click, supports @a2 inline highlight, and handles busy Stop / Stop all clicks', () => {
+    const busyState = makeComposerState({
+      agents: [
+        {
+          id: 'a0',
+          parentId: null,
+          depth: 0,
+          hypothesis: 'Lead',
+          harness: 'pi',
+          status: 'running',
+          ageLabel: '10s',
+          liveActivity: { phase: 'thinking', phaseStartedAtMs: 1000, runningSinceMs: 1000 },
+        },
+        {
+          id: 'a1',
+          parentId: 'a0',
+          depth: 1,
+          hypothesis: 'Child 1',
+          harness: 'claude',
+          status: 'running',
+          ageLabel: '5s',
+        },
+        {
+          id: 'a2',
+          parentId: 'a0',
+          depth: 1,
+          hypothesis: 'Child 2',
+          harness: 'codex',
+          status: 'running',
+          ageLabel: '4s',
+        },
+      ],
+    })
+    const h = createDockHarness({ state: busyState, nowMs: () => 15_000 })
+    h.dock.setCadenceFrame(1)
+
+    const lines = h.dock.render(120)
+    const headerPlain = stripTerminalSequences(lines[0] ?? '')
+    expect(headerPlain).toContain('To: a0 ▾')
+    expect(headerPlain).toContain('▒▓')
+    expect(headerPlain).toContain('[Esc] Stop')
+    expect(headerPlain).toContain('[Esc×2] Stop all (2)')
+
+    // Click To: a0 ▾ -> cycles to a1 -> a2 -> a0
+    const pillCol = headerPlain.indexOf('To: a0 ▾')
+    expect(pillCol).toBeGreaterThanOrEqual(0)
+    h.dock.handleMouse({
+      type: 'click',
+      button: 'left',
+      x: pillCol + 2,
+      y: 0,
+      screenX: pillCol + 2,
+      screenY: 0,
+      width: 120,
+      height: 3,
+      shift: false,
+      alt: false,
+      ctrl: false,
+    })
+    expect(h.dock.getRecipientTarget()).toBe('a1')
+
+    // Click [Esc] Stop
+    const stopCol = headerPlain.indexOf('[Esc] Stop')
+    h.dock.handleMouse({
+      type: 'click',
+      button: 'left',
+      x: stopCol + 2,
+      y: 0,
+      screenX: stopCol + 2,
+      screenY: 0,
+      width: 120,
+      height: 3,
+      shift: false,
+      alt: false,
+      ctrl: false,
+    })
+    expect(h.getInterruptCalls()).toBe(1)
+
+    // Click [Esc×2] Stop all (2)
+    const stopAllCol = headerPlain.indexOf('[Esc×2] Stop all (2)')
+    h.dock.handleMouse({
+      type: 'click',
+      button: 'left',
+      x: stopAllCol + 3,
+      y: 0,
+      screenX: stopAllCol + 3,
+      screenY: 0,
+      width: 120,
+      height: 3,
+      shift: false,
+      alt: false,
+      ctrl: false,
+    })
+    expect(h.getStopAllCalls()).toBe(1)
+
+    // Inline @a2 prefix overrides target and submits cleanly to a2
+    h.dock.setText('@a2 inspect race condition')
+    const mentionLines = h.dock.render(120)
+    expect(stripTerminalSequences(mentionLines[0] ?? '')).toContain('To: a2 ▾')
+    expect(mentionLines[1]).toContain('@a2')
+    h.dock.submitCurrentDraft()
+    expect(h.submits[0]).toEqual({
+      targetAgentId: 'a2',
+      message: 'inspect race condition',
+      rawInput: '@a2 inspect race condition',
+    })
+  })
+
+  it('hides cleanly in read-only mode and renders within width across 60/90/140 cols in Dark, Light, 256, and NO_COLOR', () => {
+    const ro = createDockHarness({ state: makeComposerState({ readOnly: true }) })
+    expect(ro.dock.isVisible()).toBe(false)
+    expect(ro.dock.render(100)).toEqual([])
+    expect(ro.dock.getLastRenderedHeight()).toBe(0)
+
+    const matrix: readonly { color: ExposureColorMode; appearance: ExposureAppearance }[] = [
+      { color: 'truecolor', appearance: 'dark' },
+      { color: 'truecolor', appearance: 'light' },
+      { color: '256color', appearance: 'dark' },
+      { color: 'none', appearance: 'dark' },
+    ]
+    for (const cfg of matrix) {
+      const h = createDockHarness({
+        state: makeComposerState(),
+        color: cfg.color,
+        appearance: cfg.appearance,
+      })
+      for (const width of [60, 90, 140]) {
+        const lines = h.dock.render(width)
+        expect(lines.length).toBe(3)
+        expect(lines[1]).toContain(CURSOR_MARKER)
+        for (const line of lines) {
+          expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+        }
+        const plain = lines.map(stripTerminalSequences).join('\n')
+        expect(plain).toContain('To: a0 ▾')
+        expect(plain).toContain('Message a0…')
+      }
+    }
+    expect(Key.shift('enter')).toBe('shift+enter')
+  })
+})

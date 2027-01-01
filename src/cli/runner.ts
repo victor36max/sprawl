@@ -331,6 +331,7 @@ async function runOrchestratorWithUi(params: {
       config,
       runId,
       resume,
+      continuous: !useHeadless,
       ...(prompt !== undefined ? { prompt } : {}),
       ctlBinDir,
       ...(resolvedOutputDir !== undefined ? { outputDir: resolvedOutputDir } : {}),

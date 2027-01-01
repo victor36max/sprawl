@@ -80,11 +80,11 @@ components:
     textColor: '{colors.zone-10}'
     typography: '{typography.body}'
     padding: '1 row 2ch'
-  steer-dock:
+  composer-dock:
     backgroundColor: '{colors.zone-4}'
     textColor: '{colors.zone-10}'
     typography: '{typography.body}'
-    height: '3 rows'
+    height: '3-6 rows (1-4 input rows)'
 ---
 
 # Design System: sprawl
@@ -112,11 +112,13 @@ Rules:
 - Don't place density hatching (`░`, `▒`, `▓`, `╳`) behind readable prose or stream text.
 - Don't introduce rainbow ANSI status colors outside `Z0`–`Z10` + `FILTRATION` / `GATE_BG` / `FILTRATION_SHEET_BG`.
 - Don't dump raw streaming agent stdout onto the default landing view; keep execution streams on-demand in Tab 4.
-  Components (8): Urgency Band (`UrgencyBandComponent`), Lineage Tree (`LineageTreePane`), Tabbed Inspector (`InspectorPane`), Top Zone Strip, Lineage Tree Rows, Harness-Style Stream View, Dedicated Result View, Action Rail Hotkeys
+  Components (9): Urgency Band (`UrgencyBandComponent`), Lineage Tree (`LineageTreePane`), Tabbed Inspector (`InspectorPane` with `[1] Chat` `ChatTimelineView`), Composer-First Dock (`ComposerDockComponent`), Top Zone Strip, Lineage Tree Rows, Harness-Style Stream View, Dedicated Result View, Action Rail Hotkeys
   Map: src/tui/theme.ts
   Map: src/tui/theme-detect.ts
   Map: src/tui/types.ts
   Map: src/tui/exposure-cadence.ts
+  Map: src/tui/composer-dock.ts
+  Map: src/tui/chat-view.ts
   Map: src/tui/stream-view.ts
   Map: src/tui/result-view.ts
   Map: src/tui/prompts.ts

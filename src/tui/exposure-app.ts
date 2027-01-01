@@ -1,22 +1,31 @@
 import {
-  type Component,
-  decodePrintableKey,
-  HStack,
-  isKeyRelease,
-  Key,
-  matchesKey,
   type OverlayHandle,
   ProcessTerminal,
   type Terminal,
   TuiAltScreen,
-  VStack,
+  type VStack,
 } from '@earendil-works/pi-tui'
+import {
+  ComposerDockComponent,
+  ESC_DOUBLE_TAP_WINDOW_MS,
+  isLeadAgentBusy,
+  LEAD_AGENT_ID,
+  listActiveChildAgents,
+} from './composer-dock'
 import {
   EXPOSURE_CADENCE_INTERVAL_MS,
   ExposureCadenceScheduler,
   hasRunningWorkers,
   isReducedMotionRequested,
 } from './exposure-cadence'
+import {
+  BASE_INSPECTOR_TAB_ORDER,
+  BASE_NARROW_PANE_ORDER,
+  buildExposureLayoutRoot,
+  NavigationFocusTarget,
+  routeExposureGlobalKey,
+  routeExposureNavKey,
+} from './exposure-layout'
 import { SettingsOverlayComponent } from './settings-overlay'
 import {
   createClickableTabBar,
@@ -25,13 +34,11 @@ import {
   type InspectorUnreadCounts,
 } from './inspector'
 import { LineageTreePane } from './lineage-tree'
-import { DismissableVStack } from './mouse-hit'
 import {
   BottomActionRailComponent,
   type BottomRailAction,
   PruneConfirmBarComponent,
   ReturnToLauncherConfirmBarComponent,
-  SteerDockComponent,
 } from './prompts'
 import type { ResultFooterAction } from './result-view'
 import {
@@ -52,12 +59,12 @@ import {
   type AgentNodeView,
   buildTreeRows,
   canExpandAgent,
-  canFollowUpRun,
   canPruneAgent,
   canReturnToLauncher,
-  canSteerRun,
+  type ComposerSubmitPayload,
   type ExposureActions,
   type ExposureState,
+  type FocusMode,
   formatCompletionBanner,
   hasResultTab,
   type InspectorTab,
@@ -65,7 +72,6 @@ import {
   MEDIUM_BREAKPOINT,
   type NarrowPane,
   type SteerTarget,
-  WIDE_BREAKPOINT,
 } from './types'
 import { VirtualTerminal } from './virtual-terminal'
 
@@ -85,44 +91,11 @@ export interface ExposureRecordTuiOptions {
   readonly nowMs?: () => number
 }
 
-const BASE_NARROW_PANE_ORDER: readonly NarrowPane[] = [
-  'tree',
-  'channel',
-  'findings',
-  'dead-ends',
-  'stream',
-]
-
-const BASE_INSPECTOR_TAB_ORDER: readonly InspectorTab[] = [
-  'channel',
-  'findings',
-  'dead-ends',
-  'stream',
-]
-
 function invokeCallback(result: void | Promise<void> | undefined): void {
   if (result && typeof result.catch === 'function') {
     void result.catch(() => {
       // Action errors are handled by the caller/orchestrator.
     })
-  }
-}
-
-class NavigationFocusTarget implements Component {
-  private readonly onKey: (data: string) => void
-
-  constructor(onKey: (data: string) => void) {
-    this.onKey = onKey
-  }
-
-  handleInput(data: string): void {
-    this.onKey(data)
-  }
-
-  invalidate(): void {}
-
-  render(_width: number): readonly string[] {
-    return []
   }
 }
 
@@ -139,6 +112,8 @@ export class ExposureRecordTui {
   private selectedAgentId: string | undefined
   private activeTab: InspectorTab
   private narrowPane: NarrowPane
+  private focusMode: FocusMode
+  private lastEscPressMs: number | null = null
   private streamVerbose = false
 
   private seenCounts = {
@@ -155,7 +130,7 @@ export class ExposureRecordTui {
   private readonly splitInspector: InspectorPane
   private readonly narrowInspector: InspectorPane
   private readonly narrowTreeTabBar: InspectorTabBarComponent
-  private readonly steerDock: SteerDockComponent
+  private readonly composerDock: ComposerDockComponent
   private readonly pruneConfirmBar: PruneConfirmBarComponent
   private readonly returnConfirmBar: ReturnToLauncherConfirmBarComponent
   private readonly bottomRail: BottomActionRailComponent
@@ -191,8 +166,13 @@ export class ExposureRecordTui {
     this.nowMs = options.nowMs ?? (() => Date.now())
 
     const resultAvailable = hasResultTab(options.state)
-    this.activeTab = options.initialTab ?? (resultAvailable ? 'result' : 'findings')
-    this.narrowPane = options.initialNarrowPane ?? (resultAvailable ? 'result' : 'tree')
+    const isReadOnly = options.state.readOnly === true
+    const landOnResult =
+      resultAvailable && (isReadOnly || isTerminalRunStatus(options.state.status))
+    this.activeTab = options.initialTab ?? (landOnResult ? 'result' : 'channel')
+    this.narrowPane =
+      options.initialNarrowPane ?? (landOnResult ? 'result' : isReadOnly ? 'tree' : 'channel')
+    this.focusMode = isReadOnly ? 'nav' : 'composer'
     this.selectedAgentId = this.resolveInitialSelection(options.state)
 
     const seedAllSeen = options.state.readOnly === true || isTerminalRunStatus(options.state.status)
@@ -228,8 +208,8 @@ export class ExposureRecordTui {
     })
     const getWorkspaceRows = (): number => {
       const totalRows = this.overrideViewportHeight ?? this.terminal.rows
-      const chromeRows =
-        2 + (this.urgencyBand.isActive() ? 1 : 0) + (this.steerDock.isOpen() ? 3 : 0)
+      const composerRows = this.composerDock ? this.composerDock.getLastRenderedHeight() : 0
+      const chromeRows = 2 + (this.urgencyBand.isActive() ? 1 : 0) + composerRows
       return Math.max(5, totalRows - chromeRows)
     }
     const getBodyRows = (): number => Math.max(1, getWorkspaceRows() - 2)
@@ -297,172 +277,94 @@ export class ExposureRecordTui {
       }
     })
 
-    this.steerDock = new SteerDockComponent(this.theme, {
-      onSubmit: (target: SteerTarget, message: string) => {
-        this.divider.invalidate()
-        this.restoreNavFocus()
-        invokeCallback(this.actions.onSteer?.(target, message))
+    this.composerDock = new ComposerDockComponent(this.tui, this.state, this.theme, {
+      onSubmit: (payload) => this.handleComposerSubmit(payload),
+      onEscape: () => this.handleEscapeKey('composer'),
+      onToggleFocus: () => {
+        if (this.focusMode === 'composer') {
+          this.focusNav()
+        } else {
+          this.focusComposer()
+        }
+      },
+      onFocusRequested: () => {
+        this.dismissModalOrConfirm()
+        this.focusComposer()
+      },
+      onInterruptLead: () => {
+        this.lastEscPressMs = this.nowMs()
+        this.focusComposer()
+        invokeCallback(this.actions.onInterruptLead?.())
         this.tui.requestRender()
       },
-      onFollowUpSubmit: (message: string) => {
-        this.divider.invalidate()
-        this.restoreNavFocus()
-        invokeCallback(this.actions.onFollowUp?.(message))
-        this.tui.requestRender()
-      },
-      onCancel: () => {
-        this.divider.invalidate()
-        this.restoreNavFocus()
+      onStopAllActive: () => {
+        this.lastEscPressMs = null
+        this.focusComposer()
+        invokeCallback(this.actions.onStopAllActive?.())
         this.tui.requestRender()
       },
       onTargetChanged: () => this.tui.requestRender(),
+      onHeightChanged: () => {
+        this.invalidateViewportBodies()
+        if (this.started) {
+          this.tui.requestRender()
+        }
+      },
       onResetTextSelection: () => this.tui.resetTextSelection(),
+      nowMs: this.nowMs,
     })
 
     this.pruneConfirmBar = new PruneConfirmBarComponent(this.theme, {
       onConfirm: (agentId: string, descendantCount: number) => {
-        this.restoreNavFocus()
+        this.restoreActiveFocus()
         invokeCallback(this.actions.onPrune?.(agentId, descendantCount))
         this.tui.requestRender()
       },
       onCancel: () => {
-        this.restoreNavFocus()
+        this.restoreActiveFocus()
         this.tui.requestRender()
       },
     })
 
     this.returnConfirmBar = new ReturnToLauncherConfirmBarComponent(this.theme, {
       onConfirm: () => {
-        this.restoreNavFocus()
+        this.restoreActiveFocus()
         this.requestReturnToLauncher()
       },
       onCancel: () => {
-        this.restoreNavFocus()
+        this.restoreActiveFocus()
         this.tui.requestRender()
       },
     })
 
-    this.bottomRail = new BottomActionRailComponent(this.state, selectedAgent, this.theme, (a) =>
-      this.handleBottomRailAction(a),
+    this.bottomRail = new BottomActionRailComponent(
+      this.state,
+      selectedAgent,
+      this.theme,
+      (a) => this.handleBottomRailAction(a),
+      this.focusMode,
     )
     this.navTarget = new NavigationFocusTarget((data) => this.handleNavigationInput(data))
 
-    // Wide split targets ~36% left pane (38–56 cols) across >=110 cols.
-    // Bases (38 + 1 + 68 = 107) start at ~35.8%, and grow weights (29 / 71) account for
-    // pi-tui allocateStackSizes' sequential remainder distribution so left stays ~36% until maxSize: 56.
-    const wideWorkspace = new HStack([
-      {
-        component: this.treePane.container,
-        basis: 38,
-        grow: 29,
-        minSize: 38,
-        maxSize: 56,
-      },
-      { component: this.divider, basis: 1, minSize: 1, maxSize: 1 },
-      { component: this.splitInspector.container, basis: 68, grow: 71, minSize: 1 },
-    ])
-
-    const mediumWorkspace = new HStack([
-      { component: this.treePane.container, basis: 34, minSize: 34, maxSize: 34 },
-      { component: this.divider, basis: 1, minSize: 1, maxSize: 1 },
-      {
-        component: this.splitInspector.mediumContainer ?? this.splitInspector.container,
-        basis: 0,
-        grow: 1,
-        minSize: 1,
-      },
-    ])
-
-    const narrowTreeView = new VStack([
-      { component: clickableNarrowTreeTabBar, basis: 2, minSize: 2, maxSize: 2 },
-      { component: this.treePane.container, basis: 0, grow: 1, minSize: 1 },
-    ])
-
-    const narrowWorkspace = new VStack([
-      {
-        component: narrowTreeView,
-        basis: 0,
-        grow: 1,
-        minSize: 1,
-        visible: () => this.narrowPane === 'tree',
-      },
-      {
-        component: this.narrowInspector.container,
-        basis: 0,
-        grow: 1,
-        minSize: 1,
-        visible: () => this.narrowPane !== 'tree',
-      },
-    ])
-
-    const adaptiveWorkspace = new VStack([
-      {
-        component: wideWorkspace,
-        basis: 0,
-        grow: 1,
-        minSize: 1,
-        visible: (vp) => vp.width >= WIDE_BREAKPOINT,
-      },
-      {
-        component: mediumWorkspace,
-        basis: 0,
-        grow: 1,
-        minSize: 1,
-        visible: (vp) => vp.width >= MEDIUM_BREAKPOINT && vp.width < WIDE_BREAKPOINT,
-      },
-      {
-        component: narrowWorkspace,
-        basis: 0,
-        grow: 1,
-        minSize: 1,
-        visible: (vp) => vp.width < MEDIUM_BREAKPOINT,
-      },
-    ])
-
-    this.layoutRoot = new DismissableVStack(
-      [
-        { component: this.topStrip, basis: 1, minSize: 1, maxSize: 1 },
-        {
-          component: this.urgencyBand,
-          basis: 'auto',
-          minSize: 0,
-          visible: () => this.urgencyBand.isActive(),
-        },
-        { component: adaptiveWorkspace, basis: 0, grow: 1, minSize: 5 },
-        {
-          component: this.steerDock,
-          basis: 'auto',
-          minSize: 0,
-          visible: () => this.steerDock.isOpen(),
-        },
-        {
-          component: this.pruneConfirmBar,
-          basis: 1,
-          minSize: 1,
-          maxSize: 1,
-          visible: () => this.pruneConfirmBar.isOpen(),
-        },
-        {
-          component: this.returnConfirmBar,
-          basis: 1,
-          minSize: 1,
-          maxSize: 1,
-          visible: () => this.returnConfirmBar.isOpen(),
-        },
-        {
-          component: this.bottomRail,
-          basis: 1,
-          minSize: 1,
-          maxSize: 1,
-          visible: () => !this.pruneConfirmBar.isOpen() && !this.returnConfirmBar.isOpen(),
-        },
-      ],
-      () => this.dismissModalOrConfirm(),
-    )
+    this.layoutRoot = buildExposureLayoutRoot({
+      topStrip: this.topStrip,
+      urgencyBand: this.urgencyBand,
+      divider: this.divider,
+      treePane: this.treePane,
+      splitInspector: this.splitInspector,
+      narrowInspector: this.narrowInspector,
+      clickableNarrowTreeTabBar,
+      composerDock: this.composerDock,
+      pruneConfirmBar: this.pruneConfirmBar,
+      returnConfirmBar: this.returnConfirmBar,
+      bottomRail: this.bottomRail,
+      getNarrowPane: () => this.narrowPane,
+      onOutsideLeftClick: () => this.dismissModalOrConfirm(),
+    })
 
     this.tui.addChild(this.navTarget)
     this.tui.setLayoutRoot(this.layoutRoot)
-    this.tui.setFocus(this.navTarget)
+    this.tui.setFocus(this.focusMode === 'composer' ? this.composerDock : this.navTarget)
 
     this.themeController = new TerminalThemeController({
       tui: this.tui,
@@ -484,15 +386,18 @@ export class ExposureRecordTui {
       shouldRun: () => this.started && !this.stopped && hasRunningWorkers(this.state),
       onTick: (frame) => {
         const treeChanged = this.treePane.setCadenceFrame(frame)
+        const composerChanged =
+          this.composerDock.setCadenceFrame(frame) || this.composerDock.refreshLiveClock()
         const splitChanged = this.splitInspector.refreshLiveActivity()
         const narrowChanged = this.narrowInspector.refreshLiveActivity()
-        if (this.started && (treeChanged || splitChanged || narrowChanged)) {
+        if (this.started && (treeChanged || composerChanged || splitChanged || narrowChanged)) {
           this.tui.requestRender()
         }
       },
       onStop: () => {
-        const changed = this.treePane.setCadenceFrame(undefined)
-        if (this.started && changed) {
+        const treeChanged = this.treePane.setCadenceFrame(undefined)
+        const composerChanged = this.composerDock.setCadenceFrame(undefined)
+        if (this.started && (treeChanged || composerChanged)) {
           this.tui.requestRender()
         }
       },
@@ -592,12 +497,68 @@ export class ExposureRecordTui {
     }
   }
 
+  getFocusMode(): FocusMode {
+    return this.focusMode
+  }
+
+  getComposerDock(): ComposerDockComponent {
+    return this.composerDock
+  }
+
+  getComposerTarget(): string {
+    return this.composerDock.getRecipientTarget()
+  }
+
+  setComposerTarget(agentId: string): void {
+    this.composerDock.setRecipientTarget(agentId)
+    if (this.started) {
+      this.tui.requestRender()
+    }
+  }
+
+  getComposerText(): string {
+    return this.composerDock.getText()
+  }
+
+  setComposerText(text: string): void {
+    this.composerDock.setText(text)
+    if (this.started) {
+      this.tui.requestRender()
+    }
+  }
+
+  focusComposer(): void {
+    if (!this.composerDock.isVisible()) {
+      return
+    }
+    this.closeTransientPrompts()
+    this.focusMode = 'composer'
+    this.tui.setFocus(this.composerDock)
+    this.bottomRail.setState(this.state, this.getSelectedAgent(), this.focusMode)
+    if (this.started) {
+      this.tui.requestRender()
+    }
+  }
+
+  focusNav(): void {
+    this.focusMode = 'nav'
+    this.tui.setFocus(this.navTarget)
+    this.bottomRail.setState(this.state, this.getSelectedAgent(), this.focusMode)
+    if (this.started) {
+      this.tui.requestRender()
+    }
+  }
+
   isSteerOpen(): boolean {
-    return this.steerDock.isOpen() && this.steerDock.getMode() === 'steer'
+    return this.composerDock.isVisible() && this.focusMode === 'composer'
   }
 
   isFollowUpOpen(): boolean {
-    return this.steerDock.isOpen() && this.steerDock.getMode() === 'follow-up'
+    return (
+      this.composerDock.isVisible() &&
+      this.focusMode === 'composer' &&
+      isTerminalRunStatus(this.state.status)
+    )
   }
 
   isPruneConfirmOpen(): boolean {
@@ -633,18 +594,22 @@ export class ExposureRecordTui {
     this.started = true
     this.stopped = false
     this.summaryPrinted = false
-    this.removeInputListener = this.tui.addInputListener((data) => {
-      if (!isKeyRelease(data) && matchesKey(data, Key.ctrl('c'))) {
-        this.shutdown('sigint')
-        return { consume: true }
-      }
-      return undefined
-    })
+    this.removeInputListener = this.tui.addInputListener((data) =>
+      routeExposureGlobalKey(data, {
+        state: this.state,
+        isModalBlocking:
+          this.isSettingsOverlayOpen() ||
+          this.pruneConfirmBar.isOpen() ||
+          this.returnConfirmBar.isOpen(),
+        onSigint: () => this.shutdown('sigint'),
+        onSelectPane: (pane) => this.selectPane(pane),
+      }),
+    )
     this.terminal.setTitle(`sprawl · ${this.state.runId}`)
     this.tui.start()
     this.themeController.start()
     this.reconcileCadence()
-    this.tui.setFocus(this.navTarget)
+    this.restoreActiveFocus()
     this.tui.renderNow()
   }
 
@@ -655,7 +620,6 @@ export class ExposureRecordTui {
       this.cadenceScheduler.stop()
       this.themeController.stop()
       this.closeSettingsOverlay()
-      this.closeSteerDock()
       this.pruneConfirmBar.close()
       this.returnConfirmBar.close()
       this.removeInputListener?.()
@@ -682,14 +646,6 @@ export class ExposureRecordTui {
     invokeCallback(this.actions.onReturnToLauncher?.())
   }
 
-  private closeSteerDock(): void {
-    if (!this.steerDock.isOpen()) {
-      return
-    }
-    this.steerDock.close()
-    this.divider.invalidate()
-  }
-
   updateState(nextState: ExposureState): void {
     this.state = nextState
 
@@ -702,10 +658,10 @@ export class ExposureRecordTui {
 
     if (!hasResultTab(nextState)) {
       if (this.activeTab === 'result') {
-        this.activeTab = 'findings'
+        this.activeTab = 'channel'
       }
       if (this.narrowPane === 'result') {
-        this.narrowPane = 'findings'
+        this.narrowPane = 'channel'
       }
     }
 
@@ -715,20 +671,16 @@ export class ExposureRecordTui {
       this.markTabSeen(this.activeTab)
     }
 
-    const staleSteerDock =
-      this.steerDock.isOpen() &&
-      ((this.steerDock.getMode() === 'steer' && !canSteerRun(nextState)) ||
-        (this.steerDock.getMode() === 'follow-up' && !canFollowUpRun(nextState)))
-    if (staleSteerDock) {
-      this.closeSteerDock()
-      this.restoreNavFocus()
+    if (nextState.readOnly === true && this.focusMode === 'composer') {
+      this.focusMode = 'nav'
+      this.tui.setFocus(this.navTarget)
     }
     const pendingPrune = this.pruneConfirmBar.getPending()
     if (pendingPrune !== undefined) {
       const pruneTarget = nextState.agents.find((agent) => agent.id === pendingPrune.agentId)
       if (!canPruneAgent(nextState, pruneTarget)) {
         this.pruneConfirmBar.close()
-        this.restoreNavFocus()
+        this.restoreActiveFocus()
       }
     }
     if (
@@ -736,7 +688,7 @@ export class ExposureRecordTui {
       (!canReturnToLauncher(nextState) || isTerminalRunStatus(nextState.status))
     ) {
       this.returnConfirmBar.close()
-      this.restoreNavFocus()
+      this.restoreActiveFocus()
     }
     if (this.settingsOverlayComponent) {
       if (nextState.readOnly === true) {
@@ -784,10 +736,7 @@ export class ExposureRecordTui {
     }
   }
 
-  private closeTransientPrompts(keep?: 'steer' | 'prune' | 'return' | 'settings'): void {
-    if (keep !== 'steer') {
-      this.closeSteerDock()
-    }
+  private closeTransientPrompts(keep?: 'prune' | 'return' | 'settings'): void {
     if (keep !== 'settings') {
       this.closeSettingsOverlay()
     }
@@ -800,29 +749,23 @@ export class ExposureRecordTui {
   }
 
   openSteer(scope: 'global' | 'agent' = 'global'): void {
-    if (!canSteerRun(this.state)) {
+    if (!this.composerDock.isVisible()) {
       return
     }
-    this.closeTransientPrompts('steer')
-    this.steerDock.openFor(this.selectedAgentId, scope)
-    this.divider.invalidate()
-    this.tui.setFocus(this.steerDock)
-    if (this.started) {
-      this.tui.requestRender()
+    if (scope === 'agent' && this.selectedAgentId) {
+      this.composerDock.setRecipientTarget(this.selectedAgentId)
+    } else {
+      this.composerDock.setRecipientTarget(LEAD_AGENT_ID)
     }
+    this.focusComposer()
   }
 
   openFollowUp(): void {
-    if (!canFollowUpRun(this.state)) {
+    if (!this.composerDock.isVisible()) {
       return
     }
-    this.closeTransientPrompts('steer')
-    this.steerDock.openFollowUp()
-    this.divider.invalidate()
-    this.tui.setFocus(this.steerDock)
-    if (this.started) {
-      this.tui.requestRender()
-    }
+    this.composerDock.setRecipientTarget(LEAD_AGENT_ID)
+    this.focusComposer()
   }
 
   openPruneConfirm(): void {
@@ -912,7 +855,7 @@ export class ExposureRecordTui {
     this.settingsOverlayHandle.hide()
     this.settingsOverlayHandle = undefined
     this.settingsOverlayComponent = undefined
-    this.restoreNavFocus()
+    this.restoreActiveFocus()
   }
 
   render(width: number): readonly string[] {
@@ -957,10 +900,10 @@ export class ExposureRecordTui {
       this.closeSettingsOverlay()
     } else if (this.pruneConfirmBar.isOpen()) {
       this.pruneConfirmBar.close()
-      this.restoreNavFocus()
+      this.restoreActiveFocus()
     } else if (this.returnConfirmBar.isOpen()) {
       this.returnConfirmBar.close()
-      this.restoreNavFocus()
+      this.restoreActiveFocus()
     } else {
       return false
     }
@@ -979,7 +922,9 @@ export class ExposureRecordTui {
     if (!canReturnToLauncher(this.state)) {
       return
     }
-    if (isTerminalRunStatus(this.state.status)) {
+    const hasActiveWork =
+      isLeadAgentBusy(this.state) || listActiveChildAgents(this.state).length > 0
+    if (isTerminalRunStatus(this.state.status) || (hasResultTab(this.state) && !hasActiveWork)) {
       this.requestReturnToLauncher()
     } else {
       this.openReturnToLauncherConfirm()
@@ -1009,6 +954,14 @@ export class ExposureRecordTui {
     this.tui.resetTextSelection()
     const dispatch: Record<BottomRailAction, () => void> = {
       'cycle-tab': () => this.cycleActivePane(1),
+      'toggle-focus': () => {
+        if (this.focusMode === 'composer') {
+          this.focusNav()
+        } else {
+          this.focusComposer()
+        }
+      },
+      'focus-composer': () => this.focusComposer(),
       steer: () => this.openSteer('global'),
       prune: () => this.openPruneConfirm(),
       expand: () => this.expandAgent(this.getSelectedAgent()),
@@ -1035,8 +988,61 @@ export class ExposureRecordTui {
     }
   }
 
-  private restoreNavFocus(): void {
-    this.tui.setFocus(this.navTarget)
+  private restoreActiveFocus(): void {
+    if (this.focusMode === 'composer' && this.composerDock.isVisible()) {
+      this.tui.setFocus(this.composerDock)
+    } else {
+      this.focusMode = 'nav'
+      this.tui.setFocus(this.navTarget)
+    }
+  }
+
+  private handleComposerSubmit(payload: ComposerSubmitPayload): void {
+    this.lastEscPressMs = null
+    if (this.actions.onSendMessage) {
+      invokeCallback(this.actions.onSendMessage(payload))
+    } else if (isTerminalRunStatus(this.state.status) && this.actions.onFollowUp) {
+      invokeCallback(this.actions.onFollowUp(payload.rawInput))
+    } else if (this.actions.onSteer) {
+      const target: SteerTarget =
+        payload.targetAgentId === null
+          ? { scope: 'global' }
+          : { scope: 'agent', agentId: payload.targetAgentId }
+      invokeCallback(this.actions.onSteer(target, payload.message))
+    }
+    this.tui.requestRender()
+  }
+
+  private handleEscapeKey(source: 'composer' | 'nav'): void {
+    if (this.state.readOnly === true) {
+      this.shutdown('user_quit')
+      return
+    }
+    const now = this.nowMs()
+    const hasActiveChildren = listActiveChildAgents(this.state).length > 0
+    const isDoubleTap =
+      this.lastEscPressMs !== null && now - this.lastEscPressMs <= ESC_DOUBLE_TAP_WINDOW_MS
+
+    if (isDoubleTap && hasActiveChildren) {
+      this.lastEscPressMs = null
+      this.focusComposer()
+      invokeCallback(this.actions.onStopAllActive?.())
+      this.tui.requestRender()
+      return
+    }
+
+    if (isLeadAgentBusy(this.state)) {
+      this.lastEscPressMs = now
+      this.focusComposer()
+      invokeCallback(this.actions.onInterruptLead?.())
+      this.tui.requestRender()
+      return
+    }
+
+    this.lastEscPressMs = hasActiveChildren ? now : null
+    if (source === 'composer') {
+      this.focusNav()
+    }
   }
 
   private markTabSeen(tab: InspectorTab): void {
@@ -1060,6 +1066,7 @@ export class ExposureRecordTui {
   private reconcileCadence(): void {
     this.cadenceScheduler.reconcile()
     this.treePane.setCadenceFrame(this.cadenceScheduler.getFrame())
+    this.composerDock.setCadenceFrame(this.cadenceScheduler.getFrame())
   }
 
   private syncComponents(): void {
@@ -1071,12 +1078,14 @@ export class ExposureRecordTui {
     this.divider.invalidate()
     this.treePane.setState(this.state, this.selectedAgentId)
     this.treePane.setCadenceFrame(this.cadenceScheduler.getFrame())
+    this.composerDock.setState(this.state)
+    this.composerDock.setCadenceFrame(this.cadenceScheduler.getFrame())
     this.splitInspector.setStreamVerbose(this.streamVerbose)
     this.narrowInspector.setStreamVerbose(this.streamVerbose)
     this.splitInspector.update(this.state, selectedAgent, this.activeTab, unread)
     this.narrowInspector.update(this.state, selectedAgent, this.activeTab, unread)
     this.narrowTreeTabBar.update(this.narrowPane, unread, showResultTab)
-    this.bottomRail.setState(this.state, selectedAgent)
+    this.bottomRail.setState(this.state, selectedAgent, this.focusMode)
   }
 
   private moveSelection(delta: number): void {
@@ -1105,83 +1114,27 @@ export class ExposureRecordTui {
   }
 
   private handleNavigationInput(data: string): void {
-    if (matchesKey(data, Key.down) || matchesKey(data, 'j')) {
-      this.moveSelection(1)
-      return
-    }
-    if (matchesKey(data, Key.up) || matchesKey(data, 'k')) {
-      this.moveSelection(-1)
-      return
-    }
-    if (matchesKey(data, Key.tab)) {
-      this.cycleActivePane(1)
-      return
-    }
-    if (matchesKey(data, Key.shift('tab'))) {
-      this.cycleActivePane(-1)
-      return
-    }
-
-    const paneHotkeys: Readonly<Record<string, NarrowPane>> = {
-      '0': 'tree',
-      '1': 'channel',
-      '2': 'findings',
-      '3': 'dead-ends',
-      '4': 'stream',
-    }
-    const printable = decodePrintableKey(data) ?? data
-    const mappedPane = paneHotkeys[printable]
-    if (mappedPane !== undefined) {
-      this.selectPane(mappedPane)
-      return
-    }
-    switch (printable) {
-      case '5':
-      case 'r':
-        if (hasResultTab(this.state)) {
-          this.selectPane('result')
-        }
-        return
-      case 'f':
-        if (canFollowUpRun(this.state)) {
-          this.openFollowUp()
-        }
-        return
-      case 's':
-        if (canFollowUpRun(this.state)) {
-          this.openFollowUp()
-        } else {
-          this.openSteer('global')
-        }
-        return
-      case 'p':
-        this.openPruneConfirm()
-        return
-      case 'x':
-        this.expandAgent(this.getSelectedAgent())
-        return
-      case 'c':
-        this.openSettingsOverlay()
-        return
-      case 'v': {
-        const isStreamVisible =
-          this.terminal.columns < MEDIUM_BREAKPOINT
-            ? this.narrowPane === 'stream'
-            : this.activeTab === 'stream'
-        if (isStreamVisible) {
-          this.toggleStreamVerbose()
-        }
-        return
-      }
-      case 'n':
-        this.triggerReturnOrConfirm()
-        return
-      case 'q':
-        this.shutdown('user_quit')
-        return
-    }
-    if (this.state.readOnly === true && matchesKey(data, Key.escape)) {
-      this.shutdown('user_quit')
-    }
+    const isStreamVisible =
+      this.terminal.columns < MEDIUM_BREAKPOINT
+        ? this.narrowPane === 'stream'
+        : this.activeTab === 'stream'
+    routeExposureNavKey(data, {
+      state: this.state,
+      isComposerVisible: this.composerDock.isVisible(),
+      isStreamVisible,
+      onMoveSelection: (delta) => this.moveSelection(delta),
+      onFocusComposer: () => this.focusComposer(),
+      onCyclePane: (dir) => this.cycleActivePane(dir),
+      onEscape: () => this.handleEscapeKey('nav'),
+      onSelectPane: (pane) => this.selectPane(pane),
+      onPrune: () => this.openPruneConfirm(),
+      onExpand: () => this.expandAgent(this.getSelectedAgent()),
+      onConfig: () => this.openSettingsOverlay(),
+      onToggleStreamVerbose: () => {
+        this.toggleStreamVerbose()
+      },
+      onReturnToLauncher: () => this.triggerReturnOrConfirm(),
+      onQuit: () => this.shutdown('user_quit'),
+    })
   }
 }
