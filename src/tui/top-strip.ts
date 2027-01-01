@@ -361,14 +361,25 @@ export class UrgencyBandComponent implements Component {
       const steerSpan =
         findPlainTextSpan<UrgencyBandAction>(line, '[s] Steer', 'steer', 0) ??
         findPlainTextSpan<UrgencyBandAction>(line, '[s]', 'steer', 0)
-      if (steerSpan) {
-        hits.push(steerSpan)
-      }
       const expandSpan =
         findPlainTextSpan<UrgencyBandAction>(line, '[x] Expand', 'expand', 0) ??
         findPlainTextSpan<UrgencyBandAction>(line, '[x]', 'expand', 0)
-      if (expandSpan) {
-        hits.push(expandSpan)
+      const compactPair =
+        steerSpan === undefined && expandSpan === undefined
+          ? findPlainTextSpan<UrgencyBandAction>(line, '[s/x]', 'steer', 0)
+          : undefined
+      if (compactPair) {
+        hits.push(
+          { id: 'steer', row: 0, start: compactPair.start, end: compactPair.start + 2 },
+          { id: 'expand', row: 0, start: compactPair.start + 2, end: compactPair.end },
+        )
+      } else {
+        if (steerSpan) {
+          hits.push(steerSpan)
+        }
+        if (expandSpan) {
+          hits.push(expandSpan)
+        }
       }
     }
 

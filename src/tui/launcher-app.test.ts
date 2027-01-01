@@ -1088,7 +1088,129 @@ describe('ExposureLauncherTui', () => {
     clickTextOnRow(followTerm, followApp.tui.getScreenLines(), 29, 'Inspect')
     expect(await followPromise).toEqual({ kind: 'inspect', runId: 'run-20261229-beta' })
   })
+
+  it('toggles [Tab] Switch pane from both focus zones via real SGR press+release and preserves native drag-to-select in Configurator', () => {
+    const term = new VirtualTerminal({ columns: 140, rows: 34 })
+    const app = new ExposureLauncherTui({
+      draft: { ...makeDraft(), prompt: 'Investigate deadlock in worker pool' },
+      recentRuns: RECENT_RUNS,
+      workspaceLabel: 'sprawl',
+      workspaceMode: 'repo',
+      terminal: term,
+      themeOptions: { color: 'truecolor', disableTerminalColorQuery: true },
+      onSaveDefaults: () => '/tmp/.sprawl/config.json',
+    })
+    app.start()
+    app.tui.renderNow()
+
+    expect(app.configurator.getFocusZone()).toBe('prompt')
+    const lines = app.tui.getScreenLines()
+    const switchRow = lines.findIndex((line) =>
+      stripTerminalSequences(line).includes('[Tab] Switch pane'),
+    )
+    expect(switchRow).toBeGreaterThanOrEqual(0)
+    const switchCol = stripTerminalSequences(lines[switchRow] ?? '').indexOf('[Tab] Switch pane')
+    expect(switchCol).toBeGreaterThan(0)
+
+    // Press+release on [Tab] Switch pane while focused in prompt toggles cleanly to settings
+    sendSgrClick(term, switchCol + 2, switchRow)
+    app.tui.renderNow()
+    expect(app.configurator.getFocusZone()).toBe('settings')
+
+    // Rapid second press+release on [Tab] Switch pane toggles cleanly back to prompt
+    sendSgrClick(term, switchCol + 2, switchRow)
+    app.tui.renderNow()
+    expect(app.configurator.getFocusZone()).toBe('prompt')
+
+    // Native drag-to-select inside the prompt column selects and copies text via OSC 52 without focus interception
+    const promptRow = lines.findIndex((line) =>
+      stripTerminalSequences(line).includes('Investigate deadlock'),
+    )
+    expect(promptRow).toBeGreaterThan(0)
+    const promptCol = stripTerminalSequences(lines[promptRow] ?? '').indexOf('Investigate')
+    term.clearWrites()
+    term.sendInput(`\u001b[<0;${String(promptCol + 1)};${String(promptRow + 1)}M`)
+    term.sendInput(`\u001b[<32;${String(promptCol + 11)};${String(promptRow + 1)}M`)
+    term.sendInput(`\u001b[<0;${String(promptCol + 11)};${String(promptRow + 1)}m`)
+    expect(app.tui.hasActiveSelection()).toBe(true)
+    expect(extractOsc52Clipboard(term.getCombinedOutput())).toBe('Investigate')
+
+    // Native drag-to-select inside the settings column also selects and copies text cleanly
+    const settingsRow = lines.findIndex((line) =>
+      stripTerminalSequences(line).includes('Max Branch (-n)'),
+    )
+    expect(settingsRow).toBeGreaterThan(0)
+    const settingsCol = stripTerminalSequences(lines[settingsRow] ?? '').indexOf('Max Branch')
+    term.clearWrites()
+    term.sendInput(`\u001b[<0;${String(settingsCol + 1)};${String(settingsRow + 1)}M`)
+    term.sendInput(`\u001b[<32;${String(settingsCol + 10)};${String(settingsRow + 1)}M`)
+    term.sendInput(`\u001b[<0;${String(settingsCol + 10)};${String(settingsRow + 1)}m`)
+    expect(app.tui.hasActiveSelection()).toBe(true)
+    expect(extractOsc52Clipboard(term.getCombinedOutput())).toBe('Max Branch')
+    expect(app.configurator.hasActiveSubmenu()).toBe(false)
+
+    app.stop()
+  })
+
+  it('routes wheel events over Recent Runs Details panel to resumePickerScrollView instead of SelectList', () => {
+    const longPromptRun: RecentRunItem = {
+      id: 'run-20261230-long',
+      status: 'completed',
+      mode: 'repo',
+      workspaceMode: 'worktree',
+      prompt:
+        'Long diagnostic prompt '.repeat(25) +
+        'with enough wrapped lines to overflow the short details viewport cleanly',
+      totalAgents: 5,
+      maxAgents: 20,
+      maxDepthReached: 1,
+      maxDepth: 3,
+      updatedAt: '2026-12-30T15:00:00.000Z',
+      ageLabel: '3m',
+      reportPath: '/tmp/SPRAWL_REPORT.md',
+    }
+    const term = new VirtualTerminal({ columns: 60, rows: 14 })
+    const app = new ExposureLauncherTui({
+      draft: makeDraft(),
+      recentRuns: [longPromptRun, ...RECENT_RUNS],
+      workspaceLabel: 'sprawl',
+      workspaceMode: 'repo',
+      initialTab: 'recent-runs',
+      terminal: term,
+      themeOptions: { color: 'truecolor', disableTerminalColorQuery: true },
+      onSaveDefaults: () => '/tmp/.sprawl/config.json',
+    })
+    app.start()
+    app.tui.renderNow()
+
+    expect(app.resumePicker.getSelectedRun()?.id).toBe('run-20261230-long')
+    expect(app.resumePickerScrollView.scrollTop).toBe(0)
+
+    // Details panel sits below the 2-row run list (screen row 9 is well inside Details)
+    term.sendInput('\u001b[<65;15;10M')
+    app.tui.renderNow()
+    expect(app.resumePickerScrollView.scrollTop).toBeGreaterThan(0)
+    expect(app.resumePicker.getSelectedRun()?.id).toBe('run-20261230-long')
+
+    app.stop()
+  })
 })
+
+function extractOsc52Clipboard(raw: string): string | undefined {
+  const prefix = `${String.fromCharCode(0x1b)}]52;c;`
+  const start = raw.indexOf(prefix)
+  if (start < 0) {
+    return undefined
+  }
+  const payloadStart = start + prefix.length
+  const belEnd = raw.indexOf(String.fromCharCode(0x07), payloadStart)
+  const stEnd = raw.indexOf(`${String.fromCharCode(0x1b)}\\`, payloadStart)
+  const end = belEnd >= 0 && stEnd >= 0 ? Math.min(belEnd, stEnd) : belEnd >= 0 ? belEnd : stEnd
+  if (end < 0) {
+    return undefined
+  }
+  return Buffer.from(raw.slice(payloadStart, end), 'base64').toString('utf8')
+}
 
 function assertRowCovered(line: string, expectedWidth: number): void {
   let bgActive = false

@@ -515,6 +515,31 @@ describe('TopZoneStripComponent & UrgencyBandComponent', () => {
     expect(roBand.handleMouse(makeUrgencyMouse(roPlain.indexOf('READ-ONLY')))).toBeUndefined()
     expect(roBand.handleMouse(makeUrgencyMouse(roPlain.indexOf('a1.2')))?.handled).toBe(true)
     expect(roEvents).toEqual(['select-agent:a1.2'])
+
+    // Custom urgency.actionsHint using compact [s/x] maps [s -> steer and /x] -> expand
+    const customEvents: Array<{ action: string; agentId: string }> = []
+    const customBand = new UrgencyBandComponent(
+      makeState({
+        urgency: {
+          kind: 'critical_stall',
+          agentId: 'a1.2',
+          summary: 'Stalled 12m',
+          actionsHint: 'Act [s/x]',
+        },
+      }),
+      createExposureTheme({ color: 'truecolor' }),
+      (action, agentId) => customEvents.push({ action, agentId }),
+    )
+    const customPlain = stripTerminalSequences(customBand.render(90)[0] ?? '')
+    const pairCol = customPlain.indexOf('[s/x]')
+    expect(pairCol).toBeGreaterThan(0)
+    expect(customBand.handleMouse(makeUrgencyMouse(customPlain.indexOf('Act')))).toBeUndefined()
+    expect(customBand.handleMouse(makeUrgencyMouse(pairCol + 1))?.handled).toBe(true)
+    expect(customBand.handleMouse(makeUrgencyMouse(pairCol + 3))?.handled).toBe(true)
+    expect(customEvents).toEqual([
+      { action: 'steer', agentId: 'a1.2' },
+      { action: 'expand', agentId: 'a1.2' },
+    ])
   })
 })
 

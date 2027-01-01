@@ -1087,7 +1087,7 @@ export class HarnessPoolSubmenu implements Component, Focusable {
             })
           : [this.theme.paintLine('', safeWidth, this.bgToken)]
         if (profile) {
-          hits = buildEditProfileHits(lines, profile.harness, safeWidth)
+          hits = buildEditProfileHits(lines, profile.harness, safeWidth, this.editFieldIndex)
         }
         break
       case 'model-picker':

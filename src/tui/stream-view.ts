@@ -537,13 +537,18 @@ function renderSystemDivider(
   return [theme.paintLine(row, safeWidth, 'Z3'), theme.paintLine('', safeWidth, 'Z3')]
 }
 
+interface RenderedToolCard {
+  readonly lines: string[]
+  readonly toggleRowOffsets: readonly number[]
+}
+
 function renderToolCard(
   card: Extract<StreamRenderBlock, { readonly kind: 'tool_card' }>,
   width: number,
   theme: ExposureTheme,
   verbose: boolean,
   allowFiltration: boolean,
-): string[] {
+): RenderedToolCard {
   const safeWidth = Math.max(1, Math.floor(width))
   const framed = safeWidth >= 5
   const innerWidth = framed ? Math.max(1, safeWidth - 4) : safeWidth
@@ -578,6 +583,7 @@ function renderToolCard(
   const contentLines: string[] = [
     theme.alignLeftRight(headerLeft, headerRight, innerWidth, surfaceBg),
   ]
+  const toggleRowOffsets: number[] = []
 
   const bodyIndent = innerWidth >= 6 ? '  ' : ''
   const previewWidth = Math.max(1, innerWidth - bodyIndent.length)
@@ -599,6 +605,7 @@ function renderToolCard(
         }
       }
       if (truncatedCount > 0) {
+        toggleRowOffsets.push(contentLines.length)
         contentLines.push(
           `${bodyIndent}${theme.style(`… +${String(truncatedCount)} more lines · [v] collapse`, 'Z7')}`,
         )
@@ -619,6 +626,7 @@ function renderToolCard(
           summarizeToolOutput(card.toolOutput, false).isJsonBlob)
       if (!verbose && isJsonBlob) {
         const stats = card.resultSummary ?? summarizeToolOutput(card.toolOutput, false).statsLabel
+        toggleRowOffsets.push(contentLines.length)
         contentLines.push(
           `${bodyIndent}${theme.style(`JSON output (${stats}) · [v] expand`, 'Z8')}`,
         )
@@ -636,21 +644,26 @@ function renderToolCard(
           const hint = verbose
             ? `… +${String(extracted.truncatedCount)} more lines · [v] collapse`
             : `… +${String(extracted.truncatedCount)} lines · [v] expand`
+          toggleRowOffsets.push(contentLines.length)
           contentLines.push(`${bodyIndent}${theme.style(hint, 'Z8')}`)
         } else if (verbose && (isJsonBlob || extracted.lines.length > COMPACT_TOOL_PREVIEW_LINES)) {
+          toggleRowOffsets.push(contentLines.length)
           contentLines.push(`${bodyIndent}${theme.style('[v] collapse', 'Z8')}`)
         }
       }
     }
   }
 
-  return renderFramedSheet({
-    theme,
-    width: safeWidth,
-    surfaceBg,
-    borderAccent,
-    contentLines,
-  })
+  return {
+    lines: renderFramedSheet({
+      theme,
+      width: safeWidth,
+      surfaceBg,
+      borderAccent,
+      contentLines,
+    }),
+    toggleRowOffsets,
+  }
 }
 
 function renderErrorCard(
@@ -1019,27 +1032,23 @@ export class StreamInspectorView implements Component {
 
           case 'tool_card': {
             const cardStartRow = lines.length
-            const cardLines = renderToolCard(
+            const renderedCard = renderToolCard(
               block,
               safeWidth,
               theme,
               this.verboseTools,
               allowFiltration,
             )
-            for (let i = 0; i < cardLines.length; i += 1) {
-              const cardLine = cardLines[i] ?? ''
-              lines.push(cardLine)
-              const plain = stripTerminalSequences(cardLine)
-              if (plain.includes('[v] expand') || plain.includes('[v] collapse')) {
-                const startCol = Math.min(safeWidth, safeWidth >= 5 ? 3 : 0)
-                const endCol = Math.max(startCol, safeWidth - (safeWidth >= 5 ? 1 : 0))
-                hits.push({
-                  id: 'toggle-verbose',
-                  row: cardStartRow + i,
-                  start: startCol,
-                  end: endCol,
-                })
-              }
+            lines.push(...renderedCard.lines)
+            const startCol = Math.min(safeWidth, safeWidth >= 5 ? 3 : 0)
+            const endCol = Math.max(startCol, safeWidth - (safeWidth >= 5 ? 1 : 0))
+            for (const offset of renderedCard.toggleRowOffsets) {
+              hits.push({
+                id: 'toggle-verbose',
+                row: cardStartRow + offset,
+                start: startCol,
+                end: endCol,
+              })
             }
             break
           }

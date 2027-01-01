@@ -302,6 +302,7 @@ export class ResumePickerPane implements Component, Focusable {
     }
   }
 
+  // Mirrors pi-tui SelectList.getVisibleRange() private windowing math (centered around selectedIndex).
   private getListVisibleRange(): { readonly startIndex: number; readonly endIndex: number } {
     if (this.runs.length === 0) {
       return { startIndex: 0, endIndex: 0 }
@@ -325,9 +326,24 @@ export class ResumePickerPane implements Component, Focusable {
     }
   }
 
+  private getRenderedListRowCount(): number {
+    if (this.runs.length === 0) {
+      return 0
+    }
+    const { startIndex, endIndex } = this.getListVisibleRange()
+    const hasScrollIndicator = startIndex > 0 || endIndex < this.runs.length
+    return endIndex - startIndex + (hasScrollIndicator ? 1 : 0)
+  }
+
   handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
     if (isWheelEvent(event)) {
-      if (this.followUpRun !== undefined || !this.selectList || event.y < 2) {
+      const visibleListRows = this.getRenderedListRowCount()
+      if (
+        this.followUpRun !== undefined ||
+        !this.selectList ||
+        event.y < 2 ||
+        event.y >= 2 + visibleListRows
+      ) {
         return undefined
       }
       const res = this.selectList.handleMouse({ ...event, y: event.y - 2 })

@@ -285,6 +285,59 @@ describe('ResumePickerPane', () => {
     expect(wheelDown?.focus).toBeUndefined()
     expect(picker.getSelectedRun()?.id).toBe('run-20261230-done')
 
+    // Wheel events below the rendered SelectList rows (separator / Details card) return undefined so ScrollView scrolls
+    expect(
+      picker.handleMouse({
+        ...baseMouse,
+        type: 'wheel',
+        button: 'none',
+        wheelDelta: -1,
+        y: 5, // 3 runs occupy rows 2..4; row 5 is below the list
+      }),
+    ).toBeUndefined()
+    expect(
+      picker.handleMouse({
+        ...baseMouse,
+        type: 'wheel',
+        button: 'none',
+        wheelDelta: -1,
+        y: 8, // inside Details panel
+      }),
+    ).toBeUndefined()
+    expect(picker.getSelectedRun()?.id).toBe('run-20261230-done')
+
+    // When > 10 runs render a scroll-indicator row (y=12), wheeling on row 12 scrolls the list while y=13 falls through
+    const manyRuns: RecentRunItem[] = Array.from({ length: 12 }, (_, idx) => ({
+      ...SAMPLE_RUNS[0]!,
+      id: `run-many-${String(idx + 1).padStart(2, '0')}`,
+    }))
+    const manyPicker = new ResumePickerPane(manyRuns, theme, {
+      onResume: () => {},
+      onInspect: () => {},
+      onStartNewRun: () => {},
+    })
+    manyPicker.render(90)
+    expect(
+      manyPicker.handleMouse({
+        ...baseMouse,
+        type: 'wheel',
+        button: 'none',
+        wheelDelta: 1,
+        y: 12, // 10 visible items (y=2..11) + scroll-indicator row (y=12)
+      })?.handled,
+    ).toBe(true)
+    expect(manyPicker.getSelectedRun()?.id).toBe('run-many-02')
+    expect(
+      manyPicker.handleMouse({
+        ...baseMouse,
+        type: 'wheel',
+        button: 'none',
+        wheelDelta: 1,
+        y: 13, // blank row below scroll indicator -> must fall through to ScrollView
+      }),
+    ).toBeUndefined()
+    expect(manyPicker.getSelectedRun()?.id).toBe('run-many-02')
+
     // Click detail-card Follow up button on completed run -> opens inline follow-up prompt
     const lines = picker.render(90)
     const actionRow = lines.findIndex((line) =>

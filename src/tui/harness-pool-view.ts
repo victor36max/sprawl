@@ -660,6 +660,7 @@ export function buildEditProfileHits(
   lines: readonly string[],
   harness: HarnessKind,
   safeWidth: number,
+  editFieldIndex = 0,
 ): HitSpan<HarnessPoolHit>[] {
   const hits: HitSpan<HarnessPoolHit>[] = []
   if (lines.length > 2) {
@@ -703,6 +704,13 @@ export function buildEditProfileHits(
     '[←/→/Space] Thinking',
     '[←/→] Level',
   ])
+  pushFirstMatch(
+    hits,
+    footerLine,
+    footerRow,
+    { kind: 'edit-action', action: editFieldIndex === 0 ? 'pick-model' : 'cycle-thinking' },
+    ['[Enter/←→] Edit'],
+  )
   pushFirstMatch(hits, footerLine, footerRow, { kind: 'edit-action', action: 'back' }, [
     '[Esc] Back',
   ])

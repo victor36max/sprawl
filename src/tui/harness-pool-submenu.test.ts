@@ -879,6 +879,62 @@ describe('harness-pool-submenu', () => {
     expect(submenu.handleMouse(makePoolMouse(doneCol + 2, lines.length - 1))?.handled).toBe(true)
     expect(completed?.activePool).toEqual(['agy', 'pi', 'claude'])
   })
+
+  it('makes narrow Edit Profile footer [Enter/←→] Edit clickable for both Model and Thinking active fields', async () => {
+    const theme = createExposureTheme({ color: 'truecolor' })
+    const submenu = new HarnessPoolSubmenu({
+      profiles: {
+        pi: { name: 'pi', harness: 'pi' },
+      },
+      activePool: ['pi'],
+      detectedHarnesses: ['pi'],
+      theme,
+      discoverModels: async () => [{ id: 'gemini-4-neon-high', label: 'Gemini 4 Neon' }],
+      onDone: () => {},
+    })
+    submenu.focused = true
+
+    // Enter edit mode for 'pi'
+    submenu.handleInput('e')
+    expect(submenu.getMode()).toBe('edit')
+    await Promise.resolve()
+
+    // Render at narrow width (< 55 cols, matching a 60-col overlay inner width) -> shortHint shows [Enter/←→] Edit
+    let lines = submenu.render(50)
+    let footerRow = lines.length - 1
+    let footerPlain = stripTerminalSequences(lines[footerRow] ?? '')
+    expect(footerPlain).toContain('[Enter/←→] Edit')
+    let editCol = footerPlain.indexOf('[Enter/←→] Edit')
+
+    // Active field is Model -> clicking [Enter/←→] Edit opens model-picker
+    expect(
+      submenu.handleMouse({ ...makePoolMouse(editCol + 2, footerRow), width: 50 })?.handled,
+    ).toBe(true)
+    expect(submenu.getMode()).toBe('model-picker')
+
+    // Return to edit mode and click [Tab] Field to move active field to Thinking
+    submenu.handleInput('\u001b')
+    expect(submenu.getMode()).toBe('edit')
+    lines = submenu.render(50)
+    footerRow = lines.length - 1
+    footerPlain = stripTerminalSequences(lines[footerRow] ?? '')
+    const tabCol = footerPlain.indexOf('[Tab] Field')
+    expect(
+      submenu.handleMouse({ ...makePoolMouse(tabCol + 2, footerRow), width: 50 })?.handled,
+    ).toBe(true)
+
+    // Re-render at 50 cols with Thinking active -> clicking [Enter/←→] Edit cycles thinking level
+    lines = submenu.render(50)
+    footerRow = lines.length - 1
+    footerPlain = stripTerminalSequences(lines[footerRow] ?? '')
+    editCol = footerPlain.indexOf('[Enter/←→] Edit')
+    expect(submenu.getProfiles()['pi']?.thinking).toBeUndefined()
+    expect(
+      submenu.handleMouse({ ...makePoolMouse(editCol + 2, footerRow), width: 50 })?.handled,
+    ).toBe(true)
+    expect(submenu.getMode()).toBe('edit')
+    expect(submenu.getProfiles()['pi']?.thinking).toBe('off')
+  })
 })
 
 function makePoolMouse(

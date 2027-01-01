@@ -8,6 +8,7 @@ import {
   SettingsList,
   truncateToWidth,
   type TUI,
+  TuiAltScreen,
   type TuiMouseEvent,
   type TuiMouseEventResult,
   visibleWidth,
@@ -41,6 +42,7 @@ import {
   findPlainTextSpan,
   type HitSpan,
   isLeftClick,
+  isWheelEvent,
   mouseHandled,
   paintLineWithHits,
   sanitizeMouseResult,
@@ -86,12 +88,9 @@ function isThemeMode(value: string): value is ThemeMode {
   return value === 'auto' || value === 'dark' || value === 'light'
 }
 
-function stripMouseFocus(result: TuiMouseEventResult | undefined): TuiMouseEventResult | undefined {
-  return sanitizeMouseResult(result)
-}
-
 export class RunConfiguratorPane implements Component, Focusable {
   readonly capturesViewportInput = true
+  private readonly tui: TUI
   private readonly theme: ExposureTheme
   private readonly callbacks: RunConfiguratorCallbacks
   private readonly promptEditor: Editor
@@ -125,6 +124,7 @@ export class RunConfiguratorPane implements Component, Focusable {
     theme: ExposureTheme,
     callbacks: RunConfiguratorCallbacks,
   ) {
+    this.tui = tui
     this.draft = initialDraft
     this.theme = theme
     this.callbacks = callbacks
@@ -708,18 +708,45 @@ export class RunConfiguratorPane implements Component, Focusable {
     this.invalidate()
   }
 
+  private resetTuiSelection(): void {
+    if (this.tui instanceof TuiAltScreen) {
+      this.tui.resetTextSelection()
+    }
+  }
+
   private dispatchPromptMouse(
     event: TuiMouseEvent,
     localX: number,
     localY: number,
     columnWidth: number,
   ): TuiMouseEventResult | undefined {
-    if (event.type === 'press' && event.button === 'left') {
-      this.setFocusZone('prompt')
+    if (!isLeftClick(event) && !isWheelEvent(event)) {
+      return undefined
     }
-    if (isLeftClick(event) && findHitAt(this.launchButtonHits, localX, localY) === 'launch') {
-      this.attemptLaunch()
-      return mouseHandled()
+    if (isLeftClick(event)) {
+      if (findHitAt(this.launchButtonHits, localX, localY) === 'launch') {
+        this.resetTuiSelection()
+        this.attemptLaunch()
+        return mouseHandled()
+      }
+      const focusChanged = this.focusZone !== 'prompt'
+      if (focusChanged) {
+        this.resetTuiSelection()
+        this.setFocusZone('prompt')
+      }
+      if (localY >= 1) {
+        const res = this.promptEditor.handleMouse?.({
+          ...event,
+          x: localX,
+          y: localY - 1,
+          width: columnWidth,
+        })
+        if (res) {
+          this.invalidate()
+          return sanitizeMouseResult(res)
+        }
+      }
+      return focusChanged ? mouseHandled() : undefined
     }
     if (localY >= 1) {
       const res = this.promptEditor.handleMouse?.({
@@ -730,12 +757,10 @@ export class RunConfiguratorPane implements Component, Focusable {
       })
       if (res) {
         this.invalidate()
-        return stripMouseFocus(res)
+        return sanitizeMouseResult(res)
       }
     }
-    return event.type === 'press' && event.button === 'left'
-      ? { handled: true, render: true }
-      : undefined
+    return undefined
   }
 
   private dispatchSettingsMouse(
@@ -744,20 +769,41 @@ export class RunConfiguratorPane implements Component, Focusable {
     localY: number,
     columnWidth: number,
   ): TuiMouseEventResult | undefined {
-    if (event.type === 'press' && event.button === 'left') {
-      this.setFocusZone('settings')
+    if (!isLeftClick(event) && !isWheelEvent(event)) {
+      return undefined
     }
     if (isLeftClick(event)) {
       const headerHit = findHitAt(this.settingsHeaderHits, localX, localY)
       if (headerHit === 'back' && this.activeSubmenu !== undefined) {
+        this.resetTuiSelection()
         this.settingsList.handleInput('\u001b')
         this.invalidate()
         return mouseHandled()
       }
       if (headerHit === 'switch-pane' && this.activeSubmenu === undefined) {
-        this.setFocusZone('prompt')
+        this.resetTuiSelection()
+        this.setFocusZone(this.focusZone === 'prompt' ? 'settings' : 'prompt')
         return mouseHandled()
       }
+      const focusChanged = this.focusZone !== 'settings'
+      if (focusChanged) {
+        this.resetTuiSelection()
+        this.setFocusZone('settings')
+      }
+      if (localY >= 2) {
+        const res = this.settingsList.handleMouse?.({
+          ...event,
+          x: localX,
+          y: localY - 2,
+          width: columnWidth,
+        })
+        if (res) {
+          this.resetTuiSelection()
+          this.invalidate()
+          return sanitizeMouseResult(res)
+        }
+      }
+      return focusChanged ? mouseHandled() : undefined
     }
     if (localY >= 2) {
       const res = this.settingsList.handleMouse?.({
@@ -768,12 +814,10 @@ export class RunConfiguratorPane implements Component, Focusable {
       })
       if (res) {
         this.invalidate()
-        return stripMouseFocus(res)
+        return sanitizeMouseResult(res)
       }
     }
-    return event.type === 'press' && event.button === 'left'
-      ? { handled: true, render: true }
-      : undefined
+    return undefined
   }
 
   handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
