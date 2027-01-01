@@ -897,4 +897,202 @@ describe('diversity contract validator', () => {
     })
     expect(unmessagedFallback.ok).toBe(true)
   })
+
+  it('catches paraphrased duplicate hypotheses targeting identical files/mechanisms and surfaces non-blocking warnings without false positives', () => {
+    // 1. Paraphrased sibling duplicate targeting the exact same file & mechanism is rejected cleanly
+    const paraphrasedSiblings = validateSpawnDiversity({
+      run: baseRun,
+      parent: baseParent,
+      totalAgentsInRun: 3,
+      children: [
+        {
+          hypothesis: 'Fix memory leak in src/auth/session.ts by evicting stale cache entries',
+          angle: 'LRU eviction policy on sessionStore',
+        },
+        {
+          hypothesis:
+            'Resolve RAM exhaustion in src/auth/session.ts via expiring outdated cached items',
+          angle: 'TTL cleanup policy on sessionStore',
+        },
+      ],
+    })
+    expect(paraphrasedSiblings.ok).toBe(false)
+    if (!paraphrasedSiblings.ok) {
+      expect(paraphrasedSiblings.code).toBe('DIVERSITY_VIOLATION')
+      expect(paraphrasedSiblings.violations?.[0]?.matchKind).toBe('shared_target_semantic')
+      expect(paraphrasedSiblings.violations?.[0]?.sharedTargets).toContain('src/auth/session.ts')
+      expect(paraphrasedSiblings.message).toContain('semantic similarity')
+      expect(paraphrasedSiblings.message).toContain('src/auth/session.ts')
+    }
+
+    // 2. Paraphrased duplicate of a prior #dead-ends entry is also caught
+    const paraphrasedDeadEnd = validateSpawnDiversity({
+      run: baseRun,
+      parent: baseParent,
+      totalAgentsInRun: 3,
+      priorDeadEnds: [
+        {
+          id: '19',
+          messageId: 19,
+          hypothesis: 'Fix memory leak in src/auth/session.ts by evicting stale cache entries',
+          angle: 'LRU eviction on sessionStore',
+          reopenIf: 'Session TTL contract changes',
+          source: 'post_message',
+        },
+      ],
+      children: [
+        {
+          hypothesis:
+            'Resolve RAM exhaustion in src/auth/session.ts by expiring outdated cached items',
+          angle: 'TTL sweep on sessionStore',
+        },
+      ],
+    })
+    expect(paraphrasedDeadEnd.ok).toBe(false)
+    if (!paraphrasedDeadEnd.ok) {
+      expect(paraphrasedDeadEnd.code).toBe('DIVERSITY_VIOLATION')
+      expect(paraphrasedDeadEnd.violations?.[0]?.kind).toBe('dead_end_overlap')
+      expect(paraphrasedDeadEnd.message).toContain('#19')
+    }
+
+    // 3. Genuinely distinct mechanisms touching the same file are NOT rejected
+    const distinctSameFile = validateSpawnDiversity({
+      run: baseRun,
+      parent: baseParent,
+      totalAgentsInRun: 3,
+      children: [
+        {
+          hypothesis: 'Rewrite src/parser.ts using SIMD AVX2 bitmask structural tape indexing',
+          angle: 'Vectorized two-stage bitmask parsing',
+        },
+        {
+          hypothesis: 'Add incremental coroutine backpressure to src/parser.ts',
+          angle: 'Bounded async ring buffer with yield checkpoints',
+        },
+      ],
+    })
+    expect(distinctSameFile.ok).toBe(true)
+
+    // 4. Borderline semantic overlap succeeds with non-blocking warnings
+    const moderateOverlap = validateSpawnDiversity({
+      run: baseRun,
+      parent: baseParent,
+      totalAgentsInRun: 3,
+      children: [
+        {
+          hypothesis: 'Reduce query latency in database planner using covering indexes',
+          angle: 'B-tree index-only scans for hot lookups',
+        },
+        {
+          hypothesis: 'Lower query delay in database planner via materialized summaries',
+          angle: 'Precomputed rollup tables for dashboard reads',
+        },
+      ],
+    })
+    expect(moderateOverlap.ok).toBe(true)
+    if (moderateOverlap.ok) {
+      expect(moderateOverlap.warnings?.length).toBeGreaterThan(0)
+      expect(moderateOverlap.warnings?.[0]?.kind).toBe('sibling_overlap')
+    }
+  })
+
+  it('exempts a falsifier child from existing_child_overlap and parent_clone against its challenged branch while still guarding duplicate falsifiers', () => {
+    const challengedExplorer = {
+      id: 'a1',
+      hypothesis: 'Fix memory leak in src/auth/session.ts by evicting stale cache entries',
+      angle: 'LRU eviction on sessionStore',
+      status: 'completed' as const,
+    }
+
+    // 1. Falsifier explicitly challenging a1 cites a1's file, symbol, and claim -> allowed cleanly
+    const falsifierAgainstExplorer = validateSpawnDiversity({
+      run: baseRun,
+      parent: { ...baseParent, id: 'a0' },
+      totalAgentsInRun: 3,
+      existingChildren: [challengedExplorer],
+      children: [
+        {
+          hypothesis:
+            'Falsify src/auth/session.ts cache entry eviction claim in sessionStore under concurrent refresh',
+          angle: 'Adversarial race repro targeting stale entry eviction in sessionStore',
+          kind: 'falsifier',
+          challenge_agent_id: 'a1',
+        },
+      ],
+    })
+    expect(falsifierAgainstExplorer.ok).toBe(true)
+    if (falsifierAgainstExplorer.ok) {
+      expect(falsifierAgainstExplorer.warnings).toBeUndefined()
+    }
+
+    // 2. Falsifier explicitly challenging its own parent is exempt from parent_clone
+    const falsifierAgainstParent = validateSpawnDiversity({
+      run: baseRun,
+      parent: {
+        id: 'a1',
+        depth: 1,
+        hypothesis: 'Fix memory leak in src/auth/session.ts by evicting stale cache entries',
+        angle: 'LRU eviction on sessionStore',
+      },
+      totalAgentsInRun: 3,
+      children: [
+        {
+          hypothesis: 'Fix memory leak in src/auth/session.ts by evicting stale cache entries',
+          angle: 'Adversarial stress repro of LRU eviction on sessionStore',
+          kind: 'falsifier',
+          challenge_agent_id: 'a1',
+        },
+      ],
+    })
+    expect(falsifierAgainstParent.ok).toBe(true)
+
+    // 3. A non-falsifier child with the same overlap against a1 is STILL rejected
+    const duplicateExplorer = validateSpawnDiversity({
+      run: baseRun,
+      parent: { ...baseParent, id: 'a0' },
+      totalAgentsInRun: 3,
+      existingChildren: [challengedExplorer],
+      children: [
+        {
+          hypothesis:
+            'Resolve memory leak in src/auth/session.ts by expiring stale cache entries in sessionStore',
+          angle: 'TTL eviction on sessionStore',
+          kind: 'explorer',
+        },
+      ],
+    })
+    expect(duplicateExplorer.ok).toBe(false)
+    if (!duplicateExplorer.ok) {
+      expect(duplicateExplorer.code).toBe('DIVERSITY_VIOLATION')
+      expect(duplicateExplorer.violations?.[0]?.kind).toBe('existing_child_overlap')
+      expect(duplicateExplorer.violations?.[0]?.otherAgentId).toBe('a1')
+    }
+
+    // 4. Two duplicate falsifiers targeting the same branch in one batch are STILL rejected as sibling_overlap
+    const duplicateFalsifiers = validateSpawnDiversity({
+      run: baseRun,
+      parent: { ...baseParent, id: 'a0' },
+      totalAgentsInRun: 3,
+      existingChildren: [challengedExplorer],
+      children: [
+        {
+          hypothesis: 'Falsify sessionStore stale entry eviction race in src/auth/session.ts',
+          angle: 'Concurrent refresh race repro',
+          kind: 'falsifier',
+          challenge_agent_id: 'a1',
+        },
+        {
+          hypothesis: 'Disprove sessionStore stale entry eviction race in src/auth/session.ts',
+          angle: 'Parallel refresh race repro',
+          kind: 'falsifier',
+          challenge_agent_id: 'a1',
+        },
+      ],
+    })
+    expect(duplicateFalsifiers.ok).toBe(false)
+    if (!duplicateFalsifiers.ok) {
+      expect(duplicateFalsifiers.code).toBe('DIVERSITY_VIOLATION')
+      expect(duplicateFalsifiers.violations?.[0]?.kind).toBe('sibling_overlap')
+    }
+  })
 })

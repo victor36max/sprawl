@@ -1,12 +1,35 @@
-import { isBuiltinHarnessName } from '@/config/pool'
 import {
   McpToolError,
-  type HarnessPoolProfile,
+  type DiversityOverlapWarning,
   type McpToolErrorCode,
   type SpawnChildSpec,
 } from '@/mcp/types'
-import { normalizeDeadEndId, type PriorDeadEnd } from '@/store/dead-ends'
+import {
+  assessSemanticPairOverlap,
+  DEFAULT_SEMANTIC_OVERLAP_THRESHOLDS,
+  type SemanticOverlapThresholds,
+} from '@/mcp/semantic-overlap'
+import { LEAD_COORDINATOR_AGENT_ID, normalizeDeadEndId, type PriorDeadEnd } from '@/store/index'
 import type { AgentRecord, RunRecord } from '@/store/types'
+
+export {
+  assignProfilesForChildren,
+  assignProfilesWithDetails,
+  extractPoolFromRunConfig,
+  type AssignedChildProfile,
+  type AssignProfilesOptions,
+  type ChallengedAgentInfo,
+} from '@/mcp/profile-assignment'
+export {
+  assessSemanticPairOverlap,
+  canonicalizeSemanticToken,
+  DEFAULT_SEMANTIC_OVERLAP_THRESHOLDS,
+  extractKeyTargets,
+  stemSemanticToken,
+  tokenizeForSemanticSimilarity,
+  type SemanticOverlapThresholds,
+  type SemanticPairAssessment,
+} from '@/mcp/semantic-overlap'
 
 const STOPWORDS: ReadonlySet<string> = new Set([
   'a',
@@ -39,7 +62,7 @@ const STOPWORDS: ReadonlySet<string> = new Set([
   'with',
 ])
 
-export interface DiversityThresholds {
+export interface DiversityThresholds extends SemanticOverlapThresholds {
   /** Reject two proposed children when their combined (hypothesis + angle) Jaccard overlap >= threshold. */
   readonly combinedJaccardMax: number
   /** Reject two proposed children when their hypothesis Jaccard overlap >= threshold. */
@@ -64,6 +87,7 @@ export const DEFAULT_DIVERSITY_THRESHOLDS: DiversityThresholds = {
   parentCloneJaccardMax: 0.85,
   deadEndHypothesisJaccardMax: 0.65,
   deadEndCombinedJaccardMax: 0.6,
+  ...DEFAULT_SEMANTIC_OVERLAP_THRESHOLDS,
 }
 
 export interface DiversityOverlapViolation {
@@ -84,6 +108,8 @@ export interface DiversityOverlapViolation {
   readonly field: 'combined' | 'hypothesis' | 'angle' | 'hypothesis_vs_angle'
   readonly similarity: number
   readonly threshold: number
+  readonly matchKind?: 'lexical' | 'semantic' | 'shared_target_semantic'
+  readonly sharedTargets?: readonly string[]
 }
 
 export interface ApprovedDeadEndOverride {
@@ -111,6 +137,7 @@ export type DiversityValidationResult =
       readonly ok: true
       readonly remainingBudgetAfterSpawn: number
       readonly approvedDeadEndOverrides?: readonly ApprovedDeadEndOverride[]
+      readonly warnings?: readonly DiversityOverlapWarning[]
     }
   | {
       readonly ok: false
@@ -202,25 +229,42 @@ export function jaccardSimilarity(a: ReadonlySet<string>, b: ReadonlySet<string>
   return union === 0 ? 0 : intersection / union
 }
 
+interface PairOverlapOutcome {
+  readonly level: 'reject' | 'warn'
+  readonly field: 'combined' | 'hypothesis' | 'angle'
+  readonly similarity: number
+  readonly threshold: number
+  readonly matchKind: 'lexical' | 'semantic' | 'shared_target_semantic'
+  readonly sharedTargets?: readonly string[]
+}
+
 function checkPairOverlap(
   a: { readonly hypothesis: string; readonly angle: string },
   b: { readonly hypothesis: string; readonly angle: string },
   thresholds: DiversityThresholds,
-): {
-  readonly field: 'combined' | 'hypothesis' | 'angle'
-  readonly similarity: number
-  readonly threshold: number
-} | null {
+): PairOverlapOutcome | null {
   const normHypA = normalizeTextForSimilarity(a.hypothesis)
   const normHypB = normalizeTextForSimilarity(b.hypothesis)
   if (normHypA.length > 0 && normHypA === normHypB) {
-    return { field: 'hypothesis', similarity: 1, threshold: thresholds.hypothesisJaccardMax }
+    return {
+      level: 'reject',
+      field: 'hypothesis',
+      similarity: 1,
+      threshold: thresholds.hypothesisJaccardMax,
+      matchKind: 'lexical',
+    }
   }
 
   const normAngleA = normalizeTextForSimilarity(a.angle)
   const normAngleB = normalizeTextForSimilarity(b.angle)
   if (normAngleA.length > 0 && normAngleA === normAngleB) {
-    return { field: 'angle', similarity: 1, threshold: thresholds.angleJaccardMax }
+    return {
+      level: 'reject',
+      field: 'angle',
+      similarity: 1,
+      threshold: thresholds.angleJaccardMax,
+      matchKind: 'lexical',
+    }
   }
 
   const hypSim = jaccardSimilarity(
@@ -228,12 +272,24 @@ function checkPairOverlap(
     tokenizeForDiversity(b.hypothesis),
   )
   if (hypSim >= thresholds.hypothesisJaccardMax) {
-    return { field: 'hypothesis', similarity: hypSim, threshold: thresholds.hypothesisJaccardMax }
+    return {
+      level: 'reject',
+      field: 'hypothesis',
+      similarity: hypSim,
+      threshold: thresholds.hypothesisJaccardMax,
+      matchKind: 'lexical',
+    }
   }
 
   const angleSim = jaccardSimilarity(tokenizeForDiversity(a.angle), tokenizeForDiversity(b.angle))
   if (angleSim >= thresholds.angleJaccardMax) {
-    return { field: 'angle', similarity: angleSim, threshold: thresholds.angleJaccardMax }
+    return {
+      level: 'reject',
+      field: 'angle',
+      similarity: angleSim,
+      threshold: thresholds.angleJaccardMax,
+      matchKind: 'lexical',
+    }
   }
 
   const combinedSim = jaccardSimilarity(
@@ -241,7 +297,25 @@ function checkPairOverlap(
     tokenizeForDiversity(`${b.hypothesis} ${b.angle}`),
   )
   if (combinedSim >= thresholds.combinedJaccardMax) {
-    return { field: 'combined', similarity: combinedSim, threshold: thresholds.combinedJaccardMax }
+    return {
+      level: 'reject',
+      field: 'combined',
+      similarity: combinedSim,
+      threshold: thresholds.combinedJaccardMax,
+      matchKind: 'lexical',
+    }
+  }
+
+  const semantic = assessSemanticPairOverlap(a, b, thresholds)
+  if (semantic !== null) {
+    return {
+      level: semantic.level,
+      field: semantic.field,
+      similarity: semantic.similarity,
+      threshold: semantic.threshold,
+      matchKind: semantic.matchKind,
+      ...(semantic.sharedTargets.length > 0 ? { sharedTargets: semantic.sharedTargets } : {}),
+    }
   }
 
   return null
@@ -252,17 +326,22 @@ function checkDeadEndOverlap(
   deadEnd: PriorDeadEnd,
   thresholds: DiversityThresholds,
 ): {
+  readonly level: 'reject' | 'warn'
   readonly field: 'combined' | 'hypothesis'
   readonly similarity: number
   readonly threshold: number
+  readonly matchKind: 'lexical' | 'semantic' | 'shared_target_semantic'
+  readonly sharedTargets?: readonly string[]
 } | null {
   const normChildHyp = normalizeTextForSimilarity(child.hypothesis)
   const normDeadEndHyp = normalizeTextForSimilarity(deadEnd.hypothesis)
   if (normChildHyp.length > 0 && normDeadEndHyp.length > 0 && normChildHyp === normDeadEndHyp) {
     return {
+      level: 'reject',
       field: 'hypothesis',
       similarity: 1,
       threshold: thresholds.deadEndHypothesisJaccardMax,
+      matchKind: 'lexical',
     }
   }
 
@@ -272,9 +351,11 @@ function checkDeadEndOverlap(
   )
   if (hypSim >= thresholds.deadEndHypothesisJaccardMax) {
     return {
+      level: 'reject',
       field: 'hypothesis',
       similarity: hypSim,
       threshold: thresholds.deadEndHypothesisJaccardMax,
+      matchKind: 'lexical',
     }
   }
 
@@ -288,9 +369,27 @@ function checkDeadEndOverlap(
   )
   if (combinedSim >= thresholds.deadEndCombinedJaccardMax) {
     return {
+      level: 'reject',
       field: 'combined',
       similarity: combinedSim,
       threshold: thresholds.deadEndCombinedJaccardMax,
+      matchKind: 'lexical',
+    }
+  }
+
+  const semantic = assessSemanticPairOverlap(
+    child,
+    { hypothesis: deadEnd.hypothesis, angle: deadEnd.angle ?? '' },
+    thresholds,
+  )
+  if (semantic !== null) {
+    return {
+      level: semantic.level,
+      field: semantic.field,
+      similarity: semantic.similarity,
+      threshold: semantic.threshold,
+      matchKind: semantic.matchKind,
+      ...(semantic.sharedTargets.length > 0 ? { sharedTargets: semantic.sharedTargets } : {}),
     }
   }
 
@@ -303,6 +402,8 @@ interface DeadEndOverlapMatch {
     readonly field: 'combined' | 'hypothesis'
     readonly similarity: number
     readonly threshold: number
+    readonly matchKind: 'lexical' | 'semantic' | 'shared_target_semantic'
+    readonly sharedTargets?: readonly string[]
   }
   readonly orderIndex: number
 }
@@ -349,6 +450,12 @@ function selectAuthoritativeDeadEndOverlap(
     }
   }
   return authoritative
+}
+
+function formatTargetsSuffix(sharedTargets?: readonly string[]): string {
+  return sharedTargets !== undefined && sharedTargets.length > 0
+    ? `; shared targets: ${sharedTargets.join(', ')}`
+    : ''
 }
 
 /**
@@ -436,6 +543,7 @@ export function validateSpawnDiversity(input: DiversityValidationInput): Diversi
   }
 
   const violations: DiversityOverlapViolation[] = []
+  const warnings: DiversityOverlapWarning[] = []
   const approvedDeadEndOverrides: ApprovedDeadEndOverride[] = []
 
   for (let i = 0; i < children.length; i += 1) {
@@ -478,6 +586,19 @@ export function validateSpawnDiversity(input: DiversityValidationInput): Diversi
       }
       const overlap = checkDeadEndOverlap(childA, deadEnd, thresholds)
       if (overlap === null) {
+        continue
+      }
+      if (overlap.level === 'warn') {
+        const rounded = Number(overlap.similarity.toFixed(3))
+        warnings.push({
+          kind: 'dead_end_overlap',
+          childIndex: i,
+          deadEndId: deadEnd.id,
+          field: overlap.field,
+          similarity: rounded,
+          ...(overlap.sharedTargets !== undefined ? { sharedTargets: overlap.sharedTargets } : {}),
+          message: `Child #${String(i + 1)} has moderate semantic overlap with prior #dead-ends entry "${deadEnd.id}" on ${overlap.field} (semantic similarity ${String(rounded)}${formatTargetsSuffix(overlap.sharedTargets)}).`,
+        })
         continue
       }
       overlappingDeadEnds.push({ deadEnd, overlap, orderIndex: idx })
@@ -529,6 +650,8 @@ export function validateSpawnDiversity(input: DiversityValidationInput): Diversi
           field: overlap.field,
           similarity: Number(overlap.similarity.toFixed(3)),
           threshold: overlap.threshold,
+          matchKind: overlap.matchKind,
+          ...(overlap.sharedTargets !== undefined ? { sharedTargets: overlap.sharedTargets } : {}),
         })
       }
     }
@@ -540,16 +663,38 @@ export function validateSpawnDiversity(input: DiversityValidationInput): Diversi
       }
       const overlap = checkPairOverlap(childA, childB, thresholds)
       if (overlap !== null) {
-        violations.push({
-          kind: 'sibling_overlap',
-          childIndex: i,
-          otherIndex: j,
-          field: overlap.field,
-          similarity: Number(overlap.similarity.toFixed(3)),
-          threshold: overlap.threshold,
-        })
+        const rounded = Number(overlap.similarity.toFixed(3))
+        if (overlap.level === 'warn') {
+          warnings.push({
+            kind: 'sibling_overlap',
+            childIndex: i,
+            otherIndex: j,
+            field: overlap.field,
+            similarity: rounded,
+            ...(overlap.sharedTargets !== undefined
+              ? { sharedTargets: overlap.sharedTargets }
+              : {}),
+            message: `Children #${String(i + 1)} and #${String(j + 1)} have moderate semantic overlap on ${overlap.field} (semantic similarity ${String(rounded)}${formatTargetsSuffix(overlap.sharedTargets)}).`,
+          })
+        } else {
+          violations.push({
+            kind: 'sibling_overlap',
+            childIndex: i,
+            otherIndex: j,
+            field: overlap.field,
+            similarity: rounded,
+            threshold: overlap.threshold,
+            matchKind: overlap.matchKind,
+            ...(overlap.sharedTargets !== undefined
+              ? { sharedTargets: overlap.sharedTargets }
+              : {}),
+          })
+        }
       }
     }
+
+    const challengedBranchId =
+      childA.kind === 'falsifier' ? childA.challenge_agent_id?.trim() : undefined
 
     for (const existing of existingChildren) {
       if (
@@ -558,32 +703,62 @@ export function validateSpawnDiversity(input: DiversityValidationInput): Diversi
       ) {
         continue
       }
+      // A falsifier explicitly challenging an existing branch is expected to reference that
+      // branch's target files, symbols, and claim; do not flag it as duplicating the target.
+      if (challengedBranchId !== undefined && existing.id === challengedBranchId) {
+        continue
+      }
       const overlap = checkPairOverlap(childA, existing, thresholds)
       if (overlap !== null) {
-        violations.push({
-          kind: 'existing_child_overlap',
-          childIndex: i,
-          otherAgentId: existing.id,
-          field: overlap.field,
-          similarity: Number(overlap.similarity.toFixed(3)),
-          threshold: overlap.threshold,
-        })
+        const rounded = Number(overlap.similarity.toFixed(3))
+        if (overlap.level === 'warn') {
+          warnings.push({
+            kind: 'existing_child_overlap',
+            childIndex: i,
+            otherAgentId: existing.id,
+            field: overlap.field,
+            similarity: rounded,
+            ...(overlap.sharedTargets !== undefined
+              ? { sharedTargets: overlap.sharedTargets }
+              : {}),
+            message: `Child #${String(i + 1)} has moderate semantic overlap with existing child "${existing.id}" on ${overlap.field} (semantic similarity ${String(rounded)}${formatTargetsSuffix(overlap.sharedTargets)}).`,
+          })
+        } else {
+          violations.push({
+            kind: 'existing_child_overlap',
+            childIndex: i,
+            otherAgentId: existing.id,
+            field: overlap.field,
+            similarity: rounded,
+            threshold: overlap.threshold,
+            matchKind: overlap.matchKind,
+            ...(overlap.sharedTargets !== undefined
+              ? { sharedTargets: overlap.sharedTargets }
+              : {}),
+          })
+        }
       }
     }
 
-    const parentCombinedSim = jaccardSimilarity(
-      tokenizeForDiversity(`${childA.hypothesis} ${childA.angle}`),
-      tokenizeForDiversity(`${parent.hypothesis} ${parent.angle}`),
-    )
-    if (parentCombinedSim >= thresholds.parentCloneJaccardMax) {
-      violations.push({
-        kind: 'parent_clone',
-        childIndex: i,
-        otherAgentId: parent.id,
-        field: 'combined',
-        similarity: Number(parentCombinedSim.toFixed(3)),
-        threshold: thresholds.parentCloneJaccardMax,
-      })
+    const challengesParent =
+      childA.kind === 'falsifier' &&
+      (challengedBranchId === parent.id ||
+        (challengedBranchId === undefined && parent.id === LEAD_COORDINATOR_AGENT_ID))
+    if (!challengesParent) {
+      const parentCombinedSim = jaccardSimilarity(
+        tokenizeForDiversity(`${childA.hypothesis} ${childA.angle}`),
+        tokenizeForDiversity(`${parent.hypothesis} ${parent.angle}`),
+      )
+      if (parentCombinedSim >= thresholds.parentCloneJaccardMax) {
+        violations.push({
+          kind: 'parent_clone',
+          childIndex: i,
+          otherAgentId: parent.id,
+          field: 'combined',
+          similarity: Number(parentCombinedSim.toFixed(3)),
+          threshold: thresholds.parentCloneJaccardMax,
+        })
+      }
     }
   }
 
@@ -591,6 +766,15 @@ export function validateSpawnDiversity(input: DiversityValidationInput): Diversi
     const first = violations[0]
     let detailSummary = 'Proposed children overlap too closely.'
     if (first) {
+      const simKindLabel =
+        first.matchKind === 'semantic' || first.matchKind === 'shared_target_semantic'
+          ? 'semantic similarity'
+          : 'Jaccard similarity'
+      const targetsNote = formatTargetsSuffix(first.sharedTargets)
+      const paraphrasePrefix =
+        first.matchKind === 'semantic' || first.matchKind === 'shared_target_semantic'
+          ? 'paraphrased '
+          : ''
       if (first.kind === 'dead_end_overlap') {
         const deadEndRef =
           first.deadEndMessageId !== undefined
@@ -610,11 +794,11 @@ export function validateSpawnDiversity(input: DiversityValidationInput): Diversi
             : first.overrideError === 'id_mismatch'
               ? ` Supplied override_dead_end_id did not match dead-end ${deadEndRef}; pass override_dead_end_id: ${idHint} with a non-empty override_reason explaining why reopen_if now holds.`
               : ` To reopen it intentionally, pass override_dead_end_id: ${idHint} and a non-empty override_reason explaining why reopen_if now holds.`
-        detailSummary = `Child #${String(first.childIndex + 1)} duplicates prior #dead-ends entry ${deadEndRef} on ${first.field} (Jaccard similarity ${String(first.similarity)} >= ${String(first.threshold)}).${reopenClause}${overrideHint}`
+        detailSummary = `Child #${String(first.childIndex + 1)} duplicates prior #dead-ends entry ${deadEndRef} on ${first.field} (${simKindLabel} ${String(first.similarity)} >= ${String(first.threshold)}${targetsNote}).${reopenClause}${overrideHint}`
       } else if (first.kind === 'sibling_overlap' && first.otherIndex !== undefined) {
-        detailSummary = `Children #${String(first.childIndex + 1)} and #${String(first.otherIndex + 1)} are near-duplicates on ${first.field} (Jaccard similarity ${String(first.similarity)} >= ${String(first.threshold)}).`
+        detailSummary = `Children #${String(first.childIndex + 1)} and #${String(first.otherIndex + 1)} are ${paraphrasePrefix}near-duplicates on ${first.field} (${simKindLabel} ${String(first.similarity)} >= ${String(first.threshold)}${targetsNote}).`
       } else if (first.kind === 'existing_child_overlap' && first.otherAgentId !== undefined) {
-        detailSummary = `Child #${String(first.childIndex + 1)} duplicates existing child "${first.otherAgentId}" on ${first.field} (Jaccard similarity ${String(first.similarity)} >= ${String(first.threshold)}).`
+        detailSummary = `Child #${String(first.childIndex + 1)} duplicates existing child "${first.otherAgentId}" on ${first.field} (${simKindLabel} ${String(first.similarity)} >= ${String(first.threshold)}${targetsNote}).`
       } else if (first.kind === 'parent_clone') {
         detailSummary = `Child #${String(first.childIndex + 1)} duplicates parent "${parent.id}" (Jaccard similarity ${String(first.similarity)} >= ${String(first.threshold)}).`
       } else if (first.kind === 'self_hypothesis_angle_overlap') {
@@ -636,12 +820,14 @@ export function validateSpawnDiversity(input: DiversityValidationInput): Diversi
     ok: true,
     remainingBudgetAfterSpawn: run.maxAgents - (totalAgentsInRun + children.length),
     ...(approvedDeadEndOverrides.length > 0 ? { approvedDeadEndOverrides } : {}),
+    ...(warnings.length > 0 ? { warnings } : {}),
   }
 }
 
 export function assertSpawnDiversityWithOverrides(input: DiversityValidationInput): {
   readonly remainingBudgetAfterSpawn: number
   readonly approvedDeadEndOverrides: readonly ApprovedDeadEndOverride[]
+  readonly warnings: readonly DiversityOverlapWarning[]
 } {
   const result = validateSpawnDiversity(input)
   if (!result.ok) {
@@ -654,215 +840,10 @@ export function assertSpawnDiversityWithOverrides(input: DiversityValidationInpu
   return {
     remainingBudgetAfterSpawn: result.remainingBudgetAfterSpawn,
     approvedDeadEndOverrides: result.approvedDeadEndOverrides ?? [],
+    warnings: result.warnings ?? [],
   }
 }
 
 export function assertSpawnDiversity(input: DiversityValidationInput): number {
   return assertSpawnDiversityWithOverrides(input).remainingBudgetAfterSpawn
-}
-
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
-
-function parsePoolProfileEntry(value: unknown, fallbackName?: string): HarnessPoolProfile | null {
-  if (!isPlainRecord(value)) {
-    return null
-  }
-  const rawName =
-    typeof value['name'] === 'string' && value['name'].trim().length > 0
-      ? value['name'].trim()
-      : fallbackName?.trim()
-  const rawHarness = value['harness']
-  if (!rawName || typeof rawHarness !== 'string' || rawHarness.trim().length === 0) {
-    return null
-  }
-  const model = typeof value['model'] === 'string' ? value['model'] : null
-  return { name: rawName, harness: rawHarness.trim(), model }
-}
-
-function collectProfileMap(rawProfiles: unknown, target: Map<string, HarnessPoolProfile>): void {
-  if (!isPlainRecord(rawProfiles)) {
-    return
-  }
-  for (const [name, value] of Object.entries(rawProfiles)) {
-    const parsed = parsePoolProfileEntry(value, name)
-    if (parsed) {
-      target.set(name, parsed)
-    }
-  }
-}
-
-function resolvePoolByNames(
-  rawNames: unknown,
-  profileMap: ReadonlyMap<string, HarnessPoolProfile>,
-): HarnessPoolProfile[] | null {
-  if (!Array.isArray(rawNames)) {
-    return null
-  }
-  const ordered: HarnessPoolProfile[] = []
-  for (const entry of rawNames) {
-    if (typeof entry !== 'string') {
-      continue
-    }
-    const trimmed = entry.trim()
-    const found = profileMap.get(trimmed)
-    if (found) {
-      ordered.push(found)
-    } else if (isBuiltinHarnessName(trimmed)) {
-      ordered.push({ name: trimmed, harness: trimmed, model: null })
-    }
-  }
-  return ordered.length > 0 ? ordered : null
-}
-
-/**
- * Extracts a harness pool from `run.config` when explicit pool profiles are not supplied.
- * Supports `ResolvedRunConfig` (`config.pool.profiles`), `MergedRunConfig` (`cliPool`,
- * `configDefaultPool`), and legacy raw config objects (`defaultPool` + `profiles`).
- */
-export function extractPoolFromRunConfig(
-  config: Readonly<Record<string, unknown>>,
-): HarnessPoolProfile[] {
-  const rawPool = config['pool']
-  if (isPlainRecord(rawPool) && Array.isArray(rawPool['profiles'])) {
-    const resolved: HarnessPoolProfile[] = []
-    for (const entry of rawPool['profiles']) {
-      const parsed = parsePoolProfileEntry(entry)
-      if (parsed) {
-        resolved.push(parsed)
-      }
-    }
-    if (resolved.length > 0) {
-      return resolved
-    }
-  }
-
-  const profileMap = new Map<string, HarnessPoolProfile>()
-  if (isPlainRecord(rawPool)) {
-    collectProfileMap(rawPool['allProfiles'], profileMap)
-  }
-  collectProfileMap(config['profiles'], profileMap)
-
-  for (const key of ['cliPool', 'configDefaultPool', 'defaultPool'] as const) {
-    const ordered = resolvePoolByNames(config[key], profileMap)
-    if (ordered !== null) {
-      return ordered
-    }
-  }
-
-  return [...profileMap.values()]
-}
-
-/**
- * Assigns harness profiles for spawned children:
- * - Honors valid explicit `profile` overrides against the configured pool.
- * - Round-robins / diversifies across healthy profiles in the pool (deprioritizing any
- *   profiles in `unhealthyProfileNames` whenever healthy alternatives exist).
- * - Falls back to the parent's profile when no pool is configured.
- */
-export function assignProfilesForChildren(
-  children: readonly SpawnChildSpec[],
-  pool: readonly HarnessPoolProfile[],
-  parent: Pick<AgentRecord, 'profileName' | 'harness' | 'model'>,
-  startOffset = 0,
-  unhealthyProfileNames?: ReadonlySet<string>,
-): HarnessPoolProfile[] {
-  const fallbackProfile: HarnessPoolProfile = {
-    name: parent.profileName,
-    harness: parent.harness,
-    model: parent.model,
-  }
-
-  if (pool.length === 0) {
-    return children.map((child) => {
-      if (child.profile !== undefined && child.profile !== parent.profileName) {
-        throw new McpToolError(
-          'INVALID_PROFILE',
-          `Unknown profile "${child.profile}". No alternate harness pool is configured; available profile: "${parent.profileName}".`,
-          { requestedProfile: child.profile, availableProfiles: [parent.profileName] },
-        )
-      }
-      return fallbackProfile
-    })
-  }
-
-  const byName = new Map<string, HarnessPoolProfile>()
-  for (const profile of pool) {
-    byName.set(profile.name, profile)
-  }
-
-  // Prefer healthy profiles for automatic assignment whenever at least one healthy profile exists.
-  const healthyPool =
-    unhealthyProfileNames !== undefined && unhealthyProfileNames.size > 0
-      ? pool.filter((profile) => !unhealthyProfileNames.has(profile.name))
-      : pool
-  const autoPool = healthyPool.length > 0 ? healthyPool : pool
-
-  // Rotate pool order so we naturally diversify starting after the parent's profile when possible.
-  const parentPoolIndex = autoPool.findIndex((profile) => profile.name === parent.profileName)
-  const baseRotation =
-    parentPoolIndex >= 0
-      ? (parentPoolIndex + 1 + startOffset) % autoPool.length
-      : startOffset % autoPool.length
-
-  const rotatedPool: HarnessPoolProfile[] = []
-  const seenProfileNames = new Set<string>()
-  for (let i = 0; i < autoPool.length; i += 1) {
-    const candidate = autoPool[(baseRotation + i) % autoPool.length]
-    if (candidate && !seenProfileNames.has(candidate.name)) {
-      seenProfileNames.add(candidate.name)
-      rotatedPool.push(candidate)
-    }
-  }
-
-  const usageCounts = new Map<string, number>()
-  for (const profile of rotatedPool) {
-    usageCounts.set(profile.name, 0)
-  }
-
-  // First pass: validate and assign explicit overrides, pre-counting their usage so auto-assigned siblings still diversify.
-  const assigned: Array<HarnessPoolProfile | undefined> = Array.from(
-    { length: children.length },
-    () => undefined,
-  )
-  for (let i = 0; i < children.length; i += 1) {
-    const child = children[i]
-    if (!child || child.profile === undefined) {
-      continue
-    }
-    const explicit = byName.get(child.profile)
-    if (!explicit) {
-      throw new McpToolError(
-        'INVALID_PROFILE',
-        `Unknown profile "${child.profile}". Available profiles in pool: ${pool.map((p) => p.name).join(', ')}.`,
-        {
-          requestedProfile: child.profile,
-          availableProfiles: pool.map((p) => p.name),
-        },
-      )
-    }
-    assigned[i] = explicit
-    usageCounts.set(explicit.name, (usageCounts.get(explicit.name) ?? 0) + 1)
-  }
-
-  // Second pass: assign each remaining child the least-used profile in rotated pool order.
-  for (let i = 0; i < children.length; i += 1) {
-    if (assigned[i] !== undefined) {
-      continue
-    }
-    let chosen: HarnessPoolProfile = rotatedPool[0] ?? fallbackProfile
-    let minCount = Number.POSITIVE_INFINITY
-    for (const candidate of rotatedPool) {
-      const count = usageCounts.get(candidate.name) ?? 0
-      if (count < minCount) {
-        minCount = count
-        chosen = candidate
-      }
-    }
-    assigned[i] = chosen
-    usageCounts.set(chosen.name, (usageCounts.get(chosen.name) ?? 0) + 1)
-  }
-
-  return assigned.map((profile) => profile ?? fallbackProfile)
 }

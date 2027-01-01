@@ -1,8 +1,11 @@
 import { describe, expect, it } from 'vitest'
 import {
+  buildStructuredFalsificationMetadata,
   extractFalsificationVerdict,
   formatFalsificationVerdictTag,
+  mergeFalsificationMetadata,
   normalizeFalsifierFindingsMessage,
+  parseStructuredFalsificationMetadata,
 } from '@/store/falsifier'
 
 describe('store/falsifier', () => {
@@ -222,6 +225,65 @@ describe('store/falsifier', () => {
         specialization: 'falsifier',
       })
       expect('falsificationVerdict' in normalized.metadata).toBe(false)
+    })
+
+    it('prefers structured metadata.falsification verdict over regex heuristics including INCONCLUSIVE', () => {
+      // Structured FALSIFIED overrides free-text that looks like SURVIVED
+      expect(
+        extractFalsificationVerdict('All 50 tests passed on mock fixture.', {
+          falsification: {
+            verdict: 'FALSIFIED',
+            repro_command: 'bun test src/auth.repro.test.ts',
+            evidence: 'AssertionError on expired JWT refresh',
+          },
+        }),
+      ).toBe('FALSIFIED')
+
+      // Structured INCONCLUSIVE prevents regex from misclassifying as SURVIVED or FALSIFIED
+      expect(
+        extractFalsificationVerdict('All 10 local tests passed, staging DB unreachable.', {
+          falsification: {
+            verdict: 'INCONCLUSIVE',
+            evidence: 'Staging credential unavailable in sandbox',
+          },
+        }),
+      ).toBe('INCONCLUSIVE')
+
+      // Structured SURVIVED overrides ambiguous prose
+      expect(
+        extractFalsificationVerdict('Looks fine after checking logs.', {
+          falsification: {
+            verdict: 'SURVIVED',
+            repro_command: 'bun test --repeat=50',
+            evidence: '50/50 runs green',
+          },
+        }),
+      ).toBe('SURVIVED')
+
+      const built = buildStructuredFalsificationMetadata({
+        verdict: 'FALSIFIED',
+        reproCommand: 'bun test repro.test.ts',
+        evidence: 'Crash at parser.ts:91',
+      })
+      expect(built).toEqual({
+        verdict: 'FALSIFIED',
+        repro_command: 'bun test repro.test.ts',
+        evidence: 'Crash at parser.ts:91',
+      })
+      const merged = mergeFalsificationMetadata({ wakeTargets: ['a0'] }, built)
+      expect(parseStructuredFalsificationMetadata(merged)).toEqual(built)
+
+      const normalized = normalizeFalsifierFindingsMessage({
+        body: 'All local tests passed, but staging check failed to connect.',
+        metadata: merged,
+      })
+      expect(normalized.verdict).toBe('FALSIFIED')
+      expect(normalized.body).toMatch(/^\[Falsification Verdict: FALSIFIED\] /)
+      expect(normalized.metadata).toMatchObject({
+        specialization: 'falsifier',
+        falsificationVerdict: 'FALSIFIED',
+        falsification: built,
+      })
     })
   })
 })

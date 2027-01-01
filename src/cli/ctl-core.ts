@@ -1,5 +1,6 @@
 import { existsSync } from 'node:fs'
 import {
+  completeBranchInputSchema,
   formatZodIssues,
   McpToolError,
   normalizeMcpToolError,
@@ -55,6 +56,8 @@ const VALUE_FLAGS = new Set([
   'root-cause',
   'evidence',
   'reopen-if',
+  'verdict',
+  'repro-command',
   'limit',
   'children',
   'child',
@@ -90,11 +93,11 @@ export function formatCtlHelp(): string {
     `${CTL_NAME} ${CTL_VERSION} — CLI fallback mirroring sprawl MCP coordination tools`,
     '',
     'Usage:',
-    '  sprawl-ctl post-message --channel <scoped|children|findings|dead-ends|global> --body "<text>" [--to <target...>] [--root-cause "<text>"] [--evidence "<text>"] [--reopen-if "<text>"] [--metadata \'<json>\'] [--json]',
+    '  sprawl-ctl post-message --channel <scoped|children|findings|dead-ends|global> --body "<text>" [--to <target...>] [--root-cause "<text>"] [--evidence "<text>"] [--reopen-if "<text>"] [--verdict <FALSIFIED|SURVIVED|INCONCLUSIVE>] [--repro-command "<cmd>"] [--metadata \'<json>\'] [--json]',
     '  sprawl-ctl read-messages [--channel <name>] [--unread-only | --all] [--limit <N>] [--json]',
     "  sprawl-ctl spawn-children --children '<json-array>' [--json]  (choose 1..maxBranch distinct children)",
     '  sprawl-ctl prune-branch --child <agent-id> --reason "<text>" [--root-cause "<text>"] [--evidence "<text>"] [--reopen-if "<text>"] [--json]',
-    '  sprawl-ctl complete-branch [--child <agent-id>] [--summary "<text>"] [--artifacts <paths...>] [--publish] [--json]',
+    '  sprawl-ctl complete-branch [--child <agent-id>] [--summary "<text>"] [--artifacts <paths...>] [--publish] [--verdict <FALSIFIED|SURVIVED|INCONCLUSIVE>] [--repro-command "<cmd>"] [--evidence "<text>"] [--json]',
     '  sprawl-ctl propose-solution --summary "<text>" [--artifacts <paths...>] [--json]',
     '  sprawl-ctl inspect-branch --child <agent-id> [--paths <paths...>] [--stat-only] [--max-bytes <N>] [--json]',
     '  sprawl-ctl cherry-pick-branch --source <agent-id> [--paths <paths...>] [--dry-run] [--overwrite] [--json]',
@@ -311,12 +314,19 @@ function formatSuccessOutput(output: CtlCommandOutput, asJson: boolean): string 
     }
     case 'spawn-children': {
       const { result } = output
-      const childSummary = result.children
-        .map(
+      const lines = [
+        `Spawned ${String(result.children.length)} children in ${result.scopedChannel.name} (remaining budget: ${String(result.remainingAgentBudget)}):`,
+        ...result.children.map(
           (child) => `  - ${child.id} [${child.profileName}/${child.harness}] ${child.hypothesis}`,
-        )
-        .join('\n')
-      return `Spawned ${String(result.children.length)} children in ${result.scopedChannel.name} (remaining budget: ${String(result.remainingAgentBudget)}):\n${childSummary}\n`
+        ),
+      ]
+      if (result.diversityWarnings !== undefined && result.diversityWarnings.length > 0) {
+        lines.push('Diversity warnings:')
+        for (const warning of result.diversityWarnings) {
+          lines.push(`  ! ${warning.message}`)
+        }
+      }
+      return `${lines.join('\n')}\n`
     }
     case 'prune-branch': {
       const { result } = output
@@ -547,6 +557,8 @@ export async function runCtl(
         const rootCause = flags.singles.get('root-cause')
         const evidence = flags.singles.get('evidence')
         const reopenIf = flags.singles.get('reopen-if')
+        const verdict = flags.singles.get('verdict')
+        const reproCommand = flags.singles.get('repro-command')
 
         const validated = postMessageInputSchema.safeParse({
           channel: rawChannel,
@@ -555,6 +567,8 @@ export async function runCtl(
           ...(rootCause !== undefined ? { root_cause: rootCause } : {}),
           ...(evidence !== undefined ? { evidence } : {}),
           ...(reopenIf !== undefined ? { reopen_if: reopenIf } : {}),
+          ...(verdict !== undefined ? { verdict } : {}),
+          ...(reproCommand !== undefined ? { repro_command: reproCommand } : {}),
           ...(parsedMeta !== undefined ? { metadata: parsedMeta } : {}),
         })
         if (!validated.success) {
@@ -640,12 +654,22 @@ export async function runCtl(
         const summary = flags.singles.get('summary')
         const artifacts = flags.lists.get('artifacts')
         const publish = flags.booleans.get('publish')
-        const result = await service.completeBranch(resolved.context, {
+        const verdict = flags.singles.get('verdict')
+        const reproCommand = flags.singles.get('repro-command')
+        const evidence = flags.singles.get('evidence')
+        const validated = completeBranchInputSchema.safeParse({
           ...(childAgentId !== undefined ? { child_agent_id: childAgentId } : {}),
           ...(summary !== undefined ? { summary } : {}),
           ...(artifacts !== undefined ? { artifacts: [...artifacts] } : {}),
           ...(publish !== undefined ? { publish } : {}),
+          ...(verdict !== undefined ? { verdict } : {}),
+          ...(reproCommand !== undefined ? { repro_command: reproCommand } : {}),
+          ...(evidence !== undefined ? { evidence } : {}),
         })
+        if (!validated.success) {
+          throw new McpToolError('INVALID_INPUT', formatZodIssues(validated.error.issues))
+        }
+        const result = await service.completeBranch(resolved.context, validated.data)
         output = { kind: 'complete-branch', result }
         break
       }

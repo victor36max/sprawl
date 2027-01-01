@@ -45,6 +45,9 @@ export function buildMcpHarnessPool(config: ResolvedRunConfig): readonly Harness
     name: profile.name,
     harness: profile.harness,
     model: profile.model ?? null,
+    ...(profile.capabilities !== undefined && profile.capabilities.length > 0
+      ? { capabilities: [...profile.capabilities] }
+      : {}),
   }))
 }
 
