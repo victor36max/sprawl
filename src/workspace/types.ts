@@ -216,6 +216,19 @@ export interface ReportWinner {
   readonly composedFrom?: readonly string[]
 }
 
+export interface ReportElite {
+  readonly id: string
+  readonly niche: string
+  readonly agentId: string
+  readonly harness: string
+  readonly profileName: string
+  readonly summary: string
+  readonly evidence: string
+  readonly score?: number | null
+  readonly snapshotRef?: string | null
+  readonly parentEliteIds?: readonly string[]
+}
+
 export interface SprawlReportInput {
   readonly runId: string
   readonly prompt: string
@@ -233,6 +246,7 @@ export interface SprawlReportInput {
   readonly totalTokensOut: number
   readonly totalCostUsd: number
   readonly winner?: ReportWinner | null
+  readonly elites?: readonly ReportElite[]
   readonly findings: readonly ReportFinding[]
   readonly deadEnds: readonly ReportDeadEnd[]
   readonly agents: readonly ReportAgentNode[]

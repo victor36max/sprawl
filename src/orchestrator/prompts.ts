@@ -14,6 +14,7 @@ import {
   LEAD_COORDINATOR_AGENT_ID,
   type AgentRecord,
   type ChannelRecord,
+  type EliteRecord,
   type MessageRecord,
   type ProposalRecord,
   type RunRecord,
@@ -213,11 +214,12 @@ export function buildWorkerSystemPrompt(params: {
       '## Coordination Tools (MCP & `sprawl-ctl` CLI fallback)',
       '- `post_message({ channel, body, to?, verdict?, repro_command?, evidence? })` — Post your framing to `"scoped"` (`#root`), steer children via `"children"` (also `#root`), share verified breakthroughs or structured falsification verdicts (`verdict: "FALSIFIED" | "SURVIVED" | "INCONCLUSIVE"`, `repro_command`, `evidence`) on `"findings"`, or record disproved approaches on `"dead-ends"` (optionally passing structured `root_cause`, `evidence`, and `reopen_if` fields). Pass optional `to: ["a1", "a2.1", "parent", "lead", "all"]` or inline `@agentId` / `@all` in `body` to wake specific peers (including across branches); on `#findings`, only the sender\'s parent, `a0`, and explicitly targeted/`@mentioned` agents wake unless `to: ["all"]` / `@all` is used. When `#findings` grows large, you may optionally post a non-waking compaction checkpoint (`metadata: { kind: "findings_checkpoint", supersedesUpToMessageId, nonWake: true }`) so newly spawned branches receive `[checkpoint + delta]` while SQLite retains full history.',
       '- `read_messages({ channel?, unread_only?, limit? })` — Pull unread peer/child messages across subscribed channels.',
-      `- \`spawn_children({ children })\` — Spawn between 1 and ${String(run.branchFactor)} bespoke child tracks with genuinely distinct \`hypothesis\` and \`angle\` fields plus optional \`kind?: "explorer" | "falsifier" | "synthesizer"\` (default \`"explorer"\`), \`max_turns?: number\`, \`capability?: string\`, and \`challenge_agent_id?: string\` (remaining depth budget: ${String(remainingDepth)}). Spawns duplicating prior \`#dead-ends\` are rejected unless the child provides matching \`override_dead_end_id\` and \`override_reason\` explaining why \`reopen_if\` now holds.`,
+      `- \`spawn_children({ children })\` — Spawn between 1 and ${String(run.branchFactor)} bespoke child tracks with genuinely distinct \`hypothesis\` and \`angle\` fields plus optional \`kind?: "explorer" | "falsifier" | "synthesizer"\` (default \`"explorer"\`), \`max_turns?: number\`, \`capability?: string\`, \`challenge_agent_id?: string\`, and \`seed_elite_ids?: string[]\` (remaining depth budget: ${String(remainingDepth)}). Spawns duplicating prior \`#dead-ends\` are rejected unless the child provides matching \`override_dead_end_id\` and \`override_reason\` explaining why \`reopen_if\` now holds.`,
       '- `prune_branch({ child_agent_id, reason, root_cause?, evidence?, reopen_if? })` — Prune any failing or redundant root branch and log structured root cause, concrete evidence, and reopen conditions to `#dead-ends`.',
       '- `complete_branch({ child_agent_id, summary?, artifacts?, publish?, verdict?, repro_command?, evidence? })` — Cleanly mark a finished child track `completed` (distinct from dead-end `prune_branch`), automatically posting a compact Branch Fold outcome card (summary + optional structured falsification `verdict`/`repro_command`/`evidence` + artifacts + workspace diffstat/file list) to the parent scoped channel (and `#findings` when `publish: true`) and folding earlier raw `#cohort-*` chatter while preserving findings and workspace for synthesis.',
       "- `inspect_branch({ agent_id, paths?, stat_only?, max_bytes? })` — Inspect a descendant branch's real diffstat and bounded unified patch (`worktree`), created/modified files + text previews (`sandbox`), or declared artifacts + `$SPRAWL_AGENT_SHARED_DIR` (`shared`) before synthesizing.",
       '- `cherry_pick_branch({ source_agent_id, paths?, dry_run?, overwrite? })` — Safely compose complementary patches or files from a descendant branch into your workspace (atomic `git apply --check` in `worktree`, atomic overwrite-conflict check in `sandbox`, or `$SPRAWL_AGENT_SHARED_DIR` copy / in-place report in `shared`).',
+      '- `record_elite({ agent_id, niche, summary, evidence, score?, parent_elite_ids? })` & `list_elites({ niche?, limit? })` — Strictly optional niche-indexed **Elite Archive** for hard multi-cohort optimization, architecture, or design Runs (skip on simple or single-cohort tasks). Archive top distinct-approach `Branches` under short `niche` labels (e.g. `"lock-free-ring"`, `"simd-vectorized"`, `"minimal-patch"`) with verified `evidence` and optional observed `score`, then pass `seed_elite_ids` on `spawn_children` so a next-`Cohort` `Explorer` or `Synthesizer` can perform diff-level crossover/mutation across rival harness islands via `inspect_branch` + `cherry_pick_branch`.',
       '- `remember_fact({ kind, summary, root_cause?, evidence?, reopen_if?, paths? })` & `forget_fact({ id })` — Optional cross-run project memory (gated to Lead `a0`, persisted to `.sprawl/memory.json` + `.sprawl/memory.md`). Only save durable, verified invariants (`kind: "invariant"`) or refuted dead ends (`kind: "dead_end"` with `paths` so stale Dead Ends expire automatically when those files change); leave memory untouched if nothing durable needs to outlive this Run.',
       '- `propose_solution({ summary, artifacts? })` — Immediately finalize, promote, and deliver your verified Markdown answer directly to `[5] Result`.',
     ].join('\n')
@@ -274,7 +276,8 @@ export function buildWorkerSystemPrompt(params: {
     spawnToolLine,
     '- `prune_branch({ child_agent_id, reason, root_cause?, evidence?, reopen_if? })` — As a parent coordinator, prune dead-end child subtrees and log structured root cause, concrete evidence, and reopen conditions to `#dead-ends`.',
     `- \`complete_branch({ child_agent_id?, summary?, artifacts?, publish? })\` — Once you have finished your assigned track, call \`complete_branch({ summary, artifacts?, publish? })\` (omitting \`child_agent_id\`) to cleanly mark your track \`completed\`, automatically post a compact Branch Fold card (summary + artifacts + workspace changes) to your parent's scoped channel (and \`#findings\` when \`publish: true\`), fold intermediate \`#cohort-*\` chatter, and free your concurrency slot while preserving your findings and workspace for \`${LEAD_COORDINATOR_AGENT_ID}\` synthesis. You may also pass \`child_agent_id\` to mark a finished descendant track complete.`,
-    "- `inspect_branch({ agent_id, paths?, stat_only?, max_bytes? })` & `cherry_pick_branch({ source_agent_id, paths?, dry_run?, overwrite? })` — If you spawn sub-children, use these to inspect your descendants' real diffs/files and compose complementary edits into your own workspace before reporting back.",
+    '- `inspect_branch({ agent_id, paths?, stat_only?, max_bytes? })` & `cherry_pick_branch({ source_agent_id, paths?, dry_run?, overwrite? })` — Inspect and compose real diffs/files from your descendants (or from any `seed_elite_ids` branches assigned to you by Lead `a0`) into your own workspace before reporting back.',
+    "- `list_elites({ niche?, limit? })` — Read the Run's niche-indexed Elite Archive (when recorded by Lead `a0`) to review top prior approaches, verified evidence, and snapshot refs.",
     `- \`propose_solution({ summary, artifacts? })\` — **Reserved for root lead \`${LEAD_COORDINATOR_AGENT_ID}\`'s final answer.** Deliver your specialist results to \`"findings"\` (\`#findings\`) and call \`complete_branch\`. If you call \`propose_solution\` while \`${LEAD_COORDINATOR_AGENT_ID}\` is active, it is routed to \`#findings\` as a branch deliverable to wake \`${LEAD_COORDINATOR_AGENT_ID}\` rather than ending the run.`,
     '',
     closingGuidance,
@@ -336,6 +339,35 @@ function appendRecentBoardHighlights(
   }
 }
 
+export function formatSeededElitesPromptSection(
+  seededElites: readonly EliteRecord[] | undefined,
+): string | null {
+  if (seededElites === undefined || seededElites.length === 0) {
+    return null
+  }
+  const lines: string[] = [
+    '## Seeded Elites (Crossover & Mutation Context)',
+    'Lead `a0` seeded this Branch from the following archived elites so you can inspect, mutate, or cross over their best ideas across harnesses:',
+  ]
+  for (const elite of seededElites) {
+    const scorePart = elite.score !== null ? `, score: ${String(elite.score)}` : ''
+    const snapshotPart = elite.snapshotRef !== null ? `, snapshot: \`${elite.snapshotRef}\`` : ''
+    const lineagePart =
+      elite.parentEliteIds.length > 0
+        ? `, lineage: ${elite.parentEliteIds.map((id) => `\`${id}\``).join(' + ')}`
+        : ''
+    lines.push(
+      `- **\`${elite.id}\`** · niche \`${elite.niche}\` · Branch \`${elite.agentId}\` (${elite.profileName}/${elite.harness}${scorePart}${lineagePart}${snapshotPart})`,
+      `  - **Summary:** ${elite.summary.trim()}`,
+      `  - **Verified Evidence:** ${elite.evidence.trim()}`,
+    )
+  }
+  lines.push(
+    '- Use `inspect_branch({ agent_id })` and `cherry_pick_branch({ source_agent_id, paths? })` on these seeded elite Branches to compose or mutate changes cleanly inside your workspace, and call `list_elites()` to check the rest of the archive.',
+  )
+  return lines.join('\n')
+}
+
 export function buildWorkerInitialPrompt(params: {
   readonly run: RunRecord
   readonly agent: AgentRecord
@@ -343,9 +375,10 @@ export function buildWorkerInitialPrompt(params: {
   readonly findings: readonly MessageRecord[]
   readonly deadEnds: readonly MessageRecord[]
   readonly projectMemory?: Pick<LoadedProjectMemory, 'activeInvariants' | 'activeDeadEnds'> | null
+  readonly seededElites?: readonly EliteRecord[]
   readonly resumed: boolean
 }): string {
-  const { run, agent, parent, findings, deadEnds, projectMemory, resumed } = params
+  const { run, agent, parent, findings, deadEnds, projectMemory, seededElites, resumed } = params
   const projectMemorySection =
     projectMemory !== undefined && projectMemory !== null
       ? formatProjectMemoryPromptSection(projectMemory)
@@ -446,6 +479,11 @@ export function buildWorkerInitialPrompt(params: {
       '- Focus on integrating verified `#findings`, complementary diffs, and artifacts cleanly into a cohesive, conflict-free deliverable.',
       '- Reconcile discrepancies across branches explicitly using concrete file/line, diff, or test evidence rather than glossing over conflicts, verify the integrated result in your workspace, post the synthesis to `#findings`, and call `complete_branch({ summary })`.',
     )
+  }
+
+  const seededElitesSection = formatSeededElitesPromptSection(seededElites)
+  if (seededElitesSection !== null) {
+    lines.push('', seededElitesSection)
   }
 
   if (projectMemorySection !== null) {

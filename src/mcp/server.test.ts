@@ -183,17 +183,19 @@ describe('LocalMcpServer end-to-end over Streamable HTTP and stdio', () => {
     const a2Conn = await connectHttpClient(server.getAgentEndpointUrl(a2.id, run.id))
     cleanups.push(() => a2Conn.close())
 
-    // 1. Verify all 10 tools are listed
+    // 1. Verify all 12 tools are listed
     const listed = await a1Conn.client.listTools()
     expect(listed.tools.map((tool) => tool.name).toSorted()).toEqual([
       'cherry_pick_branch',
       'complete_branch',
       'forget_fact',
       'inspect_branch',
+      'list_elites',
       'post_message',
       'propose_solution',
       'prune_branch',
       'read_messages',
+      'record_elite',
       'remember_fact',
       'spawn_children',
     ])
@@ -395,7 +397,7 @@ describe('LocalMcpServer end-to-end over Streamable HTTP and stdio', () => {
     )
     cleanups.push(() => queryConn.close())
     const tools = await queryConn.client.listTools()
-    expect(tools.tools).toHaveLength(10)
+    expect(tools.tools).toHaveLength(12)
   })
 
   it('supports per-agent stdio MCP transport via connectStdioMcpServer', async () => {
@@ -974,5 +976,178 @@ describe('LocalMcpServer end-to-end over Streamable HTTP and stdio', () => {
     )
     expect(forgotten.isError).toBe(false)
     expect(forgotten.data['totalEntries']).toBe(0)
+  })
+
+  it('exposes record_elite, list_elites, and seed_elite_ids over real Streamable HTTP MCP transport', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'sprawl-mcp-http-elites-'))
+    tempDirs.push(dir)
+    const sbA0 = join(dir, 'sb-a0')
+    const sbA1 = join(dir, 'sb-a1')
+    const sbA2 = join(dir, 'sb-a2')
+    mkdirSync(sbA0, { recursive: true })
+    mkdirSync(sbA1, { recursive: true })
+    mkdirSync(sbA2, { recursive: true })
+    writeFileSync(join(sbA1, 'ring.md'), '# Lock-free ring\n', 'utf8')
+    writeFileSync(join(sbA2, 'simd.md'), '# SIMD lanes\n', 'utf8')
+
+    const store = SprawlStore.open(join(dir, 'state.db'))
+    cleanups.push(() => store.close())
+
+    const { run, channels } = store.createRun({
+      id: 'run-http-elites',
+      prompt: 'HTTP MCP elites test',
+      mode: 'non-repo',
+      workspaceMode: 'sandbox',
+      rootPath: dir,
+      branchFactor: 3,
+      maxDepth: 2,
+      maxAgents: 8,
+      maxConcurrent: 4,
+      config: {
+        pool: {
+          profiles: [
+            { name: 'claude-opus', harness: 'claude' },
+            { name: 'codex-high', harness: 'codex' },
+            { name: 'agy-pro', harness: 'agy' },
+          ],
+        },
+      },
+    })
+
+    const a0 = store.createAgent({
+      id: 'a0',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Lead',
+      angle: 'Lead angle',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'running',
+      workspacePath: sbA0,
+      scopedChannelId: channels.rootScoped.id,
+    })
+    const a1 = store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      parentId: a0.id,
+      depth: 1,
+      hypothesis: 'Lock-free ring design',
+      angle: 'Atomic ring buffer',
+      profileName: 'claude-opus',
+      harness: 'claude',
+      status: 'running',
+      workspacePath: sbA1,
+      scopedChannelId: channels.rootScoped.id,
+    })
+    const a2 = store.createAgent({
+      id: 'a2',
+      runId: run.id,
+      parentId: a0.id,
+      depth: 1,
+      hypothesis: 'SIMD vectorized batching',
+      angle: 'SIMD lanes',
+      profileName: 'codex-high',
+      harness: 'codex',
+      status: 'completed',
+      workspacePath: sbA2,
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    const service = new SprawlToolService({ store })
+    const server = await startLocalMcpServer({ service, defaultRunId: run.id })
+    cleanups.push(() => server.close())
+
+    const connA0 = await connectHttpClient(server.getAgentEndpointUrl(a0.id))
+    cleanups.push(() => connA0.close())
+    const connA1 = await connectHttpClient(server.getAgentEndpointUrl(a1.id))
+    cleanups.push(() => connA1.close())
+
+    // Child a1 is denied record_elite
+    const denied = parseCallToolResult(
+      await connA1.client.callTool({
+        name: 'record_elite',
+        arguments: {
+          agent_id: a1.id,
+          niche: 'lock-free-ring',
+          summary: 'Unauthorized',
+          evidence: 'Self-reported',
+        },
+      }),
+    )
+    expect(denied.isError).toBe(true)
+    expect(errorPayloadSchema.parse(denied.data).error.code).toBe('ROLE_PERMISSION_DENIED')
+
+    // Lead a0 records two distinct-niche elites
+    const rec1 = parseCallToolResult(
+      await connA0.client.callTool({
+        name: 'record_elite',
+        arguments: {
+          agent_id: a1.id,
+          niche: 'lock-free-ring',
+          summary: 'Lock-free ring design',
+          evidence: '420k ops/s; tests pass',
+          score: 420_000,
+        },
+      }),
+    )
+    expect(rec1.isError).toBe(false)
+    const elite1 = z
+      .object({
+        elite: z.object({
+          id: z.string(),
+          niche: z.literal('lock-free-ring'),
+          harness: z.literal('claude'),
+          snapshotRef: z.string(),
+        }),
+      })
+      .parse(rec1.data).elite
+    expect(elite1.snapshotRef).toBe(sbA1)
+
+    const rec2 = parseCallToolResult(
+      await connA0.client.callTool({
+        name: 'record_elite',
+        arguments: {
+          agent_id: a2.id,
+          niche: 'simd-vectorized',
+          summary: 'SIMD batching design',
+          evidence: '390k ops/s; tests pass',
+          score: 390_000,
+        },
+      }),
+    )
+    expect(rec2.isError).toBe(false)
+    const elite2Id = z.object({ elite: z.object({ id: z.string() }) }).parse(rec2.data).elite.id
+
+    // Both a0 and child a1 can call list_elites
+    const childListed = parseCallToolResult(
+      await connA1.client.callTool({
+        name: 'list_elites',
+        arguments: { limit: 10 },
+      }),
+    )
+    expect(childListed.isError).toBe(false)
+    expect(childListed.data['totalCount']).toBe(2)
+
+    // Lead a0 spawns a next-cohort synthesizer seeded with both elites
+    const spawned = parseCallToolResult(
+      await connA0.client.callTool({
+        name: 'spawn_children',
+        arguments: {
+          children: [
+            {
+              kind: 'synthesizer',
+              hypothesis: 'Synthesize hybrid cache-padded ring and SIMD drain',
+              angle: 'Evolutionary crossover across rival harness islands',
+              seed_elite_ids: [elite1.id, elite2Id],
+            },
+          ],
+        },
+      }),
+    )
+    expect(spawned.isError).toBe(false)
+    const spawnedId = z
+      .object({ children: z.array(z.object({ id: z.string() })).min(1) })
+      .parse(spawned.data).children[0]!.id
+    expect(store.getSeededEliteIdsForAgent(run.id, spawnedId)).toEqual([elite1.id, elite2Id])
   })
 })

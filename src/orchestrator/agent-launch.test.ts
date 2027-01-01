@@ -1038,4 +1038,145 @@ describe('orchestrator/agent-launch', () => {
       expect(afterMod.startOptions.initialPrompt).not.toContain('## Project Memory')
     }
   })
+
+  it('injects resolved seed_elite_ids metadata into a next-cohort child initial prompt in prepareFreshAgentStartOptions', async () => {
+    const root = makeTempDir('sprawl-launch-seeded-elites-')
+    const detection = await detectWorkspace(root)
+    const wm = createWorkspaceManager({ runId: 'run-launch-elites', detection })
+    await wm.init()
+    const a0Ws = await wm.createRootWorkspace(LEAD_COORDINATOR_AGENT_ID)
+    const a1Ws = await wm.createChildWorkspace(LEAD_COORDINATOR_AGENT_ID, 'a1')
+    const a2Ws = await wm.createChildWorkspace(LEAD_COORDINATOR_AGENT_ID, 'a2')
+
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    const { run, channels } = store.createRun({
+      id: 'run-launch-elites',
+      prompt: 'Design high-throughput parser',
+      mode: 'non-repo',
+      workspaceMode: 'sandbox',
+      rootPath: root,
+      branchFactor: 3,
+      maxDepth: 2,
+      maxAgents: 8,
+      maxConcurrent: 2,
+    })
+
+    const a0 = store.createAgent({
+      id: LEAD_COORDINATOR_AGENT_ID,
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Lead',
+      angle: 'Lead',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'running',
+      workspacePath: a0Ws.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+    store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      parentId: a0.id,
+      depth: 1,
+      hypothesis: 'Zero-copy byte scanner',
+      angle: 'Zero allocation',
+      profileName: 'claude-opus',
+      harness: 'claude',
+      status: 'completed',
+      workspacePath: a1Ws.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+    store.createAgent({
+      id: 'a2',
+      runId: run.id,
+      parentId: a0.id,
+      depth: 1,
+      hypothesis: 'Table-driven finite automaton',
+      angle: 'DFA lookup table',
+      profileName: 'codex-high',
+      harness: 'codex',
+      status: 'completed',
+      workspacePath: a2Ws.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    const toolService = new SprawlToolService({
+      store,
+      harnessPool: [
+        { name: 'agy', harness: 'agy' },
+        { name: 'claude-opus', harness: 'claude' },
+      ],
+      callbacks: {
+        createChildWorkspace: async (req) => {
+          const ws = await wm.createChildWorkspace(req.parent.id, req.childId)
+          return ws.path
+        },
+      },
+    })
+
+    const e1 = await toolService.recordElite(
+      { runId: run.id, agentId: a0.id },
+      {
+        agent_id: 'a1',
+        niche: 'zero-copy-scanner',
+        summary: 'Zero-copy slice scanner with SIMD whitespace skip',
+        evidence: '1.8 GB/s throughput on fixture corpus',
+        score: 1800,
+      },
+    )
+    const e2 = await toolService.recordElite(
+      { runId: run.id, agentId: a0.id },
+      {
+        agent_id: 'a2',
+        niche: 'table-dfa',
+        summary: 'Compact 256-entry state transition table',
+        evidence: '1.6 GB/s throughput with branchless dispatch',
+        score: 1600,
+      },
+    )
+
+    const spawned = await toolService.spawnChildren(
+      { runId: run.id, agentId: a0.id },
+      {
+        children: [
+          {
+            kind: 'synthesizer',
+            hypothesis: 'Cross over zero-copy slices with branchless DFA dispatch',
+            angle: 'Evolutionary crossover',
+            seed_elite_ids: [e1.elite.id, e2.elite.id],
+          },
+        ],
+      },
+    )
+    const child = spawned.children[0]!
+    const router = new MessageRouter({ store, runId: run.id, onWakeAgent: () => {} })
+    const prepared = prepareFreshAgentStartOptions({
+      runId: run.id,
+      store,
+      workspaceManager: wm,
+      config: CONFIG,
+      router,
+      run,
+      agent: child,
+      resumed: false,
+      isWake: false,
+      mcpEndpointUrl: `http://127.0.0.1:9999/mcp/agents/${child.id}`,
+      stopGraceMs: 1_000,
+    })
+
+    expect(prepared.kind).toBe('ready')
+    if (prepared.kind === 'ready') {
+      expect(prepared.startOptions.initialPrompt).toContain(
+        '## Seeded Elites (Crossover & Mutation Context)',
+      )
+      expect(prepared.startOptions.initialPrompt).toContain(e1.elite.id)
+      expect(prepared.startOptions.initialPrompt).toContain('zero-copy-scanner')
+      expect(prepared.startOptions.initialPrompt).toContain('Branch `a1`')
+      expect(prepared.startOptions.initialPrompt).toContain(e2.elite.id)
+      expect(prepared.startOptions.initialPrompt).toContain('table-dfa')
+      expect(prepared.startOptions.initialPrompt).toContain('Branch `a2`')
+    }
+  })
 })

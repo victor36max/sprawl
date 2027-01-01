@@ -1428,4 +1428,211 @@ describe('ctl-core', () => {
     expect(gitForget.exitCode).toBe(0)
     expect(gitForget.stdout).toContain(`Forgot dead_end ${gitParsed.entry.id}`)
   })
+
+  it('supports record-elite and list-elites via sprawl-ctl in git worktree and sandbox modes with a0 gating', async () => {
+    // 1. Git worktree mode: captures refs/sprawl/<runId>/<agentId> via stateless git snapshot
+    const repoDir = mkdtempSync(join(tmpdir(), 'sprawl-ctl-elites-git-'))
+    tempDirs.push(repoDir)
+    writeFileSync(join(repoDir, 'core.ts'), 'export const speed = 1\n', 'utf8')
+    await runGit(['init', '-b', 'main'], { cwd: repoDir })
+    await runGit(['config', 'user.email', 'test@sprawl.local'], { cwd: repoDir })
+    await runGit(['config', 'user.name', 'Sprawl Test'], { cwd: repoDir })
+    await runGit(['add', 'core.ts'], { cwd: repoDir })
+    await runGit(['commit', '-m', 'init'], { cwd: repoDir })
+    const baseCommit = (await runGit(['rev-parse', 'HEAD'], { cwd: repoDir })).stdout.trim()
+
+    const runDir = join(repoDir, '.sprawl', 'runs', 'run-ctl-elites')
+    const wtA0 = join(runDir, 'worktrees', 'a0')
+    const wtA1 = join(runDir, 'worktrees', 'a1')
+    const wtA2 = join(runDir, 'worktrees', 'a2')
+    mkdirSync(join(runDir, 'worktrees'), { recursive: true })
+    await runGit(['worktree', 'add', '--detach', wtA0, baseCommit], { cwd: repoDir })
+    await runGit(['worktree', 'add', '--detach', wtA1, baseCommit], { cwd: repoDir })
+    await runGit(['worktree', 'add', '--detach', wtA2, baseCommit], { cwd: repoDir })
+    writeFileSync(join(wtA1, 'core.ts'), 'export const speed = 420\n', 'utf8')
+    writeFileSync(join(wtA2, 'core.ts'), 'export const speed = 640\n', 'utf8')
+
+    const dbPath = join(runDir, 'state.db')
+    const store = SprawlStore.open(dbPath)
+    const { run, channels } = store.createRun({
+      id: 'run-ctl-elites',
+      prompt: 'Optimize core speed',
+      mode: 'repo',
+      workspaceMode: 'worktree',
+      rootPath: repoDir,
+      baseCommit,
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 6,
+      maxConcurrent: 2,
+    })
+    store.createAgent({
+      id: 'a0',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Lead',
+      angle: 'Lead',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'running',
+      workspacePath: wtA0,
+      scopedChannelId: channels.rootScoped.id,
+    })
+    store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      parentId: 'a0',
+      depth: 1,
+      hypothesis: 'Ring cursor layout',
+      angle: 'Memory layout',
+      profileName: 'claude-opus',
+      harness: 'claude',
+      status: 'running',
+      workspacePath: wtA1,
+      scopedChannelId: channels.rootScoped.id,
+    })
+    store.createAgent({
+      id: 'a2',
+      runId: run.id,
+      parentId: 'a0',
+      depth: 1,
+      hypothesis: 'Hybrid SIMD ring',
+      angle: 'Crossover',
+      profileName: 'codex-high',
+      harness: 'codex',
+      status: 'completed',
+      workspacePath: wtA2,
+      scopedChannelId: channels.rootScoped.id,
+    })
+    store.close()
+
+    const envA0 = { SPRAWL_RUN_ID: run.id, SPRAWL_AGENT_ID: 'a0', SPRAWL_DB_PATH: dbPath }
+    const envA1 = { SPRAWL_RUN_ID: run.id, SPRAWL_AGENT_ID: 'a1', SPRAWL_DB_PATH: dbPath }
+
+    // Child a1 is denied record-elite
+    const denied = await runCtl(
+      [
+        'record-elite',
+        '--child',
+        'a1',
+        '--niche',
+        'lock-free-ring',
+        '--summary',
+        'Unauthorized',
+        '--evidence',
+        'Self',
+        '--json',
+      ],
+      { env: envA1 },
+    )
+    expect(denied.exitCode).toBe(1)
+    expect(denied.stderr).toContain('ROLE_PERMISSION_DENIED')
+
+    // Lead a0 records a1 with --score
+    const rec1 = await runCtl(
+      [
+        'record-elite',
+        '--child',
+        'a1',
+        '--niche',
+        'lock-free-ring',
+        '--summary',
+        'Cache-aligned ring',
+        '--evidence',
+        '420k ops/s; vitest pass',
+        '--score',
+        '420000',
+        '--json',
+      ],
+      { env: envA0 },
+    )
+    expect(rec1.exitCode).toBe(0)
+    const parsedRec1 = z
+      .object({
+        ok: z.literal(true),
+        snapshotCaptured: z.literal(true),
+        elite: z.object({
+          id: z.string(),
+          niche: z.literal('lock-free-ring'),
+          harness: z.literal('claude'),
+          score: z.literal(420_000),
+          snapshotRef: z.string(),
+        }),
+      })
+      .parse(JSON.parse(rec1.stdout))
+    expect(parsedRec1.elite.snapshotRef).toBe(`refs/sprawl/${run.id}/a1`)
+
+    // Lead a0 replaces niche with a2 and records --parent-elite-ids lineage (human output)
+    const rec2 = await runCtl(
+      [
+        'record-elite',
+        '--target',
+        'a2',
+        '--niche',
+        'lock-free-ring',
+        '--summary',
+        'Crossover SIMD ring',
+        '--evidence',
+        '640k ops/s; stress pass',
+        '--score',
+        '640000',
+        '--parent-elite-ids',
+        parsedRec1.elite.id,
+      ],
+      { env: envA0 },
+    )
+    expect(rec2.exitCode).toBe(0)
+    expect(rec2.stdout).toContain(`Replaced elite ${parsedRec1.elite.id}`)
+    expect(rec2.stdout).toContain(`refs/sprawl/${run.id}/a2`)
+
+    // Child a1 can call list-elites (both JSON and human output)
+    const listedJson = await runCtl(
+      ['list-elites', '--niche', 'lock-free-ring', '--limit', '5', '--json'],
+      { env: envA1 },
+    )
+    expect(listedJson.exitCode).toBe(0)
+    const parsedList = z
+      .object({
+        ok: z.literal(true),
+        totalCount: z.literal(1),
+        elites: z.array(
+          z.object({
+            agentId: z.literal('a2'),
+            parentEliteIds: z.array(z.string()),
+            snapshotRef: z.literal(`refs/sprawl/${run.id}/a2`),
+          }),
+        ),
+      })
+      .parse(JSON.parse(listedJson.stdout))
+    expect(parsedList.elites[0]?.parentEliteIds).toEqual([parsedRec1.elite.id])
+
+    const listedHuman = await runCtl(['list-elites'], { env: envA1 })
+    expect(listedHuman.exitCode).toBe(0)
+    expect(listedHuman.stdout).toContain('lock-free-ring')
+    expect(listedHuman.stdout).toContain(`parents: ${parsedRec1.elite.id}`)
+
+    // Rejects invalid --score and --limit
+    const badScore = await runCtl(
+      [
+        'record-elite',
+        '--child',
+        'a1',
+        '--niche',
+        'bad',
+        '--summary',
+        'S',
+        '--evidence',
+        'E',
+        '--score',
+        'not-a-number',
+      ],
+      { env: envA0 },
+    )
+    expect(badScore.exitCode).toBe(1)
+    expect(badScore.stderr).toContain('--score must be a finite number')
+
+    const badLimit = await runCtl(['list-elites', '--limit', '0'], { env: envA0 })
+    expect(badLimit.exitCode).toBe(1)
+    expect(badLimit.stderr).toContain('--limit must be a positive integer')
+  })
 })

@@ -37,8 +37,8 @@ describe('SprawlStore stateful end-to-end lifecycle & cross-process WAL concurre
     try {
       expect(store.isOpen).toBe(true)
       expect(runDir.hasStateDb()).toBe(true)
-      expect(store.getSchemaVersion()).toBe(3)
-      expect(store.getAppliedMigrations()).toHaveLength(3)
+      expect(store.getSchemaVersion()).toBe(4)
+      expect(store.getAppliedMigrations()).toHaveLength(4)
       expect(store.getPragmas()).toEqual({
         journalMode: 'wal',
         foreignKeys: true,

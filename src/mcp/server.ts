@@ -10,11 +10,13 @@ import {
   completeBranchInputSchema,
   forgetFactInputSchema,
   inspectBranchInputSchema,
+  listElitesInputSchema,
   normalizeMcpToolError,
   postMessageInputSchema,
   proposeSolutionInputSchema,
   pruneBranchInputSchema,
   readMessagesInputSchema,
+  recordEliteInputSchema,
   rememberFactInputSchema,
   spawnChildrenInputSchema,
   type ToolExecutionContext,
@@ -122,7 +124,7 @@ export function createAgentMcpServer(
     'spawn_children',
     {
       description:
-        'Recursively spawn 1 to maxBranch diverse specialist child agents under the calling agent. Choose the exact count (1..min(maxBranch, remainingBudget)) that genuinely fits the problem decomposition. Each child supports optional `kind` ("explorer" [default] | "falsifier" | "synthesizer"), `max_turns` (positive integer turn cap), `capability` (preferred pool profile capability tag, falling back to round-robin), and `challenge_agent_id` (target branch for cross-vendor `falsifier` assignment, defaulting to `a0`). `falsifier` children automatically select a healthy profile from a different harness family than the challenged branch when available, run in an isolated worktree/sandbox, and disable `spawn_children`. Enforces the Diversity Contract (lexical + semantic paraphrase/file-target overlap guard, cross-tree #dead-ends guard, depth/agent caps). To intentionally reopen a prior dead-end whose reopen_if condition now holds, supply matching `override_dead_end_id` + non-empty `override_reason`; the parent yields to sleeping once its turn completes.',
+        'Recursively spawn 1 to maxBranch diverse specialist child agents under the calling agent. Choose the exact count (1..min(maxBranch, remainingBudget)) that genuinely fits the problem decomposition. Each child supports optional `kind` ("explorer" [default] | "falsifier" | "synthesizer"), `max_turns` (positive integer turn cap), `capability` (preferred pool profile capability tag, falling back to round-robin), `challenge_agent_id` (target branch for cross-vendor `falsifier` assignment, defaulting to `a0`), and `seed_elite_ids` (archive elite IDs to inject into the child\'s initial prompt and authorize for `inspect_branch`/`cherry_pick_branch` crossover/mutation). `falsifier` children automatically select a healthy profile from a different harness family than the challenged branch when available, run in an isolated worktree/sandbox, and disable `spawn_children`. Enforces the Diversity Contract (lexical + semantic paraphrase/file-target overlap guard, cross-tree #dead-ends guard, depth/agent caps). To intentionally reopen a prior dead-end whose reopen_if condition now holds, supply matching `override_dead_end_id` + non-empty `override_reason`; the parent yields to sleeping once its turn completes.',
       inputSchema: spawnChildrenInputSchema.shape,
     },
     async (args) =>
@@ -252,6 +254,44 @@ export function createAgentMcpServer(
       runToolSafely(() =>
         service.forgetFact(context, {
           id: args.id,
+        }),
+      ),
+  )
+
+  server.registerTool(
+    'record_elite',
+    {
+      description:
+        'Record or replace a niche-indexed top candidate Branch in the Run\'s Elite Archive (gated exclusively to Lead `a0`). Captures a git snapshot ref (`refs/sprawl/<runId>/<agentId>`) in `worktree` mode or records the workspace/shared path in `sandbox`/`shared` modes. Use distinct short `niche` labels (e.g., `"lock-free-ring"`, `"simd-vectorized"`, `"minimal-patch"`) with verified `evidence`, optional numeric `score`, and optional `parent_elite_ids` lineage so distinct approaches coexist across multi-cohort evolutionary synthesis.',
+      inputSchema: recordEliteInputSchema.shape,
+    },
+    async (args) =>
+      runToolSafely(() =>
+        service.recordElite(context, {
+          agent_id: args.agent_id,
+          niche: args.niche,
+          summary: args.summary,
+          evidence: args.evidence,
+          ...(args.score !== undefined ? { score: args.score } : {}),
+          ...(args.parent_elite_ids !== undefined
+            ? { parent_elite_ids: args.parent_elite_ids }
+            : {}),
+        }),
+      ),
+  )
+
+  server.registerTool(
+    'list_elites',
+    {
+      description:
+        'List niche-indexed elites recorded for this Run (readable by Lead `a0` and child Agents), optionally filtered by `niche` and bounded by `limit`, returning harness, profile, verified evidence, score, snapshot ref, and parent lineage metadata.',
+      inputSchema: listElitesInputSchema.shape,
+    },
+    async (args) =>
+      runToolSafely(() =>
+        service.listElites(context, {
+          ...(args.niche !== undefined ? { niche: args.niche } : {}),
+          ...(args.limit !== undefined ? { limit: args.limit } : {}),
         }),
       ),
   )

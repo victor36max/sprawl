@@ -895,5 +895,52 @@ describe('orchestrator/finalizer', () => {
       durationMs: 5_000,
     })
     expect(reportInput.winner?.composedFrom).toEqual(['a1', 'a2'])
+    expect(reportInput.elites).toBeUndefined()
+
+    // Recording elites populates reportInput.elites for SPRAWL_REPORT.md
+    const a1 = store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      parentId: a0.id,
+      depth: 1,
+      hypothesis: 'Lock-free ring',
+      angle: 'Atomics',
+      profileName: 'codex-high',
+      harness: 'codex',
+      status: 'completed',
+      workspacePath: '/tmp/compose-report/a1',
+      scopedChannelId: channels.rootScoped.id,
+    })
+    const saved = store.upsertElite({
+      runId: run.id,
+      agentId: a1.id,
+      niche: 'lock-free-ring',
+      summary: 'Lock-free ring implementation',
+      evidence: '420k ops/s; unit tests pass',
+      score: 420_000,
+      snapshotRef: '/tmp/compose-report/a1',
+    })
+    const withElitesInput = buildSprawlReportInput({
+      store,
+      run,
+      winnerProposal: proposal,
+      winnerAgent: a0,
+      completedAt: '2026-12-30T00:05:00.000Z',
+      durationMs: 5_000,
+    })
+    expect(withElitesInput.elites).toEqual([
+      {
+        id: saved.elite.id,
+        niche: 'lock-free-ring',
+        agentId: a1.id,
+        harness: 'codex',
+        profileName: 'codex-high',
+        summary: 'Lock-free ring implementation',
+        evidence: '420k ops/s; unit tests pass',
+        score: 420_000,
+        snapshotRef: '/tmp/compose-report/a1',
+        parentEliteIds: [],
+      },
+    ])
   })
 })

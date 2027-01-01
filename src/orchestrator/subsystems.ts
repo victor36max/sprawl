@@ -169,6 +169,7 @@ export function createOrchestratorSubsystems(
         workspaceManager.inspectAgentShared(agentId, inspectOpts),
       cherryPickAgentShared: (sourceAgentId, targetAgentId, pickOpts) =>
         workspaceManager.cherryPickAgentShared(sourceAgentId, targetAgentId, pickOpts),
+      snapshotAgentWorkspace: (agentId) => workspaceManager.snapshotParent(agentId),
       onBranchCherryPicked: (event) => {
         params.markStoreEventHandled(
           'branch_cherry_picked',

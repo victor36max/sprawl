@@ -118,11 +118,17 @@ function resolveCallerAndDescendantTarget(params: {
     )
   }
 
-  const isAllowed = isLeadCoordinatorAgent(caller) || store.isAgentDescendant(caller.id, target.id)
+  const isSeededEliteTarget = store
+    .getSeededEliteAgentIdsForAgent(run.id, caller.id)
+    .includes(target.id)
+  const isAllowed =
+    isLeadCoordinatorAgent(caller) ||
+    store.isAgentDescendant(caller.id, target.id) ||
+    isSeededEliteTarget
   if (!isAllowed) {
     throw new McpToolError(
       'OWNERSHIP_VIOLATION',
-      `Agent "${caller.id}" cannot call ${action} on "${target.id}": only root lead a0 or an ancestor parent may operate on descendant branches.`,
+      `Agent "${caller.id}" cannot call ${action} on "${target.id}": only root lead a0, an ancestor parent, or a branch seeded with that elite may operate on it.`,
       { callerAgentId: caller.id, targetAgentId: target.id },
     )
   }

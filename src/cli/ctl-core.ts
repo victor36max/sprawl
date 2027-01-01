@@ -3,10 +3,12 @@ import {
   completeBranchInputSchema,
   forgetFactInputSchema,
   formatZodIssues,
+  listElitesInputSchema,
   listMemoryInputSchema,
   McpToolError,
   normalizeMcpToolError,
   postMessageInputSchema,
+  recordEliteInputSchema,
   rememberFactInputSchema,
   SprawlToolService,
   spawnChildrenInputSchema,
@@ -15,12 +17,14 @@ import {
   type ForgetFactToolInput,
   type ForgetFactToolResult,
   type InspectBranchToolResult,
+  type ListElitesToolResult,
   type ListMemoryToolInput,
   type ListMemoryToolResult,
   type PostMessageToolResult,
   type ProposeSolutionToolResult,
   type PruneBranchToolResult,
   type ReadMessagesToolResult,
+  type RecordEliteToolResult,
   type RememberFactToolInput,
   type RememberFactToolResult,
   type SpawnChildrenToolResult,
@@ -89,13 +93,16 @@ const VALUE_FLAGS = new Set([
   'summary',
   'kind',
   'id',
+  'niche',
+  'score',
+  'elite-agent',
   'root',
   'run-id',
   'agent-id',
   'db-path',
 ])
 
-const MULTI_VALUE_FLAGS = new Set(['artifacts', 'to', 'paths'])
+const MULTI_VALUE_FLAGS = new Set(['artifacts', 'to', 'paths', 'parent-elite-ids', 'parents'])
 
 const BOOLEAN_FLAGS = new Set([
   'json',
@@ -126,6 +133,8 @@ export function formatCtlHelp(): string {
     '  sprawl-ctl remember-fact --kind <invariant|dead_end> --summary "<text>" [--root-cause "<text>"] [--evidence "<text>"] [--reopen-if "<text>"] [--paths <paths...>] [--root <dir>] [--json]',
     '  sprawl-ctl forget-fact --id <fact-id> [--root <dir>] [--json]',
     '  sprawl-ctl list-memory [--include-expired] [--root <dir>] [--json]',
+    '  sprawl-ctl record-elite --child <agent-id> --niche "<label>" --summary "<text>" --evidence "<text>" [--score <num>] [--parent-elite-ids <ids...>] [--json]',
+    '  sprawl-ctl list-elites [--niche "<label>"] [--limit <N>] [--json]',
     '',
     'Environment:',
     '  SPRAWL_RUN_ID     Run identifier (or --run-id <id>)',
@@ -293,6 +302,8 @@ type CtlCommandOutput =
   | { readonly kind: 'remember-fact'; readonly result: RememberFactToolResult }
   | { readonly kind: 'forget-fact'; readonly result: ForgetFactToolResult }
   | { readonly kind: 'list-memory'; readonly result: ListMemoryToolResult }
+  | { readonly kind: 'record-elite'; readonly result: RecordEliteToolResult }
+  | { readonly kind: 'list-elites'; readonly result: ListElitesToolResult }
 
 function parseCommaSeparatedPathsFlag(
   rawPaths: readonly string[] | undefined,
@@ -513,6 +524,31 @@ function formatSuccessOutput(output: CtlCommandOutput, asJson: boolean): string 
       })
       return `${lines.join('\n')}\n`
     }
+    case 'record-elite': {
+      const { elite, replaced, updated } = output.result
+      const scorePart = elite.score !== null ? `, score: ${String(elite.score)}` : ''
+      const actionLabel = updated
+        ? 'Updated elite'
+        : replaced !== null
+          ? `Replaced elite ${replaced.id} with`
+          : 'Recorded elite'
+      const snapPart = elite.snapshotRef !== null ? ` [snapshot: ${elite.snapshotRef}]` : ''
+      return `${actionLabel} ${elite.id} for niche "${elite.niche}" (branch ${elite.agentId}, ${elite.profileName}/${elite.harness}${scorePart})${snapPart}: ${elite.summary}\n`
+    }
+    case 'list-elites': {
+      const { elites } = output.result
+      if (elites.length === 0) {
+        return 'No elites recorded.\n'
+      }
+      const lines = elites.map((elite) => {
+        const scorePart = elite.score !== null ? ` · score ${String(elite.score)}` : ''
+        const lineagePart =
+          elite.parentEliteIds.length > 0 ? ` · parents: ${elite.parentEliteIds.join(', ')}` : ''
+        const snapPart = elite.snapshotRef !== null ? ` · snapshot: ${elite.snapshotRef}` : ''
+        return `[${elite.id} · ${elite.niche}] ${elite.agentId} (${elite.profileName}/${elite.harness}${scorePart}${lineagePart}${snapPart}) — ${elite.summary} | Evidence: ${elite.evidence}`
+      })
+      return `${lines.join('\n')}\n`
+    }
     default: {
       const exhaustiveCheck: never = output
       return `${JSON.stringify(exhaustiveCheck)}\n`
@@ -599,6 +635,8 @@ export async function runCtl(
     'remember-fact',
     'forget-fact',
     'list-memory',
+    'record-elite',
+    'list-elites',
   ])
 
   if (!validCommands.has(command)) {
@@ -963,6 +1001,88 @@ export async function runCtl(
       case 'list-memory': {
         const result = service.listMemory(resolved.context, parseListMemoryFlags(flags))
         output = { kind: 'list-memory', result }
+        break
+      }
+
+      case 'record-elite': {
+        const targetAgentId =
+          flags.singles.get('child') ??
+          flags.singles.get('target') ??
+          flags.singles.get('branch') ??
+          flags.singles.get('elite-agent') ??
+          flags.singles.get('child-agent-id')
+        const niche = flags.singles.get('niche')
+        const summary = flags.singles.get('summary')
+        const evidence = flags.singles.get('evidence')
+        if (!targetAgentId) {
+          throw new McpToolError(
+            'INVALID_INPUT',
+            'record-elite requires --child <agent-id> (or --target <agent-id>)',
+          )
+        }
+        if (niche === undefined) {
+          throw new McpToolError('INVALID_INPUT', 'record-elite requires --niche "<label>"')
+        }
+        if (summary === undefined) {
+          throw new McpToolError('INVALID_INPUT', 'record-elite requires --summary "<text>"')
+        }
+        if (evidence === undefined) {
+          throw new McpToolError('INVALID_INPUT', 'record-elite requires --evidence "<text>"')
+        }
+        const rawScore = flags.singles.get('score')
+        let score: number | undefined
+        if (rawScore !== undefined) {
+          const parsedScore = Number(rawScore)
+          if (!Number.isFinite(parsedScore)) {
+            throw new McpToolError(
+              'INVALID_INPUT',
+              `--score must be a finite number, received "${rawScore}"`,
+            )
+          }
+          score = parsedScore
+        }
+        const parentEliteIds = parseCommaSeparatedPathsFlag(
+          flags.lists.get('parent-elite-ids') ?? flags.lists.get('parents'),
+        )
+        const validated = recordEliteInputSchema.safeParse({
+          agent_id: targetAgentId,
+          niche,
+          summary,
+          evidence,
+          ...(score !== undefined ? { score } : {}),
+          ...(parentEliteIds !== undefined ? { parent_elite_ids: parentEliteIds } : {}),
+        })
+        if (!validated.success) {
+          throw new McpToolError('INVALID_INPUT', formatZodIssues(validated.error.issues))
+        }
+        const result = await service.recordElite(resolved.context, validated.data)
+        output = { kind: 'record-elite', result }
+        break
+      }
+
+      case 'list-elites': {
+        const niche = flags.singles.get('niche')
+        const rawLimit = flags.singles.get('limit')
+        let limit: number | undefined
+        if (rawLimit !== undefined) {
+          const parsedLimit = Number(rawLimit)
+          if (!Number.isInteger(parsedLimit) || parsedLimit <= 0) {
+            throw new McpToolError(
+              'INVALID_INPUT',
+              `--limit must be a positive integer, received "${rawLimit}"`,
+            )
+          }
+          limit = parsedLimit
+        }
+        const validated = listElitesInputSchema.safeParse({
+          ...(niche !== undefined ? { niche } : {}),
+          ...(limit !== undefined ? { limit } : {}),
+        })
+        if (!validated.success) {
+          throw new McpToolError('INVALID_INPUT', formatZodIssues(validated.error.issues))
+        }
+        const result = service.listElites(resolved.context, validated.data)
+        output = { kind: 'list-elites', result }
         break
       }
 

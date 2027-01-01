@@ -150,6 +150,28 @@ ALTER TABLE agents
   CHECK (turn_budget IS NULL OR turn_budget >= 1);
 `
 
+const ADD_ELITES_ARCHIVE_SQL = `
+CREATE TABLE elites (
+  id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL REFERENCES runs(id),
+  agent_id TEXT NOT NULL REFERENCES agents(id),
+  niche TEXT NOT NULL,
+  harness TEXT NOT NULL,
+  profile_name TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  evidence TEXT NOT NULL,
+  score REAL,
+  snapshot_ref TEXT,
+  parent_elite_ids_json TEXT NOT NULL DEFAULT '[]',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE UNIQUE INDEX idx_elites_run_niche ON elites(run_id, niche);
+CREATE INDEX idx_elites_run_updated ON elites(run_id, updated_at);
+CREATE INDEX idx_elites_agent ON elites(agent_id);
+`
+
 export const MIGRATIONS: readonly Migration[] = [
   {
     version: 1,
@@ -170,6 +192,13 @@ export const MIGRATIONS: readonly Migration[] = [
     name: 'add_agent_specialization_and_turn_budget',
     up(db) {
       db.exec(ADD_AGENT_SPECIALIZATION_AND_TURN_BUDGET_SQL)
+    },
+  },
+  {
+    version: 4,
+    name: 'add_elites_archive',
+    up(db) {
+      db.exec(ADD_ELITES_ARCHIVE_SQL)
     },
   },
 ]

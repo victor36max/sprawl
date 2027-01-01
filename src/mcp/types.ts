@@ -17,6 +17,7 @@ import {
   type AgentSpecialization,
   type ChannelKind,
   type ChannelRecord,
+  type EliteRecord,
   type MessageRecord,
   type ProposalRecord,
   type RunRecord,
@@ -32,6 +33,7 @@ import type {
   InspectAgentPatchOptions,
   InspectAgentSandboxOptions,
   InspectAgentSharedOptions,
+  ParentSnapshotResult,
   SandboxBranchFileInfo,
   SandboxBranchInspectionResult,
   SharedBranchFileInfo,
@@ -51,6 +53,8 @@ export const MCP_TOOL_NAMES = [
   'cherry_pick_branch',
   'remember_fact',
   'forget_fact',
+  'record_elite',
+  'list_elites',
 ] as const
 
 export type McpToolName = (typeof MCP_TOOL_NAMES)[number]
@@ -133,6 +137,9 @@ export const spawnChildSpecSchema = z
     profile: z.string().trim().min(1).optional(),
     capability: z.string().trim().min(1).optional(),
     challenge_agent_id: z.string().trim().min(1).optional(),
+    seed_elite_ids: z
+      .array(z.string().trim().min(1, 'seed_elite_ids entries must be non-empty'))
+      .optional(),
     override_dead_end_id: z
       .union([z.number().int().positive(), z.string().trim().min(1)])
       .optional(),
@@ -246,6 +253,30 @@ export const listMemoryInputSchema = z.object({
 })
 
 export type ListMemoryToolInput = z.infer<typeof listMemoryInputSchema>
+
+export const recordEliteInputSchema = z.object({
+  agent_id: z.string().trim().min(1, 'agent_id must be non-empty'),
+  niche: z
+    .string()
+    .trim()
+    .min(1, 'niche must be non-empty')
+    .max(120, 'niche must be at most 120 characters'),
+  summary: z.string().trim().min(1, 'summary must be non-empty'),
+  evidence: z.string().trim().min(1, 'evidence must be non-empty'),
+  score: z.number().finite('score must be a finite number').optional(),
+  parent_elite_ids: z
+    .array(z.string().trim().min(1, 'parent_elite_ids entries must be non-empty'))
+    .optional(),
+})
+
+export type RecordEliteToolInput = z.infer<typeof recordEliteInputSchema>
+
+export const listElitesInputSchema = z.object({
+  niche: z.string().trim().min(1, 'niche must be non-empty').optional(),
+  limit: z.number().int().positive('limit must be a positive integer').optional(),
+})
+
+export type ListElitesToolInput = z.infer<typeof listElitesInputSchema>
 
 export type McpToolErrorCode =
   | 'INVALID_INPUT'
@@ -462,6 +493,19 @@ export interface ListMemoryToolResult {
   readonly newlyExpiredIds: readonly string[]
 }
 
+export interface RecordEliteToolResult {
+  readonly elite: EliteRecord
+  readonly replaced: EliteRecord | null
+  readonly updated: boolean
+  readonly workspaceMode: RunRecord['workspaceMode']
+  readonly snapshotCaptured: boolean
+}
+
+export interface ListElitesToolResult {
+  readonly elites: readonly EliteRecord[]
+  readonly totalCount: number
+}
+
 export interface BranchCherryPickedEvent {
   readonly runId: string
   readonly sourceAgentId: string
@@ -485,6 +529,7 @@ export interface ChildrenSpawnedEvent {
   readonly scopedChannel: ChannelRecord
   readonly children: readonly AgentRecord[]
   readonly crossVendorByAgentId?: Readonly<Record<string, boolean>>
+  readonly seedEliteIdsByAgentId?: Readonly<Record<string, readonly string[]>>
   readonly deadEndOverrides?: readonly DeadEndOverrideRecord[]
 }
 
@@ -571,6 +616,7 @@ export interface SprawlToolCallbacks {
     targetAgentId: string,
     options?: CherryPickAgentSharedOptions,
   ) => Promise<CherryPickSharedBranchResult>
+  readonly snapshotAgentWorkspace?: (agentId: string) => Promise<ParentSnapshotResult>
   readonly terminateAgentSubtree?: (
     agentIds: readonly string[],
     reason: string,

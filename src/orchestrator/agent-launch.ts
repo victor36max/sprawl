@@ -132,6 +132,8 @@ export function prepareFreshAgentStartOptions(
       projectMemory = null
     }
 
+    const seededElites = store.resolveSeededElitesForAgent(runId, agent.id)
+
     initialPrompt = buildWorkerInitialPrompt({
       run,
       agent,
@@ -139,6 +141,7 @@ export function prepareFreshAgentStartOptions(
       findings,
       deadEnds,
       projectMemory,
+      ...(seededElites.length > 0 ? { seededElites } : {}),
       resumed: params.resumed,
     })
     // If pending direct prompts arrived before initial launch (e.g. human steering on resume), append them.
