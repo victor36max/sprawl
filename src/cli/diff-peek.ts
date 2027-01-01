@@ -230,6 +230,57 @@ async function tryReadWinnerPatchFallback(params: {
   }
 }
 
+function buildWorktreePatchDiffPeekData(params: {
+  readonly agentId: string
+  readonly agentLabel: string
+  readonly isDeliverable: boolean
+  readonly diffStats: WorkspaceDiffStats
+  readonly patch: string | null
+  readonly truncated: boolean
+  readonly totalBytes: number
+}): DiffPeekData {
+  const { agentId, agentLabel, isDeliverable, diffStats, patch, truncated, totalBytes } = params
+  if (!diffStats.hasChanges && (patch === null || patch.trim().length === 0)) {
+    return {
+      agentId,
+      agentLabel,
+      ...(isDeliverable ? { isDeliverable: true } : {}),
+      workspaceMode: 'worktree',
+      kind: 'empty',
+      summary: {
+        filesChanged: 0,
+        insertions: 0,
+        deletions: 0,
+        baseCommit: diffStats.baseCommit,
+        headCommit: diffStats.headCommit,
+      },
+      files: [],
+      notice: `No workspace changes recorded in ${agentLabel} compared to base commit.`,
+    }
+  }
+  const files = mergeWorktreeFilesWithPatchStats(diffStats, patch)
+  const patchText = patch ?? ''
+  return {
+    agentId,
+    agentLabel,
+    ...(isDeliverable ? { isDeliverable: true } : {}),
+    workspaceMode: 'worktree',
+    kind: 'patch',
+    summary: {
+      filesChanged: diffStats.filesChanged,
+      insertions: diffStats.insertions,
+      deletions: diffStats.deletions,
+      baseCommit: diffStats.baseCommit,
+      headCommit: diffStats.headCommit,
+    },
+    files,
+    patch: patchText,
+    truncated,
+    totalBytes,
+    shownBytes: Buffer.byteLength(patchText, 'utf8'),
+  }
+}
+
 async function inspectWorktreeModeDiff(params: {
   readonly store: SprawlStore
   readonly run: RunRecord
@@ -255,88 +306,30 @@ async function inspectWorktreeModeDiff(params: {
 
   try {
     if (workspaceManager !== undefined) {
-      if (workspaceManager.inspectAgentDiff !== undefined) {
-        const diffStats = await workspaceManager.inspectAgentDiff(agentId)
-        if (!diffStats.hasChanges) {
-          return {
-            agentId,
-            agentLabel,
-            ...(isDeliverable ? { isDeliverable: true } : {}),
-            workspaceMode: 'worktree',
-            kind: 'empty',
-            summary: {
-              filesChanged: 0,
-              insertions: 0,
-              deletions: 0,
-              baseCommit: diffStats.baseCommit,
-              headCommit: diffStats.headCommit,
-            },
-            files: [],
-            notice: `No workspace changes recorded in ${agentLabel} compared to base commit.`,
-          }
-        }
-        if (workspaceManager.inspectAgentPatch === undefined) {
-          return {
-            agentId,
-            agentLabel,
-            ...(isDeliverable ? { isDeliverable: true } : {}),
-            workspaceMode: 'worktree',
-            kind: 'patch',
-            summary: {
-              filesChanged: diffStats.filesChanged,
-              insertions: diffStats.insertions,
-              deletions: diffStats.deletions,
-              baseCommit: diffStats.baseCommit,
-              headCommit: diffStats.headCommit,
-            },
-            files: diffStats.changedFiles.map((path) => ({ path })),
-            patch: '',
-          }
-        }
-      }
-
       if (workspaceManager.inspectAgentPatch !== undefined) {
         const inspection = await workspaceManager.inspectAgentPatch(agentId, { maxBytes })
-        const { diffStats, patch, truncated, totalBytes } = inspection
-        if (!diffStats.hasChanges && (patch === null || patch.trim().length === 0)) {
-          return {
-            agentId,
-            agentLabel,
-            ...(isDeliverable ? { isDeliverable: true } : {}),
-            workspaceMode: 'worktree',
-            kind: 'empty',
-            summary: {
-              filesChanged: 0,
-              insertions: 0,
-              deletions: 0,
-              baseCommit: diffStats.baseCommit,
-              headCommit: diffStats.headCommit,
-            },
-            files: [],
-            notice: `No workspace changes recorded in ${agentLabel} compared to base commit.`,
-          }
-        }
-        const files = mergeWorktreeFilesWithPatchStats(diffStats, patch)
-        const patchText = patch ?? ''
-        return {
+        return buildWorktreePatchDiffPeekData({
           agentId,
           agentLabel,
-          ...(isDeliverable ? { isDeliverable: true } : {}),
-          workspaceMode: 'worktree',
-          kind: 'patch',
-          summary: {
-            filesChanged: diffStats.filesChanged,
-            insertions: diffStats.insertions,
-            deletions: diffStats.deletions,
-            baseCommit: diffStats.baseCommit,
-            headCommit: diffStats.headCommit,
-          },
-          files,
-          patch: patchText,
-          truncated,
-          totalBytes,
-          shownBytes: Buffer.byteLength(patchText, 'utf8'),
-        }
+          isDeliverable,
+          diffStats: inspection.diffStats,
+          patch: inspection.patch,
+          truncated: inspection.truncated,
+          totalBytes: inspection.totalBytes,
+        })
+      }
+
+      if (workspaceManager.inspectAgentDiff !== undefined) {
+        const diffStats = await workspaceManager.inspectAgentDiff(agentId)
+        return buildWorktreePatchDiffPeekData({
+          agentId,
+          agentLabel,
+          isDeliverable,
+          diffStats,
+          patch: null,
+          truncated: false,
+          totalBytes: 0,
+        })
       }
     }
 
@@ -348,46 +341,15 @@ async function inspectWorktreeModeDiff(params: {
         maxBytes,
         ...(tempDir !== undefined ? { tempDir } : {}),
       })
-      const { diffStats, patch, truncated, totalBytes } = inspection
-      if (!diffStats.hasChanges && (patch === null || patch.trim().length === 0)) {
-        return {
-          agentId,
-          agentLabel,
-          ...(isDeliverable ? { isDeliverable: true } : {}),
-          workspaceMode: 'worktree',
-          kind: 'empty',
-          summary: {
-            filesChanged: 0,
-            insertions: 0,
-            deletions: 0,
-            baseCommit: diffStats.baseCommit,
-            headCommit: diffStats.headCommit,
-          },
-          files: [],
-          notice: `No workspace changes recorded in ${agentLabel} compared to base commit.`,
-        }
-      }
-      const files = mergeWorktreeFilesWithPatchStats(diffStats, patch)
-      const patchText = patch ?? ''
-      return {
+      return buildWorktreePatchDiffPeekData({
         agentId,
         agentLabel,
-        ...(isDeliverable ? { isDeliverable: true } : {}),
-        workspaceMode: 'worktree',
-        kind: 'patch',
-        summary: {
-          filesChanged: diffStats.filesChanged,
-          insertions: diffStats.insertions,
-          deletions: diffStats.deletions,
-          baseCommit: diffStats.baseCommit,
-          headCommit: diffStats.headCommit,
-        },
-        files,
-        patch: patchText,
-        truncated,
-        totalBytes,
-        shownBytes: Buffer.byteLength(patchText, 'utf8'),
-      }
+        isDeliverable,
+        diffStats: inspection.diffStats,
+        patch: inspection.patch,
+        truncated: inspection.truncated,
+        totalBytes: inspection.totalBytes,
+      })
     }
   } catch (error) {
     if (!(error instanceof WorkspaceError && error.code === 'WORKSPACE_NOT_FOUND')) {

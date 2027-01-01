@@ -3256,7 +3256,7 @@ describe('TuiOrchestratorBridge', () => {
     bridge.app.tui.renderNow()
 
     expect(bridge.app.isDiffOverlayOpen()).toBe(true)
-    expect(inspectAgentDiff).toHaveBeenCalledWith('a0')
+    expect(inspectAgentDiff).not.toHaveBeenCalled()
     expect(inspectAgentPatch).toHaveBeenCalledWith('a0', { maxBytes: 128 * 1024 })
     const screen = bridge.app.tui.getScreenLines().join('\n')
     expect(screen).toContain('src/index.ts')

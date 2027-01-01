@@ -1,6 +1,6 @@
 import type { ConfigScope, ThemeMode } from '@/config/index'
 import type { AgentSpecialization } from '@/store/types'
-import type { DiffPeekData, DiffPeekRequest } from './diff-overlay'
+import type { DiffPeekData, DiffPeekRequest, DiffPeekWorkspaceMode } from './diff-overlay'
 import type { LiveGuardrailUpdate, LiveSettingsState } from './settings-overlay'
 
 export type { AgentSpecialization }
@@ -72,7 +72,6 @@ export interface AgentNodeView {
   readonly scopedChannelName?: string
   readonly liveActivity?: AgentLiveActivityView
   readonly unreadMentions?: number
-  readonly hasWorkspaceChanges?: boolean
 }
 
 export type LeadWaitingReason =
@@ -207,6 +206,7 @@ export interface ExposureState {
   readonly urgency?: UrgencyBannerView | null
   readonly completion?: CompletionSummaryView | null
   readonly leadWaitingReason?: LeadWaitingReason | null
+  readonly workspaceMode?: DiffPeekWorkspaceMode
   readonly settings?: LiveSettingsState
   readonly readOnly?: boolean
   readonly canReturnToLauncher?: boolean
@@ -431,7 +431,11 @@ export function canShowDeliverableDiffChip(state: ExposureState): boolean {
   if (!completion) {
     return false
   }
-  if (state.settings?.workspaceMode === 'shared') {
+  if (
+    state.canInspectDiff === false ||
+    state.workspaceMode === 'shared' ||
+    state.settings?.workspaceMode === 'shared'
+  ) {
     return false
   }
   if (completion.diffStats !== undefined) {
@@ -447,11 +451,12 @@ export function canShowBranchDiffChip(
   state: ExposureState,
   selectedAgent: AgentNodeView | undefined,
 ): boolean {
-  if (state.settings?.workspaceMode === 'shared') {
+  if (
+    state.canInspectDiff === false ||
+    state.workspaceMode === 'shared' ||
+    state.settings?.workspaceMode === 'shared'
+  ) {
     return false
-  }
-  if (selectedAgent?.hasWorkspaceChanges === true) {
-    return true
   }
   if (canShowDeliverableDiffChip(state)) {
     return true

@@ -13,7 +13,15 @@ import {
   readAgentStreamEntries,
 } from '@/cli/tui-projection'
 import { MIGRATIONS, resolveRunDirectory, runMigrations, SprawlStore } from '@/store/index'
-import { createExposureTheme, StreamInspectorView } from '@/tui/index'
+import {
+  BottomActionRailComponent,
+  buildFallbackDiffPeekData,
+  canShowBranchDiffChip,
+  canShowDeliverableDiffChip,
+  createExposureTheme,
+  ResultFooterStripComponent,
+  StreamInspectorView,
+} from '@/tui/index'
 import { WINNER_PATCH_FILENAME } from '@/workspace/index'
 
 const tempDirs: string[] = []
@@ -1748,6 +1756,100 @@ describe('cli/tui-projection', () => {
         totalTokens: 42_000,
         costUsd: 0.27,
       })
+    } finally {
+      store.close()
+    }
+  })
+
+  it('propagates workspaceMode=shared and suppresses [d] Diff chip in buildReadOnlyInspectState even when artifacts or diffStats exist', () => {
+    const root = makeTempDir('sprawl-proj-shared-ro-')
+    const runDir = resolveRunDirectory('run-proj-shared-ro', { cwd: root, homeDir: root })
+    const store = SprawlStore.openForRunDir(runDir, {
+      clock: () => new Date('2027-01-01T12:30:00.000Z'),
+    })
+
+    try {
+      const { run, channels } = store.createRun({
+        id: 'run-proj-shared-ro',
+        prompt: 'Inspect shared run with artifacts and diffStats',
+        mode: 'repo',
+        workspaceMode: 'shared',
+        rootPath: root,
+        branchFactor: 2,
+        maxDepth: 2,
+        maxAgents: 4,
+        maxConcurrent: 2,
+      })
+
+      const a0 = store.createAgent({
+        id: 'a0',
+        runId: run.id,
+        depth: 0,
+        hypothesis: 'Shared root',
+        angle: 'Lead',
+        profileName: 'claude',
+        harness: 'claude',
+        status: 'completed',
+        workspacePath: root,
+        scopedChannelId: channels.rootScoped.id,
+      })
+
+      const proposal = store.createProposal({
+        id: 'prop-shared-1',
+        runId: run.id,
+        agentId: a0.id,
+        summary: 'Shared deliverable with artifacts and diff stats',
+        artifacts: ['notes/summary.md'],
+      })
+      store.setRunWinnerProposal(run.id, proposal.id)
+      store.updateRunStatus(run.id, 'completed')
+      store.appendEvent({
+        runId: run.id,
+        agentId: a0.id,
+        kind: 'run_finished',
+        payload: {
+          outcome: 'accepted',
+          winnerProposalId: proposal.id,
+          diffStats: {
+            filesChanged: 2,
+            insertions: 12,
+            deletions: 3,
+            files: ['src/app.ts', 'src/app.test.ts'],
+          },
+          artifacts: ['notes/summary.md'],
+        },
+      })
+
+      const inspectState = buildReadOnlyInspectState(store, runDir, store.getRun(run.id)!)
+      expect(inspectState.readOnly).toBe(true)
+      expect(inspectState.workspaceMode).toBe('shared')
+      expect(inspectState.canInspectDiff).toBe(false)
+      expect(inspectState.completion?.diffStats?.filesChanged).toBe(2)
+      expect(inspectState.completion?.artifacts).toEqual(['notes/summary.md'])
+
+      expect(canShowDeliverableDiffChip(inspectState)).toBe(false)
+      expect(canShowBranchDiffChip(inspectState, inspectState.agents[0])).toBe(false)
+
+      const fallback = buildFallbackDiffPeekData(inspectState, {
+        agentId: a0.id,
+        isDeliverable: true,
+      })
+      expect(fallback.workspaceMode).toBe('shared')
+      expect(fallback.kind).toBe('shared')
+
+      const theme = createExposureTheme({ color: 'truecolor' })
+      const resultFooter = new ResultFooterStripComponent(inspectState, theme)
+      const bottomRail = new BottomActionRailComponent(
+        inspectState,
+        inspectState.agents[0],
+        theme,
+        undefined,
+        'nav',
+      )
+      for (const width of [60, 90, 140]) {
+        expect(stripTerminalSequences(resultFooter.render(width)[0] ?? '')).not.toContain('Diff')
+        expect(stripTerminalSequences(bottomRail.render(width)[0] ?? '')).not.toContain('Diff')
+      }
     } finally {
       store.close()
     }

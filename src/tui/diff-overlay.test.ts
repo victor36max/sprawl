@@ -426,6 +426,15 @@ describe('DiffPeekOverlayComponent', () => {
     expect(sharedFallback.kind).toBe('shared')
     expect(sharedFallback.agentLabel).toBe('a0 (claude-lead)')
 
+    // Read-only inspect state without settings still classifies workspaceMode: 'shared' accurately
+    const { settings: _omitted, ...withoutSettings } = baseState
+    const readOnlySharedFallback = buildFallbackDiffPeekData(
+      { ...withoutSettings, workspaceMode: 'shared', readOnly: true, canInspectDiff: false },
+      { agentId: 'a0', isDeliverable: true },
+    )
+    expect(readOnlySharedFallback.kind).toBe('shared')
+    expect(readOnlySharedFallback.workspaceMode).toBe('shared')
+
     const worktreeFallback = buildFallbackDiffPeekData(
       { ...baseState, settings: { ...baseState.settings!, workspaceMode: 'worktree' } },
       { agentId: 'a0', isDeliverable: true },
@@ -445,5 +454,167 @@ describe('DiffPeekOverlayComponent', () => {
         expect(visibleWidth(line)).toBeLessThanOrEqual(width)
       }
     }
+  })
+
+  it('strips raw ANSI escape sequences and C0/C1 control characters from diff patches, sandbox previews, file paths, and notices', () => {
+    const esc = String.fromCharCode(27)
+    const bel = String.fromCharCode(7)
+    const c1Csi = String.fromCharCode(0x9b)
+    const redAnsi = `${esc}[31m`
+    const resetAnsi = `${esc}[0m`
+    const clearScreenAnsi = `${esc}[2J`
+    const oscTitle = `${esc}]0;injected-title${bel}`
+    const oscLinkOpen = `${esc}]8;;https://example.invalid${esc}\\`
+    const oscLinkClose = `${esc}]8;;${esc}\\`
+
+    const patchData = makeSamplePatchData({
+      agentLabel: `a1 (${redAnsi}evil${resetAnsi})`,
+      notice: `Note ${clearScreenAnsi}with ${oscTitle}safe text`,
+      files: [
+        {
+          path: `src/${redAnsi}ansi${resetAnsi}/file.ts`,
+          status: 'modified',
+          insertions: 2,
+          deletions: 1,
+        },
+      ],
+      patch: [
+        `diff --git a/src/file.ts b/src/${redAnsi}file.ts${resetAnsi}`,
+        '--- a/src/file.ts',
+        '+++ b/src/file.ts',
+        '@@ -1,2 +1,3 @@',
+        `-${redAnsi}old red${resetAnsi}`,
+        `+${clearScreenAnsi}new clear ${oscTitle}${oscLinkOpen}link${oscLinkClose}`,
+        `+raw ${bel}bell and ${c1Csi}2J control`,
+      ].join('\n'),
+    })
+
+    const sandboxData: DiffPeekData = {
+      agentId: 'a2',
+      agentLabel: 'a2 (pi)',
+      workspaceMode: 'sandbox',
+      kind: 'sandbox',
+      summary: { filesChanged: 1 },
+      files: [{ path: `notes/${clearScreenAnsi}memo.md`, status: 'created', sizeBytes: 32 }],
+      sandboxPreviews: [
+        {
+          path: `notes/${clearScreenAnsi}memo.md`,
+          status: 'created',
+          content: `${redAnsi}rainbow${resetAnsi} ${clearScreenAnsi}wipe ${oscTitle}ok`,
+          truncated: false,
+          totalBytes: 32,
+        },
+      ],
+    }
+
+    for (const [color, appearance] of [
+      ['truecolor', 'dark'],
+      ['truecolor', 'light'],
+      ['none', 'dark'],
+    ] as const) {
+      const theme = createExposureTheme({ color, appearance })
+      for (const dataset of [patchData, sandboxData]) {
+        const overlay = new DiffPeekOverlayComponent(
+          dataset,
+          theme,
+          { onClose: () => {} },
+          () => 30,
+        )
+        const lines = overlay.render(90)
+        const joined = lines.join('\n')
+
+        expect(joined).not.toContain(clearScreenAnsi)
+        expect(joined).not.toContain(redAnsi)
+        expect(joined).not.toContain(`${esc}]0;`)
+        expect(joined).not.toContain(`${esc}]8;`)
+        expect(joined).not.toContain(bel)
+        expect(joined).not.toContain(c1Csi)
+        if (color === 'none') {
+          expect(joined).not.toContain(esc)
+        }
+
+        const plain = lines.map(stripTerminalSequences).join('\n')
+        if (dataset.kind === 'patch') {
+          expect(plain).toContain('+new clear link')
+          expect(plain).toContain('-old red')
+          expect(plain).not.toContain('injected-title')
+        } else {
+          expect(plain).toContain('rainbow wipe ok')
+          expect(plain).not.toContain('injected-title')
+        }
+      }
+    }
+  })
+
+  it('caches resolved scrollable body layout across unchanged renders and scroll ticks without rebuilding body lines', () => {
+    const longHunkLines = Array.from(
+      { length: 80 },
+      (_, idx) => `+const row${String(idx)} = ${String(idx)}`,
+    )
+    const rawPatch = [
+      'diff --git a/src/cache-test.ts b/src/cache-test.ts',
+      '--- a/src/cache-test.ts',
+      '+++ b/src/cache-test.ts',
+      '@@ -1,1 +1,80 @@',
+      ...longHunkLines,
+    ].join('\n')
+
+    let patchReads = 0
+    const baseData = makeSamplePatchData({ patch: rawPatch })
+    const trackedData: DiffPeekData = {
+      ...baseData,
+      get patch() {
+        patchReads += 1
+        return rawPatch
+      },
+    }
+
+    const theme = createExposureTheme({ color: 'truecolor', appearance: 'dark' })
+    const overlay = new DiffPeekOverlayComponent(
+      trackedData,
+      theme,
+      { onClose: () => {} },
+      () => 16,
+    )
+
+    // Initial render computes scrollable body layout once (probe + scrollbar-adjusted content width)
+    const firstFrame = overlay.render(90)
+    const readsAfterInitial = patchReads
+    expect(readsAfterInitial).toBeGreaterThan(0)
+    expect(readsAfterInitial).toBeLessThanOrEqual(2)
+
+    // Unchanged no-op render hits cachedFrameKey immediately without recomputing body lines
+    const sameFrame = overlay.render(90)
+    expect(sameFrame).toBe(firstFrame)
+    expect(patchReads).toBe(readsAfterInitial)
+
+    // Scrolling via keyboard and mouse wheel reuses cached body lines without rebuilding
+    overlay.handleInput('j')
+    const afterDown = overlay.render(90)
+    expect(afterDown).not.toBe(firstFrame)
+    expect(patchReads).toBe(readsAfterInitial)
+
+    overlay.handleInput('\u001b[6~')
+    const afterPgDn = overlay.render(90)
+    expect(afterPgDn.map(stripTerminalSequences).join('\n')).not.toBe(
+      firstFrame.map(stripTerminalSequences).join('\n'),
+    )
+    expect(patchReads).toBe(readsAfterInitial)
+
+    overlay.handleMouse(makeMouse(10, 5, 'wheel', { wheelDelta: 5 }))
+    overlay.render(90)
+    expect(patchReads).toBe(readsAfterInitial)
+
+    overlay.handleInput('G')
+    overlay.render(90)
+    expect(patchReads).toBe(readsAfterInitial)
+
+    overlay.handleInput('g')
+    overlay.render(90)
+    expect(patchReads).toBe(readsAfterInitial)
+
+    // Width resize invalidates body layout cache and rebuilds for new width
+    overlay.render(120)
+    expect(patchReads).toBeGreaterThan(readsAfterInitial)
   })
 })

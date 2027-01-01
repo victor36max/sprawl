@@ -5,6 +5,8 @@ import {
   isKeyRelease,
   Key,
   matchesKey,
+  replaceControlCharacters,
+  stripTerminalSequences,
   truncateToWidth,
   type TuiMouseEvent,
   type TuiMouseEventResult,
@@ -112,7 +114,8 @@ function formatByteCount(bytes: number): string {
 }
 
 function sanitizeDiffLine(rawLine: string): string {
-  return rawLine.replace(/\r$/, '').replace(/\t/g, '  ')
+  const normalized = rawLine.replace(/\r$/, '').replace(/\t/g, '  ')
+  return replaceControlCharacters(stripTerminalSequences(normalized))
 }
 
 function formatFileSummaryRow(
@@ -139,7 +142,7 @@ function formatFileSummaryRow(
 
   const metaPlain = metaParts.length > 0 ? ` (${metaParts.join(' · ')})` : ''
   const pathBudget = Math.max(8, maxWidth - visibleWidth(metaPlain) - 2)
-  const fittedPath = truncateToWidth(file.path, pathBudget, '…', false)
+  const fittedPath = truncateToWidth(sanitizeDiffLine(file.path), pathBudget, '…', false)
   const styledPath = theme.style(`  ${fittedPath}`, 'Z10')
   const styledMeta = metaPlain.length > 0 ? theme.style(metaPlain, 'Z8') : ''
   return `${styledPath}${styledMeta}`
@@ -151,7 +154,7 @@ function buildWrappedPlainRows(
   styleFn: (chunk: string) => string,
 ): string[] {
   const safeWidth = Math.max(1, width)
-  const wrapped = wrapTextWithAnsi(text, safeWidth)
+  const wrapped = wrapTextWithAnsi(sanitizeDiffLine(text), safeWidth)
   return wrapped.map((chunk) => styleFn(chunk))
 }
 
@@ -463,8 +466,9 @@ function buildDiffBodyLines(
           lines.push(blank)
         }
         const statusTag = preview.status.toUpperCase()
+        const safePreviewPath = sanitizeDiffLine(preview.path)
         const headerText = truncateToWidth(
-          `FILE · ${preview.path} [${statusTag} · ${formatByteCount(preview.totalBytes)}]`,
+          `FILE · ${safePreviewPath} [${statusTag} · ${formatByteCount(preview.totalBytes)}]`,
           safeWidth,
           '…',
           false,
@@ -506,7 +510,7 @@ function buildDiffBodyLines(
           const omitted = contentLines.length - MAX_PREVIEW_LINES_PER_FILE
           lines.push(
             theme.paintLine(
-              theme.style(`… ${String(omitted)} more lines in ${preview.path}`, 'Z7'),
+              theme.style(`… ${String(omitted)} more lines in ${safePreviewPath}`, 'Z7'),
               safeWidth,
               'Z4',
             ),
@@ -568,23 +572,21 @@ function renderScrollbarCell(
   return isThumb ? theme.style('┃', 'Z8', 'Z4') : theme.style('│', 'Z5', 'Z4')
 }
 
+export function resolveDiffPeekWorkspaceMode(state: ExposureState): DiffPeekWorkspaceMode {
+  const rawMode = state.workspaceMode ?? state.settings?.workspaceMode
+  if (rawMode === 'shared' || rawMode === 'sandbox' || rawMode === 'worktree') {
+    return rawMode
+  }
+  return state.mode === 'repo' ? 'worktree' : 'sandbox'
+}
+
 export function buildFallbackDiffPeekData(
   state: ExposureState,
   request: DiffPeekRequest,
 ): DiffPeekData {
   const agent = state.agents.find((item) => item.id === request.agentId)
   const agentLabel = agent ? `${agent.id} (${agent.profileName ?? agent.harness})` : request.agentId
-  const rawMode = state.settings?.workspaceMode
-  const workspaceMode: DiffPeekWorkspaceMode =
-    rawMode === 'shared'
-      ? 'shared'
-      : rawMode === 'sandbox'
-        ? 'sandbox'
-        : rawMode === 'worktree'
-          ? 'worktree'
-          : state.mode === 'repo'
-            ? 'worktree'
-            : 'sandbox'
+  const workspaceMode = resolveDiffPeekWorkspaceMode(state)
 
   if (workspaceMode === 'shared') {
     return {
@@ -625,8 +627,14 @@ export class DiffPeekOverlayComponent implements Component, Focusable {
   private isFocused = false
   private footerHits: readonly HitSpan<DiffOverlayFooterHit>[] = []
 
-  private cachedBodyKey: string | undefined
-  private cachedBodyLines: readonly string[] = []
+  private cachedBodyLayout:
+    | {
+        readonly key: string
+        readonly needsScrollbar: boolean
+        readonly contentWidth: number
+        readonly bodyLines: readonly string[]
+      }
+    | undefined
   private cachedFrameKey: string | undefined
   private cachedFrameLines: readonly string[] | undefined
 
@@ -678,8 +686,11 @@ export class DiffPeekOverlayComponent implements Component, Focusable {
   }
 
   setError(message: string): void {
-    const targetLabel =
-      this.viewState.phase === 'ready' ? this.viewState.data.agentLabel : this.viewState.targetLabel
+    const targetLabel = sanitizeDiffLine(
+      this.viewState.phase === 'ready'
+        ? this.viewState.data.agentLabel
+        : this.viewState.targetLabel,
+    )
     const isDeliverable =
       this.viewState.phase === 'ready'
         ? this.viewState.data.isDeliverable === true
@@ -784,21 +795,33 @@ export class DiffPeekOverlayComponent implements Component, Focusable {
   }
 
   invalidate(): void {
-    this.cachedBodyKey = undefined
+    this.cachedBodyLayout = undefined
     this.cachedFrameKey = undefined
     this.cachedFrameLines = undefined
   }
 
-  private resolveBodyLines(bodyWidth: number): readonly string[] {
+  private resolveBodyLayout(
+    innerWidth: number,
+    viewportRows: number,
+  ): {
+    readonly needsScrollbar: boolean
+    readonly contentWidth: number
+    readonly bodyLines: readonly string[]
+  } {
     const appearance: ExposureAppearance = this.theme.appearance
     const mode: ExposureColorMode = this.theme.mode
-    const key = `${String(this.contentRevision)}:${String(bodyWidth)}:${appearance}:${mode}`
-    if (this.cachedBodyKey === key) {
-      return this.cachedBodyLines
+    const key = `${String(this.contentRevision)}:${String(innerWidth)}:${String(viewportRows)}:${appearance}:${mode}`
+    if (this.cachedBodyLayout?.key === key) {
+      return this.cachedBodyLayout
     }
-    this.cachedBodyLines = buildDiffBodyLines(this.viewState, bodyWidth, this.theme)
-    this.cachedBodyKey = key
-    return this.cachedBodyLines
+    const probeBodyLines = buildDiffBodyLines(this.viewState, innerWidth, this.theme)
+    const needsScrollbar = probeBodyLines.length > viewportRows && innerWidth >= 6
+    const contentWidth = needsScrollbar ? innerWidth - 2 : innerWidth
+    const bodyLines = needsScrollbar
+      ? buildDiffBodyLines(this.viewState, contentWidth, this.theme)
+      : probeBodyLines
+    this.cachedBodyLayout = { key, needsScrollbar, contentWidth, bodyLines }
+    return this.cachedBodyLayout
   }
 
   render(width: number): readonly string[] {
@@ -811,11 +834,15 @@ export class DiffPeekOverlayComponent implements Component, Focusable {
     const chromeRows = padded ? 6 : 2
     const viewportRows = Math.max(1, maxHeight - chromeRows)
 
-    // Probe total rows to determine whether a 1-col scrollbar gutter is needed.
-    const probeBodyLines = this.resolveBodyLines(innerWidth)
-    const needsScrollbar = probeBodyLines.length > viewportRows && innerWidth >= 6
-    const contentWidth = needsScrollbar ? innerWidth - 2 : innerWidth
-    const bodyLines = needsScrollbar ? this.resolveBodyLines(contentWidth) : probeBodyLines
+    const initialFrameKey = `${String(this.contentRevision)}:${String(safeWidth)}:${String(maxHeight)}:${String(this.scrollOffset)}:${this.theme.appearance}:${this.theme.mode}`
+    if (this.cachedFrameKey === initialFrameKey && this.cachedFrameLines !== undefined) {
+      return this.cachedFrameLines
+    }
+
+    const { needsScrollbar, contentWidth, bodyLines } = this.resolveBodyLayout(
+      innerWidth,
+      viewportRows,
+    )
 
     this.lastTotalBodyRows = bodyLines.length
     this.lastViewportRows = viewportRows
@@ -849,8 +876,11 @@ export class DiffPeekOverlayComponent implements Component, Focusable {
         : this.viewState.isDeliverable
           ? 'Deliverable'
           : 'Branch'
-    const targetLabel =
-      this.viewState.phase === 'ready' ? this.viewState.data.agentLabel : this.viewState.targetLabel
+    const targetLabel = sanitizeDiffLine(
+      this.viewState.phase === 'ready'
+        ? this.viewState.data.agentLabel
+        : this.viewState.targetLabel,
+    )
 
     let headerRightPlain = 'read-only'
     if (this.viewState.phase === 'ready') {

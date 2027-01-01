@@ -1021,49 +1021,64 @@ export class BottomActionRailComponent implements Component {
         text: theme.style(narrowPaneRange, 'Z10', undefined, { bold: true }),
         hitId: 'cycle-tab',
       }
-      const baseNarrowVerbs: HitSegment<BottomRailAction>[] = [
+      const primaryVerb =
         this.focusMode === 'nav'
           ? verbSeg('i', 'Type', true, 'focus-composer')
-          : verbSeg('s', 'Steer', steerEnabled, 'steer'),
+          : verbSeg('s', 'Steer', steerEnabled, 'steer')
+      const tightPrimaryVerb =
+        this.focusMode === 'nav'
+          ? tightVerbSeg('i', 'Type', true, 'focus-composer')
+          : tightVerbSeg('s', 'Steer', steerEnabled, 'steer')
+      const baseNarrowVerbs: HitSegment<BottomRailAction>[] = [
+        primaryVerb,
         verbSeg('p', 'Prune', pruneEnabled, 'prune'),
         verbSeg('x', 'Exp', expandEnabled, 'expand'),
         verbSeg('c', 'Cfg', configEnabled, 'config'),
       ]
+      const diffNarrowVerbs = [primaryVerb, diffKeySeg, ...baseNarrowVerbs.slice(1)]
+      const tightBase: HitSegment<BottomRailAction>[] = [
+        navSeg,
+        tightPrimaryVerb,
+        tightVerbSeg('p', 'Prune', pruneEnabled, 'prune'),
+        tightVerbSeg('x', 'Exp', expandEnabled, 'expand'),
+        tightVerbSeg('c', 'Cfg', configEnabled, 'config'),
+      ]
+      const tightWithDiff = [navSeg, tightPrimaryVerb, diffKeySeg, ...tightBase.slice(2)]
+      const candidates: HitSegment<BottomRailAction>[][] = []
       if (showLauncher) {
-        const fullNarrow = joinHitSegments(
-          [navSeg, ...baseNarrowVerbs, verbSeg('n', 'Launcher', true, 'launcher')],
-          ' ',
-          ' ',
-        )
-        const shortNarrow = joinHitSegments(
-          [navSeg, ...baseNarrowVerbs, verbSeg('n', 'New', true, 'launcher')],
-          ' ',
-          ' ',
-        )
-        const tightNarrow = joinHitSegments(
-          [
-            navSeg,
-            this.focusMode === 'nav'
-              ? tightVerbSeg('i', 'Type', true, 'focus-composer')
-              : tightVerbSeg('s', 'Steer', steerEnabled, 'steer'),
-            tightVerbSeg('p', 'Prune', pruneEnabled, 'prune'),
-            tightVerbSeg('x', 'Exp', expandEnabled, 'expand'),
-            tightVerbSeg('c', 'Cfg', configEnabled, 'config'),
-            tightVerbSeg('n', 'New', true, 'launcher'),
-          ],
-          ' ',
-          ' ',
-        )
-        if (segmentsWidth(fullNarrow) + 1 + segmentsWidth(shortPauseRight) <= safeWidth) {
-          leftSegs = fullNarrow
-        } else if (segmentsWidth(shortNarrow) + 1 + segmentsWidth(shortPauseRight) <= safeWidth) {
-          leftSegs = shortNarrow
-        } else {
-          leftSegs = tightNarrow
+        const launcherFull = verbSeg('n', 'Launcher', true, 'launcher')
+        const launcherShort = verbSeg('n', 'New', true, 'launcher')
+        const launcherTight = tightVerbSeg('n', 'New', true, 'launcher')
+        if (showDiff) {
+          candidates.push(
+            joinHitSegments([navSeg, ...diffNarrowVerbs, launcherFull], ' ', ' '),
+            joinHitSegments([navSeg, ...diffNarrowVerbs, launcherShort], ' ', ' '),
+            joinHitSegments([...tightWithDiff, launcherTight], ' ', ' '),
+          )
         }
+        candidates.push(
+          joinHitSegments([navSeg, ...baseNarrowVerbs, launcherFull], ' ', ' '),
+          joinHitSegments([navSeg, ...baseNarrowVerbs, launcherShort], ' ', ' '),
+          joinHitSegments([...tightBase, launcherTight], ' ', ' '),
+        )
       } else {
-        leftSegs = joinHitSegments([navSeg, ...baseNarrowVerbs], ' ', ' ')
+        if (showDiff) {
+          candidates.push(
+            joinHitSegments([navSeg, ...diffNarrowVerbs], ' ', ' '),
+            joinHitSegments(tightWithDiff, ' ', ' '),
+          )
+        }
+        candidates.push(
+          joinHitSegments([navSeg, ...baseNarrowVerbs], ' ', ' '),
+          joinHitSegments(tightBase, ' ', ' '),
+        )
       }
+      leftSegs =
+        candidates.find(
+          (candidate) => segmentsWidth(candidate) + 1 + segmentsWidth(shortPauseRight) <= safeWidth,
+        ) ??
+        candidates[candidates.length - 1] ??
+        []
       rightSegs = shortPauseRight
     } else if (breakpoint === 'medium') {
       const fullMedium = joinHitSegments(

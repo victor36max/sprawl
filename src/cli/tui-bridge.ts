@@ -1035,8 +1035,9 @@ export class TuiOrchestratorBridge {
       urgency,
       completion: this.completion,
       leadWaitingReason: this.leadWaitingReason,
+      workspaceMode: run.workspaceMode,
       settings,
-      ...(run.workspaceMode !== 'shared' ? { canInspectDiff: true } : {}),
+      canInspectDiff: run.workspaceMode !== 'shared',
       ...(this.canReturnToLauncher ? { canReturnToLauncher: true } : {}),
     }
   }

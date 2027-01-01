@@ -17,6 +17,7 @@ import {
   type DiffPeekData,
   DiffPeekOverlayComponent,
   type DiffPeekRequest,
+  resolveDiffPeekWorkspaceMode,
 } from './diff-overlay'
 import type { ComposerDockComponent } from './composer-dock'
 import { SettingsOverlayComponent } from './settings-overlay'
@@ -505,7 +506,7 @@ export function launchDiffPeekOverlay(params: {
         agentId: request.agentId,
         agentLabel: targetLabel,
         ...(request.isDeliverable === true ? { isDeliverable: true } : {}),
-        workspaceMode: state.mode === 'repo' ? 'worktree' : 'sandbox',
+        workspaceMode: resolveDiffPeekWorkspaceMode(state),
         kind: 'unavailable',
         files: [],
         notice: error instanceof Error ? error.message : String(error),

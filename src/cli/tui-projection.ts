@@ -1171,7 +1171,8 @@ export function buildReadOnlyInspectState(
     deadEnds,
     streamEntries: readAgentStreamEntries(runDir, workers),
     ...(completion !== null ? { completion } : {}),
-    ...(run.workspaceMode !== 'shared' ? { canInspectDiff: true } : {}),
+    workspaceMode: run.workspaceMode,
+    canInspectDiff: run.workspaceMode !== 'shared',
     readOnly: true,
   }
 }

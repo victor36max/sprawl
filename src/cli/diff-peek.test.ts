@@ -116,7 +116,7 @@ describe('inspectBranchDiffPeek', () => {
       const diffSpy = vi.spyOn(manager, 'inspectAgentDiff')
       const patchSpy = vi.spyOn(manager, 'inspectAgentPatch')
 
-      // 1. Clean worktree -> kind: 'empty', avoids full patch generation
+      // 1. Clean worktree -> kind: 'empty', uses single inspectAgentPatch call without duplicate inspectAgentDiff
       const emptyRes = await inspectBranchDiffPeek({
         store,
         runId,
@@ -126,10 +126,11 @@ describe('inspectBranchDiffPeek', () => {
       })
       expect(emptyRes.kind).toBe('empty')
       expect(emptyRes.files).toEqual([])
-      expect(diffSpy).toHaveBeenCalledWith('a0')
-      expect(patchSpy).not.toHaveBeenCalled()
+      expect(patchSpy).toHaveBeenCalledTimes(1)
+      expect(patchSpy).toHaveBeenCalledWith('a0', { maxBytes: 128 * 1024 })
+      expect(diffSpy).not.toHaveBeenCalled()
 
-      // 2. Modified + untracked file -> calls inspectAgentPatch and returns unified diff + file stats
+      // 2. Modified + untracked file -> calls inspectAgentPatch once without duplicate inspectAgentDiff
       writeFileSync(
         join(wsA0.path, 'app.ts'),
         'export const value = 2\nexport const extra = 3\n',
@@ -153,7 +154,22 @@ describe('inspectBranchDiffPeek', () => {
       expect(dirtyRes.patch).toContain('+export const value = 2')
       expect(dirtyRes.patch).toContain('+hello from branch')
       expect(dirtyRes.truncated).toBe(false)
-      expect(patchSpy).toHaveBeenCalledWith('a0', { maxBytes: 128 * 1024 })
+      expect(patchSpy).toHaveBeenCalledTimes(2)
+      expect(diffSpy).not.toHaveBeenCalled()
+
+      // 2b. Diff-only WorkspaceManager adapter falls back cleanly to inspectAgentDiff
+      const diffOnlyRes = await inspectBranchDiffPeek({
+        store,
+        runId,
+        agentId: 'a0',
+        workspaceManager: { inspectAgentDiff: (id) => manager.inspectAgentDiff(id) },
+        runDir,
+      })
+      expect(diffOnlyRes.kind).toBe('patch')
+      expect(diffOnlyRes.summary?.filesChanged).toBe(2)
+      expect(diffOnlyRes.files.map((f) => f.path)).toEqual(['app.ts', 'notes.txt'])
+      expect(diffOnlyRes.patch).toBe('')
+      expect(diffSpy).toHaveBeenCalledTimes(1)
 
       // 3. Truncation with tight maxBytes preserves full file summary
       const truncRes = await inspectBranchDiffPeek({
