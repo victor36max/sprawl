@@ -71,6 +71,23 @@ export function extractShortClockTime(isoTimestamp: string): string | undefined 
   return match?.[1]
 }
 
+export function formatClockTime(isoTimestamp: string): string {
+  const match = /T(\d{2}:\d{2}:\d{2})/.exec(isoTimestamp)
+  return match?.[1] ?? isoTimestamp.slice(0, 8)
+}
+
+export function readPersistedOptionalCap(
+  persisted: Readonly<Record<string, unknown>>,
+  key: string,
+  fallback: number | undefined,
+): number | undefined {
+  if (Object.hasOwn(persisted, key) && persisted[key] === null) {
+    return undefined
+  }
+  const value = persisted[key]
+  return typeof value === 'number' && Number.isFinite(value) ? value : fallback
+}
+
 function readStringArray(value: unknown): string[] {
   return Array.isArray(value)
     ? value.filter((entry): entry is string => typeof entry === 'string' && entry.length > 0)
@@ -1154,6 +1171,7 @@ export function buildReadOnlyInspectState(
     deadEnds,
     streamEntries: readAgentStreamEntries(runDir, workers),
     ...(completion !== null ? { completion } : {}),
+    ...(run.workspaceMode !== 'shared' ? { canInspectDiff: true } : {}),
     readOnly: true,
   }
 }

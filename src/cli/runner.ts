@@ -431,6 +431,7 @@ async function runOrchestratorWithUi(params: {
       store,
       orchestrator,
       initialRunId: runId,
+      workspaceManager,
       config,
       ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
       ...(options.homeDir !== undefined ? { homeDir: options.homeDir } : {}),

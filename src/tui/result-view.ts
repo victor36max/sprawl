@@ -21,6 +21,7 @@ import { type ExposureTheme, padLinesToMinRows, type ZoneToken } from './theme'
 import {
   canFollowUpRun,
   canReturnToLauncher,
+  canShowDeliverableDiffChip,
   type CompletionSummaryView,
   type ExposureState,
   formatResultUsageSummary,
@@ -399,7 +400,7 @@ export class ResultInspectorView implements Component {
   }
 }
 
-export type ResultFooterAction = 'follow-up' | 'launcher' | 'browse' | 'quit'
+export type ResultFooterAction = 'follow-up' | 'diff' | 'launcher' | 'browse' | 'quit'
 
 export class ResultFooterStripComponent implements Component {
   private state: ExposureState
@@ -463,6 +464,11 @@ export class ResultFooterStripComponent implements Component {
     const navRange = isNarrow ? '[0-4]' : '[1-4]'
 
     const showLauncher = canReturnToLauncher(state)
+    const showDiff = canShowDeliverableDiffChip(state)
+    const diffSeg: HitSegment<ResultFooterAction> = {
+      text: `${theme.style('[d]', 'Z10', undefined, { bold: true })} ${theme.style('Diff', 'Z8')}`,
+      hitId: 'diff',
+    }
     const launcherSeg: HitSegment<ResultFooterAction> = {
       text: `${theme.hotkey('n', true)} ${theme.style('Launcher', 'Z10', undefined, { bold: true })}`,
       hitId: 'launcher',
@@ -497,6 +503,13 @@ export class ResultFooterStripComponent implements Component {
 
     const candidates: HitSegment<ResultFooterAction>[][] = []
     if (state.readOnly === true) {
+      if (showDiff) {
+        candidates.push(
+          joinHitSegments([readOnlySeg, diffSeg, browseFull, backFullSeg], sep, ' ', ' '),
+          joinHitSegments([readOnlySeg, diffSeg, browseCompact, backShortSeg], sep, ' ', ' '),
+          joinHitSegments([diffSeg, browseTiny, backShortSeg], sep, ' ', ' '),
+        )
+      }
       candidates.push(
         joinHitSegments([readOnlySeg, browseFull, backFullSeg], sep, ' ', ' '),
         joinHitSegments([readOnlySeg, browseCompact, backShortSeg], sep, ' ', ' '),
@@ -516,6 +529,25 @@ export class ResultFooterStripComponent implements Component {
         hitId: 'follow-up',
       }
       if (showLauncher) {
+        if (showDiff) {
+          candidates.push(
+            joinHitSegments([followFull, diffSeg, launcherSeg, browseFull, exitSeg], sep, ' ', ' '),
+            joinHitSegments(
+              [followCompact, diffSeg, launcherSeg, browseFull, exitSeg],
+              sep,
+              ' ',
+              ' ',
+            ),
+            joinHitSegments(
+              [followCompact, diffSeg, launcherSeg, browseCompact, exitSeg],
+              sep,
+              ' ',
+              ' ',
+            ),
+            joinHitSegments([followTiny, diffSeg, launcherSeg, browseTiny, exitSeg], sep, ' ', ' '),
+            joinHitSegments([followTiny, diffSeg, launcherSeg, exitSeg], sep, ' ', ' '),
+          )
+        }
         candidates.push(
           joinHitSegments([followFull, launcherSeg, browseFull, exitSeg], sep, ' ', ' '),
           joinHitSegments([followCompact, launcherSeg, browseCompact, exitSeg], sep, ' ', ' '),
@@ -524,6 +556,17 @@ export class ResultFooterStripComponent implements Component {
           joinHitSegments([followTiny, exitSeg], sep, ' ', ' '),
         )
       } else {
+        if (showDiff) {
+          candidates.push(
+            joinHitSegments([followFull, diffSeg, browseFull, exitSeg], sep, ' ', ' '),
+            ...(isNarrow
+              ? []
+              : [joinHitSegments([followFull, diffSeg, browseCompact, exitSeg], sep, ' ', ' ')]),
+            joinHitSegments([followCompact, diffSeg, browseCompact, exitSeg], sep, ' ', ' '),
+            joinHitSegments([followTiny, diffSeg, browseTiny, exitSeg], sep, ' ', ' '),
+            joinHitSegments([followTiny, diffSeg, exitSeg], sep, ' ', ' '),
+          )
+        }
         candidates.push(
           joinHitSegments([followFull, browseFull, exitSeg], sep, ' ', ' '),
           joinHitSegments([followCompact, browseCompact, exitSeg], sep, ' ', ' '),
@@ -532,12 +575,26 @@ export class ResultFooterStripComponent implements Component {
         )
       }
     } else if (showLauncher) {
+      if (showDiff) {
+        candidates.push(
+          joinHitSegments([diffSeg, launcherSeg, browseFull, exitSeg], sep, ' ', ' '),
+          joinHitSegments([diffSeg, launcherSeg, browseTiny, exitSeg], sep, ' ', ' '),
+          joinHitSegments([diffSeg, launcherSeg, exitSeg], sep, ' ', ' '),
+        )
+      }
       candidates.push(
         joinHitSegments([launcherSeg, browseFull, exitSeg], sep, ' ', ' '),
         joinHitSegments([launcherSeg, browseTiny, exitSeg], sep, ' ', ' '),
         joinHitSegments([launcherSeg, exitSeg], sep, ' ', ' '),
       )
     } else {
+      if (showDiff) {
+        candidates.push(
+          joinHitSegments([diffSeg, browseFull, exitSeg], sep, ' ', ' '),
+          joinHitSegments([diffSeg, browseTiny, exitSeg], sep, ' ', ' '),
+          joinHitSegments([diffSeg, exitSeg], sep, ' ', ' '),
+        )
+      }
       candidates.push(
         joinHitSegments([browseFull, exitSeg], sep, ' ', ' '),
         joinHitSegments([browseTiny, exitSeg], sep, ' ', ' '),

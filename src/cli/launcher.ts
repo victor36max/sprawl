@@ -1,6 +1,7 @@
 import { existsSync } from 'node:fs'
 import { basename, resolve } from 'node:path'
 import { ProcessTerminal } from '@earendil-works/pi-tui'
+import { createRunDiffPeekHandler } from '@/cli/diff-peek'
 import {
   executeFollowUpCommand,
   executeResumeCommand,
@@ -151,6 +152,11 @@ export async function openInspectRunTui(
           ? { initialDetectedAppearance: options.initialDetectedAppearance }
           : {}),
         actions: {
+          onInspectDiff: createRunDiffPeekHandler({
+            store,
+            getRunId: () => run.id,
+            runDir,
+          }),
           onPauseOrQuit: () => {
             resolveDone()
           },

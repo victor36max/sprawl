@@ -7,9 +7,20 @@ import {
   type KeyId,
   matchesKey,
   type MouseRegion,
+  type OverlayHandle,
+  type Terminal,
+  TuiAltScreen,
   VStack,
 } from '@earendil-works/pi-tui'
+import {
+  buildFallbackDiffPeekData,
+  type DiffPeekData,
+  DiffPeekOverlayComponent,
+  type DiffPeekRequest,
+} from './diff-overlay'
 import type { ComposerDockComponent } from './composer-dock'
+import { SettingsOverlayComponent } from './settings-overlay'
+import type { ExposureTheme, ExposureThemeMode } from './theme'
 import type { InspectorPane } from './inspector'
 import type { LineageTreePane } from './lineage-tree'
 import { DismissableVStack } from './mouse-hit'
@@ -24,12 +35,19 @@ import type {
   VerticalDividerComponent,
 } from './top-strip'
 import {
+  buildTreeRows,
+  type ExposureActions,
   type ExposureState,
+  type FocusMode,
   hasResultTab,
+  type InspectorTab,
+  isTerminalRunStatus,
   MEDIUM_BREAKPOINT,
   type NarrowPane,
   WIDE_BREAKPOINT,
 } from './types'
+
+import { VirtualTerminal } from './virtual-terminal'
 
 export const BASE_NARROW_PANE_ORDER: readonly NarrowPane[] = [
   'tree',
@@ -259,6 +277,7 @@ export interface NavKeyRouteHandlers {
   readonly onSelectPane: (pane: NarrowPane) => void
   readonly onPrune: () => void
   readonly onExpand: () => void
+  readonly onInspectDiff: () => void
   readonly onConfig: () => void
   readonly onToggleStreamVerbose: () => void
   readonly onReturnToLauncher: () => void
@@ -331,6 +350,9 @@ export function routeExposureNavKey(data: string, handlers: NavKeyRouteHandlers)
     case 'x':
       handlers.onExpand()
       return
+    case 'd':
+      handlers.onInspectDiff()
+      return
     case 'c':
       handlers.onConfig()
       return
@@ -345,5 +367,281 @@ export function routeExposureNavKey(data: string, handlers: NavKeyRouteHandlers)
     case 'q':
       handlers.onQuit()
       return
+  }
+}
+
+export function resolveDiffPeekRequest(params: {
+  readonly state: ExposureState
+  readonly selectedAgentId: string | undefined
+  readonly isResultActive: boolean
+  readonly selectionMovedOnResult: boolean
+  readonly preferDeliverable?: boolean
+  readonly explicitAgentId?: string
+}): DiffPeekRequest | undefined {
+  const {
+    state,
+    selectedAgentId,
+    isResultActive,
+    selectionMovedOnResult,
+    preferDeliverable = false,
+    explicitAgentId,
+  } = params
+  const winnerAgentId = state.completion?.winnerAgentId
+
+  if (explicitAgentId !== undefined) {
+    return {
+      agentId: explicitAgentId,
+      ...(winnerAgentId !== undefined && explicitAgentId === winnerAgentId && isResultActive
+        ? { isDeliverable: true }
+        : {}),
+    }
+  }
+
+  if (preferDeliverable || (isResultActive && !selectionMovedOnResult)) {
+    if (winnerAgentId !== undefined) {
+      return { agentId: winnerAgentId, isDeliverable: true }
+    }
+  }
+
+  if (selectedAgentId !== undefined) {
+    return {
+      agentId: selectedAgentId,
+      ...(winnerAgentId !== undefined && selectedAgentId === winnerAgentId && isResultActive
+        ? { isDeliverable: true }
+        : {}),
+    }
+  }
+
+  if (winnerAgentId !== undefined) {
+    return { agentId: winnerAgentId, isDeliverable: true }
+  }
+
+  const fallbackAgent = state.agents[0]
+  return fallbackAgent !== undefined ? { agentId: fallbackAgent.id } : undefined
+}
+
+export function createExposureSettingsOverlay(params: {
+  readonly state: ExposureState
+  readonly theme: ExposureTheme
+  readonly initialTheme: ExposureThemeMode
+  readonly actions: ExposureActions
+  readonly onThemeChange: (mode: ExposureThemeMode) => void
+  readonly onGuardrailsChanged: () => void
+  readonly onResetTextSelection: () => void
+  readonly onClose: () => void
+  readonly getMaxHeight: () => number
+}): SettingsOverlayComponent {
+  const { actions } = params
+  return new SettingsOverlayComponent(
+    params.state,
+    params.theme,
+    {
+      initialTheme: params.initialTheme,
+      onThemeChange: params.onThemeChange,
+      ...(actions.onPersistTheme !== undefined
+        ? { onPersistTheme: (mode) => actions.onPersistTheme?.(mode) }
+        : {}),
+      ...(actions.onUpdateGuardrails !== undefined
+        ? {
+            onUpdateGuardrails: (patch) => {
+              const res = actions.onUpdateGuardrails?.(patch)
+              if (res && typeof res.catch === 'function') {
+                void res.catch(() => {})
+              }
+              params.onGuardrailsChanged()
+            },
+          }
+        : {}),
+      ...(actions.onSaveDefaults !== undefined
+        ? {
+            onSaveDefaults: (scope, guardrails) => actions.onSaveDefaults?.(scope, guardrails),
+          }
+        : {}),
+      onResetTextSelection: params.onResetTextSelection,
+      onClose: params.onClose,
+    },
+    params.getMaxHeight,
+  )
+}
+
+export function launchDiffPeekOverlay(params: {
+  readonly tui: TuiAltScreen
+  readonly state: ExposureState
+  readonly theme: ExposureTheme
+  readonly actions: ExposureActions
+  readonly request: DiffPeekRequest
+  readonly isStarted: () => boolean
+  readonly getMaxHeight: () => number
+  readonly isCurrentRequest: (component: DiffPeekOverlayComponent) => boolean
+  readonly onClose: () => void
+}): {
+  readonly component: DiffPeekOverlayComponent
+  readonly handle: OverlayHandle
+} {
+  const { state, request, actions } = params
+  const agent = state.agents.find((item) => item.id === request.agentId)
+  const targetLabel = agent
+    ? `${agent.id} (${agent.profileName ?? agent.harness})`
+    : request.agentId
+
+  let initial: DiffPeekData | { readonly targetLabel: string; readonly isDeliverable?: boolean } = {
+    targetLabel,
+    ...(request.isDeliverable === true ? { isDeliverable: true } : {}),
+  }
+  let pending: Promise<DiffPeekData> | undefined
+
+  if (actions.onInspectDiff === undefined) {
+    initial = buildFallbackDiffPeekData(state, request)
+  } else {
+    try {
+      const result = actions.onInspectDiff(request)
+      if (result !== null && typeof result === 'object' && 'then' in result) {
+        pending = result
+      } else {
+        initial = result
+      }
+    } catch (error) {
+      initial = {
+        agentId: request.agentId,
+        agentLabel: targetLabel,
+        ...(request.isDeliverable === true ? { isDeliverable: true } : {}),
+        workspaceMode: state.mode === 'repo' ? 'worktree' : 'sandbox',
+        kind: 'unavailable',
+        files: [],
+        notice: error instanceof Error ? error.message : String(error),
+      }
+    }
+  }
+
+  const component = new DiffPeekOverlayComponent(
+    initial,
+    params.theme,
+    {
+      onResetTextSelection: () => params.tui.resetTextSelection(),
+      onClose: params.onClose,
+    },
+    params.getMaxHeight,
+  )
+
+  const handle = params.tui.showOverlay(component, {
+    width: '86%',
+    minWidth: 50,
+    maxHeight: '86%',
+    anchor: 'center',
+  })
+
+  if (pending !== undefined) {
+    void pending.then(
+      (data) => {
+        if (!params.isCurrentRequest(component)) {
+          return
+        }
+        component.setData(data)
+        if (params.isStarted()) {
+          params.tui.requestRender()
+        }
+      },
+      (error: unknown) => {
+        if (!params.isCurrentRequest(component)) {
+          return
+        }
+        component.setError(error instanceof Error ? error.message : String(error))
+        if (params.isStarted()) {
+          params.tui.requestRender()
+        }
+      },
+    )
+  }
+
+  return { component, handle }
+}
+
+export function renderLayoutFrameSnapshot(
+  layoutRoot: VStack,
+  width: number,
+  height: number,
+): readonly string[] {
+  const tempTerminal = new VirtualTerminal({ columns: width, rows: height })
+  const tempTui = new TuiAltScreen(tempTerminal, false, undefined, { mouse: false })
+  tempTui.setLayoutRoot(layoutRoot)
+  tempTui.start()
+  tempTui.renderNow()
+  const lines = tempTui.getScreenLines()
+  tempTui.stop({ preserveScreen: true })
+  return lines
+}
+
+export function createExposureAltScreen(
+  terminal: Terminal,
+  theme: ExposureTheme,
+  logDirectory?: string,
+): TuiAltScreen {
+  return new TuiAltScreen(terminal, false, logDirectory, {
+    mouse: true,
+    scrollToEndIndicator: () =>
+      theme.isNoColor
+        ? '[↓ Jump to live end]'
+        : theme.style(' ↓ Jump to live end ', 'Z0', 'FILTRATION', { bold: true }),
+    searchMatchStyle: (text: string) => theme.style(text, 'Z10', 'Z5'),
+    searchCurrentMatchStyle: (text: string) =>
+      theme.style(text, 'Z0', 'FILTRATION', { bold: true }),
+    searchNavigationButtonStyle: (text: string, hovered: boolean) =>
+      hovered
+        ? theme.style(text, 'Z0', 'FILTRATION', { bold: true })
+        : theme.style(text, 'Z10', 'Z4'),
+  })
+}
+
+export function invokeAsyncAction(result: void | Promise<void> | undefined): void {
+  if (result && typeof result.catch === 'function') {
+    void result.catch(() => {
+      // Action errors are handled by the caller/orchestrator.
+    })
+  }
+}
+
+export function resolveInitialAgentSelection(state: ExposureState): string | undefined {
+  const leading = state.agents.find((agent) => agent.isLeading)
+  if (leading) {
+    return leading.id
+  }
+  return buildTreeRows(state.agents)[0]?.agent.id
+}
+
+export function computeInitialExposureNavigation(params: {
+  readonly state: ExposureState
+  readonly initialTab?: InspectorTab
+  readonly initialNarrowPane?: NarrowPane
+}): {
+  readonly resultAvailable: boolean
+  readonly activeTab: InspectorTab
+  readonly narrowPane: NarrowPane
+  readonly focusMode: FocusMode
+  readonly selectedAgentId: string | undefined
+  readonly seenCounts: { channel: number; findings: number; deadEnds: number; stream: number }
+} {
+  const { state } = params
+  const resultAvailable = hasResultTab(state)
+  const isReadOnly = state.readOnly === true
+  const landOnResult = resultAvailable && (isReadOnly || isTerminalRunStatus(state.status))
+  const activeTab = params.initialTab ?? (landOnResult ? 'result' : 'channel')
+  const narrowPane =
+    params.initialNarrowPane ?? (landOnResult ? 'result' : isReadOnly ? 'tree' : 'channel')
+  const focusMode: FocusMode = isReadOnly ? 'nav' : 'composer'
+  const selectedAgentId = resolveInitialAgentSelection(state)
+  const seedAllSeen = isReadOnly || isTerminalRunStatus(state.status)
+
+  return {
+    resultAvailable,
+    activeTab,
+    narrowPane,
+    focusMode,
+    selectedAgentId,
+    seenCounts: {
+      channel: seedAllSeen || activeTab === 'channel' ? state.channelMessages.length : 0,
+      findings: seedAllSeen || activeTab === 'findings' ? state.findings.length : 0,
+      deadEnds: seedAllSeen || activeTab === 'dead-ends' ? state.deadEnds.length : 0,
+      stream: seedAllSeen || activeTab === 'stream' ? state.streamEntries.length : 0,
+    },
   }
 }

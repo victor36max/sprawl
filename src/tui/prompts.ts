@@ -27,6 +27,7 @@ import {
   canFollowUpRun,
   canPruneAgent,
   canReturnToLauncher,
+  canShowBranchDiffChip,
   canSteerRun,
   type ExposureState,
   type FocusMode,
@@ -627,6 +628,7 @@ export type BottomRailAction =
   | 'toggle-focus'
   | 'focus-composer'
   | 'steer'
+  | 'diff'
   | 'prune'
   | 'expand'
   | 'config'
@@ -742,43 +744,64 @@ export class BottomActionRailComponent implements Component {
       return this.cachedLines
     }
 
+    const showDiff = canShowBranchDiffChip(state, selectedAgent)
+    const diffKeySeg = neutralSeg('d', 'Diff', 'diff')
+
     if (state.readOnly === true) {
-      const leftSegs =
-        breakpoint === 'narrow'
-          ? joinHitSegments<BottomRailAction>(
-              [
-                neutralSeg(narrowPaneRange, 'Pane', 'cycle-tab'),
-                neutralSeg('j/k', 'Sel'),
-                { text: theme.style('READ-ONLY', 'Z7') },
-              ],
-              sep,
-              ' ',
-            )
-          : joinHitSegments<BottomRailAction>(
-              [
-                neutralSeg('j/k', 'Select'),
-                neutralSeg(tabRange, 'Tab', 'cycle-tab'),
-                neutralSeg('^⇧F', 'Search'),
-                {
-                  text: theme.style(
-                    breakpoint === 'medium' ? 'READ-ONLY' : 'READ-ONLY INSPECT',
-                    'Z7',
-                  ),
-                },
-              ],
-              sep,
-              ' ',
-            )
       const rightSegs: readonly HitSegment<BottomRailAction>[] = [
         neutralSeg('q/Esc', breakpoint === 'wide' ? 'Back to Launcher' : 'Back', 'quit'),
         { text: ' ' },
       ]
+      let leftSegs: HitSegment<BottomRailAction>[]
+      if (breakpoint === 'narrow') {
+        const withDiff = joinHitSegments<BottomRailAction>(
+          [
+            neutralSeg(narrowPaneRange, 'Pane', 'cycle-tab'),
+            neutralSeg('j/k', 'Sel'),
+            ...(showDiff ? [diffKeySeg] : []),
+            { text: theme.style('READ-ONLY', 'Z7') },
+          ],
+          sep,
+          ' ',
+        )
+        const compactWithDiff = joinHitSegments<BottomRailAction>(
+          [
+            neutralSeg(narrowPaneRange, 'Pane', 'cycle-tab'),
+            neutralSeg('j/k', 'Sel'),
+            ...(showDiff ? [diffKeySeg] : []),
+          ],
+          sep,
+          ' ',
+        )
+        leftSegs =
+          segmentsWidth(withDiff) + 1 + segmentsWidth(rightSegs) <= safeWidth
+            ? withDiff
+            : compactWithDiff
+      } else {
+        leftSegs = joinHitSegments<BottomRailAction>(
+          [
+            neutralSeg('j/k', 'Select'),
+            neutralSeg(tabRange, 'Tab', 'cycle-tab'),
+            ...(showDiff ? [diffKeySeg] : []),
+            neutralSeg('^⇧F', 'Search'),
+            {
+              text: theme.style(breakpoint === 'medium' ? 'READ-ONLY' : 'READ-ONLY INSPECT', 'Z7'),
+            },
+          ],
+          sep,
+          ' ',
+        )
+      }
       return commit(leftSegs, rightSegs)
     }
 
     if (this.focusMode === 'composer') {
       const showLauncher = canReturnToLauncher(state)
       const tabHintKey = breakpoint === 'narrow' ? `Alt+${narrowPaneRange}` : `Alt+${tabRange}`
+      const diffClickSeg: HitSegment<BottomRailAction> = {
+        text: theme.style('Diff', 'Z9'),
+        hitId: 'diff',
+      }
       const configSeg: HitSegment<BottomRailAction> = {
         text: theme.style('Config', 'Z9'),
         hitId: 'config',
@@ -794,7 +817,17 @@ export class BottomActionRailComponent implements Component {
 
       let leftSegs: HitSegment<BottomRailAction>[]
       if (breakpoint === 'narrow') {
-        leftSegs = joinHitSegments<BottomRailAction>(
+        const fullNarrow = joinHitSegments<BottomRailAction>(
+          [
+            neutralSeg(tabHintKey, 'Tab', 'cycle-tab'),
+            neutralSeg('Tab', 'Nav', 'toggle-focus'),
+            ...(showDiff ? [diffClickSeg] : []),
+            ...(showLauncher ? [launcherSeg] : []),
+          ],
+          ' ',
+          ' ',
+        )
+        const baseNarrow = joinHitSegments<BottomRailAction>(
           [
             neutralSeg(tabHintKey, 'Tab', 'cycle-tab'),
             neutralSeg('Tab', 'Nav', 'toggle-focus'),
@@ -803,11 +836,16 @@ export class BottomActionRailComponent implements Component {
           ' ',
           ' ',
         )
+        leftSegs =
+          segmentsWidth(fullNarrow) + 1 + segmentsWidth(quitRight) <= safeWidth
+            ? fullNarrow
+            : baseNarrow
       } else if (breakpoint === 'medium') {
         leftSegs = joinHitSegments<BottomRailAction>(
           [
             neutralSeg(tabHintKey, 'Tab', 'cycle-tab'),
             neutralSeg('Tab', 'Nav', 'toggle-focus'),
+            ...(showDiff ? [diffClickSeg] : []),
             configSeg,
             ...(showLauncher ? [launcherSeg] : []),
           ],
@@ -820,6 +858,7 @@ export class BottomActionRailComponent implements Component {
             neutralSeg(tabHintKey, 'Tab', 'cycle-tab'),
             neutralSeg('Tab', 'Nav mode', 'toggle-focus'),
             neutralSeg('^⇧F', 'Search'),
+            ...(showDiff ? [diffClickSeg] : []),
             configSeg,
             ...(showLauncher ? [launcherSeg] : []),
           ],
@@ -864,21 +903,38 @@ export class BottomActionRailComponent implements Component {
           text: theme.style(narrowPaneRange, 'Z10', undefined, { bold: true }),
           hitId: 'cycle-tab',
         }
+        const candidates: HitSegment<BottomRailAction>[][] = []
         if (showLauncher) {
-          const fullNarrow = joinHitSegments([navSeg, followUpSeg, launcherSeg], ' ', ' ')
-          leftSegs =
-            segmentsWidth(fullNarrow) + 1 + segmentsWidth(shortQuitRight) <= safeWidth
-              ? fullNarrow
-              : joinHitSegments([navSeg, followUpShortSeg, launcherSeg], ' ', ' ')
+          if (showDiff) {
+            candidates.push(
+              joinHitSegments([navSeg, followUpShortSeg, diffKeySeg, launcherSeg], ' ', ' '),
+            )
+          }
+          candidates.push(
+            joinHitSegments([navSeg, followUpSeg, launcherSeg], ' ', ' '),
+            joinHitSegments([navSeg, followUpShortSeg, launcherSeg], ' ', ' '),
+          )
         } else {
-          leftSegs = joinHitSegments([navSeg, followUpSeg], ' ', ' ')
+          if (showDiff) {
+            candidates.push(joinHitSegments([navSeg, followUpSeg, diffKeySeg], ' ', ' '))
+            candidates.push(joinHitSegments([navSeg, followUpShortSeg, diffKeySeg], ' ', ' '))
+          }
+          candidates.push(joinHitSegments([navSeg, followUpSeg], ' ', ' '))
         }
+        leftSegs =
+          candidates.find(
+            (candidate) =>
+              segmentsWidth(candidate) + 1 + segmentsWidth(shortQuitRight) <= safeWidth,
+          ) ??
+          candidates[candidates.length - 1] ??
+          []
         rightSegs = shortQuitRight
       } else if (breakpoint === 'medium') {
         const items: HitSegment<BottomRailAction>[] = [
           neutralSeg('j/k', 'Sel'),
           neutralSeg(tabRange, 'Tab', 'cycle-tab'),
           followUpSeg,
+          ...(showDiff ? [diffKeySeg] : []),
           ...(showLauncher ? [launcherSeg] : []),
           configSeg,
         ]
@@ -890,6 +946,7 @@ export class BottomActionRailComponent implements Component {
           neutralSeg(tabRange, 'Tab', 'cycle-tab'),
           neutralSeg('^⇧F', 'Search'),
           followUpSeg,
+          ...(showDiff ? [diffKeySeg] : []),
           ...(showLauncher ? [launcherSeg] : []),
           configSeg,
         ]
@@ -934,6 +991,7 @@ export class BottomActionRailComponent implements Component {
       this.focusMode === 'nav'
         ? verbSeg('i', 'Type', true, 'focus-composer')
         : verbSeg('s', 'Steer', steerEnabled, 'steer'),
+      ...(showDiff ? [diffKeySeg] : []),
       verbSeg('p', 'Prune', pruneEnabled, 'prune'),
       verbSeg('x', 'Expand', expandEnabled, 'expand'),
       verbSeg('c', 'Config', configEnabled, 'config'),
