@@ -1,4 +1,9 @@
 import {
+  executeListElites,
+  executeRecordElite,
+  validateSeedEliteIdsForSpawn,
+} from '@/mcp/archive-tools'
+import {
   inspectBranchWorkspaceForFold,
   normalizeDeclaredArtifacts,
   persistBranchFoldAndMarkChatter,
@@ -42,6 +47,8 @@ import {
   type HarnessPoolProfile,
   type InspectBranchToolInput,
   type InspectBranchToolResult,
+  type ListElitesToolInput,
+  type ListElitesToolResult,
   type ListMemoryToolInput,
   type ListMemoryToolResult,
   type MessageWithChannel,
@@ -53,6 +60,8 @@ import {
   type PruneBranchToolResult,
   type ReadMessagesToolInput,
   type ReadMessagesToolResult,
+  type RecordEliteToolInput,
+  type RecordEliteToolResult,
   type RememberFactToolInput,
   type RememberFactToolResult,
   type SpawnChildrenToolInput,
@@ -413,7 +422,7 @@ export class SprawlToolService {
       const initialExistingChildren = this.store.getAgentChildren(parentSnapshot.id)
       const initialPriorDeadEnds = this.collectPriorDeadEndsForRun(run.id)
 
-      // Pre-validate diversity (including cross-tree #dead-ends) and profile assignments before allocating workspaces
+      // Pre-validate diversity (including cross-tree #dead-ends), seed elites, and profile assignments before allocating workspaces
       assertSpawnDiversity({
         run,
         parent: parentSnapshot,
@@ -423,6 +432,7 @@ export class SprawlToolService {
         children: input.children,
         ...(this.diversityThresholds ? { thresholds: this.diversityThresholds } : {}),
       })
+      const validatedSeedEliteIds = validateSeedEliteIdsForSpawn(this.store, run.id, input.children)
 
       const assignedProfiles = assignProfilesWithDetails(
         input.children,
@@ -448,6 +458,7 @@ export class SprawlToolService {
         readonly profile: HarnessPoolProfile
         readonly crossVendor: boolean
         readonly challengeAgentId?: string
+        readonly seedEliteIds: readonly string[]
         readonly workspacePath: string
       }> = []
       const createdWorkspaces: Array<{ readonly childId: string; readonly workspacePath: string }> =
@@ -455,6 +466,7 @@ export class SprawlToolService {
 
       let committed: SpawnChildrenToolResult
       let crossVendorByAgentId: Record<string, boolean> = {}
+      let seedEliteIdsByAgentId: Record<string, readonly string[]> = {}
       try {
         for (let i = 0; i < input.children.length; i += 1) {
           const spec = input.children[i]
@@ -463,6 +475,7 @@ export class SprawlToolService {
             continue
           }
           const { profile, crossVendor, challengeAgentId } = assignment
+          const seedEliteIds = validatedSeedEliteIds[i] ?? []
           const childId = this.childIdFactory(parentSnapshot, initialExistingChildren.length + i)
           let workspacePath: string
           if (this.callbacks.createChildWorkspace) {
@@ -485,6 +498,7 @@ export class SprawlToolService {
             profile,
             crossVendor,
             ...(challengeAgentId !== undefined ? { challengeAgentId } : {}),
+            seedEliteIds,
             workspacePath,
           })
         }
@@ -540,6 +554,7 @@ export class SprawlToolService {
 
           const createdChildren: AgentRecord[] = []
           const crossVendorMap: Record<string, boolean> = {}
+          const seedMap: Record<string, readonly string[]> = {}
           for (const planned of plannedChildren) {
             const created = this.store.createAgent({
               id: planned.id,
@@ -560,6 +575,9 @@ export class SprawlToolService {
             })
             createdChildren.push(created)
             crossVendorMap[created.id] = planned.crossVendor
+            if (planned.seedEliteIds.length > 0) {
+              seedMap[created.id] = [...planned.seedEliteIds]
+            }
             this.store.appendEvent({
               runId: run.id,
               agentId: created.id,
@@ -580,6 +598,9 @@ export class SprawlToolService {
                 ...(planned.challengeAgentId !== undefined
                   ? { challengeAgentId: planned.challengeAgentId }
                   : {}),
+                ...(planned.seedEliteIds.length > 0
+                  ? { seedEliteIds: [...planned.seedEliteIds] }
+                  : {}),
                 crossVendor: planned.crossVendor,
                 hypothesis: created.hypothesis,
                 angle: created.angle,
@@ -587,6 +608,7 @@ export class SprawlToolService {
             })
           }
           crossVendorByAgentId = crossVendorMap
+          seedEliteIdsByAgentId = seedMap
 
           // Keep an actively running parent in `running` status until its current CLI turn
           // actually settles (`turn_complete` / clean exit in AgentRunner) so mid-turn
@@ -635,6 +657,7 @@ export class SprawlToolService {
               depth: freshParent.depth + 1,
               childIds: createdChildren.map((child) => child.id),
               crossVendorByAgentId: crossVendorMap,
+              ...(Object.keys(seedMap).length > 0 ? { seedEliteIdsByAgentId: seedMap } : {}),
               remainingAgentBudget,
               ...(recordedDeadEndOverrides.length > 0
                 ? { deadEndOverrides: recordedDeadEndOverrides }
@@ -681,6 +704,7 @@ export class SprawlToolService {
         scopedChannel: committed.scopedChannel,
         children: committed.children,
         crossVendorByAgentId,
+        ...(Object.keys(seedEliteIdsByAgentId).length > 0 ? { seedEliteIdsByAgentId } : {}),
         ...(committed.deadEndOverrides !== undefined
           ? { deadEndOverrides: committed.deadEndOverrides }
           : {}),
@@ -1133,6 +1157,29 @@ export class SprawlToolService {
     rawInput: ListMemoryToolInput = {},
   ): ListMemoryToolResult {
     return executeListMemory({
+      store: this.store,
+      context,
+      rawInput,
+    })
+  }
+
+  async recordElite(
+    context: ToolExecutionContext,
+    rawInput: RecordEliteToolInput,
+  ): Promise<RecordEliteToolResult> {
+    return executeRecordElite({
+      store: this.store,
+      callbacks: this.callbacks,
+      context,
+      rawInput,
+    })
+  }
+
+  listElites(
+    context: ToolExecutionContext,
+    rawInput: ListElitesToolInput = {},
+  ): ListElitesToolResult {
+    return executeListElites({
       store: this.store,
       context,
       rawInput,

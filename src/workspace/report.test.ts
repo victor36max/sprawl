@@ -260,5 +260,72 @@ describe('SPRAWL_REPORT.md renderer', () => {
 
     expect(noWinnerReport).toContain('_No winning solution was selected before the run ended._')
     expect(noWinnerReport).toContain('| Duration | 0ms |')
+    expect(noWinnerReport).not.toContain('## Elite Archive')
+  })
+
+  it('includes an Elite Archive table in SPRAWL_REPORT.md when elites exist and omits it when empty', () => {
+    const baseInput: SprawlReportInput = {
+      runId: 'run-elites-report',
+      prompt: 'Optimize ring buffer throughput',
+      mode: 'repo',
+      workspaceMode: 'worktree',
+      rootPath: '/workspace/app',
+      status: 'completed',
+      baseCommit: '0123456789abcdef',
+      startedAt: '2027-01-01T10:00:00.000Z',
+      completedAt: '2027-01-01T10:05:00.000Z',
+      totalAgents: 3,
+      maxDepthReached: 1,
+      totalTokensIn: 10_000,
+      totalTokensOut: 4_000,
+      totalCostUsd: 0.45,
+      winner: null,
+      findings: [],
+      deadEnds: [],
+      agents: [],
+    }
+
+    expect(renderSprawlReport({ ...baseInput, elites: [] })).not.toContain('## Elite Archive')
+
+    const withElites = renderSprawlReport({
+      ...baseInput,
+      elites: [
+        {
+          id: 'elite-aaaaaaaa',
+          niche: 'lock-free-ring',
+          agentId: 'a1',
+          harness: 'claude',
+          profileName: 'claude-opus',
+          summary: 'Cache-padded ring | zero locks',
+          evidence: '420k ops/s; 18/18 tests pass',
+          score: 420_000,
+          snapshotRef: 'refs/sprawl/run-elites-report/a1',
+          parentEliteIds: [],
+        },
+        {
+          id: 'elite-bbbbbbbb',
+          niche: 'hybrid-simd-ring',
+          agentId: 'a3',
+          harness: 'agy',
+          profileName: 'agy-pro',
+          summary: 'Crossover ring + SIMD drain',
+          evidence: '640k ops/s; stress pass',
+          score: null,
+          snapshotRef: 'refs/sprawl/run-elites-report/a3',
+          parentEliteIds: ['elite-aaaaaaaa', 'elite-cccccccc'],
+        },
+      ],
+    })
+
+    expect(withElites).toContain('## Elite Archive')
+    expect(withElites).toContain(
+      '| Niche | Elite ID | Branch | Profile | Score | Lineage | Snapshot | Summary | Evidence |',
+    )
+    expect(withElites).toContain(
+      '| `lock-free-ring` | `elite-aaaaaaaa` | `a1` | claude-opus (claude) | `420000` | — | `refs/sprawl/run-elites-report/a1` | Cache-padded ring \\| zero locks | 420k ops/s; 18/18 tests pass |',
+    )
+    expect(withElites).toContain(
+      '| `hybrid-simd-ring` | `elite-bbbbbbbb` | `a3` | agy-pro (agy) | — | `elite-aaaaaaaa` + `elite-cccccccc` | `refs/sprawl/run-elites-report/a3` | Crossover ring + SIMD drain | 640k ops/s; stress pass |',
+    )
   })
 })

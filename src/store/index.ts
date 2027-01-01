@@ -18,6 +18,17 @@ import {
   updateAgentSession,
 } from '@/store/agent-repo'
 import {
+  getElite,
+  getEliteByNiche,
+  getElitesByIds,
+  getSeededEliteAgentIdsForAgent,
+  getSeededEliteIdsForAgent,
+  hasEliteInRunHistory,
+  listElitesByRun,
+  resolveSeededElitesForAgent,
+  upsertElite,
+} from '@/store/archive-repo'
+import {
   advanceMessageReadWatermark,
   countUnreadMentionsForAgents,
   countUnreadMessages,
@@ -81,9 +92,11 @@ import type {
   CreateProposalInput,
   CreateRunInput,
   CreateRunResult,
+  EliteRecord,
   EventRecord,
   HumanDecision,
   ListAgentsFilter,
+  ListElitesFilter,
   ListEventsOptions,
   ListProposalsFilter,
   MessageReadRecord,
@@ -101,6 +114,8 @@ import type {
   SchemaMigrationRecord,
   TransitionAgentStatusOptions,
   UpdateRunConfigInput,
+  UpsertEliteInput,
+  UpsertEliteResult,
   VerifyDirection,
 } from '@/store/types'
 
@@ -382,9 +397,46 @@ export class SprawlStore implements Disposable {
   listEvents(runId: string, options?: ListEventsOptions): EventRecord[] {
     return listEvents(this.db, runId, options)
   }
+
+  upsertElite(input: UpsertEliteInput): UpsertEliteResult {
+    return upsertElite(this.db, input, this.clock)
+  }
+
+  getElite(eliteId: string): EliteRecord | null {
+    return getElite(this.db, eliteId)
+  }
+
+  getEliteByNiche(runId: string, niche: string): EliteRecord | null {
+    return getEliteByNiche(this.db, runId, niche)
+  }
+
+  getElitesByIds(runId: string, eliteIds: readonly string[]): EliteRecord[] {
+    return getElitesByIds(this.db, runId, eliteIds)
+  }
+
+  listElites(runId: string, filter?: ListElitesFilter): EliteRecord[] {
+    return listElitesByRun(this.db, runId, filter)
+  }
+
+  hasEliteInRunHistory(runId: string, eliteId: string): boolean {
+    return hasEliteInRunHistory(this.db, runId, eliteId)
+  }
+
+  getSeededEliteIdsForAgent(runId: string, agentId: string): string[] {
+    return getSeededEliteIdsForAgent(this.db, runId, agentId)
+  }
+
+  resolveSeededElitesForAgent(runId: string, agentId: string): EliteRecord[] {
+    return resolveSeededElitesForAgent(this.db, runId, agentId)
+  }
+
+  getSeededEliteAgentIdsForAgent(runId: string, agentId: string): string[] {
+    return getSeededEliteAgentIdsForAgent(this.db, runId, agentId)
+  }
 }
 
 export * from '@/store/agent-repo'
+export * from '@/store/archive-repo'
 export * from '@/store/channel-message-repo'
 export * from '@/store/database'
 export * from '@/store/dead-ends'

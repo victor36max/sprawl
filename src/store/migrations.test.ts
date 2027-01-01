@@ -17,16 +17,17 @@ describe('SQLite schema migrations', () => {
       expect(getCurrentSchemaVersion(db)).toBe(0)
 
       const first = runMigrations(db)
-      expect(first.currentVersion).toBe(3)
-      expect(first.applied).toHaveLength(3)
+      expect(first.currentVersion).toBe(4)
+      expect(first.applied).toHaveLength(4)
       expect(first.applied[0]?.name).toBe('initial_schema')
       expect(first.applied[1]?.name).toBe('add_run_workspace_mode')
       expect(first.applied[2]?.name).toBe('add_agent_specialization_and_turn_budget')
+      expect(first.applied[3]?.name).toBe('add_elites_archive')
       expect(first.applied[0]?.appliedAt).toMatch(ISO_UTC_MS_REGEX)
 
       const second = runMigrations(db)
       expect(second.applied).toEqual([])
-      expect(second.currentVersion).toBe(3)
+      expect(second.currentVersion).toBe(4)
 
       const tableRows = db
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name ASC")
@@ -41,6 +42,7 @@ describe('SQLite schema migrations', () => {
           'message_reads',
           'proposals',
           'events',
+          'elites',
           'schema_migrations',
         ]),
       )
@@ -100,10 +102,11 @@ describe('SQLite schema migrations', () => {
       )
 
       const migrated = runMigrations(db)
-      expect(migrated.currentVersion).toBe(3)
+      expect(migrated.currentVersion).toBe(4)
       expect(migrated.applied.map((m) => m.name)).toEqual([
         'add_run_workspace_mode',
         'add_agent_specialization_and_turn_budget',
+        'add_elites_archive',
       ])
 
       const rows = db
@@ -200,11 +203,12 @@ describe('SQLite schema migrations', () => {
         '2026-12-30T10:00:00.000Z',
       )
 
-      // Migrate v2 -> v3
+      // Migrate v2 -> v4
       const migrated = runMigrations(db)
-      expect(migrated.currentVersion).toBe(3)
+      expect(migrated.currentVersion).toBe(4)
       expect(migrated.applied.map((m) => m.name)).toEqual([
         'add_agent_specialization_and_turn_budget',
+        'add_elites_archive',
       ])
 
       const rows = db
@@ -220,6 +224,45 @@ describe('SQLite schema migrations', () => {
         db.prepare("UPDATE agents SET specialization = 'invalid' WHERE id = 'a0'").run(),
       ).toThrow()
       expect(() => db.prepare("UPDATE agents SET turn_budget = 0 WHERE id = 'a0'").run()).toThrow()
+
+      // elites UNIQUE(run_id, niche) constraint is enforced by migration v4
+      const insertElite = db.prepare(
+        `INSERT INTO elites (
+          id, run_id, agent_id, niche, harness, profile_name,
+          summary, evidence, score, snapshot_ref, parent_elite_ids_json,
+          created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?)`,
+      )
+      insertElite.run(
+        'elite-1',
+        'legacy-v2-run',
+        'a0',
+        'minimal-patch',
+        'agy',
+        'agy',
+        'First elite',
+        'Tests pass',
+        10,
+        'refs/sprawl/legacy-v2-run/a0',
+        '2026-12-30T10:00:00.000Z',
+        '2026-12-30T10:00:00.000Z',
+      )
+      expect(() =>
+        insertElite.run(
+          'elite-2',
+          'legacy-v2-run',
+          'a0',
+          'minimal-patch',
+          'agy',
+          'agy',
+          'Duplicate niche',
+          'Tests pass',
+          11,
+          'refs/sprawl/legacy-v2-run/a0',
+          '2026-12-30T10:00:01.000Z',
+          '2026-12-30T10:00:01.000Z',
+        ),
+      ).toThrow()
     } finally {
       db.close()
     }
@@ -230,15 +273,15 @@ describe('SQLite schema migrations', () => {
     try {
       runMigrations(db)
 
-      const v4Success: Migration = {
-        version: 4,
+      const v5Success: Migration = {
+        version: 5,
         name: 'add_test_marker',
         up(conn) {
           conn.exec('CREATE TABLE migration_marker (id INTEGER PRIMARY KEY)')
         },
       }
-      const v5Broken: Migration = {
-        version: 5,
+      const v6Broken: Migration = {
+        version: 6,
         name: 'broken_step',
         up(conn) {
           conn.exec('CREATE TABLE partial_table (id INTEGER PRIMARY KEY)')
@@ -246,11 +289,11 @@ describe('SQLite schema migrations', () => {
         },
       }
 
-      expect(() => runMigrations(db, { migrations: [...MIGRATIONS, v4Success, v5Broken] })).toThrow(
+      expect(() => runMigrations(db, { migrations: [...MIGRATIONS, v5Success, v6Broken] })).toThrow(
         MigrationError,
       )
 
-      expect(getCurrentSchemaVersion(db)).toBe(4)
+      expect(getCurrentSchemaVersion(db)).toBe(5)
 
       const tables = db
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
@@ -288,7 +331,7 @@ describe('SQLite schema migrations', () => {
       ).toThrow(MigrationError)
 
       runMigrations(db, {
-        migrations: [...MIGRATIONS, { version: 4, name: 'extra', up() {} }],
+        migrations: [...MIGRATIONS, { version: 5, name: 'extra', up() {} }],
       })
 
       expect(() => runMigrations(db)).toThrow(MigrationError)
@@ -299,7 +342,8 @@ describe('SQLite schema migrations', () => {
             { version: 1, name: 'renamed_initial', up() {} },
             { version: 2, name: 'add_run_workspace_mode', up() {} },
             { version: 3, name: 'add_agent_specialization_and_turn_budget', up() {} },
-            { version: 4, name: 'extra', up() {} },
+            { version: 4, name: 'add_elites_archive', up() {} },
+            { version: 5, name: 'extra', up() {} },
           ],
         }),
       ).toThrow(MigrationError)

@@ -14,6 +14,7 @@ import {
   VERIFY_MODES,
   type AgentRecord,
   type ChannelRecord,
+  type EliteRecord,
   type EventRecord,
   type MessageReadRecord,
   type MessageRecord,
@@ -235,5 +236,26 @@ export function mapEventRow(row: SqlRow): EventRecord {
     kind: readString(row, 'kind'),
     payload: parseJsonObject(readString(row, 'payload_json'), 'payload_json'),
     createdAt: readString(row, 'created_at'),
+  }
+}
+
+export function mapEliteRow(row: SqlRow): EliteRecord {
+  return {
+    id: readString(row, 'id'),
+    runId: readString(row, 'run_id'),
+    agentId: readString(row, 'agent_id'),
+    niche: readString(row, 'niche'),
+    harness: readString(row, 'harness'),
+    profileName: readString(row, 'profile_name'),
+    summary: readString(row, 'summary'),
+    evidence: readString(row, 'evidence'),
+    score: readNullableNumber(row, 'score'),
+    snapshotRef: readNullableString(row, 'snapshot_ref'),
+    parentEliteIds: parseStringArray(
+      readString(row, 'parent_elite_ids_json'),
+      'parent_elite_ids_json',
+    ),
+    createdAt: readString(row, 'created_at'),
+    updatedAt: readString(row, 'updated_at'),
   }
 }

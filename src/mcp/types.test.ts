@@ -4,6 +4,7 @@ import {
   completeBranchInputSchema,
   forgetFactInputSchema,
   inspectBranchInputSchema,
+  listElitesInputSchema,
   listMemoryInputSchema,
   LOGICAL_CHANNEL_NAMES,
   MCP_TOOL_NAMES,
@@ -13,6 +14,7 @@ import {
   proposeSolutionInputSchema,
   pruneBranchInputSchema,
   readMessagesInputSchema,
+  recordEliteInputSchema,
   rememberFactInputSchema,
   spawnChildrenInputSchema,
 } from '@/mcp/types'
@@ -30,6 +32,8 @@ describe('mcp types and input schemas', () => {
       'cherry_pick_branch',
       'remember_fact',
       'forget_fact',
+      'record_elite',
+      'list_elites',
     ])
     expect(LOGICAL_CHANNEL_NAMES).toEqual(['scoped', 'children', 'findings', 'dead-ends', 'global'])
   })
@@ -56,9 +60,45 @@ describe('mcp types and input schemas', () => {
 
     expect(
       spawnChildrenInputSchema.safeParse({
-        children: [{ hypothesis: 'Use radix sort', angle: 'Cache locality', profile: 'agy-high' }],
+        children: [
+          {
+            hypothesis: 'Use radix sort',
+            angle: 'Cache locality',
+            profile: 'agy-high',
+            seed_elite_ids: ['elite-11111111', 'elite-22222222'],
+          },
+        ],
       }).success,
     ).toBe(true)
+    expect(
+      spawnChildrenInputSchema.safeParse({
+        children: [{ hypothesis: 'Bad seed', angle: 'Angle', seed_elite_ids: ['   '] }],
+      }).success,
+    ).toBe(false)
+
+    expect(
+      recordEliteInputSchema.safeParse({
+        agent_id: 'a1',
+        niche: 'lock-free-ring',
+        summary: 'SPSC ring buffer',
+        evidence: '420k ops/s; all tests pass',
+        score: 420_000,
+        parent_elite_ids: ['elite-aaaaaaaa'],
+      }).success,
+    ).toBe(true)
+    expect(
+      recordEliteInputSchema.safeParse({
+        agent_id: 'a1',
+        niche: '   ',
+        summary: 'Summary',
+        evidence: 'Evidence',
+      }).success,
+    ).toBe(false)
+    expect(listElitesInputSchema.safeParse({}).success).toBe(true)
+    expect(listElitesInputSchema.safeParse({ niche: 'simd-vectorized', limit: 5 }).success).toBe(
+      true,
+    )
+    expect(listElitesInputSchema.safeParse({ limit: 0 }).success).toBe(false)
 
     expect(
       pruneBranchInputSchema.safeParse({ child_agent_id: 'a1-c1', reason: 'OOM on fixture' })

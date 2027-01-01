@@ -248,6 +248,48 @@ export interface EventRecord {
   readonly createdAt: string
 }
 
+export interface EliteRecord {
+  readonly id: string
+  readonly runId: string
+  readonly agentId: string
+  readonly niche: string
+  readonly harness: string
+  readonly profileName: string
+  readonly summary: string
+  readonly evidence: string
+  readonly score: number | null
+  readonly snapshotRef: string | null
+  readonly parentEliteIds: readonly string[]
+  readonly createdAt: string
+  readonly updatedAt: string
+}
+
+export interface UpsertEliteInput {
+  readonly id?: string
+  readonly runId: string
+  readonly agentId: string
+  readonly niche: string
+  readonly harness?: string
+  readonly profileName?: string
+  readonly summary: string
+  readonly evidence: string
+  readonly score?: number | null
+  readonly snapshotRef?: string | null
+  readonly parentEliteIds?: readonly string[]
+}
+
+export interface UpsertEliteResult {
+  readonly elite: EliteRecord
+  readonly replaced: EliteRecord | null
+  readonly updated: boolean
+}
+
+export interface ListElitesFilter {
+  readonly niche?: string
+  readonly agentId?: string
+  readonly limit?: number
+}
+
 export interface DefaultRunChannels {
   readonly findings: ChannelRecord
   readonly deadEnds: ChannelRecord

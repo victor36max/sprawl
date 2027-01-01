@@ -38,6 +38,7 @@ import type {
   PromoteResult,
   ReportAgentNode,
   ReportDeadEnd,
+  ReportElite,
   ReportFinding,
   ReportWinner,
   RepoPromotionStrategy,
@@ -158,6 +159,19 @@ export function buildSprawlReportInput(params: {
         }
       : null
 
+  const reportElites: ReportElite[] = store.listElites(run.id).map((elite) => ({
+    id: elite.id,
+    niche: elite.niche,
+    agentId: elite.agentId,
+    harness: elite.harness,
+    profileName: elite.profileName,
+    summary: elite.summary,
+    evidence: elite.evidence,
+    score: elite.score,
+    snapshotRef: elite.snapshotRef,
+    parentEliteIds: elite.parentEliteIds,
+  }))
+
   return {
     runId: run.id,
     prompt: run.prompt,
@@ -175,6 +189,7 @@ export function buildSprawlReportInput(params: {
     totalTokensOut,
     totalCostUsd,
     winner,
+    ...(reportElites.length > 0 ? { elites: reportElites } : {}),
     findings,
     deadEnds,
     agents: reportAgents,

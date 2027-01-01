@@ -3,6 +3,7 @@ import { dirname } from 'node:path'
 import type {
   ReportAgentNode,
   ReportDeadEnd,
+  ReportElite,
   ReportFinding,
   ReportWinner,
   SprawlReportInput,
@@ -52,6 +53,10 @@ function formatUsd(costUsd: number): string {
 
 function collapseWhitespace(text: string): string {
   return text.replace(/\s+/g, ' ').trim()
+}
+
+function escapeMarkdownTableCell(text: string): string {
+  return collapseWhitespace(text).replace(/\|/g, '\\|')
 }
 
 function formatProfileLabel(profileName: string, harness: string, model?: string | null): string {
@@ -165,6 +170,35 @@ function renderWinnerSection(winner: ReportWinner | null | undefined): string[] 
   return lines
 }
 
+function renderEliteArchiveSection(elites: readonly ReportElite[] | undefined): string[] | null {
+  if (elites === undefined || elites.length === 0) {
+    return null
+  }
+  const lines: string[] = [
+    '## Elite Archive',
+    '',
+    '| Niche | Elite ID | Branch | Profile | Score | Lineage | Snapshot | Summary | Evidence |',
+    '| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |',
+  ]
+  for (const elite of elites) {
+    const profileLabel = escapeMarkdownTableCell(`${elite.profileName} (${elite.harness})`)
+    const scoreCell =
+      elite.score !== undefined && elite.score !== null ? `\`${String(elite.score)}\`` : '—'
+    const lineageCell =
+      elite.parentEliteIds !== undefined && elite.parentEliteIds.length > 0
+        ? elite.parentEliteIds.map((id) => `\`${escapeMarkdownTableCell(id)}\``).join(' + ')
+        : '—'
+    const snapshotCell =
+      elite.snapshotRef !== undefined && elite.snapshotRef !== null && elite.snapshotRef.length > 0
+        ? `\`${escapeMarkdownTableCell(elite.snapshotRef)}\``
+        : '—'
+    lines.push(
+      `| \`${escapeMarkdownTableCell(elite.niche)}\` | \`${escapeMarkdownTableCell(elite.id)}\` | \`${escapeMarkdownTableCell(elite.agentId)}\` | ${profileLabel} | ${scoreCell} | ${lineageCell} | ${snapshotCell} | ${escapeMarkdownTableCell(elite.summary)} | ${escapeMarkdownTableCell(elite.evidence)} |`,
+    )
+  }
+  return lines
+}
+
 function renderMessageList(
   heading: string,
   emptyMessage: string,
@@ -224,6 +258,7 @@ export function renderSprawlReport(input: SprawlReportInput): string {
   )
 
   const winnerLines = renderWinnerSection(input.winner)
+  const eliteArchiveLines = renderEliteArchiveSection(input.elites)
   const findingsLines = renderMessageList(
     '## Key Findings (`#findings`)',
     '_No findings recorded._',
@@ -245,6 +280,7 @@ export function renderSprawlReport(input: SprawlReportInput): string {
   const sections = [
     summaryLines.join('\n'),
     winnerLines.join('\n'),
+    ...(eliteArchiveLines !== null ? [eliteArchiveLines.join('\n')] : []),
     findingsLines.join('\n'),
     deadEndsLines.join('\n'),
     treeLines.join('\n'),

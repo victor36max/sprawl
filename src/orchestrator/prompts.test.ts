@@ -966,4 +966,107 @@ describe('orchestrator/prompts', () => {
     )
     expect(workerWithMemory).toContain('Cache primitive strings inside WeakMap')
   })
+
+  it('teaches Lead optional Elite Archive usage and injects Seeded Elites into child initial prompts only when present', () => {
+    const a0: AgentRecord = {
+      ...SAMPLE_AGENT,
+      id: LEAD_COORDINATOR_AGENT_ID,
+      parentId: null,
+      depth: 0,
+      hypothesis: LEAD_COORDINATOR_HYPOTHESIS,
+      angle: LEAD_COORDINATOR_ANGLE,
+    }
+    const a3: AgentRecord = {
+      ...SAMPLE_AGENT,
+      id: 'a3',
+      parentId: a0.id,
+      depth: 1,
+      specialization: 'synthesizer',
+      hypothesis: 'Cross over lock-free ring and SIMD drain',
+      angle: 'Hybrid synthesis',
+    }
+
+    const a0System = buildWorkerSystemPrompt({
+      run: SAMPLE_RUN,
+      agent: a0,
+      parent: null,
+      sharedDir: '/tmp/repo/.sprawl/runs/run-1/shared',
+    })
+    expect(a0System).toContain('record_elite')
+    expect(a0System).toContain('list_elites')
+    expect(a0System).toContain('seed_elite_ids')
+    expect(a0System).toContain('Strictly optional')
+
+    const childSystem = buildWorkerSystemPrompt({
+      run: SAMPLE_RUN,
+      agent: a3,
+      parent: a0,
+      sharedDir: '/tmp/repo/.sprawl/runs/run-1/shared',
+    })
+    expect(childSystem).toContain('list_elites')
+    expect(childSystem).toContain('seed_elite_ids')
+
+    const withoutSeeds = buildWorkerInitialPrompt({
+      run: SAMPLE_RUN,
+      agent: a3,
+      parent: a0,
+      findings: [],
+      deadEnds: [],
+      resumed: false,
+    })
+    expect(withoutSeeds).not.toContain('## Seeded Elites')
+
+    const withSeeds = buildWorkerInitialPrompt({
+      run: SAMPLE_RUN,
+      agent: a3,
+      parent: a0,
+      findings: [],
+      deadEnds: [],
+      seededElites: [
+        {
+          id: 'elite-11111111',
+          runId: SAMPLE_RUN.id,
+          agentId: 'a1',
+          niche: 'lock-free-ring',
+          harness: 'claude',
+          profileName: 'claude-opus',
+          summary: 'Cache-padded SPSC ring cursor layout',
+          evidence: '420k ops/s; vitest 18/18 pass',
+          score: 420_000,
+          snapshotRef: 'refs/sprawl/run-1/a1',
+          parentEliteIds: [],
+          createdAt: '2027-01-01T10:00:00.000Z',
+          updatedAt: '2027-01-01T10:00:00.000Z',
+        },
+        {
+          id: 'elite-22222222',
+          runId: SAMPLE_RUN.id,
+          agentId: 'a2',
+          niche: 'simd-vectorized',
+          harness: 'codex',
+          profileName: 'codex-high',
+          summary: 'Unrolled SIMD lane batch drain',
+          evidence: '390k ops/s; zero allocs',
+          score: 390_000,
+          snapshotRef: 'refs/sprawl/run-1/a2',
+          parentEliteIds: ['elite-00000000'],
+          createdAt: '2027-01-01T10:01:00.000Z',
+          updatedAt: '2027-01-01T10:01:00.000Z',
+        },
+      ],
+      resumed: false,
+    })
+
+    expect(withSeeds).toContain('## Seeded Elites (Crossover & Mutation Context)')
+    expect(withSeeds).toContain('`elite-11111111`')
+    expect(withSeeds).toContain('niche `lock-free-ring`')
+    expect(withSeeds).toContain('Branch `a1`')
+    expect(withSeeds).toContain('Cache-padded SPSC ring cursor layout')
+    expect(withSeeds).toContain('`elite-22222222`')
+    expect(withSeeds).toContain('niche `simd-vectorized`')
+    expect(withSeeds).toContain('Branch `a2`')
+    expect(withSeeds).toContain('lineage: `elite-00000000`')
+    expect(withSeeds).toContain('inspect_branch')
+    expect(withSeeds).toContain('cherry_pick_branch')
+  })
 })
