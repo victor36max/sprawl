@@ -337,6 +337,9 @@ export function detectHarnessAuthHint(
       }
     }
 
+    case 'acp':
+      return { status: 'not_applicable', detail: 'custom ACP profile' }
+
     case 'shell':
     default:
       return { status: 'not_applicable', detail: 'custom shell profile' }
@@ -550,7 +553,8 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
       command,
       model: override?.model ?? null,
       thinking: override !== undefined ? (getProfileThinkingLevel(override) ?? null) : null,
-      useRegistryDriver: override?.command === undefined && harness !== 'shell',
+      useRegistryDriver:
+        override?.command === undefined && harness !== 'shell' && harness !== 'acp',
     })
   }
 
@@ -566,7 +570,8 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
       command,
       model: profile.model ?? null,
       thinking: getProfileThinkingLevel(profile) ?? null,
-      useRegistryDriver: profile.command === undefined && profile.harness !== 'shell',
+      useRegistryDriver:
+        profile.command === undefined && profile.harness !== 'shell' && profile.harness !== 'acp',
     })
   }
 
@@ -585,8 +590,8 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
       return promise
     }
 
-    if (target.harness === 'shell') {
-      const cacheKey = `shell:${target.command}`
+    if (target.harness === 'shell' || target.harness === 'acp') {
+      const cacheKey = `${target.harness}:${target.command}`
       const existing = customProbeCache.get(cacheKey)
       if (existing !== undefined) {
         return existing

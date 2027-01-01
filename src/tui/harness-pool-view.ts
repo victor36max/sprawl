@@ -13,6 +13,7 @@ import {
   getProfileThinkingLevel,
   getThinkingLevelsForHarness,
   HARNESS_KINDS,
+  requiresProfileCommand,
   type HarnessKind,
   type HarnessProfile,
 } from '@/config/index'
@@ -91,6 +92,9 @@ export function formatThinkingFlagHint(harness: HarnessKind): string {
   }
   if (harness === 'opencode') {
     return '#variant'
+  }
+  if (harness === 'acp') {
+    return 'thought_level'
   }
   if (harness === 'shell') {
     return 'SPRAWL_EFFORT'
@@ -189,7 +193,7 @@ export function renderEditProfileView(params: RenderEditProfileParams): string[]
   const thinkingRight =
     safeWidth >= 58
       ? theme.style(
-          profile.harness === 'shell'
+          requiresProfileCommand(profile.harness)
             ? '[←/→/Space] Cycle · [c] Custom '
             : `[←/→/Space] Cycle (${nativeField}) `,
           'Z8',
@@ -372,15 +376,17 @@ export function renderAddProfileView(params: RenderAddProfileParams): string[] {
     bold: harnessActive,
   })
   const harnessChips = renderOptionChips(theme, HARNESS_KINDS, harness, harnessActive, isFocused)
-  lines.push(
-    theme.paintLine(
-      `${renderFocusMarker(theme, harnessActive, isFocused)} ${harnessLabel} ${harnessChips}`,
-      safeWidth,
-      bg,
-    ),
-  )
+  const wrappedHarnessChips = wrapTextWithAnsi(harnessChips, Math.max(1, safeWidth - 12))
+  for (let i = 0; i < wrappedHarnessChips.length; i += 1) {
+    const chunk = wrappedHarnessChips[i] ?? ''
+    const prefix =
+      i === 0
+        ? `${renderFocusMarker(theme, harnessActive, isFocused)} ${harnessLabel} `
+        : '            '
+    lines.push(theme.paintLine(`${prefix}${chunk}`, safeWidth, bg))
+  }
 
-  if (harness === 'shell') {
+  if (requiresProfileCommand(harness)) {
     const cmdActive = activeField === 'command'
     const cmdLabel = theme.style('Command'.padEnd(9), cmdActive ? 'Z10' : 'Z8', undefined, {
       bold: cmdActive,
@@ -835,19 +841,43 @@ export function buildAddProfileHits(
   if (lines.length > 2) {
     hits.push({ id: { kind: 'add-field', field: 'name' }, row: 2, start: 0, end: safeWidth })
   }
+  const footerRow = lines.length - 1
+  let commandRow = -1
+  if (requiresProfileCommand(harness)) {
+    for (let row = 4; row < footerRow; row += 1) {
+      const plain = stripTerminalSequences(lines[row] ?? '')
+      if (/^.\s+Command\s+/.test(plain)) {
+        commandRow = row
+        break
+      }
+    }
+  }
+  const chipEndRow = commandRow > 3 ? commandRow : Math.max(4, footerRow - 1)
   if (lines.length > 3) {
     hits.push(
-      ...findChipSpans<HarnessKind, HarnessPoolHit>(lines, 3, 4, HARNESS_KINDS, (kind) => ({
-        kind: 'add-harness-chip',
-        harness: kind,
-      })),
+      ...findChipSpans<HarnessKind, HarnessPoolHit>(
+        lines,
+        3,
+        chipEndRow,
+        HARNESS_KINDS,
+        (kind) => ({
+          kind: 'add-harness-chip',
+          harness: kind,
+        }),
+      ),
     )
-    hits.push({ id: { kind: 'add-field', field: 'harness' }, row: 3, start: 0, end: safeWidth })
+    for (let row = 3; row < chipEndRow; row += 1) {
+      hits.push({ id: { kind: 'add-field', field: 'harness' }, row, start: 0, end: safeWidth })
+    }
   }
-  if (harness === 'shell' && lines.length > 4) {
-    hits.push({ id: { kind: 'add-field', field: 'command' }, row: 4, start: 0, end: safeWidth })
+  if (commandRow >= 0) {
+    hits.push({
+      id: { kind: 'add-field', field: 'command' },
+      row: commandRow,
+      start: 0,
+      end: safeWidth,
+    })
   }
-  const footerRow = lines.length - 1
   const footerLine = lines[footerRow] ?? ''
   pushFirstMatch(hits, footerLine, footerRow, { kind: 'add-action', action: 'next-field' }, [
     '[Tab/↑↓] Field',

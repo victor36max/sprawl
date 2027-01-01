@@ -237,6 +237,7 @@ export const CURATED_MODELS_BY_HARNESS: Readonly<Record<HarnessKind, readonly Di
       },
     ],
     opencode: [],
+    acp: [],
     shell: [],
   }
 
@@ -840,6 +841,7 @@ async function discoverLiveModels(
  *   `codex debug models --bundled`, falling back to curated presets when unavailable
  * - `claude`: reads `${CLAUDE_CONFIG_DIR:-~/.claude}/settings.json` `availableModels` (read-only)
  *   when configured, otherwise returns verified curated Claude Code aliases and API model IDs
+ * - `acp`: returns `[]` (generic custom ACP agent binary)
  * - `shell`: returns `[]`
  * Never mutates global config and never throws; degrades gracefully on timeout, abort, missing binary,
  * or command error.
@@ -852,7 +854,7 @@ export async function listAvailableModels(
     return []
   }
 
-  if (harness === 'shell') {
+  if (harness === 'shell' || harness === 'acp') {
     return []
   }
 

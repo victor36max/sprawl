@@ -62,6 +62,7 @@ export {
   normalizeHarnessProfile,
   normalizeProfileCapabilities,
   parseConfigObject,
+  requiresProfileCommand,
   type AutoDetectHarnessKind,
   type ConfigErrorCode,
   type ConfigFile,

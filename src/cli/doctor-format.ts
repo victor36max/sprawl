@@ -121,7 +121,7 @@ export interface HarnessRemediationSpec {
 }
 
 export const HARNESS_REMEDIATION: Readonly<
-  Record<Exclude<HarnessKind, 'shell'>, HarnessRemediationSpec>
+  Record<Exclude<HarnessKind, 'shell' | 'acp'>, HarnessRemediationSpec>
 > = {
   agy: {
     installPosix:
@@ -159,7 +159,7 @@ export function buildHarnessRemediation(
   available: boolean,
   authHint: DoctorAuthHint,
 ): string | null {
-  if (harness === 'shell') {
+  if (harness === 'shell' || harness === 'acp') {
     if (available) {
       return null
     }

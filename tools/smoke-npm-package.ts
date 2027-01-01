@@ -44,6 +44,7 @@ const FORBIDDEN_TARBALL_PATTERNS = [
   /\.key$/i,
   /^dist\/sprawl$/,
   /^dist\/sprawl-ctl$/,
+  /^dist\/.*\.exe$/i,
 ] as const
 
 function runChecked(

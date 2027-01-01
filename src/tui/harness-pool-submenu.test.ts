@@ -10,6 +10,7 @@ import {
   formatPoolInlineSummary,
   formatProfileInlineSummary,
   HarnessPoolSubmenu,
+  type HarnessPoolSubmenuResult,
 } from './harness-pool-submenu'
 import { createExposureTheme } from './theme'
 
@@ -934,6 +935,80 @@ describe('harness-pool-submenu', () => {
     ).toBe(true)
     expect(submenu.getMode()).toBe('edit')
     expect(submenu.getProfiles()['pi']?.thinking).toBe('off')
+  })
+
+  it('supports adding custom acp profiles requiring a command across 60/90/140 cols and NO_COLOR', () => {
+    for (const color of ['truecolor', 'none'] as const) {
+      const theme = createExposureTheme({ color })
+      let result: HarnessPoolSubmenuResult | undefined
+      const submenu = new HarnessPoolSubmenu({
+        profiles: {},
+        activePool: ['agy'],
+        detectedHarnesses: ['agy'],
+        theme,
+        discoverModels: async () => [],
+        onDone: (r) => {
+          result = r
+        },
+      })
+      submenu.focused = true
+
+      // Open Add Profile mode and click [acp] chip
+      submenu.handleInput('a')
+      expect(submenu.getMode()).toBe('add')
+
+      for (const width of [60, 90, 140]) {
+        const lines = submenu.render(width)
+        const plain = stripTerminalSequences(lines.join('\n'))
+        expect(plain).toContain('acp')
+        expect(plain).toContain('shell')
+        for (const line of lines) {
+          expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+          if (color === 'none') {
+            expect(line).not.toContain('\u001b[')
+          }
+        }
+      }
+
+      // Type profile name 'my-acp'
+      for (const ch of 'my-acp') {
+        submenu.handleInput(ch)
+      }
+      // Switch to Harness field and click [acp] chip on 90-col render
+      const lines90 = submenu.render(90)
+      const acpRow = lines90.findIndex(
+        (line, idx) => idx >= 3 && stripTerminalSequences(line).includes('acp'),
+      )
+      expect(acpRow).toBeGreaterThanOrEqual(3)
+      const acpCol = stripTerminalSequences(lines90[acpRow] ?? '').indexOf('acp')
+      expect(submenu.handleMouse(makePoolMouse(acpCol, acpRow))?.handled).toBe(true)
+
+      // Attempting to commit without command shows ACP command validation error
+      submenu.handleInput('\r')
+      expect(submenu.getMode()).toBe('add')
+      expect(stripTerminalSequences(submenu.render(90).join('\n'))).toContain(
+        'ACP harness profiles require a command.',
+      )
+
+      // Tab to Command field and type command
+      submenu.handleInput('\t')
+      for (const ch of 'goose-acp') {
+        submenu.handleInput(ch)
+      }
+      submenu.handleInput('\r')
+
+      expect(submenu.getMode()).toBe('list')
+      expect(submenu.getProfiles()['my-acp']).toEqual({
+        name: 'my-acp',
+        harness: 'acp',
+        command: 'goose-acp',
+      })
+      expect(submenu.getActivePool()).toContain('my-acp')
+
+      submenu.handleInput('\u001b')
+      expect(result?.profiles['my-acp']?.harness).toBe('acp')
+      expect(result?.profiles['my-acp']?.command).toBe('goose-acp')
+    }
   })
 })
 

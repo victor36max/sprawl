@@ -12,6 +12,7 @@ const SUPPORTED_TARGETS = new Set<string>([
   'bun-darwin-x64',
   'bun-linux-x64',
   'bun-linux-arm64',
+  'bun-windows-x64',
 ])
 
 const PackageJsonSchema = z.object({

@@ -179,31 +179,43 @@ describe('driver registry factory & PATH auto-detection', () => {
     expect(buildShellEnv(baseOptions, configProfile, 1)['SPRAWL_MODEL']).toBe('gpt-5.3-codex')
   })
 
-  it('creates all 6 default drivers via createDefaultDrivers and probes concurrently', async () => {
+  it('creates all 7 default drivers via createDefaultDrivers and probes concurrently', async () => {
     const binDir = await makeTempDir('sprawl-default-drivers-')
     const fakeAgy = await createFakeCli(binDir, 'agy', '1.6.6')
     const fakeOpenCode = await createFakeCli(binDir, 'opencode', '2.7.0')
+    const fakeAcp = await createFakeCli(binDir, 'my-acp', 'ok')
     const fakeShell = await createFakeCli(binDir, 'my-shell', 'ok')
 
     const drivers = createDefaultDrivers({
       env: { PATH: binDir },
       agy: { command: fakeAgy },
       opencode: { command: fakeOpenCode },
+      acp: { command: fakeAcp },
       shell: { command: fakeShell },
     })
 
-    expect([...drivers.keys()]).toEqual(['agy', 'pi', 'claude', 'codex', 'opencode', 'shell'])
+    expect([...drivers.keys()]).toEqual([
+      'agy',
+      'pi',
+      'claude',
+      'codex',
+      'opencode',
+      'acp',
+      'shell',
+    ])
     expect(drivers.get('pi')?.supportsLiveSteer).toBe(true)
     expect(drivers.get('claude')?.supportsLiveSteer).toBe(true)
     expect(drivers.get('agy')?.supportsLiveSteer).toBe(false)
     expect(drivers.get('codex')?.supportsLiveSteer).toBe(false)
     expect(drivers.get('opencode')?.supportsLiveSteer).toBe(false)
+    expect(drivers.get('acp')?.supportsLiveSteer).toBe(false)
     expect(drivers.get('shell')?.supportsLiveSteer).toBe(false)
 
     const probed = await probeAvailableDrivers(drivers.values())
     expect(probed.filter((entry) => entry.result.available).map((entry) => entry.kind)).toEqual([
       'agy',
       'opencode',
+      'acp',
       'shell',
     ])
   })
