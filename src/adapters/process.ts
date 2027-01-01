@@ -561,6 +561,219 @@ export interface NdjsonProcessSession {
   stop(signal?: NodeJS.Signals): Promise<void>
 }
 
+export interface InterruptibleNdjsonSessionOptions {
+  readonly driverName: string
+  readonly protocolLabel: string
+  readonly onRecord: (
+    record: Record<string, unknown>,
+    emit: (event: AgentTurnEvent) => void,
+  ) => void
+  readonly onTurnInterrupted?: () => void
+  readonly onCleanup?: () => Promise<void>
+}
+
+export interface InterruptibleNdjsonSession {
+  readonly queue: AsyncEventQueue<AgentTurnEvent>
+  readonly activeManaged: ManagedProcess | undefined
+  readonly isStoppedByCaller: boolean
+  readonly isClosed: boolean
+  readonly hasRunningProcess: boolean
+  attach(managed: ManagedProcess): void
+  waitForInterrupt(): Promise<void>
+  emit(event: AgentTurnEvent): void
+  interrupt(): Promise<void>
+  stop(signal?: NodeJS.Signals): Promise<void>
+}
+
+/**
+ * Persistent NDJSON event session supporting clean mid-turn `interrupt()` (stopping the
+ * active child process without closing the event queue or cleaning up ephemeral config)
+ * followed by seamless respawn on the next `sendTurn()`.
+ */
+export function createInterruptibleNdjsonSession(
+  options: InterruptibleNdjsonSessionOptions,
+): InterruptibleNdjsonSession {
+  const { driverName, protocolLabel, onRecord, onTurnInterrupted, onCleanup } = options
+  const queue = new AsyncEventQueue<AgentTurnEvent>()
+  const interruptedProcesses = new WeakSet<ManagedProcess>()
+
+  let activeManaged: ManagedProcess | undefined
+  let activeExitHandled: Promise<void> = Promise.resolve()
+  let interruptInFlight: Promise<void> | undefined
+  let stoppedByCaller = false
+  let closed = false
+  let cleanupDone = false
+
+  const emit = (event: AgentTurnEvent): void => {
+    queue.push(event)
+  }
+
+  const runCleanup = async (): Promise<void> => {
+    if (cleanupDone || onCleanup === undefined) {
+      return
+    }
+    cleanupDone = true
+    await onCleanup().catch(() => {})
+  }
+
+  const closeSession = async (exitCode?: number): Promise<void> => {
+    if (!closed) {
+      closed = true
+      emit({
+        type: 'exit',
+        ...(exitCode !== undefined ? { exitCode } : {}),
+      })
+      queue.close()
+    }
+    await runCleanup()
+  }
+
+  const processLine = (line: string): void => {
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(line)
+    } catch (error) {
+      emit({
+        type: 'error',
+        text: `Failed to parse ${protocolLabel} output: ${formatErrorMessage(error)}`,
+        raw: line,
+      })
+      return
+    }
+    if (!isRecord(parsed)) {
+      emit({
+        type: 'error',
+        text: `Unexpected non-object JSON record from ${protocolLabel} output`,
+        raw: parsed,
+      })
+      return
+    }
+    onRecord(parsed, emit)
+  }
+
+  const attach = (managed: ManagedProcess): void => {
+    activeManaged = managed
+    const splitter = new NdjsonLineSplitter()
+    const stderrChunks: string[] = []
+
+    managed.child.stdin.on('error', () => {
+      // Stdin write errors are surfaced through writeJsonLine or process exit.
+    })
+
+    managed.child.stdout.on('data', (chunk: Buffer) => {
+      for (const line of splitter.push(chunk)) {
+        processLine(line)
+      }
+    })
+
+    managed.child.stderr.on('data', (chunk: Buffer) => {
+      stderrChunks.push(chunk.toString('utf8'))
+    })
+
+    activeExitHandled = managed.exited.then(async (info) => {
+      for (const line of splitter.flush()) {
+        processLine(line)
+      }
+
+      if (managed.pid !== undefined && isProcessGroupAlive(managed.pid)) {
+        await managed.stop('SIGTERM')
+      }
+
+      if (activeManaged === managed) {
+        activeManaged = undefined
+      }
+
+      if (interruptedProcesses.has(managed) && !stoppedByCaller) {
+        onTurnInterrupted?.()
+        return
+      }
+
+      if (info.spawnError !== undefined) {
+        emit({
+          type: 'error',
+          text: `Failed to spawn ${driverName} process: ${info.spawnError.message}`,
+          raw: info.spawnError,
+        })
+      } else if (!stoppedByCaller && (info.exitCode !== 0 || info.signal !== null)) {
+        const stderrText = stderrChunks.join('').trim()
+        const detail =
+          stderrText.length > 0
+            ? stderrText
+            : info.signal !== null
+              ? `${driverName} process terminated by signal ${info.signal}`
+              : `${driverName} process exited with code ${String(info.exitCode)}`
+        emit({
+          type: 'error',
+          text: detail,
+          ...(info.exitCode !== null ? { exitCode: info.exitCode } : {}),
+        })
+      }
+
+      await closeSession(info.exitCode ?? undefined)
+    })
+  }
+
+  const interrupt = (): Promise<void> => {
+    if (stoppedByCaller || closed) {
+      return Promise.resolve()
+    }
+    if (interruptInFlight !== undefined) {
+      return interruptInFlight
+    }
+    const managed = activeManaged
+    const exitHandled = activeExitHandled
+    if (managed === undefined) {
+      return Promise.resolve()
+    }
+
+    interruptedProcesses.add(managed)
+    interruptInFlight = (async (): Promise<void> => {
+      await managed.stop('SIGTERM')
+      await exitHandled
+    })().finally(() => {
+      interruptInFlight = undefined
+    })
+    return interruptInFlight
+  }
+
+  return {
+    queue,
+    get activeManaged(): ManagedProcess | undefined {
+      return activeManaged
+    },
+    get isStoppedByCaller(): boolean {
+      return stoppedByCaller
+    },
+    get isClosed(): boolean {
+      return closed
+    },
+    get hasRunningProcess(): boolean {
+      return activeManaged !== undefined && activeManaged.isRunning
+    },
+    attach,
+    async waitForInterrupt(): Promise<void> {
+      if (interruptInFlight !== undefined) {
+        await interruptInFlight
+      }
+    },
+    emit,
+    interrupt,
+    async stop(signal?: NodeJS.Signals): Promise<void> {
+      stoppedByCaller = true
+      if (interruptInFlight !== undefined) {
+        await interruptInFlight
+      }
+      const managed = activeManaged
+      if (managed !== undefined) {
+        await managed.stop(signal ?? 'SIGTERM', { closeStdinFirst: true })
+        await activeExitHandled
+      } else {
+        await closeSession(0)
+      }
+    },
+  }
+}
+
 export function attachNdjsonProcessSession(
   options: NdjsonProcessSessionOptions,
 ): NdjsonProcessSession {

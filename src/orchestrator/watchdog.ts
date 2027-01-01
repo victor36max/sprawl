@@ -227,6 +227,8 @@ export interface SwarmWatchdogOptions {
   readonly startedAtMs: number
   readonly nowMs?: () => number
   readonly isAgentInTurn?: (agentId: string) => boolean
+  /** When `true`, root lead `a0` may converse freely and wait idle for human input without tripping stalls. */
+  readonly continuousMode?: boolean
 }
 
 /**
@@ -248,11 +250,13 @@ export class SwarmWatchdog {
   private readonly startedAtMs: number
   private readonly nowMs: () => number
   private readonly isAgentInTurn: ((agentId: string) => boolean) | undefined
+  private readonly continuousMode: boolean
 
   private readonly trackers = new Map<string, AgentProgressTracker>()
   private readonly seenFindingFingerprints = new Set<string>()
   private readonly ignoredProposalIds = new Set<string>()
   private readonly leadFramingDisabledAgents = new Set<string>()
+  private readonly awaitingHumanAgents = new Set<string>()
 
   constructor(options: SwarmWatchdogOptions) {
     this.store = options.store
@@ -274,6 +278,35 @@ export class SwarmWatchdog {
     this.startedAtMs = options.startedAtMs
     this.nowMs = options.nowMs ?? (() => Date.now())
     this.isAgentInTurn = options.isAgentInTurn
+    this.continuousMode = options.continuousMode === true
+  }
+
+  isContinuousMode(): boolean {
+    return this.continuousMode
+  }
+
+  /**
+   * Marks an agent (typically root lead `a0`) as intentionally idle awaiting human input.
+   * While awaiting human input, watchdog stall checks (`time_budget_exceeded`,
+   * `turn_budget_exceeded`, `clean_exit_unresolved`) are suppressed for that agent.
+   */
+  setAwaitingHuman(agentId: string, awaiting: boolean): void {
+    if (awaiting) {
+      this.awaitingHumanAgents.add(agentId)
+      const tracker = this.getOrCreateTracker(agentId)
+      const now = this.nowMs()
+      tracker.lastProgressMs = now
+      tracker.lastActivityMs = now
+      tracker.lastSleepingActivityMs = null
+      tracker.stallReported = false
+      return
+    }
+    this.awaitingHumanAgents.delete(agentId)
+    this.recordProgress(agentId)
+  }
+
+  isAwaitingHuman(agentId: string): boolean {
+    return this.awaitingHumanAgents.has(agentId)
   }
 
   getMaxTimeMs(): number | undefined {
@@ -307,6 +340,9 @@ export class SwarmWatchdog {
   }
 
   isUnexpandedLeadCoordinator(agent: AgentRecord): boolean {
+    if (this.continuousMode || this.awaitingHumanAgents.has(agent.id)) {
+      return false
+    }
     if (this.leadFramingDisabledAgents.has(agent.id)) {
       return false
     }
@@ -395,6 +431,20 @@ export class SwarmWatchdog {
       return null
     }
     if (TERMINAL_AGENT_STATUSES.has(agent.status)) {
+      return null
+    }
+
+    // In continuous conversational mode (or while awaiting human input), root lead `a0` may
+    // exchange arbitrary back-and-forth turns without calling `propose_solution` or `spawn_children`.
+    if (
+      this.awaitingHumanAgents.has(agent.id) ||
+      (this.continuousMode && isLeadCoordinatorAgent(agent))
+    ) {
+      const now = this.nowMs()
+      tracker.turnsSinceProgress = 0
+      tracker.lastProgressMs = now
+      tracker.lastActivityMs = now
+      tracker.stallReported = false
       return null
     }
 
@@ -602,6 +652,14 @@ export class SwarmWatchdog {
       return null
     }
 
+    if (
+      this.awaitingHumanAgents.has(agent.id) ||
+      (this.continuousMode && isLeadCoordinatorAgent(agent))
+    ) {
+      this.refreshWaitClock(agent.id)
+      return null
+    }
+
     // If the agent spawned children, it is now a sleeping coordinator, not stalled.
     if (this.hasActiveChildren(agent.id)) {
       return null
@@ -699,6 +757,16 @@ export class SwarmWatchdog {
 
     for (const agent of workers) {
       if (agent.status !== 'running' && agent.status !== 'sleeping') {
+        continue
+      }
+      if (
+        this.awaitingHumanAgents.has(agent.id) ||
+        (this.continuousMode &&
+          isLeadCoordinatorAgent(agent) &&
+          agent.status === 'sleeping' &&
+          !this.hasActiveChildren(agent.id))
+      ) {
+        this.refreshWaitClock(agent.id)
         continue
       }
       if (agent.status === 'sleeping' && this.hasActiveChildren(agent.id)) {

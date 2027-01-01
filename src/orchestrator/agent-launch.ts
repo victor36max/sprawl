@@ -1,12 +1,23 @@
 import { appendFile, mkdir } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import type { AgentStartOptions, AgentTurnEvent } from '@/adapters/driver'
+import {
+  isFatalProviderError,
+  isUnfencedHtmlErrorPayload,
+  summarizeErrorMessage,
+} from '@/adapters/error-summary'
 import { getEnvPath, mergeEnvRecords, prependEnvPath } from '@/adapters/path-utils'
+import {
+  normalizeToolCallStreamPayload,
+  normalizeToolResultStreamPayload,
+} from '@/adapters/tool-summary'
 import type { ResolvedRunConfig } from '@/config/loader'
 import { buildWorkerInitialPrompt, buildWorkerSystemPrompt } from '@/orchestrator/prompts'
 import type { MessageRouter } from '@/orchestrator/router'
+import type { OrchestratorEvent } from '@/orchestrator/types'
 import {
   DEFAULT_CHANNEL_NAMES,
+  LEAD_COORDINATOR_AGENT_ID,
   nowIso,
   type AgentRecord,
   type Clock,
@@ -183,6 +194,271 @@ export function normalizeAgentUsageEvent(
       ? event.costUsd
       : 0
   return { tokensIn, tokensOut, costUsd }
+}
+
+export interface AgentTurnAccumulator {
+  hadError: boolean
+  rawError: string | null
+  sanitizedError: string | null
+  sawHtmlPayload: boolean
+  sawCodeFence: boolean
+  usedTools: boolean
+  prefixText: string
+  assistantText: string
+  tokensOut: number
+  producedOutput: boolean
+  proposalsBeforeTurn: number
+  lastRootMessageIdBeforeTurn: number
+}
+
+export function createAgentTurnAccumulator(): AgentTurnAccumulator {
+  return {
+    hadError: false,
+    rawError: null,
+    sanitizedError: null,
+    sawHtmlPayload: false,
+    sawCodeFence: false,
+    usedTools: false,
+    prefixText: '',
+    assistantText: '',
+    tokensOut: 0,
+    producedOutput: false,
+    proposalsBeforeTurn: 0,
+    lastRootMessageIdBeforeTurn: 0,
+  }
+}
+
+export function resetAgentTurnAccumulator(
+  acc: AgentTurnAccumulator,
+  baselines?: {
+    readonly proposalsBeforeTurn: number
+    readonly lastRootMessageIdBeforeTurn: number
+  },
+): void {
+  acc.hadError = false
+  acc.rawError = null
+  acc.sanitizedError = null
+  acc.sawHtmlPayload = false
+  acc.sawCodeFence = false
+  acc.usedTools = false
+  acc.prefixText = ''
+  acc.assistantText = ''
+  acc.tokensOut = 0
+  acc.producedOutput = false
+  if (baselines !== undefined) {
+    acc.proposalsBeforeTurn = baselines.proposalsBeforeTurn
+    acc.lastRootMessageIdBeforeTurn = baselines.lastRootMessageIdBeforeTurn
+  }
+}
+
+export function isZeroTokenProviderTurnError(acc: AgentTurnAccumulator): boolean {
+  return (
+    acc.hadError &&
+    acc.tokensOut === 0 &&
+    (!acc.producedOutput ||
+      (!acc.usedTools && acc.rawError !== null && isFatalProviderError(acc.rawError)))
+  )
+}
+
+export type TurnTextDisposition =
+  | { readonly kind: 'ignore' }
+  | { readonly kind: 'html_error'; readonly detail: string }
+  | { readonly kind: 'text'; readonly hasNonWhitespace: boolean }
+
+export function classifyTurnTextChunk(
+  acc: AgentTurnAccumulator,
+  text: string,
+): TurnTextDisposition {
+  if (acc.sawHtmlPayload && acc.tokensOut === 0 && !acc.usedTools) {
+    const combined = `${acc.rawError ?? ''}${text}`
+    const detail = summarizeErrorMessage(combined)
+    acc.rawError = combined
+    acc.sanitizedError = detail
+    return { kind: 'ignore' }
+  }
+
+  if (text.includes('```')) {
+    acc.sawCodeFence = true
+  }
+
+  const htmlCandidate = acc.prefixText.length > 0 ? `${acc.prefixText}${text}` : text
+  if (
+    acc.tokensOut === 0 &&
+    !acc.usedTools &&
+    !acc.sawCodeFence &&
+    isUnfencedHtmlErrorPayload(htmlCandidate)
+  ) {
+    const detail = summarizeErrorMessage(htmlCandidate)
+    acc.sawHtmlPayload = true
+    acc.producedOutput = false
+    acc.prefixText = ''
+    acc.assistantText = ''
+    acc.hadError = true
+    acc.rawError = htmlCandidate
+    acc.sanitizedError = detail
+    return { kind: 'html_error', detail }
+  }
+
+  acc.assistantText += text
+  const hasNonWhitespace = text.trim().length > 0
+  if (hasNonWhitespace) {
+    acc.producedOutput = true
+    if (acc.tokensOut === 0 && !acc.usedTools && acc.prefixText.length < 160) {
+      acc.prefixText += text
+    }
+  }
+  return { kind: 'text', hasNonWhitespace }
+}
+
+export function captureLeadTurnBaselines(
+  store: SprawlStore,
+  runId: string,
+  agentId: string,
+): { readonly proposalsBeforeTurn: number; readonly lastRootMessageIdBeforeTurn: number } {
+  if (agentId !== LEAD_COORDINATOR_AGENT_ID || !store.isOpen) {
+    return { proposalsBeforeTurn: 0, lastRootMessageIdBeforeTurn: 0 }
+  }
+  const proposalsBeforeTurn = store.listProposals(runId, { agentId }).length
+  const rootChannel =
+    store.getChannelByName(runId, DEFAULT_CHANNEL_NAMES.rootScoped) ??
+    store.getChannelByName(runId, DEFAULT_CHANNEL_NAMES.global)
+  let lastRootMessageIdBeforeTurn = 0
+  if (rootChannel !== null) {
+    const messages = store.listChannelMessages(runId, rootChannel.id)
+    lastRootMessageIdBeforeTurn = messages[messages.length - 1]?.id ?? 0
+  }
+  return { proposalsBeforeTurn, lastRootMessageIdBeforeTurn }
+}
+
+/**
+ * Processes streaming output events (`text`, `tool_call`, `tool_result`, `error`),
+ * updating `turnState` and emitting normalized `agent_output` events.
+ * Returns `true` if the event was handled.
+ */
+export function handleAgentStreamOutputEvent(params: {
+  readonly runId: string
+  readonly agentId: string
+  readonly event: AgentTurnEvent
+  readonly turnState: AgentTurnAccumulator
+  readonly currentTurnNumber: number
+  readonly clock?: Clock
+  readonly setLastError: (detail: string | null) => void
+  readonly recordActivity: () => void
+  readonly emit: (event: OrchestratorEvent) => void
+}): boolean {
+  const {
+    runId,
+    agentId,
+    event,
+    turnState,
+    currentTurnNumber,
+    clock,
+    setLastError,
+    recordActivity,
+    emit,
+  } = params
+
+  if (event.type === 'text') {
+    if (event.text !== undefined && event.text.length > 0) {
+      const disposition = classifyTurnTextChunk(turnState, event.text)
+      if (disposition.kind === 'ignore') {
+        setLastError(turnState.sanitizedError)
+        return true
+      }
+      if (disposition.kind === 'html_error') {
+        setLastError(disposition.detail)
+        emit({
+          type: 'agent_output',
+          runId,
+          timestamp: nowIso(clock),
+          agentId,
+          kind: 'error',
+          text: disposition.detail,
+          turnNumber: currentTurnNumber,
+        })
+        return true
+      }
+      if (disposition.hasNonWhitespace) {
+        recordActivity()
+      }
+      emit({
+        type: 'agent_output',
+        runId,
+        timestamp: nowIso(clock),
+        agentId,
+        kind: 'text',
+        text: event.text,
+        turnNumber: currentTurnNumber,
+      })
+    }
+    return true
+  }
+
+  if (event.type === 'tool_call') {
+    turnState.producedOutput = true
+    turnState.usedTools = true
+    recordActivity()
+    const normalizedCall = normalizeToolCallStreamPayload({
+      ...(event.toolCallId !== undefined ? { toolCallId: event.toolCallId } : {}),
+      ...(event.toolName !== undefined ? { toolName: event.toolName } : {}),
+      ...(event.toolArgs !== undefined ? { toolArgs: event.toolArgs } : {}),
+      ...(event.text !== undefined ? { fallbackText: event.text } : {}),
+    })
+    emit({
+      type: 'agent_output',
+      runId,
+      timestamp: nowIso(clock),
+      agentId,
+      kind: 'tool_call',
+      ...normalizedCall,
+      turnNumber: currentTurnNumber,
+    })
+    return true
+  }
+
+  if (event.type === 'tool_result') {
+    turnState.producedOutput = true
+    turnState.usedTools = true
+    recordActivity()
+    const normalizedResult = normalizeToolResultStreamPayload({
+      ...(event.toolCallId !== undefined ? { toolCallId: event.toolCallId } : {}),
+      ...(event.toolName !== undefined ? { toolName: event.toolName } : {}),
+      ...(event.toolOutput !== undefined ? { toolOutput: event.toolOutput } : {}),
+      ...(event.text !== undefined ? { text: event.text } : {}),
+      ...(event.isError !== undefined ? { isError: event.isError } : {}),
+    })
+    emit({
+      type: 'agent_output',
+      runId,
+      timestamp: nowIso(clock),
+      agentId,
+      kind: 'tool_result',
+      ...normalizedResult,
+      turnNumber: currentTurnNumber,
+    })
+    return true
+  }
+
+  if (event.type === 'error') {
+    const rawDetail = event.text ?? 'Agent driver emitted an error event'
+    const detail = summarizeErrorMessage(rawDetail)
+    setLastError(detail)
+    turnState.hadError = true
+    turnState.rawError = rawDetail
+    turnState.sanitizedError = detail
+    emit({
+      type: 'agent_output',
+      runId,
+      timestamp: nowIso(clock),
+      agentId,
+      kind: 'error',
+      text: detail,
+      turnNumber: currentTurnNumber,
+    })
+    return true
+  }
+
+  return false
 }
 
 export function enqueueAgentEventLog(params: {

@@ -53,6 +53,17 @@ export interface AgentSessionHandle {
   readonly pid: number | undefined
   readonly sessionId: string | undefined
   sendTurn(message: string): Promise<void>
+  /**
+   * Attempts to deliver a steering message live into an in-flight turn.
+   * Returns `true` if delivered live mid-turn, or `false` if unsupported / not
+   * currently streaming so the caller should fall back to next-turn queueing.
+   */
+  steer?(message: string): Promise<boolean>
+  /**
+   * Aborts the currently executing turn cleanly without destroying persisted
+   * session state so the next `sendTurn` resumes seamlessly.
+   */
+  interrupt?(): Promise<void>
   events(): AsyncIterable<AgentTurnEvent>
   stop(signal?: NodeJS.Signals): Promise<void>
 }

@@ -43,6 +43,7 @@ export interface ProposalEvaluatorOptions {
   readonly store: SprawlStore
   readonly router: MessageRouter
   readonly watchdog: SwarmWatchdog
+  readonly continuousMode?: boolean
   readonly clock?: Clock
   readonly callbacks: ProposalEvaluatorCallbacks
 }
@@ -60,6 +61,7 @@ export class ProposalEvaluator {
   private readonly store: SprawlStore
   private readonly router: MessageRouter
   private readonly watchdog: SwarmWatchdog
+  private readonly continuousMode: boolean
   private readonly clock: Clock | undefined
   private readonly callbacks: ProposalEvaluatorCallbacks
 
@@ -71,6 +73,7 @@ export class ProposalEvaluator {
     this.store = options.store
     this.router = options.router
     this.watchdog = options.watchdog
+    this.continuousMode = options.continuousMode === true
     this.clock = options.clock
     this.callbacks = options.callbacks
   }
@@ -125,7 +128,9 @@ export class ProposalEvaluator {
       return
     }
 
-    this.postProposalSubmittedNotice(run, proposer, proposal)
+    if (!this.continuousMode) {
+      this.postProposalSubmittedNotice(run, proposer, proposal)
+    }
 
     let acceptedProposal: ProposalRecord = proposal
     this.store.transaction(() => {

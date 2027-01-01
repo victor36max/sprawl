@@ -765,4 +765,92 @@ process.stdin.on('end', () => process.exit(0))
       }
     }
   })
+
+  it('supports clean interrupt() preserving sessionId and resuming via --resume on next sendTurn()', async () => {
+    const dir = await makeTempDir('sprawl-claude-interrupt-')
+    const ws = path.join(dir, 'ws')
+    const invocationsPath = path.join(dir, 'invocations.jsonl')
+    await mkdir(ws, { recursive: true })
+
+    const fakeClaude = await createFakeScript(
+      dir,
+      'fake-claude-interrupt.mjs',
+      `#!${process.execPath}
+import fs from 'node:fs'
+const args = process.argv.slice(2)
+fs.appendFileSync(${JSON.stringify(invocationsPath)}, JSON.stringify(args) + '\\n')
+const resumeIdx = args.indexOf('--resume')
+const sessId = resumeIdx !== -1 ? args[resumeIdx + 1] : 'claude-sess-interrupt-1'
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n')
+send({ type: 'system', subtype: 'init', session_id: sessId })
+
+let buf = ''
+process.stdin.setEncoding('utf8')
+process.stdin.on('data', (chunk) => {
+  buf += chunk
+  let idx
+  while ((idx = buf.indexOf('\\n')) !== -1) {
+    const line = buf.slice(0, idx).replace(/\\r$/, '')
+    buf = buf.slice(idx + 1)
+    if (!line) continue
+    const msg = JSON.parse(line)
+    if (msg.message.content === 'hang-turn') {
+      send({
+        type: 'stream_event',
+        session_id: sessId,
+        event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'working...' } },
+      })
+    } else {
+      send({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        session_id: sessId,
+        result: 'resumed:' + msg.message.content,
+      })
+    }
+  }
+})
+process.stdin.on('end', () => process.exit(0))
+`,
+    )
+
+    const driver = createClaudeDriver({ command: fakeClaude })
+    const handle = trackHandle(
+      await driver.start(createBaseOptions(ws, { initialPrompt: 'hang-turn', stopGraceMs: 250 }), {
+        name: 'claude-interrupt',
+        harness: 'claude',
+      }),
+    )
+
+    const iterator = handle.events()[Symbol.asyncIterator]()
+    const initial = await collectUntil(
+      iterator,
+      (event) => event.type === 'text' && event.text === 'working...',
+    )
+    expect(
+      initial.some((e) => e.type === 'session' && e.sessionId === 'claude-sess-interrupt-1'),
+    ).toBe(true)
+
+    await handle.interrupt?.()
+    expect(handle.sessionId).toBe('claude-sess-interrupt-1')
+
+    await handle.sendTurn('redirected claude turn')
+    const resumed = await collectUntil(iterator, (event) => event.type === 'turn_complete')
+    expect(resumed.some((e) => e.type === 'error')).toBe(false)
+    expect(resumed.some((e) => e.type === 'exit')).toBe(false)
+    expect(resumed.find((e) => e.type === 'turn_complete')?.text).toBe(
+      'resumed:redirected claude turn',
+    )
+
+    await handle.stop()
+
+    const lines: unknown[] = (await readFile(invocationsPath, 'utf8'))
+      .trim()
+      .split('\n')
+      .map((line): unknown => JSON.parse(line))
+    expect(lines).toHaveLength(2)
+    expect(lines[0]).not.toContain('--resume')
+    expect(lines[1]).toEqual(expect.arrayContaining(['--resume', 'claude-sess-interrupt-1']))
+  })
 })

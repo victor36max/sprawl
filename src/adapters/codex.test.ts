@@ -733,4 +733,62 @@ process.stdin.on('end', () => {
     const orderLines = (await readFile(orderLog, 'utf8')).trim().split('\n')
     expect(orderLines).toEqual(['start:T1', 'end:T1', 'start:T2', 'end:T2', 'start:T3', 'end:T3'])
   })
+
+  it('supports clean interrupt() preserving thread_id and resuming via exec resume on next sendTurn()', async () => {
+    const dir = await makeTempDir('sprawl-codex-interrupt-')
+    const invocationsPath = path.join(dir, 'invocations.jsonl')
+    const fakeCodex = await createFakeScript(
+      dir,
+      'fake-codex-interrupt.mjs',
+      `#!${process.execPath}
+import fs from 'node:fs'
+const args = process.argv.slice(2)
+fs.appendFileSync(${JSON.stringify(invocationsPath)}, JSON.stringify(args) + '\\n')
+const chunks = []
+process.stdin.on('data', (c) => chunks.push(c))
+process.stdin.on('end', () => {
+  const prompt = Buffer.concat(chunks).toString('utf8').trim()
+  if (prompt.includes('hang-codex')) {
+    process.stdout.write(JSON.stringify({ type: 'thread.started', thread_id: 'thread-int-1' }) + '\\n')
+    setInterval(() => {}, 1000)
+    return
+  }
+  process.stdout.write(JSON.stringify({ type: 'item.completed', item: { id: 'm2', type: 'agent_message', text: 'resumed:' + prompt } }) + '\\n')
+  process.stdout.write(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 12, output_tokens: 6 } }) + '\\n')
+  process.exit(0)
+})
+`,
+    )
+
+    const driver = createCodexDriver({ command: fakeCodex })
+    const handle = trackHandle(
+      await driver.start(
+        createBaseOptions(dir, { initialPrompt: 'hang-codex', systemPrompt: '', stopGraceMs: 250 }),
+        { name: 'codex-int', harness: 'codex' },
+      ),
+    )
+
+    const iterator = handle.events()[Symbol.asyncIterator]()
+    const started = await collectUntil(iterator, (event) => event.type === 'session')
+    expect(started[0]?.sessionId).toBe('thread-int-1')
+
+    await handle.interrupt?.()
+    expect(handle.sessionId).toBe('thread-int-1')
+
+    await handle.sendTurn('pivot codex')
+    const resumed = await collectUntil(iterator, (event) => event.type === 'turn_complete')
+    expect(resumed.some((e) => e.type === 'error')).toBe(false)
+    expect(resumed.some((e) => e.type === 'exit')).toBe(false)
+    expect(resumed.find((e) => e.type === 'turn_complete')?.text).toBe('resumed:pivot codex')
+
+    await handle.stop()
+
+    const lines: unknown[] = (await readFile(invocationsPath, 'utf8'))
+      .trim()
+      .split('\n')
+      .map((line): unknown => JSON.parse(line))
+    expect(lines).toHaveLength(2)
+    expect(lines[0]).not.toContain('resume')
+    expect(lines[1]).toEqual(expect.arrayContaining(['resume', 'thread-int-1']))
+  })
 })

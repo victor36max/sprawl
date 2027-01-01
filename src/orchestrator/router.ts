@@ -171,6 +171,18 @@ export class MessageRouter {
   }
 
   /**
+   * Drops queued direct prompts for `agentId` while preserving its `inTurn` state
+   * (used on explicit user interrupts / hard stops so stale notifications do not
+   * auto-wake `a0` before the user enters their redirect).
+   */
+  clearPendingDirectPrompts(agentId: string): void {
+    const state = this.states.get(agentId)
+    if (state !== undefined) {
+      state.pendingDirectPrompts.length = 0
+    }
+  }
+
+  /**
    * Restores a turn digest at the front of `pendingDirectPrompts` if `sendTurn()` fails
    * on a dying warm handle so the already-watermarked messages are never lost on restart.
    */
@@ -189,14 +201,22 @@ export class MessageRouter {
   enqueueDirectPrompt(
     agentId: string,
     prompt: string,
-    options: { readonly reason?: string; readonly priority?: number } = {},
+    options: {
+      readonly reason?: string
+      readonly priority?: number
+      readonly front?: boolean
+    } = {},
   ): void {
     const agent = this.store.getAgent(agentId)
     if (agent === null || agent.runId !== this.runId || TERMINAL_AGENT_STATUSES.has(agent.status)) {
       return
     }
     const state = this.getOrCreateState(agentId)
-    state.pendingDirectPrompts.push(prompt)
+    if (options.front === true) {
+      state.pendingDirectPrompts.unshift(prompt)
+    } else {
+      state.pendingDirectPrompts.push(prompt)
+    }
 
     if (!state.inTurn && agent.status === 'sleeping') {
       this.onWakeAgent({

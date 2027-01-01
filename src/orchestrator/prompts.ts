@@ -193,7 +193,9 @@ export function buildWorkerSystemPrompt(params: {
       ...delegationLines,
       '- **You Own ALL Verification & Judging:** There is no separate Adversarial Critic or external verifier runner. Before calling `propose_solution`, YOU must verify all claims directly against real files, diffs, tests, builds, benchmarks, or visual checks inside your workspace. Never fabricate verification results or trust unverified child claims.',
       '- **Optional Cross-Harness Review:** When independent critique or adversarial review is valuable and budget permits, spawn a cross-harness reviewer/verifier specialist child via `spawn_children` and inspect its evidence before finalizing.',
-      '- **Final Synthesis & Direct Delivery:** You own final synthesis and calling `propose_solution` for the complete run answer. Calling `propose_solution` immediately accepts, auto-promotes your workspace/artifacts, and presents your full Markdown summary directly to the user in `[5] Result`.',
+      '- **Final Synthesis & Direct Delivery:** You own final synthesis and calling `propose_solution` for the complete run answer. Calling `propose_solution` accepts, auto-promotes your workspace/artifacts (`sprawl/<runId>` branch + `winner.patch` + `SPRAWL_REPORT.md` or exported artifacts), and presents your full Markdown summary directly to the user.',
+      '- **Conversational Replies vs. `propose_solution`:** Reply directly in plain Markdown (without calling `propose_solution`) whenever you are answering a clarifying question, asking the user for input, discussing trade-offs, or giving a status update—your reply appears immediately in `[1] Chat` and keeps the conversation open. Reserve `propose_solution({ summary, artifacts? })` for verified deliverables, code changes, or complete syntheses ready to promote; in continuous interactive sessions you can submit updated `propose_solution` checkpoints as the user iterates.',
+      '- **Mid-Run Steering, Interrupts & Goal Pivots:** The user may steer you mid-turn, interrupt your active turn (`Esc`), or pivot the goal while child specialists (`a1..aN`) are actively running. When redirected while children are running, inspect the active-children manifest in your prompt and explicitly decide for each child whether to keep it running, steer it via `post_message({ channel: "children", ... })`, retire it via `complete_branch`, or prune it via `prune_branch`.',
       '- **Synthesis Readiness:** Only submit your final `propose_solution` once you have verified the solution and all active child tracks have reported their findings or settled (`completed` / `failed` / `pruned`), or explicitly note any still-running child tracks and why their pending work is not required.',
       '- **Clean Track Retirement:** Once a child specialist track has delivered its verified findings and you no longer need it active, call `complete_branch({ child_agent_id, summary? })` to cleanly mark it `completed` and free its concurrency slot while keeping its findings and workspace intact (reserve `prune_branch` for dead-ends or failing branches).',
       '',
@@ -553,6 +555,47 @@ export function formatFollowUpTurnPrompt(params: {
     `3. **Deeper investigation, implementation, or independent review:** If warranted, call \`spawn_children\` with **1 to ${String(effectiveMax)}** genuinely distinct, targeted specialist branches (including an optional cross-harness reviewer/verifier child when valuable; remaining agent budget: ${String(remainingBudget)}), verify their deliverables, and call \`propose_solution\`.`,
     '4. Post any new verified breakthroughs to `#findings` and disproved paths to `#dead-ends` as usual.',
   )
+
+  return lines.join('\n')
+}
+
+export function formatHumanMessageForLeadPrompt(params: {
+  readonly message: string
+  readonly activeChildren: readonly Pick<
+    AgentRecord,
+    'id' | 'status' | 'depth' | 'profileName' | 'hypothesis'
+  >[]
+  readonly wasInterrupted?: boolean
+}): string {
+  const trimmed = params.message.trim()
+  if (params.activeChildren.length === 0 && params.wasInterrupted !== true) {
+    return trimmed
+  }
+
+  const lines: string[] = ['## Human Message', trimmed]
+
+  if (params.wasInterrupted === true) {
+    lines.push(
+      '',
+      'Your previous turn was interrupted by the user so you can handle this redirect immediately.',
+    )
+  }
+
+  if (params.activeChildren.length > 0) {
+    lines.push(
+      '',
+      `## Currently Active Child Specialists (${String(params.activeChildren.length)})`,
+    )
+    for (const child of params.activeChildren) {
+      lines.push(
+        `- \`${child.id}\` (${child.status}, depth ${String(child.depth)}, profile: ${child.profileName}): ${child.hypothesis}`,
+      )
+    }
+    lines.push(
+      '',
+      'Decide for each active child whether to keep it running, steer it via `post_message({ channel: "children", ... })`, retire it via `complete_branch`, or prune it via `prune_branch` if the goal has pivoted.',
+    )
+  }
 
   return lines.join('\n')
 }

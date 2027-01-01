@@ -8,20 +8,25 @@ import type {
   ChildrenSpawnedEvent,
   MessagePostedEvent,
   SolutionProposedEvent,
+  SpawnChildSpec,
+  SpawnChildrenToolResult,
 } from '@/mcp/types'
 import { AgentRunner } from '@/orchestrator/agent-runner'
 import {
   allocateChildAgentId,
   buildMcpHarnessPool,
+  expandBranch,
+  notifyParentOfChildStall,
   notifyParentOfSolutionProposal,
   recordMessageWatchdogProgress,
+  recordWatchdogStallDetected,
 } from '@/orchestrator/controls'
 import { ProposalEvaluator } from '@/orchestrator/evaluator'
 import { ProfileHealthTracker } from '@/orchestrator/profile-health'
 import { applyBranchCompletedEffects } from '@/orchestrator/recovery'
 import { MessageRouter, wakeParentIfAllChildrenTerminal } from '@/orchestrator/router'
 import { ConcurrencySemaphore } from '@/orchestrator/semaphore'
-import type { OrchestratorEvent, SwarmOrchestratorOptions } from '@/orchestrator/types'
+import type { CapKind, OrchestratorEvent, SwarmOrchestratorOptions } from '@/orchestrator/types'
 import { SwarmWatchdog, type WatchdogStallDecision } from '@/orchestrator/watchdog'
 import {
   nowIso,
@@ -54,6 +59,7 @@ export interface CreateOrchestratorSubsystemsParams {
   readonly signal: AbortSignal
   readonly startedAtMs: number
   readonly nowMs: () => number
+  readonly continuousMode?: boolean
   readonly clock?: Clock
   readonly emit: (event: OrchestratorEvent) => void
   readonly isRunActive: () => boolean
@@ -102,6 +108,7 @@ export function createOrchestratorSubsystems(
       params.scheduleAgentWake(request.agentId, request.reason, request.priority)
     },
   })
+  const continuousMode = params.continuousMode === true
   const watchdog = new SwarmWatchdog({
     store,
     runId: run.id,
@@ -111,6 +118,7 @@ export function createOrchestratorSubsystems(
     startedAtMs: params.startedAtMs,
     nowMs: params.nowMs,
     isAgentInTurn: (agentId) => router.isInTurn(agentId),
+    continuousMode,
   })
   const profileHealth = ProfileHealthTracker.fromStore(store, run.id)
 
@@ -119,6 +127,7 @@ export function createOrchestratorSubsystems(
     store,
     router,
     watchdog,
+    continuousMode,
     ...(clock !== undefined ? { clock } : {}),
     callbacks: {
       emit: params.emit,
@@ -365,4 +374,235 @@ export function createOrchestratorSubsystems(
     mcpServer,
     runner,
   }
+}
+
+export async function dispatchWatchdogStallDecision(params: {
+  readonly runId: string | null
+  readonly store: SprawlStore
+  readonly semaphore: ConcurrencySemaphore
+  readonly router: MessageRouter
+  readonly watchdog: SwarmWatchdog
+  readonly decision: WatchdogStallDecision
+  readonly expandingAgentIds: Set<string>
+  readonly activeExpansions: Set<Promise<void>>
+  readonly signal: AbortSignal
+  readonly clock?: Clock
+  readonly isRunActive: () => boolean
+  readonly emit: (event: OrchestratorEvent) => void
+  readonly hasLiveSession: (agentId: string) => boolean
+  readonly stopAgent: (agentId: string) => Promise<void>
+  readonly scheduleWake: (agentId: string, reason: string, priority: number) => void
+  readonly expandAgent: (agentId: string) => Promise<unknown>
+  readonly markBranchExhausted: (agentId: string, awaitStop?: boolean) => Promise<void>
+  readonly requestQuiescenceCheck: () => void
+  readonly trackBackgroundTask: (task: Promise<void>) => void
+}): Promise<void> {
+  const { runId, store, semaphore, router, watchdog, decision } = params
+  if (runId === null || !params.isRunActive()) {
+    return
+  }
+
+  recordWatchdogStallDetected({
+    runId,
+    store,
+    decision,
+    ...(params.clock !== undefined ? { clock: params.clock } : {}),
+    emit: params.emit,
+  })
+
+  if (decision.action === 'wake_parent' && decision.parentAgentId !== null) {
+    watchdog.recordCoordinatorProgress(decision.parentAgentId)
+    await notifyParentOfChildStall({
+      runId,
+      store,
+      semaphore,
+      router,
+      child: decision.agent,
+      parentAgentId: decision.parentAgentId,
+      reason: decision.reason,
+      detail: decision.detail,
+      ...(params.clock !== undefined ? { clock: params.clock } : {}),
+      emit: params.emit,
+      hasLiveSession: params.hasLiveSession,
+      stopAgent: params.stopAgent,
+      isRunActive: params.isRunActive,
+      scheduleWake: params.scheduleWake,
+    })
+    return
+  }
+
+  if (decision.action === 'auto_expand') {
+    if (params.expandingAgentIds.has(decision.agent.id)) {
+      return
+    }
+    params.expandingAgentIds.add(decision.agent.id)
+    const expansion = (async () => {
+      try {
+        watchdog.recordAutoExpansion(decision.agent.id)
+        await params.expandAgent(decision.agent.id)
+      } catch {
+        if (!params.isRunActive() || params.signal.aborted) {
+          return
+        }
+        await params.markBranchExhausted(decision.agent.id, true)
+      }
+    })().finally(() => {
+      params.expandingAgentIds.delete(decision.agent.id)
+      params.activeExpansions.delete(expansion)
+      params.requestQuiescenceCheck()
+    })
+    params.activeExpansions.add(expansion)
+    params.trackBackgroundTask(expansion)
+    return
+  }
+
+  await params.markBranchExhausted(decision.agent.id, decision.reason === 'time_budget_exceeded')
+  params.requestQuiescenceCheck()
+}
+
+export function runTrackedAgentExpansion(params: {
+  readonly runId: string
+  readonly store: SprawlStore
+  readonly workspaceManager: WorkspaceManager
+  readonly drivers: ReadonlyMap<HarnessKind, CliDriver>
+  readonly config: ResolvedRunConfig
+  readonly options: SwarmOrchestratorOptions
+  readonly semaphore: ConcurrencySemaphore
+  readonly scheduledAgents: Set<string>
+  readonly pendingWakeAgents: Set<string>
+  readonly expandingAgentIds: Set<string>
+  readonly activeExpansions: Set<Promise<void>>
+  readonly pendingSpawnSourceByParent: Map<string, 'manual' | 'watchdog'>
+  readonly toolService: SprawlToolService
+  readonly profileHealth: ProfileHealthTracker
+  readonly signal: AbortSignal
+  readonly clock?: Clock
+  readonly agentId: string
+  readonly customChildren?: readonly SpawnChildSpec[]
+  readonly source: 'manual' | 'watchdog'
+  readonly emit: (event: OrchestratorEvent) => void
+  readonly emitCapReached: (cap: CapKind, detail: string) => void
+  readonly stopRunningAgent: (id: string) => Promise<void>
+}): Promise<SpawnChildrenToolResult> {
+  const { agentId, expandingAgentIds, activeExpansions } = params
+  const addedExpanding = !expandingAgentIds.has(agentId)
+  if (addedExpanding) {
+    expandingAgentIds.add(agentId)
+  }
+  const promise = expandBranch({
+    runId: params.runId,
+    store: params.store,
+    workspaceManager: params.workspaceManager,
+    drivers: params.drivers,
+    config: params.config,
+    semaphore: params.semaphore,
+    scheduledAgents: params.scheduledAgents,
+    pendingWakeAgents: params.pendingWakeAgents,
+    toolService: params.toolService,
+    agentId,
+    ...(params.customChildren !== undefined ? { customChildren: params.customChildren } : {}),
+    source: params.source,
+    ...(params.options.synthesizeChildren !== undefined
+      ? { customSynthesizer: params.options.synthesizeChildren }
+      : {}),
+    ...(params.options.watchdog?.synthesizerTimeoutMs !== undefined
+      ? { synthesizerTimeoutMs: params.options.watchdog.synthesizerTimeoutMs }
+      : {}),
+    profileHealth: params.profileHealth,
+    signal: params.signal,
+    ...(params.clock !== undefined ? { clock: params.clock } : {}),
+    emit: params.emit,
+    emitCapReached: params.emitCapReached,
+    stopRunningAgent: params.stopRunningAgent,
+    onBeforeSpawn: (id, src) => params.pendingSpawnSourceByParent.set(id, src),
+    onAfterSpawn: (id) => params.pendingSpawnSourceByParent.delete(id),
+  })
+  const tracked = promise.then(
+    () => undefined,
+    () => undefined,
+  )
+  activeExpansions.add(tracked)
+  return promise.finally(() => {
+    if (addedExpanding) {
+      expandingAgentIds.delete(agentId)
+    }
+    activeExpansions.delete(tracked)
+  })
+}
+
+export async function runOrchestratorWatchdogTick(params: {
+  readonly isRunActive: () => boolean
+  readonly store: SprawlStore
+  readonly runner: AgentRunner
+  readonly watchdog: SwarmWatchdog
+  readonly stopWatchdogTimer: () => void
+  readonly reconcileOutOfProcessEvents: () => Promise<void>
+  readonly emitCapReached: (cap: CapKind, detail: string) => void
+  readonly finalizeOnCapOrExhaustion: (reason: string) => Promise<void>
+  readonly handleWatchdogStall: (decision: WatchdogStallDecision) => Promise<void>
+  readonly requestQuiescenceCheck: () => void
+}): Promise<void> {
+  if (!params.isRunActive()) {
+    return
+  }
+  if (!params.store.isOpen) {
+    params.stopWatchdogTimer()
+    return
+  }
+  try {
+    let reconciledCleanly = true
+    await params.reconcileOutOfProcessEvents().catch(() => {
+      reconciledCleanly = false
+    })
+    if (!params.isRunActive() || !params.store.isOpen) {
+      return
+    }
+    params.runner.reconcileCompletedLiveSessions()
+    const sweep = params.watchdog.sweep()
+    if (sweep.capViolation !== null) {
+      params.emitCapReached(sweep.capViolation.cap, sweep.capViolation.detail)
+      await params.finalizeOnCapOrExhaustion(sweep.capViolation.detail)
+      return
+    }
+    for (const stall of sweep.stalls) {
+      await params.handleWatchdogStall(stall)
+    }
+    if (reconciledCleanly) {
+      params.requestQuiescenceCheck()
+    }
+  } catch {
+    if (!params.store.isOpen) {
+      params.stopWatchdogTimer()
+    }
+  }
+}
+
+export async function runOrchestratorQuiescencePass(params: {
+  readonly runId: string | null
+  readonly isRunActive: () => boolean
+  readonly store: SprawlStore
+  readonly isBusy: () => boolean
+  readonly lastProcessedEventId: number
+  readonly handledEventIds: ReadonlySet<number>
+  readonly reconcileOutOfProcessEvents: () => Promise<void>
+  readonly evaluateQuiescence: (runId: string) => Promise<void>
+}): Promise<void> {
+  const { runId, isRunActive, store, isBusy } = params
+  if (runId === null || !isRunActive()) {
+    return
+  }
+  const run = store.getRun(runId)
+  if (run === null || run.status !== 'running' || isBusy()) {
+    return
+  }
+
+  const unreconciledEvents = store.listEvents(runId, {
+    afterId: params.lastProcessedEventId,
+  })
+  if (unreconciledEvents.some((event) => !params.handledEventIds.has(event.id))) {
+    void params.reconcileOutOfProcessEvents().catch(() => {})
+    return
+  }
+
+  await params.evaluateQuiescence(runId)
 }

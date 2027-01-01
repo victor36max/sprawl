@@ -14,9 +14,10 @@ import {
   type HarnessProfile,
 } from '@/adapters/driver'
 import {
-  attachNdjsonProcessSession,
+  createInterruptibleNdjsonSession,
   probeCliAvailability,
   setupEphemeralDir,
+  spawnManagedProcess,
   spawnManagedProcessWithCleanup,
 } from '@/adapters/process'
 import { getProfileThinkingLevel } from '@/config/schema'
@@ -150,9 +151,10 @@ interface AgyParserState {
   announcedToolSteps: Set<number>
 }
 
-function createInitialAgyParserState(): AgyParserState {
+function createInitialAgyParserState(initialSessionId?: string): AgyParserState {
   return {
-    sessionId: undefined,
+    sessionId:
+      initialSessionId !== undefined && initialSessionId.length > 0 ? initialSessionId : undefined,
     prevCumulativeIn: 0,
     prevCumulativeOut: 0,
     turnStepIn: 0,
@@ -161,6 +163,14 @@ function createInitialAgyParserState(): AgyParserState {
     emittedTextThisTurn: false,
     announcedToolSteps: new Set<number>(),
   }
+}
+
+function resetAgyTurnParserState(state: AgyParserState): void {
+  state.emittedTextThisTurn = false
+  state.turnStepIn = 0
+  state.turnStepOut = 0
+  state.sawTurnStepUsage = false
+  state.announcedToolSteps.clear()
 }
 
 function captureSessionId(
@@ -380,13 +390,15 @@ export class AgyDriver implements CliDriver {
       paths,
     )
 
-    const parserState = createInitialAgyParserState()
-    const session = attachNdjsonProcessSession({
+    const parserState = createInitialAgyParserState(options.resumeSessionId)
+    const session = createInterruptibleNdjsonSession({
       driverName: 'agy',
       protocolLabel: 'agy stream-json',
-      managed,
       onRecord: (record, emit) => {
         handleAgyRecord(record, parserState, emit)
+      },
+      onTurnInterrupted: () => {
+        resetAgyTurnParserState(parserState)
       },
       ...(paths.ownedByDriver
         ? {
@@ -396,12 +408,41 @@ export class AgyDriver implements CliDriver {
           }
         : {}),
     })
+    session.attach(managed)
+
+    const ensureRunningProcess = (): ReturnType<typeof spawnManagedProcess> => {
+      const current = session.activeManaged
+      if (current !== undefined && current.isRunning) {
+        return current
+      }
+      const nextArgs = buildAgyArgs(
+        {
+          ...options,
+          ...(parserState.sessionId !== undefined
+            ? { resumeSessionId: parserState.sessionId }
+            : {}),
+        },
+        profile,
+        paths,
+      )
+      const nextManaged = spawnManagedProcess({
+        command,
+        args: nextArgs,
+        cwd: options.workspacePath,
+        env,
+        ...(options.stopGraceMs !== undefined ? { stopGraceMs: options.stopGraceMs } : {}),
+      })
+      session.attach(nextManaged)
+      return nextManaged
+    }
 
     const sendTurn = async (message: string): Promise<void> => {
-      if (session.isStoppedByCaller || !managed.isRunning) {
+      await session.waitForInterrupt()
+      if (session.isStoppedByCaller || session.isClosed) {
         throw new Error('Cannot send turn: agy session is no longer running')
       }
-      await writeJsonLine(managed.child.stdin, buildAgyUserMessage(message))
+      const targetManaged = ensureRunningProcess()
+      await writeJsonLine(targetManaged.child.stdin, buildAgyUserMessage(message))
     }
 
     if (options.initialPrompt.length > 0) {
@@ -422,12 +463,15 @@ export class AgyDriver implements CliDriver {
 
     return {
       get pid(): number | undefined {
-        return managed.pid
+        return session.activeManaged?.pid
       },
       get sessionId(): string | undefined {
         return parserState.sessionId
       },
       sendTurn,
+      async interrupt(): Promise<void> {
+        await session.interrupt()
+      },
       events(): AsyncIterable<AgentTurnEvent> {
         return session.queue
       },

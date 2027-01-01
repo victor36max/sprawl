@@ -424,9 +424,11 @@ export class CodexDriver implements CliDriver {
       emittedSessionId: undefined,
     }
 
+    const interruptedProcesses = new WeakSet<ManagedProcess>()
     let activeManaged: ManagedProcess | undefined
     let activeTurnDone: Promise<void> = Promise.resolve()
     let activeTurnCompleted = false
+    let interruptInFlight: Promise<void> | undefined
     let turnLock: Promise<void> = Promise.resolve()
     let completedTurns = 0
     let usedSystemPrompt = sessionState.sessionId !== undefined
@@ -525,6 +527,13 @@ export class CodexDriver implements CliDriver {
           return
         }
 
+        if (interruptedProcesses.has(managed)) {
+          if (sessionState.sessionId === undefined) {
+            usedSystemPrompt = false
+          }
+          return
+        }
+
         if (info.spawnError !== undefined) {
           queue.push({
             type: 'error',
@@ -587,6 +596,9 @@ export class CodexDriver implements CliDriver {
 
       try {
         await previousLock
+        if (interruptInFlight !== undefined) {
+          await interruptInFlight
+        }
         await activeTurnDone
         if (stoppedByCaller || sessionEnded) {
           throw new Error('Cannot send turn: codex session is no longer running')
@@ -598,6 +610,28 @@ export class CodexDriver implements CliDriver {
       } finally {
         releaseLock?.()
       }
+    }
+
+    const interrupt = (): Promise<void> => {
+      if (stoppedByCaller || sessionEnded) {
+        return Promise.resolve()
+      }
+      if (interruptInFlight !== undefined) {
+        return interruptInFlight
+      }
+      const managed = activeManaged
+      const turnDone = activeTurnDone
+      if (managed === undefined) {
+        return Promise.resolve()
+      }
+      interruptedProcesses.add(managed)
+      interruptInFlight = (async (): Promise<void> => {
+        await managed.stop('SIGTERM')
+        await turnDone
+      })().finally(() => {
+        interruptInFlight = undefined
+      })
+      return interruptInFlight
     }
 
     if (options.initialPrompt.length > 0) {
@@ -644,6 +678,7 @@ export class CodexDriver implements CliDriver {
         return sessionState.sessionId
       },
       sendTurn,
+      interrupt,
       events(): AsyncIterable<AgentTurnEvent> {
         return queue
       },
