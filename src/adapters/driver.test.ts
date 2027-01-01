@@ -4,11 +4,15 @@ import { describe, expect, it } from 'vitest'
 import {
   AsyncEventQueue,
   buildAgentEnv,
+  DEFAULT_LIVE_STEER_SUPPORT_BY_HARNESS,
+  driverSupportsLiveSteer,
   formatErrorMessage,
   getErrorCode,
+  harnessSupportsLiveSteer,
   isRecord,
   NdjsonLineSplitter,
   readFiniteNumber,
+  sessionSupportsLiveSteer,
   writeJsonLine,
   writeTextAndCloseStdin,
   type AgentStartOptions,
@@ -311,5 +315,42 @@ describe('writeTextAndCloseStdin', () => {
       },
     })
     await expect(writeTextAndCloseStdin(failing, 'nope', 'shell')).rejects.toThrow('epipe failure')
+  })
+})
+
+describe('live mid-turn steer capability helpers', () => {
+  it('reports audited defaults for all 6 built-in harnesses and false for unknown harnesses', () => {
+    expect(DEFAULT_LIVE_STEER_SUPPORT_BY_HARNESS).toEqual({
+      pi: true,
+      claude: true,
+      agy: false,
+      codex: false,
+      opencode: false,
+      shell: false,
+    })
+    expect(harnessSupportsLiveSteer('pi')).toBe(true)
+    expect(harnessSupportsLiveSteer('claude')).toBe(true)
+    expect(harnessSupportsLiveSteer('agy')).toBe(false)
+    expect(harnessSupportsLiveSteer('codex')).toBe(false)
+    expect(harnessSupportsLiveSteer('opencode')).toBe(false)
+    expect(harnessSupportsLiveSteer('shell')).toBe(false)
+    expect(harnessSupportsLiveSteer('custom-unknown')).toBe(false)
+  })
+
+  it('prefers explicit driver/session supportsLiveSteer flags over fallback heuristics', () => {
+    expect(driverSupportsLiveSteer({ kind: 'claude' })).toBe(true)
+    expect(driverSupportsLiveSteer({ kind: 'claude', supportsLiveSteer: false })).toBe(false)
+    expect(driverSupportsLiveSteer({ kind: 'codex' })).toBe(false)
+    expect(driverSupportsLiveSteer({ kind: 'codex', supportsLiveSteer: true })).toBe(true)
+
+    expect(sessionSupportsLiveSteer({ supportsLiveSteer: true })).toBe(false)
+    expect(sessionSupportsLiveSteer({ supportsLiveSteer: true, steer: async () => true })).toBe(
+      true,
+    )
+    expect(sessionSupportsLiveSteer({ supportsLiveSteer: false, steer: async () => true })).toBe(
+      false,
+    )
+    expect(sessionSupportsLiveSteer({ steer: async () => true })).toBe(true)
+    expect(sessionSupportsLiveSteer({})).toBe(false)
   })
 })

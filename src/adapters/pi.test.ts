@@ -377,6 +377,7 @@ process.stdin.on('end', () => process.exit(0))
     )
 
     const driver = createPiDriver({ command: fakePi })
+    expect(driver.supportsLiveSteer).toBe(true)
     const profile: HarnessProfile = {
       name: 'pi-default',
       harness: 'pi',
@@ -384,6 +385,7 @@ process.stdin.on('end', () => process.exit(0))
       thinking: 'high',
     }
     const handle = trackHandle(await driver.start(createBaseOptions(ws, { runDir }), profile))
+    expect(handle.supportsLiveSteer).toBe(true)
 
     const iterator = handle.events()[Symbol.asyncIterator]()
     const turn1Events = await collectUntil(iterator, (event) => event.type === 'turn_complete')

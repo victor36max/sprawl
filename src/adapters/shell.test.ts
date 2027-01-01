@@ -262,6 +262,7 @@ process.stdin.on('end', () => {
     )
 
     const driver = createShellDriver()
+    expect(driver.supportsLiveSteer).toBe(false)
     const profile: HarnessProfile = {
       name: 'custom-stdin',
       harness: 'shell',
@@ -270,6 +271,8 @@ process.stdin.on('end', () => {
     }
 
     const handle = trackHandle(await driver.start(createBaseOptions(ws), profile))
+    expect(handle.supportsLiveSteer).toBe(false)
+    expect('steer' in handle).toBe(false)
     const iterator = handle.events()[Symbol.asyncIterator]()
     const turn1 = await collectUntil(iterator, (event) => event.type === 'turn_complete')
 

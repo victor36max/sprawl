@@ -353,6 +353,7 @@ process.stdin.on('end', () => {
     )
 
     const driver = createCodexDriver({ command: fakeCodex })
+    expect(driver.supportsLiveSteer).toBe(false)
     const handle = trackHandle(
       await driver.start(createBaseOptions(ws), {
         name: 'codex-test',
@@ -360,6 +361,8 @@ process.stdin.on('end', () => {
         model: 'gpt-5.3-codex',
       }),
     )
+    expect(handle.supportsLiveSteer).toBe(false)
+    expect('steer' in handle).toBe(false)
 
     const iterator = handle.events()[Symbol.asyncIterator]()
     const turn1 = await collectUntil(iterator, (event) => event.type === 'turn_complete')

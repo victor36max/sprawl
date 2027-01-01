@@ -175,6 +175,8 @@ export class SwarmOrchestrator {
       startedAtMs: this.startedAtMs,
       nowMs: this.nowMs,
       mcpBaseUrl: this.getMcpBaseUrl(),
+      drivers: this.drivers,
+      getLiveSession: (id) => this.runner?.getLiveSession(id),
     })
   }
 
@@ -1177,7 +1179,7 @@ export class SwarmOrchestrator {
       try {
         listener(event)
       } catch {
-        // Isolate listener exceptions so orchestration never crashes on UI/observer errors.
+        // Isolate listener exceptions from orchestration.
       }
     }
   }
@@ -1185,9 +1187,7 @@ export class SwarmOrchestrator {
   private trackBackgroundTask(task: Promise<void>): void {
     this.activeTasks.add(task)
     void task
-      .catch(() => {
-        // Errors inside background tasks are handled inside their own try/catch blocks.
-      })
+      .catch(() => {})
       .finally(() => {
         this.activeTasks.delete(task)
       })

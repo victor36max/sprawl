@@ -1,5 +1,12 @@
 import { randomUUID } from 'node:crypto'
-import type { CliDriver, HarnessKind } from '@/adapters/driver'
+import {
+  driverSupportsLiveSteer,
+  harnessSupportsLiveSteer,
+  sessionSupportsLiveSteer,
+  type AgentSessionHandle,
+  type CliDriver,
+  type HarnessKind,
+} from '@/adapters/driver'
 import type { ResolvedRunConfig } from '@/config/loader'
 import type { SprawlToolService } from '@/mcp/tool-service'
 import type { HarnessPoolProfile, SpawnChildSpec, SpawnChildrenToolResult } from '@/mcp/types'
@@ -14,6 +21,7 @@ import {
 import { wakeParentIfAllChildrenTerminal, type MessageRouter } from '@/orchestrator/router'
 import type { ConcurrencySemaphore } from '@/orchestrator/semaphore'
 import {
+  isHarnessKind,
   OrchestratorError,
   type CapKind,
   type OrchestratorEvent,
@@ -405,8 +413,13 @@ export function buildOrchestratorSnapshot(params: {
   readonly startedAtMs: number
   readonly nowMs: () => number
   readonly mcpBaseUrl: string | null
+  readonly drivers?: ReadonlyMap<HarnessKind, CliDriver>
+  readonly getLiveSession?: (
+    agentId: string,
+  ) => { readonly handle: AgentSessionHandle; readonly exited: boolean } | undefined
 }): OrchestratorSnapshot {
-  const { runId, store, semaphore, startedAtMs, nowMs, mcpBaseUrl } = params
+  const { runId, store, semaphore, startedAtMs, nowMs, mcpBaseUrl, drivers, getLiveSession } =
+    params
   const run = store.getRun(runId)
   if (run === null) {
     throw new OrchestratorError('RUN_NOT_FOUND', `Run "${runId}" not found`)
@@ -418,9 +431,22 @@ export function buildOrchestratorSnapshot(params: {
   let totalTokensIn = 0
   let totalTokensOut = 0
   let totalCostUsd = 0
+  const liveSteerByAgent: Record<string, boolean> = {}
   for (const agent of agents) {
-    if (agent.role === 'worker' && agent.depth > maxDepthReached) {
-      maxDepthReached = agent.depth
+    if (agent.role === 'worker') {
+      if (agent.depth > maxDepthReached) {
+        maxDepthReached = agent.depth
+      }
+      const liveEntry = getLiveSession?.(agent.id)
+      if (liveEntry !== undefined && !liveEntry.exited) {
+        liveSteerByAgent[agent.id] = sessionSupportsLiveSteer(liveEntry.handle)
+      } else {
+        const driver = isHarnessKind(agent.harness) ? drivers?.get(agent.harness) : undefined
+        liveSteerByAgent[agent.id] =
+          driver !== undefined
+            ? driverSupportsLiveSteer(driver)
+            : harnessSupportsLiveSteer(agent.harness)
+      }
     }
     totalTokensIn += agent.tokensIn
     totalTokensOut += agent.tokensOut
@@ -442,6 +468,7 @@ export function buildOrchestratorSnapshot(params: {
     totalCostUsd,
     elapsedMs: startedAtMs > 0 ? Math.max(0, nowMs() - startedAtMs) : 0,
     mcpBaseUrl,
+    liveSteerByAgent,
   }
 }
 

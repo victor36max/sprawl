@@ -1032,4 +1032,239 @@ describe('ClaudeDriver & CodexDriver end-to-end orchestrator + follow-up lifecyc
       assertGlobalConfigsUntouched(fakeHome)
     }, 20_000)
   }
+
+  it('delivers live mid-turn steer() on ClaudeDriver and falls back cleanly to next-turn queue on CodexDriver', async () => {
+    const dir = makeTempDir('sprawl-live-steer-vs-queue-')
+    const claudeWs = join(dir, 'claude-ws')
+    const codexWs = join(dir, 'codex-ws')
+    mkdirSync(claudeWs, { recursive: true })
+    mkdirSync(codexWs, { recursive: true })
+
+    // 1. Claude live mid-turn steer integration
+    const claudeScript = await createFakeCliScript(
+      dir,
+      'fake-claude-live-steer.mjs',
+      `#!${process.execPath}
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n')
+send({ type: 'system', subtype: 'init', session_id: 'claude-live-steer-sess' })
+let buf = ''
+let turnActive = false
+process.stdin.setEncoding('utf8')
+process.stdin.on('data', (chunk) => {
+  buf += chunk
+  let idx
+  while ((idx = buf.indexOf('\\n')) !== -1) {
+    const line = buf.slice(0, idx).replace(/\\r$/, '')
+    buf = buf.slice(idx + 1)
+    if (!line) continue
+    const msg = JSON.parse(line)
+    if (!turnActive) {
+      turnActive = true
+      send({
+        type: 'assistant',
+        session_id: 'claude-live-steer-sess',
+        message: {
+          role: 'assistant',
+          content: [{ type: 'tool_use', id: 'tc-1', name: 'Read', input: { file_path: 'README.md' } }],
+        },
+      })
+    } else {
+      send({
+        type: 'user',
+        session_id: 'claude-live-steer-sess',
+        message: {
+          role: 'user',
+          content: [{ type: 'tool_result', tool_use_id: 'tc-1', content: 'read ok', is_error: false }],
+        },
+      })
+      send({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        session_id: 'claude-live-steer-sess',
+        result: 'Handled mid-turn steer: ' + msg.message.content,
+        user_message_uuids: [msg.uuid],
+        queued_turn_count: 0,
+        usage: { input_tokens: 40, output_tokens: 20 },
+        total_cost_usd: 0.002,
+      })
+      turnActive = false
+    }
+  }
+})
+process.stdin.on('end', () => process.exit(0))
+`,
+    )
+
+    const claudeRunId = 'run-claude-live-steer'
+    const claudeDetection = await detectWorkspace(claudeWs, { workspaceMode: 'shared' })
+    const claudeWm = createWorkspaceManager({ runId: claudeRunId, detection: claudeDetection })
+    await claudeWm.init()
+    const claudeStore = SprawlStore.open(join(claudeWm.directories.runDir, 'state.db'))
+    openStores.push(claudeStore)
+    const claudeConfig = loadRunConfig({
+      cwd: claudeWs,
+      homeDir: dir,
+      cli: { workspaceMode: 'shared', headless: false },
+      detectAvailable: () => ['claude'],
+    })
+    const claudeDrivers = new Map<HarnessKind, CliDriver>([
+      ['claude', createClaudeDriver({ command: claudeScript })],
+    ])
+
+    let claudeToolStarted!: () => void
+    const claudeToolStartedPromise = new Promise<void>((resolve) => {
+      claudeToolStarted = resolve
+    })
+    let claudeTurnCompleted!: () => void
+    const claudeTurnCompletedPromise = new Promise<void>((resolve) => {
+      claudeTurnCompleted = resolve
+    })
+    const claudeEvents: string[] = []
+
+    const claudeOrch = createSwarmOrchestrator({
+      store: claudeStore,
+      workspaceManager: claudeWm,
+      drivers: claudeDrivers,
+      config: claudeConfig,
+      prompt: 'Investigate parser bottleneck',
+      runId: 'run-claude-live-steer',
+      continuous: true,
+      watchdog: { intervalMs: 5_000 },
+      onEvent: (event) => {
+        claudeEvents.push(event.type)
+        if (event.type === 'agent_output' && event.kind === 'tool_call') {
+          claudeToolStarted()
+        }
+        if (event.type === 'agent_turn_completed') {
+          claudeTurnCompleted()
+        }
+      },
+    })
+    activeOrchestrators.push(claudeOrch)
+
+    const claudeRunPromise = claudeOrch.start()
+    await claudeToolStartedPromise
+
+    expect(claudeOrch.getSnapshot().liveSteerByAgent?.['a0']).toBe(true)
+    const steerRes = await claudeOrch.sendHumanMessage('Pivot to streaming parser')
+    expect(steerRes.delivery).toBe('steered')
+    expect(claudeEvents).toContain('human_message_steered')
+
+    await claudeTurnCompletedPromise
+    await claudeOrch.pause('done')
+    await claudeRunPromise
+
+    // 2. Codex queued-only fallback integration
+    const codexPromptsLog = join(dir, 'codex-prompts.jsonl')
+    const codexGateFile = join(dir, 'codex-release')
+    const codexScript = await createFakeCliScript(
+      dir,
+      'fake-codex-queue.mjs',
+      `#!${process.execPath}
+import fs from 'node:fs'
+const args = process.argv.slice(2)
+const isResume = args.includes('resume')
+let prompt = ''
+process.stdin.setEncoding('utf8')
+process.stdin.on('data', (chunk) => { prompt += chunk })
+process.stdin.on('end', async () => {
+  fs.appendFileSync(${JSON.stringify(codexPromptsLog)}, JSON.stringify({ isResume, prompt }) + '\\n')
+  const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n')
+  send({ type: 'thread.started', thread_id: 'codex-queue-thread-1' })
+  send({ type: 'turn.started' })
+  send({ type: 'item.started', item: { id: 'cmd-1', type: 'command_execution', command: 'echo work' } })
+  if (!isResume) {
+    while (!fs.existsSync(${JSON.stringify(codexGateFile)})) {
+      await new Promise((r) => setTimeout(r, 15))
+    }
+  }
+  send({
+    type: 'item.completed',
+    item: { id: 'cmd-1', type: 'command_execution', command: 'echo work', status: 'completed', exit_code: 0, output: 'ok' },
+  })
+  send({
+    type: 'item.completed',
+    item: { id: 'msg-1', type: 'agent_message', text: isResume ? 'Codex turn 2 complete' : 'Codex turn 1 complete' },
+  })
+  send({ type: 'turn.completed', usage: { input_tokens: 20, output_tokens: 10 } })
+  process.exit(0)
+})
+`,
+    )
+
+    const codexRunId = 'run-codex-queue'
+    const codexDetection = await detectWorkspace(codexWs, { workspaceMode: 'shared' })
+    const codexWm = createWorkspaceManager({ runId: codexRunId, detection: codexDetection })
+    await codexWm.init()
+    const codexStore = SprawlStore.open(join(codexWm.directories.runDir, 'state.db'))
+    openStores.push(codexStore)
+    const codexConfig = loadRunConfig({
+      cwd: codexWs,
+      homeDir: dir,
+      cli: { workspaceMode: 'shared', headless: false },
+      detectAvailable: () => ['codex'],
+    })
+    const codexDrivers = new Map<HarnessKind, CliDriver>([
+      ['codex', createCodexDriver({ command: codexScript })],
+    ])
+
+    let codexToolStarted!: () => void
+    const codexToolStartedPromise = new Promise<void>((resolve) => {
+      codexToolStarted = resolve
+    })
+    let codexTurn2Done!: () => void
+    const codexTurn2DonePromise = new Promise<void>((resolve) => {
+      codexTurn2Done = resolve
+    })
+    const codexEvents: string[] = []
+
+    const codexOrch = createSwarmOrchestrator({
+      store: codexStore,
+      workspaceManager: codexWm,
+      drivers: codexDrivers,
+      config: codexConfig,
+      prompt: 'Analyze memory layout',
+      runId: 'run-codex-queue',
+      continuous: true,
+      watchdog: { intervalMs: 5_000 },
+      onEvent: (event) => {
+        codexEvents.push(event.type)
+        if (event.type === 'agent_output' && event.kind === 'tool_call') {
+          codexToolStarted()
+        }
+        if (event.type === 'agent_turn_completed' && event.turnCount >= 2) {
+          codexTurn2Done()
+        }
+      },
+    })
+    activeOrchestrators.push(codexOrch)
+
+    const codexRunPromise = codexOrch.start()
+    await codexToolStartedPromise
+
+    expect(codexOrch.getSnapshot().liveSteerByAgent?.['a0']).toBe(false)
+    const queueRes = await codexOrch.sendHumanMessage('Check boundary condition next')
+    expect(queueRes.delivery).toBe('queued')
+    expect(codexEvents).toContain('human_message_queued')
+
+    // Release Codex turn 1 so the queued message is delivered cleanly on turn 2 via resume
+    writeFileSync(codexGateFile, 'go', 'utf8')
+    await codexTurn2DonePromise
+    await codexOrch.pause('done')
+    await codexRunPromise
+
+    const codexPrompts: unknown[] = readFileSync(codexPromptsLog, 'utf8')
+      .trim()
+      .split('\n')
+      .map((line): unknown => JSON.parse(line))
+    expect(codexPrompts).toHaveLength(2)
+    expect(isRecord(codexPrompts[0]) && codexPrompts[0]['isResume']).toBe(false)
+    expect(isRecord(codexPrompts[1]) && codexPrompts[1]['isResume']).toBe(true)
+    expect(
+      isRecord(codexPrompts[1]) &&
+        typeof codexPrompts[1]['prompt'] === 'string' &&
+        codexPrompts[1]['prompt'].includes('Check boundary condition next'),
+    ).toBe(true)
+  }, 15_000)
 })

@@ -516,6 +516,7 @@ function handlePiRecord(
 
 export class PiDriver implements CliDriver {
   readonly kind = 'pi' as const
+  readonly supportsLiveSteer = true as const
   private readonly defaultCommand: string
   private readonly probeTimeoutMs: number | undefined
   private readonly probeEnv: Record<string, string> | undefined
@@ -795,6 +796,7 @@ export class PiDriver implements CliDriver {
       get sessionId(): string | undefined {
         return parserState.sessionId
       },
+      supportsLiveSteer: true,
       sendTurn,
       steer,
       interrupt,

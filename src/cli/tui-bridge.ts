@@ -875,6 +875,7 @@ export class TuiOrchestratorBridge {
     }
 
     let activeSlots = 0
+    let liveSteerByAgent: Readonly<Record<string, boolean>> | undefined
     let elapsedMs = now - Date.parse(run.createdAt)
     if (Number.isNaN(elapsedMs) || elapsedMs < 0) {
       elapsedMs = now - this.startedAtMs
@@ -884,6 +885,7 @@ export class TuiOrchestratorBridge {
       const snapshot = this.orchestrator.getSnapshot()
       activeSlots = snapshot.activeSlots
       elapsedMs = snapshot.elapsedMs
+      liveSteerByAgent = snapshot.liveSteerByAgent
     } catch {
       // Orchestrator may not have initialized its snapshot yet during booting.
     }
@@ -925,11 +927,13 @@ export class TuiOrchestratorBridge {
       const liveActivity =
         agent.status === 'running' ? this.activityTracker.getView(agent.id) : undefined
       const unreadMentions = unreadMentionsByAgent.get(agent.id)
+      const supportsLiveSteer = liveSteerByAgent?.[agent.id]
 
       return projectAgentNodeView({
         agent,
         leadingAgentId,
         nowMs: now,
+        ...(supportsLiveSteer !== undefined ? { supportsLiveSteer } : {}),
         ...(stallInfo !== undefined
           ? { isStalled: true, stallSpawnCount: stallInfo.spawnCount }
           : {}),

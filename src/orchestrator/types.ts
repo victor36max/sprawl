@@ -337,6 +337,8 @@ export interface OrchestratorSnapshot {
   readonly totalCostUsd: number
   readonly elapsedMs: number
   readonly mcpBaseUrl: string | null
+  /** Live mid-turn steering capability per worker agent ID (`true` when live `steer()` is supported). */
+  readonly liveSteerByAgent?: Readonly<Record<string, boolean>>
 }
 
 export interface FollowUpOptions {
@@ -359,7 +361,7 @@ export interface OrchestratorRunResult {
   readonly durationMs: number
 }
 
-function isHarnessKind(value: string): value is HarnessKind {
+export function isHarnessKind(value: string): value is HarnessKind {
   return (HARNESS_KINDS as readonly string[]).includes(value)
 }
 

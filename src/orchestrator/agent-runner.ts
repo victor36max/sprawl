@@ -184,6 +184,7 @@ export class AgentRunner {
       entry.exited ||
       entry.stopRequested ||
       entry.interruptInFlight ||
+      entry.handle.supportsLiveSteer === false ||
       typeof entry.handle.steer !== 'function'
     ) {
       return false

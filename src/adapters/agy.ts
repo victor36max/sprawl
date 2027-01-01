@@ -356,6 +356,7 @@ function handleAgyRecord(
 
 export class AgyDriver implements CliDriver {
   readonly kind = 'agy' as const
+  readonly supportsLiveSteer = false as const
   private readonly defaultCommand: string
   private readonly probeTimeoutMs: number | undefined
   private readonly probeEnv: Record<string, string> | undefined
@@ -457,6 +458,7 @@ export class AgyDriver implements CliDriver {
       get sessionId(): string | undefined {
         return parserState.sessionId
       },
+      supportsLiveSteer: false,
       sendTurn,
       async interrupt(): Promise<void> {
         await session.interrupt()

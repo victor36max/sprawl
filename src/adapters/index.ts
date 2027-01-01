@@ -1,11 +1,15 @@
 export {
   AsyncEventQueue,
   buildAgentEnv,
+  DEFAULT_LIVE_STEER_SUPPORT_BY_HARNESS,
+  driverSupportsLiveSteer,
   formatErrorMessage,
   getErrorCode,
+  harnessSupportsLiveSteer,
   isRecord,
   NdjsonLineSplitter,
   readFiniteNumber,
+  sessionSupportsLiveSteer,
   writeJsonLine,
   writeTextAndCloseStdin,
   type AgentSessionHandle,
@@ -96,12 +100,14 @@ export {
 
 export {
   buildClaudeArgs,
+  buildClaudeSteerMessage,
   buildClaudeUserMessage,
   ClaudeDriver,
   createClaudeDriver,
   prepareClaudeEphemeralConfig,
   type ClaudeDriverOptions,
   type ClaudeEphemeralPaths,
+  type ClaudeSteerMessage,
 } from '@/adapters/claude'
 
 export {

@@ -207,6 +207,7 @@ function tryHandleStructuredShellLine(
 
 export class ShellDriver implements CliDriver {
   readonly kind = 'shell' as const
+  readonly supportsLiveSteer = false as const
   private readonly defaultCommand: string | undefined
   private readonly defaultArgs: readonly string[]
   private readonly probeEnv: Record<string, string> | undefined
@@ -474,6 +475,7 @@ export class ShellDriver implements CliDriver {
       get sessionId(): string | undefined {
         return sessionState.sessionId
       },
+      supportsLiveSteer: false,
       sendTurn,
       interrupt,
       events(): AsyncIterable<AgentTurnEvent> {

@@ -193,6 +193,13 @@ describe('driver registry factory & PATH auto-detection', () => {
     })
 
     expect([...drivers.keys()]).toEqual(['agy', 'pi', 'claude', 'codex', 'opencode', 'shell'])
+    expect(drivers.get('pi')?.supportsLiveSteer).toBe(true)
+    expect(drivers.get('claude')?.supportsLiveSteer).toBe(true)
+    expect(drivers.get('agy')?.supportsLiveSteer).toBe(false)
+    expect(drivers.get('codex')?.supportsLiveSteer).toBe(false)
+    expect(drivers.get('opencode')?.supportsLiveSteer).toBe(false)
+    expect(drivers.get('shell')?.supportsLiveSteer).toBe(false)
+
     const probed = await probeAvailableDrivers(drivers.values())
     expect(probed.filter((entry) => entry.result.available).map((entry) => entry.kind)).toEqual([
       'agy',
