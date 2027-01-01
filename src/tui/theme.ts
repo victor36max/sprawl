@@ -156,7 +156,7 @@ function cacheRgbColor(raw: string): Color {
   return rgbColor(r, g, b)
 }
 
-function ansiSequenceLength(str: string, pos: number): number {
+export function ansiSequenceLength(str: string, pos: number): number {
   if (pos >= str.length || str.charCodeAt(pos) !== 0x1b) {
     return 0
   }
@@ -214,6 +214,7 @@ export interface ExposureTheme {
   readonly colors: Readonly<Record<ZoneToken, Color>>
   setAppearance(appearance: ExposureAppearance): boolean
   style(text: string, fgToken?: ZoneToken, bgToken?: ZoneToken, attrs?: TextAttributes): string
+  fgAnsi(token: ZoneToken): string
   paintLine(content: string, width: number, bgToken?: ZoneToken, fgToken?: ZoneToken): string
   alignLeftRight(left: string, right: string, width: number, bgToken?: ZoneToken): string
   hatch(state: HatchState, accentFiltration?: boolean, glyphOverride?: string): string
@@ -330,9 +331,16 @@ export function createExposureTheme(options: ExposureThemeOptions = {}): Exposur
     if (isNoColor || text.length === 0) {
       return text
     }
-    const fgAnsi = fgToken ? activePalette.ansi[fgToken].fg : undefined
-    const bgAnsi = bgToken ? activePalette.ansi[bgToken].bg : undefined
-    return styleTextWithAnsi(text, fgAnsi, bgAnsi, attrs)
+    const fgSeq = fgToken ? activePalette.ansi[fgToken].fg : undefined
+    const bgSeq = bgToken ? activePalette.ansi[bgToken].bg : undefined
+    return styleTextWithAnsi(text, fgSeq, bgSeq, attrs)
+  }
+
+  const fgAnsi = (token: ZoneToken): string => {
+    if (isNoColor) {
+      return ''
+    }
+    return activePalette.ansi[token].fg ?? ''
   }
 
   const paintLine = (
@@ -346,23 +354,23 @@ export function createExposureTheme(options: ExposureThemeOptions = {}): Exposur
     if (isNoColor) {
       return stripNonApcSequences(fitted)
     }
-    const bgAnsi = bgToken ? activePalette.ansi[bgToken].bg : undefined
-    const fgAnsi = fgToken ? activePalette.ansi[fgToken].fg : undefined
-    if (!bgAnsi && !fgAnsi) {
+    const bgSeq = bgToken ? activePalette.ansi[bgToken].bg : undefined
+    const fgSeq = fgToken ? activePalette.ansi[fgToken].fg : undefined
+    if (!bgSeq && !fgSeq) {
       return fitted
     }
     let restored = fitted
-    if (bgAnsi) {
-      restored = restored.replaceAll('\u001b[49m', `\u001b[49m${bgAnsi}`)
+    if (bgSeq) {
+      restored = restored.replaceAll('\u001b[49m', `\u001b[49m${bgSeq}`)
     }
-    if (fgAnsi) {
-      restored = restored.replaceAll('\u001b[39m', `\u001b[39m${fgAnsi}`)
+    if (fgSeq) {
+      restored = restored.replaceAll('\u001b[39m', `\u001b[39m${fgSeq}`)
     }
-    const basePrefix = `${fgAnsi ?? ''}${bgAnsi ?? ''}`
+    const basePrefix = `${fgSeq ?? ''}${bgSeq ?? ''}`
     if (restored.includes('\u001b[0m')) {
       restored = restored.replaceAll('\u001b[0m', `\u001b[0m${basePrefix}`)
     }
-    const baseSuffix = `${fgAnsi ? '\u001b[39m' : ''}${bgAnsi ? '\u001b[49m' : ''}`
+    const baseSuffix = `${fgSeq ? '\u001b[39m' : ''}${bgSeq ? '\u001b[49m' : ''}`
     return `${basePrefix}${restored}${baseSuffix}`
   }
 
@@ -496,6 +504,7 @@ export function createExposureTheme(options: ExposureThemeOptions = {}): Exposur
     },
     setAppearance,
     style,
+    fgAnsi,
     paintLine,
     alignLeftRight,
     hatch,

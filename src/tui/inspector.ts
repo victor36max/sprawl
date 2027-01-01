@@ -14,6 +14,7 @@ import {
   ChatTimelineView,
   type ChatTimelineViewOptions,
 } from './chat-view'
+import { formatMentionsHeaderSuffix, highlightMentionsInAnsiLine } from './mentions'
 import {
   type ResultFooterAction,
   ResultFooterStripComponent,
@@ -31,6 +32,7 @@ import {
   type ExposureState,
   hasResultTab,
   type InspectorTab,
+  isTerminalRunStatus,
   type NarrowPane,
   PROSE_MAX_MEASURE,
   type ViewportBreakpoint,
@@ -313,13 +315,22 @@ export class InspectorTabBarComponent implements Component {
   }
 }
 
+interface RenderSheetOptions {
+  readonly knownAgentIds?: ReadonlySet<string>
+  readonly passive?: boolean
+  readonly showMentionsHeader?: boolean
+}
+
 function renderSheetLines(
   message: ChannelMessageView,
   width: number,
   theme: ExposureTheme,
+  options: RenderSheetOptions = {},
 ): string[] {
   const safeWidth = Math.max(1, Math.floor(width))
-  const isHighlighted = message.highlighted === true
+  const passive = options.passive === true
+  const showMentionsHeader = options.showMentionsHeader !== false
+  const isHighlighted = message.highlighted === true && !passive
   const surfaceBg = isHighlighted ? 'FILTRATION_SHEET_BG' : 'Z4'
   const borderGlyph = isHighlighted
     ? theme.style('▎', 'FILTRATION', undefined, { bold: true })
@@ -335,7 +346,10 @@ function renderSheetLines(
   const senderSuffix = message.harness
     ? ` · ${message.senderLabel} (${message.harness})`
     : ` · ${message.senderLabel}`
-  const topLeft = theme.style(`${badgeText}${senderSuffix}`, 'Z8')
+  const mentionsSuffix = showMentionsHeader
+    ? formatMentionsHeaderSuffix(message.mentions, theme, passive)
+    : ''
+  const topLeft = `${theme.style(`${badgeText}${senderSuffix}`, 'Z8')}${mentionsSuffix}`
   const topRightRaw = message.statusTag ?? message.ageLabel ?? ''
   const topRight = isHighlighted
     ? theme.style(topRightRaw, 'FILTRATION', undefined, { bold: true })
@@ -359,7 +373,13 @@ function renderSheetLines(
   })
   const bodyLines = md.render(proseWidth)
   for (const bodyLine of bodyLines) {
-    contentLines.push(theme.paintLine(bodyLine, innerWidth, surfaceBg))
+    const highlightedLine = highlightMentionsInAnsiLine(bodyLine, theme, {
+      bgToken: surfaceBg,
+      restoreFgToken: 'Z9',
+      ...(options.knownAgentIds !== undefined ? { knownAgentIds: options.knownAgentIds } : {}),
+      passive,
+    })
+    contentLines.push(theme.paintLine(highlightedLine, innerWidth, surfaceBg))
   }
 
   if (!framed) {
@@ -470,8 +490,16 @@ export class FindingsInspectorView implements Component {
         ),
       )
     } else {
+      const knownAgentIds = new Set(state.agents.map((agent) => agent.id))
+      const passive = state.readOnly === true || isTerminalRunStatus(state.status)
       for (const finding of state.findings) {
-        lines.push(...renderSheetLines(finding, safeWidth, theme))
+        lines.push(
+          ...renderSheetLines(finding, safeWidth, theme, {
+            knownAgentIds,
+            passive,
+            showMentionsHeader: true,
+          }),
+        )
       }
     }
 
@@ -536,8 +564,15 @@ export class DeadEndsInspectorView implements Component {
         ),
       )
     } else {
+      const knownAgentIds = new Set(state.agents.map((agent) => agent.id))
       for (const entry of state.deadEnds) {
-        lines.push(...renderSheetLines({ ...entry, isConflict: true }, safeWidth, theme))
+        lines.push(
+          ...renderSheetLines({ ...entry, isConflict: true }, safeWidth, theme, {
+            knownAgentIds,
+            passive: true,
+            showMentionsHeader: false,
+          }),
+        )
       }
     }
 

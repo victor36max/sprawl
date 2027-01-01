@@ -1,5 +1,10 @@
 import { afterEach, describe, expect, it } from 'vitest'
-import { MessageRouter, type WakeRequest } from '@/orchestrator/router'
+import { SprawlToolService } from '@/mcp/tool-service'
+import {
+  countWakeEligibleUnreadMessages,
+  MessageRouter,
+  type WakeRequest,
+} from '@/orchestrator/router'
 import { SprawlStore } from '@/store/index'
 
 const openStores: SprawlStore[] = []
@@ -253,14 +258,14 @@ describe('MessageRouter', () => {
     expect(router.onTurnComplete(a1.id)).toEqual({ action: 'sleep' })
     expect(wakes).toHaveLength(0)
 
-    // Once a real wake-eligible message arrives, the passive #dead-ends message is included too
+    // Once a real wake-eligible message arrives (explicit @a1 on #findings), the passive #dead-ends message is included too
     store.transitionAgentStatus(a1.id, 'sleeping')
     const finding = store.postChannelMessage({
       runId: run.id,
       channelId: channels.findings.id,
       senderAgentId: a2.id,
       senderLabel: 'a2 (pi)',
-      body: 'Breakthrough: use streaming index',
+      body: '@a1 Breakthrough: use streaming index',
     })
     router.routeMessagePosted({
       channel: channels.findings,
@@ -396,5 +401,451 @@ describe('MessageRouter', () => {
       expect(digest.message).not.toContain('Submitted proposal prop-1')
     }
     expect(router.hasPendingWork(a0.id)).toBe(false)
+  })
+
+  it('enforces selective #findings anti-storm routing, targeted cross-branch wakeups, passive reads, and 100% tool-service parity', async () => {
+    const store = createTestStore()
+    const { run, channels } = store.createRun({
+      id: 'run-router-antistorm',
+      prompt: 'Multi-branch selective wakeups',
+      mode: 'non-repo',
+      rootPath: '/tmp/test',
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 10,
+      maxConcurrent: 6,
+    })
+
+    const a0 = store.createAgent({
+      id: 'a0',
+      runId: run.id,
+      parentId: null,
+      depth: 0,
+      hypothesis: 'Lead',
+      angle: 'Coord',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'sleeping',
+      workspacePath: '/tmp/a0',
+      scopedChannelId: channels.rootScoped.id,
+    })
+    store.setChannelOwner(channels.rootScoped.id, a0.id)
+
+    const a1 = store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      parentId: 'a0',
+      depth: 1,
+      hypothesis: 'Branch 1',
+      angle: 'Angle 1',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'sleeping',
+      workspacePath: '/tmp/a1',
+      scopedChannelId: channels.rootScoped.id,
+    })
+    const a2 = store.createAgent({
+      id: 'a2',
+      runId: run.id,
+      parentId: 'a0',
+      depth: 1,
+      hypothesis: 'Branch 2',
+      angle: 'Angle 2',
+      profileName: 'claude',
+      harness: 'claude',
+      status: 'sleeping',
+      workspacePath: '/tmp/a2',
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    const chA1 = store.createScopedChannelForParent(run.id, a1.id)
+    const chA2 = store.createScopedChannelForParent(run.id, a2.id)
+
+    const a11 = store.createAgent({
+      id: 'a1.1',
+      runId: run.id,
+      parentId: a1.id,
+      depth: 2,
+      hypothesis: 'Sub 1.1',
+      angle: 'SubA 1.1',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'running',
+      workspacePath: '/tmp/a1.1',
+      scopedChannelId: chA1.id,
+    })
+    const a12 = store.createAgent({
+      id: 'a1.2',
+      runId: run.id,
+      parentId: a1.id,
+      depth: 2,
+      hypothesis: 'Sub 1.2',
+      angle: 'SubA 1.2',
+      profileName: 'codex',
+      harness: 'codex',
+      status: 'sleeping',
+      workspacePath: '/tmp/a1.2',
+      scopedChannelId: chA1.id,
+    })
+    const a21 = store.createAgent({
+      id: 'a2.1',
+      runId: run.id,
+      parentId: a2.id,
+      depth: 2,
+      hypothesis: 'Sub 2.1',
+      angle: 'SubA 2.1',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'sleeping',
+      workspacePath: '/tmp/a2.1',
+      scopedChannelId: chA2.id,
+    })
+    const a22 = store.createAgent({
+      id: 'a2.2',
+      runId: run.id,
+      parentId: a2.id,
+      depth: 2,
+      hypothesis: 'Sub 2.2',
+      angle: 'SubA 2.2',
+      profileName: 'claude',
+      harness: 'claude',
+      status: 'sleeping',
+      workspacePath: '/tmp/a2.2',
+      scopedChannelId: chA2.id,
+    })
+
+    const wakes: WakeRequest[] = []
+    const router = new MessageRouter({
+      store,
+      runId: run.id,
+      onWakeAgent: (req) => wakes.push(req),
+    })
+    const service = new SprawlToolService({ store })
+
+    // 1. Untargeted #findings from a1.1 wakes ONLY parent (a1) + a0; unrelated sleeping sibling/cousins stay asleep
+    const plainRes = await service.postMessage(
+      { runId: run.id, agentId: a11.id },
+      { channel: 'findings', body: 'Measured 38% reduction in L2 cache misses' },
+    )
+    const plainWoken = router.routeMessagePosted({
+      channel: channels.findings,
+      message: plainRes.message,
+      senderAgentId: a11.id,
+    })
+    expect(plainRes.wakeCandidateAgentIds.toSorted()).toEqual(['a0', 'a1'])
+    expect(plainWoken.toSorted()).toEqual(plainRes.wakeCandidateAgentIds.toSorted())
+    expect(countWakeEligibleUnreadMessages(store, a0.id)).toBe(1)
+    expect(countWakeEligibleUnreadMessages(store, a1.id)).toBe(1)
+    expect(countWakeEligibleUnreadMessages(store, a12.id)).toBe(0)
+    expect(countWakeEligibleUnreadMessages(store, a2.id)).toBe(0)
+    expect(countWakeEligibleUnreadMessages(store, a21.id)).toBe(0)
+    expect(countWakeEligibleUnreadMessages(store, a22.id)).toBe(0)
+    expect(router.hasPendingWork(a21.id)).toBe(false)
+    expect(router.drainWakeDigest(a21.id)).toEqual({ action: 'sleep' })
+
+    // 2. Explicit to: ['a2.1'] on #findings wakes a0 + parent a1 + targeted cousin a2.1 without waking a1.2, a2, a2.2
+    const targetedRes = await service.postMessage(
+      { runId: run.id, agentId: a11.id },
+      {
+        channel: 'findings',
+        to: ['a2.1'],
+        body: 'Can you verify this layout matches your decoder?',
+      },
+    )
+    expect(targetedRes.message.metadata).toEqual({
+      mentions: ['a2.1'],
+      wakeTargets: ['a2.1'],
+    })
+    const targetedWoken = router.routeMessagePosted({
+      channel: channels.findings,
+      message: targetedRes.message,
+      senderAgentId: a11.id,
+    })
+    expect(targetedRes.wakeCandidateAgentIds.toSorted()).toEqual(['a0', 'a1', 'a2.1'])
+    expect(targetedWoken.toSorted()).toEqual(targetedRes.wakeCandidateAgentIds.toSorted())
+    expect(countWakeEligibleUnreadMessages(store, a21.id)).toBe(1)
+    expect(countWakeEligibleUnreadMessages(store, a22.id)).toBe(0)
+
+    // When a2.1 drains its wake digest, it ALSO receives the earlier passive #findings message!
+    const a21Digest = router.drainWakeDigest(a21.id)
+    expect(a21Digest.action).toBe('send_turn')
+    if (a21Digest.action === 'send_turn') {
+      expect(a21Digest.message).toContain('Measured 38% reduction in L2 cache misses')
+      expect(a21Digest.message).toContain('Can you verify this layout matches your decoder?')
+    }
+    expect(countWakeEligibleUnreadMessages(store, a21.id)).toBe(0)
+
+    // 3. Cross-branch @a2.1 on scoped #cohort-a1 (unsubscribed by a2.1) bridges via enqueueDirectPrompt
+    const crossRes = await service.postMessage(
+      { runId: run.id, agentId: a11.id },
+      {
+        channel: 'scoped',
+        body: 'Quick cross-branch check with @a2.1 on framing header',
+      },
+    )
+    const crossWoken = router.routeMessagePosted({
+      channel: chA1,
+      message: crossRes.message,
+      senderAgentId: a11.id,
+    })
+    // Wakes subscribed cohort members (a1, a1.2) + bridged unsubscribed target a2.1 (NOT a0, a2, a2.2)
+    expect(crossRes.wakeCandidateAgentIds.toSorted()).toEqual(['a1', 'a1.2', 'a2.1'])
+    expect(crossWoken.toSorted()).toEqual(crossRes.wakeCandidateAgentIds.toSorted())
+    expect(router.hasPendingDirectPrompts(a21.id)).toBe(true)
+
+    // Replaying routeMessagePosted is idempotent (does not duplicate bridged prompt)
+    expect(
+      router.routeMessagePosted({
+        channel: chA1,
+        message: crossRes.message,
+        senderAgentId: a11.id,
+      }),
+    ).toEqual(['a1', 'a1.2'])
+
+    const bridgedDigest = router.drainWakeDigest(a21.id)
+    expect(bridgedDigest.action).toBe('send_turn')
+    if (bridgedDigest.action === 'send_turn') {
+      expect(bridgedDigest.directPrompts).toHaveLength(1)
+      expect(bridgedDigest.directPrompts[0]).toContain('#cohort-a1')
+      expect(bridgedDigest.directPrompts[0]).toContain('framing header')
+    }
+    // Watermark on #cohort-a1 was advanced for a2.1 upon consuming bridged prompt
+    expect(store.getMessageReadWatermark(a21.id, chA1.id)).toBe(crossRes.message.id)
+
+    // 4. @all / to: ['all'] on #findings broadcasts wakeups to all sleeping workers
+    const broadcastRes = await service.postMessage(
+      { runId: run.id, agentId: a11.id },
+      { channel: 'findings', body: '@all switch to v2 protocol header immediately' },
+    )
+    expect(broadcastRes.message.metadata).toEqual({
+      mentions: ['all'],
+      wakeAll: true,
+    })
+    const broadcastWoken = router.routeMessagePosted({
+      channel: channels.findings,
+      message: broadcastRes.message,
+      senderAgentId: a11.id,
+    })
+    expect(broadcastRes.wakeCandidateAgentIds.toSorted()).toEqual([
+      'a0',
+      'a1',
+      'a1.2',
+      'a2',
+      'a2.1',
+      'a2.2',
+    ])
+    expect(broadcastWoken.toSorted()).toEqual(broadcastRes.wakeCandidateAgentIds.toSorted())
+
+    // 5. #dead-ends with @a2.1 still never wakes anyone
+    const deadRes = await service.postMessage(
+      { runId: run.id, agentId: a11.id },
+      { channel: 'dead-ends', to: ['a2.1'], body: '@a2.1 approach X failed' },
+    )
+    expect(deadRes.wakeCandidateAgentIds).toEqual([])
+    expect(
+      router.routeMessagePosted({
+        channel: channels.deadEnds,
+        message: deadRes.message,
+        senderAgentId: a11.id,
+      }),
+    ).toEqual([])
+    expect(router.shouldChannelWakeAgent(a21, channels.deadEnds, deadRes.message)).toBe(false)
+  })
+
+  it('advances SQLite watermarks for dropped bridged cross-branch mentions on clearPendingDirectPrompts so interrupts leave no phantom @ badges', async () => {
+    const store = createTestStore()
+    const { run, channels } = store.createRun({
+      id: 'run-router-interrupt-bridge',
+      prompt: 'Interrupt cleanup for bridged cross-branch mentions',
+      mode: 'non-repo',
+      rootPath: '/tmp/test',
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 8,
+      maxConcurrent: 4,
+    })
+
+    const a0 = store.createAgent({
+      id: 'a0',
+      runId: run.id,
+      parentId: null,
+      depth: 0,
+      hypothesis: 'Lead',
+      angle: 'Lead',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'running',
+      workspacePath: '/tmp/a0',
+      scopedChannelId: channels.rootScoped.id,
+    })
+    store.setChannelOwner(channels.rootScoped.id, a0.id)
+
+    const a1 = store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      parentId: a0.id,
+      depth: 1,
+      hypothesis: 'Branch 1',
+      angle: 'B1',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'sleeping',
+      workspacePath: '/tmp/a1',
+      scopedChannelId: channels.rootScoped.id,
+    })
+    const chA1 = store.createScopedChannelForParent(run.id, a1.id)
+    const a11 = store.createAgent({
+      id: 'a1.1',
+      runId: run.id,
+      parentId: a1.id,
+      depth: 2,
+      hypothesis: 'Sub 1.1',
+      angle: 'S1.1',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'running',
+      workspacePath: '/tmp/a1.1',
+      scopedChannelId: chA1.id,
+    })
+
+    const router = new MessageRouter({ store, runId: run.id, onWakeAgent: () => {} })
+    router.markTurnStarted(a0.id)
+
+    // a1.1 mentions @lead on #cohort-a1 (a0 is not subscribed to #cohort-a1)
+    const msg = store.postChannelMessage({
+      runId: run.id,
+      channelId: chA1.id,
+      senderAgentId: a11.id,
+      senderLabel: 'a1.1 (pi)',
+      body: '@lead check invariant in cohort-a1',
+      metadata: { mentions: ['lead'], wakeTargets: ['a0'] },
+    })
+    router.routeMessagePosted({ channel: chA1, message: msg, senderAgentId: a11.id })
+
+    expect(router.hasPendingDirectPrompts(a0.id)).toBe(true)
+    expect(store.countUnreadMentionsForAgents(run.id, [a0.id]).get(a0.id)).toBe(1)
+
+    // User interrupts a0 -> clearPendingDirectPrompts discards bridged prompt AND clears watermark
+    router.clearPendingDirectPrompts(a0.id)
+
+    expect(router.hasPendingDirectPrompts(a0.id)).toBe(false)
+    expect(store.getMessageReadWatermark(a0.id, chA1.id)).toBe(msg.id)
+    expect(store.countUnreadMentionsForAgents(run.id, [a0.id]).get(a0.id)).toBeUndefined()
+
+    // Re-hydrating on a fresh router does not resurrect the interrupted prompt
+    const freshRouter = new MessageRouter({ store, runId: run.id, onWakeAgent: () => {} })
+    expect(freshRouter.rehydrateUnreadCrossBranchMentions()).toEqual([])
+  })
+
+  it('includes unread cross-branch scoped mentions in countWakeEligibleUnreadMessages and delivers unbridged SQLite mentions on turn boundary', () => {
+    const store = createTestStore()
+    const { run, channels } = store.createRun({
+      id: 'run-router-cross-unread-count',
+      prompt: 'Cross-branch unread count & delivery',
+      mode: 'non-repo',
+      rootPath: '/tmp/test',
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 10,
+      maxConcurrent: 4,
+    })
+
+    const a0 = store.createAgent({
+      id: 'a0',
+      runId: run.id,
+      parentId: null,
+      depth: 0,
+      hypothesis: 'Lead',
+      angle: 'Lead',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'sleeping',
+      workspacePath: '/tmp/a0',
+      scopedChannelId: channels.rootScoped.id,
+    })
+    store.setChannelOwner(channels.rootScoped.id, a0.id)
+
+    const a1 = store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      parentId: a0.id,
+      depth: 1,
+      hypothesis: 'Branch 1',
+      angle: 'B1',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'sleeping',
+      workspacePath: '/tmp/a1',
+      scopedChannelId: channels.rootScoped.id,
+    })
+    const a2 = store.createAgent({
+      id: 'a2',
+      runId: run.id,
+      parentId: a0.id,
+      depth: 1,
+      hypothesis: 'Branch 2',
+      angle: 'B2',
+      profileName: 'claude',
+      harness: 'claude',
+      status: 'sleeping',
+      workspacePath: '/tmp/a2',
+      scopedChannelId: channels.rootScoped.id,
+    })
+    const chA1 = store.createScopedChannelForParent(run.id, a1.id)
+    const chA2 = store.createScopedChannelForParent(run.id, a2.id)
+    const a11 = store.createAgent({
+      id: 'a1.1',
+      runId: run.id,
+      parentId: a1.id,
+      depth: 2,
+      hypothesis: 'Sub 1.1',
+      angle: 'S1.1',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'running',
+      workspacePath: '/tmp/a1.1',
+      scopedChannelId: chA1.id,
+    })
+    const a21 = store.createAgent({
+      id: 'a2.1',
+      runId: run.id,
+      parentId: a2.id,
+      depth: 2,
+      hypothesis: 'Sub 2.1',
+      angle: 'S2.1',
+      profileName: 'codex',
+      harness: 'codex',
+      status: 'sleeping',
+      workspacePath: '/tmp/a2.1',
+      scopedChannelId: chA2.id,
+    })
+
+    // Post directly to #cohort-a1 (simulating sprawl-ctl write before routeMessagePosted)
+    const crossMsg = store.postChannelMessage({
+      runId: run.id,
+      channelId: chA1.id,
+      senderAgentId: a11.id,
+      senderLabel: 'a1.1 (pi)',
+      body: 'Need @a2.1 and @lead to cross-check hash seed',
+      metadata: { mentions: ['a2.1', 'lead'], wakeTargets: ['a2.1', 'a0'] },
+    })
+
+    // Both unsubscribed targets see the unread cross-branch mention via countWakeEligibleUnreadMessages
+    expect(countWakeEligibleUnreadMessages(store, a21.id)).toBe(1)
+    expect(countWakeEligibleUnreadMessages(store, a0.id)).toBe(1)
+    expect(countWakeEligibleUnreadMessages(store, a2.id)).toBe(0)
+
+    // Even without routeMessagePosted, router.hasPendingWork & drainWakeDigest bridge, deliver, and watermark cleanly
+    const router = new MessageRouter({ store, runId: run.id, onWakeAgent: () => {} })
+    expect(router.hasPendingWork(a21.id)).toBe(true)
+    const digest = router.drainWakeDigest(a21.id)
+    expect(digest.action).toBe('send_turn')
+    if (digest.action === 'send_turn') {
+      expect(digest.directPrompts).toHaveLength(1)
+      expect(digest.directPrompts[0]).toContain('cross-check hash seed')
+    }
+    expect(store.getMessageReadWatermark(a21.id, chA1.id)).toBe(crossMsg.id)
+    expect(countWakeEligibleUnreadMessages(store, a21.id)).toBe(0)
+    expect(router.hasPendingWork(a21.id)).toBe(false)
   })
 })

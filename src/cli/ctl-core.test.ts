@@ -2,9 +2,15 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { z } from 'zod'
 import { CTL_NAME, CTL_VERSION, formatCtlHelp, main, runCtl } from '@/cli/ctl-core'
+import { ProposalEvaluator } from '@/orchestrator/evaluator'
 import { ProfileHealthTracker } from '@/orchestrator/profile-health'
+import { reconcileStoreEvents } from '@/orchestrator/recovery'
+import { MessageRouter, type WakeRequest } from '@/orchestrator/router'
+import { SwarmWatchdog } from '@/orchestrator/watchdog'
 import { SprawlStore } from '@/store/index'
+import { createWorkspaceManager, detectWorkspace } from '@/workspace/index'
 
 const tempDirs: string[] = []
 const openStores: SprawlStore[] = []
@@ -317,5 +323,230 @@ describe('ctl-core', () => {
 
     // Zero #dead-ends entries created
     expect(store.listChannelMessages(run.id, channels.deadEnds.id)).toEqual([])
+  })
+
+  it('supports sprawl-ctl post-message --to with 100% WAL reconciliation parity with MessageRouter including cross-branch bridging', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'sprawl-ctl-mentions-'))
+    tempDirs.push(dir)
+    const detection = await detectWorkspace(dir)
+    const wm = createWorkspaceManager({ runId: 'ctl-mentions-run', detection })
+    await wm.init()
+    const dbPath = join(wm.directories.runDir, 'state.db')
+
+    const store = SprawlStore.open(dbPath)
+    openStores.push(store)
+
+    const { run, channels } = store.createRun({
+      id: 'ctl-mentions-run',
+      prompt: 'Cross-branch WAL mention reconciliation',
+      mode: 'non-repo',
+      rootPath: dir,
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 8,
+      maxConcurrent: 4,
+    })
+
+    store.createAgent({
+      id: 'a0',
+      runId: run.id,
+      parentId: null,
+      depth: 0,
+      hypothesis: 'Lead',
+      angle: 'Coord',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'sleeping',
+      workspacePath: join(dir, 'a0'),
+      scopedChannelId: channels.rootScoped.id,
+    })
+    store.setChannelOwner(channels.rootScoped.id, 'a0')
+
+    store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      parentId: 'a0',
+      depth: 1,
+      hypothesis: 'Branch 1',
+      angle: 'Angle 1',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'running',
+      workspacePath: join(dir, 'a1'),
+      scopedChannelId: channels.rootScoped.id,
+    })
+    store.createAgent({
+      id: 'a2',
+      runId: run.id,
+      parentId: 'a0',
+      depth: 1,
+      hypothesis: 'Branch 2',
+      angle: 'Angle 2',
+      profileName: 'claude',
+      harness: 'claude',
+      status: 'sleeping',
+      workspacePath: join(dir, 'a2'),
+      scopedChannelId: channels.rootScoped.id,
+    })
+    const chA2 = store.createScopedChannelForParent(run.id, 'a2')
+    store.createAgent({
+      id: 'a2.1',
+      runId: run.id,
+      parentId: 'a2',
+      depth: 2,
+      hypothesis: 'Cousin 2.1',
+      angle: 'Cousin angle 2.1',
+      profileName: 'codex',
+      harness: 'codex',
+      status: 'sleeping',
+      workspacePath: join(dir, 'a2.1'),
+      scopedChannelId: chA2.id,
+    })
+    store.createAgent({
+      id: 'a2.2',
+      runId: run.id,
+      parentId: 'a2',
+      depth: 2,
+      hypothesis: 'Cousin 2.2',
+      angle: 'Cousin angle 2.2',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'sleeping',
+      workspacePath: join(dir, 'a2.2'),
+      scopedChannelId: chA2.id,
+    })
+
+    const wakes: WakeRequest[] = []
+    const router = new MessageRouter({
+      store,
+      runId: run.id,
+      onWakeAgent: (req) => wakes.push(req),
+    })
+    const wd = new SwarmWatchdog({ store, runId: run.id, startedAtMs: 0 })
+    const evaluator = new ProposalEvaluator({
+      runId: run.id,
+      store,
+      router,
+      watchdog: wd,
+      callbacks: {
+        emit: () => {},
+        isRunActive: () => true,
+        onScheduleWake: () => {},
+        onRequestQuiescenceCheck: () => {},
+        onImmediateWinner: async () => {},
+      },
+    })
+
+    let lastEventId = 0
+    const envA1 = {
+      SPRAWL_DB_PATH: dbPath,
+      SPRAWL_RUN_ID: run.id,
+      SPRAWL_AGENT_ID: 'a1',
+    }
+
+    const postResultSchema = z.object({
+      ok: z.boolean(),
+      wakeCandidateAgentIds: z.array(z.string()),
+      message: z.object({
+        metadata: z.record(z.string(), z.unknown()).nullable(),
+      }),
+    })
+
+    // 1. Out-of-process sprawl-ctl post-message to #findings with --to a2.1
+    const res1 = await runCtl(
+      [
+        'post-message',
+        '--channel',
+        'findings',
+        '--to',
+        'a2.1',
+        '--body',
+        'Benchmark invariant verified',
+        '--json',
+      ],
+      { env: envA1 },
+    )
+    expect(res1.exitCode).toBe(0)
+    const parsed1 = postResultSchema.parse(JSON.parse(res1.stdout))
+    expect(parsed1.ok).toBe(true)
+    expect(parsed1.message.metadata).toEqual({
+      mentions: ['a2.1'],
+      wakeTargets: ['a2.1'],
+    })
+    expect(parsed1.wakeCandidateAgentIds.toSorted()).toEqual(['a0', 'a2.1'])
+
+    wakes.length = 0
+    lastEventId = await reconcileStoreEvents({
+      runId: run.id,
+      store,
+      workspaceManager: wm,
+      router,
+      watchdog: wd,
+      evaluator,
+      handledEventIds: new Set<number>(),
+      lastProcessedEventId: lastEventId,
+      scheduleLaunch: () => {},
+      terminatePruned: async () => {},
+    })
+    expect(wakes.map((w) => w.agentId).toSorted()).toEqual(parsed1.wakeCandidateAgentIds.toSorted())
+
+    // 2. Out-of-process cross-branch scoped post --to a2.1 bridges to unsubscribed a2.1 via WAL reconciliation
+    const res2 = await runCtl(
+      [
+        'post-message',
+        '--channel',
+        'scoped',
+        '--to',
+        'a2.1',
+        '--body',
+        'Please check #root framing note',
+        '--json',
+      ],
+      { env: envA1 },
+    )
+    expect(res2.exitCode).toBe(0)
+    const parsed2 = postResultSchema.parse(JSON.parse(res2.stdout))
+    expect(parsed2.wakeCandidateAgentIds.toSorted()).toEqual(['a0', 'a2', 'a2.1'])
+
+    wakes.length = 0
+    lastEventId = await reconcileStoreEvents({
+      runId: run.id,
+      store,
+      workspaceManager: wm,
+      router,
+      watchdog: wd,
+      evaluator,
+      handledEventIds: new Set<number>(),
+      lastProcessedEventId: lastEventId,
+      scheduleLaunch: () => {},
+      terminatePruned: async () => {},
+    })
+    expect(wakes.map((w) => w.agentId).toSorted()).toEqual(parsed2.wakeCandidateAgentIds.toSorted())
+    expect(router.hasPendingDirectPrompts('a2.1')).toBe(true)
+
+    // 3. Comma-separated --to a2.1,a2.2 and help output check
+    const res3 = await runCtl(
+      [
+        'post-message',
+        '--channel',
+        'findings',
+        '--to=a2.1,a2.2',
+        '--body',
+        'Both cousins check this',
+        '--json',
+      ],
+      { env: envA1 },
+    )
+    expect(res3.exitCode).toBe(0)
+    const parsed3 = postResultSchema.parse(JSON.parse(res3.stdout))
+    expect(parsed3.wakeCandidateAgentIds.toSorted()).toEqual(['a0', 'a2.1', 'a2.2'])
+    expect(formatCtlHelp()).toContain('--to <target...>')
+
+    // Empty comma-only --to fails cleanly
+    const badTo = await runCtl(
+      ['post-message', '--channel', 'findings', '--to=,', '--body', 'hi', '--json'],
+      { env: envA1 },
+    )
+    expect(badTo.exitCode).toBe(1)
   })
 })

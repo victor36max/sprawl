@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest'
+import { countWakeEligibleUnreadMessages } from '@/orchestrator/router'
 import { SwarmWatchdog } from '@/orchestrator/watchdog'
 import { SprawlStore } from '@/store/index'
 
@@ -2093,5 +2094,144 @@ describe('SwarmWatchdog', () => {
     expect(numericSweep.stalls).toHaveLength(1)
     expect(numericSweep.stalls[0]?.agent.id).toBe(numLead.id)
     expect(numericSweep.stalls[0]?.reason).toBe('time_budget_exceeded')
+  })
+
+  it('recognizes unread cross-branch scoped mentions in evaluateCleanExit and isCoordinatorActive', () => {
+    const store = createTestStore()
+    const { run, channels } = store.createRun({
+      id: 'wd-cross-branch-mentions',
+      prompt: 'Cross-branch watchdog awareness',
+      mode: 'non-repo',
+      rootPath: '/tmp/wd-cross-branch',
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 10,
+      maxConcurrent: 4,
+    })
+
+    const a0 = store.createAgent({
+      id: 'a0',
+      runId: run.id,
+      parentId: null,
+      depth: 0,
+      hypothesis: 'Lead',
+      angle: 'Lead',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'sleeping',
+      workspacePath: '/tmp/a0',
+      scopedChannelId: channels.rootScoped.id,
+    })
+    store.setChannelOwner(channels.rootScoped.id, a0.id)
+
+    const a1 = store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      parentId: a0.id,
+      depth: 1,
+      hypothesis: 'Branch 1',
+      angle: 'B1',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'completed',
+      workspacePath: '/tmp/a1',
+      scopedChannelId: channels.rootScoped.id,
+    })
+    const a2 = store.createAgent({
+      id: 'a2',
+      runId: run.id,
+      parentId: a0.id,
+      depth: 1,
+      hypothesis: 'Branch 2',
+      angle: 'B2',
+      profileName: 'claude',
+      harness: 'claude',
+      status: 'completed',
+      workspacePath: '/tmp/a2',
+      scopedChannelId: channels.rootScoped.id,
+    })
+    const chA1 = store.createScopedChannelForParent(run.id, a1.id)
+    const chA2 = store.createScopedChannelForParent(run.id, a2.id)
+
+    const a11 = store.createAgent({
+      id: 'a1.1',
+      runId: run.id,
+      parentId: a1.id,
+      depth: 2,
+      hypothesis: 'Sub 1.1',
+      angle: 'S1.1',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'sleeping',
+      workspacePath: '/tmp/a1.1',
+      scopedChannelId: chA1.id,
+    })
+    const a21 = store.createAgent({
+      id: 'a2.1',
+      runId: run.id,
+      parentId: a2.id,
+      depth: 2,
+      hypothesis: 'Sub 2.1',
+      angle: 'S2.1',
+      profileName: 'codex',
+      harness: 'codex',
+      status: 'sleeping',
+      workspacePath: '/tmp/a2.1',
+      scopedChannelId: chA2.id,
+    })
+
+    // Mark a1.1 as having delivered findings earlier (so it relies on a0 being active)
+    const finding = store.postChannelMessage({
+      runId: run.id,
+      channelId: channels.findings.id,
+      senderAgentId: a11.id,
+      senderLabel: 'a1.1 (pi)',
+      body: 'Verified benchmark findings',
+    })
+    store.advanceMessageReadWatermark(a0.id, channels.findings.id, finding.id)
+    store.advanceMessageReadWatermark(a21.id, channels.findings.id, finding.id)
+
+    // Cross-branch scoped mention on #cohort-a1 targeting both unsubscribed a2.1 and unsubscribed a0
+    const crossMsg = store.postChannelMessage({
+      runId: run.id,
+      channelId: chA1.id,
+      senderAgentId: a11.id,
+      senderLabel: 'a1.1 (pi)',
+      body: 'Need @a2.1 and @a0 to inspect cohort-a1 result',
+      metadata: { mentions: ['a2.1', 'a0'], wakeTargets: ['a2.1', 'a0'] },
+    })
+
+    expect(countWakeEligibleUnreadMessages(store, a21.id)).toBe(1)
+    expect(countWakeEligibleUnreadMessages(store, a0.id)).toBe(1)
+
+    const wd = new SwarmWatchdog({
+      store,
+      runId: run.id,
+      startedAtMs: 0,
+      nowMs: () => 5_000,
+    })
+    wd.registerAgent(a0.id)
+    wd.registerAgent(a11.id)
+    wd.registerAgent(a21.id)
+
+    // 1. evaluateCleanExit must NOT stall a2.1 while it has a pending cross-branch mention
+    expect(wd.evaluateCleanExit(a21.id)).toBeNull()
+
+    // 2. evaluateCleanExit must NOT stall delivered child a1.1 while sleeping coordinator a0 has a pending cross-branch mention
+    expect(wd.evaluateCleanExit(a11.id)).toBeNull()
+
+    // 3. Once watermarks are consumed, both clean exits DO trigger stall detection
+    store.advanceMessageReadWatermark(a21.id, chA1.id, crossMsg.id)
+    store.advanceMessageReadWatermark(a0.id, chA1.id, crossMsg.id)
+    expect(countWakeEligibleUnreadMessages(store, a21.id)).toBe(0)
+    expect(countWakeEligibleUnreadMessages(store, a0.id)).toBe(0)
+
+    const a21Stall = wd.evaluateCleanExit(a21.id)
+    expect(a21Stall?.reason).toBe('clean_exit_unresolved')
+    expect(a21Stall?.agent.id).toBe(a21.id)
+
+    const a11Stall = wd.evaluateCleanExit(a11.id)
+    expect(a11Stall?.reason).toBe('clean_exit_unresolved')
+    expect(a11Stall?.agent.id).toBe(a11.id)
   })
 })

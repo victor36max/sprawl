@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { createAgent } from '@/store/agent-repo'
 import {
   advanceMessageReadWatermark,
+  countUnreadMentionsForAgents,
   countUnreadMessages,
   createScopedChannelForParent,
   getChannelByName,
@@ -9,6 +10,8 @@ import {
   getMessageReadWatermark,
   getSubscribedChannelsForAgent,
   listChannelMessages,
+  listUnreadChannelMessages,
+  listUnreadCrossBranchMentions,
   postMessage,
   readMessages,
   setChannelOwner,
@@ -298,6 +301,111 @@ describe('channel and message repository: subscriptions and atomic watermarks', 
       expect(() => setChannelOwner(db, channels.rootScoped.id, 'missing-agent')).toThrow(
         StoreNotFoundError,
       )
+    } finally {
+      db.close()
+    }
+  })
+
+  it('lists unread subscribed messages without advancing watermarks and counts unread explicit mentions across channels', () => {
+    const { db, run, channels, parent, sibling, child } = setupRunWithCohort()
+    try {
+      const m1 = postMessage(db, {
+        runId: run.id,
+        channelId: channels.findings.id,
+        senderAgentId: parent.id,
+        senderLabel: 'a1',
+        body: 'Ping @a2 on #findings',
+        metadata: { mentions: [sibling.id], wakeTargets: [sibling.id] },
+      })
+      postMessage(db, {
+        runId: run.id,
+        channelId: channels.deadEnds.id,
+        senderAgentId: parent.id,
+        senderLabel: 'a1',
+        body: 'Dead end @a2 should not count',
+        metadata: { mentions: [sibling.id], wakeTargets: [sibling.id] },
+      })
+      postMessage(db, {
+        runId: run.id,
+        channelId: channels.findings.id,
+        senderAgentId: parent.id,
+        senderLabel: 'a1',
+        body: 'Informational notice for @a2',
+        metadata: { mentions: [sibling.id], wakeTargets: [sibling.id], nonWake: true },
+      })
+      const mCross = postMessage(db, {
+        runId: run.id,
+        channelId: channels.rootScoped.id,
+        senderAgentId: sibling.id,
+        senderLabel: 'a2',
+        body: 'Cross-branch ping @a1.1',
+        metadata: { mentions: [child.id], wakeTargets: [child.id] },
+      })
+
+      const unread = listUnreadChannelMessages(db, sibling.id, {
+        excludeDeadEnds: true,
+        excludeNonWake: true,
+      })
+      expect(unread.map((entry) => entry.message.id)).toEqual([m1.id])
+      // Watermark was NOT advanced by listUnreadChannelMessages
+      expect(getMessageReadWatermark(db, sibling.id, channels.findings.id)).toBe(0)
+
+      const counts = countUnreadMentionsForAgents(db, run.id, [sibling.id, child.id, parent.id])
+      expect(counts.get(sibling.id)).toBe(1)
+      expect(counts.get(child.id)).toBe(1)
+      expect(counts.get(parent.id)).toBeUndefined()
+
+      // listUnreadCrossBranchMentions supports both run-wide and agentId-filtered scans
+      const allCross = listUnreadCrossBranchMentions(db, run.id)
+      expect(allCross.map((entry) => `${entry.targetAgentId}:${String(entry.message.id)}`)).toEqual(
+        [`${child.id}:${String(mCross.id)}`],
+      )
+      expect(listUnreadCrossBranchMentions(db, run.id, { agentId: child.id })).toHaveLength(1)
+      expect(listUnreadCrossBranchMentions(db, run.id, { agentId: sibling.id })).toEqual([])
+
+      // human_follow_up (nonWake) and single-agent human_steer mentioning @a1.1 in prose never create
+      // phantom unread badges or cross-branch wake entries for a1.1
+      postMessage(db, {
+        runId: run.id,
+        channelId: channels.rootScoped.id,
+        senderAgentId: null,
+        senderLabel: 'human',
+        body: 'Follow-up referencing @a1.1 in prose',
+        metadata: { kind: 'human_follow_up', targetAgentId: parent.id, nonWake: true },
+      })
+      postMessage(db, {
+        runId: run.id,
+        channelId: channels.rootScoped.id,
+        senderAgentId: null,
+        senderLabel: 'human',
+        body: 'Private steer for a1 mentioning @a1.1 in prose',
+        metadata: {
+          kind: 'human_steer',
+          scope: 'agent',
+          targetAgentId: parent.id,
+          wakeTargets: [parent.id],
+        },
+      })
+      const countsWithHumanMsgs = countUnreadMentionsForAgents(db, run.id, [
+        sibling.id,
+        child.id,
+        parent.id,
+      ])
+      expect(countsWithHumanMsgs.get(child.id)).toBe(1) // still only mCross
+      expect(countsWithHumanMsgs.get(parent.id)).toBe(1) // single-agent human_steer targeting parent
+      expect(listUnreadCrossBranchMentions(db, run.id, { agentId: child.id })).toHaveLength(1)
+
+      // Reading messages clears sibling's unread mention; advancing bridged watermark clears child's
+      readMessages(db, { agentId: sibling.id, unreadOnly: true })
+      readMessages(db, { agentId: parent.id, unreadOnly: true })
+      advanceMessageReadWatermark(db, child.id, channels.rootScoped.id, mCross.id)
+      const afterCounts = countUnreadMentionsForAgents(db, run.id, [
+        sibling.id,
+        child.id,
+        parent.id,
+      ])
+      expect(afterCounts.size).toBe(0)
+      expect(listUnreadCrossBranchMentions(db, run.id)).toEqual([])
     } finally {
       db.close()
     }

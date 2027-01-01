@@ -1,12 +1,19 @@
 import { randomUUID } from 'node:crypto'
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite'
-import { getAgent } from '@/store/agent-repo'
+import { getAgent, listAgentsByRun } from '@/store/agent-repo'
 import { withTransaction } from '@/store/database'
+import {
+  buildRunAddressingContext,
+  extractMessageWakeTargeting,
+  isAgentSubscribedToChannel,
+} from '@/store/mentions'
 import { mapChannelRow, mapMessageReadRow, mapMessageRow } from '@/store/row-mappers'
 import {
   StoreNotFoundError,
   StoreValidationError,
+  TERMINAL_AGENT_STATUSES,
   nowIso,
+  type AgentRecord,
   type ChannelKind,
   type ChannelRecord,
   type Clock,
@@ -452,4 +459,246 @@ export function listChannelMessages(
     .prepare('SELECT * FROM messages WHERE run_id = ? AND channel_id = ? ORDER BY id ASC')
     .all(runId, channelId)
     .map((row) => mapMessageRow(row))
+}
+
+export interface UnreadChannelMessage {
+  readonly channel: ChannelRecord
+  readonly message: MessageRecord
+}
+
+/**
+ * Lists unread messages across `agentId`'s subscribed channels without advancing read watermarks.
+ * Used by `countWakeEligibleUnreadMessages` to evaluate per-message selective wake eligibility.
+ */
+export function listUnreadChannelMessages(
+  db: DatabaseSync,
+  agentId: string,
+  options: {
+    readonly excludeDeadEnds?: boolean
+    readonly excludeNonWake?: boolean
+  } = {},
+): UnreadChannelMessage[] {
+  const excludeDeadEnds = options.excludeDeadEnds ?? false
+  const excludeNonWake = options.excludeNonWake ?? false
+  const subscribed = getSubscribedChannelsForAgent(db, agentId)
+  const channels = excludeDeadEnds
+    ? subscribed.filter((channel) => channel.kind !== 'dead_ends')
+    : subscribed
+  if (channels.length === 0) {
+    return []
+  }
+
+  const channelById = new Map<string, ChannelRecord>()
+  const channelIds: string[] = []
+  for (const channel of channels) {
+    channelById.set(channel.id, channel)
+    channelIds.push(channel.id)
+  }
+
+  const placeholders = channelIds.map(() => '?').join(', ')
+  const nonWakeClause = excludeNonWake
+    ? "AND COALESCE(json_extract(m.metadata_json, '$.nonWake'), 0) != 1"
+    : ''
+
+  const rows = db
+    .prepare(
+      `SELECT m.*
+       FROM messages m
+       LEFT JOIN message_reads mr
+         ON mr.channel_id = m.channel_id AND mr.agent_id = ?
+       WHERE m.channel_id IN (${placeholders})
+         AND m.id > COALESCE(mr.last_read_message_id, 0)
+         AND (m.sender_agent_id IS NULL OR m.sender_agent_id != ?)
+         ${nonWakeClause}
+       ORDER BY m.id ASC`,
+    )
+    .all(agentId, ...channelIds, agentId)
+
+  const results: UnreadChannelMessage[] = []
+  for (const row of rows) {
+    const message = mapMessageRow(row)
+    const channel = channelById.get(message.channelId)
+    if (channel !== undefined) {
+      results.push({ channel, message })
+    }
+  }
+  return results
+}
+
+function loadMessageReadWatermarks(
+  db: DatabaseSync,
+  agentIds: readonly string[],
+): Map<string, Map<string, number>> {
+  const watermarks = new Map<string, Map<string, number>>()
+  if (agentIds.length === 0) {
+    return watermarks
+  }
+
+  const placeholders = agentIds.map(() => '?').join(', ')
+  const watermarkRows = db
+    .prepare(
+      `SELECT agent_id, channel_id, last_read_message_id
+       FROM message_reads
+       WHERE agent_id IN (${placeholders})`,
+    )
+    .all(...agentIds)
+
+  for (const row of watermarkRows) {
+    const aId = row['agent_id']
+    const cId = row['channel_id']
+    const lastRead = row['last_read_message_id']
+    if (typeof aId === 'string' && typeof cId === 'string' && typeof lastRead === 'number') {
+      let byChannel = watermarks.get(aId)
+      if (byChannel === undefined) {
+        byChannel = new Map<string, number>()
+        watermarks.set(aId, byChannel)
+      }
+      byChannel.set(cId, lastRead)
+    }
+  }
+  return watermarks
+}
+
+export interface UnreadCrossBranchMention {
+  readonly targetAgentId: string
+  readonly channel: ChannelRecord
+  readonly message: MessageRecord
+}
+
+interface ScanUnreadMentionsParams {
+  readonly db: DatabaseSync
+  readonly runId: string
+  readonly targetAgentIds: readonly string[]
+  readonly channelFilter: 'non_dead_ends' | 'scoped'
+  readonly crossBranchOnly: boolean
+  readonly runAgents?: readonly AgentRecord[]
+}
+
+function scanUnreadMentions(params: ScanUnreadMentionsParams): UnreadCrossBranchMention[] {
+  const { db, runId, targetAgentIds, channelFilter, crossBranchOnly } = params
+  if (targetAgentIds.length === 0) {
+    return []
+  }
+
+  const runAgents = params.runAgents ?? listAgentsByRun(db, runId)
+  const { agentById, knownAgentIds, leadAgentId } = buildRunAddressingContext(runAgents)
+
+  const channels =
+    channelFilter === 'scoped'
+      ? getChannelsByRun(db, runId, 'scoped')
+      : getChannelsByRun(db, runId).filter((channel) => channel.kind !== 'dead_ends')
+  if (channels.length === 0) {
+    return []
+  }
+
+  const channelById = new Map(channels.map((channel) => [channel.id, channel]))
+  const channelWhereClause =
+    channelFilter === 'scoped' ? "c.kind = 'scoped'" : "c.kind != 'dead_ends'"
+
+  const candidateRows = db
+    .prepare(
+      `SELECT m.*
+       FROM messages m
+       INNER JOIN channels c ON c.id = m.channel_id
+       WHERE m.run_id = ?
+         AND ${channelWhereClause}
+         AND COALESCE(json_extract(m.metadata_json, '$.nonWake'), 0) != 1
+         AND (m.metadata_json IS NOT NULL OR instr(m.body, '@') > 0)
+       ORDER BY m.id ASC`,
+    )
+    .all(runId)
+
+  if (candidateRows.length === 0) {
+    return []
+  }
+
+  const watermarks = loadMessageReadWatermarks(db, targetAgentIds)
+  const targetAgentSet = new Set(targetAgentIds)
+  const results: UnreadCrossBranchMention[] = []
+
+  for (const row of candidateRows) {
+    const message = mapMessageRow(row)
+    const channel = channelById.get(message.channelId)
+    if (channel === undefined) {
+      continue
+    }
+    const sender =
+      message.senderAgentId !== null ? (agentById.get(message.senderAgentId) ?? null) : null
+    const targeting = extractMessageWakeTargeting(message, sender, knownAgentIds, leadAgentId)
+    if (targeting.wakeTargets.size === 0) {
+      continue
+    }
+
+    for (const targetId of targeting.wakeTargets) {
+      if (!targetAgentSet.has(targetId) || message.senderAgentId === targetId) {
+        continue
+      }
+      if (crossBranchOnly) {
+        const target = agentById.get(targetId)
+        if (target === undefined || isAgentSubscribedToChannel(target, channel)) {
+          continue
+        }
+      }
+      const lastRead = watermarks.get(targetId)?.get(channel.id) ?? 0
+      if (message.id > lastRead) {
+        results.push({ targetAgentId: targetId, channel, message })
+      }
+    }
+  }
+
+  return results
+}
+
+/**
+ * Counts unread explicit `@mention` / `to` messages targeting each requested agent ID
+ * across all non-`#dead-ends`, non-`nonWake` channels in `runId`.
+ */
+export function countUnreadMentionsForAgents(
+  db: DatabaseSync,
+  runId: string,
+  agentIds: readonly string[],
+): Map<string, number> {
+  const counts = new Map<string, number>()
+  const unread = scanUnreadMentions({
+    db,
+    runId,
+    targetAgentIds: agentIds,
+    channelFilter: 'non_dead_ends',
+    crossBranchOnly: false,
+  })
+  for (const entry of unread) {
+    counts.set(entry.targetAgentId, (counts.get(entry.targetAgentId) ?? 0) + 1)
+  }
+  return counts
+}
+
+/**
+ * Lists unread scoped-channel `@mention` / `to` messages targeting non-terminal workers
+ * that are not subscribed to that scoped channel. Used on `sprawl resume` to re-hydrate
+ * bridged cross-branch wake prompts and by `countWakeEligibleUnreadMessages` for watchdog
+ * and turn-boundary checks.
+ */
+export function listUnreadCrossBranchMentions(
+  db: DatabaseSync,
+  runId: string,
+  options?: { readonly agentId?: string },
+): UnreadCrossBranchMention[] {
+  const runAgents = listAgentsByRun(db, runId)
+  const targetAgentIds = runAgents
+    .filter(
+      (agent) =>
+        agent.role === 'worker' &&
+        !TERMINAL_AGENT_STATUSES.has(agent.status) &&
+        (options?.agentId === undefined || agent.id === options.agentId),
+    )
+    .map((agent) => agent.id)
+
+  return scanUnreadMentions({
+    db,
+    runId,
+    targetAgentIds,
+    channelFilter: 'scoped',
+    crossBranchOnly: true,
+    runAgents,
+  })
 }

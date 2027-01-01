@@ -246,6 +246,8 @@ export function projectStoreChannels(params: {
               ? 'GLOBAL'
               : channel.name.toUpperCase()
 
+    const mentions = readStringArray(meta?.['mentions'])
+
     const base: ChannelMessageView = {
       id: msg.id,
       channelKind: channel.kind,
@@ -261,6 +263,7 @@ export function projectStoreChannels(params: {
       createdAt: msg.createdAt,
       ageLabel: `${formatRelativeAge(msg.createdAt, params.nowMs)} ago`,
       ...(clockTime !== undefined ? { clockTime } : {}),
+      ...(mentions.length > 0 ? { mentions } : {}),
     }
 
     if (isFinding || isDeadEnd) {
@@ -850,6 +853,20 @@ export function hydratePersistedDeliverableSummary(params: {
   }
 }
 
+export function computeWaitingUnreadMentions(
+  store: SprawlStore,
+  runId: string,
+  workers: readonly AgentRecord[],
+): ReadonlyMap<string, number> {
+  const waitingIds = workers
+    .filter((agent) => agent.status === 'sleeping' || agent.status === 'queued')
+    .map((agent) => agent.id)
+  if (waitingIds.length === 0) {
+    return new Map<string, number>()
+  }
+  return store.countUnreadMentionsForAgents(runId, waitingIds)
+}
+
 export function buildReadOnlyInspectState(
   store: SprawlStore,
   runDir: RunDirectory,
@@ -866,6 +883,7 @@ export function buildReadOnlyInspectState(
   const winnerProposal =
     run.winnerProposalId !== null ? store.getProposal(run.winnerProposalId) : null
   const leadingAgentId = winnerProposal?.agentId ?? null
+  const unreadMentionsByAgent = computeWaitingUnreadMentions(store, run.id, workers)
 
   let currentDepth = 0
   const agents: AgentNodeView[] = workers.map((agent) => {
@@ -874,6 +892,7 @@ export function buildReadOnlyInspectState(
     }
     const scopedChannelName =
       agent.scopedChannelId !== null ? channelNameById.get(agent.scopedChannelId) : undefined
+    const unreadMentions = unreadMentionsByAgent.get(agent.id)
     return {
       id: agent.id,
       parentId: agent.parentId,
@@ -887,6 +906,7 @@ export function buildReadOnlyInspectState(
       ageLabel: formatRelativeAge(agent.lastActivityAt, nowMs),
       ...(agent.scopedChannelId !== null ? { scopedChannelId: agent.scopedChannelId } : {}),
       ...(scopedChannelName !== undefined ? { scopedChannelName } : {}),
+      ...(unreadMentions !== undefined && unreadMentions > 0 ? { unreadMentions } : {}),
     }
   })
 

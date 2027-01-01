@@ -78,7 +78,7 @@ export function createAgentMcpServer(
     'post_message',
     {
       description:
-        'Post a message to a sprawl message board channel ("scoped", "children", "findings", "dead-ends", or "global"). Marks the message read for the sender and notifies subscribed sleeping agents.',
+        'Post a message to a sprawl message board channel ("scoped", "children", "findings", "dead-ends", or "global"). Optionally address peers via `to` (agent IDs, "parent", "lead", "all") or inline `@agentId` / `@all` in `body`. On `#findings`, only the sender\'s parent, `a0`, and explicitly targeted/mentioned agents wake unless `@all` / `to: ["all"]` is used.',
       inputSchema: postMessageInputSchema.shape,
     },
     async (args) =>
@@ -86,6 +86,7 @@ export function createAgentMcpServer(
         service.postMessage(context, {
           channel: args.channel,
           body: args.body,
+          ...(args.to !== undefined ? { to: args.to } : {}),
           ...(args.metadata !== undefined ? { metadata: args.metadata } : {}),
         }),
       ),

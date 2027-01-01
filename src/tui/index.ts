@@ -126,6 +126,11 @@ export {
   LineageTreeRowsComponent,
 } from './lineage-tree'
 export {
+  formatMentionsHeaderSuffix,
+  highlightMentionsInAnsiLine,
+  type HighlightMentionsOptions,
+} from './mentions'
+export {
   BottomActionRailComponent,
   type PruneConfirmCallbacks,
   PruneConfirmBarComponent,

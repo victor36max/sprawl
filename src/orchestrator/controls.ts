@@ -493,7 +493,9 @@ export function steerRun(params: {
     metadata: {
       kind: 'human_steer',
       scope: target.scope,
-      ...(target.scope === 'agent' ? { targetAgentId: target.agentId } : {}),
+      ...(target.scope === 'agent'
+        ? { targetAgentId: target.agentId, wakeTargets: [target.agentId] }
+        : {}),
     },
   })
 

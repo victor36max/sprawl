@@ -495,4 +495,112 @@ describe('ChatTimelineView & ChatHeaderStripComponent', () => {
     expect(readOnlyOutput).not.toContain(filtrationBg)
     expect(readOnlyOutput).not.toContain(filtrationSheetBg)
   })
+
+  it('highlights inline @agentId mentions and explicit target header suffixes cleanly in Chat across 60/90/140 cols and NO_COLOR', () => {
+    const state = makeChatState({
+      channelMessages: [
+        {
+          id: 50,
+          channelKind: 'scoped',
+          agentId: 'a1',
+          senderLabel: 'a1 (claude)',
+          harness: 'claude',
+          badge: '#ROOT',
+          mentions: ['a2'],
+          body: 'Hey @a2 please cross-check wraparound bounds.',
+          createdAt: '2027-01-01T11:15:00.000Z',
+          clockTime: '11:15',
+        },
+      ],
+    })
+
+    for (const color of ['truecolor', 'none'] as const) {
+      const theme = createExposureTheme({ color })
+      const view = new ChatTimelineView(state, state.agents[0], theme, { nowMs: () => 25_000 })
+      for (const width of [60, 90, 140]) {
+        const lines = view.render(width)
+        for (const line of lines) {
+          expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+          if (color === 'none') {
+            expect(line).not.toContain('\u001b[')
+          }
+        }
+        const raw = lines.join('\n')
+        const plain = lines.map(stripTerminalSequences).join('\n')
+        expect(plain).toContain('→ @a2')
+        expect(plain).toContain('@a2')
+        if (color === 'truecolor') {
+          expect(raw).toContain('\u001b[1m@a2\u001b[22m')
+        }
+      }
+    }
+  })
+
+  it('downgrades Chat @mentions and → @target suffixes from FILTRATION to Z10 on terminal run statuses', () => {
+    const theme = createExposureTheme({ color: 'truecolor', appearance: 'dark' })
+    const filtrationFg = theme.fgAnsi('FILTRATION')
+    const z10Fg = theme.fgAnsi('Z10')
+
+    const baseMessages = [
+      {
+        id: 60,
+        channelKind: 'scoped' as const,
+        agentId: null,
+        senderLabel: 'human',
+        chatKind: 'human' as const,
+        targetAgentId: 'a2',
+        body: 'Ask @a2 to verify bounds.',
+        createdAt: '2027-01-01T11:16:00.000Z',
+        clockTime: '11:16',
+      },
+      {
+        id: 61,
+        channelKind: 'scoped' as const,
+        agentId: 'a0',
+        senderLabel: 'a0 (pi)',
+        harness: 'pi',
+        chatKind: 'lead_reply' as const,
+        mentions: ['a2'],
+        body: 'Confirmed with @a2 that bounds hold.',
+        createdAt: '2027-01-01T11:17:00.000Z',
+        clockTime: '11:17',
+      },
+      {
+        id: 62,
+        channelKind: 'scoped' as const,
+        agentId: 'a1',
+        senderLabel: 'a1 (claude)',
+        harness: 'claude',
+        badge: '#ROOT',
+        mentions: ['a2'],
+        body: 'Handing off to @a2 now.',
+        createdAt: '2027-01-01T11:18:00.000Z',
+        clockTime: '11:18',
+      },
+    ]
+
+    const liveOutput = new ChatTimelineView(
+      makeChatState({ status: 'running', channelMessages: baseMessages }),
+      undefined,
+      theme,
+    )
+      .render(90)
+      .join('\n')
+    expect(liveOutput).toContain(filtrationFg)
+
+    for (const terminalStatus of ['completed', 'failed', 'cancelled'] as const) {
+      const terminalOutput = new ChatTimelineView(
+        makeChatState({ status: terminalStatus, readOnly: false, channelMessages: baseMessages }),
+        undefined,
+        theme,
+      )
+        .render(90)
+        .join('\n')
+      expect(terminalOutput).not.toContain(filtrationFg)
+      expect(terminalOutput).toContain(z10Fg)
+      const plain = stripTerminalSequences(terminalOutput)
+      expect(plain).toContain('→ @a2')
+      expect(plain).toContain('@a2')
+    }
+  })
 })

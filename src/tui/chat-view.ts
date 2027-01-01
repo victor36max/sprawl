@@ -13,6 +13,7 @@ import {
   renderChannelWorkingStatusLine,
   resolveAgentLiveActivity,
 } from './exposure-cadence'
+import { formatMentionsHeaderSuffix, highlightMentionsInAnsiLine } from './mentions'
 import {
   alignLeftRightWithHits,
   findHitAt,
@@ -30,6 +31,7 @@ import {
   type ChatEntryKind,
   type ExposureState,
   hasResultTab,
+  isTerminalRunStatus,
   PROSE_MAX_MEASURE,
 } from './types'
 
@@ -105,13 +107,14 @@ function renderHumanTurnSheet(
   message: ChannelMessageView,
   width: number,
   theme: ExposureTheme,
-  readOnly: boolean,
+  passive: boolean,
+  knownAgentIds?: ReadonlySet<string>,
 ): string[] {
   const safeWidth = Math.max(1, Math.floor(width))
   const framed = safeWidth >= 5
   const innerWidth = framed ? Math.max(1, safeWidth - 4) : safeWidth
   const proseWidth = Math.min(PROSE_MAX_MEASURE, innerWidth)
-  const useAccent = !readOnly
+  const useAccent = !passive
 
   const targetDisplay =
     message.targetAgentId === null
@@ -147,7 +150,14 @@ function renderHumanTurnSheet(
       continue
     }
     for (const wrapped of wrapTextWithAnsi(theme.style(para, 'Z10'), proseWidth)) {
-      contentLines.push(wrapped)
+      contentLines.push(
+        highlightMentionsInAnsiLine(wrapped, theme, {
+          bgToken: 'Z4',
+          restoreFgToken: 'Z10',
+          ...(knownAgentIds !== undefined ? { knownAgentIds } : {}),
+          passive,
+        }),
+      )
     }
   }
 
@@ -167,6 +177,8 @@ function renderLeadReplySheet(
   message: ChannelMessageView,
   width: number,
   theme: ExposureTheme,
+  passive = false,
+  knownAgentIds?: ReadonlySet<string>,
 ): string[] {
   const safeWidth = Math.max(1, Math.floor(width))
   const framed = safeWidth >= 5
@@ -175,14 +187,22 @@ function renderLeadReplySheet(
 
   const speaker = message.agentId ?? message.senderLabel
   const harnessSuffix = message.harness ? ` ${theme.style(`[${message.harness}]`, 'Z8')}` : ''
-  const headerLeft = `${theme.style(speaker, 'Z10', undefined, { bold: true })}${harnessSuffix}`
+  const mentionsSuffix = formatMentionsHeaderSuffix(message.mentions, theme, passive)
+  const headerLeft = `${theme.style(speaker, 'Z10', undefined, { bold: true })}${harnessSuffix}${mentionsSuffix}`
   const clock = message.clockTime ?? formatClockFromIso(message.createdAt) ?? message.ageLabel ?? ''
   const headerRight = theme.style(clock, 'Z8')
 
   const md = new Markdown(message.body, 0, 0, theme.markdownTheme('Z4'), {
     color: (text: string) => theme.style(text, 'Z9'),
   })
-  const contentLines = md.render(proseWidth)
+  const contentLines = md.render(proseWidth).map((line) =>
+    highlightMentionsInAnsiLine(line, theme, {
+      bgToken: 'Z4',
+      restoreFgToken: 'Z9',
+      ...(knownAgentIds !== undefined ? { knownAgentIds } : {}),
+      passive,
+    }),
+  )
 
   const borderGlyph = theme.style('│', 'Z6')
   return renderFramedSheet({
@@ -388,13 +408,14 @@ function renderGenericMessageSheet(
   message: ChannelMessageView,
   width: number,
   theme: ExposureTheme,
-  readOnly: boolean,
+  passive: boolean,
+  knownAgentIds?: ReadonlySet<string>,
 ): string[] {
   const safeWidth = Math.max(1, Math.floor(width))
   const framed = safeWidth >= 5
   const innerWidth = framed ? Math.max(1, safeWidth - 4) : safeWidth
   const proseWidth = Math.min(PROSE_MAX_MEASURE, innerWidth)
-  const isHighlighted = message.highlighted === true && !readOnly
+  const isHighlighted = message.highlighted === true && !passive
   const surfaceBg: ZoneToken = isHighlighted ? 'FILTRATION_SHEET_BG' : 'Z4'
   const borderGlyph = isHighlighted
     ? theme.style('▎', 'FILTRATION', undefined, { bold: true })
@@ -404,7 +425,8 @@ function renderGenericMessageSheet(
   const senderSuffix = message.harness
     ? ` · ${message.senderLabel} (${message.harness})`
     : ` · ${message.senderLabel}`
-  const headerLeft = theme.style(`${badgeText}${senderSuffix}`, 'Z8')
+  const mentionsSuffix = formatMentionsHeaderSuffix(message.mentions, theme, passive)
+  const headerLeft = `${theme.style(`${badgeText}${senderSuffix}`, 'Z8')}${mentionsSuffix}`
   const topRightRaw = message.statusTag ?? message.ageLabel ?? ''
   const headerRight = isHighlighted
     ? theme.style(topRightRaw, 'FILTRATION', undefined, { bold: true })
@@ -422,7 +444,16 @@ function renderGenericMessageSheet(
   const md = new Markdown(message.body, 0, 0, theme.markdownTheme(surfaceBg), {
     color: (text: string) => theme.style(text, 'Z9'),
   })
-  contentLines.push(...md.render(proseWidth))
+  contentLines.push(
+    ...md.render(proseWidth).map((line) =>
+      highlightMentionsInAnsiLine(line, theme, {
+        bgToken: surfaceBg,
+        restoreFgToken: 'Z9',
+        ...(knownAgentIds !== undefined ? { knownAgentIds } : {}),
+        passive,
+      }),
+    ),
+  )
 
   return renderFramedSheet({
     theme,
@@ -717,6 +748,9 @@ export class ChatTimelineView implements Component {
       }
       lines.push(theme.paintLine('', safeWidth, 'Z3'))
     } else {
+      const knownAgentIds = new Set(state.agents.map((agent) => agent.id))
+      const readOnly = state.readOnly === true
+      const passive = readOnly || isTerminalRunStatus(state.status)
       for (let i = 0; i < messages.length; i += 1) {
         const message = messages[i]
         if (!message) {
@@ -724,9 +758,9 @@ export class ChatTimelineView implements Component {
         }
         const kind = resolveChatEntryKind(message)
         if (kind === 'human') {
-          lines.push(...renderHumanTurnSheet(message, safeWidth, theme, state.readOnly === true))
+          lines.push(...renderHumanTurnSheet(message, safeWidth, theme, passive, knownAgentIds))
         } else if (kind === 'lead_reply') {
-          lines.push(...renderLeadReplySheet(message, safeWidth, theme))
+          lines.push(...renderLeadReplySheet(message, safeWidth, theme, passive, knownAgentIds))
         } else if (kind === 'milestone') {
           lines.push(...renderMilestoneDivider(message, safeWidth, theme))
           const nextMsg = messages[i + 1]
@@ -738,18 +772,16 @@ export class ChatTimelineView implements Component {
             message,
             width: safeWidth,
             theme,
-            readOnly: state.readOnly === true,
+            readOnly,
             startRow: lines.length,
           })
           lines.push(...card.lines)
           hits.push(...card.hits)
         } else if (kind === 'deliverable_failed') {
-          lines.push(
-            ...renderDeliverableFailedSheet(message, safeWidth, theme, state.readOnly === true),
-          )
+          lines.push(...renderDeliverableFailedSheet(message, safeWidth, theme, readOnly))
         } else {
           lines.push(
-            ...renderGenericMessageSheet(message, safeWidth, theme, state.readOnly === true),
+            ...renderGenericMessageSheet(message, safeWidth, theme, passive, knownAgentIds),
           )
         }
       }

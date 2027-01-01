@@ -348,4 +348,174 @@ describe('LineageTreePane', () => {
       expect(staticPlain[2]).toContain('▓▓')
     }
   })
+
+  it('shows subtle unread-mention @ indicator only on waiting (sleeping/queued) targeted rows across 60/90/140 cols and NO_COLOR', () => {
+    const state: ExposureState = {
+      ...makeTreeState(),
+      agents: [
+        {
+          id: 'a0',
+          parentId: null,
+          depth: 0,
+          hypothesis: 'Root lead',
+          harness: 'agy',
+          status: 'sleeping',
+          ageLabel: '1m',
+          unreadMentions: 1,
+        },
+        {
+          id: 'a1',
+          parentId: 'a0',
+          depth: 1,
+          hypothesis: 'Waiting peer with two mentions',
+          harness: 'pi',
+          status: 'queued',
+          ageLabel: '2m',
+          unreadMentions: 2,
+        },
+        {
+          id: 'a2',
+          parentId: 'a0',
+          depth: 1,
+          hypothesis: 'Running peer (no waiting badge)',
+          harness: 'claude',
+          status: 'running',
+          ageLabel: '3m',
+          unreadMentions: 3,
+        },
+        {
+          id: 'a3',
+          parentId: 'a0',
+          depth: 1,
+          hypothesis: 'Untargeted sleeping peer',
+          harness: 'codex',
+          status: 'sleeping',
+          ageLabel: '4m',
+        },
+      ],
+    }
+
+    for (const color of ['truecolor', 'none'] as const) {
+      const theme = createExposureTheme({ color })
+      const pane = new LineageTreePane(state, 'a0', theme, { onSelectAgent: () => {} })
+      for (const width of [34, 60, 90, 140]) {
+        const rows = pane.list.render(width)
+        for (const row of rows) {
+          expect(visibleWidth(row)).toBeLessThanOrEqual(width)
+          if (color === 'none') {
+            expect(row).not.toContain('\u001b[')
+          }
+        }
+        const plain = rows.map(stripTerminalSequences)
+        expect(plain[0]).toContain('@ sleep · 1m')
+        expect(plain[1]).toContain('@2 queue · 2m')
+        expect(plain[2]).not.toContain('@3')
+        expect(plain[3]).not.toContain('@')
+      }
+    }
+  })
+
+  it('keeps @ / @N unread-mention badges on leading waiting agents and downgrades badge accent from FILTRATION to Z10 in readOnly and terminal states', () => {
+    const baseState: ExposureState = {
+      ...makeTreeState(),
+      status: 'running',
+      agents: [
+        {
+          id: 'a0',
+          parentId: null,
+          depth: 0,
+          hypothesis: 'Leading sleeping coordinator',
+          harness: 'agy',
+          status: 'sleeping',
+          isLeading: true,
+          ageLabel: '2m',
+          unreadMentions: 1,
+        },
+        {
+          id: 'a1',
+          parentId: 'a0',
+          depth: 1,
+          hypothesis: 'Leading queued proposer',
+          harness: 'pi',
+          status: 'queued',
+          isLeading: true,
+          ageLabel: '1m',
+          unreadMentions: 3,
+        },
+        {
+          id: 'a2',
+          parentId: 'a0',
+          depth: 1,
+          hypothesis: 'Regular sleeping peer',
+          harness: 'claude',
+          status: 'sleeping',
+          ageLabel: '4m',
+          unreadMentions: 2,
+        },
+      ],
+    }
+
+    const colorTheme = createExposureTheme({ color: 'truecolor', appearance: 'dark' })
+    const filtrationFg = colorTheme.fgAnsi('FILTRATION')
+    const z10Fg = colorTheme.fgAnsi('Z10')
+
+    // 1. Live running state: leading waiting rows still show @ / @3, accented with FILTRATION
+    // Select 'a1' so 'a0' and 'a2' have no selection-bar FILTRATION marker
+    const livePane = new LineageTreePane(baseState, 'a1', colorTheme, { onSelectAgent: () => {} })
+    const liveRows = livePane.list.render(90)
+    expect(stripTerminalSequences(liveRows[0] ?? '')).toContain('@ sleep · 2m')
+    expect(stripTerminalSequences(liveRows[1] ?? '')).toContain('@3 queue · 1m')
+    expect(stripTerminalSequences(liveRows[2] ?? '')).toContain('@2 sleep · 4m')
+    expect(liveRows[0]).toContain(`${filtrationFg}\u001b[1m@\u001b[22m`)
+    expect(liveRows[1]).toContain(`${filtrationFg}\u001b[1m@3\u001b[22m`)
+    expect(liveRows[2]).toContain(`${filtrationFg}\u001b[1m@2\u001b[22m`)
+
+    // 2. readOnly inspect state: badges remain visible but downgrade from FILTRATION to Z10
+    const readOnlyPane = new LineageTreePane(
+      { ...baseState, readOnly: true },
+      undefined,
+      colorTheme,
+      { onSelectAgent: () => {} },
+    )
+    for (const width of [60, 90, 140]) {
+      const rows = readOnlyPane.list.render(width)
+      for (const row of rows) {
+        expect(visibleWidth(row)).toBeLessThanOrEqual(width)
+        expect(row).not.toContain(filtrationFg)
+      }
+      expect(stripTerminalSequences(rows[0] ?? '')).toContain('@ sleep · 2m')
+      expect(stripTerminalSequences(rows[1] ?? '')).toContain('@3 queue · 1m')
+      expect(stripTerminalSequences(rows[2] ?? '')).toContain('@2 sleep · 4m')
+      expect(rows[0]).toContain(`${z10Fg}\u001b[1m@\u001b[22m`)
+      expect(rows[1]).toContain(`${z10Fg}\u001b[1m@3\u001b[22m`)
+      expect(rows[2]).toContain(`${z10Fg}\u001b[1m@2\u001b[22m`)
+    }
+
+    // 3. Terminal run status (completed): badges also downgrade to Z10 without FILTRATION
+    const terminalPane = new LineageTreePane(
+      { ...baseState, status: 'completed', readOnly: false },
+      undefined,
+      colorTheme,
+      { onSelectAgent: () => {} },
+    )
+    const terminalRows = terminalPane.list.render(90)
+    for (const row of terminalRows) {
+      expect(row).not.toContain(filtrationFg)
+    }
+    expect(terminalRows[0]).toContain(`${z10Fg}\u001b[1m@\u001b[22m`)
+
+    // 4. NO_COLOR preserves leading waiting badges with zero ANSI escapes
+    const noColorPane = new LineageTreePane(
+      { ...baseState, readOnly: true },
+      undefined,
+      createExposureTheme({ color: 'none' }),
+      { onSelectAgent: () => {} },
+    )
+    const noColorRows = noColorPane.list.render(90)
+    expect(noColorRows[0]).toContain('@ sleep · 2m')
+    expect(noColorRows[1]).toContain('@3 queue · 1m')
+    for (const row of noColorRows) {
+      expect(row).not.toContain('\u001b[')
+    }
+  })
 })

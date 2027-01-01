@@ -60,7 +60,7 @@ const VALUE_FLAGS = new Set([
   'db-path',
 ])
 
-const MULTI_VALUE_FLAGS = new Set(['artifacts'])
+const MULTI_VALUE_FLAGS = new Set(['artifacts', 'to'])
 
 const BOOLEAN_FLAGS = new Set(['json', 'unread-only', 'all', 'help', 'version'])
 
@@ -69,7 +69,7 @@ export function formatCtlHelp(): string {
     `${CTL_NAME} ${CTL_VERSION} — CLI fallback mirroring sprawl MCP coordination tools`,
     '',
     'Usage:',
-    '  sprawl-ctl post-message --channel <scoped|children|findings|dead-ends|global> --body "<text>" [--metadata \'<json>\'] [--json]',
+    '  sprawl-ctl post-message --channel <scoped|children|findings|dead-ends|global> --body "<text>" [--to <target...>] [--metadata \'<json>\'] [--json]',
     '  sprawl-ctl read-messages [--channel <name>] [--unread-only | --all] [--limit <N>] [--json]',
     "  sprawl-ctl spawn-children --children '<json-array>' [--json]  (choose 1..maxBranch distinct children)",
     '  sprawl-ctl prune-branch --child <agent-id> --reason "<text>" [--json]',
@@ -446,10 +446,25 @@ export async function runCtl(
         const rawMetadata = flags.singles.get('metadata')
         const parsedMeta =
           rawMetadata !== undefined ? parseJsonArg(rawMetadata, '--metadata') : undefined
+        const rawToList = flags.lists.get('to')
+        let toTargets: string[] | undefined
+        if (rawToList !== undefined) {
+          toTargets = rawToList
+            .flatMap((entry) => entry.split(','))
+            .map((entry) => entry.trim())
+            .filter((entry) => entry.length > 0)
+          if (toTargets.length === 0) {
+            throw new McpToolError(
+              'INVALID_INPUT',
+              'post-message --to requires at least one target',
+            )
+          }
+        }
 
         const validated = postMessageInputSchema.safeParse({
           channel: rawChannel,
           body,
+          ...(toTargets !== undefined ? { to: toTargets } : {}),
           ...(parsedMeta !== undefined ? { metadata: parsedMeta } : {}),
         })
         if (!validated.success) {
