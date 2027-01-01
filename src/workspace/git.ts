@@ -1,13 +1,15 @@
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { rm } from 'node:fs/promises'
+import { rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { mergeEnvRecords } from '@/adapters/path-utils'
 import { buildSpawnPlan, isProcessGroupAlive, stopWindowsProcessTree } from '@/adapters/process'
+import { normalizeRelativeBranchPath, truncateUtf8Bytes } from '@/workspace/paths'
 import { WorkspaceError, type WorkspaceDiffStats } from '@/workspace/types'
 
 export const DEFAULT_GIT_TIMEOUT_MS = 30_000
+export const DEFAULT_INSPECT_PATCH_MAX_BYTES = 65_536
 export const SPRAWL_EXCLUDE_PATHSPEC = ':(top,exclude).sprawl'
 const PROCESS_KILL_GRACE_MS = 3_000
 const PROCESS_KILL_REAP_FALLBACK_MS = 1_000
@@ -762,4 +764,342 @@ export async function deleteRefsByPrefix(options: {
     })
   }
   return refs
+}
+
+export interface InspectWorktreeDiffOptions {
+  readonly worktreePath: string
+  readonly baseCommit: string
+  readonly paths?: readonly string[]
+  readonly tempDir?: string
+  readonly timeoutMs?: number
+  readonly signal?: AbortSignal
+}
+
+export interface InspectWorktreePatchOptions extends InspectWorktreeDiffOptions {
+  readonly statOnly?: boolean
+  readonly maxBytes?: number
+}
+
+export interface WorktreePatchInspectionResult {
+  readonly diffStats: WorkspaceDiffStats
+  readonly patch: string | null
+  readonly truncated: boolean
+  readonly totalBytes: number
+}
+
+export interface ApplyPatchToWorktreeOptions {
+  readonly targetWorktreePath: string
+  readonly patch: string
+  readonly dryRun?: boolean
+  readonly tempDir?: string
+  readonly timeoutMs?: number
+  readonly signal?: AbortSignal
+}
+
+export interface ApplyPatchToWorktreeResult {
+  readonly applied: boolean
+  readonly dryRun: boolean
+  readonly empty: boolean
+  readonly conflict: boolean
+  readonly conflictingPaths: readonly string[]
+  readonly conflictingHunks: readonly string[]
+  readonly errorOutput: string | null
+}
+
+function normalizeOptionalBranchPaths(paths?: readonly string[]): string[] {
+  if (paths === undefined || paths.length === 0) {
+    return []
+  }
+  const seen = new Set<string>()
+  const normalized: string[] = []
+  for (const raw of paths) {
+    const clean = normalizeRelativeBranchPath(raw)
+    if (!seen.has(clean)) {
+      seen.add(clean)
+      normalized.push(clean)
+    }
+  }
+  return normalized
+}
+
+/**
+ * Stateless helper computing diffstat (`WorkspaceDiffStats`) for a git worktree
+ * against `baseCommit`, capturing committed, staged, unstaged, deleted, and
+ * non-ignored untracked changes without mutating the worktree or its index.
+ */
+export async function inspectWorktreeDiffStats(
+  options: InspectWorktreeDiffOptions,
+): Promise<WorkspaceDiffStats> {
+  const result = await inspectWorktreePatch({
+    ...options,
+    statOnly: true,
+  })
+  return result.diffStats
+}
+
+/**
+ * Stateless helper computing diffstat + uncommitted-aware unified patch for a
+ * git worktree against `baseCommit` using an ephemeral `GIT_INDEX_FILE`.
+ */
+export async function inspectWorktreePatch(
+  options: InspectWorktreePatchOptions,
+): Promise<WorktreePatchInspectionResult> {
+  const normalizedPaths = normalizeOptionalBranchPaths(options.paths)
+  const timeoutMs = options.timeoutMs ?? DEFAULT_GIT_TIMEOUT_MS
+  const signalOpt = options.signal !== undefined ? { signal: options.signal } : {}
+
+  const headResult = await runGit(['rev-parse', 'HEAD'], {
+    cwd: options.worktreePath,
+    timeoutMs,
+    ...signalOpt,
+  })
+  const headCommit = headResult.stdout.trim()
+
+  const pathArgs = normalizedPaths.length > 0 ? ['--', ...normalizedPaths] : []
+
+  return withTempGitIndex(
+    {
+      worktreePath: options.worktreePath,
+      baseTreeish: headCommit,
+      ...(options.tempDir !== undefined ? { tempDir: options.tempDir } : {}),
+      timeoutMs,
+      ...signalOpt,
+    },
+    async (tempIndexEnv) => {
+      const numstat = await runGit(
+        [
+          '-c',
+          'color.ui=false',
+          'diff',
+          '--no-color',
+          '--no-ext-diff',
+          '--no-textconv',
+          '--cached',
+          '--numstat',
+          options.baseCommit,
+          ...pathArgs,
+        ],
+        {
+          cwd: options.worktreePath,
+          env: tempIndexEnv,
+          timeoutMs,
+          ...signalOpt,
+        },
+      )
+      const diffStats = parseNumstatOutput(numstat.stdout, options.baseCommit, headCommit)
+
+      if (options.statOnly === true) {
+        return {
+          diffStats,
+          patch: null,
+          truncated: false,
+          totalBytes: 0,
+        }
+      }
+
+      const diffResult = await runGit(
+        [
+          '-c',
+          'color.ui=false',
+          '-c',
+          'diff.noprefix=false',
+          '-c',
+          'diff.mnemonicPrefix=false',
+          'diff',
+          '--no-color',
+          '--no-ext-diff',
+          '--no-textconv',
+          '--src-prefix=a/',
+          '--dst-prefix=b/',
+          '--binary',
+          '--cached',
+          options.baseCommit,
+          ...pathArgs,
+        ],
+        {
+          cwd: options.worktreePath,
+          env: tempIndexEnv,
+          timeoutMs,
+          ...signalOpt,
+        },
+      )
+
+      const rawPatch = diffResult.stdout
+      if (options.maxBytes !== undefined) {
+        const bounded = truncateUtf8Bytes(rawPatch, options.maxBytes)
+        return {
+          diffStats,
+          patch: bounded.text,
+          truncated: bounded.truncated,
+          totalBytes: bounded.totalBytes,
+        }
+      }
+
+      return {
+        diffStats,
+        patch: rawPatch,
+        truncated: false,
+        totalBytes: Buffer.byteLength(rawPatch, 'utf8'),
+      }
+    },
+  )
+}
+
+/**
+ * Extracts structured conflicting file paths and hunk messages from `git apply` stderr.
+ */
+export function parseGitApplyConflicts(output: string): {
+  readonly conflictingPaths: readonly string[]
+  readonly conflictingHunks: readonly string[]
+} {
+  const pathSet = new Set<string>()
+  const conflictingPaths: string[] = []
+  const hunkSet = new Set<string>()
+  const conflictingHunks: string[] = []
+
+  const addPath = (rawPath: string): void => {
+    const cleaned = rawPath.trim().replace(/^['"]|['"]$/g, '')
+    if (cleaned.length > 0 && !pathSet.has(cleaned)) {
+      pathSet.add(cleaned)
+      conflictingPaths.push(cleaned)
+    }
+  }
+
+  const addHunk = (message: string): void => {
+    const cleaned = message.trim()
+    if (cleaned.length > 0 && !hunkSet.has(cleaned)) {
+      hunkSet.add(cleaned)
+      conflictingHunks.push(cleaned)
+    }
+  }
+
+  for (const rawLine of output.split(/\r?\n/)) {
+    const line = rawLine.trim()
+    if (line.length === 0) {
+      continue
+    }
+
+    const patchFailedMatch = /^error:\s+patch failed:\s+(.+?):(\d+)\s*$/i.exec(line)
+    if (patchFailedMatch?.[1] && patchFailedMatch[2]) {
+      addPath(patchFailedMatch[1])
+      addHunk(`${patchFailedMatch[1]}:${patchFailedMatch[2]} (patch failed)`)
+      continue
+    }
+
+    const fileErrorMatch =
+      /^error:\s+(.+?):\s+(patch does not apply|already exists in working directory|No such file or directory|does not match index|cannot read the current contents of .*|file type changed|binary patch does not apply|has type \d+, expected \d+.*)$/i.exec(
+        line,
+      )
+    if (fileErrorMatch?.[1] && fileErrorMatch[2]) {
+      addPath(fileErrorMatch[1])
+      addHunk(`${fileErrorMatch[1]}: ${fileErrorMatch[2]}`)
+      continue
+    }
+
+    const genericErrorMatch = /^error:\s+(.+)$/i.exec(line)
+    if (genericErrorMatch?.[1]) {
+      addHunk(genericErrorMatch[1])
+    }
+  }
+
+  return { conflictingPaths, conflictingHunks }
+}
+
+/**
+ * Stateless helper that checks a unified patch with `git apply --check` before
+ * applying it to `targetWorktreePath`. On any conflict, aborts cleanly without
+ * modifying any files in `targetWorktreePath` and returns conflicting paths/hunks.
+ */
+export async function applyPatchToWorktree(
+  options: ApplyPatchToWorktreeOptions,
+): Promise<ApplyPatchToWorktreeResult> {
+  const dryRun = options.dryRun === true
+  if (options.patch.trim().length === 0) {
+    return {
+      applied: false,
+      dryRun,
+      empty: true,
+      conflict: false,
+      conflictingPaths: [],
+      conflictingHunks: [],
+      errorOutput: null,
+    }
+  }
+
+  const timeoutMs = options.timeoutMs ?? DEFAULT_GIT_TIMEOUT_MS
+  const signalOpt = options.signal !== undefined ? { signal: options.signal } : {}
+  const tempPatchPath = join(
+    options.tempDir ?? tmpdir(),
+    `sprawl-cherry-pick-${randomUUID()}.patch`,
+  )
+
+  try {
+    await writeFile(tempPatchPath, options.patch, 'utf8')
+
+    const checkResult = await runGit(['apply', '--check', tempPatchPath], {
+      cwd: options.targetWorktreePath,
+      timeoutMs,
+      allowFailure: true,
+      ...signalOpt,
+    })
+
+    if (checkResult.exitCode !== 0) {
+      const errorOutput = checkResult.stderr.trim() || checkResult.stdout.trim()
+      const parsed = parseGitApplyConflicts(errorOutput)
+      return {
+        applied: false,
+        dryRun,
+        empty: false,
+        conflict: true,
+        conflictingPaths: parsed.conflictingPaths,
+        conflictingHunks: parsed.conflictingHunks,
+        errorOutput: errorOutput.length > 0 ? errorOutput : 'git apply --check failed',
+      }
+    }
+
+    if (dryRun) {
+      return {
+        applied: false,
+        dryRun: true,
+        empty: false,
+        conflict: false,
+        conflictingPaths: [],
+        conflictingHunks: [],
+        errorOutput: null,
+      }
+    }
+
+    const applyResult = await runGit(['apply', tempPatchPath], {
+      cwd: options.targetWorktreePath,
+      timeoutMs,
+      allowFailure: true,
+      ...signalOpt,
+    })
+
+    if (applyResult.exitCode !== 0) {
+      const errorOutput = applyResult.stderr.trim() || applyResult.stdout.trim()
+      const parsed = parseGitApplyConflicts(errorOutput)
+      return {
+        applied: false,
+        dryRun: false,
+        empty: false,
+        conflict: true,
+        conflictingPaths: parsed.conflictingPaths,
+        conflictingHunks: parsed.conflictingHunks,
+        errorOutput: errorOutput.length > 0 ? errorOutput : 'git apply failed',
+      }
+    }
+
+    return {
+      applied: true,
+      dryRun: false,
+      empty: false,
+      conflict: false,
+      conflictingPaths: [],
+      conflictingHunks: [],
+      errorOutput: null,
+    }
+  } finally {
+    await rm(tempPatchPath, { force: true })
+  }
 }

@@ -6,7 +6,9 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js'
 import { SprawlToolService } from '@/mcp/tool-service'
 import {
+  cherryPickBranchInputSchema,
   completeBranchInputSchema,
+  inspectBranchInputSchema,
   normalizeMcpToolError,
   postMessageInputSchema,
   proposeSolutionInputSchema,
@@ -56,7 +58,7 @@ async function runToolSafely(fn: () => unknown): Promise<CallToolResult> {
 
 /**
  * Creates an `McpServer` instance scoped to a specific `(runId, agentId)` context
- * exposing all 6 sprawl coordination tools backed by `SprawlToolService`.
+ * exposing all sprawl coordination and branch-composition tools backed by `SprawlToolService`.
  */
 export function createAgentMcpServer(
   service: SprawlToolService,
@@ -170,6 +172,42 @@ export function createAgentMcpServer(
         service.proposeSolution(context, {
           summary: args.summary,
           ...(args.artifacts !== undefined ? { artifacts: args.artifacts } : {}),
+        }),
+      ),
+  )
+
+  server.registerTool(
+    'inspect_branch',
+    {
+      description:
+        "Inspect a descendant branch's real edits/files (gated to root lead a0 or ancestor parents over descendants). In git worktree mode returns diffstat + bounded unified patch capturing uncommitted edits; in sandbox mode returns created/modified files + bounded UTF-8 text previews (skipping .sprawl-shared and binaries); in shared mode inspects declared artifacts and $SPRAWL_AGENT_SHARED_DIR.",
+      inputSchema: inspectBranchInputSchema.shape,
+    },
+    async (args) =>
+      runToolSafely(() =>
+        service.inspectBranch(context, {
+          agent_id: args.agent_id,
+          ...(args.paths !== undefined ? { paths: args.paths } : {}),
+          ...(args.stat_only !== undefined ? { stat_only: args.stat_only } : {}),
+          ...(args.max_bytes !== undefined ? { max_bytes: args.max_bytes } : {}),
+        }),
+      ),
+  )
+
+  server.registerTool(
+    'cherry_pick_branch',
+    {
+      description:
+        'Safely compose changes from a descendant branch into your own workspace (gated to root lead a0 or ancestor parents over descendants). In git worktree mode performs an atomic git apply --check before applying so conflicts never dirty your worktree (returning conflicting paths/hunks); in sandbox mode copies files with atomic overwrite-conflict detection (pass overwrite=true to force overwrite); in shared mode copies from $SPRAWL_AGENT_SHARED_DIR or reports files already shared in place. Pass dry_run=true to check without mutating.',
+      inputSchema: cherryPickBranchInputSchema.shape,
+    },
+    async (args) =>
+      runToolSafely(() =>
+        service.cherryPickBranch(context, {
+          source_agent_id: args.source_agent_id,
+          ...(args.paths !== undefined ? { paths: args.paths } : {}),
+          ...(args.dry_run !== undefined ? { dry_run: args.dry_run } : {}),
+          ...(args.overwrite !== undefined ? { overwrite: args.overwrite } : {}),
         }),
       ),
   )

@@ -226,12 +226,14 @@ describe('SPRAWL_REPORT.md renderer', () => {
         hypothesis: 'Hybrid CRDT + causal log',
         summary: 'Proposed a compact causal broadcast design.',
         artifacts: ['/tmp/out/design.md'],
+        composedFrom: ['a1', 'a2'],
       },
       findings: [],
       deadEnds: [],
       agents: [],
     })
 
+    expect(nonRepoReport).toContain('**Branch Provenance:** Composed: a1 + a2')
     expect(nonRepoReport).toContain('### Exported Artifacts')
     expect(nonRepoReport).toContain('/tmp/out/design.md')
     expect(nonRepoReport).toContain('_No findings recorded._')

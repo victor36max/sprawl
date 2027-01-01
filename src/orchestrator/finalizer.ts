@@ -1,6 +1,7 @@
 import { join } from 'node:path'
 import type { AgentTurnEvent, CliDriver, HarnessKind, HarnessProfile } from '@/adapters/driver'
 import type { ResolvedRunConfig } from '@/config/loader'
+import { collectComposedSourceBranches } from '@/mcp/branch-tools'
 import { validateSpawnDiversity } from '@/mcp/diversity'
 import type { SpawnChildSpec } from '@/mcp/types'
 import type { ProfileHealthTracker } from '@/orchestrator/profile-health'
@@ -139,6 +140,9 @@ export function buildSprawlReportInput(params: {
     hypothesis: agent.hypothesis,
   }))
 
+  const composedFrom =
+    winnerAgent !== null ? collectComposedSourceBranches(store, run.id, winnerAgent.id) : []
+
   const winner: ReportWinner | null =
     winnerProposal !== null && winnerAgent !== null
       ? {
@@ -150,6 +154,7 @@ export function buildSprawlReportInput(params: {
           angle: winnerAgent.angle,
           summary: winnerProposal.summary,
           artifacts: winnerProposal.artifacts,
+          ...(composedFrom.length > 0 ? { composedFrom } : {}),
         }
       : null
 
@@ -566,6 +571,9 @@ export async function completeRunFinalization(params: {
             : `report ${promotion.reportPath}`
         : `exported ${promotion.outputDir}`
 
+  const composedFrom =
+    winnerAgent !== null ? collectComposedSourceBranches(store, runId, winnerAgent.id) : []
+
   store.appendEvent({
     runId,
     agentId: winnerAgent?.id ?? null,
@@ -576,6 +584,7 @@ export async function completeRunFinalization(params: {
       winnerProposalId: winnerProposal?.id ?? null,
       reportPath,
       durationMs,
+      ...(composedFrom.length > 0 ? { composedFrom } : {}),
       ...(promotionTarget !== undefined ? { promotionTarget } : {}),
       ...(promotion?.mode === 'repo'
         ? {

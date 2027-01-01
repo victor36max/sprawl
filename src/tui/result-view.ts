@@ -173,6 +173,10 @@ export class ResultInspectorView implements Component {
     const answerBg: ZoneToken = showBreakthroughAccent ? 'FILTRATION_SHEET_BG' : 'Z4'
     const answerContent: string[] = []
 
+    const hasTrackHeader = Boolean(completion?.winnerHypothesis)
+    const hasComposedBadge =
+      completion?.composedFrom !== undefined && completion.composedFrom.length > 0
+
     if (completion?.winnerHypothesis) {
       for (const wrapped of wrapTextWithAnsi(
         `${theme.style('TRACK:', 'Z8')} ${theme.style(completion.winnerHypothesis, 'Z8')}`,
@@ -180,6 +184,14 @@ export class ResultInspectorView implements Component {
       )) {
         answerContent.push(wrapped)
       }
+    }
+    if (hasComposedBadge && completion?.composedFrom) {
+      const badgeLabel = `Composed: ${completion.composedFrom.join(' + ')}`
+      for (const wrapped of wrapTextWithAnsi(theme.style(badgeLabel, 'Z8'), proseWidth)) {
+        answerContent.push(wrapped)
+      }
+    }
+    if (hasTrackHeader || hasComposedBadge) {
       answerContent.push('')
     }
 

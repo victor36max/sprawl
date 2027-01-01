@@ -280,5 +280,19 @@ describe('adapters/tool-summary', () => {
       toolArgs: { child_agent_id: 'a2', reason: 'Dead end' },
     })
     expect(pruneChild.text).toBe('prune_branch a2 — Dead end')
+
+    const inspectBranch = normalizeToolCallStreamPayload({
+      toolCallId: 'tc-ib-1',
+      toolName: 'inspect_branch',
+      toolArgs: { agent_id: 'a1', paths: ['src/fix.ts', 'src/extra.ts'] },
+    })
+    expect(inspectBranch.text).toBe('inspect_branch a1 (src/fix.ts (+1 more))')
+
+    const cherryPick = normalizeToolCallStreamPayload({
+      toolCallId: 'tc-cp-1',
+      toolName: 'cherry_pick_branch',
+      toolArgs: { source_agent_id: 'a2', paths: ['src/fix.test.ts'], dry_run: true },
+    })
+    expect(cherryPick.text).toBe('cherry_pick_branch a2 (src/fix.test.ts) [dry-run]')
   })
 })

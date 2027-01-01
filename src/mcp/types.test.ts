@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import {
+  cherryPickBranchInputSchema,
   completeBranchInputSchema,
+  inspectBranchInputSchema,
   LOGICAL_CHANNEL_NAMES,
   MCP_TOOL_NAMES,
   McpToolError,
@@ -13,7 +15,7 @@ import {
 } from '@/mcp/types'
 
 describe('mcp types and input schemas', () => {
-  it('defines the 6 canonical MCP tool names and logical channel names', () => {
+  it('defines the canonical MCP tool names and logical channel names', () => {
     expect(MCP_TOOL_NAMES).toEqual([
       'post_message',
       'read_messages',
@@ -21,6 +23,8 @@ describe('mcp types and input schemas', () => {
       'prune_branch',
       'complete_branch',
       'propose_solution',
+      'inspect_branch',
+      'cherry_pick_branch',
     ])
     expect(LOGICAL_CHANNEL_NAMES).toEqual(['scoped', 'children', 'findings', 'dead-ends', 'global'])
   })
@@ -76,6 +80,27 @@ describe('mcp types and input schemas', () => {
       }).success,
     ).toBe(true)
     expect(proposeSolutionInputSchema.safeParse({ summary: '  ' }).success).toBe(false)
+
+    expect(
+      inspectBranchInputSchema.safeParse({
+        agent_id: 'a1',
+        paths: ['src/app.ts'],
+        stat_only: false,
+        max_bytes: 8_192,
+      }).success,
+    ).toBe(true)
+    expect(inspectBranchInputSchema.safeParse({ agent_id: '   ' }).success).toBe(false)
+    expect(inspectBranchInputSchema.safeParse({ agent_id: 'a1', max_bytes: 0 }).success).toBe(false)
+
+    expect(
+      cherryPickBranchInputSchema.safeParse({
+        source_agent_id: 'a1',
+        paths: ['src/app.ts'],
+        dry_run: true,
+        overwrite: false,
+      }).success,
+    ).toBe(true)
+    expect(cherryPickBranchInputSchema.safeParse({ source_agent_id: '' }).success).toBe(false)
   })
 
   it('serializes McpToolError cleanly with optional details', () => {

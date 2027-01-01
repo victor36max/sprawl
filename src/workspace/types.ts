@@ -213,6 +213,7 @@ export interface ReportWinner {
   readonly summary: string
   readonly promotionTarget?: string | null
   readonly artifacts?: readonly string[]
+  readonly composedFrom?: readonly string[]
 }
 
 export interface SprawlReportInput {

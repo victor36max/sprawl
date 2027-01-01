@@ -404,6 +404,32 @@ export function summarizeToolCallTarget(
     }
   }
 
+  if (normalized === 'inspect_branch') {
+    const target = readFirstString(toolArgs, ['agent_id', 'agentId', 'child_agent_id', 'target'])
+    const paths = Array.isArray(toolArgs['paths'])
+      ? summarizeFileChangeArray(toolArgs['paths'])
+      : undefined
+    if (target !== undefined && paths !== undefined) {
+      return truncateInline(`${target} (${paths})`, MAX_TOOL_TARGET_CHARS)
+    }
+    if (target !== undefined) {
+      return truncateInline(target, MAX_TOOL_TARGET_CHARS)
+    }
+  }
+
+  if (normalized === 'cherry_pick_branch') {
+    const source = readFirstString(toolArgs, ['source_agent_id', 'sourceAgentId', 'agent_id'])
+    const paths = Array.isArray(toolArgs['paths'])
+      ? summarizeFileChangeArray(toolArgs['paths'])
+      : undefined
+    const dryRun = toolArgs['dry_run'] === true
+    if (source !== undefined) {
+      const suffix = paths !== undefined ? ` (${paths})` : ''
+      const drySuffix = dryRun ? ' [dry-run]' : ''
+      return truncateInline(`${source}${suffix}${drySuffix}`, MAX_TOOL_TARGET_CHARS)
+    }
+  }
+
   return summarizeGenericRecord(toolArgs)
 }
 

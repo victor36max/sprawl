@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { dirname, join, resolve } from 'node:path'
+import { executeCherryPickBranch, executeInspectBranch } from '@/mcp/branch-tools'
 import {
   assertSpawnDiversity,
   assertSpawnDiversityWithOverrides,
@@ -16,9 +17,13 @@ import {
   pruneBranchInputSchema,
   readMessagesInputSchema,
   spawnChildrenInputSchema,
+  type CherryPickBranchToolInput,
+  type CherryPickBranchToolResult,
   type CompleteBranchToolInput,
   type CompleteBranchToolResult,
   type HarnessPoolProfile,
+  type InspectBranchToolInput,
+  type InspectBranchToolResult,
   type MessageWithChannel,
   type PostMessageToolInput,
   type PostMessageToolResult,
@@ -1144,5 +1149,29 @@ export class SprawlToolService {
     } catch (error) {
       throw normalizeStoreError(error)
     }
+  }
+
+  async inspectBranch(
+    context: ToolExecutionContext,
+    rawInput: InspectBranchToolInput,
+  ): Promise<InspectBranchToolResult> {
+    return executeInspectBranch({
+      store: this.store,
+      callbacks: this.callbacks,
+      context,
+      rawInput,
+    })
+  }
+
+  async cherryPickBranch(
+    context: ToolExecutionContext,
+    rawInput: CherryPickBranchToolInput,
+  ): Promise<CherryPickBranchToolResult> {
+    return executeCherryPickBranch({
+      store: this.store,
+      callbacks: this.callbacks,
+      context,
+      rawInput,
+    })
   }
 }

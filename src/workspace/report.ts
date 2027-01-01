@@ -149,6 +149,9 @@ function renderWinnerSection(winner: ReportWinner | null | undefined): string[] 
   if (winner.promotionTarget) {
     lines.push(`- **Promotion Target:** ${winner.promotionTarget}`)
   }
+  if (winner.composedFrom && winner.composedFrom.length > 0) {
+    lines.push(`- **Branch Provenance:** Composed: ${winner.composedFrom.join(' + ')}`)
+  }
 
   lines.push('', '### Summary', '', winner.summary.trim())
 

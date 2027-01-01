@@ -5,7 +5,9 @@ import {
   postMessageInputSchema,
   SprawlToolService,
   spawnChildrenInputSchema,
+  type CherryPickBranchToolResult,
   type CompleteBranchToolResult,
+  type InspectBranchToolResult,
   type PostMessageToolResult,
   type ProposeSolutionToolResult,
   type PruneBranchToolResult,
@@ -56,6 +58,11 @@ const VALUE_FLAGS = new Set([
   'children',
   'child',
   'child-agent-id',
+  'target',
+  'branch',
+  'source',
+  'source-agent-id',
+  'max-bytes',
   'reason',
   'summary',
   'run-id',
@@ -63,9 +70,18 @@ const VALUE_FLAGS = new Set([
   'db-path',
 ])
 
-const MULTI_VALUE_FLAGS = new Set(['artifacts', 'to'])
+const MULTI_VALUE_FLAGS = new Set(['artifacts', 'to', 'paths'])
 
-const BOOLEAN_FLAGS = new Set(['json', 'unread-only', 'all', 'help', 'version'])
+const BOOLEAN_FLAGS = new Set([
+  'json',
+  'unread-only',
+  'all',
+  'stat-only',
+  'dry-run',
+  'overwrite',
+  'help',
+  'version',
+])
 
 export function formatCtlHelp(): string {
   return [
@@ -78,6 +94,8 @@ export function formatCtlHelp(): string {
     '  sprawl-ctl prune-branch --child <agent-id> --reason "<text>" [--root-cause "<text>"] [--evidence "<text>"] [--reopen-if "<text>"] [--json]',
     '  sprawl-ctl complete-branch [--child <agent-id>] [--summary "<text>"] [--json]',
     '  sprawl-ctl propose-solution --summary "<text>" [--artifacts <paths...>] [--json]',
+    '  sprawl-ctl inspect-branch --child <agent-id> [--paths <paths...>] [--stat-only] [--max-bytes <N>] [--json]',
+    '  sprawl-ctl cherry-pick-branch --source <agent-id> [--paths <paths...>] [--dry-run] [--overwrite] [--json]',
     '',
     'Environment:',
     '  SPRAWL_RUN_ID     Run identifier (or --run-id <id>)',
@@ -240,6 +258,8 @@ type CtlCommandOutput =
   | { readonly kind: 'prune-branch'; readonly result: PruneBranchToolResult }
   | { readonly kind: 'complete-branch'; readonly result: CompleteBranchToolResult }
   | { readonly kind: 'propose-solution'; readonly result: ProposeSolutionToolResult }
+  | { readonly kind: 'inspect-branch'; readonly result: InspectBranchToolResult }
+  | { readonly kind: 'cherry-pick-branch'; readonly result: CherryPickBranchToolResult }
 
 function formatZodIssues(
   issues: readonly { path: readonly PropertyKey[]; message: string }[],
@@ -311,6 +331,52 @@ function formatSuccessOutput(output: CtlCommandOutput, asJson: boolean): string 
     case 'propose-solution': {
       const { result } = output
       return `Recorded proposal ${result.proposal.id} for agent ${result.proposal.agentId}.\n`
+    }
+    case 'inspect-branch': {
+      const { result } = output
+      if (result.workspaceMode === 'worktree') {
+        const header = `Branch ${result.agentId} (worktree): ${String(result.diffStats.filesChanged)} file(s), +${String(result.diffStats.insertions)}/-${String(result.diffStats.deletions)}`
+        const lines = [header]
+        for (const file of result.diffStats.changedFiles) {
+          lines.push(`  - ${file}`)
+        }
+        if (result.patch !== null && result.patch.length > 0) {
+          lines.push('', result.patch)
+          if (result.truncated) {
+            lines.push(
+              `...[truncated at ${String(Buffer.byteLength(result.patch, 'utf8'))}/${String(result.totalBytes)} bytes]`,
+            )
+          }
+        }
+        return `${lines.join('\n')}\n`
+      }
+      const header = `Branch ${result.agentId} (${result.workspaceMode}): ${String(result.files.length)} file(s)`
+      const lines = [header]
+      for (const file of result.files) {
+        const lineInfo = file.lineCount !== null ? `, ${String(file.lineCount)} lines` : ', binary'
+        const tag = 'status' in file ? file.status : file.source
+        lines.push(`  - ${file.path} [${tag}] (${String(file.sizeBytes)} B${lineInfo})`)
+      }
+      for (const preview of result.previews) {
+        lines.push('', `--- ${preview.path} ---`, preview.content)
+      }
+      return `${lines.join('\n')}\n`
+    }
+    case 'cherry-pick-branch': {
+      const { result } = output
+      const lines = [result.message]
+      if (result.conflict && result.conflictingPaths.length > 0) {
+        lines.push(`Conflicting paths: ${result.conflictingPaths.join(', ')}`)
+      }
+      if (result.conflict && result.conflictingHunks.length > 0) {
+        for (const hunk of result.conflictingHunks) {
+          lines.push(`  - ${hunk}`)
+        }
+      }
+      if (result.appliedPaths.length > 0) {
+        lines.push(`Paths: ${result.appliedPaths.join(', ')}`)
+      }
+      return `${lines.join('\n')}\n`
     }
     default: {
       const exhaustiveCheck: never = output
@@ -393,6 +459,8 @@ export async function runCtl(
     'prune-branch',
     'complete-branch',
     'propose-solution',
+    'inspect-branch',
+    'cherry-pick-branch',
   ])
 
   if (!validCommands.has(command)) {
@@ -577,6 +645,81 @@ export async function runCtl(
           ...(artifacts !== undefined ? { artifacts: [...artifacts] } : {}),
         })
         output = { kind: 'propose-solution', result }
+        break
+      }
+
+      case 'inspect-branch': {
+        const targetAgentId =
+          flags.singles.get('child') ??
+          flags.singles.get('target') ??
+          flags.singles.get('branch') ??
+          flags.singles.get('child-agent-id')
+        if (!targetAgentId) {
+          throw new McpToolError(
+            'INVALID_INPUT',
+            'inspect-branch requires --child <agent-id> (or --target <agent-id>)',
+          )
+        }
+        const rawPaths = flags.lists.get('paths')
+        const paths =
+          rawPaths !== undefined
+            ? rawPaths
+                .flatMap((entry) => entry.split(','))
+                .map((entry) => entry.trim())
+                .filter((entry) => entry.length > 0)
+            : undefined
+        const statOnly = flags.booleans.get('stat-only')
+        const rawMaxBytes = flags.singles.get('max-bytes')
+        let maxBytes: number | undefined
+        if (rawMaxBytes !== undefined) {
+          const parsed = Number(rawMaxBytes)
+          if (!Number.isInteger(parsed) || parsed <= 0) {
+            throw new McpToolError(
+              'INVALID_INPUT',
+              `--max-bytes must be a positive integer, received "${rawMaxBytes}"`,
+            )
+          }
+          maxBytes = parsed
+        }
+        const result = await service.inspectBranch(resolved.context, {
+          agent_id: targetAgentId,
+          ...(paths !== undefined && paths.length > 0 ? { paths } : {}),
+          ...(statOnly !== undefined ? { stat_only: statOnly } : {}),
+          ...(maxBytes !== undefined ? { max_bytes: maxBytes } : {}),
+        })
+        output = { kind: 'inspect-branch', result }
+        break
+      }
+
+      case 'cherry-pick-branch': {
+        const sourceAgentId =
+          flags.singles.get('source') ??
+          flags.singles.get('source-agent-id') ??
+          flags.singles.get('child') ??
+          flags.singles.get('child-agent-id')
+        if (!sourceAgentId) {
+          throw new McpToolError(
+            'INVALID_INPUT',
+            'cherry-pick-branch requires --source <agent-id> (or --child <agent-id>)',
+          )
+        }
+        const rawPaths = flags.lists.get('paths')
+        const paths =
+          rawPaths !== undefined
+            ? rawPaths
+                .flatMap((entry) => entry.split(','))
+                .map((entry) => entry.trim())
+                .filter((entry) => entry.length > 0)
+            : undefined
+        const dryRun = flags.booleans.get('dry-run')
+        const overwrite = flags.booleans.get('overwrite')
+        const result = await service.cherryPickBranch(resolved.context, {
+          source_agent_id: sourceAgentId,
+          ...(paths !== undefined && paths.length > 0 ? { paths } : {}),
+          ...(dryRun !== undefined ? { dry_run: dryRun } : {}),
+          ...(overwrite !== undefined ? { overwrite } : {}),
+        })
+        output = { kind: 'cherry-pick-branch', result }
         break
       }
 

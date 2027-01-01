@@ -5,6 +5,7 @@ import {
   normalizeToolResultStreamPayload,
 } from '@/adapters/tool-summary'
 import { formatPromotionTarget } from '@/cli/headless-bridge'
+import { collectComposedSourceBranches } from '@/mcp/branch-tools'
 import {
   DEFAULT_CHANNEL_NAMES,
   hasStructuredDeadEndMetadata,
@@ -773,9 +774,19 @@ export function buildLiveCompletionSummary(params: {
   readonly winnerProposal: ProposalRecord | null
   readonly promotion: PromoteResult | null
   readonly reportPath: string | null
+  readonly composedFrom?: readonly string[]
   readonly message?: string
 }): CompletionSummaryView {
-  const { runId, outcome, winnerAgent, winnerProposal, promotion, reportPath, message } = params
+  const {
+    runId,
+    outcome,
+    winnerAgent,
+    winnerProposal,
+    promotion,
+    reportPath,
+    composedFrom,
+    message,
+  } = params
   const promotionTarget = formatPromotionTarget(promotion)
   const diffStats: RepoDiffStatsView | undefined =
     promotion?.mode === 'repo'
@@ -804,6 +815,7 @@ export function buildLiveCompletionSummary(params: {
           ...(winnerProposal.artifacts.length > 0 ? { artifacts: winnerProposal.artifacts } : {}),
         }
       : {}),
+    ...(composedFrom !== undefined && composedFrom.length > 0 ? { composedFrom } : {}),
     ...(diffStats !== undefined ? { diffStats } : {}),
     ...(promotionTarget !== undefined ? { promotionTarget } : {}),
     ...(reportPath !== null ? { reportPath } : {}),
@@ -896,6 +908,16 @@ export function hydratePersistedDeliverableSummary(params: {
       ? (workerById?.get(winnerAgentId) ?? store.getAgent(winnerAgentId))
       : null
 
+  const composedFromEvents = collectComposedSourceBranches(
+    store,
+    run.id,
+    winnerAgent?.id ?? winnerAgentId,
+  )
+  const persistedComposedFrom = readStringArray(
+    primaryEvent?.payload['composedFrom'] ?? fallbackEvent?.payload['composedFrom'],
+  )
+  const composedFrom = composedFromEvents.length > 0 ? composedFromEvents : persistedComposedFrom
+
   const outcome: CompletionSummaryView['outcome'] = !includeTerminalWithoutDeliverable
     ? 'completed'
     : run.status === 'completed'
@@ -923,6 +945,7 @@ export function hydratePersistedDeliverableSummary(params: {
           ...(winnerProposal.artifacts.length > 0 ? { artifacts: winnerProposal.artifacts } : {}),
         }
       : {}),
+    ...(composedFrom.length > 0 ? { composedFrom } : {}),
     ...(persistedDiffStats !== undefined ? { diffStats: persistedDiffStats } : {}),
     ...(inferredPromotionTarget !== undefined ? { promotionTarget: inferredPromotionTarget } : {}),
     ...(reportPath !== undefined ? { reportPath } : {}),

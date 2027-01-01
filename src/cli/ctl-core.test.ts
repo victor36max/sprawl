@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -9,8 +9,8 @@ import { ProfileHealthTracker } from '@/orchestrator/profile-health'
 import { reconcileStoreEvents } from '@/orchestrator/recovery'
 import { MessageRouter, type WakeRequest } from '@/orchestrator/router'
 import { SwarmWatchdog } from '@/orchestrator/watchdog'
-import { SprawlStore } from '@/store/index'
-import { createWorkspaceManager, detectWorkspace } from '@/workspace/index'
+import { LEAD_COORDINATOR_AGENT_ID, SprawlStore } from '@/store/index'
+import { createWorkspaceManager, detectWorkspace, runGit } from '@/workspace/index'
 
 const tempDirs: string[] = []
 const openStores: SprawlStore[] = []
@@ -723,5 +723,196 @@ describe('ctl-core', () => {
         },
       ],
     })
+  })
+
+  it('supports out-of-process inspect-branch and cherry-pick-branch across git worktree and non-git sandbox/shared runs', async () => {
+    expect(formatCtlHelp()).toContain('inspect-branch')
+    expect(formatCtlHelp()).toContain('cherry-pick-branch')
+
+    // 1. Git worktree mode: resolve agents.workspace_path + runs.base_commit + runs.workspace_mode from SQLite
+    const repoDir = mkdtempSync(join(tmpdir(), 'sprawl-ctl-wt-'))
+    tempDirs.push(repoDir)
+    await runGit(['init', '-b', 'main'], { cwd: repoDir })
+    await runGit(['config', 'user.name', 'Test User'], { cwd: repoDir })
+    await runGit(['config', 'user.email', 'test@example.com'], { cwd: repoDir })
+    writeFileSync(join(repoDir, 'app.ts'), 'export const answer = 0\n', 'utf8')
+    await runGit(['add', '.'], { cwd: repoDir })
+    await runGit(['commit', '-m', 'init'], { cwd: repoDir })
+
+    const wtDetection = await detectWorkspace(repoDir, { workspaceMode: 'worktree' })
+    if (wtDetection.workspaceMode !== 'worktree') throw new Error('expected worktree')
+    const wtRunDir = join(repoDir, '.sprawl', 'runs', 'run-ctl-wt')
+    const wtMgr = createWorkspaceManager({
+      runId: 'run-ctl-wt',
+      detection: wtDetection,
+      runDir: wtRunDir,
+    })
+    await wtMgr.init()
+    const a0Wt = await wtMgr.createRootWorkspace(LEAD_COORDINATOR_AGENT_ID)
+    const [a1Wt] = await wtMgr.createChildWorkspaces(LEAD_COORDINATOR_AGENT_ID, ['a1'])
+    if (!a1Wt) throw new Error('expected a1 worktree')
+    writeFileSync(join(a1Wt.path, 'app.ts'), 'export const answer = 42\n', 'utf8')
+
+    const wtDbPath = join(wtRunDir, 'state.db')
+    const wtStore = SprawlStore.open(wtDbPath)
+    openStores.push(wtStore)
+    const { run: wtRun, channels: wtChannels } = wtStore.createRun({
+      id: 'run-ctl-wt',
+      prompt: 'Fix answer',
+      mode: 'repo',
+      workspaceMode: 'worktree',
+      rootPath: wtDetection.rootPath,
+      baseCommit: wtDetection.baseCommit,
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 6,
+      maxConcurrent: 2,
+    })
+    wtStore.createAgent({
+      id: LEAD_COORDINATOR_AGENT_ID,
+      runId: wtRun.id,
+      parentId: null,
+      depth: 0,
+      hypothesis: 'Lead',
+      angle: 'Compose',
+      profileName: 'claude',
+      harness: 'claude',
+      status: 'running',
+      workspacePath: a0Wt.path,
+      scopedChannelId: wtChannels.rootScoped.id,
+    })
+    wtStore.createAgent({
+      id: 'a1',
+      runId: wtRun.id,
+      parentId: LEAD_COORDINATOR_AGENT_ID,
+      depth: 1,
+      hypothesis: 'Set answer to 42',
+      angle: 'Fix',
+      profileName: 'codex',
+      harness: 'codex',
+      status: 'completed',
+      workspacePath: a1Wt.path,
+      scopedChannelId: wtChannels.rootScoped.id,
+    })
+    wtStore.close()
+
+    const wtEnv = {
+      SPRAWL_RUN_ID: 'run-ctl-wt',
+      SPRAWL_AGENT_ID: LEAD_COORDINATOR_AGENT_ID,
+      SPRAWL_DB_PATH: wtDbPath,
+    }
+
+    const inspectWt = await runCtl(
+      ['inspect-branch', '--child', 'a1', '--paths', 'app.ts', '--json'],
+      { env: wtEnv },
+    )
+    expect(inspectWt.exitCode).toBe(0)
+    expect(JSON.parse(inspectWt.stdout)).toMatchObject({
+      ok: true,
+      agentId: 'a1',
+      workspaceMode: 'worktree',
+      diffStats: { filesChanged: 1, changedFiles: ['app.ts'] },
+    })
+
+    const dryPickWt = await runCtl(
+      ['cherry-pick-branch', '--source', 'a1', '--dry-run', '--json'],
+      { env: wtEnv },
+    )
+    expect(dryPickWt.exitCode).toBe(0)
+    expect(JSON.parse(dryPickWt.stdout)).toMatchObject({
+      ok: true,
+      applied: false,
+      dryRun: true,
+      conflict: false,
+    })
+
+    const applyPickWt = await runCtl(['cherry-pick-branch', '--source', 'a1', '--json'], {
+      env: wtEnv,
+    })
+    expect(applyPickWt.exitCode).toBe(0)
+    expect(JSON.parse(applyPickWt.stdout)).toMatchObject({
+      ok: true,
+      applied: true,
+      conflict: false,
+      appliedPaths: ['app.ts'],
+    })
+    expect(readFileSync(join(a0Wt.path, 'app.ts'), 'utf8')).toBe('export const answer = 42\n')
+
+    // 2. Non-git sandbox mode + overwrite conflict via sprawl-ctl
+    const sbRoot = mkdtempSync(join(tmpdir(), 'sprawl-ctl-sb-'))
+    tempDirs.push(sbRoot)
+    const sbRunDir = join(sbRoot, '.sprawl', 'runs', 'run-ctl-sb')
+    const a0Sb = join(sbRunDir, 'sandboxes', 'a0')
+    const a1Sb = join(sbRunDir, 'sandboxes', 'a1')
+    mkdirSync(a0Sb, { recursive: true })
+    mkdirSync(a1Sb, { recursive: true })
+    writeFileSync(join(a0Sb, 'memo.md'), 'a0 draft\n', 'utf8')
+    writeFileSync(join(a1Sb, 'memo.md'), 'a1 revised\n', 'utf8')
+
+    const sbDbPath = join(sbRunDir, 'state.db')
+    const sbStore = SprawlStore.open(sbDbPath)
+    openStores.push(sbStore)
+    const { run: sbRun, channels: sbChannels } = sbStore.createRun({
+      id: 'run-ctl-sb',
+      prompt: 'Sandbox ctl',
+      mode: 'non-repo',
+      workspaceMode: 'sandbox',
+      rootPath: sbRoot,
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 6,
+      maxConcurrent: 2,
+    })
+    sbStore.createAgent({
+      id: 'a0',
+      runId: sbRun.id,
+      parentId: null,
+      depth: 0,
+      hypothesis: 'Lead',
+      angle: 'Compose',
+      profileName: 'claude',
+      harness: 'claude',
+      status: 'running',
+      workspacePath: a0Sb,
+      scopedChannelId: sbChannels.rootScoped.id,
+    })
+    sbStore.createAgent({
+      id: 'a1',
+      runId: sbRun.id,
+      parentId: 'a0',
+      depth: 1,
+      hypothesis: 'Child',
+      angle: 'Memo',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'completed',
+      workspacePath: a1Sb,
+      scopedChannelId: sbChannels.rootScoped.id,
+    })
+    sbStore.close()
+
+    const sbEnv = {
+      SPRAWL_RUN_ID: 'run-ctl-sb',
+      SPRAWL_AGENT_ID: 'a0',
+      SPRAWL_DB_PATH: sbDbPath,
+    }
+
+    const sbConflict = await runCtl(['cherry-pick-branch', '--source', 'a1', '--json'], {
+      env: sbEnv,
+    })
+    expect(sbConflict.exitCode).toBe(0)
+    expect(JSON.parse(sbConflict.stdout)).toMatchObject({
+      ok: true,
+      applied: false,
+      conflict: true,
+      conflictingPaths: ['memo.md'],
+    })
+
+    const sbOverwrite = await runCtl(['cherry-pick-branch', '--source', 'a1', '--overwrite'], {
+      env: sbEnv,
+    })
+    expect(sbOverwrite.exitCode).toBe(0)
+    expect(sbOverwrite.stdout).toContain('Copied 1 file(s)')
+    expect(readFileSync(join(a0Sb, 'memo.md'), 'utf8')).toBe('a1 revised\n')
   })
 })

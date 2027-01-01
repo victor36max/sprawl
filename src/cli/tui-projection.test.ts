@@ -7,6 +7,7 @@ import {
   buildReadOnlyInspectState,
   formatElapsedLabel,
   formatRelativeAge,
+  hydratePersistedDeliverableSummary,
   projectStoreChannels,
   readAgentStreamEntries,
 } from '@/cli/tui-projection'
@@ -1288,6 +1289,74 @@ describe('cli/tui-projection', () => {
       })
       expect(projected.deadEnds[4]?.deadEnd).toBeUndefined()
       expect(projected.deadEnds[4]?.body).toBe('Plain legacy dead-end note')
+    } finally {
+      store.close()
+    }
+  })
+
+  it('hydrates composedFrom provenance from persisted branch_cherry_picked events on [5] Result summary', () => {
+    const store = SprawlStore.open(':memory:')
+    try {
+      const { run, channels } = store.createRun({
+        id: 'run-composed-hydrate',
+        prompt: 'Compose a1 + a2',
+        mode: 'repo',
+        workspaceMode: 'worktree',
+        rootPath: '/tmp/repo',
+        baseCommit: 'abc123',
+        branchFactor: 2,
+        maxDepth: 2,
+        maxAgents: 6,
+        maxConcurrent: 2,
+      })
+      const a0 = store.createAgent({
+        id: 'a0',
+        runId: run.id,
+        parentId: null,
+        depth: 0,
+        hypothesis: 'Lead',
+        angle: 'Compose',
+        profileName: 'claude',
+        harness: 'claude',
+        status: 'completed',
+        workspacePath: '/tmp/repo/wt/a0',
+        scopedChannelId: channels.rootScoped.id,
+      })
+      store.appendEvent({
+        runId: run.id,
+        agentId: a0.id,
+        kind: 'branch_cherry_picked',
+        payload: { sourceAgentId: 'a1', targetAgentId: 'a0', paths: ['src/fix.ts'] },
+      })
+      store.appendEvent({
+        runId: run.id,
+        agentId: a0.id,
+        kind: 'branch_cherry_picked',
+        payload: { sourceAgentId: 'a2', targetAgentId: 'a0', paths: ['src/fix.test.ts'] },
+      })
+      // Duplicate sourceAgentId should be deduplicated cleanly
+      store.appendEvent({
+        runId: run.id,
+        agentId: a0.id,
+        kind: 'branch_cherry_picked',
+        payload: { sourceAgentId: 'a1', targetAgentId: 'a0', paths: ['src/extra.ts'] },
+      })
+
+      const proposal = store.createProposal({
+        runId: run.id,
+        agentId: a0.id,
+        summary: 'Composed verified solution from a1 and a2',
+      })
+      store.setRunWinnerProposal(run.id, proposal.id)
+      store.updateRunStatus(run.id, 'completed')
+
+      const refreshedRun = store.getRun(run.id)!
+      const hydrated = hydratePersistedDeliverableSummary({
+        store,
+        run: refreshedRun,
+        includeTerminalWithoutDeliverable: true,
+      })
+      expect(hydrated?.composedFrom).toEqual(['a1', 'a2'])
     } finally {
       store.close()
     }

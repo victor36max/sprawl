@@ -1,5 +1,6 @@
 import { formatErrorMessage } from '@/adapters/driver'
 import { steerRun } from '@/orchestrator/controls'
+import { collectComposedSourceBranches } from '@/mcp/branch-tools'
 import { finalizeRunResult, flushSqliteWal } from '@/orchestrator/finalizer'
 import { formatHumanMessageForLeadPrompt } from '@/orchestrator/prompts'
 import type { MessageRouter } from '@/orchestrator/router'
@@ -1029,6 +1030,8 @@ export async function publishDeliverableCheckpoint(params: {
     })
   }
 
+  const composedFrom = collectComposedSourceBranches(store, runId, agent.id)
+
   store.appendEvent({
     runId,
     agentId: agent.id,
@@ -1038,6 +1041,7 @@ export async function publishDeliverableCheckpoint(params: {
       agentId: agent.id,
       checkpointNumber,
       reportPath: finalized.reportPath,
+      ...(composedFrom.length > 0 ? { composedFrom } : {}),
       ...(promotionTarget !== undefined ? { promotionTarget } : {}),
       ...(finalized.promotion?.mode === 'repo'
         ? {
