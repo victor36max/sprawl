@@ -573,7 +573,7 @@ export class ComposerDockComponent implements Component, Focusable {
         text: hasDraft
           ? theme.style(label, 'FILTRATION', undefined, { bold: true })
           : deliveryCue === 'steer_live'
-            ? theme.style(label, 'FILTRATION')
+            ? theme.style(label, 'Z9')
             : theme.style(label, 'Z8'),
         hitId: 'send',
         enabled: true,

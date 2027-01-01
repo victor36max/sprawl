@@ -125,10 +125,10 @@ export function driverSupportsLiveSteer(
 export function sessionSupportsLiveSteer(
   handle: Pick<AgentSessionHandle, 'supportsLiveSteer' | 'steer'>,
 ): boolean {
-  if (typeof handle.supportsLiveSteer === 'boolean') {
-    return handle.supportsLiveSteer
+  if (typeof handle.steer !== 'function') {
+    return false
   }
-  return typeof handle.steer === 'function'
+  return handle.supportsLiveSteer !== false
 }
 
 export function buildAgentEnv(

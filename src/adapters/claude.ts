@@ -246,14 +246,18 @@ function createInitialClaudeParserState(initialSessionId?: string): ClaudeParser
   }
 }
 
-function resetClaudeTurnParserState(state: ClaudeParserState): void {
-  state.inTurn = false
-  state.pendingSteerUuids.clear()
+function clearClaudeTurnOutputState(state: ClaudeParserState): void {
   state.emittedTextThisTurn = false
   state.streamedTextInAssistantMsg = false
   state.lastAssistantText = ''
   state.announcedToolCallIds.clear()
   state.toolNamesById.clear()
+}
+
+function resetClaudeTurnParserState(state: ClaudeParserState): void {
+  state.inTurn = false
+  state.pendingSteerUuids.clear()
+  clearClaudeTurnOutputState(state)
 }
 
 function captureSessionId(
@@ -519,39 +523,37 @@ function handleClaudeRecord(
           ? state.lastAssistantText
           : undefined
 
+    let hasUserMessageAttribution = false
     if (Array.isArray(record['user_message_uuids'])) {
+      hasUserMessageAttribution = true
       for (const id of record['user_message_uuids']) {
         if (typeof id === 'string') {
           state.pendingSteerUuids.delete(id)
         }
       }
     }
-    if (typeof record['user_message_uuid'] === 'string') {
+    if (typeof record['user_message_uuid'] === 'string' && record['user_message_uuid'].length > 0) {
+      hasUserMessageAttribution = true
       state.pendingSteerUuids.delete(record['user_message_uuid'])
     }
 
     const queuedTurnCount = readFiniteNumber(record['queued_turn_count'])
     const hasQueuedSteerFollowOn =
       !isError &&
-      queuedTurnCount !== undefined &&
-      queuedTurnCount > 0 &&
-      state.pendingSteerUuids.size > 0
-
-    state.emittedTextThisTurn = false
-    state.streamedTextInAssistantMsg = false
-    state.lastAssistantText = ''
-    state.announcedToolCallIds.clear()
-    state.toolNamesById.clear()
+      state.pendingSteerUuids.size > 0 &&
+      ((queuedTurnCount !== undefined && queuedTurnCount > 0) || hasUserMessageAttribution)
 
     if (hasQueuedSteerFollowOn) {
-      // A mid-turn steer arrived just as this turn ended; Claude Code reports it queued
-      // (`queued_turn_count > 0`) and immediately begins answering it, so keep the turn active.
+      // A mid-turn steer arrived at the turn boundary (either queued_turn_count > 0 or
+      // Turn 1's result was already buffered before Claude read the steer frame from stdin
+      // and therefore attributed only earlier user_message_uuid(s)); keep the turn active
+      // until Claude finishes answering the pending steer.
+      clearClaudeTurnOutputState(state)
       state.inTurn = true
       return
     }
 
-    state.inTurn = false
-    state.pendingSteerUuids.clear()
+    resetClaudeTurnParserState(state)
 
     emit({
       type: 'turn_complete',

@@ -21,6 +21,7 @@ import {
 import { wakeParentIfAllChildrenTerminal, type MessageRouter } from '@/orchestrator/router'
 import type { ConcurrencySemaphore } from '@/orchestrator/semaphore'
 import {
+  isHarnessKind,
   OrchestratorError,
   type CapKind,
   type OrchestratorEvent,
@@ -437,15 +438,7 @@ export function buildOrchestratorSnapshot(params: {
       if (liveEntry !== undefined && !liveEntry.exited) {
         liveSteerByAgent[agent.id] = sessionSupportsLiveSteer(liveEntry.handle)
       } else {
-        let driver: CliDriver | undefined
-        if (drivers !== undefined) {
-          for (const [kind, candidate] of drivers) {
-            if (kind === agent.harness) {
-              driver = candidate
-              break
-            }
-          }
-        }
+        const driver = isHarnessKind(agent.harness) ? drivers?.get(agent.harness) : undefined
         liveSteerByAgent[agent.id] =
           driver !== undefined
             ? driverSupportsLiveSteer(driver)

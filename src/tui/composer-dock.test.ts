@@ -769,4 +769,48 @@ describe('ComposerDockComponent', () => {
       }
     }
   })
+
+  it('keeps [Enter] Steer live neutral when draft is empty and applies FILTRATION only when actionable', () => {
+    const busyClaudeState = makeComposerState({
+      agents: [
+        {
+          id: 'a0',
+          parentId: null,
+          depth: 0,
+          hypothesis: 'Lead on Claude',
+          harness: 'claude',
+          supportsLiveSteer: true,
+          status: 'running',
+          ageLabel: '8s',
+          liveActivity: { phase: 'thinking', phaseStartedAtMs: 1_000, runningSinceMs: 1_000 },
+        },
+      ],
+    })
+
+    for (const appearance of ['dark', 'light'] as const) {
+      const theme = createExposureTheme({ color: 'truecolor', appearance })
+      const h = createDockHarness({
+        state: busyClaudeState,
+        color: 'truecolor',
+        appearance,
+        width: 140,
+        nowMs: () => 15_000,
+      })
+
+      // Empty draft (hasDraft === false): [Enter] Steer live must use neutral Z9, never FILTRATION.
+      const emptyHeaderRaw = h.dock.render(140)[0] ?? ''
+      expect(emptyHeaderRaw).toContain(theme.style('[Enter] Steer live', 'Z9'))
+      expect(emptyHeaderRaw).not.toContain(theme.style('[Enter] Steer live', 'FILTRATION'))
+      expect(emptyHeaderRaw).not.toContain(
+        theme.style('[Enter] Steer live', 'FILTRATION', undefined, { bold: true }),
+      )
+
+      // Non-empty draft (hasDraft === true): [Enter] Steer live becomes actionable in bold FILTRATION.
+      h.dock.setText('focus on mutex ordering')
+      const draftHeaderRaw = h.dock.render(140)[0] ?? ''
+      expect(draftHeaderRaw).toContain(
+        theme.style('[Enter] Steer live', 'FILTRATION', undefined, { bold: true }),
+      )
+    }
+  })
 })

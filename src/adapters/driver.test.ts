@@ -343,7 +343,10 @@ describe('live mid-turn steer capability helpers', () => {
     expect(driverSupportsLiveSteer({ kind: 'codex' })).toBe(false)
     expect(driverSupportsLiveSteer({ kind: 'codex', supportsLiveSteer: true })).toBe(true)
 
-    expect(sessionSupportsLiveSteer({ supportsLiveSteer: true })).toBe(true)
+    expect(sessionSupportsLiveSteer({ supportsLiveSteer: true })).toBe(false)
+    expect(sessionSupportsLiveSteer({ supportsLiveSteer: true, steer: async () => true })).toBe(
+      true,
+    )
     expect(sessionSupportsLiveSteer({ supportsLiveSteer: false, steer: async () => true })).toBe(
       false,
     )

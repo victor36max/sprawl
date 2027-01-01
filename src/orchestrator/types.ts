@@ -360,7 +360,7 @@ export interface OrchestratorRunResult {
   readonly durationMs: number
 }
 
-function isHarnessKind(value: string): value is HarnessKind {
+export function isHarnessKind(value: string): value is HarnessKind {
   return (HARNESS_KINDS as readonly string[]).includes(value)
 }
 
