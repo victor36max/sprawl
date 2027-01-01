@@ -10,6 +10,7 @@ import {
 } from '@/mcp/diversity'
 import {
   completeBranchInputSchema,
+  formatZodIssues,
   McpToolError,
   normalizeMcpToolError,
   postMessageInputSchema,
@@ -101,17 +102,6 @@ function defaultChildWorkspacePath(store: SprawlStore, run: RunRecord, childId: 
   return join(run.rootPath, '.sprawl', 'runs', run.id, bucket, safeChildId)
 }
 
-function formatZodIssueMessage(
-  issues: readonly { path: readonly PropertyKey[]; message: string }[],
-): string {
-  return issues
-    .map((issue) => {
-      const path = issue.path.map(String).join('.')
-      return path.length > 0 ? `${path}: ${issue.message}` : issue.message
-    })
-    .join('; ')
-}
-
 function parseOrThrow<T>(
   schema: {
     safeParse(input: unknown):
@@ -125,7 +115,7 @@ function parseOrThrow<T>(
 ): T {
   const parsed = schema.safeParse(rawInput)
   if (!parsed.success) {
-    throw new McpToolError('INVALID_INPUT', formatZodIssueMessage(parsed.error.issues))
+    throw new McpToolError('INVALID_INPUT', formatZodIssues(parsed.error.issues))
   }
   return parsed.data
 }

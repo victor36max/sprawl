@@ -170,6 +170,12 @@ export function createOrchestratorSubsystems(
       cherryPickAgentShared: (sourceAgentId, targetAgentId, pickOpts) =>
         workspaceManager.cherryPickAgentShared(sourceAgentId, targetAgentId, pickOpts),
       onBranchCherryPicked: (event) => {
+        params.markStoreEventHandled(
+          'branch_cherry_picked',
+          (payload) =>
+            payload['sourceAgentId'] === event.sourceAgentId &&
+            payload['targetAgentId'] === event.targetAgentId,
+        )
         watchdog.recordProgress(event.targetAgentId)
       },
       terminateAgentSubtree: async (agentIds, reason) => {

@@ -14,7 +14,6 @@ import {
   hydratePersistedDeliverableSummary,
   projectStoreChannels,
 } from '@/cli/tui-projection'
-import { collectComposedSourceBranches } from '@/mcp/branch-tools'
 import {
   formatDurationMs,
   saveGlobalTheme,
@@ -27,7 +26,12 @@ import type {
   OrchestratorRunResult,
   SwarmOrchestrator,
 } from '@/orchestrator/index'
-import { TERMINAL_AGENT_STATUSES, type AgentRecord, type SprawlStore } from '@/store/index'
+import {
+  collectComposedSourceBranches,
+  TERMINAL_AGENT_STATUSES,
+  type AgentRecord,
+  type SprawlStore,
+} from '@/store/index'
 import {
   AgentLiveActivityTracker,
   ExposureRecordTui,

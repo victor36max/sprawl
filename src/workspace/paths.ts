@@ -88,6 +88,26 @@ export function normalizeRelativeBranchPath(rawPath: string): string {
 }
 
 /**
+ * Normalizes and deduplicates an optional list of workspace-relative POSIX
+ * branch paths while preserving order.
+ */
+export function normalizeBranchPaths(paths?: readonly string[]): string[] {
+  if (paths === undefined || paths.length === 0) {
+    return []
+  }
+  const seen = new Set<string>()
+  const normalized: string[] = []
+  for (const raw of paths) {
+    const clean = normalizeRelativeBranchPath(raw)
+    if (!seen.has(clean)) {
+      seen.add(clean)
+      normalized.push(clean)
+    }
+  }
+  return normalized
+}
+
+/**
  * Truncates a UTF-8 string to at most `maxBytes` bytes without splitting a
  * multi-byte UTF-8 codepoint.
  */

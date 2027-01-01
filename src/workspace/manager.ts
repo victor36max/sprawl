@@ -7,6 +7,7 @@ import {
   deleteRefsByPrefix,
   inspectWorktreeDiffStats,
   inspectWorktreePatch,
+  resolveWorktreeForkBaseCommit,
   runGit,
   type ApplyPatchToWorktreeResult,
   type WorktreePatchInspectionResult,
@@ -39,6 +40,7 @@ import {
 import {
   assertSafeIdentifier,
   buildInternalSnapshotRef,
+  buildSnapshotCommitMessage,
   isSafeIdentifier,
   resolveDefaultRunDir,
   resolveRunDirectories,
@@ -65,40 +67,36 @@ export {
   type LinkSharedDirectoryResult,
 }
 
-export interface InspectAgentPatchOptions extends WorkspaceOperationOptions {
+export interface InspectAgentBranchOptions extends WorkspaceOperationOptions {
   readonly paths?: readonly string[]
   readonly statOnly?: boolean
   readonly maxBytes?: number
+}
+
+export interface InspectAgentPatchOptions extends InspectAgentBranchOptions {
+  readonly baseCommit?: string
+  readonly forkBaseCallerAgentId?: string
 }
 
 export interface ApplyPatchToAgentWorkspaceOptions extends WorkspaceOperationOptions {
   readonly dryRun?: boolean
 }
 
-export interface InspectAgentSandboxOptions extends WorkspaceOperationOptions {
-  readonly paths?: readonly string[]
-  readonly statOnly?: boolean
-  readonly maxBytes?: number
-}
+export type InspectAgentSandboxOptions = InspectAgentBranchOptions
 
-export interface CherryPickAgentSandboxOptions extends WorkspaceOperationOptions {
+export interface CherryPickAgentBranchOptions extends WorkspaceOperationOptions {
   readonly paths?: readonly string[]
   readonly dryRun?: boolean
   readonly overwrite?: boolean
 }
 
-export interface InspectAgentSharedOptions extends WorkspaceOperationOptions {
+export type CherryPickAgentSandboxOptions = CherryPickAgentBranchOptions
+
+export interface InspectAgentSharedOptions extends InspectAgentBranchOptions {
   readonly declaredArtifacts?: readonly string[]
-  readonly paths?: readonly string[]
-  readonly statOnly?: boolean
-  readonly maxBytes?: number
 }
 
-export interface CherryPickAgentSharedOptions extends WorkspaceOperationOptions {
-  readonly paths?: readonly string[]
-  readonly dryRun?: boolean
-  readonly overwrite?: boolean
-}
+export type CherryPickAgentSharedOptions = CherryPickAgentBranchOptions
 
 export class WorkspaceManager {
   readonly runId: string
@@ -431,7 +429,7 @@ export class WorkspaceManager {
     const snapshot = await captureWorktreeSnapshot({
       worktreePath: parentPath,
       repoRoot: this.detection.rootPath,
-      message: `sprawl snapshot ${this.runId}/${safeParentId}`,
+      message: buildSnapshotCommitMessage(this.runId, safeParentId),
       refName,
       timeoutMs: this.gitTimeoutMs,
       ...(signal !== undefined ? { signal } : {}),
@@ -736,9 +734,28 @@ export class WorkspaceManager {
         )
       }
 
+      let baseCommit = options?.baseCommit ?? this.detection.baseCommit
+      if (options?.baseCommit === undefined && options?.forkBaseCallerAgentId !== undefined) {
+        const safeCallerId = assertSafeIdentifier(
+          options.forkBaseCallerAgentId,
+          'forkBaseCallerAgentId',
+        )
+        const targetWorktreePath = this.getExpectedWorkspacePath(safeCallerId)
+        const targetExists = await pathExists(targetWorktreePath)
+        baseCommit = await resolveWorktreeForkBaseCommit({
+          sourceWorktreePath: worktreePath,
+          ...(targetExists ? { targetWorktreePath } : {}),
+          fallbackBaseCommit: this.detection.baseCommit,
+          runId: this.runId,
+          callerAgentId: safeCallerId,
+          timeoutMs: this.gitTimeoutMs,
+          ...(signal !== undefined ? { signal } : {}),
+        })
+      }
+
       return inspectWorktreePatch({
         worktreePath,
-        baseCommit: this.detection.baseCommit,
+        baseCommit,
         ...(options?.paths !== undefined ? { paths: options.paths } : {}),
         ...(options?.statOnly !== undefined ? { statOnly: options.statOnly } : {}),
         ...(options?.maxBytes !== undefined ? { maxBytes: options.maxBytes } : {}),

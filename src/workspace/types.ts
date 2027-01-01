@@ -332,6 +332,12 @@ export function buildInternalSnapshotRef(runId: string, parentAgentId: string): 
   return `refs/sprawl/${safeRunId}/${safeParentId}`
 }
 
+export function buildSnapshotCommitMessage(runId: string, parentAgentId: string): string {
+  const safeRunId = assertSafeIdentifier(runId, 'runId')
+  const safeParentId = assertSafeIdentifier(parentAgentId, 'parentAgentId')
+  return `sprawl snapshot ${safeRunId}/${safeParentId}`
+}
+
 export function buildDefaultPromotionBranch(runId: string): string {
   const safeRunId = assertSafeIdentifier(runId, 'runId')
   return `sprawl/${safeRunId}`

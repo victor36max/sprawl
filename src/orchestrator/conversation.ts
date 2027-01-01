@@ -1,6 +1,5 @@
 import { formatErrorMessage } from '@/adapters/driver'
 import { steerRun } from '@/orchestrator/controls'
-import { collectComposedSourceBranches } from '@/mcp/branch-tools'
 import { finalizeRunResult, flushSqliteWal } from '@/orchestrator/finalizer'
 import { formatHumanMessageForLeadPrompt } from '@/orchestrator/prompts'
 import type { MessageRouter } from '@/orchestrator/router'
@@ -16,6 +15,7 @@ import {
 } from '@/orchestrator/types'
 import type { SwarmWatchdog } from '@/orchestrator/watchdog'
 import {
+  collectComposedSourceBranches,
   DEFAULT_CHANNEL_NAMES,
   isLeadCoordinatorAgent,
   LEAD_COORDINATOR_AGENT_ID,

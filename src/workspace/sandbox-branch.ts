@@ -4,6 +4,7 @@ import { DEFAULT_INSPECT_PATCH_MAX_BYTES } from '@/workspace/git'
 import {
   canonicalizePath,
   isPathWithin,
+  normalizeBranchPaths,
   normalizeRelativeBranchPath,
   pathExists,
   truncateUtf8Bytes,
@@ -148,22 +149,6 @@ function matchesRequestedPaths(relPath: string, requestedPaths: readonly string[
   return requestedPaths.some(
     (requested) => relPath === requested || relPath.startsWith(`${requested}/`),
   )
-}
-
-function normalizeRequestedPaths(paths?: readonly string[]): string[] {
-  if (paths === undefined || paths.length === 0) {
-    return []
-  }
-  const seen = new Set<string>()
-  const normalized: string[] = []
-  for (const raw of paths) {
-    const clean = normalizeRelativeBranchPath(raw)
-    if (!seen.has(clean)) {
-      seen.add(clean)
-      normalized.push(clean)
-    }
-  }
-  return normalized
 }
 
 interface ScannedRegularFile {
@@ -312,7 +297,7 @@ export async function inspectSandboxBranch(
     )
   }
 
-  const requestedPaths = normalizeRequestedPaths(options.paths)
+  const requestedPaths = normalizeBranchPaths(options.paths)
   const statOnly = options.statOnly === true
   const maxBytes = options.maxBytes ?? DEFAULT_INSPECT_PATCH_MAX_BYTES
   const scanned = await scanRegularFiles(resolvedSandbox)
@@ -533,7 +518,7 @@ async function copyFilesWithAtomicConflictCheck(options: {
       applied: false,
       dryRun,
       conflict: true,
-      conflictingPaths: nonOverwritableConflicts,
+      conflictingPaths: overwrite ? nonOverwritableConflicts : conflictingPaths,
       copiedPaths: [],
       skippedUnchangedPaths: [],
     }
@@ -606,7 +591,7 @@ export async function cherryPickSandboxBranch(
     )
   }
 
-  const requestedPaths = normalizeRequestedPaths(options.paths)
+  const requestedPaths = normalizeBranchPaths(options.paths)
   const sourceFiles = await resolveSelectedSandboxFiles(
     resolvedSource,
     options.baselineRootPath,
@@ -687,7 +672,7 @@ async function resolveSafeArtifactFile(options: {
 export async function inspectSharedBranch(
   options: InspectSharedBranchOptions,
 ): Promise<SharedBranchInspectionResult> {
-  const requestedPaths = normalizeRequestedPaths(options.paths)
+  const requestedPaths = normalizeBranchPaths(options.paths)
   const statOnly = options.statOnly === true
   const maxBytes = options.maxBytes ?? DEFAULT_INSPECT_PATCH_MAX_BYTES
 
@@ -775,46 +760,21 @@ export async function cherryPickSharedBranch(
 ): Promise<CherryPickSharedBranchResult> {
   const dryRun = options.dryRun === true
   const overwrite = options.overwrite === true
-  const requestedPaths = normalizeRequestedPaths(options.paths)
+  const requestedPaths = normalizeBranchPaths(options.paths)
   const sourceSharedExists = await pathExists(options.sourceAgentSharedDir)
+  const allSharedFiles = sourceSharedExists
+    ? await scanRegularFiles(options.sourceAgentSharedDir)
+    : []
 
-  if (sourceSharedExists) {
-    const allSharedFiles = await scanRegularFiles(options.sourceAgentSharedDir)
-    const matchedSharedFiles =
-      requestedPaths.length > 0
-        ? allSharedFiles.filter((file) => matchesRequestedPaths(file.relativePath, requestedPaths))
-        : allSharedFiles
-
-    if (matchedSharedFiles.length > 0) {
-      if (!dryRun) {
-        await mkdir(options.targetAgentSharedDir, { recursive: true })
-      }
-      const copyResult = await copyFilesWithAtomicConflictCheck({
-        sourceFiles: matchedSharedFiles,
-        targetRoot: resolve(options.targetAgentSharedDir),
-        dryRun,
-        overwrite,
-      })
-      const message = copyResult.conflict
-        ? `Aborted: ${String(copyResult.conflictingPaths.length)} file(s) already differ in target agent shared directory.`
-        : copyResult.dryRun
-          ? `Dry run passed: ${String(copyResult.copiedPaths.length)} file(s) ready to copy from agent shared directory.`
-          : copyResult.applied
-            ? `Copied ${String(copyResult.copiedPaths.length)} file(s) from source agent shared directory.`
-            : 'Requested agent shared directory files are already identical in target agent shared directory.'
-      return {
-        ...copyResult,
-        sharedInPlace: false,
-        message,
-      }
-    }
-  }
-
-  // If specific paths were requested and not found in `$SPRAWL_AGENT_SHARED_DIR`,
-  // verify they exist in the shared workspace root before reporting shared-in-place.
   if (requestedPaths.length > 0) {
     const missingPaths: string[] = []
     for (const rel of requestedPaths) {
+      const matchedInShared = allSharedFiles.some((file) =>
+        matchesRequestedPaths(file.relativePath, [rel]),
+      )
+      if (matchedInShared) {
+        continue
+      }
       const inWorkspace = resolve(options.workspacePath, rel)
       if (!isPathWithin(options.workspacePath, inWorkspace) || !(await pathExists(inWorkspace))) {
         missingPaths.push(rel)
@@ -826,6 +786,35 @@ export async function cherryPickSharedBranch(
         `Requested path(s) not found in agent shared directory or shared workspace: ${missingPaths.join(', ')}.`,
         { missingPaths },
       )
+    }
+  }
+
+  const matchedSharedFiles =
+    requestedPaths.length > 0
+      ? allSharedFiles.filter((file) => matchesRequestedPaths(file.relativePath, requestedPaths))
+      : allSharedFiles
+
+  if (matchedSharedFiles.length > 0) {
+    if (!dryRun) {
+      await mkdir(options.targetAgentSharedDir, { recursive: true })
+    }
+    const copyResult = await copyFilesWithAtomicConflictCheck({
+      sourceFiles: matchedSharedFiles,
+      targetRoot: resolve(options.targetAgentSharedDir),
+      dryRun,
+      overwrite,
+    })
+    const message = copyResult.conflict
+      ? `Aborted: ${String(copyResult.conflictingPaths.length)} file(s) already differ in target agent shared directory.`
+      : copyResult.dryRun
+        ? `Dry run passed: ${String(copyResult.copiedPaths.length)} file(s) ready to copy from agent shared directory.`
+        : copyResult.applied
+          ? `Copied ${String(copyResult.copiedPaths.length)} file(s) from source agent shared directory.`
+          : 'Requested agent shared directory files are already identical in target agent shared directory.'
+    return {
+      ...copyResult,
+      sharedInPlace: false,
+      message,
     }
   }
 

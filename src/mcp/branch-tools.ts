@@ -1,6 +1,7 @@
 import { dirname, join, resolve } from 'node:path'
 import {
   cherryPickBranchInputSchema,
+  formatZodIssues,
   inspectBranchInputSchema,
   McpToolError,
   type CherryPickBranchToolInput,
@@ -27,19 +28,10 @@ import {
   inspectSharedBranch,
   inspectWorktreePatch,
   pathExists,
+  resolveWorktreeForkBaseCommit,
   WorkspaceError,
+  type WorktreePatchInspectionResult,
 } from '@/workspace/index'
-
-function formatZodIssues(
-  issues: readonly { path: readonly PropertyKey[]; message: string }[],
-): string {
-  return issues
-    .map((issue) => {
-      const path = issue.path.map(String).join('.')
-      return path.length > 0 ? `${path}: ${issue.message}` : issue.message
-    })
-    .join('; ')
-}
 
 function normalizeWorkspaceError(error: unknown): McpToolError {
   if (error instanceof McpToolError) {
@@ -167,6 +159,60 @@ function collectDeclaredArtifactsForAgent(
   return artifacts
 }
 
+async function inspectWorktreeBranchPatch(params: {
+  readonly store: SprawlStore
+  readonly callbacks: SprawlToolCallbacks
+  readonly run: RunRecord
+  readonly target: AgentRecord
+  readonly paths?: readonly string[]
+  readonly statOnly: boolean
+  readonly maxBytes?: number
+  readonly caller?: AgentRecord
+}): Promise<WorktreePatchInspectionResult> {
+  const { store, callbacks, run, target, paths, statOnly, maxBytes, caller } = params
+  if (callbacks.inspectAgentPatch !== undefined) {
+    return callbacks.inspectAgentPatch(target.id, {
+      ...(paths !== undefined ? { paths } : {}),
+      statOnly,
+      ...(maxBytes !== undefined ? { maxBytes } : {}),
+      ...(caller !== undefined ? { forkBaseCallerAgentId: caller.id } : {}),
+    })
+  }
+  if (!run.baseCommit) {
+    throw new McpToolError(
+      'INTERNAL_ERROR',
+      `Run "${run.id}" is in worktree mode but missing base_commit in SQLite.`,
+    )
+  }
+  if (!(await pathExists(target.workspacePath))) {
+    throw new WorkspaceError(
+      'WORKSPACE_NOT_FOUND',
+      `Agent workspace for "${target.id}" does not exist at ${target.workspacePath}.`,
+      { agentId: target.id, workspacePath: target.workspacePath },
+    )
+  }
+  const baseCommit =
+    caller !== undefined
+      ? await resolveWorktreeForkBaseCommit({
+          sourceWorktreePath: target.workspacePath,
+          ...((await pathExists(caller.workspacePath))
+            ? { targetWorktreePath: caller.workspacePath }
+            : {}),
+          fallbackBaseCommit: run.baseCommit,
+          runId: run.id,
+          callerAgentId: caller.id,
+        })
+      : run.baseCommit
+  return inspectWorktreePatch({
+    worktreePath: target.workspacePath,
+    baseCommit,
+    ...(paths !== undefined ? { paths } : {}),
+    statOnly,
+    ...(maxBytes !== undefined ? { maxBytes } : {}),
+    tempDir: resolveRunDirectoryPath(store, run),
+  })
+}
+
 /**
  * Inspects a descendant branch's real changes/files across `worktree`, `sandbox`,
  * and `shared` workspace modes. Uses in-process `WorkspaceManager` callbacks when
@@ -215,36 +261,15 @@ export async function executeInspectBranch(params: {
         }
       }
 
-      const patchResult =
-        params.callbacks.inspectAgentPatch !== undefined
-          ? await params.callbacks.inspectAgentPatch(target.id, {
-              ...(input.paths !== undefined ? { paths: input.paths } : {}),
-              statOnly,
-              maxBytes,
-            })
-          : await (async () => {
-              if (!run.baseCommit) {
-                throw new McpToolError(
-                  'INTERNAL_ERROR',
-                  `Run "${run.id}" is in worktree mode but missing base_commit in SQLite.`,
-                )
-              }
-              if (!(await pathExists(target.workspacePath))) {
-                throw new WorkspaceError(
-                  'WORKSPACE_NOT_FOUND',
-                  `Agent workspace for "${target.id}" does not exist at ${target.workspacePath}.`,
-                  { agentId: target.id, workspacePath: target.workspacePath },
-                )
-              }
-              return inspectWorktreePatch({
-                worktreePath: target.workspacePath,
-                baseCommit: run.baseCommit,
-                ...(input.paths !== undefined ? { paths: input.paths } : {}),
-                statOnly,
-                maxBytes,
-                tempDir: resolveRunDirectoryPath(params.store, run),
-              })
-            })()
+      const patchResult = await inspectWorktreeBranchPatch({
+        store: params.store,
+        callbacks: params.callbacks,
+        run,
+        target,
+        ...(input.paths !== undefined ? { paths: input.paths } : {}),
+        statOnly,
+        maxBytes,
+      })
 
       return {
         agentId: target.id,
@@ -359,34 +384,15 @@ export async function executeCherryPickBranch(params: {
 
     if (run.workspaceMode === 'worktree') {
       const runDirPath = resolveRunDirectoryPath(params.store, run)
-      const patchInspection =
-        params.callbacks.inspectAgentPatch !== undefined
-          ? await params.callbacks.inspectAgentPatch(source.id, {
-              ...(input.paths !== undefined ? { paths: input.paths } : {}),
-              statOnly: false,
-            })
-          : await (async () => {
-              if (!run.baseCommit) {
-                throw new McpToolError(
-                  'INTERNAL_ERROR',
-                  `Run "${run.id}" is in worktree mode but missing base_commit in SQLite.`,
-                )
-              }
-              if (!(await pathExists(source.workspacePath))) {
-                throw new WorkspaceError(
-                  'WORKSPACE_NOT_FOUND',
-                  `Source agent workspace for "${source.id}" does not exist at ${source.workspacePath}.`,
-                  { agentId: source.id, workspacePath: source.workspacePath },
-                )
-              }
-              return inspectWorktreePatch({
-                worktreePath: source.workspacePath,
-                baseCommit: run.baseCommit,
-                ...(input.paths !== undefined ? { paths: input.paths } : {}),
-                statOnly: false,
-                tempDir: runDirPath,
-              })
-            })()
+      const patchInspection = await inspectWorktreeBranchPatch({
+        store: params.store,
+        callbacks: params.callbacks,
+        run,
+        target: source,
+        ...(input.paths !== undefined ? { paths: input.paths } : {}),
+        statOnly: false,
+        caller,
+      })
 
       const patchText = patchInspection.patch ?? ''
       if (patchText.trim().length === 0) {
@@ -569,36 +575,4 @@ export async function executeCherryPickBranch(params: {
   } catch (error) {
     throw normalizeWorkspaceError(error)
   }
-}
-
-/**
- * Extracts ordered, deduplicated source agent IDs composed into `targetAgentId`
- * (or across the run when `targetAgentId` is omitted) from persisted
- * `branch_cherry_picked` SQLite events.
- */
-export function collectComposedSourceBranches(
-  store: SprawlStore,
-  runId: string,
-  targetAgentId?: string | null,
-): string[] {
-  const events = store.listEvents(runId, { kind: 'branch_cherry_picked' })
-  const seen = new Set<string>()
-  const sources: string[] = []
-
-  for (const event of events) {
-    const sourceId = event.payload['sourceAgentId']
-    const targetId = event.payload['targetAgentId']
-    if (typeof sourceId !== 'string' || sourceId.trim().length === 0) {
-      continue
-    }
-    if (targetAgentId !== undefined && targetAgentId !== null && targetId !== targetAgentId) {
-      continue
-    }
-    if (!seen.has(sourceId)) {
-      seen.add(sourceId)
-      sources.push(sourceId)
-    }
-  }
-
-  return sources
 }

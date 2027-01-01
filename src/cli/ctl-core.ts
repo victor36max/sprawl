@@ -1,5 +1,6 @@
 import { existsSync } from 'node:fs'
 import {
+  formatZodIssues,
   McpToolError,
   normalizeMcpToolError,
   postMessageInputSchema,
@@ -261,15 +262,17 @@ type CtlCommandOutput =
   | { readonly kind: 'inspect-branch'; readonly result: InspectBranchToolResult }
   | { readonly kind: 'cherry-pick-branch'; readonly result: CherryPickBranchToolResult }
 
-function formatZodIssues(
-  issues: readonly { path: readonly PropertyKey[]; message: string }[],
-): string {
-  return issues
-    .map((issue) => {
-      const path = issue.path.map(String).join('.')
-      return path.length > 0 ? `${path}: ${issue.message}` : issue.message
-    })
-    .join('; ')
+function parseCommaSeparatedPathsFlag(
+  rawPaths: readonly string[] | undefined,
+): string[] | undefined {
+  if (rawPaths === undefined) {
+    return undefined
+  }
+  const parsed = rawPaths
+    .flatMap((entry) => entry.split(','))
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0)
+  return parsed.length > 0 ? parsed : undefined
 }
 
 function parseJsonArg(raw: string, label: string): unknown {
@@ -660,14 +663,7 @@ export async function runCtl(
             'inspect-branch requires --child <agent-id> (or --target <agent-id>)',
           )
         }
-        const rawPaths = flags.lists.get('paths')
-        const paths =
-          rawPaths !== undefined
-            ? rawPaths
-                .flatMap((entry) => entry.split(','))
-                .map((entry) => entry.trim())
-                .filter((entry) => entry.length > 0)
-            : undefined
+        const paths = parseCommaSeparatedPathsFlag(flags.lists.get('paths'))
         const statOnly = flags.booleans.get('stat-only')
         const rawMaxBytes = flags.singles.get('max-bytes')
         let maxBytes: number | undefined
@@ -683,7 +679,7 @@ export async function runCtl(
         }
         const result = await service.inspectBranch(resolved.context, {
           agent_id: targetAgentId,
-          ...(paths !== undefined && paths.length > 0 ? { paths } : {}),
+          ...(paths !== undefined ? { paths } : {}),
           ...(statOnly !== undefined ? { stat_only: statOnly } : {}),
           ...(maxBytes !== undefined ? { max_bytes: maxBytes } : {}),
         })
@@ -703,19 +699,12 @@ export async function runCtl(
             'cherry-pick-branch requires --source <agent-id> (or --child <agent-id>)',
           )
         }
-        const rawPaths = flags.lists.get('paths')
-        const paths =
-          rawPaths !== undefined
-            ? rawPaths
-                .flatMap((entry) => entry.split(','))
-                .map((entry) => entry.trim())
-                .filter((entry) => entry.length > 0)
-            : undefined
+        const paths = parseCommaSeparatedPathsFlag(flags.lists.get('paths'))
         const dryRun = flags.booleans.get('dry-run')
         const overwrite = flags.booleans.get('overwrite')
         const result = await service.cherryPickBranch(resolved.context, {
           source_agent_id: sourceAgentId,
-          ...(paths !== undefined && paths.length > 0 ? { paths } : {}),
+          ...(paths !== undefined ? { paths } : {}),
           ...(dryRun !== undefined ? { dry_run: dryRun } : {}),
           ...(overwrite !== undefined ? { overwrite } : {}),
         })

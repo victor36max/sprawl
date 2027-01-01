@@ -40,6 +40,20 @@ export const MCP_TOOL_NAMES = [
 
 export type McpToolName = (typeof MCP_TOOL_NAMES)[number]
 
+/**
+ * Formats Zod validation issues into a single human-readable error message.
+ */
+export function formatZodIssues(
+  issues: readonly { path: readonly PropertyKey[]; message: string }[],
+): string {
+  return issues
+    .map((issue) => {
+      const path = issue.path.map(String).join('.')
+      return path.length > 0 ? `${path}: ${issue.message}` : issue.message
+    })
+    .join('; ')
+}
+
 export const LOGICAL_CHANNEL_NAMES = [
   'scoped',
   'children',

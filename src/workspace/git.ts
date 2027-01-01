@@ -5,8 +5,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { mergeEnvRecords } from '@/adapters/path-utils'
 import { buildSpawnPlan, isProcessGroupAlive, stopWindowsProcessTree } from '@/adapters/process'
-import { normalizeRelativeBranchPath, truncateUtf8Bytes } from '@/workspace/paths'
-import { WorkspaceError, type WorkspaceDiffStats } from '@/workspace/types'
+import { normalizeBranchPaths, truncateUtf8Bytes } from '@/workspace/paths'
+import {
+  buildSnapshotCommitMessage,
+  WorkspaceError,
+  type WorkspaceDiffStats,
+} from '@/workspace/types'
 
 export const DEFAULT_GIT_TIMEOUT_MS = 30_000
 export const DEFAULT_INSPECT_PATCH_MAX_BYTES = 65_536
@@ -806,20 +810,94 @@ export interface ApplyPatchToWorktreeResult {
   readonly errorOutput: string | null
 }
 
-function normalizeOptionalBranchPaths(paths?: readonly string[]): string[] {
-  if (paths === undefined || paths.length === 0) {
-    return []
-  }
-  const seen = new Set<string>()
-  const normalized: string[] = []
-  for (const raw of paths) {
-    const clean = normalizeRelativeBranchPath(raw)
-    if (!seen.has(clean)) {
-      seen.add(clean)
-      normalized.push(clean)
+export interface ResolveWorktreeForkBaseOptions {
+  readonly sourceWorktreePath: string
+  readonly targetWorktreePath?: string
+  readonly fallbackBaseCommit: string
+  readonly runId: string
+  readonly callerAgentId: string
+  readonly timeoutMs?: number
+  readonly signal?: AbortSignal
+}
+
+/**
+ * Resolves the effective base commit when cherry-picking `sourceWorktreePath`
+ * into `callerAgentId`'s worktree. Prefers the most recent ancestor commit of
+ * source `HEAD` (within `fallbackBaseCommit..HEAD`) matching the caller's fork
+ * snapshot (`sprawl snapshot <runId>/<callerId>`) or the `merge-base` of caller
+ * `HEAD` and source `HEAD` when the caller committed cleanly before spawning,
+ * falling back to `fallbackBaseCommit`.
+ */
+export async function resolveWorktreeForkBaseCommit(
+  options: ResolveWorktreeForkBaseOptions,
+): Promise<string> {
+  const timeoutMs = options.timeoutMs ?? DEFAULT_GIT_TIMEOUT_MS
+  const signalOpt = options.signal !== undefined ? { signal: options.signal } : {}
+  const expectedSubject = buildSnapshotCommitMessage(options.runId, options.callerAgentId)
+  const runProbe = (args: readonly string[], cwd = options.sourceWorktreePath) =>
+    runGit(args, { cwd, timeoutMs, allowFailure: true, ...signalOpt })
+
+  const headResult = await runGit(['rev-parse', 'HEAD'], {
+    cwd: options.sourceWorktreePath,
+    timeoutMs,
+    ...signalOpt,
+  })
+  const sourceHead = headResult.stdout.trim()
+
+  let snapshotCommit: string | null = null
+  if (sourceHead !== options.fallbackBaseCommit) {
+    const logResult = await runProbe([
+      'log',
+      '--format=%H%x09%s',
+      `${options.fallbackBaseCommit}..${sourceHead}`,
+    ])
+    if (logResult.exitCode === 0) {
+      for (const line of logResult.stdout.split(/\r?\n/)) {
+        const tabIndex = line.indexOf('\t')
+        if (tabIndex <= 0) {
+          continue
+        }
+        const commitHash = line.slice(0, tabIndex).trim()
+        if (line.slice(tabIndex + 1).trim() === expectedSubject && commitHash.length > 0) {
+          snapshotCommit = commitHash
+          break
+        }
+      }
     }
   }
-  return normalized
+
+  let mergeBaseCommit: string | null = null
+  if (options.targetWorktreePath !== undefined) {
+    const callerHeadResult = await runProbe(['rev-parse', 'HEAD'], options.targetWorktreePath)
+    const callerHead = callerHeadResult.exitCode === 0 ? callerHeadResult.stdout.trim() : ''
+    if (callerHead.length > 0 && callerHead !== options.fallbackBaseCommit) {
+      const mergeBaseResult = await runProbe(['merge-base', callerHead, sourceHead])
+      const candidate = mergeBaseResult.exitCode === 0 ? mergeBaseResult.stdout.trim() : ''
+      if (candidate.length > 0 && candidate !== options.fallbackBaseCommit) {
+        const ancestorCheck = await runProbe([
+          'merge-base',
+          '--is-ancestor',
+          options.fallbackBaseCommit,
+          candidate,
+        ])
+        if (ancestorCheck.exitCode === 0) {
+          mergeBaseCommit = candidate
+        }
+      }
+    }
+  }
+
+  if (snapshotCommit !== null && mergeBaseCommit !== null && snapshotCommit !== mergeBaseCommit) {
+    const snapshotIsOlder = await runProbe([
+      'merge-base',
+      '--is-ancestor',
+      snapshotCommit,
+      mergeBaseCommit,
+    ])
+    return snapshotIsOlder.exitCode === 0 ? mergeBaseCommit : snapshotCommit
+  }
+
+  return snapshotCommit ?? mergeBaseCommit ?? options.fallbackBaseCommit
 }
 
 /**
@@ -844,7 +922,7 @@ export async function inspectWorktreeDiffStats(
 export async function inspectWorktreePatch(
   options: InspectWorktreePatchOptions,
 ): Promise<WorktreePatchInspectionResult> {
-  const normalizedPaths = normalizeOptionalBranchPaths(options.paths)
+  const normalizedPaths = normalizeBranchPaths(options.paths)
   const timeoutMs = options.timeoutMs ?? DEFAULT_GIT_TIMEOUT_MS
   const signalOpt = options.signal !== undefined ? { signal: options.signal } : {}
 

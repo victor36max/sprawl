@@ -1,7 +1,6 @@
 import { join } from 'node:path'
 import type { AgentTurnEvent, CliDriver, HarnessKind, HarnessProfile } from '@/adapters/driver'
 import type { ResolvedRunConfig } from '@/config/loader'
-import { collectComposedSourceBranches } from '@/mcp/branch-tools'
 import { validateSpawnDiversity } from '@/mcp/diversity'
 import type { SpawnChildSpec } from '@/mcp/types'
 import type { ProfileHealthTracker } from '@/orchestrator/profile-health'
@@ -20,6 +19,7 @@ import {
   type SwarmOrchestratorOptions,
 } from '@/orchestrator/types'
 import {
+  collectComposedSourceBranches,
   collectRunPriorDeadEnds,
   DEFAULT_CHANNEL_NAMES,
   LEAD_COORDINATOR_AGENT_ID,

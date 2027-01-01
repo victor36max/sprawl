@@ -2,9 +2,12 @@ import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promis
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { collectComposedSourceBranches } from '@/mcp/branch-tools'
 import { SprawlToolService } from '@/mcp/tool-service'
-import { LEAD_COORDINATOR_AGENT_ID, SprawlStore } from '@/store/index'
+import {
+  collectComposedSourceBranches,
+  LEAD_COORDINATOR_AGENT_ID,
+  SprawlStore,
+} from '@/store/index'
 import {
   createWorkspaceManager,
   detectWorkspace,
@@ -548,5 +551,226 @@ describe('inspect_branch & cherry_pick_branch multi-branch composition', () => {
       sharedInPlace: true,
       conflict: false,
     })
+  })
+
+  it('resolves caller fork snapshot base in worktree mode for ancestor parents, multi-wave a0 composition, committed parents, and post-spawn conflict detection (in-process & stateless)', async () => {
+    const repoDir = await initGitRepo()
+    const detection = await detectWorkspace(repoDir, { workspaceMode: 'worktree' })
+    if (detection.workspaceMode !== 'worktree') {
+      throw new Error('Expected worktree detection')
+    }
+
+    const runId = 'run-wt-fork-base'
+    const runDir = join(repoDir, '.sprawl', 'runs', runId)
+    const manager = createWorkspaceManager({ runId, detection, runDir })
+    await manager.init()
+
+    const a0Ws = await manager.createRootWorkspace(LEAD_COORDINATOR_AGENT_ID)
+    const [a1Ws] = await manager.createChildWorkspaces(LEAD_COORDINATOR_AGENT_ID, ['a1'])
+    if (!a1Ws) throw new Error('Expected a1 workspace')
+
+    const store = SprawlStore.open(join(runDir, 'state.db'))
+    openStores.push(store)
+
+    const { run, channels } = store.createRun({
+      id: runId,
+      prompt: 'Multi-wave and ancestor composition regression test',
+      mode: 'repo',
+      workspaceMode: 'worktree',
+      rootPath: detection.rootPath,
+      baseCommit: detection.baseCommit,
+      branchFactor: 2,
+      maxDepth: 3,
+      maxAgents: 10,
+      maxConcurrent: 4,
+    })
+
+    store.createAgent({
+      id: LEAD_COORDINATOR_AGENT_ID,
+      runId: run.id,
+      parentId: null,
+      depth: 0,
+      hypothesis: 'Lead',
+      angle: 'Compose',
+      profileName: 'claude',
+      harness: 'claude',
+      status: 'running',
+      workspacePath: a0Ws.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+    store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      parentId: LEAD_COORDINATOR_AGENT_ID,
+      depth: 1,
+      hypothesis: 'Parent branch editing core.ts',
+      angle: 'Core',
+      profileName: 'codex',
+      harness: 'codex',
+      status: 'running',
+      workspacePath: a1Ws.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    const inProcessService = new SprawlToolService({
+      store,
+      callbacks: {
+        inspectAgentDiff: (id) => manager.inspectAgentDiff(id),
+        inspectAgentPatch: (id, opts) => manager.inspectAgentPatch(id, opts),
+        applyPatchToAgentWorkspace: (id, patch, opts) =>
+          manager.applyPatchToAgentWorkspace(id, patch, opts),
+      },
+    })
+    const statelessService = new SprawlToolService({ store })
+
+    // Scenario (i): Ancestor parent a1 edits core.ts (uncommitted), then spawns a1.1 -> a1.1 adds helper.ts
+    await writeFile(join(a1Ws.path, 'core.ts'), 'export const core = "from-a1"\n', 'utf8')
+    const [a11Ws] = await manager.createChildWorkspaces('a1', ['a1.1'])
+    if (!a11Ws) throw new Error('Expected a1.1 workspace')
+    store.createAgent({
+      id: 'a1.1',
+      runId: run.id,
+      parentId: 'a1',
+      depth: 2,
+      hypothesis: 'Add helper.ts on top of a1',
+      angle: 'Helper',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'completed',
+      workspacePath: a11Ws.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+    await writeFile(join(a11Ws.path, 'helper.ts'), 'export const helper = 42\n', 'utf8')
+
+    // a1 cherry-picks a1.1 WITHOUT paths filter -> must NOT spuriously conflict on a1's own core.ts!
+    const pickA11 = await inProcessService.cherryPickBranch(
+      { runId: run.id, agentId: 'a1' },
+      { source_agent_id: 'a1.1' },
+    )
+    expect(pickA11).toMatchObject({
+      applied: true,
+      conflict: false,
+      appliedPaths: ['helper.ts'],
+    })
+    expect(await readFile(join(a1Ws.path, 'core.ts'), 'utf8')).toBe(
+      'export const core = "from-a1"\n',
+    )
+    expect(await readFile(join(a1Ws.path, 'helper.ts'), 'utf8')).toBe('export const helper = 42\n')
+
+    // True post-spawn conflict detection: a1 edits README.md AFTER spawning a1.2, and a1.2 also edits README.md
+    const [a12Ws] = await manager.createChildWorkspaces('a1', ['a1.2'])
+    if (!a12Ws) throw new Error('Expected a1.2 workspace')
+    store.createAgent({
+      id: 'a1.2',
+      runId: run.id,
+      parentId: 'a1',
+      depth: 2,
+      hypothesis: 'Conflicting README edit',
+      angle: 'Docs',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'completed',
+      workspacePath: a12Ws.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+    await writeFile(join(a1Ws.path, 'README.md'), '# Demo Project\n\na1 post-spawn edit.\n', 'utf8')
+    await writeFile(
+      join(a12Ws.path, 'README.md'),
+      '# Demo Project\n\na1.2 conflict edit.\n',
+      'utf8',
+    )
+    await writeFile(join(a12Ws.path, 'extra.txt'), 'must not leak on conflict\n', 'utf8')
+
+    const postSpawnConflict = await inProcessService.cherryPickBranch(
+      { runId: run.id, agentId: 'a1' },
+      { source_agent_id: 'a1.2' },
+    )
+    expect(postSpawnConflict).toMatchObject({
+      applied: false,
+      conflict: true,
+    })
+    expect(postSpawnConflict.conflictingPaths).toContain('README.md')
+    await expect(readFile(join(a1Ws.path, 'extra.txt'), 'utf8')).rejects.toThrow()
+
+    // Scenario (ii): Multi-wave a0 composition: a0 cherry-picks a1 (core.ts + helper.ts),
+    // then spawns wave-2 a2 (snapshot of dirty a0), a2 adds wave2.test.ts -> a0 cherry-picks a2 cleanly!
+    const pickWave1 = await inProcessService.cherryPickBranch(
+      { runId: run.id, agentId: LEAD_COORDINATOR_AGENT_ID },
+      { source_agent_id: 'a1', paths: ['core.ts', 'helper.ts'] },
+    )
+    expect(pickWave1).toMatchObject({
+      applied: true,
+      conflict: false,
+      appliedPaths: ['core.ts', 'helper.ts'],
+    })
+
+    const [a2Ws] = await manager.createChildWorkspaces(LEAD_COORDINATOR_AGENT_ID, ['a2'])
+    if (!a2Ws) throw new Error('Expected wave-2 a2 workspace')
+    store.createAgent({
+      id: 'a2',
+      runId: run.id,
+      parentId: LEAD_COORDINATOR_AGENT_ID,
+      depth: 1,
+      hypothesis: 'Wave 2 tests on top of composed a0',
+      angle: 'Verification tests',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'completed',
+      workspacePath: a2Ws.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+    await writeFile(
+      join(a2Ws.path, 'wave2.test.ts'),
+      'import { core } from "./core"\nconsole.assert(core === "from-a1")\n',
+      'utf8',
+    )
+
+    // Test out-of-process stateless service (same path as sprawl-ctl) on wave-2 a2!
+    const pickWave2 = await statelessService.cherryPickBranch(
+      { runId: run.id, agentId: LEAD_COORDINATOR_AGENT_ID },
+      { source_agent_id: 'a2' },
+    )
+    expect(pickWave2).toMatchObject({
+      applied: true,
+      conflict: false,
+      appliedPaths: ['wave2.test.ts'],
+    })
+    expect(await readFile(join(a0Ws.path, 'wave2.test.ts'), 'utf8')).toContain('core === "from-a1"')
+
+    // Scenario (iii): Parent commits cleanly before spawning child -> merge-base avoids replaying parent's commit
+    await runGit(['add', 'core.ts', 'helper.ts', 'wave2.test.ts'], { cwd: a0Ws.path })
+    await runGit(['commit', '-m', 'a0 commits wave1+wave2'], { cwd: a0Ws.path })
+    const [a3Ws] = await manager.createChildWorkspaces(LEAD_COORDINATOR_AGENT_ID, ['a3'])
+    if (!a3Ws) throw new Error('Expected wave-3 a3 workspace')
+    store.createAgent({
+      id: 'a3',
+      runId: run.id,
+      parentId: LEAD_COORDINATOR_AGENT_ID,
+      depth: 1,
+      hypothesis: 'Wave 3 docs on top of clean committed a0',
+      angle: 'Docs',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'completed',
+      workspacePath: a3Ws.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+    await writeFile(join(a3Ws.path, 'CHANGELOG.md'), '# Changelog\n- composed\n', 'utf8')
+
+    const pickWave3 = await inProcessService.cherryPickBranch(
+      { runId: run.id, agentId: LEAD_COORDINATOR_AGENT_ID },
+      { source_agent_id: 'a3' },
+    )
+    expect(pickWave3).toMatchObject({
+      applied: true,
+      conflict: false,
+      appliedPaths: ['CHANGELOG.md'],
+    })
+    expect(await readFile(join(a0Ws.path, 'CHANGELOG.md'), 'utf8')).toContain('- composed')
+    expect(collectComposedSourceBranches(store, run.id, LEAD_COORDINATOR_AGENT_ID)).toEqual([
+      'a1',
+      'a2',
+      'a3',
+    ])
   })
 })

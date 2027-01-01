@@ -304,5 +304,78 @@ describe('workspace sandbox-branch helpers', () => {
         paths: ['does-not-exist.md'],
       }),
     ).rejects.toMatchObject({ code: 'ARTIFACT_NOT_FOUND' })
+
+    // 5. Mixed paths (one in $SPRAWL_AGENT_SHARED_DIR + one missing) still throw ARTIFACT_NOT_FOUND atomically
+    await writeFile(join(a1Shared, 'mixed-ok.md'), 'should not copy on partial error\n', 'utf8')
+    await expect(
+      cherryPickSharedBranch({
+        workspacePath: workspaceDir,
+        sourceAgentSharedDir: a1Shared,
+        targetAgentSharedDir: a0Shared,
+        paths: ['mixed-ok.md', 'does-not-exist.md'],
+      }),
+    ).rejects.toMatchObject({ code: 'ARTIFACT_NOT_FOUND' })
+    await expect(readFile(join(a0Shared, 'mixed-ok.md'), 'utf8')).rejects.toThrow()
+
+    // 6. Mixed paths (one in $SPRAWL_AGENT_SHARED_DIR + one in shared workspace) succeed cleanly
+    const mixedValid = await cherryPickSharedBranch({
+      workspacePath: workspaceDir,
+      sourceAgentSharedDir: a1Shared,
+      targetAgentSharedDir: a0Shared,
+      paths: ['mixed-ok.md', 'shared-report.md'],
+    })
+    expect(mixedValid).toMatchObject({
+      applied: true,
+      sharedInPlace: false,
+      copiedPaths: ['mixed-ok.md'],
+      conflict: false,
+    })
+  })
+
+  it('reports all conflictingPaths (regular-file + symlink/dir) when overwrite=false and only nonOverwritableConflicts when overwrite=true', async () => {
+    const root = await makeTempDir('sprawl-sandbox-mixed-conflicts-')
+    const baselineDir = join(root, 'baseline')
+    const sourceDir = join(root, 'source')
+    const targetDir = join(root, 'target')
+    await mkdir(baselineDir, { recursive: true })
+    await mkdir(sourceDir, { recursive: true })
+    await mkdir(targetDir, { recursive: true })
+
+    await writeFile(join(baselineDir, 'app.txt'), 'base\n', 'utf8')
+    await writeFile(join(sourceDir, 'app.txt'), 'source-app\n', 'utf8')
+    await writeFile(join(sourceDir, 'slot.txt'), 'source-slot\n', 'utf8')
+    await writeFile(join(sourceDir, 'clean.txt'), 'source-clean\n', 'utf8')
+
+    // Target modified app.txt (overwritable conflict) AND turned slot.txt into a directory (non-overwritable conflict)
+    await writeFile(join(targetDir, 'app.txt'), 'target-app\n', 'utf8')
+    await mkdir(join(targetDir, 'slot.txt'), { recursive: true })
+
+    const withoutOverwrite = await cherryPickSandboxBranch({
+      sourceSandboxPath: sourceDir,
+      targetSandboxPath: targetDir,
+      baselineRootPath: baselineDir,
+      overwrite: false,
+    })
+    expect(withoutOverwrite).toMatchObject({
+      applied: false,
+      conflict: true,
+      copiedPaths: [],
+    })
+    expect(withoutOverwrite.conflictingPaths.toSorted()).toEqual(['app.txt', 'slot.txt'])
+    await expect(readFile(join(targetDir, 'clean.txt'), 'utf8')).rejects.toThrow()
+
+    const withOverwrite = await cherryPickSandboxBranch({
+      sourceSandboxPath: sourceDir,
+      targetSandboxPath: targetDir,
+      baselineRootPath: baselineDir,
+      overwrite: true,
+    })
+    expect(withOverwrite).toMatchObject({
+      applied: false,
+      conflict: true,
+      conflictingPaths: ['slot.txt'],
+      copiedPaths: [],
+    })
+    await expect(readFile(join(targetDir, 'clean.txt'), 'utf8')).rejects.toThrow()
   })
 })

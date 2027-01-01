@@ -1361,4 +1361,54 @@ describe('cli/tui-projection', () => {
       store.close()
     }
   })
+
+  it('does not leak composedFrom provenance on winnerless failed or cancelled terminal runs', () => {
+    const store = SprawlStore.open(':memory:')
+    try {
+      const { run, channels } = store.createRun({
+        id: 'run-composed-winnerless',
+        prompt: 'Cancelled run after partial cherry-pick',
+        mode: 'repo',
+        workspaceMode: 'worktree',
+        rootPath: '/tmp/repo',
+        baseCommit: 'abc123',
+        branchFactor: 2,
+        maxDepth: 2,
+        maxAgents: 6,
+        maxConcurrent: 2,
+      })
+      const a0 = store.createAgent({
+        id: 'a0',
+        runId: run.id,
+        parentId: null,
+        depth: 0,
+        hypothesis: 'Lead',
+        angle: 'Compose',
+        profileName: 'claude',
+        harness: 'claude',
+        status: 'cancelled',
+        workspacePath: '/tmp/repo/wt/a0',
+        scopedChannelId: channels.rootScoped.id,
+      })
+      store.appendEvent({
+        runId: run.id,
+        agentId: a0.id,
+        kind: 'branch_cherry_picked',
+        payload: { sourceAgentId: 'a1', targetAgentId: 'a0', paths: ['src/fix.ts'] },
+      })
+      store.updateRunStatus(run.id, 'cancelled')
+
+      const refreshedRun = store.getRun(run.id)!
+      const hydrated = hydratePersistedDeliverableSummary({
+        store,
+        run: refreshedRun,
+        includeTerminalWithoutDeliverable: true,
+      })
+      expect(hydrated?.outcome).toBe('cancelled')
+      expect(hydrated?.winnerAgentId).toBeUndefined()
+      expect(hydrated?.composedFrom).toBeUndefined()
+    } finally {
+      store.close()
+    }
+  })
 })

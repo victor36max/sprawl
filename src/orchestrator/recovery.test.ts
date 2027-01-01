@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { ResolvedRunConfig } from '@/config/loader'
 import { steerRun } from '@/orchestrator/controls'
 import { ProposalEvaluator } from '@/orchestrator/evaluator'
@@ -2870,5 +2870,90 @@ describe('orchestrator/recovery', () => {
     expect(router2.hasPendingWork('a2.1')).toBe(false)
     expect(store2.listUnreadCrossBranchMentions(run.id)).toEqual([])
     expect(store2.countUnreadMentionsForAgents(run.id, ['a2.1']).size).toBe(0)
+  })
+
+  it('reconciles out-of-process branch_cherry_picked events to record watchdog progress for the target agent', async () => {
+    const root = makeTempDir('sprawl-rec-cherry-pick-')
+    const detection = await detectWorkspace(root)
+    const wm = createWorkspaceManager({ runId: 'rec-cherry-pick', detection })
+    await wm.init()
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    const { run, channels } = store.createRun({
+      id: 'rec-cherry-pick',
+      prompt: 'Out-of-process sprawl-ctl cherry-pick watchdog parity',
+      mode: 'non-repo',
+      workspaceMode: 'sandbox',
+      rootPath: root,
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 6,
+      maxConcurrent: 2,
+    })
+    const a0Ws = await wm.createRootWorkspace('a0')
+    store.createAgent({
+      id: 'a0',
+      runId: run.id,
+      parentId: null,
+      depth: 0,
+      hypothesis: 'Lead',
+      angle: 'Compose',
+      profileName: 'claude',
+      harness: 'claude',
+      status: 'running',
+      workspacePath: a0Ws.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    const router = new MessageRouter({ store, runId: run.id, onWakeAgent: () => {} })
+    const watchdog = new SwarmWatchdog({
+      store,
+      runId: run.id,
+      startedAtMs: 1_000,
+    })
+    const evaluator = trackEvaluator(
+      new ProposalEvaluator({
+        runId: run.id,
+        store,
+        router,
+        watchdog,
+        callbacks: {
+          emit: () => {},
+          isRunActive: () => true,
+          onScheduleWake: () => {},
+          onRequestQuiescenceCheck: () => {},
+          onImmediateWinner: async () => {},
+        },
+      }),
+    )
+
+    const recordProgressSpy = vi.spyOn(watchdog, 'recordProgress')
+    store.appendEvent({
+      runId: run.id,
+      agentId: 'a0',
+      kind: 'branch_cherry_picked',
+      payload: {
+        sourceAgentId: 'a1',
+        targetAgentId: 'a0',
+        workspaceMode: 'sandbox',
+        paths: ['memo.md'],
+      },
+    })
+
+    await reconcileStoreEvents({
+      runId: run.id,
+      store,
+      workspaceManager: wm,
+      router,
+      watchdog,
+      evaluator,
+      handledEventIds: new Set<number>(),
+      lastProcessedEventId: 0,
+      scheduleLaunch: () => {},
+      terminatePruned: async () => {},
+    })
+
+    expect(recordProgressSpy).toHaveBeenCalledWith('a0')
   })
 })

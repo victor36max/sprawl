@@ -295,3 +295,35 @@ export function listEvents(
     .all(...params)
     .map((row) => mapEventRow(row))
 }
+
+/**
+ * Extracts ordered, deduplicated source agent IDs composed into `targetAgentId`
+ * (or across the run when `targetAgentId` is omitted) from persisted
+ * `branch_cherry_picked` SQLite events.
+ */
+export function collectComposedSourceBranches(
+  store: { listEvents(runId: string, options?: ListEventsOptions): EventRecord[] },
+  runId: string,
+  targetAgentId?: string | null,
+): string[] {
+  const events = store.listEvents(runId, { kind: 'branch_cherry_picked' })
+  const seen = new Set<string>()
+  const sources: string[] = []
+
+  for (const event of events) {
+    const sourceId = event.payload['sourceAgentId']
+    const targetId = event.payload['targetAgentId']
+    if (typeof sourceId !== 'string' || sourceId.trim().length === 0) {
+      continue
+    }
+    if (targetAgentId !== undefined && targetAgentId !== null && targetId !== targetAgentId) {
+      continue
+    }
+    if (!seen.has(sourceId)) {
+      seen.add(sourceId)
+      sources.push(sourceId)
+    }
+  }
+
+  return sources
+}

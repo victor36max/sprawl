@@ -5,8 +5,8 @@ import {
   normalizeToolResultStreamPayload,
 } from '@/adapters/tool-summary'
 import { formatPromotionTarget } from '@/cli/headless-bridge'
-import { collectComposedSourceBranches } from '@/mcp/branch-tools'
 import {
+  collectComposedSourceBranches,
   DEFAULT_CHANNEL_NAMES,
   hasStructuredDeadEndMetadata,
   parseDeadEndMetadata,
@@ -908,14 +908,15 @@ export function hydratePersistedDeliverableSummary(params: {
       ? (workerById?.get(winnerAgentId) ?? store.getAgent(winnerAgentId))
       : null
 
-  const composedFromEvents = collectComposedSourceBranches(
-    store,
-    run.id,
-    winnerAgent?.id ?? winnerAgentId,
-  )
-  const persistedComposedFrom = readStringArray(
-    primaryEvent?.payload['composedFrom'] ?? fallbackEvent?.payload['composedFrom'],
-  )
+  const resolvedWinnerId = winnerAgent?.id ?? winnerAgentId
+  const composedFromEvents =
+    resolvedWinnerId !== null ? collectComposedSourceBranches(store, run.id, resolvedWinnerId) : []
+  const persistedComposedFrom =
+    resolvedWinnerId !== null
+      ? readStringArray(
+          primaryEvent?.payload['composedFrom'] ?? fallbackEvent?.payload['composedFrom'],
+        )
+      : []
   const composedFrom = composedFromEvents.length > 0 ? composedFromEvents : persistedComposedFrom
 
   const outcome: CompletionSummaryView['outcome'] = !includeTerminalWithoutDeliverable
