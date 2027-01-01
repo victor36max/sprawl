@@ -574,18 +574,25 @@ export class CodexDriver implements CliDriver {
         )
       })
 
-      try {
-        await writeTextAndCloseStdin(managed.child.stdin, promptPayload, 'codex')
-      } catch (error) {
-        const exitInfo = await Promise.race([managed.exited, Promise.resolve<undefined>(undefined)])
-        if (exitInfo?.spawnError === undefined && !stoppedByCaller) {
-          queue.push({
-            type: 'error',
-            text: `Failed to write prompt to codex stdin: ${formatErrorMessage(error)}`,
-            raw: error,
-          })
-        }
-      }
+      void writeTextAndCloseStdin(managed.child.stdin, promptPayload, 'codex').catch(
+        async (error: unknown) => {
+          const exitInfo = await Promise.race([
+            managed.exited,
+            Promise.resolve<undefined>(undefined),
+          ])
+          if (
+            exitInfo?.spawnError === undefined &&
+            !stoppedByCaller &&
+            !interruptedProcesses.has(managed)
+          ) {
+            queue.push({
+              type: 'error',
+              text: `Failed to write prompt to codex stdin: ${formatErrorMessage(error)}`,
+              raw: error,
+            })
+          }
+        },
+      )
     }
 
     const sendTurn = async (message: string): Promise<void> => {

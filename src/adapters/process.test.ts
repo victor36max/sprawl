@@ -297,7 +297,7 @@ describe('resolveExecutableOnPath & probeCliAvailability', () => {
       'fake-tool',
       `#!${process.execPath}\nconsole.log('fake-tool 2.3.4')\n`,
     )
-    const nonExe = path.join(dir, 'plain.txt')
+    const nonExe = path.join(dir, process.platform === 'win32' ? 'plain-no-ext' : 'plain.txt')
     await writeFile(nonExe, 'not executable', 'utf8')
 
     expect(await resolveExecutableOnPath('')).toBeUndefined()

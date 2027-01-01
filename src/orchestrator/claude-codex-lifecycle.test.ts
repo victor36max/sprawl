@@ -429,6 +429,7 @@ process.stdin.on('end', async () => {
           type: 'item.completed',
           item: { id: 'msg_fu', type: 'agent_message', text: 'Codex follow-up complete.' },
         })
+        fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify(record) + '\\n')
         send({
           type: 'turn.completed',
           usage: { input_tokens: 510, output_tokens: 72, cost_usd: 0.005 },
@@ -454,6 +455,7 @@ process.stdin.on('end', async () => {
           type: 'item.completed',
           item: { id: 'msg_w1', type: 'agent_message', text: 'Spawned specialist tracks.' },
         })
+        fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify(record) + '\\n')
         send({
           type: 'turn.completed',
           usage: { input_tokens: 880, output_tokens: 105, cost_usd: 0.008 },
@@ -482,6 +484,7 @@ process.stdin.on('end', async () => {
           type: 'item.completed',
           item: { id: 'msg_wake', type: 'agent_message', text: 'Synthesized proposal submitted.' },
         })
+        fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify(record) + '\\n')
         send({
           type: 'turn.completed',
           usage: { input_tokens: 760, output_tokens: 90, cost_usd: 0.007 },
@@ -502,13 +505,13 @@ process.stdin.on('end', async () => {
         type: 'item.completed',
         item: { id: 'msg_c', type: 'agent_message', text: 'Child ' + agentId + ' finished.' },
       })
+      fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify(record) + '\\n')
       send({
         type: 'turn.completed',
         usage: { input_tokens: 280, output_tokens: 35, cost_usd: 0.002 },
       })
     }
 
-    fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify(record) + '\\n')
     inFlightTurn = false
     process.exit(0)
   } catch (err) {

@@ -37,22 +37,32 @@ function initGitRepo(repoDir: string): void {
 }
 
 const WIN_CTL_SNIPPET = `
-import { spawnSync as _sprawlSpawnSync } from 'node:child_process'
+import { existsSync as _ctlExistsSync, readFileSync as _ctlReadFileSync } from 'node:fs'
+import { join as _ctlJoin } from 'node:path'
 function execSprawlCtl(args, opts = {}) {
   if (process.platform !== 'win32') {
     return execFileSync('sprawl-ctl', args, { env: process.env, ...opts })
   }
-  const cmdLine = '"' + ['"sprawl-ctl.cmd"', ...args.map((a) => '"' + String(a) + '"')].join(' ') + '"'
-  const res = _sprawlSpawnSync(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', cmdLine], {
-    env: process.env,
-    windowsVerbatimArguments: true,
-    ...opts,
-  })
-  if (res.error) throw res.error
-  if (res.status !== 0) {
-    throw new Error('sprawl-ctl exited with ' + String(res.status) + ': ' + String(res.stderr || ''))
+  const pathKey = Object.keys(process.env).find((k) => k.toLowerCase() === 'path') || 'PATH'
+  const dirs = String(process.env[pathKey] || '').split(';').map((d) => d.trim().replace(/^"+|"+$/g, '')).filter(Boolean)
+  let shimPath = null
+  for (const dir of dirs) {
+    const candidate = _ctlJoin(dir, 'sprawl-ctl.cmd')
+    if (_ctlExistsSync(candidate)) {
+      shimPath = candidate
+      break
+    }
   }
-  return res.stdout
+  if (!shimPath) {
+    throw new Error('sprawl-ctl.cmd not found on PATH')
+  }
+  const lines = _ctlReadFileSync(shimPath, 'utf8').split(/\\r?\\n/).map((l) => l.trim()).filter(Boolean)
+  const cmdLine = (lines[lines.length - 1] || '').replace(/^call\\s+/i, '').replace(/\\s+%\\*$/, '')
+  const tokens = [...cmdLine.matchAll(/"((?:""|[^"])*)"/g)].map((m) => m[1].replace(/""/g, '"'))
+  if (tokens.length === 0) {
+    throw new Error('Unable to parse sprawl-ctl.cmd: ' + cmdLine)
+  }
+  return execFileSync(tokens[0], [...tokens.slice(1), ...args], { env: process.env, ...opts })
 }
 `
 

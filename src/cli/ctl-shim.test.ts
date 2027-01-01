@@ -1,7 +1,7 @@
 import { execFileSync, spawnSync } from 'node:child_process'
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { delimiter, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
@@ -131,6 +131,7 @@ describe('ctl-shim', () => {
         ctlScriptPath: join(dir, 'missing-ctl.ts'),
         env: { PATH: fakeBinDir },
         platform: 'linux',
+        pathDelimiter: delimiter,
       }),
     ).toEqual({
       kind: 'sibling-binary',

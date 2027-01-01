@@ -543,18 +543,25 @@ export class OpenCodeDriver implements CliDriver {
         })
       })
 
-      try {
-        await writeTextAndCloseStdin(managed.child.stdin, rawMessage, 'opencode')
-      } catch (error) {
-        const exitInfo = await Promise.race([managed.exited, Promise.resolve<undefined>(undefined)])
-        if (exitInfo?.spawnError === undefined && !stoppedByCaller) {
-          queue.push({
-            type: 'error',
-            text: `Failed to write prompt to opencode stdin: ${formatErrorMessage(error)}`,
-            raw: error,
-          })
-        }
-      }
+      void writeTextAndCloseStdin(managed.child.stdin, rawMessage, 'opencode').catch(
+        async (error: unknown) => {
+          const exitInfo = await Promise.race([
+            managed.exited,
+            Promise.resolve<undefined>(undefined),
+          ])
+          if (
+            exitInfo?.spawnError === undefined &&
+            !stoppedByCaller &&
+            !interruptedProcesses.has(managed)
+          ) {
+            queue.push({
+              type: 'error',
+              text: `Failed to write prompt to opencode stdin: ${formatErrorMessage(error)}`,
+              raw: error,
+            })
+          }
+        },
+      )
     }
 
     const sendTurn = async (message: string): Promise<void> => {

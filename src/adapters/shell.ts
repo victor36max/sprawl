@@ -380,21 +380,25 @@ export class ShellDriver implements CliDriver {
       if (expanded.promptInterpolated) {
         managed.child.stdin.end()
       } else {
-        try {
-          await writeTextAndCloseStdin(managed.child.stdin, prompt, 'shell')
-        } catch (error) {
-          const exitInfo = await Promise.race([
-            managed.exited,
-            Promise.resolve<undefined>(undefined),
-          ])
-          if (exitInfo?.spawnError === undefined && !stoppedByCaller) {
-            queue.push({
-              type: 'error',
-              text: `Failed to write prompt to shell stdin: ${formatErrorMessage(error)}`,
-              raw: error,
-            })
-          }
-        }
+        void writeTextAndCloseStdin(managed.child.stdin, prompt, 'shell').catch(
+          async (error: unknown) => {
+            const exitInfo = await Promise.race([
+              managed.exited,
+              Promise.resolve<undefined>(undefined),
+            ])
+            if (
+              exitInfo?.spawnError === undefined &&
+              !stoppedByCaller &&
+              !interruptedProcesses.has(managed)
+            ) {
+              queue.push({
+                type: 'error',
+                text: `Failed to write prompt to shell stdin: ${formatErrorMessage(error)}`,
+                raw: error,
+              })
+            }
+          },
+        )
       }
     }
 

@@ -673,7 +673,9 @@ setInterval(() => {}, 1000)
     const lines = (await readFile(pidFile, 'utf8')).trim().split('\n')
     const parentPid = Number(lines[0])
     const grandchildPid = Number(lines[1])
-    expect(isProcessGroupAlive(parentPid)).toBe(true)
+    if (process.platform !== 'win32') {
+      expect(isProcessGroupAlive(parentPid)).toBe(true)
+    }
     expect(isPidAlive(grandchildPid)).toBe(true)
 
     await handle.stop('SIGTERM')
