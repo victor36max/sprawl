@@ -70,6 +70,37 @@ function readStringArray(value: unknown): string[] {
     : []
 }
 
+function collapseInlineWhitespace(text: string): string {
+  return text.replace(/\s+/g, ' ').trim()
+}
+
+function stripLeadingHypothesisLine(body: string, hypothesis: string): string {
+  const trimmedBody = body.trim()
+  const normalizedHypothesis = hypothesis.trim()
+  if (trimmedBody.length === 0 || normalizedHypothesis.length === 0) {
+    return trimmedBody
+  }
+  if (trimmedBody === normalizedHypothesis) {
+    return ''
+  }
+  const lines = body.split(/\r?\n/)
+  const firstNonEmptyIdx = lines.findIndex((line) => line.trim().length > 0)
+  if (firstNonEmptyIdx === -1) {
+    return ''
+  }
+  const firstLine = (lines[firstNonEmptyIdx] ?? '')
+    .trim()
+    .replace(/^\[Dead[- ]End\]\s*/i, '')
+    .trim()
+  if (firstLine === normalizedHypothesis) {
+    return lines
+      .slice(firstNonEmptyIdx + 1)
+      .join('\n')
+      .trim()
+  }
+  return trimmedBody
+}
+
 function parseDeliveryBadge(value: unknown): HumanDeliveryBadge | undefined {
   if (value === 'steered' || value === 'queued' || value === 'woke' || value === 'sent') {
     return value
@@ -278,12 +309,6 @@ export function projectStoreChannels(params: {
         return base
       }
       const parsed = parseDeadEndMetadata(msg)
-      const deadEnd: DeadEndDetailsView = {
-        hypothesis: parsed.hypothesis,
-        rootCause: parsed.rootCause,
-        ...(parsed.evidence !== undefined ? { evidence: parsed.evidence } : {}),
-        reopenIf: parsed.reopenIf,
-      }
       const ageLabel = base.ageLabel ?? ''
       const statusTag =
         ageLabel.length > 0 ? `#${String(msg.id)} · ${ageLabel}` : `#${String(msg.id)}`
@@ -300,8 +325,19 @@ export function projectStoreChannels(params: {
           parts.push(`${String(parsed.prunedAgentIds.length)} agents pruned`)
         }
         body = parts.join(' · ')
-      } else if (msg.body.trim() === parsed.hypothesis) {
-        body = ''
+      } else {
+        body = stripLeadingHypothesisLine(msg.body, parsed.hypothesis)
+      }
+      const normalizedRootCause = collapseInlineWhitespace(parsed.rootCause)
+      const rootCauseDuplicatesContent =
+        parsed.source === 'post_message' &&
+        (normalizedRootCause === collapseInlineWhitespace(parsed.hypothesis) ||
+          normalizedRootCause === collapseInlineWhitespace(msg.body))
+      const deadEnd: DeadEndDetailsView = {
+        hypothesis: parsed.hypothesis,
+        rootCause: rootCauseDuplicatesContent ? '' : parsed.rootCause,
+        ...(parsed.evidence !== undefined ? { evidence: parsed.evidence } : {}),
+        reopenIf: parsed.reopenIf,
       }
       return {
         ...base,

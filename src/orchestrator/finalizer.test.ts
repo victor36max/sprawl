@@ -18,9 +18,10 @@ import {
   flushSqliteWal,
   synthesizeDiverseChildren,
 } from '@/orchestrator/finalizer'
+import { buildFallbackDiverseChildren } from '@/orchestrator/prompts'
 import { ProfileHealthTracker } from '@/orchestrator/profile-health'
 import { OrchestratorError } from '@/orchestrator/types'
-import { SprawlStore } from '@/store/index'
+import { collectRunPriorDeadEnds, SprawlStore } from '@/store/index'
 import { detectWorkspace } from '@/workspace/detect'
 import { createWorkspaceManager } from '@/workspace/manager'
 
@@ -632,5 +633,210 @@ describe('orchestrator/finalizer', () => {
     expect(calledDrivers).toEqual(['agy', 'pi'])
     expect(secondBatch).toHaveLength(2)
     expect(secondBatch[0]?.hypothesis).toContain('Grid interconnection')
+  })
+
+  it('feeds prior #dead-ends and pruned cousin branches into synthesizeDiverseChildren and guarantees fallback candidates avoid them', async () => {
+    const store = SprawlStore.open(':memory:')
+    openStores.push(store)
+
+    const { run, channels } = store.createRun({
+      id: 'synth-dead-ends-guard',
+      prompt: 'Eliminate p99 latency spikes in request allocator',
+      mode: 'repo',
+      rootPath: '/tmp/synth-dead-ends',
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 10,
+      maxConcurrent: 2,
+    })
+
+    const cousinRoot = store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Memory allocator root track',
+      angle: 'Allocator internals',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'sleeping',
+      workspacePath: '/tmp/synth-dead-ends/a1',
+      scopedChannelId: channels.rootScoped.id,
+    })
+    const prunedCousin = store.createAgent({
+      id: 'a1.1',
+      runId: run.id,
+      parentId: cousinRoot.id,
+      depth: 1,
+      hypothesis: 'Pin hugepage mmap buffers for slab storage',
+      angle: 'Linux MAP_HUGETLB backing',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'pruned',
+      workspacePath: '/tmp/synth-dead-ends/a1.1',
+      scopedChannelId: channels.rootScoped.id,
+    })
+    expect(prunedCousin.status).toBe('pruned')
+
+    const parent = store.createAgent({
+      id: 'a2',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Concurrency scheduling root track',
+      angle: 'Queueing dynamics',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'sleeping',
+      workspacePath: '/tmp/synth-dead-ends/a2',
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    // Seed a structured #dead-ends message from an earlier wave AND a dead-end matching pass-0 fallback output
+    const baselineFallback = buildFallbackDiverseChildren({
+      run,
+      parent,
+      totalAgentsInRun: 3,
+      existingChildren: [],
+      targetCount: 2,
+    })
+    expect(baselineFallback).toHaveLength(2)
+
+    store.postChannelMessage({
+      runId: run.id,
+      channelId: channels.deadEnds.id,
+      senderAgentId: cousinRoot.id,
+      senderLabel: 'a1 (agy)',
+      body: 'Use fixed static slab pool allocator for request frames',
+      metadata: {
+        deadEnd: {
+          hypothesis: 'Use fixed static slab pool allocator for request frames',
+          rootCause: 'Head-of-line queueing past 64 concurrent requests',
+          evidence: 'bench/slab.test.ts p99=88ms',
+          reopenIf: 'Dynamic spillover queue is added or max concurrency <= 16',
+          source: 'post_message',
+        },
+      },
+    })
+    store.postChannelMessage({
+      runId: run.id,
+      channelId: channels.deadEnds.id,
+      senderAgentId: cousinRoot.id,
+      senderLabel: 'a1 (agy)',
+      body: baselineFallback[0]!.hypothesis,
+      metadata: {
+        deadEnd: {
+          hypothesis: baselineFallback[0]!.hypothesis,
+          rootCause: 'Already falsified pass-0 baseline hypothesis in earlier wave',
+          reopenIf: 'Benchmark harness is replaced',
+          source: 'post_message',
+        },
+      },
+    })
+
+    const deadEndMessages = store.listChannelMessages(run.id, channels.deadEnds.id)
+    const prunedAgents = store.listAgents(run.id, { status: 'pruned' })
+    const priorDeadEnds = collectRunPriorDeadEnds({ deadEndMessages, prunedAgents })
+    expect(priorDeadEnds.length).toBeGreaterThanOrEqual(3)
+
+    // 1. Driver synthesizer receives formatted anti-pheromone #dead-ends in its prompt; if it still echoes
+    //    a prior #dead-ends hypothesis, synthesizeDiverseChildren rejects it and falls back cleanly.
+    const capturedPrompts: string[] = []
+    const collidingDriver: CliDriver = {
+      kind: 'agy',
+      async checkAvailable() {
+        return { available: true }
+      },
+      async start(req): Promise<AgentSessionHandle> {
+        capturedPrompts.push(req.initialPrompt)
+        const q = new AsyncEventQueue<AgentTurnEvent>()
+        q.push({
+          type: 'text',
+          text: JSON.stringify([
+            {
+              hypothesis: 'Use fixed static slab pool allocator for request frames',
+              angle: 'Preallocated contiguous frame ring',
+            },
+            {
+              hypothesis: 'Introduce adaptive token bucket pacing on ingress',
+              angle: 'Rate limiting backpressure',
+            },
+          ]),
+        })
+        q.push({ type: 'turn_complete' })
+        q.close()
+        return {
+          pid: undefined,
+          sessionId: 'synth-dead-end-collide',
+          async sendTurn() {},
+          events: () => q,
+          async stop() {
+            q.close()
+          },
+        }
+      },
+    }
+
+    const fromDriverFallback = await synthesizeDiverseChildren({
+      store,
+      run,
+      parent,
+      drivers: new Map<HarnessKind, CliDriver>([['agy', collidingDriver]]),
+      config: makeConfig(),
+      runDir: '/tmp/synth-dead-ends',
+    })
+
+    expect(capturedPrompts).toHaveLength(1)
+    expect(capturedPrompts[0]).toContain(
+      'Avoid Use fixed static slab pool allocator for request frames',
+    )
+    expect(capturedPrompts[0]).toContain(
+      'Reopen ONLY if: Dynamic spillover queue is added or max concurrency <= 16',
+    )
+    expect(fromDriverFallback).toHaveLength(2)
+    // Fallback skipped both the colliding driver output AND the pass-0 template that collided with #dead-ends
+    expect(fromDriverFallback.some((c) => c.hypothesis.includes('static slab pool'))).toBe(false)
+    expect(fromDriverFallback[0]?.hypothesis).not.toBe(baselineFallback[0]?.hypothesis)
+    expect(
+      validateSpawnDiversity({
+        run,
+        parent,
+        totalAgentsInRun: 3,
+        existingChildren: [],
+        priorDeadEnds,
+        children: fromDriverFallback,
+      }).ok,
+    ).toBe(true)
+
+    // 2. Custom synthesizer colliding with an unmessaged pruned cousin branch is also rejected in favor of diverse fallback
+    const fromCustomFallback = await synthesizeDiverseChildren({
+      store,
+      run,
+      parent,
+      drivers: new Map<HarnessKind, CliDriver>(),
+      config: makeConfig(),
+      runDir: '/tmp/synth-dead-ends',
+      customSynthesizer: async () => [
+        {
+          hypothesis: 'Pin hugepage mmap buffers for slab storage',
+          angle: 'Kernel hugepage allocation table',
+        },
+        {
+          hypothesis: 'Partition lock-free queues per CPU core',
+          angle: 'NUMA-local scheduling queues',
+        },
+      ],
+    })
+
+    expect(fromCustomFallback).toHaveLength(2)
+    expect(fromCustomFallback.some((c) => c.hypothesis.includes('hugepage mmap'))).toBe(false)
+    expect(
+      validateSpawnDiversity({
+        run,
+        parent,
+        totalAgentsInRun: 3,
+        existingChildren: [],
+        priorDeadEnds,
+        children: fromCustomFallback,
+      }).ok,
+    ).toBe(true)
   })
 })

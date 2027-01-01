@@ -1192,6 +1192,38 @@ describe('cli/tui-projection', () => {
         },
       })
 
+      const msgPlainSingle = store.postChannelMessage({
+        runId: run.id,
+        channelId: channels.deadEnds.id,
+        senderAgentId: a0.id,
+        senderLabel: 'a0 (agy)',
+        body: 'Static cache OOMs at 100k keys',
+        metadata: {
+          deadEnd: {
+            hypothesis: 'Static cache OOMs at 100k keys',
+            rootCause: 'Static cache OOMs at 100k keys',
+            reopenIf: 'New evidence or changed constraints invalidate the recorded root cause',
+            source: 'post_message',
+          },
+        },
+      })
+
+      const msgPlainMulti = store.postChannelMessage({
+        runId: run.id,
+        channelId: channels.deadEnds.id,
+        senderAgentId: a0.id,
+        senderLabel: 'a0 (agy)',
+        body: 'Static cache OOMs at 100k keys\nTested 64MB and 128MB caps, both failed.',
+        metadata: {
+          deadEnd: {
+            hypothesis: 'Static cache OOMs at 100k keys',
+            rootCause: 'Static cache OOMs at 100k keys Tested 64MB and 128MB caps, both failed.',
+            reopenIf: 'New evidence or changed constraints invalidate the recorded root cause',
+            source: 'post_message',
+          },
+        },
+      })
+
       store.postChannelMessage({
         runId: run.id,
         channelId: channels.deadEnds.id,
@@ -1209,7 +1241,7 @@ describe('cli/tui-projection', () => {
         nowMs: Date.parse('2026-12-30T11:05:00.000Z'),
       })
 
-      expect(projected.deadEnds).toHaveLength(3)
+      expect(projected.deadEnds).toHaveLength(5)
       expect(projected.deadEnds[0]).toMatchObject({
         id: msg1.id,
         title: 'Static slab pool allocator',
@@ -1233,8 +1265,29 @@ describe('cli/tui-projection', () => {
           reopenIf: 'Memory budget >= 512MB',
         },
       })
-      expect(projected.deadEnds[2]?.deadEnd).toBeUndefined()
-      expect(projected.deadEnds[2]?.body).toBe('Plain legacy dead-end note')
+      // Plain post_message omitting structured fields does not duplicate title/body into Root Cause
+      expect(projected.deadEnds[2]).toMatchObject({
+        id: msgPlainSingle.id,
+        title: 'Static cache OOMs at 100k keys',
+        body: '',
+        deadEnd: {
+          hypothesis: 'Static cache OOMs at 100k keys',
+          rootCause: '',
+          reopenIf: 'New evidence or changed constraints invalidate the recorded root cause',
+        },
+      })
+      expect(projected.deadEnds[3]).toMatchObject({
+        id: msgPlainMulti.id,
+        title: 'Static cache OOMs at 100k keys',
+        body: 'Tested 64MB and 128MB caps, both failed.',
+        deadEnd: {
+          hypothesis: 'Static cache OOMs at 100k keys',
+          rootCause: '',
+          reopenIf: 'New evidence or changed constraints invalidate the recorded root cause',
+        },
+      })
+      expect(projected.deadEnds[4]?.deadEnd).toBeUndefined()
+      expect(projected.deadEnds[4]?.body).toBe('Plain legacy dead-end note')
     } finally {
       store.close()
     }

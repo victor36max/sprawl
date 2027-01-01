@@ -297,6 +297,16 @@ function checkDeadEndOverlap(
   return null
 }
 
+interface DeadEndOverlapMatch {
+  readonly deadEnd: PriorDeadEnd
+  readonly overlap: {
+    readonly field: 'combined' | 'hypothesis'
+    readonly similarity: number
+    readonly threshold: number
+  }
+  readonly orderIndex: number
+}
+
 function deadEndMatchesOverrideId(deadEnd: PriorDeadEnd, normalizedOverrideId: string): boolean {
   if (normalizedOverrideId === normalizeDeadEndId(deadEnd.id)) {
     return true
@@ -305,6 +315,40 @@ function deadEndMatchesOverrideId(deadEnd: PriorDeadEnd, normalizedOverrideId: s
     return true
   }
   return false
+}
+
+function selectAuthoritativeDeadEndOverlap(
+  first: DeadEndOverlapMatch,
+  overlaps: readonly DeadEndOverlapMatch[],
+): DeadEndOverlapMatch {
+  let authoritative = first
+  for (let i = 1; i < overlaps.length; i += 1) {
+    const candidate = overlaps[i]
+    if (!candidate) {
+      continue
+    }
+    const authMsgId = authoritative.deadEnd.messageId
+    const candMsgId = candidate.deadEnd.messageId
+
+    if (candMsgId !== undefined && authMsgId === undefined) {
+      authoritative = candidate
+    } else if (candMsgId !== undefined && authMsgId !== undefined) {
+      if (
+        candMsgId > authMsgId ||
+        (candMsgId === authMsgId &&
+          (candidate.overlap.similarity > authoritative.overlap.similarity ||
+            (candidate.overlap.similarity === authoritative.overlap.similarity &&
+              candidate.orderIndex > authoritative.orderIndex)))
+      ) {
+        authoritative = candidate
+      }
+    } else if (candMsgId === undefined && authMsgId === undefined) {
+      if (candidate.orderIndex > authoritative.orderIndex) {
+        authoritative = candidate
+      }
+    }
+  }
+  return authoritative
 }
 
 /**
@@ -425,74 +469,68 @@ export function validateSpawnDiversity(input: DiversityValidationInput): Diversi
         : undefined
     const trimmedOverrideReason = childA.override_reason?.trim() ?? ''
     const skippedExistingAgentIds = new Set<string>()
-    const seenDeadEndViolations = new Set<string>()
-    const seenDeadEndOverrides = new Set<string>()
+    const overlappingDeadEnds: DeadEndOverlapMatch[] = []
 
-    for (const deadEnd of priorDeadEnds) {
+    for (let idx = 0; idx < priorDeadEnds.length; idx += 1) {
+      const deadEnd = priorDeadEnds[idx]
+      if (!deadEnd) {
+        continue
+      }
       const overlap = checkDeadEndOverlap(childA, deadEnd, thresholds)
       if (overlap === null) {
         continue
       }
-
-      const matchesOverrideId =
-        normalizedOverrideId !== undefined &&
-        normalizedOverrideId.length > 0 &&
-        deadEndMatchesOverrideId(deadEnd, normalizedOverrideId)
-
-      if (matchesOverrideId && trimmedOverrideReason.length > 0) {
-        if (!seenDeadEndOverrides.has(deadEnd.id)) {
-          seenDeadEndOverrides.add(deadEnd.id)
-          approvedDeadEndOverrides.push({
-            childIndex: i,
-            deadEndId: deadEnd.id,
-            ...(deadEnd.messageId !== undefined ? { deadEndMessageId: deadEnd.messageId } : {}),
-            ...(deadEnd.targetAgentId !== undefined
-              ? { targetAgentId: deadEnd.targetAgentId }
-              : {}),
-            reopenIf: deadEnd.reopenIf,
-            overrideReason: trimmedOverrideReason,
-          })
-        }
-        if (deadEnd.targetAgentId !== undefined) {
-          skippedExistingAgentIds.add(deadEnd.targetAgentId)
-        }
-        for (const prunedId of deadEnd.prunedAgentIds ?? []) {
-          skippedExistingAgentIds.add(prunedId)
-        }
-        continue
-      }
-
+      overlappingDeadEnds.push({ deadEnd, overlap, orderIndex: idx })
       if (deadEnd.targetAgentId !== undefined) {
         skippedExistingAgentIds.add(deadEnd.targetAgentId)
       }
       for (const prunedId of deadEnd.prunedAgentIds ?? []) {
         skippedExistingAgentIds.add(prunedId)
       }
+    }
 
-      if (seenDeadEndViolations.has(deadEnd.id)) {
-        continue
+    const firstDeadEndOverlap = overlappingDeadEnds[0]
+    if (firstDeadEndOverlap !== undefined) {
+      const authoritative = selectAuthoritativeDeadEndOverlap(
+        firstDeadEndOverlap,
+        overlappingDeadEnds,
+      )
+      const { deadEnd, overlap } = authoritative
+      const matchesOverrideId =
+        normalizedOverrideId !== undefined &&
+        normalizedOverrideId.length > 0 &&
+        deadEndMatchesOverrideId(deadEnd, normalizedOverrideId)
+
+      if (matchesOverrideId && trimmedOverrideReason.length > 0) {
+        approvedDeadEndOverrides.push({
+          childIndex: i,
+          deadEndId: deadEnd.id,
+          ...(deadEnd.messageId !== undefined ? { deadEndMessageId: deadEnd.messageId } : {}),
+          ...(deadEnd.targetAgentId !== undefined ? { targetAgentId: deadEnd.targetAgentId } : {}),
+          reopenIf: deadEnd.reopenIf,
+          overrideReason: trimmedOverrideReason,
+        })
+      } else {
+        const overrideError: 'missing_reason' | 'id_mismatch' | undefined = matchesOverrideId
+          ? 'missing_reason'
+          : normalizedOverrideId !== undefined
+            ? 'id_mismatch'
+            : undefined
+
+        violations.push({
+          kind: 'dead_end_overlap',
+          childIndex: i,
+          ...(deadEnd.targetAgentId !== undefined ? { otherAgentId: deadEnd.targetAgentId } : {}),
+          deadEndId: deadEnd.id,
+          ...(deadEnd.messageId !== undefined ? { deadEndMessageId: deadEnd.messageId } : {}),
+          reopenIf: deadEnd.reopenIf,
+          ...(deadEnd.rootCause !== undefined ? { rootCause: deadEnd.rootCause } : {}),
+          ...(overrideError !== undefined ? { overrideError } : {}),
+          field: overlap.field,
+          similarity: Number(overlap.similarity.toFixed(3)),
+          threshold: overlap.threshold,
+        })
       }
-      seenDeadEndViolations.add(deadEnd.id)
-
-      const overrideError: 'missing_reason' | 'id_mismatch' | undefined = matchesOverrideId
-        ? 'missing_reason'
-        : normalizedOverrideId !== undefined
-          ? 'id_mismatch'
-          : undefined
-
-      violations.push({
-        kind: 'dead_end_overlap',
-        childIndex: i,
-        ...(deadEnd.targetAgentId !== undefined ? { otherAgentId: deadEnd.targetAgentId } : {}),
-        deadEndId: deadEnd.id,
-        ...(deadEnd.messageId !== undefined ? { deadEndMessageId: deadEnd.messageId } : {}),
-        reopenIf: deadEnd.reopenIf,
-        ...(deadEnd.rootCause !== undefined ? { rootCause: deadEnd.rootCause } : {}),
-        ...(overrideError !== undefined ? { overrideError } : {}),
-        field: overlap.field,
-        similarity: Number(overlap.similarity.toFixed(3)),
-        threshold: overlap.threshold,
-      })
     }
 
     for (let j = i + 1; j < children.length; j += 1) {
