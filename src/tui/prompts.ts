@@ -985,7 +985,9 @@ export class BottomActionRailComponent implements Component {
         const tightNarrow = joinHitSegments(
           [
             navSeg,
-            tightVerbSeg('s', 'Steer', steerEnabled, 'steer'),
+            this.focusMode === 'nav'
+              ? tightVerbSeg('i', 'Type', true, 'focus-composer')
+              : tightVerbSeg('s', 'Steer', steerEnabled, 'steer'),
             tightVerbSeg('p', 'Prune', pruneEnabled, 'prune'),
             tightVerbSeg('x', 'Exp', expandEnabled, 'expand'),
             tightVerbSeg('c', 'Cfg', configEnabled, 'config'),

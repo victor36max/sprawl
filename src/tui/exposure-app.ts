@@ -1,4 +1,7 @@
 import {
+  isKeyRelease,
+  Key,
+  matchesKey,
   type OverlayHandle,
   ProcessTerminal,
   type Terminal,
@@ -280,6 +283,9 @@ export class ExposureRecordTui {
     this.composerDock = new ComposerDockComponent(this.tui, this.state, this.theme, {
       onSubmit: (payload) => this.handleComposerSubmit(payload),
       onEscape: () => this.handleEscapeKey('composer'),
+      onNonEscapeInput: () => {
+        this.lastEscPressMs = null
+      },
       onToggleFocus: () => {
         if (this.focusMode === 'composer') {
           this.focusNav()
@@ -292,18 +298,20 @@ export class ExposureRecordTui {
         this.focusComposer()
       },
       onInterruptLead: () => {
-        this.lastEscPressMs = this.nowMs()
         this.focusComposer()
+        this.lastEscPressMs = this.nowMs()
         invokeCallback(this.actions.onInterruptLead?.())
         this.tui.requestRender()
       },
       onStopAllActive: () => {
-        this.lastEscPressMs = null
         this.focusComposer()
         invokeCallback(this.actions.onStopAllActive?.())
         this.tui.requestRender()
       },
-      onTargetChanged: () => this.tui.requestRender(),
+      onTargetChanged: () => {
+        this.lastEscPressMs = null
+        this.tui.requestRender()
+      },
       onHeightChanged: () => {
         this.invalidateViewportBodies()
         if (this.started) {
@@ -521,6 +529,7 @@ export class ExposureRecordTui {
   }
 
   setComposerText(text: string): void {
+    this.lastEscPressMs = null
     this.composerDock.setText(text)
     if (this.started) {
       this.tui.requestRender()
@@ -531,6 +540,7 @@ export class ExposureRecordTui {
     if (!this.composerDock.isVisible()) {
       return
     }
+    this.lastEscPressMs = null
     this.closeTransientPrompts()
     this.focusMode = 'composer'
     this.tui.setFocus(this.composerDock)
@@ -541,6 +551,7 @@ export class ExposureRecordTui {
   }
 
   focusNav(): void {
+    this.lastEscPressMs = null
     this.focusMode = 'nav'
     this.tui.setFocus(this.navTarget)
     this.bottomRail.setState(this.state, this.getSelectedAgent(), this.focusMode)
@@ -709,6 +720,7 @@ export class ExposureRecordTui {
     if (!this.state.agents.some((agent) => agent.id === agentId)) {
       return
     }
+    this.lastEscPressMs = null
     this.tui.resetTextSelection()
     this.selectedAgentId = agentId
     this.treePane.scrollToAgent(agentId)
@@ -722,6 +734,7 @@ export class ExposureRecordTui {
     if (pane === 'result' && !hasResultTab(this.state)) {
       return
     }
+    this.lastEscPressMs = null
     this.tui.resetTextSelection()
     if (pane === 'tree') {
       this.narrowPane = 'tree'
@@ -1024,7 +1037,6 @@ export class ExposureRecordTui {
       this.lastEscPressMs !== null && now - this.lastEscPressMs <= ESC_DOUBLE_TAP_WINDOW_MS
 
     if (isDoubleTap && hasActiveChildren) {
-      this.lastEscPressMs = null
       this.focusComposer()
       invokeCallback(this.actions.onStopAllActive?.())
       this.tui.requestRender()
@@ -1032,17 +1044,17 @@ export class ExposureRecordTui {
     }
 
     if (isLeadAgentBusy(this.state)) {
-      this.lastEscPressMs = now
       this.focusComposer()
+      this.lastEscPressMs = now
       invokeCallback(this.actions.onInterruptLead?.())
       this.tui.requestRender()
       return
     }
 
-    this.lastEscPressMs = hasActiveChildren ? now : null
     if (source === 'composer') {
       this.focusNav()
     }
+    this.lastEscPressMs = hasActiveChildren ? now : null
   }
 
   private markTabSeen(tab: InspectorTab): void {
@@ -1114,6 +1126,9 @@ export class ExposureRecordTui {
   }
 
   private handleNavigationInput(data: string): void {
+    if (!isKeyRelease(data) && !matchesKey(data, Key.escape)) {
+      this.lastEscPressMs = null
+    }
     const isStreamVisible =
       this.terminal.columns < MEDIUM_BREAKPOINT
         ? this.narrowPane === 'stream'

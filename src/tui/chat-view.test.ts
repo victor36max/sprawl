@@ -344,4 +344,53 @@ describe('ChatTimelineView & ChatHeaderStripComponent', () => {
     )
     expect(readOnlyEmpty.render(90).join('\n')).toContain('No conversation turns were recorded')
   })
+
+  it('strips FILTRATION and GATE_BG from deliverable_failed sheets in read-only inspect mode', () => {
+    const theme = createExposureTheme({ color: 'truecolor', appearance: 'dark' })
+    const failedOnlyState = makeChatState({
+      agents: [
+        {
+          id: 'a0',
+          parentId: null,
+          depth: 0,
+          hypothesis: 'Lead',
+          harness: 'pi',
+          status: 'completed',
+          ageLabel: '1m',
+        },
+      ],
+      channelMessages: [
+        {
+          id: 9,
+          channelKind: 'scoped',
+          agentId: 'a0',
+          senderLabel: 'a0',
+          chatKind: 'deliverable_failed',
+          body: 'git patch apply conflict on src/ring.ts',
+          createdAt: '2027-01-01T11:09:00.000Z',
+          clockTime: '11:09',
+        },
+      ],
+    })
+
+    const filtrationFgSample = theme.style('X', 'FILTRATION').split('X')[0] ?? ''
+    const gateBgSample = theme.style('X', undefined, 'GATE_BG').split('X')[0] ?? ''
+
+    const liveOutput = new ChatTimelineView(failedOnlyState, failedOnlyState.agents[0], theme)
+      .render(90)
+      .join('\n')
+    expect(liveOutput).toContain(filtrationFgSample)
+    expect(liveOutput).toContain(gateBgSample)
+
+    const readOnlyOutput = new ChatTimelineView(
+      { ...failedOnlyState, readOnly: true },
+      failedOnlyState.agents[0],
+      theme,
+    )
+      .render(90)
+      .join('\n')
+    expect(stripTerminalSequences(readOnlyOutput)).toContain('╳╳ DELIVERABLE FAILED')
+    expect(readOnlyOutput).not.toContain(filtrationFgSample)
+    expect(readOnlyOutput).not.toContain(gateBgSample)
+  })
 })

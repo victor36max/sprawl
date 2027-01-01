@@ -348,13 +348,20 @@ function renderDeliverableFailedSheet(
   message: ChannelMessageView,
   width: number,
   theme: ExposureTheme,
+  readOnly: boolean,
 ): string[] {
   const safeWidth = Math.max(1, Math.floor(width))
   const framed = safeWidth >= 5
   const innerWidth = framed ? Math.max(1, safeWidth - 4) : safeWidth
   const proseWidth = Math.min(PROSE_MAX_MEASURE, innerWidth)
+  const useAccent = !readOnly
 
-  const headerLeft = theme.style('╳╳ DELIVERABLE FAILED', 'FILTRATION', undefined, { bold: true })
+  const headerLeft = theme.style(
+    '╳╳ DELIVERABLE FAILED',
+    useAccent ? 'FILTRATION' : 'Z10',
+    undefined,
+    { bold: true },
+  )
   const clock = message.clockTime ?? formatClockFromIso(message.createdAt) ?? ''
   const headerRight = theme.style(clock, 'Z8')
   const contentLines = wrapTextWithAnsi(theme.style(message.body, 'Z10'), proseWidth)
@@ -362,8 +369,10 @@ function renderDeliverableFailedSheet(
   return renderFramedSheet({
     theme,
     width: safeWidth,
-    surfaceBg: 'GATE_BG',
-    borderGlyph: theme.style('▎', 'FILTRATION', undefined, { bold: true }),
+    surfaceBg: useAccent ? 'GATE_BG' : 'Z4',
+    borderGlyph: useAccent
+      ? theme.style('▎', 'FILTRATION', undefined, { bold: true })
+      : theme.style('│', 'Z6'),
     headerLeft,
     headerRight,
     contentLines,
@@ -729,7 +738,9 @@ export class ChatTimelineView implements Component {
           lines.push(...card.lines)
           hits.push(...card.hits)
         } else if (kind === 'deliverable_failed') {
-          lines.push(...renderDeliverableFailedSheet(message, safeWidth, theme))
+          lines.push(
+            ...renderDeliverableFailedSheet(message, safeWidth, theme, state.readOnly === true),
+          )
         } else {
           lines.push(...renderGenericMessageSheet(message, safeWidth, theme))
         }

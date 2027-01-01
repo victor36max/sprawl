@@ -1,6 +1,7 @@
 import {
   CURSOR_MARKER,
   Key,
+  renderFakeCursor,
   stripTerminalSequences,
   TuiAltScreen,
   visibleWidth,
@@ -9,6 +10,7 @@ import { describe, expect, it } from 'vitest'
 import {
   ComposerDockComponent,
   isLeadAgentBusy,
+  isTargetAgentBusy,
   listActiveChildAgents,
   MAX_COMPOSER_INPUT_ROWS,
   parseComposerInput,
@@ -378,5 +380,182 @@ describe('ComposerDockComponent', () => {
       }
     }
     expect(Key.shift('enter')).toBe('shift+enter')
+  })
+
+  it('uses pi-tui renderFakeCursor instead of raw \\x1b[7m, preserves APC fake cursor in NO_COLOR, and tracks multi-line cursor window', () => {
+    for (const color of ['truecolor', 'none'] as const) {
+      const h = createDockHarness({ state: makeComposerState(), color })
+      const emptyLines = h.dock.render(100)
+      const inputRow = emptyLines[1] ?? ''
+      expect(inputRow).toContain(`${CURSOR_MARKER}${renderFakeCursor(' ')}`)
+      expect(inputRow).not.toContain('\x1b[7m')
+    }
+
+    // Hardware cursor mode suppresses fake cursor through TuiAltScreen while software cursor resolves it
+    const hwTerm = new VirtualTerminal({ columns: 90, rows: 10 })
+    const hwTui = new TuiAltScreen(hwTerm, true, undefined, { mouse: false })
+    const hwDock = new ComposerDockComponent(
+      hwTui,
+      makeComposerState(),
+      createExposureTheme({ color: 'none' }),
+      {
+        onSubmit: () => {},
+        onEscape: () => {},
+        onToggleFocus: () => {},
+        onFocusRequested: () => {},
+        onInterruptLead: () => {},
+        onStopAllActive: () => {},
+      },
+    )
+    hwTui.addChild(hwDock)
+    hwTui.setFocus(hwDock)
+    hwTui.start()
+    hwTui.renderNow()
+    expect(hwTui.getScreenLines()[1] ?? '').not.toContain('\x1b[7m')
+    hwTui.stop({ preserveScreen: false })
+
+    // Multi-line draft (> 4 rows): moving cursor back to top scrolls window to line 1 cleanly
+    const multi = createDockHarness({ state: makeComposerState(), color: 'truecolor' })
+    multi.dock.setText('line-1\nline-2\nline-3\nline-4\nline-5\nline-6')
+    const bottomSlice = multi.dock.render(90).map(stripTerminalSequences).join('\n')
+    expect(bottomSlice).toContain('line-6')
+    for (let i = 0; i < 6; i += 1) {
+      multi.dock.handleInput('\x1b[A')
+    }
+    const topSlice = multi.dock.render(90).map(stripTerminalSequences).join('\n')
+    expect(topSlice).toContain('line-1')
+  })
+
+  it('restricts valid @aN targeting to a0 and active children, preserving invalid terminal @aN drafts', () => {
+    const state = makeComposerState({
+      agents: [
+        {
+          id: 'a0',
+          parentId: null,
+          depth: 0,
+          hypothesis: 'Lead',
+          harness: 'pi',
+          status: 'sleeping',
+          ageLabel: '10s',
+        },
+        {
+          id: 'a1',
+          parentId: 'a0',
+          depth: 1,
+          hypothesis: 'Active child',
+          harness: 'claude',
+          status: 'running',
+          ageLabel: '5s',
+        },
+        {
+          id: 'a2',
+          parentId: 'a0',
+          depth: 1,
+          hypothesis: 'Finished child',
+          harness: 'codex',
+          status: 'completed',
+          ageLabel: '2m',
+        },
+      ],
+    })
+    const h = createDockHarness({ state, color: 'truecolor' })
+
+    // isTargetAgentBusy checks the addressed agent instead of only a0
+    expect(isTargetAgentBusy(state, 'a0')).toBe(false)
+    expect(isTargetAgentBusy(state, 'a1')).toBe(true)
+    expect(isTargetAgentBusy(state, 'a2')).toBe(false)
+    expect(isTargetAgentBusy(state, null)).toBe(false)
+
+    const filtrationFg = h.theme.style('X', 'FILTRATION').split('X')[0] ?? ''
+
+    // Completed child @a2 is invalid: not FILTRATION-highlighted, warns in header, and submit preserves draft
+    h.dock.setText('@a2 retry benchmark')
+    const invalidLines = h.dock.render(120)
+    expect(stripTerminalSequences(invalidLines[0] ?? '')).toContain('@a2 is not active')
+    const invalidAfterPrompt = (invalidLines[1] ?? '').split('▸')[1] ?? ''
+    expect(invalidAfterPrompt).not.toContain(filtrationFg)
+    expect(h.dock.submitCurrentDraft()).toBe(false)
+    expect(h.submits).toHaveLength(0)
+    expect(h.dock.getText()).toBe('@a2 retry benchmark')
+
+    // Active child @a1 is valid: highlighted in FILTRATION and submits cleanly
+    h.dock.setText('@a1 check lock order')
+    const validLines = h.dock.render(120)
+    const validAfterPrompt = (validLines[1] ?? '').split('▸')[1] ?? ''
+    expect(validAfterPrompt).toContain(filtrationFg)
+    expect(h.dock.submitCurrentDraft()).toBe(true)
+    expect(h.submits).toEqual([
+      {
+        targetAgentId: 'a1',
+        message: 'check lock order',
+        rawInput: '@a1 check lock order',
+      },
+    ])
+  })
+
+  it('keeps clickable Send alongside Stop and Stop all (N) when lead and children are busy at wide and medium widths', () => {
+    const busyState = makeComposerState({
+      agents: [
+        {
+          id: 'a0',
+          parentId: null,
+          depth: 0,
+          hypothesis: 'Lead',
+          harness: 'pi',
+          status: 'running',
+          ageLabel: '10s',
+        },
+        {
+          id: 'a1',
+          parentId: 'a0',
+          depth: 1,
+          hypothesis: 'Child 1',
+          harness: 'claude',
+          status: 'running',
+          ageLabel: '5s',
+        },
+        {
+          id: 'a2',
+          parentId: 'a0',
+          depth: 1,
+          hypothesis: 'Child 2',
+          harness: 'codex',
+          status: 'running',
+          ageLabel: '4s',
+        },
+      ],
+    })
+    for (const width of [140, 90]) {
+      const h = createDockHarness({ state: busyState })
+      h.dock.setText('redirect while busy')
+      const headerLine = stripTerminalSequences(h.dock.render(width)[0] ?? '')
+      expect(headerLine).toContain('[Esc] Stop')
+      expect(headerLine).toContain('[Esc×2] Stop all (2)')
+      const sendNeedle = width >= 110 ? '[Enter] Send' : '[↵] Send'
+      expect(headerLine).toContain(sendNeedle)
+
+      const sendCol = headerLine.indexOf(sendNeedle)
+      expect(h.dock.getHeaderActionAtColumn(sendCol + 2)).toBe('send')
+      h.dock.handleMouse({
+        type: 'click',
+        button: 'left',
+        x: sendCol + 2,
+        y: 0,
+        screenX: sendCol + 2,
+        screenY: 0,
+        width,
+        height: 3,
+        shift: false,
+        alt: false,
+        ctrl: false,
+      })
+      expect(h.submits).toEqual([
+        {
+          targetAgentId: 'a0',
+          message: 'redirect while busy',
+          rawInput: 'redirect while busy',
+        },
+      ])
+    }
   })
 })

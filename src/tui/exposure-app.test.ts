@@ -10,7 +10,8 @@ function hasColorOrStyleSgr(line: string): boolean {
   const parts = line.split(`${esc}[`)
   for (let i = 1; i < parts.length; i++) {
     const seq = parts[i] ?? ''
-    if (!seq.startsWith('0m')) {
+    // Allow TuiAltScreen's segment reset (0m) and pi-tui fake cursor reverse-video (7m/27m)
+    if (!seq.startsWith('0m') && !seq.startsWith('7m') && !seq.startsWith('27m')) {
       return true
     }
   }
@@ -2522,6 +2523,103 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
     expect(app.getFocusMode()).toBe('nav')
     term.sendInput('i')
     expect(app.getFocusMode()).toBe('composer')
+
+    app.stop(false)
+  })
+
+  it('clears Esc double-tap window on non-Esc composer input or focus changes so Esc -> type -> Esc blurs to Nav instead of calling stopAllActive', () => {
+    let now = 50_000
+    let interrupts = 0
+    let stopAlls = 0
+    const busyWithChild = createRunningState({
+      agents: [
+        {
+          id: 'a0',
+          parentId: null,
+          depth: 0,
+          hypothesis: 'Lead',
+          harness: 'pi',
+          status: 'running',
+          ageLabel: '10s',
+        },
+        {
+          id: 'a1',
+          parentId: 'a0',
+          depth: 1,
+          hypothesis: 'Active child',
+          harness: 'claude',
+          status: 'running',
+          ageLabel: '5s',
+        },
+      ],
+    })
+    const idleLeadWithChild: ExposureState = {
+      ...busyWithChild,
+      leadWaitingReason: 'interrupted',
+      agents: busyWithChild.agents.map((a) =>
+        a.id === 'a0' ? { ...a, status: 'sleeping' as const } : a,
+      ),
+    }
+
+    const term = new VirtualTerminal({ columns: 120, rows: 28 })
+    const app = new ExposureRecordTui({
+      state: busyWithChild,
+      terminal: term,
+      themeOptions: { color: 'none' },
+      reducedMotion: true,
+      nowMs: () => now,
+      actions: {
+        onInterruptLead: () => {
+          interrupts += 1
+          app.updateState(idleLeadWithChild)
+        },
+        onStopAllActive: () => {
+          stopAlls += 1
+        },
+      },
+    })
+    app.start()
+
+    // 1. Esc interrupts a0 -> user types a redirect char within 1s -> Esc within 1s blurs to Nav (NOT stopAllActive)
+    term.sendInput('\x1b')
+    expect(interrupts).toBe(1)
+    expect(app.getFocusMode()).toBe('composer')
+
+    now += 150
+    term.sendInput('r')
+    expect(app.getComposerText()).toBe('r')
+
+    now += 150
+    term.sendInput('\x1b')
+    expect(stopAlls).toBe(0)
+    expect(app.getFocusMode()).toBe('nav')
+
+    // 2. Focus switch via Tab clears Esc window too
+    app.updateState(busyWithChild)
+    term.sendInput('i')
+    expect(app.getFocusMode()).toBe('composer')
+    now += 2_000
+    term.sendInput('\x1b')
+    expect(interrupts).toBe(2)
+
+    now += 100
+    term.sendInput('\t')
+    expect(app.getFocusMode()).toBe('nav')
+    now += 100
+    term.sendInput('\x1b')
+    expect(stopAlls).toBe(0)
+
+    // 3. Kitty Esc key-release between two Esc presses does NOT break intentional Esc x2
+    app.updateState(busyWithChild)
+    term.sendInput('i')
+    now += 2_000
+    term.sendInput('\x1b')
+    expect(interrupts).toBe(3)
+    now += 50
+    term.sendInput('\x1b[27;1:3u')
+    now += 100
+    term.sendInput('\x1b')
+    expect(stopAlls).toBe(1)
 
     app.stop(false)
   })

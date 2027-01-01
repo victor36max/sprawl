@@ -2232,4 +2232,271 @@ describe('TuiOrchestratorBridge', () => {
     expect(exitBanner).toContain('Implemented cache invalidation fix.')
     expect(exitBanner).toContain('SPRAWL_REPORT.md')
   })
+
+  it('hydrates persisted deliverable summary on resume so [5] Open in Result works, scopes optimistic queued badge to targetAgentId, and surfaces inline chat error notice on failed send', async () => {
+    const store = createStore()
+
+    const created = store.createRun({
+      id: 'run-resume-hydrate',
+      prompt: 'Continuous chat resume regression',
+      mode: 'repo',
+      rootPath: '/tmp/resume-hydrate',
+      workspaceMode: 'worktree',
+      branchFactor: 2,
+      maxConcurrent: 3,
+      maxAgents: 6,
+      maxDepth: 2,
+    })
+
+    const a0 = store.createAgent({
+      id: 'a0',
+      runId: created.run.id,
+      parentId: null,
+      depth: 0,
+      role: 'worker',
+      harness: 'pi',
+      profileName: 'pi',
+      hypothesis: 'Lead',
+      angle: 'Coord',
+      workspacePath: '/tmp/resume-hydrate/a0',
+      scopedChannelId: created.channels.rootScoped.id,
+    })
+    store.transitionAgentStatus('a0', 'running')
+    store.transitionAgentStatus('a0', 'sleeping')
+
+    const a1 = store.createAgent({
+      id: 'a1',
+      runId: created.run.id,
+      parentId: 'a0',
+      depth: 1,
+      role: 'worker',
+      harness: 'claude',
+      profileName: 'claude',
+      hypothesis: 'Busy child',
+      angle: 'A1',
+      workspacePath: '/tmp/resume-hydrate/a1',
+      scopedChannelId: created.channels.rootScoped.id,
+    })
+    store.transitionAgentStatus('a1', 'running')
+
+    const a2 = store.createAgent({
+      id: 'a2',
+      runId: created.run.id,
+      parentId: 'a0',
+      depth: 1,
+      role: 'worker',
+      harness: 'codex',
+      profileName: 'codex',
+      hypothesis: 'Idle child',
+      angle: 'A2',
+      workspacePath: '/tmp/resume-hydrate/a2',
+      scopedChannelId: created.channels.rootScoped.id,
+    })
+    store.transitionAgentStatus('a2', 'running')
+    store.transitionAgentStatus('a2', 'sleeping')
+
+    // Persist a historical deliverable checkpoint before resuming the paused run
+    const proposal = store.createProposal({
+      id: 'prop-hist-1',
+      runId: created.run.id,
+      agentId: 'a0',
+      summary: 'Historical deliverable from session 1',
+      artifacts: ['src/ring.ts'],
+    })
+    store.recordProposalHumanDecision(proposal.id, 'accepted')
+    store.setRunWinnerProposal(created.run.id, proposal.id)
+    store.postChannelMessage({
+      runId: created.run.id,
+      channelId: created.channels.rootScoped.id,
+      senderAgentId: 'a0',
+      senderLabel: 'a0 (pi)',
+      body: 'Historical deliverable from session 1',
+      metadata: {
+        kind: 'deliverable_ready',
+        proposalId: proposal.id,
+        checkpointNumber: 1,
+        promotionTarget: 'branch sprawl/run-resume-hydrate',
+        reportPath: '/tmp/resume-hydrate/SPRAWL_REPORT.md',
+        artifacts: ['src/ring.ts'],
+      },
+    })
+    store.appendEvent({
+      runId: created.run.id,
+      agentId: 'a0',
+      kind: 'deliverable_ready',
+      payload: {
+        proposalId: proposal.id,
+        agentId: 'a0',
+        checkpointNumber: 1,
+        promotionTarget: 'branch sprawl/run-resume-hydrate',
+        reportPath: '/tmp/resume-hydrate/SPRAWL_REPORT.md',
+        diffStats: {
+          filesChanged: 2,
+          insertions: 40,
+          deletions: 5,
+          files: ['src/ring.ts'],
+        },
+      },
+    })
+    store.updateRunStatus(created.run.id, 'paused_human')
+
+    let resolveA1Send!: () => void
+    let resolveA2Send!: () => void
+    let failNextSend = false
+    const sendHumanMessage = vi.fn(async (message: string, opts?: { target?: string }) => {
+      if (failNextSend) {
+        failNextSend = false
+        throw new Error('Cannot send human message to agent "a2" in terminal status "completed"')
+      }
+      if (opts?.target === 'a1') {
+        await new Promise<void>((resolve) => {
+          resolveA1Send = resolve
+        })
+      } else if (opts?.target === 'a2') {
+        await new Promise<void>((resolve) => {
+          resolveA2Send = resolve
+        })
+      }
+      const delivery = opts?.target === 'a1' ? ('queued' as const) : ('woke' as const)
+      const posted = store.postChannelMessage({
+        runId: created.run.id,
+        channelId: created.channels.rootScoped.id,
+        senderAgentId: null,
+        senderLabel: 'human',
+        body: message,
+        metadata: { kind: 'human_message', targetAgentId: opts?.target ?? 'a0', delivery },
+      })
+      return {
+        targetAgentId: opts?.target ?? 'a0',
+        scope: 'agent' as const,
+        delivery,
+        message: posted,
+        activeChildIds: ['a1', 'a2'],
+      }
+    })
+
+    const terminal = new VirtualTerminal({ columns: 120, rows: 30 })
+    const bridge = new TuiOrchestratorBridge({
+      store,
+      orchestrator: {
+        onEvent: () => () => {},
+        getRunId: () => created.run.id,
+        getSnapshot: () => ({
+          run: store.getRun(created.run.id)!,
+          agents: store.listAgents(created.run.id),
+          activeSlots: 1,
+          maxConcurrent: 3,
+          queuedCount: 0,
+          totalAgents: 3,
+          maxAgents: 6,
+          maxDepthReached: 1,
+          maxDepth: 2,
+          totalTokensIn: 0,
+          totalTokensOut: 0,
+          totalCostUsd: 0,
+          elapsedMs: 12_000,
+          mcpBaseUrl: null,
+        }),
+        steer: vi.fn(async () => {
+          throw new Error('unused')
+        }),
+        sendHumanMessage,
+        pruneBranch: vi.fn(async () => []),
+        expandAgent: vi.fn(async () => ({
+          parent: a0,
+          scopedChannel: created.channels.rootScoped,
+          children: [],
+          remainingAgentBudget: 3,
+        })),
+        pause: vi.fn(async () => {}),
+        cancel: vi.fn(async () => {}),
+      },
+      initialRunId: created.run.id,
+      terminal,
+      themeOptions: { color: 'none' },
+      writeOutput: () => {},
+      tickIntervalMs: 0,
+    })
+
+    bridge.start()
+
+    // 1. Hydrated persisted deliverable enables [5] Open in Result immediately on resume
+    expect(bridge.app.getActiveTab()).toBe('channel')
+    expect(bridge.app.getState().completion?.winnerProposalId).toBe(proposal.id)
+    expect(bridge.app.getState().completion?.promotionTarget).toBe(
+      'branch sprawl/run-resume-hydrate',
+    )
+    expect(bridge.app.getState().completion?.reportPath).toBe(
+      '/tmp/resume-hydrate/SPRAWL_REPORT.md',
+    )
+
+    bridge.app.tui.renderNow()
+    const lines = bridge.app.tui.getScreenLines()
+    const openResultRow = lines.findIndex((line) =>
+      stripTerminalSequences(line).includes('[5] Open in Result'),
+    )
+    expect(openResultRow).toBeGreaterThan(-1)
+    const openResultCol = stripTerminalSequences(lines[openResultRow] ?? '').indexOf(
+      '[5] Open in Result',
+    )
+    terminal.sendInput(`\x1b[<0;${String(openResultCol + 2)};${String(openResultRow + 1)}M`)
+    terminal.sendInput(`\x1b[<0;${String(openResultCol + 2)};${String(openResultRow + 1)}m`)
+    bridge.app.tui.renderNow()
+    expect(bridge.app.getActiveTab()).toBe('result')
+    expect(stripTerminalSequences(bridge.app.tui.getScreenLines().join('\n'))).toContain(
+      'Historical deliverable from session 1',
+    )
+
+    // Switch back to [1] Chat and mark run running for live targeting tests
+    bridge.app.selectPane('channel')
+    store.updateRunStatus(created.run.id, 'running')
+    bridge.sync()
+
+    // 2. Sending @a1 while a1 is running & a0 is sleeping -> optimistic echo is 'queued'
+    for (const ch of '@a1 check edge case') {
+      terminal.sendInput(ch)
+    }
+    terminal.sendInput('\r')
+    const a1Echo = bridge.app.getState().channelMessages.find((m) => m.body === 'check edge case')
+    expect(a1Echo?.targetAgentId).toBe('a1')
+    expect(a1Echo?.deliveryStatus).toBe('queued')
+    resolveA1Send()
+    await Promise.resolve()
+
+    // 3. Sending @a2 while a2 is sleeping & a0 is running -> optimistic echo is 'sent' (NOT queued)
+    store.transitionAgentStatus('a0', 'running')
+    bridge.sync()
+    for (const ch of '@a2 run quick check') {
+      terminal.sendInput(ch)
+    }
+    terminal.sendInput('\r')
+    const a2Echo = bridge.app.getState().channelMessages.find((m) => m.body === 'run quick check')
+    expect(a2Echo?.targetAgentId).toBe('a2')
+    expect(a2Echo?.deliveryStatus).toBe('sent')
+    resolveA2Send()
+    await Promise.resolve()
+
+    // 4. Failed sendHumanMessage removes optimistic echo and surfaces inline notice in [1] Chat
+    failNextSend = true
+    for (const ch of '@a2 late redirect') {
+      terminal.sendInput(ch)
+    }
+    terminal.sendInput('\r')
+    await Promise.resolve()
+    await Promise.resolve()
+    const chatMessages = bridge.app.getState().channelMessages
+    expect(chatMessages.some((m) => m.body === 'late redirect')).toBe(false)
+    expect(
+      chatMessages.some(
+        (m) =>
+          m.chatKind === 'milestone' &&
+          m.body.includes('Could not send to @a2') &&
+          m.body.includes('terminal status'),
+      ),
+    ).toBe(true)
+
+    expect(a1.id).toBe('a1')
+    expect(a2.id).toBe('a2')
+    bridge.stop(false)
+  })
 })

@@ -204,7 +204,7 @@ Sharp terminal-cell geometry (`0px` radius). Every structure uses clean 1-cell U
 - **Do** pair every color cue with a `HATCH_GLYPHS` symbol or explicit text tag (`[CAP]`, `╳╳`) so `NO_COLOR` stays 100% operable.
 - **Do** cap prose at `PROSE_MAX_MEASURE` (`72` columns) on cleared `Z3`/`Z4` surfaces and align numeric metrics cleanly via `theme.alignLeftRight`.
 - **Do** test every TUI component deterministically with `render(width)` and `VirtualTerminal` across `60`, `90`, and `140` columns plus `NO_COLOR`.
-- **Do** prefer inline docked controls (`SteerDockComponent`, 1-row prune confirm) over overlays; reserve `tui.showOverlay` strictly for explicit settings inspection (`c`).
+- **Do** prefer inline docked controls (`ComposerDockComponent`, 1-row prune confirm) over overlays; reserve `tui.showOverlay` strictly for explicit settings inspection (`c`).
 
 ### Don't:
 

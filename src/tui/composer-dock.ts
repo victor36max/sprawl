@@ -3,8 +3,10 @@ import {
   CURSOR_MARKER,
   Editor,
   type Focusable,
+  isKeyRelease,
   Key,
   matchesKey,
+  renderFakeCursor,
   stripTerminalSequences,
   truncateToWidth,
   type TUI,
@@ -42,6 +44,7 @@ export const ESC_DOUBLE_TAP_WINDOW_MS = 1_000
 
 const EMPTY_LINES: readonly string[] = Object.freeze([])
 const INLINE_MENTION_PREFIX = /^@(global|a\d+(?:\.\d+)*)(?:(\s+)([\s\S]*))?$/i
+const FAKE_CURSOR_PREFIX = renderFakeCursor('\0').split('\0')[0] ?? ''
 
 export interface ParsedComposerInput {
   readonly targetAgentId: string | null
@@ -120,6 +123,17 @@ export function isLeadAgentBusy(state: ExposureState): boolean {
   return lead.status === 'running' || lead.status === 'queued'
 }
 
+export function isTargetAgentBusy(state: ExposureState, targetAgentId: string | null): boolean {
+  if (!isLiveActiveRunState(state) || targetAgentId === null) {
+    return false
+  }
+  if (targetAgentId === LEAD_AGENT_ID) {
+    return isLeadAgentBusy(state)
+  }
+  const target = state.agents.find((agent) => agent.id === targetAgentId)
+  return target !== undefined && (target.status === 'running' || target.status === 'queued')
+}
+
 function highlightLeadingMentionInRow(
   rawLine: string,
   mentionToken: string,
@@ -149,6 +163,7 @@ export type ComposerDockHit = 'cycle-target' | 'stop-lead' | 'stop-all' | 'send'
 export interface ComposerDockCallbacks {
   readonly onSubmit: (payload: ComposerSubmitPayload) => void
   readonly onEscape: () => void
+  readonly onNonEscapeInput?: () => void
   readonly onToggleFocus: () => void
   readonly onFocusRequested: () => void
   readonly onInterruptLead: () => void
@@ -323,20 +338,19 @@ export class ComposerDockComponent implements Component, Focusable {
       return false
     }
     this.editor.setText('')
-    this.submitRawText(raw)
-    return true
+    return this.submitRawText(raw)
   }
 
-  private submitRawText(rawText: string): void {
-    const availableIds = this.state.agents.map((agent) => agent.id)
+  private submitRawText(rawText: string): boolean {
+    const availableIds = this.getSelectableTargets()
     const parsed = parseComposerInput(rawText, availableIds, this.recipientTarget)
-    if (parsed.message.length === 0) {
-      // Preserve incomplete `@a2` mention in editor instead of silently discarding it
+    if (parsed.message.length === 0 || (parsed.hasInlineMention && !parsed.isTargetValid)) {
+      // Preserve incomplete or invalid `@aN` mentions in editor instead of silently discarding them
       if (parsed.hasInlineMention && rawText.trim().length > 0) {
         this.editor.setText(rawText)
       }
       this.invalidate()
-      return
+      return false
     }
     this.editor.addToHistory(rawText.trim())
     this.invalidate()
@@ -345,6 +359,7 @@ export class ComposerDockComponent implements Component, Focusable {
       message: parsed.message,
       rawInput: rawText.trim(),
     })
+    return true
   }
 
   handleInput(data: string): void {
@@ -358,6 +373,9 @@ export class ComposerDockComponent implements Component, Focusable {
     if (matchesKey(data, Key.escape)) {
       this.callbacks.onEscape()
       return
+    }
+    if (!isKeyRelease(data)) {
+      this.callbacks.onNonEscapeInput?.()
     }
     this.editor.handleInput(data)
     this.invalidate()
@@ -457,13 +475,15 @@ export class ComposerDockComponent implements Component, Focusable {
       : theme.style('│', 'Z6')
 
     const isChildOrOverrideTarget =
-      parsed.hasInlineMention || this.recipientTarget !== LEAD_AGENT_ID
+      (parsed.hasInlineMention && parsed.isTargetValid) || this.recipientTarget !== LEAD_AGENT_ID
     const pillText = `To: ${parsed.displayTarget} ▾`
     const styledPill = theme.isNoColor
       ? `[${pillText}]`
-      : isChildOrOverrideTarget
-        ? theme.style(` ${pillText} `, 'FILTRATION', 'Z5', { bold: true })
-        : theme.style(` ${pillText} `, 'Z10', 'Z5', { bold: true })
+      : parsed.hasInlineMention && !parsed.isTargetValid
+        ? theme.style(` ${pillText} `, 'Z8', 'Z5', { bold: true })
+        : isChildOrOverrideTarget
+          ? theme.style(` ${pillText} `, 'FILTRATION', 'Z5', { bold: true })
+          : theme.style(` ${pillText} `, 'Z10', 'Z5', { bold: true })
 
     const left: HitSegment<ComposerDockHit>[] = [
       { text: `${focusBar} ` },
@@ -473,7 +493,11 @@ export class ComposerDockComponent implements Component, Focusable {
     const cadenceGlyph =
       this.cadenceFrame !== undefined ? getExposureCadenceGlyph(this.cadenceFrame) : '▒▒'
 
-    if (leadBusy) {
+    if (parsed.hasInlineMention && !parsed.isTargetValid) {
+      left.push({
+        text: ` ${theme.style(breakpoint === 'narrow' ? 'inactive target' : `@${parsed.displayTarget} is not active`, 'Z8')}`,
+      })
+    } else if (leadBusy) {
       const lead = state.agents.find((agent) => agent.id === LEAD_AGENT_ID)
       const activity = lead
         ? resolveAgentLiveActivity(lead, state.streamEntries, now)
@@ -541,7 +565,8 @@ export class ComposerDockComponent implements Component, Focusable {
             enabled: true,
           },
         )
-      } else if (breakpoint !== 'narrow') {
+      }
+      if (breakpoint !== 'narrow') {
         right.push({ text: sep }, sendSeg(breakpoint === 'medium'))
       }
       right.push({ text: ' ' })
@@ -620,7 +645,7 @@ export class ComposerDockComponent implements Component, Focusable {
       ? `Message ${targetDisplay}…`
       : `Message ${targetDisplay}… (press i or Enter to type)`
     if (this.isFocused) {
-      const cursor = `${CURSOR_MARKER}\x1b[7m \x1b[27m`
+      const cursor = `${CURSOR_MARKER}${renderFakeCursor(' ')}`
       const remaining = Math.max(0, editorWidth - 1)
       const fittedPlaceholder =
         remaining > 0 ? truncateToWidth(placeholderText, remaining, '…', false) : ''
@@ -652,7 +677,7 @@ export class ComposerDockComponent implements Component, Focusable {
 
     const { theme } = this
     const rawText = this.editor.getText()
-    const availableIds = this.state.agents.map((agent) => agent.id)
+    const availableIds = this.getSelectableTargets()
     const parsed = parseComposerInput(rawText, availableIds, this.recipientTarget)
 
     const { left, right } = this.buildHeaderSegments(safeWidth, parsed, now)
@@ -693,7 +718,9 @@ export class ComposerDockComponent implements Component, Focusable {
       let windowStart = 0
       if (safeContent.length > MAX_COMPOSER_INPUT_ROWS) {
         let cursorRowIdx = safeContent.findIndex(
-          (line) => line.includes(CURSOR_MARKER) || line.includes('\x1b[7m'),
+          (line) =>
+            line.includes(CURSOR_MARKER) ||
+            (FAKE_CURSOR_PREFIX.length > 0 && line.includes(FAKE_CURSOR_PREFIX)),
         )
         if (cursorRowIdx === -1) {
           cursorRowIdx = Math.min(safeContent.length - 1, this.editor.getCursor().line)

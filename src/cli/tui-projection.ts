@@ -4,6 +4,7 @@ import {
   normalizeToolCallStreamPayload,
   normalizeToolResultStreamPayload,
 } from '@/adapters/tool-summary'
+import { formatPromotionTarget } from '@/cli/headless-bridge'
 import {
   DEFAULT_CHANNEL_NAMES,
   type AgentRecord,
@@ -25,7 +26,7 @@ import {
   type RepoDiffStatsView,
   type StreamEntryView,
 } from '@/tui/index'
-import { REPORT_FILENAME, WINNER_PATCH_FILENAME } from '@/workspace/index'
+import { type PromoteResult, REPORT_FILENAME, WINNER_PATCH_FILENAME } from '@/workspace/index'
 
 export function formatElapsedLabel(elapsedMs: number): string {
   const totalSeconds = Math.max(0, Math.floor(elapsedMs / 1_000))
@@ -682,62 +683,139 @@ function parsePersistedDiffStats(raw: unknown): RepoDiffStatsView | undefined {
   }
 }
 
-function buildInspectCompletionSummary(params: {
-  readonly store: SprawlStore
-  readonly runDir: RunDirectory
-  readonly run: RunRecord
+export function buildLiveCompletionSummary(params: {
+  readonly runId: string
+  readonly outcome: CompletionSummaryView['outcome']
+  readonly winnerAgent: AgentRecord | null
   readonly winnerProposal: ProposalRecord | null
-  readonly workerById: ReadonlyMap<string, AgentRecord>
+  readonly promotion: PromoteResult | null
+  readonly reportPath: string | null
+  readonly message?: string
+}): CompletionSummaryView {
+  const { runId, outcome, winnerAgent, winnerProposal, promotion, reportPath, message } = params
+  const promotionTarget = formatPromotionTarget(promotion)
+  const diffStats: RepoDiffStatsView | undefined =
+    promotion?.mode === 'repo'
+      ? {
+          filesChanged: promotion.diffStats.filesChanged,
+          insertions: promotion.diffStats.insertions,
+          deletions: promotion.diffStats.deletions,
+          files: promotion.diffStats.changedFiles,
+        }
+      : undefined
+
+  return {
+    outcome,
+    ...(winnerAgent !== null
+      ? {
+          winnerAgentId: winnerAgent.id,
+          winnerHarness: winnerAgent.harness,
+          winnerProfile: winnerAgent.profileName,
+          winnerHypothesis: winnerAgent.hypothesis,
+        }
+      : {}),
+    ...(winnerProposal !== null
+      ? {
+          winnerProposalId: winnerProposal.id,
+          winnerSummary: winnerProposal.summary,
+          ...(winnerProposal.artifacts.length > 0 ? { artifacts: winnerProposal.artifacts } : {}),
+        }
+      : {}),
+    ...(diffStats !== undefined ? { diffStats } : {}),
+    ...(promotionTarget !== undefined ? { promotionTarget } : {}),
+    ...(reportPath !== null ? { reportPath } : {}),
+    resumeCommand: `sprawl resume ${runId}`,
+    ...(message !== undefined ? { message } : {}),
+  }
+}
+
+export function hydratePersistedDeliverableSummary(params: {
+  readonly store: SprawlStore
+  readonly run: RunRecord
+  readonly winnerProposal?: ProposalRecord | null
+  readonly workerById?: ReadonlyMap<string, AgentRecord>
+  readonly runDir?: RunDirectory
+  readonly includeTerminalWithoutDeliverable?: boolean
 }): CompletionSummaryView | null {
-  const { store, runDir, run, winnerProposal, workerById } = params
-  if (!isTerminalRunStatus(run.status) && winnerProposal === null) {
+  const { store, run, workerById, runDir, includeTerminalWithoutDeliverable = false } = params
+  const deliverableEvents = store.listEvents(run.id, { kind: 'deliverable_ready' })
+  const lastDeliverable = deliverableEvents[deliverableEvents.length - 1]
+  const resolvedProposalId =
+    run.winnerProposalId ??
+    (typeof lastDeliverable?.payload['proposalId'] === 'string'
+      ? lastDeliverable.payload['proposalId']
+      : null)
+  const winnerProposal =
+    params.winnerProposal !== undefined
+      ? params.winnerProposal
+      : resolvedProposalId !== null
+        ? store.getProposal(resolvedProposalId)
+        : null
+
+  const hasDeliverable = winnerProposal !== null || lastDeliverable !== undefined
+  if (!hasDeliverable && (!includeTerminalWithoutDeliverable || !isTerminalRunStatus(run.status))) {
     return null
   }
 
   const finishedEvents = store.listEvents(run.id, { kind: 'run_finished' })
   const lastFinished = finishedEvents[finishedEvents.length - 1]
-  const deliverableEvents = store.listEvents(run.id, { kind: 'deliverable_ready' })
-  const lastDeliverable = deliverableEvents[deliverableEvents.length - 1]
+  const primaryEvent =
+    lastDeliverable !== undefined && lastFinished !== undefined
+      ? lastDeliverable.id >= lastFinished.id
+        ? lastDeliverable
+        : lastFinished
+      : (lastDeliverable ?? lastFinished)
+  const fallbackEvent = primaryEvent === lastDeliverable ? lastFinished : lastDeliverable
+
   const stopReason =
     typeof lastFinished?.payload['stopReason'] === 'string'
       ? lastFinished.payload['stopReason']
       : undefined
   const persistedReportPath =
-    typeof lastFinished?.payload['reportPath'] === 'string'
-      ? lastFinished.payload['reportPath']
-      : typeof lastDeliverable?.payload['reportPath'] === 'string'
-        ? lastDeliverable.payload['reportPath']
+    typeof primaryEvent?.payload['reportPath'] === 'string'
+      ? primaryEvent.payload['reportPath']
+      : typeof fallbackEvent?.payload['reportPath'] === 'string'
+        ? fallbackEvent.payload['reportPath']
         : undefined
   const persistedPromotionTarget =
-    typeof lastFinished?.payload['promotionTarget'] === 'string'
-      ? lastFinished.payload['promotionTarget']
-      : typeof lastDeliverable?.payload['promotionTarget'] === 'string'
-        ? lastDeliverable.payload['promotionTarget']
+    typeof primaryEvent?.payload['promotionTarget'] === 'string'
+      ? primaryEvent.payload['promotionTarget']
+      : typeof fallbackEvent?.payload['promotionTarget'] === 'string'
+        ? fallbackEvent.payload['promotionTarget']
         : undefined
   const persistedDiffStats =
-    parsePersistedDiffStats(lastFinished?.payload['diffStats']) ??
-    parsePersistedDiffStats(lastDeliverable?.payload['diffStats'])
+    parsePersistedDiffStats(primaryEvent?.payload['diffStats']) ??
+    parsePersistedDiffStats(fallbackEvent?.payload['diffStats'])
 
-  const candidateReportPath = runDir.resultFilePath(REPORT_FILENAME)
+  const candidateReportPath = runDir?.resultFilePath(REPORT_FILENAME)
   const reportPath =
-    persistedReportPath ?? (existsSync(candidateReportPath) ? candidateReportPath : undefined)
+    persistedReportPath ??
+    (candidateReportPath !== undefined && existsSync(candidateReportPath)
+      ? candidateReportPath
+      : undefined)
 
-  const patchPath = runDir.resultFilePath(WINNER_PATCH_FILENAME)
+  const patchPath = runDir?.resultFilePath(WINNER_PATCH_FILENAME)
   const inferredPromotionTarget =
     persistedPromotionTarget ??
-    (existsSync(patchPath)
+    (patchPath !== undefined && existsSync(patchPath)
       ? `patch ${patchPath}`
       : run.mode === 'repo' && run.workspaceMode === 'worktree' && winnerProposal !== null
         ? `branch sprawl/${run.id}`
         : undefined)
 
+  const winnerAgentId =
+    winnerProposal?.agentId ??
+    (typeof lastDeliverable?.payload['agentId'] === 'string'
+      ? lastDeliverable.payload['agentId']
+      : null)
   const winnerAgent =
-    winnerProposal !== null
-      ? (workerById.get(winnerProposal.agentId) ?? store.getAgent(winnerProposal.agentId))
+    winnerAgentId !== null
+      ? (workerById?.get(winnerAgentId) ?? store.getAgent(winnerAgentId))
       : null
 
-  const outcome: CompletionSummaryView['outcome'] =
-    run.status === 'completed'
+  const outcome: CompletionSummaryView['outcome'] = !includeTerminalWithoutDeliverable
+    ? 'completed'
+    : run.status === 'completed'
       ? 'completed'
       : run.status === 'cancelled'
         ? 'cancelled'
@@ -820,12 +898,13 @@ export function buildReadOnlyInspectState(
   })
 
   const elapsedMs = Math.max(0, Date.parse(run.updatedAt) - Date.parse(run.createdAt))
-  const completion = buildInspectCompletionSummary({
+  const completion = hydratePersistedDeliverableSummary({
     store,
     runDir,
     run,
     winnerProposal,
     workerById,
+    includeTerminalWithoutDeliverable: true,
   })
 
   return {

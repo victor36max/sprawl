@@ -11,6 +11,7 @@ export {
   type ComposerDockHit,
   ESC_DOUBLE_TAP_WINDOW_MS,
   isLeadAgentBusy,
+  isTargetAgentBusy,
   LEAD_AGENT_ID,
   listActiveChildAgents,
   MAX_COMPOSER_INPUT_ROWS,
