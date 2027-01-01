@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import type { DeadEndOverrideRecord } from '@/store/dead-ends'
 import type {
   AgentRecord,
   ChannelKind,
@@ -50,6 +51,9 @@ export const postMessageInputSchema = z.object({
   channel: POST_MESSAGE_CHANNEL_INPUT,
   body: z.string().trim().min(1, 'body must be non-empty'),
   to: z.array(z.string().trim().min(1, 'to entries must be non-empty')).optional(),
+  root_cause: z.string().trim().min(1, 'root_cause must be non-empty').optional(),
+  evidence: z.string().trim().min(1, 'evidence must be non-empty').optional(),
+  reopen_if: z.string().trim().min(1, 'reopen_if must be non-empty').optional(),
   metadata: z.record(z.string(), z.unknown()).optional(),
 })
 
@@ -67,6 +71,8 @@ export const spawnChildSpecSchema = z.object({
   hypothesis: z.string(),
   angle: z.string(),
   profile: z.string().trim().min(1).optional(),
+  override_dead_end_id: z.union([z.number().int().positive(), z.string().trim().min(1)]).optional(),
+  override_reason: z.string().optional(),
 })
 
 export type SpawnChildSpec = z.infer<typeof spawnChildSpecSchema>
@@ -80,6 +86,9 @@ export type SpawnChildrenToolInput = z.infer<typeof spawnChildrenInputSchema>
 export const pruneBranchInputSchema = z.object({
   child_agent_id: z.string().trim().min(1, 'child_agent_id must be non-empty'),
   reason: z.string().trim().min(1, 'reason must be non-empty'),
+  root_cause: z.string().trim().min(1, 'root_cause must be non-empty').optional(),
+  evidence: z.string().trim().min(1, 'evidence must be non-empty').optional(),
+  reopen_if: z.string().trim().min(1, 'reopen_if must be non-empty').optional(),
 })
 
 export type PruneBranchToolInput = z.infer<typeof pruneBranchInputSchema>
@@ -187,6 +196,7 @@ export interface SpawnChildrenToolResult {
   readonly scopedChannel: ChannelRecord
   readonly children: readonly AgentRecord[]
   readonly remainingAgentBudget: number
+  readonly deadEndOverrides?: readonly DeadEndOverrideRecord[]
 }
 
 export interface PruneBranchToolResult {
@@ -221,6 +231,7 @@ export interface ChildrenSpawnedEvent {
   readonly parent: AgentRecord
   readonly scopedChannel: ChannelRecord
   readonly children: readonly AgentRecord[]
+  readonly deadEndOverrides?: readonly DeadEndOverrideRecord[]
 }
 
 export interface BranchPrunedEvent {

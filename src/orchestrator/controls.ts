@@ -25,6 +25,7 @@ import {
 } from '@/orchestrator/types'
 import type { SwarmWatchdog, WatchdogStallDecision } from '@/orchestrator/watchdog'
 import {
+  buildPrunedDeadEndMetadata,
   DEFAULT_CHANNEL_NAMES,
   isLeadCoordinatorAgent,
   TERMINAL_AGENT_STATUSES,
@@ -591,6 +592,13 @@ export async function pruneBranchManually(params: {
     }
 
     if (deadEndsChannel !== null) {
+      const prunedAgentIds = prunedRecords.map((a) => a.id)
+      const deadEnd = buildPrunedDeadEndMetadata({
+        target,
+        prunedAgentIds,
+        reason,
+        source: 'manual_prune',
+      })
       deadEndsMessage = store.postChannelMessage({
         runId,
         channelId: deadEndsChannel.id,
@@ -600,13 +608,14 @@ export async function pruneBranchManually(params: {
           `[Manual Prune] ${target.id}`,
           `Hypothesis: ${target.hypothesis}`,
           `Reason: ${reason}`,
-          `Pruned agents (${String(prunedRecords.length)}): ${prunedRecords.map((a) => a.id).join(', ')}`,
+          `Pruned agents (${String(prunedRecords.length)}): ${prunedAgentIds.join(', ')}`,
         ].join('\n'),
         metadata: {
           type: 'manual_prune',
           targetAgentId: target.id,
-          prunedAgentIds: prunedRecords.map((a) => a.id),
+          prunedAgentIds,
           reason,
+          deadEnd,
         },
       })
     }

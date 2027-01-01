@@ -49,6 +49,9 @@ const VALUE_FLAGS = new Set([
   'channel',
   'body',
   'metadata',
+  'root-cause',
+  'evidence',
+  'reopen-if',
   'limit',
   'children',
   'child',
@@ -69,10 +72,10 @@ export function formatCtlHelp(): string {
     `${CTL_NAME} ${CTL_VERSION} — CLI fallback mirroring sprawl MCP coordination tools`,
     '',
     'Usage:',
-    '  sprawl-ctl post-message --channel <scoped|children|findings|dead-ends|global> --body "<text>" [--to <target...>] [--metadata \'<json>\'] [--json]',
+    '  sprawl-ctl post-message --channel <scoped|children|findings|dead-ends|global> --body "<text>" [--to <target...>] [--root-cause "<text>"] [--evidence "<text>"] [--reopen-if "<text>"] [--metadata \'<json>\'] [--json]',
     '  sprawl-ctl read-messages [--channel <name>] [--unread-only | --all] [--limit <N>] [--json]',
     "  sprawl-ctl spawn-children --children '<json-array>' [--json]  (choose 1..maxBranch distinct children)",
-    '  sprawl-ctl prune-branch --child <agent-id> --reason "<text>" [--json]',
+    '  sprawl-ctl prune-branch --child <agent-id> --reason "<text>" [--root-cause "<text>"] [--evidence "<text>"] [--reopen-if "<text>"] [--json]',
     '  sprawl-ctl complete-branch [--child <agent-id>] [--summary "<text>"] [--json]',
     '  sprawl-ctl propose-solution --summary "<text>" [--artifacts <paths...>] [--json]',
     '',
@@ -461,10 +464,17 @@ export async function runCtl(
           }
         }
 
+        const rootCause = flags.singles.get('root-cause')
+        const evidence = flags.singles.get('evidence')
+        const reopenIf = flags.singles.get('reopen-if')
+
         const validated = postMessageInputSchema.safeParse({
           channel: rawChannel,
           body,
           ...(toTargets !== undefined ? { to: toTargets } : {}),
+          ...(rootCause !== undefined ? { root_cause: rootCause } : {}),
+          ...(evidence !== undefined ? { evidence } : {}),
+          ...(reopenIf !== undefined ? { reopen_if: reopenIf } : {}),
           ...(parsedMeta !== undefined ? { metadata: parsedMeta } : {}),
         })
         if (!validated.success) {
@@ -525,6 +535,9 @@ export async function runCtl(
       case 'prune-branch': {
         const childAgentId = flags.singles.get('child') ?? flags.singles.get('child-agent-id')
         const reason = flags.singles.get('reason')
+        const rootCause = flags.singles.get('root-cause')
+        const evidence = flags.singles.get('evidence')
+        const reopenIf = flags.singles.get('reopen-if')
         if (!childAgentId) {
           throw new McpToolError('INVALID_INPUT', 'prune-branch requires --child <agent-id>')
         }
@@ -534,6 +547,9 @@ export async function runCtl(
         const result = await service.pruneBranch(resolved.context, {
           child_agent_id: childAgentId,
           reason,
+          ...(rootCause !== undefined ? { root_cause: rootCause } : {}),
+          ...(evidence !== undefined ? { evidence } : {}),
+          ...(reopenIf !== undefined ? { reopen_if: reopenIf } : {}),
         })
         output = { kind: 'prune-branch', result }
         break

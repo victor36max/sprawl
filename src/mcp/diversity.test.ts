@@ -565,4 +565,132 @@ describe('diversity contract validator', () => {
     )
     expect(allUnhealthy).toHaveLength(3)
   })
+
+  it('rejects cross-tree near-duplicate spawns against prior #dead-ends and supports override_dead_end_id + override_reason escape hatch', () => {
+    const priorDeadEnds = [
+      {
+        id: '42',
+        messageId: 42,
+        hypothesis: 'Use static slab pool allocator for request buffers',
+        angle: 'Fixed 4KB contiguous slab ring',
+        rootCause: 'Head-of-line blocking under 64 concurrent requests',
+        evidence: 'bench/slab.test.ts p99=84ms',
+        reopenIf: 'Dynamic spillover queue is added or max concurrency <= 16',
+        targetAgentId: 'a1.1',
+        prunedAgentIds: ['a1.1'],
+        source: 'prune_branch' as const,
+      },
+    ]
+
+    // 1. Cousin spawn duplicating a prior dead-end fails with DIVERSITY_VIOLATION citing dead-end ID and reopen_if
+    const blocked = validateSpawnDiversity({
+      run: baseRun,
+      parent: { ...baseParent, id: 'a2' },
+      totalAgentsInRun: 4,
+      priorDeadEnds,
+      children: [
+        {
+          hypothesis: 'Use static slab pool allocator for request buffers',
+          angle: 'Preallocated slab frame cache',
+        },
+      ],
+    })
+    expect(blocked.ok).toBe(false)
+    if (!blocked.ok) {
+      expect(blocked.code).toBe('DIVERSITY_VIOLATION')
+      expect(blocked.message).toContain('#42')
+      expect(blocked.message).toContain('Dynamic spillover queue is added or max concurrency <= 16')
+      expect(blocked.message).toContain('override_dead_end_id')
+      expect(blocked.violations?.[0]).toMatchObject({
+        kind: 'dead_end_overlap',
+        deadEndId: '42',
+        deadEndMessageId: 42,
+        reopenIf: 'Dynamic spillover queue is added or max concurrency <= 16',
+      })
+    }
+
+    // 2. Supplying matching override_dead_end_id without override_reason still fails
+    const missingReason = validateSpawnDiversity({
+      run: baseRun,
+      parent: { ...baseParent, id: 'a2' },
+      totalAgentsInRun: 4,
+      priorDeadEnds,
+      children: [
+        {
+          hypothesis: 'Use static slab pool allocator for request buffers',
+          angle: 'Preallocated slab frame cache',
+          override_dead_end_id: 42,
+          override_reason: '   ',
+        },
+      ],
+    })
+    expect(missingReason.ok).toBe(false)
+    if (!missingReason.ok) {
+      expect(missingReason.code).toBe('DIVERSITY_VIOLATION')
+      expect(missingReason.violations?.[0]?.overrideError).toBe('missing_reason')
+      expect(missingReason.message).toContain('non-empty override_reason')
+    }
+
+    // 3. Supplying wrong override_dead_end_id fails with id_mismatch
+    const wrongId = validateSpawnDiversity({
+      run: baseRun,
+      parent: { ...baseParent, id: 'a2' },
+      totalAgentsInRun: 4,
+      priorDeadEnds,
+      children: [
+        {
+          hypothesis: 'Use static slab pool allocator for request buffers',
+          angle: 'Preallocated slab frame cache',
+          override_dead_end_id: 999,
+          override_reason: 'Concurrency cap was lowered to 8',
+        },
+      ],
+    })
+    expect(wrongId.ok).toBe(false)
+    if (!wrongId.ok) {
+      expect(wrongId.code).toBe('DIVERSITY_VIOLATION')
+      expect(wrongId.violations?.[0]?.overrideError).toBe('id_mismatch')
+      expect(wrongId.message).toContain('#42')
+    }
+
+    // 4. Supplying matching override_dead_end_id (numeric or "#42") + non-empty override_reason succeeds
+    // even when the parent also has the pruned child in existingChildren
+    for (const overrideId of [42, '42', '#42']) {
+      const overridden = validateSpawnDiversity({
+        run: baseRun,
+        parent: { ...baseParent, id: 'a1' },
+        totalAgentsInRun: 4,
+        existingChildren: [
+          {
+            id: 'a1.1',
+            hypothesis: 'Use static slab pool allocator for request buffers',
+            angle: 'Fixed 4KB contiguous slab ring',
+            status: 'pruned',
+          },
+        ],
+        priorDeadEnds,
+        children: [
+          {
+            hypothesis: 'Use static slab pool allocator for request buffers',
+            angle: 'Adaptive spillover slab pool with 16-request cap',
+            override_dead_end_id: overrideId,
+            override_reason: 'Config now caps concurrency at 16 and enables dynamic spillover',
+          },
+        ],
+      })
+      expect(overridden.ok).toBe(true)
+      if (overridden.ok) {
+        expect(overridden.approvedDeadEndOverrides).toEqual([
+          {
+            childIndex: 0,
+            deadEndId: '42',
+            deadEndMessageId: 42,
+            targetAgentId: 'a1.1',
+            reopenIf: 'Dynamic spillover queue is added or max concurrency <= 16',
+            overrideReason: 'Config now caps concurrency at 16 and enables dynamic spillover',
+          },
+        ])
+      }
+    }
+  })
 })

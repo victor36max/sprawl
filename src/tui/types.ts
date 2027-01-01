@@ -82,6 +82,13 @@ export interface DeliverableCardView {
   readonly artifacts?: readonly string[]
 }
 
+export interface DeadEndDetailsView {
+  readonly hypothesis?: string
+  readonly rootCause: string
+  readonly evidence?: string
+  readonly reopenIf?: string
+}
+
 export interface ChannelMessageView {
   readonly id: number
   readonly channelKind: 'scoped' | 'findings' | 'dead_ends' | 'global'
@@ -103,6 +110,7 @@ export interface ChannelMessageView {
   readonly clockTime?: string
   readonly deliverable?: DeliverableCardView
   readonly mentions?: readonly string[]
+  readonly deadEnd?: DeadEndDetailsView
 }
 
 export type StreamEventKind = 'assistant_text' | 'tool_call' | 'tool_result' | 'error' | 'system'

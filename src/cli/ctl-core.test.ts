@@ -549,4 +549,179 @@ describe('ctl-core', () => {
     )
     expect(badTo.exitCode).toBe(1)
   })
+
+  it('supports --root-cause, --evidence, --reopen-if on sprawl-ctl post-message/prune-branch and cross-tree dead-end override in spawn-children', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'sprawl-ctl-dead-ends-'))
+    tempDirs.push(dir)
+    const dbPath = join(dir, 'state.db')
+
+    const store = SprawlStore.open(dbPath)
+    openStores.push(store)
+
+    const { run, channels } = store.createRun({
+      id: 'ctl-dead-ends-run',
+      prompt: 'Structured dead-ends via sprawl-ctl',
+      mode: 'non-repo',
+      rootPath: dir,
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 8,
+      maxConcurrent: 4,
+    })
+
+    store.createAgent({
+      id: 'a0',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Root lead',
+      angle: 'Coord',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'running',
+      workspacePath: join(dir, 'a0'),
+      scopedChannelId: channels.rootScoped.id,
+    })
+    store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      parentId: 'a0',
+      depth: 1,
+      hypothesis: 'Use static slab pool for request frames',
+      angle: 'Fixed 4KB contiguous buffer',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'running',
+      workspacePath: join(dir, 'a1'),
+      scopedChannelId: channels.rootScoped.id,
+    })
+    store.createAgent({
+      id: 'a2',
+      runId: run.id,
+      parentId: 'a0',
+      depth: 1,
+      hypothesis: 'Streamed incremental arena chunks',
+      angle: 'Variable chunk allocator',
+      profileName: 'claude',
+      harness: 'claude',
+      status: 'running',
+      workspacePath: join(dir, 'a2'),
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    const envA0 = { SPRAWL_DB_PATH: dbPath, SPRAWL_RUN_ID: run.id, SPRAWL_AGENT_ID: 'a0' }
+    const envA2 = { SPRAWL_DB_PATH: dbPath, SPRAWL_RUN_ID: run.id, SPRAWL_AGENT_ID: 'a2' }
+
+    // 1. prune-branch with structured flags
+    const pruneRes = await runCtl(
+      [
+        'prune-branch',
+        '--child',
+        'a1',
+        '--reason',
+        'Slab pool regressed p99 latency',
+        '--root-cause',
+        'Fixed slab exhaustion causes head-of-line queueing',
+        '--evidence',
+        'bench/slab.test.ts p99=84ms',
+        '--reopen-if',
+        'Dynamic spillover queue is added',
+        '--json',
+      ],
+      { env: envA0 },
+    )
+    expect(pruneRes.exitCode).toBe(0)
+    const pruneJson = z
+      .object({
+        ok: z.literal(true),
+        deadEndsMessage: z.object({
+          id: z.number(),
+          metadata: z.object({
+            deadEnd: z.object({
+              hypothesis: z.string(),
+              rootCause: z.string(),
+              evidence: z.string(),
+              reopenIf: z.string(),
+            }),
+          }),
+        }),
+      })
+      .parse(JSON.parse(pruneRes.stdout))
+    expect(pruneJson.deadEndsMessage.metadata.deadEnd).toEqual({
+      hypothesis: 'Use static slab pool for request frames',
+      rootCause: 'Fixed slab exhaustion causes head-of-line queueing',
+      evidence: 'bench/slab.test.ts p99=84ms',
+      reopenIf: 'Dynamic spillover queue is added',
+    })
+
+    // 2. post-message --channel dead-ends with structured flags
+    const postRes = await runCtl(
+      [
+        'post-message',
+        '--channel',
+        'dead-ends',
+        '--body',
+        'Bloom filter precheck rejects keys above 1M rows',
+        '--root-cause',
+        '10-bit hash saturates past 12% load factor',
+        '--evidence',
+        'bloom.test.ts fp=19%',
+        '--reopen-if',
+        'Memory cap >= 512MB',
+        '--json',
+      ],
+      { env: envA2 },
+    )
+    expect(postRes.exitCode).toBe(0)
+    expect(formatCtlHelp()).toContain('--root-cause')
+    expect(formatCtlHelp()).toContain('--evidence')
+    expect(formatCtlHelp()).toContain('--reopen-if')
+
+    // 3. spawn-children by cousin a2 duplicating pruned a1 fails with DIVERSITY_VIOLATION
+    const blockedSpawn = await runCtl(
+      [
+        'spawn-children',
+        '--children',
+        JSON.stringify([
+          {
+            hypothesis: 'Use static slab pool for request frames',
+            angle: 'Preallocated slab frame cache',
+          },
+        ]),
+        '--json',
+      ],
+      { env: envA2 },
+    )
+    expect(blockedSpawn.exitCode).toBe(1)
+    expect(blockedSpawn.stderr).toContain('DIVERSITY_VIOLATION')
+    expect(blockedSpawn.stderr).toContain(`#${String(pruneJson.deadEndsMessage.id)}`)
+    expect(blockedSpawn.stderr).toContain('Dynamic spillover queue is added')
+
+    // 4. spawn-children with override_dead_end_id + override_reason succeeds
+    const overrideSpawn = await runCtl(
+      [
+        'spawn-children',
+        '--children',
+        JSON.stringify([
+          {
+            hypothesis: 'Use static slab pool for request frames',
+            angle: 'Hybrid spillover slab pool',
+            override_dead_end_id: pruneJson.deadEndsMessage.id,
+            override_reason: 'Added dynamic spillover queue to prevent head-of-line blocking',
+          },
+        ]),
+        '--json',
+      ],
+      { env: envA2 },
+    )
+    expect(overrideSpawn.exitCode).toBe(0)
+    expect(JSON.parse(overrideSpawn.stdout)).toMatchObject({
+      ok: true,
+      deadEndOverrides: [
+        {
+          deadEndId: String(pruneJson.deadEndsMessage.id),
+          overrideReason: 'Added dynamic spillover queue to prevent head-of-line blocking',
+        },
+      ],
+    })
+  })
 })

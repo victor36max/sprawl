@@ -7,6 +7,8 @@ import {
 import { formatPromotionTarget } from '@/cli/headless-bridge'
 import {
   DEFAULT_CHANNEL_NAMES,
+  hasStructuredDeadEndMetadata,
+  parseDeadEndMetadata,
   type AgentRecord,
   type ChannelRecord,
   type MessageRecord,
@@ -20,6 +22,7 @@ import {
   type AgentNodeView,
   type ChannelMessageView,
   type CompletionSummaryView,
+  type DeadEndDetailsView,
   type DeliverableCardView,
   type ExposureState,
   type HumanDeliveryBadge,
@@ -266,8 +269,47 @@ export function projectStoreChannels(params: {
       ...(mentions.length > 0 ? { mentions } : {}),
     }
 
-    if (isFinding || isDeadEnd) {
+    if (isFinding) {
       return base
+    }
+
+    if (isDeadEnd) {
+      if (!hasStructuredDeadEndMetadata(msg)) {
+        return base
+      }
+      const parsed = parseDeadEndMetadata(msg)
+      const deadEnd: DeadEndDetailsView = {
+        hypothesis: parsed.hypothesis,
+        rootCause: parsed.rootCause,
+        ...(parsed.evidence !== undefined ? { evidence: parsed.evidence } : {}),
+        reopenIf: parsed.reopenIf,
+      }
+      const ageLabel = base.ageLabel ?? ''
+      const statusTag =
+        ageLabel.length > 0 ? `#${String(msg.id)} · ${ageLabel}` : `#${String(msg.id)}`
+      let body = msg.body
+      if (parsed.source === 'prune_branch' || parsed.source === 'manual_prune') {
+        const parts: string[] = []
+        if (parsed.targetAgentId !== undefined) {
+          parts.push(`Pruned \`${parsed.targetAgentId}\``)
+        }
+        if (parsed.angle !== undefined) {
+          parts.push(`Angle: ${parsed.angle}`)
+        }
+        if (parsed.prunedAgentIds !== undefined && parsed.prunedAgentIds.length > 1) {
+          parts.push(`${String(parsed.prunedAgentIds.length)} agents pruned`)
+        }
+        body = parts.join(' · ')
+      } else if (msg.body.trim() === parsed.hypothesis) {
+        body = ''
+      }
+      return {
+        ...base,
+        title: parsed.hypothesis,
+        body,
+        statusTag,
+        deadEnd,
+      }
     }
 
     if (

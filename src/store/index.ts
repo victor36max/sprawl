@@ -380,6 +380,7 @@ export class SprawlStore implements Disposable {
 export * from '@/store/agent-repo'
 export * from '@/store/channel-message-repo'
 export * from '@/store/database'
+export * from '@/store/dead-ends'
 export * from '@/store/mentions'
 export * from '@/store/migrations'
 export * from '@/store/proposal-event-repo'

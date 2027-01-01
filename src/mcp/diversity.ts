@@ -5,6 +5,7 @@ import {
   type McpToolErrorCode,
   type SpawnChildSpec,
 } from '@/mcp/types'
+import { normalizeDeadEndId, type PriorDeadEnd } from '@/store/dead-ends'
 import type { AgentRecord, RunRecord } from '@/store/types'
 
 const STOPWORDS: ReadonlySet<string> = new Set([
@@ -49,6 +50,10 @@ export interface DiversityThresholds {
   readonly selfHypothesisAngleJaccardMax: number
   /** Reject a child that is near-identical to its parent when combined Jaccard overlap >= threshold. */
   readonly parentCloneJaccardMax: number
+  /** Reject a child whose hypothesis duplicates a prior #dead-ends entry or pruned branch (Jaccard >= threshold). */
+  readonly deadEndHypothesisJaccardMax: number
+  /** Reject a child whose combined (hypothesis + angle) duplicates a prior #dead-ends entry or pruned branch (Jaccard >= threshold). */
+  readonly deadEndCombinedJaccardMax: number
 }
 
 export const DEFAULT_DIVERSITY_THRESHOLDS: DiversityThresholds = {
@@ -57,6 +62,8 @@ export const DEFAULT_DIVERSITY_THRESHOLDS: DiversityThresholds = {
   angleJaccardMax: 0.75,
   selfHypothesisAngleJaccardMax: 0.75,
   parentCloneJaccardMax: 0.85,
+  deadEndHypothesisJaccardMax: 0.65,
+  deadEndCombinedJaccardMax: 0.6,
 }
 
 export interface DiversityOverlapViolation {
@@ -65,19 +72,36 @@ export interface DiversityOverlapViolation {
     | 'existing_child_overlap'
     | 'parent_clone'
     | 'self_hypothesis_angle_overlap'
+    | 'dead_end_overlap'
   readonly childIndex: number
   readonly otherIndex?: number
   readonly otherAgentId?: string
+  readonly deadEndId?: string
+  readonly deadEndMessageId?: number
+  readonly reopenIf?: string
+  readonly rootCause?: string
+  readonly overrideError?: 'missing_reason' | 'id_mismatch'
   readonly field: 'combined' | 'hypothesis' | 'angle' | 'hypothesis_vs_angle'
   readonly similarity: number
   readonly threshold: number
+}
+
+export interface ApprovedDeadEndOverride {
+  readonly childIndex: number
+  readonly deadEndId: string
+  readonly deadEndMessageId?: number
+  readonly targetAgentId?: string
+  readonly reopenIf: string
+  readonly overrideReason: string
 }
 
 export interface DiversityValidationInput {
   readonly run: Pick<RunRecord, 'branchFactor' | 'maxDepth' | 'maxAgents'>
   readonly parent: Pick<AgentRecord, 'id' | 'depth' | 'hypothesis' | 'angle'>
   readonly totalAgentsInRun: number
-  readonly existingChildren?: readonly Pick<AgentRecord, 'id' | 'hypothesis' | 'angle'>[]
+  readonly existingChildren?: readonly (Pick<AgentRecord, 'id' | 'hypothesis' | 'angle'> &
+    Partial<Pick<AgentRecord, 'status'>>)[]
+  readonly priorDeadEnds?: readonly PriorDeadEnd[]
   readonly children: readonly SpawnChildSpec[]
   readonly thresholds?: Partial<DiversityThresholds>
 }
@@ -86,6 +110,7 @@ export type DiversityValidationResult =
   | {
       readonly ok: true
       readonly remainingBudgetAfterSpawn: number
+      readonly approvedDeadEndOverrides?: readonly ApprovedDeadEndOverride[]
     }
   | {
       readonly ok: false
@@ -222,12 +247,73 @@ function checkPairOverlap(
   return null
 }
 
+function checkDeadEndOverlap(
+  child: { readonly hypothesis: string; readonly angle: string },
+  deadEnd: PriorDeadEnd,
+  thresholds: DiversityThresholds,
+): {
+  readonly field: 'combined' | 'hypothesis'
+  readonly similarity: number
+  readonly threshold: number
+} | null {
+  const normChildHyp = normalizeTextForSimilarity(child.hypothesis)
+  const normDeadEndHyp = normalizeTextForSimilarity(deadEnd.hypothesis)
+  if (normChildHyp.length > 0 && normDeadEndHyp.length > 0 && normChildHyp === normDeadEndHyp) {
+    return {
+      field: 'hypothesis',
+      similarity: 1,
+      threshold: thresholds.deadEndHypothesisJaccardMax,
+    }
+  }
+
+  const hypSim = jaccardSimilarity(
+    tokenizeForDiversity(child.hypothesis),
+    tokenizeForDiversity(deadEnd.hypothesis),
+  )
+  if (hypSim >= thresholds.deadEndHypothesisJaccardMax) {
+    return {
+      field: 'hypothesis',
+      similarity: hypSim,
+      threshold: thresholds.deadEndHypothesisJaccardMax,
+    }
+  }
+
+  const deadEndCombinedText =
+    deadEnd.angle !== undefined && deadEnd.angle.trim().length > 0
+      ? `${deadEnd.hypothesis} ${deadEnd.angle}`
+      : deadEnd.hypothesis
+  const combinedSim = jaccardSimilarity(
+    tokenizeForDiversity(`${child.hypothesis} ${child.angle}`),
+    tokenizeForDiversity(deadEndCombinedText),
+  )
+  if (combinedSim >= thresholds.deadEndCombinedJaccardMax) {
+    return {
+      field: 'combined',
+      similarity: combinedSim,
+      threshold: thresholds.deadEndCombinedJaccardMax,
+    }
+  }
+
+  return null
+}
+
+function deadEndMatchesOverrideId(deadEnd: PriorDeadEnd, normalizedOverrideId: string): boolean {
+  if (normalizedOverrideId === normalizeDeadEndId(deadEnd.id)) {
+    return true
+  }
+  if (deadEnd.messageId !== undefined && normalizedOverrideId === String(deadEnd.messageId)) {
+    return true
+  }
+  return false
+}
+
 /**
  * Validates the Diversity Contract and tree guardrails for `spawn_children`.
  */
 export function validateSpawnDiversity(input: DiversityValidationInput): DiversityValidationResult {
   const { run, parent, totalAgentsInRun, children } = input
   const existingChildren = input.existingChildren ?? []
+  const priorDeadEnds = input.priorDeadEnds ?? []
   const thresholds: DiversityThresholds = {
     ...DEFAULT_DIVERSITY_THRESHOLDS,
     ...input.thresholds,
@@ -306,6 +392,7 @@ export function validateSpawnDiversity(input: DiversityValidationInput): Diversi
   }
 
   const violations: DiversityOverlapViolation[] = []
+  const approvedDeadEndOverrides: ApprovedDeadEndOverride[] = []
 
   for (let i = 0; i < children.length; i += 1) {
     const childA = children[i]
@@ -332,6 +419,82 @@ export function validateSpawnDiversity(input: DiversityValidationInput): Diversi
       })
     }
 
+    const normalizedOverrideId =
+      childA.override_dead_end_id !== undefined
+        ? normalizeDeadEndId(childA.override_dead_end_id)
+        : undefined
+    const trimmedOverrideReason = childA.override_reason?.trim() ?? ''
+    const skippedExistingAgentIds = new Set<string>()
+    const seenDeadEndViolations = new Set<string>()
+    const seenDeadEndOverrides = new Set<string>()
+
+    for (const deadEnd of priorDeadEnds) {
+      const overlap = checkDeadEndOverlap(childA, deadEnd, thresholds)
+      if (overlap === null) {
+        continue
+      }
+
+      const matchesOverrideId =
+        normalizedOverrideId !== undefined &&
+        normalizedOverrideId.length > 0 &&
+        deadEndMatchesOverrideId(deadEnd, normalizedOverrideId)
+
+      if (matchesOverrideId && trimmedOverrideReason.length > 0) {
+        if (!seenDeadEndOverrides.has(deadEnd.id)) {
+          seenDeadEndOverrides.add(deadEnd.id)
+          approvedDeadEndOverrides.push({
+            childIndex: i,
+            deadEndId: deadEnd.id,
+            ...(deadEnd.messageId !== undefined ? { deadEndMessageId: deadEnd.messageId } : {}),
+            ...(deadEnd.targetAgentId !== undefined
+              ? { targetAgentId: deadEnd.targetAgentId }
+              : {}),
+            reopenIf: deadEnd.reopenIf,
+            overrideReason: trimmedOverrideReason,
+          })
+        }
+        if (deadEnd.targetAgentId !== undefined) {
+          skippedExistingAgentIds.add(deadEnd.targetAgentId)
+        }
+        for (const prunedId of deadEnd.prunedAgentIds ?? []) {
+          skippedExistingAgentIds.add(prunedId)
+        }
+        continue
+      }
+
+      if (deadEnd.targetAgentId !== undefined) {
+        skippedExistingAgentIds.add(deadEnd.targetAgentId)
+      }
+      for (const prunedId of deadEnd.prunedAgentIds ?? []) {
+        skippedExistingAgentIds.add(prunedId)
+      }
+
+      if (seenDeadEndViolations.has(deadEnd.id)) {
+        continue
+      }
+      seenDeadEndViolations.add(deadEnd.id)
+
+      const overrideError: 'missing_reason' | 'id_mismatch' | undefined = matchesOverrideId
+        ? 'missing_reason'
+        : normalizedOverrideId !== undefined
+          ? 'id_mismatch'
+          : undefined
+
+      violations.push({
+        kind: 'dead_end_overlap',
+        childIndex: i,
+        ...(deadEnd.targetAgentId !== undefined ? { otherAgentId: deadEnd.targetAgentId } : {}),
+        deadEndId: deadEnd.id,
+        ...(deadEnd.messageId !== undefined ? { deadEndMessageId: deadEnd.messageId } : {}),
+        reopenIf: deadEnd.reopenIf,
+        ...(deadEnd.rootCause !== undefined ? { rootCause: deadEnd.rootCause } : {}),
+        ...(overrideError !== undefined ? { overrideError } : {}),
+        field: overlap.field,
+        similarity: Number(overlap.similarity.toFixed(3)),
+        threshold: overlap.threshold,
+      })
+    }
+
     for (let j = i + 1; j < children.length; j += 1) {
       const childB = children[j]
       if (!childB) {
@@ -351,6 +514,12 @@ export function validateSpawnDiversity(input: DiversityValidationInput): Diversi
     }
 
     for (const existing of existingChildren) {
+      if (
+        skippedExistingAgentIds.has(existing.id) &&
+        (existing.status === undefined || existing.status === 'pruned')
+      ) {
+        continue
+      }
       const overlap = checkPairOverlap(childA, existing, thresholds)
       if (overlap !== null) {
         violations.push({
@@ -384,7 +553,27 @@ export function validateSpawnDiversity(input: DiversityValidationInput): Diversi
     const first = violations[0]
     let detailSummary = 'Proposed children overlap too closely.'
     if (first) {
-      if (first.kind === 'sibling_overlap' && first.otherIndex !== undefined) {
+      if (first.kind === 'dead_end_overlap') {
+        const deadEndRef =
+          first.deadEndMessageId !== undefined
+            ? `#${String(first.deadEndMessageId)}`
+            : `"${first.deadEndId ?? 'unknown'}"`
+        const idHint =
+          first.deadEndMessageId !== undefined
+            ? String(first.deadEndMessageId)
+            : JSON.stringify(first.deadEndId ?? '')
+        const reopenClause =
+          first.reopenIf !== undefined && first.reopenIf.length > 0
+            ? ` Reopen ONLY if: ${first.reopenIf}.`
+            : ''
+        const overrideHint =
+          first.overrideError === 'missing_reason'
+            ? ` Overriding dead-end ${deadEndRef} requires a non-empty override_reason explaining why reopen_if now holds.`
+            : first.overrideError === 'id_mismatch'
+              ? ` Supplied override_dead_end_id did not match dead-end ${deadEndRef}; pass override_dead_end_id: ${idHint} with a non-empty override_reason explaining why reopen_if now holds.`
+              : ` To reopen it intentionally, pass override_dead_end_id: ${idHint} and a non-empty override_reason explaining why reopen_if now holds.`
+        detailSummary = `Child #${String(first.childIndex + 1)} duplicates prior #dead-ends entry ${deadEndRef} on ${first.field} (Jaccard similarity ${String(first.similarity)} >= ${String(first.threshold)}).${reopenClause}${overrideHint}`
+      } else if (first.kind === 'sibling_overlap' && first.otherIndex !== undefined) {
         detailSummary = `Children #${String(first.childIndex + 1)} and #${String(first.otherIndex + 1)} are near-duplicates on ${first.field} (Jaccard similarity ${String(first.similarity)} >= ${String(first.threshold)}).`
       } else if (first.kind === 'existing_child_overlap' && first.otherAgentId !== undefined) {
         detailSummary = `Child #${String(first.childIndex + 1)} duplicates existing child "${first.otherAgentId}" on ${first.field} (Jaccard similarity ${String(first.similarity)} >= ${String(first.threshold)}).`
@@ -408,10 +597,14 @@ export function validateSpawnDiversity(input: DiversityValidationInput): Diversi
   return {
     ok: true,
     remainingBudgetAfterSpawn: run.maxAgents - (totalAgentsInRun + children.length),
+    ...(approvedDeadEndOverrides.length > 0 ? { approvedDeadEndOverrides } : {}),
   }
 }
 
-export function assertSpawnDiversity(input: DiversityValidationInput): number {
+export function assertSpawnDiversityWithOverrides(input: DiversityValidationInput): {
+  readonly remainingBudgetAfterSpawn: number
+  readonly approvedDeadEndOverrides: readonly ApprovedDeadEndOverride[]
+} {
   const result = validateSpawnDiversity(input)
   if (!result.ok) {
     throw new McpToolError(result.code, result.message, {
@@ -420,7 +613,14 @@ export function assertSpawnDiversity(input: DiversityValidationInput): number {
       ...(result.violations ? { violations: result.violations } : {}),
     })
   }
-  return result.remainingBudgetAfterSpawn
+  return {
+    remainingBudgetAfterSpawn: result.remainingBudgetAfterSpawn,
+    approvedDeadEndOverrides: result.approvedDeadEndOverrides ?? [],
+  }
+}
+
+export function assertSpawnDiversity(input: DiversityValidationInput): number {
+  return assertSpawnDiversityWithOverrides(input).remainingBudgetAfterSpawn
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {

@@ -78,7 +78,7 @@ export function createAgentMcpServer(
     'post_message',
     {
       description:
-        'Post a message to a sprawl message board channel ("scoped", "children", "findings", "dead-ends", or "global"). Optionally address peers via `to` (agent IDs, "parent", "lead", "all") or inline `@agentId` / `@all` in `body`. On `#findings`, only the sender\'s parent, `a0`, and explicitly targeted/mentioned agents wake unless `@all` / `to: ["all"]` is used.',
+        'Post a message to a sprawl message board channel ("scoped", "children", "findings", "dead-ends", or "global"). Optionally address peers via `to` (agent IDs, "parent", "lead", "all") or inline `@agentId` / `@all` in `body`. On `#findings`, only the sender\'s parent, `a0`, and explicitly targeted/mentioned agents wake unless `@all` / `to: ["all"]` is used. When targeting `"dead-ends"`, optionally include structured `root_cause`, `evidence`, and `reopen_if` fields.',
       inputSchema: postMessageInputSchema.shape,
     },
     async (args) =>
@@ -87,6 +87,9 @@ export function createAgentMcpServer(
           channel: args.channel,
           body: args.body,
           ...(args.to !== undefined ? { to: args.to } : {}),
+          ...(args.root_cause !== undefined ? { root_cause: args.root_cause } : {}),
+          ...(args.evidence !== undefined ? { evidence: args.evidence } : {}),
+          ...(args.reopen_if !== undefined ? { reopen_if: args.reopen_if } : {}),
           ...(args.metadata !== undefined ? { metadata: args.metadata } : {}),
         }),
       ),
@@ -113,7 +116,7 @@ export function createAgentMcpServer(
     'spawn_children',
     {
       description:
-        'Recursively spawn 1 to maxBranch diverse specialist child agents under the calling agent. Choose the exact count (1..min(maxBranch, remainingBudget)) that genuinely fits the problem decomposition. Enforces the Diversity Contract (non-empty distinct hypotheses and angles, pairwise near-duplicate rejection when spawning 2+, depth/agent caps); the parent yields to sleeping once its turn completes.',
+        'Recursively spawn 1 to maxBranch diverse specialist child agents under the calling agent. Choose the exact count (1..min(maxBranch, remainingBudget)) that genuinely fits the problem decomposition. Enforces the Diversity Contract (non-empty distinct hypotheses and angles, pairwise near-duplicate rejection, cross-tree #dead-ends & pruned-branch guard, depth/agent caps). To intentionally reopen a prior dead-end whose reopen_if condition now holds, supply matching `override_dead_end_id` + non-empty `override_reason` on that child spec; the parent yields to sleeping once its turn completes.',
       inputSchema: spawnChildrenInputSchema.shape,
     },
     async (args) =>
@@ -124,7 +127,7 @@ export function createAgentMcpServer(
     'prune_branch',
     {
       description:
-        'Prune a descendant branch (and its descendants) that reached a dead end. Only allowed for a parent targeting its own descendants. Posts a structured summary to #dead-ends.',
+        'Prune a descendant branch (and its descendants) that reached a dead end. Only allowed for a parent targeting its own descendants. Posts a structured summary (with optional `root_cause`, `evidence`, and `reopen_if`) to #dead-ends.',
       inputSchema: pruneBranchInputSchema.shape,
     },
     async (args) =>
@@ -132,6 +135,9 @@ export function createAgentMcpServer(
         service.pruneBranch(context, {
           child_agent_id: args.child_agent_id,
           reason: args.reason,
+          ...(args.root_cause !== undefined ? { root_cause: args.root_cause } : {}),
+          ...(args.evidence !== undefined ? { evidence: args.evidence } : {}),
+          ...(args.reopen_if !== undefined ? { reopen_if: args.reopen_if } : {}),
         }),
       ),
   )

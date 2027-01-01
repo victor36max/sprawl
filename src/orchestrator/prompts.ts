@@ -1,6 +1,7 @@
 import { isRecord } from '@/adapters/driver'
 import { validateSpawnDiversity } from '@/mcp/diversity'
 import type { SpawnChildSpec } from '@/mcp/types'
+import { formatDeadEndAntiPheromoneRule, type PriorDeadEnd } from '@/store/dead-ends'
 import {
   isLeadCoordinatorAgent,
   LEAD_COORDINATOR_AGENT_ID,
@@ -203,10 +204,10 @@ export function buildWorkerSystemPrompt(params: {
       modeGuidance,
       '',
       '## Coordination Tools (MCP & `sprawl-ctl` CLI fallback)',
-      '- `post_message({ channel, body, to? })` — Post your framing to `"scoped"` (`#root`), steer children via `"children"` (also `#root`), share verified breakthroughs on `"findings"`, or record disproved approaches on `"dead-ends"`. Pass optional `to: ["a1", "a2.1", "parent", "lead", "all"]` or inline `@agentId` / `@all` in `body` to wake specific peers (including across branches); on `#findings`, only the sender\'s parent, `a0`, and explicitly targeted/`@mentioned` agents wake unless `to: ["all"]` / `@all` is used.',
+      '- `post_message({ channel, body, to? })` — Post your framing to `"scoped"` (`#root`), steer children via `"children"` (also `#root`), share verified breakthroughs on `"findings"`, or record disproved approaches on `"dead-ends"` (optionally passing structured `root_cause`, `evidence`, and `reopen_if` fields). Pass optional `to: ["a1", "a2.1", "parent", "lead", "all"]` or inline `@agentId` / `@all` in `body` to wake specific peers (including across branches); on `#findings`, only the sender\'s parent, `a0`, and explicitly targeted/`@mentioned` agents wake unless `to: ["all"]` / `@all` is used.',
       '- `read_messages({ channel?, unread_only?, limit? })` — Pull unread peer/child messages across subscribed channels.',
-      `- \`spawn_children({ children })\` — Spawn between 1 and ${String(run.branchFactor)} bespoke child tracks with genuinely distinct \`hypothesis\` and \`angle\` fields (remaining depth budget: ${String(remainingDepth)}).`,
-      '- `prune_branch({ child_agent_id, reason })` — Prune any failing or redundant root branch and log why to `#dead-ends`.',
+      `- \`spawn_children({ children })\` — Spawn between 1 and ${String(run.branchFactor)} bespoke child tracks with genuinely distinct \`hypothesis\` and \`angle\` fields (remaining depth budget: ${String(remainingDepth)}). Spawns duplicating prior \`#dead-ends\` are rejected unless the child provides matching \`override_dead_end_id\` and \`override_reason\` explaining why \`reopen_if\` now holds.`,
+      '- `prune_branch({ child_agent_id, reason, root_cause?, evidence?, reopen_if? })` — Prune any failing or redundant root branch and log structured root cause, concrete evidence, and reopen conditions to `#dead-ends`.',
       '- `complete_branch({ child_agent_id, summary? })` — Cleanly mark a finished child track `completed` (distinct from dead-end `prune_branch`), freeing its slot while preserving its findings and workspace for synthesis.',
       '- `propose_solution({ summary, artifacts? })` — Immediately finalize, promote, and deliver your verified Markdown answer directly to `[5] Result`.',
     ].join('\n')
@@ -237,10 +238,10 @@ export function buildWorkerSystemPrompt(params: {
     '  - `"scoped"` (`#root` / `#cohort-*`): Quick sibling/parent coordination, questions, status check-ins, and division of work within your cohort.',
     '  - `"children"`: Direct guidance or steering from a parent coordinator to its spawned child cohort.',
     '  - `"findings"` (`#findings`): Deliver verified breakthroughs, concrete measurements, diffs/artifacts, and specialist results. Wakes your parent, `a0`, and any `to` / `@mentioned` peers only (unrelated sleeping siblings/cousins stay asleep and read `#findings` passively unless `to: ["all"]` / `@all`).',
-    '  - `"dead-ends"` (`#dead-ends`): Record disproved approaches, refuted hypotheses, and failure diagnostics so other branches do not repeat wasted work.',
+    '  - `"dead-ends"` (`#dead-ends`): Record disproved approaches, refuted hypotheses, and failure diagnostics (optionally with structured `root_cause`, `evidence`, and `reopen_if`) so other branches do not repeat wasted work.',
     '- `read_messages({ channel?, unread_only?, limit? })` — Pull unread peer messages across subscribed channels.',
-    `- \`spawn_children({ children })\` — If stuck or your sub-problem splits cleanly, spawn between 1 and ${String(run.branchFactor)} children (up to remaining agent budget) with genuinely distinct \`hypothesis\` and \`angle\` fields (remaining depth budget: ${String(remainingDepth)}). Spawning transitions you to sleeping coordinator mode until children report back.`,
-    '- `prune_branch({ child_agent_id, reason })` — As a parent coordinator, prune dead-end child subtrees and log why to `#dead-ends`.',
+    `- \`spawn_children({ children })\` — If stuck or your sub-problem splits cleanly, spawn between 1 and ${String(run.branchFactor)} children (up to remaining agent budget) with genuinely distinct \`hypothesis\` and \`angle\` fields (remaining depth budget: ${String(remainingDepth)}). Spawns duplicating prior \`#dead-ends\` are rejected unless \`override_dead_end_id\` and \`override_reason\` explain why \`reopen_if\` now holds. Spawning transitions you to sleeping coordinator mode until children report back.`,
+    '- `prune_branch({ child_agent_id, reason, root_cause?, evidence?, reopen_if? })` — As a parent coordinator, prune dead-end child subtrees and log structured root cause, concrete evidence, and reopen conditions to `#dead-ends`.',
     `- \`complete_branch({ child_agent_id?, summary? })\` — Once you have posted your verified specialist findings to \`#findings\` and finished your assigned track, call \`complete_branch({ summary })\` (omitting \`child_agent_id\`) to cleanly mark your track \`completed\` and free your concurrency slot while preserving your findings and workspace for \`${LEAD_COORDINATOR_AGENT_ID}\` synthesis. You may also pass \`child_agent_id\` to mark a finished descendant track complete.`,
     `- \`propose_solution({ summary, artifacts? })\` — **Reserved for root lead \`${LEAD_COORDINATOR_AGENT_ID}\`'s final answer.** Deliver your specialist results to \`"findings"\` (\`#findings\`) and call \`complete_branch\`. If you call \`propose_solution\` while \`${LEAD_COORDINATOR_AGENT_ID}\` is active, it is routed to \`#findings\` as a branch deliverable to wake \`${LEAD_COORDINATOR_AGENT_ID}\` rather than ending the run.`,
     '',
@@ -263,7 +264,7 @@ function appendRecentBoardHighlights(
   if (deadEnds.length > 0) {
     lines.push('', '## Known `#dead-ends` (Avoid Repeating)')
     for (const msg of deadEnds.slice(-8)) {
-      lines.push(`- [${msg.senderLabel}] ${msg.body.trim()}`)
+      lines.push(formatDeadEndAntiPheromoneRule(msg))
     }
   }
 }
@@ -648,9 +649,9 @@ export function buildSynthesizerPrompt(params: {
   }
 
   if (deadEnds.length > 0) {
-    lines.push('', 'Known #dead-ends:')
+    lines.push('', 'Known #dead-ends (must NOT repeat unless reopen_if now holds):')
     for (const msg of deadEnds.slice(-6)) {
-      lines.push(`- [${msg.senderLabel}] ${msg.body.trim()}`)
+      lines.push(formatDeadEndAntiPheromoneRule(msg))
     }
   }
 
@@ -786,10 +787,11 @@ export function buildFallbackDiverseChildren(params: {
   readonly parent: Pick<AgentRecord, 'id' | 'depth' | 'hypothesis' | 'angle'>
   readonly totalAgentsInRun: number
   readonly existingChildren: readonly Pick<AgentRecord, 'id' | 'hypothesis' | 'angle'>[]
+  readonly priorDeadEnds?: readonly PriorDeadEnd[]
   readonly targetCount?: number
   readonly attemptOffset?: number
 }): readonly SpawnChildSpec[] {
-  const { run, parent, totalAgentsInRun, existingChildren } = params
+  const { run, parent, totalAgentsInRun, existingChildren, priorDeadEnds } = params
   const remainingBudget = Math.max(0, run.maxAgents - totalAgentsInRun)
   const targetCount = Math.max(
     1,
@@ -841,6 +843,7 @@ export function buildFallbackDiverseChildren(params: {
       parent,
       totalAgentsInRun,
       existingChildren,
+      ...(priorDeadEnds !== undefined ? { priorDeadEnds } : {}),
       children: specs,
     })
     if (validation.ok) {
