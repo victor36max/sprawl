@@ -1897,4 +1897,216 @@ describe('SprawlToolService stateful lifecycle', () => {
       store.close()
     }
   })
+
+  it('supports capability routing, cross-vendor falsifier auto-assignment with agent_spawned metadata, and structured falsification verdicts', async () => {
+    const store = SprawlStore.open(':memory:')
+    const { run, channels } = store.createRun({
+      id: 'run-bet3-lifecycle',
+      prompt: 'Fix subtle JWT session cache race condition',
+      mode: 'non-repo',
+      workspaceMode: 'sandbox',
+      rootPath: '/tmp/bet3',
+      branchFactor: 3,
+      maxDepth: 2,
+      maxAgents: 10,
+      maxConcurrent: 4,
+    })
+
+    const lead = store.createAgent({
+      id: 'a0',
+      runId: run.id,
+      parentId: null,
+      depth: 0,
+      hypothesis: 'Root lead',
+      angle: 'Coordinate and verify',
+      profileName: 'agy-lead',
+      harness: 'agy',
+      model: 'gemini-3-pro',
+      status: 'running',
+      workspacePath: '/tmp/bet3/a0',
+      scopedChannelId: channels.rootScoped.id,
+    })
+    store.setChannelOwner(channels.rootScoped.id, lead.id)
+
+    const taggedPool: readonly HarnessPoolProfile[] = [
+      { name: 'agy-lead', harness: 'agy', model: 'gemini-3-pro', capabilities: ['deep-reasoning'] },
+      { name: 'codex-edit', harness: 'codex', model: 'gpt-5-codex', capabilities: ['repo-edit'] },
+      {
+        name: 'claude-falsifier',
+        harness: 'claude',
+        model: 'claude-opus-4',
+        capabilities: ['falsifier', 'deep-reasoning'],
+      },
+      { name: 'pi-scout', harness: 'pi', model: 'sonnet-4', capabilities: ['fast-scout'] },
+    ]
+
+    const onChildrenSpawned = vi.fn()
+    const service = new SprawlToolService({
+      store,
+      harnessPool: taggedPool,
+      callbacks: { onChildrenSpawned },
+      childIdFactory: (_parent, idx) => `a${String(idx + 1)}`,
+    })
+
+    try {
+      // 1. Spawn Explorer via capability routing (`repo-edit` -> codex-edit) and another via `fast-scout` (-> pi-scout)
+      const explorers = await service.spawnChildren(
+        { runId: run.id, agentId: lead.id },
+        {
+          children: [
+            {
+              hypothesis: 'Introduce monotonic token version guard in auth middleware',
+              angle: 'Atomic compare-and-swap on refresh store',
+              capability: 'repo-edit',
+            },
+            {
+              hypothesis: 'Audit concurrent refresh timing across test suite logs',
+              angle: 'Static callgraph and trace scan',
+              capability: 'fast-scout',
+            },
+          ],
+        },
+      )
+
+      const codexExplorer = explorers.children[0]!
+      const piScout = explorers.children[1]!
+      expect(codexExplorer.profileName).toBe('codex-edit')
+      expect(codexExplorer.harness).toBe('codex')
+      expect(piScout.profileName).toBe('pi-scout')
+      expect(piScout.harness).toBe('pi')
+
+      // 2. Spawn a Falsifier challenging the codex Explorer (no explicit profile) -> auto-selects non-codex healthy harness
+      const falsifierSpawn = await service.spawnChildren(
+        { runId: run.id, agentId: lead.id },
+        {
+          children: [
+            {
+              hypothesis: 'Stress-test concurrent token rotation to break CAS guard',
+              angle: 'Adversarial 64-worker race repro script',
+              kind: 'falsifier',
+              challenge_agent_id: codexExplorer.id,
+              capability: 'falsifier',
+            },
+          ],
+        },
+      )
+      const falsifier = falsifierSpawn.children[0]!
+      expect(falsifier.specialization).toBe('falsifier')
+      expect(falsifier.profileName).toBe('claude-falsifier')
+      expect(falsifier.harness).toBe('claude')
+      expect(falsifier.harness).not.toBe(codexExplorer.harness)
+
+      const spawnedEvents = store.listEvents(run.id, { kind: 'agent_spawned' })
+      const falsifierEvent = spawnedEvents.find((ev) => ev.agentId === falsifier.id)
+      expect(falsifierEvent?.payload).toMatchObject({
+        agentId: falsifier.id,
+        crossVendor: true,
+        challengeAgentId: codexExplorer.id,
+        capability: 'falsifier',
+      })
+      expect(onChildrenSpawned).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          crossVendorByAgentId: { [falsifier.id]: true },
+        }),
+      )
+
+      // 3. Unknown challenge_agent_id fails fast with NOT_FOUND
+      await expect(
+        service.spawnChildren(
+          { runId: run.id, agentId: lead.id },
+          {
+            children: [
+              {
+                hypothesis: 'Challenge unknown branch id',
+                angle: 'Invalid target check',
+                kind: 'falsifier',
+                challenge_agent_id: 'a999',
+              },
+            ],
+          },
+        ),
+      ).rejects.toMatchObject({ code: 'NOT_FOUND' })
+
+      // 4. Falsifier posts structured verdict to #findings and completes branch with structured verdict
+      store.transitionAgentStatus(falsifier.id, 'running')
+      const posted = await service.postMessage(
+        { runId: run.id, agentId: falsifier.id },
+        {
+          channel: 'findings',
+          body: 'All unit tests passed locally, but concurrent refresh test failed with duplicate nonce.',
+          verdict: 'FALSIFIED',
+          repro_command: 'bun test src/auth/refresh.repro.test.ts',
+          evidence: 'Duplicate refresh token accepted under 64 parallel requests (line 142)',
+        },
+      )
+      expect(posted.message.metadata).toMatchObject({
+        specialization: 'falsifier',
+        falsificationVerdict: 'FALSIFIED',
+        falsification: {
+          verdict: 'FALSIFIED',
+          repro_command: 'bun test src/auth/refresh.repro.test.ts',
+          evidence: 'Duplicate refresh token accepted under 64 parallel requests (line 142)',
+        },
+      })
+      expect(posted.message.body).toMatch(/^\[Falsification Verdict: FALSIFIED\] /)
+
+      const completed = await service.completeBranch(
+        { runId: run.id, agentId: falsifier.id },
+        {
+          summary: 'Reproduced duplicate refresh token race under 64 parallel workers.',
+          publish: true,
+          verdict: 'FALSIFIED',
+          repro_command: 'bun test src/auth/refresh.repro.test.ts',
+          evidence: '1/64 race failures in refresh.repro.test.ts',
+        },
+      )
+      expect(completed.falsification).toEqual({
+        verdict: 'FALSIFIED',
+        repro_command: 'bun test src/auth/refresh.repro.test.ts',
+        evidence: '1/64 race failures in refresh.repro.test.ts',
+      })
+      expect(completed.foldMessage?.metadata).toMatchObject({
+        falsificationVerdict: 'FALSIFIED',
+        falsification: completed.falsification,
+      })
+      expect(completed.foldMessage?.body).toContain('[Falsification Verdict: FALSIFIED]')
+      expect(completed.foldMessage?.body).toContain(
+        'Repro Command: bun test src/auth/refresh.repro.test.ts',
+      )
+      expect(completed.publishedFindingsMessage?.metadata).toMatchObject({
+        falsificationVerdict: 'FALSIFIED',
+        falsification: completed.falsification,
+      })
+
+      // 5. Single-harness pool gracefully falls back with crossVendor: false
+      const singleService = new SprawlToolService({
+        store,
+        harnessPool: [{ name: 'agy-lead', harness: 'agy', model: 'gemini-3-pro' }],
+        childIdFactory: (_parent, idx) => `a-single-${String(idx + 1)}`,
+      })
+      const singleSpawn = await singleService.spawnChildren(
+        { runId: run.id, agentId: lead.id },
+        {
+          children: [
+            {
+              hypothesis: 'Verify fallback when pool has only a single harness family',
+              angle: 'Deterministic single-vendor stress probe',
+              kind: 'falsifier',
+            },
+          ],
+        },
+      )
+      const singleChild = singleSpawn.children[0]!
+      const singleEvent = store
+        .listEvents(run.id, { kind: 'agent_spawned' })
+        .find((ev) => ev.agentId === singleChild.id)
+      expect(singleEvent?.payload).toMatchObject({
+        agentId: singleChild.id,
+        challengeAgentId: lead.id,
+        crossVendor: false,
+      })
+    } finally {
+      store.close()
+    }
+  })
 })

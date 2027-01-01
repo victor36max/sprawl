@@ -37,6 +37,7 @@ export interface AgentSpawnedEvent extends HeadlessEventBase {
   readonly profileName?: string
   readonly hypothesis: string
   readonly angle?: string
+  readonly crossVendor?: boolean
 }
 
 export interface MessagePostedEvent extends HeadlessEventBase {

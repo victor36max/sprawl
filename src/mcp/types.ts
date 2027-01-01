@@ -1,6 +1,10 @@
 import { z } from 'zod'
 import type { DeadEndOverrideRecord } from '@/store/dead-ends'
 import {
+  STRUCTURED_FALSIFICATION_VERDICTS,
+  type StructuredFalsificationMetadata,
+} from '@/store/falsifier'
+import {
   AGENT_SPECIALIZATIONS,
   type AgentRecord,
   type AgentSpecialization,
@@ -83,6 +87,8 @@ export const POST_MESSAGE_CHANNEL_INPUT = z.enum([
   '#global',
 ])
 
+export const FALSIFICATION_VERDICT_SCHEMA = z.enum(STRUCTURED_FALSIFICATION_VERDICTS)
+
 export const postMessageInputSchema = z.object({
   channel: POST_MESSAGE_CHANNEL_INPUT,
   body: z.string().trim().min(1, 'body must be non-empty'),
@@ -90,6 +96,8 @@ export const postMessageInputSchema = z.object({
   root_cause: z.string().trim().min(1, 'root_cause must be non-empty').optional(),
   evidence: z.string().trim().min(1, 'evidence must be non-empty').optional(),
   reopen_if: z.string().trim().min(1, 'reopen_if must be non-empty').optional(),
+  verdict: FALSIFICATION_VERDICT_SCHEMA.optional(),
+  repro_command: z.string().trim().min(1, 'repro_command must be non-empty').optional(),
   metadata: z.record(z.string(), z.unknown()).optional(),
 })
 
@@ -113,6 +121,8 @@ export const spawnChildSpecSchema = z.object({
   kind: CHILD_SPECIALIZATION_SCHEMA.optional(),
   max_turns: z.number().int().positive().optional(),
   profile: z.string().trim().min(1).optional(),
+  capability: z.string().trim().min(1).optional(),
+  challenge_agent_id: z.string().trim().min(1).optional(),
   override_dead_end_id: z.union([z.number().int().positive(), z.string().trim().min(1)]).optional(),
   override_reason: z.string().optional(),
 })
@@ -140,6 +150,9 @@ export const completeBranchInputSchema = z.object({
   summary: z.string().trim().min(1, 'summary must be non-empty').optional(),
   artifacts: z.array(z.string().trim().min(1, 'artifacts entries must be non-empty')).optional(),
   publish: z.boolean().optional(),
+  verdict: FALSIFICATION_VERDICT_SCHEMA.optional(),
+  repro_command: z.string().trim().min(1, 'repro_command must be non-empty').optional(),
+  evidence: z.string().trim().min(1, 'evidence must be non-empty').optional(),
 })
 
 export type CompleteBranchToolInput = z.infer<typeof completeBranchInputSchema>
@@ -226,6 +239,19 @@ export interface HarnessPoolProfile {
   readonly name: string
   readonly harness: string
   readonly model?: string | null
+  readonly capabilities?: readonly string[]
+}
+
+export interface DiversityOverlapWarning {
+  readonly kind: 'sibling_overlap' | 'existing_child_overlap' | 'dead_end_overlap'
+  readonly childIndex: number
+  readonly otherIndex?: number
+  readonly otherAgentId?: string
+  readonly deadEndId?: string
+  readonly field: 'combined' | 'hypothesis' | 'angle'
+  readonly similarity: number
+  readonly sharedTargets?: readonly string[]
+  readonly message: string
 }
 
 export interface ToolExecutionContext {
@@ -260,6 +286,7 @@ export interface SpawnChildrenToolResult {
   readonly children: readonly AgentRecord[]
   readonly remainingAgentBudget: number
   readonly deadEndOverrides?: readonly DeadEndOverrideRecord[]
+  readonly diversityWarnings?: readonly DiversityOverlapWarning[]
 }
 
 export interface PruneBranchToolResult {
@@ -291,6 +318,7 @@ export interface CompleteBranchToolResult {
   readonly publishedFindingsMessage: MessageRecord | null
   readonly foldedMessageCount: number
   readonly workspaceSummary: BranchFoldWorkspaceSummary | null
+  readonly falsification?: StructuredFalsificationMetadata
 }
 
 export interface ProposeSolutionToolResult {
@@ -376,6 +404,7 @@ export interface ChildrenSpawnedEvent {
   readonly parent: AgentRecord
   readonly scopedChannel: ChannelRecord
   readonly children: readonly AgentRecord[]
+  readonly crossVendorByAgentId?: Readonly<Record<string, boolean>>
   readonly deadEndOverrides?: readonly DeadEndOverrideRecord[]
 }
 

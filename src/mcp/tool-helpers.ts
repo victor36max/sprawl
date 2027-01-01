@@ -1,11 +1,19 @@
 import { randomUUID } from 'node:crypto'
 import { dirname, join, resolve } from 'node:path'
-import { formatZodIssues, McpToolError, normalizeMcpToolError } from '@/mcp/types'
+import type { ChallengedAgentInfo } from '@/mcp/profile-assignment'
+import {
+  formatZodIssues,
+  McpToolError,
+  normalizeMcpToolError,
+  type SpawnChildSpec,
+} from '@/mcp/types'
 import {
   assertSafePathSegment,
+  DEFAULT_CHANNEL_NAMES,
   FINDINGS_CHECKPOINT_KIND,
   findLatestNonCheckpointFindingId,
   isLeadCoordinatorAgent,
+  LEAD_COORDINATOR_AGENT_ID,
   shouldChannelMessageWakeAgent,
   type ChannelRecord,
   type DeadEndMetadata,
@@ -257,4 +265,150 @@ export function normalizeFindingsCheckpointMetadata(params: {
   normalized['supersedesUpToMessageId'] = supersedesUpToMessageId
   normalized['nonWake'] = true
   return normalized
+}
+
+/**
+ * Resolves the challenged branch (or Lead `a0` fallback) for a `falsifier` child spawn so
+ * automatic cross-vendor routing picks a healthy profile from a different `Harness` family.
+ */
+export function resolveChallengedAgentForFalsifier(params: {
+  readonly store: SprawlStore
+  readonly runId: string
+  readonly parent: AgentRecord
+  readonly child: SpawnChildSpec
+}): ChallengedAgentInfo | null {
+  if (params.child.challenge_agent_id !== undefined) {
+    const challenged = params.store.getAgent(params.child.challenge_agent_id)
+    if (challenged === null || challenged.runId !== params.runId) {
+      throw new McpToolError(
+        'NOT_FOUND',
+        `Challenged agent "${params.child.challenge_agent_id}" not found in run "${params.runId}".`,
+        { challengeAgentId: params.child.challenge_agent_id },
+      )
+    }
+    return params.child.kind === 'falsifier'
+      ? { agentId: challenged.id, harness: challenged.harness }
+      : null
+  }
+  if (params.child.kind !== 'falsifier') {
+    return null
+  }
+  const lead = params.store.getAgent(LEAD_COORDINATOR_AGENT_ID)
+  if (lead !== null && lead.runId === params.runId) {
+    return { agentId: lead.id, harness: lead.harness }
+  }
+  return { agentId: params.parent.id, harness: params.parent.harness }
+}
+
+export function findOwnedChildrenChannel(
+  store: SprawlStore,
+  runId: string,
+  agentId: string,
+): ChannelRecord | null {
+  const scopedChannels = store.getChannelsByRun(runId, 'scoped')
+  for (let i = scopedChannels.length - 1; i >= 0; i -= 1) {
+    const channel = scopedChannels[i]
+    if (channel && channel.ownerAgentId === agentId) {
+      return channel
+    }
+  }
+  return null
+}
+
+export function resolveChannelForAgent(
+  store: SprawlStore,
+  agent: AgentRecord,
+  channelSpec: string,
+  mode: 'post' | 'read',
+): ChannelRecord {
+  const subscribed = store.getSubscribedChannelsForAgent(agent.id)
+  const subscribedById = new Map<string, ChannelRecord>()
+  for (const channel of subscribed) {
+    subscribedById.set(channel.id, channel)
+  }
+
+  const normalized = channelSpec.trim().toLowerCase()
+
+  if (normalized === 'scoped') {
+    if (!agent.scopedChannelId) {
+      throw new McpToolError(
+        'NOT_FOUND',
+        `Agent "${agent.id}" is not assigned to a scoped cohort channel`,
+      )
+    }
+    const scoped = subscribedById.get(agent.scopedChannelId)
+    if (!scoped) {
+      throw new McpToolError(
+        'CHANNEL_ACCESS_DENIED',
+        `Agent "${agent.id}" is not subscribed to scoped channel "${agent.scopedChannelId}"`,
+      )
+    }
+    return scoped
+  }
+
+  if (normalized === 'children') {
+    const owned = findOwnedChildrenChannel(store, agent.runId, agent.id)
+    if (!owned) {
+      throw new McpToolError(
+        'NOT_FOUND',
+        `Agent "${agent.id}" has no spawned children channel yet. Call spawn_children first before targeting "children".`,
+      )
+    }
+    return owned
+  }
+
+  if (normalized === 'findings' || normalized === DEFAULT_CHANNEL_NAMES.findings) {
+    const findings = subscribed.find((ch) => ch.kind === 'findings')
+    if (!findings) {
+      throw new McpToolError('NOT_FOUND', `Channel "#findings" not found for run "${agent.runId}"`)
+    }
+    return findings
+  }
+
+  if (
+    normalized === 'dead-ends' ||
+    normalized === 'dead_ends' ||
+    normalized === DEFAULT_CHANNEL_NAMES.deadEnds
+  ) {
+    const deadEnds = subscribed.find((ch) => ch.kind === 'dead_ends')
+    if (!deadEnds) {
+      throw new McpToolError('NOT_FOUND', `Channel "#dead-ends" not found for run "${agent.runId}"`)
+    }
+    return deadEnds
+  }
+
+  if (normalized === 'global' || normalized === DEFAULT_CHANNEL_NAMES.global) {
+    const globalChannel = subscribed.find((ch) => ch.kind === 'global')
+    if (!globalChannel) {
+      throw new McpToolError('NOT_FOUND', `Channel "#global" not found for run "${agent.runId}"`)
+    }
+    return globalChannel
+  }
+
+  if (mode === 'read') {
+    const bySubscribedId = subscribedById.get(channelSpec.trim())
+    if (bySubscribedId) {
+      return bySubscribedId
+    }
+    const bySubscribedName = subscribed.find((ch) => ch.name.toLowerCase() === normalized)
+    if (bySubscribedName) {
+      return bySubscribedName
+    }
+
+    // Check whether the channel exists in the run to return an explicit access-denied error
+    const existingById = store.getChannel(channelSpec.trim())
+    const existingByName = store.getChannelByName(agent.runId, channelSpec.trim())
+    if (existingById || existingByName) {
+      throw new McpToolError(
+        'CHANNEL_ACCESS_DENIED',
+        `Agent "${agent.id}" is not subscribed to channel "${channelSpec}"`,
+        { channel: channelSpec },
+      )
+    }
+  }
+
+  throw new McpToolError(
+    'INVALID_INPUT',
+    `Unknown channel "${channelSpec}". Valid channels: scoped, children, findings, dead-ends, global.`,
+  )
 }

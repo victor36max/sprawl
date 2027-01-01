@@ -41,6 +41,26 @@ export interface ResolveHarnessPoolOptions {
 
 export interface CohortProfileRequest {
   readonly requestedProfile?: string
+  readonly capability?: string
+  readonly preferDifferentHarnessFrom?: string
+}
+
+export function profileHasCapability(
+  profile: Pick<HarnessProfile, 'capabilities'>,
+  capability: string | undefined,
+): boolean {
+  if (capability === undefined) {
+    return false
+  }
+  const target = capability.trim().toLowerCase()
+  if (
+    target.length === 0 ||
+    profile.capabilities === undefined ||
+    profile.capabilities.length === 0
+  ) {
+    return false
+  }
+  return profile.capabilities.some((tag) => tag.trim().toLowerCase() === target)
 }
 
 export interface CohortAllocationResult {
@@ -221,28 +241,65 @@ export function allocateCohortProfiles(
     }
   }
 
-  let cursor = normalizedStart
-  for (let i = 0; i < requests.length; i += 1) {
-    if (assignments[i] !== undefined) {
-      continue
-    }
-
+  const selectLeastUsedSlot = (candidateSlots: readonly number[], fromCursor: number): number => {
     let minUsage = Number.POSITIVE_INFINITY
-    for (let slot = 0; slot < poolSize; slot += 1) {
+    for (const slot of candidateSlots) {
       const usage = slotUsage[slot] ?? 0
       if (usage < minUsage) {
         minUsage = usage
       }
     }
 
-    let chosenSlot = cursor
+    const candidateSet = new Set(candidateSlots)
     for (let offset = 0; offset < poolSize; offset += 1) {
-      const slot = (cursor + offset) % poolSize
-      if ((slotUsage[slot] ?? 0) === minUsage) {
-        chosenSlot = slot
-        break
+      const slot = (fromCursor + offset) % poolSize
+      if (candidateSet.has(slot) && (slotUsage[slot] ?? 0) === minUsage) {
+        return slot
       }
     }
+    return candidateSlots[0] ?? fromCursor
+  }
+
+  const allSlots = Array.from({ length: poolSize }, (_, slot) => slot)
+  let cursor = normalizedStart
+  for (let i = 0; i < requests.length; i += 1) {
+    if (assignments[i] !== undefined) {
+      continue
+    }
+
+    const request = requests[i]
+    const wantedCapability = request?.capability?.trim().toLowerCase()
+    const avoidHarness = request?.preferDifferentHarnessFrom?.trim().toLowerCase()
+
+    const diffHarnessSlots =
+      avoidHarness !== undefined && avoidHarness.length > 0
+        ? allSlots.filter((slot) => {
+            const candidate = pool.profiles[slot]
+            return candidate !== undefined && candidate.harness.toLowerCase() !== avoidHarness
+          })
+        : []
+    const capabilitySlots =
+      wantedCapability !== undefined && wantedCapability.length > 0
+        ? allSlots.filter((slot) => {
+            const candidate = pool.profiles[slot]
+            return candidate !== undefined && profileHasCapability(candidate, wantedCapability)
+          })
+        : []
+    const bothSlots =
+      diffHarnessSlots.length > 0 && capabilitySlots.length > 0
+        ? diffHarnessSlots.filter((slot) => capabilitySlots.includes(slot))
+        : []
+
+    const candidateSlots =
+      bothSlots.length > 0
+        ? bothSlots
+        : diffHarnessSlots.length > 0
+          ? diffHarnessSlots
+          : capabilitySlots.length > 0
+            ? capabilitySlots
+            : allSlots
+
+    const chosenSlot = selectLeastUsedSlot(candidateSlots, cursor)
 
     const chosenProfile = pool.profiles[chosenSlot]
     if (chosenProfile === undefined) {

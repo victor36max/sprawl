@@ -144,6 +144,7 @@ export class HeadlessOrchestratorBridge {
           profileName: event.agent.profileName,
           hypothesis: event.agent.hypothesis,
           angle: event.agent.angle,
+          ...(event.crossVendor !== undefined ? { crossVendor: event.crossVendor } : {}),
         })
         return
 

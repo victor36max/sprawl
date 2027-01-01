@@ -690,12 +690,22 @@ export async function reconcileStoreEvents(params: ReconcileStoreEventsParams): 
           source: 'agent',
         })
       }
+      const rawCrossVendorMap = event.payload['crossVendorByAgentId']
+      const crossVendorMap =
+        typeof rawCrossVendorMap === 'object' &&
+        rawCrossVendorMap !== null &&
+        !Array.isArray(rawCrossVendorMap)
+          ? new Map<string, unknown>(Object.entries(rawCrossVendorMap))
+          : null
+
       for (const child of readyChildren) {
+        const rawCrossVendor = crossVendorMap?.get(child.id)
         emit?.({
           type: 'agent_spawned',
           runId,
           timestamp: nowIso(clock),
           agent: child,
+          ...(typeof rawCrossVendor === 'boolean' ? { crossVendor: rawCrossVendor } : {}),
         })
         scheduleLaunch(child.id, false)
       }

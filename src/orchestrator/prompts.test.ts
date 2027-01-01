@@ -95,7 +95,12 @@ describe('orchestrator/prompts', () => {
       parent: null,
       sharedDir: '/tmp/shared',
     })
-    expect(leadSys).toContain('post_message({ channel, body, to? })')
+    expect(leadSys).toContain(
+      'post_message({ channel, body, to?, verdict?, repro_command?, evidence? })',
+    )
+    expect(leadSys).toContain('capability')
+    expect(leadSys).toContain('challenge_agent_id')
+    expect(leadSys).toContain('repro_command')
     expect(leadSys).toContain('@agentId')
     expect(leadSys).toContain('`#findings`')
 

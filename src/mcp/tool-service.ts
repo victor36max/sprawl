@@ -7,7 +7,7 @@ import { executeCherryPickBranch, executeInspectBranch } from '@/mcp/branch-tool
 import {
   assertSpawnDiversity,
   assertSpawnDiversityWithOverrides,
-  assignProfilesForChildren,
+  assignProfilesWithDetails,
   extractPoolFromRunConfig,
   type DiversityThresholds,
 } from '@/mcp/diversity'
@@ -15,11 +15,14 @@ import {
   defaultChildId,
   defaultChildWorkspacePath,
   findChannelWakeCandidates,
+  findOwnedChildrenChannel,
   formatPruneSummary,
   formatSenderLabel,
   normalizeFindingsCheckpointMetadata,
   normalizeStoreError,
   parseOrThrow,
+  resolveChallengedAgentForFalsifier,
+  resolveChannelForAgent,
 } from '@/mcp/tool-helpers'
 import {
   completeBranchInputSchema,
@@ -54,9 +57,11 @@ import {
   buildPostedDeadEndMetadata,
   buildPrunedDeadEndMetadata,
   buildRunAddressingContext,
+  buildStructuredFalsificationMetadata,
   collectRunPriorDeadEnds,
   mergeAddressingMetadata,
   mergeDeadEndMetadata,
+  mergeFalsificationMetadata,
   normalizeFalsifierFindingsMessage,
   resolveMessageAddressing,
   type DeadEndOverrideRecord,
@@ -141,14 +146,7 @@ export class SprawlToolService {
   }
 
   private findOwnedChildrenChannel(runId: string, agentId: string): ChannelRecord | null {
-    const scopedChannels = this.store.getChannelsByRun(runId, 'scoped')
-    for (let i = scopedChannels.length - 1; i >= 0; i -= 1) {
-      const channel = scopedChannels[i]
-      if (channel && channel.ownerAgentId === agentId) {
-        return channel
-      }
-    }
-    return null
+    return findOwnedChildrenChannel(this.store, runId, agentId)
   }
 
   private resolveChannelForAgent(
@@ -156,102 +154,7 @@ export class SprawlToolService {
     channelSpec: string,
     mode: 'post' | 'read',
   ): ChannelRecord {
-    const subscribed = this.store.getSubscribedChannelsForAgent(agent.id)
-    const subscribedById = new Map<string, ChannelRecord>()
-    for (const channel of subscribed) {
-      subscribedById.set(channel.id, channel)
-    }
-
-    const normalized = channelSpec.trim().toLowerCase()
-
-    if (normalized === 'scoped') {
-      if (!agent.scopedChannelId) {
-        throw new McpToolError(
-          'NOT_FOUND',
-          `Agent "${agent.id}" is not assigned to a scoped cohort channel`,
-        )
-      }
-      const scoped = subscribedById.get(agent.scopedChannelId)
-      if (!scoped) {
-        throw new McpToolError(
-          'CHANNEL_ACCESS_DENIED',
-          `Agent "${agent.id}" is not subscribed to scoped channel "${agent.scopedChannelId}"`,
-        )
-      }
-      return scoped
-    }
-
-    if (normalized === 'children') {
-      const owned = this.findOwnedChildrenChannel(agent.runId, agent.id)
-      if (!owned) {
-        throw new McpToolError(
-          'NOT_FOUND',
-          `Agent "${agent.id}" has no spawned children channel yet. Call spawn_children first before targeting "children".`,
-        )
-      }
-      return owned
-    }
-
-    if (normalized === 'findings' || normalized === DEFAULT_CHANNEL_NAMES.findings) {
-      const findings = subscribed.find((ch) => ch.kind === 'findings')
-      if (!findings) {
-        throw new McpToolError(
-          'NOT_FOUND',
-          `Channel "#findings" not found for run "${agent.runId}"`,
-        )
-      }
-      return findings
-    }
-
-    if (
-      normalized === 'dead-ends' ||
-      normalized === 'dead_ends' ||
-      normalized === DEFAULT_CHANNEL_NAMES.deadEnds
-    ) {
-      const deadEnds = subscribed.find((ch) => ch.kind === 'dead_ends')
-      if (!deadEnds) {
-        throw new McpToolError(
-          'NOT_FOUND',
-          `Channel "#dead-ends" not found for run "${agent.runId}"`,
-        )
-      }
-      return deadEnds
-    }
-
-    if (normalized === 'global' || normalized === DEFAULT_CHANNEL_NAMES.global) {
-      const globalChannel = subscribed.find((ch) => ch.kind === 'global')
-      if (!globalChannel) {
-        throw new McpToolError('NOT_FOUND', `Channel "#global" not found for run "${agent.runId}"`)
-      }
-      return globalChannel
-    }
-
-    if (mode === 'read') {
-      const bySubscribedId = subscribedById.get(channelSpec.trim())
-      if (bySubscribedId) {
-        return bySubscribedId
-      }
-      const bySubscribedName = subscribed.find((ch) => ch.name.toLowerCase() === normalized)
-      if (bySubscribedName) {
-        return bySubscribedName
-      }
-
-      // Check whether the channel exists in the run to return an explicit access-denied error
-      const existingById = this.store.getChannel(channelSpec.trim())
-      const existingByName = this.store.getChannelByName(agent.runId, channelSpec.trim())
-      if (existingById || existingByName) {
-        throw new McpToolError(
-          'CHANNEL_ACCESS_DENIED',
-          `Agent "${agent.id}" is not subscribed to channel "${channelSpec}"`,
-          { channel: channelSpec },
-        )
-      }
-    }
-
-    throw new McpToolError(
-      'INVALID_INPUT',
-      `Unknown channel "${channelSpec}". Valid channels: scoped, children, findings, dead-ends, global.`,
-    )
+    return resolveChannelForAgent(this.store, agent, channelSpec, mode)
   }
 
   private collectPriorDeadEndsForRun(runId: string): PriorDeadEnd[] {
@@ -293,14 +196,12 @@ export class SprawlToolService {
         this.assertAgentNotTerminal(resolved.agent, 'post_message')
 
         const targetChannel = this.resolveChannelForAgent(resolved.agent, input.channel, 'post')
-        const hasStructuredDeadEndInput =
-          input.root_cause !== undefined ||
-          input.evidence !== undefined ||
-          input.reopen_if !== undefined
-        if (hasStructuredDeadEndInput && targetChannel.kind !== 'dead_ends') {
+        const hasStrictDeadEndInput =
+          input.root_cause !== undefined || input.reopen_if !== undefined
+        if (hasStrictDeadEndInput && targetChannel.kind !== 'dead_ends') {
           throw new McpToolError(
             'INVALID_INPUT',
-            'Structured dead-end fields (root_cause, evidence, reopen_if) are only supported when posting to channel "dead-ends".',
+            'Structured dead-end fields (root_cause, reopen_if) are only supported when posting to channel "dead-ends".',
           )
         }
 
@@ -332,10 +233,23 @@ export class SprawlToolService {
                 ...(addressedMetadata !== null ? { existingMetadata: addressedMetadata } : {}),
               })
             : undefined
-        const mergedMetadata =
+        const deadEndMergedMetadata =
           deadEnd !== undefined
             ? mergeDeadEndMetadata(addressedMetadata, deadEnd)
             : addressedMetadata
+        const hasStructuredFalsificationInput =
+          input.verdict !== undefined ||
+          input.repro_command !== undefined ||
+          (targetChannel.kind !== 'dead_ends' && input.evidence !== undefined)
+        const falsification = hasStructuredFalsificationInput
+          ? buildStructuredFalsificationMetadata({
+              ...(input.verdict !== undefined ? { verdict: input.verdict } : {}),
+              ...(input.repro_command !== undefined ? { reproCommand: input.repro_command } : {}),
+              ...(input.evidence !== undefined ? { evidence: input.evidence } : {}),
+              existingMetadata: deadEndMergedMetadata,
+            })
+          : undefined
+        const mergedMetadata = mergeFalsificationMetadata(deadEndMergedMetadata, falsification)
         const normalizedFalsifierFinding =
           resolved.agent.specialization === 'falsifier' && targetChannel.kind === 'findings'
             ? normalizeFalsifierFindingsMessage({
@@ -347,6 +261,7 @@ export class SprawlToolService {
           normalizedFalsifierFinding !== null ? normalizedFalsifierFinding.body : input.body
         const messageMetadata =
           normalizedFalsifierFinding !== null ? normalizedFalsifierFinding.metadata : mergedMetadata
+        const resolvedVerdict = normalizedFalsifierFinding?.verdict ?? falsification?.verdict
 
         const created = this.store.postChannelMessage({
           runId: resolved.run.id,
@@ -386,14 +301,9 @@ export class SprawlToolService {
               : {}),
             ...(addressing.wakeAll ? { wakeAll: true } : {}),
             ...(deadEnd !== undefined ? { deadEnd } : {}),
-            ...(normalizedFalsifierFinding !== null
-              ? {
-                  specialization: 'falsifier',
-                  ...(normalizedFalsifierFinding.verdict !== undefined
-                    ? { falsificationVerdict: normalizedFalsifierFinding.verdict }
-                    : {}),
-                }
-              : {}),
+            ...(falsification !== undefined ? { falsification } : {}),
+            ...(normalizedFalsifierFinding !== null ? { specialization: 'falsifier' } : {}),
+            ...(resolvedVerdict !== undefined ? { falsificationVerdict: resolvedVerdict } : {}),
           },
         })
 
@@ -507,12 +417,21 @@ export class SprawlToolService {
         ...(this.diversityThresholds ? { thresholds: this.diversityThresholds } : {}),
       })
 
-      const assignedProfiles = assignProfilesForChildren(
+      const assignedProfiles = assignProfilesWithDetails(
         input.children,
         pool,
         parentSnapshot,
         initialExistingChildren.length,
         this.getUnhealthyProfiles?.(),
+        {
+          resolveChallengedAgent: (child) =>
+            resolveChallengedAgentForFalsifier({
+              store: this.store,
+              runId: run.id,
+              parent: parentSnapshot,
+              child,
+            }),
+        },
       )
 
       // Allocate child IDs and workspaces prior to DB write transaction, rolling back created workspaces on failure
@@ -520,19 +439,23 @@ export class SprawlToolService {
         readonly id: string
         readonly spec: SpawnChildrenToolInput['children'][number]
         readonly profile: HarnessPoolProfile
+        readonly crossVendor: boolean
+        readonly challengeAgentId?: string
         readonly workspacePath: string
       }> = []
       const createdWorkspaces: Array<{ readonly childId: string; readonly workspacePath: string }> =
         []
 
       let committed: SpawnChildrenToolResult
+      let crossVendorByAgentId: Record<string, boolean> = {}
       try {
         for (let i = 0; i < input.children.length; i += 1) {
           const spec = input.children[i]
-          const profile = assignedProfiles[i]
-          if (!spec || !profile) {
+          const assignment = assignedProfiles[i]
+          if (!spec || !assignment) {
             continue
           }
+          const { profile, crossVendor, challengeAgentId } = assignment
           const childId = this.childIdFactory(parentSnapshot, initialExistingChildren.length + i)
           let workspacePath: string
           if (this.callbacks.createChildWorkspace) {
@@ -553,6 +476,8 @@ export class SprawlToolService {
             id: childId,
             spec,
             profile,
+            crossVendor,
+            ...(challengeAgentId !== undefined ? { challengeAgentId } : {}),
             workspacePath,
           })
         }
@@ -576,16 +501,19 @@ export class SprawlToolService {
           const existingChildrenNow = this.store.getAgentChildren(freshParent.id)
           const priorDeadEndsNow = this.collectPriorDeadEndsForRun(run.id)
 
-          const { remainingBudgetAfterSpawn: remainingAgentBudget, approvedDeadEndOverrides } =
-            assertSpawnDiversityWithOverrides({
-              run,
-              parent: freshParent,
-              totalAgentsInRun: totalAgentsNow,
-              existingChildren: existingChildrenNow,
-              priorDeadEnds: priorDeadEndsNow,
-              children: input.children,
-              ...(this.diversityThresholds ? { thresholds: this.diversityThresholds } : {}),
-            })
+          const {
+            remainingBudgetAfterSpawn: remainingAgentBudget,
+            approvedDeadEndOverrides,
+            warnings: diversityWarnings,
+          } = assertSpawnDiversityWithOverrides({
+            run,
+            parent: freshParent,
+            totalAgentsInRun: totalAgentsNow,
+            existingChildren: existingChildrenNow,
+            priorDeadEnds: priorDeadEndsNow,
+            children: input.children,
+            ...(this.diversityThresholds ? { thresholds: this.diversityThresholds } : {}),
+          })
 
           let scopedChannel = this.findOwnedChildrenChannel(run.id, freshParent.id)
           if (scopedChannel === null) {
@@ -604,6 +532,7 @@ export class SprawlToolService {
           }
 
           const createdChildren: AgentRecord[] = []
+          const crossVendorMap: Record<string, boolean> = {}
           for (const planned of plannedChildren) {
             const created = this.store.createAgent({
               id: planned.id,
@@ -623,7 +552,34 @@ export class SprawlToolService {
               scopedChannelId: scopedChannel.id,
             })
             createdChildren.push(created)
+            crossVendorMap[created.id] = planned.crossVendor
+            this.store.appendEvent({
+              runId: run.id,
+              agentId: created.id,
+              kind: 'agent_spawned',
+              payload: {
+                agentId: created.id,
+                parentId: freshParent.id,
+                depth: created.depth,
+                profileName: created.profileName,
+                harness: created.harness,
+                ...(created.model !== null ? { model: created.model } : {}),
+                ...(created.specialization !== null
+                  ? { specialization: created.specialization }
+                  : {}),
+                ...(planned.spec.capability !== undefined
+                  ? { capability: planned.spec.capability }
+                  : {}),
+                ...(planned.challengeAgentId !== undefined
+                  ? { challengeAgentId: planned.challengeAgentId }
+                  : {}),
+                crossVendor: planned.crossVendor,
+                hypothesis: created.hypothesis,
+                angle: created.angle,
+              },
+            })
           }
+          crossVendorByAgentId = crossVendorMap
 
           // Keep an actively running parent in `running` status until its current CLI turn
           // actually settles (`turn_complete` / clean exit in AgentRunner) so mid-turn
@@ -671,6 +627,7 @@ export class SprawlToolService {
               scopedChannelId: scopedChannel.id,
               depth: freshParent.depth + 1,
               childIds: createdChildren.map((child) => child.id),
+              crossVendorByAgentId: crossVendorMap,
               remainingAgentBudget,
               ...(recordedDeadEndOverrides.length > 0
                 ? { deadEndOverrides: recordedDeadEndOverrides }
@@ -686,6 +643,7 @@ export class SprawlToolService {
             ...(recordedDeadEndOverrides.length > 0
               ? { deadEndOverrides: recordedDeadEndOverrides }
               : {}),
+            ...(diversityWarnings.length > 0 ? { diversityWarnings } : {}),
           }
         })
       } catch (error) {
@@ -715,6 +673,7 @@ export class SprawlToolService {
         parent: committed.parent,
         scopedChannel: committed.scopedChannel,
         children: committed.children,
+        crossVendorByAgentId,
         ...(committed.deadEndOverrides !== undefined
           ? { deadEndOverrides: committed.deadEndOverrides }
           : {}),
@@ -886,6 +845,11 @@ export class SprawlToolService {
       const summary = input.summary ?? null
       const artifacts = normalizeDeclaredArtifacts(input.artifacts)
       const publish = input.publish === true
+      const falsification = buildStructuredFalsificationMetadata({
+        ...(input.verdict !== undefined ? { verdict: input.verdict } : {}),
+        ...(input.repro_command !== undefined ? { reproCommand: input.repro_command } : {}),
+        ...(input.evidence !== undefined ? { evidence: input.evidence } : {}),
+      })
 
       const outcome = this.store.transaction(() => {
         const { run, agent: caller } = this.resolveRunAndAgent(context)
@@ -1014,6 +978,7 @@ export class SprawlToolService {
         artifacts,
         publish,
         workspaceSummary,
+        ...(falsification !== undefined ? { falsification } : {}),
       })
 
       // Invoke callbacks synchronously before awaiting so orchestrator event-dedup markers
@@ -1058,6 +1023,7 @@ export class SprawlToolService {
         publishedFindingsMessage: foldResult.publishedFindingsMessage,
         foldedMessageCount: foldResult.foldedMessageCount,
         workspaceSummary,
+        ...(falsification !== undefined ? { falsification } : {}),
       }
     } catch (error) {
       throw normalizeStoreError(error)

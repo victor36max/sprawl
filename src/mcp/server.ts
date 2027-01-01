@@ -80,7 +80,7 @@ export function createAgentMcpServer(
     'post_message',
     {
       description:
-        'Post a message to a sprawl message board channel ("scoped", "children", "findings", "dead-ends", or "global"). Optionally address peers via `to` (agent IDs, "parent", "lead", "all") or inline `@agentId` / `@all` in `body`. On `#findings`, only the sender\'s parent, `a0`, and explicitly targeted/mentioned agents wake unless `@all` / `to: ["all"]` is used. Root lead `a0` may optionally post a `#findings` compaction checkpoint with `metadata: { kind: "findings_checkpoint", supersedesUpToMessageId, nonWake: true }`. When targeting `"dead-ends"`, optionally include structured `root_cause`, `evidence`, and `reopen_if` fields.',
+        'Post a message to a sprawl message board channel ("scoped", "children", "findings", "dead-ends", or "global"). Optionally address peers via `to` (agent IDs, "parent", "lead", "all") or inline `@agentId` / `@all` in `body`. On `#findings`, only the sender\'s parent, `a0`, and explicitly targeted/mentioned agents wake unless `@all` / `to: ["all"]` is used. Root lead `a0` may optionally post a `#findings` compaction checkpoint with `metadata: { kind: "findings_checkpoint", supersedesUpToMessageId, nonWake: true }`. When targeting `"dead-ends"`, optionally include structured `root_cause`, `evidence`, and `reopen_if` fields. When reporting falsification results, optionally include structured `verdict` ("FALSIFIED" | "SURVIVED" | "INCONCLUSIVE"), `repro_command`, and `evidence` fields.',
       inputSchema: postMessageInputSchema.shape,
     },
     async (args) =>
@@ -92,6 +92,8 @@ export function createAgentMcpServer(
           ...(args.root_cause !== undefined ? { root_cause: args.root_cause } : {}),
           ...(args.evidence !== undefined ? { evidence: args.evidence } : {}),
           ...(args.reopen_if !== undefined ? { reopen_if: args.reopen_if } : {}),
+          ...(args.verdict !== undefined ? { verdict: args.verdict } : {}),
+          ...(args.repro_command !== undefined ? { repro_command: args.repro_command } : {}),
           ...(args.metadata !== undefined ? { metadata: args.metadata } : {}),
         }),
       ),
@@ -118,7 +120,7 @@ export function createAgentMcpServer(
     'spawn_children',
     {
       description:
-        'Recursively spawn 1 to maxBranch diverse specialist child agents under the calling agent. Choose the exact count (1..min(maxBranch, remainingBudget)) that genuinely fits the problem decomposition. Each child supports optional `kind` ("explorer" [default] | "falsifier" | "synthesizer") and `max_turns` (positive integer per-child turn budget override). `falsifier` children run in their own isolated worktree/sandbox and have `spawn_children` disabled by default. Enforces the Diversity Contract (non-empty distinct hypotheses and angles, pairwise near-duplicate rejection, cross-tree #dead-ends & pruned-branch guard, depth/agent caps). To intentionally reopen a prior dead-end whose reopen_if condition now holds, supply matching `override_dead_end_id` + non-empty `override_reason` on that child spec; the parent yields to sleeping once its turn completes.',
+        'Recursively spawn 1 to maxBranch diverse specialist child agents under the calling agent. Choose the exact count (1..min(maxBranch, remainingBudget)) that genuinely fits the problem decomposition. Each child supports optional `kind` ("explorer" [default] | "falsifier" | "synthesizer"), `max_turns` (positive integer turn cap), `capability` (preferred pool profile capability tag, falling back to round-robin), and `challenge_agent_id` (target branch for cross-vendor `falsifier` assignment, defaulting to `a0`). `falsifier` children automatically select a healthy profile from a different harness family than the challenged branch when available, run in an isolated worktree/sandbox, and disable `spawn_children`. Enforces the Diversity Contract (lexical + semantic paraphrase/file-target overlap guard, cross-tree #dead-ends guard, depth/agent caps). To intentionally reopen a prior dead-end whose reopen_if condition now holds, supply matching `override_dead_end_id` + non-empty `override_reason`; the parent yields to sleeping once its turn completes.',
       inputSchema: spawnChildrenInputSchema.shape,
     },
     async (args) =>
@@ -148,7 +150,7 @@ export function createAgentMcpServer(
     'complete_branch',
     {
       description:
-        "Cleanly mark a finished specialist branch (and any non-terminal descendants) completed — distinct from prune_branch dead-ends. Automatically posts a compact Branch Fold outcome card (summary + optional `artifacts` + workspace diffstat in `worktree` or changed-file list in `sandbox`) to the parent's scoped channel (and `#findings` when `publish: true`, obeying targeted wakeup rules) and marks earlier raw `#cohort-*` chatter as folded so parent wake digests stay concise. A depth >= 1 child may omit child_agent_id to self-complete; a parent may pass child_agent_id to retire a finished descendant track.",
+        'Cleanly mark a finished specialist branch (and any non-terminal descendants) completed — distinct from prune_branch dead-ends. Automatically posts a compact Branch Fold outcome card (summary + optional `artifacts` + workspace diffstat in `worktree` or changed-file list in `sandbox`) to the parent\'s scoped channel (and `#findings` when `publish: true`, obeying targeted wakeup rules) and marks earlier raw `#cohort-*` chatter as folded so parent wake digests stay concise. Falsifier branches may include structured `verdict` ("FALSIFIED" | "SURVIVED" | "INCONCLUSIVE"), `repro_command`, and `evidence` fields. A depth >= 1 child may omit child_agent_id to self-complete; a parent may pass child_agent_id to retire a finished descendant track.',
       inputSchema: completeBranchInputSchema.shape,
     },
     async (args) =>
@@ -158,6 +160,9 @@ export function createAgentMcpServer(
           ...(args.summary !== undefined ? { summary: args.summary } : {}),
           ...(args.artifacts !== undefined ? { artifacts: args.artifacts } : {}),
           ...(args.publish !== undefined ? { publish: args.publish } : {}),
+          ...(args.verdict !== undefined ? { verdict: args.verdict } : {}),
+          ...(args.repro_command !== undefined ? { repro_command: args.repro_command } : {}),
+          ...(args.evidence !== undefined ? { evidence: args.evidence } : {}),
         }),
       ),
   )

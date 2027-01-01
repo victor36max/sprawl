@@ -257,4 +257,38 @@ describe('allocateCohortProfiles and distributor', () => {
     expect(distributor.allocateCount(2).map((p) => p.name)).toEqual(['claude-opus', 'agy-high'])
     expect(distributor.allocateCount(2).map((p) => p.name)).toEqual(['pi-default', 'claude-opus'])
   })
+
+  it('prefers capability-tagged profiles and cross-vendor harnesses with round-robin fallback', () => {
+    const taggedPool = resolveHarnessPool({
+      profiles: {
+        'codex-edit': {
+          name: 'codex-edit',
+          harness: 'codex',
+          capabilities: ['repo-edit'],
+        },
+        'claude-falsifier': {
+          name: 'claude-falsifier',
+          harness: 'claude',
+          capabilities: ['deep-reasoning', 'falsifier'],
+        },
+        'agy-scout': {
+          name: 'agy-scout',
+          harness: 'agy',
+          capabilities: ['fast-scout'],
+        },
+      },
+      configDefaultPool: ['codex-edit', 'claude-falsifier', 'agy-scout'],
+    })
+
+    const allocated = allocateCohortProfiles(taggedPool, [
+      { capability: 'fast-scout' },
+      { capability: 'falsifier', preferDifferentHarnessFrom: 'codex' },
+      { capability: 'unmatched-tag' },
+    ])
+    expect(allocated.profiles.map((p) => p.name)).toEqual([
+      'agy-scout',
+      'claude-falsifier',
+      'codex-edit',
+    ])
+  })
 })
