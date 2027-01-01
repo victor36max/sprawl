@@ -395,4 +395,62 @@ describe('ResultInspectorView & ResultFooterStripComponent', () => {
       }
     }
   })
+
+  it('renders concise run usage summary line for metered and subscription zero-cost runs across 60/90/140 cols and dark/light/NO_COLOR', () => {
+    const meteredState = makeCompletedState({
+      totalNodes: 4,
+      elapsedLabel: '12m 08s',
+      usage: {
+        tokensIn: 120_000,
+        tokensOut: 62_000,
+        totalTokens: 182_000,
+        costUsd: 1.42,
+      },
+    })
+    const subState = makeCompletedState({
+      totalNodes: 3,
+      elapsedLabel: '05m 40s',
+      usage: {
+        tokensIn: 40_000,
+        tokensOut: 12_000,
+        totalTokens: 52_000,
+        costUsd: 0,
+      },
+    })
+
+    for (const [color, appearance] of [
+      ['truecolor', 'dark'],
+      ['truecolor', 'light'],
+      ['none', 'dark'],
+    ] as const) {
+      const theme = createExposureTheme({ color, appearance })
+      const meteredView = new ResultInspectorView(meteredState, theme)
+      const subView = new ResultInspectorView(subState, theme)
+
+      for (const width of [60, 90, 140]) {
+        const meteredLines = meteredView.render(width)
+        const subLines = subView.render(width)
+        for (const line of [...meteredLines, ...subLines]) {
+          expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+          if (color === 'none') {
+            expect(line).not.toContain('\u001b[')
+          }
+        }
+        const meteredPlain = meteredLines
+          .map((line) => stripTerminalSequences(line).trim())
+          .join(' ')
+        expect(meteredPlain).toContain('USAGE')
+        expect(meteredPlain).toContain('182k tok (120k in / 62k out)')
+        expect(meteredPlain).toContain('$1.42')
+        expect(meteredPlain).toContain('4 agents')
+        expect(meteredPlain).toContain('12m 08s')
+
+        const subPlain = subLines.map((line) => stripTerminalSequences(line).trim()).join(' ')
+        expect(subPlain).toContain('52k tok (40k in / 12k out)')
+        expect(subPlain).toContain('3 agents')
+        expect(subPlain).toContain('05m 40s')
+        expect(subPlain).not.toContain('$0.00')
+      }
+    }
+  })
 })

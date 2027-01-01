@@ -630,4 +630,77 @@ describe('LineageTreePane', () => {
       }
     }
   })
+
+  it('displays compact per-agent token counts at wide widths and omits them cleanly at compact widths', () => {
+    const tokenState: ExposureState = {
+      ...makeTreeState(),
+      agents: [
+        {
+          id: 'a0',
+          parentId: null,
+          depth: 0,
+          hypothesis: 'Lead orchestrator',
+          harness: 'claude',
+          status: 'sleeping',
+          ageLabel: '12m',
+          tokensIn: 30_000,
+          tokensOut: 12_000,
+          totalTokens: 42_000,
+          costUsd: 0.42,
+        },
+        {
+          id: 'a1',
+          parentId: 'a0',
+          depth: 1,
+          hypothesis: 'Runaway branch investigation',
+          harness: 'agy',
+          status: 'running',
+          ageLabel: '5m',
+          tokensIn: 1_100_000,
+          tokensOut: 150_000,
+          totalTokens: 1_250_000,
+          costUsd: 0,
+        },
+        {
+          id: 'a2',
+          parentId: 'a0',
+          depth: 1,
+          hypothesis: 'Fresh branch',
+          harness: 'pi',
+          status: 'queued',
+          ageLabel: '0s',
+        },
+      ],
+    }
+
+    for (const themeOpts of [
+      { color: 'truecolor' as const, appearance: 'dark' as const },
+      { color: 'truecolor' as const, appearance: 'light' as const },
+      { color: 'none' as const, appearance: 'dark' as const },
+    ]) {
+      const theme = createExposureTheme(themeOpts)
+      const pane = new LineageTreePane(tokenState, 'a1', theme, { onSelectAgent: () => {} })
+
+      // Wide left pane (50 cols at 140-col viewport) shows TOK column and per-agent token counts
+      const wideHeader = pane.header.render(50).map(stripTerminalSequences).join('\n')
+      expect(wideHeader).toContain('TOK · STATUS · AGE')
+      const wideRows = pane.list.render(50)
+      for (const line of wideRows) {
+        expect(visibleWidth(line)).toBeLessThanOrEqual(50)
+      }
+      const widePlain = wideRows.map(stripTerminalSequences)
+      expect(widePlain[0]).toContain('42k · sleep · 12m')
+      expect(widePlain[1]).toContain('1.25M · run · 5m')
+      expect(widePlain[2]).not.toContain('0 · queue')
+
+      // Medium compact left pane (34 cols) omits token counts to avoid squeezing hypotheses
+      const compactRows = pane.list.render(34)
+      for (const line of compactRows) {
+        expect(visibleWidth(line)).toBeLessThanOrEqual(34)
+      }
+      const compactPlain = compactRows.map(stripTerminalSequences)
+      expect(compactPlain[0]).not.toContain('42k')
+      expect(compactPlain[1]).not.toContain('1.25M')
+    }
+  })
 })

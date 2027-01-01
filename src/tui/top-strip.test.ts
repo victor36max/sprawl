@@ -543,6 +543,48 @@ describe('TopZoneStripComponent & UrgencyBandComponent', () => {
       { action: 'expand', agentId: 'a1.2' },
     ])
   })
+
+  it('displays live metered and subscription zero-cost token telemetry at wide/medium widths and collapses cleanly at 60 cols across dark, light, and NO_COLOR', () => {
+    const meteredState = makeState({
+      usage: { tokensIn: 120_000, tokensOut: 62_000, totalTokens: 182_000, costUsd: 1.42 },
+    })
+    const subscriptionState = makeState({
+      usage: { tokensIn: 120_000, tokensOut: 62_000, totalTokens: 182_000, costUsd: 0 },
+    })
+
+    for (const themeOpts of [
+      { color: 'truecolor' as const, appearance: 'dark' as const },
+      { color: 'truecolor' as const, appearance: 'light' as const },
+      { color: 'none' as const, appearance: 'dark' as const },
+    ]) {
+      const theme = createExposureTheme(themeOpts)
+      const meteredStrip = new TopZoneStripComponent(meteredState, theme)
+      const subStrip = new TopZoneStripComponent(subscriptionState, theme)
+
+      for (const width of [140, 110, 90, 80, 60]) {
+        const meteredLine = meteredStrip.render(width)[0] ?? ''
+        const subLine = subStrip.render(width)[0] ?? ''
+        expect(visibleWidth(meteredLine)).toBeLessThanOrEqual(width)
+        expect(visibleWidth(subLine)).toBeLessThanOrEqual(width)
+        if (themeOpts.color === 'none') {
+          expect(meteredLine).not.toContain('\u001b[')
+          expect(subLine).not.toContain('\u001b[')
+        }
+        const meteredPlain = stripTerminalSequences(meteredLine)
+        const subPlain = stripTerminalSequences(subLine)
+
+        if (width >= 90) {
+          expect(meteredPlain).toContain('182k tok · $1.42')
+          expect(subPlain).toContain('182k tok')
+          expect(subPlain).not.toContain('$')
+        } else if (width === 60) {
+          expect(meteredPlain).toContain('SPRAWL')
+          expect(meteredPlain).toContain('4/6')
+          expect(meteredPlain).not.toContain('182k tok')
+        }
+      }
+    }
+  })
 })
 
 function makeUrgencyMouse(x: number, type: 'click' | 'press' | 'drag' = 'click') {

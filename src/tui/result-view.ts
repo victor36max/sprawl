@@ -23,6 +23,7 @@ import {
   canReturnToLauncher,
   type CompletionSummaryView,
   type ExposureState,
+  formatResultUsageSummary,
   PROSE_MAX_MEASURE,
   resolveViewportBreakpoint,
   type ViewportBreakpoint,
@@ -167,6 +168,20 @@ export class ResultInspectorView implements Component {
     const bannerLeft = ` ${theme.style(outcomeBadge, 'Z10', undefined, { bold: true })} ${theme.style('·', 'Z6')} ${theme.style(winnerLabel, 'Z10', undefined, { bold: true })}`
     const bannerRight = `${theme.style(state.elapsedLabel, 'Z8')} `
     lines.push(theme.alignLeftRight(bannerLeft, bannerRight, safeWidth, 'Z2'))
+
+    const usageSummary = formatResultUsageSummary({
+      ...(state.usage !== undefined ? { usage: state.usage } : {}),
+      totalAgents: state.totalNodes > 0 ? state.totalNodes : state.agents.length,
+      elapsedLabel: state.elapsedLabel,
+    })
+    const usagePrefix = `${theme.style('USAGE', 'Z8')} ${theme.style('·', 'Z6')} `
+    const usageLines = wrapTextWithAnsi(
+      `${usagePrefix}${theme.style(usageSummary, 'Z9')}`,
+      Math.max(1, safeWidth - 2),
+    )
+    for (const usageLine of usageLines) {
+      lines.push(theme.paintLine(` ${usageLine}`, safeWidth, 'Z3'))
+    }
     lines.push(theme.paintLine('', safeWidth, 'Z3'))
 
     // 1. Primary Final Answer / Run Outcome Sheet

@@ -1,5 +1,6 @@
 import { stat } from 'node:fs/promises'
 import { resolve } from 'node:path'
+import { resolveExecutableOnPath } from '@/adapters/path-utils'
 import {
   DEFAULT_GIT_TIMEOUT_MS,
   isSprawlInternalPath,
@@ -19,6 +20,7 @@ import {
 export interface DetectWorkspaceOptions {
   readonly workspaceMode?: RequestedWorkspaceMode
   readonly gitTimeoutMs?: number
+  readonly env?: Readonly<Record<string, string | undefined>>
   readonly signal?: AbortSignal
 }
 
@@ -63,6 +65,7 @@ export async function detectWorkspace(
 ): Promise<WorkspaceDetection> {
   const requestedMode: RequestedWorkspaceMode = options?.workspaceMode ?? 'auto'
   const timeoutMs = options?.gitTimeoutMs ?? DEFAULT_GIT_TIMEOUT_MS
+  const baseEnvOpt = options?.env !== undefined ? { baseEnv: options.env } : {}
   const signalOpt = options?.signal !== undefined ? { signal: options.signal } : {}
   if (options?.signal?.aborted) {
     throw new WorkspaceError('ABORTED', `detectWorkspace(${targetDir}) aborted before start`, {
@@ -111,22 +114,31 @@ export async function detectWorkspace(
 
   let topLevelResult
   let gitMissing = false
-  try {
-    topLevelResult = await runGit(['rev-parse', '--show-toplevel'], {
-      cwd: canonicalTarget,
-      timeoutMs,
-      allowFailure: true,
-      ...signalOpt,
-    })
-  } catch (error) {
-    if (
-      error instanceof WorkspaceError &&
-      error.code === 'GIT_ERROR' &&
-      error.details?.['errno'] === 'ENOENT'
-    ) {
+  if (options?.env !== undefined) {
+    const resolvedGit = await resolveExecutableOnPath('git', { env: options.env })
+    if (resolvedGit === undefined) {
       gitMissing = true
-    } else {
-      throw error
+    }
+  }
+  if (!gitMissing) {
+    try {
+      topLevelResult = await runGit(['rev-parse', '--show-toplevel'], {
+        cwd: canonicalTarget,
+        timeoutMs,
+        allowFailure: true,
+        ...baseEnvOpt,
+        ...signalOpt,
+      })
+    } catch (error) {
+      if (
+        error instanceof WorkspaceError &&
+        error.code === 'GIT_ERROR' &&
+        error.details?.['errno'] === 'ENOENT'
+      ) {
+        gitMissing = true
+      } else {
+        throw error
+      }
     }
   }
 
@@ -183,6 +195,7 @@ export async function detectWorkspace(
     cwd: repoRoot,
     timeoutMs,
     allowFailure: true,
+    ...baseEnvOpt,
     ...signalOpt,
   })
   const hasValidHead = headResult.exitCode === 0 && headResult.stdout.trim().length > 0
@@ -193,6 +206,7 @@ export async function detectWorkspace(
       cwd: repoRoot,
       timeoutMs,
       allowFailure: true,
+      ...baseEnvOpt,
       ...signalOpt,
     })
     const currentBranch =
@@ -204,6 +218,7 @@ export async function detectWorkspace(
       cwd: repoRoot,
       timeoutMs,
       allowFailure: true,
+      ...baseEnvOpt,
       ...signalOpt,
     })
     const dirtyFiles =
@@ -240,6 +255,7 @@ export async function detectWorkspace(
     cwd: repoRoot,
     timeoutMs,
     allowFailure: true,
+    ...baseEnvOpt,
     ...signalOpt,
   })
   const currentBranch =
@@ -250,6 +266,7 @@ export async function detectWorkspace(
   const statusResult = await runGit(['status', '--porcelain', '--untracked-files=normal'], {
     cwd: repoRoot,
     timeoutMs,
+    ...baseEnvOpt,
     ...signalOpt,
   })
   const dirtyFiles = parsePorcelainStatus(statusResult.stdout).filter(

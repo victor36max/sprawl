@@ -281,6 +281,9 @@ describe('parseCliArgs', () => {
       { args: ['resume'], pattern: /Missing required <run-id>/ },
       { args: ['status', 'r1', 'r2'], pattern: /Unexpected extra positional/ },
       { args: ['status', '--headless'], pattern: /Unknown option "--headless"/ },
+      { args: ['doctor', 'extra'], pattern: /Unexpected positional argument/ },
+      { args: ['doctor', '--unknown'], pattern: /Unknown option "--unknown"/ },
+      { args: ['doctor', '--json=true'], pattern: /does not accept a value/ },
       { args: ['inspect'], pattern: /Missing required <run-id>/ },
       { args: ['inspect', 'r1', '--agent'], pattern: /Missing required value for "--agent"/ },
     ]
@@ -340,6 +343,15 @@ describe('parseCliArgs', () => {
     expect(formatCommandHelp('sprawl', '0.1.0', 'follow-up')).toContain('--add-agents <N>')
     expect(formatCommandHelp('sprawl', '0.1.0', 'status')).toContain('sprawl status [run-id]')
     expect(formatCommandHelp('sprawl', '0.1.0', 'inspect')).toContain('--channel <name>')
+    expect(formatCommandHelp('sprawl', '0.1.0', 'doctor')).toContain('sprawl doctor [--json]')
+    expect(topHelp).toContain('sprawl doctor [--json]')
+  })
+
+  it('parses sprawl doctor with optional --json and --help flags', () => {
+    expect(parseCliArgs(['doctor'])).toEqual({ kind: 'doctor', json: false })
+    expect(parseCliArgs(['doctor', '--json'])).toEqual({ kind: 'doctor', json: true })
+    expect(parseCliArgs(['doctor', '--help'])).toEqual({ kind: 'help', command: 'doctor' })
+    expect(parseCliArgs(['doctor', '-h'])).toEqual({ kind: 'help', command: 'doctor' })
   })
 
   it('parses sprawl follow-up and sprawl resume --follow-up with --add-agents and validates bad invocations', () => {

@@ -19,6 +19,8 @@ import {
   canExpandAgent,
   canSteerRun,
   type ExposureState,
+  formatCompactTokenCount,
+  formatCompactUsageTelemetry,
   isCapsReached,
   isTerminalAgentStatus,
   isTerminalRunStatus,
@@ -65,6 +67,7 @@ export class TopZoneStripComponent implements Component {
       ? ` ${theme.style('[INSPECT]', 'Z10', 'Z5', { bold: true })}`
       : ''
     const compactBrand = ` ${theme.style('SPRAWL', 'Z10', undefined, { bold: true })}`
+    const usageTelemetry = formatCompactUsageTelemetry(state.usage)
 
     let line: string
     if (breakpoint === 'narrow') {
@@ -79,15 +82,32 @@ export class TopZoneStripComponent implements Component {
       )
       line = theme.alignLeftRight(left, right, safeWidth, 'Z2')
     } else if (breakpoint === 'medium') {
-      const parts = [
-        `${theme.style('ACTIVE', 'Z8')} ${gauge} ${theme.style(slotRatio, 'Z10', undefined, { bold: true })}`,
-        `${theme.style('AGENTS', 'Z8')} ${theme.style(`${String(state.totalNodes)}/${String(state.maxAgents)}`, 'Z10', undefined, { bold: true })}`,
-      ]
-      if (capped) {
-        parts.push(theme.style('[CAP]', 'Z10', 'Z5', { bold: true }))
+      const buildMediumRight = (usagePart?: string): string => {
+        const parts = [
+          `${theme.style('ACTIVE', 'Z8')} ${gauge} ${theme.style(slotRatio, 'Z10', undefined, { bold: true })}`,
+          `${theme.style('AGENTS', 'Z8')} ${theme.style(`${String(state.totalNodes)}/${String(state.maxAgents)}`, 'Z10', undefined, { bold: true })}`,
+        ]
+        if (usagePart !== undefined) {
+          parts.push(theme.style(usagePart, 'Z9'))
+        }
+        if (capped) {
+          parts.push(theme.style('[CAP]', 'Z10', 'Z5', { bold: true }))
+        }
+        parts.push(theme.style(state.elapsedLabel, 'Z9'))
+        return `${parts.join('  ')} `
       }
-      parts.push(theme.style(state.elapsedLabel, 'Z9'))
-      const right = `${parts.join('  ')} `
+      let right = buildMediumRight(usageTelemetry)
+      if (usageTelemetry !== undefined && visibleWidth(right) > safeWidth - 18) {
+        const compactTokens =
+          state.usage !== undefined && state.usage.totalTokens > 0
+            ? `${formatCompactTokenCount(state.usage.totalTokens)} tok`
+            : undefined
+        const fallbackRight = buildMediumRight(compactTokens)
+        right =
+          visibleWidth(fallbackRight) <= safeWidth - 18
+            ? fallbackRight
+            : buildMediumRight(undefined)
+      }
       const left = this.buildLeft(
         ` ${theme.zoneSwatch()} ${theme.style('SPRAWL', 'Z10', undefined, { bold: true })} ${theme.style('·', 'Z6')} `,
         compactBrand,
@@ -103,11 +123,15 @@ export class TopZoneStripComponent implements Component {
         `${theme.style('AGENTS', 'Z8')} ${theme.style(`${String(state.totalNodes)}/${String(state.maxAgents)}`, 'Z10', undefined, { bold: true })}`,
         `${theme.style('DEPTH', 'Z8')} ${theme.style(`${String(state.currentDepth)}/${String(state.maxDepth)}`, 'Z10', undefined, { bold: true })}`,
       ]
+      if (usageTelemetry !== undefined) {
+        parts.push(theme.style(usageTelemetry, 'Z9'))
+      }
       if (capped) {
         parts.push(theme.style('[CAP]', 'Z10', 'Z5', { bold: true }))
       }
       parts.push(theme.style(state.elapsedLabel, 'Z9'))
-      const right = `${parts.join('   ')} `
+      const wideRight = `${parts.join('   ')} `
+      const right = visibleWidth(wideRight) > safeWidth - 22 ? `${parts.join('  ')} ` : wideRight
       const left = this.buildLeft(
         ` ${theme.zoneSwatch()}  ${theme.style('SPRAWL', 'Z10', undefined, { bold: true })} ${theme.style('·', 'Z6')} `,
         compactBrand,

@@ -300,6 +300,28 @@ describe('sprawl CLI', () => {
       const missingInspect = await runCli(['inspect', 'run-missing'], { cwd: projectDir, homeDir })
       expect(missingInspect.exitCode).toBe(1)
       expect(missingInspect.stderr).toContain('not found')
+
+      const doctorCustom = await runCli(['doctor', '--json'], {
+        handlers: {
+          doctor(command) {
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify(command),
+              stderr: '',
+            }
+          },
+        },
+      })
+      expect(doctorCustom.exitCode).toBe(0)
+      expect(JSON.parse(doctorCustom.stdout)).toEqual({ kind: 'doctor', json: true })
+
+      const doctorDefault = await runCli(['doctor', '--json'], {
+        cwd: projectDir,
+        homeDir,
+        env: { PATH: '' },
+      })
+      expect(doctorDefault.exitCode).toBe(1)
+      expect(JSON.parse(doctorDefault.stdout)).toMatchObject({ ok: false })
     } finally {
       rmSync(tempRoot, { recursive: true, force: true })
     }

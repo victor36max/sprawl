@@ -39,6 +39,13 @@ export interface AgentLiveActivityView {
   readonly runningSinceMs?: number
 }
 
+export interface RunUsageView {
+  readonly tokensIn: number
+  readonly tokensOut: number
+  readonly totalTokens: number
+  readonly costUsd: number
+}
+
 export interface AgentNodeView {
   readonly id: string
   readonly parentId: string | null
@@ -54,6 +61,10 @@ export interface AgentNodeView {
   readonly isStalled?: boolean
   readonly stallSpawnCount?: number
   readonly ageLabel: string
+  readonly tokensIn?: number
+  readonly tokensOut?: number
+  readonly totalTokens?: number
+  readonly costUsd?: number
   readonly errorReason?: string
   readonly scopedChannelId?: string
   readonly scopedChannelName?: string
@@ -183,6 +194,7 @@ export interface ExposureState {
   readonly currentDepth: number
   readonly maxDepth: number
   readonly elapsedLabel: string
+  readonly usage?: RunUsageView
   readonly capsReached?: boolean
   readonly agents: readonly AgentNodeView[]
   readonly channelMessages: readonly ChannelMessageView[]
@@ -439,6 +451,109 @@ export function canExpandAgent(state: ExposureState, agent: AgentNodeView | unde
     return false
   }
   return agent.status === 'running' || agent.status === 'sleeping' || agent.status === 'queued'
+}
+
+export function formatCompactTokenCount(tokens: number): string {
+  if (!Number.isFinite(tokens) || tokens <= 0) {
+    return '0'
+  }
+  const rounded = Math.round(tokens)
+  if (rounded < 1_000) {
+    return String(rounded)
+  }
+  if (rounded < 10_000) {
+    const tenthsK = Math.round(rounded / 100) / 10
+    if (tenthsK >= 10) {
+      return '10k'
+    }
+    return `${String(tenthsK)}k`
+  }
+  if (rounded < 1_000_000) {
+    const wholeK = Math.round(rounded / 1_000)
+    if (wholeK >= 1_000) {
+      return '1M'
+    }
+    return `${String(wholeK)}k`
+  }
+  const millions = rounded / 1_000_000
+  const formatted =
+    millions >= 10
+      ? millions.toFixed(1).replace(/\.0$/, '')
+      : millions.toFixed(2).replace(/\.?0+$/, '')
+  return `${formatted}M`
+}
+
+export function formatUsdCost(costUsd: number): string {
+  if (!Number.isFinite(costUsd) || costUsd <= 0) {
+    return '$0.00'
+  }
+  if (costUsd < 0.001) {
+    return '$<0.001'
+  }
+  if (costUsd < 0.01) {
+    return `$${costUsd.toFixed(3)}`
+  }
+  return `$${costUsd.toFixed(2)}`
+}
+
+export function formatCompactUsageTelemetry(usage: RunUsageView | undefined): string | undefined {
+  if (usage === undefined) {
+    return undefined
+  }
+  const totalTokens = Number.isFinite(usage.totalTokens)
+    ? Math.max(0, Math.round(usage.totalTokens))
+    : 0
+  const costUsd = Number.isFinite(usage.costUsd) && usage.costUsd > 0 ? usage.costUsd : 0
+  if (totalTokens === 0 && costUsd === 0) {
+    return undefined
+  }
+  if (totalTokens > 0 && costUsd > 0) {
+    return `${formatCompactTokenCount(totalTokens)} tok · ${formatUsdCost(costUsd)}`
+  }
+  if (totalTokens > 0) {
+    return `${formatCompactTokenCount(totalTokens)} tok`
+  }
+  return formatUsdCost(costUsd)
+}
+
+export function formatResultUsageSummary(params: {
+  readonly usage?: RunUsageView
+  readonly totalAgents: number
+  readonly elapsedLabel: string
+}): string {
+  const parts: string[] = []
+  const usage = params.usage
+  const totalTokens =
+    usage !== undefined && Number.isFinite(usage.totalTokens)
+      ? Math.max(0, Math.round(usage.totalTokens))
+      : 0
+  const tokensIn =
+    usage !== undefined && Number.isFinite(usage.tokensIn)
+      ? Math.max(0, Math.round(usage.tokensIn))
+      : 0
+  const tokensOut =
+    usage !== undefined && Number.isFinite(usage.tokensOut)
+      ? Math.max(0, Math.round(usage.tokensOut))
+      : 0
+  const costUsd =
+    usage !== undefined && Number.isFinite(usage.costUsd) && usage.costUsd > 0 ? usage.costUsd : 0
+
+  if (totalTokens > 0) {
+    parts.push(
+      `${formatCompactTokenCount(totalTokens)} tok (${formatCompactTokenCount(tokensIn)} in / ${formatCompactTokenCount(tokensOut)} out)`,
+    )
+  } else {
+    parts.push('0 tok')
+  }
+
+  if (costUsd > 0) {
+    parts.push(formatUsdCost(costUsd))
+  }
+
+  const count = Math.max(0, Math.round(params.totalAgents))
+  parts.push(`${String(count)} ${count === 1 ? 'agent' : 'agents'}`)
+  parts.push(params.elapsedLabel)
+  return parts.join(' · ')
 }
 
 export function formatCompletionBanner(state: ExposureState): string {

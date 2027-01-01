@@ -11,7 +11,15 @@ import {
   type WorkspaceModeOption,
 } from '@/config'
 
-export const CLI_COMMANDS = ['run', 'resume', 'follow-up', 'status', 'inspect', 'ctl'] as const
+export const CLI_COMMANDS = [
+  'run',
+  'resume',
+  'follow-up',
+  'status',
+  'inspect',
+  'doctor',
+  'ctl',
+] as const
 export type CliCommandName = (typeof CLI_COMMANDS)[number]
 
 export interface ParsedHelpCommand {
@@ -66,6 +74,11 @@ export interface ParsedInspectCommand {
   readonly json: boolean
 }
 
+export interface ParsedDoctorCommand {
+  readonly kind: 'doctor'
+  readonly json: boolean
+}
+
 export interface ParsedCtlCommand {
   readonly kind: 'ctl'
   readonly args: readonly string[]
@@ -79,6 +92,7 @@ export type ParsedCliCommand =
   | ParsedFollowUpCommand
   | ParsedStatusCommand
   | ParsedInspectCommand
+  | ParsedDoctorCommand
   | ParsedCtlCommand
 
 export class CliParseError extends Error {
@@ -886,6 +900,47 @@ function parseInspect(args: readonly string[]): ParsedHelpCommand | ParsedInspec
   }
 }
 
+function parseDoctor(args: readonly string[]): ParsedHelpCommand | ParsedDoctorCommand {
+  let json = false
+
+  for (const token of args) {
+    if (token === '--') {
+      throw new CliParseError(
+        'Unexpected positional separator "--" for "sprawl doctor". Run "sprawl doctor --help" for usage.',
+        'doctor',
+      )
+    }
+    if (!isOptionLike(token)) {
+      throw new CliParseError(
+        `Unexpected positional argument "${token}" for "sprawl doctor". Run "sprawl doctor --help" for usage.`,
+        'doctor',
+      )
+    }
+
+    const { flag, inlineValue } = splitOptionToken(token)
+    switch (flag) {
+      case '-h':
+      case '--help':
+        rejectInlineValue(flag, inlineValue, 'doctor')
+        return { kind: 'help', command: 'doctor' }
+      case '--json':
+        rejectInlineValue(flag, inlineValue, 'doctor')
+        json = true
+        break
+      default:
+        throw new CliParseError(
+          `Unknown option "${flag}" for "sprawl doctor". Run "sprawl doctor --help" for usage.`,
+          'doctor',
+        )
+    }
+  }
+
+  return {
+    kind: 'doctor',
+    json,
+  }
+}
+
 export function isBareCliInvocation(argv: readonly string[]): boolean {
   return argv.length === 0
 }
@@ -962,6 +1017,9 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliCommand {
   if (firstArg === 'status') {
     return parseStatus(rest)
   }
+  if (firstArg === 'doctor') {
+    return parseDoctor(rest)
+  }
   if (firstArg === 'ctl') {
     return { kind: 'ctl', args: rest }
   }
@@ -1034,6 +1092,22 @@ export function formatCommandHelp(
     ].join('\n')
   }
 
+  if (command === 'doctor') {
+    return [
+      header,
+      '',
+      'Usage:',
+      `  ${cliName} doctor [--json]`,
+      '',
+      'Description:',
+      '  Verify runtime, installed Harnesses/Profiles, active Pool, Workspace readiness, and config files.',
+      '',
+      'Options:',
+      '  --json          Emit structured JSON diagnostic report',
+      '  -h, --help      Show help for this command',
+    ].join('\n')
+  }
+
   if (command === 'ctl') {
     return [
       header,
@@ -1055,6 +1129,7 @@ export function formatCommandHelp(
     `  ${cliName} follow-up <run-id> "<follow-up prompt>" [--headless] [--add-agents <N>]`,
     `  ${cliName} status [run-id] [--json]`,
     `  ${cliName} inspect <run-id> [--agent <id>] [--channel <name>] [--json]`,
+    `  ${cliName} doctor [--json]`,
     `  ${cliName} ctl <subcommand> [options]`,
     '',
     'Run Options:',
