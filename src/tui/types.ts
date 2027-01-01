@@ -1,5 +1,8 @@
 import type { ConfigScope, ThemeMode } from '@/config/index'
+import type { AgentSpecialization } from '@/store/types'
 import type { LiveGuardrailUpdate, LiveSettingsState } from './settings-overlay'
+
+export type { AgentSpecialization }
 
 export type RunMode = 'repo' | 'non-repo'
 
@@ -40,6 +43,8 @@ export interface AgentNodeView {
   readonly id: string
   readonly parentId: string | null
   readonly depth: number
+  readonly specialization?: AgentSpecialization
+  readonly turnBudget?: number
   readonly hypothesis: string
   readonly angle?: string
   readonly harness: string
@@ -426,6 +431,9 @@ export function canExpandAgent(state: ExposureState, agent: AgentNodeView | unde
     return false
   }
   if (state.totalNodes >= state.maxAgents) {
+    return false
+  }
+  if (agent.specialization === 'falsifier') {
     return false
   }
   return agent.status === 'running' || agent.status === 'sleeping' || agent.status === 'queued'

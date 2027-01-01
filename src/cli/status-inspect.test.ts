@@ -275,5 +275,75 @@ describe('status and inspect commands', () => {
         { cwd: projectDir, homeDir },
       ).exitCode,
     ).toBe(1)
+
+    // Inspecting a specialized falsifier child surfaces role & turnBudget in both text and JSON
+    const roleRunDir = createRunDirectory('run-roles-inspect', {
+      cwd: projectDir,
+      homeDir,
+      scope: 'project',
+    })
+    const roleStore = SprawlStore.openForRunDir(roleRunDir)
+    try {
+      const { run, channels } = roleStore.createRun({
+        id: 'run-roles-inspect',
+        prompt: 'Inspect falsifier role contract',
+        mode: 'non-repo',
+        rootPath: projectDir,
+        branchFactor: 2,
+        maxDepth: 2,
+        maxAgents: 6,
+        maxConcurrent: 2,
+      })
+      roleStore.createAgent({
+        id: 'a0',
+        runId: run.id,
+        depth: 0,
+        hypothesis: 'Lead',
+        angle: 'Lead',
+        profileName: 'agy',
+        harness: 'agy',
+        status: 'sleeping',
+        workspacePath: roleRunDir.sandboxPath('a0'),
+        scopedChannelId: channels.rootScoped.id,
+      })
+      roleStore.createAgent({
+        id: 'a1',
+        runId: run.id,
+        parentId: 'a0',
+        depth: 1,
+        specialization: 'falsifier',
+        turnBudget: 3,
+        hypothesis: 'Reproduce failure',
+        angle: 'Falsifier',
+        profileName: 'claude',
+        harness: 'claude',
+        status: 'completed',
+        workspacePath: roleRunDir.sandboxPath('a1'),
+        scopedChannelId: channels.rootScoped.id,
+      })
+    } finally {
+      roleStore.close()
+    }
+
+    const roleText = handleInspectCommand(
+      { kind: 'inspect', runId: 'run-roles-inspect', agentId: 'a1', json: false },
+      { cwd: projectDir, homeDir },
+    )
+    expect(roleText.exitCode).toBe(0)
+    expect(roleText.stdout).toContain('Role:       falsifier')
+    expect(roleText.stdout).toContain('Max Turns:  3')
+
+    const roleJson = handleInspectCommand(
+      { kind: 'inspect', runId: 'run-roles-inspect', agentId: 'a1', json: true },
+      { cwd: projectDir, homeDir },
+    )
+    expect(roleJson.exitCode).toBe(0)
+    expect(JSON.parse(roleJson.stdout)).toMatchObject({
+      agent: {
+        id: 'a1',
+        specialization: 'falsifier',
+        turnBudget: 3,
+      },
+    })
   })
 })

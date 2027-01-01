@@ -4896,4 +4896,334 @@ describe('SwarmOrchestrator stateful lifecycle tests', () => {
     expect(wakeDigests.join('\n')).toContain('All child branches under `a0` have finished')
     expect(harness.getActiveHandleIds()).toEqual([])
   })
+
+  it('runs grounded falsifiers in isolated workspaces, blocks falsifier spawn_children, and routes labeled [Falsification Verdict] findings via both #findings + complete_branch and propose_solution', async () => {
+    const root = makeTempDir('sprawl-orch-falsifier-e2e-')
+    const detection = await detectWorkspace(root)
+    const wm = createWorkspaceManager({ runId: 'orch-falsifier-e2e', detection })
+    await wm.init()
+    const dbPath = join(wm.directories.runDir, 'state.db')
+    const store = SprawlStore.open(dbPath)
+    openStores.push(store)
+
+    let falsifierSpawnError: unknown = null
+    let falsifierWorkspacePath = ''
+    let leadWorkspacePath = ''
+    let reproExistsInFalsifierBeforeFinalize = false
+    let reproExistsInLeadBeforeFinalize = false
+    const leadWakeMessages: string[] = []
+    let falsifierInitialPrompt = ''
+    let leadFinalized = false
+
+    const harness = createScriptedDrivers({
+      scripts: (agentId) => {
+        if (agentId === 'a0') {
+          return {
+            async onStart(ctx) {
+              leadWorkspacePath = ctx.options.workspacePath
+              writeFileSync(join(leadWorkspacePath, 'candidate.ts'), 'export const ok = false\n')
+              await ctx.mcp('spawn_children', {
+                children: [
+                  {
+                    hypothesis: 'Write failing repro test against candidate.ts',
+                    angle: 'Adversarial isolated repro harness',
+                    kind: 'falsifier',
+                    max_turns: 2,
+                  },
+                  {
+                    hypothesis: 'Verify boundary parser invariants via propose_solution fallback',
+                    angle: 'Secondary fuzzing boundary verification',
+                    kind: 'falsifier',
+                    max_turns: 3,
+                  },
+                ],
+              })
+              ctx.queue.push({ type: 'turn_complete' })
+            },
+            async onTurn(ctx, message) {
+              leadWakeMessages.push(message)
+              const combined = leadWakeMessages.join('\n')
+              if (
+                !leadFinalized &&
+                combined.includes('[Falsification Verdict: FALSIFIED]') &&
+                combined.includes('[Falsification Verdict: SURVIVED]')
+              ) {
+                leadFinalized = true
+                reproExistsInFalsifierBeforeFinalize = existsSync(
+                  join(falsifierWorkspacePath, 'repro.test.ts'),
+                )
+                reproExistsInLeadBeforeFinalize = existsSync(
+                  join(ctx.options.workspacePath, 'repro.test.ts'),
+                )
+                writeFileSync(
+                  join(ctx.options.workspacePath, 'candidate.ts'),
+                  'export const ok = true\n',
+                )
+                await ctx.mcp('complete_branch', {
+                  child_agent_id: 'a2',
+                  summary: 'Boundary check survived',
+                })
+                await ctx.mcp('propose_solution', {
+                  summary: 'Fixed candidate.ts after falsifier repro and verified.',
+                  artifacts: ['candidate.ts'],
+                })
+              }
+              ctx.queue.push({ type: 'turn_complete' })
+            },
+          }
+        }
+
+        if (agentId === 'a1') {
+          return {
+            async onStart(ctx) {
+              falsifierInitialPrompt = ctx.options.initialPrompt
+              falsifierWorkspacePath = ctx.options.workspacePath
+              // Write a repro script in falsifier's isolated workspace (must NOT dirty a0's workspace)
+              writeFileSync(
+                join(falsifierWorkspacePath, 'repro.test.ts'),
+                'throw new Error("boom")\n',
+              )
+
+              // Attempting recursive fan-out must be rejected with ROLE_PERMISSION_DENIED
+              const denied = await ctx.mcp('spawn_children', {
+                children: [
+                  {
+                    hypothesis: 'Recursive sub-falsifier attempt',
+                    angle: 'Nested repro',
+                  },
+                ],
+              })
+              falsifierSpawnError = denied
+
+              // Primary instructed delivery path: post_message(#findings) without bracketed tag + complete_branch
+              await ctx.mcp('post_message', {
+                channel: 'findings',
+                body: 'Verdict: FALSIFIED — repro.test.ts failed on candidate.ts:1 (ok === false).',
+              })
+              await ctx.mcp('complete_branch', {
+                summary: 'Delivered falsification repro to #findings.',
+              })
+              ctx.queue.push({ type: 'turn_complete' })
+            },
+          }
+        }
+
+        return {
+          async onStart(ctx) {
+            // Secondary delivery path: propose_solution with negated pass phrasing -> normalized to SURVIVED
+            await ctx.mcp('propose_solution', {
+              summary: 'Could not be falsified; all 42 boundary tests passed.',
+            })
+            ctx.queue.push({ type: 'turn_complete' })
+          },
+        }
+      },
+    })
+
+    const orch = trackOrchestrator(
+      createSwarmOrchestrator({
+        store,
+        workspaceManager: wm,
+        drivers: harness.drivers,
+        config: makeConfig({
+          branchFactor: 2,
+          maxDepth: 2,
+          maxAgents: 6,
+          maxConcurrent: 3,
+          headless: true,
+        }),
+        prompt: 'Verify candidate.ts with discretionary falsifier',
+        runId: 'orch-falsifier-e2e',
+        watchdog: { intervalMs: 50, defaultIdleMs: 30_000 },
+      }),
+    )
+
+    const result = await orch.start()
+    expect(result.outcome).toBe('accepted')
+    expect(result.winnerAgent?.id).toBe('a0')
+
+    // Falsifier received grounded prompt contract & isolated workspace without dirtying a0
+    expect(falsifierInitialPrompt).toContain('## Role Contract: Grounded Falsifier')
+    expect(falsifierInitialPrompt).toContain('No Ungrounded Prose Approval')
+    expect(falsifierWorkspacePath).not.toBe('')
+    expect(falsifierWorkspacePath).not.toBe(leadWorkspacePath)
+    expect(reproExistsInFalsifierBeforeFinalize).toBe(true)
+    expect(reproExistsInLeadBeforeFinalize).toBe(false)
+
+    // Falsifier spawn_children was cleanly rejected with ROLE_PERMISSION_DENIED
+    expect(falsifierSpawnError).toMatchObject({
+      error: {
+        code: 'ROLE_PERMISSION_DENIED',
+        details: {
+          agentId: 'a1',
+          specialization: 'falsifier',
+          tool: 'spawn_children',
+        },
+      },
+    })
+
+    // Both #findings + complete_branch (a1) and propose_solution (a2) delivered labeled verdicts + metadata
+    const findingsChannel = store.getChannelByName('orch-falsifier-e2e', '#findings')
+    const findingsMessages =
+      findingsChannel !== null
+        ? store.listChannelMessages('orch-falsifier-e2e', findingsChannel.id)
+        : []
+    const a1Finding = findingsMessages.find((msg) => msg.senderAgentId === 'a1')
+    const a2Finding = findingsMessages.find((msg) => msg.senderAgentId === 'a2')
+    expect(a1Finding?.body).toMatch(/^\[Falsification Verdict: FALSIFIED\]/)
+    expect(a1Finding?.metadata).toMatchObject({
+      specialization: 'falsifier',
+      falsificationVerdict: 'FALSIFIED',
+    })
+    expect(a2Finding?.body).toContain('[Falsification Verdict: SURVIVED]')
+    expect(a2Finding?.metadata).toMatchObject({
+      specialization: 'falsifier',
+      falsificationVerdict: 'SURVIVED',
+    })
+
+    const combinedLeadWakes = leadWakeMessages.join('\n')
+    expect(combinedLeadWakes).toContain('[Falsification Verdict: FALSIFIED]')
+    expect(combinedLeadWakes).toContain('[Falsification Verdict: SURVIVED]')
+
+    // Persisted cleanly across DB reopen (resume/inspect)
+    const reopened = SprawlStore.open(dbPath, { readOnly: true })
+    openStores.push(reopened)
+    expect(reopened.getAgent('a1')).toMatchObject({
+      specialization: 'falsifier',
+      turnBudget: 2,
+      status: 'completed',
+      role: 'worker',
+    })
+    expect(reopened.getAgent('a2')).toMatchObject({
+      specialization: 'falsifier',
+      turnBudget: 3,
+      role: 'worker',
+    })
+    expect(harness.getActiveHandleIds()).toEqual([])
+  })
+
+  it('enforces per-child max_turns exhaustion in the orchestrator loop before depth defaults and wakes a0 without auto-expanding falsifier', async () => {
+    const root = makeTempDir('sprawl-orch-max-turns-e2e-')
+    const detection = await detectWorkspace(root)
+    const wm = createWorkspaceManager({ runId: 'orch-max-turns-e2e', detection })
+    await wm.init()
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    let childTurnsExecuted = 0
+    let leadSteeredChild = false
+    let leadFinalized = false
+    const leadWakeMessages: string[] = []
+
+    const harness = createScriptedDrivers({
+      scripts: (agentId) => {
+        if (agentId === 'a0') {
+          return {
+            async onStart(ctx) {
+              await ctx.mcp('spawn_children', {
+                children: [
+                  {
+                    hypothesis: 'Stress test parser timeout handling within tight budget',
+                    angle: 'Bounded adversarial repro loop',
+                    kind: 'falsifier',
+                    max_turns: 2,
+                  },
+                ],
+              })
+              ctx.queue.push({ type: 'turn_complete' })
+            },
+            async onTurn(ctx, message) {
+              leadWakeMessages.push(message)
+              if (!leadSteeredChild && message.includes('Need target input schema')) {
+                leadSteeredChild = true
+                await ctx.mcp('post_message', {
+                  channel: 'children',
+                  body: 'Focus on empty JSON payload edge case.',
+                })
+                ctx.queue.push({ type: 'turn_complete' })
+                return
+              }
+              if (!leadFinalized && message.includes('turn_budget_exceeded')) {
+                leadFinalized = true
+                await ctx.mcp('prune_branch', {
+                  child_agent_id: 'a1',
+                  reason: 'Falsifier exhausted per-child max_turns=2 budget without resolution',
+                })
+                await ctx.mcp('propose_solution', {
+                  summary:
+                    'Pruned budget-exhausted falsifier a1 after 2 turns and verified parser directly.',
+                })
+              }
+              ctx.queue.push({ type: 'turn_complete' })
+            },
+          }
+        }
+
+        return {
+          async onStart(ctx) {
+            childTurnsExecuted += 1
+            // Turn 1 of 2: ask a0 a clarifying question on #root so a0 replies and wakes a1 for turn 2
+            await ctx.mcp('post_message', {
+              channel: 'scoped',
+              body: '@a0 Need target input schema before running final check.',
+            })
+            ctx.queue.push({ type: 'turn_complete' })
+          },
+          async onTurn(ctx) {
+            childTurnsExecuted += 1
+            // Turn 2 of 2: finish turn without calling complete_branch or propose_solution -> triggers turn_budget_exceeded
+            ctx.queue.push({ type: 'text', text: 'Still probing edge case...' })
+            ctx.queue.push({ type: 'turn_complete' })
+          },
+        }
+      },
+    })
+
+    const orch = trackOrchestrator(
+      createSwarmOrchestrator({
+        store,
+        workspaceManager: wm,
+        drivers: harness.drivers,
+        config: makeConfig({
+          branchFactor: 2,
+          maxDepth: 2,
+          maxAgents: 6,
+          maxConcurrent: 2,
+          headless: true,
+        }),
+        prompt: 'Verify parser timeout handling with bounded child max_turns',
+        runId: 'orch-max-turns-e2e',
+        watchdog: {
+          intervalMs: 50,
+          defaultTurnBudget: 6,
+          turnBudgetByDepth: { 1: 6 },
+          defaultIdleMs: 30_000,
+        },
+      }),
+    )
+
+    const result = await orch.start()
+    expect(result.outcome).toBe('accepted')
+    expect(result.winnerAgent?.id).toBe('a0')
+
+    // Child exhausted its explicit max_turns=2 budget well before the depth-1 default of 6
+    expect(childTurnsExecuted).toBe(2)
+    expect(store.getAgent('a1')?.turnCount).toBe(2)
+    expect(store.getAgentChildren('a1')).toEqual([])
+
+    const stallEvents = store
+      .listEvents('orch-max-turns-e2e', { kind: 'watchdog_stall_detected' })
+      .filter((ev) => ev.agentId === 'a1')
+    expect(stallEvents.length).toBeGreaterThanOrEqual(1)
+    expect(stallEvents[0]?.payload).toMatchObject({
+      reason: 'turn_budget_exceeded',
+      action: 'wake_parent',
+    })
+    expect(String(stallEvents[0]?.payload['detail'])).toContain('per-agent turn budget of 2')
+
+    const combinedLeadWakes = leadWakeMessages.join('\n')
+    expect(combinedLeadWakes).toContain('turn_budget_exceeded')
+    expect(combinedLeadWakes).toContain('a1')
+    expect(harness.getActiveHandleIds()).toEqual([])
+  })
 })

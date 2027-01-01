@@ -16,6 +16,9 @@ export type VerifyDirection = (typeof VERIFY_DIRECTIONS)[number]
 export const AGENT_ROLES = ['worker', 'critic'] as const
 export type AgentRole = (typeof AGENT_ROLES)[number]
 
+export const AGENT_SPECIALIZATIONS = ['explorer', 'falsifier', 'synthesizer'] as const
+export type AgentSpecialization = (typeof AGENT_SPECIALIZATIONS)[number]
+
 export const AGENT_STATUSES = [
   'queued',
   'running',
@@ -173,6 +176,8 @@ export interface AgentRecord {
   readonly parentId: string | null
   readonly depth: number
   readonly role: AgentRole
+  readonly specialization: AgentSpecialization | null
+  readonly turnBudget: number | null
   readonly hypothesis: string
   readonly angle: string
   readonly profileName: string
@@ -292,6 +297,8 @@ export interface CreateAgentInput {
   readonly parentId?: string | null
   readonly depth: number
   readonly role?: AgentRole
+  readonly specialization?: AgentSpecialization | null
+  readonly turnBudget?: number | null
   readonly hypothesis: string
   readonly angle: string
   readonly profileName: string
@@ -306,6 +313,7 @@ export interface CreateAgentInput {
 export interface ListAgentsFilter {
   readonly status?: AgentStatus | readonly AgentStatus[]
   readonly role?: AgentRole
+  readonly specialization?: AgentSpecialization
   readonly parentId?: string | null
   readonly depth?: number
 }

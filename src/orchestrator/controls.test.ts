@@ -1394,4 +1394,114 @@ describe('orchestrator/controls', () => {
     expect(store.listEvents(run.id, { kind: 'dead_end_overridden' })).toHaveLength(1)
     expect(cleanedUpWorkspaces).toEqual([])
   })
+
+  it('rejects expandBranch fail-fast for falsifier agents before stopping the agent or invoking synthesis', async () => {
+    const root = makeTempDir('sprawl-ctrl-falsifier-expand-')
+    const detection = await detectWorkspace(root)
+    const wm = createWorkspaceManager({ runId: 'ctrl-falsifier-expand', detection })
+    await wm.init()
+
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    const { run, channels } = store.createRun({
+      id: 'ctrl-falsifier-expand',
+      prompt: 'Falsifier expand fail-fast check',
+      mode: 'non-repo',
+      rootPath: root,
+      branchFactor: 2,
+      maxDepth: 3,
+      maxAgents: 8,
+      maxConcurrent: 2,
+    })
+
+    const wsA0 = await wm.createRootWorkspace('a0')
+    const a0 = store.createAgent({
+      id: 'a0',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Lead',
+      angle: 'Lead',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'sleeping',
+      workspacePath: wsA0.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    const wsA1 = await wm.createChildWorkspace('a0', 'a1')
+    const falsifier = store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      parentId: a0.id,
+      depth: 1,
+      specialization: 'falsifier',
+      turnBudget: 2,
+      hypothesis: 'Adversarial repro test',
+      angle: 'Falsification',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'running',
+      workspacePath: wsA1.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    const sem = new ConcurrencySemaphore(2)
+    await sem.acquire(falsifier.id)
+    const scheduledAgents = new Set<string>([falsifier.id])
+    const pendingWakeAgents = new Set<string>([falsifier.id])
+    let stopCalled = false
+    let synthesizerCalled = false
+    const emitted: OrchestratorEvent[] = []
+
+    const toolService = new SprawlToolService({
+      store,
+      harnessPool: [
+        { name: 'agy', harness: 'agy', model: null },
+        { name: 'pi', harness: 'pi', model: null },
+      ],
+    })
+
+    await expect(
+      expandBranch({
+        runId: run.id,
+        store,
+        workspaceManager: wm,
+        drivers: new Map<HarnessKind, CliDriver>(),
+        config: BASE_CONFIG,
+        semaphore: sem,
+        scheduledAgents,
+        pendingWakeAgents,
+        toolService,
+        agentId: falsifier.id,
+        source: 'manual',
+        signal: new AbortController().signal,
+        emit: (ev) => emitted.push(ev),
+        emitCapReached: () => {},
+        stopRunningAgent: async () => {
+          stopCalled = true
+        },
+        customSynthesizer: async () => {
+          synthesizerCalled = true
+          return [{ hypothesis: 'Sub', angle: 'Sub' }]
+        },
+      }),
+    ).rejects.toMatchObject({
+      code: 'ROLE_PERMISSION_DENIED',
+      details: {
+        agentId: falsifier.id,
+        specialization: 'falsifier',
+        tool: 'spawn_children',
+      },
+    })
+
+    expect(stopCalled).toBe(false)
+    expect(synthesizerCalled).toBe(false)
+    expect(store.getAgent(falsifier.id)?.status).toBe('running')
+    expect(sem.hasActive(falsifier.id)).toBe(true)
+    expect(scheduledAgents.has(falsifier.id)).toBe(true)
+    expect(pendingWakeAgents.has(falsifier.id)).toBe(true)
+    expect(emitted).toEqual([])
+    expect(store.getAgentChildren(falsifier.id)).toEqual([])
+  })
 })

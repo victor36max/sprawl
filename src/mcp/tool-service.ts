@@ -1,5 +1,3 @@
-import { randomUUID } from 'node:crypto'
-import { dirname, join, resolve } from 'node:path'
 import { executeCherryPickBranch, executeInspectBranch } from '@/mcp/branch-tools'
 import {
   assertSpawnDiversity,
@@ -9,10 +7,16 @@ import {
   type DiversityThresholds,
 } from '@/mcp/diversity'
 import {
+  defaultChildId,
+  defaultChildWorkspacePath,
+  formatPruneSummary,
+  formatSenderLabel,
+  normalizeStoreError,
+  parseOrThrow,
+} from '@/mcp/tool-helpers'
+import {
   completeBranchInputSchema,
-  formatZodIssues,
   McpToolError,
-  normalizeMcpToolError,
   postMessageInputSchema,
   proposeSolutionInputSchema,
   pruneBranchInputSchema,
@@ -40,16 +44,15 @@ import {
   type ToolExecutionContext,
 } from '@/mcp/types'
 import {
-  assertSafePathSegment,
   buildPostedDeadEndMetadata,
   buildPrunedDeadEndMetadata,
   buildRunAddressingContext,
   collectRunPriorDeadEnds,
   mergeAddressingMetadata,
   mergeDeadEndMetadata,
+  normalizeFalsifierFindingsMessage,
   resolveMessageAddressing,
   shouldChannelMessageWakeAgent,
-  type DeadEndMetadata,
   type DeadEndOverrideRecord,
   type PriorDeadEnd,
   type SprawlStore,
@@ -57,9 +60,6 @@ import {
 import {
   DEFAULT_CHANNEL_NAMES,
   isLeadCoordinatorAgent,
-  StoreError,
-  StoreNotFoundError,
-  StoreValidationError,
   TERMINAL_AGENT_STATUSES,
   type AgentRecord,
   type ChannelRecord,
@@ -74,107 +74,6 @@ export interface SprawlToolServiceOptions {
   readonly getUnhealthyProfiles?: () => ReadonlySet<string>
   readonly diversityThresholds?: Partial<DiversityThresholds>
   readonly childIdFactory?: (parent: AgentRecord, index: number) => string
-}
-
-function defaultChildId(parent: AgentRecord, index: number): string {
-  const shortSuffix = randomUUID().replace(/-/g, '').slice(0, 8)
-  const candidate = `${parent.id}-c${String(index + 1)}-${shortSuffix}`
-  if (candidate.length <= 120) {
-    return candidate
-  }
-  return `a-${shortSuffix}-${String(index + 1)}`
-}
-
-function defaultChildWorkspacePath(store: SprawlStore, run: RunRecord, childId: string): string {
-  if (run.workspaceMode === 'shared') {
-    return run.rootPath
-  }
-  if (store.runDir !== null) {
-    return run.workspaceMode === 'worktree'
-      ? store.runDir.worktreePath(childId)
-      : store.runDir.sandboxPath(childId)
-  }
-  const bucket = run.workspaceMode === 'worktree' ? 'worktrees' : 'sandboxes'
-  const safeChildId = assertSafePathSegment(childId, 'agentId')
-  if (store.dbPath !== ':memory:') {
-    return join(dirname(resolve(store.dbPath)), bucket, safeChildId)
-  }
-  return join(run.rootPath, '.sprawl', 'runs', run.id, bucket, safeChildId)
-}
-
-function parseOrThrow<T>(
-  schema: {
-    safeParse(input: unknown):
-      | { success: true; data: T }
-      | {
-          success: false
-          error: { issues: readonly { path: readonly PropertyKey[]; message: string }[] }
-        }
-  },
-  rawInput: unknown,
-): T {
-  const parsed = schema.safeParse(rawInput)
-  if (!parsed.success) {
-    throw new McpToolError('INVALID_INPUT', formatZodIssues(parsed.error.issues))
-  }
-  return parsed.data
-}
-
-function normalizeStoreError(error: unknown): McpToolError {
-  if (error instanceof McpToolError) {
-    return error
-  }
-  if (error instanceof StoreNotFoundError) {
-    return new McpToolError('NOT_FOUND', error.message, undefined, { cause: error })
-  }
-  if (error instanceof StoreValidationError) {
-    return new McpToolError('INVALID_INPUT', error.message, undefined, { cause: error })
-  }
-  if (error instanceof StoreError) {
-    return new McpToolError(
-      'INTERNAL_ERROR',
-      error.message,
-      { storeCode: error.code },
-      { cause: error },
-    )
-  }
-  return normalizeMcpToolError(error)
-}
-
-function formatSenderLabel(agent: AgentRecord): string {
-  return `${agent.id} (${agent.profileName})`
-}
-
-function formatPruneSummary(
-  parent: AgentRecord,
-  target: AgentRecord,
-  prunedAgents: readonly AgentRecord[],
-  reason: string,
-  deadEnd: DeadEndMetadata,
-  explicitFields: {
-    readonly rootCause?: string
-    readonly evidence?: string
-    readonly reopenIf?: string
-  },
-): string {
-  const prunedIds = prunedAgents.map((agent) => agent.id).join(', ')
-  const lines = [
-    `[Pruned Branch] ${target.id} (pruned by ${parent.id})`,
-    `Hypothesis: ${target.hypothesis}`,
-    `Angle: ${target.angle}`,
-    `Reason: ${reason}`,
-  ]
-  if (explicitFields.rootCause !== undefined && explicitFields.rootCause !== reason) {
-    lines.push(`Root Cause: ${deadEnd.rootCause}`)
-  }
-  if (deadEnd.evidence !== undefined) {
-    lines.push(`Evidence: ${deadEnd.evidence}`)
-  }
-  if (explicitFields.reopenIf !== undefined) {
-    lines.push(`Reopen If: ${deadEnd.reopenIf}`)
-  }
-  lines.push(`Pruned agents (${String(prunedAgents.length)}): ${prunedIds}`)
-  return lines.join('\n')
 }
 
 export class SprawlToolService {
@@ -221,6 +120,16 @@ export class SprawlToolService {
         'AGENT_NOT_ACTIVE',
         `Agent "${agent.id}" cannot call ${action} while in terminal status "${agent.status}"`,
         { agentId: agent.id, status: agent.status },
+      )
+    }
+  }
+
+  private assertCanSpawnChildren(agent: AgentRecord): void {
+    if (agent.specialization === 'falsifier') {
+      throw new McpToolError(
+        'ROLE_PERMISSION_DENIED',
+        `Agent "${agent.id}" has specialization "falsifier" and cannot call spawn_children. Run repro tests or verification checks directly in your isolated workspace and report your [Falsification Verdict: FALSIFIED | SURVIVED] finding back to a0.`,
+        { agentId: agent.id, specialization: agent.specialization, tool: 'spawn_children' },
       )
     }
   }
@@ -427,14 +336,25 @@ export class SprawlToolService {
           deadEnd !== undefined
             ? mergeDeadEndMetadata(addressedMetadata, deadEnd)
             : addressedMetadata
+        const normalizedFalsifierFinding =
+          resolved.agent.specialization === 'falsifier' && targetChannel.kind === 'findings'
+            ? normalizeFalsifierFindingsMessage({
+                body: input.body,
+                metadata: mergedMetadata,
+              })
+            : null
+        const messageBody =
+          normalizedFalsifierFinding !== null ? normalizedFalsifierFinding.body : input.body
+        const messageMetadata =
+          normalizedFalsifierFinding !== null ? normalizedFalsifierFinding.metadata : mergedMetadata
 
         const created = this.store.postChannelMessage({
           runId: resolved.run.id,
           channelId: targetChannel.id,
           senderAgentId: resolved.agent.id,
           senderLabel: formatSenderLabel(resolved.agent),
-          body: input.body,
-          metadata: mergedMetadata,
+          body: messageBody,
+          metadata: messageMetadata,
           markReadForSender: true,
         })
 
@@ -466,6 +386,14 @@ export class SprawlToolService {
               : {}),
             ...(addressing.wakeAll ? { wakeAll: true } : {}),
             ...(deadEnd !== undefined ? { deadEnd } : {}),
+            ...(normalizedFalsifierFinding !== null
+              ? {
+                  specialization: 'falsifier',
+                  ...(normalizedFalsifierFinding.verdict !== undefined
+                    ? { falsificationVerdict: normalizedFalsifierFinding.verdict }
+                    : {}),
+                }
+              : {}),
           },
         })
 
@@ -554,6 +482,7 @@ export class SprawlToolService {
       const input = parseOrThrow(spawnChildrenInputSchema, rawInput)
       const { run, agent: parentSnapshot } = this.resolveRunAndAgent(context)
       this.assertAgentNotTerminal(parentSnapshot, 'spawn_children')
+      this.assertCanSpawnChildren(parentSnapshot)
 
       if (parentSnapshot.status !== 'running' && parentSnapshot.status !== 'sleeping') {
         throw new McpToolError(
@@ -635,6 +564,7 @@ export class SprawlToolService {
             throw new McpToolError('NOT_FOUND', `Agent "${parentSnapshot.id}" not found`)
           }
           this.assertAgentNotTerminal(freshParent, 'spawn_children')
+          this.assertCanSpawnChildren(freshParent)
           if (freshParent.status !== 'running' && freshParent.status !== 'sleeping') {
             throw new McpToolError(
               'AGENT_NOT_ACTIVE',
@@ -681,6 +611,8 @@ export class SprawlToolService {
               parentId: freshParent.id,
               depth: freshParent.depth + 1,
               role: 'worker',
+              specialization: planned.spec.kind ?? 'explorer',
+              turnBudget: planned.spec.max_turns ?? null,
               hypothesis: planned.spec.hypothesis.trim(),
               angle: planned.spec.angle.trim(),
               profileName: planned.profile.name,

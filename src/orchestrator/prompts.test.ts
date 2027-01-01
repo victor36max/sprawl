@@ -50,6 +50,8 @@ const SAMPLE_AGENT: AgentRecord = {
   parentId: 'a0',
   depth: 1,
   role: 'worker',
+  specialization: null,
+  turnBudget: null,
   hypothesis: 'Direct root-cause diagnosis',
   angle: 'First-principles profiling',
   profileName: 'agy-high',
@@ -621,5 +623,135 @@ describe('orchestrator/prompts', () => {
     })
     expect(deliverablePrompt).toContain('inspect_branch')
     expect(deliverablePrompt).toContain('cherry_pick_branch')
+  })
+
+  it('guides a0 that falsifier is strictly discretionary and adds grounded falsifier & synthesizer role prompt fragments', () => {
+    const leadAgent: AgentRecord = {
+      ...SAMPLE_AGENT,
+      id: LEAD_COORDINATOR_AGENT_ID,
+      parentId: null,
+      depth: 0,
+      hypothesis: LEAD_COORDINATOR_HYPOTHESIS,
+      angle: LEAD_COORDINATOR_ANGLE,
+    }
+    const leadSys = buildWorkerSystemPrompt({
+      run: SAMPLE_RUN,
+      agent: leadAgent,
+      parent: null,
+      sharedDir: '/tmp/repo/.sprawl/runs/run-1/shared',
+    })
+    expect(leadSys).toContain('strictly discretionary')
+    expect(leadSys).toContain('never required or forced')
+    expect(leadSys).toContain('max_turns')
+    expect(leadSys).toContain('falsifier')
+    expect(leadSys).toContain('synthesizer')
+
+    const leadInit = buildWorkerInitialPrompt({
+      run: SAMPLE_RUN,
+      agent: leadAgent,
+      parent: null,
+      findings: [],
+      deadEnds: [],
+      resumed: false,
+    })
+    expect(leadInit).toContain('strictly discretionary')
+    expect(leadInit).toContain('never required on simple tasks')
+
+    const followUp = formatFollowUpTurnPrompt({
+      run: SAMPLE_RUN,
+      message: 'Quick question: what does flag X do?',
+      maxBranch: 3,
+      remainingBudget: 5,
+      isFreshSynthesisLead: false,
+    })
+    expect(followUp).toContain('never spawn one for simple Q&A or quick follow-ups')
+
+    const falsifierAgent: AgentRecord = {
+      ...SAMPLE_AGENT,
+      id: 'a2',
+      specialization: 'falsifier',
+      turnBudget: 3,
+    }
+    const falsifierSys = buildWorkerSystemPrompt({
+      run: SAMPLE_RUN,
+      agent: falsifierAgent,
+      parent: leadAgent,
+      sharedDir: '/tmp/repo/.sprawl/runs/run-1/shared',
+    })
+    expect(falsifierSys).toContain('role: `falsifier`')
+    expect(falsifierSys).toContain('Disabled for `falsifier` agents')
+    expect(falsifierSys).toContain('3 turn(s)')
+    expect(falsifierSys).toContain('[Falsification Verdict: FALSIFIED]')
+
+    const falsifierInit = buildWorkerInitialPrompt({
+      run: SAMPLE_RUN,
+      agent: falsifierAgent,
+      parent: leadAgent,
+      findings: [],
+      deadEnds: [],
+      resumed: false,
+    })
+    expect(falsifierInit).toContain('## Role Contract: Grounded Falsifier')
+    expect(falsifierInit).toContain('No Ungrounded Prose Approval')
+    expect(falsifierInit).toContain('failing repro test')
+    expect(falsifierInit).toContain('primary-source counterevidence')
+    expect(falsifierInit).toContain('[Falsification Verdict: FALSIFIED]')
+    expect(falsifierInit).toContain('[Falsification Verdict: SURVIVED]')
+    expect(falsifierInit).toContain('Turn Budget:** 3 turn(s)')
+    expect(falsifierInit).not.toContain('spawn children only if your slice splits cleanly')
+
+    const sharedFalsifierRun: RunRecord = { ...SAMPLE_RUN, workspaceMode: 'shared' }
+    const sharedFalsifierSys = buildWorkerSystemPrompt({
+      run: sharedFalsifierRun,
+      agent: { ...falsifierAgent, workspacePath: '/tmp/repo' },
+      parent: leadAgent,
+      sharedDir: '/tmp/repo/.sprawl/runs/run-1/shared',
+      agentSharedDir: '/tmp/repo/.sprawl/runs/run-1/shared/a2',
+    })
+    expect(sharedFalsifierSys).toContain('$SPRAWL_AGENT_SHARED_DIR')
+    expect(sharedFalsifierSys).not.toContain('isolated workspace')
+
+    const sharedFalsifierInit = buildWorkerInitialPrompt({
+      run: sharedFalsifierRun,
+      agent: { ...falsifierAgent, workspacePath: '/tmp/repo' },
+      parent: leadAgent,
+      findings: [],
+      deadEnds: [],
+      resumed: false,
+    })
+    expect(sharedFalsifierInit).toContain('$SPRAWL_AGENT_SHARED_DIR')
+    expect(sharedFalsifierInit).not.toContain('isolated worktree/sandbox')
+    expect(sharedFalsifierInit).not.toContain('isolated workspace')
+
+    const synthesizerAgent: AgentRecord = {
+      ...SAMPLE_AGENT,
+      id: 'a3',
+      specialization: 'synthesizer',
+      turnBudget: 4,
+    }
+    const synthInit = buildWorkerInitialPrompt({
+      run: SAMPLE_RUN,
+      agent: synthesizerAgent,
+      parent: leadAgent,
+      findings: [],
+      deadEnds: [],
+      resumed: false,
+    })
+    expect(synthInit).toContain('## Role Contract: Synthesizer')
+    expect(synthInit).toContain(
+      'integrating verified `#findings`, complementary diffs, and artifacts cleanly',
+    )
+    expect(synthInit).toContain('Turn Budget:** 4 turn(s)')
+
+    const falsifierDeliverable = formatChildDeliverableForLeadPrompt({
+      child: falsifierAgent,
+      proposalId: 'prop-f1',
+      summary: 'Repro test failed at src/auth.ts:88',
+      falsificationVerdict: 'FALSIFIED',
+      trackStatuses: [],
+      activeUnreportedIds: [],
+    })
+    expect(falsifierDeliverable).toContain('[Falsification Verdict: FALSIFIED]')
+    expect(falsifierDeliverable).toContain('Falsifier child branch `a2`')
   })
 })

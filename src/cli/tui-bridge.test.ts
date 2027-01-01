@@ -2798,4 +2798,133 @@ describe('TuiOrchestratorBridge', () => {
     expect(bridge.app.getState().completion?.composedFrom).toEqual(['a1', 'a2'])
     bridge.stop(false)
   })
+
+  it('projects specialization and turnBudget onto live AgentNodeViews and renders subtle [fals]/[syn] markers in the Lineage pane', () => {
+    const store = createStore()
+    const created = store.createRun({
+      id: 'run-bridge-roles',
+      prompt: 'Live role markers in Exposure Record',
+      mode: 'non-repo',
+      rootPath: '/tmp/bridge-roles',
+      branchFactor: 3,
+      maxDepth: 2,
+      maxAgents: 8,
+      maxConcurrent: 3,
+    })
+    const a0 = store.createAgent({
+      id: 'a0',
+      runId: created.run.id,
+      depth: 0,
+      hypothesis: 'Root lead',
+      angle: 'Lead',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'sleeping',
+      workspacePath: '/tmp/bridge-roles/a0',
+      scopedChannelId: created.channels.rootScoped.id,
+    })
+    store.createAgent({
+      id: 'a1',
+      runId: created.run.id,
+      parentId: 'a0',
+      depth: 1,
+      specialization: 'explorer',
+      hypothesis: 'Explore baseline',
+      angle: 'Explore',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'running',
+      workspacePath: '/tmp/bridge-roles/a1',
+      scopedChannelId: created.channels.rootScoped.id,
+    })
+    store.createAgent({
+      id: 'a2',
+      runId: created.run.id,
+      parentId: 'a0',
+      depth: 1,
+      specialization: 'falsifier',
+      turnBudget: 2,
+      hypothesis: 'Repro auth race',
+      angle: 'Falsifier',
+      profileName: 'claude',
+      harness: 'claude',
+      status: 'running',
+      workspacePath: '/tmp/bridge-roles/a2',
+      scopedChannelId: created.channels.rootScoped.id,
+    })
+    store.createAgent({
+      id: 'a3',
+      runId: created.run.id,
+      parentId: 'a0',
+      depth: 1,
+      specialization: 'synthesizer',
+      turnBudget: 4,
+      hypothesis: 'Synthesize fix',
+      angle: 'Synthesizer',
+      profileName: 'codex',
+      harness: 'codex',
+      status: 'queued',
+      workspacePath: '/tmp/bridge-roles/a3',
+      scopedChannelId: created.channels.rootScoped.id,
+    })
+
+    const orchestrator: TuiBridgeOptions['orchestrator'] = {
+      onEvent: () => () => {},
+      getRunId: () => created.run.id,
+      getSnapshot: () => ({
+        run: store.getRun(created.run.id)!,
+        agents: store.listAgents(created.run.id),
+        activeSlots: 2,
+        maxConcurrent: 3,
+        queuedCount: 1,
+        totalAgents: 4,
+        maxAgents: 8,
+        maxDepthReached: 1,
+        maxDepth: 2,
+        totalTokensIn: 0,
+        totalTokensOut: 0,
+        totalCostUsd: 0,
+        elapsedMs: 2_000,
+        mcpBaseUrl: null,
+      }),
+      steer: vi.fn(async () => {
+        throw new Error('unused')
+      }),
+      pruneBranch: vi.fn(async () => []),
+      expandAgent: vi.fn(async () => ({
+        parent: a0,
+        scopedChannel: created.channels.rootScoped,
+        children: [],
+        remainingAgentBudget: 4,
+      })),
+      pause: vi.fn(async () => {}),
+      cancel: vi.fn(async () => {}),
+    }
+
+    const terminal = new VirtualTerminal({ columns: 120, rows: 28 })
+    const bridge = new TuiOrchestratorBridge({
+      store,
+      orchestrator,
+      initialRunId: created.run.id,
+      terminal,
+      themeOptions: { color: 'none' },
+      writeOutput: () => {},
+      tickIntervalMs: 0,
+    })
+    bridge.start()
+
+    const state = bridge.app.getState()
+    const byId = new Map(state.agents.map((a) => [a.id, a]))
+    expect(byId.get('a1')?.specialization).toBe('explorer')
+    expect(byId.get('a2')?.specialization).toBe('falsifier')
+    expect(byId.get('a2')?.turnBudget).toBe(2)
+    expect(byId.get('a3')?.specialization).toBe('synthesizer')
+    expect(byId.get('a3')?.turnBudget).toBe(4)
+
+    const frame = bridge.app.renderFrame(120, 28).map(stripTerminalSequences).join('\n')
+    expect(frame).toContain('a2 [fals]')
+    expect(frame).toContain('a3 [syn]')
+    expect(frame).not.toContain('[exp]')
+    bridge.stop(false)
+  })
 })

@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { ProposalEvaluator } from '@/orchestrator/evaluator'
+import { extractFalsificationVerdict, ProposalEvaluator } from '@/orchestrator/evaluator'
 import { MessageRouter } from '@/orchestrator/router'
 import type { OrchestratorEvent } from '@/orchestrator/types'
 import { SwarmWatchdog } from '@/orchestrator/watchdog'
@@ -529,5 +529,204 @@ describe('ProposalEvaluator', () => {
     expect(winners).toEqual([childAfterLeadDead.id])
     expect(store.getProposal(childAfterLeadDead.id)?.humanDecision).toBe('accepted')
     expect(store.getRun(run.id)?.winnerProposalId).toBe(childAfterLeadDead.id)
+  })
+
+  it('extracts normalized falsification verdicts and routes falsifier deliverables to a0 as clearly labeled [Falsification Verdict: FALSIFIED | SURVIVED] findings', async () => {
+    expect(extractFalsificationVerdict('[Falsification Verdict: FALSIFIED] Repro failed')).toBe(
+      'FALSIFIED',
+    )
+    expect(extractFalsificationVerdict('[Falsification Verdict: SURVIVED] All checks passed')).toBe(
+      'SURVIVED',
+    )
+    expect(extractFalsificationVerdict('**Verdict:** FALSIFIED\nSee repro.test.ts:14')).toBe(
+      'FALSIFIED',
+    )
+    expect(extractFalsificationVerdict('Verdict: survived after 500 fuzz runs')).toBe('SURVIVED')
+    expect(extractFalsificationVerdict('FALSIFIED: null pointer at src/foo.ts:42')).toBe(
+      'FALSIFIED',
+    )
+    expect(
+      extractFalsificationVerdict('Found a counterexample via failing repro on empty payload.'),
+    ).toBe('FALSIFIED')
+    expect(
+      extractFalsificationVerdict('Ran bun test and boundary script; all 12 edge cases passed.'),
+    ).toBe('SURVIVED')
+    expect(extractFalsificationVerdict('Could not be falsified; all 42 tests passed.')).toBe(
+      'SURVIVED',
+    )
+    expect(
+      extractFalsificationVerdict('Ran 50 checks; no counterexample / no failing test found.'),
+    ).toBe('SURVIVED')
+    expect(
+      extractFalsificationVerdict('Skipped suite due to missing fixture; no failures observed.'),
+    ).toBeUndefined()
+    expect(extractFalsificationVerdict('Timed out before running checks.')).toBeUndefined()
+    expect(
+      extractFalsificationVerdict('Looks fine to me; prose review found nothing obvious.'),
+    ).toBeUndefined()
+
+    const root = makeTempDir('sprawl-eval-falsifier-')
+    const detection = await detectWorkspace(root)
+    const wm = createWorkspaceManager({ runId: 'eval-falsifier', detection })
+    await wm.init()
+
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    const { run, channels } = store.createRun({
+      id: 'eval-falsifier',
+      prompt: 'Verify authentication middleware fix',
+      mode: 'non-repo',
+      rootPath: root,
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 8,
+      maxConcurrent: 2,
+    })
+
+    const wsA0 = await wm.createRootWorkspace('a0')
+    const a0 = store.createAgent({
+      id: 'a0',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Lead',
+      angle: 'Lead',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'sleeping',
+      workspacePath: wsA0.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+    const wsA1 = await wm.createChildWorkspace('a0', 'a1')
+    const falsifierFail = store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      parentId: a0.id,
+      depth: 1,
+      specialization: 'falsifier',
+      turnBudget: 2,
+      hypothesis: 'Attempt to bypass token expiration check',
+      angle: 'Adversarial repro test',
+      profileName: 'claude',
+      harness: 'claude',
+      status: 'running',
+      workspacePath: wsA1.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+    const wsA2 = await wm.createChildWorkspace('a0', 'a2')
+    const falsifierPass = store.createAgent({
+      id: 'a2',
+      runId: run.id,
+      parentId: a0.id,
+      depth: 1,
+      specialization: 'falsifier',
+      turnBudget: 2,
+      hypothesis: 'Probe timing-safe signature verification',
+      angle: 'Boundary & constant-time check',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'running',
+      workspacePath: wsA2.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    const router = new MessageRouter({ store, runId: run.id, onWakeAgent: () => {} })
+    const wd = new SwarmWatchdog({ store, runId: run.id, startedAtMs: 0 })
+    const winners: string[] = []
+    const wakes: string[] = []
+
+    const evaluator = trackEvaluator(
+      new ProposalEvaluator({
+        runId: run.id,
+        store,
+        router,
+        watchdog: wd,
+        callbacks: {
+          emit: () => {},
+          isRunActive: () => true,
+          onScheduleWake: (agentId) => wakes.push(agentId),
+          onRequestQuiescenceCheck: () => {},
+          onImmediateWinner: async (params) => {
+            winners.push(params.proposalId)
+          },
+        },
+      }),
+    )
+
+    const pFalsified = store.createProposal({
+      id: 'prop-fals-1',
+      runId: run.id,
+      agentId: falsifierFail.id,
+      summary: 'Verdict: FALSIFIED — repro.test.ts failed when exp=0 on src/auth.ts:88.',
+      artifacts: ['repro.test.ts'],
+    })
+    evaluator.triggerEvaluation(pFalsified)
+    await evaluator.waitForAll()
+
+    expect(winners).toEqual([])
+    expect(wakes).toContain('a0')
+
+    const findings1 = store.listChannelMessages(run.id, channels.findings.id)
+    expect(findings1).toHaveLength(1)
+    expect(findings1[0]?.body).toContain('[Falsification Verdict: FALSIFIED]')
+    expect(findings1[0]?.metadata).toMatchObject({
+      kind: 'child_proposal_deliverable',
+      specialization: 'falsifier',
+      falsificationVerdict: 'FALSIFIED',
+    })
+    const wake1 = router.drainWakeDigest('a0')
+    expect(wake1.action).toBe('send_turn')
+    if (wake1.action === 'send_turn') {
+      expect(wake1.message).toContain('[Falsification Verdict: FALSIFIED]')
+      expect(wake1.message).toContain('Falsifier child branch `a1`')
+    }
+
+    const pSurvived = store.createProposal({
+      id: 'prop-fals-2',
+      runId: run.id,
+      agentId: falsifierPass.id,
+      summary: '[Falsification Verdict: SURVIVED] Executed 200 boundary probes; 0 failures.',
+    })
+    evaluator.triggerEvaluation(pSurvived)
+    await evaluator.waitForAll()
+
+    const findings2 = store.listChannelMessages(run.id, channels.findings.id)
+    expect(findings2).toHaveLength(2)
+    expect(findings2[1]?.body).toContain('[Falsification Verdict: SURVIVED]')
+    expect(findings2[1]?.metadata).toMatchObject({
+      specialization: 'falsifier',
+      falsificationVerdict: 'SURVIVED',
+    })
+    const routedEvents = store.listEvents(run.id, { kind: 'child_proposal_routed_to_lead' })
+    expect(routedEvents.map((e) => e.payload['falsificationVerdict'])).toEqual([
+      'FALSIFIED',
+      'SURVIVED',
+    ])
+    router.drainWakeDigest('a0')
+
+    // Inconclusive/ungrounded falsifier proposals must NOT fabricate SURVIVED
+    const pInconclusive = store.createProposal({
+      id: 'prop-fals-3',
+      runId: run.id,
+      agentId: falsifierPass.id,
+      summary: 'Timed out before running checks.',
+    })
+    evaluator.triggerEvaluation(pInconclusive)
+    await evaluator.waitForAll()
+
+    const findings3 = store.listChannelMessages(run.id, channels.findings.id)
+    expect(findings3).toHaveLength(3)
+    expect(findings3[2]?.body).toContain('Unverified / Inconclusive')
+    expect(findings3[2]?.body).not.toContain('[Falsification Verdict: SURVIVED]')
+    expect(findings3[2]?.metadata).toMatchObject({
+      specialization: 'falsifier',
+    })
+    expect(findings3[2]?.metadata?.['falsificationVerdict']).toBeUndefined()
+    const wake3 = router.drainWakeDigest('a0')
+    expect(wake3.action).toBe('send_turn')
+    if (wake3.action === 'send_turn') {
+      expect(wake3.message).toContain('without a grounded `[Falsification Verdict:')
+      expect(wake3.message).not.toContain('[Falsification Verdict: SURVIVED]')
+    }
   })
 })

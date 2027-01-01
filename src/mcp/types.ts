@@ -1,12 +1,14 @@
 import { z } from 'zod'
 import type { DeadEndOverrideRecord } from '@/store/dead-ends'
-import type {
-  AgentRecord,
-  ChannelKind,
-  ChannelRecord,
-  MessageRecord,
-  ProposalRecord,
-  RunRecord,
+import {
+  AGENT_SPECIALIZATIONS,
+  type AgentRecord,
+  type AgentSpecialization,
+  type ChannelKind,
+  type ChannelRecord,
+  type MessageRecord,
+  type ProposalRecord,
+  type RunRecord,
 } from '@/store/types'
 import type {
   ApplyPatchToAgentWorkspaceOptions,
@@ -101,9 +103,15 @@ export const readMessagesInputSchema = z.object({
 
 export type ReadMessagesToolInput = z.infer<typeof readMessagesInputSchema>
 
+export const CHILD_SPECIALIZATION_SCHEMA = z.enum(AGENT_SPECIALIZATIONS)
+
+export type ChildSpecialization = AgentSpecialization
+
 export const spawnChildSpecSchema = z.object({
   hypothesis: z.string(),
   angle: z.string(),
+  kind: CHILD_SPECIALIZATION_SCHEMA.optional(),
+  max_turns: z.number().int().positive().optional(),
   profile: z.string().trim().min(1).optional(),
   override_dead_end_id: z.union([z.number().int().positive(), z.string().trim().min(1)]).optional(),
   override_reason: z.string().optional(),
@@ -170,6 +178,7 @@ export type McpToolErrorCode =
   | 'DIVERSITY_VIOLATION'
   | 'INVALID_PROFILE'
   | 'OWNERSHIP_VIOLATION'
+  | 'ROLE_PERMISSION_DENIED'
   | 'INTERNAL_ERROR'
 
 export class McpToolError extends Error {

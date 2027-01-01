@@ -11,12 +11,37 @@ import {
 import { getExposureCadenceGlyph } from './exposure-cadence'
 import { type ExposureTheme, padLinesToMinRows } from './theme'
 import {
+  type AgentNodeView,
   buildTreeRows,
   type ExposureState,
   type FlattenedTreeRow,
   isTerminalAgentStatus,
   isTerminalRunStatus,
 } from './types'
+
+/**
+ * Formats a compact neutral role marker (`[exp]`, `[fals]`, `[syn]`) for child Lineage rows.
+ * By default omits `[exp]` on explorer rows and omits markers on root depth-0 rows to keep
+ * standard rows uncluttered.
+ */
+export function formatAgentRoleMarker(
+  agent: Pick<AgentNodeView, 'depth' | 'specialization'>,
+  options: { readonly includeExplorer?: boolean } = {},
+): string {
+  if (agent.depth <= 0 || agent.specialization === undefined) {
+    return ''
+  }
+  switch (agent.specialization) {
+    case 'falsifier':
+      return '[fals]'
+    case 'synthesizer':
+      return '[syn]'
+    case 'explorer':
+      return options.includeExplorer === true ? '[exp]' : ''
+    default:
+      return ''
+  }
+}
 
 export interface LineageTreeCallbacks {
   readonly onSelectAgent: (agentId: string) => void
@@ -217,21 +242,58 @@ export class LineageTreeRowsComponent implements Component {
 
     const badge = compact ? '' : ` [${agent.harness}]`
     const badgeWidth = visibleWidth(badge)
-    const rawIdAndHyp = `${agent.id} ${agent.hypothesis}`
-    const fittedText =
-      badge.length > 0 && availableForLabel > badgeWidth + 4
-        ? `${truncateToWidth(rawIdAndHyp, availableForLabel - badgeWidth, '…', false)}${badge}`
-        : truncateToWidth(`${rawIdAndHyp}${badge}`, availableForLabel, '…', false)
+    const roleMarker = formatAgentRoleMarker(agent)
 
-    const styledLabel = isStruck
-      ? theme.style(fittedText, 'Z7', undefined, { strikethrough: true })
-      : isDimmed
-        ? theme.style(fittedText, 'Z7')
-        : isSelected
-          ? theme.style(fittedText, 'Z10', undefined, { bold: true })
-          : agent.isLeading
-            ? theme.style(fittedText, 'Z10')
-            : theme.style(fittedText, 'Z9')
+    const styleLabelText = (text: string): string =>
+      isStruck
+        ? theme.style(text, 'Z7', undefined, { strikethrough: true })
+        : isDimmed
+          ? theme.style(text, 'Z7')
+          : isSelected
+            ? theme.style(text, 'Z10', undefined, { bold: true })
+            : agent.isLeading
+              ? theme.style(text, 'Z10')
+              : theme.style(text, 'Z9')
+
+    let styledLabel: string
+    if (roleMarker.length > 0) {
+      const idPrefix = `${agent.id} `
+      const idPrefixWidth = visibleWidth(idPrefix)
+      const roleWidth = visibleWidth(roleMarker)
+      if (availableForLabel >= idPrefixWidth + roleWidth) {
+        const useBadge =
+          badge.length > 0 && availableForLabel > idPrefixWidth + roleWidth + badgeWidth + 2
+        const reservedSuffixWidth = useBadge ? badgeWidth : 0
+        const remainingForHyp = availableForLabel - idPrefixWidth - roleWidth - reservedSuffixWidth
+        const hypSegment =
+          remainingForHyp >= 2
+            ? truncateToWidth(` ${agent.hypothesis}`, remainingForHyp, '…', false)
+            : ''
+        const styledRoleMarker = isStruck
+          ? theme.style(roleMarker, 'Z7', undefined, { strikethrough: true })
+          : isDimmed
+            ? theme.style(roleMarker, 'Z7')
+            : theme.style(roleMarker, 'Z8')
+        const styledBadge = useBadge ? styleLabelText(badge) : ''
+        styledLabel = `${styleLabelText(idPrefix)}${styledRoleMarker}${styleLabelText(hypSegment)}${styledBadge}`
+      } else {
+        styledLabel = styleLabelText(
+          truncateToWidth(
+            `${agent.id} ${roleMarker} ${agent.hypothesis}${badge}`,
+            availableForLabel,
+            '…',
+            false,
+          ),
+        )
+      }
+    } else {
+      const rawIdAndHyp = `${agent.id} ${agent.hypothesis}`
+      const fittedText =
+        badge.length > 0 && availableForLabel > badgeWidth + 4
+          ? `${truncateToWidth(rawIdAndHyp, availableForLabel - badgeWidth, '…', false)}${badge}`
+          : truncateToWidth(`${rawIdAndHyp}${badge}`, availableForLabel, '…', false)
+      styledLabel = styleLabelText(fittedText)
+    }
 
     return theme.alignLeftRight(`${fixedLeft}${styledLabel}`, paddedRight, width, rowBg)
   }

@@ -12,6 +12,7 @@ import {
   formatElapsedLabel,
   formatRelativeAge,
   hydratePersistedDeliverableSummary,
+  projectAgentNodeView,
   projectStoreChannels,
 } from '@/cli/tui-projection'
 import {
@@ -922,27 +923,18 @@ export class TuiOrchestratorBridge {
         agent.status === 'running' ? this.activityTracker.getView(agent.id) : undefined
       const unreadMentions = unreadMentionsByAgent.get(agent.id)
 
-      return {
-        id: agent.id,
-        parentId: agent.parentId,
-        depth: agent.depth,
-        hypothesis: agent.hypothesis,
-        angle: agent.angle,
-        harness: agent.harness,
-        profileName: agent.profileName,
-        status: agent.status,
-        isLeading: leadingAgentId === agent.id,
-        ...(stallInfo !== undefined ? { isStalled: true } : {}),
-        ...(stallInfo !== undefined && stallInfo.spawnCount > 0
-          ? { stallSpawnCount: stallInfo.spawnCount }
+      return projectAgentNodeView({
+        agent,
+        leadingAgentId,
+        nowMs: now,
+        ...(stallInfo !== undefined
+          ? { isStalled: true, stallSpawnCount: stallInfo.spawnCount }
           : {}),
-        ageLabel: formatRelativeAge(agent.lastActivityAt, now),
         ...(errorReason !== undefined ? { errorReason } : {}),
-        ...(agent.scopedChannelId !== null ? { scopedChannelId: agent.scopedChannelId } : {}),
         ...(scopedChannelName !== undefined ? { scopedChannelName } : {}),
         ...(liveActivity !== undefined ? { liveActivity } : {}),
-        ...(unreadMentions !== undefined && unreadMentions > 0 ? { unreadMentions } : {}),
-      }
+        ...(unreadMentions !== undefined ? { unreadMentions } : {}),
+      })
     })
 
     const { channelMessages, findings, deadEnds } = projectStoreChannels({

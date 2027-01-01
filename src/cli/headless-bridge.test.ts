@@ -44,6 +44,8 @@ function makeAgent(overrides: Partial<AgentRecord> = {}): AgentRecord {
     parentId: null,
     depth: 0,
     role: 'worker',
+    specialization: null,
+    turnBudget: null,
     hypothesis: 'Root lead coordinator',
     angle: 'coordination & verification',
     profileName: 'agy-high',

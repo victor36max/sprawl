@@ -1504,4 +1504,244 @@ describe('SprawlToolService stateful lifecycle', () => {
       store.close()
     }
   })
+
+  it('persists child kind (defaulting to explorer) and max_turns, isolates falsifier workspaces, and rejects falsifier spawn_children with ROLE_PERMISSION_DENIED', async () => {
+    const store = SprawlStore.open(':memory:')
+    try {
+      const { run, channels } = store.createRun({
+        id: 'run-role-contracts',
+        prompt: 'Verify on-demand role contracts',
+        mode: 'repo',
+        workspaceMode: 'worktree',
+        rootPath: '/tmp/repo',
+        baseCommit: 'abc123',
+        branchFactor: 3,
+        maxDepth: 3,
+        maxAgents: 12,
+        maxConcurrent: 4,
+      })
+
+      const a0 = store.createAgent({
+        id: 'a0',
+        runId: run.id,
+        depth: 0,
+        hypothesis: 'Root lead coordinator',
+        angle: 'Coordination',
+        profileName: 'agy-high',
+        harness: 'agy',
+        status: 'running',
+        workspacePath: '/tmp/repo/.sprawl/runs/run-role-contracts/worktrees/a0',
+        scopedChannelId: channels.rootScoped.id,
+      })
+
+      const createdWorkspaceRequests: Array<{ childId: string; kind: string | undefined }> = []
+      const service = new SprawlToolService({
+        store,
+        harnessPool: [
+          { name: 'agy-high', harness: 'agy', model: 'gemini-pro' },
+          { name: 'claude-sonnet', harness: 'claude', model: 'claude-sonnet' },
+          { name: 'pi-default', harness: 'pi', model: null },
+        ],
+        callbacks: {
+          createChildWorkspace: (req) => {
+            createdWorkspaceRequests.push({ childId: req.childId, kind: req.spec.kind })
+            return `/tmp/repo/.sprawl/runs/run-role-contracts/worktrees/${req.childId}`
+          },
+        },
+      })
+
+      // Invalid kind and non-positive / fractional max_turns rejected cleanly
+      const invalidKindInput: Parameters<SprawlToolService['spawnChildren']>[1] = JSON.parse(
+        JSON.stringify({
+          children: [
+            {
+              hypothesis: 'Invalid role check',
+              angle: 'Schema validation',
+              kind: 'critic',
+            },
+          ],
+        }),
+      )
+      await expect(
+        service.spawnChildren({ runId: run.id, agentId: a0.id }, invalidKindInput),
+      ).rejects.toMatchObject({ code: 'INVALID_INPUT' })
+
+      await expect(
+        service.spawnChildren(
+          { runId: run.id, agentId: a0.id },
+          {
+            children: [
+              {
+                hypothesis: 'Zero max turns check',
+                angle: 'Schema validation',
+                max_turns: 0,
+              },
+            ],
+          },
+        ),
+      ).rejects.toMatchObject({ code: 'INVALID_INPUT' })
+
+      // Spawn explorer (default omitted kind), falsifier (with max_turns=2), and synthesizer (with max_turns=4)
+      const spawned = await service.spawnChildren(
+        { runId: run.id, agentId: a0.id },
+        {
+          children: [
+            {
+              hypothesis: 'Benchmark query planner cache layout',
+              angle: 'Micro-benchmarking and flamegraph profiling',
+            },
+            {
+              hypothesis: 'Construct failing reproducer for concurrent lock-free ring eviction',
+              angle: 'Adversarial stress harness and race reproduction',
+              kind: 'falsifier',
+              max_turns: 2,
+            },
+            {
+              hypothesis: 'Merge verified planner patch with regression test suite',
+              angle: 'Cross-branch diff integration and consistency audit',
+              kind: 'synthesizer',
+              max_turns: 4,
+            },
+          ],
+        },
+      )
+
+      expect(spawned.children).toHaveLength(3)
+      const [explorer, falsifier, synthesizer] = spawned.children
+      expect(explorer?.specialization).toBe('explorer')
+      expect(explorer?.turnBudget).toBeNull()
+      expect(falsifier?.specialization).toBe('falsifier')
+      expect(falsifier?.turnBudget).toBe(2)
+      expect(synthesizer?.specialization).toBe('synthesizer')
+      expect(synthesizer?.turnBudget).toBe(4)
+
+      // Falsifier receives its own isolated worktree distinct from a0's workspace
+      expect(falsifier?.workspacePath).not.toBe(a0.workspacePath)
+      expect(createdWorkspaceRequests).toHaveLength(3)
+      expect(createdWorkspaceRequests[1]?.kind).toBe('falsifier')
+
+      // Falsifier cannot call spawn_children (rejected before allocating workspaces or writing DB rows)
+      store.transitionAgentStatus(falsifier!.id, 'running')
+      const countBeforeFalsifierSpawn = store.countAgents(run.id)
+      await expect(
+        service.spawnChildren(
+          { runId: run.id, agentId: falsifier!.id },
+          {
+            children: [
+              {
+                hypothesis: 'Sub-falsifier fanout attempt',
+                angle: 'Recursive verification split',
+              },
+            ],
+          },
+        ),
+      ).rejects.toMatchObject({
+        code: 'ROLE_PERMISSION_DENIED',
+        details: {
+          agentId: falsifier!.id,
+          specialization: 'falsifier',
+          tool: 'spawn_children',
+        },
+      })
+      expect(store.countAgents(run.id)).toBe(countBeforeFalsifierSpawn)
+      expect(createdWorkspaceRequests).toHaveLength(3)
+
+      // Explorer and synthesizer remain allowed to call spawn_children
+      store.transitionAgentStatus(synthesizer!.id, 'running')
+      const subSpawn = await service.spawnChildren(
+        { runId: run.id, agentId: synthesizer!.id },
+        {
+          children: [
+            {
+              hypothesis: 'Verify integrated patch under strict TypeScript build',
+              angle: 'Automated typecheck and artifact audit',
+            },
+          ],
+        },
+      )
+      expect(subSpawn.children).toHaveLength(1)
+      expect(subSpawn.children[0]?.specialization).toBe('explorer')
+
+      // Falsifier #findings posts are normalized with [Falsification Verdict: ...] and tagged in metadata + events
+      const falsifiedFinding = await service.postMessage(
+        { runId: run.id, agentId: falsifier!.id },
+        {
+          channel: 'findings',
+          body: 'Verdict: FALSIFIED — race reproducer failed at ring.ts:42.',
+        },
+      )
+      expect(falsifiedFinding.message.body).toBe(
+        '[Falsification Verdict: FALSIFIED] Verdict: FALSIFIED — race reproducer failed at ring.ts:42.',
+      )
+      expect(falsifiedFinding.message.metadata).toMatchObject({
+        specialization: 'falsifier',
+        falsificationVerdict: 'FALSIFIED',
+      })
+
+      const survivedFinding = await service.postMessage(
+        { runId: run.id, agentId: falsifier!.id },
+        {
+          channel: 'findings',
+          body: 'Could not be falsified; all 42 stress tests passed.',
+        },
+      )
+      expect(survivedFinding.message.body).toBe(
+        '[Falsification Verdict: SURVIVED] Could not be falsified; all 42 stress tests passed.',
+      )
+      expect(survivedFinding.message.metadata).toMatchObject({
+        specialization: 'falsifier',
+        falsificationVerdict: 'SURVIVED',
+      })
+
+      // Inconclusive / ungrounded falsifier reports must NOT fabricate SURVIVED
+      const inconclusiveFinding = await service.postMessage(
+        { runId: run.id, agentId: falsifier!.id },
+        {
+          channel: 'findings',
+          body: 'Timed out before running stress checks.',
+        },
+      )
+      expect(inconclusiveFinding.message.body).toBe('Timed out before running stress checks.')
+      expect(inconclusiveFinding.message.metadata).toMatchObject({
+        specialization: 'falsifier',
+      })
+      expect(inconclusiveFinding.message.metadata?.['falsificationVerdict']).toBeUndefined()
+
+      // Non-#findings falsifier messages and non-falsifier #findings messages remain unmodified
+      const scopedNote = await service.postMessage(
+        { runId: run.id, agentId: falsifier!.id },
+        {
+          channel: 'scoped',
+          body: 'Running stress harness now.',
+        },
+      )
+      expect(scopedNote.message.body).toBe('Running stress harness now.')
+      expect(scopedNote.message.metadata?.['falsificationVerdict']).toBeUndefined()
+
+      store.transitionAgentStatus(explorer!.id, 'running')
+      const explorerFinding = await service.postMessage(
+        { runId: run.id, agentId: explorer!.id },
+        {
+          channel: 'findings',
+          body: 'Benchmark p99 dropped 18%.',
+        },
+      )
+      expect(explorerFinding.message.body).toBe('Benchmark p99 dropped 18%.')
+      expect(explorerFinding.message.metadata?.['falsificationVerdict']).toBeUndefined()
+
+      const postedEvents = store.listEvents(run.id, { kind: 'message_posted' })
+      expect(
+        postedEvents.find((ev) => ev.payload['messageId'] === falsifiedFinding.message.id)?.payload,
+      ).toMatchObject({
+        specialization: 'falsifier',
+        falsificationVerdict: 'FALSIFIED',
+      })
+      expect(
+        postedEvents.find((ev) => ev.payload['messageId'] === inconclusiveFinding.message.id)
+          ?.payload['falsificationVerdict'],
+      ).toBeUndefined()
+    } finally {
+      store.close()
+    }
+  })
 })

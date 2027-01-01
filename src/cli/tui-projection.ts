@@ -20,6 +20,7 @@ import {
 } from '@/store/index'
 import {
   isTerminalRunStatus,
+  type AgentLiveActivityView,
   type AgentNodeView,
   type ChannelMessageView,
   type CompletionSummaryView,
@@ -969,6 +970,56 @@ export function computeWaitingUnreadMentions(
   return store.countUnreadMentionsForAgents(runId, waitingIds)
 }
 
+export interface ProjectAgentNodeViewParams {
+  readonly agent: AgentRecord
+  readonly leadingAgentId: string | null
+  readonly nowMs: number
+  readonly scopedChannelName?: string
+  readonly unreadMentions?: number
+  readonly isStalled?: boolean
+  readonly stallSpawnCount?: number
+  readonly errorReason?: string
+  readonly liveActivity?: AgentLiveActivityView
+}
+
+export function projectAgentNodeView(params: ProjectAgentNodeViewParams): AgentNodeView {
+  const {
+    agent,
+    leadingAgentId,
+    nowMs,
+    scopedChannelName,
+    unreadMentions,
+    isStalled,
+    stallSpawnCount,
+    errorReason,
+    liveActivity,
+  } = params
+
+  return {
+    id: agent.id,
+    parentId: agent.parentId,
+    depth: agent.depth,
+    ...(agent.specialization !== null ? { specialization: agent.specialization } : {}),
+    ...(agent.turnBudget !== null ? { turnBudget: agent.turnBudget } : {}),
+    hypothesis: agent.hypothesis,
+    angle: agent.angle,
+    harness: agent.harness,
+    profileName: agent.profileName,
+    status: agent.status,
+    isLeading: leadingAgentId === agent.id,
+    ...(isStalled === true ? { isStalled: true } : {}),
+    ...(isStalled === true && stallSpawnCount !== undefined && stallSpawnCount > 0
+      ? { stallSpawnCount }
+      : {}),
+    ageLabel: formatRelativeAge(agent.lastActivityAt, nowMs),
+    ...(errorReason !== undefined ? { errorReason } : {}),
+    ...(agent.scopedChannelId !== null ? { scopedChannelId: agent.scopedChannelId } : {}),
+    ...(scopedChannelName !== undefined ? { scopedChannelName } : {}),
+    ...(liveActivity !== undefined ? { liveActivity } : {}),
+    ...(unreadMentions !== undefined && unreadMentions > 0 ? { unreadMentions } : {}),
+  }
+}
+
 export function buildReadOnlyInspectState(
   store: SprawlStore,
   runDir: RunDirectory,
@@ -995,21 +1046,13 @@ export function buildReadOnlyInspectState(
     const scopedChannelName =
       agent.scopedChannelId !== null ? channelNameById.get(agent.scopedChannelId) : undefined
     const unreadMentions = unreadMentionsByAgent.get(agent.id)
-    return {
-      id: agent.id,
-      parentId: agent.parentId,
-      depth: agent.depth,
-      hypothesis: agent.hypothesis,
-      angle: agent.angle,
-      harness: agent.harness,
-      profileName: agent.profileName,
-      status: agent.status,
-      isLeading: leadingAgentId === agent.id,
-      ageLabel: formatRelativeAge(agent.lastActivityAt, nowMs),
-      ...(agent.scopedChannelId !== null ? { scopedChannelId: agent.scopedChannelId } : {}),
+    return projectAgentNodeView({
+      agent,
+      leadingAgentId,
+      nowMs,
       ...(scopedChannelName !== undefined ? { scopedChannelName } : {}),
-      ...(unreadMentions !== undefined && unreadMentions > 0 ? { unreadMentions } : {}),
-    }
+      ...(unreadMentions !== undefined ? { unreadMentions } : {}),
+    })
   })
 
   const { channelMessages, findings, deadEnds } = projectStoreChannels({

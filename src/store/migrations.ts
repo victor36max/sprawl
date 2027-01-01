@@ -140,6 +140,16 @@ UPDATE runs
   WHERE workspace_mode IS NULL;
 `
 
+const ADD_AGENT_SPECIALIZATION_AND_TURN_BUDGET_SQL = `
+ALTER TABLE agents
+  ADD COLUMN specialization TEXT
+  CHECK (specialization IN ('explorer', 'falsifier', 'synthesizer'));
+
+ALTER TABLE agents
+  ADD COLUMN turn_budget INTEGER
+  CHECK (turn_budget IS NULL OR turn_budget >= 1);
+`
+
 export const MIGRATIONS: readonly Migration[] = [
   {
     version: 1,
@@ -153,6 +163,13 @@ export const MIGRATIONS: readonly Migration[] = [
     name: 'add_run_workspace_mode',
     up(db) {
       db.exec(ADD_RUN_WORKSPACE_MODE_SQL)
+    },
+  },
+  {
+    version: 3,
+    name: 'add_agent_specialization_and_turn_budget',
+    up(db) {
+      db.exec(ADD_AGENT_SPECIALIZATION_AND_TURN_BUDGET_SQL)
     },
   },
 ]

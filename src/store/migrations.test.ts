@@ -17,15 +17,16 @@ describe('SQLite schema migrations', () => {
       expect(getCurrentSchemaVersion(db)).toBe(0)
 
       const first = runMigrations(db)
-      expect(first.currentVersion).toBe(2)
-      expect(first.applied).toHaveLength(2)
+      expect(first.currentVersion).toBe(3)
+      expect(first.applied).toHaveLength(3)
       expect(first.applied[0]?.name).toBe('initial_schema')
       expect(first.applied[1]?.name).toBe('add_run_workspace_mode')
+      expect(first.applied[2]?.name).toBe('add_agent_specialization_and_turn_budget')
       expect(first.applied[0]?.appliedAt).toMatch(ISO_UTC_MS_REGEX)
 
       const second = runMigrations(db)
       expect(second.applied).toEqual([])
-      expect(second.currentVersion).toBe(2)
+      expect(second.currentVersion).toBe(3)
 
       const tableRows = db
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name ASC")
@@ -99,8 +100,11 @@ describe('SQLite schema migrations', () => {
       )
 
       const migrated = runMigrations(db)
-      expect(migrated.currentVersion).toBe(2)
-      expect(migrated.applied.map((m) => m.name)).toEqual(['add_run_workspace_mode'])
+      expect(migrated.currentVersion).toBe(3)
+      expect(migrated.applied.map((m) => m.name)).toEqual([
+        'add_run_workspace_mode',
+        'add_agent_specialization_and_turn_budget',
+      ])
 
       const rows = db
         .prepare('SELECT id, mode, workspace_mode FROM runs ORDER BY id ASC')
@@ -119,20 +123,122 @@ describe('SQLite schema migrations', () => {
     }
   })
 
+  it('migrates v2 historical agents forward cleanly without touching legacy role and maps v2 read-only rows to null specialization/turnBudget', () => {
+    const db = new DatabaseSync(':memory:')
+    try {
+      const v2Only = MIGRATIONS.slice(0, 2)
+      const first = runMigrations(db, { migrations: v2Only })
+      expect(first.currentVersion).toBe(2)
+
+      db.prepare(
+        `INSERT INTO runs (
+          id, prompt, mode, workspace_mode, root_path, base_commit, status,
+          branch_factor, max_depth, max_agents, max_concurrent,
+          config_json, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        'legacy-v2-run',
+        'Historical run before specialization',
+        'repo',
+        'worktree',
+        '/tmp/repo',
+        'abc123',
+        'running',
+        3,
+        2,
+        10,
+        4,
+        '{}',
+        '2026-12-30T10:00:00.000Z',
+        '2026-12-30T10:00:00.000Z',
+      )
+
+      const insertAgent = db.prepare(
+        `INSERT INTO agents (
+          id, run_id, parent_id, depth, role, hypothesis, angle,
+          profile_name, harness, model, status, cli_session_id,
+          workspace_path, scoped_channel_id, turn_count, tokens_in,
+          tokens_out, cost_usd, last_activity_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, ?, ?, ?)`,
+      )
+      insertAgent.run(
+        'a0',
+        'legacy-v2-run',
+        null,
+        0,
+        'worker',
+        'Root lead',
+        'Lead',
+        'agy',
+        'agy',
+        null,
+        'sleeping',
+        null,
+        '/tmp/repo/wt/a0',
+        null,
+        '2026-12-30T10:00:00.000Z',
+        '2026-12-30T10:00:00.000Z',
+        '2026-12-30T10:00:00.000Z',
+      )
+      insertAgent.run(
+        'critic-legacy',
+        'legacy-v2-run',
+        null,
+        0,
+        'critic',
+        'Legacy critic',
+        'Audit',
+        'claude',
+        'claude',
+        null,
+        'completed',
+        null,
+        '/tmp/repo/wt/a0',
+        null,
+        '2026-12-30T10:00:00.000Z',
+        '2026-12-30T10:00:00.000Z',
+        '2026-12-30T10:00:00.000Z',
+      )
+
+      // Migrate v2 -> v3
+      const migrated = runMigrations(db)
+      expect(migrated.currentVersion).toBe(3)
+      expect(migrated.applied.map((m) => m.name)).toEqual([
+        'add_agent_specialization_and_turn_budget',
+      ])
+
+      const rows = db
+        .prepare('SELECT id, role, specialization, turn_budget FROM agents ORDER BY id ASC')
+        .all()
+      expect(rows).toEqual([
+        { id: 'a0', role: 'worker', specialization: null, turn_budget: null },
+        { id: 'critic-legacy', role: 'critic', specialization: null, turn_budget: null },
+      ])
+
+      // CHECK constraints enforce valid specialization and positive turn_budget
+      expect(() =>
+        db.prepare("UPDATE agents SET specialization = 'invalid' WHERE id = 'a0'").run(),
+      ).toThrow()
+      expect(() => db.prepare("UPDATE agents SET turn_budget = 0 WHERE id = 'a0'").run()).toThrow()
+    } finally {
+      db.close()
+    }
+  })
+
   it('applies incremental migrations and rolls back cleanly on failure', () => {
     const db = new DatabaseSync(':memory:')
     try {
       runMigrations(db)
 
-      const v3Success: Migration = {
-        version: 3,
+      const v4Success: Migration = {
+        version: 4,
         name: 'add_test_marker',
         up(conn) {
           conn.exec('CREATE TABLE migration_marker (id INTEGER PRIMARY KEY)')
         },
       }
-      const v4Broken: Migration = {
-        version: 4,
+      const v5Broken: Migration = {
+        version: 5,
         name: 'broken_step',
         up(conn) {
           conn.exec('CREATE TABLE partial_table (id INTEGER PRIMARY KEY)')
@@ -140,11 +246,11 @@ describe('SQLite schema migrations', () => {
         },
       }
 
-      expect(() => runMigrations(db, { migrations: [...MIGRATIONS, v3Success, v4Broken] })).toThrow(
+      expect(() => runMigrations(db, { migrations: [...MIGRATIONS, v4Success, v5Broken] })).toThrow(
         MigrationError,
       )
 
-      expect(getCurrentSchemaVersion(db)).toBe(3)
+      expect(getCurrentSchemaVersion(db)).toBe(4)
 
       const tables = db
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
@@ -182,7 +288,7 @@ describe('SQLite schema migrations', () => {
       ).toThrow(MigrationError)
 
       runMigrations(db, {
-        migrations: [...MIGRATIONS, { version: 3, name: 'extra', up() {} }],
+        migrations: [...MIGRATIONS, { version: 4, name: 'extra', up() {} }],
       })
 
       expect(() => runMigrations(db)).toThrow(MigrationError)
@@ -192,7 +298,8 @@ describe('SQLite schema migrations', () => {
           migrations: [
             { version: 1, name: 'renamed_initial', up() {} },
             { version: 2, name: 'add_run_workspace_mode', up() {} },
-            { version: 3, name: 'extra', up() {} },
+            { version: 3, name: 'add_agent_specialization_and_turn_budget', up() {} },
+            { version: 4, name: 'extra', up() {} },
           ],
         }),
       ).toThrow(MigrationError)

@@ -11,6 +11,8 @@ import type { OrchestratorEvent } from '@/orchestrator/types'
 import type { SwarmWatchdog } from '@/orchestrator/watchdog'
 import {
   DEFAULT_CHANNEL_NAMES,
+  extractFalsificationVerdict,
+  formatFalsificationVerdictTag,
   isLeadCoordinatorAgent,
   LEAD_COORDINATOR_AGENT_ID,
   TERMINAL_AGENT_STATUSES,
@@ -18,12 +20,15 @@ import {
   type AgentRecord,
   type ChannelRecord,
   type Clock,
+  type FalsificationVerdict,
   type MessageRecord,
   type ProposalRecord,
   type RunRecord,
   type SprawlStore,
 } from '@/store/index'
 import type { RepoPromotionStrategy } from '@/workspace/types'
+
+export { extractFalsificationVerdict, type FalsificationVerdict }
 
 export interface ProposalEvaluatorCallbacks {
   readonly emit: (event: OrchestratorEvent) => void
@@ -330,6 +335,10 @@ export class ProposalEvaluator {
     lead: AgentRecord,
   ): void {
     const findingsChannel = this.store.getChannelByName(run.id, DEFAULT_CHANNEL_NAMES.findings)
+    const falsificationVerdict =
+      proposer.specialization === 'falsifier'
+        ? extractFalsificationVerdict(proposal.summary)
+        : undefined
     let postedMessage: MessageRecord | null = null
 
     if (findingsChannel !== null) {
@@ -340,8 +349,14 @@ export class ProposalEvaluator {
           msg.metadata?.['proposalId'] === proposal.id,
       )
       if (!alreadyPosted) {
+        const deliverableHeader =
+          falsificationVerdict !== undefined
+            ? `${formatFalsificationVerdictTag(falsificationVerdict)} · ${proposer.id} · ${proposal.id}`
+            : proposer.specialization === 'falsifier'
+              ? `[Falsifier Deliverable (Unverified / Inconclusive) · ${proposer.id} · ${proposal.id}]`
+              : `[Branch Deliverable · ${proposer.id} · ${proposal.id}]`
         const deliverableParts = [
-          `[Branch Deliverable · ${proposer.id} · ${proposal.id}]`,
+          deliverableHeader,
           `**Hypothesis:** ${proposer.hypothesis}`,
           '',
           proposal.summary.trim(),
@@ -363,6 +378,10 @@ export class ProposalEvaluator {
               proposalId: proposal.id,
               agentId: proposer.id,
               routedToLead: lead.id,
+              ...(proposer.specialization !== null
+                ? { specialization: proposer.specialization }
+                : {}),
+              ...(falsificationVerdict !== undefined ? { falsificationVerdict } : {}),
             },
             markReadForSender: true,
           })
@@ -375,6 +394,10 @@ export class ProposalEvaluator {
               agentId: proposer.id,
               leadAgentId: lead.id,
               findingsMessageId: postedMessage.id,
+              ...(proposer.specialization !== null
+                ? { specialization: proposer.specialization }
+                : {}),
+              ...(falsificationVerdict !== undefined ? { falsificationVerdict } : {}),
             },
           })
         })
@@ -406,6 +429,8 @@ export class ProposalEvaluator {
           proposalId: proposal.id,
           agentId: proposer.id,
           leadAgentId: lead.id,
+          ...(proposer.specialization !== null ? { specialization: proposer.specialization } : {}),
+          ...(falsificationVerdict !== undefined ? { falsificationVerdict } : {}),
         },
       })
     }
@@ -417,6 +442,7 @@ export class ProposalEvaluator {
       proposalId: proposal.id,
       summary: proposal.summary,
       ...(proposal.artifacts.length > 0 ? { artifacts: proposal.artifacts } : {}),
+      ...(falsificationVerdict !== undefined ? { falsificationVerdict } : {}),
       trackStatuses,
       activeUnreportedIds: activeUnreportedChildren.map((child) => child.id),
     })
