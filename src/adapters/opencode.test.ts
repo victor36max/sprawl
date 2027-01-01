@@ -681,4 +681,60 @@ setInterval(() => {}, 1000)
     // Caller-owned ephemeralDir is preserved.
     expect(existsSync(ephemeralDir)).toBe(true)
   }, 15_000)
+
+  it('supports clean interrupt() preserving sessionID and resuming via --session on next sendTurn()', async () => {
+    const dir = await makeTempDir('sprawl-opencode-interrupt-')
+    const invocationsPath = path.join(dir, 'invocations.jsonl')
+    const fakeCli = await createFakeScript(
+      dir,
+      'fake-opencode-interrupt.mjs',
+      `#!${process.execPath}
+import fs from 'node:fs'
+const args = process.argv.slice(2)
+fs.appendFileSync(${JSON.stringify(invocationsPath)}, JSON.stringify(args) + '\\n')
+const chunks = []
+process.stdin.on('data', (c) => chunks.push(c))
+process.stdin.on('end', () => {
+  const prompt = Buffer.concat(chunks).toString('utf8').trim()
+  if (prompt === 'hang-opencode') {
+    process.stdout.write(JSON.stringify({ type: 'step_start', sessionID: 'ses_int_1' }) + '\\n')
+    setInterval(() => {}, 1000)
+    return
+  }
+  process.stdout.write(JSON.stringify({ type: 'text', sessionID: 'ses_int_1', part: { text: 'resumed:' + prompt } }) + '\\n')
+  process.exit(0)
+})
+`,
+    )
+
+    const handle = trackHandle(
+      await createOpenCodeDriver({ command: fakeCli }).start(
+        createBaseOptions(dir, { initialPrompt: 'hang-opencode', stopGraceMs: 250 }),
+        { name: 'opencode-int', harness: 'opencode' },
+      ),
+    )
+
+    const iterator = handle.events()[Symbol.asyncIterator]()
+    const started = await collectUntil(iterator, (event) => event.type === 'session')
+    expect(started[0]?.sessionId).toBe('ses_int_1')
+
+    await handle.interrupt?.()
+    expect(handle.sessionId).toBe('ses_int_1')
+
+    await handle.sendTurn('pivot opencode')
+    const resumed = await collectUntil(iterator, (event) => event.type === 'turn_complete')
+    expect(resumed.some((e) => e.type === 'error')).toBe(false)
+    expect(resumed.some((e) => e.type === 'exit')).toBe(false)
+    expect(resumed.find((e) => e.type === 'turn_complete')?.text).toBe('resumed:pivot opencode')
+
+    await handle.stop()
+
+    const lines: unknown[] = (await readFile(invocationsPath, 'utf8'))
+      .trim()
+      .split('\n')
+      .map((line): unknown => JSON.parse(line))
+    expect(lines).toHaveLength(2)
+    expect(lines[0]).not.toContain('--session')
+    expect(lines[1]).toEqual(expect.arrayContaining(['--session', 'ses_int_1']))
+  })
 })

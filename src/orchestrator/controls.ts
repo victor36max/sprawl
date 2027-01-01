@@ -909,6 +909,8 @@ export async function evaluateSwarmQuiescence(params: {
   readonly markBranchExhausted: (agentId: string) => void
   readonly requestQuiescenceCheck: () => void
   readonly finalizeOnExhaustion: (reason: string) => Promise<void>
+  readonly continuousMode?: boolean
+  readonly onLeadAwaitingHuman?: () => void
 }): Promise<void> {
   const {
     runId,
@@ -922,12 +924,18 @@ export async function evaluateSwarmQuiescence(params: {
     markBranchExhausted,
     requestQuiescenceCheck,
     finalizeOnExhaustion,
+    continuousMode = false,
+    onLeadAwaitingHuman,
   } = params
 
   const workers = store.listAgents(runId, { role: 'worker' })
   const nonTerminal = workers.filter((agent) => !TERMINAL_AGENT_STATUSES.has(agent.status))
   if (nonTerminal.length === 0) {
     await finalizeOnExhaustion('All branches finished')
+    return
+  }
+
+  if (nonTerminal.some((agent) => agent.status === 'running')) {
     return
   }
 
@@ -941,6 +949,9 @@ export async function evaluateSwarmQuiescence(params: {
 
   let wokeAny = false
   for (const agent of nonTerminal) {
+    if (isLeadCoordinatorAgent(agent) && watchdog.isAwaitingHuman(agent.id)) {
+      continue
+    }
     if (agent.status === 'sleeping' && router.hasPendingWork(agent.id)) {
       scheduleWake(agent.id, 'quiescent_unread', 10)
       wokeAny = true
@@ -991,12 +1002,17 @@ export async function evaluateSwarmQuiescence(params: {
   }
 
   let triggeredStall = false
+  let leadWaitingForHuman = false
   for (const agent of nonTerminal) {
     if (agent.status !== 'sleeping') {
       continue
     }
     const children = store.getAgentChildren(agent.id)
     if (children.some((child) => !TERMINAL_AGENT_STATUSES.has(child.status))) {
+      continue
+    }
+    if (isLeadCoordinatorAgent(agent) && (continuousMode || watchdog.isAwaitingHuman(agent.id))) {
+      leadWaitingForHuman = true
       continue
     }
     const decision = watchdog.evaluateCleanExit(agent.id)
@@ -1011,6 +1027,11 @@ export async function evaluateSwarmQuiescence(params: {
 
   if (triggeredStall) {
     requestQuiescenceCheck()
+    return
+  }
+
+  if (leadWaitingForHuman) {
+    onLeadAwaitingHuman?.()
     return
   }
 

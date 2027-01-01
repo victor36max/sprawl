@@ -632,4 +632,97 @@ setInterval(() => {}, 1000)
     await new Promise((resolve) => setTimeout(resolve, 60))
     expect(() => process.kill(gcPid, 0)).toThrow()
   })
+
+  it('supports clean interrupt() preserving sessionId and resuming via --conversation on next sendTurn()', async () => {
+    const dir = await makeTempDir('sprawl-agy-interrupt-')
+    const ws = path.join(dir, 'ws')
+    const invocationsPath = path.join(dir, 'invocations.jsonl')
+    await mkdir(ws, { recursive: true })
+
+    const fakeAgy = await createFakeScript(
+      dir,
+      'fake-agy-interrupt.mjs',
+      `#!${process.execPath}
+import fs from 'node:fs'
+const args = process.argv.slice(2)
+fs.appendFileSync(${JSON.stringify(invocationsPath)}, JSON.stringify(args) + '\\n')
+const convIdx = args.indexOf('--conversation')
+const convId = convIdx !== -1 ? args[convIdx + 1] : 'agy-conv-interrupt-1'
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n')
+send({ event: 'init', conversation_id: convId })
+
+let buf = ''
+process.stdin.setEncoding('utf8')
+process.stdin.on('data', (chunk) => {
+  buf += chunk
+  let idx
+  while ((idx = buf.indexOf('\\n')) !== -1) {
+    const line = buf.slice(0, idx).replace(/\\r$/, '')
+    buf = buf.slice(idx + 1)
+    if (!line) continue
+    const msg = JSON.parse(line)
+    if (msg.message.content === 'hang-turn') {
+      send({
+        event: 'step_update',
+        step_update: {
+          conversation_id: convId,
+          step_index: 0,
+          state: 'ACTIVE',
+          step_type: 'agent_response',
+          text_delta: 'started-hang',
+        },
+      })
+      // Stay mid-turn until interrupted via SIGTERM.
+    } else {
+      send({
+        event: 'result',
+        result: {
+          conversation_id: convId,
+          status: 'SUCCESS',
+          response: 'resumed:' + msg.message.content,
+        },
+      })
+    }
+  }
+})
+process.stdin.on('end', () => process.exit(0))
+`,
+    )
+
+    const driver = createAgyDriver({ command: fakeAgy })
+    const handle = trackHandle(
+      await driver.start(createBaseOptions(ws, { initialPrompt: 'hang-turn', stopGraceMs: 250 }), {
+        name: 'agy-interrupt',
+        harness: 'agy',
+      }),
+    )
+
+    const iterator = handle.events()[Symbol.asyncIterator]()
+    const initial = await collectUntil(
+      iterator,
+      (event) => event.type === 'text' && event.text === 'started-hang',
+    )
+    expect(
+      initial.some((e) => e.type === 'session' && e.sessionId === 'agy-conv-interrupt-1'),
+    ).toBe(true)
+
+    await handle.interrupt?.()
+    expect(handle.sessionId).toBe('agy-conv-interrupt-1')
+
+    await handle.sendTurn('redirected prompt')
+    const resumed = await collectUntil(iterator, (event) => event.type === 'turn_complete')
+    expect(resumed.some((e) => e.type === 'error')).toBe(false)
+    expect(resumed.some((e) => e.type === 'exit')).toBe(false)
+    expect(resumed.find((e) => e.type === 'turn_complete')?.text).toBe('resumed:redirected prompt')
+
+    await handle.stop()
+
+    const lines: unknown[] = (await readFile(invocationsPath, 'utf8'))
+      .trim()
+      .split('\n')
+      .map((line): unknown => JSON.parse(line))
+    expect(lines).toHaveLength(2)
+    expect(lines[0]).not.toContain('--conversation')
+    expect(lines[1]).toEqual(expect.arrayContaining(['--conversation', 'agy-conv-interrupt-1']))
+  })
 })

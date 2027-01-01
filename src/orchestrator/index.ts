@@ -1,5 +1,6 @@
 export * from '@/orchestrator/agent-runner'
 export * from '@/orchestrator/controls'
+export * from '@/orchestrator/conversation'
 export * from '@/orchestrator/evaluator'
 export * from '@/orchestrator/finalizer'
 export * from '@/orchestrator/follow-up'

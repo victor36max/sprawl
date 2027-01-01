@@ -11,17 +11,20 @@ import {
   cancelRemainingNonTerminalAgents,
   completeWinningAgent,
   evaluateSwarmQuiescence,
-  expandBranch,
   markAgentBranchExhausted,
   notifyParentOfAgentFailure,
-  notifyParentOfChildStall,
   pruneBranchManually,
   recordCapReached,
-  recordWatchdogStallDetected,
   resolveCapOrExhaustionOutcome,
   steerRun,
   terminatePrunedAgentSubtree,
 } from '@/orchestrator/controls'
+import {
+  deliverHumanMessage,
+  interruptLeadAgent,
+  publishDeliverableCheckpoint,
+  stopAllActiveAgents,
+} from '@/orchestrator/conversation'
 import type { ProposalEvaluator } from '@/orchestrator/evaluator'
 import { completeRunFinalization, flushSqliteWal } from '@/orchestrator/finalizer'
 import {
@@ -32,24 +35,37 @@ import {
 import type { ProfileHealthTracker } from '@/orchestrator/profile-health'
 import * as recovery from '@/orchestrator/recovery'
 import type { MessageRouter } from '@/orchestrator/router'
-import { type ConcurrencySemaphore, SemaphoreCancelledError } from '@/orchestrator/semaphore'
-import { createOrchestratorSubsystems } from '@/orchestrator/subsystems'
+import type { ConcurrencySemaphore } from '@/orchestrator/semaphore'
+import {
+  createOrchestratorSubsystems,
+  dispatchWatchdogStallDecision,
+  runOrchestratorQuiescencePass,
+  runOrchestratorWatchdogTick,
+  runQueuedAgentSlot,
+  runTrackedAgentExpansion,
+} from '@/orchestrator/subsystems'
 import {
   DEFAULT_WATCHDOG_INTERVAL_MS,
   OrchestratorError,
   resolveDriverMap,
   type CapKind,
   type FollowUpOptions,
+  type InterruptLeadResult,
+  type LeadWaitingHumanReason,
   type OrchestratorEvent,
   type OrchestratorEventListener,
   type OrchestratorOutcome,
   type OrchestratorRunResult,
   type OrchestratorSnapshot,
   type OrchestratorSteerTarget,
+  type SendHumanMessageOptions,
+  type SendHumanMessageResult,
+  type StopAllActiveResult,
   type SwarmOrchestratorOptions,
 } from '@/orchestrator/types'
 import { SwarmWatchdog, type WatchdogStallDecision } from '@/orchestrator/watchdog'
 import {
+  LEAD_COORDINATOR_AGENT_ID,
   TERMINAL_AGENT_STATUSES,
   nowIso,
   type AgentRecord,
@@ -111,6 +127,8 @@ export class SwarmOrchestrator {
   private finishOutcome: OrchestratorOutcome | null = null
   private finishStopReason = ''
   private isFollowUpWave = false
+  private leadWaitingHumanReason: LeadWaitingHumanReason | null = null
+  private deliverableCheckpointCount = 0
 
   private resolveRunLoop: (() => void) | null = null
   private runPromise: Promise<OrchestratorRunResult> | null = null
@@ -181,7 +199,139 @@ export class SwarmOrchestrator {
     return this.runPromise
   }
 
+  isLeadWaitingHuman(): boolean {
+    return this.leadWaitingHumanReason !== null
+  }
+
+  private isContinuousMode(): boolean {
+    return this.options.continuous === true && !this.config.headless
+  }
+
+  private setLeadWaitingHuman(
+    reason: LeadWaitingHumanReason,
+    options?: { readonly onlyIfUnset?: boolean },
+  ): void {
+    const runId = this.runId
+    if (runId === null) {
+      return
+    }
+    if (options?.onlyIfUnset === true && this.leadWaitingHumanReason !== null) {
+      return
+    }
+    this.watchdog.setAwaitingHuman(LEAD_COORDINATOR_AGENT_ID, true)
+    if (this.leadWaitingHumanReason === reason) {
+      return
+    }
+    this.leadWaitingHumanReason = reason
+    this.emit({
+      type: 'lead_waiting_human',
+      runId,
+      timestamp: nowIso(this.clock),
+      agentId: LEAD_COORDINATOR_AGENT_ID,
+      reason,
+    })
+  }
+
+  private clearLeadWaitingHuman(): void {
+    if (
+      this.leadWaitingHumanReason !== null ||
+      this.watchdog.isAwaitingHuman(LEAD_COORDINATOR_AGENT_ID)
+    ) {
+      this.leadWaitingHumanReason = null
+      this.watchdog.setAwaitingHuman(LEAD_COORDINATOR_AGENT_ID, false)
+    }
+  }
+
+  private requireLiveRunId(errorMessage: string): string {
+    const runId = this.requireActiveRunId()
+    if (!this.runActive || this.finished) {
+      throw new OrchestratorError('INVALID_STATE', errorMessage)
+    }
+    return runId
+  }
+
+  private async runLiveAction<T>(
+    errorMessage: string,
+    action: (runId: string) => Promise<T>,
+  ): Promise<T> {
+    return action(this.requireLiveRunId(errorMessage))
+  }
+
+  sendHumanMessage(
+    message: string,
+    options?: SendHumanMessageOptions,
+  ): Promise<SendHumanMessageResult> {
+    return this.runLiveAction(
+      'Cannot send human message because the run is no longer active; call followUp() to start a new wave on a finished run',
+      (runId) =>
+        deliverHumanMessage({
+          runId,
+          store: this.store,
+          router: this.router,
+          watchdog: this.watchdog,
+          continuousMode: this.isContinuousMode(),
+          message,
+          ...(options !== undefined ? { options } : {}),
+          ...(this.clock !== undefined ? { clock: this.clock } : {}),
+          emit: (event) => this.emit(event),
+          steerAgent: (agentId, prompt) => this.runner.steerAgent(agentId, prompt),
+          interruptLead: (reason) => this.interruptLead(reason),
+          interruptAgent: (agentId) => this.runner.interruptAgent(agentId),
+          clearLeadWaitingHuman: () => this.clearLeadWaitingHuman(),
+          wasLeadRecentlyInterrupted: () => this.leadWaitingHumanReason === 'interrupted',
+          scheduleWake: (agentId, reason, priority) =>
+            this.scheduleAgentWake(agentId, reason, priority),
+          scheduleLaunch: (agentId, resumed, priority) =>
+            this.scheduleAgentLaunch(agentId, { resumed, priority }),
+        }),
+    )
+  }
+
+  interruptLead(reason = 'Interrupted by user'): Promise<InterruptLeadResult> {
+    return this.runLiveAction('Cannot interrupt lead: run is no longer active', (runId) =>
+      interruptLeadAgent({
+        runId,
+        store: this.store,
+        semaphore: this.semaphore,
+        router: this.router,
+        scheduledAgents: this.scheduledAgents,
+        pendingWakeAgents: this.pendingWakeAgents,
+        reason,
+        ...(this.clock !== undefined ? { clock: this.clock } : {}),
+        emit: (event) => this.emit(event),
+        interruptAgent: (agentId) => this.runner.interruptAgent(agentId),
+        setLeadWaitingHuman: (waitingReason) => this.setLeadWaitingHuman(waitingReason),
+      }),
+    )
+  }
+
+  stopAllActive(reason = 'Stopped by user'): Promise<StopAllActiveResult> {
+    return this.runLiveAction('Cannot stop active agents: run is no longer active', (runId) =>
+      stopAllActiveAgents({
+        runId,
+        store: this.store,
+        semaphore: this.semaphore,
+        router: this.router,
+        scheduledAgents: this.scheduledAgents,
+        pendingWakeAgents: this.pendingWakeAgents,
+        notifiedAllChildrenDoneParents: this.notifiedAllChildrenDoneParents,
+        reason,
+        ...(this.clock !== undefined ? { clock: this.clock } : {}),
+        emit: (event) => this.emit(event),
+        interruptAgent: (agentId) => this.runner.interruptAgent(agentId),
+        stopAgent: (agentId) => this.runner.stopAgent(agentId, 'SIGTERM'),
+        setLeadWaitingHuman: (waitingReason) => this.setLeadWaitingHuman(waitingReason),
+      }),
+    )
+  }
+
   steer(target: OrchestratorSteerTarget, message: string): Promise<MessageRecord> {
+    if (
+      target.scope === 'global' ||
+      (target.scope === 'agent' && target.agentId === LEAD_COORDINATOR_AGENT_ID)
+    ) {
+      this.clearLeadWaitingHuman()
+    }
     return Promise.resolve(
       steerRun({
         runId: this.requireActiveRunId(),
@@ -220,49 +370,29 @@ export class SwarmOrchestrator {
     customChildren?: readonly SpawnChildSpec[],
     source: 'manual' | 'watchdog' = 'manual',
   ): Promise<SpawnChildrenToolResult> {
-    const runId = this.requireActiveRunId()
-    const addedExpanding = !this.expandingAgentIds.has(agentId)
-    if (addedExpanding) {
-      this.expandingAgentIds.add(agentId)
-    }
-    const promise = expandBranch({
-      runId,
+    return runTrackedAgentExpansion({
+      runId: this.requireActiveRunId(),
       store: this.store,
       workspaceManager: this.workspaceManager,
       drivers: this.drivers,
       config: this.config,
+      options: this.options,
       semaphore: this.semaphore,
       scheduledAgents: this.scheduledAgents,
       pendingWakeAgents: this.pendingWakeAgents,
+      expandingAgentIds: this.expandingAgentIds,
+      activeExpansions: this.activeExpansions,
+      pendingSpawnSourceByParent: this.pendingSpawnSourceByParent,
       toolService: this.toolService,
-      agentId,
-      ...(customChildren !== undefined ? { customChildren } : {}),
-      source,
-      ...(this.options.synthesizeChildren !== undefined
-        ? { customSynthesizer: this.options.synthesizeChildren }
-        : {}),
-      ...(this.options.watchdog?.synthesizerTimeoutMs !== undefined
-        ? { synthesizerTimeoutMs: this.options.watchdog.synthesizerTimeoutMs }
-        : {}),
       profileHealth: this.profileHealth,
       signal: this.runAbortController.signal,
       ...(this.clock !== undefined ? { clock: this.clock } : {}),
+      agentId,
+      ...(customChildren !== undefined ? { customChildren } : {}),
+      source,
       emit: (event) => this.emit(event),
       emitCapReached: (cap, detail) => this.emitCapReached(cap, detail),
       stopRunningAgent: (id) => this.runner.stopAgent(id, 'SIGTERM'),
-      onBeforeSpawn: (id, src) => this.pendingSpawnSourceByParent.set(id, src),
-      onAfterSpawn: (id) => this.pendingSpawnSourceByParent.delete(id),
-    })
-    const tracked = promise.then(
-      () => undefined,
-      () => undefined,
-    )
-    this.activeExpansions.add(tracked)
-    return promise.finally(() => {
-      if (addedExpanding) {
-        this.expandingAgentIds.delete(agentId)
-      }
-      this.activeExpansions.delete(tracked)
     })
   }
 
@@ -316,6 +446,8 @@ export class SwarmOrchestrator {
     this.winningPromotionStrategy = options?.promotionStrategy
     this.winningOutputDir = options?.outputDir
     this.isFollowUpWave = options?.isFollowUp ?? false
+    this.leadWaitingHumanReason = null
+    this.deliverableCheckpointCount = 0
     this.runAbortController = new AbortController()
     this.scheduledAgents.clear()
     this.pendingWakeAgents.clear()
@@ -354,10 +486,33 @@ export class SwarmOrchestrator {
     }
   }
 
+  private async bootAndRunWave(params: {
+    readonly run: RunRecord
+    readonly lastProcessedEventId: number
+    readonly resumed: boolean
+    readonly followUp?: boolean
+    readonly waveOptions?: Parameters<SwarmOrchestrator['resetWaveRuntimeState']>[0]
+    readonly bootstrap: () => Promise<void>
+  }): Promise<OrchestratorRunResult> {
+    this.lastProcessedEventId = params.lastProcessedEventId
+    this.runId = params.run.id
+    this.resetWaveRuntimeState(params.waveOptions)
+    this.initializeSubsystems(params.run)
+    await this.mcpServer?.start()
+    this.emit({
+      type: 'run_started',
+      runId: params.run.id,
+      timestamp: nowIso(this.clock),
+      run: params.run,
+      resumed: params.resumed,
+      ...(params.followUp === true ? { followUp: true } : {}),
+    })
+    return this.runUntilFinished(params.run.id, params.bootstrap)
+  }
+
   private async executeRunLifecycle(): Promise<OrchestratorRunResult> {
     this.startedAtMs = this.nowMs()
     await this.workspaceManager.init()
-
     const isResume = this.options.resume === true
     const initialized = recovery.initializeRunForStart({
       store: this.store,
@@ -367,41 +522,29 @@ export class SwarmOrchestrator {
       prompt: this.options.prompt,
       runId: this.options.runId,
     })
-    const { run } = initialized
-    this.lastProcessedEventId = initialized.lastProcessedEventId
-    this.runId = run.id
-    this.resetWaveRuntimeState()
-
-    this.initializeSubsystems(run)
-    await this.mcpServer?.start()
-
-    this.emit({
-      type: 'run_started',
-      runId: run.id,
-      timestamp: nowIso(this.clock),
-      run,
+    return this.bootAndRunWave({
+      run: initialized.run,
+      lastProcessedEventId: initialized.lastProcessedEventId,
       resumed: isResume,
+      bootstrap: () =>
+        recovery.bootstrapOrRecoverRun({
+          isResume,
+          store: this.store,
+          workspaceManager: this.workspaceManager,
+          config: this.config,
+          run: initialized.run,
+          router: this.router,
+          evaluator: this.evaluator,
+          watchdog: this.watchdog,
+          profileHealth: this.profileHealth,
+          ...(this.clock !== undefined ? { clock: this.clock } : {}),
+          emit: (event) => this.emit(event),
+          scheduleLaunch: (agentId, resumed) =>
+            this.scheduleAgentLaunch(agentId, { resumed, priority: 0 }),
+          scheduleWake: (agentId, reason, priority) =>
+            this.scheduleAgentWake(agentId, reason, priority),
+        }),
     })
-
-    return this.runUntilFinished(run.id, () =>
-      recovery.bootstrapOrRecoverRun({
-        isResume,
-        store: this.store,
-        workspaceManager: this.workspaceManager,
-        config: this.config,
-        run,
-        router: this.router,
-        evaluator: this.evaluator,
-        watchdog: this.watchdog,
-        profileHealth: this.profileHealth,
-        ...(this.clock !== undefined ? { clock: this.clock } : {}),
-        emit: (event) => this.emit(event),
-        scheduleLaunch: (agentId, resumed) =>
-          this.scheduleAgentLaunch(agentId, { resumed, priority: 0 }),
-        scheduleWake: (agentId, reason, priority) =>
-          this.scheduleAgentWake(agentId, reason, priority),
-      }),
-    )
   }
 
   private async executeFollowUpLifecycle(
@@ -410,7 +553,6 @@ export class SwarmOrchestrator {
   ): Promise<OrchestratorRunResult> {
     this.startedAtMs = this.nowMs()
     await this.workspaceManager.init()
-
     const initialized = initializeFollowUpRunRecord({
       store: this.store,
       workspaceManager: this.workspaceManager,
@@ -420,54 +562,44 @@ export class SwarmOrchestrator {
       message,
       options,
     })
-    const { run } = initialized
     if (initialized.effectiveConfig !== undefined) {
       this.config = initialized.effectiveConfig
     }
-    this.lastProcessedEventId = initialized.lastProcessedEventId
-    this.runId = run.id
-    this.resetWaveRuntimeState({
-      ...(options.promotionStrategy !== undefined
-        ? { promotionStrategy: options.promotionStrategy }
-        : {}),
-      ...(options.outputDir !== undefined ? { outputDir: options.outputDir } : {}),
-      isFollowUp: true,
-    })
-
-    this.initializeSubsystems(run)
-    await this.mcpServer?.start()
-
-    this.emit({
-      type: 'run_started',
-      runId: run.id,
-      timestamp: nowIso(this.clock),
-      run,
+    return this.bootAndRunWave({
+      run: initialized.run,
+      lastProcessedEventId: initialized.lastProcessedEventId,
       resumed: true,
       followUp: true,
-    })
-
-    return this.runUntilFinished(run.id, async () => {
-      await activateFollowUpLeadAndDeliver({
-        store: this.store,
-        workspaceManager: this.workspaceManager,
-        config: this.config,
-        initialized,
-        router: this.router,
-        watchdog: this.watchdog,
-        evaluator: this.evaluator,
-        profileHealth: this.profileHealth,
-        notifiedAllChildrenDoneParents: this.notifiedAllChildrenDoneParents,
-        ...(this.clock !== undefined ? { clock: this.clock } : {}),
-        emit: (event) => this.emit(event),
-        scheduleFollowUpLaunch: (agentId, resumed) =>
-          this.enqueueAgentSlot({
-            agentId,
-            trackingSet: this.scheduledAgents,
-            priority: 25,
-            resumed,
-            isWake: true,
-          }),
-      })
+      waveOptions: {
+        ...(options.promotionStrategy !== undefined
+          ? { promotionStrategy: options.promotionStrategy }
+          : {}),
+        ...(options.outputDir !== undefined ? { outputDir: options.outputDir } : {}),
+        isFollowUp: true,
+      },
+      bootstrap: async () => {
+        await activateFollowUpLeadAndDeliver({
+          store: this.store,
+          workspaceManager: this.workspaceManager,
+          config: this.config,
+          initialized,
+          router: this.router,
+          watchdog: this.watchdog,
+          evaluator: this.evaluator,
+          profileHealth: this.profileHealth,
+          notifiedAllChildrenDoneParents: this.notifiedAllChildrenDoneParents,
+          ...(this.clock !== undefined ? { clock: this.clock } : {}),
+          emit: (event) => this.emit(event),
+          scheduleFollowUpLaunch: (agentId, resumed) =>
+            this.enqueueAgentSlot({
+              agentId,
+              trackingSet: this.scheduledAgents,
+              priority: 25,
+              resumed,
+              isWake: true,
+            }),
+        })
+      },
     })
   }
 
@@ -482,6 +614,7 @@ export class SwarmOrchestrator {
       signal: this.runAbortController.signal,
       startedAtMs: this.startedAtMs,
       nowMs: this.nowMs,
+      continuousMode: this.isContinuousMode(),
       ...(this.clock !== undefined ? { clock: this.clock } : {}),
       emit: (event) => this.emit(event),
       isRunActive: () => this.runActive && !this.finished,
@@ -502,6 +635,11 @@ export class SwarmOrchestrator {
       checkAndHandleRunCaps: () => this.checkAndHandleRunCaps(),
       handleWatchdogStall: (decision) => this.handleWatchdogStall(decision),
       handleAgentFailed: (agent, detail) => this.handleAgentFailed(agent, detail),
+      onTurnStarted: (agentId) => {
+        if (agentId === LEAD_COORDINATOR_AGENT_ID) {
+          this.clearLeadWaitingHuman()
+        }
+      },
     })
     this.semaphore = subsystems.semaphore
     this.router = subsystems.router
@@ -520,60 +658,40 @@ export class SwarmOrchestrator {
     readonly resumed: boolean
     readonly isWake: boolean
   }): void {
-    const { agentId, trackingSet, priority, resumed, isWake } = params
-    trackingSet.add(agentId)
+    if (params.agentId === LEAD_COORDINATOR_AGENT_ID) {
+      this.clearLeadWaitingHuman()
+    }
+    params.trackingSet.add(params.agentId)
+    this.trackBackgroundTask(
+      runQueuedAgentSlot({
+        ...params,
+        semaphore: this.semaphore,
+        signal: this.runAbortController.signal,
+        store: this.store,
+        runner: this.runner,
+        expandingAgentIds: this.expandingAgentIds,
+        isRunActive: () => this.runActive && !this.finished,
+        onBeforeLeadStart: () => this.clearLeadWaitingHuman(),
+        requestQuiescenceCheck: () => this.requestQuiescenceCheck(),
+      }),
+    )
+  }
 
-    const task = (async () => {
-      try {
-        await this.semaphore.acquire(agentId, {
-          priority,
-          signal: this.runAbortController.signal,
-        })
-      } catch (error) {
-        if (error instanceof SemaphoreCancelledError) {
-          return
-        }
-        throw error
-      } finally {
-        trackingSet.delete(agentId)
-      }
-
-      if (!this.runActive || this.finished || this.expandingAgentIds.has(agentId)) {
-        this.semaphore.release(agentId)
-        return
-      }
-
-      const fresh = this.store.getAgent(agentId)
-      if (fresh === null || fresh.status !== 'queued') {
-        this.semaphore.release(agentId)
-        return
-      }
-
-      let startedTurn = false
-      try {
-        startedTurn = await this.runner.startOrWakeAgent(agentId, { resumed, isWake })
-      } catch (error) {
-        this.semaphore.release(agentId)
-        throw error
-      }
-      if (!startedTurn) {
-        this.requestQuiescenceCheck()
-      }
-    })()
-
-    this.trackBackgroundTask(task)
+  private isAgentBusyOrQueued(agentId: string): boolean {
+    return (
+      this.scheduledAgents.has(agentId) ||
+      this.pendingWakeAgents.has(agentId) ||
+      this.expandingAgentIds.has(agentId) ||
+      this.semaphore.hasActive(agentId) ||
+      this.router.isInTurn(agentId)
+    )
   }
 
   private scheduleAgentLaunch(
     agentId: string,
     options: { readonly resumed: boolean; readonly priority: number },
   ): void {
-    if (
-      !this.runActive ||
-      this.finished ||
-      this.scheduledAgents.has(agentId) ||
-      this.expandingAgentIds.has(agentId)
-    ) {
+    if (!this.runActive || this.finished || this.isAgentBusyOrQueued(agentId)) {
       return
     }
     this.enqueueAgentSlot({
@@ -590,15 +708,11 @@ export class SwarmOrchestrator {
       return
     }
     const agent = this.store.getAgent(agentId)
-    if (agent === null || agent.status === 'running' || TERMINAL_AGENT_STATUSES.has(agent.status)) {
-      return
-    }
     if (
-      this.scheduledAgents.has(agentId) ||
-      this.pendingWakeAgents.has(agentId) ||
-      this.expandingAgentIds.has(agentId) ||
-      this.semaphore.hasActive(agentId) ||
-      this.router.isInTurn(agentId)
+      agent === null ||
+      agent.status === 'running' ||
+      TERMINAL_AGENT_STATUSES.has(agent.status) ||
+      this.isAgentBusyOrQueued(agentId)
     ) {
       return
     }
@@ -621,69 +735,29 @@ export class SwarmOrchestrator {
     })
   }
 
-  private async handleWatchdogStall(decision: WatchdogStallDecision): Promise<void> {
-    const runId = this.runId
-    if (runId === null || !this.runActive || this.finished) {
-      return
-    }
-
-    recordWatchdogStallDetected({
-      runId,
+  private handleWatchdogStall(decision: WatchdogStallDecision): Promise<void> {
+    return dispatchWatchdogStallDecision({
+      runId: this.runId,
       store: this.store,
+      semaphore: this.semaphore,
+      router: this.router,
+      watchdog: this.watchdog,
       decision,
+      expandingAgentIds: this.expandingAgentIds,
+      activeExpansions: this.activeExpansions,
+      signal: this.runAbortController.signal,
       ...(this.clock !== undefined ? { clock: this.clock } : {}),
+      isRunActive: () => this.runActive && !this.finished,
       emit: (event) => this.emit(event),
+      hasLiveSession: (id) => this.runner.hasLiveSession(id),
+      stopAgent: (id) => this.runner.stopAgent(id, 'SIGTERM'),
+      scheduleWake: (agentId, reason, priority) =>
+        this.scheduleAgentWake(agentId, reason, priority),
+      expandAgent: (agentId) => this.expandAgent(agentId, undefined, 'watchdog'),
+      markBranchExhausted: (agentId, awaitStop) => this.markBranchExhausted(agentId, awaitStop),
+      requestQuiescenceCheck: () => this.requestQuiescenceCheck(),
+      trackBackgroundTask: (task) => this.trackBackgroundTask(task),
     })
-
-    if (decision.action === 'wake_parent' && decision.parentAgentId !== null) {
-      this.watchdog.recordCoordinatorProgress(decision.parentAgentId)
-      await notifyParentOfChildStall({
-        runId,
-        store: this.store,
-        semaphore: this.semaphore,
-        router: this.router,
-        child: decision.agent,
-        parentAgentId: decision.parentAgentId,
-        reason: decision.reason,
-        detail: decision.detail,
-        ...(this.clock !== undefined ? { clock: this.clock } : {}),
-        emit: (event) => this.emit(event),
-        hasLiveSession: (id) => this.runner.hasLiveSession(id),
-        stopAgent: (id) => this.runner.stopAgent(id, 'SIGTERM'),
-        isRunActive: () => this.runActive && !this.finished,
-        scheduleWake: (agentId, reason, priority) =>
-          this.scheduleAgentWake(agentId, reason, priority),
-      })
-      return
-    }
-
-    if (decision.action === 'auto_expand') {
-      if (this.expandingAgentIds.has(decision.agent.id)) {
-        return
-      }
-      this.expandingAgentIds.add(decision.agent.id)
-      const expansion = (async () => {
-        try {
-          this.watchdog.recordAutoExpansion(decision.agent.id)
-          await this.expandAgent(decision.agent.id, undefined, 'watchdog')
-        } catch {
-          if (!this.runActive || this.finished || this.runAbortController.signal.aborted) {
-            return
-          }
-          await this.markBranchExhausted(decision.agent.id, true)
-        }
-      })().finally(() => {
-        this.expandingAgentIds.delete(decision.agent.id)
-        this.activeExpansions.delete(expansion)
-        this.requestQuiescenceCheck()
-      })
-      this.activeExpansions.add(expansion)
-      this.trackBackgroundTask(expansion)
-      return
-    }
-
-    await this.markBranchExhausted(decision.agent.id, decision.reason === 'time_budget_exceeded')
-    this.requestQuiescenceCheck()
   }
 
   private markBranchExhausted(agentId: string, awaitStop = false): Promise<void> {
@@ -788,40 +862,19 @@ export class SwarmOrchestrator {
     }
   }
 
-  private async runWatchdogTick(): Promise<void> {
-    if (!this.runActive || this.finished || this.runId === null) {
-      return
-    }
-    if (!this.store.isOpen) {
-      this.stopWatchdogTimer()
-      return
-    }
-    try {
-      let reconciledCleanly = true
-      await this.reconcileOutOfProcessEvents().catch(() => {
-        reconciledCleanly = false
-      })
-      if (!this.runActive || this.finished || !this.store.isOpen) {
-        return
-      }
-      this.runner.reconcileCompletedLiveSessions()
-      const sweep = this.watchdog.sweep()
-      if (sweep.capViolation !== null) {
-        this.emitCapReached(sweep.capViolation.cap, sweep.capViolation.detail)
-        await this.finalizeOnCapOrExhaustion(sweep.capViolation.detail)
-        return
-      }
-      for (const stall of sweep.stalls) {
-        await this.handleWatchdogStall(stall)
-      }
-      if (reconciledCleanly) {
-        this.requestQuiescenceCheck()
-      }
-    } catch {
-      if (!this.store.isOpen) {
-        this.stopWatchdogTimer()
-      }
-    }
+  private runWatchdogTick(): Promise<void> {
+    return runOrchestratorWatchdogTick({
+      isRunActive: () => this.runActive && !this.finished && this.runId !== null,
+      store: this.store,
+      runner: this.runner,
+      watchdog: this.watchdog,
+      stopWatchdogTimer: () => this.stopWatchdogTimer(),
+      reconcileOutOfProcessEvents: () => this.reconcileOutOfProcessEvents(),
+      emitCapReached: (cap, detail) => this.emitCapReached(cap, detail),
+      finalizeOnCapOrExhaustion: (reason) => this.finalizeOnCapOrExhaustion(reason),
+      handleWatchdogStall: (decision) => this.handleWatchdogStall(decision),
+      requestQuiescenceCheck: () => this.requestQuiescenceCheck(),
+    })
   }
 
   private requestQuiescenceCheck(): void {
@@ -837,52 +890,44 @@ export class SwarmOrchestrator {
     })
   }
 
-  private async checkQuiescence(): Promise<void> {
-    const runId = this.runId
-    if (runId === null || !this.runActive || this.finished) {
-      return
-    }
-    const run = this.store.getRun(runId)
-    if (run === null || run.status !== 'running') {
-      return
-    }
-    if (
-      this.bootstrapping ||
-      this.reconcileCoalescer.isInFlight ||
-      this.semaphore.activeCount > 0 ||
-      this.semaphore.queuedCount > 0 ||
-      this.scheduledAgents.size > 0 ||
-      this.pendingWakeAgents.size > 0 ||
-      this.evaluator.inFlightCount > 0 ||
-      this.activeExpansions.size > 0
-    ) {
-      return
-    }
-
-    const unreconciledEvents = this.store.listEvents(runId, {
-      afterId: this.lastProcessedEventId,
-    })
-    if (unreconciledEvents.some((event) => !this.handledEventIds.has(event.id))) {
-      void this.reconcileOutOfProcessEvents().catch(() => {})
-      return
-    }
-
-    await evaluateSwarmQuiescence({
-      runId,
+  private checkQuiescence(): Promise<void> {
+    return runOrchestratorQuiescencePass({
+      runId: this.runId,
+      isRunActive: () => this.runActive && !this.finished,
       store: this.store,
-      router: this.router,
-      watchdog: this.watchdog,
-      notifiedAllChildrenDoneParents: this.notifiedAllChildrenDoneParents,
-      scheduleLaunch: (agentId, resumed) =>
-        this.scheduleAgentLaunch(agentId, { resumed, priority: 0 }),
-      scheduleWake: (agentId, reason, priority) =>
-        this.scheduleAgentWake(agentId, reason, priority),
-      handleWatchdogStall: (decision) => this.handleWatchdogStall(decision),
-      markBranchExhausted: (agentId) => {
-        void this.markBranchExhausted(agentId)
-      },
-      requestQuiescenceCheck: () => this.requestQuiescenceCheck(),
-      finalizeOnExhaustion: (reason) => this.finalizeOnCapOrExhaustion(reason),
+      isBusy: () =>
+        this.bootstrapping ||
+        this.reconcileCoalescer.isInFlight ||
+        this.semaphore.activeCount > 0 ||
+        this.semaphore.queuedCount > 0 ||
+        this.scheduledAgents.size > 0 ||
+        this.pendingWakeAgents.size > 0 ||
+        this.evaluator.inFlightCount > 0 ||
+        this.activeExpansions.size > 0,
+      lastProcessedEventId: this.lastProcessedEventId,
+      handledEventIds: this.handledEventIds,
+      reconcileOutOfProcessEvents: () => this.reconcileOutOfProcessEvents(),
+      evaluateQuiescence: (runId) =>
+        evaluateSwarmQuiescence({
+          runId,
+          store: this.store,
+          router: this.router,
+          watchdog: this.watchdog,
+          notifiedAllChildrenDoneParents: this.notifiedAllChildrenDoneParents,
+          scheduleLaunch: (agentId, resumed) =>
+            this.scheduleAgentLaunch(agentId, { resumed, priority: 0 }),
+          scheduleWake: (agentId, reason, priority) =>
+            this.scheduleAgentWake(agentId, reason, priority),
+          handleWatchdogStall: (decision) => this.handleWatchdogStall(decision),
+          markBranchExhausted: (agentId) => {
+            void this.markBranchExhausted(agentId)
+          },
+          requestQuiescenceCheck: () => this.requestQuiescenceCheck(),
+          finalizeOnExhaustion: (reason) => this.finalizeOnCapOrExhaustion(reason),
+          continuousMode: this.isContinuousMode(),
+          onLeadAwaitingHuman: () =>
+            this.setLeadWaitingHuman('conversational_reply', { onlyIfUnset: true }),
+        }),
     })
   }
 
@@ -896,6 +941,57 @@ export class SwarmOrchestrator {
     if (this.finished || this.finishOutcome !== null || this.runId === null) {
       return
     }
+    const winningProposal = this.store.getProposal(params.proposalId)
+    const winnerAgentId = winningProposal?.agentId ?? null
+
+    if (this.isContinuousMode() && winningProposal !== null && winnerAgentId !== null) {
+      const run = this.store.getRun(this.runId)
+      const winnerAgent = this.store.getAgent(winnerAgentId)
+      if (run !== null && winnerAgent !== null) {
+        const nextCheckpointNumber = this.deliverableCheckpointCount + 1
+        const outputDir =
+          params.outputDir ?? this.winningOutputDir ?? this.options.outputDir ?? this.config.output
+        const promotionStrategy =
+          params.promotionStrategy ??
+          this.winningPromotionStrategy ??
+          this.options.promotionStrategy ??
+          'branch'
+        const checkpointResult = await publishDeliverableCheckpoint({
+          runId: run.id,
+          store: this.store,
+          workspaceManager: this.workspaceManager,
+          router: this.router,
+          watchdog: this.watchdog,
+          run,
+          proposal: winningProposal,
+          agent: winnerAgent,
+          checkpointNumber: nextCheckpointNumber,
+          promotionStrategy,
+          ...(outputDir !== undefined ? { outputDir } : {}),
+          overwritePromotion:
+            nextCheckpointNumber > 1 || this.isFollowUpWave || this.options.resume === true,
+          startedAtMs: this.startedAtMs,
+          nowMs: this.nowMs,
+          ...(this.clock !== undefined ? { clock: this.clock } : {}),
+          emit: (event) => this.emit(event),
+          scheduleWake: (agentId, reason, priority) =>
+            this.scheduleAgentWake(agentId, reason, priority),
+          setLeadWaitingHuman: (reason) => this.setLeadWaitingHuman(reason),
+        })
+        if (checkpointResult.ok) {
+          this.deliverableCheckpointCount = nextCheckpointNumber
+          this.winningProposalId = params.proposalId
+          if (params.promotionStrategy !== undefined) {
+            this.winningPromotionStrategy = params.promotionStrategy
+          }
+          if (params.outputDir !== undefined) {
+            this.winningOutputDir = params.outputDir
+          }
+        }
+        return
+      }
+    }
+
     this.winningProposalId = params.proposalId
     if (params.promotionStrategy !== undefined) {
       this.winningPromotionStrategy = params.promotionStrategy
@@ -903,9 +999,6 @@ export class SwarmOrchestrator {
     if (params.outputDir !== undefined) {
       this.winningOutputDir = params.outputDir
     }
-
-    const winningProposal = this.store.getProposal(params.proposalId)
-    const winnerAgentId = winningProposal?.agentId ?? null
 
     completeWinningAgent({
       runId: this.runId,

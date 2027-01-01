@@ -66,6 +66,45 @@ export type OrchestratorSteerTarget =
   | { readonly scope: 'global' }
   | { readonly scope: 'agent'; readonly agentId: string }
 
+export interface SendHumanMessageOptions {
+  /** Target agent ID (defaults to `'a0'`, or `'global'` for run-wide broadcast). */
+  readonly target?: string
+  /**
+   * When `true` and the target is currently mid-turn, interrupt its active turn
+   * cleanly before delivering this message.
+   */
+  readonly interrupt?: boolean
+}
+
+export type HumanMessageDeliveryMode = 'steered' | 'queued' | 'woke'
+
+export interface SendHumanMessageResult {
+  readonly targetAgentId: string | null
+  readonly scope: 'agent' | 'global'
+  readonly delivery: HumanMessageDeliveryMode
+  readonly message: MessageRecord
+  readonly activeChildIds: readonly string[]
+}
+
+export interface InterruptLeadResult {
+  readonly agentId: string
+  readonly interrupted: boolean
+  readonly activeChildIds: readonly string[]
+  readonly markerMessage: MessageRecord | null
+}
+
+export interface StopAllActiveResult {
+  readonly leadAgentId: string | null
+  readonly stoppedChildIds: readonly string[]
+  readonly markerMessage: MessageRecord | null
+}
+
+export type LeadWaitingHumanReason =
+  | 'conversational_reply'
+  | 'deliverable_ready'
+  | 'interrupted'
+  | 'stopped_all'
+
 export interface WatchdogConfig {
   /** Interval between periodic watchdog sweeps in milliseconds. */
   readonly intervalMs?: number
@@ -174,6 +213,48 @@ export type OrchestratorEvent =
       readonly detail: string
     })
   | (OrchestratorEventBase & {
+      readonly type: 'human_message_steered'
+      readonly agentId: string
+      readonly message: MessageRecord
+    })
+  | (OrchestratorEventBase & {
+      readonly type: 'human_message_queued'
+      readonly agentId: string
+      readonly message: MessageRecord
+    })
+  | (OrchestratorEventBase & {
+      readonly type: 'agent_interrupted'
+      readonly agentId: string
+      readonly reason: string
+      readonly activeChildIds: readonly string[]
+    })
+  | (OrchestratorEventBase & {
+      readonly type: 'active_stopped'
+      readonly leadAgentId: string | null
+      readonly stoppedChildIds: readonly string[]
+      readonly reason: string
+    })
+  | (OrchestratorEventBase & {
+      readonly type: 'lead_waiting_human'
+      readonly agentId: string
+      readonly reason: LeadWaitingHumanReason
+    })
+  | (OrchestratorEventBase & {
+      readonly type: 'deliverable_ready'
+      readonly proposal: ProposalRecord
+      readonly agent: AgentRecord
+      readonly promotion: PromoteResult | null
+      readonly reportPath: string
+      readonly checkpointNumber: number
+    })
+  | (OrchestratorEventBase & {
+      readonly type: 'deliverable_failed'
+      readonly proposal: ProposalRecord
+      readonly agent: AgentRecord
+      readonly error: string
+      readonly errorCode?: string
+    })
+  | (OrchestratorEventBase & {
       readonly type: 'run_finished'
       readonly outcome: OrchestratorOutcome
       readonly run: RunRecord
@@ -195,6 +276,13 @@ export interface SwarmOrchestratorOptions {
   readonly runId?: string
   /** Set `true` to recover and resume an existing persisted run from `state.db`. */
   readonly resume?: boolean
+  /**
+   * Enable interactive continuous conversation mode for root lead `a0` (replies remain open,
+   * watchdog does not stall `a0` while awaiting human input, and `propose_solution` emits
+   * non-terminal Deliverable checkpoints without tearing down the session). Ignored when
+   * `config.headless === true` to preserve deterministic one-shot `--headless` completion.
+   */
+  readonly continuous?: boolean
   /** Optional directory containing `sprawl-ctl` binary to prepend to child `PATH`. */
   readonly ctlBinDir?: string
   /** Loopback bind host for LocalMcpServer (default `127.0.0.1`). */

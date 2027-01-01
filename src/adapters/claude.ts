@@ -14,9 +14,10 @@ import {
   type HarnessProfile,
 } from '@/adapters/driver'
 import {
-  attachNdjsonProcessSession,
+  createInterruptibleNdjsonSession,
   probeCliAvailability,
   setupEphemeralDir,
+  spawnManagedProcess,
   spawnManagedProcessWithCleanup,
 } from '@/adapters/process'
 import { getProfileThinkingLevel } from '@/config/schema'
@@ -196,9 +197,10 @@ interface ClaudeParserState {
   toolNamesById: Map<string, string>
 }
 
-function createInitialClaudeParserState(): ClaudeParserState {
+function createInitialClaudeParserState(initialSessionId?: string): ClaudeParserState {
   return {
-    sessionId: undefined,
+    sessionId:
+      initialSessionId !== undefined && initialSessionId.length > 0 ? initialSessionId : undefined,
     prevCumulativeCostUsd: 0,
     emittedTextThisTurn: false,
     streamedTextInAssistantMsg: false,
@@ -206,6 +208,14 @@ function createInitialClaudeParserState(): ClaudeParserState {
     announcedToolCallIds: new Set<string>(),
     toolNamesById: new Map<string, string>(),
   }
+}
+
+function resetClaudeTurnParserState(state: ClaudeParserState): void {
+  state.emittedTextThisTurn = false
+  state.streamedTextInAssistantMsg = false
+  state.lastAssistantText = ''
+  state.announcedToolCallIds.clear()
+  state.toolNamesById.clear()
 }
 
 function captureSessionId(
@@ -521,13 +531,15 @@ export class ClaudeDriver implements CliDriver {
       paths,
     )
 
-    const parserState = createInitialClaudeParserState()
-    const session = attachNdjsonProcessSession({
+    const parserState = createInitialClaudeParserState(options.resumeSessionId)
+    const session = createInterruptibleNdjsonSession({
       driverName: 'claude',
       protocolLabel: 'claude stream-json',
-      managed,
       onRecord: (record, emit) => {
         handleClaudeRecord(record, parserState, emit)
+      },
+      onTurnInterrupted: () => {
+        resetClaudeTurnParserState(parserState)
       },
       ...(paths.ownedByDriver
         ? {
@@ -537,12 +549,30 @@ export class ClaudeDriver implements CliDriver {
           }
         : {}),
     })
+    session.attach(managed)
 
     const sendTurn = async (message: string): Promise<void> => {
-      if (session.isStoppedByCaller || !managed.isRunning) {
-        throw new Error('Cannot send turn: claude session is no longer running')
-      }
-      await writeJsonLine(managed.child.stdin, buildClaudeUserMessage(message))
+      await session.waitForInterrupt()
+      const targetManaged = session.ensureRunningProcess(() => {
+        const nextArgs = buildClaudeArgs(
+          {
+            ...options,
+            ...(parserState.sessionId !== undefined
+              ? { resumeSessionId: parserState.sessionId }
+              : {}),
+          },
+          profile,
+          paths,
+        )
+        return spawnManagedProcess({
+          command,
+          args: nextArgs,
+          cwd: options.workspacePath,
+          env,
+          ...(options.stopGraceMs !== undefined ? { stopGraceMs: options.stopGraceMs } : {}),
+        })
+      })
+      await writeJsonLine(targetManaged.child.stdin, buildClaudeUserMessage(message))
     }
 
     if (options.initialPrompt.length > 0) {
@@ -562,12 +592,15 @@ export class ClaudeDriver implements CliDriver {
 
     return {
       get pid(): number | undefined {
-        return managed.pid
+        return session.activeManaged?.pid
       },
       get sessionId(): string | undefined {
         return parserState.sessionId
       },
       sendTurn,
+      async interrupt(): Promise<void> {
+        await session.interrupt()
+      },
       events(): AsyncIterable<AgentTurnEvent> {
         return session.queue
       },

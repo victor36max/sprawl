@@ -641,4 +641,51 @@ sprawl-ctl post-message --channel findings --body "hello from shell" --json
     })
     expect(await driver.checkAvailable()).toEqual({ available: true })
   })
+
+  it('supports clean interrupt() preserving SPRAWL_SESSION_ID for the next sendTurn()', async () => {
+    const dir = await makeTempDir('sprawl-shell-interrupt-')
+    const fakeShell = await createFakeScript(
+      dir,
+      'fake-shell-interrupt.mjs',
+      `#!${process.execPath}
+const chunks = []
+process.stdin.on('data', (c) => chunks.push(c))
+process.stdin.on('end', () => {
+  const prompt = Buffer.concat(chunks).toString('utf8').trim()
+  if (prompt === 'hang-shell') {
+    process.stdout.write(JSON.stringify({ type: 'session', sessionId: 'shell-sess-int-1' }) + '\\n')
+    setInterval(() => {}, 1000)
+    return
+  }
+  process.stdout.write(JSON.stringify({ type: 'text', text: (process.env.SPRAWL_SESSION_ID ?? 'none') + ':' + prompt }) + '\\n')
+  process.exit(0)
+})
+`,
+    )
+
+    const driver = createShellDriver({ command: fakeShell })
+    const handle = trackHandle(
+      await driver.start(
+        createBaseOptions(dir, { initialPrompt: 'hang-shell', stopGraceMs: 250 }),
+        { name: 'shell-int', harness: 'shell', command: fakeShell },
+      ),
+    )
+
+    const iterator = handle.events()[Symbol.asyncIterator]()
+    const started = await collectUntil(iterator, (event) => event.type === 'session')
+    expect(started[0]?.sessionId).toBe('shell-sess-int-1')
+
+    await handle.interrupt?.()
+    expect(handle.sessionId).toBe('shell-sess-int-1')
+
+    await handle.sendTurn('redirect shell')
+    const resumed = await collectUntil(iterator, (event) => event.type === 'turn_complete')
+    expect(resumed.some((e) => e.type === 'error')).toBe(false)
+    expect(resumed.some((e) => e.type === 'exit')).toBe(false)
+    expect(resumed.find((e) => e.type === 'turn_complete')?.text).toBe(
+      'shell-sess-int-1:redirect shell',
+    )
+
+    await handle.stop()
+  })
 })

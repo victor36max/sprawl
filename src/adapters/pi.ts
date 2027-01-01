@@ -15,6 +15,7 @@ import {
 } from '@/adapters/driver'
 import {
   attachNdjsonProcessSession,
+  DEFAULT_STOP_GRACE_MS,
   probeCliAvailability,
   setupEphemeralDir,
   spawnManagedProcessWithCleanup,
@@ -187,17 +188,23 @@ function extractToolResultOutput(result: unknown): string | undefined {
 
 interface PiParserState {
   sessionId: string | undefined
+  sessionEventEmitted: boolean
   isStreaming: boolean
+  abortInFlight: boolean
+  suppressAbortedTurnComplete: boolean
   streamedTextInMessage: boolean
   emittedErrorInMessage: boolean
   lastAssistantText: string | undefined
   pendingPromptIds: Set<string>
 }
 
-function createInitialPiParserState(): PiParserState {
+function createInitialPiParserState(initialSessionId?: string): PiParserState {
   return {
-    sessionId: undefined,
+    sessionId: initialSessionId,
+    sessionEventEmitted: false,
     isStreaming: false,
+    abortInFlight: false,
+    suppressAbortedTurnComplete: false,
     streamedTextInMessage: false,
     emittedErrorInMessage: false,
     lastAssistantText: undefined,
@@ -205,9 +212,22 @@ function createInitialPiParserState(): PiParserState {
   }
 }
 
+type PiRpcCommandKind = 'steer' | 'clear_queue' | 'abort'
+
+interface PiRpcCommandResolution {
+  readonly success: boolean
+  readonly timedOut?: boolean
+  readonly error?: string
+  readonly data?: Record<string, unknown>
+}
+
 interface PiRecordCallbacks {
   readonly emit: (event: AgentTurnEvent) => void
   readonly cancelUiDialog: (requestId: string) => void
+  readonly resolvePendingRpc: (
+    requestId: string,
+    resolution: PiRpcCommandResolution,
+  ) => PiRpcCommandKind | null
 }
 
 function handlePiRecord(
@@ -215,7 +235,7 @@ function handlePiRecord(
   state: PiParserState,
   callbacks: PiRecordCallbacks,
 ): void {
-  const { emit, cancelUiDialog } = callbacks
+  const { emit, cancelUiDialog, resolvePendingRpc } = callbacks
   const type = record['type']
 
   if (type === 'response') {
@@ -225,11 +245,31 @@ function handlePiRecord(
       state.pendingPromptIds.delete(responseId)
     }
 
+    const data = isRecord(record['data']) ? record['data'] : undefined
+    const errorMessage =
+      typeof record['error'] === 'string' && record['error'].length > 0
+        ? record['error']
+        : `pi rpc command "${command}" failed`
+
+    if (responseId !== undefined) {
+      const resolvedKind = resolvePendingRpc(responseId, {
+        success: record['success'] === true,
+        ...(record['success'] === false ? { error: errorMessage } : {}),
+        ...(data !== undefined ? { data } : {}),
+      })
+      if (resolvedKind === 'abort') {
+        state.abortInFlight = false
+        state.isStreaming = false
+        state.pendingPromptIds.clear()
+        state.lastAssistantText = undefined
+        return
+      }
+      if (resolvedKind === 'steer' || resolvedKind === 'clear_queue') {
+        return
+      }
+    }
+
     if (record['success'] === false) {
-      const errorMessage =
-        typeof record['error'] === 'string' && record['error'].length > 0
-          ? record['error']
-          : `pi rpc command "${command}" failed`
       emit({
         type: 'error',
         text: errorMessage,
@@ -238,11 +278,15 @@ function handlePiRecord(
       return
     }
 
-    const data = isRecord(record['data']) ? record['data'] : undefined
     if (command === 'get_state' && data !== undefined) {
       const sid = data['sessionId']
-      if (typeof sid === 'string' && sid.length > 0 && sid !== state.sessionId) {
+      if (
+        typeof sid === 'string' &&
+        sid.length > 0 &&
+        (!state.sessionEventEmitted || sid !== state.sessionId)
+      ) {
         state.sessionId = sid
+        state.sessionEventEmitted = true
         emit({
           type: 'session',
           sessionId: sid,
@@ -273,6 +317,7 @@ function handlePiRecord(
 
   if (type === 'agent_start') {
     state.isStreaming = true
+    state.suppressAbortedTurnComplete = false
     return
   }
 
@@ -367,7 +412,11 @@ function handlePiRecord(
     }
 
     const stopReason = message['stopReason']
-    if ((stopReason === 'error' || stopReason === 'aborted') && !state.emittedErrorInMessage) {
+    if (
+      (stopReason === 'error' ||
+        (stopReason === 'aborted' && !state.abortInFlight && !state.suppressAbortedTurnComplete)) &&
+      !state.emittedErrorInMessage
+    ) {
       const errMsg = message['errorMessage']
       emit({
         type: 'error',
@@ -403,6 +452,11 @@ function handlePiRecord(
 
   if (type === 'agent_settled') {
     state.isStreaming = false
+    if (state.abortInFlight || state.suppressAbortedTurnComplete) {
+      state.suppressAbortedTurnComplete = false
+      state.lastAssistantText = undefined
+      return
+    }
     emit({
       type: 'turn_complete',
       ...(state.lastAssistantText !== undefined ? { text: state.lastAssistantText } : {}),
@@ -496,8 +550,55 @@ export class PiDriver implements CliDriver {
       paths,
     )
 
-    const parserState = createInitialPiParserState()
+    const parserState = createInitialPiParserState(paths.sessionId)
     let turnCounter = 0
+    let rpcCounter = 0
+    let interruptInFlight: Promise<void> | undefined
+
+    interface PendingRpcEntry {
+      readonly kind: PiRpcCommandKind
+      readonly resolve: (result: PiRpcCommandResolution) => void
+      readonly timer: ReturnType<typeof setTimeout>
+    }
+    const pendingRpcResponses = new Map<string, PendingRpcEntry>()
+
+    const resolvePendingRpc = (
+      requestId: string,
+      resolution: PiRpcCommandResolution,
+    ): PiRpcCommandKind | null => {
+      const entry = pendingRpcResponses.get(requestId)
+      if (entry === undefined) {
+        return null
+      }
+      pendingRpcResponses.delete(requestId)
+      clearTimeout(entry.timer)
+      entry.resolve(resolution)
+      return entry.kind
+    }
+
+    const flushPendingRpcsOnExit = (): void => {
+      for (const [requestId, entry] of pendingRpcResponses) {
+        pendingRpcResponses.delete(requestId)
+        clearTimeout(entry.timer)
+        entry.resolve({ success: false, error: 'pi process exited' })
+      }
+    }
+
+    void managed.exited.then(flushPendingRpcsOnExit)
+
+    const waitForRpcCommand = (
+      kind: PiRpcCommandKind,
+      requestId: string,
+      timeoutMs: number,
+    ): Promise<PiRpcCommandResolution> =>
+      new Promise<PiRpcCommandResolution>((resolve) => {
+        const timer = setTimeout(() => {
+          pendingRpcResponses.delete(requestId)
+          resolve({ success: false, timedOut: true, error: `pi rpc "${kind}" timed out` })
+        }, timeoutMs)
+        timer.unref()
+        pendingRpcResponses.set(requestId, { kind, resolve, timer })
+      })
 
     let sessionRef: ReturnType<typeof attachNdjsonProcessSession> | undefined
 
@@ -522,6 +623,7 @@ export class PiDriver implements CliDriver {
         handlePiRecord(record, parserState, {
           emit,
           cancelUiDialog,
+          resolvePendingRpc,
         })
       },
       ...(paths.ownedByDriver
@@ -535,9 +637,13 @@ export class PiDriver implements CliDriver {
     sessionRef = session
 
     const sendTurn = async (message: string): Promise<void> => {
+      if (interruptInFlight !== undefined) {
+        await interruptInFlight
+      }
       if (session.isStoppedByCaller || !managed.isRunning) {
         throw new Error('Cannot send turn: pi session is no longer running')
       }
+      parserState.suppressAbortedTurnComplete = false
       turnCounter += 1
       const requestId = `sprawl-turn-${turnCounter}`
       const inFlight = parserState.isStreaming || parserState.pendingPromptIds.size > 0
@@ -554,6 +660,113 @@ export class PiDriver implements CliDriver {
         parserState.pendingPromptIds.delete(requestId)
         throw error
       }
+    }
+
+    const steer = async (message: string): Promise<boolean> => {
+      if (session.isStoppedByCaller || !managed.isRunning) {
+        return false
+      }
+      const inFlight = parserState.isStreaming || parserState.pendingPromptIds.size > 0
+      if (!inFlight) {
+        return false
+      }
+      rpcCounter += 1
+      const requestId = `sprawl-steer-${rpcCounter}`
+      const responsePromise = waitForRpcCommand(
+        'steer',
+        requestId,
+        Math.max(1_000, options.stopGraceMs ?? DEFAULT_STOP_GRACE_MS),
+      )
+      try {
+        await writeJsonLine(managed.child.stdin, {
+          id: requestId,
+          type: 'steer',
+          message,
+        })
+      } catch {
+        resolvePendingRpc(requestId, { success: false })
+        return false
+      }
+      const resolution = await responsePromise
+      return resolution.success
+    }
+
+    const interrupt = async (): Promise<void> => {
+      if (session.isStoppedByCaller || !managed.isRunning) {
+        return
+      }
+      if (interruptInFlight !== undefined) {
+        await interruptInFlight
+        return
+      }
+      interruptInFlight = (async (): Promise<void> => {
+        parserState.abortInFlight = true
+        parserState.suppressAbortedTurnComplete = true
+        const timeoutMs = Math.max(500, options.stopGraceMs ?? DEFAULT_STOP_GRACE_MS)
+
+        // Per Pi RPC protocol (`docs/rpc-commands.md`), clear queued steering/follow-up
+        // messages before `abort` so previously steered prompts do not immediately run.
+        rpcCounter += 1
+        const clearQueueId = `sprawl-clear-queue-${rpcCounter}`
+        const clearQueuePromise = waitForRpcCommand('clear_queue', clearQueueId, timeoutMs)
+        try {
+          await writeJsonLine(managed.child.stdin, {
+            id: clearQueueId,
+            type: 'clear_queue',
+          })
+        } catch {
+          resolvePendingRpc(clearQueueId, { success: false })
+          parserState.abortInFlight = false
+          parserState.isStreaming = false
+          parserState.pendingPromptIds.clear()
+          return
+        }
+        const clearQueueResolution = await clearQueuePromise
+        if (clearQueueResolution.timedOut === true) {
+          parserState.abortInFlight = false
+          parserState.isStreaming = false
+          parserState.pendingPromptIds.clear()
+          parserState.lastAssistantText = undefined
+          if (managed.isRunning && !session.isStoppedByCaller) {
+            await session.stop('SIGTERM')
+          }
+          return
+        }
+        if (session.isStoppedByCaller || !managed.isRunning) {
+          parserState.abortInFlight = false
+          parserState.isStreaming = false
+          parserState.pendingPromptIds.clear()
+          parserState.lastAssistantText = undefined
+          return
+        }
+
+        rpcCounter += 1
+        const requestId = `sprawl-abort-${rpcCounter}`
+        const responsePromise = waitForRpcCommand('abort', requestId, timeoutMs)
+        try {
+          await writeJsonLine(managed.child.stdin, {
+            id: requestId,
+            type: 'abort',
+          })
+        } catch {
+          resolvePendingRpc(requestId, { success: false })
+          parserState.abortInFlight = false
+          parserState.isStreaming = false
+          parserState.pendingPromptIds.clear()
+          return
+        }
+        const resolution = await responsePromise
+        parserState.abortInFlight = false
+        parserState.isStreaming = false
+        parserState.pendingPromptIds.clear()
+        parserState.lastAssistantText = undefined
+        if (resolution.timedOut === true && managed.isRunning && !session.isStoppedByCaller) {
+          await session.stop('SIGTERM')
+        }
+      })().finally(() => {
+        interruptInFlight = undefined
+      })
+      await interruptInFlight
     }
 
     try {
@@ -583,10 +796,13 @@ export class PiDriver implements CliDriver {
         return parserState.sessionId
       },
       sendTurn,
+      steer,
+      interrupt,
       events(): AsyncIterable<AgentTurnEvent> {
         return session.queue
       },
       async stop(signal?: NodeJS.Signals): Promise<void> {
+        flushPendingRpcsOnExit()
         await session.stop(signal)
       },
     }

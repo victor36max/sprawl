@@ -6,21 +6,28 @@ import {
   type HarnessKind,
   type HarnessProfile,
 } from '@/adapters/driver'
-import {
-  isFatalProviderError,
-  isUnfencedHtmlErrorPayload,
-  summarizeErrorMessage,
-} from '@/adapters/error-summary'
-import {
-  normalizeToolCallStreamPayload,
-  normalizeToolResultStreamPayload,
-} from '@/adapters/tool-summary'
+import { summarizeErrorMessage } from '@/adapters/error-summary'
 import type { ResolvedRunConfig } from '@/config/loader'
 import {
+  captureLeadTurnBaselines,
+  CompletedSessionTimerRegistry,
+  createAgentTurnAccumulator,
   enqueueAgentEventLog,
+  finalizeCleanSessionExit,
+  finalizeNonZeroSessionExit,
+  finalizeTurnStallState,
+  finalizeZeroTokenProviderError,
+  handleAgentStreamOutputEvent,
+  isZeroTokenProviderTurnError,
   normalizeAgentUsageEvent,
+  persistAgentFailure,
   prepareFreshAgentStartOptions,
+  resetAgentTurnAccumulator,
+  transitionAgentSleepingForIdle,
+  transitionPostTurnToSleep,
+  type AgentTurnAccumulator,
 } from '@/orchestrator/agent-launch'
+import { postLeadConversationalReply } from '@/orchestrator/conversation'
 import type { ProfileHealthTracker } from '@/orchestrator/profile-health'
 import type { MessageRouter } from '@/orchestrator/router'
 import type { ConcurrencySemaphore } from '@/orchestrator/semaphore'
@@ -32,6 +39,7 @@ import {
 } from '@/orchestrator/types'
 import type { SwarmWatchdog, WatchdogStallDecision } from '@/orchestrator/watchdog'
 import {
+  LEAD_COORDINATOR_AGENT_ID,
   TERMINAL_AGENT_STATUSES,
   nowIso,
   type AgentRecord,
@@ -48,8 +56,13 @@ export interface LiveSessionEntry {
   holdsSlot: boolean
   waking: boolean
   stopRequested: boolean
+  interruptInFlight: boolean
+  interruptEpoch: number
+  activeTurnEpoch: number
+  needsPostInterruptAbort: boolean
   exited: boolean
   lastError: string | null
+  readonly turnState: AgentTurnAccumulator
   readonly done: Promise<void>
 }
 
@@ -63,6 +76,7 @@ export interface AgentRunnerCallbacks {
   readonly onStallDetected: (decision: WatchdogStallDecision) => Promise<void>
   readonly onAgentFailed: (agent: AgentRecord, detail: string) => Promise<void>
   readonly onAgentSlept: (agent: AgentRecord) => void
+  readonly onTurnStarted?: (agentId: string) => void
   readonly onWakeIfAllChildrenTerminal?: (agent: AgentRecord) => boolean
   readonly onSessionExited: (agentId: string) => void
   readonly onScheduleWake: (agentId: string, reason: string, priority: number) => void
@@ -119,10 +133,7 @@ export class AgentRunner {
   private readonly pendingStarts = new Set<string>()
   private readonly trackedSessions = new Set<LiveSessionEntry>()
   private readonly reconcilingEntries = new Set<LiveSessionEntry>()
-  private readonly completedSessionTimers = new Map<
-    string,
-    { readonly entry: LiveSessionEntry; readonly timer: ReturnType<typeof setTimeout> }
-  >()
+  private readonly completedSessionTimers = new CompletedSessionTimerRegistry<LiveSessionEntry>()
   private readonly logWrites = new Map<string, Promise<void>>()
   private readonly consecutiveZeroTokenErrors = new Map<string, number>()
 
@@ -159,6 +170,126 @@ export class AgentRunner {
 
   activeSessionCount(): number {
     return this.liveSessions.size
+  }
+
+  /**
+   * Attempts native live mid-turn steering on `agentId`'s running driver handle.
+   * Returns `true` when delivered live mid-turn (e.g. `pi` RPC `steer`), `false` when
+   * unsupported or not currently mid-turn so caller falls back to next-turn queueing.
+   */
+  async steerAgent(agentId: string, message: string): Promise<boolean> {
+    const entry = this.liveSessions.get(agentId)
+    if (
+      entry === undefined ||
+      entry.exited ||
+      entry.stopRequested ||
+      entry.interruptInFlight ||
+      typeof entry.handle.steer !== 'function'
+    ) {
+      return false
+    }
+    try {
+      const delivered = await entry.handle.steer(message)
+      if (delivered) {
+        this.watchdog.recordActivity(agentId)
+      }
+      return delivered
+    } catch {
+      return false
+    }
+  }
+
+  /**
+   * Cleanly aborts `agentId`'s currently executing turn while preserving persisted session
+   * state (`sessionId` / warm RPC process) so the next wake resumes seamlessly.
+   */
+  async interruptAgent(agentId: string): Promise<void> {
+    this.clearCompletedSessionTimer(agentId)
+    const starting = this.startingSessions.get(agentId)
+    if (starting !== undefined) {
+      starting.stopRequested = true
+      await starting.done.catch(() => {})
+    }
+    const entry = this.liveSessions.get(agentId)
+    if (entry === undefined) {
+      this.router.markTurnEnded(agentId)
+      this.semaphore.release(agentId)
+      return
+    }
+    if (entry.exited || entry.stopRequested) {
+      await entry.done.catch(() => {})
+      this.router.markTurnEnded(agentId)
+      this.releaseSessionSlot(entry)
+      return
+    }
+
+    entry.interruptEpoch += 1
+    entry.interruptInFlight = true
+    entry.needsPostInterruptAbort = false
+    resetAgentTurnAccumulator(entry.turnState, this.captureTurnBaselines(agentId))
+
+    try {
+      if (typeof entry.handle.interrupt === 'function') {
+        await entry.handle.interrupt().catch(() => {})
+        while (entry.needsPostInterruptAbort && !entry.stopRequested && !entry.exited) {
+          entry.needsPostInterruptAbort = false
+          await entry.handle.interrupt().catch(() => {})
+        }
+        if (entry.handle.sessionId !== undefined && entry.handle.sessionId.length > 0) {
+          this.store.updateAgentSession(agentId, entry.handle.sessionId)
+        }
+      } else {
+        if (entry.handle.sessionId !== undefined && entry.handle.sessionId.length > 0) {
+          this.store.updateAgentSession(agentId, entry.handle.sessionId)
+        }
+        entry.stopRequested = true
+        await entry.handle.stop('SIGTERM').catch(() => {})
+        if (!this.reconcilingEntries.has(entry)) {
+          await entry.done.catch(() => {})
+        }
+      }
+    } finally {
+      entry.interruptInFlight = false
+      entry.needsPostInterruptAbort = false
+      resetAgentTurnAccumulator(entry.turnState, this.captureTurnBaselines(agentId))
+      this.router.markTurnEnded(agentId)
+      this.releaseSessionSlot(entry)
+    }
+  }
+
+  private isTurnSupersededByInterrupt(entry: LiveSessionEntry, epoch: number): boolean {
+    return entry.interruptInFlight || entry.interruptEpoch !== epoch
+  }
+
+  private async abortSupersededSendTurn(entry: LiveSessionEntry): Promise<void> {
+    if (entry.activeTurnEpoch === entry.interruptEpoch) {
+      // A newer turn at the post-interrupt epoch already owns the session and slot.
+      return
+    }
+    if (entry.interruptInFlight) {
+      entry.needsPostInterruptAbort = true
+      return
+    }
+    if (typeof entry.handle.interrupt === 'function' && !entry.stopRequested && !entry.exited) {
+      entry.interruptInFlight = true
+      try {
+        await entry.handle.interrupt().catch(() => {})
+      } finally {
+        entry.interruptInFlight = false
+      }
+    }
+    if (entry.activeTurnEpoch !== entry.interruptEpoch) {
+      resetAgentTurnAccumulator(entry.turnState, this.captureTurnBaselines(entry.agentId))
+      this.router.markTurnEnded(entry.agentId)
+      this.releaseSessionSlot(entry)
+    }
+  }
+
+  private captureTurnBaselines(agentId: string): {
+    readonly proposalsBeforeTurn: number
+    readonly lastRootMessageIdBeforeTurn: number
+  } {
+    return captureLeadTurnBaselines(this.store, this.runId, agentId)
   }
 
   /**
@@ -246,47 +377,26 @@ export class AgentRunner {
     this.releaseSessionSlot(entry)
   }
 
-  /**
-   * Arms a bounded grace teardown timer for a live session whose DB status is already
-   * terminal (e.g. a self-completed child whose CLI hangs after `complete_branch` without
-   * emitting `turn_complete`/`exit`), ensuring its process and semaphore slot are reclaimed.
-   */
   scheduleCompletedSessionTeardown(agentId: string): void {
     const entry = this.liveSessions.get(agentId)
     if (entry === undefined || entry.exited || entry.stopRequested) {
       return
     }
-    const existing = this.completedSessionTimers.get(agentId)
-    if (existing !== undefined && existing.entry === entry) {
-      return
-    }
-    if (existing !== undefined) {
-      clearTimeout(existing.timer)
-    }
-    const timer = setTimeout(() => {
-      const currentTimer = this.completedSessionTimers.get(agentId)
-      if (currentTimer?.entry !== entry) {
-        return
-      }
-      this.completedSessionTimers.delete(agentId)
-      const currentEntry = this.liveSessions.get(agentId)
-      if (currentEntry !== entry || currentEntry.exited || currentEntry.stopRequested) {
-        return
-      }
-      const freshAgent = this.store.getAgent(agentId)
-      if (freshAgent !== null && !TERMINAL_AGENT_STATUSES.has(freshAgent.status)) {
-        return
-      }
-      void this.stopAgent(agentId, 'SIGTERM').catch(() => {})
-    }, this.completedSelfStopGraceMs)
-    timer.unref()
-    this.completedSessionTimers.set(agentId, { entry, timer })
+    this.completedSessionTimers.schedule({
+      agentId,
+      entry,
+      graceMs: this.completedSelfStopGraceMs,
+      isCurrent: () => this.liveSessions.get(agentId) === entry,
+      isTerminal: () => {
+        const freshAgent = this.store.getAgent(agentId)
+        return freshAgent === null || TERMINAL_AGENT_STATUSES.has(freshAgent.status)
+      },
+      onExpire: () => {
+        void this.stopAgent(agentId, 'SIGTERM').catch(() => {})
+      },
+    })
   }
 
-  /**
-   * Ensures every active live session whose persisted DB status is already `completed`
-   * has a bounded teardown timer armed so hung self-completed processes cannot leak slots.
-   */
   reconcileCompletedLiveSessions(): void {
     for (const [agentId, entry] of this.liveSessions) {
       if (entry.exited || entry.stopRequested) {
@@ -300,22 +410,11 @@ export class AgentRunner {
   }
 
   private clearCompletedSessionTimer(agentId: string, entry?: LiveSessionEntry): void {
-    const existing = this.completedSessionTimers.get(agentId)
-    if (existing === undefined) {
-      return
-    }
-    if (entry !== undefined && existing.entry !== entry) {
-      return
-    }
-    clearTimeout(existing.timer)
-    this.completedSessionTimers.delete(agentId)
+    this.completedSessionTimers.clear(agentId, entry)
   }
 
   private clearAllCompletedSessionTimers(): void {
-    for (const existing of this.completedSessionTimers.values()) {
-      clearTimeout(existing.timer)
-    }
-    this.completedSessionTimers.clear()
+    this.completedSessionTimers.clearAll()
   }
 
   private releaseSessionSlot(entry: LiveSessionEntry): void {
@@ -397,6 +496,12 @@ export class AgentRunner {
       return this.startFreshSession(freshRun, freshAgent, { resumed: true, isWake: true })
     }
 
+    if (entry.interruptInFlight) {
+      this.sleepWithoutWork(agent)
+      return false
+    }
+
+    const wakeEpoch = entry.interruptEpoch
     const decision = this.router.drainWakeDigest(agent.id)
     if (decision.action === 'sleep') {
       // Nothing unread or pending after all; release slot BEFORE emitting status change so
@@ -414,12 +519,18 @@ export class AgentRunner {
     }
 
     this.router.markTurnStarted(agent.id)
+    resetAgentTurnAccumulator(entry.turnState, this.captureTurnBaselines(agent.id))
+    entry.activeTurnEpoch = wakeEpoch
     entry.waking = true
     entry.holdsSlot = true
 
     try {
       await entry.handle.sendTurn(decision.message)
       entry.waking = false
+      if (this.isTurnSupersededByInterrupt(entry, wakeEpoch)) {
+        await this.abortSupersededSendTurn(entry)
+        return false
+      }
       if (entry.stopRequested || (entry.exited && entry.holdsSlot)) {
         // Warm session was stopped or exited concurrently while sendTurn() resolved;
         // clean up and only restart if still running, not stopped, and not expanding.
@@ -427,6 +538,14 @@ export class AgentRunner {
       }
       return true
     } catch {
+      entry.waking = false
+      if (this.isTurnSupersededByInterrupt(entry, wakeEpoch)) {
+        if (entry.activeTurnEpoch !== entry.interruptEpoch) {
+          this.router.markTurnEnded(agent.id)
+          this.releaseSessionSlot(entry)
+        }
+        return false
+      }
       // Warm session died or was stopped while waking; reclaim/release slot safely
       // and only restart via a fresh resumed session when the agent was not stopped/expanding.
       return this.recoverFromDeadWarmSession(agent.id, entry, decision.message)
@@ -595,10 +714,16 @@ export class AgentRunner {
         holdsSlot: true,
         waking: false,
         stopRequested: false,
+        interruptInFlight: false,
+        interruptEpoch: 0,
+        activeTurnEpoch: 0,
+        needsPostInterruptAbort: false,
         exited: false,
         lastError: null,
+        turnState: createAgentTurnAccumulator(),
         done,
       }
+      resetAgentTurnAccumulator(entry.turnState, this.captureTurnBaselines(agent.id))
       this.liveSessions.set(agent.id, entry)
       this.trackedSessions.add(entry)
     } finally {
@@ -631,21 +756,17 @@ export class AgentRunner {
   }
 
   private async consumeSessionEvents(entry: LiveSessionEntry): Promise<void> {
-    const { agentId, handle } = entry
+    const { agentId, handle, turnState } = entry
     let sawExitEvent = false
+    let exitedDuringInterrupt = false
     let turnBoundarySendFailed = false
     let exitCode: number | undefined
-    let turnHadError = false
-    let turnRawError: string | null = null
-    let turnSanitizedError: string | null = null
-    let turnSawHtmlPayload = false
-    let turnSawCodeFence = false
-    let turnUsedTools = false
-    let turnPrefixText = ''
-    let turnTokensOut = 0
-    let turnProducedOutput = false
     let sessionTokensOut = 0
     let currentTurnNumber = (this.store.getAgent(agentId)?.turnCount ?? 0) + 1
+    const isInterruptedExit = (): boolean =>
+      entry.interruptInFlight ||
+      exitedDuringInterrupt ||
+      entry.interruptEpoch !== entry.activeTurnEpoch
 
     try {
       for await (const event of handle.events()) {
@@ -658,118 +779,38 @@ export class AgentRunner {
           continue
         }
 
-        if (event.type === 'text') {
-          if (event.text !== undefined && event.text.length > 0) {
-            if (turnSawHtmlPayload && turnTokensOut === 0 && !turnUsedTools) {
-              const combined: string = `${turnRawError ?? ''}${event.text}`
-              const detail = summarizeErrorMessage(combined)
-              turnRawError = combined
-              turnSanitizedError = detail
-              entry.lastError = detail
-              continue
-            }
+        if (event.type === 'exit') {
+          sawExitEvent = true
+          exitCode = event.exitCode
+          exitedDuringInterrupt = entry.interruptInFlight
+          break
+        }
 
-            if (event.text.includes('```')) {
-              turnSawCodeFence = true
-            }
-
-            const htmlCandidate =
-              turnPrefixText.length > 0 ? `${turnPrefixText}${event.text}` : event.text
-            if (
-              turnTokensOut === 0 &&
-              !turnUsedTools &&
-              !turnSawCodeFence &&
-              isUnfencedHtmlErrorPayload(htmlCandidate)
-            ) {
-              const rawHtml = htmlCandidate
-              const detail = summarizeErrorMessage(rawHtml)
-              turnSawHtmlPayload = true
-              turnProducedOutput = false
-              turnPrefixText = ''
-              turnHadError = true
-              turnRawError = rawHtml
-              turnSanitizedError = detail
-              entry.lastError = detail
-              this.callbacks.emit({
-                type: 'agent_output',
-                runId: this.runId,
-                timestamp: nowIso(this.clock),
-                agentId,
-                kind: 'error',
-                text: detail,
-                turnNumber: currentTurnNumber,
-              })
-              continue
-            }
-
-            if (event.text.trim().length > 0) {
-              turnProducedOutput = true
-              this.recordLiveStreamActivity(entry)
-              if (turnTokensOut === 0 && !turnUsedTools && turnPrefixText.length < 160) {
-                turnPrefixText += event.text
-              }
-            }
-            this.callbacks.emit({
-              type: 'agent_output',
-              runId: this.runId,
-              timestamp: nowIso(this.clock),
-              agentId,
-              kind: 'text',
-              text: event.text,
-              turnNumber: currentTurnNumber,
-            })
-          }
+        if (entry.interruptInFlight) {
           continue
         }
 
-        if (event.type === 'tool_call') {
-          turnProducedOutput = true
-          turnUsedTools = true
-          this.recordLiveStreamActivity(entry)
-          const normalizedCall = normalizeToolCallStreamPayload({
-            ...(event.toolCallId !== undefined ? { toolCallId: event.toolCallId } : {}),
-            ...(event.toolName !== undefined ? { toolName: event.toolName } : {}),
-            ...(event.toolArgs !== undefined ? { toolArgs: event.toolArgs } : {}),
-            ...(event.text !== undefined ? { fallbackText: event.text } : {}),
-          })
-          this.callbacks.emit({
-            type: 'agent_output',
+        if (
+          handleAgentStreamOutputEvent({
             runId: this.runId,
-            timestamp: nowIso(this.clock),
             agentId,
-            kind: 'tool_call',
-            ...normalizedCall,
-            turnNumber: currentTurnNumber,
+            event,
+            turnState,
+            currentTurnNumber,
+            ...(this.clock !== undefined ? { clock: this.clock } : {}),
+            setLastError: (detail) => {
+              entry.lastError = detail
+            },
+            recordActivity: () => this.recordLiveStreamActivity(entry),
+            emit: this.callbacks.emit,
           })
-          continue
-        }
-
-        if (event.type === 'tool_result') {
-          turnProducedOutput = true
-          turnUsedTools = true
-          this.recordLiveStreamActivity(entry)
-          const normalizedResult = normalizeToolResultStreamPayload({
-            ...(event.toolCallId !== undefined ? { toolCallId: event.toolCallId } : {}),
-            ...(event.toolName !== undefined ? { toolName: event.toolName } : {}),
-            ...(event.toolOutput !== undefined ? { toolOutput: event.toolOutput } : {}),
-            ...(event.text !== undefined ? { text: event.text } : {}),
-            ...(event.isError !== undefined ? { isError: event.isError } : {}),
-          })
-          this.callbacks.emit({
-            type: 'agent_output',
-            runId: this.runId,
-            timestamp: nowIso(this.clock),
-            agentId,
-            kind: 'tool_result',
-            ...normalizedResult,
-            turnNumber: currentTurnNumber,
-          })
+        ) {
           continue
         }
 
         if (event.type === 'usage') {
           const { tokensIn, tokensOut, costUsd } = normalizeAgentUsageEvent(event)
-          turnTokensOut += tokensOut
+          turnState.tokensOut += tokensOut
           sessionTokensOut += tokensOut
           if (tokensIn > 0 || tokensOut > 0 || costUsd > 0) {
             this.store.recordAgentUsage(agentId, { tokensIn, tokensOut, costUsd })
@@ -781,43 +822,22 @@ export class AgentRunner {
           continue
         }
 
-        if (event.type === 'error') {
-          const rawDetail = event.text ?? 'Agent driver emitted an error event'
-          const detail = summarizeErrorMessage(rawDetail)
-          entry.lastError = detail
-          turnHadError = true
-          turnRawError = rawDetail
-          turnSanitizedError = detail
-          this.callbacks.emit({
-            type: 'agent_output',
-            runId: this.runId,
-            timestamp: nowIso(this.clock),
-            agentId,
-            kind: 'error',
-            text: detail,
-            turnNumber: currentTurnNumber,
-          })
-          continue
-        }
-
         if (event.type === 'turn_complete') {
-          const hadErrorForTurn = turnHadError
-          const hadZeroTokenError =
-            turnHadError &&
-            turnTokensOut === 0 &&
-            (!turnProducedOutput ||
-              (!turnUsedTools && turnRawError !== null && isFatalProviderError(turnRawError)))
-          const rawErrForTurn = turnRawError
-          const sanitizedErrForTurn = turnSanitizedError
-          turnHadError = false
-          turnRawError = null
-          turnSanitizedError = null
-          turnSawHtmlPayload = false
-          turnSawCodeFence = false
-          turnUsedTools = false
-          turnPrefixText = ''
-          turnTokensOut = 0
-          turnProducedOutput = false
+          const turnEpoch = entry.interruptEpoch
+          if (!this.router.isInTurn(agentId) && !entry.holdsSlot) {
+            resetAgentTurnAccumulator(turnState, this.captureTurnBaselines(agentId))
+            continue
+          }
+
+          const hadErrorForTurn = turnState.hadError
+          const hadZeroTokenError = isZeroTokenProviderTurnError(turnState)
+          const rawErrForTurn = turnState.rawError
+          const sanitizedErrForTurn = turnState.sanitizedError
+          const turnReplyText =
+            turnState.assistantText.trim().length > 0 ? turnState.assistantText : (event.text ?? '')
+          const proposalsBeforeTurn = turnState.proposalsBeforeTurn
+          const lastRootMessageIdBeforeTurn = turnState.lastRootMessageIdBeforeTurn
+          resetAgentTurnAccumulator(turnState)
 
           const updated = this.store.recordAgentUsage(agentId, { turns: 1 })
           currentTurnNumber = updated.turnCount + 1
@@ -832,16 +852,25 @@ export class AgentRunner {
           if (entry.stopRequested || !this.callbacks.isRunActive()) {
             return
           }
+          if (this.isTurnSupersededByInterrupt(entry, turnEpoch)) {
+            continue
+          }
 
           // Reconcile any out-of-process sprawl-ctl SQLite writes made during the turn.
           await this.reconcileStoreForEntry(entry).catch(() => {})
           if (entry.stopRequested || !this.callbacks.isRunActive()) {
             return
           }
+          if (this.isTurnSupersededByInterrupt(entry, turnEpoch)) {
+            continue
+          }
 
           const capHit = await this.callbacks.onCheckRunCaps()
           if (capHit || entry.stopRequested || !this.callbacks.isRunActive()) {
             return
+          }
+          if (this.isTurnSupersededByInterrupt(entry, turnEpoch)) {
+            continue
           }
 
           if (hadZeroTokenError) {
@@ -853,53 +882,83 @@ export class AgentRunner {
             if (fastFailed) {
               return
             }
+            if (this.isTurnSupersededByInterrupt(entry, turnEpoch)) {
+              continue
+            }
           } else if (!hadErrorForTurn) {
             this.consecutiveZeroTokenErrors.delete(agentId)
             this.profileHealth?.recordSuccess(entry.profile.name)
+            if (agentId === LEAD_COORDINATOR_AGENT_ID && turnReplyText.trim().length > 0) {
+              const proposalsAfterTurn = this.store.listProposals(this.runId, { agentId }).length
+              if (proposalsAfterTurn <= proposalsBeforeTurn) {
+                postLeadConversationalReply({
+                  runId: this.runId,
+                  store: this.store,
+                  agent: updated,
+                  replyText: turnReplyText,
+                  turnNumber: updated.turnCount,
+                  lastChannelMessageIdBeforeTurn: lastRootMessageIdBeforeTurn,
+                  ...(this.clock !== undefined ? { clock: this.clock } : {}),
+                  emit: this.callbacks.emit,
+                })
+              }
+            }
           }
 
           // Check per-depth turn budget stall before deciding next turn.
           const turnStall = this.watchdog.recordTurnCompleted(agentId)
           if (turnStall !== null) {
             await this.callbacks.onStallDetected(turnStall)
-            const afterStall = this.store.getAgent(agentId)
-            const isExpanding = this.callbacks.isAgentExpanding?.(agentId) === true
-            if (
-              afterStall === null ||
-              TERMINAL_AGENT_STATUSES.has(afterStall.status) ||
-              afterStall.status === 'sleeping' ||
-              isExpanding ||
-              turnStall.action === 'wake_parent'
-            ) {
-              let latest = afterStall
-              let previousStatus: AgentRecord['status'] | null = null
-              if (latest !== null && latest.status === 'running') {
-                previousStatus = latest.status
-                latest = this.store.transitionAgentStatus(agentId, 'sleeping')
-              }
-              this.router.markTurnEnded(agentId)
-              this.releaseSessionSlot(entry)
-              if (latest !== null && previousStatus !== null) {
-                this.emitStatusChange(latest, previousStatus)
-              }
-              if (latest?.status === 'sleeping') {
-                this.callbacks.onAgentSlept(latest)
-              }
-              if (latest === null || TERMINAL_AGENT_STATUSES.has(latest.status)) {
-                return
-              }
+            if (entry.stopRequested || !this.callbacks.isRunActive()) {
+              return
+            }
+            if (this.isTurnSupersededByInterrupt(entry, turnEpoch)) {
+              continue
+            }
+            const stallOutcome = finalizeTurnStallState({
+              runId: this.runId,
+              store: this.store,
+              router: this.router,
+              agentId,
+              isExpanding: this.callbacks.isAgentExpanding?.(agentId) === true,
+              stallAction: turnStall.action,
+              releaseSlot: () => this.releaseSessionSlot(entry),
+              onAgentSlept: (agent) => this.callbacks.onAgentSlept(agent),
+              ...(this.clock !== undefined ? { clock: this.clock } : {}),
+              emit: this.callbacks.emit,
+            })
+            if (stallOutcome === 'return_loop') {
+              return
+            }
+            if (stallOutcome === 'continue_loop') {
               continue
             }
           }
 
+          if (this.isTurnSupersededByInterrupt(entry, turnEpoch)) {
+            continue
+          }
+
           const decision = this.router.onTurnComplete(agentId)
           if (decision.action === 'send_turn') {
+            entry.activeTurnEpoch = turnEpoch
             this.router.markTurnStarted(agentId)
+            resetAgentTurnAccumulator(turnState, this.captureTurnBaselines(agentId))
             this.watchdog.recordActivity(agentId)
+            this.callbacks.onTurnStarted?.(agentId)
             try {
               await handle.sendTurn(decision.message)
+              if (entry.stopRequested || !this.callbacks.isRunActive()) {
+                return
+              }
+              if (this.isTurnSupersededByInterrupt(entry, turnEpoch)) {
+                await this.abortSupersededSendTurn(entry)
+              }
               continue
             } catch {
+              if (this.isTurnSupersededByInterrupt(entry, turnEpoch)) {
+                continue
+              }
               // Handle closed right at turn boundary; preserve digest and let the clean-exit
               // path transition running -> sleeping, release the slot, and wake via --resume.
               turnBoundarySendFailed = true
@@ -912,39 +971,28 @@ export class AgentRunner {
             }
           }
 
-          // No unread messages (or agent called spawn_children): transition to sleeping and release slot.
-          const currentAgent = this.store.getAgent(agentId)
-          if (currentAgent !== null && !TERMINAL_AGENT_STATUSES.has(currentAgent.status)) {
-            const previousStatus = currentAgent.status
-            const sleptAgent =
-              previousStatus === 'sleeping'
-                ? currentAgent
-                : this.store.transitionAgentStatus(agentId, 'sleeping')
-            this.releaseSessionSlot(entry)
-            if (previousStatus !== 'sleeping') {
-              this.emitStatusChange(sleptAgent, previousStatus)
-            }
-            if (this.router.hasPendingWork(agentId)) {
-              this.callbacks.onScheduleWake(agentId, 'unread_after_yield', 8)
-            } else {
-              this.callbacks.onWakeIfAllChildrenTerminal?.(sleptAgent)
-            }
-            this.callbacks.onAgentSlept(sleptAgent)
-          } else {
-            this.releaseSessionSlot(entry)
+          const stayedAlive = transitionPostTurnToSleep({
+            runId: this.runId,
+            store: this.store,
+            router: this.router,
+            agentId,
+            releaseSlot: () => this.releaseSessionSlot(entry),
+            onScheduleWake: this.callbacks.onScheduleWake,
+            ...(this.callbacks.onWakeIfAllChildrenTerminal !== undefined
+              ? { onWakeIfAllChildrenTerminal: this.callbacks.onWakeIfAllChildrenTerminal }
+              : {}),
+            onAgentSlept: this.callbacks.onAgentSlept,
+            ...(this.clock !== undefined ? { clock: this.clock } : {}),
+            emit: this.callbacks.emit,
+          })
+          if (!stayedAlive) {
             return
           }
           continue
         }
-
-        if (event.type === 'exit') {
-          sawExitEvent = true
-          exitCode = event.exitCode
-          break
-        }
       }
     } catch (error) {
-      if (!entry.stopRequested) {
+      if (!entry.stopRequested && !isInterruptedExit()) {
         entry.lastError = summarizeErrorMessage(formatErrorMessage(error))
         exitCode = exitCode ?? 1
       }
@@ -956,7 +1004,12 @@ export class AgentRunner {
       await handle.stop('SIGTERM').catch(() => {})
     }
 
-    if (entry.waking || entry.stopRequested || !this.callbacks.isRunActive()) {
+    if (
+      entry.waking ||
+      entry.stopRequested ||
+      isInterruptedExit() ||
+      !this.callbacks.isRunActive()
+    ) {
       return
     }
 
@@ -966,6 +1019,7 @@ export class AgentRunner {
     if (
       entry.waking ||
       entry.stopRequested ||
+      isInterruptedExit() ||
       !this.callbacks.isRunActive() ||
       this.liveSessions.get(agentId) !== entry
     ) {
@@ -981,94 +1035,52 @@ export class AgentRunner {
       exitCode ?? (sawExitEvent || turnBoundarySendFailed ? 0 : entry.lastError !== null ? 1 : 0)
 
     if (normalizedExitCode !== 0) {
-      const detail =
-        entry.lastError !== null
-          ? summarizeErrorMessage(
-              `CLI exited with code ${String(normalizedExitCode)}: ${entry.lastError}`,
-            )
-          : `CLI exited unexpectedly with code ${String(normalizedExitCode)}`
-      if (sessionTokensOut === 0) {
-        this.profileHealth?.recordProviderFailure(entry.profile.name, {
-          fatal: true,
-          reason: detail,
-        })
-      }
-      await handle.stop('SIGTERM').catch(() => {})
-      if (this.liveSessions.get(agentId) === entry) {
-        this.liveSessions.delete(agentId)
-      }
-      this.router.markTurnEnded(agentId)
-      this.releaseSessionSlot(entry)
-      if (!this.callbacks.isRunActive()) {
-        return
-      }
-      await this.failAgent(currentAgent, detail)
+      await finalizeNonZeroSessionExit({
+        entry,
+        normalizedExitCode,
+        sessionTokensOut,
+        profileHealth: this.profileHealth,
+        stopHandle: () => handle.stop('SIGTERM').catch(() => {}),
+        detachSession: () => this.detachLiveSession(entry),
+        markTurnEnded: () => this.router.markTurnEnded(agentId),
+        releaseSlot: () => this.releaseSessionSlot(entry),
+        isRunActive: this.callbacks.isRunActive,
+        failAgent: (detail) => this.failAgent(currentAgent, detail),
+      })
       return
     }
 
     // Handle exit(0) after a zero-token provider error / HTML error payload without turn_complete
     // through the same fast-fail and profile-health tracking path.
-    if (
-      turnHadError &&
-      turnTokensOut === 0 &&
-      (!turnProducedOutput ||
-        (!turnUsedTools && turnRawError !== null && isFatalProviderError(turnRawError)))
-    ) {
+    if (isZeroTokenProviderTurnError(turnState)) {
       const fastFailed = await this.handleZeroTokenProviderError({
         entry,
-        rawError: turnRawError,
-        sanitizedError: turnSanitizedError,
+        rawError: turnState.rawError,
+        sanitizedError: turnState.sanitizedError,
       })
       if (fastFailed) {
         return
       }
     }
 
-    // Clean exit (exitCode === 0):
-    // First detach live session entry, mark turn ended, transition running -> sleeping, and release
-    // slot before emitting status changes or scheduling wakes (so clean exits without a prior
-    // turn_complete aren't dropped by router.isInTurn(agentId), synchronous listeners cannot
-    // violate maxConcurrent, and .finally cannot clobber a restarted session's inTurn flag).
-    const previousStatus = currentAgent.status
-    const sleepingAgent =
-      previousStatus === 'running'
-        ? this.store.transitionAgentStatus(agentId, 'sleeping')
-        : currentAgent
-    if (this.liveSessions.get(agentId) === entry) {
-      this.liveSessions.delete(agentId)
-    }
-    this.router.markTurnEnded(agentId)
-    this.releaseSessionSlot(entry)
-    if (previousStatus === 'running') {
-      this.emitStatusChange(sleepingAgent, previousStatus)
-    }
-
-    // If a fresh start/wake is already waiting on this exiting session's teardown, skip
-    // scheduling a duplicate wake or evaluating clean-exit stall semantics.
-    if (this.pendingStarts.has(agentId)) {
-      return
-    }
-
-    // If unread messages or direct prompts arrived before/during exit, wake via fresh resumed session.
-    if (this.router.hasPendingWork(agentId)) {
-      this.callbacks.onScheduleWake(agentId, 'unread_after_clean_exit', 8)
-      return
-    }
-
-    // If all direct children finished while this parent was mid-turn, wake to synthesize
-    // before evaluating clean-exit stall semantics.
-    if (this.callbacks.onWakeIfAllChildrenTerminal?.(sleepingAgent) === true) {
-      return
-    }
-
-    // Otherwise check watchdog clean-exit stall semantics.
-    const cleanExitStall = this.watchdog.evaluateCleanExit(agentId)
-    if (cleanExitStall !== null) {
-      await this.callbacks.onStallDetected(cleanExitStall)
-      return
-    }
-
-    this.callbacks.onAgentSlept(sleepingAgent)
+    await finalizeCleanSessionExit({
+      runId: this.runId,
+      store: this.store,
+      router: this.router,
+      watchdog: this.watchdog,
+      currentAgent,
+      pendingStarts: this.pendingStarts,
+      detachSession: () => this.detachLiveSession(entry),
+      releaseSlot: () => this.releaseSessionSlot(entry),
+      onScheduleWake: this.callbacks.onScheduleWake,
+      ...(this.callbacks.onWakeIfAllChildrenTerminal !== undefined
+        ? { onWakeIfAllChildrenTerminal: this.callbacks.onWakeIfAllChildrenTerminal }
+        : {}),
+      onStallDetected: this.callbacks.onStallDetected,
+      onAgentSlept: this.callbacks.onAgentSlept,
+      ...(this.clock !== undefined ? { clock: this.clock } : {}),
+      emit: this.callbacks.emit,
+    })
   }
 
   private async reconcileStoreForEntry(entry: LiveSessionEntry): Promise<void> {
@@ -1083,81 +1095,57 @@ export class AgentRunner {
     }
   }
 
-  private async handleZeroTokenProviderError(params: {
+  private handleZeroTokenProviderError(params: {
     readonly entry: LiveSessionEntry
     readonly rawError: string | null
     readonly sanitizedError: string | null
   }): Promise<boolean> {
     const { entry, rawError, sanitizedError } = params
-    const { agentId, handle } = entry
-    const consecutive = (this.consecutiveZeroTokenErrors.get(agentId) ?? 0) + 1
-    this.consecutiveZeroTokenErrors.set(agentId, consecutive)
-    const fatal = rawError !== null && isFatalProviderError(rawError)
-    const shouldFastFail = fatal || consecutive >= this.consecutiveZeroTokenErrorLimit
-    this.profileHealth?.recordProviderFailure(entry.profile.name, {
-      fatal: shouldFastFail,
-      reason: sanitizedError ?? 'Zero-token provider error',
+    return finalizeZeroTokenProviderError({
+      agentId: entry.agentId,
+      profileName: entry.profile.name,
+      consecutiveZeroTokenErrors: this.consecutiveZeroTokenErrors,
+      limit: this.consecutiveZeroTokenErrorLimit,
+      rawError,
+      sanitizedError,
+      profileHealth: this.profileHealth,
+      markStopRequested: () => {
+        entry.stopRequested = true
+      },
+      stopHandle: () => entry.handle.stop('SIGTERM').catch(() => {}),
+      detachSession: () => this.detachLiveSession(entry),
+      markTurnEnded: () => this.router.markTurnEnded(entry.agentId),
+      releaseSlot: () => this.releaseSessionSlot(entry),
+      isRunActive: this.callbacks.isRunActive,
+      store: this.store,
+      failAgent: (agent, detail) => this.failAgent(agent, detail),
     })
-
-    if (!shouldFastFail) {
-      return false
-    }
-
-    const failDetail = fatal
-      ? `Provider fatal error (0 tokens): ${sanitizedError ?? 'unknown error'}`
-      : `Consecutive zero-token provider errors (${String(consecutive)}): ${sanitizedError ?? 'unknown error'}`
-    entry.stopRequested = true
-    await handle.stop('SIGTERM').catch(() => {})
-    if (this.liveSessions.get(agentId) === entry) {
-      this.liveSessions.delete(agentId)
-    }
-    this.router.markTurnEnded(agentId)
-    this.releaseSessionSlot(entry)
-    if (!this.callbacks.isRunActive()) {
-      return true
-    }
-    const freshAgent = this.store.getAgent(agentId)
-    if (freshAgent !== null && !TERMINAL_AGENT_STATUSES.has(freshAgent.status)) {
-      await this.failAgent(freshAgent, failDetail)
-    }
-    return true
   }
 
   private async failAgent(agent: AgentRecord, detail: string): Promise<void> {
-    const fresh = this.store.getAgent(agent.id)
-    if (fresh === null || TERMINAL_AGENT_STATUSES.has(fresh.status)) {
-      return
-    }
-    this.consecutiveZeroTokenErrors.delete(fresh.id)
-    const sanitizedDetail = summarizeErrorMessage(detail)
-    const previousStatus = fresh.status
-    const failed = this.store.transitionAgentStatus(fresh.id, 'failed')
-    this.store.appendEvent({
+    this.consecutiveZeroTokenErrors.delete(agent.id)
+    const persisted = persistAgentFailure({
       runId: this.runId,
-      agentId: fresh.id,
-      kind: 'agent_failed',
-      payload: {
-        reason: sanitizedDetail,
-        previousStatus,
-      },
+      store: this.store,
+      agentId: agent.id,
+      detail,
+      ...(this.clock !== undefined ? { clock: this.clock } : {}),
+      emit: this.callbacks.emit,
     })
-    this.emitStatusChange(failed, previousStatus)
-    await this.callbacks.onAgentFailed(failed, sanitizedDetail)
+    if (persisted !== null) {
+      await this.callbacks.onAgentFailed(persisted.failed, persisted.sanitizedDetail)
+    }
   }
 
   private sleepWithoutWork(agent: AgentRecord): void {
-    let updated: AgentRecord | null = null
-    let previousStatus: AgentRecord['status'] | null = null
-    if (agent.status !== 'sleeping' && !TERMINAL_AGENT_STATUSES.has(agent.status)) {
-      previousStatus = agent.status
-      updated = this.store.transitionAgentStatus(agent.id, 'sleeping', {
-        force: previousStatus === 'queued',
-      })
-    }
-    this.semaphore.release(agent.id)
-    if (updated !== null && previousStatus !== null) {
-      this.emitStatusChange(updated, previousStatus)
-    }
+    transitionAgentSleepingForIdle({
+      runId: this.runId,
+      store: this.store,
+      agent,
+      releaseSlot: () => this.semaphore.release(agent.id),
+      ...(this.clock !== undefined ? { clock: this.clock } : {}),
+      emit: this.callbacks.emit,
+    })
   }
 
   private recordLiveStreamActivity(entry: LiveSessionEntry): void {
@@ -1174,6 +1162,12 @@ export class AgentRunner {
         this.emitStatusChange(running, 'sleeping')
       }
       this.watchdog.recordActivity(entry.agentId)
+    }
+  }
+
+  private detachLiveSession(entry: LiveSessionEntry): void {
+    if (this.liveSessions.get(entry.agentId) === entry) {
+      this.liveSessions.delete(entry.agentId)
     }
   }
 

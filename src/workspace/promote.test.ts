@@ -322,6 +322,80 @@ describe('mode-aware result promotion — repo mode', () => {
     expect(await readFile(join(repoDir, 'math.ts'), 'utf8')).toContain('export const FAST = true')
     expect(await readFile(join(repoDir, 'new-helper.ts'), 'utf8')).toBe('export const helper = 1\n')
 
+    // 3b. Repeated patch promotion with overwriteExisting cleanly replaces the prior applied patch.
+    await writeFile(
+      join(winner.path, 'math.ts'),
+      'export function add(a: number, b: number) {\n  return a + b\n}\nexport const FAST = true\nexport const V2 = 2\n',
+      'utf8',
+    )
+    const patchedV2 = await promoteRepoResult({
+      runId: 'run-patch-1',
+      detection,
+      runDir,
+      winnerAgentId: 'a1',
+      winnerWorkspacePath: winner.path,
+      strategy: 'patch',
+      overwriteExisting: true,
+      reportInput: makeReportInput({
+        runId: 'run-patch-1',
+        mode: 'repo',
+        rootPath: detection.rootPath,
+        baseCommit,
+        winnerAgentId: 'a1',
+      }),
+    })
+    expect(patchedV2.patchApplied).toBe(true)
+    expect(await readFile(join(repoDir, 'math.ts'), 'utf8')).toContain('export const V2 = 2')
+
+    // 3c. Re-promoting the exact same diff with overwriteExisting is idempotent.
+    const patchedV2Again = await promoteRepoResult({
+      runId: 'run-patch-1',
+      detection,
+      runDir,
+      winnerAgentId: 'a1',
+      winnerWorkspacePath: winner.path,
+      strategy: 'patch',
+      overwriteExisting: true,
+      reportInput: makeReportInput({
+        runId: 'run-patch-1',
+        mode: 'repo',
+        rootPath: detection.rootPath,
+        baseCommit,
+        winnerAgentId: 'a1',
+      }),
+    })
+    expect(patchedV2Again.patchApplied).toBe(true)
+    expect(await readFile(join(repoDir, 'math.ts'), 'utf8')).toContain('export const V2 = 2')
+
+    // 3d. Conflicting user edit between repeated patch checkpoints fails atomically and preserves prior patch & tree.
+    const prevPatchBeforeConflict = await readFile(patchedV2.patchPath, 'utf8')
+    await writeFile(join(repoDir, 'math.ts'), 'MANUAL USER CONFLICT\n', 'utf8')
+    await writeFile(
+      join(winner.path, 'math.ts'),
+      'export function add(a: number, b: number) {\n  return a + b\n}\nexport const V3 = 3\n',
+      'utf8',
+    )
+    await expect(
+      promoteRepoResult({
+        runId: 'run-patch-1',
+        detection,
+        runDir,
+        winnerAgentId: 'a1',
+        winnerWorkspacePath: winner.path,
+        strategy: 'patch',
+        overwriteExisting: true,
+        reportInput: makeReportInput({
+          runId: 'run-patch-1',
+          mode: 'repo',
+          rootPath: detection.rootPath,
+          baseCommit,
+          winnerAgentId: 'a1',
+        }),
+      }),
+    ).rejects.toMatchObject({ code: 'PATCH_CONFLICT' })
+    expect(await readFile(join(repoDir, 'math.ts'), 'utf8')).toBe('MANUAL USER CONFLICT\n')
+    expect(await readFile(patchedV2.patchPath, 'utf8')).toBe(prevPatchBeforeConflict)
+
     // 4. Zero-diff winner in patch mode succeeds cleanly without invoking git apply.
     const noDiff = await promoteRepoResult({
       runId: 'run-patch-2',
