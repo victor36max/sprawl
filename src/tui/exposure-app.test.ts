@@ -2737,6 +2737,35 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
   })
 
   it('renders live token & spend telemetry across Top Strip, wide Agent Tree, and Result View in VirtualTerminal for 60/90/140 cols across dark/light/NO_COLOR', () => {
+    const telemetryAgents = [
+      {
+        id: 'a0',
+        parentId: null,
+        depth: 0,
+        hypothesis: 'Coordinate latency investigation',
+        harness: 'claude' as const,
+        status: 'sleeping' as const,
+        ageLabel: '12m',
+        tokensIn: 80_000,
+        tokensOut: 40_000,
+        totalTokens: 120_000,
+        costUsd: 0.92,
+      },
+      {
+        id: 'a1',
+        parentId: 'a0',
+        depth: 1,
+        hypothesis: 'Profile lock contention',
+        harness: 'agy' as const,
+        status: 'running' as const,
+        ageLabel: '6m',
+        tokensIn: 40_000,
+        tokensOut: 22_000,
+        totalTokens: 62_000,
+        costUsd: 0.5,
+      },
+    ]
+
     const baseRunning = createRunningState({
       usage: {
         tokensIn: 120_000,
@@ -2744,34 +2773,49 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
         totalTokens: 182_000,
         costUsd: 1.42,
       },
-      agents: [
-        {
-          id: 'a0',
-          parentId: null,
-          depth: 0,
-          hypothesis: 'Coordinate latency investigation',
-          harness: 'claude',
-          status: 'sleeping',
-          ageLabel: '12m',
-          tokensIn: 80_000,
-          tokensOut: 40_000,
-          totalTokens: 120_000,
-          costUsd: 0.92,
-        },
-        {
-          id: 'a1',
-          parentId: 'a0',
-          depth: 1,
-          hypothesis: 'Profile lock contention',
-          harness: 'agy',
-          status: 'running',
-          ageLabel: '6m',
-          tokensIn: 40_000,
-          tokensOut: 22_000,
-          totalTokens: 62_000,
-          costUsd: 0.5,
-        },
-      ],
+      agents: telemetryAgents,
+    })
+
+    const completedMetered = createRunningState({
+      status: 'completed',
+      totalNodes: 2,
+      elapsedLabel: '12m 34s',
+      usage: {
+        tokensIn: 120_000,
+        tokensOut: 62_000,
+        totalTokens: 182_000,
+        costUsd: 1.42,
+      },
+      agents: telemetryAgents,
+      completion: {
+        outcome: 'completed',
+        winnerAgentId: 'a1',
+        winnerHarness: 'agy',
+        winnerHypothesis: 'Profile lock contention',
+        winnerSummary: 'Reduced lock contention by 41% across all workers.',
+        resumeCommand: 'sprawl resume 8f3a',
+      },
+    })
+
+    const completedSubscription = createRunningState({
+      status: 'completed',
+      totalNodes: 2,
+      elapsedLabel: '12m 34s',
+      usage: {
+        tokensIn: 120_000,
+        tokensOut: 62_000,
+        totalTokens: 182_000,
+        costUsd: 0,
+      },
+      agents: telemetryAgents.map((agent) => ({ ...agent, costUsd: 0 })),
+      completion: {
+        outcome: 'completed',
+        winnerAgentId: 'a1',
+        winnerHarness: 'agy',
+        winnerHypothesis: 'Profile lock contention',
+        winnerSummary: 'Reduced lock contention by 41% across all workers.',
+        resumeCommand: 'sprawl resume 8f3a',
+      },
     })
 
     for (const mode of [
@@ -2784,6 +2828,7 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
         { w: 90, h: 28 },
         { w: 140, h: 32 },
       ]) {
+        // 1. Live running view: Top Strip + wide Agent Tree
         const term = new VirtualTerminal({ columns: vp.w, rows: vp.h })
         const app = new ExposureRecordTui({
           state: baseRunning,
@@ -2810,6 +2855,62 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
           expect(fullPlain).toContain('62k · run')
         }
         app.stop(false)
+
+        // 2. Completed Result View: metered cost (> 0) and subscription zero-cost (=== 0)
+        for (const variant of [
+          { label: 'metered', state: completedMetered, expectCost: true },
+          { label: 'subscription', state: completedSubscription, expectCost: false },
+        ] as const) {
+          const resultTerm = new VirtualTerminal({ columns: vp.w, rows: vp.h })
+          const resultApp = new ExposureRecordTui({
+            state: variant.state,
+            terminal: resultTerm,
+            themeOptions: { ...mode, disableTerminalColorQuery: true },
+            initialTab: 'result',
+          })
+          resultApp.start()
+          resultApp.selectPane('result')
+          resultApp.tui.renderNow()
+          const resultLines = resultApp.tui.getScreenLines()
+          expect(resultLines).toHaveLength(vp.h)
+          for (const line of resultLines) {
+            expect(visibleWidth(line)).toBeLessThanOrEqual(vp.w)
+            if (mode.color === 'none') {
+              expect(line).not.toContain('\u001b[38;')
+              expect(line).not.toContain('\u001b[48;')
+            }
+          }
+          const resultTopPlain = stripTerminalSequences(resultLines[0] ?? '')
+          const resultPaneText = resultLines
+            .slice(1)
+            .map((line) => {
+              const plain = stripTerminalSequences(line)
+              if (vp.w >= 90) {
+                const dividerIdx = plain.indexOf('│')
+                return dividerIdx >= 0 ? plain.slice(dividerIdx + 1) : plain
+              }
+              return plain
+            })
+            .join(' ')
+            .replace(/\s+/g, ' ')
+
+          if (vp.w >= 90) {
+            expect(resultTopPlain).toContain(variant.expectCost ? '182k tok · $1.42' : '182k tok')
+            if (!variant.expectCost) {
+              expect(resultTopPlain).not.toContain('$')
+            }
+          }
+          expect(resultPaneText).toContain('RESULT · COMPLETE')
+          expect(resultPaneText).toContain(
+            variant.expectCost
+              ? 'USAGE · 182k tok (120k in / 62k out) · $1.42 · 2 agents · 12m 34s'
+              : 'USAGE · 182k tok (120k in / 62k out) · 2 agents · 12m 34s',
+          )
+          if (!variant.expectCost) {
+            expect(resultPaneText).not.toContain('$')
+          }
+          resultApp.stop(false)
+        }
       }
     }
   })

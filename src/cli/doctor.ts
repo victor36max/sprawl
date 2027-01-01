@@ -12,6 +12,23 @@ import {
 import { probeCliAvailability } from '@/adapters/process'
 import { createDriverRegistry, type DriverRegistry } from '@/adapters/registry'
 import {
+  buildHarnessRemediation,
+  formatDoctorReport,
+  HARNESS_REMEDIATION,
+  type DoctorAuthHint,
+  type DoctorCheckStatus,
+  type DoctorConfigFileReport,
+  type DoctorGitReport,
+  type DoctorHarnessReport,
+  type DoctorPoolReport,
+  type DoctorReport,
+  type DoctorRuntimeReport,
+  type DoctorSqliteReport,
+  type DoctorSymlinkReport,
+  type DoctorTerminalReport,
+  type DoctorWorkspaceReport,
+} from '@/cli/doctor-format'
+import {
   AUTO_DETECT_HARNESSES,
   CONFIG_RELATIVE_PATH,
   ConfigError,
@@ -25,127 +42,27 @@ import {
   type HarnessProfile,
   type ThemeMode,
 } from '@/config/index'
-import {
-  resolveExposureAppearance,
-  resolveExposureColorMode,
-  type ExposureAppearance,
-  type ExposureColorMode,
-} from '@/tui/theme'
+import { resolveExposureAppearance, resolveExposureColorMode } from '@/tui/theme'
 import { detectWorkspace, type DetectWorkspaceOptions } from '@/workspace/detect'
 import { areSamePath } from '@/workspace/paths'
 import { getErrnoCode, isNonFatalSymlinkError } from '@/workspace/sandbox-fs'
 import { WorkspaceError, type WorkspaceDetection } from '@/workspace/types'
 
-export type DoctorCheckStatus = 'ok' | 'warn' | 'fail'
-
-export interface DoctorSqliteReport {
-  readonly status: DoctorCheckStatus
-  readonly available: boolean
-  readonly detail: string
-}
-
-export interface DoctorTerminalReport {
-  readonly isTty: boolean
-  readonly colorMode: ExposureColorMode
-  readonly themeMode: ThemeMode
-  readonly resolvedAppearance: ExposureAppearance
-  readonly noColor: boolean
-  readonly colorFgBg: string | null
-  readonly term: string | null
-}
-
-export interface DoctorRuntimeReport {
-  readonly runtime: 'bun' | 'node'
-  readonly runtimeVersion: string
-  readonly nodeVersion: string
-  readonly bunVersion: string | null
-  readonly nodeCompatible: boolean
-  readonly platform: NodeJS.Platform
-  readonly arch: string
-  readonly osRelease: string
-  readonly sqlite: DoctorSqliteReport
-  readonly terminal: DoctorTerminalReport
-}
-
-export interface DoctorAuthHint {
-  readonly status: 'detected' | 'unknown' | 'not_applicable'
-  readonly detail: string
-}
-
-export interface DoctorHarnessReport {
-  readonly name: string
-  readonly harness: HarnessKind
-  readonly kind: 'builtin' | 'profile'
-  readonly command: string
-  readonly resolvedPath: string | null
-  readonly available: boolean
-  readonly status: DoctorCheckStatus
-  readonly version: string | null
-  readonly reason: string | null
-  readonly model: string | null
-  readonly thinking: string | null
-  readonly authHint: DoctorAuthHint
-  readonly remediation: string | null
-}
-
-export interface DoctorPoolReport {
-  readonly source: 'config' | 'auto-detected' | 'none'
-  readonly profiles: readonly string[]
-  readonly healthyProfiles: readonly string[]
-  readonly missingProfiles: readonly string[]
-}
-
-export interface DoctorGitReport {
-  readonly available: boolean
-  readonly resolvedPath: string | null
-  readonly version: string | null
-  readonly reason: string | null
-}
-
-export interface DoctorSymlinkReport {
-  readonly applicable: boolean
-  readonly supported: boolean
-  readonly kind: 'junction' | 'symlink'
-  readonly detail: string
-}
-
-export interface DoctorWorkspaceReport {
-  readonly cwd: string
-  readonly status: DoctorCheckStatus
-  readonly mode: 'repo' | 'non-repo' | 'unknown'
-  readonly workspaceMode: 'worktree' | 'shared' | 'sandbox' | 'unknown'
-  readonly rootPath: string | null
-  readonly currentBranch: string | null
-  readonly baseCommit: string | null
-  readonly hasUncommittedChanges: boolean
-  readonly dirtyFileCount: number
-  readonly git: DoctorGitReport
-  readonly symlinkCheck: DoctorSymlinkReport
-  readonly warnings: readonly string[]
-  readonly error: string | null
-}
-
-export interface DoctorConfigFileReport {
-  readonly scope: 'user' | 'project'
-  readonly path: string
-  readonly exists: boolean
-  readonly status: 'valid' | 'missing' | 'invalid' | 'same_as_user'
-  readonly error?: string
-  readonly profileCount?: number
-  readonly defaultPool?: readonly string[]
-}
-
-export interface DoctorReport {
-  readonly ok: boolean
-  readonly exitCode: 0 | 1
-  readonly checkedAt: string
-  readonly runtime: DoctorRuntimeReport
-  readonly harnesses: readonly DoctorHarnessReport[]
-  readonly pool: DoctorPoolReport
-  readonly workspace: DoctorWorkspaceReport
-  readonly configs: readonly DoctorConfigFileReport[]
-  readonly blockingIssues: readonly string[]
-  readonly warnings: readonly string[]
+export {
+  buildHarnessRemediation,
+  formatDoctorReport,
+  type DoctorAuthHint,
+  type DoctorCheckStatus,
+  type DoctorConfigFileReport,
+  type DoctorGitReport,
+  type DoctorHarnessReport,
+  type DoctorPoolReport,
+  type DoctorReport,
+  type DoctorRuntimeReport,
+  type DoctorSqliteReport,
+  type DoctorSymlinkReport,
+  type DoctorTerminalReport,
+  type DoctorWorkspaceReport,
 }
 
 export interface DoctorOptions {
@@ -175,6 +92,7 @@ export interface DoctorOptions {
     targetDir: string,
     options?: DetectWorkspaceOptions,
   ) => Promise<WorkspaceDetection>
+  readonly mergeConfigLayersFn?: typeof mergeConfigLayers
   readonly now?: () => Date
 }
 
@@ -187,43 +105,6 @@ export interface DoctorCommandResult {
 const DEFAULT_DOCTOR_PROBE_TIMEOUT_MS = 3_000
 const MIN_NODE_MAJOR = 22
 const MIN_NODE_MINOR = 19
-
-interface HarnessRemediationSpec {
-  readonly installPosix: string
-  readonly installWin32: string
-  readonly login: string
-}
-
-const HARNESS_REMEDIATION: Readonly<Record<Exclude<HarnessKind, 'shell'>, HarnessRemediationSpec>> =
-  {
-    agy: {
-      installPosix:
-        'Install Antigravity CLI (https://antigravity.google/docs/cli) and ensure "agy" is on PATH',
-      installWin32:
-        'Install Antigravity CLI (https://antigravity.google/docs/cli) and ensure "agy" is on PATH',
-      login: 'agy login',
-    },
-    pi: {
-      installPosix: 'npm install -g @earendil-works/pi-coding-agent',
-      installWin32: 'npm install -g @earendil-works/pi-coding-agent',
-      login: 'pi auth login <provider>',
-    },
-    claude: {
-      installPosix: 'curl -fsSL https://claude.ai/install.sh | bash',
-      installWin32: 'irm https://claude.ai/install.ps1 | iex',
-      login: 'claude auth login',
-    },
-    codex: {
-      installPosix: 'npm install -g @openai/codex',
-      installWin32: 'npm install -g @openai/codex',
-      login: 'codex login',
-    },
-    opencode: {
-      installPosix: 'curl -fsSL https://opencode.ai/v2/install | bash',
-      installWin32: 'npm install -g @opencode/cli',
-      login: 'opencode auth login',
-    },
-  }
 
 export function isNodeVersionCompatible(version: string): boolean {
   const match = /^v?(\d+)\.(\d+)/.exec(version.trim())
@@ -245,7 +126,7 @@ export function probeSqliteAvailability(): {
   let db: DatabaseSync | undefined
   try {
     db = new DatabaseSync(':memory:')
-    db.exec('PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;')
+    db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;')
     const row = db.prepare('SELECT sqlite_version() AS version').get() as
       | { readonly version?: unknown }
       | undefined
@@ -462,33 +343,6 @@ export function detectHarnessAuthHint(
   }
 }
 
-export function buildHarnessRemediation(
-  harness: HarnessKind,
-  command: string,
-  platform: NodeJS.Platform,
-  available: boolean,
-  authHint: DoctorAuthHint,
-): string | null {
-  if (harness === 'shell') {
-    if (available) {
-      return null
-    }
-    return `Install "${command}" on PATH or update profiles.<name>.command in .sprawl/config.json`
-  }
-
-  const spec = HARNESS_REMEDIATION[harness]
-  if (!available) {
-    const install = platform === 'win32' ? spec.installWin32 : spec.installPosix
-    return `${install} && ${spec.login}`
-  }
-
-  if (authHint.status === 'unknown') {
-    return spec.login
-  }
-
-  return null
-}
-
 function inspectConfigFiles(
   cwd: string,
   homeDir: string,
@@ -598,16 +452,25 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
 
   // 1. Inspect config files (non-destructive, tolerates invalid config so doctor can report it)
   const configInspection = inspectConfigFiles(cwd, homeDir)
+  const mergeFn = options.mergeConfigLayersFn ?? mergeConfigLayers
+  const configMergeErrors: string[] = []
   let mergedConfig: ReturnType<typeof mergeConfigLayers> | undefined
   try {
-    mergedConfig = mergeConfigLayers({
+    mergedConfig = mergeFn({
       ...(configInspection.userConfig !== undefined ? { user: configInspection.userConfig } : {}),
       ...(configInspection.projectConfig !== undefined
         ? { project: configInspection.projectConfig }
         : {}),
     })
-  } catch {
+  } catch (error) {
     mergedConfig = undefined
+    const message =
+      error instanceof ConfigError
+        ? error.message
+        : error instanceof Error
+          ? error.message
+          : String(error)
+    configMergeErrors.push(message)
   }
 
   const effectiveThemeMode: ThemeMode = mergedConfig?.theme ?? DEFAULT_RUN_CONFIG.theme
@@ -678,15 +541,16 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
   const probeTargets: ProbeTarget[] = []
   for (const builtin of AUTO_DETECT_HARNESSES) {
     const override = configuredByName.get(builtin)
-    const command = override?.command ?? builtin
+    const harness: HarnessKind = override?.harness ?? builtin
+    const command = override?.command ?? harness
     probeTargets.push({
       name: builtin,
-      harness: builtin,
+      harness,
       kind: override !== undefined ? 'profile' : 'builtin',
       command,
       model: override?.model ?? null,
       thinking: override !== undefined ? (getProfileThinkingLevel(override) ?? null) : null,
-      useRegistryDriver: override?.command === undefined,
+      useRegistryDriver: override?.command === undefined && harness !== 'shell',
     })
   }
 
@@ -811,7 +675,11 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
     checkSymlinkFn(platform),
     (async () => {
       try {
-        const detected = await detectWs(cwd, { workspaceMode: effectiveWorkspaceMode })
+        const detected = await detectWs(cwd, {
+          workspaceMode: effectiveWorkspaceMode,
+          gitTimeoutMs: timeoutMs,
+          env,
+        })
         return { ok: true as const, detected }
       } catch (error) {
         const message =
@@ -825,7 +693,7 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
     })(),
   ])
 
-  // 4. Pool & readiness evaluation
+  // 4. Pool & readiness evaluation (mirrors resolveHarnessPool tiering: config -> profiles -> auto-detected)
   const harnessByName = new Map<string, DoctorHarnessReport>(
     harnessReports.map((entry) => [entry.name, entry] as const),
   )
@@ -835,7 +703,13 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
   if (configuredDefaultPool !== undefined && configuredDefaultPool.length > 0) {
     const healthyProfiles: string[] = []
     const missingProfiles: string[] = []
+    const unknownProfiles: string[] = []
     for (const profileName of configuredDefaultPool) {
+      const isKnown = configuredByName.has(profileName) || isBuiltinHarnessName(profileName)
+      if (!isKnown) {
+        unknownProfiles.push(profileName)
+        continue
+      }
       const report = harnessByName.get(profileName)
       if (report?.available) {
         healthyProfiles.push(profileName)
@@ -848,6 +722,26 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
       profiles: [...configuredDefaultPool],
       healthyProfiles,
       missingProfiles,
+      unknownProfiles,
+    }
+  } else if (configuredProfiles.length > 0) {
+    const profileNames = configuredProfiles.map((profile) => profile.name)
+    const healthyProfiles: string[] = []
+    const missingProfiles: string[] = []
+    for (const profileName of profileNames) {
+      const report = harnessByName.get(profileName)
+      if (report?.available) {
+        healthyProfiles.push(profileName)
+      } else {
+        missingProfiles.push(profileName)
+      }
+    }
+    poolReport = {
+      source: 'profiles',
+      profiles: profileNames,
+      healthyProfiles,
+      missingProfiles,
+      unknownProfiles: [],
     }
   } else {
     const autoDetected = harnessReports
@@ -858,6 +752,7 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
       profiles: autoDetected,
       healthyProfiles: autoDetected,
       missingProfiles: [],
+      unknownProfiles: [],
     }
   }
 
@@ -919,6 +814,9 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
   for (const configErr of configInspection.invalidErrors) {
     blockingIssues.push(configErr)
   }
+  for (const mergeErr of configMergeErrors) {
+    blockingIssues.push(mergeErr)
+  }
 
   if (workspaceReport.status === 'fail' && workspaceReport.error !== null) {
     blockingIssues.push(`Workspace not ready: ${workspaceReport.error}`)
@@ -926,18 +824,27 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
     warnings.push(...workspaceReport.warnings)
   }
 
+  for (const unknownProfile of new Set(poolReport.unknownProfiles)) {
+    blockingIssues.push(
+      `Unknown harness profile "${unknownProfile}" in defaultPool (UNKNOWN_PROFILE). Define it in profiles or use a built-in Harness (${AUTO_DETECT_HARNESSES.join(', ')}).`,
+    )
+  }
+
   const healthyHarnessCount = harnessReports.filter((entry) => entry.available).length
-  if (healthyHarnessCount === 0) {
+  if (poolReport.source === 'config' || poolReport.source === 'profiles') {
+    if (poolReport.healthyProfiles.length === 0) {
+      const poolLabel = poolReport.source === 'config' ? 'Configured Pool' : 'Configured Profiles'
+      blockingIssues.push(
+        `${poolLabel} (${poolReport.profiles.join(', ')}) has no healthy Profiles available.`,
+      )
+    } else if (poolReport.missingProfiles.length > 0) {
+      warnings.push(
+        `Some configured Pool Profiles are unavailable: ${poolReport.missingProfiles.join(', ')}.`,
+      )
+    }
+  } else if (healthyHarnessCount === 0) {
     blockingIssues.push(
       `No healthy Harness found on PATH (${AUTO_DETECT_HARNESSES.join(', ')}). Install at least one CLI harness before starting a Run.`,
-    )
-  } else if (poolReport.source === 'config' && poolReport.healthyProfiles.length === 0) {
-    blockingIssues.push(
-      `Configured Pool (${poolReport.profiles.join(', ')}) has no healthy Profiles available.`,
-    )
-  } else if (poolReport.missingProfiles.length > 0) {
-    warnings.push(
-      `Some configured Pool Profiles are unavailable: ${poolReport.missingProfiles.join(', ')}.`,
     )
   }
 
@@ -954,192 +861,6 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
     blockingIssues,
     warnings,
   }
-}
-
-function statusTag(status: DoctorCheckStatus): string {
-  if (status === 'ok') {
-    return '[OK]'
-  }
-  if (status === 'warn') {
-    return '[WARN]'
-  }
-  return '[FAIL]'
-}
-
-function formatWorkspaceModeLabel(mode: DoctorWorkspaceReport['workspaceMode']): string {
-  switch (mode) {
-    case 'worktree':
-      return 'Worktree (git repo)'
-    case 'sandbox':
-      return 'Sandbox (non-repo)'
-    case 'shared':
-      return 'Shared'
-    default:
-      return 'Unavailable'
-  }
-}
-
-export function formatDoctorReport(report: DoctorReport): string {
-  const lines: string[] = []
-  const healthyCount = report.harnesses.filter((h) => h.available).length
-
-  lines.push(`sprawl doctor — ${report.ok ? 'READY' : 'BLOCKED'}`)
-  lines.push('')
-
-  // Runtime & Environment
-  lines.push('Runtime & Environment')
-  const runtimeLabel =
-    report.runtime.bunVersion !== null
-      ? `Bun ${report.runtime.bunVersion} (Node compat ${report.runtime.nodeVersion})`
-      : `Node.js ${report.runtime.nodeVersion}`
-  lines.push(
-    `  ${statusTag(report.runtime.nodeCompatible ? 'ok' : 'warn')} Runtime: ${runtimeLabel} on ${report.runtime.platform}/${report.runtime.arch} (${report.runtime.osRelease})`,
-  )
-  lines.push(`  ${statusTag(report.runtime.sqlite.status)} SQLite: ${report.runtime.sqlite.detail}`)
-  const termInfo = report.runtime.terminal
-  const colorDesc = termInfo.noColor
-    ? 'NO_COLOR active (monochrome)'
-    : `${termInfo.colorMode} color · theme ${termInfo.themeMode} → ${termInfo.resolvedAppearance}`
-  lines.push(
-    `  [OK] Terminal: ${termInfo.isTty ? 'TTY' : 'non-TTY'} · ${colorDesc}${termInfo.term ? ` · TERM=${termInfo.term}` : ''}`,
-  )
-  lines.push('')
-
-  // Harnesses & Profiles
-  lines.push(
-    `Harnesses & Profiles (${String(healthyCount)}/${String(report.harnesses.length)} ready)`,
-  )
-  for (const h of report.harnesses) {
-    const kindNote = h.kind === 'profile' ? ` [Profile → ${h.harness}]` : ''
-    const modelParts: string[] = []
-    if (h.model !== null) {
-      modelParts.push(`model=${h.model}`)
-    }
-    if (h.thinking !== null) {
-      modelParts.push(`level=${h.thinking}`)
-    }
-    const extraMeta = modelParts.length > 0 ? ` (${modelParts.join(', ')})` : ''
-
-    if (h.available) {
-      const versionText = h.version !== null ? h.version : 'available'
-      const pathText = h.resolvedPath !== null ? ` · ${h.resolvedPath}` : ''
-      const authText = h.authHint.status === 'not_applicable' ? '' : ` · auth: ${h.authHint.detail}`
-      lines.push(
-        `  ${statusTag('ok')} ${h.name}${kindNote}${extraMeta} — ${versionText}${pathText}${authText}`,
-      )
-      if (h.authHint.status === 'unknown' && h.remediation !== null) {
-        lines.push(`         hint: ${h.remediation}`)
-      }
-    } else {
-      const reasonText = h.reason ?? `Command "${h.command}" not found on PATH`
-      lines.push(`  ${statusTag(h.status)} ${h.name}${kindNote}${extraMeta} — ${reasonText}`)
-      if (h.remediation !== null) {
-        lines.push(`         fix:  ${h.remediation}`)
-      }
-    }
-  }
-  lines.push('')
-
-  // Pool
-  lines.push('Active Pool')
-  if (report.pool.profiles.length === 0) {
-    lines.push('  [FAIL] No Profiles available for default Pool')
-  } else {
-    const poolStatus: DoctorCheckStatus =
-      report.pool.healthyProfiles.length === 0
-        ? 'fail'
-        : report.pool.missingProfiles.length > 0
-          ? 'warn'
-          : 'ok'
-    lines.push(
-      `  ${statusTag(poolStatus)} ${report.pool.source}: ${report.pool.profiles.join(', ')}`,
-    )
-  }
-  lines.push('')
-
-  // Workspace
-  lines.push('Workspace Readiness')
-  if (report.workspace.git.available) {
-    const gitPath = report.workspace.git.resolvedPath
-      ? ` (${report.workspace.git.resolvedPath})`
-      : ''
-    lines.push(`  [OK] Git: ${report.workspace.git.version ?? 'available'}${gitPath}`)
-  } else {
-    lines.push(
-      `  [WARN] Git: ${report.workspace.git.reason ?? 'not found on PATH'} (non-repo Sandbox mode still available)`,
-    )
-  }
-
-  if (report.workspace.status === 'fail') {
-    lines.push(`  [FAIL] Workspace: ${report.workspace.error ?? 'not ready'}`)
-  } else {
-    const branchInfo =
-      report.workspace.currentBranch !== null
-        ? ` · branch ${report.workspace.currentBranch}`
-        : report.workspace.baseCommit !== null
-          ? ` · commit ${report.workspace.baseCommit.slice(0, 12)}`
-          : ''
-    const dirtyInfo = report.workspace.hasUncommittedChanges
-      ? ` · ${String(report.workspace.dirtyFileCount)} uncommitted change(s)`
-      : ''
-    lines.push(
-      `  ${statusTag(report.workspace.status)} Mode: ${formatWorkspaceModeLabel(report.workspace.workspaceMode)} · ${report.workspace.rootPath ?? report.workspace.cwd}${branchInfo}${dirtyInfo}`,
-    )
-  }
-
-  if (report.workspace.symlinkCheck.applicable || report.workspace.workspaceMode === 'sandbox') {
-    lines.push(
-      `  ${statusTag(report.workspace.symlinkCheck.supported ? 'ok' : 'warn')} Links: ${report.workspace.symlinkCheck.detail}`,
-    )
-  }
-  for (const warn of report.workspace.warnings) {
-    lines.push(`  [WARN] ${warn}`)
-  }
-  lines.push('')
-
-  // Config files
-  lines.push('Configuration')
-  for (const cfg of report.configs) {
-    const scopeLabel = cfg.scope === 'user' ? 'User config' : 'Project config'
-    if (cfg.status === 'valid') {
-      const profileSuffix =
-        cfg.profileCount !== undefined && cfg.profileCount > 0
-          ? ` (${String(cfg.profileCount)} custom Profile${cfg.profileCount === 1 ? '' : 's'})`
-          : ''
-      lines.push(`  [OK] ${scopeLabel}: ${cfg.path}${profileSuffix}`)
-    } else if (cfg.status === 'missing') {
-      lines.push(`  [OK] ${scopeLabel}: ${cfg.path} (not set — using defaults)`)
-    } else if (cfg.status === 'same_as_user') {
-      lines.push(`  [OK] ${scopeLabel}: ${cfg.path} (same as user config)`)
-    } else {
-      lines.push(`  [FAIL] ${scopeLabel}: ${cfg.path} — ${cfg.error ?? 'invalid configuration'}`)
-    }
-  }
-  lines.push('')
-
-  // Summary
-  if (report.blockingIssues.length > 0) {
-    lines.push('Blocking Issues')
-    for (const issue of report.blockingIssues) {
-      lines.push(`  - ${issue}`)
-    }
-    lines.push('')
-  }
-  if (report.warnings.length > 0) {
-    lines.push('Warnings')
-    for (const warning of report.warnings) {
-      lines.push(`  - ${warning}`)
-    }
-    lines.push('')
-  }
-
-  lines.push(
-    report.ok
-      ? `Summary: Ready to run sprawl (${String(healthyCount)} healthy Harness${healthyCount === 1 ? '' : 'es'}, ${formatWorkspaceModeLabel(report.workspace.workspaceMode)}).`
-      : `Summary: ${String(report.blockingIssues.length)} blocking issue${report.blockingIssues.length === 1 ? '' : 's'} detected. Resolve the items above and re-run "sprawl doctor".`,
-  )
-
-  return `${lines.join('\n')}\n`
 }
 
 export async function handleDoctorCommand(

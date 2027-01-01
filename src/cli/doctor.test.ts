@@ -14,6 +14,9 @@ import {
   probeSqliteAvailability,
   runDoctor,
 } from '@/cli/doctor'
+import { ConfigError } from '@/config/index'
+import type { DetectWorkspaceOptions } from '@/workspace/detect'
+import { runGit } from '@/workspace/git'
 import { WorkspaceError, type WorkspaceDetection } from '@/workspace/types'
 
 const tempDirs: string[] = []
@@ -204,6 +207,7 @@ describe('sprawl doctor', () => {
       profiles: ['agy-fast', 'pi', 'local-shell'],
       healthyProfiles: ['agy-fast', 'pi', 'local-shell'],
       missingProfiles: [],
+      unknownProfiles: [],
     })
     expect(report.workspace.status).toBe('ok')
     expect(report.workspace.workspaceMode).toBe('worktree')
@@ -457,5 +461,352 @@ describe('sprawl doctor', () => {
         detail: 'custom shell profile',
       }),
     ).toBeNull()
+  })
+
+  it('uses the profiles pool tier when custom profiles exist without defaultPool and blocks if none are healthy', async () => {
+    const root = makeTempDir('sprawl-doctor-profiles-tier-')
+    const homeDir = path.join(root, 'home')
+    const cwd = path.join(root, 'repo')
+    mkdirSync(homeDir, { recursive: true })
+    mkdirSync(path.join(cwd, '.sprawl'), { recursive: true })
+
+    writeFileSync(
+      path.join(cwd, '.sprawl', 'config.json'),
+      JSON.stringify({
+        profiles: {
+          'broken-shell': { harness: 'shell', command: 'missing-custom-bin' },
+        },
+      }),
+      'utf8',
+    )
+
+    // Unrelated built-in "pi" is healthy on PATH, but custom profiles define the active pool.
+    const blocked = await runDoctor({
+      cwd,
+      homeDir,
+      driverRegistry: makeFakeRegistry({
+        pi: { available: true, version: '1.10.0' },
+      }),
+      resolveExecutable: async (cmd) => (cmd === 'pi' ? '/usr/local/bin/pi' : undefined),
+      detectWorkspaceFn: async () => makeRepoDetection(cwd),
+    })
+
+    expect(blocked.ok).toBe(false)
+    expect(blocked.exitCode).toBe(1)
+    expect(blocked.pool).toEqual({
+      source: 'profiles',
+      profiles: ['broken-shell'],
+      healthyProfiles: [],
+      missingProfiles: ['broken-shell'],
+      unknownProfiles: [],
+    })
+    expect(blocked.blockingIssues.some((issue) => issue.includes('broken-shell'))).toBe(true)
+
+    // Add a healthy custom profile alongside the broken one -> profiles pool is partially healthy (exit 0 + warning)
+    writeFileSync(
+      path.join(cwd, '.sprawl', 'config.json'),
+      JSON.stringify({
+        profiles: {
+          'good-shell': { harness: 'shell', command: 'present-custom-bin' },
+          'broken-shell': { harness: 'shell', command: 'missing-custom-bin' },
+        },
+      }),
+      'utf8',
+    )
+
+    const partial = await runDoctor({
+      cwd,
+      homeDir,
+      driverRegistry: makeFakeRegistry({
+        pi: { available: true, version: '1.10.0' },
+      }),
+      resolveExecutable: async (cmd) => {
+        if (cmd === 'pi') return '/usr/local/bin/pi'
+        if (cmd === 'present-custom-bin') return '/usr/local/bin/present-custom-bin'
+        return undefined
+      },
+      detectWorkspaceFn: async () => makeRepoDetection(cwd),
+    })
+
+    expect(partial.ok).toBe(true)
+    expect(partial.exitCode).toBe(0)
+    expect(partial.pool).toEqual({
+      source: 'profiles',
+      profiles: ['good-shell', 'broken-shell'],
+      healthyProfiles: ['good-shell'],
+      missingProfiles: ['broken-shell'],
+      unknownProfiles: [],
+    })
+    expect(partial.warnings.some((w) => w.includes('broken-shell'))).toBe(true)
+  })
+
+  it('blocks on undefined defaultPool entries (UNKNOWN_PROFILE) even when other profiles are healthy', async () => {
+    const root = makeTempDir('sprawl-doctor-unknown-pool-')
+    const homeDir = path.join(root, 'home')
+    const cwd = path.join(root, 'repo')
+    mkdirSync(homeDir, { recursive: true })
+    mkdirSync(path.join(cwd, '.sprawl'), { recursive: true })
+    writeFileSync(
+      path.join(cwd, '.sprawl', 'config.json'),
+      JSON.stringify({
+        defaultPool: ['pi', 'typo'],
+      }),
+      'utf8',
+    )
+
+    const report = await runDoctor({
+      cwd,
+      homeDir,
+      driverRegistry: makeFakeRegistry({
+        pi: { available: true, version: '1.10.0' },
+      }),
+      resolveExecutable: async (cmd) => (cmd === 'pi' ? '/usr/local/bin/pi' : undefined),
+      detectWorkspaceFn: async () => makeRepoDetection(cwd),
+    })
+
+    expect(report.ok).toBe(false)
+    expect(report.exitCode).toBe(1)
+    expect(report.pool).toEqual({
+      source: 'config',
+      profiles: ['pi', 'typo'],
+      healthyProfiles: ['pi'],
+      missingProfiles: [],
+      unknownProfiles: ['typo'],
+    })
+    expect(
+      report.blockingIssues.some(
+        (issue) => issue.includes('UNKNOWN_PROFILE') && issue.includes('typo'),
+      ),
+    ).toBe(true)
+    const formatted = formatDoctorReport(report)
+    expect(formatted).toContain('[FAIL] config: pi, typo (unknown: typo)')
+  })
+
+  it('surfaces invalid maxTime and mergeConfigLayers errors as blocking issues instead of swallowing them', async () => {
+    const root = makeTempDir('sprawl-doctor-merge-error-')
+    const homeDir = path.join(root, 'home')
+    const cwd = path.join(root, 'repo')
+    mkdirSync(homeDir, { recursive: true })
+    mkdirSync(path.join(cwd, '.sprawl'), { recursive: true })
+
+    writeFileSync(
+      path.join(cwd, '.sprawl', 'config.json'),
+      JSON.stringify({ maxTime: 'bogus' }),
+      'utf8',
+    )
+
+    const invalidDurationReport = await runDoctor({
+      cwd,
+      homeDir,
+      driverRegistry: makeFakeRegistry({
+        pi: { available: true, version: '1.10.0' },
+      }),
+      resolveExecutable: async (cmd) => (cmd === 'pi' ? '/usr/local/bin/pi' : undefined),
+      detectWorkspaceFn: async () => makeRepoDetection(cwd),
+    })
+
+    expect(invalidDurationReport.ok).toBe(false)
+    expect(invalidDurationReport.exitCode).toBe(1)
+    expect(invalidDurationReport.blockingIssues.some((issue) => issue.includes('maxTime'))).toBe(
+      true,
+    )
+
+    // Also verify mergeConfigLayers() exceptions are never swallowed
+    writeFileSync(
+      path.join(cwd, '.sprawl', 'config.json'),
+      JSON.stringify({ theme: 'dark' }),
+      'utf8',
+    )
+    const mergeThrowReport = await runDoctor({
+      cwd,
+      homeDir,
+      driverRegistry: makeFakeRegistry({
+        pi: { available: true, version: '1.10.0' },
+      }),
+      resolveExecutable: async (cmd) => (cmd === 'pi' ? '/usr/local/bin/pi' : undefined),
+      detectWorkspaceFn: async () => makeRepoDetection(cwd),
+      mergeConfigLayersFn: () => {
+        throw new ConfigError('INVALID_OPTIONS', 'Invalid maxTime duration "bogus" during merge')
+      },
+    })
+
+    expect(mergeThrowReport.ok).toBe(false)
+    expect(mergeThrowReport.exitCode).toBe(1)
+    expect(
+      mergeThrowReport.blockingIssues.some((issue) =>
+        issue.includes('Invalid maxTime duration "bogus" during merge'),
+      ),
+    ).toBe(true)
+  })
+
+  it('respects override.harness when a custom profile reuses a built-in harness name', async () => {
+    const root = makeTempDir('sprawl-doctor-builtin-override-')
+    const homeDir = path.join(root, 'home')
+    const cwd = path.join(root, 'repo')
+    mkdirSync(homeDir, { recursive: true })
+    mkdirSync(path.join(cwd, '.sprawl'), { recursive: true })
+
+    writeFileSync(
+      path.join(cwd, '.sprawl', 'config.json'),
+      JSON.stringify({
+        profiles: {
+          claude: { harness: 'shell', command: 'claude-wrapper' },
+          codex: { harness: 'pi', model: 'sonnet-4' },
+        },
+      }),
+      'utf8',
+    )
+
+    const probedCommands: string[] = []
+    const report = await runDoctor({
+      cwd,
+      homeDir,
+      platform: 'linux',
+      driverRegistry: makeFakeRegistry({
+        pi: { available: true, version: '1.10.0' },
+        claude: { available: false, reason: 'should not probe claude registry driver' },
+        codex: { available: false, reason: 'should not probe codex registry driver' },
+      }),
+      resolveExecutable: async (cmd) => {
+        if (cmd === 'claude-wrapper') return '/usr/local/bin/claude-wrapper'
+        if (cmd === 'pi') return '/usr/local/bin/pi'
+        return undefined
+      },
+      probeCommand: async (cmd) => {
+        probedCommands.push(cmd)
+        return { available: false, reason: 'unexpected --version probe for shell override' }
+      },
+      detectWorkspaceFn: async () => makeRepoDetection(cwd),
+    })
+
+    expect(report.ok).toBe(true)
+    expect(report.exitCode).toBe(0)
+    expect(probedCommands).toEqual([])
+
+    const claudeEntry = report.harnesses.find((h) => h.name === 'claude')
+    expect(claudeEntry).toMatchObject({
+      name: 'claude',
+      harness: 'shell',
+      kind: 'profile',
+      command: 'claude-wrapper',
+      resolvedPath: '/usr/local/bin/claude-wrapper',
+      available: true,
+      status: 'ok',
+      authHint: { status: 'not_applicable' },
+      remediation: null,
+    })
+
+    const codexEntry = report.harnesses.find((h) => h.name === 'codex')
+    expect(codexEntry).toMatchObject({
+      name: 'codex',
+      harness: 'pi',
+      kind: 'profile',
+      command: 'pi',
+      resolvedPath: '/usr/local/bin/pi',
+      available: true,
+      status: 'ok',
+      version: '1.10.0',
+      model: 'sonnet-4',
+    })
+
+    // Missing shell override on built-in name reports shell remediation, not claude install script
+    const missingShellReport = await runDoctor({
+      cwd,
+      homeDir,
+      platform: 'linux',
+      driverRegistry: makeFakeRegistry({
+        pi: { available: true, version: '1.10.0' },
+      }),
+      resolveExecutable: async (cmd) => (cmd === 'pi' ? '/usr/local/bin/pi' : undefined),
+      probeCommand: async (cmd) => {
+        probedCommands.push(cmd)
+        return { available: false, reason: 'unexpected probe' }
+      },
+      detectWorkspaceFn: async () => makeRepoDetection(cwd),
+    })
+    const missingClaude = missingShellReport.harnesses.find((h) => h.name === 'claude')
+    expect(missingClaude).toMatchObject({
+      harness: 'shell',
+      available: false,
+      status: 'fail',
+      authHint: { status: 'not_applicable' },
+    })
+    expect(missingClaude?.remediation).toContain('claude-wrapper')
+    expect(missingClaude?.remediation).not.toContain('claude.ai/install')
+  })
+
+  it('passes gitTimeoutMs and env to detectWorkspace so git availability and workspaceMode stay consistent', async () => {
+    const root = makeTempDir('sprawl-doctor-env-git-')
+    const homeDir = path.join(root, 'home')
+    const repoDir = path.join(root, 'repo')
+    mkdirSync(homeDir, { recursive: true })
+    mkdirSync(repoDir, { recursive: true })
+
+    // 1. Verify gitTimeoutMs and env are forwarded to detectWorkspaceFn
+    let capturedOptions: DetectWorkspaceOptions | undefined
+    await runDoctor({
+      cwd: repoDir,
+      homeDir,
+      probeTimeoutMs: 1_234,
+      env: { PATH: '/custom/bin' },
+      driverRegistry: makeFakeRegistry({
+        pi: { available: true, version: '1.10.0' },
+      }),
+      resolveExecutable: async (cmd) => (cmd === 'pi' ? '/custom/bin/pi' : undefined),
+      detectWorkspaceFn: async (_dir, opts) => {
+        capturedOptions = opts
+        return makeSandboxDetection(repoDir)
+      },
+    })
+    expect(capturedOptions?.gitTimeoutMs).toBe(1_234)
+    expect(capturedOptions?.env?.['PATH']).toBe('/custom/bin')
+
+    // 2. Real git repo with PATH: '' must consistently report git unavailable and sandbox mode (not worktree)
+    writeFileSync(path.join(repoDir, 'index.ts'), 'export const x = 1\n', 'utf8')
+    await runGit(['init', '-b', 'main'], { cwd: repoDir })
+    await runGit(['add', '-A'], { cwd: repoDir })
+    await runGit(['commit', '-m', 'init'], {
+      cwd: repoDir,
+      env: {
+        GIT_AUTHOR_NAME: 'test',
+        GIT_AUTHOR_EMAIL: 'test@example.com',
+        GIT_COMMITTER_NAME: 'test',
+        GIT_COMMITTER_EMAIL: 'test@example.com',
+      },
+    })
+
+    const noGitEnvReport = await runDoctor({
+      cwd: repoDir,
+      homeDir,
+      env: { PATH: '' },
+      driverRegistry: makeFakeRegistry({
+        pi: { available: true, version: '1.10.0' },
+      }),
+    })
+
+    expect(noGitEnvReport.workspace.git.available).toBe(false)
+    expect(noGitEnvReport.workspace.workspaceMode).toBe('sandbox')
+    expect(noGitEnvReport.workspace.mode).toBe('non-repo')
+    expect(noGitEnvReport.workspace.warnings.some((w) => w.includes('git executable'))).toBe(true)
+
+    // With explicit workspaceMode: 'worktree' and PATH: '', doctor blocks cleanly
+    mkdirSync(path.join(repoDir, '.sprawl'), { recursive: true })
+    writeFileSync(
+      path.join(repoDir, '.sprawl', 'config.json'),
+      JSON.stringify({ workspaceMode: 'worktree' }),
+      'utf8',
+    )
+    const blockedWorktreeReport = await runDoctor({
+      cwd: repoDir,
+      homeDir,
+      env: { PATH: '' },
+      driverRegistry: makeFakeRegistry({
+        pi: { available: true, version: '1.10.0' },
+      }),
+    })
+    expect(blockedWorktreeReport.workspace.git.available).toBe(false)
+    expect(blockedWorktreeReport.workspace.status).toBe('fail')
+    expect(blockedWorktreeReport.ok).toBe(false)
+    expect(blockedWorktreeReport.exitCode).toBe(1)
   })
 })

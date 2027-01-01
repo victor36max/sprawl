@@ -40,6 +40,7 @@ const SPRAWL_COMMIT_IDENTITY_ENV = {
 export interface GitCommandOptions {
   readonly cwd: string
   readonly env?: Readonly<Record<string, string | undefined>>
+  readonly baseEnv?: Readonly<Record<string, string | undefined>>
   readonly timeoutMs?: number
   readonly allowFailure?: boolean
   readonly signal?: AbortSignal
@@ -328,7 +329,7 @@ export async function runGit(
   }
 
   const timeoutMs = options.timeoutMs ?? DEFAULT_GIT_TIMEOUT_MS
-  const env = buildSanitizedGitEnv(options.env)
+  const env = buildSanitizedGitEnv(options.env, options.baseEnv)
 
   return new Promise<GitCommandResult>((resolvePromise, rejectPromise) => {
     const plan = buildSpawnPlan({
