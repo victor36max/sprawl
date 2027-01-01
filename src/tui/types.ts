@@ -452,7 +452,7 @@ export function formatCompletionBanner(state: ExposureState): string {
   switch (completion.outcome) {
     case 'completed': {
       lines.push(
-        `SPRAWL COMPLETE · ${state.runId}${completion.winnerAgentId ? ` (winner: ${completion.winnerAgentId})` : ''}`,
+        `SPRAWL COMPLETE · ${state.runId}${completion.winnerAgentId ? ` (agent: ${completion.winnerAgentId})` : ''}`,
       )
       if (completion.winnerSummary) {
         lines.push(`Solution: ${completion.winnerSummary}`)

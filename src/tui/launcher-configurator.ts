@@ -356,7 +356,7 @@ export class RunConfiguratorPane implements Component, Focusable {
         submenu: (currentValue, done) =>
           this.openInlineEditor(done, {
             title: 'Max agents (--max-agents)',
-            subtitle: 'Total worker budget for this run (presets 6–50 or custom integer >= 1).',
+            subtitle: 'Total agent budget for this run (presets 6–50 or custom integer >= 1).',
             initialValue: currentValue,
             presets: ['6', '12', '20', '30', '50'],
             validate: (raw) =>
@@ -379,7 +379,8 @@ export class RunConfiguratorPane implements Component, Focusable {
         submenu: (currentValue, done) =>
           this.openInlineEditor(done, {
             title: 'Max concurrent (--max-concurrent)',
-            subtitle: 'Active worker semaphore slots (presets 2–12 or custom integer >= 1).',
+            subtitle:
+              'Maximum active agents running concurrently (presets 2–12 or custom integer >= 1).',
             initialValue: currentValue,
             presets: ['2', '4', '6', '8', '12'],
             validate: (raw) =>
@@ -903,7 +904,7 @@ export class RunConfiguratorPane implements Component, Focusable {
     if (this.draft.workspaceMode === 'shared') {
       lines.push(theme.paintLine('', safeWidth, bg))
       const cautionWidth = Math.max(1, Math.min(PROSE_MAX_MEASURE, safeWidth - 2))
-      const cautionText = `${theme.filtrationPill('CAUTION')} ${theme.style('Shared workspace mode edits files directly in place (no git worktrees).', 'Z10')}`
+      const cautionText = `${theme.filtrationPill('CAUTION')} ${theme.style('Shared workspace mode edits files directly in the working directory (no git worktrees).', 'Z10')}`
       for (const wrapped of wrapTextWithAnsi(cautionText, cautionWidth)) {
         lines.push(theme.paintLine(` ${wrapped}`, safeWidth, 'GATE_BG'))
       }

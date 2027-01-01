@@ -709,17 +709,17 @@ function renderFailedAgentBanner(
 
   const headerLeft = theme.style(`╳╳ FAIL · ${agent.id} (${agent.harness})`, 'Z8')
   const headerRight = theme.style(
-    `DRIVER ERROR · ${agent.ageLabel}`,
+    `HARNESS ERROR · ${agent.ageLabel}`,
     allowFiltration ? 'FILTRATION' : 'Z10',
     undefined,
     { bold: true },
   )
   const titleLines = wrapTextWithAnsi(
-    theme.style('Worker process exited abnormally', 'Z10', undefined, { bold: true }),
+    theme.style('Agent process exited abnormally', 'Z10', undefined, { bold: true }),
     proseWidth,
   )
   const bodyLines = wrapTextWithAnsi(
-    theme.style(agent.errorReason ?? 'Driver exited with a non-zero status.', 'Z9'),
+    theme.style(agent.errorReason ?? 'Harness exited with a non-zero status.', 'Z9'),
     proseWidth,
   )
 

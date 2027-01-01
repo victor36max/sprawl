@@ -166,11 +166,11 @@ export class SettingsOverlayComponent implements Component, Focusable {
         id: 'maxConcurrent',
         label: 'Max concurrent',
         description:
-          'Runtime concurrency semaphore slots (--max-concurrent). Increasing drains queued agents immediately.',
+          'Maximum active agents running concurrently (--max-concurrent). Increasing drains queued agents immediately.',
         currentValue: String(this.maxConcurrent),
         submenu: (currentValue, done) =>
           openInlineEditor(done, {
-            title: 'Max concurrent slots',
+            title: 'Max concurrent',
             subtitle: 'Active agent processes permitted simultaneously (>= 1).',
             initialValue: currentValue,
             presets: ['2', '4', '6', '8', '12'],
@@ -191,12 +191,12 @@ export class SettingsOverlayComponent implements Component, Focusable {
         id: 'maxAgents',
         label: 'Max agents',
         description:
-          'Hard cap on total spawned workers for this run (--max-agents). Raise to unlock further expansion.',
+          'Hard cap on total spawned agents for this run (--max-agents). Raise to unlock further expansion.',
         currentValue: String(this.maxAgents),
         submenu: (currentValue, done) =>
           openInlineEditor(done, {
             title: 'Max agents cap',
-            subtitle: 'Total spawned worker limit for this run (>= 1).',
+            subtitle: 'Total spawned agent limit for this run (>= 1).',
             initialValue: currentValue,
             presets: ['6', '12', '20', '30', '50'],
             validate: (raw) =>

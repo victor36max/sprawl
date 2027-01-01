@@ -421,7 +421,7 @@ function renderGenericMessageSheet(
     ? theme.style('▎', 'FILTRATION', undefined, { bold: true })
     : theme.style('│', 'Z6')
 
-  const badgeText = message.badge ?? (message.isConflict ? 'CONFLICT ╳╳' : 'NOTE')
+  const badgeText = message.badge ?? (message.isConflict ? 'DEAD END' : 'NOTE')
   const senderSuffix = message.harness
     ? ` · ${message.senderLabel} (${message.harness})`
     : ` · ${message.senderLabel}`
@@ -742,7 +742,7 @@ export class ChatTimelineView implements Component {
       const guidance =
         state.readOnly === true
           ? 'No conversation turns were recorded in this run. Browse [2] #findings, [3] #dead-ends, or [4] Stream.'
-          : 'Type below to talk directly with a0, steer mid-turn, or address a specialist with @aN. Press Tab for Nav mode.'
+          : 'Type below to talk directly with a0, steer mid-turn, or address an agent with @aN. Press Tab for Nav mode.'
       for (const wrapped of wrapTextWithAnsi(theme.style(guidance, 'Z8'), proseWidth)) {
         lines.push(theme.paintLine(`${indent}${wrapped}`, safeWidth, 'Z3'))
       }

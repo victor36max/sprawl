@@ -1300,6 +1300,62 @@ describe('ExposureLauncherTui', () => {
 
     app.stop()
   })
+
+  it('renders plain-English LAUNCHER copy with zero leaked darkroom terms across 60/90/140 cols in Dark, Light, and NO_COLOR', () => {
+    const leakedTerms = [
+      'EXPOSURE RECORD',
+      'LOAD HATCH',
+      'FILTER ·',
+      'GLYPHS:',
+      'CONFLICT ╳╳',
+      'LINEAGE',
+      'SLOTS',
+      'NODES',
+      'TRACK:',
+    ]
+    for (const themeOptions of [
+      {
+        color: 'truecolor' as const,
+        appearance: 'dark' as const,
+        disableTerminalColorQuery: true,
+      },
+      {
+        color: 'truecolor' as const,
+        appearance: 'light' as const,
+        disableTerminalColorQuery: true,
+      },
+      {
+        color: 'none' as const,
+        appearance: 'dark' as const,
+        disableTerminalColorQuery: true,
+      },
+    ]) {
+      for (const width of [60, 90, 140]) {
+        const term = new VirtualTerminal({ columns: width, rows: 30 })
+        const app = new ExposureLauncherTui({
+          draft: makeDraft(),
+          recentRuns: RECENT_RUNS,
+          workspaceLabel: 'sprawl',
+          workspaceMode: 'repo',
+          terminal: term,
+          themeOptions,
+          onSaveDefaults: () => '/tmp/.sprawl/config.json',
+        })
+        for (const tab of ['new-run', 'recent-runs'] as const) {
+          app.selectTab(tab)
+          const plain = app
+            .renderFrame(width, 30)
+            .map((line) => stripTerminalSequences(line))
+            .join('\n')
+          expect(plain).toContain('LAUNCHER')
+          for (const termText of leakedTerms) {
+            expect(plain.toUpperCase()).not.toContain(termText)
+          }
+        }
+        app.stop()
+      }
+    }
+  })
 })
 
 function extractOsc52Clipboard(raw: string): string | undefined {

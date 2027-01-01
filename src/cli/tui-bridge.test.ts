@@ -1366,7 +1366,7 @@ describe('TuiOrchestratorBridge', () => {
     expect(compactFrame).not.toContain('test case 9 passed')
     expect(compactFrame).toContain('Turn 1 completed')
     expect(compactFrame).toContain('Spawned 1 child: a1.1')
-    expect(compactFrame).toContain('Accepted solution proposal prop-stream-1')
+    expect(compactFrame).toContain('Accepted deliverable prop-stream-1')
 
     // Switch to Nav mode via Tab, then press 'v' on Stream tab to expand tool output previews
     terminal.sendInput('\t')

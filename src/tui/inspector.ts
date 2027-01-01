@@ -384,7 +384,7 @@ function renderSheetLines(
   const proseWidth = Math.min(PROSE_MAX_MEASURE, innerWidth)
 
   const badgeText =
-    message.badge ?? (isCheckpoint ? 'CHECKPOINT' : message.isConflict ? 'CONFLICT ╳╳' : 'NOTE')
+    message.badge ?? (isCheckpoint ? 'CHECKPOINT' : message.isConflict ? 'DEAD END' : 'NOTE')
   const senderSuffix = message.harness
     ? ` · ${message.senderLabel} (${message.harness})`
     : ` · ${message.senderLabel}`
@@ -539,8 +539,8 @@ export class FindingsInspectorView implements Component {
 
     const legend =
       safeWidth >= 72
-        ? `${theme.style('GLYPHS:', 'Z8')} ${theme.hatch('queued')} queued · ${theme.hatch('sleeping')} sleep · ${theme.hatch('running')} run · ${theme.hatch('leading')} done/lead · ${theme.hatch('conflict')} conflict`
-        : `${theme.hatch('queued')} q · ${theme.hatch('sleeping')} slp · ${theme.hatch('running')} run · ${theme.hatch('leading')} lead · ${theme.hatch('conflict')} fail`
+        ? `${theme.style('STATUS:', 'Z8')} ${theme.hatch('queued')} queued · ${theme.hatch('sleeping')} sleep · ${theme.hatch('running')} run · ${theme.hatch('leading')} done · ${theme.hatch('conflict')} dead end`
+        : `${theme.hatch('queued')} q · ${theme.hatch('sleeping')} slp · ${theme.hatch('running')} run · ${theme.hatch('leading')} done · ${theme.hatch('conflict')} dead end`
     lines.push(theme.paintLine(` ${legend}`, safeWidth, 'Z2'))
     lines.push(theme.paintLine('', safeWidth, 'Z3'))
 
@@ -548,7 +548,7 @@ export class FindingsInspectorView implements Component {
       lines.push(
         ...renderEmptySheet(
           'No verified #findings yet',
-          'Distilled breakthroughs, verified evidence, and specialist deliverables posted by active branches will accumulate here.',
+          'Distilled breakthroughs, verified evidence, and deliverables posted by active branches will accumulate here.',
           safeWidth,
           theme,
         ),

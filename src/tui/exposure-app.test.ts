@@ -128,7 +128,7 @@ function createRunningState(overrides: Partial<ExposureState> = {}): ExposureSta
         agentId: 'a1.3',
         senderLabel: 'a1.3',
         harness: 'claude',
-        badge: 'CONFLICT ╳╳',
+        badge: 'DEAD END',
         statusTag: 'PRUNED BY a1 · 11m ago',
         isConflict: true,
         title: 'Static slab pool regressed p99 latency',
@@ -200,7 +200,7 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
         const plain = frame.map(stripTerminalSequences).join('\n')
         expect(plain).toContain('SPRAWL')
         expect(plain).toContain('8f3a')
-        expect(plain).toContain('FILTER · STALL')
+        expect(plain).toContain('STALLED')
         expect(plain).toContain('To: a0 ▾')
         if (width >= 80) {
           // Split layout shows both tree and inspector simultaneously
@@ -281,7 +281,7 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
     })
     app.start()
     const before = app.tui.getScreenLines().join('\n')
-    expect(before).toContain('GLYPHS:')
+    expect(before).toContain('STATUS:')
     expect(before).toContain('FINDING #f1')
 
     app.getActiveInspectorScrollView().scrollTo(24)
@@ -397,10 +397,10 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
     app.tui.renderNow()
     expect(app.tui.getScreenLines().join('\n')).toContain('Jump to live end')
 
-    // 3. Active #findings + glyph legend
+    // 3. Active #findings + status legend
     app.selectPane('findings')
     plain = app.renderFrame(140, 28).join('\n')
-    expect(plain).toContain('GLYPHS:')
+    expect(plain).toContain('STATUS:')
     expect(plain).toContain('RECORD #p4')
 
     // 4. Stall / Watchdog Expansion
@@ -676,7 +676,7 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
 
     app.start()
     const stallScreen = app.tui.getScreenLines().join('\n')
-    expect(stallScreen).toContain('FILTER · STALL')
+    expect(stallScreen).toContain('STALLED')
     expect(stallScreen).toContain('[s] Steer · [x] Expand')
 
     // Switch to Nav mode: x expands selected branch, s focuses composer to steer
@@ -2622,6 +2622,118 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
     expect(stopAlls).toBe(1)
 
     app.stop(false)
+  })
+
+  it('emits zero leaked darkroom jargon across all tabs, stall banner, failed agent banner, and settings overlay at 60/90/140 cols in Dark, Light, and NO_COLOR', () => {
+    const leakedTerms = [
+      'EXPOSURE RECORD',
+      'LOAD HATCH',
+      'FILTER ·',
+      'GLYPHS:',
+      'CONFLICT ╳╳',
+      'LINEAGE',
+      'SLOTS',
+      'NODES',
+      'TRACK:',
+      'DRIVER ERROR',
+    ]
+    const base = createRunningState()
+    const state = createRunningState({
+      agents: base.agents.map((agent) =>
+        agent.id === 'a3'
+          ? { ...agent, status: 'failed' as const, errorReason: 'SIGKILL (exit 137)' }
+          : agent,
+      ),
+      urgency: {
+        kind: 'critical_stall',
+        agentId: 'a1.2',
+        summary: 'No breakthroughs for 15m; watchdog ready to expand.',
+      },
+      deadEnds: [
+        {
+          id: 31,
+          channelKind: 'dead_ends',
+          agentId: 'a1.3',
+          senderLabel: 'a1.3',
+          harness: 'claude',
+          isConflict: true,
+          title: 'Static slab pool regressed latency',
+          body: 'Refuted by benchmark profiling.',
+          createdAt: '2026-12-30T10:02:00.000Z',
+        },
+      ],
+      completion: {
+        outcome: 'completed',
+        winnerAgentId: 'a0',
+        winnerHarness: 'agy',
+        winnerHypothesis: 'Optimize KV gather path',
+        winnerProposalId: 'prop-1',
+        winnerSummary: 'Delivered verified speedup.',
+        resumeCommand: 'sprawl resume 8f3a',
+      },
+    })
+
+    for (const themeOptions of [
+      { color: 'truecolor' as const, appearance: 'dark' as const },
+      { color: 'truecolor' as const, appearance: 'light' as const },
+      { color: 'none' as const, appearance: 'dark' as const },
+    ]) {
+      for (const width of [60, 90, 140]) {
+        const term = new VirtualTerminal({ columns: width, rows: 30 })
+        const app = new ExposureRecordTui({
+          state,
+          terminal: term,
+          themeOptions,
+          initialTab: 'channel',
+        })
+        app.start()
+        app.selectAgent('a3')
+
+        const tabs: readonly ('channel' | 'findings' | 'dead-ends' | 'stream' | 'result')[] = [
+          'channel',
+          'findings',
+          'dead-ends',
+          'stream',
+          'result',
+        ]
+        for (const tab of tabs) {
+          app.selectPane(tab)
+          const plain = app
+            .renderFrame(width, 30)
+            .map((line) => stripTerminalSequences(line))
+            .join('\n')
+          for (const termText of leakedTerms) {
+            expect(plain.toUpperCase()).not.toContain(termText)
+          }
+          if (tab === 'findings') {
+            expect(plain).toContain('dead end')
+          }
+          if (tab === 'dead-ends') {
+            expect(plain).toContain('DEAD END')
+          }
+          if (tab === 'result') {
+            expect(plain).toContain('GOAL:')
+            expect(plain).toContain('DELIVERABLE')
+          }
+          if (tab === 'stream') {
+            expect(plain).toContain('HARNESS ERROR')
+          }
+        }
+
+        // Open Settings overlay and verify zero leaked jargon there as well
+        term.sendInput('\t')
+        term.sendInput('c')
+        const settingsPlain = app.tui
+          .getScreenLines()
+          .map((line) => stripTerminalSequences(line))
+          .join('\n')
+        for (const termText of leakedTerms) {
+          expect(settingsPlain.toUpperCase()).not.toContain(termText)
+        }
+
+        app.stop(false)
+      }
+    }
   })
 })
 

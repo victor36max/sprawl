@@ -848,7 +848,7 @@ describe('cli/tui-projection', () => {
         nowMs: Date.parse('2026-12-31T10:01:00.000Z'),
       })
 
-      expect(projected.channelMessages.map((m) => m.badge)).toEqual(['FOLLOW-UP', 'PROPOSAL'])
+      expect(projected.channelMessages.map((m) => m.badge)).toEqual(['FOLLOW-UP', 'DELIVERABLE'])
       expect(projected.channelMessages.filter((m) => m.body === 'why fail?')).toHaveLength(1)
     } finally {
       store.close()

@@ -80,8 +80,8 @@ export class TopZoneStripComponent implements Component {
       line = theme.alignLeftRight(left, right, safeWidth, 'Z2')
     } else if (breakpoint === 'medium') {
       const parts = [
-        `${theme.style('SLOTS', 'Z8')} ${gauge} ${theme.style(slotRatio, 'Z10', undefined, { bold: true })}`,
-        `${theme.style('NODES', 'Z8')} ${theme.style(`${String(state.totalNodes)}/${String(state.maxAgents)}`, 'Z10', undefined, { bold: true })}`,
+        `${theme.style('ACTIVE', 'Z8')} ${gauge} ${theme.style(slotRatio, 'Z10', undefined, { bold: true })}`,
+        `${theme.style('AGENTS', 'Z8')} ${theme.style(`${String(state.totalNodes)}/${String(state.maxAgents)}`, 'Z10', undefined, { bold: true })}`,
       ]
       if (capped) {
         parts.push(theme.style('[CAP]', 'Z10', 'Z5', { bold: true }))
@@ -99,8 +99,8 @@ export class TopZoneStripComponent implements Component {
       line = theme.alignLeftRight(left, right, safeWidth, 'Z2')
     } else {
       const parts = [
-        `${theme.style('SLOTS', 'Z8')} ${gauge} ${theme.style(slotRatio, 'Z10', undefined, { bold: true })}`,
-        `${theme.style('NODES', 'Z8')} ${theme.style(`${String(state.totalNodes)}/${String(state.maxAgents)}`, 'Z10', undefined, { bold: true })}`,
+        `${theme.style('ACTIVE', 'Z8')} ${gauge} ${theme.style(slotRatio, 'Z10', undefined, { bold: true })}`,
+        `${theme.style('AGENTS', 'Z8')} ${theme.style(`${String(state.totalNodes)}/${String(state.maxAgents)}`, 'Z10', undefined, { bold: true })}`,
         `${theme.style('DEPTH', 'Z8')} ${theme.style(`${String(state.currentDepth)}/${String(state.maxDepth)}`, 'Z10', undefined, { bold: true })}`,
       ]
       if (capped) {
@@ -234,7 +234,7 @@ export class UrgencyBandComponent implements Component {
     }
 
     const { theme, state } = this
-    const pillLabel = 'FILTER · STALL'
+    const pillLabel = 'STALLED'
     const agentId = urgency.agentId
     this.activeAgentId = agentId
     const summary = urgency.summary
