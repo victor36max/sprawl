@@ -949,6 +949,9 @@ export async function evaluateSwarmQuiescence(params: {
 
   let wokeAny = false
   for (const agent of nonTerminal) {
+    if (isLeadCoordinatorAgent(agent) && watchdog.isAwaitingHuman(agent.id)) {
+      continue
+    }
     if (agent.status === 'sleeping' && router.hasPendingWork(agent.id)) {
       scheduleWake(agent.id, 'quiescent_unread', 10)
       wokeAny = true

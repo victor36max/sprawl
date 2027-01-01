@@ -114,6 +114,7 @@ function createControlledDriver(params: {
   readonly supportLiveSteer?: boolean
   readonly supportInterrupt?: boolean
   readonly onBeforeSendTurn?: (session: ControlledSession, message: string) => Promise<void> | void
+  readonly onInterrupt?: (session: ControlledSession) => Promise<void> | void
   readonly onTurn?: (session: ControlledSession, message: string, turnIndex: number) => void
 }): {
   readonly driver: CliDriver
@@ -194,6 +195,7 @@ function createControlledDriver(params: {
           ? {
               async interrupt(): Promise<void> {
                 controlled.interruptCount += 1
+                await params.onInterrupt?.(controlled)
               },
             }
           : {}),
@@ -1434,6 +1436,335 @@ describe('orchestrator continuous conversation lifecycle integration', () => {
     } finally {
       await patchOrchestrator.pause('patch checkpoint test done')
       await patchRunPromise
+    }
+  })
+
+  it('guards interrupt-driven session exits (exitCode 143 and clean microtask race) without failing or stalling a0', async () => {
+    // Subcase A: PiDriver.interrupt() timeout fallback emits exitCode 143 + closes queue during interrupt().
+    const dirA = makeTempDir('sprawl-conv-int-exit143-')
+    const detectionA = await detectWorkspace(dirA)
+    const runIdA = 'run-conv-int-exit143'
+    const wmA = createWorkspaceManager({ runId: runIdA, detection: detectionA })
+    const storeA = SprawlStore.open(':memory:')
+    openStores.push(storeA)
+    const eventsA: OrchestratorEvent[] = []
+
+    const shellA = createControlledDriver({
+      kind: 'shell',
+      supportInterrupt: true,
+      onInterrupt: (session) => {
+        if (!session.stopped) {
+          session.stopped = true
+          session.queue.push({ type: 'exit', exitCode: 143 })
+          session.queue.close()
+        }
+      },
+    })
+
+    const orchestratorA = createSwarmOrchestrator({
+      store: storeA,
+      workspaceManager: wmA,
+      drivers: new Map<HarnessProfile['harness'], CliDriver>([['shell', shellA.driver]]),
+      config: makeConfig({ maxDepth: 1, maxAgents: 2 }),
+      prompt: 'Interrupt exit 143 fallback test',
+      runId: runIdA,
+      continuous: true,
+      watchdog: { intervalMs: 25, defaultIdleMs: 200 },
+      onEvent: (event) => eventsA.push(event),
+    })
+
+    const runPromiseA = orchestratorA.start()
+    try {
+      await waitForCondition(() => shellA.latestSession('a0') !== undefined, 5_000, 'a0 session 1')
+      const session1 = shellA.latestSession('a0')!
+      const savedSessionId = session1.sessionId
+
+      const interruptRes = await orchestratorA.interruptLead('simulate pi abort timeout fallback')
+      expect(interruptRes.interrupted).toBe(true)
+
+      // Allow multiple quiescence/watchdog ticks to verify a0 never fails or stalls.
+      await new Promise((resolve) => setTimeout(resolve, 100))
+      expect(storeA.getAgent('a0')?.status).toBe('sleeping')
+      expect(orchestratorA.isLeadWaitingHuman()).toBe(true)
+      expect(eventsA.some((e) => e.type === 'watchdog_stall_detected')).toBe(false)
+      expect(
+        eventsA.some(
+          (e) =>
+            e.type === 'agent_status_changed' && e.agent.id === 'a0' && e.agent.status === 'failed',
+        ),
+      ).toBe(false)
+
+      // Next human message must respawn a0 seamlessly using the preserved sessionId.
+      await orchestratorA.sendHumanMessage('Resume after fallback exit')
+      await waitForCondition(
+        () => (shellA.sessionsByAgent.get('a0')?.length ?? 0) >= 2,
+        5_000,
+        'a0 respawned session 2',
+      )
+      const session2 = shellA.latestSession('a0')!
+      expect(session2.options.resumeSessionId).toBe(savedSessionId)
+      expect(session2.prompts[0]).toContain('Resume after fallback exit')
+    } finally {
+      await orchestratorA.pause('exit 143 test done')
+      await runPromiseA
+    }
+
+    // Subcase B: Clean exit (exitCode 0) arrives on a microtask AFTER interrupt() returns.
+    const dirB = makeTempDir('sprawl-conv-int-exit0-')
+    const detectionB = await detectWorkspace(dirB)
+    const runIdB = 'run-conv-int-exit0'
+    const wmB = createWorkspaceManager({ runId: runIdB, detection: detectionB })
+    const storeB = SprawlStore.open(':memory:')
+    openStores.push(storeB)
+    const eventsB: OrchestratorEvent[] = []
+
+    const shellB = createControlledDriver({
+      kind: 'shell',
+      supportInterrupt: true,
+      onInterrupt: (session) => {
+        queueMicrotask(() => {
+          if (!session.stopped) {
+            session.stopped = true
+            session.queue.push({ type: 'exit', exitCode: 0 })
+            session.queue.close()
+          }
+        })
+      },
+    })
+
+    const orchestratorB = createSwarmOrchestrator({
+      store: storeB,
+      workspaceManager: wmB,
+      drivers: new Map<HarnessProfile['harness'], CliDriver>([['shell', shellB.driver]]),
+      config: makeConfig({ maxDepth: 1, maxAgents: 2 }),
+      prompt: 'Interrupt microtask clean exit test',
+      runId: runIdB,
+      continuous: true,
+      watchdog: { intervalMs: 25, defaultIdleMs: 200 },
+      onEvent: (event) => eventsB.push(event),
+    })
+
+    const runPromiseB = orchestratorB.start()
+    try {
+      await waitForCondition(() => shellB.latestSession('a0') !== undefined, 5_000, 'a0 session B1')
+      const session1 = shellB.latestSession('a0')!
+      await orchestratorB.interruptLead('simulate post-interrupt microtask exit')
+
+      await new Promise((resolve) => setTimeout(resolve, 100))
+      expect(storeB.getAgent('a0')?.status).toBe('sleeping')
+      expect(orchestratorB.isLeadWaitingHuman()).toBe(true)
+      expect(eventsB.some((e) => e.type === 'watchdog_stall_detected')).toBe(false)
+
+      await orchestratorB.sendHumanMessage('Resume after microtask exit')
+      await waitForCondition(
+        () => (shellB.sessionsByAgent.get('a0')?.length ?? 0) >= 2,
+        5_000,
+        'a0 respawned session B2',
+      )
+      expect(shellB.latestSession('a0')?.options.resumeSessionId).toBe(session1.sessionId)
+    } finally {
+      await orchestratorB.pause('exit 0 race test done')
+      await runPromiseB
+    }
+  })
+
+  it('does not auto-wake a0 on stale unread child messages after stopAllActive() or interruptLead()', async () => {
+    const rootDir = makeTempDir('sprawl-conv-stale-unread-')
+    const detection = await detectWorkspace(rootDir)
+    const runId = 'run-conv-stale-unread'
+    const wm = createWorkspaceManager({ runId, detection })
+    const store = SprawlStore.open(':memory:')
+    openStores.push(store)
+
+    const shellControlled = createControlledDriver({ kind: 'shell', supportInterrupt: true })
+    const piControlled = createControlledDriver({ kind: 'pi', supportInterrupt: true })
+
+    const orchestrator = createSwarmOrchestrator({
+      store,
+      workspaceManager: wm,
+      drivers: new Map<HarnessProfile['harness'], CliDriver>([
+        ['shell', shellControlled.driver],
+        ['pi', piControlled.driver],
+      ]),
+      config: makeConfig({ maxDepth: 2, maxAgents: 6, maxConcurrent: 4 }),
+      prompt: 'Stale unread child messages regression test',
+      runId,
+      continuous: true,
+      watchdog: { intervalMs: 25, defaultIdleMs: 5_000 },
+    })
+
+    const runPromise = orchestrator.start()
+    try {
+      await waitForCondition(
+        () => shellControlled.latestSession('a0') !== undefined,
+        5_000,
+        'a0 started',
+      )
+      const a0Session = shellControlled.latestSession('a0')!
+      const mcpUrl = orchestrator.getMcpBaseUrl()!
+
+      // Part A: Child posts to #findings and #dead-ends while a0 is running; then stopAllActive() runs.
+      await callMcpTool(mcpUrl, 'a0', runId, 'spawn_children', {
+        children: [{ hypothesis: 'Old wave child', angle: 'legacy', profile: 'worker-pi' }],
+      })
+      await waitForCondition(
+        () => piControlled.latestSession('a1') !== undefined,
+        5_000,
+        'child a1 started',
+      )
+
+      await callMcpTool(mcpUrl, 'a1', runId, 'post_message', {
+        channel: '#findings',
+        body: 'Stale finding from cancelled wave',
+      })
+      await callMcpTool(mcpUrl, 'a1', runId, 'post_message', {
+        channel: '#dead-ends',
+        body: 'Stale dead-end from cancelled wave',
+      })
+      expect(store.countUnreadMessages('a0')).toBeGreaterThan(0)
+
+      const promptsBeforeStop = a0Session.prompts.length
+      await orchestrator.stopAllActive('discard cancelled wave')
+
+      // All subscribed channel watermarks for a0 must be advanced, and quiescence must not wake a0.
+      expect(store.countUnreadMessages('a0')).toBe(0)
+      await new Promise((resolve) => setTimeout(resolve, 100))
+      expect(store.getAgent('a0')?.status).toBe('sleeping')
+      expect(orchestrator.isLeadWaitingHuman()).toBe(true)
+      expect(a0Session.prompts).toHaveLength(promptsBeforeStop)
+
+      // Fresh pivot wakes a0 cleanly without injecting cancelled-wave #findings / #dead-ends.
+      await orchestrator.sendHumanMessage('Fresh pivot goal')
+      await waitForCondition(
+        () => a0Session.prompts.length > promptsBeforeStop,
+        5_000,
+        'a0 received fresh pivot',
+      )
+      const pivotPrompt = a0Session.prompts[a0Session.prompts.length - 1] ?? ''
+      expect(pivotPrompt).toContain('Fresh pivot goal')
+      expect(pivotPrompt).not.toContain('Stale finding from cancelled wave')
+      expect(pivotPrompt).not.toContain('Stale dead-end from cancelled wave')
+
+      // Part B: While a0 is running with no active children, an unread #findings message lands
+      // before interruptLead(). interruptLead() intentionally leaves watermarks intact, so
+      // router.hasPendingWork('a0') is true — evaluateSwarmQuiescence() MUST still skip
+      // quiescent_unread auto-wake while watchdog.isAwaitingHuman('a0') is true.
+      const findingsChannel = store.getChannelByName(runId, DEFAULT_CHANNEL_NAMES.findings)!
+      store.postChannelMessage({
+        runId,
+        channelId: findingsChannel.id,
+        senderAgentId: null,
+        senderLabel: 'a1 (worker-pi)',
+        body: 'Unread finding before interruptLead',
+      })
+      expect(store.countUnreadMessages('a0')).toBeGreaterThan(0)
+
+      const promptsBeforeInterrupt = a0Session.prompts.length
+      await orchestrator.interruptLead('pause a0 with unread finding')
+
+      await new Promise((resolve) => setTimeout(resolve, 100))
+      expect(store.getAgent('a0')?.status).toBe('sleeping')
+      expect(orchestrator.isLeadWaitingHuman()).toBe(true)
+      expect(a0Session.prompts).toHaveLength(promptsBeforeInterrupt)
+    } finally {
+      await orchestrator.pause('stale unread test done')
+      await runPromise
+    }
+  })
+
+  it('clears leadWaitingHuman (deliverable_ready) on turn-boundary send_turn so subsequent conversational turns transition cleanly', async () => {
+    const rootDir = makeTempDir('sprawl-conv-turn-boundary-wait-')
+    const detection = await detectWorkspace(rootDir)
+    const runId = 'run-conv-turn-boundary-wait'
+    const wm = createWorkspaceManager({ runId, detection })
+    const store = SprawlStore.open(':memory:')
+    openStores.push(store)
+    const events: OrchestratorEvent[] = []
+
+    const shellControlled = createControlledDriver({ kind: 'shell', supportInterrupt: true })
+    const piControlled = createControlledDriver({ kind: 'pi', supportInterrupt: true })
+
+    const orchestrator = createSwarmOrchestrator({
+      store,
+      workspaceManager: wm,
+      drivers: new Map<HarnessProfile['harness'], CliDriver>([
+        ['shell', shellControlled.driver],
+        ['pi', piControlled.driver],
+      ]),
+      config: makeConfig({ maxDepth: 2, maxAgents: 4, maxConcurrent: 4 }),
+      prompt: 'Turn boundary waiting_human reset test',
+      runId,
+      continuous: true,
+      outputDir: join(rootDir, 'out'),
+      watchdog: { intervalMs: 25, defaultIdleMs: 5_000 },
+      onEvent: (event) => events.push(event),
+    })
+
+    const runPromise = orchestrator.start()
+    try {
+      await waitForCondition(
+        () => shellControlled.latestSession('a0') !== undefined,
+        5_000,
+        'a0 started',
+      )
+      const a0Session = shellControlled.latestSession('a0')!
+      const mcpUrl = orchestrator.getMcpBaseUrl()!
+      const a0Ws = store.getAgent('a0')!.workspacePath
+
+      // Turn 1: a0 calls propose_solution mid-turn -> publishDeliverableCheckpoint sets leadWaitingHuman('deliverable_ready').
+      writeFileSync(join(a0Ws, 'output.txt'), 'deliverable v1\n', 'utf8')
+      await callMcpTool(mcpUrl, 'a0', runId, 'propose_solution', {
+        summary: 'Deliverable v1',
+        artifacts: ['output.txt'],
+      })
+      await waitForCondition(
+        () => events.some((e) => e.type === 'deliverable_ready' && e.checkpointNumber === 1),
+        5_000,
+        'deliverable_ready emitted',
+      )
+      expect(orchestrator.isLeadWaitingHuman()).toBe(true)
+
+      // Before a0 emits turn_complete, an unread wake-eligible message lands in #global so
+      // consumeSessionEvents() dispatches Turn 2 directly via turn-boundary handle.sendTurn().
+      const globalChannel = store.getChannelByName(runId, DEFAULT_CHANNEL_NAMES.global)!
+      store.postChannelMessage({
+        runId,
+        channelId: globalChannel.id,
+        senderAgentId: null,
+        senderLabel: 'observer',
+        body: 'Mid-turn note before turn_complete',
+      })
+
+      // Finish Turn 1 -> immediately dispatches Turn 2 via turn-boundary send_turn!
+      a0Session.finishTurn('Delivered v1')
+      await waitForCondition(
+        () => a0Session.prompts.length >= 2,
+        5_000,
+        'a0 turn-boundary send_turn dispatched',
+      )
+      expect(a0Session.prompts[1]).toContain('Mid-turn note before turn_complete')
+      // leadWaitingHuman MUST have been cleared when Turn 2 started!
+      expect(orchestrator.isLeadWaitingHuman()).toBe(false)
+
+      // Finish Turn 2 conversationally (without propose_solution) -> must emit conversational_reply!
+      a0Session.finishTurn('Acknowledged the note!')
+      await waitForCondition(
+        () =>
+          events.some(
+            (e) => e.type === 'lead_waiting_human' && e.reason === 'conversational_reply',
+          ),
+        5_000,
+        'lead_waiting_human transitions to conversational_reply',
+      )
+
+      const waitingReasons = events
+        .filter((e) => e.type === 'lead_waiting_human')
+        .map((e) => e.reason)
+      expect(waitingReasons).toEqual(['deliverable_ready', 'conversational_reply'])
+      expect(orchestrator.isLeadWaitingHuman()).toBe(true)
+    } finally {
+      await orchestrator.pause('turn boundary wait test done')
+      await runPromise
     }
   })
 })

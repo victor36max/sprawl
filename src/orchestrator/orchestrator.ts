@@ -635,6 +635,11 @@ export class SwarmOrchestrator {
       checkAndHandleRunCaps: () => this.checkAndHandleRunCaps(),
       handleWatchdogStall: (decision) => this.handleWatchdogStall(decision),
       handleAgentFailed: (agent, detail) => this.handleAgentFailed(agent, detail),
+      onTurnStarted: (agentId) => {
+        if (agentId === LEAD_COORDINATOR_AGENT_ID) {
+          this.clearLeadWaitingHuman()
+        }
+      },
     })
     this.semaphore = subsystems.semaphore
     this.router = subsystems.router

@@ -94,6 +94,7 @@ export interface CreateOrchestratorSubsystemsParams {
   readonly checkAndHandleRunCaps: () => Promise<boolean>
   readonly handleWatchdogStall: (decision: WatchdogStallDecision) => Promise<void>
   readonly handleAgentFailed: (agent: AgentRecord, detail: string) => Promise<void>
+  readonly onTurnStarted?: (agentId: string) => void
 }
 
 export function createOrchestratorSubsystems(
@@ -336,6 +337,7 @@ export function createOrchestratorSubsystems(
       onStallDetected: params.handleWatchdogStall,
       onAgentFailed: params.handleAgentFailed,
       onAgentSlept: params.requestQuiescenceCheck,
+      ...(params.onTurnStarted !== undefined ? { onTurnStarted: params.onTurnStarted } : {}),
       onWakeIfAllChildrenTerminal: (agent) => {
         if (!params.isRunActive() || params.isAgentExpanding(agent.id)) {
           return false

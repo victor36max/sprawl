@@ -13,10 +13,10 @@ import {
   CompletedSessionTimerRegistry,
   createAgentTurnAccumulator,
   enqueueAgentEventLog,
-  evaluateZeroTokenProviderOutcome,
   finalizeCleanSessionExit,
+  finalizeNonZeroSessionExit,
   finalizeTurnStallState,
-  formatNonZeroExitDetail,
+  finalizeZeroTokenProviderError,
   handleAgentStreamOutputEvent,
   isZeroTokenProviderTurnError,
   normalizeAgentUsageEvent,
@@ -76,6 +76,7 @@ export interface AgentRunnerCallbacks {
   readonly onStallDetected: (decision: WatchdogStallDecision) => Promise<void>
   readonly onAgentFailed: (agent: AgentRecord, detail: string) => Promise<void>
   readonly onAgentSlept: (agent: AgentRecord) => void
+  readonly onTurnStarted?: (agentId: string) => void
   readonly onWakeIfAllChildrenTerminal?: (agent: AgentRecord) => boolean
   readonly onSessionExited: (agentId: string) => void
   readonly onScheduleWake: (agentId: string, reason: string, priority: number) => void
@@ -757,10 +758,15 @@ export class AgentRunner {
   private async consumeSessionEvents(entry: LiveSessionEntry): Promise<void> {
     const { agentId, handle, turnState } = entry
     let sawExitEvent = false
+    let exitedDuringInterrupt = false
     let turnBoundarySendFailed = false
     let exitCode: number | undefined
     let sessionTokensOut = 0
     let currentTurnNumber = (this.store.getAgent(agentId)?.turnCount ?? 0) + 1
+    const isInterruptedExit = (): boolean =>
+      entry.interruptInFlight ||
+      exitedDuringInterrupt ||
+      entry.interruptEpoch !== entry.activeTurnEpoch
 
     try {
       for await (const event of handle.events()) {
@@ -776,6 +782,7 @@ export class AgentRunner {
         if (event.type === 'exit') {
           sawExitEvent = true
           exitCode = event.exitCode
+          exitedDuringInterrupt = entry.interruptInFlight
           break
         }
 
@@ -938,6 +945,7 @@ export class AgentRunner {
             this.router.markTurnStarted(agentId)
             resetAgentTurnAccumulator(turnState, this.captureTurnBaselines(agentId))
             this.watchdog.recordActivity(agentId)
+            this.callbacks.onTurnStarted?.(agentId)
             try {
               await handle.sendTurn(decision.message)
               if (entry.stopRequested || !this.callbacks.isRunActive()) {
@@ -984,7 +992,7 @@ export class AgentRunner {
         }
       }
     } catch (error) {
-      if (!entry.stopRequested) {
+      if (!entry.stopRequested && !isInterruptedExit()) {
         entry.lastError = summarizeErrorMessage(formatErrorMessage(error))
         exitCode = exitCode ?? 1
       }
@@ -996,7 +1004,12 @@ export class AgentRunner {
       await handle.stop('SIGTERM').catch(() => {})
     }
 
-    if (entry.waking || entry.stopRequested || !this.callbacks.isRunActive()) {
+    if (
+      entry.waking ||
+      entry.stopRequested ||
+      isInterruptedExit() ||
+      !this.callbacks.isRunActive()
+    ) {
       return
     }
 
@@ -1006,6 +1019,7 @@ export class AgentRunner {
     if (
       entry.waking ||
       entry.stopRequested ||
+      isInterruptedExit() ||
       !this.callbacks.isRunActive() ||
       this.liveSessions.get(agentId) !== entry
     ) {
@@ -1021,23 +1035,18 @@ export class AgentRunner {
       exitCode ?? (sawExitEvent || turnBoundarySendFailed ? 0 : entry.lastError !== null ? 1 : 0)
 
     if (normalizedExitCode !== 0) {
-      const detail = formatNonZeroExitDetail(normalizedExitCode, entry.lastError)
-      if (sessionTokensOut === 0) {
-        this.profileHealth?.recordProviderFailure(entry.profile.name, {
-          fatal: true,
-          reason: detail,
-        })
-      }
-      await handle.stop('SIGTERM').catch(() => {})
-      if (this.liveSessions.get(agentId) === entry) {
-        this.liveSessions.delete(agentId)
-      }
-      this.router.markTurnEnded(agentId)
-      this.releaseSessionSlot(entry)
-      if (!this.callbacks.isRunActive()) {
-        return
-      }
-      await this.failAgent(currentAgent, detail)
+      await finalizeNonZeroSessionExit({
+        entry,
+        normalizedExitCode,
+        sessionTokensOut,
+        profileHealth: this.profileHealth,
+        stopHandle: () => handle.stop('SIGTERM').catch(() => {}),
+        detachSession: () => this.detachLiveSession(entry),
+        markTurnEnded: () => this.router.markTurnEnded(agentId),
+        releaseSlot: () => this.releaseSessionSlot(entry),
+        isRunActive: this.callbacks.isRunActive,
+        failAgent: (detail) => this.failAgent(currentAgent, detail),
+      })
       return
     }
 
@@ -1061,11 +1070,7 @@ export class AgentRunner {
       watchdog: this.watchdog,
       currentAgent,
       pendingStarts: this.pendingStarts,
-      detachSession: () => {
-        if (this.liveSessions.get(agentId) === entry) {
-          this.liveSessions.delete(agentId)
-        }
-      },
+      detachSession: () => this.detachLiveSession(entry),
       releaseSlot: () => this.releaseSessionSlot(entry),
       onScheduleWake: this.callbacks.onScheduleWake,
       ...(this.callbacks.onWakeIfAllChildrenTerminal !== undefined
@@ -1090,42 +1095,31 @@ export class AgentRunner {
     }
   }
 
-  private async handleZeroTokenProviderError(params: {
+  private handleZeroTokenProviderError(params: {
     readonly entry: LiveSessionEntry
     readonly rawError: string | null
     readonly sanitizedError: string | null
   }): Promise<boolean> {
     const { entry, rawError, sanitizedError } = params
-    const { agentId, handle } = entry
-    const { shouldFastFail, failDetail } = evaluateZeroTokenProviderOutcome({
-      agentId,
+    return finalizeZeroTokenProviderError({
+      agentId: entry.agentId,
+      profileName: entry.profile.name,
       consecutiveZeroTokenErrors: this.consecutiveZeroTokenErrors,
       limit: this.consecutiveZeroTokenErrorLimit,
       rawError,
       sanitizedError,
+      profileHealth: this.profileHealth,
+      markStopRequested: () => {
+        entry.stopRequested = true
+      },
+      stopHandle: () => entry.handle.stop('SIGTERM').catch(() => {}),
+      detachSession: () => this.detachLiveSession(entry),
+      markTurnEnded: () => this.router.markTurnEnded(entry.agentId),
+      releaseSlot: () => this.releaseSessionSlot(entry),
+      isRunActive: this.callbacks.isRunActive,
+      store: this.store,
+      failAgent: (agent, detail) => this.failAgent(agent, detail),
     })
-    this.profileHealth?.recordProviderFailure(entry.profile.name, {
-      fatal: shouldFastFail,
-      reason: sanitizedError ?? 'Zero-token provider error',
-    })
-    if (!shouldFastFail) {
-      return false
-    }
-    entry.stopRequested = true
-    await handle.stop('SIGTERM').catch(() => {})
-    if (this.liveSessions.get(agentId) === entry) {
-      this.liveSessions.delete(agentId)
-    }
-    this.router.markTurnEnded(agentId)
-    this.releaseSessionSlot(entry)
-    if (!this.callbacks.isRunActive()) {
-      return true
-    }
-    const freshAgent = this.store.getAgent(agentId)
-    if (freshAgent !== null && !TERMINAL_AGENT_STATUSES.has(freshAgent.status)) {
-      await this.failAgent(freshAgent, failDetail)
-    }
-    return true
   }
 
   private async failAgent(agent: AgentRecord, detail: string): Promise<void> {
@@ -1168,6 +1162,12 @@ export class AgentRunner {
         this.emitStatusChange(running, 'sleeping')
       }
       this.watchdog.recordActivity(entry.agentId)
+    }
+  }
+
+  private detachLiveSession(entry: LiveSessionEntry): void {
+    if (this.liveSessions.get(entry.agentId) === entry) {
+      this.liveSessions.delete(entry.agentId)
     }
   }
 

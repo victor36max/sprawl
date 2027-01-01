@@ -636,6 +636,7 @@ export async function stopAllActiveAgents(params: {
   await Promise.allSettled(teardownTasks)
 
   if (leadAgentId !== null) {
+    router.clearPendingDirectPrompts(leadAgentId)
     const freshLead = store.getAgent(leadAgentId)
     if (
       freshLead !== null &&
@@ -681,9 +682,6 @@ export async function stopAllActiveAgents(params: {
         nonWake: true,
       },
     })
-    if (leadAgentId !== null) {
-      store.advanceMessageReadWatermark(leadAgentId, channel.id, markerMessage.id)
-    }
     emit({
       type: 'message_posted',
       runId,
@@ -691,6 +689,16 @@ export async function stopAllActiveAgents(params: {
       message: markerMessage,
       channelKind: channel.kind,
       channelName: channel.name,
+    })
+  }
+
+  if (leadAgentId !== null) {
+    // Advance read watermarks across all subscribed channels (#findings, #dead-ends, #global,
+    // #root, and scoped channels) so cancelled-wave messages neither wake a0 nor pollute a pivot.
+    store.readMessages({
+      agentId: leadAgentId,
+      unreadOnly: true,
+      advanceWatermark: true,
     })
   }
 

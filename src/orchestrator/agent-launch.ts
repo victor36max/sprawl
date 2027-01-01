@@ -654,6 +654,95 @@ export function transitionPostTurnToSleep(params: {
   return true
 }
 
+export async function finalizeZeroTokenProviderError(params: {
+  readonly agentId: string
+  readonly profileName: string
+  readonly consecutiveZeroTokenErrors: Map<string, number>
+  readonly limit: number
+  readonly rawError: string | null
+  readonly sanitizedError: string | null
+  readonly profileHealth:
+    | {
+        readonly recordProviderFailure: (
+          profileName: string,
+          details: { readonly fatal: boolean; readonly reason: string },
+        ) => void
+      }
+    | undefined
+  readonly markStopRequested: () => void
+  readonly stopHandle: () => Promise<void>
+  readonly detachSession: () => void
+  readonly markTurnEnded: () => void
+  readonly releaseSlot: () => void
+  readonly isRunActive: () => boolean
+  readonly store: SprawlStore
+  readonly failAgent: (agent: AgentRecord, detail: string) => Promise<void>
+}): Promise<boolean> {
+  const { shouldFastFail, failDetail } = evaluateZeroTokenProviderOutcome({
+    agentId: params.agentId,
+    consecutiveZeroTokenErrors: params.consecutiveZeroTokenErrors,
+    limit: params.limit,
+    rawError: params.rawError,
+    sanitizedError: params.sanitizedError,
+  })
+  params.profileHealth?.recordProviderFailure(params.profileName, {
+    fatal: shouldFastFail,
+    reason: params.sanitizedError ?? 'Zero-token provider error',
+  })
+  if (!shouldFastFail) {
+    return false
+  }
+  params.markStopRequested()
+  await params.stopHandle()
+  params.detachSession()
+  params.markTurnEnded()
+  params.releaseSlot()
+  if (!params.isRunActive()) {
+    return true
+  }
+  const freshAgent = params.store.getAgent(params.agentId)
+  if (freshAgent !== null && !TERMINAL_AGENT_STATUSES.has(freshAgent.status)) {
+    await params.failAgent(freshAgent, failDetail)
+  }
+  return true
+}
+
+export async function finalizeNonZeroSessionExit(params: {
+  readonly entry: { readonly profile: { readonly name: string }; readonly lastError: string | null }
+  readonly normalizedExitCode: number
+  readonly sessionTokensOut: number
+  readonly profileHealth:
+    | {
+        readonly recordProviderFailure: (
+          profileName: string,
+          details: { readonly fatal: boolean; readonly reason: string },
+        ) => void
+      }
+    | undefined
+  readonly stopHandle: () => Promise<void>
+  readonly detachSession: () => void
+  readonly markTurnEnded: () => void
+  readonly releaseSlot: () => void
+  readonly isRunActive: () => boolean
+  readonly failAgent: (detail: string) => Promise<void>
+}): Promise<void> {
+  const detail = formatNonZeroExitDetail(params.normalizedExitCode, params.entry.lastError)
+  if (params.sessionTokensOut === 0) {
+    params.profileHealth?.recordProviderFailure(params.entry.profile.name, {
+      fatal: true,
+      reason: detail,
+    })
+  }
+  await params.stopHandle()
+  params.detachSession()
+  params.markTurnEnded()
+  params.releaseSlot()
+  if (!params.isRunActive()) {
+    return
+  }
+  await params.failAgent(detail)
+}
+
 export async function finalizeCleanSessionExit(params: {
   readonly runId: string
   readonly store: SprawlStore
