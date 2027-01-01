@@ -12,11 +12,16 @@ import {
   listChannelMessages,
   listUnreadChannelMessages,
   listUnreadCrossBranchMentions,
+  markChannelMessagesFolded,
   postMessage,
   readMessages,
   setChannelOwner,
 } from '@/store/channel-message-repo'
 import { openDatabase } from '@/store/database'
+import {
+  findLatestFindingsCheckpoint,
+  selectFindingsForPromptContext,
+} from '@/store/findings-checkpoint'
 import { createRunWithDefaultChannels } from '@/store/run-repo'
 import { DEFAULT_CHANNEL_NAMES, StoreNotFoundError, StoreValidationError } from '@/store/types'
 
@@ -406,6 +411,135 @@ describe('channel and message repository: subscriptions and atomic watermarks', 
       ])
       expect(afterCounts.size).toBe(0)
       expect(listUnreadCrossBranchMentions(db, run.id)).toEqual([])
+    } finally {
+      db.close()
+    }
+  })
+
+  it('marks raw chatter as folded while preserving immutable history and queries latest findings_checkpoint + delta', () => {
+    const db = openDatabase(':memory:')
+    try {
+      const { run, channels } = createRunWithDefaultChannels(db, {
+        id: 'run-fold-cp-repo',
+        prompt: 'Test folding and checkpoints in SQLite',
+        mode: 'non-repo',
+        rootPath: '/tmp/repo',
+        branchFactor: 2,
+        maxDepth: 2,
+        maxAgents: 6,
+        maxConcurrent: 3,
+      })
+
+      const a0 = createAgent(db, {
+        id: 'a0',
+        runId: run.id,
+        depth: 0,
+        hypothesis: 'Lead',
+        angle: 'Coord',
+        profileName: 'agy',
+        harness: 'agy',
+        status: 'sleeping',
+        workspacePath: '/tmp/a0',
+        scopedChannelId: channels.rootScoped.id,
+      })
+      setChannelOwner(db, channels.rootScoped.id, a0.id)
+
+      const a1 = createAgent(db, {
+        id: 'a1',
+        runId: run.id,
+        parentId: a0.id,
+        depth: 1,
+        hypothesis: 'Worker 1',
+        angle: 'Angle 1',
+        profileName: 'pi',
+        harness: 'pi',
+        status: 'running',
+        workspacePath: '/tmp/a1',
+        scopedChannelId: channels.rootScoped.id,
+      })
+
+      const rawMsg = postMessage(db, {
+        runId: run.id,
+        channelId: channels.rootScoped.id,
+        senderAgentId: a1.id,
+        senderLabel: 'a1 (pi)',
+        body: 'Intermediate debug chatter',
+        metadata: { tag: 'wip' },
+      })
+      const foldMsg = postMessage(db, {
+        runId: run.id,
+        channelId: channels.rootScoped.id,
+        senderAgentId: a1.id,
+        senderLabel: 'a1 (pi)',
+        body: '[Branch Fold] a1 (completed)',
+        metadata: { kind: 'branch_fold', targetAgentId: a1.id },
+      })
+
+      const foldedIds = markChannelMessagesFolded(db, {
+        runId: run.id,
+        foldedChildId: a1.id,
+        foldedByMessageId: foldMsg.id,
+        channelIds: [channels.rootScoped.id],
+        senderAgentIds: [a1.id],
+        beforeMessageId: foldMsg.id,
+      })
+      expect(foldedIds).toEqual([rawMsg.id])
+
+      // Immutable history stays intact with preserved existing metadata
+      const allScoped = listChannelMessages(db, run.id, channels.rootScoped.id)
+      expect(allScoped).toHaveLength(2)
+      expect(allScoped[0]?.metadata).toEqual({
+        tag: 'wip',
+        foldedChildId: a1.id,
+        foldedByMessageId: foldMsg.id,
+      })
+      expect(allScoped[1]?.metadata?.['foldedChildId']).toBeUndefined()
+
+      // excludeFolded filters folded chatter out of unread wake scans
+      const unreadWithoutFolded = listUnreadChannelMessages(db, a0.id, { excludeFolded: true })
+      expect(unreadWithoutFolded.map((entry) => entry.message.id)).toEqual([foldMsg.id])
+
+      // Findings checkpoint queries
+      const f1 = postMessage(db, {
+        runId: run.id,
+        channelId: channels.findings.id,
+        senderAgentId: a1.id,
+        senderLabel: 'a1 (pi)',
+        body: 'Early breakthrough #1',
+      })
+      const f2 = postMessage(db, {
+        runId: run.id,
+        channelId: channels.findings.id,
+        senderAgentId: a1.id,
+        senderLabel: 'a1 (pi)',
+        body: 'Early breakthrough #2',
+      })
+      const cp = postMessage(db, {
+        runId: run.id,
+        channelId: channels.findings.id,
+        senderAgentId: a0.id,
+        senderLabel: 'a0 (agy)',
+        body: 'Checkpoint covering #1 and #2',
+        metadata: {
+          kind: 'findings_checkpoint',
+          supersedesUpToMessageId: f2.id,
+          nonWake: true,
+        },
+      })
+      const f3 = postMessage(db, {
+        runId: run.id,
+        channelId: channels.findings.id,
+        senderAgentId: a1.id,
+        senderLabel: 'a1 (pi)',
+        body: 'Post-checkpoint finding #3',
+      })
+
+      const allFindings = listChannelMessages(db, run.id, channels.findings.id)
+      expect(findLatestFindingsCheckpoint(allFindings)?.id).toBe(cp.id)
+      const compacted = selectFindingsForPromptContext(allFindings)
+      expect(compacted.checkpoint?.id).toBe(cp.id)
+      expect(compacted.deltaFindings.map((m) => m.id)).toEqual([f3.id])
+      expect(allFindings.map((m) => m.id)).toEqual([f1.id, f2.id, cp.id, f3.id])
     } finally {
       db.close()
     }

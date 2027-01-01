@@ -138,6 +138,8 @@ export type PruneBranchToolInput = z.infer<typeof pruneBranchInputSchema>
 export const completeBranchInputSchema = z.object({
   child_agent_id: z.string().trim().min(1, 'child_agent_id must be non-empty').optional(),
   summary: z.string().trim().min(1, 'summary must be non-empty').optional(),
+  artifacts: z.array(z.string().trim().min(1, 'artifacts entries must be non-empty')).optional(),
+  publish: z.boolean().optional(),
 })
 
 export type CompleteBranchToolInput = z.infer<typeof completeBranchInputSchema>
@@ -268,11 +270,27 @@ export interface PruneBranchToolResult {
   readonly reason: string
 }
 
+export interface BranchFoldWorkspaceSummary {
+  readonly workspaceMode: RunRecord['workspaceMode']
+  readonly filesChanged: number
+  readonly insertions?: number
+  readonly deletions?: number
+  readonly changedFiles: readonly string[]
+  readonly createdFiles?: readonly string[]
+  readonly modifiedFiles?: readonly string[]
+}
+
 export interface CompleteBranchToolResult {
   readonly targetAgentId: string
   readonly completedAgents: readonly AgentRecord[]
   readonly alreadyCompleted: boolean
   readonly summary: string | null
+  readonly artifacts: readonly string[]
+  readonly published: boolean
+  readonly foldMessage: MessageRecord | null
+  readonly publishedFindingsMessage: MessageRecord | null
+  readonly foldedMessageCount: number
+  readonly workspaceSummary: BranchFoldWorkspaceSummary | null
 }
 
 export interface ProposeSolutionToolResult {
@@ -378,6 +396,11 @@ export interface BranchCompletedEvent {
   readonly completedAgents: readonly AgentRecord[]
   readonly previousStatuses: Readonly<Record<string, AgentRecord['status']>>
   readonly summary: string | null
+  readonly artifacts?: readonly string[]
+  readonly published?: boolean
+  readonly foldMessageId?: number | null
+  readonly publishedFindingsMessageId?: number | null
+  readonly foldedMessageCount?: number
 }
 
 export interface SolutionProposedEvent {

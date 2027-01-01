@@ -1744,4 +1744,157 @@ describe('SprawlToolService stateful lifecycle', () => {
       store.close()
     }
   })
+
+  it('validates and normalizes lead-authored #findings compaction checkpoints with nonWake: true', async () => {
+    const store = SprawlStore.open(':memory:')
+    const { run, channels } = store.createRun({
+      id: 'run-findings-checkpoint-mcp',
+      prompt: 'Test findings_checkpoint MCP rules',
+      mode: 'non-repo',
+      rootPath: '/tmp/findings-checkpoint',
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 6,
+      maxConcurrent: 3,
+    })
+
+    const a0 = store.createAgent({
+      id: 'a0',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Lead coordinator',
+      angle: 'Coordinate',
+      profileName: 'agy-high',
+      harness: 'agy',
+      status: 'running',
+      workspacePath: '/tmp/a0',
+      scopedChannelId: channels.rootScoped.id,
+    })
+    store.setChannelOwner(channels.rootScoped.id, a0.id)
+
+    const a1 = store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      parentId: a0.id,
+      depth: 1,
+      hypothesis: 'Worker track',
+      angle: 'Explore',
+      profileName: 'pi-default',
+      harness: 'pi',
+      status: 'sleeping',
+      workspacePath: '/tmp/a1',
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    const service = new SprawlToolService({ store, harnessPool: TEST_POOL })
+
+    try {
+      // Empty #findings without explicit supersedesUpToMessageId fails fast
+      await expect(
+        service.postMessage(
+          { runId: run.id, agentId: a0.id },
+          {
+            channel: 'findings',
+            body: 'Empty checkpoint',
+            metadata: { kind: 'findings_checkpoint' },
+          },
+        ),
+      ).rejects.toMatchObject({ code: 'INVALID_INPUT' })
+
+      const f1 = await service.postMessage(
+        { runId: run.id, agentId: a1.id },
+        { channel: 'findings', body: 'Breakthrough #1: identified root cause.' },
+      )
+      const f2 = await service.postMessage(
+        { runId: run.id, agentId: a1.id },
+        { channel: 'findings', body: 'Breakthrough #2: benchmarked fix.' },
+      )
+
+      // Non-lead worker cannot post findings_checkpoint
+      await expect(
+        service.postMessage(
+          { runId: run.id, agentId: a1.id },
+          {
+            channel: 'findings',
+            body: 'Unauthorized worker checkpoint',
+            metadata: { kind: 'findings_checkpoint', supersedesUpToMessageId: f2.message.id },
+          },
+        ),
+      ).rejects.toMatchObject({ code: 'ROLE_PERMISSION_DENIED' })
+
+      // findings_checkpoint rejected on non-findings channels
+      await expect(
+        service.postMessage(
+          { runId: run.id, agentId: a0.id },
+          {
+            channel: 'scoped',
+            body: 'Wrong channel checkpoint',
+            metadata: { kind: 'findings_checkpoint', supersedesUpToMessageId: f2.message.id },
+          },
+        ),
+      ).rejects.toMatchObject({ code: 'INVALID_INPUT' })
+
+      // Rejects explicit nonWake: false and invalid supersedesUpToMessageId
+      await expect(
+        service.postMessage(
+          { runId: run.id, agentId: a0.id },
+          {
+            channel: 'findings',
+            body: 'Bad nonWake checkpoint',
+            metadata: {
+              kind: 'findings_checkpoint',
+              supersedesUpToMessageId: f2.message.id,
+              nonWake: false,
+            },
+          },
+        ),
+      ).rejects.toMatchObject({ code: 'INVALID_INPUT' })
+
+      await expect(
+        service.postMessage(
+          { runId: run.id, agentId: a0.id },
+          {
+            channel: 'findings',
+            body: 'Bad pointer checkpoint',
+            metadata: { kind: 'findings_checkpoint', supersedesUpToMessageId: 0 },
+          },
+        ),
+      ).rejects.toMatchObject({ code: 'INVALID_INPUT' })
+
+      // Rejects supersedesUpToMessageId above the latest existing #findings message ID
+      await expect(
+        service.postMessage(
+          { runId: run.id, agentId: a0.id },
+          {
+            channel: 'findings',
+            body: 'Future pointer checkpoint',
+            metadata: { kind: 'findings_checkpoint', supersedesUpToMessageId: f2.message.id + 1 },
+          },
+        ),
+      ).rejects.toMatchObject({ code: 'INVALID_INPUT' })
+
+      // Valid lead checkpoint defaults supersedesUpToMessageId to latest finding and forces nonWake: true
+      const cp = await service.postMessage(
+        { runId: run.id, agentId: a0.id },
+        {
+          channel: 'findings',
+          body: 'Checkpoint summarizing breakthroughs #1 and #2.',
+          to: ['all'],
+          metadata: { kind: 'findings_checkpoint' },
+        },
+      )
+      expect(cp.message.metadata).toMatchObject({
+        kind: 'findings_checkpoint',
+        supersedesUpToMessageId: f2.message.id,
+        nonWake: true,
+      })
+      expect(cp.wakeCandidateAgentIds).toEqual([])
+
+      // Full immutable history remains intact in SQLite
+      const allFindings = store.listChannelMessages(run.id, channels.findings.id)
+      expect(allFindings.map((m) => m.id)).toEqual([f1.message.id, f2.message.id, cp.message.id])
+    } finally {
+      store.close()
+    }
+  })
 })

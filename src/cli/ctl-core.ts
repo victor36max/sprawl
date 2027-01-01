@@ -77,6 +77,7 @@ const BOOLEAN_FLAGS = new Set([
   'json',
   'unread-only',
   'all',
+  'publish',
   'stat-only',
   'dry-run',
   'overwrite',
@@ -93,7 +94,7 @@ export function formatCtlHelp(): string {
     '  sprawl-ctl read-messages [--channel <name>] [--unread-only | --all] [--limit <N>] [--json]',
     "  sprawl-ctl spawn-children --children '<json-array>' [--json]  (choose 1..maxBranch distinct children)",
     '  sprawl-ctl prune-branch --child <agent-id> --reason "<text>" [--root-cause "<text>"] [--evidence "<text>"] [--reopen-if "<text>"] [--json]',
-    '  sprawl-ctl complete-branch [--child <agent-id>] [--summary "<text>"] [--json]',
+    '  sprawl-ctl complete-branch [--child <agent-id>] [--summary "<text>"] [--artifacts <paths...>] [--publish] [--json]',
     '  sprawl-ctl propose-solution --summary "<text>" [--artifacts <paths...>] [--json]',
     '  sprawl-ctl inspect-branch --child <agent-id> [--paths <paths...>] [--stat-only] [--max-bytes <N>] [--json]',
     '  sprawl-ctl cherry-pick-branch --source <agent-id> [--paths <paths...>] [--dry-run] [--overwrite] [--json]',
@@ -329,7 +330,15 @@ function formatSuccessOutput(output: CtlCommandOutput, asJson: boolean): string 
       if (result.alreadyCompleted) {
         return `Branch ${result.targetAgentId} was already completed (0 active agents affected).\n`
       }
-      return `Completed ${result.targetAgentId} (${String(result.completedAgents.length)} agent(s) marked completed; findings and workspace preserved).\n`
+      const extras: string[] = []
+      if (result.foldMessage !== null) {
+        extras.push(`fold #${String(result.foldMessage.id)}`)
+      }
+      if (result.publishedFindingsMessage !== null) {
+        extras.push(`published #${String(result.publishedFindingsMessage.id)} to #findings`)
+      }
+      const extraSuffix = extras.length > 0 ? ` [${extras.join(', ')}]` : ''
+      return `Completed ${result.targetAgentId} (${String(result.completedAgents.length)} agent(s) marked completed; findings and workspace preserved)${extraSuffix}.\n`
     }
     case 'propose-solution': {
       const { result } = output
@@ -629,9 +638,13 @@ export async function runCtl(
       case 'complete-branch': {
         const childAgentId = flags.singles.get('child') ?? flags.singles.get('child-agent-id')
         const summary = flags.singles.get('summary')
+        const artifacts = flags.lists.get('artifacts')
+        const publish = flags.booleans.get('publish')
         const result = await service.completeBranch(resolved.context, {
           ...(childAgentId !== undefined ? { child_agent_id: childAgentId } : {}),
           ...(summary !== undefined ? { summary } : {}),
+          ...(artifacts !== undefined ? { artifacts: [...artifacts] } : {}),
+          ...(publish !== undefined ? { publish } : {}),
         })
         output = { kind: 'complete-branch', result }
         break

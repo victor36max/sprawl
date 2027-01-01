@@ -261,9 +261,18 @@ describe('ctl-core', () => {
       scopedChannelId: channels.rootScoped.id,
     })
 
-    // Child a1 self-completes via sprawl-ctl complete-branch
+    // Child a1 self-completes via sprawl-ctl complete-branch with artifacts + publish
     const selfRes = await runCtl(
-      ['complete-branch', '--summary', 'Verified findings posted', '--json'],
+      [
+        'complete-branch',
+        '--summary',
+        'Verified findings posted',
+        '--artifacts',
+        'bench.json',
+        'summary.md',
+        '--publish',
+        '--json',
+      ],
       {
         env: {
           SPRAWL_DB_PATH: dbPath,
@@ -278,8 +287,14 @@ describe('ctl-core', () => {
       targetAgentId: 'a1',
       alreadyCompleted: false,
       summary: 'Verified findings posted',
+      artifacts: ['bench.json', 'summary.md'],
+      published: true,
     })
     expect(store.getAgent('a1')?.status).toBe('completed')
+    const findingsAfterPublish = store.listChannelMessages(run.id, channels.findings.id)
+    expect(findingsAfterPublish).toHaveLength(1)
+    expect(findingsAfterPublish[0]?.body).toContain('[Branch Fold] a1 (completed)')
+    expect(findingsAfterPublish[0]?.body).toContain('Artifacts: bench.json, summary.md')
 
     // Parent a0 completes sleeping child a2 cleanly
     const parentRes = await runCtl(
@@ -294,6 +309,7 @@ describe('ctl-core', () => {
     )
     expect(parentRes.exitCode).toBe(0)
     expect(parentRes.stdout).toContain('Completed a2')
+    expect(parentRes.stdout).toContain('fold #')
     expect(store.getAgent('a2')?.status).toBe('completed')
 
     // Idempotent second call succeeds cleanly

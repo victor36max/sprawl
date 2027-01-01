@@ -1,8 +1,13 @@
 import { formatUnreadMessagesDigest } from '@/orchestrator/prompts'
 import {
   buildRunAddressingContext,
+  DEFAULT_CHANNEL_NAMES,
+  evaluateFindingsCompactionNeed,
   extractMessageWakeTargeting,
+  formatFindingsCompactionHint,
   isAgentSubscribedToChannel,
+  isFoldedMessage,
+  isLeadCoordinatorAgent,
   shouldChannelMessageWakeAgent,
   TERMINAL_AGENT_STATUSES,
   type AgentRecord,
@@ -66,6 +71,7 @@ export function countWakeEligibleUnreadMessages(store: SprawlStore, agentId: str
   const unread = store.listUnreadChannelMessages(agentId, {
     excludeDeadEnds: true,
     excludeNonWake: true,
+    excludeFolded: true,
   })
   if (unread.length > 0) {
     const { agentById, knownAgentIds, leadAgentId } = buildRunAddressingContext(
@@ -538,10 +544,27 @@ export class MessageRouter {
       advanceWatermark: true,
     })
 
-    const digestMessages = readResult.messages.filter((msg) => msg.metadata?.['nonWake'] !== true)
+    const digestMessages = readResult.messages.filter(
+      (msg) => msg.metadata?.['nonWake'] !== true && !isFoldedMessage(msg),
+    )
 
     if (directPrompts.length === 0 && digestMessages.length === 0) {
       return { action: 'sleep' }
+    }
+
+    let findingsCompactionHint: string | undefined
+    if (isLeadCoordinatorAgent(agent)) {
+      const findingsChannel = this.store.getChannelByName(
+        this.runId,
+        DEFAULT_CHANNEL_NAMES.findings,
+      )
+      if (findingsChannel !== null) {
+        const allFindings = this.store.listChannelMessages(this.runId, findingsChannel.id)
+        const hint = formatFindingsCompactionHint(evaluateFindingsCompactionNeed(allFindings))
+        if (hint !== null) {
+          findingsCompactionHint = hint
+        }
+      }
     }
 
     const message = formatUnreadMessagesDigest({
@@ -549,6 +572,7 @@ export class MessageRouter {
       messages: digestMessages,
       channelsById,
       directPrompts,
+      ...(findingsCompactionHint !== undefined ? { findingsCompactionHint } : {}),
     })
 
     return {

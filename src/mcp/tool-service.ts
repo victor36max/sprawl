@@ -1,3 +1,8 @@
+import {
+  inspectBranchWorkspaceForFold,
+  normalizeDeclaredArtifacts,
+  persistBranchFoldAndMarkChatter,
+} from '@/mcp/branch-fold'
 import { executeCherryPickBranch, executeInspectBranch } from '@/mcp/branch-tools'
 import {
   assertSpawnDiversity,
@@ -9,8 +14,10 @@ import {
 import {
   defaultChildId,
   defaultChildWorkspacePath,
+  findChannelWakeCandidates,
   formatPruneSummary,
   formatSenderLabel,
+  normalizeFindingsCheckpointMetadata,
   normalizeStoreError,
   parseOrThrow,
 } from '@/mcp/tool-helpers'
@@ -52,7 +59,6 @@ import {
   mergeDeadEndMetadata,
   normalizeFalsifierFindingsMessage,
   resolveMessageAddressing,
-  shouldChannelMessageWakeAgent,
   type DeadEndOverrideRecord,
   type PriorDeadEnd,
   type SprawlStore,
@@ -264,29 +270,15 @@ export class SprawlToolService {
     knownAgentIds: ReadonlySet<string>,
     leadAgentId: string | null,
   ): string[] {
-    if (channel.kind === 'dead_ends' || message.metadata?.['nonWake'] === true) {
-      return []
-    }
-
-    const sleepingAgents = this.store.listAgents(runId, { role: 'worker', status: 'sleeping' })
-    const candidates: string[] = []
-
-    for (const candidate of sleepingAgents) {
-      if (
-        shouldChannelMessageWakeAgent({
-          candidate,
-          channel,
-          message,
-          sender,
-          knownAgentIds,
-          leadAgentId,
-        })
-      ) {
-        candidates.push(candidate.id)
-      }
-    }
-
-    return candidates
+    return findChannelWakeCandidates({
+      store: this.store,
+      runId,
+      sender,
+      channel,
+      message,
+      knownAgentIds,
+      leadAgentId,
+    })
   }
 
   async postMessage(
@@ -312,16 +304,24 @@ export class SprawlToolService {
           )
         }
 
+        const checkpointNormalizedMeta = normalizeFindingsCheckpointMetadata({
+          store: this.store,
+          runId: resolved.run.id,
+          agent: resolved.agent,
+          targetChannel,
+          metadata: input.metadata,
+        })
+
         const runAgents = this.store.listAgents(resolved.run.id)
         const { knownAgentIds, leadAgentId } = buildRunAddressingContext(runAgents)
         const addressing = resolveMessageAddressing({
           body: input.body,
           ...(input.to !== undefined ? { to: input.to } : {}),
-          ...(input.metadata !== undefined ? { metadata: input.metadata } : {}),
+          ...(checkpointNormalizedMeta !== undefined ? { metadata: checkpointNormalizedMeta } : {}),
           sender: resolved.agent,
           runAgents,
         })
-        const addressedMetadata = mergeAddressingMetadata(input.metadata, addressing)
+        const addressedMetadata = mergeAddressingMetadata(checkpointNormalizedMeta, addressing)
         const deadEnd =
           targetChannel.kind === 'dead_ends'
             ? buildPostedDeadEndMetadata({
@@ -884,6 +884,8 @@ export class SprawlToolService {
     try {
       const input = parseOrThrow(completeBranchInputSchema, rawInput)
       const summary = input.summary ?? null
+      const artifacts = normalizeDeclaredArtifacts(input.artifacts)
+      const publish = input.publish === true
 
       const outcome = this.store.transaction(() => {
         const { run, agent: caller } = this.resolveRunAndAgent(context)
@@ -935,10 +937,9 @@ export class SprawlToolService {
         if (completed.length === 0) {
           if (target.status === 'completed') {
             return {
-              runId: run.id,
-              callerId: caller.id,
-              parentId: target.parentId,
-              targetId: target.id,
+              run,
+              caller,
+              target,
               isSelf,
               alreadyCompleted: true as const,
               completedAgents: [] as AgentRecord[],
@@ -956,25 +957,10 @@ export class SprawlToolService {
           this.store.touchAgentActivity(caller.id)
         }
 
-        this.store.appendEvent({
-          runId: run.id,
-          agentId: caller.id,
-          kind: 'branch_completed',
-          payload: {
-            callerAgentId: caller.id,
-            parentAgentId: target.parentId,
-            targetAgentId: target.id,
-            completedAgentIds: completed.map((agent) => agent.id),
-            previousStatuses,
-            summary,
-          },
-        })
-
         return {
-          runId: run.id,
-          callerId: caller.id,
-          parentId: target.parentId,
-          targetId: target.id,
+          run,
+          caller,
+          target,
           isSelf,
           alreadyCompleted: false as const,
           completedAgents: completed,
@@ -984,10 +970,16 @@ export class SprawlToolService {
 
       if (outcome.alreadyCompleted) {
         return {
-          targetAgentId: outcome.targetId,
+          targetAgentId: outcome.target.id,
           completedAgents: [],
           alreadyCompleted: true,
           summary,
+          artifacts,
+          published: false,
+          foldMessage: null,
+          publishedFindingsMessage: null,
+          foldedMessageCount: 0,
+          workspaceSummary: null,
         }
       }
 
@@ -996,29 +988,76 @@ export class SprawlToolService {
       // the HTTP response return cleanly while AgentRunner enforces bounded grace teardown.
       const stopIds = outcome.completedAgents
         .map((agent) => agent.id)
-        .filter((id) => !(outcome.isSelf && id === outcome.callerId))
+        .filter((id) => !(outcome.isSelf && id === outcome.caller.id))
       if (stopIds.length > 0) {
         await this.callbacks.stopCompletedAgentSubtree?.(
           stopIds,
-          summary ?? `Branch ${outcome.targetId} completed`,
+          summary ?? `Branch ${outcome.target.id} completed`,
         )
       }
 
-      await this.callbacks.onBranchCompleted?.({
-        runId: outcome.runId,
-        callerAgentId: outcome.callerId,
-        parentAgentId: outcome.parentId,
-        targetAgentId: outcome.targetId,
+      const workspaceSummary = await inspectBranchWorkspaceForFold({
+        store: this.store,
+        callbacks: this.callbacks,
+        run: outcome.run,
+        target: outcome.target,
+      })
+
+      const foldResult = persistBranchFoldAndMarkChatter({
+        store: this.store,
+        run: outcome.run,
+        caller: outcome.caller,
+        target: outcome.target,
         completedAgents: outcome.completedAgents,
         previousStatuses: outcome.previousStatuses,
         summary,
+        artifacts,
+        publish,
+        workspaceSummary,
       })
 
+      // Invoke callbacks synchronously before awaiting so orchestrator event-dedup markers
+      // (`branch_completed` + `message_posted`) register in the same turn as the DB commit,
+      // eliminating any race with concurrent WAL reconciliation passes.
+      const callbackPromises: Array<Promise<void>> = []
+      if (this.callbacks.onBranchCompleted !== undefined) {
+        callbackPromises.push(
+          Promise.resolve(
+            this.callbacks.onBranchCompleted({
+              runId: outcome.run.id,
+              callerAgentId: outcome.caller.id,
+              parentAgentId: outcome.target.parentId,
+              targetAgentId: outcome.target.id,
+              completedAgents: outcome.completedAgents,
+              previousStatuses: outcome.previousStatuses,
+              summary,
+              artifacts,
+              published: foldResult.publishedFindingsMessage !== null,
+              foldMessageId: foldResult.foldMessage?.id ?? null,
+              publishedFindingsMessageId: foldResult.publishedFindingsMessage?.id ?? null,
+              foldedMessageCount: foldResult.foldedMessageCount,
+            }),
+          ),
+        )
+      }
+      for (const messageEvent of foldResult.messagePostedEvents) {
+        if (this.callbacks.onMessagePosted !== undefined) {
+          callbackPromises.push(Promise.resolve(this.callbacks.onMessagePosted(messageEvent)))
+        }
+      }
+      await Promise.all(callbackPromises)
+
       return {
-        targetAgentId: outcome.targetId,
+        targetAgentId: outcome.target.id,
         completedAgents: outcome.completedAgents,
         alreadyCompleted: false,
         summary,
+        artifacts,
+        published: foldResult.publishedFindingsMessage !== null,
+        foldMessage: foldResult.foldMessage,
+        publishedFindingsMessage: foldResult.publishedFindingsMessage,
+        foldedMessageCount: foldResult.foldedMessageCount,
+        workspaceSummary,
       }
     } catch (error) {
       throw normalizeStoreError(error)

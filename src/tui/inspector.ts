@@ -368,11 +368,14 @@ function renderSheetLines(
   const safeWidth = Math.max(1, Math.floor(width))
   const passive = options.passive === true
   const showMentionsHeader = options.showMentionsHeader !== false
+  const isCheckpoint = message.isCheckpoint === true
   const isHighlighted = message.highlighted === true && !passive
   const surfaceBg = isHighlighted ? 'FILTRATION_SHEET_BG' : 'Z4'
   const borderGlyph = isHighlighted
     ? theme.style('▎', 'FILTRATION', undefined, { bold: true })
-    : theme.style('│', 'Z6')
+    : isCheckpoint
+      ? theme.style('▎', 'Z8', undefined, { bold: true })
+      : theme.style('│', 'Z6')
 
   // Clear-zone prose rule: 1-col outer margin + 1-col border + 1-col inner pad, body capped at 72ch
   const framed = safeWidth >= 5
@@ -380,14 +383,18 @@ function renderSheetLines(
   const innerWidth = framed ? Math.max(1, sheetWidth - 2) : safeWidth
   const proseWidth = Math.min(PROSE_MAX_MEASURE, innerWidth)
 
-  const badgeText = message.badge ?? (message.isConflict ? 'CONFLICT ╳╳' : 'NOTE')
+  const badgeText =
+    message.badge ?? (isCheckpoint ? 'CHECKPOINT' : message.isConflict ? 'CONFLICT ╳╳' : 'NOTE')
   const senderSuffix = message.harness
     ? ` · ${message.senderLabel} (${message.harness})`
     : ` · ${message.senderLabel}`
   const mentionsSuffix = showMentionsHeader
     ? formatMentionsHeaderSuffix(message.mentions, theme, passive)
     : ''
-  const topLeft = `${theme.style(`${badgeText}${senderSuffix}`, 'Z8')}${mentionsSuffix}`
+  const styledBadge = isCheckpoint
+    ? theme.style(badgeText, 'Z10', undefined, { bold: true })
+    : theme.style(badgeText, 'Z8')
+  const topLeft = `${styledBadge}${theme.style(senderSuffix, 'Z8')}${mentionsSuffix}`
   const topRightRaw = message.statusTag ?? message.ageLabel ?? ''
   const topRight = isHighlighted
     ? theme.style(topRightRaw, 'FILTRATION', undefined, { bold: true })

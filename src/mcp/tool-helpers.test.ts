@@ -3,10 +3,13 @@ import { z } from 'zod'
 import {
   defaultChildId,
   defaultChildWorkspacePath,
+  findChannelWakeCandidates,
   formatPruneSummary,
   formatSenderLabel,
+  normalizeFindingsCheckpointMetadata,
   normalizeStoreError,
   parseOrThrow,
+  resolveRunDirectoryPath,
 } from '@/mcp/tool-helpers'
 import { McpToolError } from '@/mcp/types'
 import {
@@ -120,5 +123,123 @@ describe('mcp/tool-helpers', () => {
     expect(summary).toContain('Root Cause: Deadlock in mutex')
     expect(summary).toContain('Evidence: stack.log:12')
     expect(summary).toContain('Reopen If: Lock ordering changes')
+  })
+
+  it('rejects findings_checkpoint supersedesUpToMessageId above latest existing #findings message ID and normalizes valid pointers', () => {
+    const store = SprawlStore.open(':memory:')
+    try {
+      const { run, channels } = store.createRun({
+        id: 'run-cp-bounds',
+        prompt: 'Checkpoint validation',
+        mode: 'non-repo',
+        rootPath: '/tmp/root',
+        branchFactor: 2,
+        maxDepth: 2,
+        maxAgents: 6,
+        maxConcurrent: 2,
+      })
+      const a0 = store.createAgent({
+        id: 'a0',
+        runId: run.id,
+        depth: 0,
+        hypothesis: 'Lead',
+        angle: 'Coord',
+        profileName: 'agy',
+        harness: 'agy',
+        status: 'running',
+        workspacePath: '/tmp/root',
+        scopedChannelId: channels.rootScoped.id,
+      })
+      const a1 = store.createAgent({
+        id: 'a1',
+        runId: run.id,
+        parentId: a0.id,
+        depth: 1,
+        hypothesis: 'Worker',
+        angle: 'Work',
+        profileName: 'pi',
+        harness: 'pi',
+        status: 'sleeping',
+        workspacePath: '/tmp/root',
+        scopedChannelId: channels.rootScoped.id,
+      })
+
+      expect(resolveRunDirectoryPath(store, run)).toBe('/tmp/root/.sprawl/runs/run-cp-bounds')
+
+      // Empty #findings rejects explicit supersedesUpToMessageId as well as omitted
+      expect(() =>
+        normalizeFindingsCheckpointMetadata({
+          store,
+          runId: run.id,
+          agent: a0,
+          targetChannel: channels.findings,
+          metadata: { kind: 'findings_checkpoint', supersedesUpToMessageId: 1 },
+        }),
+      ).toThrowError(McpToolError)
+
+      const f1 = store.postChannelMessage({
+        runId: run.id,
+        channelId: channels.findings.id,
+        senderAgentId: a1.id,
+        senderLabel: 'a1 (pi)',
+        body: 'Finding 1',
+      })
+      const f2 = store.postChannelMessage({
+        runId: run.id,
+        channelId: channels.findings.id,
+        senderAgentId: a1.id,
+        senderLabel: 'a1 (pi)',
+        body: 'Finding 2',
+      })
+
+      // Future/above-latest supersedesUpToMessageId is rejected with INVALID_INPUT
+      try {
+        normalizeFindingsCheckpointMetadata({
+          store,
+          runId: run.id,
+          agent: a0,
+          targetChannel: channels.findings,
+          metadata: { kind: 'findings_checkpoint', supersedesUpToMessageId: f2.id + 1 },
+        })
+        expect.unreachable('Expected INVALID_INPUT for supersedesUpToMessageId > latestExistingId')
+      } catch (err) {
+        expect(err).toBeInstanceOf(McpToolError)
+        expect(err).toMatchObject({ code: 'INVALID_INPUT' })
+      }
+
+      // Valid explicit snake_case pointer within bounds normalizes to camelCase + nonWake: true
+      const normalized = normalizeFindingsCheckpointMetadata({
+        store,
+        runId: run.id,
+        agent: a0,
+        targetChannel: channels.findings,
+        metadata: { kind: 'findings_checkpoint', supersedes_up_to_message_id: f1.id },
+      })
+      expect(normalized).toEqual({
+        kind: 'findings_checkpoint',
+        supersedesUpToMessageId: f1.id,
+        nonWake: true,
+      })
+
+      // findChannelWakeCandidates returns sleeping wake targets and skips nonWake messages
+      const wakeIds = findChannelWakeCandidates({
+        store,
+        runId: run.id,
+        sender: a0,
+        channel: channels.rootScoped,
+        message: store.postChannelMessage({
+          runId: run.id,
+          channelId: channels.rootScoped.id,
+          senderAgentId: a0.id,
+          senderLabel: 'a0 (agy)',
+          body: 'Ping a1',
+        }),
+        knownAgentIds: new Set(['a0', 'a1']),
+        leadAgentId: 'a0',
+      })
+      expect(wakeIds).toEqual(['a1'])
+    } finally {
+      store.close()
+    }
   })
 })
