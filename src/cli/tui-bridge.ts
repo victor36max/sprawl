@@ -265,7 +265,7 @@ export class TuiOrchestratorBridge {
         },
         onPrune: async (agentId) => {
           try {
-            await this.orchestrator.pruneBranch(agentId, 'Pruned by user from Exposure Record TUI')
+            await this.orchestrator.pruneBranch(agentId, 'Pruned by user from TUI')
             this.sync()
           } catch (error) {
             this.reportActionError('prune', error)
@@ -349,7 +349,7 @@ export class TuiOrchestratorBridge {
           this.quitReason = reason
           try {
             if (reason === 'user_quit') {
-              await this.orchestrator.pause('Paused by user from Exposure Record TUI')
+              await this.orchestrator.pause('Paused by user from TUI')
             } else {
               await this.orchestrator.cancel('Interrupted by SIGINT')
             }
@@ -752,7 +752,7 @@ export class TuiOrchestratorBridge {
           timestamp: formatClockTime(event.timestamp),
           kind: 'system',
           eventKind: 'system',
-          text: `Completed track (${completedLabel})${summarySuffix}`,
+          text: `Completed branch (${completedLabel})${summarySuffix}`,
         })
         break
       }
@@ -780,7 +780,7 @@ export class TuiOrchestratorBridge {
           timestamp: formatClockTime(event.timestamp),
           kind: 'system',
           eventKind: 'system',
-          text: `Accepted solution proposal ${event.proposal.id}`,
+          text: `Accepted deliverable ${event.proposal.id}`,
         })
         break
 

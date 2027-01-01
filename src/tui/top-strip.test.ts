@@ -46,20 +46,22 @@ describe('TopZoneStripComponent & UrgencyBandComponent', () => {
     const first = strip.render(140)
     expect(strip.render(140)).toBe(first)
 
-    // Wide shows DEPTH and elapsed; Medium shows NODES and elapsed; Narrow collapses gracefully
+    // Wide shows DEPTH and elapsed; Medium shows AGENTS and elapsed; Narrow collapses gracefully
     const widePlain = stripTerminalSequences(strip.render(140)[0] ?? '')
-    expect(widePlain).toContain('NODES 9/20')
+    expect(widePlain).toContain('ACTIVE')
+    expect(widePlain).toContain('AGENTS 9/20')
     expect(widePlain).toContain('DEPTH 2/3')
     expect(widePlain).toContain('42m 18s')
 
     const mediumPlain = stripTerminalSequences(strip.render(90)[0] ?? '')
-    expect(mediumPlain).toContain('NODES 9/20')
+    expect(mediumPlain).toContain('ACTIVE')
+    expect(mediumPlain).toContain('AGENTS 9/20')
     expect(mediumPlain).toContain('42m 18s')
     expect(mediumPlain).not.toContain('DEPTH')
 
     const narrowPlain = stripTerminalSequences(strip.render(60)[0] ?? '')
     expect(narrowPlain).not.toContain('DEPTH')
-    expect(narrowPlain).not.toContain('NODES')
+    expect(narrowPlain).not.toContain('AGENTS')
   })
 
   it('shows [CAP] badge when caps are reached', () => {
@@ -72,7 +74,7 @@ describe('TopZoneStripComponent & UrgencyBandComponent', () => {
     }
   })
 
-  it('hides urgency band completely (0 rows) when idle and shows FILTER · STALL when active', () => {
+  it('hides urgency band completely (0 rows) when idle and shows STALLED when active', () => {
     const theme = createExposureTheme({ color: 'truecolor' })
     const band = new UrgencyBandComponent(makeState(), theme)
     expect(band.isActive()).toBe(false)
@@ -95,7 +97,7 @@ describe('TopZoneStripComponent & UrgencyBandComponent', () => {
       expect(lines).toHaveLength(1)
       expect(visibleWidth(lines[0] ?? '')).toBeLessThanOrEqual(width)
       const plain = stripTerminalSequences(lines[0] ?? '')
-      expect(plain).toContain('FILTER · STALL')
+      expect(plain).toContain('STALLED')
       expect(plain).toContain('a1')
       expect(plain).toContain(width < 80 ? '[s/x]' : '[s] Steer · [x] Expand')
     }
@@ -135,7 +137,7 @@ describe('TopZoneStripComponent & UrgencyBandComponent', () => {
       const bandLine = band.render(width)[0] ?? ''
       expect(visibleWidth(bandLine)).toBeLessThanOrEqual(width)
       const bandPlain = stripTerminalSequences(bandLine)
-      expect(bandPlain).toContain('FILTER · STALL')
+      expect(bandPlain).toContain('STALLED')
       expect(bandPlain).toContain('READ-ONLY')
       expect(bandPlain).not.toContain('[s] Steer')
       expect(bandPlain).not.toContain('[x] Expand')
@@ -162,7 +164,7 @@ describe('TopZoneStripComponent & UrgencyBandComponent', () => {
       const line = band.render(width)[0] ?? ''
       expect(visibleWidth(line)).toBeLessThanOrEqual(width)
       const plain = stripTerminalSequences(line)
-      expect(plain).toContain('FILTER · STALL')
+      expect(plain).toContain('STALLED')
       expect(plain).toContain(width < 80 ? '[s]' : '[s] Steer')
       expect(plain).not.toContain('Expand')
       expect(plain).not.toContain('[x]')
@@ -209,7 +211,7 @@ describe('TopZoneStripComponent & UrgencyBandComponent', () => {
           const line = band.render(width)[0] ?? ''
           expect(visibleWidth(line)).toBeLessThanOrEqual(width)
           const plain = stripTerminalSequences(line)
-          expect(plain).toContain('FILTER · STALL')
+          expect(plain).toContain('STALLED')
           expect(plain).toContain(width < 80 ? '[s/x]' : '[s] Steer · [x] Expand')
         }
       }

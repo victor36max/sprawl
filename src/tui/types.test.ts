@@ -262,7 +262,7 @@ describe('types helpers', () => {
         },
       }),
     )
-    expect(completed).toContain('SPRAWL COMPLETE · 8f3a (winner: a1.2)')
+    expect(completed).toContain('SPRAWL COMPLETE · 8f3a (agent: a1.2)')
     expect(completed).toContain('branch sprawl/8f3a')
     expect(completed).toContain('SPRAWL_REPORT.md')
 

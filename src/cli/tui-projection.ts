@@ -281,13 +281,13 @@ export function projectStoreChannels(params: {
       : isFinding
         ? `FINDING #f${String(findingOrdinal)}`
         : isDeadEnd
-          ? 'CONFLICT ╳╳'
+          ? 'DEAD END'
           : metaKind === BRANCH_FOLD_KIND
             ? 'BRANCH FOLD'
             : metaKind === 'human_follow_up'
               ? 'FOLLOW-UP'
               : metaKind === 'proposal_submitted'
-                ? 'PROPOSAL'
+                ? 'DELIVERABLE'
                 : channel.kind === 'global'
                   ? 'GLOBAL'
                   : channel.name.toUpperCase()

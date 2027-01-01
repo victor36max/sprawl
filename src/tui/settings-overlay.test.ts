@@ -107,7 +107,7 @@ describe('SettingsOverlayComponent', () => {
     overlay.handleInput('\r')
     const subLines = overlay.render(80)
     expect(subLines.join('\n')).toContain(CURSOR_MARKER)
-    expect(stripTerminalSequences(subLines.join('\n'))).toContain('Max concurrent slots')
+    expect(stripTerminalSequences(subLines.join('\n'))).toContain('Max concurrent')
 
     // Change 6 -> 8 and confirm
     overlay.handleInput('\u0015')
@@ -168,7 +168,7 @@ describe('SettingsOverlayComponent', () => {
 
     // Kitty Space opens submenu on index 0 (Max concurrent), Esc returns to list
     overlay.handleInput('\u001b[32u')
-    expect(stripTerminalSequences(overlay.render(80).join('\n'))).toContain('Max concurrent slots')
+    expect(stripTerminalSequences(overlay.render(80).join('\n'))).toContain('Max concurrent')
     overlay.handleInput('\u001b')
 
     // Move down to Defaults scope (index 4: down x4) and toggle project -> user via Kitty Space
@@ -228,7 +228,7 @@ describe('SettingsOverlayComponent', () => {
     const subLines = overlay.render(54)
     expect(subLines.length).toBeLessThanOrEqual(14)
     const subPlain = stripTerminalSequences(subLines.join('\n'))
-    expect(subPlain).toContain('Max concurrent slots')
+    expect(subPlain).toContain('Max concurrent')
     expect(subPlain).toContain('[Enter] Apply')
   })
 

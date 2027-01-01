@@ -263,7 +263,7 @@ describe('RunConfiguratorPane', () => {
         'Describe the problem, constraints, and acceptance criteria.',
       )
       expect(leftColumnPlain).toContain(
-        'Shared workspace mode edits files directly in place (no git worktrees).',
+        'Shared workspace mode edits files directly in the working directory (no git worktrees).',
       )
       const fullPlain = stripTerminalSequences(lines.join('\n'))
       expect(fullPlain).not.toContain('ctrl+c to cancel')

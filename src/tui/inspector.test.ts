@@ -78,7 +78,7 @@ function makeInspectorState(overrides: Partial<ExposureState> = {}): ExposureSta
         agentId: 'a1.3',
         senderLabel: 'a1.3',
         harness: 'claude',
-        badge: 'CONFLICT ╳╳',
+        badge: 'DEAD END',
         statusTag: 'PRUNED BY a1 · 11m ago',
         isConflict: true,
         title: 'Static slab pool regressed p99 latency at 64 concurrent requests',
@@ -145,7 +145,8 @@ describe('InspectorPane', () => {
     const findingsFirst = pane.findingsView.render(120)
     expect(pane.findingsView.render(120)).toBe(findingsFirst)
     const findingsPlain = findingsFirst.map(stripTerminalSequences)
-    expect(findingsPlain[0]).toContain('GLYPHS:')
+    expect(findingsPlain[0]).toContain('STATUS:')
+    expect(findingsPlain[0]).toContain('dead end')
     expect(findingsPlain.join('\n')).toContain('RECORD #p4')
     const proseLines = findingsPlain.filter((line) => line.includes('128B warp-strided'))
     expect(proseLines.length).toBeGreaterThan(0)
@@ -209,7 +210,7 @@ describe('InspectorPane', () => {
     tui.renderNow()
 
     const initialLines = tui.getScreenLines().map(stripTerminalSequences)
-    expect(initialLines[2]).toContain('GLYPHS:')
+    expect(initialLines[2]).toContain('STATUS:')
     expect(initialLines.join('\n')).toContain('FINDING #f1')
 
     // Scroll #findings down so FINDING #f1 leaves the viewport and later findings appear
@@ -933,7 +934,7 @@ describe('InspectorPane', () => {
         agentId: 'a1.2',
         senderLabel: 'a1.2',
         harness: 'claude',
-        badge: 'CONFLICT ╳╳',
+        badge: 'DEAD END',
         isConflict: true,
         highlighted: true,
         mentions: ['a3'],
@@ -1006,7 +1007,7 @@ describe('InspectorPane', () => {
           agentId: 'a0',
           senderLabel: 'a0 (agy)',
           harness: 'agy',
-          badge: 'CONFLICT ╳╳',
+          badge: 'DEAD END',
           statusTag: '#42 · 4m ago',
           isConflict: true,
           highlighted: true,
@@ -1026,7 +1027,7 @@ describe('InspectorPane', () => {
           agentId: 'a2',
           senderLabel: 'a2 (pi)',
           harness: 'pi',
-          badge: 'CONFLICT ╳╳',
+          badge: 'DEAD END',
           statusTag: '#43 · 2m ago',
           isConflict: true,
           title: 'Bloom filter precheck fails at 1M keys',

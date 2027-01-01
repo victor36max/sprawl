@@ -179,7 +179,7 @@ export class ResultInspectorView implements Component {
 
     if (completion?.winnerHypothesis) {
       for (const wrapped of wrapTextWithAnsi(
-        `${theme.style('TRACK:', 'Z8')} ${theme.style(completion.winnerHypothesis, 'Z8')}`,
+        `${theme.style('GOAL:', 'Z8')} ${theme.style(completion.winnerHypothesis, 'Z8')}`,
         proseWidth,
       )) {
         answerContent.push(wrapped)
@@ -202,7 +202,7 @@ export class ResultInspectorView implements Component {
     } else {
       const fallbackMessage =
         completion?.message?.trim() ||
-        `Run ${state.runId} finished with status "${state.status}". No winning proposal summary was recorded.`
+        `Run ${state.runId} finished with status "${state.status}". No deliverable summary was recorded.`
       const md = this.getAnswerMarkdown(fallbackMessage, answerBg)
       answerContent.push(...md.render(proseWidth))
     }
@@ -223,7 +223,7 @@ export class ResultInspectorView implements Component {
 
     const answerHeaderLeft = completion?.winnerAgentId
       ? theme.style(
-          `FINAL ANSWER · ${completion.winnerAgentId}${completion.winnerProfile ? ` (${completion.winnerProfile})` : completion.winnerHarness ? ` (${completion.winnerHarness})` : ''}`,
+          `DELIVERABLE · ${completion.winnerAgentId}${completion.winnerProfile ? ` (${completion.winnerProfile})` : completion.winnerHarness ? ` (${completion.winnerHarness})` : ''}`,
           'Z8',
         )
       : theme.style(outcomeBadge, 'Z8')

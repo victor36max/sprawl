@@ -281,7 +281,7 @@ export function renderModelPickerView(params: RenderModelPickerParams): string[]
   }
 
   lines.push(theme.paintLine('', safeWidth, bg))
-  const longHint = '[Type] Filter · [↑↓] Select · [Enter] Choose · [Esc] Back'
+  const longHint = '[Type] Search · [↑↓] Select · [Enter] Choose · [Esc] Back'
   const shortHint = '[↑↓] Move · [Enter] Pick · [Esc] Back'
   const hint = visibleWidth(longHint) + 2 <= safeWidth ? longHint : shortHint
   lines.push(theme.paintLine(`  ${theme.style(hint, 'Z8')}`, safeWidth, bg))

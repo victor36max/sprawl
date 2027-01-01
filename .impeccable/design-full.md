@@ -91,7 +91,7 @@ components:
 
 ## Overview
 
-**Creative North Star: "Exposure Record"**
+**Creative North Star: "Exposure Record"** _(internal visual design-system name only — never use "Exposure Record" or darkroom jargon in user-facing TUI copy; all user-facing strings follow `GLOSSARY.md`)_
 
 `sprawl` renders its live multi-agent swarm dashboard and interactive TUI launcher as a calibrated darkroom exposure record: a quiet, eleven-step neutral tonal field where prose sits strictly on cleared neutral zones, branch load and conflicts read through non-color density hatching, and a single dichroic filtration magenta marks only live focus, active actions, and stall alerts.
 
@@ -111,7 +111,7 @@ An eleven-step neutral tonal ramp carries all structural hierarchy and prose in 
 
 ### Primary (Dark / Light)
 
-- **Dichroic Filtration** (`oklch(62% 0.21 350)` / `#e03c91` dark; `oklch(48% 0.20 350)` / `#a7016d` light): Single interactive and urgency accent. Calibrated in light mode for >= 4.5:1 text contrast across paper surfaces (`Z0`–`Z5`, `GATE_BG`, `FILTRATION_SHEET_BG`) and >= 7:1 inverted `FILTER · STALL` pill contrast against `Z0`. Used exclusively for the selected tree left-edge marker (`▎`), active tab underline, `FILTER · STALL` inverted pill, and currently enabled hotkey verbs (`s`, `p`, `x`, `f`, `n`, `v`, `c`).
+- **Dichroic Filtration** (`oklch(62% 0.21 350)` / `#e03c91` dark; `oklch(48% 0.20 350)` / `#a7016d` light): Single interactive and urgency accent. Calibrated in light mode for >= 4.5:1 text contrast across paper surfaces (`Z0`–`Z5`, `GATE_BG`, `FILTRATION_SHEET_BG`) and >= 7:1 inverted `STALLED` pill contrast against `Z0`. Used exclusively for the selected tree left-edge marker (`▎`), active tab underline, `STALLED` inverted pill, and currently enabled hotkey verbs (`s`, `p`, `x`, `f`, `n`, `v`, `c`).
 - **Gate Urgency Ground** (`#22161d` dark; `#f3e3eb` light): Subtle magenta-tinted ground for the conditional top critical stall urgency band and inline confirmation prompts (`GATE_BG`).
 - **Filtration Sheet Ground** (`#252229` dark; `#eee9f0` light): Subtle tinted sheet fill for delivered final answers and leading findings (`FILTRATION_SHEET_BG`).
 
@@ -125,7 +125,7 @@ An eleven-step neutral tonal ramp carries all structural hierarchy and prose in 
 - **Zone 5 — Hairline & Selection** (`#2a2d33` dark / `#d0d0d0` light): Vertical pane divider (`│`), horizontal separators (`─`), `[CAP]` pill fill, and selected row highlight (`Z5`).
 - **Zone 6 — Inactive Stem** (`#4d535d` dark / `#9b9b9b` light): Tree connectors (`├─`, `╰─`), inactive sheet left borders, sleeping hatch glyphs, and open concurrency slot cells (`Z6`).
 - **Zone 7 — Retired & Disabled** (`#676d76` dark / `#737373` light): Strictly reserved for pruned/failed/conflict rows (paired with strikethrough), disabled hotkeys, and input placeholders (`Z7`). Never used for active hotkey hints or scrollbar thumbs.
-- **Zone 8 — Tracked Legend & Active Hints** (`#838a94` dark / `#525252` light): Uppercase column headers (`SLOTS`, `NODES`, `DEPTH`, `LINEAGE · LOAD HATCH`), inactive tab labels, timestamps, active keyboard hints (`[j/k/↑↓]`, `[v] expand`, `Alt+1/2`), and scrollbar thumbs (`Z8`).
+- **Zone 8 — Tracked Legend & Active Hints** (`#838a94` dark / `#525252` light): Uppercase column headers (`ACTIVE`, `AGENTS`, `DEPTH`, `AGENT TREE`), inactive tab labels, timestamps, active keyboard hints (`[j/k/↑↓]`, `[v] expand`, `Alt+1/2`), and scrollbar thumbs (`Z8`).
 - **Zone 9 — Body Ink** (`#c7ccd4` dark / `#2c2c2c` light): Cleared-zone prose, running hatch glyphs, and secondary tabular values (`Z9`).
 - **Zone 10 — Primary Ink** (`#f0f2f5` dark / `#141414` light): Active headings, active tab labels, key metric values, and filled concurrency gauge cells (`Z10`).
 
@@ -153,9 +153,9 @@ Both the bare-`sprawl` Launcher (`ExposureLauncherTui`) and live dashboard (`Exp
 ### Hierarchy
 
 - **Heading** (bold, `Z10`, single-row): Brand title (`SPRAWL`), finding titles, active tab labels, and overlay headers.
-- **Legend** (uppercase, `Z8`, spaced separators `·`): Pane headers (`LINEAGE · LOAD HATCH`, `STATUS · AGE`) and top metric labels (`SLOTS`, `NODES`, `DEPTH`).
+- **Legend** (uppercase, `Z8`, spaced separators `·`): Pane headers (`AGENT TREE`, `STATUS · AGE`) and top metric labels (`ACTIVE`, `AGENTS`, `DEPTH`).
 - **Body** (regular, `Z9`, capped at `PROSE_MAX_MEASURE = 72` columns): Markdown prose inside findings, dead ends, delivered answers, and channel messages.
-- **Tabular** (right-aligned via `theme.alignLeftRight`, `Z9`/`Z10`): Slot/node/depth ratios (`4/6`, `9/20`, `2/3`), agent statuses, and elapsed ages (`42m 18s`).
+- **Tabular** (right-aligned via `theme.alignLeftRight`, `Z9`/`Z10`): Active/agent/depth ratios (`4/6`, `9/20`, `2/3`), agent statuses, and elapsed ages (`42m 18s`).
 
 ## Layout
 
@@ -175,15 +175,15 @@ Built on `@earendil-works/pi-tui` `TuiAltScreen` with `setLayoutRoot(new VStack(
 
 Sharp terminal-cell geometry (`0px` radius). Every structure uses clean 1-cell Unicode hairlines (`─`, `│`, `├─`, `╰─`, `▎`) rather than double-line or rounded decorative boxes.
 
-**The Non-Color Hatch Rule.** Every agent and concurrency state is encoded by 2-cell geometric density in `HATCH_GLYPHS` (`src/tui/theme.ts`) so zero information is lost under `NO_COLOR`: `··` queued, `░░` sleeping coordinator, `▒▒` running worker, `▓▓` leading/verified contender, and `╳╳` conflict/refuted/pruned.
+**The Non-Color Hatch Rule.** Every agent and concurrency state is encoded by 2-cell geometric density in `HATCH_GLYPHS` (`src/tui/theme.ts`) so zero information is lost under `NO_COLOR`: `··` queued, `░░` sleeping parent/Lead, `▒▒` running agent, `▓▓` done/verified branch, and `╳╳` dead end/refuted/pruned.
 
 **The Exposure Cadence Rule.** Implemented in `src/tui/exposure-cadence.ts`: purposeful motion replaces decorative spinners: while at least one non-stalled worker is `running` in an active (non-read-only, non-terminal) run, its 2-cell Lineage density gutter cycles on a calm ~400ms shutter cadence (`░▒` → `▒▓` → `▓▒` → `▒░`), freezing cleanly on `sleeping` (`░░`), `completed` (`▓▓`), `failed`/`pruned` (`╳╳`), or `queued` (`··`). Under reduced motion (`SPRAWL_REDUCED_MOTION=1` or `REDUCED_MOTION=1`) or static virtual-terminal snapshots, running workers fall back to static `▒▒` with no interval timer. The cadence timer is started strictly while running workers exist and cleared immediately when all agents settle, pause, terminate, or exit so idle CPU stays ~0%.
 
 ## Components
 
-- **Top Zone Strip (`TopZoneStripComponent`):** Calibrated mission header on `Z2` carrying the 7-cell `ZONE_SWATCH_TOKENS` ramp (`·░▒▓█▓▒` in `NO_COLOR`), `SPRAWL · <run-id>`, optional `[INSPECT]` badge on `Z5` in read-only inspect mode (truncating `<run-id>` before appending `[INSPECT]` so the badge stays visible at `60`/`90`/`140` cols), `SLOTS` hatch gauge (`▓▓▓▓░░ 4/6`), `NODES`, `DEPTH`, optional `[CAP]` tag on `Z5`, and right-aligned elapsed time. Adapts across wide, medium, and narrow widths.
-- **Urgency Band (`UrgencyBandComponent`):** Zero-height when idle; renders a single-row `#22161d` (`GATE_BG`) band with inverted `FILTER · STALL` (`FILTRATION` bg, `Z0` bold text) pill, one-line summary, and right-aligned `[s] Steer · [x] Expand` (omitting `[x]` whenever `canExpandAgent` is false—at `[CAP]`, branch-factor budget exhaustion, `maxDepth`, or terminal run status—so disabled actions never carry `FILTRATION`). In read-only inspect mode (`state.readOnly`) or terminal run statuses, `FILTRATION` is stripped from both the left badge (neutral `Z5`) and right-side hint.
-- **Lineage Tree (`LineageTreePane`):** Left `ScrollView` on `Z1` with uppercase `Z8` header (`LINEAGE · LOAD HATCH` / `STATUS · AGE`) and clickable `MouseRegion` rows. Selected row sits on `Z5` with a left `▎` `FILTRATION` bar; active `running` workers pulse their 2-cell left density gutter on the ~400ms Exposure Cadence (`░▒` → `▒▓` → `▓▒` → `▒░`, falling back to static `▒▒` in reduced motion); pruned/failed rows render `╳╳` with dim `Z7` strikethrough; right gutter aligns status and age.
+- **Top Zone Strip (`TopZoneStripComponent`):** Calibrated mission header on `Z2` carrying the 7-cell `ZONE_SWATCH_TOKENS` ramp (`·░▒▓█▓▒` in `NO_COLOR`), `SPRAWL · <run-id>`, optional `[INSPECT]` badge on `Z5` in read-only inspect mode (truncating `<run-id>` before appending `[INSPECT]` so the badge stays visible at `60`/`90`/`140` cols), `ACTIVE` hatch gauge (`▓▓▓▓░░ 4/6`), `AGENTS`, `DEPTH`, optional `[CAP]` tag on `Z5`, and right-aligned elapsed time. Adapts across wide, medium, and narrow widths.
+- **Urgency Band (`UrgencyBandComponent`):** Zero-height when idle; renders a single-row `#22161d` (`GATE_BG`) band with inverted `STALLED` (`FILTRATION` bg, `Z0` bold text) pill, one-line summary, and right-aligned `[s] Steer · [x] Expand` (omitting `[x]` whenever `canExpandAgent` is false—at `[CAP]`, branch-factor budget exhaustion, `maxDepth`, or terminal run status—so disabled actions never carry `FILTRATION`). In read-only inspect mode (`state.readOnly`) or terminal run statuses, `FILTRATION` is stripped from both the left badge (neutral `Z5`) and right-side hint.
+- **Lineage Tree (`LineageTreePane`):** Left `ScrollView` on `Z1` with uppercase `Z8` header (`AGENT TREE` / `STATUS · AGE`; compact `AGENTS` / `ST · AGE`) and clickable `MouseRegion` rows. Selected row sits on `Z5` with a left `▎` `FILTRATION` bar; active `running` agents pulse their 2-cell left density gutter on the ~400ms Exposure Cadence (`░▒` → `▒▓` → `▓▒` → `▒░`, falling back to static `▒▒` in reduced motion); pruned/failed rows render `╳╳` with dim `Z7` strikethrough; right gutter aligns status and age.
 - **Tabbed Inspector (`InspectorPane`):** Right `VStack` pairing `InspectorTabBarComponent` (`[1] Chat` default landing tab for conversational runs, `[2] #findings`, `[3] #dead-ends`, `[4] Stream`, and `[5] Result` / `r` when a deliverable checkpoint is promoted or on terminal runs, with unread counts cleared on view and suppressed on initial completed/read-only runs + `FILTRATION` active underline) over `primary: true` `ScrollView`s on `Z3` with `Z8` scrollbar thumbs, `scrollToEndIndicator`, and built-in `Ctrl+Shift+F` search:
   - **Unified `[1] Chat` Timeline (`src/tui/chat-view.ts`):** Cleared-zone (`Z3`/`Z4`, `72ch` prose measure) continuous conversation with `a0` topped by pinned `ChatHeaderStripComponent` (`CHAT · a0 [harness] · status` + clickable `[5] Result` / `[4] Stream`). Renders distinct _Exposure Record_ sheets: **Human turns** (`YOU → a0` / `YOU → @a2` with crisp `STEERED` / `QUEUED` badges and instantaneous mid-turn optimistic echo), **`a0` replies** (`a0 [harness]` full rendered Markdown), **compact 1-line swarm milestones** (`── a0 spawned a1, a2 · 11:04`, `── a1 completed · findings posted`, `── a0 interrupted by user`, `── Stopped a0 + 2 children`), and **`FILTRATION`-accented inline Deliverable cards** (full Markdown summary, promoted branch/patch/diff stats, OSC-8 clickable `SPRAWL_REPORT.md` link, and clickable `[5] Open in Result` shortcut) without interrupting composer focus.
   - **Pinned Context Strips & Live Activity Footers:** `StreamHeaderStripComponent` (`STREAM · <agent> [<harness>] · <STATUS>` + `[v] Compact / Verbose`) stays pinned above `[4] Stream` even under `follow: 'end'`. While the selected agent is `running` in an active run, `[4] Stream` pins a single-row `StreamActivityFooterComponent` on `Z2` (`▒ Thinking… · 14s` or `▓ Running <toolName> (<target>) · 11s`). In `[1] Chat`, a quiet inline status row renders at the bottom of the cleared `Z3` thread (`▒ a0 [pi] working · 18s · [4] Stream to watch live`) with clickable `[4] Stream` until settled.

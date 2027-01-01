@@ -69,7 +69,7 @@ export class LineageTreeHeaderComponent implements Component {
     }
 
     const compact = safeWidth <= 36
-    const left = this.theme.style(compact ? 'LINEAGE' : ' LINEAGE · LOAD HATCH', 'Z8')
+    const left = this.theme.style(compact ? 'AGENTS' : ' AGENT TREE', 'Z8')
     const right = this.theme.style(compact ? 'ST · AGE' : 'STATUS · AGE ', 'Z8')
     const headerRow = this.theme.alignLeftRight(left, right, safeWidth, 'Z1')
     const ruleRow = this.theme.paintLine(
@@ -312,7 +312,7 @@ export class LineageTreeRowsComponent implements Component {
     if (this.rows.length === 0) {
       const emptyLines = [
         this.theme.paintLine(
-          `${this.theme.hatch('queued')} ${this.theme.style('Booting root cohort…', 'Z8')}`,
+          `${this.theme.hatch('queued')} ${this.theme.style('Booting Lead agent…', 'Z8')}`,
           safeWidth,
           'Z1',
         ),

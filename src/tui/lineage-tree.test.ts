@@ -109,10 +109,10 @@ describe('LineageTreePane', () => {
       }
       const headerPlain = headerLines.map(stripTerminalSequences).join('\n')
       if (width <= 36) {
-        expect(headerPlain).toContain('LINEAGE')
+        expect(headerPlain).toContain('AGENTS')
         expect(headerPlain).toContain('ST · AGE')
       } else {
-        expect(headerPlain).toContain('LINEAGE · LOAD HATCH')
+        expect(headerPlain).toContain('AGENT TREE')
         expect(headerPlain).toContain('STATUS · AGE')
       }
       const joined = rowLines.map(stripTerminalSequences).join('\n')

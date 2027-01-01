@@ -7,6 +7,7 @@
 Take the current deliverable, contracts, and acceptance criteria from the user or the Supersonic project documents before designing, implementing, or reviewing changes:
 
 - **Project Brief** — High-level outcome, settled decisions, and success criteria.
+- **`GLOSSARY.md`** — Canonical domain vocabulary; follow `GLOSSARY.md` for all user-facing copy, TUI labels, and domain terminology (keep internal design-system names like _Exposure Record_ out of user-facing surfaces).
 - **Architecture & Contracts** — Module layout (`src/`), CLI flags (`sprawl` & `sprawl-ctl`), `node:sqlite` WAL schema, `.sprawl/runs/<id>/` layout, MCP tools, diversity rules, agent/parent state machine, turn-boundary push, and watchdog semantics.
 - **CLI Adapters & Workspaces** — Unified `CliDriver` contract, external CLI flags, harness pool configuration, workspace isolation, and mode-aware result promotion.
 - **Verification, Critic & TUI** — Objective verifiers (`pass-fail` and `numeric`), Adversarial Critic + human `[a]ccept / [s]teer / [e]xpand` gate, `SPRAWL_REPORT.md`, `@earendil-works/pi-tui` dashboard (_Exposure Record_), and `--headless` mode.

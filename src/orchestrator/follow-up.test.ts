@@ -1025,7 +1025,7 @@ describe('orchestrator/follow-up stateful lifecycle', () => {
 
     expect(
       projected.channelMessages.some(
-        (msg) => msg.badge === 'PROPOSAL' && msg.body.includes('Finalized solution proposal'),
+        (msg) => msg.badge === 'DELIVERABLE' && msg.body.includes('Finalized solution proposal'),
       ),
     ).toBe(true)
     expect(store.listAgents(run.id, { role: 'critic' })).toHaveLength(0)
