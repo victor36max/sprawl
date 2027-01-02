@@ -233,6 +233,7 @@ export {
   formatCompletionBanner,
   formatResultUsageSummary,
   formatUsdCost,
+  getLiveNodeCount,
   hasActivePendingQuestion,
   hasResultTab,
   type HatchState,

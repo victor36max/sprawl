@@ -455,7 +455,7 @@ describe('orchestrator/follow-up stateful lifecycle', () => {
     expect(events.some((ev) => ev.type === 'run_started' && ev.followUp === true)).toBe(true)
   })
 
-  it('automatically extends max_agents when total_agents >= max_agents on follow-up and supports explicit addAgents', async () => {
+  it('reuses freed live slots across follow-up waves without inflating max_agents and supports explicit addAgents', async () => {
     const workDir = makeTempDir('sprawl-followup-budget-')
     const detection = await detectWorkspace(workDir)
     const wm = createWorkspaceManager({ runId: 'followup-cap', detection })
@@ -471,7 +471,7 @@ describe('orchestrator/follow-up stateful lifecycle', () => {
     const config = makeConfig({
       branchFactor: 2,
       maxDepth: 2,
-      maxAgents: 3, // Saturated after Wave 1 (a0, a1, a2)
+      maxAgents: 3, // Saturated while Wave 1 runs (a0, a1, a2), then a1/a2 complete and free their slots
     })
 
     const orch = createSwarmOrchestrator({
@@ -488,23 +488,25 @@ describe('orchestrator/follow-up stateful lifecycle', () => {
     const res1 = await orch.start()
     expect(res1.outcome).toBe('accepted')
     expect(store.countAgents('followup-cap')).toBe(3)
+    expect(store.countActiveAgents('followup-cap')).toBe(0)
     expect(store.getRun('followup-cap')?.maxAgents).toBe(3)
 
-    // Auto top-up (+branchFactor = +2 -> maxAgents = 5) allows spawning a3!
+    // Completed Wave 1 children freed their slots, so Wave 2 spawns fresh monotonic a3 without inflating maxAgents
     const res2 = await orch.followUp('Wave 2 needs sprawl')
     expect(res2.outcome).toBe('accepted')
     expect(store.getAgent('a3')).not.toBeNull()
     expect(res2.winnerAgent?.id).toBe('a0')
     expect(res2.winnerProposal?.summary).toBe('Follow-up winner after auto budget top-up')
-    expect(store.getRun('followup-cap')?.maxAgents).toBe(5)
+    expect(store.getRun('followup-cap')?.maxAgents).toBe(3)
 
-    // Explicit addAgents (+4 -> maxAgents = 9)
+    // Explicit addAgents (+4 -> maxAgents = 7)
     const res3 = await orch.followUp('Wave 3 explicit budget sprawl', { addAgents: 4 })
     expect(res3.outcome).toBe('accepted')
     expect(store.getAgent('a4')).not.toBeNull()
     expect(res3.winnerAgent?.id).toBe('a0')
     expect(res3.winnerProposal?.summary).toBe('Follow-up winner after explicit addAgents top-up')
-    expect(store.getRun('followup-cap')?.maxAgents).toBe(9)
+    expect(store.getRun('followup-cap')?.maxAgents).toBe(7)
+    expect(store.countAgents('followup-cap')).toBe(5)
   })
 
   it('creates a synthesis a0 seeded with prior #findings, #dead-ends, and winning summary on legacy --no-lead completed runs', async () => {
@@ -613,8 +615,9 @@ describe('orchestrator/follow-up stateful lifecycle', () => {
     expect(capturedPrompt).toContain('Lua script keeps burst drift below 0.5%')
     expect(capturedPrompt).toContain('Gossip window exceeded 4s convergence lag')
     expect(capturedPrompt).toContain('Add multi-region failover recommendations')
-    // Legacy run had 2 agents (maxAgents=2) + new a0 -> auto-extended maxAgents cleanly
-    expect(store.getRun('legacy-nolead')?.maxAgents).toBeGreaterThanOrEqual(5)
+    // Legacy run had 2 terminal agents (a1 completed, a2 cancelled) so new a0 fits within maxAgents=2
+    expect(store.getRun('legacy-nolead')?.maxAgents).toBe(2)
+    expect(store.countAgents('legacy-nolead')).toBe(3)
     const followUpStartedEvents = store.listEvents('legacy-nolead', { kind: 'follow_up_started' })
     expect(followUpStartedEvents).toHaveLength(1)
     expect(followUpStartedEvents[0]?.payload['existingProposalIds']).toEqual([prevWinner.id])

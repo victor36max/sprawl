@@ -181,7 +181,7 @@ describe('whiteboard orchestration (/dead-end, /finding, tree nudges)', () => {
       const validation = validateSpawnDiversity({
         run,
         parent: store.getAgent('a0')!,
-        totalAgentsInRun: 3,
+        activeAgentsInRun: 3,
         existingChildren: [],
         priorDeadEnds,
         children: [

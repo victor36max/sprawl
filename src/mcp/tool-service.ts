@@ -420,7 +420,7 @@ export class SprawlToolService {
       assertSpawnDiversity({
         run,
         parent: parentSnapshot,
-        totalAgentsInRun: this.store.countAgents(run.id),
+        activeAgentsInRun: this.store.countActiveAgents(run.id),
         existingChildren: initialExistingChildren,
         priorDeadEnds: initialPriorDeadEnds,
         children: input.children,
@@ -512,7 +512,7 @@ export class SprawlToolService {
             )
           }
 
-          const totalAgentsNow = this.store.countAgents(run.id)
+          const activeAgentsNow = this.store.countActiveAgents(run.id)
           const existingChildrenNow = this.store.getAgentChildren(freshParent.id)
           const priorDeadEndsNow = this.collectPriorDeadEndsForRun(run.id)
 
@@ -523,7 +523,7 @@ export class SprawlToolService {
           } = assertSpawnDiversityWithOverrides({
             run,
             parent: freshParent,
-            totalAgentsInRun: totalAgentsNow,
+            activeAgentsInRun: activeAgentsNow,
             existingChildren: existingChildrenNow,
             priorDeadEnds: priorDeadEndsNow,
             children: input.children,

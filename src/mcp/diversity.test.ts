@@ -75,7 +75,7 @@ describe('diversity contract validator', () => {
     const result = validateSpawnDiversity({
       run: baseRun,
       parent: baseParent,
-      totalAgentsInRun: 3,
+      activeAgentsInRun: 3,
       children: diverseChildren,
     })
 
@@ -87,7 +87,7 @@ describe('diversity contract validator', () => {
       assertSpawnDiversity({
         run: baseRun,
         parent: baseParent,
-        totalAgentsInRun: 3,
+        activeAgentsInRun: 3,
         children: diverseChildren,
       }),
     ).toBe(4)
@@ -97,7 +97,7 @@ describe('diversity contract validator', () => {
     const oneChild = validateSpawnDiversity({
       run: baseRun,
       parent: baseParent,
-      totalAgentsInRun: 3,
+      activeAgentsInRun: 3,
       children: diverseChildren.slice(0, 1),
     })
     expect(oneChild).toEqual({
@@ -108,7 +108,7 @@ describe('diversity contract validator', () => {
     const twoChildren = validateSpawnDiversity({
       run: baseRun,
       parent: baseParent,
-      totalAgentsInRun: 3,
+      activeAgentsInRun: 3,
       children: diverseChildren.slice(0, 2),
     })
     expect(twoChildren).toEqual({
@@ -119,7 +119,7 @@ describe('diversity contract validator', () => {
     const zeroChildren = validateSpawnDiversity({
       run: baseRun,
       parent: baseParent,
-      totalAgentsInRun: 3,
+      activeAgentsInRun: 3,
       children: [],
     })
     expect(zeroChildren.ok).toBe(false)
@@ -134,7 +134,7 @@ describe('diversity contract validator', () => {
     const tooMany = validateSpawnDiversity({
       run: baseRun,
       parent: baseParent,
-      totalAgentsInRun: 3,
+      activeAgentsInRun: 3,
       children: [
         ...diverseChildren,
         {
@@ -156,7 +156,7 @@ describe('diversity contract validator', () => {
     const result = validateSpawnDiversity({
       run: baseRun,
       parent: { ...baseParent, depth: 2 },
-      totalAgentsInRun: 3,
+      activeAgentsInRun: 3,
       children: diverseChildren,
     })
     expect(result.ok).toBe(false)
@@ -166,11 +166,11 @@ describe('diversity contract validator', () => {
     }
   })
 
-  it('enforces total_agents + children.length <= max_agents, reports maxBranch & remainingBudget, and succeeds when spawning within remainingBudget < maxBranch', () => {
+  it('enforces activeAgentsInRun + children.length <= max_agents, reports maxBranch & remainingBudget, and succeeds when spawning within remainingBudget < maxBranch', () => {
     const result = validateSpawnDiversity({
       run: { ...baseRun, maxAgents: 5 },
       parent: baseParent,
-      totalAgentsInRun: 3,
+      activeAgentsInRun: 3,
       children: diverseChildren,
     })
     expect(result.ok).toBe(false)
@@ -178,6 +178,7 @@ describe('diversity contract validator', () => {
       expect(result.code).toBe('MAX_AGENTS_EXCEEDED')
       expect(result.maxBranch).toBe(3)
       expect(result.remainingBudget).toBe(2)
+      expect(result.message).toContain('active agents would reach 6, exceeding max_agents (5)')
       expect(result.message).toContain('maxBranch: 3')
       expect(result.message).toContain('remainingBudget: 2')
     }
@@ -186,7 +187,7 @@ describe('diversity contract validator', () => {
     const fitsBudget = validateSpawnDiversity({
       run: { ...baseRun, maxAgents: 5 },
       parent: baseParent,
-      totalAgentsInRun: 3,
+      activeAgentsInRun: 3,
       children: diverseChildren.slice(0, 2),
     })
     expect(fitsBudget).toEqual({
@@ -198,7 +199,7 @@ describe('diversity contract validator', () => {
       assertSpawnDiversity({
         run: { ...baseRun, maxAgents: 5 },
         parent: baseParent,
-        totalAgentsInRun: 3,
+        activeAgentsInRun: 3,
         children: diverseChildren,
       }),
     ).toThrow(McpToolError)
@@ -208,7 +209,7 @@ describe('diversity contract validator', () => {
     const emptyHyp = validateSpawnDiversity({
       run: baseRun,
       parent: baseParent,
-      totalAgentsInRun: 3,
+      activeAgentsInRun: 3,
       children: [{ hypothesis: '   ', angle: 'Valid angle' }, ...diverseChildren.slice(1)],
     })
     expect(emptyHyp.ok).toBe(false)
@@ -220,7 +221,7 @@ describe('diversity contract validator', () => {
     const punctAngle = validateSpawnDiversity({
       run: baseRun,
       parent: baseParent,
-      totalAgentsInRun: 3,
+      activeAgentsInRun: 3,
       children: [
         diverseChildren[0]!,
         { hypothesis: 'Valid hyp', angle: '---!!!' },
@@ -238,7 +239,7 @@ describe('diversity contract validator', () => {
     const dupHyp = validateSpawnDiversity({
       run: baseRun,
       parent: baseParent,
-      totalAgentsInRun: 3,
+      activeAgentsInRun: 3,
       children: [
         {
           hypothesis: 'Use SIMD structural tape scanner for JSON parsing',
@@ -262,7 +263,7 @@ describe('diversity contract validator', () => {
     const dupAngle = validateSpawnDiversity({
       run: baseRun,
       parent: baseParent,
-      totalAgentsInRun: 3,
+      activeAgentsInRun: 3,
       children: [
         { hypothesis: 'Try custom B-tree index', angle: 'Memory-mapped disk pages' },
         { hypothesis: 'Switch to LSM compaction', angle: 'Memory-mapped disk page' },
@@ -280,7 +281,7 @@ describe('diversity contract validator', () => {
     const identicalSelf = validateSpawnDiversity({
       run: baseRun,
       parent: baseParent,
-      totalAgentsInRun: 3,
+      activeAgentsInRun: 3,
       children: [
         { hypothesis: 'Use SIMD scanner', angle: 'Use SIMD scanner' },
         diverseChildren[1]!,
@@ -300,7 +301,7 @@ describe('diversity contract validator', () => {
     const nearDupSelf = validateSpawnDiversity({
       run: baseRun,
       parent: baseParent,
-      totalAgentsInRun: 3,
+      activeAgentsInRun: 3,
       children: [
         diverseChildren[0]!,
         {
@@ -322,7 +323,7 @@ describe('diversity contract validator', () => {
     const dupExisting = validateSpawnDiversity({
       run: baseRun,
       parent: baseParent,
-      totalAgentsInRun: 3,
+      activeAgentsInRun: 3,
       existingChildren: [
         {
           id: 'a1-c1',
@@ -341,7 +342,7 @@ describe('diversity contract validator', () => {
     const parentClone = validateSpawnDiversity({
       run: baseRun,
       parent: baseParent,
-      totalAgentsInRun: 3,
+      activeAgentsInRun: 3,
       children: [
         {
           hypothesis: 'Optimize JSON parser latency across large payloads',
@@ -586,7 +587,7 @@ describe('diversity contract validator', () => {
     const blocked = validateSpawnDiversity({
       run: baseRun,
       parent: { ...baseParent, id: 'a2' },
-      totalAgentsInRun: 4,
+      activeAgentsInRun: 4,
       priorDeadEnds,
       children: [
         {
@@ -613,7 +614,7 @@ describe('diversity contract validator', () => {
     const missingReason = validateSpawnDiversity({
       run: baseRun,
       parent: { ...baseParent, id: 'a2' },
-      totalAgentsInRun: 4,
+      activeAgentsInRun: 4,
       priorDeadEnds,
       children: [
         {
@@ -635,7 +636,7 @@ describe('diversity contract validator', () => {
     const wrongId = validateSpawnDiversity({
       run: baseRun,
       parent: { ...baseParent, id: 'a2' },
-      totalAgentsInRun: 4,
+      activeAgentsInRun: 4,
       priorDeadEnds,
       children: [
         {
@@ -659,7 +660,7 @@ describe('diversity contract validator', () => {
       const overridden = validateSpawnDiversity({
         run: baseRun,
         parent: { ...baseParent, id: 'a1' },
-        totalAgentsInRun: 4,
+        activeAgentsInRun: 4,
         existingChildren: [
           {
             id: 'a1.1',
@@ -732,7 +733,7 @@ describe('diversity contract validator', () => {
     const blocked = validateSpawnDiversity({
       run: baseRun,
       parent: { ...baseParent, id: 'a1' },
-      totalAgentsInRun: 5,
+      activeAgentsInRun: 5,
       priorDeadEnds: overlappingDeadEnds,
       children: [
         {
@@ -760,7 +761,7 @@ describe('diversity contract validator', () => {
       const stale = validateSpawnDiversity({
         run: baseRun,
         parent: { ...baseParent, id: 'a1' },
-        totalAgentsInRun: 5,
+        activeAgentsInRun: 5,
         priorDeadEnds: overlappingDeadEnds,
         children: [
           {
@@ -787,7 +788,7 @@ describe('diversity contract validator', () => {
     const reopened = validateSpawnDiversity({
       run: baseRun,
       parent: { ...baseParent, id: 'a1' },
-      totalAgentsInRun: 5,
+      activeAgentsInRun: 5,
       existingChildren: [
         {
           id: 'a1.1',
@@ -830,7 +831,7 @@ describe('diversity contract validator', () => {
     const blockedByActiveChild = validateSpawnDiversity({
       run: baseRun,
       parent: { ...baseParent, id: 'a1' },
-      totalAgentsInRun: 6,
+      activeAgentsInRun: 6,
       existingChildren: [
         {
           id: 'a1.2',
@@ -867,7 +868,7 @@ describe('diversity contract validator', () => {
     const unmessagedFallback = validateSpawnDiversity({
       run: baseRun,
       parent: { ...baseParent, id: 'a2' },
-      totalAgentsInRun: 4,
+      activeAgentsInRun: 4,
       priorDeadEnds: [
         {
           id: 'a1.1',
@@ -903,7 +904,7 @@ describe('diversity contract validator', () => {
     const paraphrasedSiblings = validateSpawnDiversity({
       run: baseRun,
       parent: baseParent,
-      totalAgentsInRun: 3,
+      activeAgentsInRun: 3,
       children: [
         {
           hypothesis: 'Fix memory leak in src/auth/session.ts by evicting stale cache entries',
@@ -929,7 +930,7 @@ describe('diversity contract validator', () => {
     const paraphrasedDeadEnd = validateSpawnDiversity({
       run: baseRun,
       parent: baseParent,
-      totalAgentsInRun: 3,
+      activeAgentsInRun: 3,
       priorDeadEnds: [
         {
           id: '19',
@@ -959,7 +960,7 @@ describe('diversity contract validator', () => {
     const distinctSameFile = validateSpawnDiversity({
       run: baseRun,
       parent: baseParent,
-      totalAgentsInRun: 3,
+      activeAgentsInRun: 3,
       children: [
         {
           hypothesis: 'Rewrite src/parser.ts using SIMD AVX2 bitmask structural tape indexing',
@@ -977,7 +978,7 @@ describe('diversity contract validator', () => {
     const moderateOverlap = validateSpawnDiversity({
       run: baseRun,
       parent: baseParent,
-      totalAgentsInRun: 3,
+      activeAgentsInRun: 3,
       children: [
         {
           hypothesis: 'Reduce query latency in database planner using covering indexes',
@@ -1008,7 +1009,7 @@ describe('diversity contract validator', () => {
     const falsifierAgainstExplorer = validateSpawnDiversity({
       run: baseRun,
       parent: { ...baseParent, id: 'a0' },
-      totalAgentsInRun: 3,
+      activeAgentsInRun: 3,
       existingChildren: [challengedExplorer],
       children: [
         {
@@ -1034,7 +1035,7 @@ describe('diversity contract validator', () => {
         hypothesis: 'Fix memory leak in src/auth/session.ts by evicting stale cache entries',
         angle: 'LRU eviction on sessionStore',
       },
-      totalAgentsInRun: 3,
+      activeAgentsInRun: 3,
       children: [
         {
           hypothesis: 'Fix memory leak in src/auth/session.ts by evicting stale cache entries',
@@ -1050,7 +1051,7 @@ describe('diversity contract validator', () => {
     const duplicateExplorer = validateSpawnDiversity({
       run: baseRun,
       parent: { ...baseParent, id: 'a0' },
-      totalAgentsInRun: 3,
+      activeAgentsInRun: 3,
       existingChildren: [challengedExplorer],
       children: [
         {
@@ -1072,7 +1073,7 @@ describe('diversity contract validator', () => {
     const duplicateFalsifiers = validateSpawnDiversity({
       run: baseRun,
       parent: { ...baseParent, id: 'a0' },
-      totalAgentsInRun: 3,
+      activeAgentsInRun: 3,
       existingChildren: [challengedExplorer],
       children: [
         {

@@ -72,6 +72,17 @@ describe('TopZoneStripComponent & UrgencyBandComponent', () => {
       expect(plain).toContain('[CAP]')
       expect(visibleWidth(plain)).toBeLessThanOrEqual(width)
     }
+
+    // Live non-terminal agent count drives AGENTS X/Y and clears [CAP] when completed/pruned children free slots
+    strip.setState(makeState({ totalNodes: 8, liveNodes: 2, maxAgents: 4 }))
+    for (const width of [140, 90, 60]) {
+      const plain = strip.render(width)[0] ?? ''
+      expect(plain).not.toContain('[CAP]')
+      expect(visibleWidth(plain)).toBeLessThanOrEqual(width)
+      if (width >= 90) {
+        expect(plain).toContain('AGENTS 2/4')
+      }
+    }
   })
 
   it('hides urgency band completely (0 rows) when idle and shows STALLED when active', () => {

@@ -191,12 +191,12 @@ export class SettingsOverlayComponent implements Component, Focusable {
         id: 'maxAgents',
         label: 'Max agents',
         description:
-          'Hard cap on total spawned agents for this run (--max-agents). Raise to unlock further expansion.',
+          'Cap on live (non-terminal) agents in the tree (--max-agents); completed/pruned branches free slots.',
         currentValue: String(this.maxAgents),
         submenu: (currentValue, done) =>
           openInlineEditor(done, {
             title: 'Max agents cap',
-            subtitle: 'Total spawned agent limit for this run (>= 1).',
+            subtitle: 'Max live (non-terminal) agents in the tree (>= 1).',
             initialValue: currentValue,
             presets: ['6', '12', '20', '30', '50'],
             validate: (raw) =>

@@ -1054,8 +1054,8 @@ export class SwarmWatchdog {
 
     // 2. Otherwise (root agent or unparented cohort), auto-expand if caps & per-agent limit allow.
     const tracker = this.getOrCreateTracker(agent.id)
-    const totalAgents = this.store.countAgents(run.id)
-    const remainingBudget = Math.max(0, run.maxAgents - totalAgents)
+    const activeAgents = this.store.countActiveAgents(run.id)
+    const remainingBudget = Math.max(0, run.maxAgents - activeAgents)
     const withinDepthCap = agent.depth + 1 <= run.maxDepth
     const withinAgentCap = remainingBudget >= 1
     const withinExpansionLimit = tracker.autoExpansionCount < this.maxAutoExpansionsPerAgent

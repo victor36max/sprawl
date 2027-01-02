@@ -229,14 +229,14 @@ describe('orchestrator/prompts', () => {
     const fallback = buildFallbackDiverseChildren({
       run: SAMPLE_RUN,
       parent: SAMPLE_AGENT,
-      totalAgentsInRun: 3,
+      activeAgentsInRun: 3,
       existingChildren: [],
     })
     expect(fallback).toHaveLength(3)
     const validation = validateSpawnDiversity({
       run: SAMPLE_RUN,
       parent: SAMPLE_AGENT,
-      totalAgentsInRun: 3,
+      activeAgentsInRun: 3,
       existingChildren: [],
       children: fallback,
     })
@@ -278,7 +278,7 @@ describe('orchestrator/prompts', () => {
     const researchFallback = buildFallbackDiverseChildren({
       run: researchRun,
       parent: leadAgent,
-      totalAgentsInRun: 1,
+      activeAgentsInRun: 1,
       existingChildren: [],
     })
     expect(researchFallback).toHaveLength(6)
@@ -286,7 +286,7 @@ describe('orchestrator/prompts', () => {
       validateSpawnDiversity({
         run: researchRun,
         parent: leadAgent,
-        totalAgentsInRun: 1,
+        activeAgentsInRun: 1,
         existingChildren: [],
         children: researchFallback,
       }).ok,
@@ -411,7 +411,7 @@ describe('orchestrator/prompts', () => {
     const clampedFallback = buildFallbackDiverseChildren({
       run: { ...SAMPLE_RUN, branchFactor: 4, maxAgents: 5 },
       parent: leadAgent,
-      totalAgentsInRun: 3,
+      activeAgentsInRun: 3,
       existingChildren: [],
     })
     expect(clampedFallback).toHaveLength(2)
@@ -580,7 +580,7 @@ describe('orchestrator/prompts', () => {
     const fallback = buildFallbackDiverseChildren({
       run: SAMPLE_RUN,
       parent: SAMPLE_AGENT,
-      totalAgentsInRun: 3,
+      activeAgentsInRun: 3,
       existingChildren: [],
       priorDeadEnds,
       targetCount: 2,
@@ -589,7 +589,7 @@ describe('orchestrator/prompts', () => {
       validateSpawnDiversity({
         run: SAMPLE_RUN,
         parent: SAMPLE_AGENT,
-        totalAgentsInRun: 3,
+        activeAgentsInRun: 3,
         existingChildren: [],
         priorDeadEnds,
         children: fallback,

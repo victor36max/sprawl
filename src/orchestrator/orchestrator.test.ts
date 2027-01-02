@@ -5398,10 +5398,11 @@ describe('SwarmOrchestrator stateful lifecycle tests', () => {
       )
 
       // 2. Live challengeBranch('a2') wakes a0 with structured Falsifier directive
+      // Pruned a1 and a1.1 freed their slots -> only a0 + a2 are live (6 - 2 = 4 remaining)
       const challengeRes = await orch.challengeBranch('a2')
       expect(challengeRes.action).toBe('challenge')
       expect(challengeRes.agentId).toBe('a2')
-      expect(challengeRes.remainingBudget).toBe(2)
+      expect(challengeRes.remainingBudget).toBe(4)
       expect(challengeRes.maxAgents).toBe(6)
 
       await waitForCondition(
@@ -5561,7 +5562,7 @@ describe('SwarmOrchestrator stateful lifecycle tests', () => {
         () => leadTurnNumber >= 4 && store.getAgent('a0')?.status === 'sleeping',
       )
       expect(leadWakeMessages[2]).toContain('Delegation Check: 0/4 worker slots are active')
-      expect(leadWakeMessages[2]).toContain('6 agent budget left')
+      expect(leadWakeMessages[2]).toContain('7 agent budget left')
       expect(leadWakeMessages[2]).toContain('depth 2')
 
       // Trigger turn 4 -> MUST be rate-limited (cooldownTurns = 2, only 1 solo turn since nudge)

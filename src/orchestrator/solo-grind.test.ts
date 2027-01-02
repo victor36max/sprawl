@@ -357,7 +357,8 @@ describe('orchestrator/solo-grind', () => {
         hasPendingUserQuestion: false,
       }),
     ).toBe(true)
-    expect(childTracker.consumePendingNudge()).toContain('8 agent budget left')
+    // Completed a1 freed its slot (10 - 1 live a0 = 9 agent budget left)
+    expect(childTracker.consumePendingNudge()).toContain('9 agent budget left')
   })
 
   it('suppresses nudges on trivial direct Q&A follow-ups, errors, and pending user questions, and resumes on non-trivial redirects', () => {

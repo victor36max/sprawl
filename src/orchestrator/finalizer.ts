@@ -422,8 +422,8 @@ export async function synthesizeDiverseChildren(params: {
   }
 
   const existingChildren = params.store.getAgentChildren(params.parent.id)
-  const totalAgentsInRun = params.store.countAgents(params.run.id)
-  const remainingBudget = Math.max(0, params.run.maxAgents - totalAgentsInRun)
+  const activeAgentsInRun = params.store.countActiveAgents(params.run.id)
+  const remainingBudget = Math.max(0, params.run.maxAgents - activeAgentsInRun)
   const targetCount = Math.max(1, Math.min(params.run.branchFactor, remainingBudget))
   const findings = readAllChannelMessages(
     params.store,
@@ -445,7 +445,7 @@ export async function synthesizeDiverseChildren(params: {
     validateSpawnDiversity({
       run: params.run,
       parent: params.parent,
-      totalAgentsInRun,
+      activeAgentsInRun,
       existingChildren,
       priorDeadEnds,
       children: candidate,
@@ -524,7 +524,7 @@ export async function synthesizeDiverseChildren(params: {
   return buildFallbackDiverseChildren({
     run: params.run,
     parent: params.parent,
-    totalAgentsInRun,
+    activeAgentsInRun,
     existingChildren,
     priorDeadEnds,
     targetCount,

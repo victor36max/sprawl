@@ -206,7 +206,7 @@ describe('orchestrator tree-nudges (prune-with-reason, challenge, favor)', () =>
     const reasonRepeat = validateSpawnDiversity({
       run,
       parent: a0,
-      totalAgentsInRun: 4,
+      activeAgentsInRun: 4,
       existingChildren: [],
       priorDeadEnds,
       children: [{ hypothesis: 'conflicts with v2 API', angle: 'Force incompatible schema' }],
@@ -216,7 +216,7 @@ describe('orchestrator tree-nudges (prune-with-reason, challenge, favor)', () =>
     const branchRepeat = validateSpawnDiversity({
       run,
       parent: a0,
-      totalAgentsInRun: 4,
+      activeAgentsInRun: 4,
       existingChildren: [],
       priorDeadEnds,
       children: [
@@ -367,7 +367,8 @@ describe('orchestrator tree-nudges (prune-with-reason, challenge, favor)', () =>
     expect(steeredPrompts[0]).toContain('record_elite')
     expect(steeredPrompts[0]).toContain('cherry_pick_branch')
 
-    // 3. Budget exhaustion: create 4th agent (maxAgents = 4) -> Challenge rejects with CAP_EXHAUSTED, Favor still succeeds!
+    // 3. Budget exhaustion: a2 completed (freed its slot), so adding a3 makes 3/4 live (Challenge still succeeds!),
+    //    then adding a4 fills all 4/4 live slots -> Challenge rejects with CAP_EXHAUSTED, Favor still succeeds!
     store.createAgent({
       id: 'a3',
       runId: run.id,
@@ -380,6 +381,36 @@ describe('orchestrator tree-nudges (prune-with-reason, challenge, favor)', () =>
       harness: 'claude',
       status: 'running',
       workspacePath: '/tmp/a3',
+      scopedChannelId: null,
+    })
+
+    const chalAfterComplete = await deliverLeadBranchNudge({
+      runId: run.id,
+      store,
+      router,
+      watchdog,
+      continuousMode: true,
+      action: 'challenge',
+      agentId: 'a2',
+      emit: () => {},
+      steerAgent: async () => true,
+      clearLeadWaitingHuman: () => {},
+      scheduleWake: () => {},
+      scheduleLaunch: () => {},
+    })
+    expect(chalAfterComplete.remainingBudget).toBe(1)
+
+    store.createAgent({
+      id: 'a4',
+      runId: run.id,
+      parentId: 'a0',
+      depth: 1,
+      hypothesis: 'Fourth live branch',
+      angle: 'Saturate live slots',
+      profileName: 'pi-default',
+      harness: 'pi',
+      status: 'queued',
+      workspacePath: '/tmp/a4',
       scopedChannelId: null,
     })
 
@@ -400,7 +431,7 @@ describe('orchestrator tree-nudges (prune-with-reason, challenge, favor)', () =>
       }),
     ).rejects.toMatchObject({ code: 'CAP_EXHAUSTED' })
 
-    // Reactivate completed a0 in continuous mode for Favor even at maxAgents
+    // Reactivate completed a0 in continuous mode for Favor even when live slots (a0 + a1 + a3 + a4 = 4/4) are full
     router.markTurnEnded('a0')
     store.transitionAgentStatus('a0', 'completed')
     const favAtCap = await deliverLeadBranchNudge({
@@ -420,6 +451,24 @@ describe('orchestrator tree-nudges (prune-with-reason, challenge, favor)', () =>
     expect(favAtCap.remainingBudget).toBe(0)
     expect(store.getAgent('a0')?.status).toBe('sleeping')
     expect(woken).toContain('wake2:a0')
+
+    // Pruning queued a4 frees a live slot and immediately re-enables Challenge
+    store.transitionAgentStatus('a4', 'pruned')
+    const chalUnblocked = await deliverLeadBranchNudge({
+      runId: run.id,
+      store,
+      router,
+      watchdog,
+      continuousMode: true,
+      action: 'challenge',
+      agentId: 'a2',
+      emit: () => {},
+      steerAgent: async () => false,
+      clearLeadWaitingHuman: () => {},
+      scheduleWake: () => {},
+      scheduleLaunch: () => {},
+    })
+    expect(chalUnblocked.remainingBudget).toBe(1)
 
     // 4. Rejects a0, falsifier branch a3, and pruned branch a1
     store.transitionAgentStatus('a1', 'pruned')

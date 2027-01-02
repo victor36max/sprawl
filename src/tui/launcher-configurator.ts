@@ -351,12 +351,14 @@ export class RunConfiguratorPane implements Component, Focusable {
       {
         id: 'maxAgents',
         label: 'Max agents',
-        description: 'Hard cap on total spawned agents across the run (6–50 or custom).',
+        description:
+          'Cap on live (non-terminal) agents in the tree; completed/pruned branches free slots (6–50 or custom).',
         currentValue: String(this.draft.maxAgents),
         submenu: (currentValue, done) =>
           this.openInlineEditor(done, {
             title: 'Max agents (--max-agents)',
-            subtitle: 'Total agent budget for this run (presets 6–50 or custom integer >= 1).',
+            subtitle:
+              'Max live (non-terminal) agents in the tree (presets 6–50 or custom integer >= 1).',
             initialValue: currentValue,
             presets: ['6', '12', '20', '30', '50'],
             validate: (raw) =>

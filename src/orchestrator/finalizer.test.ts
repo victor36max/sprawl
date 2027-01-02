@@ -282,7 +282,7 @@ describe('orchestrator/finalizer', () => {
       validateSpawnDiversity({
         run,
         parent,
-        totalAgentsInRun: 1,
+        activeAgentsInRun: 1,
         existingChildren: [],
         children: fallbackChildren,
       }).ok,
@@ -490,7 +490,7 @@ describe('orchestrator/finalizer', () => {
       validateSpawnDiversity({
         run,
         parent,
-        totalAgentsInRun: 1,
+        activeAgentsInRun: 1,
         existingChildren: [],
         children: fallbackChildren,
       }).ok,
@@ -695,7 +695,7 @@ describe('orchestrator/finalizer', () => {
     const baselineFallback = buildFallbackDiverseChildren({
       run,
       parent,
-      totalAgentsInRun: 3,
+      activeAgentsInRun: 3,
       existingChildren: [],
       targetCount: 2,
     })
@@ -800,7 +800,7 @@ describe('orchestrator/finalizer', () => {
       validateSpawnDiversity({
         run,
         parent,
-        totalAgentsInRun: 3,
+        activeAgentsInRun: 3,
         existingChildren: [],
         priorDeadEnds,
         children: fromDriverFallback,
@@ -833,7 +833,7 @@ describe('orchestrator/finalizer', () => {
       validateSpawnDiversity({
         run,
         parent,
-        totalAgentsInRun: 3,
+        activeAgentsInRun: 3,
         existingChildren: [],
         priorDeadEnds,
         children: fromCustomFallback,
