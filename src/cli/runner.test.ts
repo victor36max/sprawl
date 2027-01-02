@@ -1359,7 +1359,7 @@ console.log('shared-mode worker finished')
     ).toThrow(/Cannot change workspace mode when resuming/)
   }, 30_000)
 
-  it('supports interactive in-TUI post-completion follow-up loop, sprawl follow-up --headless --add-agents, and sprawl resume --follow-up --headless', async () => {
+  it('supports interactive in-TUI post-completion follow-up loop, direct sprawl "<prompt>" launch, and sprawl resume --follow-up --headless', async () => {
     const tempRoot = makeTempDir('sprawl-e2e-followup-')
     const homeDir = join(tempRoot, 'home')
     const workDir = join(tempRoot, 'work')
@@ -1382,10 +1382,8 @@ function ctl(args) {
   return execSprawlCtl(args, { encoding: 'utf8' })
 }
 
-if (prompt.includes('headless cli follow-up')) {
-  ctl(['post-message', '--channel', 'findings', '--body', 'Headless follow-up finding verified.'])
-  ctl(['propose-solution', '--summary', 'Headless CLI follow-up answer'])
-} else if (prompt.includes('resume flag follow-up')) {
+if (prompt.includes('resume flag follow-up')) {
+  ctl(['post-message', '--channel', 'findings', '--body', 'Resume follow-up finding verified.'])
   ctl(['propose-solution', '--summary', 'Resume --follow-up answer'])
 } else if (prompt.includes('in-tui second turn')) {
   ctl(['post-message', '--channel', 'findings', '--body', 'In-TUI follow-up insight added.'])
@@ -1403,14 +1401,14 @@ console.log(JSON.stringify({ type: 'text', text: 'Done turn.' }))
       profiles: { 'worker-a': { harness: 'shell', command: agentScript } },
     })
 
-    // 1. Continuous interactive TUI stays open after Deliverable 1 -> user types directly in Composer -> Deliverable 2 arrives without restarting the run -> Tab + q exits cleanly
+    // 1. Continuous interactive TUI via direct `sprawl "<prompt>"` stays open after Deliverable 1 -> user types directly in Composer -> Deliverable 2 arrives without restarting the run -> Tab + q exits cleanly
     const runId = 'run-e2e-followup'
     const terminal = new VirtualTerminal({ columns: 120, rows: 30 })
     let deliverableCount = 0
     let bridgeRef: TuiOrchestratorBridge | undefined
 
     const interactiveRes = await runCli(
-      ['run', 'Explain caching strategy', '-n', '2', '--max-depth', '2', '--max-agents', '4'],
+      ['Explain caching strategy', '-n', '2', '--max-depth', '2', '--max-agents', '4'],
       {
         cwd: workDir,
         homeDir,
@@ -1456,34 +1454,24 @@ console.log(JSON.stringify({ type: 'text', text: 'Done turn.' }))
     expect(interactiveRes.stdout).toContain(`SPRAWL COMPLETE · ${runId}`)
     expect(interactiveRes.stdout).toContain('Updated in-TUI follow-up answer')
 
-    // 2. CLI `sprawl follow-up <run-id> "<prompt>" --headless --add-agents 3` exits immediately with code 0
-    const headlessFollowUp = await runCli(
-      ['follow-up', runId, 'headless cli follow-up', '--headless', '--add-agents', '3'],
-      { cwd: workDir, homeDir, stopGraceMs: 250 },
-    )
-    expect(headlessFollowUp.exitCode).toBe(0)
-    expect(headlessFollowUp.stdout).toContain('"event":"run_completed"')
-
-    const storeAfter = SprawlStore.openForRunDir(
-      resolveRunDirectory(runId, { cwd: workDir, homeDir }),
-      { readOnly: true },
-    )
-    try {
-      expect(storeAfter.getRun(runId)?.maxAgents).toBe(7)
-    } finally {
-      storeAfter.close()
-    }
-
-    // 3. CLI `sprawl resume <run-id> --follow-up "<prompt>" --headless` reopens completed run cleanly
+    // 2. CLI `sprawl resume <run-id> --follow-up "<prompt>" --headless` reopens completed run cleanly
     const resumeFollowUp = await runCli(
       ['resume', runId, '--follow-up', 'resume flag follow-up', '--headless', '--format', 'text'],
       { cwd: workDir, homeDir, stopGraceMs: 250 },
     )
     expect(resumeFollowUp.exitCode).toBe(0)
     expect(resumeFollowUp.stdout).toContain('RUN_COMPLETED')
+
+    // 3. Retired --add-agents flag is rejected cleanly
+    const rejectedAddAgents = await runCli(
+      ['resume', runId, '--follow-up', 'extra', '--add-agents', '3', '--headless'],
+      { cwd: workDir, homeDir, stopGraceMs: 250 },
+    )
+    expect(rejectedAddAgents.exitCode).toBe(1)
+    expect(rejectedAddAgents.stderr).toContain('Unknown option "--add-agents"')
   }, 30_000)
 
-  it('applies --model, --thinking, and --effort overrides on sprawl resume and sprawl follow-up without mutating config files', async () => {
+  it('applies --model, --thinking, and --effort overrides on direct sprawl "<prompt>" and sprawl resume --follow-up without mutating config files', async () => {
     const tempRoot = makeTempDir('sprawl-e2e-model-override-resume-')
     const homeDir = join(tempRoot, 'home')
     const workDir = join(tempRoot, 'work')
@@ -1547,21 +1535,19 @@ console.log(JSON.stringify({ type: 'text', text: 'Done.' }))
     )
     expect(initialRun.exitCode).toBe(0)
 
-    // 1. `sprawl follow-up` with --model and --thinking overrides
-    const followUpRes = await runCli(
+    // 1. Direct `sprawl "<prompt>"` with --model and --thinking overrides
+    const directRun = await runCli(
       [
-        'follow-up',
-        runId,
-        'Follow-up wave with thinking override',
+        'Direct launch with thinking override',
         '--model',
-        'worker-a=override-followup-model',
+        'worker-a=override-direct-model',
         '--thinking',
         'worker-a=high',
         '--headless',
       ],
-      { cwd: workDir, homeDir, stopGraceMs: 250 },
+      { cwd: workDir, homeDir, runIdFactory: () => 'run-e2e-override-direct', stopGraceMs: 250 },
     )
-    expect(followUpRes.exitCode).toBe(0)
+    expect(directRun.exitCode).toBe(0)
 
     // 2. `sprawl resume --follow-up` with --model and --effort alias overrides
     const resumeRes = await runCli(
@@ -1597,7 +1583,7 @@ console.log(JSON.stringify({ type: 'text', text: 'Done.' }))
       expect.objectContaining({ model: 'config-base-model', effort: 'low' }),
     )
     expect(captures).toContainEqual(
-      expect.objectContaining({ model: 'override-followup-model', effort: 'high' }),
+      expect.objectContaining({ model: 'override-direct-model', effort: 'high' }),
     )
     expect(captures).toContainEqual(
       expect.objectContaining({ model: 'override-resume-model', effort: 'max' }),

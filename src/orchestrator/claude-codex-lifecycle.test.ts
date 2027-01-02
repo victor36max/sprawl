@@ -697,8 +697,9 @@ describe('ClaudeDriver & CodexDriver end-to-end orchestrator + follow-up lifecyc
 
       // Wave 2: post-response follow-up with updated CLI --model and --thinking applied
       const parsedFollowUp = parseCliArgs([
-        'follow-up',
+        'resume',
         runId,
+        '--follow-up',
         'Tighten memory budget',
         '--model',
         'claude=claude-opus-5-6',
@@ -706,8 +707,8 @@ describe('ClaudeDriver & CodexDriver end-to-end orchestrator + follow-up lifecyc
         'claude=ultracode',
         '--headless',
       ])
-      expect(parsedFollowUp.kind).toBe('follow-up')
-      if (parsedFollowUp.kind !== 'follow-up') {
+      expect(parsedFollowUp.kind).toBe('resume')
+      if (parsedFollowUp.kind !== 'resume' || parsedFollowUp.followUp === undefined) {
         return
       }
 
@@ -744,7 +745,7 @@ describe('ClaudeDriver & CodexDriver end-to-end orchestrator + follow-up lifecyc
       })
       activeOrchestrators.push(followUpOrch)
 
-      const wave2 = await followUpOrch.followUp(parsedFollowUp.prompt)
+      const wave2 = await followUpOrch.followUp(parsedFollowUp.followUp)
       expect(wave2.outcome).toBe('accepted')
       expect(wave2.winnerAgent?.id).toBe('a0')
       expect(wave2.winnerProposal?.summary).toBe(
@@ -916,8 +917,9 @@ describe('ClaudeDriver & CodexDriver end-to-end orchestrator + follow-up lifecyc
 
       // Wave 2: post-response follow-up with updated CLI --model and --thinking applied
       const parsedFollowUp = parseCliArgs([
-        'follow-up',
+        'resume',
         runId,
+        '--follow-up',
         'Tighten memory budget',
         '--model',
         'codex=gpt-6.2-sol',
@@ -925,8 +927,8 @@ describe('ClaudeDriver & CodexDriver end-to-end orchestrator + follow-up lifecyc
         'codex=persistent',
         '--headless',
       ])
-      expect(parsedFollowUp.kind).toBe('follow-up')
-      if (parsedFollowUp.kind !== 'follow-up') {
+      expect(parsedFollowUp.kind).toBe('resume')
+      if (parsedFollowUp.kind !== 'resume' || parsedFollowUp.followUp === undefined) {
         return
       }
 
@@ -963,7 +965,7 @@ describe('ClaudeDriver & CodexDriver end-to-end orchestrator + follow-up lifecyc
       })
       activeOrchestrators.push(followUpOrch)
 
-      const wave2 = await followUpOrch.followUp(parsedFollowUp.prompt)
+      const wave2 = await followUpOrch.followUp(parsedFollowUp.followUp)
       expect(wave2.outcome).toBe('accepted')
       expect(wave2.winnerAgent?.id).toBe('a0')
       expect(wave2.winnerProposal?.summary).toBe('Codex follow-up solution tightened memory budget')
