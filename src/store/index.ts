@@ -1,6 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite'
 import {
   completeAgentSubtree,
+  countActiveAgentsByRun,
   countAgentsByRun,
   createAgent,
   getAgent,
@@ -234,6 +235,10 @@ export class SprawlStore implements Disposable {
 
   countAgents(runId: string, filter?: ListAgentsFilter): number {
     return countAgentsByRun(this.db, runId, filter)
+  }
+
+  countActiveAgents(runId: string, filter?: Omit<ListAgentsFilter, 'status'>): number {
+    return countActiveAgentsByRun(this.db, runId, filter)
   }
 
   transitionAgentStatus(

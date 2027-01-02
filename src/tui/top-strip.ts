@@ -21,6 +21,7 @@ import {
   type ExposureState,
   formatCompactTokenCount,
   formatCompactUsageTelemetry,
+  getLiveNodeCount,
   hasActivePendingQuestion,
   isCapsReached,
   isTerminalAgentStatus,
@@ -61,6 +62,7 @@ export class TopZoneStripComponent implements Component {
     const breakpoint = resolveViewportBreakpoint(safeWidth)
     const { state, theme } = this
     const capped = isCapsReached(state)
+    const liveNodes = getLiveNodeCount(state)
     const needsInput = hasActivePendingQuestion(state)
     const gauge = theme.slotGauge(state.activeSlots, state.maxConcurrent)
     const slotRatio = `${String(state.activeSlots)}/${String(state.maxConcurrent)}`
@@ -99,7 +101,7 @@ export class TopZoneStripComponent implements Component {
         }
         parts.push(
           `${theme.style('ACTIVE', 'Z8')} ${gauge} ${theme.style(slotRatio, 'Z10', undefined, { bold: true })}`,
-          `${theme.style('AGENTS', 'Z8')} ${theme.style(`${String(state.totalNodes)}/${String(state.maxAgents)}`, 'Z10', undefined, { bold: true })}`,
+          `${theme.style('AGENTS', 'Z8')} ${theme.style(`${String(liveNodes)}/${String(state.maxAgents)}`, 'Z10', undefined, { bold: true })}`,
         )
         if (usagePart !== undefined) {
           parts.push(theme.style(usagePart, 'Z9'))
@@ -138,7 +140,7 @@ export class TopZoneStripComponent implements Component {
       }
       parts.push(
         `${theme.style('ACTIVE', 'Z8')} ${gauge} ${theme.style(slotRatio, 'Z10', undefined, { bold: true })}`,
-        `${theme.style('AGENTS', 'Z8')} ${theme.style(`${String(state.totalNodes)}/${String(state.maxAgents)}`, 'Z10', undefined, { bold: true })}`,
+        `${theme.style('AGENTS', 'Z8')} ${theme.style(`${String(liveNodes)}/${String(state.maxAgents)}`, 'Z10', undefined, { bold: true })}`,
         `${theme.style('DEPTH', 'Z8')} ${theme.style(`${String(state.currentDepth)}/${String(state.maxDepth)}`, 'Z10', undefined, { bold: true })}`,
       )
       if (usageTelemetry !== undefined) {
@@ -289,7 +291,7 @@ export class UrgencyBandComponent implements Component {
       : state.readOnly !== true &&
         !isTerminalStatus &&
         !isCapsReached(state) &&
-        state.totalNodes < state.maxAgents
+        getLiveNodeCount(state) < state.maxAgents
     const stallHasNoLiveActions = !canSteer && !canExpand
     const isPassiveBand = state.readOnly === true || stallHasNoLiveActions
 

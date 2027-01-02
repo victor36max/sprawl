@@ -340,8 +340,8 @@ export class LeadSoloGrindTracker {
     if (run === null || run.maxDepth < 1 || run.maxAgents < 2) {
       return null
     }
-    const totalAgents = this.store.countAgents(this.runId)
-    const remainingAgentBudget = Math.max(0, run.maxAgents - totalAgents)
+    const activeAgents = this.store.countActiveAgents(this.runId)
+    const remainingAgentBudget = Math.max(0, run.maxAgents - activeAgents)
     if (remainingAgentBudget < 2) {
       return null
     }

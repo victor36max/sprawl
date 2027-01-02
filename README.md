@@ -49,7 +49,7 @@ sprawl inspect <run-id> --channel findings --json
 ## Commands
 
 - `sprawl` — Open the interactive TUI Launcher, Run Configurator, Resume Picker, and Settings overlay in a TTY.
-- `sprawl run "<problem prompt>" [options]` — Launch a new lead-first swarm run (`-n` / `--max-branch`, `--max-depth`, `--max-agents`, `--max-concurrent`, `--max-time`, `--max-cost`, `--workspace-mode`, `--pool`, `--model`, `--thinking`/`--effort`, `--theme`, `--sandbox`, `--headless`, `--output`).
+- `sprawl run "<problem prompt>" [options]` — Launch a new lead-first swarm run (`-n` / `--max-branch`, `--max-depth`, `--max-agents` for live non-terminal agents in the tree where completed/pruned branches free slots, `--max-concurrent` for simultaneously executing processes, `--max-time`, `--max-cost`, `--workspace-mode`, `--pool`, `--model`, `--thinking`/`--effort`, `--theme`, `--sandbox`, `--headless`, `--output`).
 - `sprawl resume <run-id> [options]` — Resume an interrupted or paused run from `.sprawl/runs/<run-id>/state.db` (or pass `--follow-up "<prompt>"` to continue a finished run).
 - `sprawl follow-up <run-id> "<prompt>" [options]` — Continue a completed/failed run with root lead `a0` (`--add-agents <N>`).
 - `sprawl status [run-id] [--json]` — List runs or inspect summary status for a specific run.

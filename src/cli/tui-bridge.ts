@@ -29,7 +29,11 @@ import {
   appendAssistantTextToStreamEntries,
   buildBootingExposureState,
   buildBridgeLiveSettingsState,
+  buildStallUrgencyBanner,
+  createBridgeCapState,
   persistBridgeThemePreference,
+  recordBridgeCapReached,
+  resolveBridgeCapsReached,
   saveBridgeGuardrailDefaults,
 } from '@/cli/tui-bridge-settings'
 import { projectStoreUserQuestions } from '@/cli/tui-question-projection'
@@ -62,7 +66,6 @@ import {
   type ExposureThemeOptions,
   type LeadWaitingReason,
   type StreamEntryView,
-  type UrgencyBannerView,
 } from '@/tui/index'
 
 export { formatElapsedLabel, formatRelativeAge, readPersistedOptionalCap }
@@ -146,7 +149,7 @@ export class TuiOrchestratorBridge {
   private completion: CompletionSummaryView | null = null
   private latestDeliverable: CompletionSummaryView | null = null
   private leadWaitingReason: LeadWaitingReason | null = null
-  private capsReached = false
+  private capState = createBridgeCapState()
   private guardrailMaxTimeOverride: number | null | undefined = undefined
   private guardrailMaxCostOverride: number | null | undefined = undefined
   private streamSeq = 0
@@ -314,9 +317,9 @@ export class TuiOrchestratorBridge {
               this.guardrailMaxCostOverride = patch.maxCost
             }
             if (updated !== undefined && patch.maxAgents !== undefined) {
-              const workerCount = this.store.countAgents(updated.id, { role: 'worker' })
-              if (workerCount < updated.maxAgents) {
-                this.capsReached = false
+              const liveWorkers = this.store.countActiveAgents(updated.id, { role: 'worker' })
+              if (liveWorkers < updated.maxAgents) {
+                this.capState.agentCapLiveCount = null
               }
             }
             this.sync()
@@ -457,7 +460,7 @@ export class TuiOrchestratorBridge {
     this.leadWaitingReason = null
     this.pendingHumanEchoes.length = 0
     this.localChatNotices.length = 0
-    this.capsReached = false
+    this.capState = createBridgeCapState()
     this.stalledAgents.clear()
     this.activityTracker.clear()
     if (this.detachOrchestrator !== null) {
@@ -812,7 +815,7 @@ export class TuiOrchestratorBridge {
         const stalledRun = this.store.getRun(event.runId)
         const remainingBudget =
           stalledRun !== null
-            ? Math.max(0, stalledRun.maxAgents - this.store.countAgents(stalledRun.id))
+            ? Math.max(0, stalledRun.maxAgents - this.store.countActiveAgents(stalledRun.id))
             : 0
         const spawnCount =
           event.action === 'auto_expand' && stalledRun !== null
@@ -825,11 +828,13 @@ export class TuiOrchestratorBridge {
         break
       }
 
-      case 'cap_reached':
-        if (event.cap !== 'max_depth') {
-          this.capsReached = true
-        }
+      case 'cap_reached': {
+        const live = this.store.isOpen
+          ? this.store.countActiveAgents(event.runId, { role: 'worker' })
+          : 0
+        recordBridgeCapReached(this.capState, event.cap, live)
         break
+      }
 
       default:
         break
@@ -981,21 +986,10 @@ export class TuiOrchestratorBridge {
         ? [...channelMessages, ...this.pendingHumanEchoes]
         : channelMessages
 
-    let urgency: UrgencyBannerView | null = null
-    const firstStalled = this.stalledAgents.entries().next().value
-    if (firstStalled !== undefined) {
-      const [stalledAgentId, stallInfo] = firstStalled
-      urgency = {
-        kind: 'critical_stall',
-        agentId: stalledAgentId,
-        summary:
-          stallInfo.spawnCount > 0
-            ? `Stall (${stallInfo.reason}) → spawning N=${String(stallInfo.spawnCount)}`
-            : `Branch stalled (${stallInfo.reason})`,
-      }
-    }
+    const urgency = buildStallUrgencyBanner(this.stalledAgents)
 
     const totalWorkers = workers.length
+    const liveWorkers = workers.filter((a) => !TERMINAL_AGENT_STATUSES.has(a.status)).length
     const status = totalWorkers === 0 && run.status === 'running' ? 'booting' : run.status
 
     const settings = buildBridgeLiveSettingsState({
@@ -1015,12 +1009,13 @@ export class TuiOrchestratorBridge {
       activeSlots,
       maxConcurrent: run.maxConcurrent,
       totalNodes: totalWorkers,
+      liveNodes: liveWorkers,
       maxAgents: run.maxAgents,
       currentDepth,
       maxDepth: run.maxDepth,
       elapsedLabel: formatElapsedLabel(elapsedMs),
       usage,
-      capsReached: this.capsReached || totalWorkers >= run.maxAgents,
+      capsReached: resolveBridgeCapsReached(this.capState, liveWorkers, run.maxAgents),
       agents: agentViews,
       channelMessages: mergedChannelMessages,
       findings,

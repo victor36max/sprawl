@@ -188,8 +188,8 @@ export function resolveCapOrExhaustionOutcome(
   run: RunRecord,
   reason: string,
 ): OrchestratorOutcome {
-  const totalAgents = store.countAgents(run.id, { role: 'worker' })
-  return totalAgents >= run.maxAgents || reason.includes('--max-') ? 'caps_exhausted' : 'unsolved'
+  const activeAgents = store.countActiveAgents(run.id, { role: 'worker' })
+  return activeAgents >= run.maxAgents || reason.includes('--max-') ? 'caps_exhausted' : 'unsolved'
 }
 
 export function notifyParentOfAgentFailure(params: {
@@ -807,8 +807,8 @@ export async function expandBranch(params: {
     )
   }
 
-  const totalAgents = store.countAgents(runId)
-  const remainingBudget = Math.max(0, run.maxAgents - totalAgents)
+  const activeAgents = store.countActiveAgents(runId)
+  const remainingBudget = Math.max(0, run.maxAgents - activeAgents)
   if (agent.depth + 1 > run.maxDepth) {
     emitCapReached(
       'max_depth',
@@ -1057,7 +1057,7 @@ export async function evaluateSwarmQuiescence(params: {
     for (const agent of nonTerminal) {
       const nudge = watchdog.consumeLeadFramingNudge(agent.id)
       if (nudge !== null) {
-        const remainingBudget = Math.max(0, run.maxAgents - store.countAgents(run.id))
+        const remainingBudget = Math.max(0, run.maxAgents - store.countActiveAgents(run.id))
         router.enqueueDirectPrompt(
           agent.id,
           formatLeadFramingNudgePrompt({

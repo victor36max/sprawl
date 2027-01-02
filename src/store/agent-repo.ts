@@ -5,6 +5,7 @@ import { mapAgentRow } from '@/store/row-mappers'
 import {
   AGENT_SPECIALIZATIONS,
   InvalidAgentTransitionError,
+  NON_TERMINAL_AGENT_STATUSES,
   StoreNotFoundError,
   StoreValidationError,
   TERMINAL_AGENT_STATUSES,
@@ -202,6 +203,17 @@ export function countAgentsByRun(
   const { whereSql, params } = buildAgentFilterClause(runId, filter)
   const row = db.prepare(`SELECT COUNT(*) AS count FROM agents WHERE ${whereSql}`).get(...params)
   return Number(row?.['count'] ?? 0)
+}
+
+export function countActiveAgentsByRun(
+  db: DatabaseSync,
+  runId: string,
+  filter: Omit<ListAgentsFilter, 'status'> = {},
+): number {
+  return countAgentsByRun(db, runId, {
+    ...filter,
+    status: NON_TERMINAL_AGENT_STATUSES,
+  })
 }
 
 export function transitionAgentStatus(

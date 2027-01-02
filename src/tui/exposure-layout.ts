@@ -48,6 +48,7 @@ import {
   type ExposureActions,
   type ExposureState,
   type FocusMode,
+  getLiveNodeCount,
   hasActivePendingQuestion,
   hasResultTab,
   type InspectorTab,
@@ -962,9 +963,10 @@ export function resolveChallengeActionDecision(
     return { kind: 'challenge', agentId: agent.id }
   }
   if (agent && isChallengeBudgetExhausted(state, agent)) {
+    const liveNodes = getLiveNodeCount(state)
     return {
       kind: 'budget_exhausted',
-      notice: `Budget full (${String(state.totalNodes)}/${String(state.maxAgents)}) for ${agent.id} — raise max_agents`,
+      notice: `Budget full (${String(liveNodes)}/${String(state.maxAgents)}) for ${agent.id} — raise max_agents`,
     }
   }
   return { kind: 'ignore' }

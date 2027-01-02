@@ -124,7 +124,7 @@ export interface ApprovedDeadEndOverride {
 export interface DiversityValidationInput {
   readonly run: Pick<RunRecord, 'branchFactor' | 'maxDepth' | 'maxAgents'>
   readonly parent: Pick<AgentRecord, 'id' | 'depth' | 'hypothesis' | 'angle'>
-  readonly totalAgentsInRun: number
+  readonly activeAgentsInRun: number
   readonly existingChildren?: readonly (Pick<AgentRecord, 'id' | 'hypothesis' | 'angle'> &
     Partial<Pick<AgentRecord, 'status'>>)[]
   readonly priorDeadEnds?: readonly PriorDeadEnd[]
@@ -462,7 +462,7 @@ function formatTargetsSuffix(sharedTargets?: readonly string[]): string {
  * Validates the Diversity Contract and tree guardrails for `spawn_children`.
  */
 export function validateSpawnDiversity(input: DiversityValidationInput): DiversityValidationResult {
-  const { run, parent, totalAgentsInRun, children } = input
+  const { run, parent, activeAgentsInRun, children } = input
   const existingChildren = input.existingChildren ?? []
   const priorDeadEnds = input.priorDeadEnds ?? []
   const thresholds: DiversityThresholds = {
@@ -470,7 +470,7 @@ export function validateSpawnDiversity(input: DiversityValidationInput): Diversi
     ...input.thresholds,
   }
   const maxBranch = run.branchFactor
-  const remainingBudget = Math.max(0, run.maxAgents - totalAgentsInRun)
+  const remainingBudget = Math.max(0, run.maxAgents - activeAgentsInRun)
   const effectiveMax = Math.min(maxBranch, remainingBudget)
 
   if (children.length < 1 || children.length > maxBranch) {
@@ -501,7 +501,7 @@ export function validateSpawnDiversity(input: DiversityValidationInput): Diversi
     }
   }
 
-  if (totalAgentsInRun + children.length > run.maxAgents) {
+  if (activeAgentsInRun + children.length > run.maxAgents) {
     const budgetAction =
       effectiveMax >= 1
         ? `Spawn between 1 and ${String(effectiveMax)} children within budget, continue working directly, call propose_solution, or report #findings/#dead-ends.`
@@ -511,7 +511,7 @@ export function validateSpawnDiversity(input: DiversityValidationInput): Diversi
       code: 'MAX_AGENTS_EXCEEDED',
       maxBranch,
       remainingBudget,
-      message: `Cannot spawn ${String(children.length)} children: total agents would reach ${String(totalAgentsInRun + children.length)}, exceeding max_agents (${String(run.maxAgents)}) (maxBranch: ${String(maxBranch)}, remainingBudget: ${String(remainingBudget)}). ${budgetAction}`,
+      message: `Cannot spawn ${String(children.length)} children: active agents would reach ${String(activeAgentsInRun + children.length)}, exceeding max_agents (${String(run.maxAgents)}) (maxBranch: ${String(maxBranch)}, remainingBudget: ${String(remainingBudget)}). ${budgetAction}`,
     }
   }
 
@@ -818,7 +818,7 @@ export function validateSpawnDiversity(input: DiversityValidationInput): Diversi
 
   return {
     ok: true,
-    remainingBudgetAfterSpawn: run.maxAgents - (totalAgentsInRun + children.length),
+    remainingBudgetAfterSpawn: run.maxAgents - (activeAgentsInRun + children.length),
     ...(approvedDeadEndOverrides.length > 0 ? { approvedDeadEndOverrides } : {}),
     ...(warnings.length > 0 ? { warnings } : {}),
   }

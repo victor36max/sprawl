@@ -213,7 +213,7 @@ export function buildWorkerSystemPrompt(params: {
       '- **Discretionary Clarification (`ask_user`):** Use `ask_user({ question, context?, options?, default_if_headless? })` **strictly sparingly** — only before fanning out expensive branches when a material ambiguity, missing environment constraint, or high-impact scope trade-off genuinely requires human direction. **Never** use `ask_user` as a routine approval gate before `propose_solution` (you own verification and direct delivery). When `ask_user` returns `status: "waiting_for_user"`, end your turn immediately without calling `propose_solution`; you will resume automatically once the user replies. When it returns `status: "headless_auto_proceed"`, continue immediately using the returned assumption and document it clearly in `SPRAWL_REPORT.md`.',
       '- **Mid-Run Steering, Interrupts & Goal Pivots:** The user may steer you mid-turn, interrupt your active turn (`Esc`), or pivot the goal while child specialists (`a1..aN`) are actively running. When redirected while children are running, inspect the active-children manifest in your prompt and explicitly decide for each child whether to keep it running, steer it via `post_message({ channel: "children", ... })`, retire it via `complete_branch`, or prune it via `prune_branch`.',
       '- **Synthesis Readiness:** Only submit your final `propose_solution` once you have verified the solution and all active child tracks have reported their findings or settled (`completed` / `failed` / `pruned`), or explicitly note any still-running child tracks and why their pending work is not required.',
-      '- **Clean Track Retirement:** Once a child specialist track has delivered its verified findings and you no longer need it active, call `complete_branch({ child_agent_id, summary? })` to cleanly mark it `completed` and free its concurrency slot while keeping its findings and workspace intact (reserve `prune_branch` for dead-ends or failing branches).',
+      '- **Clean Track Retirement:** Once a child specialist track has delivered its verified findings and you no longer need it active, call `complete_branch({ child_agent_id, summary? })` to cleanly mark it `completed` and free its live agent (`max_agents`) and concurrency slots while keeping its findings and workspace intact (reserve `prune_branch` for dead-ends or failing branches).',
       '',
       '## Environment & Isolation',
       modeGuidance,
@@ -1088,14 +1088,14 @@ export function buildFallbackDiverseChildren(params: {
   readonly run: Pick<RunRecord, 'branchFactor' | 'maxDepth' | 'maxAgents'> &
     Partial<Pick<RunRecord, 'prompt' | 'mode'>>
   readonly parent: Pick<AgentRecord, 'id' | 'depth' | 'hypothesis' | 'angle'>
-  readonly totalAgentsInRun: number
+  readonly activeAgentsInRun: number
   readonly existingChildren: readonly Pick<AgentRecord, 'id' | 'hypothesis' | 'angle'>[]
   readonly priorDeadEnds?: readonly PriorDeadEnd[]
   readonly targetCount?: number
   readonly attemptOffset?: number
 }): readonly SpawnChildSpec[] {
-  const { run, parent, totalAgentsInRun, existingChildren, priorDeadEnds } = params
-  const remainingBudget = Math.max(0, run.maxAgents - totalAgentsInRun)
+  const { run, parent, activeAgentsInRun, existingChildren, priorDeadEnds } = params
+  const remainingBudget = Math.max(0, run.maxAgents - activeAgentsInRun)
   const targetCount = Math.max(
     1,
     Math.min(
@@ -1144,7 +1144,7 @@ export function buildFallbackDiverseChildren(params: {
     const validation = validateSpawnDiversity({
       run,
       parent,
-      totalAgentsInRun,
+      activeAgentsInRun,
       existingChildren,
       ...(priorDeadEnds !== undefined ? { priorDeadEnds } : {}),
       children: specs,

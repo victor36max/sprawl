@@ -236,13 +236,16 @@ export async function deliverLeadBranchNudge(params: {
     throw new OrchestratorError('INVALID_STATE', `Cannot ${action} Falsifier branch "${target.id}"`)
   }
 
-  const totalAgents = store.countAgents(runId)
-  const remainingBudget = Math.max(0, run.maxAgents - totalAgents)
+  const lead = store.getAgent(LEAD_COORDINATOR_AGENT_ID)
+  const leadWillReactivate =
+    lead !== null && lead.runId === runId && params.continuousMode && lead.status === 'completed'
+  const activeAgents = store.countActiveAgents(runId) + (leadWillReactivate ? 1 : 0)
+  const remainingBudget = Math.max(0, run.maxAgents - activeAgents)
   if (action === 'challenge' && remainingBudget <= 0) {
     throw new OrchestratorError(
       'CAP_EXHAUSTED',
-      `Cannot challenge "${target.id}": agent budget exhausted (${String(totalAgents)}/${String(run.maxAgents)}). Raise max_agents in Config to spawn a Falsifier.`,
-      { agentId: target.id, totalAgents, maxAgents: run.maxAgents },
+      `Cannot challenge "${target.id}": live agent budget exhausted (${String(activeAgents)}/${String(run.maxAgents)}). Raise max_agents in Config to spawn a Falsifier.`,
+      { agentId: target.id, activeAgents, maxAgents: run.maxAgents },
     )
   }
 
