@@ -32,6 +32,7 @@ import { ProfileHealthTracker } from '@/orchestrator/profile-health'
 import { applyBranchCompletedEffects } from '@/orchestrator/recovery'
 import { MessageRouter, wakeParentIfAllChildrenTerminal } from '@/orchestrator/router'
 import { ConcurrencySemaphore, SemaphoreCancelledError } from '@/orchestrator/semaphore'
+import { LeadSoloGrindTracker } from '@/orchestrator/solo-grind'
 import {
   OrchestratorError,
   type CapKind,
@@ -59,6 +60,7 @@ export interface OrchestratorSubsystems {
   readonly semaphore: ConcurrencySemaphore
   readonly router: MessageRouter
   readonly watchdog: SwarmWatchdog
+  readonly soloGrindTracker: LeadSoloGrindTracker
   readonly profileHealth: ProfileHealthTracker
   readonly evaluator: ProposalEvaluator
   readonly toolService: SprawlToolService
@@ -120,12 +122,19 @@ export function createOrchestratorSubsystems(
   const { run, store, workspaceManager, drivers, config, options, clock } = params
 
   const semaphore = new ConcurrencySemaphore(run.maxConcurrent)
+  const soloGrindTracker = new LeadSoloGrindTracker({
+    store,
+    runId: run.id,
+    ...(options.soloGrind !== undefined ? { config: options.soloGrind } : {}),
+    nowMs: params.nowMs,
+  })
   const router = new MessageRouter({
     store,
     runId: run.id,
     onWakeAgent: (request) => {
       params.scheduleAgentWake(request.agentId, request.reason, request.priority)
     },
+    consumeLeadDelegationNudge: () => soloGrindTracker.consumePendingNudge(),
   })
   const continuousMode = params.continuousMode === true
   const watchdog = new SwarmWatchdog({
@@ -253,6 +262,9 @@ export function createOrchestratorSubsystems(
         )
         router.markSpawnedChildrenInTurn(event.parent.id)
         watchdog.recordProgress(event.parent.id)
+        if (event.parent.id === LEAD_COORDINATOR_AGENT_ID) {
+          soloGrindTracker.reset()
+        }
         params.notifiedAllChildrenDoneParents.delete(event.parent.id)
         const source = params.pendingSpawnSourceByParent.get(event.parent.id) ?? 'agent'
         params.pendingSpawnSourceByParent.delete(event.parent.id)
@@ -338,6 +350,9 @@ export function createOrchestratorSubsystems(
           (payload) => payload['proposalId'] === event.proposal.id,
         )
         watchdog.recordProposalSubmitted(event.proposal.agentId)
+        if (event.proposal.agentId === LEAD_COORDINATOR_AGENT_ID) {
+          soloGrindTracker.reset()
+        }
         params.emit({
           type: 'proposal_created',
           runId: event.runId,
@@ -406,7 +421,17 @@ export function createOrchestratorSubsystems(
       onStallDetected: params.handleWatchdogStall,
       onAgentFailed: params.handleAgentFailed,
       onAgentSlept: params.requestQuiescenceCheck,
-      ...(params.onTurnStarted !== undefined ? { onTurnStarted: params.onTurnStarted } : {}),
+      onTurnStarted: (agentId) => {
+        if (agentId === LEAD_COORDINATOR_AGENT_ID) {
+          soloGrindTracker.recordLeadTurnStarted()
+        }
+        params.onTurnStarted?.(agentId)
+      },
+      onTurnCompleted: (info) => {
+        if (info.agentId === LEAD_COORDINATOR_AGENT_ID) {
+          soloGrindTracker.recordLeadTurnCompleted(info)
+        }
+      },
       onWakeIfAllChildrenTerminal: (agent) => {
         if (!params.isRunActive() || params.isAgentExpanding(agent.id)) {
           return false
@@ -441,6 +466,7 @@ export function createOrchestratorSubsystems(
     semaphore,
     router,
     watchdog,
+    soloGrindTracker,
     profileHealth,
     evaluator,
     toolService,

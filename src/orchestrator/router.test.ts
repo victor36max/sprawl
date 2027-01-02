@@ -3,6 +3,7 @@ import { SprawlToolService } from '@/mcp/tool-service'
 import {
   countWakeEligibleUnreadMessages,
   MessageRouter,
+  wakeParentIfAllChildrenTerminal,
   type WakeRequest,
 } from '@/orchestrator/router'
 import { SprawlStore } from '@/store/index'
@@ -924,5 +925,123 @@ describe('MessageRouter', () => {
       expect(digest.message).toContain('Compaction hint:')
       expect(digest.message).toContain(`supersedesUpToMessageId: ${String(lastFindingId)}`)
     }
+  })
+
+  it('prompts Cohort 2 vs Verify & Deliver on all-children-completed wake when budget >= 2, and injects Lead-only delegation nudges', () => {
+    const store = createTestStore()
+    const { run, channels } = store.createRun({
+      id: 'run-router-eng60',
+      prompt: 'Multi-phase build',
+      mode: 'repo',
+      rootPath: '/tmp/test',
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 6,
+      maxConcurrent: 4,
+    })
+
+    const a0 = store.createAgent({
+      id: 'a0',
+      runId: run.id,
+      parentId: null,
+      depth: 0,
+      hypothesis: 'Lead',
+      angle: 'Lead',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'sleeping',
+      workspacePath: '/tmp/a0',
+      scopedChannelId: channels.rootScoped.id,
+    })
+    const a1 = store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      parentId: a0.id,
+      depth: 1,
+      hypothesis: 'Research',
+      angle: 'Diagnose',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'completed',
+      workspacePath: '/tmp/a1',
+      scopedChannelId: channels.rootScoped.id,
+    })
+    const a2 = store.createAgent({
+      id: 'a2',
+      runId: run.id,
+      parentId: a0.id,
+      depth: 1,
+      hypothesis: 'Worker',
+      angle: 'Build',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'sleeping',
+      workspacePath: '/tmp/a2',
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    let nudgeConsumedCount = 0
+    const router = new MessageRouter({
+      store,
+      runId: run.id,
+      onWakeAgent: () => {},
+      consumeLeadDelegationNudge: () => {
+        nudgeConsumedCount += 1
+        return 'Delegation Check: 0/4 worker slots are active.'
+      },
+    })
+
+    // Non-lead child a2 never triggers consumeLeadDelegationNudge
+    router.enqueueDirectPrompt(a2.id, 'Child steering message')
+    const childDigest = router.drainWakeDigest(a2.id)
+    expect(childDigest.action).toBe('send_turn')
+    if (childDigest.action === 'send_turn') {
+      expect(childDigest.message).not.toContain('Delegation Check:')
+    }
+    expect(nudgeConsumedCount).toBe(0)
+
+    // Complete a2 so all children under a0 are terminal (remaining budget = 6 - 3 = 3 >= 2)
+    store.transitionAgentStatus(a2.id, 'completed')
+    const notified = new Set<string>()
+    expect(
+      wakeParentIfAllChildrenTerminal({
+        store,
+        router,
+        parent: a0,
+        notifiedAllChildrenDoneParents: notified,
+      }),
+    ).toBe(true)
+
+    const leadDigest = router.drainWakeDigest(a0.id)
+    expect(leadDigest.action).toBe('send_turn')
+    if (leadDigest.action === 'send_turn') {
+      expect(leadDigest.message).toContain(`All child branches under \`${a0.id}\` have finished`)
+      expect(leadDigest.message).toContain('3 agent budget remaining')
+      expect(leadDigest.message).toContain('Next Cohort (Build / Compete / Falsify / Synthesize)')
+      expect(leadDigest.message).toContain('propose_solution({ summary, source_agent_id })')
+      expect(leadDigest.message).toContain('Delegation Check: 0/4 worker slots are active.')
+    }
+    expect(nudgeConsumedCount).toBe(1)
+
+    // When remaining budget drops < 2 (maxAgents = 4 with 3 agents -> 1 left), skip Cohort 2 push
+    store.updateRunConfig(run.id, { maxAgents: 4 })
+    notified.clear()
+    expect(
+      wakeParentIfAllChildrenTerminal({
+        store,
+        router,
+        parent: a0,
+        notifiedAllChildrenDoneParents: notified,
+      }),
+    ).toBe(true)
+    const lowBudgetDigest = router.drainWakeDigest(a0.id)
+    expect(lowBudgetDigest.action).toBe('send_turn')
+    if (lowBudgetDigest.action === 'send_turn') {
+      expect(lowBudgetDigest.message).not.toContain(
+        'Next Cohort (Build / Compete / Falsify / Synthesize)',
+      )
+      expect(lowBudgetDigest.message).toContain('propose_solution({ summary, source_agent_id })')
+    }
+    expect(a1.id).toBe('a1')
   })
 })

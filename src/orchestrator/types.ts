@@ -3,6 +3,7 @@ import type { DriverRegistry } from '@/adapters/registry'
 import type { ResolvedRunConfig } from '@/config/loader'
 import { HARNESS_KINDS } from '@/config/schema'
 import type { SpawnChildSpec } from '@/mcp/types'
+import type { SoloGrindConfig } from '@/orchestrator/solo-grind'
 import type {
   AgentRecord,
   ChannelKind,
@@ -317,6 +318,8 @@ export interface SwarmOrchestratorOptions {
   readonly env?: Readonly<Record<string, string>>
   /** Watchdog tuning (intervals, turn/idle budgets). */
   readonly watchdog?: WatchdogConfig
+  /** Advisory solo-grind awareness thresholds for Lead (`a0`). */
+  readonly soloGrind?: SoloGrindConfig
   /** Grace window before SIGKILL when stopping child agent processes (ms). */
   readonly stopGraceMs?: number
   /** Grace window before stopping a hung live session whose DB status is already `completed` (ms). */

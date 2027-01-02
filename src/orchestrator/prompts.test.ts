@@ -9,6 +9,7 @@ import {
   formatChildDeliverableForLeadPrompt,
   formatFollowUpTurnPrompt,
   formatLeadFramingNudgePrompt,
+  formatLeadSoloGrindNudge,
   formatLeadSynthesisDeferredPrompt,
   formatParentChildCompletionAlert,
   formatParentStallAlert,
@@ -1104,5 +1105,231 @@ describe('orchestrator/prompts', () => {
       expect(promptText).toContain('/finding')
     }
     expect(systemPrompt).toContain('propose_solution({ summary, artifacts?, source_agent_id? })')
+  })
+
+  it('reframes Lead a0 as thin Coordinator/Integrator, pushes multi-phase cohorts, and adapts edit delegation by workspaceMode (ENG-60)', () => {
+    const leadAgent: AgentRecord = {
+      ...SAMPLE_AGENT,
+      id: LEAD_COORDINATOR_AGENT_ID,
+      parentId: null,
+      depth: 0,
+      hypothesis: LEAD_COORDINATOR_HYPOTHESIS,
+      angle: LEAD_COORDINATOR_ANGLE,
+    }
+
+    // Worktree & Sandbox modes: Coordinator/Integrator reframing + never forbid child edits
+    for (const workspaceMode of ['worktree', 'sandbox'] as const) {
+      const modeRun: RunRecord = {
+        ...SAMPLE_RUN,
+        mode: workspaceMode === 'sandbox' ? 'non-repo' : 'repo',
+        workspaceMode,
+      }
+      const sys = buildWorkerSystemPrompt({
+        run: modeRun,
+        agent: leadAgent,
+        parent: null,
+        sharedDir: '/tmp/shared',
+      })
+      const init = buildWorkerInitialPrompt({
+        run: modeRun,
+        agent: leadAgent,
+        parent: null,
+        findings: [],
+        deadEnds: [],
+        resumed: false,
+      })
+
+      for (const text of [sys, init]) {
+        expect(text).toContain('Coordinator, Verifier & Integrator')
+        expect(text).toContain('NOT Solo Implementer')
+        expect(text).toContain('competing prototypes')
+        expect(text).toContain('benchmarks')
+        expect(text).toContain('test suites')
+        expect(text).toContain('propose_solution({ summary, source_agent_id })')
+        expect(text.toLowerCase()).toContain('never')
+        expect(text).toContain('forbid children from editing files')
+        expect(text).toContain('Cohort 2')
+      }
+    }
+
+    // Shared mode: partition non-overlapping file ownership instead of monopolizing edits in a0
+    const sharedRun: RunRecord = { ...SAMPLE_RUN, workspaceMode: 'shared' }
+    const sharedSys = buildWorkerSystemPrompt({
+      run: sharedRun,
+      agent: leadAgent,
+      parent: null,
+      sharedDir: '/tmp/shared',
+    })
+    const sharedInit = buildWorkerInitialPrompt({
+      run: sharedRun,
+      agent: leadAgent,
+      parent: null,
+      findings: [],
+      deadEnds: [],
+      resumed: false,
+    })
+    for (const text of [sharedSys, sharedInit]) {
+      expect(text).toContain('non-overlapping file')
+      expect(text).toContain('instead of monopolizing all edits')
+      expect(text).not.toContain('forbid children from editing files')
+    }
+
+    // formatChildDeliverableForLeadPrompt: Next Cohort vs Verify & Deliver when budget >= 2
+    const withBudget = formatChildDeliverableForLeadPrompt({
+      child: SAMPLE_AGENT,
+      proposalId: 'prop-c1',
+      summary: 'Completed root-cause diagnosis memo',
+      trackStatuses: [
+        { agentId: 'a1', status: 'completed', reported: true, hypothesis: 'Diagnose' },
+      ],
+      activeUnreportedIds: [],
+      remainingAgentBudget: 8,
+      maxDepth: 3,
+    })
+    expect(withBudget).toContain('8 agent budget remaining')
+    expect(withBudget).toContain('Next Cohort (Build / Compete / Falsify / Synthesize)')
+    expect(withBudget).toContain('Cohort 2 parallel builders/prototypes')
+    expect(withBudget).toContain('Verify & Deliver')
+    expect(withBudget).toContain('propose_solution({ summary, source_agent_id })')
+
+    // formatChildDeliverableForLeadPrompt: skips Cohort 2 push when remainingAgentBudget < 2
+    const lowBudget = formatChildDeliverableForLeadPrompt({
+      child: SAMPLE_AGENT,
+      proposalId: 'prop-c2',
+      summary: 'Completed final diff',
+      trackStatuses: [{ agentId: 'a1', status: 'completed', reported: true, hypothesis: 'Build' }],
+      activeUnreportedIds: [],
+      remainingAgentBudget: 1,
+      maxDepth: 3,
+    })
+    expect(lowBudget).not.toContain('Next Cohort (Build / Compete / Falsify / Synthesize)')
+    expect(lowBudget).toContain('propose_solution({ summary, source_agent_id })')
+  })
+
+  it('gives explorer and synthesizer children builder-first end-to-end execution and depth-2 recursion prompts in worktree/sandbox while keeping falsifier focused (ENG-60)', () => {
+    const leadAgent: AgentRecord = {
+      ...SAMPLE_AGENT,
+      id: LEAD_COORDINATOR_AGENT_ID,
+      parentId: null,
+      depth: 0,
+    }
+
+    for (const workspaceMode of ['worktree', 'sandbox'] as const) {
+      const modeRun: RunRecord = {
+        ...SAMPLE_RUN,
+        mode: workspaceMode === 'sandbox' ? 'non-repo' : 'repo',
+        workspaceMode,
+        maxDepth: 3,
+      }
+      for (const specialization of [null, 'synthesizer'] as const) {
+        const child: AgentRecord = {
+          ...SAMPLE_AGENT,
+          id: specialization === 'synthesizer' ? 'a2' : 'a1',
+          depth: 1,
+          specialization,
+        }
+        const sys = buildWorkerSystemPrompt({
+          run: modeRun,
+          agent: child,
+          parent: leadAgent,
+          sharedDir: '/tmp/shared',
+        })
+        const init = buildWorkerInitialPrompt({
+          run: modeRun,
+          agent: child,
+          parent: leadAgent,
+          findings: [],
+          deadEnds: [],
+          resumed: false,
+        })
+
+        for (const text of [sys, init]) {
+          expect(text).toContain(
+            'concrete, tested code diffs, runnable benchmarks, or final artifacts',
+          )
+          expect(text).toContain('not just prose summaries on `#findings`')
+          expect(text).toContain('propose_solution({ summary, source_agent_id })')
+          expect(text).toContain('Depth-2+ Recursion')
+          expect(text).toContain('spawn_children')
+        }
+      }
+    }
+
+    // Depth-exhausted child (depth === maxDepth) does not get depth-2+ recursion guidance
+    const leafChild: AgentRecord = {
+      ...SAMPLE_AGENT,
+      id: 'a1.1',
+      parentId: 'a1',
+      depth: 2,
+    }
+    const leafRun: RunRecord = { ...SAMPLE_RUN, maxDepth: 2 }
+    const leafSys = buildWorkerSystemPrompt({
+      run: leafRun,
+      agent: leafChild,
+      parent: SAMPLE_AGENT,
+      sharedDir: '/tmp/shared',
+    })
+    const leafInit = buildWorkerInitialPrompt({
+      run: leafRun,
+      agent: leafChild,
+      parent: SAMPLE_AGENT,
+      findings: [],
+      deadEnds: [],
+      resumed: false,
+    })
+    expect(leafSys).not.toContain('Depth-3+ Recursion')
+    expect(leafInit).not.toContain('Depth-3+ Recursion')
+    expect(leafInit).not.toContain('call `spawn_children` if your slice splits cleanly')
+
+    // Falsifier remains strictly adversarial repro/verdict without builder-first or recursion
+    const falsifier: AgentRecord = {
+      ...SAMPLE_AGENT,
+      id: 'a3',
+      depth: 1,
+      specialization: 'falsifier',
+    }
+    const falsifierSys = buildWorkerSystemPrompt({
+      run: SAMPLE_RUN,
+      agent: falsifier,
+      parent: leadAgent,
+      sharedDir: '/tmp/shared',
+    })
+    const falsifierInit = buildWorkerInitialPrompt({
+      run: SAMPLE_RUN,
+      agent: falsifier,
+      parent: leadAgent,
+      findings: [],
+      deadEnds: [],
+      resumed: false,
+    })
+    expect(falsifierSys).not.toContain('Builder-First End-to-End Execution')
+    expect(falsifierSys).not.toContain('Depth-2+ Recursion')
+    expect(falsifierSys).toContain('INCONCLUSIVE')
+    expect(falsifierInit).not.toContain('Builder-First Execution')
+    expect(falsifierInit).not.toContain('Depth-2+ Recursion')
+
+    // Advisory solo-grind nudge formatting & unread digest injection
+    const nudge = formatLeadSoloGrindNudge({
+      maxConcurrent: 6,
+      remainingAgentBudget: 12,
+      maxDepth: 3,
+      consecutiveSoloTurns: 2,
+    })
+    expect(nudge).toContain('Delegation Check: 0/6 worker slots are active')
+    expect(nudge).toContain('12 agent budget left')
+    expect(nudge).toContain('depth 3')
+    expect(nudge).toContain('spawn_children')
+    expect(nudge).toContain('propose_solution({ summary, source_agent_id })')
+    expect(nudge).toContain('Advisory only')
+
+    const digestWithNudge = formatUnreadMessagesDigest({
+      agent: leadAgent,
+      messages: [],
+      channelsById: new Map(),
+      directPrompts: ['Continue working on the parser'],
+      delegationNudge: nudge,
+    })
+    expect(digestWithNudge).toContain('## Advisory Delegation Check')
+    expect(digestWithNudge).toContain('Delegation Check: 0/6 worker slots are active')
   })
 })

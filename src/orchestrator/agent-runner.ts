@@ -22,13 +22,14 @@ import {
   normalizeAgentUsageEvent,
   persistAgentFailure,
   prepareFreshAgentStartOptions,
+  recordCompletedTurnEffects,
   resetAgentTurnAccumulator,
   resolveTurnBoundaryDecision,
   transitionAgentSleepingForIdle,
   transitionPostTurnToSleep,
   type AgentTurnAccumulator,
+  type AgentTurnCompletedInfo,
 } from '@/orchestrator/agent-launch'
-import { postLeadConversationalReply } from '@/orchestrator/conversation'
 import type { ProfileHealthTracker } from '@/orchestrator/profile-health'
 import type { MessageRouter } from '@/orchestrator/router'
 import type { ConcurrencySemaphore } from '@/orchestrator/semaphore'
@@ -40,7 +41,6 @@ import {
 } from '@/orchestrator/types'
 import type { SwarmWatchdog, WatchdogStallDecision } from '@/orchestrator/watchdog'
 import {
-  LEAD_COORDINATOR_AGENT_ID,
   TERMINAL_AGENT_STATUSES,
   nowIso,
   type AgentRecord,
@@ -78,6 +78,7 @@ export interface AgentRunnerCallbacks {
   readonly onAgentFailed: (agent: AgentRecord, detail: string) => Promise<void>
   readonly onAgentSlept: (agent: AgentRecord) => void
   readonly onTurnStarted?: (agentId: string) => void
+  readonly onTurnCompleted?: (info: AgentTurnCompletedInfo) => void
   readonly onWakeIfAllChildrenTerminal?: (agent: AgentRecord) => boolean
   readonly onSessionExited: (agentId: string) => void
   readonly onScheduleWake: (agentId: string, reason: string, priority: number) => void
@@ -517,6 +518,7 @@ export class AgentRunner {
     }
 
     this.router.markTurnStarted(agent.id)
+    this.callbacks.onTurnStarted?.(agent.id)
     resetAgentTurnAccumulator(entry.turnState, this.captureTurnBaselines(agent.id))
     entry.activeTurnEpoch = wakeEpoch
     entry.waking = true
@@ -640,6 +642,7 @@ export class AgentRunner {
     }
 
     this.router.markTurnStarted(agent.id)
+    this.callbacks.onTurnStarted?.(agent.id)
 
     let resolveStartDone!: () => void
     const startDone = new Promise<void>((resolve) => {
@@ -883,25 +886,22 @@ export class AgentRunner {
             if (this.isTurnSupersededByInterrupt(entry, turnEpoch)) {
               continue
             }
-          } else if (!hadErrorForTurn) {
-            this.consecutiveZeroTokenErrors.delete(agentId)
-            this.profileHealth?.recordSuccess(entry.profile.name)
-            if (agentId === LEAD_COORDINATOR_AGENT_ID && turnReplyText.trim().length > 0) {
-              const proposalsAfterTurn = this.store.listProposals(this.runId, { agentId }).length
-              if (proposalsAfterTurn <= proposalsBeforeTurn) {
-                postLeadConversationalReply({
-                  runId: this.runId,
-                  store: this.store,
-                  agent: updated,
-                  replyText: turnReplyText,
-                  turnNumber: updated.turnCount,
-                  lastChannelMessageIdBeforeTurn: lastRootMessageIdBeforeTurn,
-                  ...(this.clock !== undefined ? { clock: this.clock } : {}),
-                  emit: this.callbacks.emit,
-                })
-              }
-            }
           }
+          recordCompletedTurnEffects({
+            ...this.buildCoreDeps(),
+            agentId,
+            updated,
+            profileName: entry.profile.name,
+            hadError: hadErrorForTurn,
+            turnReplyText,
+            proposalsBeforeTurn,
+            lastRootMessageIdBeforeTurn,
+            consecutiveZeroTokenErrors: this.consecutiveZeroTokenErrors,
+            ...(this.profileHealth !== undefined ? { profileHealth: this.profileHealth } : {}),
+            ...(this.callbacks.onTurnCompleted !== undefined
+              ? { onTurnCompleted: this.callbacks.onTurnCompleted }
+              : {}),
+          })
 
           // Check per-depth turn budget stall before deciding next turn.
           const turnStall = this.watchdog.recordTurnCompleted(agentId)
@@ -1038,15 +1038,11 @@ export class AgentRunner {
 
     if (normalizedExitCode !== 0) {
       await finalizeNonZeroSessionExit({
+        ...this.buildSessionCleanupDeps(entry),
         entry,
         normalizedExitCode,
         sessionTokensOut,
         profileHealth: this.profileHealth,
-        stopHandle: () => handle.stop('SIGTERM').catch(() => {}),
-        detachSession: () => this.detachLiveSession(entry),
-        markTurnEnded: () => this.router.markTurnEnded(agentId),
-        releaseSlot: () => this.releaseSessionSlot(entry),
-        isRunActive: this.callbacks.isRunActive,
         failAgent: (detail) => this.failAgent(currentAgent, detail),
       })
       return
@@ -1066,10 +1062,7 @@ export class AgentRunner {
     }
 
     await finalizeCleanSessionExit({
-      runId: this.runId,
-      store: this.store,
-      router: this.router,
-      watchdog: this.watchdog,
+      ...this.buildCoreDeps(),
       currentAgent,
       pendingStarts: this.pendingStarts,
       detachSession: () => this.detachLiveSession(entry),
@@ -1080,8 +1073,6 @@ export class AgentRunner {
         : {}),
       onStallDetected: this.callbacks.onStallDetected,
       onAgentSlept: this.callbacks.onAgentSlept,
-      ...(this.clock !== undefined ? { clock: this.clock } : {}),
-      emit: this.callbacks.emit,
     })
   }
 
@@ -1104,6 +1095,7 @@ export class AgentRunner {
   }): Promise<boolean> {
     const { entry, rawError, sanitizedError } = params
     return finalizeZeroTokenProviderError({
+      ...this.buildSessionCleanupDeps(entry),
       agentId: entry.agentId,
       profileName: entry.profile.name,
       consecutiveZeroTokenErrors: this.consecutiveZeroTokenErrors,
@@ -1114,25 +1106,38 @@ export class AgentRunner {
       markStopRequested: () => {
         entry.stopRequested = true
       },
-      stopHandle: () => entry.handle.stop('SIGTERM').catch(() => {}),
-      detachSession: () => this.detachLiveSession(entry),
-      markTurnEnded: () => this.router.markTurnEnded(entry.agentId),
-      releaseSlot: () => this.releaseSessionSlot(entry),
-      isRunActive: this.callbacks.isRunActive,
       store: this.store,
       failAgent: (agent, detail) => this.failAgent(agent, detail),
     })
   }
 
+  private buildCoreDeps() {
+    return {
+      runId: this.runId,
+      store: this.store,
+      router: this.router,
+      watchdog: this.watchdog,
+      ...(this.clock !== undefined ? { clock: this.clock } : {}),
+      emit: this.callbacks.emit,
+    }
+  }
+
+  private buildSessionCleanupDeps(entry: LiveSessionEntry) {
+    return {
+      stopHandle: () => entry.handle.stop('SIGTERM').catch(() => {}),
+      detachSession: () => this.detachLiveSession(entry),
+      markTurnEnded: () => this.router.markTurnEnded(entry.agentId),
+      releaseSlot: () => this.releaseSessionSlot(entry),
+      isRunActive: this.callbacks.isRunActive,
+    }
+  }
+
   private async failAgent(agent: AgentRecord, detail: string): Promise<void> {
     this.consecutiveZeroTokenErrors.delete(agent.id)
     const persisted = persistAgentFailure({
-      runId: this.runId,
-      store: this.store,
+      ...this.buildCoreDeps(),
       agentId: agent.id,
       detail,
-      ...(this.clock !== undefined ? { clock: this.clock } : {}),
-      emit: this.callbacks.emit,
     })
     if (persisted !== null) {
       await this.callbacks.onAgentFailed(persisted.failed, persisted.sanitizedDetail)
@@ -1141,12 +1146,9 @@ export class AgentRunner {
 
   private sleepWithoutWork(agent: AgentRecord): void {
     transitionAgentSleepingForIdle({
-      runId: this.runId,
-      store: this.store,
+      ...this.buildCoreDeps(),
       agent,
       releaseSlot: () => this.semaphore.release(agent.id),
-      ...(this.clock !== undefined ? { clock: this.clock } : {}),
-      emit: this.callbacks.emit,
     })
   }
 
@@ -1168,9 +1170,7 @@ export class AgentRunner {
   }
 
   private detachLiveSession(entry: LiveSessionEntry): void {
-    if (this.liveSessions.get(entry.agentId) === entry) {
-      this.liveSessions.delete(entry.agentId)
-    }
+    if (this.liveSessions.get(entry.agentId) === entry) this.liveSessions.delete(entry.agentId)
   }
 
   private emitStatusChange(agent: AgentRecord, previousStatus: AgentRecord['status']): void {

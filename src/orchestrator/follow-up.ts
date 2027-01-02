@@ -9,6 +9,7 @@ import {
   LEAD_COORDINATOR_HYPOTHESIS,
 } from '@/orchestrator/prompts'
 import type { MessageRouter } from '@/orchestrator/router'
+import type { LeadSoloGrindTracker } from '@/orchestrator/solo-grind'
 import {
   OrchestratorError,
   type FollowUpOptions,
@@ -257,6 +258,7 @@ export async function activateFollowUpLeadAndDeliver(params: {
   readonly initialized: InitializedFollowUpRun
   readonly router: MessageRouter
   readonly watchdog: SwarmWatchdog
+  readonly soloGrindTracker?: LeadSoloGrindTracker
   readonly evaluator: ProposalEvaluator
   readonly profileHealth?: ProfileHealthTracker
   readonly notifiedAllChildrenDoneParents: Set<string>
@@ -271,6 +273,7 @@ export async function activateFollowUpLeadAndDeliver(params: {
     initialized,
     router,
     watchdog,
+    soloGrindTracker,
     evaluator,
     profileHealth,
     notifiedAllChildrenDoneParents,
@@ -509,6 +512,7 @@ export async function activateFollowUpLeadAndDeliver(params: {
 
   watchdog.registerAgent(leadAgent.id)
   watchdog.recordProgress(leadAgent.id)
+  soloGrindTracker?.recordHumanMessage(initialized.message)
 
   router.enqueueDirectPrompt(leadAgent.id, followUpPrompt, {
     reason: 'human_follow_up',

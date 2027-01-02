@@ -37,6 +37,7 @@ export interface MessageRouterOptions {
   readonly store: SprawlStore
   readonly runId: string
   readonly onWakeAgent: (request: WakeRequest) => void
+  readonly consumeLeadDelegationNudge?: () => string | null
 }
 
 interface BridgedMessageRead {
@@ -128,11 +129,24 @@ export function wakeParentIfAllChildrenTerminal(params: {
   }
   notifiedAllChildrenDoneParents?.add(parent.id)
   const summary = children.map((child) => `${child.id}:${child.status}`).join(', ')
-  router.enqueueDirectPrompt(
-    parent.id,
-    `All child branches under \`${parent.id}\` have finished (${summary}). Synthesize findings to call \`propose_solution\`, spawn a new cohort if budget permits, or conclude.`,
-    { reason: 'all_children_completed', priority: 12 },
-  )
+  let prompt = `All child branches under \`${parent.id}\` have finished (${summary}). Synthesize findings to call \`propose_solution\`, spawn a new cohort if budget permits, or conclude.`
+  if (isLeadCoordinatorAgent(parent)) {
+    const run = store.getRun(parent.runId)
+    const remainingBudget =
+      run !== null ? Math.max(0, run.maxAgents - store.countAgents(run.id)) : 0
+    const canSpawnNextCohort = run !== null && run.maxDepth >= 1 && remainingBudget >= 2
+    prompt = canSpawnNextCohort
+      ? [
+          `All child branches under \`${parent.id}\` have finished (${summary}; ${String(remainingBudget)} agent budget remaining). Decide between:`,
+          '1. **Next Cohort (Build / Compete / Falsify / Synthesize):** If Cohort 1 only produced research, diagnosis, or designs and real implementation/verification work remains, spawn Cohort 2 parallel builders/prototypes (or a `kind: "synthesizer"` + rival-model `kind: "falsifier"`) via `spawn_children` instead of implementing solo in `a0`.',
+          '2. **Verify & Deliver:** If children already shipped complete, tested diffs/artifacts, inspect via `inspect_branch`, compose via `cherry_pick_branch`, or promote directly via `propose_solution({ summary, source_agent_id })`.',
+        ].join('\n')
+      : `All child branches under \`${parent.id}\` have finished (${summary}). Inspect real diffs/artifacts via \`inspect_branch\`, compose via \`cherry_pick_branch\` if needed, or promote a verified child branch directly via \`propose_solution({ summary, source_agent_id })\`.`
+  }
+  router.enqueueDirectPrompt(parent.id, prompt, {
+    reason: 'all_children_completed',
+    priority: 12,
+  })
   scheduleWake?.(parent.id, 'all_children_completed', 12)
   return true
 }
@@ -161,12 +175,14 @@ export class MessageRouter {
   private readonly store: SprawlStore
   private readonly runId: string
   private readonly onWakeAgent: (request: WakeRequest) => void
+  private readonly consumeLeadDelegationNudge: (() => string | null) | undefined
   private readonly states = new Map<string, AgentRouterState>()
 
   constructor(options: MessageRouterOptions) {
     this.store = options.store
     this.runId = options.runId
     this.onWakeAgent = options.onWakeAgent
+    this.consumeLeadDelegationNudge = options.consumeLeadDelegationNudge
   }
 
   private getOrCreateState(agentId: string): AgentRouterState {
@@ -193,6 +209,10 @@ export class MessageRouter {
   markSpawnedChildrenInTurn(agentId: string): void {
     const state = this.getOrCreateState(agentId)
     state.spawnedChildrenThisTurn = true
+  }
+
+  didSpawnChildrenInTurn(agentId: string): boolean {
+    return this.states.get(agentId)?.spawnedChildrenThisTurn ?? false
   }
 
   markTurnEnded(agentId: string): void {
@@ -553,6 +573,7 @@ export class MessageRouter {
     }
 
     let findingsCompactionHint: string | undefined
+    let delegationNudge: string | undefined
     if (isLeadCoordinatorAgent(agent)) {
       const findingsChannel = this.store.getChannelByName(
         this.runId,
@@ -565,6 +586,10 @@ export class MessageRouter {
           findingsCompactionHint = hint
         }
       }
+      const nudge = this.consumeLeadDelegationNudge?.()
+      if (nudge !== null && nudge !== undefined && nudge.trim().length > 0) {
+        delegationNudge = nudge
+      }
     }
 
     const message = formatUnreadMessagesDigest({
@@ -573,6 +598,7 @@ export class MessageRouter {
       channelsById,
       directPrompts,
       ...(findingsCompactionHint !== undefined ? { findingsCompactionHint } : {}),
+      ...(delegationNudge !== undefined ? { delegationNudge } : {}),
     })
 
     return {

@@ -12,6 +12,7 @@ import {
   normalizeToolResultStreamPayload,
 } from '@/adapters/tool-summary'
 import type { ResolvedRunConfig } from '@/config/loader'
+import { postLeadConversationalReply } from '@/orchestrator/conversation'
 import { buildWorkerInitialPrompt, buildWorkerSystemPrompt } from '@/orchestrator/prompts'
 import type { MessageRouter } from '@/orchestrator/router'
 import type { OrchestratorEvent } from '@/orchestrator/types'
@@ -628,6 +629,65 @@ export function finalizeTurnStallState(params: {
   return latest === null || TERMINAL_AGENT_STATUSES.has(latest.status)
     ? 'return_loop'
     : 'continue_loop'
+}
+
+export interface AgentTurnCompletedInfo {
+  readonly agentId: string
+  readonly hadError: boolean
+  readonly spawnedInTurn: boolean
+  readonly proposedInTurn: boolean
+  readonly hasPendingUserQuestion: boolean
+}
+
+export function recordCompletedTurnEffects(params: {
+  readonly runId: string
+  readonly store: SprawlStore
+  readonly router: MessageRouter
+  readonly watchdog: SwarmWatchdog
+  readonly agentId: string
+  readonly updated: AgentRecord
+  readonly profileName: string
+  readonly hadError: boolean
+  readonly turnReplyText: string
+  readonly proposalsBeforeTurn: number
+  readonly lastRootMessageIdBeforeTurn: number
+  readonly consecutiveZeroTokenErrors: Map<string, number>
+  readonly profileHealth?: { readonly recordSuccess: (profileName: string) => void }
+  readonly onTurnCompleted?: (info: AgentTurnCompletedInfo) => void
+  readonly clock?: Clock
+  readonly emit: (event: OrchestratorEvent) => void
+}): void {
+  const proposedInTurn =
+    params.agentId === LEAD_COORDINATOR_AGENT_ID &&
+    params.store.listProposals(params.runId, { agentId: params.agentId }).length >
+      params.proposalsBeforeTurn
+  if (!params.hadError) {
+    params.consecutiveZeroTokenErrors.delete(params.agentId)
+    params.profileHealth?.recordSuccess(params.profileName)
+    if (
+      params.agentId === LEAD_COORDINATOR_AGENT_ID &&
+      params.turnReplyText.trim().length > 0 &&
+      !proposedInTurn
+    ) {
+      postLeadConversationalReply({
+        runId: params.runId,
+        store: params.store,
+        agent: params.updated,
+        replyText: params.turnReplyText,
+        turnNumber: params.updated.turnCount,
+        lastChannelMessageIdBeforeTurn: params.lastRootMessageIdBeforeTurn,
+        ...(params.clock !== undefined ? { clock: params.clock } : {}),
+        emit: params.emit,
+      })
+    }
+  }
+  params.onTurnCompleted?.({
+    agentId: params.agentId,
+    hadError: params.hadError,
+    spawnedInTurn: params.router.didSpawnChildrenInTurn(params.agentId),
+    proposedInTurn,
+    hasPendingUserQuestion: params.watchdog.hasPendingUserQuestion(),
+  })
 }
 
 export function resolveTurnBoundaryDecision(params: {

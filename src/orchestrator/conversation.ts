@@ -153,6 +153,7 @@ export async function deliverHumanMessage(params: {
   readonly interruptAgent: (agentId: string) => Promise<void>
   readonly clearLeadWaitingHuman: () => void
   readonly wasLeadRecentlyInterrupted: () => boolean
+  readonly onLeadHumanMessage?: (message: string) => void
   readonly scheduleWake: (agentId: string, reason: string, priority: number) => void
   readonly scheduleLaunch: (agentId: string, resumed: boolean, priority: number) => void
 }): Promise<SendHumanMessageResult> {
@@ -170,6 +171,7 @@ export async function deliverHumanMessage(params: {
     interruptAgent,
     clearLeadWaitingHuman,
     wasLeadRecentlyInterrupted,
+    onLeadHumanMessage,
     scheduleWake,
     scheduleLaunch,
   } = params
@@ -373,6 +375,9 @@ export async function deliverHumanMessage(params: {
 
   if (isLeadTarget) {
     clearLeadWaitingHuman()
+    if (answeredQuestionId === undefined) {
+      onLeadHumanMessage?.(parsed.body)
+    }
   }
 
   if (isBusy) {
