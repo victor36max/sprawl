@@ -1,9 +1,14 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { z } from 'zod'
-import { resolveRelaunchInvocation, runPackageManagerCommand } from './process'
+import {
+  resolvePackageManagerSpawnPlan,
+  resolveRelaunchInvocation,
+  resolveRelaunchSpawnPlan,
+  runPackageManagerCommand,
+} from './process'
 import { isProcessPidAlive } from './state'
 
 const PidPairSchema = z.object({
@@ -183,5 +188,95 @@ describe('updater/process', () => {
       command: 'sprawl',
       args: ['resume', 'run-2'],
     })
+  })
+
+  it('resolves Windows .cmd shims via buildSpawnPlan for npm/pnpm updates and pnpm/fallback relaunch', () => {
+    const dir = makeTempDir()
+    const nodeExe = path.join(dir, 'node.exe')
+    writeFileSync(nodeExe, '', 'utf8')
+
+    // 1. Standard npm-style .cmd shim for npm -> unwrapped directly to node.exe + npm-cli.js
+    const npmCli = path.join(dir, 'node_modules', 'npm', 'bin', 'npm-cli.js')
+    mkdirSync(path.dirname(npmCli), { recursive: true })
+    writeFileSync(npmCli, 'console.log("npm")\n', 'utf8')
+    const npmCmd = path.join(dir, 'npm.cmd')
+    writeFileSync(
+      npmCmd,
+      [
+        '@ECHO off',
+        'GOTO start',
+        ':find_dp0',
+        'SET dp0=%~dp0',
+        'EXIT /b',
+        ':start',
+        'SETLOCAL',
+        'CALL :find_dp0',
+        'SET "_prog=%dp0%\\node.exe"',
+        'endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%" "%dp0%\\node_modules\\npm\\bin\\npm-cli.js" %*',
+      ].join('\r\n'),
+      'utf8',
+    )
+
+    const winEnv = {
+      PATH: dir,
+      PATHEXT: '.COM;.EXE;.BAT;.CMD',
+      ComSpec: 'C:\\Windows\\System32\\cmd.exe',
+    }
+
+    const npmPlan = resolvePackageManagerSpawnPlan(['npm', 'install', '-g', 'sprawl@0.34.0'], {
+      env: winEnv,
+      platform: 'win32',
+      pathDelimiter: ';',
+    })
+    expect(npmPlan.unwrappedFromBatch).toBe(true)
+    expect(npmPlan.usedCmdExe).toBe(false)
+    expect(npmPlan.command).toBe(nodeExe)
+    expect(npmPlan.args).toEqual([npmCli, 'install', '-g', 'sprawl@0.34.0'])
+
+    // 2. Non-unwrappable custom pnpm.cmd shim -> safely routed through cmd.exe /d /s /c with verbatim args
+    const pnpmCmd = path.join(dir, 'pnpm.cmd')
+    writeFileSync(pnpmCmd, '@echo off\r\ncall "%~dp0custom-pnpm.exe" %*\r\n', 'utf8')
+    const pnpmPlan = resolvePackageManagerSpawnPlan(['pnpm', 'add', '-g', 'sprawl@0.34.0'], {
+      env: winEnv,
+      platform: 'win32',
+      pathDelimiter: ';',
+    })
+    expect(pnpmPlan.usedCmdExe).toBe(true)
+    expect(pnpmPlan.windowsVerbatimArguments).toBe(true)
+    expect(pnpmPlan.command).toBe('C:\\Windows\\System32\\cmd.exe')
+    expect(pnpmPlan.args.slice(0, 3)).toEqual(['/d', '/s', '/c'])
+    expect(pnpmPlan.args[3]).toContain('pnpm.cmd')
+    expect(pnpmPlan.args[3]).toContain('sprawl@0.34.0')
+
+    // 3. pnpm/fallback relaunch of `sprawl` resolves sprawl.cmd on Windows PATH
+    const sprawlCli = path.join(dir, 'node_modules', 'sprawl', 'dist', 'cli.js')
+    mkdirSync(path.dirname(sprawlCli), { recursive: true })
+    writeFileSync(sprawlCli, 'console.log("sprawl")\n', 'utf8')
+    const sprawlCmd = path.join(dir, 'sprawl.cmd')
+    writeFileSync(
+      sprawlCmd,
+      [
+        '@ECHO off',
+        'SETLOCAL',
+        'SET "dp0=%~dp0"',
+        'SET "_prog=%dp0%\\node.exe"',
+        'endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%" "%dp0%\\node_modules\\sprawl\\dist\\cli.js" %*',
+      ].join('\r\n'),
+      'utf8',
+    )
+
+    const relaunchPlan = resolveRelaunchSpawnPlan(['resume', 'run-win-1'], {
+      channelInfo: { channel: 'pnpm' },
+      execPath: nodeExe,
+      argv1:
+        'C:\\Users\\dev\\AppData\\Local\\pnpm\\global\\5\\.pnpm\\sprawl@0.33.0\\node_modules\\sprawl\\dist\\cli.js',
+      env: winEnv,
+      platform: 'win32',
+      pathDelimiter: ';',
+    })
+    expect(relaunchPlan.unwrappedFromBatch).toBe(true)
+    expect(relaunchPlan.usedCmdExe).toBe(false)
+    expect(relaunchPlan.command).toBe(nodeExe)
+    expect(relaunchPlan.args).toEqual([sprawlCli, 'resume', 'run-win-1'])
   })
 })

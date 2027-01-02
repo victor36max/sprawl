@@ -1,4 +1,7 @@
-import { buildLiveCompletionSummary } from '@/cli/tui-projection'
+import {
+  buildLiveCompletionSummary,
+  hydratePersistedDeliverableSummary,
+} from '@/cli/tui-projection'
 import {
   formatDurationMs,
   saveGlobalTheme,
@@ -11,6 +14,7 @@ import type { OrchestratorRunResult } from '@/orchestrator/index'
 import {
   collectComposedSourceBranches,
   resolveProposalPromotionAgentId,
+  type RunDirectory,
   type RunRecord,
   type SprawlStore,
 } from '@/store/index'
@@ -68,6 +72,7 @@ export function reconcileEchoByBody(echoes: ChannelMessageView[], body: string):
 export function buildBridgeCompletionSummary(
   store: SprawlStore,
   result: OrchestratorRunResult,
+  runDir?: RunDirectory,
 ): CompletionSummaryView {
   const outcome: CompletionSummaryView['outcome'] =
     result.outcome === 'solved' || result.outcome === 'accepted'
@@ -85,7 +90,7 @@ export function buildBridgeCompletionSummary(
     store.isOpen && promotionSourceId !== null
       ? collectComposedSourceBranches(store, result.run.id, promotionSourceId)
       : []
-  return buildLiveCompletionSummary({
+  const liveSummary = buildLiveCompletionSummary({
     runId: result.run.id,
     outcome,
     winnerAgent: result.winnerAgent,
@@ -95,6 +100,38 @@ export function buildBridgeCompletionSummary(
     ...(composedFrom.length > 0 ? { composedFrom } : {}),
     message: result.stopReason,
   })
+  if (result.promotion !== null || !store.isOpen) {
+    return liveSummary
+  }
+  const hydrated = hydratePersistedDeliverableSummary({
+    store,
+    run: result.run,
+    winnerProposal: result.winnerProposal,
+    ...(runDir !== undefined ? { runDir } : {}),
+    includeTerminalWithoutDeliverable: true,
+  })
+  if (hydrated === null) {
+    return liveSummary
+  }
+  return {
+    ...hydrated,
+    ...liveSummary,
+    ...(liveSummary.promotionTarget === undefined && hydrated.promotionTarget !== undefined
+      ? { promotionTarget: hydrated.promotionTarget }
+      : {}),
+    ...(liveSummary.diffStats === undefined && hydrated.diffStats !== undefined
+      ? { diffStats: hydrated.diffStats }
+      : {}),
+    ...(liveSummary.reportPath === undefined && hydrated.reportPath !== undefined
+      ? { reportPath: hydrated.reportPath }
+      : {}),
+    ...(liveSummary.composedFrom === undefined && hydrated.composedFrom !== undefined
+      ? { composedFrom: hydrated.composedFrom }
+      : {}),
+    ...(liveSummary.promotedFrom === undefined && hydrated.promotedFrom !== undefined
+      ? { promotedFrom: hydrated.promotedFrom }
+      : {}),
+  }
 }
 
 export function buildBootingExposureState(params: {

@@ -198,7 +198,11 @@ export class ExposureRecordTui {
     const selectedAgent = this.getSelectedAgent()
     const unread = this.getUnreadCounts()
 
-    this.topStrip = new TopZoneStripComponent(this.state, this.theme)
+    this.topStrip = new TopZoneStripComponent(
+      this.state,
+      this.theme,
+      this.focusMode === 'nav' && this.state.readOnly !== true,
+    )
     this.urgencyBand = new UrgencyBandComponent(this.state, this.theme, (action, agentId) =>
       this.handleUrgencyAction(action, agentId),
     )
@@ -392,6 +396,7 @@ export class ExposureRecordTui {
           this.syncBottomRail()
         }
       },
+      onOverlayVisibilityChange: () => this.syncTopStrip(),
     })
 
     const reducedMotion =
@@ -610,11 +615,7 @@ export class ExposureRecordTui {
     this.removeInputListener = this.tui.addInputListener((data) =>
       routeExposureGlobalKey(data, {
         state: this.state,
-        isModalBlocking:
-          this.isSettingsOverlayOpen() ||
-          this.isDiffOverlayOpen() ||
-          this.pruneConfirmBar.isOpen() ||
-          this.returnConfirmBar.isOpen(),
+        isModalBlocking: this.hasBlockingModal(),
         onSigint: () => this.shutdown('sigint'),
         onSelectPane: (pane) => this.selectPane(pane),
       }),
@@ -663,13 +664,7 @@ export class ExposureRecordTui {
   }
 
   private requestReloadUpdate(): void {
-    if (
-      this.state.updateNotice?.kind !== 'staged' ||
-      this.isSettingsOverlayOpen() ||
-      this.isDiffOverlayOpen() ||
-      this.pruneConfirmBar.isOpen() ||
-      this.returnConfirmBar.isOpen()
-    ) {
+    if (!this.isReloadHotkeyEnabled() || this.state.updateNotice?.kind !== 'staged') {
       return
     }
     this.stop(false)
@@ -795,18 +790,10 @@ export class ExposureRecordTui {
   }
 
   private closeTransientPrompts(keep?: 'prune' | 'return' | 'settings' | 'diff'): void {
-    if (keep !== 'settings') {
-      this.closeSettingsOverlay()
-    }
-    if (keep !== 'diff') {
-      this.closeDiffPeek()
-    }
-    if (keep !== 'prune') {
-      this.pruneConfirmBar.close()
-    }
-    if (keep !== 'return') {
-      this.returnConfirmBar.close()
-    }
+    if (keep !== 'settings') this.closeSettingsOverlay()
+    if (keep !== 'diff') this.closeDiffPeek()
+    if (keep !== 'prune') this.pruneConfirmBar.close()
+    if (keep !== 'return') this.returnConfirmBar.close()
   }
 
   openSteer(scope: 'global' | 'agent' = 'global'): void {
@@ -839,6 +826,7 @@ export class ExposureRecordTui {
     this.closeTransientPrompts('prune')
     this.pruneConfirmBar.openFor(selected.id, descendants)
     this.tui.setFocus(this.pruneConfirmBar)
+    this.syncTopStrip()
     this.requestRenderIfStarted()
   }
 
@@ -849,6 +837,7 @@ export class ExposureRecordTui {
     this.closeTransientPrompts('return')
     this.returnConfirmBar.openConfirm()
     this.tui.setFocus(this.returnConfirmBar)
+    this.syncTopStrip()
     this.requestRenderIfStarted()
   }
 
@@ -1023,6 +1012,7 @@ export class ExposureRecordTui {
       this.focusMode = 'nav'
       this.tui.setFocus(this.navTarget)
     }
+    this.syncTopStrip()
   }
 
   private handleStoryBeatClick(target: StoryBeatTarget): void {
@@ -1098,7 +1088,25 @@ export class ExposureRecordTui {
     return cols < MEDIUM_BREAKPOINT ? this.narrowPane === 'stream' : this.activeTab === 'stream'
   }
 
+  private hasBlockingModal(): boolean {
+    return (
+      this.isSettingsOverlayOpen() ||
+      this.isDiffOverlayOpen() ||
+      this.pruneConfirmBar.isOpen() ||
+      this.returnConfirmBar.isOpen()
+    )
+  }
+
+  private isReloadHotkeyEnabled(): boolean {
+    return this.focusMode === 'nav' && this.state.readOnly !== true && !this.hasBlockingModal()
+  }
+
+  private syncTopStrip(): void {
+    this.topStrip.setState(this.state, this.isReloadHotkeyEnabled())
+  }
+
   private syncBottomRail(): void {
+    this.syncTopStrip()
     this.bottomRail.setState(
       this.state,
       this.getSelectedAgent(),
@@ -1117,6 +1125,7 @@ export class ExposureRecordTui {
       activeTab: this.activeTab,
       narrowPane: this.narrowPane,
       focusMode: this.focusMode,
+      reloadEnabled: this.isReloadHotkeyEnabled(),
       railStatusNotice: this.railStatusNotice,
       isStreamVisible: this.isStreamPaneVisible(),
       streamVerbose: this.streamVerbose,

@@ -1848,5 +1848,154 @@ console.log(JSON.stringify({ type: 'text', text: 'Done.' }))
     expect(postRelaunchCalls).toEqual([['resume', postRunId]])
     expect(postRes.exitCode).toBe(0)
     expect(hasLiveActiveRuns({ homeDir })).toBe(false)
+
+    // End-to-end U reload on a completed run: relaunchExecutable invokes real runCli(['resume', id])
+    // and hydrates post-completion cleanly without INVALID_STATE (exit 0 on quit).
+    const completedRunId = 'run-reload-completed-e2e'
+    const completedDir = resolveRunDirectory(completedRunId, { cwd: workDir, homeDir })
+    const completedStore = SprawlStore.openForRunDir(completedDir)
+    const createdCompleted = completedStore.createRun({
+      id: completedRunId,
+      prompt: 'Completed run for U reload E2E',
+      mode: 'non-repo',
+      workspaceMode: 'sandbox',
+      rootPath: workDir,
+      baseCommit: null,
+      status: 'running',
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 6,
+      maxConcurrent: 2,
+      verifyCmd: null,
+      verifyMode: null,
+      verifyDirection: null,
+      targetScore: null,
+      config: { workspaceMode: 'sandbox' },
+    })
+    const completedLead = completedStore.createAgent({
+      id: 'a0',
+      runId: createdCompleted.run.id,
+      parentId: null,
+      depth: 0,
+      role: 'worker',
+      hypothesis: 'Root lead',
+      angle: 'Coordinate',
+      profileName: 'agy-default',
+      harness: 'agy',
+      model: null,
+      status: 'completed',
+      workspacePath: completedDir.runDir,
+      scopedChannelId: createdCompleted.channels.rootScoped.id,
+    })
+    const completedProposal = completedStore.createProposal({
+      id: 'prop-completed-e2e',
+      runId: createdCompleted.run.id,
+      agentId: completedLead.id,
+      summary: 'Implemented fix cleanly',
+      artifacts: [],
+    })
+    completedStore.setRunWinnerProposal(createdCompleted.run.id, completedProposal.id)
+    completedStore.updateRunStatus(createdCompleted.run.id, 'completed')
+    completedStore.appendEvent({
+      runId: createdCompleted.run.id,
+      agentId: completedLead.id,
+      kind: 'run_finished',
+      payload: {
+        outcome: 'solved',
+        stopReason: 'Solution accepted',
+        winnerProposalId: completedProposal.id,
+        reportPath: completedDir.resultFilePath('SPRAWL_REPORT.md'),
+        durationMs: 12_345,
+        promotionTarget: 'exported /tmp/out',
+      },
+    })
+    completedStore.close()
+
+    const reloadTerm1 = new VirtualTerminal({ columns: 120, rows: 30 })
+    const reloadTerm2 = new VirtualTerminal({ columns: 120, rows: 30 })
+    let reloadedPostCompletionActive = false
+    let reloadedStderr = ''
+    const completedReloadRes = await runCli(['resume', completedRunId], {
+      cwd: workDir,
+      homeDir,
+      terminal: reloadTerm1,
+      isInteractiveTty: true,
+      env: { SPRAWL_NO_AUTO_UPDATE: '1' },
+      updateChannelInfo: { channel: 'npm' },
+      detectAvailable: () => ['agy'],
+      drivers: fakeDrivers,
+      relaunchExecutable: async (args) => {
+        expect(args).toEqual(['resume', completedRunId])
+        expect(hasLiveActiveRuns({ homeDir })).toBe(false)
+        const childRes = await runCli(args, {
+          cwd: workDir,
+          homeDir,
+          terminal: reloadTerm2,
+          isInteractiveTty: true,
+          env: { SPRAWL_NO_AUTO_UPDATE: '1' },
+          updateChannelInfo: { channel: 'npm' },
+          detectAvailable: () => ['agy'],
+          drivers: fakeDrivers,
+          onTuiCreated: (bridge) => {
+            setTimeout(() => {
+              reloadedPostCompletionActive = bridge.isPostCompletionActive()
+              reloadTerm2.sendInput('\t')
+              reloadTerm2.sendInput('q')
+            }, 40)
+          },
+        })
+        reloadedStderr = childRes.stderr
+        return childRes.exitCode
+      },
+      onTuiCreated: (bridge) => {
+        setTimeout(() => {
+          expect(bridge.isPostCompletionActive()).toBe(true)
+          expect(hasLiveActiveRuns({ homeDir })).toBe(false)
+          reloadTerm1.sendInput('\t')
+          reloadTerm1.sendInput('U')
+        }, 40)
+      },
+    })
+
+    expect(completedReloadRes.exitCode).toBe(0)
+    expect(completedReloadRes.stderr).toBe('')
+    expect(reloadedPostCompletionActive).toBe(true)
+    expect(reloadedStderr).toBe('')
+    expect(hasLiveActiveRuns({ homeDir })).toBe(false)
+
+    // Failed terminal run also reopens cleanly in interactive post-completion without INVALID_STATE
+    const failedReloadTerm = new VirtualTerminal({ columns: 120, rows: 30 })
+    let failedPostCompletionActive = false
+    const failedReloadRes = await runCli(['resume', postRunId], {
+      cwd: workDir,
+      homeDir,
+      terminal: failedReloadTerm,
+      isInteractiveTty: true,
+      env: { SPRAWL_NO_AUTO_UPDATE: '1' },
+      updateChannelInfo: { channel: 'npm' },
+      detectAvailable: () => ['agy'],
+      drivers: new Map<HarnessKind, CliDriver>([['agy', failingDriver]]),
+      onTuiCreated: (bridge) => {
+        setTimeout(() => {
+          failedPostCompletionActive = bridge.isPostCompletionActive()
+          failedReloadTerm.sendInput('\t')
+          failedReloadTerm.sendInput('q')
+        }, 40)
+      },
+    })
+    expect(failedPostCompletionActive).toBe(true)
+    expect(failedReloadRes.stderr).not.toContain('INVALID_STATE')
+    expect(failedReloadRes.stderr).toBe('')
+
+    // Headless `sprawl resume <terminal-run-id>` still rejects with INVALID_STATE
+    const headlessTerminalRes = await runCli(['resume', completedRunId, '--headless'], {
+      cwd: workDir,
+      homeDir,
+      env: { SPRAWL_NO_AUTO_UPDATE: '1' },
+      detectAvailable: () => ['agy'],
+      drivers: fakeDrivers,
+    })
+    expect(headlessTerminalRes.exitCode).not.toBe(0)
+    expect(headlessTerminalRes.stderr).toContain('already in terminal status')
   }, 15_000)
 })

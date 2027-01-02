@@ -660,16 +660,45 @@ describe('TopZoneStripComponent & UrgencyBandComponent', () => {
       updateNotice: { kind: 'staged', version: '0.34.0' },
     })
     for (const theme of [truecolorTheme, noColorTheme]) {
-      const strip = new TopZoneStripComponent(stagedState, theme)
+      const strip = new TopZoneStripComponent(stagedState, theme, true)
       for (const width of [60, 90, 140]) {
         const line = strip.render(width)[0] ?? ''
         expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+        if (!theme.isNoColor) {
+          expect(line).toContain(filtrationRgb)
+        }
         const plain = stripTerminalSequences(line)
         expect(plain).toContain('0.34.0')
         expect(plain).toContain(theme.isNoColor ? '[U]' : 'U')
         if (width === 140) {
           expect(plain).toContain('↑ v0.34.0 ready')
           expect(plain).toContain('reload')
+        }
+      }
+
+      // Filtration-Only Accent Rule: when U reload is disabled (composer/modal/readOnly),
+      // strip FILTRATION completely and render dim Z7 (or (U) in NO_COLOR).
+      strip.setState(stagedState, false)
+      for (const width of [60, 90, 140]) {
+        const line = strip.render(width)[0] ?? ''
+        expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+        if (!theme.isNoColor) {
+          expect(line).not.toContain(filtrationRgb)
+        } else {
+          expect(line).toContain('(U)')
+          expect(line).not.toContain('[U]')
+        }
+      }
+
+      // readOnly inspect mode also suppresses FILTRATION even if reloadEnabled defaults/is true
+      const roStrip = new TopZoneStripComponent({ ...stagedState, readOnly: true }, theme, true)
+      for (const width of [60, 90, 140]) {
+        const line = roStrip.render(width)[0] ?? ''
+        expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+        if (!theme.isNoColor) {
+          expect(line).not.toContain(filtrationRgb)
+        } else {
+          expect(line).toContain('(U)')
         }
       }
     }

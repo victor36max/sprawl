@@ -54,6 +54,7 @@ import {
   resolveProposalPromotionAgentId,
   TERMINAL_AGENT_STATUSES,
   type AgentRecord,
+  type RunDirectory,
   type SprawlStore,
 } from '@/store/index'
 import {
@@ -113,6 +114,7 @@ export interface TuiBridgeOptions {
       >
     >
   readonly initialRunId: string
+  readonly runDir?: RunDirectory
   readonly workspaceManager?: DiffPeekWorkspaceManager
   readonly config?: ResolvedRunConfig
   readonly cwd?: string
@@ -139,6 +141,7 @@ export class TuiOrchestratorBridge {
   private readonly store: SprawlStore
   private readonly orchestrator: TuiBridgeOptions['orchestrator']
   private readonly config: ResolvedRunConfig | undefined
+  private readonly runDir: RunDirectory | undefined
   private readonly cwd: string | undefined
   private readonly homeDir: string | undefined
   private readonly nowMs: () => number
@@ -175,6 +178,7 @@ export class TuiOrchestratorBridge {
     this.store = options.store
     this.orchestrator = options.orchestrator
     this.config = options.config
+    this.runDir = options.runDir
     this.cwd = options.cwd
     this.homeDir = options.homeDir
     this.runId = options.initialRunId
@@ -214,6 +218,7 @@ export class TuiOrchestratorBridge {
         onInspectDiff: createRunDiffPeekHandler({
           store: options.store,
           getRunId: () => this.runId,
+          ...(options.runDir !== undefined ? { runDir: options.runDir } : {}),
           ...(options.workspaceManager !== undefined
             ? { workspaceManager: options.workspaceManager }
             : {}),
@@ -428,7 +433,7 @@ export class TuiOrchestratorBridge {
   }
 
   private buildCompletionSummary(result: OrchestratorRunResult): CompletionSummaryView {
-    return buildBridgeCompletionSummary(this.store, result)
+    return buildBridgeCompletionSummary(this.store, result, this.runDir)
   }
 
   enterPostCompletion(result: OrchestratorRunResult): void {
@@ -892,7 +897,9 @@ export class TuiOrchestratorBridge {
 
     let activeSlots = 0
     let liveSteerByAgent: Readonly<Record<string, boolean>> | undefined
-    let elapsedMs = now - Date.parse(run.createdAt)
+    let elapsedMs = isTerminalRunStatus(run.status)
+      ? Math.max(0, Date.parse(run.updatedAt) - Date.parse(run.createdAt))
+      : now - Date.parse(run.createdAt)
     if (Number.isNaN(elapsedMs) || elapsedMs < 0) {
       elapsedMs = now - this.startedAtMs
     }
@@ -1051,7 +1058,11 @@ export class TuiOrchestratorBridge {
     if (run === null) {
       return
     }
-    const hydrated = hydratePersistedDeliverableSummary({ store: this.store, run })
+    const hydrated = hydratePersistedDeliverableSummary({
+      store: this.store,
+      run,
+      ...(this.runDir !== undefined ? { runDir: this.runDir } : {}),
+    })
     if (hydrated !== null) {
       this.latestDeliverable = hydrated
       this.completion = hydrated

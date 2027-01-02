@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto'
+import { existsSync } from 'node:fs'
 import { resolve } from 'node:path'
 import type { Terminal } from '@earendil-works/pi-tui'
 import packageJson from '../../package.json' with { type: 'json' }
@@ -21,6 +22,7 @@ import { ConfigError, type CliConfigOverrides, type ResolvedRunConfig } from '@/
 import {
   createSwarmOrchestrator,
   OrchestratorError,
+  type OrchestratorOutcome,
   type OrchestratorRunResult,
   type SwarmOrchestrator,
   type SwarmOrchestratorOptions,
@@ -31,13 +33,15 @@ import {
   resolveRunDirectory,
   SprawlStore,
   StoreValidationError,
+  type RunDirectory,
   type RunRecord,
 } from '@/store/index'
-import type {
-  ExposureAppearance,
-  ExposureThemeMode,
-  ExposureThemeOptions,
-  SignalTarget,
+import {
+  isTerminalRunStatus,
+  type ExposureAppearance,
+  type ExposureThemeMode,
+  type ExposureThemeOptions,
+  type SignalTarget,
 } from '@/tui/index'
 import {
   createTuiUpdatePoller,
@@ -49,6 +53,7 @@ import {
 import {
   createWorkspaceManager,
   detectWorkspace,
+  REPORT_FILENAME,
   WorkspaceError,
   type RepoPromotionStrategy,
   type WorkspaceDetection,
@@ -298,6 +303,91 @@ async function maybeRelaunchForReload(
   }
 }
 
+function parsePersistedOutcome(raw: unknown, status: RunRecord['status']): OrchestratorOutcome {
+  switch (raw) {
+    case 'solved':
+    case 'accepted':
+    case 'caps_exhausted':
+    case 'unsolved':
+    case 'paused':
+    case 'cancelled':
+    case 'failed':
+      return raw
+    default:
+      break
+  }
+  if (status === 'completed') {
+    return 'solved'
+  }
+  if (status === 'cancelled') {
+    return 'cancelled'
+  }
+  return 'failed'
+}
+
+function hydratePersistedTerminalRunResult(params: {
+  readonly store: SprawlStore
+  readonly run: RunRecord
+  readonly runDir: RunDirectory
+}): OrchestratorRunResult {
+  const { store, run, runDir } = params
+  const finishedEvents = store.listEvents(run.id, { kind: 'run_finished' })
+  const lastFinished = finishedEvents[finishedEvents.length - 1]
+  const deliverableEvents = store.listEvents(run.id, { kind: 'deliverable_ready' })
+  const lastDeliverable = deliverableEvents[deliverableEvents.length - 1]
+  const proposalId =
+    run.winnerProposalId ??
+    (typeof lastFinished?.payload['winnerProposalId'] === 'string'
+      ? lastFinished.payload['winnerProposalId']
+      : typeof lastDeliverable?.payload['proposalId'] === 'string'
+        ? lastDeliverable.payload['proposalId']
+        : null)
+  const winnerProposal = proposalId !== null ? store.getProposal(proposalId) : null
+  const winnerAgentId =
+    winnerProposal?.agentId ??
+    (typeof lastFinished?.agentId === 'string'
+      ? lastFinished.agentId
+      : typeof lastDeliverable?.payload['agentId'] === 'string'
+        ? lastDeliverable.payload['agentId']
+        : null)
+  const winnerAgent = winnerAgentId !== null ? store.getAgent(winnerAgentId) : null
+
+  const persistedReportPath =
+    typeof lastFinished?.payload['reportPath'] === 'string'
+      ? lastFinished.payload['reportPath']
+      : typeof lastDeliverable?.payload['reportPath'] === 'string'
+        ? lastDeliverable.payload['reportPath']
+        : null
+  const fallbackReportPath = runDir.resultFilePath(REPORT_FILENAME)
+  const reportPath =
+    persistedReportPath ?? (existsSync(fallbackReportPath) ? fallbackReportPath : null)
+
+  const stopReason =
+    typeof lastFinished?.payload['stopReason'] === 'string'
+      ? lastFinished.payload['stopReason']
+      : `Run ${run.status}`
+
+  const rawDuration = lastFinished?.payload['durationMs']
+  const fallbackDuration = Math.max(0, Date.parse(run.updatedAt) - Date.parse(run.createdAt))
+  const durationMs =
+    typeof rawDuration === 'number' && Number.isFinite(rawDuration)
+      ? rawDuration
+      : Number.isNaN(fallbackDuration)
+        ? 0
+        : fallbackDuration
+
+  return {
+    run,
+    outcome: parsePersistedOutcome(lastFinished?.payload['outcome'], run.status),
+    winnerProposal,
+    winnerAgent,
+    promotion: null,
+    reportPath,
+    stopReason,
+    durationMs,
+  }
+}
+
 async function runOrchestratorWithUi(params: {
   readonly runId: string
   readonly prompt?: string
@@ -305,26 +395,25 @@ async function runOrchestratorWithUi(params: {
   readonly followUp?: { readonly message: string; readonly addAgents?: number }
   readonly store: SprawlStore
   readonly detection: WorkspaceDetection
-  readonly runDirPath: string
+  readonly runDir: RunDirectory
   readonly config: ResolvedRunConfig
   readonly command: ParsedRunCommand | ParsedResumeCommand | ParsedFollowUpCommand
   readonly options: ExecuteCliRunOptions
 }): Promise<ExecuteCliRunResult> {
-  const {
-    runId,
-    prompt,
-    resume,
-    followUp,
-    store,
-    detection,
-    runDirPath,
-    config,
-    command,
-    options,
-  } = params
+  const { runId, prompt, resume, followUp, store, detection, runDir, config, command, options } =
+    params
   const useHeadless = shouldUseHeadless(command, config, options)
+  const persistedRun = resume ? store.getRun(runId) : null
+  const reopenTerminalInPostCompletion =
+    resume &&
+    followUp === undefined &&
+    !useHeadless &&
+    persistedRun !== null &&
+    isTerminalRunStatus(persistedRun.status)
   const activeRunOptions = options.homeDir !== undefined ? { homeDir: options.homeDir } : {}
-  let unregisterActiveRun: (() => void) | null = registerActiveRun(runId, activeRunOptions)
+  let unregisterActiveRun: (() => void) | null = reopenTerminalInPostCompletion
+    ? null
+    : registerActiveRun(runId, activeRunOptions)
   const activeRunTracker = {
     pause(): void {
       unregisterActiveRun?.()
@@ -345,11 +434,14 @@ async function runOrchestratorWithUi(params: {
       ...(followUp !== undefined ? { followUp } : {}),
       store,
       detection,
-      runDirPath,
+      runDir,
       config,
       command,
       options,
       useHeadless,
+      ...(reopenTerminalInPostCompletion && persistedRun !== null
+        ? { terminalRunToHydrate: persistedRun }
+        : {}),
       activeRunTracker,
     })
   } finally {
@@ -364,11 +456,12 @@ async function executeOrchestratorWithUiBody(params: {
   readonly followUp?: { readonly message: string; readonly addAgents?: number }
   readonly store: SprawlStore
   readonly detection: WorkspaceDetection
-  readonly runDirPath: string
+  readonly runDir: RunDirectory
   readonly config: ResolvedRunConfig
   readonly command: ParsedRunCommand | ParsedResumeCommand | ParsedFollowUpCommand
   readonly options: ExecuteCliRunOptions
   readonly useHeadless: boolean
+  readonly terminalRunToHydrate?: RunRecord
   readonly activeRunTracker: { pause(): void; resume(): void }
 }): Promise<ExecuteCliRunResult> {
   const {
@@ -378,13 +471,15 @@ async function executeOrchestratorWithUiBody(params: {
     followUp,
     store,
     detection,
-    runDirPath,
+    runDir,
     config,
     command,
     options,
     useHeadless,
+    terminalRunToHydrate,
     activeRunTracker,
   } = params
+  const runDirPath = runDir.runDir
 
   let bufferedStdout = ''
   let bufferedStderr = ''
@@ -553,6 +648,7 @@ async function executeOrchestratorWithUiBody(params: {
       store,
       orchestrator,
       initialRunId: runId,
+      runDir,
       workspaceManager,
       config,
       ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
@@ -573,12 +669,14 @@ async function executeOrchestratorWithUiBody(params: {
     tuiBridge.start()
 
     let result =
-      followUp !== undefined
-        ? await orchestrator.followUp(
-            followUp.message,
-            followUp.addAgents !== undefined ? { addAgents: followUp.addAgents } : {},
-          )
-        : await orchestrator.start()
+      terminalRunToHydrate !== undefined
+        ? hydratePersistedTerminalRunResult({ store, run: terminalRunToHydrate, runDir })
+        : followUp !== undefined
+          ? await orchestrator.followUp(
+              followUp.message,
+              followUp.addAgents !== undefined ? { addAgents: followUp.addAgents } : {},
+            )
+          : await orchestrator.start()
 
     for (;;) {
       if (tuiBridge.getNavigationAction() === 'reload') {
@@ -716,7 +814,7 @@ export async function executeRunCommand(
       resume: false,
       store,
       detection,
-      runDirPath: runDir.runDir,
+      runDir,
       config,
       command,
       options,
@@ -800,7 +898,7 @@ async function executePersistedRunCommand(params: {
       ...(followUp !== undefined ? { followUp } : {}),
       store,
       detection,
-      runDirPath: runDir.runDir,
+      runDir,
       config: mergedConfig,
       command,
       options,

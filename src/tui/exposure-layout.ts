@@ -335,6 +335,7 @@ export function routeExposureNavKey(data: string, handlers: NavKeyRouteHandlers)
 
   if (
     !isKeyRelease(data) &&
+    handlers.state.readOnly !== true &&
     handlers.state.updateNotice?.kind === 'staged' &&
     (matchesKey(data, Key.shift('u')) || decodePrintableKey(data) === 'U')
   ) {
@@ -808,6 +809,7 @@ export function syncExposureViewComponents(params: {
   readonly activeTab: InspectorTab
   readonly narrowPane: NarrowPane
   readonly focusMode: FocusMode
+  readonly reloadEnabled?: boolean
   readonly railStatusNotice?: string | undefined
   readonly isStreamVisible?: boolean
   readonly streamVerbose: boolean
@@ -824,7 +826,7 @@ export function syncExposureViewComponents(params: {
 }): void {
   const { state, selectedAgent, unread } = params
   const showResultTab = hasResultTab(state)
-  params.topStrip.setState(state)
+  params.topStrip.setState(state, params.reloadEnabled)
   params.urgencyBand.setState(state)
   params.divider.invalidate()
   params.treePane.setState(state, params.selectedAgentId)

@@ -1371,14 +1371,30 @@ describe('ExposureLauncherTui', () => {
           updateNotice: { kind: 'staged', version: '0.34.0' },
           onSaveDefaults: () => {},
         })
-        const topLine = app.renderFrame(width, 30)[0] ?? ''
-        expect(visibleWidth(topLine)).toBeLessThanOrEqual(width)
-        const plain = stripTerminalSequences(topLine)
-        expect(plain).toContain('0.34.0')
-        expect(plain).toContain(color === 'none' ? '[U]' : 'U')
+        // Initial focus is prompt text input -> U reload disabled (no FILTRATION accent, (U) in NO_COLOR)
+        const topLineInPrompt = app.renderFrame(width, 30)[0] ?? ''
+        expect(visibleWidth(topLineInPrompt)).toBeLessThanOrEqual(width)
+        const plainInPrompt = stripTerminalSequences(topLineInPrompt)
+        expect(plainInPrompt).toContain('0.34.0')
+        expect(plainInPrompt).toContain(color === 'none' ? '(U)' : 'U')
+        if (color === 'truecolor') {
+          const { r, g, b } = colorToRgb(app.theme.colors.FILTRATION)
+          expect(topLineInPrompt).not.toContain(`${String(r)};${String(g)};${String(b)}`)
+        }
         if (width === 140) {
-          expect(plain).toContain('↑ v0.34.0 ready')
-          expect(plain).toContain('reload')
+          expect(plainInPrompt).toContain('↑ v0.34.0 ready')
+          expect(plainInPrompt).toContain('reload')
+        }
+
+        // Switching to recent-runs (outside text entry) enables U reload -> FILTRATION accent / [U]
+        app.selectTab('recent-runs')
+        const topLineNav = app.renderFrame(width, 30)[0] ?? ''
+        expect(visibleWidth(topLineNav)).toBeLessThanOrEqual(width)
+        const plainNav = stripTerminalSequences(topLineNav)
+        expect(plainNav).toContain(color === 'none' ? '[U]' : 'U')
+        if (color === 'truecolor') {
+          const { r, g, b } = colorToRgb(app.theme.colors.FILTRATION)
+          expect(topLineNav).toContain(`${String(r)};${String(g)};${String(b)}`)
         }
         app.stop()
       }
@@ -1393,17 +1409,22 @@ describe('ExposureLauncherTui', () => {
       workspaceLabel: 'sprawl',
       workspaceMode: 'repo',
       terminal: term1,
+      themeOptions: { color: 'truecolor' },
       updateNotice: { kind: 'staged', version: '0.34.0' },
       onSaveDefaults: () => {},
       onAction: (action) => actions.push(action),
     })
+    const { r, g, b } = colorToRgb(app1.theme.colors.FILTRATION)
+    const filtrationRgb = `${String(r)};${String(g)};${String(b)}`
     app1.start()
+    expect(app1.renderFrame(120, 30)[0] ?? '').not.toContain(filtrationRgb)
     term1.sendInput('U')
     expect(actions).toEqual([])
     expect(app1.configurator.getDraft().prompt).toContain('U')
 
-    // 2. Tab to settings (not in text input) -> pressing 'U' reloads!
+    // 2. Tab to settings (not in text input) -> FILTRATION lights up and pressing 'U' reloads!
     term1.sendInput('\t')
+    expect(app1.renderFrame(120, 30)[0] ?? '').toContain(filtrationRgb)
     term1.sendInput('U')
     expect(actions).toEqual([{ kind: 'reload' }])
     app1.stop()
@@ -1427,7 +1448,7 @@ describe('ExposureLauncherTui', () => {
     expect(actions2).toEqual([])
     app2.stop()
 
-    // 4. Inside a configurator submenu -> 'U' is ignored
+    // 4. Inside a configurator submenu -> FILTRATION is stripped and 'U' is ignored
     const actions3: LauncherAction[] = []
     const term3 = new VirtualTerminal({ columns: 120, rows: 30 })
     const app3 = new ExposureLauncherTui({
@@ -1436,14 +1457,17 @@ describe('ExposureLauncherTui', () => {
       workspaceLabel: 'sprawl',
       workspaceMode: 'repo',
       terminal: term3,
+      themeOptions: { color: 'truecolor' },
       updateNotice: { kind: 'staged', version: '0.34.0' },
       onSaveDefaults: () => {},
       onAction: (action) => actions3.push(action),
     })
     app3.start()
     term3.sendInput('\t')
+    expect(app3.renderFrame(120, 30)[0] ?? '').toContain(filtrationRgb)
     term3.sendInput('\r') // open submenu
     expect(app3.configurator.hasActiveSubmenu()).toBe(true)
+    expect(app3.renderFrame(120, 30)[0] ?? '').not.toContain(filtrationRgb)
     term3.sendInput('U')
     expect(actions3).toEqual([])
     app3.stop()

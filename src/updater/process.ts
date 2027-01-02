@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process'
 import { signalProcessGroup } from '@/adapters/process'
+import { buildSpawnPlan, type ResolvedSpawnPlan } from '@/adapters/windows-spawn'
 import { detectInstallChannel, SPRAWL_OTA_PRODUCT, type InstallChannelDetection } from './channel'
 
 export const PROCESS_GROUP_KILL_GRACE_MS = 2_000
@@ -16,6 +17,42 @@ export interface RunPackageManagerOptions {
   readonly timeoutMs: number
   readonly signal?: AbortSignal
   readonly killGraceMs?: number
+  readonly platform?: NodeJS.Platform
+  readonly pathDelimiter?: string
+}
+
+function normalizeSpawnEnv(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): Record<string, string> {
+  const normalized: Record<string, string> = {}
+  for (const [key, value] of Object.entries(env)) {
+    if (value !== undefined) {
+      normalized[key] = value
+    }
+  }
+  return normalized
+}
+
+export function resolvePackageManagerSpawnPlan(
+  command: readonly string[],
+  options: {
+    readonly env?: Readonly<Record<string, string | undefined>>
+    readonly platform?: NodeJS.Platform
+    readonly pathDelimiter?: string
+  } = {},
+): ResolvedSpawnPlan {
+  const executable = command[0] ?? ''
+  return buildSpawnPlan(
+    {
+      command: executable,
+      args: command.slice(1),
+      env: normalizeSpawnEnv(options.env ?? process.env),
+    },
+    {
+      ...(options.platform !== undefined ? { platform: options.platform } : {}),
+      ...(options.pathDelimiter !== undefined ? { pathDelimiter: options.pathDelimiter } : {}),
+    },
+  )
 }
 
 export type RunPackageManagerFn = (
@@ -53,13 +90,20 @@ export function runPackageManagerCommand(
   }
 
   return new Promise<PackageManagerRunResult>((resolvePromise) => {
-    const platform = process.platform
+    const platform = options.platform ?? process.platform
     const killGraceMs = Math.max(0, options.killGraceMs ?? PROCESS_GROUP_KILL_GRACE_MS)
-    const child = spawn(executable, command.slice(1), {
-      env: options.env ?? process.env,
+    const spawnEnv = normalizeSpawnEnv(options.env ?? process.env)
+    const plan = resolvePackageManagerSpawnPlan(command, {
+      env: spawnEnv,
+      platform,
+      ...(options.pathDelimiter !== undefined ? { pathDelimiter: options.pathDelimiter } : {}),
+    })
+    const child = spawn(plan.command, [...plan.args], {
+      env: spawnEnv,
       stdio: ['ignore', 'pipe', 'pipe'],
-      detached: platform !== 'win32',
+      detached: plan.detached,
       windowsHide: true,
+      ...(plan.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
     })
 
     let stdout = ''
@@ -221,6 +265,35 @@ export function resolveRelaunchInvocation(
   }
 }
 
+export function resolveRelaunchSpawnPlan(
+  args: readonly string[],
+  options: {
+    readonly env?: Readonly<Record<string, string | undefined>>
+    readonly channelInfo?: InstallChannelDetection
+    readonly execPath?: string
+    readonly argv1?: string
+    readonly platform?: NodeJS.Platform
+    readonly pathDelimiter?: string
+  } = {},
+): ResolvedSpawnPlan {
+  const invocation = resolveRelaunchInvocation(args, {
+    ...(options.channelInfo !== undefined ? { channelInfo: options.channelInfo } : {}),
+    ...(options.execPath !== undefined ? { execPath: options.execPath } : {}),
+    ...(options.argv1 !== undefined ? { argv1: options.argv1 } : {}),
+  })
+  return buildSpawnPlan(
+    {
+      command: invocation.command,
+      args: invocation.args,
+      env: normalizeSpawnEnv(options.env ?? process.env),
+    },
+    {
+      ...(options.platform !== undefined ? { platform: options.platform } : {}),
+      ...(options.pathDelimiter !== undefined ? { pathDelimiter: options.pathDelimiter } : {}),
+    },
+  )
+}
+
 export function relaunchUpdatedExecutable(
   args: readonly string[],
   options: {
@@ -229,15 +302,17 @@ export function relaunchUpdatedExecutable(
     readonly channelInfo?: InstallChannelDetection
   } = {},
 ): Promise<number> {
-  const invocation = resolveRelaunchInvocation(
-    args,
-    options.channelInfo !== undefined ? { channelInfo: options.channelInfo } : {},
-  )
+  const spawnEnv = normalizeSpawnEnv(options.env ?? process.env)
+  const plan = resolveRelaunchSpawnPlan(args, {
+    env: spawnEnv,
+    ...(options.channelInfo !== undefined ? { channelInfo: options.channelInfo } : {}),
+  })
   return new Promise<number>((resolveExit) => {
-    const child = spawn(invocation.command, [...invocation.args], {
+    const child = spawn(plan.command, [...plan.args], {
       cwd: options.cwd ?? process.cwd(),
-      env: options.env ?? process.env,
+      env: spawnEnv,
       stdio: 'inherit',
+      ...(plan.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
     })
     child.once('error', () => {
       resolveExit(1)

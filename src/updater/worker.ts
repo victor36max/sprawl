@@ -389,6 +389,7 @@ export async function executeUpdateOperation(
       const checkedAt = new Date(nowMs()).toISOString()
       const existingState = readUpdateState(options.homeDir)
       const alreadyStagedVersion =
+        options.mode === 'background' &&
         existingState.channel === channel &&
         existingState.staged_version !== null &&
         isSemverNewer(existingState.staged_version, options.currentVersion)
@@ -500,6 +501,14 @@ export async function executeUpdateOperation(
                 channel,
                 currentVersion: options.currentVersion,
                 latestVersion: checkRes.latestVersion ?? options.currentVersion,
+              }
+            }
+            if (checkRes.status === 'skipped') {
+              return {
+                status: 'skipped',
+                channel,
+                currentVersion: options.currentVersion,
+                ...(checkRes.reason !== undefined ? { reason: checkRes.reason } : {}),
               }
             }
             const latestVersion = checkRes.latestVersion
@@ -630,6 +639,82 @@ export async function executeUpdateOperation(
             }))
         const canApply = () => (isSignalAborted(options.signal) ? false : baseCanApply())
 
+        // Pre-check idle status before invoking cli-ota.applyUpdate so active runs do not
+        // download and verify the full binary only to defer (canApply is still passed for TOCTOU).
+        if (options.applyUpdateFn === undefined && !(await canApply())) {
+          if (isSignalAborted(options.signal)) {
+            return buildAbortedResult(channel, options.currentVersion)
+          }
+          try {
+            const checkRes = await checkFn({
+              ...SPRAWL_OTA_PRODUCT,
+              currentVersion: options.currentVersion,
+              channel: 'standalone',
+              binaryPath,
+              platform,
+              arch,
+              ...(fetchImpl !== undefined ? { fetchImpl } : {}),
+              ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+            })
+            if (isSignalAborted(options.signal)) {
+              return buildAbortedResult(channel, options.currentVersion)
+            }
+            if (checkRes.status === 'current') {
+              persistStateSafely(options.homeDir, options.currentVersion, {
+                last_checked_at: checkedAt,
+                latest_version: checkRes.latestVersion ?? options.currentVersion,
+                channel,
+                last_error: null,
+              })
+              return {
+                status: 'current',
+                channel,
+                currentVersion: options.currentVersion,
+                latestVersion: checkRes.latestVersion ?? options.currentVersion,
+              }
+            }
+            if (checkRes.status === 'skipped') {
+              return {
+                status: 'skipped',
+                channel,
+                currentVersion: options.currentVersion,
+                ...(checkRes.reason !== undefined ? { reason: checkRes.reason } : {}),
+              }
+            }
+            const latestVersion = checkRes.latestVersion
+            // Leave last_checked_at unchanged on deferred so open-TUI polling stages once idle.
+            persistStateSafely(options.homeDir, options.currentVersion, {
+              ...(latestVersion !== undefined ? { latest_version: latestVersion } : {}),
+              channel,
+              last_error: null,
+            })
+            return {
+              status: 'deferred',
+              channel,
+              currentVersion: options.currentVersion,
+              ...(latestVersion !== undefined ? { latestVersion } : {}),
+              ...(checkRes.asset !== undefined ? { asset: checkRes.asset } : {}),
+              reason: 'Active sprawl runs are currently in progress',
+            }
+          } catch (error) {
+            if (isSignalAborted(options.signal)) {
+              return buildAbortedResult(channel, options.currentVersion)
+            }
+            const message = formatErrorMessage(error)
+            persistStateSafely(options.homeDir, options.currentVersion, {
+              last_checked_at: checkedAt,
+              channel,
+              last_error: message,
+            })
+            return {
+              status: 'error',
+              channel,
+              currentVersion: options.currentVersion,
+              reason: message,
+            }
+          }
+        }
+
         try {
           const applied = await applyFn({
             ...SPRAWL_OTA_PRODUCT,
@@ -683,8 +768,8 @@ export async function executeUpdateOperation(
 
           if (applied.status === 'deferred') {
             const latestVersion = applied.latestVersion
+            // Leave last_checked_at unchanged on deferred so open-TUI polling stages once idle.
             persistStateSafely(options.homeDir, options.currentVersion, {
-              last_checked_at: checkedAt,
               ...(latestVersion !== undefined ? { latest_version: latestVersion } : {}),
               channel,
               last_error: null,

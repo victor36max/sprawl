@@ -34,15 +34,16 @@ export function formatTopBarUpdateBadge(
   notice: UpdateNoticeView | null | undefined,
   theme: ExposureTheme,
   variant: 'full' | 'compact',
+  reloadEnabled = true,
 ): string {
   if (notice === null || notice === undefined) {
     return ''
   }
   if (notice.kind === 'staged') {
     if (variant === 'compact') {
-      return `${theme.style(`↑v${notice.version}`, 'Z9')} ${theme.hotkey('U', true)}`
+      return `${theme.style(`↑v${notice.version}`, reloadEnabled ? 'Z9' : 'Z8')} ${theme.hotkey('U', reloadEnabled)}`
     }
-    return `${theme.style(`↑ v${notice.version} ready`, 'Z9')} ${theme.style('·', 'Z6')} ${theme.hotkey('U', true)} ${theme.style('reload', 'Z9')}`
+    return `${theme.style(`↑ v${notice.version} ready`, reloadEnabled ? 'Z9' : 'Z8')} ${theme.style('·', 'Z6')} ${theme.hotkey('U', reloadEnabled)} ${theme.style('reload', reloadEnabled ? 'Z9' : 'Z7')}`
   }
   if (variant === 'compact') {
     return theme.style(`↑v${notice.version}`, 'Z8')
@@ -52,20 +53,29 @@ export function formatTopBarUpdateBadge(
 
 export class TopZoneStripComponent implements Component {
   private state: ExposureState
+  private reloadEnabled: boolean
   private readonly theme: ExposureTheme
   private cachedWidth: number | undefined
   private cachedLines: readonly string[] | undefined
 
-  constructor(state: ExposureState, theme: ExposureTheme) {
+  constructor(state: ExposureState, theme: ExposureTheme, reloadEnabled?: boolean) {
     this.state = state
     this.theme = theme
+    this.reloadEnabled = reloadEnabled ?? state.readOnly !== true
   }
 
-  setState(state: ExposureState): void {
-    if (this.state === state) {
+  setState(state: ExposureState, reloadEnabled?: boolean): void {
+    const nextReloadEnabled =
+      reloadEnabled !== undefined
+        ? reloadEnabled
+        : state.readOnly === true
+          ? false
+          : this.reloadEnabled
+    if (this.state === state && this.reloadEnabled === nextReloadEnabled) {
       return
     }
     this.state = state
+    this.reloadEnabled = nextReloadEnabled
     this.invalidate()
   }
 
@@ -100,8 +110,19 @@ export class TopZoneStripComponent implements Component {
       : ''
     const compactBrand = ` ${theme.style('SPRAWL', 'Z10', undefined, { bold: true })}`
     const usageTelemetry = formatCompactUsageTelemetry(state.usage)
-    const fullUpdateBadge = formatTopBarUpdateBadge(state.updateNotice, theme, 'full')
-    const compactUpdateBadge = formatTopBarUpdateBadge(state.updateNotice, theme, 'compact')
+    const effectiveReloadEnabled = this.reloadEnabled && state.readOnly !== true
+    const fullUpdateBadge = formatTopBarUpdateBadge(
+      state.updateNotice,
+      theme,
+      'full',
+      effectiveReloadEnabled,
+    )
+    const compactUpdateBadge = formatTopBarUpdateBadge(
+      state.updateNotice,
+      theme,
+      'compact',
+      effectiveReloadEnabled,
+    )
 
     let line: string
     if (breakpoint === 'narrow') {

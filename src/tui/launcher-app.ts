@@ -90,6 +90,7 @@ class LauncherTopStripComponent implements Component {
   private readonly workspaceMode: RunMode
   private readonly detectedCount: number
   private updateNotice: UpdateNoticeView | null
+  private reloadEnabled: boolean
   private cachedWidth: number | undefined
   private cachedLines: readonly string[] | undefined
 
@@ -99,12 +100,14 @@ class LauncherTopStripComponent implements Component {
     workspaceMode: RunMode,
     detectedCount: number,
     updateNotice: UpdateNoticeView | null = null,
+    reloadEnabled = false,
   ) {
     this.theme = theme
     this.workspaceLabel = workspaceLabel
     this.workspaceMode = workspaceMode
     this.detectedCount = detectedCount
     this.updateNotice = updateNotice
+    this.reloadEnabled = reloadEnabled
   }
 
   setUpdateNotice(notice: UpdateNoticeView | null): void {
@@ -112,6 +115,14 @@ class LauncherTopStripComponent implements Component {
       return
     }
     this.updateNotice = notice
+    this.invalidate()
+  }
+
+  setReloadEnabled(enabled: boolean): void {
+    if (this.reloadEnabled === enabled) {
+      return
+    }
+    this.reloadEnabled = enabled
     this.invalidate()
   }
 
@@ -128,8 +139,13 @@ class LauncherTopStripComponent implements Component {
     const { theme } = this
     const breakpoint = resolveViewportBreakpoint(safeWidth)
     const modeLabel = this.workspaceMode === 'repo' ? 'REPO' : 'NON-REPO'
-    const fullBadge = formatTopBarUpdateBadge(this.updateNotice, theme, 'full')
-    const compactBadge = formatTopBarUpdateBadge(this.updateNotice, theme, 'compact')
+    const fullBadge = formatTopBarUpdateBadge(this.updateNotice, theme, 'full', this.reloadEnabled)
+    const compactBadge = formatTopBarUpdateBadge(
+      this.updateNotice,
+      theme,
+      'compact',
+      this.reloadEnabled,
+    )
 
     let line: string
     if (breakpoint === 'narrow') {
@@ -608,6 +624,7 @@ export class ExposureLauncherTui {
       signal: this.discoveryAbortController.signal,
       ...(options.discoverModels !== undefined ? { discoverModels: options.discoverModels } : {}),
       onFocusZoneChanged: (zone) => {
+        this.syncTopStrip()
         this.syncConfiguratorScroll(zone)
       },
       getMinRows: () => Math.max(5, (this.overrideViewportHeight ?? this.terminal.rows) - 4),
@@ -683,6 +700,7 @@ export class ExposureLauncherTui {
         this.handleBottomRailAction(action)
       },
     )
+    this.syncTopStrip()
     this.inputRouter = new LauncherInputRouter(
       (focused) => {
         this.configurator.focused = focused && this.activeTab === 'new-run'
@@ -748,7 +766,20 @@ export class ExposureLauncherTui {
     }
   }
 
+  private isReloadHotkeyEnabled(): boolean {
+    const inTextEntry =
+      (this.activeTab === 'new-run' && this.configurator.isTextInputActive()) ||
+      (this.activeTab === 'recent-runs' && this.resumePicker.isFollowUpInputOpen())
+    const inModalOrSubmenu = this.activeTab === 'new-run' && this.configurator.hasActiveSubmenu()
+    return !inTextEntry && !inModalOrSubmenu
+  }
+
+  private syncTopStrip(): void {
+    this.topStrip.setReloadEnabled(this.isReloadHotkeyEnabled())
+  }
+
   private syncBottomRail(): void {
+    this.syncTopStrip()
     this.bottomRail.update(this.computeBottomRailState())
   }
 
@@ -1023,11 +1054,7 @@ export class ExposureLauncherTui {
       }
     }
 
-    const inTextEntry =
-      (this.activeTab === 'new-run' && this.configurator.isTextInputActive()) ||
-      (this.activeTab === 'recent-runs' && this.resumePicker.isFollowUpInputOpen())
-    const inModalOrSubmenu = this.activeTab === 'new-run' && this.configurator.hasActiveSubmenu()
-    if (!inTextEntry && !inModalOrSubmenu && !isKeyRelease(data)) {
+    if (this.isReloadHotkeyEnabled() && !isKeyRelease(data)) {
       const printable = decodePrintableKey(data) ?? data
       if (
         this.updateNotice?.kind === 'staged' &&
@@ -1055,6 +1082,7 @@ export class ExposureLauncherTui {
     } else {
       this.resumePicker.handleInput(data)
     }
+    this.syncTopStrip()
 
     if (this.started) {
       this.tui.requestRender()

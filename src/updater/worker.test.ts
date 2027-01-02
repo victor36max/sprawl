@@ -638,4 +638,136 @@ describe('updater/worker', () => {
     })
     expect(devComplete).toHaveBeenCalledWith(null, null)
   })
+
+  it('always executes applyUpdate / pinned command[] in explicit mode even when staged_version is already set', async () => {
+    const t0 = Date.parse('2027-01-02T00:00:00.000Z')
+
+    // 1. Standalone explicit update does NOT short-circuit when staged_version matches latest
+    const standaloneHome = makeTempDir()
+    writeUpdateState(
+      {
+        last_checked_at: new Date(t0).toISOString(),
+        latest_version: '0.34.0',
+        staged_version: '0.34.0',
+        channel: 'standalone',
+        last_error: null,
+      },
+      standaloneHome,
+    )
+    const applySpy = vi.fn(async () => ({
+      status: 'updated' as const,
+      latestVersion: '0.34.0',
+      asset: 'sprawl-darwin-arm64',
+    }))
+    const standaloneRes = await executeUpdateOperation({
+      currentVersion: '0.33.0',
+      mode: 'explicit',
+      homeDir: standaloneHome,
+      platform: 'darwin',
+      arch: 'arm64',
+      channelInfo: { channel: 'standalone', binaryPath: '/usr/local/bin/sprawl' },
+      isDirWritableFn: () => true,
+      applyUpdateFn: applySpy,
+    })
+    expect(standaloneRes.status).toBe('updated')
+    expect(standaloneRes.stagedVersion).toBe('0.34.0')
+    expect(applySpy).toHaveBeenCalledTimes(1)
+
+    // 2. Global npm explicit update still runs pinned command[] when staged_version is already set
+    const npmHome = makeTempDir()
+    writeUpdateState(
+      {
+        last_checked_at: new Date(t0).toISOString(),
+        latest_version: '0.34.0',
+        staged_version: '0.34.0',
+        channel: 'npm',
+        last_error: null,
+      },
+      npmHome,
+    )
+    const pmSpy = vi.fn(async () => ({ exitCode: 0, stdout: 'installed', stderr: '' }))
+    const npmRes = await executeUpdateOperation({
+      currentVersion: '0.33.0',
+      mode: 'explicit',
+      homeDir: npmHome,
+      channelInfo: { channel: 'npm' },
+      fetchImpl: makeFakeNpmFetch('0.34.0'),
+      runPackageManagerFn: pmSpy,
+    })
+    expect(npmRes.status).toBe('updated')
+    expect(npmRes.stagedVersion).toBe('0.34.0')
+    expect(pmSpy).toHaveBeenCalledTimes(1)
+    expect(pmSpy).toHaveBeenCalledWith(
+      ['npm', 'install', '-g', 'sprawl@0.34.0'],
+      expect.any(Object),
+    )
+  })
+
+  it('pre-checks canApply without downloading binary on active runs, preserves last_checked_at on deferred, and forwards skipped on unwritable standalone dirs', async () => {
+    const dir = makeTempDir()
+    const home = path.join(dir, 'home')
+    const binaryPath = path.join(dir, 'sprawl')
+    writeFileSync(binaryPath, '#!/bin/sh\necho old\n', 'utf8')
+    if (process.platform !== 'win32') {
+      chmodSync(binaryPath, 0o755)
+    }
+
+    // 1. Pre-check defers before downloading binary and leaves last_checked_at unchanged
+    const fetchedUrls: string[] = []
+    const baseFetch = makeFakeStandaloneFetch({
+      latestVersion: '0.34.0',
+      assetName: 'sprawl-linux-x64',
+      payload: Buffer.from('new-binary'),
+    })
+    const trackingFetch: typeof fetch = (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      fetchedUrls.push(url)
+      return baseFetch(input, init)
+    }
+
+    const oldCheckedAt = '2027-01-01T00:00:00.000Z'
+    writeUpdateState(
+      {
+        last_checked_at: oldCheckedAt,
+        latest_version: null,
+        staged_version: null,
+        channel: 'standalone',
+        last_error: null,
+      },
+      home,
+    )
+
+    const deferred = await executeUpdateOperation({
+      currentVersion: '0.33.0',
+      mode: 'background',
+      homeDir: home,
+      platform: 'linux',
+      arch: 'x64',
+      channelInfo: { channel: 'standalone', binaryPath },
+      isDirWritableFn: () => true,
+      canApplyFn: () => false,
+      fetchImpl: trackingFetch,
+    })
+
+    expect(deferred.status).toBe('deferred')
+    expect(deferred.latestVersion).toBe('0.34.0')
+    expect(fetchedUrls.some((url) => url.includes('sprawl-linux-x64'))).toBe(false)
+    expect(fetchedUrls.some((url) => url.includes('SHA256SUMS.txt'))).toBe(false)
+    expect(readUpdateState(home).last_checked_at).toBe(oldCheckedAt)
+    expect(readUpdateState(home).latest_version).toBe('0.34.0')
+
+    // 2. Unwritable standalone dir forwards checkRes.status === 'skipped'
+    const skippedUnwritable = await executeUpdateOperation({
+      currentVersion: '0.33.0',
+      mode: 'background',
+      homeDir: home,
+      platform: 'linux',
+      arch: 'x64',
+      channelInfo: { channel: 'standalone', binaryPath },
+      isDirWritableFn: () => false,
+      checkUpdateFn: async () => ({ status: 'skipped', reason: 'unsupported arch' }),
+    })
+    expect(skippedUnwritable.status).toBe('skipped')
+    expect(skippedUnwritable.reason).toBe('unsupported arch')
+  })
 })
