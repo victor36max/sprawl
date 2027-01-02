@@ -26,7 +26,7 @@ import {
   validateLauncherDraft,
   VirtualTerminal,
 } from '@/tui/index'
-import { writeUpdateState } from '@/updater/index'
+import { resolveOtaStatePath, writeCliOtaState } from '@/updater/index'
 
 const tempDirs: string[] = []
 
@@ -1393,16 +1393,16 @@ describe('cli/launcher', () => {
     mkdirSync(projectDir, { recursive: true })
     mkdirSync(homeDir, { recursive: true })
 
-    writeUpdateState(
-      {
-        last_checked_at: new Date().toISOString(),
-        latest_version: '9.9.9',
-        staged_version: '9.9.9',
-        channel: 'standalone',
-        last_error: null,
-      },
-      homeDir,
-    )
+    const standaloneStatePath = resolveOtaStatePath(
+      { channel: 'standalone', binaryPath: '/usr/local/bin/sprawl' },
+      { homeDir },
+    )!
+    writeCliOtaState(standaloneStatePath, {
+      checkedAt: Date.now(),
+      status: 'updated',
+      latestVersion: '9.9.9',
+      reason: null,
+    })
 
     const relaunchCalls: Array<{
       readonly args: readonly string[]
@@ -1478,16 +1478,16 @@ describe('cli/launcher', () => {
     mkdirSync(projectDir, { recursive: true })
     mkdirSync(homeDir, { recursive: true })
 
-    writeUpdateState(
-      {
-        last_checked_at: new Date().toISOString(),
-        latest_version: '9.9.9',
-        staged_version: '9.9.9',
-        channel: 'standalone',
-        last_error: null,
-      },
-      homeDir,
-    )
+    const standaloneStatePath = resolveOtaStatePath(
+      { channel: 'standalone', binaryPath: '/usr/local/bin/sprawl' },
+      { homeDir },
+    )!
+    writeCliOtaState(standaloneStatePath, {
+      checkedAt: Date.now(),
+      status: 'updated',
+      latestVersion: '9.9.9',
+      reason: null,
+    })
 
     const pausedRunDir = resolveRunDirectory('run-paused-ota-reload', { cwd: projectDir, homeDir })
     const pausedStore = SprawlStore.openForRunDir(pausedRunDir)
@@ -1588,16 +1588,16 @@ describe('cli/launcher', () => {
       'utf8',
     )
 
-    writeUpdateState(
-      {
-        last_checked_at: new Date().toISOString(),
-        latest_version: '9.9.9',
-        staged_version: '9.9.9',
-        channel: 'standalone',
-        last_error: null,
-      },
-      homeDir,
-    )
+    const standaloneStatePath = resolveOtaStatePath(
+      { channel: 'standalone', binaryPath: '/usr/local/bin/sprawl' },
+      { homeDir },
+    )!
+    writeCliOtaState(standaloneStatePath, {
+      checkedAt: Date.now(),
+      status: 'updated',
+      latestVersion: '9.9.9',
+      reason: null,
+    })
 
     let detectCalls = 0
     const relaunchCalls: Array<{

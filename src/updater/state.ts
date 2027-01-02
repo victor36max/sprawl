@@ -1,67 +1,51 @@
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import {
   accessSync,
-  closeSync,
+  chmodSync,
   constants,
   mkdirSync,
-  openSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   statSync,
   unlinkSync,
   writeFileSync,
-  writeSync,
 } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import type { InstallChannel } from 'cli-ota'
 import { z } from 'zod'
+import { SPRAWL_OTA_PRODUCT, type InstallChannelDetection } from './channel'
 
-export const DEFAULT_UPDATE_LOCK_STALE_MS = 5 * 60 * 1000
 const STRICT_SEMVER_RE = /^(\d+)\.(\d+)\.(\d+)$/
+const ERROR_RETRY_CAP_MS = 15 * 60 * 1000
+const WORKER_LAUNCH_STALE_MS = 30_000
 
-const InstallChannelSchema = z.enum([
-  'standalone',
-  'npm',
-  'bun',
-  'pnpm',
-  'dev',
-  'ephemeral',
-  'unknown',
+const CliOtaStateStatusSchema = z.enum([
+  'current',
+  'available',
+  'manual',
+  'updated',
+  'deferred',
+  'skipped',
+  'error',
 ])
 
-const UpdateStateSchema = z.object({
-  last_checked_at: z.string().nullable().optional().default(null),
-  latest_version: z.string().nullable().optional().default(null),
-  staged_version: z.string().nullable().optional().default(null),
-  channel: InstallChannelSchema.nullable().optional().default(null),
-  last_error: z.string().nullable().optional().default(null),
+const CliOtaStateFileSchema = z.object({
+  checkedAt: z.number().finite().nullable().optional().default(null),
+  status: CliOtaStateStatusSchema.nullable().optional().default(null),
+  latestVersion: z.string().nullable().optional().default(null),
+  reason: z.string().nullable().optional().default(null),
 })
 
-const UpdateLockPayloadSchema = z.object({
-  pid: z.number().int().positive(),
-  created_at: z.string(),
-})
+export type CliOtaStateStatus = z.infer<typeof CliOtaStateStatusSchema>
 
-const ActiveRunPayloadSchema = z.object({
-  run_id: z.string().min(1),
-  pid: z.number().int().positive(),
-  started_at: z.string(),
-})
-
-export interface UpdateState {
-  readonly last_checked_at: string | null
-  readonly latest_version: string | null
-  readonly staged_version: string | null
-  readonly channel: InstallChannel | null
-  readonly last_error: string | null
-}
-
-export interface ActiveRunRecord {
-  readonly run_id: string
-  readonly pid: number
-  readonly started_at: string
+export interface CliOtaState {
+  readonly checkedAt: number | null
+  readonly status: CliOtaStateStatus | null
+  readonly latestVersion: string | null
+  readonly reason: string | null
 }
 
 export interface PassiveUpdateNotice {
@@ -71,34 +55,28 @@ export interface PassiveUpdateNotice {
   readonly upgradeHint?: string
 }
 
-export interface UpdateLockHandle {
-  readonly lockPath: string
-  release(): void
+export interface ResolveOtaPathOptions {
+  readonly homeDir?: string
+  readonly cacheDir?: string
+  readonly packageName?: string
 }
 
-export interface AcquireUpdateLockOptions {
-  readonly homeDir?: string
-  readonly staleMs?: number
-  readonly nowMs?: () => number
-  readonly pid?: number
+export interface CliOtaSessionCheckOptions {
+  readonly currentPid?: number
   readonly isProcessAlive?: (pid: number) => boolean
 }
 
-export interface ActiveRunRegistryOptions {
-  readonly homeDir?: string
-  readonly pid?: number
+export interface CliOtaWorkerCheckOptions {
   readonly nowMs?: () => number
   readonly isProcessAlive?: (pid: number) => boolean
-  readonly pruneDead?: boolean
 }
 
-export function createEmptyUpdateState(): UpdateState {
+export function createEmptyCliOtaState(): CliOtaState {
   return {
-    last_checked_at: null,
-    latest_version: null,
-    staged_version: null,
-    channel: null,
-    last_error: null,
+    checkedAt: null,
+    status: null,
+    latestVersion: null,
+    reason: null,
   }
 }
 
@@ -106,20 +84,42 @@ export function resolveSprawlHomeDir(homeDir?: string): string {
   return path.join(path.resolve(homeDir ?? os.homedir()), '.sprawl')
 }
 
-export function resolveUpdateStatePath(homeDir?: string): string {
-  return path.join(resolveSprawlHomeDir(homeDir), 'update-state.json')
+export function resolveOtaCacheDir(homeDir?: string): string {
+  return path.join(resolveSprawlHomeDir(homeDir), 'ota-cache')
 }
 
-export function resolveUpdateLockPath(homeDir?: string): string {
-  return path.join(resolveSprawlHomeDir(homeDir), 'update.lock')
+export function resolveOtaInstallDir(
+  channelInfo: InstallChannelDetection,
+  options: ResolveOtaPathOptions = {},
+): string | null {
+  if (!isUpdatableChannel(channelInfo.channel)) {
+    return null
+  }
+  let target =
+    channelInfo.channel === 'standalone'
+      ? channelInfo.binaryPath
+      : (options.packageName ?? SPRAWL_OTA_PRODUCT.packageName)
+  if (target === undefined || target.length === 0) {
+    return null
+  }
+  if (channelInfo.channel === 'standalone') {
+    try {
+      target = realpathSync(target)
+    } catch {
+      // Keep original path when target does not exist on disk (e.g. mocked paths in tests).
+    }
+  }
+  const cacheDir = path.resolve(options.cacheDir ?? resolveOtaCacheDir(options.homeDir))
+  const id = createHash('sha256').update(`${channelInfo.channel}:${target}`).digest('hex')
+  return path.join(cacheDir, id)
 }
 
-export function resolveActiveRunsDir(homeDir?: string): string {
-  return path.join(resolveSprawlHomeDir(homeDir), 'active-runs')
-}
-
-function sanitizeRunFilename(runId: string): string {
-  return `${runId.replace(/[^a-zA-Z0-9._-]/g, '_')}.json`
+export function resolveOtaStatePath(
+  channelInfo: InstallChannelDetection,
+  options: ResolveOtaPathOptions = {},
+): string | null {
+  const dir = resolveOtaInstallDir(channelInfo, options)
+  return dir === null ? null : path.join(dir, 'result.json')
 }
 
 export function isProcessPidAlive(pid: number): boolean {
@@ -179,31 +179,55 @@ export function isSemverAtLeast(candidate: string | null | undefined, target: st
   return cmp !== null && cmp >= 0
 }
 
-export function readUpdateState(homeDir?: string): UpdateState {
-  const statePath = resolveUpdateStatePath(homeDir)
+export function readCliOtaState(statePath: string | null | undefined): CliOtaState {
+  if (statePath === null || statePath === undefined || statePath.length === 0) {
+    return createEmptyCliOtaState()
+  }
   try {
     const raw = readFileSync(statePath, 'utf8')
-    const parsed = UpdateStateSchema.safeParse(JSON.parse(raw))
+    const parsed = CliOtaStateFileSchema.safeParse(JSON.parse(raw))
     if (!parsed.success) {
-      return createEmptyUpdateState()
+      return createEmptyCliOtaState()
     }
     return parsed.data
   } catch {
-    return createEmptyUpdateState()
+    return createEmptyCliOtaState()
   }
 }
 
-export function writeUpdateState(state: UpdateState, homeDir?: string): void {
-  const sprawlDir = resolveSprawlHomeDir(homeDir)
-  mkdirSync(sprawlDir, { recursive: true })
-  const statePath = resolveUpdateStatePath(homeDir)
+export function writeCliOtaState(statePath: string, state: CliOtaState): void {
+  const dir = path.dirname(statePath)
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  if (process.platform !== 'win32') {
+    try {
+      chmodSync(dir, 0o700)
+    } catch {
+      // Best-effort permission tightening on POSIX.
+    }
+  }
+  const payload: {
+    checkedAt: number
+    status: CliOtaStateStatus
+    latestVersion?: string
+    reason?: string
+  } = {
+    checkedAt: state.checkedAt ?? Date.now(),
+    status: state.status ?? 'current',
+  }
+  if (state.latestVersion !== null) {
+    payload.latestVersion = state.latestVersion
+  }
+  if (state.reason !== null) {
+    payload.reason = state.reason
+  }
   const tmpPath = path.join(
-    sprawlDir,
-    `update-state.${String(process.pid)}.${randomBytes(4).toString('hex')}.tmp`,
+    dir,
+    `result.${String(process.pid)}.${randomBytes(4).toString('hex')}.tmp`,
   )
   try {
-    writeFileSync(tmpPath, `${JSON.stringify(state, null, 2)}\n`, {
+    writeFileSync(tmpPath, JSON.stringify(payload), {
       encoding: 'utf8',
+      flag: 'wx',
       mode: 0o600,
     })
     renameSync(tmpPath, statePath)
@@ -216,215 +240,103 @@ export function writeUpdateState(state: UpdateState, homeDir?: string): void {
   }
 }
 
-function isLockMtimeStale(lockPath: string, staleMs: number, nowMs: number): boolean {
-  try {
-    const stat = statSync(lockPath)
-    return nowMs - stat.mtimeMs >= staleMs
-  } catch (error) {
-    return getErrorCode(error) === 'ENOENT'
+export function isOtaCheckDue(
+  state: CliOtaState,
+  nowMs: number = Date.now(),
+  intervalMs: number = 4 * 60 * 60 * 1000,
+): boolean {
+  if (state.checkedAt === null || !Number.isFinite(state.checkedAt)) {
+    return true
   }
+  const age = nowMs - state.checkedAt
+  const limit = state.status === 'error' ? Math.min(intervalMs, ERROR_RETRY_CAP_MS) : intervalMs
+  return age < 0 || age >= limit
 }
 
-function isLockStale(
-  lockPath: string,
-  staleMs: number,
+function parseSessionMarkerPid(name: string): number | null {
+  if (!name.startsWith('session-')) {
+    return null
+  }
+  const parts = name.split('-')
+  const pid = Number(parts[1])
+  return Number.isSafeInteger(pid) && pid > 0 ? pid : null
+}
+
+function isWorkerMarkerLive(
+  workerDir: string,
+  name: string,
   nowMs: number,
   isProcessAlive: (pid: number) => boolean,
 ): boolean {
-  let raw: string
-  try {
-    raw = readFileSync(lockPath, 'utf8')
-  } catch (error) {
-    if (getErrorCode(error) === 'ENOENT') {
-      return true
+  if (name.startsWith('launch-')) {
+    try {
+      const mtime = statSync(path.join(workerDir, name)).mtimeMs
+      return nowMs - mtime < WORKER_LAUNCH_STALE_MS
+    } catch {
+      return false
     }
-    return isLockMtimeStale(lockPath, staleMs, nowMs)
   }
-
-  let json: unknown
-  try {
-    json = JSON.parse(raw)
-  } catch {
-    return isLockMtimeStale(lockPath, staleMs, nowMs)
+  const [phase, pidRaw, managerRaw] = name.split('-')
+  if (phase !== 'active' && phase !== 'commit') {
+    return false
   }
-
-  const parsed = UpdateLockPayloadSchema.safeParse(json)
-  if (!parsed.success) {
-    return isLockMtimeStale(lockPath, staleMs, nowMs)
-  }
-  if (!isProcessAlive(parsed.data.pid)) {
+  const pid = Number(pidRaw)
+  if (Number.isSafeInteger(pid) && pid > 0 && isProcessAlive(pid)) {
     return true
   }
-  const createdAtMs = Date.parse(parsed.data.created_at)
-  if (Number.isNaN(createdAtMs)) {
-    return isLockMtimeStale(lockPath, staleMs, nowMs)
+  if (phase === 'commit' && managerRaw !== undefined && managerRaw.length > 0) {
+    const managerPid = Number(managerRaw)
+    if (Number.isSafeInteger(managerPid) && managerPid > 0 && isProcessAlive(managerPid)) {
+      return true
+    }
   }
-  return nowMs - createdAtMs >= staleMs
+  return false
 }
 
-export function acquireUpdateLock(options: AcquireUpdateLockOptions = {}): UpdateLockHandle | null {
-  const sprawlDir = resolveSprawlHomeDir(options.homeDir)
-  mkdirSync(sprawlDir, { recursive: true })
-  const lockPath = resolveUpdateLockPath(options.homeDir)
-  const staleMs = options.staleMs ?? DEFAULT_UPDATE_LOCK_STALE_MS
-  const now = (options.nowMs ?? (() => Date.now()))()
-  const pid = options.pid ?? process.pid
+export function hasOtherLiveCliOtaSessions(
+  installDir: string | null | undefined,
+  options: CliOtaSessionCheckOptions = {},
+): boolean {
+  if (installDir === null || installDir === undefined || installDir.length === 0) {
+    return false
+  }
+  const currentPid = options.currentPid ?? process.pid
   const isProcessAlive = options.isProcessAlive ?? isProcessPidAlive
-
-  const payload = JSON.stringify({
-    pid,
-    created_at: new Date(now).toISOString(),
-  })
-
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    try {
-      const fd = openSync(lockPath, 'wx', 0o600)
-      try {
-        writeSync(fd, `${payload}\n`, null, 'utf8')
-      } finally {
-        closeSync(fd)
-      }
-      let released = false
-      return {
-        lockPath,
-        release(): void {
-          if (released) {
-            return
-          }
-          released = true
-          try {
-            const current = readFileSync(lockPath, 'utf8')
-            if (current.trim() === payload) {
-              unlinkSync(lockPath)
-            }
-          } catch {
-            // Ignore already removed lock file.
-          }
-        },
-      }
-    } catch (error) {
-      if (getErrorCode(error) !== 'EEXIST') {
-        return null
-      }
-      if (attempt === 0 && isLockStale(lockPath, staleMs, now, isProcessAlive)) {
-        try {
-          unlinkSync(lockPath)
-        } catch {
-          // Another process may have already removed or replaced it.
-        }
-        continue
-      }
-      return null
-    }
-  }
-  return null
-}
-
-export async function withUpdateLock<T>(
-  fn: () => Promise<T> | T,
-  options: AcquireUpdateLockOptions = {},
-): Promise<{ readonly acquired: true; readonly value: T } | { readonly acquired: false }> {
-  const handle = acquireUpdateLock(options)
-  if (handle === null) {
-    return { acquired: false }
-  }
-  try {
-    const value = await fn()
-    return { acquired: true, value }
-  } finally {
-    handle.release()
-  }
-}
-
-export function registerActiveRun(
-  runId: string,
-  options: ActiveRunRegistryOptions = {},
-): () => void {
-  const dir = resolveActiveRunsDir(options.homeDir)
-  mkdirSync(dir, { recursive: true })
-  const filePath = path.join(dir, sanitizeRunFilename(runId))
-  const pid = options.pid ?? process.pid
-  const startedAt = new Date((options.nowMs ?? (() => Date.now()))()).toISOString()
-  const payload: ActiveRunRecord = {
-    run_id: runId,
-    pid,
-    started_at: startedAt,
-  }
-  writeFileSync(filePath, `${JSON.stringify(payload, null, 2)}\n`, {
-    encoding: 'utf8',
-    mode: 0o600,
-  })
-
-  let cleaned = false
-  return () => {
-    if (cleaned) {
-      return
-    }
-    cleaned = true
-    try {
-      unlinkSync(filePath)
-    } catch {
-      // Ignore ENOENT or cleanup race.
-    }
-  }
-}
-
-export function unregisterActiveRun(runId: string, homeDir?: string): void {
-  const filePath = path.join(resolveActiveRunsDir(homeDir), sanitizeRunFilename(runId))
-  try {
-    unlinkSync(filePath)
-  } catch {
-    // Ignore ENOENT.
-  }
-}
-
-export function listLiveActiveRuns(options: ActiveRunRegistryOptions = {}): ActiveRunRecord[] {
-  const dir = resolveActiveRunsDir(options.homeDir)
-  const isProcessAlive = options.isProcessAlive ?? isProcessPidAlive
-  const pruneDead = options.pruneDead ?? true
-
   let entries: string[]
   try {
-    entries = readdirSync(dir)
+    entries = readdirSync(installDir)
   } catch {
-    return []
+    return false
   }
-
-  const live: ActiveRunRecord[] = []
-  for (const entry of entries) {
-    if (!entry.endsWith('.json')) {
+  for (const name of entries) {
+    const pid = parseSessionMarkerPid(name)
+    if (pid === null || pid === currentPid) {
       continue
     }
-    const fullPath = path.join(dir, entry)
-    try {
-      const raw = readFileSync(fullPath, 'utf8')
-      const parsed = ActiveRunPayloadSchema.safeParse(JSON.parse(raw))
-      if (!parsed.success || !isProcessAlive(parsed.data.pid)) {
-        if (pruneDead) {
-          try {
-            unlinkSync(fullPath)
-          } catch {
-            // Ignore race.
-          }
-        }
-        continue
-      }
-      live.push(parsed.data)
-    } catch {
-      if (pruneDead) {
-        try {
-          unlinkSync(fullPath)
-        } catch {
-          // Ignore race.
-        }
-      }
+    if (isProcessAlive(pid)) {
+      return true
     }
   }
-  return live
+  return false
 }
 
-export function hasLiveActiveRuns(options: ActiveRunRegistryOptions = {}): boolean {
-  return listLiveActiveRuns(options).length > 0
+export function hasActiveCliOtaWorker(
+  installDir: string | null | undefined,
+  options: CliOtaWorkerCheckOptions = {},
+): boolean {
+  if (installDir === null || installDir === undefined || installDir.length === 0) {
+    return false
+  }
+  const workerDir = path.join(installDir, 'worker')
+  const now = (options.nowMs ?? (() => Date.now()))()
+  const isProcessAlive = options.isProcessAlive ?? isProcessPidAlive
+  let entries: string[]
+  try {
+    entries = readdirSync(workerDir)
+  } catch {
+    return false
+  }
+  return entries.some((name) => isWorkerMarkerLive(workerDir, name, now, isProcessAlive))
 }
 
 export function isBinaryDirWritable(binaryPath: string): boolean {
@@ -481,28 +393,30 @@ export function formatDefaultUpgradeHint(
 }
 
 export function resolvePassiveUpdateNotice(
-  state: UpdateState,
+  state: CliOtaState,
   currentVersion: string,
   currentChannel: InstallChannel,
 ): PassiveUpdateNotice | null {
-  if (!isUpdatableChannel(currentChannel) || state.channel !== currentChannel) {
+  if (!isUpdatableChannel(currentChannel)) {
+    return null
+  }
+  if (state.latestVersion === null || !isSemverNewer(state.latestVersion, currentVersion)) {
     return null
   }
 
-  if (state.staged_version !== null && isSemverNewer(state.staged_version, currentVersion)) {
+  if (state.status === 'updated') {
     return {
       kind: 'staged',
-      version: state.staged_version,
+      version: state.latestVersion,
       channel: currentChannel,
     }
   }
 
-  if (state.latest_version !== null && isSemverNewer(state.latest_version, currentVersion)) {
-    const version = state.latest_version
-    const upgradeHint = formatDefaultUpgradeHint(currentChannel, version)
+  if (state.status === 'available' || state.status === 'manual' || state.status === 'deferred') {
+    const upgradeHint = formatDefaultUpgradeHint(currentChannel, state.latestVersion)
     return {
       kind: 'available',
-      version,
+      version: state.latestVersion,
       channel: currentChannel,
       ...(upgradeHint !== undefined ? { upgradeHint } : {}),
     }

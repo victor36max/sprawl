@@ -15,7 +15,7 @@ import {
   runDoctor,
 } from '@/cli/doctor'
 import { ConfigError } from '@/config/index'
-import { writeUpdateState } from '@/updater/index'
+import { resolveOtaStatePath, writeCliOtaState } from '@/updater/index'
 import type { DetectWorkspaceOptions } from '@/workspace/detect'
 import { runGit } from '@/workspace/git'
 import { WorkspaceError, type WorkspaceDetection } from '@/workspace/types'
@@ -968,17 +968,17 @@ describe('sprawl doctor', () => {
     })
     expect(formatDoctorReport(offlineReport)).toContain('update check unavailable')
 
-    // 3. Staged update-state.json only applies to matching updatable channel; never leaks to dev/unknown or mismatched channels
-    writeUpdateState(
-      {
-        last_checked_at: new Date().toISOString(),
-        latest_version: '0.36.0',
-        staged_version: '0.36.0',
-        channel: 'standalone',
-        last_error: null,
-      },
-      homeDir,
-    )
+    // 3. Staged cli-ota result.json only applies to matching install namespace; never leaks to dev/unknown or mismatched channels
+    const standaloneStatePath = resolveOtaStatePath(
+      { channel: 'standalone', binaryPath: '/usr/local/bin/sprawl' },
+      { homeDir },
+    )!
+    writeCliOtaState(standaloneStatePath, {
+      checkedAt: Date.now(),
+      status: 'updated',
+      latestVersion: '0.36.0',
+      reason: null,
+    })
 
     const matchingStagedReport = await runDoctor({
       cwd,

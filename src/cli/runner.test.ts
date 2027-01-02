@@ -27,7 +27,7 @@ import type { ResolvedRunConfig } from '@/config/index'
 import type { OrchestratorEvent, SwarmOrchestrator } from '@/orchestrator/index'
 import { resolveRunDirectory, SprawlStore, type RunRecord } from '@/store/index'
 import { VirtualTerminal } from '@/tui/index'
-import { hasLiveActiveRuns, writeUpdateState } from '@/updater/index'
+import { resolveOtaStatePath, writeCliOtaState } from '@/updater/index'
 import { createFakeNodeCliSync } from '../../tools/test-fake-cli'
 
 const tempDirs: string[] = []
@@ -1607,26 +1607,25 @@ console.log(JSON.stringify({ type: 'text', text: 'Done.' }))
     expect(readFileSync(configPath, 'utf8')).toBe(configBefore)
   }, 30_000)
 
-  it('registers active run PID during execution and gracefully pauses + relaunches sprawl resume <run-id> on U reload', async () => {
+  it('gracefully pauses and relaunches sprawl resume <run-id> on U reload during a live run', async () => {
     const root = makeTempDir('sprawl-runner-reload-')
     const workDir = join(root, 'workspace')
     const homeDir = join(root, 'home')
     mkdirSync(workDir, { recursive: true })
     mkdirSync(homeDir, { recursive: true })
 
-    writeUpdateState(
-      {
-        last_checked_at: new Date().toISOString(),
-        latest_version: '9.9.9',
-        staged_version: '9.9.9',
-        channel: 'standalone',
-        last_error: null,
-      },
-      homeDir,
-    )
+    const standaloneStatePath = resolveOtaStatePath(
+      { channel: 'standalone', binaryPath: '/usr/local/bin/sprawl' },
+      { homeDir },
+    )!
+    writeCliOtaState(standaloneStatePath, {
+      checkedAt: Date.now(),
+      status: 'updated',
+      latestVersion: '9.9.9',
+      reason: null,
+    })
 
     const relaunchCalls: Array<readonly string[]> = []
-    let activeDuringRun = false
     const term = new VirtualTerminal({ columns: 120, rows: 30 })
 
     const liveDriver: CliDriver = {
@@ -1635,7 +1634,6 @@ console.log(JSON.stringify({ type: 'text', text: 'Done.' }))
         return { available: true, version: '1.0.0' }
       },
       async start(options) {
-        activeDuringRun = hasLiveActiveRuns({ homeDir })
         const queue = new AsyncEventQueue<AgentTurnEvent>()
         const sessionId = options.resumeSessionId ?? `sess-${options.agentId}`
         const handle: AgentSessionHandle = {
@@ -1668,7 +1666,6 @@ console.log(JSON.stringify({ type: 'text', text: 'Done.' }))
       watchdog: { intervalMs: 50 },
       stopGraceMs: 100,
       relaunchExecutable: async (args, opts) => {
-        expect(hasLiveActiveRuns({ homeDir })).toBe(false)
         expect(opts?.channelInfo).toEqual({
           channel: 'standalone',
           binaryPath: '/usr/local/bin/sprawl',
@@ -1688,8 +1685,6 @@ console.log(JSON.stringify({ type: 'text', text: 'Done.' }))
       },
     })
 
-    expect(activeDuringRun).toBe(true)
-    expect(hasLiveActiveRuns({ homeDir })).toBe(false)
     expect(relaunchCalls).toEqual([['resume', runId]])
     expect(res.exitCode).toBe(7)
 
@@ -1711,16 +1706,13 @@ console.log(JSON.stringify({ type: 'text', text: 'Done.' }))
     mkdirSync(workDir, { recursive: true })
     mkdirSync(homeDir, { recursive: true })
 
-    writeUpdateState(
-      {
-        last_checked_at: new Date().toISOString(),
-        latest_version: '9.9.9',
-        staged_version: '9.9.9',
-        channel: 'npm',
-        last_error: null,
-      },
-      homeDir,
-    )
+    const npmStatePath = resolveOtaStatePath({ channel: 'npm' }, { homeDir })!
+    writeCliOtaState(npmStatePath, {
+      checkedAt: Date.now(),
+      status: 'updated',
+      latestVersion: '9.9.9',
+      reason: null,
+    })
 
     const relaunchCalls: Array<readonly string[]> = []
     const term = new VirtualTerminal({ columns: 120, rows: 30 })
@@ -1767,7 +1759,6 @@ console.log(JSON.stringify({ type: 'text', text: 'Done.' }))
       watchdog: { intervalMs: 50 },
       stopGraceMs: 100,
       relaunchExecutable: async (args) => {
-        expect(hasLiveActiveRuns({ homeDir })).toBe(false)
         relaunchCalls.push(args)
         return 0
       },
@@ -1785,12 +1776,10 @@ console.log(JSON.stringify({ type: 'text', text: 'Done.' }))
 
     expect(relaunchCalls).toEqual([['resume', runId]])
     expect(res.exitCode).toBe(0)
-    expect(hasLiveActiveRuns({ homeDir })).toBe(false)
 
-    // Verify enterPostCompletion releases active-runs while idle and supports U reload
+    // Verify enterPostCompletion supports U reload cleanly
     const postTerm = new VirtualTerminal({ columns: 120, rows: 30 })
     const postRelaunchCalls: Array<readonly string[]> = []
-    let activeWhileIdleInPostCompletion = true
     const failingDriver: CliDriver = {
       kind: 'agy',
       async checkAvailable() {
@@ -1839,7 +1828,6 @@ console.log(JSON.stringify({ type: 'text', text: 'Done.' }))
         orchestrator.onEvent((event) => {
           if (event.type === 'run_finished') {
             setTimeout(() => {
-              activeWhileIdleInPostCompletion = hasLiveActiveRuns({ homeDir })
               postTerm.sendInput('\t')
               postTerm.sendInput('U')
             }, 40)
@@ -1848,10 +1836,8 @@ console.log(JSON.stringify({ type: 'text', text: 'Done.' }))
       },
     })
 
-    expect(activeWhileIdleInPostCompletion).toBe(false)
     expect(postRelaunchCalls).toEqual([['resume', postRunId]])
     expect(postRes.exitCode).toBe(0)
-    expect(hasLiveActiveRuns({ homeDir })).toBe(false)
 
     // End-to-end U reload on a completed run: relaunchExecutable invokes real runCli(['resume', id])
     // and hydrates post-completion cleanly without INVALID_STATE (exit 0 on quit).
@@ -1930,7 +1916,6 @@ console.log(JSON.stringify({ type: 'text', text: 'Done.' }))
       drivers: fakeDrivers,
       relaunchExecutable: async (args) => {
         expect(args).toEqual(['resume', completedRunId])
-        expect(hasLiveActiveRuns({ homeDir })).toBe(false)
         const childRes = await runCli(args, {
           cwd: workDir,
           homeDir,
@@ -1954,7 +1939,6 @@ console.log(JSON.stringify({ type: 'text', text: 'Done.' }))
       onTuiCreated: (bridge) => {
         setTimeout(() => {
           expect(bridge.isPostCompletionActive()).toBe(true)
-          expect(hasLiveActiveRuns({ homeDir })).toBe(false)
           reloadTerm1.sendInput('\t')
           reloadTerm1.sendInput('U')
         }, 40)
@@ -1965,7 +1949,6 @@ console.log(JSON.stringify({ type: 'text', text: 'Done.' }))
     expect(completedReloadRes.stderr).toBe('')
     expect(reloadedPostCompletionActive).toBe(true)
     expect(reloadedStderr).toBe('')
-    expect(hasLiveActiveRuns({ homeDir })).toBe(false)
 
     // Failed terminal run also reopens cleanly in interactive post-completion without INVALID_STATE
     const failedReloadTerm = new VirtualTerminal({ columns: 120, rows: 30 })

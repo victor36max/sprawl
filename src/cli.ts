@@ -1,6 +1,7 @@
 import { realpathSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { ProcessTerminal } from '@earendil-works/pi-tui'
+import type { autoUpdate } from 'cli-ota'
 import packageJson from '../package.json' with { type: 'json' }
 import { handleDoctorCommand } from '@/cli/doctor'
 import { executeLauncherCommand, type ExecuteLauncherOptions } from '@/cli/launcher'
@@ -34,7 +35,11 @@ import {
   type ResolvedRunConfig,
 } from '@/config'
 import { runCtl } from '@/cli/ctl-core'
-import { handleUpdateCommand, type HandleUpdateCommandOptions } from '@/updater/index'
+import {
+  handleUpdateCommand,
+  runEntryAutoUpdate,
+  type HandleUpdateCommandOptions,
+} from '@/updater/index'
 
 export const CLI_NAME = 'sprawl'
 export const CLI_VERSION = packageJson.version
@@ -74,6 +79,7 @@ export interface CliCommandHandlers {
 export interface RunCliOptions extends Omit<LoadRunConfigOptions, 'cli'>, ExecuteLauncherOptions {
   readonly handlers?: CliCommandHandlers
   readonly updateOptions?: Omit<HandleUpdateCommandOptions, 'currentVersion'>
+  readonly autoUpdateFn?: typeof autoUpdate
 }
 
 export function formatHelp(command?: CliCommandName): string {
@@ -259,6 +265,12 @@ export async function runCli(
             currentVersion: CLI_VERSION,
             ...(options.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
             ...(options.env !== undefined ? { env: options.env } : {}),
+            ...(options.updateChannelInfo !== undefined
+              ? { channelInfo: options.updateChannelInfo }
+              : {}),
+            ...(options.updateStatePath !== undefined
+              ? { statePath: options.updateStatePath }
+              : {}),
             ...options.updateOptions,
           })
 
@@ -288,10 +300,33 @@ export async function main(
       : io.stdout !== undefined
         ? false
         : process.stdin.isTTY && process.stdout.isTTY)
+
+  const entryUpdate = await runEntryAutoUpdate({
+    entry: 'cli',
+    argv,
+    currentVersion: CLI_VERSION,
+    ...(options.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
+    ...(options.env !== undefined ? { env: options.env } : {}),
+    isTty: inferredInteractiveTty,
+    ...(options.disableAutoUpdate === true ? { disableScheduling: true } : {}),
+    ...(options.updateChannelInfo !== undefined ? { channelInfo: options.updateChannelInfo } : {}),
+    ...(options.autoUpdateFn !== undefined ? { autoUpdateFn: options.autoUpdateFn } : {}),
+  })
+  if (entryUpdate.kind === 'busy') {
+    stderr.write(`${entryUpdate.message}\n`)
+    return 1
+  }
+
   const result = await runCli(argv, {
     ...options,
     isInteractiveTty: inferredInteractiveTty,
     io: { stdout, stderr },
+    ...(options.updateChannelInfo === undefined && options.detectUpdateChannel === undefined
+      ? { updateChannelInfo: entryUpdate.channelInfo }
+      : {}),
+    ...(options.updateStatePath === undefined && entryUpdate.statePath !== null
+      ? { updateStatePath: entryUpdate.statePath }
+      : {}),
   })
 
   if (result.stdout.length > 0) {

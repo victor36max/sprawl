@@ -79,10 +79,13 @@ sprawl inspect <run-id> --channel findings --json
 
 ### Automatic Updates & One-Key TUI Reload
 
-Interactive TUI sessions (`sprawl`, `sprawl run`, `sprawl resume`, `sprawl follow-up`) check for updates in the background at most once every 4 hours (and refresh every 30 minutes while open) for standalone binaries and verified global `npm`, `bun`, or `pnpm` installs.
+Interactive TUI sessions (`sprawl`, `sprawl run`, `sprawl resume`, `sprawl follow-up`) coordinate background updates via `cli-ota` at most once every 4 hours (and refresh every 30 minutes while open) for standalone binaries and verified global `npm`, `bun`, or `pnpm` installs. Every `sprawl` and `sprawl-ctl` invocation registers an active session in `~/.sprawl/ota-cache` so a background worker waits until live sessions exit before swapping the executable or running the global package manager.
 
 - When an update is staged, the top bar displays `↑ vX.Y.Z ready · U reload`. Press `U` outside text inputs and modals to cleanly reload the Launcher or pause and immediately relaunch `sprawl resume <run-id>` on the updated executable.
-- Set `SPRAWL_NO_AUTO_UPDATE=1` (or `CI=1`) to disable automatic background update checks. Run `sprawl update` at any time to update explicitly.
+- Set `SPRAWL_NO_AUTO_UPDATE=1`, `CLI_OTA_DISABLE=1`, or `CI=1` to disable automatic background update checks. Run `sprawl update` at any time to update explicitly.
+- If a command starts during the brief atomic install commit window, `sprawl` exits with `An update is being installed. Please retry this command.` (`CLI_OTA_BUSY`); simply retry the command.
+- **Standalone recovery (`.ota.bak`):** Automatic macOS/Linux standalone updates run a staged `--version` smoke check before swapping and keep the previous executable at `<binaryPath>.ota.bak`. To recover, set `CLI_OTA_DISABLE=1`, stop all `sprawl`/`sprawl-ctl` sessions, verify `<binaryPath>.ota.bak`, and move it back over `<binaryPath>`.
+- **Ed25519 release signing (`cli-ota/v1`):** `.github/workflows/release.yml` signs `SHA256SUMS.txt` into `SHA256SUMS.txt.sig` via `tools/sign-release.mjs` whenever the `OTA_SIGNING_KEY` secret (unencrypted Ed25519 private PEM) is configured. To enable mandatory client-side signature verification, provision `OTA_SIGNING_KEY` in GitHub Actions and pin the matching SPKI `public.pem` in `src/updater/public-key.ts` (`SPRAWL_OTA_PUBLIC_KEY`).
 
 ### Branch Inspection & Composition (`sprawl ctl`)
 

@@ -200,6 +200,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.prepare-release.outputs.release_sha }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26.13.1
       - uses: actions/download-artifact@v4
         with:
           path: release-assets
@@ -207,6 +210,22 @@ jobs:
       - name: Generate SHA256SUMS
         working-directory: release-assets
         run: sha256sum sprawl-* > SHA256SUMS.txt
+      - name: Sign SHA256SUMS (Ed25519 cli-ota/v1)
+        working-directory: release-assets
+        shell: bash
+        env:
+          OTA_SIGNING_KEY: ${{ secrets.OTA_SIGNING_KEY }}
+          RELEASE_TAG: ${{ needs.prepare-release.outputs.tag }}
+        run: |
+          set +x
+          set -eo pipefail
+          export -n OTA_SIGNING_KEY
+          if [ -z "$OTA_SIGNING_KEY" ]; then
+            echo "::notice::OTA_SIGNING_KEY secret is not configured; publishing release without SHA256SUMS.txt.sig."
+            exit 0
+          fi
+          printf '%s\n' "$OTA_SIGNING_KEY" |
+            node ../tools/sign-release.mjs "$GITHUB_REPOSITORY" "$RELEASE_TAG"
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

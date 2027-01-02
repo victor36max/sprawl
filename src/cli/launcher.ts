@@ -266,6 +266,9 @@ export async function executeLauncherCommand(
             headless: false,
             command: 'launcher',
             channelInfo: startupChannelInfo,
+            ...(options.updateStatePath !== undefined
+              ? { statePath: options.updateStatePath }
+              : {}),
             ...(options.updateFetchImpl !== undefined
               ? { fetchImpl: options.updateFetchImpl }
               : {}),

@@ -5,7 +5,7 @@ import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { z } from 'zod'
 import { formatUpdateResult, handleUpdateCommand } from './command'
-import { isProcessPidAlive, resolveUpdateLockPath } from './state'
+import { isProcessPidAlive } from './state'
 
 const PidPairSchema = z.object({
   child: z.number().int().positive(),
@@ -206,7 +206,7 @@ describe('updater/command', () => {
     expect(res.stdout).toContain('Managed by Homebrew')
   })
 
-  it('aborts an in-flight detached package-manager process tree on SIGINT, releases update.lock, cleans up listeners, and exits 130', async () => {
+  it('aborts an in-flight detached package-manager process tree on SIGINT, cleans up listeners, and exits 130', async () => {
     const dir = makeTempDir()
     const homeDir = path.join(dir, 'home')
     const pidFile = path.join(dir, 'pids-sigint.json')
@@ -233,7 +233,6 @@ describe('updater/command', () => {
     const pids = PidPairSchema.parse(JSON.parse(raw))
     expect(isProcessPidAlive(pids.child)).toBe(true)
     expect(isProcessPidAlive(pids.grand)).toBe(true)
-    expect(existsSync(resolveUpdateLockPath(homeDir))).toBe(true)
     expect(signalTarget.listenerCount('SIGINT')).toBe(1)
     expect(signalTarget.listenerCount('SIGTERM')).toBe(1)
 
@@ -243,7 +242,6 @@ describe('updater/command', () => {
     expect(res.exitCode).toBe(130)
     expect(res.stdout).toBe('')
     expect(res.stderr).toContain('SIGINT')
-    expect(existsSync(resolveUpdateLockPath(homeDir))).toBe(false)
     expect(signalTarget.listenerCount('SIGINT')).toBe(0)
     expect(signalTarget.listenerCount('SIGTERM')).toBe(0)
     expect(await waitUntilPidDead(pids.child)).toBe(true)
@@ -275,7 +273,7 @@ describe('updater/command', () => {
 
     const raw = await waitForFile(pidFile)
     const pids = PidPairSchema.parse(JSON.parse(raw))
-    expect(existsSync(resolveUpdateLockPath(homeDir))).toBe(true)
+    expect(isProcessPidAlive(pids.child)).toBe(true)
 
     signalTarget.emit('SIGTERM')
     const sigtermRes = await sigtermPromise
@@ -287,7 +285,6 @@ describe('updater/command', () => {
       .parse(JSON.parse(sigtermRes.stdout))
     expect(parsed.status).toBe('skipped')
     expect(parsed.reason).toContain('SIGTERM')
-    expect(existsSync(resolveUpdateLockPath(homeDir))).toBe(false)
     expect(signalTarget.listenerCount('SIGINT')).toBe(0)
     expect(signalTarget.listenerCount('SIGTERM')).toBe(0)
     expect(await waitUntilPidDead(pids.child)).toBe(true)
@@ -321,7 +318,6 @@ describe('updater/command', () => {
 
     expect(callerRes.exitCode).toBe(0)
     expect(callerRes.stdout).toContain('Update check aborted')
-    expect(existsSync(resolveUpdateLockPath(homeDir))).toBe(false)
     expect(signalTarget.listenerCount('SIGINT')).toBe(0)
     expect(signalTarget.listenerCount('SIGTERM')).toBe(0)
     expect(await waitUntilPidDead(pids2.child)).toBe(true)

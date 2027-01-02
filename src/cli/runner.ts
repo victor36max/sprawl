@@ -46,7 +46,6 @@ import {
 import {
   createTuiUpdatePoller,
   detectInstallChannel,
-  registerActiveRun,
   relaunchUpdatedExecutable,
   type InstallChannelDetection,
   type RelaunchExecutableFn,
@@ -88,6 +87,7 @@ export interface ExecuteCliRunOptions {
   readonly disableAutoUpdate?: boolean
   readonly updatePollIntervalMs?: number
   readonly updateChannelInfo?: InstallChannelDetection
+  readonly updateStatePath?: string
   readonly detectUpdateChannel?: () => InstallChannelDetection
   readonly updateFetchImpl?: typeof fetch
   readonly onOrchestratorCreated?: (orchestrator: SwarmOrchestrator) => void
@@ -426,43 +426,23 @@ async function runOrchestratorWithUi(params: {
     !useHeadless &&
     persistedRun !== null &&
     isTerminalRunStatus(persistedRun.status)
-  const activeRunOptions = options.homeDir !== undefined ? { homeDir: options.homeDir } : {}
-  let unregisterActiveRun: (() => void) | null = reopenTerminalInPostCompletion
-    ? null
-    : registerActiveRun(runId, activeRunOptions)
-  const activeRunTracker = {
-    pause(): void {
-      unregisterActiveRun?.()
-      unregisterActiveRun = null
-    },
-    resume(): void {
-      if (unregisterActiveRun === null) {
-        unregisterActiveRun = registerActiveRun(runId, activeRunOptions)
-      }
-    },
-  }
 
-  try {
-    return await executeOrchestratorWithUiBody({
-      runId,
-      ...(prompt !== undefined ? { prompt } : {}),
-      resume,
-      ...(followUp !== undefined ? { followUp } : {}),
-      store,
-      detection,
-      runDir,
-      config,
-      command,
-      options,
-      useHeadless,
-      ...(reopenTerminalInPostCompletion && persistedRun !== null
-        ? { terminalRunToHydrate: persistedRun }
-        : {}),
-      activeRunTracker,
-    })
-  } finally {
-    activeRunTracker.pause()
-  }
+  return executeOrchestratorWithUiBody({
+    runId,
+    ...(prompt !== undefined ? { prompt } : {}),
+    resume,
+    ...(followUp !== undefined ? { followUp } : {}),
+    store,
+    detection,
+    runDir,
+    config,
+    command,
+    options,
+    useHeadless,
+    ...(reopenTerminalInPostCompletion && persistedRun !== null
+      ? { terminalRunToHydrate: persistedRun }
+      : {}),
+  })
 }
 
 async function executeOrchestratorWithUiBody(params: {
@@ -478,7 +458,6 @@ async function executeOrchestratorWithUiBody(params: {
   readonly options: ExecuteCliRunOptions
   readonly useHeadless: boolean
   readonly terminalRunToHydrate?: RunRecord
-  readonly activeRunTracker: { pause(): void; resume(): void }
 }): Promise<ExecuteCliRunResult> {
   const {
     runId,
@@ -493,7 +472,6 @@ async function executeOrchestratorWithUiBody(params: {
     options,
     useHeadless,
     terminalRunToHydrate,
-    activeRunTracker,
   } = params
   const runDirPath = runDir.runDir
 
@@ -650,6 +628,7 @@ async function executeOrchestratorWithUiBody(params: {
           ...(options.updateChannelInfo !== undefined
             ? { channelInfo: options.updateChannelInfo }
             : {}),
+          ...(options.updateStatePath !== undefined ? { statePath: options.updateStatePath } : {}),
           ...(options.updateFetchImpl !== undefined ? { fetchImpl: options.updateFetchImpl } : {}),
           ...(options.updatePollIntervalMs !== undefined
             ? { pollIntervalMs: options.updatePollIntervalMs }
@@ -731,8 +710,6 @@ async function executeOrchestratorWithUiBody(params: {
         }
       }
 
-      // Release active-run registration while idle in post-completion so background OTA can swap cleanly.
-      activeRunTracker.pause()
       tuiBridge.enterPostCompletion(result)
       const nextAction = await tuiBridge.waitForPostCompletionAction()
       if (nextAction.kind === 'reload') {
@@ -769,7 +746,6 @@ async function executeOrchestratorWithUiBody(params: {
         }
       }
 
-      activeRunTracker.resume()
       tuiBridge.beginFollowUp()
       result = await orchestrator.followUp(nextAction.message)
     }

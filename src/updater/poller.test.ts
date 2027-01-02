@@ -1,16 +1,9 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, rmSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { z } from 'zod'
 import { createTuiUpdatePoller } from './poller'
-import { runPackageManagerCommand } from './process'
-import { isProcessPidAlive, resolveUpdateLockPath, writeUpdateState } from './state'
-
-const PidPairSchema = z.object({
-  child: z.number().int().positive(),
-  grand: z.number().int().positive(),
-})
+import { resolveOtaStatePath, writeCliOtaState } from './state'
 
 const tempDirs: string[] = []
 
@@ -18,31 +11,6 @@ function makeTempDir(): string {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'sprawl-poller-test-'))
   tempDirs.push(dir)
   return dir
-}
-
-async function waitForFile(filePath: string, timeoutMs = 4_000): Promise<string> {
-  const deadline = Date.now() + timeoutMs
-  while (Date.now() < deadline) {
-    if (existsSync(filePath)) {
-      const text = readFileSync(filePath, 'utf8').trim()
-      if (text.length > 0) {
-        return text
-      }
-    }
-    await new Promise((resolve) => setTimeout(resolve, 25))
-  }
-  throw new Error(`Timed out waiting for ${filePath}`)
-}
-
-async function waitUntilPidDead(pid: number, timeoutMs = 3_000): Promise<boolean> {
-  const deadline = Date.now() + timeoutMs
-  while (Date.now() < deadline) {
-    if (!isProcessPidAlive(pid)) {
-      return true
-    }
-    await new Promise((resolve) => setTimeout(resolve, 25))
-  }
-  return !isProcessPidAlive(pid)
 }
 
 afterEach(() => {
@@ -55,20 +23,21 @@ afterEach(() => {
 })
 
 describe('updater/poller', () => {
-  it('refreshes live disk state for matching channel and blocks cross-channel or non-updatable leakage', async () => {
+  it('reads cli-ota statePath for matching install namespace and isolates other channels', async () => {
     const home = makeTempDir()
-    writeUpdateState(
-      {
-        last_checked_at: new Date().toISOString(),
-        latest_version: '0.36.0',
-        staged_version: '0.36.0',
-        channel: 'standalone',
-        last_error: null,
-      },
-      home,
-    )
+    const standaloneChannel = {
+      channel: 'standalone' as const,
+      binaryPath: '/usr/local/bin/sprawl',
+    }
+    const standaloneStatePath = resolveOtaStatePath(standaloneChannel, { homeDir: home })!
+    writeCliOtaState(standaloneStatePath, {
+      checkedAt: Date.now(),
+      status: 'updated',
+      latestVersion: '0.36.0',
+      reason: null,
+    })
 
-    // dev, unknown, and mismatched npm channels must NEVER expose standalone's staged notice
+    // dev, ephemeral, unknown, and npm have different (or null) cli-ota statePaths
     for (const channel of ['dev', 'ephemeral', 'unknown', 'npm'] as const) {
       const gatedPoller = createTuiUpdatePoller({
         currentVersion: '0.33.0',
@@ -83,7 +52,34 @@ describe('updater/poller', () => {
       await gatedPoller.stop()
     }
 
-    // Matching channel picks up staged update and deduplicates onNoticeChange
+    // Matching standalone channel immediately sees staged update and reconciles away once updated
+    const matchingPoller = createTuiUpdatePoller({
+      currentVersion: '0.33.0',
+      homeDir: home,
+      env: { SPRAWL_NO_AUTO_UPDATE: '1' },
+      isTty: true,
+      channelInfo: standaloneChannel,
+      pollIntervalMs: 0,
+    })
+    expect(matchingPoller.getNotice()).toEqual({
+      kind: 'staged',
+      version: '0.36.0',
+      channel: 'standalone',
+    })
+    await matchingPoller.stop()
+
+    const alreadyUpdatedPoller = createTuiUpdatePoller({
+      currentVersion: '0.36.0',
+      homeDir: home,
+      env: { SPRAWL_NO_AUTO_UPDATE: '1' },
+      isTty: true,
+      channelInfo: standaloneChannel,
+      pollIntervalMs: 0,
+    })
+    expect(alreadyUpdatedPoller.getNotice()).toBeNull()
+    await alreadyUpdatedPoller.stop()
+
+    // Deduplicates onNoticeChange when disk updates
     const home2 = makeTempDir()
     const onNoticeChange = vi.fn()
     const poller = createTuiUpdatePoller({
@@ -97,16 +93,13 @@ describe('updater/poller', () => {
     })
     expect(poller.getNotice()).toBeNull()
 
-    writeUpdateState(
-      {
-        last_checked_at: new Date().toISOString(),
-        latest_version: '0.36.0',
-        staged_version: '0.36.0',
-        channel: 'bun',
-        last_error: null,
-      },
-      home2,
-    )
+    const bunStatePath = resolveOtaStatePath({ channel: 'bun' }, { homeDir: home2 })!
+    writeCliOtaState(bunStatePath, {
+      checkedAt: Date.now(),
+      status: 'updated',
+      latestVersion: '0.36.0',
+      reason: null,
+    })
     const refreshed = poller.refreshFromDisk()
     expect(refreshed?.kind).toBe('staged')
     expect(refreshed?.version).toBe('0.36.0')
@@ -115,7 +108,7 @@ describe('updater/poller', () => {
     await poller.stop()
   })
 
-  it('aborts an in-flight network fetch promptly when stop() is called', async () => {
+  it('refreshes passive availability via read-only checkUpdate when 4h TTL is due and aborts promptly on stop()', async () => {
     const home = makeTempDir()
     let sawFetchStarted!: () => void
     const fetchStarted = new Promise<void>((resolve) => {
@@ -130,7 +123,7 @@ describe('updater/poller', () => {
       isTty: true,
       command: 'launcher',
       channelInfo: { channel: 'npm' },
-      pollIntervalMs: 60_000,
+      pollIntervalMs: 0,
       fetchImpl: async (_input: string | URL | Request, init?: RequestInit): Promise<Response> => {
         sawFetchStarted()
         return await new Promise<Response>((_resolve, reject) => {
@@ -146,62 +139,54 @@ describe('updater/poller', () => {
       },
     })
 
+    const pollPromise = poller.pollNow()
     await fetchStarted
     await poller.stop()
+    await pollPromise
 
     expect(fetchSignalAborted).toBe(true)
-    expect(existsSync(resolveUpdateLockPath(home))).toBe(false)
-  }, 10_000)
 
-  it('tears down an in-flight detached package-manager process group (SIGTERM -> SIGKILL) and releases update.lock on stop()', async () => {
-    const dir = makeTempDir()
-    const home = path.join(dir, 'home')
-    const pidFile = path.join(dir, 'pm-pids.json')
-    const scriptPath = path.join(dir, 'stubborn-pm.mjs')
-    writeFileSync(
-      scriptPath,
-      `import { spawn } from 'node:child_process'
-import { writeFileSync } from 'node:fs'
-process.on('SIGTERM', () => {})
-const grand = spawn(
-  process.execPath,
-  ['-e', "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000)"],
-  { stdio: 'ignore' },
-)
-writeFileSync(${JSON.stringify(pidFile)}, JSON.stringify({ child: process.pid, grand: grand.pid }), 'utf8')
-setInterval(() => {}, 1000)
-`,
-      'utf8',
-    )
-
-    const poller = createTuiUpdatePoller({
+    // When a newer version is returned by read-only checkUpdate, surfaces 'available' notice
+    const onNoticeChange = vi.fn()
+    const home2 = makeTempDir()
+    const availPoller = createTuiUpdatePoller({
       currentVersion: '0.33.0',
-      homeDir: home,
+      homeDir: home2,
       env: {},
       isTty: true,
       command: 'run',
       channelInfo: { channel: 'npm' },
-      pollIntervalMs: 60_000,
-      killGraceMs: 150,
+      pollIntervalMs: 0,
       fetchImpl: async () =>
-        new Response(JSON.stringify({ name: 'sprawl', version: '0.34.0' }), {
+        new Response(JSON.stringify({ name: 'sprawl', version: '0.35.0' }), {
           status: 200,
           headers: { 'content-type': 'application/json' },
         }),
-      runPackageManagerFn: (_cmd, opts) =>
-        runPackageManagerCommand([process.execPath, scriptPath], opts),
+      onNoticeChange,
     })
 
-    const raw = await waitForFile(pidFile)
-    const pids = PidPairSchema.parse(JSON.parse(raw))
-    expect(isProcessPidAlive(pids.child)).toBe(true)
-    expect(isProcessPidAlive(pids.grand)).toBe(true)
-    expect(existsSync(resolveUpdateLockPath(home))).toBe(true)
+    const notice = await availPoller.pollNow()
+    expect(notice).toEqual({
+      kind: 'available',
+      version: '0.35.0',
+      channel: 'npm',
+      upgradeHint: 'npm install -g sprawl@0.35.0',
+    })
+    expect(onNoticeChange).toHaveBeenCalledTimes(1)
 
-    await poller.stop()
-
-    expect(await waitUntilPidDead(pids.child)).toBe(true)
-    expect(await waitUntilPidDead(pids.grand)).toBe(true)
-    expect(existsSync(resolveUpdateLockPath(home))).toBe(false)
-  }, 15_000)
+    // Disk 'staged' upgrade overrides in-memory 'available'
+    const npmStatePath = resolveOtaStatePath({ channel: 'npm' }, { homeDir: home2 })!
+    writeCliOtaState(npmStatePath, {
+      checkedAt: Date.now(),
+      status: 'updated',
+      latestVersion: '0.35.0',
+      reason: null,
+    })
+    expect(availPoller.refreshFromDisk()).toEqual({
+      kind: 'staged',
+      version: '0.35.0',
+      channel: 'npm',
+    })
+    await availPoller.stop()
+  }, 10_000)
 })

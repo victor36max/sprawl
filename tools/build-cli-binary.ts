@@ -87,12 +87,17 @@ const pkg = PackageJsonSchema.parse(
 
 mkdirSync(dirname(outfile), { recursive: true })
 
+const buildPublicKey = process.env['SPRAWL_OTA_PUBLIC_KEY']?.trim()
+
 const buildArgs = [
   'build',
   entry,
   '--compile',
   '--define',
   'SPRAWL_STANDALONE_BUILD=true',
+  ...(buildPublicKey !== undefined && buildPublicKey.length > 0
+    ? ['--define', `SPRAWL_OTA_PUBLIC_KEY_DEFINE=${JSON.stringify(`${buildPublicKey}\n`)}`]
+    : []),
   ...(target !== undefined ? [`--target=${target}`] : []),
   '--outfile',
   outfile,
