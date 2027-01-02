@@ -28,7 +28,42 @@ const AUTO_UPDATE_BLOCKED_COMMANDS = new Set([
   'help',
 ])
 
-const AUTO_UPDATE_ELIGIBLE_COMMANDS = new Set(['run', 'resume', 'follow-up'])
+const AUTO_UPDATE_ELIGIBLE_COMMANDS = new Set(['run', 'resume'])
+
+const THEME_VALUES = new Set(['auto', 'dark', 'light'])
+
+const RUN_ZERO_ARG_FLAGS = new Set([
+  '-h',
+  '--help',
+  '--sandbox',
+  '--no-sandbox',
+  '--headless',
+  '--no-headless',
+  '--json',
+])
+
+const RUN_NUMERIC_VALUE_FLAGS = new Set([
+  '-n',
+  '--max-branch',
+  '--branch-factor',
+  '--max-depth',
+  '--max-agents',
+  '--max-concurrent',
+  '--max-time',
+  '--max-cost',
+])
+
+const DIRECT_RUN_STRING_VALUE_FLAGS = new Set([
+  '--workspace-mode',
+  '--theme',
+  '--model',
+  '--thinking',
+  '--effort',
+  '--output',
+  '--format',
+])
+
+const NEGATIVE_NUMBER_RE = /^-(?:\d+(?:\.\d+)?|\.\d+)$/
 
 export type AutoUpdateEntryKind = 'cli' | 'ctl'
 
@@ -122,89 +157,219 @@ export function shouldAutoCheckUpdate(options: AutoUpdateGateOptions = {}): bool
   return true
 }
 
-function parseOptionalBoolFlag(raw: string): boolean | null {
-  const normalized = raw.trim().toLowerCase()
-  if (normalized === 'true' || normalized === '1' || normalized === 'yes') {
-    return true
+function isOptionLike(token: string): boolean {
+  return token === '--' || (token.startsWith('-') && token.length > 1)
+}
+
+function splitOptionToken(token: string): { readonly flag: string; readonly inlineValue?: string } {
+  const eqIndex = token.indexOf('=')
+  if (eqIndex === -1) {
+    return { flag: token }
   }
-  if (normalized === 'false' || normalized === '0' || normalized === 'no') {
-    return false
+  return {
+    flag: token.slice(0, eqIndex),
+    inlineValue: token.slice(eqIndex + 1),
   }
-  return null
+}
+
+function isDirectRunOptionFlag(flag: string): boolean {
+  return (
+    RUN_ZERO_ARG_FLAGS.has(flag) ||
+    RUN_NUMERIC_VALUE_FLAGS.has(flag) ||
+    DIRECT_RUN_STRING_VALUE_FLAGS.has(flag) ||
+    flag === '--pool'
+  )
+}
+
+function isAllowedRunOrResumeFlag(flag: string, mode: 'run' | 'resume'): boolean {
+  return isDirectRunOptionFlag(flag) || (mode === 'resume' && flag === '--follow-up')
 }
 
 function inspectCliArgvEligibility(argv: readonly string[]): {
   readonly command: string | undefined
-  readonly machineOrQuiet: boolean
+  readonly eligible: boolean
 } {
-  let command: string | undefined
-  let headless = false
-  let json = false
-  let hasFormat = false
-  let hasHelpOrVersion = false
+  if (argv.length === 0) {
+    return { command: 'launcher', eligible: true }
+  }
 
-  for (let i = 0; i < argv.length; i += 1) {
-    const token = argv[i]
+  let startIndex = 0
+  while (startIndex < argv.length) {
+    const token = argv[startIndex]
     if (token === undefined) {
       break
     }
-    if (token === '--') {
+    const { flag, inlineValue } = splitOptionToken(token)
+    if (flag !== '--theme') {
       break
     }
-    if (token === '-h' || token === '--help' || token === '-v' || token === '--version') {
-      hasHelpOrVersion = true
+    let rawTheme: string
+    if (inlineValue !== undefined) {
+      rawTheme = inlineValue
+      startIndex += 1
+    } else {
+      const next = argv[startIndex + 1]
+      if (next === undefined || isOptionLike(next)) {
+        return { command: undefined, eligible: false }
+      }
+      rawTheme = next
+      startIndex += 2
+    }
+    if (!THEME_VALUES.has(rawTheme.trim())) {
+      return { command: undefined, eligible: false }
+    }
+  }
+
+  if (startIndex >= argv.length) {
+    return { command: 'launcher', eligible: true }
+  }
+
+  const rest = argv.slice(startIndex)
+  const first = rest[0]
+  if (first === undefined) {
+    return { command: 'launcher', eligible: true }
+  }
+  if (first === '-h' || first === '--help') {
+    return { command: 'help', eligible: false }
+  }
+  if (first === '-v' || first === '--version') {
+    return { command: 'version', eligible: false }
+  }
+  if (rest.length === 1 && first === '--headless') {
+    return { command: 'help', eligible: false }
+  }
+  if (AUTO_UPDATE_BLOCKED_COMMANDS.has(first)) {
+    return { command: first, eligible: false }
+  }
+
+  let mode: 'run' | 'resume'
+  let scanArgs: readonly string[]
+  if (AUTO_UPDATE_ELIGIBLE_COMMANDS.has(first)) {
+    mode = first === 'resume' ? 'resume' : 'run'
+    scanArgs = rest.slice(1)
+  } else {
+    const { flag: firstFlag } = splitOptionToken(first)
+    if (first !== '--' && isOptionLike(first) && !isDirectRunOptionFlag(firstFlag)) {
+      return { command: undefined, eligible: false }
+    }
+    mode = 'run'
+    scanArgs = rest
+  }
+
+  let headless = false
+  let json = false
+  let hasFormat = false
+  let hasHelp = false
+  let hasNonEmptyPositional = false
+  let afterDoubleDash = false
+
+  for (let i = 0; i < scanArgs.length; i += 1) {
+    const token = scanArgs[i]
+    if (token === undefined) {
+      break
+    }
+    if (afterDoubleDash) {
+      if (token.trim().length > 0) {
+        hasNonEmptyPositional = true
+      }
       continue
     }
-    if (token === '--headless') {
+    if (token === '--') {
+      afterDoubleDash = true
+      continue
+    }
+    if (!isOptionLike(token)) {
+      if (token.trim().length > 0) {
+        hasNonEmptyPositional = true
+      }
+      continue
+    }
+
+    const { flag, inlineValue } = splitOptionToken(token)
+    if (!isAllowedRunOrResumeFlag(flag, mode)) {
+      return { command: mode, eligible: false }
+    }
+
+    if (flag === '-h' || flag === '--help') {
+      if (inlineValue !== undefined) {
+        return { command: mode, eligible: false }
+      }
+      hasHelp = true
+      continue
+    }
+    if (flag === '--headless') {
+      if (inlineValue !== undefined) {
+        return { command: mode, eligible: false }
+      }
       headless = true
       continue
     }
-    if (token === '--no-headless') {
+    if (flag === '--no-headless') {
+      if (inlineValue !== undefined) {
+        return { command: mode, eligible: false }
+      }
       headless = false
       continue
     }
-    if (token.startsWith('--headless=')) {
-      const parsed = parseOptionalBoolFlag(token.slice('--headless='.length))
-      if (parsed !== null) {
-        headless = parsed
+    if (flag === '--json') {
+      if (inlineValue !== undefined) {
+        return { command: mode, eligible: false }
       }
-      continue
-    }
-    if (token === '--json') {
       json = true
       continue
     }
-    if (token.startsWith('--json=')) {
-      const parsed = parseOptionalBoolFlag(token.slice('--json='.length))
-      if (parsed !== null) {
-        json = parsed
+    if (flag === '--sandbox' || flag === '--no-sandbox') {
+      if (inlineValue !== undefined) {
+        return { command: mode, eligible: false }
       }
       continue
     }
-    if (token === '--format' || token.startsWith('--format=')) {
+    if (flag === '--format') {
       hasFormat = true
-      if (token === '--format') {
+      if (inlineValue === undefined) {
+        const next = scanArgs[i + 1]
+        if (next === undefined || isOptionLike(next)) {
+          return { command: mode, eligible: false }
+        }
         i += 1
       }
       continue
     }
-    if (command === undefined) {
-      if (token === '--theme') {
+    if (flag === '--pool') {
+      if (inlineValue === undefined) {
+        const next = scanArgs[i + 1]
+        if (next === undefined || isOptionLike(next)) {
+          return { command: mode, eligible: false }
+        }
         i += 1
-        continue
       }
-      if (token.startsWith('--theme=')) {
-        continue
+      continue
+    }
+    if (RUN_NUMERIC_VALUE_FLAGS.has(flag)) {
+      if (inlineValue === undefined) {
+        const next = scanArgs[i + 1]
+        if (next === undefined || (isOptionLike(next) && !NEGATIVE_NUMBER_RE.test(next))) {
+          return { command: mode, eligible: false }
+        }
+        i += 1
       }
-      if (!token.startsWith('-')) {
-        command = token
+      continue
+    }
+    if (DIRECT_RUN_STRING_VALUE_FLAGS.has(flag) || (mode === 'resume' && flag === '--follow-up')) {
+      if (inlineValue === undefined) {
+        const next = scanArgs[i + 1]
+        if (next === undefined || isOptionLike(next)) {
+          return { command: mode, eligible: false }
+        }
+        i += 1
       }
+      continue
     }
   }
 
   return {
-    command,
-    machineOrQuiet: headless || json || hasFormat || hasHelpOrVersion,
+    command: mode,
+    eligible: hasNonEmptyPositional && !headless && !json && !hasFormat && !hasHelp,
   }
 }
 
@@ -219,10 +384,7 @@ export function shouldEnableAutoUpdateForArgv(
     return false
   }
   const inspected = inspectCliArgvEligibility(argv)
-  if (inspected.machineOrQuiet) {
-    return false
-  }
-  if (inspected.command !== undefined && !AUTO_UPDATE_ELIGIBLE_COMMANDS.has(inspected.command)) {
+  if (!inspected.eligible) {
     return false
   }
   return shouldAutoCheckUpdate({

@@ -347,16 +347,23 @@ export async function executeUpdateOperation(
     }
   }
 
-  const installDir = resolveOtaInstallDir(channelInfo, {
-    ...(options.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
-    ...(options.cacheDir !== undefined ? { cacheDir: options.cacheDir } : {}),
-  })
+  const installDir =
+    options.statePath !== undefined
+      ? path.dirname(options.statePath)
+      : resolveOtaInstallDir(channelInfo, {
+          ...(options.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
+          ...(options.cacheDir !== undefined ? { cacheDir: options.cacheDir } : {}),
+        })
+
+  const explicitLockCacheDir =
+    options.cacheDir ??
+    (options.statePath !== undefined ? path.dirname(path.dirname(options.statePath)) : undefined)
 
   // Hold an exclusive lock for the entire explicit update (required by cli-ota.applyUpdate
   // and needed to serialize global npm/bun/pnpm upgrades across concurrent `sprawl update` runs).
   const explicitLock = acquireExplicitUpdateLock(channelInfo, {
     ...(options.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
-    ...(options.cacheDir !== undefined ? { cacheDir: options.cacheDir } : {}),
+    ...(explicitLockCacheDir !== undefined ? { cacheDir: explicitLockCacheDir } : {}),
     ...(options.currentPid !== undefined ? { currentPid: options.currentPid } : {}),
     nowMs,
     ...(options.isProcessAlive !== undefined ? { isProcessAlive: options.isProcessAlive } : {}),

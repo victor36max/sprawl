@@ -373,6 +373,43 @@ describe('updater/worker', () => {
       isProcessAlive: (pid) => pid === 88888,
     })
     expect(locked.status).toBe('locked')
+
+    // 3. Passing a custom options.statePath derives installDir from path.dirname(options.statePath)
+    const customCacheDir = path.join(dir, 'custom-ota-cache')
+    const customInstallDir = path.join(customCacheDir, 'custom-install-namespace')
+    const customStatePath = path.join(customInstallDir, 'result.json')
+    mkdirSync(customInstallDir, { recursive: true, mode: 0o700 })
+    const customSessionPath = path.join(customInstallDir, 'session-55555-custom-uuid')
+    writeFileSync(customSessionPath, '', 'utf8')
+
+    const customDeferred = await executeUpdateOperation({
+      currentVersion: '0.33.0',
+      mode: 'explicit',
+      statePath: customStatePath,
+      channelInfo,
+      currentPid: 11111,
+      isProcessAlive: (pid) => pid === 55555,
+      fetchImpl: async () =>
+        new Response(null, {
+          status: 302,
+          headers: { location: 'https://github.com/victor36max/sprawl/releases/tag/v0.34.0' },
+        }),
+    })
+    expect(customDeferred.status).toBe('deferred')
+    expect(customDeferred.latestVersion).toBe('0.34.0')
+    rmSync(customSessionPath)
+
+    const customWorkerDir = path.join(customInstallDir, 'worker')
+    mkdirSync(customWorkerDir, { recursive: true, mode: 0o700 })
+    writeFileSync(path.join(customWorkerDir, 'active-66666--launch-1-uuid'), '', 'utf8')
+    const customLocked = await executeUpdateOperation({
+      currentVersion: '0.33.0',
+      mode: 'explicit',
+      statePath: customStatePath,
+      channelInfo,
+      isProcessAlive: (pid) => pid === 66666,
+    })
+    expect(customLocked.status).toBe('locked')
   })
 
   it('surfaces clear manual guidance on leftover .ota.tmp conflict, non-writable dir, and Windows standalone', async () => {

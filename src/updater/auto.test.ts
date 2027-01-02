@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process'
+import { spawn, type ChildProcess } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import {
   chmodSync,
@@ -32,6 +32,7 @@ import { formatReloadHandoffMessage } from './process'
 import {
   hasActiveCliOtaWorker,
   hasOtherLiveCliOtaSessions,
+  isProcessPidAlive,
   readCliOtaState,
   resolveOtaCacheDir,
   resolveOtaInstallDir,
@@ -55,6 +56,96 @@ async function waitUntil(predicate: () => boolean, timeoutMs = 8_000): Promise<v
     await new Promise((resolve) => setTimeout(resolve, 40))
   }
   throw new Error('Timed out waiting for cli-ota lifecycle condition')
+}
+
+function signalProcessOrGroup(pid: number, signal: NodeJS.Signals, processGroup: boolean): void {
+  if (processGroup) {
+    try {
+      process.kill(-pid, signal)
+      return
+    } catch {
+      // Fall back to signaling the PID directly if it is not a process-group leader.
+    }
+  }
+  try {
+    process.kill(pid, signal)
+  } catch {
+    // Process already exited.
+  }
+}
+
+async function terminatePidGracefully(
+  pid: number,
+  options: { readonly graceMs?: number; readonly processGroup?: boolean } = {},
+): Promise<void> {
+  if (!Number.isSafeInteger(pid) || pid <= 0 || pid === process.pid || !isProcessPidAlive(pid)) {
+    return
+  }
+  const graceMs = options.graceMs ?? 500
+  const processGroup = options.processGroup ?? false
+  signalProcessOrGroup(pid, 'SIGTERM', processGroup)
+  const deadline = Date.now() + graceMs
+  while (Date.now() < deadline) {
+    if (!isProcessPidAlive(pid)) {
+      return
+    }
+    await new Promise((resolve) => setTimeout(resolve, 25))
+  }
+  if (isProcessPidAlive(pid)) {
+    signalProcessOrGroup(pid, 'SIGKILL', processGroup)
+    const killDeadline = Date.now() + 500
+    while (Date.now() < killDeadline && isProcessPidAlive(pid)) {
+      await new Promise((resolve) => setTimeout(resolve, 20))
+    }
+  }
+}
+
+async function terminateChildGracefully(child: ChildProcess, graceMs = 500): Promise<void> {
+  if (child.exitCode !== null || child.signalCode !== null) {
+    return
+  }
+  const exited = new Promise<void>((resolve) => {
+    child.once('exit', () => resolve())
+  })
+  try {
+    child.kill('SIGTERM')
+  } catch {
+    return
+  }
+  await Promise.race([exited, new Promise((resolve) => setTimeout(resolve, graceMs))])
+  if (child.exitCode === null && child.signalCode === null) {
+    try {
+      child.kill('SIGKILL')
+    } catch {
+      return
+    }
+    await Promise.race([exited, new Promise((resolve) => setTimeout(resolve, 500))])
+  }
+}
+
+function collectWorkerPids(installDir: string): number[] {
+  const workerDir = path.join(installDir, 'worker')
+  if (!existsSync(workerDir)) {
+    return []
+  }
+  const pids = new Set<number>()
+  for (const name of readdirSync(workerDir)) {
+    const [phase, pidRaw, managerRaw] = name.split('-')
+    if (phase !== 'active' && phase !== 'commit') {
+      continue
+    }
+    const pid = Number(pidRaw)
+    if (Number.isSafeInteger(pid) && pid > 0 && pid !== process.pid) {
+      pids.add(pid)
+    }
+    if (phase === 'commit' && managerRaw !== undefined && managerRaw.length > 0) {
+      const managerPid = Number(managerRaw)
+      if (Number.isSafeInteger(managerPid) && managerPid > 0 && managerPid !== process.pid) {
+        pids.add(managerPid)
+      }
+    }
+  }
+  return [...pids]
 }
 
 const tempDirs: string[] = []
@@ -94,15 +185,26 @@ describe('updater/auto', () => {
     ).toBe(false)
     expect(isAutoUpdateDisabledByEnv({ CI: '', CLI_OTA_DISABLE: '   ' })).toBe(false)
 
-    // Eligible interactive foreground launches
+    // Eligible interactive foreground launches (Launcher, direct prompt, direct-run flags, run, resume)
     for (const argv of [
       [],
       ['--theme', 'dark'],
       ['--theme=light'],
+      ['Why did checkout double-charge?'],
+      ['Fix', 'the', 'flaky', 'login', 'test'],
+      ['-n', '3', 'Why did checkout double-charge?'],
+      ['--model', 'agy=opus', 'Why did checkout double-charge?'],
+      ['--pool', 'agy', 'pi', 'Why did checkout double-charge?'],
+      ['--pool=agy,pi', '--output', './out', 'Why did checkout double-charge?'],
+      ['--max-depth', '2', '--max-agents=12', '--thinking', 'agy=high', 'Fix bug'],
+      ['--workspace-mode', 'worktree', '--sandbox', 'Fix bug'],
+      ['--theme', 'dark', 'Fix', 'the', 'bug'],
+      ['--', '-weird prompt'],
+      ['--', '--headless', 'prompt'],
       ['run', 'Investigate bug'],
       ['run', 'Investigate --headless bug'],
       ['resume', 'run-123'],
-      ['follow-up', 'run-123', 'Continue'],
+      ['resume', 'run-123', '--follow-up', 'Continue'],
       ['run', 'Prompt', '--headless', '--no-headless'],
     ]) {
       expect(
@@ -115,7 +217,7 @@ describe('updater/auto', () => {
       ).toBe(true)
     }
 
-    // Quiet / helper / machine invocations must pass enabled: false
+    // Quiet / helper / machine / invalid invocations must pass enabled: false
     for (const argv of [
       ['ctl', 'post-message'],
       ['status'],
@@ -128,12 +230,29 @@ describe('updater/auto', () => {
       ['-v'],
       ['--help'],
       ['-h'],
+      ['--headless'],
+      ['--theme', 'dark', 'status'],
+      ['--theme', 'invalid'],
+      ['Why did checkout double-charge?', '--headless'],
+      ['--headless', '--output', './out', 'Audit memory leaks'],
+      ['-n', '3', 'Fix bug', '--json'],
+      ['Fix bug', '--format', 'text'],
+      ['Fix bug', '--help'],
       ['run', 'Prompt', '--headless'],
       ['run', 'Prompt', '--headless=true'],
       ['run', 'Prompt', '--json'],
       ['run', 'Prompt', '--format', 'json'],
       ['run', 'Prompt', '--format=text'],
-      ['unknown-subcommand'],
+      ['resume', 'run-123', '--follow-up', 'Continue', '--headless'],
+      ['--unknown-flag'],
+      ['--unknown-flag', 'Fix bug'],
+      ['--add-agents', '3', 'Fix bug'],
+      ['--follow-up', 'Continue'],
+      ['run', 'Fix bug', '--follow-up', 'Continue'],
+      ['--'],
+      ['-n', '3'],
+      ['--pool', 'agy'],
+      ['   '],
     ]) {
       expect(
         shouldEnableAutoUpdateForArgv('cli', argv, {
@@ -539,8 +658,9 @@ process.stdin.once('end', () => {
       expect(hasOtherLiveCliOtaSessions(installDir, { currentPid: process.pid })).toBe(false)
       expect(hasActiveCliOtaWorker(installDir)).toBe(false)
     } finally {
-      if (child.exitCode === null && child.signalCode === null) {
-        child.kill('SIGKILL')
+      await terminateChildGracefully(child)
+      for (const workerPid of collectWorkerPids(installDir)) {
+        await terminatePidGracefully(workerPid, { processGroup: true })
       }
     }
   }, 15_000)

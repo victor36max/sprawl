@@ -286,4 +286,149 @@ describe('updater/poller', () => {
 
     await poller.stop()
   })
+
+  it('reconciles failed and exiting cli-ota workers on a bounded interval without waiting 30 minutes', async () => {
+    const home = makeTempDir()
+    const channelInfo = {
+      channel: 'standalone' as const,
+      binaryPath: '/usr/local/bin/sprawl',
+    }
+    const installDir = resolveOtaInstallDir(channelInfo, { homeDir: home })!
+    const statePath = resolveOtaStatePath(channelInfo, { homeDir: home })!
+    const workerDir = path.join(installDir, 'worker')
+    mkdirSync(workerDir, { recursive: true, mode: 0o700 })
+    const activeMarker = path.join(workerDir, 'active-51515--launch-1-uuid')
+    writeFileSync(activeMarker, '', 'utf8')
+
+    let workerAlive = true
+    let livenessChecks = 0
+    const observedNotices: Array<{
+      readonly kind: string
+      readonly version: string
+      readonly waitingWorker?: boolean
+    } | null> = []
+
+    const poller = createTuiUpdatePoller({
+      currentVersion: '0.35.0',
+      homeDir: home,
+      env: {},
+      isTty: true,
+      command: 'run',
+      channelInfo,
+      autoUpdateScheduled: true,
+      pollIntervalMs: 30 * 60 * 1000,
+      workerPollIntervalMs: 20,
+      isProcessAlive: (pid) => {
+        livenessChecks += 1
+        return workerAlive && pid === 51515
+      },
+      fetchImpl: async () =>
+        new Response(null, {
+          status: 302,
+          headers: { location: 'https://github.com/victor36max/sprawl/releases/tag/v0.36.0' },
+        }),
+      onNoticeChange: (notice) => {
+        observedNotices.push(
+          notice === null
+            ? null
+            : {
+                kind: notice.kind,
+                version: notice.version,
+                ...(notice.waitingWorker !== undefined
+                  ? { waitingWorker: notice.waitingWorker }
+                  : {}),
+              },
+        )
+      },
+    })
+
+    try {
+      const stagedDeadline = Date.now() + 3_000
+      while (poller.getNotice()?.kind !== 'staged' && Date.now() < stagedDeadline) {
+        await new Promise((resolve) => setTimeout(resolve, 15))
+      }
+      expect(poller.getNotice()).toEqual({
+        kind: 'staged',
+        version: '0.36.0',
+        channel: 'standalone',
+        waitingWorker: true,
+      })
+
+      // Worker fails verification (e.g., bad signature or --version smoke failure), writes status: 'error', and exits
+      workerAlive = false
+      rmSync(activeMarker, { force: true })
+      writeResultFixture(statePath, {
+        checkedAt: Date.now() + 50,
+        status: 'error',
+        reason: 'check-or-stage',
+      })
+
+      // Bounded worker reconciliation timer clears the stale notice automatically (no manual refreshFromDisk/pollNow!)
+      const clearDeadline = Date.now() + 3_000
+      while (poller.getNotice() !== null && Date.now() < clearDeadline) {
+        await new Promise((resolve) => setTimeout(resolve, 15))
+      }
+      expect(poller.getNotice()).toBeNull()
+      expect(observedNotices).toEqual([
+        { kind: 'staged', version: '0.36.0', waitingWorker: true },
+        null,
+      ])
+
+      // Verify the worker reconciliation interval stopped once the worker exited
+      const checksAfterExit = livenessChecks
+      await new Promise((resolve) => setTimeout(resolve, 80))
+      expect(livenessChecks).toBe(checksAfterExit)
+    } finally {
+      await poller.stop()
+    }
+
+    // Also verify automatic downgrade (staged -> available) if worker exits without writing status: 'error'
+    const home2 = makeTempDir()
+    const npmChannel = { channel: 'npm' as const }
+    const npmInstallDir = resolveOtaInstallDir(npmChannel, { homeDir: home2 })!
+    const npmWorkerDir = path.join(npmInstallDir, 'worker')
+    mkdirSync(npmWorkerDir, { recursive: true, mode: 0o700 })
+    writeFileSync(path.join(npmWorkerDir, 'active-61616--launch-2-uuid'), '', 'utf8')
+
+    let npmWorkerAlive = true
+    const npmPoller = createTuiUpdatePoller({
+      currentVersion: '0.35.0',
+      homeDir: home2,
+      env: {},
+      isTty: true,
+      command: 'run',
+      channelInfo: npmChannel,
+      autoUpdateScheduled: true,
+      pollIntervalMs: 30 * 60 * 1000,
+      workerPollIntervalMs: 20,
+      isProcessAlive: (pid) => npmWorkerAlive && pid === 61616,
+      fetchImpl: async () =>
+        new Response(JSON.stringify({ name: 'sprawl', version: '0.36.0' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+    })
+
+    try {
+      const stagedDeadline = Date.now() + 3_000
+      while (npmPoller.getNotice()?.kind !== 'staged' && Date.now() < stagedDeadline) {
+        await new Promise((resolve) => setTimeout(resolve, 15))
+      }
+      expect(npmPoller.getNotice()?.waitingWorker).toBe(true)
+
+      npmWorkerAlive = false
+      const downgradeDeadline = Date.now() + 3_000
+      while (npmPoller.getNotice()?.kind !== 'available' && Date.now() < downgradeDeadline) {
+        await new Promise((resolve) => setTimeout(resolve, 15))
+      }
+      expect(npmPoller.getNotice()).toEqual({
+        kind: 'available',
+        version: '0.36.0',
+        channel: 'npm',
+        upgradeHint: 'npm install -g sprawl@0.36.0',
+      })
+    } finally {
+      await npmPoller.stop()
+    }
+  })
 })

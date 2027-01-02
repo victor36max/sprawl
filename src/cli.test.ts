@@ -551,6 +551,30 @@ describe('sprawl CLI', () => {
     expect(seenCalls[1]?.allowPackageManager).toBe(true)
     expect(seenCalls[1]?.cacheDir).toBe(seenCalls[0]?.cacheDir)
 
+    // 2b. Interactive direct prompt launch enables scheduling
+    const directPrompt = createBufferedCliIo()
+    const directCode = await main(['-n', '3', 'Why did checkout double-charge?'], directPrompt.io, {
+      isInteractiveTty: true,
+      env: {},
+      updateChannelInfo: { channel: 'standalone', binaryPath: '/usr/local/bin/sprawl' },
+      detectAvailable: () => ['agy'],
+      handlers: {
+        run: (cmd) => ({ exitCode: 0, stdout: `ran:${cmd.prompt}\n`, stderr: '' }),
+      },
+      autoUpdateFn: async (opts) => {
+        seenCalls.push({
+          ...(opts.enabled !== undefined ? { enabled: opts.enabled } : {}),
+          channel: opts.channel,
+          ...(opts.verifyArgs !== undefined ? { verifyArgs: opts.verifyArgs } : {}),
+        })
+        return { status: 'scheduled' }
+      },
+    })
+    expect(directCode).toBe(0)
+    expect(directPrompt.stdout).toBe('ran:Why did checkout double-charge?\n')
+    expect(seenCalls[2]?.enabled).toBe(true)
+    expect(seenCalls[2]?.verifyArgs).toEqual(['--version'])
+
     // 3. CLI_OTA_BUSY prints concise stderr message and exits non-zero WITHOUT dispatching
     const busy = createBufferedCliIo()
     let dispatchedOnBusy = false
