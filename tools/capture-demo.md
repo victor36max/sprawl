@@ -1,6 +1,6 @@
 # Record a Sprawl demo
 
-The production dashboard replays a simulated Run. Agent activity, messages and token counts are scripted. No coding agents or paid APIs run.
+The production dashboard replays either a simulated Run or a real historical Run from `.sprawl/runs/<run-id>/`. No coding agents or paid APIs run.
 
 ## Quick start
 
@@ -27,6 +27,31 @@ bun run demo --scenario latency --format mp4
 - `--list` shows scenarios and their frame IDs. The checkout Run investigates a duplicate payment. The latency Run traces a slow orders page.
 - `--format png|mp4|both` selects the files to write. `--frame` selects the PNG and transcript. With `both`, the movie still plays the entire Run.
 - `--out` sets the output directory. Files share the scenario name, so use separate directories to keep multiple stills. Save anything you want to keep outside `dist/` before `bun run build:npm` clears it.
+
+## Replay a historical Run (`--from-run`)
+
+Pass a bare `<run-id>` (searched in `./.sprawl/runs/<run-id>` and `~/.sprawl/runs/<run-id>`), a run directory, or a direct path to `state.db`. Source run directories, `state.db`, and `logs/` are read via a private scratch copy and never mutated.
+
+```sh
+# Live 128×42 terminal timelapse preview (q exits)
+bun tools/demo-run.ts --from-run <run-id|path> --play
+
+# Reading-order plain-text transcript
+bun tools/demo-run.ts --from-run <run-id|path> --transcript
+
+# Capture PNG, transcript, and event-weighted timelapse MP4
+bun run demo --from-run <run-id|path> --format both --out dist/replays
+```
+
+Options for `--from-run` (mutually exclusive with `--scenario`):
+
+- `--duration <seconds>` — Target timelapse length (default `30`). Quiet gaps compress to short ticks (`~250–400ms`), milestones hold `~800–2000ms`, and the closing `[5] Result` holds `~3.5s`, rounded to multiples of `50ms` for 20 fps.
+- `--max-frames <N>` — Upper bound on captured keyframes (default `40`). Structural milestones (opening, cohort spawns, `#dead-ends`, `Falsifier` verdicts, user steers / `ask_user`, `Composed` / `Elite`, final `[5] Result`) are retained first while intermediate JSONL token/activity ticks fill remaining slots.
+- `--tab <chat|findings|dead-ends|result>` — Optional camera override. Defaults to a calm single-track camera: `[1] Chat` auto-scrolled to the latest message/beat, then switching to the top of `[5] Result` when `a0` delivers.
+- `--theme <dark|light>` — Dashboard appearance (default `dark`).
+- `--show-finished` — Keep finished branches expanded during active replay frames (default `false`, matching the live TUI auto-hide behavior behind `▸ N finished`).
+- `--redact` — Apply stricter repo/project path redaction (`<repo>` / `<path>`). Home paths (`/Users/<name>`, `/home/<name>`) are always sanitized to `~` by default.
+- `--out <dir>` — Output directory (default `dist/demo`); files are named `<sanitized-run-id>.png`, `.txt`, and `.mp4`. Adjacent identical frames merge silently during MP4 capture.
 
 ## Write a scenario
 
