@@ -1,4 +1,12 @@
-import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -9,12 +17,15 @@ import {
   SprawlStore,
   type RunDirectory,
 } from '@/store/index'
+import type { ExposureState } from '@/tui/index'
+import { WINNER_PATCH_FILENAME } from '@/workspace/index'
 import {
   coalesceKeyframes,
   createPathSanitizer,
   formatHistoricalTranscript,
   loadHistoricalRunReplay,
   resolveHistoricalRunSource,
+  sanitizeExposureState,
   sanitizeRunFilename,
   type TimelineCandidate,
 } from './from-run'
@@ -315,6 +326,10 @@ function createFixtureHistoricalRun(options: FixtureRunOptions): {
         type: 'tool_call',
         toolName: 'read_file',
         toolSummary: `${rootPath}/src/pay.ts`,
+        toolArgs: {
+          Path: `${rootPath}/src/pay.ts`,
+          extra: ['/home/bob/repro.sh'],
+        },
       }),
       JSON.stringify({
         timestamp: iso(60),
@@ -394,6 +409,37 @@ describe('resolveHistoricalRunSource', () => {
       resolveHistoricalRunSource('does-not-exist', { cwd: projectDir, homeDir }),
     ).toThrow(/Could not find historical run/)
   })
+
+  it('falls through to .sprawl/runs/<id> for bare run IDs when a same-named directory without state.db exists in cwd', () => {
+    const projectDir = makeTempDir('sprawl-bare-shadow-')
+    const homeDir = makeTempDir('sprawl-bare-shadow-home-')
+    const projRun = createFixtureHistoricalRun({
+      runId: 'shadowed-run',
+      baseDir: projectDir,
+      scope: 'project',
+    })
+    const homeRun = createFixtureHistoricalRun({
+      runId: 'home-shadowed-run',
+      baseDir: homeDir,
+      scope: 'home',
+    })
+
+    // Unrelated directories in cwd with the exact same names as the run IDs (no state.db inside)
+    mkdirSync(join(projectDir, 'shadowed-run'), { recursive: true })
+    mkdirSync(join(projectDir, 'home-shadowed-run'), { recursive: true })
+
+    expect(
+      resolveHistoricalRunSource('shadowed-run', { cwd: projectDir, homeDir }).stateDbPath,
+    ).toBe(projRun.runDir.stateDbPath)
+    expect(
+      resolveHistoricalRunSource('home-shadowed-run', { cwd: projectDir, homeDir }).stateDbPath,
+    ).toBe(homeRun.runDir.stateDbPath)
+
+    // Explicit relative paths must still fail fast with a clear missing state.db error
+    expect(() =>
+      resolveHistoricalRunSource('./shadowed-run', { cwd: projectDir, homeDir }),
+    ).toThrow(/does not contain state\.db/)
+  })
 })
 
 describe('createPathSanitizer & sanitizeRunFilename', () => {
@@ -430,6 +476,79 @@ describe('createPathSanitizer & sanitizeRunFilename', () => {
     expect(sanitizeRunFilename('run_2026-11-15.abc')).toBe('run_2026-11-15.abc')
     expect(sanitizeRunFilename('../weird/run id: 42!')).toBe('weird-run-id-42')
     expect(sanitizeRunFilename('...')).toBe('run')
+  })
+
+  it('recursively sanitizes stream entry toolArgs, completion resumeCommand, and Windows nested runDirPath', () => {
+    const sanitize = createPathSanitizer({
+      homeDir: '/Users/alice',
+      rootPath: '/Users/alice/code/secret-app',
+      redact: true,
+    })
+
+    const rawState: ExposureState = {
+      runId: 'r-sanitize',
+      mode: 'repo',
+      status: 'completed',
+      branchFactor: 2,
+      activeSlots: 0,
+      maxConcurrent: 2,
+      totalNodes: 1,
+      maxAgents: 4,
+      currentDepth: 0,
+      maxDepth: 2,
+      elapsedLabel: '10s',
+      agents: [],
+      channelMessages: [],
+      findings: [],
+      deadEnds: [],
+      streamEntries: [
+        {
+          id: 's1',
+          agentId: 'a0',
+          timestamp: '09:00:01',
+          kind: 'tool',
+          eventKind: 'tool_call',
+          text: 'read_file /Users/alice/code/secret-app/src/a.ts',
+          toolName: 'read_file',
+          toolArgs: {
+            Path: '/Users/alice/code/secret-app/src/a.ts',
+            nested: {
+              env: ['/home/bob/.env', '/Users/alice/code/secret-app/config.json'],
+              count: 3,
+              ok: true,
+              empty: null,
+            },
+          },
+        },
+      ],
+      completion: {
+        outcome: 'completed',
+        resumeCommand: 'sprawl resume /Users/alice/code/secret-app/.sprawl/runs/r-sanitize',
+      },
+    }
+
+    const sanitized = sanitizeExposureState(rawState, sanitize)
+    expect(sanitized.streamEntries[0]?.toolArgs).toEqual({
+      Path: '<repo>/src/a.ts',
+      nested: {
+        env: ['~/.env', '<repo>/config.json'],
+        count: 3,
+        ok: true,
+        empty: null,
+      },
+    })
+    expect(sanitized.completion?.resumeCommand).toBe('sprawl resume <repo>/.sprawl/runs/r-sanitize')
+
+    const winSanitize = createPathSanitizer({
+      homeDir: '/Users/alice',
+      rootPath: 'C:\\Users\\alice\\secret-repo',
+      runDirPath: 'C:\\Users\\alice\\secret-repo\\.sprawl\\runs\\r1',
+      redact: true,
+    })
+    const winOut = winSanitize('C:\\Users\\alice\\secret-repo\\.sprawl\\runs\\r1\\result')
+    expect(winOut).toBe('<repo>\\.sprawl\\runs\\r1\\result')
+    expect(winOut).not.toContain('secret-repo')
+    expect(winOut).not.toContain('<run-dir>')
   })
 })
 
@@ -559,12 +678,20 @@ describe('loadHistoricalRunReplay', () => {
     expect(plan.frames.at(-1)?.tab).toBe('result')
     expect(plan.frames.at(-1)?.state.completion?.winnerAgentId).toBe('a0')
 
-    // Default home-path sanitization hides /Users/alice and /home/bob everywhere
-    const finalTranscript = formatHistoricalTranscript(plan, plan.frames.at(-1)!.state)
+    // Default home-path sanitization hides /Users/alice and /home/bob everywhere (including toolArgs)
+    const finalState = plan.frames.at(-1)!.state
+    const toolCallEntry = finalState.streamEntries.find((e) => e.eventKind === 'tool_call')
+    expect(toolCallEntry?.toolArgs).toEqual({
+      Path: '~/code/acme-secret-repo/src/pay.ts',
+      extra: ['~/repro.sh'],
+    })
+    const finalTranscript = formatHistoricalTranscript(plan, finalState)
     expect(finalTranscript).not.toContain('/Users/alice')
     expect(finalTranscript).not.toContain('/home/bob')
     expect(finalTranscript).toContain('~/code/acme-secret-repo')
     expect(finalTranscript).toContain('[5] Result')
+    expect(finalTranscript).toContain('Deliverable: a0 [agy]')
+    expect(finalTranscript).not.toContain('Winner:')
   })
 
   it('degrades gracefully without logs/*.jsonl and supports --tab and --redact', () => {
@@ -631,5 +758,408 @@ describe('loadHistoricalRunReplay', () => {
       homeDir: '/Users/alice',
     })
     expect(chatTabPlan.frames.every((f) => f.tab === 'channel')).toBe(true)
+  })
+
+  it('resets deliverable camera state on follow_up_started so follow-up frames return to Chat before the next deliverable', () => {
+    const projectDir = makeTempDir('sprawl-followup-')
+    const runId = 'follow-up-camera-run'
+    const runDir = createRunDirectory(runId, {
+      cwd: projectDir,
+      projectRoot: projectDir,
+      scope: 'project',
+    })
+
+    const baseMs = Date.parse('2026-11-15T11:00:00.000Z')
+    let clockMs = baseMs
+    const setSec = (sec: number): void => {
+      clockMs = baseMs + sec * 1000
+    }
+
+    using store = SprawlStore.openForRunDir(runDir, { clock: () => new Date(clockMs) })
+    const { run, channels } = store.createRun({
+      id: runId,
+      mode: 'repo',
+      rootPath: '/Users/alice/code/follow-up-app',
+      prompt: 'Fix auth token refresh race',
+      branchFactor: 2,
+      maxConcurrent: 2,
+      maxAgents: 6,
+      maxDepth: 2,
+    })
+    store.createAgent({
+      id: 'a0',
+      runId: run.id,
+      parentId: null,
+      depth: 0,
+      hypothesis: 'Lead auth fix',
+      angle: 'Lead',
+      harness: 'agy',
+      profileName: 'agy-pro',
+      workspacePath: runDir.worktreePath('a0'),
+      status: 'running',
+    })
+
+    // Wave 1 deliverable at t=20s
+    setSec(20)
+    const p1 = store.createProposal({
+      runId: run.id,
+      agentId: 'a0',
+      summary: 'Wave 1 deliverable summary',
+    })
+    store.setRunWinnerProposal(run.id, p1.id)
+    store.appendEvent({
+      runId: run.id,
+      agentId: 'a0',
+      kind: 'deliverable_ready',
+      payload: { proposalId: p1.id, agentId: 'a0' },
+    })
+
+    // Follow-up starts at t=50s and continues active work at t=80s
+    setSec(50)
+    store.setRunWinnerProposal(run.id, null)
+    store.appendEvent({
+      runId: run.id,
+      agentId: 'a0',
+      kind: 'follow_up_started',
+      payload: { message: 'Also add regression tests' },
+    })
+    store.postChannelMessage({
+      runId: run.id,
+      channelId: channels.global.id,
+      senderAgentId: null,
+      senderLabel: 'user',
+      body: 'Also add regression tests',
+      metadata: { kind: 'human_follow_up', targetAgentId: 'a0' },
+    })
+
+    setSec(80)
+    store.postChannelMessage({
+      runId: run.id,
+      channelId: channels.findings.id,
+      senderAgentId: 'a0',
+      senderLabel: 'a0',
+      body: 'Added token refresh regression suite',
+    })
+
+    // Wave 2 deliverable at t=110s and run completion at t=120s
+    setSec(110)
+    const p2 = store.createProposal({
+      runId: run.id,
+      agentId: 'a0',
+      summary: 'Wave 2 deliverable with regression tests',
+    })
+    store.setRunWinnerProposal(run.id, p2.id)
+    store.appendEvent({
+      runId: run.id,
+      agentId: 'a0',
+      kind: 'deliverable_ready',
+      payload: { proposalId: p2.id, agentId: 'a0' },
+    })
+    setSec(120)
+    store.transitionAgentStatus('a0', 'completed')
+    store.updateRunStatus(run.id, 'completed')
+    store.appendEvent({
+      runId: run.id,
+      agentId: 'a0',
+      kind: 'run_finished',
+      payload: { stopReason: 'deliverable_promoted' },
+    })
+
+    const plan = loadHistoricalRunReplay({
+      fromRun: runDir.runDir,
+      homeDir: '/Users/alice',
+      maxFrames: 20,
+    })
+
+    const wave1DeliverableFrame = plan.frames.find(
+      (f) => f.now >= baseMs + 20_000 && f.now < baseMs + 50_000,
+    )
+    expect(wave1DeliverableFrame?.tab).toBe('result')
+    expect(wave1DeliverableFrame?.state.completion?.winnerProposalId).toBe(p1.id)
+
+    const followUpWorkFrames = plan.frames.filter(
+      (f) => f.now >= baseMs + 50_000 && f.now < baseMs + 110_000,
+    )
+    expect(followUpWorkFrames.length).toBeGreaterThanOrEqual(2)
+    for (const frame of followUpWorkFrames) {
+      expect(frame.tab).toBe('channel')
+      expect(frame.state.completion).toBeUndefined()
+    }
+
+    const finalFrame = plan.frames.at(-1)
+    expect(finalFrame?.tab).toBe('result')
+    expect(finalFrame?.state.completion?.winnerProposalId).toBe(p2.id)
+  })
+
+  it('transitions folded descendant agents to completed mid-replay via branch_completed completedAgentIds', () => {
+    const projectDir = makeTempDir('sprawl-subtree-fold-')
+    const runId = 'subtree-fold-run'
+    const runDir = createRunDirectory(runId, {
+      cwd: projectDir,
+      projectRoot: projectDir,
+      scope: 'project',
+    })
+
+    const baseMs = Date.parse('2026-11-15T12:00:00.000Z')
+    let clockMs = baseMs
+    const setSec = (sec: number): void => {
+      clockMs = baseMs + sec * 1000
+    }
+
+    using store = SprawlStore.openForRunDir(runDir, { clock: () => new Date(clockMs) })
+    const { run, channels } = store.createRun({
+      id: runId,
+      mode: 'repo',
+      rootPath: '/Users/alice/code/fold-app',
+      prompt: 'Investigate subtree fold',
+      branchFactor: 2,
+      maxConcurrent: 2,
+      maxAgents: 6,
+      maxDepth: 3,
+    })
+
+    store.createAgent({
+      id: 'a0',
+      runId: run.id,
+      parentId: null,
+      depth: 0,
+      hypothesis: 'Lead',
+      angle: 'Lead',
+      harness: 'agy',
+      profileName: 'agy-pro',
+      workspacePath: runDir.worktreePath('a0'),
+      status: 'running',
+    })
+
+    setSec(10)
+    store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      parentId: 'a0',
+      depth: 1,
+      hypothesis: 'Parent explorer',
+      angle: 'Parent',
+      harness: 'codex',
+      profileName: 'codex',
+      workspacePath: runDir.worktreePath('a1'),
+      status: 'running',
+    })
+    store.appendEvent({
+      runId: run.id,
+      agentId: 'a0',
+      kind: 'children_spawned',
+      payload: { parentId: 'a0', childIds: ['a1'] },
+    })
+
+    setSec(20)
+    store.createAgent({
+      id: 'a1.1',
+      runId: run.id,
+      parentId: 'a1',
+      depth: 2,
+      hypothesis: 'Child explorer',
+      angle: 'Child',
+      harness: 'claude',
+      profileName: 'claude',
+      workspacePath: runDir.worktreePath('a1.1'),
+      status: 'running',
+    })
+    store.appendEvent({
+      runId: run.id,
+      agentId: 'a1',
+      kind: 'children_spawned',
+      payload: { parentId: 'a1', childIds: ['a1.1'] },
+    })
+
+    // Fold subtree (a1 + a1.1) at t=50s
+    setSec(50)
+    store.transitionAgentStatus('a1', 'completed')
+    store.transitionAgentStatus('a1.1', 'completed')
+    store.appendEvent({
+      runId: run.id,
+      agentId: 'a1',
+      kind: 'branch_completed',
+      payload: {
+        targetAgentId: 'a1',
+        parentAgentId: 'a0',
+        completedAgentIds: ['a1', 'a1.1'],
+        summary: 'Subtree completed',
+      },
+    })
+
+    // Later activity at t=90s before run finishes at t=120s
+    setSec(90)
+    store.postChannelMessage({
+      runId: run.id,
+      channelId: channels.findings.id,
+      senderAgentId: 'a0',
+      senderLabel: 'a0',
+      body: 'Synthesizing folded subtree results',
+    })
+
+    setSec(120)
+    // Late usage reconciliation updates a1.1.updated_at to t=120s, so only branch_completed.completedAgentIds
+    // places a1.1's transition at t=50s.
+    store.recordAgentUsage('a1.1', { tokensIn: 1_200, tokensOut: 300, costUsd: 0.02 })
+    store.transitionAgentStatus('a0', 'completed')
+    store.updateRunStatus(run.id, 'completed')
+
+    const plan = loadHistoricalRunReplay({
+      fromRun: runDir.runDir,
+      homeDir: '/Users/alice',
+      maxFrames: 20,
+    })
+
+    const midReplayAfterFold = plan.frames.find(
+      (f) => f.now >= baseMs + 90_000 && f.now < baseMs + 120_000,
+    )
+    expect(midReplayAfterFold).toBeDefined()
+    expect(midReplayAfterFold?.state.agents.find((a) => a.id === 'a1')?.status).toBe('completed')
+    expect(midReplayAfterFold?.state.agents.find((a) => a.id === 'a1.1')?.status).toBe('completed')
+  })
+
+  it('prefers patch promotionTarget when winner.patch exists and no promotionTarget was persisted in events', () => {
+    const projectDir = makeTempDir('sprawl-patch-promo-')
+    const runId = 'patch-promo-run'
+    const runDir = createRunDirectory(runId, {
+      cwd: projectDir,
+      projectRoot: projectDir,
+      scope: 'project',
+    })
+
+    const baseMs = Date.parse('2026-11-15T13:00:00.000Z')
+    let clockMs = baseMs
+    const setSec = (sec: number): void => {
+      clockMs = baseMs + sec * 1000
+    }
+
+    using store = SprawlStore.openForRunDir(runDir, { clock: () => new Date(clockMs) })
+    const { run } = store.createRun({
+      id: runId,
+      mode: 'repo',
+      workspaceMode: 'worktree',
+      rootPath: '/Users/alice/code/patch-app',
+      prompt: 'Produce patch deliverable',
+      branchFactor: 2,
+      maxConcurrent: 2,
+      maxAgents: 6,
+      maxDepth: 2,
+    })
+    store.createAgent({
+      id: 'a0',
+      runId: run.id,
+      parentId: null,
+      depth: 0,
+      hypothesis: 'Lead patch',
+      angle: 'Lead',
+      harness: 'agy',
+      profileName: 'agy-pro',
+      workspacePath: runDir.worktreePath('a0'),
+      status: 'running',
+    })
+
+    setSec(30)
+    const proposal = store.createProposal({
+      runId: run.id,
+      agentId: 'a0',
+      summary: 'Delivered as patch file',
+    })
+    store.setRunWinnerProposal(run.id, proposal.id)
+    // Intentionally omit promotionTarget in deliverable_ready payload
+    store.appendEvent({
+      runId: run.id,
+      agentId: 'a0',
+      kind: 'deliverable_ready',
+      payload: { proposalId: proposal.id, agentId: 'a0' },
+    })
+    store.transitionAgentStatus('a0', 'completed')
+    store.updateRunStatus(run.id, 'completed')
+
+    // Write winner.patch in resultDir
+    mkdirSync(runDir.resultDir, { recursive: true })
+    writeFileSync(join(runDir.resultDir, WINNER_PATCH_FILENAME), 'diff --git a/a b/a\n', 'utf8')
+
+    const plan = loadHistoricalRunReplay({
+      fromRun: runDir.runDir,
+      homeDir: '/Users/alice',
+    })
+    const finalCompletion = plan.frames.at(-1)?.state.completion
+    expect(finalCompletion?.promotionTarget).toMatch(/^patch .*winner\.patch$/)
+    expect(finalCompletion?.promotionTarget).not.toBe(`branch sprawl/${runId}`)
+
+    // Also verify --redact sanitizes the patch path cleanly
+    const redactedPlan = loadHistoricalRunReplay({
+      fromRun: runDir.runDir,
+      homeDir: '/Users/alice',
+      redact: true,
+    })
+    expect(redactedPlan.frames.at(-1)?.state.completion?.promotionTarget).toBe(
+      `patch <run-dir>/result/${WINNER_PATCH_FILENAME}`,
+    )
+
+    // When promotionTarget IS persisted in deliverable_ready, it takes precedence over winner.patch
+    const persistedRunDir = createRunDirectory('persisted-promo-run', {
+      cwd: projectDir,
+      projectRoot: projectDir,
+      scope: 'project',
+    })
+    using persistedStore = SprawlStore.openForRunDir(persistedRunDir, {
+      clock: () => new Date(clockMs),
+    })
+    const { run: pRun } = persistedStore.createRun({
+      id: 'persisted-promo-run',
+      mode: 'repo',
+      workspaceMode: 'worktree',
+      rootPath: '/Users/alice/code/patch-app',
+      prompt: 'Produce persisted branch deliverable',
+      branchFactor: 2,
+      maxConcurrent: 2,
+      maxAgents: 6,
+      maxDepth: 2,
+    })
+    persistedStore.createAgent({
+      id: 'a0',
+      runId: pRun.id,
+      parentId: null,
+      depth: 0,
+      hypothesis: 'Lead branch',
+      angle: 'Lead',
+      harness: 'agy',
+      profileName: 'agy-pro',
+      workspacePath: persistedRunDir.worktreePath('a0'),
+      status: 'running',
+    })
+    const pProp = persistedStore.createProposal({
+      runId: pRun.id,
+      agentId: 'a0',
+      summary: 'Delivered on branch',
+    })
+    persistedStore.setRunWinnerProposal(pRun.id, pProp.id)
+    persistedStore.appendEvent({
+      runId: pRun.id,
+      agentId: 'a0',
+      kind: 'deliverable_ready',
+      payload: {
+        proposalId: pProp.id,
+        agentId: 'a0',
+        promotionTarget: `branch sprawl/${pRun.id}`,
+      },
+    })
+    persistedStore.transitionAgentStatus('a0', 'completed')
+    persistedStore.updateRunStatus(pRun.id, 'completed')
+    mkdirSync(persistedRunDir.resultDir, { recursive: true })
+    writeFileSync(
+      join(persistedRunDir.resultDir, WINNER_PATCH_FILENAME),
+      'diff --git a/a b/a\n',
+      'utf8',
+    )
+
+    const persistedPlan = loadHistoricalRunReplay({
+      fromRun: persistedRunDir.runDir,
+      homeDir: '/Users/alice',
+    })
+    expect(persistedPlan.frames.at(-1)?.state.completion?.promotionTarget).toBe(
+      `branch sprawl/${pRun.id}`,
+    )
   })
 })

@@ -35,7 +35,6 @@ export interface TimelineCandidate {
   readonly timestampMs: number
   readonly kind: KeyframeKind
   readonly priority: number
-  readonly label?: string
 }
 
 export interface PacedKeyframe {
@@ -105,7 +104,6 @@ const FRAME_STEP_MS = 50
 const BURST_WINDOW_MS = 1_500
 const CLOSING_HOLD_MS = 3_500
 const MAX_REPLAY_STREAM_ENTRIES_PER_AGENT = 500
-const SKIPPED_STREAM_EVENT_TYPES = new Set(['session', 'usage', 'exit'])
 
 const KEYFRAME_PRIORITY: Readonly<Record<KeyframeKind, number>> = {
   opening: 100,
@@ -377,10 +375,6 @@ export function parseAgentJsonlLog(
       continue
     }
 
-    if (rawType !== undefined && SKIPPED_STREAM_EVENT_TYPES.has(rawType)) {
-      continue
-    }
-
     if (rawType === 'error') {
       const rawError =
         typeof parsed['text'] === 'string'
@@ -560,11 +554,18 @@ export function buildAgentLifecycles(
     const ts = parseTimestampMs(event.createdAt, runStartMs)
     bumpEarliest(event.agentId, ts)
     if (event.kind === 'branch_completed') {
-      const targetId =
-        typeof event.payload['targetAgentId'] === 'string'
-          ? event.payload['targetAgentId']
-          : event.agentId
-      recordTerminal(targetId, ts, 'completed')
+      const completedIds = readStringArray(event.payload['completedAgentIds'])
+      if (completedIds.length > 0) {
+        for (const id of completedIds) {
+          recordTerminal(id, ts, 'completed')
+        }
+      } else {
+        const targetId =
+          typeof event.payload['targetAgentId'] === 'string'
+            ? event.payload['targetAgentId']
+            : event.agentId
+        recordTerminal(targetId, ts, 'completed')
+      }
     } else if (event.kind === 'branch_pruned') {
       const prunedIds = readStringArray(event.payload['prunedAgentIds'])
       if (prunedIds.length > 0) {
@@ -715,18 +716,17 @@ export function collectTimelineCandidates(
   const channelById = new Map<string, ChannelRecord>(data.channels.map((ch) => [ch.id, ch]))
   const agentById = new Map<string, AgentRecord>(data.agents.map((a) => [a.id, a]))
 
-  const add = (timestampMs: number, kind: KeyframeKind, label?: string): void => {
+  const add = (timestampMs: number, kind: KeyframeKind): void => {
     const clamped = Math.max(runStartMs, Math.min(runEndMs, timestampMs))
     candidates.push({
       timestampMs: clamped,
       kind,
       priority: KEYFRAME_PRIORITY[kind],
-      ...(label !== undefined ? { label } : {}),
     })
   }
 
   const lead = lifecycles.get('a0')
-  add(lead ? lead.spawnMs : runStartMs, 'opening', 'opening')
+  add(lead ? lead.spawnMs : runStartMs, 'opening')
 
   for (const event of data.events) {
     const ts = parseTimestampMs(event.createdAt, runStartMs)
@@ -875,7 +875,7 @@ export function collectTimelineCandidates(
     }
   }
 
-  add(runEndMs, 'final_result', 'result')
+  add(runEndMs, 'final_result')
   return candidates
 }
 
@@ -923,7 +923,6 @@ export function coalesceKeyframes(
         timestampMs: Math.max(prev.timestampMs, candidate.timestampMs),
         kind: preferred.kind,
         priority: Math.max(prev.priority, candidate.priority),
-        ...(preferred.label !== undefined ? { label: preferred.label } : {}),
       }
     } else if (withinBurst && prev.kind === 'opening' && candidate.kind === 'activity_tick') {
       continue

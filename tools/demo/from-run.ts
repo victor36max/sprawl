@@ -155,6 +155,11 @@ export function resolveHistoricalRunSource(
 
   const cwd = resolve(options.cwd ?? process.cwd())
   const homeDir = resolve(options.homeDir ?? homedir())
+  const isBareRunId =
+    !trimmed.includes('/') &&
+    !trimmed.includes('\\') &&
+    !trimmed.startsWith('.') &&
+    !trimmed.startsWith('~')
   const expanded = expandTildePath(trimmed, homeDir)
   const explicitPath = resolve(cwd, expanded)
 
@@ -170,13 +175,13 @@ export function resolveHistoricalRunSource(
       if (existsSync(dbPath) && statSync(dbPath).isFile()) {
         return buildResolvedSource(trimmed, explicitPath, dbPath)
       }
-      throw new Error(`Directory "${explicitPath}" does not contain ${STATE_DB_FILENAME}`)
+      if (!isBareRunId) {
+        throw new Error(`Directory "${explicitPath}" does not contain ${STATE_DB_FILENAME}`)
+      }
     }
   }
   searched.push(explicitPath)
 
-  const isBareRunId =
-    !trimmed.includes('/') && !trimmed.includes('\\') && trimmed !== '.' && trimmed !== '..'
   if (isBareRunId) {
     const cwdCandidateDir = join(cwd, '.sprawl', 'runs', trimmed)
     const cwdCandidateDb = join(cwdCandidateDir, STATE_DB_FILENAME)
@@ -393,6 +398,7 @@ function projectSnapshots(
 
   const snapshots: HistoricalSnapshot[] = []
   let latestDeliverableProposalId: string | null = null
+  let hasActiveDeliverable = false
 
   for (let frameIdx = 0; frameIdx < keyframes.length; frameIdx += 1) {
     const kf = keyframes[frameIdx]
@@ -592,6 +598,10 @@ function projectSnapshots(
         if (typeof proposalId === 'string') {
           latestDeliverableProposalId = proposalId
         }
+        hasActiveDeliverable = true
+      } else if (event.kind === 'follow_up_started') {
+        latestDeliverableProposalId = null
+        hasActiveDeliverable = false
       }
     }
 
@@ -630,25 +640,36 @@ function projectSnapshots(
       (a) => !TERMINAL_AGENT_STATUSES.has(a.status),
     ).length
 
-    let completion = projected.completion
-    if (completion !== undefined && completion !== null) {
+    const { completion: projectedCompletion, ...projectedRest } = projected
+    let completion: ExposureState['completion']
+    if (
+      (hasActiveDeliverable || isTerminalRunStatus(effectiveRunStatus)) &&
+      projectedCompletion !== undefined &&
+      projectedCompletion !== null
+    ) {
+      const hasPersistedPromotionTarget = (
+        [
+          memStore.listEvents(data.run.id, { kind: 'deliverable_ready' }).at(-1),
+          memStore.listEvents(data.run.id, { kind: 'run_finished' }).at(-1),
+        ] as const
+      ).some((ev) => typeof ev?.payload['promotionTarget'] === 'string')
       const reportPath =
-        completion.reportPath ??
+        projectedCompletion.reportPath ??
         (data.hasReportFile ? join(source.resultDirPath, REPORT_FILENAME) : undefined)
-      const promotionTarget =
-        completion.promotionTarget ??
-        (data.hasPatchFile
+      const promotionTarget = hasPersistedPromotionTarget
+        ? projectedCompletion.promotionTarget
+        : data.hasPatchFile
           ? `patch ${join(source.resultDirPath, WINNER_PATCH_FILENAME)}`
-          : undefined)
+          : projectedCompletion.promotionTarget
       completion = {
-        ...completion,
+        ...projectedCompletion,
         ...(reportPath !== undefined ? { reportPath } : {}),
         ...(promotionTarget !== undefined ? { promotionTarget } : {}),
       }
     }
 
     const rawState: ExposureState = {
-      ...projected,
+      ...projectedRest,
       readOnly: false,
       activeSlots: Math.min(currentRun.maxConcurrent, runningCount),
       liveNodes,
@@ -666,6 +687,7 @@ function projectSnapshots(
       tab = requested === 'result' && !hasResultTab(sanitizedState) ? 'channel' : requested
     } else {
       const hasDeliverable =
+        (hasActiveDeliverable || isTerminalRunStatus(sanitizedState.status)) &&
         sanitizedState.completion !== undefined &&
         sanitizedState.completion !== null &&
         (sanitizedState.completion.winnerProposalId !== undefined ||
@@ -815,7 +837,7 @@ export function formatHistoricalTranscript(
     lines.push(`Outcome: ${state.completion.outcome}`)
     if (state.completion.winnerAgentId) {
       const harness = state.completion.winnerHarness ? ` [${state.completion.winnerHarness}]` : ''
-      lines.push(`Winner: ${state.completion.winnerAgentId}${harness}`)
+      lines.push(`Deliverable: ${state.completion.winnerAgentId}${harness}`)
     }
     if (state.completion.promotionTarget) {
       lines.push(`Promotion: ${state.completion.promotionTarget}`)

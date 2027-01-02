@@ -121,7 +121,7 @@ export function createPathSanitizer(options: PathSanitizerOptions = {}): (text: 
     if (options.runDirPath && options.rootPath) {
       const normRun = normalizePathPrefix(options.runDirPath)
       const normRoot = normalizePathPrefix(options.rootPath)
-      if (normRun.startsWith(`${normRoot}/`)) {
+      if (normRun.startsWith(`${normRoot}/`) || normRun.startsWith(`${normRoot}\\`)) {
         addPrefix(normRoot, '<repo>')
       } else {
         addPrefix(normRun, '<run-dir>')
@@ -259,6 +259,7 @@ function sanitizeCompletion(
     ...(completion.artifacts !== undefined
       ? { artifacts: completion.artifacts.map((entry) => sanitize(entry)) }
       : {}),
+    resumeCommand: sanitize(completion.resumeCommand),
     ...(completion.message !== undefined ? { message: sanitize(completion.message) } : {}),
     ...(completion.diffStats !== undefined
       ? {
@@ -295,6 +296,27 @@ function sanitizeAgentNode(
   }
 }
 
+function sanitizeUnknownValue(
+  value: unknown,
+  sanitize: (text: string) => string,
+  depth = 0,
+): unknown {
+  if (typeof value === 'string') {
+    return sanitize(value)
+  }
+  if (depth >= 10 || value === null || typeof value !== 'object') {
+    return value
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => sanitizeUnknownValue(item, sanitize, depth + 1))
+  }
+  const sanitizedObj: Record<string, unknown> = {}
+  for (const [key, entryVal] of Object.entries(value)) {
+    sanitizedObj[key] = sanitizeUnknownValue(entryVal, sanitize, depth + 1)
+  }
+  return sanitizedObj
+}
+
 function sanitizeStreamEntry(
   entry: StreamEntryView,
   sanitize: (text: string) => string,
@@ -304,6 +326,9 @@ function sanitizeStreamEntry(
     text: sanitize(entry.text),
     ...(entry.toolSummary !== undefined ? { toolSummary: sanitize(entry.toolSummary) } : {}),
     ...(entry.toolOutput !== undefined ? { toolOutput: sanitize(entry.toolOutput) } : {}),
+    ...(entry.toolArgs !== undefined
+      ? { toolArgs: sanitizeUnknownValue(entry.toolArgs, sanitize) }
+      : {}),
   }
 }
 
