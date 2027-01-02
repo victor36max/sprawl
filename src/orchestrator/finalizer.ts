@@ -79,6 +79,17 @@ export function collectChannelMessagesByName(
   return readAllChannelMessages(store, runId, channelName)
 }
 
+function resolvePromotionAgent(
+  store: SprawlStore,
+  winnerProposal: ProposalRecord | null,
+  winnerAgent: AgentRecord | null,
+): AgentRecord | null {
+  if (winnerProposal !== null && winnerProposal.sourceAgentId !== null) {
+    return store.getAgent(winnerProposal.sourceAgentId) ?? winnerAgent
+  }
+  return winnerAgent
+}
+
 /**
  * Builds the `SprawlReportInput` contract from persisted SQLite state.
  */
@@ -141,8 +152,10 @@ export function buildSprawlReportInput(params: {
     hypothesis: agent.hypothesis,
   }))
 
+  const promotionAgent = resolvePromotionAgent(store, winnerProposal, winnerAgent)
+  const promotedFrom = winnerProposal?.sourceAgentId ?? null
   const composedFrom =
-    winnerAgent !== null ? collectComposedSourceBranches(store, run.id, winnerAgent.id) : []
+    promotionAgent !== null ? collectComposedSourceBranches(store, run.id, promotionAgent.id) : []
 
   const winner: ReportWinner | null =
     winnerProposal !== null && winnerAgent !== null
@@ -155,6 +168,7 @@ export function buildSprawlReportInput(params: {
           angle: winnerAgent.angle,
           summary: winnerProposal.summary,
           artifacts: winnerProposal.artifacts,
+          ...(promotedFrom !== null ? { promotedFrom } : {}),
           ...(composedFrom.length > 0 ? { composedFrom } : {}),
         }
       : null
@@ -221,13 +235,19 @@ export async function finalizeRunResult(params: {
     durationMs: params.durationMs,
   })
 
-  if (params.winnerProposal !== null && params.winnerAgent !== null) {
+  const promotionAgent = resolvePromotionAgent(
+    params.store,
+    params.winnerProposal,
+    params.winnerAgent,
+  )
+
+  if (params.winnerProposal !== null && promotionAgent !== null) {
     const detection = params.workspaceManager.detection
     const baseOptions = {
       runId: params.run.id,
       runDir: params.workspaceManager.directories.runDir,
-      winnerAgentId: params.winnerAgent.id,
-      winnerWorkspacePath: params.winnerAgent.workspacePath,
+      winnerAgentId: promotionAgent.id,
+      winnerWorkspacePath: promotionAgent.workspacePath,
       reportInput,
       ...(params.outputDir !== undefined ? { outputDir: params.outputDir } : {}),
       ...(params.overwritePromotion === true ? { overwriteExisting: true } : {}),
@@ -563,6 +583,9 @@ export async function completeRunFinalization(params: {
     if (winnerAgent !== null) {
       preserveIds.add(winnerAgent.id)
     }
+    if (winnerProposal !== null && winnerProposal.sourceAgentId !== null) {
+      preserveIds.add(winnerProposal.sourceAgentId)
+    }
     if (outcome !== 'cancelled' && store.getAgent(LEAD_COORDINATOR_AGENT_ID) !== null) {
       preserveIds.add(LEAD_COORDINATOR_AGENT_ID)
     }
@@ -586,8 +609,9 @@ export async function completeRunFinalization(params: {
             : `report ${promotion.reportPath}`
         : `exported ${promotion.outputDir}`
 
+  const promotionAgentId = winnerProposal?.sourceAgentId ?? winnerAgent?.id ?? null
   const composedFrom =
-    winnerAgent !== null ? collectComposedSourceBranches(store, runId, winnerAgent.id) : []
+    promotionAgentId !== null ? collectComposedSourceBranches(store, runId, promotionAgentId) : []
 
   store.appendEvent({
     runId,
@@ -597,6 +621,9 @@ export async function completeRunFinalization(params: {
       outcome,
       stopReason,
       winnerProposalId: winnerProposal?.id ?? null,
+      ...(winnerProposal !== null && winnerProposal.sourceAgentId !== null
+        ? { sourceAgentId: winnerProposal.sourceAgentId }
+        : {}),
       reportPath,
       durationMs,
       ...(composedFrom.length > 0 ? { composedFrom } : {}),

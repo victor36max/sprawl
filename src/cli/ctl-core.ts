@@ -89,6 +89,7 @@ const VALUE_FLAGS = new Set([
   'target',
   'branch',
   'source',
+  'source-agent',
   'source-agent-id',
   'max-bytes',
   'reason',
@@ -133,7 +134,7 @@ export function formatCtlHelp(): string {
     "  sprawl-ctl spawn-children --children '<json-array>' [--json]  (choose 1..maxBranch distinct children)",
     '  sprawl-ctl prune-branch --child <agent-id> --reason "<text>" [--root-cause "<text>"] [--evidence "<text>"] [--reopen-if "<text>"] [--json]',
     '  sprawl-ctl complete-branch [--child <agent-id>] [--summary "<text>"] [--artifacts <paths...>] [--publish] [--verdict <FALSIFIED|SURVIVED|INCONCLUSIVE>] [--repro-command "<cmd>"] [--evidence "<text>"] [--json]',
-    '  sprawl-ctl propose-solution --summary "<text>" [--artifacts <paths...>] [--json]',
+    '  sprawl-ctl propose-solution --summary "<text>" [--artifacts <paths...>] [--source-agent <agent-id>] [--json]',
     '  sprawl-ctl inspect-branch --child <agent-id> [--paths <paths...>] [--stat-only] [--max-bytes <N>] [--json]',
     '  sprawl-ctl cherry-pick-branch --source <agent-id> [--paths <paths...>] [--dry-run] [--overwrite] [--json]',
     '  sprawl-ctl remember-fact --kind <invariant|dead_end> --summary "<text>" [--root-cause "<text>"] [--evidence "<text>"] [--reopen-if "<text>"] [--paths <paths...>] [--root <dir>] [--json]',
@@ -449,7 +450,11 @@ function formatSuccessOutput(output: CtlCommandOutput, asJson: boolean): string 
     }
     case 'propose-solution': {
       const { result } = output
-      return `Recorded proposal ${result.proposal.id} for agent ${result.proposal.agentId}.\n`
+      const sourcePart =
+        result.proposal.sourceAgentId !== null
+          ? ` (promoting source branch ${result.proposal.sourceAgentId})`
+          : ''
+      return `Recorded proposal ${result.proposal.id} for agent ${result.proposal.agentId}${sourcePart}.\n`
     }
     case 'inspect-branch': {
       const { result } = output
@@ -937,9 +942,12 @@ export async function runCtl(
           throw new McpToolError('INVALID_INPUT', 'propose-solution requires --summary "<text>"')
         }
         const artifacts = flags.lists.get('artifacts')
+        const sourceAgentId =
+          flags.singles.get('source-agent') ?? flags.singles.get('source-agent-id')
         const result = await service.proposeSolution(resolved.context, {
           summary,
           ...(artifacts !== undefined ? { artifacts: [...artifacts] } : {}),
+          ...(sourceAgentId !== undefined ? { source_agent_id: sourceAgentId } : {}),
         })
         output = { kind: 'propose-solution', result }
         break

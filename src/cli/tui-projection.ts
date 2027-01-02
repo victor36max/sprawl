@@ -324,6 +324,9 @@ export function projectStoreChannels(params: {
       const proposalId =
         typeof meta?.['proposalId'] === 'string' ? meta['proposalId'] : `p-${String(msg.id)}`
       const proposal = params.store.getProposal(proposalId)
+      const promotedFrom =
+        proposal?.sourceAgentId ??
+        (typeof meta?.['sourceAgentId'] === 'string' ? meta['sourceAgentId'] : undefined)
       const promotionTarget =
         typeof meta?.['promotionTarget'] === 'string' ? meta['promotionTarget'] : undefined
       const reportPath = typeof meta?.['reportPath'] === 'string' ? meta['reportPath'] : undefined
@@ -335,6 +338,7 @@ export function projectStoreChannels(params: {
         proposalId,
         summary: proposal?.summary.trim() || msg.body.trim(),
         ...(checkpointNumber !== undefined ? { checkpointNumber } : {}),
+        ...(promotedFrom !== undefined ? { promotedFrom } : {}),
         ...(promotionTarget !== undefined ? { promotionTarget } : {}),
         ...(diffStats !== undefined ? { diffStats } : {}),
         ...(reportPath !== undefined ? { reportPath } : {}),
@@ -741,6 +745,8 @@ export function buildLiveCompletionSummary(params: {
         }
       : undefined
 
+  const promotedFrom = winnerProposal?.sourceAgentId ?? undefined
+
   return {
     outcome,
     ...(winnerAgent !== null
@@ -758,6 +764,7 @@ export function buildLiveCompletionSummary(params: {
           ...(winnerProposal.artifacts.length > 0 ? { artifacts: winnerProposal.artifacts } : {}),
         }
       : {}),
+    ...(promotedFrom !== undefined ? { promotedFrom } : {}),
     ...(composedFrom !== undefined && composedFrom.length > 0 ? { composedFrom } : {}),
     ...(diffStats !== undefined ? { diffStats } : {}),
     ...(promotionTarget !== undefined ? { promotionTarget } : {}),
@@ -852,10 +859,20 @@ export function hydratePersistedDeliverableSummary(params: {
       : null
 
   const resolvedWinnerId = winnerAgent?.id ?? winnerAgentId
+  const promotedFrom =
+    winnerProposal?.sourceAgentId ??
+    (typeof primaryEvent?.payload['sourceAgentId'] === 'string'
+      ? primaryEvent.payload['sourceAgentId']
+      : typeof fallbackEvent?.payload['sourceAgentId'] === 'string'
+        ? fallbackEvent.payload['sourceAgentId']
+        : undefined)
+  const promotionSourceId = promotedFrom ?? resolvedWinnerId
   const composedFromEvents =
-    resolvedWinnerId !== null ? collectComposedSourceBranches(store, run.id, resolvedWinnerId) : []
+    promotionSourceId !== null
+      ? collectComposedSourceBranches(store, run.id, promotionSourceId)
+      : []
   const persistedComposedFrom =
-    resolvedWinnerId !== null
+    promotionSourceId !== null
       ? readStringArray(
           primaryEvent?.payload['composedFrom'] ?? fallbackEvent?.payload['composedFrom'],
         )
@@ -889,6 +906,7 @@ export function hydratePersistedDeliverableSummary(params: {
           ...(winnerProposal.artifacts.length > 0 ? { artifacts: winnerProposal.artifacts } : {}),
         }
       : {}),
+    ...(promotedFrom !== undefined ? { promotedFrom } : {}),
     ...(composedFrom.length > 0 ? { composedFrom } : {}),
     ...(persistedDiffStats !== undefined ? { diffStats: persistedDiffStats } : {}),
     ...(inferredPromotionTarget !== undefined ? { promotionTarget: inferredPromotionTarget } : {}),

@@ -176,7 +176,7 @@ export function createAgentMcpServer(
     'propose_solution',
     {
       description:
-        'Submit a verified solution from the current agent workspace. For root lead a0, immediately accepts, promotes, and delivers the final result to the user; for specialist children, routes the deliverable to #findings to wake a0.',
+        'Submit a verified solution from the current agent workspace (or, for root lead a0, pass optional `source_agent_id` to promote a verified non-pruned child or Synthesizer branch workspace directly without copying changes into a0). For root lead a0, immediately accepts, promotes, and delivers the final result to the user; for specialist children, routes the deliverable to #findings to wake a0.',
       inputSchema: proposeSolutionInputSchema.shape,
     },
     async (args) =>
@@ -184,6 +184,7 @@ export function createAgentMcpServer(
         service.proposeSolution(context, {
           summary: args.summary,
           ...(args.artifacts !== undefined ? { artifacts: args.artifacts } : {}),
+          ...(args.source_agent_id !== undefined ? { source_agent_id: args.source_agent_id } : {}),
         }),
       ),
   )

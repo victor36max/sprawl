@@ -411,7 +411,7 @@ export function resolveDiffPeekRequest(params: {
     preferDeliverable = false,
     explicitAgentId,
   } = params
-  const winnerAgentId = state.completion?.winnerAgentId
+  const winnerAgentId = state.completion?.promotedFrom ?? state.completion?.winnerAgentId
 
   if (explicitAgentId !== undefined) {
     return {

@@ -432,6 +432,10 @@ export function projectStoryBeatMessages(params: {
     if (event.kind === 'deliverable_ready') {
       const proposalId =
         typeof event.payload['proposalId'] === 'string' ? event.payload['proposalId'] : undefined
+      const sourceAgentId =
+        typeof event.payload['sourceAgentId'] === 'string'
+          ? event.payload['sourceAgentId'].trim()
+          : ''
       const promotionTarget =
         typeof event.payload['promotionTarget'] === 'string'
           ? event.payload['promotionTarget'].trim()
@@ -444,7 +448,16 @@ export function projectStoryBeatMessages(params: {
         checkpointNumber > 1
           ? `Deliverable #${String(checkpointNumber)} promoted`
           : 'Deliverable promoted'
-      const detail = promotionTarget.length > 0 ? promotionTarget : (proposalId ?? '')
+      const detailParts: string[] = []
+      if (sourceAgentId.length > 0) {
+        detailParts.push(`from ${sourceAgentId}`)
+      }
+      if (promotionTarget.length > 0) {
+        detailParts.push(promotionTarget)
+      } else if (proposalId !== undefined) {
+        detailParts.push(proposalId)
+      }
+      const detail = detailParts.join(' · ')
       beats.push(
         makeStoryBeatMessage({
           id: baseSyntheticId,

@@ -169,6 +169,9 @@ export class HeadlessOrchestratorBridge {
           runId: event.runId,
           proposalId: event.proposal.id,
           agentId: event.proposal.agentId,
+          ...(event.proposal.sourceAgentId !== null
+            ? { sourceAgentId: event.proposal.sourceAgentId }
+            : {}),
           verdict: event.verdict,
           summary: event.proposal.summary,
         })
@@ -216,6 +219,9 @@ export class HeadlessOrchestratorBridge {
         runId: result.run.id,
         outcome: result.outcome,
         ...(result.winnerAgent !== null ? { winnerAgentId: result.winnerAgent.id } : {}),
+        ...(result.winnerProposal !== null && result.winnerProposal.sourceAgentId !== null
+          ? { sourceAgentId: result.winnerProposal.sourceAgentId }
+          : {}),
         ...(result.winnerProposal !== null ? { winnerProposalId: result.winnerProposal.id } : {}),
         ...(promotionTarget !== undefined ? { promotionTarget } : {}),
         ...(result.reportPath !== null ? { reportPath: result.reportPath } : {}),

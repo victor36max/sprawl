@@ -349,4 +349,91 @@ describe('inspectBranchDiffPeek', () => {
     })
     expect(closedRes.kind).toBe('unavailable')
   })
+
+  it('falls back to saved winner.patch when peeking a promoted source_agent_id whose worktree was removed', async () => {
+    const repoDir = makeTempDir('sprawl-diff-promoted-fallback-')
+    const baseCommit = initGitRepo(repoDir)
+    const runId = 'run-promoted-patch'
+    const runDir = resolveRunDirectory(runId, { cwd: repoDir, homeDir: repoDir })
+    const store = SprawlStore.openForRunDir(runDir)
+
+    try {
+      store.createRun({
+        id: runId,
+        prompt: 'Inspect promoted child diff',
+        mode: 'repo',
+        workspaceMode: 'worktree',
+        rootPath: repoDir,
+        baseCommit,
+        branchFactor: 2,
+        maxDepth: 2,
+        maxAgents: 6,
+        maxConcurrent: 2,
+      })
+      store.createAgent({
+        id: 'a0',
+        runId,
+        parentId: null,
+        depth: 0,
+        role: 'worker',
+        profileName: 'agy',
+        harness: 'agy',
+        hypothesis: 'Lead',
+        angle: 'Lead',
+        status: 'completed',
+        workspacePath: join(repoDir, 'removed-a0'),
+      })
+      store.createAgent({
+        id: 'a2',
+        runId,
+        parentId: 'a0',
+        depth: 1,
+        role: 'worker',
+        profileName: 'codex',
+        harness: 'codex',
+        hypothesis: 'Child fix',
+        angle: 'Direct patch',
+        status: 'completed',
+        workspacePath: join(repoDir, 'removed-a2'),
+      })
+      const prop = store.createProposal({
+        id: 'prop-a2',
+        runId,
+        agentId: 'a0',
+        sourceAgentId: 'a2',
+        summary: 'Promoted a2 directly',
+      })
+      store.setRunWinnerProposal(runId, prop.id)
+
+      const resultDir = join(runDir.runDir, 'result')
+      mkdirSync(resultDir, { recursive: true })
+      writeFileSync(
+        join(resultDir, WINNER_PATCH_FILENAME),
+        [
+          'diff --git a/app.ts b/app.ts',
+          'index 111..222 100644',
+          '--- a/app.ts',
+          '+++ b/app.ts',
+          '@@ -1 +1 @@',
+          '-export const value = 1',
+          '+export const value = 99',
+          '',
+        ].join('\n'),
+        'utf8',
+      )
+
+      const res = await inspectBranchDiffPeek({
+        store,
+        runId,
+        agentId: 'a2',
+        runDir,
+      })
+      expect(res.kind).toBe('patch')
+      expect(res.fallbackSource).toBe('winner-patch')
+      expect(res.summary?.filesChanged).toBe(1)
+      expect(res.patch).toContain('+export const value = 99')
+    } finally {
+      store.close()
+    }
+  })
 })

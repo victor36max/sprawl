@@ -180,7 +180,10 @@ async function tryReadWinnerPatchFallback(params: {
   const { store, run, agentId, agentLabel, isDeliverable, runDir, maxBytes } = params
   const winnerProposal =
     run.winnerProposalId !== null ? store.getProposal(run.winnerProposalId) : null
-  const isWinner = isDeliverable || winnerProposal?.agentId === agentId
+  const isWinner =
+    isDeliverable ||
+    winnerProposal?.agentId === agentId ||
+    winnerProposal?.sourceAgentId === agentId
   if (!isWinner) {
     return null
   }

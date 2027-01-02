@@ -172,8 +172,10 @@ function formatRunSummaryText(
     `Tokens:    in=${String(summary.totalTokensIn)} out=${String(summary.totalTokensOut)} cost=$${summary.totalCostUsd.toFixed(4)}`,
   ]
   if (winnerProposal !== null) {
+    const promotedSuffix =
+      winnerProposal.sourceAgentId !== null ? `, promoted from ${winnerProposal.sourceAgentId}` : ''
     lines.push(
-      `Winner:    ${winnerProposal.id} (agent ${winnerProposal.agentId}) — ${truncatePrompt(winnerProposal.summary, 80)}`,
+      `Winner:    ${winnerProposal.id} (agent ${winnerProposal.agentId}${promotedSuffix}) — ${truncatePrompt(winnerProposal.summary, 80)}`,
     )
   }
   if (summary.reportPath !== null) {
@@ -558,7 +560,10 @@ export function handleInspectCommand(
       }
     }
 
-    const tree = renderAgentTree(buildReportTreeNodes(agents), winnerProposal?.agentId ?? null)
+    const tree = renderAgentTree(
+      buildReportTreeNodes(agents),
+      winnerProposal?.sourceAgentId ?? winnerProposal?.agentId ?? null,
+    )
     const findingsEntry = channelsWithMessages.find((entry) => entry.channel.kind === 'findings')
     const deadEndsEntry = channelsWithMessages.find((entry) => entry.channel.kind === 'dead_ends')
 

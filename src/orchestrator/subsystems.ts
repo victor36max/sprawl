@@ -867,13 +867,23 @@ export function finalizeHaltedRunState(params: {
   readonly emit: (event: OrchestratorEvent) => void
 }): void {
   if (params.winnerProposalId !== undefined) {
-    completeWinningAgent({
-      runId: params.runId,
-      store: params.store,
-      winnerAgentId: params.excludeAgentId ?? null,
-      ...(params.clock !== undefined ? { clock: params.clock } : {}),
-      emit: params.emit,
-    })
+    const winningProposal = params.store.getProposal(params.winnerProposalId)
+    const completedIds = new Set<string>()
+    if (params.excludeAgentId !== undefined && params.excludeAgentId !== null) {
+      completedIds.add(params.excludeAgentId)
+    }
+    if (winningProposal !== null && winningProposal.sourceAgentId !== null) {
+      completedIds.add(winningProposal.sourceAgentId)
+    }
+    for (const id of completedIds) {
+      completeWinningAgent({
+        runId: params.runId,
+        store: params.store,
+        winnerAgentId: id,
+        ...(params.clock !== undefined ? { clock: params.clock } : {}),
+        emit: params.emit,
+      })
+    }
     params.store.setRunWinnerProposal(params.runId, params.winnerProposalId)
   }
   dismissOpenUserQuestions({

@@ -1967,4 +1967,125 @@ describe('cli/tui-projection', () => {
       store.close()
     }
   })
+
+  it('hydrates promotedFrom and source-branch composedFrom provenance on [5] Result and Deliverable cards', () => {
+    const root = makeTempDir('sprawl-proj-promoted-')
+    const runDir = resolveRunDirectory('run-proj-promoted', { cwd: root, homeDir: root })
+    const store = SprawlStore.openForRunDir(runDir)
+
+    try {
+      const { run, channels } = store.createRun({
+        id: 'run-proj-promoted',
+        prompt: 'Promote Synthesizer branch directly',
+        mode: 'repo',
+        workspaceMode: 'worktree',
+        rootPath: root,
+        baseCommit: 'abc1234',
+        branchFactor: 2,
+        maxDepth: 2,
+        maxAgents: 6,
+        maxConcurrent: 2,
+      })
+      const a0 = store.createAgent({
+        id: 'a0',
+        runId: run.id,
+        depth: 0,
+        hypothesis: 'Lead',
+        angle: 'Lead',
+        profileName: 'agy',
+        harness: 'agy',
+        status: 'completed',
+        workspacePath: join(root, 'a0'),
+        scopedChannelId: channels.rootScoped.id,
+      })
+      store.createAgent({
+        id: 'a1',
+        runId: run.id,
+        parentId: a0.id,
+        depth: 1,
+        hypothesis: 'Branch 1',
+        angle: 'Fix',
+        profileName: 'claude',
+        harness: 'claude',
+        status: 'completed',
+        workspacePath: join(root, 'a1'),
+        scopedChannelId: channels.rootScoped.id,
+      })
+      store.createAgent({
+        id: 'a2',
+        runId: run.id,
+        parentId: a0.id,
+        depth: 1,
+        specialization: 'synthesizer',
+        hypothesis: 'Synthesizer',
+        angle: 'Combine',
+        profileName: 'codex',
+        harness: 'codex',
+        status: 'completed',
+        workspacePath: join(root, 'a2'),
+        scopedChannelId: channels.rootScoped.id,
+      })
+      store.appendEvent({
+        runId: run.id,
+        agentId: 'a2',
+        kind: 'branch_cherry_picked',
+        payload: { sourceAgentId: 'a1', targetAgentId: 'a2', paths: ['fix.ts'] },
+      })
+
+      const prop = store.createProposal({
+        id: 'prop-promoted-a2',
+        runId: run.id,
+        agentId: a0.id,
+        sourceAgentId: 'a2',
+        summary: 'Verified Synthesizer a2 directly.',
+      })
+      store.setRunWinnerProposal(run.id, prop.id)
+      store.updateRunStatus(run.id, 'completed')
+
+      store.postChannelMessage({
+        runId: run.id,
+        channelId: channels.rootScoped.id,
+        senderAgentId: a0.id,
+        senderLabel: 'a0 (agy)',
+        body: 'Verified Synthesizer a2 directly.',
+        metadata: {
+          kind: 'deliverable_ready',
+          nonWake: true,
+          proposalId: prop.id,
+          agentId: a0.id,
+          sourceAgentId: 'a2',
+          promotionTarget: 'branch sprawl/run-proj-promoted',
+        },
+      })
+      store.appendEvent({
+        runId: run.id,
+        agentId: a0.id,
+        kind: 'deliverable_ready',
+        payload: {
+          proposalId: prop.id,
+          agentId: a0.id,
+          sourceAgentId: 'a2',
+          checkpointNumber: 1,
+          promotionTarget: 'branch sprawl/run-proj-promoted',
+        },
+      })
+
+      const inspectState = buildReadOnlyInspectState(store, runDir, store.getRun(run.id)!)
+      expect(inspectState.completion?.winnerAgentId).toBe('a0')
+      expect(inspectState.completion?.promotedFrom).toBe('a2')
+      expect(inspectState.completion?.composedFrom).toEqual(['a1'])
+
+      const deliverableCardMsg = inspectState.channelMessages.find(
+        (m) => m.chatKind === 'deliverable',
+      )
+      expect(deliverableCardMsg?.deliverable?.promotedFrom).toBe('a2')
+
+      const promotedBeat = inspectState.channelMessages.find((m) =>
+        m.storyBeat?.text.includes('Deliverable promoted'),
+      )
+      expect(promotedBeat?.storyBeat?.text).toContain('from a2')
+    } finally {
+      store.close()
+    }
+  })
 })

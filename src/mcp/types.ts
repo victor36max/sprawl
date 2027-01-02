@@ -190,6 +190,7 @@ export type CompleteBranchToolInput = z.infer<typeof completeBranchInputSchema>
 export const proposeSolutionInputSchema = z.object({
   summary: z.string().trim().min(1, 'summary must be non-empty'),
   artifacts: z.array(z.string().trim().min(1)).optional(),
+  source_agent_id: z.string().trim().min(1, 'source_agent_id must be non-empty').optional(),
 })
 
 export type ProposeSolutionToolInput = z.infer<typeof proposeSolutionInputSchema>

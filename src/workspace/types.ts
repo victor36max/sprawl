@@ -213,6 +213,7 @@ export interface ReportWinner {
   readonly summary: string
   readonly promotionTarget?: string | null
   readonly artifacts?: readonly string[]
+  readonly promotedFrom?: string | null
   readonly composedFrom?: readonly string[]
 }
 

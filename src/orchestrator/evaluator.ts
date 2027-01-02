@@ -200,7 +200,11 @@ export class ProposalEvaluator {
         return
       }
       if (isLeadCoordinatorAgent(proposer)) {
-        const { activeUnreportedChildren } = this.buildLeadChildTrackSummary(run, proposer)
+        const { activeUnreportedChildren } = this.buildLeadChildTrackSummary(
+          run,
+          proposer,
+          proposal.sourceAgentId,
+        )
         if (
           activeUnreportedChildren.length > 0 &&
           !this.proposalExplicitlyNotesRunningTracks(proposal.summary, activeUnreportedChildren)
@@ -249,6 +253,7 @@ export class ProposalEvaluator {
   private buildLeadChildTrackSummary(
     run: RunRecord,
     lead: AgentRecord,
+    promotedSourceAgentId?: string | null,
   ): {
     readonly trackStatuses: readonly ChildTrackStatusSummary[]
     readonly activeUnreportedChildren: readonly AgentRecord[]
@@ -262,6 +267,9 @@ export class ProposalEvaluator {
     const proposals = this.store.listProposals(run.id)
 
     const reportedAgentIds = new Set<string>()
+    if (promotedSourceAgentId !== undefined && promotedSourceAgentId !== null) {
+      reportedAgentIds.add(promotedSourceAgentId)
+    }
     for (const msg of findingsMessages) {
       if (msg.senderAgentId !== null) {
         reportedAgentIds.add(msg.senderAgentId)

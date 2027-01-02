@@ -154,8 +154,15 @@ function renderWinnerSection(winner: ReportWinner | null | undefined): string[] 
   if (winner.promotionTarget) {
     lines.push(`- **Promotion Target:** ${winner.promotionTarget}`)
   }
+  const provenanceParts: string[] = []
+  if (winner.promotedFrom) {
+    provenanceParts.push(`Promoted from: ${winner.promotedFrom}`)
+  }
   if (winner.composedFrom && winner.composedFrom.length > 0) {
-    lines.push(`- **Branch Provenance:** Composed: ${winner.composedFrom.join(' + ')}`)
+    provenanceParts.push(`Composed: ${winner.composedFrom.join(' + ')}`)
+  }
+  if (provenanceParts.length > 0) {
+    lines.push(`- **Branch Provenance:** ${provenanceParts.join(' · ')}`)
   }
 
   lines.push('', '### Summary', '', winner.summary.trim())
@@ -273,7 +280,7 @@ export function renderSprawlReport(input: SprawlReportInput): string {
     '## Agent Tree Overview',
     '',
     '```text',
-    renderAgentTree(input.agents, input.winner?.agentId),
+    renderAgentTree(input.agents, input.winner?.promotedFrom ?? input.winner?.agentId),
     '```',
   ]
 

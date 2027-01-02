@@ -1150,5 +1150,40 @@ describe('LocalMcpServer end-to-end over Streamable HTTP and stdio', () => {
       .object({ children: z.array(z.object({ id: z.string() })).min(1) })
       .parse(spawned.data).children[0]!.id
     expect(store.getSeededEliteIdsForAgent(run.id, spawnedId)).toEqual([elite1.id, elite2Id])
+
+    // Lead a0 promotes verified child a1 directly via MCP propose_solution({ source_agent_id })
+    const proposed = parseCallToolResult(
+      await connA0.client.callTool({
+        name: 'propose_solution',
+        arguments: {
+          summary: 'Verified child a1 directly via MCP',
+          source_agent_id: a1.id,
+        },
+      }),
+    )
+    expect(proposed.isError).toBe(false)
+    const parsedProposal = z
+      .object({
+        proposal: z.object({
+          id: z.string(),
+          agentId: z.literal('a0'),
+          sourceAgentId: z.literal('a1'),
+        }),
+      })
+      .parse(proposed.data).proposal
+    expect(store.getProposal(parsedProposal.id)?.sourceAgentId).toBe('a1')
+
+    // Child calling propose_solution with source_agent_id is rejected over MCP
+    const proposeDenied = parseCallToolResult(
+      await connA1.client.callTool({
+        name: 'propose_solution',
+        arguments: {
+          summary: 'Unauthorized promotion',
+          source_agent_id: a2.id,
+        },
+      }),
+    )
+    expect(proposeDenied.isError).toBe(true)
+    expect(errorPayloadSchema.parse(proposeDenied.data).error.code).toBe('ROLE_PERMISSION_DENIED')
   })
 })

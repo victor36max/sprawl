@@ -238,13 +238,22 @@ function renderDeliverableCard(params: {
 
   const hasMeta =
     card !== undefined &&
-    (card.promotionTarget !== undefined ||
+    (card.promotedFrom !== undefined ||
+      card.promotionTarget !== undefined ||
       card.diffStats !== undefined ||
       card.reportPath !== undefined ||
       (card.artifacts !== undefined && card.artifacts.length > 0))
 
   if (hasMeta && card !== undefined) {
     contentLines.push('')
+    if (card.promotedFrom) {
+      for (const wrapped of wrapTextWithAnsi(
+        `${theme.style('PROMOTED FROM:', 'Z8')} ${theme.style(card.promotedFrom, 'Z10', undefined, { bold: true })}`,
+        innerWidth,
+      )) {
+        contentLines.push(wrapped)
+      }
+    }
     if (card.promotionTarget) {
       const diffSuffix = card.diffStats
         ? ` (${String(card.diffStats.filesChanged)} files, +${String(card.diffStats.insertions)}/-${String(card.diffStats.deletions)})`

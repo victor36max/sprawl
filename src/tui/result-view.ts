@@ -190,8 +190,14 @@ export class ResultInspectorView implements Component {
     const answerContent: string[] = []
 
     const hasTrackHeader = Boolean(completion?.winnerHypothesis)
-    const hasComposedBadge =
-      completion?.composedFrom !== undefined && completion.composedFrom.length > 0
+    const provenanceParts: string[] = []
+    if (completion?.promotedFrom) {
+      provenanceParts.push(`Promoted from: ${completion.promotedFrom}`)
+    }
+    if (completion?.composedFrom !== undefined && completion.composedFrom.length > 0) {
+      provenanceParts.push(`Composed: ${completion.composedFrom.join(' + ')}`)
+    }
+    const hasProvenanceBadge = provenanceParts.length > 0
 
     if (completion?.winnerHypothesis) {
       for (const wrapped of wrapTextWithAnsi(
@@ -201,13 +207,13 @@ export class ResultInspectorView implements Component {
         answerContent.push(wrapped)
       }
     }
-    if (hasComposedBadge && completion?.composedFrom) {
-      const badgeLabel = `Composed: ${completion.composedFrom.join(' + ')}`
+    if (hasProvenanceBadge) {
+      const badgeLabel = provenanceParts.join(' · ')
       for (const wrapped of wrapTextWithAnsi(theme.style(badgeLabel, 'Z8'), proseWidth)) {
         answerContent.push(wrapped)
       }
     }
-    if (hasTrackHeader || hasComposedBadge) {
+    if (hasTrackHeader || hasProvenanceBadge) {
       answerContent.push('')
     }
 

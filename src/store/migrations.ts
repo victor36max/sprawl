@@ -191,6 +191,11 @@ CREATE INDEX idx_user_questions_run_status ON user_questions(run_id, status);
 CREATE INDEX idx_user_questions_agent ON user_questions(agent_id);
 `
 
+const ADD_PROPOSAL_SOURCE_AGENT_ID_SQL = `
+ALTER TABLE proposals
+  ADD COLUMN source_agent_id TEXT REFERENCES agents(id);
+`
+
 export const MIGRATIONS: readonly Migration[] = [
   {
     version: 1,
@@ -225,6 +230,13 @@ export const MIGRATIONS: readonly Migration[] = [
     name: 'add_user_questions',
     up(db) {
       db.exec(ADD_USER_QUESTIONS_SQL)
+    },
+  },
+  {
+    version: 6,
+    name: 'add_proposal_source_agent_id',
+    up(db) {
+      db.exec(ADD_PROPOSAL_SOURCE_AGENT_ID_SQL)
     },
   },
 ]
