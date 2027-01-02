@@ -138,7 +138,7 @@ async function deliverDirectiveToLead(params: {
     } else {
       throw new OrchestratorError(
         'INVALID_STATE',
-        `Cannot nudge Lead "${lead.id}" in terminal status "${lead.status}"`,
+        `Cannot steer Lead "${lead.id}" in terminal status "${lead.status}"`,
       )
     }
   }

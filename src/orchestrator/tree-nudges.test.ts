@@ -498,7 +498,7 @@ describe('orchestrator tree-nudges (prune-with-reason, challenge, favor)', () =>
         }),
       ).rejects.toMatchObject({
         code: 'INVALID_STATE',
-        message: 'Cannot nudge Lead "a0" in terminal status "completed"',
+        message: 'Cannot steer Lead "a0" in terminal status "completed"',
       })
     }
 
