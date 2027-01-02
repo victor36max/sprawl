@@ -10,6 +10,7 @@ export {
   handleUpdateCommand,
   type HandleUpdateCommandOptions,
   type UpdateCommandResult,
+  type UpdateSignalTarget,
 } from './command'
 export {
   createTuiUpdatePoller,

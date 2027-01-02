@@ -7,6 +7,7 @@ import {
   executeFollowUpCommand,
   executeResumeCommand,
   executeRunCommand,
+  resolveStartupChannelInfo,
   type ExecuteCliRunOptions,
   type ExecuteCliRunResult,
 } from '@/cli/runner'
@@ -37,11 +38,7 @@ import {
   type LauncherTab,
   type RecentRunItem,
 } from '@/tui/index'
-import {
-  createTuiUpdatePoller,
-  detectInstallChannel,
-  relaunchUpdatedExecutable,
-} from '@/updater/index'
+import { createTuiUpdatePoller, relaunchUpdatedExecutable } from '@/updater/index'
 import { detectWorkspace, REPORT_FILENAME } from '@/workspace/index'
 
 const LAUNCHER_OPTIONAL_CONFIG_KEYS: readonly (keyof ConfigFile)[] = [
@@ -216,12 +213,7 @@ export async function executeLauncherCommand(
   const cwd = resolve(options.cwd ?? process.cwd())
   const homeDir = options.homeDir
   const terminal = options.terminal ?? new ProcessTerminal()
-  const startupChannelInfo =
-    options.updateChannelInfo ??
-    detectInstallChannel({
-      ...(options.env !== undefined ? { env: options.env } : {}),
-      ...(homeDir !== undefined ? { homeDir } : {}),
-    })
+  const startupChannelInfo = resolveStartupChannelInfo(options)
 
   let workspaceMode: 'repo' | 'non-repo' = 'non-repo'
   let workspaceLabel = basename(cwd) || cwd
@@ -480,6 +472,7 @@ export async function executeLauncherCommand(
         cwd,
         terminal,
         canReturnToLauncher: true,
+        updateChannelInfo: startupChannelInfo,
         themeOptions: handoffThemeOptions,
         ...(lastDetectedAppearance !== undefined
           ? { initialDetectedAppearance: lastDetectedAppearance }

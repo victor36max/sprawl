@@ -11,7 +11,14 @@ export interface UpdateCommandResult {
   readonly stderr: string
 }
 
-export interface HandleUpdateCommandOptions extends Omit<ExecuteUpdateOptions, 'mode'> {}
+export interface UpdateSignalTarget {
+  on(event: 'SIGINT' | 'SIGTERM', listener: () => void): unknown
+  off(event: 'SIGINT' | 'SIGTERM', listener: () => void): unknown
+}
+
+export interface HandleUpdateCommandOptions extends Omit<ExecuteUpdateOptions, 'mode'> {
+  readonly signalTarget?: UpdateSignalTarget
+}
 
 export function formatUpdateResult(
   result: UpdateExecutionResult,
@@ -83,10 +90,75 @@ export async function handleUpdateCommand(
   command: Pick<ParsedUpdateCommand, 'check' | 'json'>,
   options: HandleUpdateCommandOptions,
 ): Promise<UpdateCommandResult> {
-  const result = await executeUpdateOperation({
-    ...options,
-    mode: command.check ? 'check' : 'explicit',
-  })
+  const { signalTarget = process, signal: callerSignal, ...executeOptions } = options
+  const controller = new AbortController()
+  const signalState: { received: 'SIGINT' | 'SIGTERM' | null } = { received: null }
+
+  const onSigInt = (): void => {
+    if (signalState.received === null) {
+      signalState.received = 'SIGINT'
+    }
+    if (!controller.signal.aborted) {
+      controller.abort(new Error('Update aborted by SIGINT'))
+    }
+  }
+
+  const onSigTerm = (): void => {
+    if (signalState.received === null) {
+      signalState.received = 'SIGTERM'
+    }
+    if (!controller.signal.aborted) {
+      controller.abort(new Error('Update aborted by SIGTERM'))
+    }
+  }
+
+  signalTarget.on('SIGINT', onSigInt)
+  signalTarget.on('SIGTERM', onSigTerm)
+
+  const combinedSignal =
+    callerSignal !== undefined
+      ? AbortSignal.any([callerSignal, controller.signal])
+      : controller.signal
+
+  let result: UpdateExecutionResult
+  try {
+    result = await executeUpdateOperation({
+      ...executeOptions,
+      signal: combinedSignal,
+      mode: command.check ? 'check' : 'explicit',
+    })
+  } finally {
+    signalTarget.off('SIGINT', onSigInt)
+    signalTarget.off('SIGTERM', onSigTerm)
+  }
+
+  const receivedSignal = signalState.received
+  if (receivedSignal !== null) {
+    const signalExitCode = receivedSignal === 'SIGINT' ? 130 : 143
+    const effectiveResult: UpdateExecutionResult =
+      result.status === 'skipped'
+        ? { ...result, reason: `Update aborted by ${receivedSignal}` }
+        : result
+    if (command.json) {
+      return {
+        exitCode: signalExitCode,
+        stdout: `${JSON.stringify(effectiveResult, null, 2)}\n`,
+        stderr: '',
+      }
+    }
+    if (effectiveResult.status === 'skipped' || effectiveResult.status === 'error') {
+      return {
+        exitCode: signalExitCode,
+        stdout: '',
+        stderr: `Update aborted by ${receivedSignal}.\n`,
+      }
+    }
+    return {
+      exitCode: signalExitCode,
+      stdout: formatUpdateResult(effectiveResult, { checkOnly: command.check }),
+      stderr: '',
+    }
+  }
 
   const exitCode = result.status === 'error' ? 1 : 0
   if (command.json) {

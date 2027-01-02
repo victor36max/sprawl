@@ -23,6 +23,7 @@ import {
   executeFollowUpCommand,
   executeResumeCommand,
   executeRunCommand,
+  resolveStartupChannelInfo,
   type ExecuteCliRunResult,
 } from '@/cli/runner'
 import { handleInspectCommand, handleStatusCommand } from '@/cli/status-inspect'
@@ -144,8 +145,10 @@ export async function runCli(
       options.canReturnToLauncher ??
       (isInteractive && !cfg.headless && !cmd.json && cmd.format === undefined)
     const sharedTerminal = options.terminal ?? (canReturn ? new ProcessTerminal() : undefined)
+    const startupChannelInfo = resolveStartupChannelInfo(options)
     const result = await execute({
       ...options,
+      updateChannelInfo: startupChannelInfo,
       ...(sharedTerminal !== undefined ? { terminal: sharedTerminal } : {}),
       ...(canReturn ? { canReturnToLauncher: true } : {}),
     })
@@ -155,6 +158,7 @@ export async function runCli(
         result.detectedThemeAppearance ?? options.initialDetectedAppearance
       return executeLauncherCommand({
         ...options,
+        updateChannelInfo: startupChannelInfo,
         ...(sharedTerminal !== undefined ? { terminal: sharedTerminal } : {}),
         isInteractiveTty: true,
         initialTab: 'new-run',

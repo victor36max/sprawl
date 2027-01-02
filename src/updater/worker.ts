@@ -350,6 +350,9 @@ export async function executeUpdateOperation(
         ...(fetchImpl !== undefined ? { fetchImpl } : {}),
         ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
       })
+      if (isSignalAborted(options.signal)) {
+        return buildAbortedResult(channel, options.currentVersion)
+      }
       return mapCheckOnlyResult(result, channel, options.currentVersion)
     } catch (error) {
       if (isSignalAborted(options.signal)) {

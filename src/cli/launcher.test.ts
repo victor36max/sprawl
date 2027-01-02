@@ -1470,4 +1470,196 @@ describe('cli/launcher', () => {
     expect(devRes.exitCode).toBe(0)
     expect(devRelaunchCalls).toEqual([])
   })
+
+  it('preserves startup standalone channelInfo when navigating Launcher -> Resume -> U reload even after post-swap detection degrades', async () => {
+    const root = makeTempDir('sprawl-launcher-resume-ota-')
+    const projectDir = join(root, 'project')
+    const homeDir = join(root, 'home')
+    mkdirSync(projectDir, { recursive: true })
+    mkdirSync(homeDir, { recursive: true })
+
+    writeUpdateState(
+      {
+        last_checked_at: new Date().toISOString(),
+        latest_version: '9.9.9',
+        staged_version: '9.9.9',
+        channel: 'standalone',
+        last_error: null,
+      },
+      homeDir,
+    )
+
+    const pausedRunDir = resolveRunDirectory('run-paused-ota-reload', { cwd: projectDir, homeDir })
+    const pausedStore = SprawlStore.openForRunDir(pausedRunDir)
+    pausedStore.createRun({
+      id: 'run-paused-ota-reload',
+      prompt: 'Paused run reloaded after OTA swap',
+      mode: 'non-repo',
+      workspaceMode: 'sandbox',
+      rootPath: projectDir,
+      branchFactor: 1,
+      maxDepth: 1,
+      maxAgents: 4,
+      maxConcurrent: 2,
+    })
+    pausedStore.updateRunStatus('run-paused-ota-reload', 'paused_human')
+    pausedStore.close()
+
+    let detectCalls = 0
+    const relaunchCalls: Array<{
+      readonly args: readonly string[]
+      readonly cwd?: string
+      readonly channelInfo?: { readonly channel: string; readonly binaryPath?: string }
+    }> = []
+
+    const driver = createCompletingDriver()
+    const drivers = new Map<HarnessKind, CliDriver>([['agy', driver]])
+    const term = new VirtualTerminal({ columns: 140, rows: 34 })
+
+    const res = await executeLauncherCommand({
+      cwd: projectDir,
+      homeDir,
+      terminal: term,
+      initialTab: 'recent-runs',
+      themeOptions: { color: 'none' },
+      detectAvailable: () => ['agy'],
+      drivers,
+      watchdog: { intervalMs: 25 },
+      env: { SPRAWL_NO_AUTO_UPDATE: '1' },
+      detectUpdateChannel: () => {
+        detectCalls += 1
+        return detectCalls === 1
+          ? { channel: 'standalone', binaryPath: '/usr/local/bin/sprawl' }
+          : { channel: 'unknown', reason: 'Simulated deleted Linux /proc/self/exe after swap' }
+      },
+      relaunchExecutable: async (args, opts) => {
+        relaunchCalls.push({
+          args,
+          ...(opts?.cwd !== undefined ? { cwd: opts.cwd } : {}),
+          ...(opts?.channelInfo !== undefined ? { channelInfo: opts.channelInfo } : {}),
+        })
+        return 7
+      },
+      onLauncherCreated: () => {
+        queueMicrotask(() => {
+          term.sendInput('\r') // Resume paused run from Recent Runs
+        })
+      },
+      onOrchestratorCreated: (orchestrator) => {
+        orchestrator.onEvent((event) => {
+          if (event.type === 'deliverable_ready') {
+            setTimeout(() => {
+              term.sendInput('\t') // Nav mode
+              term.sendInput('U') // Reload updated executable
+            }, 25)
+          }
+        })
+      },
+    })
+
+    expect(res.exitCode).toBe(7)
+    expect(res.navigationAction).toBe('reload')
+    expect(detectCalls).toBe(1)
+    expect(relaunchCalls).toEqual([
+      {
+        args: ['resume', 'run-paused-ota-reload'],
+        cwd: projectDir,
+        channelInfo: { channel: 'standalone', binaryPath: '/usr/local/bin/sprawl' },
+      },
+    ])
+  })
+
+  it('preserves startup standalone channelInfo across direct runCli("run") -> [n] Launcher return -> U reload', async () => {
+    const root = makeTempDir('sprawl-direct-return-ota-')
+    const projectDir = join(root, 'project')
+    const homeDir = join(root, 'home')
+    mkdirSync(join(projectDir, '.sprawl'), { recursive: true })
+    mkdirSync(homeDir, { recursive: true })
+
+    writeFileSync(
+      join(projectDir, '.sprawl', 'config.json'),
+      JSON.stringify({
+        branchFactor: 1,
+        maxDepth: 1,
+        maxAgents: 4,
+        maxConcurrent: 2,
+        defaultPool: ['agy'],
+      }),
+      'utf8',
+    )
+
+    writeUpdateState(
+      {
+        last_checked_at: new Date().toISOString(),
+        latest_version: '9.9.9',
+        staged_version: '9.9.9',
+        channel: 'standalone',
+        last_error: null,
+      },
+      homeDir,
+    )
+
+    let detectCalls = 0
+    const relaunchCalls: Array<{
+      readonly args: readonly string[]
+      readonly cwd?: string
+      readonly channelInfo?: { readonly channel: string; readonly binaryPath?: string }
+    }> = []
+
+    const term = new VirtualTerminal({ columns: 140, rows: 34 })
+    const driver = createCompletingDriver()
+    const drivers = new Map<HarnessKind, CliDriver>([['agy', driver]])
+
+    const res = await runCli(['run', 'Direct CLI run then return and reload'], {
+      cwd: projectDir,
+      homeDir,
+      terminal: term,
+      themeOptions: { color: 'none' },
+      detectAvailable: () => ['agy'],
+      drivers,
+      watchdog: { intervalMs: 25 },
+      runIdFactory: () => 'run-direct-ota-return',
+      env: { SPRAWL_NO_AUTO_UPDATE: '1' },
+      detectUpdateChannel: () => {
+        detectCalls += 1
+        return detectCalls === 1
+          ? { channel: 'standalone', binaryPath: '/usr/local/bin/sprawl' }
+          : { channel: 'unknown', reason: 'Simulated deleted Linux /proc/self/exe after swap' }
+      },
+      relaunchExecutable: async (args, opts) => {
+        relaunchCalls.push({
+          args,
+          ...(opts?.cwd !== undefined ? { cwd: opts.cwd } : {}),
+          ...(opts?.channelInfo !== undefined ? { channelInfo: opts.channelInfo } : {}),
+        })
+        return 19
+      },
+      onOrchestratorCreated: (orchestrator) => {
+        orchestrator.onEvent((event) => {
+          if (event.type === 'deliverable_ready') {
+            setTimeout(() => {
+              term.sendInput('\t')
+              term.sendInput('n') // Return to Launcher after run delivers
+            }, 25)
+          }
+        })
+      },
+      onLauncherCreated: () => {
+        queueMicrotask(() => {
+          term.sendInput('\t') // Leave prompt focus
+          term.sendInput('U') // Reload updated executable from Launcher
+        })
+      },
+    })
+
+    expect(res.exitCode).toBe(19)
+    expect(detectCalls).toBe(1)
+    expect(relaunchCalls).toEqual([
+      {
+        args: [],
+        cwd: projectDir,
+        channelInfo: { channel: 'standalone', binaryPath: '/usr/local/bin/sprawl' },
+      },
+    ])
+  })
 })

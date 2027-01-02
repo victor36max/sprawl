@@ -88,6 +88,7 @@ export interface ExecuteCliRunOptions {
   readonly disableAutoUpdate?: boolean
   readonly updatePollIntervalMs?: number
   readonly updateChannelInfo?: InstallChannelDetection
+  readonly detectUpdateChannel?: () => InstallChannelDetection
   readonly updateFetchImpl?: typeof fetch
   readonly onOrchestratorCreated?: (orchestrator: SwarmOrchestrator) => void
   readonly onTuiCreated?: (bridge: TuiOrchestratorBridge) => void
@@ -282,13 +283,15 @@ function formatRuntimeError(error: unknown): string {
   return `${error instanceof Error ? error.message : String(error)}\n`
 }
 
-function resolveStartupChannelInfo(options: ExecuteCliRunOptions): InstallChannelDetection {
+export function resolveStartupChannelInfo(options: ExecuteCliRunOptions): InstallChannelDetection {
   return (
     options.updateChannelInfo ??
-    detectInstallChannel({
-      ...(options.env !== undefined ? { env: options.env } : {}),
-      ...(options.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
-    })
+    (options.detectUpdateChannel !== undefined
+      ? options.detectUpdateChannel()
+      : detectInstallChannel({
+          ...(options.env !== undefined ? { env: options.env } : {}),
+          ...(options.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
+        }))
   )
 }
 
