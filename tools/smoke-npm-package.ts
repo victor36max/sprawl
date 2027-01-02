@@ -123,10 +123,20 @@ function smokeRunInstalledBins(
 
   const helpOut = runChecked(runnerBin, [sprawlBin, '--help'], { cwd: workDir, env })
   assert.match(helpOut, /Usage:/)
+  assert.match(helpOut, /sprawl "<prompt>"/)
+  assert.match(helpOut, /sprawl doctor/)
+  assert.match(helpOut, /sprawl update/)
   assert.match(helpOut, /sprawl run/)
-  assert.match(helpOut, /sprawl status/)
-  assert.match(helpOut, /sprawl inspect/)
-  assert.match(helpOut, /sprawl ctl/)
+  assert.ok(!helpOut.includes('sprawl ctl'), `[${label}] Unexpected sprawl ctl in top-level --help`)
+  assert.ok(!helpOut.includes('follow-up'), `[${label}] Unexpected follow-up in top-level --help`)
+  assert.match(
+    runChecked(runnerBin, [sprawlBin, 'run', '--help'], { cwd: workDir, env }),
+    /--max-branch/,
+  )
+  assert.match(
+    runChecked(runnerBin, [sprawlBin, 'ctl', '--help'], { cwd: workDir, env }),
+    /post-message/,
+  )
 
   const statusOut = runChecked(runnerBin, [sprawlBin, 'status', '--json'], { cwd: workDir, env })
   assert.deepEqual(JSON.parse(statusOut), { runs: [] })

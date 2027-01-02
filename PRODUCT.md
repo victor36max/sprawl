@@ -27,8 +27,8 @@ Unlike single coding agents (which get stuck in one local minimum) or opaque fir
 ## Operating Context
 
 - Invoked from a developer's terminal inside either a git repo or a plain directory:
-  - Bare **`sprawl`** in an interactive TTY opens the TUI Launcher & Run Configurator (New Run prompt editor + settings, Resume/Inspect picker over recent runs, and defaults saved to `.sprawl/config.json` or `~/.sprawl/config.json`).
-  - Explicit CLI commands (`sprawl run`, `sprawl resume`, `sprawl follow-up`, `sprawl status`, `sprawl inspect`, `sprawl ctl`, and `--headless` NDJSON mode) support scripting, automation, and CI.
+  - Bare **`sprawl`** in an interactive TTY opens the TUI Launcher & Run Configurator (New Run prompt editor + settings, Resume/Inspect picker over recent runs, and defaults saved to `.sprawl/config.json` or `~/.sprawl/config.json`), and **`sprawl "<prompt>"`** launches directly into the TUI using saved defaults.
+  - Explicit CLI commands (`sprawl doctor`, `sprawl update`, plus scripting/automation commands `sprawl run`, `sprawl resume`, `sprawl status`, `sprawl inspect`, internal `sprawl ctl`, and `--headless` NDJSON mode) support diagnostics, updates, scripting, automation, and CI.
 - Runs alongside other terminal panes, editors, and browsers across `60`, `90`, and `140+` column viewports, including `NO_COLOR` and 256-color terminals as well as truecolor modern terminals (Ghostty, Kitty, WezTerm, iTerm2).
 - Isolated modes (`worktree` and `sandbox`) never touch the user's working tree until verified and promoted (`sprawl/<run-id>` branch/patch + `SPRAWL_REPORT.md` in repos, or exported artifacts + report outside repos).
 

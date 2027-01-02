@@ -12,7 +12,6 @@ import {
   type CliCommandName,
   type ParsedCtlCommand,
   type ParsedDoctorCommand,
-  type ParsedFollowUpCommand,
   type ParsedInspectCommand,
   type ParsedResumeCommand,
   type ParsedRunCommand,
@@ -20,7 +19,6 @@ import {
   type ParsedUpdateCommand,
 } from '@/cli/parser'
 import {
-  executeFollowUpCommand,
   executeResumeCommand,
   executeRunCommand,
   resolveStartupChannelInfo,
@@ -60,10 +58,6 @@ export interface CliCommandHandlers {
     command: ParsedResumeCommand,
     config: ResolvedRunConfig,
   ) => CliResult | Promise<CliResult>
-  readonly followUp?: (
-    command: ParsedFollowUpCommand,
-    config: ResolvedRunConfig,
-  ) => CliResult | Promise<CliResult>
   readonly status?: (command: ParsedStatusCommand) => CliResult | Promise<CliResult>
   readonly inspect?: (command: ParsedInspectCommand) => CliResult | Promise<CliResult>
   readonly doctor?: (command: ParsedDoctorCommand) => CliResult | Promise<CliResult>
@@ -80,9 +74,7 @@ export function formatHelp(command?: CliCommandName): string {
   return formatCommandHelp(CLI_NAME, CLI_VERSION, command)
 }
 
-async function dispatchWithRunConfig<
-  TCommand extends ParsedRunCommand | ParsedResumeCommand | ParsedFollowUpCommand,
->(
+async function dispatchWithRunConfig<TCommand extends ParsedRunCommand | ParsedResumeCommand>(
   command: TCommand,
   options: RunCliOptions,
   handler:
@@ -137,7 +129,7 @@ export async function runCli(
     (options.terminal !== undefined ? true : process.stdin.isTTY && process.stdout.isTTY)
 
   const runWithOptionalLauncherReturn = async (
-    cmd: ParsedRunCommand | ParsedResumeCommand | ParsedFollowUpCommand,
+    cmd: ParsedRunCommand | ParsedResumeCommand,
     cfg: ResolvedRunConfig,
     execute: (runOptions: RunCliOptions) => Promise<ExecuteCliRunResult>,
   ): Promise<CliResult> => {
@@ -224,13 +216,6 @@ export async function runCli(
       return dispatchWithRunConfig(parsed, options, options.handlers?.resume, (cmd, cfg) =>
         runWithOptionalLauncherReturn(cmd, cfg, (runOpts) =>
           executeResumeCommand(cmd, cfg, runOpts),
-        ),
-      )
-
-    case 'follow-up':
-      return dispatchWithRunConfig(parsed, options, options.handlers?.followUp, (cmd, cfg) =>
-        runWithOptionalLauncherReturn(cmd, cfg, (runOpts) =>
-          executeFollowUpCommand(cmd, cfg, runOpts),
         ),
       )
 
