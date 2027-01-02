@@ -12,6 +12,7 @@ import {
   formatIsoTimestamp,
   isValidAgentStatusTransition,
   nowIso,
+  resolveProposalPromotionAgentId,
 } from '@/store/types'
 
 describe('store types and helpers', () => {
@@ -64,5 +65,8 @@ describe('store types and helpers', () => {
       global: '#global',
       rootScoped: '#root',
     })
+
+    expect(resolveProposalPromotionAgentId({ agentId: 'a0', sourceAgentId: null })).toBe('a0')
+    expect(resolveProposalPromotionAgentId({ agentId: 'a0', sourceAgentId: 'a2' })).toBe('a2')
   })
 })

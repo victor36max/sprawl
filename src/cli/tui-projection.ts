@@ -22,6 +22,7 @@ import {
   hasStructuredDeadEndMetadata,
   isFindingsCheckpointMessage,
   parseDeadEndMetadata,
+  resolveProposalPromotionAgentId,
   type AgentRecord,
   type ChannelRecord,
   type MessageRecord,
@@ -325,8 +326,11 @@ export function projectStoreChannels(params: {
         typeof meta?.['proposalId'] === 'string' ? meta['proposalId'] : `p-${String(msg.id)}`
       const proposal = params.store.getProposal(proposalId)
       const promotedFrom =
-        proposal?.sourceAgentId ??
-        (typeof meta?.['sourceAgentId'] === 'string' ? meta['sourceAgentId'] : undefined)
+        proposal !== null
+          ? (proposal.sourceAgentId ?? undefined)
+          : typeof meta?.['sourceAgentId'] === 'string'
+            ? meta['sourceAgentId']
+            : undefined
       const promotionTarget =
         typeof meta?.['promotionTarget'] === 'string' ? meta['promotionTarget'] : undefined
       const reportPath = typeof meta?.['reportPath'] === 'string' ? meta['reportPath'] : undefined
@@ -860,13 +864,37 @@ export function hydratePersistedDeliverableSummary(params: {
 
   const resolvedWinnerId = winnerAgent?.id ?? winnerAgentId
   const promotedFrom =
-    winnerProposal?.sourceAgentId ??
-    (typeof primaryEvent?.payload['sourceAgentId'] === 'string'
-      ? primaryEvent.payload['sourceAgentId']
-      : typeof fallbackEvent?.payload['sourceAgentId'] === 'string'
-        ? fallbackEvent.payload['sourceAgentId']
-        : undefined)
-  const promotionSourceId = promotedFrom ?? resolvedWinnerId
+    winnerProposal !== null
+      ? (winnerProposal.sourceAgentId ?? undefined)
+      : typeof primaryEvent?.payload['sourceAgentId'] === 'string'
+        ? primaryEvent.payload['sourceAgentId']
+        : typeof fallbackEvent?.payload['sourceAgentId'] === 'string'
+          ? fallbackEvent.payload['sourceAgentId']
+          : undefined
+  const promotionSourceId =
+    winnerProposal !== null
+      ? resolveProposalPromotionAgentId(winnerProposal)
+      : (promotedFrom ?? resolvedWinnerId)
+  const primaryProposalId =
+    typeof primaryEvent?.payload['proposalId'] === 'string'
+      ? primaryEvent.payload['proposalId']
+      : typeof primaryEvent?.payload['winnerProposalId'] === 'string'
+        ? primaryEvent.payload['winnerProposalId']
+        : null
+  const fallbackProposalId =
+    typeof fallbackEvent?.payload['proposalId'] === 'string'
+      ? fallbackEvent.payload['proposalId']
+      : typeof fallbackEvent?.payload['winnerProposalId'] === 'string'
+        ? fallbackEvent.payload['winnerProposalId']
+        : null
+  const fallbackMatchesWinner =
+    fallbackEvent !== undefined &&
+    (winnerProposal === null ||
+      fallbackProposalId === null ||
+      fallbackProposalId === winnerProposal.id) &&
+    (primaryProposalId === null ||
+      fallbackProposalId === null ||
+      fallbackProposalId === primaryProposalId)
   const composedFromEvents =
     promotionSourceId !== null
       ? collectComposedSourceBranches(store, run.id, promotionSourceId)
@@ -874,7 +902,8 @@ export function hydratePersistedDeliverableSummary(params: {
   const persistedComposedFrom =
     promotionSourceId !== null
       ? readStringArray(
-          primaryEvent?.payload['composedFrom'] ?? fallbackEvent?.payload['composedFrom'],
+          primaryEvent?.payload['composedFrom'] ??
+            (fallbackMatchesWinner ? fallbackEvent.payload['composedFrom'] : undefined),
         )
       : []
   const composedFrom = composedFromEvents.length > 0 ? composedFromEvents : persistedComposedFrom

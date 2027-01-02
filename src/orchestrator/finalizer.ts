@@ -24,6 +24,7 @@ import {
   DEFAULT_CHANNEL_NAMES,
   LEAD_COORDINATOR_AGENT_ID,
   nowIso,
+  resolveProposalPromotionAgentId,
   type AgentRecord,
   type Clock,
   type MessageRecord,
@@ -84,8 +85,11 @@ function resolvePromotionAgent(
   winnerProposal: ProposalRecord | null,
   winnerAgent: AgentRecord | null,
 ): AgentRecord | null {
-  if (winnerProposal !== null && winnerProposal.sourceAgentId !== null) {
-    return store.getAgent(winnerProposal.sourceAgentId) ?? winnerAgent
+  if (winnerProposal !== null) {
+    const promotionAgentId = resolveProposalPromotionAgentId(winnerProposal)
+    return winnerAgent?.id === promotionAgentId
+      ? winnerAgent
+      : (store.getAgent(promotionAgentId) ?? winnerAgent)
   }
   return winnerAgent
 }
@@ -609,7 +613,10 @@ export async function completeRunFinalization(params: {
             : `report ${promotion.reportPath}`
         : `exported ${promotion.outputDir}`
 
-  const promotionAgentId = winnerProposal?.sourceAgentId ?? winnerAgent?.id ?? null
+  const promotionAgentId =
+    winnerProposal !== null
+      ? resolveProposalPromotionAgentId(winnerProposal)
+      : (winnerAgent?.id ?? null)
   const composedFrom =
     promotionAgentId !== null ? collectComposedSourceBranches(store, runId, promotionAgentId) : []
 

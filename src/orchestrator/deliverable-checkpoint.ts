@@ -9,6 +9,7 @@ import {
   collectComposedSourceBranches,
   isLeadCoordinatorAgent,
   nowIso,
+  resolveProposalPromotionAgentId,
   type AgentRecord,
   type Clock,
   type ProposalRecord,
@@ -261,7 +262,7 @@ export async function publishDeliverableCheckpoint(params: {
   const composedFrom = collectComposedSourceBranches(
     store,
     runId,
-    acceptedProposal.sourceAgentId ?? agent.id,
+    resolveProposalPromotionAgentId(acceptedProposal),
   )
 
   store.appendEvent({

@@ -444,6 +444,12 @@ export function resolveRunAndAgent(
   return { run, agent }
 }
 
+const PROMOTABLE_SOURCE_AGENT_STATUSES: ReadonlySet<AgentRecord['status']> = new Set([
+  'completed',
+  'sleeping',
+  'running',
+])
+
 /**
  * Validates optional `source_agent_id` on `propose_solution`.
  * Only root lead `a0` may specify `source_agent_id`; omitting it or passing `a0`
@@ -486,6 +492,13 @@ export function resolveProposalSourceAgent(params: {
     throw new McpToolError(
       'INVALID_INPUT',
       `Cannot promote pruned source agent "${target.id}": pruned branches have discarded workspaces.`,
+      { sourceAgentId: target.id, status: target.status },
+    )
+  }
+  if (!PROMOTABLE_SOURCE_AGENT_STATUSES.has(target.status)) {
+    throw new McpToolError(
+      'INVALID_INPUT',
+      `Cannot promote source agent "${target.id}" with status "${target.status}": only completed, sleeping, or running branches may be promoted.`,
       { sourceAgentId: target.id, status: target.status },
     )
   }

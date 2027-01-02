@@ -729,4 +729,124 @@ describe('ProposalEvaluator', () => {
       expect(wake3.message).not.toContain('[Falsification Verdict: SURVIVED]')
     }
   })
+
+  it('treats proposal.sourceAgentId as reported during Lead synthesis readiness checks so promoting a running child is not deferred for that branch', async () => {
+    const root = makeTempDir('sprawl-eval-promoted-src-')
+    const detection = await detectWorkspace(root)
+    const wm = createWorkspaceManager({ runId: 'eval-promoted-src', detection })
+    await wm.init()
+
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    const { run, channels } = store.createRun({
+      id: 'eval-promoted-src',
+      prompt: 'Promote verified child directly without deferral',
+      mode: 'non-repo',
+      rootPath: root,
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 8,
+      maxConcurrent: 2,
+    })
+
+    const wsA0 = await wm.createRootWorkspace('a0')
+    const a0 = store.createAgent({
+      id: 'a0',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Lead',
+      angle: 'Lead',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'running',
+      workspacePath: wsA0.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+    const wsA1 = await wm.createChildWorkspace('a0', 'a1')
+    const a1 = store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      parentId: a0.id,
+      depth: 1,
+      hypothesis: 'Sibling track still running',
+      angle: 'Alt',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'running',
+      workspacePath: wsA1.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+    const wsA2 = await wm.createChildWorkspace('a0', 'a2')
+    const a2 = store.createAgent({
+      id: 'a2',
+      runId: run.id,
+      parentId: a0.id,
+      depth: 1,
+      hypothesis: 'Verified fix branch',
+      angle: 'Direct',
+      profileName: 'codex',
+      harness: 'codex',
+      status: 'running',
+      workspacePath: wsA2.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    const router = new MessageRouter({ store, runId: run.id, onWakeAgent: () => {} })
+    const wd = new SwarmWatchdog({ store, runId: run.id, startedAtMs: 0 })
+    const winners: string[] = []
+
+    const evaluator = trackEvaluator(
+      new ProposalEvaluator({
+        runId: run.id,
+        store,
+        router,
+        watchdog: wd,
+        callbacks: {
+          emit: () => {},
+          isRunActive: () => true,
+          onScheduleWake: () => {},
+          onRequestQuiescenceCheck: () => {},
+          onImmediateWinner: async (params) => {
+            winners.push(params.proposalId)
+          },
+        },
+      }),
+    )
+
+    // 1. Both a1 and a2 are running & unreported. Promoting a2 treats a2 as reported,
+    // so deferral only cites remaining unreported sibling a1 (not a2).
+    const propWhileA1Running = store.createProposal({
+      id: 'prop-src-a2-defer-a1',
+      runId: run.id,
+      agentId: a0.id,
+      sourceAgentId: a2.id,
+      summary: 'Verified direct patch ready for delivery.',
+    })
+    evaluator.triggerEvaluation(propWhileA1Running)
+    await evaluator.waitForAll()
+
+    expect(winners).toEqual([])
+    const deferredEvents = store.listEvents(run.id, { kind: 'lead_synthesis_deferred' })
+    expect(deferredEvents).toHaveLength(1)
+    expect(deferredEvents[0]?.payload['activeChildIds']).toEqual([a1.id])
+    router.drainWakeDigest(a0.id)
+
+    // 2. Once a1 completes, a2 is still running & never posted to #findings, yet
+    // promoting a2 via sourceAgentId bypasses deferral for a2 and accepts immediately.
+    store.transitionAgentStatus(a1.id, 'completed')
+    const propDirectA2 = store.createProposal({
+      id: 'prop-src-a2-accept',
+      runId: run.id,
+      agentId: a0.id,
+      sourceAgentId: a2.id,
+      summary: 'Verified direct patch ready for delivery.',
+    })
+    evaluator.triggerEvaluation(propDirectA2)
+    await evaluator.waitForAll()
+
+    expect(winners).toEqual([propDirectA2.id])
+    expect(store.getRun(run.id)?.winnerProposalId).toBe(propDirectA2.id)
+    expect(store.getProposal(propDirectA2.id)?.humanDecision).toBe('accepted')
+  })
 })

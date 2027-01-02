@@ -432,6 +432,19 @@ describe('inspectBranchDiffPeek', () => {
       expect(res.fallbackSource).toBe('winner-patch')
       expect(res.summary?.filesChanged).toBe(1)
       expect(res.patch).toContain('+export const value = 99')
+
+      // Peeking Lead a0 (isDeliverable: false) must NOT return a2's saved winner.patch
+      const leadPeek = await inspectBranchDiffPeek({
+        store,
+        runId,
+        agentId: 'a0',
+        isDeliverable: false,
+        runDir,
+      })
+      expect(leadPeek.kind).toBe('unavailable')
+      expect(leadPeek.fallbackSource).toBeUndefined()
+      expect(leadPeek.patch).toBeUndefined()
+      expect(leadPeek.notice).toContain('not on disk')
     } finally {
       store.close()
     }

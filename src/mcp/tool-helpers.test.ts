@@ -1,3 +1,5 @@
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { z } from 'zod'
@@ -11,6 +13,7 @@ import {
   normalizeStoreError,
   parseOrThrow,
   resolveChallengedAgentForFalsifier,
+  resolveProposalSourceAgent,
   resolveRunDirectoryPath,
 } from '@/mcp/tool-helpers'
 import { McpToolError } from '@/mcp/types'
@@ -356,6 +359,146 @@ describe('mcp/tool-helpers', () => {
       ).toThrow(expect.objectContaining({ code: 'NOT_FOUND' }))
     } finally {
       store.close()
+    }
+  })
+
+  it('validates resolveProposalSourceAgent for Lead permissions, allowed statuses (completed/sleeping/running), foreign runs, and disk presence', () => {
+    const tempRoot = mkdtempSync(path.join(tmpdir(), 'sprawl-source-helper-'))
+    const store = SprawlStore.open(':memory:')
+    try {
+      const { run, channels } = store.createRun({
+        id: 'run-src-1',
+        prompt: 'Validate source_agent_id',
+        mode: 'non-repo',
+        rootPath: tempRoot,
+        branchFactor: 2,
+        maxDepth: 2,
+        maxAgents: 10,
+        maxConcurrent: 2,
+      })
+      const { run: otherRun, channels: otherChannels } = store.createRun({
+        id: 'run-src-2',
+        prompt: 'Foreign run',
+        mode: 'non-repo',
+        rootPath: tempRoot,
+        branchFactor: 2,
+        maxDepth: 2,
+        maxAgents: 4,
+        maxConcurrent: 2,
+      })
+
+      const a0 = store.createAgent({
+        id: 'a0',
+        runId: run.id,
+        depth: 0,
+        hypothesis: 'Lead',
+        angle: 'Coord',
+        profileName: 'agy',
+        harness: 'agy',
+        status: 'running',
+        workspacePath: tempRoot,
+        scopedChannelId: channels.rootScoped.id,
+      })
+      const foreignAgent = store.createAgent({
+        id: 'f1',
+        runId: otherRun.id,
+        depth: 0,
+        hypothesis: 'Foreign',
+        angle: 'Foreign',
+        profileName: 'pi',
+        harness: 'pi',
+        status: 'completed',
+        workspacePath: tempRoot,
+        scopedChannelId: otherChannels.rootScoped.id,
+      })
+
+      const makeChild = (id: string, status: AgentRecord['status'], workspacePath = tempRoot) =>
+        store.createAgent({
+          id,
+          runId: run.id,
+          parentId: a0.id,
+          depth: 1,
+          hypothesis: `Child ${id}`,
+          angle: id,
+          profileName: 'codex',
+          harness: 'codex',
+          status,
+          workspacePath,
+          scopedChannelId: channels.rootScoped.id,
+        })
+
+      const completedChild = makeChild('a-completed', 'completed')
+      const sleepingChild = makeChild('a-sleeping', 'sleeping')
+      const runningChild = makeChild('a-running', 'running')
+      const prunedChild = makeChild('a-pruned', 'pruned')
+      const failedChild = makeChild('a-failed', 'failed')
+      const cancelledChild = makeChild('a-cancelled', 'cancelled')
+      const queuedChild = makeChild('a-queued', 'queued')
+      const missingDiskChild = makeChild(
+        'a-missing-disk',
+        'completed',
+        path.join(tempRoot, 'does-not-exist'),
+      )
+
+      // Omitted or self -> null
+      expect(
+        resolveProposalSourceAgent({ store, run, caller: a0, sourceAgentId: undefined }),
+      ).toBeNull()
+      expect(
+        resolveProposalSourceAgent({ store, run, caller: a0, sourceAgentId: a0.id }),
+      ).toBeNull()
+
+      // Non-lead caller rejected with ROLE_PERMISSION_DENIED
+      expect(() =>
+        resolveProposalSourceAgent({
+          store,
+          run,
+          caller: runningChild,
+          sourceAgentId: completedChild.id,
+        }),
+      ).toThrow(expect.objectContaining({ code: 'ROLE_PERMISSION_DENIED' }))
+
+      // Missing agent -> NOT_FOUND
+      expect(() =>
+        resolveProposalSourceAgent({ store, run, caller: a0, sourceAgentId: 'a999' }),
+      ).toThrow(expect.objectContaining({ code: 'NOT_FOUND' }))
+
+      // Foreign run -> INVALID_INPUT
+      expect(() =>
+        resolveProposalSourceAgent({ store, run, caller: a0, sourceAgentId: foreignAgent.id }),
+      ).toThrow(expect.objectContaining({ code: 'INVALID_INPUT' }))
+
+      // Allowed statuses succeed when workspace exists on disk
+      expect(
+        resolveProposalSourceAgent({ store, run, caller: a0, sourceAgentId: completedChild.id })
+          ?.id,
+      ).toBe('a-completed')
+      expect(
+        resolveProposalSourceAgent({ store, run, caller: a0, sourceAgentId: sleepingChild.id })?.id,
+      ).toBe('a-sleeping')
+      expect(
+        resolveProposalSourceAgent({ store, run, caller: a0, sourceAgentId: runningChild.id })?.id,
+      ).toBe('a-running')
+
+      // Disallowed statuses (pruned, failed, cancelled, queued) rejected with INVALID_INPUT
+      for (const disallowed of [prunedChild, failedChild, cancelledChild, queuedChild]) {
+        expect(() =>
+          resolveProposalSourceAgent({ store, run, caller: a0, sourceAgentId: disallowed.id }),
+        ).toThrow(expect.objectContaining({ code: 'INVALID_INPUT' }))
+      }
+
+      // Missing workspace on disk -> NOT_FOUND
+      expect(() =>
+        resolveProposalSourceAgent({
+          store,
+          run,
+          caller: a0,
+          sourceAgentId: missingDiskChild.id,
+        }),
+      ).toThrow(expect.objectContaining({ code: 'NOT_FOUND' }))
+    } finally {
+      store.close()
+      rmSync(tempRoot, { recursive: true, force: true })
     }
   })
 })

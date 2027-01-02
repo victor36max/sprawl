@@ -5,8 +5,9 @@ import { afterEach, describe, expect, it } from 'vitest'
 import type { CliDriver, HarnessKind } from '@/adapters/driver'
 import type { ResolvedRunConfig } from '@/config/loader'
 import { markStoreEventHandled, reconcileStoreEvents } from '@/orchestrator/recovery'
-import { createOrchestratorSubsystems } from '@/orchestrator/subsystems'
+import { createOrchestratorSubsystems, finalizeHaltedRunState } from '@/orchestrator/subsystems'
 import type { OrchestratorEvent } from '@/orchestrator/types'
+import { SwarmWatchdog } from '@/orchestrator/watchdog'
 import { SprawlStore } from '@/store/index'
 import { detectWorkspace } from '@/workspace/detect'
 import { createWorkspaceManager } from '@/workspace/manager'
@@ -464,5 +465,129 @@ describe('orchestrator/subsystems', () => {
         await subsystems.mcpServer.close()
       }
     }
+  })
+
+  it('transitions winningProposal.sourceAgentId to completed alongside excludeAgentId in finalizeHaltedRunState while cancelling remaining non-terminal agents', async () => {
+    const root = makeTempDir('sprawl-subsys-halt-')
+    const detection = await detectWorkspace(root)
+    const wm = createWorkspaceManager({ runId: 'subsys-halt', detection })
+    await wm.init()
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    const { run, channels } = store.createRun({
+      id: 'subsys-halt',
+      prompt: 'Finalize halted run with promoted source branch',
+      mode: 'non-repo',
+      rootPath: root,
+      branchFactor: 3,
+      maxDepth: 2,
+      maxAgents: 8,
+      maxConcurrent: 2,
+    })
+
+    const wsA0 = await wm.createRootWorkspace('a0')
+    const wsA1 = await wm.createChildWorkspace('a0', 'a1')
+    const wsA2 = await wm.createChildWorkspace('a0', 'a2')
+    const wsA3 = await wm.createChildWorkspace('a0', 'a3')
+
+    const a0 = store.createAgent({
+      id: 'a0',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Lead',
+      angle: 'Lead',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'running',
+      workspacePath: wsA0.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+    const a1 = store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      parentId: a0.id,
+      depth: 1,
+      hypothesis: 'Running non-winner',
+      angle: 'Alt 1',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'running',
+      workspacePath: wsA1.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+    const a2 = store.createAgent({
+      id: 'a2',
+      runId: run.id,
+      parentId: a0.id,
+      depth: 1,
+      hypothesis: 'Promoted sleeping source',
+      angle: 'Winner source',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'sleeping',
+      workspacePath: wsA2.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+    const a3 = store.createAgent({
+      id: 'a3',
+      runId: run.id,
+      parentId: a0.id,
+      depth: 1,
+      hypothesis: 'Queued non-winner',
+      angle: 'Alt 2',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'queued',
+      workspacePath: wsA3.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    const prop = store.createProposal({
+      id: 'prop-halt-src-a2',
+      runId: run.id,
+      agentId: a0.id,
+      sourceAgentId: a2.id,
+      summary: 'Promote a2 directly',
+    })
+    store.createUserQuestion({
+      id: 'q-open-halt',
+      runId: run.id,
+      agentId: a0.id,
+      question: 'Pending question before halt?',
+      options: [{ label: 'Yes' }, { label: 'No' }],
+    })
+
+    const watchdog = new SwarmWatchdog({ store, runId: run.id, startedAtMs: 0 })
+    const events: OrchestratorEvent[] = []
+
+    finalizeHaltedRunState({
+      runId: run.id,
+      store,
+      watchdog,
+      runStatus: 'completed',
+      excludeAgentId: a0.id,
+      winnerProposalId: prop.id,
+      emit: (ev) => events.push(ev),
+    })
+
+    expect(store.getAgent(a0.id)?.status).toBe('completed')
+    expect(store.getAgent(a2.id)?.status).toBe('completed')
+    expect(store.getAgent(a1.id)?.status).toBe('cancelled')
+    expect(store.getAgent(a3.id)?.status).toBe('cancelled')
+    expect(store.getRun(run.id)?.winnerProposalId).toBe(prop.id)
+    expect(store.getRun(run.id)?.status).toBe('completed')
+    expect(store.getPendingUserQuestion(run.id)).toBeNull()
+
+    const statusChanges = events
+      .filter(
+        (ev): ev is Extract<OrchestratorEvent, { type: 'agent_status_changed' }> =>
+          ev.type === 'agent_status_changed',
+      )
+      .map((ev) => ({ agentId: ev.agent.id, to: ev.agent.status }))
+    expect(statusChanges).toContainEqual({ agentId: a0.id, to: 'completed' })
+    expect(statusChanges).toContainEqual({ agentId: a2.id, to: 'completed' })
+    expect(statusChanges).toContainEqual({ agentId: a1.id, to: 'cancelled' })
+    expect(statusChanges).toContainEqual({ agentId: a3.id, to: 'cancelled' })
   })
 })

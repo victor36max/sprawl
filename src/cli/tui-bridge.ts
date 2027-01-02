@@ -42,6 +42,7 @@ import type {
 } from '@/orchestrator/index'
 import {
   collectComposedSourceBranches,
+  resolveProposalPromotionAgentId,
   TERMINAL_AGENT_STATUSES,
   type AgentRecord,
   type SprawlStore,
@@ -402,7 +403,10 @@ export class TuiOrchestratorBridge {
           : result.outcome === 'cancelled'
             ? 'cancelled'
             : 'failed'
-    const promotionSourceId = result.winnerProposal?.sourceAgentId ?? result.winnerAgent?.id ?? null
+    const promotionSourceId =
+      result.winnerProposal !== null
+        ? resolveProposalPromotionAgentId(result.winnerProposal)
+        : (result.winnerAgent?.id ?? null)
     const composedFrom =
       this.store.isOpen && promotionSourceId !== null
         ? collectComposedSourceBranches(this.store, result.run.id, promotionSourceId)
@@ -716,7 +720,7 @@ export class TuiOrchestratorBridge {
           ? collectComposedSourceBranches(
               this.store,
               event.runId,
-              event.proposal.sourceAgentId ?? event.agent.id,
+              resolveProposalPromotionAgentId(event.proposal),
             )
           : []
         const summary = buildLiveCompletionSummary({

@@ -4,6 +4,7 @@ import {
   DEFAULT_CHANNEL_NAMES,
   listRunDirectories,
   locateRunDirectory,
+  resolveProposalPromotionAgentId,
   SprawlStore,
   StoreValidationError,
   type AgentRecord,
@@ -562,7 +563,7 @@ export function handleInspectCommand(
 
     const tree = renderAgentTree(
       buildReportTreeNodes(agents),
-      winnerProposal?.sourceAgentId ?? winnerProposal?.agentId ?? null,
+      winnerProposal !== null ? resolveProposalPromotionAgentId(winnerProposal) : null,
     )
     const findingsEntry = channelsWithMessages.find((entry) => entry.channel.kind === 'findings')
     const deadEndsEntry = channelsWithMessages.find((entry) => entry.channel.kind === 'dead_ends')
