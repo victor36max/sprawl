@@ -331,6 +331,13 @@ export interface FlattenedTreeRow {
   readonly descendantCount: number
 }
 
+export interface TreeRowsView {
+  readonly rows: readonly FlattenedTreeRow[]
+  readonly hiddenFinishedCount: number
+  readonly collapsibleFinishedCount: number
+  readonly hiddenAgentIds: ReadonlySet<string>
+}
+
 export const WIDE_BREAKPOINT = 110
 export const MEDIUM_BREAKPOINT = 80
 export const PROSE_MAX_MEASURE = 72
@@ -378,7 +385,80 @@ export function isCapsReached(state: ExposureState): boolean {
   return getLiveNodeCount(state) >= state.maxAgents || state.currentDepth >= state.maxDepth
 }
 
-export function buildTreeRows(agents: readonly AgentNodeView[]): FlattenedTreeRow[] {
+export function shouldDefaultShowFinishedTree(
+  state: Pick<ExposureState, 'status' | 'readOnly'>,
+): boolean {
+  return state.readOnly === true || isTerminalRunStatus(state.status)
+}
+
+export function resolveShowFinishedAgents(
+  state: Pick<ExposureState, 'status' | 'readOnly'>,
+  override: boolean | undefined,
+): boolean {
+  return override ?? shouldDefaultShowFinishedTree(state)
+}
+
+export function resolveVisibleSelectedAgentId(
+  state: Pick<ExposureState, 'agents'>,
+  selectedAgentId: string | undefined,
+  treeView: TreeRowsView,
+): string | undefined {
+  if (treeView.rows.length === 0) {
+    return undefined
+  }
+  if (
+    selectedAgentId !== undefined &&
+    treeView.rows.some((row) => row.agent.id === selectedAgentId)
+  ) {
+    return selectedAgentId
+  }
+  if (selectedAgentId !== undefined) {
+    const selectedAgent = state.agents.find((agent) => agent.id === selectedAgentId)
+    if (selectedAgent !== undefined) {
+      const visibleIds = new Set(treeView.rows.map((row) => row.agent.id))
+      const visibleLiveIds = new Set(
+        treeView.rows
+          .filter((row) => !isTerminalAgentStatus(row.agent.status))
+          .map((row) => row.agent.id),
+      )
+      const siblings = state.agents.filter((agent) => agent.parentId === selectedAgent.parentId)
+      const selectedIdx = siblings.findIndex((agent) => agent.id === selectedAgentId)
+      if (selectedIdx !== -1) {
+        for (let offset = 1; offset < siblings.length; offset++) {
+          const nextSibling = siblings[selectedIdx + offset]
+          if (nextSibling && visibleLiveIds.has(nextSibling.id)) {
+            return nextSibling.id
+          }
+          const prevSibling = siblings[selectedIdx - offset]
+          if (prevSibling && visibleLiveIds.has(prevSibling.id)) {
+            return prevSibling.id
+          }
+        }
+      }
+      if (visibleIds.has('a0')) {
+        return 'a0'
+      }
+      const byId = new Map(state.agents.map((agent) => [agent.id, agent]))
+      const seenAncestors = new Set<string>([selectedAgent.id])
+      let cursor = selectedAgent.parentId
+      while (cursor !== null && !seenAncestors.has(cursor)) {
+        seenAncestors.add(cursor)
+        if (visibleIds.has(cursor)) {
+          return cursor
+        }
+        cursor = byId.get(cursor)?.parentId ?? null
+      }
+    }
+  }
+  const leading = treeView.rows.find((row) => row.agent.isLeading)
+  return leading?.agent.id ?? treeView.rows[0]?.agent.id
+}
+
+export function buildVisibleTreeRows(
+  agents: readonly AgentNodeView[],
+  options: { readonly hideFinished?: boolean } = {},
+): TreeRowsView {
+  const hideFinished = options.hideFinished === true
   const byId = new Map<string, AgentNodeView>()
   const childrenByParent = new Map<string | null, AgentNodeView[]>()
 
@@ -420,6 +500,74 @@ export function buildTreeRows(agents: readonly AgentNodeView[]): FlattenedTreeRo
     return total
   }
 
+  const hasLiveMemo = new Map<string, boolean>()
+  const hasLiveInSubtree = (agentId: string, active: Set<string>): boolean => {
+    const cached = hasLiveMemo.get(agentId)
+    if (cached !== undefined) {
+      return cached
+    }
+    const agent = byId.get(agentId)
+    if (!agent) {
+      return false
+    }
+    if (!isTerminalAgentStatus(agent.status)) {
+      hasLiveMemo.set(agentId, true)
+      return true
+    }
+    const children = childrenByParent.get(agentId)
+    if (!children || children.length === 0) {
+      hasLiveMemo.set(agentId, false)
+      return false
+    }
+    active.add(agentId)
+    let hasLive = false
+    for (const child of children) {
+      if (!active.has(child.id) && hasLiveInSubtree(child.id, active)) {
+        hasLive = true
+        break
+      }
+    }
+    active.delete(agentId)
+    hasLiveMemo.set(agentId, hasLive)
+    return hasLive
+  }
+
+  const isHideableFinishedChild = (agent: AgentNodeView): boolean => {
+    if (agent.id === 'a0') {
+      return false
+    }
+    const hasParent = agent.parentId !== null && byId.has(agent.parentId)
+    if (agent.depth <= 0 && !hasParent) {
+      return false
+    }
+    if (!isTerminalAgentStatus(agent.status)) {
+      return false
+    }
+    return !hasLiveInSubtree(agent.id, new Set<string>())
+  }
+
+  const collapsibleIds = new Set<string>()
+  const countedVisited = new Set<string>()
+  const collectCollapsible = (nodes: readonly AgentNodeView[]): void => {
+    for (const agent of nodes) {
+      if (countedVisited.has(agent.id)) {
+        continue
+      }
+      countedVisited.add(agent.id)
+      if (isHideableFinishedChild(agent)) {
+        collapsibleIds.add(agent.id)
+      }
+      const children = childrenByParent.get(agent.id)
+      if (children && children.length > 0) {
+        collectCollapsible(children)
+      }
+    }
+  }
+
+  const roots = childrenByParent.get(null) ?? []
+  collectCollapsible(roots)
+
+  const hiddenAgentIds: ReadonlySet<string> = hideFinished ? collapsibleIds : new Set<string>()
   const rows: FlattenedTreeRow[] = []
   const visited = new Set<string>()
 
@@ -428,13 +576,14 @@ export function buildTreeRows(agents: readonly AgentNodeView[]): FlattenedTreeRo
     ancestorPrefix: string,
     isRootLevel: boolean,
   ): void => {
-    for (let index = 0; index < nodes.length; index++) {
-      const agent = nodes[index]
+    const visibleNodes = hideFinished ? nodes.filter((node) => !hiddenAgentIds.has(node.id)) : nodes
+    for (let index = 0; index < visibleNodes.length; index++) {
+      const agent = visibleNodes[index]
       if (!agent || visited.has(agent.id)) {
         continue
       }
       visited.add(agent.id)
-      const isLast = index === nodes.length - 1
+      const isLast = index === visibleNodes.length - 1
       const prefix = isRootLevel ? '' : `${ancestorPrefix}${isLast ? '╰─ ' : '├─ '}`
       const hatchState = resolveHatchState(agent)
       const isStruck = agent.status === 'pruned' || agent.status === 'cancelled'
@@ -457,9 +606,17 @@ export function buildTreeRows(agents: readonly AgentNodeView[]): FlattenedTreeRo
     }
   }
 
-  const roots = childrenByParent.get(null) ?? []
   visit(roots, '', true)
-  return rows
+  return {
+    rows,
+    hiddenFinishedCount: hiddenAgentIds.size,
+    collapsibleFinishedCount: collapsibleIds.size,
+    hiddenAgentIds,
+  }
+}
+
+export function buildTreeRows(agents: readonly AgentNodeView[]): FlattenedTreeRow[] {
+  return [...buildVisibleTreeRows(agents, { hideFinished: false }).rows]
 }
 
 export function isTerminalRunStatus(status: ExposureState['status']): boolean {

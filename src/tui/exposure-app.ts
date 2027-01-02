@@ -76,6 +76,7 @@ import {
 } from './top-strip'
 import {
   type AgentNodeView,
+  buildVisibleTreeRows,
   canExpandAgent,
   canPruneAgent,
   canReturnToLauncher,
@@ -90,6 +91,8 @@ import {
   isTerminalRunStatus,
   MEDIUM_BREAKPOINT,
   type NarrowPane,
+  resolveShowFinishedAgents,
+  resolveVisibleSelectedAgentId,
   type StoryBeatTarget,
 } from './types'
 
@@ -125,6 +128,7 @@ export class ExposureRecordTui {
   private focusMode: FocusMode
   private lastEscPressMs: number | null = null
   private streamVerbose = false
+  private showFinishedOverride: boolean | undefined
   private railStatusNotice: string | undefined
 
   private seenCounts = {
@@ -213,10 +217,17 @@ export class ExposureRecordTui {
     const guardDismiss = (fn: () => void): void => {
       if (!this.dismissModalOrConfirm()) fn()
     }
-    this.treePane = new LineageTreePane(this.state, this.selectedAgentId, this.theme, {
-      onSelectAgent: (agentId) => guardDismiss(() => this.selectAgent(agentId)),
-      getMinRows: getTreeMinRows,
-    })
+    this.treePane = new LineageTreePane(
+      this.state,
+      this.selectedAgentId,
+      this.theme,
+      {
+        onSelectAgent: (agentId) => guardDismiss(() => this.selectAgent(agentId)),
+        onToggleFinished: () => guardDismiss(() => this.toggleShowFinishedAgents()),
+        getMinRows: getTreeMinRows,
+      },
+      this.isShowingFinishedAgents(),
+    )
 
     const inspectorCallbacks = {
       onSelectPane: (pane: NarrowPane) => guardDismiss(() => this.selectPane(pane)),
@@ -472,6 +483,23 @@ export class ExposureRecordTui {
     return this.streamVerbose
   }
 
+  isShowingFinishedAgents(): boolean {
+    return resolveShowFinishedAgents(this.state, this.showFinishedOverride)
+  }
+
+  toggleShowFinishedAgents(): boolean {
+    if (this.treePane.getCollapsibleFinishedCount() === 0) return this.isShowingFinishedAgents()
+    this.tui.resetTextSelection()
+    this.showFinishedOverride = !this.isShowingFinishedAgents()
+    const treeView = buildVisibleTreeRows(this.state.agents, {
+      hideFinished: !this.showFinishedOverride,
+    })
+    this.selectedAgentId = resolveVisibleSelectedAgentId(this.state, this.selectedAgentId, treeView)
+    this.syncComponents()
+    this.requestRenderIfStarted()
+    return this.showFinishedOverride
+  }
+
   isCadenceTimerActive(): boolean {
     return this.cadenceScheduler.isActive()
   }
@@ -685,6 +713,7 @@ export class ExposureRecordTui {
       activeTab: this.activeTab,
       narrowPane: this.narrowPane,
       lastAutoSwitchedResultKey: this.lastAutoSwitchedResultKey,
+      showFinished: this.isShowingFinishedAgents(),
     })
     this.selectedAgentId = navUpdate.selectedAgentId
     this.activeTab = navUpdate.activeTab
@@ -738,25 +767,20 @@ export class ExposureRecordTui {
   }
 
   selectAgent(agentId: string): void {
-    if (!this.state.agents.some((agent) => agent.id === agentId)) {
-      return
-    }
+    if (!this.state.agents.some((agent) => agent.id === agentId)) return
     this.lastEscPressMs = null
     this.railStatusNotice = undefined
     this.tui.resetTextSelection()
-    if (this.isResultPaneActive()) {
-      this.selectionMovedOnResult = true
-    }
+    if (this.isResultPaneActive()) this.selectionMovedOnResult = true
+    if (this.treePane.list.isAgentHidden(agentId)) this.showFinishedOverride = true
     this.selectedAgentId = agentId
-    this.treePane.scrollToAgent(agentId)
     this.syncComponents()
+    this.treePane.scrollToAgent(agentId)
     this.requestRenderIfStarted()
   }
 
   selectPane(pane: NarrowPane): void {
-    if (pane === 'result' && !hasResultTab(this.state)) {
-      return
-    }
+    if (pane === 'result' && !hasResultTab(this.state)) return
     this.lastEscPressMs = null
     this.railStatusNotice = undefined
     this.tui.resetTextSelection()
@@ -765,9 +789,7 @@ export class ExposureRecordTui {
     } else {
       this.activeTab = pane
       this.narrowPane = pane
-      if (pane === 'result') {
-        this.selectionMovedOnResult = false
-      }
+      if (pane === 'result') this.selectionMovedOnResult = false
       this.markTabSeen(pane)
     }
     this.syncComponents()
@@ -781,36 +803,22 @@ export class ExposureRecordTui {
   }
 
   private closeTransientPrompts(keep?: 'prune' | 'return' | 'settings' | 'diff'): void {
-    if (keep !== 'settings') {
-      this.closeSettingsOverlay()
-    }
-    if (keep !== 'diff') {
-      this.closeDiffPeek()
-    }
-    if (keep !== 'prune') {
-      this.pruneConfirmBar.close()
-    }
-    if (keep !== 'return') {
-      this.returnConfirmBar.close()
-    }
+    if (keep !== 'settings') this.closeSettingsOverlay()
+    if (keep !== 'diff') this.closeDiffPeek()
+    if (keep !== 'prune') this.pruneConfirmBar.close()
+    if (keep !== 'return') this.returnConfirmBar.close()
   }
 
   openSteer(scope: 'global' | 'agent' = 'global'): void {
-    if (!this.composerDock.isVisible()) {
-      return
-    }
-    if (scope === 'agent' && this.selectedAgentId) {
-      this.composerDock.setRecipientTarget(this.selectedAgentId)
-    } else {
-      this.composerDock.setRecipientTarget(LEAD_AGENT_ID)
-    }
+    if (!this.composerDock.isVisible()) return
+    this.composerDock.setRecipientTarget(
+      scope === 'agent' && this.selectedAgentId ? this.selectedAgentId : LEAD_AGENT_ID,
+    )
     this.focusComposer()
   }
 
   openFollowUp(): void {
-    if (!this.composerDock.isVisible()) {
-      return
-    }
+    if (!this.composerDock.isVisible()) return
     this.composerDock.setRecipientTarget(LEAD_AGENT_ID)
     this.focusComposer()
   }
@@ -1105,6 +1113,7 @@ export class ExposureRecordTui {
       focusMode: this.focusMode,
       railStatusNotice: this.railStatusNotice,
       isStreamVisible: this.isStreamPaneVisible(),
+      showFinished: this.isShowingFinishedAgents(),
       streamVerbose: this.streamVerbose,
       cadenceFrame: this.cadenceScheduler.getFrame(),
       topStrip: this.topStrip,
@@ -1162,9 +1171,8 @@ export class ExposureRecordTui {
       onExpand: () => this.expandAgent(this.getSelectedAgent()),
       onInspectDiff: () => this.openDiffPeek(),
       onConfig: () => this.openSettingsOverlay(),
-      onToggleStreamVerbose: () => {
-        this.toggleStreamVerbose()
-      },
+      onToggleFinished: () => this.toggleShowFinishedAgents(),
+      onToggleStreamVerbose: () => this.toggleStreamVerbose(),
       onReturnToLauncher: () => this.triggerReturnOrConfirm(),
       onQuit: () => this.shutdown('user_quit'),
     })
