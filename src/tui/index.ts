@@ -124,6 +124,7 @@ export {
   type RunFailedEvent,
   type RunStartedEvent,
   type SignalTarget,
+  type UserQuestionRequestedHeadlessEvent,
 } from './headless'
 export { ResultFooterStripComponent, ResultInspectorView } from './result-view'
 export {
@@ -199,6 +200,7 @@ export {
   TerminalThemeController,
   type TerminalThemeControllerOptions,
 } from './theme-detect'
+export { type QuestionOptionHit, renderFramedSheet, renderUserQuestionCard } from './question-card'
 export { TopZoneStripComponent, UrgencyBandComponent, VerticalDividerComponent } from './top-strip'
 export {
   type AgentLiveActivityView,
@@ -231,6 +233,7 @@ export {
   formatCompletionBanner,
   formatResultUsageSummary,
   formatUsdCost,
+  hasActivePendingQuestion,
   hasResultTab,
   type HatchState,
   type HumanDeliveryBadge,
@@ -256,6 +259,10 @@ export {
   type StreamEntryView,
   type StreamEventKind,
   type UrgencyBannerView,
+  type UserQuestionCardStatus,
+  type UserQuestionCardView,
+  type UserQuestionOptionSelection,
+  type UserQuestionOptionView,
   type ViewportBreakpoint,
   WIDE_BREAKPOINT,
 } from './types'

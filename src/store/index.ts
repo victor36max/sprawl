@@ -79,6 +79,16 @@ import {
   updateRunConfig,
   updateRunStatus,
 } from '@/store/run-repo'
+import {
+  answerUserQuestion,
+  autoProceedUserQuestion,
+  createUserQuestion,
+  dismissPendingUserQuestions,
+  dismissUserQuestion,
+  getPendingUserQuestion,
+  getUserQuestion,
+  listUserQuestionsByRun,
+} from '@/store/user-question-repo'
 import type {
   AgentRecord,
   AgentStatus,
@@ -92,6 +102,8 @@ import type {
   CreateProposalInput,
   CreateRunInput,
   CreateRunResult,
+  CreateUserQuestionInput,
+  CreateUserQuestionResult,
   EliteRecord,
   EventRecord,
   HumanDecision,
@@ -99,6 +111,7 @@ import type {
   ListElitesFilter,
   ListEventsOptions,
   ListProposalsFilter,
+  ListUserQuestionsFilter,
   MessageReadRecord,
   MessageRecord,
   PostMessageInput,
@@ -116,6 +129,7 @@ import type {
   UpdateRunConfigInput,
   UpsertEliteInput,
   UpsertEliteResult,
+  UserQuestionRecord,
   VerifyDirection,
 } from '@/store/types'
 
@@ -433,6 +447,38 @@ export class SprawlStore implements Disposable {
   getSeededEliteAgentIdsForAgent(runId: string, agentId: string): string[] {
     return getSeededEliteAgentIdsForAgent(this.db, runId, agentId)
   }
+
+  createUserQuestion(input: CreateUserQuestionInput): CreateUserQuestionResult {
+    return createUserQuestion(this.db, input, this.clock)
+  }
+
+  getUserQuestion(questionId: string): UserQuestionRecord | null {
+    return getUserQuestion(this.db, questionId)
+  }
+
+  getPendingUserQuestion(runId: string): UserQuestionRecord | null {
+    return getPendingUserQuestion(this.db, runId)
+  }
+
+  listUserQuestions(runId: string, filter?: ListUserQuestionsFilter): UserQuestionRecord[] {
+    return listUserQuestionsByRun(this.db, runId, filter)
+  }
+
+  answerUserQuestion(questionId: string, answer: string): UserQuestionRecord {
+    return answerUserQuestion(this.db, questionId, answer, this.clock)
+  }
+
+  autoProceedUserQuestion(questionId: string, assumption: string): UserQuestionRecord {
+    return autoProceedUserQuestion(this.db, questionId, assumption, this.clock)
+  }
+
+  dismissUserQuestion(questionId: string): UserQuestionRecord | null {
+    return dismissUserQuestion(this.db, questionId, this.clock)
+  }
+
+  dismissPendingUserQuestions(runId: string): UserQuestionRecord[] {
+    return dismissPendingUserQuestions(this.db, runId, this.clock)
+  }
 }
 
 export * from '@/store/agent-repo'
@@ -450,3 +496,4 @@ export * from '@/store/row-mappers'
 export * from '@/store/run-dir'
 export * from '@/store/run-repo'
 export * from '@/store/types'
+export * from '@/store/user-question-repo'

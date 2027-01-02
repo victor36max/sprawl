@@ -1,3 +1,4 @@
+import { saveBridgeGuardrailDefaults } from '@/cli/tui-bridge-settings'
 import { extractShortClockTime } from '@/cli/tui-projection'
 import {
   buildChatErrorNoticeMessage,
@@ -5,13 +6,7 @@ import {
   buildOptimisticTreeNudgeEchoMessage,
   buildTreeNudgeErrorNoticeMessage,
 } from '@/cli/tui-story-beats'
-import {
-  formatDurationMs,
-  saveScopedRunConfig,
-  type ConfigFile,
-  type ConfigScope,
-  type ResolvedRunConfig,
-} from '@/config/index'
+import type { ConfigScope, ResolvedRunConfig } from '@/config/index'
 import type { SwarmOrchestrator } from '@/orchestrator/index'
 import type {
   ChannelMessageView,
@@ -226,36 +221,5 @@ export function saveTuiGuardrailDefaults(params: {
   readonly cwd?: string
   readonly homeDir?: string
 }): string {
-  const { scope, guardrails, config, cwd, homeDir } = params
-  const configFile: ConfigFile = {
-    maxConcurrent: guardrails.maxConcurrent,
-    maxAgents: guardrails.maxAgents,
-    ...(guardrails.maxTimeMs !== undefined
-      ? { maxTime: formatDurationMs(guardrails.maxTimeMs) }
-      : {}),
-    ...(guardrails.maxCost !== undefined ? { maxCost: guardrails.maxCost } : {}),
-    ...(config !== undefined
-      ? {
-          branchFactor: config.branchFactor,
-          maxDepth: config.maxDepth,
-          workspaceMode: config.workspaceMode,
-          sandbox: config.sandbox,
-        }
-      : {}),
-  }
-  const clearKeys: Array<keyof ConfigFile> = []
-  if (guardrails.maxTimeMs === undefined) {
-    clearKeys.push('maxTime')
-  }
-  if (guardrails.maxCost === undefined) {
-    clearKeys.push('maxCost')
-  }
-  const saved = saveScopedRunConfig(configFile, {
-    scope,
-    ...(cwd !== undefined ? { cwd } : {}),
-    ...(homeDir !== undefined ? { homeDir } : {}),
-    mergeExisting: true,
-    clearKeys,
-  })
-  return saved.path
+  return saveBridgeGuardrailDefaults(params)
 }

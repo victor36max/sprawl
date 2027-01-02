@@ -191,6 +191,15 @@ export class LineageTreeRowsComponent implements Component {
       return theme.style(spawnText, 'FILTRATION', undefined, { bold: true })
     }
 
+    if (agent.needsInput === true && !isTerminalAgentStatus(agent.status)) {
+      const label = theme.isNoColor ? '[NEEDS INPUT]' : 'NEEDS INPUT'
+      const token =
+        this.state.readOnly === true || isTerminalRunStatus(this.state.status)
+          ? 'Z10'
+          : 'FILTRATION'
+      return theme.style(label, token, undefined, { bold: true })
+    }
+
     const totalTokens = showTokens ? getAgentTotalTokens(agent) : 0
     const tokenPrefix =
       totalTokens > 0

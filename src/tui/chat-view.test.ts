@@ -1,4 +1,4 @@
-import { stripTerminalSequences, visibleWidth } from '@earendil-works/pi-tui'
+import { colorToRgb, stripTerminalSequences, visibleWidth } from '@earendil-works/pi-tui'
 import { describe, expect, it } from 'vitest'
 import { ChatHeaderStripComponent, ChatTimelineView, resolveChatEntryKind } from './chat-view'
 import { createExposureTheme, type ExposureAppearance, type ExposureColorMode } from './theme'
@@ -601,6 +601,87 @@ describe('ChatTimelineView & ChatHeaderStripComponent', () => {
       const plain = stripTerminalSequences(terminalOutput)
       expect(plain).toContain('→ @a2')
       expect(plain).toContain('@a2')
+    }
+  })
+
+  it('strips FILTRATION, active reply hints, and option clicks from pending Question Cards and header on terminal runs', () => {
+    const theme = createExposureTheme({ color: 'truecolor', appearance: 'dark' })
+    const filtRgb = colorToRgb(theme.colors.FILTRATION)
+    const filtrationRgb = `${String(filtRgb.r)};${String(filtRgb.g)};${String(filtRgb.b)}`
+    const sheetRgb = colorToRgb(theme.colors.FILTRATION_SHEET_BG)
+    const filtrationSheetRgb = `${String(sheetRgb.r)};${String(sheetRgb.g)};${String(sheetRgb.b)}`
+
+    const pendingQuestion = {
+      id: 'q-term-1',
+      agentId: 'a0',
+      question: 'Choose retry count?',
+      options: [{ label: '2' }, { label: '4' }],
+      status: 'pending' as const,
+      createdAt: '2027-01-01T11:20:00.000Z',
+    }
+    const questionMessages = [
+      {
+        id: -2_000_001,
+        channelKind: 'scoped' as const,
+        agentId: 'a0',
+        senderLabel: 'a0 (pi)',
+        harness: 'pi',
+        badge: 'QUESTION',
+        statusTag: 'NEEDS INPUT',
+        highlighted: true,
+        body: pendingQuestion.question,
+        createdAt: pendingQuestion.createdAt,
+        chatKind: 'user_question' as const,
+        userQuestion: pendingQuestion,
+      },
+    ]
+
+    for (const terminalStatus of ['completed', 'failed', 'cancelled'] as const) {
+      const terminalState = makeChatState({
+        status: terminalStatus,
+        readOnly: false,
+        leadWaitingReason: 'user_question',
+        pendingQuestion,
+        channelMessages: questionMessages,
+      })
+
+      const header = new ChatHeaderStripComponent(terminalState, theme)
+      const headerPlain = stripTerminalSequences(header.render(90)[0] ?? '')
+      expect(headerPlain).not.toContain('needs input')
+
+      const clicked: Array<{ questionId: string; optionIndex: number; label: string }> = []
+      const view = new ChatTimelineView(terminalState, undefined, theme, {
+        onSelectQuestionOption: (questionId, optionIndex, label) => {
+          clicked.push({ questionId, optionIndex, label })
+        },
+      })
+      const lines = view.render(90)
+      const raw = lines.join('\n')
+      const plain = lines.map(stripTerminalSequences).join('\n')
+      expect(raw).not.toContain(filtrationRgb)
+      expect(raw).not.toContain(filtrationSheetRgb)
+      expect(plain).not.toContain('Click an option or type')
+
+      for (let row = 0; row < lines.length; row += 1) {
+        const linePlain = stripTerminalSequences(lines[row] ?? '')
+        const idx = linePlain.indexOf('[1] 2')
+        if (idx >= 0) {
+          view.handleMouse({
+            type: 'click',
+            button: 'left',
+            x: idx + 1,
+            y: row,
+            screenX: idx + 1,
+            screenY: row,
+            width: 90,
+            height: lines.length,
+            shift: false,
+            alt: false,
+            ctrl: false,
+          })
+        }
+      }
+      expect(clicked).toEqual([])
     }
   })
 

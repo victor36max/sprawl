@@ -19,6 +19,7 @@ import {
   type HumanMessageDeliveryMode,
   type OrchestratorEvent,
 } from '@/orchestrator/types'
+import { dismissOpenUserQuestions } from '@/orchestrator/user-question'
 import type { SwarmWatchdog } from '@/orchestrator/watchdog'
 
 export type HumanWhiteboardNoteKind = 'dead_end' | 'finding'
@@ -275,6 +276,14 @@ export async function deliverHumanWhiteboardNote(params: {
   })
   const { body: trimmed, channel, message: posted, rootCause } = persisted
 
+  dismissOpenUserQuestions({
+    runId,
+    store,
+    reason: 'superseded_by_human_steer',
+    watchdog,
+    ...(clock !== undefined ? { clock } : {}),
+    emit,
+  })
   clearLeadWaitingHuman()
 
   // Reactivate Lead `a0` if completed in continuous interactive mode so it receives the note

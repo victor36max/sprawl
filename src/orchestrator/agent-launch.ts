@@ -630,6 +630,18 @@ export function finalizeTurnStallState(params: {
     : 'continue_loop'
 }
 
+export function resolveTurnBoundaryDecision(params: {
+  readonly agentId: string
+  readonly router: MessageRouter
+  readonly watchdog: SwarmWatchdog
+}): ReturnType<MessageRouter['onTurnComplete']> {
+  if (params.agentId === LEAD_COORDINATOR_AGENT_ID && params.watchdog.hasPendingUserQuestion()) {
+    params.router.markTurnEnded(params.agentId)
+    return { action: 'sleep' }
+  }
+  return params.router.onTurnComplete(params.agentId)
+}
+
 export function transitionPostTurnToSleep(params: {
   readonly runId: string
   readonly store: SprawlStore

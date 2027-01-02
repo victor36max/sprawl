@@ -3125,4 +3125,86 @@ describe('orchestrator/recovery', () => {
     expect(launched).toEqual(['a1', 'a2', 'a3'])
     expect(emitted.filter((ev) => ev.type === 'agent_spawned')).toHaveLength(3)
   })
+
+  it('persists run.config.headless transitions on both interactive (--no-headless) and --headless resumes', async () => {
+    const root = makeTempDir('sprawl-rec-headless-toggle-')
+    const detection = await detectWorkspace(root)
+    const wm = createWorkspaceManager({ runId: 'rec-headless-toggle', detection })
+    await wm.init()
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    const { run, channels } = store.createRun({
+      id: 'rec-headless-toggle',
+      prompt: 'Resume headless run interactively and back',
+      mode: 'non-repo',
+      rootPath: root,
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 4,
+      maxConcurrent: 2,
+      config: { ...CONFIG, headless: true },
+    })
+    const wsA0 = await wm.createRootWorkspace('a0')
+    store.createAgent({
+      id: 'a0',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Lead',
+      angle: 'Lead',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'sleeping',
+      workspacePath: wsA0.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    const router = new MessageRouter({ store, runId: run.id, onWakeAgent: () => {} })
+    const watchdog = new SwarmWatchdog({ store, runId: run.id, startedAtMs: 0 })
+    const evaluator = trackEvaluator(
+      new ProposalEvaluator({
+        runId: run.id,
+        store,
+        router,
+        watchdog,
+        callbacks: {
+          emit: () => {},
+          isRunActive: () => true,
+          onScheduleWake: () => {},
+          onRequestQuiescenceCheck: () => {},
+          onImmediateWinner: async () => {},
+        },
+      }),
+    )
+
+    // Resuming a formerly headless run interactively must clear run.config.headless to false
+    await recoverResumedRunState({
+      store,
+      workspaceManager: wm,
+      config: { ...CONFIG, headless: false },
+      run: store.getRun(run.id)!,
+      router,
+      watchdog,
+      evaluator,
+      emit: () => {},
+      scheduleLaunch: () => {},
+      scheduleWake: () => {},
+    })
+    expect(store.getRun(run.id)?.config['headless']).toBe(false)
+
+    // Resuming interactively-persisted run with --headless must set run.config.headless to true
+    await recoverResumedRunState({
+      store,
+      workspaceManager: wm,
+      config: { ...CONFIG, headless: true },
+      run: store.getRun(run.id)!,
+      router,
+      watchdog,
+      evaluator,
+      emit: () => {},
+      scheduleLaunch: () => {},
+      scheduleWake: () => {},
+    })
+    expect(store.getRun(run.id)?.config['headless']).toBe(true)
+  })
 })

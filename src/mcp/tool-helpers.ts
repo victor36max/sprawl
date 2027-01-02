@@ -6,6 +6,7 @@ import {
   McpToolError,
   normalizeMcpToolError,
   type SpawnChildSpec,
+  type ToolExecutionContext,
 } from '@/mcp/types'
 import {
   assertSafePathSegment,
@@ -419,4 +420,25 @@ export function resolveChannelForAgent(
     'INVALID_INPUT',
     `Unknown channel "${channelSpec}". Valid channels: scoped, children, findings, dead-ends, global.`,
   )
+}
+
+export function resolveRunAndAgent(
+  store: SprawlStore,
+  context: ToolExecutionContext,
+): { readonly run: RunRecord; readonly agent: AgentRecord } {
+  const run = store.getRun(context.runId)
+  if (!run) {
+    throw new McpToolError('NOT_FOUND', `Run "${context.runId}" not found`)
+  }
+  const agent = store.getAgent(context.agentId)
+  if (!agent) {
+    throw new McpToolError('NOT_FOUND', `Agent "${context.agentId}" not found`)
+  }
+  if (agent.runId !== run.id) {
+    throw new McpToolError(
+      'CHANNEL_ACCESS_DENIED',
+      `Agent "${agent.id}" belongs to run "${agent.runId}", not "${run.id}"`,
+    )
+  }
+  return { run, agent }
 }

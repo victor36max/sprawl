@@ -34,6 +34,7 @@ describe('mcp types and input schemas', () => {
       'forget_fact',
       'record_elite',
       'list_elites',
+      'ask_user',
     ])
     expect(LOGICAL_CHANNEL_NAMES).toEqual(['scoped', 'children', 'findings', 'dead-ends', 'global'])
   })

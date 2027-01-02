@@ -172,6 +172,25 @@ CREATE INDEX idx_elites_run_updated ON elites(run_id, updated_at);
 CREATE INDEX idx_elites_agent ON elites(agent_id);
 `
 
+const ADD_USER_QUESTIONS_SQL = `
+CREATE TABLE user_questions (
+  id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL REFERENCES runs(id),
+  agent_id TEXT NOT NULL REFERENCES agents(id),
+  question TEXT NOT NULL,
+  context TEXT,
+  options_json TEXT,
+  status TEXT NOT NULL CHECK (status IN ('pending', 'answered', 'auto_proceeded', 'dismissed')),
+  answer TEXT,
+  created_at TEXT NOT NULL,
+  answered_at TEXT
+);
+
+CREATE INDEX idx_user_questions_run_created ON user_questions(run_id, created_at);
+CREATE INDEX idx_user_questions_run_status ON user_questions(run_id, status);
+CREATE INDEX idx_user_questions_agent ON user_questions(agent_id);
+`
+
 export const MIGRATIONS: readonly Migration[] = [
   {
     version: 1,
@@ -199,6 +218,13 @@ export const MIGRATIONS: readonly Migration[] = [
     name: 'add_elites_archive',
     up(db) {
       db.exec(ADD_ELITES_ARCHIVE_SQL)
+    },
+  },
+  {
+    version: 5,
+    name: 'add_user_questions',
+    up(db) {
+      db.exec(ADD_USER_QUESTIONS_SQL)
     },
   },
 ]

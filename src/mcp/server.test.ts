@@ -183,9 +183,10 @@ describe('LocalMcpServer end-to-end over Streamable HTTP and stdio', () => {
     const a2Conn = await connectHttpClient(server.getAgentEndpointUrl(a2.id, run.id))
     cleanups.push(() => a2Conn.close())
 
-    // 1. Verify all 12 tools are listed
+    // 1. Verify all 13 tools are listed
     const listed = await a1Conn.client.listTools()
     expect(listed.tools.map((tool) => tool.name).toSorted()).toEqual([
+      'ask_user',
       'cherry_pick_branch',
       'complete_branch',
       'forget_fact',
@@ -397,7 +398,7 @@ describe('LocalMcpServer end-to-end over Streamable HTTP and stdio', () => {
     )
     cleanups.push(() => queryConn.close())
     const tools = await queryConn.client.listTools()
-    expect(tools.tools).toHaveLength(12)
+    expect(tools.tools).toHaveLength(13)
   })
 
   it('supports per-agent stdio MCP transport via connectStdioMcpServer', async () => {

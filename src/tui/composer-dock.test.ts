@@ -1,4 +1,5 @@
 import {
+  colorToRgb,
   CURSOR_MARKER,
   Key,
   renderFakeCursor,
@@ -814,6 +815,105 @@ describe('ComposerDockComponent', () => {
     }
   })
 
+  it('shows NEEDS INPUT and reply placeholder only on non-terminal runs and suppresses both on terminal runs', () => {
+    const theme = createExposureTheme({ color: 'truecolor', appearance: 'dark' })
+    const filtRgb = colorToRgb(theme.colors.FILTRATION)
+    const filtrationBgCode = `48;2;${String(filtRgb.r)};${String(filtRgb.g)};${String(filtRgb.b)}`
+    const pendingQuestion = {
+      id: 'q-dock-1',
+      agentId: 'a0',
+      question: 'Choose backend?',
+      status: 'pending' as const,
+      createdAt: '2027-01-02T03:00:00.000Z',
+    }
+
+    const activeDock = createDockHarness({
+      state: makeComposerState({
+        status: 'running',
+        leadWaitingReason: 'user_question',
+        pendingQuestion,
+      }),
+      color: 'truecolor',
+      width: 90,
+    })
+    const activeLines = activeDock.dock.render(90)
+    const activePlain = activeLines.map(stripTerminalSequences).join('\n')
+    expect(activePlain).toContain('NEEDS INPUT')
+    expect(activePlain).toContain("Reply to Lead's question...")
+    expect(activeLines[0] ?? '').toContain(filtrationBgCode)
+
+    for (const terminalStatus of ['completed', 'failed', 'cancelled'] as const) {
+      const terminalDock = createDockHarness({
+        state: makeComposerState({
+          status: terminalStatus,
+          leadWaitingReason: 'user_question',
+          pendingQuestion,
+        }),
+        color: 'truecolor',
+        width: 90,
+      })
+      const lines = terminalDock.dock.render(90)
+      const plain = lines.map(stripTerminalSequences).join('\n')
+      expect(plain).not.toContain('NEEDS INPUT')
+      expect(plain).not.toContain("Reply to Lead's question...")
+      expect(lines[0] ?? '').not.toContain(filtrationBgCode)
+    }
+  })
+
+  it('shows Reply to Lead placeholder only when targeting a0 and shows Message a1… when targeting an active child', () => {
+    const state = makeComposerState({
+      status: 'running',
+      leadWaitingReason: 'user_question',
+      pendingQuestion: {
+        id: 'q-dock-child',
+        agentId: 'a0',
+        question: 'Choose backend?',
+        status: 'pending',
+        createdAt: '2027-01-02T03:00:00.000Z',
+      },
+      agents: [
+        {
+          id: 'a0',
+          parentId: null,
+          depth: 0,
+          hypothesis: 'Lead',
+          harness: 'pi',
+          status: 'sleeping',
+          ageLabel: '10s',
+        },
+        {
+          id: 'a1',
+          parentId: 'a0',
+          depth: 1,
+          hypothesis: 'Active child worker',
+          harness: 'claude',
+          status: 'running',
+          ageLabel: '5s',
+        },
+      ],
+    })
+    const h = createDockHarness({ state, color: 'none', width: 90 })
+
+    // Default target a0 -> shows Reply to Lead's question...
+    const leadPlain = h.dock.render(90).map(stripTerminalSequences).join('\n')
+    expect(leadPlain).toContain('To: a0 ▾')
+    expect(leadPlain).toContain("Reply to Lead's question...")
+
+    // Cycle target to active child a1 -> shows Message a1… instead of Reply to Lead's question...
+    h.dock.cycleRecipientTarget()
+    expect(h.dock.getRecipientTarget()).toBe('a1')
+    const childPlain = h.dock.render(90).map(stripTerminalSequences).join('\n')
+    expect(childPlain).toContain('To: a1 ▾')
+    expect(childPlain).toContain('Message a1…')
+    expect(childPlain).not.toContain("Reply to Lead's question...")
+
+    // Cycle back to a0 -> restores Reply to Lead's question...
+    h.dock.cycleRecipientTarget()
+    expect(h.dock.getRecipientTarget()).toBe('a0')
+    const backToLeadPlain = h.dock.render(90).map(stripTerminalSequences).join('\n')
+    expect(backToLeadPlain).toContain("Reply to Lead's question...")
+  })
+
   it('recognizes /dead-end and /finding whiteboard commands, renders clear pre-send delivery cues across 60/90/140 cols & NO_COLOR, preserves incomplete prefixes, and emits command payloads', () => {
     const ids = ['a0', 'a1']
     const deadEndParsed = parseComposerInput('/dead-end Avoid recursive locking', ids, 'a0')
@@ -966,5 +1066,29 @@ describe('ComposerDockComponent', () => {
         theme.style('POST TO #findings · BROADCAST', 'FILTRATION', undefined, { bold: true }),
       )
     }
+  })
+
+  it('shows FILTRATION NEEDS INPUT badge only when interactive and pending question exists, never in readOnly mode', () => {
+    const pendingQuestion = {
+      id: 'q-dock-1',
+      agentId: 'a0',
+      question: 'Use PostgreSQL or SQLite?',
+      status: 'pending' as const,
+      createdAt: '2027-01-02T04:00:00.000Z',
+    }
+    const interactiveState = makeComposerState({ pendingQuestion })
+    const h = createDockHarness({ state: interactiveState, color: 'truecolor', width: 120 })
+    const header = h.dock.render(120)[0] ?? ''
+    const pill = h.theme.filtrationPill('NEEDS INPUT')
+    const pillPrefix = pill.slice(0, pill.indexOf(' NEEDS INPUT ') + ' NEEDS INPUT '.length)
+    expect(header).toContain(pillPrefix)
+
+    const readOnlyDock = createDockHarness({
+      state: makeComposerState({ pendingQuestion, readOnly: true }),
+      color: 'truecolor',
+      width: 120,
+    })
+    expect(readOnlyDock.dock.isVisible()).toBe(false)
+    expect(readOnlyDock.dock.render(120)).toEqual([])
   })
 })

@@ -21,6 +21,7 @@ import {
   type MessageRecord,
   type ProposalRecord,
   type RunRecord,
+  type UserQuestionRecord,
 } from '@/store/types'
 import type {
   ApplyPatchToAgentWorkspaceOptions,
@@ -55,6 +56,7 @@ export const MCP_TOOL_NAMES = [
   'forget_fact',
   'record_elite',
   'list_elites',
+  'ask_user',
 ] as const
 
 export type McpToolName = (typeof MCP_TOOL_NAMES)[number]
@@ -277,6 +279,26 @@ export const listElitesInputSchema = z.object({
 })
 
 export type ListElitesToolInput = z.infer<typeof listElitesInputSchema>
+
+export const userQuestionOptionSchema = z.object({
+  label: z.string().trim().min(1, 'option label must be non-empty'),
+  description: z.string().trim().min(1, 'option description must be non-empty').optional(),
+})
+
+export type UserQuestionOptionInput = z.infer<typeof userQuestionOptionSchema>
+
+export const askUserInputSchema = z.object({
+  question: z.string().trim().min(1, 'question must be non-empty'),
+  context: z.string().trim().min(1, 'context must be non-empty').optional(),
+  options: z
+    .array(userQuestionOptionSchema)
+    .min(2, 'options must include between 2 and 6 choices')
+    .max(6, 'options must include between 2 and 6 choices')
+    .optional(),
+  default_if_headless: z.string().trim().min(1, 'default_if_headless must be non-empty').optional(),
+})
+
+export type AskUserToolInput = z.infer<typeof askUserInputSchema>
 
 export type McpToolErrorCode =
   | 'INVALID_INPUT'
@@ -506,6 +528,29 @@ export interface ListElitesToolResult {
   readonly totalCount: number
 }
 
+export interface AskUserWaitingToolResult {
+  readonly status: 'waiting_for_user'
+  readonly question_id: string
+  readonly message: string
+  readonly superseded_question_ids?: readonly string[]
+}
+
+export interface AskUserHeadlessToolResult {
+  readonly status: 'headless_auto_proceed'
+  readonly question_id: string
+  readonly assumption: string
+}
+
+export type AskUserToolResult = AskUserWaitingToolResult | AskUserHeadlessToolResult
+
+export interface UserQuestionRequestedEvent {
+  readonly runId: string
+  readonly agentId: string
+  readonly question: UserQuestionRecord
+  readonly autoProceeded: boolean
+  readonly supersededQuestionIds: readonly string[]
+}
+
 export interface BranchCherryPickedEvent {
   readonly runId: string
   readonly sourceAgentId: string
@@ -586,6 +631,7 @@ export interface SprawlToolCallbacks {
   readonly onBranchCompleted?: (event: BranchCompletedEvent) => void | Promise<void>
   readonly onSolutionProposed?: (event: SolutionProposedEvent) => void | Promise<void>
   readonly onBranchCherryPicked?: (event: BranchCherryPickedEvent) => void | Promise<void>
+  readonly onUserQuestionRequested?: (event: UserQuestionRequestedEvent) => void | Promise<void>
   readonly createChildWorkspace?: (request: ChildWorkspaceRequest) => string | Promise<string>
   readonly cleanupChildWorkspace?: (request: ChildWorkspaceCleanupRequest) => void | Promise<void>
   readonly inspectAgentDiff?: (agentId: string) => Promise<WorkspaceDiffStats>

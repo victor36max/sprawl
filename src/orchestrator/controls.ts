@@ -20,10 +20,12 @@ import {
 } from '@/orchestrator/prompts'
 import { wakeParentIfAllChildrenTerminal, type MessageRouter } from '@/orchestrator/router'
 import type { ConcurrencySemaphore } from '@/orchestrator/semaphore'
+import { dismissOpenUserQuestions } from '@/orchestrator/user-question'
 import {
   isHarnessKind,
   OrchestratorError,
   type CapKind,
+  type LeadWaitingHumanReason,
   type OrchestratorEvent,
   type OrchestratorOutcome,
   type OrchestratorSnapshot,
@@ -506,6 +508,14 @@ export function steerRun(params: {
   if (body.length === 0) {
     throw new OrchestratorError('INVALID_CONFIG', 'Steering message must be non-empty')
   }
+  dismissOpenUserQuestions({
+    runId,
+    store,
+    reason: 'superseded_by_human_steer',
+    watchdog,
+    ...(clock !== undefined ? { clock } : {}),
+    emit,
+  })
 
   const channel =
     target.scope === 'global'
@@ -963,7 +973,7 @@ export async function evaluateSwarmQuiescence(params: {
   readonly requestQuiescenceCheck: () => void
   readonly finalizeOnExhaustion: (reason: string) => Promise<void>
   readonly continuousMode?: boolean
-  readonly onLeadAwaitingHuman?: () => void
+  readonly onLeadAwaitingHuman?: (reason?: LeadWaitingHumanReason) => void
 }): Promise<void> {
   const {
     runId,
@@ -1002,7 +1012,10 @@ export async function evaluateSwarmQuiescence(params: {
 
   let wokeAny = false
   for (const agent of nonTerminal) {
-    if (isLeadCoordinatorAgent(agent) && watchdog.isAwaitingHuman(agent.id)) {
+    if (
+      isLeadCoordinatorAgent(agent) &&
+      (watchdog.isAwaitingHuman(agent.id) || watchdog.hasPendingUserQuestion())
+    ) {
       continue
     }
     if (agent.status === 'sleeping' && router.hasPendingWork(agent.id)) {
@@ -1064,7 +1077,10 @@ export async function evaluateSwarmQuiescence(params: {
     if (children.some((child) => !TERMINAL_AGENT_STATUSES.has(child.status))) {
       continue
     }
-    if (isLeadCoordinatorAgent(agent) && (continuousMode || watchdog.isAwaitingHuman(agent.id))) {
+    if (
+      isLeadCoordinatorAgent(agent) &&
+      (continuousMode || watchdog.isAwaitingHuman(agent.id) || watchdog.hasPendingUserQuestion())
+    ) {
       leadWaitingForHuman = true
       continue
     }
@@ -1084,107 +1100,11 @@ export async function evaluateSwarmQuiescence(params: {
   }
 
   if (leadWaitingForHuman) {
-    onLeadAwaitingHuman?.()
+    onLeadAwaitingHuman?.(watchdog.hasPendingUserQuestion() ? 'user_question' : undefined)
     return
   }
 
   await finalizeOnExhaustion('Swarm reached quiescence with no further runnable branches')
 }
 
-export interface RuntimeGuardrailPatch {
-  readonly maxConcurrent?: number
-  readonly maxAgents?: number
-  readonly maxTimeMs?: number | null
-  readonly maxCost?: number | null
-}
-
-export function applyRuntimeGuardrails(params: {
-  readonly runId: string
-  readonly store: SprawlStore
-  readonly semaphore: ConcurrencySemaphore
-  readonly watchdog: SwarmWatchdog
-  readonly patch: RuntimeGuardrailPatch
-}): RunRecord {
-  const { runId, store, semaphore, watchdog, patch } = params
-  const existing = store.getRun(runId)
-  if (existing === null) {
-    throw new OrchestratorError('INVALID_STATE', `Run "${runId}" not found`)
-  }
-
-  if (
-    patch.maxConcurrent !== undefined &&
-    (!Number.isInteger(patch.maxConcurrent) || patch.maxConcurrent < 1)
-  ) {
-    throw new OrchestratorError(
-      'INVALID_CONFIG',
-      `maxConcurrent must be an integer >= 1, received: ${String(patch.maxConcurrent)}`,
-    )
-  }
-  if (
-    patch.maxAgents !== undefined &&
-    (!Number.isInteger(patch.maxAgents) || patch.maxAgents < 1)
-  ) {
-    throw new OrchestratorError(
-      'INVALID_CONFIG',
-      `maxAgents must be an integer >= 1, received: ${String(patch.maxAgents)}`,
-    )
-  }
-  if (
-    patch.maxTimeMs !== undefined &&
-    patch.maxTimeMs !== null &&
-    (!Number.isFinite(patch.maxTimeMs) || patch.maxTimeMs <= 0)
-  ) {
-    throw new OrchestratorError(
-      'INVALID_CONFIG',
-      `maxTimeMs must be a positive finite number or null, received: ${String(patch.maxTimeMs)}`,
-    )
-  }
-  if (
-    patch.maxCost !== undefined &&
-    patch.maxCost !== null &&
-    (!Number.isFinite(patch.maxCost) || patch.maxCost <= 0)
-  ) {
-    throw new OrchestratorError(
-      'INVALID_CONFIG',
-      `maxCost must be a positive finite number or null, received: ${String(patch.maxCost)}`,
-    )
-  }
-
-  const nextConfig: Record<string, unknown> = { ...existing.config }
-  if (patch.maxTimeMs !== undefined) {
-    nextConfig['maxTimeMs'] = patch.maxTimeMs
-  }
-  if (patch.maxCost !== undefined) {
-    nextConfig['maxCost'] = patch.maxCost
-  }
-
-  const updated = store.updateRunConfig(runId, {
-    ...(patch.maxAgents !== undefined ? { maxAgents: patch.maxAgents } : {}),
-    ...(patch.maxConcurrent !== undefined ? { maxConcurrent: patch.maxConcurrent } : {}),
-    config: nextConfig,
-  })
-
-  if (patch.maxConcurrent !== undefined) {
-    semaphore.setMaxConcurrent(patch.maxConcurrent)
-  }
-  if (patch.maxTimeMs !== undefined || patch.maxCost !== undefined) {
-    watchdog.updateCaps({
-      ...(patch.maxTimeMs !== undefined ? { maxTimeMs: patch.maxTimeMs } : {}),
-      ...(patch.maxCost !== undefined ? { maxCostUsd: patch.maxCost } : {}),
-    })
-  }
-
-  store.appendEvent({
-    runId,
-    agentId: null,
-    kind: 'guardrails_updated',
-    payload: {
-      maxConcurrent: updated.maxConcurrent,
-      maxAgents: updated.maxAgents,
-      maxTimeMs: watchdog.getMaxTimeMs() ?? null,
-      maxCost: watchdog.getMaxCostUsd() ?? null,
-    },
-  })
-
-  return updated
-}
+export { applyRuntimeGuardrails, type RuntimeGuardrailPatch } from '@/orchestrator/subsystems'

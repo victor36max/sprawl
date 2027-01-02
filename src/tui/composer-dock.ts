@@ -36,6 +36,7 @@ import {
   type ComposerSubmitPayload,
   type ComposerWhiteboardCommand,
   type ExposureState,
+  hasActivePendingQuestion,
   isTerminalAgentStatus,
   resolveViewportBreakpoint,
 } from './types'
@@ -556,6 +557,8 @@ export class ComposerDockComponent implements Component, Focusable {
     const cadenceGlyph =
       this.cadenceFrame !== undefined ? getExposureCadenceGlyph(this.cadenceFrame) : '▒▒'
 
+    const hasPendingQuestion = hasActivePendingQuestion(state)
+
     if (parsed.command === 'dead_end') {
       const cueLabel =
         breakpoint === 'wide' ? 'POST TO #dead-ends · HARD CONSTRAINT' : 'HARD CONSTRAINT'
@@ -570,6 +573,10 @@ export class ComposerDockComponent implements Component, Focusable {
     } else if (parsed.hasInlineMention && !parsed.isTargetValid) {
       left.push({
         text: ` ${theme.style(breakpoint === 'narrow' ? 'inactive target' : `@${parsed.displayTarget} is not active`, 'Z8')}`,
+      })
+    } else if (hasPendingQuestion && !leadBusy && state.readOnly !== true) {
+      left.push({
+        text: ` ${theme.filtrationPill('NEEDS INPUT')}`,
       })
     } else if (leadBusy) {
       const lead = state.agents.find((agent) => agent.id === LEAD_AGENT_ID)
@@ -734,10 +741,15 @@ export class ComposerDockComponent implements Component, Focusable {
   }
 
   private renderEmptyInputRow(editorWidth: number, targetDisplay: string): string {
-    const { theme } = this
+    const { theme, state } = this
+    const hasPendingQuestion = hasActivePendingQuestion(state)
+    const basePlaceholder =
+      hasPendingQuestion && targetDisplay === LEAD_AGENT_ID
+        ? "Reply to Lead's question..."
+        : `Message ${targetDisplay}…`
     const placeholderText = this.isFocused
-      ? `Message ${targetDisplay}…`
-      : `Message ${targetDisplay}… (press i or Enter to type)`
+      ? basePlaceholder
+      : `${basePlaceholder} (press i or Enter to type)`
     if (this.isFocused) {
       const cursor = `${CURSOR_MARKER}${renderFakeCursor(' ')}`
       const remaining = Math.max(0, editorWidth - 1)

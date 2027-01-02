@@ -10,35 +10,45 @@ import type {
   SolutionProposedEvent,
   SpawnChildSpec,
   SpawnChildrenToolResult,
+  UserQuestionRequestedEvent,
 } from '@/mcp/types'
 import { AgentRunner } from '@/orchestrator/agent-runner'
 import {
   allocateChildAgentId,
   buildMcpHarnessPool,
+  cancelRemainingNonTerminalAgents,
+  completeWinningAgent,
+  evaluateSwarmQuiescence,
   expandBranch,
   notifyParentOfChildStall,
   notifyParentOfSolutionProposal,
   recordMessageWatchdogProgress,
   recordWatchdogStallDetected,
+  steerRun,
 } from '@/orchestrator/controls'
-import { publishDeliverableCheckpoint } from '@/orchestrator/conversation'
+import { publishDeliverableCheckpoint } from '@/orchestrator/deliverable-checkpoint'
 import { ProposalEvaluator } from '@/orchestrator/evaluator'
 import { ProfileHealthTracker } from '@/orchestrator/profile-health'
 import { applyBranchCompletedEffects } from '@/orchestrator/recovery'
 import { MessageRouter, wakeParentIfAllChildrenTerminal } from '@/orchestrator/router'
 import { ConcurrencySemaphore, SemaphoreCancelledError } from '@/orchestrator/semaphore'
-import type {
-  CapKind,
-  LeadWaitingHumanReason,
-  OrchestratorEvent,
-  SwarmOrchestratorOptions,
+import {
+  OrchestratorError,
+  type CapKind,
+  type LeadWaitingHumanReason,
+  type OrchestratorEvent,
+  type OrchestratorSteerTarget,
+  type SwarmOrchestratorOptions,
 } from '@/orchestrator/types'
+import { dismissOpenUserQuestions } from '@/orchestrator/user-question'
 import { SwarmWatchdog, type WatchdogStallDecision } from '@/orchestrator/watchdog'
 import {
   LEAD_COORDINATOR_AGENT_ID,
+  TERMINAL_AGENT_STATUSES,
   nowIso,
   type AgentRecord,
   type Clock,
+  type MessageRecord,
   type RunRecord,
   type SprawlStore,
 } from '@/store/index'
@@ -101,6 +111,7 @@ export interface CreateOrchestratorSubsystemsParams {
   readonly handleWatchdogStall: (decision: WatchdogStallDecision) => Promise<void>
   readonly handleAgentFailed: (agent: AgentRecord, detail: string) => Promise<void>
   readonly onTurnStarted?: (agentId: string) => void
+  readonly onUserQuestionPending?: () => void
 }
 
 export function createOrchestratorSubsystems(
@@ -151,6 +162,7 @@ export function createOrchestratorSubsystems(
     harnessPool: buildMcpHarnessPool(config),
     getUnhealthyProfiles: () => profileHealth.getUnhealthyProfiles(),
     childIdFactory: (parent, index) => allocateChildAgentId(store, parent, index),
+    isHeadless: config.headless,
     callbacks: {
       createChildWorkspace: async (request) => {
         const workspace = await workspaceManager.createChildWorkspace(
@@ -335,6 +347,23 @@ export function createOrchestratorSubsystems(
         notifyParentOfSolutionProposal(store, router, event.proposal)
         evaluator.triggerEvaluation(event.proposal)
       },
+      onUserQuestionRequested: (event: UserQuestionRequestedEvent) => {
+        params.markStoreEventHandled(
+          'user_question_requested',
+          (payload) => payload['questionId'] === event.question.id,
+        )
+        if (!event.autoProceeded && event.question.status === 'pending') {
+          watchdog.setAwaitingHuman(LEAD_COORDINATOR_AGENT_ID, true)
+          params.onUserQuestionPending?.()
+        }
+        params.emit({
+          type: 'user_question_requested',
+          runId: event.runId,
+          timestamp: nowIso(clock),
+          question: event.question,
+          autoProceeded: event.autoProceeded,
+        })
+      },
     },
   })
 
@@ -344,6 +373,11 @@ export function createOrchestratorSubsystems(
     ...(options.mcpHost !== undefined ? { host: options.mcpHost } : {}),
     ...(options.mcpPort !== undefined ? { port: options.mcpPort } : {}),
   })
+
+  const runnerExtraEnv: Readonly<Record<string, string>> = {
+    ...options.env,
+    SPRAWL_HEADLESS: config.headless ? '1' : '0',
+  }
 
   const runner = new AgentRunner({
     runId: run.id,
@@ -356,7 +390,7 @@ export function createOrchestratorSubsystems(
     watchdog,
     profileHealth,
     ...(options.ctlBinDir !== undefined ? { ctlBinDir: options.ctlBinDir } : {}),
-    ...(options.env !== undefined ? { extraEnv: options.env } : {}),
+    extraEnv: runnerExtraEnv,
     ...(options.stopGraceMs !== undefined ? { stopGraceMs: options.stopGraceMs } : {}),
     ...(options.completedSelfStopGraceMs !== undefined
       ? { completedSelfStopGraceMs: options.completedSelfStopGraceMs }
@@ -381,7 +415,8 @@ export function createOrchestratorSubsystems(
         if (
           fresh === null ||
           fresh.status !== 'sleeping' ||
-          watchdog.hasOpenProposalForAgent(fresh.id)
+          watchdog.hasOpenProposalForAgent(fresh.id) ||
+          (fresh.id === LEAD_COORDINATOR_AGENT_ID && watchdog.hasPendingUserQuestion())
         ) {
           return false
         }
@@ -619,11 +654,21 @@ export async function runOrchestratorQuiescencePass(params: {
   readonly runId: string | null
   readonly isRunActive: () => boolean
   readonly store: SprawlStore
+  readonly router: MessageRouter
+  readonly watchdog: SwarmWatchdog
+  readonly notifiedAllChildrenDoneParents: Set<string>
   readonly isBusy: () => boolean
   readonly lastProcessedEventId: number
   readonly handledEventIds: ReadonlySet<number>
+  readonly continuousMode: boolean
   readonly reconcileOutOfProcessEvents: () => Promise<void>
-  readonly evaluateQuiescence: (runId: string) => Promise<void>
+  readonly scheduleLaunch: (agentId: string, resumed: boolean) => void
+  readonly scheduleWake: (agentId: string, reason: string, priority: number) => void
+  readonly handleWatchdogStall: (decision: WatchdogStallDecision) => Promise<void>
+  readonly markBranchExhausted: (agentId: string) => void
+  readonly requestQuiescenceCheck: () => void
+  readonly finalizeOnExhaustion: (reason: string) => Promise<void>
+  readonly onLeadAwaitingHuman: (reason?: LeadWaitingHumanReason) => void
 }): Promise<void> {
   const { runId, isRunActive, store, isBusy } = params
   if (runId === null || !isRunActive()) {
@@ -642,7 +687,21 @@ export async function runOrchestratorQuiescencePass(params: {
     return
   }
 
-  await params.evaluateQuiescence(runId)
+  await evaluateSwarmQuiescence({
+    runId,
+    store,
+    router: params.router,
+    watchdog: params.watchdog,
+    notifiedAllChildrenDoneParents: params.notifiedAllChildrenDoneParents,
+    scheduleLaunch: params.scheduleLaunch,
+    scheduleWake: params.scheduleWake,
+    handleWatchdogStall: params.handleWatchdogStall,
+    markBranchExhausted: params.markBranchExhausted,
+    requestQuiescenceCheck: params.requestQuiescenceCheck,
+    finalizeOnExhaustion: params.finalizeOnExhaustion,
+    continuousMode: params.continuousMode,
+    onLeadAwaitingHuman: params.onLeadAwaitingHuman,
+  })
 }
 
 export async function runQueuedAgentSlot(params: {
@@ -697,6 +756,142 @@ export async function runQueuedAgentSlot(params: {
   if (!startedTurn) {
     params.requestQuiescenceCheck()
   }
+}
+
+export interface RuntimeGuardrailPatch {
+  readonly maxConcurrent?: number
+  readonly maxAgents?: number
+  readonly maxTimeMs?: number | null
+  readonly maxCost?: number | null
+}
+
+export function applyRuntimeGuardrails(params: {
+  readonly runId: string
+  readonly store: SprawlStore
+  readonly semaphore: ConcurrencySemaphore
+  readonly watchdog: SwarmWatchdog
+  readonly patch: RuntimeGuardrailPatch
+}): RunRecord {
+  const { runId, store, semaphore, watchdog, patch } = params
+  const existing = store.getRun(runId)
+  if (existing === null) {
+    throw new OrchestratorError('INVALID_STATE', `Run "${runId}" not found`)
+  }
+
+  if (
+    patch.maxConcurrent !== undefined &&
+    (!Number.isInteger(patch.maxConcurrent) || patch.maxConcurrent < 1)
+  ) {
+    throw new OrchestratorError(
+      'INVALID_CONFIG',
+      `maxConcurrent must be an integer >= 1, received: ${String(patch.maxConcurrent)}`,
+    )
+  }
+  if (
+    patch.maxAgents !== undefined &&
+    (!Number.isInteger(patch.maxAgents) || patch.maxAgents < 1)
+  ) {
+    throw new OrchestratorError(
+      'INVALID_CONFIG',
+      `maxAgents must be an integer >= 1, received: ${String(patch.maxAgents)}`,
+    )
+  }
+  if (
+    patch.maxTimeMs !== undefined &&
+    patch.maxTimeMs !== null &&
+    (!Number.isFinite(patch.maxTimeMs) || patch.maxTimeMs <= 0)
+  ) {
+    throw new OrchestratorError(
+      'INVALID_CONFIG',
+      `maxTimeMs must be a positive finite number or null, received: ${String(patch.maxTimeMs)}`,
+    )
+  }
+  if (
+    patch.maxCost !== undefined &&
+    patch.maxCost !== null &&
+    (!Number.isFinite(patch.maxCost) || patch.maxCost <= 0)
+  ) {
+    throw new OrchestratorError(
+      'INVALID_CONFIG',
+      `maxCost must be a positive finite number or null, received: ${String(patch.maxCost)}`,
+    )
+  }
+
+  const nextConfig: Record<string, unknown> = { ...existing.config }
+  if (patch.maxTimeMs !== undefined) {
+    nextConfig['maxTimeMs'] = patch.maxTimeMs
+  }
+  if (patch.maxCost !== undefined) {
+    nextConfig['maxCost'] = patch.maxCost
+  }
+
+  const updated = store.updateRunConfig(runId, {
+    ...(patch.maxAgents !== undefined ? { maxAgents: patch.maxAgents } : {}),
+    ...(patch.maxConcurrent !== undefined ? { maxConcurrent: patch.maxConcurrent } : {}),
+    config: nextConfig,
+  })
+
+  if (patch.maxConcurrent !== undefined) {
+    semaphore.setMaxConcurrent(patch.maxConcurrent)
+  }
+  if (patch.maxTimeMs !== undefined || patch.maxCost !== undefined) {
+    watchdog.updateCaps({
+      ...(patch.maxTimeMs !== undefined ? { maxTimeMs: patch.maxTimeMs } : {}),
+      ...(patch.maxCost !== undefined ? { maxCostUsd: patch.maxCost } : {}),
+    })
+  }
+
+  store.appendEvent({
+    runId,
+    agentId: null,
+    kind: 'guardrails_updated',
+    payload: {
+      maxConcurrent: updated.maxConcurrent,
+      maxAgents: updated.maxAgents,
+      maxTimeMs: watchdog.getMaxTimeMs() ?? null,
+      maxCost: watchdog.getMaxCostUsd() ?? null,
+    },
+  })
+
+  return updated
+}
+
+export function finalizeHaltedRunState(params: {
+  readonly runId: string
+  readonly store: SprawlStore
+  readonly watchdog: SwarmWatchdog
+  readonly runStatus: RunRecord['status']
+  readonly excludeAgentId?: string | null
+  readonly winnerProposalId?: string
+  readonly clock?: Clock
+  readonly emit: (event: OrchestratorEvent) => void
+}): void {
+  if (params.winnerProposalId !== undefined) {
+    completeWinningAgent({
+      runId: params.runId,
+      store: params.store,
+      winnerAgentId: params.excludeAgentId ?? null,
+      ...(params.clock !== undefined ? { clock: params.clock } : {}),
+      emit: params.emit,
+    })
+    params.store.setRunWinnerProposal(params.runId, params.winnerProposalId)
+  }
+  dismissOpenUserQuestions({
+    runId: params.runId,
+    store: params.store,
+    reason: `run_${params.runStatus}`,
+    watchdog: params.watchdog,
+    ...(params.clock !== undefined ? { clock: params.clock } : {}),
+    emit: params.emit,
+  })
+  cancelRemainingNonTerminalAgents({
+    runId: params.runId,
+    store: params.store,
+    ...(params.excludeAgentId !== undefined ? { excludeAgentId: params.excludeAgentId } : {}),
+    ...(params.clock !== undefined ? { clock: params.clock } : {}),
+    emit: params.emit,
+  })
+  params.store.updateRunStatus(params.runId, params.runStatus)
 }
 
 export async function teardownOrchestratorRuntime(params: {
@@ -771,4 +966,135 @@ export async function runContinuousDeliverableResolution(params: {
     setLeadWaitingHuman: params.setLeadWaitingHuman,
   })
   return { handled: true, ok: res.ok }
+}
+
+export function finalizePausedRunState(params: {
+  readonly runId: string
+  readonly store: SprawlStore
+  readonly watchdog: SwarmWatchdog
+  readonly hasDelivered: boolean
+  readonly clock?: Clock
+  readonly emit: (event: OrchestratorEvent) => void
+}): void {
+  params.store.resetOrphanedRunningAgents(params.runId, { recordEvent: true })
+  if (params.hasDelivered) {
+    dismissOpenUserQuestions({
+      runId: params.runId,
+      store: params.store,
+      reason: 'run_completed',
+      watchdog: params.watchdog,
+      ...(params.clock !== undefined ? { clock: params.clock } : {}),
+      emit: params.emit,
+    })
+    params.store.updateRunStatus(params.runId, 'completed')
+  }
+}
+
+export function steerActiveRun(params: {
+  readonly runId: string
+  readonly store: SprawlStore
+  readonly router: MessageRouter
+  readonly watchdog: SwarmWatchdog
+  readonly target: OrchestratorSteerTarget
+  readonly message: string
+  readonly leadWaitingHumanReason: LeadWaitingHumanReason | null
+  readonly clock?: Clock
+  readonly emit: (event: OrchestratorEvent) => void
+  readonly clearLeadWaitingHuman: () => void
+  readonly requestQuiescenceCheck: () => void
+  readonly scheduleWake: (agentId: string, reason: string, priority: number) => void
+}): MessageRecord {
+  const hadPendingQuestion =
+    params.leadWaitingHumanReason === 'user_question' ||
+    params.store.getPendingUserQuestion(params.runId) !== null
+  const posted = steerRun({
+    runId: params.runId,
+    store: params.store,
+    router: params.router,
+    watchdog: params.watchdog,
+    target: params.target,
+    message: params.message,
+    ...(params.clock !== undefined ? { clock: params.clock } : {}),
+    emit: params.emit,
+    scheduleWake: params.scheduleWake,
+  })
+  const targetsLead =
+    params.target.scope === 'global' ||
+    (params.target.scope === 'agent' && params.target.agentId === LEAD_COORDINATOR_AGENT_ID)
+  if (targetsLead || hadPendingQuestion) {
+    params.clearLeadWaitingHuman()
+    if (hadPendingQuestion && !targetsLead) {
+      params.requestQuiescenceCheck()
+    }
+  }
+  return posted
+}
+
+export function prepareSleepingAgentForWake(params: {
+  readonly runId: string
+  readonly store: SprawlStore
+  readonly agentId: string
+  readonly isBusyOrQueued: boolean
+  readonly clock?: Clock
+  readonly emit: (event: OrchestratorEvent) => boolean | void
+}): boolean {
+  const agent = params.store.getAgent(params.agentId)
+  if (
+    agent === null ||
+    agent.status === 'running' ||
+    TERMINAL_AGENT_STATUSES.has(agent.status) ||
+    params.isBusyOrQueued
+  ) {
+    return false
+  }
+  if (agent.status === 'sleeping') {
+    const queued = params.store.transitionAgentStatus(params.agentId, 'queued')
+    params.emit({
+      type: 'agent_status_changed',
+      runId: params.runId,
+      timestamp: nowIso(params.clock),
+      agent: queued,
+      previousStatus: 'sleeping',
+    })
+  }
+  return true
+}
+
+export function clearCompletedAgentQueues(params: {
+  readonly agentId: string
+  readonly reason: string
+  readonly semaphore: ConcurrencySemaphore
+  readonly router: MessageRouter
+  readonly runner: AgentRunner
+  readonly scheduledAgents: Set<string>
+  readonly pendingWakeAgents: Set<string>
+  readonly scheduleTeardown?: boolean
+}): void {
+  params.semaphore.cancelQueued(params.agentId, params.reason)
+  params.scheduledAgents.delete(params.agentId)
+  params.pendingWakeAgents.delete(params.agentId)
+  params.router.clearAgent(params.agentId)
+  if (params.scheduleTeardown !== false) {
+    params.runner.scheduleCompletedSessionTeardown(params.agentId)
+  }
+}
+
+export async function stopCompletedAgentSubtree(params: {
+  readonly agentIds: readonly string[]
+  readonly reason: string
+  readonly semaphore: ConcurrencySemaphore
+  readonly router: MessageRouter
+  readonly runner: AgentRunner
+  readonly scheduledAgents: Set<string>
+  readonly pendingWakeAgents: Set<string>
+}): Promise<void> {
+  for (const agentId of params.agentIds) {
+    clearCompletedAgentQueues({
+      ...params,
+      agentId,
+      scheduleTeardown: false,
+    })
+  }
+  // Intentionally preserve workspaces and #findings for synthesis (unlike prune_branch).
+  await Promise.allSettled(params.agentIds.map((id) => params.runner.stopAgent(id, 'SIGTERM')))
 }

@@ -11,6 +11,7 @@ import type {
   ProposalRecord,
   RunRecord,
   SprawlStore,
+  UserQuestionRecord,
 } from '@/store/index'
 import type { WorkspaceManager } from '@/workspace/manager'
 import type { PromoteResult, RepoPromotionStrategy } from '@/workspace/types'
@@ -67,6 +68,12 @@ export type OrchestratorSteerTarget =
   | { readonly scope: 'global' }
   | { readonly scope: 'agent'; readonly agentId: string }
 
+export interface HumanQuestionOptionSelection {
+  readonly questionId: string
+  readonly optionIndex: number
+  readonly label?: string
+}
+
 export interface SendHumanMessageOptions {
   /** Target agent ID (defaults to `'a0'`, or `'global'` for run-wide broadcast). */
   readonly target?: string
@@ -75,6 +82,11 @@ export interface SendHumanMessageOptions {
    * cleanly before delivering this message.
    */
   readonly interrupt?: boolean
+  /**
+   * Explicit option pill metadata from clicking a Question Card option so numeric
+   * labels never collide with 1-based choice parsing and stale clicks are validated.
+   */
+  readonly questionSelection?: HumanQuestionOptionSelection
 }
 
 export type HumanMessageDeliveryMode = 'steered' | 'queued' | 'woke'
@@ -105,6 +117,7 @@ export type LeadWaitingHumanReason =
   | 'deliverable_ready'
   | 'interrupted'
   | 'stopped_all'
+  | 'user_question'
 
 export interface WatchdogConfig {
   /** Interval between periodic watchdog sweeps in milliseconds. */
@@ -240,6 +253,15 @@ export type OrchestratorEvent =
       readonly type: 'lead_waiting_human'
       readonly agentId: string
       readonly reason: LeadWaitingHumanReason
+    })
+  | (OrchestratorEventBase & {
+      readonly type: 'user_question_requested'
+      readonly question: UserQuestionRecord
+      readonly autoProceeded: boolean
+    })
+  | (OrchestratorEventBase & {
+      readonly type: 'user_question_resolved'
+      readonly question: UserQuestionRecord
     })
   | (OrchestratorEventBase & {
       readonly type: 'deliverable_ready'

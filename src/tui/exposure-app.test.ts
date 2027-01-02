@@ -3089,6 +3089,246 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
     asyncApp.stop(false)
   })
 
+  it('shows NEEDS INPUT indicators, rings a single bell, renders clickable Question Card options in [1] Chat, keeps navigation unblocked, and clears badge once answered', () => {
+    const submitted: Array<{
+      targetAgentId: string | null
+      message: string
+      questionSelection?: { questionId: string; optionIndex: number; label: string }
+    }> = []
+    const baseState = createRunningState({
+      agents: [
+        {
+          id: 'a0',
+          parentId: null,
+          depth: 0,
+          hypothesis: 'Lead orchestrator',
+          harness: 'pi',
+          status: 'sleeping',
+          ageLabel: '12s',
+        },
+      ],
+      channelMessages: [],
+      urgency: null,
+    })
+
+    const pendingQuestion = {
+      id: 'q-tui-1',
+      agentId: 'a0',
+      question: 'Which storage backend should we target?',
+      context: 'SQLite is zero-config; PostgreSQL supports clustering.',
+      options: [
+        { label: 'SQLite WAL', description: 'Local single-file store' },
+        { label: 'PostgreSQL', description: 'Shared remote database' },
+      ],
+      status: 'pending' as const,
+      createdAt: '2027-01-02T03:00:00.000Z',
+    }
+
+    const questionState: ExposureState = {
+      ...baseState,
+      agents: [{ ...baseState.agents[0]!, needsInput: true }],
+      leadWaitingReason: 'user_question',
+      pendingQuestion,
+      channelMessages: [
+        {
+          id: -2000001,
+          channelKind: 'scoped',
+          agentId: 'a0',
+          senderLabel: 'a0 (pi)',
+          harness: 'pi',
+          badge: 'QUESTION',
+          statusTag: 'NEEDS INPUT',
+          highlighted: true,
+          body: pendingQuestion.question,
+          createdAt: pendingQuestion.createdAt,
+          chatKind: 'user_question',
+          userQuestion: pendingQuestion,
+        },
+      ],
+    }
+
+    const terminal = new VirtualTerminal({ columns: 140, rows: 32 })
+    const app = new ExposureRecordTui({
+      state: baseState,
+      terminal,
+      themeOptions: { color: 'none' },
+      actions: {
+        onSendMessage: (payload) => {
+          submitted.push({
+            targetAgentId: payload.targetAgentId,
+            message: payload.message,
+            ...(payload.questionSelection !== undefined
+              ? { questionSelection: payload.questionSelection }
+              : {}),
+          })
+        },
+      },
+    })
+
+    app.start()
+    terminal.clearWrites()
+
+    // Transition into pending question -> emits single terminal bell \x07
+    app.updateState(questionState)
+    app.tui.renderNow()
+    const bellCountFirst = terminal.writes.filter((chunk) => chunk === '\x07').length
+    expect(bellCountFirst).toBe(1)
+
+    // Subsequent state update for the same question does NOT ring bell again
+    app.updateState({ ...questionState, elapsedLabel: '01m 05s' })
+    const bellCountSecond = terminal.writes.filter((chunk) => chunk === '\x07').length
+    expect(bellCountSecond).toBe(1)
+
+    const screenLines = app.tui.getScreenLines()
+    for (const line of screenLines) {
+      expect(visibleWidth(line)).toBeLessThanOrEqual(140)
+    }
+    const plain = screenLines.map(stripTerminalSequences).join('\n')
+    expect(plain).toContain('[NEEDS INPUT]')
+    expect(plain).toContain('Which storage backend should we target?')
+    expect(plain).toContain('[1] SQLite WAL')
+    expect(plain).toContain('[2] PostgreSQL')
+    expect(plain).toContain("Reply to Lead's question...")
+
+    // Navigation stays completely unblocked (Tab -> Nav -> [2] #findings -> [1] Chat)
+    terminal.sendInput('\t')
+    expect(app.getFocusMode()).toBe('nav')
+    terminal.sendInput('2')
+    expect(app.getActiveTab()).toBe('findings')
+    terminal.sendInput('1')
+    expect(app.getActiveTab()).toBe('channel')
+    app.tui.renderNow()
+
+    // Click option [1] SQLite WAL directly in [1] Chat -> submits answer with explicit questionSelection metadata
+    clickNeedle(terminal, app.tui.getScreenLines(), '[1] SQLite WAL')
+    expect(submitted).toEqual([
+      {
+        targetAgentId: 'a0',
+        message: 'SQLite WAL',
+        questionSelection: {
+          questionId: 'q-tui-1',
+          optionIndex: 1,
+          label: 'SQLite WAL',
+        },
+      },
+    ])
+
+    // Numeric option labels ([1] 2, [2] 4) also preserve explicit optionIndex=1 without re-parsing "2" as #2
+    const numericQuestion = {
+      id: 'q-tui-num',
+      agentId: 'a0',
+      question: 'Choose worker count?',
+      options: [{ label: '2' }, { label: '4' }],
+      status: 'pending' as const,
+      createdAt: '2027-01-02T03:00:30.000Z',
+    }
+    app.updateState({
+      ...questionState,
+      pendingQuestion: numericQuestion,
+      channelMessages: [
+        {
+          ...questionState.channelMessages[0]!,
+          id: -2000002,
+          body: numericQuestion.question,
+          userQuestion: numericQuestion,
+        },
+      ],
+    })
+    app.tui.renderNow()
+    clickNeedle(terminal, app.tui.getScreenLines(), '[1] 2')
+    expect(submitted[1]).toEqual({
+      targetAgentId: 'a0',
+      message: '2',
+      questionSelection: {
+        questionId: 'q-tui-num',
+        optionIndex: 1,
+        label: '2',
+      },
+    })
+
+    // On a terminal run, clicking a lingering pending option pill is ignored
+    app.updateState({
+      ...questionState,
+      status: 'completed',
+      pendingQuestion: numericQuestion,
+      channelMessages: [
+        {
+          ...questionState.channelMessages[0]!,
+          id: -2000002,
+          body: numericQuestion.question,
+          userQuestion: numericQuestion,
+        },
+      ],
+    })
+    app.tui.renderNow()
+    clickNeedle(terminal, app.tui.getScreenLines(), '[1] 2')
+    expect(submitted).toHaveLength(2)
+
+    // Once answered, NEEDS INPUT disappears and card displays ANSWERED
+    const answeredState: ExposureState = {
+      ...baseState,
+      leadWaitingReason: null,
+      pendingQuestion: null,
+      channelMessages: [
+        {
+          ...questionState.channelMessages[0]!,
+          highlighted: false,
+          statusTag: 'ANSWERED',
+          userQuestion: {
+            ...pendingQuestion,
+            status: 'answered',
+            answer: 'SQLite WAL',
+            answeredAt: '2027-01-02T03:01:00.000Z',
+          },
+        },
+      ],
+    }
+    app.updateState(answeredState)
+    app.tui.renderNow()
+    const answeredPlain = app.tui.getScreenLines().map(stripTerminalSequences).join('\n')
+    expect(answeredPlain).not.toContain('NEEDS INPUT')
+    expect(answeredPlain).toContain('ANSWERED')
+    expect(answeredPlain).toContain('ANSWER: SQLite WAL')
+
+    app.stop(false)
+
+    // Bell ordering regression: updateState() before start() must not suppress the bell on start(),
+    // and starting directly with an already-pending question (e.g. sprawl resume) rings once (never in readOnly/terminal).
+    const preStartTerm = new VirtualTerminal({ columns: 100, rows: 28 })
+    const preStartApp = new ExposureRecordTui({
+      state: baseState,
+      terminal: preStartTerm,
+      themeOptions: { color: 'none' },
+    })
+    preStartApp.updateState(questionState)
+    expect(preStartTerm.writes.filter((chunk) => chunk === '\x07')).toHaveLength(0)
+    preStartApp.start()
+    expect(preStartTerm.writes.filter((chunk) => chunk === '\x07')).toHaveLength(1)
+    preStartApp.updateState({ ...questionState, elapsedLabel: '01m 10s' })
+    expect(preStartTerm.writes.filter((chunk) => chunk === '\x07')).toHaveLength(1)
+    preStartApp.stop(false)
+
+    const resumedTerm = new VirtualTerminal({ columns: 100, rows: 28 })
+    const resumedApp = new ExposureRecordTui({
+      state: questionState,
+      terminal: resumedTerm,
+      themeOptions: { color: 'none' },
+    })
+    resumedApp.start()
+    expect(resumedTerm.writes.filter((chunk) => chunk === '\x07')).toHaveLength(1)
+    resumedApp.stop(false)
+
+    const readOnlyTerm = new VirtualTerminal({ columns: 100, rows: 28 })
+    const readOnlyApp = new ExposureRecordTui({
+      state: { ...questionState, readOnly: true },
+      terminal: readOnlyTerm,
+      themeOptions: { color: 'none' },
+    })
+    readOnlyApp.start()
+    expect(readOnlyTerm.writes.filter((chunk) => chunk === '\x07')).toHaveLength(0)
+    readOnlyApp.stop(false)
+  })
+
   it('auto-switches once to [5] Result on initial and follow-up deliverables in wide & narrow layouts while preserving Composer draft/focus, open overlays, and manual tab switches', () => {
     const whiteboardCalls: Array<{ kind: 'dead_end' | 'finding'; body: string }> = []
     for (const width of [140, 60]) {

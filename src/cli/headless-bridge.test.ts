@@ -317,4 +317,62 @@ describe('HeadlessOrchestratorBridge', () => {
     expect(events[1]?.['event']).toBe('run_failed')
     expect(events[1]?.['message']).toBe('boom')
   })
+
+  it('emits structured user_question_requested NDJSON and text events in headless mode', () => {
+    const ndjsonChunks: string[] = []
+    const ndjsonBridge = new HeadlessOrchestratorBridge({
+      format: 'ndjson',
+      stdout: {
+        write(chunk: string) {
+          ndjsonChunks.push(chunk)
+          return true
+        },
+      },
+    })
+    const questionEvent = {
+      type: 'user_question_requested' as const,
+      runId: 'run-q-headless',
+      timestamp: '2027-01-02T03:00:00.000Z',
+      autoProceeded: true,
+      question: {
+        id: 'q-headless1',
+        runId: 'run-q-headless',
+        agentId: 'a0',
+        question: 'Prefer strict mode?',
+        context: 'Strict mode catches null bugs early.',
+        options: [{ label: 'Strict' }, { label: 'Lenient' }],
+        status: 'auto_proceeded' as const,
+        answer: 'Proceed with Strict mode.',
+        createdAt: '2027-01-02T03:00:00.000Z',
+        answeredAt: '2027-01-02T03:00:00.000Z',
+      },
+    }
+
+    ndjsonBridge.handleEvent(questionEvent)
+    const parsed = z.record(z.string(), z.unknown()).parse(JSON.parse(ndjsonChunks[0] ?? '{}'))
+    expect(parsed).toMatchObject({
+      event: 'user_question_requested',
+      runId: 'run-q-headless',
+      questionId: 'q-headless1',
+      agentId: 'a0',
+      question: 'Prefer strict mode?',
+      options: [{ label: 'Strict' }, { label: 'Lenient' }],
+      autoProceeded: true,
+      assumption: 'Proceed with Strict mode.',
+    })
+
+    const textChunks: string[] = []
+    const textBridge = new HeadlessOrchestratorBridge({
+      format: 'text',
+      stdout: {
+        write(chunk: string) {
+          textChunks.push(chunk)
+          return true
+        },
+      },
+    })
+    textBridge.handleEvent(questionEvent)
+    expect(textChunks.join('')).toContain('USER_QUESTION_REQUESTED')
+    expect(textChunks.join('')).toContain('autoProceeded=true')
+  })
 })

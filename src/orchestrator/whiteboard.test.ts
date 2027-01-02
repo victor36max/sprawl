@@ -343,4 +343,77 @@ describe('whiteboard orchestration (/dead-end, /finding, tree nudges)', () => {
       store.close()
     }
   })
+
+  it('dismisses an open pending user_question and wakes a0 when user posts /dead-end or /finding', async () => {
+    const root = makeTempDir('sprawl-wb-question-')
+    const runDir = resolveRunDirectory('run-wb-question', { cwd: root, homeDir: root })
+    const store = SprawlStore.openForRunDir(runDir)
+    try {
+      const { run, channels } = store.createRun({
+        id: 'run-wb-question',
+        prompt: 'Whiteboard while question pending',
+        mode: 'non-repo',
+        workspaceMode: 'sandbox',
+        rootPath: root,
+        branchFactor: 2,
+        maxDepth: 2,
+        maxAgents: 4,
+        maxConcurrent: 2,
+      })
+      const lead = store.createAgent({
+        id: 'a0',
+        runId: run.id,
+        parentId: null,
+        depth: 0,
+        role: 'worker',
+        harness: 'pi',
+        profileName: 'pi',
+        hypothesis: 'Lead',
+        angle: 'lead',
+        scopedChannelId: channels.rootScoped.id,
+        workspacePath: root,
+      })
+      store.transitionAgentStatus(lead.id, 'running')
+      store.transitionAgentStatus(lead.id, 'sleeping')
+      const { question } = store.createUserQuestion({
+        runId: run.id,
+        agentId: lead.id,
+        question: 'Use Redis or SQLite?',
+      })
+      const router = new MessageRouter({ store, runId: run.id, onWakeAgent: () => {} })
+      const watchdog = new SwarmWatchdog({ store, runId: run.id, startedAtMs: 0 })
+      watchdog.setAwaitingHuman('a0', true)
+      expect(watchdog.hasPendingUserQuestion()).toBe(true)
+
+      const events: OrchestratorEvent[] = []
+      const woken: string[] = []
+      let clearedWaiting = false
+
+      await deliverHumanWhiteboardNote({
+        runId: run.id,
+        store,
+        router,
+        watchdog,
+        continuousMode: true,
+        kind: 'dead_end',
+        body: 'Do not use Redis — no external services allowed',
+        emit: (e) => events.push(e),
+        steerAgent: async () => false,
+        clearLeadWaitingHuman: () => {
+          clearedWaiting = true
+        },
+        scheduleWake: (id) => woken.push(id),
+        scheduleLaunch: () => {},
+      })
+
+      expect(store.getUserQuestion(question.id)?.status).toBe('dismissed')
+      expect(store.getPendingUserQuestion(run.id)).toBeNull()
+      expect(watchdog.hasPendingUserQuestion()).toBe(false)
+      expect(clearedWaiting).toBe(true)
+      expect(events.some((e) => e.type === 'user_question_resolved')).toBe(true)
+      expect(woken).toEqual(['a0'])
+    } finally {
+      store.close()
+    }
+  })
 })

@@ -316,6 +316,17 @@ export class SwarmWatchdog {
     return this.awaitingHumanAgents.has(agentId)
   }
 
+  hasPendingUserQuestion(): boolean {
+    return this.store.isOpen && this.store.getPendingUserQuestion(this.runId) !== null
+  }
+
+  private isWaitingOnHumanInput(agentId: string): boolean {
+    return (
+      this.awaitingHumanAgents.has(agentId) ||
+      (agentId === LEAD_COORDINATOR_AGENT_ID && this.hasPendingUserQuestion())
+    )
+  }
+
   getMaxTimeMs(): number | undefined {
     return this.maxTimeMs
   }
@@ -347,7 +358,7 @@ export class SwarmWatchdog {
   }
 
   isUnexpandedLeadCoordinator(agent: AgentRecord): boolean {
-    if (this.continuousMode || this.awaitingHumanAgents.has(agent.id)) {
+    if (this.continuousMode || this.isWaitingOnHumanInput(agent.id)) {
       return false
     }
     if (this.leadFramingDisabledAgents.has(agent.id)) {
@@ -448,7 +459,7 @@ export class SwarmWatchdog {
     // In continuous conversational mode (or while awaiting human input), root lead `a0` may
     // exchange arbitrary back-and-forth turns without calling `propose_solution` or `spawn_children`.
     if (
-      this.awaitingHumanAgents.has(agent.id) ||
+      this.isWaitingOnHumanInput(agent.id) ||
       (this.continuousMode && isLeadCoordinatorAgent(agent))
     ) {
       const now = this.nowMs()
@@ -667,7 +678,7 @@ export class SwarmWatchdog {
     }
 
     if (
-      this.awaitingHumanAgents.has(agent.id) ||
+      this.isWaitingOnHumanInput(agent.id) ||
       (this.continuousMode && isLeadCoordinatorAgent(agent))
     ) {
       this.refreshWaitClock(agent.id)
@@ -775,6 +786,7 @@ export class SwarmWatchdog {
       }
       if (
         (this.awaitingHumanAgents.has(agent.id) && agent.status === 'sleeping') ||
+        (isLeadCoordinatorAgent(agent) && this.hasPendingUserQuestion()) ||
         (this.continuousMode &&
           isLeadCoordinatorAgent(agent) &&
           agent.status === 'sleeping' &&

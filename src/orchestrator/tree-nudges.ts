@@ -5,6 +5,7 @@ import {
   type HumanMessageDeliveryMode,
   type OrchestratorEvent,
 } from '@/orchestrator/types'
+import { dismissOpenUserQuestions } from '@/orchestrator/user-question'
 import type { SwarmWatchdog } from '@/orchestrator/watchdog'
 import { deliverHumanWhiteboardNote, recordHumanTreeNudge } from '@/orchestrator/whiteboard'
 import {
@@ -143,6 +144,14 @@ async function deliverDirectiveToLead(params: {
     }
   }
 
+  dismissOpenUserQuestions({
+    runId,
+    store,
+    reason: 'superseded_by_human_steer',
+    watchdog,
+    ...(clock !== undefined ? { clock } : {}),
+    emit,
+  })
   clearLeadWaitingHuman()
 
   watchdog.recordProgress(lead.id)

@@ -8,7 +8,6 @@ import { createRunDiffPeekHandler, type DiffPeekWorkspaceManager } from '@/cli/d
 import {
   aggregateRunUsage,
   buildLiveCompletionSummary,
-  compareChannelMessagesByTime,
   computeWaitingUnreadMentions,
   extractShortClockTime,
   formatClockTime,
@@ -16,7 +15,6 @@ import {
   formatRelativeAge,
   hydratePersistedDeliverableSummary,
   projectAgentNodeView,
-  projectLiveSettingsState,
   projectStoreChannels,
   readPersistedOptionalCap,
 } from '@/cli/tui-projection'
@@ -25,11 +23,18 @@ import {
   executeTuiFavorAction,
   executeTuiPruneAction,
   executeTuiWhiteboardAction,
-  saveTuiGuardrailDefaults,
   type TuiBridgeNudgeHost,
 } from '@/cli/tui-bridge-nudges'
+import {
+  appendAssistantTextToStreamEntries,
+  buildBootingExposureState,
+  buildBridgeLiveSettingsState,
+  persistBridgeThemePreference,
+  saveBridgeGuardrailDefaults,
+} from '@/cli/tui-bridge-settings'
+import { projectStoreUserQuestions } from '@/cli/tui-question-projection'
 import { buildChatErrorNoticeMessage, buildOptimisticHumanEchoMessage } from '@/cli/tui-story-beats'
-import { saveGlobalTheme, type ResolvedRunConfig } from '@/config/index'
+import type { ResolvedRunConfig } from '@/config/index'
 import type {
   OrchestratorEvent,
   OrchestratorRunResult,
@@ -45,6 +50,7 @@ import {
   AgentLiveActivityTracker,
   ExposureRecordTui,
   isTargetAgentBusy,
+  isTerminalRunStatus,
   parseIsoTimestampMs,
   type AgentNodeView,
   type ChannelMessageView,
@@ -206,7 +212,7 @@ export class TuiOrchestratorBridge {
           }
           await this.handleWhiteboardNoteSubmit(command, message, rawInput)
         },
-        onSendMessage: async ({ targetAgentId, message, rawInput, command }) => {
+        onSendMessage: async ({ targetAgentId, message, rawInput, command, questionSelection }) => {
           if (this.postCompletionActive) {
             this.dispatchPostCompletionAction({ kind: 'follow-up', message: rawInput })
             return
@@ -219,10 +225,10 @@ export class TuiOrchestratorBridge {
             const echoId = this.pushOptimisticHumanEcho(targetAgentId, message)
             this.sync()
             try {
-              await this.orchestrator.sendHumanMessage(
-                message,
-                targetAgentId !== null ? { target: targetAgentId } : { target: 'global' },
-              )
+              await this.orchestrator.sendHumanMessage(message, {
+                target: targetAgentId !== null ? targetAgentId : 'global',
+                ...(questionSelection !== undefined ? { questionSelection } : {}),
+              })
               this.removeOptimisticHumanEcho(echoId)
               this.sync()
             } catch (error) {
@@ -317,15 +323,14 @@ export class TuiOrchestratorBridge {
             this.reportActionError('updateGuardrails', error)
           }
         },
-        onPersistTheme: (theme) => {
-          const saved = saveGlobalTheme(theme, {
+        onPersistTheme: (theme) =>
+          persistBridgeThemePreference({
+            theme,
             ...(this.cwd !== undefined ? { cwd: this.cwd } : {}),
             ...(this.homeDir !== undefined ? { homeDir: this.homeDir } : {}),
-          })
-          return saved.path
-        },
+          }),
         onSaveDefaults: (scope, guardrails) =>
-          saveTuiGuardrailDefaults({
+          saveBridgeGuardrailDefaults({
             scope,
             guardrails,
             ...(this.config !== undefined ? { config: this.config } : {}),
@@ -693,6 +698,18 @@ export class TuiOrchestratorBridge {
         this.leadWaitingReason = event.reason
         break
 
+      case 'user_question_requested':
+        if (!event.autoProceeded && event.question.status === 'pending') {
+          this.leadWaitingReason = 'user_question'
+        }
+        break
+
+      case 'user_question_resolved':
+        if (this.leadWaitingReason === 'user_question') {
+          this.leadWaitingReason = null
+        }
+        break
+
       case 'deliverable_ready': {
         const composedFrom = this.store.isOpen
           ? collectComposedSourceBranches(this.store, event.runId, event.agent.id)
@@ -844,26 +861,13 @@ export class TuiOrchestratorBridge {
     const run = this.store.isOpen ? this.store.getRun(this.runId) : null
 
     if (run === null) {
-      return {
+      return buildBootingExposureState({
         runId: this.runId,
-        mode: 'non-repo',
-        status: 'booting',
-        branchFactor: 3,
-        activeSlots: 0,
-        maxConcurrent: 6,
-        totalNodes: 0,
-        maxAgents: 20,
-        currentDepth: 0,
-        maxDepth: 3,
         elapsedLabel: formatElapsedLabel(now - this.startedAtMs),
-        agents: [],
-        channelMessages: [],
-        findings: [],
-        deadEnds: [],
-        streamEntries: [...this.streamEntries],
+        streamEntries: this.streamEntries,
         completion: this.completion,
-        ...(this.canReturnToLauncher ? { canReturnToLauncher: true } : {}),
-      }
+        canReturnToLauncher: this.canReturnToLauncher,
+      })
     }
 
     let activeSlots = 0
@@ -904,6 +908,15 @@ export class TuiOrchestratorBridge {
 
     this.activityTracker.reconcileWorkers(workers, now)
     const unreadMentionsByAgent = computeWaitingUnreadMentions(this.store, run.id, workers)
+    const { questionMessages, pendingQuestion } = projectStoreUserQuestions({
+      store: this.store,
+      runId: run.id,
+      workerById,
+      nowMs: now,
+    })
+
+    const isTerminalStatus = isTerminalRunStatus(run.status)
+    const activePendingQuestion = isTerminalStatus ? null : pendingQuestion
 
     let currentDepth = 0
     const agentViews: AgentNodeView[] = workers.map((agent) => {
@@ -920,6 +933,8 @@ export class TuiOrchestratorBridge {
         agent.status === 'running' ? this.activityTracker.getView(agent.id) : undefined
       const unreadMentions = unreadMentionsByAgent.get(agent.id)
       const supportsLiveSteer = liveSteerByAgent?.[agent.id]
+      const needsInput =
+        activePendingQuestion !== null && activePendingQuestion.agentId === agent.id
 
       return projectAgentNodeView({
         agent,
@@ -933,8 +948,14 @@ export class TuiOrchestratorBridge {
         ...(scopedChannelName !== undefined ? { scopedChannelName } : {}),
         ...(liveActivity !== undefined ? { liveActivity } : {}),
         ...(unreadMentions !== undefined ? { unreadMentions } : {}),
+        ...(needsInput ? { needsInput: true } : {}),
       })
     })
+
+    const extraChatMessages =
+      questionMessages.length > 0 || this.localChatNotices.length > 0
+        ? [...questionMessages, ...this.localChatNotices]
+        : undefined
 
     const { channelMessages, findings, deadEnds } = projectStoreChannels({
       store: this.store,
@@ -943,16 +964,13 @@ export class TuiOrchestratorBridge {
       workerById,
       leadingAgentId,
       nowMs: now,
+      ...(extraChatMessages !== undefined ? { extraMessages: extraChatMessages } : {}),
     })
 
-    const baseChannelMessages =
-      this.localChatNotices.length > 0
-        ? [...channelMessages, ...this.localChatNotices].toSorted(compareChannelMessagesByTime)
-        : channelMessages
     const mergedChannelMessages =
       this.pendingHumanEchoes.length > 0
-        ? [...baseChannelMessages, ...this.pendingHumanEchoes]
-        : baseChannelMessages
+        ? [...channelMessages, ...this.pendingHumanEchoes]
+        : channelMessages
 
     let urgency: UrgencyBannerView | null = null
     const firstStalled = this.stalledAgents.entries().next().value
@@ -971,12 +989,13 @@ export class TuiOrchestratorBridge {
     const totalWorkers = workers.length
     const status = totalWorkers === 0 && run.status === 'running' ? 'booting' : run.status
 
-    const settings = projectLiveSettingsState({
+    const settings = buildBridgeLiveSettingsState({
       run,
-      ...(this.config !== undefined ? { config: this.config } : {}),
+      config: this.config,
       guardrailMaxTimeOverride: this.guardrailMaxTimeOverride,
       guardrailMaxCostOverride: this.guardrailMaxCostOverride,
-      ...(this.app !== undefined ? { appThemePreference: this.app.getThemePreference() } : {}),
+      readPersistedOptionalCap,
+      theme: this.app?.getThemePreference() ?? this.config?.theme ?? 'auto',
     })
 
     return {
@@ -1000,7 +1019,12 @@ export class TuiOrchestratorBridge {
       streamEntries: [...this.streamEntries],
       urgency,
       completion: this.completion,
-      leadWaitingReason: this.leadWaitingReason,
+      leadWaitingReason: isTerminalStatus
+        ? null
+        : activePendingQuestion !== null
+          ? 'user_question'
+          : this.leadWaitingReason,
+      pendingQuestion: activePendingQuestion,
       workspaceMode: run.workspaceMode,
       settings,
       canInspectDiff: run.workspaceMode !== 'shared',
@@ -1023,6 +1047,13 @@ export class TuiOrchestratorBridge {
     }
   }
 
+  private pushLocalNotice(message: ChannelMessageView): void {
+    this.localChatNotices.push(message)
+    if (this.localChatNotices.length > 20) {
+      this.localChatNotices.splice(0, this.localChatNotices.length - 20)
+    }
+  }
+
   private buildNudgeHost(): TuiBridgeNudgeHost {
     return {
       orchestrator: this.orchestrator,
@@ -1032,12 +1063,7 @@ export class TuiOrchestratorBridge {
         return message.id
       },
       removeOptimisticEcho: (echoId) => this.removeOptimisticHumanEcho(echoId),
-      pushLocalNotice: (message) => {
-        this.localChatNotices.push(message)
-        if (this.localChatNotices.length > 20) {
-          this.localChatNotices.splice(0, this.localChatNotices.length - 20)
-        }
-      },
+      pushLocalNotice: (message) => this.pushLocalNotice(message),
       nextNoticeId: () => {
         this.pendingEchoSeq += 1
         return 950_000_000 + this.pendingEchoSeq
@@ -1087,7 +1113,7 @@ export class TuiOrchestratorBridge {
     this.pendingEchoSeq += 1
     const isoNow = new Date(this.nowMs()).toISOString()
     const clockTime = extractShortClockTime(isoNow)
-    this.localChatNotices.push(
+    this.pushLocalNotice(
       buildChatErrorNoticeMessage({
         id: 950_000_000 + this.pendingEchoSeq,
         targetAgentId,
@@ -1097,9 +1123,6 @@ export class TuiOrchestratorBridge {
         ...(clockTime !== undefined ? { clockTime } : {}),
       }),
     )
-    if (this.localChatNotices.length > 20) {
-      this.localChatNotices.splice(0, this.localChatNotices.length - 20)
-    }
   }
 
   private removeOptimisticHumanEcho(echoId: number): void {
@@ -1124,34 +1147,14 @@ export class TuiOrchestratorBridge {
     text: string,
     turnNumber?: number,
   ): void {
-    for (let i = this.streamEntries.length - 1; i >= 0; i--) {
-      const existing = this.streamEntries[i]
-      if (existing === undefined || existing.agentId !== agentId) {
-        continue
-      }
-      const sameTurn =
-        existing.turnNumber === turnNumber ||
-        existing.turnNumber === undefined ||
-        turnNumber === undefined
-      if (existing.eventKind === 'assistant_text' && sameTurn) {
-        this.streamEntries[i] = {
-          ...existing,
-          text: `${existing.text}${text}`,
-          ...(turnNumber !== undefined && existing.turnNumber === undefined ? { turnNumber } : {}),
-        }
-        return
-      }
-      break
-    }
-
-    this.pushStreamEntry({
+    appendAssistantTextToStreamEntries({
+      entries: this.streamEntries,
       agentId,
       timestamp,
       timestampMs,
-      kind: 'output',
-      eventKind: 'assistant_text',
       text,
       ...(turnNumber !== undefined ? { turnNumber } : {}),
+      pushEntry: (entry) => this.pushStreamEntry(entry),
     })
   }
 

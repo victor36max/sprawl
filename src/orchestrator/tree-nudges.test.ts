@@ -562,4 +562,45 @@ describe('orchestrator tree-nudges (prune-with-reason, challenge, favor)', () =>
       message: 'Lead "a0" not found in run "missing-lead"',
     })
   })
+
+  it('dismisses an open pending ask_user question when a human challenges or favors a branch', async () => {
+    const { store, run, a0, a2 } = setupSwarm('nudge-dismiss-q', 6)
+    const router = new MessageRouter({ store, runId: run.id, onWakeAgent: () => {} })
+    const watchdog = new SwarmWatchdog({ store, runId: run.id, startedAtMs: 0 })
+    const { question: pending } = store.createUserQuestion({
+      id: 'q-nudge-dismiss',
+      runId: run.id,
+      agentId: a0.id,
+      question: 'Which approach should I prioritize?',
+    })
+    watchdog.setAwaitingHuman(a0.id, true)
+
+    const emitted: OrchestratorEvent[] = []
+    let leadWaitingCleared = false
+    const woken: string[] = []
+
+    const res = await deliverLeadBranchNudge({
+      runId: run.id,
+      store,
+      router,
+      watchdog,
+      continuousMode: true,
+      action: 'favor',
+      agentId: a2.id,
+      emit: (event) => emitted.push(event),
+      steerAgent: async () => false,
+      clearLeadWaitingHuman: () => {
+        leadWaitingCleared = true
+      },
+      scheduleWake: (id) => woken.push(id),
+      scheduleLaunch: () => {},
+    })
+
+    expect(res.delivery).toBe('woke')
+    expect(leadWaitingCleared).toBe(true)
+    expect(woken).toEqual([a0.id])
+    expect(store.getUserQuestion(pending.id)?.status).toBe('dismissed')
+    expect(watchdog.hasPendingUserQuestion()).toBe(false)
+    expect(emitted.some((e) => e.type === 'user_question_resolved')).toBe(true)
+  })
 })

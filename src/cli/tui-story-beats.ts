@@ -15,7 +15,6 @@ import {
 } from '@/store/index'
 import {
   buildHumanTreeNudgeChatMessage,
-  coalesceStoryBeatMessages,
   collapseStoryBeatText,
   formatHumanTreeNudgeBeat,
   formatHumanWhiteboardBeat,
@@ -704,7 +703,7 @@ export function projectStoryBeatMessages(params: {
     )
   }
 
-  return coalesceStoryBeatMessages(beats)
+  return beats
 }
 
 /**
