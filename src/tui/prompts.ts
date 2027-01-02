@@ -408,10 +408,7 @@ export class PruneConfirmBarComponent implements Component, Focusable {
     this.invalidate()
   }
 
-  close(): void {
-    if (this.pending === undefined) {
-      return
-    }
+  private resetPendingState(): void {
     this.pending = undefined
     this.reasonInput.setValue('')
     this.reasonInput.focused = false
@@ -420,18 +417,20 @@ export class PruneConfirmBarComponent implements Component, Focusable {
     this.invalidate()
   }
 
+  close(): void {
+    if (this.pending === undefined) {
+      return
+    }
+    this.resetPendingState()
+  }
+
   private confirmPending(): void {
     if (!this.pending) {
       return
     }
     const target = this.pending
     const trimmed = this.reasonInput.getValue().trim()
-    this.pending = undefined
-    this.reasonInput.setValue('')
-    this.reasonInput.focused = false
-    this.inputStartCol = undefined
-    this.inputEndCol = undefined
-    this.invalidate()
+    this.resetPendingState()
     this.callbacks.onConfirm(
       target.agentId,
       target.descendantCount,
@@ -443,12 +442,7 @@ export class PruneConfirmBarComponent implements Component, Focusable {
     if (!this.pending) {
       return
     }
-    this.pending = undefined
-    this.reasonInput.setValue('')
-    this.reasonInput.focused = false
-    this.inputStartCol = undefined
-    this.inputEndCol = undefined
-    this.invalidate()
+    this.resetPendingState()
     this.callbacks.onCancel()
   }
 
@@ -528,59 +522,79 @@ export class PruneConfirmBarComponent implements Component, Focusable {
     const { theme } = this
     const { agentId, descendantCount } = this.pending
     const hasReason = this.reasonInput.getValue().length > 0
-    const childText =
+    const fullChildText =
       descendantCount > 0
         ? ` & ${String(descendantCount)} ${descendantCount === 1 ? 'child' : 'children'}`
         : ''
-    const prompt = `${theme.style('╳╳', 'FILTRATION', undefined, { bold: true })} ${theme.style(`Prune ${agentId}${childText}?`, 'Z10', undefined, { bold: true })}`
-    const leftPrompt = ` ${prompt}`
-    const rightSegs: readonly HitSegment<ConfirmBarAction>[] =
-      safeWidth >= 56
-        ? [
-            {
-              text: `${theme.hotkey(hasReason ? '↵' : 'y', true)} ${theme.style('Yes', 'Z10')}`,
-              hitId: 'confirm',
-            },
-            { text: '  ' },
-            {
-              text: theme.style(hasReason ? '[Esc] Cancel' : '[n/Esc] Cancel', 'Z8'),
-              hitId: 'cancel',
-            },
-            { text: ' ' },
-          ]
-        : [
-            {
-              text: `${theme.hotkey(hasReason ? '↵' : 'y', true)} ${theme.style('Yes', 'Z10')}`,
-              hitId: 'confirm',
-            },
-            { text: ' ' },
-            { text: theme.style('[Esc]', 'Z8'), hitId: 'cancel' },
-            { text: ' ' },
-          ]
+    const compactChildText = descendantCount > 0 ? ` +${String(descendantCount)}c` : ''
+    const makeLeftPrompt = (childText: string): string =>
+      ` ${theme.style('╳╳', 'FILTRATION', undefined, { bold: true })} ${theme.style(`Prune ${agentId}${childText}?`, 'Z10', undefined, { bold: true })}`
 
-    const leftWidth = visibleWidth(leftPrompt)
-    const rightWidth = rightSegs.reduce((sum, seg) => sum + visibleWidth(seg.text), 0)
+    const fullLeftPrompt = makeLeftPrompt(fullChildText)
+    const compactLeftPrompt = makeLeftPrompt(compactChildText)
+
+    const fullRightSegs: readonly HitSegment<ConfirmBarAction>[] = [
+      {
+        text: `${theme.hotkey(hasReason ? '↵' : 'y', true)} ${theme.style('Yes', 'Z10')}`,
+        hitId: 'confirm',
+      },
+      { text: '  ' },
+      {
+        text: theme.style(hasReason ? '[Esc] Cancel' : '[n/Esc] Cancel', 'Z8'),
+        hitId: 'cancel',
+      },
+      { text: ' ' },
+    ]
+    const compactRightSegs: readonly HitSegment<ConfirmBarAction>[] = [
+      {
+        text: `${theme.hotkey(hasReason ? '↵' : 'y', true)} ${theme.style('Yes', 'Z10')}`,
+        hitId: 'confirm',
+      },
+      { text: ' ' },
+      { text: theme.style('[Esc]', 'Z8'), hitId: 'cancel' },
+      { text: ' ' },
+    ]
+
     const separator = theme.style(' │ ', 'Z6')
     const sepWidth = visibleWidth(separator)
-    const midWidth = safeWidth - leftWidth - sepWidth - rightWidth - 1
+    const segsWidth = (segs: readonly HitSegment<ConfirmBarAction>[]): number =>
+      segs.reduce((sum, seg) => sum + visibleWidth(seg.text), 0)
+
+    const tiers = [
+      { leftPrompt: fullLeftPrompt, rightSegs: fullRightSegs },
+      { leftPrompt: fullLeftPrompt, rightSegs: compactRightSegs },
+      { leftPrompt: compactLeftPrompt, rightSegs: compactRightSegs },
+    ].map((tier) => {
+      const leftWidth = visibleWidth(tier.leftPrompt)
+      const rightWidth = segsWidth(tier.rightSegs)
+      const midWidth = safeWidth - leftWidth - sepWidth - rightWidth - 1
+      return { ...tier, leftWidth, midWidth }
+    })
+
+    const COMFORTABLE_INPUT_WIDTH = 18
+    const MIN_INPUT_WIDTH = 10
+    const chosen =
+      tiers.find((tier) => tier.midWidth >= COMFORTABLE_INPUT_WIDTH) ??
+      tiers.find((tier) => tier.midWidth >= MIN_INPUT_WIDTH) ??
+      tiers[tiers.length - 1]!
 
     let leftSegs: readonly HitSegment<ConfirmBarAction>[]
-    if (midWidth >= 10) {
-      const rawInput = this.reasonInput.render(midWidth)[0] ?? ''
-      const paintedInput = theme.paintLine(rawInput, midWidth, 'GATE_BG', 'Z10')
-      this.inputStartCol = leftWidth + sepWidth
-      this.inputEndCol = this.inputStartCol + midWidth
-      leftSegs = [{ text: leftPrompt }, { text: separator }, { text: paintedInput }]
+    if (chosen.midWidth >= MIN_INPUT_WIDTH) {
+      const rawInput = this.reasonInput.render(chosen.midWidth)[0] ?? ''
+      const paintedInput = theme.paintLine(rawInput, chosen.midWidth, 'GATE_BG', 'Z10')
+      this.inputStartCol = chosen.leftWidth + sepWidth
+      this.inputEndCol = this.inputStartCol + chosen.midWidth
+      leftSegs = [{ text: chosen.leftPrompt }, { text: separator }, { text: paintedInput }]
     } else {
       this.inputStartCol = undefined
       this.inputEndCol = undefined
-      leftSegs = [{ text: leftPrompt }]
+      leftSegs = [{ text: chosen.leftPrompt }]
     }
 
     const { line, hits } = alignLeftRightWithHits<ConfirmBarAction>({
       theme,
       left: leftSegs,
-      right: rightSegs,
+      right: chosen.rightSegs,
       width: safeWidth,
       bgToken: 'GATE_BG',
       row: 0,

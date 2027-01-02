@@ -68,6 +68,7 @@ export class BottomActionRailComponent implements Component {
   private selectedAgent: AgentNodeView | undefined
   private focusMode: FocusMode | undefined
   private statusNotice: string | undefined
+  private isStreamVisible: boolean
   private readonly theme: ExposureTheme
   private readonly onAction: ((action: BottomRailAction) => void) | undefined
   private hitSpans: readonly HitSpan<BottomRailAction>[] = []
@@ -81,6 +82,7 @@ export class BottomActionRailComponent implements Component {
     onAction?: (action: BottomRailAction) => void,
     focusMode?: FocusMode,
     statusNotice?: string,
+    isStreamVisible = false,
   ) {
     this.state = state
     this.selectedAgent = selectedAgent
@@ -88,6 +90,7 @@ export class BottomActionRailComponent implements Component {
     this.onAction = onAction
     this.focusMode = focusMode
     this.statusNotice = statusNotice
+    this.isStreamVisible = isStreamVisible
   }
 
   setState(
@@ -95,13 +98,16 @@ export class BottomActionRailComponent implements Component {
     selectedAgent: AgentNodeView | undefined,
     focusMode?: FocusMode,
     statusNotice?: string,
+    isStreamVisible?: boolean,
   ): void {
     const nextFocusMode = focusMode ?? this.focusMode
+    const nextStreamVisible = isStreamVisible ?? this.isStreamVisible
     if (
       this.state === state &&
       this.selectedAgent === selectedAgent &&
       this.focusMode === nextFocusMode &&
-      this.statusNotice === statusNotice
+      this.statusNotice === statusNotice &&
+      this.isStreamVisible === nextStreamVisible
     ) {
       return
     }
@@ -109,6 +115,7 @@ export class BottomActionRailComponent implements Component {
     this.selectedAgent = selectedAgent
     this.focusMode = nextFocusMode
     this.statusNotice = statusNotice
+    this.isStreamVisible = nextStreamVisible
     this.invalidate()
   }
 
@@ -400,8 +407,9 @@ export class BottomActionRailComponent implements Component {
 
     const steerEnabled = canSteerRun(state)
     const pruneEnabled = canPruneAgent(state, selectedAgent)
-    const challengeEnabled = canChallengeAgent(state, selectedAgent)
-    const challengeBudgetExhausted = isChallengeBudgetExhausted(state, selectedAgent)
+    const challengeEnabled = canChallengeAgent(state, selectedAgent) && !this.isStreamVisible
+    const challengeBudgetExhausted =
+      !this.isStreamVisible && isChallengeBudgetExhausted(state, selectedAgent)
     const challengeClickable = challengeEnabled || challengeBudgetExhausted
     const favorEnabled = canFavorAgent(state, selectedAgent)
     const expandEnabled = canExpandAgent(state, selectedAgent)

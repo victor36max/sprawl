@@ -385,15 +385,17 @@ export class SwarmOrchestrator {
     reason: string,
     options?: PruneBranchOptions,
   ): Promise<readonly AgentRecord[]> {
-    return pruneBranchWithHumanReason({
-      ...this.buildHumanDeliveryDeps(this.requireActiveRunId()),
-      agentId,
-      reason,
-      ...(options !== undefined ? { options } : {}),
-      onEventAppended: (id) => this.handledEventIds.add(id),
-      terminateAndCleanup: (ids, r) => this.terminateAndCleanupPrunedAgents(ids, r),
-      requestQuiescenceCheck: () => this.requestQuiescenceCheck(),
-    })
+    return this.runLiveAction('Cannot prune branch: run is no longer active', (runId) =>
+      pruneBranchWithHumanReason({
+        ...this.buildHumanDeliveryDeps(runId),
+        agentId,
+        reason,
+        ...(options !== undefined ? { options } : {}),
+        onEventAppended: (id) => this.handledEventIds.add(id),
+        terminateAndCleanup: (ids, r) => this.terminateAndCleanupPrunedAgents(ids, r),
+        requestQuiescenceCheck: () => this.requestQuiescenceCheck(),
+      }),
+    )
   }
 
   private nudgeBranch(action: 'challenge' | 'favor', agentId: string): Promise<BranchNudgeResult> {

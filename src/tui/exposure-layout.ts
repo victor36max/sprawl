@@ -752,7 +752,7 @@ export function resolveChallengeActionDecision(
   if (agent && isChallengeBudgetExhausted(state, agent)) {
     return {
       kind: 'budget_exhausted',
-      notice: `Challenge unavailable for ${agent.id}: agent budget full (${String(state.totalNodes)}/${String(state.maxAgents)}) — raise max_agents in Config`,
+      notice: `Budget full (${String(state.totalNodes)}/${String(state.maxAgents)}) for ${agent.id} — raise max_agents`,
     }
   }
   return { kind: 'ignore' }

@@ -322,6 +322,8 @@ export class ExposureRecordTui {
       this.theme,
       (a) => this.handleBottomRailAction(a),
       this.focusMode,
+      undefined,
+      this.isStreamPaneVisible(),
     )
     this.navTarget = new NavigationFocusTarget((data) => this.handleNavigationInput(data))
 
@@ -403,11 +405,13 @@ export class ExposureRecordTui {
     return this.themeController.setPreference(mode)
   }
 
+  private requestRenderIfStarted(): void {
+    if (this.started) this.tui.requestRender()
+  }
+
   private handleThemeAppearanceChanged(): void {
     this.tui.invalidate()
-    if (this.started) {
-      this.tui.requestRender()
-    }
+    this.requestRenderIfStarted()
   }
 
   getSelectedAgentId(): string | undefined {
@@ -450,9 +454,7 @@ export class ExposureRecordTui {
     this.streamVerbose = !this.streamVerbose
     this.splitInspector.setStreamVerbose(this.streamVerbose)
     this.narrowInspector.setStreamVerbose(this.streamVerbose)
-    if (this.started) {
-      this.tui.requestRender()
-    }
+    this.requestRenderIfStarted()
     return this.streamVerbose
   }
 
@@ -486,9 +488,7 @@ export class ExposureRecordTui {
 
   setComposerTarget(agentId: string): void {
     this.composerDock.setRecipientTarget(agentId)
-    if (this.started) {
-      this.tui.requestRender()
-    }
+    this.requestRenderIfStarted()
   }
 
   getComposerText(): string {
@@ -498,24 +498,18 @@ export class ExposureRecordTui {
   setComposerText(text: string): void {
     this.lastEscPressMs = null
     this.composerDock.setText(text)
-    if (this.started) {
-      this.tui.requestRender()
-    }
+    this.requestRenderIfStarted()
   }
 
   focusComposer(): void {
-    if (!this.composerDock.isVisible()) {
-      return
-    }
+    if (!this.composerDock.isVisible()) return
     this.lastEscPressMs = null
     this.railStatusNotice = undefined
     this.closeTransientPrompts()
     this.focusMode = 'composer'
     this.tui.setFocus(this.composerDock)
-    this.bottomRail.setState(this.state, this.getSelectedAgent(), this.focusMode)
-    if (this.started) {
-      this.tui.requestRender()
-    }
+    this.syncBottomRail()
+    this.requestRenderIfStarted()
   }
 
   focusNav(): void {
@@ -523,10 +517,8 @@ export class ExposureRecordTui {
     this.railStatusNotice = undefined
     this.focusMode = 'nav'
     this.tui.setFocus(this.navTarget)
-    this.bottomRail.setState(this.state, this.getSelectedAgent(), this.focusMode)
-    if (this.started) {
-      this.tui.requestRender()
-    }
+    this.syncBottomRail()
+    this.requestRenderIfStarted()
   }
 
   isSteerOpen(): boolean {
@@ -570,9 +562,7 @@ export class ExposureRecordTui {
   scrollInspectorToStart(): void {
     this.splitInspector.getActiveScrollView().scrollToStart()
     this.narrowInspector.getActiveScrollView().scrollToStart()
-    if (this.started) {
-      this.tui.requestRender()
-    }
+    this.requestRenderIfStarted()
   }
 
   start(): void {
@@ -708,9 +698,7 @@ export class ExposureRecordTui {
     this.selectedAgentId = agentId
     this.treePane.scrollToAgent(agentId)
     this.syncComponents()
-    if (this.started) {
-      this.tui.requestRender()
-    }
+    this.requestRenderIfStarted()
   }
 
   selectPane(pane: NarrowPane): void {
@@ -731,9 +719,7 @@ export class ExposureRecordTui {
       this.markTabSeen(pane)
     }
     this.syncComponents()
-    if (this.started) {
-      this.tui.requestRender()
-    }
+    this.requestRenderIfStarted()
   }
 
   private isResultPaneActive(): boolean {
@@ -787,9 +773,7 @@ export class ExposureRecordTui {
     this.closeTransientPrompts('prune')
     this.pruneConfirmBar.openFor(selected.id, descendants)
     this.tui.setFocus(this.pruneConfirmBar)
-    if (this.started) {
-      this.tui.requestRender()
-    }
+    this.requestRenderIfStarted()
   }
 
   openReturnToLauncherConfirm(): void {
@@ -799,9 +783,7 @@ export class ExposureRecordTui {
     this.closeTransientPrompts('return')
     this.returnConfirmBar.openConfirm()
     this.tui.setFocus(this.returnConfirmBar)
-    if (this.started) {
-      this.tui.requestRender()
-    }
+    this.requestRenderIfStarted()
   }
 
   openSettingsOverlay(): void {
@@ -835,9 +817,7 @@ export class ExposureRecordTui {
       maxHeight: '80%',
       anchor: 'center',
     })
-    if (this.started) {
-      this.tui.requestRender()
-    }
+    this.requestRenderIfStarted()
   }
 
   closeSettingsOverlay(): void {
@@ -847,6 +827,10 @@ export class ExposureRecordTui {
     this.settingsOverlayHandle.hide()
     this.settingsOverlayHandle = undefined
     this.settingsOverlayComponent = undefined
+    if (this.railStatusNotice !== undefined) {
+      this.railStatusNotice = undefined
+      this.syncBottomRail()
+    }
     this.restoreActiveFocus()
   }
 
@@ -887,9 +871,7 @@ export class ExposureRecordTui {
     })
     this.diffOverlayComponent = component
     this.diffOverlayHandle = handle
-    if (this.started) {
-      this.tui.requestRender()
-    }
+    this.requestRenderIfStarted()
   }
 
   closeDiffPeek(): void {
@@ -923,12 +905,14 @@ export class ExposureRecordTui {
     }
     this.overrideViewportWidth = safeWidth
     this.overrideViewportHeight = safeHeight
+    this.syncBottomRail()
     this.invalidateViewportBodies()
     try {
       return renderLayoutFrameSnapshot(this.layoutRoot, safeWidth, safeHeight)
     } finally {
       this.overrideViewportWidth = undefined
       this.overrideViewportHeight = undefined
+      this.syncBottomRail()
       this.invalidateViewportBodies()
     }
   }
@@ -962,12 +946,12 @@ export class ExposureRecordTui {
     const decision = resolveChallengeActionDecision(this.state, this.getSelectedAgent())
     if (decision.kind === 'challenge') {
       this.railStatusNotice = undefined
-      this.bottomRail.setState(this.state, this.getSelectedAgent(), this.focusMode)
+      this.syncBottomRail()
       invokeCallback(this.actions.onChallenge?.(decision.agentId))
       if (this.started) this.tui.requestRender()
     } else if (decision.kind === 'budget_exhausted') {
       this.railStatusNotice = decision.notice
-      this.bottomRail.setState(this.state, this.getSelectedAgent(), this.focusMode, decision.notice)
+      this.syncBottomRail()
       if (this.started) this.tui.requestRender()
     }
   }
@@ -976,7 +960,7 @@ export class ExposureRecordTui {
     const decision = resolveFavorActionDecision(this.state, this.getSelectedAgent())
     if (decision.kind === 'favor') {
       this.railStatusNotice = undefined
-      this.bottomRail.setState(this.state, this.getSelectedAgent(), this.focusMode)
+      this.syncBottomRail()
       invokeCallback(this.actions.onFavor?.(decision.agentId))
       if (this.started) this.tui.requestRender()
     }
@@ -1070,6 +1054,12 @@ export class ExposureRecordTui {
   }
 
   private handleEscapeKey(source: 'composer' | 'nav'): void {
+    if (source === 'nav' && this.railStatusNotice !== undefined) {
+      this.railStatusNotice = undefined
+      this.syncBottomRail()
+      if (this.started) this.tui.requestRender()
+      return
+    }
     const decision = resolveEscapeAction({
       readOnly: this.state.readOnly === true,
       source,
@@ -1112,6 +1102,21 @@ export class ExposureRecordTui {
     this.composerDock.setCadenceFrame(this.cadenceScheduler.getFrame())
   }
 
+  private isStreamPaneVisible(): boolean {
+    const cols = this.overrideViewportWidth ?? this.terminal.columns
+    return cols < MEDIUM_BREAKPOINT ? this.narrowPane === 'stream' : this.activeTab === 'stream'
+  }
+
+  private syncBottomRail(): void {
+    this.bottomRail.setState(
+      this.state,
+      this.getSelectedAgent(),
+      this.focusMode,
+      this.railStatusNotice,
+      this.isStreamPaneVisible(),
+    )
+  }
+
   private syncComponents(): void {
     const selectedAgent = this.getSelectedAgent()
     const unread = this.getUnreadCounts()
@@ -1128,7 +1133,7 @@ export class ExposureRecordTui {
     this.splitInspector.update(this.state, selectedAgent, this.activeTab, unread)
     this.narrowInspector.update(this.state, selectedAgent, this.activeTab, unread)
     this.narrowTreeTabBar.update(this.narrowPane, unread, showResultTab)
-    this.bottomRail.setState(this.state, selectedAgent, this.focusMode, this.railStatusNotice)
+    this.syncBottomRail()
   }
 
   private moveSelection(delta: number): void {
@@ -1162,14 +1167,10 @@ export class ExposureRecordTui {
     if (!isKeyRelease(data) && !matchesKey(data, Key.escape)) {
       this.lastEscPressMs = null
     }
-    const isStreamVisible =
-      this.terminal.columns < MEDIUM_BREAKPOINT
-        ? this.narrowPane === 'stream'
-        : this.activeTab === 'stream'
     routeExposureNavKey(data, {
       state: this.state,
       isComposerVisible: this.composerDock.isVisible(),
-      isStreamVisible,
+      isStreamVisible: this.isStreamPaneVisible(),
       onMoveSelection: (delta) => this.moveSelection(delta),
       onFocusComposer: () => this.focusComposer(),
       onCyclePane: (dir) => this.cycleActivePane(dir),

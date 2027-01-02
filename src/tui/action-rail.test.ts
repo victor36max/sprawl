@@ -182,22 +182,65 @@ describe('BottomActionRailComponent co-pilot controls (v Challenge, f Favor)', (
     expect(rail.handleMouse(makeMouse(plain.indexOf('Challenge')))?.handled).toBe(true)
     expect(fired).toEqual(['challenge'])
 
-    // Inline status notice renders cleanly across 60/90/140 cols with clickable Config
-    rail.setState(
-      fullBudgetState,
-      a2,
-      'nav',
-      'Challenge unavailable for a2: agent budget full (20/20) — raise max_agents in Config',
-    )
+    // Inline status notice renders cleanly across 60/90/140 cols with (20/20) visible and clickable Config
+    rail.setState(fullBudgetState, a2, 'nav', 'Budget full (20/20) for a2 — raise max_agents')
     for (const width of [60, 90, 140]) {
       const noticeLine = rail.render(width)[0] ?? ''
       expect(visibleWidth(noticeLine)).toBeLessThanOrEqual(width)
       const noticePlain = stripTerminalSequences(noticeLine)
-      expect(noticePlain).toContain('Challenge unavailable')
+      expect(noticePlain).toContain('Budget full (20/20)')
       const cfgCol = noticePlain.lastIndexOf(width < 80 ? 'Cfg' : 'Config')
       expect(cfgCol).toBeGreaterThanOrEqual(0)
       expect(rail.handleMouse(makeMouse(cfgCol))?.handled).toBe(true)
       expect(fired.at(-1)).toBe('config')
+    }
+  })
+
+  it('dims [v] Challenge and disables mouse click while [4] Stream captures v for Compact/Verbose, then restores when leaving Stream', () => {
+    for (const color of ['truecolor', 'none'] as const) {
+      const theme = createExposureTheme({ color })
+      const state = makeState()
+      const a2 = state.agents[1]!
+      const fired: BottomRailAction[] = []
+      const rail = new BottomActionRailComponent(
+        state,
+        a2,
+        theme,
+        (a) => fired.push(a),
+        'nav',
+        undefined,
+        true,
+      )
+
+      for (const width of [60, 90, 140]) {
+        const line = rail.render(width)[0] ?? ''
+        const plain = stripTerminalSequences(line)
+        expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+        expect(line).toContain(theme.hotkey('v', false))
+        expect(line).toContain(theme.hotkey('f', true))
+        if (color === 'truecolor') {
+          expect(line).not.toContain(theme.hotkey('v', true))
+        } else {
+          expect(plain).toContain('(v)')
+          expect(plain).toContain('[f]')
+        }
+
+        const vCol = plain.indexOf(color === 'none' ? '(v)' : ' v ')
+        const fCol = plain.indexOf(color === 'none' ? '[f]' : ' f ')
+        expect(vCol).toBeGreaterThanOrEqual(0)
+        expect(fCol).toBeGreaterThanOrEqual(0)
+        expect(rail.handleMouse(makeMouse(vCol + 1))).toBeUndefined()
+        expect(rail.handleMouse(makeMouse(fCol + 1))?.handled).toBe(true)
+      }
+      expect(fired).toEqual(['favor', 'favor', 'favor'])
+
+      // Leaving [4] Stream re-enables FILTRATION-lit [v] Challenge and click affordance
+      rail.setState(state, a2, 'nav', undefined, false)
+      const restoredLine = rail.render(140)[0] ?? ''
+      const restoredPlain = stripTerminalSequences(restoredLine)
+      expect(restoredLine).toContain(theme.hotkey('v', true))
+      expect(rail.handleMouse(makeMouse(restoredPlain.indexOf('Challenge')))?.handled).toBe(true)
+      expect(fired.at(-1)).toBe('challenge')
     }
   })
 })

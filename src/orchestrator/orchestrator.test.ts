@@ -5226,4 +5226,227 @@ describe('SwarmOrchestrator stateful lifecycle tests', () => {
     expect(combinedLeadWakes).toContain('a1')
     expect(harness.getActiveHandleIds()).toEqual([])
   })
+
+  it('runs live pruneBranch(..., { humanReason }), challengeBranch, favorBranch, and post-completion rejection on a real SwarmOrchestrator', async () => {
+    const root = makeTempDir('sprawl-orch-tree-nudges-e2e-')
+    const detection = await detectWorkspace(root)
+    const wm = createWorkspaceManager({ runId: 'orch-tree-nudges-e2e', detection })
+    await wm.init()
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    const leadWakeMessages: string[] = []
+    const a2WakeMessages: string[] = []
+    const releaseHolders: Array<() => void> = []
+    let releaseA2Turn1: (() => void) | undefined
+    let a1SubtreeReady = false
+    let a1ChildStarted = false
+    let a2Started = false
+
+    const holdUntilReleased = (): Promise<void> =>
+      new Promise<void>((resolve) => {
+        releaseHolders.push(resolve)
+      })
+
+    const harness = createScriptedDrivers({
+      scripts: (agentId) => {
+        if (agentId === 'a0') {
+          return {
+            async onStart(ctx) {
+              await ctx.mcp('spawn_children', {
+                children: [
+                  {
+                    hypothesis: 'Replace REST endpoints with custom binary socket protocol',
+                    angle: 'Raw TCP binary framing',
+                  },
+                  {
+                    hypothesis: 'Dual-write shadow router with versioned JSON envelopes',
+                    angle: 'Incremental canary rollout',
+                  },
+                ],
+              })
+              ctx.queue.push({ type: 'turn_complete' })
+            },
+            async onTurn(ctx, message) {
+              leadWakeMessages.push(message)
+              if (message.includes('[Human Tree Nudge · FAVOR a2]')) {
+                await ctx.mcp('complete_branch', {
+                  child_agent_id: 'a2',
+                  summary: 'Verified dual-write shadow router direction.',
+                })
+                await ctx.mcp('propose_solution', {
+                  summary: 'Adopted favored dual-write shadow router after pruning binary socket.',
+                })
+              }
+              ctx.queue.push({ type: 'turn_complete' })
+            },
+          }
+        }
+
+        if (agentId === 'a1') {
+          return {
+            async onStart(ctx) {
+              const res = await ctx.mcp('spawn_children', {
+                children: [
+                  {
+                    hypothesis: 'Zero-copy protobuf framing codec',
+                    angle: 'Low-overhead serialization',
+                  },
+                ],
+              })
+              if ('error' in res) {
+                throw new Error(`a1 spawn_children failed: ${JSON.stringify(res)}`)
+              }
+              a1SubtreeReady = true
+              ctx.queue.push({ type: 'turn_complete' })
+            },
+          }
+        }
+
+        if (agentId === 'a1.1') {
+          return {
+            async onStart() {
+              a1ChildStarted = true
+              await holdUntilReleased()
+            },
+          }
+        }
+
+        return {
+          async onStart(ctx) {
+            a2Started = true
+            await new Promise<void>((resolve) => {
+              releaseA2Turn1 = resolve
+              releaseHolders.push(resolve)
+            })
+            ctx.queue.push({ type: 'turn_complete' })
+          },
+          async onTurn(_ctx, message) {
+            a2WakeMessages.push(message)
+            await holdUntilReleased()
+          },
+        }
+      },
+    })
+
+    const orch = trackOrchestrator(
+      createSwarmOrchestrator({
+        store,
+        workspaceManager: wm,
+        drivers: harness.drivers,
+        config: makeConfig({
+          branchFactor: 2,
+          maxDepth: 2,
+          maxAgents: 6,
+          maxConcurrent: 4,
+          headless: true,
+        }),
+        prompt: 'Design zero-downtime v2 API migration',
+        runId: 'orch-tree-nudges-e2e',
+        watchdog: { intervalMs: 50, defaultIdleMs: 30_000 },
+      }),
+    )
+
+    const runPromise = orch.start()
+    try {
+      await waitForCondition(
+        () =>
+          a1SubtreeReady &&
+          a1ChildStarted &&
+          a2Started &&
+          store.getAgent('a0')?.status === 'sleeping' &&
+          store.getAgent('a2')?.status === 'running' &&
+          harness.getActiveHandleIds().includes('a1') &&
+          harness.getActiveHandleIds().includes('a1.1'),
+      )
+
+      // 1. Live pruneBranch with humanReason tears down a1 + a1.1, logs human #dead-ends, and wakes a0 & queues a2
+      const pruned = await orch.pruneBranch('a1', 'conflicts with v2 API', {
+        humanReason: 'conflicts with v2 API',
+        recordHumanNudge: true,
+      })
+      expect(pruned.map((agent) => agent.id)).toEqual(['a1', 'a1.1'])
+      expect(store.getAgent('a1')?.status).toBe('pruned')
+      expect(store.getAgent('a1.1')?.status).toBe('pruned')
+      expect(harness.getActiveHandleIds()).not.toContain('a1')
+      expect(harness.getActiveHandleIds()).not.toContain('a1.1')
+
+      const deadEndsChannel = store.getChannelByName('orch-tree-nudges-e2e', '#dead-ends')
+      expect(deadEndsChannel).not.toBeNull()
+      const deadEnds =
+        deadEndsChannel !== null
+          ? store.listChannelMessages('orch-tree-nudges-e2e', deadEndsChannel.id)
+          : []
+      expect(deadEnds).toHaveLength(1)
+      expect(deadEnds[0]).toMatchObject({
+        senderAgentId: null,
+        senderLabel: 'you',
+        body: 'conflicts with v2 API',
+      })
+      expect(deadEnds[0]?.metadata).toMatchObject({
+        source: 'human',
+        prunedAgentIds: ['a1', 'a1.1'],
+      })
+
+      // Release a2's turn 1 so it receives the queued #dead-ends HARD CONSTRAINT on its next turn
+      releaseA2Turn1?.()
+      await waitForCondition(
+        () =>
+          leadWakeMessages.some((msg) => msg.includes('HARD CONSTRAINT')) &&
+          a2WakeMessages.some((msg) => msg.includes('HARD CONSTRAINT')) &&
+          store.getAgent('a0')?.status === 'sleeping',
+      )
+
+      // 2. Live challengeBranch('a2') wakes a0 with structured Falsifier directive
+      const challengeRes = await orch.challengeBranch('a2')
+      expect(challengeRes.action).toBe('challenge')
+      expect(challengeRes.agentId).toBe('a2')
+      expect(challengeRes.remainingBudget).toBe(2)
+      expect(challengeRes.maxAgents).toBe(6)
+
+      await waitForCondition(
+        () =>
+          leadWakeMessages.some(
+            (msg) =>
+              msg.includes('[Human Tree Nudge · CHALLENGE a2]') &&
+              msg.includes('kind: "falsifier"') &&
+              msg.includes('challenge_agent_id: "a2"'),
+          ) && store.getAgent('a0')?.status === 'sleeping',
+      )
+
+      // 3. Live favorBranch('a2') wakes a0 with structured Favor directive, leading a0 to finalize
+      const favorRes = await orch.favorBranch('a2')
+      expect(favorRes.action).toBe('favor')
+      expect(favorRes.agentId).toBe('a2')
+
+      const result = await runPromise
+      expect(result.outcome).toBe('accepted')
+      expect(result.winnerAgent?.id).toBe('a0')
+
+      const nudgeEvents = store.listEvents('orch-tree-nudges-e2e', { kind: 'human_tree_nudge' })
+      expect(nudgeEvents.map((ev) => [ev.payload['action'], ev.payload['agentId']])).toEqual([
+        ['prune', 'a1'],
+        ['challenge', 'a2'],
+        ['favor', 'a2'],
+      ])
+
+      // 4. Once the run is no longer active, all three co-pilot controls reject with INVALID_STATE
+      await expect(
+        orch.pruneBranch('a2', 'too late', { humanReason: 'too late' }),
+      ).rejects.toMatchObject({
+        code: 'INVALID_STATE',
+      })
+      await expect(orch.challengeBranch('a2')).rejects.toMatchObject({
+        code: 'INVALID_STATE',
+      })
+      await expect(orch.favorBranch('a2')).rejects.toMatchObject({
+        code: 'INVALID_STATE',
+      })
+      expect(harness.getActiveHandleIds()).toEqual([])
+    } finally {
+      while (releaseHolders.length > 0) {
+        releaseHolders.pop()?.()
+      }
+    }
+  })
 })

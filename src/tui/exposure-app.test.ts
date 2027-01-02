@@ -3352,7 +3352,7 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
         { id: 'a2', count: 0 },
       ])
 
-      // 5. Budget exhausted: v shows inline status feedback without calling onChallenge, while f still works
+      // 5. Budget exhausted: v shows inline status feedback with (8/8) visible at 60 cols; Esc and closing Config clear it
       app.updateState({
         ...baseState,
         totalNodes: 8,
@@ -3361,21 +3361,61 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
       app.selectAgent('a2')
       term.sendInput('v')
       expect(challenged).toEqual(['a2'])
-      expect(app.getRailStatusNotice()).toContain('agent budget full (8/8)')
+      expect(app.getRailStatusNotice()).toContain('Budget full (8/8)')
       app.tui.renderNow()
       const screenWithNotice = app.tui.getScreenLines()
       for (const line of screenWithNotice) {
         expect(visibleWidth(line)).toBeLessThanOrEqual(width)
       }
-      expect(stripTerminalSequences(screenWithNotice.at(-1) ?? '')).toContain('Challenge')
+      expect(stripTerminalSequences(screenWithNotice.at(-1) ?? '')).toContain('Budget full (8/8)')
 
+      // Esc in Nav mode dismisses the notice and restores the bottom rail
+      term.sendInput('\u001b')
+      expect(app.getRailStatusNotice()).toBeUndefined()
+
+      // Re-trigger notice, open Config ('c'), then close Config ('Esc') without raising max_agents -> notice clears
+      term.sendInput('v')
+      expect(app.getRailStatusNotice()).toContain('(8/8)')
+      term.sendInput('c')
+      expect(app.isSettingsOverlayOpen()).toBe(true)
+      term.sendInput('\u001b')
+      expect(app.isSettingsOverlayOpen()).toBe(false)
+      expect(app.getRailStatusNotice()).toBeUndefined()
+
+      // Re-trigger notice -> f Favor still works and clears notice
+      term.sendInput('v')
+      expect(app.getRailStatusNotice()).toContain('(8/8)')
       term.sendInput('f')
       expect(favored).toEqual(['a2', 'a2'])
       expect(app.getRailStatusNotice()).toBeUndefined()
 
-      // 6. Mouse click parity on wide/medium/narrow bottom rail (Challenge & Favor)
+      // 6. When [4] Stream is active, v toggles Stream Compact/Verbose and bottom rail dims [v] Challenge (no FILTRATION, click ignored)
       app.updateState(baseState)
       app.selectAgent('a2')
+      term.sendInput('4')
+      expect(app.getActiveTab()).toBe('stream')
+      app.tui.renderNow()
+      const streamRailRow = app.tui.getScreenLines().length - 1
+      const streamRailLine = app.tui.getScreenLines()[streamRailRow] ?? ''
+      const streamRailPlain = stripTerminalSequences(streamRailLine)
+      if (color === 'none') {
+        expect(streamRailPlain).toContain('(v)')
+        expect(streamRailPlain).not.toContain('[v]')
+      } else {
+        expect(streamRailLine).not.toContain(app.theme.hotkey('v', true))
+        expect(streamRailLine).toContain(app.theme.hotkey('v', false))
+      }
+      const streamVCol = streamRailPlain.indexOf(color === 'none' ? '(v)' : ' v ')
+      expect(streamVCol).toBeGreaterThanOrEqual(0)
+      sendSgrClick(term, streamVCol + 1, streamRailRow)
+      expect(challenged).toEqual(['a2'])
+      expect(app.isStreamVerbose()).toBe(false)
+      term.sendInput('v')
+      expect(app.isStreamVerbose()).toBe(true)
+      expect(challenged).toEqual(['a2'])
+
+      // Switching back to [1] Chat restores FILTRATION-lit [v] Challenge and mouse click parity
+      term.sendInput('1')
       app.tui.renderNow()
       const railRow = app.tui.getScreenLines().length - 1
       const railPlain = stripTerminalSequences(app.tui.getScreenLines()[railRow] ?? '')

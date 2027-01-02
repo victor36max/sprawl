@@ -240,6 +240,32 @@ describe('Docked prompts and Bottom Action Rail', () => {
       // Typing an inline reason (including 'n' and 'y' inside the text!) submits reason on Enter
       bar.openFor('a2', 2)
       bar.focused = true
+      // Even at 60 cols with descendants, the inline reason Input (with CURSOR_MARKER) stays visible!
+      const narrowEmptyLine = bar.render(60)[0] ?? ''
+      expect(visibleWidth(narrowEmptyLine)).toBeLessThanOrEqual(60)
+      expect(narrowEmptyLine).toContain(CURSOR_MARKER)
+      const narrowEmptyPlain = stripTerminalSequences(narrowEmptyLine)
+      expect(narrowEmptyPlain).toContain(
+        color === 'none' ? 'Prune a2 +2c?' : 'Prune a2 & 2 children?',
+      )
+      expect(narrowEmptyPlain).toContain('│')
+      expect(narrowEmptyPlain).toContain('▸')
+      expect(narrowEmptyPlain).toContain('[Esc]')
+
+      // Long branch ID + double-digit descendants compacts to +12c so input remains visible at 60 cols in both color modes
+      bar.openFor('a1.2.3', 12)
+      bar.focused = true
+      const veryNarrowLine = bar.render(60)[0] ?? ''
+      expect(visibleWidth(veryNarrowLine)).toBeLessThanOrEqual(60)
+      expect(veryNarrowLine).toContain(CURSOR_MARKER)
+      const veryNarrowPlain = stripTerminalSequences(veryNarrowLine)
+      expect(veryNarrowPlain).toContain('Prune a1.2.3 +12c?')
+      expect(veryNarrowPlain).toContain('│')
+      expect(veryNarrowPlain).toContain('▸')
+      expect(veryNarrowPlain).toContain('[Esc]')
+
+      bar.openFor('a2', 2)
+      bar.focused = true
       for (const ch of 'conflicts with v2 API — no retry yet') {
         bar.handleInput(ch)
       }
@@ -247,7 +273,10 @@ describe('Docked prompts and Bottom Action Rail', () => {
       for (const width of [60, 90, 140]) {
         const lines = bar.render(width)
         expect(lines).toHaveLength(1)
-        expect(visibleWidth(lines[0] ?? '')).toBeLessThanOrEqual(width)
+        const line = lines[0] ?? ''
+        expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+        expect(line).toContain(CURSOR_MARKER)
+        expect(stripTerminalSequences(line)).toContain('│')
       }
       bar.handleInput('\r')
       expect(pruned.at(-1)).toEqual({

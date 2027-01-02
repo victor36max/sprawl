@@ -464,4 +464,102 @@ describe('orchestrator tree-nudges (prune-with-reason, challenge, favor)', () =>
     expect(favText).toContain('FAVOR a2')
     expect(favText).toContain('inspect_branch')
   })
+
+  it('rejects Challenge and Favor with INVALID_STATE when !continuousMode and Lead a0 is completed without queueing or persisting a false beat', async () => {
+    const { store, run, a2 } = setupSwarm('non-continuous-completed', 6)
+    store.transitionAgentStatus('a0', 'completed')
+
+    const woken: string[] = []
+    let leadWaitingCleared = false
+    const router = new MessageRouter({
+      store,
+      runId: run.id,
+      onWakeAgent: (req) => woken.push(req.agentId),
+    })
+    const watchdog = new SwarmWatchdog({ store, runId: run.id, startedAtMs: 0 })
+
+    for (const action of ['challenge', 'favor'] as const) {
+      await expect(
+        deliverLeadBranchNudge({
+          runId: run.id,
+          store,
+          router,
+          watchdog,
+          continuousMode: false,
+          action,
+          agentId: a2.id,
+          emit: () => {},
+          steerAgent: async () => true,
+          clearLeadWaitingHuman: () => {
+            leadWaitingCleared = true
+          },
+          scheduleWake: (id) => woken.push(`wake:${id}`),
+          scheduleLaunch: (id) => woken.push(`launch:${id}`),
+        }),
+      ).rejects.toMatchObject({
+        code: 'INVALID_STATE',
+        message: 'Cannot nudge Lead "a0" in terminal status "completed"',
+      })
+    }
+
+    expect(store.getAgent('a0')?.status).toBe('completed')
+    expect(router.hasPendingDirectPrompts('a0')).toBe(false)
+    expect(woken).toEqual([])
+    expect(leadWaitingCleared).toBe(false)
+    expect(store.listEvents(run.id, { kind: HUMAN_TREE_NUDGE_EVENT_KIND })).toHaveLength(0)
+  })
+
+  it('uses canonical Glossary "Lead" term when a0 is missing', async () => {
+    const root = makeTempDir('sprawl-nudge-missing-lead-')
+    const runDir = resolveRunDirectory('missing-lead', { cwd: root, homeDir: root })
+    const store = SprawlStore.openForRunDir(runDir)
+    openStores.push(store)
+
+    const { run } = store.createRun({
+      id: 'missing-lead',
+      prompt: 'Check missing lead error copy',
+      mode: 'repo',
+      workspaceMode: 'worktree',
+      rootPath: root,
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 6,
+      maxConcurrent: 2,
+    })
+    store.createAgent({
+      id: 'a2',
+      runId: run.id,
+      depth: 1,
+      hypothesis: 'Orphan candidate',
+      angle: 'Check copy',
+      profileName: 'codex-main',
+      harness: 'codex',
+      status: 'running',
+      workspacePath: root,
+      scopedChannelId: null,
+    })
+
+    const router = new MessageRouter({ store, runId: run.id, onWakeAgent: () => {} })
+    const watchdog = new SwarmWatchdog({ store, runId: run.id, startedAtMs: 0 })
+
+    await expect(
+      deliverLeadBranchNudge({
+        runId: run.id,
+        store,
+        router,
+        watchdog,
+        continuousMode: true,
+        action: 'favor',
+        agentId: 'a2',
+        emit: () => {},
+        steerAgent: async () => false,
+        clearLeadWaitingHuman: () => {},
+        scheduleWake: () => {},
+        scheduleLaunch: () => {},
+      }),
+    ).rejects.toMatchObject({
+      code: 'AGENT_NOT_FOUND',
+      message: 'Lead "a0" not found in run "missing-lead"',
+    })
+  })
 })

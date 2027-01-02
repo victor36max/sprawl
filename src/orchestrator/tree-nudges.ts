@@ -11,6 +11,7 @@ import {
   isLeadCoordinatorAgent,
   LEAD_COORDINATOR_AGENT_ID,
   nowIso,
+  TERMINAL_AGENT_STATUSES,
   type AgentRecord,
   type Clock,
   type MessageRecord,
@@ -119,28 +120,30 @@ async function deliverDirectiveToLead(params: {
   if (lead === null || lead.runId !== runId) {
     throw new OrchestratorError(
       'AGENT_NOT_FOUND',
-      `Lead coordinator "${LEAD_COORDINATOR_AGENT_ID}" not found in run "${runId}"`,
+      `Lead "${LEAD_COORDINATOR_AGENT_ID}" not found in run "${runId}"`,
     )
+  }
+
+  if (TERMINAL_AGENT_STATUSES.has(lead.status)) {
+    if (continuousMode && lead.status === 'completed') {
+      const previousStatus = lead.status
+      lead = store.transitionAgentStatus(lead.id, 'sleeping', { force: true })
+      emit({
+        type: 'agent_status_changed',
+        runId,
+        timestamp: nowIso(clock),
+        agent: lead,
+        previousStatus,
+      })
+    } else {
+      throw new OrchestratorError(
+        'INVALID_STATE',
+        `Cannot nudge Lead "${lead.id}" in terminal status "${lead.status}"`,
+      )
+    }
   }
 
   clearLeadWaitingHuman()
-
-  if (continuousMode && lead.status === 'completed') {
-    const previousStatus = lead.status
-    lead = store.transitionAgentStatus(lead.id, 'sleeping', { force: true })
-    emit({
-      type: 'agent_status_changed',
-      runId,
-      timestamp: nowIso(clock),
-      agent: lead,
-      previousStatus,
-    })
-  } else if (lead.status === 'pruned' || lead.status === 'failed' || lead.status === 'cancelled') {
-    throw new OrchestratorError(
-      'INVALID_STATE',
-      `Cannot nudge Lead "${lead.id}" in terminal status "${lead.status}"`,
-    )
-  }
 
   watchdog.recordProgress(lead.id)
 
