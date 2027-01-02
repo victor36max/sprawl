@@ -220,12 +220,16 @@ jobs:
           set +x
           set -eo pipefail
           export -n OTA_SIGNING_KEY
-          if [ -z "$OTA_SIGNING_KEY" ]; then
-            echo "::notice::OTA_SIGNING_KEY secret is not configured; publishing release without SHA256SUMS.txt.sig."
-            exit 0
+          if [ -z "${OTA_SIGNING_KEY//[[:space:]]/}" ]; then
+            echo "::error::OTA_SIGNING_KEY secret is required to sign SHA256SUMS.txt for pinned standalone OTA clients." >&2
+            exit 1
           fi
           printf '%s\n' "$OTA_SIGNING_KEY" |
             node ../tools/sign-release.mjs "$GITHUB_REPOSITORY" "$RELEASE_TAG"
+          if [ ! -s SHA256SUMS.txt.sig ]; then
+            echo "::error::SHA256SUMS.txt.sig was not generated." >&2
+            exit 1
+          fi
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
