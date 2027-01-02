@@ -140,10 +140,8 @@ export function initializeFollowUpRunRecord(params: {
   const previousWinnerSummary = previousWinnerProposal?.summary ?? null
   const existingProposalIds = params.store.listProposals(existing.id).map((p) => p.id)
 
-  const existingLead = params.store.getAgent(LEAD_COORDINATOR_AGENT_ID)
-  const hasExistingLead = existingLead !== null && existingLead.runId === existing.id
-  const currentTotalAgents = params.store.countAgents(existing.id)
-  const effectiveTotalAgents = currentTotalAgents + (hasExistingLead ? 0 : 1)
+  // All non-Lead agents are terminal (or cancelled below), so only Lead a0 occupies a live slot.
+  const effectiveLiveAgents = 1
 
   const effectiveBranchFactor = baseConfig?.branchFactor ?? existing.branchFactor
   const baseMaxAgents =
@@ -155,9 +153,9 @@ export function initializeFollowUpRunRecord(params: {
 
   let newMaxAgents = baseMaxAgents
   if (addAgents !== undefined) {
-    newMaxAgents = Math.max(baseMaxAgents, effectiveTotalAgents) + addAgents
-  } else if (effectiveTotalAgents >= baseMaxAgents) {
-    newMaxAgents = effectiveTotalAgents + Math.max(1, effectiveBranchFactor)
+    newMaxAgents = Math.max(baseMaxAgents, effectiveLiveAgents) + addAgents
+  } else if (effectiveLiveAgents >= baseMaxAgents) {
+    newMaxAgents = effectiveLiveAgents + Math.max(1, effectiveBranchFactor)
   }
   const budgetExtended = newMaxAgents > existing.maxAgents
 
@@ -497,7 +495,7 @@ export async function activateFollowUpLeadAndDeliver(params: {
     },
   })
 
-  const remainingBudget = Math.max(0, run.maxAgents - store.countAgents(run.id))
+  const remainingBudget = Math.max(0, run.maxAgents - store.countActiveAgents(run.id))
   const followUpPrompt = formatFollowUpTurnPrompt({
     run,
     message: initialized.message,

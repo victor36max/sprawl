@@ -252,6 +252,7 @@ export interface ExposureState {
   readonly activeSlots: number
   readonly maxConcurrent: number
   readonly totalNodes: number
+  readonly liveNodes?: number
   readonly maxAgents: number
   readonly currentDepth: number
   readonly maxDepth: number
@@ -380,11 +381,15 @@ export function resolveHatchState(agent: AgentNodeView): HatchState {
   return 'queued'
 }
 
+export function getLiveNodeCount(state: ExposureState): number {
+  return state.liveNodes ?? state.totalNodes
+}
+
 export function isCapsReached(state: ExposureState): boolean {
   if (state.capsReached === true) {
     return true
   }
-  return state.totalNodes >= state.maxAgents || state.currentDepth >= state.maxDepth
+  return getLiveNodeCount(state) >= state.maxAgents || state.currentDepth >= state.maxDepth
 }
 
 export function buildTreeRows(agents: readonly AgentNodeView[]): FlattenedTreeRow[] {
@@ -596,14 +601,14 @@ export function isChallengeBudgetExhausted(
   if (!isEligibleNonLeadNudgeTarget(state, agent)) {
     return false
   }
-  return state.totalNodes >= state.maxAgents
+  return getLiveNodeCount(state) >= state.maxAgents
 }
 
 export function canChallengeAgent(state: ExposureState, agent: AgentNodeView | undefined): boolean {
   if (!isEligibleNonLeadNudgeTarget(state, agent)) {
     return false
   }
-  return state.totalNodes < state.maxAgents
+  return getLiveNodeCount(state) < state.maxAgents
 }
 
 export function canFavorAgent(state: ExposureState, agent: AgentNodeView | undefined): boolean {
@@ -623,7 +628,7 @@ export function canExpandAgent(state: ExposureState, agent: AgentNodeView | unde
   if (agent.depth + 1 > state.maxDepth) {
     return false
   }
-  if (state.totalNodes >= state.maxAgents) {
+  if (getLiveNodeCount(state) >= state.maxAgents) {
     return false
   }
   if (agent.specialization === 'falsifier') {

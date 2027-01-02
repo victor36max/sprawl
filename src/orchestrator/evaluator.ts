@@ -445,7 +445,7 @@ export class ProposalEvaluator {
 
     this.watchdog.recordCoordinatorProgress(lead.id)
     const { trackStatuses, activeUnreportedChildren } = this.buildLeadChildTrackSummary(run, lead)
-    const remainingAgentBudget = Math.max(0, run.maxAgents - this.store.countAgents(run.id))
+    const remainingAgentBudget = Math.max(0, run.maxAgents - this.store.countActiveAgents(run.id))
     const leadPrompt = formatChildDeliverableForLeadPrompt({
       child: proposer,
       proposalId: proposal.id,

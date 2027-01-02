@@ -133,7 +133,7 @@ export function wakeParentIfAllChildrenTerminal(params: {
   if (isLeadCoordinatorAgent(parent)) {
     const run = store.getRun(parent.runId)
     const remainingBudget =
-      run !== null ? Math.max(0, run.maxAgents - store.countAgents(run.id)) : 0
+      run !== null ? Math.max(0, run.maxAgents - store.countActiveAgents(run.id)) : 0
     const canSpawnNextCohort = run !== null && run.maxDepth >= 1 && remainingBudget >= 2
     const header = canSpawnNextCohort
       ? `All child branches under \`${parent.id}\` have finished (${summary}; ${String(remainingBudget)} agent budget remaining).`

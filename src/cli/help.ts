@@ -4,7 +4,7 @@ import type { CliCommandName } from './parser'
 const RUN_OPTION_LINES: readonly string[] = [
   `  -n, --max-branch, --branch-factor <N>  Max children per expansion, parent chooses 1..N (default: ${String(DEFAULT_RUN_CONFIG.branchFactor)})`,
   `  --max-depth <D>              Maximum tree depth, root a0 is 0 (default: ${String(DEFAULT_RUN_CONFIG.maxDepth)})`,
-  `  --max-agents <M>             Hard cap on total spawned agents (default: ${String(DEFAULT_RUN_CONFIG.maxAgents)})`,
+  `  --max-agents <M>             Cap on live (non-terminal) agents in the tree; completed/pruned branches free slots (default: ${String(DEFAULT_RUN_CONFIG.maxAgents)})`,
   `  --max-concurrent <C>         Max concurrent active agent processes (default: ${String(DEFAULT_RUN_CONFIG.maxConcurrent)})`,
   '  --max-time <duration>        Optional wall-clock timeout (e.g. 90s, 60m, 4h)',
   '  --max-cost <usd>             Optional spend cap in USD',

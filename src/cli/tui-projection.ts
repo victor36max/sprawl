@@ -23,6 +23,7 @@ import {
   isFindingsCheckpointMessage,
   parseDeadEndMetadata,
   resolveProposalPromotionAgentId,
+  TERMINAL_AGENT_STATUSES,
   type AgentRecord,
   type ChannelRecord,
   type MessageRecord,
@@ -1108,6 +1109,8 @@ export function buildReadOnlyInspectState(
     includeTerminalWithoutDeliverable: true,
   })
 
+  const liveWorkers = workers.filter((agent) => !TERMINAL_AGENT_STATUSES.has(agent.status)).length
+
   return {
     runId: run.id,
     mode: run.mode,
@@ -1116,6 +1119,7 @@ export function buildReadOnlyInspectState(
     activeSlots: 0,
     maxConcurrent: run.maxConcurrent,
     totalNodes: workers.length,
+    liveNodes: liveWorkers,
     maxAgents: run.maxAgents,
     currentDepth,
     maxDepth: run.maxDepth,

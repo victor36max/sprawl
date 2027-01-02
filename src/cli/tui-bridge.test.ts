@@ -3763,4 +3763,167 @@ describe('TuiOrchestratorBridge', () => {
 
     bridge.stop(false)
   })
+
+  it('clears [CAP] and immediately re-enables x Expand and v Challenge when live children complete or are pruned (ENG-64)', async () => {
+    const store = createStore()
+    const created = store.createRun({
+      id: 'run-live-cap-unblock',
+      prompt: 'Live slot unblock test',
+      mode: 'non-repo',
+      workspaceMode: 'sandbox',
+      rootPath: '/tmp/live-cap-unblock',
+      branchFactor: 3,
+      maxDepth: 2,
+      maxAgents: 3,
+      maxConcurrent: 3,
+    })
+
+    const a0 = store.createAgent({
+      id: 'a0',
+      runId: created.run.id,
+      depth: 0,
+      hypothesis: 'Lead',
+      angle: 'Coordinate',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'sleeping',
+      workspacePath: '/tmp/a0',
+      scopedChannelId: created.channels.rootScoped.id,
+    })
+    const a1 = store.createAgent({
+      id: 'a1',
+      runId: created.run.id,
+      parentId: a0.id,
+      depth: 1,
+      hypothesis: 'Branch 1',
+      angle: 'Angle 1',
+      profileName: 'claude',
+      harness: 'claude',
+      status: 'running',
+      workspacePath: '/tmp/a1',
+      scopedChannelId: created.channels.rootScoped.id,
+    })
+    const a2 = store.createAgent({
+      id: 'a2',
+      runId: created.run.id,
+      parentId: a0.id,
+      depth: 1,
+      hypothesis: 'Branch 2',
+      angle: 'Angle 2',
+      profileName: 'codex',
+      harness: 'codex',
+      status: 'running',
+      workspacePath: '/tmp/a2',
+      scopedChannelId: created.channels.rootScoped.id,
+    })
+
+    const listeners: Array<(event: OrchestratorEvent) => void> = []
+    const expandAgent = vi.fn(async () => ({
+      parent: a0,
+      scopedChannel: created.channels.rootScoped,
+      children: [],
+      remainingAgentBudget: 0,
+    }))
+    const challengeBranch = vi.fn(async (agentId: string) => ({
+      action: 'challenge' as const,
+      agentId,
+      delivery: 'woke' as const,
+      remainingBudget: 1,
+      maxAgents: 3,
+      eventId: 1,
+    }))
+
+    const terminal = new VirtualTerminal({ columns: 140, rows: 36 })
+    const bridge = new TuiOrchestratorBridge({
+      store,
+      orchestrator: {
+        onEvent: (listener) => {
+          listeners.push(listener)
+          return () => {}
+        },
+        getRunId: () => created.run.id,
+        getSnapshot: () => ({
+          run: store.getRun(created.run.id)!,
+          agents: store.listAgents(created.run.id),
+          activeSlots: 2,
+          maxConcurrent: 3,
+          queuedCount: 0,
+          totalAgents: store.countAgents(created.run.id),
+          maxAgents: 3,
+          maxDepthReached: 1,
+          maxDepth: 2,
+          totalTokensIn: 0,
+          totalTokensOut: 0,
+          totalCostUsd: 0,
+          elapsedMs: 5_000,
+          mcpBaseUrl: null,
+        }),
+        steer: vi.fn(async () => {
+          throw new Error('unexpected steer')
+        }),
+        pruneBranch: vi.fn(async () => []),
+        expandAgent,
+        challengeBranch,
+        pause: vi.fn(async () => {}),
+        cancel: vi.fn(async () => {}),
+      },
+      initialRunId: created.run.id,
+      terminal,
+      themeOptions: { color: 'none' },
+      writeOutput: () => {},
+      tickIntervalMs: 0,
+    })
+    bridge.start()
+
+    // 1. At 3/3 live agents: [CAP] is active, AGENTS 3/3, and x Expand / v Challenge are blocked
+    expect(bridge.app.getState().totalNodes).toBe(3)
+    expect(bridge.app.getState().liveNodes).toBe(3)
+    expect(bridge.app.getState().capsReached).toBe(true)
+
+    // Emit cap_reached('max_agents') as if an expand failed at cap
+    for (const listener of listeners) {
+      listener({
+        type: 'cap_reached',
+        runId: created.run.id,
+        timestamp: '2027-01-02T00:00:10.000Z',
+        cap: 'max_agents',
+        detail: 'Cannot expand a2: remaining agent budget is 0 (max_agents 3)',
+      })
+    }
+    expect(bridge.app.getState().capsReached).toBe(true)
+
+    terminal.sendInput('\t') // Nav mode
+    bridge.app.selectAgent(a2.id)
+    terminal.sendInput('x')
+    terminal.sendInput('v')
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    expect(expandAgent).not.toHaveBeenCalled()
+    expect(challengeBranch).not.toHaveBeenCalled()
+
+    // 2. Complete a1 -> liveNodes drops to 2/3, totalNodes stays 3, [CAP] clears automatically!
+    const completedA1 = store.transitionAgentStatus(a1.id, 'completed')
+    for (const listener of listeners) {
+      listener({
+        type: 'agent_status_changed',
+        runId: created.run.id,
+        timestamp: '2027-01-02T00:00:15.000Z',
+        agent: completedA1,
+        previousStatus: 'running',
+      })
+    }
+
+    expect(bridge.app.getState().totalNodes).toBe(3)
+    expect(bridge.app.getState().liveNodes).toBe(2)
+    expect(bridge.app.getState().capsReached).toBe(false)
+
+    // Both x Expand and v Challenge immediately succeed now
+    bridge.app.selectAgent(a2.id)
+    terminal.sendInput('x')
+    terminal.sendInput('v')
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    expect(expandAgent).toHaveBeenCalledWith('a2')
+    expect(challengeBranch).toHaveBeenCalledWith('a2')
+
+    bridge.stop(false)
+  })
 })

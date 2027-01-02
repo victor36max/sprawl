@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import {
   type AgentNodeView,
   buildTreeRows,
+  canChallengeAgent,
   canExpandAgent,
   canFollowUpRun,
   canPruneAgent,
@@ -13,8 +14,10 @@ import {
   formatCompletionBanner,
   formatResultUsageSummary,
   formatUsdCost,
+  getLiveNodeCount,
   hasResultTab,
   isCapsReached,
+  isChallengeBudgetExhausted,
   isTerminalAgentStatus,
   isTerminalRunStatus,
   resolveHatchState,
@@ -219,6 +222,32 @@ describe('types helpers', () => {
         depth: 0,
       }),
     ).toBe(false)
+
+    // Live (non-terminal) agent count governs caps, expand, and challenge when completed/pruned children free slots
+    const freedSlotsState = makeBaseState({
+      totalNodes: 8,
+      liveNodes: 2,
+      maxAgents: 4,
+      currentDepth: 1,
+      maxDepth: 3,
+    })
+    expect(getLiveNodeCount(freedSlotsState)).toBe(2)
+    expect(isCapsReached(freedSlotsState)).toBe(false)
+    expect(canExpandAgent(freedSlotsState, { ...runningAgent, depth: 0 })).toBe(true)
+    expect(canChallengeAgent(freedSlotsState, runningAgent)).toBe(true)
+    expect(isChallengeBudgetExhausted(freedSlotsState, runningAgent)).toBe(false)
+
+    const liveCappedState = makeBaseState({
+      totalNodes: 8,
+      liveNodes: 4,
+      maxAgents: 4,
+      currentDepth: 1,
+      maxDepth: 3,
+    })
+    expect(isCapsReached(liveCappedState)).toBe(true)
+    expect(canExpandAgent(liveCappedState, { ...runningAgent, depth: 0 })).toBe(false)
+    expect(canChallengeAgent(liveCappedState, runningAgent)).toBe(false)
+    expect(isChallengeBudgetExhausted(liveCappedState, runningAgent)).toBe(true)
 
     const completedState = makeBaseState({ status: 'completed' })
     expect(hasResultTab(completedState)).toBe(true)

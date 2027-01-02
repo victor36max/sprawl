@@ -30,6 +30,8 @@ export const AGENT_STATUSES = [
 ] as const
 export type AgentStatus = (typeof AGENT_STATUSES)[number]
 
+export const NON_TERMINAL_AGENT_STATUSES = ['queued', 'running', 'sleeping'] as const
+
 export const TERMINAL_AGENT_STATUSES: ReadonlySet<AgentStatus> = new Set<AgentStatus>([
   'pruned',
   'completed',

@@ -2259,6 +2259,8 @@ describe('cli/tui-projection', () => {
         (m) => m.chatKind === 'deliverable' && m.deliverable?.proposalId === 'prop-missing-record',
       )
       expect(missingCard?.deliverable?.promotedFrom).toBe('a2')
+      expect(inspectState.totalNodes).toBe(3)
+      expect(inspectState.liveNodes).toBe(0)
     } finally {
       store.close()
     }

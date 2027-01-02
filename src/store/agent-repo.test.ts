@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   completeAgentSubtree,
+  countActiveAgentsByRun,
   countAgentsByRun,
   createAgent,
   getAgent,
@@ -22,9 +23,13 @@ import { openDatabase } from '@/store/database'
 import { listEvents } from '@/store/proposal-event-repo'
 import { createRunWithDefaultChannels } from '@/store/run-repo'
 import {
+  AGENT_STATUSES,
   InvalidAgentTransitionError,
+  NON_TERMINAL_AGENT_STATUSES,
   StoreNotFoundError,
   StoreValidationError,
+  TERMINAL_AGENT_STATUSES,
+  type AgentStatus,
 } from '@/store/types'
 
 function setupRun() {
@@ -586,6 +591,59 @@ describe('agent repository: lifecycle, tree queries, pruning, and crash recovery
           ),
         ).toThrow(StoreValidationError)
       }
+    } finally {
+      db.close()
+    }
+  })
+
+  it('counts only live non-terminal agents via countActiveAgentsByRun while preserving all historical agent records', () => {
+    const nonTerminalSet = new Set<AgentStatus>(NON_TERMINAL_AGENT_STATUSES)
+    for (const status of AGENT_STATUSES) {
+      expect(nonTerminalSet.has(status) !== TERMINAL_AGENT_STATUSES.has(status)).toBe(true)
+    }
+
+    const { db, clock, run, channels } = setupRun()
+    try {
+      const specs: Array<{ id: string; status: (typeof AGENT_STATUSES)[number] }> = [
+        { id: 'a0', status: 'running' },
+        { id: 'a1', status: 'queued' },
+        { id: 'a2', status: 'sleeping' },
+        { id: 'a3', status: 'completed' },
+        { id: 'a4', status: 'pruned' },
+        { id: 'a5', status: 'failed' },
+        { id: 'a6', status: 'cancelled' },
+      ]
+
+      for (const spec of specs) {
+        createAgent(
+          db,
+          {
+            id: spec.id,
+            runId: run.id,
+            depth: 0,
+            hypothesis: `Hypothesis for ${spec.id}`,
+            angle: `Angle for ${spec.id}`,
+            profileName: 'pi',
+            harness: 'pi',
+            status: spec.status,
+            workspacePath: `/wt/${spec.id}`,
+            scopedChannelId: channels.rootScoped.id,
+          },
+          clock,
+        )
+      }
+
+      expect(countAgentsByRun(db, run.id)).toBe(7)
+      expect(countActiveAgentsByRun(db, run.id)).toBe(3)
+
+      transitionAgentStatus(db, 'a1', 'completed', { force: true }, clock)
+      expect(countActiveAgentsByRun(db, run.id)).toBe(2)
+      expect(countAgentsByRun(db, run.id)).toBe(7)
+      expect(getAgent(db, 'a1')?.status).toBe('completed')
+
+      transitionAgentStatus(db, 'a2', 'pruned', { force: true }, clock)
+      expect(countActiveAgentsByRun(db, run.id)).toBe(1)
+      expect(countAgentsByRun(db, run.id)).toBe(7)
     } finally {
       db.close()
     }

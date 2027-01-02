@@ -140,7 +140,7 @@ describe('SwarmWatchdog', () => {
     expect(partialBudgetSweep.stalls[0]?.agent.id).toBe(parent.id)
     expect(partialBudgetSweep.stalls[0]?.action).toBe('auto_expand')
 
-    // When remainingBudget is 0 (totalAgents === maxAgents), parent is marked exhausted
+    // Completed agents free their live slots, so adding a completed a2 still allows auto_expand
     store.createAgent({
       id: 'a2',
       runId: run.id,
@@ -151,6 +151,38 @@ describe('SwarmWatchdog', () => {
       harness: 'pi',
       status: 'completed',
       workspacePath: '/tmp/a2',
+      scopedChannelId: channels.rootScoped.id,
+    })
+    wd.recordProgress(parent.id)
+    now += 2_000
+    const completedDoesNotBlockSweep = wd.sweep()
+    expect(completedDoesNotBlockSweep.capViolation).toBeNull()
+    expect(completedDoesNotBlockSweep.stalls).toHaveLength(1)
+    expect(completedDoesNotBlockSweep.stalls[0]?.action).toBe('auto_expand')
+
+    // When remainingBudget is 0 (live non-terminal agents === maxAgents = 3), parent is marked exhausted
+    store.createAgent({
+      id: 'a3',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Third live root',
+      angle: 'Third live angle',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'running',
+      workspacePath: '/tmp/a3',
+      scopedChannelId: channels.rootScoped.id,
+    })
+    store.createAgent({
+      id: 'a4',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Fourth live root',
+      angle: 'Fourth live angle',
+      profileName: 'codex',
+      harness: 'codex',
+      status: 'queued',
+      workspacePath: '/tmp/a4',
       scopedChannelId: channels.rootScoped.id,
     })
     wd.recordProgress(parent.id)

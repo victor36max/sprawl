@@ -2322,4 +2322,151 @@ describe('SprawlToolService stateful lifecycle', () => {
       rmSync(tmpBase, { recursive: true, force: true })
     }
   })
+
+  it('frees max_agents slots immediately when children complete, are pruned, fail, or cancel while preserving monotonic IDs and historical records (ENG-64)', async () => {
+    const store = SprawlStore.open(':memory:')
+    const { run, channels } = store.createRun({
+      id: 'run-live-slots',
+      prompt: 'Multi-cohort live slot reuse',
+      mode: 'non-repo',
+      workspaceMode: 'sandbox',
+      rootPath: '/tmp/live-slots',
+      branchFactor: 3,
+      maxDepth: 2,
+      maxAgents: 3,
+      maxConcurrent: 3,
+    })
+    const a0 = store.createAgent({
+      id: 'a0',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Root coordinator for multi-cohort exploration',
+      angle: 'Coordinate specialist cohorts',
+      profileName: 'agy-high',
+      harness: 'agy',
+      status: 'running',
+      workspacePath: '/tmp/live-slots/a0',
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    const service = new SprawlToolService({
+      store,
+      harnessPool: TEST_POOL,
+      childIdFactory: (_parent, index) => `a${String(index + 1)}`,
+    })
+
+    try {
+      // 1. Fill all 3/3 live slots (a0 + a1 + a2)
+      const wave1 = await service.spawnChildren(
+        { runId: run.id, agentId: a0.id },
+        {
+          children: [
+            {
+              hypothesis: 'Use lock-free ring buffer for telemetry queue',
+              angle: 'Atomic head/tail cursors with cache padding',
+            },
+            {
+              hypothesis: 'Batch WAL writes across concurrent worker transactions',
+              angle: 'Group-commit coalescing flush loop',
+            },
+          ],
+        },
+      )
+      expect(wave1.children.map((c) => c.id)).toEqual(['a1', 'a2'])
+      expect(wave1.remainingAgentBudget).toBe(0)
+      expect(store.countActiveAgents(run.id)).toBe(3)
+      expect(store.countAgents(run.id)).toBe(3)
+
+      // 2. Over-cap while all 3 agents are live still rejects with MAX_AGENTS_EXCEEDED
+      await expect(
+        service.spawnChildren(
+          { runId: run.id, agentId: a0.id },
+          {
+            children: [
+              {
+                hypothesis: 'Replace JSON parser with SIMD tape tokenizer',
+                angle: 'Vectorized structural byte indexing',
+              },
+            ],
+          },
+        ),
+      ).rejects.toMatchObject({
+        code: 'MAX_AGENTS_EXCEEDED',
+        message: expect.stringContaining('active agents would reach 4, exceeding max_agents (3)'),
+      })
+
+      // 3. Complete a1 via complete_branch -> immediately frees 1 live slot; a3 gets fresh monotonic ID while a1 stays intact
+      await service.completeBranch(
+        { runId: run.id, agentId: a0.id },
+        { child_agent_id: 'a1', summary: 'Ring buffer benchmarked and archived' },
+      )
+      expect(store.countActiveAgents(run.id)).toBe(2)
+
+      const wave2 = await service.spawnChildren(
+        { runId: run.id, agentId: a0.id },
+        {
+          children: [
+            {
+              hypothesis: 'Replace JSON parser with SIMD tape tokenizer',
+              angle: 'Vectorized structural byte indexing',
+            },
+          ],
+        },
+      )
+      expect(wave2.children.map((c) => c.id)).toEqual(['a3'])
+      expect(wave2.remainingAgentBudget).toBe(0)
+      expect(store.countActiveAgents(run.id)).toBe(3)
+      expect(store.countAgents(run.id)).toBe(4)
+      expect(store.getAgent('a1')?.status).toBe('completed')
+
+      // 4. Prune a2 via prune_branch -> immediately frees 1 live slot; a4 gets fresh monotonic ID while a2 stays intact
+      await service.pruneBranch(
+        { runId: run.id, agentId: a0.id },
+        { child_agent_id: 'a2', reason: 'Group commit added tail latency' },
+      )
+      expect(store.countActiveAgents(run.id)).toBe(2)
+
+      const wave3 = await service.spawnChildren(
+        { runId: run.id, agentId: a0.id },
+        {
+          children: [
+            {
+              hypothesis: 'Introduce incremental arena allocator for AST nodes',
+              angle: 'Bump-pointer slab reuse per compilation unit',
+            },
+          ],
+        },
+      )
+      expect(wave3.children.map((c) => c.id)).toEqual(['a4'])
+      expect(wave3.remainingAgentBudget).toBe(0)
+      expect(store.getAgent('a2')?.status).toBe('pruned')
+
+      // 5. Failed and cancelled children also immediately free their slots
+      store.transitionAgentStatus('a3', 'failed')
+      store.transitionAgentStatus('a4', 'cancelled')
+      expect(store.countActiveAgents(run.id)).toBe(1)
+
+      const wave4 = await service.spawnChildren(
+        { runId: run.id, agentId: a0.id },
+        {
+          children: [
+            {
+              hypothesis: 'Compile regex matchers into deterministic byte automata',
+              angle: 'Ahead-of-time DFA table generation',
+            },
+            {
+              hypothesis: 'Stream compressed parquet column chunks lazily',
+              angle: 'Predicate pushdown row-group skipping',
+            },
+          ],
+        },
+      )
+      expect(wave4.children.map((c) => c.id)).toEqual(['a5', 'a6'])
+      expect(wave4.remainingAgentBudget).toBe(0)
+      expect(store.countActiveAgents(run.id)).toBe(3)
+      expect(store.countAgents(run.id)).toBe(7)
+    } finally {
+      store.close()
+    }
+  })
 })

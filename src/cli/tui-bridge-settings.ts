@@ -23,6 +23,7 @@ import {
   type LiveSettingsState,
   type StreamEntryView,
   type UpdateNoticeView,
+  type UrgencyBannerView,
 } from '@/tui/index'
 import type { PassiveUpdateNotice } from '@/updater/index'
 
@@ -112,6 +113,7 @@ export function buildBootingExposureState(params: {
     activeSlots: 0,
     maxConcurrent: 6,
     totalNodes: 0,
+    liveNodes: 0,
     maxAgents: 20,
     currentDepth: 0,
     maxDepth: 3,
@@ -126,6 +128,60 @@ export function buildBootingExposureState(params: {
     ...(params.updateNotice !== undefined && params.updateNotice !== null
       ? { updateNotice: params.updateNotice }
       : {}),
+  }
+}
+
+export interface BridgeCapState {
+  hardCapsReached: boolean
+  agentCapLiveCount: number | null
+}
+
+export function createBridgeCapState(): BridgeCapState {
+  return { hardCapsReached: false, agentCapLiveCount: null }
+}
+
+export function recordBridgeCapReached(
+  state: BridgeCapState,
+  cap: 'max_depth' | 'max_agents' | 'max_time' | 'max_cost',
+  liveWorkers: number,
+): void {
+  if (cap === 'max_agents') {
+    state.agentCapLiveCount = liveWorkers
+  } else if (cap !== 'max_depth') {
+    state.hardCapsReached = true
+  }
+}
+
+export function resolveBridgeCapsReached(
+  state: BridgeCapState,
+  liveWorkers: number,
+  maxAgents: number,
+): boolean {
+  if (
+    state.agentCapLiveCount !== null &&
+    liveWorkers < maxAgents &&
+    liveWorkers < state.agentCapLiveCount
+  ) {
+    state.agentCapLiveCount = null
+  }
+  return state.hardCapsReached || state.agentCapLiveCount !== null || liveWorkers >= maxAgents
+}
+
+export function buildStallUrgencyBanner(
+  stalledAgents: ReadonlyMap<string, { readonly reason: string; readonly spawnCount: number }>,
+): UrgencyBannerView | null {
+  const firstStalled = stalledAgents.entries().next().value
+  if (firstStalled === undefined) {
+    return null
+  }
+  const [stalledAgentId, stallInfo] = firstStalled
+  return {
+    kind: 'critical_stall',
+    agentId: stalledAgentId,
+    summary:
+      stallInfo.spawnCount > 0
+        ? `Stall (${stallInfo.reason}) → spawning N=${String(stallInfo.spawnCount)}`
+        : `Branch stalled (${stallInfo.reason})`,
   }
 }
 

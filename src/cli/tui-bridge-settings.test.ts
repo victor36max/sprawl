@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest'
-import { buildBridgeLiveSettingsState } from '@/cli/tui-bridge-settings'
+import {
+  buildBridgeLiveSettingsState,
+  createBridgeCapState,
+  recordBridgeCapReached,
+  resolveBridgeCapsReached,
+} from '@/cli/tui-bridge-settings'
 import { readPersistedOptionalCap } from '@/cli/tui-projection'
 import type { RunRecord } from '@/store/index'
 
@@ -67,5 +72,26 @@ describe('buildBridgeLiveSettingsState', () => {
     expect(state.maxTimeMs).toBeUndefined()
     expect(state.maxCost).toBeUndefined()
     expect(state.sandbox).toBe(false)
+  })
+
+  it('tracks live max_agents caps dynamically and clears automatically when live agents finish while keeping time/cost hard caps latched', () => {
+    const capState = createBridgeCapState()
+    expect(resolveBridgeCapsReached(capState, 2, 4)).toBe(false)
+    expect(resolveBridgeCapsReached(capState, 4, 4)).toBe(true)
+    expect(resolveBridgeCapsReached(capState, 3, 4)).toBe(false)
+
+    // Recording max_agents cap latches while liveWorkers stays at the same level, then clears as soon as a child finishes
+    recordBridgeCapReached(capState, 'max_agents', 4)
+    expect(resolveBridgeCapsReached(capState, 4, 4)).toBe(true)
+    expect(resolveBridgeCapsReached(capState, 3, 4)).toBe(false)
+    expect(capState.agentCapLiveCount).toBeNull()
+
+    // Branch-local max_depth does not latch global caps
+    recordBridgeCapReached(capState, 'max_depth', 2)
+    expect(resolveBridgeCapsReached(capState, 2, 4)).toBe(false)
+
+    // Hard caps (max_time / max_cost) stay latched even when live workers drop
+    recordBridgeCapReached(capState, 'max_cost', 2)
+    expect(resolveBridgeCapsReached(capState, 1, 4)).toBe(true)
   })
 })

@@ -1000,7 +1000,7 @@ describe('MessageRouter', () => {
     }
     expect(nudgeConsumedCount).toBe(0)
 
-    // Complete a2 so all children under a0 are terminal (remaining budget = 6 - 3 = 3 >= 2)
+    // Complete a2 so all children under a0 are terminal (only a0 live -> remaining budget = 6 - 1 = 5 >= 2)
     store.transitionAgentStatus(a2.id, 'completed')
     const notified = new Set<string>()
     expect(
@@ -1016,15 +1016,15 @@ describe('MessageRouter', () => {
     expect(leadDigest.action).toBe('send_turn')
     if (leadDigest.action === 'send_turn') {
       expect(leadDigest.message).toContain(`All child branches under \`${a0.id}\` have finished`)
-      expect(leadDigest.message).toContain('3 agent budget remaining')
+      expect(leadDigest.message).toContain('5 agent budget remaining')
       expect(leadDigest.message).toContain('Next Cohort (Build / Compete / Falsify / Synthesize)')
       expect(leadDigest.message).toContain('propose_solution({ summary, source_agent_id })')
       expect(leadDigest.message).toContain('Delegation Check: 0/4 worker slots are active.')
     }
     expect(nudgeConsumedCount).toBe(1)
 
-    // When remaining budget drops < 2 (maxAgents = 4 with 3 agents -> 1 left), skip Cohort 2 push
-    store.updateRunConfig(run.id, { maxAgents: 4 })
+    // When remaining live budget drops < 2 (maxAgents = 2 with 1 live agent a0 -> 1 left), skip Cohort 2 push
+    store.updateRunConfig(run.id, { maxAgents: 2 })
     notified.clear()
     expect(
       wakeParentIfAllChildrenTerminal({

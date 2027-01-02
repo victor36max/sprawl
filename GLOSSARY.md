@@ -31,8 +31,12 @@ How many parent-child levels a **Branch** sits below the **Lead** (the **Lead** 
 _Avoid_: Tier, level, layer
 
 **Active**:
-The number of **Agents** currently executing concurrently against the **Run**'s concurrency limit.
+The number of **Agents** currently executing concurrently against the **Run**'s concurrency limit (`--max-concurrent`).
 _Avoid_: Slots, workers busy, load
+
+**Live Agents**:
+The non-terminal **Agents** (`queued`, `running`, `sleeping`) currently counted against `--max-agents`; completed, pruned, failed, or cancelled **Branches** immediately free their slots while keeping their history intact.
+_Avoid_: Total spawned cap, lifetime nodes
 
 **Explorer**:
 The default child **Agent** role that investigates a hypothesis or implements a candidate approach and may spawn deeper sub-**Branches**.
