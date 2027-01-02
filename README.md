@@ -1,8 +1,17 @@
-# sprawl
+# ![Sprawl](site/assets/banner.svg)
 
-Token-insensitive CLI metaharness for hard, open-ended problems. `sprawl` orchestrates diverse external coding-agent CLIs (`agy`, `pi`, Claude Code, Codex, OpenCode, Grok CLI, and custom ACP/shell adapters) over scoped and global SQLite-backed message boards. Every run starts lead-first with root coordinator `a0`, which explores the problem, spawns specialist child cohorts (`a1`, `a2`, …) as needed, owns all verification and cross-harness judging, and delivers the final answer directly to `[5] Result` and `SPRAWL_REPORT.md`.
+**Sprawl puts rival coding agents in one terminal to crack problems a single agent gets stuck on.** They test competing hypotheses in parallel, share dead ends, and challenge each other’s findings. You steer the lead as it checks the evidence and combines the strongest work into one verified answer.
 
-It runs in both git repositories (isolated `git worktree`s) and repo-less directories (isolated sandboxes + exported artifacts), and never touches your working tree until a solution is delivered and promoted.
+Sprawl automatically detects Claude Code, Codex, Grok CLI, Antigravity (`agy`), Pi, and OpenCode on your `PATH`. You can also configure custom ACP and shell harnesses.
+
+<details>
+<summary>How a run works</summary>
+
+You talk to the Lead (`a0`) in Chat. It can start several branches (`a1`, `a2`, …) to explore different explanations. Agents share evidence in `#findings` and record disproven ideas in `#dead-ends`. The Lead checks their work and delivers the answer in `[5] Result` and `SPRAWL_REPORT.md`.
+
+In a Git repository, each branch works in an isolated worktree by default. Outside a repository, branches use separate sandboxes and can export files with `--output`.
+
+</details>
 
 ## Install
 
@@ -75,6 +84,8 @@ sprawl ctl complete-branch [--child a1] [--summary "Verified cache shield"] [--a
 In the interactive TUI, press `d` in Nav mode (or click `[d] Diff` on `[5] Result` or the bottom rail) to open a read-only unified diff / sandbox file-change peek for the selected `Branch` or `Deliverable`.
 
 ## Development
+
+See [the site guide](site/README.md) to regenerate the artwork, preview the Three.js scene, or publish to GitHub Pages.
 
 ```bash
 bun install --frozen-lockfile

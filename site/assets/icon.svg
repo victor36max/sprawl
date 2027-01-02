@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 76 76" width="76" height="76" role="img" aria-labelledby="title desc">
+  <title id="title">Sprawl</title>
+  <desc id="desc">Sprawl symbol on charcoal.</desc>
+  <rect width="76" height="76" fill="#101113"/>
+  <g transform="translate(6 6)">
+  <g fill="#f0f2f5">
+    <path d="M63 2H22L2 22V28L14 40H41L35 46H16L10 52H38L50 40L44 34H17L8 25L25 8H57Z"/>
+    <path transform="rotate(180 32 32)" d="M63 2H22L2 22V28L14 40H41L35 46H16L10 52H38L50 40L44 34H17L8 25L25 8H57Z"/>
+  </g>
+  </g>
+</svg>
