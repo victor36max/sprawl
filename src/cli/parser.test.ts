@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest'
-import { CliParseError, formatCommandHelp, isBareCliInvocation, parseCliArgs } from '@/cli/parser'
+import {
+  CLI_COMMANDS,
+  CliParseError,
+  formatCommandHelp,
+  isBareCliInvocation,
+  parseCliArgs,
+} from '@/cli/parser'
 
 describe('parseCliArgs', () => {
   it('parses global help, bare invocation detection, --headless, and version flags', () => {
@@ -245,16 +251,101 @@ describe('parseCliArgs', () => {
     })
   })
 
+  it('parses direct sprawl "<prompt>" and unquoted multi-word prompts as run commands with standard run flags', () => {
+    expect(parseCliArgs(['Why did checkout double-charge?'])).toEqual({
+      kind: 'run',
+      prompt: 'Why did checkout double-charge?',
+      overrides: {},
+      json: false,
+    })
+
+    expect(parseCliArgs(['Fix', 'the', 'flaky', 'login', 'test'])).toEqual({
+      kind: 'run',
+      prompt: 'Fix the flaky login test',
+      overrides: {},
+      json: false,
+    })
+
+    expect(
+      parseCliArgs([
+        'Why did checkout double-charge?',
+        '--headless',
+        '--output',
+        './out',
+        '--theme',
+        'dark',
+        '--pool',
+        'agy',
+        'pi',
+        '--model',
+        'agy=opus',
+        '--workspace-mode',
+        'worktree',
+      ]),
+    ).toEqual({
+      kind: 'run',
+      prompt: 'Why did checkout double-charge?',
+      overrides: {
+        headless: true,
+        output: './out',
+        theme: 'dark',
+        pool: ['agy', 'pi'],
+        modelOverrides: { agy: 'opus' },
+        workspaceMode: 'worktree',
+      },
+      json: false,
+    })
+
+    expect(parseCliArgs(['--headless', '--output', './out', 'Audit memory leaks'])).toEqual({
+      kind: 'run',
+      prompt: 'Audit memory leaks',
+      overrides: {
+        headless: true,
+        output: './out',
+      },
+      json: false,
+    })
+
+    expect(parseCliArgs(['--theme', 'light', 'Fix', 'the', 'flaky', 'login', 'test'])).toEqual({
+      kind: 'run',
+      prompt: 'Fix the flaky login test',
+      overrides: { theme: 'light' },
+      json: false,
+    })
+
+    expect(parseCliArgs(['--', 'run', 'a', 'benchmark'])).toEqual({
+      kind: 'run',
+      prompt: 'run a benchmark',
+      overrides: {},
+      json: false,
+    })
+
+    // follow-up is no longer a registered subcommand
+    expect((CLI_COMMANDS as readonly string[]).includes('follow-up')).toBe(false)
+    expect(parseCliArgs(['follow-up', '--help'])).toEqual({ kind: 'help', command: 'run' })
+    expect(parseCliArgs(['follow-up', 'task'])).toEqual({
+      kind: 'run',
+      prompt: 'follow-up task',
+      overrides: {},
+      json: false,
+    })
+  })
+
   it('rejects invalid flags, missing required arguments, invalid numbers, and invalid durations', () => {
     const badInvocations: ReadonlyArray<{
       readonly args: readonly string[]
       readonly pattern: RegExp
     }> = [
-      { args: ['bogus'], pattern: /Unknown command or option: bogus/ },
+      { args: ['--unknown'], pattern: /Unknown command or option: --unknown/ },
+      { args: ['--add-agents', '3'], pattern: /Unknown command or option: --add-agents/ },
+      { args: ['--follow-up', 'x'], pattern: /Unknown command or option: --follow-up/ },
+      { args: ['   '], pattern: /cannot be empty/ },
+      { args: ['--'], pattern: /Missing required <prompt>/ },
       { args: ['run'], pattern: /Missing required <prompt>/ },
       { args: ['run', '   '], pattern: /cannot be empty/ },
       { args: ['run', 'a', 'b'], pattern: /Unexpected extra positional argument/ },
       { args: ['run', 'x', '--unknown-flag'], pattern: /Unknown option "--unknown-flag"/ },
+      { args: ['x', '--add-agents', '2'], pattern: /Unknown option "--add-agents"/ },
       { args: ['run', 'x', '-n', '0'], pattern: /integer >= 1/ },
       { args: ['run', 'x', '-n', '3.5'], pattern: /integer >= 1/ },
       { args: ['run', 'x', '--max-depth', '-1'], pattern: /integer >= 0/ },
@@ -318,33 +409,62 @@ describe('parseCliArgs', () => {
     expect(() => parseCliArgs(['run', 'x', '--max-branch', '0'])).toThrow(/integer >= 1/)
   })
 
-  it('formats top-level and per-command help text with documented flags and excludes removed flags', () => {
+  it('formats slim top-level help and complete per-command help text while excluding removed flags', () => {
     const topHelp = formatCommandHelp('sprawl', '0.1.0')
-    expect(topHelp).toContain('--max-branch')
-    expect(topHelp).toContain('--branch-factor')
-    expect(topHelp).toContain('--max-concurrent')
-    expect(topHelp).toContain('--workspace-mode <mode>')
-    expect(topHelp).toContain('--pool')
-    expect(topHelp).toContain('--no-sandbox')
-    expect(topHelp).toContain('--no-headless')
-    expect(topHelp).toContain('--format <json|text>')
+    const topLines = topHelp.split('\n')
+    expect(topLines.length).toBeGreaterThanOrEqual(11)
+    expect(topLines.length).toBeLessThanOrEqual(16)
+    expect(topHelp).toContain('pit rival coding CLIs against hard problems in one terminal')
+    expect(topHelp).toContain('sprawl "<prompt>"')
+    expect(topHelp).toContain('sprawl doctor [--json]')
+    expect(topHelp).toContain('sprawl update [--check]')
+    expect(topHelp).toContain(
+      'Scripting & automation: sprawl run "<prompt>" --headless --output ./out',
+    )
+    expect(topHelp).toContain('SPRAWL_NO_AUTO_UPDATE=1')
+    expect(topHelp).not.toContain('sprawl ctl')
+    expect(topHelp).not.toContain('sprawl status')
+    expect(topHelp).not.toContain('sprawl inspect')
+    expect(topHelp).not.toContain('sprawl resume')
+    expect(topHelp).not.toContain('follow-up')
+    expect(topHelp).not.toContain('--add-agents')
+    expect(topHelp).not.toContain('--max-branch')
+    expect(topHelp).not.toContain('--branch-factor')
+    expect(topHelp).not.toContain('--max-concurrent')
+    expect(topHelp).not.toContain('--workspace-mode')
+    expect(topHelp).not.toContain('--pool')
+    expect(topHelp).not.toContain('--no-sandbox')
+    expect(topHelp).not.toContain('--no-headless')
+    expect(topHelp).not.toContain('--format <json|text>')
     expect(topHelp).not.toContain('--no-lead')
     expect(topHelp).not.toContain('--verify')
     expect(topHelp).not.toContain('--target-score')
     expect(topHelp).not.toContain('--direction')
     expect(topHelp).not.toContain('--critic-profile')
 
-    expect(formatCommandHelp('sprawl', '0.1.0', 'run')).toContain('sprawl run "<problem prompt>"')
-    expect(formatCommandHelp('sprawl', '0.1.0', 'resume')).toContain('sprawl resume <run-id>')
-    expect(formatCommandHelp('sprawl', '0.1.0', 'resume')).toContain('--follow-up <prompt>')
-    expect(formatCommandHelp('sprawl', '0.1.0', 'follow-up')).toContain(
-      'sprawl follow-up <run-id> "<follow-up prompt>"',
-    )
-    expect(formatCommandHelp('sprawl', '0.1.0', 'follow-up')).toContain('--add-agents <N>')
+    const runHelp = formatCommandHelp('sprawl', '0.1.0', 'run')
+    expect(runHelp).toContain('sprawl run "<problem prompt>"')
+    expect(runHelp).toContain('sprawl "<problem prompt>" [options]')
+    expect(runHelp).toContain('--max-branch')
+    expect(runHelp).toContain('--branch-factor')
+    expect(runHelp).toContain('--max-concurrent')
+    expect(runHelp).toContain('--workspace-mode <mode>')
+    expect(runHelp).toContain('--pool')
+    expect(runHelp).toContain('--no-sandbox')
+    expect(runHelp).toContain('--no-headless')
+    expect(runHelp).toContain('--format <json|text>')
+    expect(runHelp).not.toContain('--add-agents')
+    expect(runHelp).not.toContain('--verify')
+
+    const resumeHelp = formatCommandHelp('sprawl', '0.1.0', 'resume')
+    expect(resumeHelp).toContain('sprawl resume <run-id>')
+    expect(resumeHelp).toContain('--follow-up <prompt>')
+    expect(resumeHelp).not.toContain('--add-agents')
+
     expect(formatCommandHelp('sprawl', '0.1.0', 'status')).toContain('sprawl status [run-id]')
     expect(formatCommandHelp('sprawl', '0.1.0', 'inspect')).toContain('--channel <name>')
     expect(formatCommandHelp('sprawl', '0.1.0', 'doctor')).toContain('sprawl doctor [--json]')
-    expect(topHelp).toContain('sprawl doctor [--json]')
+    expect(formatCommandHelp('sprawl', '0.1.0', 'ctl')).toContain('sprawl ctl')
   })
 
   it('parses sprawl doctor with optional --json and --help flags', () => {
@@ -354,87 +474,38 @@ describe('parseCliArgs', () => {
     expect(parseCliArgs(['doctor', '-h'])).toEqual({ kind: 'help', command: 'doctor' })
   })
 
-  it('parses sprawl follow-up and sprawl resume --follow-up with --add-agents and validates bad invocations', () => {
+  it('parses sprawl resume --follow-up and rejects retired --add-agents cleanly', () => {
     expect(
-      parseCliArgs([
-        'follow-up',
-        'run-123',
-        'dig deeper into edge caching',
-        '--headless',
-        '--add-agents',
-        '4',
-      ]),
-    ).toEqual({
-      kind: 'follow-up',
-      runId: 'run-123',
-      prompt: 'dig deeper into edge caching',
-      addAgents: 4,
-      overrides: { headless: true },
-      json: false,
-    })
-
-    expect(
-      parseCliArgs([
-        'follow-up',
-        '--pool',
-        'agy-high',
-        'pi-default',
-        'run-123',
-        'explore SIMD path',
-      ]),
-    ).toEqual({
-      kind: 'follow-up',
-      runId: 'run-123',
-      prompt: 'explore SIMD path',
-      overrides: { pool: ['agy-high', 'pi-default'] },
-      json: false,
-    })
-
-    expect(
-      parseCliArgs([
-        'resume',
-        'run-123',
-        '--follow-up',
-        'compare cost curves',
-        '--add-agents=3',
-        '--headless',
-      ]),
+      parseCliArgs(['resume', 'run-123', '--follow-up', 'compare cost curves', '--headless']),
     ).toEqual({
       kind: 'resume',
       runId: 'run-123',
       followUp: 'compare cost curves',
-      addAgents: 3,
       overrides: { headless: true },
       json: false,
     })
 
-    expect(parseCliArgs(['follow-up', '--help'])).toEqual({ kind: 'help', command: 'follow-up' })
-
-    const invalidFollowUps: Array<{ readonly args: readonly string[]; readonly pattern: RegExp }> =
-      [
-        { args: ['follow-up'], pattern: /Missing required <run-id>/ },
-        { args: ['follow-up', 'run-123'], pattern: /Missing required <prompt>/ },
-        {
-          args: ['follow-up', 'run-123', '   '],
-          pattern: /Prompt for "sprawl follow-up" cannot be empty/,
-        },
-        { args: ['follow-up', 'run-123', 'ok', 'extra'], pattern: /Unexpected extra positional/ },
-        { args: ['follow-up', 'run-123', 'ok', '--add-agents', '0'], pattern: /integer >= 1/ },
-        {
-          args: ['follow-up', 'run-123', 'ok', '--follow-up', 'dup'],
-          pattern: /Unknown option "--follow-up"/,
-        },
-        { args: ['resume', 'run-123', '--add-agents', '2'], pattern: /requires "--follow-up"/ },
-        { args: ['run', 'prompt', '--add-agents', '2'], pattern: /Unknown option "--add-agents"/ },
-        { args: ['run', 'prompt', '--follow-up', 'x'], pattern: /Unknown option "--follow-up"/ },
-      ]
-    for (const { args, pattern } of invalidFollowUps) {
+    const invalidFlags: Array<{ readonly args: readonly string[]; readonly pattern: RegExp }> = [
+      {
+        args: ['resume', 'run-123', '--follow-up', 'ok', '--add-agents', '2'],
+        pattern: /Unknown option "--add-agents"/,
+      },
+      {
+        args: ['resume', 'run-123', '--add-agents', '2'],
+        pattern: /Unknown option "--add-agents"/,
+      },
+      { args: ['run', 'prompt', '--add-agents', '2'], pattern: /Unknown option "--add-agents"/ },
+      { args: ['prompt', '--add-agents', '2'], pattern: /Unknown option "--add-agents"/ },
+      { args: ['run', 'prompt', '--follow-up', 'x'], pattern: /Unknown option "--follow-up"/ },
+      { args: ['prompt', '--follow-up', 'x'], pattern: /Unknown option "--follow-up"/ },
+    ]
+    for (const { args, pattern } of invalidFlags) {
       expect(() => parseCliArgs(args)).toThrow(CliParseError)
       expect(() => parseCliArgs(args)).toThrow(pattern)
     }
   })
 
-  it('parses repeatable --model, --thinking, and --effort overrides on run, resume, and follow-up and rejects malformed syntax', () => {
+  it('parses repeatable --model, --thinking, and --effort overrides on run, direct prompt, and resume and rejects malformed syntax', () => {
     const runParsed = parseCliArgs([
       'run',
       '--pool',
@@ -493,17 +564,14 @@ describe('parseCliArgs', () => {
       json: false,
     })
 
-    const followUpParsed = parseCliArgs([
-      'follow-up',
-      'run-42',
+    const directParsed = parseCliArgs([
       'Try alternative index',
       '--model',
       'pi=openai-codex/gpt-6.3-astra',
       '--thinking=pi=medium',
     ])
-    expect(followUpParsed).toEqual({
-      kind: 'follow-up',
-      runId: 'run-42',
+    expect(directParsed).toEqual({
+      kind: 'run',
       prompt: 'Try alternative index',
       overrides: {
         modelOverrides: { pi: 'openai-codex/gpt-6.3-astra' },
@@ -530,7 +598,7 @@ describe('parseCliArgs', () => {
     }
   })
 
-  it('parses --theme <auto|dark|light> on launcher, run, resume, follow-up, and rejects invalid themes', () => {
+  it('parses --theme <auto|dark|light> on launcher, run, direct prompt, and resume, and rejects invalid themes', () => {
     expect(parseCliArgs(['--theme', 'light'])).toEqual({ kind: 'help', launcherTheme: 'light' })
     expect(parseCliArgs(['--theme=dark'])).toEqual({ kind: 'help', launcherTheme: 'dark' })
     expect(parseCliArgs(['--theme', 'auto'])).toEqual({ kind: 'help', launcherTheme: 'auto' })
@@ -543,6 +611,13 @@ describe('parseCliArgs', () => {
     })
 
     expect(parseCliArgs(['--theme', 'light', 'run', 'Solve bug'])).toEqual({
+      kind: 'run',
+      prompt: 'Solve bug',
+      overrides: { theme: 'light' },
+      json: false,
+    })
+
+    expect(parseCliArgs(['--theme', 'light', 'Solve bug'])).toEqual({
       kind: 'run',
       prompt: 'Solve bug',
       overrides: { theme: 'light' },
@@ -571,15 +646,6 @@ describe('parseCliArgs', () => {
       json: false,
     })
 
-    expect(parseCliArgs(['follow-up', 'run-42', 'Dig deeper', '--theme', 'dark'])).toEqual({
-      kind: 'follow-up',
-      runId: 'run-42',
-      prompt: 'Dig deeper',
-      overrides: { theme: 'dark' },
-      json: false,
-    })
-
-    expect(formatCommandHelp('sprawl', '0.6.0')).toContain('--theme <auto|dark|light>')
     expect(formatCommandHelp('sprawl', '0.6.0', 'run')).toContain('--theme <auto|dark|light>')
 
     for (const bad of [
@@ -613,7 +679,7 @@ describe('parseCliArgs', () => {
     expect(parseCliArgs(['update', '--help'])).toEqual({ kind: 'help', command: 'update' })
     expect(parseCliArgs(['update', '-h'])).toEqual({ kind: 'help', command: 'update' })
 
-    expect(formatCommandHelp('sprawl', '0.33.0')).toContain('sprawl update [--check] [--json]')
+    expect(formatCommandHelp('sprawl', '0.33.0')).toContain('sprawl update [--check]')
     expect(formatCommandHelp('sprawl', '0.33.0')).toContain('SPRAWL_NO_AUTO_UPDATE=1')
     expect(formatCommandHelp('sprawl', '0.33.0', 'update')).toContain('--check')
 

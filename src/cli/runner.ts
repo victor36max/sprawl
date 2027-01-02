@@ -11,14 +11,19 @@ import {
 } from '@/adapters/index'
 import { ensureCtlShim } from '@/cli/ctl-shim'
 import { HeadlessOrchestratorBridge, mapCliFormatToHeadlessFormat } from '@/cli/headless-bridge'
-import type { ParsedFollowUpCommand, ParsedResumeCommand, ParsedRunCommand } from '@/cli/parser'
+import type { ParsedResumeCommand, ParsedRunCommand } from '@/cli/parser'
 import {
   readPersistedOptionalCap,
   TuiOrchestratorBridge,
   type TuiNavigationAction,
 } from '@/cli/tui-bridge'
 import { toUpdateNoticeView } from '@/cli/tui-bridge-settings'
-import { ConfigError, type CliConfigOverrides, type ResolvedRunConfig } from '@/config/index'
+import {
+  ConfigError,
+  type CliConfigOverrides,
+  type HeadlessFormat,
+  type ResolvedRunConfig,
+} from '@/config/index'
 import {
   createSwarmOrchestrator,
   OrchestratorError,
@@ -64,6 +69,15 @@ import {
   type WorkspaceDetection,
   type WorkspaceManager,
 } from '@/workspace/index'
+
+export interface FollowUpCommandInput {
+  readonly kind: 'follow-up'
+  readonly runId: string
+  readonly prompt: string
+  readonly overrides: CliConfigOverrides
+  readonly json: boolean
+  readonly format?: HeadlessFormat
+}
 
 export interface CliRuntimeIo {
   readonly stdout?: Pick<NodeJS.WriteStream, 'write'>
@@ -188,7 +202,7 @@ export function mergeResumedRunConfig(
 }
 
 function shouldUseHeadless(
-  command: ParsedRunCommand | ParsedResumeCommand | ParsedFollowUpCommand,
+  command: ParsedRunCommand | ParsedResumeCommand | FollowUpCommandInput,
   config: ResolvedRunConfig,
   options: ExecuteCliRunOptions,
 ): boolean {
@@ -435,12 +449,12 @@ async function runOrchestratorWithUi(params: {
   readonly runId: string
   readonly prompt?: string
   readonly resume: boolean
-  readonly followUp?: { readonly message: string; readonly addAgents?: number }
+  readonly followUp?: { readonly message: string }
   readonly store: SprawlStore
   readonly detection: WorkspaceDetection
   readonly runDir: RunDirectory
   readonly config: ResolvedRunConfig
-  readonly command: ParsedRunCommand | ParsedResumeCommand | ParsedFollowUpCommand
+  readonly command: ParsedRunCommand | ParsedResumeCommand | FollowUpCommandInput
   readonly options: ExecuteCliRunOptions
   readonly onReloadNotice?: (notice: PassiveUpdateNotice | null) => void
 }): Promise<ExecuteCliRunResult> {
@@ -489,12 +503,12 @@ async function executeOrchestratorWithUiBody(params: {
   readonly runId: string
   readonly prompt?: string
   readonly resume: boolean
-  readonly followUp?: { readonly message: string; readonly addAgents?: number }
+  readonly followUp?: { readonly message: string }
   readonly store: SprawlStore
   readonly detection: WorkspaceDetection
   readonly runDir: RunDirectory
   readonly config: ResolvedRunConfig
-  readonly command: ParsedRunCommand | ParsedResumeCommand | ParsedFollowUpCommand
+  readonly command: ParsedRunCommand | ParsedResumeCommand | FollowUpCommandInput
   readonly options: ExecuteCliRunOptions
   readonly useHeadless: boolean
   readonly onReloadNotice?: (notice: PassiveUpdateNotice | null) => void
@@ -621,10 +635,7 @@ async function executeOrchestratorWithUiBody(params: {
     try {
       const result =
         followUp !== undefined
-          ? await orchestrator.followUp(
-              followUp.message,
-              followUp.addAgents !== undefined ? { addAgents: followUp.addAgents } : {},
-            )
+          ? await orchestrator.followUp(followUp.message)
           : await orchestrator.start()
       const exitCode = bridge.emitFinalResult(result)
       return {
@@ -710,10 +721,7 @@ async function executeOrchestratorWithUiBody(params: {
       terminalRunToHydrate !== undefined
         ? hydratePersistedTerminalRunResult({ store, run: terminalRunToHydrate, runDir })
         : followUp !== undefined
-          ? await orchestrator.followUp(
-              followUp.message,
-              followUp.addAgents !== undefined ? { addAgents: followUp.addAgents } : {},
-            )
+          ? await orchestrator.followUp(followUp.message)
           : await orchestrator.start()
 
     for (;;) {
@@ -875,8 +883,8 @@ export async function executeRunCommand(
 async function executePersistedRunCommand(params: {
   readonly runId: string
   readonly actionLabel: 'resume' | 'follow up on'
-  readonly followUp?: { readonly message: string; readonly addAgents?: number }
-  readonly command: ParsedResumeCommand | ParsedFollowUpCommand
+  readonly followUp?: { readonly message: string }
+  readonly command: ParsedResumeCommand | FollowUpCommandInput
   readonly config: ResolvedRunConfig
   readonly options: ExecuteCliRunOptions
 }): Promise<ExecuteCliRunResult> {
@@ -973,14 +981,7 @@ export function executeResumeCommand(
   return executePersistedRunCommand({
     runId: command.runId,
     actionLabel: command.followUp !== undefined ? 'follow up on' : 'resume',
-    ...(command.followUp !== undefined
-      ? {
-          followUp: {
-            message: command.followUp,
-            ...(command.addAgents !== undefined ? { addAgents: command.addAgents } : {}),
-          },
-        }
-      : {}),
+    ...(command.followUp !== undefined ? { followUp: { message: command.followUp } } : {}),
     command,
     config,
     options,
@@ -988,7 +989,7 @@ export function executeResumeCommand(
 }
 
 export function executeFollowUpCommand(
-  command: ParsedFollowUpCommand,
+  command: FollowUpCommandInput,
   config: ResolvedRunConfig,
   options: ExecuteCliRunOptions = {},
 ): Promise<ExecuteCliRunResult> {
@@ -997,7 +998,6 @@ export function executeFollowUpCommand(
     actionLabel: 'follow up on',
     followUp: {
       message: command.prompt,
-      ...(command.addAgents !== undefined ? { addAgents: command.addAgents } : {}),
     },
     command,
     config,

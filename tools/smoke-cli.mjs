@@ -31,20 +31,47 @@ function run(exe, args, options = {}) {
   return result
 }
 
-// 1. Direct compiled binary checks (--version, --help, ctl --version)
+// 1. Direct compiled binary checks (--version, --help, subcommand --help, ctl --version)
 assert.match(run(sprawlBin, ['--version']).stdout.trim(), /^sprawl \d+\.\d+\.\d+/)
 const helpOut = run(sprawlBin, ['--help']).stdout
+assert.match(helpOut, /sprawl "<prompt>"/)
+assert.match(helpOut, /sprawl doctor/)
+assert.match(helpOut, /sprawl update/)
 assert.match(helpOut, /sprawl run/)
-assert.match(helpOut, /sprawl resume/)
-assert.match(helpOut, /sprawl status/)
-assert.match(helpOut, /sprawl inspect/)
-assert.match(helpOut, /sprawl ctl/)
+assert.ok(!helpOut.includes('sprawl ctl'), 'Expected sprawl ctl to be hidden from top-level --help')
+assert.ok(
+  !helpOut.includes('sprawl status'),
+  'Expected sprawl status to be hidden from top-level --help',
+)
+assert.ok(
+  !helpOut.includes('sprawl inspect'),
+  'Expected sprawl inspect to be hidden from top-level --help',
+)
+assert.ok(
+  !helpOut.includes('sprawl resume'),
+  'Expected sprawl resume to be hidden from top-level --help',
+)
+assert.ok(!helpOut.includes('follow-up'), 'Expected follow-up to be absent from --help')
+assert.ok(!helpOut.includes('--add-agents'), 'Expected --add-agents to be absent from --help')
+assert.ok(
+  !helpOut.includes('--max-branch'),
+  'Expected --max-branch to be hidden from top-level --help',
+)
 assert.ok(!helpOut.includes('--verify'), 'Expected --verify to be absent from --help')
 assert.ok(!helpOut.includes('--no-lead'), 'Expected --no-lead to be absent from --help')
 assert.ok(
   !helpOut.includes('--critic-profile'),
   'Expected --critic-profile to be absent from --help',
 )
+assert.match(run(sprawlBin, ['run', '--help']).stdout, /--max-branch/)
+assert.match(run(sprawlBin, ['resume', '--help']).stdout, /--follow-up/)
+assert.ok(
+  !run(sprawlBin, ['resume', '--help']).stdout.includes('--add-agents'),
+  'Expected --add-agents to be absent from resume --help',
+)
+assert.match(run(sprawlBin, ['status', '--help']).stdout, /sprawl status/)
+assert.match(run(sprawlBin, ['inspect', '--help']).stdout, /sprawl inspect/)
+assert.match(run(sprawlBin, ['ctl', '--help']).stdout, /post-message/)
 assert.match(run(sprawlBin, ['ctl', '--version']).stdout.trim(), /^sprawl-ctl \d+\.\d+\.\d+/)
 assert.match(run(sprawlCtlBin, ['--version']).stdout.trim(), /^sprawl-ctl \d+\.\d+\.\d+/)
 assert.match(run(sprawlCtlBin, ['--help']).stdout, /post-message/)
@@ -111,7 +138,6 @@ execFileSync(
   const runRes = run(
     standaloneSprawl,
     [
-      'run',
       'Compiled single-binary smoke test',
       '-n',
       '1',

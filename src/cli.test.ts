@@ -58,8 +58,15 @@ describe('sprawl CLI', () => {
     expect(await runCli([], { isInteractiveTty: false })).toEqual(expected)
     expect(await runCli(['--headless'], { isInteractiveTty: true })).toEqual(expected)
     expect(expected.stdout).toContain('Usage:')
+    expect(expected.stdout).toContain('sprawl "<prompt>"')
+    expect(expected.stdout).toContain('sprawl doctor [--json]')
+    expect(expected.stdout).toContain('sprawl update [--check]')
     expect(expected.stdout).toContain('sprawl run')
-    expect(expected.stdout).toContain('sprawl ctl')
+    expect(expected.stdout).not.toContain('sprawl ctl')
+    expect(expected.stdout).not.toContain('sprawl status')
+    expect(expected.stdout).not.toContain('sprawl inspect')
+    expect(expected.stdout).not.toContain('sprawl resume')
+    expect(expected.stdout).not.toContain('follow-up')
 
     // Bare sprawl in interactive TTY launches the TUI Launcher instead of printing help
     let launcherCalled = 0
@@ -88,6 +95,23 @@ describe('sprawl CLI', () => {
     const ctlVersion = await runCli(['ctl', '--version'])
     expect(ctlVersion.exitCode).toBe(0)
     expect(ctlVersion.stdout).toContain('sprawl-ctl')
+
+    const ctlHelp = await runCli(['ctl', '--help'])
+    expect(ctlHelp.exitCode).toBe(0)
+    expect(ctlHelp.stdout).toContain('post-message')
+
+    const statusHelp = await runCli(['status', '--help'])
+    expect(statusHelp.exitCode).toBe(0)
+    expect(statusHelp.stdout).toContain('sprawl status [run-id]')
+
+    const inspectHelp = await runCli(['inspect', '--help'])
+    expect(inspectHelp.exitCode).toBe(0)
+    expect(inspectHelp.stdout).toContain('sprawl inspect <run-id>')
+
+    const resumeHelp = await runCli(['resume', '--help'])
+    expect(resumeHelp.exitCode).toBe(0)
+    expect(resumeHelp.stdout).toContain('--follow-up <prompt>')
+    expect(resumeHelp.stdout).not.toContain('--add-agents')
   })
 
   it('returns exit code 1 and stderr guidance for unknown commands and invalid flags', async () => {
@@ -185,29 +209,73 @@ describe('sprawl CLI', () => {
         stderr: '',
       })
 
-      const followUpResult = await runCli(
-        ['follow-up', 'run-42', 'dig deeper', '--headless', '--add-agents', '3'],
+      const directPromptResult = await runCli(
+        ['Why did checkout double-charge?', '--headless', '--output', './out'],
         {
           cwd: projectDir,
           homeDir,
           handlers: {
-            followUp(command, config) {
+            run(command, config) {
               return {
                 exitCode: 0,
-                stdout: `followup:${command.runId}:${command.prompt}:${String(command.addAgents)}:${String(config.headless)}\n`,
+                stdout: `direct:${command.prompt}:${String(config.headless)}:${config.output ?? ''}\n`,
                 stderr: '',
               }
             },
           },
         },
       )
-      expect(followUpResult).toEqual({
+      expect(directPromptResult).toEqual({
         exitCode: 0,
-        stdout: 'followup:run-42:dig deeper:3:true\n',
+        stdout: 'direct:Why did checkout double-charge?:true:./out\n',
+        stderr: '',
+      })
+
+      const directMultiWordResult = await runCli(['Fix', 'the', 'flaky', 'login', 'test'], {
+        cwd: projectDir,
+        homeDir,
+        handlers: {
+          run(command) {
+            return {
+              exitCode: 0,
+              stdout: `direct:${command.prompt}\n`,
+              stderr: '',
+            }
+          },
+        },
+      })
+      expect(directMultiWordResult).toEqual({
+        exitCode: 0,
+        stdout: 'direct:Fix the flaky login test\n',
+        stderr: '',
+      })
+
+      const resumeFollowUpResult = await runCli(
+        ['resume', 'run-42', '--follow-up', 'dig deeper', '--headless'],
+        {
+          cwd: projectDir,
+          homeDir,
+          handlers: {
+            resume(command, config) {
+              return {
+                exitCode: 0,
+                stdout: `resume-followup:${command.runId}:${command.followUp ?? ''}:${String(config.headless)}\n`,
+                stderr: '',
+              }
+            },
+          },
+        },
+      )
+      expect(resumeFollowUpResult).toEqual({
+        exitCode: 0,
+        stdout: 'resume-followup:run-42:dig deeper:true\n',
         stderr: '',
       })
 
       for (const removedFlag of [
+        ['run', 'Improve speed', '--add-agents', '3'],
+        ['Improve speed', '--add-agents', '3'],
+        ['resume', 'run-42', '--follow-up', 'dig deeper', '--add-agents', '3'],
         ['run', 'Improve speed', '--verify', 'bun test'],
         ['run', 'Improve speed', '--verify-mode', 'numeric'],
         ['run', 'Improve speed', '--target-score', '98.5'],
@@ -413,9 +481,9 @@ describe('sprawl CLI', () => {
 
     stdout = ''
     stderr = ''
-    expect(await main(['bogus'], io)).toBe(1)
+    expect(await main(['--unknown'], io)).toBe(1)
     expect(stdout).toBe('')
-    expect(stderr).toContain('Unknown command or option: bogus')
+    expect(stderr).toContain('Unknown command or option: --unknown')
   })
 
   it('awaits autoUpdate before dispatch in main(), gates enabled cleanly, and aborts on CLI_OTA_BUSY', async () => {

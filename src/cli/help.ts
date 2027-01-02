@@ -25,31 +25,29 @@ export function formatCommandHelp(
   version: string,
   command?: CliCommandName,
 ): string {
-  const header = `${cliName} ${version} — token-insensitive CLI metaharness for recursive multi-agent swarms`
+  const header = `${cliName} ${version} — pit rival coding CLIs against hard problems in one terminal`
 
-  if (command === 'run' || command === 'resume' || command === 'follow-up') {
-    const usageLine =
+  if (command === 'run' || command === 'resume') {
+    const usageLines =
       command === 'run'
-        ? `  ${cliName} run "<problem prompt>" [options]`
-        : command === 'resume'
-          ? `  ${cliName} resume <run-id> [options]`
-          : `  ${cliName} follow-up <run-id> "<follow-up prompt>" [options]`
+        ? [
+            `  ${cliName} run "<problem prompt>" [options]`,
+            `  ${cliName} "<problem prompt>" [options]`,
+          ]
+        : [`  ${cliName} resume <run-id> [options]`]
 
     const extraLines =
       command === 'resume'
         ? [
             '  --follow-up <prompt>         Reopen a completed/cancelled/failed run with a follow-up to a0',
-            '  --add-agents <N>             Add N agents to max-agents cap for follow-up sprawl',
           ]
-        : command === 'follow-up'
-          ? ['  --add-agents <N>             Add N agents to max-agents cap for follow-up sprawl']
-          : []
+        : []
 
     return [
       header,
       '',
       'Usage:',
-      usageLine,
+      ...usageLines,
       '',
       'Options:',
       ...extraLines,
@@ -135,24 +133,17 @@ export function formatCommandHelp(
     header,
     '',
     'Usage:',
-    `  ${cliName} [--theme <auto|dark|light>]          Open interactive TUI Launcher (TTY)`,
-    `  ${cliName} run "<problem prompt>" [options]`,
-    `  ${cliName} resume <run-id> [--follow-up "<prompt>"] [options]`,
-    `  ${cliName} follow-up <run-id> "<follow-up prompt>" [--headless] [--add-agents <N>]`,
-    `  ${cliName} status [run-id] [--json]`,
-    `  ${cliName} inspect <run-id> [--agent <id>] [--channel <name>] [--json]`,
-    `  ${cliName} doctor [--json]`,
-    `  ${cliName} update [--check] [--json]`,
-    `  ${cliName} ctl <subcommand> [options]`,
+    `  ${cliName}                        Open the interactive TUI`,
+    `  ${cliName} "<prompt>"             Start a run directly in the TUI using saved defaults`,
+    `  ${cliName} doctor [--json]        Check harnesses, auth, workspace, and version health`,
+    `  ${cliName} update [--check]       Check for or install sprawl updates`,
     '',
-    'Run Options:',
-    ...RUN_OPTION_LINES,
-    '',
-    'Environment:',
-    '  SPRAWL_NO_AUTO_UPDATE=1      Disable automatic background update checks (also CLI_OTA_DISABLE=1)',
+    `Scripting & automation: ${cliName} run "<prompt>" --headless --output ./out  (see "${cliName} run --help" for all flags)`,
     '',
     'Global Options:',
-    '  -h, --help                   Show this help message',
-    '  -v, --version                Show version information',
+    '  -h, --help                    Show this help message',
+    '  -v, --version                 Show version information',
+    '',
+    'Environment: SPRAWL_NO_AUTO_UPDATE=1 (or CLI_OTA_DISABLE=1) disables automatic background update checks.',
   ].join('\n')
 }

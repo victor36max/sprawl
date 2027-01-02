@@ -14,7 +14,6 @@ export { formatCommandHelp } from './help'
 export const CLI_COMMANDS = [
   'run',
   'resume',
-  'follow-up',
   'status',
   'inspect',
   'doctor',
@@ -45,17 +44,6 @@ export interface ParsedResumeCommand {
   readonly kind: 'resume'
   readonly runId: string
   readonly followUp?: string
-  readonly addAgents?: number
-  readonly overrides: CliConfigOverrides
-  readonly json: boolean
-  readonly format?: HeadlessFormat
-}
-
-export interface ParsedFollowUpCommand {
-  readonly kind: 'follow-up'
-  readonly runId: string
-  readonly prompt: string
-  readonly addAgents?: number
   readonly overrides: CliConfigOverrides
   readonly json: boolean
   readonly format?: HeadlessFormat
@@ -96,7 +84,6 @@ export type ParsedCliCommand =
   | ParsedVersionCommand
   | ParsedRunCommand
   | ParsedResumeCommand
-  | ParsedFollowUpCommand
   | ParsedStatusCommand
   | ParsedInspectCommand
   | ParsedDoctorCommand
@@ -134,13 +121,12 @@ const RUN_NUMERIC_VALUE_FLAGS = new Set([
   '--branch-factor',
   '--max-depth',
   '--max-agents',
-  '--add-agents',
   '--max-concurrent',
   '--max-time',
   '--max-cost',
 ])
 
-const RUN_STRING_VALUE_FLAGS = new Set([
+const DIRECT_RUN_STRING_VALUE_FLAGS = new Set([
   '--workspace-mode',
   '--theme',
   '--model',
@@ -148,8 +134,18 @@ const RUN_STRING_VALUE_FLAGS = new Set([
   '--effort',
   '--output',
   '--format',
-  '--follow-up',
 ])
+
+const RUN_STRING_VALUE_FLAGS = new Set([...DIRECT_RUN_STRING_VALUE_FLAGS, '--follow-up'])
+
+function isDirectRunOptionFlag(flag: string): boolean {
+  return (
+    RUN_ZERO_ARG_FLAGS.has(flag) ||
+    RUN_NUMERIC_VALUE_FLAGS.has(flag) ||
+    DIRECT_RUN_STRING_VALUE_FLAGS.has(flag) ||
+    flag === '--pool'
+  )
+}
 
 function countPositionalsAfter(args: readonly string[], startIndex: number): number {
   let count = 0
@@ -372,16 +368,16 @@ function parseProfileKeyValue(
 }
 
 function parseRunOrResume(
-  command: 'run' | 'resume' | 'follow-up',
+  command: 'run' | 'resume',
   args: readonly string[],
-): ParsedHelpCommand | ParsedRunCommand | ParsedResumeCommand | ParsedFollowUpCommand {
+  options: { readonly joinPositionals?: boolean } = {},
+): ParsedHelpCommand | ParsedRunCommand | ParsedResumeCommand {
   const positionals: string[] = []
   let afterDoubleDash = false
 
   let branchFactor: number | undefined
   let maxDepth: number | undefined
   let maxAgents: number | undefined
-  let addAgents: number | undefined
   let maxConcurrent: number | undefined
   let maxTimeMs: number | undefined
   let maxCost: number | undefined
@@ -396,7 +392,7 @@ function parseRunOrResume(
   let followUp: string | undefined
   let json = false
   let format: HeadlessFormat | undefined
-  const requiredPositionalCount = command === 'follow-up' ? 2 : 1
+  const requiredPositionalCount = 1
 
   for (let i = 0; i < args.length; i += 1) {
     const token = args[i]
@@ -446,19 +442,6 @@ function parseRunOrResume(
       case '--max-agents': {
         const read = readRequiredValue(args, i, flag, inlineValue, command, true)
         maxAgents = parseStrictInteger(read.value, flag, 1, command)
-        i = read.nextIndex
-        break
-      }
-
-      case '--add-agents': {
-        if (command === 'run') {
-          throw new CliParseError(
-            `Unknown option "${flag}" for "sprawl ${command}". Run "sprawl ${command} --help" for usage.`,
-            command,
-          )
-        }
-        const read = readRequiredValue(args, i, flag, inlineValue, command, true)
-        addAgents = parseStrictInteger(read.value, flag, 1, command)
         i = read.nextIndex
         break
       }
@@ -626,71 +609,6 @@ function parseRunOrResume(
     }
   }
 
-  if (command === 'follow-up') {
-    const rawRunId = positionals[0]
-    if (rawRunId === undefined) {
-      throw new CliParseError(
-        'Missing required <run-id> argument for "sprawl follow-up".',
-        'follow-up',
-      )
-    }
-    const rawPrompt = positionals[1]
-    if (rawPrompt === undefined) {
-      throw new CliParseError(
-        'Missing required <prompt> argument for "sprawl follow-up".',
-        'follow-up',
-      )
-    }
-    if (positionals.length > 2) {
-      throw new CliParseError(
-        `Unexpected extra positional argument "${positionals[2] ?? ''}" for "sprawl follow-up".`,
-        'follow-up',
-      )
-    }
-    const trimmedRunId = rawRunId.trim()
-    if (trimmedRunId.length === 0) {
-      throw new CliParseError('Run ID for "sprawl follow-up" cannot be empty.', 'follow-up')
-    }
-    const trimmedPrompt = rawPrompt.trim()
-    if (trimmedPrompt.length === 0) {
-      throw new CliParseError('Prompt for "sprawl follow-up" cannot be empty.', 'follow-up')
-    }
-
-    const overrides: CliConfigOverrides = {
-      ...(branchFactor !== undefined ? { branchFactor } : {}),
-      ...(maxDepth !== undefined ? { maxDepth } : {}),
-      ...(maxAgents !== undefined ? { maxAgents } : {}),
-      ...(maxConcurrent !== undefined ? { maxConcurrent } : {}),
-      ...(maxTimeMs !== undefined ? { maxTimeMs } : {}),
-      ...(maxCost !== undefined ? { maxCost } : {}),
-      ...(workspaceMode !== undefined ? { workspaceMode } : {}),
-      ...(theme !== undefined ? { theme } : {}),
-      ...(pool !== undefined ? { pool } : {}),
-      ...(modelOverrides !== undefined ? { modelOverrides } : {}),
-      ...(thinkingOverrides !== undefined ? { thinkingOverrides } : {}),
-      ...(sandbox !== undefined ? { sandbox } : {}),
-      ...(headless !== undefined ? { headless } : {}),
-      ...(output !== undefined ? { output } : {}),
-    }
-
-    return {
-      kind: 'follow-up',
-      runId: trimmedRunId,
-      prompt: trimmedPrompt,
-      ...(addAgents !== undefined ? { addAgents } : {}),
-      overrides,
-      json,
-      ...(format !== undefined ? { format } : {}),
-    }
-  }
-
-  if (command === 'resume' && addAgents !== undefined && followUp === undefined) {
-    throw new CliParseError(
-      'Option "--add-agents" requires "--follow-up" on "sprawl resume".',
-      'resume',
-    )
-  }
-
   const requiredLabel = command === 'run' ? '<prompt>' : '<run-id>'
   const firstPositional = positionals[0]
   if (firstPositional === undefined) {
@@ -700,14 +618,15 @@ function parseRunOrResume(
     )
   }
 
-  if (positionals.length > 1) {
+  const joinPositionals = command === 'run' && options.joinPositionals === true
+  if (!joinPositionals && positionals.length > 1) {
     throw new CliParseError(
       `Unexpected extra positional argument "${positionals[1] ?? ''}" for "sprawl ${command}".`,
       command,
     )
   }
 
-  const trimmedPositional = firstPositional.trim()
+  const trimmedPositional = joinPositionals ? positionals.join(' ').trim() : firstPositional.trim()
   if (trimmedPositional.length === 0) {
     throw new CliParseError(
       `${command === 'run' ? 'Prompt' : 'Run ID'} for "sprawl ${command}" cannot be empty.`,
@@ -746,7 +665,6 @@ function parseRunOrResume(
     kind: 'resume',
     runId: trimmedPositional,
     ...(followUp !== undefined ? { followUp } : {}),
-    ...(addAgents !== undefined ? { addAgents } : {}),
     overrides,
     json,
     ...(format !== undefined ? { format } : {}),
@@ -1022,7 +940,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliCommand {
       return { kind: 'help', launcherTheme: matchedTheme }
     }
     const inner = parseCliArgs(rest)
-    if (inner.kind === 'run' || inner.kind === 'resume' || inner.kind === 'follow-up') {
+    if (inner.kind === 'run' || inner.kind === 'resume') {
       return {
         ...inner,
         overrides: {
@@ -1035,6 +953,9 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliCommand {
   }
 
   if (!isCliCommand(firstArg)) {
+    if (firstArg === '--' || !isOptionLike(firstArg) || isDirectRunOptionFlag(firstFlag)) {
+      return parseRunOrResume('run', argv, { joinPositionals: true })
+    }
     throw new CliParseError(
       `Unknown command or option: ${firstArg}\nRun "sprawl --help" for usage.`,
     )
@@ -1046,9 +967,6 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliCommand {
   }
   if (firstArg === 'resume') {
     return parseRunOrResume('resume', rest)
-  }
-  if (firstArg === 'follow-up') {
-    return parseRunOrResume('follow-up', rest)
   }
   if (firstArg === 'status') {
     return parseStatus(rest)
