@@ -1,5 +1,5 @@
-// bun tools/demo-run.ts [--scenario NAME] [--frame ID | --play] in a PTY (q exits).
-// All activity and token counts are illustrative. No orchestrator or CLI drivers run.
+// bun tools/demo-run.ts [--scenario NAME | --from-run TARGET] [--frame ID | --play] in a PTY (q exits).
+// All activity and token counts are illustrative in scripted mode. No orchestrator or CLI drivers run.
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -13,17 +13,37 @@ import {
   resolveRunDirectory,
   SprawlStore,
 } from '@/store'
-import { ExposureRecordTui, type ExposureState } from '@/tui'
+import { ExposureRecordTui, type ExposureState, type InspectorTab } from '@/tui'
 import { buildTreeRows, formatCompactTokenCount, formatCompactUsageTelemetry } from '@/tui/types'
 import { scenarios, type Scenario, type DemoEvent } from './demo/catalog'
+import {
+  DEFAULT_REPLAY_DURATION_SECONDS,
+  DEFAULT_REPLAY_MAX_FRAMES,
+  DEFAULT_REPLAY_THEME,
+  formatHistoricalTranscript,
+  isReplayTabOption,
+  isReplayThemeOption,
+  loadHistoricalRunReplay,
+  REPLAY_TAB_OPTIONS,
+  REPLAY_THEME_OPTIONS,
+  type ReplayTabOption,
+  type ReplayThemeOption,
+} from './demo/from-run'
 
 const runStart = Date.parse('2026-10-23T10:00:00.000Z')
 
-interface Snapshot {
+export interface Snapshot {
   readonly id: string
   readonly durationMs: number
   readonly now: number
   readonly state: ExposureState
+  readonly tab?: InspectorTab
+}
+
+export interface ShowDemoOptions {
+  readonly historical?: boolean
+  readonly theme?: ReplayThemeOption
+  readonly showFinished?: boolean
 }
 
 // Replay only up to the requested frame. Playback uses the same snapshots as capture.
@@ -204,24 +224,42 @@ export function checkFrame(app: ExposureRecordTui) {
   }
 }
 
+export function checkHistoricalFrame(app: ExposureRecordTui) {
+  const lines = app.tui.getScreenLines().map(stripTerminalSequences)
+  assert(
+    lines.some((line) => line.trim().length > 0),
+    'Empty rendered screen',
+  )
+  assert(
+    lines.some((line) => line.includes('SPRAWL')),
+    'Missing Sprawl masthead on rendered screen',
+  )
+  assert((lines.at(-1) ?? '').trim().length > 0, 'Missing bottom action rail on rendered screen')
+}
+
 export function show(
   frames: readonly Snapshot[],
   terminal: Terminal,
   play: boolean,
   ready?: string,
+  options?: ShowDemoOptions,
 ) {
   const first = play ? frames[0] : frames.at(-1)
   assert(first)
+  const historical = options?.historical === true
+  const forceShowFinished = historical ? options?.showFinished === true : true
+  const themeMode: ReplayThemeOption = options?.theme ?? DEFAULT_REPLAY_THEME
+  const initialTab: InspectorTab = first.tab ?? 'findings'
   let now = first.now
   let timer: NodeJS.Timeout | undefined
   const app = new ExposureRecordTui({
     state: first.state,
     terminal,
-    initialTab: 'findings',
-    initialNarrowPane: 'findings',
+    initialTab,
+    initialNarrowPane: initialTab,
     nowMs: () => now,
     reducedMotion: true,
-    themeOptions: { mode: 'dark' },
+    themeOptions: { mode: themeMode },
     deferShutdownSummary: true,
     actions: { onPauseOrQuit: () => clearTimeout(timer) },
   })
@@ -234,16 +272,35 @@ export function show(
     }
     now = frame.now
     app.updateState(frame.state)
-    if (!app.isShowingFinishedAgents()) app.toggleShowFinishedAgents()
+    if (frame.tab !== undefined) {
+      if (app.getActiveTab() !== frame.tab) {
+        app.selectPane(frame.tab)
+      }
+      if (frame.tab === 'result') {
+        app.scrollInspectorToStart()
+      }
+    }
+    if (forceShowFinished && !app.isShowingFinishedAgents()) {
+      app.toggleShowFinishedAgents()
+    }
     timer = setTimeout(advance, frame.durationMs, index + 1)
   }
 
-  app.toggleShowFinishedAgents()
+  if (forceShowFinished && !app.isShowingFinishedAgents()) {
+    app.toggleShowFinishedAgents()
+  }
+  if (initialTab === 'result') {
+    app.scrollInspectorToStart()
+  }
   app.focusNav()
   try {
     app.start()
     if (ready) {
-      checkFrame(app)
+      if (historical) {
+        checkHistoricalFrame(app)
+      } else {
+        checkFrame(app)
+      }
       writeFileSync(ready, '', { flag: 'wx' })
     }
     if (play) timer = setTimeout(advance, first.durationMs, 1)
@@ -258,21 +315,96 @@ export function parseDemoArgs(args: string[]) {
   const { values } = parseArgs({
     args,
     options: {
-      scenario: { type: 'string', default: 'checkout' },
+      scenario: { type: 'string' },
+      'from-run': { type: 'string' },
       frame: { type: 'string' },
       transcript: { type: 'boolean' },
       play: { type: 'boolean' },
+      duration: { type: 'string' },
+      'max-frames': { type: 'string' },
+      tab: { type: 'string' },
+      theme: { type: 'string' },
+      redact: { type: 'boolean' },
+      'show-finished': { type: 'boolean' },
     },
   })
-  const scenario = scenarios.find(({ id }) => id === values.scenario)
-  if (!scenario) throw new Error(`Unknown scenario ${values.scenario}`)
-  if (values.frame !== undefined && !scenario.frames.some(({ id }) => id === values.frame)) {
-    throw new Error(`Unknown frame ${values.frame} in ${scenario.id}`)
-  }
+
   if (values.play && (values.frame || values.transcript)) {
     throw new Error('--play cannot be combined with --frame or --transcript')
   }
-  return { ...values, scenario }
+
+  const themeRaw = values.theme ?? DEFAULT_REPLAY_THEME
+  if (!isReplayThemeOption(themeRaw)) {
+    throw new Error(`Expected --theme ${REPLAY_THEME_OPTIONS.join(' or ')}`)
+  }
+  const theme: ReplayThemeOption = themeRaw
+
+  if (values['from-run'] !== undefined) {
+    if (values.scenario !== undefined) {
+      throw new Error('--from-run cannot be combined with --scenario')
+    }
+    const fromRun = values['from-run'].trim()
+    if (!fromRun) {
+      throw new Error('Expected a run ID, directory, or state.db path for --from-run')
+    }
+    const durationSeconds =
+      values.duration !== undefined ? Number(values.duration) : DEFAULT_REPLAY_DURATION_SECONDS
+    if (!Number.isFinite(durationSeconds) || durationSeconds <= 0) {
+      throw new Error('Expected a positive number for --duration')
+    }
+    const maxFrames =
+      values['max-frames'] !== undefined ? Number(values['max-frames']) : DEFAULT_REPLAY_MAX_FRAMES
+    if (!Number.isInteger(maxFrames) || maxFrames < 1) {
+      throw new Error('Expected a positive integer for --max-frames')
+    }
+    let tab: ReplayTabOption | undefined
+    if (values.tab !== undefined) {
+      if (!isReplayTabOption(values.tab)) {
+        throw new Error(`Expected --tab ${REPLAY_TAB_OPTIONS.join(', ')}`)
+      }
+      tab = values.tab
+    }
+    return {
+      mode: 'from-run' as const,
+      fromRun,
+      durationSeconds,
+      maxFrames,
+      ...(tab !== undefined ? { tab } : {}),
+      theme,
+      redact: values.redact === true,
+      showFinished: values['show-finished'] === true,
+      frame: values.frame,
+      transcript: values.transcript,
+      play: values.play,
+    }
+  }
+
+  if (
+    values.duration !== undefined ||
+    values['max-frames'] !== undefined ||
+    values.tab !== undefined ||
+    values.redact === true ||
+    values['show-finished'] === true
+  ) {
+    throw new Error(
+      '--duration, --max-frames, --tab, --redact, and --show-finished require --from-run',
+    )
+  }
+
+  const scenarioName = values.scenario ?? 'checkout'
+  const scenario = scenarios.find(({ id }) => id === scenarioName)
+  if (!scenario) throw new Error(`Unknown scenario ${scenarioName}`)
+  if (values.frame !== undefined && !scenario.frames.some(({ id }) => id === values.frame)) {
+    throw new Error(`Unknown frame ${values.frame} in ${scenario.id}`)
+  }
+  return {
+    mode: 'scenario' as const,
+    scenario,
+    frame: values.frame,
+    transcript: values.transcript,
+    play: values.play,
+    theme,
+  }
 }
 
 if (import.meta.main) {
@@ -281,12 +413,44 @@ if (import.meta.main) {
     throw new Error('Use a terminal to view the dashboard or pass --transcript for plain text.')
   }
 
-  const frames = await loadDemo(options.scenario, options.frame)
-  if (options.transcript) {
-    const selected = frames.at(-1)
-    assert(selected)
-    process.stdout.write(transcript(options.scenario, selected.state))
+  if (options.mode === 'from-run') {
+    const originHome = process.env['SPRAWL_DEMO_ORIGIN_HOME']
+    const replayPlan = loadHistoricalRunReplay({
+      fromRun: options.fromRun,
+      durationSeconds: options.durationSeconds,
+      maxFrames: options.maxFrames,
+      ...(options.tab !== undefined ? { tab: options.tab } : {}),
+      redact: options.redact,
+      ...(options.frame !== undefined ? { frameId: options.frame } : {}),
+      ...(originHome !== undefined ? { homeDir: originHome } : {}),
+    })
+    if (options.transcript) {
+      const selected = replayPlan.frames.at(-1)
+      assert(selected)
+      process.stdout.write(formatHistoricalTranscript(replayPlan, selected.state))
+    } else {
+      show(
+        replayPlan.frames,
+        new ProcessTerminal(),
+        options.play === true,
+        process.env['SPRAWL_DEMO_READY'],
+        {
+          historical: true,
+          theme: options.theme,
+          showFinished: options.showFinished,
+        },
+      )
+    }
   } else {
-    show(frames, new ProcessTerminal(), options.play === true, process.env['SPRAWL_DEMO_READY'])
+    const frames = await loadDemo(options.scenario, options.frame)
+    if (options.transcript) {
+      const selected = frames.at(-1)
+      assert(selected)
+      process.stdout.write(transcript(options.scenario, selected.state))
+    } else {
+      show(frames, new ProcessTerminal(), options.play === true, process.env['SPRAWL_DEMO_READY'], {
+        theme: options.theme,
+      })
+    }
   }
 }

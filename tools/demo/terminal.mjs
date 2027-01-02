@@ -1,7 +1,8 @@
 import { existsSync, readFileSync, rmSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { stripTerminalSequences } from '@earendil-works/pi-tui'
-import { EXPOSURE_DARK_RAW_TOKENS as colors } from '../../src/tui/theme.ts'
+import { getExposureRawTokens } from '../../src/tui/theme.ts'
 import { runCommand } from './process.mjs'
 
 const root = join(import.meta.dirname, '../..')
@@ -9,21 +10,23 @@ export const review = join(root, 'node_modules/.sprawl-capture')
 const packages = join(review, 'node_modules')
 const grid = { cols: 128, rows: 42 }
 
-function environment(home) {
+function environment(home, theme = 'dark') {
   return {
     PATH: process.env.PATH,
     HOME: home,
+    SPRAWL_DEMO_ORIGIN_HOME: process.env.HOME ?? homedir(),
     SPRAWL_DEMO_TMPDIR: home,
     TERM: 'xterm-256color',
     COLORTERM: 'truecolor',
-    COLORFGBG: '15;0',
+    COLORFGBG: theme === 'light' ? '0;15' : '15;0',
   }
 }
 
-export async function transcript(args, home, signal) {
+export async function transcript(args, home, signal, options = {}) {
+  const theme = options.theme ?? 'dark'
   const text = await runCommand([process.execPath, 'tools/demo-run.ts', ...args, '--transcript'], {
     cwd: root,
-    env: environment(home),
+    env: environment(home, theme),
     signal,
     timeoutMs: 15_000,
   })
@@ -31,7 +34,11 @@ export async function transcript(args, home, signal) {
   return text
 }
 
-export async function capturePty(args, home, signal, launcher = false) {
+export async function capturePty(args, home, signal, launcherOrOptions = false) {
+  const { launcher = false, theme = 'dark' } =
+    typeof launcherOrOptions === 'boolean'
+      ? { launcher: launcherOrOptions, theme: 'dark' }
+      : launcherOrOptions
   const program = join(root, launcher ? 'src/cli.ts' : 'tools/demo-run.ts')
   const ready = join(home, 'ready')
   const chunks = []
@@ -39,7 +46,7 @@ export async function capturePty(args, home, signal, launcher = false) {
   try {
     await runCommand([process.execPath, program, ...args], {
       cwd: launcher ? review : root,
-      env: { ...environment(launcher ? review : home), SPRAWL_DEMO_READY: ready },
+      env: { ...environment(launcher ? review : home, theme), SPRAWL_DEMO_READY: ready },
       signal,
       timeoutMs: 15_000,
       terminal: {
@@ -126,13 +133,14 @@ export async function withRenderer(signal, work) {
   }
   try {
     signal.throwIfAborted()
-    return await work((bytes) => render(page, bytes))
+    return await work((bytes, theme = 'dark') => render(page, bytes, theme))
   } finally {
     await browser.close()
   }
 }
 
-async function render(page, bytes) {
+async function render(page, bytes, theme = 'dark') {
+  const colors = getExposureRawTokens(theme === 'light' ? 'light' : 'dark')
   const text = await page.evaluate(
     async (options) => {
       // Each beat starts with a fresh PTY, so discard the previous screen too.
