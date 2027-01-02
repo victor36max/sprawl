@@ -13,6 +13,13 @@ import { basename, dirname, join } from 'node:path'
 import { stripTerminalSequences } from '@earendil-works/pi-tui'
 import { afterEach, describe, expect, it } from 'vitest'
 import { z } from 'zod'
+import {
+  AsyncEventQueue,
+  type AgentSessionHandle,
+  type AgentTurnEvent,
+  type CliDriver,
+  type HarnessKind,
+} from '@/adapters/driver'
 import { runCli } from '@/cli'
 import { generateRunId, mergeResumedRunConfig } from '@/cli/runner'
 import type { TuiOrchestratorBridge } from '@/cli/tui-bridge'
@@ -20,6 +27,7 @@ import type { ResolvedRunConfig } from '@/config/index'
 import type { OrchestratorEvent, SwarmOrchestrator } from '@/orchestrator/index'
 import { resolveRunDirectory, SprawlStore, type RunRecord } from '@/store/index'
 import { VirtualTerminal } from '@/tui/index'
+import { hasLiveActiveRuns, writeUpdateState } from '@/updater/index'
 import { createFakeNodeCliSync } from '../../tools/test-fake-cli'
 
 const tempDirs: string[] = []
@@ -1598,4 +1606,400 @@ console.log(JSON.stringify({ type: 'text', text: 'Done.' }))
     // Config file on disk was never mutated by CLI overrides
     expect(readFileSync(configPath, 'utf8')).toBe(configBefore)
   }, 30_000)
+
+  it('registers active run PID during execution and gracefully pauses + relaunches sprawl resume <run-id> on U reload', async () => {
+    const root = makeTempDir('sprawl-runner-reload-')
+    const workDir = join(root, 'workspace')
+    const homeDir = join(root, 'home')
+    mkdirSync(workDir, { recursive: true })
+    mkdirSync(homeDir, { recursive: true })
+
+    writeUpdateState(
+      {
+        last_checked_at: new Date().toISOString(),
+        latest_version: '9.9.9',
+        staged_version: '9.9.9',
+        channel: 'standalone',
+        last_error: null,
+      },
+      homeDir,
+    )
+
+    const relaunchCalls: Array<readonly string[]> = []
+    let activeDuringRun = false
+    const term = new VirtualTerminal({ columns: 120, rows: 30 })
+
+    const liveDriver: CliDriver = {
+      kind: 'agy',
+      async checkAvailable() {
+        return { available: true, version: '1.0.0' }
+      },
+      async start(options) {
+        activeDuringRun = hasLiveActiveRuns({ homeDir })
+        const queue = new AsyncEventQueue<AgentTurnEvent>()
+        const sessionId = options.resumeSessionId ?? `sess-${options.agentId}`
+        const handle: AgentSessionHandle = {
+          pid: undefined,
+          get sessionId() {
+            return sessionId
+          },
+          events: () => queue,
+          sendTurn: async () => {},
+          stop: async () => {
+            queue.close()
+          },
+        }
+        return handle
+      },
+    }
+    const fakeDrivers = new Map<HarnessKind, CliDriver>([['agy', liveDriver]])
+
+    const runId = 'run-reload-live-1'
+    const res = await runCli(['run', 'Verify U reload during live run'], {
+      cwd: workDir,
+      homeDir,
+      terminal: term,
+      isInteractiveTty: true,
+      env: { SPRAWL_NO_AUTO_UPDATE: '1' },
+      updateChannelInfo: { channel: 'standalone', binaryPath: '/usr/local/bin/sprawl' },
+      detectAvailable: () => ['agy'],
+      drivers: fakeDrivers,
+      runIdFactory: () => runId,
+      watchdog: { intervalMs: 50 },
+      stopGraceMs: 100,
+      relaunchExecutable: async (args, opts) => {
+        expect(hasLiveActiveRuns({ homeDir })).toBe(false)
+        expect(opts?.channelInfo).toEqual({
+          channel: 'standalone',
+          binaryPath: '/usr/local/bin/sprawl',
+        })
+        relaunchCalls.push(args)
+        return 7
+      },
+      onOrchestratorCreated: (orchestrator) => {
+        orchestrator.onEvent((event) => {
+          if (event.type === 'agent_spawned' && event.agent.id === 'a0') {
+            setTimeout(() => {
+              term.sendInput('\t') // composer -> nav
+              term.sendInput('U') // trigger reload
+            }, 30)
+          }
+        })
+      },
+    })
+
+    expect(activeDuringRun).toBe(true)
+    expect(hasLiveActiveRuns({ homeDir })).toBe(false)
+    expect(relaunchCalls).toEqual([['resume', runId]])
+    expect(res.exitCode).toBe(7)
+
+    // Verify SQLite WAL was flushed cleanly and run remains resumable by `sprawl resume <run-id>`
+    const runDir = resolveRunDirectory(runId, { cwd: workDir, homeDir })
+    const store = SprawlStore.openForRunDir(runDir, { readOnly: true })
+    try {
+      const persisted = store.getRun(runId)
+      expect(persisted?.status).toBe('running')
+    } finally {
+      store.close()
+    }
+  }, 15_000)
+
+  it('relaunches sprawl resume <run-id> cleanly on U reload from a completed run in post-completion TUI', async () => {
+    const root = makeTempDir('sprawl-runner-post-reload-')
+    const workDir = join(root, 'workspace')
+    const homeDir = join(root, 'home')
+    mkdirSync(workDir, { recursive: true })
+    mkdirSync(homeDir, { recursive: true })
+
+    writeUpdateState(
+      {
+        last_checked_at: new Date().toISOString(),
+        latest_version: '9.9.9',
+        staged_version: '9.9.9',
+        channel: 'npm',
+        last_error: null,
+      },
+      homeDir,
+    )
+
+    const relaunchCalls: Array<readonly string[]> = []
+    const term = new VirtualTerminal({ columns: 120, rows: 30 })
+
+    const completingDriver: CliDriver = {
+      kind: 'agy',
+      async checkAvailable() {
+        return { available: true, version: '1.0.0' }
+      },
+      async start(options) {
+        const queue = new AsyncEventQueue<AgentTurnEvent>()
+        const sessionId = options.resumeSessionId ?? `sess-${options.agentId}`
+        const handle: AgentSessionHandle = {
+          pid: undefined,
+          get sessionId() {
+            return sessionId
+          },
+          events: () => queue,
+          sendTurn: async () => {},
+          stop: async () => {
+            queue.close()
+          },
+        }
+        queueMicrotask(() => {
+          queue.push({ type: 'text', text: 'Completed post-reload test' })
+          queue.push({ type: 'turn_complete', sessionId })
+        })
+        return handle
+      },
+    }
+    const fakeDrivers = new Map<HarnessKind, CliDriver>([['agy', completingDriver]])
+    const runId = 'run-reload-post-1'
+
+    const res = await runCli(['run', 'Verify post-completion U reload'], {
+      cwd: workDir,
+      homeDir,
+      terminal: term,
+      isInteractiveTty: true,
+      env: { SPRAWL_NO_AUTO_UPDATE: '1' },
+      updateChannelInfo: { channel: 'npm' },
+      detectAvailable: () => ['agy'],
+      drivers: fakeDrivers,
+      runIdFactory: () => runId,
+      watchdog: { intervalMs: 50 },
+      stopGraceMs: 100,
+      relaunchExecutable: async (args) => {
+        expect(hasLiveActiveRuns({ homeDir })).toBe(false)
+        relaunchCalls.push(args)
+        return 0
+      },
+      onOrchestratorCreated: (orchestrator) => {
+        orchestrator.onEvent((event) => {
+          if (event.type === 'lead_waiting_human') {
+            setTimeout(() => {
+              term.sendInput('\t') // composer -> nav
+              term.sendInput('U') // trigger reload
+            }, 30)
+          }
+        })
+      },
+    })
+
+    expect(relaunchCalls).toEqual([['resume', runId]])
+    expect(res.exitCode).toBe(0)
+    expect(hasLiveActiveRuns({ homeDir })).toBe(false)
+
+    // Verify enterPostCompletion releases active-runs while idle and supports U reload
+    const postTerm = new VirtualTerminal({ columns: 120, rows: 30 })
+    const postRelaunchCalls: Array<readonly string[]> = []
+    let activeWhileIdleInPostCompletion = true
+    const failingDriver: CliDriver = {
+      kind: 'agy',
+      async checkAvailable() {
+        return { available: true, version: '1.0.0' }
+      },
+      async start(options) {
+        const queue = new AsyncEventQueue<AgentTurnEvent>()
+        const sessionId = options.resumeSessionId ?? `sess-${options.agentId}`
+        const handle: AgentSessionHandle = {
+          pid: undefined,
+          get sessionId() {
+            return sessionId
+          },
+          events: () => queue,
+          sendTurn: async () => {},
+          stop: async () => {
+            queue.close()
+          },
+        }
+        queueMicrotask(() => {
+          queue.push({ type: 'error', text: 'simulated failure', isError: true })
+          queue.push({ type: 'exit', exitCode: 1 })
+          queue.close()
+        })
+        return handle
+      },
+    }
+    const postRunId = 'run-reload-post-idle-2'
+    const postRes = await runCli(['run', 'Verify idle post-completion active-runs release'], {
+      cwd: workDir,
+      homeDir,
+      terminal: postTerm,
+      isInteractiveTty: true,
+      env: { SPRAWL_NO_AUTO_UPDATE: '1' },
+      updateChannelInfo: { channel: 'npm' },
+      detectAvailable: () => ['agy'],
+      drivers: new Map<HarnessKind, CliDriver>([['agy', failingDriver]]),
+      runIdFactory: () => postRunId,
+      watchdog: { intervalMs: 50 },
+      stopGraceMs: 100,
+      relaunchExecutable: async (args) => {
+        postRelaunchCalls.push(args)
+        return 0
+      },
+      onOrchestratorCreated: (orchestrator) => {
+        orchestrator.onEvent((event) => {
+          if (event.type === 'run_finished') {
+            setTimeout(() => {
+              activeWhileIdleInPostCompletion = hasLiveActiveRuns({ homeDir })
+              postTerm.sendInput('\t')
+              postTerm.sendInput('U')
+            }, 40)
+          }
+        })
+      },
+    })
+
+    expect(activeWhileIdleInPostCompletion).toBe(false)
+    expect(postRelaunchCalls).toEqual([['resume', postRunId]])
+    expect(postRes.exitCode).toBe(0)
+    expect(hasLiveActiveRuns({ homeDir })).toBe(false)
+
+    // End-to-end U reload on a completed run: relaunchExecutable invokes real runCli(['resume', id])
+    // and hydrates post-completion cleanly without INVALID_STATE (exit 0 on quit).
+    const completedRunId = 'run-reload-completed-e2e'
+    const completedDir = resolveRunDirectory(completedRunId, { cwd: workDir, homeDir })
+    const completedStore = SprawlStore.openForRunDir(completedDir)
+    const createdCompleted = completedStore.createRun({
+      id: completedRunId,
+      prompt: 'Completed run for U reload E2E',
+      mode: 'non-repo',
+      workspaceMode: 'sandbox',
+      rootPath: workDir,
+      baseCommit: null,
+      status: 'running',
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 6,
+      maxConcurrent: 2,
+      verifyCmd: null,
+      verifyMode: null,
+      verifyDirection: null,
+      targetScore: null,
+      config: { workspaceMode: 'sandbox' },
+    })
+    const completedLead = completedStore.createAgent({
+      id: 'a0',
+      runId: createdCompleted.run.id,
+      parentId: null,
+      depth: 0,
+      role: 'worker',
+      hypothesis: 'Root lead',
+      angle: 'Coordinate',
+      profileName: 'agy-default',
+      harness: 'agy',
+      model: null,
+      status: 'completed',
+      workspacePath: completedDir.runDir,
+      scopedChannelId: createdCompleted.channels.rootScoped.id,
+    })
+    const completedProposal = completedStore.createProposal({
+      id: 'prop-completed-e2e',
+      runId: createdCompleted.run.id,
+      agentId: completedLead.id,
+      summary: 'Implemented fix cleanly',
+      artifacts: [],
+    })
+    completedStore.setRunWinnerProposal(createdCompleted.run.id, completedProposal.id)
+    completedStore.updateRunStatus(createdCompleted.run.id, 'completed')
+    completedStore.appendEvent({
+      runId: createdCompleted.run.id,
+      agentId: completedLead.id,
+      kind: 'run_finished',
+      payload: {
+        outcome: 'solved',
+        stopReason: 'Solution accepted',
+        winnerProposalId: completedProposal.id,
+        reportPath: completedDir.resultFilePath('SPRAWL_REPORT.md'),
+        durationMs: 12_345,
+        promotionTarget: 'exported /tmp/out',
+      },
+    })
+    completedStore.close()
+
+    const reloadTerm1 = new VirtualTerminal({ columns: 120, rows: 30 })
+    const reloadTerm2 = new VirtualTerminal({ columns: 120, rows: 30 })
+    let reloadedPostCompletionActive = false
+    let reloadedStderr = ''
+    const completedReloadRes = await runCli(['resume', completedRunId], {
+      cwd: workDir,
+      homeDir,
+      terminal: reloadTerm1,
+      isInteractiveTty: true,
+      env: { SPRAWL_NO_AUTO_UPDATE: '1' },
+      updateChannelInfo: { channel: 'npm' },
+      detectAvailable: () => ['agy'],
+      drivers: fakeDrivers,
+      relaunchExecutable: async (args) => {
+        expect(args).toEqual(['resume', completedRunId])
+        expect(hasLiveActiveRuns({ homeDir })).toBe(false)
+        const childRes = await runCli(args, {
+          cwd: workDir,
+          homeDir,
+          terminal: reloadTerm2,
+          isInteractiveTty: true,
+          env: { SPRAWL_NO_AUTO_UPDATE: '1' },
+          updateChannelInfo: { channel: 'npm' },
+          detectAvailable: () => ['agy'],
+          drivers: fakeDrivers,
+          onTuiCreated: (bridge) => {
+            setTimeout(() => {
+              reloadedPostCompletionActive = bridge.isPostCompletionActive()
+              reloadTerm2.sendInput('\t')
+              reloadTerm2.sendInput('q')
+            }, 40)
+          },
+        })
+        reloadedStderr = childRes.stderr
+        return childRes.exitCode
+      },
+      onTuiCreated: (bridge) => {
+        setTimeout(() => {
+          expect(bridge.isPostCompletionActive()).toBe(true)
+          expect(hasLiveActiveRuns({ homeDir })).toBe(false)
+          reloadTerm1.sendInput('\t')
+          reloadTerm1.sendInput('U')
+        }, 40)
+      },
+    })
+
+    expect(completedReloadRes.exitCode).toBe(0)
+    expect(completedReloadRes.stderr).toBe('')
+    expect(reloadedPostCompletionActive).toBe(true)
+    expect(reloadedStderr).toBe('')
+    expect(hasLiveActiveRuns({ homeDir })).toBe(false)
+
+    // Failed terminal run also reopens cleanly in interactive post-completion without INVALID_STATE
+    const failedReloadTerm = new VirtualTerminal({ columns: 120, rows: 30 })
+    let failedPostCompletionActive = false
+    const failedReloadRes = await runCli(['resume', postRunId], {
+      cwd: workDir,
+      homeDir,
+      terminal: failedReloadTerm,
+      isInteractiveTty: true,
+      env: { SPRAWL_NO_AUTO_UPDATE: '1' },
+      updateChannelInfo: { channel: 'npm' },
+      detectAvailable: () => ['agy'],
+      drivers: new Map<HarnessKind, CliDriver>([['agy', failingDriver]]),
+      onTuiCreated: (bridge) => {
+        setTimeout(() => {
+          failedPostCompletionActive = bridge.isPostCompletionActive()
+          failedReloadTerm.sendInput('\t')
+          failedReloadTerm.sendInput('q')
+        }, 40)
+      },
+    })
+    expect(failedPostCompletionActive).toBe(true)
+    expect(failedReloadRes.stderr).not.toContain('INVALID_STATE')
+    expect(failedReloadRes.stderr).toBe('')
+
+    // Headless `sprawl resume <terminal-run-id>` still rejects with INVALID_STATE
+    const headlessTerminalRes = await runCli(['resume', completedRunId, '--headless'], {
+      cwd: workDir,
+      homeDir,
+      env: { SPRAWL_NO_AUTO_UPDATE: '1' },
+      detectAvailable: () => ['agy'],
+      drivers: fakeDrivers,
+    })
+    expect(headlessTerminalRes.exitCode).not.toBe(0)
+    expect(headlessTerminalRes.stderr).toContain('already in terminal status')
+  }, 15_000)
 })

@@ -1418,6 +1418,124 @@ describe('ExposureLauncherTui', () => {
       }
     }
   })
+
+  it('renders top-bar update badge across 3-row and 1-row mastheads and triggers one-key U reload only when staged and outside text inputs/submenus', () => {
+    for (const color of ['truecolor', 'none'] as const) {
+      for (const height of [30, 23]) {
+        for (const width of [60, 90, 140]) {
+          const term = new VirtualTerminal({ columns: width, rows: height })
+          const app = new ExposureLauncherTui({
+            draft: makeDraft(),
+            recentRuns: [],
+            workspaceLabel: 'sprawl',
+            workspaceMode: 'repo',
+            terminal: term,
+            themeOptions: { color },
+            updateNotice: { kind: 'staged', version: '0.34.0' },
+            onSaveDefaults: () => {},
+          })
+          // Initial focus is prompt text input -> U reload disabled (no FILTRATION accent, (U) in NO_COLOR)
+          const topLineInPrompt = app.renderFrame(width, height)[0] ?? ''
+          expect(visibleWidth(topLineInPrompt)).toBeLessThanOrEqual(width)
+          const plainInPrompt = stripTerminalSequences(topLineInPrompt)
+          expect(plainInPrompt).toContain('0.34.0')
+          expect(plainInPrompt).toContain(color === 'none' ? '(U)' : 'U')
+          if (color === 'truecolor') {
+            const { r, g, b } = colorToRgb(app.theme.colors.FILTRATION)
+            expect(topLineInPrompt).not.toContain(`${String(r)};${String(g)};${String(b)}`)
+          }
+          if (width === 140 || (width === 90 && height >= 24)) {
+            expect(plainInPrompt).toContain('↑ v0.34.0 ready')
+            expect(plainInPrompt).toContain('reload')
+          }
+
+          // Switching to recent-runs (outside text entry) enables U reload -> FILTRATION accent / [U]
+          app.selectTab('recent-runs')
+          const topLineNav = app.renderFrame(width, height)[0] ?? ''
+          expect(visibleWidth(topLineNav)).toBeLessThanOrEqual(width)
+          const plainNav = stripTerminalSequences(topLineNav)
+          expect(plainNav).toContain(color === 'none' ? '[U]' : 'U')
+          if (color === 'truecolor') {
+            const { r, g, b } = colorToRgb(app.theme.colors.FILTRATION)
+            expect(topLineNav).toContain(`${String(r)};${String(g)};${String(b)}`)
+          }
+          app.stop()
+        }
+      }
+    }
+
+    // 1. Inside prompt text input: typing 'U' inserts text rather than reloading
+    const actions: LauncherAction[] = []
+    const term1 = new VirtualTerminal({ columns: 120, rows: 30 })
+    const app1 = new ExposureLauncherTui({
+      draft: makeDraft(),
+      recentRuns: [],
+      workspaceLabel: 'sprawl',
+      workspaceMode: 'repo',
+      terminal: term1,
+      themeOptions: { color: 'truecolor' },
+      updateNotice: { kind: 'staged', version: '0.34.0' },
+      onSaveDefaults: () => {},
+      onAction: (action) => actions.push(action),
+    })
+    const { r, g, b } = colorToRgb(app1.theme.colors.FILTRATION)
+    const filtrationRgb = `${String(r)};${String(g)};${String(b)}`
+    app1.start()
+    expect(app1.renderFrame(120, 30)[0] ?? '').not.toContain(filtrationRgb)
+    term1.sendInput('U')
+    expect(actions).toEqual([])
+    expect(app1.configurator.getDraft().prompt).toContain('U')
+
+    // 2. Tab to settings (not in text input) -> FILTRATION lights up and pressing 'U' reloads!
+    term1.sendInput('\t')
+    expect(app1.renderFrame(120, 30)[0] ?? '').toContain(filtrationRgb)
+    term1.sendInput('U')
+    expect(actions).toEqual([{ kind: 'reload' }])
+    app1.stop()
+
+    // 3. When updateNotice is 'available' (not staged) or null -> 'U' does nothing
+    const actions2: LauncherAction[] = []
+    const term2 = new VirtualTerminal({ columns: 120, rows: 30 })
+    const app2 = new ExposureLauncherTui({
+      draft: makeDraft(),
+      recentRuns: [],
+      workspaceLabel: 'sprawl',
+      workspaceMode: 'repo',
+      terminal: term2,
+      updateNotice: { kind: 'available', version: '0.35.0' },
+      onSaveDefaults: () => {},
+      onAction: (action) => actions2.push(action),
+    })
+    app2.start()
+    term2.sendInput('\t')
+    term2.sendInput('U')
+    expect(actions2).toEqual([])
+    app2.stop()
+
+    // 4. Inside a configurator submenu -> FILTRATION is stripped and 'U' is ignored
+    const actions3: LauncherAction[] = []
+    const term3 = new VirtualTerminal({ columns: 120, rows: 30 })
+    const app3 = new ExposureLauncherTui({
+      draft: makeDraft(),
+      recentRuns: [],
+      workspaceLabel: 'sprawl',
+      workspaceMode: 'repo',
+      terminal: term3,
+      themeOptions: { color: 'truecolor' },
+      updateNotice: { kind: 'staged', version: '0.34.0' },
+      onSaveDefaults: () => {},
+      onAction: (action) => actions3.push(action),
+    })
+    app3.start()
+    term3.sendInput('\t')
+    expect(app3.renderFrame(120, 30)[0] ?? '').toContain(filtrationRgb)
+    term3.sendInput('\r') // open submenu
+    expect(app3.configurator.hasActiveSubmenu()).toBe(true)
+    expect(app3.renderFrame(120, 30)[0] ?? '').not.toContain(filtrationRgb)
+    term3.sendInput('U')
+    expect(actions3).toEqual([])
+    app3.stop()
+  })
 })
 
 function extractOsc52Clipboard(raw: string): string | undefined {

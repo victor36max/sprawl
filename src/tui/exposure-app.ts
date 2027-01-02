@@ -14,17 +14,13 @@ import {
   LEAD_AGENT_ID,
   listActiveChildAgents,
 } from './composer-dock'
-import {
-  EXPOSURE_CADENCE_INTERVAL_MS,
-  ExposureCadenceScheduler,
-  hasRunningWorkers,
-  isReducedMotionRequested,
-} from './exposure-cadence'
+import type { ExposureCadenceScheduler } from './exposure-cadence'
 import type { DiffPeekOverlayComponent } from './diff-overlay'
 import {
   buildExposureLayoutRoot,
   computeInitialExposureNavigation,
   createExposureAltScreen,
+  createExposureCadenceScheduler,
   createExposureViewportCalculators,
   dispatchComposerSubmission,
   invokeAsyncAction as invokeCallback,
@@ -203,7 +199,8 @@ export class ExposureRecordTui {
     const unread = this.getUnreadCounts()
 
     const getTotalRows = (): number => this.overrideViewportHeight ?? this.terminal.rows
-    this.topStrip = new TopZoneStripComponent(this.state, this.theme, getTotalRows)
+    const reloadEnabled = this.focusMode === 'nav' && this.state.readOnly !== true
+    this.topStrip = new TopZoneStripComponent(this.state, this.theme, getTotalRows, reloadEnabled)
     this.urgencyBand = new UrgencyBandComponent(this.state, this.theme, (action, agentId) =>
       this.handleUrgencyAction(action, agentId),
     )
@@ -404,31 +401,21 @@ export class ExposureRecordTui {
           this.syncBottomRail()
         }
       },
+      onOverlayVisibilityChange: () => this.syncTopStrip(),
     })
 
-    const reducedMotion =
-      options.reducedMotion ?? isReducedMotionRequested(options.themeOptions?.env)
-    this.cadenceScheduler = new ExposureCadenceScheduler({
-      intervalMs: options.cadenceIntervalMs ?? EXPOSURE_CADENCE_INTERVAL_MS,
-      reducedMotion,
-      shouldRun: () => this.started && !this.stopped && hasRunningWorkers(this.state),
-      onTick: (frame) => {
-        const treeChanged = this.treePane.setCadenceFrame(frame)
-        const composerChanged =
-          this.composerDock.setCadenceFrame(frame) || this.composerDock.refreshLiveClock()
-        const splitChanged = this.splitInspector.refreshLiveActivity()
-        const narrowChanged = this.narrowInspector.refreshLiveActivity()
-        if (this.started && (treeChanged || composerChanged || splitChanged || narrowChanged)) {
-          this.tui.requestRender()
-        }
-      },
-      onStop: () => {
-        const treeChanged = this.treePane.setCadenceFrame(undefined)
-        const composerChanged = this.composerDock.setCadenceFrame(undefined)
-        if (this.started && (treeChanged || composerChanged)) {
-          this.tui.requestRender()
-        }
-      },
+    this.cadenceScheduler = createExposureCadenceScheduler({
+      getState: () => this.state,
+      isActiveRun: () => this.started && !this.stopped,
+      isStarted: () => this.started,
+      treePane: this.treePane,
+      composerDock: this.composerDock,
+      splitInspector: this.splitInspector,
+      narrowInspector: this.narrowInspector,
+      requestRender: () => this.tui.requestRender(),
+      ...(options.cadenceIntervalMs !== undefined ? { intervalMs: options.cadenceIntervalMs } : {}),
+      ...(options.reducedMotion !== undefined ? { reducedMotion: options.reducedMotion } : {}),
+      ...(options.themeOptions?.env !== undefined ? { env: options.themeOptions.env } : {}),
     })
   }
 
@@ -639,11 +626,7 @@ export class ExposureRecordTui {
     this.removeInputListener = this.tui.addInputListener((data) =>
       routeExposureGlobalKey(data, {
         state: this.state,
-        isModalBlocking:
-          this.isSettingsOverlayOpen() ||
-          this.isDiffOverlayOpen() ||
-          this.pruneConfirmBar.isOpen() ||
-          this.returnConfirmBar.isOpen(),
+        isModalBlocking: this.hasBlockingModal(),
         onSigint: () => this.shutdown('sigint'),
         onSelectPane: (pane) => this.selectPane(pane),
       }),
@@ -689,6 +672,14 @@ export class ExposureRecordTui {
   private requestReturnToLauncher(): void {
     this.stop(false)
     invokeCallback(this.actions.onReturnToLauncher?.())
+  }
+
+  private requestReloadUpdate(): void {
+    if (!this.isReloadHotkeyEnabled() || this.state.updateNotice?.kind !== 'staged') {
+      return
+    }
+    this.stop(false)
+    invokeCallback(this.actions.onReloadUpdate?.())
   }
 
   private maybeRingPendingQuestionBell(state: ExposureState): void {
@@ -834,6 +825,7 @@ export class ExposureRecordTui {
     this.closeTransientPrompts('prune')
     this.pruneConfirmBar.openFor(selected.id, descendants)
     this.tui.setFocus(this.pruneConfirmBar)
+    this.syncTopStrip()
     this.requestRenderIfStarted()
   }
 
@@ -844,6 +836,7 @@ export class ExposureRecordTui {
     this.closeTransientPrompts('return')
     this.returnConfirmBar.openConfirm()
     this.tui.setFocus(this.returnConfirmBar)
+    this.syncTopStrip()
     this.requestRenderIfStarted()
   }
 
@@ -1018,6 +1011,7 @@ export class ExposureRecordTui {
       this.focusMode = 'nav'
       this.tui.setFocus(this.navTarget)
     }
+    this.syncTopStrip()
   }
 
   private handleStoryBeatClick(target: StoryBeatTarget): void {
@@ -1093,7 +1087,25 @@ export class ExposureRecordTui {
     return cols < MEDIUM_BREAKPOINT ? this.narrowPane === 'stream' : this.activeTab === 'stream'
   }
 
+  private hasBlockingModal(): boolean {
+    return (
+      this.isSettingsOverlayOpen() ||
+      this.isDiffOverlayOpen() ||
+      this.pruneConfirmBar.isOpen() ||
+      this.returnConfirmBar.isOpen()
+    )
+  }
+
+  private isReloadHotkeyEnabled(): boolean {
+    return this.focusMode === 'nav' && this.state.readOnly !== true && !this.hasBlockingModal()
+  }
+
+  private syncTopStrip(): void {
+    this.topStrip.setState(this.state, this.isReloadHotkeyEnabled())
+  }
+
   private syncBottomRail(): void {
+    this.syncTopStrip()
     this.bottomRail.setState(
       this.state,
       this.getSelectedAgent(),
@@ -1112,6 +1124,7 @@ export class ExposureRecordTui {
       activeTab: this.activeTab,
       narrowPane: this.narrowPane,
       focusMode: this.focusMode,
+      reloadEnabled: this.isReloadHotkeyEnabled(),
       railStatusNotice: this.railStatusNotice,
       isStreamVisible: this.isStreamPaneVisible(),
       showFinished: this.isShowingFinishedAgents(),
@@ -1175,6 +1188,7 @@ export class ExposureRecordTui {
       onToggleFinished: () => this.toggleShowFinishedAgents(),
       onToggleStreamVerbose: () => this.toggleStreamVerbose(),
       onReturnToLauncher: () => this.triggerReturnOrConfirm(),
+      onReloadUpdate: () => this.requestReloadUpdate(),
       onQuit: () => this.shutdown('user_quit'),
     })
   }

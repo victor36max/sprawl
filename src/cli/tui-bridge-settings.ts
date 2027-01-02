@@ -1,4 +1,8 @@
 import {
+  buildLiveCompletionSummary,
+  hydratePersistedDeliverableSummary,
+} from '@/cli/tui-projection'
+import {
   formatDurationMs,
   saveGlobalTheme,
   saveScopedRunConfig,
@@ -6,15 +10,129 @@ import {
   type ConfigScope,
   type ResolvedRunConfig,
 } from '@/config/index'
-import type { RunRecord } from '@/store/index'
-import type {
-  CompletionSummaryView,
-  ExposureState,
-  ExposureThemeMode,
-  LiveSettingsState,
-  StreamEntryView,
-  UrgencyBannerView,
+import type { OrchestratorRunResult } from '@/orchestrator/index'
+import {
+  collectComposedSourceBranches,
+  resolveProposalPromotionAgentId,
+  type RunDirectory,
+  type RunRecord,
+  type SprawlStore,
+} from '@/store/index'
+import {
+  areUpdateNoticesEqual,
+  type ChannelMessageView,
+  type CompletionSummaryView,
+  type ExposureState,
+  type ExposureThemeMode,
+  type LiveSettingsState,
+  type StreamEntryView,
+  type UpdateNoticeView,
+  type UrgencyBannerView,
 } from '@/tui/index'
+import type { PassiveUpdateNotice } from '@/updater/index'
+
+export { areUpdateNoticesEqual }
+
+export function toUpdateNoticeView(notice: PassiveUpdateNotice | null): UpdateNoticeView | null {
+  if (notice === null) {
+    return null
+  }
+  return {
+    kind: notice.kind,
+    version: notice.version,
+  }
+}
+
+export function pushBoundedLocalNotice(
+  notices: ChannelMessageView[],
+  message: ChannelMessageView,
+  maxNotices = 20,
+): void {
+  notices.push(message)
+  if (notices.length > maxNotices) {
+    notices.splice(0, notices.length - maxNotices)
+  }
+}
+
+export function removeEchoById(echoes: ChannelMessageView[], echoId: number): void {
+  const idx = echoes.findIndex((entry) => entry.id === echoId)
+  if (idx !== -1) {
+    echoes.splice(idx, 1)
+  }
+}
+
+export function reconcileEchoByBody(echoes: ChannelMessageView[], body: string): void {
+  const trimmed = body.trim()
+  const idx = echoes.findIndex((entry) => entry.body.trim() === trimmed)
+  if (idx !== -1) {
+    echoes.splice(idx, 1)
+  }
+}
+
+export function buildBridgeCompletionSummary(
+  store: SprawlStore,
+  result: OrchestratorRunResult,
+  runDir?: RunDirectory,
+): CompletionSummaryView {
+  const outcome: CompletionSummaryView['outcome'] =
+    result.outcome === 'solved' || result.outcome === 'accepted'
+      ? 'completed'
+      : result.outcome === 'paused'
+        ? 'paused'
+        : result.outcome === 'cancelled'
+          ? 'cancelled'
+          : 'failed'
+  const promotionSourceId =
+    result.winnerProposal !== null
+      ? resolveProposalPromotionAgentId(result.winnerProposal)
+      : (result.winnerAgent?.id ?? null)
+  const composedFrom =
+    store.isOpen && promotionSourceId !== null
+      ? collectComposedSourceBranches(store, result.run.id, promotionSourceId)
+      : []
+  const liveSummary = buildLiveCompletionSummary({
+    runId: result.run.id,
+    outcome,
+    winnerAgent: result.winnerAgent,
+    winnerProposal: result.winnerProposal,
+    promotion: result.promotion,
+    reportPath: result.reportPath,
+    ...(composedFrom.length > 0 ? { composedFrom } : {}),
+    message: result.stopReason,
+  })
+  if (result.promotion !== null || !store.isOpen) {
+    return liveSummary
+  }
+  const hydrated = hydratePersistedDeliverableSummary({
+    store,
+    run: result.run,
+    winnerProposal: result.winnerProposal,
+    ...(runDir !== undefined ? { runDir } : {}),
+    includeTerminalWithoutDeliverable: true,
+  })
+  if (hydrated === null) {
+    return liveSummary
+  }
+  return {
+    ...hydrated,
+    ...liveSummary,
+    ...(liveSummary.promotionTarget === undefined && hydrated.promotionTarget !== undefined
+      ? { promotionTarget: hydrated.promotionTarget }
+      : {}),
+    ...(liveSummary.diffStats === undefined && hydrated.diffStats !== undefined
+      ? { diffStats: hydrated.diffStats }
+      : {}),
+    ...(liveSummary.reportPath === undefined && hydrated.reportPath !== undefined
+      ? { reportPath: hydrated.reportPath }
+      : {}),
+    ...(liveSummary.composedFrom === undefined && hydrated.composedFrom !== undefined
+      ? { composedFrom: hydrated.composedFrom }
+      : {}),
+    ...(liveSummary.promotedFrom === undefined && hydrated.promotedFrom !== undefined
+      ? { promotedFrom: hydrated.promotedFrom }
+      : {}),
+  }
+}
 
 export function buildBootingExposureState(params: {
   readonly runId: string
@@ -22,6 +140,7 @@ export function buildBootingExposureState(params: {
   readonly streamEntries: readonly StreamEntryView[]
   readonly completion: CompletionSummaryView | null
   readonly canReturnToLauncher: boolean
+  readonly updateNotice?: UpdateNoticeView | null
 }): ExposureState {
   return {
     runId: params.runId,
@@ -43,6 +162,9 @@ export function buildBootingExposureState(params: {
     streamEntries: [...params.streamEntries],
     completion: params.completion,
     ...(params.canReturnToLauncher ? { canReturnToLauncher: true } : {}),
+    ...(params.updateNotice !== undefined && params.updateNotice !== null
+      ? { updateNotice: params.updateNotice }
+      : {}),
   }
 }
 

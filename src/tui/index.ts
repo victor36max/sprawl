@@ -201,12 +201,18 @@ export {
   type TerminalThemeControllerOptions,
 } from './theme-detect'
 export { type QuestionOptionHit, renderFramedSheet, renderUserQuestionCard } from './question-card'
-export { TopZoneStripComponent, UrgencyBandComponent, VerticalDividerComponent } from './top-strip'
+export {
+  formatTopBarUpdateBadge,
+  TopZoneStripComponent,
+  UrgencyBandComponent,
+  VerticalDividerComponent,
+} from './top-strip'
 export {
   type AgentLiveActivityView,
   type AgentNodeView,
   type AgentSpecialization,
   type AgentStatus,
+  areUpdateNoticesEqual,
   buildTreeRows,
   buildVisibleTreeRows,
   canChallengeAgent,
@@ -264,6 +270,7 @@ export {
   type StreamEntryView,
   type StreamEventKind,
   type TreeRowsView,
+  type UpdateNoticeView,
   type UrgencyBannerView,
   type UserQuestionCardStatus,
   type UserQuestionCardView,

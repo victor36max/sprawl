@@ -29,12 +29,49 @@ import {
   isTerminalRunStatus,
   MEDIUM_BREAKPOINT,
   resolveViewportBreakpoint,
+  type UpdateNoticeView,
 } from './types'
 
 const MASTHEAD_MIN_ROWS = 24
 
+export function formatTopBarUpdateBadge(
+  notice: UpdateNoticeView | null | undefined,
+  theme: ExposureTheme,
+  variant: 'full' | 'compact',
+  reloadEnabled = true,
+): string {
+  if (notice === null || notice === undefined) {
+    return ''
+  }
+  if (notice.kind === 'staged') {
+    if (variant === 'compact') {
+      return `${theme.style(`↑v${notice.version}`, reloadEnabled ? 'Z9' : 'Z8')} ${theme.hotkey('U', reloadEnabled)}`
+    }
+    return `${theme.style(`↑ v${notice.version} ready`, reloadEnabled ? 'Z9' : 'Z8')} ${theme.style('·', 'Z6')} ${theme.hotkey('U', reloadEnabled)} ${theme.style('reload', reloadEnabled ? 'Z9' : 'Z7')}`
+  }
+  if (variant === 'compact') {
+    return theme.style(`↑v${notice.version}`, 'Z8')
+  }
+  return theme.style(`↑ v${notice.version} available`, 'Z8')
+}
+
 export function mastheadRows(width: number, height: number): 1 | 3 {
   return width >= MEDIUM_BREAKPOINT && height >= MASTHEAD_MIN_ROWS ? SPRAWL_MARK.compact.length : 1
+}
+
+export function selectMastheadTopRight(
+  width: number,
+  fullBadge: string,
+  compactBadge: string,
+): string {
+  const topBudget = width - visibleWidth(` ${SPRAWL_MARK.compact[0]}  `) - 1
+  if (fullBadge.length > 0 && visibleWidth(fullBadge) <= topBudget) {
+    return fullBadge
+  }
+  if (compactBadge.length > 0 && visibleWidth(compactBadge) <= topBudget) {
+    return compactBadge
+  }
+  return ''
 }
 
 export function renderMasthead(
@@ -44,6 +81,7 @@ export function renderMasthead(
   title: string,
   status: string,
   badge = '',
+  topRight = '',
 ): readonly string[] {
   const brand = theme.style('SPRAWL', 'Z10', undefined, { bold: true })
   const separator = width < MEDIUM_BREAKPOINT ? ' ' : ` ${theme.style('·', 'Z6')} `
@@ -66,8 +104,12 @@ export function renderMasthead(
   const lowerStatus = wrap
     ? truncateToWidth(status, width - visibleWidth(mark(bottom)) - 2, '…')
     : ''
+  const topLine =
+    topRight.length > 0
+      ? theme.alignLeftRight(mark(top), `${topRight} `, width, 'Z2')
+      : theme.paintLine(mark(top), width, 'Z2')
   return [
-    theme.paintLine(mark(top), width, 'Z2'),
+    topLine,
     theme.alignLeftRight(heading, wrap ? '' : status, width, 'Z2'),
     theme.alignLeftRight(mark(bottom), lowerStatus, width, 'Z2'),
   ]
@@ -75,6 +117,7 @@ export function renderMasthead(
 
 export class TopZoneStripComponent implements Component {
   private state: ExposureState
+  private reloadEnabled: boolean
   private readonly theme: ExposureTheme
   private readonly getViewportRows: () => number
   private cachedWidth: number | undefined
@@ -84,17 +127,26 @@ export class TopZoneStripComponent implements Component {
     state: ExposureState,
     theme: ExposureTheme,
     getViewportRows: () => number = () => MASTHEAD_MIN_ROWS,
+    reloadEnabled?: boolean,
   ) {
     this.getViewportRows = getViewportRows
     this.state = state
     this.theme = theme
+    this.reloadEnabled = reloadEnabled ?? state.readOnly !== true
   }
 
-  setState(state: ExposureState): void {
-    if (this.state === state) {
+  setState(state: ExposureState, reloadEnabled?: boolean): void {
+    const nextReloadEnabled =
+      reloadEnabled !== undefined
+        ? reloadEnabled
+        : state.readOnly === true
+          ? false
+          : this.reloadEnabled
+    if (this.state === state && this.reloadEnabled === nextReloadEnabled) {
       return
     }
     this.state = state
+    this.reloadEnabled = nextReloadEnabled
     this.invalidate()
   }
 
@@ -128,6 +180,22 @@ export class TopZoneStripComponent implements Component {
     const inspectTag = state.readOnly
       ? ` ${theme.style('[INSPECT]', 'Z10', 'Z5', { bold: true })}`
       : ''
+    const effectiveReloadEnabled = this.reloadEnabled && state.readOnly !== true
+    const fullUpdateBadge = formatTopBarUpdateBadge(
+      state.updateNotice,
+      theme,
+      'full',
+      effectiveReloadEnabled,
+    )
+    const compactUpdateBadge = formatTopBarUpdateBadge(
+      state.updateNotice,
+      theme,
+      'compact',
+      effectiveReloadEnabled,
+    )
+    const topRight =
+      rows === 3 ? selectMastheadTopRight(safeWidth, fullUpdateBadge, compactUpdateBadge) : ''
+
     const ratio = theme.style(slotRatio, 'Z10', undefined, { bold: true })
     const slots = `${gauge} ${ratio}`
     // Allow status to occupy the bottom row beside the mark, or leave space
@@ -137,10 +205,12 @@ export class TopZoneStripComponent implements Component {
       visibleWidth(rows === 3 ? ` ${SPRAWL_MARK.compact[2]}  ` : ` SPRAWL${inspectTag} `)
     let right: string
     if (breakpoint === 'narrow') {
-      const compact = (slotText: string): string =>
-        [needsInputPill, slotText, capTag].filter(Boolean).join(' ') + ' '
-      right = compact(slots)
-      if (visibleWidth(right) > budget) right = compact(ratio)
+      const compact = (slotText: string, updatePart: string): string =>
+        [needsInputPill, updatePart, slotText, capTag].filter(Boolean).join(' ') + ' '
+      right = compact(slots, compactUpdateBadge)
+      if (visibleWidth(right) > budget) right = compact(ratio, compactUpdateBadge)
+      if (visibleWidth(right) > budget && compactUpdateBadge.length > 0) right = compact(slots, '')
+      if (visibleWidth(right) > budget) right = compact(ratio, '')
     } else {
       const active = `${theme.style('ACTIVE', 'Z8')} ${slots}`
       const agents = `${theme.style('AGENTS', 'Z8')} ${theme.style(`${String(liveNodes)}/${String(state.maxAgents)}`, 'Z10', undefined, { bold: true })}`
@@ -149,26 +219,48 @@ export class TopZoneStripComponent implements Component {
           ? `${theme.style('DEPTH', 'Z8')} ${theme.style(`${String(state.currentDepth)}/${String(state.maxDepth)}`, 'Z10', undefined, { bold: true })}`
           : ''
       const elapsed = theme.style(state.elapsedLabel, 'Z9')
-      const status = (usage: string, gap: string, activity = active): string =>
-        [needsInputPill, activity, agents, depth, theme.style(usage, 'Z9'), capTag, elapsed]
+      const status = (usage: string, gap: string, activity = active, updatePart = ''): string =>
+        [
+          needsInputPill,
+          updatePart,
+          activity,
+          agents,
+          depth,
+          theme.style(usage, 'Z9'),
+          capTag,
+          elapsed,
+        ]
           .filter(Boolean)
           .join(gap) + ' '
 
+      const inlineFull = rows === 1 ? fullUpdateBadge : ''
+      const inlineCompact = rows === 1 ? compactUpdateBadge : ''
       const telemetry = formatCompactUsageTelemetry(state.usage) ?? ''
-      right = status(telemetry, breakpoint === 'wide' ? '   ' : '  ')
-      if (visibleWidth(right) > budget) right = status(telemetry, ' ')
-      if (visibleWidth(right) > budget && state.usage && state.usage.totalTokens > 0) {
-        right = status(`${formatCompactTokenCount(state.usage.totalTokens)} tok`, ' ')
+      right = status(telemetry, breakpoint === 'wide' ? '   ' : '  ', active, inlineFull)
+      if (visibleWidth(right) > budget) right = status(telemetry, ' ', active, inlineFull)
+      if (visibleWidth(right) > budget && inlineCompact !== inlineFull) {
+        right = status(telemetry, ' ', active, inlineCompact)
       }
-      if (visibleWidth(right) > budget) right = status('', ' ')
-      if (visibleWidth(right) > budget) right = status('', ' ', slots)
+      if (visibleWidth(right) > budget && state.usage && state.usage.totalTokens > 0) {
+        right = status(
+          `${formatCompactTokenCount(state.usage.totalTokens)} tok`,
+          ' ',
+          active,
+          inlineCompact,
+        )
+      }
+      if (visibleWidth(right) > budget) right = status('', ' ', active, inlineCompact)
+      if (visibleWidth(right) > budget && inlineCompact.length > 0) {
+        right = status('', ' ', active, '')
+      }
+      if (visibleWidth(right) > budget) right = status('', ' ', slots, '')
     }
 
     this.cachedWidth = safeWidth
     const title = theme.style(state.runId, breakpoint === 'narrow' ? 'Z9' : 'Z10', undefined, {
       bold: breakpoint === 'wide',
     })
-    this.cachedLines = renderMasthead(theme, safeWidth, rows, title, right, inspectTag)
+    this.cachedLines = renderMasthead(theme, safeWidth, rows, title, right, inspectTag, topRight)
     return this.cachedLines
   }
 }

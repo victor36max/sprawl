@@ -19,6 +19,12 @@ import {
   type DiffPeekRequest,
   resolveDiffPeekWorkspaceMode,
 } from './diff-overlay'
+import {
+  EXPOSURE_CADENCE_INTERVAL_MS,
+  ExposureCadenceScheduler,
+  hasRunningWorkers,
+  isReducedMotionRequested,
+} from './exposure-cadence'
 import type { ComposerDockComponent } from './composer-dock'
 import { SettingsOverlayComponent } from './settings-overlay'
 import type { ExposureTheme, ExposureThemeMode } from './theme'
@@ -301,6 +307,7 @@ export interface NavKeyRouteHandlers {
   readonly onToggleFinished?: () => void
   readonly onToggleStreamVerbose: () => void
   readonly onReturnToLauncher: () => void
+  readonly onReloadUpdate?: () => void
   readonly onQuit: () => void
 }
 
@@ -333,6 +340,16 @@ export function routeExposureNavKey(data: string, handlers: NavKeyRouteHandlers)
   }
   if (matchesKey(data, Key.escape)) {
     handlers.onEscape()
+    return
+  }
+
+  if (
+    !isKeyRelease(data) &&
+    handlers.state.readOnly !== true &&
+    handlers.state.updateNotice?.kind === 'staged' &&
+    (matchesKey(data, Key.shift('u')) || decodePrintableKey(data) === 'U')
+  ) {
+    handlers.onReloadUpdate?.()
     return
   }
 
@@ -805,6 +822,7 @@ export function syncExposureViewComponents(params: {
   readonly activeTab: InspectorTab
   readonly narrowPane: NarrowPane
   readonly focusMode: FocusMode
+  readonly reloadEnabled?: boolean
   readonly railStatusNotice?: string | undefined
   readonly isStreamVisible?: boolean
   readonly showFinished?: boolean
@@ -822,7 +840,7 @@ export function syncExposureViewComponents(params: {
 }): void {
   const { state, selectedAgent, unread } = params
   const showResultTab = hasResultTab(state)
-  params.topStrip.setState(state)
+  params.topStrip.setState(state, params.reloadEnabled)
   params.urgencyBand.setState(state)
   params.divider.invalidate()
   params.treePane.setState(state, params.selectedAgentId, params.showFinished)
@@ -1045,6 +1063,44 @@ export function resolveNavigationUpdateForState(params: {
     selectedAgentId,
     ...tabReconciled,
   }
+}
+
+export function createExposureCadenceScheduler(params: {
+  readonly getState: () => ExposureState
+  readonly isActiveRun: () => boolean
+  readonly isStarted: () => boolean
+  readonly treePane: LineageTreePane
+  readonly composerDock: ComposerDockComponent
+  readonly splitInspector: InspectorPane
+  readonly narrowInspector: InspectorPane
+  readonly requestRender: () => void
+  readonly intervalMs?: number
+  readonly reducedMotion?: boolean
+  readonly env?: Readonly<Record<string, string | undefined>>
+}): ExposureCadenceScheduler {
+  const reducedMotion = params.reducedMotion ?? isReducedMotionRequested(params.env)
+  return new ExposureCadenceScheduler({
+    intervalMs: params.intervalMs ?? EXPOSURE_CADENCE_INTERVAL_MS,
+    reducedMotion,
+    shouldRun: () => params.isActiveRun() && hasRunningWorkers(params.getState()),
+    onTick: (frame) => {
+      const treeChanged = params.treePane.setCadenceFrame(frame)
+      const composerChanged =
+        params.composerDock.setCadenceFrame(frame) || params.composerDock.refreshLiveClock()
+      const splitChanged = params.splitInspector.refreshLiveActivity()
+      const narrowChanged = params.narrowInspector.refreshLiveActivity()
+      if (params.isStarted() && (treeChanged || composerChanged || splitChanged || narrowChanged)) {
+        params.requestRender()
+      }
+    },
+    onStop: () => {
+      const treeChanged = params.treePane.setCadenceFrame(undefined)
+      const composerChanged = params.composerDock.setCadenceFrame(undefined)
+      if (params.isStarted() && (treeChanged || composerChanged)) {
+        params.requestRender()
+      }
+    },
+  })
 }
 
 export function computeInitialExposureNavigation(params: {

@@ -27,12 +27,17 @@ import {
 } from '@/cli/tui-bridge-nudges'
 import {
   appendAssistantTextToStreamEntries,
+  areUpdateNoticesEqual,
   buildBootingExposureState,
+  buildBridgeCompletionSummary,
   buildBridgeLiveSettingsState,
   buildStallUrgencyBanner,
   createBridgeCapState,
   persistBridgeThemePreference,
+  pushBoundedLocalNotice,
+  reconcileEchoByBody,
   recordBridgeCapReached,
+  removeEchoById,
   resolveBridgeCapsReached,
   saveBridgeGuardrailDefaults,
 } from '@/cli/tui-bridge-settings'
@@ -49,6 +54,7 @@ import {
   resolveProposalPromotionAgentId,
   TERMINAL_AGENT_STATUSES,
   type AgentRecord,
+  type RunDirectory,
   type SprawlStore,
 } from '@/store/index'
 import {
@@ -66,6 +72,7 @@ import {
   type ExposureThemeOptions,
   type LeadWaitingReason,
   type StreamEntryView,
+  type UpdateNoticeView,
 } from '@/tui/index'
 
 export { formatElapsedLabel, formatRelativeAge, readPersistedOptionalCap }
@@ -73,11 +80,12 @@ export { formatElapsedLabel, formatRelativeAge, readPersistedOptionalCap }
 const MAX_STREAM_ENTRIES = 500
 const DEFAULT_TICK_INTERVAL_MS = 1_000
 
-export type TuiNavigationAction = 'launcher' | 'quit'
+export type TuiNavigationAction = 'launcher' | 'quit' | 'reload'
 
 export type PostCompletionAction =
   | { readonly kind: 'follow-up'; readonly message: string }
   | { readonly kind: 'launcher' }
+  | { readonly kind: 'reload' }
   | { readonly kind: 'quit'; readonly reason: 'user_quit' | 'sigint' }
 
 export interface TuiBridgeOptions {
@@ -106,6 +114,7 @@ export interface TuiBridgeOptions {
       >
     >
   readonly initialRunId: string
+  readonly runDir?: RunDirectory
   readonly workspaceManager?: DiffPeekWorkspaceManager
   readonly config?: ResolvedRunConfig
   readonly cwd?: string
@@ -116,6 +125,7 @@ export interface TuiBridgeOptions {
   readonly writeOutput?: (text: string) => void
   readonly logDirectory?: string
   readonly canReturnToLauncher?: boolean
+  readonly initialUpdateNotice?: UpdateNoticeView | null
   readonly nowMs?: () => number
   readonly tickIntervalMs?: number
   readonly onActionError?: (action: string, error: unknown) => void
@@ -131,6 +141,7 @@ export class TuiOrchestratorBridge {
   private readonly store: SprawlStore
   private readonly orchestrator: TuiBridgeOptions['orchestrator']
   private readonly config: ResolvedRunConfig | undefined
+  private readonly runDir: RunDirectory | undefined
   private readonly cwd: string | undefined
   private readonly homeDir: string | undefined
   private readonly nowMs: () => number
@@ -156,6 +167,7 @@ export class TuiOrchestratorBridge {
   private pendingEchoSeq = 0
   private quitReason: 'user_quit' | 'sigint' | null = null
   private navigationAction: TuiNavigationAction | null = null
+  private updateNotice: UpdateNoticeView | null
   private postCompletionActive = false
   private pendingPostCompletionAction: PostCompletionAction | null = null
   private resolvePostCompletion: ((action: PostCompletionAction) => void) | null = null
@@ -166,12 +178,14 @@ export class TuiOrchestratorBridge {
     this.store = options.store
     this.orchestrator = options.orchestrator
     this.config = options.config
+    this.runDir = options.runDir
     this.cwd = options.cwd
     this.homeDir = options.homeDir
     this.runId = options.initialRunId
     this.nowMs = options.nowMs ?? (() => Date.now())
     this.tickIntervalMs = options.tickIntervalMs ?? DEFAULT_TICK_INTERVAL_MS
     this.canReturnToLauncher = options.canReturnToLauncher === true
+    this.updateNotice = options.initialUpdateNotice ?? null
     this.onActionError = options.onActionError
     this.startedAtMs = this.nowMs()
     this.hydratePersistedDeliverable()
@@ -204,6 +218,7 @@ export class TuiOrchestratorBridge {
         onInspectDiff: createRunDiffPeekHandler({
           store: options.store,
           getRunId: () => this.runId,
+          ...(options.runDir !== undefined ? { runDir: options.runDir } : {}),
           ...(options.workspaceManager !== undefined
             ? { workspaceManager: options.workspaceManager }
             : {}),
@@ -371,8 +386,28 @@ export class TuiOrchestratorBridge {
             this.reportActionError('returnToLauncher', error)
           }
         },
+        onReloadUpdate: async () => {
+          this.navigationAction = 'reload'
+          if (this.postCompletionActive) {
+            this.dispatchPostCompletionAction({ kind: 'reload' })
+            return
+          }
+          try {
+            await this.orchestrator.pause('Paused by user to reload updated sprawl')
+          } catch (error) {
+            this.reportActionError('reloadUpdate', error)
+          }
+        },
       },
     })
+  }
+
+  setUpdateNotice(notice: UpdateNoticeView | null): void {
+    if (areUpdateNoticesEqual(this.updateNotice, notice)) {
+      return
+    }
+    this.updateNotice = notice
+    this.sync()
   }
 
   getQuitReason(): 'user_quit' | 'sigint' | null {
@@ -398,32 +433,7 @@ export class TuiOrchestratorBridge {
   }
 
   private buildCompletionSummary(result: OrchestratorRunResult): CompletionSummaryView {
-    const outcome: CompletionSummaryView['outcome'] =
-      result.outcome === 'solved' || result.outcome === 'accepted'
-        ? 'completed'
-        : result.outcome === 'paused'
-          ? 'paused'
-          : result.outcome === 'cancelled'
-            ? 'cancelled'
-            : 'failed'
-    const promotionSourceId =
-      result.winnerProposal !== null
-        ? resolveProposalPromotionAgentId(result.winnerProposal)
-        : (result.winnerAgent?.id ?? null)
-    const composedFrom =
-      this.store.isOpen && promotionSourceId !== null
-        ? collectComposedSourceBranches(this.store, result.run.id, promotionSourceId)
-        : []
-    return buildLiveCompletionSummary({
-      runId: result.run.id,
-      outcome,
-      winnerAgent: result.winnerAgent,
-      winnerProposal: result.winnerProposal,
-      promotion: result.promotion,
-      reportPath: result.reportPath,
-      ...(composedFrom.length > 0 ? { composedFrom } : {}),
-      message: result.stopReason,
-    })
+    return buildBridgeCompletionSummary(this.store, result, this.runDir)
   }
 
   enterPostCompletion(result: OrchestratorRunResult): void {
@@ -881,12 +891,15 @@ export class TuiOrchestratorBridge {
         streamEntries: this.streamEntries,
         completion: this.completion,
         canReturnToLauncher: this.canReturnToLauncher,
+        updateNotice: this.updateNotice,
       })
     }
 
     let activeSlots = 0
     let liveSteerByAgent: Readonly<Record<string, boolean>> | undefined
-    let elapsedMs = now - Date.parse(run.createdAt)
+    let elapsedMs = isTerminalRunStatus(run.status)
+      ? Math.max(0, Date.parse(run.updatedAt) - Date.parse(run.createdAt))
+      : now - Date.parse(run.createdAt)
     if (Number.isNaN(elapsedMs) || elapsedMs < 0) {
       elapsedMs = now - this.startedAtMs
     }
@@ -1033,6 +1046,7 @@ export class TuiOrchestratorBridge {
       settings,
       canInspectDiff: run.workspaceMode !== 'shared',
       ...(this.canReturnToLauncher ? { canReturnToLauncher: true } : {}),
+      ...(this.updateNotice !== null ? { updateNotice: this.updateNotice } : {}),
     }
   }
 
@@ -1044,7 +1058,11 @@ export class TuiOrchestratorBridge {
     if (run === null) {
       return
     }
-    const hydrated = hydratePersistedDeliverableSummary({ store: this.store, run })
+    const hydrated = hydratePersistedDeliverableSummary({
+      store: this.store,
+      run,
+      ...(this.runDir !== undefined ? { runDir: this.runDir } : {}),
+    })
     if (hydrated !== null) {
       this.latestDeliverable = hydrated
       this.completion = hydrated
@@ -1052,10 +1070,7 @@ export class TuiOrchestratorBridge {
   }
 
   private pushLocalNotice(message: ChannelMessageView): void {
-    this.localChatNotices.push(message)
-    if (this.localChatNotices.length > 20) {
-      this.localChatNotices.splice(0, this.localChatNotices.length - 20)
-    }
+    pushBoundedLocalNotice(this.localChatNotices, message)
   }
 
   private buildNudgeHost(): TuiBridgeNudgeHost {
@@ -1130,18 +1145,11 @@ export class TuiOrchestratorBridge {
   }
 
   private removeOptimisticHumanEcho(echoId: number): void {
-    const idx = this.pendingHumanEchoes.findIndex((entry) => entry.id === echoId)
-    if (idx !== -1) {
-      this.pendingHumanEchoes.splice(idx, 1)
-    }
+    removeEchoById(this.pendingHumanEchoes, echoId)
   }
 
   private reconcileOptimisticEcho(body: string): void {
-    const trimmed = body.trim()
-    const idx = this.pendingHumanEchoes.findIndex((entry) => entry.body.trim() === trimmed)
-    if (idx !== -1) {
-      this.pendingHumanEchoes.splice(idx, 1)
-    }
+    reconcileEchoByBody(this.pendingHumanEchoes, body)
   }
 
   private pushAssistantTextChunk(

@@ -17,11 +17,13 @@ import {
   type ParsedResumeCommand,
   type ParsedRunCommand,
   type ParsedStatusCommand,
+  type ParsedUpdateCommand,
 } from '@/cli/parser'
 import {
   executeFollowUpCommand,
   executeResumeCommand,
   executeRunCommand,
+  resolveStartupChannelInfo,
   type ExecuteCliRunResult,
 } from '@/cli/runner'
 import { handleInspectCommand, handleStatusCommand } from '@/cli/status-inspect'
@@ -32,6 +34,7 @@ import {
   type ResolvedRunConfig,
 } from '@/config'
 import { runCtl } from '@/cli/ctl-core'
+import { handleUpdateCommand, type HandleUpdateCommandOptions } from '@/updater/index'
 
 export const CLI_NAME = 'sprawl'
 export const CLI_VERSION = packageJson.version
@@ -64,11 +67,13 @@ export interface CliCommandHandlers {
   readonly status?: (command: ParsedStatusCommand) => CliResult | Promise<CliResult>
   readonly inspect?: (command: ParsedInspectCommand) => CliResult | Promise<CliResult>
   readonly doctor?: (command: ParsedDoctorCommand) => CliResult | Promise<CliResult>
+  readonly update?: (command: ParsedUpdateCommand) => CliResult | Promise<CliResult>
   readonly ctl?: (command: ParsedCtlCommand) => CliResult | Promise<CliResult>
 }
 
 export interface RunCliOptions extends Omit<LoadRunConfigOptions, 'cli'>, ExecuteLauncherOptions {
   readonly handlers?: CliCommandHandlers
+  readonly updateOptions?: Omit<HandleUpdateCommandOptions, 'currentVersion'>
 }
 
 export function formatHelp(command?: CliCommandName): string {
@@ -140,8 +145,10 @@ export async function runCli(
       options.canReturnToLauncher ??
       (isInteractive && !cfg.headless && !cmd.json && cmd.format === undefined)
     const sharedTerminal = options.terminal ?? (canReturn ? new ProcessTerminal() : undefined)
+    const startupChannelInfo = resolveStartupChannelInfo(options)
     const result = await execute({
       ...options,
+      updateChannelInfo: startupChannelInfo,
       ...(sharedTerminal !== undefined ? { terminal: sharedTerminal } : {}),
       ...(canReturn ? { canReturnToLauncher: true } : {}),
     })
@@ -151,6 +158,7 @@ export async function runCli(
         result.detectedThemeAppearance ?? options.initialDetectedAppearance
       return executeLauncherCommand({
         ...options,
+        updateChannelInfo: startupChannelInfo,
         ...(sharedTerminal !== undefined ? { terminal: sharedTerminal } : {}),
         isInteractiveTty: true,
         initialTab: 'new-run',
@@ -242,6 +250,16 @@ export async function runCli(
             ...(options.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
             ...(options.env !== undefined ? { env: options.env } : {}),
             ...(options.isInteractiveTty !== undefined ? { isTty: options.isInteractiveTty } : {}),
+          })
+
+    case 'update':
+      return options.handlers?.update
+        ? options.handlers.update(parsed)
+        : handleUpdateCommand(parsed, {
+            currentVersion: CLI_VERSION,
+            ...(options.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
+            ...(options.env !== undefined ? { env: options.env } : {}),
+            ...options.updateOptions,
           })
 
     default: {

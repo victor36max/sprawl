@@ -24,6 +24,7 @@ export interface ExposureOverlayHost {
   readonly closeOtherTransientPrompts: (keep?: 'settings' | 'diff') => void
   readonly restoreActiveFocus: () => void
   readonly onSettingsClosed?: () => void
+  readonly onOverlayVisibilityChange?: () => void
 }
 
 /**
@@ -86,6 +87,7 @@ export class ExposureOverlayController {
       maxHeight: '80%',
       anchor: 'center',
     })
+    this.host.onOverlayVisibilityChange?.()
     if (this.host.isStarted()) {
       this.host.tui.requestRender()
     }
@@ -100,6 +102,7 @@ export class ExposureOverlayController {
     this.settingsComponent = undefined
     this.host.onSettingsClosed?.()
     this.host.restoreActiveFocus()
+    this.host.onOverlayVisibilityChange?.()
   }
 
   openDiffPeek(options?: {
@@ -140,6 +143,7 @@ export class ExposureOverlayController {
     })
     this.diffComponent = component
     this.diffHandle = handle
+    this.host.onOverlayVisibilityChange?.()
     if (this.host.isStarted()) {
       this.host.tui.requestRender()
     }
@@ -154,6 +158,7 @@ export class ExposureOverlayController {
     this.diffHandle = undefined
     this.diffComponent = undefined
     this.host.restoreActiveFocus()
+    this.host.onOverlayVisibilityChange?.()
   }
 
   syncState(nextState: ExposureState): void {

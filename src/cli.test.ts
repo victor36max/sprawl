@@ -322,6 +322,41 @@ describe('sprawl CLI', () => {
       })
       expect(doctorDefault.exitCode).toBe(1)
       expect(JSON.parse(doctorDefault.stdout)).toMatchObject({ ok: false })
+
+      const updateCustom = await runCli(['update', '--check', '--json'], {
+        handlers: {
+          update(command) {
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify(command),
+              stderr: '',
+            }
+          },
+        },
+      })
+      expect(updateCustom.exitCode).toBe(0)
+      expect(JSON.parse(updateCustom.stdout)).toEqual({
+        kind: 'update',
+        check: true,
+        json: true,
+      })
+
+      const updateDefault = await runCli(['update', '--check', '--json'], {
+        homeDir,
+        updateOptions: {
+          channelInfo: { channel: 'npm' },
+          checkUpdateFn: async () => ({
+            status: 'current',
+            latestVersion: CLI_VERSION,
+          }),
+        },
+      })
+      expect(updateDefault.exitCode).toBe(0)
+      expect(JSON.parse(updateDefault.stdout)).toMatchObject({
+        status: 'current',
+        channel: 'npm',
+        currentVersion: CLI_VERSION,
+      })
     } finally {
       rmSync(tempRoot, { recursive: true, force: true })
     }

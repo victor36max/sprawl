@@ -1,6 +1,8 @@
 import { randomBytes } from 'node:crypto'
+import { existsSync } from 'node:fs'
 import { resolve } from 'node:path'
 import type { Terminal } from '@earendil-works/pi-tui'
+import packageJson from '../../package.json' with { type: 'json' }
 import {
   createDriverRegistry,
   type CliDriver,
@@ -15,10 +17,12 @@ import {
   TuiOrchestratorBridge,
   type TuiNavigationAction,
 } from '@/cli/tui-bridge'
+import { toUpdateNoticeView } from '@/cli/tui-bridge-settings'
 import { ConfigError, type CliConfigOverrides, type ResolvedRunConfig } from '@/config/index'
 import {
   createSwarmOrchestrator,
   OrchestratorError,
+  type OrchestratorOutcome,
   type OrchestratorRunResult,
   type SwarmOrchestrator,
   type SwarmOrchestratorOptions,
@@ -29,17 +33,28 @@ import {
   resolveRunDirectory,
   SprawlStore,
   StoreValidationError,
+  type RunDirectory,
   type RunRecord,
 } from '@/store/index'
-import type {
-  ExposureAppearance,
-  ExposureThemeMode,
-  ExposureThemeOptions,
-  SignalTarget,
+import {
+  isTerminalRunStatus,
+  type ExposureAppearance,
+  type ExposureThemeMode,
+  type ExposureThemeOptions,
+  type SignalTarget,
 } from '@/tui/index'
+import {
+  createTuiUpdatePoller,
+  detectInstallChannel,
+  registerActiveRun,
+  relaunchUpdatedExecutable,
+  type InstallChannelDetection,
+  type RelaunchExecutableFn,
+} from '@/updater/index'
 import {
   createWorkspaceManager,
   detectWorkspace,
+  REPORT_FILENAME,
   WorkspaceError,
   type RepoPromotionStrategy,
   type WorkspaceDetection,
@@ -69,6 +84,12 @@ export interface ExecuteCliRunOptions {
   readonly synthesizeChildren?: SwarmOrchestratorOptions['synthesizeChildren']
   readonly promotionStrategy?: RepoPromotionStrategy
   readonly env?: Readonly<Record<string, string>>
+  readonly relaunchExecutable?: RelaunchExecutableFn
+  readonly disableAutoUpdate?: boolean
+  readonly updatePollIntervalMs?: number
+  readonly updateChannelInfo?: InstallChannelDetection
+  readonly detectUpdateChannel?: () => InstallChannelDetection
+  readonly updateFetchImpl?: typeof fetch
   readonly onOrchestratorCreated?: (orchestrator: SwarmOrchestrator) => void
   readonly onTuiCreated?: (bridge: TuiOrchestratorBridge) => void
 }
@@ -262,6 +283,127 @@ function formatRuntimeError(error: unknown): string {
   return `${error instanceof Error ? error.message : String(error)}\n`
 }
 
+export function resolveStartupChannelInfo(options: ExecuteCliRunOptions): InstallChannelDetection {
+  return (
+    options.updateChannelInfo ??
+    (options.detectUpdateChannel !== undefined
+      ? options.detectUpdateChannel()
+      : detectInstallChannel({
+          ...(options.env !== undefined ? { env: options.env } : {}),
+          ...(options.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
+        }))
+  )
+}
+
+async function maybeRelaunchForReload(
+  result: ExecuteCliRunResult,
+  cwd: string | undefined,
+  options: ExecuteCliRunOptions,
+  channelInfo: InstallChannelDetection,
+): Promise<ExecuteCliRunResult> {
+  if (result.navigationAction !== 'reload' || result.runId === undefined) {
+    return result
+  }
+  const relaunch = options.relaunchExecutable ?? relaunchUpdatedExecutable
+  const exitCode = await relaunch(['resume', result.runId], {
+    ...(cwd !== undefined ? { cwd } : {}),
+    ...(options.env !== undefined ? { env: options.env } : {}),
+    channelInfo,
+  })
+  return {
+    exitCode,
+    stdout: '',
+    stderr: '',
+    runId: result.runId,
+    navigationAction: 'reload',
+  }
+}
+
+function parsePersistedOutcome(raw: unknown, status: RunRecord['status']): OrchestratorOutcome {
+  switch (raw) {
+    case 'solved':
+    case 'accepted':
+    case 'caps_exhausted':
+    case 'unsolved':
+    case 'paused':
+    case 'cancelled':
+    case 'failed':
+      return raw
+    default:
+      break
+  }
+  if (status === 'completed') {
+    return 'solved'
+  }
+  if (status === 'cancelled') {
+    return 'cancelled'
+  }
+  return 'failed'
+}
+
+function hydratePersistedTerminalRunResult(params: {
+  readonly store: SprawlStore
+  readonly run: RunRecord
+  readonly runDir: RunDirectory
+}): OrchestratorRunResult {
+  const { store, run, runDir } = params
+  const finishedEvents = store.listEvents(run.id, { kind: 'run_finished' })
+  const lastFinished = finishedEvents[finishedEvents.length - 1]
+  const deliverableEvents = store.listEvents(run.id, { kind: 'deliverable_ready' })
+  const lastDeliverable = deliverableEvents[deliverableEvents.length - 1]
+  const proposalId =
+    run.winnerProposalId ??
+    (typeof lastFinished?.payload['winnerProposalId'] === 'string'
+      ? lastFinished.payload['winnerProposalId']
+      : typeof lastDeliverable?.payload['proposalId'] === 'string'
+        ? lastDeliverable.payload['proposalId']
+        : null)
+  const winnerProposal = proposalId !== null ? store.getProposal(proposalId) : null
+  const winnerAgentId =
+    winnerProposal?.agentId ??
+    (typeof lastFinished?.agentId === 'string'
+      ? lastFinished.agentId
+      : typeof lastDeliverable?.payload['agentId'] === 'string'
+        ? lastDeliverable.payload['agentId']
+        : null)
+  const winnerAgent = winnerAgentId !== null ? store.getAgent(winnerAgentId) : null
+
+  const persistedReportPath =
+    typeof lastFinished?.payload['reportPath'] === 'string'
+      ? lastFinished.payload['reportPath']
+      : typeof lastDeliverable?.payload['reportPath'] === 'string'
+        ? lastDeliverable.payload['reportPath']
+        : null
+  const fallbackReportPath = runDir.resultFilePath(REPORT_FILENAME)
+  const reportPath =
+    persistedReportPath ?? (existsSync(fallbackReportPath) ? fallbackReportPath : null)
+
+  const stopReason =
+    typeof lastFinished?.payload['stopReason'] === 'string'
+      ? lastFinished.payload['stopReason']
+      : `Run ${run.status}`
+
+  const rawDuration = lastFinished?.payload['durationMs']
+  const fallbackDuration = Math.max(0, Date.parse(run.updatedAt) - Date.parse(run.createdAt))
+  const durationMs =
+    typeof rawDuration === 'number' && Number.isFinite(rawDuration)
+      ? rawDuration
+      : Number.isNaN(fallbackDuration)
+        ? 0
+        : fallbackDuration
+
+  return {
+    run,
+    outcome: parsePersistedOutcome(lastFinished?.payload['outcome'], run.status),
+    winnerProposal,
+    winnerAgent,
+    promotion: null,
+    reportPath,
+    stopReason,
+    durationMs,
+  }
+}
+
 async function runOrchestratorWithUi(params: {
   readonly runId: string
   readonly prompt?: string
@@ -269,10 +411,74 @@ async function runOrchestratorWithUi(params: {
   readonly followUp?: { readonly message: string; readonly addAgents?: number }
   readonly store: SprawlStore
   readonly detection: WorkspaceDetection
-  readonly runDirPath: string
+  readonly runDir: RunDirectory
   readonly config: ResolvedRunConfig
   readonly command: ParsedRunCommand | ParsedResumeCommand | ParsedFollowUpCommand
   readonly options: ExecuteCliRunOptions
+}): Promise<ExecuteCliRunResult> {
+  const { runId, prompt, resume, followUp, store, detection, runDir, config, command, options } =
+    params
+  const useHeadless = shouldUseHeadless(command, config, options)
+  const persistedRun = resume ? store.getRun(runId) : null
+  const reopenTerminalInPostCompletion =
+    resume &&
+    followUp === undefined &&
+    !useHeadless &&
+    persistedRun !== null &&
+    isTerminalRunStatus(persistedRun.status)
+  const activeRunOptions = options.homeDir !== undefined ? { homeDir: options.homeDir } : {}
+  let unregisterActiveRun: (() => void) | null = reopenTerminalInPostCompletion
+    ? null
+    : registerActiveRun(runId, activeRunOptions)
+  const activeRunTracker = {
+    pause(): void {
+      unregisterActiveRun?.()
+      unregisterActiveRun = null
+    },
+    resume(): void {
+      if (unregisterActiveRun === null) {
+        unregisterActiveRun = registerActiveRun(runId, activeRunOptions)
+      }
+    },
+  }
+
+  try {
+    return await executeOrchestratorWithUiBody({
+      runId,
+      ...(prompt !== undefined ? { prompt } : {}),
+      resume,
+      ...(followUp !== undefined ? { followUp } : {}),
+      store,
+      detection,
+      runDir,
+      config,
+      command,
+      options,
+      useHeadless,
+      ...(reopenTerminalInPostCompletion && persistedRun !== null
+        ? { terminalRunToHydrate: persistedRun }
+        : {}),
+      activeRunTracker,
+    })
+  } finally {
+    activeRunTracker.pause()
+  }
+}
+
+async function executeOrchestratorWithUiBody(params: {
+  readonly runId: string
+  readonly prompt?: string
+  readonly resume: boolean
+  readonly followUp?: { readonly message: string; readonly addAgents?: number }
+  readonly store: SprawlStore
+  readonly detection: WorkspaceDetection
+  readonly runDir: RunDirectory
+  readonly config: ResolvedRunConfig
+  readonly command: ParsedRunCommand | ParsedResumeCommand | ParsedFollowUpCommand
+  readonly options: ExecuteCliRunOptions
+  readonly useHeadless: boolean
+  readonly terminalRunToHydrate?: RunRecord
+  readonly activeRunTracker: { pause(): void; resume(): void }
 }): Promise<ExecuteCliRunResult> {
   const {
     runId,
@@ -281,12 +487,15 @@ async function runOrchestratorWithUi(params: {
     followUp,
     store,
     detection,
-    runDirPath,
+    runDir,
     config,
     command,
     options,
+    useHeadless,
+    terminalRunToHydrate,
+    activeRunTracker,
   } = params
-  const useHeadless = shouldUseHeadless(command, config, options)
+  const runDirPath = runDir.runDir
 
   let bufferedStdout = ''
   let bufferedStderr = ''
@@ -428,18 +637,41 @@ async function runOrchestratorWithUi(params: {
         }
 
   let tuiBridge: TuiOrchestratorBridge | null = null
+  const updatePoller =
+    options.disableAutoUpdate === true
+      ? null
+      : createTuiUpdatePoller({
+          currentVersion: packageJson.version,
+          ...(options.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
+          ...(options.env !== undefined ? { env: options.env } : {}),
+          isTty: true,
+          headless: false,
+          command: command.kind,
+          ...(options.updateChannelInfo !== undefined
+            ? { channelInfo: options.updateChannelInfo }
+            : {}),
+          ...(options.updateFetchImpl !== undefined ? { fetchImpl: options.updateFetchImpl } : {}),
+          ...(options.updatePollIntervalMs !== undefined
+            ? { pollIntervalMs: options.updatePollIntervalMs }
+            : {}),
+          onNoticeChange: (notice) => {
+            tuiBridge?.setUpdateNotice(toUpdateNoticeView(notice))
+          },
+        })
 
   try {
     tuiBridge = new TuiOrchestratorBridge({
       store,
       orchestrator,
       initialRunId: runId,
+      runDir,
       workspaceManager,
       config,
       ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
       ...(options.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
       ...(options.terminal !== undefined ? { terminal: options.terminal } : {}),
       ...(options.canReturnToLauncher === true ? { canReturnToLauncher: true } : {}),
+      initialUpdateNotice: toUpdateNoticeView(updatePoller?.getNotice() ?? null),
       themeOptions: tuiThemeOptions,
       ...(options.initialDetectedAppearance !== undefined
         ? { initialDetectedAppearance: options.initialDetectedAppearance }
@@ -453,14 +685,28 @@ async function runOrchestratorWithUi(params: {
     tuiBridge.start()
 
     let result =
-      followUp !== undefined
-        ? await orchestrator.followUp(
-            followUp.message,
-            followUp.addAgents !== undefined ? { addAgents: followUp.addAgents } : {},
-          )
-        : await orchestrator.start()
+      terminalRunToHydrate !== undefined
+        ? hydratePersistedTerminalRunResult({ store, run: terminalRunToHydrate, runDir })
+        : followUp !== undefined
+          ? await orchestrator.followUp(
+              followUp.message,
+              followUp.addAgents !== undefined ? { addAgents: followUp.addAgents } : {},
+            )
+          : await orchestrator.start()
 
     for (;;) {
+      if (tuiBridge.getNavigationAction() === 'reload') {
+        tuiBridge.finish(result, false)
+        return {
+          exitCode: 0,
+          stdout: bufferedStdout,
+          stderr: bufferedStderr,
+          runId: result.run.id,
+          orchestratorResult: result,
+          ...buildTuiReturnMeta(tuiBridge, 'reload'),
+        }
+      }
+
       if (tuiBridge.getNavigationAction() === 'launcher') {
         tuiBridge.finish(result, false)
         return {
@@ -485,8 +731,21 @@ async function runOrchestratorWithUi(params: {
         }
       }
 
+      // Release active-run registration while idle in post-completion so background OTA can swap cleanly.
+      activeRunTracker.pause()
       tuiBridge.enterPostCompletion(result)
       const nextAction = await tuiBridge.waitForPostCompletionAction()
+      if (nextAction.kind === 'reload') {
+        tuiBridge.finish(result, false)
+        return {
+          exitCode: 0,
+          stdout: bufferedStdout,
+          stderr: bufferedStderr,
+          runId: result.run.id,
+          orchestratorResult: result,
+          ...buildTuiReturnMeta(tuiBridge, 'reload'),
+        }
+      }
       if (nextAction.kind === 'launcher') {
         tuiBridge.finish(result, false)
         return {
@@ -510,6 +769,7 @@ async function runOrchestratorWithUi(params: {
         }
       }
 
+      activeRunTracker.resume()
       tuiBridge.beginFollowUp()
       result = await orchestrator.followUp(nextAction.message)
     }
@@ -523,6 +783,7 @@ async function runOrchestratorWithUi(params: {
       runId,
     }
   } finally {
+    await updatePoller?.stop()
     tuiBridge?.detach()
   }
 }
@@ -561,21 +822,29 @@ export async function executeRunCommand(
       runId,
     }
   }
+  const startupChannelInfo = resolveStartupChannelInfo(options)
+  const effectiveOptions: ExecuteCliRunOptions = {
+    ...options,
+    updateChannelInfo: startupChannelInfo,
+  }
+  let result: ExecuteCliRunResult
   try {
-    return await runOrchestratorWithUi({
+    result = await runOrchestratorWithUi({
       runId,
       prompt: command.prompt,
       resume: false,
       store,
       detection,
-      runDirPath: runDir.runDir,
+      runDir,
       config,
       command,
-      options,
+      options: effectiveOptions,
     })
   } finally {
     store.close()
   }
+
+  return maybeRelaunchForReload(result, cwd, effectiveOptions, startupChannelInfo)
 }
 
 async function executePersistedRunCommand(params: {
@@ -620,6 +889,12 @@ async function executePersistedRunCommand(params: {
       runId,
     }
   }
+  const startupChannelInfo = resolveStartupChannelInfo(options)
+  const effectiveOptions: ExecuteCliRunOptions = {
+    ...options,
+    updateChannelInfo: startupChannelInfo,
+  }
+  let result: ExecuteCliRunResult
   try {
     const existingRun = store.getRun(runId)
     if (existingRun === null) {
@@ -643,20 +918,22 @@ async function executePersistedRunCommand(params: {
       }
     }
 
-    return await runOrchestratorWithUi({
+    result = await runOrchestratorWithUi({
       runId: existingRun.id,
       resume: true,
       ...(followUp !== undefined ? { followUp } : {}),
       store,
       detection,
-      runDirPath: runDir.runDir,
+      runDir,
       config: mergedConfig,
       command,
-      options,
+      options: effectiveOptions,
     })
   } finally {
     store.close()
   }
+
+  return maybeRelaunchForReload(result, options.cwd, effectiveOptions, startupChannelInfo)
 }
 
 export function executeResumeCommand(

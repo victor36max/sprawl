@@ -691,6 +691,89 @@ describe('TopZoneStripComponent & UrgencyBandComponent', () => {
       }
     }
   })
+
+  it('renders restrained staged and available update badges across 60/90/140 cols, 3-row and 1-row mastheads, and NO_COLOR', () => {
+    const truecolorTheme = createExposureTheme({ color: 'truecolor' })
+    const noColorTheme = createExposureTheme({ color: 'none' })
+    const { r, g, b } = colorToRgb(truecolorTheme.colors.FILTRATION)
+    const filtrationRgb = `${String(r)};${String(g)};${String(b)}`
+
+    const stagedState = makeState({
+      updateNotice: { kind: 'staged', version: '0.34.0' },
+    })
+    for (const theme of [truecolorTheme, noColorTheme]) {
+      for (const height of [24, 23]) {
+        const strip = new TopZoneStripComponent(stagedState, theme, () => height, true)
+        for (const width of [60, 90, 140]) {
+          const lines = strip.render(width)
+          expect(lines).toHaveLength(width >= 80 && height >= 24 ? 3 : 1)
+          const joined = renderStrip(strip, width)
+          const topLine = lines[0] ?? ''
+          expect(visibleWidth(topLine)).toBe(width)
+          if (!theme.isNoColor) {
+            expect(joined).toContain(filtrationRgb)
+          }
+          const plain = stripTerminalSequences(topLine)
+          expect(plain).toContain('0.34.0')
+          expect(plain).toContain(theme.isNoColor ? '[U]' : 'U')
+          if (width === 140 || (width === 90 && height >= 24)) {
+            expect(plain).toContain('↑ v0.34.0 ready')
+            expect(plain).toContain('reload')
+          }
+        }
+
+        // Filtration-Only Accent Rule: when U reload is disabled (composer/modal/readOnly),
+        // strip FILTRATION completely and render dim Z7 (or (U) in NO_COLOR).
+        strip.setState(stagedState, false)
+        for (const width of [60, 90, 140]) {
+          const joined = renderStrip(strip, width)
+          if (!theme.isNoColor) {
+            expect(joined).not.toContain(filtrationRgb)
+          } else {
+            expect(joined).toContain('(U)')
+            expect(joined).not.toContain('[U]')
+          }
+        }
+
+        // readOnly inspect mode also suppresses FILTRATION even if reloadEnabled defaults/is true
+        const roStrip = new TopZoneStripComponent(
+          { ...stagedState, readOnly: true },
+          theme,
+          () => height,
+          true,
+        )
+        for (const width of [60, 90, 140]) {
+          const joined = renderStrip(roStrip, width)
+          if (!theme.isNoColor) {
+            expect(joined).not.toContain(filtrationRgb)
+          } else {
+            expect(joined).toContain('(U)')
+          }
+        }
+      }
+    }
+
+    // Available (non-staged) badge stays passive neutral (no FILTRATION accent)
+    const availableState = makeState({
+      updateNotice: { kind: 'available', version: '0.35.0' },
+    })
+    for (const theme of [truecolorTheme, noColorTheme]) {
+      for (const height of [24, 23]) {
+        const strip = new TopZoneStripComponent(availableState, theme, () => height)
+        for (const width of [60, 90, 140]) {
+          const joined = renderStrip(strip, width)
+          if (!theme.isNoColor) {
+            expect(joined).not.toContain(filtrationRgb)
+          }
+          const plain = stripTerminalSequences(joined)
+          expect(plain).toContain('0.35.0')
+          if (width === 140 || (width === 90 && height >= 24)) {
+            expect(plain).toContain('↑ v0.35.0 available')
+          }
+        }
+      }
+    }
+  })
 })
 
 function makeUrgencyMouse(x: number, type: 'click' | 'press' | 'drag' = 'click') {

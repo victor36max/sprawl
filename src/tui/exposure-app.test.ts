@@ -3806,6 +3806,77 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
     }
   })
 
+  it('triggers one-key U reload only when staged and outside composer, modals, confirm prompts, or readOnly mode, and enforces Filtration-Only Accent Rule', () => {
+    let reloadCount = 0
+    const term = new VirtualTerminal({ columns: 120, rows: 30 })
+    const stagedState = createRunningState({
+      updateNotice: { kind: 'staged', version: '0.34.0' },
+    })
+    const app = new ExposureRecordTui({
+      state: stagedState,
+      terminal: term,
+      themeOptions: { color: 'truecolor' },
+      actions: {
+        onReloadUpdate: () => {
+          reloadCount += 1
+        },
+      },
+    })
+    const { r, g, b } = colorToRgb(app.theme.colors.FILTRATION)
+    const filtrationRgb = `${String(r)};${String(g)};${String(b)}`
+    app.start()
+
+    // 1. Composer focus: FILTRATION stripped on top bar and 'U' types into composer instead of reloading
+    expect(app.getFocusMode()).toBe('composer')
+    expect(app.renderFrame(120, 30)[0] ?? '').not.toContain(filtrationRgb)
+    term.sendInput('U')
+    expect(reloadCount).toBe(0)
+    expect(app.getComposerText()).toContain('U')
+
+    // 2. Nav focus without modals -> FILTRATION lights up on U; Settings overlay strips it and blocks U
+    term.sendInput('\t')
+    expect(app.getFocusMode()).toBe('nav')
+    expect(app.renderFrame(120, 30)[0] ?? '').toContain(filtrationRgb)
+    app.openSettingsOverlay()
+    expect(app.isSettingsOverlayOpen()).toBe(true)
+    expect(app.renderFrame(120, 30)[0] ?? '').not.toContain(filtrationRgb)
+    term.sendInput('U')
+    expect(reloadCount).toBe(0)
+    app.closeSettingsOverlay()
+    expect(app.renderFrame(120, 30)[0] ?? '').toContain(filtrationRgb)
+
+    // 3. Nav focus while Prune confirm bar is open: FILTRATION stripped and 'U' does NOT reload
+    app.openPruneConfirm()
+    expect(app.isPruneConfirmOpen()).toBe(true)
+    expect(app.renderFrame(120, 30)[0] ?? '').not.toContain(filtrationRgb)
+    term.sendInput('U')
+    expect(reloadCount).toBe(0)
+    term.sendInput('\u001b') // cancel prune confirm
+    expect(app.isPruneConfirmOpen()).toBe(false)
+    expect(app.renderFrame(120, 30)[0] ?? '').toContain(filtrationRgb)
+
+    // 4. Nav focus in readOnly inspect mode: FILTRATION stripped and 'U' is ignored
+    app.updateState({ ...stagedState, readOnly: true })
+    expect(app.renderFrame(120, 30)[0] ?? '').not.toContain(filtrationRgb)
+    term.sendInput('U')
+    expect(reloadCount).toBe(0)
+
+    // 5. Nav focus with 'available' (not staged) notice: 'U' is ignored
+    app.updateState({
+      ...stagedState,
+      updateNotice: { kind: 'available', version: '0.35.0' },
+    })
+    term.sendInput('U')
+    expect(reloadCount).toBe(0)
+
+    // 6. Nav focus with 'staged' notice and no modals/confirms: 'U' reloads!
+    app.updateState(stagedState)
+    expect(app.renderFrame(120, 30)[0] ?? '').toContain(filtrationRgb)
+    term.sendInput('U')
+    expect(reloadCount).toBe(1)
+    app.stop(false)
+  })
+
   it('auto-hides finished children in live runs, toggles via h and mouse click across 60/90/140 + NO_COLOR, protects selection, and reveals on [1] Chat beat jump', () => {
     const inspectedDiffs: string[] = []
 

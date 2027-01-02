@@ -3,6 +3,7 @@ import { mkdtemp, rm, symlink } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import packageJson from '../../package.json' with { type: 'json' }
 import type { CliAvailabilityResult } from '@/adapters/driver'
 import {
   getEnvCaseInsensitive,
@@ -26,6 +27,7 @@ import {
   type DoctorSqliteReport,
   type DoctorSymlinkReport,
   type DoctorTerminalReport,
+  type DoctorUpdateReport,
   type DoctorWorkspaceReport,
 } from '@/cli/doctor-format'
 import {
@@ -44,6 +46,14 @@ import {
   type ThemeMode,
 } from '@/config/index'
 import { resolveExposureAppearance, resolveExposureColorMode } from '@/tui/theme'
+import {
+  detectInstallChannel,
+  executeUpdateOperation,
+  isSemverNewer,
+  isUpdatableChannel,
+  readUpdateState,
+  type InstallChannelDetection,
+} from '@/updater/index'
 import { detectWorkspace, type DetectWorkspaceOptions } from '@/workspace/detect'
 import { areSamePath } from '@/workspace/paths'
 import { getErrnoCode, isNonFatalSymlinkError } from '@/workspace/sandbox-fs'
@@ -63,6 +73,7 @@ export {
   type DoctorSqliteReport,
   type DoctorSymlinkReport,
   type DoctorTerminalReport,
+  type DoctorUpdateReport,
   type DoctorWorkspaceReport,
 }
 
@@ -94,6 +105,10 @@ export interface DoctorOptions {
     options?: DetectWorkspaceOptions,
   ) => Promise<WorkspaceDetection>
   readonly mergeConfigLayersFn?: typeof mergeConfigLayers
+  readonly checkUpdateStatus?: () => Promise<DoctorUpdateReport>
+  readonly currentVersion?: string
+  readonly channelInfo?: InstallChannelDetection
+  readonly updateFetchImpl?: typeof fetch
   readonly now?: () => Date
 }
 
@@ -104,8 +119,122 @@ export interface DoctorCommandResult {
 }
 
 const DEFAULT_DOCTOR_PROBE_TIMEOUT_MS = 3_000
+const DEFAULT_DOCTOR_UPDATE_TIMEOUT_MS = 2_000
 const MIN_NODE_MAJOR = 22
 const MIN_NODE_MINOR = 19
+
+async function probeDoctorUpdateStatus(params: {
+  readonly currentVersion: string
+  readonly homeDir: string
+  readonly env: Readonly<Record<string, string | undefined>>
+  readonly platform: NodeJS.Platform
+  readonly arch: string
+  readonly timeoutMs: number
+  readonly channelInfo?: InstallChannelDetection
+  readonly fetchImpl?: typeof fetch
+}): Promise<DoctorUpdateReport> {
+  const channelInfo =
+    params.channelInfo ??
+    detectInstallChannel({
+      env: params.env,
+      homeDir: params.homeDir,
+      platform: params.platform,
+    })
+  const state = readUpdateState(params.homeDir)
+  const stateMatchesChannel =
+    isUpdatableChannel(channelInfo.channel) && state.channel === channelInfo.channel
+  const stagedVersion =
+    stateMatchesChannel &&
+    state.staged_version !== null &&
+    isSemverNewer(state.staged_version, params.currentVersion)
+      ? state.staged_version
+      : null
+
+  if (stagedVersion !== null) {
+    return {
+      currentVersion: params.currentVersion,
+      channel: channelInfo.channel,
+      status: 'staged',
+      latestVersion: state.latest_version ?? stagedVersion,
+      stagedVersion,
+      detail: `sprawl v${params.currentVersion} (${channelInfo.channel}) — v${stagedVersion} staged and ready to reload`,
+      upgradeHint: 'Restart sprawl (or press U in the TUI) to run the updated version',
+    }
+  }
+
+  const checkResult = await executeUpdateOperation({
+    currentVersion: params.currentVersion,
+    mode: 'check',
+    homeDir: params.homeDir,
+    env: params.env,
+    platform: params.platform,
+    arch: params.arch,
+    channelInfo,
+    timeoutMs: Math.min(params.timeoutMs, DEFAULT_DOCTOR_UPDATE_TIMEOUT_MS),
+    ...(params.fetchImpl !== undefined ? { fetchImpl: params.fetchImpl } : {}),
+  })
+
+  switch (checkResult.status) {
+    case 'current':
+      return {
+        currentVersion: params.currentVersion,
+        channel: checkResult.channel,
+        status: 'current',
+        latestVersion: checkResult.latestVersion ?? params.currentVersion,
+        stagedVersion: null,
+        detail: `sprawl v${params.currentVersion} (${checkResult.channel}) — up to date`,
+        upgradeHint: null,
+      }
+    case 'available':
+      return {
+        currentVersion: params.currentVersion,
+        channel: checkResult.channel,
+        status: 'available',
+        latestVersion: checkResult.latestVersion ?? null,
+        stagedVersion: null,
+        detail: `sprawl v${params.currentVersion} (${checkResult.channel}) — v${checkResult.latestVersion ?? 'newer'} available`,
+        upgradeHint: 'sprawl update',
+      }
+    case 'manual_required':
+      return {
+        currentVersion: params.currentVersion,
+        channel: checkResult.channel,
+        status: 'available',
+        latestVersion: checkResult.latestVersion ?? null,
+        stagedVersion: null,
+        detail: `sprawl v${params.currentVersion} (${checkResult.channel}) — v${checkResult.latestVersion ?? 'newer'} available`,
+        upgradeHint:
+          checkResult.command !== undefined && checkResult.command.length > 0
+            ? `sprawl update (or ${checkResult.command.join(' ')})`
+            : (checkResult.manualHint ?? 'sprawl update'),
+      }
+    case 'skipped':
+      return {
+        currentVersion: params.currentVersion,
+        channel: checkResult.channel,
+        status: 'skipped',
+        latestVersion: null,
+        stagedVersion: null,
+        detail: `sprawl v${params.currentVersion} (${checkResult.channel}) — auto-update check skipped`,
+        upgradeHint: null,
+      }
+    default:
+      return {
+        currentVersion: params.currentVersion,
+        channel: checkResult.channel,
+        status: 'offline',
+        latestVersion:
+          stateMatchesChannel &&
+          state.latest_version !== null &&
+          isSemverNewer(state.latest_version, params.currentVersion)
+            ? state.latest_version
+            : null,
+        stagedVersion: null,
+        detail: `sprawl v${params.currentVersion} (${checkResult.channel}) — update check unavailable (${checkResult.reason ?? 'offline'})`,
+        upgradeHint: null,
+      }
+  }
+}
 
 export function isNodeVersionCompatible(version: string): boolean {
   const match = /^v?(\d+)\.(\d+)/.exec(version.trim())
@@ -662,66 +791,82 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
 
   const detectWs = options.detectWorkspaceFn ?? detectWorkspace
   const checkSymlinkFn = options.checkSymlink ?? probeDirectoryLinkSupport
+  const currentVersion = options.currentVersion ?? packageJson.version
+  const checkUpdateFn =
+    options.checkUpdateStatus ??
+    (() =>
+      probeDoctorUpdateStatus({
+        currentVersion,
+        homeDir,
+        env,
+        platform,
+        arch,
+        timeoutMs,
+        ...(options.channelInfo !== undefined ? { channelInfo: options.channelInfo } : {}),
+        ...(options.updateFetchImpl !== undefined ? { fetchImpl: options.updateFetchImpl } : {}),
+      }))
 
-  const [harnessReports, gitReport, symlinkReport, workspaceOutcome] = await Promise.all([
-    Promise.all(
-      probeTargets.map(async (target): Promise<DoctorHarnessReport> => {
-        const [resolvedPath, availability] = await Promise.all([
-          resolveExec(target.command, env, platform),
-          runHarnessProbe(target),
-        ])
-        const authHint = detectHarnessAuthHint(target.harness, env, homeDir)
-        const remediation = buildHarnessRemediation(
-          target.harness,
-          target.command,
-          platform,
-          availability.available,
-          authHint,
-        )
-        const status: DoctorCheckStatus = availability.available
-          ? 'ok'
-          : target.kind === 'profile'
-            ? 'fail'
-            : 'warn'
+  const [harnessReports, gitReport, symlinkReport, workspaceOutcome, updateReport] =
+    await Promise.all([
+      Promise.all(
+        probeTargets.map(async (target): Promise<DoctorHarnessReport> => {
+          const [resolvedPath, availability] = await Promise.all([
+            resolveExec(target.command, env, platform),
+            runHarnessProbe(target),
+          ])
+          const authHint = detectHarnessAuthHint(target.harness, env, homeDir)
+          const remediation = buildHarnessRemediation(
+            target.harness,
+            target.command,
+            platform,
+            availability.available,
+            authHint,
+          )
+          const status: DoctorCheckStatus = availability.available
+            ? 'ok'
+            : target.kind === 'profile'
+              ? 'fail'
+              : 'warn'
 
-        return {
-          name: target.name,
-          harness: target.harness,
-          kind: target.kind,
-          command: target.command,
-          resolvedPath: resolvedPath ?? null,
-          available: availability.available,
-          status,
-          version: availability.version ?? null,
-          reason: availability.available ? null : (availability.reason ?? 'Unavailable'),
-          model: target.model,
-          thinking: target.thinking,
-          authHint,
-          remediation,
-        }
-      }),
-    ),
-    probeGit(),
-    checkSymlinkFn(platform),
-    (async () => {
-      try {
-        const detected = await detectWs(cwd, {
-          workspaceMode: effectiveWorkspaceMode,
-          gitTimeoutMs: timeoutMs,
-          env,
-        })
-        return { ok: true as const, detected }
-      } catch (error) {
-        const message =
-          error instanceof WorkspaceError
-            ? error.message
-            : error instanceof Error
+          return {
+            name: target.name,
+            harness: target.harness,
+            kind: target.kind,
+            command: target.command,
+            resolvedPath: resolvedPath ?? null,
+            available: availability.available,
+            status,
+            version: availability.version ?? null,
+            reason: availability.available ? null : (availability.reason ?? 'Unavailable'),
+            model: target.model,
+            thinking: target.thinking,
+            authHint,
+            remediation,
+          }
+        }),
+      ),
+      probeGit(),
+      checkSymlinkFn(platform),
+      (async () => {
+        try {
+          const detected = await detectWs(cwd, {
+            workspaceMode: effectiveWorkspaceMode,
+            gitTimeoutMs: timeoutMs,
+            env,
+          })
+          return { ok: true as const, detected }
+        } catch (error) {
+          const message =
+            error instanceof WorkspaceError
               ? error.message
-              : String(error)
-        return { ok: false as const, error: message }
-      }
-    })(),
-  ])
+              : error instanceof Error
+                ? error.message
+                : String(error)
+          return { ok: false as const, error: message }
+        }
+      })(),
+      checkUpdateFn(),
+    ])
 
   // 4. Pool & readiness evaluation (mirrors resolveHarnessPool tiering: config -> profiles -> auto-detected)
   const harnessByName = new Map<string, DoctorHarnessReport>(
@@ -884,6 +1029,7 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
     exitCode: ok ? 0 : 1,
     checkedAt: now().toISOString(),
     runtime: runtimeReport,
+    update: updateReport,
     harnesses: harnessReports,
     pool: poolReport,
     workspace: workspaceReport,

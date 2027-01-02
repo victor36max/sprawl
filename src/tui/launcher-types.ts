@@ -60,6 +60,7 @@ export type LauncherAction =
   | { readonly kind: 'resume'; readonly runId: string }
   | { readonly kind: 'follow-up'; readonly runId: string; readonly prompt: string }
   | { readonly kind: 'inspect'; readonly runId: string }
+  | { readonly kind: 'reload' }
   | { readonly kind: 'quit' }
 
 export type ValidateLauncherDraftResult =

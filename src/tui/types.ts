@@ -214,6 +214,18 @@ export interface UrgencyBannerView {
   readonly actionsHint?: string
 }
 
+export interface UpdateNoticeView {
+  readonly kind: 'staged' | 'available'
+  readonly version: string
+}
+
+export function areUpdateNoticesEqual(
+  a: UpdateNoticeView | null | undefined,
+  b: UpdateNoticeView | null | undefined,
+): boolean {
+  return (a?.kind ?? null) === (b?.kind ?? null) && (a?.version ?? null) === (b?.version ?? null)
+}
+
 export interface CompletionSummaryView {
   readonly outcome: 'completed' | 'paused' | 'failed' | 'cancelled'
   readonly winnerAgentId?: string
@@ -261,6 +273,7 @@ export interface ExposureState {
   readonly readOnly?: boolean
   readonly canReturnToLauncher?: boolean
   readonly canInspectDiff?: boolean
+  readonly updateNotice?: UpdateNoticeView | null
 }
 
 export type FocusMode = 'composer' | 'nav'
@@ -320,6 +333,7 @@ export interface ExposureActions {
   readonly onInspectDiff?: (request: DiffPeekRequest) => DiffPeekData | Promise<DiffPeekData>
   readonly onPauseOrQuit?: (reason: 'user_quit' | 'sigint') => void | Promise<void>
   readonly onReturnToLauncher?: () => void | Promise<void>
+  readonly onReloadUpdate?: () => void | Promise<void>
 }
 
 export interface FlattenedTreeRow {

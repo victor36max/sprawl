@@ -45,8 +45,18 @@ import {
   type ExposureThemeOptions,
 } from './theme'
 import { resolveInitialAppearanceForAutoMode, TerminalThemeController } from './theme-detect'
-import { mastheadRows, renderMasthead } from './top-strip'
-import { resolveViewportBreakpoint, type RunMode } from './types'
+import {
+  formatTopBarUpdateBadge,
+  mastheadRows,
+  renderMasthead,
+  selectMastheadTopRight,
+} from './top-strip'
+import {
+  areUpdateNoticesEqual,
+  resolveViewportBreakpoint,
+  type RunMode,
+  type UpdateNoticeView,
+} from './types'
 import { VirtualTerminal } from './virtual-terminal'
 
 export interface ExposureLauncherOptions {
@@ -65,6 +75,7 @@ export interface ExposureLauncherOptions {
   ) => string | void | Promise<string | void>
   readonly onPersistTheme?: (theme: ThemeMode) => string | void | Promise<string | void>
   readonly discoverModels?: DiscoverModelsFn
+  readonly updateNotice?: UpdateNoticeView | null
   readonly onAction?: (action: LauncherAction) => void
 }
 
@@ -85,6 +96,8 @@ class LauncherTopStripComponent implements Component {
   private readonly workspaceMode: RunMode
   private readonly detectedCount: number
   private readonly getViewportRows: () => number
+  private updateNotice: UpdateNoticeView | null
+  private reloadEnabled: boolean
   private cachedWidth: number | undefined
   private cachedLines: readonly string[] | undefined
 
@@ -94,12 +107,32 @@ class LauncherTopStripComponent implements Component {
     workspaceMode: RunMode,
     detectedCount: number,
     getViewportRows: () => number,
+    updateNotice: UpdateNoticeView | null = null,
+    reloadEnabled = false,
   ) {
     this.getViewportRows = getViewportRows
     this.theme = theme
     this.workspaceLabel = workspaceLabel
     this.workspaceMode = workspaceMode
     this.detectedCount = detectedCount
+    this.updateNotice = updateNotice
+    this.reloadEnabled = reloadEnabled
+  }
+
+  setUpdateNotice(notice: UpdateNoticeView | null): void {
+    if (areUpdateNoticesEqual(this.updateNotice, notice)) {
+      return
+    }
+    this.updateNotice = notice
+    this.invalidate()
+  }
+
+  setReloadEnabled(enabled: boolean): void {
+    if (this.reloadEnabled === enabled) {
+      return
+    }
+    this.reloadEnabled = enabled
+    this.invalidate()
   }
 
   invalidate(): void {
@@ -116,24 +149,56 @@ class LauncherTopStripComponent implements Component {
     const { theme } = this
     const breakpoint = resolveViewportBreakpoint(safeWidth)
     const modeLabel = this.workspaceMode === 'repo' ? 'REPO' : 'NON-REPO'
+    const fullBadge = formatTopBarUpdateBadge(this.updateNotice, theme, 'full', this.reloadEnabled)
+    const compactBadge = formatTopBarUpdateBadge(
+      this.updateNotice,
+      theme,
+      'compact',
+      this.reloadEnabled,
+    )
 
     const title = theme.style('LAUNCHER', breakpoint === 'narrow' ? 'Z8' : 'Z10', undefined, {
       bold: breakpoint === 'wide',
     })
+    const topRight = rows === 3 ? selectMastheadTopRight(safeWidth, fullBadge, compactBadge) : ''
     let right: string
-    if (breakpoint === 'narrow') {
-      right = `${theme.style(modeLabel, 'Z9')} ${theme.style(`CLIs:${String(this.detectedCount)}`, 'Z10', undefined, { bold: true })} `
+    if (rows === 3) {
+      if (breakpoint === 'medium') {
+        right = `${theme.style(modeLabel, 'Z8')}  ${theme.style(`CLIs ${String(this.detectedCount)}`, 'Z10', undefined, { bold: true })}  ${theme.style(this.workspaceLabel, 'Z9')} `
+      } else {
+        right = `${theme.style('MODE', 'Z8')} ${theme.style(modeLabel, 'Z10', undefined, { bold: true })}   ${theme.style('HARNESSES', 'Z8')} ${theme.style(String(this.detectedCount), 'Z10', undefined, { bold: true })}   ${theme.style(this.workspaceLabel, 'Z9')} `
+      }
+    } else if (breakpoint === 'narrow') {
+      const badgePrefix = compactBadge.length > 0 ? `${compactBadge} ` : ''
+      right = `${badgePrefix}${theme.style(modeLabel, 'Z9')} ${theme.style(`CLIs:${String(this.detectedCount)}`, 'Z10', undefined, { bold: true })} `
     } else if (breakpoint === 'medium') {
-      right = `${theme.style(modeLabel, 'Z8')}  ${theme.style(`CLIs ${String(this.detectedCount)}`, 'Z10', undefined, { bold: true })}  ${theme.style(this.workspaceLabel, 'Z9')} `
+      const buildMediumRight = (badge: string): string => {
+        const badgePrefix = badge.length > 0 ? `${badge}  ` : ''
+        return `${badgePrefix}${theme.style(modeLabel, 'Z8')}  ${theme.style(`CLIs ${String(this.detectedCount)}`, 'Z10', undefined, { bold: true })}  ${theme.style(this.workspaceLabel, 'Z9')} `
+      }
+      const budget = safeWidth - visibleWidth(` SPRAWL · ${title} `)
+      const fullRight = buildMediumRight(fullBadge)
+      right =
+        fullBadge.length > 0 && visibleWidth(fullRight) > budget
+          ? buildMediumRight(compactBadge)
+          : fullRight
+      right = truncateToWidth(right, budget, '…')
     } else {
-      right = `${theme.style('MODE', 'Z8')} ${theme.style(modeLabel, 'Z10', undefined, { bold: true })}   ${theme.style('HARNESSES', 'Z8')} ${theme.style(String(this.detectedCount), 'Z10', undefined, { bold: true })}   ${theme.style(this.workspaceLabel, 'Z9')} `
+      const buildWideRight = (badge: string): string => {
+        const badgePrefix = badge.length > 0 ? `${badge}   ` : ''
+        return `${badgePrefix}${theme.style('MODE', 'Z8')} ${theme.style(modeLabel, 'Z10', undefined, { bold: true })}   ${theme.style('HARNESSES', 'Z8')} ${theme.style(String(this.detectedCount), 'Z10', undefined, { bold: true })}   ${theme.style(this.workspaceLabel, 'Z9')} `
+      }
+      const budget = safeWidth - visibleWidth(` SPRAWL · ${title} `)
+      const fullRight = buildWideRight(fullBadge)
+      right =
+        fullBadge.length > 0 && visibleWidth(fullRight) > budget
+          ? buildWideRight(compactBadge)
+          : fullRight
+      right = truncateToWidth(right, budget, '…')
     }
 
-    if (rows === 1 && breakpoint !== 'narrow') {
-      right = truncateToWidth(right, safeWidth - visibleWidth(` SPRAWL · ${title} `), '…')
-    }
     this.cachedWidth = safeWidth
-    this.cachedLines = renderMasthead(theme, safeWidth, rows, title, right)
+    this.cachedLines = renderMasthead(theme, safeWidth, rows, title, right, '', topRight)
     return this.cachedLines
   }
 }
@@ -507,6 +572,7 @@ export class ExposureLauncherTui {
   readonly resumePickerScrollView: ScrollView
 
   private activeTab: LauncherTab
+  private updateNotice: UpdateNoticeView | null
   private readonly recentCount: number
   private readonly topStrip: LauncherTopStripComponent
   private readonly tabBar: LauncherTabBarComponent
@@ -543,6 +609,7 @@ export class ExposureLauncherTui {
       appearance: initialAppearance,
     })
     this.activeTab = options.initialTab ?? 'new-run'
+    this.updateNotice = options.updateNotice ?? null
     this.recentCount = options.recentRuns.length
     this.onAction = options.onAction
 
@@ -563,6 +630,7 @@ export class ExposureLauncherTui {
       options.workspaceMode,
       options.draft.detectedHarnesses.length,
       getViewportRows,
+      this.updateNotice,
     )
     this.tabBar = new LauncherTabBarComponent(this.activeTab, options.recentRuns.length, this.theme)
     const clickableTabBar = new MouseRegion(this.tabBar, (event) => {
@@ -590,6 +658,7 @@ export class ExposureLauncherTui {
       signal: this.discoveryAbortController.signal,
       ...(options.discoverModels !== undefined ? { discoverModels: options.discoverModels } : {}),
       onFocusZoneChanged: (zone) => {
+        this.syncTopStrip()
         this.syncConfiguratorScroll(zone)
       },
       getMinRows,
@@ -665,6 +734,7 @@ export class ExposureLauncherTui {
         this.handleBottomRailAction(action)
       },
     )
+    this.syncTopStrip()
     this.inputRouter = new LauncherInputRouter(
       (focused) => {
         this.configurator.focused = focused && this.activeTab === 'new-run'
@@ -730,7 +800,20 @@ export class ExposureLauncherTui {
     }
   }
 
+  private isReloadHotkeyEnabled(): boolean {
+    const inTextEntry =
+      (this.activeTab === 'new-run' && this.configurator.isTextInputActive()) ||
+      (this.activeTab === 'recent-runs' && this.resumePicker.isFollowUpInputOpen())
+    const inModalOrSubmenu = this.activeTab === 'new-run' && this.configurator.hasActiveSubmenu()
+    return !inTextEntry && !inModalOrSubmenu
+  }
+
+  private syncTopStrip(): void {
+    this.topStrip.setReloadEnabled(this.isReloadHotkeyEnabled())
+  }
+
   private syncBottomRail(): void {
+    this.syncTopStrip()
     this.bottomRail.update(this.computeBottomRailState())
   }
 
@@ -762,6 +845,18 @@ export class ExposureLauncherTui {
 
   getActiveTab(): LauncherTab {
     return this.activeTab
+  }
+
+  getUpdateNotice(): UpdateNoticeView | null {
+    return this.updateNotice
+  }
+
+  setUpdateNotice(notice: UpdateNoticeView | null): void {
+    this.updateNotice = notice
+    this.topStrip.setUpdateNotice(notice)
+    if (this.started) {
+      this.tui.requestRender()
+    }
   }
 
   getThemePreference(): ExposureThemeMode {
@@ -995,11 +1090,15 @@ export class ExposureLauncherTui {
       }
     }
 
-    const inTextEntry =
-      (this.activeTab === 'new-run' && this.configurator.isTextInputActive()) ||
-      (this.activeTab === 'recent-runs' && this.resumePicker.isFollowUpInputOpen())
-    if (!inTextEntry) {
+    if (this.isReloadHotkeyEnabled() && !isKeyRelease(data)) {
       const printable = decodePrintableKey(data) ?? data
+      if (
+        this.updateNotice?.kind === 'staged' &&
+        (matchesKey(data, Key.shift('u')) || printable === 'U')
+      ) {
+        this.complete({ kind: 'reload' })
+        return
+      }
       if (printable === '1') {
         this.selectTab('new-run')
         return
@@ -1019,6 +1118,7 @@ export class ExposureLauncherTui {
     } else {
       this.resumePicker.handleInput(data)
     }
+    this.syncTopStrip()
 
     if (this.started) {
       this.tui.requestRender()
