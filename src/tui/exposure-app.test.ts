@@ -3248,6 +3248,151 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
       app.stop(false)
     }
   })
+
+  it('supports conversational tree co-pilot controls: p prune-with-reason, v Challenge, f Favor, budget feedback, and gating across 60/90/140 cols & NO_COLOR', () => {
+    for (const [width, color] of [
+      [140, 'truecolor'],
+      [90, 'none'],
+      [60, 'none'],
+    ] as const) {
+      const pruned: Array<{ id: string; count: number; reason?: string }> = []
+      const challenged: string[] = []
+      const favored: string[] = []
+
+      const baseState = createRunningState({
+        totalNodes: 3,
+        maxAgents: 8,
+        agents: [
+          {
+            id: 'a0',
+            parentId: null,
+            depth: 0,
+            hypothesis: 'Lead coordinator',
+            harness: 'pi',
+            status: 'sleeping',
+            ageLabel: '4m',
+          },
+          {
+            id: 'a1',
+            parentId: 'a0',
+            depth: 1,
+            hypothesis: 'Custom TCP framing',
+            harness: 'claude',
+            status: 'running',
+            ageLabel: '3m',
+          },
+          {
+            id: 'a2',
+            parentId: 'a0',
+            depth: 1,
+            hypothesis: 'Versioned REST shadow router',
+            harness: 'codex',
+            status: 'running',
+            isLeading: true,
+            ageLabel: '2m',
+          },
+        ],
+      })
+
+      const term = new VirtualTerminal({ columns: width, rows: 30 })
+      const app = new ExposureRecordTui({
+        state: baseState,
+        terminal: term,
+        themeOptions: { color },
+        actions: {
+          onPrune: (id, count, reason) => {
+            pruned.push({ id, count, ...(reason !== undefined ? { reason } : {}) })
+          },
+          onChallenge: (id) => {
+            challenged.push(id)
+          },
+          onFavor: (id) => {
+            favored.push(id)
+          },
+        },
+      })
+      app.start()
+
+      // Switch to Nav mode; a2 is initially selected (isLeading)
+      term.sendInput('\t')
+      expect(app.getFocusMode()).toBe('nav')
+      expect(app.getSelectedAgentId()).toBe('a2')
+
+      // 1. Challenge (v) and Favor (f) fire on eligible non-Lead branch a2
+      term.sendInput('v')
+      term.sendInput('f')
+      expect(challenged).toEqual(['a2'])
+      expect(favored).toEqual(['a2'])
+
+      // 2. Select a0 (Lead) -> v and f are ignored cleanly
+      app.selectAgent('a0')
+      term.sendInput('v')
+      term.sendInput('f')
+      expect(challenged).toEqual(['a2'])
+      expect(favored).toEqual(['a2'])
+
+      // 3. Select a1 -> p + inline reason -> Enter forwards reason
+      app.selectAgent('a1')
+      term.sendInput('p')
+      expect(app.isPruneConfirmOpen()).toBe(true)
+      for (const ch of 'conflicts with v2 API') {
+        term.sendInput(ch)
+      }
+      term.sendInput('\r')
+      expect(app.isPruneConfirmOpen()).toBe(false)
+      expect(pruned).toEqual([{ id: 'a1', count: 0, reason: 'conflicts with v2 API' }])
+
+      // 4. Instant 1-key confirm on empty reason (p -> y) on a2
+      app.selectAgent('a2')
+      term.sendInput('p')
+      expect(app.isPruneConfirmOpen()).toBe(true)
+      term.sendInput('y')
+      expect(pruned).toEqual([
+        { id: 'a1', count: 0, reason: 'conflicts with v2 API' },
+        { id: 'a2', count: 0 },
+      ])
+
+      // 5. Budget exhausted: v shows inline status feedback without calling onChallenge, while f still works
+      app.updateState({
+        ...baseState,
+        totalNodes: 8,
+        maxAgents: 8,
+      })
+      app.selectAgent('a2')
+      term.sendInput('v')
+      expect(challenged).toEqual(['a2'])
+      expect(app.getRailStatusNotice()).toContain('agent budget full (8/8)')
+      app.tui.renderNow()
+      const screenWithNotice = app.tui.getScreenLines()
+      for (const line of screenWithNotice) {
+        expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+      }
+      expect(stripTerminalSequences(screenWithNotice.at(-1) ?? '')).toContain('Challenge')
+
+      term.sendInput('f')
+      expect(favored).toEqual(['a2', 'a2'])
+      expect(app.getRailStatusNotice()).toBeUndefined()
+
+      // 6. Mouse click parity on wide/medium/narrow bottom rail (Challenge & Favor)
+      app.updateState(baseState)
+      app.selectAgent('a2')
+      app.tui.renderNow()
+      const railRow = app.tui.getScreenLines().length - 1
+      const railPlain = stripTerminalSequences(app.tui.getScreenLines()[railRow] ?? '')
+      const vNeedle = color === 'none' ? '[v]' : 'Challenge'
+      const fNeedle = color === 'none' ? '[f]' : 'Favor'
+      const vCol = railPlain.indexOf(vNeedle)
+      const fCol = railPlain.indexOf(fNeedle)
+      expect(vCol).toBeGreaterThanOrEqual(0)
+      expect(fCol).toBeGreaterThanOrEqual(0)
+      sendSgrClick(term, vCol + 1, railRow)
+      sendSgrClick(term, fCol + 1, railRow)
+      expect(challenged).toEqual(['a2', 'a2'])
+      expect(favored).toEqual(['a2', 'a2', 'a2'])
+
+      app.stop(false)
+    }
+  })
 })
 
 function clickNeedle(term: VirtualTerminal, lines: readonly string[], needle: string): void {

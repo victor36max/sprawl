@@ -14,6 +14,7 @@ import {
   type SprawlStore,
 } from '@/store/index'
 import {
+  buildHumanTreeNudgeChatMessage,
   coalesceStoryBeatMessages,
   collapseStoryBeatText,
   formatHumanTreeNudgeBeat,
@@ -22,6 +23,7 @@ import {
   type ChannelMessageView,
   type ComposerWhiteboardCommand,
   type HumanDeliveryBadge,
+  type HumanTreeNudgePayload,
   type StoryBeatView,
 } from '@/tui/index'
 
@@ -126,7 +128,13 @@ function makeStoryBeatMessage(params: {
 }
 
 function isHumanTreeNudgeAction(value: unknown): value is HumanTreeNudgeAction {
-  return value === 'prune' || value === 'verify' || value === 'focus'
+  return (
+    value === 'prune' ||
+    value === 'verify' ||
+    value === 'focus' ||
+    value === 'challenge' ||
+    value === 'favor'
+  )
 }
 
 function stripVerdictTagPrefix(body: string): string {
@@ -314,7 +322,7 @@ export function projectStoryBeatMessages(params: {
       continue
     }
 
-    // 4: Human tree nudges (p / v / f — shared with ENG-58)
+    // 4: Human tree nudges (p / v / f)
     if (event.kind === HUMAN_TREE_NUDGE_EVENT_KIND) {
       const action = event.payload['action']
       const targetId =
@@ -322,8 +330,19 @@ export function projectStoryBeatMessages(params: {
       if (!isHumanTreeNudgeAction(action) || !targetId) {
         continue
       }
+      const deadEndMessageId =
+        typeof event.payload['deadEndMessageId'] === 'number'
+          ? event.payload['deadEndMessageId']
+          : undefined
+      if (deadEndMessageId !== undefined) {
+        handledDeadEndMessageIds.add(deadEndMessageId)
+      }
       const detail =
         typeof event.payload['detail'] === 'string' ? event.payload['detail'] : undefined
+      const loggedToDeadEnds =
+        typeof event.payload['loggedToDeadEnds'] === 'boolean'
+          ? event.payload['loggedToDeadEnds']
+          : undefined
       beats.push(
         makeStoryBeatMessage({
           id: baseSyntheticId,
@@ -335,6 +354,7 @@ export function projectStoryBeatMessages(params: {
             action,
             agentId: targetId,
             ...(detail !== undefined ? { detail } : {}),
+            ...(loggedToDeadEnds !== undefined ? { loggedToDeadEnds } : {}),
           }),
         }),
       )
@@ -724,6 +744,50 @@ export function buildOptimisticHumanEchoMessage(params: {
     targetAgentId: params.targetAgentId,
     deliveryStatus: params.deliveryStatus,
     body: params.message,
+    createdAt: params.isoNow,
+    ageLabel: '0s ago',
+    ...(params.clockTime !== undefined ? { clockTime: params.clockTime } : {}),
+  }
+}
+
+/**
+ * Builds an immediate optimistic `[1] Chat` story-rail beat for a human tree nudge
+ * (`p` prune, `v` challenge, `f` favor) before async orchestrator persistence completes.
+ */
+export function buildOptimisticTreeNudgeEchoMessage(params: {
+  readonly id: number
+  readonly payload: HumanTreeNudgePayload
+  readonly isoNow: string
+  readonly clockTime?: string
+}): ChannelMessageView {
+  return buildHumanTreeNudgeChatMessage({
+    id: params.id,
+    payload: params.payload,
+    createdAt: params.isoNow,
+    ageLabel: '0s ago',
+    ...(params.clockTime !== undefined ? { clockTime: params.clockTime } : {}),
+  })
+}
+
+/**
+ * Builds a local `[1] Chat` system error notice when a tree nudge (`p`/`v`/`f`) fails.
+ */
+export function buildTreeNudgeErrorNoticeMessage(params: {
+  readonly id: number
+  readonly action: 'prune' | 'challenge' | 'favor'
+  readonly agentId: string
+  readonly error: unknown
+  readonly isoNow: string
+  readonly clockTime?: string
+}): ChannelMessageView {
+  const raw = params.error instanceof Error ? params.error.message : String(params.error)
+  return {
+    id: params.id,
+    channelKind: 'scoped',
+    agentId: params.agentId,
+    senderLabel: 'system',
+    chatKind: 'milestone',
+    body: `Could not ${params.action} ${params.agentId}: ${summarizeErrorMessage(raw)}`,
     createdAt: params.isoNow,
     ageLabel: '0s ago',
     ...(params.clockTime !== undefined ? { clockTime: params.clockTime } : {}),

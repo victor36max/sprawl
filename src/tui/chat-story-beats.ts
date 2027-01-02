@@ -9,12 +9,13 @@ import type {
   StoryBeatView,
 } from './types'
 
-export type HumanTreeNudgeAction = 'prune' | 'verify' | 'focus'
+export type HumanTreeNudgeAction = 'prune' | 'verify' | 'focus' | 'challenge' | 'favor'
 
 export interface HumanTreeNudgePayload {
   readonly action: HumanTreeNudgeAction
   readonly agentId: string
   readonly detail?: string
+  readonly loggedToDeadEnds?: boolean
 }
 
 export type StoryBeatHit = {
@@ -72,35 +73,43 @@ export function formatHumanWhiteboardBeat(
 }
 
 /**
- * Formats a human tree nudge (`p` prune, `v` verify, `f` focus) as a quiet
- * clickable story-rail beat (reusable event/view helper shared with ENG-58).
+ * Formats a human tree nudge (`p` prune, `v` challenge/verify, `f` favor/focus) as a quiet
+ * clickable story-rail beat for `[1] Chat`.
  */
 export function formatHumanTreeNudgeBeat(payload: HumanTreeNudgePayload): StoryBeatView {
   const detail = payload.detail ? collapseStoryBeatText(payload.detail, 64) : ''
-  const suffix = detail.length > 0 ? ` · ${detail}` : ''
   if (payload.action === 'prune') {
+    const logged = payload.loggedToDeadEnds !== false
+    const text =
+      detail.length > 0
+        ? logged
+          ? `You pruned ${payload.agentId} — "${detail}" (logged to #dead-ends)`
+          : `You pruned ${payload.agentId} — "${detail}"`
+        : `You pruned ${payload.agentId}`
     return {
       kind: 'human_tree_nudge',
       glyph: STORY_BEAT_GLYPHS.human_tree_nudge,
-      text: `you pruned ${payload.agentId}${suffix}`,
+      text,
       coalesceKey: `human_tree_nudge:prune:${payload.agentId}:${detail.toLowerCase()}`,
       target: { kind: 'tab', tab: 'dead-ends', agentId: payload.agentId },
     }
   }
-  if (payload.action === 'verify') {
+  if (payload.action === 'challenge' || payload.action === 'verify') {
+    const suffix = detail.length > 0 ? ` · ${detail}` : ''
     return {
       kind: 'human_tree_nudge',
       glyph: STORY_BEAT_GLYPHS.human_tree_nudge,
-      text: `you requested verify on ${payload.agentId}${suffix}`,
-      coalesceKey: `human_tree_nudge:verify:${payload.agentId}:${detail.toLowerCase()}`,
+      text: `You challenged ${payload.agentId} → asking a0 for a rival-model Falsifier${suffix}`,
+      coalesceKey: `human_tree_nudge:challenge:${payload.agentId}:${detail.toLowerCase()}`,
       target: { kind: 'agent', agentId: payload.agentId },
     }
   }
+  const suffix = detail.length > 0 ? ` · ${detail}` : ''
   return {
     kind: 'human_tree_nudge',
     glyph: STORY_BEAT_GLYPHS.human_tree_nudge,
-    text: `you focused ${payload.agentId}${suffix}`,
-    coalesceKey: `human_tree_nudge:focus:${payload.agentId}:${detail.toLowerCase()}`,
+    text: `You favored ${payload.agentId} → asking a0 to build on or archive this direction${suffix}`,
+    coalesceKey: `human_tree_nudge:favor:${payload.agentId}:${detail.toLowerCase()}`,
     target: { kind: 'agent', agentId: payload.agentId },
   }
 }

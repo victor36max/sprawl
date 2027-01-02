@@ -23,7 +23,7 @@ import type { SwarmWatchdog } from '@/orchestrator/watchdog'
 
 export type HumanWhiteboardNoteKind = 'dead_end' | 'finding'
 
-export type HumanTreeNudgeAction = 'prune' | 'verify' | 'focus'
+export type HumanTreeNudgeAction = 'prune' | 'verify' | 'focus' | 'challenge' | 'favor'
 
 export const HUMAN_WHITEBOARD_NOTE_EVENT_KIND = 'human_whiteboard_note'
 export const HUMAN_TREE_NUDGE_EVENT_KIND = 'human_tree_nudge'
@@ -32,6 +32,8 @@ export interface HumanTreeNudgePayload {
   readonly action: HumanTreeNudgeAction
   readonly agentId: string
   readonly detail?: string
+  readonly loggedToDeadEnds?: boolean
+  readonly deadEndMessageId?: number
 }
 
 export interface PostHumanWhiteboardNoteResult {
@@ -85,6 +87,12 @@ export function recordHumanTreeNudge(params: {
       action: params.payload.action,
       agentId: params.payload.agentId,
       ...(detail !== undefined && detail.length > 0 ? { detail } : {}),
+      ...(params.payload.loggedToDeadEnds !== undefined
+        ? { loggedToDeadEnds: params.payload.loggedToDeadEnds }
+        : {}),
+      ...(params.payload.deadEndMessageId !== undefined
+        ? { deadEndMessageId: params.payload.deadEndMessageId }
+        : {}),
     },
   })
 }
@@ -146,8 +154,10 @@ export function persistHumanWhiteboardNote(params: {
   readonly runId: string
   readonly kind: HumanWhiteboardNoteKind
   readonly body: string
+  readonly prunedTargetAgentId?: string
+  readonly prunedAgentIds?: readonly string[]
 }): PersistedHumanWhiteboardNote {
-  const { store, runId, kind } = params
+  const { store, runId, kind, prunedTargetAgentId, prunedAgentIds } = params
   const trimmed = params.body.trim()
   if (trimmed.length === 0) {
     throw new OrchestratorError(
@@ -163,7 +173,16 @@ export function persistHumanWhiteboardNote(params: {
     throw new OrchestratorError('INVALID_STATE', `Channel "${channelName}" could not be resolved`)
   }
 
-  const deadEndMeta = kind === 'dead_end' ? buildHumanDeadEndMetadata(trimmed) : undefined
+  const baseDeadEndMeta = kind === 'dead_end' ? buildHumanDeadEndMetadata(trimmed) : undefined
+  const deadEndMeta =
+    baseDeadEndMeta !== undefined
+      ? {
+          ...baseDeadEndMeta,
+          ...(prunedAgentIds !== undefined && prunedAgentIds.length > 0
+            ? { prunedAgentIds: [...prunedAgentIds] }
+            : {}),
+        }
+      : undefined
   const metadata: Record<string, unknown> =
     kind === 'dead_end' && deadEndMeta !== undefined
       ? mergeDeadEndMetadata(
@@ -172,6 +191,10 @@ export function persistHumanWhiteboardNote(params: {
             source: 'human',
             author: 'you',
             nonWake: true,
+            ...(prunedTargetAgentId !== undefined ? { prunedTargetAgentId } : {}),
+            ...(prunedAgentIds !== undefined && prunedAgentIds.length > 0
+              ? { prunedAgentIds: [...prunedAgentIds] }
+              : {}),
           },
           deadEndMeta,
         )
@@ -214,6 +237,9 @@ export async function deliverHumanWhiteboardNote(params: {
   readonly continuousMode: boolean
   readonly kind: HumanWhiteboardNoteKind
   readonly body: string
+  readonly prunedTargetAgentId?: string
+  readonly prunedAgentIds?: readonly string[]
+  readonly skipWhiteboardEvent?: boolean
   readonly clock?: Clock
   readonly emit: (event: OrchestratorEvent) => void
   readonly steerAgent: (agentId: string, prompt: string) => Promise<boolean>
@@ -228,6 +254,9 @@ export async function deliverHumanWhiteboardNote(params: {
     watchdog,
     continuousMode,
     kind,
+    prunedTargetAgentId,
+    prunedAgentIds,
+    skipWhiteboardEvent = false,
     clock,
     emit,
     steerAgent,
@@ -241,6 +270,8 @@ export async function deliverHumanWhiteboardNote(params: {
     runId,
     kind,
     body: params.body,
+    ...(prunedTargetAgentId !== undefined ? { prunedTargetAgentId } : {}),
+    ...(prunedAgentIds !== undefined ? { prunedAgentIds } : {}),
   })
   const { body: trimmed, channel, message: posted, rootCause } = persisted
 
@@ -323,24 +354,26 @@ export async function deliverHumanWhiteboardNote(params: {
     }
   }
 
-  store.appendEvent({
-    runId,
-    agentId: null,
-    kind: HUMAN_WHITEBOARD_NOTE_EVENT_KIND,
-    payload: {
-      noteKind: kind,
-      messageId: posted.id,
-      channelId: channel.id,
-      channelName: channel.name,
-      senderLabel: 'you',
-      source: 'human',
-      body: trimmed,
-      ...(rootCause !== undefined ? { rootCause } : {}),
-      steeredAgentIds,
-      queuedAgentIds,
-      wokenAgentIds,
-    },
-  })
+  if (!skipWhiteboardEvent) {
+    store.appendEvent({
+      runId,
+      agentId: null,
+      kind: HUMAN_WHITEBOARD_NOTE_EVENT_KIND,
+      payload: {
+        noteKind: kind,
+        messageId: posted.id,
+        channelId: channel.id,
+        channelName: channel.name,
+        senderLabel: 'you',
+        source: 'human',
+        body: trimmed,
+        ...(rootCause !== undefined ? { rootCause } : {}),
+        steeredAgentIds,
+        queuedAgentIds,
+        wokenAgentIds,
+      },
+    })
+  }
 
   emit({
     type: 'message_posted',

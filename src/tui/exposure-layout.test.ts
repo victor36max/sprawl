@@ -79,17 +79,19 @@ describe('exposure-layout key routers', () => {
       completion: { outcome: 'completed', resumeCommand: 'sprawl resume run-layout' },
     })
 
-    const dispatch = (key: string, composerVisible = true) => {
+    const dispatch = (key: string, composerVisible = true, streamVisible = true, s = state) => {
       routeExposureNavKey(key, {
-        state,
+        state: s,
         isComposerVisible: composerVisible,
-        isStreamVisible: true,
+        isStreamVisible: streamVisible,
         onMoveSelection: (d) => log.push(`move:${String(d)}`),
         onFocusComposer: () => log.push('composer'),
         onCyclePane: (d) => log.push(`cycle:${String(d)}`),
         onEscape: () => log.push('esc'),
         onSelectPane: (p) => log.push(`pane:${p}`),
         onPrune: () => log.push('prune'),
+        onChallenge: () => log.push('challenge'),
+        onFavor: () => log.push('favor'),
         onExpand: () => log.push('expand'),
         onInspectDiff: () => log.push('diff'),
         onConfig: () => log.push('config'),
@@ -114,6 +116,9 @@ describe('exposure-layout key routers', () => {
     dispatch('d')
     dispatch('c')
     dispatch('v')
+    dispatch('v', true, false)
+    dispatch('f', true, false)
+    dispatch('f', true, false, makeState({ status: 'completed' }))
     dispatch('n')
     dispatch('q')
 
@@ -133,6 +138,9 @@ describe('exposure-layout key routers', () => {
       'diff',
       'config',
       'verbose',
+      'challenge',
+      'favor',
+      'composer',
       'launcher',
       'quit',
     ])

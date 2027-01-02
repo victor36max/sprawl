@@ -48,23 +48,38 @@ describe('chat-story-beats', () => {
     expect(finding.text).toBe('you posted #findings · Batch size 64 halves p99')
     expect(finding.target).toEqual({ kind: 'tab', tab: 'findings' })
 
-    const prune = formatHumanTreeNudgeBeat({ action: 'prune', agentId: 'a2', detail: 'redundant' })
-    expect(prune.text).toBe('you pruned a2 · redundant')
-    expect(prune.target).toEqual({ kind: 'tab', tab: 'dead-ends', agentId: 'a2' })
+    const pruneWithReason = formatHumanTreeNudgeBeat({
+      action: 'prune',
+      agentId: 'a1',
+      detail: 'conflicts with v2 API',
+    })
+    expect(pruneWithReason.text).toBe(
+      'You pruned a1 — "conflicts with v2 API" (logged to #dead-ends)',
+    )
+    expect(pruneWithReason.target).toEqual({ kind: 'tab', tab: 'dead-ends', agentId: 'a1' })
 
-    const verify = formatHumanTreeNudgeBeat({ action: 'verify', agentId: 'a1' })
-    expect(verify.text).toBe('you requested verify on a1')
-    expect(verify.target).toEqual({ kind: 'agent', agentId: 'a1' })
+    const pruneEmpty = formatHumanTreeNudgeBeat({ action: 'prune', agentId: 'a1' })
+    expect(pruneEmpty.text).toBe('You pruned a1')
 
-    const focusMsg = buildHumanTreeNudgeChatMessage({
+    const challenge = formatHumanTreeNudgeBeat({ action: 'challenge', agentId: 'a2' })
+    expect(challenge.text).toBe('You challenged a2 → asking a0 for a rival-model Falsifier')
+    expect(challenge.target).toEqual({ kind: 'agent', agentId: 'a2' })
+
+    const verifyAlias = formatHumanTreeNudgeBeat({ action: 'verify', agentId: 'a1' })
+    expect(verifyAlias.text).toBe('You challenged a1 → asking a0 for a rival-model Falsifier')
+    expect(verifyAlias.target).toEqual({ kind: 'agent', agentId: 'a1' })
+
+    const favorMsg = buildHumanTreeNudgeChatMessage({
       id: -50,
-      payload: { action: 'focus', agentId: 'a3' },
+      payload: { action: 'favor', agentId: 'a3' },
       createdAt: '2027-01-02T01:05:00.000Z',
       clockTime: '01:05',
     })
-    expect(focusMsg.chatKind).toBe('milestone')
-    expect(focusMsg.storyBeat?.text).toBe('you focused a3')
-    expect(focusMsg.storyBeat?.target).toEqual({ kind: 'agent', agentId: 'a3' })
+    expect(favorMsg.chatKind).toBe('milestone')
+    expect(favorMsg.storyBeat?.text).toBe(
+      'You favored a3 → asking a0 to build on or archive this direction',
+    )
+    expect(favorMsg.storyBeat?.target).toEqual({ kind: 'agent', agentId: 'a3' })
   })
 
   it('coalesces consecutive identical micro-events while preserving dialogue boundaries', () => {

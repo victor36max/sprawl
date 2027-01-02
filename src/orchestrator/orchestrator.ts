@@ -13,7 +13,6 @@ import {
   evaluateSwarmQuiescence,
   markAgentBranchExhausted,
   notifyParentOfAgentFailure,
-  pruneBranchManually,
   recordCapReached,
   resolveCapOrExhaustionOutcome,
   steerRun,
@@ -64,6 +63,12 @@ import {
   type StopAllActiveResult,
   type SwarmOrchestratorOptions,
 } from '@/orchestrator/types'
+import {
+  deliverLeadBranchNudge,
+  pruneBranchWithHumanReason,
+  type BranchNudgeResult,
+  type PruneBranchOptions,
+} from '@/orchestrator/tree-nudges'
 import {
   deliverHumanWhiteboardNote,
   type HumanWhiteboardNoteKind,
@@ -317,16 +322,25 @@ export class SwarmOrchestrator {
     )
   }
 
+  private isLive(): boolean {
+    return this.runActive && !this.finished
+  }
+
   private buildStopActionDeps(runId: string) {
     return {
       ...this.buildRunDeps(runId),
+      ...this.buildTrackingDeps(),
+      interruptAgent: (id: string) => this.runner.interruptAgent(id),
+      setLeadWaitingHuman: (r: LeadWaitingHumanReason) => this.setLeadWaitingHuman(r),
+    }
+  }
+
+  private buildTrackingDeps() {
+    return {
       semaphore: this.semaphore,
       router: this.router,
       scheduledAgents: this.scheduledAgents,
       pendingWakeAgents: this.pendingWakeAgents,
-      interruptAgent: (agentId: string) => this.runner.interruptAgent(agentId),
-      setLeadWaitingHuman: (waitingReason: LeadWaitingHumanReason) =>
-        this.setLeadWaitingHuman(waitingReason),
     }
   }
 
@@ -342,7 +356,7 @@ export class SwarmOrchestrator {
         ...this.buildStopActionDeps(runId),
         notifiedAllChildrenDoneParents: this.notifiedAllChildrenDoneParents,
         reason,
-        stopAgent: (agentId) => this.runner.stopAgent(agentId, 'SIGTERM'),
+        stopAgent: (id) => this.runner.stopAgent(id, 'SIGTERM'),
       }),
     )
   }
@@ -361,24 +375,39 @@ export class SwarmOrchestrator {
         watchdog: this.watchdog,
         target,
         message,
-        scheduleWake: (agentId, reason, priority) =>
-          this.scheduleAgentWake(agentId, reason, priority),
+        scheduleWake: (id, r, p) => this.scheduleAgentWake(id, r, p),
       }),
     )
   }
 
-  pruneBranch(agentId: string, reason: string): Promise<readonly AgentRecord[]> {
-    return pruneBranchManually({
-      ...this.buildRunDeps(this.requireActiveRunId()),
-      router: this.router,
-      watchdog: this.watchdog,
+  pruneBranch(
+    agentId: string,
+    reason: string,
+    options?: PruneBranchOptions,
+  ): Promise<readonly AgentRecord[]> {
+    return pruneBranchWithHumanReason({
+      ...this.buildHumanDeliveryDeps(this.requireActiveRunId()),
       agentId,
       reason,
-      onEventAppended: (eventId) => this.handledEventIds.add(eventId),
-      terminateAndCleanup: (ids, pruneReason) =>
-        this.terminateAndCleanupPrunedAgents(ids, pruneReason),
+      ...(options !== undefined ? { options } : {}),
+      onEventAppended: (id) => this.handledEventIds.add(id),
+      terminateAndCleanup: (ids, r) => this.terminateAndCleanupPrunedAgents(ids, r),
       requestQuiescenceCheck: () => this.requestQuiescenceCheck(),
     })
+  }
+
+  private nudgeBranch(action: 'challenge' | 'favor', agentId: string): Promise<BranchNudgeResult> {
+    return this.runLiveAction(`Cannot ${action} branch: run is no longer active`, (runId) =>
+      deliverLeadBranchNudge({ ...this.buildHumanDeliveryDeps(runId), action, agentId }),
+    )
+  }
+
+  challengeBranch(agentId: string): Promise<BranchNudgeResult> {
+    return this.nudgeBranch('challenge', agentId)
+  }
+
+  favorBranch(agentId: string): Promise<BranchNudgeResult> {
+    return this.nudgeBranch('favor', agentId)
   }
 
   expandAgent(
@@ -787,10 +816,7 @@ export class SwarmOrchestrator {
     return markAgentBranchExhausted({
       runId: this.runId,
       store: this.store,
-      semaphore: this.semaphore,
-      router: this.router,
-      scheduledAgents: this.scheduledAgents,
-      pendingWakeAgents: this.pendingWakeAgents,
+      ...this.buildTrackingDeps(),
       agentId,
       ...(this.clock !== undefined ? { clock: this.clock } : {}),
       emit: (event) => this.emit(event),
@@ -869,22 +895,19 @@ export class SwarmOrchestrator {
       10,
       this.options.watchdog?.intervalMs ?? DEFAULT_WATCHDOG_INTERVAL_MS,
     )
-    this.watchdogTimer = setInterval(() => {
-      void this.runWatchdogTick()
-    }, intervalMs)
+    this.watchdogTimer = setInterval(() => void this.runWatchdogTick(), intervalMs)
     this.watchdogTimer.unref()
   }
 
   private stopWatchdogTimer(): void {
-    if (this.watchdogTimer !== null) {
-      clearInterval(this.watchdogTimer)
-      this.watchdogTimer = null
-    }
+    if (this.watchdogTimer === null) return
+    clearInterval(this.watchdogTimer)
+    this.watchdogTimer = null
   }
 
   private runWatchdogTick(): Promise<void> {
     return runOrchestratorWatchdogTick({
-      isRunActive: () => this.runActive && !this.finished && this.runId !== null,
+      isRunActive: () => this.isLive() && this.runId !== null,
       store: this.store,
       runner: this.runner,
       watchdog: this.watchdog,
@@ -898,22 +921,18 @@ export class SwarmOrchestrator {
   }
 
   private requestQuiescenceCheck(): void {
-    if (this.quiescenceQueued || !this.runActive || this.finished) {
-      return
-    }
+    if (this.quiescenceQueued || !this.isLive()) return
     this.quiescenceQueued = true
     queueMicrotask(() => {
       this.quiescenceQueued = false
-      void this.checkQuiescence().catch(() => {
-        // Transient store errors during quiescence checks back off to the watchdog timer.
-      })
+      void this.checkQuiescence().catch(() => {})
     })
   }
 
   private checkQuiescence(): Promise<void> {
     return runOrchestratorQuiescencePass({
       runId: this.runId,
-      isRunActive: () => this.runActive && !this.finished,
+      isRunActive: () => this.isLive(),
       store: this.store,
       isBusy: () =>
         this.bootstrapping ||
@@ -934,16 +953,12 @@ export class SwarmOrchestrator {
           router: this.router,
           watchdog: this.watchdog,
           notifiedAllChildrenDoneParents: this.notifiedAllChildrenDoneParents,
-          scheduleLaunch: (agentId, resumed) =>
-            this.scheduleAgentLaunch(agentId, { resumed, priority: 0 }),
-          scheduleWake: (agentId, reason, priority) =>
-            this.scheduleAgentWake(agentId, reason, priority),
-          handleWatchdogStall: (decision) => this.handleWatchdogStall(decision),
-          markBranchExhausted: (agentId) => {
-            void this.markBranchExhausted(agentId)
-          },
+          scheduleLaunch: (id, resumed) => this.scheduleAgentLaunch(id, { resumed, priority: 0 }),
+          scheduleWake: (id, r, p) => this.scheduleAgentWake(id, r, p),
+          handleWatchdogStall: (d) => this.handleWatchdogStall(d),
+          markBranchExhausted: (id) => void this.markBranchExhausted(id),
           requestQuiescenceCheck: () => this.requestQuiescenceCheck(),
-          finalizeOnExhaustion: (reason) => this.finalizeOnCapOrExhaustion(reason),
+          finalizeOnExhaustion: (r) => this.finalizeOnCapOrExhaustion(r),
           continuousMode: this.isContinuousMode(),
           onLeadAwaitingHuman: () =>
             this.setLeadWaitingHuman('conversational_reply', { onlyIfUnset: true }),
@@ -1099,10 +1114,7 @@ export class SwarmOrchestrator {
       runId: this.runId,
       store: this.store,
       workspaceManager: this.workspaceManager,
-      semaphore: this.semaphore,
-      router: this.router,
-      scheduledAgents: this.scheduledAgents,
-      pendingWakeAgents: this.pendingWakeAgents,
+      ...this.buildTrackingDeps(),
       winningProposalId: this.winningProposalId,
       agentIds,
       reason,
@@ -1119,16 +1131,12 @@ export class SwarmOrchestrator {
     this.scheduledAgents.delete(agentId)
     this.pendingWakeAgents.delete(agentId)
     this.router.clearAgent(agentId)
-    if (options.scheduleTeardown !== false) {
-      this.runner.scheduleCompletedSessionTeardown(agentId)
-    }
+    if (options.scheduleTeardown !== false) this.runner.scheduleCompletedSessionTeardown(agentId)
   }
 
   private async stopCompletedAgents(agentIds: readonly string[], reason: string): Promise<void> {
-    for (const id of agentIds) {
+    for (const id of agentIds)
       this.clearCompletedAgentState(id, reason, { scheduleTeardown: false })
-    }
-    // Intentionally preserve workspaces and #findings for synthesis (unlike prune_branch).
     await Promise.allSettled(agentIds.map((id) => this.runner.stopAgent(id, 'SIGTERM')))
   }
 
@@ -1176,11 +1184,7 @@ export class SwarmOrchestrator {
 
   private trackBackgroundTask(task: Promise<void>): void {
     this.activeTasks.add(task)
-    void task
-      .catch(() => {})
-      .finally(() => {
-        this.activeTasks.delete(task)
-      })
+    void task.catch(() => {}).finally(() => this.activeTasks.delete(task))
   }
 }
 

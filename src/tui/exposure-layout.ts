@@ -36,7 +36,11 @@ import type {
   VerticalDividerComponent,
 } from './top-strip'
 import {
+  type AgentNodeView,
   buildTreeRows,
+  canChallengeAgent,
+  canFavorAgent,
+  canFollowUpRun,
   type ChannelMessageView,
   type ComposerSubmitPayload,
   type ExposureActions,
@@ -44,10 +48,12 @@ import {
   type FocusMode,
   hasResultTab,
   type InspectorTab,
+  isChallengeBudgetExhausted,
   isTerminalRunStatus,
   MEDIUM_BREAKPOINT,
   type NarrowPane,
   type SteerTarget,
+  type StoryBeatTarget,
   WIDE_BREAKPOINT,
 } from './types'
 
@@ -280,6 +286,8 @@ export interface NavKeyRouteHandlers {
   readonly onEscape: () => void
   readonly onSelectPane: (pane: NarrowPane) => void
   readonly onPrune: () => void
+  readonly onChallenge?: () => void
+  readonly onFavor?: () => void
   readonly onExpand: () => void
   readonly onInspectDiff: () => void
   readonly onConfig: () => void
@@ -342,10 +350,18 @@ export function routeExposureNavKey(data: string, handlers: NavKeyRouteHandlers)
       }
       return
     case 'i':
-    case 'f':
     case 's':
       if (handlers.isComposerVisible) {
         handlers.onFocusComposer()
+      }
+      return
+    case 'f':
+      if (canFollowUpRun(handlers.state)) {
+        if (handlers.isComposerVisible) {
+          handlers.onFocusComposer()
+        }
+      } else {
+        handlers.onFavor?.()
       }
       return
     case 'p':
@@ -363,6 +379,8 @@ export function routeExposureNavKey(data: string, handlers: NavKeyRouteHandlers)
     case 'v':
       if (handlers.isStreamVisible) {
         handlers.onToggleStreamVerbose()
+      } else {
+        handlers.onChallenge?.()
       }
       return
     case 'n':
@@ -718,6 +736,114 @@ export function resolveEscapeAction(params: {
   return {
     action: params.source === 'composer' ? 'focus_nav' : 'none',
     nextLastEscPressMs: params.hasActiveChildren ? params.nowMs : null,
+  }
+}
+
+export function resolveChallengeActionDecision(
+  state: ExposureState,
+  agent: AgentNodeView | undefined,
+):
+  | { readonly kind: 'challenge'; readonly agentId: string }
+  | { readonly kind: 'budget_exhausted'; readonly notice: string }
+  | { readonly kind: 'ignore' } {
+  if (agent && canChallengeAgent(state, agent)) {
+    return { kind: 'challenge', agentId: agent.id }
+  }
+  if (agent && isChallengeBudgetExhausted(state, agent)) {
+    return {
+      kind: 'budget_exhausted',
+      notice: `Challenge unavailable for ${agent.id}: agent budget full (${String(state.totalNodes)}/${String(state.maxAgents)}) — raise max_agents in Config`,
+    }
+  }
+  return { kind: 'ignore' }
+}
+
+export function resolveFavorActionDecision(
+  state: ExposureState,
+  agent: AgentNodeView | undefined,
+): { readonly kind: 'favor'; readonly agentId: string } | { readonly kind: 'ignore' } {
+  if (agent && canFavorAgent(state, agent)) {
+    return { kind: 'favor', agentId: agent.id }
+  }
+  return { kind: 'ignore' }
+}
+
+export function resolveStoryBeatClickNavigation(
+  state: ExposureState,
+  target: StoryBeatTarget,
+): { readonly agentId?: string; readonly pane?: NarrowPane } {
+  const matchedAgent =
+    target.agentId !== undefined && state.agents.some((agent) => agent.id === target.agentId)
+  const nextTab = target.tab ?? (target.kind === 'agent' && matchedAgent ? 'stream' : undefined)
+  const pane =
+    nextTab !== undefined && (nextTab !== 'result' || hasResultTab(state)) ? nextTab : undefined
+  return {
+    ...(matchedAgent && target.agentId !== undefined ? { agentId: target.agentId } : {}),
+    ...(pane !== undefined ? { pane } : {}),
+  }
+}
+
+export function createExposureViewportCalculators(params: {
+  readonly getTotalRows: () => number
+  readonly getTotalCols: () => number
+  readonly getComposerRows: () => number
+  readonly isUrgencyActive: () => boolean
+}): {
+  readonly getWorkspaceRows: () => number
+  readonly getBodyRows: () => number
+  readonly getTreeMinRows: () => number
+} {
+  const getWorkspaceRows = (): number => {
+    const chromeRows = 2 + (params.isUrgencyActive() ? 1 : 0) + params.getComposerRows()
+    return Math.max(5, params.getTotalRows() - chromeRows)
+  }
+  const getBodyRows = (): number => Math.max(1, getWorkspaceRows() - 2)
+  const getTreeMinRows = (): number =>
+    Math.max(1, getWorkspaceRows() - (params.getTotalCols() < MEDIUM_BREAKPOINT ? 4 : 2))
+  return { getWorkspaceRows, getBodyRows, getTreeMinRows }
+}
+
+export function resolveNavigationUpdateForState(params: {
+  readonly nextState: ExposureState
+  readonly selectedAgentId: string | undefined
+  readonly activeTab: InspectorTab
+  readonly narrowPane: NarrowPane
+  readonly lastAutoSwitchedResultKey: string | undefined
+}): {
+  readonly selectedAgentId: string | undefined
+  readonly activeTab: InspectorTab
+  readonly narrowPane: NarrowPane
+  readonly lastAutoSwitchedResultKey: string | undefined
+  readonly autoSwitchedToResult: boolean
+} {
+  const { nextState } = params
+  const selectedAgentId =
+    !params.selectedAgentId || !nextState.agents.some((a) => a.id === params.selectedAgentId)
+      ? resolveInitialAgentSelection(nextState)
+      : params.selectedAgentId
+  let activeTab = params.activeTab
+  let narrowPane = params.narrowPane
+  let lastAutoSwitchedResultKey = params.lastAutoSwitchedResultKey
+  let autoSwitchedToResult = false
+
+  if (!hasResultTab(nextState)) {
+    if (activeTab === 'result') activeTab = 'channel'
+    if (narrowPane === 'result') narrowPane = 'channel'
+  } else {
+    const nextResultKey = resolveDeliveredResultKey(nextState)
+    if (nextResultKey !== undefined && nextResultKey !== lastAutoSwitchedResultKey) {
+      lastAutoSwitchedResultKey = nextResultKey
+      activeTab = 'result'
+      narrowPane = 'result'
+      autoSwitchedToResult = true
+    }
+  }
+  return {
+    selectedAgentId,
+    activeTab,
+    narrowPane,
+    lastAutoSwitchedResultKey,
+    autoSwitchedToResult,
   }
 }
 

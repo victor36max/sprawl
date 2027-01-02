@@ -159,6 +159,8 @@ export {
 } from './mentions'
 export {
   BottomActionRailComponent,
+  type BottomRailAction,
+  PRUNE_REASON_PLACEHOLDER,
   type PruneConfirmCallbacks,
   PruneConfirmBarComponent,
   type PruneConfirmState,
@@ -204,7 +206,9 @@ export {
   type AgentSpecialization,
   type AgentStatus,
   buildTreeRows,
+  canChallengeAgent,
   canExpandAgent,
+  canFavorAgent,
   canFollowUpRun,
   canPruneAgent,
   canReturnToLauncher,
@@ -232,6 +236,7 @@ export {
   type HumanDeliveryBadge,
   type InspectorTab,
   isCapsReached,
+  isChallengeBudgetExhausted,
   isTerminalRunStatus,
   type LeadWaitingReason,
   MEDIUM_BREAKPOINT,
