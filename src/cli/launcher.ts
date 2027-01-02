@@ -1,6 +1,7 @@
 import { existsSync } from 'node:fs'
 import { basename, resolve } from 'node:path'
 import { ProcessTerminal } from '@earendil-works/pi-tui'
+import packageJson from '../../package.json' with { type: 'json' }
 import { createRunDiffPeekHandler } from '@/cli/diff-peek'
 import {
   executeFollowUpCommand,
@@ -36,6 +37,23 @@ import {
   type RecentRunItem,
 } from '@/tui/index'
 import { detectWorkspace, REPORT_FILENAME } from '@/workspace/index'
+import {
+  createTuiUpdatePoller,
+  relaunchUpdatedExecutable,
+  type PassiveUpdateNotice,
+} from '@/updater/index'
+import type { UpdateNoticeView } from '@/tui/index'
+
+function toUpdateNoticeView(notice: PassiveUpdateNotice | null): UpdateNoticeView | null {
+  if (notice === null) {
+    return null
+  }
+  return {
+    kind: notice.kind,
+    version: notice.version,
+    ...(notice.upgradeHint !== undefined ? { upgradeHint: notice.upgradeHint } : {}),
+  }
+}
 
 const LAUNCHER_OPTIONAL_CONFIG_KEYS: readonly (keyof ConfigFile)[] = [
   'maxTime',
@@ -249,49 +267,95 @@ export async function executeLauncherCommand(
           }
         : options.themeOptions
 
-    const launcher = new ExposureLauncherTui({
-      draft,
-      recentRuns,
-      workspaceLabel,
-      workspaceMode,
-      initialTab: activeTab,
-      terminal,
-      ...(launcherThemeOptions !== undefined ? { themeOptions: launcherThemeOptions } : {}),
-      ...(lastDetectedAppearance !== undefined
-        ? { initialDetectedAppearance: lastDetectedAppearance }
-        : {}),
-      ...(options.discoverModels !== undefined ? { discoverModels: options.discoverModels } : {}),
-      onSaveDefaults: (configFile, scope) => {
-        const clearKeys = LAUNCHER_OPTIONAL_CONFIG_KEYS.filter(
-          (key) => configFile[key] === undefined,
-        )
-        const saved = saveScopedRunConfig(configFile, {
-          scope,
-          cwd,
-          ...(homeDir !== undefined ? { homeDir } : {}),
-          mergeExisting: true,
-          clearKeys,
-          replaceProfiles: true,
-        })
-        return saved.path
-      },
-      onPersistTheme: (theme) => {
-        const saved = saveGlobalTheme(theme, {
-          cwd,
-          ...(homeDir !== undefined ? { homeDir } : {}),
-        })
-        return saved.path
-      },
-    })
-    options.onLauncherCreated?.(launcher)
+    let launcher: ExposureLauncherTui | null = null
+    const updatePoller =
+      options.disableAutoUpdate === true
+        ? null
+        : createTuiUpdatePoller({
+            currentVersion: packageJson.version,
+            ...(homeDir !== undefined ? { homeDir } : {}),
+            ...(options.env !== undefined ? { env: options.env } : {}),
+            isTty: options.isInteractiveTty ?? true,
+            headless: false,
+            command: 'launcher',
+            ...(options.updateChannelInfo !== undefined
+              ? { channelInfo: options.updateChannelInfo }
+              : {}),
+            ...(options.updateFetchImpl !== undefined
+              ? { fetchImpl: options.updateFetchImpl }
+              : {}),
+            ...(options.updatePollIntervalMs !== undefined
+              ? { pollIntervalMs: options.updatePollIntervalMs }
+              : {}),
+            ...(options.nowMs !== undefined ? { nowMs: options.nowMs } : {}),
+            onNoticeChange: (notice) => {
+              launcher?.setUpdateNotice(toUpdateNoticeView(notice))
+            },
+          })
 
-    const action: LauncherAction = await launcher.run()
-    sessionThemeMode = launcher.getThemePreference()
-    lastDetectedAppearance = launcher.getDetectedThemeAppearance() ?? lastDetectedAppearance
+    let action: LauncherAction
+    try {
+      launcher = new ExposureLauncherTui({
+        draft,
+        recentRuns,
+        workspaceLabel,
+        workspaceMode,
+        initialTab: activeTab,
+        terminal,
+        updateNotice: toUpdateNoticeView(updatePoller?.getNotice() ?? null),
+        ...(launcherThemeOptions !== undefined ? { themeOptions: launcherThemeOptions } : {}),
+        ...(lastDetectedAppearance !== undefined
+          ? { initialDetectedAppearance: lastDetectedAppearance }
+          : {}),
+        ...(options.discoverModels !== undefined ? { discoverModels: options.discoverModels } : {}),
+        onSaveDefaults: (configFile, scope) => {
+          const clearKeys = LAUNCHER_OPTIONAL_CONFIG_KEYS.filter(
+            (key) => configFile[key] === undefined,
+          )
+          const saved = saveScopedRunConfig(configFile, {
+            scope,
+            cwd,
+            ...(homeDir !== undefined ? { homeDir } : {}),
+            mergeExisting: true,
+            clearKeys,
+            replaceProfiles: true,
+          })
+          return saved.path
+        },
+        onPersistTheme: (theme) => {
+          const saved = saveGlobalTheme(theme, {
+            cwd,
+            ...(homeDir !== undefined ? { homeDir } : {}),
+          })
+          return saved.path
+        },
+      })
+      options.onLauncherCreated?.(launcher)
+
+      action = await launcher.run()
+      sessionThemeMode = launcher.getThemePreference()
+      lastDetectedAppearance = launcher.getDetectedThemeAppearance() ?? lastDetectedAppearance
+    } finally {
+      updatePoller?.stop()
+    }
 
     const handoffThemeOptions: ExposureThemeOptions = {
       ...options.themeOptions,
       mode: sessionThemeMode,
+    }
+
+    if (action.kind === 'reload') {
+      const relaunch = options.relaunchExecutable ?? relaunchUpdatedExecutable
+      const exitCode = await relaunch([], {
+        cwd,
+        ...(options.env !== undefined ? { env: options.env } : {}),
+      })
+      return {
+        exitCode,
+        stdout: '',
+        stderr: '',
+        navigationAction: 'reload',
+      }
     }
 
     if (action.kind === 'quit') {

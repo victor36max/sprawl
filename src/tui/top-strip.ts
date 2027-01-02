@@ -26,7 +26,28 @@ import {
   isTerminalAgentStatus,
   isTerminalRunStatus,
   resolveViewportBreakpoint,
+  type UpdateNoticeView,
 } from './types'
+
+export function formatTopBarUpdateBadge(
+  notice: UpdateNoticeView | null | undefined,
+  theme: ExposureTheme,
+  variant: 'full' | 'compact',
+): string {
+  if (notice === null || notice === undefined) {
+    return ''
+  }
+  if (notice.kind === 'staged') {
+    if (variant === 'compact') {
+      return `${theme.style(`↑v${notice.version}`, 'Z9')} ${theme.hotkey('U', true)}`
+    }
+    return `${theme.style(`↑ v${notice.version} ready`, 'Z9')} ${theme.style('·', 'Z6')} ${theme.hotkey('U', true)} ${theme.style('reload', 'Z9')}`
+  }
+  if (variant === 'compact') {
+    return theme.style(`↑v${notice.version}`, 'Z8')
+  }
+  return theme.style(`↑ v${notice.version} available`, 'Z8')
+}
 
 export class TopZoneStripComponent implements Component {
   private state: ExposureState
@@ -77,11 +98,14 @@ export class TopZoneStripComponent implements Component {
       : ''
     const compactBrand = ` ${theme.style('SPRAWL', 'Z10', undefined, { bold: true })}`
     const usageTelemetry = formatCompactUsageTelemetry(state.usage)
+    const fullUpdateBadge = formatTopBarUpdateBadge(state.updateNotice, theme, 'full')
+    const compactUpdateBadge = formatTopBarUpdateBadge(state.updateNotice, theme, 'compact')
 
     let line: string
     if (breakpoint === 'narrow') {
       const needsInputPrefix = needsInputPill.length > 0 ? `${needsInputPill} ` : ''
-      const right = `${needsInputPrefix}${gauge} ${theme.style(slotRatio, 'Z10', undefined, { bold: true })}${capTag} `
+      const updatePrefix = compactUpdateBadge.length > 0 ? `${compactUpdateBadge} ` : ''
+      const right = `${needsInputPrefix}${updatePrefix}${gauge} ${theme.style(slotRatio, 'Z10', undefined, { bold: true })}${capTag} `
       const left = this.buildLeft(
         `${compactBrand} `,
         compactBrand,
@@ -92,10 +116,13 @@ export class TopZoneStripComponent implements Component {
       )
       line = theme.alignLeftRight(left, right, safeWidth, 'Z2')
     } else if (breakpoint === 'medium') {
-      const buildMediumRight = (usagePart?: string): string => {
+      const buildMediumRight = (usagePart?: string, updatePart?: string): string => {
         const parts: string[] = []
         if (needsInputPill.length > 0) {
           parts.push(needsInputPill)
+        }
+        if (updatePart !== undefined && updatePart.length > 0) {
+          parts.push(updatePart)
         }
         parts.push(
           `${theme.style('ACTIVE', 'Z8')} ${gauge} ${theme.style(slotRatio, 'Z10', undefined, { bold: true })}`,
@@ -110,17 +137,23 @@ export class TopZoneStripComponent implements Component {
         parts.push(theme.style(state.elapsedLabel, 'Z9'))
         return `${parts.join('  ')} `
       }
-      let right = buildMediumRight(usageTelemetry)
-      if (usageTelemetry !== undefined && visibleWidth(right) > safeWidth - 18) {
+      const chosenUpdate = fullUpdateBadge.length > 0 ? fullUpdateBadge : undefined
+      let right = buildMediumRight(usageTelemetry, chosenUpdate)
+      if (visibleWidth(right) > safeWidth - 18) {
         const compactTokens =
           state.usage !== undefined && state.usage.totalTokens > 0
             ? `${formatCompactTokenCount(state.usage.totalTokens)} tok`
             : undefined
-        const fallbackRight = buildMediumRight(compactTokens)
+        const compactUpd = compactUpdateBadge.length > 0 ? compactUpdateBadge : undefined
+        const candidates = [
+          buildMediumRight(usageTelemetry, compactUpd),
+          buildMediumRight(compactTokens, compactUpd),
+          buildMediumRight(undefined, compactUpd),
+          buildMediumRight(undefined, undefined),
+        ]
         right =
-          visibleWidth(fallbackRight) <= safeWidth - 18
-            ? fallbackRight
-            : buildMediumRight(undefined)
+          candidates.find((candidate) => visibleWidth(candidate) <= safeWidth - 18) ??
+          buildMediumRight(undefined, compactUpd)
       }
       const left = this.buildLeft(
         ` ${theme.zoneSwatch()} ${theme.style('SPRAWL', 'Z10', undefined, { bold: true })} ${theme.style('·', 'Z6')} `,
@@ -132,24 +165,38 @@ export class TopZoneStripComponent implements Component {
       )
       line = theme.alignLeftRight(left, right, safeWidth, 'Z2')
     } else {
-      const parts: string[] = []
-      if (needsInputPill.length > 0) {
-        parts.push(needsInputPill)
+      const buildWideParts = (updatePart: string): string[] => {
+        const parts: string[] = []
+        if (needsInputPill.length > 0) {
+          parts.push(needsInputPill)
+        }
+        if (updatePart.length > 0) {
+          parts.push(updatePart)
+        }
+        parts.push(
+          `${theme.style('ACTIVE', 'Z8')} ${gauge} ${theme.style(slotRatio, 'Z10', undefined, { bold: true })}`,
+          `${theme.style('AGENTS', 'Z8')} ${theme.style(`${String(state.totalNodes)}/${String(state.maxAgents)}`, 'Z10', undefined, { bold: true })}`,
+          `${theme.style('DEPTH', 'Z8')} ${theme.style(`${String(state.currentDepth)}/${String(state.maxDepth)}`, 'Z10', undefined, { bold: true })}`,
+        )
+        if (usageTelemetry !== undefined) {
+          parts.push(theme.style(usageTelemetry, 'Z9'))
+        }
+        if (capped) {
+          parts.push(theme.style('[CAP]', 'Z10', 'Z5', { bold: true }))
+        }
+        parts.push(theme.style(state.elapsedLabel, 'Z9'))
+        return parts
       }
-      parts.push(
-        `${theme.style('ACTIVE', 'Z8')} ${gauge} ${theme.style(slotRatio, 'Z10', undefined, { bold: true })}`,
-        `${theme.style('AGENTS', 'Z8')} ${theme.style(`${String(state.totalNodes)}/${String(state.maxAgents)}`, 'Z10', undefined, { bold: true })}`,
-        `${theme.style('DEPTH', 'Z8')} ${theme.style(`${String(state.currentDepth)}/${String(state.maxDepth)}`, 'Z10', undefined, { bold: true })}`,
-      )
-      if (usageTelemetry !== undefined) {
-        parts.push(theme.style(usageTelemetry, 'Z9'))
-      }
-      if (capped) {
-        parts.push(theme.style('[CAP]', 'Z10', 'Z5', { bold: true }))
-      }
-      parts.push(theme.style(state.elapsedLabel, 'Z9'))
-      const wideRight = `${parts.join('   ')} `
-      const right = visibleWidth(wideRight) > safeWidth - 22 ? `${parts.join('  ')} ` : wideRight
+      const fullParts = buildWideParts(fullUpdateBadge)
+      const wideRight = `${fullParts.join('   ')} `
+      const tightRight = `${fullParts.join('  ')} `
+      const compactParts = buildWideParts(compactUpdateBadge)
+      const right =
+        visibleWidth(wideRight) <= safeWidth - 22
+          ? wideRight
+          : visibleWidth(tightRight) <= safeWidth - 22
+            ? tightRight
+            : `${compactParts.join('  ')} `
       const left = this.buildLeft(
         ` ${theme.zoneSwatch()}  ${theme.style('SPRAWL', 'Z10', undefined, { bold: true })} ${theme.style('·', 'Z6')} `,
         compactBrand,

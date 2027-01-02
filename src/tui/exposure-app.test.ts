@@ -3760,6 +3760,61 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
       app2.stop(false)
     }
   })
+
+  it('triggers one-key U reload only when staged and outside composer, modals, or confirm prompts', () => {
+    let reloadCount = 0
+    const term = new VirtualTerminal({ columns: 120, rows: 30 })
+    const stagedState = createRunningState({
+      updateNotice: { kind: 'staged', version: '0.34.0' },
+    })
+    const app = new ExposureRecordTui({
+      state: stagedState,
+      terminal: term,
+      actions: {
+        onReloadUpdate: () => {
+          reloadCount += 1
+        },
+      },
+    })
+    app.start()
+
+    // 1. Composer focus: 'U' types into composer instead of reloading
+    expect(app.getFocusMode()).toBe('composer')
+    term.sendInput('U')
+    expect(reloadCount).toBe(0)
+    expect(app.getComposerText()).toContain('U')
+
+    // 2. Nav focus while Settings overlay is open: 'U' does NOT reload
+    term.sendInput('\t')
+    expect(app.getFocusMode()).toBe('nav')
+    app.openSettingsOverlay()
+    expect(app.isSettingsOverlayOpen()).toBe(true)
+    term.sendInput('U')
+    expect(reloadCount).toBe(0)
+    app.closeSettingsOverlay()
+
+    // 3. Nav focus while Prune confirm bar is open: 'U' does NOT reload
+    app.openPruneConfirm()
+    expect(app.isPruneConfirmOpen()).toBe(true)
+    term.sendInput('U')
+    expect(reloadCount).toBe(0)
+    term.sendInput('\u001b') // cancel prune confirm
+    expect(app.isPruneConfirmOpen()).toBe(false)
+
+    // 4. Nav focus with 'available' (not staged) notice: 'U' is ignored
+    app.updateState({
+      ...stagedState,
+      updateNotice: { kind: 'available', version: '0.35.0' },
+    })
+    term.sendInput('U')
+    expect(reloadCount).toBe(0)
+
+    // 5. Nav focus with 'staged' notice and no modals/confirms: 'U' reloads!
+    app.updateState(stagedState)
+    term.sendInput('U')
+    expect(reloadCount).toBe(1)
+    app.stop(false)
+  })
 })
 
 function clickNeedle(term: VirtualTerminal, lines: readonly string[], needle: string): void {

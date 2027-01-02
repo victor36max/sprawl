@@ -296,6 +296,7 @@ export interface NavKeyRouteHandlers {
   readonly onConfig: () => void
   readonly onToggleStreamVerbose: () => void
   readonly onReturnToLauncher: () => void
+  readonly onReloadUpdate?: () => void
   readonly onQuit: () => void
 }
 
@@ -328,6 +329,15 @@ export function routeExposureNavKey(data: string, handlers: NavKeyRouteHandlers)
   }
   if (matchesKey(data, Key.escape)) {
     handlers.onEscape()
+    return
+  }
+
+  if (
+    !isKeyRelease(data) &&
+    handlers.state.updateNotice?.kind === 'staged' &&
+    (matchesKey(data, Key.shift('u')) || decodePrintableKey(data) === 'U')
+  ) {
+    handlers.onReloadUpdate?.()
     return
   }
 

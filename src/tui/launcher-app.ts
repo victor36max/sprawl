@@ -44,7 +44,8 @@ import {
   type ExposureThemeOptions,
 } from './theme'
 import { resolveInitialAppearanceForAutoMode, TerminalThemeController } from './theme-detect'
-import { resolveViewportBreakpoint, type RunMode } from './types'
+import { formatTopBarUpdateBadge } from './top-strip'
+import { resolveViewportBreakpoint, type RunMode, type UpdateNoticeView } from './types'
 import { VirtualTerminal } from './virtual-terminal'
 
 export interface ExposureLauncherOptions {
@@ -63,6 +64,7 @@ export interface ExposureLauncherOptions {
   ) => string | void | Promise<string | void>
   readonly onPersistTheme?: (theme: ThemeMode) => string | void | Promise<string | void>
   readonly discoverModels?: DiscoverModelsFn
+  readonly updateNotice?: UpdateNoticeView | null
   readonly onAction?: (action: LauncherAction) => void
 }
 
@@ -82,6 +84,7 @@ class LauncherTopStripComponent implements Component {
   private readonly workspaceLabel: string
   private readonly workspaceMode: RunMode
   private readonly detectedCount: number
+  private updateNotice: UpdateNoticeView | null
   private cachedWidth: number | undefined
   private cachedLines: readonly string[] | undefined
 
@@ -90,11 +93,25 @@ class LauncherTopStripComponent implements Component {
     workspaceLabel: string,
     workspaceMode: RunMode,
     detectedCount: number,
+    updateNotice: UpdateNoticeView | null = null,
   ) {
     this.theme = theme
     this.workspaceLabel = workspaceLabel
     this.workspaceMode = workspaceMode
     this.detectedCount = detectedCount
+    this.updateNotice = updateNotice
+  }
+
+  setUpdateNotice(notice: UpdateNoticeView | null): void {
+    if (
+      this.updateNotice?.kind === notice?.kind &&
+      this.updateNotice?.version === notice?.version &&
+      this.updateNotice?.upgradeHint === notice?.upgradeHint
+    ) {
+      return
+    }
+    this.updateNotice = notice
+    this.invalidate()
   }
 
   invalidate(): void {
@@ -110,19 +127,31 @@ class LauncherTopStripComponent implements Component {
     const { theme } = this
     const breakpoint = resolveViewportBreakpoint(safeWidth)
     const modeLabel = this.workspaceMode === 'repo' ? 'REPO' : 'NON-REPO'
+    const fullBadge = formatTopBarUpdateBadge(this.updateNotice, theme, 'full')
+    const compactBadge = formatTopBarUpdateBadge(this.updateNotice, theme, 'compact')
 
     let line: string
     if (breakpoint === 'narrow') {
       const left = ` ${theme.style('SPRAWL', 'Z10', undefined, { bold: true })} ${theme.style('LAUNCHER', 'Z8')}`
-      const right = `${theme.style(modeLabel, 'Z9')} ${theme.style(`CLIs:${String(this.detectedCount)}`, 'Z10', undefined, { bold: true })} `
+      const badgePrefix = compactBadge.length > 0 ? `${compactBadge} ` : ''
+      const right = `${badgePrefix}${theme.style(modeLabel, 'Z9')} ${theme.style(`CLIs:${String(this.detectedCount)}`, 'Z10', undefined, { bold: true })} `
       line = theme.alignLeftRight(left, right, safeWidth, 'Z2')
     } else if (breakpoint === 'medium') {
       const left = ` ${theme.zoneSwatch()} ${theme.style('SPRAWL', 'Z10', undefined, { bold: true })} ${theme.style('·', 'Z6')} ${theme.style('LAUNCHER', 'Z10')}`
-      const right = `${theme.style(modeLabel, 'Z8')}  ${theme.style(`CLIs ${String(this.detectedCount)}`, 'Z10', undefined, { bold: true })}  ${theme.style(this.workspaceLabel, 'Z9')} `
+      const buildMediumRight = (badge: string): string => {
+        const badgePrefix = badge.length > 0 ? `${badge}  ` : ''
+        return `${badgePrefix}${theme.style(modeLabel, 'Z8')}  ${theme.style(`CLIs ${String(this.detectedCount)}`, 'Z10', undefined, { bold: true })}  ${theme.style(this.workspaceLabel, 'Z9')} `
+      }
+      const fullRight = buildMediumRight(fullBadge)
+      const right =
+        fullBadge.length > 0 && visibleWidth(fullRight) > safeWidth - 20
+          ? buildMediumRight(compactBadge)
+          : fullRight
       line = theme.alignLeftRight(left, right, safeWidth, 'Z2')
     } else {
       const left = ` ${theme.zoneSwatch()}  ${theme.style('SPRAWL', 'Z10', undefined, { bold: true })} ${theme.style('·', 'Z6')} ${theme.style('LAUNCHER', 'Z10', undefined, { bold: true })}`
-      const right = `${theme.style('MODE', 'Z8')} ${theme.style(modeLabel, 'Z10', undefined, { bold: true })}   ${theme.style('HARNESSES', 'Z8')} ${theme.style(String(this.detectedCount), 'Z10', undefined, { bold: true })}   ${theme.style(this.workspaceLabel, 'Z9')} `
+      const badgePrefix = fullBadge.length > 0 ? `${fullBadge}   ` : ''
+      const right = `${badgePrefix}${theme.style('MODE', 'Z8')} ${theme.style(modeLabel, 'Z10', undefined, { bold: true })}   ${theme.style('HARNESSES', 'Z8')} ${theme.style(String(this.detectedCount), 'Z10', undefined, { bold: true })}   ${theme.style(this.workspaceLabel, 'Z9')} `
       line = theme.alignLeftRight(left, right, safeWidth, 'Z2')
     }
 
@@ -501,6 +530,7 @@ export class ExposureLauncherTui {
   readonly resumePickerScrollView: ScrollView
 
   private activeTab: LauncherTab
+  private updateNotice: UpdateNoticeView | null
   private readonly recentCount: number
   private readonly topStrip: LauncherTopStripComponent
   private readonly tabBar: LauncherTabBarComponent
@@ -536,6 +566,7 @@ export class ExposureLauncherTui {
       appearance: initialAppearance,
     })
     this.activeTab = options.initialTab ?? 'new-run'
+    this.updateNotice = options.updateNotice ?? null
     this.recentCount = options.recentRuns.length
     this.onAction = options.onAction
 
@@ -548,6 +579,7 @@ export class ExposureLauncherTui {
       options.workspaceLabel,
       options.workspaceMode,
       options.draft.detectedHarnesses.length,
+      this.updateNotice,
     )
     this.tabBar = new LauncherTabBarComponent(this.activeTab, options.recentRuns.length, this.theme)
     const clickableTabBar = new MouseRegion(this.tabBar, (event) => {
@@ -747,6 +779,18 @@ export class ExposureLauncherTui {
 
   getActiveTab(): LauncherTab {
     return this.activeTab
+  }
+
+  getUpdateNotice(): UpdateNoticeView | null {
+    return this.updateNotice
+  }
+
+  setUpdateNotice(notice: UpdateNoticeView | null): void {
+    this.updateNotice = notice
+    this.topStrip.setUpdateNotice(notice)
+    if (this.started) {
+      this.tui.requestRender()
+    }
   }
 
   getThemePreference(): ExposureThemeMode {
@@ -981,8 +1025,16 @@ export class ExposureLauncherTui {
     const inTextEntry =
       (this.activeTab === 'new-run' && this.configurator.isTextInputActive()) ||
       (this.activeTab === 'recent-runs' && this.resumePicker.isFollowUpInputOpen())
-    if (!inTextEntry) {
+    const inModalOrSubmenu = this.activeTab === 'new-run' && this.configurator.hasActiveSubmenu()
+    if (!inTextEntry && !inModalOrSubmenu && !isKeyRelease(data)) {
       const printable = decodePrintableKey(data) ?? data
+      if (
+        this.updateNotice?.kind === 'staged' &&
+        (matchesKey(data, Key.shift('u')) || printable === 'U')
+      ) {
+        this.complete({ kind: 'reload' })
+        return
+      }
       if (printable === '1') {
         this.selectTab('new-run')
         return

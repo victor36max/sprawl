@@ -26,6 +26,7 @@ import {
   validateLauncherDraft,
   VirtualTerminal,
 } from '@/tui/index'
+import { writeUpdateState } from '@/updater/index'
 
 const tempDirs: string[] = []
 
@@ -1383,5 +1384,49 @@ describe('cli/launcher', () => {
 
     expect(res.exitCode).toBe(1)
     expect(res.stderr.trim().length).toBeGreaterThan(0)
+  })
+
+  it('reloads updated sprawl executable from Launcher on U when update is staged and propagates child exit code', async () => {
+    const root = makeTempDir('sprawl-launcher-reload-')
+    const projectDir = join(root, 'project')
+    const homeDir = join(root, 'home')
+    mkdirSync(projectDir, { recursive: true })
+    mkdirSync(homeDir, { recursive: true })
+
+    writeUpdateState(
+      {
+        last_checked_at: new Date().toISOString(),
+        latest_version: '9.9.9',
+        staged_version: '9.9.9',
+        channel: 'standalone',
+        last_error: null,
+      },
+      homeDir,
+    )
+
+    const relaunchCalls: Array<{ readonly args: readonly string[]; readonly cwd?: string }> = []
+    const term = new VirtualTerminal({ columns: 120, rows: 34 })
+    const res = await executeLauncherCommand({
+      cwd: projectDir,
+      homeDir,
+      terminal: term,
+      detectAvailable: () => ['agy'],
+      discoverModels: async () => [],
+      env: { SPRAWL_NO_AUTO_UPDATE: '1' },
+      relaunchExecutable: async (args, opts) => {
+        relaunchCalls.push({ args, ...(opts?.cwd !== undefined ? { cwd: opts.cwd } : {}) })
+        return 42
+      },
+      onLauncherCreated: () => {
+        queueMicrotask(() => {
+          term.sendInput('\t') // leave prompt input -> settings focus
+          term.sendInput('U') // trigger immediate one-key reload
+        })
+      },
+    })
+
+    expect(res.exitCode).toBe(42)
+    expect(res.navigationAction).toBe('reload')
+    expect(relaunchCalls).toEqual([{ args: [], cwd: projectDir }])
   })
 })

@@ -91,6 +91,8 @@ const buildArgs = [
   'build',
   entry,
   '--compile',
+  '--define',
+  'SPRAWL_STANDALONE_BUILD=true',
   ...(target !== undefined ? [`--target=${target}`] : []),
   '--outfile',
   outfile,

@@ -1,7 +1,18 @@
+import type { InstallChannel } from 'cli-ota'
 import { requiresProfileCommand, type HarnessKind, type ThemeMode } from '@/config/index'
 import type { ExposureAppearance, ExposureColorMode } from '@/tui/theme'
 
 export type DoctorCheckStatus = 'ok' | 'warn' | 'fail'
+
+export interface DoctorUpdateReport {
+  readonly currentVersion: string
+  readonly channel: InstallChannel
+  readonly status: 'current' | 'available' | 'staged' | 'skipped' | 'offline'
+  readonly latestVersion: string | null
+  readonly stagedVersion: string | null
+  readonly detail: string
+  readonly upgradeHint: string | null
+}
 
 export interface DoctorSqliteReport {
   readonly status: DoctorCheckStatus
@@ -106,6 +117,7 @@ export interface DoctorReport {
   readonly exitCode: 0 | 1
   readonly checkedAt: string
   readonly runtime: DoctorRuntimeReport
+  readonly update?: DoctorUpdateReport
   readonly harnesses: readonly DoctorHarnessReport[]
   readonly pool: DoctorPoolReport
   readonly workspace: DoctorWorkspaceReport
@@ -231,6 +243,18 @@ export function formatDoctorReport(report: DoctorReport): string {
   lines.push(
     `  [OK] Terminal: ${termInfo.isTty ? 'TTY' : 'non-TTY'} · ${colorDesc}${termInfo.term ? ` · TERM=${termInfo.term}` : ''}`,
   )
+  if (report.update !== undefined) {
+    const updateStatus: DoctorCheckStatus =
+      report.update.status === 'available' || report.update.status === 'staged'
+        ? 'warn'
+        : report.update.status === 'offline'
+          ? 'warn'
+          : 'ok'
+    lines.push(`  ${statusTag(updateStatus)} Version: ${report.update.detail}`)
+    if (report.update.upgradeHint !== null) {
+      lines.push(`         hint: ${report.update.upgradeHint}`)
+    }
+  }
   lines.push('')
 
   // Harnesses & Profiles

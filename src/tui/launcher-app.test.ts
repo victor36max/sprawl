@@ -1356,6 +1356,98 @@ describe('ExposureLauncherTui', () => {
       }
     }
   })
+
+  it('renders top-bar update badge and triggers one-key U reload only when staged and outside text inputs/submenus', () => {
+    for (const color of ['truecolor', 'none'] as const) {
+      for (const width of [60, 90, 140]) {
+        const term = new VirtualTerminal({ columns: width, rows: 30 })
+        const app = new ExposureLauncherTui({
+          draft: makeDraft(),
+          recentRuns: [],
+          workspaceLabel: 'sprawl',
+          workspaceMode: 'repo',
+          terminal: term,
+          themeOptions: { color },
+          updateNotice: { kind: 'staged', version: '0.34.0' },
+          onSaveDefaults: () => {},
+        })
+        const topLine = app.renderFrame(width, 30)[0] ?? ''
+        expect(visibleWidth(topLine)).toBeLessThanOrEqual(width)
+        const plain = stripTerminalSequences(topLine)
+        expect(plain).toContain('0.34.0')
+        expect(plain).toContain(color === 'none' ? '[U]' : 'U')
+        if (width === 140) {
+          expect(plain).toContain('↑ v0.34.0 ready')
+          expect(plain).toContain('reload')
+        }
+        app.stop()
+      }
+    }
+
+    // 1. Inside prompt text input: typing 'U' inserts text rather than reloading
+    const actions: LauncherAction[] = []
+    const term1 = new VirtualTerminal({ columns: 120, rows: 30 })
+    const app1 = new ExposureLauncherTui({
+      draft: makeDraft(),
+      recentRuns: [],
+      workspaceLabel: 'sprawl',
+      workspaceMode: 'repo',
+      terminal: term1,
+      updateNotice: { kind: 'staged', version: '0.34.0' },
+      onSaveDefaults: () => {},
+      onAction: (action) => actions.push(action),
+    })
+    app1.start()
+    term1.sendInput('U')
+    expect(actions).toEqual([])
+    expect(app1.configurator.getDraft().prompt).toContain('U')
+
+    // 2. Tab to settings (not in text input) -> pressing 'U' reloads!
+    term1.sendInput('\t')
+    term1.sendInput('U')
+    expect(actions).toEqual([{ kind: 'reload' }])
+    app1.stop()
+
+    // 3. When updateNotice is 'available' (not staged) or null -> 'U' does nothing
+    const actions2: LauncherAction[] = []
+    const term2 = new VirtualTerminal({ columns: 120, rows: 30 })
+    const app2 = new ExposureLauncherTui({
+      draft: makeDraft(),
+      recentRuns: [],
+      workspaceLabel: 'sprawl',
+      workspaceMode: 'repo',
+      terminal: term2,
+      updateNotice: { kind: 'available', version: '0.35.0' },
+      onSaveDefaults: () => {},
+      onAction: (action) => actions2.push(action),
+    })
+    app2.start()
+    term2.sendInput('\t')
+    term2.sendInput('U')
+    expect(actions2).toEqual([])
+    app2.stop()
+
+    // 4. Inside a configurator submenu -> 'U' is ignored
+    const actions3: LauncherAction[] = []
+    const term3 = new VirtualTerminal({ columns: 120, rows: 30 })
+    const app3 = new ExposureLauncherTui({
+      draft: makeDraft(),
+      recentRuns: [],
+      workspaceLabel: 'sprawl',
+      workspaceMode: 'repo',
+      terminal: term3,
+      updateNotice: { kind: 'staged', version: '0.34.0' },
+      onSaveDefaults: () => {},
+      onAction: (action) => actions3.push(action),
+    })
+    app3.start()
+    term3.sendInput('\t')
+    term3.sendInput('\r') // open submenu
+    expect(app3.configurator.hasActiveSubmenu()).toBe(true)
+    term3.sendInput('U')
+    expect(actions3).toEqual([])
+    app3.stop()
+  })
 })
 
 function extractOsc52Clipboard(raw: string): string | undefined {

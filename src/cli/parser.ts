@@ -1,5 +1,4 @@
 import {
-  DEFAULT_RUN_CONFIG,
   DurationParseError,
   HEADLESS_FORMATS,
   THEME_MODES,
@@ -10,6 +9,7 @@ import {
   type ThemeMode,
   type WorkspaceModeOption,
 } from '@/config'
+export { formatCommandHelp } from './help'
 
 export const CLI_COMMANDS = [
   'run',
@@ -18,6 +18,7 @@ export const CLI_COMMANDS = [
   'status',
   'inspect',
   'doctor',
+  'update',
   'ctl',
 ] as const
 export type CliCommandName = (typeof CLI_COMMANDS)[number]
@@ -79,6 +80,12 @@ export interface ParsedDoctorCommand {
   readonly json: boolean
 }
 
+export interface ParsedUpdateCommand {
+  readonly kind: 'update'
+  readonly check: boolean
+  readonly json: boolean
+}
+
 export interface ParsedCtlCommand {
   readonly kind: 'ctl'
   readonly args: readonly string[]
@@ -93,6 +100,7 @@ export type ParsedCliCommand =
   | ParsedStatusCommand
   | ParsedInspectCommand
   | ParsedDoctorCommand
+  | ParsedUpdateCommand
   | ParsedCtlCommand
 
 export class CliParseError extends Error {
@@ -142,25 +150,6 @@ const RUN_STRING_VALUE_FLAGS = new Set([
   '--format',
   '--follow-up',
 ])
-
-const RUN_OPTION_LINES: readonly string[] = [
-  `  -n, --max-branch, --branch-factor <N>  Max children per expansion, parent chooses 1..N (default: ${String(DEFAULT_RUN_CONFIG.branchFactor)})`,
-  `  --max-depth <D>              Maximum tree depth, root a0 is 0 (default: ${String(DEFAULT_RUN_CONFIG.maxDepth)})`,
-  `  --max-agents <M>             Hard cap on total spawned agents (default: ${String(DEFAULT_RUN_CONFIG.maxAgents)})`,
-  `  --max-concurrent <C>         Max concurrent active agent processes (default: ${String(DEFAULT_RUN_CONFIG.maxConcurrent)})`,
-  '  --max-time <duration>        Optional wall-clock timeout (e.g. 90s, 60m, 4h)',
-  '  --max-cost <usd>             Optional spend cap in USD',
-  `  --workspace-mode <mode>      auto | worktree | shared | sandbox (default: ${DEFAULT_RUN_CONFIG.workspaceMode})`,
-  `  --theme <auto|dark|light>    Terminal TUI theme appearance (default: ${DEFAULT_RUN_CONFIG.theme})`,
-  '  --pool <profiles...>         Ordered CLI profile names to distribute across cohorts',
-  '  --model <profile>=<model>    Override model for a harness profile (repeatable)',
-  '  --thinking, --effort <profile>=<level>  Override thinking/effort level for a profile (repeatable)',
-  '  --sandbox, --no-sandbox      Restrict shell/network permissions on child CLIs',
-  '  --headless, --no-headless    Structured non-interactive output instead of TUI',
-  '  --output <dir>               Target directory for artifact export and SPRAWL_REPORT.md',
-  '  --format <json|text>         Headless output format (default: json)',
-  '  --json                       Emit structured JSON output',
-]
 
 function countPositionalsAfter(args: readonly string[], startIndex: number): number {
   let count = 0
@@ -941,6 +930,53 @@ function parseDoctor(args: readonly string[]): ParsedHelpCommand | ParsedDoctorC
   }
 }
 
+function parseUpdate(args: readonly string[]): ParsedHelpCommand | ParsedUpdateCommand {
+  let check = false
+  let json = false
+
+  for (const token of args) {
+    if (token === '--') {
+      throw new CliParseError(
+        'Unexpected positional separator "--" for "sprawl update". Run "sprawl update --help" for usage.',
+        'update',
+      )
+    }
+    if (!isOptionLike(token)) {
+      throw new CliParseError(
+        `Unexpected positional argument "${token}" for "sprawl update". Run "sprawl update --help" for usage.`,
+        'update',
+      )
+    }
+
+    const { flag, inlineValue } = splitOptionToken(token)
+    switch (flag) {
+      case '-h':
+      case '--help':
+        rejectInlineValue(flag, inlineValue, 'update')
+        return { kind: 'help', command: 'update' }
+      case '--check':
+        rejectInlineValue(flag, inlineValue, 'update')
+        check = true
+        break
+      case '--json':
+        rejectInlineValue(flag, inlineValue, 'update')
+        json = true
+        break
+      default:
+        throw new CliParseError(
+          `Unknown option "${flag}" for "sprawl update". Run "sprawl update --help" for usage.`,
+          'update',
+        )
+    }
+  }
+
+  return {
+    kind: 'update',
+    check,
+    json,
+  }
+}
+
 export function isBareCliInvocation(argv: readonly string[]): boolean {
   return argv.length === 0
 }
@@ -1020,123 +1056,11 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliCommand {
   if (firstArg === 'doctor') {
     return parseDoctor(rest)
   }
+  if (firstArg === 'update') {
+    return parseUpdate(rest)
+  }
   if (firstArg === 'ctl') {
     return { kind: 'ctl', args: rest }
   }
   return parseInspect(rest)
-}
-
-export function formatCommandHelp(
-  cliName: string,
-  version: string,
-  command?: CliCommandName,
-): string {
-  const header = `${cliName} ${version} — token-insensitive CLI metaharness for recursive multi-agent swarms`
-
-  if (command === 'run' || command === 'resume' || command === 'follow-up') {
-    const usageLine =
-      command === 'run'
-        ? `  ${cliName} run "<problem prompt>" [options]`
-        : command === 'resume'
-          ? `  ${cliName} resume <run-id> [options]`
-          : `  ${cliName} follow-up <run-id> "<follow-up prompt>" [options]`
-
-    const extraLines =
-      command === 'resume'
-        ? [
-            '  --follow-up <prompt>         Reopen a completed/cancelled/failed run with a follow-up to a0',
-            '  --add-agents <N>             Add N agents to max-agents cap for follow-up sprawl',
-          ]
-        : command === 'follow-up'
-          ? ['  --add-agents <N>             Add N agents to max-agents cap for follow-up sprawl']
-          : []
-
-    return [
-      header,
-      '',
-      'Usage:',
-      usageLine,
-      '',
-      'Options:',
-      ...extraLines,
-      ...RUN_OPTION_LINES,
-      '  -h, --help                   Show help for this command',
-    ].join('\n')
-  }
-
-  if (command === 'status') {
-    return [
-      header,
-      '',
-      'Usage:',
-      `  ${cliName} status [run-id] [--json]`,
-      '',
-      'Options:',
-      '  --json          Emit structured JSON output',
-      '  -h, --help      Show help for this command',
-    ].join('\n')
-  }
-
-  if (command === 'inspect') {
-    return [
-      header,
-      '',
-      'Usage:',
-      `  ${cliName} inspect <run-id> [--agent <id>] [--channel <name>] [--json]`,
-      '',
-      'Options:',
-      '  --agent <id>        Inspect a specific agent by ID',
-      '  --channel <name>    Inspect messages in a specific channel',
-      '  --json              Emit structured JSON output',
-      '  -h, --help          Show help for this command',
-    ].join('\n')
-  }
-
-  if (command === 'doctor') {
-    return [
-      header,
-      '',
-      'Usage:',
-      `  ${cliName} doctor [--json]`,
-      '',
-      'Description:',
-      '  Verify runtime, installed Harnesses/Profiles, active Pool, Workspace readiness, and config files.',
-      '',
-      'Options:',
-      '  --json          Emit structured JSON diagnostic report',
-      '  -h, --help      Show help for this command',
-    ].join('\n')
-  }
-
-  if (command === 'ctl') {
-    return [
-      header,
-      '',
-      'Usage:',
-      `  ${cliName} ctl <post-message|read-messages|spawn-children|prune-branch|complete-branch|propose-solution> [options]`,
-      '',
-      'Run "sprawl ctl --help" for full coordination CLI fallback usage.',
-    ].join('\n')
-  }
-
-  return [
-    header,
-    '',
-    'Usage:',
-    `  ${cliName} [--theme <auto|dark|light>]          Open interactive TUI Launcher (TTY)`,
-    `  ${cliName} run "<problem prompt>" [options]`,
-    `  ${cliName} resume <run-id> [--follow-up "<prompt>"] [options]`,
-    `  ${cliName} follow-up <run-id> "<follow-up prompt>" [--headless] [--add-agents <N>]`,
-    `  ${cliName} status [run-id] [--json]`,
-    `  ${cliName} inspect <run-id> [--agent <id>] [--channel <name>] [--json]`,
-    `  ${cliName} doctor [--json]`,
-    `  ${cliName} ctl <subcommand> [options]`,
-    '',
-    'Run Options:',
-    ...RUN_OPTION_LINES,
-    '',
-    'Global Options:',
-    '  -h, --help                   Show this help message',
-    '  -v, --version                Show version information',
-  ].join('\n')
 }

@@ -592,4 +592,39 @@ describe('parseCliArgs', () => {
       expect(() => parseCliArgs(bad)).toThrow(CliParseError)
     }
   })
+
+  it('parses sprawl update [--check] [--json] [--help] and rejects invalid arguments', () => {
+    expect(parseCliArgs(['update'])).toEqual({ kind: 'update', check: false, json: false })
+    expect(parseCliArgs(['update', '--check'])).toEqual({
+      kind: 'update',
+      check: true,
+      json: false,
+    })
+    expect(parseCliArgs(['update', '--json'])).toEqual({
+      kind: 'update',
+      check: false,
+      json: true,
+    })
+    expect(parseCliArgs(['update', '--check', '--json'])).toEqual({
+      kind: 'update',
+      check: true,
+      json: true,
+    })
+    expect(parseCliArgs(['update', '--help'])).toEqual({ kind: 'help', command: 'update' })
+    expect(parseCliArgs(['update', '-h'])).toEqual({ kind: 'help', command: 'update' })
+
+    expect(formatCommandHelp('sprawl', '0.33.0')).toContain('sprawl update [--check] [--json]')
+    expect(formatCommandHelp('sprawl', '0.33.0')).toContain('SPRAWL_NO_AUTO_UPDATE=1')
+    expect(formatCommandHelp('sprawl', '0.33.0', 'update')).toContain('--check')
+
+    for (const bad of [
+      ['update', 'extra'],
+      ['update', '--'],
+      ['update', '--check=true'],
+      ['update', '--json=1'],
+      ['update', '--unknown'],
+    ]) {
+      expect(() => parseCliArgs(bad)).toThrow(CliParseError)
+    }
+  })
 })

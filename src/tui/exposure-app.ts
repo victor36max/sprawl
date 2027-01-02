@@ -662,6 +662,20 @@ export class ExposureRecordTui {
     invokeCallback(this.actions.onReturnToLauncher?.())
   }
 
+  private requestReloadUpdate(): void {
+    if (
+      this.state.updateNotice?.kind !== 'staged' ||
+      this.isSettingsOverlayOpen() ||
+      this.isDiffOverlayOpen() ||
+      this.pruneConfirmBar.isOpen() ||
+      this.returnConfirmBar.isOpen()
+    ) {
+      return
+    }
+    this.stop(false)
+    invokeCallback(this.actions.onReloadUpdate?.())
+  }
+
   private maybeRingPendingQuestionBell(state: ExposureState): void {
     const res = resolvePendingQuestionBellTransition({
       state,
@@ -1166,6 +1180,7 @@ export class ExposureRecordTui {
         this.toggleStreamVerbose()
       },
       onReturnToLauncher: () => this.triggerReturnOrConfirm(),
+      onReloadUpdate: () => this.requestReloadUpdate(),
       onQuit: () => this.shutdown('user_quit'),
     })
   }

@@ -90,7 +90,15 @@ function buildNodeBundle(entryRelative: string, outRelative: string): string {
 
   execFileSync(
     'bun',
-    ['build', entryPath, '--target=node', '--format=esm', `--outfile=${outPath}`],
+    [
+      'build',
+      entryPath,
+      '--target=node',
+      '--format=esm',
+      '--define',
+      'SPRAWL_STANDALONE_BUILD=false',
+      `--outfile=${outPath}`,
+    ],
     {
       cwd: repoRoot,
       stdio: 'inherit',

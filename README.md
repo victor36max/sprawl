@@ -23,6 +23,10 @@ Standalone binaries for macOS (`arm64`, `x64`) and Linux (`x64`, `arm64`) are al
 sprawl doctor
 sprawl doctor --json
 
+# Check for or install sprawl updates
+sprawl update --check
+sprawl update
+
 # Open the interactive TUI Launcher & Run Configurator in a TTY
 sprawl
 
@@ -54,8 +58,16 @@ sprawl inspect <run-id> --channel findings --json
 - `sprawl follow-up <run-id> "<prompt>" [options]` — Continue a completed/failed run with root lead `a0` (`--add-agents <N>`).
 - `sprawl status [run-id] [--json]` — List runs or inspect summary status for a specific run.
 - `sprawl inspect <run-id> [--agent <id>] [--channel <name>] [--json]` — Inspect agent lineage, messages, and proposals.
-- `sprawl doctor [--json]` — Run a non-destructive preflight check across runtime, installed Harnesses/Profiles, active Pool, Workspace readiness, and config files.
+- `sprawl doctor [--json]` — Run a non-destructive preflight check across runtime, version/update status, installed Harnesses/Profiles, active Pool, Workspace readiness, and config files.
+- `sprawl update [--check] [--json]` — Check for or install `sprawl` updates (SHA-256 verified atomic binary swap for standalone macOS/Linux binaries, or pinned global package upgrade for verified global `npm`/`bun`/`pnpm` installs).
 - `sprawl ctl <subcommand>` / `sprawl-ctl <subcommand>` — CLI fallback mirroring `sprawl` MCP coordination tools (`post-message`, `read-messages`, `spawn-children`, `complete-branch`, `prune-branch`, `propose-solution`, `inspect-branch`, `cherry-pick-branch`).
+
+### Automatic Updates & One-Key TUI Reload
+
+Interactive TUI sessions (`sprawl`, `sprawl run`, `sprawl resume`, `sprawl follow-up`) check for updates in the background at most once every 4 hours (and refresh every 30 minutes while open) for standalone binaries and verified global `npm`, `bun`, or `pnpm` installs.
+
+- When an update is staged, the top bar displays `↑ vX.Y.Z ready · U reload`. Press `U` outside text inputs and modals to cleanly reload the Launcher or pause and immediately relaunch `sprawl resume <run-id>` on the updated executable.
+- Set `SPRAWL_NO_AUTO_UPDATE=1` (or `CI=1`) to disable automatic background update checks. Run `sprawl update` at any time to update explicitly.
 
 ### Branch Inspection & Composition (`sprawl ctl`)
 

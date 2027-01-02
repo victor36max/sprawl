@@ -638,6 +638,51 @@ describe('TopZoneStripComponent & UrgencyBandComponent', () => {
       }
     }
   })
+
+  it('renders restrained staged and available update badges across 60/90/140 cols and NO_COLOR', () => {
+    const truecolorTheme = createExposureTheme({ color: 'truecolor' })
+    const noColorTheme = createExposureTheme({ color: 'none' })
+    const { r, g, b } = colorToRgb(truecolorTheme.colors.FILTRATION)
+    const filtrationRgb = `${String(r)};${String(g)};${String(b)}`
+
+    const stagedState = makeState({
+      updateNotice: { kind: 'staged', version: '0.34.0' },
+    })
+    for (const theme of [truecolorTheme, noColorTheme]) {
+      const strip = new TopZoneStripComponent(stagedState, theme)
+      for (const width of [60, 90, 140]) {
+        const line = strip.render(width)[0] ?? ''
+        expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+        const plain = stripTerminalSequences(line)
+        expect(plain).toContain('0.34.0')
+        expect(plain).toContain(theme.isNoColor ? '[U]' : 'U')
+        if (width === 140) {
+          expect(plain).toContain('↑ v0.34.0 ready')
+          expect(plain).toContain('reload')
+        }
+      }
+    }
+
+    // Available (non-staged) badge stays passive neutral (no FILTRATION accent)
+    const availableState = makeState({
+      updateNotice: { kind: 'available', version: '0.35.0' },
+    })
+    for (const theme of [truecolorTheme, noColorTheme]) {
+      const strip = new TopZoneStripComponent(availableState, theme)
+      for (const width of [60, 90, 140]) {
+        const line = strip.render(width)[0] ?? ''
+        expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+        if (!theme.isNoColor) {
+          expect(line).not.toContain(filtrationRgb)
+        }
+        const plain = stripTerminalSequences(line)
+        expect(plain).toContain('0.35.0')
+        if (width === 140) {
+          expect(plain).toContain('↑ v0.35.0 available')
+        }
+      }
+    }
+  })
 })
 
 function makeUrgencyMouse(x: number, type: 'click' | 'press' | 'drag' = 'click') {

@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto'
 import { resolve } from 'node:path'
 import type { Terminal } from '@earendil-works/pi-tui'
+import packageJson from '../../package.json' with { type: 'json' }
 import {
   createDriverRegistry,
   type CliDriver,
@@ -36,7 +37,16 @@ import type {
   ExposureThemeMode,
   ExposureThemeOptions,
   SignalTarget,
+  UpdateNoticeView,
 } from '@/tui/index'
+import {
+  createTuiUpdatePoller,
+  registerActiveRun,
+  relaunchUpdatedExecutable,
+  type InstallChannelDetection,
+  type PassiveUpdateNotice,
+  type RelaunchExecutableFn,
+} from '@/updater/index'
 import {
   createWorkspaceManager,
   detectWorkspace,
@@ -69,6 +79,11 @@ export interface ExecuteCliRunOptions {
   readonly synthesizeChildren?: SwarmOrchestratorOptions['synthesizeChildren']
   readonly promotionStrategy?: RepoPromotionStrategy
   readonly env?: Readonly<Record<string, string>>
+  readonly relaunchExecutable?: RelaunchExecutableFn
+  readonly disableAutoUpdate?: boolean
+  readonly updatePollIntervalMs?: number
+  readonly updateChannelInfo?: InstallChannelDetection
+  readonly updateFetchImpl?: typeof fetch
   readonly onOrchestratorCreated?: (orchestrator: SwarmOrchestrator) => void
   readonly onTuiCreated?: (bridge: TuiOrchestratorBridge) => void
 }
@@ -262,6 +277,17 @@ function formatRuntimeError(error: unknown): string {
   return `${error instanceof Error ? error.message : String(error)}\n`
 }
 
+function toUpdateNoticeView(notice: PassiveUpdateNotice | null): UpdateNoticeView | null {
+  if (notice === null) {
+    return null
+  }
+  return {
+    kind: notice.kind,
+    version: notice.version,
+    ...(notice.upgradeHint !== undefined ? { upgradeHint: notice.upgradeHint } : {}),
+  }
+}
+
 async function runOrchestratorWithUi(params: {
   readonly runId: string
   readonly prompt?: string
@@ -287,6 +313,56 @@ async function runOrchestratorWithUi(params: {
     options,
   } = params
   const useHeadless = shouldUseHeadless(command, config, options)
+  const unregisterActiveRun = registerActiveRun(
+    runId,
+    options.homeDir !== undefined ? { homeDir: options.homeDir } : {},
+  )
+
+  try {
+    return await executeOrchestratorWithUiBody({
+      runId,
+      ...(prompt !== undefined ? { prompt } : {}),
+      resume,
+      ...(followUp !== undefined ? { followUp } : {}),
+      store,
+      detection,
+      runDirPath,
+      config,
+      command,
+      options,
+      useHeadless,
+    })
+  } finally {
+    unregisterActiveRun()
+  }
+}
+
+async function executeOrchestratorWithUiBody(params: {
+  readonly runId: string
+  readonly prompt?: string
+  readonly resume: boolean
+  readonly followUp?: { readonly message: string; readonly addAgents?: number }
+  readonly store: SprawlStore
+  readonly detection: WorkspaceDetection
+  readonly runDirPath: string
+  readonly config: ResolvedRunConfig
+  readonly command: ParsedRunCommand | ParsedResumeCommand | ParsedFollowUpCommand
+  readonly options: ExecuteCliRunOptions
+  readonly useHeadless: boolean
+}): Promise<ExecuteCliRunResult> {
+  const {
+    runId,
+    prompt,
+    resume,
+    followUp,
+    store,
+    detection,
+    runDirPath,
+    config,
+    command,
+    options,
+    useHeadless,
+  } = params
 
   let bufferedStdout = ''
   let bufferedStderr = ''
@@ -428,6 +504,27 @@ async function runOrchestratorWithUi(params: {
         }
 
   let tuiBridge: TuiOrchestratorBridge | null = null
+  const updatePoller =
+    options.disableAutoUpdate === true
+      ? null
+      : createTuiUpdatePoller({
+          currentVersion: packageJson.version,
+          ...(options.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
+          ...(options.env !== undefined ? { env: options.env } : {}),
+          isTty: true,
+          headless: false,
+          command: command.kind,
+          ...(options.updateChannelInfo !== undefined
+            ? { channelInfo: options.updateChannelInfo }
+            : {}),
+          ...(options.updateFetchImpl !== undefined ? { fetchImpl: options.updateFetchImpl } : {}),
+          ...(options.updatePollIntervalMs !== undefined
+            ? { pollIntervalMs: options.updatePollIntervalMs }
+            : {}),
+          onNoticeChange: (notice) => {
+            tuiBridge?.setUpdateNotice(toUpdateNoticeView(notice))
+          },
+        })
 
   try {
     tuiBridge = new TuiOrchestratorBridge({
@@ -440,6 +537,7 @@ async function runOrchestratorWithUi(params: {
       ...(options.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
       ...(options.terminal !== undefined ? { terminal: options.terminal } : {}),
       ...(options.canReturnToLauncher === true ? { canReturnToLauncher: true } : {}),
+      initialUpdateNotice: toUpdateNoticeView(updatePoller?.getNotice() ?? null),
       themeOptions: tuiThemeOptions,
       ...(options.initialDetectedAppearance !== undefined
         ? { initialDetectedAppearance: options.initialDetectedAppearance }
@@ -461,6 +559,18 @@ async function runOrchestratorWithUi(params: {
         : await orchestrator.start()
 
     for (;;) {
+      if (tuiBridge.getNavigationAction() === 'reload') {
+        tuiBridge.finish(result, false)
+        return {
+          exitCode: 0,
+          stdout: bufferedStdout,
+          stderr: bufferedStderr,
+          runId: result.run.id,
+          orchestratorResult: result,
+          ...buildTuiReturnMeta(tuiBridge, 'reload'),
+        }
+      }
+
       if (tuiBridge.getNavigationAction() === 'launcher') {
         tuiBridge.finish(result, false)
         return {
@@ -487,6 +597,17 @@ async function runOrchestratorWithUi(params: {
 
       tuiBridge.enterPostCompletion(result)
       const nextAction = await tuiBridge.waitForPostCompletionAction()
+      if (nextAction.kind === 'reload') {
+        tuiBridge.finish(result, false)
+        return {
+          exitCode: 0,
+          stdout: bufferedStdout,
+          stderr: bufferedStderr,
+          runId: result.run.id,
+          orchestratorResult: result,
+          ...buildTuiReturnMeta(tuiBridge, 'reload'),
+        }
+      }
       if (nextAction.kind === 'launcher') {
         tuiBridge.finish(result, false)
         return {
@@ -523,6 +644,7 @@ async function runOrchestratorWithUi(params: {
       runId,
     }
   } finally {
+    updatePoller?.stop()
     tuiBridge?.detach()
   }
 }
@@ -561,8 +683,9 @@ export async function executeRunCommand(
       runId,
     }
   }
+  let result: ExecuteCliRunResult
   try {
-    return await runOrchestratorWithUi({
+    result = await runOrchestratorWithUi({
       runId,
       prompt: command.prompt,
       resume: false,
@@ -576,6 +699,23 @@ export async function executeRunCommand(
   } finally {
     store.close()
   }
+
+  if (result.navigationAction === 'reload' && result.runId !== undefined) {
+    const relaunch = options.relaunchExecutable ?? relaunchUpdatedExecutable
+    const exitCode = await relaunch(['resume', result.runId], {
+      cwd,
+      ...(options.env !== undefined ? { env: options.env } : {}),
+    })
+    return {
+      exitCode,
+      stdout: '',
+      stderr: '',
+      runId: result.runId,
+      navigationAction: 'reload',
+    }
+  }
+
+  return result
 }
 
 async function executePersistedRunCommand(params: {
@@ -620,6 +760,7 @@ async function executePersistedRunCommand(params: {
       runId,
     }
   }
+  let result: ExecuteCliRunResult
   try {
     const existingRun = store.getRun(runId)
     if (existingRun === null) {
@@ -643,7 +784,7 @@ async function executePersistedRunCommand(params: {
       }
     }
 
-    return await runOrchestratorWithUi({
+    result = await runOrchestratorWithUi({
       runId: existingRun.id,
       resume: true,
       ...(followUp !== undefined ? { followUp } : {}),
@@ -657,6 +798,23 @@ async function executePersistedRunCommand(params: {
   } finally {
     store.close()
   }
+
+  if (result.navigationAction === 'reload' && result.runId !== undefined) {
+    const relaunch = options.relaunchExecutable ?? relaunchUpdatedExecutable
+    const exitCode = await relaunch(['resume', result.runId], {
+      ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
+      ...(options.env !== undefined ? { env: options.env } : {}),
+    })
+    return {
+      exitCode,
+      stdout: '',
+      stderr: '',
+      runId: result.runId,
+      navigationAction: 'reload',
+    }
+  }
+
+  return result
 }
 
 export function executeResumeCommand(

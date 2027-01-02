@@ -1,3 +1,4 @@
+import { buildLiveCompletionSummary } from '@/cli/tui-projection'
 import {
   formatDurationMs,
   saveGlobalTheme,
@@ -6,14 +7,87 @@ import {
   type ConfigScope,
   type ResolvedRunConfig,
 } from '@/config/index'
-import type { RunRecord } from '@/store/index'
+import type { OrchestratorRunResult } from '@/orchestrator/index'
+import {
+  collectComposedSourceBranches,
+  resolveProposalPromotionAgentId,
+  type RunRecord,
+  type SprawlStore,
+} from '@/store/index'
 import type {
+  ChannelMessageView,
   CompletionSummaryView,
   ExposureState,
   ExposureThemeMode,
   LiveSettingsState,
   StreamEntryView,
+  UpdateNoticeView,
 } from '@/tui/index'
+
+export function areUpdateNoticesEqual(
+  a: UpdateNoticeView | null,
+  b: UpdateNoticeView | null,
+): boolean {
+  return a?.kind === b?.kind && a?.version === b?.version && a?.upgradeHint === b?.upgradeHint
+}
+
+export function pushBoundedLocalNotice(
+  notices: ChannelMessageView[],
+  message: ChannelMessageView,
+  maxNotices = 20,
+): void {
+  notices.push(message)
+  if (notices.length > maxNotices) {
+    notices.splice(0, notices.length - maxNotices)
+  }
+}
+
+export function removeEchoById(echoes: ChannelMessageView[], echoId: number): void {
+  const idx = echoes.findIndex((entry) => entry.id === echoId)
+  if (idx !== -1) {
+    echoes.splice(idx, 1)
+  }
+}
+
+export function reconcileEchoByBody(echoes: ChannelMessageView[], body: string): void {
+  const trimmed = body.trim()
+  const idx = echoes.findIndex((entry) => entry.body.trim() === trimmed)
+  if (idx !== -1) {
+    echoes.splice(idx, 1)
+  }
+}
+
+export function buildBridgeCompletionSummary(
+  store: SprawlStore,
+  result: OrchestratorRunResult,
+): CompletionSummaryView {
+  const outcome: CompletionSummaryView['outcome'] =
+    result.outcome === 'solved' || result.outcome === 'accepted'
+      ? 'completed'
+      : result.outcome === 'paused'
+        ? 'paused'
+        : result.outcome === 'cancelled'
+          ? 'cancelled'
+          : 'failed'
+  const promotionSourceId =
+    result.winnerProposal !== null
+      ? resolveProposalPromotionAgentId(result.winnerProposal)
+      : (result.winnerAgent?.id ?? null)
+  const composedFrom =
+    store.isOpen && promotionSourceId !== null
+      ? collectComposedSourceBranches(store, result.run.id, promotionSourceId)
+      : []
+  return buildLiveCompletionSummary({
+    runId: result.run.id,
+    outcome,
+    winnerAgent: result.winnerAgent,
+    winnerProposal: result.winnerProposal,
+    promotion: result.promotion,
+    reportPath: result.reportPath,
+    ...(composedFrom.length > 0 ? { composedFrom } : {}),
+    message: result.stopReason,
+  })
+}
 
 export function buildBootingExposureState(params: {
   readonly runId: string
@@ -21,6 +95,7 @@ export function buildBootingExposureState(params: {
   readonly streamEntries: readonly StreamEntryView[]
   readonly completion: CompletionSummaryView | null
   readonly canReturnToLauncher: boolean
+  readonly updateNotice?: UpdateNoticeView | null
 }): ExposureState {
   return {
     runId: params.runId,
@@ -41,6 +116,9 @@ export function buildBootingExposureState(params: {
     streamEntries: [...params.streamEntries],
     completion: params.completion,
     ...(params.canReturnToLauncher ? { canReturnToLauncher: true } : {}),
+    ...(params.updateNotice !== undefined && params.updateNotice !== null
+      ? { updateNotice: params.updateNotice }
+      : {}),
   }
 }
 
