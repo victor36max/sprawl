@@ -2209,7 +2209,7 @@ describe('TuiOrchestratorBridge', () => {
       reportPath: '/tmp/cont/SPRAWL_REPORT.md',
       checkpointNumber: 1,
     })
-    expect(bridge.app.getActiveTab()).toBe('channel')
+    expect(bridge.app.getActiveTab()).toBe('result')
     expect(bridge.app.getFocusMode()).toBe('composer')
     expect(bridge.app.getState().completion?.winnerSummary).toBe(
       'Implemented cache invalidation fix.',
@@ -3261,6 +3261,194 @@ describe('TuiOrchestratorBridge', () => {
     const screen = bridge.app.tui.getScreenLines().join('\n')
     expect(screen).toContain('src/index.ts')
     expect(screen).toContain('+export const v = 2')
+
+    bridge.stop(false)
+  })
+
+  it('echoes /dead-end and /finding whiteboard notes immediately in [1] Chat, delegates to postWhiteboardNote, and auto-switches once per deliverable_ready', async () => {
+    const store = createStore()
+    const created = store.createRun({
+      id: 'run-wb-bridge',
+      prompt: 'Whiteboard bridge lifecycle',
+      mode: 'repo',
+      rootPath: '/tmp/wb-bridge',
+      workspaceMode: 'worktree',
+      branchFactor: 2,
+      maxConcurrent: 3,
+      maxAgents: 6,
+      maxDepth: 2,
+    })
+    const a0 = store.createAgent({
+      id: 'a0',
+      runId: created.run.id,
+      parentId: null,
+      depth: 0,
+      role: 'worker',
+      harness: 'pi',
+      profileName: 'pi',
+      hypothesis: 'Lead',
+      angle: 'Coord',
+      workspacePath: '/tmp/wb-bridge/a0',
+      scopedChannelId: created.channels.rootScoped.id,
+    })
+    store.transitionAgentStatus('a0', 'running')
+
+    let resolveNote: (() => void) | undefined
+    const postedNotes: Array<{ kind: 'dead_end' | 'finding'; body: string }> = []
+    let emitEvent: ((event: OrchestratorEvent) => void) | undefined
+
+    const orchestrator: TuiBridgeOptions['orchestrator'] = {
+      onEvent: (listener) => {
+        emitEvent = listener
+        return () => {}
+      },
+      getRunId: () => created.run.id,
+      getSnapshot: () => ({
+        run: store.getRun(created.run.id)!,
+        agents: store.listAgents(created.run.id),
+        activeSlots: 1,
+        maxConcurrent: 3,
+        queuedCount: 0,
+        totalAgents: 1,
+        maxAgents: 6,
+        maxDepthReached: 0,
+        maxDepth: 2,
+        totalTokensIn: 0,
+        totalTokensOut: 0,
+        totalCostUsd: 0,
+        elapsedMs: 1_000,
+        mcpBaseUrl: null,
+      }),
+      postWhiteboardNote: vi.fn(async (kind, body) => {
+        postedNotes.push({ kind, body })
+        await new Promise<void>((resolve) => {
+          resolveNote = resolve
+        })
+        const channel = kind === 'dead_end' ? created.channels.deadEnds : created.channels.findings
+        const msg = store.postChannelMessage({
+          runId: created.run.id,
+          channelId: channel.id,
+          senderAgentId: null,
+          senderLabel: 'you',
+          body,
+          metadata: {
+            kind: kind === 'dead_end' ? 'human_dead_end' : 'human_finding',
+            source: 'human',
+          },
+        })
+        store.appendEvent({
+          runId: created.run.id,
+          agentId: null,
+          kind: 'human_whiteboard_note',
+          payload: { noteKind: kind, messageId: msg.id, body },
+        })
+        return {
+          kind,
+          message: msg,
+          channelName: channel.name,
+          delivery: 'steered' as const,
+          steeredAgentIds: ['a0'],
+          queuedAgentIds: [],
+          wokenAgentIds: [],
+        }
+      }),
+      steer: vi.fn(async () => {
+        throw new Error('unexpected steer')
+      }),
+      pruneBranch: vi.fn(async () => []),
+      expandAgent: vi.fn(async () => ({
+        parent: a0,
+        scopedChannel: created.channels.rootScoped,
+        children: [],
+        remainingAgentBudget: 5,
+      })),
+      pause: vi.fn(async () => {}),
+      cancel: vi.fn(async () => {}),
+    }
+
+    const terminal = new VirtualTerminal({ columns: 120, rows: 28 })
+    const bridge = new TuiOrchestratorBridge({
+      store,
+      orchestrator,
+      initialRunId: created.run.id,
+      terminal,
+      themeOptions: { color: 'none' },
+      writeOutput: () => {},
+      tickIntervalMs: 0,
+    })
+    bridge.start()
+
+    // Submit /dead-end via Composer -> optimistic echo appears in [1] Chat BEFORE async resolves
+    bridge.app.setComposerText('/dead-end Avoid regex parser')
+    terminal.sendInput('\r')
+    expect(
+      bridge.app
+        .getState()
+        .channelMessages.some((m) =>
+          (m.storyBeat?.text ?? m.body).includes('you logged #dead-ends · Avoid regex parser'),
+        ),
+    ).toBe(true)
+
+    resolveNote?.()
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    expect(postedNotes).toEqual([{ kind: 'dead_end', body: 'Avoid regex parser' }])
+    expect(bridge.app.getState().deadEnds.some((d) => d.senderLabel === 'you')).toBe(true)
+
+    // Submit /finding via Composer
+    bridge.app.setComposerText('/finding Input is pre-sorted')
+    terminal.sendInput('\r')
+    expect(
+      bridge.app
+        .getState()
+        .channelMessages.some((m) =>
+          (m.storyBeat?.text ?? m.body).includes('you posted #findings · Input is pre-sorted'),
+        ),
+    ).toBe(true)
+    resolveNote?.()
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    expect(bridge.app.getState().findings.some((f) => f.senderLabel === 'you')).toBe(true)
+
+    // Emit initial deliverable -> auto-switches to Result once; manual switch back sticks
+    const p1 = store.createProposal({
+      id: 'prop-wb-1',
+      runId: created.run.id,
+      agentId: 'a0',
+      summary: 'First solution.',
+    })
+    emitEvent?.({
+      type: 'deliverable_ready',
+      runId: created.run.id,
+      timestamp: '2027-01-01T11:05:00.000Z',
+      proposal: p1,
+      agent: a0,
+      promotion: null,
+      reportPath: '/tmp/wb-bridge/SPRAWL_REPORT.md',
+      checkpointNumber: 1,
+    })
+    expect(bridge.app.getActiveTab()).toBe('result')
+
+    bridge.app.selectPane('channel')
+    bridge.sync()
+    expect(bridge.app.getActiveTab()).toBe('channel')
+
+    // Emit follow-up deliverable -> auto-switches to Result again once
+    const p2 = store.createProposal({
+      id: 'prop-wb-2',
+      runId: created.run.id,
+      agentId: 'a0',
+      summary: 'Updated follow-up solution.',
+    })
+    emitEvent?.({
+      type: 'deliverable_ready',
+      runId: created.run.id,
+      timestamp: '2027-01-01T11:06:00.000Z',
+      proposal: p2,
+      agent: a0,
+      promotion: null,
+      reportPath: '/tmp/wb-bridge/SPRAWL_REPORT.md',
+      checkpointNumber: 2,
+    })
+    expect(bridge.app.getActiveTab()).toBe('result')
 
     bridge.stop(false)
   })

@@ -34,6 +34,7 @@ import type { ExposureTheme } from './theme'
 import {
   type AgentNodeView,
   type ComposerSubmitPayload,
+  type ComposerWhiteboardCommand,
   type ExposureState,
   isTerminalAgentStatus,
   resolveViewportBreakpoint,
@@ -45,6 +46,7 @@ export const ESC_DOUBLE_TAP_WINDOW_MS = 1_000
 
 const EMPTY_LINES: readonly string[] = Object.freeze([])
 const INLINE_MENTION_PREFIX = /^@(global|a\d+(?:\.\d+)*)(?:(\s+)([\s\S]*))?$/i
+const WHITEBOARD_COMMAND_PREFIX = /^\/(dead-end|finding)(?:(\s+)([\s\S]*))?$/i
 const FAKE_CURSOR_PREFIX = renderFakeCursor('\0').split('\0')[0] ?? ''
 
 export interface ParsedComposerInput {
@@ -53,12 +55,14 @@ export interface ParsedComposerInput {
   readonly message: string
   readonly hasInlineMention: boolean
   readonly mentionToken?: string
+  readonly command?: ComposerWhiteboardCommand
+  readonly commandToken?: string
   readonly isTargetValid: boolean
 }
 
 /**
- * Parses an optional leading `@aN <msg>` or `@global <msg>` prefix from composer input,
- * falling back to the explicit `selectedTarget` (default `'a0'`).
+ * Parses an optional leading `/dead-end <text>`, `/finding <text>`, `@aN <msg>`,
+ * or `@global <msg>` prefix from composer input, falling back to `selectedTarget` (default `'a0'`).
  */
 export function parseComposerInput(
   rawText: string,
@@ -66,6 +70,23 @@ export function parseComposerInput(
   selectedTarget: string = LEAD_AGENT_ID,
 ): ParsedComposerInput {
   const leadingTrimmed = rawText.replace(/^\s+/, '')
+  const slashMatch = WHITEBOARD_COMMAND_PREFIX.exec(leadingTrimmed)
+  if (slashMatch !== null) {
+    const rawCommand = slashMatch[1] ?? ''
+    const hasSeparator = slashMatch[2] !== undefined
+    const body = (slashMatch[3] ?? '').trim()
+    const isDeadEnd = rawCommand.toLowerCase() === 'dead-end'
+    return {
+      targetAgentId: null,
+      displayTarget: isDeadEnd ? '#dead-ends' : '#findings',
+      message: hasSeparator ? body : '',
+      hasInlineMention: false,
+      command: isDeadEnd ? 'dead_end' : 'finding',
+      commandToken: `/${rawCommand}`,
+      isTargetValid: true,
+    }
+  }
+
   const match = INLINE_MENTION_PREFIX.exec(leadingTrimmed)
   if (match !== null) {
     const rawTarget = match[1] ?? ''
@@ -135,18 +156,31 @@ export function isTargetAgentBusy(state: ExposureState, targetAgentId: string | 
   return target !== undefined && (target.status === 'running' || target.status === 'queued')
 }
 
-export type ComposerDeliveryCue = 'send' | 'steer_live' | 'queue_next'
+export type ComposerDeliveryCue =
+  | 'send'
+  | 'steer_live'
+  | 'queue_next'
+  | 'post_dead_end'
+  | 'post_finding'
 
 /**
- * Resolves the truthful pre-send delivery cue for the currently targeted agent:
+ * Resolves the truthful pre-send delivery cue for the currently targeted agent or whiteboard command:
+ * - `'post_dead_end'` when typing a `/dead-end` hard-constraint note
+ * - `'post_finding'` when typing a `/finding` broadcast note
  * - `'steer_live'` when the target agent is `running` and supports live mid-turn `steer()`
  * - `'queue_next'` when the target agent is `running` on a queued-only harness
  * - `'send'` otherwise (idle/sleeping/queued target, `#global`, or non-live run)
  */
 export function resolveComposerDeliveryCue(
   state: ExposureState,
-  parsed: Pick<ParsedComposerInput, 'targetAgentId' | 'isTargetValid'>,
+  parsed: Pick<ParsedComposerInput, 'targetAgentId' | 'isTargetValid' | 'command'>,
 ): ComposerDeliveryCue {
+  if (parsed.command === 'dead_end') {
+    return 'post_dead_end'
+  }
+  if (parsed.command === 'finding') {
+    return 'post_finding'
+  }
   if (!isLiveActiveRunState(state) || !parsed.isTargetValid || parsed.targetAgentId === null) {
     return 'send'
   }
@@ -369,8 +403,8 @@ export class ComposerDockComponent implements Component, Focusable {
     const availableIds = this.getSelectableTargets()
     const parsed = parseComposerInput(rawText, availableIds, this.recipientTarget)
     if (parsed.message.length === 0 || (parsed.hasInlineMention && !parsed.isTargetValid)) {
-      // Preserve incomplete or invalid `@aN` mentions in editor instead of silently discarding them
-      if (parsed.hasInlineMention && rawText.trim().length > 0) {
+      // Preserve incomplete `/dead-end`, `/finding`, or `@aN` prefixes in editor instead of discarding
+      if ((parsed.hasInlineMention || parsed.command !== undefined) && rawText.trim().length > 0) {
         this.editor.setText(rawText)
       }
       this.invalidate()
@@ -382,6 +416,7 @@ export class ComposerDockComponent implements Component, Focusable {
       targetAgentId: parsed.targetAgentId,
       message: parsed.message,
       rawInput: rawText.trim(),
+      ...(parsed.command !== undefined ? { command: parsed.command } : {}),
     })
     return true
   }
@@ -498,9 +533,14 @@ export class ComposerDockComponent implements Component, Focusable {
       ? theme.style('▎', 'FILTRATION', undefined, { bold: true })
       : theme.style('│', 'Z6')
 
+    const isWhiteboardCommand = parsed.command !== undefined
     const isChildOrOverrideTarget =
-      (parsed.hasInlineMention && parsed.isTargetValid) || this.recipientTarget !== LEAD_AGENT_ID
-    const pillText = `To: ${parsed.displayTarget} ▾`
+      isWhiteboardCommand ||
+      (parsed.hasInlineMention && parsed.isTargetValid) ||
+      this.recipientTarget !== LEAD_AGENT_ID
+    const pillText = isWhiteboardCommand
+      ? `To: ${parsed.displayTarget}`
+      : `To: ${parsed.displayTarget} ▾`
     const styledPill = theme.isNoColor
       ? `[${pillText}]`
       : parsed.hasInlineMention && !parsed.isTargetValid
@@ -511,13 +551,24 @@ export class ComposerDockComponent implements Component, Focusable {
 
     const left: HitSegment<ComposerDockHit>[] = [
       { text: `${focusBar} ` },
-      { text: styledPill, hitId: 'cycle-target', enabled: true },
+      { text: styledPill, hitId: 'cycle-target', enabled: !isWhiteboardCommand },
     ]
 
     const cadenceGlyph =
       this.cadenceFrame !== undefined ? getExposureCadenceGlyph(this.cadenceFrame) : '▒▒'
 
-    if (parsed.hasInlineMention && !parsed.isTargetValid) {
+    if (parsed.command === 'dead_end') {
+      const cueLabel =
+        breakpoint === 'wide' ? 'POST TO #dead-ends · HARD CONSTRAINT' : 'HARD CONSTRAINT'
+      left.push({
+        text: ` ${theme.style(cueLabel, 'FILTRATION', undefined, { bold: true })}`,
+      })
+    } else if (parsed.command === 'finding') {
+      const cueLabel = breakpoint === 'wide' ? 'POST TO #findings · BROADCAST' : 'BROADCAST'
+      left.push({
+        text: ` ${theme.style(cueLabel, 'FILTRATION', undefined, { bold: true })}`,
+      })
+    } else if (parsed.hasInlineMention && !parsed.isTargetValid) {
       left.push({
         text: ` ${theme.style(breakpoint === 'narrow' ? 'inactive target' : `@${parsed.displayTarget} is not active`, 'Z8')}`,
       })
@@ -561,11 +612,19 @@ export class ComposerDockComponent implements Component, Focusable {
     const right: HitSegment<ComposerDockHit>[] = []
     const deliveryCue = resolveComposerDeliveryCue(state, parsed)
     const sendActionText =
-      deliveryCue === 'steer_live'
-        ? 'Steer live'
-        : deliveryCue === 'queue_next'
-          ? 'Queue next'
-          : 'Send'
+      deliveryCue === 'post_dead_end'
+        ? breakpoint === 'narrow'
+          ? 'Post'
+          : 'Post dead end'
+        : deliveryCue === 'post_finding'
+          ? breakpoint === 'narrow'
+            ? 'Post'
+            : 'Post finding'
+          : deliveryCue === 'steer_live'
+            ? 'Steer live'
+            : deliveryCue === 'queue_next'
+              ? 'Queue next'
+              : 'Send'
 
     const sendSeg = (compact: boolean): HitSegment<ComposerDockHit> => {
       const label = `${compact ? '[↵]' : '[Enter]'} ${sendActionText}`
@@ -775,13 +834,17 @@ export class ComposerDockComponent implements Component, Focusable {
 
       for (let i = 0; i < visibleSlice.length; i += 1) {
         let lineText = visibleSlice[i] ?? ''
-        if (windowStart === 0 && i === 0 && parsed.hasInlineMention && parsed.mentionToken) {
-          lineText = highlightLeadingMentionInRow(
-            lineText,
-            parsed.mentionToken,
-            theme,
-            parsed.isTargetValid,
-          )
+        if (windowStart === 0 && i === 0) {
+          if (parsed.hasInlineMention && parsed.mentionToken) {
+            lineText = highlightLeadingMentionInRow(
+              lineText,
+              parsed.mentionToken,
+              theme,
+              parsed.isTargetValid,
+            )
+          } else if (parsed.command !== undefined && parsed.commandToken) {
+            lineText = highlightLeadingMentionInRow(lineText, parsed.commandToken, theme, true)
+          }
         }
         const prefix = hasGutter
           ? i === 0

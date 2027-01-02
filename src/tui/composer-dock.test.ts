@@ -813,4 +813,96 @@ describe('ComposerDockComponent', () => {
       )
     }
   })
+
+  it('recognizes /dead-end and /finding whiteboard commands, renders clear pre-send delivery cues across 60/90/140 cols & NO_COLOR, preserves incomplete prefixes, and emits command payloads', () => {
+    const ids = ['a0', 'a1']
+    const deadEndParsed = parseComposerInput('/dead-end Avoid recursive locking', ids, 'a0')
+    expect(deadEndParsed).toEqual({
+      targetAgentId: null,
+      displayTarget: '#dead-ends',
+      message: 'Avoid recursive locking',
+      hasInlineMention: false,
+      command: 'dead_end',
+      commandToken: '/dead-end',
+      isTargetValid: true,
+    })
+
+    const findingParsed = parseComposerInput('/finding Cache hit rate reached 99.4%', ids, 'a0')
+    expect(findingParsed).toEqual({
+      targetAgentId: null,
+      displayTarget: '#findings',
+      message: 'Cache hit rate reached 99.4%',
+      hasInlineMention: false,
+      command: 'finding',
+      commandToken: '/finding',
+      isTargetValid: true,
+    })
+
+    const state = makeComposerState()
+    expect(resolveComposerDeliveryCue(state, deadEndParsed)).toBe('post_dead_end')
+    expect(resolveComposerDeliveryCue(state, findingParsed)).toBe('post_finding')
+
+    for (const color of ['truecolor', 'none'] as const) {
+      const h = createDockHarness({ state, color, width: 140 })
+
+      // Incomplete `/dead-end` is preserved instead of discarded on Enter
+      h.dock.setText('/dead-end')
+      h.dock.handleInput('\r')
+      expect(h.submits).toHaveLength(0)
+      expect(h.dock.getText()).toBe('/dead-end')
+
+      // Full `/dead-end` shows hard constraint cue across 60/90/140 cols
+      h.dock.setText('/dead-end Global mutex deadlocks on nested callbacks')
+      for (const width of [60, 90, 140]) {
+        const lines = h.dock.render(width)
+        for (const line of lines) {
+          expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+          if (color === 'none') {
+            expect(line).not.toContain('\u001b[38;')
+          }
+        }
+        const headerPlain = stripTerminalSequences(lines[0] ?? '')
+        expect(headerPlain).toContain('#dead-ends')
+        if (width >= 110) {
+          expect(headerPlain).toContain('POST TO #dead-ends · HARD CONSTRAINT')
+        } else {
+          expect(headerPlain).toContain('HARD CONSTRAINT')
+        }
+      }
+
+      h.dock.handleInput('\r')
+      expect(h.submits).toHaveLength(1)
+      expect(h.submits[0]).toEqual({
+        targetAgentId: null,
+        message: 'Global mutex deadlocks on nested callbacks',
+        rawInput: '/dead-end Global mutex deadlocks on nested callbacks',
+        command: 'dead_end',
+      })
+
+      // Full `/finding` shows broadcast cue across 60/90/140 cols
+      h.dock.setText('/finding Sorted index eliminates merge step')
+      for (const width of [60, 90, 140]) {
+        const lines = h.dock.render(width)
+        for (const line of lines) {
+          expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+        }
+        const headerPlain = stripTerminalSequences(lines[0] ?? '')
+        expect(headerPlain).toContain('#findings')
+        if (width >= 110) {
+          expect(headerPlain).toContain('POST TO #findings · BROADCAST')
+        } else {
+          expect(headerPlain).toContain('BROADCAST')
+        }
+      }
+
+      h.dock.handleInput('\r')
+      expect(h.submits).toHaveLength(2)
+      expect(h.submits[1]).toEqual({
+        targetAgentId: null,
+        message: 'Sorted index eliminates merge step',
+        rawInput: '/finding Sorted index eliminates merge step',
+        command: 'finding',
+      })
+    }
+  })
 })

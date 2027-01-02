@@ -37,6 +37,8 @@ import type {
 } from './top-strip'
 import {
   buildTreeRows,
+  type ChannelMessageView,
+  type ComposerSubmitPayload,
   type ExposureActions,
   type ExposureState,
   type FocusMode,
@@ -45,6 +47,7 @@ import {
   isTerminalRunStatus,
   MEDIUM_BREAKPOINT,
   type NarrowPane,
+  type SteerTarget,
   WIDE_BREAKPOINT,
 } from './types'
 
@@ -607,6 +610,117 @@ export function resolveInitialAgentSelection(state: ExposureState): string | und
     return leading.id
   }
   return buildTreeRows(state.agents)[0]?.agent.id
+}
+
+/**
+ * Computes a deterministic revision key for the currently delivered `[5] Result`
+ * so `ExposureRecordTui.updateState()` auto-switches to `[5] Result` strictly once
+ * per newly delivered initial or follow-up result without overriding manual tab switches.
+ */
+export function resolveDeliveredResultKey(state: ExposureState): string | undefined {
+  if (!hasResultTab(state)) {
+    return undefined
+  }
+  const completion = state.completion
+  if (completion === undefined || completion === null) {
+    return undefined
+  }
+  if (completion.outcome !== 'completed' && completion.winnerProposalId === undefined) {
+    return undefined
+  }
+  let latestDeliverable: ChannelMessageView | undefined
+  for (let i = state.channelMessages.length - 1; i >= 0; i -= 1) {
+    const msg = state.channelMessages[i]
+    if (msg?.deliverable !== undefined) {
+      if (
+        completion.winnerProposalId === undefined ||
+        msg.deliverable.proposalId === completion.winnerProposalId
+      ) {
+        latestDeliverable = msg
+        break
+      }
+    }
+  }
+  const parts = [
+    completion.winnerProposalId ?? '',
+    completion.winnerAgentId ?? '',
+    latestDeliverable?.deliverable?.checkpointNumber !== undefined
+      ? `cp:${String(latestDeliverable.deliverable.checkpointNumber)}`
+      : '',
+    latestDeliverable?.createdAt ?? '',
+    completion.promotionTarget ?? '',
+    completion.winnerSummary ?? '',
+  ]
+  if (parts.every((part) => part.length === 0)) {
+    return undefined
+  }
+  return parts.join('|')
+}
+
+export function resolveCycledPane(params: {
+  readonly state: ExposureState
+  readonly isNarrow: boolean
+  readonly currentNarrowPane: NarrowPane
+  readonly currentActiveTab: InspectorTab
+  readonly direction: 1 | -1
+}): NarrowPane | undefined {
+  const base = params.isNarrow ? BASE_NARROW_PANE_ORDER : BASE_INSPECTOR_TAB_ORDER
+  const order: readonly NarrowPane[] = hasResultTab(params.state) ? [...base, 'result'] : base
+  const current = Math.max(
+    0,
+    order.indexOf(params.isNarrow ? params.currentNarrowPane : params.currentActiveTab),
+  )
+  return order[(current + params.direction + order.length) % order.length]
+}
+
+export function dispatchComposerSubmission(
+  state: ExposureState,
+  actions: ExposureActions,
+  payload: ComposerSubmitPayload,
+): void {
+  if (payload.command !== undefined && actions.onPostWhiteboardNote) {
+    invokeAsyncAction(actions.onPostWhiteboardNote(payload.command, payload.message))
+  } else if (actions.onSendMessage) {
+    invokeAsyncAction(actions.onSendMessage(payload))
+  } else if (isTerminalRunStatus(state.status) && actions.onFollowUp) {
+    invokeAsyncAction(actions.onFollowUp(payload.rawInput))
+  } else if (actions.onSteer) {
+    const target: SteerTarget =
+      payload.targetAgentId === null
+        ? { scope: 'global' }
+        : { scope: 'agent', agentId: payload.targetAgentId }
+    invokeAsyncAction(actions.onSteer(target, payload.message))
+  }
+}
+
+export function resolveEscapeAction(params: {
+  readonly readOnly: boolean
+  readonly source: 'composer' | 'nav'
+  readonly nowMs: number
+  readonly lastEscPressMs: number | null
+  readonly doubleTapWindowMs: number
+  readonly leadBusy: boolean
+  readonly hasActiveChildren: boolean
+}): {
+  readonly action: 'quit' | 'stop_all' | 'interrupt_lead' | 'focus_nav' | 'none'
+  readonly nextLastEscPressMs: number | null
+} {
+  if (params.readOnly) {
+    return { action: 'quit', nextLastEscPressMs: null }
+  }
+  const isDoubleTap =
+    params.lastEscPressMs !== null &&
+    params.nowMs - params.lastEscPressMs <= params.doubleTapWindowMs
+  if (isDoubleTap && params.hasActiveChildren) {
+    return { action: 'stop_all', nextLastEscPressMs: params.lastEscPressMs }
+  }
+  if (params.leadBusy) {
+    return { action: 'interrupt_lead', nextLastEscPressMs: params.nowMs }
+  }
+  return {
+    action: params.source === 'composer' ? 'focus_nav' : 'none',
+    nextLastEscPressMs: params.hasActiveChildren ? params.nowMs : null,
+  }
 }
 
 export function computeInitialExposureNavigation(params: {

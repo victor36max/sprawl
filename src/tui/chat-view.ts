@@ -1,11 +1,15 @@
 import {
   type Component,
   Markdown,
-  truncateToWidth,
   type TuiMouseEvent,
   type TuiMouseEventResult,
   wrapTextWithAnsi,
 } from '@earendil-works/pi-tui'
+import {
+  coalesceStoryBeatMessages,
+  renderStoryBeatLine,
+  type StoryBeatHit,
+} from './chat-story-beats'
 import { LEAD_AGENT_ID, listActiveChildAgents } from './composer-dock'
 import {
   findChannelWorkingAgent,
@@ -33,9 +37,12 @@ import {
   hasResultTab,
   isTerminalRunStatus,
   PROSE_MAX_MEASURE,
+  type StoryBeatTarget,
 } from './types'
 
-export type ChatViewHit = 'stream' | 'result'
+export type ChatHeaderHit = 'stream' | 'result'
+
+export type ChatViewHit = ChatHeaderHit | StoryBeatHit
 
 export function resolveChatEntryKind(message: ChannelMessageView): ChatEntryKind {
   if (message.chatKind !== undefined) {
@@ -220,16 +227,15 @@ function renderMilestoneDivider(
   message: ChannelMessageView,
   width: number,
   theme: ExposureTheme,
-): string[] {
-  const safeWidth = Math.max(1, Math.floor(width))
-  const indent = safeWidth >= 5 ? '  ' : ''
-  const clock = message.clockTime ?? formatClockFromIso(message.createdAt)
-  const cleanBody = message.body.replace(/\s+/g, ' ').trim()
-  const timeSuffix = clock ? ` · ${clock}` : ''
-  const maxBodyWidth = Math.max(8, safeWidth - indent.length - 4 - timeSuffix.length)
-  const fittedBody = truncateToWidth(cleanBody, maxBodyWidth, '…', false)
-  const line = `${indent}${theme.style('──', 'Z6')} ${theme.style(fittedBody, 'Z8')}${timeSuffix.length > 0 ? theme.style(timeSuffix, 'Z8') : ''}`
-  return [theme.paintLine(line, safeWidth, 'Z3')]
+  row: number,
+): { readonly line: string; readonly hit?: HitSpan<ChatViewHit> } {
+  return renderStoryBeatLine<ChatViewHit>({
+    message,
+    width,
+    theme,
+    row,
+    wrapHit: (target) => ({ kind: 'story_beat', target }),
+  })
 }
 
 function renderDeliverableCard(params: {
@@ -469,15 +475,15 @@ function renderGenericMessageSheet(
 export class ChatHeaderStripComponent implements Component {
   private state: ExposureState
   private readonly theme: ExposureTheme
-  private readonly onNavigate: ((target: ChatViewHit) => void) | undefined
-  private hitSpans: readonly HitSpan<ChatViewHit>[] = []
+  private readonly onNavigate: ((target: ChatHeaderHit) => void) | undefined
+  private hitSpans: readonly HitSpan<ChatHeaderHit>[] = []
   private cachedWidth: number | undefined
   private cachedLines: readonly string[] | undefined
 
   constructor(
     state: ExposureState,
     theme: ExposureTheme,
-    onNavigate?: (target: ChatViewHit) => void,
+    onNavigate?: (target: ChatHeaderHit) => void,
   ) {
     this.state = state
     this.theme = theme
@@ -492,7 +498,7 @@ export class ChatHeaderStripComponent implements Component {
     this.invalidate()
   }
 
-  getActionAtColumn(col: number): ChatViewHit | undefined {
+  getActionAtColumn(col: number): ChatHeaderHit | undefined {
     return findHitAt(this.hitSpans, col, 0)
   }
 
@@ -541,7 +547,7 @@ export class ChatHeaderStripComponent implements Component {
       ? ` ${theme.style('CHAT', 'Z8')} · ${theme.style(lead.id, 'Z10', undefined, { bold: true })} ${theme.style(`[${lead.harness}]`, 'Z8')} ${theme.style(`· ${statusCue}`, 'Z9')}`
       : ` ${theme.style('CHAT', 'Z8')} · ${theme.style(LEAD_AGENT_ID, 'Z10', undefined, { bold: true })} ${theme.style(`· ${statusCue}`, 'Z9')}`
 
-    const rightSegs: HitSegment<ChatViewHit>[] = []
+    const rightSegs: HitSegment<ChatHeaderHit>[] = []
     if (activeChildren.length > 0 && safeWidth >= 68) {
       rightSegs.push({
         text: `${theme.style(`${String(activeChildren.length)} active`, 'Z8')} ${theme.style('·', 'Z6')} `,
@@ -566,7 +572,7 @@ export class ChatHeaderStripComponent implements Component {
       { text: ' ' },
     )
 
-    const { line, hits } = alignLeftRightWithHits<ChatViewHit>({
+    const { line, hits } = alignLeftRightWithHits<ChatHeaderHit>({
       theme,
       left: [{ text: leftText }],
       right: rightSegs,
@@ -588,6 +594,7 @@ export interface ChatTimelineViewOptions {
   readonly nowMs?: () => number
   readonly onJumpToStream?: () => void
   readonly onOpenResult?: () => void
+  readonly onStoryBeatClick?: (target: StoryBeatTarget) => void
 }
 
 export class ChatTimelineView implements Component {
@@ -599,6 +606,7 @@ export class ChatTimelineView implements Component {
   private readonly nowMs: () => number
   private readonly onJumpToStream: (() => void) | undefined
   private readonly onOpenResult: (() => void) | undefined
+  private readonly onStoryBeatClick: ((target: StoryBeatTarget) => void) | undefined
 
   private hitSpans: readonly HitSpan<ChatViewHit>[] = []
   private cachedWidth: number | undefined
@@ -620,6 +628,7 @@ export class ChatTimelineView implements Component {
     this.nowMs = options.nowMs ?? (() => Date.now())
     this.onJumpToStream = options.onJumpToStream
     this.onOpenResult = options.onOpenResult
+    this.onStoryBeatClick = options.onStoryBeatClick
   }
 
   getActionAt(x: number, y: number): ChatViewHit | undefined {
@@ -637,6 +646,10 @@ export class ChatTimelineView implements Component {
     }
     if (hit === 'result') {
       this.onOpenResult?.()
+      return mouseHandled()
+    }
+    if (hit !== undefined && typeof hit === 'object' && hit.kind === 'story_beat') {
+      this.onStoryBeatClick?.(hit.target)
       return mouseHandled()
     }
     return undefined
@@ -709,7 +722,7 @@ export class ChatTimelineView implements Component {
     }
     lines.push(theme.paintLine('', safeWidth, 'Z3'))
 
-    const messages = state.channelMessages
+    const messages = coalesceStoryBeatMessages(state.channelMessages)
     if (messages.length === 0) {
       const indent = safeWidth >= 5 ? '  ' : ''
       const innerWidth = Math.max(1, safeWidth - indent.length * 2)
@@ -762,7 +775,11 @@ export class ChatTimelineView implements Component {
         } else if (kind === 'lead_reply') {
           lines.push(...renderLeadReplySheet(message, safeWidth, theme, passive, knownAgentIds))
         } else if (kind === 'milestone') {
-          lines.push(...renderMilestoneDivider(message, safeWidth, theme))
+          const renderedBeat = renderMilestoneDivider(message, safeWidth, theme, lines.length)
+          lines.push(renderedBeat.line)
+          if (renderedBeat.hit !== undefined) {
+            hits.push(renderedBeat.hit)
+          }
           const nextMsg = messages[i + 1]
           if (nextMsg === undefined || resolveChatEntryKind(nextMsg) !== 'milestone') {
             lines.push(theme.paintLine('', safeWidth, 'Z3'))

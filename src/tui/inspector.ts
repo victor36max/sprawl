@@ -36,6 +36,7 @@ import {
   isTerminalRunStatus,
   type NarrowPane,
   PROSE_MAX_MEASURE,
+  type StoryBeatTarget,
   type ViewportBreakpoint,
 } from './types'
 
@@ -653,6 +654,7 @@ export interface InspectorPaneCallbacks {
   readonly onSelectPane: (pane: NarrowPane) => void
   readonly onToggleStreamVerbose?: () => void
   readonly onResultAction?: (action: ResultFooterAction) => void
+  readonly onStoryBeatClick?: (target: StoryBeatTarget) => void
   readonly getMinBodyRows?: () => number
   readonly nowMs?: () => number
 }
@@ -740,6 +742,9 @@ export class InspectorPane {
       nowMs,
       onJumpToStream: () => callbacks.onSelectPane('stream'),
       onOpenResult: () => callbacks.onSelectPane('result'),
+      ...(callbacks.onStoryBeatClick !== undefined
+        ? { onStoryBeatClick: callbacks.onStoryBeatClick }
+        : {}),
       ...(getSubRows !== undefined ? { getMinRows: getSubRows } : {}),
     })
     this.findingsView = new FindingsInspectorView(state, theme, getBodyRows)
