@@ -769,13 +769,15 @@ export async function runCtl(
   try {
     store = SprawlStore.open(resolved.dbPath)
     const activeStore = store
-    const isHeadlessEnv = env['SPRAWL_HEADLESS'] === '1'
+    const rawHeadlessEnv = env['SPRAWL_HEADLESS']
+    const isHeadlessOverride =
+      rawHeadlessEnv === '1' ? true : rawHeadlessEnv === '0' ? false : undefined
     const service = new SprawlToolService({
       store: activeStore,
       getUnhealthyProfiles: () =>
         readUnhealthyProfilesFromStore(activeStore, resolved.context.runId),
       childIdFactory: (parent, index) => allocateChildAgentId(activeStore, parent, index),
-      ...(isHeadlessEnv ? { isHeadless: true } : {}),
+      ...(isHeadlessOverride !== undefined ? { isHeadless: isHeadlessOverride } : {}),
       ...(options.callbacks ? { callbacks: options.callbacks } : {}),
     })
 

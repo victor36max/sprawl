@@ -1738,5 +1738,43 @@ describe('ctl-core', () => {
     const missingQ = await runCtl(['ask-user', '--json'], { env: envA0 })
     expect(missingQ.exitCode).toBe(1)
     expect(missingQ.stderr).toContain('INVALID_INPUT')
+
+    // Persisted headless=true run: SPRAWL_HEADLESS=0 forces interactive waiting_for_user,
+    // while omitted SPRAWL_HEADLESS falls back to run.config.headless === true.
+    store.updateRunConfig(run.id, { config: { ...run.config, headless: true } })
+    const explicitInteractive = await runCtl(
+      ['ask-user', '--question', 'Interactive resume override?', '--json'],
+      { env: { ...envA0, SPRAWL_HEADLESS: '0' } },
+    )
+    expect(explicitInteractive.exitCode).toBe(0)
+    const parsedOverride = z
+      .object({
+        ok: z.literal(true),
+        status: z.literal('waiting_for_user'),
+        question_id: z.string(),
+      })
+      .parse(JSON.parse(explicitInteractive.stdout))
+    expect(store.getPendingUserQuestion(run.id)?.id).toBe(parsedOverride.question_id)
+
+    const fallbackHeadless = await runCtl(
+      [
+        'ask-user',
+        '--question',
+        'Fallback to persisted headless config?',
+        '--default-if-headless',
+        'Use persisted headless fallback.',
+        '--json',
+      ],
+      { env: envA0 },
+    )
+    expect(fallbackHeadless.exitCode).toBe(0)
+    const parsedFallback = z
+      .object({
+        ok: z.literal(true),
+        status: z.literal('headless_auto_proceed'),
+        assumption: z.string(),
+      })
+      .parse(JSON.parse(fallbackHeadless.stdout))
+    expect(parsedFallback.assumption).toBe('Use persisted headless fallback.')
   })
 })

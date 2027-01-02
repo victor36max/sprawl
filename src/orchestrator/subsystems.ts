@@ -374,9 +374,10 @@ export function createOrchestratorSubsystems(
     ...(options.mcpPort !== undefined ? { port: options.mcpPort } : {}),
   })
 
-  const runnerExtraEnv: Readonly<Record<string, string>> | undefined = config.headless
-    ? { ...options.env, SPRAWL_HEADLESS: '1' }
-    : options.env
+  const runnerExtraEnv: Readonly<Record<string, string>> = {
+    ...options.env,
+    SPRAWL_HEADLESS: config.headless ? '1' : '0',
+  }
 
   const runner = new AgentRunner({
     runId: run.id,
@@ -389,7 +390,7 @@ export function createOrchestratorSubsystems(
     watchdog,
     profileHealth,
     ...(options.ctlBinDir !== undefined ? { ctlBinDir: options.ctlBinDir } : {}),
-    ...(runnerExtraEnv !== undefined ? { extraEnv: runnerExtraEnv } : {}),
+    extraEnv: runnerExtraEnv,
     ...(options.stopGraceMs !== undefined ? { stopGraceMs: options.stopGraceMs } : {}),
     ...(options.completedSelfStopGraceMs !== undefined
       ? { completedSelfStopGraceMs: options.completedSelfStopGraceMs }

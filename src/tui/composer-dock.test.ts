@@ -1067,4 +1067,28 @@ describe('ComposerDockComponent', () => {
       )
     }
   })
+
+  it('shows FILTRATION NEEDS INPUT badge only when interactive and pending question exists, never in readOnly mode', () => {
+    const pendingQuestion = {
+      id: 'q-dock-1',
+      agentId: 'a0',
+      question: 'Use PostgreSQL or SQLite?',
+      status: 'pending' as const,
+      createdAt: '2027-01-02T04:00:00.000Z',
+    }
+    const interactiveState = makeComposerState({ pendingQuestion })
+    const h = createDockHarness({ state: interactiveState, color: 'truecolor', width: 120 })
+    const header = h.dock.render(120)[0] ?? ''
+    const pill = h.theme.filtrationPill('NEEDS INPUT')
+    const pillPrefix = pill.slice(0, pill.indexOf(' NEEDS INPUT ') + ' NEEDS INPUT '.length)
+    expect(header).toContain(pillPrefix)
+
+    const readOnlyDock = createDockHarness({
+      state: makeComposerState({ pendingQuestion, readOnly: true }),
+      color: 'truecolor',
+      width: 120,
+    })
+    expect(readOnlyDock.dock.isVisible()).toBe(false)
+    expect(readOnlyDock.dock.render(120)).toEqual([])
+  })
 })

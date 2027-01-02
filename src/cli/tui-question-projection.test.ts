@@ -53,6 +53,8 @@ describe('TUI user-question projection', () => {
       })
 
       expect(projected.questionMessages).toHaveLength(2)
+      expect(projected.questionMessages[0]?.id).toBe(-5_000_001)
+      expect(projected.questionMessages[1]?.id).toBe(-5_000_002)
       expect(projected.questionMessages[0]?.chatKind).toBe('user_question')
       expect(projected.questionMessages[0]?.userQuestion?.status).toBe('answered')
       expect(projected.questionMessages[0]?.userQuestion?.answer).toBe('Option A')

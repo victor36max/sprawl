@@ -335,9 +335,9 @@ export async function recoverResumedRunState(params: {
   if (run.status === 'paused_human') {
     store.updateRunStatus(run.id, 'running')
   }
-  if (config.headless && run.config['headless'] !== true) {
+  if (run.config['headless'] !== config.headless) {
     store.updateRunConfig(run.id, {
-      config: { ...run.config, headless: true },
+      config: { ...run.config, headless: config.headless },
     })
   }
 

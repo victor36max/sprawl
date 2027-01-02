@@ -147,6 +147,7 @@ export function projectStoreChannels(params: {
   readonly workerById: ReadonlyMap<string, AgentRecord>
   readonly leadingAgentId: string | null
   readonly nowMs: number
+  readonly extraMessages?: readonly ChannelMessageView[]
 }): {
   readonly channelMessages: ChannelMessageView[]
   readonly findings: ChannelMessageView[]
@@ -391,6 +392,9 @@ export function projectStoreChannels(params: {
     nowMs: params.nowMs,
   })
   channelMessages.push(...storyBeats)
+  if (params.extraMessages !== undefined && params.extraMessages.length > 0) {
+    channelMessages.push(...params.extraMessages)
+  }
 
   channelMessages.sort(compareChannelMessagesByTime)
   return {
@@ -1037,22 +1041,15 @@ export function buildReadOnlyInspectState(
     })
   })
 
-  const {
-    channelMessages: rawChannelMessages,
-    findings,
-    deadEnds,
-  } = projectStoreChannels({
+  const { channelMessages, findings, deadEnds } = projectStoreChannels({
     store,
     runId: run.id,
     channels,
     workerById,
     leadingAgentId,
     nowMs,
+    ...(questionMessages.length > 0 ? { extraMessages: questionMessages } : {}),
   })
-  const channelMessages =
-    questionMessages.length > 0
-      ? [...rawChannelMessages, ...questionMessages].toSorted(compareChannelMessagesByTime)
-      : rawChannelMessages
 
   const elapsedMs = Math.max(0, Date.parse(run.updatedAt) - Date.parse(run.createdAt))
   const completion = hydratePersistedDeliverableSummary({

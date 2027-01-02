@@ -574,7 +574,7 @@ export class ComposerDockComponent implements Component, Focusable {
       left.push({
         text: ` ${theme.style(breakpoint === 'narrow' ? 'inactive target' : `@${parsed.displayTarget} is not active`, 'Z8')}`,
       })
-    } else if (hasPendingQuestion && !leadBusy) {
+    } else if (hasPendingQuestion && !leadBusy && state.readOnly !== true) {
       left.push({
         text: ` ${theme.filtrationPill('NEEDS INPUT')}`,
       })

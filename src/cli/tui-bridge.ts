@@ -8,7 +8,6 @@ import { createRunDiffPeekHandler, type DiffPeekWorkspaceManager } from '@/cli/d
 import {
   aggregateRunUsage,
   buildLiveCompletionSummary,
-  compareChannelMessagesByTime,
   computeWaitingUnreadMentions,
   extractShortClockTime,
   formatClockTime,
@@ -955,6 +954,11 @@ export class TuiOrchestratorBridge {
       })
     })
 
+    const extraChatMessages =
+      questionMessages.length > 0 || this.localChatNotices.length > 0
+        ? [...questionMessages, ...this.localChatNotices]
+        : undefined
+
     const { channelMessages, findings, deadEnds } = projectStoreChannels({
       store: this.store,
       runId: run.id,
@@ -962,18 +966,13 @@ export class TuiOrchestratorBridge {
       workerById,
       leadingAgentId,
       nowMs: now,
+      ...(extraChatMessages !== undefined ? { extraMessages: extraChatMessages } : {}),
     })
 
-    const combinedMessages =
-      questionMessages.length > 0 || this.localChatNotices.length > 0
-        ? [...channelMessages, ...questionMessages, ...this.localChatNotices].toSorted(
-            compareChannelMessagesByTime,
-          )
-        : channelMessages
     const mergedChannelMessages =
       this.pendingHumanEchoes.length > 0
-        ? [...combinedMessages, ...this.pendingHumanEchoes]
-        : combinedMessages
+        ? [...channelMessages, ...this.pendingHumanEchoes]
+        : channelMessages
 
     let urgency: UrgencyBannerView | null = null
     const firstStalled = this.stalledAgents.entries().next().value

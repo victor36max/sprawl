@@ -1863,4 +1863,108 @@ describe('cli/tui-projection', () => {
       store.close()
     }
   })
+
+  it('keeps user question synthetic IDs disjoint from #dead-ends story beats and does not coalesce identical beats across a Question Card', () => {
+    const root = makeTempDir('sprawl-proj-q-beats-')
+    const runDir = resolveRunDirectory('run-proj-q-beats', { cwd: root, homeDir: root })
+    let tick = Date.parse('2027-01-02T04:00:00.000Z')
+    const store = SprawlStore.openForRunDir(runDir, {
+      clock: () => {
+        tick += 10_000
+        return new Date(tick)
+      },
+    })
+
+    try {
+      const { run, channels } = store.createRun({
+        id: 'run-proj-q-beats',
+        prompt: 'Verify ENG-56 x ENG-57 chat projection',
+        mode: 'non-repo',
+        workspaceMode: 'sandbox',
+        rootPath: root,
+        branchFactor: 2,
+        maxDepth: 2,
+        maxAgents: 6,
+        maxConcurrent: 2,
+      })
+
+      const a0 = store.createAgent({
+        id: 'a0',
+        runId: run.id,
+        depth: 0,
+        hypothesis: 'Lead',
+        angle: 'Lead',
+        profileName: 'pi',
+        harness: 'pi',
+        status: 'sleeping',
+        workspacePath: root,
+        scopedChannelId: channels.rootScoped.id,
+      })
+      const a1 = store.createAgent({
+        id: 'a1',
+        runId: run.id,
+        parentId: a0.id,
+        depth: 1,
+        hypothesis: 'Branch 1',
+        angle: 'Branch 1',
+        profileName: 'claude',
+        harness: 'claude',
+        status: 'running',
+        workspacePath: root,
+        scopedChannelId: channels.rootScoped.id,
+      })
+
+      // t=1: first #dead-ends beat (gets message id=1 -> story beat synthetic id -(2_000_000 + 1))
+      store.postChannelMessage({
+        runId: run.id,
+        channelId: channels.deadEnds.id,
+        senderAgentId: a1.id,
+        senderLabel: a1.id,
+        body: 'In-memory cache OOMs above 1M keys',
+      })
+
+      // t=2: Lead asks a clarifying question (gets disjoint synthetic id -(5_000_000 + 1))
+      store.createUserQuestion({
+        runId: run.id,
+        agentId: a0.id,
+        question: 'Can we cap the LRU cache at 512MB?',
+        options: [{ label: 'Yes, 512MB cap' }, { label: 'Spill to disk' }],
+      })
+
+      // t=3 & t=4: two consecutive identical #dead-ends beats AFTER the Question Card
+      store.postChannelMessage({
+        runId: run.id,
+        channelId: channels.deadEnds.id,
+        senderAgentId: a1.id,
+        senderLabel: a1.id,
+        body: 'In-memory cache OOMs above 1M keys',
+      })
+      store.postChannelMessage({
+        runId: run.id,
+        channelId: channels.deadEnds.id,
+        senderAgentId: a1.id,
+        senderLabel: a1.id,
+        body: 'In-memory cache OOMs above 1M keys',
+      })
+
+      const inspectState = buildReadOnlyInspectState(store, runDir, store.getRun(run.id)!)
+      const ids = inspectState.channelMessages.map((m) => m.id)
+      // All projected IDs must be strictly unique (zero collision between -2_000_001 and -5_000_001)
+      expect(new Set(ids).size).toBe(ids.length)
+      expect(ids).toContain(-5_000_001)
+
+      const kinds = inspectState.channelMessages.map((m) => m.chatKind)
+      expect(kinds).toEqual(['milestone', 'user_question', 'milestone'])
+
+      // Beat before Question Card must NOT coalesce with beats after Question Card
+      expect(inspectState.channelMessages[0]?.storyBeat?.repeatCount).toBeUndefined()
+      expect(inspectState.channelMessages[1]?.userQuestion?.question).toBe(
+        'Can we cap the LRU cache at 512MB?',
+      )
+      // Consecutive identical beats after Question Card still coalesce cleanly
+      expect(inspectState.channelMessages[2]?.storyBeat?.repeatCount).toBe(2)
+    } finally {
+      store.close()
+    }
+  })
 })

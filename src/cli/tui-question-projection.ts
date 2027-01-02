@@ -41,7 +41,7 @@ export function projectStoreUserQuestions(params: {
     const sender = params.workerById.get(record.agentId)
     const clockTime = extractShortClockTime(record.createdAt)
     questionMessages.push({
-      id: -(2_000_000 + idx + 1),
+      id: -(5_000_000 + idx + 1),
       channelKind: 'scoped',
       agentId: record.agentId,
       senderLabel: sender ? `${sender.id} (${sender.profileName})` : record.agentId,
