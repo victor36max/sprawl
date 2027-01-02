@@ -327,6 +327,9 @@ export async function main(
     ...(options.updateStatePath === undefined && entryUpdate.statePath !== null
       ? { updateStatePath: entryUpdate.statePath }
       : {}),
+    ...(options.updateAutoScheduled === undefined && entryUpdate.result.status === 'scheduled'
+      ? { updateAutoScheduled: true }
+      : {}),
   })
 
   if (result.stdout.length > 0) {

@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto'
 import { existsSync } from 'node:fs'
-import { resolve } from 'node:path'
+import { dirname, resolve } from 'node:path'
 import type { Terminal } from '@earendil-works/pi-tui'
 import packageJson from '../../package.json' with { type: 'json' }
 import {
@@ -46,9 +46,14 @@ import {
 import {
   createTuiUpdatePoller,
   detectInstallChannel,
-  relaunchUpdatedExecutable,
+  formatReloadHandoffMessage,
+  hasActiveCliOtaWorker,
+  isSemverNewer,
+  readCliOtaState,
+  resolveOtaInstallDir,
+  resolveOtaStatePath,
   type InstallChannelDetection,
-  type RelaunchExecutableFn,
+  type PassiveUpdateNotice,
 } from '@/updater/index'
 import {
   createWorkspaceManager,
@@ -83,11 +88,11 @@ export interface ExecuteCliRunOptions {
   readonly synthesizeChildren?: SwarmOrchestratorOptions['synthesizeChildren']
   readonly promotionStrategy?: RepoPromotionStrategy
   readonly env?: Readonly<Record<string, string>>
-  readonly relaunchExecutable?: RelaunchExecutableFn
   readonly disableAutoUpdate?: boolean
   readonly updatePollIntervalMs?: number
   readonly updateChannelInfo?: InstallChannelDetection
   readonly updateStatePath?: string
+  readonly updateAutoScheduled?: boolean
   readonly detectUpdateChannel?: () => InstallChannelDetection
   readonly updateFetchImpl?: typeof fetch
   readonly onOrchestratorCreated?: (orchestrator: SwarmOrchestrator) => void
@@ -295,26 +300,48 @@ export function resolveStartupChannelInfo(options: ExecuteCliRunOptions): Instal
   )
 }
 
-async function maybeRelaunchForReload(
+function finalizeReloadExit(
   result: ExecuteCliRunResult,
-  cwd: string | undefined,
   options: ExecuteCliRunOptions,
   channelInfo: InstallChannelDetection,
-): Promise<ExecuteCliRunResult> {
+  reloadNotice: PassiveUpdateNotice | null,
+): ExecuteCliRunResult {
   if (result.navigationAction !== 'reload' || result.runId === undefined) {
     return result
   }
-  const relaunch = options.relaunchExecutable ?? relaunchUpdatedExecutable
-  const exitCode = await relaunch(['resume', result.runId], {
-    ...(cwd !== undefined ? { cwd } : {}),
-    ...(options.env !== undefined ? { env: options.env } : {}),
-    channelInfo,
-  })
+  const pathOpts = options.homeDir !== undefined ? { homeDir: options.homeDir } : {}
+  const statePath = options.updateStatePath ?? resolveOtaStatePath(channelInfo, pathOpts)
+  const installDir =
+    options.updateStatePath !== undefined
+      ? dirname(options.updateStatePath)
+      : resolveOtaInstallDir(channelInfo, pathOpts)
+  const diskState = readCliOtaState(statePath)
+  const alreadyInstalled =
+    diskState.status === 'updated' &&
+    diskState.latestVersion !== null &&
+    isSemverNewer(diskState.latestVersion, packageJson.version)
+  const waitingWorker =
+    !alreadyInstalled && (hasActiveCliOtaWorker(installDir) || reloadNotice?.waitingWorker === true)
+  const version =
+    reloadNotice?.version ??
+    (diskState.latestVersion !== null && isSemverNewer(diskState.latestVersion, packageJson.version)
+      ? diskState.latestVersion
+      : undefined)
+  const runTerminal =
+    result.orchestratorResult !== undefined &&
+    isTerminalRunStatus(result.orchestratorResult.run.status)
   return {
-    exitCode,
-    stdout: '',
+    ...result,
+    exitCode: 0,
+    stdout: formatReloadHandoffMessage({
+      target: 'run',
+      runId: result.runId,
+      runTerminal,
+      ...(version !== undefined ? { version } : {}),
+      waitingWorker,
+      alreadyInstalled,
+    }),
     stderr: '',
-    runId: result.runId,
     navigationAction: 'reload',
   }
 }
@@ -415,9 +442,21 @@ async function runOrchestratorWithUi(params: {
   readonly config: ResolvedRunConfig
   readonly command: ParsedRunCommand | ParsedResumeCommand | ParsedFollowUpCommand
   readonly options: ExecuteCliRunOptions
+  readonly onReloadNotice?: (notice: PassiveUpdateNotice | null) => void
 }): Promise<ExecuteCliRunResult> {
-  const { runId, prompt, resume, followUp, store, detection, runDir, config, command, options } =
-    params
+  const {
+    runId,
+    prompt,
+    resume,
+    followUp,
+    store,
+    detection,
+    runDir,
+    config,
+    command,
+    options,
+    onReloadNotice,
+  } = params
   const useHeadless = shouldUseHeadless(command, config, options)
   const persistedRun = resume ? store.getRun(runId) : null
   const reopenTerminalInPostCompletion =
@@ -439,6 +478,7 @@ async function runOrchestratorWithUi(params: {
     command,
     options,
     useHeadless,
+    ...(onReloadNotice !== undefined ? { onReloadNotice } : {}),
     ...(reopenTerminalInPostCompletion && persistedRun !== null
       ? { terminalRunToHydrate: persistedRun }
       : {}),
@@ -457,6 +497,7 @@ async function executeOrchestratorWithUiBody(params: {
   readonly command: ParsedRunCommand | ParsedResumeCommand | ParsedFollowUpCommand
   readonly options: ExecuteCliRunOptions
   readonly useHeadless: boolean
+  readonly onReloadNotice?: (notice: PassiveUpdateNotice | null) => void
   readonly terminalRunToHydrate?: RunRecord
 }): Promise<ExecuteCliRunResult> {
   const {
@@ -471,6 +512,7 @@ async function executeOrchestratorWithUiBody(params: {
     command,
     options,
     useHeadless,
+    onReloadNotice,
     terminalRunToHydrate,
   } = params
   const runDirPath = runDir.runDir
@@ -629,6 +671,7 @@ async function executeOrchestratorWithUiBody(params: {
             ? { channelInfo: options.updateChannelInfo }
             : {}),
           ...(options.updateStatePath !== undefined ? { statePath: options.updateStatePath } : {}),
+          ...(options.updateAutoScheduled === true ? { autoUpdateScheduled: true } : {}),
           ...(options.updateFetchImpl !== undefined ? { fetchImpl: options.updateFetchImpl } : {}),
           ...(options.updatePollIntervalMs !== undefined
             ? { pollIntervalMs: options.updatePollIntervalMs }
@@ -675,6 +718,7 @@ async function executeOrchestratorWithUiBody(params: {
 
     for (;;) {
       if (tuiBridge.getNavigationAction() === 'reload') {
+        onReloadNotice?.(updatePoller?.refreshFromDisk() ?? updatePoller?.getNotice() ?? null)
         tuiBridge.finish(result, false)
         return {
           exitCode: 0,
@@ -713,6 +757,7 @@ async function executeOrchestratorWithUiBody(params: {
       tuiBridge.enterPostCompletion(result)
       const nextAction = await tuiBridge.waitForPostCompletionAction()
       if (nextAction.kind === 'reload') {
+        onReloadNotice?.(updatePoller?.refreshFromDisk() ?? updatePoller?.getNotice() ?? null)
         tuiBridge.finish(result, false)
         return {
           exitCode: 0,
@@ -804,6 +849,7 @@ export async function executeRunCommand(
     updateChannelInfo: startupChannelInfo,
   }
   let result: ExecuteCliRunResult
+  let reloadNotice: PassiveUpdateNotice | null = null
   try {
     result = await runOrchestratorWithUi({
       runId,
@@ -815,12 +861,15 @@ export async function executeRunCommand(
       config,
       command,
       options: effectiveOptions,
+      onReloadNotice: (notice) => {
+        reloadNotice = notice
+      },
     })
   } finally {
     store.close()
   }
 
-  return maybeRelaunchForReload(result, cwd, effectiveOptions, startupChannelInfo)
+  return finalizeReloadExit(result, effectiveOptions, startupChannelInfo, reloadNotice)
 }
 
 async function executePersistedRunCommand(params: {
@@ -871,6 +920,7 @@ async function executePersistedRunCommand(params: {
     updateChannelInfo: startupChannelInfo,
   }
   let result: ExecuteCliRunResult
+  let reloadNotice: PassiveUpdateNotice | null = null
   try {
     const existingRun = store.getRun(runId)
     if (existingRun === null) {
@@ -904,12 +954,15 @@ async function executePersistedRunCommand(params: {
       config: mergedConfig,
       command,
       options: effectiveOptions,
+      onReloadNotice: (notice) => {
+        reloadNotice = notice
+      },
     })
   } finally {
     store.close()
   }
 
-  return maybeRelaunchForReload(result, options.cwd, effectiveOptions, startupChannelInfo)
+  return finalizeReloadExit(result, effectiveOptions, startupChannelInfo, reloadNotice)
 }
 
 export function executeResumeCommand(

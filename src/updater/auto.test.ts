@@ -1,8 +1,21 @@
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { spawn } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { autoUpdate, type AutoUpdateOptions } from 'cli-ota'
 import { afterEach, describe, expect, it } from 'vitest'
+import { z } from 'zod'
 import {
   buildAutoUpdateOptions,
   CLI_OTA_BUSY_CODE,
@@ -14,7 +27,35 @@ import {
   STANDALONE_VERIFY_ARGS,
   UPDATE_CHECK_INTERVAL_MS,
 } from './auto'
-import { resolveOtaCacheDir, resolveOtaInstallDir, resolveOtaStatePath } from './state'
+import { createTuiUpdatePoller } from './poller'
+import { formatReloadHandoffMessage } from './process'
+import {
+  hasActiveCliOtaWorker,
+  hasOtherLiveCliOtaSessions,
+  readCliOtaState,
+  resolveOtaCacheDir,
+  resolveOtaInstallDir,
+  resolveOtaStatePath,
+} from './state'
+
+const SessionReadySchema = z.object({
+  pid: z.number().int().positive(),
+  res: z.object({
+    status: z.string(),
+    statePath: z.string().optional(),
+  }),
+})
+
+async function waitUntil(predicate: () => boolean, timeoutMs = 8_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (predicate()) {
+      return
+    }
+    await new Promise((resolve) => setTimeout(resolve, 40))
+  }
+  throw new Error('Timed out waiting for cli-ota lifecycle condition')
+}
 
 const tempDirs: string[] = []
 
@@ -38,10 +79,20 @@ describe('updater/auto', () => {
     expect(isAutoUpdateDisabledByEnv({})).toBe(false)
     expect(isAutoUpdateDisabledByEnv({ SPRAWL_NO_AUTO_UPDATE: '1' })).toBe(true)
     expect(isAutoUpdateDisabledByEnv({ SPRAWL_NO_AUTO_UPDATE: 'true' })).toBe(true)
+    expect(isAutoUpdateDisabledByEnv({ SPRAWL_NO_AUTO_UPDATE: 'on' })).toBe(true)
     expect(isAutoUpdateDisabledByEnv({ CLI_OTA_DISABLE: '1' })).toBe(true)
     expect(isAutoUpdateDisabledByEnv({ CLI_OTA_DISABLE: 'yes' })).toBe(true)
+    expect(isAutoUpdateDisabledByEnv({ CLI_OTA_DISABLE: 'on' })).toBe(true)
     expect(isAutoUpdateDisabledByEnv({ CI: 'true' })).toBe(true)
-    expect(isAutoUpdateDisabledByEnv({ CI: '0', CLI_OTA_DISABLE: 'false' })).toBe(false)
+    expect(isAutoUpdateDisabledByEnv({ CI: 'github' })).toBe(true)
+    expect(
+      isAutoUpdateDisabledByEnv({
+        CI: '0',
+        CLI_OTA_DISABLE: 'false',
+        SPRAWL_NO_AUTO_UPDATE: 'FALSE',
+      }),
+    ).toBe(false)
+    expect(isAutoUpdateDisabledByEnv({ CI: '', CLI_OTA_DISABLE: '   ' })).toBe(false)
 
     // Eligible interactive foreground launches
     for (const argv of [
@@ -322,4 +373,175 @@ describe('updater/auto', () => {
       expect(fallback.result).toEqual({ status: 'skipped', reason: 'unavailable' })
     }
   })
+
+  it('lets a real waiting detached cli-ota worker commit immediately when a foreground session exits on U reload', async () => {
+    if (process.platform === 'win32') {
+      return
+    }
+    const dir = makeTempDir()
+    const cacheDir = path.join(dir, 'ota-cache')
+    const binPath = path.join(dir, 'sprawl')
+    const readyFile = path.join(dir, 'session-ready.json')
+    const assetName = `sprawl-${process.platform}-${process.arch}`
+    const oldPayload = '#!/bin/sh\necho "sprawl 0.34.3"\n'
+    const newPayload = '#!/bin/sh\necho "sprawl 0.35.0"\n'
+    const newSha = createHash('sha256').update(newPayload).digest('hex')
+    const manifest = `${newSha}  ${assetName}\n`
+
+    writeFileSync(binPath, oldPayload, 'utf8')
+    chmodSync(binPath, 0o755)
+
+    const cliOtaUrl = pathToFileURL(path.resolve('node_modules/cli-ota/src/index.js')).href
+    const entryScript = path.join(dir, 'session-entry.mjs')
+    writeFileSync(
+      entryScript,
+      `import { writeFileSync } from 'node:fs'
+import { autoUpdate } from ${JSON.stringify(cliOtaUrl)}
+
+const assetName = ${JSON.stringify(assetName)}
+const manifest = ${JSON.stringify(manifest)}
+const newPayload = ${JSON.stringify(newPayload)}
+
+const fetchImpl = async (input) => {
+  const url = typeof input === 'string' ? input : input.href
+  if (url === 'https://github.com/victor36max/sprawl/releases/latest') {
+    return new Response(null, {
+      status: 302,
+      headers: { location: 'https://github.com/victor36max/sprawl/releases/tag/v0.35.0' },
+    })
+  }
+  if (url === 'https://github.com/victor36max/sprawl/releases/download/v0.35.0/SHA256SUMS.txt') {
+    return new Response(manifest, { status: 200 })
+  }
+  if (url === 'https://github.com/victor36max/sprawl/releases/download/v0.35.0/' + assetName) {
+    return new Response(newPayload, { status: 200 })
+  }
+  return new Response('not found', { status: 404 })
+}
+
+const res = await autoUpdate({
+  repo: 'victor36max/sprawl',
+  packageName: 'sprawl',
+  binaryName: 'sprawl',
+  currentVersion: '0.34.3',
+  channel: 'standalone',
+  binaryPath: ${JSON.stringify(binPath)},
+  verifyArgs: ['--version'],
+  cacheDir: ${JSON.stringify(cacheDir)},
+  intervalMs: 0,
+  enabled: true,
+  fetchImpl,
+})
+
+writeFileSync(${JSON.stringify(readyFile)}, JSON.stringify({ pid: process.pid, res }), 'utf8')
+process.stdin.resume()
+process.stdin.once('data', () => {
+  process.exit(0)
+})
+process.stdin.once('end', () => {
+  process.exit(0)
+})
+`,
+      'utf8',
+    )
+
+    const childEnv = { ...process.env }
+    delete childEnv['CI']
+    delete childEnv['CLI_OTA_DISABLE']
+    delete childEnv['CLI_OTA_WORKER']
+    delete childEnv['CLI_OTA_VERIFY']
+    delete childEnv['SPRAWL_NO_AUTO_UPDATE']
+
+    const child = spawn(process.execPath, [entryScript], {
+      env: childEnv,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    })
+
+    const channelInfo = { channel: 'standalone' as const, binaryPath: binPath }
+    const installDir = resolveOtaInstallDir(channelInfo, { cacheDir })!
+    const statePath = resolveOtaStatePath(channelInfo, { cacheDir })!
+
+    try {
+      await waitUntil(() => existsSync(readyFile))
+      const ready = SessionReadySchema.parse(JSON.parse(readFileSync(readyFile, 'utf8')))
+      expect(ready.res.status).toBe('scheduled')
+      expect(ready.res.statePath).toBe(statePath)
+
+      // Detached worker is active and waiting in idle() while the foreground session holds its lease
+      await waitUntil(() => {
+        const workerDir = path.join(installDir, 'worker')
+        if (!existsSync(workerDir)) {
+          return false
+        }
+        return readdirSync(workerDir).some((entry) => entry.startsWith('active-'))
+      })
+      expect(hasActiveCliOtaWorker(installDir)).toBe(true)
+      expect(hasOtherLiveCliOtaSessions(installDir, { currentPid: process.pid })).toBe(true)
+      // Binary MUST remain on 0.34.3 while foreground session is still open
+      expect(readFileSync(binPath, 'utf8')).toBe(oldPayload)
+
+      // Open-TUI poller detects the waiting detached worker + newer version and enables U reload
+      const poller = createTuiUpdatePoller({
+        currentVersion: '0.34.3',
+        cacheDir,
+        statePath,
+        env: {},
+        isTty: true,
+        command: 'run',
+        channelInfo,
+        pollIntervalMs: 0,
+        fetchImpl: async () =>
+          new Response(null, {
+            status: 302,
+            headers: { location: 'https://github.com/victor36max/sprawl/releases/tag/v0.35.0' },
+          }),
+      })
+      try {
+        const notice = await poller.pollNow()
+        expect(notice).toEqual({
+          kind: 'staged',
+          version: '0.35.0',
+          channel: 'standalone',
+          waitingWorker: true,
+        })
+      } finally {
+        await poller.stop()
+      }
+
+      const handoff = formatReloadHandoffMessage({
+        target: 'run',
+        runId: 'run-ota-e2e',
+        version: '0.35.0',
+        waitingWorker: true,
+        alreadyInstalled: false,
+      })
+      expect(handoff).toContain('sprawl resume run-ota-e2e')
+
+      // Simulate pressing U: foreground session exits cleanly, releasing its session-* lease
+      const exitPromise = new Promise<number | null>((resolve) => {
+        child.once('exit', (code) => resolve(code))
+      })
+      child.stdin.write('U')
+      child.stdin.end()
+      expect(await exitPromise).toBe(0)
+
+      // Waiting detached cli-ota worker immediately commits the atomic swap and writes result.json!
+      await waitUntil(
+        () => readCliOtaState(statePath).status === 'updated' && !hasActiveCliOtaWorker(installDir),
+      )
+
+      expect(readFileSync(binPath, 'utf8')).toBe(newPayload)
+      expect(readFileSync(`${binPath}.ota.bak`, 'utf8')).toBe(oldPayload)
+      expect(readCliOtaState(statePath)).toMatchObject({
+        status: 'updated',
+        latestVersion: '0.35.0',
+      })
+      expect(hasOtherLiveCliOtaSessions(installDir, { currentPid: process.pid })).toBe(false)
+      expect(hasActiveCliOtaWorker(installDir)).toBe(false)
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill('SIGKILL')
+      }
+    }
+  }, 15_000)
 })

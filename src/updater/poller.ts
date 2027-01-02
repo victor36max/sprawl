@@ -1,10 +1,13 @@
+import path from 'node:path'
 import { shouldAutoCheckUpdate, UPDATE_CHECK_INTERVAL_MS, type AutoUpdateGateOptions } from './auto'
 import { detectInstallChannel } from './channel'
 import {
   formatDefaultUpgradeHint,
+  hasActiveCliOtaWorker,
   isOtaCheckDue,
   isSemverNewer,
   readCliOtaState,
+  resolveOtaInstallDir,
   resolveOtaStatePath,
   resolvePassiveUpdateNotice,
   type PassiveUpdateNotice,
@@ -17,6 +20,7 @@ export interface TuiUpdatePollerOptions
   extends Omit<ExecuteUpdateOptions, 'mode'>, AutoUpdateGateOptions {
   readonly pollIntervalMs?: number
   readonly checkIntervalMs?: number
+  readonly autoUpdateScheduled?: boolean
   readonly force?: boolean
   readonly onNoticeChange?: (notice: PassiveUpdateNotice | null) => void
 }
@@ -42,8 +46,24 @@ function arePassiveNoticesEqual(
     a.kind === b.kind &&
     a.version === b.version &&
     a.channel === b.channel &&
+    (a.waitingWorker ?? false) === (b.waitingWorker ?? false) &&
     a.upgradeHint === b.upgradeHint
   )
+}
+
+function promoteForWaitingWorker(
+  notice: PassiveUpdateNotice,
+  waitingWorker: boolean,
+): PassiveUpdateNotice {
+  if (!waitingWorker || notice.kind === 'staged') {
+    return notice
+  }
+  return {
+    kind: 'staged',
+    version: notice.version,
+    channel: notice.channel,
+    waitingWorker: true,
+  }
 }
 
 export function createTuiUpdatePoller(options: TuiUpdatePollerOptions): TuiUpdatePoller {
@@ -62,6 +82,13 @@ export function createTuiUpdatePoller(options: TuiUpdatePollerOptions): TuiUpdat
       ...(options.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
       ...(options.cacheDir !== undefined ? { cacheDir: options.cacheDir } : {}),
     })
+  const installDir =
+    options.statePath !== undefined
+      ? path.dirname(options.statePath)
+      : resolveOtaInstallDir(channelInfo, {
+          ...(options.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
+          ...(options.cacheDir !== undefined ? { cacheDir: options.cacheDir } : {}),
+        })
 
   const abortController = new AbortController()
   const nowMs = options.nowMs ?? (() => Date.now())
@@ -71,15 +98,30 @@ export function createTuiUpdatePoller(options: TuiUpdatePollerOptions): TuiUpdat
   let lastMemoryCheckMs: number | null = null
   let memoryAvailableNotice: PassiveUpdateNotice | null = null
 
-  const readDiskNotice = (): PassiveUpdateNotice | null =>
-    resolvePassiveUpdateNotice(
-      readCliOtaState(statePath),
-      options.currentVersion,
-      channelInfo.channel,
-    )
+  const isWorkerActive = (): boolean =>
+    hasActiveCliOtaWorker(installDir, {
+      nowMs,
+      ...(options.isProcessAlive !== undefined ? { isProcessAlive: options.isProcessAlive } : {}),
+    })
+
+  const readDiskNotice = (waitingWorker: boolean): PassiveUpdateNotice | null => {
+    const diskState = readCliOtaState(statePath)
+    if (
+      diskState.status === 'current' &&
+      diskState.checkedAt !== null &&
+      lastMemoryCheckMs !== null &&
+      diskState.checkedAt >= lastMemoryCheckMs
+    ) {
+      memoryAvailableNotice = null
+    }
+    return resolvePassiveUpdateNotice(diskState, options.currentVersion, channelInfo.channel, {
+      waitingWorker,
+    })
+  }
 
   const resolveEffectiveNotice = (
     diskNotice: PassiveUpdateNotice | null,
+    waitingWorker: boolean,
   ): PassiveUpdateNotice | null => {
     if (diskNotice !== null) {
       if (diskNotice.kind === 'staged') {
@@ -89,14 +131,21 @@ export function createTuiUpdatePoller(options: TuiUpdatePollerOptions): TuiUpdat
         memoryAvailableNotice !== null &&
         isSemverNewer(memoryAvailableNotice.version, diskNotice.version)
       ) {
-        return memoryAvailableNotice
+        return promoteForWaitingWorker(memoryAvailableNotice, waitingWorker)
       }
-      return diskNotice
+      return promoteForWaitingWorker(diskNotice, waitingWorker)
     }
-    return memoryAvailableNotice
+    if (memoryAvailableNotice !== null) {
+      return promoteForWaitingWorker(memoryAvailableNotice, waitingWorker)
+    }
+    return null
   }
 
-  let currentNotice = resolveEffectiveNotice(readDiskNotice())
+  const initialWorkerActive = isWorkerActive()
+  let currentNotice = resolveEffectiveNotice(
+    readDiskNotice(initialWorkerActive),
+    initialWorkerActive,
+  )
 
   const notifyIfChanged = (nextNotice: PassiveUpdateNotice | null): PassiveUpdateNotice | null => {
     if (stopped) {
@@ -110,8 +159,9 @@ export function createTuiUpdatePoller(options: TuiUpdatePollerOptions): TuiUpdat
   }
 
   const refreshFromDisk = (): PassiveUpdateNotice | null => {
-    const diskNotice = readDiskNotice()
-    return notifyIfChanged(resolveEffectiveNotice(diskNotice))
+    const waitingWorker = isWorkerActive()
+    const diskNotice = readDiskNotice(waitingWorker)
+    return notifyIfChanged(resolveEffectiveNotice(diskNotice, waitingWorker))
   }
 
   const canRunPassiveCheck = (): boolean =>
@@ -128,13 +178,15 @@ export function createTuiUpdatePoller(options: TuiUpdatePollerOptions): TuiUpdat
     if (stopped) {
       return Promise.resolve(currentNotice)
     }
+    const waitingWorker = isWorkerActive()
     const diskState = readCliOtaState(statePath)
     const diskNotice = resolvePassiveUpdateNotice(
       diskState,
       options.currentVersion,
       channelInfo.channel,
+      { waitingWorker },
     )
-    notifyIfChanged(resolveEffectiveNotice(diskNotice))
+    notifyIfChanged(resolveEffectiveNotice(diskNotice, waitingWorker))
 
     if (diskNotice?.kind === 'staged' || !canRunPassiveCheck()) {
       return Promise.resolve(currentNotice)
@@ -143,7 +195,9 @@ export function createTuiUpdatePoller(options: TuiUpdatePollerOptions): TuiUpdat
     const now = nowMs()
     const diskDue = isOtaCheckDue(diskState, now, checkIntervalMs)
     const memoryDue = lastMemoryCheckMs === null || now - lastMemoryCheckMs >= checkIntervalMs
-    if (options.force !== true && (!diskDue || !memoryDue)) {
+    const workerNeedsVersionDiscovery =
+      (waitingWorker || options.autoUpdateScheduled === true) && memoryAvailableNotice === null
+    if (options.force !== true && !workerNeedsVersionDiscovery && (!diskDue || !memoryDue)) {
       return Promise.resolve(currentNotice)
     }
 
@@ -191,11 +245,23 @@ export function createTuiUpdatePoller(options: TuiUpdatePollerOptions): TuiUpdat
 
   const pollIntervalMs = options.pollIntervalMs ?? TUI_UPDATE_POLL_INTERVAL_MS
   let timer: ReturnType<typeof setInterval> | null = null
+  let initialWorkerTimer: ReturnType<typeof setTimeout> | null = null
   if (pollIntervalMs > 0) {
     timer = setInterval(() => {
       void pollNow()
     }, pollIntervalMs)
     timer.unref()
+    if (
+      currentNotice === null &&
+      canRunPassiveCheck() &&
+      (options.autoUpdateScheduled === true || initialWorkerActive)
+    ) {
+      initialWorkerTimer = setTimeout(() => {
+        initialWorkerTimer = null
+        void pollNow()
+      }, 0)
+      initialWorkerTimer.unref()
+    }
   }
 
   return {
@@ -207,6 +273,10 @@ export function createTuiUpdatePoller(options: TuiUpdatePollerOptions): TuiUpdat
     async stop(): Promise<void> {
       if (!stopped) {
         stopped = true
+        if (initialWorkerTimer !== null) {
+          clearTimeout(initialWorkerTimer)
+          initialWorkerTimer = null
+        }
         if (timer !== null) {
           clearInterval(timer)
           timer = null

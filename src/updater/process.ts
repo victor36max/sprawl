@@ -1,22 +1,9 @@
 import { spawn } from 'node:child_process'
 import { signalProcessGroup } from '@/adapters/process'
 import { buildSpawnPlan, type ResolvedSpawnPlan } from '@/adapters/windows-spawn'
-import {
-  detectInstallChannel,
-  isCompiledStandaloneBuild,
-  SPRAWL_OTA_PRODUCT,
-  type InstallChannelDetection,
-} from './channel'
 
 export const PROCESS_GROUP_KILL_GRACE_MS = 2_000
 const POST_SIGKILL_REAP_FALLBACK_MS = 500
-
-function ignoreSigInt(): void {}
-
-export interface RelaunchSignalTarget {
-  on(event: 'SIGINT' | 'SIGTERM', listener: () => void): unknown
-  off(event: 'SIGINT' | 'SIGTERM', listener: () => void): unknown
-}
 
 export type PackageManagerRunResult = {
   readonly exitCode: number
@@ -31,6 +18,15 @@ export interface RunPackageManagerOptions {
   readonly killGraceMs?: number
   readonly platform?: NodeJS.Platform
   readonly pathDelimiter?: string
+}
+
+export interface FormatReloadHandoffOptions {
+  readonly target: 'launcher' | 'run'
+  readonly runId?: string
+  readonly runTerminal?: boolean
+  readonly version?: string
+  readonly waitingWorker: boolean
+  readonly alreadyInstalled: boolean
 }
 
 function normalizeSpawnEnv(
@@ -71,15 +67,6 @@ export type RunPackageManagerFn = (
   command: readonly string[],
   options: RunPackageManagerOptions,
 ) => Promise<PackageManagerRunResult>
-
-export type RelaunchExecutableFn = (
-  args: readonly string[],
-  options?: {
-    readonly cwd?: string
-    readonly env?: Readonly<Record<string, string | undefined>>
-    readonly channelInfo?: InstallChannelDetection
-  },
-) => Promise<number>
 
 export function runPackageManagerCommand(
   command: readonly string[],
@@ -237,149 +224,26 @@ export function runPackageManagerCommand(
   })
 }
 
-export function resolveRelaunchInvocation(
-  args: readonly string[],
-  options: {
-    readonly channelInfo?: InstallChannelDetection
-    readonly execPath?: string
-    readonly argv1?: string
-    readonly isStandaloneBuild?: boolean
-  } = {},
-): { readonly command: string; readonly args: readonly string[] } {
-  const channelInfo = options.channelInfo ?? detectInstallChannel()
-  const execPath = options.execPath ?? process.execPath
-  const argv1 = options.argv1 ?? process.argv[1]
-  const isStandaloneBuild = options.isStandaloneBuild ?? isCompiledStandaloneBuild()
-
-  if (channelInfo.channel === 'standalone' && channelInfo.binaryPath !== undefined) {
-    return {
-      command: channelInfo.binaryPath,
-      args: [...args],
+export function formatReloadHandoffMessage(options: FormatReloadHandoffOptions): string {
+  const versionSuffix = options.version !== undefined ? ` v${options.version}` : ''
+  if (options.target === 'run' && options.runId !== undefined) {
+    const resumeCmd = `sprawl resume ${options.runId}`
+    const exitVerb = options.runTerminal === true ? 'Exiting' : 'Paused'
+    const reopenVerb = options.runTerminal === true ? 'Reopen' : 'Resume'
+    if (options.alreadyInstalled) {
+      return `${exitVerb} run ${options.runId} to reload sprawl${versionSuffix}.\n${reopenVerb} on the updated version:\n  ${resumeCmd}\n`
     }
+    if (options.waitingWorker) {
+      return `${exitVerb} run ${options.runId} so the background updater can finish installing sprawl${versionSuffix}.\n${reopenVerb} on the updated version:\n  ${resumeCmd}\n`
+    }
+    return `${exitVerb} run ${options.runId} to update sprawl${versionSuffix}.\nInstall and ${reopenVerb.toLowerCase()} on the updated version:\n  sprawl update && ${resumeCmd}\n`
   }
 
-  if (!isStandaloneBuild && argv1 !== undefined && argv1.length > 0) {
-    const normalized = argv1.replaceAll('\\', '/').toLowerCase()
-    // pnpm global upgrades update the bin symlink to a new .pnpm/sprawl@<ver> directory;
-    // re-execing the `sprawl` command on PATH picks up the newly installed version cleanly.
-    // Never pass synthetic Bun VFS entrypoints (/$bunfs/) as script arguments.
-    if (normalized.includes('/.pnpm/') || normalized.includes('/$bunfs/')) {
-      return {
-        command: SPRAWL_OTA_PRODUCT.binaryName,
-        args: [...args],
-      }
-    }
-    return {
-      command: execPath,
-      args: [argv1, ...args],
-    }
+  if (options.alreadyInstalled) {
+    return `sprawl${versionSuffix} is ready.\nRestart on the updated version:\n  sprawl\n`
   }
-
-  return {
-    command: SPRAWL_OTA_PRODUCT.binaryName,
-    args: [...args],
+  if (options.waitingWorker) {
+    return `Exiting sprawl so the background updater can finish installing${versionSuffix}.\nRestart on the updated version:\n  sprawl\n`
   }
-}
-
-export function resolveRelaunchSpawnPlan(
-  args: readonly string[],
-  options: {
-    readonly env?: Readonly<Record<string, string | undefined>>
-    readonly channelInfo?: InstallChannelDetection
-    readonly execPath?: string
-    readonly argv1?: string
-    readonly isStandaloneBuild?: boolean
-    readonly platform?: NodeJS.Platform
-    readonly pathDelimiter?: string
-  } = {},
-): ResolvedSpawnPlan {
-  const invocation = resolveRelaunchInvocation(args, {
-    ...(options.channelInfo !== undefined ? { channelInfo: options.channelInfo } : {}),
-    ...(options.execPath !== undefined ? { execPath: options.execPath } : {}),
-    ...(options.argv1 !== undefined ? { argv1: options.argv1 } : {}),
-    ...(options.isStandaloneBuild !== undefined
-      ? { isStandaloneBuild: options.isStandaloneBuild }
-      : {}),
-  })
-  return buildSpawnPlan(
-    {
-      command: invocation.command,
-      args: invocation.args,
-      env: normalizeSpawnEnv(options.env ?? process.env),
-    },
-    {
-      ...(options.platform !== undefined ? { platform: options.platform } : {}),
-      ...(options.pathDelimiter !== undefined ? { pathDelimiter: options.pathDelimiter } : {}),
-    },
-  )
-}
-
-export function relaunchUpdatedExecutable(
-  args: readonly string[],
-  options: {
-    readonly cwd?: string
-    readonly env?: Readonly<Record<string, string | undefined>>
-    readonly channelInfo?: InstallChannelDetection
-    readonly signalTarget?: RelaunchSignalTarget
-  } = {},
-): Promise<number> {
-  const spawnEnv = normalizeSpawnEnv(options.env ?? process.env)
-  const plan = resolveRelaunchSpawnPlan(args, {
-    env: spawnEnv,
-    ...(options.channelInfo !== undefined ? { channelInfo: options.channelInfo } : {}),
-  })
-  const signalTarget: RelaunchSignalTarget = options.signalTarget ?? process
-  return new Promise<number>((resolveExit) => {
-    const child = spawn(plan.command, [...plan.args], {
-      cwd: options.cwd ?? process.cwd(),
-      env: spawnEnv,
-      stdio: 'inherit',
-      ...(plan.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
-    })
-
-    // Foreground child shares our terminal and receives Ctrl-C (SIGINT) directly;
-    // keep the parent alive until the child finishes cleanly, and forward SIGTERM.
-    const onSigTerm = (): void => {
-      if (child.pid !== undefined && !child.killed) {
-        try {
-          child.kill('SIGTERM')
-        } catch {
-          // Ignore ESRCH if child already exited.
-        }
-      }
-    }
-
-    signalTarget.on('SIGINT', ignoreSigInt)
-    signalTarget.on('SIGTERM', onSigTerm)
-
-    let settled = false
-    const finish = (exitCode: number): void => {
-      if (settled) {
-        return
-      }
-      settled = true
-      signalTarget.off('SIGINT', ignoreSigInt)
-      signalTarget.off('SIGTERM', onSigTerm)
-      resolveExit(exitCode)
-    }
-
-    child.once('error', () => {
-      finish(1)
-    })
-    child.once('close', (code, signal) => {
-      if (code !== null) {
-        finish(code)
-        return
-      }
-      if (signal === 'SIGINT') {
-        finish(130)
-        return
-      }
-      if (signal === 'SIGTERM') {
-        finish(143)
-        return
-      }
-      finish(1)
-    })
-  })
+  return `sprawl${versionSuffix} is available.\nInstall and restart on the updated version:\n  sprawl update && sprawl\n`
 }

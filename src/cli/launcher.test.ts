@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { stripTerminalSequences } from '@earendil-works/pi-tui'
 import { afterEach, describe, expect, it } from 'vitest'
 import { z } from 'zod'
@@ -26,7 +26,19 @@ import {
   validateLauncherDraft,
   VirtualTerminal,
 } from '@/tui/index'
-import { resolveOtaStatePath, writeCliOtaState } from '@/updater/index'
+import { resolveOtaInstallDir, resolveOtaStatePath } from '@/updater/index'
+
+function writeOtaResultFixture(
+  statePath: string,
+  payload: {
+    readonly checkedAt: number
+    readonly status: string
+    readonly latestVersion?: string | null
+  },
+): void {
+  mkdirSync(dirname(statePath), { recursive: true, mode: 0o700 })
+  writeFileSync(statePath, JSON.stringify(payload), { encoding: 'utf8', mode: 0o600 })
+}
 
 const tempDirs: string[] = []
 
@@ -1386,29 +1398,24 @@ describe('cli/launcher', () => {
     expect(res.stderr.trim().length).toBeGreaterThan(0)
   })
 
-  it('reloads updated sprawl executable from Launcher on U when update is staged and propagates child exit code', async () => {
+  it('exits cleanly on U reload from Launcher for staged updates and waiting detached cli-ota workers while ignoring non-updatable channels', async () => {
     const root = makeTempDir('sprawl-launcher-reload-')
     const projectDir = join(root, 'project')
     const homeDir = join(root, 'home')
     mkdirSync(projectDir, { recursive: true })
     mkdirSync(homeDir, { recursive: true })
 
-    const standaloneStatePath = resolveOtaStatePath(
-      { channel: 'standalone', binaryPath: '/usr/local/bin/sprawl' },
-      { homeDir },
-    )!
-    writeCliOtaState(standaloneStatePath, {
+    const standaloneChannel = {
+      channel: 'standalone' as const,
+      binaryPath: '/usr/local/bin/sprawl',
+    }
+    const standaloneStatePath = resolveOtaStatePath(standaloneChannel, { homeDir })!
+    writeOtaResultFixture(standaloneStatePath, {
       checkedAt: Date.now(),
       status: 'updated',
       latestVersion: '9.9.9',
-      reason: null,
     })
 
-    const relaunchCalls: Array<{
-      readonly args: readonly string[]
-      readonly cwd?: string
-      readonly channelInfo?: { readonly channel: string; readonly binaryPath?: string }
-    }> = []
     const term = new VirtualTerminal({ columns: 120, rows: 34 })
     const res = await executeLauncherCommand({
       cwd: projectDir,
@@ -1417,15 +1424,7 @@ describe('cli/launcher', () => {
       detectAvailable: () => ['agy'],
       discoverModels: async () => [],
       env: { SPRAWL_NO_AUTO_UPDATE: '1' },
-      updateChannelInfo: { channel: 'standalone', binaryPath: '/usr/local/bin/sprawl' },
-      relaunchExecutable: async (args, opts) => {
-        relaunchCalls.push({
-          args,
-          ...(opts?.cwd !== undefined ? { cwd: opts.cwd } : {}),
-          ...(opts?.channelInfo !== undefined ? { channelInfo: opts.channelInfo } : {}),
-        })
-        return 42
-      },
+      updateChannelInfo: standaloneChannel,
       onLauncherCreated: () => {
         queueMicrotask(() => {
           term.sendInput('\t') // leave prompt input -> settings focus
@@ -1434,18 +1433,47 @@ describe('cli/launcher', () => {
       },
     })
 
-    expect(res.exitCode).toBe(42)
+    expect(res.exitCode).toBe(0)
     expect(res.navigationAction).toBe('reload')
-    expect(relaunchCalls).toEqual([
-      {
-        args: [],
-        cwd: projectDir,
-        channelInfo: { channel: 'standalone', binaryPath: '/usr/local/bin/sprawl' },
-      },
-    ])
+    expect(res.stdout).toContain('9.9.9')
+    expect(res.stdout).toContain('sprawl')
 
-    // Non-updatable channel (dev) ignores standalone staged state so U does not relaunch
-    const devRelaunchCalls: Array<readonly string[]> = []
+    // Waiting detached cli-ota worker also enables U reload and exits cleanly so the worker can commit
+    const waitingHomeDir = join(root, 'waiting-home')
+    mkdirSync(waitingHomeDir, { recursive: true })
+    const npmInstallDir = resolveOtaInstallDir({ channel: 'npm' }, { homeDir: waitingHomeDir })!
+    const workerDir = join(npmInstallDir, 'worker')
+    mkdirSync(workerDir, { recursive: true, mode: 0o700 })
+    writeFileSync(join(workerDir, `active-${String(process.pid)}--launch-1-uuid`), '', 'utf8')
+    const waitingStatePath = resolveOtaStatePath({ channel: 'npm' }, { homeDir: waitingHomeDir })!
+    writeOtaResultFixture(waitingStatePath, {
+      checkedAt: Date.now(),
+      status: 'deferred',
+      latestVersion: '9.9.9',
+    })
+
+    const waitingTerm = new VirtualTerminal({ columns: 120, rows: 34 })
+    const waitingRes = await executeLauncherCommand({
+      cwd: projectDir,
+      homeDir: waitingHomeDir,
+      terminal: waitingTerm,
+      detectAvailable: () => ['agy'],
+      discoverModels: async () => [],
+      env: {},
+      updateChannelInfo: { channel: 'npm' },
+      onLauncherCreated: () => {
+        queueMicrotask(() => {
+          waitingTerm.sendInput('\t')
+          waitingTerm.sendInput('U')
+        })
+      },
+    })
+    expect(waitingRes.exitCode).toBe(0)
+    expect(waitingRes.navigationAction).toBe('reload')
+    expect(waitingRes.stdout).toContain('finish installing v9.9.9')
+    expect(waitingRes.stdout).toContain('sprawl')
+
+    // Non-updatable channel (dev) ignores standalone staged state so U does not reload
     const devTerm = new VirtualTerminal({ columns: 120, rows: 34 })
     const devRes = await executeLauncherCommand({
       cwd: projectDir,
@@ -1455,10 +1483,6 @@ describe('cli/launcher', () => {
       discoverModels: async () => [],
       env: { SPRAWL_NO_AUTO_UPDATE: '1' },
       updateChannelInfo: { channel: 'dev' },
-      relaunchExecutable: async (args) => {
-        devRelaunchCalls.push(args)
-        return 99
-      },
       onLauncherCreated: () => {
         queueMicrotask(() => {
           devTerm.sendInput('\t')
@@ -1468,7 +1492,7 @@ describe('cli/launcher', () => {
       },
     })
     expect(devRes.exitCode).toBe(0)
-    expect(devRelaunchCalls).toEqual([])
+    expect(devRes.navigationAction).toBeUndefined()
   })
 
   it('preserves startup standalone channelInfo when navigating Launcher -> Resume -> U reload even after post-swap detection degrades', async () => {
@@ -1482,11 +1506,10 @@ describe('cli/launcher', () => {
       { channel: 'standalone', binaryPath: '/usr/local/bin/sprawl' },
       { homeDir },
     )!
-    writeCliOtaState(standaloneStatePath, {
+    writeOtaResultFixture(standaloneStatePath, {
       checkedAt: Date.now(),
       status: 'updated',
       latestVersion: '9.9.9',
-      reason: null,
     })
 
     const pausedRunDir = resolveRunDirectory('run-paused-ota-reload', { cwd: projectDir, homeDir })
@@ -1506,12 +1529,6 @@ describe('cli/launcher', () => {
     pausedStore.close()
 
     let detectCalls = 0
-    const relaunchCalls: Array<{
-      readonly args: readonly string[]
-      readonly cwd?: string
-      readonly channelInfo?: { readonly channel: string; readonly binaryPath?: string }
-    }> = []
-
     const driver = createCompletingDriver()
     const drivers = new Map<HarnessKind, CliDriver>([['agy', driver]])
     const term = new VirtualTerminal({ columns: 140, rows: 34 })
@@ -1532,14 +1549,6 @@ describe('cli/launcher', () => {
           ? { channel: 'standalone', binaryPath: '/usr/local/bin/sprawl' }
           : { channel: 'unknown', reason: 'Simulated deleted Linux /proc/self/exe after swap' }
       },
-      relaunchExecutable: async (args, opts) => {
-        relaunchCalls.push({
-          args,
-          ...(opts?.cwd !== undefined ? { cwd: opts.cwd } : {}),
-          ...(opts?.channelInfo !== undefined ? { channelInfo: opts.channelInfo } : {}),
-        })
-        return 7
-      },
       onLauncherCreated: () => {
         queueMicrotask(() => {
           term.sendInput('\r') // Resume paused run from Recent Runs
@@ -1557,16 +1566,10 @@ describe('cli/launcher', () => {
       },
     })
 
-    expect(res.exitCode).toBe(7)
+    expect(res.exitCode).toBe(0)
     expect(res.navigationAction).toBe('reload')
+    expect(res.stdout).toContain('sprawl resume run-paused-ota-reload')
     expect(detectCalls).toBe(1)
-    expect(relaunchCalls).toEqual([
-      {
-        args: ['resume', 'run-paused-ota-reload'],
-        cwd: projectDir,
-        channelInfo: { channel: 'standalone', binaryPath: '/usr/local/bin/sprawl' },
-      },
-    ])
   })
 
   it('preserves startup standalone channelInfo across direct runCli("run") -> [n] Launcher return -> U reload', async () => {
@@ -1592,20 +1595,13 @@ describe('cli/launcher', () => {
       { channel: 'standalone', binaryPath: '/usr/local/bin/sprawl' },
       { homeDir },
     )!
-    writeCliOtaState(standaloneStatePath, {
+    writeOtaResultFixture(standaloneStatePath, {
       checkedAt: Date.now(),
       status: 'updated',
       latestVersion: '9.9.9',
-      reason: null,
     })
 
     let detectCalls = 0
-    const relaunchCalls: Array<{
-      readonly args: readonly string[]
-      readonly cwd?: string
-      readonly channelInfo?: { readonly channel: string; readonly binaryPath?: string }
-    }> = []
-
     const term = new VirtualTerminal({ columns: 140, rows: 34 })
     const driver = createCompletingDriver()
     const drivers = new Map<HarnessKind, CliDriver>([['agy', driver]])
@@ -1626,14 +1622,6 @@ describe('cli/launcher', () => {
           ? { channel: 'standalone', binaryPath: '/usr/local/bin/sprawl' }
           : { channel: 'unknown', reason: 'Simulated deleted Linux /proc/self/exe after swap' }
       },
-      relaunchExecutable: async (args, opts) => {
-        relaunchCalls.push({
-          args,
-          ...(opts?.cwd !== undefined ? { cwd: opts.cwd } : {}),
-          ...(opts?.channelInfo !== undefined ? { channelInfo: opts.channelInfo } : {}),
-        })
-        return 19
-      },
       onOrchestratorCreated: (orchestrator) => {
         orchestrator.onEvent((event) => {
           if (event.type === 'deliverable_ready') {
@@ -1652,14 +1640,9 @@ describe('cli/launcher', () => {
       },
     })
 
-    expect(res.exitCode).toBe(19)
+    expect(res.exitCode).toBe(0)
+    expect(res.stdout).toContain('9.9.9')
+    expect(res.stdout).toContain('sprawl')
     expect(detectCalls).toBe(1)
-    expect(relaunchCalls).toEqual([
-      {
-        args: [],
-        cwd: projectDir,
-        channelInfo: { channel: 'standalone', binaryPath: '/usr/local/bin/sprawl' },
-      },
-    ])
   })
 })

@@ -14,6 +14,7 @@ describe('updater/index barrel exports', () => {
     expect(typeof updater.handleUpdateCommand).toBe('function')
     expect(typeof updater.resolvePassiveUpdateNotice).toBe('function')
     expect(typeof updater.createTuiUpdatePoller).toBe('function')
-    expect(typeof updater.relaunchUpdatedExecutable).toBe('function')
+    expect(typeof updater.acquireExplicitUpdateLock).toBe('function')
+    expect(typeof updater.formatReloadHandoffMessage).toBe('function')
   })
 })

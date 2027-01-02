@@ -1,9 +1,22 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createTuiUpdatePoller } from './poller'
-import { resolveOtaStatePath, writeCliOtaState } from './state'
+import { resolveOtaInstallDir, resolveOtaStatePath } from './state'
+
+function writeResultFixture(
+  statePath: string,
+  payload: {
+    readonly checkedAt: number
+    readonly status: string
+    readonly latestVersion?: string | null
+    readonly reason?: string | null
+  },
+): void {
+  mkdirSync(path.dirname(statePath), { recursive: true, mode: 0o700 })
+  writeFileSync(statePath, JSON.stringify(payload), { encoding: 'utf8', mode: 0o600 })
+}
 
 const tempDirs: string[] = []
 
@@ -30,11 +43,10 @@ describe('updater/poller', () => {
       binaryPath: '/usr/local/bin/sprawl',
     }
     const standaloneStatePath = resolveOtaStatePath(standaloneChannel, { homeDir: home })!
-    writeCliOtaState(standaloneStatePath, {
+    writeResultFixture(standaloneStatePath, {
       checkedAt: Date.now(),
       status: 'updated',
       latestVersion: '0.36.0',
-      reason: null,
     })
 
     // dev, ephemeral, unknown, and npm have different (or null) cli-ota statePaths
@@ -94,11 +106,10 @@ describe('updater/poller', () => {
     expect(poller.getNotice()).toBeNull()
 
     const bunStatePath = resolveOtaStatePath({ channel: 'bun' }, { homeDir: home2 })!
-    writeCliOtaState(bunStatePath, {
+    writeResultFixture(bunStatePath, {
       checkedAt: Date.now(),
       status: 'updated',
       latestVersion: '0.36.0',
-      reason: null,
     })
     const refreshed = poller.refreshFromDisk()
     expect(refreshed?.kind).toBe('staged')
@@ -176,11 +187,10 @@ describe('updater/poller', () => {
 
     // Disk 'staged' upgrade overrides in-memory 'available'
     const npmStatePath = resolveOtaStatePath({ channel: 'npm' }, { homeDir: home2 })!
-    writeCliOtaState(npmStatePath, {
+    writeResultFixture(npmStatePath, {
       checkedAt: Date.now(),
       status: 'updated',
       latestVersion: '0.35.0',
-      reason: null,
     })
     expect(availPoller.refreshFromDisk()).toEqual({
       kind: 'staged',
@@ -189,4 +199,91 @@ describe('updater/poller', () => {
     })
     await availPoller.stop()
   }, 10_000)
+
+  it('promotes available updates to reloadable staged notices while a detached cli-ota worker is waiting and respects CI=github / CLI_OTA_DISABLE=on', async () => {
+    const home = makeTempDir()
+    const channelInfo = { channel: 'npm' as const }
+    const installDir = resolveOtaInstallDir(channelInfo, { homeDir: home })!
+    const workerDir = path.join(installDir, 'worker')
+    mkdirSync(workerDir, { recursive: true, mode: 0o700 })
+    const activeWorkerMarker = path.join(workerDir, 'active-42424--launch-1-uuid')
+    writeFileSync(activeWorkerMarker, '', 'utf8')
+
+    // 1. CI=github and CLI_OTA_DISABLE=on disable passive polling consistently with cli-ota@0.2.0
+    for (const env of [{ CI: 'github' }, { CLI_OTA_DISABLE: 'on' }]) {
+      let fetchCalls = 0
+      const disabledPoller = createTuiUpdatePoller({
+        currentVersion: '0.33.0',
+        homeDir: home,
+        env,
+        isTty: true,
+        command: 'launcher',
+        channelInfo,
+        pollIntervalMs: 0,
+        fetchImpl: async () => {
+          fetchCalls += 1
+          return new Response(JSON.stringify({ name: 'sprawl', version: '0.35.0' }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          })
+        },
+      })
+      expect(await disabledPoller.pollNow()).toBeNull()
+      expect(fetchCalls).toBe(0)
+      await disabledPoller.stop()
+    }
+
+    // 2. While detached worker is active, immediate discovery promotes notice to staged (waitingWorker: true)
+    let workerAlive = true
+    const notices: Array<{ readonly kind: string; readonly waitingWorker?: boolean }> = []
+    const poller = createTuiUpdatePoller({
+      currentVersion: '0.33.0',
+      homeDir: home,
+      env: {},
+      isTty: true,
+      command: 'run',
+      channelInfo,
+      autoUpdateScheduled: true,
+      pollIntervalMs: 60_000,
+      isProcessAlive: (pid) => workerAlive && pid === 42424,
+      fetchImpl: async () =>
+        new Response(JSON.stringify({ name: 'sprawl', version: '0.35.0' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      onNoticeChange: (notice) => {
+        if (notice !== null) {
+          notices.push({
+            kind: notice.kind,
+            ...(notice.waitingWorker !== undefined ? { waitingWorker: notice.waitingWorker } : {}),
+          })
+        }
+      },
+    })
+
+    // Wait for automatic immediate check triggered by waiting worker
+    const deadline = Date.now() + 3_000
+    while (poller.getNotice() === null && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 20))
+    }
+
+    expect(poller.getNotice()).toEqual({
+      kind: 'staged',
+      version: '0.35.0',
+      channel: 'npm',
+      waitingWorker: true,
+    })
+    expect(notices).toEqual([{ kind: 'staged', waitingWorker: true }])
+
+    // If the worker exits without committing, refreshFromDisk demotes back to passive available
+    workerAlive = false
+    expect(poller.refreshFromDisk()).toEqual({
+      kind: 'available',
+      version: '0.35.0',
+      channel: 'npm',
+      upgradeHint: 'npm install -g sprawl@0.35.0',
+    })
+
+    await poller.stop()
+  })
 })

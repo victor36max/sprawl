@@ -35,17 +35,18 @@ export {
   type TuiUpdatePollerOptions,
 } from './poller'
 export {
+  formatReloadHandoffMessage,
   PROCESS_GROUP_KILL_GRACE_MS,
-  relaunchUpdatedExecutable,
-  resolveRelaunchInvocation,
+  resolvePackageManagerSpawnPlan,
   runPackageManagerCommand,
+  type FormatReloadHandoffOptions,
   type PackageManagerRunResult,
-  type RelaunchExecutableFn,
   type RunPackageManagerFn,
   type RunPackageManagerOptions,
 } from './process'
 export { normalizePublicKey, resolveOtaPublicKey, SPRAWL_OTA_PUBLIC_KEY } from './public-key'
 export {
+  acquireExplicitUpdateLock,
   compareStrictSemver,
   createEmptyCliOtaState,
   formatDefaultUpgradeHint,
@@ -61,18 +62,21 @@ export {
   isSemverNewer,
   isUpdatableChannel,
   readCliOtaState,
+  resolveExplicitUpdateLockPath,
   resolveOtaCacheDir,
   resolveOtaInstallDir,
   resolveOtaStatePath,
   resolvePassiveUpdateNotice,
   resolveSprawlHomeDir,
-  writeCliOtaState,
   type CliOtaSessionCheckOptions,
   type CliOtaState,
   type CliOtaStateStatus,
   type CliOtaWorkerCheckOptions,
+  type ExplicitUpdateLockHandle,
+  type ExplicitUpdateLockOptions,
   type PassiveUpdateNotice,
   type ResolveOtaPathOptions,
+  type ResolvePassiveUpdateNoticeOptions,
 } from './state'
 export {
   executeUpdateOperation,

@@ -76,8 +76,8 @@ function isTruthyEnvFlag(value: string | undefined): boolean {
   if (value === undefined) {
     return false
   }
-  const normalized = value.trim().toLowerCase()
-  return normalized === '1' || normalized === 'true' || normalized === 'yes'
+  const trimmed = value.trim()
+  return trimmed.length > 0 && !/^(0|false)$/i.test(trimmed)
 }
 
 export function isPackageManagerChannel(

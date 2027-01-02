@@ -1,8 +1,17 @@
-import { mkdirSync, mkdtempSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  statSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
+  acquireExplicitUpdateLock,
   compareStrictSemver,
   createEmptyCliOtaState,
   formatDefaultUpgradeHint,
@@ -18,12 +27,12 @@ import {
   isSemverNewer,
   isUpdatableChannel,
   readCliOtaState,
+  resolveExplicitUpdateLockPath,
   resolveOtaCacheDir,
   resolveOtaInstallDir,
   resolveOtaStatePath,
   resolvePassiveUpdateNotice,
   resolveSprawlHomeDir,
-  writeCliOtaState,
 } from './state'
 
 const tempDirs: string[] = []
@@ -86,7 +95,7 @@ describe('updater/state', () => {
     expect(resolveOtaStatePath({ channel: 'ephemeral' }, { homeDir: home })).toBeNull()
   })
 
-  it('reads and writes cli-ota result.json atomically with 0700 dir and 0600 file permissions', () => {
+  it('reads cli-ota result.json read-only and recovers safely from missing or corrupt files', () => {
     const home = makeTempDir()
     const statePath = resolveOtaStatePath({ channel: 'npm' }, { homeDir: home })!
 
@@ -94,12 +103,16 @@ describe('updater/state', () => {
     expect(readCliOtaState(statePath)).toEqual(createEmptyCliOtaState())
 
     const checkedAt = Date.parse('2027-01-02T12:00:00.000Z')
-    writeCliOtaState(statePath, {
-      checkedAt,
-      status: 'updated',
-      latestVersion: '0.35.0',
-      reason: null,
-    })
+    mkdirSync(path.dirname(statePath), { recursive: true, mode: 0o700 })
+    writeFileSync(
+      statePath,
+      JSON.stringify({
+        checkedAt,
+        status: 'updated',
+        latestVersion: '0.35.0',
+      }),
+      { encoding: 'utf8', mode: 0o600 },
+    )
 
     expect(readCliOtaState(statePath)).toEqual({
       checkedAt,
@@ -108,14 +121,80 @@ describe('updater/state', () => {
       reason: null,
     })
 
-    if (process.platform !== 'win32') {
-      expect(statSync(path.dirname(statePath)).mode & 0o077).toBe(0)
-      expect(statSync(statePath).mode & 0o077).toBe(0)
-    }
-
     // Corrupt JSON recovers safely
     writeFileSync(statePath, '{not-valid-json', 'utf8')
     expect(readCliOtaState(statePath)).toEqual(createEmptyCliOtaState())
+  })
+
+  it('acquires and releases exclusive explicit-update locks with stale-PID recovery and owner verification', () => {
+    const home = makeTempDir()
+    const channelInfo = { channel: 'npm' as const }
+    const lockPath = resolveExplicitUpdateLockPath(channelInfo, { homeDir: home })
+    expect(lockPath).not.toBeNull()
+    expect(lockPath).not.toContain('ota-cache')
+    expect(resolveExplicitUpdateLockPath({ channel: 'dev' }, { homeDir: home })).toBeNull()
+
+    const now = Date.parse('2027-01-02T12:00:00.000Z')
+    const first = acquireExplicitUpdateLock(channelInfo, {
+      homeDir: home,
+      currentPid: 1001,
+      nowMs: () => now,
+      isProcessAlive: (pid) => pid === 1001,
+    })
+    expect(first).not.toBeNull()
+    expect(existsSync(lockPath!)).toBe(true)
+    if (process.platform !== 'win32') {
+      expect(statSync(path.dirname(lockPath!)).mode & 0o077).toBe(0)
+      expect(statSync(lockPath!).mode & 0o077).toBe(0)
+    }
+
+    // Live holder blocks concurrent acquisition
+    const blocked = acquireExplicitUpdateLock(channelInfo, {
+      homeDir: home,
+      currentPid: 1002,
+      nowMs: () => now,
+      isProcessAlive: (pid) => pid === 1001 || pid === 1002,
+    })
+    expect(blocked).toBeNull()
+
+    // Dead holder lock is reclaimed cleanly
+    const reclaimed = acquireExplicitUpdateLock(channelInfo, {
+      homeDir: home,
+      currentPid: 1002,
+      nowMs: () => now,
+      isProcessAlive: (pid) => pid === 1002,
+    })
+    expect(reclaimed).not.toBeNull()
+
+    // Original stale handle release MUST NOT delete reclaimed owner's lock
+    first!.release()
+    expect(existsSync(lockPath!)).toBe(true)
+
+    reclaimed!.release()
+    expect(existsSync(lockPath!)).toBe(false)
+
+    // Fresh unreadable lock respects incomplete-write grace period, stale unreadable lock is reclaimed
+    writeFileSync(lockPath!, '', 'utf8')
+    expect(
+      acquireExplicitUpdateLock(channelInfo, {
+        homeDir: home,
+        currentPid: 1003,
+        nowMs: () => Date.now(),
+        isProcessAlive: () => true,
+      }),
+    ).toBeNull()
+
+    const staleTime = new Date(Date.now() - 10_000)
+    utimesSync(lockPath!, staleTime, staleTime)
+    const afterStale = acquireExplicitUpdateLock(channelInfo, {
+      homeDir: home,
+      currentPid: 1003,
+      nowMs: () => Date.now(),
+      isProcessAlive: () => true,
+    })
+    expect(afterStale).not.toBeNull()
+    afterStale!.release()
+    expect(existsSync(lockPath!)).toBe(false)
   })
 
   it('enforces 4h check interval and cli-ota 15-minute error retry cap', () => {
@@ -232,7 +311,7 @@ describe('updater/state', () => {
     expect(resolvePassiveUpdateNotice(updatedState, '0.34.3', 'dev')).toBeNull()
     expect(resolvePassiveUpdateNotice(updatedState, '0.34.3', 'unknown')).toBeNull()
 
-    // Manual / deferred / available statuses show available notice with channel upgrade hint
+    // Manual / deferred / available statuses show available notice (or staged when a detached worker is waiting)
     for (const status of ['available', 'manual', 'deferred'] as const) {
       const notice = resolvePassiveUpdateNotice(
         { checkedAt: Date.now(), status, latestVersion: '0.35.0', reason: null },
@@ -244,6 +323,19 @@ describe('updater/state', () => {
         version: '0.35.0',
         channel: 'npm',
         upgradeHint: 'npm install -g sprawl@0.35.0',
+      })
+
+      const waitingNotice = resolvePassiveUpdateNotice(
+        { checkedAt: Date.now(), status, latestVersion: '0.35.0', reason: null },
+        '0.34.3',
+        'npm',
+        { waitingWorker: true },
+      )
+      expect(waitingNotice).toEqual({
+        kind: 'staged',
+        version: '0.35.0',
+        channel: 'npm',
+        waitingWorker: true,
       })
     }
 

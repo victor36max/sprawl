@@ -11,7 +11,7 @@ import {
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { readCliOtaState, resolveOtaInstallDir, resolveOtaStatePath } from './state'
+import { resolveExplicitUpdateLockPath, resolveOtaInstallDir, resolveOtaStatePath } from './state'
 import { executeUpdateOperation } from './worker'
 
 const tempDirs: string[] = []
@@ -161,7 +161,7 @@ describe('updater/worker', () => {
     expect(crashRes.reason).toContain('Staged smoke check failed')
     expect(readFileSync(binPath, 'utf8')).toContain('0.33.0')
 
-    // 3. Valid signature + passing --version smoke check swaps binary atomically and writes cli-ota result.json
+    // 3. Valid signature + passing --version smoke check swaps binary atomically WITHOUT writing cli-ota result.json
     const okRes = await executeUpdateOperation({
       currentVersion: '0.33.0',
       mode: 'explicit',
@@ -183,11 +183,138 @@ describe('updater/worker', () => {
     const statePath = resolveOtaStatePath(
       { channel: 'standalone', binaryPath: binPath },
       { homeDir: home },
-    )
-    const persisted = readCliOtaState(statePath)
-    expect(persisted.status).toBe('updated')
-    expect(persisted.latestVersion).toBe('0.34.0')
-    expect(persisted.checkedAt).not.toBeNull()
+    )!
+    expect(existsSync(statePath)).toBe(false)
+  })
+
+  it('holds an exclusive lock across explicit sprawl update so concurrent standalone and package-manager runs return locked', async () => {
+    // 1. Concurrent global npm updates: second returns locked, first finishes, lock released cleanly
+    const npmHome = makeTempDir()
+    const sentinelStatePath = resolveOtaStatePath({ channel: 'npm' }, { homeDir: npmHome })!
+    mkdirSync(path.dirname(sentinelStatePath), { recursive: true, mode: 0o700 })
+    const existingResultJson = JSON.stringify({
+      checkedAt: 1_700_000_000_000,
+      status: 'current',
+      latestVersion: '0.33.0',
+    })
+    writeFileSync(sentinelStatePath, existingResultJson, 'utf8')
+
+    let releaseFirstPm!: () => void
+    let firstPmStarted!: () => void
+    const firstPmStartedPromise = new Promise<void>((resolve) => {
+      firstPmStarted = resolve
+    })
+    let pmCalls = 0
+
+    const firstUpdatePromise = executeUpdateOperation({
+      currentVersion: '0.33.0',
+      mode: 'explicit',
+      homeDir: npmHome,
+      channelInfo: { channel: 'npm' },
+      fetchImpl: createNpmRegistryFetch('0.35.0'),
+      runPackageManagerFn: async () => {
+        pmCalls += 1
+        firstPmStarted()
+        await new Promise<void>((resolve) => {
+          releaseFirstPm = resolve
+        })
+        return { exitCode: 0, stdout: 'installed', stderr: '' }
+      },
+    })
+
+    await firstPmStartedPromise
+
+    const concurrentSecond = await executeUpdateOperation({
+      currentVersion: '0.33.0',
+      mode: 'explicit',
+      homeDir: npmHome,
+      channelInfo: { channel: 'npm' },
+      fetchImpl: createNpmRegistryFetch('0.35.0'),
+      runPackageManagerFn: async () => {
+        pmCalls += 1
+        return { exitCode: 0, stdout: 'should-not-run', stderr: '' }
+      },
+    })
+    expect(concurrentSecond.status).toBe('locked')
+    expect(pmCalls).toBe(1)
+
+    releaseFirstPm()
+    const firstResult = await firstUpdatePromise
+    expect(firstResult.status).toBe('updated')
+
+    // Lock is released after completion and cli-ota's private result.json was NEVER overwritten
+    const npmLockPath = resolveExplicitUpdateLockPath({ channel: 'npm' }, { homeDir: npmHome })!
+    expect(existsSync(npmLockPath)).toBe(false)
+    expect(readFileSync(sentinelStatePath, 'utf8')).toBe(existingResultJson)
+
+    // Subsequent explicit update acquires the released lock cleanly
+    const thirdResult = await executeUpdateOperation({
+      currentVersion: '0.35.0',
+      mode: 'explicit',
+      homeDir: npmHome,
+      channelInfo: { channel: 'npm' },
+      fetchImpl: createNpmRegistryFetch('0.35.0'),
+    })
+    expect(thirdResult.status).toBe('current')
+
+    // 2. Concurrent standalone applyUpdate holds exclusive lock through the swap and recovers stale dead-PID locks
+    if (process.platform !== 'win32') {
+      const standaloneDir = makeTempDir()
+      const standaloneHome = path.join(standaloneDir, 'home')
+      const binPath = path.join(standaloneDir, 'sprawl')
+      writeFileSync(binPath, '#!/bin/sh\necho "sprawl 0.33.0"\n', 'utf8')
+      chmodSync(binPath, 0o755)
+      const channelInfo = { channel: 'standalone' as const, binaryPath: binPath }
+
+      // Plant a stale lock from a dead PID and verify recovery
+      const lockPath = resolveExplicitUpdateLockPath(channelInfo, { homeDir: standaloneHome })!
+      mkdirSync(path.dirname(lockPath), { recursive: true, mode: 0o700 })
+      writeFileSync(
+        lockPath,
+        JSON.stringify({
+          pid: 999999,
+          ownerId: '999999-dead',
+          createdAt: new Date().toISOString(),
+        }),
+        'utf8',
+      )
+
+      let releaseApply!: () => void
+      let applyStarted!: () => void
+      const applyStartedPromise = new Promise<void>((resolve) => {
+        applyStarted = resolve
+      })
+
+      const applyOnePromise = executeUpdateOperation({
+        currentVersion: '0.33.0',
+        mode: 'explicit',
+        homeDir: standaloneHome,
+        channelInfo,
+        isProcessAlive: (pid) => pid === process.pid,
+        applyUpdateFn: async () => {
+          applyStarted()
+          await new Promise<void>((resolve) => {
+            releaseApply = resolve
+          })
+          return { status: 'updated', latestVersion: '0.34.0' }
+        },
+      })
+
+      await applyStartedPromise
+      const applyTwo = await executeUpdateOperation({
+        currentVersion: '0.33.0',
+        mode: 'explicit',
+        homeDir: standaloneHome,
+        channelInfo,
+        isProcessAlive: (pid) => pid === process.pid,
+        applyUpdateFn: async () => ({ status: 'updated', latestVersion: '0.34.0' }),
+      })
+      expect(applyTwo.status).toBe('locked')
+
+      releaseApply()
+      expect((await applyOnePromise).status).toBe('updated')
+      expect(existsSync(lockPath)).toBe(false)
+    }
   })
 
   it('defers when another live cli-ota session exists and returns locked when a cli-ota worker is active', async () => {
@@ -332,11 +459,8 @@ describe('updater/worker', () => {
       expect(res.status).toBe('updated')
       expect(res.latestVersion).toBe('0.35.0')
       expect(ranCommands).toEqual([expectedCmd])
-      const statePath = resolveOtaStatePath({ channel }, { homeDir: home })
-      expect(readCliOtaState(statePath)).toMatchObject({
-        status: 'updated',
-        latestVersion: '0.35.0',
-      })
+      const statePath = resolveOtaStatePath({ channel }, { homeDir: home })!
+      expect(existsSync(statePath)).toBe(false)
     }
 
     // Failed PM command falls back cleanly to manual_required with exact command hint

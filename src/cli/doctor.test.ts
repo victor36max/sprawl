@@ -15,7 +15,7 @@ import {
   runDoctor,
 } from '@/cli/doctor'
 import { ConfigError } from '@/config/index'
-import { resolveOtaStatePath, writeCliOtaState } from '@/updater/index'
+import { resolveOtaStatePath } from '@/updater/index'
 import type { DetectWorkspaceOptions } from '@/workspace/detect'
 import { runGit } from '@/workspace/git'
 import { WorkspaceError, type WorkspaceDetection } from '@/workspace/types'
@@ -973,12 +973,16 @@ describe('sprawl doctor', () => {
       { channel: 'standalone', binaryPath: '/usr/local/bin/sprawl' },
       { homeDir },
     )!
-    writeCliOtaState(standaloneStatePath, {
-      checkedAt: Date.now(),
-      status: 'updated',
-      latestVersion: '0.36.0',
-      reason: null,
-    })
+    mkdirSync(path.dirname(standaloneStatePath), { recursive: true, mode: 0o700 })
+    writeFileSync(
+      standaloneStatePath,
+      JSON.stringify({
+        checkedAt: Date.now(),
+        status: 'updated',
+        latestVersion: '0.36.0',
+      }),
+      { encoding: 'utf8', mode: 0o600 },
+    )
 
     const matchingStagedReport = await runDoctor({
       cwd,
