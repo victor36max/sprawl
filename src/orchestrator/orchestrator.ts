@@ -8,7 +8,6 @@ import {
   applyRuntimeGuardrails,
   type RuntimeGuardrailPatch,
   buildOrchestratorSnapshot,
-  cancelRemainingNonTerminalAgents,
   completeWinningAgent,
   evaluateSwarmQuiescence,
   markAgentBranchExhausted,
@@ -16,7 +15,6 @@ import {
   pruneBranchManually,
   recordCapReached,
   resolveCapOrExhaustionOutcome,
-  steerRun,
   terminatePrunedAgentSubtree,
 } from '@/orchestrator/controls'
 import {
@@ -39,10 +37,12 @@ import type { ConcurrencySemaphore } from '@/orchestrator/semaphore'
 import {
   createOrchestratorSubsystems,
   dispatchWatchdogStallDecision,
+  finalizeHaltedRunState,
   runOrchestratorQuiescencePass,
   runOrchestratorWatchdogTick,
   runQueuedAgentSlot,
   runTrackedAgentExpansion,
+  steerActiveRun,
 } from '@/orchestrator/subsystems'
 import {
   DEFAULT_WATCHDOG_INTERVAL_MS,
@@ -318,22 +318,19 @@ export class SwarmOrchestrator {
   }
 
   steer(target: OrchestratorSteerTarget, message: string): Promise<MessageRecord> {
-    if (
-      target.scope === 'global' ||
-      (target.scope === 'agent' && target.agentId === LEAD_COORDINATOR_AGENT_ID)
-    ) {
-      this.clearLeadWaitingHuman()
-    }
     return Promise.resolve(
-      steerRun({
+      steerActiveRun({
         runId: this.requireActiveRunId(),
         store: this.store,
         router: this.router,
         watchdog: this.watchdog,
         target,
         message,
+        leadWaitingHumanReason: this.leadWaitingHumanReason,
         ...(this.clock !== undefined ? { clock: this.clock } : {}),
         emit: (event) => this.emit(event),
+        clearLeadWaitingHuman: () => this.clearLeadWaitingHuman(),
+        requestQuiescenceCheck: () => this.requestQuiescenceCheck(),
         scheduleWake: (agentId, reason, priority) =>
           this.scheduleAgentWake(agentId, reason, priority),
       }),
@@ -539,6 +536,7 @@ export class SwarmOrchestrator {
           ...(this.clock !== undefined ? { clock: this.clock } : {}),
           emit: (event) => this.emit(event),
           onUserQuestionPending: () => this.setLeadWaitingHuman('user_question'),
+          onEventAppended: (eventId) => this.handledEventIds.add(eventId),
           scheduleLaunch: (agentId, resumed) =>
             this.scheduleAgentLaunch(agentId, { resumed, priority: 0 }),
           scheduleWake: (agentId, reason, priority) =>
@@ -1053,14 +1051,16 @@ export class SwarmOrchestrator {
     this.runAbortController.abort(params.stopReason)
     this.semaphore.cancelAllQueued(params.stopReason)
     this.runner.signalStopAll('SIGTERM')
-    cancelRemainingNonTerminalAgents({
+    this.clearLeadWaitingHuman()
+    finalizeHaltedRunState({
       runId: this.runId,
       store: this.store,
+      watchdog: this.watchdog,
+      runStatus: params.runStatus,
       ...(params.excludeAgentId !== undefined ? { excludeAgentId: params.excludeAgentId } : {}),
       ...(this.clock !== undefined ? { clock: this.clock } : {}),
       emit: (event) => this.emit(event),
     })
-    this.store.updateRunStatus(this.runId, params.runStatus)
     this.resolveRunLoop?.()
   }
 

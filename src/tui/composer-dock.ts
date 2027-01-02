@@ -35,6 +35,7 @@ import {
   type AgentNodeView,
   type ComposerSubmitPayload,
   type ExposureState,
+  hasActivePendingQuestion,
   isTerminalAgentStatus,
   resolveViewportBreakpoint,
 } from './types'
@@ -517,8 +518,7 @@ export class ComposerDockComponent implements Component, Focusable {
     const cadenceGlyph =
       this.cadenceFrame !== undefined ? getExposureCadenceGlyph(this.cadenceFrame) : '▒▒'
 
-    const hasPendingQuestion =
-      state.pendingQuestion != null || state.leadWaitingReason === 'user_question'
+    const hasPendingQuestion = hasActivePendingQuestion(state)
 
     if (parsed.hasInlineMention && !parsed.isTargetValid) {
       left.push({
@@ -684,8 +684,7 @@ export class ComposerDockComponent implements Component, Focusable {
 
   private renderEmptyInputRow(editorWidth: number, targetDisplay: string): string {
     const { theme, state } = this
-    const hasPendingQuestion =
-      state.pendingQuestion != null || state.leadWaitingReason === 'user_question'
+    const hasPendingQuestion = hasActivePendingQuestion(state)
     const basePlaceholder = hasPendingQuestion
       ? "Reply to Lead's question..."
       : `Message ${targetDisplay}…`

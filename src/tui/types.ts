@@ -239,10 +239,17 @@ export interface ExposureState {
 
 export type FocusMode = 'composer' | 'nav'
 
+export interface UserQuestionOptionSelection {
+  readonly questionId: string
+  readonly optionIndex: number
+  readonly label: string
+}
+
 export interface ComposerSubmitPayload {
   readonly targetAgentId: string | null
   readonly message: string
   readonly rawInput: string
+  readonly questionSelection?: UserQuestionOptionSelection
 }
 
 export type SteerTarget =
@@ -414,6 +421,13 @@ export function buildTreeRows(agents: readonly AgentNodeView[]): FlattenedTreeRo
 
 export function isTerminalRunStatus(status: ExposureState['status']): boolean {
   return status === 'completed' || status === 'failed' || status === 'cancelled'
+}
+
+export function hasActivePendingQuestion(state: ExposureState): boolean {
+  if (isTerminalRunStatus(state.status)) {
+    return false
+  }
+  return state.pendingQuestion != null || state.leadWaitingReason === 'user_question'
 }
 
 export function isTerminalAgentStatus(status: AgentStatus): boolean {

@@ -8,6 +8,12 @@ import {
 import { formatPromotionTarget } from '@/cli/headless-bridge'
 import { projectStoreUserQuestions } from '@/cli/tui-question-projection'
 import {
+  extractShortClockTime,
+  formatClockTime,
+  formatElapsedLabel,
+  formatRelativeAge,
+} from '@/cli/tui-time'
+import {
   BRANCH_FOLD_KIND,
   collectComposedSourceBranches,
   DEFAULT_CHANNEL_NAMES,
@@ -39,43 +45,7 @@ import {
 } from '@/tui/index'
 import { type PromoteResult, REPORT_FILENAME, WINNER_PATCH_FILENAME } from '@/workspace/index'
 
-export function formatElapsedLabel(elapsedMs: number): string {
-  const totalSeconds = Math.max(0, Math.floor(elapsedMs / 1_000))
-  const hours = Math.floor(totalSeconds / 3_600)
-  const minutes = Math.floor((totalSeconds % 3_600) / 60)
-  const seconds = totalSeconds % 60
-  if (hours > 0) {
-    return `${String(hours)}h ${String(minutes).padStart(2, '0')}m`
-  }
-  return `${String(minutes)}m ${String(seconds).padStart(2, '0')}s`
-}
-
-export function formatRelativeAge(isoTimestamp: string, nowMs: number): string {
-  const parsed = Date.parse(isoTimestamp)
-  if (Number.isNaN(parsed)) {
-    return '0s'
-  }
-  const diffSec = Math.max(0, Math.floor((nowMs - parsed) / 1_000))
-  if (diffSec < 60) {
-    return `${String(diffSec)}s`
-  }
-  const diffMin = Math.floor(diffSec / 60)
-  if (diffMin < 60) {
-    return `${String(diffMin)}m`
-  }
-  const diffHours = Math.floor(diffMin / 60)
-  return `${String(diffHours)}h`
-}
-
-export function extractShortClockTime(isoTimestamp: string): string | undefined {
-  const match = /T(\d{2}:\d{2})/.exec(isoTimestamp)
-  return match?.[1]
-}
-
-export function formatClockTime(isoTimestamp: string): string {
-  const match = /T(\d{2}:\d{2}:\d{2})/.exec(isoTimestamp)
-  return match?.[1] ?? isoTimestamp.slice(0, 8)
-}
+export { extractShortClockTime, formatClockTime, formatElapsedLabel, formatRelativeAge }
 
 export function readPersistedOptionalCap(
   persisted: Readonly<Record<string, unknown>>,
@@ -1120,6 +1090,7 @@ export function buildReadOnlyInspectState(
   const leadingAgentId = winnerProposal?.agentId ?? null
   const unreadMentionsByAgent = computeWaitingUnreadMentions(store, run.id, workers)
 
+  const isTerminalStatus = isTerminalRunStatus(run.status)
   let currentDepth = 0
   const { questionMessages, pendingQuestion } = projectStoreUserQuestions({
     store,
@@ -1127,6 +1098,7 @@ export function buildReadOnlyInspectState(
     workerById,
     nowMs,
   })
+  const activePendingQuestion = isTerminalStatus ? null : pendingQuestion
   const agents: AgentNodeView[] = workers.map((agent) => {
     if (agent.depth > currentDepth) {
       currentDepth = agent.depth
@@ -1134,7 +1106,7 @@ export function buildReadOnlyInspectState(
     const scopedChannelName =
       agent.scopedChannelId !== null ? channelNameById.get(agent.scopedChannelId) : undefined
     const unreadMentions = unreadMentionsByAgent.get(agent.id)
-    const needsInput = pendingQuestion !== null && pendingQuestion.agentId === agent.id
+    const needsInput = activePendingQuestion !== null && activePendingQuestion.agentId === agent.id
     return projectAgentNodeView({
       agent,
       leadingAgentId,
@@ -1191,7 +1163,7 @@ export function buildReadOnlyInspectState(
     deadEnds,
     streamEntries: readAgentStreamEntries(runDir, workers),
     ...(completion !== null ? { completion } : {}),
-    ...(pendingQuestion !== null ? { pendingQuestion } : {}),
+    ...(activePendingQuestion !== null ? { pendingQuestion: activePendingQuestion } : {}),
     workspaceMode: run.workspaceMode,
     canInspectDiff: run.workspaceMode !== 'shared',
     readOnly: true,

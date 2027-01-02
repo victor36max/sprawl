@@ -608,6 +608,35 @@ describe('TopZoneStripComponent & UrgencyBandComponent', () => {
         expect(plain).toContain(color === 'none' ? '[NEEDS INPUT]' : 'NEEDS INPUT')
       }
     }
+
+    // Filtration-Only Accent Rule: readOnly non-terminal run suppresses FILTRATION,
+    // and terminal runs hide NEEDS INPUT + emit zero FILTRATION.
+    const truecolorTheme = createExposureTheme({ color: 'truecolor' })
+    const { r, g, b } = colorToRgb(truecolorTheme.colors.FILTRATION)
+    const filtrationRgb = `${String(r)};${String(g)};${String(b)}`
+
+    const readOnlyStrip = new TopZoneStripComponent(
+      { ...waitingState, status: 'paused_human', readOnly: true },
+      truecolorTheme,
+    )
+    for (const width of [60, 90, 140]) {
+      const line = readOnlyStrip.render(width)[0] ?? ''
+      expect(line).not.toContain(filtrationRgb)
+      expect(stripTerminalSequences(line)).toContain('NEEDS INPUT')
+    }
+
+    for (const terminalStatus of ['completed', 'failed', 'cancelled'] as const) {
+      const terminalStrip = new TopZoneStripComponent(
+        { ...waitingState, status: terminalStatus, readOnly: false },
+        truecolorTheme,
+      )
+      for (const width of [60, 90, 140]) {
+        const line = terminalStrip.render(width)[0] ?? ''
+        expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+        expect(line).not.toContain(filtrationRgb)
+        expect(stripTerminalSequences(line)).not.toContain('NEEDS INPUT')
+      }
+    }
   })
 })
 

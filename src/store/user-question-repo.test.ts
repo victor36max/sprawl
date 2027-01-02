@@ -158,6 +158,24 @@ describe('user_questions store repository', () => {
       // Idempotent second dismiss
       expect(dismissUserQuestion(store.db, pending.question.id)?.status).toBe('dismissed')
       expect(dismissUserQuestion(store.db, 'q-missing')).toBeNull()
+
+      const pendingForHeadless = store.createUserQuestion({
+        runId,
+        agentId: 'a0',
+        question: 'Choose retry backoff?',
+      })
+      const autoProceeded = store.autoProceedUserQuestion(
+        pendingForHeadless.question.id,
+        '  Use exponential backoff  ',
+      )
+      expect(autoProceeded.status).toBe('auto_proceeded')
+      expect(autoProceeded.answer).toBe('Use exponential backoff')
+      expect(autoProceeded.answeredAt).not.toBeNull()
+      expect(store.getPendingUserQuestion(runId)).toBeNull()
+      expect(() =>
+        store.autoProceedUserQuestion(pendingForHeadless.question.id, 'Duplicate'),
+      ).toThrow(StoreValidationError)
+      expect(() => store.autoProceedUserQuestion('q-missing', 'Assumption')).toThrow()
     } finally {
       store.close()
     }

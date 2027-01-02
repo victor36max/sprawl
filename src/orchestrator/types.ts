@@ -68,6 +68,12 @@ export type OrchestratorSteerTarget =
   | { readonly scope: 'global' }
   | { readonly scope: 'agent'; readonly agentId: string }
 
+export interface HumanQuestionOptionSelection {
+  readonly questionId: string
+  readonly optionIndex: number
+  readonly label?: string
+}
+
 export interface SendHumanMessageOptions {
   /** Target agent ID (defaults to `'a0'`, or `'global'` for run-wide broadcast). */
   readonly target?: string
@@ -76,6 +82,11 @@ export interface SendHumanMessageOptions {
    * cleanly before delivering this message.
    */
   readonly interrupt?: boolean
+  /**
+   * Explicit option pill metadata from clicking a Question Card option so numeric
+   * labels never collide with 1-based choice parsing and stale clicks are validated.
+   */
+  readonly questionSelection?: HumanQuestionOptionSelection
 }
 
 export type HumanMessageDeliveryMode = 'steered' | 'queued' | 'woke'

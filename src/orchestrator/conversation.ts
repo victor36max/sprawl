@@ -5,9 +5,8 @@ import { formatHumanMessageForLeadPrompt } from '@/orchestrator/prompts'
 import type { MessageRouter } from '@/orchestrator/router'
 import type { ConcurrencySemaphore } from '@/orchestrator/semaphore'
 import {
+  answerPendingUserQuestionForLead,
   dismissOpenUserQuestions,
-  formatUserQuestionAnswerPrompt,
-  resolveUserQuestionAnswerText,
 } from '@/orchestrator/user-question'
 import {
   OrchestratorError,
@@ -279,48 +278,34 @@ export async function deliverHumanMessage(params: {
   const refreshedActiveChildIds = refreshedActiveChildren.map((child) => child.id)
 
   const pendingQuestion = store.getPendingUserQuestion(runId)
+  const answeredReply = answerPendingUserQuestionForLead({
+    runId,
+    store,
+    pendingQuestion,
+    isLeadTarget,
+    rawBody: parsed.body,
+    ...(options?.questionSelection !== undefined
+      ? { questionSelection: options.questionSelection }
+      : {}),
+    activeChildren: refreshedActiveChildren,
+    ...(clock !== undefined ? { clock } : {}),
+    emit,
+  })
   let answeredQuestionId: string | undefined
   let postedBody = parsed.body
   let deliveredPrompt: string
 
-  if (pendingQuestion !== null && isLeadTarget) {
-    const resolvedAnswer = resolveUserQuestionAnswerText(pendingQuestion, parsed.body)
-    const answered = store.answerUserQuestion(pendingQuestion.id, resolvedAnswer.answerText)
-    answeredQuestionId = answered.id
-    postedBody = resolvedAnswer.answerText
-    store.appendEvent({
-      runId,
-      agentId: answered.agentId,
-      kind: 'user_question_resolved',
-      payload: {
-        questionId: answered.id,
-        status: answered.status,
-        answer: resolvedAnswer.answerText,
-        ...(resolvedAnswer.selectedOptionIndex !== undefined
-          ? { selectedOptionIndex: resolvedAnswer.selectedOptionIndex }
-          : {}),
-      },
-    })
-    emit({
-      type: 'user_question_resolved',
-      runId,
-      timestamp: nowIso(clock),
-      question: answered,
-    })
-    deliveredPrompt = formatUserQuestionAnswerPrompt({
-      question: answered,
-      answer: resolvedAnswer.answerText,
-      ...(resolvedAnswer.selectedOptionIndex !== undefined
-        ? { selectedOptionIndex: resolvedAnswer.selectedOptionIndex }
-        : {}),
-      activeChildren: refreshedActiveChildren,
-    })
+  if (answeredReply !== null) {
+    answeredQuestionId = answeredReply.answeredQuestionId
+    postedBody = answeredReply.postedBody
+    deliveredPrompt = answeredReply.deliveredPrompt
   } else {
     if (pendingQuestion !== null) {
       dismissOpenUserQuestions({
         runId,
         store,
         reason: 'superseded_by_human_steer',
+        watchdog,
         ...(clock !== undefined ? { clock } : {}),
         emit,
       })
@@ -1139,6 +1124,14 @@ export async function publishDeliverableCheckpoint(params: {
   })
 
   watchdog.ignoreProposals([acceptedProposal.id])
+  dismissOpenUserQuestions({
+    runId,
+    store,
+    reason: 'superseded_by_deliverable',
+    watchdog,
+    ...(clock !== undefined ? { clock } : {}),
+    emit,
+  })
   flushSqliteWal(store)
 
   emit({

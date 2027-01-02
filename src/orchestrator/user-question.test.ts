@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   dismissOpenUserQuestions,
+  formatHeadlessResumeQuestionPrompt,
   formatUserQuestionAnswerPrompt,
   resolveUserQuestionAnswerText,
 } from '@/orchestrator/user-question'
@@ -35,6 +36,26 @@ describe('orchestrator user-question helpers', () => {
     expect(resolveUserQuestionAnswerText({ options: null }, '1')).toEqual({
       answerText: '1',
     })
+
+    // Explicit pill click on numeric option labels must select by explicit optionIndex,
+    // never re-parsing the numeric label as a different 1-based choice.
+    const numericOptionsQuestion = {
+      options: [{ label: '2' }, { label: '4' }],
+    }
+    expect(
+      resolveUserQuestionAnswerText(numericOptionsQuestion, '2', { optionIndex: 1, label: '2' }),
+    ).toEqual({
+      answerText: '2',
+      selectedOptionIndex: 1,
+      selectedOptionLabel: '2',
+    })
+    expect(
+      resolveUserQuestionAnswerText(numericOptionsQuestion, '4', { optionIndex: 2, label: '4' }),
+    ).toEqual({
+      answerText: '4',
+      selectedOptionIndex: 2,
+      selectedOptionLabel: '4',
+    })
   })
 
   it('formats explicit Q&A resume prompts with optional context and active children', () => {
@@ -68,8 +89,27 @@ describe('orchestrator user-question helpers', () => {
     expect(prompt).toContain('Which database driver?')
     expect(prompt).toContain('SQLite is bundled')
     expect(prompt).toContain('**User Choice (#1):** SQLite')
-    expect(prompt).toContain('Currently Active Child Specialists (1)')
+    expect(prompt).toContain('Currently Active Child Agents (1)')
     expect(prompt).toContain('`a1`')
+
+    const headlessPrompt = formatHeadlessResumeQuestionPrompt({
+      question: {
+        id: 'q-5678',
+        runId: 'run-1',
+        agentId: 'a0',
+        question: 'Use WAL mode?',
+        context: null,
+        options: null,
+        status: 'auto_proceeded',
+        answer: 'Proceed with WAL mode.',
+        createdAt: '2027-01-02T00:00:00.000Z',
+        answeredAt: '2027-01-02T00:02:00.000Z',
+      },
+      assumption: 'Proceed with WAL mode.',
+    })
+    expect(headlessPrompt).toContain('q-5678')
+    expect(headlessPrompt).toContain('Use WAL mode?')
+    expect(headlessPrompt).toContain('Proceed with WAL mode.')
   })
 
   it('dismisses pending questions cleanly and emits user_question_resolved events', () => {

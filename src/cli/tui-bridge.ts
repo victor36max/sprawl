@@ -19,10 +19,8 @@ import {
   projectStoreChannels,
   readPersistedOptionalCap,
 } from '@/cli/tui-projection'
-import {
-  buildBridgeLiveSettingsState,
-  projectStoreUserQuestions,
-} from '@/cli/tui-question-projection'
+import { buildBridgeLiveSettingsState } from '@/cli/tui-bridge-settings'
+import { projectStoreUserQuestions } from '@/cli/tui-question-projection'
 import {
   formatDurationMs,
   saveGlobalTheme,
@@ -45,6 +43,7 @@ import {
   AgentLiveActivityTracker,
   ExposureRecordTui,
   isTargetAgentBusy,
+  isTerminalRunStatus,
   parseIsoTimestampMs,
   type AgentNodeView,
   type ChannelMessageView,
@@ -191,7 +190,7 @@ export class TuiOrchestratorBridge {
             ? { workspaceManager: options.workspaceManager }
             : {}),
         }),
-        onSendMessage: async ({ targetAgentId, message, rawInput }) => {
+        onSendMessage: async ({ targetAgentId, message, rawInput, questionSelection }) => {
           if (this.postCompletionActive) {
             this.dispatchPostCompletionAction({ kind: 'follow-up', message: rawInput })
             return
@@ -200,10 +199,10 @@ export class TuiOrchestratorBridge {
             const echoId = this.pushOptimisticHumanEcho(targetAgentId, message)
             this.sync()
             try {
-              await this.orchestrator.sendHumanMessage(
-                message,
-                targetAgentId !== null ? { target: targetAgentId } : { target: 'global' },
-              )
+              await this.orchestrator.sendHumanMessage(message, {
+                target: targetAgentId !== null ? targetAgentId : 'global',
+                ...(questionSelection !== undefined ? { questionSelection } : {}),
+              })
               this.removeOptimisticHumanEcho(echoId)
               this.sync()
             } catch (error) {
@@ -928,6 +927,9 @@ export class TuiOrchestratorBridge {
       nowMs: now,
     })
 
+    const isTerminalStatus = isTerminalRunStatus(run.status)
+    const activePendingQuestion = isTerminalStatus ? null : pendingQuestion
+
     let currentDepth = 0
     const agentViews: AgentNodeView[] = workers.map((agent) => {
       if (agent.depth > currentDepth) {
@@ -943,7 +945,8 @@ export class TuiOrchestratorBridge {
         agent.status === 'running' ? this.activityTracker.getView(agent.id) : undefined
       const unreadMentions = unreadMentionsByAgent.get(agent.id)
       const supportsLiveSteer = liveSteerByAgent?.[agent.id]
-      const needsInput = pendingQuestion !== null && pendingQuestion.agentId === agent.id
+      const needsInput =
+        activePendingQuestion !== null && activePendingQuestion.agentId === agent.id
 
       return projectAgentNodeView({
         agent,
@@ -1028,8 +1031,12 @@ export class TuiOrchestratorBridge {
       streamEntries: [...this.streamEntries],
       urgency,
       completion: this.completion,
-      leadWaitingReason: pendingQuestion !== null ? 'user_question' : this.leadWaitingReason,
-      pendingQuestion,
+      leadWaitingReason: isTerminalStatus
+        ? null
+        : activePendingQuestion !== null
+          ? 'user_question'
+          : this.leadWaitingReason,
+      pendingQuestion: activePendingQuestion,
       workspaceMode: run.workspaceMode,
       settings,
       canInspectDiff: run.workspaceMode !== 'shared',

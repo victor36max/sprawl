@@ -1,4 +1,5 @@
 import {
+  colorToRgb,
   CURSOR_MARKER,
   Key,
   renderFakeCursor,
@@ -811,6 +812,51 @@ describe('ComposerDockComponent', () => {
       expect(draftHeaderRaw).toContain(
         theme.style('[Enter] Steer live', 'FILTRATION', undefined, { bold: true }),
       )
+    }
+  })
+
+  it('shows NEEDS INPUT and reply placeholder only on non-terminal runs and suppresses both on terminal runs', () => {
+    const theme = createExposureTheme({ color: 'truecolor', appearance: 'dark' })
+    const filtRgb = colorToRgb(theme.colors.FILTRATION)
+    const filtrationBgCode = `48;2;${String(filtRgb.r)};${String(filtRgb.g)};${String(filtRgb.b)}`
+    const pendingQuestion = {
+      id: 'q-dock-1',
+      agentId: 'a0',
+      question: 'Choose backend?',
+      status: 'pending' as const,
+      createdAt: '2027-01-02T03:00:00.000Z',
+    }
+
+    const activeDock = createDockHarness({
+      state: makeComposerState({
+        status: 'running',
+        leadWaitingReason: 'user_question',
+        pendingQuestion,
+      }),
+      color: 'truecolor',
+      width: 90,
+    })
+    const activeLines = activeDock.dock.render(90)
+    const activePlain = activeLines.map(stripTerminalSequences).join('\n')
+    expect(activePlain).toContain('NEEDS INPUT')
+    expect(activePlain).toContain("Reply to Lead's question...")
+    expect(activeLines[0] ?? '').toContain(filtrationBgCode)
+
+    for (const terminalStatus of ['completed', 'failed', 'cancelled'] as const) {
+      const terminalDock = createDockHarness({
+        state: makeComposerState({
+          status: terminalStatus,
+          leadWaitingReason: 'user_question',
+          pendingQuestion,
+        }),
+        color: 'truecolor',
+        width: 90,
+      })
+      const lines = terminalDock.dock.render(90)
+      const plain = lines.map(stripTerminalSequences).join('\n')
+      expect(plain).not.toContain('NEEDS INPUT')
+      expect(plain).not.toContain("Reply to Lead's question...")
+      expect(lines[0] ?? '').not.toContain(filtrationBgCode)
     }
   })
 })

@@ -16,24 +16,35 @@ import { AgentRunner } from '@/orchestrator/agent-runner'
 import {
   allocateChildAgentId,
   buildMcpHarnessPool,
+  cancelRemainingNonTerminalAgents,
   expandBranch,
   notifyParentOfChildStall,
   notifyParentOfSolutionProposal,
   recordMessageWatchdogProgress,
   recordWatchdogStallDetected,
+  steerRun,
 } from '@/orchestrator/controls'
 import { ProposalEvaluator } from '@/orchestrator/evaluator'
 import { ProfileHealthTracker } from '@/orchestrator/profile-health'
 import { applyBranchCompletedEffects } from '@/orchestrator/recovery'
 import { MessageRouter, wakeParentIfAllChildrenTerminal } from '@/orchestrator/router'
 import { ConcurrencySemaphore, SemaphoreCancelledError } from '@/orchestrator/semaphore'
-import type { CapKind, OrchestratorEvent, SwarmOrchestratorOptions } from '@/orchestrator/types'
+import {
+  OrchestratorError,
+  type CapKind,
+  type LeadWaitingHumanReason,
+  type OrchestratorEvent,
+  type OrchestratorSteerTarget,
+  type SwarmOrchestratorOptions,
+} from '@/orchestrator/types'
+import { dismissOpenUserQuestions } from '@/orchestrator/user-question'
 import { SwarmWatchdog, type WatchdogStallDecision } from '@/orchestrator/watchdog'
 import {
   LEAD_COORDINATOR_AGENT_ID,
   nowIso,
   type AgentRecord,
   type Clock,
+  type MessageRecord,
   type RunRecord,
   type SprawlStore,
 } from '@/store/index'
@@ -716,4 +727,169 @@ export async function runQueuedAgentSlot(params: {
   if (!startedTurn) {
     params.requestQuiescenceCheck()
   }
+}
+
+export interface RuntimeGuardrailPatch {
+  readonly maxConcurrent?: number
+  readonly maxAgents?: number
+  readonly maxTimeMs?: number | null
+  readonly maxCost?: number | null
+}
+
+export function applyRuntimeGuardrails(params: {
+  readonly runId: string
+  readonly store: SprawlStore
+  readonly semaphore: ConcurrencySemaphore
+  readonly watchdog: SwarmWatchdog
+  readonly patch: RuntimeGuardrailPatch
+}): RunRecord {
+  const { runId, store, semaphore, watchdog, patch } = params
+  const existing = store.getRun(runId)
+  if (existing === null) {
+    throw new OrchestratorError('INVALID_STATE', `Run "${runId}" not found`)
+  }
+
+  if (
+    patch.maxConcurrent !== undefined &&
+    (!Number.isInteger(patch.maxConcurrent) || patch.maxConcurrent < 1)
+  ) {
+    throw new OrchestratorError(
+      'INVALID_CONFIG',
+      `maxConcurrent must be an integer >= 1, received: ${String(patch.maxConcurrent)}`,
+    )
+  }
+  if (
+    patch.maxAgents !== undefined &&
+    (!Number.isInteger(patch.maxAgents) || patch.maxAgents < 1)
+  ) {
+    throw new OrchestratorError(
+      'INVALID_CONFIG',
+      `maxAgents must be an integer >= 1, received: ${String(patch.maxAgents)}`,
+    )
+  }
+  if (
+    patch.maxTimeMs !== undefined &&
+    patch.maxTimeMs !== null &&
+    (!Number.isFinite(patch.maxTimeMs) || patch.maxTimeMs <= 0)
+  ) {
+    throw new OrchestratorError(
+      'INVALID_CONFIG',
+      `maxTimeMs must be a positive finite number or null, received: ${String(patch.maxTimeMs)}`,
+    )
+  }
+  if (
+    patch.maxCost !== undefined &&
+    patch.maxCost !== null &&
+    (!Number.isFinite(patch.maxCost) || patch.maxCost <= 0)
+  ) {
+    throw new OrchestratorError(
+      'INVALID_CONFIG',
+      `maxCost must be a positive finite number or null, received: ${String(patch.maxCost)}`,
+    )
+  }
+
+  const nextConfig: Record<string, unknown> = { ...existing.config }
+  if (patch.maxTimeMs !== undefined) {
+    nextConfig['maxTimeMs'] = patch.maxTimeMs
+  }
+  if (patch.maxCost !== undefined) {
+    nextConfig['maxCost'] = patch.maxCost
+  }
+
+  const updated = store.updateRunConfig(runId, {
+    ...(patch.maxAgents !== undefined ? { maxAgents: patch.maxAgents } : {}),
+    ...(patch.maxConcurrent !== undefined ? { maxConcurrent: patch.maxConcurrent } : {}),
+    config: nextConfig,
+  })
+
+  if (patch.maxConcurrent !== undefined) {
+    semaphore.setMaxConcurrent(patch.maxConcurrent)
+  }
+  if (patch.maxTimeMs !== undefined || patch.maxCost !== undefined) {
+    watchdog.updateCaps({
+      ...(patch.maxTimeMs !== undefined ? { maxTimeMs: patch.maxTimeMs } : {}),
+      ...(patch.maxCost !== undefined ? { maxCostUsd: patch.maxCost } : {}),
+    })
+  }
+
+  store.appendEvent({
+    runId,
+    agentId: null,
+    kind: 'guardrails_updated',
+    payload: {
+      maxConcurrent: updated.maxConcurrent,
+      maxAgents: updated.maxAgents,
+      maxTimeMs: watchdog.getMaxTimeMs() ?? null,
+      maxCost: watchdog.getMaxCostUsd() ?? null,
+    },
+  })
+
+  return updated
+}
+
+export function finalizeHaltedRunState(params: {
+  readonly runId: string
+  readonly store: SprawlStore
+  readonly watchdog: SwarmWatchdog
+  readonly runStatus: RunRecord['status']
+  readonly excludeAgentId?: string | null
+  readonly clock?: Clock
+  readonly emit: (event: OrchestratorEvent) => void
+}): void {
+  dismissOpenUserQuestions({
+    runId: params.runId,
+    store: params.store,
+    reason: `run_${params.runStatus}`,
+    watchdog: params.watchdog,
+    ...(params.clock !== undefined ? { clock: params.clock } : {}),
+    emit: params.emit,
+  })
+  cancelRemainingNonTerminalAgents({
+    runId: params.runId,
+    store: params.store,
+    ...(params.excludeAgentId !== undefined ? { excludeAgentId: params.excludeAgentId } : {}),
+    ...(params.clock !== undefined ? { clock: params.clock } : {}),
+    emit: params.emit,
+  })
+  params.store.updateRunStatus(params.runId, params.runStatus)
+}
+
+export function steerActiveRun(params: {
+  readonly runId: string
+  readonly store: SprawlStore
+  readonly router: MessageRouter
+  readonly watchdog: SwarmWatchdog
+  readonly target: OrchestratorSteerTarget
+  readonly message: string
+  readonly leadWaitingHumanReason: LeadWaitingHumanReason | null
+  readonly clock?: Clock
+  readonly emit: (event: OrchestratorEvent) => void
+  readonly clearLeadWaitingHuman: () => void
+  readonly requestQuiescenceCheck: () => void
+  readonly scheduleWake: (agentId: string, reason: string, priority: number) => void
+}): MessageRecord {
+  const hadPendingQuestion =
+    params.leadWaitingHumanReason === 'user_question' ||
+    params.store.getPendingUserQuestion(params.runId) !== null
+  const posted = steerRun({
+    runId: params.runId,
+    store: params.store,
+    router: params.router,
+    watchdog: params.watchdog,
+    target: params.target,
+    message: params.message,
+    ...(params.clock !== undefined ? { clock: params.clock } : {}),
+    emit: params.emit,
+    scheduleWake: params.scheduleWake,
+  })
+  const targetsLead =
+    params.target.scope === 'global' ||
+    (params.target.scope === 'agent' && params.target.agentId === LEAD_COORDINATOR_AGENT_ID)
+  if (targetsLead || hadPendingQuestion) {
+    params.clearLeadWaitingHuman()
+    if (hadPendingQuestion && !targetsLead) {
+      params.requestQuiescenceCheck()
+    }
+  }
+  return posted
 }

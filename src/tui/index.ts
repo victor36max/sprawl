@@ -186,7 +186,7 @@ export {
   TerminalThemeController,
   type TerminalThemeControllerOptions,
 } from './theme-detect'
-export { type QuestionOptionHit, renderUserQuestionCard } from './question-card'
+export { type QuestionOptionHit, renderFramedSheet, renderUserQuestionCard } from './question-card'
 export { TopZoneStripComponent, UrgencyBandComponent, VerticalDividerComponent } from './top-strip'
 export {
   type AgentLiveActivityView,
@@ -216,6 +216,7 @@ export {
   formatCompletionBanner,
   formatResultUsageSummary,
   formatUsdCost,
+  hasActivePendingQuestion,
   hasResultTab,
   type HatchState,
   type HumanDeliveryBadge,
@@ -239,6 +240,7 @@ export {
   type UrgencyBannerView,
   type UserQuestionCardStatus,
   type UserQuestionCardView,
+  type UserQuestionOptionSelection,
   type UserQuestionOptionView,
   type ViewportBreakpoint,
   WIDE_BREAKPOINT,

@@ -30,6 +30,7 @@ import {
   parseOrThrow,
   resolveChallengedAgentForFalsifier,
   resolveChannelForAgent,
+  resolveRunAndAgent,
 } from '@/mcp/tool-helpers'
 import {
   completeBranchInputSchema,
@@ -130,21 +131,7 @@ export class SprawlToolService {
     readonly run: RunRecord
     readonly agent: AgentRecord
   } {
-    const run = this.store.getRun(context.runId)
-    if (!run) {
-      throw new McpToolError('NOT_FOUND', `Run "${context.runId}" not found`)
-    }
-    const agent = this.store.getAgent(context.agentId)
-    if (!agent) {
-      throw new McpToolError('NOT_FOUND', `Agent "${context.agentId}" not found`)
-    }
-    if (agent.runId !== run.id) {
-      throw new McpToolError(
-        'CHANNEL_ACCESS_DENIED',
-        `Agent "${agent.id}" belongs to run "${agent.runId}", not "${run.id}"`,
-      )
-    }
-    return { run, agent }
+    return resolveRunAndAgent(this.store, context)
   }
 
   private assertAgentNotTerminal(agent: AgentRecord, action: string): void {

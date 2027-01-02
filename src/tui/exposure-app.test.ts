@@ -3090,7 +3090,11 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
   })
 
   it('shows NEEDS INPUT indicators, rings a single bell, renders clickable Question Card options in [1] Chat, keeps navigation unblocked, and clears badge once answered', () => {
-    const submitted: Array<{ targetAgentId: string | null; message: string }> = []
+    const submitted: Array<{
+      targetAgentId: string | null
+      message: string
+      questionSelection?: { questionId: string; optionIndex: number; label: string }
+    }> = []
     const baseState = createRunningState({
       agents: [
         {
@@ -3150,7 +3154,13 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
       themeOptions: { color: 'none' },
       actions: {
         onSendMessage: (payload) => {
-          submitted.push({ targetAgentId: payload.targetAgentId, message: payload.message })
+          submitted.push({
+            targetAgentId: payload.targetAgentId,
+            message: payload.message,
+            ...(payload.questionSelection !== undefined
+              ? { questionSelection: payload.questionSelection }
+              : {}),
+          })
         },
       },
     })
@@ -3189,9 +3199,70 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
     expect(app.getActiveTab()).toBe('channel')
     app.tui.renderNow()
 
-    // Click option [1] SQLite WAL directly in [1] Chat -> submits answer to a0
+    // Click option [1] SQLite WAL directly in [1] Chat -> submits answer with explicit questionSelection metadata
     clickNeedle(terminal, app.tui.getScreenLines(), '[1] SQLite WAL')
-    expect(submitted).toEqual([{ targetAgentId: 'a0', message: 'SQLite WAL' }])
+    expect(submitted).toEqual([
+      {
+        targetAgentId: 'a0',
+        message: 'SQLite WAL',
+        questionSelection: {
+          questionId: 'q-tui-1',
+          optionIndex: 1,
+          label: 'SQLite WAL',
+        },
+      },
+    ])
+
+    // Numeric option labels ([1] 2, [2] 4) also preserve explicit optionIndex=1 without re-parsing "2" as #2
+    const numericQuestion = {
+      id: 'q-tui-num',
+      agentId: 'a0',
+      question: 'Choose worker count?',
+      options: [{ label: '2' }, { label: '4' }],
+      status: 'pending' as const,
+      createdAt: '2027-01-02T03:00:30.000Z',
+    }
+    app.updateState({
+      ...questionState,
+      pendingQuestion: numericQuestion,
+      channelMessages: [
+        {
+          ...questionState.channelMessages[0]!,
+          id: -2000002,
+          body: numericQuestion.question,
+          userQuestion: numericQuestion,
+        },
+      ],
+    })
+    app.tui.renderNow()
+    clickNeedle(terminal, app.tui.getScreenLines(), '[1] 2')
+    expect(submitted[1]).toEqual({
+      targetAgentId: 'a0',
+      message: '2',
+      questionSelection: {
+        questionId: 'q-tui-num',
+        optionIndex: 1,
+        label: '2',
+      },
+    })
+
+    // On a terminal run, clicking a lingering pending option pill is ignored
+    app.updateState({
+      ...questionState,
+      status: 'completed',
+      pendingQuestion: numericQuestion,
+      channelMessages: [
+        {
+          ...questionState.channelMessages[0]!,
+          id: -2000002,
+          body: numericQuestion.question,
+          userQuestion: numericQuestion,
+        },
+      ],
+    })
+    app.tui.renderNow()
+    clickNeedle(terminal, app.tui.getScreenLines(), '[1] 2')
+    expect(submitted).toHaveLength(2)
 
     // Once answered, NEEDS INPUT disappears and card displays ANSWERED
     const answeredState: ExposureState = {

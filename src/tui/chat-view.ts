@@ -25,12 +25,13 @@ import {
   mouseHandled,
 } from './mouse-hit'
 import { type ExposureTheme, padLinesToMinRows, type ZoneToken } from './theme'
-import { type QuestionOptionHit, renderUserQuestionCard } from './question-card'
+import { type QuestionOptionHit, renderFramedSheet, renderUserQuestionCard } from './question-card'
 import {
   type AgentNodeView,
   type ChannelMessageView,
   type ChatEntryKind,
   type ExposureState,
+  hasActivePendingQuestion,
   hasResultTab,
   isTerminalRunStatus,
   PROSE_MAX_MEASURE,
@@ -62,50 +63,6 @@ export function resolveChatEntryKind(message: ChannelMessageView): ChatEntryKind
 function formatClockFromIso(iso: string): string | undefined {
   const match = /T(\d{2}:\d{2})/.exec(iso)
   return match?.[1]
-}
-
-function renderFramedSheet(params: {
-  readonly theme: ExposureTheme
-  readonly width: number
-  readonly surfaceBg: ZoneToken
-  readonly borderGlyph: string
-  readonly headerLeft: string
-  readonly headerRight: string
-  readonly contentLines: readonly string[]
-}): { readonly lines: string[]; readonly contentRowOffset: number } {
-  const { theme, width, surfaceBg, borderGlyph, headerLeft, headerRight, contentLines } = params
-  const safeWidth = Math.max(1, Math.floor(width))
-  const framed = safeWidth >= 5
-  const sheetWidth = framed ? safeWidth - 2 : safeWidth
-  const innerWidth = framed ? Math.max(1, sheetWidth - 2) : safeWidth
-
-  const headerLine = theme.alignLeftRight(headerLeft, headerRight, innerWidth, surfaceBg)
-  const bodyRows: string[] = [
-    headerLine,
-    ...contentLines.map((row) => theme.paintLine(row, innerWidth, surfaceBg)),
-  ]
-
-  if (!framed) {
-    return {
-      lines: [...bodyRows, theme.paintLine('', safeWidth, 'Z3')],
-      contentRowOffset: 1,
-    }
-  }
-
-  const padRow = theme.paintLine(`${borderGlyph} `, sheetWidth, surfaceBg)
-  const lines = [
-    theme.paintLine(` ${padRow}`, safeWidth, 'Z3'),
-    ...bodyRows.map((row) =>
-      theme.paintLine(
-        ` ${theme.paintLine(`${borderGlyph} ${row}`, sheetWidth, surfaceBg)}`,
-        safeWidth,
-        'Z3',
-      ),
-    ),
-    theme.paintLine(` ${padRow}`, safeWidth, 'Z3'),
-    theme.paintLine('', safeWidth, 'Z3'),
-  ]
-  return { lines, contentRowOffset: 2 }
 }
 
 function renderHumanTurnSheet(
@@ -530,7 +487,7 @@ export class ChatHeaderStripComponent implements Component {
     const statusCue =
       state.readOnly === true
         ? 'archive'
-        : state.pendingQuestion != null || state.leadWaitingReason === 'user_question'
+        : hasActivePendingQuestion(state)
           ? 'needs input'
           : lead?.status === 'running'
             ? 'working'
@@ -788,7 +745,7 @@ export class ChatTimelineView implements Component {
             message,
             width: safeWidth,
             theme,
-            readOnly,
+            readOnly: passive,
             startRow: lines.length,
           })
           lines.push(...card.lines)

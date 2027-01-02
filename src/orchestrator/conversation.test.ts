@@ -1962,4 +1962,249 @@ describe('orchestrator continuous conversation lifecycle integration', () => {
     const headlessResult = await headlessPromise
     expect(headlessResult.outcome).toBe('accepted')
   })
+
+  it('auto-proceeds pending questions on --headless resume without hanging, dismisses on child steer / deliverable / cancel, and preserves explicit option pill selection for numeric labels', async () => {
+    const repoDir = makeGitRepo('sprawl-ask-user-regressions-')
+    const detection = await detectWorkspace(repoDir, { workspaceMode: 'worktree' })
+
+    // --- Regression 1: --headless resume of a paused run with a pending user_question never hangs ---
+    const resumeRunId = 'run-ask-user-headless-resume'
+    const resumeStore = SprawlStore.open(':memory:')
+    openStores.push(resumeStore)
+    const interactiveDriver = createControlledDriver({ kind: 'shell', supportLiveSteer: false })
+    const interactiveOrch = createSwarmOrchestrator({
+      store: resumeStore,
+      workspaceManager: createWorkspaceManager({ runId: resumeRunId, detection }),
+      drivers: new Map([['shell', interactiveDriver.driver]]),
+      config: makeConfig({ maxDepth: 1, maxAgents: 4, branchFactor: 2 }),
+      prompt: 'Ask before choosing retry count',
+      runId: resumeRunId,
+      continuous: true,
+    })
+
+    const interactivePromise = interactiveOrch.start()
+    await waitForCondition(
+      () => interactiveDriver.latestSession('a0') !== undefined,
+      5_000,
+      'interactive a0 start',
+    )
+    const iMcpUrl = interactiveOrch.getMcpBaseUrl()!
+    const askedRes = await callMcpTool(iMcpUrl, 'a0', resumeRunId, 'ask_user', {
+      question: 'How many retry attempts should be configured?',
+      options: [{ label: '2' }, { label: '4' }],
+    })
+    const askedPayload = z.object({ question_id: z.string() }).parse(parseRpcToolPayload(askedRes))
+    interactiveDriver.latestSession('a0')!.finishTurn('Waiting for retry count.')
+    await waitForCondition(
+      () => resumeStore.getAgent('a0')?.status === 'sleeping',
+      5_000,
+      'interactive a0 sleeping',
+    )
+    await interactiveOrch.pause('Pause while question pending')
+    await interactivePromise
+    expect(resumeStore.getPendingUserQuestion(resumeRunId)?.id).toBe(askedPayload.question_id)
+
+    // Now resume the paused run in --headless mode: must auto-proceed, emit user_question_requested
+    // exactly once with autoProceeded: true, wake a0 with the assumption, and complete cleanly.
+    const headlessResumeDriver = createControlledDriver({ kind: 'shell', supportLiveSteer: false })
+    const headlessResumeEvents: OrchestratorEvent[] = []
+    const headlessResumeOrch = createSwarmOrchestrator({
+      store: resumeStore,
+      workspaceManager: createWorkspaceManager({ runId: resumeRunId, detection }),
+      drivers: new Map([['shell', headlessResumeDriver.driver]]),
+      config: makeConfig({ headless: true, maxDepth: 1, maxAgents: 4, branchFactor: 2 }),
+      runId: resumeRunId,
+      resume: true,
+      onEvent: (event) => headlessResumeEvents.push(event),
+    })
+
+    const headlessResumePromise = headlessResumeOrch.start()
+    await waitForCondition(
+      () => headlessResumeDriver.latestSession('a0') !== undefined,
+      5_000,
+      'headless resumed a0 launched',
+    )
+    const resumedSession = headlessResumeDriver.latestSession('a0')!
+    expect(resumedSession.prompts[0]).toContain('Headless Resume — Auto-Proceeded Question')
+    expect(resumedSession.prompts[0]).toContain(askedPayload.question_id)
+    expect(resumeStore.getPendingUserQuestion(resumeRunId)).toBeNull()
+    expect(resumeStore.getUserQuestion(askedPayload.question_id)?.status).toBe('auto_proceeded')
+    expect(headlessResumeOrch.isLeadWaitingHuman()).toBe(false)
+
+    const hrMcpUrl = headlessResumeOrch.getMcpBaseUrl()!
+    await callMcpTool(hrMcpUrl, 'a0', resumeRunId, 'propose_solution', {
+      summary: 'Completed after headless resume auto-proceed.',
+    })
+    resumedSession.finishTurn('Done')
+    const headlessResumeResult = await headlessResumePromise
+    expect(headlessResumeResult.outcome).toBe('accepted')
+    const autoReqEvents = headlessResumeEvents.filter(
+      (e) =>
+        e.type === 'user_question_requested' &&
+        e.question.id === askedPayload.question_id &&
+        e.autoProceeded,
+    )
+    expect(autoReqEvents).toHaveLength(1)
+
+    // --- Regression 2, 3, 4: numeric option pill selection + child steer clears awaitingHuman + deliverable & cancel dismiss ---
+    const liveRunId = 'run-ask-user-steer-and-pills'
+    const liveStore = SprawlStore.open(':memory:')
+    openStores.push(liveStore)
+    const liveDriver = createControlledDriver({ kind: 'shell', supportLiveSteer: false })
+    const livePiDriver = createControlledDriver({ kind: 'pi', supportLiveSteer: false })
+    const liveEvents: OrchestratorEvent[] = []
+    const liveOrch = createSwarmOrchestrator({
+      store: liveStore,
+      workspaceManager: createWorkspaceManager({ runId: liveRunId, detection }),
+      drivers: new Map<HarnessProfile['harness'], CliDriver>([
+        ['shell', liveDriver.driver],
+        ['pi', livePiDriver.driver],
+      ]),
+      config: makeConfig({ maxDepth: 2, maxAgents: 6, branchFactor: 2 }),
+      prompt: 'Coordinate child branch and ask clarifying questions',
+      runId: liveRunId,
+      continuous: true,
+      onEvent: (event) => liveEvents.push(event),
+    })
+
+    const livePromise = liveOrch.start()
+    try {
+      await waitForCondition(
+        () => liveDriver.latestSession('a0') !== undefined,
+        5_000,
+        'live a0 start',
+      )
+      const mcpUrl = liveOrch.getMcpBaseUrl()!
+
+      // Spawn child a1, then ask a question with numeric option labels [1] "2", [2] "4"
+      await callMcpTool(mcpUrl, 'a0', liveRunId, 'spawn_children', {
+        children: [{ hypothesis: 'Investigate retries', angle: 'Retry analysis' }],
+      })
+      const getChildSession = () =>
+        livePiDriver.latestSession('a1') ?? liveDriver.latestSession('a1')
+      await waitForCondition(() => getChildSession() !== undefined, 5_000, 'live a1 start')
+      const qNumRes = await callMcpTool(mcpUrl, 'a0', liveRunId, 'ask_user', {
+        question: 'Select worker pool size:',
+        options: [{ label: '2' }, { label: '4' }],
+      })
+      const qNumId = z
+        .object({ question_id: z.string() })
+        .parse(parseRpcToolPayload(qNumRes)).question_id
+      liveDriver.latestSession('a0')!.finishTurn('Waiting on pool size.')
+      await waitForCondition(
+        () => liveStore.getAgent('a0')?.status === 'sleeping',
+        5_000,
+        'a0 sleeping after numeric ask',
+      )
+
+      // Stale questionId must be rejected without touching the active pending question
+      await expect(
+        liveOrch.sendHumanMessage('2', {
+          target: 'a0',
+          questionSelection: { questionId: 'q-stale-id', optionIndex: 1, label: '2' },
+        }),
+      ).rejects.toThrow(/no longer pending/)
+      expect(liveStore.getPendingUserQuestion(liveRunId)?.id).toBe(qNumId)
+
+      // Clicking pill [1] "2" passes explicit optionIndex=1 -> must answer "2" (NOT "4") and record selectedOptionIndex=1
+      await liveOrch.sendHumanMessage('2', {
+        target: 'a0',
+        questionSelection: { questionId: qNumId, optionIndex: 1, label: '2' },
+      })
+      await waitForCondition(
+        () => liveDriver.latestSession('a0')!.prompts.length >= 2,
+        5_000,
+        'a0 turn 2 with numeric option #1',
+      )
+      expect(liveStore.getUserQuestion(qNumId)?.answer).toBe('2')
+      expect(liveDriver.latestSession('a0')!.prompts[1]).toContain('**User Choice (#1):** 2')
+      const resolvedNumEvent = liveStore
+        .listEvents(liveRunId, { kind: 'user_question_resolved' })
+        .find((ev) => ev.payload['questionId'] === qNumId)
+      expect(resolvedNumEvent?.payload['selectedOptionIndex']).toBe(1)
+
+      // Regression 3: Ask a new question so a0 sleeps awaitingHuman while child a1 is active,
+      // then steer child a1 -> must dismiss the pending question AND clear a0 awaitingHuman
+      // so a0 wakes cleanly when a1 posts to #findings and completes!
+      const qSteerRes = await callMcpTool(mcpUrl, 'a0', liveRunId, 'ask_user', {
+        question: 'Should we keep legacy cache?',
+      })
+      const qSteerId = z
+        .object({ question_id: z.string() })
+        .parse(parseRpcToolPayload(qSteerRes)).question_id
+      liveDriver.latestSession('a0')!.finishTurn('Waiting on cache choice.')
+      await waitForCondition(
+        () => liveStore.getAgent('a0')?.status === 'sleeping',
+        5_000,
+        'a0 sleeping awaiting user question',
+      )
+      expect(liveOrch.isLeadWaitingHuman()).toBe(true)
+
+      await liveOrch.steer({ scope: 'agent', agentId: 'a1' }, 'Benchmark cold cache now')
+      expect(liveStore.getPendingUserQuestion(liveRunId)).toBeNull()
+      expect(liveStore.getUserQuestion(qSteerId)?.status).toBe('dismissed')
+      expect(liveOrch.isLeadWaitingHuman()).toBe(false)
+
+      await callMcpTool(mcpUrl, 'a1', liveRunId, 'post_message', {
+        channel: 'findings',
+        body: 'Cold cache benchmark complete: 1.2ms p99.',
+      })
+      await callMcpTool(mcpUrl, 'a1', liveRunId, 'complete_branch', {
+        summary: 'Finished cold cache benchmark',
+      })
+      getChildSession()!.finishTurn('Done')
+
+      // Because awaitingHuman was cleared on child steer, a0 wakes cleanly for a1's completion!
+      await waitForCondition(
+        () => liveDriver.latestSession('a0')!.prompts.length >= 3,
+        5_000,
+        'a0 woken after child steer cleared awaitingHuman',
+      )
+
+      // Regression 2a: If a0 calls propose_solution while a question is pending, publishDeliverableCheckpoint dismisses it
+      const qDelivRes = await callMcpTool(mcpUrl, 'a0', liveRunId, 'ask_user', {
+        question: 'Confirm doc formatting?',
+      })
+      const qDelivId = z
+        .object({ question_id: z.string() })
+        .parse(parseRpcToolPayload(qDelivRes)).question_id
+      expect(liveStore.getPendingUserQuestion(liveRunId)?.id).toBe(qDelivId)
+      await callMcpTool(mcpUrl, 'a0', liveRunId, 'propose_solution', {
+        summary: 'Delivered final solution directly.',
+      })
+      liveDriver.latestSession('a0')!.finishTurn('Delivered.')
+      await waitForCondition(
+        () => liveEvents.some((e) => e.type === 'deliverable_ready'),
+        5_000,
+        'deliverable_ready emitted',
+      )
+      expect(liveStore.getPendingUserQuestion(liveRunId)).toBeNull()
+      expect(liveStore.getUserQuestion(qDelivId)?.status).toBe('dismissed')
+
+      // Regression 2b: Terminal cancel() dismisses any open pending question
+      await liveOrch.sendHumanMessage('Check follow-up constraint')
+      await waitForCondition(
+        () => liveDriver.latestSession('a0')!.prompts.length >= 4,
+        5_000,
+        'a0 turn 4',
+      )
+      const qCancelRes = await callMcpTool(mcpUrl, 'a0', liveRunId, 'ask_user', {
+        question: 'Should we archive old snapshots?',
+      })
+      const qCancelId = z
+        .object({ question_id: z.string() })
+        .parse(parseRpcToolPayload(qCancelRes)).question_id
+      expect(liveStore.getPendingUserQuestion(liveRunId)?.id).toBe(qCancelId)
+
+      await liveOrch.cancel('User cancelled run')
+      const cancelResult = await livePromise
+      expect(cancelResult.outcome).toBe('cancelled')
+      expect(liveStore.getPendingUserQuestion(liveRunId)).toBeNull()
+      expect(liveStore.getUserQuestion(qCancelId)?.status).toBe('dismissed')
+      expect(liveOrch.isLeadWaitingHuman()).toBe(false)
+    } finally {
+      await liveOrch.cancel('cleanup').catch(() => {})
+      await livePromise.catch(() => {})
+    }
+  })
 })

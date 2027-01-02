@@ -1,5 +1,6 @@
 import { formatErrorMessage } from '@/adapters/driver'
 import type { ResolvedRunConfig } from '@/config/loader'
+import { DEFAULT_HEADLESS_ASSUMPTION } from '@/mcp/user-question-tools'
 import {
   notifyParentOfSolutionProposal,
   recordMessageWatchdogProgress,
@@ -14,6 +15,7 @@ import {
 } from '@/orchestrator/prompts'
 import { wakeParentIfAllChildrenTerminal, type MessageRouter } from '@/orchestrator/router'
 import { OrchestratorError, type OrchestratorEvent } from '@/orchestrator/types'
+import { formatHeadlessResumeQuestionPrompt } from '@/orchestrator/user-question'
 import {
   collectExcludedProposalIds,
   isProposalClosedForRun,
@@ -29,6 +31,7 @@ import {
   type ProposalRecord,
   type RunRecord,
   type SprawlStore,
+  type UserQuestionRecord,
 } from '@/store/index'
 import type { WorkspaceManager } from '@/workspace/manager'
 import { WorkspaceError } from '@/workspace/types'
@@ -272,6 +275,7 @@ export async function recoverResumedRunState(params: {
   readonly clock?: Clock
   readonly emit: (event: OrchestratorEvent) => void
   readonly onUserQuestionPending?: () => void
+  readonly onEventAppended?: (eventId: number) => void
   readonly scheduleLaunch: (agentId: string, resumed: boolean) => void
   readonly scheduleWake: (agentId: string, reason: string, priority: number) => void
 }): Promise<void> {
@@ -287,6 +291,7 @@ export async function recoverResumedRunState(params: {
     clock,
     emit,
     onUserQuestionPending,
+    onEventAppended,
     scheduleLaunch,
     scheduleWake,
   } = params
@@ -329,6 +334,11 @@ export async function recoverResumedRunState(params: {
 
   if (run.status === 'paused_human') {
     store.updateRunStatus(run.id, 'running')
+  }
+  if (config.headless && run.config['headless'] !== true) {
+    store.updateRunConfig(run.id, {
+      config: { ...run.config, headless: true },
+    })
   }
 
   if (run.winnerProposalId !== null) {
@@ -373,20 +383,79 @@ export async function recoverResumedRunState(params: {
   router.rehydrateUnreadCrossBranchMentions()
 
   const pendingUserQuestion = store.getPendingUserQuestion(run.id)
+  let blockingPendingQuestion: UserQuestionRecord | null = pendingUserQuestion
   if (pendingUserQuestion !== null) {
-    watchdog?.setAwaitingHuman(LEAD_COORDINATOR_AGENT_ID, true)
-    onUserQuestionPending?.()
-    emit({
-      type: 'user_question_requested',
-      runId: run.id,
-      timestamp: nowIso(clock),
-      question: pendingUserQuestion,
-      autoProceeded: false,
-    })
+    const timestamp = nowIso(clock)
+    if (config.headless) {
+      const autoProceeded = store.autoProceedUserQuestion(
+        pendingUserQuestion.id,
+        DEFAULT_HEADLESS_ASSUMPTION,
+      )
+      const requestedEvent = store.appendEvent({
+        runId: run.id,
+        agentId: autoProceeded.agentId,
+        kind: 'user_question_requested',
+        payload: {
+          questionId: autoProceeded.id,
+          agentId: autoProceeded.agentId,
+          question: autoProceeded.question,
+          ...(autoProceeded.context !== null ? { context: autoProceeded.context } : {}),
+          ...(autoProceeded.options !== null ? { options: autoProceeded.options } : {}),
+          autoProceeded: true,
+          assumption: DEFAULT_HEADLESS_ASSUMPTION,
+          resumedHeadless: true,
+        },
+      })
+      onEventAppended?.(requestedEvent.id)
+      const resolvedEvent = store.appendEvent({
+        runId: run.id,
+        agentId: autoProceeded.agentId,
+        kind: 'user_question_resolved',
+        payload: {
+          questionId: autoProceeded.id,
+          status: autoProceeded.status,
+          answer: DEFAULT_HEADLESS_ASSUMPTION,
+          reason: 'resumed_headless',
+        },
+      })
+      onEventAppended?.(resolvedEvent.id)
+      emit({
+        type: 'user_question_requested',
+        runId: run.id,
+        timestamp,
+        question: autoProceeded,
+        autoProceeded: true,
+      })
+      emit({
+        type: 'user_question_resolved',
+        runId: run.id,
+        timestamp,
+        question: autoProceeded,
+      })
+      router.enqueueDirectPrompt(
+        LEAD_COORDINATOR_AGENT_ID,
+        formatHeadlessResumeQuestionPrompt({
+          question: autoProceeded,
+          assumption: DEFAULT_HEADLESS_ASSUMPTION,
+        }),
+        { reason: 'user_question_headless_resume', priority: 30, front: true },
+      )
+      blockingPendingQuestion = null
+    } else {
+      watchdog?.setAwaitingHuman(LEAD_COORDINATOR_AGENT_ID, true)
+      onUserQuestionPending?.()
+      emit({
+        type: 'user_question_requested',
+        runId: run.id,
+        timestamp,
+        question: pendingUserQuestion,
+        autoProceeded: false,
+      })
+    }
   }
 
   for (const agent of existingWorkers) {
-    if (pendingUserQuestion !== null && agent.id === LEAD_COORDINATOR_AGENT_ID) {
+    if (blockingPendingQuestion !== null && agent.id === LEAD_COORDINATOR_AGENT_ID) {
       if (agent.status === 'queued') {
         const slept = store.transitionAgentStatus(agent.id, 'sleeping', { force: true })
         emit({
@@ -420,6 +489,7 @@ export async function bootstrapOrRecoverRun(params: {
   readonly clock?: Clock
   readonly emit: (event: OrchestratorEvent) => void
   readonly onUserQuestionPending?: () => void
+  readonly onEventAppended?: (eventId: number) => void
   readonly scheduleLaunch: (agentId: string, resumed: boolean) => void
   readonly scheduleWake: (agentId: string, reason: string, priority: number) => void
 }): Promise<void> {

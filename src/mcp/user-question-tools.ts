@@ -1,4 +1,4 @@
-import { normalizeStoreError, parseOrThrow } from '@/mcp/tool-helpers'
+import { normalizeStoreError, parseOrThrow, resolveRunAndAgent } from '@/mcp/tool-helpers'
 import {
   askUserInputSchema,
   McpToolError,
@@ -11,7 +11,6 @@ import {
   isLeadCoordinatorAgent,
   TERMINAL_AGENT_STATUSES,
   type AgentRecord,
-  type RunRecord,
   type SprawlStore,
   type UserQuestionOption,
 } from '@/store/index'
@@ -21,27 +20,6 @@ export const WAITING_FOR_USER_MESSAGE =
 
 export const DEFAULT_HEADLESS_ASSUMPTION =
   'Headless run: proceed with your best documented assumption and state it clearly in SPRAWL_REPORT.md.'
-
-function resolveRunAndAgent(
-  store: SprawlStore,
-  context: ToolExecutionContext,
-): { readonly run: RunRecord; readonly agent: AgentRecord } {
-  const run = store.getRun(context.runId)
-  if (!run) {
-    throw new McpToolError('NOT_FOUND', `Run "${context.runId}" not found`)
-  }
-  const agent = store.getAgent(context.agentId)
-  if (!agent) {
-    throw new McpToolError('NOT_FOUND', `Agent "${context.agentId}" not found`)
-  }
-  if (agent.runId !== run.id) {
-    throw new McpToolError(
-      'CHANNEL_ACCESS_DENIED',
-      `Agent "${agent.id}" belongs to run "${agent.runId}", not "${run.id}"`,
-    )
-  }
-  return { run, agent }
-}
 
 function assertLeadCanAskUser(agent: AgentRecord): void {
   if (TERMINAL_AGENT_STATUSES.has(agent.status)) {

@@ -21,6 +21,7 @@ import {
   type ExposureState,
   formatCompactTokenCount,
   formatCompactUsageTelemetry,
+  hasActivePendingQuestion,
   isCapsReached,
   isTerminalAgentStatus,
   isTerminalRunStatus,
@@ -60,7 +61,7 @@ export class TopZoneStripComponent implements Component {
     const breakpoint = resolveViewportBreakpoint(safeWidth)
     const { state, theme } = this
     const capped = isCapsReached(state)
-    const needsInput = state.pendingQuestion != null || state.leadWaitingReason === 'user_question'
+    const needsInput = hasActivePendingQuestion(state)
     const gauge = theme.slotGauge(state.activeSlots, state.maxConcurrent)
     const slotRatio = `${String(state.activeSlots)}/${String(state.maxConcurrent)}`
     const needsInputPill = needsInput

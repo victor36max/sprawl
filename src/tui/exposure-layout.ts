@@ -38,6 +38,7 @@ import type {
 } from './top-strip'
 import {
   buildTreeRows,
+  type ComposerSubmitPayload,
   type ExposureActions,
   type ExposureState,
   type FocusMode,
@@ -46,6 +47,7 @@ import {
   isTerminalRunStatus,
   MEDIUM_BREAKPOINT,
   type NarrowPane,
+  type SteerTarget,
   WIDE_BREAKPOINT,
 } from './types'
 
@@ -599,6 +601,24 @@ export function invokeAsyncAction(result: void | Promise<void> | undefined): voi
     void result.catch(() => {
       // Action errors are handled by the caller/orchestrator.
     })
+  }
+}
+
+export function routeExposureComposerSubmit(
+  state: ExposureState,
+  actions: ExposureActions,
+  payload: ComposerSubmitPayload,
+): void {
+  if (actions.onSendMessage) {
+    invokeAsyncAction(actions.onSendMessage(payload))
+  } else if (isTerminalRunStatus(state.status) && actions.onFollowUp) {
+    invokeAsyncAction(actions.onFollowUp(payload.rawInput))
+  } else if (actions.onSteer) {
+    const target: SteerTarget =
+      payload.targetAgentId === null
+        ? { scope: 'global' }
+        : { scope: 'agent', agentId: payload.targetAgentId }
+    invokeAsyncAction(actions.onSteer(target, payload.message))
   }
 }
 

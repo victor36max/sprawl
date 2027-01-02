@@ -218,6 +218,40 @@ export function answerUserQuestion(
   })
 }
 
+export function autoProceedUserQuestion(
+  db: DatabaseSync,
+  questionId: string,
+  assumption: string,
+  clock?: Clock,
+): UserQuestionRecord {
+  const trimmedAssumption = assumption.trim()
+  if (trimmedAssumption.length === 0) {
+    throw new StoreValidationError('User question assumption must be non-empty')
+  }
+  const timestamp = nowIso(clock)
+  return withTransaction(db, () => {
+    const existing = getUserQuestion(db, questionId)
+    if (existing === null) {
+      throw new StoreNotFoundError(`User question "${questionId}" not found`)
+    }
+    if (existing.status !== 'pending') {
+      throw new StoreValidationError(
+        `User question "${questionId}" cannot be auto-proceeded while status is "${existing.status}"`,
+      )
+    }
+    db.prepare(
+      `UPDATE user_questions
+       SET status = 'auto_proceeded', answer = ?, answered_at = ?
+       WHERE id = ? AND status = 'pending'`,
+    ).run(trimmedAssumption, timestamp, questionId)
+    const updated = getUserQuestion(db, questionId)
+    if (updated === null) {
+      throw new StoreNotFoundError(`User question "${questionId}" not found after update`)
+    }
+    return updated
+  })
+}
+
 export function dismissUserQuestion(
   db: DatabaseSync,
   questionId: string,

@@ -36,6 +36,7 @@ import {
   resolveDiffPeekRequest,
   resolveInitialAgentSelection,
   routeExposureBottomRailAction,
+  routeExposureComposerSubmit,
   routeExposureGlobalKey,
   routeExposureNavKey,
 } from './exposure-layout'
@@ -83,7 +84,6 @@ import {
   isTerminalRunStatus,
   MEDIUM_BREAKPOINT,
   type NarrowPane,
-  type SteerTarget,
 } from './types'
 
 export interface ExposureRecordTuiOptions {
@@ -232,12 +232,17 @@ export class ExposureRecordTui {
       onResultAction: (action: ResultFooterAction) => {
         this.handleResultFooterAction(action)
       },
-      onSelectQuestionOption: (_questionId: string, _optionIndex: number, label: string) => {
-        if (!this.dismissModalOrConfirm() && this.state.readOnly !== true) {
+      onSelectQuestionOption: (questionId: string, optionIndex: number, label: string) => {
+        if (
+          !this.dismissModalOrConfirm() &&
+          this.state.readOnly !== true &&
+          !isTerminalRunStatus(this.state.status)
+        ) {
           this.handleComposerSubmit({
             targetAgentId: LEAD_AGENT_ID,
             message: label,
             rawInput: label,
+            questionSelection: { questionId, optionIndex, label },
           })
         }
       },
@@ -1063,17 +1068,7 @@ export class ExposureRecordTui {
 
   private handleComposerSubmit(payload: ComposerSubmitPayload): void {
     this.lastEscPressMs = null
-    if (this.actions.onSendMessage) {
-      invokeCallback(this.actions.onSendMessage(payload))
-    } else if (isTerminalRunStatus(this.state.status) && this.actions.onFollowUp) {
-      invokeCallback(this.actions.onFollowUp(payload.rawInput))
-    } else if (this.actions.onSteer) {
-      const target: SteerTarget =
-        payload.targetAgentId === null
-          ? { scope: 'global' }
-          : { scope: 'agent', agentId: payload.targetAgentId }
-      invokeCallback(this.actions.onSteer(target, payload.message))
-    }
+    routeExposureComposerSubmit(this.state, this.actions, payload)
     this.tui.requestRender()
   }
 

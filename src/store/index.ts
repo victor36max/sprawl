@@ -81,6 +81,7 @@ import {
 } from '@/store/run-repo'
 import {
   answerUserQuestion,
+  autoProceedUserQuestion,
   createUserQuestion,
   dismissPendingUserQuestions,
   dismissUserQuestion,
@@ -465,6 +466,10 @@ export class SprawlStore implements Disposable {
 
   answerUserQuestion(questionId: string, answer: string): UserQuestionRecord {
     return answerUserQuestion(this.db, questionId, answer, this.clock)
+  }
+
+  autoProceedUserQuestion(questionId: string, assumption: string): UserQuestionRecord {
+    return autoProceedUserQuestion(this.db, questionId, assumption, this.clock)
   }
 
   dismissUserQuestion(questionId: string): UserQuestionRecord | null {

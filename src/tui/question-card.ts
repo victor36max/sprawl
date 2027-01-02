@@ -10,7 +10,7 @@ export interface QuestionOptionHit {
   readonly label: string
 }
 
-function renderFramedQuestionSheet(params: {
+export function renderFramedSheet(params: {
   readonly theme: ExposureTheme
   readonly width: number
   readonly surfaceBg: ZoneToken
@@ -196,7 +196,7 @@ export function renderUserQuestionCard(params: {
     }
   }
 
-  const { lines, contentRowOffset } = renderFramedQuestionSheet({
+  const { lines, contentRowOffset } = renderFramedSheet({
     theme,
     width: safeWidth,
     surfaceBg,
