@@ -3152,10 +3152,30 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
       expect(app.getFocusMode()).toBe('composer')
       expect(app.getComposerText()).toBe('Follow up idea while waiting')
 
-      // Manual switch back to [1] Chat must NOT be overridden by subsequent ticks for the same deliverable
+      // Manual switch back to [1] Chat must NOT be overridden by subsequent ticks or late channelMessages deliverable cards for the same winnerProposalId
       app.selectPane('channel')
       expect(app.getActiveTab()).toBe('channel')
-      app.updateState({ ...withFirstDeliverable, elapsedLabel: '03m 00s' })
+      app.updateState({
+        ...withFirstDeliverable,
+        elapsedLabel: '03m 00s',
+        channelMessages: [
+          ...withFirstDeliverable.channelMessages,
+          {
+            id: 77,
+            channelKind: 'scoped',
+            agentId: 'a0',
+            senderLabel: 'a0',
+            body: 'Initial verified fix.',
+            deliverable: {
+              proposalId: 'prop-auto-1',
+              checkpointNumber: 1,
+              summary: 'Initial verified fix.',
+            },
+            createdAt: '2027-01-01T11:02:00.000Z',
+            clockTime: '11:02',
+          },
+        ],
+      })
       expect(app.getActiveTab()).toBe('channel')
       expect(app.getNarrowPane()).toBe('channel')
 
@@ -3179,12 +3199,42 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
       expect(app.getNarrowPane()).toBe('result')
       app.closeSettingsOverlay()
 
-      // Click story beat in [1] Chat to jump straight to [3] #dead-ends and select a2
+      // Click tab-targeted story beat in [1] Chat -> jumps to [3] #dead-ends and selects a2
       app.selectPane('channel')
       app.tui.renderNow()
       clickNeedle(term, app.tui.getScreenLines(), 'lock contention')
       expect(app.getActiveTab()).toBe('dead-ends')
       expect(app.getSelectedAgentId()).toBe('a2')
+
+      // Click agent-targeted story beat ({ kind: 'agent', agentId: 'a1' }) -> selects a1 AND visibly navigates to [4] Stream (including on narrow 60-col viewports)
+      app.updateState({
+        ...withFollowUpDeliverable,
+        channelMessages: [
+          ...withFollowUpDeliverable.channelMessages,
+          {
+            id: -11,
+            channelKind: 'scoped',
+            agentId: 'a1',
+            senderLabel: 'system',
+            chatKind: 'milestone',
+            body: 'Elite archived · a1 [simd-scan] · 99.1',
+            storyBeat: {
+              kind: 'elite_or_composed',
+              glyph: '✦',
+              text: 'Elite archived · a1 [simd-scan] · 99.1',
+              target: { kind: 'agent', agentId: 'a1' },
+            },
+            createdAt: '2027-01-01T11:03:00.000Z',
+            clockTime: '11:03',
+          },
+        ],
+      })
+      app.selectPane('channel')
+      app.tui.renderNow()
+      clickNeedle(term, app.tui.getScreenLines(), 'Elite archived')
+      expect(app.getSelectedAgentId()).toBe('a1')
+      expect(app.getActiveTab()).toBe('stream')
+      expect(app.getNarrowPane()).toBe('stream')
 
       // Submit /dead-end from Composer -> routes to onPostWhiteboardNote
       app.focusComposer()

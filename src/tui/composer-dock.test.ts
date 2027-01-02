@@ -905,4 +905,66 @@ describe('ComposerDockComponent', () => {
       })
     }
   })
+
+  it('enforces the Filtration-Only Accent Rule on disabled whiteboard target pills and passive cues across dark/light themes', () => {
+    const state = makeComposerState()
+
+    for (const appearance of ['dark', 'light'] as const) {
+      const theme = createExposureTheme({ color: 'truecolor', appearance })
+      const h = createDockHarness({ state, color: 'truecolor', appearance, width: 140 })
+
+      // Even if recipient was previously cycled to a child agent, typing /dead-end disables the pill
+      // and must render it in neutral Z10 on Z5 (never FILTRATION).
+      h.dock.cycleRecipientTarget()
+      expect(h.dock.getRecipientTarget()).toBe('a1')
+
+      const pillOpen = (label: string, fg: 'Z10' | 'FILTRATION'): string => {
+        const styled = theme.style(label, fg, 'Z5', { bold: true })
+        return styled.slice(0, styled.indexOf(label) + label.length)
+      }
+
+      // Empty `/dead-end` body: pill, passive cue, and Enter action must all avoid FILTRATION
+      h.dock.setText('/dead-end')
+      const emptyDeadEndHeader = h.dock.render(140)[0] ?? ''
+      expect(emptyDeadEndHeader).toContain(pillOpen(' To: #dead-ends ', 'Z10'))
+      expect(emptyDeadEndHeader).not.toContain(pillOpen(' To: #dead-ends ', 'FILTRATION'))
+      expect(emptyDeadEndHeader).toContain(
+        theme.style('POST TO #dead-ends · HARD CONSTRAINT', 'Z8'),
+      )
+      expect(emptyDeadEndHeader).not.toContain(
+        theme.style('POST TO #dead-ends · HARD CONSTRAINT', 'FILTRATION', undefined, {
+          bold: true,
+        }),
+      )
+      expect(emptyDeadEndHeader).toContain(theme.style('[Enter] Post dead end', 'Z8'))
+
+      // Non-empty `/dead-end`: passive cue stays neutral Z9, pill stays Z10/Z5, ONLY active [Enter] uses FILTRATION
+      h.dock.setText('/dead-end Avoid recursive locking')
+      const readyDeadEndHeader = h.dock.render(140)[0] ?? ''
+      expect(readyDeadEndHeader).toContain(pillOpen(' To: #dead-ends ', 'Z10'))
+      expect(readyDeadEndHeader).not.toContain(pillOpen(' To: #dead-ends ', 'FILTRATION'))
+      expect(readyDeadEndHeader).toContain(
+        theme.style('POST TO #dead-ends · HARD CONSTRAINT', 'Z9'),
+      )
+      expect(readyDeadEndHeader).not.toContain(
+        theme.style('POST TO #dead-ends · HARD CONSTRAINT', 'FILTRATION', undefined, {
+          bold: true,
+        }),
+      )
+      expect(readyDeadEndHeader).toContain(
+        theme.style('[Enter] Post dead end', 'FILTRATION', undefined, { bold: true }),
+      )
+
+      // Unfocused with non-empty `/finding`: passive cue dims to Z8, pill stays Z10/Z5, never FILTRATION
+      h.dock.setText('/finding Sorted input skips merge')
+      h.dock.focused = false
+      const unfocusedFindingHeader = h.dock.render(140)[0] ?? ''
+      expect(unfocusedFindingHeader).toContain(pillOpen(' To: #findings ', 'Z10'))
+      expect(unfocusedFindingHeader).not.toContain(pillOpen(' To: #findings ', 'FILTRATION'))
+      expect(unfocusedFindingHeader).toContain(theme.style('POST TO #findings · BROADCAST', 'Z8'))
+      expect(unfocusedFindingHeader).not.toContain(
+        theme.style('POST TO #findings · BROADCAST', 'FILTRATION', undefined, { bold: true }),
+      )
+    }
+  })
 })

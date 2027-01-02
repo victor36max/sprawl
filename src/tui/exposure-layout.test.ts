@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   NavigationFocusTarget,
+  resolveDeliveredResultKey,
   routeExposureGlobalKey,
   routeExposureNavKey,
 } from './exposure-layout'
@@ -141,5 +142,66 @@ describe('exposure-layout key routers', () => {
     target.handleInput('j')
     expect(seen).toEqual(['j'])
     expect(target.render(80)).toEqual([])
+  })
+
+  it('keys resolveDeliveredResultKey deterministically on winnerProposalId alone so channelMessages updates never re-trigger auto-switch', () => {
+    const completion = {
+      outcome: 'completed' as const,
+      winnerAgentId: 'a0',
+      winnerProposalId: 'prop-stable-1',
+      winnerSummary: 'Initial verified solution',
+      resumeCommand: 'sprawl resume run-layout',
+    }
+    const initial = makeState({
+      completion,
+      channelMessages: [],
+    })
+
+    const withDeliverableCard = makeState({
+      completion,
+      channelMessages: [
+        {
+          id: 42,
+          channelKind: 'scoped',
+          agentId: 'a0',
+          senderLabel: 'a0',
+          body: 'Delivered solution',
+          createdAt: '2027-01-02T03:10:00.000Z',
+          deliverable: {
+            proposalId: 'prop-stable-1',
+            checkpointNumber: 1,
+            summary: 'Initial verified solution',
+          },
+        },
+      ],
+    })
+
+    const withFollowUpProposal = makeState({
+      completion: {
+        outcome: 'completed',
+        winnerAgentId: 'a0',
+        winnerProposalId: 'prop-stable-2',
+        winnerSummary: 'Follow-up refined solution',
+        resumeCommand: 'sprawl resume run-layout',
+      },
+      channelMessages: withDeliverableCard.channelMessages,
+    })
+
+    expect(resolveDeliveredResultKey(initial)).toBe('proposal:prop-stable-1')
+    expect(resolveDeliveredResultKey(withDeliverableCard)).toBe('proposal:prop-stable-1')
+    expect(resolveDeliveredResultKey(withFollowUpProposal)).toBe('proposal:prop-stable-2')
+
+    // Fallback when winnerProposalId is absent still distinguishes summary changes
+    const fallbackKey = resolveDeliveredResultKey(
+      makeState({
+        completion: {
+          outcome: 'completed',
+          winnerAgentId: 'a0',
+          winnerSummary: 'Fallback summary',
+          resumeCommand: 'sprawl resume run-layout',
+        },
+      }),
+    )
+    expect(fallbackKey).toContain('Fallback summary')
   })
 })

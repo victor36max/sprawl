@@ -2,7 +2,11 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { buildOptimisticHumanEchoMessage, projectStoryBeatMessages } from '@/cli/tui-story-beats'
+import {
+  buildChatErrorNoticeMessage,
+  buildOptimisticHumanEchoMessage,
+  projectStoryBeatMessages,
+} from '@/cli/tui-story-beats'
 import { HUMAN_WHITEBOARD_NOTE_EVENT_KIND, recordHumanTreeNudge } from '@/orchestrator/whiteboard'
 import {
   buildHumanDeadEndMetadata,
@@ -327,5 +331,184 @@ describe('projectStoryBeatMessages', () => {
     expect(msgEcho.chatKind).toBe('human')
     expect(msgEcho.targetAgentId).toBe('a0')
     expect(msgEcho.deliveryStatus).toBe('queued')
+  })
+
+  it('extracts falsifier verdicts from complete_branch payload.falsification without emitting spurious Cohort settled beats', () => {
+    const root = makeTempDir('sprawl-story-falsifier-')
+    const runDir = resolveRunDirectory('run-story-falsifier', { cwd: root, homeDir: root })
+    let tick = Date.parse('2027-01-02T03:00:00.000Z')
+    const store = SprawlStore.openForRunDir(runDir, {
+      clock: () => {
+        tick += 5_000
+        return new Date(tick)
+      },
+    })
+
+    try {
+      const { run, channels } = store.createRun({
+        id: 'run-story-falsifier',
+        prompt: 'Verify parser edge cases',
+        mode: 'repo',
+        workspaceMode: 'worktree',
+        rootPath: root,
+        branchFactor: 2,
+        maxDepth: 2,
+        maxAgents: 8,
+        maxConcurrent: 3,
+      })
+
+      const a0 = store.createAgent({
+        id: 'a0',
+        runId: run.id,
+        depth: 0,
+        hypothesis: 'Lead',
+        angle: 'Lead',
+        profileName: 'pi-lead',
+        harness: 'pi',
+        status: 'sleeping',
+        workspacePath: root,
+        scopedChannelId: channels.rootScoped.id,
+      })
+      const a1 = store.createAgent({
+        id: 'a1',
+        runId: run.id,
+        parentId: 'a0',
+        depth: 1,
+        specialization: 'falsifier',
+        hypothesis: 'Falsify parser UTF-8 boundary',
+        angle: 'Adversarial fuzz',
+        profileName: 'claude-pro',
+        harness: 'claude',
+        status: 'completed',
+        workspacePath: root,
+        scopedChannelId: channels.rootScoped.id,
+      })
+      const a2 = store.createAgent({
+        id: 'a2',
+        runId: run.id,
+        parentId: 'a0',
+        depth: 1,
+        specialization: 'falsifier',
+        hypothesis: 'Falsify streaming buffer',
+        angle: 'Adversarial stream',
+        profileName: 'codex-high',
+        harness: 'codex',
+        status: 'completed',
+        workspacePath: root,
+        scopedChannelId: channels.rootScoped.id,
+      })
+
+      store.appendEvent({
+        runId: run.id,
+        agentId: 'a0',
+        kind: 'children_spawned',
+        payload: { parentId: 'a0', childIds: ['a1', 'a2'] },
+      })
+
+      // Real complete_branch shape: payload.falsification (NO falsificationVerdict), publish: false
+      store.appendEvent({
+        runId: run.id,
+        agentId: 'a1',
+        kind: 'branch_completed',
+        payload: {
+          callerAgentId: 'a1',
+          parentAgentId: 'a0',
+          targetAgentId: 'a1',
+          completedAgentIds: ['a1'],
+          summary: '[Falsification Verdict: FALSIFIED] Truncated surrogate pair panics decoder.',
+          falsification: {
+            verdict: 'FALSIFIED',
+            repro_command: 'bun test parser.test.ts',
+            evidence: 'RangeError at decode.ts:42',
+          },
+        },
+      })
+
+      // Falsifier completed with no verdict at all (ungrounded): must NOT emit Cohort settled
+      store.appendEvent({
+        runId: run.id,
+        agentId: 'a2',
+        kind: 'branch_completed',
+        payload: {
+          callerAgentId: 'a2',
+          parentAgentId: 'a0',
+          targetAgentId: 'a2',
+          completedAgentIds: ['a2'],
+          summary: 'Timed out before running fuzz harness.',
+        },
+      })
+
+      // Duplicate #findings publish for a1 must still deduplicate to a single verdict beat
+      store.postChannelMessage({
+        runId: run.id,
+        channelId: channels.findings.id,
+        senderAgentId: 'a1',
+        senderLabel: 'a1',
+        body: '[Falsification Verdict: FALSIFIED] Truncated surrogate pair panics decoder.',
+        metadata: {
+          specialization: 'falsifier',
+          falsification: { verdict: 'FALSIFIED' },
+        },
+      })
+
+      const workerById = new Map<string, AgentRecord>([
+        [a0.id, a0],
+        [a1.id, a1],
+        [a2.id, a2],
+      ])
+      const beats = projectStoryBeatMessages({
+        store,
+        runId: run.id,
+        workerById,
+        rawFindingMessages: store.listChannelMessages(run.id, channels.findings.id),
+        rawDeadEndMessages: store.listChannelMessages(run.id, channels.deadEnds.id),
+        nowMs: tick + 5_000,
+      })
+
+      const texts = beats.map((b) => b.storyBeat?.text ?? b.body)
+      expect(
+        texts.filter((t) =>
+          t.includes('a1 falsifier · FALSIFIED · Truncated surrogate pair panics decoder.'),
+        ),
+      ).toHaveLength(1)
+      expect(texts.some((t) => t.includes('Cohort settled'))).toBe(false)
+    } finally {
+      store.close()
+    }
+  })
+
+  it('formats chat error notices with exact #dead-ends, #findings, #global, and agent targets', () => {
+    const base = {
+      id: 950_000_001,
+      error: new Error('Run no longer active'),
+      isoNow: '2027-01-02T03:00:00.000Z',
+      clockTime: '03:00',
+    }
+    const deadEndErr = buildChatErrorNoticeMessage({
+      ...base,
+      targetAgentId: null,
+      command: 'dead_end',
+    })
+    expect(deadEndErr.channelKind).toBe('dead_ends')
+    expect(deadEndErr.body).toContain('Could not send to #dead-ends:')
+
+    const findingErr = buildChatErrorNoticeMessage({
+      ...base,
+      targetAgentId: null,
+      command: 'finding',
+    })
+    expect(findingErr.channelKind).toBe('findings')
+    expect(findingErr.body).toContain('Could not send to #findings:')
+
+    const globalErr = buildChatErrorNoticeMessage({ ...base, targetAgentId: null })
+    expect(globalErr.channelKind).toBe('global')
+    expect(globalErr.body).toContain('Could not send to #global:')
+
+    const leadErr = buildChatErrorNoticeMessage({ ...base, targetAgentId: 'a0' })
+    expect(leadErr.channelKind).toBe('scoped')
+    expect(leadErr.body).toContain('Could not send to a0:')
+
+    const childErr = buildChatErrorNoticeMessage({ ...base, targetAgentId: 'a2' })
+    expect(childErr.body).toContain('Could not send to @a2:')
   })
 })

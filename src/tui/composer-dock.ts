@@ -535,9 +535,8 @@ export class ComposerDockComponent implements Component, Focusable {
 
     const isWhiteboardCommand = parsed.command !== undefined
     const isChildOrOverrideTarget =
-      isWhiteboardCommand ||
-      (parsed.hasInlineMention && parsed.isTargetValid) ||
-      this.recipientTarget !== LEAD_AGENT_ID
+      !isWhiteboardCommand &&
+      ((parsed.hasInlineMention && parsed.isTargetValid) || this.recipientTarget !== LEAD_AGENT_ID)
     const pillText = isWhiteboardCommand
       ? `To: ${parsed.displayTarget}`
       : `To: ${parsed.displayTarget} ▾`
@@ -561,12 +560,12 @@ export class ComposerDockComponent implements Component, Focusable {
       const cueLabel =
         breakpoint === 'wide' ? 'POST TO #dead-ends · HARD CONSTRAINT' : 'HARD CONSTRAINT'
       left.push({
-        text: ` ${theme.style(cueLabel, 'FILTRATION', undefined, { bold: true })}`,
+        text: ` ${theme.style(cueLabel, this.isFocused && hasDraft ? 'Z9' : 'Z8')}`,
       })
     } else if (parsed.command === 'finding') {
       const cueLabel = breakpoint === 'wide' ? 'POST TO #findings · BROADCAST' : 'BROADCAST'
       left.push({
-        text: ` ${theme.style(cueLabel, 'FILTRATION', undefined, { bold: true })}`,
+        text: ` ${theme.style(cueLabel, this.isFocused && hasDraft ? 'Z9' : 'Z8')}`,
       })
     } else if (parsed.hasInlineMention && !parsed.isTargetValid) {
       left.push({

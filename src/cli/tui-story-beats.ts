@@ -1,3 +1,4 @@
+import { summarizeErrorMessage } from '@/adapters/error-summary'
 import {
   HUMAN_TREE_NUDGE_EVENT_KIND,
   HUMAN_WHITEBOARD_NOTE_EVENT_KIND,
@@ -481,19 +482,22 @@ export function projectStoryBeatMessages(params: {
       if (!targetId) {
         continue
       }
-      const rawVerdict = event.payload['falsificationVerdict']
-      if (
-        rawVerdict === 'FALSIFIED' ||
-        rawVerdict === 'SURVIVED' ||
-        rawVerdict === 'INCONCLUSIVE'
-      ) {
-        const key = `${targetId}:${rawVerdict}`
+      const targetWorker = workerById.get(targetId)
+      const isFalsifierBranch =
+        spawnedMeta.get(targetId)?.specialization === 'falsifier' ||
+        targetWorker?.specialization === 'falsifier' ||
+        event.payload['falsification'] !== undefined ||
+        event.payload['falsificationVerdict'] !== undefined
+      const rawSummary =
+        typeof event.payload['summary'] === 'string' ? event.payload['summary'] : ''
+      const verdict = isFalsifierBranch
+        ? extractFalsificationVerdict(rawSummary, event.payload)
+        : undefined
+      if (verdict !== undefined) {
+        const key = `${targetId}:${verdict}`
         if (!emittedFalsifierVerdictKeys.has(key)) {
           emittedFalsifierVerdictKeys.add(key)
-          const summary =
-            typeof event.payload['summary'] === 'string'
-              ? collapseStoryBeatText(stripVerdictTagPrefix(event.payload['summary']), 72)
-              : ''
+          const summary = collapseStoryBeatText(stripVerdictTagPrefix(rawSummary), 72)
           beats.push(
             makeStoryBeatMessage({
               id: baseSyntheticId,
@@ -506,8 +510,8 @@ export function projectStoryBeatMessages(params: {
                 glyph: STORY_BEAT_GLYPHS.falsifier_event,
                 text:
                   summary.length > 0
-                    ? `${targetId} falsifier · ${rawVerdict} · ${summary}`
-                    : `${targetId} falsifier · ${rawVerdict}`,
+                    ? `${targetId} falsifier · ${verdict} · ${summary}`
+                    : `${targetId} falsifier · ${verdict}`,
                 coalesceKey: `falsifier:verdict:${key}`,
                 target: { kind: 'tab', tab: 'findings', agentId: targetId },
               },
@@ -516,10 +520,12 @@ export function projectStoryBeatMessages(params: {
         }
         continue
       }
+      if (isFalsifierBranch) {
+        continue
+      }
 
       // Emit a cohort phase shift beat only when the last active member of a cohort settles chronologically
       completedAgentIdsSeen.add(targetId)
-      const targetWorker = workerById.get(targetId)
       const parentId =
         typeof event.payload['parentAgentId'] === 'string'
           ? event.payload['parentAgentId']
@@ -718,6 +724,50 @@ export function buildOptimisticHumanEchoMessage(params: {
     targetAgentId: params.targetAgentId,
     deliveryStatus: params.deliveryStatus,
     body: params.message,
+    createdAt: params.isoNow,
+    ageLabel: '0s ago',
+    ...(params.clockTime !== undefined ? { clockTime: params.clockTime } : {}),
+  }
+}
+
+/**
+ * Builds a local `[1] Chat` system error notice with the exact destination label
+ * (`#dead-ends`, `#findings`, `#global`, `a0`, or `@aN`).
+ */
+export function buildChatErrorNoticeMessage(params: {
+  readonly id: number
+  readonly targetAgentId: string | null
+  readonly error: unknown
+  readonly command?: ComposerWhiteboardCommand
+  readonly isoNow: string
+  readonly clockTime?: string
+}): ChannelMessageView {
+  const raw = params.error instanceof Error ? params.error.message : String(params.error)
+  const targetLabel =
+    params.command === 'dead_end'
+      ? '#dead-ends'
+      : params.command === 'finding'
+        ? '#findings'
+        : params.targetAgentId === null
+          ? '#global'
+          : params.targetAgentId === 'a0'
+            ? 'a0'
+            : `@${params.targetAgentId}`
+  const channelKind =
+    params.command === 'dead_end'
+      ? 'dead_ends'
+      : params.command === 'finding'
+        ? 'findings'
+        : params.targetAgentId === null
+          ? 'global'
+          : 'scoped'
+  return {
+    id: params.id,
+    channelKind,
+    agentId: null,
+    senderLabel: 'system',
+    chatKind: 'milestone',
+    body: `Could not send to ${targetLabel}: ${summarizeErrorMessage(raw)}`,
     createdAt: params.isoNow,
     ageLabel: '0s ago',
     ...(params.clockTime !== undefined ? { clockTime: params.clockTime } : {}),

@@ -20,7 +20,7 @@ import {
   projectStoreChannels,
   readPersistedOptionalCap,
 } from '@/cli/tui-projection'
-import { buildOptimisticHumanEchoMessage } from '@/cli/tui-story-beats'
+import { buildChatErrorNoticeMessage, buildOptimisticHumanEchoMessage } from '@/cli/tui-story-beats'
 import {
   formatDurationMs,
   saveGlobalTheme,
@@ -194,8 +194,16 @@ export class TuiOrchestratorBridge {
             ? { workspaceManager: options.workspaceManager }
             : {}),
         }),
+        onPostWhiteboardNote: async (command, message) => {
+          const rawInput = `${command === 'dead_end' ? '/dead-end' : '/finding'} ${message}`
+          if (this.postCompletionActive) {
+            this.dispatchPostCompletionAction({ kind: 'follow-up', message: rawInput })
+            return
+          }
+          await this.handleWhiteboardNoteSubmit(command, message, rawInput)
+        },
         onSendMessage: async ({ targetAgentId, message, rawInput, command }) => {
-          if (this.postCompletionActive && command === undefined) {
+          if (this.postCompletionActive) {
             this.dispatchPostCompletionAction({ kind: 'follow-up', message: rawInput })
             return
           }
@@ -1054,7 +1062,7 @@ export class TuiOrchestratorBridge {
       this.sync()
     } catch (error) {
       this.removeOptimisticHumanEcho(echoId)
-      this.pushChatErrorNotice(null, error)
+      this.pushChatErrorNotice(null, error, command)
       this.reportActionError('postWhiteboardNote', error)
     }
   }
@@ -1083,24 +1091,24 @@ export class TuiOrchestratorBridge {
     return echoId
   }
 
-  private pushChatErrorNotice(targetAgentId: string | null, error: unknown): void {
+  private pushChatErrorNotice(
+    targetAgentId: string | null,
+    error: unknown,
+    command?: ComposerWhiteboardCommand,
+  ): void {
     this.pendingEchoSeq += 1
     const isoNow = new Date(this.nowMs()).toISOString()
     const clockTime = extractShortClockTime(isoNow)
-    const raw = error instanceof Error ? error.message : String(error)
-    const targetLabel =
-      targetAgentId === null ? '#global' : targetAgentId === 'a0' ? 'a0' : `@${targetAgentId}`
-    this.localChatNotices.push({
-      id: 950_000_000 + this.pendingEchoSeq,
-      channelKind: targetAgentId === null ? 'global' : 'scoped',
-      agentId: null,
-      senderLabel: 'system',
-      chatKind: 'milestone',
-      body: `Could not send to ${targetLabel}: ${summarizeErrorMessage(raw)}`,
-      createdAt: isoNow,
-      ageLabel: '0s ago',
-      ...(clockTime !== undefined ? { clockTime } : {}),
-    })
+    this.localChatNotices.push(
+      buildChatErrorNoticeMessage({
+        id: 950_000_000 + this.pendingEchoSeq,
+        targetAgentId,
+        error,
+        ...(command !== undefined ? { command } : {}),
+        isoNow,
+        ...(clockTime !== undefined ? { clockTime } : {}),
+      }),
+    )
     if (this.localChatNotices.length > 20) {
       this.localChatNotices.splice(0, this.localChatNotices.length - 20)
     }

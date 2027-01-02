@@ -7,6 +7,7 @@ import {
   nowIso,
   TERMINAL_AGENT_STATUSES,
   type AgentRecord,
+  type ChannelRecord,
   type Clock,
   type EventRecord,
   type MessageRecord,
@@ -127,41 +128,26 @@ function orderWorkersLeadFirst(workers: readonly AgentRecord[]): AgentRecord[] {
   })
 }
 
-/**
- * Persists a user-authored `/dead-end <text>` or `/finding <text>` whiteboard note
- * (authored by `you`, `senderAgentId: null`), enforces cross-tree `#dead-ends` guard
- * metadata for `/dead-end`, and immediately wakes/steers `a0` plus all active branches.
- */
-export async function deliverHumanWhiteboardNote(params: {
-  readonly runId: string
-  readonly store: SprawlStore
-  readonly router: MessageRouter
-  readonly watchdog: SwarmWatchdog
-  readonly continuousMode: boolean
+export interface PersistedHumanWhiteboardNote {
   readonly kind: HumanWhiteboardNoteKind
   readonly body: string
-  readonly clock?: Clock
-  readonly emit: (event: OrchestratorEvent) => void
-  readonly steerAgent: (agentId: string, prompt: string) => Promise<boolean>
-  readonly clearLeadWaitingHuman: () => void
-  readonly scheduleWake: (agentId: string, reason: string, priority: number) => void
-  readonly scheduleLaunch: (agentId: string, resumed: boolean, priority: number) => void
-}): Promise<PostHumanWhiteboardNoteResult> {
-  const {
-    runId,
-    store,
-    router,
-    watchdog,
-    continuousMode,
-    kind,
-    clock,
-    emit,
-    steerAgent,
-    clearLeadWaitingHuman,
-    scheduleWake,
-    scheduleLaunch,
-  } = params
+  readonly channel: ChannelRecord
+  readonly message: MessageRecord
+  readonly rootCause?: string
+}
 
+/**
+ * Persists a user-authored `/dead-end` or `/finding` entry into `#dead-ends` / `#findings`
+ * with structured human attribution (`senderAgentId: null`, `senderLabel: 'you'`) and
+ * cross-tree repeat-guard metadata for `#dead-ends`.
+ */
+export function persistHumanWhiteboardNote(params: {
+  readonly store: SprawlStore
+  readonly runId: string
+  readonly kind: HumanWhiteboardNoteKind
+  readonly body: string
+}): PersistedHumanWhiteboardNote {
+  const { store, runId, kind } = params
   const trimmed = params.body.trim()
   if (trimmed.length === 0) {
     throw new OrchestratorError(
@@ -197,7 +183,7 @@ export async function deliverHumanWhiteboardNote(params: {
           nonWake: true,
         }
 
-  const posted = store.postChannelMessage({
+  const message = store.postChannelMessage({
     runId,
     channelId: channel.id,
     senderAgentId: null,
@@ -205,6 +191,58 @@ export async function deliverHumanWhiteboardNote(params: {
     body: trimmed,
     metadata,
   })
+
+  return {
+    kind,
+    body: trimmed,
+    channel,
+    message,
+    ...(deadEndMeta !== undefined ? { rootCause: deadEndMeta.rootCause } : {}),
+  }
+}
+
+/**
+ * Persists a user-authored `/dead-end <text>` or `/finding <text>` whiteboard note
+ * (authored by `you`, `senderAgentId: null`), enforces cross-tree `#dead-ends` guard
+ * metadata for `/dead-end`, and immediately wakes/steers `a0` plus all active branches.
+ */
+export async function deliverHumanWhiteboardNote(params: {
+  readonly runId: string
+  readonly store: SprawlStore
+  readonly router: MessageRouter
+  readonly watchdog: SwarmWatchdog
+  readonly continuousMode: boolean
+  readonly kind: HumanWhiteboardNoteKind
+  readonly body: string
+  readonly clock?: Clock
+  readonly emit: (event: OrchestratorEvent) => void
+  readonly steerAgent: (agentId: string, prompt: string) => Promise<boolean>
+  readonly clearLeadWaitingHuman: () => void
+  readonly scheduleWake: (agentId: string, reason: string, priority: number) => void
+  readonly scheduleLaunch: (agentId: string, resumed: boolean, priority: number) => void
+}): Promise<PostHumanWhiteboardNoteResult> {
+  const {
+    runId,
+    store,
+    router,
+    watchdog,
+    continuousMode,
+    kind,
+    clock,
+    emit,
+    steerAgent,
+    clearLeadWaitingHuman,
+    scheduleWake,
+    scheduleLaunch,
+  } = params
+
+  const persisted = persistHumanWhiteboardNote({
+    store,
+    runId,
+    kind,
+    body: params.body,
+  })
+  const { body: trimmed, channel, message: posted, rootCause } = persisted
 
   clearLeadWaitingHuman()
 
@@ -239,7 +277,7 @@ export async function deliverHumanWhiteboardNote(params: {
       kind,
       messageId: posted.id,
       body: trimmed,
-      ...(deadEndMeta !== undefined ? { rootCause: deadEndMeta.rootCause } : {}),
+      ...(rootCause !== undefined ? { rootCause } : {}),
       isLead: isLeadCoordinatorAgent(worker),
     })
 
@@ -297,7 +335,7 @@ export async function deliverHumanWhiteboardNote(params: {
       senderLabel: 'you',
       source: 'human',
       body: trimmed,
-      ...(deadEndMeta !== undefined ? { rootCause: deadEndMeta.rootCause } : {}),
+      ...(rootCause !== undefined ? { rootCause } : {}),
       steeredAgentIds,
       queuedAgentIds,
       wokenAgentIds,

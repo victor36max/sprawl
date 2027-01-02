@@ -1060,12 +1060,14 @@ export class ExposureRecordTui {
     if (this.dismissModalOrConfirm()) {
       return
     }
-    if (target.agentId !== undefined && this.state.agents.some((a) => a.id === target.agentId)) {
+    const matchedAgent =
+      target.agentId !== undefined && this.state.agents.some((a) => a.id === target.agentId)
+    if (matchedAgent && target.agentId !== undefined) {
       this.selectAgent(target.agentId)
     }
-    const targetTab = target.kind === 'tab' ? target.tab : target.tab
-    if (targetTab !== undefined && (targetTab !== 'result' || hasResultTab(this.state))) {
-      this.selectPane(targetTab)
+    const nextTab = target.tab ?? (target.kind === 'agent' && matchedAgent ? 'stream' : undefined)
+    if (nextTab !== undefined && (nextTab !== 'result' || hasResultTab(this.state))) {
+      this.selectPane(nextTab)
     }
   }
 

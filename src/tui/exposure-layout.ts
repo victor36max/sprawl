@@ -628,22 +628,20 @@ export function resolveDeliveredResultKey(state: ExposureState): string | undefi
   if (completion.outcome !== 'completed' && completion.winnerProposalId === undefined) {
     return undefined
   }
+  if (completion.winnerProposalId !== undefined && completion.winnerProposalId.length > 0) {
+    return `proposal:${completion.winnerProposalId}`
+  }
   let latestDeliverable: ChannelMessageView | undefined
   for (let i = state.channelMessages.length - 1; i >= 0; i -= 1) {
     const msg = state.channelMessages[i]
     if (msg?.deliverable !== undefined) {
-      if (
-        completion.winnerProposalId === undefined ||
-        msg.deliverable.proposalId === completion.winnerProposalId
-      ) {
-        latestDeliverable = msg
-        break
-      }
+      latestDeliverable = msg
+      break
     }
   }
   const parts = [
-    completion.winnerProposalId ?? '',
     completion.winnerAgentId ?? '',
+    latestDeliverable?.deliverable?.proposalId ?? '',
     latestDeliverable?.deliverable?.checkpointNumber !== undefined
       ? `cp:${String(latestDeliverable.deliverable.checkpointNumber)}`
       : '',
