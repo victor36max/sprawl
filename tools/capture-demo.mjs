@@ -21,7 +21,7 @@ async function capture(plan, signal) {
   const files = new Map()
   let home
   try {
-    await withRenderer(async (render) => {
+    await withRenderer(signal, async (render) => {
       home = mkdtempSync(join(review, 'capture-'))
       if (plan.launcher) {
         const bytes = await capturePty([], home, signal, true)

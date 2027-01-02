@@ -74,18 +74,26 @@ export async function capturePty(args, home, signal, launcher = false) {
   }
 }
 
-export async function withRenderer(work) {
+export async function withRenderer(signal, work) {
   let browser
   let page
   try {
-    const { chromium } = await import(join(packages, 'playwright-core/index.mjs'))
-    browser = await chromium.launch({
+    const { chromium, errors } = await import(join(packages, 'playwright-core/index.mjs'))
+    const options = {
       channel: 'chrome',
       handleSIGINT: false,
       handleSIGTERM: false,
       handleSIGHUP: false,
       timeout: 15_000,
+    }
+    signal.throwIfAborted()
+    browser = await chromium.launch(options).catch((error) => {
+      if (!(error instanceof errors.TimeoutError)) throw error
+      signal.throwIfAborted()
+      console.warn('Chrome startup timed out. Retrying once.')
+      return chromium.launch(options)
     })
+    signal.throwIfAborted()
     page = await browser.newPage({
       deviceScaleFactor: 2,
       viewport: { width: 1920, height: 1200 },
@@ -111,11 +119,13 @@ export async function withRenderer(work) {
     }, faces)
   } catch (error) {
     await browser?.close()
+    signal.throwIfAborted()
     throw new Error(`Run bun run demo:setup and check Google Chrome. ${error.message}`, {
       cause: error,
     })
   }
   try {
+    signal.throwIfAborted()
     return await work((bytes) => render(page, bytes))
   } finally {
     await browser.close()
