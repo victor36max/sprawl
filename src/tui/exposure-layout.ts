@@ -39,7 +39,7 @@ import type {
 } from './top-strip'
 import {
   type AgentNodeView,
-  buildTreeRows,
+  buildVisibleTreeRows,
   canChallengeAgent,
   canFavorAgent,
   canFollowUpRun,
@@ -56,6 +56,8 @@ import {
   isTerminalRunStatus,
   MEDIUM_BREAKPOINT,
   type NarrowPane,
+  resolveVisibleSelectedAgentId,
+  shouldDefaultShowFinishedTree,
   type SteerTarget,
   type StoryBeatTarget,
   WIDE_BREAKPOINT,
@@ -295,6 +297,7 @@ export interface NavKeyRouteHandlers {
   readonly onExpand: () => void
   readonly onInspectDiff: () => void
   readonly onConfig: () => void
+  readonly onToggleFinished?: () => void
   readonly onToggleStreamVerbose: () => void
   readonly onReturnToLauncher: () => void
   readonly onQuit: () => void
@@ -379,6 +382,9 @@ export function routeExposureNavKey(data: string, handlers: NavKeyRouteHandlers)
       return
     case 'c':
       handlers.onConfig()
+      return
+    case 'h':
+      handlers.onToggleFinished?.()
       return
     case 'v':
       if (handlers.isStreamVisible) {
@@ -800,6 +806,7 @@ export function syncExposureViewComponents(params: {
   readonly focusMode: FocusMode
   readonly railStatusNotice?: string | undefined
   readonly isStreamVisible?: boolean
+  readonly showFinished?: boolean
   readonly streamVerbose: boolean
   readonly cadenceFrame: number | undefined
   readonly topStrip: TopZoneStripComponent
@@ -817,7 +824,7 @@ export function syncExposureViewComponents(params: {
   params.topStrip.setState(state)
   params.urgencyBand.setState(state)
   params.divider.invalidate()
-  params.treePane.setState(state, params.selectedAgentId)
+  params.treePane.setState(state, params.selectedAgentId, params.showFinished)
   params.treePane.setCadenceFrame(params.cadenceFrame)
   params.composerDock.setState(state)
   params.composerDock.setCadenceFrame(params.cadenceFrame)
@@ -835,12 +842,16 @@ export function syncExposureViewComponents(params: {
   )
 }
 
-export function resolveInitialAgentSelection(state: ExposureState): string | undefined {
-  const leading = state.agents.find((agent) => agent.isLeading)
+export function resolveInitialAgentSelection(
+  state: ExposureState,
+  options: { readonly hideFinished?: boolean } = {},
+): string | undefined {
+  const rows = buildVisibleTreeRows(state.agents, options).rows
+  const leading = rows.find((row) => row.agent.isLeading)
   if (leading) {
-    return leading.id
+    return leading.agent.id
   }
-  return buildTreeRows(state.agents)[0]?.agent.id
+  return rows[0]?.agent.id
 }
 
 /**
@@ -1008,6 +1019,7 @@ export function resolveNavigationUpdateForState(params: {
   readonly activeTab: InspectorTab
   readonly narrowPane: NarrowPane
   readonly lastAutoSwitchedResultKey: string | undefined
+  readonly showFinished?: boolean
 }): {
   readonly selectedAgentId: string | undefined
   readonly activeTab: InspectorTab
@@ -1016,10 +1028,9 @@ export function resolveNavigationUpdateForState(params: {
   readonly autoSwitchedToResult: boolean
 } {
   const { nextState } = params
-  const selectedAgentId =
-    !params.selectedAgentId || !nextState.agents.some((a) => a.id === params.selectedAgentId)
-      ? resolveInitialAgentSelection(nextState)
-      : params.selectedAgentId
+  const showFinished = params.showFinished ?? shouldDefaultShowFinishedTree(nextState)
+  const treeView = buildVisibleTreeRows(nextState.agents, { hideFinished: !showFinished })
+  const selectedAgentId = resolveVisibleSelectedAgentId(nextState, params.selectedAgentId, treeView)
   const tabReconciled = reconcileExposureResultTabState({
     nextState,
     activeTab: params.activeTab,
@@ -1052,7 +1063,9 @@ export function computeInitialExposureNavigation(params: {
   const narrowPane =
     params.initialNarrowPane ?? (landOnResult ? 'result' : isReadOnly ? 'tree' : 'channel')
   const focusMode: FocusMode = isReadOnly ? 'nav' : 'composer'
-  const selectedAgentId = resolveInitialAgentSelection(state)
+  const selectedAgentId = resolveInitialAgentSelection(state, {
+    hideFinished: !shouldDefaultShowFinishedTree(state),
+  })
   const seedAllSeen = isReadOnly || isTerminalRunStatus(state.status)
 
   return {

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import {
   type AgentNodeView,
   buildTreeRows,
+  buildVisibleTreeRows,
   canChallengeAgent,
   canExpandAgent,
   canFollowUpRun,
@@ -21,7 +22,10 @@ import {
   isTerminalAgentStatus,
   isTerminalRunStatus,
   resolveHatchState,
+  resolveShowFinishedAgents,
   resolveViewportBreakpoint,
+  resolveVisibleSelectedAgentId,
+  shouldDefaultShowFinishedTree,
 } from './types'
 
 function makeBaseState(overrides: Partial<ExposureState> = {}): ExposureState {
@@ -401,5 +405,174 @@ describe('types helpers', () => {
         elapsedLabel: '00m 15s',
       }),
     ).toBe('0 tok · 2 agents · 00m 15s')
+  })
+
+  it('auto-hides terminal non-Lead children without live descendants while protecting terminal ancestors and Lead/root nodes', () => {
+    expect(shouldDefaultShowFinishedTree({ status: 'booting' })).toBe(false)
+    expect(shouldDefaultShowFinishedTree({ status: 'running' })).toBe(false)
+    expect(shouldDefaultShowFinishedTree({ status: 'paused_human' })).toBe(false)
+    expect(shouldDefaultShowFinishedTree({ status: 'completed' })).toBe(true)
+    expect(shouldDefaultShowFinishedTree({ status: 'failed' })).toBe(true)
+    expect(shouldDefaultShowFinishedTree({ status: 'cancelled' })).toBe(true)
+    expect(shouldDefaultShowFinishedTree({ status: 'running', readOnly: true })).toBe(true)
+
+    expect(resolveShowFinishedAgents({ status: 'running' }, undefined)).toBe(false)
+    expect(resolveShowFinishedAgents({ status: 'running' }, true)).toBe(true)
+    expect(resolveShowFinishedAgents({ status: 'completed' }, undefined)).toBe(true)
+    expect(resolveShowFinishedAgents({ status: 'completed' }, false)).toBe(false)
+
+    const agents: AgentNodeView[] = [
+      {
+        id: 'a0',
+        parentId: null,
+        depth: 0,
+        hypothesis: 'Lead',
+        harness: 'claude',
+        status: 'completed', // Lead is never hidden even if terminal
+        ageLabel: '10m',
+      },
+      {
+        id: 'a1',
+        parentId: 'a0',
+        depth: 1,
+        hypothesis: 'Terminal ancestor with live grandchild',
+        harness: 'pi',
+        status: 'completed',
+        ageLabel: '9m',
+      },
+      {
+        id: 'a1.1',
+        parentId: 'a1',
+        depth: 2,
+        hypothesis: 'Terminal intermediate ancestor',
+        harness: 'agy',
+        status: 'failed',
+        ageLabel: '8m',
+      },
+      {
+        id: 'a1.1.1',
+        parentId: 'a1.1',
+        depth: 3,
+        hypothesis: 'Live leaf keeps a1 and a1.1 anchored',
+        harness: 'codex',
+        status: 'running',
+        ageLabel: '2m',
+      },
+      {
+        id: 'a1.2',
+        parentId: 'a1',
+        depth: 2,
+        hypothesis: 'Pruned sibling under a1',
+        harness: 'claude',
+        status: 'pruned',
+        ageLabel: '7m',
+      },
+      {
+        id: 'a2',
+        parentId: 'a0',
+        depth: 1,
+        hypothesis: 'Completed subtree root',
+        harness: 'pi',
+        status: 'completed',
+        ageLabel: '6m',
+      },
+      {
+        id: 'a2.1',
+        parentId: 'a2',
+        depth: 2,
+        hypothesis: 'Cancelled leaf under a2',
+        harness: 'agy',
+        status: 'cancelled',
+        ageLabel: '5m',
+      },
+      {
+        id: 'a3',
+        parentId: 'a0',
+        depth: 1,
+        hypothesis: 'Failed leaf',
+        harness: 'codex',
+        status: 'failed',
+        ageLabel: '4m',
+      },
+    ]
+
+    const collapsed = buildVisibleTreeRows(agents, { hideFinished: true })
+    expect(collapsed.rows.map((r) => `${r.prefix}${r.agent.id}`)).toEqual([
+      'a0',
+      '  ╰─ a1',
+      '     ╰─ a1.1',
+      '        ╰─ a1.1.1',
+    ])
+    // Full descendantCount is preserved even while finished children are hidden
+    expect(collapsed.rows[0]?.descendantCount).toBe(7)
+    expect(collapsed.rows[1]?.descendantCount).toBe(3)
+    // Collapsible count reflects exact hideable branches: a1.2, a2, a2.1, a3
+    expect(collapsed.collapsibleFinishedCount).toBe(4)
+    expect(collapsed.hiddenFinishedCount).toBe(4)
+    expect([...collapsed.hiddenAgentIds].toSorted()).toEqual(['a1.2', 'a2', 'a2.1', 'a3'])
+
+    const expanded = buildVisibleTreeRows(agents, { hideFinished: false })
+    expect(expanded.rows.map((r) => r.agent.id)).toEqual([
+      'a0',
+      'a1',
+      'a1.1',
+      'a1.1.1',
+      'a1.2',
+      'a2',
+      'a2.1',
+      'a3',
+    ])
+    expect(expanded.collapsibleFinishedCount).toBe(4)
+    expect(expanded.hiddenFinishedCount).toBe(0)
+    expect(expanded.hiddenAgentIds.size).toBe(0)
+
+    // Selection fallback prefers nearest visible live sibling, then a0, then visible ancestor
+    const siblingAgents: AgentNodeView[] = [
+      {
+        id: 'a0',
+        parentId: null,
+        depth: 0,
+        hypothesis: 'Lead',
+        harness: 'claude',
+        status: 'sleeping',
+        ageLabel: '5m',
+      },
+      {
+        id: 'a1',
+        parentId: 'a0',
+        depth: 1,
+        hypothesis: 'Live sibling 1',
+        harness: 'pi',
+        status: 'running',
+        ageLabel: '4m',
+      },
+      {
+        id: 'a2',
+        parentId: 'a0',
+        depth: 1,
+        hypothesis: 'Finished selected branch',
+        harness: 'agy',
+        status: 'completed',
+        ageLabel: '3m',
+      },
+      {
+        id: 'a3',
+        parentId: 'a0',
+        depth: 1,
+        hypothesis: 'Live sibling 2',
+        harness: 'codex',
+        status: 'queued',
+        ageLabel: '1m',
+      },
+    ]
+    const sibView = buildVisibleTreeRows(siblingAgents, { hideFinished: true })
+    expect(resolveVisibleSelectedAgentId({ agents: siblingAgents }, 'a2', sibView)).toBe('a3')
+    expect(resolveVisibleSelectedAgentId({ agents: siblingAgents }, 'a1', sibView)).toBe('a1')
+
+    const allDoneChildren: AgentNodeView[] = siblingAgents.map((a) =>
+      a.id === 'a0' ? a : { ...a, status: 'completed' },
+    )
+    const doneView = buildVisibleTreeRows(allDoneChildren, { hideFinished: true })
+    expect(resolveVisibleSelectedAgentId({ agents: allDoneChildren }, 'a2', doneView)).toBe('a0')
   })
 })
