@@ -175,6 +175,22 @@ export class HeadlessOrchestratorBridge {
         return
       }
 
+      case 'user_question_requested': {
+        this.renderer.emit({
+          event: 'user_question_requested',
+          timestamp: event.timestamp,
+          runId: event.runId,
+          questionId: event.question.id,
+          agentId: event.question.agentId,
+          question: event.question.question,
+          ...(event.question.context !== null ? { context: event.question.context } : {}),
+          ...(event.question.options !== null ? { options: event.question.options } : {}),
+          autoProceeded: event.autoProceeded,
+          ...(event.question.answer !== null ? { assumption: event.question.answer } : {}),
+        })
+        return
+      }
+
       default:
         return
     }

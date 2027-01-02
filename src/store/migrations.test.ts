@@ -17,17 +17,18 @@ describe('SQLite schema migrations', () => {
       expect(getCurrentSchemaVersion(db)).toBe(0)
 
       const first = runMigrations(db)
-      expect(first.currentVersion).toBe(4)
-      expect(first.applied).toHaveLength(4)
+      expect(first.currentVersion).toBe(5)
+      expect(first.applied).toHaveLength(5)
       expect(first.applied[0]?.name).toBe('initial_schema')
       expect(first.applied[1]?.name).toBe('add_run_workspace_mode')
       expect(first.applied[2]?.name).toBe('add_agent_specialization_and_turn_budget')
       expect(first.applied[3]?.name).toBe('add_elites_archive')
+      expect(first.applied[4]?.name).toBe('add_user_questions')
       expect(first.applied[0]?.appliedAt).toMatch(ISO_UTC_MS_REGEX)
 
       const second = runMigrations(db)
       expect(second.applied).toEqual([])
-      expect(second.currentVersion).toBe(4)
+      expect(second.currentVersion).toBe(5)
 
       const tableRows = db
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name ASC")
@@ -43,6 +44,7 @@ describe('SQLite schema migrations', () => {
           'proposals',
           'events',
           'elites',
+          'user_questions',
           'schema_migrations',
         ]),
       )
@@ -102,11 +104,12 @@ describe('SQLite schema migrations', () => {
       )
 
       const migrated = runMigrations(db)
-      expect(migrated.currentVersion).toBe(4)
+      expect(migrated.currentVersion).toBe(5)
       expect(migrated.applied.map((m) => m.name)).toEqual([
         'add_run_workspace_mode',
         'add_agent_specialization_and_turn_budget',
         'add_elites_archive',
+        'add_user_questions',
       ])
 
       const rows = db
@@ -203,12 +206,13 @@ describe('SQLite schema migrations', () => {
         '2026-12-30T10:00:00.000Z',
       )
 
-      // Migrate v2 -> v4
+      // Migrate v2 -> v5
       const migrated = runMigrations(db)
-      expect(migrated.currentVersion).toBe(4)
+      expect(migrated.currentVersion).toBe(5)
       expect(migrated.applied.map((m) => m.name)).toEqual([
         'add_agent_specialization_and_turn_budget',
         'add_elites_archive',
+        'add_user_questions',
       ])
 
       const rows = db
@@ -273,15 +277,15 @@ describe('SQLite schema migrations', () => {
     try {
       runMigrations(db)
 
-      const v5Success: Migration = {
-        version: 5,
+      const v6Success: Migration = {
+        version: 6,
         name: 'add_test_marker',
         up(conn) {
           conn.exec('CREATE TABLE migration_marker (id INTEGER PRIMARY KEY)')
         },
       }
-      const v6Broken: Migration = {
-        version: 6,
+      const v7Broken: Migration = {
+        version: 7,
         name: 'broken_step',
         up(conn) {
           conn.exec('CREATE TABLE partial_table (id INTEGER PRIMARY KEY)')
@@ -289,11 +293,11 @@ describe('SQLite schema migrations', () => {
         },
       }
 
-      expect(() => runMigrations(db, { migrations: [...MIGRATIONS, v5Success, v6Broken] })).toThrow(
+      expect(() => runMigrations(db, { migrations: [...MIGRATIONS, v6Success, v7Broken] })).toThrow(
         MigrationError,
       )
 
-      expect(getCurrentSchemaVersion(db)).toBe(5)
+      expect(getCurrentSchemaVersion(db)).toBe(6)
 
       const tables = db
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
@@ -331,7 +335,7 @@ describe('SQLite schema migrations', () => {
       ).toThrow(MigrationError)
 
       runMigrations(db, {
-        migrations: [...MIGRATIONS, { version: 5, name: 'extra', up() {} }],
+        migrations: [...MIGRATIONS, { version: 6, name: 'extra', up() {} }],
       })
 
       expect(() => runMigrations(db)).toThrow(MigrationError)
@@ -343,7 +347,8 @@ describe('SQLite schema migrations', () => {
             { version: 2, name: 'add_run_workspace_mode', up() {} },
             { version: 3, name: 'add_agent_specialization_and_turn_budget', up() {} },
             { version: 4, name: 'add_elites_archive', up() {} },
-            { version: 5, name: 'extra', up() {} },
+            { version: 5, name: 'add_user_questions', up() {} },
+            { version: 6, name: 'extra', up() {} },
           ],
         }),
       ).toThrow(MigrationError)

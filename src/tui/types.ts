@@ -72,6 +72,7 @@ export interface AgentNodeView {
   readonly scopedChannelName?: string
   readonly liveActivity?: AgentLiveActivityView
   readonly unreadMentions?: number
+  readonly needsInput?: boolean
 }
 
 export type LeadWaitingReason =
@@ -79,6 +80,7 @@ export type LeadWaitingReason =
   | 'deliverable_ready'
   | 'interrupted'
   | 'stopped_all'
+  | 'user_question'
 
 export type ChatEntryKind =
   | 'human'
@@ -86,7 +88,27 @@ export type ChatEntryKind =
   | 'milestone'
   | 'deliverable'
   | 'deliverable_failed'
+  | 'user_question'
   | 'message'
+
+export interface UserQuestionOptionView {
+  readonly label: string
+  readonly description?: string
+}
+
+export type UserQuestionCardStatus = 'pending' | 'answered' | 'auto_proceeded' | 'dismissed'
+
+export interface UserQuestionCardView {
+  readonly id: string
+  readonly agentId: string
+  readonly question: string
+  readonly context?: string
+  readonly options?: readonly UserQuestionOptionView[]
+  readonly status: UserQuestionCardStatus
+  readonly answer?: string
+  readonly createdAt: string
+  readonly answeredAt?: string
+}
 
 export type StoryBeatKind =
   | 'cohort_spawned'
@@ -151,6 +173,7 @@ export interface ChannelMessageView {
   readonly deliveryStatus?: HumanDeliveryBadge
   readonly clockTime?: string
   readonly deliverable?: DeliverableCardView
+  readonly userQuestion?: UserQuestionCardView
   readonly storyBeat?: StoryBeatView
   readonly mentions?: readonly string[]
   readonly deadEnd?: DeadEndDetailsView
@@ -229,6 +252,7 @@ export interface ExposureState {
   readonly urgency?: UrgencyBannerView | null
   readonly completion?: CompletionSummaryView | null
   readonly leadWaitingReason?: LeadWaitingReason | null
+  readonly pendingQuestion?: UserQuestionCardView | null
   readonly workspaceMode?: DiffPeekWorkspaceMode
   readonly settings?: LiveSettingsState
   readonly readOnly?: boolean
@@ -238,12 +262,19 @@ export interface ExposureState {
 
 export type FocusMode = 'composer' | 'nav'
 
+export interface UserQuestionOptionSelection {
+  readonly questionId: string
+  readonly optionIndex: number
+  readonly label: string
+}
+
 export type ComposerWhiteboardCommand = 'dead_end' | 'finding'
 
 export interface ComposerSubmitPayload {
   readonly targetAgentId: string | null
   readonly message: string
   readonly rawInput: string
+  readonly questionSelection?: UserQuestionOptionSelection
   readonly command?: ComposerWhiteboardCommand
 }
 
@@ -420,6 +451,13 @@ export function buildTreeRows(agents: readonly AgentNodeView[]): FlattenedTreeRo
 
 export function isTerminalRunStatus(status: ExposureState['status']): boolean {
   return status === 'completed' || status === 'failed' || status === 'cancelled'
+}
+
+export function hasActivePendingQuestion(state: ExposureState): boolean {
+  if (isTerminalRunStatus(state.status)) {
+    return false
+  }
+  return state.pendingQuestion != null || state.leadWaitingReason === 'user_question'
 }
 
 export function isTerminalAgentStatus(status: AgentStatus): boolean {

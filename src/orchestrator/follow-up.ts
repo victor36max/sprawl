@@ -14,6 +14,7 @@ import {
   type FollowUpOptions,
   type OrchestratorEvent,
 } from '@/orchestrator/types'
+import { dismissOpenUserQuestions } from '@/orchestrator/user-question'
 import type { SwarmWatchdog } from '@/orchestrator/watchdog'
 import {
   HUMAN_WHITEBOARD_NOTE_EVENT_KIND,
@@ -278,6 +279,15 @@ export async function activateFollowUpLeadAndDeliver(params: {
     scheduleFollowUpLaunch,
   } = params
   const { run } = initialized
+
+  dismissOpenUserQuestions({
+    runId: run.id,
+    store,
+    reason: 'superseded_by_follow_up',
+    watchdog,
+    ...(clock !== undefined ? { clock } : {}),
+    emit,
+  })
 
   profileHealth?.rehydrateFromStore(store, run.id)
 

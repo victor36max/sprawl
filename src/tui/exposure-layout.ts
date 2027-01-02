@@ -22,32 +22,37 @@ import {
 import type { ComposerDockComponent } from './composer-dock'
 import { SettingsOverlayComponent } from './settings-overlay'
 import type { ExposureTheme, ExposureThemeMode } from './theme'
-import type { InspectorPane } from './inspector'
+import type { InspectorPane, InspectorTabBarComponent, InspectorUnreadCounts } from './inspector'
 import type { LineageTreePane } from './lineage-tree'
 import { DismissableVStack } from './mouse-hit'
 import type {
   BottomActionRailComponent,
+  BottomRailAction,
   PruneConfirmBarComponent,
   ReturnToLauncherConfirmBarComponent,
 } from './prompts'
+import type { ResultFooterAction } from './result-view'
 import type {
   TopZoneStripComponent,
   UrgencyBandComponent,
   VerticalDividerComponent,
 } from './top-strip'
 import {
+  type AgentNodeView,
   buildTreeRows,
   type ChannelMessageView,
   type ComposerSubmitPayload,
   type ExposureActions,
   type ExposureState,
   type FocusMode,
+  hasActivePendingQuestion,
   hasResultTab,
   type InspectorTab,
   isTerminalRunStatus,
   MEDIUM_BREAKPOINT,
   type NarrowPane,
   type SteerTarget,
+  type StoryBeatTarget,
   WIDE_BREAKPOINT,
 } from './types'
 
@@ -602,6 +607,203 @@ export function invokeAsyncAction(result: void | Promise<void> | undefined): voi
       // Action errors are handled by the caller/orchestrator.
     })
   }
+}
+
+export interface BottomRailHandlers {
+  readonly onCycleTab: () => void
+  readonly onToggleFocus: () => void
+  readonly onFocusComposer: () => void
+  readonly onSteer: () => void
+  readonly onDiff: () => void
+  readonly onPrune: () => void
+  readonly onExpand: () => void
+  readonly onConfig: () => void
+  readonly onLauncher: () => void
+  readonly onFollowUp: () => void
+  readonly onQuit: () => void
+}
+
+export function routeExposureBottomRailAction(
+  action: BottomRailAction,
+  handlers: BottomRailHandlers,
+): void {
+  const dispatch: Record<BottomRailAction, () => void> = {
+    'cycle-tab': handlers.onCycleTab,
+    'toggle-focus': handlers.onToggleFocus,
+    'focus-composer': handlers.onFocusComposer,
+    steer: handlers.onSteer,
+    diff: handlers.onDiff,
+    prune: handlers.onPrune,
+    expand: handlers.onExpand,
+    config: handlers.onConfig,
+    launcher: handlers.onLauncher,
+    'follow-up': handlers.onFollowUp,
+    quit: handlers.onQuit,
+  }
+  dispatch[action]()
+}
+
+export interface ResultFooterHandlers {
+  readonly onFollowUp: () => void
+  readonly onDiff: () => void
+  readonly onLauncher: () => void
+  readonly onBrowse: () => void
+  readonly onQuit: () => void
+}
+
+export function routeExposureResultFooterAction(
+  action: ResultFooterAction,
+  handlers: ResultFooterHandlers,
+): void {
+  const dispatch: Record<ResultFooterAction, () => void> = {
+    'follow-up': handlers.onFollowUp,
+    diff: handlers.onDiff,
+    launcher: handlers.onLauncher,
+    browse: handlers.onBrowse,
+    quit: handlers.onQuit,
+  }
+  dispatch[action]()
+}
+
+export function resolveStoryBeatNavigation(
+  state: ExposureState,
+  target: StoryBeatTarget,
+): { readonly agentId?: string; readonly tab?: InspectorTab } {
+  const matchedAgent =
+    target.agentId !== undefined && state.agents.some((agent) => agent.id === target.agentId)
+  const candidateTab =
+    target.tab ?? (target.kind === 'agent' && matchedAgent ? 'stream' : undefined)
+  const tab =
+    candidateTab !== undefined && (candidateTab !== 'result' || hasResultTab(state))
+      ? candidateTab
+      : undefined
+  return {
+    ...(matchedAgent && target.agentId !== undefined ? { agentId: target.agentId } : {}),
+    ...(tab !== undefined ? { tab } : {}),
+  }
+}
+
+/**
+ * Reconciles `[5] Result` tab visibility and one-shot auto-switch semantics on state updates.
+ * Suppresses auto-switching away from `[1] Chat` while an active `pending` user question
+ * requires input, while recording the result key so answering does not spuriously jump to an
+ * already-seen deliverable.
+ */
+export function reconcileExposureResultTabState(params: {
+  readonly nextState: ExposureState
+  readonly activeTab: InspectorTab
+  readonly narrowPane: NarrowPane
+  readonly lastAutoSwitchedResultKey: string | undefined
+}): {
+  readonly activeTab: InspectorTab
+  readonly narrowPane: NarrowPane
+  readonly lastAutoSwitchedResultKey: string | undefined
+  readonly autoSwitchedToResult: boolean
+} {
+  const { nextState } = params
+  if (!hasResultTab(nextState)) {
+    return {
+      activeTab: params.activeTab === 'result' ? 'channel' : params.activeTab,
+      narrowPane: params.narrowPane === 'result' ? 'channel' : params.narrowPane,
+      lastAutoSwitchedResultKey: params.lastAutoSwitchedResultKey,
+      autoSwitchedToResult: false,
+    }
+  }
+  const nextResultKey = resolveDeliveredResultKey(nextState)
+  if (nextResultKey !== undefined && nextResultKey !== params.lastAutoSwitchedResultKey) {
+    if (hasActivePendingQuestion(nextState)) {
+      return {
+        activeTab: params.activeTab,
+        narrowPane: params.narrowPane,
+        lastAutoSwitchedResultKey: nextResultKey,
+        autoSwitchedToResult: false,
+      }
+    }
+    return {
+      activeTab: 'result',
+      narrowPane: 'result',
+      lastAutoSwitchedResultKey: nextResultKey,
+      autoSwitchedToResult: true,
+    }
+  }
+  return {
+    activeTab: params.activeTab,
+    narrowPane: params.narrowPane,
+    lastAutoSwitchedResultKey: params.lastAutoSwitchedResultKey,
+    autoSwitchedToResult: false,
+  }
+}
+
+export function resolvePendingQuestionBellTransition(params: {
+  readonly state: ExposureState
+  readonly started: boolean
+  readonly stopped: boolean
+  readonly lastBellQuestionId: string | null
+}): { readonly nextBellQuestionId: string | null; readonly shouldRingBell: boolean } {
+  const nextId = hasActivePendingQuestion(params.state)
+    ? (params.state.pendingQuestion?.id ?? null)
+    : null
+  if (nextId === null) {
+    return { nextBellQuestionId: null, shouldRingBell: false }
+  }
+  if (!params.started || params.stopped || params.state.readOnly === true) {
+    return { nextBellQuestionId: params.lastBellQuestionId, shouldRingBell: false }
+  }
+  if (nextId !== params.lastBellQuestionId) {
+    return { nextBellQuestionId: nextId, shouldRingBell: true }
+  }
+  return { nextBellQuestionId: params.lastBellQuestionId, shouldRingBell: false }
+}
+
+export function resolveNextAgentIdByDelta(
+  rows: readonly { readonly agent: { readonly id: string } }[],
+  selectedAgentId: string | undefined,
+  delta: number,
+): string | undefined {
+  if (rows.length === 0) {
+    return undefined
+  }
+  const currentIndex = rows.findIndex((row) => row.agent.id === selectedAgentId)
+  const start = currentIndex === -1 ? 0 : currentIndex
+  const nextIndex = Math.max(0, Math.min(rows.length - 1, start + delta))
+  return rows[nextIndex]?.agent.id
+}
+
+export function syncExposureViewComponents(params: {
+  readonly state: ExposureState
+  readonly selectedAgent: AgentNodeView | undefined
+  readonly selectedAgentId: string | undefined
+  readonly unread: InspectorUnreadCounts
+  readonly activeTab: InspectorTab
+  readonly narrowPane: NarrowPane
+  readonly focusMode: FocusMode
+  readonly streamVerbose: boolean
+  readonly cadenceFrame: number | undefined
+  readonly topStrip: TopZoneStripComponent
+  readonly urgencyBand: UrgencyBandComponent
+  readonly divider: VerticalDividerComponent
+  readonly treePane: LineageTreePane
+  readonly composerDock: ComposerDockComponent
+  readonly splitInspector: InspectorPane
+  readonly narrowInspector: InspectorPane
+  readonly narrowTreeTabBar: InspectorTabBarComponent
+  readonly bottomRail: BottomActionRailComponent
+}): void {
+  const { state, selectedAgent, unread } = params
+  const showResultTab = hasResultTab(state)
+  params.topStrip.setState(state)
+  params.urgencyBand.setState(state)
+  params.divider.invalidate()
+  params.treePane.setState(state, params.selectedAgentId)
+  params.treePane.setCadenceFrame(params.cadenceFrame)
+  params.composerDock.setState(state)
+  params.composerDock.setCadenceFrame(params.cadenceFrame)
+  params.splitInspector.setStreamVerbose(params.streamVerbose)
+  params.narrowInspector.setStreamVerbose(params.streamVerbose)
+  params.splitInspector.update(state, selectedAgent, params.activeTab, unread)
+  params.narrowInspector.update(state, selectedAgent, params.activeTab, unread)
+  params.narrowTreeTabBar.update(params.narrowPane, unread, showResultTab)
+  params.bottomRail.setState(state, selectedAgent, params.focusMode)
 }
 
 export function resolveInitialAgentSelection(state: ExposureState): string | undefined {

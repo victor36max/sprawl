@@ -585,6 +585,59 @@ describe('TopZoneStripComponent & UrgencyBandComponent', () => {
       }
     }
   })
+
+  it('displays a restrained NO_COLOR-safe NEEDS INPUT indicator across 60, 90, and 140 cols when a user question is pending', () => {
+    const waitingState = makeState({
+      leadWaitingReason: 'user_question',
+      pendingQuestion: {
+        id: 'q-top-1',
+        agentId: 'a0',
+        question: 'Choose deployment target?',
+        status: 'pending',
+        createdAt: '2027-01-02T03:00:00.000Z',
+      },
+    })
+
+    for (const color of ['truecolor', 'none'] as const) {
+      const theme = createExposureTheme({ color })
+      const strip = new TopZoneStripComponent(waitingState, theme)
+      for (const width of [60, 90, 140]) {
+        const line = strip.render(width)[0] ?? ''
+        expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+        const plain = stripTerminalSequences(line)
+        expect(plain).toContain(color === 'none' ? '[NEEDS INPUT]' : 'NEEDS INPUT')
+      }
+    }
+
+    // Filtration-Only Accent Rule: readOnly non-terminal run suppresses FILTRATION,
+    // and terminal runs hide NEEDS INPUT + emit zero FILTRATION.
+    const truecolorTheme = createExposureTheme({ color: 'truecolor' })
+    const { r, g, b } = colorToRgb(truecolorTheme.colors.FILTRATION)
+    const filtrationRgb = `${String(r)};${String(g)};${String(b)}`
+
+    const readOnlyStrip = new TopZoneStripComponent(
+      { ...waitingState, status: 'paused_human', readOnly: true },
+      truecolorTheme,
+    )
+    for (const width of [60, 90, 140]) {
+      const line = readOnlyStrip.render(width)[0] ?? ''
+      expect(line).not.toContain(filtrationRgb)
+      expect(stripTerminalSequences(line)).toContain('NEEDS INPUT')
+    }
+
+    for (const terminalStatus of ['completed', 'failed', 'cancelled'] as const) {
+      const terminalStrip = new TopZoneStripComponent(
+        { ...waitingState, status: terminalStatus, readOnly: false },
+        truecolorTheme,
+      )
+      for (const width of [60, 90, 140]) {
+        const line = terminalStrip.render(width)[0] ?? ''
+        expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+        expect(line).not.toContain(filtrationRgb)
+        expect(stripTerminalSequences(line)).not.toContain('NEEDS INPUT')
+      }
+    }
+  })
 })
 
 function makeUrgencyMouse(x: number, type: 'click' | 'press' | 'drag' = 'click') {

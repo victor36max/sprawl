@@ -10,6 +10,7 @@ import {
   RUN_STATUSES,
   RUN_WORKSPACE_MODES,
   StoreError,
+  USER_QUESTION_STATUSES,
   VERIFY_DIRECTIONS,
   VERIFY_MODES,
   type AgentRecord,
@@ -20,6 +21,8 @@ import {
   type MessageRecord,
   type ProposalRecord,
   type RunRecord,
+  type UserQuestionOption,
+  type UserQuestionRecord,
 } from '@/store/types'
 
 export type SqlRow = Record<string, SQLOutputValue>
@@ -257,5 +260,48 @@ export function mapEliteRow(row: SqlRow): EliteRecord {
     ),
     createdAt: readString(row, 'created_at'),
     updatedAt: readString(row, 'updated_at'),
+  }
+}
+
+function parseUserQuestionOptions(raw: string, column: string): UserQuestionOption[] {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  } catch (error) {
+    throw new StoreError('CORRUPT_ROW', `Invalid JSON in column "${column}"`, { cause: error })
+  }
+  if (!Array.isArray(parsed)) {
+    throw new StoreError('CORRUPT_ROW', `Expected JSON array in column "${column}"`)
+  }
+  const options: UserQuestionOption[] = []
+  for (const item of parsed) {
+    if (!isPlainRecord(item) || typeof item['label'] !== 'string') {
+      throw new StoreError('CORRUPT_ROW', `Invalid option entry in column "${column}"`)
+    }
+    const description = item['description']
+    if (description !== undefined && typeof description !== 'string') {
+      throw new StoreError('CORRUPT_ROW', `Invalid option description in column "${column}"`)
+    }
+    options.push({
+      label: item['label'],
+      ...(description !== undefined ? { description } : {}),
+    })
+  }
+  return options
+}
+
+export function mapUserQuestionRow(row: SqlRow): UserQuestionRecord {
+  const optionsRaw = readNullableString(row, 'options_json')
+  return {
+    id: readString(row, 'id'),
+    runId: readString(row, 'run_id'),
+    agentId: readString(row, 'agent_id'),
+    question: readString(row, 'question'),
+    context: readNullableString(row, 'context'),
+    options: optionsRaw === null ? null : parseUserQuestionOptions(optionsRaw, 'options_json'),
+    status: readEnum(row, 'status', USER_QUESTION_STATUSES),
+    answer: readNullableString(row, 'answer'),
+    createdAt: readString(row, 'created_at'),
+    answeredAt: readNullableString(row, 'answered_at'),
   }
 }

@@ -1,7 +1,10 @@
 import { describe, expect, it } from 'vitest'
 import {
   NavigationFocusTarget,
+  reconcileExposureResultTabState,
   resolveDeliveredResultKey,
+  resolvePendingQuestionBellTransition,
+  resolveStoryBeatNavigation,
   routeExposureGlobalKey,
   routeExposureNavKey,
 } from './exposure-layout'
@@ -203,5 +206,93 @@ describe('exposure-layout key routers', () => {
       }),
     )
     expect(fallbackKey).toContain('Fallback summary')
+  })
+
+  it('reconcileExposureResultTabState suppresses auto-switch to [5] Result while an active pending question needs input', () => {
+    const deliverableState = makeState({
+      status: 'running',
+      completion: {
+        outcome: 'completed',
+        winnerAgentId: 'a0',
+        winnerProposalId: 'prop-1',
+        winnerSummary: 'Checkpoint 1 ready',
+        resumeCommand: 'sprawl resume run-layout',
+      },
+      pendingQuestion: {
+        id: 'q-active',
+        agentId: 'a0',
+        question: 'Choose migration strategy?',
+        status: 'pending',
+        createdAt: '2027-01-02T03:00:00.000Z',
+      },
+    })
+
+    // While pending question is active, stay on [1] Chat rather than hiding the Question Card behind [5] Result
+    const suppressed = reconcileExposureResultTabState({
+      nextState: deliverableState,
+      activeTab: 'channel',
+      narrowPane: 'channel',
+      lastAutoSwitchedResultKey: undefined,
+    })
+    expect(suppressed.activeTab).toBe('channel')
+    expect(suppressed.narrowPane).toBe('channel')
+    expect(suppressed.autoSwitchedToResult).toBe(false)
+    expect(suppressed.lastAutoSwitchedResultKey).toBe('proposal:prop-1')
+
+    // Answering the question does NOT spuriously jump to the already-seen checkpoint
+    const afterAnswered = reconcileExposureResultTabState({
+      nextState: { ...deliverableState, pendingQuestion: null },
+      activeTab: suppressed.activeTab,
+      narrowPane: suppressed.narrowPane,
+      lastAutoSwitchedResultKey: suppressed.lastAutoSwitchedResultKey,
+    })
+    expect(afterAnswered.activeTab).toBe('channel')
+    expect(afterAnswered.autoSwitchedToResult).toBe(false)
+
+    // A brand-new follow-up deliverable with no pending question DOES auto-switch to [5] Result
+    const nextDeliverable = reconcileExposureResultTabState({
+      nextState: {
+        ...deliverableState,
+        pendingQuestion: null,
+        completion: {
+          ...deliverableState.completion!,
+          winnerProposalId: 'prop-2',
+        },
+      },
+      activeTab: afterAnswered.activeTab,
+      narrowPane: afterAnswered.narrowPane,
+      lastAutoSwitchedResultKey: afterAnswered.lastAutoSwitchedResultKey,
+    })
+    expect(nextDeliverable.activeTab).toBe('result')
+    expect(nextDeliverable.narrowPane).toBe('result')
+    expect(nextDeliverable.autoSwitchedToResult).toBe(true)
+
+    // Verify bell transition & story beat navigation helpers
+    expect(
+      resolvePendingQuestionBellTransition({
+        state: deliverableState,
+        started: true,
+        stopped: false,
+        lastBellQuestionId: null,
+      }),
+    ).toEqual({ nextBellQuestionId: 'q-active', shouldRingBell: true })
+    expect(
+      resolveStoryBeatNavigation(
+        makeState({
+          agents: [
+            {
+              id: 'a1',
+              parentId: 'a0',
+              depth: 1,
+              hypothesis: 'Check',
+              harness: 'pi',
+              status: 'running',
+              ageLabel: '1s',
+            },
+          ],
+        }),
+        { kind: 'agent', agentId: 'a1' },
+      ),
+    ).toEqual({ agentId: 'a1', tab: 'stream' })
   })
 })

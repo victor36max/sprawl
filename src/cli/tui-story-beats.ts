@@ -14,7 +14,6 @@ import {
   type SprawlStore,
 } from '@/store/index'
 import {
-  coalesceStoryBeatMessages,
   collapseStoryBeatText,
   formatHumanTreeNudgeBeat,
   formatHumanWhiteboardBeat,
@@ -684,7 +683,7 @@ export function projectStoryBeatMessages(params: {
     )
   }
 
-  return coalesceStoryBeatMessages(beats)
+  return beats
 }
 
 /**

@@ -1,4 +1,4 @@
-import type { RunMode } from './types'
+import type { RunMode, UserQuestionOptionView } from './types'
 
 export type HeadlessFormat = 'ndjson' | 'text'
 
@@ -58,6 +58,17 @@ export interface ProposalEvaluatedEvent extends HeadlessEventBase {
   readonly summary: string
 }
 
+export interface UserQuestionRequestedHeadlessEvent extends HeadlessEventBase {
+  readonly event: 'user_question_requested'
+  readonly questionId: string
+  readonly agentId: string
+  readonly question: string
+  readonly context?: string
+  readonly options?: readonly UserQuestionOptionView[]
+  readonly autoProceeded: boolean
+  readonly assumption?: string
+}
+
 export interface RunCompletedEvent extends HeadlessEventBase {
   readonly event: 'run_completed'
   readonly outcome: 'solved' | 'accepted'
@@ -80,6 +91,7 @@ export type HeadlessEvent =
   | AgentSpawnedEvent
   | MessagePostedEvent
   | ProposalEvaluatedEvent
+  | UserQuestionRequestedHeadlessEvent
   | RunCompletedEvent
   | RunFailedEvent
 
@@ -122,6 +134,12 @@ export function formatHeadlessEvent(
       return `[${ts}] MESSAGE_POSTED run=${event.runId} channel=${event.channelName} sender=${event.senderLabel} body="${sanitizeSingleLine(event.body)}"\n`
     case 'proposal_evaluated':
       return `[${ts}] PROPOSAL_EVALUATED run=${event.runId} proposal=${event.proposalId} agent=${event.agentId} verdict=${event.verdict} summary="${sanitizeSingleLine(event.summary)}"\n`
+    case 'user_question_requested': {
+      const assumptionPart = event.assumption
+        ? ` assumption="${sanitizeSingleLine(event.assumption)}"`
+        : ''
+      return `[${ts}] USER_QUESTION_REQUESTED run=${event.runId} questionId=${event.questionId} agent=${event.agentId} autoProceeded=${String(event.autoProceeded)} question="${sanitizeSingleLine(event.question)}"${assumptionPart}\n`
+    }
     case 'run_completed': {
       const winnerPart = event.winnerAgentId ? ` winner=${event.winnerAgentId}` : ''
       const promoPart = event.promotionTarget

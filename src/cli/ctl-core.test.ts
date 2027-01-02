@@ -1635,4 +1635,146 @@ describe('ctl-core', () => {
     expect(badLimit.exitCode).toBe(1)
     expect(badLimit.stderr).toContain('--limit must be a positive integer')
   })
+
+  it('supports Lead-only ask-user via sprawl-ctl in interactive and headless modes', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'sprawl-ctl-ask-user-'))
+    tempDirs.push(dir)
+    const dbPath = join(dir, 'state.db')
+    const store = SprawlStore.open(dbPath)
+    openStores.push(store)
+
+    const { run, channels } = store.createRun({
+      id: 'run-ctl-ask',
+      prompt: 'Clarify API shape',
+      mode: 'non-repo',
+      workspaceMode: 'sandbox',
+      rootPath: dir,
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 6,
+      maxConcurrent: 2,
+      config: { headless: false },
+    })
+    store.createAgent({
+      id: LEAD_COORDINATOR_AGENT_ID,
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Lead',
+      angle: 'Lead',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'running',
+      workspacePath: join(dir, 'a0'),
+      scopedChannelId: channels.rootScoped.id,
+    })
+    store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      parentId: LEAD_COORDINATOR_AGENT_ID,
+      depth: 1,
+      hypothesis: 'Child',
+      angle: 'Child',
+      profileName: 'codex',
+      harness: 'codex',
+      status: 'running',
+      workspacePath: join(dir, 'a1'),
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    const envA0 = { SPRAWL_RUN_ID: run.id, SPRAWL_AGENT_ID: 'a0', SPRAWL_DB_PATH: dbPath }
+    const envA1 = { SPRAWL_RUN_ID: run.id, SPRAWL_AGENT_ID: 'a1', SPRAWL_DB_PATH: dbPath }
+
+    // Child a1 is rejected with ROLE_PERMISSION_DENIED
+    const denied = await runCtl(['ask-user', '--question', 'Can child call ask-user?', '--json'], {
+      env: envA1,
+    })
+    expect(denied.exitCode).toBe(1)
+    expect(denied.stderr).toContain('ROLE_PERMISSION_DENIED')
+
+    // Interactive Lead a0 call persists pending question and returns waiting_for_user
+    const interactive = await runCtl(
+      [
+        'ask-user',
+        '--question',
+        'Which output format should be default?',
+        '--context',
+        'Both JSON and YAML parsers are installed.',
+        '--options',
+        JSON.stringify([
+          { label: 'JSON', description: 'Machine friendly' },
+          { label: 'YAML', description: 'Human friendly' },
+        ]),
+        '--json',
+      ],
+      { env: envA0 },
+    )
+    expect(interactive.exitCode).toBe(0)
+    const parsedInteractive = z
+      .object({
+        ok: z.literal(true),
+        status: z.literal('waiting_for_user'),
+        question_id: z.string(),
+        message: z.string(),
+      })
+      .parse(JSON.parse(interactive.stdout))
+    expect(store.getPendingUserQuestion(run.id)?.id).toBe(parsedInteractive.question_id)
+
+    // Headless env SPRAWL_HEADLESS=1 auto-proceeds without hanging
+    const headlessRes = await runCtl(
+      [
+        'ask-user',
+        '--question',
+        'Skip integration tests in CI?',
+        '--default-if-headless',
+        'Run all tests in CI.',
+      ],
+      { env: { ...envA0, SPRAWL_HEADLESS: '1' } },
+    )
+    expect(headlessRes.exitCode).toBe(0)
+    expect(headlessRes.stdout).toContain('Headless auto-proceed')
+    expect(headlessRes.stdout).toContain('Run all tests in CI.')
+
+    // Missing --question returns INVALID_INPUT
+    const missingQ = await runCtl(['ask-user', '--json'], { env: envA0 })
+    expect(missingQ.exitCode).toBe(1)
+    expect(missingQ.stderr).toContain('INVALID_INPUT')
+
+    // Persisted headless=true run: SPRAWL_HEADLESS=0 forces interactive waiting_for_user,
+    // while omitted SPRAWL_HEADLESS falls back to run.config.headless === true.
+    store.updateRunConfig(run.id, { config: { ...run.config, headless: true } })
+    const explicitInteractive = await runCtl(
+      ['ask-user', '--question', 'Interactive resume override?', '--json'],
+      { env: { ...envA0, SPRAWL_HEADLESS: '0' } },
+    )
+    expect(explicitInteractive.exitCode).toBe(0)
+    const parsedOverride = z
+      .object({
+        ok: z.literal(true),
+        status: z.literal('waiting_for_user'),
+        question_id: z.string(),
+      })
+      .parse(JSON.parse(explicitInteractive.stdout))
+    expect(store.getPendingUserQuestion(run.id)?.id).toBe(parsedOverride.question_id)
+
+    const fallbackHeadless = await runCtl(
+      [
+        'ask-user',
+        '--question',
+        'Fallback to persisted headless config?',
+        '--default-if-headless',
+        'Use persisted headless fallback.',
+        '--json',
+      ],
+      { env: envA0 },
+    )
+    expect(fallbackHeadless.exitCode).toBe(0)
+    const parsedFallback = z
+      .object({
+        ok: z.literal(true),
+        status: z.literal('headless_auto_proceed'),
+        assumption: z.string(),
+      })
+      .parse(JSON.parse(fallbackHeadless.stdout))
+    expect(parsedFallback.assumption).toBe('Use persisted headless fallback.')
+  })
 })

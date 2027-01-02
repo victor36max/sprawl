@@ -353,4 +353,116 @@ describe('orchestrator/subsystems', () => {
     expect(events).toHaveLength(countBeforeReconcile)
     expect(launched).toEqual(launchesBeforeReconcile)
   })
+
+  it('explicitly injects SPRAWL_HEADLESS=0 for interactive runs (overriding inherited SPRAWL_HEADLESS=1) and SPRAWL_HEADLESS=1 for headless runs', async () => {
+    for (const headless of [false, true]) {
+      const root = makeTempDir(`sprawl-subsys-env-${String(headless)}-`)
+      const detection = await detectWorkspace(root)
+      const runId = `subsys-env-${String(headless)}`
+      const wm = createWorkspaceManager({ runId, detection })
+      await wm.init()
+      const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+      openStores.push(store)
+
+      const { run, channels } = store.createRun({
+        id: runId,
+        prompt: 'Verify SPRAWL_HEADLESS runner env propagation',
+        mode: 'non-repo',
+        rootPath: root,
+        branchFactor: 2,
+        maxDepth: 2,
+        maxAgents: 4,
+        maxConcurrent: 2,
+      })
+      const wsA0 = await wm.createRootWorkspace('a0')
+      store.createAgent({
+        id: 'a0',
+        runId: run.id,
+        depth: 0,
+        hypothesis: 'Lead',
+        angle: 'Lead',
+        profileName: 'agy',
+        harness: 'agy',
+        status: 'queued',
+        workspacePath: wsA0.path,
+        scopedChannelId: channels.rootScoped.id,
+      })
+
+      const capturedEnvs: Array<Readonly<Record<string, string>> | undefined> = []
+      const stubDriver: CliDriver = {
+        kind: 'agy',
+        checkAvailable: async () => ({ available: true }),
+        start: async (startOptions) => {
+          capturedEnvs.push(startOptions.env)
+          return {
+            sessionId: 'sess-env',
+            pid: undefined,
+            sendTurn: async () => {},
+            events: async function* () {
+              yield {
+                type: 'exit',
+                exitCode: 0,
+                signal: null,
+                timestamp: new Date().toISOString(),
+              }
+            },
+            stop: async () => {},
+          }
+        },
+      }
+      const drivers = new Map<HarnessKind, CliDriver>([['agy', stubDriver]])
+      const cfg: ResolvedRunConfig = { ...makeConfig(), headless }
+      const subsystems = createOrchestratorSubsystems({
+        run,
+        store,
+        workspaceManager: wm,
+        drivers,
+        config: cfg,
+        options: {
+          store,
+          workspaceManager: wm,
+          drivers,
+          config: cfg,
+          env: { SPRAWL_HEADLESS: '1', CUSTOM_FLAG: 'preserve' },
+        },
+        signal: new AbortController().signal,
+        startedAtMs: 0,
+        nowMs: () => 1_000,
+        emit: () => {},
+        isRunActive: () => true,
+        isAgentExpanding: () => false,
+        scheduleAgentWake: () => {},
+        requestQuiescenceCheck: () => {},
+        triggerImmediateResolution: async () => {},
+        markStoreEventHandled: () => {},
+        pendingSpawnSourceByParent: new Map(),
+        notifiedAllChildrenDoneParents: new Set(),
+        scheduleAgentLaunch: () => {},
+        terminateAndCleanupPrunedAgents: async () => {},
+        stopCompletedAgents: async () => {},
+        clearCompletedAgentState: () => {},
+        reconcileOutOfProcessEvents: async () => {},
+        checkAndHandleRunCaps: async () => false,
+        handleWatchdogStall: async () => {},
+        handleAgentFailed: async () => {},
+      })
+
+      await subsystems.mcpServer.start()
+      try {
+        subsystems.semaphore.tryAcquire('a0')
+        const started = await subsystems.runner.startOrWakeAgent('a0', {
+          resumed: false,
+          isWake: false,
+        })
+        expect(started).toBe(true)
+        await subsystems.runner.stopAll()
+        expect(capturedEnvs).toHaveLength(1)
+        expect(capturedEnvs[0]?.['SPRAWL_HEADLESS']).toBe(headless ? '1' : '0')
+        expect(capturedEnvs[0]?.['CUSTOM_FLAG']).toBe('preserve')
+      } finally {
+        await subsystems.runner.stopAll()
+        await subsystems.mcpServer.close()
+      }
+    }
+  })
 })

@@ -1,9 +1,12 @@
-import { formatErrorMessage } from '@/adapters/driver'
 import { steerRun } from '@/orchestrator/controls'
-import { finalizeRunResult, flushSqliteWal } from '@/orchestrator/finalizer'
 import { formatHumanMessageForLeadPrompt } from '@/orchestrator/prompts'
 import type { MessageRouter } from '@/orchestrator/router'
 import type { ConcurrencySemaphore } from '@/orchestrator/semaphore'
+import {
+  answerPendingUserQuestionForLead,
+  dismissOpenUserQuestions,
+  validateQuestionSelection,
+} from '@/orchestrator/user-question'
 import {
   OrchestratorError,
   type InterruptLeadResult,
@@ -16,7 +19,6 @@ import {
 import { deliverHumanWhiteboardNote, parseWhiteboardSlashCommand } from '@/orchestrator/whiteboard'
 import type { SwarmWatchdog } from '@/orchestrator/watchdog'
 import {
-  collectComposedSourceBranches,
   DEFAULT_CHANNEL_NAMES,
   isLeadCoordinatorAgent,
   LEAD_COORDINATOR_AGENT_ID,
@@ -26,12 +28,8 @@ import {
   type ChannelRecord,
   type Clock,
   type MessageRecord,
-  type ProposalRecord,
-  type RunRecord,
   type SprawlStore,
 } from '@/store/index'
-import type { WorkspaceManager } from '@/workspace/manager'
-import { WorkspaceError, type PromoteResult, type RepoPromotionStrategy } from '@/workspace/types'
 
 const EXPLICIT_MENTION_PREFIX = /^@(global|a\d+(?:\.\d+)*)\s+([\s\S]+)$/i
 
@@ -113,7 +111,7 @@ export function listActiveChildSpecialists(
     .filter((agent) => agent.runId === runId && !TERMINAL_AGENT_STATUSES.has(agent.status))
 }
 
-function resolveChatChannelForAgent(
+export function resolveChatChannelForAgent(
   store: SprawlStore,
   runId: string,
   agent: AgentRecord | null,
@@ -148,7 +146,10 @@ export async function deliverHumanMessage(params: {
   readonly clock?: Clock
   readonly emit: (event: OrchestratorEvent) => void
   readonly steerAgent: (agentId: string, prompt: string) => Promise<boolean>
-  readonly interruptLead: (reason?: string) => Promise<InterruptLeadResult>
+  readonly interruptLead: (
+    reason?: string,
+    options?: { readonly preservePendingQuestion?: boolean },
+  ) => Promise<InterruptLeadResult>
   readonly interruptAgent: (agentId: string) => Promise<void>
   readonly clearLeadWaitingHuman: () => void
   readonly wasLeadRecentlyInterrupted: () => boolean
@@ -176,6 +177,13 @@ export async function deliverHumanMessage(params: {
   if (options?.target === undefined) {
     const whiteboard = parseWhiteboardSlashCommand(params.message)
     if (whiteboard !== null) {
+      if (options?.questionSelection !== undefined) {
+        validateQuestionSelection({
+          pendingQuestion: store.getPendingUserQuestion(runId),
+          isLeadTarget: false,
+          questionSelection: options.questionSelection,
+        })
+      }
       const result = await deliverHumanWhiteboardNote({
         runId,
         store,
@@ -212,6 +220,21 @@ export async function deliverHumanMessage(params: {
   const activeChildIds = activeLeadChildren.map((child) => child.id)
 
   if (parsed.scope === 'global' || parsed.targetAgentId === null) {
+    if (options?.questionSelection !== undefined) {
+      validateQuestionSelection({
+        pendingQuestion: store.getPendingUserQuestion(runId),
+        isLeadTarget: false,
+        questionSelection: options.questionSelection,
+      })
+    }
+    dismissOpenUserQuestions({
+      runId,
+      store,
+      reason: 'superseded_by_human_steer',
+      watchdog,
+      ...(clock !== undefined ? { clock } : {}),
+      emit,
+    })
     clearLeadWaitingHuman()
     const posted = steerRun({
       runId,
@@ -267,12 +290,22 @@ export async function deliverHumanMessage(params: {
     throw new OrchestratorError('INVALID_STATE', 'Target chat channel could not be resolved')
   }
 
+  const initialPendingQuestion = store.getPendingUserQuestion(runId)
+  if (options?.questionSelection !== undefined) {
+    validateQuestionSelection({
+      pendingQuestion: initialPendingQuestion,
+      isLeadTarget,
+      questionSelection: options.questionSelection,
+    })
+  }
+  const preservePendingQuestion = isLeadTarget && initialPendingQuestion !== null
+
   let isBusy = router.isInTurn(targetAgentId) || targetAgent.status === 'running'
   let wasInterrupted = isLeadTarget ? wasLeadRecentlyInterrupted() : false
 
   if (isBusy && options?.interrupt === true) {
     if (isLeadTarget) {
-      await interruptLead('Interrupted by human redirect')
+      await interruptLead('Interrupted by human redirect', { preservePendingQuestion })
     } else {
       await interruptAgent(targetAgentId)
       const freshAfterInterrupt = store.getAgent(targetAgentId)
@@ -294,13 +327,49 @@ export async function deliverHumanMessage(params: {
 
   const refreshedActiveChildren = isLeadTarget ? listActiveChildSpecialists(store, runId) : []
   const refreshedActiveChildIds = refreshedActiveChildren.map((child) => child.id)
-  const deliveredPrompt = isLeadTarget
-    ? formatHumanMessageForLeadPrompt({
-        message: parsed.body,
-        activeChildren: refreshedActiveChildren,
-        wasInterrupted,
+
+  const pendingQuestion = store.getPendingUserQuestion(runId)
+  const answeredReply = answerPendingUserQuestionForLead({
+    runId,
+    store,
+    pendingQuestion,
+    isLeadTarget,
+    rawBody: parsed.body,
+    ...(options?.questionSelection !== undefined
+      ? { questionSelection: options.questionSelection }
+      : {}),
+    activeChildren: refreshedActiveChildren,
+    ...(clock !== undefined ? { clock } : {}),
+    emit,
+  })
+  let answeredQuestionId: string | undefined
+  let postedBody = parsed.body
+  let deliveredPrompt: string
+
+  if (answeredReply !== null) {
+    answeredQuestionId = answeredReply.answeredQuestionId
+    postedBody = answeredReply.postedBody
+    deliveredPrompt = answeredReply.deliveredPrompt
+  } else {
+    if (pendingQuestion !== null) {
+      dismissOpenUserQuestions({
+        runId,
+        store,
+        reason: 'superseded_by_human_steer',
+        watchdog,
+        ...(clock !== undefined ? { clock } : {}),
+        emit,
       })
-    : `[Human → @${targetAgentId}]\n${parsed.body}`
+      clearLeadWaitingHuman()
+    }
+    deliveredPrompt = isLeadTarget
+      ? formatHumanMessageForLeadPrompt({
+          message: parsed.body,
+          activeChildren: refreshedActiveChildren,
+          wasInterrupted,
+        })
+      : `[Human → @${targetAgentId}]\n${parsed.body}`
+  }
 
   if (isLeadTarget) {
     clearLeadWaitingHuman()
@@ -314,12 +383,13 @@ export async function deliverHumanMessage(params: {
       channelId: channel.id,
       senderAgentId: null,
       senderLabel: 'human',
-      body: parsed.body,
+      body: postedBody,
       metadata: {
         kind: 'human_message',
         delivery,
         targetAgentId,
         nonWake: true,
+        ...(answeredQuestionId !== undefined ? { questionId: answeredQuestionId } : {}),
         ...(refreshedActiveChildIds.length > 0 ? { activeChildIds: refreshedActiveChildIds } : {}),
       },
     })
@@ -403,12 +473,13 @@ export async function deliverHumanMessage(params: {
     channelId: channel.id,
     senderAgentId: null,
     senderLabel: 'human',
-    body: parsed.body,
+    body: postedBody,
     metadata: {
       kind: 'human_message',
       delivery: 'woke',
       targetAgentId,
       nonWake: true,
+      ...(answeredQuestionId !== undefined ? { questionId: answeredQuestionId } : {}),
       ...(refreshedActiveChildIds.length > 0 ? { activeChildIds: refreshedActiveChildIds } : {}),
     },
   })
@@ -468,6 +539,7 @@ export async function interruptLeadAgent(params: {
   readonly scheduledAgents: Set<string>
   readonly pendingWakeAgents: Set<string>
   readonly reason: string
+  readonly preservePendingQuestion?: boolean
   readonly clock?: Clock
   readonly emit: (event: OrchestratorEvent) => void
   readonly interruptAgent: (agentId: string) => Promise<void>
@@ -575,6 +647,16 @@ export async function interruptLeadAgent(params: {
     reason,
     activeChildIds,
   })
+
+  if (params.preservePendingQuestion !== true) {
+    dismissOpenUserQuestions({
+      runId,
+      store,
+      reason: 'interrupted_by_user',
+      ...(clock !== undefined ? { clock } : {}),
+      emit,
+    })
+  }
 
   setLeadWaitingHuman('interrupted')
 
@@ -753,6 +835,14 @@ export async function stopAllActiveAgents(params: {
     reason,
   })
 
+  dismissOpenUserQuestions({
+    runId,
+    store,
+    reason: 'stopped_by_user',
+    ...(clock !== undefined ? { clock } : {}),
+    emit,
+  })
+
   if (leadAgentId !== null) {
     setLeadWaitingHuman('stopped_all')
   }
@@ -826,288 +916,4 @@ export function postLeadConversationalReply(params: {
   })
 
   return posted
-}
-
-function describePromotionTarget(promotion: PromoteResult | null): string | undefined {
-  if (promotion === null) {
-    return undefined
-  }
-  if (promotion.mode === 'repo') {
-    if (promotion.strategy === 'branch' && promotion.branchName !== null) {
-      return `branch ${promotion.branchName}`
-    }
-    if (promotion.strategy === 'patch') {
-      return `patch ${promotion.patchPath}`
-    }
-    return `result ${promotion.patchPath}`
-  }
-  if (promotion.mode === 'shared') {
-    return `in-place (${promotion.outputDir})`
-  }
-  return `export ${promotion.outputDir}`
-}
-
-export type PublishDeliverableCheckpointResult =
-  | {
-      readonly ok: true
-      readonly promotion: PromoteResult | null
-      readonly reportPath: string
-    }
-  | {
-      readonly ok: false
-      readonly error: string
-      readonly errorCode?: string
-    }
-
-/**
- * Promotes a winning `a0` `propose_solution` deliverable in continuous interactive mode,
- * posts a structured Deliverable message into `#root`, emits `deliverable_ready`, and
- * transitions `a0` to awaiting-human WITHOUT tearing down the live session.
- *
- * Promotion runs BEFORE mutating `runs.winner_proposal_id` or accepting the proposal; if
- * promotion fails (e.g. `PATCH_CONFLICT` or `ARTIFACT_NOT_FOUND`), the previous winner stays
- * intact, a clear error is posted to `#root` + emitted as `deliverable_failed`, and `a0`
- * is notified so it can recover or explain the failure.
- */
-export async function publishDeliverableCheckpoint(params: {
-  readonly runId: string
-  readonly store: SprawlStore
-  readonly workspaceManager: WorkspaceManager
-  readonly router: MessageRouter
-  readonly watchdog: SwarmWatchdog
-  readonly run: RunRecord
-  readonly proposal: ProposalRecord
-  readonly agent: AgentRecord
-  readonly checkpointNumber: number
-  readonly promotionStrategy: RepoPromotionStrategy
-  readonly outputDir?: string
-  readonly overwritePromotion: boolean
-  readonly startedAtMs: number
-  readonly nowMs: () => number
-  readonly clock?: Clock
-  readonly emit: (event: OrchestratorEvent) => void
-  readonly scheduleWake: (agentId: string, reason: string, priority: number) => void
-  readonly setLeadWaitingHuman: (reason: LeadWaitingHumanReason) => void
-}): Promise<PublishDeliverableCheckpointResult> {
-  const {
-    runId,
-    store,
-    workspaceManager,
-    router,
-    watchdog,
-    run,
-    proposal,
-    agent,
-    checkpointNumber,
-    promotionStrategy,
-    outputDir,
-    overwritePromotion,
-    startedAtMs,
-    nowMs,
-    clock,
-    emit,
-    scheduleWake,
-    setLeadWaitingHuman,
-  } = params
-
-  const completedAt = nowIso(clock)
-  const durationMs = Math.max(0, nowMs() - startedAtMs)
-
-  let finalized: { readonly promotion: PromoteResult | null; readonly reportPath: string }
-  try {
-    finalized = await finalizeRunResult({
-      store,
-      workspaceManager,
-      run: store.getRun(runId) ?? run,
-      winnerProposal: proposal,
-      winnerAgent: agent,
-      completedAt,
-      durationMs,
-      promotionStrategy,
-      ...(outputDir !== undefined ? { outputDir } : {}),
-      ...(overwritePromotion ? { overwritePromotion: true } : {}),
-    })
-  } catch (error) {
-    const errorMessage = formatErrorMessage(error)
-    const errorCode = error instanceof WorkspaceError ? error.code : undefined
-    const failedAt = nowIso(clock)
-    watchdog.ignoreProposals([proposal.id])
-
-    const channel = resolveChatChannelForAgent(store, runId, agent)
-    if (channel !== null) {
-      const posted = store.postChannelMessage({
-        runId,
-        channelId: channel.id,
-        senderAgentId: null,
-        senderLabel: 'system',
-        body: `Deliverable promotion failed for proposal ${proposal.id}${errorCode !== undefined ? ` (${errorCode})` : ''}: ${errorMessage}`,
-        metadata: {
-          kind: 'deliverable_failed',
-          nonWake: true,
-          proposalId: proposal.id,
-          agentId: agent.id,
-          error: errorMessage,
-          ...(errorCode !== undefined ? { errorCode } : {}),
-        },
-      })
-      store.advanceMessageReadWatermark(agent.id, channel.id, posted.id)
-      emit({
-        type: 'message_posted',
-        runId,
-        timestamp: failedAt,
-        message: posted,
-        channelKind: channel.kind,
-        channelName: channel.name,
-      })
-    }
-
-    store.appendEvent({
-      runId,
-      agentId: agent.id,
-      kind: 'deliverable_failed',
-      payload: {
-        proposalId: proposal.id,
-        agentId: agent.id,
-        error: errorMessage,
-        ...(errorCode !== undefined ? { errorCode } : {}),
-      },
-    })
-
-    emit({
-      type: 'deliverable_failed',
-      runId,
-      timestamp: failedAt,
-      proposal,
-      agent,
-      error: errorMessage,
-      ...(errorCode !== undefined ? { errorCode } : {}),
-    })
-
-    router.enqueueDirectPrompt(
-      agent.id,
-      [
-        `[Deliverable Promotion Failed — Proposal ${proposal.id}]`,
-        `Error${errorCode !== undefined ? ` (${errorCode})` : ''}: ${errorMessage}`,
-        'The deliverable was NOT promoted and previous winner metadata was preserved. Fix the workspace/artifact issue and call `propose_solution` again, or explain the blocker to the user.',
-      ].join('\n'),
-      { reason: 'deliverable_promotion_failed', priority: 20 },
-    )
-    const freshAgent = store.getAgent(agent.id)
-    if (freshAgent !== null && freshAgent.status === 'sleeping' && !router.isInTurn(agent.id)) {
-      scheduleWake(agent.id, 'deliverable_promotion_failed', 20)
-    }
-
-    return {
-      ok: false,
-      error: errorMessage,
-      ...(errorCode !== undefined ? { errorCode } : {}),
-    }
-  }
-
-  let acceptedProposal: ProposalRecord = proposal
-  store.transaction(() => {
-    acceptedProposal = store.recordProposalHumanDecision(proposal.id, 'accepted')
-    store.setRunWinnerProposal(runId, proposal.id)
-  })
-
-  emit({
-    type: 'proposal_evaluated',
-    runId,
-    timestamp: completedAt,
-    proposal: acceptedProposal,
-    verdict: 'accepted',
-  })
-
-  const promotionTarget = describePromotionTarget(finalized.promotion)
-  const channel = resolveChatChannelForAgent(store, runId, agent)
-  if (channel !== null) {
-    const bodyParts = [acceptedProposal.summary.trim()]
-    if (promotionTarget !== undefined) {
-      bodyParts.push('', `Promoted: ${promotionTarget}`)
-    }
-    bodyParts.push(`Report: ${finalized.reportPath}`)
-    if (acceptedProposal.artifacts.length > 0) {
-      bodyParts.push(`Artifacts: ${acceptedProposal.artifacts.join(', ')}`)
-    }
-
-    const posted = store.postChannelMessage({
-      runId,
-      channelId: channel.id,
-      senderAgentId: agent.id,
-      senderLabel: `${agent.id} (${agent.profileName})`,
-      body: bodyParts.join('\n'),
-      metadata: {
-        kind: 'deliverable_ready',
-        nonWake: true,
-        proposalId: acceptedProposal.id,
-        agentId: agent.id,
-        checkpointNumber,
-        reportPath: finalized.reportPath,
-        ...(promotionTarget !== undefined ? { promotionTarget } : {}),
-        ...(acceptedProposal.artifacts.length > 0 ? { artifacts: acceptedProposal.artifacts } : {}),
-      },
-      markReadForSender: true,
-    })
-
-    emit({
-      type: 'message_posted',
-      runId,
-      timestamp: completedAt,
-      message: posted,
-      channelKind: channel.kind,
-      channelName: channel.name,
-    })
-  }
-
-  const composedFrom = collectComposedSourceBranches(store, runId, agent.id)
-
-  store.appendEvent({
-    runId,
-    agentId: agent.id,
-    kind: 'deliverable_ready',
-    payload: {
-      proposalId: acceptedProposal.id,
-      agentId: agent.id,
-      checkpointNumber,
-      reportPath: finalized.reportPath,
-      ...(composedFrom.length > 0 ? { composedFrom } : {}),
-      ...(promotionTarget !== undefined ? { promotionTarget } : {}),
-      ...(finalized.promotion?.mode === 'repo'
-        ? {
-            branchName: finalized.promotion.branchName,
-            patchPath: finalized.promotion.patchPath,
-            diffStats: {
-              filesChanged: finalized.promotion.diffStats.filesChanged,
-              insertions: finalized.promotion.diffStats.insertions,
-              deletions: finalized.promotion.diffStats.deletions,
-              files: finalized.promotion.diffStats.changedFiles,
-            },
-          }
-        : {}),
-    },
-  })
-
-  watchdog.ignoreProposals([acceptedProposal.id])
-  flushSqliteWal(store)
-
-  emit({
-    type: 'deliverable_ready',
-    runId,
-    timestamp: completedAt,
-    proposal: acceptedProposal,
-    agent,
-    promotion: finalized.promotion,
-    reportPath: finalized.reportPath,
-    checkpointNumber,
-  })
-
-  if (isLeadCoordinatorAgent(agent)) {
-    setLeadWaitingHuman('deliverable_ready')
-  }
-
-  return {
-    ok: true,
-    promotion: finalized.promotion,
-    reportPath: finalized.reportPath,
-  }
 }

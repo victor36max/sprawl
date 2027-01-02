@@ -654,6 +654,7 @@ export interface InspectorPaneCallbacks {
   readonly onSelectPane: (pane: NarrowPane) => void
   readonly onToggleStreamVerbose?: () => void
   readonly onResultAction?: (action: ResultFooterAction) => void
+  readonly onSelectQuestionOption?: (questionId: string, optionIndex: number, label: string) => void
   readonly onStoryBeatClick?: (target: StoryBeatTarget) => void
   readonly getMinBodyRows?: () => number
   readonly nowMs?: () => number
@@ -742,6 +743,9 @@ export class InspectorPane {
       nowMs,
       onJumpToStream: () => callbacks.onSelectPane('stream'),
       onOpenResult: () => callbacks.onSelectPane('result'),
+      ...(callbacks.onSelectQuestionOption !== undefined
+        ? { onSelectQuestionOption: callbacks.onSelectQuestionOption }
+        : {}),
       ...(callbacks.onStoryBeatClick !== undefined
         ? { onStoryBeatClick: callbacks.onStoryBeatClick }
         : {}),
