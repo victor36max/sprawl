@@ -5,6 +5,7 @@ import {
   type TuiMouseEventResult,
   visibleWidth,
 } from '@earendil-works/pi-tui'
+import { SPRAWL_MARK } from './brand'
 import {
   alignLeftRightWithHits,
   findHitAt,
@@ -26,16 +27,65 @@ import {
   isCapsReached,
   isTerminalAgentStatus,
   isTerminalRunStatus,
+  MEDIUM_BREAKPOINT,
   resolveViewportBreakpoint,
 } from './types'
+
+const MASTHEAD_MIN_ROWS = 24
+
+export function mastheadRows(width: number, height: number): 1 | 3 {
+  return width >= MEDIUM_BREAKPOINT && height >= MASTHEAD_MIN_ROWS ? SPRAWL_MARK.compact.length : 1
+}
+
+export function renderMasthead(
+  theme: ExposureTheme,
+  width: number,
+  rows: 1 | 3,
+  title: string,
+  status: string,
+  badge = '',
+): readonly string[] {
+  const brand = theme.style('SPRAWL', 'Z10', undefined, { bold: true })
+  const separator = width < MEDIUM_BREAKPOINT ? ' ' : ` ${theme.style('·', 'Z6')} `
+  if (rows === 1) {
+    // Drop the run ID before sacrificing the read-only indicator.
+    const room = width - visibleWidth(status) - visibleWidth(badge) - 1
+    const titleRoom = room - visibleWidth(brand) - visibleWidth(separator) - 1
+    const label = titleRoom > 0 ? separator + truncateToWidth(title, titleRoom, '…') : ''
+    const left = room >= visibleWidth(brand) + 1 ? ` ${brand}${label}${badge}` : badge.trimStart()
+    return [theme.alignLeftRight(left, status, width, 'Z2')]
+  }
+
+  const [top, middle, bottom] = SPRAWL_MARK.compact
+  const mark = (line: string): string => ` ${theme.style(line, 'Z10')}`
+  const prefix = `${mark(middle)}  ${brand}${separator}`
+  const heading =
+    prefix + truncateToWidth(title, width - visibleWidth(prefix + badge) - 1, '…') + badge
+  // A long run ID or busy status line can use the space beside the lower stroke.
+  const wrap = visibleWidth(heading) + visibleWidth(status) + 1 > width
+  const lowerStatus = wrap
+    ? truncateToWidth(status, width - visibleWidth(mark(bottom)) - 2, '…')
+    : ''
+  return [
+    theme.paintLine(mark(top), width, 'Z2'),
+    theme.alignLeftRight(heading, wrap ? '' : status, width, 'Z2'),
+    theme.alignLeftRight(mark(bottom), lowerStatus, width, 'Z2'),
+  ]
+}
 
 export class TopZoneStripComponent implements Component {
   private state: ExposureState
   private readonly theme: ExposureTheme
+  private readonly getViewportRows: () => number
   private cachedWidth: number | undefined
   private cachedLines: readonly string[] | undefined
 
-  constructor(state: ExposureState, theme: ExposureTheme) {
+  constructor(
+    state: ExposureState,
+    theme: ExposureTheme,
+    getViewportRows: () => number = () => MASTHEAD_MIN_ROWS,
+  ) {
+    this.getViewportRows = getViewportRows
     this.state = state
     this.theme = theme
   }
@@ -55,7 +105,8 @@ export class TopZoneStripComponent implements Component {
 
   render(width: number): readonly string[] {
     const safeWidth = Math.max(1, Math.floor(width))
-    if (this.cachedLines !== undefined && this.cachedWidth === safeWidth) {
+    const rows = mastheadRows(safeWidth, this.getViewportRows())
+    if (this.cachedLines?.length === rows && this.cachedWidth === safeWidth) {
       return this.cachedLines
     }
 
@@ -73,130 +124,52 @@ export class TopZoneStripComponent implements Component {
           : theme.style(' NEEDS INPUT ', 'Z10', 'Z5', { bold: true })
         : theme.filtrationPill('NEEDS INPUT')
       : ''
-    const capTag = capped ? ` ${theme.style('[CAP]', 'Z10', 'Z5', { bold: true })}` : ''
+    const capTag = capped ? theme.style('[CAP]', 'Z10', 'Z5', { bold: true }) : ''
     const inspectTag = state.readOnly
       ? ` ${theme.style('[INSPECT]', 'Z10', 'Z5', { bold: true })}`
       : ''
-    const compactBrand = ` ${theme.style('SPRAWL', 'Z10', undefined, { bold: true })}`
-    const usageTelemetry = formatCompactUsageTelemetry(state.usage)
-
-    let line: string
+    const ratio = theme.style(slotRatio, 'Z10', undefined, { bold: true })
+    const slots = `${gauge} ${ratio}`
+    // Allow status to occupy the bottom row beside the mark, or leave space
+    // for the wordmark and read-only badge in a single-row header.
+    const budget =
+      safeWidth -
+      visibleWidth(rows === 3 ? ` ${SPRAWL_MARK.compact[2]}  ` : ` SPRAWL${inspectTag} `)
+    let right: string
     if (breakpoint === 'narrow') {
-      const needsInputPrefix = needsInputPill.length > 0 ? `${needsInputPill} ` : ''
-      const right = `${needsInputPrefix}${gauge} ${theme.style(slotRatio, 'Z10', undefined, { bold: true })}${capTag} `
-      const left = this.buildLeft(
-        `${compactBrand} `,
-        compactBrand,
-        (runId) => theme.style(runId, 'Z9'),
-        inspectTag,
-        right,
-        safeWidth,
-      )
-      line = theme.alignLeftRight(left, right, safeWidth, 'Z2')
-    } else if (breakpoint === 'medium') {
-      const buildMediumRight = (usagePart?: string): string => {
-        const parts: string[] = []
-        if (needsInputPill.length > 0) {
-          parts.push(needsInputPill)
-        }
-        parts.push(
-          `${theme.style('ACTIVE', 'Z8')} ${gauge} ${theme.style(slotRatio, 'Z10', undefined, { bold: true })}`,
-          `${theme.style('AGENTS', 'Z8')} ${theme.style(`${String(liveNodes)}/${String(state.maxAgents)}`, 'Z10', undefined, { bold: true })}`,
-        )
-        if (usagePart !== undefined) {
-          parts.push(theme.style(usagePart, 'Z9'))
-        }
-        if (capped) {
-          parts.push(theme.style('[CAP]', 'Z10', 'Z5', { bold: true }))
-        }
-        parts.push(theme.style(state.elapsedLabel, 'Z9'))
-        return `${parts.join('  ')} `
-      }
-      let right = buildMediumRight(usageTelemetry)
-      if (usageTelemetry !== undefined && visibleWidth(right) > safeWidth - 18) {
-        const compactTokens =
-          state.usage !== undefined && state.usage.totalTokens > 0
-            ? `${formatCompactTokenCount(state.usage.totalTokens)} tok`
-            : undefined
-        const fallbackRight = buildMediumRight(compactTokens)
-        right =
-          visibleWidth(fallbackRight) <= safeWidth - 18
-            ? fallbackRight
-            : buildMediumRight(undefined)
-      }
-      const left = this.buildLeft(
-        ` ${theme.zoneSwatch()} ${theme.style('SPRAWL', 'Z10', undefined, { bold: true })} ${theme.style('·', 'Z6')} `,
-        compactBrand,
-        (runId) => theme.style(runId, 'Z10'),
-        inspectTag,
-        right,
-        safeWidth,
-      )
-      line = theme.alignLeftRight(left, right, safeWidth, 'Z2')
+      const compact = (slotText: string): string =>
+        [needsInputPill, slotText, capTag].filter(Boolean).join(' ') + ' '
+      right = compact(slots)
+      if (visibleWidth(right) > budget) right = compact(ratio)
     } else {
-      const parts: string[] = []
-      if (needsInputPill.length > 0) {
-        parts.push(needsInputPill)
+      const active = `${theme.style('ACTIVE', 'Z8')} ${slots}`
+      const agents = `${theme.style('AGENTS', 'Z8')} ${theme.style(`${String(liveNodes)}/${String(state.maxAgents)}`, 'Z10', undefined, { bold: true })}`
+      const depth =
+        breakpoint === 'wide'
+          ? `${theme.style('DEPTH', 'Z8')} ${theme.style(`${String(state.currentDepth)}/${String(state.maxDepth)}`, 'Z10', undefined, { bold: true })}`
+          : ''
+      const elapsed = theme.style(state.elapsedLabel, 'Z9')
+      const status = (usage: string, gap: string, activity = active): string =>
+        [needsInputPill, activity, agents, depth, theme.style(usage, 'Z9'), capTag, elapsed]
+          .filter(Boolean)
+          .join(gap) + ' '
+
+      const telemetry = formatCompactUsageTelemetry(state.usage) ?? ''
+      right = status(telemetry, breakpoint === 'wide' ? '   ' : '  ')
+      if (visibleWidth(right) > budget) right = status(telemetry, ' ')
+      if (visibleWidth(right) > budget && state.usage && state.usage.totalTokens > 0) {
+        right = status(`${formatCompactTokenCount(state.usage.totalTokens)} tok`, ' ')
       }
-      parts.push(
-        `${theme.style('ACTIVE', 'Z8')} ${gauge} ${theme.style(slotRatio, 'Z10', undefined, { bold: true })}`,
-        `${theme.style('AGENTS', 'Z8')} ${theme.style(`${String(liveNodes)}/${String(state.maxAgents)}`, 'Z10', undefined, { bold: true })}`,
-        `${theme.style('DEPTH', 'Z8')} ${theme.style(`${String(state.currentDepth)}/${String(state.maxDepth)}`, 'Z10', undefined, { bold: true })}`,
-      )
-      if (usageTelemetry !== undefined) {
-        parts.push(theme.style(usageTelemetry, 'Z9'))
-      }
-      if (capped) {
-        parts.push(theme.style('[CAP]', 'Z10', 'Z5', { bold: true }))
-      }
-      parts.push(theme.style(state.elapsedLabel, 'Z9'))
-      const wideRight = `${parts.join('   ')} `
-      const right = visibleWidth(wideRight) > safeWidth - 22 ? `${parts.join('  ')} ` : wideRight
-      const left = this.buildLeft(
-        ` ${theme.zoneSwatch()}  ${theme.style('SPRAWL', 'Z10', undefined, { bold: true })} ${theme.style('·', 'Z6')} `,
-        compactBrand,
-        (runId) => theme.style(runId, 'Z10', undefined, { bold: true }),
-        inspectTag,
-        right,
-        safeWidth,
-      )
-      line = theme.alignLeftRight(left, right, safeWidth, 'Z2')
+      if (visibleWidth(right) > budget) right = status('', ' ')
+      if (visibleWidth(right) > budget) right = status('', ' ', slots)
     }
 
     this.cachedWidth = safeWidth
-    this.cachedLines = [line]
+    const title = theme.style(state.runId, breakpoint === 'narrow' ? 'Z9' : 'Z10', undefined, {
+      bold: breakpoint === 'wide',
+    })
+    this.cachedLines = renderMasthead(theme, safeWidth, rows, title, right, inspectTag)
     return this.cachedLines
-  }
-
-  private buildLeft(
-    prefix: string,
-    compactBrand: string,
-    runIdStyle: (runId: string) => string,
-    inspectTag: string,
-    right: string,
-    safeWidth: number,
-  ): string {
-    if (inspectTag.length === 0) {
-      return `${prefix}${runIdStyle(this.state.runId)}`
-    }
-    const maxLeftWidth = Math.max(0, safeWidth - visibleWidth(right) - 1)
-    const inspectWidth = visibleWidth(inspectTag)
-    const runIdBudget = maxLeftWidth - visibleWidth(prefix) - inspectWidth
-    if (runIdBudget >= 1) {
-      const fittedRunId = truncateToWidth(this.state.runId, runIdBudget, '…', false)
-      return `${prefix}${runIdStyle(fittedRunId)}${inspectTag}`
-    }
-
-    const compactBrandWidth = visibleWidth(compactBrand)
-    const compactRunIdBudget = maxLeftWidth - compactBrandWidth - 1 - inspectWidth
-    if (compactRunIdBudget >= 1) {
-      const fittedRunId = truncateToWidth(this.state.runId, compactRunIdBudget, '…', false)
-      return `${compactBrand} ${runIdStyle(fittedRunId)}${inspectTag}`
-    }
-    if (maxLeftWidth >= compactBrandWidth + inspectWidth) {
-      return `${compactBrand}${inspectTag}`
-    }
-    return inspectTag.trimStart()
   }
 }
 

@@ -1,5 +1,6 @@
 import { colorToRgb, stripTerminalSequences, visibleWidth } from '@earendil-works/pi-tui'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { SPRAWL_MARK } from './brand'
 import { ExposureRecordTui } from './exposure-app'
 import { createExposureTheme } from './theme'
 import type { ExposureState, SteerTarget } from './types'
@@ -227,6 +228,44 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
     }
   })
 
+  it('keeps the composer and urgency band usable across live masthead resizes', () => {
+    const terminal = new VirtualTerminal({ columns: 90, rows: 24 })
+    const app = new ExposureRecordTui({
+      state: createRunningState({
+        urgency: { kind: 'critical_stall', agentId: 'a1.2', summary: 'Stalled' },
+      }),
+      terminal,
+      themeOptions: { color: 'none' },
+    })
+    app.start()
+    try {
+      terminal.sendInput('z')
+      for (const [width, height, headerRows] of [
+        [90, 24, 3],
+        [90, 23, 1],
+        [60, 24, 1],
+        [140, 30, 3],
+      ] as const) {
+        terminal.resize(width, height)
+        app.tui.renderNow()
+        const lines = app.tui.getScreenLines().map(stripTerminalSequences)
+        expect(lines).toHaveLength(height)
+        expect(lines[headerRows]).toContain('STALLED')
+        expect(lines[height - 4]).toContain('To: a0')
+        expect(app.getComposerText()).toBe('z')
+        expect(app.getFocusMode()).toBe('composer')
+        if (headerRows === 3) {
+          expect(lines[1]).toContain(SPRAWL_MARK.compact[1])
+          expect(lines.filter((line) => line.includes('│'))).toHaveLength(height - headerRows - 5)
+        } else {
+          expect(lines[0]).toContain('SPRAWL')
+        }
+      }
+    } finally {
+      app.stop(false)
+    }
+  })
+
   it('allocates ~36% left pane (38-56 cols) and Wide tab labels at 110, 120, and 140 cols', () => {
     const state = createRunningState()
     for (const { width, expectedLeft } of [
@@ -241,7 +280,7 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
         themeOptions: { color: 'none' },
       })
       const frame = app.renderFrame(width, 28)
-      const tabRow = stripTerminalSequences(frame[1] ?? '')
+      const tabRow = stripTerminalSequences(frame[3] ?? '')
       const dividerCol = tabRow.indexOf('│')
       expect(dividerCol).toBe(expectedLeft)
       expect(dividerCol).toBeGreaterThanOrEqual(38)
@@ -962,14 +1001,14 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
     const countDividerRows = (): number => {
       app.tui.renderNow()
       const screen = app.tui.getScreenLines().map(stripTerminalSequences)
-      // Workspace sits between TopZoneStrip + UrgencyBand (rows 0..1) and bottom rail (last row)
-      return screen.slice(2, -1).filter((line) => line.includes('│')).length
+      // Three masthead rows and one urgency row precede the workspace.
+      return screen.slice(4, -1).filter((line) => line.includes('│')).length
     }
 
     app.start()
     const dockedDividerRows = countDividerRows()
-    // Interactive mode always shows the 3-row Composer Dock above the bottom rail (25 - 3 = 22)
-    expect(dockedDividerRows).toBe(22)
+    // Interactive mode always shows the 3-row Composer Dock above the bottom rail (23 - 3 = 20)
+    expect(dockedDividerRows).toBe(20)
 
     // 1. Composer accepts direct steering message cleanly
     for (const ch of '@global normal steer') {
@@ -993,7 +1032,7 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
     app.tui.renderNow()
     expect(app.isSettingsOverlayOpen()).toBe(false)
     expect(app.getComposerDock().isVisible()).toBe(false)
-    expect(countDividerRows()).toBe(25)
+    expect(countDividerRows()).toBe(23)
     expect(terminal.getCombinedOutput()).not.toContain('\u001b[2J')
 
     const beforeNav = app.getSelectedAgentId()
@@ -2156,16 +2195,18 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
     // 1. Urgency band clicks: agent ID selects a1.2 (composer stays addressed to a0!), [x] Expand expands a1.2, [s] Steer targets a1.2
     expect(app.getSelectedAgentId()).toBe('a1')
     expect(app.getComposerTarget()).toBe('a0')
-    clickNeedleOnScreen(term, app.tui.getScreenLines(), 'a1.2', (r) => r === 1)
+    const urgencyRow = app.tui.getScreenLines().findIndex((line) => line.includes('STALLED'))
+    expect(urgencyRow).toBe(3)
+    clickNeedleOnScreen(term, app.tui.getScreenLines(), 'a1.2', (r) => r === urgencyRow)
     app.tui.renderNow()
     expect(app.getSelectedAgentId()).toBe('a1.2')
     expect(app.getComposerTarget()).toBe('a0')
 
-    clickNeedleOnScreen(term, app.tui.getScreenLines(), '[x] Expand', (r) => r === 1)
+    clickNeedleOnScreen(term, app.tui.getScreenLines(), '[x] Expand', (r) => r === urgencyRow)
     app.tui.renderNow()
     expect(expanded).toEqual(['a1.2'])
 
-    clickNeedleOnScreen(term, app.tui.getScreenLines(), '[s] Steer', (r) => r === 1)
+    clickNeedleOnScreen(term, app.tui.getScreenLines(), '[s] Steer', (r) => r === urgencyRow)
     app.tui.renderNow()
     expect(app.getFocusMode()).toBe('composer')
     expect(app.getComposerTarget()).toBe('a1.2')
@@ -2843,7 +2884,8 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
             expect(line).not.toContain('\u001b[48;')
           }
         }
-        const topPlain = stripTerminalSequences(frame[0] ?? '')
+        const headerRows = vp.w >= 80 ? 3 : 1
+        const topPlain = frame.slice(0, headerRows).map(stripTerminalSequences).join('\n')
         const fullPlain = frame.map(stripTerminalSequences).join('\n')
         if (vp.w >= 90) {
           expect(topPlain).toContain('182k tok · $1.42')
@@ -2880,9 +2922,12 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
               expect(line).not.toContain('\u001b[48;')
             }
           }
-          const resultTopPlain = stripTerminalSequences(resultLines[0] ?? '')
+          const resultTopPlain = resultLines
+            .slice(0, headerRows)
+            .map(stripTerminalSequences)
+            .join('\n')
           const resultPaneText = resultLines
-            .slice(1)
+            .slice(headerRows)
             .map((line) => {
               const plain = stripTerminalSequences(line)
               if (vp.w >= 90) {

@@ -54,7 +54,7 @@ components:
     backgroundColor: '{colors.zone-2}'
     textColor: '{colors.zone-10}'
     typography: '{typography.tabular}'
-    height: '1 row'
+    height: '3 rows at 80×24 or larger, otherwise 1 row'
   urgency-band:
     backgroundColor: '{colors.gate-bg}'
     textColor: '{colors.zone-10}'

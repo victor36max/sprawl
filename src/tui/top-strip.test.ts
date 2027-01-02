@@ -1,5 +1,6 @@
 import { colorToRgb, stripTerminalSequences, visibleWidth } from '@earendil-works/pi-tui'
 import { describe, expect, it } from 'vitest'
+import { SPRAWL_MARK } from './brand'
 import { createExposureTheme } from './theme'
 import { TopZoneStripComponent, UrgencyBandComponent, VerticalDividerComponent } from './top-strip'
 import type { ExposureState } from './types'
@@ -26,16 +27,28 @@ function makeState(overrides: Partial<ExposureState> = {}): ExposureState {
   }
 }
 
+function renderStrip(strip: TopZoneStripComponent, width: number): string {
+  const lines = strip.render(width)
+  for (const line of lines) {
+    expect(visibleWidth(line)).toBe(width)
+  }
+  return lines.join('\n')
+}
+
 describe('TopZoneStripComponent & UrgencyBandComponent', () => {
   it('renders wide, medium, and narrow top zone strip without width overflow', () => {
     const theme = createExposureTheme({ color: 'truecolor' })
     const strip = new TopZoneStripComponent(makeState(), theme)
 
     for (const width of [140, 90, 60]) {
-      const lines = strip.render(width)
-      expect(lines).toHaveLength(1)
-      expect(visibleWidth(lines[0] ?? '')).toBeLessThanOrEqual(width)
-      const plain = stripTerminalSequences(lines[0] ?? '')
+      const plain = stripTerminalSequences(renderStrip(strip, width))
+      const lines = plain.split('\n')
+      expect(lines).toHaveLength(width >= 80 ? 3 : 1)
+      if (width >= 80) {
+        SPRAWL_MARK.compact.forEach((stroke, index) => {
+          expect(lines[index]?.startsWith(` ${stroke}`)).toBe(true)
+        })
+      }
       expect(plain).toContain('SPRAWL')
       expect(plain).toContain('8f3a')
       expect(plain).toContain('▓▓▓▓░░')
@@ -47,38 +60,74 @@ describe('TopZoneStripComponent & UrgencyBandComponent', () => {
     expect(strip.render(140)).toBe(first)
 
     // Wide shows DEPTH and elapsed; Medium shows AGENTS and elapsed; Narrow collapses gracefully
-    const widePlain = stripTerminalSequences(strip.render(140)[0] ?? '')
+    const widePlain = stripTerminalSequences(renderStrip(strip, 140))
     expect(widePlain).toContain('ACTIVE')
     expect(widePlain).toContain('AGENTS 9/20')
     expect(widePlain).toContain('DEPTH 2/3')
     expect(widePlain).toContain('42m 18s')
 
-    const mediumPlain = stripTerminalSequences(strip.render(90)[0] ?? '')
+    const mediumPlain = stripTerminalSequences(renderStrip(strip, 90))
     expect(mediumPlain).toContain('ACTIVE')
     expect(mediumPlain).toContain('AGENTS 9/20')
     expect(mediumPlain).toContain('42m 18s')
     expect(mediumPlain).not.toContain('DEPTH')
 
-    const narrowPlain = stripTerminalSequences(strip.render(60)[0] ?? '')
+    const narrowPlain = stripTerminalSequences(renderStrip(strip, 60))
     expect(narrowPlain).not.toContain('DEPTH')
     expect(narrowPlain).not.toContain('AGENTS')
+  })
+
+  it('fits crowded status and read-only indicators when resizing through the masthead cutoff', () => {
+    const state = makeState({
+      runId: 'run-20261230-171713-7325',
+      readOnly: true,
+      leadWaitingReason: 'user_question',
+      activeSlots: 12,
+      maxConcurrent: 12,
+      totalNodes: 100,
+      maxAgents: 100,
+      elapsedLabel: '1h 13m 39s',
+      usage: { tokensIn: 120_000, tokensOut: 62_000, totalTokens: 182_000, costUsd: 1.42 },
+    })
+    for (const color of ['truecolor', 'none'] as const) {
+      let height = 24
+      const strip = new TopZoneStripComponent(state, createExposureTheme({ color }), () => height)
+      for (const width of [60, 80, 90, 110, 140]) {
+        for (height of [24, 23, 24]) {
+          const text = stripTerminalSequences(renderStrip(strip, width))
+          expect(text).toContain('SPRAWL')
+          expect(text).toContain('[INSPECT]')
+          expect(text).toContain('NEEDS INPUT')
+          expect(text).toContain('[CAP]')
+          expect(text).toContain('12/12')
+          if (width >= 80) {
+            expect(text).toContain('AGENTS 100/100')
+            expect(text).toContain('1h 13m 39s')
+          }
+          if (width >= 80 && height >= 24) {
+            expect(text).toContain(state.runId)
+            expect(strip.render(width)).toHaveLength(3)
+          } else {
+            expect(strip.render(width)).toHaveLength(1)
+          }
+        }
+      }
+    }
   })
 
   it('shows [CAP] badge when caps are reached', () => {
     const theme = createExposureTheme({ color: 'none' })
     const strip = new TopZoneStripComponent(makeState({ totalNodes: 20, maxAgents: 20 }), theme)
     for (const width of [140, 90, 60]) {
-      const plain = strip.render(width)[0] ?? ''
+      const plain = renderStrip(strip, width)
       expect(plain).toContain('[CAP]')
-      expect(visibleWidth(plain)).toBeLessThanOrEqual(width)
     }
 
     // Live non-terminal agent count drives AGENTS X/Y and clears [CAP] when completed/pruned children free slots
     strip.setState(makeState({ totalNodes: 8, liveNodes: 2, maxAgents: 4 }))
     for (const width of [140, 90, 60]) {
-      const plain = strip.render(width)[0] ?? ''
+      const plain = renderStrip(strip, width)
       expect(plain).not.toContain('[CAP]')
-      expect(visibleWidth(plain)).toBeLessThanOrEqual(width)
       if (width >= 90) {
         expect(plain).toContain('AGENTS 2/4')
       }
@@ -141,8 +190,7 @@ describe('TopZoneStripComponent & UrgencyBandComponent', () => {
     const strip = new TopZoneStripComponent(readOnlyState, theme)
     const band = new UrgencyBandComponent(readOnlyState, theme)
     for (const width of [60, 90, 140]) {
-      const stripLine = strip.render(width)[0] ?? ''
-      expect(visibleWidth(stripLine)).toBeLessThanOrEqual(width)
+      const stripLine = renderStrip(strip, width)
       expect(stripTerminalSequences(stripLine)).toContain('[INSPECT]')
 
       const bandLine = band.render(width)[0] ?? ''
@@ -404,8 +452,7 @@ describe('TopZoneStripComponent & UrgencyBandComponent', () => {
         )
 
         for (const width of [60, 80, 90, 140]) {
-          const line = strip.render(width)[0] ?? ''
-          expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+          const line = renderStrip(strip, width)
           const plain = stripTerminalSequences(line)
           expect(plain).toContain('SPRAWL')
           expect(plain).toContain('[INSPECT]')
@@ -432,8 +479,7 @@ describe('TopZoneStripComponent & UrgencyBandComponent', () => {
       }),
       theme,
     )
-    const line = strip.render(38)[0] ?? ''
-    expect(visibleWidth(line)).toBeLessThanOrEqual(38)
+    const line = renderStrip(strip, 38)
     expect(line).toContain('[INSPECT]')
   })
 
@@ -573,10 +619,8 @@ describe('TopZoneStripComponent & UrgencyBandComponent', () => {
       const subStrip = new TopZoneStripComponent(subscriptionState, theme)
 
       for (const width of [140, 110, 90, 80, 60]) {
-        const meteredLine = meteredStrip.render(width)[0] ?? ''
-        const subLine = subStrip.render(width)[0] ?? ''
-        expect(visibleWidth(meteredLine)).toBeLessThanOrEqual(width)
-        expect(visibleWidth(subLine)).toBeLessThanOrEqual(width)
+        const meteredLine = renderStrip(meteredStrip, width)
+        const subLine = renderStrip(subStrip, width)
         if (themeOpts.color === 'none') {
           expect(meteredLine).not.toContain('\u001b[')
           expect(subLine).not.toContain('\u001b[')
@@ -613,8 +657,7 @@ describe('TopZoneStripComponent & UrgencyBandComponent', () => {
       const theme = createExposureTheme({ color })
       const strip = new TopZoneStripComponent(waitingState, theme)
       for (const width of [60, 90, 140]) {
-        const line = strip.render(width)[0] ?? ''
-        expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+        const line = renderStrip(strip, width)
         const plain = stripTerminalSequences(line)
         expect(plain).toContain(color === 'none' ? '[NEEDS INPUT]' : 'NEEDS INPUT')
       }
@@ -631,7 +674,7 @@ describe('TopZoneStripComponent & UrgencyBandComponent', () => {
       truecolorTheme,
     )
     for (const width of [60, 90, 140]) {
-      const line = readOnlyStrip.render(width)[0] ?? ''
+      const line = renderStrip(readOnlyStrip, width)
       expect(line).not.toContain(filtrationRgb)
       expect(stripTerminalSequences(line)).toContain('NEEDS INPUT')
     }
@@ -642,8 +685,7 @@ describe('TopZoneStripComponent & UrgencyBandComponent', () => {
         truecolorTheme,
       )
       for (const width of [60, 90, 140]) {
-        const line = terminalStrip.render(width)[0] ?? ''
-        expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+        const line = renderStrip(terminalStrip, width)
         expect(line).not.toContain(filtrationRgb)
         expect(stripTerminalSequences(line)).not.toContain('NEEDS INPUT')
       }

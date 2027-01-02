@@ -4,6 +4,12 @@
 
 Sprawl automatically detects Claude Code, Codex, Grok CLI, Antigravity (`agy`), Pi, and OpenCode on your `PATH`. You can also configure custom ACP and shell harnesses.
 
+**Why did one checkout trigger two charges?** The real Sprawl TUI shows agents investigating a simulated incident. A US worker crashed after taking payment, and an EU worker replayed the job.
+
+[![Open the full-size Sprawl Agent Tree and messages comparing the checkout logs with the worker crash and regional failover.](site/assets/agent-tree.png)](site/assets/agent-tree.png?raw=true)
+
+[Open full size](site/assets/agent-tree.png?raw=true) · [Read the transcript](site/assets/agent-tree.txt) · [Follow the investigation](https://victor36max.github.io/sprawl/#example)
+
 <details>
 <summary>How a run works</summary>
 

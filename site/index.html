@@ -81,77 +81,119 @@
       </div>
 
       <section class="example wrap" id="example" aria-labelledby="question">
-        <h2 id="question">Why did one click trigger two charges?</h2>
-        <div class="strip">
+        <h2 id="question">Why did one checkout trigger two charges?</h2>
+        <figure class="capture">
+          <figcaption>
+            <span>Real Sprawl TUI · Simulated incident</span>
+            <a
+              class="enlarge"
+              href="./assets/agent-tree.png"
+              aria-label="Full size Sprawl TUI screenshot"
+            >
+              Full size
+              <svg aria-hidden="true" viewBox="0 0 16 16"><path d="M3 13 13 3M4 3h9v9" /></svg>
+            </a>
+            <a href="#walkthrough">
+              Walkthrough
+              <svg aria-hidden="true" viewBox="0 0 16 16"><path d="M8 1v13M2 8l6 6 6-6" /></svg>
+            </a>
+          </figcaption>
+          <img
+            src="./assets/agent-tree.png"
+            width="2560"
+            height="1848"
+            loading="lazy"
+            alt="Sprawl’s Agent Tree shows 13 agents. Six messages in #findings trace a US worker crash and a replay in the EU."
+          />
+        </figure>
+        <details class="transcript">
+          <summary>Read the transcript</summary>
+          <pre><!-- agent-tree.txt --></pre>
+          <a href="./assets/agent-tree.txt">
+            Open as plain text
+            <svg aria-hidden="true" viewBox="0 0 16 16"><path d="M3 13 13 3M4 3h9v9" /></svg>
+          </a>
+        </details>
+        <div class="strip" id="walkthrough">
           <span class="swatch" aria-hidden="true"></span>
-          Example run
+          Walkthrough
           <span class="hint" hidden>Choose a step</span>
         </div>
         <div class="run">
           <div role="tablist" aria-label="Example run steps" aria-orientation="vertical" hidden>
-            <button role="tab" id="lead" aria-controls="start">
-              <span aria-hidden="true">▒▒</span> a0 Lead <small>Start</small>
-            </button>
             <button role="tab" id="client" aria-controls="click">
-              <span aria-hidden="true">├─ ▒▒</span> a1 Codex <small>Checkout</small>
+              <span>#f1</span> a1 Codex <small>Checkout</small>
             </button>
             <button role="tab" id="worker" aria-controls="retry">
-              <span aria-hidden="true">├─ ▒▒</span> a2 Claude Code <small>Worker</small>
+              <span>#f2</span> a2 Claude Code <small>Worker</small>
+            </button>
+            <button role="tab" id="region" aria-controls="failover">
+              <span>#f3</span> a3 Grok <small>Failover</small>
             </button>
             <button role="tab" id="rival" aria-controls="crash">
-              <span aria-hidden="true">└─ ╳╳</span> a3 Pi <small>Challenge</small>
+              <span>#f4</span> a4 Pi <small>Challenge</small>
+            </button>
+            <button role="tab" id="synthesis" aria-controls="fix">
+              <span>#f5</span> a5 OpenCode <small>Fix</small>
             </button>
             <button role="tab" id="finish" aria-controls="result">
-              <span aria-hidden="true">▓▓</span> a0 Lead <small>Result</small>
+              <span>#f6</span> a0 Lead <small>Result</small>
             </button>
           </div>
           <div class="record">
-            <section id="start">
-              <code>Chat · a0 Lead</code>
-              <h3>Two charges, one order.</h3>
-              <p>
-                Codex will trace checkout requests. Claude Code will replay the payment job. Each
-                gets a separate Git worktree so they can change the code independently.
-              </p>
-              <samp>You › Check the deploy logs. A worker restarted.</samp>
-            </section>
             <section id="click">
-              <code>#dead-ends · a1 Codex</code>
+              <code>#findings · a1 Codex</code>
               <h3>Checkout sent one request.</h3>
               <p>
-                The browser trace and server log agree. I posted the evidence so the other agents
-                can rule out a double click and focus on the worker.
+                Pi traced the click while Antigravity checked the API. Both saw one checkout for
+                order 42. I shared the finding so Claude Code and Grok could follow the payment job.
               </p>
-              <samp>order 42 · 1 POST /checkout · 1 job queued</samp>
+              <samp>order 42 · 1 POST /checkout · job 7</samp>
             </section>
             <section id="retry">
               <code>#findings · a2 Claude Code</code>
-              <h3>The worker picked up the job twice.</h3>
+              <h3>A paid flag stops a normal retry.</h3>
               <p>
-                The deploy interrupted the first attempt. I added a check to skip orders already
-                marked paid. A normal retry now passes.
+                I marked the order paid once the bank accepted the charge. When I replayed job 7,
+                the worker saw the flag and skipped the payment. I asked Pi to try to break it.
               </p>
-              <samp>PASS · retry after saving payment</samp>
+              <samp>PASS · replay after save · 1 charge</samp>
+            </section>
+            <section id="failover">
+              <code>#findings · a3 Grok</code>
+              <h3>The payment key changed at failover.</h3>
+              <p>
+                When the EU took over from the US, the same job reached the bank with a new region
+                prefix. To the bank, the two requests looked like separate payments.
+              </p>
+              <samp>job 7 · US key us-7 · EU key eu-7</samp>
             </section>
             <section id="crash">
-              <code>#findings · a3 Pi · Falsifier</code>
-              <h3>The fix fails if the worker crashes.</h3>
+              <code>#findings · a4 Pi · Falsifier</code>
+              <h3>The worker can crash before it saves the flag.</h3>
               <p>
-                I killed the worker after the provider took payment but before the database recorded
-                it. On restart, the order still looked unpaid. The new check let a second charge
-                through.
+                I stopped the US worker just after the bank accepted the charge. The EU worker
+                replayed job 7, saw an unpaid order and charged it again.
               </p>
               <samp>FAIL · crash before save · 2 charges</samp>
             </section>
-            <section id="result">
-              <code>Result · a0 Lead · a2 + a3</code>
-              <h3>Both attempts now use the same key.</h3>
+            <section id="fix">
+              <code>#findings · a5 OpenCode · Synthesizer</code>
+              <h3>Both regions need the same key.</h3>
               <p>
-                Claude Code added an idempotency key tied to the order. I combined that fix with
-                Pi’s crash test and reran both retries. The provider returned the original charge
-                each time.
+                I used the original payment ID as the bank’s idempotency key. It survives a worker
+                crash and stays the same wherever the job runs. The bank can now recognize a retry.
               </p>
-              <samp>PASS · restart before or after save · 1 charge</samp>
+              <samp>US key pay_42 · EU key pay_42</samp>
+            </section>
+            <section id="result">
+              <code>#findings · a0 Lead · Antigravity</code>
+              <h3>Two calls, one charge.</h3>
+              <p>
+                I reran Pi’s crash test with OpenCode’s fix. On replay, the bank returned the
+                original charge ID to the EU worker. Order 42 was charged once.
+              </p>
+              <samp>PASS · US ch_18 · EU ch_18 · 1 charge</samp>
             </section>
           </div>
         </div>
