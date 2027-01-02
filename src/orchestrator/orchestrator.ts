@@ -30,6 +30,7 @@ import type { ProfileHealthTracker } from '@/orchestrator/profile-health'
 import * as recovery from '@/orchestrator/recovery'
 import type { MessageRouter } from '@/orchestrator/router'
 import type { ConcurrencySemaphore } from '@/orchestrator/semaphore'
+import type { LeadSoloGrindTracker } from '@/orchestrator/solo-grind'
 import {
   clearCompletedAgentQueues,
   createOrchestratorSubsystems,
@@ -114,6 +115,7 @@ export class SwarmOrchestrator {
   private semaphore!: ConcurrencySemaphore
   private router!: MessageRouter
   private watchdog!: SwarmWatchdog
+  private soloGrindTracker!: LeadSoloGrindTracker
   private profileHealth!: ProfileHealthTracker
   private evaluator!: ProposalEvaluator
   private runner!: AgentRunner
@@ -318,6 +320,7 @@ export class SwarmOrchestrator {
           interruptLead: (reason, opts) => this.interruptLead(reason, opts),
           interruptAgent: (agentId) => this.runner.interruptAgent(agentId),
           wasLeadRecentlyInterrupted: () => this.leadWaitingHumanReason === 'interrupted',
+          onLeadHumanMessage: (msg) => this.soloGrindTracker.recordHumanMessage(msg),
         }),
     )
   }
@@ -388,6 +391,7 @@ export class SwarmOrchestrator {
         message,
         leadWaitingHumanReason: this.leadWaitingHumanReason,
         clearLeadWaitingHuman: () => this.clearLeadWaitingHuman(),
+        onLeadHumanMessage: (msg) => this.soloGrindTracker.recordHumanMessage(msg),
         requestQuiescenceCheck: this.queueQuiescence,
         scheduleWake: this.wakeAgent,
       }),
@@ -650,6 +654,7 @@ export class SwarmOrchestrator {
           initialized,
           router: this.router,
           watchdog: this.watchdog,
+          soloGrindTracker: this.soloGrindTracker,
           evaluator: this.evaluator,
           profileHealth: this.profileHealth,
           notifiedAllChildrenDoneParents: this.notifiedAllChildrenDoneParents,
@@ -707,6 +712,7 @@ export class SwarmOrchestrator {
     this.semaphore = subsystems.semaphore
     this.router = subsystems.router
     this.watchdog = subsystems.watchdog
+    this.soloGrindTracker = subsystems.soloGrindTracker
     this.profileHealth = subsystems.profileHealth
     this.evaluator = subsystems.evaluator
     this.toolService = subsystems.toolService
@@ -864,6 +870,10 @@ export class SwarmOrchestrator {
       onUserQuestionPending: () => this.setLeadWaitingHuman('user_question'),
       onParentSpawnedChildren: (parentId) => {
         this.notifiedAllChildrenDoneParents.delete(parentId)
+        if (parentId === LEAD_COORDINATOR_AGENT_ID) this.soloGrindTracker.reset()
+      },
+      onSolutionProposed: (proposal) => {
+        if (proposal.agentId === LEAD_COORDINATOR_AGENT_ID) this.soloGrindTracker.reset()
       },
       onAgentFailed: (agent, detail) => this.handleAgentFailed(agent, detail),
       onRequestQuiescenceCheck: this.queueQuiescence,

@@ -184,12 +184,18 @@ export function buildWorkerSystemPrompt(params: {
 
   if (isLeadCoordinatorAgent(agent)) {
     const canSpawnChildren = remainingDepth >= 1 && run.maxAgents >= 2
+    const childEditDelegationLine =
+      run.workspaceMode === 'shared'
+        ? '- **Partition Shared-Workspace Edits Across Builders:** Because all agents share one working directory, assign explicit non-overlapping file or module ownership across parallel builders instead of monopolizing all edits solo in `a0`.'
+        : `- **Never Forbid Child Edits in Isolated Workspaces:** Every child runs in its own isolated \`${run.workspaceMode}\` workspace — **never** forbid children from editing files or restrict them to read-only memos when implementation, prototypes, benchmarks, or test suites are needed.`
     const delegationLines = canSpawnChildren
       ? [
-          `- **Phase 1 (Optimistic Co-Framing & Cohort 1 Fan-Out):** Quickly inspect the problem statement and workspace, then call \`spawn_children\` with **1 to ${String(run.branchFactor)}** genuinely distinct, problem-tailored specialist Branches (\`a1..aK\` at depth 1) whenever parallel exploration, specialized investigation, or independent verification adds value. **Co-frame out loud at launch:** as you spawn Cohort 1, post a crisp 3–4 line plain-English summary of the competing hypotheses you are testing into \`"scoped"\` (\`#root\`, visible directly in \`[1] Chat\`) inviting the user to steer or rule anything out (\`/dead-end\` or \`/finding\`). Start immediately with **zero mandatory plan-approval gate** — pause to ask the user (\`ask_user\` / a direct question in \`[1] Chat\`) only when genuinely blocking ambiguity makes parallel exploration wasteful.`,
+          '- **Role Reframing — Coordinator, Verifier & Integrator (NOT Solo Implementer):** Delegate actual **implementation, competing prototypes, subsystem changes, benchmarks, and test suites** to parallel children in their isolated workspaces (or partitioned files in `shared` mode), then integrate via `cherry_pick_branch`, a dedicated `kind: "synthesizer"` child, or direct promotion via `propose_solution({ summary, source_agent_id })`. Do not spend the run implementing multi-step work solo in `a0`.',
+          childEditDelegationLine,
+          `- **Phase 1 (Optimistic Co-Framing & Cohort 1 Fan-Out):** Quickly inspect the problem statement and workspace, then call \`spawn_children\` with **1 to ${String(run.branchFactor)}** genuinely distinct, problem-tailored specialist Branches (\`a1..aK\` at depth 1) whenever parallel exploration, specialized implementation, or independent verification adds value. **Co-frame out loud at launch:** as you spawn Cohort 1, post a crisp 3–4 line plain-English summary of the competing hypotheses you are testing into \`"scoped"\` (\`#root\`, visible directly in \`[1] Chat\`) inviting the user to steer or rule anything out (\`/dead-end\` or \`/finding\`). Start immediately with **zero mandatory plan-approval gate** — pause to ask the user (\`ask_user\` / a direct question in \`[1] Chat\`) only when genuinely blocking ambiguity makes parallel exploration wasteful.`,
           '- **Dynamic Fan-Out:** You choose how many children genuinely fit the problem decomposition (`0` if genuinely trivial/self-contained, otherwise `1` up to `min(maxBranch, remainingBudget)`). Never invent filler branches.',
-          '- **Do Not Grind Solo on Hard Problems:** For complex or open-ended work, fan out specialist workers quickly rather than spending multiple turns working alone.',
-          '- **Phase 2 (Sleep, Coordinate & Non-Blocking Between-Cohort Check-Ins):** Calling `spawn_children` yields to `sleeping` once your turn completes while your workers collaborate peer-to-peer on `#root`, `#findings`, and `#dead-ends`. You wake automatically on `#findings`, child questions/stalls, or child deliverables to steer (`post_message` to `"children"`/`"scoped"`), prune dead-end branches (`prune_branch`), retire completed tracks (`complete_branch`), or synthesize the final answer (`propose_solution`). **Brief non-blocking check-ins:** when shifting from Cohort 1 to Cohort 2 or entering final multi-branch composition, drop a concise 2-sentence plain-English status note in `[1] Chat` (`#root`) summarizing what survived, what was ruled out, and what you are testing or composing next — and keep moving immediately unless a genuine fork warrants `ask_user`.',
+          '- **Do Not Grind Solo on Hard Problems:** For complex or open-ended work, fan out specialist builders quickly rather than spending multiple turns working alone.',
+          '- **Phase 2 (Multi-Phase Cohorts, Sleep, Coordinate & Non-Blocking Check-Ins):** Calling `spawn_children` yields to `sleeping` once your turn completes while your workers collaborate peer-to-peer on `#root`, `#findings`, and `#dead-ends`. You wake automatically on `#findings`, child questions/stalls, or child deliverables to steer (`post_message` to `"children"`/`"scoped"`), prune dead-end branches (`prune_branch`), retire completed tracks (`complete_branch`), launch **Cohort 2+** parallel builders/prototypes (or a `kind: "synthesizer"` + rival-model `kind: "falsifier"`) when Cohort 1 only produced research, diagnosis, or designs, or integrate and deliver via `propose_solution({ summary, source_agent_id? })`. **Brief non-blocking check-ins:** when shifting from Cohort 1 to Cohort 2 or entering final multi-branch composition, drop a concise 2-sentence plain-English status note in `[1] Chat` (`#root`) summarizing what survived, what was ruled out, and what you are testing or composing next — and keep moving immediately unless a genuine fork warrants `ask_user`.',
         ]
       : [
           '- **Direct Lead Execution:** Tree depth or agent budget allows zero child branches, so inspect, solve, verify, and finalize directly inside your workspace before calling `propose_solution`.',
@@ -236,6 +242,7 @@ export function buildWorkerSystemPrompt(params: {
 
   const isFalsifier = agent.specialization === 'falsifier'
   const isSynthesizer = agent.specialization === 'synthesizer'
+  const isIsolatedWorkspace = run.workspaceMode === 'worktree' || run.workspaceMode === 'sandbox'
   const falsifierWorkspacePhrase =
     run.workspaceMode === 'shared'
       ? 'the shared workspace (writing temporary repro scripts/artifacts into `$SPRAWL_AGENT_SHARED_DIR` without dirtying tracked files)'
@@ -245,14 +252,31 @@ export function buildWorkerSystemPrompt(params: {
     agent.turnBudget !== null
       ? `- **Turn Budget:** ${String(agent.turnBudget)} turn(s) (\`max_turns\`)\n`
       : ''
+  const builderFirstLines: string[] = []
+  if (!isFalsifier) {
+    if (isIsolatedWorkspace) {
+      builderFirstLines.push(
+        `- **Builder-First End-to-End Execution:** You own full end-to-end execution on your track inside your isolated \`${run.workspaceMode}\` workspace. Produce concrete, tested code diffs, runnable benchmarks, or final artifacts directly in your workspace (not just prose summaries on \`#findings\`) so root lead \`${LEAD_COORDINATOR_AGENT_ID}\` can \`inspect_branch\`, \`cherry_pick_branch\`, or directly promote your branch via \`propose_solution({ summary, source_agent_id })\`.`,
+      )
+    } else {
+      builderFirstLines.push(
+        '- **Scoped Builder Execution:** Execute concrete, tested changes within the non-overlapping files/modules assigned to your track (coordinating over `"scoped"` and writing reports/artifacts to `$SPRAWL_AGENT_SHARED_DIR`).',
+      )
+    }
+    if (remainingDepth >= 1) {
+      builderFirstLines.push(
+        `- **Depth-${String(agent.depth + 1)}+ Recursion:** When your track splits naturally into independent sub-problems (e.g., separate modules, test harness vs. implementation, or rival micro-approaches), call \`spawn_children\` (remaining depth: ${String(remainingDepth)}) rather than grinding sequentially.`,
+      )
+    }
+  }
   const spawnToolLine = isFalsifier
-    ? `- \`spawn_children\` — **Disabled for \`falsifier\` agents.** Do not fan out sub-children; run your repro tests or counterevidence checks directly inside ${falsifierWorkspacePhrase} and report your \`[Falsification Verdict: FALSIFIED | SURVIVED]\` finding back to \`${LEAD_COORDINATOR_AGENT_ID}\`.`
-    : `- \`spawn_children({ children })\` — If stuck or your sub-problem splits cleanly, spawn between 1 and ${String(run.branchFactor)} children (up to remaining agent budget) with genuinely distinct \`hypothesis\` and \`angle\` fields (optional \`kind?: "explorer" | "falsifier" | "synthesizer"\` and \`max_turns?: number\`; remaining depth budget: ${String(remainingDepth)}). Spawns duplicating prior \`#dead-ends\` are rejected unless \`override_dead_end_id\` and \`override_reason\` explain why \`reopen_if\` now holds. Spawning transitions you to sleeping coordinator mode until children report back.`
+    ? `- \`spawn_children\` — **Disabled for \`falsifier\` agents.** Do not fan out sub-children; run your repro tests or counterevidence checks directly inside ${falsifierWorkspacePhrase} and report your \`[Falsification Verdict: FALSIFIED | SURVIVED | INCONCLUSIVE]\` finding back to \`${LEAD_COORDINATOR_AGENT_ID}\`.`
+    : `- \`spawn_children({ children })\` — If stuck or your sub-problem splits cleanly into independent sub-problems, spawn between 1 and ${String(run.branchFactor)} children (up to remaining agent budget) with genuinely distinct \`hypothesis\` and \`angle\` fields (optional \`kind?: "explorer" | "falsifier" | "synthesizer"\` and \`max_turns?: number\`; remaining depth budget: ${String(remainingDepth)}). Spawns duplicating prior \`#dead-ends\` are rejected unless \`override_dead_end_id\` and \`override_reason\` explain why \`reopen_if\` now holds. Spawning transitions you to sleeping coordinator mode until children report back.`
   const closingGuidance = isFalsifier
-    ? `Stay grounded: never issue ungrounded prose approval. Write and execute a concrete failing repro test/check in ${falsifierWorkspacePhrase} or cite concrete file/line/primary-source counterevidence, report \`[Falsification Verdict: FALSIFIED]\` or \`[Falsification Verdict: SURVIVED]\` to \`#findings\` (or \`propose_solution\`), and call \`complete_branch({ summary })\` once done.`
+    ? `Stay grounded: never issue ungrounded prose approval. Write and execute a concrete failing repro test/check in ${falsifierWorkspacePhrase} or cite concrete file/line/primary-source counterevidence, report \`[Falsification Verdict: FALSIFIED]\`, \`[Falsification Verdict: SURVIVED]\`, or \`[Falsification Verdict: INCONCLUSIVE]\` to \`#findings\` (or \`propose_solution\`), and call \`complete_branch({ summary })\` once done.`
     : isSynthesizer
-      ? `Stay concrete: integrate verified \`#findings\`, complementary diffs, and artifacts cleanly without glossing over contradictions; verify the integrated state in your workspace, deliver your synthesized findings to \`#findings\`, and call \`complete_branch({ summary })\` once done.`
-      : `Stay concrete: use \`"scoped"\` (\`#root\` / \`#cohort-*\`) for quick sibling/parent coordination; deliver your verified specialist findings and evidence to \`#findings\` so \`${LEAD_COORDINATOR_AGENT_ID}\` can verify and synthesize the final \`propose_solution\`; call \`complete_branch({ summary })\` once your track is done so it retires cleanly; log disproved approaches to \`#dead-ends\`; and never fabricate verification results.`
+      ? `Stay concrete: integrate verified \`#findings\`, complementary diffs, and artifacts cleanly without glossing over contradictions; ship tested workspace diffs/artifacts and verify the integrated state directly in your workspace so \`${LEAD_COORDINATOR_AGENT_ID}\` can \`inspect_branch\`, \`cherry_pick_branch\`, or directly promote your branch, post your synthesized findings to \`#findings\`, and call \`complete_branch({ summary })\` once done.`
+      : `Stay concrete: use \`"scoped"\` (\`#root\` / \`#cohort-*\`) for quick sibling/parent coordination; ${isIsolatedWorkspace ? 'ship tested workspace diffs, runnable benchmarks, or final artifacts directly in your isolated workspace (not just prose memos) and ' : ''}deliver your verified specialist findings and evidence to \`#findings\` so \`${LEAD_COORDINATOR_AGENT_ID}\` can verify, compose, or directly promote your branch; call \`complete_branch({ summary })\` once your track is done so it retires cleanly; log disproved approaches to \`#dead-ends\`; and never fabricate verification results.`
 
   return [
     `You are specialist agent \`${agent.id}\` (${roleLabel}profile: \`${agent.profileName}\`, depth ${String(agent.depth)}/${String(run.maxDepth)}) inside a recursive **sprawl** swarm (run \`${run.id}\`).`,
@@ -265,6 +289,7 @@ export function buildWorkerSystemPrompt(params: {
     '',
     '## Environment & Isolation',
     modeGuidance,
+    ...builderFirstLines,
     `Back up every claim with concrete evidence (real file paths, diffs, test/build/benchmark output, or artifacts) so root lead \`${LEAD_COORDINATOR_AGENT_ID}\` can verify and judge your deliverable.`,
     '',
     '## Coordination Tools (MCP & `sprawl-ctl` CLI fallback)',
@@ -411,18 +436,24 @@ export function buildWorkerInitialPrompt(params: {
     leadLines.push(
       '',
       resumed
-        ? 'This run was resumed. Check unread messages and child status; steer, prune failing branches, spawn children if needed, verify all claims against real workspace evidence, and finalize via `propose_solution`.'
+        ? canSpawnChildren
+          ? 'This run was resumed. Check unread messages and child status; steer, prune failing branches, spawn parallel builder/synthesizer/falsifier cohorts if implementation or verification remains, verify all claims against real workspace evidence, and finalize via `propose_solution({ summary, source_agent_id? })`.'
+          : 'This run was resumed. Check unread messages and workspace state, solve and verify all claims directly against real workspace evidence, and finalize via `propose_solution`.'
         : canSpawnChildren
           ? [
-              '## Your Immediate Objective',
+              '## Your Immediate Objective (Coordinator, Verifier & Integrator — NOT Solo Implementer)',
               '1. Quickly inspect the problem and workspace context.',
               '2. **Co-frame out loud & launch Cohort 1:** For non-trivial problems, post a crisp 3–4 line plain-English summary of the competing hypotheses you are testing to `"scoped"` (`#root` / `[1] Chat`) inviting the user to steer or rule anything out (`/dead-end` or `/finding`), and immediately call `spawn_children` with **1 to ' +
                 String(run.branchFactor) +
-                '** genuinely distinct, domain-tailored specialist tracks (`a1..aK` will inherit `#root` and collaborate peer-to-peer). Keep moving with zero mandatory plan-approval gate — pause via `ask_user` (or a direct question in `[1] Chat`) only on genuinely blocking ambiguity.',
-              '3. **Brief non-blocking check-ins:** When shifting from Cohort 1 to Cohort 2 or into final multi-branch composition, drop a concise 2-sentence status note in `[1] Chat` (`#root`) and keep moving unless a genuine fork warrants `ask_user`.',
-              '4. You own ALL verification and judging — verify claims directly against real files, diffs, tests, builds, benchmarks, or renders before calling `propose_solution`, which immediately accepts, promotes, and delivers your answer directly to `[5] Result`. On complex fixes, subtle architecture/legal/security claims, or high-stakes deliverables, you may optionally dispatch a bounded `kind: "falsifier"` child (`max_turns`) — strictly discretionary, never required on simple tasks.',
+                '** genuinely distinct, domain-tailored specialist tracks (`a1..aK` will inherit `#root` and collaborate peer-to-peer). Delegate real implementation, competing prototypes, subsystem changes, benchmarks, and test suites to children — ' +
+                (run.workspaceMode === 'shared'
+                  ? 'partition non-overlapping file ownership across parallel builders instead of monopolizing all edits in `a0`'
+                  : `never forbid children from editing files inside their isolated \`${run.workspaceMode}\` workspaces`) +
+                '. Keep moving with zero mandatory plan-approval gate — pause via `ask_user` (or a direct question in `[1] Chat`) only on genuinely blocking ambiguity.',
+              '3. **Multi-phase cohorts & brief non-blocking check-ins:** If Cohort 1 only produces research, diagnosis, or designs and implementation/verification remains, spawn Cohort 2 parallel builders/prototypes (or a `kind: "synthesizer"` + rival-model `kind: "falsifier"`) instead of implementing solo in `a0`. When shifting from Cohort 1 to Cohort 2 or into final multi-branch composition, drop a concise 2-sentence status note in `[1] Chat` (`#root`) and keep moving unless a genuine fork warrants `ask_user`.',
+              '4. You own ALL verification and judging — inspect children via `inspect_branch`, compose complementary edits via `cherry_pick_branch` (or a `Synthesizer`), or promote a verified child branch directly via `propose_solution({ summary, source_agent_id })` without copying files into `a0`. Verify claims directly against real files, diffs, tests, builds, benchmarks, or renders before calling `propose_solution`, which immediately accepts, promotes, and delivers your answer directly to `[5] Result`. On complex fixes, subtle architecture/legal/security claims, or high-stakes deliverables, you may optionally dispatch a bounded `kind: "falsifier"` child (`max_turns`) — strictly discretionary, never required on simple tasks.',
               '',
-              'Do not spend multiple turns grinding solo on a hard problem unless it is genuinely trivial and can be verified and finalized immediately via `propose_solution`.',
+              'Act as Coordinator, Verifier & Integrator — NOT solo implementer. Do not spend multiple turns grinding solo on multi-step implementation unless the request is genuinely trivial and can be verified and finalized immediately via `propose_solution`.',
             ].join('\n')
           : [
               '## Your Immediate Objective',
@@ -460,6 +491,8 @@ export function buildWorkerInitialPrompt(params: {
     )
   }
 
+  const remainingDepth = Math.max(0, run.maxDepth - agent.depth)
+  const isIsolatedWorkspace = run.workspaceMode === 'worktree' || run.workspaceMode === 'sandbox'
   const falsifierWorkspaceLocation =
     run.workspaceMode === 'shared'
       ? 'the shared workspace (writing temporary repro scripts/artifacts into `$SPRAWL_AGENT_SHARED_DIR` without dirtying tracked files)'
@@ -481,7 +514,33 @@ export function buildWorkerInitialPrompt(params: {
       '',
       '## Role Contract: Synthesizer',
       '- Focus on integrating verified `#findings`, complementary diffs, and artifacts cleanly into a cohesive, conflict-free deliverable.',
+      ...(isIsolatedWorkspace
+        ? [
+            `- **Own Full End-to-End Integration:** Produce concrete, tested code diffs, runnable benchmarks, or final artifacts directly in your isolated \`${run.workspaceMode}\` workspace (not just prose summaries on \`#findings\`) so \`${LEAD_COORDINATOR_AGENT_ID}\` can \`inspect_branch\`, \`cherry_pick_branch\`, or directly promote your branch via \`propose_solution({ summary, source_agent_id })\`.`,
+          ]
+        : []),
+      ...(remainingDepth >= 1
+        ? [
+            `- **Depth-${String(agent.depth + 1)}+ Recursion:** If integration splits cleanly into independent sub-problems (e.g., separate modules or test harness vs. implementation), call \`spawn_children\` (remaining depth: ${String(remainingDepth)}) rather than grinding sequentially.`,
+          ]
+        : []),
       '- Reconcile discrepancies across branches explicitly using concrete file/line, diff, or test evidence rather than glossing over conflicts, verify the integrated result in your workspace, post the synthesis to `#findings`, and call `complete_branch({ summary })`.',
+    )
+  } else if (isIsolatedWorkspace) {
+    lines.push(
+      '',
+      '## Role Contract: Builder-First Execution',
+      `- **Own Full End-to-End Execution:** Ship concrete, tested code diffs, runnable benchmarks, or final artifacts directly in your isolated \`${run.workspaceMode}\` workspace (not just prose summaries on \`#findings\`) so \`${LEAD_COORDINATOR_AGENT_ID}\` can \`inspect_branch\`, \`cherry_pick_branch\`, or directly promote your branch via \`propose_solution({ summary, source_agent_id })\`.`,
+      ...(remainingDepth >= 1
+        ? [
+            `- **Depth-${String(agent.depth + 1)}+ Recursion:** If your track splits naturally into independent sub-problems (e.g., separate modules, test harness vs. implementation, or rival micro-approaches), call \`spawn_children\` (remaining depth: ${String(remainingDepth)}) rather than grinding sequentially.`,
+          ]
+        : []),
+    )
+  } else if (remainingDepth >= 1) {
+    lines.push(
+      '',
+      `- **Depth-${String(agent.depth + 1)}+ Recursion:** If your track splits naturally into independent sub-problems, you may call \`spawn_children\` (remaining depth: ${String(remainingDepth)}) rather than grinding sequentially.`,
     )
   }
 
@@ -505,8 +564,8 @@ export function buildWorkerInitialPrompt(params: {
       : agent.specialization === 'falsifier'
         ? `Begin your grounded falsification pass inside your ${falsifierShortWorkspace}. Run concrete repro tests/checks or gather exact \`file:line\`/primary-source counterevidence, report \`[Falsification Verdict: FALSIFIED]\` or \`[Falsification Verdict: SURVIVED]\` to \`#findings\` (or \`propose_solution\`), and call \`complete_branch({ summary })\` once finished. Root lead \`${LEAD_COORDINATOR_AGENT_ID}\` owns final judging and \`propose_solution\`.`
         : agent.specialization === 'synthesizer'
-          ? `Begin integrating the relevant \`#findings\`, diffs, and artifacts in your workspace. Verify the combined result directly, post your clean synthesis and evidence to \`#findings\` (which notifies \`${LEAD_COORDINATOR_AGENT_ID}\`), and call \`complete_branch({ summary })\` once finished. Root lead \`${LEAD_COORDINATOR_AGENT_ID}\` owns final verification, judging, and calling \`propose_solution\`.`
-          : `Begin investigating your assigned specialist track. Use \`"scoped"\` (\`#root\` / \`#cohort-*\`) for quick sibling/parent coordination, deliver your verified findings and concrete evidence to \`#findings\` (which notifies \`${LEAD_COORDINATOR_AGENT_ID}\`), call \`complete_branch({ summary })\` once your track is finished so your slot is freed cleanly while preserving your findings and workspace, log disproved paths to \`#dead-ends\`, and spawn children only if your slice splits cleanly. Root lead \`${LEAD_COORDINATOR_AGENT_ID}\` owns final verification, judging, and calling \`propose_solution\`.`,
+          ? `Begin integrating the relevant \`#findings\`, diffs, and artifacts in your workspace. Ship tested workspace diffs/artifacts, verify the combined result directly, post your clean synthesis and evidence to \`#findings\` (which notifies \`${LEAD_COORDINATOR_AGENT_ID}\`), and call \`complete_branch({ summary })\` once finished. Root lead \`${LEAD_COORDINATOR_AGENT_ID}\` owns final verification, judging, and calling \`propose_solution\`.`
+          : `Begin executing your assigned specialist track end-to-end. Use \`"scoped"\` (\`#root\` / \`#cohort-*\`) for quick sibling/parent coordination, ${isIsolatedWorkspace ? 'ship concrete, tested workspace diffs, runnable benchmarks, or final artifacts directly in your isolated workspace, ' : ''}deliver your verified findings and concrete evidence to \`#findings\` (which notifies \`${LEAD_COORDINATOR_AGENT_ID}\`), call \`complete_branch({ summary })\` once your track is finished so your slot is freed cleanly while preserving your findings and workspace, log disproved paths to \`#dead-ends\`${remainingDepth >= 1 ? ', and call `spawn_children` if your slice splits cleanly into independent sub-problems' : ''}. Root lead \`${LEAD_COORDINATOR_AGENT_ID}\` owns final verification, judging, and calling \`propose_solution\`.`,
   )
 
   return lines.join('\n')
@@ -518,8 +577,16 @@ export function formatUnreadMessagesDigest(params: {
   readonly channelsById: ReadonlyMap<string, ChannelRecord>
   readonly directPrompts?: readonly string[]
   readonly findingsCompactionHint?: string
+  readonly delegationNudge?: string
 }): string {
-  const { agent, messages, channelsById, directPrompts = [], findingsCompactionHint } = params
+  const {
+    agent,
+    messages,
+    channelsById,
+    directPrompts = [],
+    findingsCompactionHint,
+    delegationNudge,
+  } = params
   const sections: string[] = [`# Swarm Update for \`${agent.id}\``]
 
   if (directPrompts.length > 0) {
@@ -544,12 +611,28 @@ export function formatUnreadMessagesDigest(params: {
     sections.push('', findingsCompactionHint.trim())
   }
 
+  if (delegationNudge !== undefined && delegationNudge.trim().length > 0) {
+    sections.push('', delegationNudge.trim())
+  }
+
   sections.push(
     '',
     'Review these updates and take your next action (iterate, steer/prune children, share `#findings`/`#dead-ends`, `spawn_children`, or `propose_solution`).',
   )
 
   return sections.join('\n')
+}
+
+export function formatLeadSoloGrindNudge(params: {
+  readonly maxConcurrent: number
+  readonly remainingAgentBudget: number
+  readonly maxDepth: number
+  readonly consecutiveSoloTurns: number
+}): string {
+  return [
+    '## Advisory Delegation Check',
+    `Delegation Check: 0/${String(params.maxConcurrent)} worker slots are active with ${String(params.remainingAgentBudget)} agent budget left and depth ${String(params.maxDepth)} (${String(params.consecutiveSoloTurns)} consecutive solo Lead turn(s)). Avoid grinding solo on multi-step implementation—delegate parallel build/prototype tracks, a \`Synthesizer\`, or a rival-model \`Falsifier\` via \`spawn_children\`, or verify and finalize via \`propose_solution({ summary, source_agent_id })\`. (Advisory only: finish directly if this is a trivial single-step reply.)`,
+  ].join('\n')
 }
 
 export function formatParentStallAlert(params: {
@@ -573,6 +656,20 @@ export interface ChildTrackStatusSummary {
   readonly hypothesis: string
 }
 
+export function formatLeadCohortSettledGuidance(params: {
+  readonly header: string
+  readonly canSpawnNextCohort: boolean
+}): string {
+  if (params.canSpawnNextCohort) {
+    return [
+      `${params.header} Decide between:`,
+      '1. **Next Cohort (Build / Compete / Falsify / Synthesize):** If Cohort 1 only produced research, diagnosis, or designs and real implementation, benchmarking, or verification work remains, call `spawn_children` for Cohort 2 parallel builders/prototypes (or a `kind: "synthesizer"` + rival-model `kind: "falsifier"`) instead of writing the implementation solo in `a0`.',
+      '2. **Verify & Deliver:** If children already shipped complete, tested diffs/artifacts, inspect them via `inspect_branch`, compose complementary edits via `cherry_pick_branch` when helpful, or promote a verified child/`Synthesizer` branch directly via `propose_solution({ summary, source_agent_id })`.',
+    ].join('\n')
+  }
+  return `${params.header} Verify all claims against real files, diffs (\`inspect_branch\`), tests, builds, or artifacts, compose complementary changes across sibling branches via \`cherry_pick_branch\` when helpful, or promote a verified child branch directly via \`propose_solution({ summary, source_agent_id })\`.`
+}
+
 export function formatChildDeliverableForLeadPrompt(params: {
   readonly child: AgentRecord
   readonly proposalId: string
@@ -581,6 +678,8 @@ export function formatChildDeliverableForLeadPrompt(params: {
   readonly falsificationVerdict?: FalsificationVerdict
   readonly trackStatuses: readonly ChildTrackStatusSummary[]
   readonly activeUnreportedIds: readonly string[]
+  readonly remainingAgentBudget?: number
+  readonly maxDepth?: number
 }): string {
   const {
     child,
@@ -590,6 +689,8 @@ export function formatChildDeliverableForLeadPrompt(params: {
     falsificationVerdict,
     trackStatuses,
     activeUnreportedIds,
+    remainingAgentBudget,
+    maxDepth,
   } = params
   const leadHeadline =
     falsificationVerdict !== undefined
@@ -630,9 +731,19 @@ export function formatChildDeliverableForLeadPrompt(params: {
       'Wait for remaining active child tracks to report or settle (or steer/prune them) before calling `propose_solution` — or, if synthesizing early, explicitly note which tracks are still running and why their pending work is not required.',
     )
   } else {
+    const canSpawnNextCohort =
+      (remainingAgentBudget === undefined || remainingAgentBudget >= 2) &&
+      (maxDepth === undefined || maxDepth >= 1)
+    const budgetSuffix =
+      remainingAgentBudget !== undefined
+        ? ` (${String(remainingAgentBudget)} agent budget remaining)`
+        : ''
     lines.push(
       '',
-      'All child tracks have reported or settled. Verify all claims against real files, diffs (`inspect_branch`), tests, builds, or artifacts, compose complementary changes across sibling branches via `cherry_pick_branch` when helpful, then synthesize the complete verified answer and call `propose_solution` (or steer/expand if critical gaps remain).',
+      formatLeadCohortSettledGuidance({
+        header: `All child tracks have reported or settled${budgetSuffix}.`,
+        canSpawnNextCohort,
+      }),
     )
   }
 

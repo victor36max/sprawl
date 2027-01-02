@@ -445,6 +445,7 @@ export class ProposalEvaluator {
 
     this.watchdog.recordCoordinatorProgress(lead.id)
     const { trackStatuses, activeUnreportedChildren } = this.buildLeadChildTrackSummary(run, lead)
+    const remainingAgentBudget = Math.max(0, run.maxAgents - this.store.countAgents(run.id))
     const leadPrompt = formatChildDeliverableForLeadPrompt({
       child: proposer,
       proposalId: proposal.id,
@@ -453,6 +454,8 @@ export class ProposalEvaluator {
       ...(falsificationVerdict !== undefined ? { falsificationVerdict } : {}),
       trackStatuses,
       activeUnreportedIds: activeUnreportedChildren.map((child) => child.id),
+      remainingAgentBudget,
+      maxDepth: run.maxDepth,
     })
 
     this.router.enqueueDirectPrompt(lead.id, leadPrompt, {

@@ -537,6 +537,7 @@ export interface ReconcileStoreEventsParams {
   readonly emit?: (event: OrchestratorEvent) => void
   readonly onUserQuestionPending?: () => void
   readonly onParentSpawnedChildren?: (parentId: string) => void
+  readonly onSolutionProposed?: (proposal: ProposalRecord) => void
   readonly onAgentFailed?: (agent: AgentRecord, detail: string) => Promise<void>
   readonly onRequestQuiescenceCheck?: () => void
   readonly scheduleLaunch: (agentId: string, resumed: boolean) => void
@@ -678,6 +679,7 @@ export async function reconcileStoreEvents(params: ReconcileStoreEventsParams): 
     emit,
     onUserQuestionPending,
     onParentSpawnedChildren,
+    onSolutionProposed,
     onAgentFailed,
     onRequestQuiescenceCheck,
     scheduleLaunch,
@@ -927,6 +929,7 @@ export async function reconcileStoreEvents(params: ReconcileStoreEventsParams): 
         const proposal: ProposalRecord | null = store.getProposal(proposalId)
         if (proposal !== null) {
           watchdog.recordProposalSubmitted(proposal.agentId)
+          onSolutionProposed?.(proposal)
           emit?.({
             type: 'proposal_created',
             runId,
