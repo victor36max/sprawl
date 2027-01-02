@@ -7,7 +7,42 @@ import {
   type ResolvedRunConfig,
 } from '@/config/index'
 import type { RunRecord } from '@/store/index'
-import type { ExposureThemeMode, LiveSettingsState, StreamEntryView } from '@/tui/index'
+import type {
+  CompletionSummaryView,
+  ExposureState,
+  ExposureThemeMode,
+  LiveSettingsState,
+  StreamEntryView,
+} from '@/tui/index'
+
+export function buildBootingExposureState(params: {
+  readonly runId: string
+  readonly elapsedLabel: string
+  readonly streamEntries: readonly StreamEntryView[]
+  readonly completion: CompletionSummaryView | null
+  readonly canReturnToLauncher: boolean
+}): ExposureState {
+  return {
+    runId: params.runId,
+    mode: 'non-repo',
+    status: 'booting',
+    branchFactor: 3,
+    activeSlots: 0,
+    maxConcurrent: 6,
+    totalNodes: 0,
+    maxAgents: 20,
+    currentDepth: 0,
+    maxDepth: 3,
+    elapsedLabel: params.elapsedLabel,
+    agents: [],
+    channelMessages: [],
+    findings: [],
+    deadEnds: [],
+    streamEntries: [...params.streamEntries],
+    completion: params.completion,
+    ...(params.canReturnToLauncher ? { canReturnToLauncher: true } : {}),
+  }
+}
 
 export function buildBridgeLiveSettingsState(params: {
   readonly run: RunRecord

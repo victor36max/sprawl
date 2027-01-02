@@ -192,34 +192,113 @@ describe('Docked prompts and Bottom Action Rail', () => {
     }
   })
 
-  it('confirms or cancels inline 1-row PruneConfirmBarComponent', () => {
-    const theme = createExposureTheme({ color: 'none' })
-    const pruned: Array<{ id: string; count: number }> = []
-    let cancelled = 0
+  it('confirms or cancels inline 1-row PruneConfirmBarComponent with instant 1-key confirm and optional inline reason input', () => {
+    for (const color of ['truecolor', 'none'] as const) {
+      const theme = createExposureTheme({ color })
+      const pruned: Array<{ id: string; count: number; reason?: string }> = []
+      let cancelled = 0
 
-    const bar = new PruneConfirmBarComponent(theme, {
-      onConfirm: (id, count) => pruned.push({ id, count }),
-      onCancel: () => {
-        cancelled += 1
-      },
-    })
+      const bar = new PruneConfirmBarComponent(theme, {
+        onConfirm: (id, count, reason) =>
+          pruned.push({ id, count, ...(reason !== undefined ? { reason } : {}) }),
+        onCancel: () => {
+          cancelled += 1
+        },
+      })
 
-    expect(bar.render(80)).toEqual([])
-    bar.openFor('a1', 3)
-    const rendered = bar.render(90)
-    expect(bar.render(90)).toBe(rendered)
-    expect(rendered).toHaveLength(1)
-    expect(rendered[0]).toContain('Prune a1 & 3 children?')
-    expect(visibleWidth(rendered[0] ?? '')).toBeLessThanOrEqual(90)
+      expect(bar.render(80)).toEqual([])
+      bar.openFor('a1', 3)
+      bar.focused = true
+      expect(bar.focused).toBe(true)
 
-    bar.handleInput('n')
-    expect(cancelled).toBe(1)
-    expect(bar.isOpen()).toBe(false)
+      const rendered = bar.render(90)
+      expect(bar.render(90)).toBe(rendered)
+      expect(rendered).toHaveLength(1)
+      expect(stripTerminalSequences(rendered[0] ?? '')).toContain('Prune a1 & 3 children?')
+      expect(rendered[0] ?? '').toContain(CURSOR_MARKER)
+      expect(visibleWidth(rendered[0] ?? '')).toBeLessThanOrEqual(90)
 
-    bar.openFor('a1.2', 0)
-    expect(bar.render(90)[0]).toContain('Prune a1.2?')
-    bar.handleInput('y')
-    expect(pruned).toEqual([{ id: 'a1.2', count: 0 }])
+      // 1-key cancel on empty reason via 'n'
+      bar.handleInput('n')
+      expect(cancelled).toBe(1)
+      expect(bar.isOpen()).toBe(false)
+
+      // 1-key instant confirm on empty reason via 'y'
+      bar.openFor('a1.2', 0)
+      expect(stripTerminalSequences(bar.render(90)[0] ?? '')).toContain('Prune a1.2?')
+      bar.handleInput('y')
+      expect(pruned).toEqual([{ id: 'a1.2', count: 0 }])
+
+      // 1-key instant confirm on empty reason via Enter
+      bar.openFor('a1.3', 1)
+      bar.handleInput('\r')
+      expect(pruned).toEqual([
+        { id: 'a1.2', count: 0 },
+        { id: 'a1.3', count: 1 },
+      ])
+
+      // Typing an inline reason (including 'n' and 'y' inside the text!) submits reason on Enter
+      bar.openFor('a2', 2)
+      bar.focused = true
+      // Even at 60 cols with descendants, the inline reason Input (with CURSOR_MARKER) stays visible!
+      const narrowEmptyLine = bar.render(60)[0] ?? ''
+      expect(visibleWidth(narrowEmptyLine)).toBeLessThanOrEqual(60)
+      expect(narrowEmptyLine).toContain(CURSOR_MARKER)
+      const narrowEmptyPlain = stripTerminalSequences(narrowEmptyLine)
+      expect(narrowEmptyPlain).toContain(
+        color === 'none' ? 'Prune a2 +2c?' : 'Prune a2 & 2 children?',
+      )
+      expect(narrowEmptyPlain).toContain('│')
+      expect(narrowEmptyPlain).toContain('▸')
+      expect(narrowEmptyPlain).toContain('[Esc]')
+
+      // Long branch ID + double-digit descendants compacts to +12c so input remains visible at 60 cols in both color modes
+      bar.openFor('a1.2.3', 12)
+      bar.focused = true
+      const veryNarrowLine = bar.render(60)[0] ?? ''
+      expect(visibleWidth(veryNarrowLine)).toBeLessThanOrEqual(60)
+      expect(veryNarrowLine).toContain(CURSOR_MARKER)
+      const veryNarrowPlain = stripTerminalSequences(veryNarrowLine)
+      expect(veryNarrowPlain).toContain('Prune a1.2.3 +12c?')
+      expect(veryNarrowPlain).toContain('│')
+      expect(veryNarrowPlain).toContain('▸')
+      expect(veryNarrowPlain).toContain('[Esc]')
+
+      bar.openFor('a2', 2)
+      bar.focused = true
+      for (const ch of 'conflicts with v2 API — no retry yet') {
+        bar.handleInput(ch)
+      }
+      expect(bar.getReason()).toBe('conflicts with v2 API — no retry yet')
+      for (const width of [60, 90, 140]) {
+        const lines = bar.render(width)
+        expect(lines).toHaveLength(1)
+        const line = lines[0] ?? ''
+        expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+        expect(line).toContain(CURSOR_MARKER)
+        expect(stripTerminalSequences(line)).toContain('│')
+      }
+      bar.handleInput('\r')
+      expect(pruned.at(-1)).toEqual({
+        id: 'a2',
+        count: 2,
+        reason: 'conflicts with v2 API — no retry yet',
+      })
+      expect(bar.isOpen()).toBe(false)
+
+      // Clicking inside the input region focuses & moves cursor; Escape cancels while typing
+      bar.openFor('a3', 0)
+      bar.focused = true
+      const plainWithInput = stripTerminalSequences(bar.render(120)[0] ?? '')
+      const sepCol = plainWithInput.indexOf('│')
+      expect(sepCol).toBeGreaterThan(0)
+      const clickRes = bar.handleMouse(makePromptMouse(sepCol + 4, 0))
+      expect(clickRes).toEqual({ handled: true, focus: true, render: true })
+      bar.handleInput('x')
+      bar.handleInput('\u001b')
+      expect(bar.isOpen()).toBe(false)
+      expect(cancelled).toBe(2)
+    }
   })
 
   it('dims inapplicable action verbs in BottomActionRailComponent and stays within width', () => {

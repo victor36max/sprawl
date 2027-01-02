@@ -112,15 +112,17 @@ Rules:
 - Don't place density hatching (`░`, `▒`, `▓`, `╳`) behind readable prose or stream text.
 - Don't introduce rainbow ANSI status colors outside `Z0`–`Z10` + `FILTRATION` / `GATE_BG` / `FILTRATION_SHEET_BG`.
 - Don't dump raw streaming agent stdout onto the default landing view; keep execution streams on-demand in Tab 4.
-  Components (9): Urgency Band (`UrgencyBandComponent`), Lineage Tree (`LineageTreePane`), Tabbed Inspector (`InspectorPane` with `[1] Chat` `ChatTimelineView`), Composer-First Dock (`ComposerDockComponent`), Top Zone Strip, Lineage Tree Rows, Harness-Style Stream View, Dedicated Result View, Action Rail Hotkeys
+  Components (9): Urgency Band (`UrgencyBandComponent`), Agent Tree (`LineageTreePane`), Tabbed Inspector (`InspectorPane` with `[1] Chat` `ChatTimelineView` quiet story-rail beats, `/dead-end` & `/finding` whiteboard notes, and auto-switch to `[5] Result`), Composer-First Dock (`ComposerDockComponent`), Top Zone Strip, Agent Tree Rows, Harness-Style Stream View, Dedicated Result View, Action Rail & Co-Pilot Controls (`p` Prune-with-reason, `v` Challenge, `f` Favor)
   Map: src/tui/theme.ts
   Map: src/tui/theme-detect.ts
   Map: src/tui/types.ts
   Map: src/tui/exposure-cadence.ts
   Map: src/tui/composer-dock.ts
   Map: src/tui/chat-view.ts
+  Map: src/tui/chat-story-beats.ts
   Map: src/tui/stream-view.ts
   Map: src/tui/result-view.ts
   Map: src/tui/prompts.ts
+  Map: src/tui/action-rail.ts
   Map: src/tui/launcher-app.ts
   Full: .impeccable/design-full.md (read a section when you need its detail)

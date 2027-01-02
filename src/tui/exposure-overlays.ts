@@ -23,6 +23,7 @@ export interface ExposureOverlayHost {
   readonly isSelectionMovedOnResult: () => boolean
   readonly closeOtherTransientPrompts: (keep?: 'settings' | 'diff') => void
   readonly restoreActiveFocus: () => void
+  readonly onSettingsClosed?: () => void
 }
 
 /**
@@ -97,6 +98,7 @@ export class ExposureOverlayController {
     this.settingsHandle.hide()
     this.settingsHandle = undefined
     this.settingsComponent = undefined
+    this.host.onSettingsClosed?.()
     this.host.restoreActiveFocus()
   }
 

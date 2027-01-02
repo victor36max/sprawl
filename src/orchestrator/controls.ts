@@ -581,6 +581,8 @@ export async function pruneBranchManually(params: {
   readonly watchdog?: SwarmWatchdog
   readonly agentId: string
   readonly reason: string
+  readonly skipDeadEndPost?: boolean
+  readonly onDeadEndPosted?: (message: MessageRecord) => void
   readonly clock?: Clock
   readonly emit: (event: OrchestratorEvent) => void
   readonly onEventAppended?: (eventId: number) => void
@@ -594,6 +596,8 @@ export async function pruneBranchManually(params: {
     watchdog,
     agentId,
     reason,
+    skipDeadEndPost = false,
+    onDeadEndPosted,
     clock,
     emit,
     onEventAppended,
@@ -631,7 +635,7 @@ export async function pruneBranchManually(params: {
       })
     }
 
-    if (deadEndsChannel !== null) {
+    if (!skipDeadEndPost && deadEndsChannel !== null) {
       const prunedAgentIds = prunedRecords.map((a) => a.id)
       const deadEnd = buildPrunedDeadEndMetadata({
         target,
@@ -683,6 +687,7 @@ export async function pruneBranchManually(params: {
   await terminateAndCleanup(prunedIds, reason)
 
   if (deadEndsMessage !== null && deadEndsChannel !== null) {
+    onDeadEndPosted?.(deadEndsMessage)
     emit({
       type: 'message_posted',
       runId,

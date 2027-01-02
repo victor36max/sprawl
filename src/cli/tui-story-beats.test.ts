@@ -210,6 +210,33 @@ describe('projectStoryBeatMessages', () => {
         runId: run.id,
         payload: { action: 'focus', agentId: 'a1' },
       })
+      recordHumanTreeNudge({
+        store,
+        runId: run.id,
+        payload: { action: 'challenge', agentId: 'a2' },
+      })
+      const prunedDeadEndMsg = store.postChannelMessage({
+        runId: run.id,
+        channelId: channels.deadEnds.id,
+        senderAgentId: null,
+        senderLabel: 'you',
+        body: 'conflicts with v2 API',
+        metadata: mergeDeadEndMetadata(
+          { kind: 'human_dead_end', source: 'human' },
+          buildHumanDeadEndMetadata('conflicts with v2 API'),
+        ),
+      })
+      recordHumanTreeNudge({
+        store,
+        runId: run.id,
+        payload: {
+          action: 'prune',
+          agentId: 'a2',
+          detail: 'conflicts with v2 API',
+          loggedToDeadEnds: true,
+          deadEndMessageId: prunedDeadEndMsg.id,
+        },
+      })
 
       // 5. Elite archived & Composed cherry-pick
       store.appendEvent({
@@ -278,7 +305,11 @@ describe('projectStoryBeatMessages', () => {
       expect(texts).toContain(
         'you posted #findings · Benchmark dataset is already sorted by timestamp',
       )
-      expect(texts).toContain('you focused a1')
+      expect(texts).toContain('You favored a1 → asking a0 to build on or archive this direction')
+      expect(texts).toContain('You challenged a2 → asking a0 for a rival-model Falsifier')
+      expect(texts).toContain('You pruned a2 — "conflicts with v2 API" (logged to #dead-ends)')
+      // Deduplicates linked prune #dead-ends message so no duplicate human_whiteboard beat appears
+      expect(texts.filter((t) => t.includes('conflicts with v2 API'))).toHaveLength(1)
       expect(texts).toContain('Elite archived · a1 [simd-scan] · 98.4')
       expect(texts).toContain('Composed · a0 ← a1 (2 files)')
       expect(texts).toContain('Cohort settled · a1, a2 complete')

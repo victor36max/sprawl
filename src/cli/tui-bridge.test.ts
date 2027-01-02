@@ -3583,4 +3583,184 @@ describe('TuiOrchestratorBridge', () => {
 
     bridge.stop(false)
   })
+
+  it('routes p prune-with-reason, v Challenge, and f Favor from TUI hotkeys through TuiOrchestratorBridge with immediate [1] Chat echoes', async () => {
+    const store = createStore()
+    const created = store.createRun({
+      id: 'run-copilot-e2e',
+      prompt: 'Co-pilot intervention test',
+      mode: 'repo',
+      rootPath: '/tmp/copilot',
+      branchFactor: 3,
+      maxDepth: 2,
+      maxAgents: 8,
+      maxConcurrent: 4,
+    })
+    const a0 = store.createAgent({
+      id: 'a0',
+      runId: created.run.id,
+      depth: 0,
+      hypothesis: 'Lead',
+      angle: 'Coordinate',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'sleeping',
+      workspacePath: '/tmp/copilot/a0',
+      scopedChannelId: created.channels.rootScoped.id,
+    })
+    const a1 = store.createAgent({
+      id: 'a1',
+      runId: created.run.id,
+      parentId: 'a0',
+      depth: 1,
+      hypothesis: 'Legacy v1 endpoint rewrite',
+      angle: 'Rewrite',
+      profileName: 'claude',
+      harness: 'claude',
+      status: 'running',
+      workspacePath: '/tmp/copilot/a1',
+      scopedChannelId: created.channels.rootScoped.id,
+    })
+    const a2 = store.createAgent({
+      id: 'a2',
+      runId: created.run.id,
+      parentId: 'a0',
+      depth: 1,
+      hypothesis: 'Shadow versioned router',
+      angle: 'Canary',
+      profileName: 'codex',
+      harness: 'codex',
+      status: 'running',
+      workspacePath: '/tmp/copilot/a2',
+      scopedChannelId: created.channels.rootScoped.id,
+    })
+
+    const pruneBranch = vi.fn(
+      async (agentId: string, _reason: string, opts?: { readonly humanReason?: string }) => {
+        const target = store.getAgent(agentId)
+        if (target) store.transitionAgentStatus(target.id, 'pruned')
+        const humanReason = opts?.humanReason
+        store.appendEvent({
+          runId: created.run.id,
+          agentId,
+          kind: 'human_tree_nudge',
+          payload: {
+            action: 'prune',
+            agentId,
+            ...(humanReason !== undefined
+              ? { detail: humanReason, loggedToDeadEnds: true }
+              : { loggedToDeadEnds: false }),
+          },
+        })
+        return target ? [target] : []
+      },
+    )
+    const challengeBranch = vi.fn(async (agentId: string) => {
+      const ev = store.appendEvent({
+        runId: created.run.id,
+        agentId,
+        kind: 'human_tree_nudge',
+        payload: { action: 'challenge', agentId },
+      })
+      return {
+        action: 'challenge' as const,
+        agentId,
+        delivery: 'woke' as const,
+        remainingBudget: 5,
+        maxAgents: 8,
+        eventId: ev.id,
+      }
+    })
+    const favorBranch = vi.fn(async (agentId: string) => {
+      const ev = store.appendEvent({
+        runId: created.run.id,
+        agentId,
+        kind: 'human_tree_nudge',
+        payload: { action: 'favor', agentId },
+      })
+      return {
+        action: 'favor' as const,
+        agentId,
+        delivery: 'woke' as const,
+        remainingBudget: 5,
+        maxAgents: 8,
+        eventId: ev.id,
+      }
+    })
+
+    const terminal = new VirtualTerminal({ columns: 140, rows: 30 })
+    const bridge = new TuiOrchestratorBridge({
+      store,
+      orchestrator: {
+        onEvent: () => () => {},
+        getRunId: () => created.run.id,
+        getSnapshot: () => ({
+          run: store.getRun(created.run.id)!,
+          agents: [a0, a1, a2],
+          activeSlots: 2,
+          maxConcurrent: 4,
+          queuedCount: 0,
+          totalAgents: 3,
+          maxAgents: 8,
+          maxDepthReached: 1,
+          maxDepth: 2,
+          totalTokensIn: 0,
+          totalTokensOut: 0,
+          totalCostUsd: 0,
+          elapsedMs: 5_000,
+          mcpBaseUrl: null,
+        }),
+        steer: vi.fn(async () => {
+          throw new Error('unexpected steer')
+        }),
+        pruneBranch,
+        challengeBranch,
+        favorBranch,
+        expandAgent: vi.fn(async () => ({
+          parent: a0,
+          scopedChannel: created.channels.rootScoped,
+          children: [],
+          remainingAgentBudget: 5,
+        })),
+        pause: vi.fn(async () => {}),
+        cancel: vi.fn(async () => {}),
+      },
+      initialRunId: created.run.id,
+      terminal,
+      themeOptions: { color: 'none' },
+      writeOutput: () => {},
+      tickIntervalMs: 0,
+    })
+    bridge.start()
+
+    // Enter Nav mode, select a2 -> Challenge (v) and Favor (f)
+    terminal.sendInput('\t')
+    bridge.app.selectAgent('a2')
+    terminal.sendInput('v')
+    terminal.sendInput('f')
+    await new Promise((resolve) => setTimeout(resolve, 10))
+
+    // Select a1 -> Prune-with-reason
+    bridge.app.selectAgent('a1')
+    terminal.sendInput('p')
+    for (const ch of 'conflicts with v2 API') {
+      terminal.sendInput(ch)
+    }
+    terminal.sendInput('\r')
+    await new Promise((resolve) => setTimeout(resolve, 10))
+
+    expect(challengeBranch).toHaveBeenCalledWith('a2')
+    expect(favorBranch).toHaveBeenCalledWith('a2')
+    expect(pruneBranch).toHaveBeenCalledWith('a1', 'conflicts with v2 API', {
+      humanReason: 'conflicts with v2 API',
+      recordHumanNudge: true,
+    })
+
+    const beatTexts = bridge.app.getState().channelMessages.map((m) => m.storyBeat?.text ?? m.body)
+    expect(beatTexts).toContain('You challenged a2 → asking a0 for a rival-model Falsifier')
+    expect(beatTexts).toContain('You favored a2 → asking a0 to build on or archive this direction')
+    expect(beatTexts).toContain('You pruned a1 — "conflicts with v2 API" (logged to #dead-ends)')
+
+    bridge.stop(false)
+  })
 })

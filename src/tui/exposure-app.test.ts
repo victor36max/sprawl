@@ -3488,6 +3488,278 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
       app.stop(false)
     }
   })
+
+  it('supports conversational tree co-pilot controls: p prune-with-reason, v Challenge, f Favor, budget feedback, and gating across 60/90/140 cols & NO_COLOR', () => {
+    for (const [width, color] of [
+      [140, 'truecolor'],
+      [90, 'none'],
+      [60, 'none'],
+    ] as const) {
+      const pruned: Array<{ id: string; count: number; reason?: string }> = []
+      const challenged: string[] = []
+      const favored: string[] = []
+
+      const baseState = createRunningState({
+        totalNodes: 3,
+        maxAgents: 8,
+        agents: [
+          {
+            id: 'a0',
+            parentId: null,
+            depth: 0,
+            hypothesis: 'Lead coordinator',
+            harness: 'pi',
+            status: 'sleeping',
+            ageLabel: '4m',
+          },
+          {
+            id: 'a1',
+            parentId: 'a0',
+            depth: 1,
+            hypothesis: 'Custom TCP framing',
+            harness: 'claude',
+            status: 'running',
+            ageLabel: '3m',
+          },
+          {
+            id: 'a2',
+            parentId: 'a0',
+            depth: 1,
+            hypothesis: 'Versioned REST shadow router',
+            harness: 'codex',
+            status: 'running',
+            isLeading: true,
+            ageLabel: '2m',
+          },
+        ],
+      })
+
+      const term = new VirtualTerminal({ columns: width, rows: 30 })
+      const app = new ExposureRecordTui({
+        state: baseState,
+        terminal: term,
+        themeOptions: { color },
+        actions: {
+          onPrune: (id, count, reason) => {
+            pruned.push({ id, count, ...(reason !== undefined ? { reason } : {}) })
+          },
+          onChallenge: (id) => {
+            challenged.push(id)
+          },
+          onFavor: (id) => {
+            favored.push(id)
+          },
+        },
+      })
+      app.start()
+
+      // Switch to Nav mode; a2 is initially selected (isLeading)
+      term.sendInput('\t')
+      expect(app.getFocusMode()).toBe('nav')
+      expect(app.getSelectedAgentId()).toBe('a2')
+
+      // 1. Challenge (v) and Favor (f) fire on eligible non-Lead branch a2
+      term.sendInput('v')
+      term.sendInput('f')
+      expect(challenged).toEqual(['a2'])
+      expect(favored).toEqual(['a2'])
+
+      // 2. Select a0 (Lead) -> v and f are ignored cleanly
+      app.selectAgent('a0')
+      term.sendInput('v')
+      term.sendInput('f')
+      expect(challenged).toEqual(['a2'])
+      expect(favored).toEqual(['a2'])
+
+      // 3. Select a1 -> p + inline reason -> Enter forwards reason
+      app.selectAgent('a1')
+      term.sendInput('p')
+      expect(app.isPruneConfirmOpen()).toBe(true)
+      for (const ch of 'conflicts with v2 API') {
+        term.sendInput(ch)
+      }
+      term.sendInput('\r')
+      expect(app.isPruneConfirmOpen()).toBe(false)
+      expect(pruned).toEqual([{ id: 'a1', count: 0, reason: 'conflicts with v2 API' }])
+
+      // 4. Instant 1-key confirm on empty reason (p -> y) on a2
+      app.selectAgent('a2')
+      term.sendInput('p')
+      expect(app.isPruneConfirmOpen()).toBe(true)
+      term.sendInput('y')
+      expect(pruned).toEqual([
+        { id: 'a1', count: 0, reason: 'conflicts with v2 API' },
+        { id: 'a2', count: 0 },
+      ])
+
+      // 5. Budget exhausted: v shows inline status feedback with (8/8) visible at 60 cols; Esc and closing Config clear it
+      app.updateState({
+        ...baseState,
+        totalNodes: 8,
+        maxAgents: 8,
+      })
+      app.selectAgent('a2')
+      term.sendInput('v')
+      expect(challenged).toEqual(['a2'])
+      expect(app.getRailStatusNotice()).toContain('Budget full (8/8)')
+      app.tui.renderNow()
+      const screenWithNotice = app.tui.getScreenLines()
+      for (const line of screenWithNotice) {
+        expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+      }
+      expect(stripTerminalSequences(screenWithNotice.at(-1) ?? '')).toContain('Budget full (8/8)')
+
+      // Esc in Nav mode dismisses the notice and restores the bottom rail
+      term.sendInput('\u001b')
+      expect(app.getRailStatusNotice()).toBeUndefined()
+
+      // Re-trigger notice, open Config ('c'), then close Config ('Esc') without raising max_agents -> notice clears
+      term.sendInput('v')
+      expect(app.getRailStatusNotice()).toContain('(8/8)')
+      term.sendInput('c')
+      expect(app.isSettingsOverlayOpen()).toBe(true)
+      term.sendInput('\u001b')
+      expect(app.isSettingsOverlayOpen()).toBe(false)
+      expect(app.getRailStatusNotice()).toBeUndefined()
+
+      // Re-trigger notice -> f Favor still works and clears notice
+      term.sendInput('v')
+      expect(app.getRailStatusNotice()).toContain('(8/8)')
+      term.sendInput('f')
+      expect(favored).toEqual(['a2', 'a2'])
+      expect(app.getRailStatusNotice()).toBeUndefined()
+
+      // 6. When [4] Stream is active, v toggles Stream Compact/Verbose and bottom rail dims [v] Challenge (no FILTRATION, click ignored)
+      app.updateState(baseState)
+      app.selectAgent('a2')
+      term.sendInput('4')
+      expect(app.getActiveTab()).toBe('stream')
+      app.tui.renderNow()
+      const streamRailRow = app.tui.getScreenLines().length - 1
+      const streamRailLine = app.tui.getScreenLines()[streamRailRow] ?? ''
+      const streamRailPlain = stripTerminalSequences(streamRailLine)
+      if (color === 'none') {
+        expect(streamRailPlain).toContain('(v)')
+        expect(streamRailPlain).not.toContain('[v]')
+      } else {
+        expect(streamRailLine).not.toContain(app.theme.hotkey('v', true))
+        expect(streamRailLine).toContain(app.theme.hotkey('v', false))
+      }
+      const streamVCol = streamRailPlain.indexOf(color === 'none' ? '(v)' : ' v ')
+      expect(streamVCol).toBeGreaterThanOrEqual(0)
+      sendSgrClick(term, streamVCol + 1, streamRailRow)
+      expect(challenged).toEqual(['a2'])
+      expect(app.isStreamVerbose()).toBe(false)
+      term.sendInput('v')
+      expect(app.isStreamVerbose()).toBe(true)
+      expect(challenged).toEqual(['a2'])
+
+      // Switching back to [1] Chat restores FILTRATION-lit [v] Challenge and mouse click parity
+      term.sendInput('1')
+      app.tui.renderNow()
+      const railRow = app.tui.getScreenLines().length - 1
+      const railPlain = stripTerminalSequences(app.tui.getScreenLines()[railRow] ?? '')
+      const vNeedle = color === 'none' ? '[v]' : 'Challenge'
+      const fNeedle = color === 'none' ? '[f]' : 'Favor'
+      const vCol = railPlain.indexOf(vNeedle)
+      const fCol = railPlain.indexOf(fNeedle)
+      expect(vCol).toBeGreaterThanOrEqual(0)
+      expect(fCol).toBeGreaterThanOrEqual(0)
+      sendSgrClick(term, vCol + 1, railRow)
+      sendSgrClick(term, fCol + 1, railRow)
+      expect(challenged).toEqual(['a2', 'a2'])
+      expect(favored).toEqual(['a2', 'a2', 'a2'])
+
+      app.stop(false)
+    }
+  })
+
+  it('clears stale budget-exhausted railStatusNotice when run completes or selected branch becomes pruned/failed', () => {
+    const fullBudgetState = createRunningState({
+      totalNodes: 8,
+      maxAgents: 8,
+      agents: [
+        {
+          id: 'a0',
+          parentId: null,
+          depth: 0,
+          hypothesis: 'Lead coordinator',
+          harness: 'pi',
+          status: 'sleeping',
+          ageLabel: '4m',
+        },
+        {
+          id: 'a2',
+          parentId: 'a0',
+          depth: 1,
+          hypothesis: 'Versioned REST shadow router',
+          harness: 'codex',
+          status: 'running',
+          isLeading: true,
+          ageLabel: '2m',
+        },
+      ],
+    })
+
+    // 1. Terminal run transition at maxAgents clears notice and restores [f] Follow up a0 / [q] Quit
+    const term1 = new VirtualTerminal({ columns: 140, rows: 30 })
+    const app1 = new ExposureRecordTui({
+      state: fullBudgetState,
+      terminal: term1,
+      themeOptions: { color: 'truecolor' },
+    })
+    app1.start()
+    app1.focusNav()
+    app1.selectAgent('a2')
+    term1.sendInput('v')
+    expect(app1.getRailStatusNotice()).toContain('Budget full (8/8)')
+
+    app1.updateState({
+      ...fullBudgetState,
+      status: 'completed',
+      completion: {
+        outcome: 'completed',
+        winnerAgentId: 'a2',
+        winnerSummary: 'All checks passed.',
+        resumeCommand: 'sprawl resume run-test',
+      },
+    })
+    expect(app1.getRailStatusNotice()).toBeUndefined()
+    app1.tui.renderNow()
+    const completedRailPlain = stripTerminalSequences(app1.tui.getScreenLines().at(-1) ?? '')
+    expect(completedRailPlain).not.toContain('Budget full')
+    expect(completedRailPlain).toContain('Follow up a0')
+    expect(completedRailPlain).toContain('Quit')
+    app1.stop(false)
+
+    // 2. Selected branch transitioning to pruned or failed at maxAgents clears notice immediately
+    for (const nextStatus of ['pruned', 'failed'] as const) {
+      const term2 = new VirtualTerminal({ columns: 140, rows: 30 })
+      const app2 = new ExposureRecordTui({
+        state: fullBudgetState,
+        terminal: term2,
+        themeOptions: { color: 'truecolor' },
+      })
+      app2.start()
+      app2.focusNav()
+      app2.selectAgent('a2')
+      term2.sendInput('v')
+      expect(app2.getRailStatusNotice()).toContain('Budget full (8/8)')
+
+      app2.updateState({
+        ...fullBudgetState,
+        agents: fullBudgetState.agents.map((agent) =>
+          agent.id === 'a2' ? { ...agent, status: nextStatus } : agent,
+        ),
+      })
+      expect(app2.getRailStatusNotice()).toBeUndefined()
+      app2.tui.renderNow()
+      const railPlain = stripTerminalSequences(app2.tui.getScreenLines().at(-1) ?? '')
+      expect(railPlain).not.toContain('Budget full')
+      expect(railPlain).toContain('Pause')
+      app2.stop(false)
+    }
+  })
 })
 
 function clickNeedle(term: VirtualTerminal, lines: readonly string[], needle: string): void {

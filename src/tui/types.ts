@@ -294,7 +294,13 @@ export interface ExposureActions {
   readonly onStopAllActive?: () => void | Promise<void>
   readonly onSteer?: (target: SteerTarget, message: string) => void | Promise<void>
   readonly onFollowUp?: (message: string) => void | Promise<void>
-  readonly onPrune?: (agentId: string, descendantCount: number) => void | Promise<void>
+  readonly onPrune?: (
+    agentId: string,
+    descendantCount: number,
+    reason?: string,
+  ) => void | Promise<void>
+  readonly onChallenge?: (agentId: string) => void | Promise<void>
+  readonly onFavor?: (agentId: string) => void | Promise<void>
   readonly onExpand?: (agentId: string) => void | Promise<void>
   readonly onUpdateGuardrails?: (patch: LiveGuardrailUpdate) => void | Promise<void>
   readonly onPersistTheme?: (theme: ThemeMode) => string | void | Promise<string | void>
@@ -540,6 +546,49 @@ export function canPruneAgent(state: ExposureState, agent: AgentNodeView | undef
     return false
   }
   return agent.status === 'queued' || agent.status === 'running' || agent.status === 'sleeping'
+}
+
+function isEligibleNonLeadNudgeTarget(
+  state: ExposureState,
+  agent: AgentNodeView | undefined,
+): boolean {
+  if (state.readOnly === true || !agent) {
+    return false
+  }
+  if (isTerminalRunStatus(state.status)) {
+    return false
+  }
+  if (agent.id === 'a0') {
+    return false
+  }
+  if (agent.status === 'pruned' || agent.status === 'failed' || agent.status === 'cancelled') {
+    return false
+  }
+  if (agent.specialization === 'falsifier') {
+    return false
+  }
+  return true
+}
+
+export function isChallengeBudgetExhausted(
+  state: ExposureState,
+  agent: AgentNodeView | undefined,
+): boolean {
+  if (!isEligibleNonLeadNudgeTarget(state, agent)) {
+    return false
+  }
+  return state.totalNodes >= state.maxAgents
+}
+
+export function canChallengeAgent(state: ExposureState, agent: AgentNodeView | undefined): boolean {
+  if (!isEligibleNonLeadNudgeTarget(state, agent)) {
+    return false
+  }
+  return state.totalNodes < state.maxAgents
+}
+
+export function canFavorAgent(state: ExposureState, agent: AgentNodeView | undefined): boolean {
+  return isEligibleNonLeadNudgeTarget(state, agent)
 }
 
 export function canExpandAgent(state: ExposureState, agent: AgentNodeView | undefined): boolean {

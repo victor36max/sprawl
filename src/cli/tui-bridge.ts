@@ -19,7 +19,15 @@ import {
   readPersistedOptionalCap,
 } from '@/cli/tui-projection'
 import {
+  executeTuiChallengeAction,
+  executeTuiFavorAction,
+  executeTuiPruneAction,
+  executeTuiWhiteboardAction,
+  type TuiBridgeNudgeHost,
+} from '@/cli/tui-bridge-nudges'
+import {
   appendAssistantTextToStreamEntries,
+  buildBootingExposureState,
   buildBridgeLiveSettingsState,
   persistBridgeThemePreference,
   saveBridgeGuardrailDefaults,
@@ -87,6 +95,8 @@ export interface TuiBridgeOptions {
         | 'updateGuardrails'
         | 'sendHumanMessage'
         | 'postWhiteboardNote'
+        | 'challengeBranch'
+        | 'favorBranch'
         | 'interruptLead'
         | 'stopAllActive'
       >
@@ -276,13 +286,14 @@ export class TuiOrchestratorBridge {
           }
           this.dispatchPostCompletionAction({ kind: 'follow-up', message })
         },
-        onPrune: async (agentId) => {
-          try {
-            await this.orchestrator.pruneBranch(agentId, 'Pruned by user from TUI')
-            this.sync()
-          } catch (error) {
-            this.reportActionError('prune', error)
-          }
+        onPrune: async (agentId, _descendantCount, reason) => {
+          await executeTuiPruneAction(this.buildNudgeHost(), agentId, reason)
+        },
+        onChallenge: async (agentId) => {
+          await executeTuiChallengeAction(this.buildNudgeHost(), agentId)
+        },
+        onFavor: async (agentId) => {
+          await executeTuiFavorAction(this.buildNudgeHost(), agentId)
         },
         onExpand: async (agentId) => {
           try {
@@ -850,26 +861,13 @@ export class TuiOrchestratorBridge {
     const run = this.store.isOpen ? this.store.getRun(this.runId) : null
 
     if (run === null) {
-      return {
+      return buildBootingExposureState({
         runId: this.runId,
-        mode: 'non-repo',
-        status: 'booting',
-        branchFactor: 3,
-        activeSlots: 0,
-        maxConcurrent: 6,
-        totalNodes: 0,
-        maxAgents: 20,
-        currentDepth: 0,
-        maxDepth: 3,
         elapsedLabel: formatElapsedLabel(now - this.startedAtMs),
-        agents: [],
-        channelMessages: [],
-        findings: [],
-        deadEnds: [],
-        streamEntries: [...this.streamEntries],
+        streamEntries: this.streamEntries,
         completion: this.completion,
-        ...(this.canReturnToLauncher ? { canReturnToLauncher: true } : {}),
-      }
+        canReturnToLauncher: this.canReturnToLauncher,
+      })
     }
 
     let activeSlots = 0
@@ -1049,28 +1047,38 @@ export class TuiOrchestratorBridge {
     }
   }
 
-  private async handleWhiteboardNoteSubmit(
+  private pushLocalNotice(message: ChannelMessageView): void {
+    this.localChatNotices.push(message)
+    if (this.localChatNotices.length > 20) {
+      this.localChatNotices.splice(0, this.localChatNotices.length - 20)
+    }
+  }
+
+  private buildNudgeHost(): TuiBridgeNudgeHost {
+    return {
+      orchestrator: this.orchestrator,
+      nowMs: this.nowMs,
+      pushOptimisticEcho: (message) => {
+        this.pendingHumanEchoes.push(message)
+        return message.id
+      },
+      removeOptimisticEcho: (echoId) => this.removeOptimisticHumanEcho(echoId),
+      pushLocalNotice: (message) => this.pushLocalNotice(message),
+      nextNoticeId: () => {
+        this.pendingEchoSeq += 1
+        return 950_000_000 + this.pendingEchoSeq
+      },
+      reportActionError: (action, error) => this.reportActionError(action, error),
+      sync: () => this.sync(),
+    }
+  }
+
+  private handleWhiteboardNoteSubmit(
     command: ComposerWhiteboardCommand,
     message: string,
     rawInput: string,
   ): Promise<void> {
-    const echoId = this.pushOptimisticHumanEcho(null, message, command)
-    this.sync()
-    try {
-      if (this.orchestrator.postWhiteboardNote !== undefined) {
-        await this.orchestrator.postWhiteboardNote(command, message)
-      } else if (this.orchestrator.sendHumanMessage !== undefined) {
-        await this.orchestrator.sendHumanMessage(rawInput)
-      } else {
-        await this.orchestrator.steer({ scope: 'global' }, rawInput)
-      }
-      this.removeOptimisticHumanEcho(echoId)
-      this.sync()
-    } catch (error) {
-      this.removeOptimisticHumanEcho(echoId)
-      this.pushChatErrorNotice(null, error, command)
-      this.reportActionError('postWhiteboardNote', error)
-    }
+    return executeTuiWhiteboardAction(this.buildNudgeHost(), command, message, rawInput)
   }
 
   private pushOptimisticHumanEcho(
@@ -1105,7 +1113,7 @@ export class TuiOrchestratorBridge {
     this.pendingEchoSeq += 1
     const isoNow = new Date(this.nowMs()).toISOString()
     const clockTime = extractShortClockTime(isoNow)
-    this.localChatNotices.push(
+    this.pushLocalNotice(
       buildChatErrorNoticeMessage({
         id: 950_000_000 + this.pendingEchoSeq,
         targetAgentId,
@@ -1115,9 +1123,6 @@ export class TuiOrchestratorBridge {
         ...(clockTime !== undefined ? { clockTime } : {}),
       }),
     )
-    if (this.localChatNotices.length > 20) {
-      this.localChatNotices.splice(0, this.localChatNotices.length - 20)
-    }
   }
 
   private removeOptimisticHumanEcho(echoId: number): void {
