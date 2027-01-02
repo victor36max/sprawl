@@ -517,9 +517,16 @@ export class ComposerDockComponent implements Component, Focusable {
     const cadenceGlyph =
       this.cadenceFrame !== undefined ? getExposureCadenceGlyph(this.cadenceFrame) : '▒▒'
 
+    const hasPendingQuestion =
+      state.pendingQuestion != null || state.leadWaitingReason === 'user_question'
+
     if (parsed.hasInlineMention && !parsed.isTargetValid) {
       left.push({
         text: ` ${theme.style(breakpoint === 'narrow' ? 'inactive target' : `@${parsed.displayTarget} is not active`, 'Z8')}`,
+      })
+    } else if (hasPendingQuestion && !leadBusy) {
+      left.push({
+        text: ` ${theme.filtrationPill('NEEDS INPUT')}`,
       })
     } else if (leadBusy) {
       const lead = state.agents.find((agent) => agent.id === LEAD_AGENT_ID)
@@ -676,10 +683,15 @@ export class ComposerDockComponent implements Component, Focusable {
   }
 
   private renderEmptyInputRow(editorWidth: number, targetDisplay: string): string {
-    const { theme } = this
+    const { theme, state } = this
+    const hasPendingQuestion =
+      state.pendingQuestion != null || state.leadWaitingReason === 'user_question'
+    const basePlaceholder = hasPendingQuestion
+      ? "Reply to Lead's question..."
+      : `Message ${targetDisplay}…`
     const placeholderText = this.isFocused
-      ? `Message ${targetDisplay}…`
-      : `Message ${targetDisplay}… (press i or Enter to type)`
+      ? basePlaceholder
+      : `${basePlaceholder} (press i or Enter to type)`
     if (this.isFocused) {
       const cursor = `${CURSOR_MARKER}${renderFakeCursor(' ')}`
       const remaining = Math.max(0, editorWidth - 1)

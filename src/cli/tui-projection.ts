@@ -6,6 +6,7 @@ import {
   normalizeToolResultStreamPayload,
 } from '@/adapters/tool-summary'
 import { formatPromotionTarget } from '@/cli/headless-bridge'
+import { projectStoreUserQuestions } from '@/cli/tui-question-projection'
 import {
   BRANCH_FOLD_KIND,
   collectComposedSourceBranches,
@@ -1028,6 +1029,7 @@ export interface ProjectAgentNodeViewParams {
   readonly stallSpawnCount?: number
   readonly errorReason?: string
   readonly liveActivity?: AgentLiveActivityView
+  readonly needsInput?: boolean
 }
 
 export function aggregateRunUsage(agents: readonly AgentRecord[]): RunUsageView {
@@ -1059,6 +1061,7 @@ export function projectAgentNodeView(params: ProjectAgentNodeViewParams): AgentN
     stallSpawnCount,
     errorReason,
     liveActivity,
+    needsInput,
   } = params
   const totalTokens = agent.tokensIn + agent.tokensOut
 
@@ -1093,6 +1096,7 @@ export function projectAgentNodeView(params: ProjectAgentNodeViewParams): AgentN
     ...(scopedChannelName !== undefined ? { scopedChannelName } : {}),
     ...(liveActivity !== undefined ? { liveActivity } : {}),
     ...(unreadMentions !== undefined && unreadMentions > 0 ? { unreadMentions } : {}),
+    ...(needsInput === true ? { needsInput: true } : {}),
   }
 }
 
@@ -1117,6 +1121,12 @@ export function buildReadOnlyInspectState(
   const unreadMentionsByAgent = computeWaitingUnreadMentions(store, run.id, workers)
 
   let currentDepth = 0
+  const { questionMessages, pendingQuestion } = projectStoreUserQuestions({
+    store,
+    runId: run.id,
+    workerById,
+    nowMs,
+  })
   const agents: AgentNodeView[] = workers.map((agent) => {
     if (agent.depth > currentDepth) {
       currentDepth = agent.depth
@@ -1124,16 +1134,22 @@ export function buildReadOnlyInspectState(
     const scopedChannelName =
       agent.scopedChannelId !== null ? channelNameById.get(agent.scopedChannelId) : undefined
     const unreadMentions = unreadMentionsByAgent.get(agent.id)
+    const needsInput = pendingQuestion !== null && pendingQuestion.agentId === agent.id
     return projectAgentNodeView({
       agent,
       leadingAgentId,
       nowMs,
       ...(scopedChannelName !== undefined ? { scopedChannelName } : {}),
       ...(unreadMentions !== undefined ? { unreadMentions } : {}),
+      ...(needsInput ? { needsInput: true } : {}),
     })
   })
 
-  const { channelMessages, findings, deadEnds } = projectStoreChannels({
+  const {
+    channelMessages: rawChannelMessages,
+    findings,
+    deadEnds,
+  } = projectStoreChannels({
     store,
     runId: run.id,
     channels,
@@ -1141,6 +1157,10 @@ export function buildReadOnlyInspectState(
     leadingAgentId,
     nowMs,
   })
+  const channelMessages =
+    questionMessages.length > 0
+      ? [...rawChannelMessages, ...questionMessages].toSorted(compareChannelMessagesByTime)
+      : rawChannelMessages
 
   const elapsedMs = Math.max(0, Date.parse(run.updatedAt) - Date.parse(run.createdAt))
   const completion = hydratePersistedDeliverableSummary({
@@ -1171,6 +1191,7 @@ export function buildReadOnlyInspectState(
     deadEnds,
     streamEntries: readAgentStreamEntries(runDir, workers),
     ...(completion !== null ? { completion } : {}),
+    ...(pendingQuestion !== null ? { pendingQuestion } : {}),
     workspaceMode: run.workspaceMode,
     canInspectDiff: run.workspaceMode !== 'shared',
     readOnly: true,

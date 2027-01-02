@@ -35,6 +35,7 @@ import {
   renderLayoutFrameSnapshot,
   resolveDiffPeekRequest,
   resolveInitialAgentSelection,
+  routeExposureBottomRailAction,
   routeExposureGlobalKey,
   routeExposureNavKey,
 } from './exposure-layout'
@@ -154,6 +155,7 @@ export class ExposureRecordTui {
   private started = false
   private stopped = false
   private summaryPrinted = false
+  private lastBellQuestionId: string | null = null
 
   constructor(options: ExposureRecordTuiOptions) {
     this.state = options.state
@@ -229,6 +231,15 @@ export class ExposureRecordTui {
       },
       onResultAction: (action: ResultFooterAction) => {
         this.handleResultFooterAction(action)
+      },
+      onSelectQuestionOption: (_questionId: string, _optionIndex: number, label: string) => {
+        if (!this.dismissModalOrConfirm() && this.state.readOnly !== true) {
+          this.handleComposerSubmit({
+            targetAgentId: LEAD_AGENT_ID,
+            message: label,
+            rawInput: label,
+          })
+        }
       },
       getMinBodyRows: getBodyRows,
       nowMs: this.nowMs,
@@ -645,6 +656,17 @@ export class ExposureRecordTui {
   }
 
   updateState(nextState: ExposureState): void {
+    const nextPendingQuestionId = nextState.pendingQuestion?.id ?? null
+    if (
+      this.started &&
+      !this.stopped &&
+      nextState.readOnly !== true &&
+      nextPendingQuestionId !== null &&
+      nextPendingQuestionId !== this.lastBellQuestionId
+    ) {
+      this.terminal.write('\x07')
+    }
+    this.lastBellQuestionId = nextPendingQuestionId
     this.state = nextState
 
     if (
@@ -998,26 +1020,19 @@ export class ExposureRecordTui {
       return
     }
     this.tui.resetTextSelection()
-    const dispatch: Record<BottomRailAction, () => void> = {
-      'cycle-tab': () => this.cycleActivePane(1),
-      'toggle-focus': () => {
-        if (this.focusMode === 'composer') {
-          this.focusNav()
-        } else {
-          this.focusComposer()
-        }
-      },
-      'focus-composer': () => this.focusComposer(),
-      steer: () => this.openSteer('global'),
-      diff: () => this.openDiffPeek(),
-      prune: () => this.openPruneConfirm(),
-      expand: () => this.expandAgent(this.getSelectedAgent()),
-      config: () => this.openSettingsOverlay(),
-      launcher: () => this.triggerReturnOrConfirm(),
-      'follow-up': () => this.openFollowUp(),
-      quit: () => this.shutdown('user_quit'),
-    }
-    dispatch[action]()
+    routeExposureBottomRailAction(action, {
+      onCycleTab: () => this.cycleActivePane(1),
+      onToggleFocus: () => (this.focusMode === 'composer' ? this.focusNav() : this.focusComposer()),
+      onFocusComposer: () => this.focusComposer(),
+      onSteer: () => this.openSteer('global'),
+      onDiff: () => this.openDiffPeek(),
+      onPrune: () => this.openPruneConfirm(),
+      onExpand: () => this.expandAgent(this.getSelectedAgent()),
+      onConfig: () => this.openSettingsOverlay(),
+      onLauncher: () => this.triggerReturnOrConfirm(),
+      onFollowUp: () => this.openFollowUp(),
+      onQuit: () => this.shutdown('user_quit'),
+    })
   }
 
   private handleResultFooterAction(action: ResultFooterAction): void {
@@ -1094,21 +1109,10 @@ export class ExposureRecordTui {
   }
 
   private markTabSeen(tab: InspectorTab): void {
-    const counts: Partial<Record<InspectorTab, () => void>> = {
-      channel: () => {
-        this.seenCounts.channel = this.state.channelMessages.length
-      },
-      findings: () => {
-        this.seenCounts.findings = this.state.findings.length
-      },
-      'dead-ends': () => {
-        this.seenCounts.deadEnds = this.state.deadEnds.length
-      },
-      stream: () => {
-        this.seenCounts.stream = this.state.streamEntries.length
-      },
-    }
-    counts[tab]?.()
+    if (tab === 'channel') this.seenCounts.channel = this.state.channelMessages.length
+    else if (tab === 'findings') this.seenCounts.findings = this.state.findings.length
+    else if (tab === 'dead-ends') this.seenCounts.deadEnds = this.state.deadEnds.length
+    else if (tab === 'stream') this.seenCounts.stream = this.state.streamEntries.length
   }
 
   private reconcileCadence(): void {

@@ -20,6 +20,10 @@ import {
   readPersistedOptionalCap,
 } from '@/cli/tui-projection'
 import {
+  buildBridgeLiveSettingsState,
+  projectStoreUserQuestions,
+} from '@/cli/tui-question-projection'
+import {
   formatDurationMs,
   saveGlobalTheme,
   saveScopedRunConfig,
@@ -49,7 +53,6 @@ import {
   type ExposureState,
   type ExposureThemeOptions,
   type LeadWaitingReason,
-  type LiveSettingsState,
   type StreamEntryView,
   type UrgencyBannerView,
 } from '@/tui/index'
@@ -695,6 +698,18 @@ export class TuiOrchestratorBridge {
         this.leadWaitingReason = event.reason
         break
 
+      case 'user_question_requested':
+        if (!event.autoProceeded && event.question.status === 'pending') {
+          this.leadWaitingReason = 'user_question'
+        }
+        break
+
+      case 'user_question_resolved':
+        if (this.leadWaitingReason === 'user_question') {
+          this.leadWaitingReason = null
+        }
+        break
+
       case 'deliverable_ready': {
         const composedFrom = this.store.isOpen
           ? collectComposedSourceBranches(this.store, event.runId, event.agent.id)
@@ -906,6 +921,12 @@ export class TuiOrchestratorBridge {
 
     this.activityTracker.reconcileWorkers(workers, now)
     const unreadMentionsByAgent = computeWaitingUnreadMentions(this.store, run.id, workers)
+    const { questionMessages, pendingQuestion } = projectStoreUserQuestions({
+      store: this.store,
+      runId: run.id,
+      workerById,
+      nowMs: now,
+    })
 
     let currentDepth = 0
     const agentViews: AgentNodeView[] = workers.map((agent) => {
@@ -922,6 +943,7 @@ export class TuiOrchestratorBridge {
         agent.status === 'running' ? this.activityTracker.getView(agent.id) : undefined
       const unreadMentions = unreadMentionsByAgent.get(agent.id)
       const supportsLiveSteer = liveSteerByAgent?.[agent.id]
+      const needsInput = pendingQuestion !== null && pendingQuestion.agentId === agent.id
 
       return projectAgentNodeView({
         agent,
@@ -935,6 +957,7 @@ export class TuiOrchestratorBridge {
         ...(scopedChannelName !== undefined ? { scopedChannelName } : {}),
         ...(liveActivity !== undefined ? { liveActivity } : {}),
         ...(unreadMentions !== undefined ? { unreadMentions } : {}),
+        ...(needsInput ? { needsInput: true } : {}),
       })
     })
 
@@ -947,14 +970,16 @@ export class TuiOrchestratorBridge {
       nowMs: now,
     })
 
-    const baseChannelMessages =
-      this.localChatNotices.length > 0
-        ? [...channelMessages, ...this.localChatNotices].toSorted(compareChannelMessagesByTime)
+    const combinedMessages =
+      questionMessages.length > 0 || this.localChatNotices.length > 0
+        ? [...channelMessages, ...questionMessages, ...this.localChatNotices].toSorted(
+            compareChannelMessagesByTime,
+          )
         : channelMessages
     const mergedChannelMessages =
       this.pendingHumanEchoes.length > 0
-        ? [...baseChannelMessages, ...this.pendingHumanEchoes]
-        : baseChannelMessages
+        ? [...combinedMessages, ...this.pendingHumanEchoes]
+        : combinedMessages
 
     let urgency: UrgencyBannerView | null = null
     const firstStalled = this.stalledAgents.entries().next().value
@@ -973,45 +998,14 @@ export class TuiOrchestratorBridge {
     const totalWorkers = workers.length
     const status = totalWorkers === 0 && run.status === 'running' ? 'booting' : run.status
 
-    const hasPersistedConfig = Object.keys(run.config).length > 0
-    const persistedMaxTime =
-      this.guardrailMaxTimeOverride !== undefined
-        ? (this.guardrailMaxTimeOverride ?? undefined)
-        : readPersistedOptionalCap(
-            run.config,
-            'maxTimeMs',
-            hasPersistedConfig ? undefined : this.config?.maxTimeMs,
-          )
-    const persistedMaxCost =
-      this.guardrailMaxCostOverride !== undefined
-        ? (this.guardrailMaxCostOverride ?? undefined)
-        : readPersistedOptionalCap(
-            run.config,
-            'maxCost',
-            hasPersistedConfig ? undefined : this.config?.maxCost,
-          )
-    const persistedSandbox =
-      typeof run.config['sandbox'] === 'boolean'
-        ? run.config['sandbox']
-        : (this.config?.sandbox ?? false)
-    const activePoolNames =
-      this.config !== undefined
-        ? this.config.pool.profiles.map((profile) => profile.name)
-        : Array.isArray(run.config['pool'])
-          ? (run.config['pool'] as unknown[]).filter(
-              (entry): entry is string => typeof entry === 'string',
-            )
-          : []
-
-    const settings: LiveSettingsState = {
-      workspaceMode: run.workspaceMode,
-      sandbox: persistedSandbox,
-      ...(persistedMaxTime !== undefined ? { maxTimeMs: persistedMaxTime } : {}),
-      ...(persistedMaxCost !== undefined ? { maxCost: persistedMaxCost } : {}),
-      activePoolNames,
-      defaultSaveScope: 'project',
+    const settings = buildBridgeLiveSettingsState({
+      run,
+      config: this.config,
+      guardrailMaxTimeOverride: this.guardrailMaxTimeOverride,
+      guardrailMaxCostOverride: this.guardrailMaxCostOverride,
+      readPersistedOptionalCap,
       theme: this.app?.getThemePreference() ?? this.config?.theme ?? 'auto',
-    }
+    })
 
     return {
       runId: run.id,
@@ -1034,7 +1028,8 @@ export class TuiOrchestratorBridge {
       streamEntries: [...this.streamEntries],
       urgency,
       completion: this.completion,
-      leadWaitingReason: this.leadWaitingReason,
+      leadWaitingReason: pendingQuestion !== null ? 'user_question' : this.leadWaitingReason,
+      pendingQuestion,
       workspaceMode: run.workspaceMode,
       settings,
       canInspectDiff: run.workspaceMode !== 'shared',

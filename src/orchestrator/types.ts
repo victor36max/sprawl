@@ -11,6 +11,7 @@ import type {
   ProposalRecord,
   RunRecord,
   SprawlStore,
+  UserQuestionRecord,
 } from '@/store/index'
 import type { WorkspaceManager } from '@/workspace/manager'
 import type { PromoteResult, RepoPromotionStrategy } from '@/workspace/types'
@@ -105,6 +106,7 @@ export type LeadWaitingHumanReason =
   | 'deliverable_ready'
   | 'interrupted'
   | 'stopped_all'
+  | 'user_question'
 
 export interface WatchdogConfig {
   /** Interval between periodic watchdog sweeps in milliseconds. */
@@ -240,6 +242,15 @@ export type OrchestratorEvent =
       readonly type: 'lead_waiting_human'
       readonly agentId: string
       readonly reason: LeadWaitingHumanReason
+    })
+  | (OrchestratorEventBase & {
+      readonly type: 'user_question_requested'
+      readonly question: UserQuestionRecord
+      readonly autoProceeded: boolean
+    })
+  | (OrchestratorEventBase & {
+      readonly type: 'user_question_resolved'
+      readonly question: UserQuestionRecord
     })
   | (OrchestratorEventBase & {
       readonly type: 'deliverable_ready'

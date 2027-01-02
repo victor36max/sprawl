@@ -1,5 +1,6 @@
 import { existsSync } from 'node:fs'
 import {
+  askUserInputSchema,
   completeBranchInputSchema,
   forgetFactInputSchema,
   formatZodIssues,
@@ -12,6 +13,7 @@ import {
   rememberFactInputSchema,
   SprawlToolService,
   spawnChildrenInputSchema,
+  type AskUserToolResult,
   type CherryPickBranchToolResult,
   type CompleteBranchToolResult,
   type ForgetFactToolInput,
@@ -96,6 +98,10 @@ const VALUE_FLAGS = new Set([
   'niche',
   'score',
   'elite-agent',
+  'question',
+  'context',
+  'options',
+  'default-if-headless',
   'root',
   'run-id',
   'agent-id',
@@ -135,6 +141,7 @@ export function formatCtlHelp(): string {
     '  sprawl-ctl list-memory [--include-expired] [--root <dir>] [--json]',
     '  sprawl-ctl record-elite --child <agent-id> --niche "<label>" --summary "<text>" --evidence "<text>" [--score <num>] [--parent-elite-ids <ids...>] [--json]',
     '  sprawl-ctl list-elites [--niche "<label>"] [--limit <N>] [--json]',
+    '  sprawl-ctl ask-user --question "<text>" [--context "<text>"] [--options \'<json-array>\'] [--default-if-headless "<text>"] [--json]',
     '',
     'Environment:',
     '  SPRAWL_RUN_ID     Run identifier (or --run-id <id>)',
@@ -304,6 +311,7 @@ type CtlCommandOutput =
   | { readonly kind: 'list-memory'; readonly result: ListMemoryToolResult }
   | { readonly kind: 'record-elite'; readonly result: RecordEliteToolResult }
   | { readonly kind: 'list-elites'; readonly result: ListElitesToolResult }
+  | { readonly kind: 'ask-user'; readonly result: AskUserToolResult }
 
 function parseCommaSeparatedPathsFlag(
   rawPaths: readonly string[] | undefined,
@@ -549,6 +557,13 @@ function formatSuccessOutput(output: CtlCommandOutput, asJson: boolean): string 
       })
       return `${lines.join('\n')}\n`
     }
+    case 'ask-user': {
+      const { result } = output
+      if (result.status === 'headless_auto_proceed') {
+        return `Headless auto-proceed (${result.question_id}): ${result.assumption}\n`
+      }
+      return `Waiting for user reply (${result.question_id}): ${result.message}\n`
+    }
     default: {
       const exhaustiveCheck: never = output
       return `${JSON.stringify(exhaustiveCheck)}\n`
@@ -637,6 +652,7 @@ export async function runCtl(
     'list-memory',
     'record-elite',
     'list-elites',
+    'ask-user',
   ])
 
   if (!validCommands.has(command)) {
@@ -753,11 +769,13 @@ export async function runCtl(
   try {
     store = SprawlStore.open(resolved.dbPath)
     const activeStore = store
+    const isHeadlessEnv = env['SPRAWL_HEADLESS'] === '1'
     const service = new SprawlToolService({
       store: activeStore,
       getUnhealthyProfiles: () =>
         readUnhealthyProfilesFromStore(activeStore, resolved.context.runId),
       childIdFactory: (parent, index) => allocateChildAgentId(activeStore, parent, index),
+      ...(isHeadlessEnv ? { isHeadless: true } : {}),
       ...(options.callbacks ? { callbacks: options.callbacks } : {}),
     })
 
@@ -1083,6 +1101,30 @@ export async function runCtl(
         }
         const result = service.listElites(resolved.context, validated.data)
         output = { kind: 'list-elites', result }
+        break
+      }
+
+      case 'ask-user': {
+        const question = flags.singles.get('question')
+        if (question === undefined) {
+          throw new McpToolError('INVALID_INPUT', 'ask-user requires --question "<text>"')
+        }
+        const contextText = flags.singles.get('context')
+        const rawOptions = flags.singles.get('options')
+        const parsedOptions =
+          rawOptions !== undefined ? parseJsonArg(rawOptions, '--options') : undefined
+        const defaultIfHeadless = flags.singles.get('default-if-headless')
+        const validated = askUserInputSchema.safeParse({
+          question,
+          ...(contextText !== undefined ? { context: contextText } : {}),
+          ...(parsedOptions !== undefined ? { options: parsedOptions } : {}),
+          ...(defaultIfHeadless !== undefined ? { default_if_headless: defaultIfHeadless } : {}),
+        })
+        if (!validated.success) {
+          throw new McpToolError('INVALID_INPUT', formatZodIssues(validated.error.issues))
+        }
+        const result = await service.askUser(resolved.context, validated.data)
+        output = { kind: 'ask-user', result }
         break
       }
 

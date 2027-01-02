@@ -27,6 +27,7 @@ import type { LineageTreePane } from './lineage-tree'
 import { DismissableVStack } from './mouse-hit'
 import type {
   BottomActionRailComponent,
+  BottomRailAction,
   PruneConfirmBarComponent,
   ReturnToLauncherConfirmBarComponent,
 } from './prompts'
@@ -599,6 +600,40 @@ export function invokeAsyncAction(result: void | Promise<void> | undefined): voi
       // Action errors are handled by the caller/orchestrator.
     })
   }
+}
+
+export interface BottomRailHandlers {
+  readonly onCycleTab: () => void
+  readonly onToggleFocus: () => void
+  readonly onFocusComposer: () => void
+  readonly onSteer: () => void
+  readonly onDiff: () => void
+  readonly onPrune: () => void
+  readonly onExpand: () => void
+  readonly onConfig: () => void
+  readonly onLauncher: () => void
+  readonly onFollowUp: () => void
+  readonly onQuit: () => void
+}
+
+export function routeExposureBottomRailAction(
+  action: BottomRailAction,
+  handlers: BottomRailHandlers,
+): void {
+  const dispatch: Record<BottomRailAction, () => void> = {
+    'cycle-tab': handlers.onCycleTab,
+    'toggle-focus': handlers.onToggleFocus,
+    'focus-composer': handlers.onFocusComposer,
+    steer: handlers.onSteer,
+    diff: handlers.onDiff,
+    prune: handlers.onPrune,
+    expand: handlers.onExpand,
+    config: handlers.onConfig,
+    launcher: handlers.onLauncher,
+    'follow-up': handlers.onFollowUp,
+    quit: handlers.onQuit,
+  }
+  dispatch[action]()
 }
 
 export function resolveInitialAgentSelection(state: ExposureState): string | undefined {

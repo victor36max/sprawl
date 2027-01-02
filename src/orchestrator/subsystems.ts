@@ -10,6 +10,7 @@ import type {
   SolutionProposedEvent,
   SpawnChildSpec,
   SpawnChildrenToolResult,
+  UserQuestionRequestedEvent,
 } from '@/mcp/types'
 import { AgentRunner } from '@/orchestrator/agent-runner'
 import {
@@ -95,6 +96,7 @@ export interface CreateOrchestratorSubsystemsParams {
   readonly handleWatchdogStall: (decision: WatchdogStallDecision) => Promise<void>
   readonly handleAgentFailed: (agent: AgentRecord, detail: string) => Promise<void>
   readonly onTurnStarted?: (agentId: string) => void
+  readonly onUserQuestionPending?: () => void
 }
 
 export function createOrchestratorSubsystems(
@@ -145,6 +147,7 @@ export function createOrchestratorSubsystems(
     harnessPool: buildMcpHarnessPool(config),
     getUnhealthyProfiles: () => profileHealth.getUnhealthyProfiles(),
     childIdFactory: (parent, index) => allocateChildAgentId(store, parent, index),
+    isHeadless: config.headless,
     callbacks: {
       createChildWorkspace: async (request) => {
         const workspace = await workspaceManager.createChildWorkspace(
@@ -329,6 +332,23 @@ export function createOrchestratorSubsystems(
         notifyParentOfSolutionProposal(store, router, event.proposal)
         evaluator.triggerEvaluation(event.proposal)
       },
+      onUserQuestionRequested: (event: UserQuestionRequestedEvent) => {
+        params.markStoreEventHandled(
+          'user_question_requested',
+          (payload) => payload['questionId'] === event.question.id,
+        )
+        if (!event.autoProceeded && event.question.status === 'pending') {
+          watchdog.setAwaitingHuman(LEAD_COORDINATOR_AGENT_ID, true)
+          params.onUserQuestionPending?.()
+        }
+        params.emit({
+          type: 'user_question_requested',
+          runId: event.runId,
+          timestamp: nowIso(clock),
+          question: event.question,
+          autoProceeded: event.autoProceeded,
+        })
+      },
     },
   })
 
@@ -338,6 +358,10 @@ export function createOrchestratorSubsystems(
     ...(options.mcpHost !== undefined ? { host: options.mcpHost } : {}),
     ...(options.mcpPort !== undefined ? { port: options.mcpPort } : {}),
   })
+
+  const runnerExtraEnv: Readonly<Record<string, string>> | undefined = config.headless
+    ? { ...options.env, SPRAWL_HEADLESS: '1' }
+    : options.env
 
   const runner = new AgentRunner({
     runId: run.id,
@@ -350,7 +374,7 @@ export function createOrchestratorSubsystems(
     watchdog,
     profileHealth,
     ...(options.ctlBinDir !== undefined ? { ctlBinDir: options.ctlBinDir } : {}),
-    ...(options.env !== undefined ? { extraEnv: options.env } : {}),
+    ...(runnerExtraEnv !== undefined ? { extraEnv: runnerExtraEnv } : {}),
     ...(options.stopGraceMs !== undefined ? { stopGraceMs: options.stopGraceMs } : {}),
     ...(options.completedSelfStopGraceMs !== undefined
       ? { completedSelfStopGraceMs: options.completedSelfStopGraceMs }
@@ -375,7 +399,8 @@ export function createOrchestratorSubsystems(
         if (
           fresh === null ||
           fresh.status !== 'sleeping' ||
-          watchdog.hasOpenProposalForAgent(fresh.id)
+          watchdog.hasOpenProposalForAgent(fresh.id) ||
+          (fresh.id === LEAD_COORDINATOR_AGENT_ID && watchdog.hasPendingUserQuestion())
         ) {
           return false
         }

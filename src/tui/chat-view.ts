@@ -25,6 +25,7 @@ import {
   mouseHandled,
 } from './mouse-hit'
 import { type ExposureTheme, padLinesToMinRows, type ZoneToken } from './theme'
+import { type QuestionOptionHit, renderUserQuestionCard } from './question-card'
 import {
   type AgentNodeView,
   type ChannelMessageView,
@@ -35,11 +36,15 @@ import {
   PROSE_MAX_MEASURE,
 } from './types'
 
-export type ChatViewHit = 'stream' | 'result'
+export type ChatHeaderHit = 'stream' | 'result'
+export type ChatViewHit = ChatHeaderHit | QuestionOptionHit
 
 export function resolveChatEntryKind(message: ChannelMessageView): ChatEntryKind {
   if (message.chatKind !== undefined) {
     return message.chatKind
+  }
+  if (message.userQuestion !== undefined) {
+    return 'user_question'
   }
   if (message.deliverable !== undefined) {
     return 'deliverable'
@@ -469,15 +474,15 @@ function renderGenericMessageSheet(
 export class ChatHeaderStripComponent implements Component {
   private state: ExposureState
   private readonly theme: ExposureTheme
-  private readonly onNavigate: ((target: ChatViewHit) => void) | undefined
-  private hitSpans: readonly HitSpan<ChatViewHit>[] = []
+  private readonly onNavigate: ((target: ChatHeaderHit) => void) | undefined
+  private hitSpans: readonly HitSpan<ChatHeaderHit>[] = []
   private cachedWidth: number | undefined
   private cachedLines: readonly string[] | undefined
 
   constructor(
     state: ExposureState,
     theme: ExposureTheme,
-    onNavigate?: (target: ChatViewHit) => void,
+    onNavigate?: (target: ChatHeaderHit) => void,
   ) {
     this.state = state
     this.theme = theme
@@ -492,7 +497,7 @@ export class ChatHeaderStripComponent implements Component {
     this.invalidate()
   }
 
-  getActionAtColumn(col: number): ChatViewHit | undefined {
+  getActionAtColumn(col: number): ChatHeaderHit | undefined {
     return findHitAt(this.hitSpans, col, 0)
   }
 
@@ -525,23 +530,25 @@ export class ChatHeaderStripComponent implements Component {
     const statusCue =
       state.readOnly === true
         ? 'archive'
-        : lead?.status === 'running'
-          ? 'working'
-          : state.leadWaitingReason === 'interrupted'
-            ? 'interrupted'
-            : state.leadWaitingReason === 'deliverable_ready'
-              ? 'deliverable ready'
-              : state.leadWaitingReason === 'stopped_all'
-                ? 'stopped'
-                : lead !== undefined
-                  ? 'ready'
-                  : state.status
+        : state.pendingQuestion != null || state.leadWaitingReason === 'user_question'
+          ? 'needs input'
+          : lead?.status === 'running'
+            ? 'working'
+            : state.leadWaitingReason === 'interrupted'
+              ? 'interrupted'
+              : state.leadWaitingReason === 'deliverable_ready'
+                ? 'deliverable ready'
+                : state.leadWaitingReason === 'stopped_all'
+                  ? 'stopped'
+                  : lead !== undefined
+                    ? 'ready'
+                    : state.status
 
     const leftText = lead
       ? ` ${theme.style('CHAT', 'Z8')} · ${theme.style(lead.id, 'Z10', undefined, { bold: true })} ${theme.style(`[${lead.harness}]`, 'Z8')} ${theme.style(`· ${statusCue}`, 'Z9')}`
       : ` ${theme.style('CHAT', 'Z8')} · ${theme.style(LEAD_AGENT_ID, 'Z10', undefined, { bold: true })} ${theme.style(`· ${statusCue}`, 'Z9')}`
 
-    const rightSegs: HitSegment<ChatViewHit>[] = []
+    const rightSegs: HitSegment<ChatHeaderHit>[] = []
     if (activeChildren.length > 0 && safeWidth >= 68) {
       rightSegs.push({
         text: `${theme.style(`${String(activeChildren.length)} active`, 'Z8')} ${theme.style('·', 'Z6')} `,
@@ -566,7 +573,7 @@ export class ChatHeaderStripComponent implements Component {
       { text: ' ' },
     )
 
-    const { line, hits } = alignLeftRightWithHits<ChatViewHit>({
+    const { line, hits } = alignLeftRightWithHits<ChatHeaderHit>({
       theme,
       left: [{ text: leftText }],
       right: rightSegs,
@@ -588,6 +595,7 @@ export interface ChatTimelineViewOptions {
   readonly nowMs?: () => number
   readonly onJumpToStream?: () => void
   readonly onOpenResult?: () => void
+  readonly onSelectQuestionOption?: (questionId: string, optionIndex: number, label: string) => void
 }
 
 export class ChatTimelineView implements Component {
@@ -599,6 +607,9 @@ export class ChatTimelineView implements Component {
   private readonly nowMs: () => number
   private readonly onJumpToStream: (() => void) | undefined
   private readonly onOpenResult: (() => void) | undefined
+  private readonly onSelectQuestionOption:
+    | ((questionId: string, optionIndex: number, label: string) => void)
+    | undefined
 
   private hitSpans: readonly HitSpan<ChatViewHit>[] = []
   private cachedWidth: number | undefined
@@ -620,6 +631,7 @@ export class ChatTimelineView implements Component {
     this.nowMs = options.nowMs ?? (() => Date.now())
     this.onJumpToStream = options.onJumpToStream
     this.onOpenResult = options.onOpenResult
+    this.onSelectQuestionOption = options.onSelectQuestionOption
   }
 
   getActionAt(x: number, y: number): ChatViewHit | undefined {
@@ -637,6 +649,10 @@ export class ChatTimelineView implements Component {
     }
     if (hit === 'result') {
       this.onOpenResult?.()
+      return mouseHandled()
+    }
+    if (hit !== undefined && typeof hit === 'object' && hit.kind === 'question-option') {
+      this.onSelectQuestionOption?.(hit.questionId, hit.optionIndex, hit.label)
       return mouseHandled()
     }
     return undefined
@@ -767,6 +783,16 @@ export class ChatTimelineView implements Component {
           if (nextMsg === undefined || resolveChatEntryKind(nextMsg) !== 'milestone') {
             lines.push(theme.paintLine('', safeWidth, 'Z3'))
           }
+        } else if (kind === 'user_question') {
+          const card = renderUserQuestionCard({
+            message,
+            width: safeWidth,
+            theme,
+            readOnly,
+            startRow: lines.length,
+          })
+          lines.push(...card.lines)
+          hits.push(...card.hits)
         } else if (kind === 'deliverable') {
           const card = renderDeliverableCard({
             message,

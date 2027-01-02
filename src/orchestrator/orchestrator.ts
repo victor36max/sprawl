@@ -252,79 +252,69 @@ export class SwarmOrchestrator {
     return runId
   }
 
-  private async runLiveAction<T>(
-    errorMessage: string,
-    action: (runId: string) => Promise<T>,
-  ): Promise<T> {
-    return action(this.requireLiveRunId(errorMessage))
-  }
-
-  sendHumanMessage(
+  async sendHumanMessage(
     message: string,
     options?: SendHumanMessageOptions,
   ): Promise<SendHumanMessageResult> {
-    return this.runLiveAction(
+    const runId = this.requireLiveRunId(
       'Cannot send human message because the run is no longer active; call followUp() to start a new wave on a finished run',
-      (runId) =>
-        deliverHumanMessage({
-          runId,
-          store: this.store,
-          router: this.router,
-          watchdog: this.watchdog,
-          continuousMode: this.isContinuousMode(),
-          message,
-          ...(options !== undefined ? { options } : {}),
-          ...(this.clock !== undefined ? { clock: this.clock } : {}),
-          emit: (event) => this.emit(event),
-          steerAgent: (agentId, prompt) => this.runner.steerAgent(agentId, prompt),
-          interruptLead: (reason) => this.interruptLead(reason),
-          interruptAgent: (agentId) => this.runner.interruptAgent(agentId),
-          clearLeadWaitingHuman: () => this.clearLeadWaitingHuman(),
-          wasLeadRecentlyInterrupted: () => this.leadWaitingHumanReason === 'interrupted',
-          scheduleWake: (agentId, reason, priority) =>
-            this.scheduleAgentWake(agentId, reason, priority),
-          scheduleLaunch: (agentId, resumed, priority) =>
-            this.scheduleAgentLaunch(agentId, { resumed, priority }),
-        }),
     )
+    return deliverHumanMessage({
+      runId,
+      store: this.store,
+      router: this.router,
+      watchdog: this.watchdog,
+      continuousMode: this.isContinuousMode(),
+      message,
+      ...(options !== undefined ? { options } : {}),
+      ...(this.clock !== undefined ? { clock: this.clock } : {}),
+      emit: (event) => this.emit(event),
+      steerAgent: (agentId, prompt) => this.runner.steerAgent(agentId, prompt),
+      interruptLead: (reason) => this.interruptLead(reason),
+      interruptAgent: (agentId) => this.runner.interruptAgent(agentId),
+      clearLeadWaitingHuman: () => this.clearLeadWaitingHuman(),
+      wasLeadRecentlyInterrupted: () => this.leadWaitingHumanReason === 'interrupted',
+      scheduleWake: (agentId, reason, priority) =>
+        this.scheduleAgentWake(agentId, reason, priority),
+      scheduleLaunch: (agentId, resumed, priority) =>
+        this.scheduleAgentLaunch(agentId, { resumed, priority }),
+    })
   }
 
-  interruptLead(reason = 'Interrupted by user'): Promise<InterruptLeadResult> {
-    return this.runLiveAction('Cannot interrupt lead: run is no longer active', (runId) =>
-      interruptLeadAgent({
-        runId,
-        store: this.store,
-        semaphore: this.semaphore,
-        router: this.router,
-        scheduledAgents: this.scheduledAgents,
-        pendingWakeAgents: this.pendingWakeAgents,
-        reason,
-        ...(this.clock !== undefined ? { clock: this.clock } : {}),
-        emit: (event) => this.emit(event),
-        interruptAgent: (agentId) => this.runner.interruptAgent(agentId),
-        setLeadWaitingHuman: (waitingReason) => this.setLeadWaitingHuman(waitingReason),
-      }),
-    )
+  async interruptLead(reason = 'Interrupted by user'): Promise<InterruptLeadResult> {
+    const runId = this.requireLiveRunId('Cannot interrupt lead: run is no longer active')
+    return interruptLeadAgent({
+      runId,
+      store: this.store,
+      semaphore: this.semaphore,
+      router: this.router,
+      scheduledAgents: this.scheduledAgents,
+      pendingWakeAgents: this.pendingWakeAgents,
+      reason,
+      ...(this.clock !== undefined ? { clock: this.clock } : {}),
+      emit: (event) => this.emit(event),
+      interruptAgent: (agentId) => this.runner.interruptAgent(agentId),
+      setLeadWaitingHuman: (waitingReason) => this.setLeadWaitingHuman(waitingReason),
+    })
   }
 
-  stopAllActive(reason = 'Stopped by user'): Promise<StopAllActiveResult> {
-    return this.runLiveAction('Cannot stop active agents: run is no longer active', (runId) =>
-      stopAllActiveAgents({
-        runId,
-        store: this.store,
-        semaphore: this.semaphore,
-        router: this.router,
-        scheduledAgents: this.scheduledAgents,
-        pendingWakeAgents: this.pendingWakeAgents,
-        notifiedAllChildrenDoneParents: this.notifiedAllChildrenDoneParents,
-        reason,
-        ...(this.clock !== undefined ? { clock: this.clock } : {}),
-        emit: (event) => this.emit(event),
-        interruptAgent: (agentId) => this.runner.interruptAgent(agentId),
-        stopAgent: (agentId) => this.runner.stopAgent(agentId, 'SIGTERM'),
-        setLeadWaitingHuman: (waitingReason) => this.setLeadWaitingHuman(waitingReason),
-      }),
-    )
+  async stopAllActive(reason = 'Stopped by user'): Promise<StopAllActiveResult> {
+    const runId = this.requireLiveRunId('Cannot stop active agents: run is no longer active')
+    return stopAllActiveAgents({
+      runId,
+      store: this.store,
+      semaphore: this.semaphore,
+      router: this.router,
+      scheduledAgents: this.scheduledAgents,
+      pendingWakeAgents: this.pendingWakeAgents,
+      notifiedAllChildrenDoneParents: this.notifiedAllChildrenDoneParents,
+      reason,
+      ...(this.clock !== undefined ? { clock: this.clock } : {}),
+      emit: (event) => this.emit(event),
+      interruptAgent: (agentId) => this.runner.interruptAgent(agentId),
+      stopAgent: (agentId) => this.runner.stopAgent(agentId, 'SIGTERM'),
+      setLeadWaitingHuman: (waitingReason) => this.setLeadWaitingHuman(waitingReason),
+    })
   }
 
   steer(target: OrchestratorSteerTarget, message: string): Promise<MessageRecord> {
@@ -548,6 +538,7 @@ export class SwarmOrchestrator {
           profileHealth: this.profileHealth,
           ...(this.clock !== undefined ? { clock: this.clock } : {}),
           emit: (event) => this.emit(event),
+          onUserQuestionPending: () => this.setLeadWaitingHuman('user_question'),
           scheduleLaunch: (agentId, resumed) =>
             this.scheduleAgentLaunch(agentId, { resumed, priority: 0 }),
           scheduleWake: (agentId, reason, priority) =>
@@ -645,10 +636,11 @@ export class SwarmOrchestrator {
       handleWatchdogStall: (decision) => this.handleWatchdogStall(decision),
       handleAgentFailed: (agent, detail) => this.handleAgentFailed(agent, detail),
       onTurnStarted: (agentId) => {
-        if (agentId === LEAD_COORDINATOR_AGENT_ID) {
+        if (agentId === LEAD_COORDINATOR_AGENT_ID && !this.watchdog.hasPendingUserQuestion()) {
           this.clearLeadWaitingHuman()
         }
       },
+      onUserQuestionPending: () => this.setLeadWaitingHuman('user_question'),
     })
     this.semaphore = subsystems.semaphore
     this.router = subsystems.router
@@ -713,7 +705,12 @@ export class SwarmOrchestrator {
   }
 
   private scheduleAgentWake(agentId: string, _reason: string, priority: number): void {
-    if (!this.runActive || this.finished || this.runId === null) {
+    if (
+      !this.runActive ||
+      this.finished ||
+      this.runId === null ||
+      (agentId === LEAD_COORDINATOR_AGENT_ID && this.watchdog.hasPendingUserQuestion())
+    ) {
       return
     }
     const agent = this.store.getAgent(agentId)
@@ -820,6 +817,7 @@ export class SwarmOrchestrator {
       lastProcessedEventId: this.lastProcessedEventId,
       ...(this.clock !== undefined ? { clock: this.clock } : {}),
       emit: (event) => this.emit(event),
+      onUserQuestionPending: () => this.setLeadWaitingHuman('user_question'),
       onParentSpawnedChildren: (parentId) => {
         this.notifiedAllChildrenDoneParents.delete(parentId)
       },
@@ -934,8 +932,10 @@ export class SwarmOrchestrator {
           requestQuiescenceCheck: () => this.requestQuiescenceCheck(),
           finalizeOnExhaustion: (reason) => this.finalizeOnCapOrExhaustion(reason),
           continuousMode: this.isContinuousMode(),
-          onLeadAwaitingHuman: () =>
-            this.setLeadWaitingHuman('conversational_reply', { onlyIfUnset: true }),
+          onLeadAwaitingHuman: (reason) =>
+            this.setLeadWaitingHuman(reason ?? 'conversational_reply', {
+              onlyIfUnset: reason === undefined,
+            }),
         }),
     })
   }

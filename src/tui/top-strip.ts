@@ -60,8 +60,16 @@ export class TopZoneStripComponent implements Component {
     const breakpoint = resolveViewportBreakpoint(safeWidth)
     const { state, theme } = this
     const capped = isCapsReached(state)
+    const needsInput = state.pendingQuestion != null || state.leadWaitingReason === 'user_question'
     const gauge = theme.slotGauge(state.activeSlots, state.maxConcurrent)
     const slotRatio = `${String(state.activeSlots)}/${String(state.maxConcurrent)}`
+    const needsInputPill = needsInput
+      ? state.readOnly === true
+        ? theme.isNoColor
+          ? '[NEEDS INPUT]'
+          : theme.style(' NEEDS INPUT ', 'Z10', 'Z5', { bold: true })
+        : theme.filtrationPill('NEEDS INPUT')
+      : ''
     const capTag = capped ? ` ${theme.style('[CAP]', 'Z10', 'Z5', { bold: true })}` : ''
     const inspectTag = state.readOnly
       ? ` ${theme.style('[INSPECT]', 'Z10', 'Z5', { bold: true })}`
@@ -71,7 +79,8 @@ export class TopZoneStripComponent implements Component {
 
     let line: string
     if (breakpoint === 'narrow') {
-      const right = `${gauge} ${theme.style(slotRatio, 'Z10', undefined, { bold: true })}${capTag} `
+      const needsInputPrefix = needsInputPill.length > 0 ? `${needsInputPill} ` : ''
+      const right = `${needsInputPrefix}${gauge} ${theme.style(slotRatio, 'Z10', undefined, { bold: true })}${capTag} `
       const left = this.buildLeft(
         `${compactBrand} `,
         compactBrand,
@@ -83,10 +92,14 @@ export class TopZoneStripComponent implements Component {
       line = theme.alignLeftRight(left, right, safeWidth, 'Z2')
     } else if (breakpoint === 'medium') {
       const buildMediumRight = (usagePart?: string): string => {
-        const parts = [
+        const parts: string[] = []
+        if (needsInputPill.length > 0) {
+          parts.push(needsInputPill)
+        }
+        parts.push(
           `${theme.style('ACTIVE', 'Z8')} ${gauge} ${theme.style(slotRatio, 'Z10', undefined, { bold: true })}`,
           `${theme.style('AGENTS', 'Z8')} ${theme.style(`${String(state.totalNodes)}/${String(state.maxAgents)}`, 'Z10', undefined, { bold: true })}`,
-        ]
+        )
         if (usagePart !== undefined) {
           parts.push(theme.style(usagePart, 'Z9'))
         }
@@ -118,11 +131,15 @@ export class TopZoneStripComponent implements Component {
       )
       line = theme.alignLeftRight(left, right, safeWidth, 'Z2')
     } else {
-      const parts = [
+      const parts: string[] = []
+      if (needsInputPill.length > 0) {
+        parts.push(needsInputPill)
+      }
+      parts.push(
         `${theme.style('ACTIVE', 'Z8')} ${gauge} ${theme.style(slotRatio, 'Z10', undefined, { bold: true })}`,
         `${theme.style('AGENTS', 'Z8')} ${theme.style(`${String(state.totalNodes)}/${String(state.maxAgents)}`, 'Z10', undefined, { bold: true })}`,
         `${theme.style('DEPTH', 'Z8')} ${theme.style(`${String(state.currentDepth)}/${String(state.maxDepth)}`, 'Z10', undefined, { bold: true })}`,
-      ]
+      )
       if (usageTelemetry !== undefined) {
         parts.push(theme.style(usageTelemetry, 'Z9'))
       }

@@ -271,6 +271,7 @@ export async function recoverResumedRunState(params: {
   readonly profileHealth?: ProfileHealthTracker
   readonly clock?: Clock
   readonly emit: (event: OrchestratorEvent) => void
+  readonly onUserQuestionPending?: () => void
   readonly scheduleLaunch: (agentId: string, resumed: boolean) => void
   readonly scheduleWake: (agentId: string, reason: string, priority: number) => void
 }): Promise<void> {
@@ -285,6 +286,7 @@ export async function recoverResumedRunState(params: {
     profileHealth,
     clock,
     emit,
+    onUserQuestionPending,
     scheduleLaunch,
     scheduleWake,
   } = params
@@ -370,7 +372,33 @@ export async function recoverResumedRunState(params: {
 
   router.rehydrateUnreadCrossBranchMentions()
 
+  const pendingUserQuestion = store.getPendingUserQuestion(run.id)
+  if (pendingUserQuestion !== null) {
+    watchdog?.setAwaitingHuman(LEAD_COORDINATOR_AGENT_ID, true)
+    onUserQuestionPending?.()
+    emit({
+      type: 'user_question_requested',
+      runId: run.id,
+      timestamp: nowIso(clock),
+      question: pendingUserQuestion,
+      autoProceeded: false,
+    })
+  }
+
   for (const agent of existingWorkers) {
+    if (pendingUserQuestion !== null && agent.id === LEAD_COORDINATOR_AGENT_ID) {
+      if (agent.status === 'queued') {
+        const slept = store.transitionAgentStatus(agent.id, 'sleeping', { force: true })
+        emit({
+          type: 'agent_status_changed',
+          runId: run.id,
+          timestamp: nowIso(clock),
+          agent: slept,
+          previousStatus: 'queued',
+        })
+      }
+      continue
+    }
     if (agent.status === 'queued') {
       scheduleLaunch(agent.id, true)
     } else if (agent.status === 'sleeping' && router.hasPendingWork(agent.id)) {
@@ -391,6 +419,7 @@ export async function bootstrapOrRecoverRun(params: {
   readonly profileHealth?: ProfileHealthTracker
   readonly clock?: Clock
   readonly emit: (event: OrchestratorEvent) => void
+  readonly onUserQuestionPending?: () => void
   readonly scheduleLaunch: (agentId: string, resumed: boolean) => void
   readonly scheduleWake: (agentId: string, reason: string, priority: number) => void
 }): Promise<void> {
@@ -436,6 +465,7 @@ export interface ReconcileStoreEventsParams {
   readonly lastProcessedEventId: number
   readonly clock?: Clock
   readonly emit?: (event: OrchestratorEvent) => void
+  readonly onUserQuestionPending?: () => void
   readonly onParentSpawnedChildren?: (parentId: string) => void
   readonly onAgentFailed?: (agent: AgentRecord, detail: string) => Promise<void>
   readonly onRequestQuiescenceCheck?: () => void
@@ -576,6 +606,7 @@ export async function reconcileStoreEvents(params: ReconcileStoreEventsParams): 
     handledEventIds,
     clock,
     emit,
+    onUserQuestionPending,
     onParentSpawnedChildren,
     onAgentFailed,
     onRequestQuiescenceCheck,
@@ -871,6 +902,26 @@ export async function reconcileStoreEvents(params: ReconcileStoreEventsParams): 
           : event.agentId
       if (targetAgentId !== null && targetAgentId.trim().length > 0) {
         watchdog.recordProgress(targetAgentId)
+      }
+    } else if (event.kind === 'user_question_requested') {
+      const questionId =
+        typeof event.payload['questionId'] === 'string' ? event.payload['questionId'] : null
+      const autoProceeded = event.payload['autoProceeded'] === true
+      if (questionId !== null) {
+        const question = store.getUserQuestion(questionId)
+        if (question !== null) {
+          if (!autoProceeded && question.status === 'pending') {
+            watchdog.setAwaitingHuman(LEAD_COORDINATOR_AGENT_ID, true)
+            onUserQuestionPending?.()
+          }
+          emit?.({
+            type: 'user_question_requested',
+            runId,
+            timestamp: nowIso(clock),
+            question,
+            autoProceeded,
+          })
+        }
       }
     }
   }

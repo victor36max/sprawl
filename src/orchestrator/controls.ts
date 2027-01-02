@@ -20,10 +20,12 @@ import {
 } from '@/orchestrator/prompts'
 import { wakeParentIfAllChildrenTerminal, type MessageRouter } from '@/orchestrator/router'
 import type { ConcurrencySemaphore } from '@/orchestrator/semaphore'
+import { dismissOpenUserQuestions } from '@/orchestrator/user-question'
 import {
   isHarnessKind,
   OrchestratorError,
   type CapKind,
+  type LeadWaitingHumanReason,
   type OrchestratorEvent,
   type OrchestratorOutcome,
   type OrchestratorSnapshot,
@@ -506,6 +508,13 @@ export function steerRun(params: {
   if (body.length === 0) {
     throw new OrchestratorError('INVALID_CONFIG', 'Steering message must be non-empty')
   }
+  dismissOpenUserQuestions({
+    runId,
+    store,
+    reason: 'superseded_by_human_steer',
+    ...(clock !== undefined ? { clock } : {}),
+    emit,
+  })
 
   const channel =
     target.scope === 'global'
@@ -958,7 +967,7 @@ export async function evaluateSwarmQuiescence(params: {
   readonly requestQuiescenceCheck: () => void
   readonly finalizeOnExhaustion: (reason: string) => Promise<void>
   readonly continuousMode?: boolean
-  readonly onLeadAwaitingHuman?: () => void
+  readonly onLeadAwaitingHuman?: (reason?: LeadWaitingHumanReason) => void
 }): Promise<void> {
   const {
     runId,
@@ -997,7 +1006,10 @@ export async function evaluateSwarmQuiescence(params: {
 
   let wokeAny = false
   for (const agent of nonTerminal) {
-    if (isLeadCoordinatorAgent(agent) && watchdog.isAwaitingHuman(agent.id)) {
+    if (
+      isLeadCoordinatorAgent(agent) &&
+      (watchdog.isAwaitingHuman(agent.id) || watchdog.hasPendingUserQuestion())
+    ) {
       continue
     }
     if (agent.status === 'sleeping' && router.hasPendingWork(agent.id)) {
@@ -1059,7 +1071,10 @@ export async function evaluateSwarmQuiescence(params: {
     if (children.some((child) => !TERMINAL_AGENT_STATUSES.has(child.status))) {
       continue
     }
-    if (isLeadCoordinatorAgent(agent) && (continuousMode || watchdog.isAwaitingHuman(agent.id))) {
+    if (
+      isLeadCoordinatorAgent(agent) &&
+      (continuousMode || watchdog.isAwaitingHuman(agent.id) || watchdog.hasPendingUserQuestion())
+    ) {
       leadWaitingForHuman = true
       continue
     }
@@ -1079,7 +1094,7 @@ export async function evaluateSwarmQuiescence(params: {
   }
 
   if (leadWaitingForHuman) {
-    onLeadAwaitingHuman?.()
+    onLeadAwaitingHuman?.(watchdog.hasPendingUserQuestion() ? 'user_question' : undefined)
     return
   }
 

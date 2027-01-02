@@ -5,6 +5,11 @@ import { formatHumanMessageForLeadPrompt } from '@/orchestrator/prompts'
 import type { MessageRouter } from '@/orchestrator/router'
 import type { ConcurrencySemaphore } from '@/orchestrator/semaphore'
 import {
+  dismissOpenUserQuestions,
+  formatUserQuestionAnswerPrompt,
+  resolveUserQuestionAnswerText,
+} from '@/orchestrator/user-question'
+import {
   OrchestratorError,
   type InterruptLeadResult,
   type LeadWaitingHumanReason,
@@ -183,6 +188,13 @@ export async function deliverHumanMessage(params: {
   const activeChildIds = activeLeadChildren.map((child) => child.id)
 
   if (parsed.scope === 'global' || parsed.targetAgentId === null) {
+    dismissOpenUserQuestions({
+      runId,
+      store,
+      reason: 'superseded_by_human_steer',
+      ...(clock !== undefined ? { clock } : {}),
+      emit,
+    })
     clearLeadWaitingHuman()
     const posted = steerRun({
       runId,
@@ -265,13 +277,63 @@ export async function deliverHumanMessage(params: {
 
   const refreshedActiveChildren = isLeadTarget ? listActiveChildSpecialists(store, runId) : []
   const refreshedActiveChildIds = refreshedActiveChildren.map((child) => child.id)
-  const deliveredPrompt = isLeadTarget
-    ? formatHumanMessageForLeadPrompt({
-        message: parsed.body,
-        activeChildren: refreshedActiveChildren,
-        wasInterrupted,
+
+  const pendingQuestion = store.getPendingUserQuestion(runId)
+  let answeredQuestionId: string | undefined
+  let postedBody = parsed.body
+  let deliveredPrompt: string
+
+  if (pendingQuestion !== null && isLeadTarget) {
+    const resolvedAnswer = resolveUserQuestionAnswerText(pendingQuestion, parsed.body)
+    const answered = store.answerUserQuestion(pendingQuestion.id, resolvedAnswer.answerText)
+    answeredQuestionId = answered.id
+    postedBody = resolvedAnswer.answerText
+    store.appendEvent({
+      runId,
+      agentId: answered.agentId,
+      kind: 'user_question_resolved',
+      payload: {
+        questionId: answered.id,
+        status: answered.status,
+        answer: resolvedAnswer.answerText,
+        ...(resolvedAnswer.selectedOptionIndex !== undefined
+          ? { selectedOptionIndex: resolvedAnswer.selectedOptionIndex }
+          : {}),
+      },
+    })
+    emit({
+      type: 'user_question_resolved',
+      runId,
+      timestamp: nowIso(clock),
+      question: answered,
+    })
+    deliveredPrompt = formatUserQuestionAnswerPrompt({
+      question: answered,
+      answer: resolvedAnswer.answerText,
+      ...(resolvedAnswer.selectedOptionIndex !== undefined
+        ? { selectedOptionIndex: resolvedAnswer.selectedOptionIndex }
+        : {}),
+      activeChildren: refreshedActiveChildren,
+    })
+  } else {
+    if (pendingQuestion !== null) {
+      dismissOpenUserQuestions({
+        runId,
+        store,
+        reason: 'superseded_by_human_steer',
+        ...(clock !== undefined ? { clock } : {}),
+        emit,
       })
-    : `[Human → @${targetAgentId}]\n${parsed.body}`
+      clearLeadWaitingHuman()
+    }
+    deliveredPrompt = isLeadTarget
+      ? formatHumanMessageForLeadPrompt({
+          message: parsed.body,
+          activeChildren: refreshedActiveChildren,
+          wasInterrupted,
+        })
+      : `[Human → @${targetAgentId}]\n${parsed.body}`
+  }
 
   if (isLeadTarget) {
     clearLeadWaitingHuman()
@@ -285,12 +347,13 @@ export async function deliverHumanMessage(params: {
       channelId: channel.id,
       senderAgentId: null,
       senderLabel: 'human',
-      body: parsed.body,
+      body: postedBody,
       metadata: {
         kind: 'human_message',
         delivery,
         targetAgentId,
         nonWake: true,
+        ...(answeredQuestionId !== undefined ? { questionId: answeredQuestionId } : {}),
         ...(refreshedActiveChildIds.length > 0 ? { activeChildIds: refreshedActiveChildIds } : {}),
       },
     })
@@ -374,12 +437,13 @@ export async function deliverHumanMessage(params: {
     channelId: channel.id,
     senderAgentId: null,
     senderLabel: 'human',
-    body: parsed.body,
+    body: postedBody,
     metadata: {
       kind: 'human_message',
       delivery: 'woke',
       targetAgentId,
       nonWake: true,
+      ...(answeredQuestionId !== undefined ? { questionId: answeredQuestionId } : {}),
       ...(refreshedActiveChildIds.length > 0 ? { activeChildIds: refreshedActiveChildIds } : {}),
     },
   })
@@ -545,6 +609,14 @@ export async function interruptLeadAgent(params: {
     agentId: lead.id,
     reason,
     activeChildIds,
+  })
+
+  dismissOpenUserQuestions({
+    runId,
+    store,
+    reason: 'interrupted_by_user',
+    ...(clock !== undefined ? { clock } : {}),
+    emit,
   })
 
   setLeadWaitingHuman('interrupted')
@@ -722,6 +794,14 @@ export async function stopAllActiveAgents(params: {
     leadAgentId,
     stoppedChildIds,
     reason,
+  })
+
+  dismissOpenUserQuestions({
+    runId,
+    store,
+    reason: 'stopped_by_user',
+    ...(clock !== undefined ? { clock } : {}),
+    emit,
   })
 
   if (leadAgentId !== null) {

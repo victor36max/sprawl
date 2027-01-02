@@ -3,6 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { z } from 'zod'
 import {
   AsyncEventQueue,
   type AgentSessionHandle,
@@ -223,6 +224,17 @@ function createControlledDriver(params: {
       return list?.[list.length - 1]
     },
   }
+}
+
+function parseRpcToolPayload(rpc: unknown): unknown {
+  const envelope = z
+    .object({
+      result: z.object({
+        content: z.array(z.object({ text: z.string() })).min(1),
+      }),
+    })
+    .parse(rpc)
+  return JSON.parse(envelope.result.content[0]?.text ?? '{}')
 }
 
 async function callMcpTool(
@@ -1766,5 +1778,188 @@ describe('orchestrator continuous conversation lifecycle integration', () => {
       await orchestrator.pause('turn boundary wait test done')
       await runPromise
     }
+  })
+
+  it('handles interactive ask_user yield, watchdog suppression, option-number reply resume, crash/pause reload, and headless auto-proceed', async () => {
+    const rootDir = makeTempDir('sprawl-ask-user-e2e-')
+    const detection = await detectWorkspace(rootDir)
+    const runId = 'run-ask-user-e2e'
+    const dbPath = join(rootDir, '.sprawl', 'runs', runId, 'state.db')
+    const store = SprawlStore.open(dbPath)
+    openStores.push(store)
+
+    let currentMs = 1_000_000
+    const shellControlled = createControlledDriver({ kind: 'shell', supportLiveSteer: false })
+    const events: OrchestratorEvent[] = []
+    const wm = createWorkspaceManager({ runId, detection })
+
+    const orchestrator = createSwarmOrchestrator({
+      store,
+      workspaceManager: wm,
+      drivers: new Map([['shell', shellControlled.driver]]),
+      config: makeConfig({ maxDepth: 2, maxAgents: 6, branchFactor: 2 }),
+      prompt: 'Choose storage backend and build prototype',
+      runId,
+      continuous: true,
+      nowMs: () => currentMs,
+      watchdog: { intervalMs: 20, defaultIdleMs: 50, leadFramingTurnBudget: 1 },
+      onEvent: (event) => events.push(event),
+    })
+
+    const runPromise = orchestrator.start()
+    try {
+      await waitForCondition(() => shellControlled.latestSession('a0') !== undefined, 5_000, 'a0')
+      const a0Session = shellControlled.latestSession('a0')!
+      const mcpUrl = orchestrator.getMcpBaseUrl()!
+
+      // 1. Lead a0 calls ask_user -> non-blocking waiting_for_user & emits user_question_requested
+      const askResult = await callMcpTool(mcpUrl, 'a0', runId, 'ask_user', {
+        question: 'Which storage backend should we target?',
+        context: 'SQLite is zero-config; Postgres supports clustering.',
+        options: [
+          { label: 'SQLite WAL', description: 'Zero-config local store' },
+          { label: 'PostgreSQL', description: 'Multi-node database' },
+        ],
+      })
+      const askPayload = z
+        .object({ status: z.string(), question_id: z.string() })
+        .parse(parseRpcToolPayload(askResult))
+      expect(askPayload.status).toBe('waiting_for_user')
+      expect(store.getPendingUserQuestion(runId)?.id).toBe(askPayload.question_id)
+
+      a0Session.finishTurn('Waiting for your backend preference.')
+      await waitForCondition(
+        () => store.getAgent('a0')?.status === 'sleeping',
+        5_000,
+        'a0 sleeps after ask_user',
+      )
+
+      // 2. Advance clock far past defaultIdleMs (50ms -> +5000ms) -> watchdog MUST NOT stall or auto-expand a0!
+      currentMs += 5_000
+      await new Promise((resolve) => setTimeout(resolve, 60))
+      expect(events.some((e) => e.type === 'watchdog_stall_detected')).toBe(false)
+      expect(store.countAgents(runId)).toBe(1)
+
+      // 3. Pause & Resume: pending question survives in SQLite and re-emits on resume without relaunching a0
+      await orchestrator.pause('user paused while question pending')
+      await runPromise
+      expect(store.getPendingUserQuestion(runId)?.id).toBe(askPayload.question_id)
+
+      const resumedDriver = createControlledDriver({ kind: 'shell', supportLiveSteer: false })
+      const resumedEvents: OrchestratorEvent[] = []
+      const resumedWm = createWorkspaceManager({ runId, detection })
+      const resumedOrch = createSwarmOrchestrator({
+        store,
+        workspaceManager: resumedWm,
+        drivers: new Map([['shell', resumedDriver.driver]]),
+        config: makeConfig({ maxDepth: 2, maxAgents: 6, branchFactor: 2 }),
+        runId,
+        resume: true,
+        continuous: true,
+        nowMs: () => currentMs,
+        watchdog: { intervalMs: 20, defaultIdleMs: 50, leadFramingTurnBudget: 1 },
+        onEvent: (event) => resumedEvents.push(event),
+      })
+
+      const resumedPromise = resumedOrch.start()
+      try {
+        await waitForCondition(
+          () =>
+            resumedEvents.some(
+              (e) =>
+                e.type === 'user_question_requested' && e.question.id === askPayload.question_id,
+            ),
+          5_000,
+          'resumed user_question_requested',
+        )
+        // a0 must stay asleep waiting for user reply rather than auto-launching
+        expect(resumedDriver.latestSession('a0')).toBeUndefined()
+        expect(resumedOrch.isLeadWaitingHuman()).toBe(true)
+
+        // 4. User replies "1" -> resolves to "SQLite WAL", marks question answered, and wakes a0 with Q&A context
+        await resumedOrch.sendHumanMessage('1')
+        await waitForCondition(
+          () => resumedDriver.latestSession('a0') !== undefined,
+          5_000,
+          'a0 woken after answer',
+        )
+        const answeredRecord = store.getUserQuestion(askPayload.question_id)
+        expect(answeredRecord?.status).toBe('answered')
+        expect(answeredRecord?.answer).toBe('SQLite WAL')
+        expect(
+          resumedEvents.some(
+            (e) =>
+              e.type === 'user_question_resolved' &&
+              e.question.id === askPayload.question_id &&
+              e.question.status === 'answered',
+          ),
+        ).toBe(true)
+
+        const resumedSession = resumedDriver.latestSession('a0')!
+        expect(resumedSession.prompts[0]).toContain('Which storage backend should we target?')
+        expect(resumedSession.prompts[0]).toContain('SQLite WAL')
+
+        // 5. Ask a second question and verify interruptLead cleanly dismisses it so NEEDS INPUT never sticks
+        const resumedMcpUrl = resumedOrch.getMcpBaseUrl()!
+        const ask2 = await callMcpTool(resumedMcpUrl, 'a0', runId, 'ask_user', {
+          question: 'Include migration rollback?',
+        })
+        const ask2Payload = z.object({ question_id: z.string() }).parse(parseRpcToolPayload(ask2))
+        expect(store.getPendingUserQuestion(runId)?.id).toBe(ask2Payload.question_id)
+
+        await resumedOrch.interruptLead('User changed direction')
+        expect(store.getPendingUserQuestion(runId)).toBeNull()
+        expect(store.getUserQuestion(ask2Payload.question_id)?.status).toBe('dismissed')
+      } finally {
+        await resumedOrch.pause('resumed ask_user test done')
+        await resumedPromise
+      }
+    } finally {
+      await orchestrator.pause('cleanup').catch(() => {})
+      await runPromise.catch(() => {})
+    }
+
+    // 6. Headless run: ask_user returns headless_auto_proceed, emits event, and finishes without hanging
+    const headlessRunId = 'run-ask-user-headless'
+    const headlessStore = SprawlStore.open(':memory:')
+    openStores.push(headlessStore)
+    const headlessDriver = createControlledDriver({ kind: 'shell', supportLiveSteer: false })
+    const headlessEvents: OrchestratorEvent[] = []
+    const headlessOrch = createSwarmOrchestrator({
+      store: headlessStore,
+      workspaceManager: createWorkspaceManager({ runId: headlessRunId, detection }),
+      drivers: new Map([['shell', headlessDriver.driver]]),
+      config: makeConfig({ headless: true, maxDepth: 1, maxAgents: 2, branchFactor: 1 }),
+      prompt: 'Run headless ask_user',
+      runId: headlessRunId,
+      onEvent: (event) => headlessEvents.push(event),
+    })
+
+    const headlessPromise = headlessOrch.start()
+    await waitForCondition(
+      () => headlessDriver.latestSession('a0') !== undefined,
+      5_000,
+      'headless a0',
+    )
+    const hMcpUrl = headlessOrch.getMcpBaseUrl()!
+    const hAsk = await callMcpTool(hMcpUrl, 'a0', headlessRunId, 'ask_user', {
+      question: 'Use strict mode?',
+      default_if_headless: 'Use strict mode by default.',
+    })
+    const hPayload = z
+      .object({ status: z.string(), assumption: z.string() })
+      .parse(parseRpcToolPayload(hAsk))
+    expect(hPayload.status).toBe('headless_auto_proceed')
+    expect(hPayload.assumption).toBe('Use strict mode by default.')
+    expect(
+      headlessEvents.some((e) => e.type === 'user_question_requested' && e.autoProceeded),
+    ).toBe(true)
+
+    await callMcpTool(hMcpUrl, 'a0', headlessRunId, 'propose_solution', {
+      summary: 'Completed in headless mode with strict mode assumption.',
+    })
+    headlessDriver.latestSession('a0')!.finishTurn('Done')
+    const headlessResult = await headlessPromise
+    expect(headlessResult.outcome).toBe('accepted')
   })
 })

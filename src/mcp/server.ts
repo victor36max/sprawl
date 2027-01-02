@@ -6,6 +6,7 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js'
 import { SprawlToolService } from '@/mcp/tool-service'
 import {
+  askUserInputSchema,
   cherryPickBranchInputSchema,
   completeBranchInputSchema,
   forgetFactInputSchema,
@@ -292,6 +293,26 @@ export function createAgentMcpServer(
         service.listElites(context, {
           ...(args.niche !== undefined ? { niche: args.niche } : {}),
           ...(args.limit !== undefined ? { limit: args.limit } : {}),
+        }),
+      ),
+  )
+
+  server.registerTool(
+    'ask_user',
+    {
+      description:
+        'Discretionary, Lead-only (`a0`) structured clarification tool. Use sparingly before fanning out expensive branches when a material requirement ambiguity, missing environment constraint, or high-impact scope choice requires human direction — never as a routine approval gate before `propose_solution`. Non-blocking: in interactive runs persists the pending question, surfaces a Question Card + `NEEDS INPUT` indicator in `[1] Chat`, and immediately returns `{ status: "waiting_for_user", question_id, message }` so you end your turn and resume automatically when the user replies; in `--headless` runs auto-proceeds immediately with `{ status: "headless_auto_proceed", question_id, assumption }`.',
+      inputSchema: askUserInputSchema.shape,
+    },
+    async (args) =>
+      runToolSafely(() =>
+        service.askUser(context, {
+          question: args.question,
+          ...(args.context !== undefined ? { context: args.context } : {}),
+          ...(args.options !== undefined ? { options: args.options } : {}),
+          ...(args.default_if_headless !== undefined
+            ? { default_if_headless: args.default_if_headless }
+            : {}),
         }),
       ),
   )

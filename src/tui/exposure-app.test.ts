@@ -3088,6 +3088,139 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
     app.stop(false)
     asyncApp.stop(false)
   })
+
+  it('shows NEEDS INPUT indicators, rings a single bell, renders clickable Question Card options in [1] Chat, keeps navigation unblocked, and clears badge once answered', () => {
+    const submitted: Array<{ targetAgentId: string | null; message: string }> = []
+    const baseState = createRunningState({
+      agents: [
+        {
+          id: 'a0',
+          parentId: null,
+          depth: 0,
+          hypothesis: 'Lead orchestrator',
+          harness: 'pi',
+          status: 'sleeping',
+          ageLabel: '12s',
+        },
+      ],
+      channelMessages: [],
+      urgency: null,
+    })
+
+    const pendingQuestion = {
+      id: 'q-tui-1',
+      agentId: 'a0',
+      question: 'Which storage backend should we target?',
+      context: 'SQLite is zero-config; PostgreSQL supports clustering.',
+      options: [
+        { label: 'SQLite WAL', description: 'Local single-file store' },
+        { label: 'PostgreSQL', description: 'Shared remote database' },
+      ],
+      status: 'pending' as const,
+      createdAt: '2027-01-02T03:00:00.000Z',
+    }
+
+    const questionState: ExposureState = {
+      ...baseState,
+      agents: [{ ...baseState.agents[0]!, needsInput: true }],
+      leadWaitingReason: 'user_question',
+      pendingQuestion,
+      channelMessages: [
+        {
+          id: -2000001,
+          channelKind: 'scoped',
+          agentId: 'a0',
+          senderLabel: 'a0 (pi)',
+          harness: 'pi',
+          badge: 'QUESTION',
+          statusTag: 'NEEDS INPUT',
+          highlighted: true,
+          body: pendingQuestion.question,
+          createdAt: pendingQuestion.createdAt,
+          chatKind: 'user_question',
+          userQuestion: pendingQuestion,
+        },
+      ],
+    }
+
+    const terminal = new VirtualTerminal({ columns: 140, rows: 32 })
+    const app = new ExposureRecordTui({
+      state: baseState,
+      terminal,
+      themeOptions: { color: 'none' },
+      actions: {
+        onSendMessage: (payload) => {
+          submitted.push({ targetAgentId: payload.targetAgentId, message: payload.message })
+        },
+      },
+    })
+
+    app.start()
+    terminal.clearWrites()
+
+    // Transition into pending question -> emits single terminal bell \x07
+    app.updateState(questionState)
+    app.tui.renderNow()
+    const bellCountFirst = terminal.writes.filter((chunk) => chunk === '\x07').length
+    expect(bellCountFirst).toBe(1)
+
+    // Subsequent state update for the same question does NOT ring bell again
+    app.updateState({ ...questionState, elapsedLabel: '01m 05s' })
+    const bellCountSecond = terminal.writes.filter((chunk) => chunk === '\x07').length
+    expect(bellCountSecond).toBe(1)
+
+    const screenLines = app.tui.getScreenLines()
+    for (const line of screenLines) {
+      expect(visibleWidth(line)).toBeLessThanOrEqual(140)
+    }
+    const plain = screenLines.map(stripTerminalSequences).join('\n')
+    expect(plain).toContain('[NEEDS INPUT]')
+    expect(plain).toContain('Which storage backend should we target?')
+    expect(plain).toContain('[1] SQLite WAL')
+    expect(plain).toContain('[2] PostgreSQL')
+    expect(plain).toContain("Reply to Lead's question...")
+
+    // Navigation stays completely unblocked (Tab -> Nav -> [2] #findings -> [1] Chat)
+    terminal.sendInput('\t')
+    expect(app.getFocusMode()).toBe('nav')
+    terminal.sendInput('2')
+    expect(app.getActiveTab()).toBe('findings')
+    terminal.sendInput('1')
+    expect(app.getActiveTab()).toBe('channel')
+    app.tui.renderNow()
+
+    // Click option [1] SQLite WAL directly in [1] Chat -> submits answer to a0
+    clickNeedle(terminal, app.tui.getScreenLines(), '[1] SQLite WAL')
+    expect(submitted).toEqual([{ targetAgentId: 'a0', message: 'SQLite WAL' }])
+
+    // Once answered, NEEDS INPUT disappears and card displays ANSWERED
+    const answeredState: ExposureState = {
+      ...baseState,
+      leadWaitingReason: null,
+      pendingQuestion: null,
+      channelMessages: [
+        {
+          ...questionState.channelMessages[0]!,
+          highlighted: false,
+          statusTag: 'ANSWERED',
+          userQuestion: {
+            ...pendingQuestion,
+            status: 'answered',
+            answer: 'SQLite WAL',
+            answeredAt: '2027-01-02T03:01:00.000Z',
+          },
+        },
+      ],
+    }
+    app.updateState(answeredState)
+    app.tui.renderNow()
+    const answeredPlain = app.tui.getScreenLines().map(stripTerminalSequences).join('\n')
+    expect(answeredPlain).not.toContain('NEEDS INPUT')
+    expect(answeredPlain).toContain('ANSWERED')
+    expect(answeredPlain).toContain('ANSWER: SQLite WAL')
+
+    app.stop(false)
+  })
 })
 
 function clickNeedle(term: VirtualTerminal, lines: readonly string[], needle: string): void {

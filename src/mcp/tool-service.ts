@@ -10,6 +10,7 @@ import {
 } from '@/mcp/branch-fold'
 import { executeCherryPickBranch, executeInspectBranch } from '@/mcp/branch-tools'
 import { executeForgetFact, executeListMemory, executeRememberFact } from '@/mcp/memory-tools'
+import { executeAskUser } from '@/mcp/user-question-tools'
 import {
   assertSpawnDiversity,
   assertSpawnDiversityWithOverrides,
@@ -38,6 +39,8 @@ import {
   pruneBranchInputSchema,
   readMessagesInputSchema,
   spawnChildrenInputSchema,
+  type AskUserToolInput,
+  type AskUserToolResult,
   type CherryPickBranchToolInput,
   type CherryPickBranchToolResult,
   type CompleteBranchToolInput,
@@ -101,6 +104,7 @@ export interface SprawlToolServiceOptions {
   readonly getUnhealthyProfiles?: () => ReadonlySet<string>
   readonly diversityThresholds?: Partial<DiversityThresholds>
   readonly childIdFactory?: (parent: AgentRecord, index: number) => string
+  readonly isHeadless?: boolean
 }
 
 export class SprawlToolService {
@@ -110,6 +114,7 @@ export class SprawlToolService {
   private readonly getUnhealthyProfiles: (() => ReadonlySet<string>) | undefined
   private readonly diversityThresholds: Partial<DiversityThresholds> | undefined
   private readonly childIdFactory: (parent: AgentRecord, index: number) => string
+  private readonly isHeadless: boolean | undefined
 
   constructor(options: SprawlToolServiceOptions) {
     this.store = options.store
@@ -118,6 +123,7 @@ export class SprawlToolService {
     this.getUnhealthyProfiles = options.getUnhealthyProfiles
     this.diversityThresholds = options.diversityThresholds
     this.childIdFactory = options.childIdFactory ?? defaultChildId
+    this.isHeadless = options.isHeadless
   }
 
   private resolveRunAndAgent(context: ToolExecutionContext): {
@@ -1109,19 +1115,14 @@ export class SprawlToolService {
     }
   }
 
-  async inspectBranch(
+  inspectBranch(
     context: ToolExecutionContext,
     rawInput: InspectBranchToolInput,
   ): Promise<InspectBranchToolResult> {
-    return executeInspectBranch({
-      store: this.store,
-      callbacks: this.callbacks,
-      context,
-      rawInput,
-    })
+    return executeInspectBranch({ store: this.store, callbacks: this.callbacks, context, rawInput })
   }
 
-  async cherryPickBranch(
+  cherryPickBranch(
     context: ToolExecutionContext,
     rawInput: CherryPickBranchToolInput,
   ): Promise<CherryPickBranchToolResult> {
@@ -1137,52 +1138,41 @@ export class SprawlToolService {
     context: ToolExecutionContext,
     rawInput: RememberFactToolInput,
   ): RememberFactToolResult {
-    return executeRememberFact({
-      store: this.store,
-      context,
-      rawInput,
-    })
+    return executeRememberFact({ store: this.store, context, rawInput })
   }
 
   forgetFact(context: ToolExecutionContext, rawInput: ForgetFactToolInput): ForgetFactToolResult {
-    return executeForgetFact({
-      store: this.store,
-      context,
-      rawInput,
-    })
+    return executeForgetFact({ store: this.store, context, rawInput })
   }
 
   listMemory(
     context: ToolExecutionContext,
     rawInput: ListMemoryToolInput = {},
   ): ListMemoryToolResult {
-    return executeListMemory({
-      store: this.store,
-      context,
-      rawInput,
-    })
+    return executeListMemory({ store: this.store, context, rawInput })
   }
 
-  async recordElite(
+  recordElite(
     context: ToolExecutionContext,
     rawInput: RecordEliteToolInput,
   ): Promise<RecordEliteToolResult> {
-    return executeRecordElite({
-      store: this.store,
-      callbacks: this.callbacks,
-      context,
-      rawInput,
-    })
+    return executeRecordElite({ store: this.store, callbacks: this.callbacks, context, rawInput })
   }
 
   listElites(
     context: ToolExecutionContext,
     rawInput: ListElitesToolInput = {},
   ): ListElitesToolResult {
-    return executeListElites({
+    return executeListElites({ store: this.store, context, rawInput })
+  }
+
+  askUser(context: ToolExecutionContext, rawInput: AskUserToolInput): Promise<AskUserToolResult> {
+    return executeAskUser({
       store: this.store,
+      callbacks: this.callbacks,
       context,
       rawInput,
+      ...(this.isHeadless !== undefined ? { isHeadless: this.isHeadless } : {}),
     })
   }
 }

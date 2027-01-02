@@ -585,6 +585,30 @@ describe('TopZoneStripComponent & UrgencyBandComponent', () => {
       }
     }
   })
+
+  it('displays a restrained NO_COLOR-safe NEEDS INPUT indicator across 60, 90, and 140 cols when a user question is pending', () => {
+    const waitingState = makeState({
+      leadWaitingReason: 'user_question',
+      pendingQuestion: {
+        id: 'q-top-1',
+        agentId: 'a0',
+        question: 'Choose deployment target?',
+        status: 'pending',
+        createdAt: '2027-01-02T03:00:00.000Z',
+      },
+    })
+
+    for (const color of ['truecolor', 'none'] as const) {
+      const theme = createExposureTheme({ color })
+      const strip = new TopZoneStripComponent(waitingState, theme)
+      for (const width of [60, 90, 140]) {
+        const line = strip.render(width)[0] ?? ''
+        expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+        const plain = stripTerminalSequences(line)
+        expect(plain).toContain(color === 'none' ? '[NEEDS INPUT]' : 'NEEDS INPUT')
+      }
+    }
+  })
 })
 
 function makeUrgencyMouse(x: number, type: 'click' | 'press' | 'drag' = 'click') {

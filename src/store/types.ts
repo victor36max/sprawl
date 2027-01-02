@@ -61,6 +61,14 @@ export type CriticVerdict = (typeof CRITIC_VERDICTS)[number]
 export const HUMAN_DECISIONS = ['pending', 'accepted', 'steered', 'expanded', 'rejected'] as const
 export type HumanDecision = (typeof HUMAN_DECISIONS)[number]
 
+export const USER_QUESTION_STATUSES = [
+  'pending',
+  'answered',
+  'auto_proceeded',
+  'dismissed',
+] as const
+export type UserQuestionStatus = (typeof USER_QUESTION_STATUSES)[number]
+
 export const AGENT_STATUS_TRANSITIONS: Readonly<Record<AgentStatus, readonly AgentStatus[]>> = {
   queued: ['running', 'pruned', 'cancelled', 'failed'],
   running: ['sleeping', 'completed', 'pruned', 'cancelled', 'failed', 'queued'],
@@ -286,6 +294,46 @@ export interface UpsertEliteResult {
 
 export interface ListElitesFilter {
   readonly niche?: string
+  readonly agentId?: string
+  readonly limit?: number
+}
+
+export interface UserQuestionOption {
+  readonly label: string
+  readonly description?: string
+}
+
+export interface UserQuestionRecord {
+  readonly id: string
+  readonly runId: string
+  readonly agentId: string
+  readonly question: string
+  readonly context: string | null
+  readonly options: readonly UserQuestionOption[] | null
+  readonly status: UserQuestionStatus
+  readonly answer: string | null
+  readonly createdAt: string
+  readonly answeredAt: string | null
+}
+
+export interface CreateUserQuestionInput {
+  readonly id?: string
+  readonly runId: string
+  readonly agentId: string
+  readonly question: string
+  readonly context?: string | null
+  readonly options?: readonly UserQuestionOption[] | null
+  readonly status?: UserQuestionStatus
+  readonly answer?: string | null
+}
+
+export interface CreateUserQuestionResult {
+  readonly question: UserQuestionRecord
+  readonly dismissedPreviousIds: readonly string[]
+}
+
+export interface ListUserQuestionsFilter {
+  readonly status?: UserQuestionStatus | readonly UserQuestionStatus[]
   readonly agentId?: string
   readonly limit?: number
 }

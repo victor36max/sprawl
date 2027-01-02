@@ -23,6 +23,7 @@ import {
   persistAgentFailure,
   prepareFreshAgentStartOptions,
   resetAgentTurnAccumulator,
+  resolveTurnBoundaryDecision,
   transitionAgentSleepingForIdle,
   transitionPostTurnToSleep,
   type AgentTurnAccumulator,
@@ -414,10 +415,6 @@ export class AgentRunner {
     this.completedSessionTimers.clear(agentId, entry)
   }
 
-  private clearAllCompletedSessionTimers(): void {
-    this.completedSessionTimers.clearAll()
-  }
-
   private releaseSessionSlot(entry: LiveSessionEntry): void {
     if (!entry.holdsSlot) {
       return
@@ -432,7 +429,7 @@ export class AgentRunner {
    * top-level teardown still awaits `stopAll()` to guarantee zero leaked processes.
    */
   signalStopAll(signal: NodeJS.Signals = 'SIGTERM'): void {
-    this.clearAllCompletedSessionTimers()
+    this.completedSessionTimers.clearAll()
     for (const starting of this.startingSessions.values()) {
       starting.stopRequested = true
     }
@@ -446,7 +443,7 @@ export class AgentRunner {
    * Stops all live agent sessions cleanly and waits for every consumer loop and JSONL log flush.
    */
   async stopAll(signal: NodeJS.Signals = 'SIGTERM'): Promise<void> {
-    this.clearAllCompletedSessionTimers()
+    this.completedSessionTimers.clearAll()
     for (const starting of this.startingSessions.values()) {
       starting.stopRequested = true
     }
@@ -468,7 +465,7 @@ export class AgentRunner {
       await Promise.allSettled(remaining.map((entry) => entry.done))
     }
     await Promise.allSettled(this.logWrites.values())
-    this.clearAllCompletedSessionTimers()
+    this.completedSessionTimers.clearAll()
     this.startingSessions.clear()
     this.liveSessions.clear()
     this.trackedSessions.clear()
@@ -940,7 +937,11 @@ export class AgentRunner {
             continue
           }
 
-          const decision = this.router.onTurnComplete(agentId)
+          const decision = resolveTurnBoundaryDecision({
+            agentId,
+            router: this.router,
+            watchdog: this.watchdog,
+          })
           if (decision.action === 'send_turn') {
             entry.activeTurnEpoch = turnEpoch
             this.router.markTurnStarted(agentId)

@@ -72,6 +72,7 @@ export interface AgentNodeView {
   readonly scopedChannelName?: string
   readonly liveActivity?: AgentLiveActivityView
   readonly unreadMentions?: number
+  readonly needsInput?: boolean
 }
 
 export type LeadWaitingReason =
@@ -79,6 +80,7 @@ export type LeadWaitingReason =
   | 'deliverable_ready'
   | 'interrupted'
   | 'stopped_all'
+  | 'user_question'
 
 export type ChatEntryKind =
   | 'human'
@@ -86,7 +88,27 @@ export type ChatEntryKind =
   | 'milestone'
   | 'deliverable'
   | 'deliverable_failed'
+  | 'user_question'
   | 'message'
+
+export interface UserQuestionOptionView {
+  readonly label: string
+  readonly description?: string
+}
+
+export type UserQuestionCardStatus = 'pending' | 'answered' | 'auto_proceeded' | 'dismissed'
+
+export interface UserQuestionCardView {
+  readonly id: string
+  readonly agentId: string
+  readonly question: string
+  readonly context?: string
+  readonly options?: readonly UserQuestionOptionView[]
+  readonly status: UserQuestionCardStatus
+  readonly answer?: string
+  readonly createdAt: string
+  readonly answeredAt?: string
+}
 
 export type HumanDeliveryBadge = 'steered' | 'queued' | 'woke' | 'sent'
 
@@ -129,6 +151,7 @@ export interface ChannelMessageView {
   readonly deliveryStatus?: HumanDeliveryBadge
   readonly clockTime?: string
   readonly deliverable?: DeliverableCardView
+  readonly userQuestion?: UserQuestionCardView
   readonly mentions?: readonly string[]
   readonly deadEnd?: DeadEndDetailsView
 }
@@ -206,6 +229,7 @@ export interface ExposureState {
   readonly urgency?: UrgencyBannerView | null
   readonly completion?: CompletionSummaryView | null
   readonly leadWaitingReason?: LeadWaitingReason | null
+  readonly pendingQuestion?: UserQuestionCardView | null
   readonly workspaceMode?: DiffPeekWorkspaceMode
   readonly settings?: LiveSettingsState
   readonly readOnly?: boolean

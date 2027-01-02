@@ -653,6 +653,7 @@ export interface InspectorPaneCallbacks {
   readonly onSelectPane: (pane: NarrowPane) => void
   readonly onToggleStreamVerbose?: () => void
   readonly onResultAction?: (action: ResultFooterAction) => void
+  readonly onSelectQuestionOption?: (questionId: string, optionIndex: number, label: string) => void
   readonly getMinBodyRows?: () => number
   readonly nowMs?: () => number
 }
@@ -740,6 +741,9 @@ export class InspectorPane {
       nowMs,
       onJumpToStream: () => callbacks.onSelectPane('stream'),
       onOpenResult: () => callbacks.onSelectPane('result'),
+      ...(callbacks.onSelectQuestionOption !== undefined
+        ? { onSelectQuestionOption: callbacks.onSelectQuestionOption }
+        : {}),
       ...(getSubRows !== undefined ? { getMinRows: getSubRows } : {}),
     })
     this.findingsView = new FindingsInspectorView(state, theme, getBodyRows)

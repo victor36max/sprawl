@@ -324,11 +324,14 @@ async function runOrchestratorWithUi(params: {
     const resolvedOutputDir =
       config.output !== undefined ? resolve(options.cwd ?? process.cwd(), config.output) : undefined
 
+    const effectiveConfig: ResolvedRunConfig =
+      useHeadless && !config.headless ? { ...config, headless: true } : config
+
     orchestrator = createSwarmOrchestrator({
       store,
       workspaceManager,
       drivers,
-      config,
+      config: effectiveConfig,
       runId,
       resume,
       continuous: !useHeadless,
