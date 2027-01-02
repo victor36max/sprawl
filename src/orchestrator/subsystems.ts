@@ -17,6 +17,7 @@ import {
   allocateChildAgentId,
   buildMcpHarnessPool,
   cancelRemainingNonTerminalAgents,
+  completeWinningAgent,
   expandBranch,
   notifyParentOfChildStall,
   notifyParentOfSolutionProposal,
@@ -24,6 +25,7 @@ import {
   recordWatchdogStallDetected,
   steerRun,
 } from '@/orchestrator/controls'
+import { publishDeliverableCheckpoint } from '@/orchestrator/conversation'
 import { ProposalEvaluator } from '@/orchestrator/evaluator'
 import { ProfileHealthTracker } from '@/orchestrator/profile-health'
 import { applyBranchCompletedEffects } from '@/orchestrator/recovery'
@@ -833,9 +835,20 @@ export function finalizeHaltedRunState(params: {
   readonly watchdog: SwarmWatchdog
   readonly runStatus: RunRecord['status']
   readonly excludeAgentId?: string | null
+  readonly winnerProposalId?: string
   readonly clock?: Clock
   readonly emit: (event: OrchestratorEvent) => void
 }): void {
+  if (params.winnerProposalId !== undefined) {
+    completeWinningAgent({
+      runId: params.runId,
+      store: params.store,
+      winnerAgentId: params.excludeAgentId ?? null,
+      ...(params.clock !== undefined ? { clock: params.clock } : {}),
+      emit: params.emit,
+    })
+    params.store.setRunWinnerProposal(params.runId, params.winnerProposalId)
+  }
   dismissOpenUserQuestions({
     runId: params.runId,
     store: params.store,
@@ -852,6 +865,78 @@ export function finalizeHaltedRunState(params: {
     emit: params.emit,
   })
   params.store.updateRunStatus(params.runId, params.runStatus)
+}
+
+export async function tryPublishContinuousDeliverable(params: {
+  readonly runId: string
+  readonly store: SprawlStore
+  readonly workspaceManager: WorkspaceManager
+  readonly router: MessageRouter
+  readonly watchdog: SwarmWatchdog
+  readonly proposalId: string
+  readonly checkpointNumber: number
+  readonly promotionStrategy: RepoPromotionStrategy
+  readonly outputDir?: string
+  readonly overwritePromotion: boolean
+  readonly startedAtMs: number
+  readonly nowMs: () => number
+  readonly clock?: Clock
+  readonly emit: (event: OrchestratorEvent) => void
+  readonly scheduleWake: (agentId: string, reason: string, priority: number) => void
+  readonly setLeadWaitingHuman: (reason: LeadWaitingHumanReason) => void
+}): Promise<boolean> {
+  const proposal = params.store.getProposal(params.proposalId)
+  if (proposal === null) {
+    return false
+  }
+  const run = params.store.getRun(params.runId)
+  const agent = params.store.getAgent(proposal.agentId)
+  if (run === null || agent === null) {
+    return false
+  }
+  const result = await publishDeliverableCheckpoint({
+    runId: run.id,
+    store: params.store,
+    workspaceManager: params.workspaceManager,
+    router: params.router,
+    watchdog: params.watchdog,
+    run,
+    proposal,
+    agent,
+    checkpointNumber: params.checkpointNumber,
+    promotionStrategy: params.promotionStrategy,
+    ...(params.outputDir !== undefined ? { outputDir: params.outputDir } : {}),
+    overwritePromotion: params.overwritePromotion,
+    startedAtMs: params.startedAtMs,
+    nowMs: params.nowMs,
+    ...(params.clock !== undefined ? { clock: params.clock } : {}),
+    emit: params.emit,
+    scheduleWake: params.scheduleWake,
+    setLeadWaitingHuman: params.setLeadWaitingHuman,
+  })
+  return result.ok
+}
+
+export function finalizePausedRunState(params: {
+  readonly runId: string
+  readonly store: SprawlStore
+  readonly watchdog: SwarmWatchdog
+  readonly hasDelivered: boolean
+  readonly clock?: Clock
+  readonly emit: (event: OrchestratorEvent) => void
+}): void {
+  params.store.resetOrphanedRunningAgents(params.runId, { recordEvent: true })
+  if (params.hasDelivered) {
+    dismissOpenUserQuestions({
+      runId: params.runId,
+      store: params.store,
+      reason: 'run_completed',
+      watchdog: params.watchdog,
+      ...(params.clock !== undefined ? { clock: params.clock } : {}),
+      emit: params.emit,
+    })
+    params.store.updateRunStatus(params.runId, 'completed')
+  }
 }
 
 export function steerActiveRun(params: {

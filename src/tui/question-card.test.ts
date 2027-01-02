@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest'
 import { renderUserQuestionCard } from './question-card'
 import { createExposureTheme } from './theme'
 import type { ChannelMessageView } from './types'
+import { PROSE_MAX_MEASURE } from './types'
 
 function makePendingQuestionMessage(): ChannelMessageView {
   return {
@@ -118,5 +119,53 @@ describe('renderUserQuestionCard', () => {
       startRow: 0,
     })
     expect(readOnlyPending.hits).toHaveLength(0)
+  })
+
+  it('wraps long option descriptions to PROSE_MAX_MEASURE (72 cols) on wide terminals while preserving clickable option hits', () => {
+    const theme = createExposureTheme({ color: 'truecolor', appearance: 'dark' })
+    const longOptionMessage: ChannelMessageView = {
+      ...makePendingQuestionMessage(),
+      userQuestion: {
+        ...makePendingQuestionMessage().userQuestion!,
+        options: [
+          {
+            label: 'SQLite WAL',
+            description:
+              'Zero-config local single-file persistence with write-ahead logging, crash recovery, and atomic multi-reader concurrency across processes',
+          },
+          {
+            label: 'PostgreSQL',
+            description:
+              'Remote multi-host relational database server suitable for distributed cluster topologies and horizontal read replicas',
+          },
+        ],
+      },
+    }
+
+    const { lines, hits } = renderUserQuestionCard({
+      message: longOptionMessage,
+      width: 140,
+      theme,
+      readOnly: false,
+      startRow: 3,
+    })
+
+    expect(hits).toHaveLength(2)
+    expect(hits[0]?.id.optionIndex).toBe(1)
+    expect(hits[1]?.id.optionIndex).toBe(2)
+
+    // Every content row inside the framed card (stripping outer gutter + border + trailing padding)
+    // must keep option description prose within PROSE_MAX_MEASURE (72 cols).
+    const optionLines = lines
+      .map((line) => stripTerminalSequences(line))
+      .filter((plain) => plain.includes('▎'))
+      .slice(2, -1) // skip top pad row, header row, bottom pad row
+    for (const row of optionLines) {
+      const innerContent = row.replace(/^\s*▎\s/, '').trimEnd()
+      expect(visibleWidth(innerContent)).toBeLessThanOrEqual(PROSE_MAX_MEASURE)
+    }
+    const joined = optionLines.join('\n')
+    expect(joined).toContain('write-ahead logging')
+    expect(joined).toContain('horizontal read replicas')
   })
 })

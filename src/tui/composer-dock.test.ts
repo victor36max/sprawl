@@ -859,4 +859,58 @@ describe('ComposerDockComponent', () => {
       expect(lines[0] ?? '').not.toContain(filtrationBgCode)
     }
   })
+
+  it('shows Reply to Lead placeholder only when targeting a0 and shows Message a1… when targeting an active child', () => {
+    const state = makeComposerState({
+      status: 'running',
+      leadWaitingReason: 'user_question',
+      pendingQuestion: {
+        id: 'q-dock-child',
+        agentId: 'a0',
+        question: 'Choose backend?',
+        status: 'pending',
+        createdAt: '2027-01-02T03:00:00.000Z',
+      },
+      agents: [
+        {
+          id: 'a0',
+          parentId: null,
+          depth: 0,
+          hypothesis: 'Lead',
+          harness: 'pi',
+          status: 'sleeping',
+          ageLabel: '10s',
+        },
+        {
+          id: 'a1',
+          parentId: 'a0',
+          depth: 1,
+          hypothesis: 'Active child worker',
+          harness: 'claude',
+          status: 'running',
+          ageLabel: '5s',
+        },
+      ],
+    })
+    const h = createDockHarness({ state, color: 'none', width: 90 })
+
+    // Default target a0 -> shows Reply to Lead's question...
+    const leadPlain = h.dock.render(90).map(stripTerminalSequences).join('\n')
+    expect(leadPlain).toContain('To: a0 ▾')
+    expect(leadPlain).toContain("Reply to Lead's question...")
+
+    // Cycle target to active child a1 -> shows Message a1… instead of Reply to Lead's question...
+    h.dock.cycleRecipientTarget()
+    expect(h.dock.getRecipientTarget()).toBe('a1')
+    const childPlain = h.dock.render(90).map(stripTerminalSequences).join('\n')
+    expect(childPlain).toContain('To: a1 ▾')
+    expect(childPlain).toContain('Message a1…')
+    expect(childPlain).not.toContain("Reply to Lead's question...")
+
+    // Cycle back to a0 -> restores Reply to Lead's question...
+    h.dock.cycleRecipientTarget()
+    expect(h.dock.getRecipientTarget()).toBe('a0')
+    const backToLeadPlain = h.dock.render(90).map(stripTerminalSequences).join('\n')
+    expect(backToLeadPlain).toContain("Reply to Lead's question...")
+  })
 })

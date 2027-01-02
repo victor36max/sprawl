@@ -158,10 +158,10 @@ export function renderUserQuestionCard(params: {
 
       const rowIndex = contentLines.length
       const fullLine = `${styledPill}${descPart}`
-      if (visibleWidth(fullLine) <= innerWidth) {
+      if (visibleWidth(fullLine) <= proseWidth) {
         contentLines.push(fullLine)
       } else {
-        const wrappedLines = wrapTextWithAnsi(fullLine, innerWidth)
+        const wrappedLines = wrapTextWithAnsi(fullLine, proseWidth)
         contentLines.push(...wrappedLines)
       }
 

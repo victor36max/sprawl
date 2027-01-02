@@ -7,6 +7,7 @@ import type { ConcurrencySemaphore } from '@/orchestrator/semaphore'
 import {
   answerPendingUserQuestionForLead,
   dismissOpenUserQuestions,
+  validateQuestionSelection,
 } from '@/orchestrator/user-question'
 import {
   OrchestratorError,
@@ -151,7 +152,10 @@ export async function deliverHumanMessage(params: {
   readonly clock?: Clock
   readonly emit: (event: OrchestratorEvent) => void
   readonly steerAgent: (agentId: string, prompt: string) => Promise<boolean>
-  readonly interruptLead: (reason?: string) => Promise<InterruptLeadResult>
+  readonly interruptLead: (
+    reason?: string,
+    options?: { readonly preservePendingQuestion?: boolean },
+  ) => Promise<InterruptLeadResult>
   readonly interruptAgent: (agentId: string) => Promise<void>
   readonly clearLeadWaitingHuman: () => void
   readonly wasLeadRecentlyInterrupted: () => boolean
@@ -249,12 +253,22 @@ export async function deliverHumanMessage(params: {
     throw new OrchestratorError('INVALID_STATE', 'Target chat channel could not be resolved')
   }
 
+  const initialPendingQuestion = store.getPendingUserQuestion(runId)
+  if (options?.questionSelection !== undefined) {
+    validateQuestionSelection({
+      pendingQuestion: initialPendingQuestion,
+      isLeadTarget,
+      questionSelection: options.questionSelection,
+    })
+  }
+  const preservePendingQuestion = isLeadTarget && initialPendingQuestion !== null
+
   let isBusy = router.isInTurn(targetAgentId) || targetAgent.status === 'running'
   let wasInterrupted = isLeadTarget ? wasLeadRecentlyInterrupted() : false
 
   if (isBusy && options?.interrupt === true) {
     if (isLeadTarget) {
-      await interruptLead('Interrupted by human redirect')
+      await interruptLead('Interrupted by human redirect', { preservePendingQuestion })
     } else {
       await interruptAgent(targetAgentId)
       const freshAfterInterrupt = store.getAgent(targetAgentId)
@@ -488,6 +502,7 @@ export async function interruptLeadAgent(params: {
   readonly scheduledAgents: Set<string>
   readonly pendingWakeAgents: Set<string>
   readonly reason: string
+  readonly preservePendingQuestion?: boolean
   readonly clock?: Clock
   readonly emit: (event: OrchestratorEvent) => void
   readonly interruptAgent: (agentId: string) => Promise<void>
@@ -596,13 +611,15 @@ export async function interruptLeadAgent(params: {
     activeChildIds,
   })
 
-  dismissOpenUserQuestions({
-    runId,
-    store,
-    reason: 'interrupted_by_user',
-    ...(clock !== undefined ? { clock } : {}),
-    emit,
-  })
+  if (params.preservePendingQuestion !== true) {
+    dismissOpenUserQuestions({
+      runId,
+      store,
+      reason: 'interrupted_by_user',
+      ...(clock !== undefined ? { clock } : {}),
+      emit,
+    })
+  }
 
   setLeadWaitingHuman('interrupted')
 
@@ -623,6 +640,7 @@ export async function stopAllActiveAgents(params: {
   readonly pendingWakeAgents: Set<string>
   readonly notifiedAllChildrenDoneParents: Set<string>
   readonly reason: string
+  readonly preservePendingQuestion?: boolean
   readonly clock?: Clock
   readonly emit: (event: OrchestratorEvent) => void
   readonly interruptAgent: (agentId: string) => Promise<void>

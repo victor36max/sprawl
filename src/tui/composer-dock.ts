@@ -685,9 +685,10 @@ export class ComposerDockComponent implements Component, Focusable {
   private renderEmptyInputRow(editorWidth: number, targetDisplay: string): string {
     const { theme, state } = this
     const hasPendingQuestion = hasActivePendingQuestion(state)
-    const basePlaceholder = hasPendingQuestion
-      ? "Reply to Lead's question..."
-      : `Message ${targetDisplay}…`
+    const basePlaceholder =
+      hasPendingQuestion && targetDisplay === LEAD_AGENT_ID
+        ? "Reply to Lead's question..."
+        : `Message ${targetDisplay}…`
     const placeholderText = this.isFocused
       ? basePlaceholder
       : `${basePlaceholder} (press i or Enter to type)`

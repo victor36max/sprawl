@@ -124,6 +124,37 @@ export function formatHeadlessResumeQuestionPrompt(params: {
   return lines.join('\n')
 }
 
+export function validateQuestionSelection(params: {
+  readonly pendingQuestion: UserQuestionRecord | null
+  readonly isLeadTarget: boolean
+  readonly questionSelection: HumanQuestionOptionSelection
+}): void {
+  const { pendingQuestion, isLeadTarget, questionSelection } = params
+  if (!isLeadTarget) {
+    throw new OrchestratorError(
+      'INVALID_STATE',
+      'Question option selections must target Lead agent a0',
+    )
+  }
+  if (pendingQuestion === null || pendingQuestion.id !== questionSelection.questionId) {
+    throw new OrchestratorError(
+      'INVALID_STATE',
+      `Question "${questionSelection.questionId}" is no longer pending`,
+    )
+  }
+  if (
+    pendingQuestion.options === null ||
+    !Number.isInteger(questionSelection.optionIndex) ||
+    questionSelection.optionIndex < 1 ||
+    questionSelection.optionIndex > pendingQuestion.options.length
+  ) {
+    throw new OrchestratorError(
+      'INVALID_CONFIG',
+      `Invalid option index ${String(questionSelection.optionIndex)} for question "${pendingQuestion.id}"`,
+    )
+  }
+}
+
 export function answerPendingUserQuestionForLead(params: {
   readonly runId: string
   readonly store: SprawlStore
@@ -145,29 +176,7 @@ export function answerPendingUserQuestionForLead(params: {
   const { pendingQuestion, isLeadTarget, questionSelection } = params
 
   if (questionSelection !== undefined) {
-    if (!isLeadTarget) {
-      throw new OrchestratorError(
-        'INVALID_STATE',
-        'Question option selections must target Lead agent a0',
-      )
-    }
-    if (pendingQuestion === null || pendingQuestion.id !== questionSelection.questionId) {
-      throw new OrchestratorError(
-        'INVALID_STATE',
-        `Question "${questionSelection.questionId}" is no longer pending`,
-      )
-    }
-    if (
-      pendingQuestion.options === null ||
-      !Number.isInteger(questionSelection.optionIndex) ||
-      questionSelection.optionIndex < 1 ||
-      questionSelection.optionIndex > pendingQuestion.options.length
-    ) {
-      throw new OrchestratorError(
-        'INVALID_CONFIG',
-        `Invalid option index ${String(questionSelection.optionIndex)} for question "${pendingQuestion.id}"`,
-      )
-    }
+    validateQuestionSelection({ pendingQuestion, isLeadTarget, questionSelection })
   }
 
   if (pendingQuestion === null || !isLeadTarget) {

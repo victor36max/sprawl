@@ -78,6 +78,7 @@ import {
   type ExposureActions,
   type ExposureState,
   type FocusMode,
+  hasActivePendingQuestion,
   formatCompletionBanner,
   hasResultTab,
   type InspectorTab,
@@ -624,6 +625,7 @@ export class ExposureRecordTui {
     this.reconcileCadence()
     this.restoreActiveFocus()
     this.tui.renderNow()
+    this.maybeRingPendingQuestionBell(this.state)
   }
 
   stop(printSummary = true): string {
@@ -660,18 +662,23 @@ export class ExposureRecordTui {
     invokeCallback(this.actions.onReturnToLauncher?.())
   }
 
-  updateState(nextState: ExposureState): void {
-    const nextPendingQuestionId = nextState.pendingQuestion?.id ?? null
-    if (
-      this.started &&
-      !this.stopped &&
-      nextState.readOnly !== true &&
-      nextPendingQuestionId !== null &&
-      nextPendingQuestionId !== this.lastBellQuestionId
-    ) {
+  private maybeRingPendingQuestionBell(state: ExposureState): void {
+    const nextId = hasActivePendingQuestion(state) ? (state.pendingQuestion?.id ?? null) : null
+    if (nextId === null) {
+      this.lastBellQuestionId = null
+      return
+    }
+    if (!this.started || this.stopped || state.readOnly === true) {
+      return
+    }
+    if (nextId !== this.lastBellQuestionId) {
+      this.lastBellQuestionId = nextId
       this.terminal.write('\x07')
     }
-    this.lastBellQuestionId = nextPendingQuestionId
+  }
+
+  updateState(nextState: ExposureState): void {
+    this.maybeRingPendingQuestionBell(nextState)
     this.state = nextState
 
     if (

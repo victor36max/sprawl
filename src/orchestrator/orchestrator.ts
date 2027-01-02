@@ -8,7 +8,6 @@ import {
   applyRuntimeGuardrails,
   type RuntimeGuardrailPatch,
   buildOrchestratorSnapshot,
-  completeWinningAgent,
   evaluateSwarmQuiescence,
   markAgentBranchExhausted,
   notifyParentOfAgentFailure,
@@ -20,7 +19,6 @@ import {
 import {
   deliverHumanMessage,
   interruptLeadAgent,
-  publishDeliverableCheckpoint,
   stopAllActiveAgents,
 } from '@/orchestrator/conversation'
 import type { ProposalEvaluator } from '@/orchestrator/evaluator'
@@ -38,11 +36,13 @@ import {
   createOrchestratorSubsystems,
   dispatchWatchdogStallDecision,
   finalizeHaltedRunState,
+  finalizePausedRunState,
   runOrchestratorQuiescencePass,
   runOrchestratorWatchdogTick,
   runQueuedAgentSlot,
   runTrackedAgentExpansion,
   steerActiveRun,
+  tryPublishContinuousDeliverable,
 } from '@/orchestrator/subsystems'
 import {
   DEFAULT_WATCHDOG_INTERVAL_MS,
@@ -270,7 +270,7 @@ export class SwarmOrchestrator {
       ...(this.clock !== undefined ? { clock: this.clock } : {}),
       emit: (event) => this.emit(event),
       steerAgent: (agentId, prompt) => this.runner.steerAgent(agentId, prompt),
-      interruptLead: (reason) => this.interruptLead(reason),
+      interruptLead: (reason, opts) => this.interruptLead(reason, opts),
       interruptAgent: (agentId) => this.runner.interruptAgent(agentId),
       clearLeadWaitingHuman: () => this.clearLeadWaitingHuman(),
       wasLeadRecentlyInterrupted: () => this.leadWaitingHumanReason === 'interrupted',
@@ -281,7 +281,10 @@ export class SwarmOrchestrator {
     })
   }
 
-  async interruptLead(reason = 'Interrupted by user'): Promise<InterruptLeadResult> {
+  async interruptLead(
+    reason = 'Interrupted by user',
+    options?: { readonly preservePendingQuestion?: boolean },
+  ): Promise<InterruptLeadResult> {
     const runId = this.requireLiveRunId('Cannot interrupt lead: run is no longer active')
     return interruptLeadAgent({
       runId,
@@ -291,6 +294,7 @@ export class SwarmOrchestrator {
       scheduledAgents: this.scheduledAgents,
       pendingWakeAgents: this.pendingWakeAgents,
       reason,
+      ...(options?.preservePendingQuestion === true ? { preservePendingQuestion: true } : {}),
       ...(this.clock !== undefined ? { clock: this.clock } : {}),
       emit: (event) => this.emit(event),
       interruptAgent: (agentId) => this.runner.interruptAgent(agentId),
@@ -405,16 +409,18 @@ export class SwarmOrchestrator {
       this.isContinuousMode() &&
       this.deliverableCheckpointCount > 0 &&
       this.winningProposalId !== null
-    this.finishOutcome = 'paused'
-    this.finishStopReason = reason
-    this.runActive = false
-    this.runAbortController.abort(reason)
-    this.semaphore.cancelAllQueued(reason)
-    this.runner.signalStopAll('SIGTERM')
-    this.store.resetOrphanedRunningAgents(this.runId, { recordEvent: true })
+    this.stopActiveExecution('paused', reason)
     if (hasDelivered) {
-      this.store.updateRunStatus(this.runId, 'completed')
+      this.clearLeadWaitingHuman()
     }
+    finalizePausedRunState({
+      runId: this.runId,
+      store: this.store,
+      watchdog: this.watchdog,
+      hasDelivered,
+      ...(this.clock !== undefined ? { clock: this.clock } : {}),
+      emit: (event) => this.emit(event),
+    })
     this.resolveRunLoop?.()
   }
 
@@ -952,76 +958,59 @@ export class SwarmOrchestrator {
     const winnerAgentId = winningProposal?.agentId ?? null
 
     if (this.isContinuousMode() && winningProposal !== null && winnerAgentId !== null) {
-      const run = this.store.getRun(this.runId)
-      const winnerAgent = this.store.getAgent(winnerAgentId)
-      if (run !== null && winnerAgent !== null) {
-        const nextCheckpointNumber = this.deliverableCheckpointCount + 1
-        const outputDir =
-          params.outputDir ?? this.winningOutputDir ?? this.options.outputDir ?? this.config.output
-        const promotionStrategy =
-          params.promotionStrategy ??
-          this.winningPromotionStrategy ??
-          this.options.promotionStrategy ??
-          'branch'
-        const checkpointResult = await publishDeliverableCheckpoint({
-          runId: run.id,
-          store: this.store,
-          workspaceManager: this.workspaceManager,
-          router: this.router,
-          watchdog: this.watchdog,
-          run,
-          proposal: winningProposal,
-          agent: winnerAgent,
-          checkpointNumber: nextCheckpointNumber,
-          promotionStrategy,
-          ...(outputDir !== undefined ? { outputDir } : {}),
-          overwritePromotion:
-            nextCheckpointNumber > 1 || this.isFollowUpWave || this.options.resume === true,
-          startedAtMs: this.startedAtMs,
-          nowMs: this.nowMs,
-          ...(this.clock !== undefined ? { clock: this.clock } : {}),
-          emit: (event) => this.emit(event),
-          scheduleWake: (agentId, reason, priority) =>
-            this.scheduleAgentWake(agentId, reason, priority),
-          setLeadWaitingHuman: (reason) => this.setLeadWaitingHuman(reason),
-        })
-        if (checkpointResult.ok) {
-          this.deliverableCheckpointCount = nextCheckpointNumber
-          this.winningProposalId = params.proposalId
-          if (params.promotionStrategy !== undefined) {
-            this.winningPromotionStrategy = params.promotionStrategy
-          }
-          if (params.outputDir !== undefined) {
-            this.winningOutputDir = params.outputDir
-          }
-        }
-        return
+      const nextCheckpointNumber = this.deliverableCheckpointCount + 1
+      const outputDir =
+        params.outputDir ?? this.winningOutputDir ?? this.options.outputDir ?? this.config.output
+      const promotionStrategy =
+        params.promotionStrategy ??
+        this.winningPromotionStrategy ??
+        this.options.promotionStrategy ??
+        'branch'
+      const published = await tryPublishContinuousDeliverable({
+        runId: this.runId,
+        store: this.store,
+        workspaceManager: this.workspaceManager,
+        router: this.router,
+        watchdog: this.watchdog,
+        proposalId: params.proposalId,
+        checkpointNumber: nextCheckpointNumber,
+        promotionStrategy,
+        ...(outputDir !== undefined ? { outputDir } : {}),
+        overwritePromotion:
+          nextCheckpointNumber > 1 || this.isFollowUpWave || this.options.resume === true,
+        startedAtMs: this.startedAtMs,
+        nowMs: this.nowMs,
+        ...(this.clock !== undefined ? { clock: this.clock } : {}),
+        emit: (event) => this.emit(event),
+        scheduleWake: (agentId, reason, priority) =>
+          this.scheduleAgentWake(agentId, reason, priority),
+        setLeadWaitingHuman: (reason) => this.setLeadWaitingHuman(reason),
+      })
+      if (published) {
+        this.deliverableCheckpointCount = nextCheckpointNumber
+        this.recordWinningProposal(params)
       }
+      return
     }
 
-    this.winningProposalId = params.proposalId
-    if (params.promotionStrategy !== undefined) {
-      this.winningPromotionStrategy = params.promotionStrategy
-    }
-    if (params.outputDir !== undefined) {
-      this.winningOutputDir = params.outputDir
-    }
-
-    completeWinningAgent({
-      runId: this.runId,
-      store: this.store,
-      winnerAgentId,
-      ...(this.clock !== undefined ? { clock: this.clock } : {}),
-      emit: (event) => this.emit(event),
-    })
-
-    this.store.setRunWinnerProposal(this.runId, params.proposalId)
+    this.recordWinningProposal(params)
     this.haltRunExecution({
       outcome: params.outcome,
       stopReason: params.stopReason,
       runStatus: 'completed',
       excludeAgentId: winnerAgentId,
+      winnerProposalId: params.proposalId,
     })
+  }
+
+  private recordWinningProposal(params: {
+    readonly proposalId: string
+    readonly promotionStrategy?: RepoPromotionStrategy
+    readonly outputDir?: string
+  }): void {
+    this.winningProposalId = params.proposalId
+    this.winningPromotionStrategy = params.promotionStrategy ?? this.winningPromotionStrategy
+    this.winningOutputDir = params.outputDir ?? this.winningOutputDir
   }
 
   private async finalizeOnCapOrExhaustion(reason: string): Promise<void> {
@@ -1036,21 +1025,26 @@ export class SwarmOrchestrator {
     this.haltRunExecution({ outcome, stopReason: reason, runStatus: 'failed' })
   }
 
+  private stopActiveExecution(outcome: OrchestratorOutcome, stopReason: string): void {
+    this.finishOutcome = outcome
+    this.finishStopReason = stopReason
+    this.runActive = false
+    this.runAbortController.abort(stopReason)
+    this.semaphore.cancelAllQueued(stopReason)
+    this.runner.signalStopAll('SIGTERM')
+  }
+
   private haltRunExecution(params: {
     readonly outcome: OrchestratorOutcome
     readonly stopReason: string
     readonly runStatus: RunRecord['status']
     readonly excludeAgentId?: string | null
+    readonly winnerProposalId?: string
   }): void {
     if (this.runId === null) {
       return
     }
-    this.finishOutcome = params.outcome
-    this.finishStopReason = params.stopReason
-    this.runActive = false
-    this.runAbortController.abort(params.stopReason)
-    this.semaphore.cancelAllQueued(params.stopReason)
-    this.runner.signalStopAll('SIGTERM')
+    this.stopActiveExecution(params.outcome, params.stopReason)
     this.clearLeadWaitingHuman()
     finalizeHaltedRunState({
       runId: this.runId,
@@ -1058,6 +1052,9 @@ export class SwarmOrchestrator {
       watchdog: this.watchdog,
       runStatus: params.runStatus,
       ...(params.excludeAgentId !== undefined ? { excludeAgentId: params.excludeAgentId } : {}),
+      ...(params.winnerProposalId !== undefined
+        ? { winnerProposalId: params.winnerProposalId }
+        : {}),
       ...(this.clock !== undefined ? { clock: this.clock } : {}),
       emit: (event) => this.emit(event),
     })

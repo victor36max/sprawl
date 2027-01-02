@@ -3291,6 +3291,42 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
     expect(answeredPlain).toContain('ANSWER: SQLite WAL')
 
     app.stop(false)
+
+    // Bell ordering regression: updateState() before start() must not suppress the bell on start(),
+    // and starting directly with an already-pending question (e.g. sprawl resume) rings once (never in readOnly/terminal).
+    const preStartTerm = new VirtualTerminal({ columns: 100, rows: 28 })
+    const preStartApp = new ExposureRecordTui({
+      state: baseState,
+      terminal: preStartTerm,
+      themeOptions: { color: 'none' },
+    })
+    preStartApp.updateState(questionState)
+    expect(preStartTerm.writes.filter((chunk) => chunk === '\x07')).toHaveLength(0)
+    preStartApp.start()
+    expect(preStartTerm.writes.filter((chunk) => chunk === '\x07')).toHaveLength(1)
+    preStartApp.updateState({ ...questionState, elapsedLabel: '01m 10s' })
+    expect(preStartTerm.writes.filter((chunk) => chunk === '\x07')).toHaveLength(1)
+    preStartApp.stop(false)
+
+    const resumedTerm = new VirtualTerminal({ columns: 100, rows: 28 })
+    const resumedApp = new ExposureRecordTui({
+      state: questionState,
+      terminal: resumedTerm,
+      themeOptions: { color: 'none' },
+    })
+    resumedApp.start()
+    expect(resumedTerm.writes.filter((chunk) => chunk === '\x07')).toHaveLength(1)
+    resumedApp.stop(false)
+
+    const readOnlyTerm = new VirtualTerminal({ columns: 100, rows: 28 })
+    const readOnlyApp = new ExposureRecordTui({
+      state: { ...questionState, readOnly: true },
+      terminal: readOnlyTerm,
+      themeOptions: { color: 'none' },
+    })
+    readOnlyApp.start()
+    expect(readOnlyTerm.writes.filter((chunk) => chunk === '\x07')).toHaveLength(0)
+    readOnlyApp.stop(false)
   })
 })
 

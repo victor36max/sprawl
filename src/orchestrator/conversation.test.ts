@@ -2207,4 +2207,249 @@ describe('orchestrator continuous conversation lifecycle integration', () => {
       await livePromise.catch(() => {})
     }
   })
+
+  it('preserves and answers a pending question when sendHumanMessage interrupts a still-busy a0 turn, and validates questionSelection before interrupting', async () => {
+    const dir = makeTempDir('sprawl-conv-')
+    const detection = await detectWorkspace(dir)
+    const runId = 'run-ask-user-interrupt-answer'
+    const store = SprawlStore.open(':memory:')
+    openStores.push(store)
+
+    const driver = createControlledDriver({ kind: 'shell', supportLiveSteer: false })
+    const events: OrchestratorEvent[] = []
+    const orch = createSwarmOrchestrator({
+      store,
+      workspaceManager: createWorkspaceManager({ runId, detection }),
+      drivers: new Map([['shell', driver.driver]]),
+      config: makeConfig({ maxDepth: 1, maxAgents: 4, branchFactor: 2 }),
+      prompt: 'Clarify persistence choice',
+      runId,
+      continuous: true,
+      onEvent: (event) => events.push(event),
+    })
+
+    const runPromise = orch.start()
+    try {
+      await waitForCondition(() => driver.latestSession('a0') !== undefined, 5_000, 'a0 started')
+      const mcpUrl = orch.getMcpBaseUrl()!
+
+      // a0 calls ask_user and is STILL busy in its turn (finishTurn not called yet)
+      const q1Res = await callMcpTool(mcpUrl, 'a0', runId, 'ask_user', {
+        question: 'Which backend should we target?',
+        options: [
+          { label: 'SQLite WAL', description: 'Local single-file store' },
+          { label: 'PostgreSQL', description: 'Remote clustered DB' },
+        ],
+      })
+      const q1Id = z
+        .object({ question_id: z.string() })
+        .parse(parseRpcToolPayload(q1Res)).question_id
+      expect(store.getAgent('a0')?.status).toBe('running')
+      expect(store.getPendingUserQuestion(runId)?.id).toBe(q1Id)
+
+      // 1. Stale questionSelection with { interrupt: true } must reject BEFORE interrupting a0 or dismissing q1
+      await expect(
+        orch.sendHumanMessage('SQLite WAL', {
+          target: 'a0',
+          interrupt: true,
+          questionSelection: { questionId: 'q-stale', optionIndex: 1, label: 'SQLite WAL' },
+        }),
+      ).rejects.toThrow(/no longer pending/)
+      expect(driver.latestSession('a0')!.interruptCount).toBe(0)
+      expect(store.getPendingUserQuestion(runId)?.id).toBe(q1Id)
+      expect(store.getUserQuestion(q1Id)?.status).toBe('pending')
+
+      // 2. Valid questionSelection with { interrupt: true } while a0 is busy must interrupt a0,
+      // preserve + answer q1 (NOT dismiss it), and wake a0 with explicit Q&A context
+      const ans1 = await orch.sendHumanMessage('SQLite WAL', {
+        target: 'a0',
+        interrupt: true,
+        questionSelection: { questionId: q1Id, optionIndex: 1, label: 'SQLite WAL' },
+      })
+      expect(ans1.delivery).toBe('woke')
+      expect(driver.latestSession('a0')!.interruptCount).toBe(1)
+      expect(store.getPendingUserQuestion(runId)).toBeNull()
+      expect(store.getUserQuestion(q1Id)?.status).toBe('answered')
+      expect(store.getUserQuestion(q1Id)?.answer).toBe('SQLite WAL')
+      await waitForCondition(
+        () => driver.latestSession('a0')!.prompts.length >= 2,
+        5_000,
+        'a0 woken with q1 answer after interrupt',
+      )
+      expect(driver.latestSession('a0')!.prompts[1]).toContain('User Answer to Your Question')
+      expect(driver.latestSession('a0')!.prompts[1]).toContain('**User Choice (#1):** SQLite WAL')
+      expect(
+        events.some(
+          (e) =>
+            e.type === 'user_question_resolved' &&
+            e.question.id === q1Id &&
+            e.question.status === 'answered',
+        ),
+      ).toBe(true)
+
+      // 3. Free-text reply with { interrupt: true } while a0 is busy right after ask_user also answers cleanly
+      const q2Res = await callMcpTool(mcpUrl, 'a0', runId, 'ask_user', {
+        question: 'Any latency ceiling?',
+      })
+      const q2Id = z
+        .object({ question_id: z.string() })
+        .parse(parseRpcToolPayload(q2Res)).question_id
+      expect(store.getAgent('a0')?.status).toBe('running')
+
+      await orch.sendHumanMessage('Keep p99 under 20ms', {
+        target: 'a0',
+        interrupt: true,
+      })
+      expect(store.getUserQuestion(q2Id)?.status).toBe('answered')
+      expect(store.getUserQuestion(q2Id)?.answer).toBe('Keep p99 under 20ms')
+      await waitForCondition(
+        () => driver.latestSession('a0')!.prompts.length >= 3,
+        5_000,
+        'a0 woken with q2 free-text answer after interrupt',
+      )
+      expect(driver.latestSession('a0')!.prompts[2]).toContain(
+        '**User Reply:** Keep p99 under 20ms',
+      )
+
+      await orch.cancel('done')
+      await runPromise
+    } finally {
+      await orch.cancel('cleanup').catch(() => {})
+      await runPromise.catch(() => {})
+    }
+  })
+
+  it('dismisses pending questions on delivered continuous pause() and on followUp() so stale questions never wedge a0 wakes', async () => {
+    const dir = makeTempDir('sprawl-conv-')
+    const detection = await detectWorkspace(dir)
+    const runId = 'run-ask-user-pause-followup'
+    const store = SprawlStore.open(':memory:')
+    openStores.push(store)
+
+    const shellDriver = createControlledDriver({ kind: 'shell', supportLiveSteer: false })
+    const piDriver = createControlledDriver({ kind: 'pi', supportLiveSteer: false })
+    const events: OrchestratorEvent[] = []
+    const orch = createSwarmOrchestrator({
+      store,
+      workspaceManager: createWorkspaceManager({ runId, detection }),
+      drivers: new Map<HarnessProfile['harness'], CliDriver>([
+        ['shell', shellDriver.driver],
+        ['pi', piDriver.driver],
+      ]),
+      config: makeConfig({ maxDepth: 2, maxAgents: 8, branchFactor: 2 }),
+      prompt: 'Deliver then ask a clarifying question before pause and follow-up',
+      runId,
+      continuous: true,
+      onEvent: (event) => events.push(event),
+    })
+
+    // Wave 1: deliver a checkpoint, then ask_user and pause() while question is pending
+    const wave1Promise = orch.start()
+    try {
+      await waitForCondition(
+        () => shellDriver.latestSession('a0') !== undefined,
+        5_000,
+        'wave 1 a0 started',
+      )
+      const mcpUrl1 = orch.getMcpBaseUrl()!
+      await callMcpTool(mcpUrl1, 'a0', runId, 'propose_solution', {
+        summary: 'Wave 1 delivered baseline.',
+      })
+      shellDriver.latestSession('a0')!.finishTurn('Delivered wave 1.')
+      await waitForCondition(
+        () => events.some((e) => e.type === 'deliverable_ready'),
+        5_000,
+        'wave 1 deliverable ready',
+      )
+
+      await orch.sendHumanMessage('Explore phase 2 options')
+      await waitForCondition(
+        () => shellDriver.latestSession('a0')!.prompts.length >= 2,
+        5_000,
+        'a0 turn 2 started',
+      )
+      const qPausedRes = await callMcpTool(mcpUrl1, 'a0', runId, 'ask_user', {
+        question: 'Should phase 2 migrate existing rows?',
+      })
+      const qPausedId = z
+        .object({ question_id: z.string() })
+        .parse(parseRpcToolPayload(qPausedRes)).question_id
+      shellDriver.latestSession('a0')!.finishTurn('Waiting for migration preference.')
+      await waitForCondition(
+        () => store.getAgent('a0')?.status === 'sleeping',
+        5_000,
+        'a0 sleeping on pending question',
+      )
+      expect(store.getPendingUserQuestion(runId)?.id).toBe(qPausedId)
+
+      // pause() on a delivered continuous run marks run completed AND dismisses the pending question
+      await orch.pause('Paused after wave 1 deliverable')
+      const wave1Result = await wave1Promise
+      expect(wave1Result.run.status).toBe('completed')
+      expect(store.getPendingUserQuestion(runId)).toBeNull()
+      expect(store.getUserQuestion(qPausedId)?.status).toBe('dismissed')
+      expect(orch.isLeadWaitingHuman()).toBe(false)
+
+      // Also inject a stale pending question directly into the completed DB to verify followUp() itself clears it
+      const { question: staleQuestion } = store.createUserQuestion({
+        runId,
+        agentId: 'a0',
+        question: 'Stale pending question from prior completed run?',
+      })
+      expect(store.getPendingUserQuestion(runId)?.id).toBe(staleQuestion.id)
+
+      // Wave 2: followUp() must dismiss the stale pending question AND allow a0 to wake after child completes
+      const wave2Promise = orch.followUp('Spawn child to verify phase 2')
+      try {
+        await waitForCondition(
+          () => (shellDriver.sessionsByAgent.get('a0')?.length ?? 0) >= 2,
+          5_000,
+          'wave 2 a0 launched',
+        )
+        expect(store.getPendingUserQuestion(runId)).toBeNull()
+        expect(store.getUserQuestion(staleQuestion.id)?.status).toBe('dismissed')
+
+        const mcpUrl2 = orch.getMcpBaseUrl()!
+        const a0Wave2 = shellDriver.latestSession('a0')!
+        await callMcpTool(mcpUrl2, 'a0', runId, 'spawn_children', {
+          children: [{ hypothesis: 'Check migration script', angle: 'Schema verification' }],
+        })
+        a0Wave2.finishTurn('Waiting for child a1.')
+
+        const getChildSession = () =>
+          piDriver.latestSession('a1') ?? shellDriver.latestSession('a1')
+        await waitForCondition(() => getChildSession() !== undefined, 5_000, 'wave 2 a1 started')
+        await waitForCondition(
+          () => store.getAgent('a0')?.status === 'sleeping',
+          5_000,
+          'wave 2 a0 sleeping',
+        )
+
+        await callMcpTool(mcpUrl2, 'a1', runId, 'post_message', {
+          channel: 'findings',
+          body: 'Migration script verified idempotent.',
+        })
+        await callMcpTool(mcpUrl2, 'a1', runId, 'complete_branch', {
+          summary: 'Verified migration script',
+        })
+        getChildSession()!.finishTurn('Child done.')
+
+        // a0 MUST wake cleanly when child completes (proving no stale pending question wedged scheduleAgentWake)
+        await waitForCondition(
+          () => a0Wave2.prompts.length >= 2,
+          5_000,
+          'wave 2 a0 woken after child completion',
+        )
+
+        await orch.cancel('wave 2 done')
+        await wave2Promise
+      } finally {
+        await orch.cancel('wave 2 cleanup').catch(() => {})
+        await wave2Promise.catch(() => {})
+      }
+    } finally {
+      await orch.cancel('wave 1 cleanup').catch(() => {})
+      await wave1Promise.catch(() => {})
+    }
+  })
 })
