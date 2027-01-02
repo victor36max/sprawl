@@ -52,3 +52,21 @@ All interactive TUI work in `src/tui/` uses **`@earendil-works/pi-tui`** (MIT, p
 - **Built-in primitives first:** Prefer `@earendil-works/pi-tui` primitives (`Markdown`, `ScrollView`, `SelectList`, `Input`, `VStack`/`HStack`/`Box`, `visibleWidth`, `truncateToWidth`, `wrapTextWithAnsi`) over custom ANSI/string width math.
 - **Focus & keybindings:** Route keyboard input via `tui.setFocus(...)` and centralized `matchesKey` / `Key` / `decodePrintableKey` tables (supporting both Kitty keyboard protocol and legacy VT sequences).
 - **Testing & debugging:** Test components deterministically via `render(width)` across `60`, `90`, and `140` columns plus `NO_COLOR` (`color: 'none'`). Support `PI_TUI_WRITE_LOG=/path/to/tui.log` to inspect raw ANSI output streams during debugging.
+
+### Record a TUI demo
+
+The real dashboard replays a simulated Run without calling agents or paid APIs. To create a scenario, copy `latency` in [tools/demo/catalog.ts](tools/demo/catalog.ts), give it unique `id` and `runId` values and add it to `scenarios`. Start with the Lead (`a0`) and a Finding in the first frame. Add `spawn`, `work` and `finding` events in chronological order. See the [recording guide](tools/capture-demo.md) for timing and examples.
+
+Preview in a 128×42 terminal (`q` exits). Capture requires Chrome on macOS or Linux and a one-time `demo:setup`. MP4 also requires `ffmpeg` with `libx264` and `ffprobe` on `PATH`. Run from the repository root and replace `latency` and `miss` with your scenario and frame IDs from `--list`.
+
+```sh
+bun install --frozen-lockfile
+bun run demo --list
+bun tools/demo-run.ts --scenario latency --play
+bun run demo:setup
+bun run demo --scenario latency --frame miss --format both
+```
+
+In `dist/demo/`, `latency.png` and `latency.txt` show the selected frame and `latency.mp4` plays the full Run. Omit `--frame` for the final still. Use `--out` to keep separate takes. Running `bun tools/capture-demo.mjs` without arguments overwrites the PNG and transcript shared by the README and site.
+
+Run `bun run test tools/demo-run.test.ts` to check every frame of every scenario without media tools. For `checkout` only, `bun run smoke:demo` renders the PNG and MP4, checks for motion and compares the transcript with the published one.
