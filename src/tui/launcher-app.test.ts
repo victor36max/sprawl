@@ -1,6 +1,7 @@
 import { colorToRgb, stripTerminalSequences, visibleWidth } from '@earendil-works/pi-tui'
 import { describe, expect, it } from 'vitest'
 import { DEFAULT_RUN_CONFIG } from '@/config/index'
+import { SPRAWL_MARK } from './brand'
 import { ExposureLauncherTui } from './launcher-app'
 import { createLauncherDraft, type LauncherAction, type RecentRunItem } from './launcher-types'
 import { createExposureTheme } from './theme'
@@ -21,6 +22,14 @@ function sendSgrClick(term: VirtualTerminal, x: number, y: number): void {
   const row = String(y + 1)
   term.sendInput(`\u001b[<0;${col};${row}M`)
   term.sendInput(`\u001b[<0;${col};${row}m`)
+}
+
+function screenRow(launcher: ExposureLauncherTui, needle: string): number {
+  const row = launcher.tui
+    .getScreenLines()
+    .findIndex((line) => stripTerminalSequences(line).includes(needle))
+  expect(row, `Expected "${needle}" on screen`).toBeGreaterThanOrEqual(0)
+  return row
 }
 
 function hasColorOrStyleSgr(line: string): boolean {
@@ -118,6 +127,49 @@ describe('ExposureLauncherTui', () => {
           expect(visibleWidth(line)).toBeLessThanOrEqual(width)
         }
       }
+    }
+  })
+
+  it('preserves the launcher title, tab hitboxes and focus when the masthead changes height', () => {
+    const terminal = new VirtualTerminal({ columns: 80, rows: 24 })
+    const launcher = new ExposureLauncherTui({
+      draft: makeDraft(),
+      recentRuns: RECENT_RUNS,
+      workspaceLabel: '長い名前'.repeat(15),
+      workspaceMode: 'non-repo',
+      terminal,
+      themeOptions: { color: 'none' },
+      onSaveDefaults: () => {},
+    })
+    launcher.start()
+    try {
+      for (const [width, height, headerRows] of [
+        [80, 24, 3],
+        [80, 23, 1],
+        [79, 24, 1],
+        [80, 24, 3],
+      ] as const) {
+        terminal.resize(width, height)
+        launcher.tui.renderNow()
+        const frame = launcher.tui.getScreenLines()
+        const header = frame.slice(0, headerRows).map(stripTerminalSequences).join('\n')
+        expect(header).toContain('SPRAWL')
+        expect(header).toContain('LAUNCHER')
+        expect(header).toContain('NON-REPO')
+        expect(header).toContain('CLIs')
+        expect(screenRow(launcher, '[2] Recent Runs')).toBe(headerRows)
+        expect(launcher.configuratorScrollView.viewportHeight).toBe(height - headerRows - 3)
+        sendSgrClick(terminal, 18, headerRows)
+        launcher.tui.renderNow()
+        expect(launcher.getActiveTab()).toBe('recent-runs')
+        expect(launcher.resumePickerScrollView.viewportHeight).toBe(height - headerRows - 3)
+        terminal.sendInput('\u001b1')
+        launcher.tui.renderNow()
+        expect(launcher.getActiveTab()).toBe('new-run')
+        expect(launcher.configurator.getFocusZone()).toBe('prompt')
+      }
+    } finally {
+      launcher.stop()
     }
   })
 
@@ -319,8 +371,9 @@ describe('ExposureLauncherTui', () => {
 
     launcher.start()
     const promptLines = launcher.tui.getScreenLines()
-    // Tab bar row 2 starts flush with ─ at col 0 (no blank notch)
-    expect(stripTerminalSequences(promptLines[2] ?? '').startsWith('─')).toBe(true)
+    // The tab underline starts flush with ─ at col 0 (no blank notch).
+    const tabRow = screenRow(launcher, '[1] New Run')
+    expect(stripTerminalSequences(promptLines[tabRow + 1] ?? '').startsWith('─')).toBe(true)
     const promptRail = stripTerminalSequences(promptLines[promptLines.length - 1] ?? '')
     expect(promptRail).toContain('Enter/^R Launch Run')
     expect(promptRail).toContain('Tab Config')
@@ -363,13 +416,13 @@ describe('ExposureLauncherTui', () => {
     launcher1.configurator.setPromptText('Ready prompt text')
     launcher1.tui.renderNow()
 
-    // Click settings column (x=70, y=5 -> Branch factor row)
-    sendSgrClick(term1, 70, 5)
+    const branchRow = screenRow(launcher1, 'Max Branch')
+    sendSgrClick(term1, 70, branchRow)
     launcher1.tui.renderNow()
     expect(launcher1.configurator.getFocusZone()).toBe('settings')
-    // Clicking settings row opened Branch factor submenu; clicking prompt column (x=10, y=5) must dismiss submenu cleanly
+    // Clicking the prompt column should dismiss the Branch factor submenu.
     expect(launcher1.configurator.hasActiveSubmenu()).toBe(true)
-    sendSgrClick(term1, 10, 5)
+    sendSgrClick(term1, 10, branchRow)
     launcher1.tui.renderNow()
     expect(launcher1.configurator.getFocusZone()).toBe('prompt')
     expect(launcher1.configurator.hasActiveSubmenu()).toBe(false)
@@ -379,8 +432,8 @@ describe('ExposureLauncherTui', () => {
     launcher1.tui.renderNow()
     expect(launcher1.configurator.getFocusZone()).toBe('settings')
 
-    // Click settings header/body (x=70, y=3) so settings receives a mouse press without opening a submenu
-    sendSgrClick(term1, 70, 3)
+    // Click the settings header without opening a submenu.
+    sendSgrClick(term1, 70, screenRow(launcher1, 'RUN CONFIGURATION'))
     launcher1.tui.renderNow()
     expect(launcher1.configurator.getFocusZone()).toBe('settings')
 
@@ -392,10 +445,10 @@ describe('ExposureLauncherTui', () => {
     launcher1.tui.renderNow()
     expect(launcher1.getActiveTab()).toBe('new-run')
 
-    // Click settings again, then click the [2] Recent Runs tab (row 1, col ~18) and press Enter -> MUST resume, NOT launch!
-    sendSgrClick(term1, 70, 3)
+    // Enter after clicking Recent Runs must resume the selected run.
+    sendSgrClick(term1, 70, screenRow(launcher1, 'RUN CONFIGURATION'))
     launcher1.tui.renderNow()
-    sendSgrClick(term1, 18, 1)
+    sendSgrClick(term1, 18, screenRow(launcher1, '[2] Recent Runs'))
     launcher1.tui.renderNow()
     expect(launcher1.getActiveTab()).toBe('recent-runs')
     term1.sendInput('\r')
@@ -413,13 +466,14 @@ describe('ExposureLauncherTui', () => {
       onSaveDefaults: () => {},
     })
     const run2 = launcher2.run()
-    sendSgrClick(term2, 70, 3) // click settings
+    sendSgrClick(term2, 70, screenRow(launcher2, 'RUN CONFIGURATION'))
     launcher2.tui.renderNow()
     term2.sendInput('2') // switch to recent runs via '2'
     launcher2.tui.renderNow()
     expect(launcher2.getActiveTab()).toBe('recent-runs')
-    // Press (without release/click activation) on run row 0 (screen y=5) must select without stealing focus
-    term2.sendInput('\u001b[<0;10;6M')
+    // Press on the first run without releasing. Keyboard focus stays on the router.
+    const firstRun = screenRow(launcher2, 'run-20261230-alpha')
+    term2.sendInput(`\u001b[<0;10;${String(firstRun + 1)}M`)
     launcher2.tui.renderNow()
     term2.sendInput('q')
     expect(await run2).toEqual({ kind: 'quit' })
@@ -865,7 +919,15 @@ describe('ExposureLauncherTui', () => {
 
           const frame = launcher.renderFrame(vp.w, vp.h)
           expect(frame).toHaveLength(vp.h)
-          expect(stripTerminalSequences(frame[1] ?? '')).toContain('Alt+1/2')
+          const tabRow = vp.w >= 80 ? 3 : 1
+          const header = frame.slice(0, tabRow).map(stripTerminalSequences)
+          if (vp.w >= 80) {
+            SPRAWL_MARK.compact.forEach((stroke, index) => {
+              expect(header[index]?.startsWith(` ${stroke}`)).toBe(true)
+            })
+          }
+          expect(header.join('\n')).toContain('SPRAWL')
+          expect(stripTerminalSequences(frame[tabRow] ?? '')).toContain('Alt+1/2')
 
           for (const line of frame) {
             expect(visibleWidth(line)).toBeLessThanOrEqual(vp.w)
@@ -1075,8 +1137,8 @@ describe('ExposureLauncherTui', () => {
     })
     const followPromise = followApp.run()
     followApp.tui.renderNow()
-    // Select completed run (row 1 -> screen y=6) via single click, verify Follow up a0 opens & Esc Cancel closes, then Inspect clicks
-    sendSgrClick(followTerm, 12, 6)
+    // Select the completed run and verify Follow up, Cancel and Inspect.
+    sendSgrClick(followTerm, 12, screenRow(followApp, 'run-20261229-beta'))
     followApp.tui.renderNow()
     expect(followApp.resumePicker.getSelectedRun()?.id).toBe('run-20261229-beta')
     clickTextOnRow(followTerm, followApp.tui.getScreenLines(), 29, 'Follow up a0')
@@ -1357,46 +1419,48 @@ describe('ExposureLauncherTui', () => {
     }
   })
 
-  it('renders top-bar update badge and triggers one-key U reload only when staged and outside text inputs/submenus', () => {
+  it('renders top-bar update badge across 3-row and 1-row mastheads and triggers one-key U reload only when staged and outside text inputs/submenus', () => {
     for (const color of ['truecolor', 'none'] as const) {
-      for (const width of [60, 90, 140]) {
-        const term = new VirtualTerminal({ columns: width, rows: 30 })
-        const app = new ExposureLauncherTui({
-          draft: makeDraft(),
-          recentRuns: [],
-          workspaceLabel: 'sprawl',
-          workspaceMode: 'repo',
-          terminal: term,
-          themeOptions: { color },
-          updateNotice: { kind: 'staged', version: '0.34.0' },
-          onSaveDefaults: () => {},
-        })
-        // Initial focus is prompt text input -> U reload disabled (no FILTRATION accent, (U) in NO_COLOR)
-        const topLineInPrompt = app.renderFrame(width, 30)[0] ?? ''
-        expect(visibleWidth(topLineInPrompt)).toBeLessThanOrEqual(width)
-        const plainInPrompt = stripTerminalSequences(topLineInPrompt)
-        expect(plainInPrompt).toContain('0.34.0')
-        expect(plainInPrompt).toContain(color === 'none' ? '(U)' : 'U')
-        if (color === 'truecolor') {
-          const { r, g, b } = colorToRgb(app.theme.colors.FILTRATION)
-          expect(topLineInPrompt).not.toContain(`${String(r)};${String(g)};${String(b)}`)
-        }
-        if (width === 140) {
-          expect(plainInPrompt).toContain('↑ v0.34.0 ready')
-          expect(plainInPrompt).toContain('reload')
-        }
+      for (const height of [30, 23]) {
+        for (const width of [60, 90, 140]) {
+          const term = new VirtualTerminal({ columns: width, rows: height })
+          const app = new ExposureLauncherTui({
+            draft: makeDraft(),
+            recentRuns: [],
+            workspaceLabel: 'sprawl',
+            workspaceMode: 'repo',
+            terminal: term,
+            themeOptions: { color },
+            updateNotice: { kind: 'staged', version: '0.34.0' },
+            onSaveDefaults: () => {},
+          })
+          // Initial focus is prompt text input -> U reload disabled (no FILTRATION accent, (U) in NO_COLOR)
+          const topLineInPrompt = app.renderFrame(width, height)[0] ?? ''
+          expect(visibleWidth(topLineInPrompt)).toBeLessThanOrEqual(width)
+          const plainInPrompt = stripTerminalSequences(topLineInPrompt)
+          expect(plainInPrompt).toContain('0.34.0')
+          expect(plainInPrompt).toContain(color === 'none' ? '(U)' : 'U')
+          if (color === 'truecolor') {
+            const { r, g, b } = colorToRgb(app.theme.colors.FILTRATION)
+            expect(topLineInPrompt).not.toContain(`${String(r)};${String(g)};${String(b)}`)
+          }
+          if (width === 140 || (width === 90 && height >= 24)) {
+            expect(plainInPrompt).toContain('↑ v0.34.0 ready')
+            expect(plainInPrompt).toContain('reload')
+          }
 
-        // Switching to recent-runs (outside text entry) enables U reload -> FILTRATION accent / [U]
-        app.selectTab('recent-runs')
-        const topLineNav = app.renderFrame(width, 30)[0] ?? ''
-        expect(visibleWidth(topLineNav)).toBeLessThanOrEqual(width)
-        const plainNav = stripTerminalSequences(topLineNav)
-        expect(plainNav).toContain(color === 'none' ? '[U]' : 'U')
-        if (color === 'truecolor') {
-          const { r, g, b } = colorToRgb(app.theme.colors.FILTRATION)
-          expect(topLineNav).toContain(`${String(r)};${String(g)};${String(b)}`)
+          // Switching to recent-runs (outside text entry) enables U reload -> FILTRATION accent / [U]
+          app.selectTab('recent-runs')
+          const topLineNav = app.renderFrame(width, height)[0] ?? ''
+          expect(visibleWidth(topLineNav)).toBeLessThanOrEqual(width)
+          const plainNav = stripTerminalSequences(topLineNav)
+          expect(plainNav).toContain(color === 'none' ? '[U]' : 'U')
+          if (color === 'truecolor') {
+            const { r, g, b } = colorToRgb(app.theme.colors.FILTRATION)
+            expect(topLineNav).toContain(`${String(r)};${String(g)};${String(b)}`)
+          }
+          app.stop()
         }
-        app.stop()
       }
     }
 

@@ -1667,8 +1667,12 @@ console.log(JSON.stringify({ type: 'text', text: 'Done.' }))
       runIdFactory: () => runId,
       watchdog: { intervalMs: 50 },
       stopGraceMs: 100,
-      relaunchExecutable: async (args) => {
+      relaunchExecutable: async (args, opts) => {
         expect(hasLiveActiveRuns({ homeDir })).toBe(false)
+        expect(opts?.channelInfo).toEqual({
+          channel: 'standalone',
+          binaryPath: '/usr/local/bin/sprawl',
+        })
         relaunchCalls.push(args)
         return 7
       },

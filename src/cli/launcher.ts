@@ -37,7 +37,11 @@ import {
   type LauncherTab,
   type RecentRunItem,
 } from '@/tui/index'
-import { createTuiUpdatePoller, relaunchUpdatedExecutable } from '@/updater/index'
+import {
+  createTuiUpdatePoller,
+  detectInstallChannel,
+  relaunchUpdatedExecutable,
+} from '@/updater/index'
 import { detectWorkspace, REPORT_FILENAME } from '@/workspace/index'
 
 const LAUNCHER_OPTIONAL_CONFIG_KEYS: readonly (keyof ConfigFile)[] = [
@@ -212,6 +216,12 @@ export async function executeLauncherCommand(
   const cwd = resolve(options.cwd ?? process.cwd())
   const homeDir = options.homeDir
   const terminal = options.terminal ?? new ProcessTerminal()
+  const startupChannelInfo =
+    options.updateChannelInfo ??
+    detectInstallChannel({
+      ...(options.env !== undefined ? { env: options.env } : {}),
+      ...(homeDir !== undefined ? { homeDir } : {}),
+    })
 
   let workspaceMode: 'repo' | 'non-repo' = 'non-repo'
   let workspaceLabel = basename(cwd) || cwd
@@ -263,9 +273,7 @@ export async function executeLauncherCommand(
             isTty: options.isInteractiveTty ?? true,
             headless: false,
             command: 'launcher',
-            ...(options.updateChannelInfo !== undefined
-              ? { channelInfo: options.updateChannelInfo }
-              : {}),
+            channelInfo: startupChannelInfo,
             ...(options.updateFetchImpl !== undefined
               ? { fetchImpl: options.updateFetchImpl }
               : {}),
@@ -334,6 +342,7 @@ export async function executeLauncherCommand(
       const exitCode = await relaunch([], {
         cwd,
         ...(options.env !== undefined ? { env: options.env } : {}),
+        channelInfo: startupChannelInfo,
       })
       return {
         exitCode,
@@ -390,6 +399,7 @@ export async function executeLauncherCommand(
           cwd,
           terminal,
           canReturnToLauncher: true,
+          updateChannelInfo: startupChannelInfo,
           themeOptions: handoffThemeOptions,
           ...(lastDetectedAppearance !== undefined
             ? { initialDetectedAppearance: lastDetectedAppearance }
@@ -440,6 +450,7 @@ export async function executeLauncherCommand(
           cwd,
           terminal,
           canReturnToLauncher: true,
+          updateChannelInfo: startupChannelInfo,
           themeOptions: handoffThemeOptions,
           ...(lastDetectedAppearance !== undefined
             ? { initialDetectedAppearance: lastDetectedAppearance }

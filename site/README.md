@@ -26,6 +26,19 @@ bun run build:site
 
 The first script draws the [transparent logo](assets/sprawl.svg), [square icon](assets/icon.svg) and [README banner](assets/banner.svg) using the terminal palette. The second projects the same [strands](strands.js) as the Three.js animation into a [still image](assets/swarm.svg) for reduced motion and browsers without JavaScript or WebGL.
 
+## Refresh the terminal capture
+
+The README and the site share one [screenshot](assets/agent-tree.png) of the real Sprawl TUI. The duplicate charge incident and the agents’ messages are simulated.
+
+Follow the [capture setup](../tools/capture-demo.md), then run these commands from the repository root.
+
+```sh
+bun tools/capture-demo.mjs
+bun run build:site
+```
+
+The capture script regenerates the PNG and the [plain-text transcript](assets/agent-tree.txt). The site build embeds the transcript in the page so it wraps on phones and works without JavaScript. Check the walkthrough against the messages and commit both assets together.
+
 ## Publish
 
 1. Once the [workflow](../.github/workflows/pages.yml) is on the default branch, select **GitHub Actions** under **Settings → Pages → Build and deployment → Source**.

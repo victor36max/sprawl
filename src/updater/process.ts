@@ -1,10 +1,22 @@
 import { spawn } from 'node:child_process'
 import { signalProcessGroup } from '@/adapters/process'
 import { buildSpawnPlan, type ResolvedSpawnPlan } from '@/adapters/windows-spawn'
-import { detectInstallChannel, SPRAWL_OTA_PRODUCT, type InstallChannelDetection } from './channel'
+import {
+  detectInstallChannel,
+  isCompiledStandaloneBuild,
+  SPRAWL_OTA_PRODUCT,
+  type InstallChannelDetection,
+} from './channel'
 
 export const PROCESS_GROUP_KILL_GRACE_MS = 2_000
 const POST_SIGKILL_REAP_FALLBACK_MS = 500
+
+function ignoreSigInt(): void {}
+
+export interface RelaunchSignalTarget {
+  on(event: 'SIGINT' | 'SIGTERM', listener: () => void): unknown
+  off(event: 'SIGINT' | 'SIGTERM', listener: () => void): unknown
+}
 
 export type PackageManagerRunResult = {
   readonly exitCode: number
@@ -65,6 +77,7 @@ export type RelaunchExecutableFn = (
   options?: {
     readonly cwd?: string
     readonly env?: Readonly<Record<string, string | undefined>>
+    readonly channelInfo?: InstallChannelDetection
   },
 ) => Promise<number>
 
@@ -230,11 +243,13 @@ export function resolveRelaunchInvocation(
     readonly channelInfo?: InstallChannelDetection
     readonly execPath?: string
     readonly argv1?: string
+    readonly isStandaloneBuild?: boolean
   } = {},
 ): { readonly command: string; readonly args: readonly string[] } {
   const channelInfo = options.channelInfo ?? detectInstallChannel()
   const execPath = options.execPath ?? process.execPath
   const argv1 = options.argv1 ?? process.argv[1]
+  const isStandaloneBuild = options.isStandaloneBuild ?? isCompiledStandaloneBuild()
 
   if (channelInfo.channel === 'standalone' && channelInfo.binaryPath !== undefined) {
     return {
@@ -243,11 +258,12 @@ export function resolveRelaunchInvocation(
     }
   }
 
-  if (argv1 !== undefined && argv1.length > 0) {
+  if (!isStandaloneBuild && argv1 !== undefined && argv1.length > 0) {
     const normalized = argv1.replaceAll('\\', '/').toLowerCase()
     // pnpm global upgrades update the bin symlink to a new .pnpm/sprawl@<ver> directory;
     // re-execing the `sprawl` command on PATH picks up the newly installed version cleanly.
-    if (normalized.includes('/.pnpm/')) {
+    // Never pass synthetic Bun VFS entrypoints (/$bunfs/) as script arguments.
+    if (normalized.includes('/.pnpm/') || normalized.includes('/$bunfs/')) {
       return {
         command: SPRAWL_OTA_PRODUCT.binaryName,
         args: [...args],
@@ -272,6 +288,7 @@ export function resolveRelaunchSpawnPlan(
     readonly channelInfo?: InstallChannelDetection
     readonly execPath?: string
     readonly argv1?: string
+    readonly isStandaloneBuild?: boolean
     readonly platform?: NodeJS.Platform
     readonly pathDelimiter?: string
   } = {},
@@ -280,6 +297,9 @@ export function resolveRelaunchSpawnPlan(
     ...(options.channelInfo !== undefined ? { channelInfo: options.channelInfo } : {}),
     ...(options.execPath !== undefined ? { execPath: options.execPath } : {}),
     ...(options.argv1 !== undefined ? { argv1: options.argv1 } : {}),
+    ...(options.isStandaloneBuild !== undefined
+      ? { isStandaloneBuild: options.isStandaloneBuild }
+      : {}),
   })
   return buildSpawnPlan(
     {
@@ -300,6 +320,7 @@ export function relaunchUpdatedExecutable(
     readonly cwd?: string
     readonly env?: Readonly<Record<string, string | undefined>>
     readonly channelInfo?: InstallChannelDetection
+    readonly signalTarget?: RelaunchSignalTarget
   } = {},
 ): Promise<number> {
   const spawnEnv = normalizeSpawnEnv(options.env ?? process.env)
@@ -307,6 +328,7 @@ export function relaunchUpdatedExecutable(
     env: spawnEnv,
     ...(options.channelInfo !== undefined ? { channelInfo: options.channelInfo } : {}),
   })
+  const signalTarget: RelaunchSignalTarget = options.signalTarget ?? process
   return new Promise<number>((resolveExit) => {
     const child = spawn(plan.command, [...plan.args], {
       cwd: options.cwd ?? process.cwd(),
@@ -314,23 +336,50 @@ export function relaunchUpdatedExecutable(
       stdio: 'inherit',
       ...(plan.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
     })
+
+    // Foreground child shares our terminal and receives Ctrl-C (SIGINT) directly;
+    // keep the parent alive until the child finishes cleanly, and forward SIGTERM.
+    const onSigTerm = (): void => {
+      if (child.pid !== undefined && !child.killed) {
+        try {
+          child.kill('SIGTERM')
+        } catch {
+          // Ignore ESRCH if child already exited.
+        }
+      }
+    }
+
+    signalTarget.on('SIGINT', ignoreSigInt)
+    signalTarget.on('SIGTERM', onSigTerm)
+
+    let settled = false
+    const finish = (exitCode: number): void => {
+      if (settled) {
+        return
+      }
+      settled = true
+      signalTarget.off('SIGINT', ignoreSigInt)
+      signalTarget.off('SIGTERM', onSigTerm)
+      resolveExit(exitCode)
+    }
+
     child.once('error', () => {
-      resolveExit(1)
+      finish(1)
     })
     child.once('close', (code, signal) => {
       if (code !== null) {
-        resolveExit(code)
+        finish(code)
         return
       }
       if (signal === 'SIGINT') {
-        resolveExit(130)
+        finish(130)
         return
       }
       if (signal === 'SIGTERM') {
-        resolveExit(143)
+        finish(143)
         return
       }
-      resolveExit(1)
+      finish(1)
     })
   })
 }

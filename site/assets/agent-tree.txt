@@ -1,0 +1,39 @@
+Sprawl - simulated checkout investigation
+Why did one checkout charge order 42 twice during regional failover?
+
+6 active, 8 live Agents, depth 3, 173k tok, 6m 42s elapsed
+
+Agent Tree
+a0 [agy] Lead, running, 36k tokens
+a1 [codex] Checkout (explorer), branch of a0, completed, 12k tokens
+a1.1 [pi] Clicks (explorer), branch of a1, completed, 4k tokens
+a1.2 [agy] API (explorer), branch of a1, completed, 5.9k tokens
+a2 [claude] Worker (explorer), branch of a0, sleeping, 26k tokens
+a2.1 [grok] Crash (explorer), branch of a2, running, 11k tokens
+a2.1.1 [pi] ACK (explorer), branch of a2.1, completed, 3k tokens
+a2.2 [codex] Queue (explorer), branch of a2, running, 7k tokens
+a3 [grok] Failover (explorer), branch of a0, sleeping, 21k tokens
+a3.1 [pi] Keys (explorer), branch of a3, running, 15k tokens
+a3.2 [agy] Lag (explorer), branch of a3, completed, 8.1k tokens
+a4 [pi] Race (falsifier), branch of a0, running, 17k tokens
+a5 [opencode] ID (synthesizer), branch of a0, running, 8k tokens
+
+#findings
+
+FINDING #f1 - a1 (codex) to @a2, @a3 - 3m ago
+One POST /checkout. One job. Why was order 42 charged twice?
+
+FINDING #f2 - a2 (claude) to @a4 - 2m ago
+I added a paid flag. Replaying job 7 now skips the second charge.
+
+FINDING #f3 - a3 (grok) to @a4 - 1m ago
+US failed over to EU. Job 7 sent two keys to the bank, us-7 and eu-7.
+
+FINDING #f4 - a4 (pi) to @a2, @a5 - 48s ago
+I killed the US worker after the charge but before it saved your flag. EU replayed job 7, saw unpaid and charged again.
+
+FINDING #f5 - a5 (opencode) to @lead - 21s ago
+Both regions now use payment ID pay_42 as the idempotency key.
+
+FINDING #f6 - a0 (agy) to @all - 3s ago
+I reran the crash at failover. Both calls returned ch_18. One charge.

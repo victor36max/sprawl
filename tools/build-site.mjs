@@ -16,12 +16,20 @@ for (const file of ['index.html', 'style.css', 'assets']) {
 
 // Check the relative asset references as they will resolve from the published page.
 for (const file of ['index.html', 'style.css']) {
-  const source = readFileSync(join(outdir, file), 'utf8')
+  const output = join(outdir, file)
+  const source = readFileSync(output, 'utf8')
   for (const [, path] of source.matchAll(
     /(?:href=|src=|url\()\s*["']?(\.\/assets\/[^)"'?#\s]+)/g,
   )) {
     if (!(await Bun.file(join(outdir, path)).exists()))
       throw new Error(`Missing ${path} from ${file}`)
+  }
+
+  if (file === 'index.html') {
+    const transcript = readFileSync(join(outdir, 'assets/agent-tree.txt'), 'utf8')
+    const page = source.replace('<!-- agent-tree.txt -->', () => Bun.escapeHTML(transcript))
+    if (page === source) throw new Error('Missing transcript placeholder in index.html')
+    await Bun.write(output, page)
   }
 }
 

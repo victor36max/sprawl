@@ -1,4 +1,13 @@
-import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -138,6 +147,42 @@ describe('updater/state', () => {
     })
     expect(lockResult).toEqual({ acquired: true, value: 'ran-under-lock' })
     expect(existsSync(resolveUpdateLockPath(home))).toBe(false)
+  })
+
+  it('guards empty or corrupt update.lock reclamation with stat.mtimeMs so fresh mid-write locks are not unlinked', () => {
+    const home = makeHome()
+    const lockPath = resolveUpdateLockPath(home)
+    mkdirSync(path.dirname(lockPath), { recursive: true })
+
+    for (const rawContent of ['', '{', '{"pid":"bad"}', '{"pid":42,"created_at":"not-a-date"}']) {
+      writeFileSync(lockPath, rawContent, 'utf8')
+      const mtimeMs = Date.parse('2027-01-02T10:00:00.000Z')
+      const mtimeDate = new Date(mtimeMs)
+      utimesSync(lockPath, mtimeDate, mtimeDate)
+
+      // Fresh empty/corrupt lock (< staleMs old) must NOT be unlinked or reclaimed
+      const freshAttempt = acquireUpdateLock({
+        homeDir: home,
+        pid: 5001,
+        staleMs: 60_000,
+        nowMs: () => mtimeMs + 1_000,
+        isProcessAlive: () => true,
+      })
+      expect(freshAttempt).toBeNull()
+      expect(readFileSync(lockPath, 'utf8')).toBe(rawContent)
+
+      // Once aged past staleMs, reclamation succeeds cleanly
+      const staleAttempt = acquireUpdateLock({
+        homeDir: home,
+        pid: 5002,
+        staleMs: 60_000,
+        nowMs: () => mtimeMs + 60_000,
+        isProcessAlive: () => true,
+      })
+      expect(staleAttempt).not.toBeNull()
+      staleAttempt?.release()
+      expect(existsSync(lockPath)).toBe(false)
+    }
   })
 
   it('tracks active runs and prunes dead PIDs cleanly', () => {

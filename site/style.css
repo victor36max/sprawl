@@ -296,8 +296,71 @@ h2 {
   line-height: 1.12;
 }
 
+.capture {
+  position: relative;
+  margin: 1.25rem 0 0;
+}
+
+.capture figcaption,
+.transcript {
+  font: 0.9375rem/1.5 var(--mono);
+}
+
+.capture figcaption {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0 clamp(1rem, 3vw, 2rem);
+  margin-bottom: 0.75rem;
+}
+
+.capture span {
+  margin-right: auto;
+  color: var(--copy);
+}
+
+.capture img {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+/* Make the screenshot clickable without a second tab stop for the same link. */
+.enlarge::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  cursor: zoom-in;
+}
+
+.capture figcaption > :not(.enlarge) {
+  position: relative;
+  z-index: 1;
+}
+
+.transcript summary {
+  width: fit-content;
+  padding-block: 0.75rem;
+  cursor: pointer;
+}
+
+.transcript summary::marker {
+  color: var(--action);
+}
+
+.transcript pre {
+  margin: 0;
+  padding: clamp(1rem, 3vw, 2rem);
+  background: var(--sheet);
+  color: var(--copy);
+  font: inherit;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .strip {
   margin-top: 2.5rem;
+  scroll-margin-top: 1rem;
   padding: 1rem 1.25rem;
   background: #22252b;
   font-size: 0.875rem;
@@ -345,7 +408,6 @@ h2 {
 }
 
 [role='tab'] span {
-  white-space: pre;
   color: var(--muted);
 }
 
@@ -370,7 +432,9 @@ h2 {
 }
 
 [role='tab'][aria-selected='true'] span {
-  color: var(--action);
+  color: inherit;
+  text-decoration: underline 2px var(--action);
+  text-underline-offset: 0.3em;
 }
 
 .record {
@@ -496,6 +560,10 @@ footer a {
     display: block;
   }
 
+  .capture span {
+    flex-basis: 100%;
+  }
+
   .pool ul {
     display: grid;
     grid-template-columns: 1fr 1fr 1fr;
@@ -529,6 +597,7 @@ footer a {
 
   nav,
   footer,
+  .capture figcaption,
   .strip,
   .pool,
   [role='tablist'],

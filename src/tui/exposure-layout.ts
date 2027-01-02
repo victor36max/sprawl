@@ -38,10 +38,11 @@ import type {
   ReturnToLauncherConfirmBarComponent,
 } from './prompts'
 import type { ResultFooterAction } from './result-view'
-import type {
-  TopZoneStripComponent,
-  UrgencyBandComponent,
-  VerticalDividerComponent,
+import {
+  mastheadRows,
+  type TopZoneStripComponent,
+  type UrgencyBandComponent,
+  type VerticalDividerComponent,
 } from './top-strip'
 import {
   type AgentNodeView,
@@ -207,7 +208,7 @@ export function buildExposureLayoutRoot(params: {
 
   return new DismissableVStack(
     [
-      { component: topStrip, basis: 1, minSize: 1, maxSize: 1 },
+      { component: topStrip, basis: 'auto', shrink: 0 },
       {
         component: urgencyBand,
         basis: 'auto',
@@ -1022,8 +1023,11 @@ export function createExposureViewportCalculators(params: {
   readonly getTreeMinRows: () => number
 } {
   const getWorkspaceRows = (): number => {
-    const chromeRows = 2 + (params.isUrgencyActive() ? 1 : 0) + params.getComposerRows()
-    return Math.max(5, params.getTotalRows() - chromeRows)
+    const rows = params.getTotalRows()
+    const headerRows = mastheadRows(params.getTotalCols(), rows)
+    const chromeRows =
+      headerRows + 1 + (params.isUrgencyActive() ? 1 : 0) + params.getComposerRows()
+    return Math.max(5, rows - chromeRows)
   }
   const getBodyRows = (): number => Math.max(1, getWorkspaceRows() - 2)
   const getTreeMinRows = (): number =>

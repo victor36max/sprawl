@@ -1404,7 +1404,11 @@ describe('cli/launcher', () => {
       homeDir,
     )
 
-    const relaunchCalls: Array<{ readonly args: readonly string[]; readonly cwd?: string }> = []
+    const relaunchCalls: Array<{
+      readonly args: readonly string[]
+      readonly cwd?: string
+      readonly channelInfo?: { readonly channel: string; readonly binaryPath?: string }
+    }> = []
     const term = new VirtualTerminal({ columns: 120, rows: 34 })
     const res = await executeLauncherCommand({
       cwd: projectDir,
@@ -1415,7 +1419,11 @@ describe('cli/launcher', () => {
       env: { SPRAWL_NO_AUTO_UPDATE: '1' },
       updateChannelInfo: { channel: 'standalone', binaryPath: '/usr/local/bin/sprawl' },
       relaunchExecutable: async (args, opts) => {
-        relaunchCalls.push({ args, ...(opts?.cwd !== undefined ? { cwd: opts.cwd } : {}) })
+        relaunchCalls.push({
+          args,
+          ...(opts?.cwd !== undefined ? { cwd: opts.cwd } : {}),
+          ...(opts?.channelInfo !== undefined ? { channelInfo: opts.channelInfo } : {}),
+        })
         return 42
       },
       onLauncherCreated: () => {
@@ -1428,7 +1436,13 @@ describe('cli/launcher', () => {
 
     expect(res.exitCode).toBe(42)
     expect(res.navigationAction).toBe('reload')
-    expect(relaunchCalls).toEqual([{ args: [], cwd: projectDir }])
+    expect(relaunchCalls).toEqual([
+      {
+        args: [],
+        cwd: projectDir,
+        channelInfo: { channel: 'standalone', binaryPath: '/usr/local/bin/sprawl' },
+      },
+    ])
 
     // Non-updatable channel (dev) ignores standalone staged state so U does not relaunch
     const devRelaunchCalls: Array<readonly string[]> = []

@@ -45,6 +45,7 @@ import {
 } from '@/tui/index'
 import {
   createTuiUpdatePoller,
+  detectInstallChannel,
   registerActiveRun,
   relaunchUpdatedExecutable,
   type InstallChannelDetection,
@@ -281,10 +282,21 @@ function formatRuntimeError(error: unknown): string {
   return `${error instanceof Error ? error.message : String(error)}\n`
 }
 
+function resolveStartupChannelInfo(options: ExecuteCliRunOptions): InstallChannelDetection {
+  return (
+    options.updateChannelInfo ??
+    detectInstallChannel({
+      ...(options.env !== undefined ? { env: options.env } : {}),
+      ...(options.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
+    })
+  )
+}
+
 async function maybeRelaunchForReload(
   result: ExecuteCliRunResult,
   cwd: string | undefined,
   options: ExecuteCliRunOptions,
+  channelInfo: InstallChannelDetection,
 ): Promise<ExecuteCliRunResult> {
   if (result.navigationAction !== 'reload' || result.runId === undefined) {
     return result
@@ -293,6 +305,7 @@ async function maybeRelaunchForReload(
   const exitCode = await relaunch(['resume', result.runId], {
     ...(cwd !== undefined ? { cwd } : {}),
     ...(options.env !== undefined ? { env: options.env } : {}),
+    channelInfo,
   })
   return {
     exitCode,
@@ -806,6 +819,11 @@ export async function executeRunCommand(
       runId,
     }
   }
+  const startupChannelInfo = resolveStartupChannelInfo(options)
+  const effectiveOptions: ExecuteCliRunOptions = {
+    ...options,
+    updateChannelInfo: startupChannelInfo,
+  }
   let result: ExecuteCliRunResult
   try {
     result = await runOrchestratorWithUi({
@@ -817,13 +835,13 @@ export async function executeRunCommand(
       runDir,
       config,
       command,
-      options,
+      options: effectiveOptions,
     })
   } finally {
     store.close()
   }
 
-  return maybeRelaunchForReload(result, cwd, options)
+  return maybeRelaunchForReload(result, cwd, effectiveOptions, startupChannelInfo)
 }
 
 async function executePersistedRunCommand(params: {
@@ -868,6 +886,11 @@ async function executePersistedRunCommand(params: {
       runId,
     }
   }
+  const startupChannelInfo = resolveStartupChannelInfo(options)
+  const effectiveOptions: ExecuteCliRunOptions = {
+    ...options,
+    updateChannelInfo: startupChannelInfo,
+  }
   let result: ExecuteCliRunResult
   try {
     const existingRun = store.getRun(runId)
@@ -901,13 +924,13 @@ async function executePersistedRunCommand(params: {
       runDir,
       config: mergedConfig,
       command,
-      options,
+      options: effectiveOptions,
     })
   } finally {
     store.close()
   }
 
-  return maybeRelaunchForReload(result, options.cwd, options)
+  return maybeRelaunchForReload(result, options.cwd, effectiveOptions, startupChannelInfo)
 }
 
 export function executeResumeCommand(

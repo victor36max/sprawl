@@ -1,9 +1,19 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { EventEmitter } from 'node:events'
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { z } from 'zod'
 import {
+  relaunchUpdatedExecutable,
   resolvePackageManagerSpawnPlan,
   resolveRelaunchInvocation,
   resolveRelaunchSpawnPlan,
@@ -188,7 +198,101 @@ describe('updater/process', () => {
       command: 'sprawl',
       args: ['resume', 'run-2'],
     })
+
+    // Compiled standalone build fallback must never pass synthetic /$bunfs/ argv1
+    expect(
+      resolveRelaunchInvocation(['resume', 'run-3'], {
+        channelInfo: { channel: 'unknown' },
+        execPath: '/usr/local/bin/sprawl',
+        argv1: '/$bunfs/root/sprawl',
+        isStandaloneBuild: true,
+      }),
+    ).toEqual({
+      command: 'sprawl',
+      args: ['resume', 'run-3'],
+    })
+
+    expect(
+      resolveRelaunchInvocation(['resume', 'run-4'], {
+        channelInfo: { channel: 'unknown' },
+        execPath: '/usr/local/bin/sprawl',
+        argv1: '/$bunfs/root/sprawl',
+        isStandaloneBuild: false,
+      }),
+    ).toEqual({
+      command: 'sprawl',
+      args: ['resume', 'run-4'],
+    })
   })
+
+  it('ignores parent SIGINT and forwards SIGTERM to foreground relaunched child with clean listener teardown', async () => {
+    const dir = makeTempDir()
+    const readyFile = path.join(dir, 'relaunch-ready.txt')
+    const termFile = path.join(dir, 'relaunch-sigterm.txt')
+    const scriptPath = path.join(dir, 'fake-relaunch.mjs')
+    const fakeBin = path.join(dir, 'fake-sprawl')
+
+    writeFileSync(
+      scriptPath,
+      `import { writeFileSync } from 'node:fs'
+process.on('SIGTERM', () => {
+  writeFileSync(${JSON.stringify(termFile)}, 'received-sigterm', 'utf8')
+  process.exit(143)
+})
+writeFileSync(${JSON.stringify(readyFile)}, String(process.pid), 'utf8')
+setInterval(() => {}, 1000)
+`,
+      'utf8',
+    )
+
+    let channelInfo: { readonly channel: 'standalone'; readonly binaryPath: string }
+    if (process.platform === 'win32') {
+      // On Windows, spawn node directly via standalone binaryPath? No — pass script via node.
+      // Use a small .cmd wrapper or skip executable shebang; test normal exit + listener cleanup directly.
+      const signalTarget = new EventEmitter()
+      const exitCode = await relaunchUpdatedExecutable(['-e', 'process.exit(0)'], {
+        channelInfo: { channel: 'standalone', binaryPath: process.execPath },
+        signalTarget,
+      })
+      expect(exitCode).toBe(0)
+      expect(signalTarget.listenerCount('SIGINT')).toBe(0)
+      expect(signalTarget.listenerCount('SIGTERM')).toBe(0)
+      return
+    }
+
+    writeFileSync(
+      fakeBin,
+      `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(scriptPath)} "$@"\n`,
+      'utf8',
+    )
+    chmodSync(fakeBin, 0o755)
+    channelInfo = { channel: 'standalone', binaryPath: fakeBin }
+
+    const signalTarget = new EventEmitter()
+    const relaunchPromise = relaunchUpdatedExecutable(['resume', 'run-sig'], {
+      cwd: dir,
+      channelInfo,
+      signalTarget,
+    })
+
+    const childPid = Number(await waitForFile(readyFile))
+    expect(childPid).toBeGreaterThan(0)
+    expect(signalTarget.listenerCount('SIGINT')).toBe(1)
+    expect(signalTarget.listenerCount('SIGTERM')).toBe(1)
+
+    // Parent SIGINT is ignored while waiting for the foreground child
+    signalTarget.emit('SIGINT')
+    expect(isProcessPidAlive(childPid)).toBe(true)
+
+    // Parent SIGTERM is forwarded to the relaunched child
+    signalTarget.emit('SIGTERM')
+    const exitCode = await relaunchPromise
+    expect(exitCode).toBe(143)
+    expect(readFileSync(termFile, 'utf8')).toBe('received-sigterm')
+    expect(signalTarget.listenerCount('SIGINT')).toBe(0)
+    expect(signalTarget.listenerCount('SIGTERM')).toBe(0)
+    expect(await waitUntilPidDead(childPid)).toBe(true)
+  }, 15_000)
 
   it('resolves Windows .cmd shims via buildSpawnPlan for npm/pnpm updates and pnpm/fallback relaunch', () => {
     const dir = makeTempDir()

@@ -198,16 +198,14 @@ export class ExposureRecordTui {
     const selectedAgent = this.getSelectedAgent()
     const unread = this.getUnreadCounts()
 
-    this.topStrip = new TopZoneStripComponent(
-      this.state,
-      this.theme,
-      this.focusMode === 'nav' && this.state.readOnly !== true,
-    )
+    const getTotalRows = (): number => this.overrideViewportHeight ?? this.terminal.rows
+    const reloadEnabled = this.focusMode === 'nav' && this.state.readOnly !== true
+    this.topStrip = new TopZoneStripComponent(this.state, this.theme, getTotalRows, reloadEnabled)
     this.urgencyBand = new UrgencyBandComponent(this.state, this.theme, (action, agentId) =>
       this.handleUrgencyAction(action, agentId),
     )
     const { getWorkspaceRows, getBodyRows, getTreeMinRows } = createExposureViewportCalculators({
-      getTotalRows: () => this.overrideViewportHeight ?? this.terminal.rows,
+      getTotalRows,
       getTotalCols: () => this.overrideViewportWidth ?? this.terminal.columns,
       getComposerRows: () => (this.composerDock ? this.composerDock.getLastRenderedHeight() : 0),
       isUrgencyActive: () => this.urgencyBand.isActive(),

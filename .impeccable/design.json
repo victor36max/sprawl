@@ -342,9 +342,9 @@
       "name": "Top Zone Strip",
       "kind": "nav",
       "refersTo": "top-zone-strip",
-      "description": "Single-row Z2 mission header carrying the 7-cell ZONE_SWATCH_TOKENS ramp, SPRAWL · <run-id> (truncating run ID before appending [INSPECT] so the badge stays visible at 60/90/140 cols), optional [CAP] tag on Z5, SLOTS hatch gauge, NODES, DEPTH, and right-aligned elapsed age.",
-      "html": "<div class=\"ds-top-strip\"><div class=\"ds-top-left\"><span class=\"ds-swatch\"></span><strong class=\"ds-brand\">SPRAWL · 8f3a</strong></div><div class=\"ds-top-right\"><span>SLOTS <b>▓▓▓▓░░ 4/6</b></span><span>NODES <b>9/20</b></span><span>DEPTH <b>2/3</b></span><span>42m 18s</span></div></div>",
-      "css": ".ds-top-strip { display: flex; justify-content: space-between; align-items: center; background: #181a1d; color: #f0f2f5; padding: 8px 14px; font-family: ui-monospace, monospace; font-size: 13px; border-bottom: 1px solid #2a2d33; } .ds-top-left { display: flex; align-items: center; gap: 10px; } .ds-swatch { display: inline-block; width: 56px; height: 10px; background: linear-gradient(90deg, #101113 0%, #181a1d 16%, #22252b 33%, #4d535d 50%, #838a94 66%, #c7ccd4 83%, #f0f2f5 100%); } .ds-top-right { display: flex; gap: 16px; color: #838a94; font-variant-numeric: tabular-nums; } .ds-top-right b { color: #f0f2f5; }"
+      "description": "The launcher and dashboard share a Z2 header. At 80×24 and above, a 7×3 split S sits beside bold SPRAWL and the launcher label or run ID. Smaller viewports use one text row. The dashboard keeps [INSPECT], active slots, NEEDS INPUT and [CAP] visible as space tightens.",
+      "html": "<div class=\"ds-top-strip\"><div class=\"ds-top-left\"><span class=\"ds-mark\" aria-hidden=\"true\">⢀⡴⢋⡭⠭⠭⠉\n⠻⣄⣉⣉⣉⠙⣦\n⣀⣒⣒⣚⣡⠞⠁</span><strong class=\"ds-brand\">SPRAWL · 8f3a</strong></div><div class=\"ds-top-right\"><span>ACTIVE <b>▓▓▓▓░░ 4/6</b></span><span>AGENTS <b>9/20</b></span><span>DEPTH <b>2/3</b></span><span>42m 18s</span></div></div>",
+      "css": ".ds-top-strip { display: flex; justify-content: space-between; align-items: center; background: #181a1d; color: #f0f2f5; padding: 8px 14px; font-family: ui-monospace, monospace; font-size: 13px; border-bottom: 1px solid #2a2d33; } .ds-top-left { display: flex; align-items: center; gap: 10px; } .ds-mark { white-space: pre; font: 400 14px/1.4 monospace; } .ds-top-right { display: flex; gap: 16px; color: #838a94; font-variant-numeric: tabular-nums; } .ds-top-right b { color: #f0f2f5; }"
     },
     {
       "name": "Urgency Band & Filtration Pill",

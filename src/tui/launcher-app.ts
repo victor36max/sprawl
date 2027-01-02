@@ -9,6 +9,7 @@ import {
   ProcessTerminal,
   ScrollView,
   type Terminal,
+  truncateToWidth,
   TuiAltScreen,
   type TuiMouseEvent,
   type TuiMouseEventResult,
@@ -44,7 +45,12 @@ import {
   type ExposureThemeOptions,
 } from './theme'
 import { resolveInitialAppearanceForAutoMode, TerminalThemeController } from './theme-detect'
-import { formatTopBarUpdateBadge } from './top-strip'
+import {
+  formatTopBarUpdateBadge,
+  mastheadRows,
+  renderMasthead,
+  selectMastheadTopRight,
+} from './top-strip'
 import {
   areUpdateNoticesEqual,
   resolveViewportBreakpoint,
@@ -89,6 +95,7 @@ class LauncherTopStripComponent implements Component {
   private readonly workspaceLabel: string
   private readonly workspaceMode: RunMode
   private readonly detectedCount: number
+  private readonly getViewportRows: () => number
   private updateNotice: UpdateNoticeView | null
   private reloadEnabled: boolean
   private cachedWidth: number | undefined
@@ -99,9 +106,11 @@ class LauncherTopStripComponent implements Component {
     workspaceLabel: string,
     workspaceMode: RunMode,
     detectedCount: number,
+    getViewportRows: () => number,
     updateNotice: UpdateNoticeView | null = null,
     reloadEnabled = false,
   ) {
+    this.getViewportRows = getViewportRows
     this.theme = theme
     this.workspaceLabel = workspaceLabel
     this.workspaceMode = workspaceMode
@@ -133,7 +142,8 @@ class LauncherTopStripComponent implements Component {
 
   render(width: number): readonly string[] {
     const safeWidth = Math.max(1, Math.floor(width))
-    if (this.cachedLines !== undefined && this.cachedWidth === safeWidth) {
+    const rows = mastheadRows(safeWidth, this.getViewportRows())
+    if (this.cachedLines?.length === rows && this.cachedWidth === safeWidth) {
       return this.cachedLines
     }
     const { theme } = this
@@ -147,33 +157,48 @@ class LauncherTopStripComponent implements Component {
       this.reloadEnabled,
     )
 
-    let line: string
-    if (breakpoint === 'narrow') {
-      const left = ` ${theme.style('SPRAWL', 'Z10', undefined, { bold: true })} ${theme.style('LAUNCHER', 'Z8')}`
+    const title = theme.style('LAUNCHER', breakpoint === 'narrow' ? 'Z8' : 'Z10', undefined, {
+      bold: breakpoint === 'wide',
+    })
+    const topRight = rows === 3 ? selectMastheadTopRight(safeWidth, fullBadge, compactBadge) : ''
+    let right: string
+    if (rows === 3) {
+      if (breakpoint === 'medium') {
+        right = `${theme.style(modeLabel, 'Z8')}  ${theme.style(`CLIs ${String(this.detectedCount)}`, 'Z10', undefined, { bold: true })}  ${theme.style(this.workspaceLabel, 'Z9')} `
+      } else {
+        right = `${theme.style('MODE', 'Z8')} ${theme.style(modeLabel, 'Z10', undefined, { bold: true })}   ${theme.style('HARNESSES', 'Z8')} ${theme.style(String(this.detectedCount), 'Z10', undefined, { bold: true })}   ${theme.style(this.workspaceLabel, 'Z9')} `
+      }
+    } else if (breakpoint === 'narrow') {
       const badgePrefix = compactBadge.length > 0 ? `${compactBadge} ` : ''
-      const right = `${badgePrefix}${theme.style(modeLabel, 'Z9')} ${theme.style(`CLIs:${String(this.detectedCount)}`, 'Z10', undefined, { bold: true })} `
-      line = theme.alignLeftRight(left, right, safeWidth, 'Z2')
+      right = `${badgePrefix}${theme.style(modeLabel, 'Z9')} ${theme.style(`CLIs:${String(this.detectedCount)}`, 'Z10', undefined, { bold: true })} `
     } else if (breakpoint === 'medium') {
-      const left = ` ${theme.zoneSwatch()} ${theme.style('SPRAWL', 'Z10', undefined, { bold: true })} ${theme.style('·', 'Z6')} ${theme.style('LAUNCHER', 'Z10')}`
       const buildMediumRight = (badge: string): string => {
         const badgePrefix = badge.length > 0 ? `${badge}  ` : ''
         return `${badgePrefix}${theme.style(modeLabel, 'Z8')}  ${theme.style(`CLIs ${String(this.detectedCount)}`, 'Z10', undefined, { bold: true })}  ${theme.style(this.workspaceLabel, 'Z9')} `
       }
+      const budget = safeWidth - visibleWidth(` SPRAWL · ${title} `)
       const fullRight = buildMediumRight(fullBadge)
-      const right =
-        fullBadge.length > 0 && visibleWidth(fullRight) > safeWidth - 20
+      right =
+        fullBadge.length > 0 && visibleWidth(fullRight) > budget
           ? buildMediumRight(compactBadge)
           : fullRight
-      line = theme.alignLeftRight(left, right, safeWidth, 'Z2')
+      right = truncateToWidth(right, budget, '…')
     } else {
-      const left = ` ${theme.zoneSwatch()}  ${theme.style('SPRAWL', 'Z10', undefined, { bold: true })} ${theme.style('·', 'Z6')} ${theme.style('LAUNCHER', 'Z10', undefined, { bold: true })}`
-      const badgePrefix = fullBadge.length > 0 ? `${fullBadge}   ` : ''
-      const right = `${badgePrefix}${theme.style('MODE', 'Z8')} ${theme.style(modeLabel, 'Z10', undefined, { bold: true })}   ${theme.style('HARNESSES', 'Z8')} ${theme.style(String(this.detectedCount), 'Z10', undefined, { bold: true })}   ${theme.style(this.workspaceLabel, 'Z9')} `
-      line = theme.alignLeftRight(left, right, safeWidth, 'Z2')
+      const buildWideRight = (badge: string): string => {
+        const badgePrefix = badge.length > 0 ? `${badge}   ` : ''
+        return `${badgePrefix}${theme.style('MODE', 'Z8')} ${theme.style(modeLabel, 'Z10', undefined, { bold: true })}   ${theme.style('HARNESSES', 'Z8')} ${theme.style(String(this.detectedCount), 'Z10', undefined, { bold: true })}   ${theme.style(this.workspaceLabel, 'Z9')} `
+      }
+      const budget = safeWidth - visibleWidth(` SPRAWL · ${title} `)
+      const fullRight = buildWideRight(fullBadge)
+      right =
+        fullBadge.length > 0 && visibleWidth(fullRight) > budget
+          ? buildWideRight(compactBadge)
+          : fullRight
+      right = truncateToWidth(right, budget, '…')
     }
 
     this.cachedWidth = safeWidth
-    this.cachedLines = [line]
+    this.cachedLines = renderMasthead(theme, safeWidth, rows, title, right, '', topRight)
     return this.cachedLines
   }
 }
@@ -559,6 +584,7 @@ export class ExposureLauncherTui {
   private readonly discoveryAbortController = new AbortController()
 
   private removeInputListener: (() => void) | undefined
+  private overrideViewportWidth: number | undefined
   private overrideViewportHeight: number | undefined
   private started = false
   private pendingRevealFollowUp = false
@@ -591,11 +617,19 @@ export class ExposureLauncherTui {
       mouse: true,
     })
 
+    const getViewportRows = (): number => this.overrideViewportHeight ?? this.terminal.rows
+    const getMinRows = (): number => {
+      const width = this.overrideViewportWidth ?? this.terminal.columns
+      const rows = getViewportRows()
+      // The tab bar takes two rows and the bottom rail takes one.
+      return Math.max(5, rows - mastheadRows(width, rows) - 3)
+    }
     this.topStrip = new LauncherTopStripComponent(
       this.theme,
       options.workspaceLabel,
       options.workspaceMode,
       options.draft.detectedHarnesses.length,
+      getViewportRows,
       this.updateNotice,
     )
     this.tabBar = new LauncherTabBarComponent(this.activeTab, options.recentRuns.length, this.theme)
@@ -627,7 +661,7 @@ export class ExposureLauncherTui {
         this.syncTopStrip()
         this.syncConfiguratorScroll(zone)
       },
-      getMinRows: () => Math.max(5, (this.overrideViewportHeight ?? this.terminal.rows) - 4),
+      getMinRows,
       onStateChanged: () => {
         this.syncBottomRail()
         if (this.started) {
@@ -681,7 +715,7 @@ export class ExposureLauncherTui {
           }
         }
       },
-      getMinRows: () => Math.max(5, (this.overrideViewportHeight ?? this.terminal.rows) - 4),
+      getMinRows,
     })
 
     this.resumePickerScrollView = new ScrollView(this.resumePicker, {
@@ -729,7 +763,7 @@ export class ExposureLauncherTui {
     ])
 
     this.layoutRoot = new VStack([
-      { component: this.topStrip, basis: 1, minSize: 1, maxSize: 1 },
+      { component: this.topStrip, basis: 'auto', shrink: 0 },
       { component: clickableTabBar, basis: 2, minSize: 2, maxSize: 2 },
       { component: bodyStack, basis: 0, grow: 1, minSize: 5 },
       { component: this.bottomRail, basis: 1, minSize: 1, maxSize: 1 },
@@ -930,6 +964,7 @@ export class ExposureLauncherTui {
     }
     const tempTerminal = new VirtualTerminal({ columns: safeWidth, rows: safeHeight })
     const tempTui = new TuiAltScreen(tempTerminal, false, undefined, { mouse: false })
+    this.overrideViewportWidth = safeWidth
     this.overrideViewportHeight = safeHeight
     this.configurator.invalidate()
     this.resumePicker.invalidate()
@@ -946,6 +981,7 @@ export class ExposureLauncherTui {
       tempTui.stop({ preserveScreen: true })
       return lines
     } finally {
+      this.overrideViewportWidth = undefined
       this.overrideViewportHeight = undefined
       this.configurator.invalidate()
       this.resumePicker.invalidate()

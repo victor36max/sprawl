@@ -54,7 +54,7 @@ components:
     backgroundColor: '{colors.zone-2}'
     textColor: '{colors.zone-10}'
     typography: '{typography.tabular}'
-    height: '1 row'
+    height: '3 rows at 80×24 or larger, otherwise 1 row'
   urgency-band:
     backgroundColor: '{colors.gate-bg}'
     textColor: '{colors.zone-10}'
@@ -161,7 +161,7 @@ Both the bare-`sprawl` Launcher (`ExposureLauncherTui`) and live dashboard (`Exp
 
 Built on `@earendil-works/pi-tui` `TuiAltScreen` with `setLayoutRoot(new VStack([...]))` and independent `ScrollView` regions—no global terminal scrollback mutation.
 
-- **Vertical stack:** Top Zone Strip (`1` row) → Conditional Urgency Band (`0` rows when idle, `1` row when a critical stall fires) → Adaptive Primary Workspace (`grow: 1`, `minSize: 5`) → Always-Visible Composer-First Dock (`3`–`6` rows on interactive runs, hidden in read-only inspect) → Bottom Action Rail / Inline Prune Confirm (`1` row).
+- **Vertical stack:** Top Zone Strip (`3` rows at `80×24` or larger, otherwise `1` row) → Conditional Urgency Band (`0` rows when idle, `1` row when a critical stall fires) → Adaptive Primary Workspace (`grow: 1`, `minSize: 5`) → Always-Visible Composer-First Dock (`3`–`6` rows on interactive runs, hidden in read-only inspect) → Bottom Action Rail / Inline Prune Confirm (`1` row).
 - **Responsive breakpoints** (`src/tui/types.ts`):
   - **Wide (`>= 110` cols, `WIDE_BREAKPOINT`):** `HStack` mission control — left Lineage Tree (`~36%`, `38–56` cols) + 1-col `Z5` hairline divider (`│`) + right Tabbed Inspector (`grow: 1`, prose capped at `72` cols).
   - **Medium (`80–109` cols, `MEDIUM_BREAKPOINT`):** Compact split — `34`-col left tree (`compact = width <= 36`) + right inspector with condensed tab labels (`[1] Chat·2`, `[2] Find`, `[3] Dead`, `[4] Log`, and `[5] Res` when deliverable/terminal).
@@ -181,7 +181,7 @@ Sharp terminal-cell geometry (`0px` radius). Every structure uses clean 1-cell U
 
 ## Components
 
-- **Top Zone Strip (`TopZoneStripComponent`):** Calibrated mission header on `Z2` carrying the 7-cell `ZONE_SWATCH_TOKENS` ramp (`·░▒▓█▓▒` in `NO_COLOR`), `SPRAWL · <run-id>`, optional `[INSPECT]` badge on `Z5` in read-only inspect mode (truncating `<run-id>` before appending `[INSPECT]` so the badge stays visible at `60`/`90`/`140` cols), `ACTIVE` hatch gauge (`▓▓▓▓░░ 4/6`), `AGENTS`, `DEPTH`, optional `[CAP]` tag on `Z5`, and right-aligned elapsed time. Adapts across wide, medium, and narrow widths.
+- **Top Zone Strip (`TopZoneStripComponent`)** shares the launcher masthead on `Z2`. At 80 columns and 24 rows or more, the 7×3 split S in regular `Z10` sits beside bold `SPRAWL` and the run ID or `LAUNCHER`. The same glyphs work with `NO_COLOR`. Right-aligned status can move beside the lower stroke when the center row fills. Smaller terminals use one text row. Shorten the run ID and optional usage details to keep `[INSPECT]`, the active slot count, `NEEDS INPUT` and `[CAP]` visible. Medium and wide layouts show `AGENTS` and elapsed time. Wide layouts add `DEPTH`.
 - **Urgency Band (`UrgencyBandComponent`):** Zero-height when idle; renders a single-row `#22161d` (`GATE_BG`) band with inverted `STALLED` (`FILTRATION` bg, `Z0` bold text) pill, one-line summary, and right-aligned `[s] Steer · [x] Expand` (omitting `[x]` whenever `canExpandAgent` is false—at `[CAP]`, branch-factor budget exhaustion, `maxDepth`, or terminal run status—so disabled actions never carry `FILTRATION`). In read-only inspect mode (`state.readOnly`) or terminal run statuses, `FILTRATION` is stripped from both the left badge (neutral `Z5`) and right-side hint.
 - **Lineage Tree (`LineageTreePane`):** Left `ScrollView` on `Z1` with uppercase `Z8` header (`AGENT TREE` / `STATUS · AGE`; compact `AGENTS` / `ST · AGE`) and clickable `MouseRegion` rows. Selected row sits on `Z5` with a left `▎` `FILTRATION` bar; active `running` agents pulse their 2-cell left density gutter on the ~400ms Exposure Cadence (`░▒` → `▒▓` → `▓▒` → `▒░`, falling back to static `▒▒` in reduced motion); pruned/failed rows render `╳╳` with dim `Z7` strikethrough; right gutter aligns status and age.
 - **Tabbed Inspector (`InspectorPane`):** Right `VStack` pairing `InspectorTabBarComponent` (`[1] Chat` default landing tab for conversational runs, `[2] #findings`, `[3] #dead-ends`, `[4] Stream`, and `[5] Result` / `r` when a deliverable checkpoint is promoted or on terminal runs, with unread counts cleared on view and suppressed on initial completed/read-only runs + `FILTRATION` active underline) over `primary: true` `ScrollView`s on `Z3` with `Z8` scrollbar thumbs, `scrollToEndIndicator`, and built-in `Ctrl+Shift+F` search:

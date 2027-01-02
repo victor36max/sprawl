@@ -8,6 +8,7 @@ import {
   readdirSync,
   readFileSync,
   renameSync,
+  statSync,
   unlinkSync,
   writeFileSync,
   writeSync,
@@ -215,29 +216,50 @@ export function writeUpdateState(state: UpdateState, homeDir?: string): void {
   }
 }
 
+function isLockMtimeStale(lockPath: string, staleMs: number, nowMs: number): boolean {
+  try {
+    const stat = statSync(lockPath)
+    return nowMs - stat.mtimeMs >= staleMs
+  } catch (error) {
+    return getErrorCode(error) === 'ENOENT'
+  }
+}
+
 function isLockStale(
   lockPath: string,
   staleMs: number,
   nowMs: number,
   isProcessAlive: (pid: number) => boolean,
 ): boolean {
+  let raw: string
   try {
-    const raw = readFileSync(lockPath, 'utf8')
-    const parsed = UpdateLockPayloadSchema.safeParse(JSON.parse(raw))
-    if (!parsed.success) {
+    raw = readFileSync(lockPath, 'utf8')
+  } catch (error) {
+    if (getErrorCode(error) === 'ENOENT') {
       return true
     }
-    if (!isProcessAlive(parsed.data.pid)) {
-      return true
-    }
-    const createdAtMs = Date.parse(parsed.data.created_at)
-    if (Number.isNaN(createdAtMs)) {
-      return true
-    }
-    return nowMs - createdAtMs >= staleMs
+    return isLockMtimeStale(lockPath, staleMs, nowMs)
+  }
+
+  let json: unknown
+  try {
+    json = JSON.parse(raw)
   } catch {
+    return isLockMtimeStale(lockPath, staleMs, nowMs)
+  }
+
+  const parsed = UpdateLockPayloadSchema.safeParse(json)
+  if (!parsed.success) {
+    return isLockMtimeStale(lockPath, staleMs, nowMs)
+  }
+  if (!isProcessAlive(parsed.data.pid)) {
     return true
   }
+  const createdAtMs = Date.parse(parsed.data.created_at)
+  if (Number.isNaN(createdAtMs)) {
+    return isLockMtimeStale(lockPath, staleMs, nowMs)
+  }
+  return nowMs - createdAtMs >= staleMs
 }
 
 export function acquireUpdateLock(options: AcquireUpdateLockOptions = {}): UpdateLockHandle | null {
