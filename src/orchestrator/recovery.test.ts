@@ -19,6 +19,7 @@ import {
   recoverResumedRunState,
 } from '@/orchestrator/recovery'
 import { MessageRouter } from '@/orchestrator/router'
+import { LeadSoloGrindTracker } from '@/orchestrator/solo-grind'
 import { OrchestratorError } from '@/orchestrator/types'
 import { SwarmWatchdog } from '@/orchestrator/watchdog'
 import { SprawlStore } from '@/store/index'
@@ -3206,5 +3207,165 @@ describe('orchestrator/recovery', () => {
       scheduleWake: () => {},
     })
     expect(store.getRun(run.id)?.config['headless']).toBe(true)
+  })
+
+  it('invokes onSolutionProposed during out-of-process WAL reconciliation so Lead solo-grind state resets symmetrically', async () => {
+    const root = makeTempDir('sprawl-rec-solo-proposal-')
+    const detection = await detectWorkspace(root)
+    const wm = createWorkspaceManager({ runId: 'rec-solo-proposal', detection })
+    await wm.init()
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    const { run, channels } = store.createRun({
+      id: 'rec-solo-proposal',
+      prompt: 'Build and test parser',
+      mode: 'non-repo',
+      rootPath: root,
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 8,
+      maxConcurrent: 4,
+    })
+    const wsA0 = await wm.createRootWorkspace('a0')
+    store.createAgent({
+      id: 'a0',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Lead',
+      angle: 'Lead',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'running',
+      workspacePath: wsA0.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+    store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      parentId: 'a0',
+      depth: 1,
+      hypothesis: 'Child 1',
+      angle: 'Build',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'completed',
+      workspacePath: join(root, 'a1'),
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    const tracker = new LeadSoloGrindTracker({ store, runId: run.id })
+    // Arm a solo-grind streak on Lead a0
+    tracker.recordLeadTurnCompleted({
+      hadError: false,
+      spawnedInTurn: false,
+      proposedInTurn: false,
+      hasPendingUserQuestion: false,
+    })
+    expect(
+      tracker.recordLeadTurnCompleted({
+        hadError: false,
+        spawnedInTurn: false,
+        proposedInTurn: false,
+        hasPendingUserQuestion: false,
+      }),
+    ).toBe(true)
+    expect(tracker.getSnapshot().pendingNudge).toBe(true)
+
+    const router = new MessageRouter({ store, runId: run.id, onWakeAgent: () => {} })
+    const watchdog = new SwarmWatchdog({ store, runId: run.id, startedAtMs: 0 })
+    const evaluator = trackEvaluator(
+      new ProposalEvaluator({
+        runId: run.id,
+        store,
+        router,
+        watchdog,
+        callbacks: {
+          emit: () => {},
+          isRunActive: () => true,
+          onScheduleWake: () => {},
+          onRequestQuiescenceCheck: () => {},
+          onImmediateWinner: async () => {},
+        },
+      }),
+    )
+
+    const seenProposalAgents: string[] = []
+    const handledEventIds = new Set<number>()
+
+    // 1. Out-of-process child proposal (a1) invokes callback but must NOT reset a0's tracker
+    const childProp = store.createProposal({
+      runId: run.id,
+      agentId: 'a1',
+      summary: 'Child deliverable',
+    })
+    store.appendEvent({
+      runId: run.id,
+      agentId: 'a1',
+      kind: 'solution_proposed',
+      payload: { proposalId: childProp.id },
+    })
+
+    const afterChildId = await reconcileStoreEvents({
+      runId: run.id,
+      store,
+      workspaceManager: wm,
+      router,
+      watchdog,
+      evaluator,
+      handledEventIds,
+      lastProcessedEventId: 0,
+      onSolutionProposed: (proposal) => {
+        seenProposalAgents.push(proposal.agentId)
+        if (proposal.agentId === 'a0') {
+          tracker.reset()
+        }
+      },
+      scheduleLaunch: () => {},
+      terminatePruned: async () => {},
+    })
+    expect(seenProposalAgents).toEqual(['a1'])
+    expect(tracker.getSnapshot().pendingNudge).toBe(true)
+    expect(tracker.getSnapshot().consecutiveSoloTurns).toBe(2)
+
+    // 2. Out-of-process Lead proposal (a0) invokes callback and resets Lead solo-grind tracker
+    const leadProp = store.createProposal({
+      runId: run.id,
+      agentId: 'a0',
+      summary: 'Lead verified deliverable',
+    })
+    store.appendEvent({
+      runId: run.id,
+      agentId: 'a0',
+      kind: 'solution_proposed',
+      payload: { proposalId: leadProp.id },
+    })
+
+    await reconcileStoreEvents({
+      runId: run.id,
+      store,
+      workspaceManager: wm,
+      router,
+      watchdog,
+      evaluator,
+      handledEventIds,
+      lastProcessedEventId: afterChildId,
+      onSolutionProposed: (proposal) => {
+        seenProposalAgents.push(proposal.agentId)
+        if (proposal.agentId === 'a0') {
+          tracker.reset()
+        }
+      },
+      scheduleLaunch: () => {},
+      terminatePruned: async () => {},
+    })
+    expect(seenProposalAgents).toEqual(['a1', 'a0'])
+    expect(tracker.getSnapshot()).toEqual({
+      consecutiveSoloTurns: 0,
+      cumulativeSoloActiveMs: 0,
+      lastNudgedSoloTurn: null,
+      pendingNudge: false,
+      suppressedForTrivialQa: false,
+    })
   })
 })

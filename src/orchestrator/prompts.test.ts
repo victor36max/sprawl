@@ -8,6 +8,7 @@ import {
   detectRootHypothesisDomain,
   formatChildDeliverableForLeadPrompt,
   formatFollowUpTurnPrompt,
+  formatLeadCohortSettledGuidance,
   formatLeadFramingNudgePrompt,
   formatLeadSoloGrindNudge,
   formatLeadSynthesisDeferredPrompt,
@@ -1331,5 +1332,71 @@ describe('orchestrator/prompts', () => {
     })
     expect(digestWithNudge).toContain('## Advisory Delegation Check')
     expect(digestWithNudge).toContain('Delegation Check: 0/6 worker slots are active')
+
+    // Shared cohort-settled guidance helper covers both Cohort 2 and low-budget modes
+    const cohort2Guidance = formatLeadCohortSettledGuidance({
+      header: 'All child tracks settled (6 agent budget remaining).',
+      canSpawnNextCohort: true,
+    })
+    expect(cohort2Guidance).toContain('Next Cohort (Build / Compete / Falsify / Synthesize)')
+    expect(cohort2Guidance).toContain('Verify & Deliver')
+
+    const lowBudgetGuidance = formatLeadCohortSettledGuidance({
+      header: 'All child tracks settled (1 agent budget remaining).',
+      canSpawnNextCohort: false,
+    })
+    expect(lowBudgetGuidance).not.toContain('Next Cohort (Build / Compete / Falsify / Synthesize)')
+    expect(lowBudgetGuidance).toContain('propose_solution({ summary, source_agent_id })')
+  })
+
+  it('gates resumed Lead initial prompt on canSpawnChildren (ENG-60)', () => {
+    const leadAgent: AgentRecord = {
+      ...SAMPLE_AGENT,
+      id: LEAD_COORDINATOR_AGENT_ID,
+      parentId: null,
+      depth: 0,
+      hypothesis: LEAD_COORDINATOR_HYPOTHESIS,
+      angle: LEAD_COORDINATOR_ANGLE,
+    }
+
+    // Resumed with canSpawnChildren === true -> mentions parallel cohorts & source_agent_id
+    const resumedCanSpawn = buildWorkerInitialPrompt({
+      run: { ...SAMPLE_RUN, maxDepth: 2, maxAgents: 6 },
+      agent: leadAgent,
+      parent: null,
+      findings: [],
+      deadEnds: [],
+      resumed: true,
+    })
+    expect(resumedCanSpawn).toContain('spawn parallel builder/synthesizer/falsifier cohorts')
+    expect(resumedCanSpawn).toContain('source_agent_id?')
+
+    // Resumed with maxDepth === 0 -> direct solo resume prompt, no cohort spawning instructions
+    const resumedZeroDepth = buildWorkerInitialPrompt({
+      run: { ...SAMPLE_RUN, maxDepth: 0, maxAgents: 6 },
+      agent: leadAgent,
+      parent: null,
+      findings: [],
+      deadEnds: [],
+      resumed: true,
+    })
+    expect(resumedZeroDepth).toContain('This run was resumed.')
+    expect(resumedZeroDepth).toContain('solve and verify all claims directly')
+    expect(resumedZeroDepth).not.toContain('spawn parallel')
+    expect(resumedZeroDepth).not.toContain('prune failing branches')
+    expect(resumedZeroDepth).not.toContain('source_agent_id')
+
+    // Resumed with maxAgents === 1 -> direct solo resume prompt, no cohort spawning instructions
+    const resumedSoloBudget = buildWorkerInitialPrompt({
+      run: { ...SAMPLE_RUN, maxDepth: 2, maxAgents: 1 },
+      agent: leadAgent,
+      parent: null,
+      findings: [],
+      deadEnds: [],
+      resumed: true,
+    })
+    expect(resumedSoloBudget).toContain('solve and verify all claims directly')
+    expect(resumedSoloBudget).not.toContain('spawn parallel')
+    expect(resumedSoloBudget).not.toContain('source_agent_id')
   })
 })

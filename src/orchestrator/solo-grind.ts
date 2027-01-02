@@ -36,11 +36,97 @@ export interface RecordLeadTurnCompletedParams {
   readonly hasPendingUserQuestion: boolean
 }
 
-const MULTI_STEP_WORK_DIRECTIVE_PATTERN =
-  /\b(?:implement|implementation|build|create|write|add|fix|patch|refactor|migrate|optimize|benchmark|prototype|rewrite|redesign|update|modify|change|edit|test|tests|verify|deploy|investigate|debug|compare|analyze|audit|explore|spawn|delegate|falsify|synthesize|integrate|port|extract|split|replace|remove|delete|rename)\b/i
+const WORK_ACTION_VERB_SOURCE =
+  '(?:implement|build|create|write|add|fix|patch|refactor|migrate|optimize|benchmark|prototype|rewrite|redesign|update|modify|change|edit|test|verify|deploy|investigate|debug|compare|analyze|audit|explore|spawn|delegate|falsify|synthesize|integrate|port|extract|split|replace|remove|delete|rename|run|re-?run|execute|profile|measure|ship|commit|push|merge|cherry-pick|prune)'
+
+// Noun-head words that follow words like "build", "test", "change", "benchmark" when used as
+// noun modifiers (e.g., "build status?", "test results?", "explain the build and test results").
+const NOUN_MODIFIER_HEAD_LOOKAHEAD =
+  '(?!\\s+(?:results?|outputs?|logs?|suites?|status|errors?|failures?|reports?|numbers?|metrics?|times?|runs?|passes?|fails?|failed|passing|failing)\\b)'
+
+// Imperative work clause: optional directive lead-in followed by a base-form work action verb.
+const IMPERATIVE_WORK_CLAUSE_PATTERN = new RegExp(
+  `^(?:(?:please|now|next|also|then|just|go\\s+ahead\\s+and|go\\s+and|go|let'?s|try\\s+to|try|help\\s+me|need\\s+you\\s+to|want\\s+you\\s+to|i\\s+(?:want|need)\\s+(?:you\\s+)?to|if\\s+(?:not|so|needed))\\s+)*${WORK_ACTION_VERB_SOURCE}\\b${NOUN_MODIFIER_HEAD_LOOKAHEAD}`,
+  'i',
+)
+
+// Progressive imperative starter: "keep implementing...", "continue building...", "start writing...".
+const PROGRESSIVE_WORK_CLAUSE_PATTERN =
+  /^(?:(?:please|now|next|also|then|just)\s+)*(?:keep|continue|start|resume)\s+[a-z]+ing\b/i
+
+// Polite modal action request anywhere in a prompt: "can you fix...", "could you implement...",
+// "would you please update...", "can we benchmark...".
+const POLITE_WORK_REQUEST_PATTERN = new RegExp(
+  `\\b(?:can|could|would|will)\\s+(?:you|we)\\s+(?:please\\s+)?(?:just\\s+)?(?:go\\s+ahead\\s+and\\s+|try\\s+to\\s+)?${WORK_ACTION_VERB_SOURCE}\\b${NOUN_MODIFIER_HEAD_LOOKAHEAD}`,
+  'i',
+)
+
+// Explicit polite imperative anywhere in a prompt: "please fix...", "please update...".
+const PLEASE_WORK_REQUEST_PATTERN = new RegExp(
+  `\\bplease\\s+(?:just\\s+)?(?:go\\s+ahead\\s+and\\s+|try\\s+to\\s+)?${WORK_ACTION_VERB_SOURCE}\\b${NOUN_MODIFIER_HEAD_LOOKAHEAD}`,
+  'i',
+)
+
+// Conjoined imperative inside a non-interrogative sentence:
+// e.g., "summarize the test results and fix the failing ones".
+const CONJOINED_WORK_DIRECTIVE_PATTERN = new RegExp(
+  `\\b(?:and|then)\\s+(?:please\\s+|now\\s+|also\\s+)?${WORK_ACTION_VERB_SOURCE}\\b${NOUN_MODIFIER_HEAD_LOOKAHEAD}`,
+  'i',
+)
+
+const INTERROGATIVE_SENTENCE_PREFIX_PATTERN =
+  /^(?:why|what|where|when|who|which|how|did|does|do|is|are|was|were|has|have)\b/i
 
 const TRIVIAL_QA_PREFIX_PATTERN =
-  /^(?:why|what|where|when|who|which|how|is|are|was|were|did|does|do|can\s+you\s+(?:explain|summarize|clarify|tell)|explain|summarize|summary|recap|clarify|status|thanks|thank\s+you|thx|ok|okay|got\s+it|looks\s+good|lgtm|nice|great|cool)\b/i
+  /^(?:please\s+)?(?:why|what|where|when|who|which|how|is|are|was|were|did|does|do|has|have|(?:can|could|would)\s+you\s+(?:please\s+)?(?:explain|summarize|clarify|tell|show|list|describe)|explain|summarize|summary|recap|clarify|describe|show\s+me|tell\s+me|status|thanks|thank\s+you|thx|ok|okay|got\s+it|looks\s+good|lgtm|nice|great|cool)\b/i
+
+function containsWorkActionDirective(normalized: string): boolean {
+  if (
+    POLITE_WORK_REQUEST_PATTERN.test(normalized) ||
+    PLEASE_WORK_REQUEST_PATTERN.test(normalized)
+  ) {
+    return true
+  }
+
+  const sentences = normalized
+    .split(/[.?!;\n]+/)
+    .map((sentence) => sentence.trim())
+    .filter((sentence) => sentence.length > 0)
+
+  for (const sentence of sentences) {
+    if (
+      IMPERATIVE_WORK_CLAUSE_PATTERN.test(sentence) ||
+      PROGRESSIVE_WORK_CLAUSE_PATTERN.test(sentence)
+    ) {
+      return true
+    }
+
+    if (INTERROGATIVE_SENTENCE_PREFIX_PATTERN.test(sentence)) {
+      continue
+    }
+
+    if (CONJOINED_WORK_DIRECTIVE_PATTERN.test(sentence)) {
+      return true
+    }
+
+    const commaClauses = sentence
+      .split(',')
+      .slice(1)
+      .map((clause) => clause.trim().replace(/^(?:and|but|or|so)\s+/i, ''))
+      .filter((clause) => clause.length > 0)
+
+    for (const clause of commaClauses) {
+      if (
+        IMPERATIVE_WORK_CLAUSE_PATTERN.test(clause) ||
+        PROGRESSIVE_WORK_CLAUSE_PATTERN.test(clause)
+      ) {
+        return true
+      }
+    }
+  }
+
+  return false
+}
 
 /**
  * Classifies whether a short human follow-up message is a trivial direct Q&A, status check,
@@ -52,7 +138,7 @@ export function isTrivialDirectQaPrompt(message: string): boolean {
   if (normalized.length === 0 || normalized.length > 240) {
     return false
   }
-  if (MULTI_STEP_WORK_DIRECTIVE_PATTERN.test(normalized)) {
+  if (containsWorkActionDirective(normalized)) {
     return false
   }
   if (normalized.endsWith('?')) {
@@ -116,8 +202,9 @@ export class LeadSoloGrindTracker {
   }
 
   /**
-   * Resets all solo-grind counters and clears any pending advisory nudge
-   * (called whenever `a0` spawns children, any child is active, or `a0` submits a proposal).
+   * Resets all solo-grind counters, clears any pending advisory nudge, and clears prior trivial
+   * Q&A suppression (called whenever `a0` spawns children, any child is active, or `a0` submits
+   * a proposal).
    */
   reset(): void {
     this.consecutiveSoloTurns = 0
@@ -125,6 +212,7 @@ export class LeadSoloGrindTracker {
     this.activeTurnStartedAtMs = null
     this.lastNudgedSoloTurn = null
     this.pendingNudge = false
+    this.suppressedForTrivialQa = false
   }
 
   /**

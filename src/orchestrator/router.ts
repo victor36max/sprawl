@@ -1,4 +1,4 @@
-import { formatUnreadMessagesDigest } from '@/orchestrator/prompts'
+import { formatLeadCohortSettledGuidance, formatUnreadMessagesDigest } from '@/orchestrator/prompts'
 import {
   buildRunAddressingContext,
   DEFAULT_CHANNEL_NAMES,
@@ -135,13 +135,10 @@ export function wakeParentIfAllChildrenTerminal(params: {
     const remainingBudget =
       run !== null ? Math.max(0, run.maxAgents - store.countAgents(run.id)) : 0
     const canSpawnNextCohort = run !== null && run.maxDepth >= 1 && remainingBudget >= 2
-    prompt = canSpawnNextCohort
-      ? [
-          `All child branches under \`${parent.id}\` have finished (${summary}; ${String(remainingBudget)} agent budget remaining). Decide between:`,
-          '1. **Next Cohort (Build / Compete / Falsify / Synthesize):** If Cohort 1 only produced research, diagnosis, or designs and real implementation/verification work remains, spawn Cohort 2 parallel builders/prototypes (or a `kind: "synthesizer"` + rival-model `kind: "falsifier"`) via `spawn_children` instead of implementing solo in `a0`.',
-          '2. **Verify & Deliver:** If children already shipped complete, tested diffs/artifacts, inspect via `inspect_branch`, compose via `cherry_pick_branch`, or promote directly via `propose_solution({ summary, source_agent_id })`.',
-        ].join('\n')
-      : `All child branches under \`${parent.id}\` have finished (${summary}). Inspect real diffs/artifacts via \`inspect_branch\`, compose via \`cherry_pick_branch\` if needed, or promote a verified child branch directly via \`propose_solution({ summary, source_agent_id })\`.`
+    const header = canSpawnNextCohort
+      ? `All child branches under \`${parent.id}\` have finished (${summary}; ${String(remainingBudget)} agent budget remaining).`
+      : `All child branches under \`${parent.id}\` have finished (${summary}).`
+    prompt = formatLeadCohortSettledGuidance({ header, canSpawnNextCohort })
   }
   router.enqueueDirectPrompt(parent.id, prompt, {
     reason: 'all_children_completed',

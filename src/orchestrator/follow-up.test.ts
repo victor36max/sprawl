@@ -30,6 +30,18 @@ const tempDirs: string[] = []
 const openStores: SprawlStore[] = []
 const activeOrchestrators: SwarmOrchestrator[] = []
 
+async function waitForFollowUpCondition(
+  predicate: () => boolean,
+  timeoutMs = 4_000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (predicate()) return
+    await new Promise((resolve) => setTimeout(resolve, 15))
+  }
+  throw new Error('Timed out waiting for followUp solo-grind condition')
+}
+
 function makeTempDir(prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), prefix))
   tempDirs.push(dir)
@@ -1290,5 +1302,152 @@ describe('orchestrator/follow-up stateful lifecycle', () => {
 
     const wbEvents = store.listEvents(run.id).filter((e) => e.kind === 'human_whiteboard_note')
     expect(wbEvents).toHaveLength(2)
+  })
+
+  it('wires post-deliverable followUp() into soloGrindTracker: suppresses trivial Q&A and arms on non-trivial directives (ENG-60)', async () => {
+    const workDir = makeTempDir('sprawl-followup-solo-')
+    const detection = await detectWorkspace(workDir)
+    const wm = createWorkspaceManager({ runId: 'followup-solo-run', detection })
+    await wm.init()
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    const { run, channels } = store.createRun({
+      id: 'followup-solo-run',
+      prompt: 'Build and benchmark a parser',
+      mode: 'non-repo',
+      workspaceMode: 'sandbox',
+      rootPath: workDir,
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 8,
+      maxConcurrent: 4,
+    })
+    const a0Ws = await wm.createRootWorkspace('a0')
+    store.createAgent({
+      id: 'a0',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Lead',
+      angle: 'Coord',
+      profileName: 'agy-high',
+      harness: 'agy',
+      status: 'completed',
+      workspacePath: a0Ws.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+    const initialProposal = store.createProposal({
+      runId: run.id,
+      agentId: 'a0',
+      summary: 'Initial verified parser deliverable',
+    })
+    store.setRunWinnerProposal(run.id, initialProposal.id)
+    store.updateRunStatus(run.id, 'completed')
+
+    const wave1Turns: string[] = []
+    const wave2Turns: string[] = []
+    let activeWave: 1 | 2 = 1
+    let leadTurnCount = 0
+
+    const driver = createScriptedDriver(
+      'agy',
+      (ctx) => {
+        leadTurnCount += 1
+        if (activeWave === 1) {
+          wave1Turns.push(ctx.options.initialPrompt)
+        } else {
+          wave2Turns.push(ctx.options.initialPrompt)
+        }
+        ctx.queue.push({ type: 'text', text: `Initial follow-up reply ${String(leadTurnCount)}` })
+        ctx.queue.push({ type: 'turn_complete' })
+      },
+      (ctx, message) => {
+        leadTurnCount += 1
+        if (activeWave === 1) {
+          wave1Turns.push(message)
+        } else {
+          wave2Turns.push(message)
+        }
+        ctx.queue.push({ type: 'text', text: `Follow-up reply ${String(leadTurnCount)}` })
+        ctx.queue.push({ type: 'turn_complete' })
+      },
+    )
+
+    const orch = createSwarmOrchestrator({
+      store,
+      workspaceManager: wm,
+      drivers: new Map<HarnessKind, CliDriver>([
+        ['agy', driver],
+        ['pi', driver],
+      ]),
+      config: makeConfig({
+        branchFactor: 2,
+        maxDepth: 2,
+        maxAgents: 8,
+        maxConcurrent: 4,
+        headless: false,
+      }),
+      continuous: true,
+      runId: run.id,
+      resume: true,
+      watchdog: { intervalMs: 50, defaultIdleMs: 30_000 },
+      soloGrind: { turnThreshold: 2, cooldownTurns: 2 },
+    })
+    activeOrchestrators.push(orch)
+
+    // Wave 1: trivial Q&A followUp() suppresses solo-grind nudging across multiple turns
+    activeWave = 1
+    const wave1Promise = orch.followUp('why did the build fail?')
+    try {
+      await waitForFollowUpCondition(
+        () => leadTurnCount >= 1 && store.getAgent('a0')?.status === 'sleeping',
+      )
+      await orch.sendHumanMessage('did the tests pass?')
+      await waitForFollowUpCondition(
+        () => leadTurnCount >= 2 && store.getAgent('a0')?.status === 'sleeping',
+      )
+      await orch.sendHumanMessage('summarize the test results')
+      await waitForFollowUpCondition(
+        () => leadTurnCount >= 3 && store.getAgent('a0')?.status === 'sleeping',
+      )
+      for (const msg of wave1Turns) {
+        expect(msg).not.toContain('Delegation Check:')
+      }
+      await orch.cancel('wave 1 complete')
+      await wave1Promise
+    } finally {
+      await orch.cancel('cleanup wave 1').catch(() => {})
+      await wave1Promise.catch(() => {})
+    }
+
+    // Wave 2: non-trivial directive followUp() clears suppression and arms Delegation Check after 2 solo turns
+    activeWave = 2
+    const beforeWave2Turns = leadTurnCount
+    const wave2Promise = orch.followUp('implement option B and add benchmark tests')
+    try {
+      // Solo turn 1 (initial follow-up turn)
+      await waitForFollowUpCondition(
+        () => leadTurnCount >= beforeWave2Turns + 1 && store.getAgent('a0')?.status === 'sleeping',
+      )
+      // Solo turn 2 -> crosses turnThreshold (2) and arms nudge
+      await orch.sendHumanMessage('please update the parser edge cases')
+      await waitForFollowUpCondition(
+        () => leadTurnCount >= beforeWave2Turns + 2 && store.getAgent('a0')?.status === 'sleeping',
+      )
+      expect(wave2Turns[1]).not.toContain('Delegation Check:')
+
+      // Turn 3 -> MUST receive the armed advisory Delegation Check!
+      await orch.sendHumanMessage('now add unit tests for boundary inputs')
+      await waitForFollowUpCondition(
+        () => leadTurnCount >= beforeWave2Turns + 3 && store.getAgent('a0')?.status === 'sleeping',
+      )
+      expect(wave2Turns[2]).toContain('Delegation Check: 0/4 worker slots are active')
+
+      await orch.cancel('wave 2 complete')
+      await wave2Promise
+    } finally {
+      await orch.cancel('cleanup wave 2').catch(() => {})
+      await wave2Promise.catch(() => {})
+    }
   })
 })

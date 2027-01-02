@@ -5597,4 +5597,156 @@ describe('SwarmOrchestrator stateful lifecycle tests', () => {
       await runPromise.catch(() => {})
     }
   })
+
+  it('clears mid-cohort trivial Q&A suppression after Cohort 1 settles and wires steer() / @global into soloGrindTracker (ENG-60)', async () => {
+    const root = makeTempDir('sprawl-orch-solo-steer-')
+    const detection = await detectWorkspace(root)
+    const wm = createWorkspaceManager({ runId: 'orch-solo-steer', detection })
+    await wm.init()
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    const leadWakeMessages: string[] = []
+    let leadTurnNumber = 0
+    let a1Started = false
+    const a1Gate: { resolve?: () => void } = {}
+    const a1Wait = new Promise<void>((resolve) => {
+      a1Gate.resolve = resolve
+    })
+
+    const harness = createScriptedDrivers({
+      scripts: (agentId) => {
+        if (agentId === 'a0') {
+          return {
+            async onStart(ctx) {
+              leadTurnNumber += 1
+              await ctx.mcp('spawn_children', {
+                children: [
+                  {
+                    hypothesis: 'Investigate lock contention in parser ring buffer',
+                    angle: 'Contention profiling',
+                  },
+                ],
+              })
+              ctx.queue.push({ type: 'turn_complete' })
+            },
+            async onTurn(ctx, message) {
+              leadTurnNumber += 1
+              leadWakeMessages.push(message)
+              ctx.queue.push({ type: 'text', text: `Lead reply ${String(leadTurnNumber)}.` })
+              ctx.queue.push({ type: 'turn_complete' })
+            },
+          }
+        }
+
+        return {
+          async onStart(ctx) {
+            a1Started = true
+            await a1Wait
+            await ctx.mcp('complete_branch', {
+              summary: 'a1 finished contention profiling memo.',
+              publish: true,
+            })
+            ctx.queue.push({ type: 'turn_complete' })
+          },
+        }
+      },
+    })
+
+    const orch = trackOrchestrator(
+      createSwarmOrchestrator({
+        store,
+        workspaceManager: wm,
+        drivers: harness.drivers,
+        config: makeConfig({
+          branchFactor: 2,
+          maxDepth: 2,
+          maxAgents: 8,
+          maxConcurrent: 4,
+          headless: false,
+        }),
+        continuous: true,
+        prompt: 'Eliminate lock contention in the parser ring buffer',
+        runId: 'orch-solo-steer',
+        watchdog: { intervalMs: 50, defaultIdleMs: 30_000 },
+        soloGrind: { turnThreshold: 2, cooldownTurns: 2 },
+      }),
+    )
+
+    const runPromise = orch.start()
+    try {
+      // Wait for Cohort 1 (a1) to be actively running while a0 is sleeping
+      await waitForCondition(() => a1Started && store.getAgent('a0')?.status === 'sleeping')
+
+      // Mid-cohort "status?" while a1 is still active MUST NOT stick after Cohort 1 finishes!
+      await orch.sendHumanMessage('status?')
+      await waitForCondition(
+        () => leadTurnNumber >= 2 && store.getAgent('a0')?.status === 'sleeping',
+      )
+      expect(leadWakeMessages[0]).not.toContain('Delegation Check:')
+
+      // Release a1 so Cohort 1 finishes and wakes a0 (solo turn 1)
+      a1Gate.resolve?.()
+      await waitForCondition(
+        () =>
+          store.getAgent('a1')?.status === 'completed' &&
+          leadTurnNumber >= 3 &&
+          store.getAgent('a0')?.status === 'sleeping',
+      )
+      expect(leadWakeMessages[1]).not.toContain('Delegation Check:')
+
+      // Lead solo turn 2 via steer(a0) non-trivial directive -> crosses threshold and arms nudge!
+      await orch.steer(
+        { scope: 'agent', agentId: 'a0' },
+        'implement the lock-free ring buffer and add unit tests',
+      )
+      await waitForCondition(
+        () => leadTurnNumber >= 4 && store.getAgent('a0')?.status === 'sleeping',
+      )
+      expect(leadWakeMessages[2]).not.toContain('Delegation Check:')
+
+      // Next Lead wake via @global non-trivial directive -> MUST receive Delegation Check!
+      await orch.sendHumanMessage('@global keep implementing the benchmark suite')
+      await waitForCondition(
+        () => leadTurnNumber >= 5 && store.getAgent('a0')?.status === 'sleeping',
+      )
+      expect(leadWakeMessages[3]).toContain('Delegation Check: 0/4 worker slots are active')
+
+      // Trivial Q&A via steer({ scope: 'global' }) and @global MUST suppress nudging!
+      await orch.steer({ scope: 'global' }, 'did the tests pass?')
+      await waitForCondition(
+        () => leadTurnNumber >= 6 && store.getAgent('a0')?.status === 'sleeping',
+      )
+      await orch.sendHumanMessage('@global why did the build fail?')
+      await waitForCondition(
+        () => leadTurnNumber >= 7 && store.getAgent('a0')?.status === 'sleeping',
+      )
+      await orch.steer({ scope: 'global' }, 'summarize the test results')
+      await waitForCondition(
+        () => leadTurnNumber >= 8 && store.getAgent('a0')?.status === 'sleeping',
+      )
+      expect(leadWakeMessages[4]).not.toContain('Delegation Check:')
+      expect(leadWakeMessages[5]).not.toContain('Delegation Check:')
+      expect(leadWakeMessages[6]).not.toContain('Delegation Check:')
+
+      // Non-trivial global steer re-enables solo-grind tracking and arms after cooldown/threshold
+      await orch.steer({ scope: 'global' }, 'now build two prototypes and benchmark latency')
+      await waitForCondition(
+        () => leadTurnNumber >= 9 && store.getAgent('a0')?.status === 'sleeping',
+      )
+      await orch.sendHumanMessage('@global please update the parser edge cases')
+      await waitForCondition(
+        () => leadTurnNumber >= 10 && store.getAgent('a0')?.status === 'sleeping',
+      )
+      expect(leadWakeMessages[8]).toContain('Delegation Check: 0/4 worker slots are active')
+
+      await orch.cancel('test complete')
+      await runPromise
+      expect(harness.getActiveHandleIds()).toEqual([])
+    } finally {
+      a1Gate.resolve?.()
+      await orch.cancel('cleanup').catch(() => {})
+      await runPromise.catch(() => {})
+    }
+  })
 })

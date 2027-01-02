@@ -391,6 +391,7 @@ export class SwarmOrchestrator {
         message,
         leadWaitingHumanReason: this.leadWaitingHumanReason,
         clearLeadWaitingHuman: () => this.clearLeadWaitingHuman(),
+        onLeadHumanMessage: (msg) => this.soloGrindTracker.recordHumanMessage(msg),
         requestQuiescenceCheck: this.queueQuiescence,
         scheduleWake: this.wakeAgent,
       }),
@@ -870,6 +871,9 @@ export class SwarmOrchestrator {
       onParentSpawnedChildren: (parentId) => {
         this.notifiedAllChildrenDoneParents.delete(parentId)
         if (parentId === LEAD_COORDINATOR_AGENT_ID) this.soloGrindTracker.reset()
+      },
+      onSolutionProposed: (proposal) => {
+        if (proposal.agentId === LEAD_COORDINATOR_AGENT_ID) this.soloGrindTracker.reset()
       },
       onAgentFailed: (agent, detail) => this.handleAgentFailed(agent, detail),
       onRequestQuiescenceCheck: this.queueQuiescence,

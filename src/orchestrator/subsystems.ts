@@ -1037,12 +1037,19 @@ export function steerActiveRun(params: {
   readonly clock?: Clock
   readonly emit: (event: OrchestratorEvent) => void
   readonly clearLeadWaitingHuman: () => void
+  readonly onLeadHumanMessage?: (message: string) => void
   readonly requestQuiescenceCheck: () => void
   readonly scheduleWake: (agentId: string, reason: string, priority: number) => void
 }): MessageRecord {
   const hadPendingQuestion =
     params.leadWaitingHumanReason === 'user_question' ||
     params.store.getPendingUserQuestion(params.runId) !== null
+  const targetsLead =
+    params.target.scope === 'global' ||
+    (params.target.scope === 'agent' && params.target.agentId === LEAD_COORDINATOR_AGENT_ID)
+  if (targetsLead) {
+    params.onLeadHumanMessage?.(params.message)
+  }
   const posted = steerRun({
     runId: params.runId,
     store: params.store,
@@ -1054,9 +1061,6 @@ export function steerActiveRun(params: {
     emit: params.emit,
     scheduleWake: params.scheduleWake,
   })
-  const targetsLead =
-    params.target.scope === 'global' ||
-    (params.target.scope === 'agent' && params.target.agentId === LEAD_COORDINATOR_AGENT_ID)
   if (targetsLead || hadPendingQuestion) {
     params.clearLeadWaitingHuman()
     if (hadPendingQuestion && !targetsLead) {

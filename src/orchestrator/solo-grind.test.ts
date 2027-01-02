@@ -56,18 +56,51 @@ afterEach(() => {
 
 describe('orchestrator/solo-grind', () => {
   it('classifies trivial direct Q&A follow-ups vs multi-step work directives accurately', () => {
+    // Purely informational questions, status checks, summaries, and acknowledgments
     expect(isTrivialDirectQaPrompt('why fail?')).toBe(true)
+    expect(isTrivialDirectQaPrompt('why did the build fail?')).toBe(true)
+    expect(isTrivialDirectQaPrompt('did the tests pass?')).toBe(true)
     expect(isTrivialDirectQaPrompt('what did a1 find?')).toBe(true)
+    expect(isTrivialDirectQaPrompt('what did a1 fix?')).toBe(true)
+    expect(isTrivialDirectQaPrompt('what did a1 change?')).toBe(true)
+    expect(isTrivialDirectQaPrompt('what did a1 build and test?')).toBe(true)
+    expect(isTrivialDirectQaPrompt('what did a1 build, test, and verify?')).toBe(true)
     expect(isTrivialDirectQaPrompt('Summarize the key findings')).toBe(true)
+    expect(isTrivialDirectQaPrompt('summarize the test results')).toBe(true)
     expect(isTrivialDirectQaPrompt('Explain how the cache works')).toBe(true)
+    expect(isTrivialDirectQaPrompt('explain the benchmark numbers')).toBe(true)
+    expect(isTrivialDirectQaPrompt('explain the build and test results')).toBe(true)
+    expect(isTrivialDirectQaPrompt('can you explain why the build failed?')).toBe(true)
+    expect(isTrivialDirectQaPrompt('could you summarize the changes?')).toBe(true)
+    expect(isTrivialDirectQaPrompt('please explain the test failure')).toBe(true)
     expect(isTrivialDirectQaPrompt('status?')).toBe(true)
+    expect(isTrivialDirectQaPrompt('build status?')).toBe(true)
+    expect(isTrivialDirectQaPrompt('test results?')).toBe(true)
     expect(isTrivialDirectQaPrompt('thanks, looks good')).toBe(true)
 
+    // Imperative, polite-action, progressive, and conjoined work directives
     expect(isTrivialDirectQaPrompt('')).toBe(false)
     expect(isTrivialDirectQaPrompt('implement option B and add unit tests')).toBe(false)
     expect(isTrivialDirectQaPrompt('can you fix the race condition in router.ts?')).toBe(false)
+    expect(isTrivialDirectQaPrompt('could you implement option B?')).toBe(false)
+    expect(isTrivialDirectQaPrompt('would you please update the tests?')).toBe(false)
+    expect(isTrivialDirectQaPrompt('please update the parser')).toBe(false)
     expect(isTrivialDirectQaPrompt('build two prototypes and benchmark latency')).toBe(false)
     expect(isTrivialDirectQaPrompt('refactor the parser and verify all cases')).toBe(false)
+    expect(
+      isTrivialDirectQaPrompt('now implement the lock-free ring buffer and benchmark it'),
+    ).toBe(false)
+    expect(isTrivialDirectQaPrompt('keep implementing the benchmark suite and edge cases')).toBe(
+      false,
+    )
+    expect(isTrivialDirectQaPrompt('why did the build fail? please fix it')).toBe(false)
+    expect(isTrivialDirectQaPrompt('did the tests pass? if not, fix them')).toBe(false)
+    expect(isTrivialDirectQaPrompt('thanks, now update the docs')).toBe(false)
+    expect(isTrivialDirectQaPrompt('summarize the test results and fix the failing ones')).toBe(
+      false,
+    )
+    expect(isTrivialDirectQaPrompt("let's benchmark both approaches")).toBe(false)
+    expect(isTrivialDirectQaPrompt('go ahead and merge the patch')).toBe(false)
     expect(isTrivialDirectQaPrompt(`${'a'.repeat(250)}?`)).toBe(false)
   })
 
@@ -383,5 +416,66 @@ describe('orchestrator/solo-grind', () => {
       }),
     ).toBe(true)
     expect(tracker.consumePendingNudge()).toContain('Delegation Check:')
+  })
+
+  it('clears trivial Q&A suppression on reset() so mid-cohort status checks do not silence post-cohort nudges', () => {
+    const { store, runId } = createFixture({ maxDepth: 3, maxAgents: 10 })
+    const tracker = new LeadSoloGrindTracker({ store, runId })
+
+    // Active Cohort 1 child is running
+    store.createAgent({
+      id: 'a1',
+      runId,
+      parentId: LEAD_COORDINATOR_AGENT_ID,
+      depth: 1,
+      hypothesis: 'Cohort 1 child',
+      angle: 'Research',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'running',
+      workspacePath: '/tmp/a1',
+    })
+
+    // User asks a quick mid-cohort status question
+    tracker.recordHumanMessage('status?')
+    expect(tracker.getSnapshot().suppressedForTrivialQa).toBe(true)
+
+    // Lead completes a turn while a1 is active (or explicit reset() on spawn/proposal) -> clears suppression
+    tracker.recordLeadTurnStarted()
+    expect(tracker.getSnapshot().suppressedForTrivialQa).toBe(false)
+    expect(
+      tracker.recordLeadTurnCompleted({
+        hadError: false,
+        spawnedInTurn: false,
+        proposedInTurn: false,
+        hasPendingUserQuestion: false,
+      }),
+    ).toBe(false)
+
+    // Cohort 1 finishes; Lead now grinds solo for 2 turns -> nudge MUST fire!
+    store.transitionAgentStatus('a1', 'completed')
+    expect(
+      tracker.recordLeadTurnCompleted({
+        hadError: false,
+        spawnedInTurn: false,
+        proposedInTurn: false,
+        hasPendingUserQuestion: false,
+      }),
+    ).toBe(false)
+    expect(
+      tracker.recordLeadTurnCompleted({
+        hadError: false,
+        spawnedInTurn: false,
+        proposedInTurn: false,
+        hasPendingUserQuestion: false,
+      }),
+    ).toBe(true)
+    expect(tracker.consumePendingNudge()).toContain('Delegation Check:')
+
+    // Direct reset() also clears suppressedForTrivialQa (e.g., on proposal or spawn)
+    tracker.recordHumanMessage('thanks')
+    expect(tracker.getSnapshot().suppressedForTrivialQa).toBe(true)
+    tracker.reset()
+    expect(tracker.getSnapshot().suppressedForTrivialQa).toBe(false)
   })
 })

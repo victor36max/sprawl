@@ -238,6 +238,7 @@ export async function deliverHumanMessage(params: {
       emit,
     })
     clearLeadWaitingHuman()
+    onLeadHumanMessage?.(parsed.body)
     const posted = steerRun({
       runId,
       store,

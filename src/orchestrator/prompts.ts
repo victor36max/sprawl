@@ -436,7 +436,9 @@ export function buildWorkerInitialPrompt(params: {
     leadLines.push(
       '',
       resumed
-        ? 'This run was resumed. Check unread messages and child status; steer, prune failing branches, spawn parallel builder/synthesizer/falsifier cohorts if implementation or verification remains, verify all claims against real workspace evidence, and finalize via `propose_solution({ summary, source_agent_id? })`.'
+        ? canSpawnChildren
+          ? 'This run was resumed. Check unread messages and child status; steer, prune failing branches, spawn parallel builder/synthesizer/falsifier cohorts if implementation or verification remains, verify all claims against real workspace evidence, and finalize via `propose_solution({ summary, source_agent_id? })`.'
+          : 'This run was resumed. Check unread messages and workspace state, solve and verify all claims directly against real workspace evidence, and finalize via `propose_solution`.'
         : canSpawnChildren
           ? [
               '## Your Immediate Objective (Coordinator, Verifier & Integrator — NOT Solo Implementer)',
@@ -654,6 +656,20 @@ export interface ChildTrackStatusSummary {
   readonly hypothesis: string
 }
 
+export function formatLeadCohortSettledGuidance(params: {
+  readonly header: string
+  readonly canSpawnNextCohort: boolean
+}): string {
+  if (params.canSpawnNextCohort) {
+    return [
+      `${params.header} Decide between:`,
+      '1. **Next Cohort (Build / Compete / Falsify / Synthesize):** If Cohort 1 only produced research, diagnosis, or designs and real implementation, benchmarking, or verification work remains, call `spawn_children` for Cohort 2 parallel builders/prototypes (or a `kind: "synthesizer"` + rival-model `kind: "falsifier"`) instead of writing the implementation solo in `a0`.',
+      '2. **Verify & Deliver:** If children already shipped complete, tested diffs/artifacts, inspect them via `inspect_branch`, compose complementary edits via `cherry_pick_branch` when helpful, or promote a verified child/`Synthesizer` branch directly via `propose_solution({ summary, source_agent_id })`.',
+    ].join('\n')
+  }
+  return `${params.header} Verify all claims against real files, diffs (\`inspect_branch\`), tests, builds, or artifacts, compose complementary changes across sibling branches via \`cherry_pick_branch\` when helpful, or promote a verified child branch directly via \`propose_solution({ summary, source_agent_id })\`.`
+}
+
 export function formatChildDeliverableForLeadPrompt(params: {
   readonly child: AgentRecord
   readonly proposalId: string
@@ -722,19 +738,13 @@ export function formatChildDeliverableForLeadPrompt(params: {
       remainingAgentBudget !== undefined
         ? ` (${String(remainingAgentBudget)} agent budget remaining)`
         : ''
-    if (canSpawnNextCohort) {
-      lines.push(
-        '',
-        `All child tracks have reported or settled${budgetSuffix}. Decide between:`,
-        '1. **Next Cohort (Build / Compete / Falsify / Synthesize):** If Cohort 1 only produced research, diagnosis, or designs and real implementation, benchmarking, or verification work remains, call `spawn_children` for Cohort 2 parallel builders/prototypes (or a `kind: "synthesizer"` + rival-model `kind: "falsifier"`) instead of writing the implementation solo in `a0`.',
-        '2. **Verify & Deliver:** If children already shipped complete, tested diffs/artifacts, inspect them via `inspect_branch`, compose complementary edits via `cherry_pick_branch` when helpful, or promote a verified child/`Synthesizer` branch directly via `propose_solution({ summary, source_agent_id })`.',
-      )
-    } else {
-      lines.push(
-        '',
-        `All child tracks have reported or settled${budgetSuffix}. Verify all claims against real files, diffs (\`inspect_branch\`), tests, builds, or artifacts, compose complementary changes across sibling branches via \`cherry_pick_branch\` when helpful, or promote a verified child branch directly via \`propose_solution({ summary, source_agent_id })\`.`,
-      )
-    }
+    lines.push(
+      '',
+      formatLeadCohortSettledGuidance({
+        header: `All child tracks have reported or settled${budgetSuffix}.`,
+        canSpawnNextCohort,
+      }),
+    )
   }
 
   return lines.join('\n')
