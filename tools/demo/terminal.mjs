@@ -133,17 +133,18 @@ export async function withRenderer(signal, work) {
   }
   try {
     signal.throwIfAborted()
-    return await work((bytes, theme = 'dark') => render(page, bytes, theme))
+    const renderFn = (bytes, theme = 'dark') => render(page, bytes, theme)
+    renderFn.createSession = (theme = 'dark') => createSession(page, theme)
+    return await work(renderFn)
   } finally {
     await browser.close()
   }
 }
 
-async function render(page, bytes, theme = 'dark') {
+async function createSession(page, theme = 'dark') {
   const colors = getExposureRawTokens(theme === 'light' ? 'light' : 'dark')
-  const text = await page.evaluate(
-    async (options) => {
-      // Each beat starts with a fresh PTY, so discard the previous screen too.
+  await page.evaluate(
+    (options) => {
       window.term?.dispose()
       const term = new window.Terminal({
         ...options.grid,
@@ -154,22 +155,52 @@ async function render(page, bytes, theme = 'dark') {
       })
       window.term = term
       term.open(document.body)
-      await new Promise((done) => term.write(Uint8Array.fromBase64(options.raw), done))
-      await new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)))
-      const buffer = term.buffer.active
-      const lines = Array.from({ length: term.rows }, (_, i) =>
-        buffer.getLine(buffer.viewportY + i).translateToString(true),
-      )
-      if (buffer.type !== 'alternate' || !lines[1].includes('SPRAWL') || !lines.at(-1).trim())
-        throw new Error('Missing the Sprawl top strip or bottom action rail')
-      return lines.join('\n') + '\n'
     },
     {
       grid,
       theme: { background: colors.Z0, foreground: colors.Z10 },
-      raw: bytes.toString('base64'),
     },
   )
-  const png = await page.locator('.xterm-screen').screenshot()
-  return { png, text }
+
+  const locator = page.locator('.xterm-screen')
+  return {
+    async write(bytes, { captureScreenshot = true } = {}) {
+      const text = await page.evaluate(
+        async (raw) => {
+          const term = window.term
+          if (!term) throw new Error('Terminal session disposed')
+          if (raw.length > 0) {
+            await new Promise((done) => term.write(Uint8Array.fromBase64(raw), done))
+          }
+          await new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)))
+          const buffer = term.buffer.active
+          const lines = Array.from({ length: term.rows }, (_, i) =>
+            buffer.getLine(buffer.viewportY + i).translateToString(true),
+          )
+          if (buffer.type !== 'alternate' || !lines[1].includes('SPRAWL') || !lines.at(-1).trim())
+            throw new Error('Missing the Sprawl top strip or bottom action rail')
+          return lines.join('\n') + '\n'
+        },
+        bytes.length > 0 ? bytes.toString('base64') : '',
+      )
+      const png = captureScreenshot ? await locator.screenshot({ animations: 'disabled' }) : null
+      return { png, text }
+    },
+    async dispose() {
+      await page.evaluate(() => {
+        window.term?.dispose()
+        window.term = undefined
+      })
+    },
+  }
+}
+
+async function render(page, bytes, theme) {
+  // Scripted beats each start a fresh PTY, so give each a fresh screen.
+  const session = await createSession(page, theme)
+  try {
+    return await session.write(bytes)
+  } finally {
+    await session.dispose()
+  }
 }

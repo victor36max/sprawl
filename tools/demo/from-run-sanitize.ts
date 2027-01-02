@@ -17,7 +17,7 @@ export type ReplayTabOption = 'chat' | 'findings' | 'dead-ends' | 'result'
 export type ReplayThemeOption = 'dark' | 'light'
 
 export const DEFAULT_REPLAY_DURATION_SECONDS = 30
-export const DEFAULT_REPLAY_MAX_FRAMES = 40
+export const DEFAULT_REPLAY_MAX_FRAMES = 600
 export const DEFAULT_REPLAY_THEME: ReplayThemeOption = 'dark'
 export const REPLAY_TAB_OPTIONS: readonly ReplayTabOption[] = [
   'chat',
@@ -317,7 +317,7 @@ function sanitizeUnknownValue(
   return sanitizedObj
 }
 
-function sanitizeStreamEntry(
+export function sanitizeStreamEntry(
   entry: StreamEntryView,
   sanitize: (text: string) => string,
 ): StreamEntryView {

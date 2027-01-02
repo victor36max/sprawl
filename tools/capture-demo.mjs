@@ -1,8 +1,10 @@
 // bun run demo --help. A bare bun tools/capture-demo.mjs still updates the site.
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { mergeAdjacentRenderedFrames, parseCapture, publish } from './demo/capture.ts'
-import { loadHistoricalRunReplay } from './demo/from-run.ts'
+import { VirtualTerminal } from '../src/tui/index.ts'
+import { createDemoPlayer } from './demo-run.ts'
+import { createVideoTimeline, parseCapture, publish } from './demo/capture.ts'
+import { formatHistoricalTranscript, loadHistoricalRunReplay } from './demo/from-run.ts'
 import { runCommand, withInterrupts } from './demo/process.mjs'
 import { capturePty, review, transcript, withRenderer } from './demo/terminal.mjs'
 import { encodeVideo } from './demo/video.ts'
@@ -56,46 +58,56 @@ async function capture(plan, signal) {
 
       if (plan.fromRun && replay && replaySelected) {
         const { still, video, out } = plan
-        const { theme } = plan.fromRun
+        const { theme, showFinished } = plan.fromRun
         videoName = replay.source.sanitizedRunId
-        const baseArgs = [
-          '--from-run',
-          replay.source.stateDbPath,
-          '--duration',
-          String(plan.fromRun.durationSeconds),
-          '--max-frames',
-          String(plan.fromRun.maxFrames),
-          '--theme',
-          theme,
-          ...(plan.fromRun.tab !== undefined ? ['--tab', plan.fromRun.tab] : []),
-          ...(plan.fromRun.redact ? ['--redact'] : []),
-          ...(plan.fromRun.showFinished ? ['--show-finished'] : []),
-        ]
         const frames = video ? replay.frames : [replaySelected]
-        const captured = []
-        for (const frame of frames) {
-          const args = [...baseArgs, '--frame', frame.id]
-          const bytes = await capturePty(args, home, signal, { theme })
-          const { png, text } = await render(bytes, theme)
-          console.log(
-            `${replay.source.sanitizedRunId}/${frame.id}   ${png.readUInt32BE(16)}×${png.readUInt32BE(20)}, ${bytes.length} PTY bytes`,
-          )
-          if (video) {
-            captured.push({ frame: png, text, durationMs: frame.durationMs })
+        const firstFrame = frames[0]
+        if (!firstFrame) throw new Error(`No frames to capture for ${replay.source.runId}`)
+
+        const terminal = new VirtualTerminal({ columns: 128, rows: 42 })
+        const { app, update } = createDemoPlayer(firstFrame, terminal, {
+          historical: true,
+          theme,
+          showFinished,
+          truecolor: true,
+        })
+        const session = await render.createSession(theme)
+        const timeline = createVideoTimeline()
+        let lastPng
+        try {
+          app.start()
+          for (const [i, frame] of frames.entries()) {
+            signal.throwIfAborted()
+            if (i > 0) update(frame)
+            app.tui.renderNow()
+            const delta = terminal.getCombinedOutput()
+            terminal.clearWrites()
+            const changed = timeline.append(app.tui.getScreenLines().join('\n'), frame.durationMs)
+            if (changed || delta.length > 0) {
+              const { png } = await session.write(Buffer.from(delta), {
+                captureScreenshot: changed,
+              })
+              if (png) {
+                lastPng = png
+                if (video) writeFileSync(join(home, `${timeline.durations.length - 1}.png`), png)
+              }
+            }
+            if (still && frame === replaySelected) {
+              const base = join(out, videoName)
+              files.set(base + '.png', lastPng)
+              files.set(base + '.txt', formatHistoricalTranscript(replay, frame.state))
+            }
+            if (i === 0 || i === frames.length - 1 || (i + 1) % 60 === 0) {
+              console.log(
+                `${videoName}  frame ${i + 1}/${frames.length} (${frame.id}, ${timeline.durations.length} rendered)`,
+              )
+            }
           }
-          if (still && frame === replaySelected) {
-            const base = join(out, replay.source.sanitizedRunId)
-            files.set(base + '.png', png)
-            files.set(base + '.txt', await transcript(args, home, signal, { theme }))
-          }
+        } finally {
+          app.stop(false)
+          await session.dispose()
         }
-        if (video) {
-          const merged = mergeAdjacentRenderedFrames(captured)
-          for (const [i, entry] of merged.entries()) {
-            writeFileSync(join(home, `${i}.png`), entry.frame)
-          }
-          videoDurations = merged.map((entry) => entry.durationMs)
-        }
+        videoDurations = timeline.durations
         return
       }
 

@@ -1,7 +1,7 @@
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { expect, it } from 'vitest'
-import { mergeAdjacentRenderedFrames, parseCapture, publish } from './capture'
+import { createVideoTimeline, parseCapture, publish } from './capture'
 import { scenarios } from './catalog'
 
 it('keeps the site opt-in and the launcher independent of scenario selection', () => {
@@ -62,7 +62,7 @@ it('parses --from-run options with defaults and explicit overrides', () => {
     fromRun: {
       input: 'my-run-123',
       durationSeconds: 30,
-      maxFrames: 40,
+      maxFrames: 600,
       theme: 'dark',
       redact: false,
       showFinished: false,
@@ -107,18 +107,13 @@ it('parses --from-run options with defaults and explicit overrides', () => {
 })
 
 it('merges adjacent identical rendered frames while summing their durationMs', () => {
-  const merged = mergeAdjacentRenderedFrames([
-    { frame: 'png-0', text: 'screen-A', durationMs: 400 },
-    { frame: 'png-1', text: 'screen-A', durationMs: 350 },
-    { frame: 'png-2', text: 'screen-B', durationMs: 1200 },
-    { frame: 'png-3', text: 'screen-A', durationMs: 500 },
-    { frame: 'png-4', text: 'screen-A', durationMs: 3500 },
-  ])
-  expect(merged).toEqual([
-    { frame: 'png-0', durationMs: 750 },
-    { frame: 'png-2', durationMs: 1200 },
-    { frame: 'png-3', durationMs: 4000 },
-  ])
+  const timeline = createVideoTimeline()
+  expect(timeline.append('screen-A', 400)).toBe(true)
+  expect(timeline.append('screen-A', 350)).toBe(false)
+  expect(timeline.append('screen-B', 1200)).toBe(true)
+  expect(timeline.append('screen-A', 500)).toBe(true)
+  expect(timeline.append('screen-A', 3500)).toBe(false)
+  expect(timeline.durations).toEqual([750, 1200, 4000])
 })
 
 it.each([

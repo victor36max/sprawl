@@ -35,19 +35,21 @@ import {
   REPLAY_THEME_OPTIONS,
   sanitizeExposureState,
   sanitizeRunFilename,
+  sanitizeStreamEntry,
   type PathSanitizerOptions,
   type ReplayTabOption,
   type ReplayThemeOption,
 } from './from-run-sanitize'
 import {
   buildAgentLifecycles,
-  coalesceKeyframes,
+  buildFastForwardKeyframes,
   collectTimelineCandidates,
   computeRunBounds,
   parseAgentJsonlLog,
   parseTimestampMs,
   reconstructAgentAtTime,
   type AgentLifecycle,
+  type FastForwardOptions,
   type KeyframeKind,
   type LoadedHistoricalRun,
   type PacedKeyframe,
@@ -56,7 +58,7 @@ import {
 } from './from-run-timeline'
 
 export {
-  coalesceKeyframes,
+  buildFastForwardKeyframes,
   createPathSanitizer,
   DEFAULT_REPLAY_DURATION_SECONDS,
   DEFAULT_REPLAY_MAX_FRAMES,
@@ -68,6 +70,7 @@ export {
   REPLAY_THEME_OPTIONS,
   sanitizeExposureState,
   sanitizeRunFilename,
+  type FastForwardOptions,
   type KeyframeKind,
   type PacedKeyframe,
   type PathSanitizerOptions,
@@ -401,6 +404,24 @@ function projectSnapshots(
   let latestDeliverableProposalId: string | null = null
   let hasActiveDeliverable = false
 
+  // Reuse sanitized entries across snapshots. Sort each log once so a late
+  // record cannot hide an earlier one behind the time cutoff.
+  const streams = new Map(
+    Array.from(
+      data.agentLogs,
+      ([id, log]) =>
+        [
+          id,
+          log.streamSamples
+            .toSorted((a, b) => a.timestampMs - b.timestampMs)
+            .map(({ timestampMs, entry }) => ({
+              timestampMs,
+              entry: sanitizeStreamEntry(entry, options.sanitize),
+            })),
+        ] as const,
+    ),
+  )
+
   for (let frameIdx = 0; frameIdx < keyframes.length; frameIdx += 1) {
     const kf = keyframes[frameIdx]
     if (!kf) continue
@@ -600,14 +621,29 @@ function projectSnapshots(
           latestDeliverableProposalId = proposalId
         }
         hasActiveDeliverable = true
-      } else if (event.kind === 'follow_up_started') {
-        latestDeliverableProposalId = null
+      } else if (
+        event.kind === 'follow_up_started' ||
+        event.kind === 'human_message_woke' ||
+        event.kind === 'human_message_queued' ||
+        event.kind === 'human_message_steered' ||
+        event.kind === 'human_steered' ||
+        event.kind === 'agent_interrupted' ||
+        event.kind === 'children_spawned' ||
+        (event.kind === 'agent_spawned' && (event.payload['agentId'] ?? event.agentId) !== 'a0')
+      ) {
         hasActiveDeliverable = false
+        if (event.kind === 'follow_up_started') {
+          latestDeliverableProposalId = null
+        }
       }
     }
 
     const effectiveRunStatus: RunStatus = isFinalFrame ? data.run.status : 'running'
-    const effectiveWinnerId = isFinalFrame ? data.run.winnerProposalId : latestDeliverableProposalId
+    const effectiveWinnerId = isFinalFrame
+      ? (data.run.winnerProposalId ?? latestDeliverableProposalId)
+      : hasActiveDeliverable
+        ? latestDeliverableProposalId
+        : null
     updateRunStmt.run(effectiveRunStatus, effectiveWinnerId, isoT, data.run.id)
 
     const currentRun = memStore.getRun(data.run.id)
@@ -619,12 +655,9 @@ function projectSnapshots(
 
     const streamEntries: StreamEntryView[] = []
     for (const agent of projected.agents) {
-      const log = data.agentLogs.get(agent.id)
-      if (!log) continue
-      for (const sample of log.streamSamples) {
-        if (sample.timestampMs <= t || isFinalFrame) {
-          streamEntries.push(sample.entry)
-        }
+      for (const sample of streams.get(agent.id) ?? []) {
+        if (!isFinalFrame && sample.timestampMs > t) break
+        streamEntries.push(sample.entry)
       }
     }
 
@@ -676,11 +709,15 @@ function projectSnapshots(
       liveNodes,
       elapsedLabel: formatElapsedLabel(Math.max(0, t - runStartMs)),
       agents: agentsWithActivity,
-      streamEntries,
+      streamEntries: [],
       ...(completion !== undefined && completion !== null ? { completion } : {}),
     }
 
-    const sanitizedState = sanitizeExposureState(rawState, options.sanitize)
+    const sanitizedBase = sanitizeExposureState(rawState, options.sanitize)
+    const sanitizedState: ExposureState = {
+      ...sanitizedBase,
+      streamEntries,
+    }
 
     let tab: InspectorTab
     if (options.tab !== undefined) {
@@ -741,7 +778,12 @@ export function loadHistoricalRunReplay(options: HistoricalReplayOptions): Histo
   const { startMs, endMs } = computeRunBounds(data)
   const lifecycles = buildAgentLifecycles(data, startMs, endMs)
   const candidates = collectTimelineCandidates(data, lifecycles, startMs, endMs)
-  const keyframes = coalesceKeyframes(candidates, { maxFrames, durationSeconds })
+  const keyframes = buildFastForwardKeyframes(candidates, {
+    runStartMs: startMs,
+    runEndMs: endMs,
+    durationSeconds,
+    maxFrames,
+  })
 
   const allSnapshots = projectSnapshots(source, data, lifecycles, keyframes, startMs, endMs, {
     ...(options.tab !== undefined ? { tab: options.tab } : {}),

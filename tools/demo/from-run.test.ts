@@ -23,7 +23,7 @@ import {
 import type { ExposureState } from '@/tui/index'
 import { WINNER_PATCH_FILENAME } from '@/workspace/index'
 import {
-  coalesceKeyframes,
+  buildFastForwardKeyframes,
   createPathSanitizer,
   formatHistoricalTranscript,
   loadHistoricalRunReplay,
@@ -555,7 +555,7 @@ describe('createPathSanitizer & sanitizeRunFilename', () => {
   })
 })
 
-describe('coalesceKeyframes', () => {
+describe('buildFastForwardKeyframes', () => {
   it('honors --max-frames, retains structural milestones, and scales durations in 50ms multiples', () => {
     const base = Date.parse('2026-11-15T10:00:00.000Z')
     const candidates: TimelineCandidate[] = [
@@ -576,7 +576,12 @@ describe('coalesceKeyframes', () => {
       })
     }
 
-    const frames = coalesceKeyframes(candidates, { maxFrames: 12, durationSeconds: 20 })
+    const frames = buildFastForwardKeyframes(candidates, {
+      runStartMs: base,
+      runEndMs: base + 180_000,
+      maxFrames: 12,
+      durationSeconds: 20,
+    })
     expect(frames.length).toBeLessThanOrEqual(12)
     expect(frames.length).toBe(12)
 
@@ -602,19 +607,15 @@ describe('coalesceKeyframes', () => {
     expect(closing?.durationMs).toBeGreaterThanOrEqual(3_000)
     expect(closing?.durationMs).toBeLessThanOrEqual(4_000)
 
-    // Milestones should hold longer than activity ticks
-    const tickDurations = frames.filter((f) => f.kind === 'activity_tick').map((f) => f.durationMs)
-    const milestoneDurations = frames
-      .filter((f) => f.kind === 'dead_end' || f.kind === 'falsifier')
-      .map((f) => f.durationMs)
-    expect(Math.min(...milestoneDurations)).toBeGreaterThan(Math.max(...tickDurations))
+    const body = frames.slice(0, -1).map((f) => f.durationMs)
+    expect(Math.max(...body) - Math.min(...body)).toBeLessThanOrEqual(50)
   })
 
-  it('anchors micro-burst coalescing to burst start so dense <=1.5s ticks do not swallow later milestones', () => {
+  it('keeps a steady clock through dense activity and labels the milestones crossed', () => {
     const base = Date.parse('2026-11-15T10:30:00.000Z')
     const candidates: TimelineCandidate[] = [{ timestampMs: base, kind: 'opening', priority: 100 }]
 
-    // Emit dense activity ticks every 1,000ms (<= BURST_WINDOW_MS of 1,500ms) for 15 seconds,
+    // Emit activity ticks every second for 15 seconds,
     // interleaved with structural milestones at 3s, 6s, 9s, 12s, and 14s.
     for (let sec = 1; sec <= 15; sec += 1) {
       candidates.push({
@@ -632,11 +633,18 @@ describe('coalesceKeyframes', () => {
       { timestampMs: base + 16_000, kind: 'final_result', priority: 100 },
     )
 
-    const frames = coalesceKeyframes(candidates, { maxFrames: 20, durationSeconds: 20 })
+    const frames = buildFastForwardKeyframes(candidates, {
+      runStartMs: base,
+      runEndMs: base + 16_000,
+      maxFrames: 20,
+      durationSeconds: 20,
+    })
     const kinds = frames.map((f) => f.kind)
 
-    // Without burstStartMs anchoring, single-linkage chaining would collapse the entire middle into 1 frame.
-    expect(frames.length).toBeGreaterThanOrEqual(8)
+    expect(frames).toHaveLength(20)
+    frames.forEach((frame, i) => {
+      expect(frame.timestampMs - base).toBeCloseTo((16_000 * i) / 19, -1)
+    })
     expect(kinds).toContain('opening')
     expect(kinds).toContain('cohort_spawn')
     expect(kinds).toContain('dead_end')
@@ -645,6 +653,74 @@ describe('coalesceKeyframes', () => {
     expect(kinds).toContain('elite_or_composed')
     expect(kinds).toContain('activity_tick')
     expect(kinds.at(-1)).toBe('final_result')
+  })
+
+  it.each([
+    { maxFrames: 1, durationSeconds: 30, end: 10_000, expected: [30_000] },
+    { maxFrames: 600, durationSeconds: 0.12, end: 10_000, expected: [50, 50] },
+    { maxFrames: 600, durationSeconds: 30, end: 0, expected: [30_000] },
+    { maxFrames: 3, durationSeconds: 8, end: 10_000, expected: [2_500, 2_500, 3_000] },
+  ])(
+    'preserves the final state and duration with $maxFrames frames over $durationSeconds seconds',
+    ({ maxFrames, durationSeconds, end, expected }) => {
+      const frames = buildFastForwardKeyframes([], {
+        runStartMs: 0,
+        runEndMs: end,
+        maxFrames,
+        durationSeconds,
+      })
+      expect(frames.map((f) => f.durationMs)).toEqual(expected)
+      expect(frames.at(-1)).toMatchObject({ kind: 'final_result', timestampMs: end })
+    },
+  )
+
+  it('shows a checkpoint even when work resumes one millisecond later', () => {
+    const frames = buildFastForwardKeyframes(
+      [
+        { timestampMs: 100_000, kind: 'deliverable', priority: 95 },
+        { timestampMs: 100_001, kind: 'user_interaction', priority: 86 },
+      ],
+      { runStartMs: 0, runEndMs: 200_000, durationSeconds: 30, maxFrames: 600 },
+    )
+    expect(frames.filter((f) => f.timestampMs === 100_000).length).toBeGreaterThanOrEqual(5)
+  })
+
+  it('builds continuous 20fps fast-forward frames with smooth idle-gap compression', () => {
+    const base = Date.parse('2027-01-02T10:00:00.000Z')
+    const candidates: TimelineCandidate[] = [
+      { timestampMs: base, kind: 'opening', priority: 100 },
+      { timestampMs: base + 10_000, kind: 'cohort_spawn', priority: 90 },
+      { timestampMs: base + 60_000, kind: 'deliverable', priority: 95 },
+      // 15-minute human-away idle gap
+      { timestampMs: base + 960_000, kind: 'user_interaction', priority: 86 },
+      { timestampMs: base + 975_000, kind: 'cohort_spawn', priority: 90 },
+      { timestampMs: base + 1_020_000, kind: 'deliverable', priority: 95 },
+      { timestampMs: base + 1_020_000, kind: 'final_result', priority: 100 },
+    ]
+
+    const frames = buildFastForwardKeyframes(candidates, {
+      runStartMs: base,
+      runEndMs: base + 1_020_000,
+      durationSeconds: 30,
+      maxFrames: 600,
+    })
+
+    // 27s active body at 20 fps (540 × 50ms) + 1 closing hold frame (3000ms) = 541 frames
+    expect(frames.length).toBe(541)
+    expect(frames.reduce((sum, f) => sum + f.durationMs, 0)).toBe(30_000)
+    expect(frames[0]?.timestampMs).toBe(base)
+    expect(frames.at(-1)?.timestampMs).toBe(base + 1_020_000)
+    expect(frames.at(-1)?.durationMs).toBe(3_000)
+    for (let i = 0; i < frames.length - 1; i += 1) {
+      expect(frames[i]?.durationMs).toBe(50)
+      expect(frames[i + 1]!.timestampMs).toBeGreaterThanOrEqual(frames[i]!.timestampMs)
+    }
+
+    // Idle 15-minute gap (88% of wall clock) should occupy far less than half of active video frames
+    const idleFrames = frames.filter(
+      (f) => f.timestampMs > base + 60_000 && f.timestampMs < base + 960_000,
+    )
+    expect(idleFrames.length).toBeLessThan(260)
   })
 })
 
@@ -800,7 +876,14 @@ describe('loadHistoricalRunReplay', () => {
     expect(chatTabPlan.frames.every((f) => f.tab === 'channel')).toBe(true)
   })
 
-  it('resets deliverable camera state on follow_up_started so follow-up frames return to Chat before the next deliverable', () => {
+  it.each([
+    'follow_up_started',
+    'human_message_woke',
+    'human_message_queued',
+    'human_message_steered',
+    'children_spawned',
+    'agent_spawned',
+  ] as const)('returns to Chat on %s and shows the latest checkpoint at the end', (kind) => {
     const projectDir = makeTempDir('sprawl-followup-')
     const runId = 'follow-up-camera-run'
     const runDir = createRunDirectory(runId, {
@@ -860,8 +943,13 @@ describe('loadHistoricalRunReplay', () => {
     store.appendEvent({
       runId: run.id,
       agentId: 'a0',
-      kind: 'follow_up_started',
-      payload: { message: 'Also add regression tests' },
+      kind,
+      payload:
+        kind === 'agent_spawned'
+          ? { agentId: 'a1' }
+          : kind === 'children_spawned'
+            ? { childIds: ['a1'] }
+            : { message: 'Also add regression tests' },
     })
     store.postChannelMessage({
       runId: run.id,
@@ -888,7 +976,9 @@ describe('loadHistoricalRunReplay', () => {
       agentId: 'a0',
       summary: 'Wave 2 deliverable with regression tests',
     })
-    store.setRunWinnerProposal(run.id, p2.id)
+    // A cancelled Run can have a delivered checkpoint without a stored winner.
+    const outcome = kind === 'human_message_woke' ? 'cancelled' : 'completed'
+    if (outcome === 'completed') store.setRunWinnerProposal(run.id, p2.id)
     store.appendEvent({
       runId: run.id,
       agentId: 'a0',
@@ -896,13 +986,16 @@ describe('loadHistoricalRunReplay', () => {
       payload: { proposalId: p2.id, agentId: 'a0' },
     })
     setSec(120)
-    store.transitionAgentStatus('a0', 'completed')
-    store.updateRunStatus(run.id, 'completed')
+    store.transitionAgentStatus('a0', outcome)
+    store.updateRunStatus(run.id, outcome)
     store.appendEvent({
       runId: run.id,
       agentId: 'a0',
       kind: 'run_finished',
-      payload: { stopReason: 'deliverable_promoted' },
+      payload: {
+        outcome,
+        stopReason: outcome === 'completed' ? 'deliverable_promoted' : 'Interrupted by SIGINT',
+      },
     })
 
     const plan = loadHistoricalRunReplay({
@@ -928,7 +1021,9 @@ describe('loadHistoricalRunReplay', () => {
 
     const finalFrame = plan.frames.at(-1)
     expect(finalFrame?.tab).toBe('result')
+    expect(finalFrame?.state.status).toBe(outcome)
     expect(finalFrame?.state.completion?.winnerProposalId).toBe(p2.id)
+    expect(finalFrame?.state.completion?.winnerSummary).toContain('Wave 2')
   })
 
   it('transitions folded descendant agents to completed mid-replay via branch_completed completedAgentIds', () => {

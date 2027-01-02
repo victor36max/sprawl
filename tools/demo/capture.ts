@@ -17,7 +17,7 @@ import {
 const help = `Capture a simulated or historical Run in the Sprawl TUI. No agents are invoked.
 
 bun run demo [--scenario NAME] [--format png|mp4|both] [--frame ID] [--out DIR]
-bun run demo --from-run <run-id|path> [--format png|mp4|both] [--duration 30] [--max-frames 40]
+bun run demo --from-run <run-id|path> [--format png|mp4|both] [--duration 30] [--max-frames 600]
              [--tab chat|findings|dead-ends|result] [--theme dark|light] [--redact]
              [--show-finished] [--out DIR]
 bun run demo --list
@@ -29,7 +29,7 @@ bun run demo --list
   --frame ID           Pick the still and transcript (default final frame).
                        The video always covers the entire Run.
   --duration SECONDS   Target timelapse length for --from-run (default 30).
-  --max-frames N       Maximum keyframes for --from-run (default 40).
+  --max-frames N       Maximum fast-forward frames for --from-run (default 600; 20 fps for 30s).
   --tab TAB            Override camera tab: chat, findings, dead-ends, or result.
   --theme THEME        TUI appearance: dark (default) or light.
   --redact             Apply stricter repo/project path redaction (home paths always -> ~).
@@ -52,31 +52,22 @@ export interface FromRunCaptureConfig {
   readonly frameId?: string
 }
 
-export interface MergedVideoFrame<T> {
-  readonly frame: T
-  readonly durationMs: number
-}
-
-export function mergeAdjacentRenderedFrames<T>(
-  entries: readonly { readonly frame: T; readonly text: string; readonly durationMs: number }[],
-): MergedVideoFrame<T>[] {
-  const merged: MergedVideoFrame<T>[] = []
-  let previousText: string | undefined
-  for (const entry of entries) {
-    if (entry.text === previousText && merged.length > 0) {
-      const last = merged[merged.length - 1]
-      if (last) {
-        merged[merged.length - 1] = {
-          frame: last.frame,
-          durationMs: last.durationMs + entry.durationMs,
-        }
-      }
-      continue
+// Only retain timings and the latest screen. Each new PNG goes straight to
+// the encoder's scratch directory, even on long Runs.
+export function createVideoTimeline() {
+  const durations: number[] = []
+  let previous: string | undefined
+  function append(screen: string, durationMs: number): boolean {
+    if (screen === previous) {
+      const last = durations.length - 1
+      durations[last] = durations[last]! + durationMs
+      return false
     }
-    previousText = entry.text
-    merged.push({ frame: entry.frame, durationMs: entry.durationMs })
+    previous = screen
+    durations.push(durationMs)
+    return true
   }
-  return merged
+  return { durations, append }
 }
 
 function listScenarios() {

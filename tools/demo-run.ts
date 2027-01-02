@@ -41,6 +41,7 @@ export interface Snapshot {
 }
 
 export interface ShowDemoOptions {
+  readonly truecolor?: boolean
   readonly historical?: boolean
   readonly theme?: ReplayThemeOption
   readonly showFinished?: boolean
@@ -237,21 +238,18 @@ export function checkHistoricalFrame(app: ExposureRecordTui) {
   assert((lines.at(-1) ?? '').trim().length > 0, 'Missing bottom action rail on rendered screen')
 }
 
-export function show(
-  frames: readonly Snapshot[],
+// Both interactive playback and offline capture drive the same dashboard.
+export function createDemoPlayer(
+  first: Snapshot,
   terminal: Terminal,
-  play: boolean,
-  ready?: string,
   options?: ShowDemoOptions,
+  onPauseOrQuit?: () => void,
 ) {
-  const first = play ? frames[0] : frames.at(-1)
-  assert(first)
   const historical = options?.historical === true
   const forceShowFinished = historical ? options?.showFinished === true : true
   const themeMode: ReplayThemeOption = options?.theme ?? DEFAULT_REPLAY_THEME
   const initialTab: InspectorTab = first.tab ?? 'findings'
   let now = first.now
-  let timer: NodeJS.Timeout | undefined
   const app = new ExposureRecordTui({
     state: first.state,
     terminal,
@@ -259,17 +257,15 @@ export function show(
     initialNarrowPane: initialTab,
     nowMs: () => now,
     reducedMotion: true,
-    themeOptions: { mode: themeMode },
+    themeOptions: {
+      mode: themeMode,
+      ...(options?.truecolor ? { color: 'truecolor' as const } : {}),
+    },
     deferShutdownSummary: true,
-    actions: { onPauseOrQuit: () => clearTimeout(timer) },
+    actions: onPauseOrQuit ? { onPauseOrQuit } : {},
   })
 
-  function advance(index: number) {
-    const frame = frames[index]
-    if (!frame) {
-      app.stop(false)
-      return
-    }
+  function update(frame: Snapshot) {
     now = frame.now
     app.updateState(frame.state)
     if (frame.tab !== undefined) {
@@ -283,7 +279,6 @@ export function show(
     if (forceShowFinished && !app.isShowingFinishedAgents()) {
       app.toggleShowFinishedAgents()
     }
-    timer = setTimeout(advance, frame.durationMs, index + 1)
   }
 
   if (forceShowFinished && !app.isShowingFinishedAgents()) {
@@ -293,6 +288,32 @@ export function show(
     app.scrollInspectorToStart()
   }
   app.focusNav()
+  return { app, update }
+}
+
+export function show(
+  frames: readonly Snapshot[],
+  terminal: Terminal,
+  play: boolean,
+  ready?: string,
+  options?: ShowDemoOptions,
+) {
+  const first = play ? frames[0] : frames.at(-1)
+  assert(first)
+  const historical = options?.historical === true
+  let timer: NodeJS.Timeout | undefined
+  const { app, update } = createDemoPlayer(first, terminal, options, () => clearTimeout(timer))
+
+  function advance(index: number) {
+    const frame = frames[index]
+    if (!frame) {
+      app.stop(false)
+      return
+    }
+    update(frame)
+    timer = setTimeout(advance, frame.durationMs, index + 1)
+  }
+
   try {
     app.start()
     if (ready) {

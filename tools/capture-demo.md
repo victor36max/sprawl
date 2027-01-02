@@ -39,15 +39,15 @@ bun tools/demo-run.ts --from-run <run-id|path> --play
 # Reading-order plain-text transcript
 bun tools/demo-run.ts --from-run <run-id|path> --transcript
 
-# Capture PNG, transcript, and event-weighted timelapse MP4
+# Capture PNG, transcript, and fast-forward MP4
 bun run demo --from-run <run-id|path> --format both --out dist/replays
 ```
 
 Options for `--from-run` (mutually exclusive with `--scenario`):
 
-- `--duration <seconds>` — Target timelapse length (default `30`). Quiet gaps compress to short ticks (`~250–400ms`), milestones hold `~800–2000ms`, and the closing `[5] Result` holds `~3.5s`, rounded to multiples of `50ms` for 20 fps.
-- `--max-frames <N>` — Upper bound on captured keyframes (default `40`). Structural milestones (opening, cohort spawns, `#dead-ends`, `Falsifier` verdicts, user steers / `ask_user`, `Composed` / `Elite`, final `[5] Result`) are retained first while intermediate JSONL token/activity ticks fill remaining slots.
-- `--tab <chat|findings|dead-ends|result>` — Optional camera override. Defaults to a calm single-track camera: `[1] Chat` auto-scrolled to the latest message/beat, then switching to the top of `[5] Result` when `a0` delivers.
+- `--duration <seconds>` — Target length (default `30`), rounded to the nearest 50 ms. The replay advances at up to 20 fps and shortens gaps longer than 15 seconds. With at least 8 seconds and 3 frames available, it holds the final screen for 3 seconds.
+- `--max-frames <N>` — Limit dashboard updates (default `600`). The default 30-second video uses 540 updates and one final hold. For longer videos, increase the limit to 20 times the duration in seconds to keep the same pace of updates.
+- `--tab <chat|findings|dead-ends|result>` — Override the camera. By default, the replay follows the latest message in `[1] Chat`, shows `[5] Result` at each Lead checkpoint and returns to Chat when a follow-up or new Cohort starts.
 - `--theme <dark|light>` — Dashboard appearance (default `dark`).
 - `--show-finished` — Keep finished branches expanded during active replay frames (default `false`, matching the live TUI auto-hide behavior behind `▸ N finished`).
 - `--redact` — Apply stricter repo/project path redaction (`<repo>` / `<path>`). Home paths (`/Users/<name>`, `/home/<name>`) are always sanitized to `~` by default.
@@ -76,7 +76,7 @@ bun run smoke:demo
 
 This opt-in check renders checkout in a temporary directory, compares its transcript with the published one and checks the media with `ffprobe` and `ffmpeg`. It samples each scene for a visible logo, Agent Tree, Finding and bottom controls, checks that the panes change and compares the final scene with the PNG. It removes its temporary files on exit. Regular tests need no browser or video tools.
 
-The capture runs the real TUI in a 128×42 truecolor pseudo-terminal and sends its output to xterm.js in headless Chrome at 2×. Font fallback can change pixels across machines. Inspect the full image and watch the video before publishing. If capture reports clipped content, shorten the Agent label or Finding and preview that frame again.
+Scripted captures run the TUI in a pseudo-terminal. Historical replays keep one virtual terminal open for the entire Run. Both send 128×42 truecolor output to xterm.js in headless Chrome at 2×. Font fallback can change pixels across machines. Inspect the full image and watch the video before publishing. If capture reports clipped content, shorten the Agent label or Finding and preview that frame again.
 
 ## Refresh the published example
 

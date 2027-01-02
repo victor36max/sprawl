@@ -101,8 +101,8 @@ export interface ReconstructedAgentSnapshot {
 }
 
 const FRAME_STEP_MS = 50
-const BURST_WINDOW_MS = 1_500
-const CLOSING_HOLD_MS = 3_500
+const CLOSING_HOLD_MS = 3_000
+const ACTIVE_GAP_MS = 15_000
 const MAX_REPLAY_STREAM_ENTRIES_PER_AGENT = 500
 
 const KEYFRAME_PRIORITY: Readonly<Record<KeyframeKind, number>> = {
@@ -116,19 +116,6 @@ const KEYFRAME_PRIORITY: Readonly<Record<KeyframeKind, number>> = {
   elite_or_composed: 85,
   major_message: 80,
   activity_tick: 40,
-}
-
-const KEYFRAME_BASE_HOLD_MS: Readonly<Record<KeyframeKind, number>> = {
-  opening: 1_200,
-  final_result: CLOSING_HOLD_MS,
-  deliverable: 1_700,
-  cohort_spawn: 1_100,
-  dead_end: 1_300,
-  falsifier: 1_300,
-  user_interaction: 1_300,
-  elite_or_composed: 1_200,
-  major_message: 950,
-  activity_tick: 300,
 }
 
 const KEYFRAME_SLUG: Readonly<Record<KeyframeKind, string>> = {
@@ -783,9 +770,9 @@ export function collectTimelineCandidates(
         add(ts, 'user_interaction')
         break
       case 'deliverable_ready':
-      case 'solution_proposed':
         add(ts, 'deliverable')
         break
+      case 'solution_proposed':
       case 'agent_failed':
       case 'deliverable_failed':
         add(ts, 'major_message')
@@ -820,10 +807,6 @@ export function collectTimelineCandidates(
       add(ts, 'user_interaction')
       continue
     }
-    if (metaKind === 'deliverable_ready') {
-      add(ts, 'deliverable')
-      continue
-    }
     if (channel?.kind === 'findings') {
       const sender = msg.senderAgentId !== null ? agentById.get(msg.senderAgentId) : undefined
       const isFalsifier =
@@ -832,9 +815,7 @@ export function collectTimelineCandidates(
       add(ts, isFalsifier ? 'falsifier' : 'major_message')
       continue
     }
-    if (metaKind === 'lead_reply') {
-      add(ts, 'major_message')
-    }
+    add(ts, metaKind === 'lead_reply' ? 'major_message' : 'activity_tick')
   }
 
   for (const question of data.userQuestions) {
@@ -847,284 +828,104 @@ export function collectTimelineCandidates(
   for (const elite of data.elites) {
     add(parseTimestampMs(elite.createdAt, runStartMs), 'elite_or_composed')
   }
+  // Only deliverable_ready events open Result. A proposal and its Chat message
+  // can precede the same checkpoint by milliseconds.
   for (const proposal of data.proposals) {
-    if (proposal.agentId === 'a0') {
-      add(parseTimestampMs(proposal.createdAt, runStartMs), 'deliverable')
-    }
+    add(parseTimestampMs(proposal.createdAt, runStartMs), 'activity_tick')
   }
-
-  let hasJsonlTicks = false
   for (const log of data.agentLogs.values()) {
-    for (const sample of log.usageSamples) {
-      hasJsonlTicks = true
-      add(sample.timestampMs, 'activity_tick')
-    }
-    for (const sample of log.statusSamples) {
-      if (sample.status === 'sleeping') {
-        hasJsonlTicks = true
-        add(sample.timestampMs, 'activity_tick')
-      }
+    for (const samples of [log.usageSamples, log.statusSamples, log.streamSamples]) {
+      for (const sample of samples) add(sample.timestampMs, 'activity_tick')
     }
   }
-
-  if (!hasJsonlTicks && runEndMs - runStartMs >= 6_000) {
-    const syntheticCount = Math.min(12, Math.max(2, Math.floor((runEndMs - runStartMs) / 15_000)))
-    for (let i = 1; i < syntheticCount; i += 1) {
-      const ts = runStartMs + Math.round(((runEndMs - runStartMs) * i) / syntheticCount)
-      add(ts, 'activity_tick')
-    }
-  }
-
   add(runEndMs, 'final_result')
   return candidates
 }
 
-function roundToStep(ms: number): number {
-  return Math.max(FRAME_STEP_MS, Math.round(ms / FRAME_STEP_MS) * FRAME_STEP_MS)
+export interface FastForwardOptions {
+  readonly runStartMs: number
+  readonly runEndMs: number
+  readonly durationSeconds: number
+  readonly maxFrames: number
 }
 
-export function coalesceKeyframes(
-  rawCandidates: readonly TimelineCandidate[],
-  options: { readonly maxFrames: number; readonly durationSeconds: number },
+// Preserve the pace of active work. Long silences consume progressively less
+// screen time, with an upper bound even when a Run is left overnight.
+function compressGap(ms: number): number {
+  if (ms <= ACTIVE_GAP_MS) return ms
+  return Math.min(80_000, ACTIVE_GAP_MS * (1 + Math.log(ms / ACTIVE_GAP_MS)))
+}
+
+export function buildFastForwardKeyframes(
+  candidates: readonly TimelineCandidate[],
+  options: FastForwardOptions,
 ): readonly PacedKeyframe[] {
-  const maxFrames = Math.max(1, Math.floor(options.maxFrames))
-  const targetTotalMs = roundToStep(Math.max(0.05, options.durationSeconds) * 1000)
-
-  if (rawCandidates.length === 0) {
-    return []
-  }
-
-  const sorted = [...rawCandidates].toSorted((a, b) => {
-    if (a.timestampMs !== b.timestampMs) {
-      return a.timestampMs - b.timestampMs
-    }
-    return b.priority - a.priority
-  })
-
-  // Step 1: Coalesce micro-bursts within BURST_WINDOW_MS anchored at burstStartMs
-  // so dense activity cannot chain across later milestones, while keeping opening/final anchors distinct.
-  const merged: TimelineCandidate[] = []
-  let burstStartMs = 0
-  for (const candidate of sorted) {
-    const prev = merged.at(-1)
-    if (!prev) {
-      merged.push(candidate)
-      burstStartMs = candidate.timestampMs
-      continue
-    }
-    const isSameTimestamp = candidate.timestampMs === prev.timestampMs
-    const keepSeparateDeliverable =
-      (candidate.kind === 'final_result' || candidate.kind === 'deliverable') &&
-      prev.kind !== 'final_result' &&
-      prev.kind !== 'deliverable' &&
-      !isSameTimestamp
-    const withinBurst = candidate.timestampMs - burstStartMs <= BURST_WINDOW_MS
-
-    if (isSameTimestamp || (withinBurst && !keepSeparateDeliverable && prev.kind !== 'opening')) {
-      const preferred = candidate.priority >= prev.priority ? candidate : prev
-      merged[merged.length - 1] = {
-        timestampMs: Math.max(prev.timestampMs, candidate.timestampMs),
-        kind: preferred.kind,
-        priority: Math.max(prev.priority, candidate.priority),
-      }
-    } else if (withinBurst && prev.kind === 'opening' && candidate.kind === 'activity_tick') {
-      continue
-    } else {
-      merged.push(candidate)
-      burstStartMs = candidate.timestampMs
-    }
-  }
-
-  const lastMerged = merged.at(-1)
-  if (lastMerged && lastMerged.kind !== 'final_result') {
-    merged[merged.length - 1] = {
-      ...lastMerged,
-      kind: 'final_result',
-      priority: KEYFRAME_PRIORITY.final_result,
-    }
-  }
-
-  // Step 2: Select up to maxFrames retaining anchors and structural milestones first.
-  let selected: TimelineCandidate[]
-  if (merged.length <= maxFrames) {
-    selected = merged
-  } else if (maxFrames === 1) {
-    const finalCandidate = merged.at(-1)
-    selected = finalCandidate ? [finalCandidate] : []
-  } else {
-    const first = merged[0]
-    const last = merged[merged.length - 1]
-    const middle = merged.slice(1, -1)
-
-    const milestones: Array<{ readonly idx: number; readonly item: TimelineCandidate }> = []
-    const ticks: Array<{ readonly idx: number; readonly item: TimelineCandidate }> = []
-    for (let i = 0; i < middle.length; i += 1) {
-      const item = middle[i]
-      if (!item) continue
-      if (item.priority >= KEYFRAME_PRIORITY.major_message) {
-        milestones.push({ idx: i, item })
-      } else {
-        ticks.push({ idx: i, item })
-      }
-    }
-
-    const budget = maxFrames - 2
-    const chosenIndices = new Set<number>()
-
-    if (milestones.length <= budget) {
-      for (const m of milestones) {
-        chosenIndices.add(m.idx)
-      }
-      const remainingSlots = budget - milestones.length
-      if (remainingSlots > 0 && ticks.length > 0) {
-        if (ticks.length <= remainingSlots) {
-          for (const t of ticks) {
-            chosenIndices.add(t.idx)
-          }
-        } else {
-          for (let slot = 0; slot < remainingSlots; slot += 1) {
-            const pick = Math.floor(((slot + 0.5) * ticks.length) / remainingSlots)
-            const picked = ticks[Math.min(ticks.length - 1, pick)]
-            if (picked) {
-              chosenIndices.add(picked.idx)
-            }
-          }
-        }
-      }
-    } else {
-      const byPriority = new Map<
-        number,
-        Array<{ readonly idx: number; readonly item: TimelineCandidate }>
-      >()
-      for (const m of milestones) {
-        const list = byPriority.get(m.item.priority)
-        if (list) list.push(m)
-        else byPriority.set(m.item.priority, [m])
-      }
-      const tiers = Array.from(byPriority.keys()).toSorted((a, b) => b - a)
-      for (const tier of tiers) {
-        const group = byPriority.get(tier) ?? []
-        const remaining = budget - chosenIndices.size
-        if (remaining <= 0) break
-        if (group.length <= remaining) {
-          for (const entry of group) {
-            chosenIndices.add(entry.idx)
-          }
-        } else {
-          for (let slot = 0; slot < remaining; slot += 1) {
-            const pick = Math.floor(((slot + 0.5) * group.length) / remaining)
-            const picked = group[Math.min(group.length - 1, pick)]
-            if (picked) {
-              chosenIndices.add(picked.idx)
-            }
-          }
-        }
-      }
-    }
-
-    const middleSelected = Array.from(chosenIndices)
-      .toSorted((a, b) => a - b)
-      .map((idx) => middle[idx])
-      .filter((item): item is TimelineCandidate => item !== undefined)
-
-    selected = [
-      ...(first ? [first] : []),
-      ...middleSelected,
-      ...(last && last !== first ? [last] : []),
-    ]
-  }
-
-  // Step 3: Event-weighted duration allocation (multiples of 50ms, landing on targetTotalMs).
-  const count = selected.length
-  if (count === 1) {
-    const only = selected[0]
-    if (!only) return []
+  const { runStartMs: start, runEndMs: end, maxFrames, durationSeconds } = options
+  const steps = Math.max(1, Math.round((durationSeconds * 1000) / FRAME_STEP_MS))
+  const closingSteps =
+    steps * FRAME_STEP_MS >= 8_000 && maxFrames >= 3 ? CLOSING_HOLD_MS / FRAME_STEP_MS : 0
+  const bodySteps = steps - closingSteps
+  const bodyCount = Math.min(bodySteps, maxFrames - (closingSteps ? 1 : 0))
+  const count = bodyCount + (closingSteps ? 1 : 0)
+  if (count === 1 || end <= start) {
     return [
       {
-        id: `01-${KEYFRAME_SLUG[only.kind]}`,
-        timestampMs: only.timestampMs,
-        kind: only.kind,
-        durationMs: targetTotalMs,
+        id: '01-result',
+        timestampMs: end,
+        kind: 'final_result',
+        durationMs: steps * FRAME_STEP_MS,
       },
     ]
   }
 
-  const rawWeights = selected.map((candidate, index) => {
-    const base = KEYFRAME_BASE_HOLD_MS[candidate.kind]
-    if (candidate.kind === 'activity_tick') {
-      const prevTs =
-        index > 0
-          ? (selected[index - 1]?.timestampMs ?? candidate.timestampMs)
-          : candidate.timestampMs
-      const gapSec = Math.max(0, (candidate.timestampMs - prevTs) / 1000)
-      return Math.min(400, 250 + Math.round(Math.log1p(gapSec) * 35))
-    }
-    return base
-  })
-
-  const canPinClosing = targetTotalMs >= 8_000 && count >= 3
-  const minTotalMs = count * FRAME_STEP_MS
-  const effectiveTargetMs = Math.max(minTotalMs, targetTotalMs)
-
-  const durations: number[] = Array.from({ length: count }, () => FRAME_STEP_MS)
-
-  if (canPinClosing) {
-    const closingBudget = Math.min(
-      CLOSING_HOLD_MS,
-      Math.max(FRAME_STEP_MS, effectiveTargetMs - (count - 1) * FRAME_STEP_MS),
-    )
-    const closingMs = roundToStep(closingBudget)
-    durations[count - 1] = closingMs
-
-    const bodyTargetMs = Math.max((count - 1) * FRAME_STEP_MS, effectiveTargetMs - closingMs)
-    const bodyWeightSum = rawWeights.slice(0, -1).reduce((sum, w) => sum + w, 0)
-    for (let i = 0; i < count - 1; i += 1) {
-      const weight = rawWeights[i] ?? 300
-      const scaled =
-        bodyWeightSum > 0 ? (weight / bodyWeightSum) * bodyTargetMs : bodyTargetMs / (count - 1)
-      durations[i] = roundToStep(scaled)
-    }
-  } else {
-    const totalWeight = rawWeights.reduce((sum, w) => sum + w, 0)
-    for (let i = 0; i < count; i += 1) {
-      const weight = rawWeights[i] ?? 300
-      const scaled =
-        totalWeight > 0 ? (weight / totalWeight) * effectiveTargetMs : effectiveTargetMs / count
-      durations[i] = roundToStep(scaled)
-    }
+  // Map recorded time onto a continuous playback clock. Use one interval per
+  // distinct timestamp, regardless of how many records describe that moment.
+  const milestones = new Map<number, TimelineCandidate>()
+  for (const candidate of candidates) {
+    const time = Math.max(start, Math.min(end, candidate.timestampMs))
+    const previous = milestones.get(time)
+    if (!previous || candidate.priority > previous.priority) milestones.set(time, candidate)
+  }
+  const times = [...new Set([start, ...milestones.keys(), end])].toSorted((a, b) => a - b)
+  const gaps = times.slice(1).map((time, i) => compressGap(time - times[i]!))
+  const checkpoints = times.filter((time) => milestones.get(time)?.kind === 'deliverable').length
+  // Give brief checkpoints a chance to appear even if a follow-up was immediate.
+  // Limit the extra time to a quarter of the playback body across all checkpoints.
+  const bodyMs = bodySteps * FRAME_STEP_MS
+  const flashMs = Math.min(250, bodyMs / (4 * Math.max(1, checkpoints)))
+  const flash =
+    (gaps.reduce((sum, gap) => sum + gap, 0) * flashMs) / (bodyMs - checkpoints * flashMs)
+  const clock = [0]
+  for (const [i, gap] of gaps.entries()) {
+    const isCheckpoint = milestones.get(times[i]!)?.kind === 'deliverable'
+    clock.push(clock[i]! + (isCheckpoint ? Math.max(flash, gap) : gap))
   }
 
-  let diff = effectiveTargetMs - durations.reduce((sum, d) => sum + d, 0)
-  let guard = 0
-  while (diff !== 0 && guard < 10_000) {
-    guard += 1
-    if (diff > 0) {
-      const idx = guard === 1 ? count - 1 : (guard - 2) % count
-      durations[idx] = (durations[idx] ?? FRAME_STEP_MS) + FRAME_STEP_MS
-      diff -= FRAME_STEP_MS
-    } else {
-      let bestIdx = -1
-      let bestVal = FRAME_STEP_MS
-      for (let i = 0; i < count; i += 1) {
-        const val = durations[i] ?? FRAME_STEP_MS
-        if (val > bestVal) {
-          bestVal = val
-          bestIdx = i
-        }
-      }
-      if (bestIdx === -1) {
-        break
-      }
-      durations[bestIdx] = bestVal - FRAME_STEP_MS
-      diff += FRAME_STEP_MS
+  // Walk forward once. The timestamp drives the full projection, while the
+  // highest-priority event crossed since the last frame only names the frame.
+  const frames: PacedKeyframe[] = []
+  const digits = Math.max(2, String(count).length)
+  let interval = 0
+  for (let i = 0; i < count; i++) {
+    const target = clock.at(-1)! * (i / (count - 1))
+    let label: TimelineCandidate | undefined
+    while (interval + 1 < gaps.length && clock[interval + 1]! <= target) {
+      interval++
+      const event = milestones.get(times[interval]!)
+      if (event && (!label || event.priority >= label.priority)) label = event
     }
+    const fraction = (target - clock[interval]!) / (clock[interval + 1]! - clock[interval]!)
+    const time = times[interval]! + fraction * (times[interval + 1]! - times[interval]!)
+    const final = i === count - 1
+    const kind = final ? 'final_result' : i === 0 ? 'opening' : (label?.kind ?? 'activity_tick')
+    // Round cumulative boundaries so capped frame counts retain the exact length.
+    const nextStep = final ? steps : Math.round(((i + 1) * bodySteps) / bodyCount)
+    frames.push({
+      id: `${String(i + 1).padStart(digits, '0')}-${KEYFRAME_SLUG[kind]}`,
+      timestampMs: final ? end : Math.floor(time),
+      kind,
+      durationMs: (nextStep - Math.round((i * bodySteps) / bodyCount)) * FRAME_STEP_MS,
+    })
   }
-
-  const padWidth = String(count).length < 2 ? 2 : String(count).length
-  return selected.map((candidate, index) => ({
-    id: `${String(index + 1).padStart(padWidth, '0')}-${KEYFRAME_SLUG[candidate.kind]}`,
-    timestampMs: candidate.timestampMs,
-    kind: candidate.kind,
-    durationMs: durations[index] ?? FRAME_STEP_MS,
-  }))
+  return frames
 }
