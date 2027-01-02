@@ -231,7 +231,11 @@ export class BottomActionRailComponent implements Component {
       return commit(leftSegs, rightSegs)
     }
 
-    if (this.statusNotice !== undefined && this.statusNotice.trim().length > 0) {
+    if (
+      !canFollowUpRun(state) &&
+      this.statusNotice !== undefined &&
+      this.statusNotice.trim().length > 0
+    ) {
       const noticeRight: readonly HitSegment<BottomRailAction>[] = [
         {
           text: `${theme.hotkey('c', true)} ${theme.style(breakpoint === 'narrow' ? 'Cfg' : 'Config', 'Z9')}`,

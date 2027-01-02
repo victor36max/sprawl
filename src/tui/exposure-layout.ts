@@ -980,21 +980,6 @@ export function resolveFavorActionDecision(
   return { kind: 'ignore' }
 }
 
-export function resolveStoryBeatClickNavigation(
-  state: ExposureState,
-  target: StoryBeatTarget,
-): { readonly agentId?: string; readonly pane?: NarrowPane } {
-  const matchedAgent =
-    target.agentId !== undefined && state.agents.some((agent) => agent.id === target.agentId)
-  const nextTab = target.tab ?? (target.kind === 'agent' && matchedAgent ? 'stream' : undefined)
-  const pane =
-    nextTab !== undefined && (nextTab !== 'result' || hasResultTab(state)) ? nextTab : undefined
-  return {
-    ...(matchedAgent && target.agentId !== undefined ? { agentId: target.agentId } : {}),
-    ...(pane !== undefined ? { pane } : {}),
-  }
-}
-
 export function createExposureViewportCalculators(params: {
   readonly getTotalRows: () => number
   readonly getTotalCols: () => number

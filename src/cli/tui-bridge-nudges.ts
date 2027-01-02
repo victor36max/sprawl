@@ -1,4 +1,3 @@
-import { saveBridgeGuardrailDefaults } from '@/cli/tui-bridge-settings'
 import { extractShortClockTime } from '@/cli/tui-projection'
 import {
   buildChatErrorNoticeMessage,
@@ -6,7 +5,6 @@ import {
   buildOptimisticTreeNudgeEchoMessage,
   buildTreeNudgeErrorNoticeMessage,
 } from '@/cli/tui-story-beats'
-import type { ConfigScope, ResolvedRunConfig } from '@/config/index'
 import type { SwarmOrchestrator } from '@/orchestrator/index'
 import type {
   ChannelMessageView,
@@ -207,19 +205,4 @@ export async function executeTuiWhiteboardAction(
     )
     host.reportActionError('postWhiteboardNote', error)
   }
-}
-
-export function saveTuiGuardrailDefaults(params: {
-  readonly scope: ConfigScope
-  readonly guardrails: {
-    readonly maxConcurrent: number
-    readonly maxAgents: number
-    readonly maxTimeMs?: number
-    readonly maxCost?: number
-  }
-  readonly config?: ResolvedRunConfig
-  readonly cwd?: string
-  readonly homeDir?: string
-}): string {
-  return saveBridgeGuardrailDefaults(params)
 }

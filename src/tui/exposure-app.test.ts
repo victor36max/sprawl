@@ -3673,6 +3673,93 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
       app.stop(false)
     }
   })
+
+  it('clears stale budget-exhausted railStatusNotice when run completes or selected branch becomes pruned/failed', () => {
+    const fullBudgetState = createRunningState({
+      totalNodes: 8,
+      maxAgents: 8,
+      agents: [
+        {
+          id: 'a0',
+          parentId: null,
+          depth: 0,
+          hypothesis: 'Lead coordinator',
+          harness: 'pi',
+          status: 'sleeping',
+          ageLabel: '4m',
+        },
+        {
+          id: 'a2',
+          parentId: 'a0',
+          depth: 1,
+          hypothesis: 'Versioned REST shadow router',
+          harness: 'codex',
+          status: 'running',
+          isLeading: true,
+          ageLabel: '2m',
+        },
+      ],
+    })
+
+    // 1. Terminal run transition at maxAgents clears notice and restores [f] Follow up a0 / [q] Quit
+    const term1 = new VirtualTerminal({ columns: 140, rows: 30 })
+    const app1 = new ExposureRecordTui({
+      state: fullBudgetState,
+      terminal: term1,
+      themeOptions: { color: 'truecolor' },
+    })
+    app1.start()
+    app1.focusNav()
+    app1.selectAgent('a2')
+    term1.sendInput('v')
+    expect(app1.getRailStatusNotice()).toContain('Budget full (8/8)')
+
+    app1.updateState({
+      ...fullBudgetState,
+      status: 'completed',
+      completion: {
+        outcome: 'completed',
+        winnerAgentId: 'a2',
+        winnerSummary: 'All checks passed.',
+        resumeCommand: 'sprawl resume run-test',
+      },
+    })
+    expect(app1.getRailStatusNotice()).toBeUndefined()
+    app1.tui.renderNow()
+    const completedRailPlain = stripTerminalSequences(app1.tui.getScreenLines().at(-1) ?? '')
+    expect(completedRailPlain).not.toContain('Budget full')
+    expect(completedRailPlain).toContain('Follow up a0')
+    expect(completedRailPlain).toContain('Quit')
+    app1.stop(false)
+
+    // 2. Selected branch transitioning to pruned or failed at maxAgents clears notice immediately
+    for (const nextStatus of ['pruned', 'failed'] as const) {
+      const term2 = new VirtualTerminal({ columns: 140, rows: 30 })
+      const app2 = new ExposureRecordTui({
+        state: fullBudgetState,
+        terminal: term2,
+        themeOptions: { color: 'truecolor' },
+      })
+      app2.start()
+      app2.focusNav()
+      app2.selectAgent('a2')
+      term2.sendInput('v')
+      expect(app2.getRailStatusNotice()).toContain('Budget full (8/8)')
+
+      app2.updateState({
+        ...fullBudgetState,
+        agents: fullBudgetState.agents.map((agent) =>
+          agent.id === 'a2' ? { ...agent, status: nextStatus } : agent,
+        ),
+      })
+      expect(app2.getRailStatusNotice()).toBeUndefined()
+      app2.tui.renderNow()
+      const railPlain = stripTerminalSequences(app2.tui.getScreenLines().at(-1) ?? '')
+      expect(railPlain).not.toContain('Budget full')
+      expect(railPlain).toContain('Pause')
+      app2.stop(false)
+    }
+  })
 })
 
 function clickNeedle(term: VirtualTerminal, lines: readonly string[], needle: string): void {

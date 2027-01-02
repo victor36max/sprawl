@@ -1,13 +1,9 @@
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import {
   executeTuiChallengeAction,
   executeTuiFavorAction,
   executeTuiPruneAction,
   executeTuiWhiteboardAction,
-  saveTuiGuardrailDefaults,
   type TuiBridgeNudgeHost,
   type TuiBridgeNudgeOrchestrator,
 } from '@/cli/tui-bridge-nudges'
@@ -51,17 +47,6 @@ const STUB_SEND_RESULT: SendHumanMessageResult = {
   message: STUB_MESSAGE,
   activeChildIds: [],
 }
-
-const tempDirs: string[] = []
-
-afterEach(() => {
-  while (tempDirs.length > 0) {
-    const dir = tempDirs.pop()
-    if (dir !== undefined) {
-      rmSync(dir, { recursive: true, force: true })
-    }
-  }
-})
 
 function makeHost(overrides: Partial<TuiBridgeNudgeOrchestrator> = {}) {
   const echoes: ChannelMessageView[] = []
@@ -184,7 +169,7 @@ describe('tui-bridge-nudges', () => {
     expect(notices).toEqual([])
   })
 
-  it('handles challenge/favor/whiteboard fallbacks and saves scoped guardrail defaults', async () => {
+  it('handles challenge/favor/whiteboard fallbacks and whiteboard errors', async () => {
     const sendHumanMessage = vi.fn(async (): Promise<SendHumanMessageResult> => STUB_SEND_RESULT)
     const steer = vi.fn(async (): Promise<MessageRecord> => STUB_MESSAGE)
 
@@ -207,15 +192,5 @@ describe('tui-bridge-nudges', () => {
     })
     await executeTuiWhiteboardAction(failWb.host, 'dead_end', 'oops', '/dead-end oops')
     expect(failWb.notices[0]?.body).toContain('Could not send to #dead-ends')
-
-    const dir = mkdtempSync(join(tmpdir(), 'sprawl-save-defaults-'))
-    tempDirs.push(dir)
-    const savedPath = saveTuiGuardrailDefaults({
-      scope: 'project',
-      guardrails: { maxConcurrent: 4, maxAgents: 16, maxTimeMs: 300_000, maxCost: 5 },
-      cwd: dir,
-      homeDir: dir,
-    })
-    expect(readFileSync(savedPath, 'utf8')).toContain('"maxAgents": 16')
   })
 })

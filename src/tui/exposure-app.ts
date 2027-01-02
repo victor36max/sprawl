@@ -86,6 +86,7 @@ import {
   formatCompletionBanner,
   hasResultTab,
   type InspectorTab,
+  isChallengeBudgetExhausted,
   isTerminalRunStatus,
   MEDIUM_BREAKPOINT,
   type NarrowPane,
@@ -726,7 +727,10 @@ export class ExposureRecordTui {
     this.overlays.syncState(nextState)
 
     this.reconcileCadence()
-    if (nextState.totalNodes < nextState.maxAgents || nextState.readOnly === true) {
+    if (
+      this.railStatusNotice !== undefined &&
+      !isChallengeBudgetExhausted(nextState, this.getSelectedAgent())
+    ) {
       this.railStatusNotice = undefined
     }
     this.syncComponents()

@@ -243,4 +243,33 @@ describe('BottomActionRailComponent co-pilot controls (v Challenge, f Favor)', (
       expect(fired.at(-1)).toBe('challenge')
     }
   })
+
+  it('never lets a stale statusNotice mask [f] Follow up a0 / [q] Quit on terminal runs', () => {
+    for (const color of ['truecolor', 'none'] as const) {
+      const theme = createExposureTheme({ color })
+      const terminalState = makeState({
+        status: 'completed',
+        totalNodes: 20,
+        maxAgents: 20,
+      })
+      const a2 = terminalState.agents[1]!
+      const rail = new BottomActionRailComponent(
+        terminalState,
+        a2,
+        theme,
+        undefined,
+        'nav',
+        'Budget full (20/20) for a2 — raise max_agents',
+      )
+
+      for (const width of [60, 90, 140]) {
+        const line = rail.render(width)[0] ?? ''
+        expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+        const plain = stripTerminalSequences(line)
+        expect(plain).not.toContain('Budget full')
+        expect(plain).toContain('Follow up')
+        expect(plain).toContain('Quit')
+      }
+    }
+  })
 })
