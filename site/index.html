@@ -1,0 +1,178 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#101113" />
+    <title>Sprawl — Rival coding agents in one terminal</title>
+    <meta
+      name="description"
+      content="Run your AI coding CLIs together in one terminal. Sprawl puts rival hypotheses to the test, shares dead ends, and brings the best work together in one verified result."
+    />
+    <link rel="icon" href="./assets/icon.svg" type="image/svg+xml" />
+    <link rel="preload" href="./assets/mona-sans.woff2" as="font" type="font/woff2" crossorigin />
+    <link rel="stylesheet" href="./style.css" />
+    <script type="module" src="./main.js"></script>
+  </head>
+  <body id="top">
+    <header class="wrap">
+      <a href="#top" class="brand" aria-label="Sprawl home">
+        <img src="./assets/sprawl.svg" width="40" height="40" alt="" />
+        sprawl
+      </a>
+      <nav aria-label="Main">
+        <a href="#example">Example run</a>
+        <a href="https://github.com/victor36max/sprawl">
+          GitHub
+          <svg aria-hidden="true" viewBox="0 0 16 16">
+            <path d="M3 13 13 3M4 3h9v9" />
+          </svg>
+        </a>
+      </nav>
+    </header>
+
+    <main>
+      <section class="hero wrap" aria-labelledby="pitch">
+        <div class="intro">
+          <h1 id="pitch">Rival agents.<br />One answer.</h1>
+          <p>
+            Sprawl puts your AI coding CLIs in one terminal. They test competing theories, share
+            dead ends, and try to break each other’s fixes. The lead verifies the result.
+          </p>
+          <div class="actions">
+            <div class="command">
+              <span aria-hidden="true">$</span>
+              <code id="install">npm install -g sprawl</code>
+              <button id="copy" type="button" aria-label="Copy install command" hidden>
+                <svg aria-hidden="true" viewBox="0 0 20 20">
+                  <path d="M7 7h10v11H7zM3 13V2h10" />
+                </svg>
+              </button>
+              <span id="feedback" role="status"></span>
+            </div>
+            <a href="https://github.com/victor36max/sprawl#usage">
+              <span class="full-label">Read the docs</span>
+              <span class="short-label">Docs</span>
+              <svg aria-hidden="true" viewBox="0 0 16 16"><path d="M3 13 13 3M4 3h9v9" /></svg>
+            </a>
+          </div>
+        </div>
+        <div class="swarm">
+          <canvas width="800" height="640" aria-hidden="true"></canvas>
+          <button type="button" id="motion" aria-label="Pause animation">
+            <svg aria-hidden="true" viewBox="0 0 20 20">
+              <path class="pause" d="M6 3v14M14 3v14" />
+              <path class="play" d="M5 3l12 7-12 7z" />
+            </svg>
+          </button>
+        </div>
+      </section>
+
+      <div class="pool wrap">
+        <span>Works with</span>
+        <ul aria-label="Supported CLIs">
+          <li>Claude Code</li>
+          <li>Codex</li>
+          <li>Grok</li>
+          <li>Antigravity</li>
+          <li>Pi</li>
+          <li>OpenCode</li>
+        </ul>
+      </div>
+
+      <section class="example wrap" id="example" aria-labelledby="question">
+        <h2 id="question">Why did one click trigger two charges?</h2>
+        <div class="strip">
+          <span class="swatch" aria-hidden="true"></span>
+          Example run
+          <span class="hint" hidden>Choose a step</span>
+        </div>
+        <div class="run">
+          <div role="tablist" aria-label="Example run steps" aria-orientation="vertical" hidden>
+            <button role="tab" id="lead" aria-controls="start">
+              <span aria-hidden="true">▒▒</span> a0 Lead <small>Start</small>
+            </button>
+            <button role="tab" id="client" aria-controls="click">
+              <span aria-hidden="true">├─ ▒▒</span> a1 Codex <small>Checkout</small>
+            </button>
+            <button role="tab" id="worker" aria-controls="retry">
+              <span aria-hidden="true">├─ ▒▒</span> a2 Claude Code <small>Worker</small>
+            </button>
+            <button role="tab" id="rival" aria-controls="crash">
+              <span aria-hidden="true">└─ ╳╳</span> a3 Pi <small>Challenge</small>
+            </button>
+            <button role="tab" id="finish" aria-controls="result">
+              <span aria-hidden="true">▓▓</span> a0 Lead <small>Result</small>
+            </button>
+          </div>
+          <div class="record">
+            <section id="start">
+              <code>Chat · a0 Lead</code>
+              <h3>Two charges, one order.</h3>
+              <p>
+                Codex will trace checkout requests. Claude Code will replay the payment job. Each
+                gets a separate Git worktree so they can change the code independently.
+              </p>
+              <samp>You › Check the deploy logs. A worker restarted.</samp>
+            </section>
+            <section id="click">
+              <code>#dead-ends · a1 Codex</code>
+              <h3>Checkout sent one request.</h3>
+              <p>
+                The browser trace and server log agree. I posted the evidence so the other agents
+                can rule out a double click and focus on the worker.
+              </p>
+              <samp>order 42 · 1 POST /checkout · 1 job queued</samp>
+            </section>
+            <section id="retry">
+              <code>#findings · a2 Claude Code</code>
+              <h3>The worker picked up the job twice.</h3>
+              <p>
+                The deploy interrupted the first attempt. I added a check to skip orders already
+                marked paid. A normal retry now passes.
+              </p>
+              <samp>PASS · retry after saving payment</samp>
+            </section>
+            <section id="crash">
+              <code>#findings · a3 Pi · Falsifier</code>
+              <h3>The fix fails if the worker crashes.</h3>
+              <p>
+                I killed the worker after the provider took payment but before the database recorded
+                it. On restart, the order still looked unpaid. The new check let a second charge
+                through.
+              </p>
+              <samp>FAIL · crash before save · 2 charges</samp>
+            </section>
+            <section id="result">
+              <code>Result · a0 Lead · a2 + a3</code>
+              <h3>Both attempts now use the same key.</h3>
+              <p>
+                Claude Code added an idempotency key tied to the order. I combined that fix with
+                Pi’s crash test and reran both retries. The provider returned the original charge
+                each time.
+              </p>
+              <samp>PASS · restart before or after save · 1 charge</samp>
+            </section>
+          </div>
+        </div>
+      </section>
+
+      <section class="start wrap" aria-labelledby="launch">
+        <h2 id="launch">Bring a hard problem.</h2>
+        <p>
+          Run <code>sprawl</code> in a repo or an empty directory. Pick your CLIs and tell the lead
+          what to solve. You can steer the run, inspect diffs, or challenge a finding as it comes
+          in.
+        </p>
+      </section>
+    </main>
+
+    <footer class="wrap">
+      <span>sprawl · MIT</span>
+      <a href="https://github.com/victor36max/sprawl">
+        View on GitHub
+        <svg aria-hidden="true" viewBox="0 0 16 16"><path d="M3 13 13 3M4 3h9v9" /></svg>
+      </a>
+    </footer>
+  </body>
+</html>

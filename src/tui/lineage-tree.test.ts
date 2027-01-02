@@ -238,7 +238,7 @@ describe('LineageTreePane', () => {
         },
       ],
     }
-    const pane = new LineageTreePane(longHypState, 'a1.2', theme, { onSelectAgent: () => {} })
+    const pane = new LineageTreePane(longHypState, 'a1.2', theme, { onSelectAgent: () => {} }, true)
     for (const width of [60, 50]) {
       const rows = pane.list.render(width)
       expect(rows[1]).toContain('[agy]')
@@ -287,7 +287,13 @@ describe('LineageTreePane', () => {
 
     for (const color of ['truecolor', 'none'] as const) {
       const theme = createExposureTheme({ color })
-      const pane = new LineageTreePane(completedState, 'a1', theme, { onSelectAgent: () => {} })
+      const pane = new LineageTreePane(
+        completedState,
+        'a1',
+        theme,
+        { onSelectAgent: () => {} },
+        true,
+      )
       for (const width of [60, 90, 140]) {
         const rows = pane.list.render(width)
         for (const row of rows) {
@@ -317,7 +323,7 @@ describe('LineageTreePane', () => {
       { color: 'none' as const, appearance: 'dark' as const },
     ]) {
       const theme = createExposureTheme(opts)
-      const pane = new LineageTreePane(state, 'a1.1', theme, { onSelectAgent: () => {} })
+      const pane = new LineageTreePane(state, 'a1.1', theme, { onSelectAgent: () => {} }, true)
 
       for (let frame = 0; frame < expectedGlyphs.length; frame++) {
         pane.setCadenceFrame(frame)
@@ -596,7 +602,13 @@ describe('LineageTreePane', () => {
     ]) {
       const theme = createExposureTheme(themeOpts)
       const filtrationFg = theme.fgAnsi('FILTRATION')
-      const pane = new LineageTreePane(roleState, undefined, theme, { onSelectAgent: () => {} })
+      const pane = new LineageTreePane(
+        roleState,
+        undefined,
+        theme,
+        { onSelectAgent: () => {} },
+        true,
+      )
 
       for (const width of [34, 60, 90, 140]) {
         const rows = pane.list.render(width)
@@ -702,5 +714,168 @@ describe('LineageTreePane', () => {
       expect(compactPlain[0]).not.toContain('42k')
       expect(compactPlain[1]).not.toContain('1.25M')
     }
+  })
+
+  it('auto-hides finished child branches during live runs behind a restrained clickable summary row, protects live descendants, and defaults expanded on terminal/read-only runs', () => {
+    const liveState: ExposureState = {
+      ...makeTreeState(),
+      status: 'running',
+      agents: [
+        {
+          id: 'a0',
+          parentId: null,
+          depth: 0,
+          hypothesis: 'Lead',
+          harness: 'claude',
+          status: 'sleeping',
+          ageLabel: '12m',
+        },
+        {
+          id: 'a1',
+          parentId: 'a0',
+          depth: 1,
+          hypothesis: 'Completed parent with live child',
+          harness: 'pi',
+          status: 'completed',
+          ageLabel: '10m',
+        },
+        {
+          id: 'a1.1',
+          parentId: 'a1',
+          depth: 2,
+          hypothesis: 'Live grandchild',
+          harness: 'agy',
+          status: 'running',
+          ageLabel: '2m',
+        },
+        {
+          id: 'a2',
+          parentId: 'a0',
+          depth: 1,
+          hypothesis: 'Done explorer',
+          harness: 'pi',
+          status: 'completed',
+          ageLabel: '8m',
+        },
+        {
+          id: 'a3',
+          parentId: 'a0',
+          depth: 1,
+          hypothesis: 'Pruned branch',
+          harness: 'claude',
+          status: 'pruned',
+          ageLabel: '6m',
+        },
+        {
+          id: 'a4',
+          parentId: 'a0',
+          depth: 1,
+          hypothesis: 'Failed branch',
+          harness: 'codex',
+          status: 'failed',
+          ageLabel: '4m',
+        },
+      ],
+    }
+
+    for (const themeOpts of [
+      { color: 'truecolor' as const, appearance: 'dark' as const },
+      { color: 'truecolor' as const, appearance: 'light' as const },
+      { color: 'none' as const, appearance: 'dark' as const },
+    ]) {
+      const theme = createExposureTheme(themeOpts)
+      const filtrationFg = theme.fgAnsi('FILTRATION')
+      const pane = new LineageTreePane(liveState, 'a0', theme, { onSelectAgent: () => {} })
+
+      // Collapsed by default during live run: a0, a1 (protected ancestor), a1.1 (live), plus summary row
+      expect(pane.isShowingFinished()).toBe(false)
+      expect(pane.getCollapsibleFinishedCount()).toBe(3)
+      expect(pane.getHiddenFinishedCount()).toBe(3)
+      expect(pane.list.getRows().map((r) => r.agent.id)).toEqual(['a0', 'a1', 'a1.1'])
+
+      for (const width of [34, 60, 90, 140]) {
+        const rows = pane.list.render(width)
+        expect(rows).toHaveLength(4)
+        for (const row of rows) {
+          expect(visibleWidth(row)).toBeLessThanOrEqual(width)
+          if (themeOpts.color === 'none') {
+            expect(row).not.toContain('\u001b[')
+          }
+        }
+        const summaryRow = rows[3] ?? ''
+        expect(stripTerminalSequences(summaryRow)).toContain('▸ 3 finished · h show')
+        if (themeOpts.color !== 'none') {
+          expect(summaryRow).not.toContain(filtrationFg)
+        }
+      }
+
+      // Clicking the summary row toggles expanded state
+      const toggleRowIndex = pane.list.getFinishedToggleRowIndex()
+      expect(toggleRowIndex).toBe(3)
+      const clickResult = pane.scrollView.children[0]?.handleMouse?.({
+        type: 'click',
+        button: 'left',
+        x: 4,
+        y: toggleRowIndex!,
+        screenX: 4,
+        screenY: 6,
+        width: 60,
+        height: 10,
+        shift: false,
+        alt: false,
+        ctrl: false,
+        clickCount: 1,
+      })
+      expect(clickResult?.handled).toBe(true)
+      expect(pane.isShowingFinished()).toBe(true)
+      expect(pane.getHiddenFinishedCount()).toBe(0)
+      expect(pane.list.getRows().map((r) => r.agent.id)).toEqual([
+        'a0',
+        'a1',
+        'a1.1',
+        'a2',
+        'a3',
+        'a4',
+      ])
+
+      const expandedRows = pane.list.render(60)
+      expect(expandedRows).toHaveLength(7)
+      expect(stripTerminalSequences(expandedRows[6] ?? '')).toContain('▾ 3 finished · h hide')
+      if (themeOpts.color !== 'none') {
+        expect(expandedRows[6]).not.toContain(filtrationFg)
+      }
+
+      // Tiny widths truncate cleanly without overflowing
+      for (const tinyWidth of [1, 5, 12]) {
+        for (const row of pane.list.render(tinyWidth)) {
+          expect(visibleWidth(row)).toBeLessThanOrEqual(tinyWidth)
+        }
+      }
+    }
+
+    // Terminal and read-only runs default to showing all finished branches
+    const theme = createExposureTheme({ color: 'none' })
+    const terminalPane = new LineageTreePane({ ...liveState, status: 'completed' }, 'a0', theme, {
+      onSelectAgent: () => {},
+    })
+    expect(terminalPane.isShowingFinished()).toBe(true)
+    expect(terminalPane.list.render(60).at(-1)).toContain('▾ 3 finished · h hide')
+
+    const readOnlyPane = new LineageTreePane({ ...liveState, readOnly: true }, 'a0', theme, {
+      onSelectAgent: () => {},
+    })
+    expect(readOnlyPane.isShowingFinished()).toBe(true)
+    expect(readOnlyPane.list.render(60).at(-1)).toContain('▾ 3 finished · h hide')
+
+    // No phantom toggle row when a terminal branch only stays visible for a live child
+    const ancestorOnlyPane = new LineageTreePane(
+      { ...liveState, agents: liveState.agents.slice(0, 3) },
+      'a0',
+      theme,
+      { onSelectAgent: () => {} },
+    )
+    expect(ancestorOnlyPane.getCollapsibleFinishedCount()).toBe(0)
+    expect(ancestorOnlyPane.list.getFinishedToggleRowIndex()).toBeUndefined()
+    expect(ancestorOnlyPane.list.render(60)).toHaveLength(3)
   })
 })

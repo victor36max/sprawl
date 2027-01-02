@@ -3831,7 +3831,296 @@ describe('ExposureRecordTui stateful lifecycle & viewport tests', () => {
     expect(reloadCount).toBe(1)
     app.stop(false)
   })
+
+  it('auto-hides finished children in live runs, toggles via h and mouse click across 60/90/140 + NO_COLOR, protects selection, and reveals on [1] Chat beat jump', () => {
+    const inspectedDiffs: string[] = []
+
+    for (const color of ['truecolor', 'none'] as const) {
+      const term = new VirtualTerminal({ columns: 140, rows: 30 })
+      const app = new ExposureRecordTui({
+        state: makeMultiCohortFinishedTreeState(),
+        terminal: term,
+        themeOptions: { color, appearance: 'dark' },
+        actions: {
+          onInspectDiff: (req) => {
+            inspectedDiffs.push(req.agentId)
+            return {
+              agentId: req.agentId,
+              agentLabel: req.agentId,
+              workspaceMode: 'worktree',
+              kind: 'empty',
+              files: [],
+              notice: 'clean',
+            }
+          },
+        },
+      })
+      app.start()
+
+      // 1. Live run defaults to hiding finished non-Lead children (a3, a4, a5) while keeping terminal ancestor a1 visible
+      expect(app.isShowingFinishedAgents()).toBe(false)
+      for (const cols of [140, 90, 60] as const) {
+        if (cols === 60) {
+          app.selectPane('tree')
+        } else {
+          app.selectPane('channel')
+        }
+        const frame = app.renderFrame(cols, 28)
+        for (const line of frame) {
+          expect(visibleWidth(line)).toBeLessThanOrEqual(cols)
+          if (color === 'none') {
+            expect(hasColorOrStyleSgr(line)).toBe(false)
+          }
+        }
+        const plain = frame.map(stripTerminalSequences).join('\n')
+        expect(plain).toContain('a0')
+        expect(plain).toContain('a1')
+        expect(plain).toContain('a1.1')
+        expect(plain).toContain('a2')
+        expect(plain).toContain('▸ 3 finished · h show')
+        expect(plain).not.toContain('Completed explorer branch')
+        expect(plain).not.toContain('Pruned dead end branch')
+        expect(plain).not.toContain('Cancelled branch')
+      }
+
+      // 2. Typing 'h' while Composer has focus inserts text and does NOT toggle finished branches
+      app.selectPane('channel')
+      app.focusComposer()
+      term.sendInput('h')
+      expect(app.getComposerText()).toBe('h')
+      expect(app.isShowingFinishedAgents()).toBe(false)
+      app.setComposerText('')
+
+      // 3. Switch to Nav mode: 'h' is blocked while overlays or confirm bars are open
+      app.focusNav()
+      app.openSettingsOverlay()
+      term.sendInput('h')
+      expect(app.isShowingFinishedAgents()).toBe(false)
+      app.closeSettingsOverlay()
+
+      app.openDiffPeek({ agentId: 'a2' })
+      term.sendInput('h')
+      expect(app.isShowingFinishedAgents()).toBe(false)
+      app.closeDiffPeek()
+
+      app.selectAgent('a2')
+      app.openPruneConfirm()
+      term.sendInput('h')
+      expect(app.isShowingFinishedAgents()).toBe(false)
+      term.sendInput('\u001b')
+      expect(app.isPruneConfirmOpen()).toBe(false)
+
+      app.openReturnToLauncherConfirm()
+      term.sendInput('h')
+      expect(app.isShowingFinishedAgents()).toBe(false)
+      term.sendInput('\u001b')
+      expect(app.isReturnConfirmOpen()).toBe(false)
+
+      // 4. Pressing 'h' in Nav mode toggles expanded <-> collapsed cleanly
+      term.clearWrites()
+      term.sendInput('h')
+      expect(app.isShowingFinishedAgents()).toBe(true)
+      app.tui.renderNow()
+      expect(term.getCombinedOutput()).not.toContain('\u001b[2J')
+      let screen = app.tui.getScreenLines()
+      let screenPlain = screen.map(stripTerminalSequences).join('\n')
+      expect(screenPlain).toContain('▾ 3 finished · h hide')
+      expect(screenPlain).toContain('a3')
+      expect(screenPlain).toContain('a4')
+      expect(screenPlain).toContain('a5')
+
+      // Selecting finished a3 and collapsing via click on summary row moves selection safely off hidden a3
+      app.selectAgent('a3')
+      expect(app.getSelectedAgentId()).toBe('a3')
+      app.tui.renderNow()
+      screen = app.tui.getScreenLines()
+      clickNeedle(term, screen, '▾ 3 finished · h hide')
+      expect(app.isShowingFinishedAgents()).toBe(false)
+      expect(app.getSelectedAgentId()).toBe('a2')
+
+      // Clicking collapsed summary row expands again, then 'h' collapses again
+      app.tui.renderNow()
+      clickNeedle(term, app.tui.getScreenLines(), '▸ 3 finished · h show')
+      expect(app.isShowingFinishedAgents()).toBe(true)
+      term.sendInput('h')
+      expect(app.isShowingFinishedAgents()).toBe(false)
+
+      // 5. Clicking a [1] Chat beat referencing hidden finished branch a3 reveals finished branches, selects a3, opens [4] Stream, and allows d Diff Peek
+      app.selectPane('channel')
+      app.tui.renderNow()
+      clickNeedle(term, app.tui.getScreenLines(), 'a3 finished verified benchmark patch')
+      expect(app.isShowingFinishedAgents()).toBe(true)
+      expect(app.getSelectedAgentId()).toBe('a3')
+      expect(app.getActiveTab()).toBe('stream')
+      term.sendInput('d')
+      expect(app.isDiffOverlayOpen()).toBe(true)
+      expect(inspectedDiffs.at(-1)).toBe('a3')
+      app.closeDiffPeek()
+
+      // Collapse again and verify transitioning selected live child a2 -> completed moves selection to a0 when no live sibling remains
+      term.sendInput('h')
+      expect(app.isShowingFinishedAgents()).toBe(false)
+      app.selectAgent('a2')
+      expect(app.getSelectedAgentId()).toBe('a2')
+      const afterA2Finished = makeMultiCohortFinishedTreeState({
+        agents: makeMultiCohortFinishedTreeState().agents.map((agent) =>
+          agent.id === 'a2' ? { ...agent, status: 'completed' } : agent,
+        ),
+      })
+      app.updateState(afterA2Finished)
+      expect(app.getSelectedAgentId()).toBe('a0')
+
+      app.stop(false)
+    }
+
+    // 6. Terminal & read-only runs default to showing all finished branches (still toggleable via 'h')
+    const termCompleted = new VirtualTerminal({ columns: 140, rows: 30 })
+    const completedApp = new ExposureRecordTui({
+      state: makeMultiCohortFinishedTreeState({ status: 'completed', readOnly: true }),
+      terminal: termCompleted,
+      themeOptions: { color: 'none' },
+    })
+    completedApp.start()
+    expect(completedApp.isShowingFinishedAgents()).toBe(true)
+    expect(completedApp.renderFrame(140, 28).map(stripTerminalSequences).join('\n')).toContain(
+      '▾ 3 finished · h hide',
+    )
+    termCompleted.sendInput('h')
+    expect(completedApp.isShowingFinishedAgents()).toBe(false)
+    expect(completedApp.renderFrame(140, 28).map(stripTerminalSequences).join('\n')).toContain(
+      '▸ 3 finished · h show',
+    )
+    completedApp.stop(false)
+
+    // 7. Live run without manual override auto-reveals on terminal transition and re-hides on follow-up running transition
+    const termTransition = new VirtualTerminal({ columns: 140, rows: 30 })
+    const transitionApp = new ExposureRecordTui({
+      state: makeMultiCohortFinishedTreeState({ status: 'running' }),
+      terminal: termTransition,
+      themeOptions: { color: 'none' },
+    })
+    transitionApp.start()
+    expect(transitionApp.isShowingFinishedAgents()).toBe(false)
+    transitionApp.updateState(makeMultiCohortFinishedTreeState({ status: 'completed' }))
+    expect(transitionApp.isShowingFinishedAgents()).toBe(true)
+    transitionApp.updateState(makeMultiCohortFinishedTreeState({ status: 'running' }))
+    expect(transitionApp.isShowingFinishedAgents()).toBe(false)
+    transitionApp.stop(false)
+  })
 })
+
+function makeMultiCohortFinishedTreeState(overrides: Partial<ExposureState> = {}): ExposureState {
+  return {
+    runId: 'eng65-live',
+    mode: 'repo',
+    status: 'running',
+    branchFactor: 3,
+    activeSlots: 2,
+    maxConcurrent: 4,
+    totalNodes: 7,
+    liveNodes: 3,
+    maxAgents: 12,
+    currentDepth: 2,
+    maxDepth: 3,
+    elapsedLabel: '08m 14s',
+    canReturnToLauncher: true,
+    canInspectDiff: true,
+    agents: [
+      {
+        id: 'a0',
+        parentId: null,
+        depth: 0,
+        hypothesis: 'Lead coordinator',
+        harness: 'claude',
+        status: 'sleeping',
+        ageLabel: '8m',
+      },
+      {
+        id: 'a1',
+        parentId: 'a0',
+        depth: 1,
+        hypothesis: 'Finished ancestor with live child',
+        harness: 'pi',
+        status: 'completed',
+        ageLabel: '6m',
+      },
+      {
+        id: 'a1.1',
+        parentId: 'a1',
+        depth: 2,
+        hypothesis: 'Active grandchild worker',
+        harness: 'agy',
+        status: 'running',
+        ageLabel: '2m',
+      },
+      {
+        id: 'a2',
+        parentId: 'a0',
+        depth: 1,
+        hypothesis: 'Live sibling explorer',
+        harness: 'codex',
+        status: 'running',
+        ageLabel: '3m',
+      },
+      {
+        id: 'a3',
+        parentId: 'a0',
+        depth: 1,
+        hypothesis: 'Completed explorer branch',
+        harness: 'pi',
+        status: 'completed',
+        ageLabel: '5m',
+      },
+      {
+        id: 'a4',
+        parentId: 'a0',
+        depth: 1,
+        hypothesis: 'Pruned dead end branch',
+        harness: 'claude',
+        status: 'pruned',
+        ageLabel: '4m',
+      },
+      {
+        id: 'a5',
+        parentId: 'a0',
+        depth: 1,
+        hypothesis: 'Cancelled branch',
+        harness: 'agy',
+        status: 'cancelled',
+        ageLabel: '4m',
+      },
+    ],
+    channelMessages: [
+      {
+        id: 1,
+        channelKind: 'global',
+        agentId: 'a0',
+        senderLabel: 'a0',
+        chatKind: 'milestone',
+        body: 'a3 completed benchmark verification',
+        createdAt: '2027-01-02T09:00:00.000Z',
+        storyBeat: {
+          kind: 'elite_or_composed',
+          glyph: '◆',
+          text: 'a3 finished verified benchmark patch',
+          target: { kind: 'agent', agentId: 'a3' },
+        },
+      },
+    ],
+    findings: [],
+    deadEnds: [],
+    streamEntries: [
+      {
+        id: 'st-a3',
+        agentId: 'a3',
+        timestamp: '2027-01-02T09:00:00.000Z',
+        kind: 'output',
+        text: 'Verified benchmark output from a3',
+      },
+    ],
+    ...overrides,
+  }
+}
 
 function clickNeedle(term: VirtualTerminal, lines: readonly string[], needle: string): void {
   for (let r = 0; r < lines.length; r += 1) {

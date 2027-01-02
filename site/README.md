@@ -1,0 +1,35 @@
+# Sprawl on GitHub Pages
+
+## Preview locally
+
+From the repository root, use the Bun and Node.js versions in [`.tool-versions`](../.tool-versions) and Python 3.7 or later.
+
+```sh
+bun install --frozen-lockfile
+bun run build:site
+python3 -m http.server 8000 --bind 127.0.0.1 --directory dist/site
+```
+
+Open [the preview](http://127.0.0.1:8000/). After editing `site/`, rerun `bun run build:site` and refresh. Keep asset links relative so they work under `/sprawl/`.
+
+The page self-hosts [Mona Sans](https://github.com/github/mona-sans). The Latin variable WOFF2 and [license](assets/mona-sans-OFL.txt) come from `@fontsource-variable/mona-sans@6.0.2`.
+
+## Regenerate the artwork
+
+Edit [the logo and banner generator](../tools/brand.mjs) or [the swarm curves](strands.js), then run these commands from the repository root. Regeneration overwrites the SVGs in [assets](assets/). Commit the updated SVGs alongside the source changes.
+
+```sh
+bun tools/brand.mjs
+bun tools/swarm-poster.mjs
+bun run build:site
+```
+
+The first script draws the [transparent logo](assets/sprawl.svg), [square icon](assets/icon.svg) and [README banner](assets/banner.svg) using the terminal palette. The second projects the same [strands](strands.js) as the Three.js animation into a [still image](assets/swarm.svg) for reduced motion and browsers without JavaScript or WebGL.
+
+## Publish
+
+1. Once the [workflow](../.github/workflows/pages.yml) is on the default branch, select **GitHub Actions** under **Settings → Pages → Build and deployment → Source**.
+2. Go to **Actions → Deploy GitHub Pages → Run workflow**, select the default branch, and run it.
+3. Open the `github-pages` environment link in the completed run.
+
+Only `dist/site/` is published. Each deployment requires a manual run. The workflow rejects tags and other branches before checkout.

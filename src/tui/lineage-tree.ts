@@ -12,12 +12,14 @@ import { getExposureCadenceGlyph } from './exposure-cadence'
 import { type ExposureTheme, padLinesToMinRows } from './theme'
 import {
   type AgentNodeView,
-  buildTreeRows,
+  buildVisibleTreeRows,
   type ExposureState,
   type FlattenedTreeRow,
   formatCompactTokenCount,
   isTerminalAgentStatus,
   isTerminalRunStatus,
+  shouldDefaultShowFinishedTree,
+  type TreeRowsView,
 } from './types'
 
 const WIDE_TREE_TOKEN_MIN_WIDTH = 44
@@ -63,6 +65,7 @@ export function formatAgentRoleMarker(
 
 export interface LineageTreeCallbacks {
   readonly onSelectAgent: (agentId: string) => void
+  readonly onToggleFinished?: () => void
   readonly getMinRows?: () => number
 }
 
@@ -109,10 +112,11 @@ export class LineageTreeHeaderComponent implements Component {
 export class LineageTreeRowsComponent implements Component {
   private state: ExposureState
   private selectedAgentId: string | undefined
+  private showFinished: boolean
   private cadenceFrame: number | undefined
   private readonly theme: ExposureTheme
   private readonly getMinRows: (() => number) | undefined
-  private rows: readonly FlattenedTreeRow[]
+  private treeView: TreeRowsView
   private cachedWidth: number | undefined
   private cachedMinRows: number | undefined
   private cachedLines: readonly string[] | undefined
@@ -122,26 +126,68 @@ export class LineageTreeRowsComponent implements Component {
     selectedAgentId: string | undefined,
     theme: ExposureTheme,
     getMinRows?: () => number,
+    showFinished?: boolean,
   ) {
     this.state = state
     this.selectedAgentId = selectedAgentId
+    this.showFinished = showFinished ?? shouldDefaultShowFinishedTree(state)
     this.theme = theme
     this.getMinRows = getMinRows
-    this.rows = buildTreeRows(state.agents)
+    this.treeView = buildVisibleTreeRows(state.agents, { hideFinished: !this.showFinished })
   }
 
-  setState(state: ExposureState, selectedAgentId: string | undefined): void {
+  setState(
+    state: ExposureState,
+    selectedAgentId: string | undefined,
+    showFinished?: boolean,
+  ): void {
+    const nextShowFinished = showFinished ?? this.showFinished
     const sameState = this.state === state
     const sameSelection = this.selectedAgentId === selectedAgentId
-    if (sameState && sameSelection) {
+    const sameShowFinished = this.showFinished === nextShowFinished
+    if (sameState && sameSelection && sameShowFinished) {
       return
     }
     this.state = state
     this.selectedAgentId = selectedAgentId
-    if (!sameState) {
-      this.rows = buildTreeRows(state.agents)
+    this.showFinished = nextShowFinished
+    if (!sameState || !sameShowFinished) {
+      this.treeView = buildVisibleTreeRows(state.agents, { hideFinished: !this.showFinished })
     }
     this.invalidate()
+  }
+
+  setShowFinished(showFinished: boolean): void {
+    if (this.showFinished === showFinished) {
+      return
+    }
+    this.showFinished = showFinished
+    this.treeView = buildVisibleTreeRows(this.state.agents, { hideFinished: !this.showFinished })
+    this.invalidate()
+  }
+
+  isShowingFinished(): boolean {
+    return this.showFinished
+  }
+
+  getCollapsibleFinishedCount(): number {
+    return this.treeView.collapsibleFinishedCount
+  }
+
+  getHiddenFinishedCount(): number {
+    return this.treeView.hiddenFinishedCount
+  }
+
+  isAgentHidden(agentId: string): boolean {
+    return this.treeView.hiddenAgentIds.has(agentId)
+  }
+
+  getFinishedToggleRowIndex(): number | undefined {
+    return this.treeView.collapsibleFinishedCount > 0 ? this.treeView.rows.length : undefined
+  }
+
+  isFinishedToggleRow(rowIndex: number): boolean {
+    return this.getFinishedToggleRowIndex() === rowIndex
   }
 
   setCadenceFrame(frame: number | undefined): boolean {
@@ -149,7 +195,7 @@ export class LineageTreeRowsComponent implements Component {
       return false
     }
     this.cadenceFrame = frame
-    const hasAnimatedRow = this.rows.some(
+    const hasAnimatedRow = this.treeView.rows.some(
       (row) => row.agent.status === 'running' && !this.isEffectivelyStalled(row.agent),
     )
     if (hasAnimatedRow) {
@@ -160,11 +206,11 @@ export class LineageTreeRowsComponent implements Component {
   }
 
   getRows(): readonly FlattenedTreeRow[] {
-    return this.rows
+    return this.treeView.rows
   }
 
   getAgentAtRow(rowIndex: number): string | undefined {
-    return this.rows[rowIndex]?.agent.id
+    return this.treeView.rows[rowIndex]?.agent.id
   }
 
   invalidate(): void {
@@ -343,6 +389,17 @@ export class LineageTreeRowsComponent implements Component {
     return theme.alignLeftRight(`${fixedLeft}${styledLabel}`, paddedRight, width, rowBg)
   }
 
+  private renderFinishedToggleRow(width: number): string {
+    const { theme } = this
+    const caret = this.showFinished ? '▾' : '▸'
+    const action = this.showFinished ? 'hide' : 'show'
+    const countLabel = `${String(this.treeView.collapsibleFinishedCount)} finished`
+    const content =
+      ` ${theme.style(caret, 'Z7')} ${theme.style(countLabel, 'Z8')}` +
+      `${theme.style(' · ', 'Z7')}${theme.style('h', 'Z8')} ${theme.style(action, 'Z7')}`
+    return theme.paintLine(content, width, 'Z1')
+  }
+
   render(width: number): readonly string[] {
     const safeWidth = Math.max(1, Math.floor(width))
     const minRows = Math.max(0, Math.floor(this.getMinRows?.() ?? 0))
@@ -354,7 +411,7 @@ export class LineageTreeRowsComponent implements Component {
       return this.cachedLines
     }
 
-    if (this.rows.length === 0) {
+    if (this.state.agents.length === 0) {
       const emptyLines = [
         this.theme.paintLine(
           `${this.theme.hatch('queued')} ${this.theme.style('Booting Lead agent…', 'Z8')}`,
@@ -369,7 +426,10 @@ export class LineageTreeRowsComponent implements Component {
       return this.cachedLines
     }
 
-    const lines = this.rows.map((row) => this.renderRow(row, safeWidth))
+    const lines = this.treeView.rows.map((row) => this.renderRow(row, safeWidth))
+    if (this.treeView.collapsibleFinishedCount > 0) {
+      lines.push(this.renderFinishedToggleRow(safeWidth))
+    }
     padLinesToMinRows(lines, minRows, safeWidth, this.theme, 'Z1')
     this.cachedWidth = safeWidth
     this.cachedMinRows = minRows
@@ -389,15 +449,30 @@ export class LineageTreePane {
     selectedAgentId: string | undefined,
     theme: ExposureTheme,
     callbacks: LineageTreeCallbacks,
+    showFinished?: boolean,
   ) {
     this.header = new LineageTreeHeaderComponent(theme)
-    this.list = new LineageTreeRowsComponent(state, selectedAgentId, theme, callbacks.getMinRows)
+    this.list = new LineageTreeRowsComponent(
+      state,
+      selectedAgentId,
+      theme,
+      callbacks.getMinRows,
+      showFinished,
+    )
 
     const clickableList = new MouseRegion(
       this.list,
       (event: TuiMouseEvent): TuiMouseEventResult | undefined => {
         if (event.type !== 'click' || event.button !== 'left') {
           return undefined
+        }
+        if (this.list.isFinishedToggleRow(event.y)) {
+          if (callbacks.onToggleFinished) {
+            callbacks.onToggleFinished()
+          } else {
+            this.toggleShowFinished()
+          }
+          return { handled: true, render: true }
         }
         const clickedId = this.list.getAgentAtRow(event.y)
         if (!clickedId) {
@@ -423,8 +498,34 @@ export class LineageTreePane {
     ])
   }
 
-  setState(state: ExposureState, selectedAgentId: string | undefined): void {
-    this.list.setState(state, selectedAgentId)
+  setState(
+    state: ExposureState,
+    selectedAgentId: string | undefined,
+    showFinished?: boolean,
+  ): void {
+    this.list.setState(state, selectedAgentId, showFinished)
+  }
+
+  isShowingFinished(): boolean {
+    return this.list.isShowingFinished()
+  }
+
+  setShowFinished(showFinished: boolean): void {
+    this.list.setShowFinished(showFinished)
+  }
+
+  toggleShowFinished(): boolean {
+    const next = !this.list.isShowingFinished()
+    this.list.setShowFinished(next)
+    return next
+  }
+
+  getCollapsibleFinishedCount(): number {
+    return this.list.getCollapsibleFinishedCount()
+  }
+
+  getHiddenFinishedCount(): number {
+    return this.list.getHiddenFinishedCount()
   }
 
   setCadenceFrame(frame: number | undefined): boolean {

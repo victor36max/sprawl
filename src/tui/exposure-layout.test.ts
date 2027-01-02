@@ -4,6 +4,7 @@ import {
   reconcileExposureResultTabState,
   resolveDeliveredResultKey,
   resolveDiffPeekRequest,
+  resolveNavigationUpdateForState,
   resolvePendingQuestionBellTransition,
   resolveStoryBeatNavigation,
   routeExposureGlobalKey,
@@ -99,6 +100,7 @@ describe('exposure-layout key routers', () => {
         onExpand: () => log.push('expand'),
         onInspectDiff: () => log.push('diff'),
         onConfig: () => log.push('config'),
+        onToggleFinished: () => log.push('toggle-finished'),
         onToggleStreamVerbose: () => log.push('verbose'),
         onReturnToLauncher: () => log.push('launcher'),
         onQuit: () => log.push('quit'),
@@ -119,6 +121,7 @@ describe('exposure-layout key routers', () => {
     dispatch('x')
     dispatch('d')
     dispatch('c')
+    dispatch('h')
     dispatch('v')
     dispatch('v', true, false)
     dispatch('f', true, false)
@@ -141,6 +144,7 @@ describe('exposure-layout key routers', () => {
       'expand',
       'diff',
       'config',
+      'toggle-finished',
       'verbose',
       'challenge',
       'favor',
@@ -358,5 +362,59 @@ describe('exposure-layout key routers', () => {
         selectionMovedOnResult: true,
       }),
     ).toEqual({ agentId: 'a2', isDeliverable: true })
+  })
+
+  it('resolveNavigationUpdateForState moves selection off a finished child branch that auto-hides', () => {
+    const nextState = makeState({
+      status: 'running',
+      agents: [
+        {
+          id: 'a0',
+          parentId: null,
+          depth: 0,
+          hypothesis: 'Lead',
+          harness: 'claude',
+          status: 'sleeping',
+          ageLabel: '2m',
+        },
+        {
+          id: 'a1',
+          parentId: 'a0',
+          depth: 1,
+          hypothesis: 'Finished selected branch',
+          harness: 'pi',
+          status: 'completed',
+          ageLabel: '1m',
+        },
+        {
+          id: 'a2',
+          parentId: 'a0',
+          depth: 1,
+          hypothesis: 'Live sibling',
+          harness: 'agy',
+          status: 'running',
+          ageLabel: '1m',
+        },
+      ],
+    })
+    const collapsedUpdate = resolveNavigationUpdateForState({
+      nextState,
+      selectedAgentId: 'a1',
+      activeTab: 'channel',
+      narrowPane: 'channel',
+      lastAutoSwitchedResultKey: undefined,
+      showFinished: false,
+    })
+    expect(collapsedUpdate.selectedAgentId).toBe('a2')
+
+    const expandedUpdate = resolveNavigationUpdateForState({
+      nextState,
+      selectedAgentId: 'a1',
+      activeTab: 'channel',
+      narrowPane: 'channel',
+      lastAutoSwitchedResultKey: undefined,
+      showFinished: true,
+    })
+    expect(expandedUpdate.selectedAgentId).toBe('a1')
   })
 })
