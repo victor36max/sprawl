@@ -150,6 +150,11 @@ export const HARNESS_REMEDIATION: Readonly<
     installWin32: 'npm install -g @opencode/cli',
     login: 'opencode auth login',
   },
+  grok: {
+    installPosix: 'curl -fsSL https://x.ai/cli/unified/install.sh | bash',
+    installWin32: 'irm https://x.ai/cli/unified/install.ps1 | iex',
+    login: 'grok login (or export XAI_API_KEY=...)',
+  },
 }
 
 export function buildHarnessRemediation(

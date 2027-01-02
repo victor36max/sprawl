@@ -40,7 +40,16 @@ function makeFakeDriver(kind: HarnessKind, availability: CliAvailabilityResult):
 }
 
 function makeFakeRegistry(map: Partial<Record<HarnessKind, CliAvailabilityResult>>) {
-  const kinds: readonly HarnessKind[] = ['agy', 'pi', 'claude', 'codex', 'opencode', 'acp', 'shell']
+  const kinds: readonly HarnessKind[] = [
+    'agy',
+    'pi',
+    'claude',
+    'codex',
+    'opencode',
+    'grok',
+    'acp',
+    'shell',
+  ]
   return createDriverRegistry({
     drivers: kinds.map((kind) =>
       makeFakeDriver(
@@ -446,6 +455,42 @@ describe('sprawl doctor', () => {
     expect(detectHarnessAuthHint('claude', {}, homeDir).status).toBe('detected')
     expect(detectHarnessAuthHint('codex', {}, homeDir).status).toBe('detected')
     expect(detectHarnessAuthHint('opencode', {}, homeDir).status).toBe('detected')
+    expect(detectHarnessAuthHint('grok', {}, homeDir).status).toBe('unknown')
+    expect(detectHarnessAuthHint('grok', { XAI_API_KEY: 'xai-placeholder' }, homeDir)).toEqual({
+      status: 'detected',
+      detail: 'env XAI_API_KEY set',
+    })
+    mkdirSync(path.join(homeDir, '.grok'), { recursive: true })
+    writeFileSync(path.join(homeDir, '.grok', 'auth.json'), '{}', 'utf8')
+    expect(detectHarnessAuthHint('grok', {}, homeDir)).toEqual({
+      status: 'detected',
+      detail: 'credentials file found (auth.json)',
+    })
+    const customGrokHome = path.join(root, 'custom-grok')
+    mkdirSync(customGrokHome, { recursive: true })
+    writeFileSync(path.join(customGrokHome, 'config.toml'), '', 'utf8')
+    expect(detectHarnessAuthHint('grok', { GROK_HOME: customGrokHome }, homeDir)).toEqual({
+      status: 'detected',
+      detail: 'local Grok config found (config.toml)',
+    })
+    expect(
+      buildHarnessRemediation('grok', 'grok', 'darwin', false, {
+        status: 'unknown',
+        detail: 'not detected',
+      }),
+    ).toContain('https://x.ai/cli/unified/install.sh')
+    expect(
+      buildHarnessRemediation('grok', 'grok', 'win32', false, {
+        status: 'unknown',
+        detail: 'not detected',
+      }),
+    ).toContain('https://x.ai/cli/unified/install.ps1')
+    expect(
+      buildHarnessRemediation('grok', 'grok', 'linux', true, {
+        status: 'unknown',
+        detail: 'not detected',
+      }),
+    ).toContain('grok login')
     expect(detectHarnessAuthHint('agy', {}, homeDir).status).toBe('unknown')
     expect(detectHarnessAuthHint('shell', {}, homeDir).status).toBe('not_applicable')
 

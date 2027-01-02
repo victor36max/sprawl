@@ -338,6 +338,32 @@ export function detectHarnessAuthHint(
       }
     }
 
+    case 'grok': {
+      const envKey = hasNonEmptyEnvVar(env, ['XAI_API_KEY'])
+      if (envKey !== undefined) {
+        return { status: 'detected', detail: `env ${envKey} set` }
+      }
+      const grokHome =
+        getEnvCaseInsensitive(env, 'GROK_HOME')?.trim() || path.join(homeDir, '.grok')
+      const authFile = firstExistingPath([
+        path.join(grokHome, 'auth.json'),
+        path.join(grokHome, 'config.toml'),
+      ])
+      if (authFile !== undefined) {
+        return {
+          status: 'detected',
+          detail:
+            path.basename(authFile) === 'auth.json'
+              ? 'credentials file found (auth.json)'
+              : `local Grok config found (${path.basename(authFile)})`,
+        }
+      }
+      return {
+        status: 'unknown',
+        detail: `not detected locally; run "grok login" or set XAI_API_KEY`,
+      }
+    }
+
     case 'acp':
       return { status: 'not_applicable', detail: 'custom ACP profile' }
 

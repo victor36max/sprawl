@@ -70,6 +70,7 @@ describe('harness-pool-view', () => {
     expect(formatThinkingFlagHint('pi')).toBe('--thinking')
     expect(formatThinkingFlagHint('agy')).toBe('--effort')
     expect(formatThinkingFlagHint('opencode')).toBe('#variant')
+    expect(formatThinkingFlagHint('grok')).toBe('--reasoning-effort')
     expect(formatThinkingFlagHint('acp')).toBe('thought_level')
     expect(formatThinkingFlagHint('shell')).toBe('SPRAWL_EFFORT')
   })

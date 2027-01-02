@@ -560,6 +560,93 @@ describe('harness-pool-submenu', () => {
     }
   })
 
+  it('supports grok selection, discovered model picking, and reasoning-effort cycling across 60/90/140 cols and NO_COLOR', async () => {
+    const grokModels: readonly DiscoveredModel[] = [
+      {
+        id: 'grok-4.7',
+        label: 'Grok 4.7',
+        provider: 'xai',
+        contextWindow: '500K',
+        supportsThinking: true,
+      },
+      {
+        id: 'grok-5-beta',
+        label: 'Grok 5 Beta',
+        provider: 'xai',
+        contextWindow: '576K',
+        supportsThinking: true,
+      },
+    ]
+
+    for (const color of ['truecolor', 'none'] as const) {
+      const theme = createExposureTheme({ color })
+      const submenu = new HarnessPoolSubmenu({
+        profiles: {},
+        activePool: ['grok'],
+        detectedHarnesses: ['grok'],
+        theme,
+        discoverModels: async (harness) => (harness === 'grok' ? grokModels : []),
+        onDone: () => {},
+      })
+      submenu.focused = true
+
+      for (const width of [60, 90, 140]) {
+        const listLines = submenu.render(width)
+        expect(stripTerminalSequences(listLines.join('\n'))).toContain('[✓] grok')
+        for (const line of listLines) {
+          expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+          if (color === 'none') {
+            expect(line).not.toContain('\u001b[')
+          }
+        }
+      }
+
+      // Press 'e' -> edit grok profile, shows --reasoning-effort hint across 60/90/140 cols + NO_COLOR
+      submenu.handleInput('e')
+      expect(submenu.getMode()).toBe('edit')
+      await flushMicrotasks()
+      for (const width of [60, 90, 140]) {
+        const editLines = submenu.render(width)
+        const plain = stripTerminalSequences(editLines.join('\n'))
+        expect(plain).toContain('CONFIGURE PROFILE · grok')
+        expect(plain).toContain('--reasoning-effort')
+        for (const line of editLines) {
+          expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+          if (color === 'none') {
+            expect(line).not.toContain('\u001b[')
+          }
+        }
+      }
+
+      // Pick discovered model 'grok-5-beta' via filter
+      submenu.handleInput('\r')
+      expect(submenu.getMode()).toBe('model-picker')
+      for (const ch of 'grok-5') {
+        submenu.handleInput(ch)
+      }
+      submenu.handleInput('\r')
+      expect(submenu.getMode()).toBe('edit')
+      expect(submenu.getProfiles()['grok']?.model).toBe('grok-5-beta')
+
+      // Cycle reasoning effort (default -> low -> medium -> high -> xhigh)
+      submenu.handleInput('\t')
+      submenu.handleInput(' ') // low
+      expect(submenu.getProfiles()['grok']?.effort).toBe('low')
+      submenu.handleInput(' ') // medium
+      submenu.handleInput(' ') // high
+      submenu.handleInput(' ') // xhigh
+      expect(submenu.getProfiles()['grok']?.effort).toBe('xhigh')
+      expect(submenu.getProfiles()['grok']?.thinking).toBeUndefined()
+
+      submenu.handleInput('\u001b')
+      expect(stripTerminalSequences(submenu.render(140).join('\n'))).toContain(
+        'grok-5-beta · xhigh',
+      )
+
+      submenu.dispose()
+    }
+  })
+
   it('displays verified selectable models and thinking presets for claude and codex across 60/90/140 cols and NO_COLOR', async () => {
     for (const color of ['truecolor', 'none'] as const) {
       const theme = createExposureTheme({ color })

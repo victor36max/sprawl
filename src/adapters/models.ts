@@ -238,6 +238,50 @@ export const CURATED_MODELS_BY_HARNESS: Readonly<Record<HarnessKind, readonly Di
       },
     ],
     opencode: [],
+    grok: [
+      {
+        id: 'grok-4.7',
+        label: 'Grok 4.7',
+        provider: 'xai',
+        contextWindow: '500K',
+        supportsThinking: true,
+      },
+      {
+        id: 'grok-4.6',
+        label: 'Grok 4.6',
+        provider: 'xai',
+        contextWindow: '500K',
+        supportsThinking: true,
+      },
+      {
+        id: 'grok-4.5',
+        label: 'Grok 4.5',
+        provider: 'xai',
+        contextWindow: '500K',
+        supportsThinking: true,
+      },
+      {
+        id: 'grok-5-beta',
+        label: 'Grok 5 Beta',
+        provider: 'xai',
+        contextWindow: '576K',
+        supportsThinking: true,
+      },
+      {
+        id: 'grok-4.3',
+        label: 'Grok 4.3',
+        provider: 'xai',
+        contextWindow: '1M',
+        supportsThinking: true,
+      },
+      {
+        id: 'grok-4.20-0309-reasoning',
+        label: 'Grok 4.20 Reasoning',
+        provider: 'xai',
+        contextWindow: '1M',
+        supportsThinking: true,
+      },
+    ],
     acp: [],
     shell: [],
   }
@@ -445,6 +489,85 @@ export function parseOpenCodeModelsOutput(raw: string): DiscoveredModel[] {
       id: line,
       label: line,
       provider,
+    })
+  }
+
+  return results
+}
+
+/**
+ * Parse stdout from `grok models`:
+ * - Strips ANSI sequences, CR spinner frames, login/header preamble lines, and blank lines
+ * - Parses bulleted lines (`* grok-4.7 (default)`, `- grok-4.6`) emitted by `grok 2.x`
+ * - Also accepts plain single-column or `<id>\t<label>` lines as a resilient fallback
+ * - Skips the bare `default` meta-alias because the model picker already surfaces `(CLI default)`
+ * - Enriches recognized xAI model IDs with curated metadata (context window, thinking support)
+ */
+export function parseGrokModelsOutput(
+  raw: string,
+  curatedCatalog: readonly DiscoveredModel[] = CURATED_MODELS_BY_HARNESS.grok,
+): DiscoveredModel[] {
+  const curatedById = new Map<string, DiscoveredModel>()
+  for (const model of curatedCatalog) {
+    curatedById.set(model.id, model)
+  }
+
+  const results: DiscoveredModel[] = []
+  const seen = new Set<string>()
+
+  for (const rawLine of raw.split('\n')) {
+    const line = resolveTerminalLine(rawLine)
+    if (line.length === 0) {
+      continue
+    }
+    if (/^(?:you are logged in|default model:|available models:|error:|warning:)/i.test(line)) {
+      continue
+    }
+
+    let id = ''
+    let note = ''
+    const bulletMatch = /^[*-]\s+(\S+)(?:\s+\(([^)]+)\))?/.exec(line)
+    if (bulletMatch !== null) {
+      id = (bulletMatch[1] ?? '').trim()
+      note = (bulletMatch[2] ?? '').trim()
+    } else if (line.includes('\t')) {
+      const tabIndex = line.indexOf('\t')
+      id = line.slice(0, tabIndex).trim()
+      note = line.slice(tabIndex + 1).trim()
+    } else if (!/\s/.test(line)) {
+      id = line
+    } else {
+      continue
+    }
+
+    if (id.length === 0 || id.toLowerCase() === 'default' || !MODEL_ID_PATTERN.test(id)) {
+      continue
+    }
+    if (seen.has(id)) {
+      continue
+    }
+    seen.add(id)
+
+    const curated = curatedById.get(id)
+    const baseLabel = curated?.label ?? id
+    const label =
+      note.length > 0 && !baseLabel.toLowerCase().includes(note.toLowerCase())
+        ? `${baseLabel} (${note})`
+        : baseLabel
+
+    results.push({
+      id,
+      label,
+      ...(curated?.provider !== undefined
+        ? { provider: curated.provider }
+        : id.toLowerCase().startsWith('grok')
+          ? { provider: 'xai' }
+          : {}),
+      ...(curated?.contextWindow !== undefined ? { contextWindow: curated.contextWindow } : {}),
+      ...(curated?.maxOutput !== undefined ? { maxOutput: curated.maxOutput } : {}),
+      ...(curated?.supportsThinking !== undefined
+        ? { supportsThinking: curated.supportsThinking }
+        : {}),
     })
   }
 
@@ -755,7 +878,7 @@ function resolveClaudeConfigDirForRead(options: ListAvailableModelsOptions): str
 }
 
 async function discoverLiveModels(
-  harness: 'agy' | 'pi' | 'codex' | 'opencode',
+  harness: 'agy' | 'pi' | 'codex' | 'opencode' | 'grok',
   command: string,
   options: ListAvailableModelsOptions,
 ): Promise<readonly DiscoveredModel[]> {
@@ -811,6 +934,23 @@ async function discoverLiveModels(
       return parseOpenCodeModelsOutput(result.stdout)
     }
 
+    if (harness === 'grok') {
+      const grokEnv: Record<string, string> = {
+        ...env,
+        ...(getEnvCaseInsensitive(env, 'GROK_DISABLE_AUTOUPDATER') === undefined
+          ? { GROK_DISABLE_AUTOUPDATER: '1' }
+          : {}),
+      }
+      const result = await runModelDiscoveryCommand(command, ['--no-auto-update', 'models'], {
+        ...runOpts,
+        env: grokEnv,
+      })
+      if (result.stdout === undefined || options.signal?.aborted) {
+        return []
+      }
+      return parseGrokModelsOutput(result.stdout)
+    }
+
     const args =
       harness === 'agy'
         ? ['models']
@@ -838,6 +978,7 @@ async function discoverLiveModels(
  * - `agy`: runs `agy models`
  * - `pi`: runs `pi --list-models`
  * - `opencode`: runs `opencode models --standalone` (falling back to `opencode models` within the shared timeout budget)
+ * - `grok`: runs `grok --no-auto-update models`, falling back to verified curated xAI Grok models when unavailable
  * - `codex`: reads `${CODEX_HOME:-~/.codex}/models_cache.json` (read-only) or runs
  *   `codex debug models --bundled`, falling back to curated presets when unavailable
  * - `claude`: reads `${CLAUDE_CONFIG_DIR:-~/.claude}/settings.json` `availableModels` (read-only)
@@ -912,8 +1053,12 @@ export async function listAvailableModels(
     if (useCache && models.length > 0) {
       discoveryCache.set(cacheKey, models)
     }
-    if (models.length === 0 && harness === 'codex' && options.includeCuratedPresets !== false) {
-      return [...CURATED_MODELS_BY_HARNESS.codex]
+    if (
+      models.length === 0 &&
+      (harness === 'codex' || harness === 'grok') &&
+      options.includeCuratedPresets !== false
+    ) {
+      return [...CURATED_MODELS_BY_HARNESS[harness]]
     }
     return [...models]
   } finally {

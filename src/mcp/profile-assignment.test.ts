@@ -253,4 +253,57 @@ describe('mcp/profile-assignment', () => {
       ),
     ).toThrow(expect.objectContaining({ code: 'INVALID_INPUT' }))
   })
+
+  it('treats grok as its own distinct cross-vendor family for falsifier routing', () => {
+    const pool: HarnessPoolProfile[] = [
+      { name: 'claude-main', harness: 'claude', model: 'claude-opus-5-6' },
+      { name: 'grok-fast', harness: 'grok', model: 'grok-4.7' },
+      { name: 'grok-deep', harness: 'grok', model: 'grok-5-beta', capabilities: ['falsifier'] },
+      { name: 'codex-alt', harness: 'codex', model: 'gpt-6.3-astra' },
+    ]
+
+    // Falsifier challenging a claude branch picks grok-deep (cross-vendor + matching capability)
+    const challengeClaude = assignProfilesWithDetails(
+      [
+        {
+          hypothesis: 'Try to break the claude patch',
+          angle: 'Adversarial edge cases',
+          kind: 'falsifier',
+          capability: 'falsifier',
+          challenge_agent_id: 'a1',
+        },
+      ],
+      pool,
+      { profileName: 'claude-main', harness: 'claude', model: 'claude-opus-5-6' },
+      0,
+      undefined,
+      {
+        resolveChallengedAgent: () => ({ agentId: 'a1', harness: 'claude' }),
+      },
+    )
+    expect(challengeClaude[0]?.profile.name).toBe('grok-deep')
+    expect(challengeClaude[0]?.profile.harness).toBe('grok')
+    expect(challengeClaude[0]?.crossVendor).toBe(true)
+
+    // Falsifier challenging a grok branch avoids both grok-fast and grok-deep and routes to a non-grok vendor
+    const challengeGrok = assignProfilesWithDetails(
+      [
+        {
+          hypothesis: 'Try to break the grok patch',
+          angle: 'Independent verification',
+          kind: 'falsifier',
+          challenge_agent_id: 'a2',
+        },
+      ],
+      pool,
+      { profileName: 'grok-fast', harness: 'grok', model: 'grok-4.7' },
+      0,
+      undefined,
+      {
+        resolveChallengedAgent: () => ({ agentId: 'a2', harness: 'grok' }),
+      },
+    )
+    expect(challengeGrok[0]?.profile.harness).not.toBe('grok')
+    expect(challengeGrok[0]?.crossVendor).toBe(true)
+  })
 })

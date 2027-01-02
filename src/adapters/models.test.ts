@@ -16,6 +16,7 @@ import {
   parseAgyModelsOutput,
   parseClaudeSettingsModels,
   parseCodexModelsJson,
+  parseGrokModelsOutput,
   parseOpenCodeModelsOutput,
   parsePiListModelsOutput,
 } from '@/adapters/models'
@@ -182,6 +183,14 @@ describe('adapters/models', () => {
       'xhigh',
       'max',
     ])
+    expect(getThinkingLevelsForHarness('grok')).toEqual([
+      'default',
+      'low',
+      'medium',
+      'high',
+      'xhigh',
+      'max',
+    ])
     expect(getThinkingLevelsForHarness('shell')).toEqual([
       'default',
       'low',
@@ -195,6 +204,7 @@ describe('adapters/models', () => {
     expect(getNativeThinkingField('claude')).toBe('effort')
     expect(getNativeThinkingField('codex')).toBe('effort')
     expect(getNativeThinkingField('opencode')).toBe('effort')
+    expect(getNativeThinkingField('grok')).toBe('effort')
     expect(getNativeThinkingField('shell')).toBe('effort')
 
     expect(isValidThinkingLevelForHarness('agy', 'xhigh')).toBe(true)
@@ -212,6 +222,9 @@ describe('adapters/models', () => {
     expect(isValidThinkingLevelForHarness('opencode', 'minimal')).toBe(true)
     expect(isValidThinkingLevelForHarness('opencode', 'xhigh')).toBe(true)
     expect(isValidThinkingLevelForHarness('opencode', 'off')).toBe(false)
+    expect(isValidThinkingLevelForHarness('grok', 'xhigh')).toBe(true)
+    expect(isValidThinkingLevelForHarness('grok', 'max')).toBe(true)
+    expect(isValidThinkingLevelForHarness('grok', 'off')).toBe(false)
     expect(isValidThinkingLevelForHarness('shell', 'custom-budget-42')).toBe(true)
     expect(isValidThinkingLevelForHarness('shell', '   ')).toBe(false)
 
@@ -793,5 +806,84 @@ describe('adapters/models', () => {
       env: { Path: tempDir },
     })
     expect(discovered).toEqual([{ id: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro' }])
+  })
+
+  it('parses grok models output, runs live grok --no-auto-update models discovery, and falls back to curated xAI models', async () => {
+    const parsed = parseGrokModelsOutput(
+      [
+        'You are logged in with grok.com.',
+        '',
+        'Default model: grok-4.7',
+        '',
+        'Available models:',
+        '  - default',
+        '  * \u001b[32mgrok-4.7\u001b[0m (default)',
+        '  - grok-4.6',
+        '  - grok-4.5',
+        '  - custom-byok-model',
+        '  - grok-4.6',
+        '',
+      ].join('\n'),
+    )
+    expect(parsed).toEqual([
+      {
+        id: 'grok-4.7',
+        label: 'Grok 4.7 (default)',
+        provider: 'xai',
+        contextWindow: '500K',
+        supportsThinking: true,
+      },
+      {
+        id: 'grok-4.6',
+        label: 'Grok 4.6',
+        provider: 'xai',
+        contextWindow: '500K',
+        supportsThinking: true,
+      },
+      {
+        id: 'grok-4.5',
+        label: 'Grok 4.5',
+        provider: 'xai',
+        contextWindow: '500K',
+        supportsThinking: true,
+      },
+      {
+        id: 'custom-byok-model',
+        label: 'custom-byok-model',
+      },
+    ])
+
+    const tempDir = mkdtempSync(join(tmpdir(), 'sprawl-models-grok-'))
+    tempDirs.push(tempDir)
+    const grokStub = createExecutableStub(
+      tempDir,
+      'fake-grok',
+      [
+        'if (process.argv[2] === "--no-auto-update" && process.argv[3] === "models" && process.env.GROK_DISABLE_AUTOUPDATER === "1") {',
+        '  process.stdout.write("Default model: grok-4.7\\n\\nAvailable models:\\n  - default\\n  * grok-4.7 (default)\\n  - grok-5-beta\\n")',
+        '  process.exit(0)',
+        '}',
+        'process.exit(1)',
+        '',
+      ].join('\n'),
+    )
+
+    const liveModels = await listAvailableModels('grok', { command: grokStub, timeoutMs: 8_000 })
+    expect(liveModels.map((m) => m.id)).toEqual(['grok-4.7', 'grok-5-beta'])
+    expect(liveModels[0]?.provider).toBe('xai')
+
+    // Missing binary degrades cleanly to curated xAI catalog (or [] when includeCuratedPresets is false)
+    const fallback = await listAvailableModels('grok', {
+      command: join(tempDir, 'missing-grok'),
+    })
+    expect(fallback).toEqual(getCuratedModelsForHarness('grok'))
+    expect(fallback.some((m) => m.id === 'grok-4.7')).toBe(true)
+
+    expect(
+      await listAvailableModels('grok', {
+        command: join(tempDir, 'missing-grok'),
+        includeCuratedPresets: false,
+      }),
+    ).toEqual([])
   })
 })

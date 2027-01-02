@@ -132,6 +132,17 @@ export {
 } from '@/adapters/opencode'
 
 export {
+  buildGrokArgs,
+  buildGrokAuthenticateParams,
+  buildGrokEnv,
+  createGrokDriver,
+  GROK_DEFAULT_COMMAND,
+  GrokDriver,
+  selectGrokAcpAuthMethod,
+  type GrokDriverOptions,
+} from '@/adapters/grok'
+
+export {
   ACP_CLIENT_NAME,
   ACP_CLIENT_TITLE,
   ACP_DEFAULT_CLIENT_VERSION,
@@ -219,6 +230,7 @@ export {
   parseAgyModelsOutput,
   parseClaudeSettingsModels,
   parseCodexModelsJson,
+  parseGrokModelsOutput,
   parseOpenCodeModelsOutput,
   parsePiListModelsOutput,
   THINKING_LEVELS_BY_HARNESS,

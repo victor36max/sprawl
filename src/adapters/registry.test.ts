@@ -7,6 +7,7 @@ import { buildAgyArgs } from '@/adapters/agy'
 import { buildClaudeArgs } from '@/adapters/claude'
 import { buildCodexArgs } from '@/adapters/codex'
 import type { AgentStartOptions, CliDriver } from '@/adapters/driver'
+import { buildGrokArgs } from '@/adapters/grok'
 import { buildOpenCodeArgs } from '@/adapters/opencode'
 import { buildPiArgs } from '@/adapters/pi'
 import {
@@ -93,6 +94,10 @@ describe('driver registry factory & PATH auto-detection', () => {
         kind: 'opencode',
         result: { available: false, reason: 'Command "opencode" not found on PATH' },
       },
+      {
+        kind: 'grok',
+        result: { available: false, reason: 'Command "grok" not found on PATH' },
+      },
     ])
 
     const availableOnly = await registry.detectAvailable()
@@ -157,6 +162,7 @@ describe('driver registry factory & PATH auto-detection', () => {
     expect(registry.resolve(configProfile).kind).toBe('codex')
     expect(buildCodexArgs(baseOptions, configProfile)).toContain('--color')
     expect(buildOpenCodeArgs(baseOptions, configProfile)).toContain('--color')
+    expect(buildGrokArgs(baseOptions, configProfile)).toContain('--color')
     expect(buildClaudeArgs(baseOptions, configProfile, {})).toContain('--color')
     expect(
       buildAgyArgs(baseOptions, configProfile, {
@@ -173,10 +179,11 @@ describe('driver registry factory & PATH auto-detection', () => {
     expect(buildShellEnv(baseOptions, configProfile, 1)['SPRAWL_MODEL']).toBe('gpt-5.3-codex')
   })
 
-  it('creates all 7 default drivers via createDefaultDrivers and probes concurrently', async () => {
+  it('creates all 8 default drivers via createDefaultDrivers and probes concurrently', async () => {
     const binDir = await makeTempDir('sprawl-default-drivers-')
     const fakeAgy = await createFakeCli(binDir, 'agy', '1.6.6')
     const fakeOpenCode = await createFakeCli(binDir, 'opencode', '2.7.0')
+    const fakeGrok = await createFakeCli(binDir, 'grok', 'grok 2.0.31')
     const fakeAcp = await createFakeCli(binDir, 'my-acp', 'ok')
     const fakeShell = await createFakeCli(binDir, 'my-shell', 'ok')
 
@@ -184,6 +191,7 @@ describe('driver registry factory & PATH auto-detection', () => {
       env: { PATH: binDir },
       agy: { command: fakeAgy },
       opencode: { command: fakeOpenCode },
+      grok: { command: fakeGrok },
       acp: { command: fakeAcp },
       shell: { command: fakeShell },
     })
@@ -194,6 +202,7 @@ describe('driver registry factory & PATH auto-detection', () => {
       'claude',
       'codex',
       'opencode',
+      'grok',
       'acp',
       'shell',
     ])
@@ -202,6 +211,7 @@ describe('driver registry factory & PATH auto-detection', () => {
     expect(drivers.get('agy')?.supportsLiveSteer).toBe(false)
     expect(drivers.get('codex')?.supportsLiveSteer).toBe(false)
     expect(drivers.get('opencode')?.supportsLiveSteer).toBe(false)
+    expect(drivers.get('grok')?.supportsLiveSteer).toBe(false)
     expect(drivers.get('acp')?.supportsLiveSteer).toBe(false)
     expect(drivers.get('shell')?.supportsLiveSteer).toBe(false)
 
@@ -209,6 +219,7 @@ describe('driver registry factory & PATH auto-detection', () => {
     expect(probed.filter((entry) => entry.result.available).map((entry) => entry.kind)).toEqual([
       'agy',
       'opencode',
+      'grok',
       'acp',
       'shell',
     ])
