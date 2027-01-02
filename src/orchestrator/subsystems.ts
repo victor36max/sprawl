@@ -21,12 +21,18 @@ import {
   recordMessageWatchdogProgress,
   recordWatchdogStallDetected,
 } from '@/orchestrator/controls'
+import { publishDeliverableCheckpoint } from '@/orchestrator/conversation'
 import { ProposalEvaluator } from '@/orchestrator/evaluator'
 import { ProfileHealthTracker } from '@/orchestrator/profile-health'
 import { applyBranchCompletedEffects } from '@/orchestrator/recovery'
 import { MessageRouter, wakeParentIfAllChildrenTerminal } from '@/orchestrator/router'
 import { ConcurrencySemaphore, SemaphoreCancelledError } from '@/orchestrator/semaphore'
-import type { CapKind, OrchestratorEvent, SwarmOrchestratorOptions } from '@/orchestrator/types'
+import type {
+  CapKind,
+  LeadWaitingHumanReason,
+  OrchestratorEvent,
+  SwarmOrchestratorOptions,
+} from '@/orchestrator/types'
 import { SwarmWatchdog, type WatchdogStallDecision } from '@/orchestrator/watchdog'
 import {
   LEAD_COORDINATOR_AGENT_ID,
@@ -691,4 +697,78 @@ export async function runQueuedAgentSlot(params: {
   if (!startedTurn) {
     params.requestQuiescenceCheck()
   }
+}
+
+export async function teardownOrchestratorRuntime(params: {
+  readonly reason: string
+  readonly stopWatchdogTimer: () => void
+  readonly semaphore: ConcurrencySemaphore
+  readonly runner: AgentRunner
+  readonly evaluator: ProposalEvaluator
+  readonly activeTasks: ReadonlySet<Promise<void>>
+  readonly activeExpansions: ReadonlySet<Promise<void>>
+  readonly waitForReconcileIdle: () => Promise<void>
+  readonly mcpServer: LocalMcpServer | null
+}): Promise<void> {
+  params.stopWatchdogTimer()
+  params.semaphore.cancelAllQueued(params.reason)
+  await params.runner.stopAll('SIGTERM').catch(() => {})
+  await params.evaluator.waitForAll().catch(() => {})
+  await Promise.allSettled([
+    ...params.activeTasks,
+    ...params.activeExpansions,
+    params.waitForReconcileIdle(),
+  ])
+  await params.mcpServer?.close().catch(() => {})
+}
+
+export async function runContinuousDeliverableResolution(params: {
+  readonly runId: string
+  readonly proposalId: string
+  readonly store: SprawlStore
+  readonly workspaceManager: WorkspaceManager
+  readonly router: MessageRouter
+  readonly watchdog: SwarmWatchdog
+  readonly checkpointNumber: number
+  readonly promotionStrategy: RepoPromotionStrategy
+  readonly outputDir?: string
+  readonly overwritePromotion: boolean
+  readonly startedAtMs: number
+  readonly nowMs: () => number
+  readonly clock?: Clock
+  readonly emit: (event: OrchestratorEvent) => void
+  readonly scheduleWake: (agentId: string, reason: string, priority: number) => void
+  readonly setLeadWaitingHuman: (reason: LeadWaitingHumanReason) => void
+}): Promise<{ readonly handled: boolean; readonly ok: boolean }> {
+  const winningProposal = params.store.getProposal(params.proposalId)
+  const winnerAgentId = winningProposal?.agentId ?? null
+  if (winningProposal === null || winnerAgentId === null) {
+    return { handled: false, ok: false }
+  }
+  const run = params.store.getRun(params.runId)
+  const winnerAgent = params.store.getAgent(winnerAgentId)
+  if (run === null || winnerAgent === null) {
+    return { handled: false, ok: false }
+  }
+  const res = await publishDeliverableCheckpoint({
+    runId: run.id,
+    store: params.store,
+    workspaceManager: params.workspaceManager,
+    router: params.router,
+    watchdog: params.watchdog,
+    run,
+    proposal: winningProposal,
+    agent: winnerAgent,
+    checkpointNumber: params.checkpointNumber,
+    promotionStrategy: params.promotionStrategy,
+    ...(params.outputDir !== undefined ? { outputDir: params.outputDir } : {}),
+    overwritePromotion: params.overwritePromotion,
+    startedAtMs: params.startedAtMs,
+    nowMs: params.nowMs,
+    ...(params.clock !== undefined ? { clock: params.clock } : {}),
+    emit: params.emit,
+    scheduleWake: params.scheduleWake,
+    setLeadWaitingHuman: params.setLeadWaitingHuman,
+  })
+  return { handled: true, ok: res.ok }
 }

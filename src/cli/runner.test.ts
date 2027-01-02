@@ -525,7 +525,15 @@ if (agentId === 'a0') {
             if (event.type === 'deliverable_ready') {
               setTimeout(() => {
                 if (tuiBridgeRef !== undefined) {
-                  // Deliverable card is visible inline in [1] Chat, and Alt+5 opens [5] Result
+                  // Delivering a new result auto-switches straight to [5] Result once
+                  expect(tuiBridgeRef.app.getActiveTab()).toBe('result')
+                  resultScreenText = tuiBridgeRef.app
+                    .renderFrame(120, 30)
+                    .map(stripTerminalSequences)
+                    .join('\n')
+                  // Manual switch back to [1] Chat shows the inline Deliverable card & shortcut
+                  terminal.sendInput('\x1b1')
+                  expect(tuiBridgeRef.app.getActiveTab()).toBe('channel')
                   const chatScreen = tuiBridgeRef.app
                     .renderFrame(120, 30)
                     .map(stripTerminalSequences)
@@ -533,10 +541,6 @@ if (agentId === 'a0') {
                   expect(chatScreen).toContain('DELIVERABLE')
                   expect(chatScreen).toContain('[5] Open in Result')
                   terminal.sendInput('\x1b5')
-                  resultScreenText = tuiBridgeRef.app
-                    .renderFrame(120, 30)
-                    .map(stripTerminalSequences)
-                    .join('\n')
                 }
                 terminal.sendInput('\t')
                 terminal.sendInput('q')

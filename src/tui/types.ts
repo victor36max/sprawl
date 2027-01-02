@@ -88,6 +88,28 @@ export type ChatEntryKind =
   | 'deliverable_failed'
   | 'message'
 
+export type StoryBeatKind =
+  | 'cohort_spawned'
+  | 'dead_end_logged'
+  | 'falsifier_event'
+  | 'human_whiteboard'
+  | 'human_tree_nudge'
+  | 'elite_or_composed'
+  | 'phase_or_deliverable'
+
+export type StoryBeatTarget =
+  | { readonly kind: 'tab'; readonly tab: InspectorTab; readonly agentId?: string }
+  | { readonly kind: 'agent'; readonly agentId: string; readonly tab?: InspectorTab }
+
+export interface StoryBeatView {
+  readonly kind: StoryBeatKind
+  readonly glyph: string
+  readonly text: string
+  readonly coalesceKey?: string
+  readonly repeatCount?: number
+  readonly target?: StoryBeatTarget
+}
+
 export type HumanDeliveryBadge = 'steered' | 'queued' | 'woke' | 'sent'
 
 export interface DeliverableCardView {
@@ -129,6 +151,7 @@ export interface ChannelMessageView {
   readonly deliveryStatus?: HumanDeliveryBadge
   readonly clockTime?: string
   readonly deliverable?: DeliverableCardView
+  readonly storyBeat?: StoryBeatView
   readonly mentions?: readonly string[]
   readonly deadEnd?: DeadEndDetailsView
 }
@@ -215,10 +238,13 @@ export interface ExposureState {
 
 export type FocusMode = 'composer' | 'nav'
 
+export type ComposerWhiteboardCommand = 'dead_end' | 'finding'
+
 export interface ComposerSubmitPayload {
   readonly targetAgentId: string | null
   readonly message: string
   readonly rawInput: string
+  readonly command?: ComposerWhiteboardCommand
 }
 
 export type SteerTarget =
@@ -229,6 +255,10 @@ export type SteerDockMode = 'steer' | 'follow-up'
 
 export interface ExposureActions {
   readonly onSendMessage?: (payload: ComposerSubmitPayload) => void | Promise<void>
+  readonly onPostWhiteboardNote?: (
+    kind: ComposerWhiteboardCommand,
+    message: string,
+  ) => void | Promise<void>
   readonly onInterruptLead?: () => void | Promise<void>
   readonly onStopAllActive?: () => void | Promise<void>
   readonly onSteer?: (target: SteerTarget, message: string) => void | Promise<void>

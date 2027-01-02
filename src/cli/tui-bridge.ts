@@ -16,9 +16,11 @@ import {
   formatRelativeAge,
   hydratePersistedDeliverableSummary,
   projectAgentNodeView,
+  projectLiveSettingsState,
   projectStoreChannels,
   readPersistedOptionalCap,
 } from '@/cli/tui-projection'
+import { buildChatErrorNoticeMessage, buildOptimisticHumanEchoMessage } from '@/cli/tui-story-beats'
 import {
   formatDurationMs,
   saveGlobalTheme,
@@ -45,11 +47,11 @@ import {
   type AgentNodeView,
   type ChannelMessageView,
   type CompletionSummaryView,
+  type ComposerWhiteboardCommand,
   type ExposureAppearance,
   type ExposureState,
   type ExposureThemeOptions,
   type LeadWaitingReason,
-  type LiveSettingsState,
   type StreamEntryView,
   type UrgencyBannerView,
 } from '@/tui/index'
@@ -82,7 +84,11 @@ export interface TuiBridgeOptions {
     Partial<
       Pick<
         SwarmOrchestrator,
-        'updateGuardrails' | 'sendHumanMessage' | 'interruptLead' | 'stopAllActive'
+        | 'updateGuardrails'
+        | 'sendHumanMessage'
+        | 'postWhiteboardNote'
+        | 'interruptLead'
+        | 'stopAllActive'
       >
     >
   readonly initialRunId: string
@@ -188,9 +194,21 @@ export class TuiOrchestratorBridge {
             ? { workspaceManager: options.workspaceManager }
             : {}),
         }),
-        onSendMessage: async ({ targetAgentId, message, rawInput }) => {
+        onPostWhiteboardNote: async (command, message) => {
+          const rawInput = `${command === 'dead_end' ? '/dead-end' : '/finding'} ${message}`
           if (this.postCompletionActive) {
             this.dispatchPostCompletionAction({ kind: 'follow-up', message: rawInput })
+            return
+          }
+          await this.handleWhiteboardNoteSubmit(command, message, rawInput)
+        },
+        onSendMessage: async ({ targetAgentId, message, rawInput, command }) => {
+          if (this.postCompletionActive) {
+            this.dispatchPostCompletionAction({ kind: 'follow-up', message: rawInput })
+            return
+          }
+          if (command !== undefined) {
+            await this.handleWhiteboardNoteSubmit(command, message, rawInput)
             return
           }
           if (this.orchestrator.sendHumanMessage !== undefined) {
@@ -973,45 +991,13 @@ export class TuiOrchestratorBridge {
     const totalWorkers = workers.length
     const status = totalWorkers === 0 && run.status === 'running' ? 'booting' : run.status
 
-    const hasPersistedConfig = Object.keys(run.config).length > 0
-    const persistedMaxTime =
-      this.guardrailMaxTimeOverride !== undefined
-        ? (this.guardrailMaxTimeOverride ?? undefined)
-        : readPersistedOptionalCap(
-            run.config,
-            'maxTimeMs',
-            hasPersistedConfig ? undefined : this.config?.maxTimeMs,
-          )
-    const persistedMaxCost =
-      this.guardrailMaxCostOverride !== undefined
-        ? (this.guardrailMaxCostOverride ?? undefined)
-        : readPersistedOptionalCap(
-            run.config,
-            'maxCost',
-            hasPersistedConfig ? undefined : this.config?.maxCost,
-          )
-    const persistedSandbox =
-      typeof run.config['sandbox'] === 'boolean'
-        ? run.config['sandbox']
-        : (this.config?.sandbox ?? false)
-    const activePoolNames =
-      this.config !== undefined
-        ? this.config.pool.profiles.map((profile) => profile.name)
-        : Array.isArray(run.config['pool'])
-          ? (run.config['pool'] as unknown[]).filter(
-              (entry): entry is string => typeof entry === 'string',
-            )
-          : []
-
-    const settings: LiveSettingsState = {
-      workspaceMode: run.workspaceMode,
-      sandbox: persistedSandbox,
-      ...(persistedMaxTime !== undefined ? { maxTimeMs: persistedMaxTime } : {}),
-      ...(persistedMaxCost !== undefined ? { maxCost: persistedMaxCost } : {}),
-      activePoolNames,
-      defaultSaveScope: 'project',
-      theme: this.app?.getThemePreference() ?? this.config?.theme ?? 'auto',
-    }
+    const settings = projectLiveSettingsState({
+      run,
+      ...(this.config !== undefined ? { config: this.config } : {}),
+      guardrailMaxTimeOverride: this.guardrailMaxTimeOverride,
+      guardrailMaxCostOverride: this.guardrailMaxCostOverride,
+      ...(this.app !== undefined ? { appThemePreference: this.app.getThemePreference() } : {}),
+    })
 
     return {
       runId: run.id,
@@ -1057,47 +1043,72 @@ export class TuiOrchestratorBridge {
     }
   }
 
-  private pushOptimisticHumanEcho(targetAgentId: string | null, message: string): number {
+  private async handleWhiteboardNoteSubmit(
+    command: ComposerWhiteboardCommand,
+    message: string,
+    rawInput: string,
+  ): Promise<void> {
+    const echoId = this.pushOptimisticHumanEcho(null, message, command)
+    this.sync()
+    try {
+      if (this.orchestrator.postWhiteboardNote !== undefined) {
+        await this.orchestrator.postWhiteboardNote(command, message)
+      } else if (this.orchestrator.sendHumanMessage !== undefined) {
+        await this.orchestrator.sendHumanMessage(rawInput)
+      } else {
+        await this.orchestrator.steer({ scope: 'global' }, rawInput)
+      }
+      this.removeOptimisticHumanEcho(echoId)
+      this.sync()
+    } catch (error) {
+      this.removeOptimisticHumanEcho(echoId)
+      this.pushChatErrorNotice(null, error, command)
+      this.reportActionError('postWhiteboardNote', error)
+    }
+  }
+
+  private pushOptimisticHumanEcho(
+    targetAgentId: string | null,
+    message: string,
+    command?: ComposerWhiteboardCommand,
+  ): number {
     this.pendingEchoSeq += 1
     const echoId = 900_000_000 + this.pendingEchoSeq
     const isoNow = new Date(this.nowMs()).toISOString()
     const clockTime = extractShortClockTime(isoNow)
-    const currentState = this.app.getState()
-    const deliveryStatus = isTargetAgentBusy(currentState, targetAgentId) ? 'queued' : 'sent'
-    this.pendingHumanEchoes.push({
-      id: echoId,
-      channelKind: targetAgentId === null ? 'global' : 'scoped',
-      agentId: null,
-      senderLabel: 'human',
-      chatKind: 'human',
-      targetAgentId,
-      deliveryStatus,
-      body: message,
-      createdAt: isoNow,
-      ageLabel: '0s ago',
-      ...(clockTime !== undefined ? { clockTime } : {}),
-    })
+    const deliveryStatus = isTargetAgentBusy(this.app.getState(), targetAgentId) ? 'queued' : 'sent'
+    this.pendingHumanEchoes.push(
+      buildOptimisticHumanEchoMessage({
+        id: echoId,
+        targetAgentId,
+        message,
+        ...(command !== undefined ? { command } : {}),
+        deliveryStatus,
+        isoNow,
+        ...(clockTime !== undefined ? { clockTime } : {}),
+      }),
+    )
     return echoId
   }
 
-  private pushChatErrorNotice(targetAgentId: string | null, error: unknown): void {
+  private pushChatErrorNotice(
+    targetAgentId: string | null,
+    error: unknown,
+    command?: ComposerWhiteboardCommand,
+  ): void {
     this.pendingEchoSeq += 1
     const isoNow = new Date(this.nowMs()).toISOString()
     const clockTime = extractShortClockTime(isoNow)
-    const raw = error instanceof Error ? error.message : String(error)
-    const targetLabel =
-      targetAgentId === null ? '#global' : targetAgentId === 'a0' ? 'a0' : `@${targetAgentId}`
-    this.localChatNotices.push({
-      id: 950_000_000 + this.pendingEchoSeq,
-      channelKind: targetAgentId === null ? 'global' : 'scoped',
-      agentId: null,
-      senderLabel: 'system',
-      chatKind: 'milestone',
-      body: `Could not send to ${targetLabel}: ${summarizeErrorMessage(raw)}`,
-      createdAt: isoNow,
-      ageLabel: '0s ago',
-      ...(clockTime !== undefined ? { clockTime } : {}),
-    })
+    this.localChatNotices.push(
+      buildChatErrorNoticeMessage({
+        id: 950_000_000 + this.pendingEchoSeq,
+        targetAgentId,
+        error,
+        ...(command !== undefined ? { command } : {}),
+        isoNow,
+        ...(clockTime !== undefined ? { clockTime } : {}),
+      }),
+    )
     if (this.localChatNotices.length > 20) {
       this.localChatNotices.splice(0, this.localChatNotices.length - 20)
     }

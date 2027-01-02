@@ -16,6 +16,11 @@ import {
 } from '@/orchestrator/types'
 import type { SwarmWatchdog } from '@/orchestrator/watchdog'
 import {
+  HUMAN_WHITEBOARD_NOTE_EVENT_KIND,
+  parseWhiteboardSlashCommand,
+  persistHumanWhiteboardNote,
+} from '@/orchestrator/whiteboard'
+import {
   DEFAULT_CHANNEL_NAMES,
   TERMINAL_AGENT_STATUSES,
   nowIso,
@@ -382,6 +387,45 @@ export async function activateFollowUpLeadAndDeliver(params: {
       runId: run.id,
       timestamp: nowIso(clock),
       agent: leadAgent,
+    })
+  }
+
+  const whiteboardCmd = parseWhiteboardSlashCommand(initialized.message)
+  if (whiteboardCmd !== null) {
+    const persisted = persistHumanWhiteboardNote({
+      store,
+      runId: run.id,
+      kind: whiteboardCmd.kind,
+      body: whiteboardCmd.body,
+    })
+    if (whiteboardCmd.kind === 'finding') {
+      store.advanceMessageReadWatermark(leadAgent.id, persisted.channel.id, persisted.message.id)
+    }
+    store.appendEvent({
+      runId: run.id,
+      agentId: null,
+      kind: HUMAN_WHITEBOARD_NOTE_EVENT_KIND,
+      payload: {
+        noteKind: whiteboardCmd.kind,
+        messageId: persisted.message.id,
+        channelId: persisted.channel.id,
+        channelName: persisted.channel.name,
+        senderLabel: 'you',
+        source: 'human',
+        body: persisted.body,
+        ...(persisted.rootCause !== undefined ? { rootCause: persisted.rootCause } : {}),
+        steeredAgentIds: [],
+        queuedAgentIds: [],
+        wokenAgentIds: [leadAgent.id],
+      },
+    })
+    emit({
+      type: 'message_posted',
+      runId: run.id,
+      timestamp: nowIso(clock),
+      message: persisted.message,
+      channelKind: persisted.channel.kind,
+      channelName: persisted.channel.name,
     })
   }
 

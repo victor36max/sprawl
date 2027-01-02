@@ -1069,4 +1069,38 @@ describe('orchestrator/prompts', () => {
     expect(withSeeds).toContain('inspect_branch')
     expect(withSeeds).toContain('cherry_pick_branch')
   })
+
+  it('instructs Lead a0 to co-frame out loud at launch and post non-blocking between-cohort check-ins with zero mandatory approval gate (ADR 0001)', () => {
+    const leadAgent: AgentRecord = {
+      ...SAMPLE_AGENT,
+      id: LEAD_COORDINATOR_AGENT_ID,
+      parentId: null,
+      depth: 0,
+    }
+    const systemPrompt = buildWorkerSystemPrompt({
+      run: SAMPLE_RUN,
+      agent: leadAgent,
+      parent: null,
+      sharedDir: '/tmp/shared',
+    })
+    const initialPrompt = buildWorkerInitialPrompt({
+      run: SAMPLE_RUN,
+      agent: leadAgent,
+      parent: null,
+      findings: [],
+      deadEnds: [],
+      resumed: false,
+    })
+
+    for (const promptText of [systemPrompt, initialPrompt]) {
+      expect(promptText).toContain('Co-frame out loud')
+      expect(promptText).toContain('3–4 line plain-English summary')
+      expect(promptText).toContain('zero mandatory plan-approval gate')
+      expect(promptText).toContain('ask_user')
+      expect(promptText).toContain('2-sentence')
+      expect(promptText).toContain('Cohort 1 to Cohort 2')
+      expect(promptText).toContain('/dead-end')
+      expect(promptText).toContain('/finding')
+    }
+  })
 })

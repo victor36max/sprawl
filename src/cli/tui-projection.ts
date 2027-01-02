@@ -6,6 +6,7 @@ import {
   normalizeToolResultStreamPayload,
 } from '@/adapters/tool-summary'
 import { formatPromotionTarget } from '@/cli/headless-bridge'
+import { projectStoryBeatMessages } from '@/cli/tui-story-beats'
 import {
   BRANCH_FOLD_KIND,
   collectComposedSourceBranches,
@@ -23,6 +24,7 @@ import {
   type SprawlStore,
 } from '@/store/index'
 import {
+  coalesceStoryBeatMessages,
   isTerminalRunStatus,
   type AgentLiveActivityView,
   type AgentNodeView,
@@ -31,7 +33,9 @@ import {
   type DeadEndDetailsView,
   type DeliverableCardView,
   type ExposureState,
+  type ExposureThemeMode,
   type HumanDeliveryBadge,
+  type LiveSettingsState,
   type RepoDiffStatsView,
   type RunUsageView,
   type StreamEntryView,
@@ -156,94 +160,6 @@ function formatStoppedAllMilestoneBody(
     return `Stopped ${leadId} + ${String(stoppedChildren.length)} ${stoppedChildren.length === 1 ? 'child' : 'children'}`
   }
   return fallbackBody.trim().length > 0 ? `Stopped ${leadId}` : 'Stopped active agents'
-}
-
-function projectSwarmMilestoneEvents(params: {
-  readonly store: SprawlStore
-  readonly runId: string
-  readonly findingsAgentIds: ReadonlySet<string>
-  readonly nowMs: number
-}): ChannelMessageView[] {
-  const milestones: ChannelMessageView[] = []
-  const events = params.store.listEvents(params.runId)
-
-  for (const event of events) {
-    const clockTime = extractShortClockTime(event.createdAt)
-    const ageLabel = `${formatRelativeAge(event.createdAt, params.nowMs)} ago`
-    const syntheticId = -(1_000_000 + event.id)
-
-    if (event.kind === 'children_spawned') {
-      const parentId =
-        typeof event.payload['parentId'] === 'string'
-          ? event.payload['parentId']
-          : (event.agentId ?? 'a0')
-      const childIds = readStringArray(event.payload['childIds'])
-      if (childIds.length === 0) {
-        continue
-      }
-      milestones.push({
-        id: syntheticId,
-        channelKind: 'scoped',
-        agentId: parentId,
-        senderLabel: 'system',
-        chatKind: 'milestone',
-        body: `${parentId} spawned ${childIds.join(', ')}`,
-        createdAt: event.createdAt,
-        ageLabel,
-        ...(clockTime !== undefined ? { clockTime } : {}),
-      })
-      continue
-    }
-
-    if (event.kind === 'branch_completed') {
-      const targetId =
-        typeof event.payload['targetAgentId'] === 'string'
-          ? event.payload['targetAgentId']
-          : (event.agentId ?? 'branch')
-      const summary =
-        typeof event.payload['summary'] === 'string' ? event.payload['summary'].trim() : ''
-      const suffix =
-        summary.length > 0
-          ? summary
-          : params.findingsAgentIds.has(targetId)
-            ? 'findings posted'
-            : ''
-      milestones.push({
-        id: syntheticId,
-        channelKind: 'scoped',
-        agentId: targetId,
-        senderLabel: 'system',
-        chatKind: 'milestone',
-        body: suffix.length > 0 ? `${targetId} completed · ${suffix}` : `${targetId} completed`,
-        createdAt: event.createdAt,
-        ageLabel,
-        ...(clockTime !== undefined ? { clockTime } : {}),
-      })
-      continue
-    }
-
-    if (event.kind === 'branch_pruned') {
-      const targetId =
-        typeof event.payload['targetAgentId'] === 'string'
-          ? event.payload['targetAgentId']
-          : (event.agentId ?? 'branch')
-      const reason =
-        typeof event.payload['reason'] === 'string' ? event.payload['reason'].trim() : ''
-      milestones.push({
-        id: syntheticId,
-        channelKind: 'scoped',
-        agentId: targetId,
-        senderLabel: 'system',
-        chatKind: 'milestone',
-        body: reason.length > 0 ? `${targetId} pruned · ${reason}` : `${targetId} pruned`,
-        createdAt: event.createdAt,
-        ageLabel,
-        ...(clockTime !== undefined ? { clockTime } : {}),
-      })
-    }
-  }
-
-  return milestones
 }
 
 export function compareChannelMessagesByTime(a: ChannelMessageView, b: ChannelMessageView): number {
@@ -473,40 +389,46 @@ export function projectStoreChannels(params: {
     return base
   }
 
+  const rawFindingMessages: MessageRecord[] = []
+  const rawDeadEndMessages: MessageRecord[] = []
+
   for (const channel of params.channels) {
     const rawMessages = params.store.listChannelMessages(params.runId, channel.id)
     if (channel.kind === 'findings' || channel.name === DEFAULT_CHANNEL_NAMES.findings) {
       let findingOrdinal = 0
       for (const msg of rawMessages) {
+        rawFindingMessages.push(msg)
         if (!isFindingsCheckpointMessage(msg)) {
           findingOrdinal += 1
         }
         findings.push(mapMessage(channel, msg, findingOrdinal))
       }
     } else if (channel.kind === 'dead_ends' || channel.name === DEFAULT_CHANNEL_NAMES.deadEnds) {
-      rawMessages.forEach((msg, idx) => deadEnds.push(mapMessage(channel, msg, idx + 1)))
+      rawMessages.forEach((msg, idx) => {
+        rawDeadEndMessages.push(msg)
+        deadEnds.push(mapMessage(channel, msg, idx + 1))
+      })
     } else {
       rawMessages.forEach((msg, idx) => channelMessages.push(mapMessage(channel, msg, idx + 1)))
     }
   }
 
-  const findingsAgentIds = new Set<string>()
-  for (const finding of findings) {
-    if (finding.agentId) {
-      findingsAgentIds.add(finding.agentId)
-    }
-  }
-
-  const milestones = projectSwarmMilestoneEvents({
+  const storyBeats = projectStoryBeatMessages({
     store: params.store,
     runId: params.runId,
-    findingsAgentIds,
+    workerById: params.workerById,
+    rawFindingMessages,
+    rawDeadEndMessages,
     nowMs: params.nowMs,
   })
-  channelMessages.push(...milestones)
+  channelMessages.push(...storyBeats)
 
   channelMessages.sort(compareChannelMessagesByTime)
-  return { channelMessages, findings, deadEnds }
+  return {
+    channelMessages: coalesceStoryBeatMessages(channelMessages),
+    findings,
+    deadEnds,
+  }
 }
 
 function isJsonObject(value: unknown): value is Record<string, unknown> {
@@ -1093,6 +1015,59 @@ export function projectAgentNodeView(params: ProjectAgentNodeViewParams): AgentN
     ...(scopedChannelName !== undefined ? { scopedChannelName } : {}),
     ...(liveActivity !== undefined ? { liveActivity } : {}),
     ...(unreadMentions !== undefined && unreadMentions > 0 ? { unreadMentions } : {}),
+  }
+}
+
+export function projectLiveSettingsState(params: {
+  readonly run: RunRecord
+  readonly config?: {
+    readonly maxTimeMs?: number
+    readonly maxCost?: number
+    readonly sandbox: boolean
+    readonly theme: ExposureThemeMode
+    readonly pool: { readonly profiles: readonly { readonly name: string }[] }
+  }
+  readonly guardrailMaxTimeOverride?: number | null | undefined
+  readonly guardrailMaxCostOverride?: number | null | undefined
+  readonly appThemePreference?: ExposureThemeMode
+}): LiveSettingsState {
+  const { run, config } = params
+  const hasPersistedConfig = Object.keys(run.config).length > 0
+  const persistedMaxTime =
+    params.guardrailMaxTimeOverride !== undefined
+      ? (params.guardrailMaxTimeOverride ?? undefined)
+      : readPersistedOptionalCap(
+          run.config,
+          'maxTimeMs',
+          hasPersistedConfig ? undefined : config?.maxTimeMs,
+        )
+  const persistedMaxCost =
+    params.guardrailMaxCostOverride !== undefined
+      ? (params.guardrailMaxCostOverride ?? undefined)
+      : readPersistedOptionalCap(
+          run.config,
+          'maxCost',
+          hasPersistedConfig ? undefined : config?.maxCost,
+        )
+  const persistedSandbox =
+    typeof run.config['sandbox'] === 'boolean' ? run.config['sandbox'] : (config?.sandbox ?? false)
+  const activePoolNames =
+    config !== undefined
+      ? config.pool.profiles.map((profile) => profile.name)
+      : Array.isArray(run.config['pool'])
+        ? (run.config['pool'] as unknown[]).filter(
+            (entry): entry is string => typeof entry === 'string',
+          )
+        : []
+
+  return {
+    workspaceMode: run.workspaceMode,
+    sandbox: persistedSandbox,
+    ...(persistedMaxTime !== undefined ? { maxTimeMs: persistedMaxTime } : {}),
+    ...(persistedMaxCost !== undefined ? { maxCost: persistedMaxCost } : {}),
+    activePoolNames,
+    defaultSaveScope: 'project',
+    theme: params.appThemePreference ?? config?.theme ?? 'auto',
   }
 }
 

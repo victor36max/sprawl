@@ -13,6 +13,7 @@ import {
   type SendHumanMessageResult,
   type StopAllActiveResult,
 } from '@/orchestrator/types'
+import { deliverHumanWhiteboardNote, parseWhiteboardSlashCommand } from '@/orchestrator/whiteboard'
 import type { SwarmWatchdog } from '@/orchestrator/watchdog'
 import {
   collectComposedSourceBranches,
@@ -171,6 +172,34 @@ export async function deliverHumanMessage(params: {
     scheduleWake,
     scheduleLaunch,
   } = params
+
+  if (options?.target === undefined) {
+    const whiteboard = parseWhiteboardSlashCommand(params.message)
+    if (whiteboard !== null) {
+      const result = await deliverHumanWhiteboardNote({
+        runId,
+        store,
+        router,
+        watchdog,
+        continuousMode,
+        kind: whiteboard.kind,
+        body: whiteboard.body,
+        ...(clock !== undefined ? { clock } : {}),
+        emit,
+        steerAgent,
+        clearLeadWaitingHuman,
+        scheduleWake,
+        scheduleLaunch,
+      })
+      return {
+        targetAgentId: null,
+        scope: 'global',
+        delivery: result.delivery,
+        message: result.message,
+        activeChildIds: listActiveChildSpecialists(store, runId).map((child) => child.id),
+      }
+    }
+  }
 
   const parsed = parseHumanMessageTarget({
     store,
