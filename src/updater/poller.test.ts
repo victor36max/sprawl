@@ -314,6 +314,8 @@ describe('updater/poller', () => {
       env: {},
       isTty: true,
       command: 'run',
+      platform: 'linux',
+      arch: 'x64',
       channelInfo,
       autoUpdateScheduled: true,
       pollIntervalMs: 30 * 60 * 1000,
