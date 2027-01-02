@@ -217,6 +217,7 @@ export function mapProposalRow(row: SqlRow): ProposalRecord {
     id: readString(row, 'id'),
     runId: readString(row, 'run_id'),
     agentId: readString(row, 'agent_id'),
+    sourceAgentId: readNullableString(row, 'source_agent_id'),
     summary: readString(row, 'summary'),
     artifacts: parseStringArray(readString(row, 'artifacts_json'), 'artifacts_json'),
     verifierExitCode: readNullableNumber(row, 'verifier_exit_code'),

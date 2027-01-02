@@ -54,6 +54,7 @@ export interface ProposalEvaluatedEvent extends HeadlessEventBase {
   readonly event: 'proposal_evaluated'
   readonly proposalId: string
   readonly agentId: string
+  readonly sourceAgentId?: string
   readonly verdict: 'accepted'
   readonly summary: string
 }
@@ -73,6 +74,7 @@ export interface RunCompletedEvent extends HeadlessEventBase {
   readonly event: 'run_completed'
   readonly outcome: 'solved' | 'accepted'
   readonly winnerAgentId?: string
+  readonly sourceAgentId?: string
   readonly winnerProposalId?: string
   readonly promotionTarget?: string
   readonly reportPath?: string
@@ -132,8 +134,10 @@ export function formatHeadlessEvent(
     }
     case 'message_posted':
       return `[${ts}] MESSAGE_POSTED run=${event.runId} channel=${event.channelName} sender=${event.senderLabel} body="${sanitizeSingleLine(event.body)}"\n`
-    case 'proposal_evaluated':
-      return `[${ts}] PROPOSAL_EVALUATED run=${event.runId} proposal=${event.proposalId} agent=${event.agentId} verdict=${event.verdict} summary="${sanitizeSingleLine(event.summary)}"\n`
+    case 'proposal_evaluated': {
+      const sourcePart = event.sourceAgentId ? ` source=${event.sourceAgentId}` : ''
+      return `[${ts}] PROPOSAL_EVALUATED run=${event.runId} proposal=${event.proposalId} agent=${event.agentId}${sourcePart} verdict=${event.verdict} summary="${sanitizeSingleLine(event.summary)}"\n`
+    }
     case 'user_question_requested': {
       const assumptionPart = event.assumption
         ? ` assumption="${sanitizeSingleLine(event.assumption)}"`
@@ -142,11 +146,12 @@ export function formatHeadlessEvent(
     }
     case 'run_completed': {
       const winnerPart = event.winnerAgentId ? ` winner=${event.winnerAgentId}` : ''
+      const sourcePart = event.sourceAgentId ? ` source=${event.sourceAgentId}` : ''
       const promoPart = event.promotionTarget
         ? ` promoted="${sanitizeSingleLine(event.promotionTarget)}"`
         : ''
       const reportPart = event.reportPath ? ` report="${sanitizeSingleLine(event.reportPath)}"` : ''
-      return `[${ts}] RUN_COMPLETED run=${event.runId} outcome=${event.outcome}${winnerPart}${promoPart}${reportPart}\n`
+      return `[${ts}] RUN_COMPLETED run=${event.runId} outcome=${event.outcome}${winnerPart}${sourcePart}${promoPart}${reportPart}\n`
     }
     case 'run_failed':
     default:

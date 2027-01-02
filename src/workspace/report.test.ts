@@ -328,4 +328,94 @@ describe('SPRAWL_REPORT.md renderer', () => {
       '| `hybrid-simd-ring` | `elite-bbbbbbbb` | `a3` | agy-pro (agy) | — | `elite-aaaaaaaa` + `elite-cccccccc` | `refs/sprawl/run-elites-report/a3` | Crossover ring + SIMD drain | 640k ops/s; stress pass |',
     )
   })
+
+  it('renders Promoted from provenance (standalone and combined with Composed) and marks promoted branch in Agent Tree', () => {
+    const baseAgents = [
+      {
+        id: 'a0',
+        parentId: null,
+        depth: 0,
+        status: 'completed',
+        profileName: 'agy',
+        harness: 'agy',
+        hypothesis: 'Lead',
+      },
+      {
+        id: 'a1',
+        parentId: 'a0',
+        depth: 1,
+        status: 'completed',
+        profileName: 'claude',
+        harness: 'claude',
+        hypothesis: 'Explorer fix',
+      },
+      {
+        id: 'a2',
+        parentId: 'a0',
+        depth: 1,
+        status: 'completed',
+        profileName: 'codex',
+        harness: 'codex',
+        hypothesis: 'Synthesizer branch',
+      },
+    ]
+
+    const promotedOnly = renderSprawlReport({
+      runId: 'run-promoted',
+      prompt: 'Fix race',
+      mode: 'repo',
+      workspaceMode: 'worktree',
+      rootPath: '/repo',
+      status: 'completed',
+      startedAt: '2027-01-01T10:00:00.000Z',
+      completedAt: '2027-01-01T10:02:00.000Z',
+      totalAgents: 3,
+      maxDepthReached: 1,
+      totalTokensIn: 100,
+      totalTokensOut: 50,
+      totalCostUsd: 0.01,
+      winner: {
+        agentId: 'a0',
+        profileName: 'agy',
+        harness: 'agy',
+        hypothesis: 'Lead',
+        summary: 'Verified a2 directly.',
+        promotedFrom: 'a2',
+      },
+      findings: [],
+      deadEnds: [],
+      agents: baseAgents,
+    })
+    expect(promotedOnly).toContain('- **Branch Provenance:** Promoted from: a2')
+    expect(promotedOnly).toContain('a2 [completed] (codex) — Synthesizer branch ★ WINNER')
+
+    const combined = renderSprawlReport({
+      runId: 'run-promoted-composed',
+      prompt: 'Fix race',
+      mode: 'repo',
+      workspaceMode: 'worktree',
+      rootPath: '/repo',
+      status: 'completed',
+      startedAt: '2027-01-01T10:00:00.000Z',
+      completedAt: '2027-01-01T10:02:00.000Z',
+      totalAgents: 3,
+      maxDepthReached: 1,
+      totalTokensIn: 100,
+      totalTokensOut: 50,
+      totalCostUsd: 0.01,
+      winner: {
+        agentId: 'a0',
+        profileName: 'agy',
+        harness: 'agy',
+        hypothesis: 'Lead',
+        summary: 'Verified Synthesizer a2.',
+        promotedFrom: 'a2',
+        composedFrom: ['a1', 'a3'],
+      },
+      findings: [],
+      deadEnds: [],
+      agents: baseAgents,
+    })
+    expect(combined).toContain('- **Branch Provenance:** Promoted from: a2 · Composed: a1 + a3')
+  })
 })

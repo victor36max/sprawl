@@ -30,6 +30,7 @@ import {
   parseOrThrow,
   resolveChallengedAgentForFalsifier,
   resolveChannelForAgent,
+  resolveProposalSourceAgent,
   resolveRunAndAgent,
 } from '@/mcp/tool-helpers'
 import {
@@ -1065,10 +1066,17 @@ export class SprawlToolService {
       const { run, agent, proposal } = this.store.transaction(() => {
         const resolved = this.resolveRunAndAgent(context)
         this.assertAgentNotTerminal(resolved.agent, 'propose_solution')
+        const sourceAgent = resolveProposalSourceAgent({
+          store: this.store,
+          run: resolved.run,
+          caller: resolved.agent,
+          sourceAgentId: input.source_agent_id,
+        })
 
         const created = this.store.createProposal({
           runId: resolved.run.id,
           agentId: resolved.agent.id,
+          ...(sourceAgent !== null ? { sourceAgentId: sourceAgent.id } : {}),
           summary: input.summary,
           artifacts,
         })
@@ -1082,6 +1090,7 @@ export class SprawlToolService {
           payload: {
             proposalId: created.id,
             agentId: resolved.agent.id,
+            ...(created.sourceAgentId !== null ? { sourceAgentId: created.sourceAgentId } : {}),
             summary: created.summary,
             artifacts: created.artifacts,
           },

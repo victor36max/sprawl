@@ -790,4 +790,52 @@ describe('ChatTimelineView & ChatHeaderStripComponent', () => {
       { kind: 'tab', tab: 'dead-ends', agentId: 'a2' },
     ])
   })
+
+  it('renders Deliverable card PROMOTED FROM: provenance cleanly across 60/90/140 cols and NO_COLOR', () => {
+    const promotedState = makeChatState({
+      channelMessages: [
+        {
+          id: 90,
+          channelKind: 'scoped',
+          agentId: 'a0',
+          senderLabel: 'a0 (pi-fast)',
+          harness: 'pi',
+          chatKind: 'deliverable',
+          highlighted: true,
+          body: 'Promoted verified Synthesizer branch directly.',
+          createdAt: '2027-01-01T11:30:00.000Z',
+          clockTime: '11:30',
+          deliverable: {
+            proposalId: 'prop-promoted-a2',
+            checkpointNumber: 1,
+            summary: 'Promoted verified Synthesizer branch directly.',
+            promotedFrom: 'a2',
+            promotionTarget: 'branch sprawl/run-chat-view',
+            diffStats: { filesChanged: 2, insertions: 40, deletions: 6 },
+            reportPath: '/tmp/sprawl/SPRAWL_REPORT.md',
+          },
+        },
+      ],
+    })
+
+    for (const color of ['truecolor', 'none'] as const) {
+      const theme = createExposureTheme({ color })
+      const view = new ChatTimelineView(promotedState, promotedState.agents[0], theme, {
+        nowMs: () => 25_000,
+      })
+      for (const width of [60, 90, 140]) {
+        const lines = view.render(width)
+        for (const line of lines) {
+          expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+          if (color === 'none') {
+            expect(line).not.toContain('\u001b[')
+            expect(line).not.toContain('\x1b]8;;')
+          }
+        }
+        const plain = lines.map(stripTerminalSequences).join('\n')
+        expect(plain).toContain('PROMOTED FROM: a2')
+        expect(plain).toContain('PROMOTED: branch sprawl/run-chat-view')
+      }
+    }
+  })
 })

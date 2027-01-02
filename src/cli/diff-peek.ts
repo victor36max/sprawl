@@ -1,6 +1,12 @@
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import type { AgentRecord, RunDirectory, RunRecord, SprawlStore } from '@/store/index'
+import {
+  resolveProposalPromotionAgentId,
+  type AgentRecord,
+  type RunDirectory,
+  type RunRecord,
+  type SprawlStore,
+} from '@/store/index'
 import type {
   DiffPeekData,
   DiffPeekFileEntry,
@@ -180,7 +186,9 @@ async function tryReadWinnerPatchFallback(params: {
   const { store, run, agentId, agentLabel, isDeliverable, runDir, maxBytes } = params
   const winnerProposal =
     run.winnerProposalId !== null ? store.getProposal(run.winnerProposalId) : null
-  const isWinner = isDeliverable || winnerProposal?.agentId === agentId
+  const promotedAgentId =
+    winnerProposal !== null ? resolveProposalPromotionAgentId(winnerProposal) : null
+  const isWinner = isDeliverable || promotedAgentId === agentId
   if (!isWinner) {
     return null
   }

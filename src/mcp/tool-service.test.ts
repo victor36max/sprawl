@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -2128,6 +2128,198 @@ describe('SprawlToolService stateful lifecycle', () => {
       })
     } finally {
       store.close()
+    }
+  })
+
+  it('validates Lead-only propose_solution({ source_agent_id }) and preserves default a0 behavior', async () => {
+    const tmpBase = mkdtempSync(join(tmpdir(), 'sprawl-prop-src-'))
+    const wsA0 = join(tmpBase, 'a0')
+    const wsA1 = join(tmpBase, 'a1')
+    const wsA2 = join(tmpBase, 'a2')
+    const wsA3 = join(tmpBase, 'a3')
+    const wsA4Missing = join(tmpBase, 'a4-missing')
+    mkdirSync(wsA0, { recursive: true })
+    mkdirSync(wsA1, { recursive: true })
+    mkdirSync(wsA2, { recursive: true })
+    mkdirSync(wsA3, { recursive: true })
+
+    const store = SprawlStore.open(':memory:')
+    try {
+      const { run, channels } = store.createRun({
+        id: 'run-prop-src',
+        prompt: 'Promote verified child branch directly',
+        mode: 'repo',
+        rootPath: tmpBase,
+        baseCommit: 'abc1234',
+        branchFactor: 3,
+        maxDepth: 2,
+        maxAgents: 10,
+        maxConcurrent: 4,
+      })
+      const a0 = store.createAgent({
+        id: 'a0',
+        runId: run.id,
+        depth: 0,
+        hypothesis: 'Lead',
+        angle: 'Lead',
+        profileName: 'agy-high',
+        harness: 'agy',
+        status: 'running',
+        workspacePath: wsA0,
+        scopedChannelId: channels.rootScoped.id,
+      })
+      const a1 = store.createAgent({
+        id: 'a1',
+        runId: run.id,
+        parentId: a0.id,
+        depth: 1,
+        hypothesis: 'Branch 1',
+        angle: 'Angle 1',
+        profileName: 'pi-default',
+        harness: 'pi',
+        status: 'completed',
+        workspacePath: wsA1,
+        scopedChannelId: channels.rootScoped.id,
+      })
+      const a2 = store.createAgent({
+        id: 'a2',
+        runId: run.id,
+        parentId: a0.id,
+        depth: 1,
+        specialization: 'synthesizer',
+        hypothesis: 'Synthesizer branch',
+        angle: 'Compose best parts',
+        profileName: 'claude-code',
+        harness: 'claude',
+        status: 'sleeping',
+        workspacePath: wsA2,
+        scopedChannelId: channels.rootScoped.id,
+      })
+      const a3Pruned = store.createAgent({
+        id: 'a3',
+        runId: run.id,
+        parentId: a0.id,
+        depth: 1,
+        hypothesis: 'Pruned branch',
+        angle: 'Dead end',
+        profileName: 'pi-default',
+        harness: 'pi',
+        status: 'pruned',
+        workspacePath: wsA3,
+        scopedChannelId: channels.rootScoped.id,
+      })
+      store.createAgent({
+        id: 'a4',
+        runId: run.id,
+        parentId: a0.id,
+        depth: 1,
+        hypothesis: 'Missing workspace branch',
+        angle: 'Deleted dir',
+        profileName: 'pi-default',
+        harness: 'pi',
+        status: 'running',
+        workspacePath: wsA4Missing,
+        scopedChannelId: channels.rootScoped.id,
+      })
+
+      const { run: otherRun, channels: otherChannels } = store.createRun({
+        id: 'run-other',
+        prompt: 'Foreign run',
+        mode: 'repo',
+        rootPath: tmpBase,
+        baseCommit: 'abc1234',
+        branchFactor: 2,
+        maxDepth: 2,
+        maxAgents: 6,
+        maxConcurrent: 2,
+      })
+      const foreignAgent = store.createAgent({
+        id: 'foreign-a1',
+        runId: otherRun.id,
+        depth: 0,
+        hypothesis: 'Foreign',
+        angle: 'Foreign',
+        profileName: 'agy-high',
+        harness: 'agy',
+        status: 'completed',
+        workspacePath: wsA1,
+        scopedChannelId: otherChannels.rootScoped.id,
+      })
+
+      const service = new SprawlToolService({ store })
+
+      // 1. Omitting source_agent_id or passing 'a0' preserves exact default behavior (sourceAgentId = null)
+      const defaultRes = await service.proposeSolution(
+        { runId: run.id, agentId: a0.id },
+        { summary: 'Default lead workspace' },
+      )
+      expect(defaultRes.proposal.sourceAgentId).toBeNull()
+
+      const selfRes = await service.proposeSolution(
+        { runId: run.id, agentId: a0.id },
+        { summary: 'Explicit a0 workspace', source_agent_id: 'a0' },
+      )
+      expect(selfRes.proposal.sourceAgentId).toBeNull()
+
+      // 2. Lead a0 promotes completed (a1) or sleeping Synthesizer (a2) branch directly
+      const promotedA1 = await service.proposeSolution(
+        { runId: run.id, agentId: a0.id },
+        { summary: 'Verified a1 fix directly', source_agent_id: a1.id },
+      )
+      expect(promotedA1.proposal.agentId).toBe('a0')
+      expect(promotedA1.proposal.sourceAgentId).toBe('a1')
+
+      const promotedA2 = await service.proposeSolution(
+        { runId: run.id, agentId: a0.id },
+        { summary: 'Verified Synthesizer a2', source_agent_id: a2.id },
+      )
+      expect(promotedA2.proposal.sourceAgentId).toBe('a2')
+      const proposedEvents = store.listEvents(run.id, { kind: 'solution_proposed' })
+      expect(proposedEvents[proposedEvents.length - 1]?.payload).toMatchObject({
+        proposalId: promotedA2.proposal.id,
+        agentId: 'a0',
+        sourceAgentId: 'a2',
+      })
+
+      // 3. Non-lead child passing source_agent_id is rejected with ROLE_PERMISSION_DENIED
+      await expect(
+        service.proposeSolution(
+          { runId: run.id, agentId: a2.id },
+          { summary: 'Child trying to promote sibling', source_agent_id: a1.id },
+        ),
+      ).rejects.toMatchObject({ code: 'ROLE_PERMISSION_DENIED' })
+
+      // 4. Missing, foreign-run, pruned, and missing-workspace targets fail cleanly
+      await expect(
+        service.proposeSolution(
+          { runId: run.id, agentId: a0.id },
+          { summary: 'Missing target', source_agent_id: 'a99' },
+        ),
+      ).rejects.toMatchObject({ code: 'NOT_FOUND' })
+
+      await expect(
+        service.proposeSolution(
+          { runId: run.id, agentId: a0.id },
+          { summary: 'Foreign target', source_agent_id: foreignAgent.id },
+        ),
+      ).rejects.toMatchObject({ code: 'INVALID_INPUT' })
+
+      await expect(
+        service.proposeSolution(
+          { runId: run.id, agentId: a0.id },
+          { summary: 'Pruned target', source_agent_id: a3Pruned.id },
+        ),
+      ).rejects.toMatchObject({ code: 'INVALID_INPUT' })
+
+      await expect(
+        service.proposeSolution(
+          { runId: run.id, agentId: a0.id },
+          { summary: 'Missing dir target', source_agent_id: 'a4' },
+        ),
+      ).rejects.toMatchObject({ code: 'NOT_FOUND' })
+    } finally {
+      store.close()
+      rmSync(tmpBase, { recursive: true, force: true })
     }
   })
 })

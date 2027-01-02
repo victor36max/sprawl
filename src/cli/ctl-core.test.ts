@@ -1777,4 +1777,110 @@ describe('ctl-core', () => {
       .parse(JSON.parse(fallbackHeadless.stdout))
     expect(parsedFallback.assumption).toBe('Use persisted headless fallback.')
   })
+
+  it('supports sprawl-ctl propose-solution --source-agent <id> for Lead a0 and rejects non-lead callers', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'sprawl-ctl-propose-src-'))
+    tempDirs.push(dir)
+    const dbPath = join(dir, 'state.db')
+    const wsA0 = join(dir, 'a0')
+    const wsA2 = join(dir, 'a2')
+    mkdirSync(wsA0, { recursive: true })
+    mkdirSync(wsA2, { recursive: true })
+
+    const store = SprawlStore.open(dbPath)
+    openStores.push(store)
+    const { run, channels } = store.createRun({
+      id: 'run-ctl-prop-src',
+      prompt: 'Promote a2 via sprawl-ctl',
+      mode: 'repo',
+      rootPath: dir,
+      baseCommit: 'abc1234',
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 6,
+      maxConcurrent: 2,
+    })
+    store.createAgent({
+      id: LEAD_COORDINATOR_AGENT_ID,
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Lead',
+      angle: 'Lead',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'running',
+      workspacePath: wsA0,
+      scopedChannelId: channels.rootScoped.id,
+    })
+    store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      parentId: LEAD_COORDINATOR_AGENT_ID,
+      depth: 1,
+      hypothesis: 'Running child',
+      angle: 'Active branch',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'running',
+      workspacePath: wsA0,
+      scopedChannelId: channels.rootScoped.id,
+    })
+    store.createAgent({
+      id: 'a2',
+      runId: run.id,
+      parentId: LEAD_COORDINATOR_AGENT_ID,
+      depth: 1,
+      hypothesis: 'Verified fix',
+      angle: 'Direct patch',
+      profileName: 'codex',
+      harness: 'codex',
+      status: 'completed',
+      workspacePath: wsA2,
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    const envA0 = {
+      SPRAWL_RUN_ID: run.id,
+      SPRAWL_AGENT_ID: LEAD_COORDINATOR_AGENT_ID,
+      SPRAWL_DB_PATH: dbPath,
+    }
+    const envA1 = {
+      SPRAWL_RUN_ID: run.id,
+      SPRAWL_AGENT_ID: 'a1',
+      SPRAWL_DB_PATH: dbPath,
+    }
+
+    expect(formatCtlHelp()).toContain('--source-agent <agent-id>')
+
+    const jsonRes = await runCtl(
+      ['propose-solution', '--summary', 'Verified a2 directly', '--source-agent', 'a2', '--json'],
+      { env: envA0 },
+    )
+    expect(jsonRes.exitCode).toBe(0)
+    const parsed = z
+      .object({
+        ok: z.literal(true),
+        proposal: z.object({
+          id: z.string(),
+          agentId: z.literal('a0'),
+          sourceAgentId: z.literal('a2'),
+        }),
+      })
+      .parse(JSON.parse(jsonRes.stdout))
+    expect(store.getProposal(parsed.proposal.id)?.sourceAgentId).toBe('a2')
+
+    const textRes = await runCtl(
+      ['propose-solution', '--summary', 'Text output check', '--source-agent', 'a2'],
+      { env: envA0 },
+    )
+    expect(textRes.exitCode).toBe(0)
+    expect(textRes.stdout).toContain('promoting source branch a2')
+
+    const deniedRes = await runCtl(
+      ['propose-solution', '--summary', 'Child attempt', '--source-agent', 'a2', '--json'],
+      { env: envA1 },
+    )
+    expect(deniedRes.exitCode).toBe(1)
+    expect(deniedRes.stderr).toContain('ROLE_PERMISSION_DENIED')
+  })
 })

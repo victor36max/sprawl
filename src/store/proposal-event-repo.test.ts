@@ -277,4 +277,104 @@ describe('proposal and event repository', () => {
       db.close()
     }
   })
+
+  it('persists and validates optional sourceAgentId on proposals', () => {
+    const { db, clock, run, worker } = setupStoreFixture()
+    try {
+      const child = createAgent(
+        db,
+        {
+          id: 'a2',
+          runId: run.id,
+          parentId: worker.id,
+          depth: 1,
+          hypothesis: 'Child branch fix',
+          angle: 'Direct patch',
+          profileName: 'pi',
+          harness: 'pi',
+          status: 'completed',
+          workspacePath: '/repo/.sprawl/runs/run-1/worktrees/a2',
+        },
+        clock,
+      )
+      const { run: otherRun } = createRunWithDefaultChannels(
+        db,
+        {
+          id: 'run-foreign',
+          prompt: 'Other run',
+          mode: 'repo',
+          rootPath: '/other',
+          branchFactor: 2,
+          maxDepth: 2,
+          maxAgents: 6,
+          maxConcurrent: 2,
+        },
+        clock,
+      )
+      const foreignAgent = createAgent(
+        db,
+        {
+          id: 'foreign-a1',
+          runId: otherRun.id,
+          depth: 0,
+          hypothesis: 'Other',
+          angle: 'Other',
+          profileName: 'pi',
+          harness: 'pi',
+          workspacePath: '/other/a1',
+        },
+        clock,
+      )
+
+      const defaultProp = createProposal(
+        db,
+        { id: 'prop-default', runId: run.id, agentId: worker.id, summary: 'Default proposal' },
+        clock,
+      )
+      expect(defaultProp.sourceAgentId).toBeNull()
+
+      const promotedProp = createProposal(
+        db,
+        {
+          id: 'prop-source',
+          runId: run.id,
+          agentId: worker.id,
+          sourceAgentId: child.id,
+          summary: 'Promoted verified child',
+        },
+        clock,
+      )
+      expect(promotedProp.sourceAgentId).toBe('a2')
+      expect(getProposal(db, promotedProp.id)?.sourceAgentId).toBe('a2')
+
+      expect(() =>
+        createProposal(
+          db,
+          { runId: run.id, agentId: worker.id, sourceAgentId: '   ', summary: 'Empty source' },
+          clock,
+        ),
+      ).toThrow(StoreValidationError)
+      expect(() =>
+        createProposal(
+          db,
+          { runId: run.id, agentId: worker.id, sourceAgentId: 'missing', summary: 'Missing' },
+          clock,
+        ),
+      ).toThrow(StoreNotFoundError)
+      expect(() =>
+        createProposal(
+          db,
+          {
+            runId: run.id,
+            agentId: worker.id,
+            sourceAgentId: foreignAgent.id,
+            summary: 'Foreign',
+          },
+          clock,
+        ),
+      ).toThrow(StoreValidationError)
+    } finally {
+      db.close()
+    }
+  })
 })

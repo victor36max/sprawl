@@ -234,6 +234,7 @@ export interface ProposalRecord {
   readonly id: string
   readonly runId: string
   readonly agentId: string
+  readonly sourceAgentId: string | null
   readonly summary: string
   readonly artifacts: readonly string[]
   readonly verifierExitCode: number | null
@@ -245,6 +246,12 @@ export interface ProposalRecord {
   readonly humanDecision: HumanDecision | null
   readonly createdAt: string
   readonly updatedAt: string
+}
+
+export function resolveProposalPromotionAgentId(
+  proposal: Pick<ProposalRecord, 'agentId' | 'sourceAgentId'>,
+): string {
+  return proposal.sourceAgentId ?? proposal.agentId
 }
 
 export interface EventRecord {
@@ -468,6 +475,7 @@ export interface CreateProposalInput {
   readonly id?: string
   readonly runId: string
   readonly agentId: string
+  readonly sourceAgentId?: string | null
   readonly summary: string
   readonly artifacts?: readonly string[]
 }

@@ -3,6 +3,7 @@ import {
   NavigationFocusTarget,
   reconcileExposureResultTabState,
   resolveDeliveredResultKey,
+  resolveDiffPeekRequest,
   resolvePendingQuestionBellTransition,
   resolveStoryBeatNavigation,
   routeExposureGlobalKey,
@@ -302,5 +303,60 @@ describe('exposure-layout key routers', () => {
         { kind: 'agent', agentId: 'a1' },
       ),
     ).toEqual({ agentId: 'a1', tab: 'stream' })
+  })
+
+  it('resolves Diff Peek (d) on [5] Result against promotedFrom source branch when present', () => {
+    const state = makeState({
+      status: 'completed',
+      completion: {
+        outcome: 'completed',
+        winnerAgentId: 'a0',
+        promotedFrom: 'a2',
+        winnerProposalId: 'prop-src-1',
+        winnerSummary: 'Promoted verified branch a2 directly.',
+        resumeCommand: 'sprawl resume run-layout',
+      },
+    })
+
+    // Default [5] Result diff peek targets promoted source branch a2, not a0
+    expect(
+      resolveDiffPeekRequest({
+        state,
+        selectedAgentId: 'a0',
+        isResultActive: true,
+        selectionMovedOnResult: false,
+      }),
+    ).toEqual({ agentId: 'a2', isDeliverable: true })
+
+    // Prefer deliverable chip also targets promoted source branch a2
+    expect(
+      resolveDiffPeekRequest({
+        state,
+        selectedAgentId: 'a1',
+        isResultActive: false,
+        selectionMovedOnResult: false,
+        preferDeliverable: true,
+      }),
+    ).toEqual({ agentId: 'a2', isDeliverable: true })
+
+    // Explicit selection moved to a1 on [5] Result still inspects a1 without marking deliverable
+    expect(
+      resolveDiffPeekRequest({
+        state,
+        selectedAgentId: 'a1',
+        isResultActive: true,
+        selectionMovedOnResult: true,
+      }),
+    ).toEqual({ agentId: 'a1' })
+
+    // Selecting a2 explicitly on [5] Result marks it as the deliverable
+    expect(
+      resolveDiffPeekRequest({
+        state,
+        selectedAgentId: 'a2',
+        isResultActive: true,
+        selectionMovedOnResult: true,
+      }),
+    ).toEqual({ agentId: 'a2', isDeliverable: true })
   })
 })

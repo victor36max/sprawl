@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -26,6 +26,7 @@ import {
   pruneBranchManually,
   recordMessageWatchdogProgress,
   steerRun,
+  terminatePrunedAgentSubtree,
 } from '@/orchestrator/controls'
 import { ProfileHealthTracker } from '@/orchestrator/profile-health'
 import { MessageRouter } from '@/orchestrator/router'
@@ -1557,5 +1558,148 @@ describe('orchestrator/controls', () => {
     expect(pool[0]?.capabilities).toEqual(['deep-reasoning', 'falsifier'])
     expect('capabilities' in (pool[1] ?? {})).toBe(false)
     expect('capabilities' in (pool[2] ?? {})).toBe(false)
+  })
+
+  it('preserves winnerProposal.sourceAgentId and winnerProposal.agentId workspaces during terminatePrunedAgentSubtree while removing non-winning pruned workspaces', async () => {
+    const root = makeTempDir('sprawl-ctrl-prune-preserve-')
+    const detection = await detectWorkspace(root)
+    const wm = createWorkspaceManager({ runId: 'ctrl-prune-preserve', detection })
+    await wm.init()
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    const { run, channels } = store.createRun({
+      id: 'ctrl-prune-preserve',
+      prompt: 'Preserve promoted source workspace on subtree termination',
+      mode: 'non-repo',
+      rootPath: root,
+      branchFactor: 3,
+      maxDepth: 2,
+      maxAgents: 8,
+      maxConcurrent: 2,
+    })
+
+    const wsA0 = await wm.createRootWorkspace('a0')
+    const wsA1 = await wm.createChildWorkspace('a0', 'a1')
+    const wsA2 = await wm.createChildWorkspace('a0', 'a2')
+    const wsA3 = await wm.createChildWorkspace('a0', 'a3')
+
+    const a0 = store.createAgent({
+      id: 'a0',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Lead',
+      angle: 'Lead',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'running',
+      workspacePath: wsA0.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+    const a1 = store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      parentId: a0.id,
+      depth: 1,
+      hypothesis: 'Discard branch',
+      angle: 'Discard',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'running',
+      workspacePath: wsA1.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+    const a2 = store.createAgent({
+      id: 'a2',
+      runId: run.id,
+      parentId: a0.id,
+      depth: 1,
+      hypothesis: 'Promoted branch',
+      angle: 'Winner source',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'completed',
+      workspacePath: wsA2.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+    const a3 = store.createAgent({
+      id: 'a3',
+      runId: run.id,
+      parentId: a0.id,
+      depth: 1,
+      hypothesis: 'Second discard branch',
+      angle: 'Discard 2',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'sleeping',
+      workspacePath: wsA3.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    const prop = store.createProposal({
+      id: 'prop-promoted-a2',
+      runId: run.id,
+      agentId: a0.id,
+      sourceAgentId: a2.id,
+      summary: 'Promote a2 directly',
+    })
+
+    const sem = new ConcurrencySemaphore(1)
+    await sem.acquire('holder')
+    const queuedRejection = sem.acquire(a1.id).then(
+      () => null,
+      (error: unknown) => error,
+    )
+    const router = new MessageRouter({ store, runId: run.id, onWakeAgent: () => {} })
+    router.enqueueDirectPrompt(a1.id, 'pending note', { reason: 'test', priority: 1 })
+    const scheduledAgents = new Set([a1.id, a2.id])
+    const pendingWakeAgents = new Set([a1.id, a2.id])
+    const stopped: string[] = []
+
+    // 1. Explicit winningProposalId protects a2's workspace while removing a1's workspace
+    await terminatePrunedAgentSubtree({
+      runId: run.id,
+      store,
+      workspaceManager: wm,
+      semaphore: sem,
+      router,
+      scheduledAgents,
+      pendingWakeAgents,
+      winningProposalId: prop.id,
+      agentIds: [a1.id, a2.id],
+      reason: 'pruned',
+      stopAgent: async (id) => {
+        stopped.push(id)
+      },
+    })
+
+    expect(await queuedRejection).toMatchObject({ message: expect.stringMatching(/pruned/i) })
+    expect(stopped).toEqual([a1.id, a2.id])
+    expect(scheduledAgents.size).toBe(0)
+    expect(pendingWakeAgents.size).toBe(0)
+    expect(router.hasPendingWork(a1.id)).toBe(false)
+    expect(existsSync(wsA1.path)).toBe(false)
+    expect(existsSync(wsA2.path)).toBe(true)
+
+    // 2. Fallback to persisted run.winnerProposalId when winningProposalId is null protects both a0 and a2 while removing a3
+    store.setRunWinnerProposal(run.id, prop.id)
+    await terminatePrunedAgentSubtree({
+      runId: run.id,
+      store,
+      workspaceManager: wm,
+      semaphore: sem,
+      router,
+      scheduledAgents: new Set([a3.id]),
+      pendingWakeAgents: new Set(),
+      winningProposalId: null,
+      agentIds: [a0.id, a2.id, a3.id],
+      reason: 'cleanup',
+      stopAgent: async () => {},
+    })
+
+    expect(existsSync(wsA3.path)).toBe(false)
+    expect(existsSync(wsA0.path)).toBe(true)
+    expect(existsSync(wsA2.path)).toBe(true)
+    sem.release('holder')
   })
 })

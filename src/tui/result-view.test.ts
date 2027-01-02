@@ -511,4 +511,46 @@ describe('ResultInspectorView & ResultFooterStripComponent', () => {
     )
     expect(stripTerminalSequences(sharedFooter.render(90)[0] ?? '')).not.toContain('[d] Diff')
   })
+
+  it('renders Promoted from provenance (standalone and combined with Composed) across 60, 90, and 140 columns including NO_COLOR', () => {
+    const promotedOnlyState = makeCompletedState({
+      completion: {
+        ...makeCompletedState().completion!,
+        promotedFrom: 'a2',
+      },
+    })
+    const combinedState = makeCompletedState({
+      completion: {
+        ...makeCompletedState().completion!,
+        promotedFrom: 'a2',
+        composedFrom: ['a1', 'a3'],
+      },
+    })
+
+    for (const color of ['truecolor', 'none'] as const) {
+      const theme = createExposureTheme({ color, appearance: 'dark' })
+      const promotedView = new ResultInspectorView(promotedOnlyState, theme)
+      const combinedView = new ResultInspectorView(combinedState, theme)
+
+      for (const width of [60, 90, 140]) {
+        const promotedLines = promotedView.render(width)
+        for (const line of promotedLines) {
+          expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+        }
+        const promotedPlain = promotedLines.map(stripTerminalSequences).join('\n')
+        expect(promotedPlain).toContain('Promoted from: a2')
+
+        const combinedLines = combinedView.render(width)
+        for (const line of combinedLines) {
+          expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+        }
+        const combinedPlain = combinedLines.map(stripTerminalSequences).join('\n')
+        expect(combinedPlain).toContain('Promoted from: a2')
+        expect(combinedPlain).toContain('Composed: a1 + a3')
+        if (color === 'none') {
+          expect(combinedLines.join('\n')).not.toContain('\u001b[')
+        }
+      }
+    }
+  })
 })

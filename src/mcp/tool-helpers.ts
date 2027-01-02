@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { existsSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import type { ChallengedAgentInfo } from '@/mcp/profile-assignment'
 import {
@@ -441,4 +442,72 @@ export function resolveRunAndAgent(
     )
   }
   return { run, agent }
+}
+
+const PROMOTABLE_SOURCE_AGENT_STATUSES: ReadonlySet<AgentRecord['status']> = new Set([
+  'completed',
+  'sleeping',
+  'running',
+])
+
+/**
+ * Validates optional `source_agent_id` on `propose_solution`.
+ * Only root lead `a0` may specify `source_agent_id`; omitting it or passing `a0`
+ * preserves default `a0`-workspace promotion (`null`).
+ */
+export function resolveProposalSourceAgent(params: {
+  readonly store: SprawlStore
+  readonly run: RunRecord
+  readonly caller: AgentRecord
+  readonly sourceAgentId: string | undefined
+}): AgentRecord | null {
+  const { store, run, caller, sourceAgentId } = params
+  if (sourceAgentId === undefined) {
+    return null
+  }
+  if (!isLeadCoordinatorAgent(caller)) {
+    throw new McpToolError(
+      'ROLE_PERMISSION_DENIED',
+      `Agent "${caller.id}" cannot specify source_agent_id on propose_solution: only root lead "${LEAD_COORDINATOR_AGENT_ID}" may promote another branch's workspace.`,
+      { agentId: caller.id, sourceAgentId },
+    )
+  }
+  if (sourceAgentId === caller.id) {
+    return null
+  }
+  const target = store.getAgent(sourceAgentId)
+  if (!target) {
+    throw new McpToolError('NOT_FOUND', `Source agent "${sourceAgentId}" not found.`, {
+      sourceAgentId,
+    })
+  }
+  if (target.runId !== run.id) {
+    throw new McpToolError(
+      'INVALID_INPUT',
+      `Source agent "${target.id}" belongs to run "${target.runId}", not "${run.id}".`,
+      { sourceAgentId: target.id, runId: run.id, targetRunId: target.runId },
+    )
+  }
+  if (target.status === 'pruned') {
+    throw new McpToolError(
+      'INVALID_INPUT',
+      `Cannot promote pruned source agent "${target.id}": pruned branches have discarded workspaces.`,
+      { sourceAgentId: target.id, status: target.status },
+    )
+  }
+  if (!PROMOTABLE_SOURCE_AGENT_STATUSES.has(target.status)) {
+    throw new McpToolError(
+      'INVALID_INPUT',
+      `Cannot promote source agent "${target.id}" with status "${target.status}": only completed, sleeping, or running branches may be promoted.`,
+      { sourceAgentId: target.id, status: target.status },
+    )
+  }
+  if (!existsSync(target.workspacePath)) {
+    throw new McpToolError(
+      'NOT_FOUND',
+      `Workspace for source agent "${target.id}" does not exist on disk at ${target.workspacePath}.`,
+      { sourceAgentId: target.id, workspacePath: target.workspacePath },
+    )
+  }
+  return target
 }

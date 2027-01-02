@@ -44,17 +44,42 @@ export function createProposal(
       )
     }
 
+    const sourceAgentId = input.sourceAgentId ?? null
+    if (sourceAgentId !== null) {
+      if (sourceAgentId.trim().length === 0) {
+        throw new StoreValidationError('Proposal sourceAgentId must be non-empty')
+      }
+      const sourceAgent = getAgent(db, sourceAgentId)
+      if (!sourceAgent) {
+        throw new StoreNotFoundError(`Source agent "${sourceAgentId}" not found`)
+      }
+      if (sourceAgent.runId !== input.runId) {
+        throw new StoreValidationError(
+          `Source agent "${sourceAgentId}" does not belong to run "${input.runId}"`,
+        )
+      }
+    }
+
     const timestamp = nowIso(clock)
     const artifactsJson = JSON.stringify(input.artifacts ?? [])
 
     db.prepare(
       `INSERT INTO proposals (
-        id, run_id, agent_id, summary, artifacts_json,
+        id, run_id, agent_id, source_agent_id, summary, artifacts_json,
         verifier_exit_code, verifier_score, verifier_output,
         critic_agent_id, critic_verdict, critic_feedback, human_decision,
         created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?, ?)`,
-    ).run(id, input.runId, input.agentId, input.summary, artifactsJson, timestamp, timestamp)
+      ) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?, ?)`,
+    ).run(
+      id,
+      input.runId,
+      input.agentId,
+      sourceAgentId,
+      input.summary,
+      artifactsJson,
+      timestamp,
+      timestamp,
+    )
 
     const proposal = getProposal(db, id)
     if (!proposal) {

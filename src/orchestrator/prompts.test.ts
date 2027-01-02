@@ -471,6 +471,7 @@ describe('orchestrator/prompts', () => {
       id: 'prop-123',
       runId: SAMPLE_RUN.id,
       agentId: 'a0',
+      sourceAgentId: null,
       summary: 'Explained root cause of prior run failure.',
       artifacts: ['notes.md'],
       verifierExitCode: null,
@@ -1102,5 +1103,6 @@ describe('orchestrator/prompts', () => {
       expect(promptText).toContain('/dead-end')
       expect(promptText).toContain('/finding')
     }
+    expect(systemPrompt).toContain('propose_solution({ summary, artifacts?, source_agent_id? })')
   })
 })

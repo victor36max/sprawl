@@ -1967,4 +1967,300 @@ describe('cli/tui-projection', () => {
       store.close()
     }
   })
+
+  it('hydrates promotedFrom and source-branch composedFrom provenance on [5] Result and Deliverable cards', () => {
+    const root = makeTempDir('sprawl-proj-promoted-')
+    const runDir = resolveRunDirectory('run-proj-promoted', { cwd: root, homeDir: root })
+    const store = SprawlStore.openForRunDir(runDir)
+
+    try {
+      const { run, channels } = store.createRun({
+        id: 'run-proj-promoted',
+        prompt: 'Promote Synthesizer branch directly',
+        mode: 'repo',
+        workspaceMode: 'worktree',
+        rootPath: root,
+        baseCommit: 'abc1234',
+        branchFactor: 2,
+        maxDepth: 2,
+        maxAgents: 6,
+        maxConcurrent: 2,
+      })
+      const a0 = store.createAgent({
+        id: 'a0',
+        runId: run.id,
+        depth: 0,
+        hypothesis: 'Lead',
+        angle: 'Lead',
+        profileName: 'agy',
+        harness: 'agy',
+        status: 'completed',
+        workspacePath: join(root, 'a0'),
+        scopedChannelId: channels.rootScoped.id,
+      })
+      store.createAgent({
+        id: 'a1',
+        runId: run.id,
+        parentId: a0.id,
+        depth: 1,
+        hypothesis: 'Branch 1',
+        angle: 'Fix',
+        profileName: 'claude',
+        harness: 'claude',
+        status: 'completed',
+        workspacePath: join(root, 'a1'),
+        scopedChannelId: channels.rootScoped.id,
+      })
+      store.createAgent({
+        id: 'a2',
+        runId: run.id,
+        parentId: a0.id,
+        depth: 1,
+        specialization: 'synthesizer',
+        hypothesis: 'Synthesizer',
+        angle: 'Combine',
+        profileName: 'codex',
+        harness: 'codex',
+        status: 'completed',
+        workspacePath: join(root, 'a2'),
+        scopedChannelId: channels.rootScoped.id,
+      })
+      store.appendEvent({
+        runId: run.id,
+        agentId: 'a2',
+        kind: 'branch_cherry_picked',
+        payload: { sourceAgentId: 'a1', targetAgentId: 'a2', paths: ['fix.ts'] },
+      })
+
+      const prop = store.createProposal({
+        id: 'prop-promoted-a2',
+        runId: run.id,
+        agentId: a0.id,
+        sourceAgentId: 'a2',
+        summary: 'Verified Synthesizer a2 directly.',
+      })
+      store.setRunWinnerProposal(run.id, prop.id)
+      store.updateRunStatus(run.id, 'completed')
+
+      store.postChannelMessage({
+        runId: run.id,
+        channelId: channels.rootScoped.id,
+        senderAgentId: a0.id,
+        senderLabel: 'a0 (agy)',
+        body: 'Verified Synthesizer a2 directly.',
+        metadata: {
+          kind: 'deliverable_ready',
+          nonWake: true,
+          proposalId: prop.id,
+          agentId: a0.id,
+          sourceAgentId: 'a2',
+          promotionTarget: 'branch sprawl/run-proj-promoted',
+        },
+      })
+      store.appendEvent({
+        runId: run.id,
+        agentId: a0.id,
+        kind: 'deliverable_ready',
+        payload: {
+          proposalId: prop.id,
+          agentId: a0.id,
+          sourceAgentId: 'a2',
+          checkpointNumber: 1,
+          promotionTarget: 'branch sprawl/run-proj-promoted',
+        },
+      })
+
+      const inspectState = buildReadOnlyInspectState(store, runDir, store.getRun(run.id)!)
+      expect(inspectState.completion?.winnerAgentId).toBe('a0')
+      expect(inspectState.completion?.promotedFrom).toBe('a2')
+      expect(inspectState.completion?.composedFrom).toEqual(['a1'])
+
+      const deliverableCardMsg = inspectState.channelMessages.find(
+        (m) => m.chatKind === 'deliverable',
+      )
+      expect(deliverableCardMsg?.deliverable?.promotedFrom).toBe('a2')
+
+      const promotedBeat = inspectState.channelMessages.find((m) =>
+        m.storyBeat?.text.includes('Deliverable promoted'),
+      )
+      expect(promotedBeat?.storyBeat?.text).toContain('from a2')
+    } finally {
+      store.close()
+    }
+  })
+
+  it('does not leak stale promotedFrom or composedFrom across follow-up waves when a newer proposal promotes a0 directly', () => {
+    const root = makeTempDir('sprawl-proj-followup-reset-')
+    const runDir = resolveRunDirectory('run-proj-followup-reset', { cwd: root, homeDir: root })
+    const store = SprawlStore.openForRunDir(runDir, {
+      clock: () => new Date('2027-01-02T05:00:00.000Z'),
+    })
+
+    try {
+      const { run, channels } = store.createRun({
+        id: 'run-proj-followup-reset',
+        prompt: 'Follow-up wave switches from promoted child back to Lead a0',
+        mode: 'repo',
+        workspaceMode: 'worktree',
+        rootPath: root,
+        baseCommit: 'abc1234',
+        branchFactor: 2,
+        maxDepth: 2,
+        maxAgents: 6,
+        maxConcurrent: 2,
+      })
+      const a0 = store.createAgent({
+        id: 'a0',
+        runId: run.id,
+        depth: 0,
+        hypothesis: 'Lead',
+        angle: 'Lead',
+        profileName: 'agy',
+        harness: 'agy',
+        status: 'completed',
+        workspacePath: join(root, 'a0'),
+        scopedChannelId: channels.rootScoped.id,
+      })
+      store.createAgent({
+        id: 'a1',
+        runId: run.id,
+        parentId: a0.id,
+        depth: 1,
+        hypothesis: 'Branch 1',
+        angle: 'Fix',
+        profileName: 'claude',
+        harness: 'claude',
+        status: 'completed',
+        workspacePath: join(root, 'a1'),
+        scopedChannelId: channels.rootScoped.id,
+      })
+      store.createAgent({
+        id: 'a2',
+        runId: run.id,
+        parentId: a0.id,
+        depth: 1,
+        specialization: 'synthesizer',
+        hypothesis: 'Synthesizer',
+        angle: 'Combine',
+        profileName: 'codex',
+        harness: 'codex',
+        status: 'completed',
+        workspacePath: join(root, 'a2'),
+        scopedChannelId: channels.rootScoped.id,
+      })
+
+      // Wave 1: promoted a2 (which had cherry-picked a1) and recorded run_finished
+      store.appendEvent({
+        runId: run.id,
+        agentId: 'a2',
+        kind: 'branch_cherry_picked',
+        payload: { sourceAgentId: 'a1', targetAgentId: 'a2', paths: ['fix.ts'] },
+      })
+      const propWave1 = store.createProposal({
+        id: 'prop-wave-1',
+        runId: run.id,
+        agentId: a0.id,
+        sourceAgentId: 'a2',
+        summary: 'Wave 1 promoted a2',
+      })
+      store.setRunWinnerProposal(run.id, propWave1.id)
+      store.appendEvent({
+        runId: run.id,
+        agentId: a0.id,
+        kind: 'run_finished',
+        payload: {
+          outcome: 'accepted',
+          stopReason: 'Wave 1 finished',
+          winnerProposalId: propWave1.id,
+          sourceAgentId: 'a2',
+          composedFrom: ['a1'],
+          promotionTarget: 'branch sprawl/run-proj-followup-reset',
+        },
+      })
+
+      // Wave 2 follow-up: promotes a0 directly (sourceAgentId: null, no cherry-picks into a0)
+      const propWave2 = store.createProposal({
+        id: 'prop-wave-2',
+        runId: run.id,
+        agentId: a0.id,
+        summary: 'Wave 2 promoted a0 directly',
+      })
+      store.setRunWinnerProposal(run.id, propWave2.id)
+      store.updateRunStatus(run.id, 'completed')
+
+      // Even if a deliverable_ready chat message has stale sourceAgentId metadata,
+      // the persisted proposal record (sourceAgentId: null) must be authoritative.
+      store.postChannelMessage({
+        runId: run.id,
+        channelId: channels.rootScoped.id,
+        senderAgentId: a0.id,
+        senderLabel: 'a0 (agy)',
+        body: 'Wave 2 promoted a0 directly',
+        metadata: {
+          kind: 'deliverable_ready',
+          nonWake: true,
+          proposalId: propWave2.id,
+          agentId: a0.id,
+          sourceAgentId: 'a2',
+          checkpointNumber: 2,
+          promotionTarget: 'branch sprawl/run-proj-followup-reset',
+        },
+      })
+      // Unpersisted proposal ID still falls back to metadata sourceAgentId
+      store.postChannelMessage({
+        runId: run.id,
+        channelId: channels.rootScoped.id,
+        senderAgentId: a0.id,
+        senderLabel: 'a0 (agy)',
+        body: 'Orphaned deliverable metadata',
+        metadata: {
+          kind: 'deliverable_ready',
+          nonWake: true,
+          proposalId: 'prop-missing-record',
+          agentId: a0.id,
+          sourceAgentId: 'a2',
+        },
+      })
+      store.appendEvent({
+        runId: run.id,
+        agentId: a0.id,
+        kind: 'deliverable_ready',
+        payload: {
+          proposalId: propWave2.id,
+          agentId: a0.id,
+          checkpointNumber: 2,
+          promotionTarget: 'branch sprawl/run-proj-followup-reset',
+        },
+      })
+
+      const hydrated = hydratePersistedDeliverableSummary({
+        store,
+        run: store.getRun(run.id)!,
+        runDir,
+        includeTerminalWithoutDeliverable: true,
+      })
+      expect(hydrated).not.toBeNull()
+      expect(hydrated?.winnerProposalId).toBe('prop-wave-2')
+      expect(hydrated?.winnerAgentId).toBe('a0')
+      expect(hydrated?.promotedFrom).toBeUndefined()
+      expect(hydrated?.composedFrom).toBeUndefined()
+
+      const inspectState = buildReadOnlyInspectState(store, runDir, store.getRun(run.id)!)
+      expect(inspectState.completion?.promotedFrom).toBeUndefined()
+      expect(inspectState.completion?.composedFrom).toBeUndefined()
+
+      const wave2Card = inspectState.channelMessages.find(
+        (m) => m.chatKind === 'deliverable' && m.deliverable?.proposalId === 'prop-wave-2',
+      )
+      expect(wave2Card).toBeDefined()
+      expect(wave2Card?.deliverable?.promotedFrom).toBeUndefined()
+
+      const missingCard = inspectState.channelMessages.find(
+        (m) => m.chatKind === 'deliverable' && m.deliverable?.proposalId === 'prop-missing-record',
+      )
+      expect(missingCard?.deliverable?.promotedFrom).toBe('a2')
+    } finally {
+      store.close()
+    }
+  })
 })

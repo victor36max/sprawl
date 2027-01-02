@@ -138,6 +138,7 @@ export interface DeliverableCardView {
   readonly proposalId: string
   readonly checkpointNumber?: number
   readonly summary: string
+  readonly promotedFrom?: string
   readonly promotionTarget?: string
   readonly diffStats?: RepoDiffStatsView
   readonly reportPath?: string
@@ -221,6 +222,7 @@ export interface CompletionSummaryView {
   readonly winnerHypothesis?: string
   readonly winnerProposalId?: string
   readonly winnerSummary?: string
+  readonly promotedFrom?: string
   readonly composedFrom?: readonly string[]
   readonly diffStats?: RepoDiffStatsView
   readonly artifacts?: readonly string[]
@@ -518,7 +520,10 @@ export function canShowDeliverableDiffChip(state: ExposureState): boolean {
   if (completion.artifacts !== undefined && completion.artifacts.length > 0) {
     return true
   }
-  return state.canInspectDiff === true && completion.winnerAgentId !== undefined
+  return (
+    state.canInspectDiff === true &&
+    (completion.promotedFrom !== undefined || completion.winnerAgentId !== undefined)
+  )
 }
 
 export function canShowBranchDiffChip(
@@ -731,6 +736,9 @@ export function formatCompletionBanner(state: ExposureState): string {
       )
       if (completion.winnerSummary) {
         lines.push(`Solution: ${completion.winnerSummary}`)
+      }
+      if (completion.promotedFrom) {
+        lines.push(`Promoted from: ${completion.promotedFrom}`)
       }
       if (completion.promotionTarget) {
         lines.push(`Promoted: ${completion.promotionTarget}`)

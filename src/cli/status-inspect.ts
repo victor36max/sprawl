@@ -4,6 +4,7 @@ import {
   DEFAULT_CHANNEL_NAMES,
   listRunDirectories,
   locateRunDirectory,
+  resolveProposalPromotionAgentId,
   SprawlStore,
   StoreValidationError,
   type AgentRecord,
@@ -172,8 +173,10 @@ function formatRunSummaryText(
     `Tokens:    in=${String(summary.totalTokensIn)} out=${String(summary.totalTokensOut)} cost=$${summary.totalCostUsd.toFixed(4)}`,
   ]
   if (winnerProposal !== null) {
+    const promotedSuffix =
+      winnerProposal.sourceAgentId !== null ? `, promoted from ${winnerProposal.sourceAgentId}` : ''
     lines.push(
-      `Winner:    ${winnerProposal.id} (agent ${winnerProposal.agentId}) — ${truncatePrompt(winnerProposal.summary, 80)}`,
+      `Winner:    ${winnerProposal.id} (agent ${winnerProposal.agentId}${promotedSuffix}) — ${truncatePrompt(winnerProposal.summary, 80)}`,
     )
   }
   if (summary.reportPath !== null) {
@@ -558,7 +561,10 @@ export function handleInspectCommand(
       }
     }
 
-    const tree = renderAgentTree(buildReportTreeNodes(agents), winnerProposal?.agentId ?? null)
+    const tree = renderAgentTree(
+      buildReportTreeNodes(agents),
+      winnerProposal !== null ? resolveProposalPromotionAgentId(winnerProposal) : null,
+    )
     const findingsEntry = channelsWithMessages.find((entry) => entry.channel.kind === 'findings')
     const deadEndsEntry = channelsWithMessages.find((entry) => entry.channel.kind === 'dead_ends')
 

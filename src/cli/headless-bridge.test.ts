@@ -71,6 +71,7 @@ function makeProposal(overrides: Partial<ProposalRecord> = {}): ProposalRecord {
     id: 'prop-1',
     runId: 'run-1',
     agentId: 'a0',
+    sourceAgentId: null,
     summary: 'Ring buffer verified with 40% lower cache misses',
     artifacts: [],
     verifierExitCode: null,
@@ -374,5 +375,57 @@ describe('HeadlessOrchestratorBridge', () => {
     textBridge.handleEvent(questionEvent)
     expect(textChunks.join('')).toContain('USER_QUESTION_REQUESTED')
     expect(textChunks.join('')).toContain('autoProceeded=true')
+  })
+
+  it('includes optional sourceAgentId on proposal_evaluated and run_completed NDJSON events when promoting a child branch', () => {
+    const chunks: string[] = []
+    const bridge = new HeadlessOrchestratorBridge({
+      format: 'ndjson',
+      stdout: {
+        write(chunk: string) {
+          chunks.push(chunk)
+          return true
+        },
+      },
+    })
+
+    const proposal = makeProposal({ id: 'prop-src', agentId: 'a0', sourceAgentId: 'a2' })
+    const leadAgent = makeAgent({ id: 'a0' })
+
+    bridge.handleEvent({
+      type: 'proposal_evaluated',
+      runId: 'run-1',
+      timestamp: '2026-12-30T10:00:03.000Z',
+      proposal,
+      verdict: 'accepted',
+    })
+    bridge.emitFinalResult(
+      {
+        run: makeRun({ status: 'completed', winnerProposalId: proposal.id }),
+        outcome: 'accepted',
+        winnerProposal: proposal,
+        winnerAgent: leadAgent,
+        promotion: null,
+        reportPath: '/tmp/repo/.sprawl/runs/run-1/result/SPRAWL_REPORT.md',
+        stopReason: 'Lead finalized child branch a2',
+        durationMs: 1200,
+      },
+      '2026-12-30T10:00:04.000Z',
+    )
+
+    const parsed = chunks.map((line) => z.record(z.string(), z.unknown()).parse(JSON.parse(line)))
+    expect(parsed[0]).toMatchObject({
+      event: 'proposal_evaluated',
+      proposalId: 'prop-src',
+      agentId: 'a0',
+      sourceAgentId: 'a2',
+      verdict: 'accepted',
+    })
+    expect(parsed[1]).toMatchObject({
+      event: 'run_completed',
+      winnerAgentId: 'a0',
+      sourceAgentId: 'a2',
+      winnerProposalId: 'prop-src',
+    })
   })
 })

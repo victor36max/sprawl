@@ -9,6 +9,7 @@ import {
   collectComposedSourceBranches,
   isLeadCoordinatorAgent,
   nowIso,
+  resolveProposalPromotionAgentId,
   type AgentRecord,
   type Clock,
   type ProposalRecord,
@@ -212,8 +213,14 @@ export async function publishDeliverableCheckpoint(params: {
   const channel = resolveChatChannelForAgent(store, runId, agent)
   if (channel !== null) {
     const bodyParts = [acceptedProposal.summary.trim()]
+    if (acceptedProposal.sourceAgentId !== null) {
+      bodyParts.push('', `Promoted from: ${acceptedProposal.sourceAgentId}`)
+    }
     if (promotionTarget !== undefined) {
-      bodyParts.push('', `Promoted: ${promotionTarget}`)
+      bodyParts.push(
+        ...(acceptedProposal.sourceAgentId === null ? [''] : []),
+        `Promoted: ${promotionTarget}`,
+      )
     }
     bodyParts.push(`Report: ${finalized.reportPath}`)
     if (acceptedProposal.artifacts.length > 0) {
@@ -231,6 +238,9 @@ export async function publishDeliverableCheckpoint(params: {
         nonWake: true,
         proposalId: acceptedProposal.id,
         agentId: agent.id,
+        ...(acceptedProposal.sourceAgentId !== null
+          ? { sourceAgentId: acceptedProposal.sourceAgentId }
+          : {}),
         checkpointNumber,
         reportPath: finalized.reportPath,
         ...(promotionTarget !== undefined ? { promotionTarget } : {}),
@@ -249,7 +259,11 @@ export async function publishDeliverableCheckpoint(params: {
     })
   }
 
-  const composedFrom = collectComposedSourceBranches(store, runId, agent.id)
+  const composedFrom = collectComposedSourceBranches(
+    store,
+    runId,
+    resolveProposalPromotionAgentId(acceptedProposal),
+  )
 
   store.appendEvent({
     runId,
@@ -258,6 +272,9 @@ export async function publishDeliverableCheckpoint(params: {
     payload: {
       proposalId: acceptedProposal.id,
       agentId: agent.id,
+      ...(acceptedProposal.sourceAgentId !== null
+        ? { sourceAgentId: acceptedProposal.sourceAgentId }
+        : {}),
       checkpointNumber,
       reportPath: finalized.reportPath,
       ...(composedFrom.length > 0 ? { composedFrom } : {}),

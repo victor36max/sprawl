@@ -280,4 +280,108 @@ describe('deliverable-checkpoint', () => {
       store.close()
     }
   })
+
+  it('promotes a verified child sandbox directly via sourceAgentId in continuous deliverable checkpoint', async () => {
+    const projectDir = makeTempDir('sprawl-checkpoint-src-')
+    const detection = await detectWorkspace(projectDir)
+    const workspaceManager = createWorkspaceManager({ runId: 'run-cp-src', detection })
+    await workspaceManager.init()
+    const leadWs = await workspaceManager.createRootWorkspace(LEAD_COORDINATOR_AGENT_ID)
+    const childWs = await workspaceManager.createChildWorkspace(LEAD_COORDINATOR_AGENT_ID, 'a2')
+    writeFileSync(join(childWs.path, 'deliverable.md'), '# Child Deliverable\nVerified.\n', 'utf8')
+
+    const store = SprawlStore.open(join(workspaceManager.directories.runDir, 'state.db'))
+    try {
+      const { run } = store.createRun({
+        id: 'run-cp-src',
+        prompt: 'Deliver verified child artifact',
+        mode: 'non-repo',
+        workspaceMode: 'sandbox',
+        rootPath: projectDir,
+        branchFactor: 2,
+        maxDepth: 2,
+        maxAgents: 6,
+        maxConcurrent: 2,
+      })
+      const rootChannel = store.getChannelByName(run.id, '#root')
+      const lead = store.createAgent({
+        id: LEAD_COORDINATOR_AGENT_ID,
+        runId: run.id,
+        depth: 0,
+        role: 'worker',
+        harness: 'pi',
+        profileName: 'pi',
+        hypothesis: 'Lead',
+        angle: 'lead',
+        scopedChannelId: rootChannel?.id ?? null,
+        workspacePath: leadWs.path,
+      })
+      store.createAgent({
+        id: 'a2',
+        runId: run.id,
+        parentId: lead.id,
+        depth: 1,
+        role: 'worker',
+        harness: 'codex',
+        profileName: 'codex',
+        hypothesis: 'Child solution',
+        angle: 'Direct',
+        status: 'completed',
+        scopedChannelId: rootChannel?.id ?? null,
+        workspacePath: childWs.path,
+      })
+      store.transitionAgentStatus(lead.id, 'running')
+      const proposal = store.createProposal({
+        runId: run.id,
+        agentId: lead.id,
+        sourceAgentId: 'a2',
+        summary: 'Promoted a2 deliverable directly',
+        artifacts: ['deliverable.md'],
+      })
+
+      const router = new MessageRouter({ store, runId: run.id, onWakeAgent: () => {} })
+      const watchdog = new SwarmWatchdog({
+        store,
+        runId: run.id,
+        startedAtMs: 0,
+        continuousMode: true,
+      })
+      const events: OrchestratorEvent[] = []
+      const outputDir = join(projectDir, 'out-src')
+
+      const res = await publishDeliverableCheckpoint({
+        runId: run.id,
+        store,
+        workspaceManager,
+        router,
+        watchdog,
+        run,
+        proposal,
+        agent: lead,
+        checkpointNumber: 1,
+        promotionStrategy: 'branch',
+        outputDir,
+        overwritePromotion: false,
+        startedAtMs: 0,
+        nowMs: () => 5_000,
+        emit: (event) => events.push(event),
+        scheduleWake: () => {},
+        setLeadWaitingHuman: () => {},
+      })
+
+      expect(res.ok).toBe(true)
+      const deliverableEvents = store.listEvents(run.id, { kind: 'deliverable_ready' })
+      expect(deliverableEvents[0]?.payload).toMatchObject({
+        proposalId: proposal.id,
+        agentId: lead.id,
+        sourceAgentId: 'a2',
+      })
+      const chatMessages = store.listChannelMessages(run.id, rootChannel!.id)
+      const cardMsg = chatMessages.find((m) => m.metadata?.['kind'] === 'deliverable_ready')
+      expect(cardMsg?.body).toContain('Promoted from: a2')
+      expect(cardMsg?.metadata).toMatchObject({ sourceAgentId: 'a2' })
+    } finally {
+      store.close()
+    }
+  })
 })

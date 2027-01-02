@@ -397,12 +397,19 @@ export async function terminatePrunedAgentSubtree(params: {
   await Promise.allSettled(agentIds.map((id) => stopAgent(id)))
   const resolvedWinnerProposalId =
     winningProposalId ?? (runId !== null ? store.getRun(runId)?.winnerProposalId : null)
-  const winnerAgentId =
+  const winnerProposal =
     resolvedWinnerProposalId !== null && resolvedWinnerProposalId !== undefined
-      ? store.getProposal(resolvedWinnerProposalId)?.agentId
+      ? store.getProposal(resolvedWinnerProposalId)
       : null
+  const protectedWinnerIds = new Set<string>()
+  if (winnerProposal !== null) {
+    protectedWinnerIds.add(winnerProposal.agentId)
+    if (winnerProposal.sourceAgentId !== null) {
+      protectedWinnerIds.add(winnerProposal.sourceAgentId)
+    }
+  }
   for (const id of agentIds) {
-    if (id !== winnerAgentId) {
+    if (!protectedWinnerIds.has(id)) {
       await workspaceManager.removeAgentWorkspace(id).catch(() => {})
     }
   }

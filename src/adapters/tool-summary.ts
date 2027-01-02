@@ -373,7 +373,14 @@ export function summarizeToolCallTarget(
   }
 
   if (normalized === 'propose_solution') {
+    const source = readFirstString(toolArgs, ['source_agent_id', 'sourceAgentId'])
     const summary = readFirstString(toolArgs, ['summary', 'title'])
+    if (source !== undefined && summary !== undefined) {
+      return truncateInline(`from ${source} — ${summary}`, MAX_TOOL_TARGET_CHARS)
+    }
+    if (source !== undefined) {
+      return truncateInline(`from ${source}`, MAX_TOOL_TARGET_CHARS)
+    }
     if (summary !== undefined) {
       return truncateInline(summary, MAX_TOOL_TARGET_CHARS)
     }

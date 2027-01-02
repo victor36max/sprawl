@@ -119,6 +119,35 @@ describe('HeadlessRenderer (--headless NDJSON & text mode)', () => {
     )
     expect(failedLine).toContain('RUN_FAILED')
     expect(failedLine).toContain('reason=caps_exhausted')
+
+    const promotedProposalLine = formatHeadlessEvent(
+      {
+        event: 'proposal_evaluated',
+        timestamp: '2026-12-30T10:04:01.000Z',
+        runId: '8f3a',
+        proposalId: 'p-2',
+        agentId: 'a0',
+        sourceAgentId: 'a2',
+        verdict: 'accepted',
+        summary: 'Promoted a2 directly',
+      },
+      'text',
+    )
+    expect(promotedProposalLine).toContain('agent=a0 source=a2 verdict=accepted')
+
+    const promotedCompletedLine = formatHeadlessEvent(
+      {
+        event: 'run_completed',
+        timestamp: '2026-12-30T10:04:02.000Z',
+        runId: '8f3a',
+        outcome: 'accepted',
+        winnerAgentId: 'a0',
+        sourceAgentId: 'a2',
+        winnerProposalId: 'p-2',
+      },
+      'text',
+    )
+    expect(promotedCompletedLine).toContain('winner=a0 source=a2')
   })
 
   it('maps outcomes to deterministic exit codes 0, 1, and 130 and handles SIGINT cleanly', () => {

@@ -1,4 +1,5 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -942,5 +943,228 @@ describe('orchestrator/finalizer', () => {
         parentEliteIds: [],
       },
     ])
+  })
+
+  it('promotes a verified child worktree (including uncommitted edits) directly via source_agent_id, preserves its workspace, and records provenance in SPRAWL_REPORT.md', async () => {
+    const repoDir = makeTempDir('sprawl-fin-src-repo-')
+    execFileSync('git', ['init', '-q'], { cwd: repoDir })
+    execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: repoDir })
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir })
+    writeFileSync(join(repoDir, 'app.ts'), 'export const answer = 1\n', 'utf8')
+    execFileSync('git', ['add', '.'], { cwd: repoDir })
+    execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: repoDir })
+
+    const detection = await detectWorkspace(repoDir)
+    const wm = createWorkspaceManager({ runId: 'fin-src-repo', detection })
+    await wm.init()
+
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    const { run, channels } = store.createRun({
+      id: 'fin-src-repo',
+      prompt: 'Promote verified Synthesizer branch directly',
+      mode: 'repo',
+      workspaceMode: 'worktree',
+      rootPath: repoDir,
+      baseCommit: detection.mode === 'repo' ? detection.baseCommit : null,
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 6,
+      maxConcurrent: 2,
+    })
+
+    const wsA0 = await wm.createRootWorkspace('a0')
+    const wsA1 = await wm.createChildWorkspace('a0', 'a1')
+    const wsA2 = await wm.createChildWorkspace('a0', 'a2')
+
+    // Lead a0 makes ZERO edits; Synthesizer child a2 commits one file and leaves another uncommitted!
+    writeFileSync(join(wsA2.path, 'app.ts'), 'export const answer = 42\n', 'utf8')
+    execFileSync('git', ['add', 'app.ts'], { cwd: wsA2.path })
+    execFileSync('git', ['commit', '-q', '-m', 'a2 fix'], { cwd: wsA2.path })
+    writeFileSync(join(wsA2.path, 'extra.ts'), 'export const extra = "uncommitted"\n', 'utf8')
+
+    store.createAgent({
+      id: 'a0',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Lead',
+      angle: 'Lead',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'completed',
+      workspacePath: wsA0.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+    store.createAgent({
+      id: 'a1',
+      runId: run.id,
+      parentId: 'a0',
+      depth: 1,
+      hypothesis: 'Sibling branch',
+      angle: 'Helper',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'completed',
+      workspacePath: wsA1.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+    store.createAgent({
+      id: 'a2',
+      runId: run.id,
+      parentId: 'a0',
+      depth: 1,
+      specialization: 'synthesizer',
+      hypothesis: 'Synthesize winning solution',
+      angle: 'Combine and verify',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'completed',
+      workspacePath: wsA2.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+    store.appendEvent({
+      runId: run.id,
+      agentId: 'a2',
+      kind: 'branch_cherry_picked',
+      payload: { sourceAgentId: 'a1', targetAgentId: 'a2', paths: ['app.ts'] },
+    })
+
+    const proposal = store.createProposal({
+      runId: run.id,
+      agentId: 'a0',
+      sourceAgentId: 'a2',
+      summary: 'Verified Synthesizer a2 directly without copying into a0.',
+    })
+    store.setRunWinnerProposal(run.id, proposal.id)
+    store.updateRunStatus(run.id, 'completed')
+
+    const finalized = await completeRunFinalization({
+      runId: run.id,
+      store,
+      workspaceManager: wm,
+      outcome: 'accepted',
+      stopReason: 'Lead finalized a2',
+      winningProposalId: proposal.id,
+      promotionStrategy: 'branch',
+      startedAtMs: 0,
+      nowMs: () => 2_500,
+      emit: () => {},
+    })
+
+    expect(finalized.promotion?.mode).toBe('repo')
+    if (finalized.promotion?.mode === 'repo') {
+      expect(finalized.promotion.branchName).toBe('sprawl/fin-src-repo')
+      expect(finalized.promotion.diffStats.filesChanged).toBe(2)
+      expect(finalized.promotion.diffStats.changedFiles).toEqual(['app.ts', 'extra.ts'])
+      const branchApp = execFileSync('git', ['show', 'sprawl/fin-src-repo:app.ts'], {
+        cwd: repoDir,
+        encoding: 'utf8',
+      })
+      const branchExtra = execFileSync('git', ['show', 'sprawl/fin-src-repo:extra.ts'], {
+        cwd: repoDir,
+        encoding: 'utf8',
+      })
+      expect(branchApp).toContain('answer = 42')
+      expect(branchExtra).toContain('uncommitted')
+    }
+
+    // Both a0 and promoted source a2 workspaces are preserved while non-winning a1 is cleaned up
+    expect(existsSync(wsA0.path)).toBe(true)
+    expect(existsSync(wsA2.path)).toBe(true)
+    expect(existsSync(wsA1.path)).toBe(false)
+
+    // SPRAWL_REPORT.md reflects combined Promoted from + Composed provenance and marks a2 winner
+    const reportMd = readFileSync(finalized.reportPath!, 'utf8')
+    expect(reportMd).toContain('- **Branch Provenance:** Promoted from: a2 · Composed: a1')
+    expect(reportMd).toContain('a2 [completed] (pi) — Synthesize winning solution ★ WINNER')
+
+    // run_finished event persists sourceAgentId and composedFrom
+    const finishedEvents = store.listEvents(run.id, { kind: 'run_finished' })
+    expect(finishedEvents[0]?.payload).toMatchObject({
+      sourceAgentId: 'a2',
+      composedFrom: ['a1'],
+    })
+  })
+
+  it('exports non-repo sandbox artifacts directly from source_agent_id without copying into a0 sandbox', async () => {
+    const root = makeTempDir('sprawl-fin-src-nonrepo-')
+    const detection = await detectWorkspace(root)
+    const wm = createWorkspaceManager({ runId: 'fin-src-nonrepo', detection })
+    await wm.init()
+
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    const { run, channels } = store.createRun({
+      id: 'fin-src-nonrepo',
+      prompt: 'Produce verified research brief in child sandbox',
+      mode: 'non-repo',
+      rootPath: root,
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 6,
+      maxConcurrent: 2,
+    })
+
+    const wsA0 = await wm.createRootWorkspace('a0')
+    const wsA2 = await wm.createChildWorkspace('a0', 'a2')
+    writeFileSync(join(wsA2.path, 'brief.md'), '# Verified Brief\nFrom a2 sandbox.\n', 'utf8')
+
+    store.createAgent({
+      id: 'a0',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Lead',
+      angle: 'Lead',
+      profileName: 'agy',
+      harness: 'agy',
+      status: 'completed',
+      workspacePath: wsA0.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+    store.createAgent({
+      id: 'a2',
+      runId: run.id,
+      parentId: 'a0',
+      depth: 1,
+      hypothesis: 'Draft brief',
+      angle: 'Primary sources',
+      profileName: 'pi',
+      harness: 'pi',
+      status: 'completed',
+      workspacePath: wsA2.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+
+    const proposal = store.createProposal({
+      runId: run.id,
+      agentId: 'a0',
+      sourceAgentId: 'a2',
+      summary: 'Promoted verified brief from a2.',
+      artifacts: ['brief.md'],
+    })
+    store.setRunWinnerProposal(run.id, proposal.id)
+    store.updateRunStatus(run.id, 'completed')
+
+    const outputDir = join(root, 'exported-a2')
+    const finalized = await completeRunFinalization({
+      runId: run.id,
+      store,
+      workspaceManager: wm,
+      outcome: 'accepted',
+      stopReason: 'Lead finalized a2 sandbox',
+      winningProposalId: proposal.id,
+      promotionStrategy: 'branch',
+      outputDir,
+      startedAtMs: 0,
+      nowMs: () => 1_500,
+      emit: () => {},
+    })
+
+    expect(finalized.promotion?.mode).toBe('non-repo')
+    expect(readFileSync(join(outputDir, 'brief.md'), 'utf8')).toContain('From a2 sandbox.')
+    const reportMd = readFileSync(finalized.reportPath!, 'utf8')
+    expect(reportMd).toContain('- **Branch Provenance:** Promoted from: a2')
   })
 })
