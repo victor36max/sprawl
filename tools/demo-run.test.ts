@@ -252,7 +252,6 @@ it('replays a historical --from-run with calm camera, auto-hidden finished branc
       fromRun: parsed.fromRun,
       durationSeconds: parsed.durationSeconds,
       maxFrames: parsed.maxFrames,
-      theme: parsed.theme,
       homeDir: '/Users/alice',
     })
 

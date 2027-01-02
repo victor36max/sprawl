@@ -901,12 +901,15 @@ export function coalesceKeyframes(
     return b.priority - a.priority
   })
 
-  // Step 1: Coalesce micro-bursts within BURST_WINDOW_MS while keeping opening/final anchors distinct.
+  // Step 1: Coalesce micro-bursts within BURST_WINDOW_MS anchored at burstStartMs
+  // so dense activity cannot chain across later milestones, while keeping opening/final anchors distinct.
   const merged: TimelineCandidate[] = []
+  let burstStartMs = 0
   for (const candidate of sorted) {
     const prev = merged.at(-1)
     if (!prev) {
       merged.push(candidate)
+      burstStartMs = candidate.timestampMs
       continue
     }
     const isSameTimestamp = candidate.timestampMs === prev.timestampMs
@@ -915,7 +918,7 @@ export function coalesceKeyframes(
       prev.kind !== 'final_result' &&
       prev.kind !== 'deliverable' &&
       !isSameTimestamp
-    const withinBurst = candidate.timestampMs - prev.timestampMs <= BURST_WINDOW_MS
+    const withinBurst = candidate.timestampMs - burstStartMs <= BURST_WINDOW_MS
 
     if (isSameTimestamp || (withinBurst && !keepSeparateDeliverable && prev.kind !== 'opening')) {
       const preferred = candidate.priority >= prev.priority ? candidate : prev
@@ -928,6 +931,7 @@ export function coalesceKeyframes(
       continue
     } else {
       merged.push(candidate)
+      burstStartMs = candidate.timestampMs
     }
   }
 

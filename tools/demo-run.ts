@@ -420,9 +420,7 @@ if (import.meta.main) {
       durationSeconds: options.durationSeconds,
       maxFrames: options.maxFrames,
       ...(options.tab !== undefined ? { tab: options.tab } : {}),
-      theme: options.theme,
       redact: options.redact,
-      showFinished: options.showFinished,
       ...(options.frame !== undefined ? { frameId: options.frame } : {}),
       ...(originHome !== undefined ? { homeDir: originHome } : {}),
     })

@@ -1,4 +1,4 @@
-import { copyFileSync, existsSync, mkdtempSync, rmSync, statSync } from 'node:fs'
+import { chmodSync, copyFileSync, existsSync, mkdtempSync, rmSync, statSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { buildReadOnlyInspectState, formatElapsedLabel } from '@/cli/tui-projection'
@@ -91,9 +91,7 @@ export interface HistoricalReplayOptions {
   readonly durationSeconds?: number
   readonly maxFrames?: number
   readonly tab?: ReplayTabOption
-  readonly theme?: ReplayThemeOption
   readonly redact?: boolean
-  readonly showFinished?: boolean
   readonly frameId?: string
   readonly cwd?: string
   readonly homeDir?: string
@@ -221,10 +219,13 @@ function loadHistoricalRunData(
   try {
     const scratchDbPath = join(scratchDir, STATE_DB_FILENAME)
     copyFileSync(source.stateDbPath, scratchDbPath)
+    chmodSync(scratchDbPath, 0o600)
     for (const suffix of ['-wal', '-shm']) {
       const sidecar = `${source.stateDbPath}${suffix}`
       if (existsSync(sidecar)) {
-        copyFileSync(sidecar, `${scratchDbPath}${suffix}`)
+        const scratchSidecar = `${scratchDbPath}${suffix}`
+        copyFileSync(sidecar, scratchSidecar)
+        chmodSync(scratchSidecar, 0o600)
       }
     }
 

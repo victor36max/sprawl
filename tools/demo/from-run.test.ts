@@ -1,4 +1,7 @@
 import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -606,6 +609,43 @@ describe('coalesceKeyframes', () => {
       .map((f) => f.durationMs)
     expect(Math.min(...milestoneDurations)).toBeGreaterThan(Math.max(...tickDurations))
   })
+
+  it('anchors micro-burst coalescing to burst start so dense <=1.5s ticks do not swallow later milestones', () => {
+    const base = Date.parse('2026-11-15T10:30:00.000Z')
+    const candidates: TimelineCandidate[] = [{ timestampMs: base, kind: 'opening', priority: 100 }]
+
+    // Emit dense activity ticks every 1,000ms (<= BURST_WINDOW_MS of 1,500ms) for 15 seconds,
+    // interleaved with structural milestones at 3s, 6s, 9s, 12s, and 14s.
+    for (let sec = 1; sec <= 15; sec += 1) {
+      candidates.push({
+        timestampMs: base + sec * 1_000,
+        kind: 'activity_tick',
+        priority: 40,
+      })
+    }
+    candidates.push(
+      { timestampMs: base + 3_000, kind: 'cohort_spawn', priority: 90 },
+      { timestampMs: base + 6_000, kind: 'dead_end', priority: 88 },
+      { timestampMs: base + 9_000, kind: 'falsifier', priority: 88 },
+      { timestampMs: base + 12_000, kind: 'user_interaction', priority: 86 },
+      { timestampMs: base + 14_000, kind: 'elite_or_composed', priority: 85 },
+      { timestampMs: base + 16_000, kind: 'final_result', priority: 100 },
+    )
+
+    const frames = coalesceKeyframes(candidates, { maxFrames: 20, durationSeconds: 20 })
+    const kinds = frames.map((f) => f.kind)
+
+    // Without burstStartMs anchoring, single-linkage chaining would collapse the entire middle into 1 frame.
+    expect(frames.length).toBeGreaterThanOrEqual(8)
+    expect(kinds).toContain('opening')
+    expect(kinds).toContain('cohort_spawn')
+    expect(kinds).toContain('dead_end')
+    expect(kinds).toContain('falsifier')
+    expect(kinds).toContain('user_interaction')
+    expect(kinds).toContain('elite_or_composed')
+    expect(kinds).toContain('activity_tick')
+    expect(kinds.at(-1)).toBe('final_result')
+  })
 })
 
 describe('loadHistoricalRunReplay', () => {
@@ -1094,7 +1134,7 @@ describe('loadHistoricalRunReplay', () => {
       redact: true,
     })
     expect(redactedPlan.frames.at(-1)?.state.completion?.promotionTarget).toBe(
-      `patch <run-dir>/result/${WINNER_PATCH_FILENAME}`,
+      `patch ${join('<run-dir>', 'result', WINNER_PATCH_FILENAME)}`,
     )
 
     // When promotionTarget IS persisted in deliverable_ready, it takes precedence over winner.patch
@@ -1161,5 +1201,96 @@ describe('loadHistoricalRunReplay', () => {
     expect(persistedPlan.frames.at(-1)?.state.completion?.promotionTarget).toBe(
       `branch sprawl/${pRun.id}`,
     )
+  })
+
+  it('loads read-only (0444) historical state.db and WAL/SHM sidecar files without SQLITE_READONLY', () => {
+    const projectDir = makeTempDir('sprawl-readonly-db-')
+    const { runDir, runId } = createFixtureHistoricalRun({
+      runId: 'readonly-source-run',
+      baseDir: projectDir,
+      includeLogs: false,
+    })
+
+    // Also snapshot state.db + -wal/-shm sidecars to cover read-only sidecars.
+    // On POSIX we snapshot a live WAL-mode store to also verify uncheckpointed WAL recovery;
+    // on Windows we avoid copying open SQLite byte-range-locked files and stage empty sidecars.
+    const walSnapshotDir = makeTempDir('sprawl-readonly-wal-')
+    const walRunDir = join(walSnapshotDir, 'readonly-wal-run')
+    mkdirSync(walRunDir, { recursive: true })
+    const walDbDest = join(walRunDir, 'state.db')
+    const walFilesToRestore: string[] = [runDir.stateDbPath, walDbDest]
+    let expectWalFinding = false
+
+    if (process.platform === 'win32') {
+      copyFileSync(runDir.stateDbPath, walDbDest)
+      for (const suffix of ['-wal', '-shm']) {
+        const destSidecar = `${walDbDest}${suffix}`
+        writeFileSync(destSidecar, '')
+        walFilesToRestore.push(destSidecar)
+      }
+    } else {
+      using liveStore = SprawlStore.openForRunDir(runDir)
+      const channels = liveStore.getChannelsByRun(runId)
+      const findings = channels.find((c) => c.kind === 'findings')
+      if (findings) {
+        liveStore.postChannelMessage({
+          runId,
+          channelId: findings.id,
+          senderAgentId: 'a0',
+          senderLabel: 'a0',
+          body: 'WAL-resident finding from uncheckpointed snapshot',
+        })
+        expectWalFinding = true
+      }
+      copyFileSync(runDir.stateDbPath, walDbDest)
+      for (const suffix of ['-wal', '-shm']) {
+        const srcSidecar = `${runDir.stateDbPath}${suffix}`
+        if (existsSync(srcSidecar)) {
+          const destSidecar = `${walDbDest}${suffix}`
+          copyFileSync(srcSidecar, destSidecar)
+          walFilesToRestore.push(destSidecar)
+        }
+      }
+    }
+
+    try {
+      for (const filePath of walFilesToRestore) {
+        chmodSync(filePath, 0o444)
+      }
+
+      const plan = loadHistoricalRunReplay({
+        fromRun: runDir.runDir,
+        homeDir: '/Users/alice',
+      })
+      expect(plan.source.runId).toBe(runId)
+      expect(plan.frames.length).toBeGreaterThanOrEqual(4)
+
+      const walPlan = loadHistoricalRunReplay({
+        fromRun: walRunDir,
+        homeDir: '/Users/alice',
+      })
+      expect(walPlan.source.runId).toBe(runId)
+      if (expectWalFinding) {
+        expect(
+          walPlan.frames
+            .at(-1)
+            ?.state.findings.some((f) =>
+              f.body.includes('WAL-resident finding from uncheckpointed snapshot'),
+            ),
+        ).toBe(true)
+      }
+
+      if (process.platform !== 'win32') {
+        for (const filePath of walFilesToRestore) {
+          expect(statSync(filePath).mode & 0o222).toBe(0)
+        }
+      }
+    } finally {
+      for (const filePath of walFilesToRestore) {
+        if (existsSync(filePath)) {
+          chmodSync(filePath, 0o644)
+        }
+      }
+    }
   })
 })

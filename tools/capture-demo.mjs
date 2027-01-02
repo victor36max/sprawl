@@ -25,9 +25,7 @@ async function capture(plan, signal) {
       durationSeconds: plan.fromRun.durationSeconds,
       maxFrames: plan.fromRun.maxFrames,
       ...(plan.fromRun.tab !== undefined ? { tab: plan.fromRun.tab } : {}),
-      theme: plan.fromRun.theme,
       redact: plan.fromRun.redact,
-      showFinished: plan.fromRun.showFinished,
     })
     const targetId = plan.fromRun.frameId ?? replay.frames.at(-1)?.id
     replaySelected = replay.frames.find((frame) => frame.id === targetId)
