@@ -158,12 +158,24 @@ export function compareStrictSemver(a: string, b: string): number | null {
   return 0
 }
 
+export function isUpdatableChannel(channel: InstallChannel): boolean {
+  return channel === 'standalone' || channel === 'npm' || channel === 'bun' || channel === 'pnpm'
+}
+
 export function isSemverNewer(candidate: string | null | undefined, current: string): boolean {
   if (candidate === null || candidate === undefined) {
     return false
   }
   const cmp = compareStrictSemver(candidate, current)
   return cmp !== null && cmp > 0
+}
+
+export function isSemverAtLeast(candidate: string | null | undefined, target: string): boolean {
+  if (candidate === null || candidate === undefined) {
+    return false
+  }
+  const cmp = compareStrictSemver(candidate, target)
+  return cmp !== null && cmp >= 0
 }
 
 export function readUpdateState(homeDir?: string): UpdateState {
@@ -449,30 +461,27 @@ export function formatDefaultUpgradeHint(
 export function resolvePassiveUpdateNotice(
   state: UpdateState,
   currentVersion: string,
+  currentChannel: InstallChannel,
 ): PassiveUpdateNotice | null {
-  const channel = state.channel ?? 'unknown'
-  const updatableChannel =
-    channel === 'standalone' || channel === 'npm' || channel === 'bun' || channel === 'pnpm'
+  if (!isUpdatableChannel(currentChannel) || state.channel !== currentChannel) {
+    return null
+  }
 
-  if (
-    updatableChannel &&
-    state.staged_version !== null &&
-    isSemverNewer(state.staged_version, currentVersion)
-  ) {
+  if (state.staged_version !== null && isSemverNewer(state.staged_version, currentVersion)) {
     return {
       kind: 'staged',
       version: state.staged_version,
-      channel,
+      channel: currentChannel,
     }
   }
 
   if (state.latest_version !== null && isSemverNewer(state.latest_version, currentVersion)) {
     const version = state.latest_version
-    const upgradeHint = formatDefaultUpgradeHint(channel, version)
+    const upgradeHint = formatDefaultUpgradeHint(currentChannel, version)
     return {
       kind: 'available',
       version,
-      channel,
+      channel: currentChannel,
       ...(upgradeHint !== undefined ? { upgradeHint } : {}),
     }
   }

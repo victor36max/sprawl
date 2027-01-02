@@ -1661,6 +1661,7 @@ console.log(JSON.stringify({ type: 'text', text: 'Done.' }))
       terminal: term,
       isInteractiveTty: true,
       env: { SPRAWL_NO_AUTO_UPDATE: '1' },
+      updateChannelInfo: { channel: 'standalone', binaryPath: '/usr/local/bin/sprawl' },
       detectAvailable: () => ['agy'],
       drivers: fakeDrivers,
       runIdFactory: () => runId,
@@ -1755,6 +1756,7 @@ console.log(JSON.stringify({ type: 'text', text: 'Done.' }))
       terminal: term,
       isInteractiveTty: true,
       env: { SPRAWL_NO_AUTO_UPDATE: '1' },
+      updateChannelInfo: { channel: 'npm' },
       detectAvailable: () => ['agy'],
       drivers: fakeDrivers,
       runIdFactory: () => runId,
@@ -1779,6 +1781,72 @@ console.log(JSON.stringify({ type: 'text', text: 'Done.' }))
 
     expect(relaunchCalls).toEqual([['resume', runId]])
     expect(res.exitCode).toBe(0)
+    expect(hasLiveActiveRuns({ homeDir })).toBe(false)
+
+    // Verify enterPostCompletion releases active-runs while idle and supports U reload
+    const postTerm = new VirtualTerminal({ columns: 120, rows: 30 })
+    const postRelaunchCalls: Array<readonly string[]> = []
+    let activeWhileIdleInPostCompletion = true
+    const failingDriver: CliDriver = {
+      kind: 'agy',
+      async checkAvailable() {
+        return { available: true, version: '1.0.0' }
+      },
+      async start(options) {
+        const queue = new AsyncEventQueue<AgentTurnEvent>()
+        const sessionId = options.resumeSessionId ?? `sess-${options.agentId}`
+        const handle: AgentSessionHandle = {
+          pid: undefined,
+          get sessionId() {
+            return sessionId
+          },
+          events: () => queue,
+          sendTurn: async () => {},
+          stop: async () => {
+            queue.close()
+          },
+        }
+        queueMicrotask(() => {
+          queue.push({ type: 'error', text: 'simulated failure', isError: true })
+          queue.push({ type: 'exit', exitCode: 1 })
+          queue.close()
+        })
+        return handle
+      },
+    }
+    const postRunId = 'run-reload-post-idle-2'
+    const postRes = await runCli(['run', 'Verify idle post-completion active-runs release'], {
+      cwd: workDir,
+      homeDir,
+      terminal: postTerm,
+      isInteractiveTty: true,
+      env: { SPRAWL_NO_AUTO_UPDATE: '1' },
+      updateChannelInfo: { channel: 'npm' },
+      detectAvailable: () => ['agy'],
+      drivers: new Map<HarnessKind, CliDriver>([['agy', failingDriver]]),
+      runIdFactory: () => postRunId,
+      watchdog: { intervalMs: 50 },
+      stopGraceMs: 100,
+      relaunchExecutable: async (args) => {
+        postRelaunchCalls.push(args)
+        return 0
+      },
+      onOrchestratorCreated: (orchestrator) => {
+        orchestrator.onEvent((event) => {
+          if (event.type === 'run_finished') {
+            setTimeout(() => {
+              activeWhileIdleInPostCompletion = hasLiveActiveRuns({ homeDir })
+              postTerm.sendInput('\t')
+              postTerm.sendInput('U')
+            }, 40)
+          }
+        })
+      },
+    })
+
+    expect(activeWhileIdleInPostCompletion).toBe(false)
+    expect(postRelaunchCalls).toEqual([['resume', postRunId]])
+    expect(postRes.exitCode).toBe(0)
     expect(hasLiveActiveRuns({ homeDir })).toBe(false)
   }, 15_000)
 })

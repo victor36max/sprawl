@@ -11,6 +11,7 @@ import {
   type ExecuteCliRunResult,
 } from '@/cli/runner'
 import { discoverRunDirectories } from '@/cli/status-inspect'
+import { toUpdateNoticeView } from '@/cli/tui-bridge-settings'
 import { buildReadOnlyInspectState, formatRelativeAge } from '@/cli/tui-projection'
 import {
   DEFAULT_RUN_CONFIG,
@@ -36,24 +37,8 @@ import {
   type LauncherTab,
   type RecentRunItem,
 } from '@/tui/index'
+import { createTuiUpdatePoller, relaunchUpdatedExecutable } from '@/updater/index'
 import { detectWorkspace, REPORT_FILENAME } from '@/workspace/index'
-import {
-  createTuiUpdatePoller,
-  relaunchUpdatedExecutable,
-  type PassiveUpdateNotice,
-} from '@/updater/index'
-import type { UpdateNoticeView } from '@/tui/index'
-
-function toUpdateNoticeView(notice: PassiveUpdateNotice | null): UpdateNoticeView | null {
-  if (notice === null) {
-    return null
-  }
-  return {
-    kind: notice.kind,
-    version: notice.version,
-    ...(notice.upgradeHint !== undefined ? { upgradeHint: notice.upgradeHint } : {}),
-  }
-}
 
 const LAUNCHER_OPTIONAL_CONFIG_KEYS: readonly (keyof ConfigFile)[] = [
   'maxTime',
@@ -336,7 +321,7 @@ export async function executeLauncherCommand(
       sessionThemeMode = launcher.getThemePreference()
       lastDetectedAppearance = launcher.getDetectedThemeAppearance() ?? lastDetectedAppearance
     } finally {
-      updatePoller?.stop()
+      await updatePoller?.stop()
     }
 
     const handoffThemeOptions: ExposureThemeOptions = {

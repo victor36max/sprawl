@@ -12,6 +12,22 @@ export {
   type UpdateCommandResult,
 } from './command'
 export {
+  createTuiUpdatePoller,
+  TUI_UPDATE_POLL_INTERVAL_MS,
+  type TuiUpdatePoller,
+  type TuiUpdatePollerOptions,
+} from './poller'
+export {
+  PROCESS_GROUP_KILL_GRACE_MS,
+  relaunchUpdatedExecutable,
+  resolveRelaunchInvocation,
+  runPackageManagerCommand,
+  type PackageManagerRunResult,
+  type RelaunchExecutableFn,
+  type RunPackageManagerFn,
+  type RunPackageManagerOptions,
+} from './process'
+export {
   acquireUpdateLock,
   compareStrictSemver,
   createEmptyUpdateState,
@@ -23,7 +39,9 @@ export {
   isBinaryDirWritable,
   isOtaTmpConflictError,
   isProcessPidAlive,
+  isSemverAtLeast,
   isSemverNewer,
+  isUpdatableChannel,
   listLiveActiveRuns,
   readUpdateState,
   registerActiveRun,
@@ -43,27 +61,16 @@ export {
   type UpdateState,
 } from './state'
 export {
-  createTuiUpdatePoller,
   executeUpdateOperation,
   isAutoUpdateDisabledByEnv,
-  isUpdatableChannel,
   isUpdateCheckDue,
   maybeScheduleAutoUpdate,
-  relaunchUpdatedExecutable,
-  resolveRelaunchInvocation,
   runBackgroundUpdateCheck,
-  runPackageManagerCommand,
   shouldAutoCheckUpdate,
-  TUI_UPDATE_POLL_INTERVAL_MS,
   UPDATE_CHECK_INTERVAL_MS,
   type AutoUpdateGateOptions,
   type BackgroundUpdateCheckOptions,
   type ExecuteUpdateOptions,
-  type PackageManagerRunResult,
-  type RelaunchExecutableFn,
-  type RunPackageManagerFn,
-  type TuiUpdatePoller,
-  type TuiUpdatePollerOptions,
   type UpdateExecutionResult,
   type UpdateExecutionStatus,
 } from './worker'

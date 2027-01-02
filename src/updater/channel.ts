@@ -47,13 +47,16 @@ function normalizePosixSlashes(filePath: string): string {
   return filePath.replaceAll('\\', '/')
 }
 
+function getPathModule(platform: NodeJS.Platform): typeof path.posix {
+  return platform === 'win32' ? path.win32 : path.posix
+}
+
 function isPlatformAbsolute(filePath: string, platform: NodeJS.Platform): boolean {
-  return platform === 'win32' ? path.win32.isAbsolute(filePath) : path.posix.isAbsolute(filePath)
+  return getPathModule(platform).isAbsolute(filePath)
 }
 
 function normalizeForComparison(filePath: string, platform: NodeJS.Platform): string {
-  const resolved =
-    platform === 'win32' ? path.win32.resolve(filePath) : path.posix.resolve(filePath)
+  const resolved = getPathModule(platform).resolve(filePath)
   const normalized = normalizePosixSlashes(resolved).replace(/\/+$/, '')
   return platform === 'win32' ? normalized.toLowerCase() : normalized
 }
@@ -72,7 +75,7 @@ function isWithinDirectory(
 }
 
 function isJsRuntimeExecutable(filePath: string): boolean {
-  const base = path.basename(normalizePosixSlashes(filePath)).toLowerCase()
+  const base = path.posix.basename(normalizePosixSlashes(filePath)).toLowerCase()
   return JS_RUNTIME_BASENAMES.has(base)
 }
 
@@ -134,6 +137,7 @@ function collectVerifiedNpmGlobalRoots(
   homeDir: string,
   platform: NodeJS.Platform,
 ): string[] {
+  const pathMod = getPathModule(platform)
   const roots: string[] = []
   const addPrefix = (prefix: string | undefined): void => {
     const trimmed = prefix?.trim()
@@ -141,9 +145,9 @@ function collectVerifiedNpmGlobalRoots(
       return
     }
     if (platform === 'win32') {
-      roots.push(path.join(trimmed, 'node_modules', 'sprawl'))
+      roots.push(pathMod.join(trimmed, 'node_modules', 'sprawl'))
     } else {
-      roots.push(path.join(trimmed, 'lib', 'node_modules', 'sprawl'))
+      roots.push(pathMod.join(trimmed, 'lib', 'node_modules', 'sprawl'))
     }
   }
 
@@ -151,24 +155,24 @@ function collectVerifiedNpmGlobalRoots(
   addPrefix(env['NPM_CONFIG_PREFIX'])
 
   if (isJsRuntimeExecutable(execPath)) {
-    const binDir = path.dirname(execPath)
-    const binName = path.basename(normalizePosixSlashes(binDir)).toLowerCase()
+    const binDir = pathMod.dirname(execPath)
+    const binName = pathMod.basename(binDir).toLowerCase()
     if (platform === 'win32') {
       addPrefix(binDir)
     } else if (binName === 'bin') {
-      addPrefix(path.dirname(binDir))
+      addPrefix(pathMod.dirname(binDir))
     }
   }
 
   if (platform === 'win32') {
     const appData = env['APPDATA']?.trim()
     if (appData) {
-      roots.push(path.join(appData, 'npm', 'node_modules', 'sprawl'))
+      roots.push(pathMod.join(appData, 'npm', 'node_modules', 'sprawl'))
     }
   } else {
     roots.push(
-      path.join(homeDir, '.npm-global', 'lib', 'node_modules', 'sprawl'),
-      path.join(homeDir, '.npm-packages', 'lib', 'node_modules', 'sprawl'),
+      pathMod.join(homeDir, '.npm-global', 'lib', 'node_modules', 'sprawl'),
+      pathMod.join(homeDir, '.npm-packages', 'lib', 'node_modules', 'sprawl'),
       '/usr/local/lib/node_modules/sprawl',
       '/usr/lib/node_modules/sprawl',
       '/opt/homebrew/lib/node_modules/sprawl',
@@ -181,9 +185,11 @@ function collectVerifiedNpmGlobalRoots(
 function collectVerifiedBunGlobalRoots(
   env: Readonly<Record<string, string | undefined>>,
   homeDir: string,
+  platform: NodeJS.Platform,
 ): string[] {
-  const bunInstall = env['BUN_INSTALL']?.trim() || path.join(homeDir, '.bun')
-  return [path.join(bunInstall, 'install', 'global', 'node_modules', 'sprawl')]
+  const pathMod = getPathModule(platform)
+  const bunInstall = env['BUN_INSTALL']?.trim() || pathMod.join(homeDir, '.bun')
+  return [pathMod.join(bunInstall, 'install', 'global', 'node_modules', 'sprawl')]
 }
 
 function collectVerifiedPnpmGlobalRoots(
@@ -191,26 +197,27 @@ function collectVerifiedPnpmGlobalRoots(
   homeDir: string,
   platform: NodeJS.Platform,
 ): string[] {
+  const pathMod = getPathModule(platform)
   const roots: string[] = []
   const pnpmHome = env['PNPM_HOME']?.trim()
   if (pnpmHome) {
-    roots.push(path.join(pnpmHome, 'global'))
+    roots.push(pathMod.join(pnpmHome, 'global'))
     roots.push(pnpmHome)
   }
   const xdgDataHome = env['XDG_DATA_HOME']?.trim()
   if (xdgDataHome) {
-    roots.push(path.join(xdgDataHome, 'pnpm', 'global'))
+    roots.push(pathMod.join(xdgDataHome, 'pnpm', 'global'))
   }
   if (platform === 'darwin') {
-    roots.push(path.join(homeDir, 'Library', 'pnpm', 'global'))
+    roots.push(pathMod.join(homeDir, 'Library', 'pnpm', 'global'))
   }
   if (platform === 'win32') {
     const localAppData = env['LOCALAPPDATA']?.trim()
     if (localAppData) {
-      roots.push(path.join(localAppData, 'pnpm', 'global'))
+      roots.push(pathMod.join(localAppData, 'pnpm', 'global'))
     }
   } else {
-    roots.push(path.join(homeDir, '.local', 'share', 'pnpm', 'global'))
+    roots.push(pathMod.join(homeDir, '.local', 'share', 'pnpm', 'global'))
   }
   return roots
 }
@@ -290,8 +297,9 @@ export function detectInstallChannel(
     return { channel: 'unknown', reason: 'Missing CLI entrypoint path' }
   }
 
-  const resolvedScript = safeRealpath(argv1, realpathFn) ?? path.resolve(argv1)
-  const rawScript = path.resolve(argv1)
+  const pathMod = getPathModule(platform)
+  const resolvedScript = safeRealpath(argv1, realpathFn) ?? pathMod.resolve(argv1)
+  const rawScript = pathMod.resolve(argv1)
 
   if (isSourceCheckoutScript(rawScript) || isSourceCheckoutScript(resolvedScript)) {
     return { channel: 'dev', reason: 'Running from source checkout' }
@@ -314,7 +322,7 @@ export function detectInstallChannel(
     return { channel: 'unknown', reason: 'Unrecognized install path or shim' }
   }
 
-  const bunRoots = collectVerifiedBunGlobalRoots(env, homeDir)
+  const bunRoots = collectVerifiedBunGlobalRoots(env, homeDir, platform)
   if (bunRoots.some((root) => isWithinDirectory(resolvedScript, root, platform))) {
     return { channel: 'bun' }
   }

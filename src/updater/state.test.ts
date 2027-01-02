@@ -10,7 +10,9 @@ import {
   hasLiveActiveRuns,
   isBinaryDirWritable,
   isOtaTmpConflictError,
+  isSemverAtLeast,
   isSemverNewer,
+  isUpdatableChannel,
   listLiveActiveRuns,
   readUpdateState,
   registerActiveRun,
@@ -54,6 +56,15 @@ describe('updater/state', () => {
     expect(isSemverNewer('0.34.0', '0.33.0')).toBe(true)
     expect(isSemverNewer('0.33.0', '0.33.0')).toBe(false)
     expect(isSemverNewer(null, '0.33.0')).toBe(false)
+    expect(isSemverAtLeast('0.34.0', '0.34.0')).toBe(true)
+    expect(isSemverAtLeast('0.35.0', '0.34.0')).toBe(true)
+    expect(isSemverAtLeast('0.33.0', '0.34.0')).toBe(false)
+    expect(isSemverAtLeast(null, '0.34.0')).toBe(false)
+    expect(isUpdatableChannel('standalone')).toBe(true)
+    expect(isUpdatableChannel('npm')).toBe(true)
+    expect(isUpdatableChannel('dev')).toBe(false)
+    expect(isUpdatableChannel('ephemeral')).toBe(false)
+    expect(isUpdatableChannel('unknown')).toBe(false)
   })
 
   it('persists and reads update-state.json atomically and tolerates corrupt files', () => {
@@ -174,23 +185,28 @@ describe('updater/state', () => {
     expect(guidance).toContain('never execute')
   })
 
-  it('resolves passive notices for staged (standalone & global pm) and available fallback', () => {
-    expect(
-      resolvePassiveUpdateNotice(
-        {
-          last_checked_at: '2027-01-02T08:00:00.000Z',
-          latest_version: '0.34.0',
-          staged_version: '0.34.0',
-          channel: 'standalone',
-          last_error: null,
-        },
-        '0.33.0',
-      ),
-    ).toEqual({
+  it('resolves passive notices for matching updatable channels and blocks cross-channel or non-updatable leakage', () => {
+    const standaloneStaged = {
+      last_checked_at: '2027-01-02T08:00:00.000Z',
+      latest_version: '0.34.0',
+      staged_version: '0.34.0',
+      channel: 'standalone' as const,
+      last_error: null,
+    }
+
+    expect(resolvePassiveUpdateNotice(standaloneStaged, '0.33.0', 'standalone')).toEqual({
       kind: 'staged',
       version: '0.34.0',
       channel: 'standalone',
     })
+
+    // Cross-channel & non-updatable channels must NEVER receive a staged or available notice
+    expect(resolvePassiveUpdateNotice(standaloneStaged, '0.33.0', 'dev')).toBeNull()
+    expect(resolvePassiveUpdateNotice(standaloneStaged, '0.33.0', 'ephemeral')).toBeNull()
+    expect(resolvePassiveUpdateNotice(standaloneStaged, '0.33.0', 'unknown')).toBeNull()
+    expect(resolvePassiveUpdateNotice(standaloneStaged, '0.33.0', 'npm')).toBeNull()
+    expect(resolvePassiveUpdateNotice(standaloneStaged, '0.33.0', 'bun')).toBeNull()
+    expect(resolvePassiveUpdateNotice(standaloneStaged, '0.33.0', 'pnpm')).toBeNull()
 
     expect(
       resolvePassiveUpdateNotice(
@@ -202,6 +218,7 @@ describe('updater/state', () => {
           last_error: null,
         },
         '0.33.0',
+        'npm',
       ),
     ).toEqual({
       kind: 'staged',
@@ -218,6 +235,7 @@ describe('updater/state', () => {
         last_error: 'permission denied',
       },
       '0.33.0',
+      'bun',
     )
     expect(available).toEqual({
       kind: 'available',
@@ -227,17 +245,6 @@ describe('updater/state', () => {
     })
 
     // Already on staged version -> no notice
-    expect(
-      resolvePassiveUpdateNotice(
-        {
-          last_checked_at: '2027-01-02T08:00:00.000Z',
-          latest_version: '0.34.0',
-          staged_version: '0.34.0',
-          channel: 'standalone',
-          last_error: null,
-        },
-        '0.34.0',
-      ),
-    ).toBeNull()
+    expect(resolvePassiveUpdateNotice(standaloneStaged, '0.34.0', 'standalone')).toBeNull()
   })
 })

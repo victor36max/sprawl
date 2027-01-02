@@ -217,7 +217,13 @@ export interface UrgencyBannerView {
 export interface UpdateNoticeView {
   readonly kind: 'staged' | 'available'
   readonly version: string
-  readonly upgradeHint?: string
+}
+
+export function areUpdateNoticesEqual(
+  a: UpdateNoticeView | null | undefined,
+  b: UpdateNoticeView | null | undefined,
+): boolean {
+  return (a?.kind ?? null) === (b?.kind ?? null) && (a?.version ?? null) === (b?.version ?? null)
 }
 
 export interface CompletionSummaryView {

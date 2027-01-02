@@ -1413,6 +1413,7 @@ describe('cli/launcher', () => {
       detectAvailable: () => ['agy'],
       discoverModels: async () => [],
       env: { SPRAWL_NO_AUTO_UPDATE: '1' },
+      updateChannelInfo: { channel: 'standalone', binaryPath: '/usr/local/bin/sprawl' },
       relaunchExecutable: async (args, opts) => {
         relaunchCalls.push({ args, ...(opts?.cwd !== undefined ? { cwd: opts.cwd } : {}) })
         return 42
@@ -1428,5 +1429,31 @@ describe('cli/launcher', () => {
     expect(res.exitCode).toBe(42)
     expect(res.navigationAction).toBe('reload')
     expect(relaunchCalls).toEqual([{ args: [], cwd: projectDir }])
+
+    // Non-updatable channel (dev) ignores standalone staged state so U does not relaunch
+    const devRelaunchCalls: Array<readonly string[]> = []
+    const devTerm = new VirtualTerminal({ columns: 120, rows: 34 })
+    const devRes = await executeLauncherCommand({
+      cwd: projectDir,
+      homeDir,
+      terminal: devTerm,
+      detectAvailable: () => ['agy'],
+      discoverModels: async () => [],
+      env: { SPRAWL_NO_AUTO_UPDATE: '1' },
+      updateChannelInfo: { channel: 'dev' },
+      relaunchExecutable: async (args) => {
+        devRelaunchCalls.push(args)
+        return 99
+      },
+      onLauncherCreated: () => {
+        queueMicrotask(() => {
+          devTerm.sendInput('\t')
+          devTerm.sendInput('U') // must be ignored on dev channel
+          devTerm.sendInput('\u0003') // Ctrl+C quit cleanly
+        })
+      },
+    })
+    expect(devRes.exitCode).toBe(0)
+    expect(devRelaunchCalls).toEqual([])
   })
 })

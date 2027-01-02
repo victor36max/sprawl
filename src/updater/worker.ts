@@ -1,4 +1,3 @@
-import { spawn } from 'node:child_process'
 import path from 'node:path'
 import { applyUpdate, checkUpdate, type InstallChannel, type UpdateResult } from 'cli-ota'
 import {
@@ -8,11 +7,22 @@ import {
   type InstallChannelDetection,
 } from './channel'
 import {
+  relaunchUpdatedExecutable,
+  resolveRelaunchInvocation,
+  runPackageManagerCommand,
+  type PackageManagerRunResult,
+  type RelaunchExecutableFn,
+  type RunPackageManagerFn,
+  type RunPackageManagerOptions,
+} from './process'
+import {
   formatOtaTmpConflictGuidance,
   hasLiveActiveRuns,
   isBinaryDirWritable,
   isOtaTmpConflictError,
+  isSemverAtLeast,
   isSemverNewer,
+  isUpdatableChannel,
   readUpdateState,
   resolvePassiveUpdateNotice,
   withUpdateLock,
@@ -21,10 +31,19 @@ import {
   type UpdateState,
 } from './state'
 
+export {
+  isUpdatableChannel,
+  relaunchUpdatedExecutable,
+  resolveRelaunchInvocation,
+  runPackageManagerCommand,
+  type PackageManagerRunResult,
+  type RelaunchExecutableFn,
+  type RunPackageManagerFn,
+  type RunPackageManagerOptions,
+}
+
 export const UPDATE_CHECK_INTERVAL_MS = 4 * 60 * 60 * 1000
-export const TUI_UPDATE_POLL_INTERVAL_MS = 30 * 60 * 1000
 const DEFAULT_PM_COMMAND_TIMEOUT_MS = 120_000
-const PROCESS_GROUP_KILL_GRACE_MS = 2_000
 
 const AUTO_UPDATE_BLOCKED_COMMANDS = new Set([
   'ctl',
@@ -34,28 +53,6 @@ const AUTO_UPDATE_BLOCKED_COMMANDS = new Set([
   'doctor',
   'version',
 ])
-
-export type PackageManagerRunResult = {
-  readonly exitCode: number
-  readonly stdout: string
-  readonly stderr: string
-}
-
-export type RunPackageManagerFn = (
-  command: readonly string[],
-  options: {
-    readonly env?: Readonly<Record<string, string | undefined>>
-    readonly timeoutMs: number
-  },
-) => Promise<PackageManagerRunResult>
-
-export type RelaunchExecutableFn = (
-  args: readonly string[],
-  options?: {
-    readonly cwd?: string
-    readonly env?: Readonly<Record<string, string | undefined>>
-  },
-) => Promise<number>
 
 export type UpdateExecutionStatus =
   | 'current'
@@ -106,24 +103,14 @@ export interface ExecuteUpdateOptions {
   readonly isProcessAlive?: (pid: number) => boolean
   readonly nowMs?: () => number
   readonly timeoutMs?: number
+  readonly signal?: AbortSignal
+  readonly killGraceMs?: number
 }
 
 export interface BackgroundUpdateCheckOptions
   extends Omit<ExecuteUpdateOptions, 'mode'>, AutoUpdateGateOptions {
   readonly force?: boolean
   readonly checkIntervalMs?: number
-}
-
-export interface TuiUpdatePollerOptions extends BackgroundUpdateCheckOptions {
-  readonly pollIntervalMs?: number
-  readonly onNoticeChange?: (notice: PassiveUpdateNotice | null) => void
-}
-
-export interface TuiUpdatePoller {
-  getNotice(): PassiveUpdateNotice | null
-  refreshFromDisk(): PassiveUpdateNotice | null
-  pollNow(): Promise<PassiveUpdateNotice | null>
-  stop(): void
 }
 
 function isTruthyEnvFlag(value: string | undefined): boolean {
@@ -138,10 +125,6 @@ export function isAutoUpdateDisabledByEnv(
   env: Readonly<Record<string, string | undefined>> = process.env,
 ): boolean {
   return isTruthyEnvFlag(env['SPRAWL_NO_AUTO_UPDATE']) || isTruthyEnvFlag(env['CI'])
-}
-
-export function isUpdatableChannel(channel: InstallChannel): boolean {
-  return channel === 'standalone' || channel === 'npm' || channel === 'bun' || channel === 'pnpm'
 }
 
 export function shouldAutoCheckUpdate(options: AutoUpdateGateOptions = {}): boolean {
@@ -179,113 +162,27 @@ export function isUpdateCheckDue(
   return nowMs - lastMs >= intervalMs
 }
 
-function killProcessGroup(pid: number, signal: NodeJS.Signals, platform: NodeJS.Platform): void {
-  try {
-    if (platform !== 'win32') {
-      process.kill(-pid, signal)
-    } else {
-      process.kill(pid, signal)
-    }
-  } catch {
-    try {
-      process.kill(pid, signal)
-    } catch {
-      // Process already exited.
-    }
+function createAbortableFetch(
+  baseFetch: typeof fetch | undefined,
+  signal: AbortSignal | undefined,
+): typeof fetch | undefined {
+  if (signal === undefined) {
+    return baseFetch
   }
-}
-
-export function runPackageManagerCommand(
-  command: readonly string[],
-  options: {
-    readonly env?: Readonly<Record<string, string | undefined>>
-    readonly timeoutMs: number
-  },
-): Promise<PackageManagerRunResult> {
-  const executable = command[0]
-  if (executable === undefined || executable.length === 0) {
-    return Promise.resolve({
-      exitCode: 1,
-      stdout: '',
-      stderr: 'Empty package manager command',
-    })
-  }
-
-  return new Promise<PackageManagerRunResult>((resolvePromise) => {
-    const platform = process.platform
-    const child = spawn(executable, command.slice(1), {
-      env: options.env ?? process.env,
-      stdio: ['ignore', 'pipe', 'pipe'],
-      detached: platform !== 'win32',
-      windowsHide: true,
-    })
-
-    let stdout = ''
-    let stderr = ''
-    let settled = false
-    let killTimer: ReturnType<typeof setTimeout> | undefined
-
-    const finish = (result: PackageManagerRunResult): void => {
-      if (settled) {
-        return
-      }
-      settled = true
-      clearTimeout(timeoutTimer)
-      if (killTimer !== undefined) {
-        clearTimeout(killTimer)
-      }
-      resolvePromise(result)
+  const effectiveFetch = baseFetch ?? globalThis.fetch
+  const wrapped = ((input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+    if (signal.aborted) {
+      return Promise.reject(
+        signal.reason instanceof Error ? signal.reason : new Error('Update check aborted'),
+      )
     }
-
-    const timeoutTimer = setTimeout(() => {
-      if (child.pid !== undefined) {
-        killProcessGroup(child.pid, 'SIGTERM', platform)
-        killTimer = setTimeout(() => {
-          if (child.pid !== undefined) {
-            killProcessGroup(child.pid, 'SIGKILL', platform)
-          }
-        }, PROCESS_GROUP_KILL_GRACE_MS)
-        killTimer.unref()
-      }
-      finish({
-        exitCode: 124,
-        stdout,
-        stderr:
-          stderr.length > 0 ? stderr : `Command timed out after ${String(options.timeoutMs)}ms`,
-      })
-    }, options.timeoutMs)
-    timeoutTimer.unref()
-
-    child.stdout?.setEncoding('utf8')
-    child.stdout?.on('data', (chunk: string) => {
-      if (stdout.length < 32_768) {
-        stdout += chunk
-      }
-    })
-
-    child.stderr?.setEncoding('utf8')
-    child.stderr?.on('data', (chunk: string) => {
-      if (stderr.length < 32_768) {
-        stderr += chunk
-      }
-    })
-
-    child.once('error', (error) => {
-      finish({
-        exitCode: 1,
-        stdout,
-        stderr: error.message,
-      })
-    })
-
-    child.once('close', (code) => {
-      finish({
-        exitCode: code ?? 1,
-        stdout,
-        stderr,
-      })
-    })
-  })
+    const combinedSignal =
+      init?.signal !== undefined && init.signal !== null
+        ? AbortSignal.any([init.signal, signal])
+        : signal
+    return effectiveFetch(input, { ...init, signal: combinedSignal })
+  }) as typeof fetch
+  return wrapped
 }
 
 function buildReleaseDownloadHint(latestVersion: string, asset?: string): string {
@@ -304,15 +201,18 @@ function mergeUpdatedState(
   patch: Partial<UpdateState>,
   currentVersion: string,
 ): UpdateState {
+  const channelChanged = patch.channel !== undefined && patch.channel !== previous.channel
+  const baseLatest = channelChanged ? null : previous.latest_version
+  const baseStaged = channelChanged ? null : previous.staged_version
+  const baseError = channelChanged ? null : previous.last_error
+
   const next: UpdateState = {
     last_checked_at:
       patch.last_checked_at !== undefined ? patch.last_checked_at : previous.last_checked_at,
-    latest_version:
-      patch.latest_version !== undefined ? patch.latest_version : previous.latest_version,
-    staged_version:
-      patch.staged_version !== undefined ? patch.staged_version : previous.staged_version,
+    latest_version: patch.latest_version !== undefined ? patch.latest_version : baseLatest,
+    staged_version: patch.staged_version !== undefined ? patch.staged_version : baseStaged,
     channel: patch.channel !== undefined ? patch.channel : previous.channel,
-    last_error: patch.last_error !== undefined ? patch.last_error : previous.last_error,
+    last_error: patch.last_error !== undefined ? patch.last_error : baseError,
   }
   if (next.staged_version !== null && !isSemverNewer(next.staged_version, currentVersion)) {
     return {
@@ -337,6 +237,72 @@ function persistStateSafely(
   }
 }
 
+function isSignalAborted(signal: AbortSignal | undefined): boolean {
+  return signal?.aborted === true
+}
+
+function buildAbortedResult(
+  channel: InstallChannel,
+  currentVersion: string,
+): UpdateExecutionResult {
+  return {
+    status: 'skipped',
+    channel,
+    currentVersion,
+    reason: 'Update check aborted',
+  }
+}
+
+function mapCheckOnlyResult(
+  result: UpdateResult,
+  channel: InstallChannel,
+  currentVersion: string,
+): UpdateExecutionResult {
+  switch (result.status) {
+    case 'current':
+      return {
+        status: 'current',
+        channel,
+        currentVersion,
+        latestVersion: result.latestVersion ?? currentVersion,
+      }
+    case 'available':
+      return {
+        status: 'available',
+        channel,
+        currentVersion,
+        ...(result.latestVersion !== undefined ? { latestVersion: result.latestVersion } : {}),
+        ...(result.asset !== undefined ? { asset: result.asset } : {}),
+      }
+    case 'manual': {
+      const manualHint =
+        result.command !== undefined && result.command.length > 0
+          ? `Run "${result.command.join(' ')}" to upgrade.`
+          : result.latestVersion !== undefined
+            ? buildReleaseDownloadHint(result.latestVersion, result.asset)
+            : result.reason
+      return {
+        status: 'manual_required',
+        channel,
+        currentVersion,
+        ...(result.latestVersion !== undefined ? { latestVersion: result.latestVersion } : {}),
+        ...(result.asset !== undefined ? { asset: result.asset } : {}),
+        ...(result.command !== undefined ? { command: result.command } : {}),
+        ...(result.reason !== undefined ? { reason: result.reason } : {}),
+        ...(manualHint !== undefined ? { manualHint } : {}),
+      }
+    }
+    case 'skipped':
+    default:
+      return {
+        status: 'skipped',
+        channel,
+        currentVersion,
+        ...(result.reason !== undefined ? { reason: result.reason } : {}),
+      }
+  }
+}
+
 export async function executeUpdateOperation(
   options: ExecuteUpdateOptions,
 ): Promise<UpdateExecutionResult> {
@@ -347,6 +313,7 @@ export async function executeUpdateOperation(
   const applyFn = options.applyUpdateFn ?? applyUpdate
   const runPmFn = options.runPackageManagerFn ?? runPackageManagerCommand
   const isDirWritable = options.isDirWritableFn ?? isBinaryDirWritable
+  const fetchImpl = createAbortableFetch(options.fetchImpl, options.signal)
   const channelInfo =
     options.channelInfo ??
     detectInstallChannel({
@@ -357,6 +324,10 @@ export async function executeUpdateOperation(
     })
 
   const { channel, binaryPath } = channelInfo
+
+  if (isSignalAborted(options.signal)) {
+    return buildAbortedResult(channel, options.currentVersion)
+  }
 
   // Read-only --check path (never mutates binaries or runs package managers)
   if (options.mode === 'check') {
@@ -376,11 +347,14 @@ export async function executeUpdateOperation(
         ...(binaryPath !== undefined ? { binaryPath } : {}),
         platform,
         arch,
-        ...(options.fetchImpl !== undefined ? { fetchImpl: options.fetchImpl } : {}),
+        ...(fetchImpl !== undefined ? { fetchImpl } : {}),
         ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
       })
       return mapCheckOnlyResult(result, channel, options.currentVersion)
     } catch (error) {
+      if (isSignalAborted(options.signal)) {
+        return buildAbortedResult(channel, options.currentVersion)
+      }
       return {
         status: 'error',
         channel,
@@ -408,7 +382,18 @@ export async function executeUpdateOperation(
 
   const lockResult = await withUpdateLock(
     async (): Promise<UpdateExecutionResult> => {
+      if (isSignalAborted(options.signal)) {
+        return buildAbortedResult(channel, options.currentVersion)
+      }
+
       const checkedAt = new Date(nowMs()).toISOString()
+      const existingState = readUpdateState(options.homeDir)
+      const alreadyStagedVersion =
+        existingState.channel === channel &&
+        existingState.staged_version !== null &&
+        isSemverNewer(existingState.staged_version, options.currentVersion)
+          ? existingState.staged_version
+          : null
 
       // Windows standalone: checkUpdate only, never attempt binary replacement
       if (channel === 'standalone' && platform === 'win32') {
@@ -419,7 +404,7 @@ export async function executeUpdateOperation(
             channel: 'standalone',
             platform,
             arch,
-            ...(options.fetchImpl !== undefined ? { fetchImpl: options.fetchImpl } : {}),
+            ...(fetchImpl !== undefined ? { fetchImpl } : {}),
             ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
           })
           if (checkRes.status === 'current') {
@@ -461,6 +446,9 @@ export async function executeUpdateOperation(
             manualHint: buildReleaseDownloadHint(latestVersion, checkRes.asset),
           }
         } catch (error) {
+          if (isSignalAborted(options.signal)) {
+            return buildAbortedResult(channel, options.currentVersion)
+          }
           const message = formatErrorMessage(error)
           persistStateSafely(options.homeDir, options.currentVersion, {
             last_checked_at: checkedAt,
@@ -476,7 +464,7 @@ export async function executeUpdateOperation(
         }
       }
 
-      // POSIX standalone: writability pre-check -> cli-ota.applyUpdate with canApply guard
+      // POSIX standalone: writability pre-check -> short-circuit if already staged -> cli-ota.applyUpdate
       if (channel === 'standalone') {
         if (binaryPath === undefined) {
           return {
@@ -497,7 +485,7 @@ export async function executeUpdateOperation(
               binaryPath,
               platform,
               arch,
-              ...(options.fetchImpl !== undefined ? { fetchImpl: options.fetchImpl } : {}),
+              ...(fetchImpl !== undefined ? { fetchImpl } : {}),
               ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
             })
             if (checkRes.status === 'current') {
@@ -537,6 +525,9 @@ export async function executeUpdateOperation(
               manualHint,
             }
           } catch (error) {
+            if (isSignalAborted(options.signal)) {
+              return buildAbortedResult(channel, options.currentVersion)
+            }
             const message = formatErrorMessage(error)
             persistStateSafely(options.homeDir, options.currentVersion, {
               last_checked_at: checkedAt,
@@ -552,7 +543,83 @@ export async function executeUpdateOperation(
           }
         }
 
-        const canApply =
+        // Avoid re-downloading/re-swapping an already-staged version on periodic 4h checks
+        if (alreadyStagedVersion !== null) {
+          try {
+            const checkRes = await checkFn({
+              ...SPRAWL_OTA_PRODUCT,
+              currentVersion: options.currentVersion,
+              channel: 'standalone',
+              binaryPath,
+              platform,
+              arch,
+              ...(fetchImpl !== undefined ? { fetchImpl } : {}),
+              ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+            })
+            if (checkRes.status === 'current') {
+              persistStateSafely(options.homeDir, options.currentVersion, {
+                last_checked_at: checkedAt,
+                latest_version: checkRes.latestVersion ?? options.currentVersion,
+                staged_version: null,
+                channel,
+                last_error: null,
+              })
+              return {
+                status: 'current',
+                channel,
+                currentVersion: options.currentVersion,
+                latestVersion: checkRes.latestVersion ?? options.currentVersion,
+              }
+            }
+            if (checkRes.status === 'skipped') {
+              return {
+                status: 'skipped',
+                channel,
+                currentVersion: options.currentVersion,
+                ...(checkRes.reason !== undefined ? { reason: checkRes.reason } : {}),
+              }
+            }
+            if (
+              checkRes.latestVersion !== undefined &&
+              isSemverAtLeast(alreadyStagedVersion, checkRes.latestVersion)
+            ) {
+              persistStateSafely(options.homeDir, options.currentVersion, {
+                last_checked_at: checkedAt,
+                latest_version: alreadyStagedVersion,
+                staged_version: alreadyStagedVersion,
+                channel,
+                last_error: null,
+              })
+              return {
+                status: 'updated',
+                channel,
+                currentVersion: options.currentVersion,
+                latestVersion: alreadyStagedVersion,
+                stagedVersion: alreadyStagedVersion,
+                ...(checkRes.asset !== undefined ? { asset: checkRes.asset } : {}),
+                reason: `v${alreadyStagedVersion} is already staged and ready to reload`,
+              }
+            }
+          } catch (error) {
+            if (isSignalAborted(options.signal)) {
+              return buildAbortedResult(channel, options.currentVersion)
+            }
+            const message = formatErrorMessage(error)
+            persistStateSafely(options.homeDir, options.currentVersion, {
+              last_checked_at: checkedAt,
+              channel,
+              last_error: message,
+            })
+            return {
+              status: 'error',
+              channel,
+              currentVersion: options.currentVersion,
+              reason: message,
+            }
+          }
+        }
+
+        const baseCanApply =
           options.canApplyFn ??
           (() =>
             !hasLiveActiveRuns({
@@ -561,6 +628,7 @@ export async function executeUpdateOperation(
                 ? { isProcessAlive: options.isProcessAlive }
                 : {}),
             }))
+        const canApply = () => (isSignalAborted(options.signal) ? false : baseCanApply())
 
         try {
           const applied = await applyFn({
@@ -571,9 +639,13 @@ export async function executeUpdateOperation(
             platform,
             arch,
             canApply,
-            ...(options.fetchImpl !== undefined ? { fetchImpl: options.fetchImpl } : {}),
+            ...(fetchImpl !== undefined ? { fetchImpl } : {}),
             ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
           })
+
+          if (isSignalAborted(options.signal)) {
+            return buildAbortedResult(channel, options.currentVersion)
+          }
 
           if (applied.status === 'current') {
             persistStateSafely(options.homeDir, options.currentVersion, {
@@ -655,6 +727,9 @@ export async function executeUpdateOperation(
               : {}),
           }
         } catch (error) {
+          if (isSignalAborted(options.signal)) {
+            return buildAbortedResult(channel, options.currentVersion)
+          }
           if (isOtaTmpConflictError(error, binaryPath)) {
             const guidance = formatOtaTmpConflictGuidance(binaryPath)
             const stagePath = `${binaryPath}.ota.tmp`
@@ -695,9 +770,13 @@ export async function executeUpdateOperation(
           channel,
           platform,
           arch,
-          ...(options.fetchImpl !== undefined ? { fetchImpl: options.fetchImpl } : {}),
+          ...(fetchImpl !== undefined ? { fetchImpl } : {}),
           ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
         })
+
+        if (isSignalAborted(options.signal)) {
+          return buildAbortedResult(channel, options.currentVersion)
+        }
 
         if (checkRes.status === 'current') {
           persistStateSafely(options.homeDir, options.currentVersion, {
@@ -746,10 +825,36 @@ export async function executeUpdateOperation(
           }
         }
 
+        // Avoid re-running global npm/bun/pnpm install when the same or newer version is already staged
+        if (alreadyStagedVersion !== null && isSemverAtLeast(alreadyStagedVersion, latestVersion)) {
+          persistStateSafely(options.homeDir, options.currentVersion, {
+            last_checked_at: checkedAt,
+            latest_version: alreadyStagedVersion,
+            staged_version: alreadyStagedVersion,
+            channel,
+            last_error: null,
+          })
+          return {
+            status: 'updated',
+            channel,
+            currentVersion: options.currentVersion,
+            latestVersion: alreadyStagedVersion,
+            stagedVersion: alreadyStagedVersion,
+            command: pinnedCommand,
+            reason: `v${alreadyStagedVersion} is already staged and ready to reload`,
+          }
+        }
+
         const pmRes = await runPmFn(pinnedCommand, {
           ...(options.env !== undefined ? { env: options.env } : {}),
           timeoutMs: options.timeoutMs ?? DEFAULT_PM_COMMAND_TIMEOUT_MS,
+          ...(options.signal !== undefined ? { signal: options.signal } : {}),
+          ...(options.killGraceMs !== undefined ? { killGraceMs: options.killGraceMs } : {}),
         })
+
+        if (isSignalAborted(options.signal)) {
+          return buildAbortedResult(channel, options.currentVersion)
+        }
 
         if (pmRes.exitCode === 0) {
           persistStateSafely(options.homeDir, options.currentVersion, {
@@ -789,6 +894,9 @@ export async function executeUpdateOperation(
           manualHint: `Run "${pinnedCommand.join(' ')}" to upgrade manually.`,
         }
       } catch (error) {
+        if (isSignalAborted(options.signal)) {
+          return buildAbortedResult(channel, options.currentVersion)
+        }
         const message = formatErrorMessage(error)
         persistStateSafely(options.homeDir, options.currentVersion, {
           last_checked_at: checkedAt,
@@ -822,59 +930,13 @@ export async function executeUpdateOperation(
   return lockResult.value
 }
 
-function mapCheckOnlyResult(
-  result: UpdateResult,
-  channel: InstallChannel,
-  currentVersion: string,
-): UpdateExecutionResult {
-  switch (result.status) {
-    case 'current':
-      return {
-        status: 'current',
-        channel,
-        currentVersion,
-        latestVersion: result.latestVersion ?? currentVersion,
-      }
-    case 'available':
-      return {
-        status: 'available',
-        channel,
-        currentVersion,
-        ...(result.latestVersion !== undefined ? { latestVersion: result.latestVersion } : {}),
-        ...(result.asset !== undefined ? { asset: result.asset } : {}),
-      }
-    case 'manual': {
-      const manualHint =
-        result.command !== undefined && result.command.length > 0
-          ? `Run "${result.command.join(' ')}" to upgrade.`
-          : result.latestVersion !== undefined
-            ? buildReleaseDownloadHint(result.latestVersion, result.asset)
-            : result.reason
-      return {
-        status: 'manual_required',
-        channel,
-        currentVersion,
-        ...(result.latestVersion !== undefined ? { latestVersion: result.latestVersion } : {}),
-        ...(result.asset !== undefined ? { asset: result.asset } : {}),
-        ...(result.command !== undefined ? { command: result.command } : {}),
-        ...(result.reason !== undefined ? { reason: result.reason } : {}),
-        ...(manualHint !== undefined ? { manualHint } : {}),
-      }
-    }
-    case 'skipped':
-    default:
-      return {
-        status: 'skipped',
-        channel,
-        currentVersion,
-        ...(result.reason !== undefined ? { reason: result.reason } : {}),
-      }
-  }
-}
-
 export async function runBackgroundUpdateCheck(
   options: BackgroundUpdateCheckOptions,
 ): Promise<UpdateExecutionResult | null> {
+  if (options.signal?.aborted === true) {
+    return null
+  }
+
   const channelInfo =
     options.channelInfo ??
     detectInstallChannel({
@@ -899,7 +961,8 @@ export async function runBackgroundUpdateCheck(
   const nowMs = options.nowMs ?? (() => Date.now())
   const intervalMs = options.checkIntervalMs ?? UPDATE_CHECK_INTERVAL_MS
   const state = readUpdateState(options.homeDir)
-  if (options.force !== true && !isUpdateCheckDue(state, nowMs(), intervalMs)) {
+  const channelChanged = state.channel !== null && state.channel !== channelInfo.channel
+  if (options.force !== true && !channelChanged && !isUpdateCheckDue(state, nowMs(), intervalMs)) {
     return null
   }
 
@@ -922,185 +985,25 @@ export function maybeScheduleAutoUpdate(
     ) => void
   },
 ): Promise<UpdateExecutionResult | null> {
-  const promise = runBackgroundUpdateCheck(options)
+  const channelInfo =
+    options.channelInfo ??
+    detectInstallChannel({
+      ...(options.env !== undefined ? { env: options.env } : {}),
+      ...(options.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
+      ...(options.platform !== undefined ? { platform: options.platform } : {}),
+      ...options.detectChannelOptions,
+    })
+
+  const promise = runBackgroundUpdateCheck({ ...options, channelInfo })
     .then((result) => {
       const notice = resolvePassiveUpdateNotice(
         readUpdateState(options.homeDir),
         options.currentVersion,
+        channelInfo.channel,
       )
       options.onComplete?.(result, notice)
       return result
     })
     .catch(() => null)
   return promise
-}
-
-function areNoticesEqual(a: PassiveUpdateNotice | null, b: PassiveUpdateNotice | null): boolean {
-  if (a === b) {
-    return true
-  }
-  if (a === null || b === null) {
-    return false
-  }
-  return (
-    a.kind === b.kind &&
-    a.version === b.version &&
-    a.channel === b.channel &&
-    a.upgradeHint === b.upgradeHint
-  )
-}
-
-export function createTuiUpdatePoller(options: TuiUpdatePollerOptions): TuiUpdatePoller {
-  let stopped = false
-  let inFlight = false
-  let currentNotice = resolvePassiveUpdateNotice(
-    readUpdateState(options.homeDir),
-    options.currentVersion,
-  )
-
-  const notifyIfChanged = (nextNotice: PassiveUpdateNotice | null): PassiveUpdateNotice | null => {
-    if (stopped) {
-      return currentNotice
-    }
-    if (!areNoticesEqual(currentNotice, nextNotice)) {
-      currentNotice = nextNotice
-      options.onNoticeChange?.(currentNotice)
-    }
-    return currentNotice
-  }
-
-  const refreshFromDisk = (): PassiveUpdateNotice | null => {
-    const nextNotice = resolvePassiveUpdateNotice(
-      readUpdateState(options.homeDir),
-      options.currentVersion,
-    )
-    return notifyIfChanged(nextNotice)
-  }
-
-  const pollNow = async (): Promise<PassiveUpdateNotice | null> => {
-    if (stopped) {
-      return currentNotice
-    }
-    refreshFromDisk()
-    if (inFlight) {
-      return currentNotice
-    }
-    inFlight = true
-    try {
-      await runBackgroundUpdateCheck(options)
-      return refreshFromDisk()
-    } finally {
-      inFlight = false
-    }
-  }
-
-  const pollIntervalMs = options.pollIntervalMs ?? TUI_UPDATE_POLL_INTERVAL_MS
-  let timer: ReturnType<typeof setInterval> | null = null
-  if (pollIntervalMs > 0) {
-    timer = setInterval(() => {
-      void pollNow()
-    }, pollIntervalMs)
-    timer.unref()
-  }
-
-  // Trigger an initial background check asynchronously if the 4-hour TTL is due.
-  void pollNow()
-
-  return {
-    getNotice(): PassiveUpdateNotice | null {
-      return currentNotice
-    },
-    refreshFromDisk,
-    pollNow,
-    stop(): void {
-      if (stopped) {
-        return
-      }
-      stopped = true
-      if (timer !== null) {
-        clearInterval(timer)
-        timer = null
-      }
-    },
-  }
-}
-
-export function resolveRelaunchInvocation(
-  args: readonly string[],
-  options: {
-    readonly channelInfo?: InstallChannelDetection
-    readonly execPath?: string
-    readonly argv1?: string
-  } = {},
-): { readonly command: string; readonly args: readonly string[] } {
-  const channelInfo = options.channelInfo ?? detectInstallChannel()
-  const execPath = options.execPath ?? process.execPath
-  const argv1 = options.argv1 ?? process.argv[1]
-
-  if (channelInfo.channel === 'standalone' && channelInfo.binaryPath !== undefined) {
-    return {
-      command: channelInfo.binaryPath,
-      args: [...args],
-    }
-  }
-
-  if (argv1 !== undefined && argv1.length > 0) {
-    const normalized = argv1.replaceAll('\\', '/').toLowerCase()
-    // pnpm global upgrades update the bin symlink to a new .pnpm/sprawl@<ver> directory;
-    // re-execing the `sprawl` command on PATH picks up the newly installed version cleanly.
-    if (normalized.includes('/.pnpm/')) {
-      return {
-        command: SPRAWL_OTA_PRODUCT.binaryName,
-        args: [...args],
-      }
-    }
-    return {
-      command: execPath,
-      args: [argv1, ...args],
-    }
-  }
-
-  return {
-    command: SPRAWL_OTA_PRODUCT.binaryName,
-    args: [...args],
-  }
-}
-
-export function relaunchUpdatedExecutable(
-  args: readonly string[],
-  options: {
-    readonly cwd?: string
-    readonly env?: Readonly<Record<string, string | undefined>>
-    readonly channelInfo?: InstallChannelDetection
-  } = {},
-): Promise<number> {
-  const invocation = resolveRelaunchInvocation(
-    args,
-    options.channelInfo !== undefined ? { channelInfo: options.channelInfo } : {},
-  )
-  return new Promise<number>((resolveExit) => {
-    const child = spawn(invocation.command, [...invocation.args], {
-      cwd: options.cwd ?? process.cwd(),
-      env: options.env ?? process.env,
-      stdio: 'inherit',
-    })
-    child.once('error', () => {
-      resolveExit(1)
-    })
-    child.once('close', (code, signal) => {
-      if (code !== null) {
-        resolveExit(code)
-        return
-      }
-      if (signal === 'SIGINT') {
-        resolveExit(130)
-        return
-      }
-      if (signal === 'SIGTERM') {
-        resolveExit(143)
-        return
-      }
-      resolveExit(1)
-    })
-  })
 }

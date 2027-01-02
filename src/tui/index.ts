@@ -212,6 +212,7 @@ export {
   type AgentNodeView,
   type AgentSpecialization,
   type AgentStatus,
+  areUpdateNoticesEqual,
   buildTreeRows,
   canChallengeAgent,
   canExpandAgent,

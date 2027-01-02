@@ -15,6 +15,7 @@ import {
   runDoctor,
 } from '@/cli/doctor'
 import { ConfigError } from '@/config/index'
+import { writeUpdateState } from '@/updater/index'
 import type { DetectWorkspaceOptions } from '@/workspace/detect'
 import { runGit } from '@/workspace/git'
 import { WorkspaceError, type WorkspaceDetection } from '@/workspace/types'
@@ -966,5 +967,66 @@ describe('sprawl doctor', () => {
       channel: 'standalone',
     })
     expect(formatDoctorReport(offlineReport)).toContain('update check unavailable')
+
+    // 3. Staged update-state.json only applies to matching updatable channel; never leaks to dev/unknown or mismatched channels
+    writeUpdateState(
+      {
+        last_checked_at: new Date().toISOString(),
+        latest_version: '0.36.0',
+        staged_version: '0.36.0',
+        channel: 'standalone',
+        last_error: null,
+      },
+      homeDir,
+    )
+
+    const matchingStagedReport = await runDoctor({
+      cwd,
+      homeDir,
+      currentVersion: '0.33.0',
+      channelInfo: { channel: 'standalone', binaryPath: '/usr/local/bin/sprawl' },
+      driverRegistry: makeFakeRegistry({ pi: { available: true, version: '1.0.0' } }),
+      detectWorkspaceFn: async () => makeSandboxDetection(cwd),
+    })
+    expect(matchingStagedReport.update).toMatchObject({
+      status: 'staged',
+      channel: 'standalone',
+      stagedVersion: '0.36.0',
+    })
+
+    for (const nonUpdatable of ['dev', 'ephemeral', 'unknown'] as const) {
+      const skippedReport = await runDoctor({
+        cwd,
+        homeDir,
+        currentVersion: '0.33.0',
+        channelInfo: { channel: nonUpdatable },
+        driverRegistry: makeFakeRegistry({ pi: { available: true, version: '1.0.0' } }),
+        detectWorkspaceFn: async () => makeSandboxDetection(cwd),
+      })
+      expect(skippedReport.update).toMatchObject({
+        status: 'skipped',
+        channel: nonUpdatable,
+        stagedVersion: null,
+      })
+    }
+
+    const mismatchedChannelReport = await runDoctor({
+      cwd,
+      homeDir,
+      currentVersion: '0.33.0',
+      channelInfo: { channel: 'npm' },
+      updateFetchImpl: async () =>
+        new Response(JSON.stringify({ name: 'sprawl', version: '0.33.0' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      driverRegistry: makeFakeRegistry({ pi: { available: true, version: '1.0.0' } }),
+      detectWorkspaceFn: async () => makeSandboxDetection(cwd),
+    })
+    expect(mismatchedChannelReport.update).toMatchObject({
+      status: 'current',
+      channel: 'npm',
+      stagedVersion: null,
+    })
   })
 })

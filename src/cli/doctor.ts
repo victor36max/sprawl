@@ -50,6 +50,7 @@ import {
   detectInstallChannel,
   executeUpdateOperation,
   isSemverNewer,
+  isUpdatableChannel,
   readUpdateState,
   type InstallChannelDetection,
 } from '@/updater/index'
@@ -140,8 +141,12 @@ async function probeDoctorUpdateStatus(params: {
       platform: params.platform,
     })
   const state = readUpdateState(params.homeDir)
+  const stateMatchesChannel =
+    isUpdatableChannel(channelInfo.channel) && state.channel === channelInfo.channel
   const stagedVersion =
-    state.staged_version !== null && isSemverNewer(state.staged_version, params.currentVersion)
+    stateMatchesChannel &&
+    state.staged_version !== null &&
+    isSemverNewer(state.staged_version, params.currentVersion)
       ? state.staged_version
       : null
 
@@ -219,6 +224,7 @@ async function probeDoctorUpdateStatus(params: {
         channel: checkResult.channel,
         status: 'offline',
         latestVersion:
+          stateMatchesChannel &&
           state.latest_version !== null &&
           isSemverNewer(state.latest_version, params.currentVersion)
             ? state.latest_version

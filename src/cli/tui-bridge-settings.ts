@@ -14,21 +14,28 @@ import {
   type RunRecord,
   type SprawlStore,
 } from '@/store/index'
-import type {
-  ChannelMessageView,
-  CompletionSummaryView,
-  ExposureState,
-  ExposureThemeMode,
-  LiveSettingsState,
-  StreamEntryView,
-  UpdateNoticeView,
+import {
+  areUpdateNoticesEqual,
+  type ChannelMessageView,
+  type CompletionSummaryView,
+  type ExposureState,
+  type ExposureThemeMode,
+  type LiveSettingsState,
+  type StreamEntryView,
+  type UpdateNoticeView,
 } from '@/tui/index'
+import type { PassiveUpdateNotice } from '@/updater/index'
 
-export function areUpdateNoticesEqual(
-  a: UpdateNoticeView | null,
-  b: UpdateNoticeView | null,
-): boolean {
-  return a?.kind === b?.kind && a?.version === b?.version && a?.upgradeHint === b?.upgradeHint
+export { areUpdateNoticesEqual }
+
+export function toUpdateNoticeView(notice: PassiveUpdateNotice | null): UpdateNoticeView | null {
+  if (notice === null) {
+    return null
+  }
+  return {
+    kind: notice.kind,
+    version: notice.version,
+  }
 }
 
 export function pushBoundedLocalNotice(

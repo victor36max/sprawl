@@ -33,61 +33,108 @@ describe('updater/channel', () => {
 
   it('stamps compiled standalone executable as standalone with resolved binaryPath', () => {
     const dir = makeTempDir()
-    const binPath = path.join(dir, 'sprawl')
+    const binName = process.platform === 'win32' ? 'sprawl.exe' : 'sprawl'
+    const binPath = path.join(dir, binName)
     writeFileSync(binPath, '#!/bin/sh\necho ok\n', 'utf8')
-    chmodSync(binPath, 0o755)
+    if (process.platform !== 'win32') {
+      chmodSync(binPath, 0o755)
+    }
 
     const result = detectInstallChannel({
       isStandaloneBuild: true,
       execPath: binPath,
-      platform: 'darwin',
+      platform: process.platform,
     })
 
     expect(result.channel).toBe('standalone')
     expect(result.binaryPath).toBeTruthy()
-    expect(result.binaryPath?.endsWith('/sprawl')).toBe(true)
+    expect(path.basename(result.binaryPath ?? '')).toBe(binName)
+
+    // Cross-platform POSIX check (works identically on Windows & POSIX runners)
+    const posixResult = detectInstallChannel({
+      isStandaloneBuild: true,
+      execPath: '/usr/local/bin/sprawl',
+      platform: 'darwin',
+      realpathFn: (p) => p,
+      lstatFn: () => ({
+        isFile: () => true,
+        isSymbolicLink: () => false,
+        mode: 0o100755,
+        nlink: 1,
+      }),
+    })
+    expect(posixResult).toEqual({
+      channel: 'standalone',
+      binaryPath: '/usr/local/bin/sprawl',
+    })
   })
 
   it('resolves symlinked standalone executable to its real regular binary path', () => {
-    const dir = makeTempDir()
-    const realBin = path.join(dir, 'sprawl-real')
-    const linkBin = path.join(dir, 'sprawl')
-    writeFileSync(realBin, '#!/bin/sh\necho ok\n', 'utf8')
-    chmodSync(realBin, 0o755)
-    symlinkSync(realBin, linkBin)
-
-    const result = detectInstallChannel({
+    // Cross-platform symlink resolution test
+    const syntheticResult = detectInstallChannel({
       isStandaloneBuild: true,
-      execPath: linkBin,
+      execPath: '/usr/local/bin/sprawl',
       platform: 'linux',
+      realpathFn: () => '/opt/sprawl/bin/sprawl-real',
+      lstatFn: () => ({
+        isFile: () => true,
+        isSymbolicLink: () => false,
+        mode: 0o100755,
+        nlink: 1,
+      }),
+    })
+    expect(syntheticResult).toEqual({
+      channel: 'standalone',
+      binaryPath: '/opt/sprawl/bin/sprawl-real',
     })
 
-    expect(result.channel).toBe('standalone')
-    expect(result.binaryPath?.endsWith('/sprawl-real')).toBe(true)
+    if (process.platform !== 'win32') {
+      const dir = makeTempDir()
+      const realBin = path.join(dir, 'sprawl-real')
+      const linkBin = path.join(dir, 'sprawl')
+      writeFileSync(realBin, '#!/bin/sh\necho ok\n', 'utf8')
+      chmodSync(realBin, 0o755)
+      symlinkSync(realBin, linkBin)
+
+      const result = detectInstallChannel({
+        isStandaloneBuild: true,
+        execPath: linkBin,
+        platform: process.platform,
+      })
+
+      expect(result.channel).toBe('standalone')
+      expect(path.basename(result.binaryPath ?? '')).toBe('sprawl-real')
+    }
   })
 
   it('rejects JS runtimes, non-executable files, and Homebrew/Nix standalone paths as unknown', () => {
     const dir = makeTempDir()
-    const nodeBin = path.join(dir, 'node')
+    const nodeBin = path.join(dir, process.platform === 'win32' ? 'node.exe' : 'node')
     writeFileSync(nodeBin, '#!/bin/sh\n', 'utf8')
-    chmodSync(nodeBin, 0o755)
+    if (process.platform !== 'win32') {
+      chmodSync(nodeBin, 0o755)
+    }
 
     expect(
       detectInstallChannel({
         isStandaloneBuild: true,
         execPath: nodeBin,
-        platform: 'linux',
+        platform: process.platform,
       }).channel,
     ).toBe('unknown')
 
-    const nonExec = path.join(dir, 'sprawl')
-    writeFileSync(nonExec, 'data', 'utf8')
-    chmodSync(nonExec, 0o644)
     expect(
       detectInstallChannel({
         isStandaloneBuild: true,
-        execPath: nonExec,
+        execPath: '/usr/local/bin/sprawl-nonexec',
         platform: 'linux',
+        realpathFn: (p) => p,
+        lstatFn: () => ({
+          isFile: () => true,
+          isSymbolicLink: () => false,
+          mode: 0o100644,
+          nlink: 1,
+        }),
       }).channel,
     ).toBe('unknown')
 
@@ -217,6 +264,44 @@ describe('updater/channel', () => {
         realpathFn: (p) => p,
       }).channel,
     ).toBe('npm')
+
+    // Windows global npm / bun / pnpm installs work cross-platform too
+    expect(
+      detectInstallChannel({
+        isStandaloneBuild: false,
+        execPath: 'C:\\Program Files\\nodejs\\node.exe',
+        argv1: 'C:\\Users\\dev\\AppData\\Roaming\\npm\\node_modules\\sprawl\\dist\\cli.js',
+        homeDir: 'C:\\Users\\dev',
+        env: { APPDATA: 'C:\\Users\\dev\\AppData\\Roaming' },
+        platform: 'win32',
+        realpathFn: (p) => p,
+      }).channel,
+    ).toBe('npm')
+
+    expect(
+      detectInstallChannel({
+        isStandaloneBuild: false,
+        execPath: 'C:\\Users\\dev\\.bun\\bin\\bun.exe',
+        argv1: 'C:\\Users\\dev\\.bun\\install\\global\\node_modules\\sprawl\\dist\\cli.js',
+        homeDir: 'C:\\Users\\dev',
+        env: {},
+        platform: 'win32',
+        realpathFn: (p) => p,
+      }).channel,
+    ).toBe('bun')
+
+    expect(
+      detectInstallChannel({
+        isStandaloneBuild: false,
+        execPath: 'C:\\Program Files\\nodejs\\node.exe',
+        argv1:
+          'C:\\Users\\dev\\AppData\\Local\\pnpm\\global\\5\\.pnpm\\sprawl@0.33.0\\node_modules\\sprawl\\dist\\cli.js',
+        homeDir: 'C:\\Users\\dev',
+        env: { LOCALAPPDATA: 'C:\\Users\\dev\\AppData\\Local' },
+        platform: 'win32',
+        realpathFn: (p) => p,
+      }).channel,
+    ).toBe('pnpm')
   })
 
   it('classifies project-local node_modules, Homebrew, Nix, and third-party shims as unknown', () => {

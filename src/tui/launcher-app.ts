@@ -45,7 +45,12 @@ import {
 } from './theme'
 import { resolveInitialAppearanceForAutoMode, TerminalThemeController } from './theme-detect'
 import { formatTopBarUpdateBadge } from './top-strip'
-import { resolveViewportBreakpoint, type RunMode, type UpdateNoticeView } from './types'
+import {
+  areUpdateNoticesEqual,
+  resolveViewportBreakpoint,
+  type RunMode,
+  type UpdateNoticeView,
+} from './types'
 import { VirtualTerminal } from './virtual-terminal'
 
 export interface ExposureLauncherOptions {
@@ -103,11 +108,7 @@ class LauncherTopStripComponent implements Component {
   }
 
   setUpdateNotice(notice: UpdateNoticeView | null): void {
-    if (
-      this.updateNotice?.kind === notice?.kind &&
-      this.updateNotice?.version === notice?.version &&
-      this.updateNotice?.upgradeHint === notice?.upgradeHint
-    ) {
+    if (areUpdateNoticesEqual(this.updateNotice, notice)) {
       return
     }
     this.updateNotice = notice

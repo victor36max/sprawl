@@ -16,6 +16,7 @@ import {
   TuiOrchestratorBridge,
   type TuiNavigationAction,
 } from '@/cli/tui-bridge'
+import { toUpdateNoticeView } from '@/cli/tui-bridge-settings'
 import { ConfigError, type CliConfigOverrides, type ResolvedRunConfig } from '@/config/index'
 import {
   createSwarmOrchestrator,
@@ -37,14 +38,12 @@ import type {
   ExposureThemeMode,
   ExposureThemeOptions,
   SignalTarget,
-  UpdateNoticeView,
 } from '@/tui/index'
 import {
   createTuiUpdatePoller,
   registerActiveRun,
   relaunchUpdatedExecutable,
   type InstallChannelDetection,
-  type PassiveUpdateNotice,
   type RelaunchExecutableFn,
 } from '@/updater/index'
 import {
@@ -277,14 +276,25 @@ function formatRuntimeError(error: unknown): string {
   return `${error instanceof Error ? error.message : String(error)}\n`
 }
 
-function toUpdateNoticeView(notice: PassiveUpdateNotice | null): UpdateNoticeView | null {
-  if (notice === null) {
-    return null
+async function maybeRelaunchForReload(
+  result: ExecuteCliRunResult,
+  cwd: string | undefined,
+  options: ExecuteCliRunOptions,
+): Promise<ExecuteCliRunResult> {
+  if (result.navigationAction !== 'reload' || result.runId === undefined) {
+    return result
   }
+  const relaunch = options.relaunchExecutable ?? relaunchUpdatedExecutable
+  const exitCode = await relaunch(['resume', result.runId], {
+    ...(cwd !== undefined ? { cwd } : {}),
+    ...(options.env !== undefined ? { env: options.env } : {}),
+  })
   return {
-    kind: notice.kind,
-    version: notice.version,
-    ...(notice.upgradeHint !== undefined ? { upgradeHint: notice.upgradeHint } : {}),
+    exitCode,
+    stdout: '',
+    stderr: '',
+    runId: result.runId,
+    navigationAction: 'reload',
   }
 }
 
@@ -313,10 +323,19 @@ async function runOrchestratorWithUi(params: {
     options,
   } = params
   const useHeadless = shouldUseHeadless(command, config, options)
-  const unregisterActiveRun = registerActiveRun(
-    runId,
-    options.homeDir !== undefined ? { homeDir: options.homeDir } : {},
-  )
+  const activeRunOptions = options.homeDir !== undefined ? { homeDir: options.homeDir } : {}
+  let unregisterActiveRun: (() => void) | null = registerActiveRun(runId, activeRunOptions)
+  const activeRunTracker = {
+    pause(): void {
+      unregisterActiveRun?.()
+      unregisterActiveRun = null
+    },
+    resume(): void {
+      if (unregisterActiveRun === null) {
+        unregisterActiveRun = registerActiveRun(runId, activeRunOptions)
+      }
+    },
+  }
 
   try {
     return await executeOrchestratorWithUiBody({
@@ -331,9 +350,10 @@ async function runOrchestratorWithUi(params: {
       command,
       options,
       useHeadless,
+      activeRunTracker,
     })
   } finally {
-    unregisterActiveRun()
+    activeRunTracker.pause()
   }
 }
 
@@ -349,6 +369,7 @@ async function executeOrchestratorWithUiBody(params: {
   readonly command: ParsedRunCommand | ParsedResumeCommand | ParsedFollowUpCommand
   readonly options: ExecuteCliRunOptions
   readonly useHeadless: boolean
+  readonly activeRunTracker: { pause(): void; resume(): void }
 }): Promise<ExecuteCliRunResult> {
   const {
     runId,
@@ -362,6 +383,7 @@ async function executeOrchestratorWithUiBody(params: {
     command,
     options,
     useHeadless,
+    activeRunTracker,
   } = params
 
   let bufferedStdout = ''
@@ -595,6 +617,8 @@ async function executeOrchestratorWithUiBody(params: {
         }
       }
 
+      // Release active-run registration while idle in post-completion so background OTA can swap cleanly.
+      activeRunTracker.pause()
       tuiBridge.enterPostCompletion(result)
       const nextAction = await tuiBridge.waitForPostCompletionAction()
       if (nextAction.kind === 'reload') {
@@ -631,6 +655,7 @@ async function executeOrchestratorWithUiBody(params: {
         }
       }
 
+      activeRunTracker.resume()
       tuiBridge.beginFollowUp()
       result = await orchestrator.followUp(nextAction.message)
     }
@@ -644,7 +669,7 @@ async function executeOrchestratorWithUiBody(params: {
       runId,
     }
   } finally {
-    updatePoller?.stop()
+    await updatePoller?.stop()
     tuiBridge?.detach()
   }
 }
@@ -700,22 +725,7 @@ export async function executeRunCommand(
     store.close()
   }
 
-  if (result.navigationAction === 'reload' && result.runId !== undefined) {
-    const relaunch = options.relaunchExecutable ?? relaunchUpdatedExecutable
-    const exitCode = await relaunch(['resume', result.runId], {
-      cwd,
-      ...(options.env !== undefined ? { env: options.env } : {}),
-    })
-    return {
-      exitCode,
-      stdout: '',
-      stderr: '',
-      runId: result.runId,
-      navigationAction: 'reload',
-    }
-  }
-
-  return result
+  return maybeRelaunchForReload(result, cwd, options)
 }
 
 async function executePersistedRunCommand(params: {
@@ -799,22 +809,7 @@ async function executePersistedRunCommand(params: {
     store.close()
   }
 
-  if (result.navigationAction === 'reload' && result.runId !== undefined) {
-    const relaunch = options.relaunchExecutable ?? relaunchUpdatedExecutable
-    const exitCode = await relaunch(['resume', result.runId], {
-      ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
-      ...(options.env !== undefined ? { env: options.env } : {}),
-    })
-    return {
-      exitCode,
-      stdout: '',
-      stderr: '',
-      runId: result.runId,
-      navigationAction: 'reload',
-    }
-  }
-
-  return result
+  return maybeRelaunchForReload(result, options.cwd, options)
 }
 
 export function executeResumeCommand(
