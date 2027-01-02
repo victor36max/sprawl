@@ -29,6 +29,7 @@ import {
 } from './auto'
 import { createTuiUpdatePoller } from './poller'
 import { formatReloadHandoffMessage } from './process'
+import { SPRAWL_OTA_PUBLIC_KEY } from './public-key'
 import {
   hasActiveCliOtaWorker,
   hasOtherLiveCliOtaSessions,
@@ -314,6 +315,20 @@ describe('updater/auto', () => {
   it('builds exact AutoUpdateOptions with verifyArgs for standalone, allowPackageManager ONLY for npm/bun/pnpm, shared cacheDir, and optional publicKey', () => {
     const homeDir = '/tmp/sprawl-home'
     const expectedCacheDir = resolveOtaCacheDir(homeDir)
+
+    const standaloneDefaultKeyOpts = buildAutoUpdateOptions({
+      entry: 'cli',
+      argv: ['run', 'Solve problem'],
+      currentVersion: '0.34.3',
+      homeDir,
+      env: {},
+      isTty: true,
+      platform: 'linux',
+      arch: 'x64',
+      channelInfo: { channel: 'standalone', binaryPath: '/usr/local/bin/sprawl' },
+    })
+    expect(standaloneDefaultKeyOpts.publicKey).toBe(SPRAWL_OTA_PUBLIC_KEY)
+    expect(standaloneDefaultKeyOpts.allowPackageManager).toBeUndefined()
 
     const standaloneOpts = buildAutoUpdateOptions({
       entry: 'cli',

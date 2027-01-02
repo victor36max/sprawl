@@ -80,7 +80,7 @@ Interactive TUI sessions (`sprawl`, `sprawl "<prompt>"`, `sprawl run`, `sprawl r
 - Set `SPRAWL_NO_AUTO_UPDATE=1`, `CLI_OTA_DISABLE=1`, or `CI=1` to disable automatic background update checks. Run `sprawl update` at any time to update explicitly.
 - If a command starts during the brief atomic install commit window, `sprawl` exits with `An update is being installed. Please retry this command.` (`CLI_OTA_BUSY`); simply retry the command.
 - **Standalone recovery (`.ota.bak`):** Automatic macOS/Linux standalone updates run a staged `--version` smoke check before swapping and keep the previous executable at `<binaryPath>.ota.bak`. To recover, set `CLI_OTA_DISABLE=1`, stop all `sprawl`/`sprawl-ctl` sessions, verify `<binaryPath>.ota.bak`, and move it back over `<binaryPath>`.
-- **Ed25519 release signing (`cli-ota/v1`):** `.github/workflows/release.yml` signs `SHA256SUMS.txt` into `SHA256SUMS.txt.sig` via `tools/sign-release.mjs` whenever the `OTA_SIGNING_KEY` secret (unencrypted Ed25519 private PEM) is configured. To enable mandatory client-side signature verification, provision `OTA_SIGNING_KEY` in GitHub Actions and pin the matching SPKI `public.pem` in `src/updater/public-key.ts` (`SPRAWL_OTA_PUBLIC_KEY`).
+- **Ed25519 release signing (`cli-ota/v1`):** `.github/workflows/release.yml` requires the `OTA_SIGNING_KEY` secret (unencrypted Ed25519 private PEM) to sign `SHA256SUMS.txt` into `SHA256SUMS.txt.sig` via `tools/sign-release.mjs`, and standalone builds verify every release signature against the pinned SPKI public key in `src/updater/public-key.ts` (`SPRAWL_OTA_PUBLIC_KEY`).
 
 ## Development
 

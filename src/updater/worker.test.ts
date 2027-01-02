@@ -11,6 +11,7 @@ import {
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { SPRAWL_OTA_PUBLIC_KEY } from './public-key'
 import { resolveExplicitUpdateLockPath, resolveOtaInstallDir, resolveOtaStatePath } from './state'
 import { executeUpdateOperation } from './worker'
 
@@ -113,6 +114,22 @@ describe('updater/worker', () => {
     const sha = createHash('sha256').update(newPayload).digest('hex')
     const manifest = `${sha}  ${assetName}\n`
     const validSig = signManifestV1('victor36max/sprawl', '0.34.0', manifest, privateKeyPem)
+
+    // 0. Omitting options.publicKey enforces pinned SPRAWL_OTA_PUBLIC_KEY and rejects unsigned releases
+    const unsignedRes = await executeUpdateOperation({
+      currentVersion: '0.33.0',
+      mode: 'explicit',
+      homeDir: home,
+      channelInfo: { channel: 'standalone', binaryPath: binPath },
+      fetchImpl: createGithubReleaseFetch({
+        latestVersion: '0.34.0',
+        assetName,
+        payload: newPayload,
+      }),
+    })
+    expect(unsignedRes.status).toBe('error')
+    expect(unsignedRes.reason).toContain('HTTP 404')
+    expect(readFileSync(binPath, 'utf8')).toContain('0.33.0')
 
     // 1. Tampered signature must fail and preserve original binary
     const tamperedSig = Buffer.from(validSig)
@@ -285,13 +302,15 @@ describe('updater/worker', () => {
         applyStarted = resolve
       })
 
+      const capturedPublicKeys: Array<string | undefined> = []
       const applyOnePromise = executeUpdateOperation({
         currentVersion: '0.33.0',
         mode: 'explicit',
         homeDir: standaloneHome,
         channelInfo,
         isProcessAlive: (pid) => pid === process.pid,
-        applyUpdateFn: async () => {
+        applyUpdateFn: async (opts) => {
+          capturedPublicKeys.push(opts.publicKey)
           applyStarted()
           await new Promise<void>((resolve) => {
             releaseApply = resolve
@@ -313,6 +332,7 @@ describe('updater/worker', () => {
 
       releaseApply()
       expect((await applyOnePromise).status).toBe('updated')
+      expect(capturedPublicKeys).toEqual([SPRAWL_OTA_PUBLIC_KEY])
       expect(existsSync(lockPath)).toBe(false)
     }
   })
