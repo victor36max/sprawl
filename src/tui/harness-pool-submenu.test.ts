@@ -628,8 +628,10 @@ describe('harness-pool-submenu', () => {
       expect(submenu.getMode()).toBe('edit')
       expect(submenu.getProfiles()['grok']?.model).toBe('grok-5-beta')
 
-      // Cycle reasoning effort (default -> low -> medium -> high -> xhigh)
+      // Cycle reasoning effort (default -> none -> low -> medium -> high -> xhigh)
       submenu.handleInput('\t')
+      submenu.handleInput(' ') // none
+      expect(submenu.getProfiles()['grok']?.effort).toBe('none')
       submenu.handleInput(' ') // low
       expect(submenu.getProfiles()['grok']?.effort).toBe('low')
       submenu.handleInput(' ') // medium

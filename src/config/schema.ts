@@ -34,7 +34,7 @@ export const THINKING_LEVELS_BY_HARNESS: Readonly<Record<HarnessKind, readonly s
     'persistent',
   ],
   opencode: ['default', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
-  grok: ['default', 'low', 'medium', 'high', 'xhigh', 'max'],
+  grok: ['default', 'none', 'low', 'medium', 'high', 'xhigh', 'max'],
   acp: ['default', 'low', 'medium', 'high', 'max'],
   shell: ['default', 'low', 'medium', 'high', 'max'],
 }

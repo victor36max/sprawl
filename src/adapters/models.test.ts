@@ -185,6 +185,7 @@ describe('adapters/models', () => {
     ])
     expect(getThinkingLevelsForHarness('grok')).toEqual([
       'default',
+      'none',
       'low',
       'medium',
       'high',
@@ -222,6 +223,7 @@ describe('adapters/models', () => {
     expect(isValidThinkingLevelForHarness('opencode', 'minimal')).toBe(true)
     expect(isValidThinkingLevelForHarness('opencode', 'xhigh')).toBe(true)
     expect(isValidThinkingLevelForHarness('opencode', 'off')).toBe(false)
+    expect(isValidThinkingLevelForHarness('grok', 'none')).toBe(true)
     expect(isValidThinkingLevelForHarness('grok', 'xhigh')).toBe(true)
     expect(isValidThinkingLevelForHarness('grok', 'max')).toBe(true)
     expect(isValidThinkingLevelForHarness('grok', 'off')).toBe(false)

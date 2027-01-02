@@ -414,6 +414,8 @@ export async function runAcpSession(
       timer.unref()
       pendingRpcs.set(idKey, { method, resolve, reject, timer })
     })
+    // Prevent unhandled rejections if the child fails to spawn or exits while awaiting writeJsonLine.
+    void responsePromise.catch(() => {})
 
     try {
       await writeJsonLine(managed.child.stdin, {
@@ -556,60 +558,47 @@ export async function runAcpSession(
     await interruptInFlight
   }
 
+  const applySessionConfigOption = async (
+    sessionId: string,
+    configOptions: unknown,
+    category: 'model' | 'thought_level',
+    desiredValue: string | undefined,
+  ): Promise<void> => {
+    if (desiredValue === undefined || desiredValue.length === 0) {
+      return
+    }
+    const option = findAcpConfigOption(configOptions, category)
+    if (option === undefined || option.currentValue === desiredValue) {
+      return
+    }
+    try {
+      await sendRpcRequest('session/set_config_option', {
+        sessionId,
+        configId: option.id,
+        value: desiredValue,
+      })
+    } catch (error) {
+      session.emit({
+        type: 'error',
+        text: formatErrorText(
+          `ACP session/set_config_option(${category}) failed: ${formatErrorMessage(error)}`,
+        ),
+        raw: error,
+      })
+    }
+  }
+
   const applySessionConfigOptions = async (
     sessionId: string,
     configOptions: unknown,
   ): Promise<void> => {
-    const modelOption =
-      profile.model !== undefined && profile.model.length > 0
-        ? findAcpConfigOption(configOptions, 'model')
-        : undefined
-    if (
-      modelOption !== undefined &&
-      profile.model !== undefined &&
-      modelOption.currentValue !== profile.model
-    ) {
-      try {
-        await sendRpcRequest('session/set_config_option', {
-          sessionId,
-          configId: modelOption.id,
-          value: profile.model,
-        })
-      } catch (error) {
-        session.emit({
-          type: 'error',
-          text: formatErrorText(
-            `ACP session/set_config_option(model) failed: ${formatErrorMessage(error)}`,
-          ),
-          raw: error,
-        })
-      }
-    }
-
-    const effort = getProfileThinkingLevel(profile)
-    const thoughtOption =
-      effort !== undefined ? findAcpConfigOption(configOptions, 'thought_level') : undefined
-    if (
-      thoughtOption !== undefined &&
-      effort !== undefined &&
-      thoughtOption.currentValue !== effort
-    ) {
-      try {
-        await sendRpcRequest('session/set_config_option', {
-          sessionId,
-          configId: thoughtOption.id,
-          value: effort,
-        })
-      } catch (error) {
-        session.emit({
-          type: 'error',
-          text: formatErrorText(
-            `ACP session/set_config_option(thought_level) failed: ${formatErrorMessage(error)}`,
-          ),
-          raw: error,
-        })
-      }
-    }
+    await applySessionConfigOption(sessionId, configOptions, 'model', profile.model)
+    await applySessionConfigOption(
+      sessionId,
+      configOptions,
+      'thought_level',
+      getProfileThinkingLevel(profile),
+    )
   }
 
   try {

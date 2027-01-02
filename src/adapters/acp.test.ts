@@ -779,4 +779,54 @@ describe('AcpCliDriver end-to-end JSON-RPC stdio lifecycle', () => {
       driver.start(makeStartOptions(dir), { name: 'broken-acp', harness: 'acp' }),
     ).rejects.toThrow(/requires a non-empty command/i)
   })
+
+  it('handles spawn ENOENT and immediate child exit during initialize without unhandled rejections', async () => {
+    const dir = await createTempDir()
+    const driver = new AcpCliDriver()
+    const unhandled: unknown[] = []
+    const onUnhandled = (reason: unknown): void => {
+      unhandled.push(reason)
+    }
+    process.on('unhandledRejection', onUnhandled)
+
+    try {
+      // 1. Spawn ENOENT (nonexistent executable)
+      const missingCommand = path.join(dir, 'does-not-exist-acp-binary')
+      const missingHandle = trackHandle(
+        await driver.start(makeStartOptions(dir), {
+          name: 'missing-acp',
+          harness: 'acp',
+          command: missingCommand,
+        }),
+      )
+      const missingEvents = await collectAllEvents(missingHandle.events())
+      expect(
+        missingEvents.some((e) => e.type === 'error' && (e.text ?? '').includes('Failed to spawn')),
+      ).toBe(true)
+      expect(missingEvents.some((e) => e.type === 'exit')).toBe(true)
+
+      // 2. Immediate exit before reading initialize request
+      const crashScript = await writeMockAcpAgent(
+        dir,
+        'crash-immediately.mjs',
+        'process.stderr.write("fatal startup error\\n"); process.exit(2);\n',
+      )
+      const crashHandle = trackHandle(
+        await driver.start(makeStartOptions(dir), makeNodeAcpProfile(crashScript)),
+      )
+      const crashEvents = await collectAllEvents(crashHandle.events())
+      expect(
+        crashEvents.some(
+          (e) => e.type === 'error' && (e.text ?? '').includes('fatal startup error'),
+        ),
+      ).toBe(true)
+      expect(crashEvents.some((e) => e.type === 'exit' && e.exitCode === 2)).toBe(true)
+
+      // Flush microtask/macrotask queues so any detached rejection would surface here.
+      await new Promise((resolve) => setTimeout(resolve, 25))
+      expect(unhandled).toEqual([])
+    } finally {
+      process.off('unhandledRejection', onUnhandled)
+    }
+  })
 })

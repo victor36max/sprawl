@@ -1,8 +1,9 @@
-import { chmod, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { z } from 'zod'
+import { createFakeNodeCli } from '../../tools/test-fake-cli'
 import {
   isRecord,
   type AgentSessionHandle,
@@ -39,10 +40,7 @@ async function createTempDir(prefix = 'sprawl-grok-test-'): Promise<string> {
 }
 
 async function writeExecutable(dir: string, filename: string, content: string): Promise<string> {
-  const filePath = path.join(dir, filename)
-  await writeFile(filePath, content, 'utf8')
-  await chmod(filePath, 0o755)
-  return filePath
+  return createFakeNodeCli(dir, filename, content)
 }
 
 function makeStartOptions(
@@ -166,7 +164,7 @@ function buildMockGrokExecutableSource(config: {
 }): string {
   const serialized = JSON.stringify(config)
   return `#!${process.execPath}
-const fs = require('node:fs');
+import fs from 'node:fs';
 const cfg = ${serialized};
 const argv = process.argv.slice(2);
 
@@ -569,6 +567,18 @@ describe('grok argument, env, and ACP auth builders', () => {
       '--debug',
       'stdio',
     ])
+
+    // Always keeps --no-auto-update before the agent subcommand even when listed in extraArgs
+    expect(
+      buildGrokArgs(
+        { sandbox: false },
+        {
+          name: 'grok-extra-flag',
+          harness: 'grok',
+          extraArgs: ['--no-auto-update', '--debug'],
+        },
+      ),
+    ).toEqual(['--no-auto-update', 'agent', '--no-leader', '--always-approve', '--debug', 'stdio'])
   })
 
   it('builds isolated Grok env vars without mutating global config', () => {
@@ -650,16 +660,14 @@ describe('grok argument, env, and ACP auth builders', () => {
 describe('GrokDriver availability and cross-platform Windows spawn support', () => {
   it('detects mock grok binary via PATH and reports version, or unavailable when missing', async () => {
     const dir = await createTempDir()
-    const logPath = path.join(dir, 'probe.json')
     const binDir = path.join(dir, 'bin')
-    await mkdtemp(path.join(dir, 'ws-'))
     const grokPath = await writeExecutable(
       dir,
       'grok',
-      buildMockGrokExecutableSource({
-        logPath,
-        versionOutput: 'grok 2.0.31 (6601fc1d2a9d, public 1.0.122) [unified]',
-      }),
+      `#!${process.execPath}
+process.stdout.write('grok 2.0.31 (6601fc1d2a9d, public 1.0.122) [unified]\\n');
+process.exit(0);
+`,
     )
 
     const resolved = await resolveExecutableOnPath(GROK_DEFAULT_COMMAND, {
@@ -725,7 +733,7 @@ describe('GrokDriver stateful ACP lifecycle', () => {
     const logPath = path.join(dir, 'log.json')
     const mockGrok = await writeExecutable(
       dir,
-      'fake-grok',
+      'fake-grok.mjs',
       buildMockGrokExecutableSource({
         logPath,
         currentModelValue: 'grok-4.7',
@@ -853,7 +861,7 @@ describe('GrokDriver stateful ACP lifecycle', () => {
     const logPath = path.join(dir, 'resume-log.json')
     const mockGrok = await writeExecutable(
       dir,
-      'fake-grok-resume',
+      'fake-grok-resume.mjs',
       buildMockGrokExecutableSource({
         logPath,
         authMethods: [{ id: 'xai.api_key' }, { id: 'cached_token' }],
@@ -906,7 +914,7 @@ describe('GrokDriver stateful ACP lifecycle', () => {
     const logPath = path.join(dir, 'sandbox-log.json')
     const mockGrok = await writeExecutable(
       dir,
-      'fake-grok-sandbox',
+      'fake-grok-sandbox.mjs',
       buildMockGrokExecutableSource({
         logPath,
         askPermissionsOnPrompt: true,
@@ -949,7 +957,7 @@ describe('GrokDriver stateful ACP lifecycle', () => {
     const logPath = path.join(dir, 'int-log.json')
     const mockGrok = await writeExecutable(
       dir,
-      'fake-grok-int',
+      'fake-grok-int.mjs',
       buildMockGrokExecutableSource({
         logPath,
         stallOnPrompt: true,
@@ -991,7 +999,7 @@ describe('GrokDriver stateful ACP lifecycle', () => {
     // 1. Unauthenticated (interactive browser auth only) -> actionable error & clean exit
     const unauthMock = await writeExecutable(
       dir,
-      'fake-grok-unauth',
+      'fake-grok-unauth.mjs',
       buildMockGrokExecutableSource({
         logPath: path.join(dir, 'unauth.json'),
         authMethods: [{ id: 'grok.com' }],
@@ -1010,7 +1018,7 @@ describe('GrokDriver stateful ACP lifecycle', () => {
     // 2. HTML stderr on non-zero exit -> summarized via summarizeErrorMessage (no raw HTML tags)
     const htmlMock = await writeExecutable(
       dir,
-      'fake-grok-html',
+      'fake-grok-html.mjs',
       buildMockGrokExecutableSource({
         logPath: path.join(dir, 'html.json'),
         htmlStderrExitCode: 1,
@@ -1030,7 +1038,7 @@ describe('GrokDriver stateful ACP lifecycle', () => {
     // 3. RPC initialize timeout -> clean error and process-group teardown
     const stallMock = await writeExecutable(
       dir,
-      'fake-grok-stall',
+      'fake-grok-stall.mjs',
       buildMockGrokExecutableSource({
         logPath: path.join(dir, 'stall.json'),
         stallOnInitialize: true,

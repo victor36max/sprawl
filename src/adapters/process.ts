@@ -665,7 +665,8 @@ function emitProcessExitError(params: {
 export function createInterruptibleNdjsonSession(
   options: InterruptibleNdjsonSessionOptions,
 ): InterruptibleNdjsonSession {
-  const { driverName, protocolLabel, onRecord, onTurnInterrupted, onCleanup } = options
+  const { driverName, protocolLabel, onRecord, onTurnInterrupted, onCleanup, formatStderrError } =
+    options
   const queue = new AsyncEventQueue<AgentTurnEvent>()
   const interruptedProcesses = new WeakSet<ManagedProcess>()
 
@@ -767,6 +768,7 @@ export function createInterruptibleNdjsonSession(
         stderrChunks,
         stoppedByCaller,
         emit,
+        ...(formatStderrError !== undefined ? { formatStderrError } : {}),
       })
 
       await closeSession(info.exitCode ?? undefined)

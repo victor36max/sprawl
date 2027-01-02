@@ -68,13 +68,8 @@ export function buildGrokArgs(
   profile: HarnessProfile,
 ): string[] {
   const extraArgs = profile.extraArgs ?? []
-  const args: string[] = []
-
-  if (!hasFlag(extraArgs, ['--no-auto-update'])) {
-    args.push('--no-auto-update')
-  }
-
-  args.push('agent')
+  // `--no-auto-update` is a top-level `grok` flag and must precede the `agent` subcommand.
+  const args: string[] = ['--no-auto-update', 'agent']
 
   if (!hasFlag(extraArgs, ['--leader', '--no-leader'])) {
     args.push('--no-leader')
@@ -96,6 +91,9 @@ export function buildGrokArgs(
 
   let hasStdioSubcommand = false
   for (const arg of extraArgs) {
+    if (arg === '--no-auto-update' || arg.startsWith('--no-auto-update=')) {
+      continue
+    }
     if (arg === 'stdio') {
       hasStdioSubcommand = true
     }
