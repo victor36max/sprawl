@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs'
-import { basename, resolve } from 'node:path'
+import { basename, dirname, resolve } from 'node:path'
 import { ProcessTerminal } from '@earendil-works/pi-tui'
 import packageJson from '../../package.json' with { type: 'json' }
 import { createRunDiffPeekHandler } from '@/cli/diff-peek'
@@ -38,7 +38,16 @@ import {
   type LauncherTab,
   type RecentRunItem,
 } from '@/tui/index'
-import { createTuiUpdatePoller, relaunchUpdatedExecutable } from '@/updater/index'
+import {
+  createTuiUpdatePoller,
+  formatReloadHandoffMessage,
+  hasActiveCliOtaWorker,
+  isSemverNewer,
+  readCliOtaState,
+  resolveOtaInstallDir,
+  resolveOtaStatePath,
+  type PassiveUpdateNotice,
+} from '@/updater/index'
 import { detectWorkspace, REPORT_FILENAME } from '@/workspace/index'
 
 const LAUNCHER_OPTIONAL_CONFIG_KEYS: readonly (keyof ConfigFile)[] = [
@@ -266,6 +275,10 @@ export async function executeLauncherCommand(
             headless: false,
             command: 'launcher',
             channelInfo: startupChannelInfo,
+            ...(options.updateStatePath !== undefined
+              ? { statePath: options.updateStatePath }
+              : {}),
+            ...(options.updateAutoScheduled === true ? { autoUpdateScheduled: true } : {}),
             ...(options.updateFetchImpl !== undefined
               ? { fetchImpl: options.updateFetchImpl }
               : {}),
@@ -279,6 +292,7 @@ export async function executeLauncherCommand(
           })
 
     let action: LauncherAction
+    let latestUpdateNotice: PassiveUpdateNotice | null = updatePoller?.getNotice() ?? null
     try {
       launcher = new ExposureLauncherTui({
         draft,
@@ -287,7 +301,7 @@ export async function executeLauncherCommand(
         workspaceMode,
         initialTab: activeTab,
         terminal,
-        updateNotice: toUpdateNoticeView(updatePoller?.getNotice() ?? null),
+        updateNotice: toUpdateNoticeView(latestUpdateNotice),
         ...(launcherThemeOptions !== undefined ? { themeOptions: launcherThemeOptions } : {}),
         ...(lastDetectedAppearance !== undefined
           ? { initialDetectedAppearance: lastDetectedAppearance }
@@ -318,6 +332,7 @@ export async function executeLauncherCommand(
       options.onLauncherCreated?.(launcher)
 
       action = await launcher.run()
+      latestUpdateNotice = updatePoller?.refreshFromDisk() ?? updatePoller?.getNotice() ?? null
       sessionThemeMode = launcher.getThemePreference()
       lastDetectedAppearance = launcher.getDetectedThemeAppearance() ?? lastDetectedAppearance
     } finally {
@@ -330,15 +345,34 @@ export async function executeLauncherCommand(
     }
 
     if (action.kind === 'reload') {
-      const relaunch = options.relaunchExecutable ?? relaunchUpdatedExecutable
-      const exitCode = await relaunch([], {
-        cwd,
-        ...(options.env !== undefined ? { env: options.env } : {}),
-        channelInfo: startupChannelInfo,
-      })
+      const pathOpts = homeDir !== undefined ? { homeDir } : {}
+      const statePath = options.updateStatePath ?? resolveOtaStatePath(startupChannelInfo, pathOpts)
+      const installDir =
+        options.updateStatePath !== undefined
+          ? dirname(options.updateStatePath)
+          : resolveOtaInstallDir(startupChannelInfo, pathOpts)
+      const diskState = readCliOtaState(statePath)
+      const alreadyInstalled =
+        diskState.status === 'updated' &&
+        diskState.latestVersion !== null &&
+        isSemverNewer(diskState.latestVersion, packageJson.version)
+      const waitingWorker =
+        !alreadyInstalled &&
+        (hasActiveCliOtaWorker(installDir) || latestUpdateNotice?.waitingWorker === true)
+      const version =
+        latestUpdateNotice?.version ??
+        (diskState.latestVersion !== null &&
+        isSemverNewer(diskState.latestVersion, packageJson.version)
+          ? diskState.latestVersion
+          : undefined)
       return {
-        exitCode,
-        stdout: '',
+        exitCode: 0,
+        stdout: formatReloadHandoffMessage({
+          target: 'launcher',
+          ...(version !== undefined ? { version } : {}),
+          waitingWorker,
+          alreadyInstalled,
+        }),
         stderr: '',
         navigationAction: 'reload',
       }

@@ -1,22 +1,11 @@
-import { EventEmitter } from 'node:events'
-import {
-  chmodSync,
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { z } from 'zod'
 import {
-  relaunchUpdatedExecutable,
+  formatReloadHandoffMessage,
   resolvePackageManagerSpawnPlan,
-  resolveRelaunchInvocation,
-  resolveRelaunchSpawnPlan,
   runPackageManagerCommand,
 } from './process'
 import { isProcessPidAlive } from './state'
@@ -166,135 +155,77 @@ describe('updater/process', () => {
     expect(await waitUntilPidDead(pids.grand)).toBe(true)
   }, 15_000)
 
-  it('resolves relaunch invocations for standalone, npm/bun, and pnpm installs', () => {
+  it('formats crisp session-releasing reload handoff messages for Launcher and Run TUI', () => {
     expect(
-      resolveRelaunchInvocation(['resume', 'run-1'], {
-        channelInfo: { channel: 'standalone', binaryPath: '/usr/local/bin/sprawl' },
+      formatReloadHandoffMessage({
+        target: 'run',
+        runId: 'run-1',
+        version: '0.35.0',
+        waitingWorker: true,
+        alreadyInstalled: false,
       }),
-    ).toEqual({
-      command: '/usr/local/bin/sprawl',
-      args: ['resume', 'run-1'],
-    })
+    ).toBe(
+      'Paused run run-1 so the background updater can finish installing sprawl v0.35.0.\nResume on the updated version:\n  sprawl resume run-1\n',
+    )
 
     expect(
-      resolveRelaunchInvocation([], {
-        channelInfo: { channel: 'npm' },
-        execPath: '/usr/local/bin/node',
-        argv1: '/usr/local/bin/sprawl',
+      formatReloadHandoffMessage({
+        target: 'run',
+        runId: 'run-2',
+        runTerminal: true,
+        version: '0.35.0',
+        waitingWorker: false,
+        alreadyInstalled: true,
       }),
-    ).toEqual({
-      command: '/usr/local/bin/node',
-      args: ['/usr/local/bin/sprawl'],
-    })
+    ).toBe(
+      'Exiting run run-2 to reload sprawl v0.35.0.\nReopen on the updated version:\n  sprawl resume run-2\n',
+    )
 
     expect(
-      resolveRelaunchInvocation(['resume', 'run-2'], {
-        channelInfo: { channel: 'pnpm' },
-        execPath: '/usr/local/bin/node',
-        argv1:
-          '/Users/dev/Library/pnpm/global/5/.pnpm/sprawl@0.33.0/node_modules/sprawl/dist/cli.js',
+      formatReloadHandoffMessage({
+        target: 'run',
+        runId: 'run-3',
+        version: '0.35.0',
+        waitingWorker: false,
+        alreadyInstalled: false,
       }),
-    ).toEqual({
-      command: 'sprawl',
-      args: ['resume', 'run-2'],
-    })
-
-    // Compiled standalone build fallback must never pass synthetic /$bunfs/ argv1
-    expect(
-      resolveRelaunchInvocation(['resume', 'run-3'], {
-        channelInfo: { channel: 'unknown' },
-        execPath: '/usr/local/bin/sprawl',
-        argv1: '/$bunfs/root/sprawl',
-        isStandaloneBuild: true,
-      }),
-    ).toEqual({
-      command: 'sprawl',
-      args: ['resume', 'run-3'],
-    })
+    ).toBe(
+      'Paused run run-3 to update sprawl v0.35.0.\nInstall and resume on the updated version:\n  sprawl update && sprawl resume run-3\n',
+    )
 
     expect(
-      resolveRelaunchInvocation(['resume', 'run-4'], {
-        channelInfo: { channel: 'unknown' },
-        execPath: '/usr/local/bin/sprawl',
-        argv1: '/$bunfs/root/sprawl',
-        isStandaloneBuild: false,
+      formatReloadHandoffMessage({
+        target: 'launcher',
+        version: '0.35.0',
+        waitingWorker: true,
+        alreadyInstalled: false,
       }),
-    ).toEqual({
-      command: 'sprawl',
-      args: ['resume', 'run-4'],
-    })
+    ).toBe(
+      'Exiting sprawl so the background updater can finish installing v0.35.0.\nRestart on the updated version:\n  sprawl\n',
+    )
+
+    expect(
+      formatReloadHandoffMessage({
+        target: 'launcher',
+        version: '0.35.0',
+        waitingWorker: false,
+        alreadyInstalled: true,
+      }),
+    ).toBe('sprawl v0.35.0 is ready.\nRestart on the updated version:\n  sprawl\n')
+
+    expect(
+      formatReloadHandoffMessage({
+        target: 'launcher',
+        version: '0.35.0',
+        waitingWorker: false,
+        alreadyInstalled: false,
+      }),
+    ).toBe(
+      'sprawl v0.35.0 is available.\nInstall and restart on the updated version:\n  sprawl update && sprawl\n',
+    )
   })
 
-  it('ignores parent SIGINT and forwards SIGTERM to foreground relaunched child with clean listener teardown', async () => {
-    const dir = makeTempDir()
-    const readyFile = path.join(dir, 'relaunch-ready.txt')
-    const termFile = path.join(dir, 'relaunch-sigterm.txt')
-    const scriptPath = path.join(dir, 'fake-relaunch.mjs')
-    const fakeBin = path.join(dir, 'fake-sprawl')
-
-    writeFileSync(
-      scriptPath,
-      `import { writeFileSync } from 'node:fs'
-process.on('SIGTERM', () => {
-  writeFileSync(${JSON.stringify(termFile)}, 'received-sigterm', 'utf8')
-  process.exit(143)
-})
-writeFileSync(${JSON.stringify(readyFile)}, String(process.pid), 'utf8')
-setInterval(() => {}, 1000)
-`,
-      'utf8',
-    )
-
-    let channelInfo: { readonly channel: 'standalone'; readonly binaryPath: string }
-    if (process.platform === 'win32') {
-      // On Windows, spawn node directly via standalone binaryPath? No — pass script via node.
-      // Use a small .cmd wrapper or skip executable shebang; test normal exit + listener cleanup directly.
-      const signalTarget = new EventEmitter()
-      const exitCode = await relaunchUpdatedExecutable(['-e', 'process.exit(0)'], {
-        channelInfo: { channel: 'standalone', binaryPath: process.execPath },
-        signalTarget,
-      })
-      expect(exitCode).toBe(0)
-      expect(signalTarget.listenerCount('SIGINT')).toBe(0)
-      expect(signalTarget.listenerCount('SIGTERM')).toBe(0)
-      return
-    }
-
-    writeFileSync(
-      fakeBin,
-      `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(scriptPath)} "$@"\n`,
-      'utf8',
-    )
-    chmodSync(fakeBin, 0o755)
-    channelInfo = { channel: 'standalone', binaryPath: fakeBin }
-
-    const signalTarget = new EventEmitter()
-    const relaunchPromise = relaunchUpdatedExecutable(['resume', 'run-sig'], {
-      cwd: dir,
-      channelInfo,
-      signalTarget,
-    })
-
-    const childPid = Number(await waitForFile(readyFile))
-    expect(childPid).toBeGreaterThan(0)
-    expect(signalTarget.listenerCount('SIGINT')).toBe(1)
-    expect(signalTarget.listenerCount('SIGTERM')).toBe(1)
-
-    // Parent SIGINT is ignored while waiting for the foreground child
-    signalTarget.emit('SIGINT')
-    expect(isProcessPidAlive(childPid)).toBe(true)
-
-    // Parent SIGTERM is forwarded to the relaunched child
-    signalTarget.emit('SIGTERM')
-    const exitCode = await relaunchPromise
-    expect(exitCode).toBe(143)
-    expect(readFileSync(termFile, 'utf8')).toBe('received-sigterm')
-    expect(signalTarget.listenerCount('SIGINT')).toBe(0)
-    expect(signalTarget.listenerCount('SIGTERM')).toBe(0)
-    expect(await waitUntilPidDead(childPid)).toBe(true)
-  }, 15_000)
-
-  it('resolves Windows .cmd shims via buildSpawnPlan for npm/pnpm updates and pnpm/fallback relaunch', () => {
+  it('resolves Windows .cmd shims via buildSpawnPlan for npm and pnpm updates', () => {
     const dir = makeTempDir()
     const nodeExe = path.join(dir, 'node.exe')
     writeFileSync(nodeExe, '', 'utf8')
@@ -351,36 +282,5 @@ setInterval(() => {}, 1000)
     expect(pnpmPlan.args.slice(0, 3)).toEqual(['/d', '/s', '/c'])
     expect(pnpmPlan.args[3]).toContain('pnpm.cmd')
     expect(pnpmPlan.args[3]).toContain('sprawl@0.34.0')
-
-    // 3. pnpm/fallback relaunch of `sprawl` resolves sprawl.cmd on Windows PATH
-    const sprawlCli = path.join(dir, 'node_modules', 'sprawl', 'dist', 'cli.js')
-    mkdirSync(path.dirname(sprawlCli), { recursive: true })
-    writeFileSync(sprawlCli, 'console.log("sprawl")\n', 'utf8')
-    const sprawlCmd = path.join(dir, 'sprawl.cmd')
-    writeFileSync(
-      sprawlCmd,
-      [
-        '@ECHO off',
-        'SETLOCAL',
-        'SET "dp0=%~dp0"',
-        'SET "_prog=%dp0%\\node.exe"',
-        'endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%" "%dp0%\\node_modules\\sprawl\\dist\\cli.js" %*',
-      ].join('\r\n'),
-      'utf8',
-    )
-
-    const relaunchPlan = resolveRelaunchSpawnPlan(['resume', 'run-win-1'], {
-      channelInfo: { channel: 'pnpm' },
-      execPath: nodeExe,
-      argv1:
-        'C:\\Users\\dev\\AppData\\Local\\pnpm\\global\\5\\.pnpm\\sprawl@0.33.0\\node_modules\\sprawl\\dist\\cli.js',
-      env: winEnv,
-      platform: 'win32',
-      pathDelimiter: ';',
-    })
-    expect(relaunchPlan.unwrappedFromBatch).toBe(true)
-    expect(relaunchPlan.usedCmdExe).toBe(false)
-    expect(relaunchPlan.command).toBe(nodeExe)
-    expect(relaunchPlan.args).toEqual([sprawlCli, 'resume', 'run-win-1'])
   })
 })

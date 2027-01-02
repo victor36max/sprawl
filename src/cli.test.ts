@@ -5,6 +5,33 @@ import { describe, expect, it } from 'vitest'
 import { CLI_NAME, CLI_VERSION, formatHelp, main, runCli } from '@/cli'
 import type { ResolvedRunConfig } from '@/config'
 
+function createBufferedCliIo() {
+  let stdout = ''
+  let stderr = ''
+  return {
+    get stdout() {
+      return stdout
+    },
+    get stderr() {
+      return stderr
+    },
+    io: {
+      stdout: {
+        write(chunk: string) {
+          stdout += chunk
+          return true
+        },
+      },
+      stderr: {
+        write(chunk: string) {
+          stderr += chunk
+          return true
+        },
+      },
+    },
+  }
+}
+
 describe('sprawl CLI', () => {
   it('prints version for --version and -v', async () => {
     expect(await runCli(['--version'])).toEqual({
@@ -457,5 +484,120 @@ describe('sprawl CLI', () => {
     expect(await main(['--unknown'], io)).toBe(1)
     expect(stdout).toBe('')
     expect(stderr).toContain('Unknown command or option: --unknown')
+  })
+
+  it('awaits autoUpdate before dispatch in main(), gates enabled cleanly, and aborts on CLI_OTA_BUSY', async () => {
+    const seenCalls: Array<{
+      readonly enabled?: boolean
+      readonly channel: string
+      readonly verifyArgs?: readonly string[]
+      readonly allowPackageManager?: boolean
+      readonly cacheDir?: string
+    }> = []
+
+    // 1. Quiet/helper commands pass enabled: false while still invoking autoUpdate
+    const quiet = createBufferedCliIo()
+    const quietCode = await main(['--version'], quiet.io, {
+      isInteractiveTty: true,
+      env: {},
+      updateChannelInfo: { channel: 'standalone', binaryPath: '/usr/local/bin/sprawl' },
+      autoUpdateFn: async (opts) => {
+        seenCalls.push({
+          ...(opts.enabled !== undefined ? { enabled: opts.enabled } : {}),
+          channel: opts.channel,
+          ...(opts.verifyArgs !== undefined ? { verifyArgs: opts.verifyArgs } : {}),
+          ...(opts.allowPackageManager !== undefined
+            ? { allowPackageManager: opts.allowPackageManager }
+            : {}),
+          ...(opts.cacheDir !== undefined ? { cacheDir: opts.cacheDir } : {}),
+        })
+        return { status: 'skipped', reason: 'disabled' }
+      },
+    })
+    expect(quietCode).toBe(0)
+    expect(quiet.stdout).toBe(`${CLI_NAME} ${CLI_VERSION}\n`)
+    expect(seenCalls[0]?.enabled).toBe(false)
+    expect(seenCalls[0]?.verifyArgs).toEqual(['--version'])
+    expect(seenCalls[0]?.allowPackageManager).toBeUndefined()
+
+    // 2. Interactive foreground launch on global npm enables scheduling + allowPackageManager: true
+    const interactive = createBufferedCliIo()
+    let launcherCalled = false
+    const interactiveCode = await main([], interactive.io, {
+      isInteractiveTty: true,
+      env: {},
+      updateChannelInfo: { channel: 'npm' },
+      handlers: {
+        launcher: () => {
+          launcherCalled = true
+          return { exitCode: 0, stdout: 'launcher-ok\n', stderr: '' }
+        },
+      },
+      autoUpdateFn: async (opts) => {
+        seenCalls.push({
+          ...(opts.enabled !== undefined ? { enabled: opts.enabled } : {}),
+          channel: opts.channel,
+          ...(opts.allowPackageManager !== undefined
+            ? { allowPackageManager: opts.allowPackageManager }
+            : {}),
+          ...(opts.cacheDir !== undefined ? { cacheDir: opts.cacheDir } : {}),
+        })
+        return { status: 'scheduled' }
+      },
+    })
+    expect(interactiveCode).toBe(0)
+    expect(launcherCalled).toBe(true)
+    expect(seenCalls[1]?.enabled).toBe(true)
+    expect(seenCalls[1]?.allowPackageManager).toBe(true)
+    expect(seenCalls[1]?.cacheDir).toBe(seenCalls[0]?.cacheDir)
+
+    // 2b. Interactive direct prompt launch enables scheduling
+    const directPrompt = createBufferedCliIo()
+    const directCode = await main(['-n', '3', 'Why did checkout double-charge?'], directPrompt.io, {
+      isInteractiveTty: true,
+      env: {},
+      updateChannelInfo: { channel: 'npm' },
+      detectAvailable: () => ['agy'],
+      handlers: {
+        run: (cmd) => ({ exitCode: 0, stdout: `ran:${cmd.prompt}\n`, stderr: '' }),
+      },
+      autoUpdateFn: async (opts) => {
+        seenCalls.push({
+          ...(opts.enabled !== undefined ? { enabled: opts.enabled } : {}),
+          channel: opts.channel,
+          ...(opts.allowPackageManager !== undefined
+            ? { allowPackageManager: opts.allowPackageManager }
+            : {}),
+        })
+        return { status: 'scheduled' }
+      },
+    })
+    expect(directCode).toBe(0)
+    expect(directPrompt.stdout).toBe('ran:Why did checkout double-charge?\n')
+    expect(seenCalls[2]?.enabled).toBe(true)
+    expect(seenCalls[2]?.allowPackageManager).toBe(true)
+
+    // 3. CLI_OTA_BUSY prints concise stderr message and exits non-zero WITHOUT dispatching
+    const busy = createBufferedCliIo()
+    let dispatchedOnBusy = false
+    const busyCode = await main(['status'], busy.io, {
+      env: {},
+      updateChannelInfo: { channel: 'standalone', binaryPath: '/usr/local/bin/sprawl' },
+      handlers: {
+        status: () => {
+          dispatchedOnBusy = true
+          return { exitCode: 0, stdout: '', stderr: '' }
+        },
+      },
+      autoUpdateFn: async () => {
+        const err = new Error('Installation is being updated') as Error & { code?: string }
+        err.code = 'CLI_OTA_BUSY'
+        throw err
+      },
+    })
+    expect(busyCode).toBe(1)
+    expect(dispatchedOnBusy).toBe(false)
+    expect(busy.stdout).toBe('')
+    expect(busy.stderr).toBe('An update is being installed. Please retry this command.\n')
   })
 })

@@ -1,73 +1,87 @@
-import { createHash } from 'node:crypto'
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { createHash, generateKeyPairSync, sign } from 'node:crypto'
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { afterEach, describe, expect, it, vi } from 'vitest'
-import { acquireUpdateLock, readUpdateState, registerActiveRun, writeUpdateState } from './state'
-import {
-  executeUpdateOperation,
-  isAutoUpdateDisabledByEnv,
-  isUpdateCheckDue,
-  maybeScheduleAutoUpdate,
-  runBackgroundUpdateCheck,
-  shouldAutoCheckUpdate,
-  UPDATE_CHECK_INTERVAL_MS,
-} from './worker'
+import { afterEach, describe, expect, it } from 'vitest'
+import { resolveExplicitUpdateLockPath, resolveOtaInstallDir, resolveOtaStatePath } from './state'
+import { executeUpdateOperation } from './worker'
 
 const tempDirs: string[] = []
-const itPosix = process.platform === 'win32' ? it.skip : it
 
 function makeTempDir(): string {
-  const dir = mkdtempSync(path.join(os.tmpdir(), 'sprawl-worker-test-'))
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'sprawl-updater-worker-test-'))
   tempDirs.push(dir)
   return dir
 }
 
-function makeFakeStandaloneFetch(params: {
+function createGithubReleaseFetch(params: {
+  readonly repo?: string
   readonly latestVersion: string
   readonly assetName: string
   readonly payload: Buffer
+  readonly shaOverride?: string
+  readonly signatureBytes?: Buffer
 }): typeof fetch {
-  const sha = createHash('sha256').update(params.payload).digest('hex')
+  const repo = params.repo ?? 'victor36max/sprawl'
+  const sha = params.shaOverride ?? createHash('sha256').update(params.payload).digest('hex')
   const manifest = `${sha}  ${params.assetName}\n`
 
   return async (input: string | URL | Request): Promise<Response> => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
-    if (url === 'https://github.com/victor36max/sprawl/releases/latest') {
+    if (url === `https://github.com/${repo}/releases/latest`) {
       return new Response(null, {
         status: 302,
-        headers: {
-          location: `https://github.com/victor36max/sprawl/releases/tag/v${params.latestVersion}`,
-        },
+        headers: { location: `https://github.com/${repo}/releases/tag/v${params.latestVersion}` },
       })
     }
     if (
-      url ===
-      `https://github.com/victor36max/sprawl/releases/download/v${params.latestVersion}/SHA256SUMS.txt`
+      url === `https://github.com/${repo}/releases/download/v${params.latestVersion}/SHA256SUMS.txt`
     ) {
       return new Response(manifest, { status: 200 })
     }
     if (
       url ===
-      `https://github.com/victor36max/sprawl/releases/download/v${params.latestVersion}/${params.assetName}`
+      `https://github.com/${repo}/releases/download/v${params.latestVersion}/SHA256SUMS.txt.sig`
+    ) {
+      if (params.signatureBytes !== undefined) {
+        return new Response(new Uint8Array(params.signatureBytes), { status: 200 })
+      }
+      return new Response('missing sig', { status: 404 })
+    }
+    if (
+      url ===
+      `https://github.com/${repo}/releases/download/v${params.latestVersion}/${params.assetName}`
     ) {
       return new Response(new Uint8Array(params.payload), { status: 200 })
     }
-    return new Response('Not found', { status: 404 })
+    return new Response('not found', { status: 404 })
   }
 }
 
-function makeFakeNpmFetch(latestVersion: string): typeof fetch {
-  return async (input: string | URL | Request): Promise<Response> => {
-    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
-    if (url === 'https://registry.npmjs.org/sprawl/latest') {
-      return new Response(JSON.stringify({ name: 'sprawl', version: latestVersion }), {
-        status: 200,
-        headers: { 'content-type': 'application/json' },
-      })
-    }
-    return new Response('Not found', { status: 404 })
-  }
+function createNpmRegistryFetch(latestVersion: string): typeof fetch {
+  return async (): Promise<Response> =>
+    new Response(JSON.stringify({ name: 'sprawl', version: latestVersion }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    })
+}
+
+function signManifestV1(
+  repo: string,
+  version: string,
+  manifestText: string,
+  privateKeyPem: string,
+): Buffer {
+  const prefix = Buffer.from(`cli-ota/v1\n${repo}\nv${version}\n`)
+  return sign(null, Buffer.concat([prefix, Buffer.from(manifestText, 'utf8')]), privateKeyPem)
 }
 
 afterEach(() => {
@@ -80,694 +94,470 @@ afterEach(() => {
 })
 
 describe('updater/worker', () => {
-  it('enforces opt-out env flags, TTY/headless/command gating, and 4h TTL', () => {
-    expect(isAutoUpdateDisabledByEnv({ SPRAWL_NO_AUTO_UPDATE: '1' })).toBe(true)
-    expect(isAutoUpdateDisabledByEnv({ SPRAWL_NO_AUTO_UPDATE: 'true' })).toBe(true)
-    expect(isAutoUpdateDisabledByEnv({ CI: 'true' })).toBe(true)
-    expect(isAutoUpdateDisabledByEnv({ CI: '1' })).toBe(true)
-    expect(isAutoUpdateDisabledByEnv({})).toBe(false)
-
-    expect(
-      shouldAutoCheckUpdate({ env: {}, isTty: true, command: 'run', channel: 'standalone' }),
-    ).toBe(true)
-    expect(
-      shouldAutoCheckUpdate({
-        env: { SPRAWL_NO_AUTO_UPDATE: '1' },
-        isTty: true,
-        channel: 'standalone',
-      }),
-    ).toBe(false)
-    expect(shouldAutoCheckUpdate({ env: { CI: '1' }, isTty: true, channel: 'standalone' })).toBe(
-      false,
-    )
-    expect(shouldAutoCheckUpdate({ env: {}, isTty: false, channel: 'standalone' })).toBe(false)
-    expect(
-      shouldAutoCheckUpdate({ env: {}, isTty: true, headless: true, channel: 'standalone' }),
-    ).toBe(false)
-    expect(
-      shouldAutoCheckUpdate({ env: {}, isTty: true, command: 'ctl', channel: 'standalone' }),
-    ).toBe(false)
-    expect(
-      shouldAutoCheckUpdate({ env: {}, isTty: true, command: 'status', channel: 'standalone' }),
-    ).toBe(false)
-    expect(
-      shouldAutoCheckUpdate({ env: {}, isTty: true, command: 'inspect', channel: 'standalone' }),
-    ).toBe(false)
-    expect(shouldAutoCheckUpdate({ env: {}, isTty: true, command: 'run', channel: 'dev' })).toBe(
-      false,
-    )
-    expect(
-      shouldAutoCheckUpdate({ env: {}, isTty: true, command: 'run', channel: 'ephemeral' }),
-    ).toBe(false)
-    expect(
-      shouldAutoCheckUpdate({ env: {}, isTty: true, command: 'run', channel: 'unknown' }),
-    ).toBe(false)
-
-    const now = Date.parse('2027-01-02T12:00:00.000Z')
-    expect(
-      isUpdateCheckDue(
-        {
-          last_checked_at: new Date(now - UPDATE_CHECK_INTERVAL_MS + 60_000).toISOString(),
-          latest_version: null,
-          staged_version: null,
-          channel: 'standalone',
-          last_error: null,
-        },
-        now,
-      ),
-    ).toBe(false)
-    expect(
-      isUpdateCheckDue(
-        {
-          last_checked_at: new Date(now - UPDATE_CHECK_INTERVAL_MS).toISOString(),
-          latest_version: null,
-          staged_version: null,
-          channel: 'standalone',
-          last_error: null,
-        },
-        now,
-      ),
-    ).toBe(true)
-  })
-
-  itPosix(
-    'verifies SHA-256 and atomically swaps POSIX standalone binary via real cli-ota.applyUpdate',
-    async () => {
-      const dir = makeTempDir()
-      const home = path.join(dir, 'home')
-      const binaryPath = path.join(dir, 'sprawl')
-      writeFileSync(binaryPath, '#!/bin/sh\necho old-0.33.0\n', 'utf8')
-      chmodSync(binaryPath, 0o755)
-
-      const newBytes = Buffer.from('#!/bin/sh\necho new-0.34.0\n', 'utf8')
-      const platform = process.platform
-      const arch = process.arch === 'arm64' ? 'arm64' : 'x64'
-      const assetName = `sprawl-${platform}-${arch}`
-
-      const res = await executeUpdateOperation({
-        currentVersion: '0.33.0',
-        mode: 'explicit',
-        homeDir: home,
-        platform,
-        arch,
-        channelInfo: { channel: 'standalone', binaryPath },
-        fetchImpl: makeFakeStandaloneFetch({
-          latestVersion: '0.34.0',
-          assetName,
-          payload: newBytes,
-        }),
-      })
-
-      expect(res.status).toBe('updated')
-      expect(res.latestVersion).toBe('0.34.0')
-      expect(res.stagedVersion).toBe('0.34.0')
-      expect(readFileSync(binaryPath, 'utf8')).toBe('#!/bin/sh\necho new-0.34.0\n')
-
-      const state = readUpdateState(home)
-      expect(state.staged_version).toBe('0.34.0')
-      expect(state.latest_version).toBe('0.34.0')
-      expect(state.channel).toBe('standalone')
-      expect(state.last_error).toBeNull()
-    },
-  )
-
-  itPosix('defers POSIX standalone swap when an active sprawl run is live', async () => {
+  it('verifies SHA-256, runs verifyArgs --version smoke check, and verifies Ed25519 signature via real cli-ota@0.2.0 applyUpdate', async () => {
+    if (process.platform === 'win32') {
+      return
+    }
     const dir = makeTempDir()
     const home = path.join(dir, 'home')
-    const binaryPath = path.join(dir, 'sprawl')
-    writeFileSync(binaryPath, '#!/bin/sh\necho old-0.33.0\n', 'utf8')
-    chmodSync(binaryPath, 0o755)
+    const binPath = path.join(dir, 'sprawl')
+    writeFileSync(binPath, '#!/bin/sh\necho "sprawl 0.33.0"\n', 'utf8')
+    chmodSync(binPath, 0o755)
 
-    const cleanupRun = registerActiveRun('run-active-1', { homeDir: home, pid: process.pid })
-    try {
-      const platform = process.platform
-      const arch = process.arch === 'arm64' ? 'arm64' : 'x64'
-      const assetName = `sprawl-${platform}-${arch}`
+    const { publicKey, privateKey } = generateKeyPairSync('ed25519')
+    const publicKeyPem = publicKey.export({ type: 'spki', format: 'pem' })
+    const privateKeyPem = privateKey.export({ type: 'pkcs8', format: 'pem' })
 
-      const res = await executeUpdateOperation({
-        currentVersion: '0.33.0',
-        mode: 'background',
-        homeDir: home,
-        platform,
-        arch,
-        channelInfo: { channel: 'standalone', binaryPath },
-        fetchImpl: makeFakeStandaloneFetch({
-          latestVersion: '0.34.0',
-          assetName,
-          payload: Buffer.from('#!/bin/sh\necho new-0.34.0\n', 'utf8'),
-        }),
-      })
+    const assetName = `sprawl-${process.platform}-${process.arch}`
+    const newPayload = Buffer.from('#!/bin/sh\necho "sprawl 0.34.0"\n', 'utf8')
+    const sha = createHash('sha256').update(newPayload).digest('hex')
+    const manifest = `${sha}  ${assetName}\n`
+    const validSig = signManifestV1('victor36max/sprawl', '0.34.0', manifest, privateKeyPem)
 
-      expect(res.status).toBe('deferred')
-      expect(readFileSync(binaryPath, 'utf8')).toBe('#!/bin/sh\necho old-0.33.0\n')
-      const state = readUpdateState(home)
-      expect(state.latest_version).toBe('0.34.0')
-      expect(state.staged_version).toBeNull()
-    } finally {
-      cleanupRun()
-    }
-  })
-
-  itPosix(
-    'never deletes leftover .ota.tmp on EEXIST and records manual inspection guidance',
-    async () => {
-      const dir = makeTempDir()
-      const home = path.join(dir, 'home')
-      const binaryPath = path.join(dir, 'sprawl')
-      const stagePath = `${binaryPath}.ota.tmp`
-      writeFileSync(binaryPath, '#!/bin/sh\necho old\n', 'utf8')
-      chmodSync(binaryPath, 0o755)
-      writeFileSync(stagePath, 'leftover-staging-bytes', 'utf8')
-
-      const platform = process.platform
-      const arch = process.arch === 'arm64' ? 'arm64' : 'x64'
-      const assetName = `sprawl-${platform}-${arch}`
-
-      const res = await executeUpdateOperation({
-        currentVersion: '0.33.0',
-        mode: 'explicit',
-        homeDir: home,
-        platform,
-        arch,
-        channelInfo: { channel: 'standalone', binaryPath },
-        fetchImpl: makeFakeStandaloneFetch({
-          latestVersion: '0.34.0',
-          assetName,
-          payload: Buffer.from('#!/bin/sh\necho new\n', 'utf8'),
-        }),
-      })
-
-      expect(res.status).toBe('manual_required')
-      expect(res.otaTmpPath).toBe(stagePath)
-      expect(res.manualHint).toContain(stagePath)
-      expect(existsSync(stagePath)).toBe(true)
-      expect(readFileSync(stagePath, 'utf8')).toBe('leftover-staging-bytes')
-      expect(readUpdateState(home).last_error).toContain(stagePath)
-    },
-  )
-
-  it('handles POSIX standalone updated, deferred (via canApply), and EEXIST .ota.tmp cross-platform', async () => {
-    const dir = makeTempDir()
-    const home = path.join(dir, 'home')
-    const binaryPath = '/usr/local/bin/sprawl'
-    const stagePath = `${binaryPath}.ota.tmp`
-
-    // 1. Active run triggers canApply() === false -> deferred
-    const cleanupRun = registerActiveRun('run-cross-1', { homeDir: home, pid: process.pid })
-    try {
-      const deferredRes = await executeUpdateOperation({
-        currentVersion: '0.33.0',
-        mode: 'background',
-        homeDir: home,
-        platform: 'linux',
-        arch: 'x64',
-        channelInfo: { channel: 'standalone', binaryPath },
-        isDirWritableFn: () => true,
-        applyUpdateFn: async (opts) => {
-          const allowed = await opts.canApply?.()
-          return allowed
-            ? { status: 'updated', latestVersion: '0.34.0', asset: 'sprawl-linux-x64' }
-            : { status: 'deferred', latestVersion: '0.34.0', asset: 'sprawl-linux-x64' }
-        },
-      })
-      expect(deferredRes.status).toBe('deferred')
-      expect(readUpdateState(home).staged_version).toBeNull()
-      expect(readUpdateState(home).latest_version).toBe('0.34.0')
-    } finally {
-      cleanupRun()
-    }
-
-    // 2. EEXIST on .ota.tmp surfaces manual_required with non-destructive guidance
-    const eexistRes = await executeUpdateOperation({
+    // 1. Tampered signature must fail and preserve original binary
+    const tamperedSig = Buffer.from(validSig)
+    tamperedSig[0] = (tamperedSig[0] ?? 0) ^ 0xff
+    const badSigRes = await executeUpdateOperation({
       currentVersion: '0.33.0',
       mode: 'explicit',
       homeDir: home,
-      platform: 'linux',
-      arch: 'x64',
-      channelInfo: { channel: 'standalone', binaryPath },
-      isDirWritableFn: () => true,
-      applyUpdateFn: async () => {
-        throw Object.assign(new Error(`EEXIST: file already exists, open '${stagePath}'`), {
-          code: 'EEXIST',
-          path: stagePath,
+      channelInfo: { channel: 'standalone', binaryPath: binPath },
+      publicKey: publicKeyPem,
+      fetchImpl: createGithubReleaseFetch({
+        latestVersion: '0.34.0',
+        assetName,
+        payload: newPayload,
+        signatureBytes: tamperedSig,
+      }),
+    })
+    expect(badSigRes.status).toBe('error')
+    expect(badSigRes.reason).toContain('Invalid release signature')
+    expect(readFileSync(binPath, 'utf8')).toContain('0.33.0')
+
+    // 2. Failing --version smoke test must abort swap and preserve original binary
+    const crashingPayload = Buffer.from('#!/bin/sh\nexit 2\n', 'utf8')
+    const crashingSha = createHash('sha256').update(crashingPayload).digest('hex')
+    const crashingManifest = `${crashingSha}  ${assetName}\n`
+    const crashingSig = signManifestV1(
+      'victor36max/sprawl',
+      '0.34.0',
+      crashingManifest,
+      privateKeyPem,
+    )
+    const crashRes = await executeUpdateOperation({
+      currentVersion: '0.33.0',
+      mode: 'explicit',
+      homeDir: home,
+      channelInfo: { channel: 'standalone', binaryPath: binPath },
+      publicKey: publicKeyPem,
+      fetchImpl: createGithubReleaseFetch({
+        latestVersion: '0.34.0',
+        assetName,
+        payload: crashingPayload,
+        signatureBytes: crashingSig,
+      }),
+    })
+    expect(crashRes.status).toBe('error')
+    expect(crashRes.reason).toContain('Staged smoke check failed')
+    expect(readFileSync(binPath, 'utf8')).toContain('0.33.0')
+
+    // 3. Valid signature + passing --version smoke check swaps binary atomically WITHOUT writing cli-ota result.json
+    const okRes = await executeUpdateOperation({
+      currentVersion: '0.33.0',
+      mode: 'explicit',
+      homeDir: home,
+      channelInfo: { channel: 'standalone', binaryPath: binPath },
+      publicKey: publicKeyPem,
+      fetchImpl: createGithubReleaseFetch({
+        latestVersion: '0.34.0',
+        assetName,
+        payload: newPayload,
+        signatureBytes: validSig,
+      }),
+    })
+    expect(okRes.status).toBe('updated')
+    expect(okRes.latestVersion).toBe('0.34.0')
+    expect(okRes.stagedVersion).toBe('0.34.0')
+    expect(readFileSync(binPath, 'utf8')).toBe(newPayload.toString('utf8'))
+
+    const statePath = resolveOtaStatePath(
+      { channel: 'standalone', binaryPath: binPath },
+      { homeDir: home },
+    )!
+    expect(existsSync(statePath)).toBe(false)
+  })
+
+  it('holds an exclusive lock across explicit sprawl update so concurrent standalone and package-manager runs return locked', async () => {
+    // 1. Concurrent global npm updates: second returns locked, first finishes, lock released cleanly
+    const npmHome = makeTempDir()
+    const sentinelStatePath = resolveOtaStatePath({ channel: 'npm' }, { homeDir: npmHome })!
+    mkdirSync(path.dirname(sentinelStatePath), { recursive: true, mode: 0o700 })
+    const existingResultJson = JSON.stringify({
+      checkedAt: 1_700_000_000_000,
+      status: 'current',
+      latestVersion: '0.33.0',
+    })
+    writeFileSync(sentinelStatePath, existingResultJson, 'utf8')
+
+    let releaseFirstPm!: () => void
+    let firstPmStarted!: () => void
+    const firstPmStartedPromise = new Promise<void>((resolve) => {
+      firstPmStarted = resolve
+    })
+    let pmCalls = 0
+
+    const firstUpdatePromise = executeUpdateOperation({
+      currentVersion: '0.33.0',
+      mode: 'explicit',
+      homeDir: npmHome,
+      channelInfo: { channel: 'npm' },
+      fetchImpl: createNpmRegistryFetch('0.35.0'),
+      runPackageManagerFn: async () => {
+        pmCalls += 1
+        firstPmStarted()
+        await new Promise<void>((resolve) => {
+          releaseFirstPm = resolve
+        })
+        return { exitCode: 0, stdout: 'installed', stderr: '' }
+      },
+    })
+
+    await firstPmStartedPromise
+
+    const concurrentSecond = await executeUpdateOperation({
+      currentVersion: '0.33.0',
+      mode: 'explicit',
+      homeDir: npmHome,
+      channelInfo: { channel: 'npm' },
+      fetchImpl: createNpmRegistryFetch('0.35.0'),
+      runPackageManagerFn: async () => {
+        pmCalls += 1
+        return { exitCode: 0, stdout: 'should-not-run', stderr: '' }
+      },
+    })
+    expect(concurrentSecond.status).toBe('locked')
+    expect(pmCalls).toBe(1)
+
+    releaseFirstPm()
+    const firstResult = await firstUpdatePromise
+    expect(firstResult.status).toBe('updated')
+
+    // Lock is released after completion and cli-ota's private result.json was NEVER overwritten
+    const npmLockPath = resolveExplicitUpdateLockPath({ channel: 'npm' }, { homeDir: npmHome })!
+    expect(existsSync(npmLockPath)).toBe(false)
+    expect(readFileSync(sentinelStatePath, 'utf8')).toBe(existingResultJson)
+
+    // Subsequent explicit update acquires the released lock cleanly
+    const thirdResult = await executeUpdateOperation({
+      currentVersion: '0.35.0',
+      mode: 'explicit',
+      homeDir: npmHome,
+      channelInfo: { channel: 'npm' },
+      fetchImpl: createNpmRegistryFetch('0.35.0'),
+    })
+    expect(thirdResult.status).toBe('current')
+
+    // 2. Concurrent standalone applyUpdate holds exclusive lock through the swap and recovers stale dead-PID locks
+    if (process.platform !== 'win32') {
+      const standaloneDir = makeTempDir()
+      const standaloneHome = path.join(standaloneDir, 'home')
+      const binPath = path.join(standaloneDir, 'sprawl')
+      writeFileSync(binPath, '#!/bin/sh\necho "sprawl 0.33.0"\n', 'utf8')
+      chmodSync(binPath, 0o755)
+      const channelInfo = { channel: 'standalone' as const, binaryPath: binPath }
+
+      // Plant a stale lock from a dead PID and verify recovery
+      const lockPath = resolveExplicitUpdateLockPath(channelInfo, { homeDir: standaloneHome })!
+      mkdirSync(path.dirname(lockPath), { recursive: true, mode: 0o700 })
+      writeFileSync(
+        lockPath,
+        JSON.stringify({
+          pid: 999999,
+          ownerId: '999999-dead',
+          createdAt: new Date().toISOString(),
+        }),
+        'utf8',
+      )
+
+      let releaseApply!: () => void
+      let applyStarted!: () => void
+      const applyStartedPromise = new Promise<void>((resolve) => {
+        applyStarted = resolve
+      })
+
+      const applyOnePromise = executeUpdateOperation({
+        currentVersion: '0.33.0',
+        mode: 'explicit',
+        homeDir: standaloneHome,
+        channelInfo,
+        isProcessAlive: (pid) => pid === process.pid,
+        applyUpdateFn: async () => {
+          applyStarted()
+          await new Promise<void>((resolve) => {
+            releaseApply = resolve
+          })
+          return { status: 'updated', latestVersion: '0.34.0' }
+        },
+      })
+
+      await applyStartedPromise
+      const applyTwo = await executeUpdateOperation({
+        currentVersion: '0.33.0',
+        mode: 'explicit',
+        homeDir: standaloneHome,
+        channelInfo,
+        isProcessAlive: (pid) => pid === process.pid,
+        applyUpdateFn: async () => ({ status: 'updated', latestVersion: '0.34.0' }),
+      })
+      expect(applyTwo.status).toBe('locked')
+
+      releaseApply()
+      expect((await applyOnePromise).status).toBe('updated')
+      expect(existsSync(lockPath)).toBe(false)
+    }
+  })
+
+  it('defers when another live cli-ota session exists and returns locked when a cli-ota worker is active', async () => {
+    if (process.platform === 'win32') {
+      return
+    }
+    const dir = makeTempDir()
+    const home = path.join(dir, 'home')
+    const binPath = path.join(dir, 'sprawl')
+    writeFileSync(binPath, '#!/bin/sh\necho "sprawl 0.33.0"\n', 'utf8')
+    chmodSync(binPath, 0o755)
+
+    const channelInfo = { channel: 'standalone' as const, binaryPath: binPath }
+    const installDir = resolveOtaInstallDir(channelInfo, { homeDir: home })!
+    mkdirSync(installDir, { recursive: true, mode: 0o700 })
+
+    // 1. Live other cli-ota session defers WITHOUT downloading binary
+    const otherSessionPath = path.join(installDir, 'session-99999-test-uuid')
+    writeFileSync(otherSessionPath, '', 'utf8')
+    let downloadCalls = 0
+    const deferred = await executeUpdateOperation({
+      currentVersion: '0.33.0',
+      mode: 'explicit',
+      homeDir: home,
+      channelInfo,
+      currentPid: 11111,
+      isProcessAlive: (pid) => pid === 99999,
+      fetchImpl: async (input: string | URL | Request): Promise<Response> => {
+        const url =
+          typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+        if (url.includes('/releases/download/')) {
+          downloadCalls += 1
+        }
+        return new Response(null, {
+          status: 302,
+          headers: { location: 'https://github.com/victor36max/sprawl/releases/tag/v0.34.0' },
         })
       },
     })
-    expect(eexistRes.status).toBe('manual_required')
-    expect(eexistRes.otaTmpPath).toBe(stagePath)
-    expect(eexistRes.manualHint).toContain(stagePath)
-    expect(readUpdateState(home).last_error).toContain(stagePath)
+    expect(deferred.status).toBe('deferred')
+    expect(deferred.latestVersion).toBe('0.34.0')
+    expect(downloadCalls).toBe(0)
+    expect(readFileSync(binPath, 'utf8')).toContain('0.33.0')
+    rmSync(otherSessionPath)
 
-    // 3. Clean applyUpdate records staged_version
-    const updatedRes = await executeUpdateOperation({
+    // 2. Active detached cli-ota worker returns locked immediately
+    const workerDir = path.join(installDir, 'worker')
+    mkdirSync(workerDir, { recursive: true, mode: 0o700 })
+    const workerMarker = path.join(workerDir, 'active-88888--launch-1-uuid')
+    writeFileSync(workerMarker, '', 'utf8')
+    const locked = await executeUpdateOperation({
       currentVersion: '0.33.0',
       mode: 'explicit',
       homeDir: home,
-      platform: 'linux',
-      arch: 'x64',
-      channelInfo: { channel: 'standalone', binaryPath },
-      isDirWritableFn: () => true,
-      applyUpdateFn: async (opts) => {
-        expect(await opts.canApply?.()).toBe(true)
-        return { status: 'updated', latestVersion: '0.34.0', asset: 'sprawl-linux-x64' }
-      },
+      channelInfo,
+      isProcessAlive: (pid) => pid === 88888,
     })
-    expect(updatedRes.status).toBe('updated')
-    expect(updatedRes.stagedVersion).toBe('0.34.0')
-    expect(readUpdateState(home).staged_version).toBe('0.34.0')
+    expect(locked.status).toBe('locked')
+
+    // 3. Passing a custom options.statePath derives installDir from path.dirname(options.statePath)
+    const customCacheDir = path.join(dir, 'custom-ota-cache')
+    const customInstallDir = path.join(customCacheDir, 'custom-install-namespace')
+    const customStatePath = path.join(customInstallDir, 'result.json')
+    mkdirSync(customInstallDir, { recursive: true, mode: 0o700 })
+    const customSessionPath = path.join(customInstallDir, 'session-55555-custom-uuid')
+    writeFileSync(customSessionPath, '', 'utf8')
+
+    const customDeferred = await executeUpdateOperation({
+      currentVersion: '0.33.0',
+      mode: 'explicit',
+      statePath: customStatePath,
+      channelInfo,
+      currentPid: 11111,
+      isProcessAlive: (pid) => pid === 55555,
+      fetchImpl: async () =>
+        new Response(null, {
+          status: 302,
+          headers: { location: 'https://github.com/victor36max/sprawl/releases/tag/v0.34.0' },
+        }),
+    })
+    expect(customDeferred.status).toBe('deferred')
+    expect(customDeferred.latestVersion).toBe('0.34.0')
+    rmSync(customSessionPath)
+
+    const customWorkerDir = path.join(customInstallDir, 'worker')
+    mkdirSync(customWorkerDir, { recursive: true, mode: 0o700 })
+    writeFileSync(path.join(customWorkerDir, 'active-66666--launch-1-uuid'), '', 'utf8')
+    const customLocked = await executeUpdateOperation({
+      currentVersion: '0.33.0',
+      mode: 'explicit',
+      statePath: customStatePath,
+      channelInfo,
+      isProcessAlive: (pid) => pid === 66666,
+    })
+    expect(customLocked.status).toBe('locked')
   })
 
-  it('short-circuits periodic 4h checks when the same or newer version is already staged on both standalone and global pm channels', async () => {
-    const t0 = Date.parse('2027-01-02T00:00:00.000Z')
-    const t4h = t0 + UPDATE_CHECK_INTERVAL_MS + 60_000
-
-    // 1. Standalone already has v0.34.0 staged -> 4h check verifies latest via checkUpdate without calling applyUpdate
-    const standaloneHome = makeTempDir()
-    writeUpdateState(
-      {
-        last_checked_at: new Date(t0).toISOString(),
-        latest_version: '0.34.0',
-        staged_version: '0.34.0',
-        channel: 'standalone',
-        last_error: null,
-      },
-      standaloneHome,
-    )
-
-    const applySpy = vi.fn(async () => ({
-      status: 'updated' as const,
-      latestVersion: '0.35.0',
-      asset: 'sprawl-darwin-arm64',
-    }))
-
-    const sameStandalone = await runBackgroundUpdateCheck({
-      currentVersion: '0.33.0',
-      homeDir: standaloneHome,
-      env: {},
-      isTty: true,
-      command: 'launcher',
-      platform: 'darwin',
-      arch: 'arm64',
-      nowMs: () => t4h,
-      channelInfo: { channel: 'standalone', binaryPath: '/usr/local/bin/sprawl' },
-      isDirWritableFn: () => true,
-      fetchImpl: makeFakeStandaloneFetch({
-        latestVersion: '0.34.0',
-        assetName: 'sprawl-darwin-arm64',
-        payload: Buffer.from('unused'),
-      }),
-      applyUpdateFn: applySpy,
-    })
-
-    expect(sameStandalone?.status).toBe('updated')
-    expect(sameStandalone?.stagedVersion).toBe('0.34.0')
-    expect(applySpy).not.toHaveBeenCalled()
-    expect(readUpdateState(standaloneHome)).toMatchObject({
-      last_checked_at: new Date(t4h).toISOString(),
-      staged_version: '0.34.0',
-      channel: 'standalone',
-      last_error: null,
-    })
-
-    // When a strictly newer release v0.35.0 arrives later, applyUpdate DOES run
-    const t8h = t4h + UPDATE_CHECK_INTERVAL_MS + 60_000
-    const newerStandalone = await runBackgroundUpdateCheck({
-      currentVersion: '0.33.0',
-      homeDir: standaloneHome,
-      env: {},
-      isTty: true,
-      command: 'launcher',
-      platform: 'darwin',
-      arch: 'arm64',
-      nowMs: () => t8h,
-      channelInfo: { channel: 'standalone', binaryPath: '/usr/local/bin/sprawl' },
-      isDirWritableFn: () => true,
-      fetchImpl: makeFakeStandaloneFetch({
-        latestVersion: '0.35.0',
-        assetName: 'sprawl-darwin-arm64',
-        payload: Buffer.from('unused'),
-      }),
-      applyUpdateFn: applySpy,
-    })
-    expect(newerStandalone?.status).toBe('updated')
-    expect(newerStandalone?.stagedVersion).toBe('0.35.0')
-    expect(applySpy).toHaveBeenCalledTimes(1)
-
-    // 2. Global npm already has v0.34.0 staged -> 4h check does NOT re-run `npm install -g`
-    const npmHome = makeTempDir()
-    writeUpdateState(
-      {
-        last_checked_at: new Date(t0).toISOString(),
-        latest_version: '0.34.0',
-        staged_version: '0.34.0',
-        channel: 'npm',
-        last_error: null,
-      },
-      npmHome,
-    )
-
-    const pmSpy = vi.fn(async () => ({ exitCode: 0, stdout: 'ok', stderr: '' }))
-    const sameNpm = await runBackgroundUpdateCheck({
-      currentVersion: '0.33.0',
-      homeDir: npmHome,
-      env: {},
-      isTty: true,
-      command: 'run',
-      nowMs: () => t4h,
-      channelInfo: { channel: 'npm' },
-      fetchImpl: makeFakeNpmFetch('0.34.0'),
-      runPackageManagerFn: pmSpy,
-    })
-    expect(sameNpm?.status).toBe('updated')
-    expect(sameNpm?.stagedVersion).toBe('0.34.0')
-    expect(pmSpy).not.toHaveBeenCalled()
-    expect(readUpdateState(npmHome).last_checked_at).toBe(new Date(t4h).toISOString())
-    expect(readUpdateState(npmHome).staged_version).toBe('0.34.0')
-
-    // Strictly newer npm version v0.35.0 DOES invoke `npm install -g sprawl@0.35.0`
-    const newerNpm = await runBackgroundUpdateCheck({
-      currentVersion: '0.33.0',
-      homeDir: npmHome,
-      env: {},
-      isTty: true,
-      command: 'run',
-      nowMs: () => t8h,
-      channelInfo: { channel: 'npm' },
-      fetchImpl: makeFakeNpmFetch('0.35.0'),
-      runPackageManagerFn: pmSpy,
-    })
-    expect(newerNpm?.status).toBe('updated')
-    expect(newerNpm?.stagedVersion).toBe('0.35.0')
-    expect(pmSpy).toHaveBeenCalledTimes(1)
-  })
-
-  it('falls back to manual_required + available notice when standalone directory is unwritable', async () => {
-    const dir = makeTempDir()
-    const home = path.join(dir, 'home')
-    const binaryPath = path.join(dir, 'sprawl')
-    writeFileSync(binaryPath, '#!/bin/sh\necho old\n', 'utf8')
+  it('surfaces clear manual guidance on leftover .ota.tmp conflict, non-writable dir, and Windows standalone', async () => {
     if (process.platform !== 'win32') {
-      chmodSync(binaryPath, 0o755)
+      const dir = makeTempDir()
+      const home = path.join(dir, 'home')
+      const binPath = path.join(dir, 'sprawl')
+      const stagePath = `${binPath}.ota.tmp`
+      writeFileSync(binPath, '#!/bin/sh\necho "sprawl 0.33.0"\n', 'utf8')
+      chmodSync(binPath, 0o755)
+      writeFileSync(stagePath, 'stale', 'utf8')
+
+      const assetName = `sprawl-${process.platform}-${process.arch}`
+      const conflictRes = await executeUpdateOperation({
+        currentVersion: '0.33.0',
+        mode: 'explicit',
+        homeDir: home,
+        channelInfo: { channel: 'standalone', binaryPath: binPath },
+        fetchImpl: createGithubReleaseFetch({
+          latestVersion: '0.34.0',
+          assetName,
+          payload: Buffer.from('#!/bin/sh\necho "sprawl 0.34.0"\n', 'utf8'),
+        }),
+      })
+      expect(conflictRes.status).toBe('manual_required')
+      expect(conflictRes.otaTmpPath).toBe(stagePath)
+      expect(conflictRes.manualHint).toContain(stagePath)
+      expect(existsSync(stagePath)).toBe(true)
+
+      const nonWritableRes = await executeUpdateOperation({
+        currentVersion: '0.33.0',
+        mode: 'explicit',
+        homeDir: home,
+        channelInfo: { channel: 'standalone', binaryPath: binPath },
+        isDirWritableFn: () => false,
+        fetchImpl: createGithubReleaseFetch({
+          latestVersion: '0.34.0',
+          assetName,
+          payload: Buffer.from('#!/bin/sh\necho "sprawl 0.34.0"\n', 'utf8'),
+        }),
+      })
+      expect(nonWritableRes.status).toBe('manual_required')
+      expect(nonWritableRes.reason).toContain('not writable')
     }
 
-    const res = await executeUpdateOperation({
+    const winHome = makeTempDir()
+    const winRes = await executeUpdateOperation({
       currentVersion: '0.33.0',
-      mode: 'background',
-      homeDir: home,
-      platform: 'darwin',
-      arch: 'arm64',
-      channelInfo: { channel: 'standalone', binaryPath },
-      isDirWritableFn: () => false,
-      fetchImpl: makeFakeStandaloneFetch({
-        latestVersion: '0.34.0',
-        assetName: 'sprawl-darwin-arm64',
-        payload: Buffer.from('unused'),
-      }),
-    })
-
-    expect(res.status).toBe('manual_required')
-    expect(res.latestVersion).toBe('0.34.0')
-    expect(res.manualHint).toContain('not writable')
-    const state = readUpdateState(home)
-    expect(state.latest_version).toBe('0.34.0')
-    expect(state.staged_version).toBeNull()
-    expect(state.last_error).toContain('not writable')
-  })
-
-  it('handles Windows standalone with checkUpdate only and never mutates the binary', async () => {
-    const home = makeTempDir()
-    const res = await executeUpdateOperation({
-      currentVersion: '0.33.0',
-      mode: 'background',
-      homeDir: home,
+      mode: 'explicit',
+      homeDir: winHome,
       platform: 'win32',
       arch: 'x64',
-      channelInfo: { channel: 'standalone', binaryPath: 'C:\\bin\\sprawl.exe' },
-      fetchImpl: makeFakeStandaloneFetch({
+      channelInfo: { channel: 'standalone', binaryPath: 'C:\\tools\\sprawl.exe' },
+      fetchImpl: createGithubReleaseFetch({
         latestVersion: '0.34.0',
         assetName: 'sprawl-windows-x64.exe',
-        payload: Buffer.from('unused'),
+        payload: Buffer.from('win-exe', 'utf8'),
       }),
     })
-
-    expect(res.status).toBe('manual_required')
-    expect(res.latestVersion).toBe('0.34.0')
-    expect(res.asset).toBe('sprawl-windows-x64.exe')
-    const state = readUpdateState(home)
-    expect(state.latest_version).toBe('0.34.0')
-    expect(state.staged_version).toBeNull()
+    expect(winRes.status).toBe('manual_required')
+    expect(winRes.asset).toBe('sprawl-windows-x64.exe')
+    expect(winRes.manualHint).toContain('sprawl-windows-x64.exe')
   })
 
-  it('executes exact pinned command[] for verified global npm/bun/pnpm and records staged_version or fallback available', async () => {
-    const home = makeTempDir()
-    const executedCommands: (readonly string[])[] = []
-
-    const npmSuccess = await executeUpdateOperation({
-      currentVersion: '0.33.0',
-      mode: 'background',
-      homeDir: home,
-      channelInfo: { channel: 'npm' },
-      fetchImpl: makeFakeNpmFetch('0.34.0'),
-      runPackageManagerFn: async (cmd) => {
-        executedCommands.push(cmd)
-        return { exitCode: 0, stdout: 'added 1 package', stderr: '' }
-      },
-    })
-
-    expect(npmSuccess.status).toBe('updated')
-    expect(npmSuccess.stagedVersion).toBe('0.34.0')
-    expect(executedCommands[0]).toEqual(['npm', 'install', '-g', 'sprawl@0.34.0'])
-    expect(readUpdateState(home).staged_version).toBe('0.34.0')
-
-    // Permission failure on pnpm falls back to latest_version + last_error (no staged_version)
-    const home2 = makeTempDir()
-    const pnpmFail = await executeUpdateOperation({
-      currentVersion: '0.33.0',
-      mode: 'background',
-      homeDir: home2,
-      channelInfo: { channel: 'pnpm' },
-      fetchImpl: makeFakeNpmFetch('0.35.0'),
-      runPackageManagerFn: async (cmd) => {
-        executedCommands.push(cmd)
-        return { exitCode: 1, stdout: '', stderr: 'EACCES: permission denied' }
-      },
-    })
-
-    expect(pnpmFail.status).toBe('manual_required')
-    expect(executedCommands[1]).toEqual(['pnpm', 'add', '-g', 'sprawl@0.35.0'])
-    expect(pnpmFail.manualHint).toContain('pnpm add -g sprawl@0.35.0')
-    const state2 = readUpdateState(home2)
-    expect(state2.latest_version).toBe('0.35.0')
-    expect(state2.staged_version).toBeNull()
-    expect(state2.last_error).toContain('EACCES')
-  })
-
-  it('returns locked when update.lock is already held', async () => {
-    const home = makeTempDir()
-    const lock = acquireUpdateLock({
-      homeDir: home,
-      pid: process.pid,
-      isProcessAlive: () => true,
-    })
-    try {
+  it('upgrades verified global npm/bun/pnpm installs via pinned commands and respects non-updatable channels', async () => {
+    for (const [channel, expectedCmd] of [
+      ['npm', ['npm', 'install', '-g', 'sprawl@0.35.0']],
+      ['bun', ['bun', 'add', '-g', 'sprawl@0.35.0']],
+      ['pnpm', ['pnpm', 'add', '-g', 'sprawl@0.35.0']],
+    ] as const) {
+      const home = makeTempDir()
+      const ranCommands: Array<readonly string[]> = []
       const res = await executeUpdateOperation({
         currentVersion: '0.33.0',
         mode: 'explicit',
         homeDir: home,
-        channelInfo: { channel: 'npm' },
-        fetchImpl: makeFakeNpmFetch('0.34.0'),
-        isProcessAlive: () => true,
+        channelInfo: { channel },
+        fetchImpl: createNpmRegistryFetch('0.35.0'),
+        runPackageManagerFn: async (cmd) => {
+          ranCommands.push(cmd)
+          return { exitCode: 0, stdout: 'installed', stderr: '' }
+        },
       })
-      expect(res.status).toBe('locked')
-    } finally {
-      lock?.release()
+      expect(res.status).toBe('updated')
+      expect(res.latestVersion).toBe('0.35.0')
+      expect(ranCommands).toEqual([expectedCmd])
+      const statePath = resolveOtaStatePath({ channel }, { homeDir: home })!
+      expect(existsSync(statePath)).toBe(false)
     }
-  })
 
-  it('fails silently on network errors in background mode and passes channel-scoped notice to maybeScheduleAutoUpdate', async () => {
-    const home = makeTempDir()
-    const bgRes = await runBackgroundUpdateCheck({
-      currentVersion: '0.33.0',
-      homeDir: home,
-      env: {},
-      isTty: true,
-      command: 'run',
-      channelInfo: { channel: 'bun' },
-      fetchImpl: async () => {
-        throw new Error('ECONNREFUSED')
-      },
-    })
-    expect(bgRes?.status).toBe('error')
-    expect(readUpdateState(home).last_error).toContain('ECONNREFUSED')
-
-    // maybeScheduleAutoUpdate skips when TTL is not due on the same channel
-    const onComplete = vi.fn()
-    const scheduled = await maybeScheduleAutoUpdate({
-      currentVersion: '0.33.0',
-      homeDir: home,
-      env: {},
-      isTty: true,
-      command: 'launcher',
-      channelInfo: { channel: 'bun' },
-      fetchImpl: makeFakeNpmFetch('0.34.0'),
-      onComplete,
-    })
-    expect(scheduled).toBeNull()
-    expect(onComplete).toHaveBeenCalledWith(null, null)
-
-    // Cross-channel dev invocation does NOT receive staged notice from bun
-    writeUpdateState(
-      {
-        last_checked_at: new Date().toISOString(),
-        latest_version: '0.36.0',
-        staged_version: '0.36.0',
-        channel: 'bun',
-        last_error: null,
-      },
-      home,
-    )
-    const devComplete = vi.fn()
-    await maybeScheduleAutoUpdate({
-      currentVersion: '0.33.0',
-      homeDir: home,
-      env: {},
-      isTty: true,
-      command: 'launcher',
-      channelInfo: { channel: 'dev' },
-      onComplete: devComplete,
-    })
-    expect(devComplete).toHaveBeenCalledWith(null, null)
-  })
-
-  it('always executes applyUpdate / pinned command[] in explicit mode even when staged_version is already set', async () => {
-    const t0 = Date.parse('2027-01-02T00:00:00.000Z')
-
-    // 1. Standalone explicit update does NOT short-circuit when staged_version matches latest
-    const standaloneHome = makeTempDir()
-    writeUpdateState(
-      {
-        last_checked_at: new Date(t0).toISOString(),
-        latest_version: '0.34.0',
-        staged_version: '0.34.0',
-        channel: 'standalone',
-        last_error: null,
-      },
-      standaloneHome,
-    )
-    const applySpy = vi.fn(async () => ({
-      status: 'updated' as const,
-      latestVersion: '0.34.0',
-      asset: 'sprawl-darwin-arm64',
-    }))
-    const standaloneRes = await executeUpdateOperation({
+    // Failed PM command falls back cleanly to manual_required with exact command hint
+    const failHome = makeTempDir()
+    const failedRes = await executeUpdateOperation({
       currentVersion: '0.33.0',
       mode: 'explicit',
-      homeDir: standaloneHome,
-      platform: 'darwin',
-      arch: 'arm64',
-      channelInfo: { channel: 'standalone', binaryPath: '/usr/local/bin/sprawl' },
-      isDirWritableFn: () => true,
-      applyUpdateFn: applySpy,
-    })
-    expect(standaloneRes.status).toBe('updated')
-    expect(standaloneRes.stagedVersion).toBe('0.34.0')
-    expect(applySpy).toHaveBeenCalledTimes(1)
-
-    // 2. Global npm explicit update still runs pinned command[] when staged_version is already set
-    const npmHome = makeTempDir()
-    writeUpdateState(
-      {
-        last_checked_at: new Date(t0).toISOString(),
-        latest_version: '0.34.0',
-        staged_version: '0.34.0',
-        channel: 'npm',
-        last_error: null,
-      },
-      npmHome,
-    )
-    const pmSpy = vi.fn(async () => ({ exitCode: 0, stdout: 'installed', stderr: '' }))
-    const npmRes = await executeUpdateOperation({
-      currentVersion: '0.33.0',
-      mode: 'explicit',
-      homeDir: npmHome,
+      homeDir: failHome,
       channelInfo: { channel: 'npm' },
-      fetchImpl: makeFakeNpmFetch('0.34.0'),
-      runPackageManagerFn: pmSpy,
+      fetchImpl: createNpmRegistryFetch('0.35.0'),
+      runPackageManagerFn: async () => ({
+        exitCode: 1,
+        stdout: '',
+        stderr: 'EACCES permission denied',
+      }),
     })
-    expect(npmRes.status).toBe('updated')
-    expect(npmRes.stagedVersion).toBe('0.34.0')
-    expect(pmSpy).toHaveBeenCalledTimes(1)
-    expect(pmSpy).toHaveBeenCalledWith(
-      ['npm', 'install', '-g', 'sprawl@0.34.0'],
-      expect.any(Object),
-    )
-  })
+    expect(failedRes.status).toBe('manual_required')
+    expect(failedRes.reason).toContain('EACCES')
+    expect(failedRes.manualHint).toContain('npm install -g sprawl@0.35.0')
 
-  it('pre-checks canApply without downloading binary on active runs, preserves last_checked_at on deferred, and forwards skipped on unwritable standalone dirs', async () => {
-    const dir = makeTempDir()
-    const home = path.join(dir, 'home')
-    const binaryPath = path.join(dir, 'sprawl')
-    writeFileSync(binaryPath, '#!/bin/sh\necho old\n', 'utf8')
-    if (process.platform !== 'win32') {
-      chmodSync(binaryPath, 0o755)
-    }
-
-    // 1. Pre-check defers before downloading binary and leaves last_checked_at unchanged
-    const fetchedUrls: string[] = []
-    const baseFetch = makeFakeStandaloneFetch({
-      latestVersion: '0.34.0',
-      assetName: 'sprawl-linux-x64',
-      payload: Buffer.from('new-binary'),
-    })
-    const trackingFetch: typeof fetch = (input, init) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
-      fetchedUrls.push(url)
-      return baseFetch(input, init)
-    }
-
-    const oldCheckedAt = '2027-01-01T00:00:00.000Z'
-    writeUpdateState(
-      {
-        last_checked_at: oldCheckedAt,
-        latest_version: null,
-        staged_version: null,
-        channel: 'standalone',
-        last_error: null,
+    // Active other session defers global PM upgrade too
+    const deferHome = makeTempDir()
+    const npmInstallDir = resolveOtaInstallDir({ channel: 'npm' }, { homeDir: deferHome })!
+    mkdirSync(npmInstallDir, { recursive: true, mode: 0o700 })
+    writeFileSync(path.join(npmInstallDir, 'session-77777-active'), '', 'utf8')
+    let pmCalled = false
+    const deferredPm = await executeUpdateOperation({
+      currentVersion: '0.33.0',
+      mode: 'explicit',
+      homeDir: deferHome,
+      channelInfo: { channel: 'npm' },
+      currentPid: 11111,
+      isProcessAlive: (pid) => pid === 77777,
+      fetchImpl: createNpmRegistryFetch('0.35.0'),
+      runPackageManagerFn: async () => {
+        pmCalled = true
+        return { exitCode: 0, stdout: '', stderr: '' }
       },
-      home,
-    )
-
-    const deferred = await executeUpdateOperation({
-      currentVersion: '0.33.0',
-      mode: 'background',
-      homeDir: home,
-      platform: 'linux',
-      arch: 'x64',
-      channelInfo: { channel: 'standalone', binaryPath },
-      isDirWritableFn: () => true,
-      canApplyFn: () => false,
-      fetchImpl: trackingFetch,
     })
+    expect(deferredPm.status).toBe('deferred')
+    expect(pmCalled).toBe(false)
 
-    expect(deferred.status).toBe('deferred')
-    expect(deferred.latestVersion).toBe('0.34.0')
-    expect(fetchedUrls.some((url) => url.includes('sprawl-linux-x64'))).toBe(false)
-    expect(fetchedUrls.some((url) => url.includes('SHA256SUMS.txt'))).toBe(false)
-    expect(readUpdateState(home).last_checked_at).toBe(oldCheckedAt)
-    expect(readUpdateState(home).latest_version).toBe('0.34.0')
-
-    // 2. Unwritable standalone dir forwards checkRes.status === 'skipped'
-    const skippedUnwritable = await executeUpdateOperation({
-      currentVersion: '0.33.0',
-      mode: 'background',
-      homeDir: home,
-      platform: 'linux',
-      arch: 'x64',
-      channelInfo: { channel: 'standalone', binaryPath },
-      isDirWritableFn: () => false,
-      checkUpdateFn: async () => ({ status: 'skipped', reason: 'unsupported arch' }),
-    })
-    expect(skippedUnwritable.status).toBe('skipped')
-    expect(skippedUnwritable.reason).toBe('unsupported arch')
+    // Non-updatable channels never mutate
+    expect(
+      (
+        await executeUpdateOperation({
+          currentVersion: '0.33.0',
+          mode: 'explicit',
+          channelInfo: { channel: 'dev' },
+        })
+      ).status,
+    ).toBe('skipped')
+    expect(
+      (
+        await executeUpdateOperation({
+          currentVersion: '0.33.0',
+          mode: 'explicit',
+          channelInfo: { channel: 'unknown', reason: 'Homebrew' },
+        })
+      ).status,
+    ).toBe('manual_required')
   })
 })

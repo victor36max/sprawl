@@ -253,6 +253,43 @@ describe('updater/channel', () => {
       }).channel,
     ).toBe('npm')
 
+    // sprawl-ctl (dist/ctl.js) in verified global npm/bun/pnpm shares the same channel as sprawl
+    expect(
+      detectInstallChannel({
+        isStandaloneBuild: false,
+        execPath: '/usr/local/bin/node',
+        argv1: '/usr/local/lib/node_modules/sprawl/dist/ctl.js',
+        homeDir,
+        env: {},
+        platform: 'darwin',
+        realpathFn: (p) => p,
+      }).channel,
+    ).toBe('npm')
+
+    expect(
+      detectInstallChannel({
+        isStandaloneBuild: false,
+        execPath: '/Users/dev/.bun/bin/bun',
+        argv1: '/Users/dev/.bun/install/global/node_modules/sprawl/dist/ctl.js',
+        homeDir,
+        env: {},
+        platform: 'darwin',
+        realpathFn: (p) => p,
+      }).channel,
+    ).toBe('bun')
+
+    expect(
+      detectInstallChannel({
+        isStandaloneBuild: false,
+        execPath: '/usr/local/bin/bun',
+        argv1: '/Users/dev/repos/sprawl/src/ctl.ts',
+        homeDir,
+        env: {},
+        platform: 'darwin',
+        realpathFn: (p) => p,
+      }).channel,
+    ).toBe('dev')
+
     expect(
       detectInstallChannel({
         isStandaloneBuild: false,

@@ -345,6 +345,72 @@ describe('sprawl-ctl CLI fallback', () => {
     expect(stderr).toContain('INVALID_INPUT')
   })
 
+  it('awaits autoUpdate with enabled: false before dispatch in ctl main() and aborts on CLI_OTA_BUSY', async () => {
+    let stdout = ''
+    let stderr = ''
+    const io = {
+      stdout: {
+        write(chunk: string) {
+          stdout += chunk
+          return true
+        },
+      },
+      stderr: {
+        write(chunk: string) {
+          stderr += chunk
+          return true
+        },
+      },
+    }
+
+    const calls: Array<{
+      readonly enabled?: boolean
+      readonly channel: string
+      readonly allowPackageManager?: boolean
+      readonly cacheDir?: string
+    }> = []
+
+    const okCode = await main(['--version'], io, {
+      env: {},
+      homeDir: '/tmp/sprawl-ctl-ota-home',
+      channelInfo: { channel: 'npm' },
+      autoUpdateFn: async (opts) => {
+        calls.push({
+          ...(opts.enabled !== undefined ? { enabled: opts.enabled } : {}),
+          channel: opts.channel,
+          ...(opts.allowPackageManager !== undefined
+            ? { allowPackageManager: opts.allowPackageManager }
+            : {}),
+          ...(opts.cacheDir !== undefined ? { cacheDir: opts.cacheDir } : {}),
+        })
+        return { status: 'skipped', reason: 'disabled' }
+      },
+    })
+    expect(okCode).toBe(0)
+    expect(stdout).toBe(`${CTL_NAME} ${CTL_VERSION}\n`)
+    expect(stderr).toBe('')
+    expect(calls).toHaveLength(1)
+    expect(calls[0]?.enabled).toBe(false)
+    expect(calls[0]?.allowPackageManager).toBe(true)
+    expect(calls[0]?.cacheDir).toContain('ota-cache')
+
+    stdout = ''
+    stderr = ''
+    const busyCode = await main(['--version'], io, {
+      env: {},
+      homeDir: '/tmp/sprawl-ctl-ota-home',
+      channelInfo: { channel: 'npm' },
+      autoUpdateFn: async () => {
+        const err = new Error('Installation is being updated') as Error & { code?: string }
+        err.code = 'CLI_OTA_BUSY'
+        throw err
+      },
+    })
+    expect(busyCode).toBe(1)
+    expect(stdout).toBe('')
+    expect(stderr).toBe('An update is being installed. Please retry this command.\n')
+  })
+
   it('validates malformed flags, missing required arguments, and text output formats across all subcommands', async () => {
     const { dbPath, run, a1, a2 } = setupDbFixture()
     const envA1 = {

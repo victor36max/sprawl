@@ -51,7 +51,8 @@ import {
   executeUpdateOperation,
   isSemverNewer,
   isUpdatableChannel,
-  readUpdateState,
+  readCliOtaState,
+  resolveOtaStatePath,
   type InstallChannelDetection,
 } from '@/updater/index'
 import { detectWorkspace, type DetectWorkspaceOptions } from '@/workspace/detect'
@@ -140,14 +141,14 @@ async function probeDoctorUpdateStatus(params: {
       homeDir: params.homeDir,
       platform: params.platform,
     })
-  const state = readUpdateState(params.homeDir)
-  const stateMatchesChannel =
-    isUpdatableChannel(channelInfo.channel) && state.channel === channelInfo.channel
+  const statePath = resolveOtaStatePath(channelInfo, { homeDir: params.homeDir })
+  const state = readCliOtaState(statePath)
   const stagedVersion =
-    stateMatchesChannel &&
-    state.staged_version !== null &&
-    isSemverNewer(state.staged_version, params.currentVersion)
-      ? state.staged_version
+    isUpdatableChannel(channelInfo.channel) &&
+    state.status === 'updated' &&
+    state.latestVersion !== null &&
+    isSemverNewer(state.latestVersion, params.currentVersion)
+      ? state.latestVersion
       : null
 
   if (stagedVersion !== null) {
@@ -155,7 +156,7 @@ async function probeDoctorUpdateStatus(params: {
       currentVersion: params.currentVersion,
       channel: channelInfo.channel,
       status: 'staged',
-      latestVersion: state.latest_version ?? stagedVersion,
+      latestVersion: state.latestVersion ?? stagedVersion,
       stagedVersion,
       detail: `sprawl v${params.currentVersion} (${channelInfo.channel}) — v${stagedVersion} staged and ready to reload`,
       upgradeHint: 'Restart sprawl (or press U in the TUI) to run the updated version',
@@ -224,10 +225,10 @@ async function probeDoctorUpdateStatus(params: {
         channel: checkResult.channel,
         status: 'offline',
         latestVersion:
-          stateMatchesChannel &&
-          state.latest_version !== null &&
-          isSemverNewer(state.latest_version, params.currentVersion)
-            ? state.latest_version
+          isUpdatableChannel(channelInfo.channel) &&
+          state.latestVersion !== null &&
+          isSemverNewer(state.latestVersion, params.currentVersion)
+            ? state.latestVersion
             : null,
         stagedVersion: null,
         detail: `sprawl v${params.currentVersion} (${checkResult.channel}) — update check unavailable (${checkResult.reason ?? 'offline'})`,

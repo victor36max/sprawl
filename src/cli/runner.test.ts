@@ -27,7 +27,19 @@ import type { ResolvedRunConfig } from '@/config/index'
 import type { OrchestratorEvent, SwarmOrchestrator } from '@/orchestrator/index'
 import { resolveRunDirectory, SprawlStore, type RunRecord } from '@/store/index'
 import { VirtualTerminal } from '@/tui/index'
-import { hasLiveActiveRuns, writeUpdateState } from '@/updater/index'
+import { resolveOtaInstallDir, resolveOtaStatePath } from '@/updater/index'
+
+function writeOtaResultFixture(
+  statePath: string,
+  payload: {
+    readonly checkedAt: number
+    readonly status: string
+    readonly latestVersion?: string | null
+  },
+): void {
+  mkdirSync(dirname(statePath), { recursive: true, mode: 0o700 })
+  writeFileSync(statePath, JSON.stringify(payload), { encoding: 'utf8', mode: 0o600 })
+}
 import { createFakeNodeCliSync } from '../../tools/test-fake-cli'
 
 const tempDirs: string[] = []
@@ -1593,26 +1605,28 @@ console.log(JSON.stringify({ type: 'text', text: 'Done.' }))
     expect(readFileSync(configPath, 'utf8')).toBe(configBefore)
   }, 30_000)
 
-  it('registers active run PID during execution and gracefully pauses + relaunches sprawl resume <run-id> on U reload', async () => {
+  it('gracefully pauses and exits cleanly with sprawl resume <run-id> on U reload during a live run (including waiting detached worker)', async () => {
     const root = makeTempDir('sprawl-runner-reload-')
     const workDir = join(root, 'workspace')
     const homeDir = join(root, 'home')
     mkdirSync(workDir, { recursive: true })
     mkdirSync(homeDir, { recursive: true })
 
-    writeUpdateState(
-      {
-        last_checked_at: new Date().toISOString(),
-        latest_version: '9.9.9',
-        staged_version: '9.9.9',
-        channel: 'standalone',
-        last_error: null,
-      },
-      homeDir,
-    )
+    const standaloneChannel = {
+      channel: 'standalone' as const,
+      binaryPath: '/usr/local/bin/sprawl',
+    }
+    const standaloneInstallDir = resolveOtaInstallDir(standaloneChannel, { homeDir })!
+    const workerDir = join(standaloneInstallDir, 'worker')
+    mkdirSync(workerDir, { recursive: true, mode: 0o700 })
+    writeFileSync(join(workerDir, `active-${String(process.pid)}--launch-1-uuid`), '', 'utf8')
+    const standaloneStatePath = resolveOtaStatePath(standaloneChannel, { homeDir })!
+    writeOtaResultFixture(standaloneStatePath, {
+      checkedAt: Date.now(),
+      status: 'deferred',
+      latestVersion: '9.9.9',
+    })
 
-    const relaunchCalls: Array<readonly string[]> = []
-    let activeDuringRun = false
     const term = new VirtualTerminal({ columns: 120, rows: 30 })
 
     const liveDriver: CliDriver = {
@@ -1621,7 +1635,6 @@ console.log(JSON.stringify({ type: 'text', text: 'Done.' }))
         return { available: true, version: '1.0.0' }
       },
       async start(options) {
-        activeDuringRun = hasLiveActiveRuns({ homeDir })
         const queue = new AsyncEventQueue<AgentTurnEvent>()
         const sessionId = options.resumeSessionId ?? `sess-${options.agentId}`
         const handle: AgentSessionHandle = {
@@ -1646,22 +1659,13 @@ console.log(JSON.stringify({ type: 'text', text: 'Done.' }))
       homeDir,
       terminal: term,
       isInteractiveTty: true,
-      env: { SPRAWL_NO_AUTO_UPDATE: '1' },
-      updateChannelInfo: { channel: 'standalone', binaryPath: '/usr/local/bin/sprawl' },
+      env: {},
+      updateChannelInfo: standaloneChannel,
       detectAvailable: () => ['agy'],
       drivers: fakeDrivers,
       runIdFactory: () => runId,
       watchdog: { intervalMs: 50 },
       stopGraceMs: 100,
-      relaunchExecutable: async (args, opts) => {
-        expect(hasLiveActiveRuns({ homeDir })).toBe(false)
-        expect(opts?.channelInfo).toEqual({
-          channel: 'standalone',
-          binaryPath: '/usr/local/bin/sprawl',
-        })
-        relaunchCalls.push(args)
-        return 7
-      },
       onOrchestratorCreated: (orchestrator) => {
         orchestrator.onEvent((event) => {
           if (event.type === 'agent_spawned' && event.agent.id === 'a0') {
@@ -1674,10 +1678,9 @@ console.log(JSON.stringify({ type: 'text', text: 'Done.' }))
       },
     })
 
-    expect(activeDuringRun).toBe(true)
-    expect(hasLiveActiveRuns({ homeDir })).toBe(false)
-    expect(relaunchCalls).toEqual([['resume', runId]])
-    expect(res.exitCode).toBe(7)
+    expect(res.exitCode).toBe(0)
+    expect(res.stdout).toContain(`sprawl resume ${runId}`)
+    expect(res.stdout).toContain('finish installing sprawl v9.9.9')
 
     // Verify SQLite WAL was flushed cleanly and run remains resumable by `sprawl resume <run-id>`
     const runDir = resolveRunDirectory(runId, { cwd: workDir, homeDir })
@@ -1690,25 +1693,20 @@ console.log(JSON.stringify({ type: 'text', text: 'Done.' }))
     }
   }, 15_000)
 
-  it('relaunches sprawl resume <run-id> cleanly on U reload from a completed run in post-completion TUI', async () => {
+  it('exits cleanly with sprawl resume <run-id> on U reload from a completed run in post-completion TUI and reopens cleanly on resume', async () => {
     const root = makeTempDir('sprawl-runner-post-reload-')
     const workDir = join(root, 'workspace')
     const homeDir = join(root, 'home')
     mkdirSync(workDir, { recursive: true })
     mkdirSync(homeDir, { recursive: true })
 
-    writeUpdateState(
-      {
-        last_checked_at: new Date().toISOString(),
-        latest_version: '9.9.9',
-        staged_version: '9.9.9',
-        channel: 'npm',
-        last_error: null,
-      },
-      homeDir,
-    )
+    const npmStatePath = resolveOtaStatePath({ channel: 'npm' }, { homeDir })!
+    writeOtaResultFixture(npmStatePath, {
+      checkedAt: Date.now(),
+      status: 'updated',
+      latestVersion: '9.9.9',
+    })
 
-    const relaunchCalls: Array<readonly string[]> = []
     const term = new VirtualTerminal({ columns: 120, rows: 30 })
 
     const completingDriver: CliDriver = {
@@ -1752,11 +1750,6 @@ console.log(JSON.stringify({ type: 'text', text: 'Done.' }))
       runIdFactory: () => runId,
       watchdog: { intervalMs: 50 },
       stopGraceMs: 100,
-      relaunchExecutable: async (args) => {
-        expect(hasLiveActiveRuns({ homeDir })).toBe(false)
-        relaunchCalls.push(args)
-        return 0
-      },
       onOrchestratorCreated: (orchestrator) => {
         orchestrator.onEvent((event) => {
           if (event.type === 'lead_waiting_human') {
@@ -1769,14 +1762,11 @@ console.log(JSON.stringify({ type: 'text', text: 'Done.' }))
       },
     })
 
-    expect(relaunchCalls).toEqual([['resume', runId]])
     expect(res.exitCode).toBe(0)
-    expect(hasLiveActiveRuns({ homeDir })).toBe(false)
+    expect(res.stdout).toContain(`sprawl resume ${runId}`)
 
-    // Verify enterPostCompletion releases active-runs while idle and supports U reload
+    // Verify enterPostCompletion supports U reload cleanly
     const postTerm = new VirtualTerminal({ columns: 120, rows: 30 })
-    const postRelaunchCalls: Array<readonly string[]> = []
-    let activeWhileIdleInPostCompletion = true
     const failingDriver: CliDriver = {
       kind: 'agy',
       async checkAvailable() {
@@ -1805,7 +1795,7 @@ console.log(JSON.stringify({ type: 'text', text: 'Done.' }))
       },
     }
     const postRunId = 'run-reload-post-idle-2'
-    const postRes = await runCli(['run', 'Verify idle post-completion active-runs release'], {
+    const postRes = await runCli(['run', 'Verify idle post-completion reload exit'], {
       cwd: workDir,
       homeDir,
       terminal: postTerm,
@@ -1817,15 +1807,10 @@ console.log(JSON.stringify({ type: 'text', text: 'Done.' }))
       runIdFactory: () => postRunId,
       watchdog: { intervalMs: 50 },
       stopGraceMs: 100,
-      relaunchExecutable: async (args) => {
-        postRelaunchCalls.push(args)
-        return 0
-      },
       onOrchestratorCreated: (orchestrator) => {
         orchestrator.onEvent((event) => {
           if (event.type === 'run_finished') {
             setTimeout(() => {
-              activeWhileIdleInPostCompletion = hasLiveActiveRuns({ homeDir })
               postTerm.sendInput('\t')
               postTerm.sendInput('U')
             }, 40)
@@ -1834,13 +1819,11 @@ console.log(JSON.stringify({ type: 'text', text: 'Done.' }))
       },
     })
 
-    expect(activeWhileIdleInPostCompletion).toBe(false)
-    expect(postRelaunchCalls).toEqual([['resume', postRunId]])
     expect(postRes.exitCode).toBe(0)
-    expect(hasLiveActiveRuns({ homeDir })).toBe(false)
+    expect(postRes.stdout).toContain(`sprawl resume ${postRunId}`)
 
-    // End-to-end U reload on a completed run: relaunchExecutable invokes real runCli(['resume', id])
-    // and hydrates post-completion cleanly without INVALID_STATE (exit 0 on quit).
+    // End-to-end U reload on a completed run: first exits cleanly with `sprawl resume <id>`,
+    // and subsequent `runCli(['resume', id])` hydrates post-completion cleanly without INVALID_STATE.
     const completedRunId = 'run-reload-completed-e2e'
     const completedDir = resolveRunDirectory(completedRunId, { cwd: workDir, homeDir })
     const completedStore = SprawlStore.openForRunDir(completedDir)
@@ -1903,8 +1886,6 @@ console.log(JSON.stringify({ type: 'text', text: 'Done.' }))
 
     const reloadTerm1 = new VirtualTerminal({ columns: 120, rows: 30 })
     const reloadTerm2 = new VirtualTerminal({ columns: 120, rows: 30 })
-    let reloadedPostCompletionActive = false
-    let reloadedStderr = ''
     const completedReloadRes = await runCli(['resume', completedRunId], {
       cwd: workDir,
       homeDir,
@@ -1914,33 +1895,9 @@ console.log(JSON.stringify({ type: 'text', text: 'Done.' }))
       updateChannelInfo: { channel: 'npm' },
       detectAvailable: () => ['agy'],
       drivers: fakeDrivers,
-      relaunchExecutable: async (args) => {
-        expect(args).toEqual(['resume', completedRunId])
-        expect(hasLiveActiveRuns({ homeDir })).toBe(false)
-        const childRes = await runCli(args, {
-          cwd: workDir,
-          homeDir,
-          terminal: reloadTerm2,
-          isInteractiveTty: true,
-          env: { SPRAWL_NO_AUTO_UPDATE: '1' },
-          updateChannelInfo: { channel: 'npm' },
-          detectAvailable: () => ['agy'],
-          drivers: fakeDrivers,
-          onTuiCreated: (bridge) => {
-            setTimeout(() => {
-              reloadedPostCompletionActive = bridge.isPostCompletionActive()
-              reloadTerm2.sendInput('\t')
-              reloadTerm2.sendInput('q')
-            }, 40)
-          },
-        })
-        reloadedStderr = childRes.stderr
-        return childRes.exitCode
-      },
       onTuiCreated: (bridge) => {
         setTimeout(() => {
           expect(bridge.isPostCompletionActive()).toBe(true)
-          expect(hasLiveActiveRuns({ homeDir })).toBe(false)
           reloadTerm1.sendInput('\t')
           reloadTerm1.sendInput('U')
         }, 40)
@@ -1949,9 +1906,30 @@ console.log(JSON.stringify({ type: 'text', text: 'Done.' }))
 
     expect(completedReloadRes.exitCode).toBe(0)
     expect(completedReloadRes.stderr).toBe('')
+    expect(completedReloadRes.stdout).toContain(`sprawl resume ${completedRunId}`)
+
+    let reloadedPostCompletionActive = false
+    const resumedAfterReload = await runCli(['resume', completedRunId], {
+      cwd: workDir,
+      homeDir,
+      terminal: reloadTerm2,
+      isInteractiveTty: true,
+      env: { SPRAWL_NO_AUTO_UPDATE: '1' },
+      updateChannelInfo: { channel: 'npm' },
+      detectAvailable: () => ['agy'],
+      drivers: fakeDrivers,
+      onTuiCreated: (bridge) => {
+        setTimeout(() => {
+          reloadedPostCompletionActive = bridge.isPostCompletionActive()
+          reloadTerm2.sendInput('\t')
+          reloadTerm2.sendInput('q')
+        }, 40)
+      },
+    })
+
+    expect(resumedAfterReload.exitCode).toBe(0)
+    expect(resumedAfterReload.stderr).toBe('')
     expect(reloadedPostCompletionActive).toBe(true)
-    expect(reloadedStderr).toBe('')
-    expect(hasLiveActiveRuns({ homeDir })).toBe(false)
 
     // Failed terminal run also reopens cleanly in interactive post-completion without INVALID_STATE
     const failedReloadTerm = new VirtualTerminal({ columns: 120, rows: 30 })

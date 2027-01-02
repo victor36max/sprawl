@@ -1,58 +1,26 @@
 import path from 'node:path'
 import { applyUpdate, checkUpdate, type InstallChannel, type UpdateResult } from 'cli-ota'
+import { STANDALONE_VERIFY_ARGS } from './auto'
 import {
   detectInstallChannel,
   SPRAWL_OTA_PRODUCT,
   type DetectInstallChannelOptions,
   type InstallChannelDetection,
 } from './channel'
+import { runPackageManagerCommand, type RunPackageManagerFn } from './process'
+import { resolveOtaPublicKey } from './public-key'
 import {
-  relaunchUpdatedExecutable,
-  resolveRelaunchInvocation,
-  runPackageManagerCommand,
-  type PackageManagerRunResult,
-  type RelaunchExecutableFn,
-  type RunPackageManagerFn,
-  type RunPackageManagerOptions,
-} from './process'
-import {
+  acquireExplicitUpdateLock,
   formatOtaTmpConflictGuidance,
-  hasLiveActiveRuns,
+  hasActiveCliOtaWorker,
+  hasOtherLiveCliOtaSessions,
   isBinaryDirWritable,
   isOtaTmpConflictError,
-  isSemverAtLeast,
-  isSemverNewer,
   isUpdatableChannel,
-  readUpdateState,
-  resolvePassiveUpdateNotice,
-  withUpdateLock,
-  writeUpdateState,
-  type PassiveUpdateNotice,
-  type UpdateState,
+  resolveOtaInstallDir,
 } from './state'
 
-export {
-  isUpdatableChannel,
-  relaunchUpdatedExecutable,
-  resolveRelaunchInvocation,
-  runPackageManagerCommand,
-  type PackageManagerRunResult,
-  type RelaunchExecutableFn,
-  type RunPackageManagerFn,
-  type RunPackageManagerOptions,
-}
-
-export const UPDATE_CHECK_INTERVAL_MS = 4 * 60 * 60 * 1000
 const DEFAULT_PM_COMMAND_TIMEOUT_MS = 120_000
-
-const AUTO_UPDATE_BLOCKED_COMMANDS = new Set([
-  'ctl',
-  'status',
-  'inspect',
-  'update',
-  'doctor',
-  'version',
-])
 
 export type UpdateExecutionStatus =
   | 'current'
@@ -77,21 +45,17 @@ export interface UpdateExecutionResult {
   readonly otaTmpPath?: string
 }
 
-export interface AutoUpdateGateOptions {
-  readonly env?: Readonly<Record<string, string | undefined>>
-  readonly isTty?: boolean
-  readonly headless?: boolean
-  readonly command?: string
-  readonly channel?: InstallChannel
-}
-
 export interface ExecuteUpdateOptions {
   readonly currentVersion: string
-  readonly mode: 'check' | 'background' | 'explicit'
+  readonly mode: 'check' | 'explicit'
   readonly homeDir?: string
+  readonly cacheDir?: string
+  readonly statePath?: string
   readonly env?: Readonly<Record<string, string | undefined>>
   readonly platform?: NodeJS.Platform
   readonly arch?: string
+  readonly publicKey?: string
+  readonly verifyArgs?: readonly string[]
   readonly channelInfo?: InstallChannelDetection
   readonly detectChannelOptions?: DetectInstallChannelOptions
   readonly fetchImpl?: typeof fetch
@@ -101,65 +65,11 @@ export interface ExecuteUpdateOptions {
   readonly isDirWritableFn?: (binaryPath: string) => boolean
   readonly canApplyFn?: () => boolean | Promise<boolean>
   readonly isProcessAlive?: (pid: number) => boolean
+  readonly currentPid?: number
   readonly nowMs?: () => number
   readonly timeoutMs?: number
   readonly signal?: AbortSignal
   readonly killGraceMs?: number
-}
-
-export interface BackgroundUpdateCheckOptions
-  extends Omit<ExecuteUpdateOptions, 'mode'>, AutoUpdateGateOptions {
-  readonly force?: boolean
-  readonly checkIntervalMs?: number
-}
-
-function isTruthyEnvFlag(value: string | undefined): boolean {
-  if (value === undefined) {
-    return false
-  }
-  const normalized = value.trim().toLowerCase()
-  return normalized === '1' || normalized === 'true' || normalized === 'yes'
-}
-
-export function isAutoUpdateDisabledByEnv(
-  env: Readonly<Record<string, string | undefined>> = process.env,
-): boolean {
-  return isTruthyEnvFlag(env['SPRAWL_NO_AUTO_UPDATE']) || isTruthyEnvFlag(env['CI'])
-}
-
-export function shouldAutoCheckUpdate(options: AutoUpdateGateOptions = {}): boolean {
-  const env = options.env ?? process.env
-  if (isAutoUpdateDisabledByEnv(env)) {
-    return false
-  }
-  if (options.headless === true) {
-    return false
-  }
-  if (options.isTty !== true) {
-    return false
-  }
-  if (options.command !== undefined && AUTO_UPDATE_BLOCKED_COMMANDS.has(options.command)) {
-    return false
-  }
-  if (options.channel !== undefined && !isUpdatableChannel(options.channel)) {
-    return false
-  }
-  return true
-}
-
-export function isUpdateCheckDue(
-  state: UpdateState,
-  nowMs: number = Date.now(),
-  intervalMs: number = UPDATE_CHECK_INTERVAL_MS,
-): boolean {
-  if (state.last_checked_at === null) {
-    return true
-  }
-  const lastMs = Date.parse(state.last_checked_at)
-  if (Number.isNaN(lastMs)) {
-    return true
-  }
-  return nowMs - lastMs >= intervalMs
 }
 
 function createAbortableFetch(
@@ -194,47 +104,6 @@ function buildReleaseDownloadHint(latestVersion: string, asset?: string): string
 
 function formatErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
-}
-
-function mergeUpdatedState(
-  previous: UpdateState,
-  patch: Partial<UpdateState>,
-  currentVersion: string,
-): UpdateState {
-  const channelChanged = patch.channel !== undefined && patch.channel !== previous.channel
-  const baseLatest = channelChanged ? null : previous.latest_version
-  const baseStaged = channelChanged ? null : previous.staged_version
-  const baseError = channelChanged ? null : previous.last_error
-
-  const next: UpdateState = {
-    last_checked_at:
-      patch.last_checked_at !== undefined ? patch.last_checked_at : previous.last_checked_at,
-    latest_version: patch.latest_version !== undefined ? patch.latest_version : baseLatest,
-    staged_version: patch.staged_version !== undefined ? patch.staged_version : baseStaged,
-    channel: patch.channel !== undefined ? patch.channel : previous.channel,
-    last_error: patch.last_error !== undefined ? patch.last_error : baseError,
-  }
-  if (next.staged_version !== null && !isSemverNewer(next.staged_version, currentVersion)) {
-    return {
-      ...next,
-      staged_version: null,
-    }
-  }
-  return next
-}
-
-function persistStateSafely(
-  homeDir: string | undefined,
-  currentVersion: string,
-  patch: Partial<UpdateState>,
-): void {
-  try {
-    const previous = readUpdateState(homeDir)
-    const next = mergeUpdatedState(previous, patch, currentVersion)
-    writeUpdateState(next, homeDir)
-  } catch {
-    // State persistence failures should never crash interactive CLI commands.
-  }
 }
 
 function isSignalAborted(signal: AbortSignal | undefined): boolean {
@@ -303,6 +172,74 @@ function mapCheckOnlyResult(
   }
 }
 
+type CheckedOutcome =
+  | { readonly kind: 'done'; readonly result: UpdateExecutionResult }
+  | { readonly kind: 'update'; readonly checkRes: UpdateResult }
+
+async function runCheckedDiscovery(params: {
+  readonly checkFn: typeof checkUpdate
+  readonly channel: InstallChannel
+  readonly currentVersion: string
+  readonly binaryPath?: string
+  readonly platform: NodeJS.Platform
+  readonly arch: string
+  readonly fetchImpl?: typeof fetch
+  readonly timeoutMs?: number
+  readonly signal?: AbortSignal
+}): Promise<CheckedOutcome> {
+  try {
+    const checkRes = await params.checkFn({
+      ...SPRAWL_OTA_PRODUCT,
+      currentVersion: params.currentVersion,
+      channel: params.channel,
+      ...(params.binaryPath !== undefined ? { binaryPath: params.binaryPath } : {}),
+      platform: params.platform,
+      arch: params.arch,
+      ...(params.fetchImpl !== undefined ? { fetchImpl: params.fetchImpl } : {}),
+      ...(params.timeoutMs !== undefined ? { timeoutMs: params.timeoutMs } : {}),
+    })
+    if (isSignalAborted(params.signal)) {
+      return { kind: 'done', result: buildAbortedResult(params.channel, params.currentVersion) }
+    }
+    if (checkRes.status === 'current') {
+      return {
+        kind: 'done',
+        result: {
+          status: 'current',
+          channel: params.channel,
+          currentVersion: params.currentVersion,
+          latestVersion: checkRes.latestVersion ?? params.currentVersion,
+        },
+      }
+    }
+    if (checkRes.status === 'skipped') {
+      return {
+        kind: 'done',
+        result: {
+          status: 'skipped',
+          channel: params.channel,
+          currentVersion: params.currentVersion,
+          ...(checkRes.reason !== undefined ? { reason: checkRes.reason } : {}),
+        },
+      }
+    }
+    return { kind: 'update', checkRes }
+  } catch (error) {
+    if (isSignalAborted(params.signal)) {
+      return { kind: 'done', result: buildAbortedResult(params.channel, params.currentVersion) }
+    }
+    return {
+      kind: 'done',
+      result: {
+        status: 'error',
+        channel: params.channel,
+        currentVersion: params.currentVersion,
+        reason: formatErrorMessage(error),
+      },
+    }
+  }
+}
+
 export async function executeUpdateOperation(
   options: ExecuteUpdateOptions,
 ): Promise<UpdateExecutionResult> {
@@ -339,38 +276,27 @@ export async function executeUpdateOperation(
         reason: channelInfo.reason ?? `Automatic updates are disabled for "${channel}" installs.`,
       }
     }
-    try {
-      const result = await checkFn({
-        ...SPRAWL_OTA_PRODUCT,
-        currentVersion: options.currentVersion,
-        channel,
-        ...(binaryPath !== undefined ? { binaryPath } : {}),
-        platform,
-        arch,
-        ...(fetchImpl !== undefined ? { fetchImpl } : {}),
-        ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
-      })
-      if (isSignalAborted(options.signal)) {
-        return buildAbortedResult(channel, options.currentVersion)
-      }
-      return mapCheckOnlyResult(result, channel, options.currentVersion)
-    } catch (error) {
-      if (isSignalAborted(options.signal)) {
-        return buildAbortedResult(channel, options.currentVersion)
-      }
-      return {
-        status: 'error',
-        channel,
-        currentVersion: options.currentVersion,
-        reason: formatErrorMessage(error),
-      }
+    const discovery = await runCheckedDiscovery({
+      checkFn,
+      channel,
+      currentVersion: options.currentVersion,
+      ...(binaryPath !== undefined ? { binaryPath } : {}),
+      platform,
+      arch,
+      ...(fetchImpl !== undefined ? { fetchImpl } : {}),
+      ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+      ...(options.signal !== undefined ? { signal: options.signal } : {}),
+    })
+    if (discovery.kind === 'done') {
+      return discovery.result
     }
+    return mapCheckOnlyResult(discovery.checkRes, channel, options.currentVersion)
   }
 
   // Non-updatable channels never mutate anything
   if (!isUpdatableChannel(channel)) {
     return {
-      status: channel === 'unknown' && options.mode === 'explicit' ? 'manual_required' : 'skipped',
+      status: channel === 'unknown' ? 'manual_required' : 'skipped',
       channel,
       currentVersion: options.currentVersion,
       reason: channelInfo.reason ?? `Cannot auto-update sprawl installed via "${channel}".`,
@@ -383,630 +309,66 @@ export async function executeUpdateOperation(
     }
   }
 
-  const lockResult = await withUpdateLock(
-    async (): Promise<UpdateExecutionResult> => {
-      if (isSignalAborted(options.signal)) {
-        return buildAbortedResult(channel, options.currentVersion)
-      }
+  // Windows standalone: read-only checkUpdate only, never mutates or locks
+  if (channel === 'standalone' && platform === 'win32') {
+    const discovery = await runCheckedDiscovery({
+      checkFn,
+      channel: 'standalone',
+      currentVersion: options.currentVersion,
+      platform,
+      arch,
+      ...(fetchImpl !== undefined ? { fetchImpl } : {}),
+      ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+      ...(options.signal !== undefined ? { signal: options.signal } : {}),
+    })
+    if (discovery.kind === 'done') {
+      return discovery.result
+    }
+    const { checkRes } = discovery
+    const latestVersion = checkRes.latestVersion ?? options.currentVersion
+    return {
+      status: 'manual_required',
+      channel,
+      currentVersion: options.currentVersion,
+      latestVersion,
+      ...(checkRes.asset !== undefined ? { asset: checkRes.asset } : {}),
+      reason: checkRes.reason ?? 'Replace the Windows executable manually',
+      manualHint: buildReleaseDownloadHint(latestVersion, checkRes.asset),
+    }
+  }
 
-      const checkedAt = new Date(nowMs()).toISOString()
-      const existingState = readUpdateState(options.homeDir)
-      const alreadyStagedVersion =
-        options.mode === 'background' &&
-        existingState.channel === channel &&
-        existingState.staged_version !== null &&
-        isSemverNewer(existingState.staged_version, options.currentVersion)
-          ? existingState.staged_version
-          : null
+  if (channel === 'standalone' && binaryPath === undefined) {
+    return {
+      status: 'manual_required',
+      channel,
+      currentVersion: options.currentVersion,
+      reason: 'Could not determine standalone binary path',
+      manualHint: `Download the latest release from https://github.com/${SPRAWL_OTA_PRODUCT.repo}/releases`,
+    }
+  }
 
-      // Windows standalone: checkUpdate only, never attempt binary replacement
-      if (channel === 'standalone' && platform === 'win32') {
-        try {
-          const checkRes = await checkFn({
-            ...SPRAWL_OTA_PRODUCT,
-            currentVersion: options.currentVersion,
-            channel: 'standalone',
-            platform,
-            arch,
-            ...(fetchImpl !== undefined ? { fetchImpl } : {}),
-            ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
-          })
-          if (checkRes.status === 'current') {
-            persistStateSafely(options.homeDir, options.currentVersion, {
-              last_checked_at: checkedAt,
-              latest_version: checkRes.latestVersion ?? options.currentVersion,
-              channel,
-              last_error: null,
-            })
-            return {
-              status: 'current',
-              channel,
-              currentVersion: options.currentVersion,
-              latestVersion: checkRes.latestVersion ?? options.currentVersion,
-            }
-          }
-          if (checkRes.status === 'skipped') {
-            return {
-              status: 'skipped',
-              channel,
-              currentVersion: options.currentVersion,
-              ...(checkRes.reason !== undefined ? { reason: checkRes.reason } : {}),
-            }
-          }
-          const latestVersion = checkRes.latestVersion ?? options.currentVersion
-          persistStateSafely(options.homeDir, options.currentVersion, {
-            last_checked_at: checkedAt,
-            latest_version: latestVersion,
-            channel,
-            last_error: null,
-          })
-          return {
-            status: 'manual_required',
-            channel,
-            currentVersion: options.currentVersion,
-            latestVersion,
-            ...(checkRes.asset !== undefined ? { asset: checkRes.asset } : {}),
-            reason: checkRes.reason ?? 'Replace the Windows executable manually',
-            manualHint: buildReleaseDownloadHint(latestVersion, checkRes.asset),
-          }
-        } catch (error) {
-          if (isSignalAborted(options.signal)) {
-            return buildAbortedResult(channel, options.currentVersion)
-          }
-          const message = formatErrorMessage(error)
-          persistStateSafely(options.homeDir, options.currentVersion, {
-            last_checked_at: checkedAt,
-            channel,
-            last_error: message,
-          })
-          return {
-            status: 'error',
-            channel,
-            currentVersion: options.currentVersion,
-            reason: message,
-          }
-        }
-      }
-
-      // POSIX standalone: writability pre-check -> short-circuit if already staged -> cli-ota.applyUpdate
-      if (channel === 'standalone') {
-        if (binaryPath === undefined) {
-          return {
-            status: 'manual_required',
-            channel,
-            currentVersion: options.currentVersion,
-            reason: 'Could not determine standalone binary path',
-            manualHint: `Download the latest release from https://github.com/${SPRAWL_OTA_PRODUCT.repo}/releases`,
-          }
-        }
-
-        if (!isDirWritable(binaryPath)) {
-          try {
-            const checkRes = await checkFn({
-              ...SPRAWL_OTA_PRODUCT,
-              currentVersion: options.currentVersion,
-              channel: 'standalone',
-              binaryPath,
-              platform,
-              arch,
-              ...(fetchImpl !== undefined ? { fetchImpl } : {}),
-              ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
-            })
-            if (checkRes.status === 'current') {
-              persistStateSafely(options.homeDir, options.currentVersion, {
-                last_checked_at: checkedAt,
-                latest_version: checkRes.latestVersion ?? options.currentVersion,
-                channel,
-                last_error: null,
-              })
-              return {
-                status: 'current',
-                channel,
-                currentVersion: options.currentVersion,
-                latestVersion: checkRes.latestVersion ?? options.currentVersion,
-              }
-            }
-            if (checkRes.status === 'skipped') {
-              return {
-                status: 'skipped',
-                channel,
-                currentVersion: options.currentVersion,
-                ...(checkRes.reason !== undefined ? { reason: checkRes.reason } : {}),
-              }
-            }
-            const latestVersion = checkRes.latestVersion
-            const dirPath = path.dirname(binaryPath)
-            const reason = `Install directory "${dirPath}" is not writable.`
-            const manualHint =
-              latestVersion !== undefined
-                ? `${reason} ${buildReleaseDownloadHint(latestVersion, checkRes.asset)}`
-                : `${reason} Update permissions or re-install sprawl manually.`
-            persistStateSafely(options.homeDir, options.currentVersion, {
-              last_checked_at: checkedAt,
-              ...(latestVersion !== undefined ? { latest_version: latestVersion } : {}),
-              channel,
-              last_error: reason,
-            })
-            return {
-              status: 'manual_required',
-              channel,
-              currentVersion: options.currentVersion,
-              ...(latestVersion !== undefined ? { latestVersion } : {}),
-              ...(checkRes.asset !== undefined ? { asset: checkRes.asset } : {}),
-              reason,
-              manualHint,
-            }
-          } catch (error) {
-            if (isSignalAborted(options.signal)) {
-              return buildAbortedResult(channel, options.currentVersion)
-            }
-            const message = formatErrorMessage(error)
-            persistStateSafely(options.homeDir, options.currentVersion, {
-              last_checked_at: checkedAt,
-              channel,
-              last_error: message,
-            })
-            return {
-              status: 'error',
-              channel,
-              currentVersion: options.currentVersion,
-              reason: message,
-            }
-          }
-        }
-
-        // Avoid re-downloading/re-swapping an already-staged version on periodic 4h checks
-        if (alreadyStagedVersion !== null) {
-          try {
-            const checkRes = await checkFn({
-              ...SPRAWL_OTA_PRODUCT,
-              currentVersion: options.currentVersion,
-              channel: 'standalone',
-              binaryPath,
-              platform,
-              arch,
-              ...(fetchImpl !== undefined ? { fetchImpl } : {}),
-              ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
-            })
-            if (checkRes.status === 'current') {
-              persistStateSafely(options.homeDir, options.currentVersion, {
-                last_checked_at: checkedAt,
-                latest_version: checkRes.latestVersion ?? options.currentVersion,
-                staged_version: null,
-                channel,
-                last_error: null,
-              })
-              return {
-                status: 'current',
-                channel,
-                currentVersion: options.currentVersion,
-                latestVersion: checkRes.latestVersion ?? options.currentVersion,
-              }
-            }
-            if (checkRes.status === 'skipped') {
-              return {
-                status: 'skipped',
-                channel,
-                currentVersion: options.currentVersion,
-                ...(checkRes.reason !== undefined ? { reason: checkRes.reason } : {}),
-              }
-            }
-            if (
-              checkRes.latestVersion !== undefined &&
-              isSemverAtLeast(alreadyStagedVersion, checkRes.latestVersion)
-            ) {
-              persistStateSafely(options.homeDir, options.currentVersion, {
-                last_checked_at: checkedAt,
-                latest_version: alreadyStagedVersion,
-                staged_version: alreadyStagedVersion,
-                channel,
-                last_error: null,
-              })
-              return {
-                status: 'updated',
-                channel,
-                currentVersion: options.currentVersion,
-                latestVersion: alreadyStagedVersion,
-                stagedVersion: alreadyStagedVersion,
-                ...(checkRes.asset !== undefined ? { asset: checkRes.asset } : {}),
-                reason: `v${alreadyStagedVersion} is already staged and ready to reload`,
-              }
-            }
-          } catch (error) {
-            if (isSignalAborted(options.signal)) {
-              return buildAbortedResult(channel, options.currentVersion)
-            }
-            const message = formatErrorMessage(error)
-            persistStateSafely(options.homeDir, options.currentVersion, {
-              last_checked_at: checkedAt,
-              channel,
-              last_error: message,
-            })
-            return {
-              status: 'error',
-              channel,
-              currentVersion: options.currentVersion,
-              reason: message,
-            }
-          }
-        }
-
-        const baseCanApply =
-          options.canApplyFn ??
-          (() =>
-            !hasLiveActiveRuns({
-              ...(options.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
-              ...(options.isProcessAlive !== undefined
-                ? { isProcessAlive: options.isProcessAlive }
-                : {}),
-            }))
-        const canApply = () => (isSignalAborted(options.signal) ? false : baseCanApply())
-
-        // Pre-check idle status before invoking cli-ota.applyUpdate so active runs do not
-        // download and verify the full binary only to defer (canApply is still passed for TOCTOU).
-        if (options.applyUpdateFn === undefined && !(await canApply())) {
-          if (isSignalAborted(options.signal)) {
-            return buildAbortedResult(channel, options.currentVersion)
-          }
-          try {
-            const checkRes = await checkFn({
-              ...SPRAWL_OTA_PRODUCT,
-              currentVersion: options.currentVersion,
-              channel: 'standalone',
-              binaryPath,
-              platform,
-              arch,
-              ...(fetchImpl !== undefined ? { fetchImpl } : {}),
-              ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
-            })
-            if (isSignalAborted(options.signal)) {
-              return buildAbortedResult(channel, options.currentVersion)
-            }
-            if (checkRes.status === 'current') {
-              persistStateSafely(options.homeDir, options.currentVersion, {
-                last_checked_at: checkedAt,
-                latest_version: checkRes.latestVersion ?? options.currentVersion,
-                channel,
-                last_error: null,
-              })
-              return {
-                status: 'current',
-                channel,
-                currentVersion: options.currentVersion,
-                latestVersion: checkRes.latestVersion ?? options.currentVersion,
-              }
-            }
-            if (checkRes.status === 'skipped') {
-              return {
-                status: 'skipped',
-                channel,
-                currentVersion: options.currentVersion,
-                ...(checkRes.reason !== undefined ? { reason: checkRes.reason } : {}),
-              }
-            }
-            const latestVersion = checkRes.latestVersion
-            // Leave last_checked_at unchanged on deferred so open-TUI polling stages once idle.
-            persistStateSafely(options.homeDir, options.currentVersion, {
-              ...(latestVersion !== undefined ? { latest_version: latestVersion } : {}),
-              channel,
-              last_error: null,
-            })
-            return {
-              status: 'deferred',
-              channel,
-              currentVersion: options.currentVersion,
-              ...(latestVersion !== undefined ? { latestVersion } : {}),
-              ...(checkRes.asset !== undefined ? { asset: checkRes.asset } : {}),
-              reason: 'Active sprawl runs are currently in progress',
-            }
-          } catch (error) {
-            if (isSignalAborted(options.signal)) {
-              return buildAbortedResult(channel, options.currentVersion)
-            }
-            const message = formatErrorMessage(error)
-            persistStateSafely(options.homeDir, options.currentVersion, {
-              last_checked_at: checkedAt,
-              channel,
-              last_error: message,
-            })
-            return {
-              status: 'error',
-              channel,
-              currentVersion: options.currentVersion,
-              reason: message,
-            }
-          }
-        }
-
-        try {
-          const applied = await applyFn({
-            ...SPRAWL_OTA_PRODUCT,
-            currentVersion: options.currentVersion,
-            channel: 'standalone',
-            binaryPath,
-            platform,
-            arch,
-            canApply,
-            ...(fetchImpl !== undefined ? { fetchImpl } : {}),
-            ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
-          })
-
-          if (isSignalAborted(options.signal)) {
-            return buildAbortedResult(channel, options.currentVersion)
-          }
-
-          if (applied.status === 'current') {
-            persistStateSafely(options.homeDir, options.currentVersion, {
-              last_checked_at: checkedAt,
-              latest_version: applied.latestVersion ?? options.currentVersion,
-              channel,
-              last_error: null,
-            })
-            return {
-              status: 'current',
-              channel,
-              currentVersion: options.currentVersion,
-              latestVersion: applied.latestVersion ?? options.currentVersion,
-            }
-          }
-
-          if (applied.status === 'updated') {
-            const latestVersion = applied.latestVersion ?? options.currentVersion
-            persistStateSafely(options.homeDir, options.currentVersion, {
-              last_checked_at: checkedAt,
-              latest_version: latestVersion,
-              staged_version: latestVersion,
-              channel,
-              last_error: null,
-            })
-            return {
-              status: 'updated',
-              channel,
-              currentVersion: options.currentVersion,
-              latestVersion,
-              stagedVersion: latestVersion,
-              ...(applied.asset !== undefined ? { asset: applied.asset } : {}),
-            }
-          }
-
-          if (applied.status === 'deferred') {
-            const latestVersion = applied.latestVersion
-            // Leave last_checked_at unchanged on deferred so open-TUI polling stages once idle.
-            persistStateSafely(options.homeDir, options.currentVersion, {
-              ...(latestVersion !== undefined ? { latest_version: latestVersion } : {}),
-              channel,
-              last_error: null,
-            })
-            return {
-              status: 'deferred',
-              channel,
-              currentVersion: options.currentVersion,
-              ...(latestVersion !== undefined ? { latestVersion } : {}),
-              ...(applied.asset !== undefined ? { asset: applied.asset } : {}),
-              reason: applied.reason ?? 'Active sprawl runs are currently in progress',
-            }
-          }
-
-          if (applied.status === 'skipped') {
-            return {
-              status: 'skipped',
-              channel,
-              currentVersion: options.currentVersion,
-              ...(applied.reason !== undefined ? { reason: applied.reason } : {}),
-            }
-          }
-
-          const latestVersion = applied.latestVersion
-          persistStateSafely(options.homeDir, options.currentVersion, {
-            last_checked_at: checkedAt,
-            ...(latestVersion !== undefined ? { latest_version: latestVersion } : {}),
-            channel,
-            last_error: applied.reason ?? null,
-          })
-          return {
-            status: 'manual_required',
-            channel,
-            currentVersion: options.currentVersion,
-            ...(latestVersion !== undefined ? { latestVersion } : {}),
-            ...(applied.asset !== undefined ? { asset: applied.asset } : {}),
-            ...(applied.reason !== undefined ? { reason: applied.reason } : {}),
-            ...(latestVersion !== undefined
-              ? { manualHint: buildReleaseDownloadHint(latestVersion, applied.asset) }
-              : {}),
-          }
-        } catch (error) {
-          if (isSignalAborted(options.signal)) {
-            return buildAbortedResult(channel, options.currentVersion)
-          }
-          if (isOtaTmpConflictError(error, binaryPath)) {
-            const guidance = formatOtaTmpConflictGuidance(binaryPath)
-            const stagePath = `${binaryPath}.ota.tmp`
-            persistStateSafely(options.homeDir, options.currentVersion, {
-              last_checked_at: checkedAt,
-              channel,
-              last_error: guidance,
-            })
-            return {
-              status: 'manual_required',
-              channel,
-              currentVersion: options.currentVersion,
-              reason: `Leftover staging file blocked update (${stagePath})`,
-              manualHint: guidance,
-              otaTmpPath: stagePath,
-            }
-          }
-          const message = formatErrorMessage(error)
-          persistStateSafely(options.homeDir, options.currentVersion, {
-            last_checked_at: checkedAt,
-            channel,
-            last_error: message,
-          })
-          return {
-            status: 'error',
-            channel,
-            currentVersion: options.currentVersion,
-            reason: message,
-          }
-        }
-      }
-
-      // Verified global npm / bun / pnpm
-      try {
-        const checkRes = await checkFn({
-          ...SPRAWL_OTA_PRODUCT,
-          currentVersion: options.currentVersion,
-          channel,
-          platform,
-          arch,
-          ...(fetchImpl !== undefined ? { fetchImpl } : {}),
-          ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+  const installDir =
+    options.statePath !== undefined
+      ? path.dirname(options.statePath)
+      : resolveOtaInstallDir(channelInfo, {
+          ...(options.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
+          ...(options.cacheDir !== undefined ? { cacheDir: options.cacheDir } : {}),
         })
 
-        if (isSignalAborted(options.signal)) {
-          return buildAbortedResult(channel, options.currentVersion)
-        }
+  const explicitLockCacheDir =
+    options.cacheDir ??
+    (options.statePath !== undefined ? path.dirname(path.dirname(options.statePath)) : undefined)
 
-        if (checkRes.status === 'current') {
-          persistStateSafely(options.homeDir, options.currentVersion, {
-            last_checked_at: checkedAt,
-            latest_version: checkRes.latestVersion ?? options.currentVersion,
-            channel,
-            last_error: null,
-          })
-          return {
-            status: 'current',
-            channel,
-            currentVersion: options.currentVersion,
-            latestVersion: checkRes.latestVersion ?? options.currentVersion,
-          }
-        }
-
-        if (checkRes.status === 'skipped') {
-          return {
-            status: 'skipped',
-            channel,
-            currentVersion: options.currentVersion,
-            ...(checkRes.reason !== undefined ? { reason: checkRes.reason } : {}),
-          }
-        }
-
-        const latestVersion = checkRes.latestVersion
-        const pinnedCommand = checkRes.command
-        if (
-          checkRes.status !== 'manual' ||
-          latestVersion === undefined ||
-          pinnedCommand === undefined ||
-          pinnedCommand.length === 0
-        ) {
-          persistStateSafely(options.homeDir, options.currentVersion, {
-            last_checked_at: checkedAt,
-            ...(latestVersion !== undefined ? { latest_version: latestVersion } : {}),
-            channel,
-            last_error: null,
-          })
-          return {
-            status: 'manual_required',
-            channel,
-            currentVersion: options.currentVersion,
-            ...(latestVersion !== undefined ? { latestVersion } : {}),
-            ...(checkRes.reason !== undefined ? { reason: checkRes.reason } : {}),
-          }
-        }
-
-        // Avoid re-running global npm/bun/pnpm install when the same or newer version is already staged
-        if (alreadyStagedVersion !== null && isSemverAtLeast(alreadyStagedVersion, latestVersion)) {
-          persistStateSafely(options.homeDir, options.currentVersion, {
-            last_checked_at: checkedAt,
-            latest_version: alreadyStagedVersion,
-            staged_version: alreadyStagedVersion,
-            channel,
-            last_error: null,
-          })
-          return {
-            status: 'updated',
-            channel,
-            currentVersion: options.currentVersion,
-            latestVersion: alreadyStagedVersion,
-            stagedVersion: alreadyStagedVersion,
-            command: pinnedCommand,
-            reason: `v${alreadyStagedVersion} is already staged and ready to reload`,
-          }
-        }
-
-        const pmRes = await runPmFn(pinnedCommand, {
-          ...(options.env !== undefined ? { env: options.env } : {}),
-          timeoutMs: options.timeoutMs ?? DEFAULT_PM_COMMAND_TIMEOUT_MS,
-          ...(options.signal !== undefined ? { signal: options.signal } : {}),
-          ...(options.killGraceMs !== undefined ? { killGraceMs: options.killGraceMs } : {}),
-        })
-
-        if (isSignalAborted(options.signal)) {
-          return buildAbortedResult(channel, options.currentVersion)
-        }
-
-        if (pmRes.exitCode === 0) {
-          persistStateSafely(options.homeDir, options.currentVersion, {
-            last_checked_at: checkedAt,
-            latest_version: latestVersion,
-            staged_version: latestVersion,
-            channel,
-            last_error: null,
-          })
-          return {
-            status: 'updated',
-            channel,
-            currentVersion: options.currentVersion,
-            latestVersion,
-            stagedVersion: latestVersion,
-            command: pinnedCommand,
-          }
-        }
-
-        const failureDetail =
-          pmRes.stderr.trim() ||
-          pmRes.stdout.trim() ||
-          `Package manager exited with code ${String(pmRes.exitCode)}`
-        persistStateSafely(options.homeDir, options.currentVersion, {
-          last_checked_at: checkedAt,
-          latest_version: latestVersion,
-          channel,
-          last_error: failureDetail,
-        })
-        return {
-          status: 'manual_required',
-          channel,
-          currentVersion: options.currentVersion,
-          latestVersion,
-          command: pinnedCommand,
-          reason: failureDetail,
-          manualHint: `Run "${pinnedCommand.join(' ')}" to upgrade manually.`,
-        }
-      } catch (error) {
-        if (isSignalAborted(options.signal)) {
-          return buildAbortedResult(channel, options.currentVersion)
-        }
-        const message = formatErrorMessage(error)
-        persistStateSafely(options.homeDir, options.currentVersion, {
-          last_checked_at: checkedAt,
-          channel,
-          last_error: message,
-        })
-        return {
-          status: 'error',
-          channel,
-          currentVersion: options.currentVersion,
-          reason: message,
-        }
-      }
-    },
-    {
-      ...(options.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
-      ...(options.nowMs !== undefined ? { nowMs: options.nowMs } : {}),
-      ...(options.isProcessAlive !== undefined ? { isProcessAlive: options.isProcessAlive } : {}),
-    },
-  )
-
-  if (!lockResult.acquired) {
+  // Hold an exclusive lock for the entire explicit update (required by cli-ota.applyUpdate
+  // and needed to serialize global npm/bun/pnpm upgrades across concurrent `sprawl update` runs).
+  const explicitLock = acquireExplicitUpdateLock(channelInfo, {
+    ...(options.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
+    ...(explicitLockCacheDir !== undefined ? { cacheDir: explicitLockCacheDir } : {}),
+    ...(options.currentPid !== undefined ? { currentPid: options.currentPid } : {}),
+    nowMs,
+    ...(options.isProcessAlive !== undefined ? { isProcessAlive: options.isProcessAlive } : {}),
+  })
+  if (explicitLock === null) {
     return {
       status: 'locked',
       channel,
@@ -1015,83 +377,309 @@ export async function executeUpdateOperation(
     }
   }
 
-  return lockResult.value
-}
-
-export async function runBackgroundUpdateCheck(
-  options: BackgroundUpdateCheckOptions,
-): Promise<UpdateExecutionResult | null> {
-  if (options.signal?.aborted === true) {
-    return null
-  }
-
-  const channelInfo =
-    options.channelInfo ??
-    detectInstallChannel({
-      ...(options.env !== undefined ? { env: options.env } : {}),
-      ...(options.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
-      ...(options.platform !== undefined ? { platform: options.platform } : {}),
-      ...options.detectChannelOptions,
-    })
-
-  if (
-    !shouldAutoCheckUpdate({
-      ...(options.env !== undefined ? { env: options.env } : {}),
-      ...(options.isTty !== undefined ? { isTty: options.isTty } : {}),
-      ...(options.headless !== undefined ? { headless: options.headless } : {}),
-      ...(options.command !== undefined ? { command: options.command } : {}),
-      channel: channelInfo.channel,
-    })
-  ) {
-    return null
-  }
-
-  const nowMs = options.nowMs ?? (() => Date.now())
-  const intervalMs = options.checkIntervalMs ?? UPDATE_CHECK_INTERVAL_MS
-  const state = readUpdateState(options.homeDir)
-  const channelChanged = state.channel !== null && state.channel !== channelInfo.channel
-  if (options.force !== true && !channelChanged && !isUpdateCheckDue(state, nowMs(), intervalMs)) {
-    return null
-  }
-
   try {
-    return await executeUpdateOperation({
-      ...options,
-      channelInfo,
-      mode: 'background',
+    // Respect an active detached cli-ota worker reservation rather than colliding with it.
+    if (
+      hasActiveCliOtaWorker(installDir, {
+        nowMs,
+        ...(options.isProcessAlive !== undefined ? { isProcessAlive: options.isProcessAlive } : {}),
+      })
+    ) {
+      return {
+        status: 'locked',
+        channel,
+        currentVersion: options.currentVersion,
+        reason: 'Another sprawl update is currently in progress',
+      }
+    }
+
+    const baseCanApply =
+      options.canApplyFn ??
+      (() =>
+        !hasOtherLiveCliOtaSessions(installDir, {
+          ...(options.currentPid !== undefined ? { currentPid: options.currentPid } : {}),
+          ...(options.isProcessAlive !== undefined
+            ? { isProcessAlive: options.isProcessAlive }
+            : {}),
+        }))
+    const canApply = () => (isSignalAborted(options.signal) ? false : baseCanApply())
+
+    // POSIX standalone: writability pre-check -> idle check -> cli-ota.applyUpdate with verifyArgs & publicKey
+    if (channel === 'standalone') {
+      if (binaryPath === undefined) {
+        return {
+          status: 'manual_required',
+          channel,
+          currentVersion: options.currentVersion,
+          reason: 'Could not determine standalone binary path',
+          manualHint: `Download the latest release from https://github.com/${SPRAWL_OTA_PRODUCT.repo}/releases`,
+        }
+      }
+
+      if (!isDirWritable(binaryPath)) {
+        const discovery = await runCheckedDiscovery({
+          checkFn,
+          channel: 'standalone',
+          currentVersion: options.currentVersion,
+          binaryPath,
+          platform,
+          arch,
+          ...(fetchImpl !== undefined ? { fetchImpl } : {}),
+          ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+          ...(options.signal !== undefined ? { signal: options.signal } : {}),
+        })
+        if (discovery.kind === 'done') {
+          return discovery.result
+        }
+        const { checkRes } = discovery
+        const latestVersion = checkRes.latestVersion
+        const dirPath = path.dirname(binaryPath)
+        const reason = `Install directory "${dirPath}" is not writable.`
+        const manualHint =
+          latestVersion !== undefined
+            ? `${reason} ${buildReleaseDownloadHint(latestVersion, checkRes.asset)}`
+            : `${reason} Update permissions or re-install sprawl manually.`
+        return {
+          status: 'manual_required',
+          channel,
+          currentVersion: options.currentVersion,
+          ...(latestVersion !== undefined ? { latestVersion } : {}),
+          ...(checkRes.asset !== undefined ? { asset: checkRes.asset } : {}),
+          reason,
+          manualHint,
+        }
+      }
+
+      // Pre-check idle status before invoking cli-ota.applyUpdate so active sessions do not
+      // download the full binary only to defer (canApply is still passed to applyUpdate for TOCTOU).
+      if (options.applyUpdateFn === undefined && !(await canApply())) {
+        if (isSignalAborted(options.signal)) {
+          return buildAbortedResult(channel, options.currentVersion)
+        }
+        const discovery = await runCheckedDiscovery({
+          checkFn,
+          channel: 'standalone',
+          currentVersion: options.currentVersion,
+          binaryPath,
+          platform,
+          arch,
+          ...(fetchImpl !== undefined ? { fetchImpl } : {}),
+          ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+          ...(options.signal !== undefined ? { signal: options.signal } : {}),
+        })
+        if (discovery.kind === 'done') {
+          return discovery.result
+        }
+        const { checkRes } = discovery
+        return {
+          status: 'deferred',
+          channel,
+          currentVersion: options.currentVersion,
+          ...(checkRes.latestVersion !== undefined
+            ? { latestVersion: checkRes.latestVersion }
+            : {}),
+          ...(checkRes.asset !== undefined ? { asset: checkRes.asset } : {}),
+          reason: 'Active sprawl sessions are currently running',
+        }
+      }
+
+      const publicKey = resolveOtaPublicKey(options.publicKey)
+      const verifyArgs = [...(options.verifyArgs ?? STANDALONE_VERIFY_ARGS)]
+
+      try {
+        const applied = await applyFn({
+          ...SPRAWL_OTA_PRODUCT,
+          currentVersion: options.currentVersion,
+          channel: 'standalone',
+          binaryPath,
+          verifyArgs,
+          ...(publicKey !== undefined ? { publicKey } : {}),
+          platform,
+          arch,
+          canApply,
+          ...(fetchImpl !== undefined ? { fetchImpl } : {}),
+          ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+        })
+
+        if (isSignalAborted(options.signal)) {
+          return buildAbortedResult(channel, options.currentVersion)
+        }
+
+        if (applied.status === 'current') {
+          return {
+            status: 'current',
+            channel,
+            currentVersion: options.currentVersion,
+            latestVersion: applied.latestVersion ?? options.currentVersion,
+          }
+        }
+
+        if (applied.status === 'updated') {
+          const latestVersion = applied.latestVersion ?? options.currentVersion
+          return {
+            status: 'updated',
+            channel,
+            currentVersion: options.currentVersion,
+            latestVersion,
+            stagedVersion: latestVersion,
+            ...(applied.asset !== undefined ? { asset: applied.asset } : {}),
+          }
+        }
+
+        if (applied.status === 'deferred') {
+          return {
+            status: 'deferred',
+            channel,
+            currentVersion: options.currentVersion,
+            ...(applied.latestVersion !== undefined
+              ? { latestVersion: applied.latestVersion }
+              : {}),
+            ...(applied.asset !== undefined ? { asset: applied.asset } : {}),
+            reason: applied.reason ?? 'Active sprawl sessions are currently running',
+          }
+        }
+
+        if (applied.status === 'skipped') {
+          return {
+            status: 'skipped',
+            channel,
+            currentVersion: options.currentVersion,
+            ...(applied.reason !== undefined ? { reason: applied.reason } : {}),
+          }
+        }
+
+        const latestVersion = applied.latestVersion
+        return {
+          status: 'manual_required',
+          channel,
+          currentVersion: options.currentVersion,
+          ...(latestVersion !== undefined ? { latestVersion } : {}),
+          ...(applied.asset !== undefined ? { asset: applied.asset } : {}),
+          ...(applied.reason !== undefined ? { reason: applied.reason } : {}),
+          ...(latestVersion !== undefined
+            ? { manualHint: buildReleaseDownloadHint(latestVersion, applied.asset) }
+            : {}),
+        }
+      } catch (error) {
+        if (isSignalAborted(options.signal)) {
+          return buildAbortedResult(channel, options.currentVersion)
+        }
+        if (isOtaTmpConflictError(error, binaryPath)) {
+          const guidance = formatOtaTmpConflictGuidance(binaryPath)
+          const stagePath = `${binaryPath}.ota.tmp`
+          return {
+            status: 'manual_required',
+            channel,
+            currentVersion: options.currentVersion,
+            reason: `Leftover staging file blocked update (${stagePath})`,
+            manualHint: guidance,
+            otaTmpPath: stagePath,
+          }
+        }
+        return {
+          status: 'error',
+          channel,
+          currentVersion: options.currentVersion,
+          reason: formatErrorMessage(error),
+        }
+      }
+    }
+
+    // Verified global npm / bun / pnpm
+    const discovery = await runCheckedDiscovery({
+      checkFn,
+      channel,
+      currentVersion: options.currentVersion,
+      platform,
+      arch,
+      ...(fetchImpl !== undefined ? { fetchImpl } : {}),
+      ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+      ...(options.signal !== undefined ? { signal: options.signal } : {}),
     })
-  } catch {
-    return null
+    if (discovery.kind === 'done') {
+      return discovery.result
+    }
+    const { checkRes } = discovery
+
+    const latestVersion = checkRes.latestVersion
+    const pinnedCommand = checkRes.command
+    if (
+      checkRes.status !== 'manual' ||
+      latestVersion === undefined ||
+      pinnedCommand === undefined ||
+      pinnedCommand.length === 0
+    ) {
+      return {
+        status: 'manual_required',
+        channel,
+        currentVersion: options.currentVersion,
+        ...(latestVersion !== undefined ? { latestVersion } : {}),
+        ...(checkRes.reason !== undefined ? { reason: checkRes.reason } : {}),
+      }
+    }
+
+    if (!(await canApply())) {
+      if (isSignalAborted(options.signal)) {
+        return buildAbortedResult(channel, options.currentVersion)
+      }
+      return {
+        status: 'deferred',
+        channel,
+        currentVersion: options.currentVersion,
+        latestVersion,
+        command: pinnedCommand,
+        reason: 'Active sprawl sessions are currently running',
+      }
+    }
+
+    try {
+      const pmRes = await runPmFn(pinnedCommand, {
+        ...(options.env !== undefined ? { env: options.env } : {}),
+        timeoutMs: options.timeoutMs ?? DEFAULT_PM_COMMAND_TIMEOUT_MS,
+        ...(options.signal !== undefined ? { signal: options.signal } : {}),
+        ...(options.killGraceMs !== undefined ? { killGraceMs: options.killGraceMs } : {}),
+      })
+
+      if (isSignalAborted(options.signal)) {
+        return buildAbortedResult(channel, options.currentVersion)
+      }
+
+      if (pmRes.exitCode === 0) {
+        return {
+          status: 'updated',
+          channel,
+          currentVersion: options.currentVersion,
+          latestVersion,
+          stagedVersion: latestVersion,
+          command: pinnedCommand,
+        }
+      }
+
+      const failureDetail =
+        pmRes.stderr.trim() ||
+        pmRes.stdout.trim() ||
+        `Package manager exited with code ${String(pmRes.exitCode)}`
+      return {
+        status: 'manual_required',
+        channel,
+        currentVersion: options.currentVersion,
+        latestVersion,
+        command: pinnedCommand,
+        reason: failureDetail,
+        manualHint: `Run "${pinnedCommand.join(' ')}" to upgrade manually.`,
+      }
+    } catch (error) {
+      if (isSignalAborted(options.signal)) {
+        return buildAbortedResult(channel, options.currentVersion)
+      }
+      return {
+        status: 'error',
+        channel,
+        currentVersion: options.currentVersion,
+        reason: formatErrorMessage(error),
+      }
+    }
+  } finally {
+    explicitLock.release()
   }
-}
-
-export function maybeScheduleAutoUpdate(
-  options: BackgroundUpdateCheckOptions & {
-    readonly onComplete?: (
-      result: UpdateExecutionResult | null,
-      notice: PassiveUpdateNotice | null,
-    ) => void
-  },
-): Promise<UpdateExecutionResult | null> {
-  const channelInfo =
-    options.channelInfo ??
-    detectInstallChannel({
-      ...(options.env !== undefined ? { env: options.env } : {}),
-      ...(options.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
-      ...(options.platform !== undefined ? { platform: options.platform } : {}),
-      ...options.detectChannelOptions,
-    })
-
-  const promise = runBackgroundUpdateCheck({ ...options, channelInfo })
-    .then((result) => {
-      const notice = resolvePassiveUpdateNotice(
-        readUpdateState(options.homeDir),
-        options.currentVersion,
-        channelInfo.channel,
-      )
-      options.onComplete?.(result, notice)
-      return result
-    })
-    .catch(() => null)
-  return promise
 }

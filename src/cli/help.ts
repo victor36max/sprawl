@@ -109,7 +109,7 @@ export function formatCommandHelp(
       '',
       'Description:',
       '  Check for or install sprawl updates (standalone POSIX binaries and verified global npm/bun/pnpm installs).',
-      '  Set SPRAWL_NO_AUTO_UPDATE=1 to disable automatic background update checks.',
+      '  Set SPRAWL_NO_AUTO_UPDATE=1 or CLI_OTA_DISABLE=1 to disable automatic background update checks.',
       '',
       'Options:',
       '  --check         Check for available updates without installing',
@@ -144,6 +144,6 @@ export function formatCommandHelp(
     '  -h, --help                    Show this help message',
     '  -v, --version                 Show version information',
     '',
-    'Environment: SPRAWL_NO_AUTO_UPDATE=1 disables automatic background update checks.',
+    'Environment: SPRAWL_NO_AUTO_UPDATE=1 (or CLI_OTA_DISABLE=1) disables automatic background update checks.',
   ].join('\n')
 }

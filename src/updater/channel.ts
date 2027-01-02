@@ -109,7 +109,7 @@ function isSourceCheckoutScript(filePath: string): boolean {
   if (normalized.includes('/node_modules/')) {
     return false
   }
-  return /(?:^|\/)src\/cli\.[cm]?ts$/.test(normalized)
+  return /(?:^|\/)src\/(?:cli|ctl)\.[cm]?ts$/.test(normalized)
 }
 
 function safeRealpath(
@@ -126,7 +126,7 @@ function safeRealpath(
 function isInsideSprawlPackage(normalizedPath: string): boolean {
   const lower = normalizedPath.toLowerCase()
   return (
-    /\/node_modules\/sprawl\/dist\/cli\.[cm]?js$/.test(lower) ||
+    /\/node_modules\/sprawl\/dist\/(?:cli|ctl)\.[cm]?js$/.test(lower) ||
     /\/node_modules\/sprawl\/bin\//.test(lower)
   )
 }
