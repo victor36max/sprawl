@@ -669,4 +669,32 @@ setInterval(() => {}, 1000)
       }),
     ).toThrow(/no longer running/)
   })
+
+  it('applies formatStderrError when emitting non-zero exit errors', async () => {
+    const dir = await makeTempDir('sprawl-int-stderr-fmt-')
+    const session = createInterruptibleNdjsonSession({
+      driverName: 'test-driver',
+      protocolLabel: 'test ndjson',
+      onRecord: () => {},
+      formatStderrError: (raw) => `formatted: ${raw.replace(/<[^>]+>/g, '').trim()}`,
+    })
+
+    const failing = spawnTrackedProcess({
+      command: process.execPath,
+      args: ['-e', 'process.stderr.write("<h1>502 Bad Gateway</h1>\\n"); process.exit(1)'],
+      cwd: dir,
+      env: { PATH: process.env['PATH'] ?? '' },
+    })
+    session.attach(failing)
+
+    const events = []
+    for await (const ev of session.queue) {
+      events.push(ev)
+    }
+
+    const errorEvent = events.find((e) => e.type === 'error')
+    expect(errorEvent?.text).toBe('formatted: 502 Bad Gateway')
+    expect(errorEvent?.exitCode).toBe(1)
+    expect(events.some((e) => e.type === 'exit' && e.exitCode === 1)).toBe(true)
+  })
 })

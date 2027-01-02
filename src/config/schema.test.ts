@@ -226,6 +226,26 @@ describe('config schema validation', () => {
     const legacyProfile = normalizeHarnessProfile('codex-legacy', parsed.profiles!['codex-legacy']!)
     expect('capabilities' in legacyProfile).toBe(false)
 
+    const grokParsed = parseConfigObject(
+      {
+        defaultPool: ['grok-main'],
+        profiles: {
+          'grok-main': {
+            harness: 'grok',
+            model: 'grok-4.7',
+            effort: 'xhigh',
+          },
+        },
+      },
+      'test.json',
+    )
+    expect(normalizeHarnessProfile('grok-main', grokParsed.profiles!['grok-main']!)).toEqual({
+      name: 'grok-main',
+      harness: 'grok',
+      model: 'grok-4.7',
+      effort: 'xhigh',
+    })
+
     expect(() =>
       parseConfigObject(
         {

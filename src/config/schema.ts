@@ -1,7 +1,16 @@
 import { z } from 'zod'
 import { DurationParseError, parseDurationMs } from '@/config/duration'
 
-export const HARNESS_KINDS = ['agy', 'pi', 'claude', 'codex', 'opencode', 'acp', 'shell'] as const
+export const HARNESS_KINDS = [
+  'agy',
+  'pi',
+  'claude',
+  'codex',
+  'opencode',
+  'grok',
+  'acp',
+  'shell',
+] as const
 export type HarnessKind = (typeof HARNESS_KINDS)[number]
 
 export function requiresProfileCommand(harness: HarnessKind): harness is 'shell' | 'acp' {
@@ -25,6 +34,7 @@ export const THINKING_LEVELS_BY_HARNESS: Readonly<Record<HarnessKind, readonly s
     'persistent',
   ],
   opencode: ['default', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
+  grok: ['default', 'none', 'low', 'medium', 'high', 'xhigh', 'max'],
   acp: ['default', 'low', 'medium', 'high', 'max'],
   shell: ['default', 'low', 'medium', 'high', 'max'],
 }
@@ -77,7 +87,7 @@ export function applyProfileThinkingLevel(
   return { ...rest, effort: trimmed }
 }
 
-export const AUTO_DETECT_HARNESSES = ['agy', 'pi', 'claude', 'codex', 'opencode'] as const
+export const AUTO_DETECT_HARNESSES = ['agy', 'pi', 'claude', 'codex', 'opencode', 'grok'] as const
 export type AutoDetectHarnessKind = (typeof AUTO_DETECT_HARNESSES)[number]
 
 export const HEADLESS_FORMATS = ['json', 'text'] as const

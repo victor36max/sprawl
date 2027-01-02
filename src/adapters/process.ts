@@ -553,6 +553,7 @@ export interface NdjsonProcessSessionOptions {
     emit: (event: AgentTurnEvent) => void,
   ) => void
   readonly onCleanup?: () => Promise<void>
+  readonly formatStderrError?: (rawStderr: string) => string
 }
 
 export interface NdjsonProcessSession {
@@ -571,6 +572,7 @@ export interface InterruptibleNdjsonSessionOptions {
   ) => void
   readonly onTurnInterrupted?: () => void
   readonly onCleanup?: () => Promise<void>
+  readonly formatStderrError?: (rawStderr: string) => string
 }
 
 export interface InterruptibleNdjsonSession {
@@ -624,8 +626,9 @@ function emitProcessExitError(params: {
   readonly stderrChunks: readonly string[]
   readonly stoppedByCaller: boolean
   readonly emit: (event: AgentTurnEvent) => void
+  readonly formatStderrError?: (rawStderr: string) => string
 }): void {
-  const { driverName, info, stderrChunks, stoppedByCaller, emit } = params
+  const { driverName, info, stderrChunks, stoppedByCaller, emit, formatStderrError } = params
   if (info.spawnError !== undefined) {
     emit({
       type: 'error',
@@ -635,7 +638,11 @@ function emitProcessExitError(params: {
     return
   }
   if (!stoppedByCaller && (info.exitCode !== 0 || info.signal !== null)) {
-    const stderrText = stderrChunks.join('').trim()
+    const rawStderr = stderrChunks.join('').trim()
+    const stderrText =
+      rawStderr.length > 0 && formatStderrError !== undefined
+        ? formatStderrError(rawStderr)
+        : rawStderr
     const detail =
       stderrText.length > 0
         ? stderrText
@@ -658,7 +665,8 @@ function emitProcessExitError(params: {
 export function createInterruptibleNdjsonSession(
   options: InterruptibleNdjsonSessionOptions,
 ): InterruptibleNdjsonSession {
-  const { driverName, protocolLabel, onRecord, onTurnInterrupted, onCleanup } = options
+  const { driverName, protocolLabel, onRecord, onTurnInterrupted, onCleanup, formatStderrError } =
+    options
   const queue = new AsyncEventQueue<AgentTurnEvent>()
   const interruptedProcesses = new WeakSet<ManagedProcess>()
 
@@ -760,6 +768,7 @@ export function createInterruptibleNdjsonSession(
         stderrChunks,
         stoppedByCaller,
         emit,
+        ...(formatStderrError !== undefined ? { formatStderrError } : {}),
       })
 
       await closeSession(info.exitCode ?? undefined)
@@ -856,7 +865,7 @@ export function createInterruptibleNdjsonSession(
 export function attachNdjsonProcessSession(
   options: NdjsonProcessSessionOptions,
 ): NdjsonProcessSession {
-  const { driverName, protocolLabel, managed, onRecord, onCleanup } = options
+  const { driverName, protocolLabel, managed, onRecord, onCleanup, formatStderrError } = options
   const queue = new AsyncEventQueue<AgentTurnEvent>()
   const splitter = new NdjsonLineSplitter()
   const stderrChunks: string[] = []
@@ -906,6 +915,7 @@ export function attachNdjsonProcessSession(
       stderrChunks,
       stoppedByCaller,
       emit,
+      ...(formatStderrError !== undefined ? { formatStderrError } : {}),
     })
 
     emit({

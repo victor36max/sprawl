@@ -12,6 +12,7 @@ const BUILTIN_HARNESS_PROFILES: Readonly<Record<AutoDetectHarnessKind, HarnessPr
   claude: { name: 'claude', harness: 'claude' },
   codex: { name: 'codex', harness: 'codex' },
   opencode: { name: 'opencode', harness: 'opencode' },
+  grok: { name: 'grok', harness: 'grok' },
 }
 
 export type PoolResolutionSource = 'cli' | 'config' | 'profiles' | 'auto-detect'

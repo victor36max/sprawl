@@ -321,13 +321,14 @@ describe('writeTextAndCloseStdin', () => {
 })
 
 describe('live mid-turn steer capability helpers', () => {
-  it('reports audited defaults for all 7 built-in harnesses and false for unknown harnesses', () => {
+  it('reports audited defaults for all 8 built-in harnesses and false for unknown harnesses', () => {
     expect(DEFAULT_LIVE_STEER_SUPPORT_BY_HARNESS).toEqual({
       pi: true,
       claude: true,
       agy: false,
       codex: false,
       opencode: false,
+      grok: false,
       acp: false,
       shell: false,
     })
@@ -336,6 +337,7 @@ describe('live mid-turn steer capability helpers', () => {
     expect(harnessSupportsLiveSteer('agy')).toBe(false)
     expect(harnessSupportsLiveSteer('codex')).toBe(false)
     expect(harnessSupportsLiveSteer('opencode')).toBe(false)
+    expect(harnessSupportsLiveSteer('grok')).toBe(false)
     expect(harnessSupportsLiveSteer('acp')).toBe(false)
     expect(harnessSupportsLiveSteer('shell')).toBe(false)
     expect(harnessSupportsLiveSteer('custom-unknown')).toBe(false)

@@ -93,6 +93,9 @@ export function formatThinkingFlagHint(harness: HarnessKind): string {
   if (harness === 'opencode') {
     return '#variant'
   }
+  if (harness === 'grok') {
+    return '--reasoning-effort'
+  }
   if (harness === 'acp') {
     return 'thought_level'
   }

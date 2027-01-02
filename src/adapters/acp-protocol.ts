@@ -547,10 +547,15 @@ export function handleAcpSessionUpdate(
   }
 }
 
-export function findAcpConfigOptionId(
+export interface AcpConfigOptionMatch {
+  readonly id: string
+  readonly currentValue?: string
+}
+
+export function findAcpConfigOption(
   configOptions: unknown,
   category: 'model' | 'thought_level',
-): string | undefined {
+): AcpConfigOptionMatch | undefined {
   if (!Array.isArray(configOptions)) {
     return undefined
   }
@@ -559,10 +564,24 @@ export function findAcpConfigOptionId(
       continue
     }
     if (item['category'] === category || item['id'] === category) {
-      return item['id']
+      const currentValue =
+        typeof item['currentValue'] === 'string' && item['currentValue'].length > 0
+          ? item['currentValue']
+          : undefined
+      return {
+        id: item['id'],
+        ...(currentValue !== undefined ? { currentValue } : {}),
+      }
     }
   }
   return undefined
+}
+
+export function findAcpConfigOptionId(
+  configOptions: unknown,
+  category: 'model' | 'thought_level',
+): string | undefined {
+  return findAcpConfigOption(configOptions, category)?.id
 }
 
 export function parseAcpJsonRpcError(rawError: unknown): AcpJsonRpcError {
