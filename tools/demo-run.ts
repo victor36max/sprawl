@@ -1,91 +1,93 @@
-// bun tools/demo-run.ts in a PTY (q exits), or --transcript for reading order.
+// bun tools/demo-run.ts [--scenario NAME] [--frame ID | --play] in a PTY (q exits).
 // All activity and token counts are illustrative. No orchestrator or CLI drivers run.
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { ProcessTerminal, stripTerminalSequences } from '@earendil-works/pi-tui'
+import { parseArgs } from 'node:util'
+import { ProcessTerminal, stripTerminalSequences, type Terminal } from '@earendil-works/pi-tui'
 import { runCli } from '@/cli'
 import { buildReadOnlyInspectState } from '@/cli/tui-projection'
-import type { AutoDetectHarnessKind } from '@/config'
 import {
   mergeAddressingMetadata,
   resolveMessageAddressing,
   resolveRunDirectory,
   SprawlStore,
-  type AgentSpecialization,
-  type AgentStatus,
 } from '@/store'
 import { ExposureRecordTui, type ExposureState } from '@/tui'
 import { buildTreeRows, formatCompactTokenCount, formatCompactUsageTelemetry } from '@/tui/types'
+import { scenarios, type Scenario, type DemoEvent } from './demo/catalog'
 
-const now = Date.parse('2026-10-23T10:06:42.000Z')
-const elapsedSeconds = 402
-const question = 'Why did one checkout charge order 42 twice during regional failover?'
+const runStart = Date.parse('2026-10-23T10:00:00.000Z')
 
-async function loadDemo(homeDir: string): Promise<ExposureState> {
-  const dir = resolveRunDirectory('demo-order-42', { homeDir, scope: 'home' })
-  let age = elapsedSeconds
-  using store = SprawlStore.openForRunDir(dir, { clock: () => new Date(now - age * 1000) })
+interface Snapshot {
+  readonly id: string
+  readonly durationMs: number
+  readonly now: number
+  readonly state: ExposureState
+}
+
+// Replay only up to the requested frame. Playback uses the same snapshots as capture.
+export async function loadDemo(scenario: Scenario, frameId?: string): Promise<Snapshot[]> {
+  // The capture parent can clean up the database if this process is killed mid-replay.
+  const base = process.env['SPRAWL_DEMO_TMPDIR'] ?? join(import.meta.dirname, '../node_modules')
+  const home = mkdtempSync(join(base, '.demo-'))
+  try {
+    return await replay(home, scenario, frameId)
+  } finally {
+    rmSync(home, { recursive: true, force: true })
+  }
+}
+
+async function replay(homeDir: string, scenario: Scenario, frameId?: string): Promise<Snapshot[]> {
+  const dir = resolveRunDirectory(scenario.runId, { homeDir, scope: 'home' })
+  let now = runStart
+  using store = SprawlStore.openForRunDir(dir, { clock: () => new Date(now) })
   const { run, channels } = store.createRun({
     id: dir.runId,
     mode: 'repo',
     rootPath: homeDir,
-    prompt: question,
+    prompt: scenario.question,
     branchFactor: 3,
     maxConcurrent: 8,
     maxAgents: 16,
     maxDepth: 4,
   })
 
-  function agent(
-    id: string,
-    harness: AutoDetectHarnessKind,
-    hypothesis: string,
-    status: AgentStatus,
-    secondsAgo: number,
-    tokens: number,
-    specialization: AgentSpecialization | null = 'explorer',
-  ) {
-    const path = id.split('.')
-    const parentId = path.length > 1 ? path.slice(0, -1).join('.') : id === 'a0' ? null : 'a0'
-    age = elapsedSeconds
-    store.createAgent({
-      id,
-      runId: run.id,
-      parentId,
-      depth: parentId === null ? 0 : path.length,
-      hypothesis,
-      angle: hypothesis,
-      harness,
-      profileName: harness,
-      workspacePath: dir.worktreePath(id),
-      specialization,
-      status,
-    })
-    age = secondsAgo
-    const tokensOut = Math.round(tokens / 9)
-    store.recordAgentUsage(id, { tokensIn: tokens - tokensOut, tokensOut })
-  }
+  function apply(event: DemoEvent) {
+    const { id } = event
+    if (event.kind === 'spawn') {
+      const path = id.split('.')
+      const parentId = path.length > 1 ? path.slice(0, -1).join('.') : id === 'a0' ? null : 'a0'
+      store.createAgent({
+        id,
+        runId: run.id,
+        parentId,
+        depth: parentId === null ? 0 : path.length,
+        hypothesis: event.hypothesis,
+        angle: event.hypothesis,
+        harness: event.harness,
+        profileName: event.harness,
+        workspacePath: dir.worktreePath(id),
+        specialization: event.specialization,
+        status: 'running',
+      })
+      return
+    }
 
-  agent('a0', 'agy', 'Lead', 'running', 1, 36490, null)
-  agent('a1', 'codex', 'Checkout', 'completed', 192, 11780)
-  agent('a1.1', 'pi', 'Clicks', 'completed', 231, 3992)
-  agent('a1.2', 'agy', 'API', 'completed', 217, 5875)
-  agent('a2', 'claude', 'Worker', 'sleeping', 16, 25600)
-  agent('a2.1', 'grok', 'Crash', 'running', 6, 11498)
-  agent('a2.1.1', 'pi', 'ACK', 'completed', 76, 2964)
-  agent('a2.2', 'codex', 'Queue', 'running', 3, 7034)
-  agent('a3', 'grok', 'Failover', 'sleeping', 13, 20809)
-  agent('a3.1', 'pi', 'Keys', 'running', 5, 14551)
-  agent('a3.2', 'agy', 'Lag', 'completed', 88, 8051)
-  agent('a4', 'pi', 'Race', 'running', 8, 16791, 'falsifier')
-  agent('a5', 'opencode', 'ID', 'running', 2, 7981, 'synthesizer')
-
-  const runAgents = store.listAgents(run.id)
-  function finding(secondsAgo: number, id: string, to: string[], body: string) {
-    age = secondsAgo
     const sender = store.getAgent(id)
-    assert(sender)
+    assert(sender, `Unknown agent ${id}`)
+    if (event.kind === 'work') {
+      if (sender.status !== event.status) store.transitionAgentStatus(id, event.status)
+      const out = Math.round(event.tokens / 9)
+      store.recordAgentUsage(id, {
+        tokensIn: event.tokens - out - sender.tokensIn,
+        tokensOut: out - sender.tokensOut,
+      })
+      return
+    }
+
+    const { to, body } = event
+    const runAgents = store.listAgents(run.id)
     const addressing = resolveMessageAddressing({ sender, runAgents, to, body })
     store.postChannelMessage({
       runId: run.id,
@@ -97,53 +99,59 @@ async function loadDemo(homeDir: string): Promise<ExposureState> {
     })
   }
 
-  finding(198, 'a1', ['a2', 'a3'], 'One POST /checkout. One job. Why was order 42 charged twice?')
-  finding(154, 'a2', ['a4'], 'I added a paid flag. Replaying job 7 now skips the second charge.')
-  finding(
-    104,
-    'a3',
-    ['a4'],
-    'US failed over to EU. Job 7 sent two keys to the bank, us-7 and eu-7.',
-  )
-  finding(
-    48,
-    'a4',
-    ['a2', 'a5'],
-    'I killed the US worker after the charge but before it saved your flag. EU replayed job 7, saw unpaid and charged again.',
-  )
-  finding(21, 'a5', ['lead'], 'Both regions now use payment ID pay_42 as the idempotency key.')
-  finding(3, 'a0', ['all'], 'I reran the crash at failover. Both calls returned ch_18. One charge.')
-
-  age = 0
-  for (const agentId of ['a2', 'a3']) {
-    store.readMessages({ agentId, channelId: channels.findings.id, advanceWatermark: true })
+  const snapshots: Snapshot[] = []
+  for (const frame of scenario.frames) {
+    for (const event of frame.events) {
+      now = runStart + event.at * 1000
+      apply(event)
+    }
+    now = runStart + frame.elapsedSeconds * 1000
+    const runAgents = store.listAgents(run.id)
+    for (const agent of runAgents) {
+      if (agent.status === 'sleeping') {
+        store.readMessages({
+          agentId: agent.id,
+          channelId: channels.findings.id,
+          advanceWatermark: true,
+        })
+      }
+    }
+    const snapshot = buildReadOnlyInspectState(
+      store,
+      dir,
+      store.updateRunStatus(run.id, 'running'),
+      now,
+    )
+    // Inspection normally disables interaction and sets Active to zero. Show the live snapshot.
+    snapshots.push({
+      id: frame.id,
+      durationMs: frame.durationMs,
+      now,
+      state: {
+        ...snapshot,
+        readOnly: false,
+        activeSlots: runAgents.filter((a) => a.status === 'running').length,
+      },
+    })
+    if (frame.id === frameId) break
   }
-  const snapshot = buildReadOnlyInspectState(
-    store,
-    dir,
-    store.updateRunStatus(run.id, 'running'),
-    now,
-  )
+
+  const last = snapshots.at(-1)
+  assert(last && (!frameId || last.id === frameId), `Unknown frame ${frameId} in ${scenario.id}`)
   // The command-line inspector and dashboard must see the same stored exchange.
   const inspected = await runCli(['inspect', run.id, '--channel', 'findings'], {
     cwd: homeDir,
     homeDir,
   })
   assert.equal(inspected.exitCode, 0, inspected.stderr)
-  for (const message of snapshot.findings) assert(inspected.stdout.includes(message.body))
-
-  // Inspection normally disables interaction and sets Active to zero. Show the live snapshot.
-  return {
-    ...snapshot,
-    readOnly: false,
-    activeSlots: runAgents.filter((a) => a.status === 'running').length,
-  }
+  for (const message of last.state.findings) assert(inspected.stdout.includes(message.body))
+  return snapshots
 }
 
-function transcript(state: ExposureState): string {
+export function transcript(scenario: Scenario, state: ExposureState): string {
   const lines = [
-    'Sprawl - simulated checkout investigation',
-    question,
+    `Sprawl - simulated ${scenario.title.toLowerCase()}`,
+    scenario.question,
     '',
     `${state.activeSlots} active, ${state.liveNodes} live Agents, depth ${state.currentDepth}, ${formatCompactUsageTelemetry(state.usage)}, ${state.elapsedLabel} elapsed`,
     '',
@@ -169,7 +177,7 @@ function transcript(state: ExposureState): string {
   return lines.join('\n') + '\n'
 }
 
-function checkFrame(app: ExposureRecordTui) {
+export function checkFrame(app: ExposureRecordTui) {
   const lines = app.tui.getScreenLines().map(stripTerminalSequences)
   const state = app.getState()
   for (const agent of state.agents) {
@@ -196,41 +204,89 @@ function checkFrame(app: ExposureRecordTui) {
   }
 }
 
-function show(state: ExposureState) {
+export function show(
+  frames: readonly Snapshot[],
+  terminal: Terminal,
+  play: boolean,
+  ready?: string,
+) {
+  const first = play ? frames[0] : frames.at(-1)
+  assert(first)
+  let now = first.now
+  let timer: NodeJS.Timeout | undefined
   const app = new ExposureRecordTui({
-    state,
-    terminal: new ProcessTerminal(),
+    state: first.state,
+    terminal,
     initialTab: 'findings',
     initialNarrowPane: 'findings',
     nowMs: () => now,
     reducedMotion: true,
     themeOptions: { mode: 'dark' },
     deferShutdownSummary: true,
+    actions: { onPauseOrQuit: () => clearTimeout(timer) },
   })
+
+  function advance(index: number) {
+    const frame = frames[index]
+    if (!frame) {
+      app.stop(false)
+      return
+    }
+    now = frame.now
+    app.updateState(frame.state)
+    if (!app.isShowingFinishedAgents()) app.toggleShowFinishedAgents()
+    timer = setTimeout(advance, frame.durationMs, index + 1)
+  }
+
   app.toggleShowFinishedAgents()
   app.focusNav()
   try {
     app.start()
-    const ready = process.env['SPRAWL_DEMO_READY']
     if (ready) {
       checkFrame(app)
       writeFileSync(ready, '', { flag: 'wx' })
     }
+    if (play) timer = setTimeout(advance, first.durationMs, 1)
+    return app
   } catch (error) {
     app.stop(false)
     throw error
   }
 }
 
-const args = process.argv.slice(2)
-if (args.length > 1 || (args.length === 1 && args[0] !== '--transcript')) {
-  throw new Error('Usage: bun tools/demo-run.ts [--transcript]')
-}
-if (!args.length && !(process.stdin.isTTY && process.stdout.isTTY)) {
-  throw new Error('Use a terminal to view the dashboard or pass --transcript for plain text.')
+export function parseDemoArgs(args: string[]) {
+  const { values } = parseArgs({
+    args,
+    options: {
+      scenario: { type: 'string', default: 'checkout' },
+      frame: { type: 'string' },
+      transcript: { type: 'boolean' },
+      play: { type: 'boolean' },
+    },
+  })
+  const scenario = scenarios.find(({ id }) => id === values.scenario)
+  if (!scenario) throw new Error(`Unknown scenario ${values.scenario}`)
+  if (values.frame !== undefined && !scenario.frames.some(({ id }) => id === values.frame)) {
+    throw new Error(`Unknown frame ${values.frame} in ${scenario.id}`)
+  }
+  if (values.play && (values.frame || values.transcript)) {
+    throw new Error('--play cannot be combined with --frame or --transcript')
+  }
+  return { ...values, scenario }
 }
 
-const home = mkdtempSync(join(import.meta.dirname, '../node_modules/.demo-'))
-const state = await loadDemo(home).finally(() => rmSync(home, { recursive: true, force: true }))
-if (args.length) process.stdout.write(transcript(state))
-else show(state)
+if (import.meta.main) {
+  const options = parseDemoArgs(process.argv.slice(2))
+  if (!options.transcript && !(process.stdin.isTTY && process.stdout.isTTY)) {
+    throw new Error('Use a terminal to view the dashboard or pass --transcript for plain text.')
+  }
+
+  const frames = await loadDemo(options.scenario, options.frame)
+  if (options.transcript) {
+    const selected = frames.at(-1)
+    assert(selected)
+    process.stdout.write(transcript(options.scenario, selected.state))
+  } else {
+    show(frames, new ProcessTerminal(), options.play === true, process.env['SPRAWL_DEMO_READY'])
+  }
+}

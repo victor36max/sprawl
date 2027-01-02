@@ -1,0 +1,157 @@
+import { existsSync, readFileSync, rmSync } from 'node:fs'
+import { join } from 'node:path'
+import { stripTerminalSequences } from '@earendil-works/pi-tui'
+import { EXPOSURE_DARK_RAW_TOKENS as colors } from '../../src/tui/theme.ts'
+import { runCommand } from './process.mjs'
+
+const root = join(import.meta.dirname, '../..')
+export const review = join(root, 'node_modules/.sprawl-capture')
+const packages = join(review, 'node_modules')
+const grid = { cols: 128, rows: 42 }
+
+function environment(home) {
+  return {
+    PATH: process.env.PATH,
+    HOME: home,
+    SPRAWL_DEMO_TMPDIR: home,
+    TERM: 'xterm-256color',
+    COLORTERM: 'truecolor',
+    COLORFGBG: '15;0',
+  }
+}
+
+export async function transcript(args, home, signal) {
+  const text = await runCommand([process.execPath, 'tools/demo-run.ts', ...args, '--transcript'], {
+    cwd: root,
+    env: environment(home),
+    signal,
+    timeoutMs: 15_000,
+  })
+  if (!text.trim()) throw new Error('Empty transcript')
+  return text
+}
+
+export async function capturePty(args, home, signal, launcher = false) {
+  const program = join(root, launcher ? 'src/cli.ts' : 'tools/demo-run.ts')
+  const ready = join(home, 'ready')
+  const chunks = []
+  let frame
+  try {
+    await runCommand([process.execPath, program, ...args], {
+      cwd: launcher ? review : root,
+      env: { ...environment(launcher ? review : home), SPRAWL_DEMO_READY: ready },
+      signal,
+      timeoutMs: 15_000,
+      terminal: {
+        ...grid,
+        data(_, bytes) {
+          chunks.push(Buffer.from(bytes))
+        },
+      },
+      onPoll(terminal) {
+        if (frame || !chunks.length || (!launcher && !existsSync(ready))) return
+        const bytes = Buffer.concat(chunks)
+        // Reading the ready file can race the last PTY callback. Wait for the
+        // actual end of pi-tui's synchronized update, independent of host speed.
+        const start = bytes.lastIndexOf('\x1b[?2026h')
+        if (start < 0 || bytes.lastIndexOf('\x1b[?2026l') < start) return
+        if (launcher && !bytes.includes('Quit')) return
+        frame = bytes
+        terminal.write(launcher ? '\x03' : 'q')
+      },
+    })
+    if (!frame) throw new Error('Sprawl exited before the screen was ready')
+    return frame
+  } catch (error) {
+    signal.throwIfAborted()
+    const detail = stripTerminalSequences(Buffer.concat(chunks).toString()).trim()
+    const reason = detail.match(/(?:AssertionError|error): .+/i)?.[0] ?? detail.slice(-600)
+    throw new Error(`${args.join(' ') || 'Launcher'} failed. ${reason || error.message}`, {
+      cause: error,
+    })
+  } finally {
+    rmSync(ready, { force: true })
+  }
+}
+
+export async function withRenderer(work) {
+  let browser
+  let page
+  try {
+    const { chromium } = await import(join(packages, 'playwright-core/index.mjs'))
+    browser = await chromium.launch({
+      channel: 'chrome',
+      handleSIGINT: false,
+      handleSIGTERM: false,
+      handleSIGHUP: false,
+      timeout: 15_000,
+    })
+    page = await browser.newPage({
+      deviceScaleFactor: 2,
+      viewport: { width: 1920, height: 1200 },
+    })
+    await page.addStyleTag({ path: join(packages, '@xterm/xterm/css/xterm.css') })
+    await page.addScriptTag({ path: join(packages, '@xterm/xterm/lib/xterm.js') })
+    const faces = []
+    for (const subset of ['latin', 'extra']) {
+      for (const weight of ['400', '700']) {
+        const font = `jetbrains-mono-${subset}-${weight}-normal.woff2`
+        const data = readFileSync(
+          join(packages, '@fontsource/jetbrains-mono/files', font),
+          'base64',
+        )
+        faces.push({ subset, weight, data })
+      }
+    }
+    await page.evaluate(async (fonts) => {
+      for (const { subset, weight, data } of fonts) {
+        const face = new FontFace(subset, `url(data:font/woff2;base64,${data})`, { weight })
+        document.fonts.add(await face.load())
+      }
+    }, faces)
+  } catch (error) {
+    await browser?.close()
+    throw new Error(`Run bun run demo:setup and check Google Chrome. ${error.message}`, {
+      cause: error,
+    })
+  }
+  try {
+    return await work((bytes) => render(page, bytes))
+  } finally {
+    await browser.close()
+  }
+}
+
+async function render(page, bytes) {
+  const text = await page.evaluate(
+    async (options) => {
+      // Each beat starts with a fresh PTY, so discard the previous screen too.
+      window.term?.dispose()
+      const term = new window.Terminal({
+        ...options.grid,
+        fontFamily: 'latin, extra, monospace',
+        fontSize: 16.675, // JetBrains Mono measures 10 CSS pixels per cell in Chrome.
+        cursorInactiveStyle: 'none',
+        theme: options.theme,
+      })
+      window.term = term
+      term.open(document.body)
+      await new Promise((done) => term.write(Uint8Array.fromBase64(options.raw), done))
+      await new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)))
+      const buffer = term.buffer.active
+      const lines = Array.from({ length: term.rows }, (_, i) =>
+        buffer.getLine(buffer.viewportY + i).translateToString(true),
+      )
+      if (buffer.type !== 'alternate' || !lines[1].includes('SPRAWL') || !lines.at(-1).trim())
+        throw new Error('Missing the Sprawl top strip or bottom action rail')
+      return lines.join('\n') + '\n'
+    },
+    {
+      grid,
+      theme: { background: colors.Z0, foreground: colors.Z10 },
+      raw: bytes.toString('base64'),
+    },
+  )
+  const png = await page.locator('.xterm-screen').screenshot()
+  return { png, text }
+}

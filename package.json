@@ -47,7 +47,10 @@
     "build:cli": "bun run tools/build-cli-binary.ts --outfile dist/sprawl && bun run tools/build-cli-binary.ts --entry src/ctl.ts --outfile dist/sprawl-ctl",
     "build:npm": "bun run tools/build-cli-package.ts",
     "build:site": "bun tools/build-site.mjs",
+    "demo:setup": "bun tools/setup-demo.mjs",
+    "demo": "bun tools/capture-demo.mjs --demo",
     "smoke:cli": "bun run build:cli && node tools/smoke-cli.mjs",
+    "smoke:demo": "bun tools/smoke-demo.mjs",
     "smoke:npm": "bun run tools/smoke-npm-package.ts",
     "prepublishOnly": "bun run build:npm"
   },

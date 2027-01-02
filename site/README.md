@@ -30,14 +30,17 @@ The first script draws the [transparent logo](assets/sprawl.svg), [square icon](
 
 The README and the site share one [screenshot](assets/agent-tree.png) of the real Sprawl TUI. The duplicate charge incident and the agents’ messages are simulated.
 
-Follow the [capture setup](../tools/capture-demo.md), then run these commands from the repository root.
+For a local preview or MP4, follow [Record a Sprawl demo](../tools/capture-demo.md). Those files go in `dist/demo/` and stay out of the site build.
+
+To **replace the shared example**, use macOS or Linux with Google Chrome. After the frozen install above, run these commands from the repository root.
 
 ```sh
+bun run demo:setup
 bun tools/capture-demo.mjs
 bun run build:site
 ```
 
-The capture script regenerates the PNG and the [plain-text transcript](assets/agent-tree.txt). The site build embeds the transcript in the page so it wraps on phones and works without JavaScript. Check the walkthrough against the messages and commit both assets together.
+The direct capture command writes the final `checkout` frame and [plain-text transcript](assets/agent-tree.txt). The site build embeds the transcript in the page so it wraps on phones and works without JavaScript. Check the walkthrough against the messages and commit both assets together.
 
 ## Publish
 

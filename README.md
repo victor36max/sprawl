@@ -8,7 +8,7 @@ Sprawl automatically detects Claude Code, Codex, Grok CLI, Antigravity (`agy`), 
 
 [![Open the full-size Sprawl Agent Tree and messages comparing the checkout logs with the worker crash and regional failover.](site/assets/agent-tree.png)](site/assets/agent-tree.png?raw=true)
 
-[Open full size](site/assets/agent-tree.png?raw=true) · [Read the transcript](site/assets/agent-tree.txt) · [Follow the investigation](https://victor36max.github.io/sprawl/#example)
+[Open full size](site/assets/agent-tree.png?raw=true) · [Read the transcript](site/assets/agent-tree.txt) · [Follow the investigation](https://victor36max.github.io/sprawl/#example) · [Record a demo](tools/capture-demo.md)
 
 <details>
 <summary>How a run works</summary>
