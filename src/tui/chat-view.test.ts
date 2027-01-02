@@ -684,4 +684,110 @@ describe('ChatTimelineView & ChatHeaderStripComponent', () => {
       expect(clicked).toEqual([])
     }
   })
+
+  it('renders coalesced 1-line clickable story beats across 60/90/140 cols & NO_COLOR and fires onStoryBeatClick', () => {
+    const clicked: unknown[] = []
+    const storyMessages = [
+      {
+        id: -1,
+        channelKind: 'scoped' as const,
+        agentId: 'a0',
+        senderLabel: 'system',
+        chatKind: 'milestone' as const,
+        body: 'a0 fanned out a1 [claude], a2 [codex]',
+        storyBeat: {
+          kind: 'cohort_spawned' as const,
+          glyph: '↳',
+          text: 'a0 fanned out a1 [claude], a2 [codex]',
+          target: { kind: 'agent' as const, agentId: 'a1' },
+        },
+        createdAt: '2027-01-01T11:20:00.000Z',
+        clockTime: '11:20',
+      },
+      {
+        id: -2,
+        channelKind: 'scoped' as const,
+        agentId: 'a2',
+        senderLabel: 'system',
+        chatKind: 'milestone' as const,
+        body: 'a2 logged #dead-ends · hash collision on shard 3',
+        storyBeat: {
+          kind: 'dead_end_logged' as const,
+          glyph: '×',
+          text: 'a2 logged #dead-ends · hash collision on shard 3',
+          coalesceKey: 'dead_end:a2:shard3',
+          target: { kind: 'tab' as const, tab: 'dead-ends' as const, agentId: 'a2' },
+        },
+        createdAt: '2027-01-01T11:21:00.000Z',
+        clockTime: '11:21',
+      },
+      {
+        id: -3,
+        channelKind: 'scoped' as const,
+        agentId: 'a2',
+        senderLabel: 'system',
+        chatKind: 'milestone' as const,
+        body: 'a2 logged #dead-ends · hash collision on shard 3',
+        storyBeat: {
+          kind: 'dead_end_logged' as const,
+          glyph: '×',
+          text: 'a2 logged #dead-ends · hash collision on shard 3',
+          coalesceKey: 'dead_end:a2:shard3',
+          target: { kind: 'tab' as const, tab: 'dead-ends' as const, agentId: 'a2' },
+        },
+        createdAt: '2027-01-01T11:22:00.000Z',
+        clockTime: '11:22',
+      },
+    ]
+
+    for (const color of ['truecolor', 'none'] as const) {
+      const theme = createExposureTheme({ color })
+      const view = new ChatTimelineView(
+        makeChatState({ channelMessages: storyMessages }),
+        undefined,
+        theme,
+        {
+          onStoryBeatClick: (target) => clicked.push(target),
+        },
+      )
+
+      for (const width of [60, 90, 140]) {
+        const lines = view.render(width)
+        for (const line of lines) {
+          expect(visibleWidth(line)).toBeLessThanOrEqual(width)
+          if (color === 'none') {
+            expect(line).not.toContain('\u001b[38;')
+          }
+        }
+        const plain = lines.map(stripTerminalSequences).join('\n')
+        expect(plain).toContain('↳ a0 fanned out a1 [claude], a2 [codex]')
+        expect(plain).toContain('(×2)')
+        expect(plain).toContain('11:22')
+      }
+
+      const lines100 = view.render(100)
+      const deadEndRow = lines100.findIndex((line) =>
+        stripTerminalSequences(line).includes('hash collision'),
+      )
+      expect(deadEndRow).toBeGreaterThan(-1)
+      view.handleMouse({
+        type: 'click',
+        button: 'left',
+        x: 6,
+        y: deadEndRow,
+        screenX: 6,
+        screenY: deadEndRow,
+        width: 100,
+        height: lines100.length,
+        shift: false,
+        alt: false,
+        ctrl: false,
+      })
+    }
+
+    expect(clicked).toEqual([
+      { kind: 'tab', tab: 'dead-ends', agentId: 'a2' },
+      { kind: 'tab', tab: 'dead-ends', agentId: 'a2' },
+    ])
+  })
 })

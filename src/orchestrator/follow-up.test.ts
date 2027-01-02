@@ -1212,4 +1212,83 @@ describe('orchestrator/follow-up stateful lifecycle', () => {
       stallEvents.some((ev) => ev.agentId === 'a0' && ev.reason === 'turn_budget_exceeded'),
     ).toBe(false)
   })
+
+  it('persists structured #dead-ends and #findings whiteboard notes when followUp() receives /dead-end or /finding', async () => {
+    const workDir = makeTempDir('sprawl-followup-wb-')
+    const detection = await detectWorkspace(workDir)
+    const wm = createWorkspaceManager({ runId: 'followup-wb-run', detection })
+    await wm.init()
+    const store = SprawlStore.open(join(wm.directories.runDir, 'state.db'))
+    openStores.push(store)
+
+    const { run, channels } = store.createRun({
+      id: 'followup-wb-run',
+      prompt: 'Solve parser',
+      mode: 'non-repo',
+      workspaceMode: 'sandbox',
+      rootPath: workDir,
+      branchFactor: 2,
+      maxDepth: 2,
+      maxAgents: 6,
+      maxConcurrent: 2,
+    })
+    const a0Ws = await wm.createRootWorkspace('a0')
+    store.createAgent({
+      id: 'a0',
+      runId: run.id,
+      depth: 0,
+      hypothesis: 'Lead',
+      angle: 'Coord',
+      profileName: 'agy-high',
+      harness: 'agy',
+      status: 'completed',
+      workspacePath: a0Ws.path,
+      scopedChannelId: channels.rootScoped.id,
+    })
+    store.updateRunStatus(run.id, 'completed')
+
+    const seenPrompts: string[] = []
+    const driver = createScriptedDriver('agy', async (ctx) => {
+      seenPrompts.push(ctx.options.initialPrompt)
+      await ctx.mcpCall('propose_solution', { summary: 'Applied whiteboard constraint' })
+      ctx.queue.push({ type: 'turn_complete' })
+    })
+
+    const orch = createSwarmOrchestrator({
+      store,
+      workspaceManager: wm,
+      drivers: new Map<HarnessKind, CliDriver>([
+        ['agy', driver],
+        ['pi', driver],
+      ]),
+      config: makeConfig(),
+      runId: run.id,
+      resume: true,
+      watchdog: { intervalMs: 50 },
+    })
+    activeOrchestrators.push(orch)
+
+    const res1 = await orch.followUp('/dead-end Avoid regex backtracking on nested blocks')
+    expect(res1.outcome).toBe('accepted')
+
+    const deadEnds = store.listChannelMessages(run.id, channels.deadEnds.id)
+    expect(deadEnds).toHaveLength(1)
+    expect(deadEnds[0]?.senderAgentId).toBeNull()
+    expect(deadEnds[0]?.senderLabel).toBe('you')
+    expect(deadEnds[0]?.body).toBe('Avoid regex backtracking on nested blocks')
+    expect(deadEnds[0]?.metadata?.['source']).toBe('human')
+    expect(seenPrompts[0]).toContain('Avoid regex backtracking on nested blocks')
+
+    const res2 = await orch.followUp('/finding Input stream is always valid UTF-8')
+    expect(res2.outcome).toBe('accepted')
+
+    const findings = store.listChannelMessages(run.id, channels.findings.id)
+    expect(findings).toHaveLength(1)
+    expect(findings[0]?.senderAgentId).toBeNull()
+    expect(findings[0]?.senderLabel).toBe('you')
+    expect(findings[0]?.body).toBe('Input stream is always valid UTF-8')
+
+    const wbEvents = store.listEvents(run.id).filter((e) => e.kind === 'human_whiteboard_note')
+    expect(wbEvents).toHaveLength(2)
+  })
 })

@@ -1,6 +1,13 @@
-import type { ResolvedRunConfig } from '@/config/index'
+import {
+  formatDurationMs,
+  saveGlobalTheme,
+  saveScopedRunConfig,
+  type ConfigFile,
+  type ConfigScope,
+  type ResolvedRunConfig,
+} from '@/config/index'
 import type { RunRecord } from '@/store/index'
-import type { ExposureThemeMode, LiveSettingsState } from '@/tui/index'
+import type { ExposureThemeMode, LiveSettingsState, StreamEntryView } from '@/tui/index'
 
 export function buildBridgeLiveSettingsState(params: {
   readonly run: RunRecord
@@ -52,4 +59,101 @@ export function buildBridgeLiveSettingsState(params: {
     defaultSaveScope: 'project',
     theme,
   }
+}
+
+export function persistBridgeThemePreference(params: {
+  readonly theme: ExposureThemeMode
+  readonly cwd?: string
+  readonly homeDir?: string
+}): string {
+  return saveGlobalTheme(params.theme, {
+    ...(params.cwd !== undefined ? { cwd: params.cwd } : {}),
+    ...(params.homeDir !== undefined ? { homeDir: params.homeDir } : {}),
+  }).path
+}
+
+export function saveBridgeGuardrailDefaults(params: {
+  readonly scope: ConfigScope
+  readonly guardrails: {
+    readonly maxConcurrent: number
+    readonly maxAgents: number
+    readonly maxTimeMs?: number
+    readonly maxCost?: number
+  }
+  readonly config?: ResolvedRunConfig
+  readonly cwd?: string
+  readonly homeDir?: string
+}): string {
+  const { scope, guardrails, config } = params
+  const configFile: ConfigFile = {
+    maxConcurrent: guardrails.maxConcurrent,
+    maxAgents: guardrails.maxAgents,
+    ...(guardrails.maxTimeMs !== undefined
+      ? { maxTime: formatDurationMs(guardrails.maxTimeMs) }
+      : {}),
+    ...(guardrails.maxCost !== undefined ? { maxCost: guardrails.maxCost } : {}),
+    ...(config !== undefined
+      ? {
+          branchFactor: config.branchFactor,
+          maxDepth: config.maxDepth,
+          workspaceMode: config.workspaceMode,
+          sandbox: config.sandbox,
+        }
+      : {}),
+  }
+  const clearKeys: Array<keyof ConfigFile> = []
+  if (guardrails.maxTimeMs === undefined) {
+    clearKeys.push('maxTime')
+  }
+  if (guardrails.maxCost === undefined) {
+    clearKeys.push('maxCost')
+  }
+  return saveScopedRunConfig(configFile, {
+    scope,
+    ...(params.cwd !== undefined ? { cwd: params.cwd } : {}),
+    ...(params.homeDir !== undefined ? { homeDir: params.homeDir } : {}),
+    mergeExisting: true,
+    clearKeys,
+  }).path
+}
+
+export function appendAssistantTextToStreamEntries(params: {
+  readonly entries: StreamEntryView[]
+  readonly agentId: string
+  readonly timestamp: string
+  readonly timestampMs: number
+  readonly text: string
+  readonly turnNumber?: number
+  readonly pushEntry: (entry: Omit<StreamEntryView, 'id'>) => void
+}): void {
+  const { entries, agentId, timestamp, timestampMs, text, turnNumber, pushEntry } = params
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    const existing = entries[i]
+    if (existing === undefined || existing.agentId !== agentId) {
+      continue
+    }
+    const sameTurn =
+      existing.turnNumber === turnNumber ||
+      existing.turnNumber === undefined ||
+      turnNumber === undefined
+    if (existing.eventKind === 'assistant_text' && sameTurn) {
+      entries[i] = {
+        ...existing,
+        text: `${existing.text}${text}`,
+        ...(turnNumber !== undefined && existing.turnNumber === undefined ? { turnNumber } : {}),
+      }
+      return
+    }
+    break
+  }
+
+  pushEntry({
+    agentId,
+    timestamp,
+    timestampMs,
+    kind: 'output',
+    eventKind: 'assistant_text',
+    text,
+    ...(turnNumber !== undefined ? { turnNumber } : {}),
+  })
 }

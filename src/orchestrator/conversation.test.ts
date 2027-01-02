@@ -2452,4 +2452,75 @@ describe('orchestrator continuous conversation lifecycle integration', () => {
       await wave1Promise.catch(() => {})
     }
   })
+
+  it('rejects questionSelection targeting global or whiteboard slash commands without dismissing the pending question', async () => {
+    const dir = makeTempDir('sprawl-conv-qsel-global-')
+    const store = SprawlStore.open(':memory:')
+    openStores.push(store)
+
+    const detection = await detectWorkspace(dir)
+    const workspaceManager = createWorkspaceManager({
+      runId: 'run-qsel-global',
+      detection,
+    })
+    const shellDriver = createControlledDriver({ kind: 'shell', supportLiveSteer: false })
+    const piDriver = createControlledDriver({ kind: 'pi', supportLiveSteer: false })
+    const orch = createSwarmOrchestrator({
+      runId: 'run-qsel-global',
+      prompt: 'Check global questionSelection validation',
+      store,
+      workspaceManager,
+      config: makeConfig(),
+      drivers: new Map<HarnessProfile['harness'], CliDriver>([
+        ['shell', shellDriver.driver],
+        ['pi', piDriver.driver],
+      ]),
+      continuous: true,
+    })
+
+    const runPromise = orch.start()
+    try {
+      await waitForCondition(
+        () => shellDriver.latestSession('a0') !== undefined,
+        5_000,
+        'a0 started',
+      )
+      const mcpUrl = orch.getMcpBaseUrl()!
+      const runId = orch.getRunId()!
+      const res = await callMcpTool(mcpUrl, 'a0', runId, 'ask_user', {
+        question: 'Select strategy?',
+        options: [{ label: 'Alpha' }, { label: 'Beta' }],
+      })
+      const qId = z.object({ question_id: z.string() }).parse(parseRpcToolPayload(res)).question_id
+      shellDriver.latestSession('a0')!.finishTurn('Waiting on user choice.')
+      await waitForCondition(
+        () => store.getAgent('a0')?.status === 'sleeping',
+        5_000,
+        'a0 sleeping on pending question',
+      )
+
+      // target: 'global' + questionSelection must reject BEFORE dismissing pending question
+      await expect(
+        orch.sendHumanMessage('Alpha', {
+          target: 'global',
+          questionSelection: { questionId: qId, optionIndex: 1, label: 'Alpha' },
+        }),
+      ).rejects.toThrow(/must target Lead agent a0/i)
+      expect(store.getPendingUserQuestion(runId)?.id).toBe(qId)
+
+      // Whiteboard slash command + questionSelection must also reject BEFORE dismissing pending question
+      await expect(
+        orch.sendHumanMessage('/dead-end Avoid beta', {
+          questionSelection: { questionId: qId, optionIndex: 1, label: 'Alpha' },
+        }),
+      ).rejects.toThrow(/must target Lead agent a0/i)
+      expect(store.getPendingUserQuestion(runId)?.id).toBe(qId)
+
+      await orch.cancel('done')
+      await runPromise
+    } finally {
+      await orch.cancel('cleanup').catch(() => {})
+      await runPromise.catch(() => {})
+    }
+  })
 })

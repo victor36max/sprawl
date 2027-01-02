@@ -3,7 +3,7 @@ import type { AgentRecord, MessageRecord } from '@/store/types'
 export const DEFAULT_DEAD_END_REOPEN_IF =
   'New evidence or changed constraints invalidate the recorded root cause'
 
-export type DeadEndSource = 'prune_branch' | 'manual_prune' | 'post_message'
+export type DeadEndSource = 'prune_branch' | 'manual_prune' | 'post_message' | 'human'
 
 export interface DeadEndMetadata {
   readonly hypothesis: string
@@ -213,6 +213,32 @@ export function buildPostedDeadEndMetadata(params: {
   }
 }
 
+/**
+ * Builds structured `metadata.deadEnd` for user-authored `/dead-end <text>` whiteboard notes
+ * so the cross-tree `#dead-ends` diversity guard automatically enforces human constraints.
+ */
+export function buildHumanDeadEndMetadata(text: string): DeadEndMetadata {
+  const trimmed = text.trim()
+  const hypothesis = extractHeadlineFromBody(trimmed)
+  const angle = extractLabeledFieldFromBody(trimmed, ['Angle'])
+  const rootCause =
+    extractLabeledFieldFromBody(trimmed, ['Root Cause', 'Root cause', 'Reason']) ??
+    collapseInlineText(trimmed)
+  const evidence = extractLabeledFieldFromBody(trimmed, ['Evidence'])
+  const reopenIf =
+    extractLabeledFieldFromBody(trimmed, ['Reopen If', 'Reopen if', 'Reopen ONLY if']) ??
+    DEFAULT_DEAD_END_REOPEN_IF
+
+  return {
+    hypothesis,
+    ...(angle !== undefined ? { angle } : {}),
+    rootCause,
+    ...(evidence !== undefined ? { evidence } : {}),
+    reopenIf,
+    source: 'human',
+  }
+}
+
 export function mergeDeadEndMetadata(
   existingMetadata: Readonly<Record<string, unknown>> | null | undefined,
   deadEnd: DeadEndMetadata,
@@ -227,7 +253,8 @@ function parseSource(rawSource: unknown, metaType: unknown): DeadEndSource {
   if (
     rawSource === 'prune_branch' ||
     rawSource === 'manual_prune' ||
-    rawSource === 'post_message'
+    rawSource === 'post_message' ||
+    rawSource === 'human'
   ) {
     return rawSource
   }
@@ -236,6 +263,9 @@ function parseSource(rawSource: unknown, metaType: unknown): DeadEndSource {
   }
   if (metaType === 'manual_prune') {
     return 'manual_prune'
+  }
+  if (metaType === 'human_dead_end') {
+    return 'human'
   }
   return 'post_message'
 }

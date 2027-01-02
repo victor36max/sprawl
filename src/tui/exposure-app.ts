@@ -2,7 +2,6 @@ import {
   isKeyRelease,
   Key,
   matchesKey,
-  type OverlayHandle,
   ProcessTerminal,
   type Terminal,
   type TuiAltScreen,
@@ -23,24 +22,28 @@ import {
 } from './exposure-cadence'
 import type { DiffPeekOverlayComponent } from './diff-overlay'
 import {
-  BASE_INSPECTOR_TAB_ORDER,
-  BASE_NARROW_PANE_ORDER,
   buildExposureLayoutRoot,
   computeInitialExposureNavigation,
   createExposureAltScreen,
-  createExposureSettingsOverlay,
+  dispatchComposerSubmission,
   invokeAsyncAction as invokeCallback,
-  launchDiffPeekOverlay,
   NavigationFocusTarget,
+  reconcileExposureResultTabState,
   renderLayoutFrameSnapshot,
-  resolveDiffPeekRequest,
+  resolveCycledPane,
+  resolveDeliveredResultKey,
+  resolveEscapeAction,
   resolveInitialAgentSelection,
+  resolveNextAgentIdByDelta,
+  resolvePendingQuestionBellTransition,
+  resolveStoryBeatNavigation,
   routeExposureBottomRailAction,
-  routeExposureComposerSubmit,
   routeExposureGlobalKey,
   routeExposureNavKey,
+  routeExposureResultFooterAction,
+  syncExposureViewComponents,
 } from './exposure-layout'
-import type { SettingsOverlayComponent } from './settings-overlay'
+import { ExposureOverlayController } from './exposure-overlays'
 import {
   createClickableTabBar,
   InspectorPane,
@@ -78,13 +81,13 @@ import {
   type ExposureActions,
   type ExposureState,
   type FocusMode,
-  hasActivePendingQuestion,
   formatCompletionBanner,
   hasResultTab,
   type InspectorTab,
   isTerminalRunStatus,
   MEDIUM_BREAKPOINT,
   type NarrowPane,
+  type StoryBeatTarget,
 } from './types'
 
 export interface ExposureRecordTuiOptions {
@@ -141,15 +144,12 @@ export class ExposureRecordTui {
   private readonly navTarget: NavigationFocusTarget
   private readonly layoutRoot: VStack
   private readonly themeController: TerminalThemeController
+  private readonly overlays: ExposureOverlayController
   private readonly cadenceScheduler: ExposureCadenceScheduler
   private readonly nowMs: () => number
 
-  private settingsOverlayHandle: OverlayHandle | undefined
-  private settingsOverlayComponent: SettingsOverlayComponent | undefined
-  private diffOverlayHandle: OverlayHandle | undefined
-  private diffOverlayComponent: DiffPeekOverlayComponent | undefined
-  private diffPeekRequestSeq = 0
   private selectionMovedOnResult = false
+  private lastAutoSwitchedResultKey: string | undefined
   private overrideViewportWidth: number | undefined
   private overrideViewportHeight: number | undefined
   private removeInputListener: (() => void) | undefined
@@ -187,6 +187,7 @@ export class ExposureRecordTui {
     this.focusMode = initialNav.focusMode
     this.selectedAgentId = initialNav.selectedAgentId
     this.seenCounts = initialNav.seenCounts
+    this.lastAutoSwitchedResultKey = resolveDeliveredResultKey(options.state)
 
     this.tui = createExposureAltScreen(this.terminal, this.theme, options.logDirectory)
 
@@ -247,6 +248,9 @@ export class ExposureRecordTui {
           })
         }
       },
+      onStoryBeatClick: (target: StoryBeatTarget) => {
+        this.handleStoryBeatClick(target)
+      },
       getMinBodyRows: getBodyRows,
       nowMs: this.nowMs,
     }
@@ -288,13 +292,7 @@ export class ExposureRecordTui {
       onNonEscapeInput: () => {
         this.lastEscPressMs = null
       },
-      onToggleFocus: () => {
-        if (this.focusMode === 'composer') {
-          this.focusNav()
-        } else {
-          this.focusComposer()
-        }
-      },
+      onToggleFocus: () => this.toggleFocusMode(),
       onFocusRequested: () => {
         this.dismissModalOrConfirm()
         this.focusComposer()
@@ -386,6 +384,22 @@ export class ExposureRecordTui {
       onAppearanceChange: () => {
         this.handleThemeAppearanceChanged()
       },
+    })
+
+    this.overlays = new ExposureOverlayController({
+      tui: this.tui,
+      terminal: this.terminal,
+      theme: this.theme,
+      actions: this.actions,
+      getState: () => this.state,
+      isStarted: () => this.started,
+      getThemePreference: () => this.getThemePreference(),
+      setThemePreference: (mode) => this.setThemePreference(mode),
+      getSelectedAgentId: () => this.selectedAgentId,
+      isResultPaneActive: () => this.isResultPaneActive(),
+      isSelectionMovedOnResult: () => this.selectionMovedOnResult,
+      closeOtherTransientPrompts: (keep) => this.closeTransientPrompts(keep),
+      restoreActiveFocus: () => this.restoreActiveFocus(),
     })
 
     const reducedMotion =
@@ -575,15 +589,15 @@ export class ExposureRecordTui {
   }
 
   isSettingsOverlayOpen(): boolean {
-    return this.settingsOverlayHandle !== undefined && this.tui.hasOverlay()
+    return this.overlays.isSettingsOpen()
   }
 
   isDiffOverlayOpen(): boolean {
-    return this.diffOverlayHandle !== undefined && this.tui.hasOverlay()
+    return this.overlays.isDiffOpen()
   }
 
   getDiffOverlayComponent(): DiffPeekOverlayComponent | undefined {
-    return this.diffOverlayComponent
+    return this.overlays.getDiffComponent()
   }
 
   getActiveInspectorScrollView() {
@@ -663,16 +677,14 @@ export class ExposureRecordTui {
   }
 
   private maybeRingPendingQuestionBell(state: ExposureState): void {
-    const nextId = hasActivePendingQuestion(state) ? (state.pendingQuestion?.id ?? null) : null
-    if (nextId === null) {
-      this.lastBellQuestionId = null
-      return
-    }
-    if (!this.started || this.stopped || state.readOnly === true) {
-      return
-    }
-    if (nextId !== this.lastBellQuestionId) {
-      this.lastBellQuestionId = nextId
+    const res = resolvePendingQuestionBellTransition({
+      state,
+      started: this.started,
+      stopped: this.stopped,
+      lastBellQuestionId: this.lastBellQuestionId,
+    })
+    this.lastBellQuestionId = res.nextBellQuestionId
+    if (res.shouldRingBell) {
       this.terminal.write('\x07')
     }
   }
@@ -688,13 +700,19 @@ export class ExposureRecordTui {
       this.selectedAgentId = resolveInitialAgentSelection(nextState)
     }
 
-    if (!hasResultTab(nextState)) {
-      if (this.activeTab === 'result') {
-        this.activeTab = 'channel'
-      }
-      if (this.narrowPane === 'result') {
-        this.narrowPane = 'channel'
-      }
+    const tabReconciled = reconcileExposureResultTabState({
+      nextState,
+      activeTab: this.activeTab,
+      narrowPane: this.narrowPane,
+      lastAutoSwitchedResultKey: this.lastAutoSwitchedResultKey,
+    })
+    this.activeTab = tabReconciled.activeTab
+    this.narrowPane = tabReconciled.narrowPane
+    this.lastAutoSwitchedResultKey = tabReconciled.lastAutoSwitchedResultKey
+    if (tabReconciled.autoSwitchedToResult) {
+      this.selectionMovedOnResult = false
+      this.splitInspector.resultScroll.scrollToStart()
+      this.narrowInspector.resultScroll.scrollToStart()
     }
 
     const isNarrowTreeVisible =
@@ -722,13 +740,7 @@ export class ExposureRecordTui {
       this.returnConfirmBar.close()
       this.restoreActiveFocus()
     }
-    if (this.settingsOverlayComponent) {
-      if (nextState.readOnly === true) {
-        this.closeSettingsOverlay()
-      } else {
-        this.settingsOverlayComponent.setState(nextState)
-      }
-    }
+    this.overlays.syncState(nextState)
 
     this.reconcileCadence()
     this.syncComponents()
@@ -845,102 +857,22 @@ export class ExposureRecordTui {
   }
 
   openSettingsOverlay(): void {
-    if (this.state.readOnly === true) {
-      return
-    }
-    if (this.settingsOverlayHandle) {
-      this.settingsOverlayHandle.focus()
-      return
-    }
-    this.closeTransientPrompts('settings')
-
-    this.settingsOverlayComponent = createExposureSettingsOverlay({
-      state: this.state,
-      theme: this.theme,
-      initialTheme: this.getThemePreference(),
-      actions: this.actions,
-      onThemeChange: (mode) => this.setThemePreference(mode),
-      onGuardrailsChanged: () => this.tui.requestRender(),
-      onResetTextSelection: () => this.tui.resetTextSelection(),
-      onClose: () => {
-        this.closeSettingsOverlay()
-        this.tui.requestRender()
-      },
-      getMaxHeight: () => Math.max(1, Math.floor((this.terminal.rows * 80) / 100)),
-    })
-
-    this.settingsOverlayHandle = this.tui.showOverlay(this.settingsOverlayComponent, {
-      width: '74%',
-      minWidth: 50,
-      maxHeight: '80%',
-      anchor: 'center',
-    })
-    if (this.started) {
-      this.tui.requestRender()
-    }
+    this.overlays.openSettings()
   }
 
   closeSettingsOverlay(): void {
-    if (!this.settingsOverlayHandle) {
-      return
-    }
-    this.settingsOverlayHandle.hide()
-    this.settingsOverlayHandle = undefined
-    this.settingsOverlayComponent = undefined
-    this.restoreActiveFocus()
+    this.overlays.closeSettings()
   }
 
   openDiffPeek(options?: {
     readonly agentId?: string
     readonly preferDeliverable?: boolean
   }): void {
-    const request = resolveDiffPeekRequest({
-      state: this.state,
-      selectedAgentId: this.selectedAgentId,
-      isResultActive: this.isResultPaneActive(),
-      selectionMovedOnResult: this.selectionMovedOnResult,
-      ...(options?.preferDeliverable !== undefined
-        ? { preferDeliverable: options.preferDeliverable }
-        : {}),
-      ...(options?.agentId !== undefined ? { explicitAgentId: options.agentId } : {}),
-    })
-    if (request === undefined) {
-      return
-    }
-
-    this.closeTransientPrompts()
-    const requestSeq = ++this.diffPeekRequestSeq
-    const { component, handle } = launchDiffPeekOverlay({
-      tui: this.tui,
-      state: this.state,
-      theme: this.theme,
-      actions: this.actions,
-      request,
-      isStarted: () => this.started,
-      getMaxHeight: () => Math.max(8, Math.floor((this.terminal.rows * 86) / 100)),
-      isCurrentRequest: (target) =>
-        requestSeq === this.diffPeekRequestSeq && this.diffOverlayComponent === target,
-      onClose: () => {
-        this.closeDiffPeek()
-        this.tui.requestRender()
-      },
-    })
-    this.diffOverlayComponent = component
-    this.diffOverlayHandle = handle
-    if (this.started) {
-      this.tui.requestRender()
-    }
+    this.overlays.openDiffPeek(options)
   }
 
   closeDiffPeek(): void {
-    this.diffPeekRequestSeq += 1
-    if (!this.diffOverlayHandle) {
-      return
-    }
-    this.diffOverlayHandle.hide()
-    this.diffOverlayHandle = undefined
-    this.diffOverlayComponent = undefined
-    this.restoreActiveFocus()
+    this.overlays.closeDiffPeek()
   }
 
   render(width: number): readonly string[] {
@@ -1027,6 +959,14 @@ export class ExposureRecordTui {
     }
   }
 
+  private toggleFocusMode(): void {
+    if (this.focusMode === 'composer') {
+      this.focusNav()
+    } else {
+      this.focusComposer()
+    }
+  }
+
   private handleBottomRailAction(action: BottomRailAction): void {
     if (this.dismissModalOrConfirm()) {
       return
@@ -1034,7 +974,7 @@ export class ExposureRecordTui {
     this.tui.resetTextSelection()
     routeExposureBottomRailAction(action, {
       onCycleTab: () => this.cycleActivePane(1),
-      onToggleFocus: () => (this.focusMode === 'composer' ? this.focusNav() : this.focusComposer()),
+      onToggleFocus: () => this.toggleFocusMode(),
       onFocusComposer: () => this.focusComposer(),
       onSteer: () => this.openSteer('global'),
       onDiff: () => this.openDiffPeek(),
@@ -1051,17 +991,14 @@ export class ExposureRecordTui {
     if (this.dismissModalOrConfirm()) {
       return
     }
-    if (action === 'follow-up') {
-      this.openFollowUp()
-    } else if (action === 'diff') {
-      this.openDiffPeek({ preferDeliverable: true })
-    } else if (action === 'launcher') {
-      this.triggerReturnOrConfirm()
-    } else if (action === 'browse') {
-      this.selectPane(this.terminal.columns < MEDIUM_BREAKPOINT ? 'tree' : 'channel')
-    } else {
-      this.shutdown('user_quit')
-    }
+    routeExposureResultFooterAction(action, {
+      onFollowUp: () => this.openFollowUp(),
+      onDiff: () => this.openDiffPeek({ preferDeliverable: true }),
+      onLauncher: () => this.triggerReturnOrConfirm(),
+      onBrowse: () =>
+        this.selectPane(this.terminal.columns < MEDIUM_BREAKPOINT ? 'tree' : 'channel'),
+      onQuit: () => this.shutdown('user_quit'),
+    })
   }
 
   private restoreActiveFocus(): void {
@@ -1073,41 +1010,54 @@ export class ExposureRecordTui {
     }
   }
 
+  private handleStoryBeatClick(target: StoryBeatTarget): void {
+    if (this.dismissModalOrConfirm()) {
+      return
+    }
+    const nav = resolveStoryBeatNavigation(this.state, target)
+    if (nav.agentId !== undefined) {
+      this.selectAgent(nav.agentId)
+    }
+    if (nav.tab !== undefined) {
+      this.selectPane(nav.tab)
+    }
+  }
+
   private handleComposerSubmit(payload: ComposerSubmitPayload): void {
     this.lastEscPressMs = null
-    routeExposureComposerSubmit(this.state, this.actions, payload)
+    dispatchComposerSubmission(this.state, this.actions, payload)
     this.tui.requestRender()
   }
 
   private handleEscapeKey(source: 'composer' | 'nav'): void {
-    if (this.state.readOnly === true) {
+    const decision = resolveEscapeAction({
+      readOnly: this.state.readOnly === true,
+      source,
+      nowMs: this.nowMs(),
+      lastEscPressMs: this.lastEscPressMs,
+      doubleTapWindowMs: ESC_DOUBLE_TAP_WINDOW_MS,
+      leadBusy: isLeadAgentBusy(this.state),
+      hasActiveChildren: listActiveChildAgents(this.state).length > 0,
+    })
+    if (decision.action === 'quit') {
+      this.lastEscPressMs = decision.nextLastEscPressMs
       this.shutdown('user_quit')
-      return
-    }
-    const now = this.nowMs()
-    const hasActiveChildren = listActiveChildAgents(this.state).length > 0
-    const isDoubleTap =
-      this.lastEscPressMs !== null && now - this.lastEscPressMs <= ESC_DOUBLE_TAP_WINDOW_MS
-
-    if (isDoubleTap && hasActiveChildren) {
+    } else if (decision.action === 'stop_all') {
       this.focusComposer()
+      this.lastEscPressMs = decision.nextLastEscPressMs
       invokeCallback(this.actions.onStopAllActive?.())
       this.tui.requestRender()
-      return
-    }
-
-    if (isLeadAgentBusy(this.state)) {
+    } else if (decision.action === 'interrupt_lead') {
       this.focusComposer()
-      this.lastEscPressMs = now
+      this.lastEscPressMs = decision.nextLastEscPressMs
       invokeCallback(this.actions.onInterruptLead?.())
       this.tui.requestRender()
-      return
-    }
-
-    if (source === 'composer') {
+    } else if (decision.action === 'focus_nav') {
       this.focusNav()
+      this.lastEscPressMs = decision.nextLastEscPressMs
+    } else {
+      this.lastEscPressMs = decision.nextLastEscPressMs
     }
-    this.lastEscPressMs = hasActiveChildren ? now : null
   }
 
   private markTabSeen(tab: InspectorTab): void {
@@ -1124,44 +1074,47 @@ export class ExposureRecordTui {
   }
 
   private syncComponents(): void {
-    const selectedAgent = this.getSelectedAgent()
-    const unread = this.getUnreadCounts()
-    const showResultTab = hasResultTab(this.state)
-    this.topStrip.setState(this.state)
-    this.urgencyBand.setState(this.state)
-    this.divider.invalidate()
-    this.treePane.setState(this.state, this.selectedAgentId)
-    this.treePane.setCadenceFrame(this.cadenceScheduler.getFrame())
-    this.composerDock.setState(this.state)
-    this.composerDock.setCadenceFrame(this.cadenceScheduler.getFrame())
-    this.splitInspector.setStreamVerbose(this.streamVerbose)
-    this.narrowInspector.setStreamVerbose(this.streamVerbose)
-    this.splitInspector.update(this.state, selectedAgent, this.activeTab, unread)
-    this.narrowInspector.update(this.state, selectedAgent, this.activeTab, unread)
-    this.narrowTreeTabBar.update(this.narrowPane, unread, showResultTab)
-    this.bottomRail.setState(this.state, selectedAgent, this.focusMode)
+    syncExposureViewComponents({
+      state: this.state,
+      selectedAgent: this.getSelectedAgent(),
+      selectedAgentId: this.selectedAgentId,
+      unread: this.getUnreadCounts(),
+      activeTab: this.activeTab,
+      narrowPane: this.narrowPane,
+      focusMode: this.focusMode,
+      streamVerbose: this.streamVerbose,
+      cadenceFrame: this.cadenceScheduler.getFrame(),
+      topStrip: this.topStrip,
+      urgencyBand: this.urgencyBand,
+      divider: this.divider,
+      treePane: this.treePane,
+      composerDock: this.composerDock,
+      splitInspector: this.splitInspector,
+      narrowInspector: this.narrowInspector,
+      narrowTreeTabBar: this.narrowTreeTabBar,
+      bottomRail: this.bottomRail,
+    })
   }
 
   private moveSelection(delta: number): void {
-    const rows = this.treePane.list.getRows()
-    if (rows.length === 0) {
-      return
-    }
-    const currentIndex = rows.findIndex((row) => row.agent.id === this.selectedAgentId)
-    const start = currentIndex === -1 ? 0 : currentIndex
-    const nextIndex = Math.max(0, Math.min(rows.length - 1, start + delta))
-    const nextRow = rows[nextIndex]
-    if (nextRow) {
-      this.selectAgent(nextRow.agent.id)
+    const nextId = resolveNextAgentIdByDelta(
+      this.treePane.list.getRows(),
+      this.selectedAgentId,
+      delta,
+    )
+    if (nextId !== undefined) {
+      this.selectAgent(nextId)
     }
   }
 
   private cycleActivePane(direction: 1 | -1): void {
-    const isNarrow = this.terminal.columns < MEDIUM_BREAKPOINT
-    const base = isNarrow ? BASE_NARROW_PANE_ORDER : BASE_INSPECTOR_TAB_ORDER
-    const order: readonly NarrowPane[] = hasResultTab(this.state) ? [...base, 'result'] : base
-    const current = Math.max(0, order.indexOf(isNarrow ? this.narrowPane : this.activeTab))
-    const next = order[(current + direction + order.length) % order.length]
+    const next = resolveCycledPane({
+      state: this.state,
+      isNarrow: this.terminal.columns < MEDIUM_BREAKPOINT,
+      currentNarrowPane: this.narrowPane,
+      currentActiveTab: this.activeTab,
+      direction,
+    })
     if (next) {
       this.selectPane(next)
     }

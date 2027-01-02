@@ -19,15 +19,15 @@ import {
   projectStoreChannels,
   readPersistedOptionalCap,
 } from '@/cli/tui-projection'
-import { buildBridgeLiveSettingsState } from '@/cli/tui-bridge-settings'
-import { projectStoreUserQuestions } from '@/cli/tui-question-projection'
 import {
-  formatDurationMs,
-  saveGlobalTheme,
-  saveScopedRunConfig,
-  type ConfigFile,
-  type ResolvedRunConfig,
-} from '@/config/index'
+  appendAssistantTextToStreamEntries,
+  buildBridgeLiveSettingsState,
+  persistBridgeThemePreference,
+  saveBridgeGuardrailDefaults,
+} from '@/cli/tui-bridge-settings'
+import { projectStoreUserQuestions } from '@/cli/tui-question-projection'
+import { buildChatErrorNoticeMessage, buildOptimisticHumanEchoMessage } from '@/cli/tui-story-beats'
+import type { ResolvedRunConfig } from '@/config/index'
 import type {
   OrchestratorEvent,
   OrchestratorRunResult,
@@ -48,6 +48,7 @@ import {
   type AgentNodeView,
   type ChannelMessageView,
   type CompletionSummaryView,
+  type ComposerWhiteboardCommand,
   type ExposureAppearance,
   type ExposureState,
   type ExposureThemeOptions,
@@ -84,7 +85,11 @@ export interface TuiBridgeOptions {
     Partial<
       Pick<
         SwarmOrchestrator,
-        'updateGuardrails' | 'sendHumanMessage' | 'interruptLead' | 'stopAllActive'
+        | 'updateGuardrails'
+        | 'sendHumanMessage'
+        | 'postWhiteboardNote'
+        | 'interruptLead'
+        | 'stopAllActive'
       >
     >
   readonly initialRunId: string
@@ -190,9 +195,21 @@ export class TuiOrchestratorBridge {
             ? { workspaceManager: options.workspaceManager }
             : {}),
         }),
-        onSendMessage: async ({ targetAgentId, message, rawInput, questionSelection }) => {
+        onPostWhiteboardNote: async (command, message) => {
+          const rawInput = `${command === 'dead_end' ? '/dead-end' : '/finding'} ${message}`
           if (this.postCompletionActive) {
             this.dispatchPostCompletionAction({ kind: 'follow-up', message: rawInput })
+            return
+          }
+          await this.handleWhiteboardNoteSubmit(command, message, rawInput)
+        },
+        onSendMessage: async ({ targetAgentId, message, rawInput, command, questionSelection }) => {
+          if (this.postCompletionActive) {
+            this.dispatchPostCompletionAction({ kind: 'follow-up', message: rawInput })
+            return
+          }
+          if (command !== undefined) {
+            await this.handleWhiteboardNoteSubmit(command, message, rawInput)
             return
           }
           if (this.orchestrator.sendHumanMessage !== undefined) {
@@ -296,46 +313,20 @@ export class TuiOrchestratorBridge {
             this.reportActionError('updateGuardrails', error)
           }
         },
-        onPersistTheme: (theme) => {
-          const saved = saveGlobalTheme(theme, {
+        onPersistTheme: (theme) =>
+          persistBridgeThemePreference({
+            theme,
             ...(this.cwd !== undefined ? { cwd: this.cwd } : {}),
             ...(this.homeDir !== undefined ? { homeDir: this.homeDir } : {}),
-          })
-          return saved.path
-        },
-        onSaveDefaults: (scope, guardrails) => {
-          const configFile: ConfigFile = {
-            maxConcurrent: guardrails.maxConcurrent,
-            maxAgents: guardrails.maxAgents,
-            ...(guardrails.maxTimeMs !== undefined
-              ? { maxTime: formatDurationMs(guardrails.maxTimeMs) }
-              : {}),
-            ...(guardrails.maxCost !== undefined ? { maxCost: guardrails.maxCost } : {}),
-            ...(this.config !== undefined
-              ? {
-                  branchFactor: this.config.branchFactor,
-                  maxDepth: this.config.maxDepth,
-                  workspaceMode: this.config.workspaceMode,
-                  sandbox: this.config.sandbox,
-                }
-              : {}),
-          }
-          const clearKeys: Array<keyof ConfigFile> = []
-          if (guardrails.maxTimeMs === undefined) {
-            clearKeys.push('maxTime')
-          }
-          if (guardrails.maxCost === undefined) {
-            clearKeys.push('maxCost')
-          }
-          const saved = saveScopedRunConfig(configFile, {
+          }),
+        onSaveDefaults: (scope, guardrails) =>
+          saveBridgeGuardrailDefaults({
             scope,
+            guardrails,
+            ...(this.config !== undefined ? { config: this.config } : {}),
             ...(this.cwd !== undefined ? { cwd: this.cwd } : {}),
             ...(this.homeDir !== undefined ? { homeDir: this.homeDir } : {}),
-            mergeExisting: true,
-            clearKeys,
-          })
-          return saved.path
-        },
+          }),
         onPauseOrQuit: async (reason) => {
           this.navigationAction = 'quit'
           if (this.postCompletionActive) {
@@ -1059,47 +1050,72 @@ export class TuiOrchestratorBridge {
     }
   }
 
-  private pushOptimisticHumanEcho(targetAgentId: string | null, message: string): number {
+  private async handleWhiteboardNoteSubmit(
+    command: ComposerWhiteboardCommand,
+    message: string,
+    rawInput: string,
+  ): Promise<void> {
+    const echoId = this.pushOptimisticHumanEcho(null, message, command)
+    this.sync()
+    try {
+      if (this.orchestrator.postWhiteboardNote !== undefined) {
+        await this.orchestrator.postWhiteboardNote(command, message)
+      } else if (this.orchestrator.sendHumanMessage !== undefined) {
+        await this.orchestrator.sendHumanMessage(rawInput)
+      } else {
+        await this.orchestrator.steer({ scope: 'global' }, rawInput)
+      }
+      this.removeOptimisticHumanEcho(echoId)
+      this.sync()
+    } catch (error) {
+      this.removeOptimisticHumanEcho(echoId)
+      this.pushChatErrorNotice(null, error, command)
+      this.reportActionError('postWhiteboardNote', error)
+    }
+  }
+
+  private pushOptimisticHumanEcho(
+    targetAgentId: string | null,
+    message: string,
+    command?: ComposerWhiteboardCommand,
+  ): number {
     this.pendingEchoSeq += 1
     const echoId = 900_000_000 + this.pendingEchoSeq
     const isoNow = new Date(this.nowMs()).toISOString()
     const clockTime = extractShortClockTime(isoNow)
-    const currentState = this.app.getState()
-    const deliveryStatus = isTargetAgentBusy(currentState, targetAgentId) ? 'queued' : 'sent'
-    this.pendingHumanEchoes.push({
-      id: echoId,
-      channelKind: targetAgentId === null ? 'global' : 'scoped',
-      agentId: null,
-      senderLabel: 'human',
-      chatKind: 'human',
-      targetAgentId,
-      deliveryStatus,
-      body: message,
-      createdAt: isoNow,
-      ageLabel: '0s ago',
-      ...(clockTime !== undefined ? { clockTime } : {}),
-    })
+    const deliveryStatus = isTargetAgentBusy(this.app.getState(), targetAgentId) ? 'queued' : 'sent'
+    this.pendingHumanEchoes.push(
+      buildOptimisticHumanEchoMessage({
+        id: echoId,
+        targetAgentId,
+        message,
+        ...(command !== undefined ? { command } : {}),
+        deliveryStatus,
+        isoNow,
+        ...(clockTime !== undefined ? { clockTime } : {}),
+      }),
+    )
     return echoId
   }
 
-  private pushChatErrorNotice(targetAgentId: string | null, error: unknown): void {
+  private pushChatErrorNotice(
+    targetAgentId: string | null,
+    error: unknown,
+    command?: ComposerWhiteboardCommand,
+  ): void {
     this.pendingEchoSeq += 1
     const isoNow = new Date(this.nowMs()).toISOString()
     const clockTime = extractShortClockTime(isoNow)
-    const raw = error instanceof Error ? error.message : String(error)
-    const targetLabel =
-      targetAgentId === null ? '#global' : targetAgentId === 'a0' ? 'a0' : `@${targetAgentId}`
-    this.localChatNotices.push({
-      id: 950_000_000 + this.pendingEchoSeq,
-      channelKind: targetAgentId === null ? 'global' : 'scoped',
-      agentId: null,
-      senderLabel: 'system',
-      chatKind: 'milestone',
-      body: `Could not send to ${targetLabel}: ${summarizeErrorMessage(raw)}`,
-      createdAt: isoNow,
-      ageLabel: '0s ago',
-      ...(clockTime !== undefined ? { clockTime } : {}),
-    })
+    this.localChatNotices.push(
+      buildChatErrorNoticeMessage({
+        id: 950_000_000 + this.pendingEchoSeq,
+        targetAgentId,
+        error,
+        ...(command !== undefined ? { command } : {}),
+        isoNow,
+        ...(clockTime !== undefined ? { clockTime } : {}),
+      }),
+    )
     if (this.localChatNotices.length > 20) {
       this.localChatNotices.splice(0, this.localChatNotices.length - 20)
     }
@@ -1127,34 +1143,14 @@ export class TuiOrchestratorBridge {
     text: string,
     turnNumber?: number,
   ): void {
-    for (let i = this.streamEntries.length - 1; i >= 0; i--) {
-      const existing = this.streamEntries[i]
-      if (existing === undefined || existing.agentId !== agentId) {
-        continue
-      }
-      const sameTurn =
-        existing.turnNumber === turnNumber ||
-        existing.turnNumber === undefined ||
-        turnNumber === undefined
-      if (existing.eventKind === 'assistant_text' && sameTurn) {
-        this.streamEntries[i] = {
-          ...existing,
-          text: `${existing.text}${text}`,
-          ...(turnNumber !== undefined && existing.turnNumber === undefined ? { turnNumber } : {}),
-        }
-        return
-      }
-      break
-    }
-
-    this.pushStreamEntry({
+    appendAssistantTextToStreamEntries({
+      entries: this.streamEntries,
       agentId,
       timestamp,
       timestampMs,
-      kind: 'output',
-      eventKind: 'assistant_text',
       text,
       ...(turnNumber !== undefined ? { turnNumber } : {}),
+      pushEntry: (entry) => this.pushStreamEntry(entry),
     })
   }
 

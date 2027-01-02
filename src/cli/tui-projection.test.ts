@@ -158,8 +158,13 @@ describe('cli/tui-projection', () => {
       expect(projected.findings[0]?.highlighted).toBe(true)
       expect(projected.deadEnds).toHaveLength(1)
       expect(projected.deadEnds[0]?.isConflict).toBe(true)
-      expect(projected.channelMessages).toHaveLength(1)
-      expect(projected.channelMessages[0]?.badge).toBe('GLOBAL')
+      expect(projected.channelMessages).toHaveLength(2)
+      expect(projected.channelMessages.some((m) => m.badge === 'GLOBAL')).toBe(true)
+      expect(
+        projected.channelMessages.some(
+          (m) => m.chatKind === 'milestone' && m.storyBeat?.kind === 'dead_end_logged',
+        ),
+      ).toBe(true)
 
       const logs = readAgentStreamEntries(runDir, [a1])
       expect(logs.map((entry) => entry.kind)).toEqual(['tool', 'error', 'output'])
@@ -1028,16 +1033,20 @@ describe('cli/tui-projection', () => {
         'milestone',
         'milestone',
         'lead_reply',
+        'milestone',
         'deliverable',
         'milestone',
         'milestone',
       ])
       expect(inspectState.channelMessages[0]?.deliveryStatus).toBe('steered')
-      expect(inspectState.channelMessages[1]?.body).toBe('a0 spawned a1, a2')
-      expect(inspectState.channelMessages[2]?.body).toBe('a1 completed · findings posted')
-      expect(inspectState.channelMessages[4]?.deliverable?.diffStats?.insertions).toBe(45)
-      expect(inspectState.channelMessages[5]?.body).toContain('a0 interrupted by user')
-      expect(inspectState.channelMessages[6]?.body).toBe('Stopped a0 + 1 child')
+      expect(inspectState.channelMessages[1]?.body).toBe('a0 fanned out a1 [claude], a2')
+      expect(inspectState.channelMessages[2]?.body).toBe('Cohort settled · a1 complete')
+      expect(inspectState.channelMessages[4]?.body).toBe(
+        'Deliverable promoted · branch sprawl/run-proj-chat',
+      )
+      expect(inspectState.channelMessages[5]?.deliverable?.diffStats?.insertions).toBe(45)
+      expect(inspectState.channelMessages[6]?.body).toContain('a0 interrupted by user')
+      expect(inspectState.channelMessages[7]?.body).toBe('Stopped a0 + 1 child')
     } finally {
       store.close()
     }

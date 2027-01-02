@@ -18,6 +18,7 @@ import {
   buildMcpHarnessPool,
   cancelRemainingNonTerminalAgents,
   completeWinningAgent,
+  evaluateSwarmQuiescence,
   expandBranch,
   notifyParentOfChildStall,
   notifyParentOfSolutionProposal,
@@ -25,7 +26,7 @@ import {
   recordWatchdogStallDetected,
   steerRun,
 } from '@/orchestrator/controls'
-import { publishDeliverableCheckpoint } from '@/orchestrator/conversation'
+import { publishDeliverableCheckpoint } from '@/orchestrator/deliverable-checkpoint'
 import { ProposalEvaluator } from '@/orchestrator/evaluator'
 import { ProfileHealthTracker } from '@/orchestrator/profile-health'
 import { applyBranchCompletedEffects } from '@/orchestrator/recovery'
@@ -43,6 +44,7 @@ import { dismissOpenUserQuestions } from '@/orchestrator/user-question'
 import { SwarmWatchdog, type WatchdogStallDecision } from '@/orchestrator/watchdog'
 import {
   LEAD_COORDINATOR_AGENT_ID,
+  TERMINAL_AGENT_STATUSES,
   nowIso,
   type AgentRecord,
   type Clock,
@@ -651,11 +653,21 @@ export async function runOrchestratorQuiescencePass(params: {
   readonly runId: string | null
   readonly isRunActive: () => boolean
   readonly store: SprawlStore
+  readonly router: MessageRouter
+  readonly watchdog: SwarmWatchdog
+  readonly notifiedAllChildrenDoneParents: Set<string>
   readonly isBusy: () => boolean
   readonly lastProcessedEventId: number
   readonly handledEventIds: ReadonlySet<number>
+  readonly continuousMode: boolean
   readonly reconcileOutOfProcessEvents: () => Promise<void>
-  readonly evaluateQuiescence: (runId: string) => Promise<void>
+  readonly scheduleLaunch: (agentId: string, resumed: boolean) => void
+  readonly scheduleWake: (agentId: string, reason: string, priority: number) => void
+  readonly handleWatchdogStall: (decision: WatchdogStallDecision) => Promise<void>
+  readonly markBranchExhausted: (agentId: string) => void
+  readonly requestQuiescenceCheck: () => void
+  readonly finalizeOnExhaustion: (reason: string) => Promise<void>
+  readonly onLeadAwaitingHuman: (reason?: LeadWaitingHumanReason) => void
 }): Promise<void> {
   const { runId, isRunActive, store, isBusy } = params
   if (runId === null || !isRunActive()) {
@@ -674,7 +686,21 @@ export async function runOrchestratorQuiescencePass(params: {
     return
   }
 
-  await params.evaluateQuiescence(runId)
+  await evaluateSwarmQuiescence({
+    runId,
+    store,
+    router: params.router,
+    watchdog: params.watchdog,
+    notifiedAllChildrenDoneParents: params.notifiedAllChildrenDoneParents,
+    scheduleLaunch: params.scheduleLaunch,
+    scheduleWake: params.scheduleWake,
+    handleWatchdogStall: params.handleWatchdogStall,
+    markBranchExhausted: params.markBranchExhausted,
+    requestQuiescenceCheck: params.requestQuiescenceCheck,
+    finalizeOnExhaustion: params.finalizeOnExhaustion,
+    continuousMode: params.continuousMode,
+    onLeadAwaitingHuman: params.onLeadAwaitingHuman,
+  })
 }
 
 export async function runQueuedAgentSlot(params: {
@@ -867,13 +893,36 @@ export function finalizeHaltedRunState(params: {
   params.store.updateRunStatus(params.runId, params.runStatus)
 }
 
-export async function tryPublishContinuousDeliverable(params: {
+export async function teardownOrchestratorRuntime(params: {
+  readonly reason: string
+  readonly stopWatchdogTimer: () => void
+  readonly semaphore: ConcurrencySemaphore
+  readonly runner: AgentRunner
+  readonly evaluator: ProposalEvaluator
+  readonly activeTasks: ReadonlySet<Promise<void>>
+  readonly activeExpansions: ReadonlySet<Promise<void>>
+  readonly waitForReconcileIdle: () => Promise<void>
+  readonly mcpServer: LocalMcpServer | null
+}): Promise<void> {
+  params.stopWatchdogTimer()
+  params.semaphore.cancelAllQueued(params.reason)
+  await params.runner.stopAll('SIGTERM').catch(() => {})
+  await params.evaluator.waitForAll().catch(() => {})
+  await Promise.allSettled([
+    ...params.activeTasks,
+    ...params.activeExpansions,
+    params.waitForReconcileIdle(),
+  ])
+  await params.mcpServer?.close().catch(() => {})
+}
+
+export async function runContinuousDeliverableResolution(params: {
   readonly runId: string
+  readonly proposalId: string
   readonly store: SprawlStore
   readonly workspaceManager: WorkspaceManager
   readonly router: MessageRouter
   readonly watchdog: SwarmWatchdog
-  readonly proposalId: string
   readonly checkpointNumber: number
   readonly promotionStrategy: RepoPromotionStrategy
   readonly outputDir?: string
@@ -884,25 +933,26 @@ export async function tryPublishContinuousDeliverable(params: {
   readonly emit: (event: OrchestratorEvent) => void
   readonly scheduleWake: (agentId: string, reason: string, priority: number) => void
   readonly setLeadWaitingHuman: (reason: LeadWaitingHumanReason) => void
-}): Promise<boolean> {
-  const proposal = params.store.getProposal(params.proposalId)
-  if (proposal === null) {
-    return false
+}): Promise<{ readonly handled: boolean; readonly ok: boolean }> {
+  const winningProposal = params.store.getProposal(params.proposalId)
+  const winnerAgentId = winningProposal?.agentId ?? null
+  if (winningProposal === null || winnerAgentId === null) {
+    return { handled: false, ok: false }
   }
   const run = params.store.getRun(params.runId)
-  const agent = params.store.getAgent(proposal.agentId)
-  if (run === null || agent === null) {
-    return false
+  const winnerAgent = params.store.getAgent(winnerAgentId)
+  if (run === null || winnerAgent === null) {
+    return { handled: false, ok: false }
   }
-  const result = await publishDeliverableCheckpoint({
+  const res = await publishDeliverableCheckpoint({
     runId: run.id,
     store: params.store,
     workspaceManager: params.workspaceManager,
     router: params.router,
     watchdog: params.watchdog,
     run,
-    proposal,
-    agent,
+    proposal: winningProposal,
+    agent: winnerAgent,
     checkpointNumber: params.checkpointNumber,
     promotionStrategy: params.promotionStrategy,
     ...(params.outputDir !== undefined ? { outputDir: params.outputDir } : {}),
@@ -914,7 +964,7 @@ export async function tryPublishContinuousDeliverable(params: {
     scheduleWake: params.scheduleWake,
     setLeadWaitingHuman: params.setLeadWaitingHuman,
   })
-  return result.ok
+  return { handled: true, ok: res.ok }
 }
 
 export function finalizePausedRunState(params: {
@@ -977,4 +1027,73 @@ export function steerActiveRun(params: {
     }
   }
   return posted
+}
+
+export function prepareSleepingAgentForWake(params: {
+  readonly runId: string
+  readonly store: SprawlStore
+  readonly agentId: string
+  readonly isBusyOrQueued: boolean
+  readonly clock?: Clock
+  readonly emit: (event: OrchestratorEvent) => boolean | void
+}): boolean {
+  const agent = params.store.getAgent(params.agentId)
+  if (
+    agent === null ||
+    agent.status === 'running' ||
+    TERMINAL_AGENT_STATUSES.has(agent.status) ||
+    params.isBusyOrQueued
+  ) {
+    return false
+  }
+  if (agent.status === 'sleeping') {
+    const queued = params.store.transitionAgentStatus(params.agentId, 'queued')
+    params.emit({
+      type: 'agent_status_changed',
+      runId: params.runId,
+      timestamp: nowIso(params.clock),
+      agent: queued,
+      previousStatus: 'sleeping',
+    })
+  }
+  return true
+}
+
+export function clearCompletedAgentQueues(params: {
+  readonly agentId: string
+  readonly reason: string
+  readonly semaphore: ConcurrencySemaphore
+  readonly router: MessageRouter
+  readonly runner: AgentRunner
+  readonly scheduledAgents: Set<string>
+  readonly pendingWakeAgents: Set<string>
+  readonly scheduleTeardown?: boolean
+}): void {
+  params.semaphore.cancelQueued(params.agentId, params.reason)
+  params.scheduledAgents.delete(params.agentId)
+  params.pendingWakeAgents.delete(params.agentId)
+  params.router.clearAgent(params.agentId)
+  if (params.scheduleTeardown !== false) {
+    params.runner.scheduleCompletedSessionTeardown(params.agentId)
+  }
+}
+
+export async function stopCompletedAgentSubtree(params: {
+  readonly agentIds: readonly string[]
+  readonly reason: string
+  readonly semaphore: ConcurrencySemaphore
+  readonly router: MessageRouter
+  readonly runner: AgentRunner
+  readonly scheduledAgents: Set<string>
+  readonly pendingWakeAgents: Set<string>
+}): Promise<void> {
+  for (const agentId of params.agentIds) {
+    clearCompletedAgentQueues({
+      ...params,
+      agentId,
+      scheduleTeardown: false,
+    })
+  }
+  // Intentionally preserve workspaces and #findings for synthesis (unlike prune_branch).
+  await Promise.allSettled(params.agentIds.map((id) => params.runner.stopAgent(id, 'SIGTERM')))
 }

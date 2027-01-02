@@ -1,11 +1,15 @@
 import {
   type Component,
   Markdown,
-  truncateToWidth,
   type TuiMouseEvent,
   type TuiMouseEventResult,
   wrapTextWithAnsi,
 } from '@earendil-works/pi-tui'
+import {
+  coalesceStoryBeatMessages,
+  renderStoryBeatLine,
+  type StoryBeatHit,
+} from './chat-story-beats'
 import { LEAD_AGENT_ID, listActiveChildAgents } from './composer-dock'
 import {
   findChannelWorkingAgent,
@@ -35,10 +39,11 @@ import {
   hasResultTab,
   isTerminalRunStatus,
   PROSE_MAX_MEASURE,
+  type StoryBeatTarget,
 } from './types'
 
 export type ChatHeaderHit = 'stream' | 'result'
-export type ChatViewHit = ChatHeaderHit | QuestionOptionHit
+export type ChatViewHit = ChatHeaderHit | QuestionOptionHit | StoryBeatHit
 
 export function resolveChatEntryKind(message: ChannelMessageView): ChatEntryKind {
   if (message.chatKind !== undefined) {
@@ -182,16 +187,15 @@ function renderMilestoneDivider(
   message: ChannelMessageView,
   width: number,
   theme: ExposureTheme,
-): string[] {
-  const safeWidth = Math.max(1, Math.floor(width))
-  const indent = safeWidth >= 5 ? '  ' : ''
-  const clock = message.clockTime ?? formatClockFromIso(message.createdAt)
-  const cleanBody = message.body.replace(/\s+/g, ' ').trim()
-  const timeSuffix = clock ? ` · ${clock}` : ''
-  const maxBodyWidth = Math.max(8, safeWidth - indent.length - 4 - timeSuffix.length)
-  const fittedBody = truncateToWidth(cleanBody, maxBodyWidth, '…', false)
-  const line = `${indent}${theme.style('──', 'Z6')} ${theme.style(fittedBody, 'Z8')}${timeSuffix.length > 0 ? theme.style(timeSuffix, 'Z8') : ''}`
-  return [theme.paintLine(line, safeWidth, 'Z3')]
+  row: number,
+): { readonly line: string; readonly hit?: HitSpan<ChatViewHit> } {
+  return renderStoryBeatLine<ChatViewHit>({
+    message,
+    width,
+    theme,
+    row,
+    wrapHit: (target) => ({ kind: 'story_beat', target }),
+  })
 }
 
 function renderDeliverableCard(params: {
@@ -553,6 +557,7 @@ export interface ChatTimelineViewOptions {
   readonly onJumpToStream?: () => void
   readonly onOpenResult?: () => void
   readonly onSelectQuestionOption?: (questionId: string, optionIndex: number, label: string) => void
+  readonly onStoryBeatClick?: (target: StoryBeatTarget) => void
 }
 
 export class ChatTimelineView implements Component {
@@ -567,6 +572,7 @@ export class ChatTimelineView implements Component {
   private readonly onSelectQuestionOption:
     | ((questionId: string, optionIndex: number, label: string) => void)
     | undefined
+  private readonly onStoryBeatClick: ((target: StoryBeatTarget) => void) | undefined
 
   private hitSpans: readonly HitSpan<ChatViewHit>[] = []
   private cachedWidth: number | undefined
@@ -589,6 +595,7 @@ export class ChatTimelineView implements Component {
     this.onJumpToStream = options.onJumpToStream
     this.onOpenResult = options.onOpenResult
     this.onSelectQuestionOption = options.onSelectQuestionOption
+    this.onStoryBeatClick = options.onStoryBeatClick
   }
 
   getActionAt(x: number, y: number): ChatViewHit | undefined {
@@ -610,6 +617,10 @@ export class ChatTimelineView implements Component {
     }
     if (hit !== undefined && typeof hit === 'object' && hit.kind === 'question-option') {
       this.onSelectQuestionOption?.(hit.questionId, hit.optionIndex, hit.label)
+      return mouseHandled()
+    }
+    if (hit !== undefined && typeof hit === 'object' && hit.kind === 'story_beat') {
+      this.onStoryBeatClick?.(hit.target)
       return mouseHandled()
     }
     return undefined
@@ -682,7 +693,7 @@ export class ChatTimelineView implements Component {
     }
     lines.push(theme.paintLine('', safeWidth, 'Z3'))
 
-    const messages = state.channelMessages
+    const messages = coalesceStoryBeatMessages(state.channelMessages)
     if (messages.length === 0) {
       const indent = safeWidth >= 5 ? '  ' : ''
       const innerWidth = Math.max(1, safeWidth - indent.length * 2)
@@ -735,7 +746,11 @@ export class ChatTimelineView implements Component {
         } else if (kind === 'lead_reply') {
           lines.push(...renderLeadReplySheet(message, safeWidth, theme, passive, knownAgentIds))
         } else if (kind === 'milestone') {
-          lines.push(...renderMilestoneDivider(message, safeWidth, theme))
+          const renderedBeat = renderMilestoneDivider(message, safeWidth, theme, lines.length)
+          lines.push(renderedBeat.line)
+          if (renderedBeat.hit !== undefined) {
+            hits.push(renderedBeat.hit)
+          }
           const nextMsg = messages[i + 1]
           if (nextMsg === undefined || resolveChatEntryKind(nextMsg) !== 'milestone') {
             lines.push(theme.paintLine('', safeWidth, 'Z3'))
