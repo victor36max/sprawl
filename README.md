@@ -34,7 +34,7 @@ flowchart TB
         A3["`**a3 [Falsifier]** · grok (rival)
         Tries to break a2 with repro`"]
         A4["`**a4 [Synthesizer]** · pi / opencode / acp
-        Composes diffs + Elite Archive`"]
+        Composes seeded diffs`"]
 
         A2 -->|"spawn_children"| A21
         A3 -.->|"FALSIFIED / SURVIVED / INCONCLUSIVE"| A2
@@ -46,7 +46,7 @@ flowchart TB
         Selective @mention wakes`"]
         C_FIND["`**#findings**
         Branch Fold cards
-        CHECKPOINT compaction`"]
+        Optional CHECKPOINT compaction`"]
         C_DEAD["`**#dead-ends**
         Cross-tree repeat guard
         .sprawl/memory.md SHA-256 expiry`"]
@@ -62,6 +62,7 @@ flowchart TB
     A0 -->|"Diversity Contract"| A1
     A0 -->|"Diversity Contract"| A2
     A0 -->|"Cross-vendor dispatch"| A3
+    A0 -->|"Elite Archive / seed_elite_ids"| A4
 
     A1 -.->|"post & read"| C_ROOT
     A21 -.->|"Branch Fold"| C_FIND
@@ -71,20 +72,20 @@ flowchart TB
 
     A1 -->|"inspect_branch + cherry_pick_branch"| A4
     A21 -->|"inspect_branch + cherry_pick_branch"| A4
-    A4 -->|"Elite Archive + composed diff"| RESULT
-    A0 -->|"Direct verify or source_agent_id"| RESULT
+    A4 -.->|"composed diff"| C_FIND
+    A0 -->|"Verify & promote (or source_agent_id)"| RESULT
 ```
 
 1. **Thin-Lead, Multi-Phase Orchestration (`a0`):** Every **Run** opens with **Lead** (`a0`) framing its competing hypotheses out loud in `[1] Chat` and delegating actual research, prototyping, and implementation across **Cohorts** (investigation → parallel builders → falsification/synthesis). `a0` owns final verification against real diffs, tests, and benchmarks ([ADR 0001](docs/adr/0001-lead-as-judge-no-separate-critic.md)) — with no separate critic committee or blocking gate — stays conversational for **Follow-ups**, and frees **Live Agents** (`--max-agents`) slots as soon as finished **Branches** settle.
 2. **Recursive Branches with Forced Diversity:** A **Diversity Contract** blocks spawning four copies of the same guess. Each **Branch** executes inside an isolated Git **Worktree** (in repos) or **Sandbox** (outside repos), rotating across rival **Harnesses** in your **Pool**, and can recursively spawn deeper sub-**Branches** (`a2 → a2.1`) whenever a problem splits cleanly.
 3. **Shared SQLite Channels & First-Class Negative Memory:**
    - `#root` / `#cohort-*`: Scoped sibling and parent **Channels** with selective `@mention` wakeups (no broadcast storms).
-   - `#findings`: Grounded discoveries compacted automatically into **Branch Fold** outcome cards and `CHECKPOINT` sheets so context stays sharp.
-   - `#dead-ends`: Structured failure records (`root_cause`, `evidence`, `reopen_if`) enforced across the whole **Agent Tree** so later **Branches** stop repeating disproven ideas — plus opt-in cross-run `.sprawl/memory.md` that auto-expires stale **Dead Ends** via SHA-256 file hashes.
+   - `#findings`: Grounded discoveries summarized automatically into **Branch Fold** outcome cards (`complete_branch`), with optional **Lead**-authored `CHECKPOINT` sheets so context stays sharp.
+   - `#dead-ends`: Structured **Dead End** entries (`root_cause`, `evidence`, `reopen_if`) enforced across the whole **Agent Tree** so later **Branches** stop repeating disproven ideas — plus opt-in cross-run `.sprawl/memory.md` that auto-expires stale **Dead Ends** via SHA-256 file hashes.
 4. **Specialized Roles & Multi-Branch Composition:**
    - **`Explorer`**: Implements and tests a distinct approach end-to-end inside its own isolated workspace.
    - **`Falsifier`**: On-demand, turn-bounded challenger **automatically routed to a rival vendor/Harness** to try breaking a candidate claim, returning a structured `FALSIFIED` | `SURVIVED` | `INCONCLUSIVE` verdict with reproduction evidence.
-   - **`Synthesizer` & Elite Archive**: Combines complementary diffs across **Branches** (`inspect_branch` + `cherry_pick_branch`) and evolves niche champions across **Cohorts** instead of winner-take-all selection — delivering to `[5] Result`, `SPRAWL_REPORT.md`, and `sprawl/<run-id>` (or directly promoting a verified child workspace via `source_agent_id`).
+   - **`Synthesizer` & Elite Archive**: **Lead** (`a0`) curates niche champions across **Cohorts** in the **Elite Archive** instead of winner-take-all selection, seeding **`Synthesizer`** **Branches** (`seed_elite_ids`) to combine complementary diffs (`inspect_branch` + `cherry_pick_branch`) before `a0` verifies and delivers to `[5] Result`, `SPRAWL_REPORT.md`, and `sprawl/<run-id>` (or promotes a verified child workspace directly via `source_agent_id`).
 
 ## Why Sprawl (vs. Other Metaharnesses & Swarms)
 
@@ -95,7 +96,7 @@ flowchart TB
 | **Parallel worktree cockpits** (Orca, t3code, Codex App, Cursor)                            | Humans babysitting _N_ known-spec tickets in parallel                   | Manual — you review each tab yourself                               | Manual — isolated per tab                                      | Human remains the sole synthesizer                                            |
 | **Single-agent hill-climbing loops** (`autoresearch`-style)                                 | Iterative single-lineage metric optimization                            | None — single agent self-evaluates                                  | Linear keep/revert log                                         | No parallel recombination across distinct approaches                          |
 
-**Live Co-Solving, not a black box:** You stay in the loop without babysitting every turn. Post `/dead-end` or `/finding` whiteboard notes straight into the shared **Channels**, act on any **Branch** with `p` Prune-with-reason, `v` Challenge, or `f` Favor, inspect live workspace changes with `d` Diff Peek, and answer discretionary `ask_user` prompts only when genuine ambiguity makes parallel fan-out wasteful.
+**Live Co-Solving, not a black box:** You stay in the loop without babysitting every turn. Post `/dead-end` or `/finding` entries straight into the shared **Channels**, act on any **Branch** with `p` Prune-with-reason, `v` Challenge, or `f` Favor, inspect live workspace changes with `d` Diff Peek, and answer discretionary `ask_user` prompts only when genuine ambiguity makes parallel fan-out wasteful.
 
 **The 90/10 rule:**
 
